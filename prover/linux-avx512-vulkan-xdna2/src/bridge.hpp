@@ -158,9 +158,11 @@ struct Bridge {
                 for (int z = 0; z < 2; z++)
                     for (int i = 0; i < 8; i++) {
                         auto p = masks + z * (H / 32) + (r * 64 + i * 8) * (D / 32);
-#if defined(__AVX512F__) && defined(__AVX512VBMI__) && defined(__GFNI__)
+#if defined(__GFNI__) && defined(__AVX2__)
                         // Transpose eight 64-bit rows in parallel. The
                         // resulting bytes index one subset table per row.
+                        alignas(64) u8 index[64];
+#if defined(__AVX512F__) && defined(__AVX512VBMI__)
                         alignas(64) static constexpr auto order = [] {
                             array<u8, 64> idx{};
                             for (int b = 0; b < 64; b++)
@@ -169,10 +171,35 @@ struct Bridge {
                         }();
                         auto matrix = _mm512_permutexvar_epi8(_mm512_load_si512(order.data()),
                                                               _mm512_loadu_si512(p));
-                        alignas(64) u8 index[64];
                         _mm512_store_si512(index,
                                            _mm512_gf2p8affine_epi64_epi8(
                                                _mm512_set1_epi64(0x8040201008040201ull), matrix, 0));
+#else
+                        // Shuffle four rows in each register. Interleave
+                        // corresponding bytes before the bit transpose.
+                        auto order = _mm256_setr_epi8(
+                            8,0,9,1,10,2,11,3,12,4,13,5,14,6,15,7,
+                            8,0,9,1,10,2,11,3,12,4,13,5,14,6,15,7);
+                        auto gather = [&](int off) {
+                            auto r = _mm256_shuffle_epi8(
+                                _mm256_loadu_si256((const __m256i *)(p + off)), order);
+                            return _mm256_permute4x64_epi64(r, _MM_SHUFFLE(1,3,0,2));
+                        };
+                        auto a = gather(0), b = gather(8);
+                        auto rows = [&](auto x) {
+                            return _mm256_unpacklo_epi16(x, _mm256_srli_si256(x, 8));
+                        };
+                        auto lower = rows(a), upper = rows(b);
+                        auto save = [&](int off, auto x) {
+                            auto y = _mm256_gf2p8affine_epi64_epi8(
+                                _mm256_set1_epi64x(0x8040201008040201ull), x, 0);
+                            _mm_store_si128((__m128i *)(index + off), _mm256_castsi256_si128(y));
+                            _mm_store_si128((__m128i *)(index + off + 32),
+                                            _mm256_extracti128_si256(y, 1));
+                        };
+                        save(0, _mm256_unpacklo_epi32(upper, lower));
+                        save(16, _mm256_unpackhi_epi32(upper, lower));
+#endif
                         for (int k = 0; k < D; k++) {
                             auto v = tab[i * 256 + index[k]];
                             auto dst = z ? neg[k] : sums[k];

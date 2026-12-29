@@ -2,7 +2,7 @@
 #include "ring.hpp"
 namespace pcs {
 // Compare in the integer domain before the Q192 acceptance draw.
-inline bool allowedShift(i128 squared) { return squared >= 0 && squared <= variance / 144; }
+constexpr bool allowedShift(i128 squared) { return squared >= 0 && squared <= shiftLimit; }
 // The pad and mask rings act on disjoint sets of coordinates. Each
 // evaluation must span all three base-field limbs of the cubic field.
 inline bool spansCubic(std::span<const F> weights) {
@@ -114,7 +114,7 @@ struct Terminal {
         prefix.put(variance);
         prefix.put(responseN);
         Hash batch = prefix;
-        batch.put(0x42415435u);
+        batch.put(compactWire ? 0x42415436u : 0x42415435u);
         vector<Ring> coeff(pub.size());
         Opening leaf{};
         for (auto &c : coeff)
@@ -158,7 +158,7 @@ struct Terminal {
                 cdt->draw(a, *coins);
                 cdt->draw(b, *coins);
                 for (int i = 0; i < responseN; ++i)
-                    a[i] = 8192 * a[i] + b[i];
+                    a[i] = sampleScale * a[i] + b[i];
                 seed = challenge(prefix, image(a.data()));
                 auto c = challengeUnit(seed);
                 par(responseN / D, [&](int ring) {
@@ -194,10 +194,10 @@ struct Terminal {
         if (!tape.prove) {
             i128 sq = 0;
             for (i64 t : z) {
-                require(t * t <= 196 * variance, "response bound");
+                require(t * t <= coordinateLimit2, "response bound");
                 sq += t * t;
             }
-            require(3 * sq <= 4 * i128(variance) * responseN, "response norm");
+            require(sq <= responseLimit2, "response norm");
             auto nonce = image(z.data());
             auto c = challengeUnit(seed);
             for (auto &x : c)

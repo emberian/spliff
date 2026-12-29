@@ -15,6 +15,9 @@ impl Coins {
         }
     }
     pub fn secret() -> Self {
+        #[cfg(target_arch = "wasm32")]
+        unreachable!("prover only");
+        #[cfg(not(target_arch = "wasm32"))]
         Self::new(&crate::gaussian::entropy())
     }
     pub fn word(&mut self) -> u64 {
@@ -51,6 +54,7 @@ pub struct Tape {
     pub inject: bool,
     pub bytes: Vec<u8>,
     pos: usize,
+    #[cfg(not(target_arch = "wasm32"))]
     start: std::time::Instant,
     h: blake3::Hasher,
 }
@@ -69,9 +73,14 @@ impl Tape {
             inject: false,
             bytes: proof.unwrap_or_default(),
             pos: 0,
+            #[cfg(not(target_arch = "wasm32"))]
             start: std::time::Instant::now(),
             h,
         }
+    }
+    #[inline(always)]
+    pub fn is_proving(&self) -> bool {
+        !cfg!(target_arch = "wasm32") && self.proving
     }
     pub fn peek(&self, n: usize) -> Self {
         assert!(!self.proving);
@@ -83,6 +92,7 @@ impl Tape {
             deferred: Default::default(),
             bytes: self.bytes[self.pos..self.bytes.len().min(self.pos + n)].to_vec(),
             pos: 0,
+            #[cfg(not(target_arch = "wasm32"))]
             start: self.start,
             h: self.h.clone(),
         }
@@ -172,6 +182,9 @@ impl Tape {
         Coins::new(&self.seed(tag))
     }
     pub fn profile(&self, stage: &str) {
+        #[cfg(target_arch = "wasm32")]
+        crate::profile(stage);
+        #[cfg(not(target_arch = "wasm32"))]
         if std::env::var_os("CONE_PROFILE").is_some() {
             extern "C" {
                 fn spark_peak_rss() -> i64;

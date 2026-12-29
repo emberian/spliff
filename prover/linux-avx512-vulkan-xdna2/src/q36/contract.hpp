@@ -16,34 +16,50 @@ struct Carry {
 // then the coefficient, then the column. For each power-of-two aligned
 // run the low and high equality factors separate exactly, including for
 // the last, partially occupied, column.
-// Both operands are bounded. Each accumulator fits in 71 bits.
+// A signed 16-bit dot product needs only four limbs for a 61-bit
+// residue. Bias the high 16 bits, then undo that bias after the sum.
+// Even 64 * 128 * 32768 fits in a signed 32-bit accumulator.
 struct ShortDot {
 #ifdef __AVX2__
-    alignas(32) u32 split[3][2][D];
+    alignas(32) i16 split[3][4][D];
     explicit ShortDot(const F *f) {
         for (int j = 0; j < D; ++j) {
             int i = 0;
             for (u64 x : {f[j].a, f[j].b, f[j].c}) {
-                split[i][0][j] = x & 0x7fffffff;
-                split[i++][1][j] = x >> 31;
+                for (int l = 0; l < 3; ++l)
+                    split[i][l][j] = (x >> (15 * l)) & 32767;
+                split[i++][3][j] = int(x >> 45) - 32768;
             }
         }
     }
     F operator()(const Ring &r) const {
-        __m256i acc[3][2]{};
-        for (int k = 0; k < D; k += 8) {
-            auto x = _mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i *)(r.data() + k)));
-            auto y = _mm256_srli_epi64(x, 32);
-            for (int i = 0; i < 3; i++)
-                for (int l = 0; l < 2; l++) {
-                    auto f = _mm256_load_si256((const __m256i *)(split[i][l] + k));
-                    auto a = _mm256_mul_epi32(f, x), b = _mm256_mul_epi32(_mm256_srli_epi64(f, 32), y);
-                    acc[i][l] = _mm256_add_epi64(acc[i][l], _mm256_add_epi64(a, b));
+        __m256i acc[3][4]{}, bias{};
+        for (int k = 0; k < D; k += 16) {
+            auto x = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)(r.data() + k)));
+            bias = _mm256_add_epi32(bias, _mm256_madd_epi16(x, _mm256_set1_epi16(1)));
+            for (int i = 0; i < 3; ++i)
+                for (int l = 0; l < 4; ++l) {
+                    auto a = _mm256_load_si256((const __m256i *)(split[i][l] + k));
+#if defined(__AVXVNNI__)
+                    acc[i][l] = _mm256_dpwssd_avx_epi32(acc[i][l], x, a);
+#elif defined(__AVX512VNNI__) && defined(__AVX512VL__)
+                    acc[i][l] = _mm256_dpwssd_epi32(acc[i][l], x, a);
+#else
+                    acc[i][l] = _mm256_add_epi32(acc[i][l], _mm256_madd_epi16(x, a));
+#endif
                 }
         }
-        auto sum = [](__m256i x) { return x[0] + x[1] + x[2] + x[3]; };
+        auto sum = [](__m256i v) {
+            auto x = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1));
+            x = _mm_add_epi32(x, _mm_srli_si128(x, 8));
+            return _mm_cvtsi128_si32(_mm_add_epi32(x, _mm_srli_si128(x, 4)));
+        };
+        auto high = i128(sum(bias)) * (i128(1) << 60);
         auto join = [&](int i) {
-            return fromSigned(sum(acc[i][0]) + i128(sum(acc[i][1])) * (1ll << 31));
+            i128 t = high;
+            for (int l = 0; l < 4; l++)
+                t += i128(sum(acc[i][l])) * (i128(1) << (15 * l));
+            return fromSigned(t);
         };
         return {join(0), join(1), join(2)};
     }
@@ -182,12 +198,20 @@ struct Point {
         par(parts.size(), [&](int chunk) {
             F total{};
             for (int i = chunk * 32; i < std::min((chunk + 1) * 32, key.n / D); i++) {
-                auto src = key.a.data() + i * size;
+#ifdef VERIFIER_ONLY
+                const bool narrow = key.step == 0;
+#else
+                constexpr bool narrow = false;
+#endif
+                auto src = key.a.data() + i * (narrow ? size / 2 : size);
+                auto packed = reinterpret_cast<const u32 *>(src);
                 u64 r[6]{};
 #ifdef __AVX512IFMA__
                 __m512i acc[6]{};
                 for (int k = 0; k < size; k += 8) {
-                    auto word = _mm512_loadu_si512(src + k);
+                    auto word = narrow
+                        ? _mm512_cvtepu32_epi64(_mm256_loadu_si256((const __m256i *)(packed + k)))
+                        : _mm512_loadu_si512(src + k);
 #pragma GCC unroll 3
                     for (int j = 0; j < limbs; j++) {
                         auto x = word & _mm512_set1_epi64(radix - 1);
@@ -203,7 +227,9 @@ struct Point {
 #elif defined(__AVX2__)
                 __m256i acc[6]{};
                 for(int k=0;k<size;k+=4) {
-                    auto word=_mm256_loadu_si256((const __m256i *)(src+k));
+                    auto word = narrow
+                        ? _mm256_cvtepu32_epi64(_mm_loadu_si128((const __m128i *)(packed + k)))
+                        : _mm256_loadu_si256((const __m256i *)(src + k));
 #pragma GCC unroll 3
                     for(int j=0;j<limbs;j++) {
                         auto x=word&_mm256_set1_epi64x(radix-1);
@@ -221,7 +247,7 @@ struct Point {
                 for(int k=0;k<size;k++)
                     for(int j=0;j<limbs;j++)
                         for(int l=0;l<6;l++)
-                            r[l]+=limb(src[k],j)*dual[(j*size+k)/8].digit[l][k%8];
+                            r[l]+=limb(narrow ? packed[k] : src[k],j)*dual[(j*size+k)/8].digit[l][k%8];
 #endif
                 auto join = [&](int j) { return reduce(r[j] + (u128(r[j + 1]) << 31)); };
                 F value{join(0), join(2), join(4)}, wt{};
@@ -268,9 +294,10 @@ struct Point {
     // and the height. Rank 7 and rank 20 both require multiple tiles.
     template <class Layers>
     F images(const Layers &before, const Carry &prev, const vector<F> &w, const Fold *alpha, int blocks,
-             int offset) const {
+             const Layers &current) const {
         int size = int(w.size()) / limbs;
-        int nd = size == CW ? 1 : b == 8 ? 5 : 3;
+        int nd = size == CW ? 1 : b == 8 ? imageDigits(last) : 3;
+        int imageRadix = b == 8 ? imageBits(last) : b;
         int span = 1 << std::countr_zero(unsigned(size * nd));
         Tile tile(*this, span);
         int runs = size * nd / span;
@@ -287,7 +314,7 @@ struct Point {
             Eval z{};
             for (int j = std::max(base, start * nd); j < std::min(base + span, (start + D) * nd); j++)
                 z[j / nd - start] =
-                    z[j / nd - start] + mulbase(tile.lo[j - base], 1ull << (b * (j % nd)));
+                    z[j / nd - start] + mulbase(tile.lo[j - base], 1ull << (imageRadix * (j % nd)));
             correlate(z.data(), w.data() + start, part[task].data());
         });
         for (int i = 0; i < runs * n; i++)
@@ -302,10 +329,10 @@ struct Point {
             wc.resize(prev.c.size() * runs);
             par(prev.c.size(), [&](int j) {
                 for (int l = 0; l < runs; l++)
-                    wc[j * runs + l] = imageDot[l](prev.c[j]);
+                    wc[(j % blocks * runs + l) * T + j / blocks] = imageDot[l](prev.c[j]);
             });
         }
-        int colIdx = 0;
+        int colIdx = 0, offset = (!compactWire && b == 8), table = offset;
         F total{};
         for (auto &m : before.list) {
             vector<F> part(ceildiv(m.count, 64));
@@ -315,11 +342,19 @@ struct Point {
                     for (int l = 0; l < runs; l++) {
                         F v{};
                         if (alpha) {
-                            Dot acc;
-                            for (int j = 0; j < T; j++)
-                                acc.add(wc[(j * blocks + i % blocks) * runs + l],
-                                        alpha->alpha[i / blocks * T + j]);
-                            v = acc.sum();
+                            // Each signed sum has at most 19 byte weights
+                            // times 61-bit limbs. Reduce once per tile.
+                            i128 a = 0, b = 0, c = 0;
+                            auto weights = &alpha->alpha[i / blocks * T];
+                            auto src = &wc[(i % blocks * runs + l) * T];
+                            for (int j = 0; j < T; j++) {
+                                auto z = src[j];
+                                i128 f = weights[j];
+                                a += f * z.a;
+                                b += f * z.b;
+                                c += f * z.c;
+                            }
+                            v = {fromSigned(a), fromSigned(b), fromSigned(c)};
                         } else
                             v = imageDot[l](prev.c[colIdx + i]);
                         t = t + tile.high(offset, i * runs + l) * v;
@@ -330,7 +365,7 @@ struct Point {
             for (auto v : part)
                 total = total - v;
             colIdx += m.count;
-            offset += ceildiv(m.count * size * nd, h);
+            offset += current.list[table++].count;
         }
         return total;
     }

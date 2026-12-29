@@ -1,10 +1,6 @@
 //! Shared Ajtai matrix in the NTT basis of F_p[X]/(X^256+1).
 //! The last twenty rings of each column are independent short blinders.
-use crate::{
-    field::*,
-    gaussian::{Masks, Width},
-    transcript::*,
-};
+use crate::{field::*, transcript::*};
 use rayon::prelude::*;
 pub const D: usize = 256;
 pub const RANK: usize = 7;
@@ -18,7 +14,13 @@ pub type Image = Vec<u64>;
 pub fn pad(n: usize) -> usize {
     n.next_multiple_of(D)
 }
+#[cfg(target_arch = "wasm32")]
+pub fn hide(_: &mut Vec<i64>) {
+    unreachable!("prover only")
+}
+#[cfg(not(target_arch = "wasm32"))]
 pub fn hide(a: &mut Vec<i64>) {
+    use crate::gaussian::{Masks, Width};
     let n = a.len();
     a.resize(n + BLIND, 0);
     Masks::new().fill_discrete_gaussian(&mut a[n..], Width::BASE);
@@ -50,7 +52,7 @@ pub fn ntt(x: &[i64]) -> [u64; D] {
     }
     a
 }
-fn transpose(a: &mut [F]) {
+pub(crate) fn transpose(a: &mut [F]) {
     let z = twiddles();
     for k in (0..8).rev() {
         let d = 128 >> k;
@@ -103,6 +105,16 @@ impl Key {
         map.lock().unwrap().insert(seed, a.clone());
         Self { n, seed, a }
     }
+    #[cfg(target_arch = "wasm32")]
+    pub fn verifier(label: &str, n: usize) -> Self {
+        let seed = Self::derive_seed(label, n);
+        Self {
+            n,
+            seed,
+            a: crate::cached_matrix(seed, n * RANK, matrix),
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn verifier(label: &str, n: usize) -> Self {
         let seed = Self::derive_seed(label, n);
         Self {
@@ -120,6 +132,7 @@ impl Key {
     }
     /// Stream the `8192`-word BLAKE3 key stripes directly into per-worker `u128`
     /// accumulators without allocating the multi-megabyte key matrix on the verifier.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn contract(&self, weights: &[F]) -> Vec<F> {
         assert_eq!(weights.len(), self.n / D);
         let total = self.n * RANK;
@@ -194,6 +207,10 @@ impl Key {
         }
         total_out
     }
+    #[cfg(target_arch = "wasm32")]
+    pub fn contract(&self, weights: &[F]) -> Vec<F> {
+        crate::simd::contract(&self.a, weights)
+    }
     pub fn commit(&self, x: &[i64]) -> Image {
         self.commit_digits(x, false)
     }
@@ -243,6 +260,7 @@ impl Key {
 // space and pointwise multiplication on commitments.
 pub struct Challenge {
     pub terms: Vec<(usize, i64)>,
+    #[cfg(not(target_arch = "wasm32"))]
     pub freq: [u64; D],
 }
 impl Challenge {
@@ -250,6 +268,23 @@ impl Challenge {
     pub fn draw(r: &mut Coins) -> Self {
         Self::batch(r, 1).pop().unwrap()
     }
+    #[cfg(target_arch = "wasm32")]
+    pub fn batch(r: &mut Coins, k: usize) -> Vec<Self> {
+        (0..k)
+            .map(|_| Self {
+                terms: Self::sparse(r).0,
+            })
+            .collect()
+    }
+    #[cfg(target_arch = "wasm32")]
+    pub fn frequency(&self) -> [u64; D] {
+        let mut a = [0; D];
+        for &(i, x) in &self.terms {
+            a[i] = x;
+        }
+        ntt(&a)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn batch(r: &mut Coins, k: usize) -> Vec<Self> {
         // Preserve transcript consumption order, then transform independently.
         let draws: Vec<_> = (0..k).map(|_| Self::sparse(r)).collect();
@@ -405,7 +440,7 @@ fn projected_model_openings() {
 pub const BLOCK: usize = 256 * D;
 pub struct RootKey {
     base: Key,
-    mix: Vec<u64>,
+    mix: std::sync::Arc<Vec<u64>>,
 }
 impl RootKey {
     pub fn new(label: &str, n: usize) -> Self {
@@ -415,7 +450,7 @@ impl RootKey {
         h.update(&(n as u64).to_le_bytes());
         Self {
             base,
-            mix: matrix(h.finalize().as_bytes(), C * n.div_ceil(BLOCK)),
+            mix: matrix(h.finalize().as_bytes(), C * n.div_ceil(BLOCK)).into(),
         }
     }
     pub fn verifier(label: &str, n: usize) -> Self {
@@ -425,7 +460,10 @@ impl RootKey {
         h.update(&(n as u64).to_le_bytes());
         Self {
             base,
-            mix: matrix(h.finalize().as_bytes(), C * n.div_ceil(BLOCK)),
+            #[cfg(not(target_arch = "wasm32"))]
+            mix: matrix(h.finalize().as_bytes(), C * n.div_ceil(BLOCK)).into(),
+            #[cfg(target_arch = "wasm32")]
+            mix: crate::cached_matrix(*h.finalize().as_bytes(), C * n.div_ceil(BLOCK), matrix),
         }
     }
     pub fn commit(&self, x: &[i64], sparse: bool) -> Image {
@@ -545,13 +583,51 @@ impl RootKey {
                 }
             }
         }
+        #[cfg(target_arch = "wasm32")]
+        let [u0, v0, u1, v1] = {
+            let mut mid = middle;
+            mid.rotate_left(start % B);
+            std::array::from_fn(|bucket| {
+                let l = (if bucket & 2 == 0 { 0 } else { split }).max(if bucket & 1 == 0 {
+                    0
+                } else {
+                    short
+                });
+                let h = (if bucket & 2 == 0 { split } else { B })
+                    .min(if bucket & 1 == 0 { short } else { B })
+                    .min(block_rings);
+                let l = l.min(h);
+                crate::simd::contract(&self.base.a[l * C..h * C], &mid[l..h])
+            })
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let [u0, v0, u1, v1] = self.stream_blocks(block_rings, &middle, start, split, short);
+        let mut result = ZERO;
+        for j in 0..C {
+            let wl = w[j] * low[j % D];
+            let s0 = side_weights[0][j] * (u0[j] + v0[j]) + side_tail[0][j] * u0[j];
+            let s1 = side_weights[1][j] * (u1[j] + v1[j]) + side_tail[1][j] * u1[j];
+            result += wl * (s0 + s1);
+        }
+        result
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn stream_blocks(
+        &self,
+        block_rings: usize,
+        middle: &[F],
+        start: usize,
+        split: usize,
+        short: usize,
+    ) -> [Vec<F>; 4] {
+        const B: usize = BLOCK / D;
         let total_words = block_rings * C;
         let stripes = total_words.div_ceil(8192);
         let workers = rayon::current_num_threads().max(1).min(stripes);
         let per_worker = stripes.div_ceil(workers);
         let seed = self.base.seed;
-        let middle_ref = &middle;
-        let [u0, v0, u1, v1] = (0..workers)
+        (0..workers)
             .into_par_iter()
             .map(|tid| {
                 let s0 = tid * per_worker;
@@ -584,7 +660,7 @@ impl RootKey {
                         let j_st = pos % C;
                         let l = (C - j_st).min(en - pos);
                         let bucket = (usize::from(i >= split) << 1) | usize::from(i >= short);
-                        let [m0, m1, m2] = middle_ref[(start + i) % B].0.map(u128::from);
+                        let [m0, m1, m2] = middle[(start + i) % B].0.map(u128::from);
                         if (m0 | m1 | m2) == 0 {
                             for _ in 0..l {
                                 let _ = rng.base();
@@ -620,15 +696,7 @@ impl RootKey {
                     }
                     a
                 },
-            );
-        let mut result = ZERO;
-        for j in 0..C {
-            let wl = w[j] * low[j % D];
-            let s0 = side_weights[0][j] * (u0[j] + v0[j]) + side_tail[0][j] * u0[j];
-            let s1 = side_weights[1][j] * (u1[j] + v1[j]) + side_tail[1][j] * u1[j];
-            result += wl * (s0 + s1);
-        }
-        result
+            )
     }
 }
 

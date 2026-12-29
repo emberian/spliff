@@ -28,7 +28,7 @@ pub fn bitness(
     u: F,
     v: F,
 ) -> Check<sc::End> {
-    if !tr.proving {
+    if !tr.is_proving() {
         return sc::read(tr, ZERO, n + 2);
     }
     let sparse = !tr.options.constant_time_zk;

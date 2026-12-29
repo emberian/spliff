@@ -1,0 +1,59 @@
+// Seal before returning to the caller. Independent prefix keys preserve
+// message order across projection, sumcheck and reset challenges.
+struct Opening {
+    Coins coins;
+    vector<Prefix> list;
+    Digits data;
+    static constexpr int rootBytes = Root * 64 * 36 / 8;
+    template <class T> void append(bool prove, const T *x, int n, int offset, int bound, u8 *encoded) {
+        require(n > 0 && n % 64 == 0 && list.size() < 64 && (bound == 128 || bound == 512));
+        int start = list.empty() ? 0 : list.back().start + list.back().len;
+        int len = n + 64 * Blind;
+        require(len / 64 <= 2048);
+        auto &p =
+            list.emplace_back(Prefix{int(list.size()), start, len, bound, offset, Image(Root * 64)});
+        if (prove) {
+            Coins::Scope scope(&coins);
+            data.resize(start + len);
+            auto dst = data.data() + start;
+            for (int j = 0; j < n; j++) {
+                invariant(std::abs(i64(x[j])) <= bound);
+                dst[j] = x[j];
+            }
+            randomize(dst + n, 64 * Blind);
+            p.root = commit(p.id, dst, 1, len / 64, Root, false);
+            BitWriter out;
+            out.put_u36_vec(p.root.data(), p.root.size());
+            invariant(out.buf.size() == rootBytes);
+            std::memcpy(encoded, out.buf.data(), rootBytes);
+        } else {
+            BitReader in(encoded, rootBytes);
+            require(in.get_u36_vec(p.root.data(), p.root.size()) && in.at_exact_end());
+        }
+    }
+    template <class F>
+    int finish(bool prove, Seed seed, std::span<const F> q, const F &target, vector<u8> &buf,
+               size_t &pos) {
+        static_assert(sizeof(F) == 3 * sizeof(u64));
+        require(!list.empty() && pos <= buf.size());
+        Coins::Scope scope(prove ? &coins : nullptr);
+        Wire io(prove, true, seed.data(), prove ? nullptr : buf.data() + pos, buf.size() - pos);
+        for (const auto &p : list) {
+            io.tr.put(p.id);
+            io.tr.put(p.len);
+            io.tr.put(p.bound);
+            io.tr.put(p.offset);
+        }
+        Bridge bridge(io, data, list, reinterpret_cast<const u64 *>(q.data()),
+                      reinterpret_cast<const u64 *>(&target), int(q.size()));
+        io.profile("weights");
+        cascade(io, bridge);
+        if (prove) {
+            require(pos == buf.size());
+            buf.insert(buf.end(), io.out.buf.begin(), io.out.buf.end());
+        } else
+            require(io.in.at_exact_end());
+        pos = buf.size();
+        return io.attempts;
+    }
+};

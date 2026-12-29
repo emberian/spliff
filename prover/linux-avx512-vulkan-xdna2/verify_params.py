@@ -1,352 +1,405 @@
 #!/usr/bin/env python3
-"""Lattice estimate for the compact commitment parameters. Exits 1 below target.
+"""Check the compiled Linux Q36 profile using integer arithmetic.
 
-Reads the constants from src/, rebuilds the wire layout (checked against
-every proof length in the result CSVs) and estimates each commitment layer:
-
-  binding  Module-SIS in the l2 norm over p = 2^61 - 1, as SVP in the q-ary
-           lattice under the geometric series assumption, with the Chen
-           root-Hermite factor.
-  hiding   leftover hash lemma on the blind suffix where it applies,
-           otherwise Module-LWE by the primal uSVP estimate (Alkim et al.).
-
-Core-SVP exponents: 0.292 b classical, 0.265 b quantum (Laarhoven) and
-0.257 b quantum (Chailloux-Loyer). The gate uses 0.257 b.
-
-These are hardness estimates for stated norms. The protocol has no
-extraction proof, so only the terminal norm is one the verifier enforces.
-The others are stipulated below and printed as such.
+Only displayed logarithms use floating point. See the shared-block formulas in
+paper/measurements.py and the response inequalities in section 5 of the paper.
+No inference about hardness, extraction or a hidden witness is made here.
 """
+
 import argparse
 import csv
-import itertools
 import math
-import re
-import sys
+import subprocess
 from pathlib import Path
+from typing import NamedTuple
 
 HERE = Path(__file__).resolve().parent
-LOG_Q = math.log2(2**61 - 1)
-CLASSICAL, LAARHOVEN, CHAILLOUX_LOYER = 0.292, 0.265, 0.257
-TARGET_BITS = 135        # every opening
-TARGET_STAGE1_BITS = 275  # before a square-root rewinding loss
-LOG_BETA_STEP = 38.0     # stipulated l2 extraction norm of one opening
-LOG_BETA_UNIQ = 39.0     # two such openings of one stage-1 commitment
-LHL_SLACK_BITS = 256     # 2 * 128 for the leftover hash lemma
-PROOF_LIMIT = 96_000
-LLL_LOG_DELTA = math.log2(1.0219)
-SHAPES = {"sha16": (27136, 16384), "sha64": (27136, 65536),
-          "simon": (17408, 65536), "blake3": (18688, 65536)}
-# A layout that meets the gates, found by --search. Heights, pad rings, terms.
-CANDIDATE = dict(height=[65536, 65536, 131072, 32768, 16384, 16384, 20480],
-                 pad=32, terms=22, bank_pairs=29)
+ARITIES = (256, 1024)
 
 
-def log2_delta(b):
-    """Chen (2013). The formula is not meaningful below b = 50."""
-    return math.log2((math.pi * b) ** (1 / b) * b / (2 * math.pi * math.e)) / (2 * (b - 1))
+class Layer(NamedTuple):
+    height: int
+    stride: int
+    width: int
+    image_digits: int
+    field_digits: int
+    planes: int
+    lift_digits: int
 
 
-def shortest(n, m, log_delta):
-    """log2 of the shortest vector reduction reaches in {x : Ax = 0 mod q}."""
-    d = min(m, max(n + 1, round(math.sqrt(n * LOG_Q / log_delta))))
-    return min((t - 1) * log_delta + n * LOG_Q / t
-               for t in {d, max(n + 1, d - 1), min(m, d + 1)})
+def check(ok, message):
+    if not ok:
+        raise ValueError(message)
 
 
-def sis_blocksize(n, m, log_beta):
-    """Smallest BKZ block size that finds a kernel vector of norm beta.
-
-    0 when LLL already does, 1 when some block size under 50 does."""
-    if log_beta >= LOG_Q or shortest(n, m, LLL_LOG_DELTA) <= log_beta:
-        return 0
-    lo, hi = 50, 1 << 14
-    if shortest(n, m, log2_delta(lo)) <= log_beta:
-        return 1  # between LLL and the range of the formula
-    while hi - lo > 1:
-        mid = (lo + hi) // 2
-        lo, hi = (lo, mid) if shortest(n, m, log2_delta(mid)) <= log_beta else (mid, hi)
-    return hi
-
-
-def lwe_blocksize(secret, samples, sigma, log_q=LOG_Q):
-    """Primal uSVP: sigma sqrt(b) <= delta^(2b-d-1) q^(m/d), d = m + secret + 1."""
-    def breaks(b):
-        ld = log2_delta(b)
-        best = int(math.sqrt(log_q * (secret + 1) / ld)) - secret - 1
-        for m in {samples, max(1, min(samples, best)), max(1, min(samples, best + 1))}:
-            d = m + secret + 1
-            if b <= d and math.log2(sigma * math.sqrt(b)) <= (2 * b - d - 1) * ld + log_q * m / d:
-                return True
-        return False
-    for b in range(50, 1 << 13):
-        if breaks(b):
-            return b
-    return 1 << 13
+def compiled(k):
+    target = f"build/profile{k}"
+    subprocess.run(["make", "--no-print-directory", "-s", target], cwd=HERE, check=True)
+    data = subprocess.check_output([HERE / target], cwd=HERE, text=True)
+    p, layers, work = {}, [], {}
+    for line in data.splitlines():
+        name, *values = line.split()
+        if name == "layer":
+            layers.append(Layer(*map(int, values)))
+        elif name == "work":
+            work[values[0]] = tuple(map(int, values[1:]))
+        else:
+            check(name not in p and len(values) == 1, line)
+            p[name] = int(values[0])
+    check(p["K"] == k and len(layers) == 6, "profile selection")
+    check(set(work) == {"sha16", "sha64", "blake3", "simon"}, "workload list")
+    return p, layers, work
 
 
-def self_test():
-    """Published Core-SVP block sizes: Kyber round 3 and Falcon forgery."""
-    lq = math.log2(3329)
-    cases = [(lwe_blocksize(512, 512, math.sqrt(1.5), lq), 406),
-             (lwe_blocksize(768, 768, 1.0, lq), 625),
-             (lwe_blocksize(1024, 1024, 1.0, lq), 877)]
-    global LOG_Q
-    saved, LOG_Q = LOG_Q, math.log2(12289)
-    cases += [(sis_blocksize(512, 1024, math.log2(5833.9)), 411),
-              (sis_blocksize(1024, 2048, math.log2(8382.4)), 952)]
-    LOG_Q = saved
-    for got, want in cases:
-        if abs(got - want) > 0.012 * want:
-            sys.exit(f"estimator self-test: block size {got}, published {want}")
-
-
-def constants(src):
-    """Evaluate the integer constexpr definitions the layout depends on."""
-    env = {}
-    text = {name: (src / name).read_text() for name in
-            ("common.hpp", "opening.hpp", "ring.hpp", "cascade.hpp", "gaussian.hpp", "circuit.hpp")}
-
-    def take(name, pattern, **extra):
-        m = re.search(pattern, text[name])
-        if not m:
-            sys.exit(f"{name}: expected /{pattern}/")
-        for part in re.split(r",(?![^(]*\))", m[1]):
-            key, expr = part.split("=", 1)
-            env[key.strip()] = eval(expr.replace("i64(", "("), {}, {**env, **extra})
-
-    take("common.hpp", r"constexpr int (H=65536, L=256, R=256)\b")
-    take("opening.hpp", r"constexpr int (Sigma = \d+);")
-    take("ring.hpp", r"constexpr int (D = \d+, rank = \d+, width = D \* rank);")
-    take("ring.hpp", r"constexpr int (last = \d+);")
-    m = re.search(r"constexpr int height\[\] = \{([^}]*)\};", text["ring.hpp"])
-    env["height"] = [eval(x, {}, env) for x in m[1].split(",")]
-    take("ring.hpp", r"constexpr int (pad = [^;]*terms = \d+);")
-    take("ring.hpp", r"constexpr i64 (variance = [^;]*);")
-    take("cascade.hpp", r"static constexpr int (bankSize = [^;]*);")
-    # Facts read off the code rather than evaluated. Fail if it has moved on.
-    for name, needle in (("ring.hpp", "x = (u8(x) & 15) - 8;"),
-                         ("gaussian.hpp", "3 * sq <= 4 * i128(variance) * responseN"),
-                         ("gaussian.hpp", "vector<u8> packed(responseN / 2 * 7);"),
-                         ("cascade.hpp", "vector<i8> random((responseN - h) * n);"),
-                         ("ring.hpp", "inline int bits(int i) { return i == last ? 8 : 16; }"),
-                         ("common.hpp", "T=K==256?18:19"),
-                         ("circuit.hpp", "17408"), ("circuit.hpp", "18688"), ("circuit.hpp", "27136")):
-        if needle not in text[name]:
-            sys.exit(f"{name}: no longer contains {needle!r}; update this script")
-    assert len(env["height"]) == env["last"] + 1
-    return dict(H=env["H"], R=env["R"], D=env["D"], rank0=env["rank"], rank=env["rank"],
-                height=env["height"], pad=env["pad"] // env["D"], blind=env["blind"] // env["D"],
-                terms=env["terms"], bank_pairs=(env["bankSize"] - 1) // 2, variance=env["variance"],
-                response_bits=28)
+def ceildiv(n, d):
+    return (n + d - 1) // d
 
 
 def lg(n):
     return (n - 1).bit_length()
 
 
-def layout(p, work, K, fast, commitments=True):
-    """Columns and digits per layer and proof bytes, in the order cascade.hpp binds."""
-    H, D, R, height = p["H"], p["D"], p["R"], p["height"]
-    last = len(height) - 1
-    n, instances = SHAPES[work]
-    m = n * instances // K
-    blocks, T = -(-m // H), 18 if K == 256 else 19
-    digits = lambda step: 8 if step == last else 4
-    width = lambda step: D * (p["rank0"] if step == 0 else p["rank"])
-    cols, total = [0] * (last + 1), [0] * (last + 1)
+def algebra(p, layers):
+    k, h = p["K"], p["H"]
+    check(h == 65536 and p["R"] == 256 and p["projection_sq"] == 1296 * h, "block")
+    check((p["T"], p["block_rank"]) == {256: (18, 7), 1024: (19, 8)}[k], "arity")
+    check((p["p1"], p["p2"]) == (2147483137, 2147478017), "B4 primes")
+    q4 = p["p1"] * p["p2"]
+    n4 = p["block_degree"] * p["block_rank"]
+    check(
+        p["block_degree"] == 256 and n4 == p["block_width"] == layers[0].width // 2,
+        "B4 dimension",
+    )
+    beta0 = math.isqrt(h - 1) + 1
+    check(p["zmax"] == 127 * k, "fold range")
+    col = p["zmax"] * beta0
+    uniq = 4 * 254 * col
+    cons = (1 + 2 * p["zmax"]) * col
+    check(0 < uniq < q4 and 0 < cons < q4, "B4 radii")
+    print(
+        f"K={k} B4 n_sis={n4} log2_q={math.log2(q4):.9f} "
+        f"log2_beta_uniq={math.log2(uniq):.6f} log2_beta_cons={math.log2(cons):.6f}"
+    )
 
-    def bind(step, length):
-        count = -(-length // height[step])
-        cols[step] += count
-        total[step] += length
-        if step < last:
-            bind(step + 1, count * width(step) * digits(step + 1))
-
-    bank = 2 * p["bank_pairs"] + 1
-    bind(last, bank * last * 24)
-    cols[0] = total[0] = K * blocks
-    total[0] *= H
-    bind(1, K * blocks * width(0) * 4)
-    rounds = lg(m) + (lg(K) if fast else 0) + 1
-    bind(1, blocks * K * R + (0 if fast else 2 * K * K) + 12 * (2 * rounds + 3))
-    bind(1, (K if fast else T) * blocks * D * 12)
-    bind(1, H * 3)
-    size = 32 + 24 + 48 * rounds + 72 + 24 + 48 * lg(H // D)
-    for step in range(1, last):
-        linear = lg(height[step] // D) + lg(D) + lg(cols[step])
-        if 2 * linear > bank:
-            return None
-        size += 24 + 48 * linear
-        bind(step + 1, cols[step] * D * 3 * digits(step + 1))
-        bind(step + 1, height[step] * (5 if step + 1 == last else 3))
-    active = height[last] + p["pad"] * D
-    response = active + 2 * p["terms"] * D + p["blind"] * D
-    if lg(active // D) + lg(D) + lg(cols[last]) > p["terms"]:
-        return None
-    size += 48 * (lg(active // D) + lg(D) + lg(cols[last]))
-    size += cols[last] * (2 * D * 24 + (width(last) * 8 if commitments else 0))
-    size += 32 + -(-response * p["response_bits"] // 8)
-    return dict(bytes=size, cols=cols, digits=total, response=response)
-
-
-CASES = [(w, k, f) for w in SHAPES for k in (256, 1024) for f in (False, True)]
-
-
-def worst(p, **kw):
-    runs = [layout(p, *case, **kw) for case in CASES]
-    return None if None in runs else max(runs, key=lambda r: r["bytes"])
-
-
-def check_records(p):
-    """The layout must reproduce every recorded proof length."""
-    seen = 0
-    for name in ("rx6750xt.csv", "zen5-vulkan.csv", "zen5-cpu.csv"):
-        path = HERE / name
-        if not path.exists():
-            continue
-        for row in csv.DictReader(path.open()):
-            got = layout(p, row["work"], int(row["K"]), row["arm"] == "fastbool")["bytes"]
-            if got != int(row["bytes"]):
-                sys.exit(f"{name}: {row['work']} K={row['K']} {row['arm']} has {row['bytes']} bytes, layout gives {got}")
-            seen += 1
-    return seen
-
-
-def bits(b):
-    if b < 50:
-        return "broken by LLL" if b == 0 else "broken below b=50"
-    return f"b={b}: {CHAILLOUX_LOYER * b:.0f} / {LAARHOVEN * b:.0f} / {CLASSICAL * b:.0f}"
-
-
-def terminal_norm(p, response):
-    """log2 of the l2 bound the verifier places on one response."""
-    return 0.5 * math.log2(4 / 3 * p["variance"] * response)
-
-
-def hiding(p):
-    """Each terminal image is A_blind r + (the rest), r uniform signed bytes."""
-    D, width, blind = p["D"], p["D"] * p["rank"], p["blind"] * p["D"]
-    if 8 * blind >= LOG_Q * width + LHL_SLACK_BITS:
-        return None, f"statistical: {8 * blind} blind bits against {LOG_Q * width:.0f} image bits"
-    sigma = math.sqrt((256**2 - 1) / 12)
-    b = lwe_blocksize(blind - width, width, sigma)
-    return b, f"MLWE, {blind - width} secret and {width} error bytes, {bits(b)}"
+    q, d, slots = p["q"], p["D"], p["slots"]
+    check(q == 2**36 - 303 and q % 32 == 17, "Q36 modulus")
+    check(d == 64 and slots == p["degree"] == 8 and d == slots * p["degree"], "slots")
+    check(
+        pow(p["omega"], slots, q) == q - 1
+        and pow(q, 8, 128) == 1
+        and pow(q, 4, 128) != 1,
+        "root and order",
+    )
+    # The two-column challenge has magnitudes up to three.
+    check(all(slots**4 * b**slots < q for b in (2, 4, 6)), "unit bound")
+    n = d * p["rank"]
+    check(
+        n == p["width"] == 1280 and all(a.width == n for a in layers[1:]),
+        "Q36 dimension",
+    )
+    check(p["limbs"] == 3 and p["radix"] ** p["limbs"] == 2**36, "carry limbs")
+    for i, a in enumerate(layers):
+        check(
+            a.height % d == a.stride % d == 0 and 0 < a.height <= a.stride <= 2048 * d,
+            f"layer {i} ring count",
+        )
+    check(
+        p["blind"] % d == 0
+        and p["m_eq"] == p["rank"] + 2 * 3
+        and p["m_mlwe"] == 10
+        and p["blind"] // d >= p["m_eq"] + p["m_mlwe"],
+        "m_blind >= m_eq + m_mlwe",
+    )
+    count = layers[-1].height + p["pad"] + 2 * p["terms"] * d + p["blind"]
+    check(count == p["response"] == layers[-1].stride, "response length")
+    var = p["variance"]
+    check(
+        (p["base_sigma"], p["scale"]) == (16384, 8192)
+        and var == p["base_sigma"] ** 2 * (p["scale"] ** 2 + 1),
+        "CDT variance",
+    )
+    check(
+        p["shift_sq"] == var // 144
+        and p["at_limit"] == 1
+        and p["negative"] == p["over_limit"] == 0,
+        "sigma >= 12 * ||shift||_2",
+    )
+    check(
+        p["coord_sq"] == 14**2 * var
+        and 4 * p["coord_sq"] < q * q
+        and p["coord_sq"] < 2**62,
+        "14 sigma and signed wire bounds",
+    )
+    check(
+        p["norm_sq"] == 4 * var * count // 3 and 4 * p["norm_sq"] < q * q,
+        "two bounded responses",
+    )
+    print(
+        f"  Q36 v6 n_sis={n} log2_q={math.log2(q):.9f} "
+        f"log2_beta_response={math.log2(p['norm_sq']) / 2:.6f} "
+        f"log2_beta_difference={math.log2(4 * p['norm_sq']) / 2:.6f}"
+    )
+    print(
+        f"  m_blind={p['blind'] // d} m_eq={p['m_eq']} m_mlwe={p['m_mlwe']} "
+        f"leaf_rings={count // d} variance={var} max_shift_sq={p['shift_sq']}"
+    )
 
 
-def report(p, label):
-    D, H = p["D"], p["H"]
-    run = worst(p)
-    last = len(p["height"]) - 1
-    need = math.ceil(TARGET_BITS / CHAILLOUX_LOYER)
-    need0 = math.ceil(TARGET_STAGE1_BITS / CHAILLOUX_LOYER)
-    ok = True
-    print(f"\n== {label} ==")
-    print(f"stage-1 rank {p['rank0']} (n_SIS = {p['rank0'] * D}), outer rank {p['rank']} (n_SIS = {p['rank'] * D}), "
-          f"heights {p['height']}, blind {p['blind']} rings")
-    print("binding, as 'b: PQ 0.257b / PQ 0.265b / classical 0.292b':")
-    b = sis_blocksize(p["rank0"] * D, H, LOG_BETA_UNIQ)
-    ok &= b >= need0
-    print(f"  stage 1, stipulated uniqueness norm 2^{LOG_BETA_UNIQ:g}: {bits(b)}  (need b >= {need0})")
-    for step in range(1, last):
-        b = sis_blocksize(p["rank"] * D, p["height"][step], LOG_BETA_STEP)
-        ok &= b >= need
-        print(f"  hop {step}, height {p['height'][step]}, stipulated norm 2^{LOG_BETA_STEP:g}: {bits(b)}  (need b >= {need})")
-    z = terminal_norm(p, run["response"])
-    b = sis_blocksize(p["rank"] * D, run["response"], z + 1)
-    ok &= b >= need
-    print(f"  terminal, {run['response']} coordinates, two accepted responses differ by at most 2^{z + 1:.1f}: {bits(b)}")
-    b = sis_blocksize(p["rank"] * D, run["response"], LOG_BETA_STEP)
-    ok &= b >= need
-    print(f"  terminal, stipulated norm 2^{LOG_BETA_STEP:g}: {bits(b)}")
-    relaxed = z + 1 + math.log2(2 * 15 * D)
-    print(f"  terminal, if extraction also pays the challenge difference (2^{relaxed:.1f}): "
-          f"{bits(sis_blocksize(p['rank'] * D, run['response'], relaxed))}  (not gated)")
-    b, text = hiding(p)
-    ok &= b is None or b >= need
-    print(f"hiding of each terminal image: {text}")
-    sizes = [layout(p, *case)["bytes"] for case in CASES]
-    ok &= max(sizes) < PROOF_LIMIT
-    print(f"proof bytes over the 16 cases: {min(sizes):,} to {max(sizes):,}  (limit {PROOF_LIMIT:,}); "
-          f"{run['cols'][last]} terminal images of {p['rank'] * D * 8:,} bytes")
-    return ok, run
+def wire(p, layers, m, blocks, fast):
+    k, h, d = p["K"], p["H"], p["D"]
+    last = len(layers) - 1
+    cols = [0] * len(layers)
+    prefixes = []
+    check(blocks == ceildiv(m, h), "B4 block count")
+    cols[0] = k * blocks
+    bank = (last - 1) * p["bank_size"] + 2 * lg(h // d) + 1
+    check(bank == p["bank_fields"] == 249, "bank packing")
+    check(
+        (p["image_bits"], layers[-1].image_digits, layers[-1].planes) == (9, 4, 4),
+        "final image and integer digit counts",
+    )
+
+    def bind(i, length, image=False):
+        if i == last and not cols[i]:
+            length += 24 * bank
+        if i == last:
+            prefixes.append((ceildiv(length, d), 512 if image else 128))
+        n = ceildiv(length, layers[i].height)
+        cols[i] += n
+        if i < last:
+            bind(i + 1, n * layers[i].width * layers[i + 1].image_digits, True)
+
+    rounds = lg(m) + (lg(k) if fast else 0) + 1
+    bind(1, cols[0] * layers[0].width)
+    bind(1, cols[0] * p["R"] + (0 if fast else 2 * k * k) + 12 * (2 * rounds + 3))
+    size = 32 + 24 + 48 * rounds + 72 + 24 + 48 * lg(h // d)
+    for i, a in enumerate(layers[:-1]):
+        child = layers[i + 1]
+        count = cols[i] if i or fast else blocks * p["T"]
+        if i:
+            r = lg(a.height) + lg(count)
+            check(2 * r + 1 <= p["bank_size"], f"mask pairs at layer {i}")
+            size += 24 + 48 * r
+        if i + 1 == last:
+            check(
+                count * d * 8 * 32768 < 127 * 256 ** (child.planes - 1),
+                "balanced fold digits",
+            )
+        bind(i + 1, count * d * 3 * child.field_digits)
+        bind(i + 1, a.height * child.planes + a.width * p["limbs"] * child.lift_digits)
+    check(len(prefixes) == 12 and cols[-1] in (20, 21), "prefix schedule")
+    # The reference profile follows the same schedule up to this point.
+    # Count its materialized images, evaluations and fixed-width response.
+    n = cols[-1]
+    r = lg((layers[-1].height + p["pad"]) // d) + lg(d) + lg(n)
+    check(r <= p["terms"], "reference terminal masks")
+    reference = size + 48 * r + n * (p["width"] * 36 // 8 + d * 24) + d * 24
+    reference += 32 + p["response"] * 4
+    return size, prefixes, reference
 
 
-def cost(p, run):
-    """Ring products to commit, layer-1 table size and verifier key bytes."""
-    D = p["D"]
-    last = len(p["height"]) - 1
-    first = run["digits"][0] // D * p["rank0"]
-    rest = sum(run["cols"][s] * p["height"][s] // D * p["rank"] for s in range(1, last))
-    strides = p["height"][:last] + [run["response"]]
-    key = sum(n * (p["rank0"] if i == 0 else p["rank"]) * 8 for i, n in enumerate(strides))
-    return first, rest, run["cols"][1] * p["H"], key
+class Bounds(NamedTuple):
+    fixed: int
+    upper: int
+    rings: int
+    shift_sq: int
+    variance: int
 
 
-def minimal(p):
-    """Smallest ranks and blind suffix that meet the gates, for a given layout."""
-    D, H = p["D"], p["H"]
-    q = dict(p)
-    q["rank0"] = next(r for r in range(1, 200)
-                      if sis_blocksize(r * D, H, LOG_BETA_UNIQ) >= math.ceil(TARGET_STAGE1_BITS / CHAILLOUX_LOYER))
-    q["rank"] = next(r for r in range(1, 200)
-                     if sis_blocksize(r * D, 8192, LOG_BETA_STEP) >= math.ceil(TARGET_BITS / CHAILLOUX_LOYER))
-    sigma = math.sqrt((256**2 - 1) / 12)
-    width = q["rank"] * D
-    q["blind"] = next(r for r in range(q["rank"] + 1, 400)
-                      if lwe_blocksize(r * D - width, width, sigma) >= math.ceil(TARGET_BITS / CHAILLOUX_LOYER))
-    return q
+def schedule(p, size, prefixes):
+    d, q = p["D"], p["q"]
+    root, blind, leaf = p["prefix_rank"], p["prefix_blind"], p["leaf_rank"]
+    check((root, blind, leaf, p["leaf_blind"]) == (6, 23, 20, 36), "opening ranks")
+    check(
+        blind >= root + p["m_mlwe"] and p["leaf_blind"] >= p["m_eq"] + p["m_mlwe"],
+        "Q36 blind dimensions",
+    )
+    check(
+        (p["wide"], p["den"], p["base"], p["small"]) == (12, 1, 149, 42),
+        "fold parameters",
+    )
+    check(
+        (p["aux"], p["lift_pad"], p["reps"], p["steps"]) == (3, 5, 5, 5), "lift shape"
+    )
+    check(all(0 < n + blind <= 2048 for n, _ in prefixes), "prefix ring count")
+    mass = sum(n * b * d for n, b in prefixes)
+    check(mass <= p["max_mass"] and 2 * mass + 3 < 43 * p["top"], "carry encoding")
+    check(
+        p["max_aux"] == 42 * p["top"] + (85**4 - 1) // 2
+        and 2 * (63 * mass + 128 * p["max_aux"] + 63) < q,
+        "lift range",
+    )
 
-
-def candidate(p):
-    q = minimal({**p, **CANDIDATE})
-    # The masking width follows the shift norm: columns times coordinates.
-    old, new = worst(p), worst(q)
-    grow = new["response"] * new["cols"][-1] / (old["response"] * old["cols"][-1])
-    q["variance"] = p["variance"] * 4 ** max(0, math.ceil(math.log(grow, 4)))
-    q["response_bits"] = p["response_bits"] + max(0, math.ceil(math.log(grow, 4)))
-    return q
-
-
-def search(p, **kw):
-    """Exhaustive over power-of-two inner heights. Slow; confirms CANDIDATE."""
-    best = None
-    for last in (4, 5, 6, 7):
-        for mid in itertools.product([8192, 16384, 32768, 65536, 131072], repeat=last - 2):
-            if any(a < b for a, b in zip(mid, mid[1:])):
-                continue
-            for tail in range(8192, 32769, 1024):
-                q = dict(p, height=[p["H"], p["H"], *mid, tail])
-                run = worst(q, **kw)
-                if run and (best is None or run["bytes"] < best[0]):
-                    best = run["bytes"], q["height"]
-    return best
+    # Send the independently reconstructed prefix lengths to the compiled
+    # Layout and Hop::bound methods. Cross-check every fold in integers.
+    shape = " ".join(f"{n} {b}" for n, b in prefixes)
+    data = subprocess.check_output(
+        [HERE / f"build/profile{p['K']}", "opening"],
+        input=f"{len(prefixes)} {shape}\n",
+        text=True,
+        cwd=HERE,
+    )
+    hops = [line.split() for line in data.splitlines()]
+    check(len(hops) == p["steps"], "compiled schedule")
+    small, digit = d * p["small"] ** 2, d * (p["base"] // 2) ** 2
+    limits = []
+    for n, b in prefixes:
+        limits += [d * b * b] * n + [small] * blind
+    limits += [small] * p["aux"] + [digit] * p["lift_pad"]
+    size += len(prefixes) * root * 288 + p["reps"] * ceildiv(7 * 36, 8)
+    for i, (m, row, dz) in enumerate(
+        ((32, 3210, 3), (12, 1378, 2), (6, 790, 2), (4, 580, 2), (2, 356, 0))
+    ):
+        rank = 5 if dz else leaf
+        h = ceildiv(len(limits), m)
+        slots = lg(h) + 3
+        rounds = slots + lg(m)
+        masks = 5 * ceildiv(2 * rounds if dz else slots + rounds, 8)
+        n = h + (1 if dz else masks + p["leaf_blind"])
+        cm = m * rank * 5 + masks + blind
+        ev = m * 5 + blind
+        check(max(n, cm, ev) <= 2048, "opening ring count")
+        size += rounds * 72
+        sums = [sum(limits[r::h]) for r in range(h)]
+        sums += (
+            [m * small] if dz else [m * digit] * masks + [m * small] * p["leaf_blind"]
+        )
+        shift = var = a = b = 0
+        if dz:
+            size += 2 * root * 288
+            limits = []
+            for total in sums:
+                norm = math.isqrt(row * total - 1) + 1
+                for _ in range(dz - 1):
+                    norm = ceildiv(norm + 8 * (p["base"] // 2), p["base"])
+                limits += [digit] * (dz - 1) + [norm**2]
+            for count in (cm, ev):
+                limits += [digit] * (count - blind) + [small] * blind
+        else:
+            size += 36 * lg(m) + m * (rank + 1) * 288 + 32 + 1
+            shift = row * sum(sums)
+            candidates = []
+            v = 64
+            for threes in range(25):
+                w = v
+                for twos in range(7):
+                    if 144 * shift <= w < 2**62:
+                        candidates.append((w, threes, twos))
+                    w = 4 * w + 64
+                v = 9 * v + 64
+            var, a, b = min(candidates)
+            check(
+                var >= 144 * shift and 4 * 196 * var < q * q,
+                "leaf shift or coordinate bound",
+            )
+        expected = (m, rank, dz, h, rounds, masks, n, cm, ev, row, shift, var, a, b)
+        check(
+            hops[i][0] == "hop" and tuple(map(int, hops[i][1:])) == expected,
+            f"compiled fold {i}",
+        )
+    # Rice selects a shortest canonical code. Cauchy-Schwarz bounds the
+    # sum of unary quotients for any admissible choice of remainder bits.
+    count = n * d
+    beta2 = 4 * count * var // 3
+    check(4 * beta2 < q * q, "leaf response difference")
+    max_zz = 2 * math.isqrt(196 * var)
+    bits = min(
+        count * (k + 1) + (2 * math.isqrt(count * beta2) >> k)
+        for k in range(p["rice_max_k"] + 1)
+        if max_zz >> k <= p["rice_max_q"]
+    )
+    upper = size + ceildiv(bits, 8)
+    check(upper < p["limit"] == 131072, "wire limit")
+    return Bounds(size, upper, n, shift, var)
 
 
 def main():
-    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--src", type=Path, default=HERE / "src")
-    ap.add_argument("--search", action="store_true", help="re-derive the candidate layout")
-    args = ap.parse_args()
-    self_test()
-    p = constants(args.src)
-    print(f"layout reproduces {check_records(p)} recorded proof lengths")
-    ok, run = report(p, "parameters in src/")
-    q = candidate(p)
-    met, grown = report(q, "smallest ranks and blind suffix that meet the gates, best layout found")
-    a, b = cost(p, run), cost(q, grown)
-    print(f"cost against src/: stage-1 ring products x{b[0] / a[0]:.1f}, later layers x{b[1] / a[1]:.0f}, "
-          f"layer-1 table {a[2] / 1e6:.0f}M -> {b[2] / 1e6:.0f}M entries, verifier key {a[3] / 1e6:.1f} -> {b[3] / 1e6:.0f} MB")
-    bare = worst(q, commitments=False)["bytes"]
-    print(f"the same layout with no terminal images on the wire (not a sound protocol): {bare:,} bytes")
-    if args.search:
-        size, height = search(q)
-        print(f"search: {size:,} bytes at heights {height}")
-        size, height = search(q, commitments=False)
-        print(f"search with no terminal images on the wire: {size:,} bytes at heights {height}")
-    print("\nPASS" if ok else "\nFAIL: src/ is below target"
-          + ("" if met else "; at the ranks that meet the estimates the proof is over the limit"))
-    sys.exit(0 if ok else 1)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--reports", action="store_true", help="also check all saved CSV sizes"
+    )
+    args = parser.parse_args()
+    sizes, reference = {}, {}
+    for k in ARITIES:
+        p, layers, work = compiled(k)
+        algebra(p, layers)
+        for name, shape in work.items():
+            for arm in ("spliff", "fastbool"):
+                key = name, k, arm
+                size, prefixes, reference[key] = wire(
+                    p, layers, *shape, arm == "fastbool"
+                )
+                sizes[key] = schedule(p, size, prefixes)
+        bounds = [v for key, v in sizes.items() if key[1] == k]
+        beta2 = max(4 * x.rings * p["D"] * x.variance // 3 for x in bounds)
+        print(
+            f"  Q36 v7 n_sis={p['leaf_rank'] * p['D']} log2_q={math.log2(p['q']):.9f} "
+            f"log2_beta_response={math.log2(beta2) / 2:.6f} "
+            f"log2_beta_difference={math.log2(4 * beta2) / 2:.6f}"
+        )
+        print(
+            f"  roots n_sis={p['prefix_rank'] * p['D']} m_blind={p['prefix_blind']} "
+            f"m_eq={p['prefix_rank']} m_mlwe={p['m_mlwe']}"
+        )
+        print(
+            f"  leaf m_blind={p['leaf_blind']} m_eq={p['m_eq']} m_mlwe={p['m_mlwe']} "
+            f"columns=2 rings={max(x.rings for x in bounds)} "
+            f"max_shift_sq={max(x.shift_sq for x in bounds)} "
+            f"min_variance={min(x.variance for x in bounds)} "
+            f"max_bytes={max(x.upper for x in bounds)}"
+        )
+    if args.reports:
+        check(
+            (HERE / "radeon890m.csv").read_bytes()
+            == (HERE / "zen5-vulkan.csv").read_bytes(),
+            "the two integrated GPU reports must describe the same run",
+        )
+        for filename in (
+            "rx6750xt.csv",
+            "zen5-cpu.csv",
+            "radeon890m.csv",
+            "zen5-vulkan.csv",
+        ):
+            with (HERE / filename).open() as stream:
+                seen = set()
+                for row in csv.DictReader(stream):
+                    key = row["work"], int(row["K"]), row["arm"]
+                    b = sizes[key]
+                    check(
+                        key not in seen
+                        and row["profile"] == "b4-q36-v7"
+                        and row["trials"] == row["verify_n"] == "7"
+                        and row["rejected"] == "37"
+                        and b.fixed + b.rings * 8
+                        <= int(row["bytes_min"])
+                        <= int(row["bytes"])
+                        <= int(row["bytes_max"])
+                        <= b.upper,
+                        f"{filename} {key}",
+                    )
+                    seen.add(key)
+                check(seen == sizes.keys(), f"incomplete {filename}")
+        expected = {
+            (device, key)
+            for device in ("rx6750xt", "zen5-cpu", "radeon890m")
+            for key in reference
+        }
+        with (HERE / "v6-verifier.csv").open() as stream:
+            for row in csv.DictReader(stream):
+                key = row["work"], int(row["K"]), row["arm"]
+                identity = row["backend"], key
+                check(
+                    identity in expected
+                    and row["profile"] == "b4-q36-v6"
+                    and row["verify_n"] == "7"
+                    and row["rejected"] == "37"
+                    and int(row["bytes"]) == reference[key],
+                    f"reference {identity}",
+                )
+                expected.remove(identity)
+        check(not expected, "incomplete reference report")
+        print("PASS both profiles, three measured backends")
+    print("PASS algebraic bounds and wire lengths")
 
 
 if __name__ == "__main__":

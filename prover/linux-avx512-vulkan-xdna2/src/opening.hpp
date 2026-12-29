@@ -25,7 +25,13 @@ struct Coins {
 // only on the exact prefix already absorbed by the prover and verifier.
 struct Tape {
     bool prove;
-#ifdef SPLIFF_Q36
+#ifdef SPLIFF_Q36_CAP
+    Hash h{"spliff/private/b4-q36/v7"};
+    static constexpr size_t limit = 131072;
+#elif defined(SPLIFF_Q36_V6)
+    Hash h{"spliff/private/b4-q36/v6"};
+    static constexpr size_t limit = 262144;
+#elif defined(SPLIFF_Q36)
     Hash h{"spliff/private/b4-q36/v5"};
     static constexpr size_t limit = 524288;
 #else

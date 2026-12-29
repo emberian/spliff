@@ -39,7 +39,7 @@ pub struct Rounds<'a> {
 }
 impl<'a> Rounds<'a> {
     pub fn new(tr: &'a mut Tape, claim: F, n: usize, mask: &'a [Pair], prev: F) -> Self {
-        if tr.proving {
+        if tr.is_proving() {
             assert_eq!(mask.len(), log(n));
         }
         Self {
@@ -95,7 +95,7 @@ impl<'a> Rounds<'a> {
     }
     pub fn finish(mut self, mut n: usize, table: Option<Table>) -> Check<End> {
         if let Some(mut src) = table {
-            assert!(self.tr.proving);
+            assert!(self.tr.is_proving());
             assert_eq!(self.m, self.end.r.len() + log(n));
             // Keep the first two levels in place on large tables.
             // Interpolation also produces the next reduction, so only a
@@ -143,7 +143,7 @@ impl<'a> Rounds<'a> {
             }
             self.end.last = v[0];
         } else {
-            assert!(!self.tr.proving);
+            assert!(!self.tr.is_proving());
             while self.end.r.len() < self.m {
                 self.next([ZERO; 2])?;
             }
@@ -194,7 +194,7 @@ pub fn linear(
     constant: F,
 ) -> Check<(End, F)> {
     let n = t.len();
-    if tr.proving {
+    if tr.is_proving() {
         let sparse = !tr.options.constant_time_zk;
         let mut rounds = Rounds::new(tr, target, n, mask, constant);
         let r = rounds.prefix(digit_cross(cols, &t, h, sparse), 4)?;

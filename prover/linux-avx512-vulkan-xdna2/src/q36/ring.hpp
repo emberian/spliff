@@ -7,15 +7,27 @@
 #include "ntt.hpp"
 
 namespace pcs {
+// Staged consumers using only SPLIFF_Q36 retain the v5 transcript.
+#ifdef SPLIFF_Q36_V6
+constexpr bool compactWire = true;
+#else
+constexpr bool compactWire = false;
+#endif
 constexpr int last = 5;
 constexpr int height[] = {H, H, H, 32768, 16384, 16384};
 constexpr int pad = 32 * D, blind = 36 * D, terms = 21;
 constexpr int active = height[last] + pad, responseN = active + 2 * terms * D + blind;
-constexpr i64 variance = i64(Sigma) * Sigma * (8192 * 8192 + 1);
+constexpr int sampleScale = 8192, shiftRatio = 12, tail = 14, freeRings = 10;
+constexpr i64 variance = i64(Sigma) * Sigma * (sampleScale * sampleScale + 1);
+constexpr i64 shiftLimit = variance / (shiftRatio * shiftRatio);
+constexpr i64 coordinateLimit2 = tail * tail * variance;
+constexpr i128 responseLimit2 = 4 * i128(variance) * responseN / 3;
+static_assert(4 * i128(coordinateLimit2) < i128(Q36) * Q36);
+static_assert(4 * responseLimit2 < i128(Q36) * Q36);
 // The terminal combines Q36 images and two cubic evaluations.
-// The blind-only suffix has an eight-ring margin even counting all limbs.
+// The blind-only suffix has an independent margin even counting all limbs.
 constexpr int equationRings = rank + 2 * 3;
-static_assert(blind / D >= equationRings + 8);
+static_assert(blind / D >= equationRings + freeRings);
 static_assert([] {
     for (int n : height)
         if (n % D || n / D > 2048)
@@ -119,14 +131,20 @@ extern "C" const u64 public_parameters[];
 // Store the B4 map in the basis X^s (X^4)^j, s=0..3. This makes a
 // degree-64 challenge act on each coset without changing either prime.
 inline int imageWidth(int step) { return step ? width : CW; }
-inline int imageDigits(int step) { return step == 1 ? 1 : step == last ? 5 : 3; }
-inline int planes(int step) { return step == last ? 5 : step == 2 ? 4 : 3; }
+inline int imageDigits(int step) { return step == 1 ? 1 : step == last ? (compactWire ? 4 : 5) : 3; }
+inline int imageBits(int step) { return step == last && compactWire ? 9 : bits(step); }
+// At most 20 short columns feed the final integer fold for either arity.
+// 20 * 64 * 8 * 32768 < 2^29, leaving room for balanced byte carries.
+inline int planes(int step) { return step == last ? (compactWire ? 4 : 5) : step == 2 ? 4 : 3; }
 inline int liftDigits(int step) { return step == last ? 6 : 4; }
 constexpr int limbs = 3, radix = 4096;
 inline u64 modulus(int step, int k) { return step ? Q36 : P[k / Row]; }
 inline int limb(u64 a, int i) { return (a >> (12 * i)) & (radix - 1); }
+// Number of u64 words in the embedded key. Both B4 primes fit in
+// 31 bits, so the verifier can load two coefficients per word.
 inline size_t keySize(int step) {
-    return size_t(stride(step)) / D * imageWidth(step) * (step == last ? 2 : 1);
+    size_t n = size_t(stride(step)) / D * imageWidth(step);
+    return !step ? n / 2 : step == last ? 2 * n : n;
 }
 struct KeyMap {
     int step, n, cols;
@@ -249,6 +267,21 @@ inline vector<F> randoms(Sample &sm, int n) {
         x = sm.field();
     return v;
 }
+// Split the equation weights into independent, domain-separated
+// streams. Each stream uses the same exact base-field rejection draw.
+inline vector<F> equationWeights(const Hash &prefix, int count) {
+    vector<F> weights(count);
+    constexpr int chunk = 256;
+    par(ceildiv(count, chunk), [&](int i) {
+        Hash h = prefix;
+        h.put(0x57475436u);
+        h.put(i);
+        Sample sample(h);
+        for (int j = chunk * i; j < std::min(count, chunk * (i + 1)); ++j)
+            weights[j] = sample.field();
+    });
+    return weights;
+}
 inline F dot(const F *x, const F *y, int n) {
     F v{};
     for (int j = 0; j < n; ++j)
@@ -279,7 +312,11 @@ struct Device {
     virtual void images(int step, int off, int n, int dst, vector<Image> &raw) = 0;
     virtual vector<i64> b4Sum(const vector<i32> &c) = 0;
     virtual void uploadDigits(int step, int off, const Table &x) = 0;
+#ifdef SPLIFF_Q36_V6
+    virtual vector<Image> terminal(int off, int n, const Table &x, int used) = 0;
+#else
     virtual vector<Image> terminal(int off, int n, const Table &x) = 0;
+#endif
     virtual void terminalValues(Table &out) = 0;
     virtual void auxiliary(int dst, int ng, const Table &tail) = 0;
     virtual void bridge(const vector<F> &wj, const vector<F> &block, const vector<F> &lane,
@@ -288,8 +325,11 @@ struct Device {
     virtual void openRows(int step, int cols, int dst, const vector<F> &row) = 0;
     virtual void combine(int step, vector<i64> &out, const vector<Ring> &c) = 0;
     virtual void equations(int step, int cols, const Carry &prev, const vector<F> &w, const vector<F> &y,
-                           F scale, const vector<int> &counts, std::span<const F> bank,
-                           const vector<F> &weights) = 0;
+                           F scale, const vector<int> &counts,
+#ifdef SPLIFF_Q36_V6
+                           int bankOffset,
+#endif
+                           std::span<const F> bank, const vector<F> &weights) = 0;
     virtual vector<Pair> linear(int len, int rounds, const std::function<F(Round)> &consume) = 0;
     virtual ~Device() = default;
 };
@@ -343,8 +383,26 @@ struct Engine {
         par(n, [&](int j) { cm[j] = key.apply(x + size_t(j) * key.n); });
         return cm;
     }
-    Table reset(const i64 *x, int n, int b, int planes) {
+    static Table reset(const i64 *x, int n, int b, int planes) {
         Table out(n * planes);
+        // Keep the integer representative for the carry identity. Three
+        // balanced low digits leave an unsigned top digit in [0,512].
+        if (b == 9) {
+            CHECK(planes == 4 && n % D == 0);
+            par(n / D, [&](int r) {
+                for (int i = r * D; i < (r + 1) * D; ++i) {
+                    i64 v = x[i];
+                    CHECK(v >= 0 && u64(v) < Q36);
+                    for (int j = 0; j < 3; j++) {
+                        int digit = ((v + 256) & 511) - 256;
+                        out[4 * i + j] = digit;
+                        v = (v - digit) >> 9;
+                    }
+                    out[4 * i + 3] = v;
+                }
+            });
+            return out;
+        }
 #if defined(__AVX512F__) && defined(__AVX512BW__)
         // Bias all digits with one addition so carries propagate before
         // extracting the signed bytes or words. Keep split's range check.

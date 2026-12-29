@@ -202,7 +202,8 @@ void main(){
     for(uint k=0;k<pc.tiles;k++){
         int t=((int(v)+m)&(2*m-1))-m;
         uint pos=pc.pad+I*pc.tiles+k;
-        if(pc.step==8)pos=(pos/16384)*23424+pos%16384;
+        if(pc.step==9 && k==3)t=int(v);
+        if(pc.step<=9)pos=(pos/16384)*23424+pos%16384;
         digit[pos]=t;
         v=(v-t)>>pc.step;
     }

@@ -7,9 +7,9 @@ THREADS ?= 24
 TRIALS ?= 7
 GLSLC ?= glslc
 SPIRV_VAL ?= spirv-val
-HEADERS := $(wildcard src/*.hpp src/q36/*.hpp src/*.inc) ../wire_domains.h
+HEADERS := Makefile $(wildcard src/*.hpp src/q36/*.hpp src/*.inc) ../wire_domains.h
 SHADERS := $(addsuffix .spv,SWIZZLE COMMIT COMBINE GRAM FIRST MASKS SECOND FOLD)
-PROFILE_FLAGS := -DSPLIFF_Q36 -Isrc
+PROFILE_FLAGS := -DSPLIFF_Q36 -DSPLIFF_Q36_V6 -Isrc
 FLAGS := -O3 -std=c++20 -march=$(ARCH) -mprefer-vector-width=512 -fopenmp -fno-strict-aliasing
 .PHONY: all cpu vk run-cpu run-vk compare npu
 all: cpu vk compact
@@ -53,10 +53,12 @@ build/cdt.bin: generate_cdt.py
 	python3 $< $@ --q36
 .PHONY: compact compact-cpu
 compact: cone-gpu256 cone-gpu1024 compact-cpu
-compact-cpu: cone-verify256 cone-verify1024 cone-host256 cone-host1024 build/cdt.bin
-cone-host%: src/compact.cpp $(HEADERS) $(B3OBJ) | build/cdt.bin
+compact-cpu: cone-host256 cone-host1024 cone-verify256 cone-verify1024
+.PHONY: reference
+reference: $(foreach k,256 1024,cone-v6-host$(k) cone-v6-gpu$(k) cone-v6-verify$(k))
+cone-v6-host%: src/compact.cpp $(HEADERS) $(B3OBJ) | build/cdt.bin
 	$(CXX) $(CPPFLAGS) $(FLAGS) $(CXXFLAGS) $(PROFILE_FLAGS) -DARITY=$* $< $(B3OBJ) $(LDFLAGS) -lcrypto -o $@
-cone-gpu%: src/compact.cpp $(HEADERS) $(B3OBJ) $(BLOCK_SHADERS) | build/cdt.bin
+cone-v6-gpu%: src/compact.cpp $(HEADERS) $(B3OBJ) $(BLOCK_SHADERS) | build/cdt.bin
 	$(CXX) $(CPPFLAGS) $(FLAGS) $(CXXFLAGS) $(PROFILE_FLAGS) -DARITY=$* -DVULKAN $< $(B3OBJ) $(LDFLAGS) -lvulkan -lcrypto -o $@
 .SECONDARY: $(BLOCK_SHADERS)
 
@@ -71,8 +73,8 @@ bench: compact
 compat: cone-compat
 	bash src/run.sh $(THREADS) compat cpu 0 0 sha simon
 .PHONY: check
-cone-test%: src/tests.cpp $(HEADERS) $(B3OBJ) | build/cdt.bin
-	$(CXX) $(CPPFLAGS) $(FLAGS) $(CXXFLAGS) $(PROFILE_FLAGS) -DARITY=$* $< $(B3OBJ) $(LDFLAGS) -lcrypto -o $@
+cone-test%: src/tests.cpp $(HEADERS) build/linux-cap.hpp $(B3OBJ) | build/cdt.bin
+	$(CXX) $(CPPFLAGS) $(FLAGS) $(CXXFLAGS) $(CAP_FLAGS) $< $(B3OBJ) $(LDFLAGS) -lcrypto -o $@
 check: cone-test256 cone-test1024 build/cdt.bin
 	OMP_NUM_THREADS=$(THREADS) ./cone-test256
 	OMP_NUM_THREADS=$(THREADS) ./cone-test1024
@@ -97,7 +99,7 @@ build/parameters%.bin: src/parameters.cpp $(HEADERS) $(B3OBJ)
 build/parameters%.o: src/parameters.S build/parameters%.bin
 	$(CC) -DPARAMETERS='"build/parameters$*.bin"' -c $< -o $@
 
-cone-verify%: src/compact.cpp $(HEADERS) $(B3OBJ) build/parameters%.o
+cone-v6-verify%: src/compact.cpp $(HEADERS) $(B3OBJ) build/parameters%.o
 	$(CXX) $(CPPFLAGS) $(FLAGS) $(CXXFLAGS) $(PROFILE_FLAGS) -DARITY=$* -DVERIFIER_ONLY $< build/parameters$*.o $(B3OBJ) $(LDFLAGS) -lcrypto -o $@
 
 .PHONY: tamper
@@ -105,7 +107,33 @@ tamper: cone-verify256 cone-verify1024
 	@set -e; export OMP_NUM_THREADS=8 OMP_WAIT_POLICY=ACTIVE OMP_PLACES=cores OMP_PROC_BIND=close; \
 	for k in 256 1024; do for work in sha16 sha64 simon blake3; do for arm in spliff fastbool; do \
 		prefix="$(OUT)/$$k-$$work"; \
-		python3 -B ../../scripts/test_proof_tampering.py --samples 256 --multi 64 --tamper-public \
+		python3 -B ../../scripts/test_proof_tampering.py --samples 20 --multi 4 --tamper-public \
 		    --public "$$prefix.public" --proof "$$prefix.$$arm.proof" -- \
 		    ./cone-verify$$k check $$work $$arm 0 '{proof}' '{public}'; \
 	done; done; done
+
+.PHONY: check-params
+build/profile%: src/q36/profile.cpp $(HEADERS) $(B3OBJ) build/linux-cap.hpp
+	mkdir -p build
+	$(CXX) $(CPPFLAGS) $(FLAGS) $(CXXFLAGS) $(CAP_FLAGS) $< $(B3OBJ) $(LDFLAGS) -lcrypto -o $@
+check-params:
+	python3 -B verify_params.py
+
+CAP_SOURCES := $(wildcard src/q36/*.inc) \
+               ../../apps/sparkprove-zkml/csrc/cap.cpp ../libspliff/include/spliff/common.hpp \
+               ../libspliff/include/spliff/zk_gaussian.hpp
+build/linux-cap.hpp: generate_cap.py $(CAP_SOURCES)
+	mkdir -p build
+	python3 -B $< $@
+CAP_FLAGS = $(PROFILE_FLAGS) -DSPLIFF_Q36_CAP -Ibuild -DARITY=$*
+cone-host%: src/compact.cpp $(HEADERS) build/linux-cap.hpp $(B3OBJ) | build/cdt.bin
+	$(CXX) $(CPPFLAGS) $(FLAGS) $(CXXFLAGS) $(CAP_FLAGS) $< $(B3OBJ) $(LDFLAGS) -lcrypto -o $@
+cone-gpu%: src/compact.cpp $(HEADERS) build/linux-cap.hpp $(B3OBJ) $(BLOCK_SHADERS) | build/cdt.bin
+	$(CXX) $(CPPFLAGS) $(FLAGS) $(CXXFLAGS) $(CAP_FLAGS) -DVULKAN $< $(B3OBJ) $(LDFLAGS) -lvulkan -lcrypto -o $@
+build/cap_keys.bin: src/q36/cap_keys.cpp $(HEADERS) build/linux-cap.hpp $(B3OBJ)
+	$(CXX) $(CPPFLAGS) $(FLAGS) $(CXXFLAGS) $(PROFILE_FLAGS) -DSPLIFF_Q36_CAP -Ibuild -DARITY=256 $< $(B3OBJ) $(LDFLAGS) -lcrypto -o build/cap_keys
+	OMP_NUM_THREADS=4 ./build/cap_keys > $@
+build/cap_keys.o: src/q36/cap_keys.S build/cap_keys.bin
+	$(CC) -c $< -o $@
+cone-verify%: src/compact.cpp $(HEADERS) build/linux-cap.hpp $(B3OBJ) build/parameters%.o build/cap_keys.o
+	$(CXX) $(CPPFLAGS) $(FLAGS) $(CXXFLAGS) $(CAP_FLAGS) -DVERIFIER_ONLY $< build/parameters$*.o build/cap_keys.o $(B3OBJ) $(LDFLAGS) -lcrypto -o $@

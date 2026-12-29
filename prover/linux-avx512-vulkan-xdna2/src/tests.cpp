@@ -1,3 +1,4 @@
+#define CAP_TEST 1
 #include "zen.hpp"
 #include "bridge.hpp"
 #include "target.hpp"
@@ -243,6 +244,22 @@ static void rings() {
                 total = total * (1 << b) + z[i];
             CHECK(total == v);
         }
+    // Balanced low limbs can carry into a top digit of 512.
+    array<i64, D> images{};
+    for (int j = 0; j < D; j++)
+        images[j] = j < 8 ? array<i64, 8>{0, 255, 256, 511, 512, 131072, Q36 / 2, Q36 - 1}[j]
+                          : s.limb() % Q36;
+    auto digits9 = Engine::reset(images.data(), D, 9, 4);
+    for (int j = 0; j < D; j++) {
+        i64 y = digits9[4 * j + 3];
+        CHECK(0 <= y && y <= 512);
+        for (int k = 2; k >= 0; k--) {
+            int v = digits9[4 * j + k];
+            CHECK(-256 <= v && v < 256);
+            y = 512 * y + v;
+        }
+        CHECK(y == images[j]);
+    }
     Ring one{};
     CHECK(!unit(one));
     one[0] = 1;
@@ -288,6 +305,9 @@ static void rings() {
     lift(key, z, sum, lifted);
     auto w = randoms(s, width * limbs);
     auto dual = transpose(key, w);
+#if defined(__AVXVNNI__) || (defined(__AVX512VNNI__) && defined(__AVX512VL__))
+    CHECK(packedTranspose(key, w) == dual);
+#endif
     Dot contracted, expected;
     for (int j = 0; j < key.n; j++)
         contracted.add(dual[j], z[j]);
@@ -306,6 +326,16 @@ static void rings() {
     for (int j = 0; j < D; j++)
         check.add(w[j], c[j]);
     CHECK(ShortDot(w.data())(c) == check.sum());
+    for (int edge : {-128, -8, 0, 7, 127}) {
+        array<F, D> boundary;
+        c.fill(edge);
+        Dot ref;
+        for (int j = 0; j < D; j++) {
+            boundary[j] = {prime - 1, j % 2 ? 0 : prime - 1, 1ull << 60};
+            ref.add(boundary[j], edge);
+        }
+        CHECK(ShortDot(boundary.data())(c) == ref.sum());
+    }
     Eval corr;
     correlate(w.data(), w.data() + D, corr.data());
     for (int k = 0; k < D; k++) {
@@ -317,6 +347,103 @@ static void rings() {
         CHECK(v == corr[k]);
     }
 }
+#ifdef SPLIFF_Q36_CAP
+namespace cap = compact36;
+// Independent full negacyclic squares check the half-width autocorrelation
+// path used by the deterministic challenge sampler.
+static void checkGram() {
+    Hash seed("Q36 test samples");
+    cap::Dot dot;
+    cap::K reference{};
+    for (int i = 0; i < 768; ++i) {
+        auto x = cap::cap_k0(seed, "a", i);
+        auto y = cap::cap_k0(seed, "b", i);
+        if (i % 3 == 0) {
+            x.c.fill(cap::Q36 - 1);
+            y.c.fill(cap::Q36 - 1);
+        }
+        dot.add(x, y.c.data());
+        reference = reference + x * y;
+        CHECK(dot.value() == reference);
+    }
+    for (int m : cap::cols) {
+        cap::Gram row{};
+        for (int i = 0; i < m; i++) {
+            auto c = cap::cap_challenge(seed, "test", i);
+            auto g = cap::gram(c);
+            for (int j = 0; j < 64; j++)
+                row[j] += g[j];
+        }
+        auto v = row;
+        for (int k = 0; k < 3; k++) {
+            cap::Gram square{};
+            for (int i = 0; i < 64; i++)
+                for (int j = 0; j < 64; j++)
+                    square[(i + j) % 64] += v[i] * (i + j < 64 ? v[j] : -v[j]);
+            v = square;
+        }
+        u128 norm = 0;
+        for (auto x : v)
+            norm += x < 0 ? -x : x;
+        for (u64 limit : {cap::row_op(m) / 2, cap::row_op(m), cap::row_op(m) * 2}) {
+            u128 bound = 1;
+            for (int j = 0; j < 8; j++)
+                bound *= limit;
+            CHECK(cap::below(row, limit) == (norm <= bound));
+        }
+        seed.put(m);
+    }
+}
+
+static void prefixOpening() {
+    using Root = array<u8, cap::Opening::rootBytes>;
+    array<Root, 2> roots{};
+    array<i32, 2 * 64> x;
+    array<F, 3 * 64> weights{};
+    Sample rng(Hash("Q36 lift test"));
+    Dot dot;
+    cap::Opening writer;
+    for (int j = 0; j < 2; j++) {
+        int bound = j ? 128 : 512;
+        for (int i = 0; i < 64; i++) {
+            x[j * 64 + i] = i % 2 ? bound : -bound;
+            auto &w = weights[j * 128 + i];
+            w = rng.field();
+            dot.add(w, x[j * 64 + i]);
+        }
+        writer.append(true, &x[j * 64], 64, 128 * j, bound, roots[j].data());
+    }
+    // Keep the seed constant to test the actual prefix equations in
+    // isolation, including non-contiguous offsets and both digit limits.
+    auto seed = Hash("Q36 fixed opening transcript").digest();
+    vector<u8> wire;
+    size_t pos = 0;
+    int tries = writer.finish(true, seed, std::span<const F>(weights), dot.sum(), wire, pos);
+    CHECK(tries > 0 && pos == wire.size() && pos < Tape::limit);
+    auto accepts = [&](F target) {
+        cap::Opening reader;
+        for (int j = 0; j < 2; j++)
+            reader.append<i32>(false, nullptr, 64, 128 * j, j ? 128 : 512, roots[j].data());
+        size_t at = 0;
+        try {
+            reader.finish(false, seed, std::span<const F>(weights), target, wire, at);
+            return at == wire.size();
+        } catch (const std::invalid_argument &) {
+            return false;
+        }
+    };
+    CHECK(accepts(dot.sum()));
+    CHECK(!accepts(dot.sum() + ONE));
+    std::swap(roots[0], roots[1]);
+    CHECK(!accepts(dot.sum()));
+    std::swap(roots[0], roots[1]);
+    weights[128] = weights[128] + ONE;
+    CHECK(!accepts(dot.sum()));
+    weights[128] = weights[128] - ONE;
+    wire.push_back(0);
+    CHECK(!accepts(dot.sum()));
+}
+#endif
 int main() {
     u64 xy[] = {0x6373656420737265, 0x6c6c657661727420}, rs[2];
     simon(xy, rs);
@@ -328,6 +455,11 @@ int main() {
     libra();
     rings();
     terminalChecks();
+#ifdef SPLIFF_Q36_CAP
+    checkGram();
+    prefixOpening();
+    printf("PASS K=%d Q36 row bounds, signed prefix lift, target, order and framing\n", K);
+#endif
     printf("PASS K=%d arithmetic, mixer, signed tails, B4, Q36, partial NTT, carries, "
            "Bin1, Libra, CDT, shift and rank\n",
            K);

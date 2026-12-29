@@ -27,6 +27,9 @@ fn reduce(v: u128) -> u64 {
 }
 #[inline(always)]
 pub fn mul(x: u64, y: u64) -> u64 {
+    #[cfg(target_arch = "wasm32")]
+    return crate::simd::mul61(x, y);
+    #[cfg(not(target_arch = "wasm32"))]
     reduce(x as u128 * y as u128)
 }
 pub fn pow(mut x: u64, mut n: u64) -> u64 {
@@ -59,6 +62,8 @@ impl F {
             0 => ZERO,
             1 => self,
             -1 => -self,
+            #[cfg(target_arch = "wasm32")]
+            x if x < 0 => -self.scale(x.unsigned_abs()),
             _ => self.scale(signed(n)),
         }
     }
@@ -69,6 +74,17 @@ impl F {
         Self(self.0.map(|x| x & mask))
     }
     pub fn scale(self, x: u64) -> Self {
+        #[cfg(target_arch = "wasm32")]
+        if x < 1 << 31 {
+            return Self(self.0.map(|a| {
+                let lo = (a & 0x7fffffff) * x;
+                let hi = (a >> 31) * x;
+                let y = (lo & ((1 << 61) - 1))
+                    + ((hi & 0x3fffffff) << 31)
+                    + ((lo >> 61) + (hi >> 30)) * 49663;
+                red((y & ((1 << 61) - 1)) + (y >> 61) * 49663)
+            }));
+        }
         Self(self.0.map(|a| mul(a, x)))
     }
     pub fn lerp(self, b: F, r: F) -> Self {
@@ -109,16 +125,21 @@ impl Mul for F {
     type Output = Self;
     #[inline(always)]
     fn mul(self, r: Self) -> Self {
-        let [a, b, c] = self.0.map(u128::from);
-        let [x, y, z] = r.0.map(u128::from);
-        Self(
-            [
-                a * x + 5 * (b * z + c * y),
-                a * y + b * x + 5 * c * z,
-                a * z + b * y + c * x,
-            ]
-            .map(reduce),
-        )
+        #[cfg(target_arch = "wasm32")]
+        return crate::simd::cubic(self, r);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let [a, b, c] = self.0.map(u128::from);
+            let [x, y, z] = r.0.map(u128::from);
+            Self(
+                [
+                    a * x + 5 * (b * z + c * y),
+                    a * y + b * x + 5 * c * z,
+                    a * z + b * y + c * x,
+                ]
+                .map(reduce),
+            )
+        }
     }
 }
 // The low bit is eliminated first throughout the protocol.

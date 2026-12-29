@@ -106,6 +106,48 @@ python3 -B security.py --profile target/profile.err
 
 These measurements ran on a shared 12-core Apple M2 Max (`96 GiB` RAM) with `RAYON_NUM_THREADS=10` and `VECLIB_MAXIMUM_THREADS=1`. Host background load was active during the sweep; treat wall times as measured observations rather than isolated single-tenant hardware limits.
 
+### Single-threaded WebAssembly verifier
+
+Run these commands from `apps/sparkprove-zkml`. Generating the matched packets requires the native Apple Silicon and Metal prover. The Wasm build needs Rust with the indicated target. Verification needs Node.js with SIMD128 and only the public `model`, `.req` and `.bin` files.
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo build --locked --release
+target/release/spark_prove_zkml bench target/bench
+./build_wasm.sh
+node bench_wasm.mjs target/bench
+```
+
+Skip the native build and `bench` lines to reuse an existing benchmark directory. Choose a fresh output directory for each native run. The module is `target/wasm32-unknown-unknown/release/spark_verifier.wasm`. It has no imports and uses unshared linear memory.
+
+[The benchmark](bench_wasm.mjs) checks the original proofs, changes bytes in the roots, sumcheck, cascade and response, truncates and appends one byte, and changes both a prompt and an output ID. It then runs five warmups and 21 timed calls per packet on one JS thread with zero Workers. Timings include the complete verifier on every call. File I/O, host buffer upload, compilation, instantiation and model preparation are outside the packet timer. The process exits nonzero on a failed check or a median of 8.0 ms or more.
+
+On a shared Apple M2 Max under heavy concurrent load, Node.js v26.13.0 (V8 14.6.202.34-node.40, arm64) loaded a **596,701-byte** module. Preparing the **14,404-byte** matched model took **4,358.889 ms** once. Linear memory after preparation was 301.3 MiB. **Both cases missed the 8.0 ms target.**
+
+| Packet | Proof bytes | Warm median (ms) | Warm minimum (ms) |
+|---|---:|---:|---:|
+| `61-4` | 103,070 | 3,240.790 | 1,223.772 |
+| `8-1` | 102,585 | 3,318.042 | 1,603.972 |
+
+These packets came from a fresh native `bench` run. The randomized terminal response changes the encoded size between runs. The older packets tabulated below were unavailable for this measurement.
+
+[Model preparation](src/wasm.rs) caches the 61-bit keys and root mixers for the two benchmark lengths and expands the R36 public slot tables for the deferred roots, cascade and leaf. [The software AES rounds](src/wasm/stream.rs) follow the ARM key XOR, SubBytes, ShiftRows and MixColumns order, including the final round without MixColumns and the stream change every 2,048 rings. Packet verification uses no AES. Run `cargo test --locked -p spark_verifier --test stream` to check 115,200 bytes of public polynomials against the digest of the ARM64 `StreamMatrix36::expand_poly` output, including rings 2,047 through 2,049.
+
+Bin1 remains packet-specific because [the protocol](src/protocol.rs) absorbs the activation commitment before drawing its seed. For the matched model the verifier streams a 16 MiB keyed BLAKE3 projection in stripes on every packet (`256 × 262,144 / 4` bytes). The public gate evaluation and the lift from the 61-bit field to R36 also depend on fresh transcript challenges. The verifier never caches a proof, challenge or decision across calls.
+
+Each instance supports one active pinned `matched` or `small` model. Copy inputs into buffers returned by `wasm_alloc(len)` and release them with `wasm_free(ptr)`. Refresh JS views after calls that may grow memory. Pass the trusted model to `wasm_prepare_verifier(ptr, len)` and check for a nonzero handle. Preparing another model invalidates the old handle. Call `wasm_verify_packet(handle, req_ptr, req_len, proof_ptr, proof_len)` and accept only 0. Release the model with `wasm_drop_verifier(handle)`.
+
+The one-token graph includes attention wiring for `n = prompt_count + output_count - 1`. Preparation keeps templates for 8 and 64 positions. Other lengths build their template and any additional 61-bit tables on first use. Call `wasm_prepare_length(handle, n)` ahead of time to move that work out of a packet call. It returns 0 on success. The instance retains the most recent additional template.
+
+A separate instrumented `61-4` call took 76.2 ms of thread CPU time in the Bin1 stage, 104.2 ms in the gate contraction and 164.0 ms in the R36 lift. Each stage individually exceeded the budget even after excluding the time waiting for the CPU. These are single diagnostic samples.
+
+For a per-stage trace, build the optional instrumented module separately. This mode verifies each packet twice and reports the second call, including thread CPU time on Node versions that support `process.threadCpuUsage`. It imports a timing callback and skips the 21-trial benchmark.
+
+```sh
+CARGO_TARGET_DIR=target/profile ./build_wasm.sh --features profile
+node bench_wasm.mjs --profile target/bench target/profile/wasm32-unknown-unknown/release/spark_verifier.wasm
+```
+
 ### Matched benchmark (`bench` & `accepted-proof`)
 
 The matched fixture has 8 layers (alternating 4 dense layers and 4 MoE layers, each MoE layer using 1 shared expert and top-1 routing over 4 experts), width `d = 512`, 4 query heads, 2 KV heads, dense width `1,024`, expert width `512` and vocabulary `512`. Seed `[42; 32]` generates the synthetic INT4 weights (`14,404`-byte public model file; `143.227 ms` offline commitment).

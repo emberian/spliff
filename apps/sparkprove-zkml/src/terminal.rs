@@ -8,6 +8,7 @@ const IMAGE: usize = 6 * 64;
 const FINAL_IMAGE: usize = 7 * 64;
 const BLIND: usize = 23 * 64;
 const MAX_CAP: usize = 256 * 1024;
+#[cfg(not(target_arch = "wasm32"))]
 extern "C" {
     fn spark_bind(
         index: usize,
@@ -48,14 +49,15 @@ fn put<const N: usize>(out: &mut Vec<i8>, mut x: i64) {
     }
     assert_eq!(x, 0);
 }
-fn bind_ranked(tr: &mut Tape, rank: usize, append: impl FnOnce(&mut Vec<i8>)) -> Check<()> {
+fn bind_ranked(tr: &mut Tape, rank: usize, _append: impl FnOnce(&mut Vec<i8>)) -> Check<()> {
     let mut image = vec![0u64; rank * 64];
     assert_eq!(tr.deferred.images.len() % IMAGE, 0);
-    let index = tr.deferred.images.len() / IMAGE;
-    if tr.proving {
+    #[cfg(not(target_arch = "wasm32"))]
+    if tr.is_proving() {
+        let index = tr.deferred.images.len() / IMAGE;
         let data = &mut tr.deferred.digits;
         let start = data.len();
-        append(data);
+        _append(data);
         let mut rng = Coins::secret();
         for _ in 0..BLIND {
             let mut x = rng.word();
@@ -123,7 +125,7 @@ pub fn open(tr: &mut Tape, carry: Carry) -> Check<()> {
     })?;
     let form = carry.equations(tr, n);
     #[cfg(test)]
-    if tr.proving && !tr.inject {
+    if tr.is_proving() && !tr.inject {
         form.check(&carry.raw);
     }
     tr.profile("bridge");
@@ -133,7 +135,7 @@ pub fn open(tr: &mut Tape, carry: Carry) -> Check<()> {
     let count = (state.images.len() - FINAL_IMAGE) / IMAGE;
     assert_eq!(state.weights.len(), count * C);
     assert_eq!(form.t.len(), n);
-    if tr.proving {
+    if tr.is_proving() {
         assert_eq!(state.digits.len(), count * (10 * C + BLIND) + 3 * n + BLIND);
     }
     for x in &mut state.weights {
@@ -142,10 +144,13 @@ pub fn open(tr: &mut Tape, carry: Carry) -> Check<()> {
     state.weights.extend(form.t);
     let target = form.v - state.known;
     let start = tr.offset();
-    if tr.proving {
+    if tr.is_proving() {
         tr.bytes.resize(start + MAX_CAP, 0);
     }
     let tail = &mut tr.bytes[start..];
+    #[cfg(target_arch = "wasm32")]
+    let used = crate::cap::verify(&seed, &state.images, &state.weights, target, count, n, tail)?;
+    #[cfg(not(target_arch = "wasm32"))]
     let used = unsafe {
         spark_open(
             tr.proving,
@@ -214,7 +219,9 @@ fn r36_integer_and_accelerate_agree() {
 fn long_roots_bind_ring_order() {
     let mut rng = Coins::new(&[88; 32]);
     let rings = 2048 * 3 + 100;
-    let a: Vec<_> = (0..64 * rings).map(|_| (rng.word() % 85) as i8 - 42).collect();
+    let a: Vec<_> = (0..64 * rings)
+        .map(|_| (rng.word() % 85) as i8 - 42)
+        .collect();
     let mut b = a.clone();
     b.swap(64 * 5 + 7, 64 * (5 + 2048) + 7);
     assert_ne!(a, b);

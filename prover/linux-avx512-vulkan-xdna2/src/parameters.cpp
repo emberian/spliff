@@ -1,6 +1,6 @@
 // Build the verifier's read-only parameters from the exact same key
 // generator and circuit definitions as the prover. No statement or proof
-// is needed. The v5 B4 rank depends on arity.
+// is needed. The B4 rank depends on arity.
 #include "zen.hpp"
 #ifdef SPLIFF_Q36
 #include "q36/gaussian.hpp"
@@ -17,6 +17,12 @@ int main() {
     for (int step = 0; step <= pcs::last; step++) {
         pcs::KeyMap key(step);
 #ifdef SPLIFF_Q36
+        if (!step) {
+            vector<u32> packed(key.a.begin(), key.a.end());
+            CHECK(std::equal(packed.begin(), packed.end(), key.a.begin()));
+            CHECK(fwrite(packed.data(), 8, pcs::keySize(step), stdout) == pcs::keySize(step));
+            continue;
+        }
         if (step == pcs::last)
             CHECK(pcs::blindOnto(key));
         auto &table = step == pcs::last ? key.freq : key.a;

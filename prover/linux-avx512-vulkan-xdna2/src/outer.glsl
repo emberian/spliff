@@ -217,7 +217,7 @@ void main(){
     F f=result(d);
     for(uint j=0;j<pc.tiles;j++){
         q[pc.pad+(G.x*pc.size+k0)*pc.tiles+j]=f;
-        f=advanceDigit(f,pc.tiles==5);
+        f=pc.tiles==4?baseMul(f,512ul):nextDigit(f);
     }
 }
 #endif
@@ -291,7 +291,7 @@ void main(){
     for(uint j=0;j<3;j++){
         F a=f;
         for(uint k=0;k<8;k++){
-            q[I*24+j*8+k]=a;
+            q[pc.step+I*24+j*8+k]=a;
             a=advanceDigit(a,true);
         }
         f=F(norm(f.c*5ul),f.a,f.b);

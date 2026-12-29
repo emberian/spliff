@@ -72,7 +72,10 @@ pub fn public_model(s: &[u8]) -> Check<(Model, Root)> {
 }
 fn unpack(s: &[u8], q: &[u8]) -> Check<(Model, Root, Vec<usize>, Vec<usize>)> {
     let (m, root) = public_model(s)?;
-    let sh = m.sh;
+    let (p, o) = parse_request(m.sh, q)?;
+    Ok((m, root, p, o))
+}
+pub fn parse_request(sh: Shape, q: &[u8]) -> Check<(Vec<usize>, Vec<usize>)> {
     let word = |a: &[u8], i: usize| u32::from_le_bytes(a[i..i + 4].try_into().unwrap()) as usize;
     if q.len() < 16 || !q.starts_with(b"SPREQ001") {
         return Err("request header");
@@ -90,7 +93,7 @@ fn unpack(s: &[u8], q: &[u8]) -> Check<(Model, Root, Vec<usize>, Vec<usize>)> {
     if p.iter().chain(&o).any(|&a| a >= sh.vocab) {
         return Err("token range");
     }
-    Ok((m, root, p, o))
+    Ok((p, o))
 }
 pub fn verify(model: &[u8], q: &[u8], proof: Vec<u8>) -> Check<()> {
     let (m, root, p, o) = unpack(model, q)?;
@@ -129,7 +132,7 @@ struct Blinds {
 }
 impl Blinds {
     fn new(t: &Tape, n: usize, data: &mut Vec<i64>, zero: bool) -> Self {
-        if !t.proving {
+        if !t.is_proving() {
             return Self {
                 u: ZERO,
                 v: ZERO,
@@ -176,7 +179,7 @@ fn tie(
     let e = Eq::new(&end.r);
     let len = Blinds::size(n);
     let mut sparse = Vec::new();
-    if tr.proving {
+    if tr.is_proving() {
         let v = &mut extra.t[off..];
         add_f(v, 0, a * e.at(n - 2));
         add_f(v, 12, b * e.at(n - 1));
@@ -202,6 +205,9 @@ fn tie(
     extra.v += a * x + b * y + d * (end.value - x * y);
     Ok(Mix { a, b, sparse })
 }
+#[cfg(target_arch = "wasm32")]
+use crate::simd::bin1_verifier_dot;
+#[cfg(not(target_arch = "wasm32"))]
 fn bin1_verifier_dot(seed: &[u8; 32], h: usize, jy: &[F], rows: &[F]) -> F {
     const STRIPE: usize = 1024;
     assert_eq!(jy.len(), 256);
@@ -211,7 +217,10 @@ fn bin1_verifier_dot(seed: &[u8; 32], h: usize, jy: &[F], rows: &[F]) -> F {
     rows.par_chunks(STRIPE)
         .enumerate()
         .map(|(i, stripe)| {
-            let tabs: Vec<_> = stripe.chunks_exact(8).map(crate::contract::subsets).collect();
+            let tabs: Vec<_> = stripe
+                .chunks_exact(8)
+                .map(crate::contract::subsets)
+                .collect();
             let mut reader = stream.clone();
             let mut buf = [0u8; STRIPE / 4];
             let used = &mut buf[..stripe.len() / 4];
@@ -318,19 +327,20 @@ fn report_skips(c: &Cone, packed: &[u32], live: Option<&[u8]>) {
         );
     }
 }
-fn combined(
+pub(crate) fn combined(
     tr: &mut Tape,
     m: &Model,
-    mut c: Cone,
+    mut graph: impl std::borrow::BorrowMut<Cone>,
     model_bits: &[u32],
     model_cols: &[Vec<i64>],
     model_root: Root,
 ) -> Check<()> {
+    let c = graph.borrow_mut();
     let h = m.h;
     let d = c.lanes();
     let k = (m.k + (c.bits * d).div_ceil(h)).next_multiple_of(64);
     let n = k * h;
-    let key = if tr.proving {
+    let key = if tr.is_proving() {
         Key::new("bit columns", h + BLIND)
     } else {
         Key::verifier("bit columns", h + BLIND)
@@ -338,9 +348,9 @@ fn combined(
     let mut data = vec![];
     let mut bits = vec![];
     let mut w = vec![];
-    let schedule =
-        (tr.proving && tr.options.constant_time_zk).then(|| metal::public_mask(m, Some(&c), n));
-    if tr.proving {
+    let schedule = (tr.is_proving() && tr.options.constant_time_zk)
+        .then(|| metal::public_mask(m, Some(&c), n));
+    if tr.is_proving() {
         let start = model_bits.len();
         bits.resize(n / 32, 0);
         bits[..start].copy_from_slice(model_bits);
@@ -358,7 +368,7 @@ fn combined(
     }
     let u1 = Root::send(tr, "activations", 4 * C * (k - m.k), data)?;
     let bin1_seed = tr.seed("Bin1");
-    let j = if tr.proving {
+    let j = if tr.is_proving() {
         metal::projection(&bin1_seed, h)
     } else {
         Vec::new()
@@ -368,7 +378,7 @@ fn combined(
     let n1 = n + 2;
     let n2 = circuit + gheight + 2;
     let mut data = vec![];
-    if tr.proving {
+    if tr.is_proving() {
         let (gram, proj) = metal::stats(&bits, h, &j, schedule.as_deref());
         for x in gram {
             digits(&mut data, x as i64, 2);
@@ -385,7 +395,7 @@ fn combined(
     let mask = LinearMask::append(tr, n, aux_len, &mut data);
     let aux = Root::send(tr, "Gram Bin1 Libra", mask.len(n), data)?;
     tr.profile("commitments");
-    let mut extra = Form::empty(if tr.proving { aux_len } else { 0 });
+    let mut extra = Form::empty(if tr.is_proving() { aux_len } else { 0 });
     let seed = tr.seed("Freivalds18 and circuit");
     let mut rng = tr.coins("V6 V7 Bin1 booleanity");
     let mut rand = |n| (0..n).map(|_| rng.f()).collect::<Vec<_>>();
@@ -403,13 +413,13 @@ fn combined(
     let bit_r = end.r;
     let coeff = fv::Coeff::draw(&c, m, seed);
     let (claim, end) = fv::quadratic(
-        tr, &mut c, m, &coeff, n2, &bits, &ga, &gb, &mg.mask, mg.delta, mg.u, mg.v,
+        tr, c, m, &coeff, n2, &bits, &ga, &gb, &mg.mask, mg.delta, mg.u, mg.v,
     )?;
     tr.profile("quadratic");
     let linear = tr.coins("initial product claim").f();
     let mix = tie(tr, &end, n2, &mut extra, b1, linear)?;
     extra.v -= linear * claim;
-    if tr.proving {
+    if tr.is_proving() {
         for i in 0..64 {
             for (l, &y) in gb.iter().enumerate() {
                 let mut v = -linear * ga[i] * y;
@@ -444,7 +454,7 @@ fn combined(
             jy: jy.clone(),
         });
     }
-    let proj = if tr.proving {
+    let proj = if tr.is_proving() {
         pull_projection(&j, h, &jy)
     } else {
         Vec::new()
@@ -460,7 +470,7 @@ fn combined(
     let sy = eq(&sr[log(h)..]);
     form.v = bit.b * ey[..k].iter().copied().fold(ZERO, |x, y| x + y);
     let mut packed = None;
-    if !tr.proving {
+    if !tr.is_proving() {
         let mut p = crate::contract::Point::read(tr, n, h, d)?;
         let mut bx = ONE;
         let mut bit_rows = ONE;
@@ -478,6 +488,8 @@ fn combined(
         let blocks = k / 64;
         let scale = sc::dot(&p.low, &low);
         let r = eq(&p.r[ed..log(h)]);
+        #[cfg(target_arch = "wasm32")]
+        tr.profile("bin1");
         let g: Vec<_> = (0..blocks)
             .into_par_iter()
             .map(|j| {
@@ -540,6 +552,8 @@ fn combined(
             columns: jc.into_iter().map(|x| linear * x).collect(),
         });
     }
+    #[cfg(target_arch = "wasm32")]
+    tr.profile("gram");
     fv::adjoint(
         &c,
         m,
@@ -553,7 +567,7 @@ fn combined(
             packed: packed.as_mut(),
         },
     );
-    drop(c);
+    drop(graph);
     let batch = Batch {
         key,
         cols: w,

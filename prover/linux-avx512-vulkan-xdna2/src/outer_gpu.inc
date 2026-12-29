@@ -46,8 +46,9 @@ void decompose(int level, int dst, int n, int planes) {
         padTable(level, dst, len);
     }
     CHECK(size_t(n) * 8 <= imageBuf.bytes);
+    int bits = level == pcs::last && planes == pcs::imageDigits(level) ? pcs::imageBits(level) : pcs::bits(level);
     run("DIGITS", (n + 255) / 256, 1, 1, {&imageBuf, &out},
-        {u32(n), u32(pcs::bits(level)), u32(planes), u32(dst)});
+        {u32(n), u32(bits), u32(planes), u32(dst)});
 }
 void qImages(int step, int off, int n, vector<pcs::Image> &cm) {
     using namespace pcs;
@@ -93,14 +94,15 @@ void uploadDigits(int step, int off, const pcs::Table &v) override {
         padTable(step, off, v.size());
     }
 }
-vector<pcs::Image> terminal(int off, int n, const pcs::Table &x) override {
+vector<pcs::Image> terminal(int off, int n, const pcs::Table &x, int used) override {
     using namespace pcs;
     vector<Image> cm;
     begin();
-    int start = off ? height[last] : 0;
-    for (int j = 0; j < n; j++)
+    for (int j = 0; j < n; j++) {
+        int start = std::clamp(used - j * height[last], 0, height[last]);
         push(layer[last], x.data() + j * responseN + start, size_t(responseN - start) * 4,
              size_t((off + j) * responseN + start) * 4);
+    }
     timer();
     qImages(last, off * responseN, n, cm);
     submit(&imageBuf, n * sizeof(Image));
@@ -230,7 +232,7 @@ vector<i64> b4Sum(const vector<i32> &c) override {
     return out;
 }
 void equations(int step, int cols, const pcs::Carry &prev, const vector<F> &weight,
-               const vector<F> &yWeight, F scale, const vector<int> &counts, std::span<const F> bank,
+               const vector<F> &yWeight, F scale, const vector<int> &counts, int bankOffset, std::span<const F> bank,
                const vector<F> &reset) override {
     using namespace pcs;
     int h = height[step];
@@ -258,14 +260,15 @@ void equations(int step, int cols, const pcs::Carry &prev, const vector<F> &weig
         push(poly, bank.data(), bank.size_bytes());
     timer();
     if (final)
-        run("BANKQ", (bank.size() + 127) / 128, 1, 1, {&poly, &b}, {u32(bank.size())});
+        run("BANKQ", (bank.size() + 127) / 128, 1, 1, {&poly, &b}, {u32(bank.size()), u32(bankOffset)});
     Buffer *c = step == 1 ? &poly : &challenges;
-    int col = 0, offset = prev.cm + int(final);
+    int col = 0, offset = prev.cm;
     for (int count : counts) {
         run("IMGQ", count, width / 128, 1, {c, &params, &b},
             {u32(width), u32(col), u32(nd), u32(offset * h)});
         col += count;
-        offset += ceildiv(count * width * nd, h);
+        int extra = final && !offset ? int(bank.size()) * 24 : 0;
+        offset += ceildiv(count * width * nd + extra, h);
     }
     CHECK(col == (c == &poly ? K * shape.blocks() : n));
     u32 span = step == 1 ? u32(shape.blocks() * D) : 0;

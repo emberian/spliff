@@ -50,7 +50,7 @@ def exercise(k, root):
         path = prefix.with_suffix(f".{arm}.proof")
         blob = path.read_bytes()
         if (
-            not 0 < len(blob) < 524288
+            not 0 < len(blob) < 131072
             or blob[:32] != first[i][:32]
             or blob[32:1056] == first[i][32:1056]
         ):
@@ -70,9 +70,9 @@ def exercise(k, root):
             value = (pair & ~mask) | (((1 << 36) - 303) << shift)
             path.write_bytes(blob[:32] + value.to_bytes(9, "little") + blob[41:])
             result = subprocess.run(check, check=False, capture_output=True)
-            if result.returncode != 1 or b"noncanonical image" not in result.stderr:
+            if result.returncode != 1 or b"invalid opening" not in result.stderr:
                 raise ValueError("Q36 residue at the modulus")
-        for malformed in (blob[:-1], blob + b"\0", bytes(524288)):
+        for malformed in (blob[:-1], blob + b"\0", bytes(131072)):
             path.write_bytes(malformed)
             call(*check, reject=True)
         path.write_bytes(blob)

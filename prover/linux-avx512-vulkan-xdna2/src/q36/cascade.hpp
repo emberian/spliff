@@ -1,6 +1,9 @@
 #pragma once
 #include "gaussian.hpp"
 #include "contract.hpp"
+#ifdef SPLIFF_Q36_CAP
+#include "linux-cap.hpp"
+#endif
 
 namespace pcs {
 #if defined(__AVX512F__) && defined(__AVX512IFMA__)
@@ -185,10 +188,21 @@ struct Cascade {
     Coins *coins;
     Layer layer[last + 1];
     Terminal term;
-    static constexpr int bankSize = 2 * 29 + 1;
+#ifdef SPLIFF_Q36_CAP
+    compact36::Opening cap;
+#endif
+    static constexpr int bankSize = 2 * (compactWire ? 28 : 29) + 1;
     array<F, bankSize * last> bank{}, bankWeight{};
     F bankTarget{}, priorDelta{};
-    int bankCol;
+    int bankOffset = 0;
+    // The bridge runs only log2(H/D) rounds. Skip its unused pairs,
+    // retaining the final prefix and every subsequent layer's masks.
+    static vector<F> compactBank(const array<F, bankSize * last> &values) {
+        int used = compactWire ? 2 * lg(H / D) : bankSize - 1;
+        vector<F> out(values.begin(), values.begin() + used);
+        out.insert(out.end(), values.begin() + bankSize - 1, values.end());
+        return out;
+    }
     const Fold *firstFold = nullptr;
     int firstBlocks = 0;
     std::function<F(const Point &)> side;
@@ -196,25 +210,71 @@ struct Cascade {
     F scale;
     explicit Cascade(Tape &t, Engine &e, Coins *coins)
         : tape(t), engine(e), coins(coins), term{e.keys[last]} {
-        Table vals;
         if (t.prove) {
+#ifdef SPLIFF_Q36_CAP
+            cap.coins.seed.put(coins->next().digest());
+#endif
             Sample s(coins->next());
-            vals.resize(bank.size() * 24);
-            for (int i = 0; i < int(bank.size()); ++i) {
-                bank[i] = s.field();
-                encode(bank[i], 8, &vals[24 * i]);
+            for (auto &v : bank)
+                v = s.field();
+        }
+        if (!compactWire) {
+            Table v(t.prove ? bank.size() * 24 : 0);
+            if (t.prove)
+                for (int i = 0; i < int(bank.size()); ++i)
+                    encode(bank[i], 8, v.data() + i * 24);
+            bind(last, bank.size() * 24, std::move(v));
+        }
+    }
+    int bind(int step, int len, Table v, bool image = false) {
+        int h = height[step], off = layer[step].cols;
+        // The bank and first B4 images must both precede the projection.
+        // Put their digits in one contiguous table, with one padded tail.
+        int used = len;
+        if (compactWire && step == last && !off) {
+            bankOffset = len;
+            auto values = compactBank(bank);
+            len += values.size() * 24;
+            if (tape.prove && !engine.device) {
+                v.resize(len);
+                for (int j = 0; j < int(values.size()); j++)
+                    encode(values[j], 8, v.data() + used + 24 * j);
             }
         }
-        bankCol = bind(last, bank.size() * 24, std::move(vals));
-    }
-    int bind(int step, int len, Table v) {
-        int h = height[step], n = ceildiv(len, h);
-        int off = layer[step].add(n);
+        int n = ceildiv(len, h);
+        layer[step].add(n);
         auto &m = layer[step].list.back();
+#ifdef SPLIFF_Q36_CAP
+        if (step == last) {
+            // Seal the used prefix (including the bank) before deriving
+            // the next challenge. Zero padding is implicit in the form.
+            int length = ceildiv(len, D) * D;
+            if (tape.prove) {
+                if (engine.device) {
+                    Table raw((off+n)*responseN);
+                    engine.device->terminalValues(raw);
+                    v.resize(length);
+                    for (int i = 0; i < used; i++)
+                        v[i] = raw[(off + i / h) * responseN + i % h];
+                    if (!off) {
+                        auto values = compactBank(bank);
+                        for (int i = 0; i < int(values.size()); i++)
+                            encode(values[i], 8, v.data() + used + 24*i);
+                    }
+                }
+                v.resize(length);
+            }
+            array<u8, compact36::Opening::rootBytes> bytes{};
+            if (!tape.prove)
+                tape.data(bytes.data(), bytes.size());
+            cap.append(tape.prove, v.data(), length, off * h, image ? 512 : 128, bytes.data());
+            if (tape.prove)
+                tape.data(bytes.data(), bytes.size());
+            return off;
+        }
+#endif
         if (tape.prove) {
-            // The bank is the first terminal column. All later device
-            // payloads are already in place, including their zero padding.
-            bool resident = engine.device && !(step == last && off == 0);
+            bool resident = engine.device && (compactWire || step != last || off);
             CHECK(int(v.size()) == (resident ? 0 : len));
             if (step == last) {
                 m.x.resize(responseN * n);
@@ -226,8 +286,29 @@ struct Cascade {
                         std::copy_n(v.data() + j * h, std::min(h, len - j * h), dst);
                     std::copy_n(&random[(responseN - h) * j], responseN - h, dst + h);
                 }
+#ifdef SPLIFF_Q36_V6
+                // Only the first column holds the terminal mask polynomial.
+                // The opening assigns zero mask evaluations to every other
+                // column before drawing the independent batch multipliers.
+                for (int j = off ? 0 : 1; j < n; j++)
+                    std::fill_n(&m.x[j * responseN + active], 2 * terms * D, 0);
+                if (resident && !off) {
+                    auto values = compactBank(bank);
+                    for (int j = 0; j < int(values.size()); j++) {
+                        i32 digits[24];
+                        encode(values[j], 8, digits);
+                        for (int k = 0; k < 24; k++) {
+                            int pos = used + 24 * j + k;
+                            m.x[pos / h * responseN + pos % h] = digits[k];
+                        }
+                    }
+                }
+                m.cm = resident ? engine.device->terminal(off, n, m.x, used)
+                                : engine.commit(step, m.x.data(), n);
+#else
                 m.cm = engine.device ? engine.device->terminal(off, n, m.x)
                                      : engine.commit(step, m.x.data(), n);
+#endif
             } else if (!engine.device) {
                 m.x = std::move(v);
                 m.x.resize(h * n);
@@ -260,7 +341,7 @@ struct Cascade {
     }
     int images(int step, const i32 *x, int off, int n) {
         Table v;
-        int b = bits(step + 1), d = imageDigits(step + 1);
+        int b = imageBits(step + 1), d = imageDigits(step + 1);
 #ifndef VERIFIER_ONLY
         if (tape.prove) {
             auto &cm = layer[step].list.back().cm;
@@ -275,7 +356,7 @@ struct Cascade {
             }
         }
 #endif
-        return bind(step + 1, n * imageWidth(step) * d, std::move(v));
+        return bind(step + 1, n * imageWidth(step) * d, std::move(v), true);
     }
     // Apply alpha to the challenges, preserving the separate B4
     // commitment of every (column, block) pair.
@@ -483,16 +564,16 @@ struct Cascade {
         return {std::move(row), std::move(coeff), std::move(c), sc.claim, 0, start, tail};
     }
     // Sample fresh independent weights only after the next layer is bound.
-    void equations(int step, const Carry &prev, const Fold *alpha, int blocks) {
+    void equations(int step, const Carry &prev, const Fold *alpha, int blocks, F *terminal = nullptr) {
         Layer &l = layer[step];
         int h = height[step], b = bits(step), d = 64 / b;
         int n = prev.c.size(), prior = height[step - 1];
-        if (tape.prove && !engine.device)
+        if (!terminal && tape.prove && !engine.device)
             l.q.resize(size_t(l.cols) * h);
         tape.h.put(step);
         Sample sample(tape.h);
         int width = imageWidth(step - 1), nd = imageDigits(step);
-        w = randoms(sample, width * limbs);
+        w = compactWire ? equationWeights(tape.h, width * limbs) : randoms(sample, width * limbs);
         y = randoms(sample, D);
         scale = sample.field();
         recordWeight(step - 1, scale);
@@ -503,12 +584,18 @@ struct Cascade {
         priorDelta = accumulated;
         if (step == last)
             previous = previous + priorDelta;
-        if (!tape.prove)
+        auto gpu = engine.device;
+#ifdef SPLIFF_Q36_CAP
+        if (terminal)
+            gpu = nullptr;
+#endif
+        if (!tape.prove && !terminal)
             return;
         int planes = pcs::planes(step);
         auto &key = engine.keys[step - 1];
-        vector<F> tmp(engine.device ? liftLength(step) : 0);
-        auto weights = engine.device ? tmp.data() : l.q.data() + prev.z * h;
+        vector<F> tmp(gpu ? liftLength(step) : 0);
+        auto q = terminal ? terminal : l.q.data();
+        auto weights = gpu ? tmp.data() : q + prev.z * h;
         auto a = transpose(key, w);
         par(prior / D, [&](int t) {
             for (int j = t * D; j < (t + 1) * D; ++j) {
@@ -522,27 +609,41 @@ struct Cascade {
             for (int i = 0; i < limbs; i++)
                 addDigits(weights + prior * planes + (k * limbs + i) * ld, b, ld,
                           carryWeight(key, w, k, i));
-        if (engine.device) {
+        if (gpu) {
             vector<int> counts;
             for (auto &m : layer[step - 1].list)
                 counts.push_back(m.count);
-            engine.device->equations(step, l.cols, prev, w, y, scale, counts, bankWeight, tmp);
+#ifdef SPLIFF_Q36_V6
+            auto compact = compactBank(bankWeight);
+            gpu->equations(step, l.cols, prev, w, y, scale, counts, bankOffset, compact, tmp);
+#else
+            gpu->equations(step, l.cols, prev, w, y, scale, counts, bankWeight, tmp);
+#endif
             return;
         }
         par(n, [&](int i) {
             auto cy = act(prev.c[i], y.data(), true);
             for (int j = 0; j < D; ++j)
-                addField(&l.q[prev.ev * h + (i * D + j) * d * 3], b, scale * prev.coeff[i][j] - cy[j]);
+                addField(&q[prev.ev * h + (i * D + j) * d * 3], b, scale * prev.coeff[i][j] - cy[j]);
         });
         // C is column-major, then block-major. For SPLIFF apply alpha
         // transposed to the polynomial challenges before the ring action.
         int count = alpha ? blocks * K : n;
-        int col = 0, cmOffset = step == last ? 1 : 0;
+        int col = 0, cmOffset = !compactWire && step == last, table = cmOffset;
         for (const auto &m : layer[step - 1].list) {
             int size = m.count;
-            par(size, [&](int idx) {
+            // Short terminal groups may contain only one column. Split
+            // the transposed map into independent degree-64 products.
+#ifdef VERIFIER_ONLY
+            int groups = terminal ? width / D : 1;
+#else
+            constexpr int groups = 1;
+#endif
+            par(size * groups, [&](int task) {
+                int idx = task / groups;
+                int lo = (task % groups) * (width / groups), hi = lo + width / groups;
                 int i = idx + col;
-                auto dst = &l.q[(prev.cm + cmOffset) * h + idx * nd * width];
+                auto dst = &q[(prev.cm + cmOffset) * h + idx * nd * width];
                 i32 poly[D] = {};
                 if (alpha) {
                     for (int t = 0; t < T; ++t) {
@@ -561,7 +662,7 @@ struct Cascade {
                     rev[D - 1 - k] = fp8::ShortDot::bias - poly[k];
                     rev[2 * D - 1 - k] = fp8::ShortDot::bias + poly[k];
                 }
-                for (int r = 0; r < width; r += D) {
+                for (int r = lo; r < hi; r += D) {
                     F bias{};
                     for (int k = 0; k < D; ++k)
                         bias = bias + w[r + k];
@@ -572,23 +673,23 @@ struct Cascade {
                             dot.mac(w[r + k], _mm512_loadu_si512(rev + D - 1 - k + j));
                         auto v = dot.value(bias);
                         for (int k = 0; k < 8; ++k)
-                            addDigits(dst + (r + j + k) * nd, b, nd, v.lane(k));
+                            addDigits(dst + (r + j + k) * nd, imageBits(step), nd, v.lane(k));
                     }
                 }
 #else
-                for (int j = 0; j < width; ++j) {
+                for (int j = lo; j < hi; ++j) {
                     Dot s;
                     for (int k = 0; k < D; ++k) {
                         int z = k - j % D;
                         s.add(w[j / D * D + k], z < 0 ? poly[z + D] : -poly[z]);
                     }
-                    addDigits(dst + j * nd, b, nd, s.sum());
+                    addDigits(dst + j * nd, imageBits(step), nd, s.sum());
                 }
 #endif
             });
             col += size;
             // Every child image table is aligned separately.
-            cmOffset += ceildiv(size * width * nd, h);
+            cmOffset += l.list[table++].count;
         }
         CHECK(col == count);
     }
@@ -603,6 +704,28 @@ struct Cascade {
         Table terminalData;
         for (int step = 1; step <= last; step++) {
             auto &l = layer[step];
+#ifdef SPLIFF_Q36_CAP
+            if (step == last) {
+                if (!tape.prove) {
+                    auto lanes = prev.coeff.front();
+                    prev.coeff.resize(prev.c.size());
+                    for (int j = 0; j < int(prev.c.size()); j++)
+                        for (int k = 0; k < D; k++)
+                            prev.coeff[j][k] = lanes[k] * prev.columns.at(j);
+                }
+                Shared<F> q(l.cols * height[last]);
+                par(l.cols, [&](int i) { std::fill_n(q.p + i * height[last], height[last], F{}); });
+                equations(step, prev, nullptr, blocks, q.p);
+                auto weights = compactBank(bankWeight);
+                for (int i = 0; i < int(weights.size()); i++)
+                    addField(&q[bankOffset + i * 24], 8, weights[i]);
+                auto attempts = cap.finish(tape.prove, tape.h.digest(), std::span<const F>(q.p, q.n),
+                                           l.target + bankTarget, tape.buf, tape.pos);
+                require(tape.pos < Tape::limit, "proof size");
+                tape.end();
+                return attempts;
+            }
+#endif
             equations(step, prev, step == 1 ? alpha : nullptr, blocks);
             int h = height[step], cols = l.cols;
             bool terminal = step == last;
@@ -622,17 +745,20 @@ struct Cascade {
                         x.push_back(&m.x[j * stride(step)]);
             if (terminal) {
                 CHECK(n <= terms);
-                if (tape.prove && !gpu)
-                    for (int i = 0; i < int(bank.size()); i++)
-                        addField(&l.q[bankCol * h + i * 24], 8, bankWeight[i]);
+                if (tape.prove && !gpu) {
+                    auto weights = compactBank(bankWeight);
+                    for (int i = 0; i < int(weights.size()); i++)
+                        addField(&l.q[bankOffset + i * 24], 8, weights[i]);
+                }
                 tape.h.put(0x544d4153u);
                 Sample sm(tape.h);
-                mix = randoms(sm, cols * D);
+                int masks = compactWire ? 1 : cols;
+                mix = randoms(sm, masks * D);
                 mask.resize(2 * n);
                 if (tape.prove)
                     for (int k = 0; k < n * 2; ++k) {
                         Dot v;
-                        for (int j = 0; j < cols; j++)
+                        for (int j = 0; j < masks; j++)
                             for (int u = 0; u < D; ++u)
                                 v.add(mix[j * D + u], x[j][active + k * D + u]);
                         mask[k] = v.sum();
@@ -709,14 +835,16 @@ struct Cascade {
             } else {
                 Point pt(step, sc.point, nr);
                 value = pt.images(layer[step - 1], prev, w, step == 1 ? alpha : nullptr, blocks,
-                                  terminal ? 1 : 0) +
+                                  l) +
                         pt.evaluations(prev, y, scale) +
                         pt.reset(engine.keys[step - 1], prev, w, y, planes(step));
                 if (step == 1)
                     value = value + side(pt);
-                if (terminal)
-                    for (int i = 0; i < int(bank.size()); ++i)
-                        value = value + pt.field(bankCol * h + i * 24) * bankWeight[i];
+                if (terminal) {
+                    auto weights = compactBank(bankWeight);
+                    for (int i = 0; i < int(weights.size()); ++i)
+                        value = value + pt.field(bankOffset + i * 24) * weights[i];
+                }
             }
             if (!terminal) {
                 // Keep the verifier's equality tensor factored. Only the
@@ -750,17 +878,19 @@ struct Cascade {
                 for (auto &m : l.list)
                     for (const auto &image : m.cm) {
                         Terminal::Opening v{image, {}, {}};
-                        if (tape.prove) {
+                        if (tape.prove)
                             v.value = evaluate(x[j], term.row, active);
-                            v.mask = evaluate(x[j] + active, term.basis, 2 * terms * D);
-                        }
                         for (auto &f : v.value)
                             f = tape.field(f);
-                        for (auto &f : v.mask)
-                            f = tape.field(f);
+                        if (!compactWire || !j) {
+                            if (tape.prove)
+                                v.mask = evaluate(x[j] + active, term.basis, 2 * terms * D);
+                            for (auto &f : v.mask)
+                                f = tape.field(f);
+                            total = total + dot(&mix[j * D], v.mask.data(), D);
+                        }
                         term.pub.push_back(v);
-                        total = total + dot(&mix[j * D], v.mask.data(), D) +
-                                value * dot(&ec[j * D], v.value.data(), D);
+                        total = total + value * dot(&ec[j * D], v.value.data(), D);
                         ++j;
                     }
                 require(total == sc.claim, "last linear equation");

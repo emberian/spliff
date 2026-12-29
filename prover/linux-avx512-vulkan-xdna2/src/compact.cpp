@@ -62,8 +62,23 @@ static Digest statement(Tape &t, const Statement &s, const Dag &d, bool fast, bo
     t.h.put(P);
     t.h.put(Rank);
     t.h.put(pcs::Q36);
+#ifdef SPLIFF_Q36_V6
+#ifdef SPLIFF_Q36_CAP
+    t.h.put(7u);
+    t.h.put(compact36::LeafRank);
+    t.h.put(compact36::LeafBlind);
+    t.h.put(compact36::Wide);
+#else
+    t.h.put(6u);
+#endif
+    t.h.put(pcs::variance);
+    t.h.put(pcs::imageBits(pcs::last));
+    t.h.put(pcs::Cascade::bankSize);
+    bindBlob(t.h, s.records.data(), s.records.size());
+#else
     t.h.put(5u);
     t.h.bytes(s.records.data(), s.records.size());
+#endif
     auto expected = t.h.digest(), sent = expected;
     t.data(&sent, sizeof(sent));
     require(sent == expected, "wrong circuit, public instance, arm or mode");

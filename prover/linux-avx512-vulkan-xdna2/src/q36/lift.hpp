@@ -73,9 +73,84 @@ inline F carryWeight(const KeyMap &key, const vector<F> &w, int k, int i) {
         f = f - w[j * key.cols + k].times(limb(modulus(key.step, k), j));
     return f;
 }
+#if defined(__AVXVNNI__) || (defined(__AVX512VNNI__) && defined(__AVX512VL__))
+// Each 13-bit slice of a weight is dotted with 12-bit signed key
+// limbs. Widen between polynomials, before any 32-bit sum can wrap.
+inline vector<F> packedTranspose(const KeyMap &key, const vector<F> &w) {
+    static_assert(D * 4095LL * 8191 <= INT32_MAX);
+    using Slices = array<array<i32, 5>, D / 2>;
+    vector<Slices> weights(w.size() / D * 3);
+    for (int j = 0; j < int(w.size()); ++j) {
+        int c = 0;
+        for (u64 x : {w[j].a, w[j].b, w[j].c}) {
+            auto &a = weights[3 * (j / D) + c++][(j % D) / 2];
+            for (int i = 0; i < 5; i++, x >>= 13)
+                a[i] |= i32(x & 8191) << (16 * (j & 1));
+        }
+    }
+    vector<F> a(key.n);
+    par(key.n / D, [&](int t) {
+        auto src = &key.a[t * key.cols];
+        alignas(32) i64 total[3][5][D]{};
+        for (int off = 0; off < key.cols; off += D) {
+            for (int l = 0; l < limbs; l++) {
+                i16 rev[2 * D];
+                for (int k = 0; k < D; k++) {
+                    int b = limb(src[off + k], l);
+                    rev[D - 1 - k] = b;
+                    rev[2 * D - 1 - k] = -b;
+                }
+                i16 pairs[2 * D][2];
+                for (int k = 1; k < 2 * D; ++k) {
+                    pairs[k][0] = rev[k];
+                    pairs[k][1] = rev[k - 1];
+                }
+                for (int k = 0; k < D; k += 8) {
+                    for (int c = 0; c < 3; c++) {
+                        auto &p = weights[3 * ((l * key.cols + off) / D) + c];
+                        __m256i acc[5]{};
+                        for (int j = 0; j < D / 2; j++) {
+                            auto x = _mm256_loadu_si256((const __m256i *)pairs[D - 1 - 2*j + k]);
+                            for (int r = 0; r < 5; ++r) {
+                                auto y = _mm256_set1_epi32(p[j][r]);
+#ifdef __AVXVNNI__
+                                acc[r] = _mm256_dpwssd_avx_epi32(acc[r], x, y);
+#else
+                                acc[r] = _mm256_dpwssd_epi32(acc[r], x, y);
+#endif
+                            }
+                        }
+                        for (int r = 0; r < 5; ++r) {
+                            auto dst = (__m256i *)(total[c][r] + k);
+                            auto v = _mm256_cvtepi32_epi64(_mm256_castsi256_si128(acc[r]));
+                            auto u = _mm256_cvtepi32_epi64(_mm256_extracti128_si256(acc[r], 1));
+                            dst[0] = _mm256_add_epi64(dst[0], v);
+                            dst[1] = _mm256_add_epi64(dst[1], u);
+                        }
+                    }
+                }
+            }
+        }
+        for (int k = 0; k < D; k++) {
+            auto join = [&](int c) {
+                i128 x = 0;
+                for (int r = 5; r-- > 0;)
+                    x = x * 8192 + total[c][r][k];
+                return fromSigned(x);
+            };
+            a[t * D + k] = {join(0), join(1), join(2)};
+        }
+    });
+    return a;
+}
+#endif
 // Same transposed ring action as z, but the three short key limbs
 // have independent random weights.
 inline vector<F> transpose(const KeyMap &key, const vector<F> &w) {
+#if defined(VERIFIER_ONLY) && (defined(__AVXVNNI__) || (defined(__AVX512VNNI__) && defined(__AVX512VL__)))
+    if (key.step == last - 1)
+        return packedTranspose(key, w);
+#endif
     vector<F> a(key.n);
     par(key.n / D, [&](int t) {
         auto src = &key.a[t * key.cols];

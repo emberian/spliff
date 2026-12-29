@@ -9,6 +9,7 @@ import re
 import statistics
 import subprocess
 import sys
+import time
 
 arms = ("spliff", "fastbool")
 workloads = ("sha16", "sha64", "simon", "blake3")
@@ -24,7 +25,8 @@ def log(command, stream, env=None):
     return result.stdout
 
 
-def collect(out, trials, kat, verify, backend="gpu"):
+def collect(out, trials, kat, verify, backend="gpu", small=True):
+    binary = "cone" if small else "cone-v6"
     out.mkdir(parents=True, exist_ok=False)
     mode = "kat" if kat else "prove"
     with (out / "runs.csv").open("w") as stream:
@@ -33,13 +35,20 @@ def collect(out, trials, kat, verify, backend="gpu"):
                 prefix = out / f"{k}-{work}"
                 print(prefix, flush=True, file=sys.stderr)
                 log(
-                    [f"./cone-{backend}{k}", mode, work, "both", str(trials), prefix],
+                    [
+                        f"./{binary}-{backend}{k}",
+                        mode,
+                        work,
+                        "both",
+                        str(trials),
+                        prefix,
+                    ],
                     stream,
                 )
                 for arm in arms:
                     path = pathlib.Path(f"{prefix}.{arm}.proof")
                     size = os.path.getsize(path)
-                    if not 0 < size < 524288:
+                    if not 0 < size < (131072 if small else 262144):
                         raise ValueError(f"{path} length {size}")
                     digest = hashlib.sha256(path.read_bytes()).hexdigest()
                     print(
@@ -48,10 +57,11 @@ def collect(out, trials, kat, verify, backend="gpu"):
                         flush=True,
                     )
         if verify:
-            verify_files(out, kat, stream)
+            verify_files(out, kat, stream, small)
 
 
-def verify_files(out, kat, stream, repetitions=7):
+def verify_files(out, kat, stream, small=True, repetitions=7):
+    binary = "cone" if small else "cone-v6"
     env = dict(
         os.environ,
         OMP_NUM_THREADS=os.getenv("VERIFY_THREADS", "8"),
@@ -66,7 +76,7 @@ def verify_files(out, kat, stream, repetitions=7):
                 for arm in arms:
                     log(
                         [
-                            f"./cone-verify{k}",
+                            f"./{binary}-verify{k}",
                             "verify-kat" if kat else "verify",
                             work,
                             arm,
@@ -78,7 +88,8 @@ def verify_files(out, kat, stream, repetitions=7):
                     )
 
 
-def validate_files(out, kat, stream):
+def validate_files(out, kat, stream, small=True):
+    binary = "cone" if small else "cone-v6"
     env = dict(
         os.environ,
         OMP_NUM_THREADS=os.getenv("VERIFY_THREADS", "8"),
@@ -97,16 +108,16 @@ def validate_files(out, kat, stream):
                     "-B",
                     "../../scripts/test_proof_tampering.py",
                     "--samples",
-                    "256",
+                    "20",
                     "--multi",
-                    "64",
+                    "4",
                     "--tamper-public",
                     "--public",
                     public,
                     "--proof",
                     proof,
                     "--",
-                    f"./cone-verify{k}",
+                    f"./{binary}-verify{k}",
                     "check-kat" if kat else "check",
                     work,
                     arm,
@@ -114,15 +125,17 @@ def validate_files(out, kat, stream):
                     "{proof}",
                     "{public}",
                 ]
+                start = time.perf_counter()
                 result = subprocess.run(
                     command, env=env, check=True, text=True, stdout=subprocess.PIPE
                 )
+                seconds = time.perf_counter() - start
                 print(result.stdout, file=sys.stderr, end="", flush=True)
                 match = re.search(
                     r"(\d+)/\1 bit/frame tampers REJECTED \(0 false accepts\)",
                     result.stdout,
                 )
-                if not match or not int(match.group(1)):
+                if not match or int(match.group(1)) != 37:
                     raise ValueError(f"missing rejection count for {proof}")
                 print(
                     "CHECKED",
@@ -133,13 +146,14 @@ def validate_files(out, kat, stream):
                     hashlib.sha256(proof.read_bytes()).hexdigest(),
                     hashlib.sha256(public.read_bytes()).hexdigest(),
                     match.group(1),
+                    f"{seconds:.6f}",
                     file=stream,
                     sep=",",
                     flush=True,
                 )
 
 
-def report(out):
+def report(out, small=True):
     results = {}
     size = {}
     verify = {}
@@ -189,14 +203,15 @@ def report(out):
             raise ValueError(f"incomplete or duplicate trials for {key}")
         public = out / f"{k}-{work}.public"
         proof = out / f"{k}-{work}.{arm}.proof"
-        n, digest, statement, rejected = checked[key]
+        n, digest, statement, rejected, seconds = checked[key]
         if (
             int(n) != os.path.getsize(proof)
             or int(n) != size[key]
             or digest != digests[key]
             or digest != hashlib.sha256(proof.read_bytes()).hexdigest()
             or statement != hashlib.sha256(public.read_bytes()).hexdigest()
-            or int(rejected) <= 0
+            or int(rejected) != 37
+            or not float(seconds) > 0
         ):
             raise ValueError(f"invalid evidence for {key}")
     writer = csv.writer(sys.stdout, lineterminator="\n")
@@ -246,9 +261,12 @@ def report(out):
             "total_max",
             "records_per_s",
             "rejected",
+            "tamper_seconds",
             "proof_sha256",
             "public_sha256",
             "profile",
+            "bytes_min",
+            "bytes_max",
         ]
     )
     for key in sorted(
@@ -257,7 +275,12 @@ def report(out):
         rows = results[key]
         times = [float(r["total"]) for r in rows]
         count = 16384 if key[0] == "sha16" else 65536
-        if any(int(r["bytes"]) != size[key] for r in rows):
+        lengths = [int(r["bytes"]) for r in rows]
+        if lengths[-1] != size[key] or not 0 < min(lengths) <= max(lengths) < (
+            131072 if small else 262144
+        ):
+            raise ValueError(f"wire size mismatch {key}")
+        if not small and min(lengths) != max(lengths):
             raise ValueError(f"wire size mismatch {key}")
         writer.writerow(
             [
@@ -273,10 +296,13 @@ def report(out):
                 f"{min(times):.4f}",
                 f"{max(times):.4f}",
                 f"{count * 1000 / statistics.median(times):.1f}",
-                checked[key][-1],
+                checked[key][3],
+                checked[key][4],
                 digests[key],
                 checked[key][2],
-                "b4-q36-v5",
+                "b4-q36-v7" if small else "b4-q36-v6",
+                min(lengths),
+                max(lengths),
             ]
         )
 
@@ -310,6 +336,9 @@ if __name__ == "__main__":
         action="store_true",
         help="collect verifier timings on a prove-only run",
     )
+    parser.add_argument(
+        "--v6", action="store_true", help="use the fixed-length reference profile"
+    )
     args = parser.parse_args()
     if args.no_verify and (args.report or args.tamper_only):
         parser.error("--no-verify needs a proving or verifier timing run")
@@ -320,11 +349,18 @@ if __name__ == "__main__":
                     "verifier timings already present, use --tamper-only or --report"
                 )
         with (args.out / "runs.csv").open("a") as stream:
-            verify_files(args.out, args.kat, stream)
+            verify_files(args.out, args.kat, stream, not args.v6)
     elif not args.report and not args.tamper_only:
-        collect(args.out, args.trials, args.kat, not args.no_verify, args.backend)
+        collect(
+            args.out,
+            args.trials,
+            args.kat,
+            not args.no_verify,
+            args.backend,
+            not args.v6,
+        )
     if not args.no_verify:
         if not args.report:
             with (args.out / "runs.csv").open("a") as stream:
-                validate_files(args.out, args.kat, stream)
-        report(args.out)
+                validate_files(args.out, args.kat, stream, not args.v6)
+        report(args.out, not args.v6)

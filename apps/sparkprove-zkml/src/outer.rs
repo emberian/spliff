@@ -81,7 +81,7 @@ impl Root {
         }
     }
     pub fn send(tr: &mut Tape, label: &'static str, len: usize, data: Vec<i64>) -> Check<Self> {
-        let x = if tr.proving {
+        let x = if tr.is_proving() {
             assert_eq!(data.len(), len);
             Self::seal(label, data, !tr.options.constant_time_zk)
         } else {
@@ -174,7 +174,7 @@ pub struct LinearMask {
 }
 impl LinearMask {
     pub fn append(tr: &Tape, n: usize, off: usize, data: &mut Vec<i64>) -> Self {
-        if !tr.proving {
+        if !tr.is_proving() {
             return Self {
                 off,
                 masks: vec![],
@@ -254,7 +254,7 @@ impl Batch {
         let LinearMask { off, masks, delta } = self.mask;
         let mask = aux + off;
         let sparse = !tr.options.constant_time_zk;
-        let correction = if tr.proving {
+        let correction = if tr.is_proving() {
             self.extra
                 .t
                 .par_iter()
@@ -281,13 +281,14 @@ impl Batch {
             }
             (e, p.total)
         } else if let Some(p) = &mut self.packed {
+            assert!(tr.is_proving());
             p.linear(tr, claim, h, &masks, delta)?
         } else {
             assert_eq!(form.t.len(), n);
             sc::linear(tr, claim, &self.cols, form.t, h, &masks, delta)?
         };
         let mut ev = vec![];
-        if tr.proving {
+        if tr.is_proving() {
             ev.reserve_exact(k * D * 12 + BLIND);
             let er = eq(&end.r[8..log(h)]);
             let v: Vec<_> = if let Some(p) = &self.packed {
@@ -346,7 +347,7 @@ impl Batch {
         let challenges = Challenge::batch(&mut rng, k);
         let len = size + 2 * self.key.n;
         let mut raw = Vec::new();
-        if tr.proving {
+        if tr.is_proving() {
             raw.reserve(len);
             for x in &mut roots {
                 raw.extend_from_slice(&std::mem::take(&mut x.data));
@@ -395,7 +396,7 @@ impl Carry {
             for (u, &a) in w.iter().zip(&root.image) {
                 f.v += u.scale(a);
             }
-            if tr.proving {
+            if tr.is_proving() {
                 RootKey::new(root.label, root.n).adjoint(&w, &mut f.t[off..off + root.n], true);
             } else {
                 RootKey::verifier(root.label, root.n).adjoint(
@@ -437,8 +438,12 @@ impl Carry {
                 .par_chunks_mut(4 * C)
                 .zip(row)
                 .for_each(|(dst, c)| {
+                    #[cfg(target_arch = "wasm32")]
+                    let freq = c.frequency();
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let freq = &c.freq;
                     for (j, (&wj, dst)) in w.iter().zip(dst.chunks_exact_mut(4)).enumerate() {
-                        weight(dst, -wj.scale(c.freq[j % D]));
+                        weight(dst, -wj.scale(freq[j % D]));
                     }
                 });
             cursor += count;
@@ -545,11 +550,16 @@ impl Carry {
         let radix = sc::dot(&digit, &eq(&r[..2]));
         let lo = eq(&r[2..10]);
         let hi = eq(&r[10..]);
-        let cm: Vec<_> = w
+        let mut cm: Vec<_> = w
             .iter()
             .enumerate()
             .map(|(j, &x)| x * lo[j % D] * radix)
             .collect();
+        // <cm, NTT(c)> = <NTT^T(cm), c>. One transpose per rank
+        // makes every column a signed sum over only 48 coordinates.
+        for row in cm.chunks_exact_mut(D) {
+            transpose(row);
+        }
         let mut ev = [ZERO; 3];
         let mut rot = [[ZERO; D]; 3];
         for j in 0..3 * D {
@@ -570,8 +580,8 @@ impl Carry {
                 let mut sum = ZERO;
                 for (j, row) in cm.chunks_exact(D).enumerate() {
                     let mut v = ZERO;
-                    for (&x, &q) in row.iter().zip(&c.freq) {
-                        v += x.scale(q);
+                    for &(k, sign) in &c.terms {
+                        v += row[k].times(sign);
                     }
                     sum -= hi[self.cm[i] / (4 * D) + j] * v;
                 }
@@ -601,7 +611,7 @@ impl Carry {
         Ok(f)
     }
     pub fn split(&mut self, tr: &mut Tape, h: usize) -> Check<Vec<Vec<i64>>> {
-        if !tr.proving {
+        if !tr.is_proving() {
             return Ok(vec![]);
         }
         let cols = std::mem::take(&mut self.raw)
@@ -617,7 +627,7 @@ impl Carry {
         Ok(cols)
     }
 }
-pub fn digit_hop(tr: &mut Tape, mut carry: Carry, hop: usize) -> Check<Carry> {
+pub(crate) fn hop_shape(len: usize, hop: usize) -> (&'static str, &'static str, usize, usize) {
     let (key_label, root_label) = match hop {
         2 => ("digit hop 2", "digit commitments 2"),
         3 => ("digit hop 3", "digit commitments 3"),
@@ -627,11 +637,14 @@ pub fn digit_hop(tr: &mut Tape, mut carry: Carry, hop: usize) -> Check<Carry> {
     // Minimize 2*(h+BLIND) folded digits plus k*(4*C+12*D) image digits.
     let h = (12..=20)
         .map(|i| 1usize << i)
-        .min_by_key(|&h| 2 * h + carry.len.div_ceil(h) * (4 * C + 12 * D))
+        .min_by_key(|&h| 2 * h + len.div_ceil(h) * (4 * C + 12 * D))
         .unwrap();
-    let k = carry.len.div_ceil(h);
+    (key_label, root_label, h, len.div_ceil(h))
+}
+pub fn digit_hop(tr: &mut Tape, mut carry: Carry, hop: usize) -> Check<Carry> {
+    let (key_label, root_label, h, k) = hop_shape(carry.len, hop);
     let cols = carry.split(tr, h)?;
-    let key = if tr.proving {
+    let key = if tr.is_proving() {
         Key::new(key_label, h + BLIND)
     } else {
         Key::verifier(key_label, h + BLIND)
@@ -639,13 +652,13 @@ pub fn digit_hop(tr: &mut Tape, mut carry: Carry, hop: usize) -> Check<Carry> {
     let mut data = commit_cols(&key, &cols, !tr.options.constant_time_zk);
     let mask = LinearMask::append(tr, k * h, k * 4 * C, &mut data);
     let root = Root::send(tr, root_label, mask.len(k * h), data)?;
-    let form = if tr.proving {
+    let form = if tr.is_proving() {
         carry.equations(tr, h * k)
     } else {
         carry.contracted(tr, h * k, h)?
     };
     #[cfg(test)]
-    if tr.proving && !tr.inject {
+    if tr.is_proving() && !tr.inject {
         form.check(
             &cols
                 .iter()

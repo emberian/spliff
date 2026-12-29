@@ -351,7 +351,7 @@ pub fn quadratic(
     u: F,
     v: F,
 ) -> Check<(F, sc::End)> {
-    if !tr.proving {
+    if !tr.is_proving() {
         let claim = tr.send(ZERO)?;
         return Ok((claim, sc::read(tr, claim, n)?));
     }
@@ -462,21 +462,26 @@ fn public_gates(
     let kv: Vec<_> = (0..n)
         .map(|i| (s.b * suffix[i] * p.low[i], s.b * suffix[i]))
         .collect();
+    // Accumulate a product row before applying its gate coefficient.
+    // The right endpoint depends only on the KV source, so the token
+    // contraction for that endpoint can move outside the product loop.
     let total = c
         .gates
-        .par_iter()
+        .par_chunks(4096)
         .enumerate()
-        .with_min_len(1024)
-        .fold(
-            || [ZERO; 2],
-            |mut acc, (i, g)| {
-                let (l, q) = if i == 0 {
-                    (0, 0)
-                } else {
-                    let prev = &c.gates[i - 1];
-                    (prev.linear as usize, prev.products as usize)
-                };
-                let w = a.gate[i];
+        .map(|(chunk, gates)| {
+            let mut rhs = vec![[ZERO; 2]; n + 1];
+            let mut lhs = [ZERO; 2];
+            let mut lin = [ZERO; 2];
+            let mut causal_sum = ZERO;
+            let start = chunk * 4096;
+            let (mut l, mut q) = if start == 0 {
+                (0, 0)
+            } else {
+                let prev = &c.gates[start - 1];
+                (prev.linear as usize, prev.products as usize)
+            };
+            for (g, &w) in gates.iter().zip(&a.gate[start..]) {
                 let mut bias = -i64::from(g.constant);
                 let mut sum = ZERO;
                 for &(u, k) in &c.linear[l..g.linear as usize] {
@@ -486,36 +491,41 @@ fn public_gates(
                         bias += i64::from(c.cells[j].bias) * i64::from(k);
                     } else {
                         debug_assert_eq!(c.cells[j].bias, 0);
-                        acc[0] += (linear * w * causal[(u >> 24) as usize - 1] * spans[j])
-                            .times(k.into());
+                        causal_sum +=
+                            (w * causal[(u >> 24) as usize - 1] * spans[j]).times(k.into());
                     }
                 }
-                acc[0] += linear_span * w * sum;
-                if bias != 0 {
-                    acc[1] += (linear_bias * w).times(bias);
+                l = g.linear as usize;
+                lin[0] += w * sum;
+                lin[1] += w.times(bias);
+                if q == g.products as usize {
+                    continue;
                 }
+                let mut row = [ZERO; 2];
                 for index in q..g.products as usize {
                     let (u, v, k) = c.products[index];
                     let x = u as usize;
                     let y = (v & INDEX) as usize;
                     let e = high.at(offset + index);
-                    let factor = (e * w).times(k.into());
-                    let (rhs, rb) = if v >> 24 == 0 {
-                        (right, right_bias)
-                    } else {
-                        kv[(v >> 24) as usize - 1]
-                    };
-                    acc[0] += factor * left * spans[x] + e * rhs * spans[y];
-                    if c.cells[x].bias != 0 {
-                        acc[1] += (factor * left_bias).times(c.cells[x].bias.into());
-                    }
-                    if c.cells[y].bias != 0 {
-                        acc[1] += (e * rb).times(c.cells[y].bias.into());
-                    }
+                    row[0] += e.times(k.into()) * spans[x];
+                    row[1] += e.times(i64::from(c.cells[x].bias) * i64::from(k));
+                    let pair = &mut rhs[(v >> 24) as usize];
+                    pair[0] += e * spans[y];
+                    pair[1] += e.times(c.cells[y].bias.into());
                 }
-                acc
-            },
-        )
+                q = g.products as usize;
+                lhs[0] += w * row[0];
+                lhs[1] += w * row[1];
+            }
+            let mut sum =
+                linear_span * lin[0] + linear * causal_sum + left * lhs[0] + right * rhs[0][0];
+            let mut bias = linear_bias * lin[1] + left_bias * lhs[1] + right_bias * rhs[0][1];
+            for (&[v, b], &(x, y)) in rhs[1..].iter().zip(&kv) {
+                sum += v * x;
+                bias += b * y;
+            }
+            [sum, bias]
+        })
         .reduce(|| [ZERO; 2], |a, b| [a[0] + b[0], a[1] + b[1]]);
     p.total += total[0];
     s.f.v += total[1];
@@ -540,6 +550,8 @@ pub fn adjoint(c: &Cone, m: &Model, a: Coeff, mut s: Adjoint) {
     } else {
         vec![]
     };
+    #[cfg(target_arch = "wasm32")]
+    crate::profile("spans");
     if let Some(p) = s.f.point.as_mut() {
         if !c.routed_banks.is_empty() {
             let ed = log(d);
@@ -608,14 +620,34 @@ pub fn adjoint(c: &Cone, m: &Model, a: Coeff, mut s: Adjoint) {
     for (j, &w) in a.embed.iter().enumerate() {
         let v = s.linear * w;
         add_linear(j, v);
-        // A public token selects a complete row, including the second
-        // vocabulary block of the small model.
-        for (t, &tok) in c.tokens.iter().enumerate() {
-            let i = m.row(&m.mats[0], tok) + j;
-            let x = -v * a.token[t];
-            for (b, k) in [1, 2, 4, -8].into_iter().enumerate() {
-                weight_spike(&mut s, i + b * m.sh.d, x.times(k));
+        if !verifying {
+            for (t, &tok) in c.tokens.iter().enumerate() {
+                let i = m.row(&m.mats[0], tok) + j;
+                let x = -v * a.token[t];
+                for (b, k) in [1, 2, 4, -8].into_iter().enumerate() {
+                    weight_spike(&mut s, i + b * m.sh.d, x.times(k));
+                }
             }
+        }
+    }
+    // Token IDs select columns within a vocabulary block. The same
+    // embedding row weights apply to every token in that block.
+    if let Some(p) = s.f.point.as_mut() {
+        let mut by_block = vec![ZERO; m.sh.vocab.div_ceil(m.k)];
+        for (&tok, &factor) in c.tokens.iter().zip(&a.token) {
+            by_block[tok / m.k] += factor * p.cols[tok % m.k];
+        }
+        for (block, x) in by_block.into_iter().enumerate() {
+            if x == ZERO {
+                continue;
+            }
+            let start = m.row(&m.mats[0], block * m.k);
+            let mut row = ZERO;
+            for (b, k) in [1, 2, 4, -8].into_iter().enumerate() {
+                let offset = start + b * m.sh.d;
+                row += sc::dot(&a.embed, &p.rows[offset..offset + m.sh.d]).times(k);
+            }
+            p.total -= s.linear * x * row;
         }
     }
     let mut pos = 0;
@@ -709,7 +741,11 @@ pub fn adjoint(c: &Cone, m: &Model, a: Coeff, mut s: Adjoint) {
     if let Some(p) = s.f.point.as_mut() {
         p.total += value * sc::dot(&p.low, &a.token);
         s.f.v += bias * a.token.iter().copied().fold(ZERO, |s, x| s + x);
+        #[cfg(target_arch = "wasm32")]
+        crate::profile("gemm");
         public_gates(c, &a, &mut s, &spans, pos, &lo, &suffix, &high);
+        #[cfg(target_arch = "wasm32")]
+        crate::profile("gates");
         pos += c.products.len();
     } else {
         // A fixed KV coordinate is used by all later queries. Contract
@@ -731,7 +767,15 @@ pub fn adjoint(c: &Cone, m: &Model, a: Coeff, mut s: Adjoint) {
                     let cell = c.cells[(i & INDEX) as usize];
                     debug_assert_eq!(cell.bias, 0);
                     for t in first..n {
-                        spike(&mut s, c, base, &spans, (i & INDEX) as usize, t, z * a.token[t]);
+                        spike(
+                            &mut s,
+                            c,
+                            base,
+                            &spans,
+                            (i & INDEX) as usize,
+                            t,
+                            z * a.token[t],
+                        );
                     }
                 }
             }
