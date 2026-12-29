@@ -8,6 +8,8 @@
 #include "noise.hpp"
 #include "bridge.hpp"
 #include "shred_witness.hpp"
+#include "poh_witness.hpp"
+#include "muldiv_witness.hpp"
 
 // Rust owns the retained handle until its last synchronous check finishes.
 extern "C" void *slot_buffer(size_t bytes, u64 **data) {
@@ -53,6 +55,8 @@ struct Job {
     const std::array<u8, 81> *paths;
     size_t paths_n;
     const u8 *packets;
+    const slot::poh::Entry *poh;
+    size_t poh_n;
     const slot::Claim *claim;
     const u32 *counters;
     u8 *proof;
@@ -784,7 +788,9 @@ extern "C" bool slot_check(const Job *job, Metrics *m) {
                 const slot::Layout layout(j.claim->count);
                 int fee_bits = layout.counter;
                 int ledger = rows + slot::bridge::extra;
-                int total = ledger + slot::shred::rows(j.claim->count);
+                int boundary = ledger + slot::shred::rows(j.claim->count);
+                int arithmetic = boundary + slot::poh::Shape(layout.tx).rows;
+                int total = arithmetic + slot::muldiv::rows(layout.tx);
                 SharedBuf<u32> W(K * (total / 32), true), V(W.n, true);
                 static const slot::bridge::Lift lift(engine.key);
                 auto signs = slot::bridge::signs(leaf->local_digest, rows / H);
@@ -826,6 +832,10 @@ extern "C" bool slot_check(const Job *job, Metrics *m) {
                     std::fill(v + ledger / 32, v + total / 32, 0);
                 });
                 require(valid, "B4 quotient range");
+                slot::muldiv::pack(extra, layout.tx, W.p + arithmetic / 32, V.p + arithmetic / 32,
+                                   total / 32, j.fault);
+                slot::poh::pack(*j.claim, j.poh, j.poh_n, W.p + boundary / 32, V.p + boundary / 32,
+                                total / 32, j.fault);
                 slot::shred::pack(*j.claim, j.packets, W.p+ledger/32, V.p+ledger/32, total/32,j.fault);
                 if (getenv("SLOT_PROFILE"))
                     fprintf(stderr, "bridge %.2f ms\n", now_ms() - start);

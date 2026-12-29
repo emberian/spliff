@@ -1,9 +1,6 @@
 #pragma once
 #include "../../prover/apple-metal/split.hpp"
 #include <spliff/libspliff.hpp>
-#ifndef SPLIFF_ENABLE_METAL
-#include "stream_key.hpp"
-#endif
 
 // The packed Metal kernels and their adjoints work over p61. Keep that
 // arithmetic private. A phase publishes a blinded R36 root of its p61
@@ -52,7 +49,7 @@ using Plan = PlanarHop0Layout;
 using Root36 = array<u64, 6 * D>;
 constexpr int rank = 20, planes = 10, blind61 = (rank + 28) * D;
 constexpr int rootRings = rank * planes + Plan::R_ROOT_BLIND;
-constexpr int heights61[] = {131072, 32768, 16384};
+constexpr int heights61[] = {131072, 131072, 32768};
 constexpr int widths[] = {10, 7, 6};
 // The response is a sum across all leaf columns. More columns shorten
 // that sum's vector, at a cost of m*rank + m*m published rings.
@@ -63,18 +60,16 @@ constexpr int early = 3 + 2 * (depth - 1);
 static_assert(D == 64 && rankFirst == rank && Q36 == (1ULL << 36) - 303);
 static_assert(SPLIFF_WIRE_VERSION == 4 && Plan::R_CARRY_GRP == 5);
 static_assert(std::size(widths) <= Bank::MAX_K0_STEPS);
-// StreamMatrix36 repeats its key every SHARED_BLK_RINGS rings. A taller
-// column would commit only to the sum of its periods, and moving a digit
-// from ring r to ring r + 2048 would keep the commitment. Every R36 column
-// of this adapter must fit in one period.
+// Each column uses at most one block of public key material.
 constexpr int period36 = StreamMatrix36::SHARED_BLK_RINGS;
 static_assert(rootRings <= period36 && Bank::U_LIBRA_RINGS <= period36 &&
               Plan::U_BLK_RINGS <= period36);
-inline void one_period(int rings) { require(rings <= period36, "R36 column exceeds the key period"); }
+inline void one_period(int rings) { require(rings <= period36, "R36 column exceeds one block"); }
 
 inline void parameters(Hash &tr) {
     tr.put(PRIME61);
     tr.put(Q36);
+    tr.put(period36);
     tr.put(heights61);
     tr.put(widths);
     tr.put(rank);
@@ -129,25 +124,31 @@ struct Phases {
     void finish(F difference) { claims.back().target = difference; }
 };
 
+} // namespace slot::tucked
+#include "layer.hpp"
+
+namespace slot::tucked {
 struct Phase {
-    int start, offset, key_id;
-    Matrix &matrix;
+    vector<Layer> layers;
+    int start, offset;
+    Matrix *matrix;
     Values image;
-    static Matrix &get_matrix(Keys &keys, int n) {
-#ifndef SPLIFF_ENABLE_METAL
-        keys.cache.emplace_back(new Matrix(rank, n, false));
-#endif
-        return keys.get(rank, n);
+    Phase(Keys &keys, paired::Layout &layout, int first) : start(first) {
+        while (layout.size - start + blind61 > Layer::page) {
+            layers.emplace_back(keys, layout, start);
+            start = layers.back().images.off;
+        }
+        offset = layout.take(blind61, 1).off;
+        matrix = &keys.get(rank, (layout.size - start) / D);
     }
-    Phase(Keys &keys, paired::Layout &layout, int start)
-        : start(start), offset(layout.take(blind61, 1).off), key_id(keys.cursor),
-          matrix(get_matrix(keys, (layout.size - start) / D)) {}
 
     void send(Phases &ph, Data &x, Wire &wire, Transcript &tr) {
         auto &root = ph.roots.emplace_back();
 #ifdef SPLIFF_ENABLE_METAL
+        for (const auto &layer : layers)
+            layer.send(x);
         randomDigits(x.p + offset, blind61);
-        image = commit(matrix, x, start);
+        image = commit(*matrix, x, start);
         size_t first = ph.digits.size();
         ph.digits.resize(first + rootRings * D);
         i8 *dst = ph.digits.data() + first;
@@ -172,6 +173,8 @@ struct Phase {
     // Save the coefficients of each private right-hand side in wire order.
     // The verifier checks the claimed value in the exact integer bridge.
     void bind(Phases &ph, System &eq) const {
+        for (const auto &layer : layers)
+            layer.bind(eq);
         auto y = eq.random(rank * D);
         auto &claim = ph.claims.back();
         claim.y.insert(claim.y.end(), y.begin(), y.end());
@@ -179,18 +182,23 @@ struct Phase {
         for (int i = 0; i < rank; ++i)
             adj[i] = spectra(y.data() + i * D);
 #ifndef SPLIFF_ENABLE_METAL
-        column_key(*eq.point, {start, matrix.n * D, 1}, matrix, adj, key_id);
+        eq.point->key(*matrix, {start, matrix->n * D, 1}, adj);
 #else
         DotFp3 dot;
         for (int i = 0; i < rank * D; ++i)
             dot.add(y[i], image[i]);
         claim.target = claim.target + dot.sum();
         eq.rhs = eq.rhs + dot.sum();
-        par_for(matrix.n, [&](int i) {
+        par_for(matrix->n, [&](int i) {
             FR acc{};
             for (int k = 0; k < rank; ++k)
-                mac(acc, matrix.at(k, i), adj[k], true);
-            decode(acc, eq.q.data() + start + D * i);
+                mac(acc, matrix->at(k, i), adj[k], true);
+            F row[D];
+            decode(acc, row);
+            for (int j = 0; j < D; ++j) {
+                auto &q = eq.q[start + D * i + j];
+                q = q + row[j];
+            }
         });
 #endif
     }
@@ -203,7 +211,9 @@ struct Phase {
 struct Cap {
     Plan h{0, 0, 0, 0, 0, 0, 0};
     OuterCascadeSpec spec;
-    OuterPublicKeys pk{std::size(widths)};
+    // Reuse only the public page and limb tables between resident proofs.
+    // The masks, seed, digit planes and response belong to this instance.
+    inline static thread_local const OuterPublicKeys pk{std::size(widths), gpu};
     SuccinctProofWire proof;
     vector<i8> w, bank;
     vector<LibraMaskK0> masks;
@@ -233,22 +243,37 @@ struct Cap {
         h.r_p61_carries = 3 * Plan::R_CARRY_GRP;
         h.total_rings = carries + h.r_p61_carries;
 
-        // The library's planar factory uses smaller ranks. Recompute the
-        // capacities for this profile, including the whole Libra bank,
-        // two dedicated cancellation rings and all 36 leaf blinders.
+        // Only active K0 rounds enter this bank. The native p61 masks
+        // are already in the exact bridge. The rounded bank size affects
+        // subsequent heights, so solve the small monotone recurrence.
         spec.r0_rings = h.total_rings;
-        int n = h.total_rings;
-        for (int m : widths) {
-            int r = ceildiv(n, m) + 3;
-            int kb = spec.steps.empty() ? 22 : rank;
-            int dz = m >= 12 ? 3 : 2;
-            require(3 + lg(r) + lg(m) <= Bank::capacity(spec.steps.size()), "Libra capacity");
-            spec.steps.push_back({m, r, kb, 6, dz});
-            PlanarStepInputLayout step(m, r, kb, dz);
-            one_period(r);
-            one_period(step.u_pre_rings);
-            one_period(step.u_post_rings);
-            n = step.total_active_rings + Bank::U_LIBRA_RINGS;
+        auto &masks_layout = spec.bank;
+        masks_layout.s1_rings = 0;
+        masks_layout.first_var.fill(0);
+        int n;
+        for (;;) {
+            int reserved = masks_layout.committed();
+            n = h.total_rings;
+            spec.steps.clear();
+            for (int m : widths) {
+                int r = ceildiv(n, m) + 3;
+                int kb = spec.steps.empty() ? 22 : rank;
+                int dz = m >= 12 ? 3 : 2;
+                size_t i = spec.steps.size();
+                int count = 3 + lg(r) + lg(m);
+                require(count <= Bank::capacity(i), "Libra capacity");
+                masks_layout.first_var[i + 1] = masks_layout.first_var[i] + count;
+                spec.steps.push_back({m, r, kb, 6, dz});
+                PlanarStepInputLayout step(m, r, kb, dz);
+                one_period(r);
+                one_period(step.u_pre_rings);
+                one_period(step.u_post_rings);
+                n = step.total_active_rings + reserved;
+            }
+            auto &offset = masks_layout.first_var;
+            std::fill(offset.begin() + spec.steps.size() + 1, offset.end(), offset[spec.steps.size()]);
+            if (reserved == masks_layout.committed())
+                break;
         }
         spec.m_leaf = leaf_columns;
         spec.kb_leaf = rank;
@@ -265,17 +290,17 @@ struct Cap {
             return;
         seed = os_urandom_32();
         w.resize(h.total_rings * D);
-        bank.resize(Bank::TOTAL_BANK_RINGS * D);
+        bank.resize(masks_layout.total() * D);
         for (auto &s : spec.steps)
             masks.emplace_back(3 + lg(s.r_col) + lg(s.m_cols), seed, 100 + int(masks.size()));
-        Bank::pack_masks(masks, bank);
-        blind85(bank.data() + Bank::OFF_ULIB_BLIND * D, Bank::R_ULIB_LHL * D);
+        masks_layout.pack(masks, bank);
+        blind85(bank.data() + masks_layout.blind_offset() * D, Bank::R_ULIB_LHL * D);
         Hash otp("solcap/slot/libra-otp/v4");
         otp.put(seed);
-        pack_otp_7coords_planar(otp, bank.data() + Bank::OFF_ULIB_OTP * D);
+        pack_otp_7coords_planar(otp, bank.data() + masks_layout.otp_offset() * D);
         Values out;
-        pk.root_ulibra.commit_cols_fast_slots(bank.data(), Bank::U_LIBRA_RINGS * D, 1,
-                                              Bank::U_LIBRA_RINGS, 10, out);
+        pk.root_ulibra.commit_cols_fast_slots(bank.data(), masks_layout.committed() * D, 1,
+                                              masks_layout.committed(), 10, out);
         std::copy(out.begin(), out.end(), proof.u_libra.begin());
     }
 
@@ -335,6 +360,8 @@ struct Cap {
     }
     void pre(const Data &x, int n, Wire &wire, Transcript &tr) {
         tr.h.put(h.total_rings);
+        tr.h.put(spec.bank.first_var);
+        tr.h.put(spec.bank.committed());
         for (auto step : spec.steps) {
             tr.h.put(step.m_cols);
             tr.h.put(step.r_col);

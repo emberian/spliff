@@ -33,8 +33,9 @@ struct Value {
 // A leaf claim is a scalar product of an evaluation row and the committed
 // bit columns. Tie all 64 rotations using the same quinary reset as W.
 struct Read {
-    Weights row, col;
+    Weights row, col, repeat;
     Section e;
+    int offset = 0;
     Value value;
     explicit Read(paired::Layout &layout) : e(layout.take(256 * 3 * D)) {}
     void init(int start, span<const F> point, span<const F> coeff) {
@@ -49,19 +50,65 @@ struct Read {
             }
         }
     }
+    // Keep a repeated row factored on the verifier. The prover needs
+    // the dense row for evaluation against the packed bit matrix.
+    void scale_groups(Weights scales) {
+        require(!scales.empty() && row.size() % D == 0, "read group shape");
+        if (!gpu) {
+            repeat = std::move(scales);
+            return;
+        }
+        Weights unit = std::move(row);
+        row.resize(unit.size() * scales.size());
+        par_for(scales.size(), [&](int i) {
+            auto dst = row.data() + i * unit.size();
+            for (size_t j = 0; j < unit.size(); ++j)
+                dst[j] = unit[j] * scales[i];
+        });
+    }
+    void contract(paired::Point &p, Section z, const array<FR, 3> &eta) const {
+        if (repeat.empty())
+            return p.row(z, eta, row, nullptr);
+        const auto dual = p.dualRow(eta);
+        const int rings = int(row.size()) / D;
+        // rowDot is Fp-linear. Multiply by each of the three extension
+        // basis vectors once, then accumulate the weighted copies.
+        for (int r = 0; r < rings; ++r) {
+            const F *src = row.data() + r * D;
+            if (std::all_of(src, src + D, [](F a) { return a == F{}; }))
+                continue;
+            F basis_dot[3]{};
+            for (int k = 0; k < 3; ++k) {
+                F block[D];
+                for (int j = 0; j < D; ++j)
+                    block[j] = basis(src[j], k);
+                basis_dot[k] = paired::Point::rowDot(block, dual);
+            }
+            for (int i = 0; i < int(repeat.size()); ++i) {
+                F a = repeat[i];
+                auto term = basis_dot[0].times(a.a) + basis_dot[1].times(a.b) + basis_dot[2].times(a.c);
+                p.value = p.value + p.scale(z, rings * i + r) * term;
+            }
+        }
+    }
 #ifdef SPLIFF_ENABLE_METAL
-    void publish(SharedBuf<u32> &tile, Data &x) const { evaluate_bits(tile, x, e, row); }
+    void publish(SharedBuf<u32> &tile, Data &x) const { evaluate_bits(tile, x, e, row, offset); }
 #endif
     void bind(System &eq, Section pads, const Fold &beta, Section z) const {
-        F t = eq.rng.field();
+        bind_scaled(eq, pads, beta, z, eq.rng.field());
+    }
+    void bind_scaled(System &eq, Section pads, const Fold &beta, Section z, F t) const {
+        size_t length = row.size() * (repeat.empty() ? 1 : repeat.size());
+        require(offset % D == 0 && size_t(offset) + length <= size_t(z.n), "read range");
+        z.off += offset;
         Weights w = col;
         for (auto &a : w)
             a = a * t;
         value.constrain(eq, pads, F{} - t);
         EvalTie tie(eq, e, beta, w);
-        z.n = int(row.size());
+        z.n = int(length);
         if (eq.point)
-            return eq.point->row(z, tie.eta, row, nullptr);
+            return contract(*eq.point, z, tie.eta);
         par_for(z.n / D, [&](int i) {
             auto a = spectra(row.data() + i * D);
             FR r{};

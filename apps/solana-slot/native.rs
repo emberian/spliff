@@ -29,6 +29,8 @@ struct Job {
     paths: *const [u8; 81],
     paths_n: usize,
     packets: *const u8,
+    poh: *const [u8; 64],
+    poh_n: usize,
     claim: *const wire::Claim,
     counters: *const u32,
     proof: *mut u8,
@@ -94,6 +96,8 @@ pub fn check(
     );
     let job = Job {
         packets: packets.as_ptr(),
+        poh: records.poh_inputs.as_ptr(),
+        poh_n: records.poh_inputs.len(),
         wide: arith.wide.as_ptr(),
         products: arith.wide.len(),
         quorum: arith.quorum.as_ptr(),

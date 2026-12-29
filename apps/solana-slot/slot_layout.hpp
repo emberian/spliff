@@ -14,7 +14,7 @@ struct Claim {
     Descriptor sha, swap, ed;
     u64 slot, parent;
     const u8 *roots;
-    array<u8, 32> first_chain;
+    array<u8, 32> first_chain, poh_start, poh_end;
 };
 // All sizes below count bits per column. Keep the linear checks out of
 // auxiliary streams. The low eight bits of the row index select a column.

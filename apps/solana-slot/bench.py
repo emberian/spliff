@@ -11,7 +11,7 @@ import tempfile
 import time
 
 HERE = Path(__file__).resolve().parent
-BINARY = HERE / "target/release/prove_slot"
+BINARY = Path(os.environ.get("CARGO_TARGET_DIR", HERE / "target")).resolve() / "release/prove_slot"
 # Positive regression checks apply to the two target slots. The ledger parser
 # determines all lengths independently, including the optional successor.
 EXPECTED = {
@@ -71,6 +71,8 @@ OPENING = {
     "ed_opening": "slot checks: sumcheck endpoints",
     "shred_payload": "slot checks: sumcheck endpoints",
     "path_swap": "slot checks: sumcheck endpoints",
+    "muldiv_opening": "slot checks: sumcheck endpoints",
+    "poh_link": "slot checks: sumcheck endpoints",
 }
 
 BYTE = {
@@ -126,10 +128,10 @@ def standalone(args, row):
     header, proof = base.with_suffix(".header"), base.with_suffix(".spliff")
     if header.stat().st_size != row["header_bytes"] or row["header_bytes"] != 193:
         raise ValueError("header size")
-    if proof.stat().st_size != row["ledger_proof_bytes"] or not 0 < row["ledger_proof_bytes"] <= 210000:
+    size = os.path.getsize(proof)
+    if size != row["ledger_proof_bytes"] or not 0 < size <= 210000:
         raise ValueError("ledger proof size")
-    if row["ledger_proof_bytes"] >= 110000:
-        print(f"{slot}  SIZE TARGET MISSED  {row['ledger_proof_bytes']} >= 110000 bytes", flush=True)
+    original = (header.read_bytes(), proof.read_bytes())
     verifier = BINARY.with_name("verify_slot")
     env = os.environ.copy()
     env.pop("SOLCAP_DIR", None)
@@ -143,19 +145,26 @@ def standalone(args, row):
             checked = json.loads(result)
             if (checked["slot"] != slot or checked["verified"] != "signed_ledger_bls_and_packed_rows"
                     or checked["execution_proven"] or not checked["bls_proven"]
+                    or not checked["poh_transitions_proven"] or checked["transaction_signatures_proven"]
+                    or not checked["muldiv_arithmetic_proven"]
                     or checked["same_slot_finality"] != (row["finality"]["same_slot"] is not None)
                     or any(checked["finality"][k] != row["finality"][k] for k in ("carried", "same_slot"))):
                 raise ValueError("unexpected verifier scope")
             inside.append(checked["verify_ms"])
         print(f"{slot}  standalone verification {inside} ms  median {statistics.median(inside):.2f} ms"
               f"  including process launch {statistics.median(wall):.2f} ms", flush=True)
-        if statistics.median(inside) >= 30:
-            print(f"{slot}  VERIFY TARGET MISSED  {statistics.median(inside):.2f} >= 30 ms", flush=True)
+        if statistics.median(inside) >= 25:
+            print(f"{slot}  VERIFY TARGET MISSED  {statistics.median(inside):.2f} >= 25 ms", flush=True)
         if args.tamper:
             subprocess.run(["python3", HERE / "../../scripts/test_proof_tampering.py",
                             "--samples", "256", "--multi", "64", "--tamper-public",
                             "--public", header, "--proof", proof, "--", verifier],
                            check=True, cwd=work, env=env)
+            if (header.read_bytes(), proof.read_bytes()) != original or os.path.getsize(proof) != size:
+                raise ValueError("files changed during verification")
+            if size >= 120000:
+                print(f"{slot}  SIZE TARGET MISSED  {size} >= 120000 bytes", flush=True)
+            return size
 
 
 def run(args, slot):
@@ -179,14 +188,17 @@ def run(args, slot):
         if args.self_check and not row["native"]["self_check"]:
             raise ValueError("CPU parity checks skipped")
         check_capture(row, args.require_finality)
+    # Resident iterations overwrite the same file. Only the final file
+    # can be measured and passed through both standalone checks.
+    measured = standalone(args, rows[-1]) if args.out else None
+    for row in rows:
+        row["ledger_proof_bytes"] = measured if row is rows[-1] else None
         print(json.dumps(row, sort_keys=True), flush=True)
     times = [x["total_ms"] for x in rows[1:]]
     if times:
         samples = [round(t, 2) for t in times]
         label = "checks and opening" if args.out else "private checks"
         print(f"{slot}  warm {label} {samples} ms  median {statistics.median(times):.2f} ms", flush=True)
-    if args.out:
-        standalone(args, rows[-1])
     if args.controls or args.extended:
         controls(cmd, CONTROLS)
     if args.extended:

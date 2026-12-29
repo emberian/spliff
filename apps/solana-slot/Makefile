@@ -2,11 +2,13 @@
 .PHONY: all test extended clean
 export PYTHONDONTWRITEBYTECODE := 1
 export GMP_PREFIX ?= $(shell brew --prefix gmp)
+export CARGO_TARGET_DIR ?= target
+RELEASE := $(CARGO_TARGET_DIR)/release
 PAIRED := ../../prover/apple-metal
 SPLIFF := ../../prover/libspliff
 all: build/staged build/slot.metal build/cdt.inc build/tmp/cdt.inc
 	cargo build --locked --release
-	ln -f target/release/prove_slot target/release/solcap-witness
+	ln -f "$(RELEASE)/prove_slot" "$(RELEASE)/solcap-witness"
 build/staged: stage.py $(wildcard ../../third_party/blake3/blake3*.c ../../third_party/blake3/blake3*.h)
 	python3 stage.py
 	touch $@

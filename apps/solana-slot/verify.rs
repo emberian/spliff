@@ -273,7 +273,7 @@ fn verify(mut h: &[u8], body: &[u8]) -> Check<Verified> {
         "header",
     )?;
     let mut s = body;
-    check(take(&mut s, 8)? == wire::MAGIC, "expected SLDGR v5")?;
+    check(take(&mut s, 8)? == wire::MAGIC, "expected SLDGR v6")?;
     // Separate the bounded marker records before the expensive checks so
     // signature verification can overlap the CPU polynomial opening.
     fn record<'a>(s: &mut &'a [u8]) -> Check<&'a [u8]> {
@@ -385,6 +385,7 @@ fn main() {
             serde_json::json!({"slot":v.slot,"verified":"signed_ledger_bls_and_packed_rows",
             "finality":{"carried":v.carried.report(),"same_slot":v.same_slot.as_ref().map(Certificate::report)},
             "same_slot_finality":v.same_slot.is_some(),
+            "muldiv_arithmetic_proven":true,"poh_transitions_proven":true,"transaction_signatures_proven":false,
             "execution_proven":false,"bls_proven":true,"verify_ms":t.elapsed().as_secs_f64()*1000.})
         ),
         Err(e) => {
@@ -458,7 +459,7 @@ mod tests {
     // Run on fresh files produced by bench.py. Hold the transcript binding
     // constant to exercise the scalar equations independently of rehashing.
     #[test]
-    #[ignore = "requires both freshly generated SLDGR v5 files"]
+    #[ignore = "requires both freshly generated SLDGR v6 files"]
     fn packed_public_equations() {
         let dir = std::path::PathBuf::from(env::var_os("SLOT_TEST_DIR").unwrap());
         let mut files = Vec::new();
@@ -467,10 +468,10 @@ mod tests {
             let body = std::fs::read(dir.join(format!("{slot}.spliff"))).unwrap();
             let v = verify(&header, &body).unwrap();
             let mut obsolete = body.clone();
-            obsolete[5] = 4;
+            obsolete[5] = 5;
             assert!(matches!(
                 verify(&header, &obsolete),
-                Err("expected SLDGR v5")
+                Err("expected SLDGR v6")
             ));
             let mut s = &body[8..];
             let shreds = wire::Shreds::new(&header, s).unwrap();
@@ -504,11 +505,23 @@ mod tests {
             let account = 36 + 6 * 64 * 36 / 8;
             let byte = account + 23 * fields(depth);
             let product = byte + 23 * fields(17);
+            // Product batch sends an initial field, eight two-field
+            // rounds and a pair. MulDiv follows with its own pads.
+            let muldiv = product + 23 * (1 + 8 * 2 + 2);
             let reject = |bad: &[u8]| {
                 let claim = wire::Claim::new(shreds, digest, count, cu, sigs, pre, post);
                 assert!(!unsafe { slot_verify_rows(&claim, bad.as_ptr(), bad.len()) });
             };
-            for offset in [36, account, account + 6 * 23, byte, byte + 6 * 23, product] {
+            for offset in [
+                36,
+                account,
+                account + 6 * 23,
+                byte,
+                byte + 6 * 23,
+                product,
+                muldiv,
+                muldiv + 3 * 23,
+            ] {
                 let mut bad = s.to_vec();
                 bad[offset] ^= 1;
                 reject(&bad);

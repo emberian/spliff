@@ -3,11 +3,14 @@
 #include "slot_cascade.hpp"
 #include "bridge_row.hpp"
 #include "packed_commit.hpp"
+#include "block36.hpp"
 #include "lookup.hpp"
 #include "shred_row.hpp"
+#include "poh_row.hpp"
+#include "muldiv_row.hpp"
 
-// The native p61 commitment covers the B4 witness and its folded
-// coefficient equations. The full local transcript remains private.
+// The R36 block images cover the B4 witness, its folded equations
+// and the additional ledger and arithmetic rows. The full local transcript remains private.
 namespace slot {
 
 using namespace paired;
@@ -134,6 +137,9 @@ struct Linear {
             });
         }
         shred::bind(c, cones, coins, gpu ? row.data() + ledger : private_path.data(), rhs, constant);
+        auto hash_row = (gpu ? row.data() + ledger : private_path.data()) + shred::rows(l.tx);
+        poh::bind(poh::Shape(l.tx), cones.sha, coins, hash_row, constant);
+        muldiv::constrain(l.tx, coins, hash_row + poh::Shape(l.tx).rows);
         for (int j = 0; j < 256; j++)
             pub = pub + col[j] * (constant - rhs[j]);
         if (gpu) {
@@ -146,8 +152,8 @@ struct Linear {
         }
     }
 
-    // Only the short prefix has nonuniform row weights. On the identity
-    // suffix, eq(r,i) separates into a low 64-coefficient ring and a high
+    // Between the prefix and the ledger the identity row weights
+    // separate. Here eq(r,i) separates into a low 64-coefficient ring and a high
     // scalar. Push the three basis vectors through the transpose once.
     void contract(paired::Point &p, Section z, const array<FR, 3> &eta) const {
         auto v = p.dualRow(eta);
@@ -215,7 +221,9 @@ inline void prove_or_verify(const Claim &claim, RowWire &wire, int rows, Digest 
             "counter range");
     wire.data(&rows, 4);
     wire.data(leaf.data(), leaf.size());
-    require(rows == l.height + bridge::extra + shred::rows(l.tx) && rows >= l.end, "row dimensions");
+    int boundary = l.height + bridge::extra + shred::rows(l.tx);
+    int arithmetic = boundary + poh::Shape(l.tx).rows;
+    require(rows == arithmetic + muldiv::rows(l.tx) && rows >= l.end, "row dimensions");
     auto fee = ConeDesc::from_bytes({claim.fee_cone, claim.fee_len});
     require(fee.n == 591 && fee.inputs == 196 && fee.ties == 196, "fee descriptor");
     auto ed = ConeDesc::from_bytes({claim.ed.data,claim.ed.len});
@@ -226,9 +234,11 @@ inline void prove_or_verify(const Claim &claim, RowWire &wire, int rows, Digest 
     const Shape s(shape, 256, 256);
     int dim = s.bits + 1;
     Transcript tr;
-    tr.h = Hash("solcap/packed-columns/v5");
+    tr.h = Hash("solcap/packed-columns/v6");
     tr.h.put(claim.binding);
     tr.h.put(leaf);
+    tr.h.put(claim.poh_start);
+    tr.h.put(claim.poh_end);
     tr.h.put(rows);
     tr.h.put(fee.cone_sha256);
     tr.h.put(ed.cone_sha256);
@@ -247,18 +257,23 @@ inline void prove_or_verify(const Claim &claim, RowWire &wire, int rows, Digest 
     // The CLI has a single resident capture per process. Only public CRS
     // matrices are reused. Reset their deterministic order each iteration.
     static thread_local Keys keys;
-    if (!keys.cache.empty() && keys.cache[0]->n != rows / D)
+    static thread_local int prior_rows;
+    if (prior_rows != rows)
         keys.cache.clear();
+    prior_rows = rows;
     keys.cursor = 0;
 #else
     Keys keys;
-    // Reserve the same key index as the prover, but stream its coordinates.
-    keys.cache.emplace_back(new Matrix(s.rank, rows / D, false));
 #endif
-    auto &a = keys.get(s.rank, rows / D);
+    static const blocks::Key key;
     paired::Layout layout;
-    auto c = layout.take(s.K * s.rank * D);
+    blocks::Commitments c(rows, layout);
+    tr.h.put(c.blocks);
+    tr.h.put(muldiv::count(l.tx));
+    tr.h.put(key.crs.seed);
+    lap("R36 setup");
     lookup::Argument arg(tr, wire, layout, lg(l.ports_n));
+    auto mul_masks = layout.take(3 * (3 + 2 * (lg(muldiv::count(l.tx)) + 1)));
     tucked::Phases phases;
     phases.self_check = self_check;
     tucked::Phase first(keys, layout, 0);
@@ -268,23 +283,23 @@ inline void prove_or_verify(const Claim &claim, RowWire &wire, int rows, Digest 
     tucked::Phase second(keys, layout, y.off);
     auto e = layout.take(s.K * 3 * D);
     lookup::Read accounts(layout), bytes(layout);
+    poh::Links links(layout);
+    muldiv::Argument products_arg(l.tx, arithmetic, tr, mul_masks, layout);
     tucked::Phase third(keys, layout, e.off);
     // The quinary reset of 256 binary columns has magnitude <= 2*64*256.
+    c.reserve(layout);
     auto z = layout.take(rows, 1);
     Data x = tucked::allocate_native(layout.size, 0);
     LibraMaskFp3 mask;
     Messages sc(tr, mask, gpu);
     Projection projection(rows / D);
 #ifdef SPLIFF_ENABLE_METAL
-    SharedBuf<u32> tile(w->n, true);
-    par_for(rows / H * s.K, [&](int i) {
-        std::copy_n(w->p + i * (H / 32), H / 32,
-                    tile.p + (i % (rows / H) * s.K + i / (rows / H)) * (H / 32));
-    });
-    lap("setup+tile");
-    packed_commit(a, tile, x, c);
-    if (self_check)
-        check_column(a, *w, x, c);
+    c.send(key, *w, x);
+    lap("R36 block commitments");
+    if (self_check) {
+        blocks::check_separation(key);
+        c.check(key, *w, x);
+    }
     Hash h("solcap/disjoint/v2");
     h.put(os_urandom_32());
     SampleFp3 coins(h);
@@ -296,13 +311,16 @@ inline void prove_or_verify(const Claim &claim, RowWire &wire, int rows, Digest 
     (void)v;
     (void)gram;
 #endif
-    lap("p61 commit");
+
     arg.init(x);
+    products_arg.prepare(x);
     first.send(phases, x, wire, tr);
+    lap("phase root");
     auto seed = tr.draw("solcap/slot/bin1/v4");
     arg.tree(l, w, rows / 32, false, accounts);
     arg.tree(l, w, rows / 32, true, bytes);
     arg.finish();
+    products_arg.run(wire, w, rows / 32);
     lap("lookup arguments");
     projection.expand(seed);
 #ifdef SPLIFF_ENABLE_METAL
@@ -344,13 +362,16 @@ inline void prove_or_verify(const Claim &claim, RowWire &wire, int rows, Digest 
     wire.field(end.y);
     tr.h.put(end);
     lap("sumcheck");
+    links.init(claim, boundary, tr);
     Linear tie(claim, l, fee, ed, cones, rows, span(sc.r).first(s.bits), col, leaf,
                SampleFp3(tr.draw("solcap/affine/v3")));
 #ifdef SPLIFF_ENABLE_METAL
     lap("linear");
-    evaluate_bits(tile, x, e, tie.row);
-    accounts.publish(tile, x);
-    bytes.publish(tile, x);
+    evaluate_bits(*w, x, e, tie.row);
+    accounts.publish(*w, x);
+    bytes.publish(*w, x);
+    links.publish(*w, x);
+    products_arg.publish(*w, x);
 #endif
     lap("p61 eval");
     third.send(phases, x, wire, tr);
@@ -365,7 +386,8 @@ inline void prove_or_verify(const Claim &claim, RowWire &wire, int rows, Digest 
                 planes[i][2 * (std::abs(v) - 1) + (v < 0)] |= 1ULL << j;
         }
     }
-    run("slot_reset", rows / 128, 1, {tile.mtl, planes.mtl, x.mtl}, {u32(rows), u32(s.K), u32(z.off)});
+    run("slot_reset", rows / 128, 1, {w->mtl, planes.mtl, x.mtl}, {u32(rows), u32(s.K), u32(z.off)});
+    c.lift(key, beta, z, x);
 #endif
     // Commit T and Libra coefficients before sampling the
     // equations, including the bridge to Z. No coordinates are sampled away.
@@ -377,8 +399,11 @@ inline void prove_or_verify(const Claim &claim, RowWire &wire, int rows, Digest 
         arg.bind(eq);
         accounts.bind(eq, arg.hidden, beta, z);
         bytes.bind(eq, arg.hidden, beta, z);
-        Hom hom(eq, s.rank), proj(eq, projections);
-        hom.columns(eq, c, beta.f);
+        links.bind(eq, arg.hidden, beta, z);
+        products_arg.bind(eq, beta, z);
+        c.bind(key, beta, z, eq);
+        lap("block equations");
+        Hom proj(eq, projections);
         proj.columns(eq, y, beta.f);
         F initial = eq.rng.field(), final = eq.rng.field();
         F u = eq.rng.field(), v = eq.rng.field();
@@ -414,13 +439,11 @@ inline void prove_or_verify(const Claim &claim, RowWire &wire, int rows, Digest 
 #ifndef SPLIFF_ENABLE_METAL
         if (eq.point) {
             lap("prior");
-            column_key(*eq.point, z, a, hom.f, 0);
-            lap("streamed key");
             eq.point->project(projection, z, proj.f);
             tie.contract(*eq.point, z, eval.eta);
         } else
 #endif
-            eval.folded(eq, z, tie.row, a, hom, &projection, &proj);
+            eval.folded(eq, z, tie.row, projection, proj);
     });
     lap("cascade");
     require(wire.pos == wire.buf.size(), "trailing proof bytes");

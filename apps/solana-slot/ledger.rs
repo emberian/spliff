@@ -232,6 +232,7 @@ pub fn open(root: &Path, slot: u64, mutation: &str) -> Opened {
 pub struct Entries {
     pub txs: Vec<VersionedTransaction>,
     pub entries: Vec<Range<usize>>,
+    pub poh_inputs: Vec<[u8; 64]>,
     pub sigs: u64,
     pub versions: [usize; 3],
 }
@@ -249,6 +250,7 @@ pub fn entries(
     assert_eq!(take(&mut e, 8), b"SOLENT01");
     let count = word(&mut e) as usize;
     let mut spans = Vec::new();
+    let mut poh_inputs = Vec::with_capacity(count);
     let mut txs = Vec::new();
     let mut sigs = 0;
     let mut versions = [0; 3];
@@ -298,6 +300,10 @@ pub fn entries(
             poh = if m > 0 {
                 spans.push(start..txs.len());
                 let mix = tree(leaves, |a, b| hash(&[&[1], a, b]));
+                let mut pair = [0; 64];
+                pair[..32].copy_from_slice(&poh);
+                pair[32..].copy_from_slice(&mix);
+                poh_inputs.push(pair);
                 hash(&[&poh, &mix])
             } else {
                 hash(&[&poh])
@@ -314,6 +320,7 @@ pub fn entries(
     Entries {
         txs,
         entries: spans,
+        poh_inputs,
         sigs,
         versions,
     }

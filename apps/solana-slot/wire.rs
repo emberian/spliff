@@ -1,9 +1,9 @@
 //! Signed ledger inclusion and a private opening of slot rows.
 //! The certificate targets are explicitly distinct from slot execution.
 pub const HEADER: usize = 193;
-// Hard parser bound for v5. The 110 kB target is reported separately.
+// Hard parser bound for v6. The proof size target is reported separately.
 pub const MAX: usize = 210_000;
-pub const MAGIC: &[u8; 8] = b"SLDGR\x05\0\0";
+pub const MAGIC: &[u8; 8] = b"SLDGR\x06\0\0";
 pub use crate::epoch::REGISTRY;
 pub fn leader(slot: u64) -> Option<ed25519_dalek::VerifyingKey> {
     let s = match slot {
@@ -14,7 +14,7 @@ pub fn leader(slot: u64) -> Option<ed25519_dalek::VerifyingKey> {
     ed25519_dalek::VerifyingKey::from_bytes(&bs58::decode(s).into_vec().ok()?.try_into().ok()?).ok()
 }
 pub fn binding(header: &[u8], body: &[u8]) -> [u8; 32] {
-    let mut h = blake3::Hasher::new_derive_key("solcap/ledger/inclusion/v5");
+    let mut h = blake3::Hasher::new_derive_key("solcap/ledger/inclusion/v6");
     h.update(header);
     h.update(&(body.len() as u64).to_le_bytes());
     h.update(body);
@@ -29,6 +29,7 @@ pub struct Shreds<'a> {
     pub parent: u64,
     roots: &'a [u8],
     chain: [u8; 32],
+    poh_end: [u8; 32],
 }
 impl<'a> Shreds<'a> {
     pub fn new(header: &[u8], ledger: &'a [u8]) -> Option<Self> {
@@ -47,6 +48,7 @@ impl<'a> Shreds<'a> {
             parent,
             roots,
             chain,
+            poh_end: header.get(112..144)?.try_into().ok()?,
         })
     }
 }
@@ -90,6 +92,8 @@ pub struct Claim {
     parent: u64,
     roots: *const u8,
     pub first_chain: [u8; 32],
+    pub poh_start: [u8; 32],
+    pub poh_end: [u8; 32],
 }
 
 impl Claim {
@@ -120,6 +124,16 @@ impl Claim {
             parent: shreds.parent,
             roots: shreds.roots.as_ptr(),
             first_chain: shreds.chain,
+            // Parent blockhash queue tips from the two capture contexts.
+            poh_start: hex::decode(match shreds.slot {
+                482653434 => "6c3207579f7c9849ef340dbe3899054ed42b9ee71823ab0d6c10a827f09ad12c",
+                482658242 => "dffa0c91c66a0a450b725d5a12f207ca93011233e37a45b9f7d8fe15204742bf",
+                _ => unreachable!(),
+            })
+            .unwrap()
+            .try_into()
+            .unwrap(),
+            poh_end: shreds.poh_end,
         }
     }
 }

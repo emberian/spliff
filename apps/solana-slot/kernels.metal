@@ -526,7 +526,7 @@ kernel void slot_reset(device const ulong *tile [[buffer(0)]],
     for(uint j=0;j<cfg.y;j++) {
         ulong4 m=planes[j];
         m^=(m^m.yxwz)&~mask;
-        uint2 bits=as_type<uint2>(tile[(ring/1024*cfg.y+j)*1024+ring%1024]);
+        uint2 bits=as_type<uint2>(tile[j*(cfg.x/64)+ring]);
         ulong v=rotate(as_type<ulong>(reverse_bits(bits.yx)),ulong((k+1)&63));
         uint4 n=popcount(uint4(m&v))+popcount(uint4((m&v)>>32));
         sum+=int(n.x)-int(n.y)+2*(int(n.z)-int(n.w));
@@ -760,11 +760,11 @@ template<uint R>
 inline void slot_bits(device const ulong *tile, device const ulong2 *key,
                       device const ulong2 *lut, device ulong2 *partial,
                       uint4 cfg, uint3 g, uint t) {
-    g.y+=cfg.w;
+    g.y+=cfg.w&255u;
     uint col=g.x*4+t/32, lane=t%32;
     ulong2 acc[R]={};
     for(uint j=g.y*cfg.z; j<(g.y+1)*cfg.z; ++j) {
-        ulong bits=tile[((j>>10)*256+col)*1024+(j&1023)];
+        ulong bits=tile[col*cfg.x+(cfg.w>>8)+j];
         if(!bits) continue;
         ulong2 x=0;
         #pragma unroll
@@ -772,18 +772,13 @@ inline void slot_bits(device const ulong *tile, device const ulong2 *key,
         x=ulong2(norm61(x.x),norm61(x.y));
         #pragma unroll
         for(uint h=0;h<R;++h) {
-            ulong2 y=key[(h*cfg.x+j)*32+lane];
+            ulong2 y=key[(h*cfg.y*cfg.z+j)*32+lane];
             acc[h].x=norm61(acc[h].x+3*Q61+slot_product(x.x,y.x)-slot_product(x.y,y.y));
             acc[h].y=norm61(acc[h].y+slot_product(x.x,y.y)+slot_product(x.y,y.x));
         }
     }
     for(uint h=0;h<R;++h)
         partial[((col*R+h)*cfg.y+g.y)*32+lane]=acc[h];
-}
-kernel void slot_bits20(device const ulong *tile [[buffer(0)]], device const ulong2 *key [[buffer(1)]],
-                        device const ulong2 *lut [[buffer(2)]], device ulong2 *partial [[buffer(3)]],
-                        PARAM, IDS) {
-    slot_bits<20>(tile,key,lut,partial,cfg,g,t);
 }
 kernel void slot_bits3(device const ulong *tile [[buffer(0)]], device const ulong2 *key [[buffer(1)]],
                        device const ulong2 *lut [[buffer(2)]], device ulong2 *partial [[buffer(3)]],
@@ -803,5 +798,96 @@ kernel void slot_digits(device const ulong *x [[buffer(0)]],device int *out [[bu
         int d=int((v+32768)&65535)-32768;
         out[cfg.w+(4*j+k)*64+i%64]=d;
         v=(v-d)>>16;
+    }
+}
+
+// Each pair of SIMD groups processes one binary column. A SIMD group
+// owns a single contiguous half of the transform and skips zero rings
+// uniformly. No reduction ever crosses a 2048-ring block boundary.
+kernel void slot_block36(device const ulong *w [[buffer(0)]],
+                         device const uint *key [[buffer(1)]],
+                         device const uint *lut [[buffer(2)]],
+                         device uint *tmp [[buffer(3)]], PARAM, IDS) {
+    uint prime=g.y&1, part=(g.y/2)%cfg.z, block=g.y/(2*cfg.z);
+    uint p=prime ? 2147478017u : 2147483137u;
+    uint col=2*g.x+t/64, lane=t%64;
+    uint first=(block+cfg.y)*2048;
+    uint acc[20]={};
+    for(uint i=part;i<2048 && first+i<cfg.x;i+=cfg.z) {
+        ulong bits=w[col*cfg.x+first+i];
+        if(!bits) continue;
+        uint x=0;
+        #pragma unroll
+        for(uint b=0;b<8;++b)
+            x=red31(x+lut[((prime*8+b)*256+uint(uchar(bits>>(8*b))))*64+lane],p);
+        #pragma unroll
+        for(uint k=0;k<20;++k) {
+            uint s=key[((prime*20+k)*2048+i)*64+lane];
+            uint2 y=uint2(mulhi(s,p)+uint(s!=0),s);
+            acc[k]=red31(acc[k]+mulp31(x,y,p),p);
+        }
+    }
+    for(uint k=0;k<20;++k)
+        tmp[((((block*20+k)*2+prime)*256+col)*cfg.z+part)*64+lane]=acc[k];
+}
+
+kernel void slot_inverse36(device const uint *tmp [[buffer(0)]],
+                           device const uint2 *inverse [[buffer(1)]],
+                           device uint *crt [[buffer(2)]], PARAM, IDS) {
+    uint prime=g.y&1, p=prime ? 2147478017u : 2147483137u;
+    uint col=g.x*2+t/64, lane=t%64, i=g.y*256+col;
+    threadgroup uint v[128];
+    uint acc=0;
+    for(uint part=0;part<cfg.x;++part)
+        acc=red31(acc+tmp[(i*cfg.x+part)*64+lane],p);
+    v[t]=acc;
+    for(uint d=1;d<64;d*=2) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint a=v[t&~d], b=v[t|d];
+        uint2 tw=inverse[prime*64+32/d+lane/(2*d)];
+        uint y=(lane&d) ? mulp31(a+p-b,tw,p) : red31(a+b,p);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        v[t]=y;
+    }
+    crt[i*64+lane]=mulp31(v[t],inverse[prime*64],p);
+}
+
+// The product fits strictly inside half the two-prime CRT interval.
+// Center before reducing modulo Q36 and splitting into balanced digits.
+kernel void slot_reduce36(device const uint *crt [[buffer(0)]],
+                          device int *out [[buffer(1)]], PARAM, IDS) {
+    constexpr ulong p=2147483137ul, q=2147478017ul, mod=(1ul<<36)-303;
+    uint i=g.x*128+t, base=g.y*2*256*64;
+    ulong u=crt[base+i], v=crt[base+256*64+i];
+    ulong t0=((v+2*q-u)*cfg.w)%q;
+    ulong a=u+p*t0;
+    long x=long(a)-(a>p*q/2 ? long(p*q) : 0);
+    x%=long(mod);
+    if(x>long(mod/2)) x-=long(mod);
+    if(x< -long(mod/2)) x+=long(mod);
+    int d=int((x+131072)&262143)-131072;
+    uint dst=cfg.x+(cfg.y*cfg.z+g.y)*2*256*64+i;
+    out[dst]=d;
+    out[dst+256*64]=int((x-d)>>18);
+}
+
+// The block images have 18-bit digits. Use a wide first fold and
+// preserve the high plane even under the worst quinary challenge.
+kernel void slot_reset_wide(device const int *x [[buffer(0)]],device const int *c [[buffer(1)]],
+                             device int *dst [[buffer(2)]],PARAM,IDS) {
+    uint i=g.x*128+t,base=i&~63u,k=i&63u;
+    long z=0;
+    for(uint j=0;j<cfg.y;++j) {
+        int a=0;
+        for(uint h=0;h<64;++h) {
+            int v=c[j*64+((k-h)&63)];
+            a+=x[j*cfg.x+base+h]*(h>k ? -v : v);
+        }
+        z+=a;
+    }
+    for(uint d=0;d<3;++d) {
+        int v=int((z+32768)&65535)-32768;
+        dst[cfg.z+3*base+k+64*d]=v;
+        z=(z-v)>>16;
     }
 }

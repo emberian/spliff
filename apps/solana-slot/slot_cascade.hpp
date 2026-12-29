@@ -216,7 +216,7 @@ inline void reduce(Keys &keys, RowWire &wire, Transcript &tr, Phases &ph, int ro
     auto e = layout.take(m * 3 * D);
     if (!last)
         post = std::make_unique<Phase>(keys, layout, e.off);
-    auto z = layout.take(l, 2);
+    auto z = layout.take(l, round == 0 ? 3 : 2);
     std::unique_ptr<Cap> cap;
     if (last)
         cap = std::make_unique<Cap>(e.off, e.len(), z.len());
@@ -249,7 +249,19 @@ inline void reduce(Keys &keys, RowWire &wire, Transcript &tr, Phases &ph, int ro
     sc.claim = sc.initial;
     tr.h.put(sc.initial);
     wire.rounds(sc, dim);
-    Point point(sc.r);
+    // Avoid growing a power-of-two equality table serially on the
+    // critical path. Materialize only the rings used by the adjoint.
+    span<const F> r(sc.r);
+    require(r.size() >= 17 && n % D == 0, "native page dimensions");
+    Point point(r.first(6));
+    auto within = build_eq_fp3(r.subspan(6, 11));
+    auto page = build_eq_fp3(r.subspan(17));
+    point.hi.resize(n / D);
+    par_for(ceildiv(n / D, period36), [&](int i) {
+        int base = period36 * i, len = std::min(period36, n / D - base);
+        for (int j = 0; j < len; ++j)
+            point.hi[base + j] = within[j] * page[i];
+    });
     System prior(n, before, &point);
     equations(prior);
     ph.finish(sc.initial - prior.rhs);
@@ -267,7 +279,10 @@ inline void reduce(Keys &keys, RowWire &wire, Transcript &tr, Phases &ph, int ro
         post->send(ph, next, wire, tr);
     Fold c(m, tr.draw("solcap/slot/reset/v4"));
 #ifdef SPLIFF_ENABLE_METAL
-    reset(x, false, c, z, next);
+    if (round == 0)
+        run("slot_reset_wide", l / 128, 1, {x.mtl, c.c.mtl, next.mtl}, {u32(l), u32(m), u32(z.off)});
+    else
+        reset(x, false, c, z, next);
 #endif
     auto residual = [&](System &s) {
         if (!last) {

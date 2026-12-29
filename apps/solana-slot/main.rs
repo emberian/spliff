@@ -311,7 +311,7 @@ fn main() {
         let produce = output.is_some() && mutation.is_empty();
         let opening_control = matches!(
             mutation.as_str(),
-            "bridge_residue" | "bridge_quotient" | "shred_payload" | "path_swap" | "cpi_opening" | "ed_opening"
+            "bridge_residue" | "bridge_quotient" | "shred_payload" | "path_swap" | "cpi_opening" | "ed_opening" | "poh_link" | "muldiv_opening"
         );
         let mut proof = vec![
             0u8;

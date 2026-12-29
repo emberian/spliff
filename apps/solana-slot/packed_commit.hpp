@@ -2,7 +2,8 @@
 #ifdef SPLIFF_ENABLE_METAL
 namespace slot {
 using namespace paired;
-inline void packed_commit(const Matrix &key, const SharedBuf<u32> &tile, Data &x, Section dest) {
+inline void packed_commit(const Matrix &key, const SharedBuf<u32> &tile, Data &x, Section dest, int offset) {
+    require(offset % D == 0 && size_t(offset / D + key.n) * 512 <= tile.n, "bit read offset");
     int parts = key.n > 16384 ? 256 : 64;
     auto failure = [](id<MTLCommandBuffer> task) -> string {
         [task waitUntilCompleted];
@@ -16,19 +17,19 @@ inline void packed_commit(const Matrix &key, const SharedBuf<u32> &tile, Data &x
             throw std::runtime_error(string(name) + " failed: " + why);
     };
     const int h = key.h;
-    require(key.n % 1024 == 0 && (h == 3 || h == 20) && dest.n == 256 * h * D,
+    require(key.n % 1024 == 0 && h == 3 && dest.n == 256 * h * D,
             "packed column key dimensions");
     SharedBuf<Ring> tmp(size_t(parts) * h * 256, true);
     SharedBuf<Poly> out(256 * h, true);
     // One transform feeds all ranks. Bound the active work so the
     // interactive GPU can service other clients between pages.
     int step = key.n > 16384 ? 4 : parts;
-    auto name = h == 3 ? "slot_bits3" : "slot_bits20";
+    auto name = "slot_bits3";
     // Every page assigns its own slice of tmp, so a page the GPU watchdog
     // aborted under contention can be dispatched again, one page at a time.
     auto pages = [&](int start, int count) {
         return submit(name, 64, count, {tile.mtl, key.a.mtl, bitTables().mtl, tmp.mtl},
-                      {u32(key.n), u32(parts), u32(key.n / parts), u32(start)});
+                      {u32(tile.n / (2 * 256)), u32(parts), u32(key.n / parts), u32(start) | (u32(offset / D) << 8)});
     };
     int aborted = 0;
     for (int start = 0; start < parts; start += step) {
@@ -50,33 +51,7 @@ inline void packed_commit(const Matrix &key, const SharedBuf<u32> &tile, Data &x
     finish(submit("slot_digits", h * 128, 1, {out.mtl, x.mtl},
                   {u32(h), u32(h), 0, u32(dest.off)}),"slot_digits");
 }
-// Independent CPU transform of column zero, including all CRT bridge
-// rows. Reconstruct the Metal output from its four signed digit planes.
-inline void check_column(const Matrix &key, const SharedBuf<u32> &w, const Data &x, Section c) {
-    vector<Ring> freq(key.n);
-    par_for(key.n, [&](int j) {
-        Poly p;
-        for (int i = 0; i < 64; ++i)
-            p[i] = (w[2 * j + i / 32] >> (i % 32)) & 1;
-        freq[j] = fft(p);
-    });
-    std::atomic<bool> ok = true;
-    par_for(key.h, [&](int k) {
-        Ring sum{};
-        for (int i = 0; i < key.n; ++i)
-            mac(sum, key.at(k, i), freq[i]);
-        auto a = ifft(sum);
-        for (int i = 0; i < D; ++i) {
-            i64 z = 0;
-            for (int d = limbs - 1; d >= 0; --d)
-                z = 65536 * z + x[c.ix(k * D + i) + d * D];
-            if (a[i] != fp61_from_signed(z))
-                ok = false;
-        }
-    });
-    require(ok, "Metal p61 column parity");
-}
-inline void evaluate_bits(const SharedBuf<u32> &tile, Data &x, Section dest, const Weights &row) {
+inline void evaluate_bits(const SharedBuf<u32> &tile, Data &x, Section dest, const Weights &row, int offset = 0) {
     int n = row.size() / D;
     Matrix key(3, n);
     par_for(n, [&](int i) {
@@ -85,7 +60,7 @@ inline void evaluate_bits(const SharedBuf<u32> &tile, Data &x, Section dest, con
             for (int k = 0; k < 32; ++k)
                 key.a[j * n + i][k] = q[j][k].bar();
     });
-    packed_commit(key, tile, x, dest);
+    packed_commit(key, tile, x, dest, offset);
 }
 } // namespace slot
 #endif
