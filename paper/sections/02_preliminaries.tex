@@ -1,6 +1,6 @@
 \section{Preliminaries}\label{sec:prelim}
 
-An \emph{instance} is one circuit invocation. A \emph{column} stacks a fixed number of instances, with a common ordering of positions across the batch. A \emph{raw opening} transmits the entire response $Z$, and a \emph{raw receipt} also includes commitments, projections, Gram data and the leaf transcript. A \emph{zero-replay} proof is one whose verifier neither receives nor recomputes the trace. The public statement travels separately in every case. \Cref{tab:notation} collects the notation.
+An \emph{instance} is one circuit invocation, and a \emph{column} stacks a fixed number of instances in a common order of positions. A \emph{raw opening} transmits the whole response $Z$; a \emph{raw receipt} adds the commitments, projections, Gram matrix and leaf transcript. A \emph{zero-replay} proof is one whose verifier neither receives nor recomputes the trace. The public statement travels separately in every case. \Cref{tab:notation} fixes the notation.
 
 \begin{table}[ht]
 \caption{Notation. All norms without a subscript are Euclidean.}\label{tab:notation}
@@ -40,14 +40,14 @@ Take odd $q\ge3$. We write $\equiv$ for congruence modulo $q$ and $\ctr_q$ for t
 \[
  \Rq=(\Z/q\Z)[X]/(X^d+1).
 \]
-The public key is a uniform module matrix over $\Rq$ with $\kappa$ rows. With zero padding to complete polynomials, its coefficient map $A$ has $n_{\rm SIS}=\kappa d$ integer rows, and the key is shared across all columns. Norms are taken on integer coefficient vectors. Computational binding depends on this key distribution; a uniformly sampled unstructured matrix would give a different assumption and different setup costs. We use two moduli at $d=256$. Profile \emph{B3} takes the prime $q=2^{64}-59$. Profile \emph{B4}, the one all implementations use, takes $q=p_1p_2$ with the 31-bit primes $p_1=2{,}147{,}483{,}137$ and $p_2=2{,}147{,}478{,}017$, both $\equiv1\pmod{512}$, and stores the two residues separately.
+The public key is a uniform module matrix over $\Rq$ with $\kappa$ rows, shared by all columns. With zero padding to complete polynomials, its coefficient map $A$ has $n_{\rm SIS}=\kappa d$ integer rows. Norms are taken on integer coefficient vectors. Binding is computational under this key distribution; an unstructured uniform matrix gives a different assumption and different setup costs. We use two moduli at $d=256$. Profile \emph{B3} takes the prime $q=2^{64}-59$. Profile \emph{B4}, the one all implementations use, takes $q=p_1p_2$ with the 31-bit primes $p_1=2{,}147{,}483{,}137$ and $p_2=2{,}147{,}478{,}017$, both $\equiv1\pmod{512}$, and stores the two residues separately.
 
 \lead{Module-SIS.}
 For radius $\beta$, the Module-SIS event is to produce $e\in\Z^M$ satisfying
 \[
  Ae\equiv0,\qquad e\not\equiv0,\qquad \norm e_2\le\beta .
 \]
-We state hardness directly for expected-time adversaries: Module-SIS at radius $\beta$ has $b$ bits in the time-to-success sense if every algorithm of expected running time $T$ outputs a valid $e$, over key generation and its coins, with probability at most $T\cdot 2^{-b}$. In \cref{thm:knowledge}, $\Au(\bu)$ and $\Ac(\bs)$ denote the success probabilities of two explicit Las Vegas reductions $\mathcal B_{\rm uniq}^{\mathcal P^*}$ and $\mathcal B_{\rm cons}^{\mathcal P^*}$ making at most $2(K+1)$ and $K+1$ calls in expectation to a prover $\mathcal P^*$. Stating the assumption for expected time avoids truncation after the fact: cutting off $\mathcal B_{\rm uniq}^{\mathcal P^*}$ at $1/\gamma$ times its mean would place Markov slack $\gamma$ inside a square root, requiring $\gamma\le2^{-288}$ for a $2^{-136}$ budget.
+We state hardness directly for expected-time adversaries: Module-SIS at radius $\beta$ has $b$ bits in the time-to-success sense if every algorithm of expected running time $T$ outputs a valid $e$, over key generation and its coins, with probability at most $T\cdot 2^{-b}$. In \cref{thm:knowledge}, $\Au(\bu)$ and $\Ac(\bs)$ denote the success probabilities of two explicit Las Vegas reductions $\mathcal B_{\rm uniq}^{\mathcal P^*}$ and $\mathcal B_{\rm cons}^{\mathcal P^*}$ making at most $2(K+1)$ and $K+1$ calls in expectation to a prover $\mathcal P^*$. Expected time is the right convention here because truncation is expensive: cutting off $\mathcal B_{\rm uniq}^{\mathcal P^*}$ at $1/\gamma$ times its mean would place Markov slack $\gamma$ inside a square root, requiring $\gamma\le2^{-288}$ for a $2^{-136}$ budget.
 
 \lead{Module-LWE.}
 Hiding (\cref{sec:zk}) uses the decision form. For a uniform blinding matrix $A_{\rm blind}$ over the ring in question and a short secret $r$ drawn from the blinding distribution, Module-LWE with $m_{\rm mlwe}$ secret ring elements states that $A_{\rm blind}r$ is computationally indistinguishable from uniform, with the same $T\cdot2^{-b}$ convention.
@@ -58,18 +58,18 @@ Following Williams and Xi \cite[Sec.~3.2]{wx}, define $b(z)=z(z-1)$. Consecutive
 \begin{equation}\label{eq:defect}
  b(z)\in 2\Z_{\geq0},\qquad b(z)=0\iff z\in\B .
 \end{equation}
-A bit violation therefore costs at least two. For affine rows $v_i$ and affine integer residuals $\eta_j$ that must vanish, take
+A wire that is not a bit therefore costs at least two. For affine rows $v_i$ and affine integer residuals $\eta_j$ that must vanish, take
 \begin{equation}\label{eq:cone}
  E(w;P_{:,a})=\sum_i b(v_i)+\sum_j \eta_j^2 .
 \end{equation}
-Every summand is nonnegative, so $E=0$ forces all predicates simultaneously. We use \emph{positive cone} for closure under addition and nonnegative integer scaling; the property need only hold on integer points. Squared equalities can be kept as a separate block, or encoded by $b(2\eta)=0$, which forces $\eta=0$ for integral $\eta$.
+Every summand is nonnegative, so $E=0$ forces all predicates at once. A \emph{positive cone} is a set of such forms closed under addition and nonnegative integer scaling; nonnegativity is needed on integer points only. Squared equalities can be kept as a separate block, or encoded by $b(2\eta)=0$, which forces $\eta=0$ for integral $\eta$.
 
 Summing the Booleanity rows and completing the square gives the geometry of the test,
 \begin{equation}\label{eq:sphere}
  \langle v,v\rangle=\langle\one,v\rangle
  \iff \left\|v-\tfrac12\one\right\|_2^2=N/4 .
 \end{equation}
-The cube corners are exactly the lattice points closest to the centre. An integer coordinate outside $\B$ increases the squared distance by at least $(3/2)^2-(1/2)^2=2$. There is no such separation for rational coordinates, which is why the protocol must establish integrality before it uses \eqref{eq:sphere}.
+The cube corners are exactly the lattice points closest to the centre, and an integer coordinate outside $\B$ increases the squared distance by at least $(3/2)^2-(1/2)^2=2$. In the running example the column $v_1=(1,1,0)$ has $\langle v_1,v_1\rangle=\langle\one,v_1\rangle=2$, whereas the assignment $(b_1,b_2,z)=(2,0,1)$ has wires $(2,0,0)$ with squared norm four and sum two. Rational coordinates have no such separation, so the protocol must establish integrality before it uses \eqref{eq:sphere}.
 
 \par\smallskip\noindent\begin{minipage}{\linewidth}
 \centering
@@ -110,13 +110,13 @@ Fix the circuit, dimensions including padding, and public data before any challe
  v_a=Lw_a+\Bp P_{:,a}+c\in\bits^N,\quad
  Ow_a=U_{:,a}.
 \end{equation}
-A port can bind a copied input or a computed output. Any affine port expression is put in this form by subtracting known public and constant terms from the target. Different columns may specify different executions, and a satisfying assignment for one column need not work for the others.
+A port binds a copied input or a computed output, and any affine port expression takes this form after known public and constant terms are moved to the target. Columns specify independent executions: a satisfying assignment for one says nothing about another.
 
 \subsection{Challenges and dense \texorpdfstring{$\binlaw$}{Bin1} projections}
 
-The projection $J\in\Z^{R\times M}$ is drawn once. Each entry is the difference of two independent fair bits, with masses $1/4,1/2,1/4$ on $-1,0,1$; this is dense $\binlaw$, and all entries are independent. Sharing the matrix across columns does not require independence between column tests.
+The projection $J\in\Z^{R\times M}$ is drawn once. Each entry is the difference of two independent fair bits, with masses $1/4,1/2,1/4$ on $-1,0,1$; this is dense $\binlaw$, and all entries are independent. One matrix serves every column, since the analysis takes a union bound over columns and needs no independence between them.
 
-The second challenge has independent uniform entries in $S\subset\Z$, with $s=|S|\ge2$. Every nonzero difference of two alphabet elements must be invertible modulo $q$. The condition concerns scalar integers even when commitments use polynomial multiplication. For $S=[-127,127]\cap\Z$ we have $s=255$, $B_\alpha=127$ and $\dm=254$. We require $K,\tau,R,M,N\ge1$. For binary $W$ take $\beta_0\ge\sqrt M$ and set
+The second challenge has independent uniform entries in $S\subset\Z$, with $s=|S|\ge2$. Every nonzero difference of two alphabet elements must be invertible modulo $q$; the differences are scalar integers even though commitments use polynomial multiplication. For $S=[-127,127]\cap\Z$ we have $s=255$, $B_\alpha=127$ and $\dm=254$. We require $K,\tau,R,M,N\ge1$. For binary $W$ take $\beta_0\ge\sqrt M$ and set
 \[
  \bc=K B_\alpha\beta_0 ,
 \]
@@ -124,8 +124,8 @@ which bounds each column of an honest $Z$ by the triangle inequality. We write $
 
 \subsection{Shared-block commitments}\label{sec:blocks}
 
-A full-height key for a column of $M$ bits occupies hundreds of megabytes and must be streamed. Instead, a column is split into $B=\lceil M/H_{\rm blk}\rceil$ vertical blocks of height $H_{\rm blk}=65{,}536$, committed and projected under the Kronecker maps
+A full-height key for a column of $M$ bits occupies hundreds of megabytes and must be streamed, so a column is split into $B=\lceil M/H_{\rm blk}\rceil$ vertical blocks of height $H_{\rm blk}=65{,}536$, committed and projected under the Kronecker maps
 \[
  A=I_B\otimes A_{\rm blk},\qquad J=I_B\otimes J_{\rm blk},
 \]
-with $A_{\rm blk}\in\Rq^{\kappa\times(H_{\rm blk}/d)}$ (256 ring columns at $d=256$) and $J_{\rm blk}\in\binlaw^{R\times H_{\rm blk}}$ with $R=256$. At $\kappa=7$ ($\kappa=8$) the block key occupies $3.50$\,MiB ($4.00$\,MiB) across two 31-bit CRT primes, and the two bit planes of $J_{\rm blk}$ occupy $4.00$\,MiB, so both stay resident in a last-level or GPU cache. Each honest binary block has norm at most $\beta_{0,\rm blk}=\sqrt{H_{\rm blk}}=256$ and projection bound $\Bj=\sqrt{1{,}296H_{\rm blk}}=9{,}216$. \Cref{sec:lattice} gives the effect on the lattice parameters.
+with $A_{\rm blk}\in\Rq^{\kappa\times(H_{\rm blk}/d)}$ (256 ring columns at $d=256$) and $J_{\rm blk}\in\binlaw^{R\times H_{\rm blk}}$ with $R=256$. At $\kappa=7$ ($\kappa=8$) the block key occupies $3.50$\,MiB ($4.00$\,MiB) across two 31-bit CRT primes, and the two bit planes of $J_{\rm blk}$ occupy $4.00$\,MiB, so both stay resident in a last-level or GPU cache. An honest binary block has norm at most $\beta_{0,\rm blk}=\sqrt{H_{\rm blk}}=256$ and projection bound $\Bj=\sqrt{1{,}296H_{\rm blk}}=9{,}216$. \Cref{sec:lattice} gives the effect on the lattice parameters.

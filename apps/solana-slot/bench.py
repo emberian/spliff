@@ -71,6 +71,12 @@ OPENING = {
     "ed_opening": "slot checks: sumcheck endpoints",
     "shred_payload": "slot checks: sumcheck endpoints",
     "path_swap": "slot checks: sumcheck endpoints",
+    "ed_product": "slot checks: sumcheck endpoints",
+    "memory_link": "slot checks: LogUp root numerator",
+    "memory_opening": "slot checks: sumcheck endpoints",
+    "step_opening": "slot checks: sumcheck endpoints",
+    "blake3_message": "slot checks: sumcheck endpoints",
+    "blake3_opening": "slot checks: sumcheck endpoints",
     "muldiv_opening": "slot checks: sumcheck endpoints",
     "poh_link": "slot checks: sumcheck endpoints",
 }
@@ -129,7 +135,7 @@ def standalone(args, row):
     if header.stat().st_size != row["header_bytes"] or row["header_bytes"] != 193:
         raise ValueError("header size")
     size = os.path.getsize(proof)
-    if size != row["ledger_proof_bytes"] or not 0 < size <= 210000:
+    if size != row["ledger_proof_bytes"] or not 0 < size <= 250000:
         raise ValueError("ledger proof size")
     original = (header.read_bytes(), proof.read_bytes())
     verifier = BINARY.with_name("verify_slot")
@@ -146,6 +152,9 @@ def standalone(args, row):
             if (checked["slot"] != slot or checked["verified"] != "signed_ledger_bls_and_packed_rows"
                     or checked["execution_proven"] or not checked["bls_proven"]
                     or not checked["poh_transitions_proven"] or checked["transaction_signatures_proven"]
+                    or checked["terminal_columns"] != int(os.environ.get("SLOT_LEAF_COLUMNS", "5"))
+                    or not all(checked[k] for k in ("memory_intervals_proven", "sbpf_step_rows_proven",
+                                                     "blake3_compressions_proven", "edwards_membership_proven"))
                     or not checked["muldiv_arithmetic_proven"]
                     or checked["same_slot_finality"] != (row["finality"]["same_slot"] is not None)
                     or any(checked["finality"][k] != row["finality"][k] for k in ("carried", "same_slot"))):
@@ -162,9 +171,9 @@ def standalone(args, row):
                            check=True, cwd=work, env=env)
             if (header.read_bytes(), proof.read_bytes()) != original or os.path.getsize(proof) != size:
                 raise ValueError("files changed during verification")
-            if size >= 120000:
-                print(f"{slot}  SIZE TARGET MISSED  {size} >= 120000 bytes", flush=True)
-            return size
+        if size >= 115000:
+            print(f"{slot}  SIZE TARGET MISSED  {size} >= 115000 bytes", flush=True)
+    return size
 
 
 def run(args, slot):

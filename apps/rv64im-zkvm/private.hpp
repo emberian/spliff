@@ -407,13 +407,18 @@ inline void repeated(System &s, Section z, const Matrix &key, Section image, con
                 v = v.times(65536) + p->mid[(off + l) % 1024];
             return v * w[off / 1024];
         };
-        for (int k = 0; k < key.h; ++k) {
+        Weights parts(key.h);
+        par_for(key.h, [&](int k) {
             auto d = p->dual(f[k]);
+            F sum{};
             for (int j = 0; j < width; ++j)
-                p->value = p->value - scale(image, j * key.h + k, a) * Point::dot(beta.f[j], d);
+                sum = sum - scale(image, j * key.h + k, a) * Point::dot(beta.f[j], d);
             for (int j = 0; j < key.n; ++j)
-                p->value = p->value + scale(z, j, b) * Point::dot(key.at(k, j), d);
-        }
+                sum = sum + scale(z, j, b) * Point::dot(key.at(k, j), d);
+            parts[k] = sum;
+        });
+        for (F part : parts)
+            p->value = p->value + part;
         return;
     }
     auto u = std::make_shared<Weights>(n);

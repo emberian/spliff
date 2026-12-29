@@ -11,7 +11,7 @@ struct Claim {
     u64 count, cu, sigs;
     const u8 *pre, *post, *fee_cone;
     size_t fee_len;
-    Descriptor sha, swap, ed;
+    Descriptor sha, swap, ed, blake;
     u64 slot, parent;
     const u8 *roots;
     array<u8, 32> first_chain, poh_start, poh_end;

@@ -19,7 +19,7 @@ base = Path(__file__).resolve().parent
 root = base.parent
 SECTIONS = "intro prelim arith fold closure lean hardware apps discussion".split()
 APPENDICES = "proofs tables".split()
-TABLES, FIGURES, THEOREMS, CITATIONS = 19, 3, 3, 27
+TABLES, FIGURES, THEOREMS, CITATIONS = 19, 3, 3, 30
 
 
 def require(ok, why):
@@ -162,7 +162,7 @@ with tempfile.TemporaryDirectory() as tmp1:
         order,
     )
     start = int(next(page for name, x, page in labels if name == "sec:" + APPENDICES[0]))
-    require(18 <= start - 1 <= 26, ("body pages", start - 1))
+    require(18 <= start - 1 <= 28, ("body pages", start - 1))
     require(
         [(name, x) for name, x, p in labels if name.startswith("thm:")]
         == [("thm:gram", "1"), ("thm:lift", "2"), ("thm:knowledge", "3")],
@@ -174,9 +174,11 @@ with tempfile.TemporaryDirectory() as tmp1:
     # The headline evidence leads Section 7: both succinct tables precede the raw front-end table.
     where = {name: int(x) for name, x, page in labels if name.startswith("tab:")}
     require(where["tab:cuda"] < where["tab:vulkan"] < where["tab:fair"] < where["tab:sweep"], "evaluation order")
+    # Headings are matched in reading order, where a heading that wraps inside its column stays contiguous.
+    flow = run("pdftotext", "main.pdf", "-", cwd=build_dir)
     for heading in ("Abstract", "1 Introduction", "9 Related work and conclusion",
                     "A Deferred proofs and derivations", "B Extended per-workload and hardware tables"):
-        require(re.search(re.escape(heading).replace(r"\ ", r"\s+"), text), ("heading", heading))
+        require(re.search(re.escape(heading).replace(r"\ ", r"\s+"), flow), ("heading", heading))
 
     # 2. Verify Hexagon metadata and the standalone bundle rebuild using main.bbl (without running BibTeX):
     meta_json = json.loads((base / "hexagon_meta.json").read_text())
@@ -206,13 +208,27 @@ with tempfile.TemporaryDirectory() as tmp1:
         run("qpdf", "--check", "main.pdf", cwd=hex_dir)
         require(text == layout(hex_dir), "Hexagon standalone pdflatex+bbl layout mismatch")
 
+    # 2b. The deposit metadata describes this paper: same title, the abstract of main.tex in plain
+    # text with the current measured values, and the page count of this build.
+    deposit = json.loads((base / "deposit" / "hexagon.json").read_text())
+    require(deposit["title"] == meta_json["title"], "deposit title")
+    facts = dict(re.findall(r"\\newcommand\{\\(fact\w+)\}\{([^}]*)\}", (base / "data/facts.tex").read_text()))
+    abstract = main_tex.split(r"\textbf{\color{sea}Abstract}\enspace", 1)[1].split(r"\end{list}", 1)[0]
+    for name in re.findall(r"\\(fact[A-Za-z]+)", abstract):
+        require(facts[name] in deposit["abstract"], ("deposit abstract lacks the current value of", name))
+    prose = re.split(r"\$[^$]*\$|\\fact[A-Za-z]+(?:\{\})?", abstract.replace("~", " ").replace("\\,", " "))
+    for part in (x.strip(" ,.;:\n") for x in prose):
+        require(len(part) < 12 or part in deposit["abstract"], ("deposit abstract differs from the paper", part))
+    require(f"{n} pages" in deposit["comments"], ("deposit page count", n))
+
     # Install the verified main.pdf and main.bbl only now that both builds agree.
     shutil.copy2(build_dir / "main.pdf", base / "main.pdf")
     shutil.copy2(build_dir / "main.bbl", base / "main.bbl")
 
 # 3. No LaTeX intermediate or bytecode may exist in paper/, then run scripts/hygiene_audit.py on it:
 allowed = {"main.tex", "main.pdf", "main.bbl", "refs.bib", "hexagon_meta.json", "measurements.py",
-           "check_sources.py", "check_release.py", "sections", "data"}
+           "check_sources.py", "check_release.py", "sections", "data", "deposit"}
+require({p.name for p in (base / "deposit").iterdir()} == {"hexagon.json", "meta.json"}, "stray deposit files")
 stray = sorted(p.name for p in base.iterdir() if p.name not in allowed)
 require(not stray, ("stray files in paper/", stray))
 

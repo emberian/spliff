@@ -14,6 +14,9 @@ struct Opening {
             list.emplace_back(Prefix{int(list.size()), start, len, planes, offset, Image(Root * 64)});
         if (prove) {
             Coins::Scope scope(&coins);
+            // Reserve the common layout once, with room for the lift tail.
+            if (list.size() == 1)
+                data.reserve(1 << 20);
             data.resize(start + len);
             auto dst = data.data() + start;
             par_for(ceildiv(n, 512), [&](int block) {
@@ -51,8 +54,12 @@ struct Opening {
             io.tr.put(p.planes);
             io.tr.put(p.offset);
         }
+        if (std::getenv("CONE_PROFILE"))
+            for (const auto &p : list)
+                fprintf(stderr, "cap=prefix id=%d rings=%d\n", p.id, p.len / 64);
         Bridge bridge(io, data, list, reinterpret_cast<const u64 *>(q.data()),
                       reinterpret_cast<const u64 *>(&target), int(q.size()));
+        io.profile("bridge");
         cascade(io, bridge);
         if (prove) {
             require(pos == buf.size());

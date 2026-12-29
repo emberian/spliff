@@ -2,6 +2,7 @@
 #include "slot_layout.hpp"
 #include "tucked.hpp"
 #include "byte_pair.hpp"
+#include "memory_rows.hpp"
 
 namespace slot::lookup {
 using namespace paired;
@@ -84,11 +85,26 @@ struct Read {
                     block[j] = basis(src[j], k);
                 basis_dot[k] = paired::Point::rowDot(block, dual);
             }
-            for (int i = 0; i < int(repeat.size()); ++i) {
-                F a = repeat[i];
-                auto term = basis_dot[0].times(a.a) + basis_dot[1].times(a.b) + basis_dot[2].times(a.c);
-                p.value = p.value + p.scale(z, rings * i + r) * term;
-            }
+            // Accumulate the three base-field coordinates before
+            // multiplying by the common extension-field weights.
+            const int parts = repeat.size() < 256 ? 1 : 32;
+            array<F, 32> sums;
+            auto reduce = [&](int part) {
+                DotFp3 x, y, zc;
+                for (size_t i = repeat.size() * part / parts; i < repeat.size() * (part + 1) / parts; ++i) {
+                    F v = p.scale(z, rings * i + r);
+                    x.add(v, repeat[i].a);
+                    y.add(v, repeat[i].b);
+                    zc.add(v, repeat[i].c);
+                }
+                sums[part] = x.sum() * basis_dot[0] + y.sum() * basis_dot[1] + zc.sum() * basis_dot[2];
+            };
+            if (parts == 1)
+                reduce(0);
+            else
+                par_for(parts, reduce);
+            for (int part = 0; part < parts; ++part)
+                p.value = p.value + sums[part];
         }
     }
 #ifdef SPLIFF_ENABLE_METAL
@@ -138,7 +154,7 @@ inline F inverse(F x) {
 
 struct Products {
     // Sum two terms per fractional gate and one per nonzero pole check.
-    static constexpr int dim = 8, n = 1 << (dim - 1);
+    static constexpr int dim = 7, n = 1 << (dim - 1);
     vector<std::pair<Value, Value>> xy;
     Value total;
     std::array<Value, 4> conditions;
@@ -228,16 +244,15 @@ struct Argument {
     Products batch;
     Weights pads;
     size_t cursor = 0;
-    vector<Value> checks;
     struct Gate {
         Value target, a, b, c, d;
         F scale;
     };
     vector<Gate> gates;
     static int fields(int bits) { return 2 + 4 * bits + bits * (bits - 1); }
-    Argument(Transcript &tr, RowWire &wire, paired::Layout &layout, int depth)
-        : tr(tr), wire(wire), hidden(layout.take(3 * (fields(depth) + fields(17)))), batch(layout),
-          pads(fields(depth) + fields(17)) {}
+    Argument(Transcript &tr, RowWire &wire, paired::Layout &layout, int mem_depth)
+        : tr(tr), wire(wire), hidden(layout.take(3 * (fields(mem_depth)))), batch(layout),
+          pads(fields(mem_depth)) {}
     void init(Data &x) {
 #ifdef SPLIFF_ENABLE_METAL
         Hash h("solcap/logup-pads/v3");
@@ -258,36 +273,58 @@ struct Argument {
     }
     F challenge() const { return SampleFp3(tr.draw("solcap/logup-gkr/v3")).field(); }
     static F gate(Pair a, Pair b, F rho) { return a.x * b.y + a.y * (b.x + rho * b.y); }
-    void tree(const slot::Layout &l, SharedBuf<u32> *w, int stride, bool bytes, Read &read) {
-        int count = bytes ? 2 * H : l.ports_n, size = std::bit_ceil(unsigned(count));
-        tr.h.put(count);
-        SampleFp3 coins(tr.draw("solcap/logup-fingerprint/v3"));
-        F beta = coins.field();
-        array<F, 10> coeff;
+    // Place the smaller trees in two aligned subcubes following the
+    // interval table. Independent offsets and numerator multipliers
+    // combine three rational identities into a single masked reduction.
+    void tree(const slot::Layout &l, SharedBuf<u32> *w, int stride, Read &accounts, Read &bytes,
+              Read &read, const memory::Shape &mem) {
+        int size = 1 << mem.depth(), account_bits = lg(l.ports_n);
+        int account_start = mem.groups * 512, byte_start = account_start + 2 * H;
+        require(byte_start + 2 * H == size && account_bits <= 17, "joint tree layout");
+        tr.h.put(size);
+        tr.h.put(account_start);
+        tr.h.put(l.ports_n);
+        SampleFp3 coins(tr.draw("solcap/joint-logup/v7"));
+        F beta = coins.field(), account_beta = coins.field(), byte_beta = coins.field();
+        F account_mix = coins.field(), byte_mix = coins.field();
+        array<F, 4> coeff;
+        array<F, 10> account;
         for (auto &a : coeff)
             a = coins.field();
+        for (auto &a : account)
+            a = coins.field();
+        F byte_key = coins.field(), byte_value = coins.field();
         vector<Pair> nodes;
         if (gpu) {
             nodes.resize(2 * size);
             par_for(size, [&](int i) {
                 auto &p = nodes[size + i];
-                if (i >= count) {
-                    p.y = F::one();
-                    return;
-                }
                 int j = i / 2;
                 auto base = w->p + (j % 256) * stride;
-                if (bytes) {
-                    auto m = base + l.bytes / 32 + 3 * (j / 256);
-                    p.x = F::from(i % 2 ? -i64(m[2]) : i64(m[0]) + m[1]);
-                    p.y = beta + coeff[0].times(j) + coeff[1].times(byte_pair(j));
-                } else {
-                    auto m = base + l.ports / 32 + 20 * (j / 256) + 10 * (i % 2);
+                if (i < account_start) {
+                    int group = j / 256;
+                    auto m = base + (mem.offset + group * memory::width) / 32;
+                    u64 key = (m[0] | (u64(m[1]) << 32)) & memory::key_mask;
+                    u32 tick = i % 2 ? (group < mem.active ? j + 1 : 0) : (m[6] & 0xffffff);
+                    int word = i % 2 ? 4 : 2;
                     p.x = F::from(i % 2 ? -1 : 1);
-                    p.y = beta;
+                    p.y = beta + coeff[0].times(key) + coeff[1].times(tick) +
+                          coeff[2].times(m[word]) + coeff[3].times(m[word + 1]);
+                } else if (i >= byte_start) {
+                    j -= byte_start / 2;
+                    auto m = base + l.bytes / 32 + 3 * (j / 256);
+                    p.x = byte_mix.times(i % 2 ? -i64(m[2]) : i64(m[0]) + m[1]);
+                    p.y = byte_beta + byte_key.times(j) + byte_value.times(byte_pair(j));
+                } else if (i < account_start + (1 << account_bits)) {
+                    j -= account_start / 2;
+                    auto m = base + l.ports / 32 + 20 * (j / 256) + 10 * (i % 2);
+                    if (i < account_start + l.ports_n)
+                        p.x = account_mix.times(i % 2 ? -1 : 1);
+                    p.y = account_beta;
                     for (int k = 0; k < 10; ++k)
-                        p.y = p.y + coeff[k].times(m[k]);
-                }
+                        p.y = p.y + account[k].times(m[k]);
+                } else
+                    p.y = F::one();
             });
             for (int m = size / 2; m; m /= 2) {
                 auto combine = [&](int i) {
@@ -374,37 +411,69 @@ struct Argument {
             next.insert(next.begin(), r);
             point = std::move(next);
         }
-        F r = point.front();
-        if (bytes) {
-            auto tail = span(point).subspan(1);
-            auto eq = build_eq_fp3(tail);
-            DotFp3 table;
-            F index{};
-            for (int i = 0; i < 16; ++i)
-                index = index + tail[i].times(1 << i);
-            for (int i = 0; i < H; ++i)
-                table.add(eq[i], byte_pair(i));
-            den.base = den.base - beta - coeff[0] * index - coeff[1] * table.sum();
-            checks.push_back(den);
-            array<F, 3> weights{F::one() - r, F::one() - r, F{} - r};
-            read.init(l.bytes, tail, weights);
-            read.value = num;
-        } else {
-            // Prefix MLE of valid pairs, with (0,1) in all unused slots.
-            F live{};
-            for (size_t j = 1; j < point.size(); ++j) {
-                bool bit = (count >> j) & 1;
-                live = bit ? (F::one() - point[j]) + point[j] * live : (F::one() - point[j]) * live;
-            }
-            if (count == size)
-                live = F::one();
-            num.base = num.base - (F::one() - r - r) * live;
-            checks.push_back(num);
-            den.base = den.base - beta * live - (F::one() - live);
-            std::rotate(point.begin(), point.begin() + 1, point.begin() + 9);
-            read.init(l.ports, point, coeff);
-            read.value = den;
+        F r = point.front(), left = F::one() - r;
+        auto subcube = [&](int start, int bits) {
+            F v = F::one();
+            for (int i = bits; i < int(point.size()); ++i)
+                v = v * (start >> i & 1 ? point[i] : F::one() - point[i]);
+            return v;
+        };
+        F a = subcube(account_start, account_bits), b = subcube(byte_start, 17);
+        F m = F::one() - subcube(account_start, 17) - b;
+        F unused = F::one() - m - a - b;
+        F live{};
+        for (int i = 1; i < account_bits; ++i) {
+            bool bit = (l.ports_n >> i) & 1;
+            live = bit ? (F::one() - point[i]) + point[i] * live : (F::one() - point[i]) * live;
         }
+        if (l.ports_n == (1 << account_bits))
+            live = F::one();
+        num.base = num.base - (left - r) * (m + account_mix * a * live);
+
+        auto tail = span(point).subspan(1, 16);
+        auto eq = build_eq_fp3(tail);
+        DotFp3 table;
+        F index{};
+        for (int i = 0; i < 16; ++i)
+            index = index + tail[i].times(1 << i);
+        for (int i = 0; i < H; ++i)
+            table.add(eq[i], byte_pair(i));
+        den.base = den.base - beta * m - a * account_beta - unused -
+                   b * (byte_beta + byte_key * index + byte_value * table.sum());
+        array<F, 3> weights{b * byte_mix * left, b * byte_mix * left, F{} - b * byte_mix * r};
+        bytes.init(l.bytes, tail, weights);
+        bytes.value = num;
+
+        auto high = build_eq_fp3(span(point).subspan(9));
+        high.resize(mem.groups);
+        F low_tick = F::one(), tick{};
+        for (int j = 0; j < 8; ++j)
+            low_tick = low_tick + point[1 + j].times(1 << j);
+        for (int i = 0; i < mem.active; ++i)
+            tick = tick + high[i] * (low_tick + F::from(i * 256));
+        den.base = den.base - coeff[1] * r * tick;
+        read.offset = mem.offset;
+        read.col = build_eq_fp3(span(point).subspan(1, 8));
+        read.row.resize(memory::width);
+        auto word = [&](int start, int n, F t) {
+            for (int k = 0; k < n; ++k)
+                read.row[start + k] = t.times(1LL << k);
+        };
+        word(0, 52, coeff[0]);
+        word(memory::previous, 24, coeff[1] * left);
+        for (int i = 0; i < 2; ++i) {
+            word(memory::before + 32 * i, 32, coeff[2 + i] * left);
+            word(memory::after + 32 * i, 32, coeff[2 + i] * r);
+        }
+        read.scale_groups(std::move(high));
+        read.value = den;
+        // The account and memory reads share the same column weights
+        // and contribute to one denominator. Only the latter carries
+        // the symbolic target.
+        for (auto &x : account)
+            x = x * a;
+        std::rotate(point.begin(), point.begin() + 1, point.begin() + 9);
+        accounts.init(l.ports, span(point).first(account_bits), account);
     }
     void finish() {
         require(cursor == pads.size(), "LogUp framing");
@@ -421,8 +490,6 @@ struct Argument {
         batch.prove(tr, wire, pads);
     }
     void bind(System &eq) const {
-        for (auto &c : checks)
-            c.constrain(eq, hidden, eq.rng.field());
         batch.bind(eq, hidden);
     }
 };

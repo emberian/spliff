@@ -195,16 +195,41 @@ ENTRY digitRound(const int *x, const F *q, Round *out, int len) {
     }
     blockSum(sum, out);
 }
-ENTRY digitInterpolate(const int *x, const F *q, Pair *out, F r, int height) {
+// During the first two folds the weight table itself holds both fields.
+// Each thread owns all the entries it overwrites. The original digits
+// remain live for the subsequent row and column openings.
+ENTRY digitInterpolate(const int *x, F *q, F r) {
+    int i = IDX / 64 * 128 + IDX % 64;
+    int a = x[i], b = x[i + 64];
+    F u = q[i], v = q[i + 64];
+    q[i] = F{residue(a), 0, 0} + r * residue(S(b) - a);
+    q[i + 64] = u + (v - u) * r;
+}
+ENTRY ringRound(const F *q, Round *out, int len, int stride) {
+    Round sum{};
+    for (int j = IDX; j < len / 2; j += gridDim.x * 128) {
+        int i = j / 64 * (2 * stride) + j % 64;
+        Pair x{q[i], q[i + 64]}, y{q[i + stride], q[i + stride + 64]};
+        sum = sum + Round{x.x * x.y, y.x * y.y, (x.x - y.x) * (x.y - y.y)};
+    }
+    blockSum(sum, out);
+}
+ENTRY ringInterpolate(F *q, F r) {
+    int i = IDX / 64 * 256 + IDX % 64;
+    F x = q[i], y = q[i + 64];
+    q[i] = x + (q[i + 128] - x) * r;
+    q[i + 64] = y + (q[i + 192] - y) * r;
+}
+// After three ring bits, transpose the remaining pairs into the small
+// buffer. All subsequent rounds use the ordinary contiguous layout.
+ENTRY ringTranspose(const F *q, Pair *out, F r, int height) {
     __shared__ Pair tile[8 * 65];
     for (int j = threadIdx.x; j < 512; j += 128) {
-        int i = blockIdx.x * 1024 + j / 64 * 128 + j % 64;
-        int a = x[i], b = x[i + 64];
-        F u = q[i], v = q[i + 64];
-
-        tile[j + j / 64] = {F{residue(a), 0, 0} + r * residue(S(b) - a), u + (v - u) * r};
+        int i = blockIdx.x * 4096 + j / 64 * 512 + j % 64;
+        F x = q[i], y = q[i + 64];
+        tile[j + j / 64] = {x + (q[i + 256] - x) * r, y + (q[i + 320] - y) * r};
     }
-    saveTile(tile, out, height / 2);
+    saveTile(tile, out, height / 8);
 }
 ENTRY reducePairs(const Pair *a, Round *out, int len) {
     Round sum{};

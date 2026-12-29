@@ -49,12 +49,15 @@ using Plan = PlanarHop0Layout;
 using Root36 = array<u64, 6 * D>;
 constexpr int rank = 20, planes = 10, blind61 = (rank + 28) * D;
 constexpr int rootRings = rank * planes + Plan::R_ROOT_BLIND;
-constexpr int heights61[] = {131072, 131072, 32768};
-constexpr int widths[] = {10, 7, 6};
+constexpr int heights61[] = {131072, 131072, 131072, 32768};
+// The fourth hop tucks the five pre-challenge images into one
+// blinded u_pre root. Its evaluation root precedes the reset to two
+// terminal columns. Keep the shorter-response profile available.
+constexpr int widths[] = {10, 7, 6, 5};
 // The response is a sum across all leaf columns. More columns shorten
 // that sum's vector, at a cost of m*rank + m*m published rings.
-constexpr int leaf_columns = 5;
-static_assert(36 - rank - leaf_columns >= 11);
+constexpr int max_leaf_columns = 5;
+static_assert(36 - rank - max_leaf_columns >= 11);
 constexpr int depth = std::size(heights61);
 constexpr int early = 3 + 2 * (depth - 1);
 static_assert(D == 64 && rankFirst == rank && Q36 == (1ULL << 36) - 303);
@@ -65,6 +68,87 @@ constexpr int period36 = StreamMatrix36::SHARED_BLK_RINGS;
 static_assert(rootRings <= period36 && Bank::U_LIBRA_RINGS <= period36 &&
               Plan::U_BLK_RINGS <= period36);
 inline void one_period(int rings) { require(rings <= period36, "R36 column exceeds one block"); }
+
+// Native verification uses the same coordinates for key pages,
+// image blocks and execution planes. Preserve both Kronecker factors.
+struct NativePoint : paired::Point {
+    span<const F> coords;
+    Weights within, page;
+    // Number of leading rings contracted directly, outside Point::hi.
+    int origin = 0;
+    explicit NativePoint(span<const F> r) : paired::Point(r.first(6)), coords(r),
+        within(build_eq_fp3(r.subspan(6, 11))), page(build_eq_fp3(r.subspan(17))) {}
+
+#ifndef SPLIFF_ENABLE_METAL
+    // Stream exactly the XOF ranges used by Projection::expand. Decode
+    // the 64 low weights once for each output. The 32 byte differences
+    // per ring need at most 67 bits before reducing modulo p61.
+    void project_stream(const Hash &seed, Section z, span<const FR> y) {
+        constexpr int chunk = 256;
+        int n = z.n / D;
+        require(int(y.size()) == projections && z.d == 1, "projection shape");
+        Weights lut(projections * 8 * 256);
+        for (int k = 0; k < projections; ++k) {
+            F w[D];
+            decode(dual(y[k]), w);
+            for (int b = 0; b < 8; ++b) {
+                auto v = lut.data() + (8 * k + b) * 256;
+                for (int i = 1; i < 256; ++i)
+                    v[i] = v[i & (i - 1)] + w[8 * b + std::countr_zero(unsigned(i))].times(32);
+            }
+        }
+        Weights partial(ceildiv(n, chunk));
+        par_for(partial.size(), [&](int task) {
+            array<u64, 2> planes[projections][chunk];
+            int first = task * chunk, len = std::min(n - first, chunk);
+            for (int k = 0; k < projections; ++k)
+                seed.get(planes[k], len * 16, 16ULL * (k * n + first));
+            F acc{};
+            for (int j = 0; j < len; ++j) {
+                u128 a = 0, b = 0, c = 0;
+                for (int k = 0; k < projections; ++k) {
+                    auto [x, d] = planes[k][j];
+                    for (int i = 0; i < 8; ++i) {
+                        auto v = lut.data() + (8 * k + i) * 256;
+                        auto pos = v[u8(x >> (8 * i))], neg = v[u8(d >> (8 * i))];
+                        a += pos.a + P - neg.a;
+                        b += pos.b + P - neg.b;
+                        c += pos.c + P - neg.c;
+                    }
+                }
+                acc = acc + scale(z, first + j) * F{fp61_reduce(a), fp61_reduce(b), fp61_reduce(c)};
+            }
+            partial[task] = acc;
+        });
+        for (F v : partial)
+            value = value + v;
+    }
+#endif
+
+    // Contract a sequence of evenly spaced pages with a possibly short
+    // final page. Each column weight is independent of its page number.
+    Weights pages(int base, int stride, int count, int length, span<const F> mix) const {
+        base += origin;
+        int first = base / period36, shift = base % period36;
+        int tail = length - (count - 1) * period36;
+        require(tail > 0 && tail <= period36, "native page tail");
+        F sums[2]{};
+        for (int i = 0; i < count - 1; ++i) {
+            sums[0] = sums[0] + mix[i] * page[first + i * stride];
+            if (shift)
+                sums[1] = sums[1] + mix[i] * page[first + i * stride + 1];
+        }
+        Weights out(period36);
+        for (int i = 0; i < period36; ++i) {
+            int j = i + shift;
+            F x = sums[j / period36];
+            if (i < tail)
+                x = x + mix[count - 1] * page[first + (count - 1) * stride + j / period36];
+            out[i] = x * within[j % period36];
+        }
+        return out;
+    }
+};
 
 inline void parameters(Hash &tr) {
     tr.put(PRIME61);
@@ -112,6 +196,20 @@ template <size_t N> void publish(Wire &w, Transcript &tr, array<u64, N> &v) {
 // digit planes and the opening randomness stay in the hop-zero witness.
 struct Phases {
     bool self_check = false;
+    int omitted = 0;
+    u8 columns = max_leaf_columns;
+    void profile(Wire &wire, Transcript &tr) {
+#ifdef SPLIFF_ENABLE_METAL
+        if (auto requested = getenv("SLOT_LEAF_COLUMNS")) {
+            require(std::string_view(requested) == "2" || std::string_view(requested) == "5",
+                    "SLOT_LEAF_COLUMNS must be 2 or 5");
+            columns = requested[0] - '0';
+        }
+#endif
+        wire.data(&columns, 1);
+        require(columns == 2 || columns == max_leaf_columns, "terminal profile");
+        tr.h.put(columns);
+    }
     StreamMatrix36 key{"solcap/slot/phase/v4", 0};
     vector<Root36> roots;
     vector<i8> digits;
@@ -213,14 +311,24 @@ struct Cap {
     OuterCascadeSpec spec;
     // Reuse only the public page and limb tables between resident proofs.
     // The masks, seed, digit planes and response belong to this instance.
-    inline static thread_local const OuterPublicKeys pk{std::size(widths), gpu};
+    // libspliff uses the final key in the vector for the leaf equations,
+    // so the cache must have precisely the selected number of hops.
+    static const OuterPublicKeys &public_keys(int columns) {
+        if (columns == 2) {
+            static thread_local const OuterPublicKeys four(4, gpu);
+            return four;
+        }
+        static thread_local const OuterPublicKeys three(3, gpu);
+        return three;
+    }
+    const OuterPublicKeys &pk;
     SuccinctProofWire proof;
     vector<i8> w, bank;
     vector<LibraMaskK0> masks;
     Digest seed{};
     int images, carries;
     static constexpr int digits = 3;
-    Cap(int nt, int ne, int nz) {
+    Cap(int nt, int ne, int nz, int columns) : pk(public_keys(columns)) {
         constexpr int block = Plan::U_BLK_RINGS, mid = Plan::U_BLK_KB * 6;
         h.r_u1_raw = nt / D * digits;
         h.n_u1_blks = ceildiv(h.r_u1_raw, block);
@@ -255,7 +363,8 @@ struct Cap {
             int reserved = masks_layout.committed();
             n = h.total_rings;
             spec.steps.clear();
-            for (int m : widths) {
+            auto hops = span(widths).first(pk.hop_keys.size());
+            for (int m : hops) {
                 int r = ceildiv(n, m) + 3;
                 int kb = spec.steps.empty() ? 22 : rank;
                 int dz = m >= 12 ? 3 : 2;
@@ -275,7 +384,7 @@ struct Cap {
             if (reserved == masks_layout.committed())
                 break;
         }
-        spec.m_leaf = leaf_columns;
+        spec.m_leaf = columns;
         spec.kb_leaf = rank;
         spec.r_leaf = ceildiv(n + Bank::R_S1_QUO + 2, spec.m_leaf) + 36;
         one_period(h.r_u1_top_tot);
@@ -308,7 +417,9 @@ struct Cap {
     // column. Check that the remaining coordinates span every T coordinate over
     // each of the eight fields. The two cancellation rings are data.
     void check_blinding() const {
-        constexpr int free_cols = 36 - leaf_columns;
+        // For both profiles check a sufficient common subset of the
+        // free blinding rings, disjoint from all evaluation columns.
+        constexpr int free_cols = 36 - max_leaf_columns;
         using Row = array<K0_36, free_cols>;
         vector<array<Row, rank>> a(8);
         for (int k = 0; k < rank; ++k)

@@ -6,14 +6,19 @@ struct Bridge {
     int digits, rings;
     const vector<Prefix> &prefixes;
     const u64 *target;
-    vector<array<u64, 3>> weights;
+    using Weight = array<u64, 3>;
+    std::unique_ptr<Weight[]> storage;
+    std::span<Weight> weights;
     Digits witness;
-    Bridge(const Wire &io, const Digits &data, const vector<Prefix> &list, const u64 *w, const u64 *v,
+    Bridge(const Wire &io, Digits &data, const vector<Prefix> &list, const u64 *w, const u64 *v,
            int size)
         : digits(list.back().start + list.back().len), rings(digits / 64 + Aux + Pad), prefixes(list),
-          target(v), weights(digits) {
+          target(v) {
         require(digits > 0 && digits % 64 == 0 && digits <= 2000000);
+        storage = std::make_unique_for_overwrite<Weight[]>(digits);
+        weights = {storage.get(), size_t(digits)};
         for (const auto &p : list) {
+            std::fill_n(weights.data() + p.start + p.len - Blind * 64, Blind * 64, Weight{});
             int n = (p.len - Blind * 64) / p.planes;
             require(p.offset + n <= size);
             par_for(ceildiv(n, 512), [&](int block) {
@@ -34,4 +39,4 @@ struct Bridge {
         if (!io.prove)
             return;
         require(int(data.size()) == digits);
-        const i64 *x = data.data();
+        witness = std::move(data);

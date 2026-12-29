@@ -61,18 +61,18 @@ After $Y,G$ are fixed, so are $\DG$ and $OW^0-U$. Under the unconditioned $\Alph
 
 \subsection{The centred-lift variant and sparse vectors}
 
-The mechanized byte-level theorem uses a different route from \cref{thm:lift}. It compares the centred lifts $[x_a]_q$ and $[x_a^0]_q$ directly; a difference of centred lifts already implies a nonzero kernel vector by the unit property, so the comparison needs no $\bu<q$. In place of fractional survival it treats a passing reference of norm at least a slack parameter $\theta>0$ as exceptional. Its deterministic conditions are
+The mechanized byte-level theorem reaches the conclusion of \cref{thm:lift} by comparing centred lifts instead of rationals. It compares $[x_a]_q$ and $[x_a^0]_q$ directly; a difference of centred lifts already implies a nonzero kernel vector by the unit property, so the comparison needs no $\bu<q$. In place of fractional survival it treats a passing reference of norm at least a slack parameter $\theta>0$ as exceptional. Its deterministic conditions are
 \[
  2\Bj<q,\quad \dm\theta+2\bc<q,\quad
  \bc+KB_\alpha\theta<q ,
 \]
 which force $\delta[x_a]_q=\bar w$ over $\Z$ outside the exceptions. The binary row count additionally requires $4\Bj<q$ and $\theta^2\ge M(2\Bj+1)^2$: a long centred column then has a coordinate of magnitude at least $2\Bj+1$, toggling that bit of a projection row cannot give two centred answers in $[-\Bj,\Bj]$, and independent rows cost $2^{-R}$.
 
-Combining a tight slack $\theta$ with an independently chosen completeness threshold $\Bj$ fails on sparse vectors (\texttt{tooth7}). At $\theta=2{,}304$, $R=256$ and $\Bj=36{,}864=\sqrt R\,\theta$, the one-sparse vector $w=\theta e_1$ satisfies $\norm{\ctr_q(Jw)}_2\le\sqrt R\,\theta=\Bj$ for \emph{every} $\binlaw$ matrix $J$, so the projection never rejects it. The strict route of \cref{lem:fraction} has no such parameter and is the one \cref{thm:knowledge} uses.
+A tight slack $\theta$ combined with an independently chosen completeness threshold $\Bj$ fails on sparse vectors (\texttt{tooth7}). At $\theta=2{,}304$, $R=256$ and $\Bj=36{,}864=\sqrt R\,\theta$, the one-sparse vector $w=\theta e_1$ satisfies $\norm{\ctr_q(Jw)}_2\le\sqrt R\,\theta=\Bj$ for \emph{every} $\binlaw$ matrix $J$, so the projection never rejects it. The strict route of \cref{lem:fraction} has no such parameter and is the one \cref{thm:knowledge} uses.
 
 \subsection{Vectors vanishing in one CRT component}
 
-For $q=p_1p_2$, any $z'$ with $Az'\equiv0\pmod{p_1}$ and $\norm{z'}_2\le\beta/p_2$ gives a valid solution $z=p_2 z'$ modulo $q$. Such solutions are covered by the full-modulus assumption; the question is whether they are easier to find. At $K=256$ and $M=2^{20}$, $\bu/p_2\approx15.8$ and $\bs/p_2\approx1{,}008$ ($20{,}965$ for SHA-256 at $K=1{,}024$). Reaching norm $\beta/p_2$ in the $p_1$-ary lattice requires root-Hermite exponent $\log_2^2(\beta/p_2)/(4n_{\rm SIS}\log_2 p_1)$, against $\log_2^2\beta/(4n_{\rm SIS}\log_2 q)$ for direct reduction modulo $q$: $0.00007$ against $0.0028$ on $\bu$, $0.00045$ against $0.0038$ on $\bs$, and $0.00093$ against $0.0046$ on $\bs$ at $K=1{,}024$ (\cref{tab:strict}). In block sizes this is BKZ-4,304 or more for the sublattice, against BKZ-542 to 1,093 for direct reduction on the same shapes. In general, for $L_i=\ln p_i$ and $L_2\le B=\ln\beta\le L_1+L_2$,
+A composite modulus admits one extra family of short solutions, and it is harder to reach than the direct one. For $q=p_1p_2$, any $z'$ with $Az'\equiv0\pmod{p_1}$ and $\norm{z'}_2\le\beta/p_2$ gives a valid solution $z=p_2 z'$ modulo $q$, which the full-modulus assumption covers. At $K=256$ and $M=2^{20}$, $\bu/p_2\approx15.8$ and $\bs/p_2\approx1{,}008$ ($20{,}965$ for SHA-256 at $K=1{,}024$). Reaching norm $\beta/p_2$ in the $p_1$-ary lattice requires root-Hermite exponent $\log_2^2(\beta/p_2)/(4n_{\rm SIS}\log_2 p_1)$, against $\log_2^2\beta/(4n_{\rm SIS}\log_2 q)$ for direct reduction modulo $q$: $0.00007$ against $0.0028$ on $\bu$, $0.00045$ against $0.0038$ on $\bs$, and $0.00093$ against $0.0046$ on $\bs$ at $K=1{,}024$ (\cref{tab:strict}). In block sizes this is BKZ-4,304 or more for the sublattice, against BKZ-542 to 1,093 for direct reduction on the same shapes. In general, for $L_i=\ln p_i$ and $L_2\le B=\ln\beta\le L_1+L_2$,
 \begin{multline*}
  L_1 B^2-(L_1+L_2)(B-L_2)^2\\
  =L_2(B-L_2)(2L_1+L_2-B)+L_1 L_2^2>0,
@@ -95,7 +95,15 @@ Let $S_m=W\Alpha$ have entries of magnitude at most $H_m$. Draw $R_m$ uniformly 
 \[
  d_{\rm TV}(Z,R_m)\le\frac{2M\tau H_m}{2B_m+1}.
 \]
-At $M=2^{20}$, $\tau=18$ and $H_m=32{,}512$, a bound of $2^{-128}$ requires $B_m>2^{167}$; with $B_m$ near $M\tau H_m$ a column can still have norm of order $2^{49}$. Conditioning on the common interior gives identical response laws, which is the rejection-sampling view, and the Gaussian of \cref{sec:zk} achieves it at a width proportional to the shift norm instead of to $M\tau H_m$.
+At $M=2^{20}$, $\tau=18$ and $H_m=32{,}512$, a bound of $2^{-128}$ requires $B_m>2^{167}$; with $B_m$ near $M\tau H_m$ a column can still have norm of order $2^{49}$. Conditioning on the common interior gives identical response laws, which is the rejection-sampling view; the simulation result of \cref{tab:gap} is this identity composed with the commitment pads and the sumcheck masks. The Gaussian of \cref{sec:zk} achieves the same effect at a width proportional to the shift norm instead of to $M\tau H_m$.
+
+\subsection{State restoration from round-by-round soundness}
+
+\begin{proof}[Proof of the bound of \cref{sec:fs}]
+A state-restoration prover grows a tree of prefixes. Each move selects a prefix already in the tree, appends one message, and receives a uniform challenge for the round of that prefix; the continuation may depend on the whole tree. The empty prefix is doomed, and a complete accepted transcript is not, so a winning tree contains a move that extends a doomed prefix to one that is not doomed. Call such a move an escape. For a move at a doomed prefix of round $i$, at most an $\eps_i$ fraction of the challenges escape, whatever the message and the history. The probability of winning is therefore at most the expected number of escapes, which is at most the sum of $\eps_i$ over the $Q$ moves, hence at most $Q\max_i\eps_i$.
+
+The round errors are those of the fixed openings. A fractional opening survives the projection with probability at most $2^{-R}$ by \cref{lem:fraction}, and $K$ openings give $K2^{-R}$. If the openings are integral and some wire is not a bit, then the Gram discrepancy or the linear discrepancy is nonzero whatever $G$ is sent: a false Gram matrix survives $\Alpha$ with probability at most $\eG$ by \cref{thm:gram}, and a true one leaves a nonzero linear form, which survives with probability $s^{-\tau}\le\eG$. A nonzero folded residual survives the two mixers with probability at most $2/|\E|$, and a false sumcheck claim remains false after a round unless the challenge is a root of a nonzero polynomial of degree at most three, which costs $3/|\E|$.
+\end{proof}
 
 \subsection{Optimality without a solver trace}\label{sec:opt}
 
@@ -108,4 +116,4 @@ Encode unused capacity $d_i=q^{\rm cap}_i-\xi_i$ and shifted benefit $z=r_i+2^\o
 \]
 to be a bit for all relevant digits. Positive benefit forces full use, negative benefit forces zero, and with neither selector active all $z_k$ vanish. This replaces price-times-fill products by affine rows.
 
-For the planted packing instances an odd cycle through all 15 vertices suffices. Weight each edge inequality by two and one of them by three. Dividing by four and rounding down gives coefficient one per vertex and right side $\lfloor31/4\rfloor=7$; nonnegative integer variables justify this Chv\'atal--Gomory cut, and an independent set of size seven attains it. The certificate concerns this family and promises no short cuts for general integer programs.
+For the planted packing instances an odd cycle through all 15 vertices suffices. Weight each edge inequality by two and one of them by three. Dividing by four and rounding down gives coefficient one per vertex and right side $\lfloor31/4\rfloor=7$; nonnegative integer variables justify this Chv\'atal--Gomory cut, and an independent set of size seven attains it. The certificate is specific to this family.

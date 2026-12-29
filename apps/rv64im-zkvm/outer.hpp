@@ -37,12 +37,23 @@ static_assert(shiftRatio >= 144);
 #ifdef RV_RUNS
 // Each hop has a different, fixed public key. Verification workers own
 // disjoint slots. Nothing derived from guest data or coins is cached.
+#ifdef CAP_EMBEDDED
+extern "C" const Ring p61_rows[];
+static_assert(blockRank == 20 && splitRank == 20 && depth == 2 && H / D == 1024);
+#endif
 inline const Matrix &publicMatrix(int id,int h,int n) {
     static std::array<std::unique_ptr<Matrix>,depth+1> cache;
     auto &a=cache.at(id==128?depth:id-256);
     if(!a){
+#ifdef CAP_EMBEDDED
+        require(h == 20 && n == (id == 256 ? 2048 : 1024) &&
+                (id == 128 || id == 256 || id == 257), "embedded key layout");
+        a = std::make_unique<Matrix>(h, n, false);
+        a->embedded = p61_rows + (id == 128 ? 0 : id == 256 ? 1 : 3) * 20 * 1024;
+#else
         a=std::make_unique<Matrix>(h,n);
         a->expand(id);
+#endif
     }
     require(a->h==h&&a->n==n,"public matrix shape");
     return *a;

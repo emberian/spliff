@@ -48,16 +48,25 @@ ENTRY qForward(const int *src, U *dst) {
     dst[j + 32] = b;
 }
 ENTRY qMac(const U *src, const U *key, U *partial, int rings, int count) {
-    int col = IDX / 1280, i = IDX % 1280;
-    QDot d{};
+    // Reuse the same public key across four consecutive columns.
+    // Each group of ten blocks covers the 1280 image coordinates.
+    int col = IDX / 1280 * 4, i = IDX % 1280;
+    QDot d[4]{};
     for (int r = blockIdx.y; r < rings; r += gridDim.y) {
-        auto x = src + (col * rings + r) * 64 + (i & 56);
         auto f = key + (i / 8 * rings + r) * 16 + 8 + i % 8;
 #pragma unroll
-        for (int j = 0; j < 8; j++)
-            d.mac(x[j], f[-j]);
+        for (int j = 0; j < 8; j++) {
+            U k = f[-j];
+#pragma unroll
+            for (int c = 0; c < 4; ++c)
+                if ((col + c) * 1280 < count)
+                    d[c].mac(src[((col + c) * rings + r) * 64 + (i & 56) + j], k);
+        }
     }
-    partial[blockIdx.y * count + IDX] = d.sum();
+#pragma unroll
+    for (int c = 0; c < 4; ++c)
+        if ((col + c) * 1280 < count)
+            partial[blockIdx.y * count + (col + c) * 1280 + i] = d[c].sum();
 }
 ENTRY qInverse(const U *src, U *out, int count, int chunks) {
     int j = IDX + (IDX & -32);

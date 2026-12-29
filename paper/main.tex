@@ -11,7 +11,7 @@
 \definecolor{ink}{HTML}{143650}
 \definecolor{sea}{HTML}{00635F}
 \usepackage[colorlinks=true,linkcolor=ink,citecolor=sea,urlcolor=sea,
-  pdfauthor={},pdftitle={SPLIFF: Short-Integer Positive-Cone Lattice Folding for Boolean and Arithmetic Circuits}]{hyperref}
+  pdfauthor={Ember Arlynx},pdftitle={SPLIFF: Short-Integer Positive-Cone Lattice Folding for Boolean and Arithmetic Circuits}]{hyperref}
 \usepackage[capitalize,noabbrev]{cleveref}
 \titleformat{\section}{\large\bfseries\sffamily\color{ink}\raggedright}{\thesection}{.62em}{}
 \titleformat{\subsection}{\normalsize\bfseries\sffamily\color{ink}\raggedright}{\thesubsection}{.6em}{}
@@ -85,24 +85,18 @@
 \begin{@twocolumnfalse}
 \begin{center}
 {\sffamily\bfseries\fontsize{18}{22}\selectfont\color{ink}\papertitle\par}
-\vspace{5pt}
-{\small\sffamily 29 December 2026\par}
+\vspace{7pt}
+{\large\sffamily Ember Arlynx\par}
+\vspace{2pt}
+{\small \texttt{ember@ember.software} \quad$\cdot$\quad ORCID 0009-0002-3750-9516\par}
+\vspace{1pt}
+{\small 29 December 2026 \quad$\cdot$\quad \emph{IACR AI Policy: Predominantly AI-generated work}\par}
+\vspace{1pt}
+{\small \href{https://doi.org/10.5281/zenodo.25770423}{\texttt{doi:10.5281/zenodo.25770423}} \quad$\cdot$\quad \href{https://doi.org/10.5281/zenodo.25770422}{\texttt{doi:10.5281/zenodo.25770422}} (all versions)\par}
 \end{center}
 \begin{list}{}{\leftmargin=12pt\rightmargin=12pt}\item
 \small\noindent\textbf{\color{sea}Abstract}\enspace
-Succinct arguments for Boolean computation spend most of their proving time on nonlinear gates: every batch of gates passes through a sumcheck whose rounds each sweep the whole trace over an extension field. We present \emph{SPLIFF} (Short-Integer Positive-Cone Lattice Folding), which moves that work into machine words. A verified compiler turns a circuit into a positive-cone integer quadratic system, so that all wire constraints of an execution collapse to the single sphere equation $\langle v,v\rangle=\langle\one,v\rangle$ over $\Z$. The prover computes the $K\times K$ Gram matrix of $K$ executions by bit-sliced population count, commits to it, and folds the $K$ columns into $\tau\in\{17,18,19\}$ short integer columns with scalar challenges from an alphabet of size $s$. Commitments and projections reuse one cache-resident shared block, $A=I_B\otimes A_{\rm blk}$ and $J=I_B\otimes J_{\rm blk}$ ($3.5$--$4.0$\,MiB each), and a commit-before-sumcheck cascade over $\Ro={\F_q[X]}/(X^{64}+1)$, $q=2^{36}-303$, closes the fold into a succinct masked opening.
-
-\smallskip
-Theorem~1 bounds the probability that any fixed nonzero symmetric Gram discrepancy survives the fold by
-$\eG=s^{-2\tau}+2s^{-\tau}\sum_{i=0}^{\tau-1}s^{-i}$.
-Theorem~3 combines it with $R$ dense $\binlaw$ projection rows and two expected-time Module-SIS assumptions into a classical interactive extractor that makes at most $K+1$ calls in expectation and has knowledge error at most
-\[
- (K+1)s^{-\tau}+\eG+K2^{-R}+K\sqrt{\Au(\bu)}+\Ac(\bs).
-\]
-Under shared blocks, rank $\kappa=7$ reaches BKZ block size 1275 at $K=256$ and 1093 at $K=1{,}024$ for the governing uniqueness radius in the Core-SVP model. A Lean~4.37.1 development with no axioms beyond the three standard ones and no opaque constants checks the compiler's soundness over $\Z$ for transparent SHA-256, SIMON-128 and RV64IM-block descriptors (byte-identical to those the library prover loads), the counting and extraction lemmas behind Theorems~1--3, the bounded base-85 and CRT quotient ties of the outer cascade, and exact simulation of the masked sumcheck.
-
-\smallskip
-We evaluate zero-replay proofs of \factBytesLo{} to \factBytesHi{} bytes (under \factKiB\,KiB) for batches of 16,384 to 65,536 SHA-256, BLAKE3 and SIMON-128 instances, against a FastBool-style unweighted sumcheck implemented in the same framework. SPLIFF has the lower median proving time in all eight workload and arity pairs on each of four devices: an NVIDIA RTX~3080 under CUDA (\factRtxWallLo--\factRtxWallHi\,ms, \factRtxLowerLo--\factRtxLowerHi\% lower, over one million SHA-256 compressions per second), an AMD RX~6750~XT under Vulkan (\factRxLowerLo--\factRxLowerHi\% lower), an integrated Radeon~890M (\factIgpuLowerLo--\factIgpuLowerHi\% lower) and a Zen~5 CPU with AVX-512 and no GPU (\factCpuLowerLo--\factCpuLowerHi\% lower), with standalone CPU verification medians of \factVerifyShortLo--\factVerifyShortHi\,ms. The advantage comes from the first outer hop, which opens $18$ or $19$ integer columns rather than $K$ extension-field column weights. Two boundaries qualify these numbers. On raw openings at $K=256$ the baseline's front end is the faster one (128 versus 142\,ms for SHA-256 on an Apple M2~Max), so the gain is a property of the closed protocol. And the benchmarked compact wire commits a 128-coefficient native-field image that lies below the strict parameter profile of Theorem~3; the certified-profile $\Ro$ path is implemented in a single-source library, which proves 16,384 SHA-256 compressions on Apple Metal~4 in 124,596 bytes, byte-identical to its CPU proof.
+Succinct arguments for Boolean circuits prove their gates by a sumcheck that sweeps a trace of bits over a multi-word extension field. We present SPLIFF, a lattice-based folding argument whose gate layer runs on machine words. A compiler turns a circuit into affine expressions $v$ over $\Z$ that are bits exactly when $\langle v,v\rangle=\langle\one,v\rangle$. The prover computes the $K\times K$ Gram matrix of $K$ executions by population count and folds $K\in\{256,1024\}$ columns into $\tau\le19$ short integer columns, which a commit-before-sumcheck cascade over ${(\Z/q\Z)[X]}/(X^{64}+1)$, $q=2^{36}-303$, opens. We prove knowledge soundness of the interactive fold with error $(K+1)s^{-\tau}+\eG+K2^{-R}$ plus two Module-SIS terms: a coupled Gram test gives $\eG\le s^{-2\tau}+2s^{-\tau}/(1-1/s)$, and $R$ projection rows over $\{-1,0,1\}$ exclude rational openings without norm slack. Rank~7 under one shared 3.5\,MiB block key reaches BKZ block size 1275 in the Core-SVP model. Lean~4.37.1 checks the compiler for SHA-256, SIMON-128, BLAKE3 and an RV64IM block, the counting bounds, a composed extraction, the simulator, and state-restoration soundness with a conditional quantum bound; the rewinding extractor is proved on paper. On an NVIDIA RTX~3080 it proves \factBestRate{} SHA-256 compressions per second in proofs under \factKiB\,KiB, and on four devices it is faster at the median than a FastBool-style sumcheck in all \factComparisons{} configurations.
 \end{list}
 \vspace{6pt}
 \end{@twocolumnfalse}]

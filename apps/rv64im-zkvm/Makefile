@@ -12,7 +12,7 @@ RV=$(LLVM)/clang --target=riscv64-unknown-elf -march=rv64im -mabi=lp64 -nostdlib
 GUESTS=fibonacci sha256_guest chain50 chain88 ram_pointer_chase
 PCS_HEADERS := $(addprefix ../../prover/apple-metal/,ring.hpp paired.hpp engines_paired.hpp statement.hpp) $(SHARED)
 CAP=../../prover/cuda-tensorcore/ampere
-build/compact36.hpp: $(CAP)/compact36.py $(CAP)/cap_key.inc $(CAP)/cap_device.inc $(CAP)/prefix.inc $(CAP)/compact_api.inc ../sparkprove-zkml/csrc/cap.cpp $(SHARED) | build
+build/compact36.hpp: $(CAP)/compact36.py $(CAP)/cap_key.inc $(CAP)/cap_dot.inc $(CAP)/cap_reader.inc $(CAP)/cap_device.inc $(CAP)/prefix.inc $(CAP)/compact_api.inc ../sparkprove-zkml/csrc/cap.cpp $(SHARED) | build
 	python3 -B $(CAP)/compact36.py $@
 all: build/rv build/check guests
 guests: $(GUESTS:%=build/%.bin)

@@ -93,7 +93,6 @@ struct ExtraTables {
         parts.push_back({static_cast<const u8 *>(p), bytes, words});
         words += 1 + (bytes + 7) / 8;
     }
-    vector<std::array<u32, 16>> messages;
     void prepare(const Job &j, const Metrics &metrics) {
         words = 0;
         parts.clear();
@@ -118,11 +117,7 @@ struct ExtraTables {
         add(j.paths, j.paths_n * sizeof(*j.paths));
         // LtHash contributions have a dedicated uncompressed stripe.
         add(j.points, j.points_n * sizeof(*j.points));
-        // BLAKE3 message block for each compression, including parent and
-        // XOF blocks. The host retains the expanded states for GPU checking.
-        messages.resize(j.b3_n);
-        par_for(j.b3_n, [&](int i) { memcpy(messages[i].data(), j.b3[i].data() + 16, 64); });
-        add(messages.data(), j.b3_n * 64);
+        // BLAKE3 messages occupy a fixed stripe at the end of each column.
     }
     // Read the length-prefixed input in 256-word tiles. Each successive
     // group of four transposed words is exactly one B4 ring. The final

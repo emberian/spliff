@@ -37,7 +37,7 @@ def stage(dst):
         impl=impl.replace(signature, '__attribute__((sysv_abi)) '+signature)
     headers.write_text(impl)
     shutil.copy(prover / 'wire_domains.h', dst)
-    for src in (here/'divide.hpp', here/'driver.hpp', here/'imma.cuh', here/'rings.cuh', ampere/'slot.cuh', ampere/'compact36.cuh', here/'rounds.cuh', here/'build.cmd', here/'bench.cmd', here/'run.ps1', here/'build_linux.sh', here/'run_linux.sh', rv/'trace.inc', rv/'profile.hpp', rv/'ops.inc', rv/'replay.inc',
+    for src in (ampere/'cap_keys.cpp', ampere/'cap_keys.S', here/'divide.hpp', here/'driver.hpp', here/'imma.cuh', here/'rings.cuh', ampere/'slot.cuh', ampere/'compact36.cuh', here/'rounds.cuh', here/'build.cmd', here/'bench.cmd', here/'run.ps1', here/'build_linux.sh', here/'run_linux.sh', rv/'trace.inc', rv/'profile.hpp', rv/'ops.inc', rv/'replay.inc',
                 ampere/'portable.hpp', ampere/'leaf.cuh', ampere/'binary_tiles.cuh'):
         shutil.copy(src, dst)
     # Linux links the system library, whose header declares the same helper.
@@ -124,6 +124,12 @@ namespace spliff {
 #else
             EVP_CIPHER_CTX_free(aes);
 #endif
+''')
+    ring = replace(ring, '    const Ring &at(int k, int j)', '    void expand(int id)', '''
+    const Ring *embedded = nullptr;
+    const Ring &at(int k, int j) const {
+        return (embedded ? embedded : a.p)[k * n + j];
+    }
 ''')
     text += ring[ring.index('namespace paired {'):]
     (dst/'ring.hpp').write_text(text)

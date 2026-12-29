@@ -33,10 +33,11 @@ FN U join(Acc lo, Acc hi) {
     U a = lo.value() + productQ(hi.value(), qRoots[1]);
     return min(a, a - Q);
 }
-ENTRY capMac(const U *data, const U *key, U *out, int n, int rank) {
-    int i = threadIdx.x % 64, k = blockIdx.x % rank, col = blockIdx.x / rank;
+ENTRY capMac(const U *data, const U *key, U *out, int n, int rank, int chunks) {
+    int job = blockIdx.x / chunks;
+    int i = threadIdx.x % 64, k = job % rank, col = job / rank;
     Acc lo{}, hi{};
-    for (int r = threadIdx.x / 64; r < n; r += 4) {
+    for (int r = 4 * (blockIdx.x % chunks) + threadIdx.x / 64; r < n; r += 4 * chunks) {
         auto x = data + (col * n + r) * 64 + (i & 56);
         auto y = key + (k * n + r) * 64 + (i & 56);
 #pragma unroll
@@ -53,6 +54,17 @@ ENTRY capMac(const U *data, const U *key, U *out, int n, int rank) {
     __syncthreads();
     if (threadIdx.x < 64)
         out[blockIdx.x * 64 + i] = reduceQ(tmp[i] + tmp[64 + i] + tmp[128 + i] + tmp[192 + i]);
+}
+
+// A prefix may contain thousands of rings but only six output rows.
+// Give each stripe a block, then reduce canonical residues in one pass.
+ENTRY capSum(const U *parts, U *out, int chunks, int count) {
+    if (IDX >= count)
+        return;
+    U sum = 0;
+    for (int j = 0; j < chunks; ++j)
+        sum += parts[((IDX / 64) * chunks + j) * 64 + IDX % 64];
+    out[IDX] = reduceQ(sum);
 }
 
 // Short polynomial convolution over the integers, with the sign
@@ -230,5 +242,20 @@ ENTRY capInterpolate(const U *p, const U *q, U *pp, U *qq, Ext r, int len) {
         }
         (z ? qq : pp)[IDX] = plusQ(src[k], join(lo, hi));
     }
+}
+} // namespace capgpu
+
+namespace capgpu {
+// Convert the two slot-major tables to the padded row-first order of
+// sumcheck. Each thread copies one K0 element, including zero columns.
+ENTRY capPack(const Ext *x, const Ext *y, Ext *p, Ext *q, int width, int height,
+              int h, int n, int m, int rings) {
+    int i = IDX;
+    if (i >= width)
+        return;
+    int col = i / (8 * height), slot = i / height % 8, r = i % height;
+    int a = (col * n + r) * 8 + slot, b = (col * h + r) * 8 + slot;
+    p[i] = col < m && r < h ? x[a] : Ext{};
+    q[i] = r < h && col * h + r < rings ? y[b] : Ext{};
 }
 } // namespace capgpu

@@ -10,6 +10,9 @@
 #include "shred_witness.hpp"
 #include "poh_witness.hpp"
 #include "muldiv_witness.hpp"
+#include "execution_witness.hpp"
+#include "memory_witness.hpp"
+#include "edwards_witness.hpp"
 
 // Rust owns the retained handle until its last synchronous check finishes.
 extern "C" void *slot_buffer(size_t bytes, u64 **data) {
@@ -257,6 +260,16 @@ struct Leaf {
                     },
                     W, V, pitch, layout.ed/64),
                 "Edwards y cone");
+        // The low half of this ring holds the two restored inputs per
+        // stripe. The high half binds the device's point classification.
+        for (int g = 0; 256 * g < layout.points; ++g)
+            for (int col = 0; col < K; ++col) {
+                size_t i = 256 * g + col;
+                bool flag = i >= j.points_n || j.points[i][32] != 0;
+                size_t index = col * pitch + layout.restored / 64;
+                w[index] |= u64(flag) << (32 + g);
+                v[index] = w[index];
+            }
         for (size_t i=0; i<j.priv_n; ++i) {
             auto idx = (i%K)*(rows/8) + layout.cpi/8 + i/K;
             ((u8 *)w)[idx] = ((u8 *)v)[idx] = j.privs[i];
@@ -295,6 +308,7 @@ struct Leaf {
                 "account table capacity");
         require(byte_start + 3 * H / K <= size_t(rows) / 32, "byte table capacity");
         extra.pack(w, v, pitch, (off + 3) & ~size_t(3), j.self_check);
+        slot::execution::Columns{w, v, int(pitch)}.messages(layout, j);
         par_for(H, [&](int i) {
             size_t dst = (i % K) * (rows / 32) + byte_start + 3 * (i / K);
             std::copy_n(device.counts.p + 3 * i, 3, W.p + dst);
@@ -664,7 +678,13 @@ struct Leaf {
         [enc endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
-        require(cb.status == MTLCommandBufferStatusCompleted, "rank-seven commitment");
+        if (cb.status != MTLCommandBufferStatusCompleted) {
+            // Both grids write complete outputs. On a GPU timeout the
+            // independent CPU implementation can regenerate every block.
+            if (getenv("SLOT_PROFILE"))
+                fprintf(stderr, "rank-seven commitment restarted on CPU\n");
+            engine.key.commit_blocks(W, cols, C, true, scratch);
+        }
         if (j.self_check) {
             // Check the first tile against the independent NEON kernels.
             SharedBuf<u32> ref(4 * engine.key.cw, false), work(4 * H / 32, false);
@@ -776,7 +796,8 @@ extern "C" bool slot_check(const Job *job, Metrics *m) {
 
             require(height <= UINT32_MAX / (64 * K), "slot layout exceeds index range");
             int rows = slot::Layout(j.claim->count).height;
-            require(height * 64 <= size_t(rows), "packed data exceeds slot profile");
+            require(height * 64 <= size_t(slot::execution::Blake::message_start(slot::Layout(j.claim->count))),
+                    "packed data overlaps message stripe");
             static std::unique_ptr<Leaf> leaf;
             if (!leaf || leaf->rows != rows)
                 leaf = std::make_unique<Leaf>(rows, engine);
@@ -790,7 +811,10 @@ extern "C" bool slot_check(const Job *job, Metrics *m) {
                 int ledger = rows + slot::bridge::extra;
                 int boundary = ledger + slot::shred::rows(j.claim->count);
                 int arithmetic = boundary + slot::poh::Shape(layout.tx).rows;
-                int total = arithmetic + slot::muldiv::rows(layout.tx);
+                int curve = arithmetic + slot::muldiv::rows(layout.tx);
+                slot::execution::Shape shape(layout.tx, curve + slot::curve::rows);
+                slot::memory::Shape mem(layout.tx, shape.end);
+                int total = shape.end + mem.rows();
                 SharedBuf<u32> W(K * (total / 32), true), V(W.n, true);
                 static const slot::bridge::Lift lift(engine.key);
                 auto signs = slot::bridge::signs(leaf->local_digest, rows / H);
@@ -832,6 +856,11 @@ extern "C" bool slot_check(const Job *job, Metrics *m) {
                     std::fill(v + ledger / 32, v + total / 32, 0);
                 });
                 require(valid, "B4 quotient range");
+                slot::execution::Columns columns{(u64 *)W.p, (u64 *)V.p, total / 64};
+                slot::curve::pack(j, device.cells.p, W.p + curve / 32, V.p + curve / 32, total / 32, j.fault);
+                slot::memory::pack(mem, j, columns.w, columns.v, total / 64, j.fault);
+                columns.transitions(shape, j, j.fault);
+                columns.compressions(shape, slot::execution::Blake(j.claim->blake), j, j.fault);
                 slot::muldiv::pack(extra, layout.tx, W.p + arithmetic / 32, V.p + arithmetic / 32,
                                    total / 32, j.fault);
                 slot::poh::pack(*j.claim, j.poh, j.poh_n, W.p + boundary / 32, V.p + boundary / 32,

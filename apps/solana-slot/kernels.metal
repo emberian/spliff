@@ -875,7 +875,7 @@ kernel void slot_reduce36(device const uint *crt [[buffer(0)]],
 // preserve the high plane even under the worst quinary challenge.
 kernel void slot_reset_wide(device const int *x [[buffer(0)]],device const int *c [[buffer(1)]],
                              device int *dst [[buffer(2)]],PARAM,IDS) {
-    uint i=g.x*128+t,base=i&~63u,k=i&63u;
+    uint i=cfg.w+g.x*128+t,base=i&~63u,k=i&63u;
     long z=0;
     for(uint j=0;j<cfg.y;++j) {
         int a=0;
@@ -889,5 +889,31 @@ kernel void slot_reset_wide(device const int *x [[buffer(0)]],device const int *
         int v=int((z+32768)&65535)-32768;
         dst[cfg.z+3*base+k+64*d]=v;
         z=(z-v)>>16;
+    }
+}
+
+// The same negacyclic ternary projection as paired.metal, with separate
+// outputs for disjoint ranges of rings. Bound the work of each SIMD group.
+kernel void slot_projection(device const ulong *w [[buffer(0)]],device const ulong2 *planes [[buffer(1)]],
+    device ulong *out [[buffer(2)]],PARAM,IDS){
+    uint column = g.y % 32, part = cfg.z + g.y / 32;
+    uint row=g.x/16,k=(g.x%16)*4+t/32,lane=t%32;
+    int acc[8]={};
+    ulong mask=~0ul>>(63-k);
+    for(uint i=lane+part*cfg.y;i<min(cfg.x,(part+1)*cfg.y);i+=32){
+        ulong2 p=planes[row*cfg.x+i];
+        ulong swap=(p.x^p.y)&~mask;
+        p^=swap;
+        for(uint j=0;j<8;++j) {
+            uint2 bits=as_type<uint2>(w[(column*8+j)*cfg.x+i]);
+            ulong rev=as_type<ulong>(reverse_bits(bits.yx));
+            ulong v=rotate(rev,ulong((k+1)%64));
+            uint2 x=popcount(as_type<uint2>(v&p.x)),d=popcount(as_type<uint2>(v&p.y));
+            acc[j]+=int(x.x+x.y)-int(d.x+d.y);
+        }
+    }
+    for(uint j=0;j<8;++j){
+        int v=simd_sum(acc[j]);
+        if(!lane)out[((g.y*8+j)*4+row)*64+k]=v<0 ? Q61-ulong(-v) : ulong(v);
     }
 }

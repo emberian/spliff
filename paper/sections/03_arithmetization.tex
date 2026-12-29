@@ -1,15 +1,15 @@
 \section{Positive-cone arithmetization and subword compilation}\label{sec:arith}
 
-A directed acyclic graph (DAG) evaluates \eqref{eq:aff} without expanding its matrices. Each \emph{cone row} asks whether a virtual value is a bit. An honest prover stores bits. The compiler must justify that every satisfying \emph{integer} column consists of bits, including the entries that have no Booleanity row of their own.
+The compiler must guarantee that every satisfying \emph{integer} column consists of bits, including the entries that have no Booleanity row of their own. A circuit is a directed acyclic graph (DAG) that evaluates \eqref{eq:aff} without expanding its matrices; each \emph{cone row} asks whether one virtual value is a bit, and an honest prover stores bits.
 
 \subsection{The verified DAG compiler}\label{sec:compiler}
 
-Primary private inputs receive Boolean rows. Public bits are decoded canonically and any stored copy must equal the corresponding port. The compiler maintains an environment of affine expressions known to be bits when all preceding rows pass. A copy, permutation, rotation, fixed shift with fill, or complement $1-b_1$ needs no new witness slot. Inference for general affine combinations is more limited: $b_1+b_2$ can reach two, giving OR only for disjoint bits, while a carry recovers parity for unrestricted bits.
+The compiler maintains an environment of affine expressions that are bits whenever all preceding rows pass. Primary private inputs receive Boolean rows; public bits are decoded canonically, and any stored copy must equal the corresponding port. A copy, permutation, rotation, fixed shift with fill, or complement $1-b_1$ needs no new witness slot. Inference for general affine combinations is more limited: $b_1+b_2$ can reach two, giving OR only for disjoint bits, while a carry recovers parity for unrestricted bits.
 
 \lead{AND and full addition.}
-For upstream bits $b_1$ and $b_2$, allocate an integer $z$ and emit the single row $y=b_1+b_2-2z$. Of the consecutive integers $b_1+b_2$ and $b_1+b_2-1$, exactly one is even. Requiring $y$ to be a bit forces $z=\lfloor(b_1+b_2)/2\rfloor=b_1 b_2$ and yields $y=b_1\oplus b_2$, the complemented parity gadget of Williams and Xi \cite{wx}. With a third upstream bit $b_3$, replace $b_1+b_2$ by $b_1+b_2+b_3$: the sum lies in $[0,3]$, giving the majority bit $z$ and three-way parity $y$ without emitting $b(z)$.
+For upstream bits $b_1$ and $b_2$, allocate an integer $z$ and emit the single row $y=b_1+b_2-2z$. Of the consecutive integers $b_1+b_2$ and $b_1+b_2-1$, exactly one is even. Requiring $y$ to be a bit forces $z=\lfloor(b_1+b_2)/2\rfloor=b_1 b_2$ and yields $y=b_1\oplus b_2$. This is the gate of the running example and the complemented parity gadget of Williams and Xi \cite{wx}. With a third upstream bit $b_3$, replace $b_1+b_2$ by $b_1+b_2+b_3$: the sum lies in $[0,3]$, giving the majority bit $z$ and three-way parity $y$ without emitting $b(z)$.
 
-Without the upstream invariant, the assignment $(b_1,b_2,z)=(2,0,1)$ passes the AND parity row even though $z\ne b_1 b_2$. In \eqref{eq:cone} the compiler can remove repeated input checks exactly when an earlier step established the precondition. An output may feed any number of later gates, since induction proves its value once.
+The upstream invariant is necessary: the assignment $(b_1,b_2,z)=(2,0,1)$ passes the AND parity row although $z\ne b_1 b_2$. The compiler therefore removes a repeated input check from \eqref{eq:cone} exactly when an earlier step established its precondition. An output may feed any number of later gates, since induction proves its value once.
 
 \lead{The code invariant.}
 For a fixed assignment to the primary ports, traverse the DAG in order. At each step the gadget arguments give exactly one extension of the stored values and their virtual outputs, so induction gives a unique honest column. Conversely, zero total energy implies that every emitted row passes by \eqref{eq:defect}, and the same induction identifies every coordinate with its honest value. Requiring each public output residual to vanish gives precisely the claimed computation. For a well-formed circuit $\mathcal C$ with distinct input identifiers the resulting equivalence is
@@ -19,9 +19,9 @@ For a fixed assignment to the primary ports, traverse the DAG in order. At each 
 \]
 where $\mathcal C(\mathcal E)=1$ denotes acceptance in Boolean environment $\mathcal E$. The compiler emits $(L,c)$, and a witness generator maps each accepting environment to a satisfying integer vector; in reverse, reading the input slots recovers an environment whose generated witness agrees on every stored coordinate.
 
-In the mechanized compiler (\cref{sec:lean}) this induction is a single predicate, \code{CodeInvariant}, on the builder state: every wire reference recorded so far denotes a bit under every integer assignment that satisfies the rows emitted so far, and equals the value of the Boolean model. Each builder operation, namely literal, public bit, private input, complement, full adder, skip adder, choice and output, is proved to preserve it. Circuits are then written as compositions of typed fragments with a fixed slot cost, and soundness of the emitted descriptor over $\Z$ follows for the whole program at once.
+The mechanized compiler (\cref{sec:lean}) states this induction as one predicate on the builder state, \code{CodeInvariant}: every wire reference recorded so far denotes a bit under every integer assignment that satisfies the rows emitted so far, and equals the value of the Boolean model. Each builder operation, namely literal, public bit, private input, complement, full adder, skip adder, choice and output, is proved to preserve it. Circuits are then written as compositions of typed fragments with a fixed slot cost, and soundness of the emitted descriptor over $\Z$ follows for the whole program at once.
 
-For an equality with residual $\eta$, the compiler emits $2\eta$ and $-2\eta$. Both are bits exactly when $\eta=0$, without any range assumption on $\eta$. The symmetric pair is a convention, since either even row alone suffices over $\Z$, and these rows cost no witness slots.
+An equality with residual $\eta$ is emitted as the rows $2\eta$ and $-2\eta$, which are both bits exactly when $\eta=0$, with no range assumption on $\eta$. Either even row alone suffices over $\Z$; the pair is a convention, and neither row costs a witness slot.
 
 \subsection{A two-row five-input skip adder}\label{sec:skip}
 
@@ -42,7 +42,7 @@ The only multiples of four in this interval are zero and four. Thus $c_{2,j}$ is
  (y_j,c_{1,j},c_{2,j})={}&(\mathrm{pop}_j\bmod2,\\
  &\ \lfloor \mathrm{pop}_j/2\rfloor\bmod2,\ \lfloor \mathrm{pop}_j/4\rfloor).
 \end{align*}
-Conversely these digits satisfy both rows of \eqref{eq:skip}. This equivalence justifies dropping $b(c_{2,j})$ even though $c_{2,j}$ remains in the commitment.
+Conversely these digits satisfy both rows of \eqref{eq:skip}. The row $b(c_{2,j})$ is therefore dropped although $c_{2,j}$ remains in the commitment.
 
 Multiplying by $2^j$ and summing cancels each incoming low and high carry against its earlier outgoing occurrence. The remaining boundary term is
 \[
@@ -86,7 +86,7 @@ Schoolbook multiplication of two 256-bit words costs tens of thousands of bit pr
 \]
 Coefficient $i$ adds the previous carry to the convolution and subtracts the output limb and $b_0$ times the next carry. Evaluation at $b_0$ gives exact multiplication. Conversely Euclidean division of each partial sum yields these digits and carries, and induction bounds honest carries by $\ell b_0$. With all input limbs 65,535 and $\ell=16$ (\texttt{Mul256}), the middle carry reaches 1,048,559, which requires 20 bits; the Ethereum fixture allows 21 bits for 30 carries and uses the high product limb for the last. BLS12-381 base-field products (\texttt{Mul384}) use 24 limbs with signed carries.
 
-For declared carries below $H_c$, the sufficient lift condition $2(\ell b_0^2+b_0 H_c)<p$ holds at $\ell=16$, $H_c=2^{21}$. A false integer product then gives a nonzero polynomial of degree at most $2\ell-1$, which a fresh uniform evaluation over $\E$ misses with probability at most $(2\ell-1)/|\E|$. The operands, routing and carries must refer to the bound records; the identity alone does not enforce that connection.
+For declared carries below $H_c$, the sufficient lift condition $2(\ell b_0^2+b_0 H_c)<p$ holds at $\ell=16$, $H_c=2^{21}$. A false integer product then gives a nonzero polynomial of degree at most $2\ell-1$, which a fresh uniform evaluation over $\E$ misses with probability at most $(2\ell-1)/|\E|$. The identity binds nothing by itself: operands, routing and carries are tied to the committed records by the buses of \cref{sec:gadgets}.
 
 \subsection{Static tables, memory checking and lookup buses}\label{sec:gadgets}
 
@@ -105,7 +105,7 @@ Exactly $h_{\rm tab}^2$ entries of the mismatch matrix are one, so Cauchy--Schwa
  \mathrm{addr}&=h_{\rm tab}\sum_{i,o}i r_{i,o}+\sum_j j t_j,\\
  \mathrm{out}&=\sum_{i,o}o r_{i,o}.
 \end{align*}
-Each read requires its own selector sums; a single global sum would allow compensating errors. The construction uses $3h_{\rm tab}$ selector slots, the square root of the table size up to a constant. \Cref{sec:proofs} gives the variant for a secret four-input truth table.
+Each read has its own selector sums, since one global sum would admit compensating errors. A read costs $3h_{\rm tab}$ selector slots, the square root of the table size up to a constant. \Cref{sec:proofs} gives the variant for a secret four-input truth table.
 
 \lead{MemCheck.}\label{sec:bus}
 Consider records $(a_i,t_i,v_i,w_i)$ of address, unique time, value and write flag. Bind the execution array and a proposed sorted copy, distinguished by primes. For an address equality bit $\chi_i$ and an unsigned slack $d_i$ of address width require
@@ -125,19 +125,19 @@ in $\omega_t+1$ unsigned bits, which forces a strict time increase within an add
 The inferred carries are equal exactly when a read returns the preceding bit at the same address, or zero at a new one. A write leaves its value free.
 
 \lead{Permutation and lookup buses.}
-The sorted copy is tied to the execution order by a multiset argument. Injectively encode wide fields into limbs below $p$. For record limbs $\mathrm{rec}_{i,j}$ draw a common $\zeta$ and independent $\gamma_j$ in $\E$ after both arrays are fixed. The factors $f_i=\zeta+\sum_j\gamma_j \mathrm{rec}_{i,j}$ are monic in $\zeta$, so different multisets give different formal products and $n_{\rm rec}$ records cost evaluation error at most $n_{\rm rec}/|\E|$. Running products $F_0=1$, $F_{i+1}=F_i f_i$ are bound on both sides and compared at the endpoints, and a fresh $\rho$ tests $\sum_i \rho^i(F_{i+1}-F_i f_i)=0$. These field checks require authenticated openings of the committed records.
+The sorted copy is tied to the execution order by a multiset argument. Injectively encode wide fields into limbs below $p$. For record limbs $\mathrm{rec}_{i,j}$ draw a common $\zeta$ and independent $\gamma_j$ in $\E$ after both arrays are fixed. The factors $f_i=\zeta+\sum_j\gamma_j \mathrm{rec}_{i,j}$ are monic in $\zeta$, so different multisets give different formal products and $n_{\rm rec}$ records cost evaluation error at most $n_{\rm rec}/|\E|$. Running products $F_0=1$, $F_{i+1}=F_i f_i$ are bound on both sides and compared at the endpoints, and a fresh $\rho$ tests $\sum_i \rho^i(F_{i+1}-F_i f_i)=0$. These field checks are made on authenticated openings of the committed records.
 
 Wide arithmetic-logic and shift operations of a 64-bit machine decompose into bytes, and every byte operation reads one static table of $65{,}536$ rows indexed by the byte pair $(a\ll8)\mathbin{|}b$. Requests and table multiplicities are tied by a fractional-sum (LogUp) identity $\sum_i 1/(\zeta-\mathrm{req}_i)=\sum_k m_k/(\zeta-k)$ over $\F_{p^3}$, proved by sumchecks~\cite{lfkn} over the layers of a fraction tree. The table costs one committed multiplicity per row regardless of the number of requests, so a trace with $10^7$ to $10^8$ byte operations pays for the lookups it makes and for 65,536 multiplicities.
 
 \subsection{Bit-sliced Gram computation and homogeneous zero-skipping}\label{sec:pack}
 
-For a packed binary matrix the inner loop for $G_{ab}$ reads two words, intersects them and counts set bits. No field element enters that loop. For binary vectors $w^{(1)},w^{(2)}$,
+The inner loop for $G_{ab}$ reads two packed words, intersects them and counts set bits; no field element enters it. For binary vectors $w^{(1)},w^{(2)}$,
 \[
  \mathrm{wt}(w^{(1)}\oplus w^{(2)})=\norm{w^{(1)}}_2^2+\norm{w^{(2)}}_2^2-2(w^{(1)})\tp w^{(2)} ,
 \]
-so the same statistics support the Hamming-distance rounds of FastBool \cite{fast}. That protocol uses the counts locally inside a sumcheck; SPLIFF exposes them through $G$. In both cases correctness against an arbitrary prover must follow from the verifier equations, since assuming that the inputs to the population count were bits would assume the conclusion.
+so the same statistics support the Hamming-distance rounds of FastBool \cite{fast}. That protocol uses the counts locally inside a sumcheck; SPLIFF exposes them through $G$. In both cases soundness against an arbitrary prover follows from the verifier equations alone: assuming that the inputs to the population count were bits would assume the conclusion.
 
-A virtual wire often costs one bitwise operation, whereas evaluating the same definition after folding requires signed arithmetic with changed constants. The complement of row $b_1$ folds to $\sigma\tp-b_1\Alpha$, which differs from complementing each entry of $b_1\Alpha$. This observation determines the affine verifier of \cref{fig:protocol}.
+A virtual wire often costs one bitwise operation, whereas evaluating the same definition after folding requires signed arithmetic with changed constants. The complement of row $b_1$ folds to $\sigma\tp-b_1\Alpha$, which differs from complementing each entry of $b_1\Alpha$. The affine verifier of \cref{fig:protocol} is built on this identity.
 
 \lead{Homogeneous zero-skipping (\texttt{BitShuffle}).}
 In Reed--Solomon-based arguments, low-degree extension smears a single nonzero witness entry across every codeword coordinate, and Merkle-hashing an all-zero leaf still executes full compression rounds. All four stage-one operations of SPLIFF are instead homogeneous over $\B$,
@@ -146,7 +146,7 @@ In Reed--Solomon-based arguments, low-degree extension smears a single nonzero w
 \]
 and writing dense $\binlaw$ rows as $J=J^+-J^-$ with
 $\langle J^+-J^-,w\rangle=\mathrm{wt}(J^+\land w)-\mathrm{wt}(J^-\land w)$
-removes constant-bias population counts on zero words. Transposing multi-word machine and inference witnesses into structure-of-arrays bit-position planes, which we call the \texttt{BitShuffle} layout, groups the upper zero bits of 64-bit registers, 256-bit EVM words and unselected expert activations into all-zero 256-bit rings and whole $65{,}536$-bit blocks. A zero ring skips its transform butterflies, modular multiply-accumulates, projections and folds in constant time. The messages $(C,Y,G,Z)$ are bit-identical with or without skipping, so the wire and the verifier do not change. On the inference workload of \cref{sec:misc}, a schedule fixed by the circuit layout alone skips 43\% of the activation rings.
+removes constant-bias population counts on zero words. Transposing multi-word machine and inference witnesses into structure-of-arrays bit-position planes, which we call the \texttt{BitShuffle} layout, groups the upper zero bits of 64-bit registers, 256-bit EVM words and unselected expert activations into all-zero 256-bit rings and whole $65{,}536$-bit blocks. A zero ring skips its transform butterflies, modular multiply-accumulates, projections and folds in constant time. The messages $(C,Y,G,Z)$ are bit-identical with or without skipping, so the wire and the verifier do not change. On the inference workload of \cref{sec:misc}, a data-dependent schedule skips \factSparkShare\% of the activation rings, and a schedule fixed by the circuit layout alone skips \factSparkPublicShare\%.
 
 \lead{A timing-hygiene rule.}
-Skipping makes proving time depend on the witness. A public validity proof, such as a block proof or signature aggregation, may skip any zero ring. A proof over a secret witness, such as a shielded transfer observed by a timing adversary, must skip \emph{only} zero tiles determined by the public schedule or the circuit structure, and must process secret-value bit planes in constant time, so that latency reveals nothing about Hamming weights.
+Skipping makes proving time depend on the witness, so it is restricted by what the witness may reveal. A public validity proof, such as a block proof or signature aggregation, may skip any zero ring. A proof over a secret witness, such as a shielded transfer observed by a timing adversary, must skip \emph{only} zero tiles determined by the public schedule or the circuit structure, and must process secret-value bit planes in constant time, so that latency reveals nothing about Hamming weights.

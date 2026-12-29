@@ -32,6 +32,9 @@ def stage(dst):
 #if defined(CUDA_PROVER)
 #include <cuda.h>
 #endif
+#if defined(__AVX2__) && defined(CAP_EMBEDDED)
+#include <immintrin.h>
+#endif
 #include <mutex>
 #include <span>
 #include <map>
@@ -53,12 +56,6 @@ struct RoundFp3 { Fp3 at0,at1,leading; };
     out += [part(common, "constexpr u64 Q36 =", "// Bit-Exact Apple AMX"),
             part(sampler, "inline constexpr struct {", "inline array<u8, 32> os_urandom_32()"),
             part(sampler, "struct CdtGaussianSampler {", "} // namespace spliff")]
-    # The shared C++ rejection test has one fixed log M. Supply the
-    # rational log M from the cap's public variance schedule instead.
-    out[-1] = change(out[-1], "size_t n, u64 variance) {",
-                     "size_t n, u64 variance, u64 numM, u64 denM) {")
-    out[-1] = change(out[-1], "U256::unit192().add(U256::unit192().div_u64(288))",
-                     "div_shl192_u128(numM, denM)")
     # Index by the top twelve bits, then compare the full 128-bit
     # threshold. The range, rounding and XOF consumption stay unchanged.
     out[-1] = change(out[-1], '        i64 mag = 0;', """        static constexpr auto buckets = [] {
@@ -76,7 +73,9 @@ struct RoundFp3 { Fp3 at0,at1,leading; };
             (here / "cap_key.inc").read_text(),
             (here / "cap_device.inc").read_text(),
             part(src, "void randomize(", "// Only the deferred roots"),
+            (here / "cap_dot.inc").read_text(),
             part(src, "struct Wire {", "struct Bridge {"),
+            (here / "cap_reader.inc").read_text(),
             (here / "prefix.inc").read_text(),
             part(src, "        witness.resize(rings * 64);", "    Form equations(Wire &t) const {"),
             '''    Form equations(Wire &t) const {
@@ -90,15 +89,19 @@ struct RoundFp3 { Fp3 at0,at1,leading; };
     # public weights only and consumes the masked lift from the wire.
     s = ''.join(out) + '\n} // namespace compact36\n'
     s = change(s, 'constexpr u64 P = (1ULL << 61) - 49663;', 'constexpr u64 P = PRIME61;')
-    s = change(s, '        Vec row(8 * total_r);', '        Vec row(8 * total_r);\n        if (t.prove)')
-    s = change(s, '                    for (int k = 0; k < 8; k++)\n                        sums[tid]',
-               '                    if (t.prove) for (int k = 0; k < 8; k++)\n                        sums[tid]')
-    s = change(s, '            K full{};', '            if (!t.prove) continue;\n            K full{};')
-    s = change(s, 'sparkprove/r36/cascade/v4', 'spliff/r36/p61-prefix/v1')
+    s = change(s, '        std::copy_n(x, digits, witness.begin());', '        const i64 *x = witness.data();')
+    # Bind the wider response profile to the transcript. Use the native
+    # Q192 rejection test from zk_gaussian.hpp with its fixed log M.
+    s = change(s, 'sparkprove/r36/cascade/v4', 'spliff/r36/p61-prefix/v2')
+    s = change(s, 'constexpr u64 Wide = 7, WideDen = 2;', 'constexpr u64 Wide = 12, WideDen = 1;')
+    s = change(s, 'var, LogM, LogMDen))', 'var))')
     s = s.replace('SPLIFF_CHECK(', 'cap_check(')
     s = s.replace('sample_k0_36(', 'cap_k0(').replace('sample_challenge_c64(', 'cap_challenge(')
     s = change(s, 'namespace compact36 {', '''namespace compact36 {
 inline void cap_check(bool x) { if (!x) throw std::runtime_error("R36 invariant"); }''')
+    s = change(s, 'void cascade(Wire &io, const Bridge &bridge) {\n    constexpr int cols[]',
+               'constexpr int cols[]')
+    s = change(s, '    std::unique_ptr<Hop> prev;', 'void cascade(Wire &io, const Bridge &bridge) {\n    std::unique_ptr<Hop> prev;')
     # Avoid an unavailable Win64 compiler-rt conversion. root_up adjusts
     # the floating-point seed in both directions with integer arithmetic.
     s = change(s, 'std::sqrt(double(x))', 'std::sqrt(double(u64(x)) + 0x1p64*double(u64(x>>64)))')
@@ -119,28 +122,53 @@ inline void cap_check(bool x) { if (!x) throw std::runtime_error("R36 invariant"
     s = change(s, '    const Key matrix(id, n);', """#ifdef CAP_DEVICE
     if (Device::active) return Device::active->project(id,n,alpha,dst);
 #endif
-    const Key matrix(id, n);""")
+    const Key matrix(id, n);
+    require(rank <= 6);
+    array<array<Multiplier,8>,6> twists;
+    for (int k=0; k<rank; ++k)
+        for (int s=0; s<8; ++s)
+            twists[k][s].set(alpha[k][s]);""")
+    s = change(s, '        Dot dot[8];', '        ReaderDot dot[8];')
+    s = change(s, 'dot[s].add(alpha[k][s], raw + 8 * s);', 'dot[s].add(twists[k][s], raw + 8 * s);')
     s = change(s, '        Vec row(8 * total_r);', """        bool gpu = false;
 #ifdef CAP_DEVICE
         gpu = Device::active && t.prove;
 #endif
-        Vec row(gpu ? 0 : 8 * total_r);""")
-    s = change(s, '        if (t.prove)\n        par_for(total_r', '        if (t.prove && !gpu)\n        par_for(total_r')
+        t.profile("project");
+        Vec row(gpu || !t.prove ? 0 : 8 * total_r);""")
+    s = change(s, '        par_for(total_r,', '        if (t.prove && !gpu) par_for(total_r,')
     s = change(s, '        par_for(workers, [&](int tid) {\n            for (int r = tid * total_r',
                """        array<K,Reps> fullGPU{};
 #ifdef CAP_DEVICE
         if (gpu) fullGPU=Device::active->lift(witness,weights,total_r,betas,extras);
 #endif
-        if (!gpu) par_for(workers, [&](int tid) {
+        if (!gpu && t.prove) par_for(workers, [&](int tid) {
             for (int r = tid * total_r""")
-    s = change(s, '            K full{};', '            K full=fullGPU[rep];')
+    s = change(s, '            K full{};', '            if (!t.prove) continue;\n            K full=fullGPU[rep];')
     s = change(s, '        par_for(int(row.size() / 8),', """#ifdef CAP_DEVICE
         if (gpu) Device::active->merge(f.q,mu,total_r);
 #endif
+        if (!t.prove) readerLift(f.q,total_r,weights,betas,extras,mu);
+        t.profile("lift");
         par_for(int(row.size() / 8),""")
+    # The device packs directly from the unpadded rings. The CPU keeps
+    # only the last 512 evaluations once the problem becomes small.
+    s = change(s, '        Vec q, p, eval;\n        if (io.prove) {', """        Vec q, p, eval;
+        bool packed = false;
+#ifdef CAP_DEVICE
+        if (io.prove && Device::active)
+            packed = Device::active->prepare(w, f.q, width, height, h, n, m);
+#endif
+        if (packed) {
+            p.resize(512);
+            q.resize(512);
+        } else if (io.prove) {""")
+    s = change(s, '            p.resize(width);', '            if (!packed) {\n            p.resize(width);')
+    s = change(s, '            if (leaf) {\n                masks.resize', '            }\n            if (leaf) {\n                masks.resize')
     s = change(s, '            K at{}, leading{}, third{};', """            K at{}, leading{}, third{};
 #ifdef CAP_DEVICE
-            bool gpuRound = Device::active && io.prove && Device::active->round(len,p,q,at,leading);
+            bool gpuRound = packed && len >= 1024;
+            if (gpuRound) Device::active->round(len,at,leading);
 #endif""")
     s = change(s, '                int blocks = std::max(1, len / 4096);', """#ifdef CAP_DEVICE
                 if (!gpuRound)
@@ -156,6 +184,8 @@ inline void cap_check(bool x) { if (!x) throw std::runtime_error("R36 invariant"
             }
 #endif
             // Power-of-two waves""")
+    s = change(s, '        Form f = prev ?', '        io.profile("bind");\n        Form f = prev ?')
+    s = change(s, '        hop->reduce(io,', '        io.profile("equations");\n        hop->reduce(io,')
     # Parallel integer subtotals, with the original exact quotient and
     # carry recurrence retained after summing the stripes.
     a = s.index("        for (int c = 0; c < 3; c++) {\n            i128 total")

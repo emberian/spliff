@@ -189,7 +189,9 @@ struct Commitments {
         Hom hom(s, 2 * rank);
 #ifndef SPLIFF_ENABLE_METAL
         {
-            auto p = s.point;
+            auto p = static_cast<tucked::NativePoint *>(s.point);
+            require(z.d == 1 && images.d == 1 && images.off == 0, "block contraction layout");
+            auto mix = p->pages(z.off / D, 1, blocks, n, weights);
             // Transform the 40 duals back to coefficient order once.
             // This eliminates a forward FFT for every key polynomial
             // and both expanded matrix allocations on the verifier.
@@ -213,10 +215,7 @@ struct Commitments {
                     }
                 }
                 F t{fp61_from_signed(sum[0]), fp61_from_signed(sum[1]), fp61_from_signed(sum[2])};
-                F v{};
-                for (int b = 0; b < blocks && b * width + r < n; ++b)
-                    v = v + weights[b] * p->scale(z, b * width + r);
-                terms[r] = t.times(32) * v;
+                terms[r] = t.times(32) * mix[r];
             });
             for (F t : terms)
                 p->value = p->value + t;
@@ -225,15 +224,38 @@ struct Commitments {
                 for (int j = 0; j < cols; ++j)
                     right[k * cols + j] = paired::Point::dot(beta.f[j], dual[k]);
             });
-            terms.resize(blocks);
-            par_for(blocks, [&](int b) {
-                F sum{};
-                for (int i = 0; i < int(right.size()); ++i)
-                    sum = sum + right[i] * p->scale(images, b * right.size() + i);
-                terms[b] = sum * weights[b];
+            // Each image covers exactly five aligned native pages.
+            // Separate the within-page and page weights before applying
+            // the independent block coefficients.
+            constexpr int pages = 2 * rank * cols / width;
+            static_assert(pages * width == 2 * rank * cols);
+            terms.resize(pages);
+            par_for(pages, [&](int k) {
+                F lo{}, hi{};
+                for (int i = 0; i < width; ++i)
+                    lo = lo + right[k * width + i] * p->within[i];
+                for (int b = 0; b < blocks; ++b)
+                    hi = hi + weights[b] * p->page[b * pages + k];
+                terms[k] = lo * hi;
             });
             for (F t : terms)
                 p->value = p->value - t;
+            // The carry and quotient use the same two 64-coefficient
+            // masks at every block. Contract each mask only once per
+            // rank, then apply the two signed-limb weights per block.
+            for (int k = 0; k < rank; ++k) {
+                F lo{}, hi{};
+                for (int j = 0; j < D; ++j) {
+                    lo = lo + p->lo[j] * hom.u[2 * k * D + j];
+                    hi = hi + p->lo[j] * hom.u[(2 * k + 1) * D + j];
+                }
+                F q{}, h{};
+                for (int b = 0; b < blocks; ++b) {
+                    q = q + weights[b] * p->scale(quotient, b * rank + k);
+                    h = h + weights[b] * p->scale(carry, b * rank + k);
+                }
+                p->value = p->value + q * (lo.times(303) - hi.times(radix)) + h * (hi - lo.times(radix));
+            }
         }
 #else
         {
@@ -260,7 +282,6 @@ struct Commitments {
                     q[i] = q[i] - weights[b] * right[i];
             });
         }
-#endif
         for (int i = 0; i < blocks * rank * D; ++i) {
             int j = (i / D % rank) * 2 * D + i % D;
             F lo = hom.u[j] * weights[i / (rank * D)];
@@ -268,6 +289,7 @@ struct Commitments {
             s.add(quotient, i, lo.times(303) - hi.times(radix));
             s.add(carry, i, hi - lo.times(radix));
         }
+#endif
     }
 };
 #ifdef SPLIFF_ENABLE_METAL

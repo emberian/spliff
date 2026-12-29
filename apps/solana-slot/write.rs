@@ -15,7 +15,7 @@ pub fn prefix(sigs: u64, current: &[u8], successor: &[u8], stats: &Stats) -> Vec
 pub fn files(dir: &Path, slot: u64, header: &[u8], mut body: Vec<u8>, proof: &[u8]) -> usize {
     assert_eq!(header.len(), wire::HEADER);
     body.extend_from_slice(proof);
-    assert!(!proof.is_empty() && body.len() <= wire::MAX);
+    assert!(wire::valid_size(proof, body.len()));
     fs::create_dir_all(dir).expect("create output directory");
     fs::write(dir.join(format!("{slot}.header")), header).expect("write header");
     fs::write(dir.join(format!("{slot}.spliff")), &body).expect("write ledger proof");

@@ -181,7 +181,7 @@ static void run(bool read, bool metal, const string &path, const string &stateme
           << ",\"branch\":" << br << ",\"taken\":" << taken << ",\"ram_cells\":" << ramcells
           << ",\"fetch_cells\":" << fetchcells;
     if (!read)
-        o << ",\"MHz\":" << std::setprecision(9) << st.count / (1000 * (end - start)) << std::setprecision(4);
+        o << ",\"attempts\":" << paired::tucked::attempts << ",\"MHz\":" << std::setprecision(9) << st.count / (1000 * (end - start)) << std::setprecision(4);
     o << ",\"factors\":" << si.events << ",\"bus_leaves\":" << si.bus * K << ",\"runs\":" << groups
       << ",\"ram_rows\":" << (read ? layout.mem : loads + stores) << ",\"boundary_rows\":" << layout.fixed() + layout.extra
       << ",\"byte_rows\":" << (layout.byteTable ? 65536 : 0) << ",\"mul_rows\":" << (read ? layout.m : nm)

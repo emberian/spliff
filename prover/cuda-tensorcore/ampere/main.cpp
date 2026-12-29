@@ -202,6 +202,7 @@ struct Job {
         int tries = outer.finish(std::move(carry), fast ? nullptr : &fold, blocks, &cdt);
         auto bytes = tape.write(path);
         double done = ms();
+        printf("DEVICE,%zu,%zu\n", gpu->allocated, gpu->deviceBytes());
         printf("RUN,%s,%d,%s,%d,%zu,%d", s.name(), K, arm(fast), trial, bytes, tries);
         for (double x : {t1 - start, t2 - t1, t3 - t2, t4 - t3, t5 - t4, t6 - t5, t7 - t6,
                          done - t7, done - start, traceGPU, commit, bin, gram, roots, foldGPU,

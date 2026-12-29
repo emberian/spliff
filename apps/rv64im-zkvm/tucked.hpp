@@ -4,6 +4,7 @@
 // p61 equation, including the masks and the last folded column.
 #include "compact36.hpp"
 namespace paired::tucked {
+inline thread_local int attempts = 0;
 struct Opening {
     compact36::Opening proof;
     size_t bound = 0;
@@ -64,7 +65,7 @@ struct Opening {
             eq.fill(off, span(q).subspan(off, std::min<size_t>(bound - off, 4096)));
         });
         Span lap("tucked.open");
-        proof.finish(w.prove, tr.h.digest(), q, eq.rhs, w.buf, w.pos);
+        attempts = proof.finish(w.prove, tr.h.digest(), q, eq.rhs, w.buf, w.pos);
     }
 };
 } // namespace paired::tucked

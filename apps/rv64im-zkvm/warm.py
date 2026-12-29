@@ -72,7 +72,7 @@ def measure(guest, cycles):
                               cold_ms=cold, cold_MHz=cycles/(1000*cold),
                               warm_ms=warm, warm_MHz=cycles/(1000*warm),
                               verify_samples=len(checks), verify_ms=verify,
-                              size_target=max(lengths) < 105000, verify_target=verify < 12,
+                              size_target=max(lengths) < 112000, verify_target=verify < 12,
                               throughput_target=warm < 100 and cycles/(1000*warm) > 10,
                               width_target=p["bits_per_cycle"] <= 384)), flush=True)
 

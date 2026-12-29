@@ -121,10 +121,27 @@ def manuscript():
     check(len(re.findall(r"\\begin\{table\*?\}", tex)) == len(tables) == 19, sorted(tables))
     figures = re.findall(r"\\label\{fig:(\w+)\}", tex)
     check(figures == ["pipeline", "protocol", "stages"], figures)
-    check(
-        len(tables["gap"].split(r"\midrule")[1].split(r"\bottomrule")[0].strip().splitlines()) == 12,
-        "gap matrix",
+    # The one table of formal results: every row has statement, assumptions, exclusions and status.
+    results = tables["gap"].split(r"\midrule")[1].split(r"\bottomrule")[0].strip().splitlines()
+    check(len(results) == 17 and all(row.count("&") == 4 and row.endswith(r"\\") for row in results), "results table")
+    status = [row.rsplit("&", 1)[1].rstrip("\\").strip() for row in results]
+    check(all(re.match(r"(Lean|Paper|Cited|Conditional)", x) for x in status), status)
+    for row in results:
+        if re.search(r"\\Cref\{(thm:lift|thm:knowledge)\}\}", row):
+            check(row.rsplit("&", 1)[1].startswith(" Paper"), "the rewinding theorems are proved on paper")
+    # The masthead of the house style.
+    contains(
+        main,
+        "pdfauthor={Ember Arlynx}",
+        "Ember Arlynx\\par}",
+        r"\texttt{ember@ember.software} \quad$\cdot$\quad ORCID 0009-0002-3750-9516",
+        r"29 December 2026 \quad$\cdot$\quad \emph{IACR AI Policy: Predominantly AI-generated work}",
+        r"\href{https://doi.org/10.5281/zenodo.25770423}{\texttt{doi:10.5281/zenodo.25770423}}",
+        r"\href{https://doi.org/10.5281/zenodo.25770422}{\texttt{doi:10.5281/zenodo.25770422}} (all versions)",
     )
+    abstract = main.split(r"\textbf{\color{sea}Abstract}\enspace", 1)[1].split(r"\end{list}", 1)[0].strip()
+    words = len(re.sub(r"\$[^$]*\$|\\[a-zA-Z]+(?:\{\})?", "x", abstract).split())
+    check("\n\n" not in abstract and 150 <= words <= 200, ("abstract is one paragraph of 150 to 200 words", words))
     found = banned_regex().search(tex)
     check(not found, "deprecated material in manuscript: " + (found[0] if found else ""))
     # Every section the abstract promises must exist under its label.
@@ -157,7 +174,7 @@ def manuscript():
     bib = (here / "refs.bib").read_text()
     keys = re.findall(r"^@\w+\{(\w+),", bib, re.M)
     cites = set(",".join(re.findall(r"\\cite(?:\[[^\]]*\])?\{([^}]+)\}", tex)).split(","))
-    check(set(keys) == cites and len(cites) == len(keys) == 27, set(keys) ^ cites)
+    check(set(keys) == cites and len(cites) == len(keys) == 30, set(keys) ^ cites)
     contains(
         bib,
         "2026/2501",
@@ -175,6 +192,10 @@ def manuscript():
         "@inproceedings{libra",
         "@inproceedings{ls18",
         "@techreport{fips204",
+        "@inproceedings{bcs",
+        "@inproceedings{rbr",
+        "@inproceedings{cms",
+        "2019/834",
     )
     print(
         f"{len(SECTIONS)} sections, {len(APPENDICES)} appendices, {len(tables)} tables, "
@@ -474,17 +495,31 @@ def measured_claims():
     # No measured number may also be typed into the text by hand (short ones would match by accident).
     literal = re.sub(r"\\(fact[A-Za-z]+)(?:\{\})?", " ", tex)
     for name, value in FACTS.items():
-        if len(value) >= 5 and not name.startswith(("SlotA", "SlotB")):
+        if len(value) >= 5:
             check(value not in flatten(literal), ("measured number typed literally", name, value))
-    # Qualitative statements that the macros do not carry are asserted in measurements.facts().
+    # Qualitative statements that the macros do not carry are asserted in measurements.facts():
+    # SPLIFF has the lower median in every pair of every record, the baseline's bridge and outer
+    # interval is the longer one in every pair, and the Gram and leaf orderings hold at K=1,024.
+    # The text counts, and does not bound, the medians under 10 ms and the cases with a wider gap.
     claims(
         f"{FACTS['factComparisons']} of {FACTS['factComparisons']} comparisons",
-        "in all eight pairs on every device",
-        "over one million SHA-256 compressions per second",
-        "larger at K=1,024 than at K=256",
-        "under 10 ms at the median",
+        "in all eight pairs of every record",
+        "the baseline takes longer in every pair of every record",
+        f"larger at K=1,024 than at K=256 in {FACTS['factHopWider']} of the {FACTS['factHopCases']} combinations",
+        f"under 10 ms in {FACTS['factVerifyUnder']} of the {FACTS['factVerifyCases']} configurations",
+        "its fastest SHA-256 case, the 65,536-instance batch",
     )
-    check(float(FACTS["factKiB"]) < 85 and int(FACTS["factRtxSlow"]) == 0, "headline bounds")
+    pairs_ = 8 * len(measurements.RECORDS)
+    check(int(FACTS["factComparisons"]) == pairs_ == 2 * int(FACTS["factHopCases"]) == int(FACTS["factVerifyCases"]) // 2,
+          "pair count")
+    # Two headline statements of earlier records must not outlive them: a rate of over one million
+    # SHA-256 compressions per second, and verification under 10 ms at every median.
+    rate = int(FACTS["factBestRate"].replace(",", ""))
+    check(rate > 1e6 or not re.search(r"one million|10\^6 SHA", flat), "the recorded rate is below one million per second")
+    bounded = int(FACTS["factVerifyUnder"]) == int(FACTS["factVerifyCases"])
+    check(bounded or not re.search(r"under 10 ms at the median|verifies? (?:them |it )?in under 10 ms", flat),
+          "the records do not support verification under 10 ms at every median")
+    check(float(FACTS["factKiB"]) < 128, "the CUDA proofs stay under 128 KiB")
     return len(FACTS)
 
 
@@ -513,66 +548,241 @@ def repo_evidence():
     check((root / "docs" / "private-cash").is_dir(), "docs/private-cash")
     count = measured_claims()
 
-    vulkan = source("prover/linux-avx512-vulkan-xdna2/README.md")
-    contains(vulkan, "all 41,940 proof and public-file mutations were rejected", "rejected all 13,980 mutations",
-             "All 16 deterministic proofs matched", "65,536, 65,536, 16,384, 8,192 and 6,144",
-             "4 × 32 = 128", "36 rings, exceeding the ten equations by 26", "No GPU or NPU participates",
-             "eight threads on a Core i9-12900", "twelve on a Ryzen AI 9 HX PRO 370")
-    cuda = source("prover/cuda-tensorcore/README.md")
-    contains(cuda, "| 0.622 |", "| 2.483 |", "16 warm-up proof hashes", "27,960 mutations", "seven proofs per arm",
-             "BMMA in both dot kernels", "CUDA 13.1", "all 144 timed checks in under 10 ms")
-    contains(source("prover/linux-avx512-vulkan-xdna2/src/circuit.hpp"), "17408", "18688", "27136")
-    stream = source("prover/streaming-low-ram/README.md")
-    contains(stream, "44,924,928", "52,559,872", "1,236 ms", "258,534,801,408", "218 blocks", "rank 8",
-             "have not been demonstrated", "public_replay=0", "unlinked temporary files",
-             "without\ncreating a proof")
-    contains(stream, "1,024 columns with\n512 lanes each")
-    check(sig(1024 * 218 * 65536 / 1e10) == "1.46" and 512 * 27648 == 216 * 65536
-          and sig(44924928 / 2**20) == "42.8" and sig(52559872 / 2**20) == "50.1", "streaming footprint")
-    metal = source("prover/apple-metal/README.md")
-    state = re.search(r"\| sha256-16384-K256 \| ([\d,]+) bytes each, byte-identical \| accepted \|", metal)
-    arms = re.search(r"\| sha256-16384-K256 \| ([\d,]+) \| ([\d,]+) \| accepted both \|", source("prover/ablation/README.md"))
-    check(state and arms, "library smoke record")
-    contains(metal, "3.50 MiB", "No timing was taken")
-    claims(f"{state[1]} bytes", f"{arms[1]} bytes against {arms[2]} for SPLIFF", "No timings were taken")
-    claims("all six configurations")
+    def prose(path):
+        """A record with its line wrapping removed, so that a quoted sentence matches wherever it breaks."""
+        return " ".join(source(path).split())
 
-    pq = source("apps/pq-signatures/README.md")
+    # Section 7.1: the commitment path both provers share, and the openings by which they differ.
+    vulkan = prose("prover/linux-avx512-vulkan-xdna2/README.md")
+    contains(vulkan, "**Experimental v7 profile.**",
+             "The algebraic checks and test vectors do not establish end-to-end soundness or zero knowledge",
+             "| B4 | Degree 256 modulo both 2,147,483,137 and 2,147,478,017. Rank 7 at K=256 and 8 at K=1024 |",
+             "| Q36 layers 1 and 2 | Degree 64, rank 20, modulus 2³⁶ − 303 | 1,024 rings each |",
+             "| Q36 layer 3 | Same modulus and rank | 512 rings |", "| Q36 layer 4 | Same modulus and rank | 256 rings |",
+             "| Final opening | Degree 64, rank 20, Q36 | Two columns of 260 rings each",
+             "`I_B ⊗ A_blk`", "A rank-20 image contains 1,280 residues",
+             "The v5 wire in `7129425` sent 22 or 23 rank-20 commitments plus their evaluations",
+             "It transmits **12 blinded prefix commitments** of 1,728 bytes each",
+             "uses 32, 12, 6, 4 and finally 2 columns", "The two leaf images",
+             "The file must be shorter than 131,072 bytes",
+             "eight host threads on a Core i9-12900", "The device reported Vulkan 1.3.289",
+             "The Ryzen AI 9 HX PRO 370 used twelve threads", "Vulkan 1.4.335 for the 890M",
+             "Both Vulkan runs requested wave32", "[Q36 products](src/q36.glsl) with 18-bit partial products",
+             "uses unsigned packed four-byte dot products",
+             "AVX-512 IFMA for partial products, VNNI for short folds and GFNI for projection transposes",
+             "The final Q36 opening runs on the host and counts toward `outer` even for Vulkan",
+             "Trial zero warms up the prover",
+             "Seven timed trials alternate which arm goes first and draw fresh private coins each time",
+             "Key generation, input preparation, circuit setup, pipeline compilation and verifier work are outside the interval",
+             "Each verifier sample starts a fresh CPU process", "The public file contains 32 bytes per instance",
+             "It needs no private records, seed, forward trace, sampling table, device runtime or prover state",
+             "framing errors, single-bit flips, multiple-bit changes and public-record mutations",
+             "a rejection record with zero false accepts")
+    cuda = prose("prover/cuda-tensorcore/README.md")
+    contains(cuda, "now runs the dual-prime B4 commitment on the actual witness",
+             "Four rank-20 Q36 maps replace the former 128-coordinate native images",
+             "The degree-256 B4 map uses both 31-bit primes, rank seven for K=256 and eight for K=1024",
+             "The modulus is 2³⁶ − 303 and each rank-20 image has 1,280 coordinates",
+             "Each prefix gets a blinded 1,728-byte root before its next challenge",
+             "Prefix roots use rank six with 23 blinding rings",
+             "A radix-64 lift connects the three p61 components to the R36 checks",
+             "Four short-challenge folds use rank-five column keys and reduce 32 → 12 → 6 → 4 → 3 columns",
+             "The three rank-27 leaves share a Gaussian response", "variable-length Rice coding",
+             "There is no 135-bit post-quantum certificate for this composition",
+             "They do not establish extraction across folds, hidden digit ranges, witness bitness, hiding or end-to-end soundness",
+             "Windows, CUDA 13.1, an i7-10700KF and a GeForce RTX 3080",
+             "medians over seven fresh proofs and seven independent verifier process invocations per case",
+             "one deterministic warm-up per arm, then seven trials on a fresh batch with fresh coins, alternating which arm goes first",
+             "The wall timer includes staging the input planes through closing the proof file",
+             "It excludes key generation, fixture preparation and process startup",
+             "The CSV reports medians and extrema of actual file lengths",
+             "The CSV's `base_device_bytes` counts the main allocator's buffers",
+             "The [bit-sliced trace](ampere/trace.cuh), [BMMA Gram and Bin1 tiles](ampere/binary_tiles.cuh)")
+    check(20 * 64 == 1280 and 6 * 64 * 36 // 8 == 1728, "image residues and prefix root bytes")
+    claims("rank 7 at K=256 or rank 8 at K=1,024", "Four \\Ro layers of degree 64 and rank 20",
+           "each of their images holds 1,280 residues", "a blinded rank-6 root of 1,728 bytes",
+           "four folds under rank-5 keys reduce 32 columns to 3", "three rank-27 leaves share one Gaussian response",
+           "Revision 7 of the Linux wire", "twelve prefix roots, a fold from 32 columns to 2 and two rank-20 leaves",
+           "bounds the proof below 131,072 bytes",
+           "revision 5 instead sent 22 or 23 separate rank-20 commitments with their evaluations",
+           "no 135-bit post-quantum certificate for the composition",
+           "Vulkan 1.3, Core i9-12900 host", "Vulkan 1.4, Zen 5 host", "eight threads on the i9 and twelve on Zen 5",
+           "AVX-512 IFMA for partial products, VNNI for the short folds and GFNI for the projection transposes",
+           "18-bit partial products for \\Ro", "The final \\Ro opening of the Linux prover runs on the host",
+           "CUDA 13.1; joint \\Ro opening", "Proof bytes are the median file length")
+    contains(source("prover/linux-avx512-vulkan-xdna2/src/circuit.hpp"), "17408", "18688", "27136")
+    claims("18,688 per BLAKE3 record and 17,408 per SIMON-128 record")
+    # Section 7.4: the streaming driver has checks and a small proof on record, and no measurement.
+    stream = prose("prover/streaming-low-ram/README.md")
+    contains(stream, "writes exactly **32 public bytes**", "`public_replay=0`", "It never creates a temporary trace file",
+             "walks the pinned cone backwards from the selected W or V rows", "recreates a heap from the seed",
+             "up to 128 nodes per NEON vector", "retains at most one following block per side", "A nonsequential request rebuilds the required slice",
+             "The large case uses 1,024 columns with 512 lanes each", "The large layout uses rank 8",
+             "which has 218 blocks", "Neither check emits a proof",
+             "reads every W and V block through the production callback",
+             "compares each column with the full evaluator", "1,024-column signed fold", "Each of its 19 outputs",
+             "retaining 18 bit planes per output gives 342 Boolean columns", "Each epoch accepts 682 fresh witnesses",
+             "reuses the buffers across all 769 epochs", "The first check generates a 64-leaf proof",
+             "verifies it in a separate process", "The opening still grows with the number of blocks")
+    check(sig(1024 * 218 * 65536 / 1e10) == "1.46" and 512 * 27648 == 216 * 65536
+          and 19 * 18 == 342 and 682 + 342 == 1024, "streaming layout")
+    check(not (root / "prover/streaming-low-ram/results").exists(),
+          "a streaming measurement is now on record, and Section 7.4 says there is none")
+    claims("1,024 columns of 512 lanes and 218 blocks at rank 8", "769 epochs of 682 fresh witnesses each",
+           "the 19 folded outputs forward as 342 Boolean columns", "up to 128 nodes per vector",
+           "A complete proof is produced and verified in a separate process at 64 leaves",
+           "records no resident-memory, time or size measurement for this driver")
+    # Sections 7.1 and 7.5: the library and its two smoke records.
+    metal = prose("prover/apple-metal/README.md")
+    ablation = prose("prover/ablation/README.md")
+    state = re.search(r"\| sha256-16384-K256 \| ([\d,]+) bytes each, byte-identical \| accepted \|", metal)
+    arms = re.search(r"\| sha256-16384-K256 \| ([\d,]+) \| ([\d,]+) \| accepted both \| B (\d+) of \3, C \3 of \3 \|", ablation)
+    check(state and arms, "library smoke record")
+    contains(metal, "3.50 MiB", "No timing was taken", "load average above 200",
+             "under `--fixed-zk-seed` the two proofs must be byte-identical")
+    contains(ablation, "No timing was taken", "load average above 200",
+             "records of the removed paired harness at its earlier, smaller parameters")
+    claims(f"{state[1]} bytes", f"{arms[1]} bytes against {arms[2]} for SPLIFF", "No timings were taken",
+           f"rejects {arms[3]} of {arms[3]} bit and frame flips of each", "a load average above 200")
+    claims("all six configurations")
+    cash = prose("docs/private-cash/PRIVATE_CASH_ARCHITECTURE.md")
+    contains(cash, "| K = 256 | 256 | 7 | 18 |", "| K = 1,024 | 256 | 8 | 19 |", "six balanced base-85 digits",
+             "hop ranks (22, 20, 19, 18, 18, 18), six terminal columns, terminal rank 20")
+    claims("hop ranks 22,20,19,18,18,18 and six terminal columns under a rank-20 key")
+
+    # Section 8.1: the four signature layouts, and which of them have a full-batch proof on record.
+    pq = prose("apps/pq-signatures/README.md")
     contains(pq, "| slh-dsa-8 | 8 | 8 | 64 | 1 | 225 |", "| slh-dsa-64 | 64 | 8 | 256 | 2 | 450 |",
              "| leanxmss-blake3 | 1,408 | 2 | 256 | 11 | 461 |", "| leanxmss-sha256 | 1,408 | 2 | 256 | 11 | 707 |",
-             "No full", "virtual 16-lane cube")
-    check(sig(256 * 450 * 65536 / 1e9) == "7.55" and 1408 == 128 * 11, "signature layouts")
+             "evaluate one segment per live bit of a 128-bit NEON vector",
+             "The prover and checker write no trace or opening scratch files",
+             "runs the same two-layer circuit on 32 signatures in 64 columns",
+             "It uses 32 signatures for either leanXMSS circuit",
+             "runs a leanXMSS BLAKE3 hash per segment with linked private messages",
+             "A successful hash test provides no evidence that a full signature batch verified",
+             "five framing changes, eight single-bit proof changes, four multi-bit proof changes and eight public-input changes",
+             "Run from this directory on Apple silicon")
+    check(sig(256 * 450 * 65536 / 1e9) == "7.55" and 1408 == 128 * 11
+          and 5 + 8 + 4 + 8 == int(FACTS["factSigProbes"]), "signature layouts and probes")
+    check(measurements.SIGNATURES_PROVED == ("slh-dsa-8", "slh-dsa-64"), "the layouts Section 8.1 reports as proved")
+    claims("Both SLH-DSA layouts are proved in full", "No full leanXMSS batch is proved",
+           "64 columns of 225 blocks", "256 columns of 450 blocks with two lanes per column",
+           "256 columns of eleven lanes, with 461 blocks per column over BLAKE3 and 707 over SHA-256",
+           "exercised at 32 signatures by the trace and adjoint checks",
+           f"rejected {FACTS['factSigProbes']} of {FACTS['factSigProbes']} framing, proof and public-input mutations")
+    # Section 8.2: RV64IM receipts of the CUDA prover.
     rv = [l.rstrip("\\").split(" & ") for l in (here / "data/rv.tex").read_text().splitlines()]
-    guests = source("apps/rv64im-zkvm/README.md")
-    contains(guests, "4,361 of 4,361 mutations", "rank-4 outer parameters", "runs of at most 64 instructions",
-             "public run histogram discloses control-flow", "65,536-row byte-pair table",
-             "| Fibonacci | 4,224 | 112 |", "| M88 | 10,864 | 336 |", "load averages above 200")
-    claims("4,361 of 4,361 mutations", "4,224 to 10,864")
-    contains(source("apps/solana-slot/README.md"), "execution_proven = false", "Signers out of 644",
+    check([r[0] for r in rv] == ["Fibonacci", "RAM pointer chase", "M50", "SHA-256"], "RV64IM guests")
+    guests = prose("apps/rv64im-zkvm/README.md")
+    contains(guests, "Each guest retired 1,048,576 instructions per proof, once cold and seven times warm",
+             "runs of at most 64 instructions",
+             "A state bus links the clock, PC, halt code and written registers between runs",
+             "a batched base-2¹⁶ polynomial identity", "65,536-row byte-pair table", "Tables share 256 columns",
+             "before the 18 folds", "Windows 11, CUDA 13.1, an i7-10700KF and an RTX 3080",
+             "Windows verification is the median of the five-check medians per file",
+             "The standalone macOS checker read each receipt once",
+             "M50 executed 524,280 M instructions",
+             "The block key and both p61 split keys now have rank 20",
+             "V10 reduces the p61 cascade to two hops",
+             "[The shared adapter](../../prover/cuda-tensorcore/ampere/compact36.py) specializes the [SparkProve opening]",
+             "[security.py](security.py) checks the implementation parameters and response bounds against the shared profile",
+             "The new composition has no 135-bit post-quantum certificate",
+             "It does not establish extraction, the hidden digit ranges, the integer lift, the run compiler or zero knowledge",
+             "The public run histogram discloses control flow", "This reveals which runs were used and roughly how often")
+    claims(f"accepted all {FACTS['factRvReceipts']} receipts of the sweep and rejected all {FACTS['factRvMutations']} mutations",
+           "the keys of the two cascade hops over \\F_p, p=2^{61}-1, have rank 20",
+           "M50 executes 50% multiply or divide instructions",
+           "medians in ms over seven warm proofs per guest", "the four guests commit")
+    # Section 8.2: the two Solana slot proofs.
+    slot = prose("apps/solana-slot/README.md")
+    contains(slot, "execution_proven = false", "Signers out of 644",
              "four-fifths stake threshold", "92,450,628 and 30,827,348", "193-byte", "1,024 lattice coordinates",
-             "65,536 byte keys")
-    claims("644 validators", "193-byte header")
+             "65,536 byte keys", "Only 482658242 has a certificate for its own block in these captures",
+             "The reconstructed bank hashes equal the footer values",
+             "Every data shred of the slot, 768 or 896 packets, has a private packet row",
+             "ties the result to the signed FEC root of the packet's set",
+             "checks 541 or 488 SHA-256 transitions", "canonical-range descriptor",
+             "which excludes a child permission the parent lacks",
+             "checks normalized multiply, divide and remainder identities",
+             "uses a rank-20 block key over `Q = 2^36 - 303`",
+             "Each column contributes the ordered list of images `C[b,k] = A[k] W[b]`",
+             "Each terminal uses rank 20, 36 blinding rings per column",
+             "The binding and zero-knowledge properties of the combined protocol have no independent security certification here",
+             "one warm iteration per capture, and three fresh verifier processes per file",
+             "The host had a one-minute load average above 600", "The following timings come from separate runs",
+             "The R36 column commitment is one part of the opening",
+             "adds private sBPF step rows, a memory interval LogUp, BLAKE3 compression rows and Edwards point equations",
+             "The private shred openings do not decode transactions",
+             "Signature verification still needs the signed message, challenge hash and Ed25519 group equation",
+             "The step rows do not prove a continuous retired trace against authenticated program text",
+             "ALU, syscall, builtin, invocation and rollback semantics",
+             "The compression rows do not establish account serialization")
+    check(int(FACTS["factSlotMeasured"]) <= int(FACTS["factSlotWire"]), "measured and current Solana wire versions")
+    claims("644 validators", "193-byte header", "gives each column an ordered list of block images",
+           "the terminal opens rank-20 columns with 36 blinding rings each", "a load average above 600",
+           "median of three fresh CPU processes", "no security estimate is recorded for the combined protocol",
+           f"The measurements are of version {FACTS['factSlotMeasured']} of the wire, and the repository is at "
+           f"version {FACTS['factSlotWire']}, which adds rows for sBPF steps, memory intervals, BLAKE3 compressions "
+           "and Edwards point equations")
+    # Section 8.2: Ethereum blocks and heterogeneous graphs.
     contains(source("README.md"), "537,728", "0.379 s", "64.2×", "281")
-    contains(source("apps/evm-block/README.md"), "Neither run produced a proof", "| 26651203 | 59,943,811 | 281 | 6,731,224 |",
+    evm = prose("apps/evm-block/README.md")
+    contains(evm, "Neither run produced a proof", "| 26651203 | 59,943,811 | 281 | 6,731,224 |",
              "| 26652316 | 38,590,421 | 373 | 8,711,307 |", "all 19 emitted cone tables", "each of the 28 channels",
              "4,244,037", "| 26651203 | 46,313,472 | 6 |", "| 26652316 | 92,626,944 | 7 |",
-             "does not produce a proof or establish equivalence")
+             "does not produce a proof or establish equivalence", "The 38 quotient equations",
+             "The verifier checks them only modulo `Q36 = 2³⁶ − 303`", "a proof of at least 269,000 bytes")
+    check(46313472 > 10 * 4244037 and sig(6731224 / 1e6) == "6.73" and sig(8711307 / 1e6) == "8.71", "Ethereum witness sizes")
+    claims("26,651,203 (281 transactions) and 26,652,316 (373)", "19 cone tables linked by 28 fractional-sum channels",
+           "6.7 and 8.7 million witness rows", "38 quotient equations only modulo \\bar q", "at least 269,000 bytes",
+           "about 64 times faster")
     contains(source("apps/heterogeneous-dag/README.md"), "544,768 and 2,379,776", "230,016", "98,869",
              "Routed bits are public", "64 columns of 64 lanes")
-    spark = source("apps/sparkprove-zkml/README.md")
-    contains(spark, "133,932 and 133,962 bytes", "568,681 of 1,310,720", "43.387%", "14,603.035", "689.382",
-             "5,109.558", "345.893", "914 of 914", "Width is 512", "18 signed-byte Freivalds",
-             "public schedule uses only the circuit layout", "one-minute host load average was over 160",
-             "worst-case `‖shift‖²` over all challenges", "no threshold that redraws a challenge")
-    check(round(100 * 568681 / 1310720) == 43, "skipped activation rings")
-    claims("skips 43% of the activation rings")
+    # Section 8.3: SparkProve. The sizes, times and skip counts are macros; the statements around them are quoted.
+    spark = prose("apps/sparkprove-zkml/README.md")
+    contains(spark, "It has no weight file, activation trace, router choices",
+             "The matched fixture has 8 layers (alternating 4 dense layers and 4 MoE layers, each MoE layer using "
+             "1 shared expert and top-1 routing over 4 experts), width `d = 512`",
+             "use 18 signed-byte Freivalds rows per matrix product after the activation commitment",
+             "The public schedule (`--constant-time-zk`) uses only the circuit layout",
+             "All commitment and terminal cascade parameters satisfy **`>= 135` post-quantum bits",
+             "`137.2` PQ bits / `155.9` classical bits minimum across all Module-SIS and Module-LWE rows",
+             "the full end-to-end interactive-to-Fiat–Shamir reduction and cross-field limb argument still require "
+             "independent cryptographic review",
+             "is derived from the public worst-case `‖shift‖²`",
+             "Only this terminal opening retries; no layer has a rejection loop",
+             "These measurements ran on a shared 12-core Apple M2 Max", "Host background load was active during the sweep",
+             "(`0` false accepts)", "two length-16 one-hot vectors")
+    claims("eight layers of width 512", "one of four experts", "eighteen signed-byte Freivalds rows",
+           "at least 135 post-quantum bits for every Module-SIS and Module-LWE row", "with a minimum of 137.2",
+           "only the terminal opening retries", "Across the seven recorded runs",
+           "The schedule that depends on the circuit layout alone skips "
+           f"{FACTS['factSparkPublicSkipped']} of those rings, {FACTS['factSparkPublicShare']}%")
+    # The retired record skipped 43% under a public schedule; the present one skips that share only by following the data.
+    check(float(FACTS["factSparkPublicShare"]) < float(FACTS["factSparkShare"]), "SparkProve skip shares")
     contains(source("apps/certified-optimization/README.md"), "78,856", "78,736", "4,096 instances",
              "one unit below optimum", "64 fills", "32 flows, 16 signed balances")
     contains(source("apps/homomorphic-delegation/README.md"), "77,032", "88,048", "2-of-3", "3-of-5",
              "Sixteen ordered checkpoints", "4,096 instances")
-    contains(source("docs/private-cash/README.md"), "17,724", "130,112", "1,559,644", "1,855,516",
-             "No pool circuit, prover, verifier", "130-bit")
+    contains(cash, "**17,724**", "| 130,112 |", "about 7.3× BLAKE3", "**1,559,644**", "**1,855,532**",
+             "No pool circuit, prover, verifier", "130-bit four-operand adder")
     check(round(130112 / 17724, 1) == 7.3, "Merkle node ratio")
+    # Remaining quoted facts of Sections 7 and 8, each beside the record that states it.
+    contains(vulkan, "| `sha16`, `sha64` | 32-byte message |", "| `simon` | 16-byte key |", "| `blake3` | 64-byte message |",
+             "The two SHA-256 batches have 16,384 and 65,536 instances")
+    contains(source("prover/linux-avx512-vulkan-xdna2/verify_params.py"), "{256: (18, 7), 1024: (19, 8)}")
+    contains(cuda, "A radix-64 lift")
+    contains(stream, "from 64 to 262,144")
+    contains(prose("apps/heterogeneous-dag/README.md"), "the resulting 384-bit value",
+             "The `wide` profile adds sBPF ADD64 and a left shift", "a different 14-node private-edge graph")
+    contains(spark, "runs the `61`-token prompt and `4`-step greedy decode across `4`, `8` and `16` routed experts")
+    contains(prose("apps/certified-optimization/README.md"), "planted 15-vertex independent-set problem")
+    contains(cash, "Spend circuit (2-in-2-out, BLAKE3, two asset slots)", "SHA3-256 against `hashlib`")
+    claims("16,384 or 65,536 SHA-256 hashes of private 32-byte messages", "K=256 (\\tau=18) and at K=1,024 (\\tau=19)",
+           "a radix-64 lift ties the three \\F_p components", "A forest of 262,144 leaves",
+           "a 384-bit field-canonicality check", "An archived fourteen-node example",
+           "A 61-token prompt with four generated tokens", "a planted 15-vertex independent-set program",
+           "a two-input, two-output, two-asset spend", "paths of depth 40 to 1,855,532")
     claims(
         "128/5329",
         "2^{-1249}",
@@ -588,8 +798,6 @@ def repo_evidence():
         "64.3%",
         "2.99\\times",
         "2.32\\times",
-        "13,980",
-        "41,940",
         "8.00>2",
         "5.19>2",
         "128 versus 142 ms",
@@ -606,23 +814,11 @@ def repo_evidence():
         "16 to 23 ms",
         "7.55\\times10^9",
         "1.46\\times10^{10}",
-        "44,924,928",
-        "42.8 MiB",
-        "52,559,872",
-        "50.1 MiB",
-        "1,236 ms",
-        "258,534,801,408",
-        "0.622 ms",
-        "2.483 ms",
-        "27,960",
         "537,728",
         "0.379 s",
         "544,768 and 2,379,776",
         "230,016",
         "98,869-byte",
-        "133,932 and 133,962 bytes",
-        "568,681 of the 1,310,720",
-        "914 of 914",
         "78,856 bytes",
         "78,736",
         "77,032 bytes",
@@ -630,12 +826,16 @@ def repo_evidence():
         "17,724",
         "130,112",
         "1,559,644",
-        "1,855,516",
+        "1,855,532",
         "92,450,628 and 30,827,348",
         "2^{30.9}",
         "2^{167}",
         "36=26+10",
     )
+    # Last, so that everything above is checked first: no sentence may keep the share of a retired record.
+    stale = re.search(r"layout alone skips 43% of the activation rings", flat)
+    check(not stale, "the text still quotes the retired 43% share for the layout-only SparkProve schedule: "
+          "the record gives \\factSparkPublicShare% for that schedule and \\factSparkShare% for the data-dependent one")
     print(f"Repository structure, operator manifest, {count} measured facts, application records and inline claims verified.")
 
 
@@ -644,8 +844,23 @@ def lean_audit():
     entryfile = package / "PositiveConeGram.lean"
     entry = entryfile.read_text()
     modules = re.findall(r"^import PositiveConeGram\.(\w+)$", entry, re.M)
-    core = (package / "SpliffCore.lean").read_text()
-    spliff = sorted(p.stem for p in (package / "Spliff").glob("*.lean"))
+    root_text = core = (package / "SpliffCore.lean").read_text()
+    # Modules the paper cites that the Spliff root does not import; the gate imports them beside it.
+    beside_root = [m for m in ("CompletenessProofs", "AdaptiveQrom") if f"import Spliff.{m}\n" not in core]
+    core = "".join(f"import Spliff.{m}\n" for m in beside_root) + core
+
+    def closure(text, seen):
+        for m in re.findall(r"^import Spliff\.(\w+)$", text, re.M):
+            if m not in seen:
+                seen.add(m)
+                closure((package / "Spliff" / (m + ".lean")).read_text(), seen)
+        return seen
+
+    # The audited library is the import closure of the root and of the cited modules. A file of
+    # Spliff/ outside it has no compiled object under the gate, and the paper may not cite it.
+    spliff = sorted(closure(core, set()))
+    outside = {p.stem for p in (package / "Spliff").glob("*.lean")} - set(spliff)
+    check(not outside, ("modules outside the audit", sorted(outside)))
     lib = package / ".lake/build/lib/lean"
     version = (package / "lean-toolchain").read_text().strip()
     toolchain = version.replace("/", "--").replace(":", "---")
@@ -681,7 +896,7 @@ def lean_audit():
     gated = entry.split("\n#assert_std_axioms\n", 1)[1].split("/-!", 1)[0]
     groups = re.split(r"^  -- Module \d+: (\w+)$", gated, flags=re.M)
     gate = {m: re.findall(r"^  ([\w.]+)\s*$", body, re.M) for m, body in zip(groups[1::2], groups[2::2])}
-    check(set(gate) == set(modules) and len(modules) == 9 and len(spliff) == 14, "root imports/gate")
+    check(set(gate) == set(modules) and len(modules) == 9 and len(spliff) == 18, "root imports/gate")
     ns = {"Reduction": "SecurityReduction"}
 
     def qualified(m, name):
@@ -690,10 +905,10 @@ def lean_audit():
     index = [qualified(m, name) for m in modules for name in gate[m]]
     check(len(index) == len(set(index)) and len(index) >= 293, "declaration index")
     cited = re.findall(r"\\module\{(\w+)\}&\\code\{(\w+)\}", tables["lean"])
-    check(len(set(cited)) == len(cited) == 21, "principal declarations")
+    check(len(set(cited)) == len(cited) == 37, "principal declarations")
     named = [(m, n) for m, n in cited if m in modules]
     companion = [(m, n) for m, n in cited if m in spliff]
-    check(len(named) == 8 and len(companion) == 13, (len(named), len(companion)))
+    check(len(named) == 8 and len(companion) == 29, (len(named), len(companion)))
     extra_names = {
         "Falsifiers": [
             "tooth1_half_integer_cone_collapse_delta2",
@@ -762,6 +977,9 @@ def lean_audit():
         ("Circuits", "abc_reference"),
         ("Circuits", "sha256_abc_iff"),
         ("Circuits", "sha256_round_trip"),
+        ("Blake3", "blake3_sound_over_Z"),
+        ("Blake3", "blake3_kat_true"),
+        ("Blake3", "same_descriptor"),
         ("Rv64", "rv64im_agrees"),
         ("Rv64", "rv64im_round_trip"),
         ("SuccinctSplitFold", "kronecker_block_functional"),
@@ -779,8 +997,15 @@ def lean_audit():
         ("ZeroKnowledge", "production_rejection_regime_certified"),
         ("ZeroKnowledge", "production_blinding_rank_certified"),
         ("ZeroKnowledge", "full_zk_mlwe_libra_rejection_reduction"),
+        ("ZeroKnowledge", "hyb1_sim_exact_filter_count_eq"),
+        ("OuterCascade", "general_delta_sumcheck_reduction"),
+        ("OuterCascade", "q36_coprime_up_to_254"),
         ("HeterogeneousDag", "vk_binding"),
         ("HeterogeneousDag", "completeness"),
+        ("HeterogeneousDag", "knowledge_soundness"),
+        ("CompletenessProofs", "secret_lut4_positive_cone_iff"),
+        ("CompletenessProofs", "bmma_popc_and_amx_24bit_limb_exactness"),
+        ("CompletenessProofs", "positive_cone_comm_threshold_and_fault_localization"),
         ("SystemTheorems", "spliff_honest_completeness_and_liveness"),
         ("SystemTheorems", "spliff_logup_eval_rows_state_machine_soundness"),
         ("SystemTheorems", "threshold_t_of_N_input_privacy_bijection"),
@@ -849,14 +1074,40 @@ def lean_audit():
     if audit:
         code, out = lean(core + locate([("Circuits", "sha256_sound_over_Z_typo")]), "--stdin")
         check(code != 0 and "0 matches" in out, "negative control accepted: misspelled Spliff declaration")
-    contains(spliff_sources["SystemTheorems"], "2 ^ m = cone.n", "pubInTie a j = pubShared j")
+    # The composed verifier pads a descriptor to M = 2^m and reads kappaOut mixtures of full height M;
+    # its theorem has one threshold with the outer term tau / 2^kappaOut.
+    contains(spliff_sources["SystemTheorems"], "decide (cone.n \u2264 p.M \u2227", "(witnessInputOnly cone ||",
+             "allRangeBool p.M (fun i => decide ((Z_outer u i).natAbs \u2264 bOuter))",
+             "Frac.ofDiv p.tau (2 ^ kappaOut) <")
+    # The simulation theorem counts over a box-masked response with interior acceptance; no Gaussian.
     contains(spliff_sources["ZeroKnowledge"], "CertifiedRejectionRegime 32512 390144 4194304",
-             "distAdv coins realTranscript simTranscript D \u2264 distAdv coins realTranscript hybMlweTranscript D")
+             "(coins.filter (fun c => D (mkHyb1UniformPadView", "inFinBoxBool ((bMask : Int) - (bShift : Int))")
+    check("Gaussian" not in re.sub(r"/-.*?-/|--[^\n]*", "", spliff_sources["ZeroKnowledge"], flags=re.S),
+          "the simulation theorem models no Gaussian")
+    # State restoration: the round rates and the Q-move bound stated in Section 5.6 and Appendix A.
+    contains(spliff_sources["AdaptiveQrom"], "def scRate : Frac := \u27e83,p^3", "small : d \u2264 3",
+             "g.prob (a.protocol fresh).escaped \u2264 (Q : Rat) * a.maxRate",
+             "| .mixing => \u27e82,p^3")
+    contains(spliff_sources["CompletenessProofs"], "binomial 4768 161 * 2^128 < 256^161",
+             "11007360 < (2^24 : Nat)", "cost Q eps")
+    contains(spliff_sources["OuterCascade"], "2 * B_c \u2264 254")
+    # The conditional quantum bounds: three advantages are hypotheses, and the rate is doubled.
+    contains(spliff_sources["AdaptiveQrom"],
+             "dualReal.chance \u2264 mlwe + ((dual.alg.steps.length : Rat)+1)^2 * (2*a.maxRate)",
+             "plainReal.chance \u2264 collapse + (msis_binding +",
+             "((A.steps.length : Rat)+1)^2 * (2*e)",
+             "(2*(E.alg.steps.length : Rat)+1)^(2*cut)")
+    # Completeness tail, terminal units, rejection tail and the accounting of Theorem 3.
+    contains(spliff_sources["PaperProofs"],
+             "Frac.ofDiv (countBin1AnyColFail 256 256 M bProj W) (4 ^ (256 * M)) < Frac.twoNeg 1249",
+             "(\u2200 i : Fin 64, (g i).natAbs \u2264 7)", "(\u2200 i : Fin 256, (g i).natAbs \u2264 5)",
+             "IsSubGaussianDotLaw supp n v sigma \u2192", "< Frac.twoNeg 100",
+             "(hValid : \u2200 i, i < nKeys \u2192 ValidKeyResamplingAccount K s tau R (acct i))")
     contains(spliff_sources["OuterCascade"], "theorem blinding_36_26 (D : RingMatrix 26 10)")
     contains(spliff_sources["Circuits"], "def shaShape (msg : String) : Shape := \u27e8768,27648,768,")
     contains((package / "EmitCone.lean").read_text(), '"input-dependent bytes"')
     spliff_total = sum(map(int, counted.values()))
-    spliff_lines = sum(len(s.splitlines()) for s in [core, *spliff_sources.values()])
+    spliff_lines = sum(len(s.splitlines()) for s in [root_text, *spliff_sources.values()])
     print(f"Spliff: {len(spliff)} modules, {spliff_lines:,} lines, {spliff_total:,} theorem constants, "
           f"{len(companion)} cited declarations located; Rv64 has {counted['Rv64']}.")
 
@@ -947,6 +1198,8 @@ def lean_audit():
         f"{sizes['rv64im.cone']:,} bytes",
         "Seven named counterexamples",
         "279-byte",
+        "eighteen modules and a root",
+        "across the eighteen \\textsf{Spliff} modules",
     )
     return len(names) + len(companion), len(mutants)
 

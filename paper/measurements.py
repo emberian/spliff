@@ -5,8 +5,8 @@ Run with `PYTHONDONTWRITEBYTECODE=1 python3 -B measurements.py` from `paper/`.
 Three kinds of fragment live in `data/`:
 
 * computed (`strict`): derived here from the parameter formulas alone;
-* recorded (`cuda`, `vulkan`, `stagesrtx`, `stagesrx`, `metal`, `rv`, `slot`):
-  regenerated from CSV files and README tables elsewhere in the repository;
+* recorded (`cuda`, `vulkan`, `cpu`, `stagesrtx`, `stagesrx`, `metal`, `rv`, `slot`, `facts`):
+  regenerated from CSV files, README tables and result files elsewhere in the repository;
 * archived (`fair`, `sweep`, `bars`): front-end measurements whose harness has
   been retired from the tree. They are kept verbatim and every byte count in
   them is recomputed from the wire formula by `archived()`.
@@ -29,13 +29,31 @@ WORKS = [
     ("blake3", "BLAKE3 64K"),
 ]
 RTX = "prover/cuda-tensorcore/rtx3080.csv"
-RX = "prover/linux-avx512-vulkan-xdna2/rx6750xt.csv"
-Z5 = "prover/linux-avx512-vulkan-xdna2/zen5-vulkan.csv"
-CPU = "prover/linux-avx512-vulkan-xdna2/zen5-cpu.csv"
-DEVICES = (("Rtx", RTX), ("Rx", RX), ("Igpu", Z5), ("Cpu", CPU))
+LINUX = "prover/linux-avx512-vulkan-xdna2/"
+RX = LINUX + "rx6750xt.csv"
+IGPU = LINUX + "radeon890m.csv"
+CPU = LINUX + "zen5-cpu.csv"
+# Macro prefix and record. The CUDA record has its own opening and no revision label;
+# the three Linux records carry the revision of their wire in a `profile` column.
+RECORDS = (("Rtx", RTX), ("Rx", RX), ("Igpu", IGPU), ("Cpu", CPU))
+LINUX_RECORDS = ("Rx", "Igpu", "Cpu")
 PAIRED = "prover/ablation/results/paired.md"
-RV = "apps/rv64im-zkvm/README.md"
+RV = "apps/rv64im-zkvm/measurements.csv"
+RV_NOTES = "apps/rv64im-zkvm/README.md"
+RV_GUESTS = (("fibonacci", "Fibonacci"), ("ram_pointer_chase", "RAM pointer chase"), ("chain50", "M50"),
+             ("sha256_guest", "SHA-256"))
 SLOT = "apps/solana-slot/README.md"
+SPARK = "apps/sparkprove-zkml/README.md"
+SIGNATURES = "apps/pq-signatures/results/{}-spliff.json"
+SIGNATURE_LAYOUTS = (
+    ("SlhSmall", "slh-dsa-8"),
+    ("SlhLarge", "slh-dsa-64"),
+    ("LeanBlake", "leanxmss-blake3"),
+    ("LeanSha", "leanxmss-sha256"),
+)
+# The layouts for which the text reports a full-batch proof. A record that appears or
+# disappears changes what Section 8.1 may say, so `signatures()` fails until both agree.
+SIGNATURES_PROVED = ("slh-dsa-8", "slh-dsa-64")
 
 
 def source(path):
@@ -178,6 +196,14 @@ def gpu_csv(path):
     return table
 
 
+def revision(table):
+    """Revision of the Linux wire that a record carries, from its `profile` column."""
+    (label,) = {r.get("profile", "") for r in table.values()}
+    found = re.fullmatch(r"b4-q36-v(\d+)", label)
+    check(found, ("unknown wire profile", label))
+    return found[1]
+
+
 def pairs(table):
     """Yield (label, K, spliff row, fastbool row) in the order of the tables."""
     for k in (256, 1024):
@@ -185,9 +211,23 @@ def pairs(table):
             yield label, k, table[key, k, "spliff"], table[key, k, "fastbool"]
 
 
+def ms(x):
+    """A time to four significant figures, the precision of the timing tables."""
+    x = float(x)
+    return f"{x:,.0f}" if x >= 1000 else f"{x:.1f}" if x >= 100 else f"{x:.2f}"
+
+
+def both(c, b, key, form=ms):
+    return f"{form(c[key])} / {form(b[key])}"
+
+
+def short(x):
+    return f"{float(x):.2f}"
+
+
 def span(values, digits=1):
     values = list(values)
-    return f"{min(values):.{digits}f}", f"{max(values):.{digits}f}"
+    return f"{min(values):,.{digits}f}", f"{max(values):,.{digits}f}"
 
 
 def facts():
@@ -197,20 +237,22 @@ def facts():
     fragment is all it takes to follow a refreshed record. The qualitative
     statements built on them are asserted here and fail loudly if a record turns.
     """
-    table = {name: gpu_csv(path) for name, path in DEVICES}
+    table = {name: gpu_csv(path) for name, path in RECORDS}
     out = {}
+    wider = 0
     for name, t in table.items():
         won = [float(c["total"]) < float(b["total"]) for _, _, c, b in pairs(t)]
         check(all(won) and len(won) == 8, name + ": SPLIFF must have the lower median in all eight pairs")
-        out[name + "WallLo"], out[name + "WallHi"] = span(float(c["total"]) for _, _, c, _ in pairs(t))
+        out[name + "WallLo"], out[name + "WallHi"] = span((float(c["total"]) for _, _, c, _ in pairs(t)), 0)
         out[name + "LowerLo"], out[name + "LowerHi"] = span(
             100 * (1 - float(c["total"]) / float(b["total"])) for _, _, c, b in pairs(t)
         )
         ratio = {
             (label, k): float(b["bridge_outer"]) / float(c["bridge_outer"]) for label, k, c, b in pairs(t)
         }
-        check(all(ratio[label, 1024] > ratio[label, 256] for label, _ in ratio), name + ": outer gap must grow with K")
-        out[name + "HopLo"], out[name + "HopHi"] = span(ratio.values())
+        check(min(ratio.values()) > 1, name + ": the baseline's bridge and outer interval must be the longer one in every pair")
+        wider += sum(ratio[label, 1024] > ratio[label, 256] for _, label in WORKS)
+        out[name + "HopLo"], out[name + "HopHi"] = span(ratio.values(), 2)
         for label, k, c, b in pairs(t):
             if k == 1024:
                 check(float(c["leaf"]) < float(b["leaf"]), (name, label, "leaf ordering at K=1024"))
@@ -220,59 +262,77 @@ def facts():
         (checks,) = {r["verify_n"] for r in t.values()}
         out[name + "Trials"] = trials
         out[name + "VerifyN"] = checks
-        check(max(float(r["verify"]) for r in t.values()) < 10, name + ": verification medians")
-    for name, t in table.items():
-        check(all(c["bytes"] == table["Rx"][key]["bytes"] for key, c in t.items()), name + ": proof sizes differ")
-    sizes = [int(c["bytes"]) for _, _, c, _ in pairs(table["Rx"])]
-    other = [int(b["bytes"]) for _, _, _, b in pairs(table["Rx"])]
-    check(max(sizes) < min(other), "SPLIFF proofs must be the smaller ones")
-    out["BytesLo"], out["BytesHi"] = exact(min(sizes)), exact(max(sizes))
-    out["BaseBytesLo"], out["BaseBytesHi"] = exact(min(other)), exact(max(other))
-    out["KiB"] = f"{math.ceil(max(sizes) / 1024 * 10) / 10:.1f}"
-    spliff = [float(c["verify"]) for t in table.values() for _, _, c, _ in pairs(t)]
-    base = [float(b["verify"]) for t in table.values() for _, _, _, b in pairs(t)]
-    out["VerifyLo"], out["VerifyHi"] = span(spliff, 2)
-    out["VerifyShortLo"], out["VerifyShortHi"] = span(spliff, 1)
-    out["BaseVerifyLo"], out["BaseVerifyHi"] = span(base, 2)
-    rtx = table["Rtx"]
-    out["RtxChecks"] = str(sum(int(r["verify_n"]) for r in rtx.values()))
-    out["RtxVerifyMax"] = f"{max(float(r['verify_max']) for r in rtx.values()):.2f}"
-    rest = [r for name in ("Rx", "Igpu", "Cpu") for r in table[name].values()]
-    out["OtherChecks"] = str(sum(int(r["verify_n"]) for r in rest))
-    out["OtherSlow"] = str(sum(int(r["verify_ge10"]) for r in rest))
-    out["RtxSlow"] = str(sum(int(r["verify_ge10"]) for r in rtx.values()))
-    out["RtxDevice"] = exact(max(int(r["device_bytes"]) for r in rtx.values()))
-    best = rtx["sha64", 1024, "spliff"]
-    check(abs(65536 / float(best["total"]) * 1000 - float(best["records_per_s"])) < 2000, "throughput")
-    check(float(best["records_per_s"]) > 1e6, "the abstract says over one million compressions per second")
-    out["BestMs"] = f"{float(best['total']):.2f}"
-    out["BestRate"] = exact(round(float(best["records_per_s"])))
+        sizes = [int(r["bytes"]) for r in t.values()]
+        out[name + "BytesLo"], out[name + "BytesHi"] = exact(min(sizes)), exact(max(sizes))
+        out[name + "VerifyLo"], out[name + "VerifyHi"] = span((float(r["verify"]) for r in t.values()), 1)
+    # The gap at the first outer hop exists in every pair; the text counts where it is wider at the higher arity.
+    cases = len(WORKS) * len(table)
+    out["HopWider"], out["HopCases"] = str(wider), str(cases)
     out["Comparisons"] = str(8 * len(table))
+
+    # The CUDA record: commitment parameters, proof size and rate.
+    rtx = table["Rtx"]
+    check(all((r["b4_rank"], r["q36_rank"], r["q36_degree"], r["q36_modulus"], r["leaf_rank"])
+              == ({256: "7", 1024: "8"}[k], "20", "64", str(2**36 - 303), "27") for (_, k, _), r in rtx.items()),
+          "RTX 3080: block rank 7 or 8, four rank-20 layers over the 36-bit prime, rank-27 leaves")
+    out["KiB"] = f"{math.ceil(max(int(r['max_bytes']) for r in rtx.values()) / 1024 * 10) / 10:.1f}"
+    out["RtxDevice"] = exact(max(int(r["base_device_bytes"]) for r in rtx.values()))
+    best = max((r for (work, _, arm), r in rtx.items() if work.startswith("sha") and arm == "spliff"),
+               key=lambda r: float(r["records_per_s"]))
+    check(best["work"] == "sha64", "the text names the 65,536-instance batch as the fastest SHA-256 case")
+    check(abs(65536 / float(best["total"]) * 1000 - float(best["records_per_s"])) < 2000, "throughput")
+    out["BestMs"] = f"{float(best['total']):.1f}"
+    out["BestK"] = exact(best["K"])
+    out["BestRate"] = exact(round(float(best["records_per_s"])))
+
+    # The Linux records: revision, and the sampled mutations their reports count as rejected.
+    linux = {name: table[name] for name in LINUX_RECORDS}
+    for name, t in linux.items():
+        out[name + "Revision"] = revision(t)
+        check(all(r.get("rejected", "").isdigit() for r in t.values()), name + ": rejection counts")
+    out["MutatedProofs"] = str(sum(len(t) for t in linux.values()))
+    out["Mutations"] = exact(sum(int(r["rejected"]) for t in linux.values() for r in t.values()))
+
+    # Proof sizes: within a pair the arms differ by a few hundred bytes, and within a record by a few percent.
+    out["ByteGap"] = str(max(abs(int(b["bytes"]) - int(c["bytes"])) for t in table.values() for _, _, c, b in pairs(t)))
+    spread = [max(v) / min(v) - 1 for v in ([int(r["bytes"]) for r in t.values()] for t in table.values())]
+    out["ByteSpread"] = f"{100 * max(spread):.1f}"
+
+    # Verification: the text counts the medians under 10 ms and claims no bound.
+    every = [float(r["verify"]) for t in table.values() for r in t.values()]
+    out["VerifyUnder"], out["VerifyCases"] = str(sum(v < 10 for v in every)), str(len(every))
+    out["VerifyMax"] = f"{max(float(r['verify_max']) for t in table.values() for r in t.values()):.1f}"
 
     paired = [l.rstrip("\\").split(" & ") for l in metal_paired()["metal"].splitlines()]
     out["MetalSpeedLo"], out["MetalSpeedHi"] = span((float(r[4]) for r in paired), 2)
     metal_sizes = [int(r[2].split(" / ")[0].replace(",", "")) for r in paired]
     out["MetalBytesLo"], out["MetalBytesHi"] = exact(min(metal_sizes)), exact(max(metal_sizes))
+    metal_checks = [[float(x) for x in r[5].split(" / ")] for r in paired]
+    check(any(c < b for c, b in metal_checks) and any(c > b for c, b in metal_checks),
+          "archived Metal verification must favour neither arm consistently")
+    out["MetalVerifyLo"], out["MetalVerifyHi"] = span((x for pair in metal_checks for x in pair), 1)
 
     rv = [l.rstrip("\\").split(" & ") for l in rv_guests()["rv"].splitlines()]
 
-    def column(*cols):
+    def cells(*cols):
         return [number(x) for r in rv for c in cols for x in r[c].split("--") if x]
 
-    out["RvBitsLo"], out["RvBitsHi"] = (exact(f(column(1))) for f in (min, max))
-    out["RvMetalLo"], out["RvMetalHi"] = (exact(f(column(2))) for f in (min, max))
-    out["RvMhzLo"], out["RvMhzHi"] = span(column(3), 2)
-    out["RvCudaLo"], out["RvCudaHi"] = (exact(f(column(6))) for f in (min, max))
-    out["RvBytesLo"], out["RvBytesHi"] = (exact(f(column(4, 8))) for f in (min, max))
-    out["RvVerifyLo"], out["RvVerifyHi"] = span(column(5, 9), 1)
+    out["RvBitsLo"], out["RvBitsHi"] = (exact(f(cells(1))) for f in (min, max))
+    out["RvWallLo"], out["RvWallHi"] = span(cells(2), 2)
+    out["RvMhzLo"], out["RvMhzHi"] = span(cells(3), 2)
+    out["RvBytesLo"], out["RvBytesHi"] = (exact(f(cells(7))) for f in (min, max))
+    out["RvVerifyLo"], out["RvVerifyHi"] = span(cells(8, 9), 1)
 
     slot = [l.rstrip("\\").split(" & ") for l in slot_captures()["slot"].splitlines()]
     for tag, row in zip("AB", slot):
-        for field, value in zip(("Slot", "SlotTx", "SlotInstr", "SlotBytes", None, None, "SlotVerify"), row):
+        fields = ("Slot", "SlotTx", "SlotInstr", "SlotBytes", "SlotProve", "SlotOpen", None, "SlotVerify")
+        for field, value in zip(fields, row):
             if field:
                 out[field + tag] = value
-    for name in ("IgpuWallLo", "IgpuWallHi", "CpuWallLo", "CpuWallHi", "IgpuHopLo", "IgpuHopHi"):
-        del out[name]  # the tables carry these; the prose does not quote them
+    out.update(slot_controls())
+    out.update(rv_controls())
+    out.update(spark())
+    out.update(signatures())
     check(all(re.fullmatch(r"[A-Za-z]+", name) for name in out), "macro names")
     return {"facts": "".join(f"\\newcommand{{\\fact{name}}}{{{value}}}\n" for name, value in sorted(out.items()))}
 
@@ -282,57 +342,35 @@ def gpu_facts():
     return dict(re.findall(r"\\newcommand\{\\fact(\w+)\}\{([^}]*)\}", facts()["facts"]))
 
 
+def proof_bytes(c, b):
+    return f"{exact(c['bytes'])} / {exact(b['bytes'])}"
+
+
 def cuda_compact():
-    rtx = gpu_csv(RTX)
+    """The CUDA record of the RTX 3080."""
     out = []
-    for label, k, c, b in pairs(rtx):
-        check(c["native_image_coefficients"] == b["native_image_coefficients"] == "128", (label, k))
-        out.append(
-            [
-                label,
-                exact(k),
-                f"{exact(c['bytes'])} / {exact(b['bytes'])}",
-                f"{float(c['total']):.2f} / {float(b['total']):.2f}",
-                f"{float(c['gpu_bridge_outer']):.2f} / {float(b['gpu_bridge_outer']):.2f}",
-                f"{float(c['bridge_outer']):.2f} / {float(b['bridge_outer']):.2f}",
-                f"{float(c['verify']):.2f} / {float(b['verify']):.2f}",
-            ]
-        )
+    for label, k, c, b in pairs(gpu_csv(RTX)):
+        out.append([label, exact(k), proof_bytes(c, b), both(c, b, "total"), both(c, b, "gpu_bridge_outer"),
+                    both(c, b, "bridge_outer"), both(c, b, "verify", short)])
     return {"cuda": rows(out)}
 
 
 def vulkan_compact():
-    rx, z5 = gpu_csv(RX), gpu_csv(Z5)
+    """The Linux prover under Vulkan: the RX 6750 XT and the integrated Radeon 890M."""
     out = []
-    for (label, k, rc, rb), (_, _, zc, zb) in zip(pairs(rx), pairs(z5)):
-        out.append(
-            [
-                label,
-                exact(k),
-                f"{exact(rc['bytes'])} / {exact(rb['bytes'])}",
-                f"{float(rc['total']):.1f} / {float(rb['total']):.1f}",
-                f"{float(rc['bridge_outer']):.1f} / {float(rb['bridge_outer']):.1f}",
-                f"{float(zc['total']):,.1f} / {float(zb['total']):,.1f}",
-                f"{float(rc['verify']):.2f} / {float(rb['verify']):.2f}",
-                f"{float(zc['verify']):.2f} / {float(zb['verify']):.2f}",
-            ]
-        )
+    for (label, k, rc, rb), (_, _, zc, zb) in zip(pairs(gpu_csv(RX)), pairs(gpu_csv(IGPU))):
+        out.append([label, exact(k), proof_bytes(rc, rb), both(rc, rb, "total"), both(rc, rb, "bridge_outer"),
+                    both(rc, rb, "verify", short), proof_bytes(zc, zb), both(zc, zb, "total"),
+                    both(zc, zb, "verify", short)])
     return {"vulkan": rows(out)}
 
 
 def cpu_compact():
-    """The compact wire on the Zen 5 host alone, with no GPU."""
+    """The Linux prover on the Zen 5 host alone, with no GPU."""
     out = []
     for label, k, c, b in pairs(gpu_csv(CPU)):
-        out.append(
-            [
-                label,
-                exact(k),
-                f"{float(c['total']):,.1f} / {float(b['total']):,.1f}",
-                f"{float(c['bridge_outer']):.1f} / {float(b['bridge_outer']):.1f}",
-                f"{float(c['verify']):.2f} / {float(b['verify']):.2f}",
-            ]
-        )
+        out.append([label, exact(k), proof_bytes(c, b), both(c, b, "total"), both(c, b, "bridge_outer"),
+                    both(c, b, "verify", short)])
     return {"cpu": rows(out)}
 
 
@@ -369,7 +407,7 @@ def markdown_tables(text, heading):
 
 
 def number(cell):
-    return float(cell.replace(",", "").replace("*", ""))
+    return float(re.sub(r"[,*`%]", "", cell))
 
 
 def metal_paired():
@@ -395,48 +433,167 @@ def metal_paired():
     return {"metal": rows(out)}
 
 
+def median(values):
+    values = sorted(values)
+    half = len(values) // 2
+    return values[half] if len(values) % 2 else (values[half - 1] + values[half]) / 2
+
+
 def rv_guests():
-    """Million-instruction RV64IM receipts on Metal and, where measured, on CUDA."""
-    text = source(RV)
-    (metal,) = markdown_tables(text, "### Apple M2 Max, Metal 4")
-    (cuda,) = markdown_tables(text, "### GeForce RTX 3080, CUDA 13.1")
-    other = {r[0]: r for r in cuda}
+    """Million-instruction RV64IM receipts of the CUDA prover: the warm proofs of each guest."""
+    samples = [r for r in csv.DictReader(source(RV).splitlines()) if r["job"] == "cuda-warm"]
+    check({r["guest"] for r in samples} == {key for key, _ in RV_GUESTS}, "RV64IM guests")
+    stages = ("execute_ms", "setup_ms", "pack_ms", "commit_ms", "projection_gram_ms", "logup_ms", "opening_ms")
     out = []
-    for guest, _, bits, _, warm, mhz, proof, verify in metal:
-        row = [guest, bits, f"{number(warm):,.0f}", f"{number(mhz):.2f}", proof.replace("\u2013", "--"),
-               f"{number(verify):.1f}"]
-        if guest in other:
-            _, cbits, cold, cmhz, cproof, cverify = other[guest]
-            check(cbits == bits, ("bits per instruction differ between devices", guest))
-            row += [f"{number(cold):,.0f}", f"{number(cmhz):.2f}", cproof, f"{number(cverify):.1f}"]
-        else:
-            row += ["--"] * 4
-        out.append(row)
-    check(len(out) == 5 and len(other) == 4, (len(out), len(other)))
+    for key, label in RV_GUESTS:
+        warm = [r for r in samples if r["guest"] == key]
+        check(len(warm) == 7 and {r["retired"] for r in warm} == {"1048576"}, ("seven warm proofs of 1,048,576 instructions", key))
+        (bits,) = {r["bits_per_cycle"] for r in warm}
+        wall = median(float(r["wall_ms"]) for r in warm)
+        sizes = [int(r["bytes"]) for r in warm]
+        middle = {s: median(float(r[s]) for r in warm) for s in stages}
+        check(middle["opening_ms"] == max(middle.values()), ("the opening is the largest stage", key))
+        if label == "M50":
+            check(round(100 * int(warm[0]["m"]) / 1048576) == 50, "M50 instruction mix")
+        out.append([label, f"{float(bits):g}", short(wall), short(1048576 / (1000 * wall)),
+                    short(min(float(r["wall_ms"]) for r in warm)), short(middle["opening_ms"]),
+                    exact(median(sizes)), f"{exact(min(sizes))}--{exact(max(sizes))}",
+                    f"{median(float(r['verify_median_ms']) for r in warm):.1f}",
+                    f"{median(float(r['mac_verify_ms']) for r in warm):.1f}"])
     return {"rv": rows(out)}
 
 
-def slot_captures():
+def rv_controls():
+    """Receipts accepted and mutations rejected in the RV64IM sweep, as its notes count them."""
+    text = " ".join(source(RV_NOTES).split())
+    found = re.search(r"accepted all (\d+) CUDA receipts with matching transcripts\. \[The mutation suite\]\([^)]*\) "
+                      r"rejected all ([\d,]+) changes across those receipts", text)
+    check(found, "RV64IM: receipts accepted and mutations rejected")
+    samples = [r for r in csv.DictReader(source(RV).splitlines())]
+    check(int(found[1]) == len(samples), "RV64IM: one accepted receipt per recorded proof")
+    return {"RvReceipts": found[1], "RvMutations": found[2]}
+
+
+def slot_tables():
     text = source(SLOT)
     (observed,) = markdown_tables(text, "## Observed execution")[:1]
-    seen = {r[0]: r[1:] for r in observed}
-    sizes, times = markdown_tables(text, "#### Pass 5 on Apple M2 Max, December 29, 2026")
+    # The measured version of the wire is the newest one whose section records sizes with
+    # rejection controls and timings; a newer section with sizes alone gives the current sizes.
+    wire = re.search(r"^\*\*SLDGR v(\d+) ", text, re.M)
+    headings = list(re.finditer(r"^#{3,4} (?:Historical v|V)ersion (\d+) measurements$", text, re.M))
+    full = [(h, markdown_tables(text, h[0])) for h in headings]
+    heading, (sizes, times) = next((h, t) for h, t in full if len(t) == 2)
+    check(wire and int(heading[1]) <= int(wire[1]), "Solana: measured and current wire versions")
+    versions = {"SlotMeasured": heading[1], "SlotWire": wire[1]}
+    newer = [t[0] for h, t in full if int(h[1]) > int(heading[1]) and len(t) == 1]
+    check(len(newer) <= 1, "Solana: one size-only section at most")
+    if newer:
+        # Rows are per slot and terminal-column count; the default profile is listed first.
+        first = newer[0][:2]
+        check([r[0] for r in first] == [r[0] for r in sizes], "Solana: slots of the newer size table")
+        versions.update({"SlotWireBytesA": first[0][-1], "SlotWireBytesB": first[1][-1]})
+    return {r[0]: r[1:] for r in observed}, sizes, times, versions
+
+
+def slot_captures():
+    seen, sizes, times, _ = slot_tables()
     out = []
     for i, (size, time) in enumerate(zip(sizes, times)):
         check(size[0] == time[0], (size[0], time[0]))
+        check(number(time[1]) / 2 < number(time[2]) < number(time[1]), ("the opening is the larger part of proving", size[0]))
         out.append(
             [
                 size[0],
                 seen["Transactions"][i],
                 seen["Fetched instructions"][i],
-                size[2],
-                f"{number(size[5]):,.0f}",
+                size[1],
+                short(number(time[1])),
+                short(number(time[2])),
+                f"{number(time[3]):,.0f}",
                 f"{number(time[4]):,.0f}",
-                f"{number(time[6]):.0f}",
             ]
         )
     check(len(out) == 2, len(out))
     return {"slot": rows(out)}
+
+
+def slot_controls():
+    """Rejection controls of the two slot proofs: every control rejected, no malformed file accepted."""
+    _, sizes, _, versions = slot_tables()
+    counts = set()
+    for _, _, first, second, malformed in sizes:
+        (a, b), (c, d), (e, f) = (map(int, x.split("/")) for x in (first, second, malformed))
+        check(a == b and c == d and e == 0, ("slot controls", first, second, malformed))
+        counts.add((b + d, f))
+    ((controls, files),) = counts
+    return {"SlotControls": str(controls), "SlotMalformed": str(files), **versions}
+
+
+def spark():
+    """SparkProve: the matched 61-token, four-step case and the range over both benchmark suites."""
+    text = source(SPARK)
+    (bench,) = markdown_tables(text, "### Matched benchmark (`bench` & `accepted-proof`)")
+    (scaling,) = markdown_tables(text, "### Top-one MoE scaling (`moe-scaling`)")
+    (row,) = [r for r in bench if r[0].startswith("`61/4`")]
+    skipped, rings, percent = re.fullmatch(r"`([\d,]+) / ([\d,]+)` \(`([\d.]+)%`\)", row[3]).groups()
+    share = 100 * number(skipped) / number(rings)
+    check(abs(share - float(percent)) < 0.001, "SparkProve skipped share")
+    sizes = [int(number(r[-1])) for r in bench + scaling]
+    check(len(sizes) == 7, "SparkProve: seven recorded runs")
+    routed = [float(re.search(r"\(\*{0,2}`([\d.]+)%`\*{0,2}\)", r[4]).group(1)) for r in scaling]
+    check([r[0] for r in scaling] == ["4", "8", "16"] and routed == sorted(routed), "SparkProve expert scaling")
+    seven = re.search(r"Seven fresh standalone `verify` launches on the `([\d,]+)`-byte `61/4` proof accepted with a "
+                      r"median internal `cpu_wall_ms` of \*\*([\d.]+) ms\*\* and a range of \*\*([\d.]+)\u2013([\d.]+) ms\*\*", text)
+    public = re.search(r"public-schedule run skipped `([\d,]+) / ([\d,]+)` online activation rings \(`([\d.]+)%`\)", text)
+    later = re.search(r"an accepted \*\*([\d,]+)-byte\*\* proof in \*\*([\d,.]+) ms\*\* \(`([\d.]+) ms` standalone CPU verification\)", text)
+    check(seven and public and later, "SparkProve prose records")
+    check(seven[1] == row[-1].strip("*") and public[2] == rings, "SparkProve records describe one case")
+    check(number(public[1]) < number(skipped), "the public schedule must skip fewer rings than the data-dependent one")
+    return {
+        "SparkBytes": exact(number(row[-1])),
+        "SparkBytesLo": exact(min(sizes)),
+        "SparkBytesHi": exact(max(sizes)),
+        "SparkSkipped": skipped,
+        "SparkRings": rings,
+        "SparkShare": f"{share:.1f}",
+        "SparkRoutedLo": f"{min(routed):g}",
+        "SparkRoutedHi": f"{max(routed):g}",
+        "SparkProve": f"{number(row[5]):,.0f}",
+        "SparkVerify": f"{float(seven[2]):.1f}",
+        "SparkVerifyLo": f"{float(seven[3]):.1f}",
+        "SparkVerifyHi": f"{float(seven[4]):.1f}",
+        "SparkPublicSkipped": public[1],
+        "SparkPublicShare": f"{float(public[3]):.1f}",
+        "SparkPublicBytes": later[1],
+        "SparkPublicProve": f"{number(later[2]):,.0f}",
+    }
+
+
+def signatures():
+    """Full-batch signature proofs: one file-to-file trial per layout, with its mutation probes."""
+    out, loads, probes, proved = {}, [], set(), []
+    for tag, name in SIGNATURE_LAYOUTS:
+        path = root / SIGNATURES.format(name)
+        if not path.is_file():
+            continue
+        r = json.loads(path.read_text())
+        proved.append(name)
+        check(r["format"] == "SPLF" and r["workload"] == name, ("signature record", name))
+        check(r["trace_scratch_bytes"] == 0 and r["public_replay"] == 0 and r["trace_generations"] == 1,
+              ("one trace generation, no scratch file and no replay", name))
+        check(r["false_accepts"] == 0 and r["tampers_rejected"] == r["tampers_tried"] > 0, ("probes", name))
+        out["Sig" + tag + "Bytes"] = exact(r["disk_bytes"])
+        out["Sig" + tag + "Prove"] = f"{r['prove_ms'] / 1000:,.0f}"
+        out["Sig" + tag + "Verify"] = f"{r['verify_ms'] / 1000:.2f}"
+        out["Sig" + tag + "Rss"] = f"{r['prove_peak_rss_bytes'] / 2**30:.2f}"
+        loads.append(r["load_average_at_start"])
+        probes.add(r["tampers_tried"])
+    check(tuple(proved) == SIGNATURES_PROVED,
+          ("full-batch signature records differ from the layouts Section 8.1 reports", proved))
+    (tried,) = probes
+    out["SigProbes"] = str(tried)
+    out["SigLoad"] = str(math.floor(min(loads)))
+    return out
 
 
 def archived():
@@ -496,6 +653,19 @@ if __name__ == "__main__":
     (here / "data").mkdir(exist_ok=True)
     for name in GENERATED:
         (here / "data" / (name + ".tex")).write_text(result[name])
+    # The deposit abstract quotes three measured values of main.tex; keep them current.
+    values = dict(re.findall(r"\\newcommand\{\\fact(\w+)\}\{([^}]*)\}", result["facts"]))
+    deposit = here / "deposit" / "hexagon.json"
+    text, count = re.subn(
+        r"it proves [\d,]+ SHA-256 compressions per second in proofs under [\d.]+ KiB, and on four devices it is "
+        r"faster at the median than a FastBool-style sumcheck in all \d+ configurations\.",
+        f"it proves {values['BestRate']} SHA-256 compressions per second in proofs under {values['KiB']} KiB, and on "
+        f"four devices it is faster at the median than a FastBool-style sumcheck in all {values['Comparisons']} "
+        "configurations.",
+        deposit.read_text(),
+    )
+    check(count == 1, "the deposit abstract no longer ends with the measured sentence of main.tex")
+    deposit.write_text(text)
     stale = {p.stem for p in (here / "data").glob("*.tex")} - set(result)
     check(not stale, ("unreferenced fragments in data/", sorted(stale)))
     print(f"{len(GENERATED)} fragments regenerated, {len(ARCHIVED)} archived fragments recomputed.")

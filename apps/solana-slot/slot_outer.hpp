@@ -8,6 +8,9 @@
 #include "shred_row.hpp"
 #include "poh_row.hpp"
 #include "muldiv_row.hpp"
+#include "execution_adjoint.hpp"
+#include "memory_adjoint.hpp"
+#include "edwards_adjoint.hpp"
 
 // The R36 block images cover the B4 witness, its folded equations
 // and the additional ledger and arithmetic rows. The full local transcript remains private.
@@ -39,22 +42,29 @@ inline void cone_weights(const ConeDesc &d, F *w, F *extra, F &constant) {
 }
 
 struct Linear {
-    Weights row, lo, hi;
+    Weights row, lo, hi, memory_hi;
     BridgeRow bridge;
     int suffix, countAccounts, ledger;
     Weights private_path;
+    std::optional<execution::Adjoint> exec;
+    int exec_start;
+    std::optional<memory::Adjoint> memory_rows;
     std::array<F, 128> delta{};
     std::array<F, 64> carry{};
     Pair pub{};
-    Linear(const Claim &c, const Layout &l, const ConeDesc &fee, const ConeDesc &ed, const shred::Cones &cones, int rows,
+    Linear(const Claim &c, const Layout &l, const ConeDesc &fee, const ConeDesc &ed, const shred::Cones &cones, const execution::Shape &shape, const execution::Blake &blake, int rows,
            span<const F> point, span<const Pair> col, const Digest &leaf, SampleFp3 coins)
         : bridge(leaf, l.height, coins) {
         lo = build_eq_fp3(point.first(6));
-        hi = build_eq_fp3(point.subspan(6));
+        exec_start = shape.steps.tiles.front().start;
+        // The execution planes between these two slices have their own
+        // gate and lane factors. They need no dense ring weights.
+        hi = execution::Adjoint::slice(point.subspan(6), 0, exec_start / D);
+        memory_hi = execution::Adjoint::slice(point.subspan(6), shape.end / D, (rows - shape.end) / D);
         suffix = l.delta;
         countAccounts = l.accounts;
         row.resize(gpu ? rows : suffix);
-        par_for(row.size() / D, [&](int i) {
+        par_for((gpu ? exec_start : suffix) / D, [&](int i) {
             for (int k = 0; k < D; k++)
                 row[D * i + k] = lo[k] * hi[i];
         });
@@ -128,7 +138,7 @@ struct Linear {
             }
         }
         ledger = l.height + bridge::extra;
-        int np = rows - ledger;
+        int np = exec_start - ledger;
         if (!gpu) {
             private_path.resize(np);
             par_for(np / D, [&](int i) {
@@ -140,6 +150,14 @@ struct Linear {
         auto hash_row = (gpu ? row.data() + ledger : private_path.data()) + shred::rows(l.tx);
         poh::bind(poh::Shape(l.tx), cones.sha, coins, hash_row, constant);
         muldiv::constrain(l.tx, coins, hash_row + poh::Shape(l.tx).rows);
+        curve::constrain(c, l, coins, hash_row + poh::Shape(l.tx).rows + muldiv::rows(l.tx),
+                         row.data(), rhs);
+        exec.emplace(shape, blake, point, coins, constant);
+        memory_rows.emplace(memory::Shape(l.tx, shape.end), lo, memory_hi, coins, rhs);
+        if (gpu) {
+            exec->expand(row);
+            memory_rows->expand(row);
+        }
         for (int j = 0; j < 256; j++)
             pub = pub + col[j] * (constant - rhs[j]);
         if (gpu) {
@@ -157,6 +175,8 @@ struct Linear {
     // scalar. Push the three basis vectors through the transpose once.
     void contract(paired::Point &p, Section z, const array<FR, 3> &eta) const {
         auto v = p.dualRow(eta);
+        exec->contract(static_cast<tucked::NativePoint &>(p), z, v);
+        memory_rows->contract(p, z, v);
         auto b4 = bridge.contract(v);
         F factor[3]{};
         for (int u = 0; u < 3; u++) {
@@ -173,7 +193,7 @@ struct Linear {
         Weights part(96);
         par_for(96, [&](int t) {
             F sum{};
-            for (int i = (z.n / D) * t / 96; i < (z.n / D) * (t + 1) / 96; i++) {
+            for (int i = (exec_start / D) * t / 96; i < (exec_start / D) * (t + 1) / 96; i++) {
                 F x;
                 if (i >= ledger / D) {
                     sum = sum + p.scale(z, i) *
@@ -223,7 +243,11 @@ inline void prove_or_verify(const Claim &claim, RowWire &wire, int rows, Digest 
     wire.data(leaf.data(), leaf.size());
     int boundary = l.height + bridge::extra + shred::rows(l.tx);
     int arithmetic = boundary + poh::Shape(l.tx).rows;
-    require(rows == arithmetic + muldiv::rows(l.tx) && rows >= l.end, "row dimensions");
+    int points = arithmetic + muldiv::rows(l.tx);
+    execution::Shape exec(l.tx, points + curve::rows);
+    execution::Blake blake(claim.blake);
+    memory::Shape mem(l.tx, exec.end);
+    require(rows == exec.end + mem.rows() && rows >= l.end, "row dimensions");
     auto fee = ConeDesc::from_bytes({claim.fee_cone, claim.fee_len});
     require(fee.n == 591 && fee.inputs == 196 && fee.ties == 196, "fee descriptor");
     auto ed = ConeDesc::from_bytes({claim.ed.data,claim.ed.len});
@@ -234,7 +258,7 @@ inline void prove_or_verify(const Claim &claim, RowWire &wire, int rows, Digest 
     const Shape s(shape, 256, 256);
     int dim = s.bits + 1;
     Transcript tr;
-    tr.h = Hash("solcap/packed-columns/v6");
+    tr.h = Hash("solcap/packed-columns/v7");
     tr.h.put(claim.binding);
     tr.h.put(leaf);
     tr.h.put(claim.poh_start);
@@ -242,6 +266,12 @@ inline void prove_or_verify(const Claim &claim, RowWire &wire, int rows, Digest 
     tr.h.put(rows);
     tr.h.put(fee.cone_sha256);
     tr.h.put(ed.cone_sha256);
+    tr.h.put(blake.g.cone_sha256);
+    tr.h.put(exec.steps.count);
+    tr.h.put(exec.blake.count);
+    tr.h.put(exec.message_start);
+    tr.h.put(mem.events);
+    tr.h.put(mem.offset);
     tr.h.put(l.points);
     tr.h.put(l.privileges);
     tr.h.put(cones.sha.cone_sha256);
@@ -268,32 +298,43 @@ inline void prove_or_verify(const Claim &claim, RowWire &wire, int rows, Digest 
     static const blocks::Key key;
     paired::Layout layout;
     blocks::Commitments c(rows, layout);
+    // The verifier contracts the initial image array by page in both
+    // block36 and Layer. Rebase all remaining sections on the first
+    // materialized coefficient. The transcript still uses full lengths.
+    const int omitted = gpu ? 0 : c.images.len();
+    require(omitted % tucked::Layer::page == 0, "block image alignment");
+    layout.size -= omitted;
     tr.h.put(c.blocks);
     tr.h.put(muldiv::count(l.tx));
     tr.h.put(key.crs.seed);
     lap("R36 setup");
-    lookup::Argument arg(tr, wire, layout, lg(l.ports_n));
+    lookup::Argument arg(tr, wire, layout, mem.depth());
     auto mul_masks = layout.take(3 * (3 + 2 * (lg(muldiv::count(l.tx)) + 1)));
+    auto curve_masks = layout.take(3 * (3 + 2 * (curve::Argument::bits + 1)));
     tucked::Phases phases;
     phases.self_check = self_check;
-    tucked::Phase first(keys, layout, 0);
+    phases.profile(wire, tr);
+    phases.omitted = omitted;
+    tucked::Phase first(keys, layout, -omitted);
     auto y = layout.take(s.K * R, 2);
     auto gr = layout.take(s.K * s.K, 2);
     auto maskData = layout.take(3 * (3 + 2 * dim));
     tucked::Phase second(keys, layout, y.off);
     auto e = layout.take(s.K * 3 * D);
-    lookup::Read accounts(layout), bytes(layout);
+    lookup::Read accounts(layout), bytes(layout), intervals(layout);
     poh::Links links(layout);
     muldiv::Argument products_arg(l.tx, arithmetic, tr, mul_masks, layout);
+    curve::Argument ed_arg(points, tr, curve_masks, layout);
     tucked::Phase third(keys, layout, e.off);
     // The quinary reset of 256 binary columns has magnitude <= 2*64*256.
     c.reserve(layout);
+    layout.take((-layout.size) & (H - 1), 1);
     auto z = layout.take(rows, 1);
     Data x = tucked::allocate_native(layout.size, 0);
     LibraMaskFp3 mask;
     Messages sc(tr, mask, gpu);
-    Projection projection(rows / D);
 #ifdef SPLIFF_ENABLE_METAL
+    Projection projection(rows / D);
     c.send(key, *w, x);
     lap("R36 block commitments");
     if (self_check) {
@@ -314,22 +355,43 @@ inline void prove_or_verify(const Claim &claim, RowWire &wire, int rows, Digest 
 
     arg.init(x);
     products_arg.prepare(x);
+    ed_arg.prepare(x);
     first.send(phases, x, wire, tr);
     lap("phase root");
     auto seed = tr.draw("solcap/slot/bin1/v4");
-    arg.tree(l, w, rows / 32, false, accounts);
-    arg.tree(l, w, rows / 32, true, bytes);
+    arg.tree(l, w, rows / 32, accounts, bytes, intervals, mem);
     arg.finish();
     products_arg.run(wire, w, rows / 32);
+    ed_arg.run(wire, w, rows / 32);
     lap("lookup arguments");
-    projection.expand(seed);
 #ifdef SPLIFF_ENABLE_METAL
-    SharedBuf<u64> raw(s.K * R, true);
-    auto task =
-        submit("ternary", 64, s.K / 8, {w->mtl, projection.raw.mtl, raw.mtl}, {u32(projection.n)});
-    projection.transform();
-    complete(task);
-    digits(x, y.off, span(raw.p, raw.n), 2);
+    projection.expand(seed);
+    // Keep partial sums separate until the dispatch has completed. This
+    // also bounds the signed SIMD reductions for the expanded bit planes.
+    constexpr int chunk = 32768, batch = 2;
+    require(s.K == 256, "projection columns");
+    Values raw(s.K * R);
+    SharedBuf<u64> partial(batch * raw.size(), true);
+    for (int start = 0; start * chunk < projection.n; start += batch) {
+        int count = std::min(batch, ceildiv(projection.n, chunk) - start);
+        for (int attempt = 0;; ++attempt) {
+            auto task = submit("slot_projection", 64, 32 * count, {w->mtl, projection.raw.mtl, partial.mtl},
+                               {u32(projection.n), chunk, u32(start)});
+            if (!start && !attempt)
+                projection.transform();
+            [task waitUntilCompleted];
+            if (task.status == MTLCommandBufferStatusCompleted)
+                break;
+            require(attempt < 3, "slot projection dispatch");
+            usleep(50000 << attempt);
+        }
+        for (size_t i = 0; i < count * raw.size(); ++i) {
+            auto &v = raw[i % raw.size()];
+            v = fp61_canonical(v + partial[i]);
+        }
+    }
+    lap("projection");
+    digits(x, y.off, raw, 2);
     compute_gram(*v, rows, s.K, *gram, false);
     Values g(gram->p, gram->p + gram->n);
     digits(x, gr.off, g, 2);
@@ -363,15 +425,19 @@ inline void prove_or_verify(const Claim &claim, RowWire &wire, int rows, Digest 
     tr.h.put(end);
     lap("sumcheck");
     links.init(claim, boundary, tr);
-    Linear tie(claim, l, fee, ed, cones, rows, span(sc.r).first(s.bits), col, leaf,
+    Linear tie(claim, l, fee, ed, cones, exec, blake, rows, span(sc.r).first(s.bits), col, leaf,
                SampleFp3(tr.draw("solcap/affine/v3")));
 #ifdef SPLIFF_ENABLE_METAL
     lap("linear");
+    if (self_check)
+        tie.memory_rows->check(*w, *v, rows, tie.row, tie.memory_hi, tie.lo);
     evaluate_bits(*w, x, e, tie.row);
     accounts.publish(*w, x);
     bytes.publish(*w, x);
+    intervals.publish(*w, x);
     links.publish(*w, x);
     products_arg.publish(*w, x);
+    ed_arg.publish(*w, x);
 #endif
     lap("p61 eval");
     third.send(phases, x, wire, tr);
@@ -392,15 +458,18 @@ inline void prove_or_verify(const Claim &claim, RowWire &wire, int rows, Digest 
     // Commit T and Libra coefficients before sampling the
     // equations, including the bridge to Z. No coordinates are sampled away.
     lap("reset");
-    tucked::reduce(keys, wire, tr, phases, 0, x, layout.size, [&](System &eq) {
+    tucked::reduce(keys, wire, tr, phases, 0, x, layout.size + omitted, [&](System &eq) {
         first.bind(phases, eq);
         second.bind(phases, eq);
         third.bind(phases, eq);
         arg.bind(eq);
-        accounts.bind(eq, arg.hidden, beta, z);
+        F denominator = eq.rng.field();
+        accounts.bind_scaled(eq, arg.hidden, beta, z, denominator);
         bytes.bind(eq, arg.hidden, beta, z);
+        intervals.bind_scaled(eq, arg.hidden, beta, z, denominator);
         links.bind(eq, arg.hidden, beta, z);
         products_arg.bind(eq, beta, z);
+        ed_arg.bind(eq, beta, z);
         c.bind(key, beta, z, eq);
         lap("block equations");
         Hom proj(eq, projections);
@@ -436,14 +505,16 @@ inline void prove_or_verify(const Claim &claim, RowWire &wire, int rows, Digest 
         for (int j = 0; j < s.K; j++)
             weights[j] = low * (u * col[j].x + v * col[j].y);
         EvalTie eval(eq, e, beta, weights);
-#ifndef SPLIFF_ENABLE_METAL
-        if (eq.point) {
-            lap("prior");
-            eq.point->project(projection, z, proj.f);
-            tie.contract(*eq.point, z, eval.eta);
-        } else
+#ifdef SPLIFF_ENABLE_METAL
+        eval.folded(eq, z, tie.row, projection, proj);
+#else
+        lap("prior");
+        auto &point = static_cast<tucked::NativePoint &>(*eq.point);
+        point.project_stream(seed, z, proj.f);
+        lap("ternary transpose");
+        tie.contract(point, z, eval.eta);
+        lap("row transpose");
 #endif
-            eval.folded(eq, z, tie.row, projection, proj);
     });
     lap("cascade");
     require(wire.pos == wire.buf.size(), "trailing proof bytes");

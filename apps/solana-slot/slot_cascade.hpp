@@ -1,5 +1,6 @@
 #pragma once
 #include "tucked.hpp"
+#include "slot_linear.hpp"
 
 namespace slot::tucked {
 // One p61 extension-field equation is three integer congruences. Reduce
@@ -219,13 +220,13 @@ inline void reduce(Keys &keys, RowWire &wire, Transcript &tr, Phases &ph, int ro
     auto z = layout.take(l, round == 0 ? 3 : 2);
     std::unique_ptr<Cap> cap;
     if (last)
-        cap = std::make_unique<Cap>(e.off, e.len(), z.len());
+        cap = std::make_unique<Cap>(e.off, e.len(), z.len(), ph.columns);
     Data next = allocate_native(layout.size, round + 1);
     LibraMaskFp3 mask;
     Messages sc(tr, mask, gpu);
 #ifdef SPLIFF_ENABLE_METAL
     require(x.n == size_t(l * m), "padded column length");
-    digits(next, t.off, commit(a, x, 0, m));
+    commit_pages(a, x, 0, m, next, t);
     storeMask(next, lib, mask, dim, true);
 #else
     (void)x;
@@ -241,7 +242,7 @@ inline void reduce(Keys &keys, RowWire &wire, Transcript &tr, Phases &ph, int ro
     sc.initial = sc.claim = prior.rhs;
     wire.field(sc.initial);
     tr.h.put(sc.initial);
-    F qr = linearRounds(prior, x, sc);
+    F qr = round ? linearRounds(prior, x, sc) : tiled_rounds(prior, x, sc);
     wire.rounds(sc, dim);
 #else
     Transcript before = tr;
@@ -253,14 +254,17 @@ inline void reduce(Keys &keys, RowWire &wire, Transcript &tr, Phases &ph, int ro
     // critical path. Materialize only the rings used by the adjoint.
     span<const F> r(sc.r);
     require(r.size() >= 17 && n % D == 0, "native page dimensions");
-    Point point(r.first(6));
-    auto within = build_eq_fp3(r.subspan(6, 11));
-    auto page = build_eq_fp3(r.subspan(17));
-    point.hi.resize(n / D);
-    par_for(ceildiv(n / D, period36), [&](int i) {
-        int base = period36 * i, len = std::min(period36, n / D - base);
+    NativePoint point(r);
+    auto &within = point.within;
+    auto &page = point.page;
+    point.origin = round ? 0 : ph.omitted / D;
+    int rings = n / D - point.origin;
+    require(rings > 0 && point.origin % period36 == 0, "native page origin");
+    point.hi.resize(rings);
+    par_for(ceildiv(rings, period36), [&](int i) {
+        int base = period36 * i, len = std::min(period36, rings - base);
         for (int j = 0; j < len; ++j)
-            point.hi[base + j] = within[j] * page[i];
+            point.hi[base + j] = within[j] * page[i + point.origin / period36];
     });
     System prior(n, before, &point);
     equations(prior);
@@ -271,7 +275,18 @@ inline void reduce(Keys &keys, RowWire &wire, Transcript &tr, Phases &ph, int ro
     auto row = build_eq_fp3(span(sc.r).first(lg(l)));
     auto col = build_eq_fp3(span(sc.r).subspan(lg(l)));
 #ifdef SPLIFF_ENABLE_METAL
-    digits(next, e.off, evaluations(x, false, m, row));
+    // All rotations share one evaluation matrix. Its columns cover
+    // the 64-coefficient rings within one page.
+    {
+        Matrix eval(3, l / D);
+        par_for(eval.n, [&](int i) {
+            auto q = spectra(row.data() + i * D);
+            for (int j = 0; j < 3; ++j)
+                for (int k = 0; k < 32; ++k)
+                    eval.a[j * eval.n + i][k] = q[j][k].bar();
+        });
+        commit_pages(eval, x, 0, m, next, e);
+    }
 #endif
     if (last)
         cap->post(next, e, wire, tr);
@@ -279,9 +294,13 @@ inline void reduce(Keys &keys, RowWire &wire, Transcript &tr, Phases &ph, int ro
         post->send(ph, next, wire, tr);
     Fold c(m, tr.draw("solcap/slot/reset/v4"));
 #ifdef SPLIFF_ENABLE_METAL
-    if (round == 0)
-        run("slot_reset_wide", l / 128, 1, {x.mtl, c.c.mtl, next.mtl}, {u32(l), u32(m), u32(z.off)});
-    else
+    if (round == 0) {
+        // Each dispatch overwrites a disjoint range of complete rings.
+        constexpr int batch = 8192;
+        for (int first = 0; first < l; first += batch)
+            run("slot_reset_wide", std::min(batch, l - first) / 128, 1, {x.mtl, c.c.mtl, next.mtl},
+                {u32(l), u32(m), u32(z.off), u32(first)});
+    } else
         reset(x, false, c, z, next);
 #endif
     auto residual = [&](System &s) {

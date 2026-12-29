@@ -10,7 +10,11 @@ set "flags=-std=c++20 -O3 -march=native -fopenmp -fno-strict-aliasing -D_CRT_SEC
 set "objs=blake3.o blake3_dispatch.o blake3_portable.o blake3_avx2_x86-64_unix.o blake3_sse41_x86-64_unix.o -lbcrypt"
 if "%1"=="kernels" goto kernels
 clang -O3 -march=native -DBLAKE3_NO_SSE2 -DBLAKE3_NO_AVX512 -c blake3.c blake3_dispatch.c blake3_portable.c blake3_avx2_x86-64_unix.S blake3_sse41_x86-64_unix.S || exit /b 1
-clang++ %flags% -DCHECK_ONLY main.cpp %objs% -o check.exe || exit /b 1
+set "OMP_NUM_THREADS=8"
+clang++ %flags% -DCHECK_ONLY -DRV_RUNS cap_keys.cpp %objs% -o cap_keys.exe || exit /b 1
+cap_keys.exe > cap_keys.bin || exit /b 1
+clang -DRV_RUNS -c cap_keys.S -o cap_keys.o || exit /b 1
+clang++ %flags% -DCHECK_ONLY -DCAP_EMBEDDED main.cpp cap_keys.o %objs% -o check.exe || exit /b 1
 clang++ %flags% -I"%CUDA%\include" main.cpp %objs% -L"%CUDA%\lib\x64" -lcuda -o rv.exe || exit /b 1
 if "%1"=="host" exit /b 0
 :kernels

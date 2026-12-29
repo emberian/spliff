@@ -1,5 +1,5 @@
 #pragma once
-// Separate dual-CRT diagnostic. One CTA owns two columns and retains
+// Dual-CRT commitment. One CTA owns four columns and retains
 // their 256 packed rings in shared memory across both primes.
 constexpr int Rank = K == 256 ? 7 : 8;
 struct Shoup {
@@ -11,7 +11,7 @@ __constant__ Shoup tw[512];
 FN W red(W v, W p) { return min(v, v - p); }
 FN W shoup(W v, Shoup a, W p) { return red(v * a.w - __umulhi(v, a.s) * p, p); }
 ENTRY b4Image(const W *w, const W *compressed, W *out) {
-    constexpr int cols = 2;
+    constexpr int cols = 4;
     __shared__ W bits[cols][2048];
     int f = threadIdx.x, lane = f % 32, group = f / 32;
     int col = blockIdx.x * cols;
@@ -63,14 +63,19 @@ ENTRY b4Image(const W *w, const W *compressed, W *out) {
                 W s = compressed[((q * 256 + r) * Rank + h) * 256 + f];
                 Shoup k{__umulhi(s, p) + W(s != 0), s};
 #pragma unroll
-                for (int j = 0; j < cols; ++j)
-                    acc[j][h] = red(acc[j][h] + shoup(x[j], k, p), p);
+                for (int j = 0; j < cols; ++j) {
+                    // The unreduced Shoup product is below 2p. On carry,
+                    // adding 2^32 - 2p cannot overflow a second time.
+                    W v = x[j] * k.w - __umulhi(x[j], k.s) * p;
+                    W y = acc[j][h] + v;
+                    acc[j][h] = y + (y < v ? W(0) - 2 * p : 0);
+                }
             }
         }
 #pragma unroll
         for (int j = 0; j < cols; ++j)
 #pragma unroll
             for (int h = 0; h < Rank; ++h)
-                out[((col + j) * 2 * Rank + q * Rank + h) * 256 + f] = acc[j][h];
+                out[((col + j) * 2 * Rank + q * Rank + h) * 256 + f] = red(red(acc[j][h], p), p);
     }
 }

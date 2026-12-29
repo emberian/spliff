@@ -70,10 +70,11 @@ struct Buffer {
     CUdeviceptr p = 0;
     Context *owner{};
     size_t bytes = 0;
+    bool owned = false;
     Buffer() = default;
     Buffer(const Buffer &) = delete;
     ~Buffer() {
-        if (p)
+        if (owned)
             cuMemFree(p);
     }
     void alloc(Context &ctx, size_t n) {
@@ -86,8 +87,15 @@ struct Buffer {
             // Leave room for driver allocations, even on a busy GPU.
             require(n + (512ull << 20) < avail, "device memory budget");
             driver(cuMemAlloc(&p, n));
+            owned = true;
             ctx.allocated += n;
         }
+    }
+    void view(const Buffer &base, size_t off, size_t n) {
+        CHECK(!bytes && n);
+        p = base.at(off, n);
+        owner = base.owner;
+        bytes = n;
     }
     CUdeviceptr at(size_t off, size_t n) const {
         CHECK(p && off <= bytes && n <= bytes - off);
@@ -184,8 +192,7 @@ struct Gpu : Context, pcs::Device {
         size_t packed = size_t(K) * pitch / 8, leaves = (size_t(1) << s.bits) * (K / 256);
         io.alloc(*this, s.iosize() * sizeof(u16));
         driver(cuMemAllocHost(reinterpret_cast<void **>(&planes), io.bytes));
-        for (auto buf : {&w, &v, &slice})
-            buf->alloc(*this, packed);
+        size_t stage = leaves * sizeof(Pair);
         int cols = K * blocks;
         int entries = cols * (CW + R + D * 12) + 2 * K * K + 8 * H;
         for (int step = 1; step < last; step++) {
@@ -211,14 +218,25 @@ struct Gpu : Context, pcs::Device {
                 liftKeys[step].put(key.data() + j, std::min(capacity, (key.size() - j) * 8), j * 8);
         }
         installB4(*maps[0].b4);
-        a.alloc(*this, leaves * sizeof(Pair));
-        b.alloc(*this, a.bytes);
+        // The large buffer first holds stage-one planes and folded columns.
+        // Its low end is the output of the first leaf and bridge reductions.
+        // sideWeights runs only after the last W/Z read. From there the
+        // cascade owns the entire buffer, including the two in-place folds.
+        size_t folded = size_t(T) * pitch * 4;
+        size_t off = stage / 2;
+        b.alloc(*this, std::max(leaves * sizeof(Pair), off + 3 * packed + 2 * folded));
+        for (auto buf : {&w, &v, &slice, &z, &vf}) {
+            buf->view(b, off, buf == &z || buf == &vf ? folded : packed);
+            off += buf->bytes;
+        }
+        // Largest use is a 64-bit forward transform of the first layer
+        // or the pairs left after three folds (six bytes per input digit).
+        a.alloc(*this, std::max({stage, 2 * layer[1].bytes, leaves * sizeof(Pair) / 4,
+                                 (size_t(1) << terms) * sizeof(Pair)}));
         partial.alloc(*this, 8192 * sizeof(Round));
         driver(cuMemHostAlloc(reinterpret_cast<void **>(&messages), 32 * sizeof(Round),
                               CU_MEMHOSTALLOC_DEVICEMAP));
         driver(cuMemHostGetDevicePointer(&mapped, messages, 0));
-        for (auto buf : {&z, &vf})
-            buf->alloc(*this, size_t(T) * pitch * 4);
         raw.alloc(*this, R * H / 4);
         y.alloc(*this, R * K * blocks * 4);
         g.alloc(*this, K * K * 4);
@@ -233,10 +251,19 @@ struct Gpu : Context, pcs::Device {
         values.alloc(*this, 96 << 20);
         sync();
 #ifdef CUDA_R36_CAP
+        // Prefix commits use the cap's private buffers. The dual tensors
+        // are first needed after the last synchronous prefix and lift readback.
         if (!getenv("SPLIFF_CPU_CAP"))
-            capDevice = std::make_unique<compact36::Device>(module, dispatchMs);
+            capDevice = std::make_unique<compact36::Device>(
+                module, dispatchMs, a.at(0, 8 * compact36::Device::bytes));
 #endif
-        printf("DEVICE,%zu\n", allocated);
+    }
+    size_t deviceBytes() const {
+#ifdef CUDA_R36_CAP
+        if (capDevice)
+            return allocated + capDevice->allocated();
+#endif
+        return allocated;
     }
     void installB4(const Key &key) {
         vector<u32> ordered(key.compressed.n);
@@ -433,16 +460,17 @@ struct Gpu : Context, pcs::Device {
         CHECK(size_t(len) * 8 <= a.bytes && size_t(count) * chunks * 8 <= values.bytes &&
               size_t(count) * 8 <= imagesBuf.bytes && len % 128 == 0);
         run("qForward", len / 128, 64, x, a.p);
-        run("qMac", {count / 128, chunks}, 128, a.p, keys[step].p, values.p, rings, count);
+        run("qMac", {ceildiv(n, 4) * (width / 128), chunks}, 128, a.p, keys[step].p,
+            values.p, rings, count);
         run("qInverse", count / 256, 128, values.p, imagesBuf.p, count, chunks);
     }
     void images(int step, int off, int n, int dst, vector<pcs::Image> &rawImages) override {
         using namespace pcs;
         if (!step) {
-            CHECK(!off && !dst && n == K * blocks && n * CW % H == 0 && size_t(n) * CW * 4 <= a.bytes);
+            CHECK(!off && !dst && n == K * blocks && n % 4 == 0 && n * CW % H == 0 && size_t(n) * CW * 4 <= a.bytes);
             timed([&] {
                 run("interleaveB4", n * 1024 / 256, 256, w.p, slice.p);
-                run("b4Image", n / 2, 256, slice.p, b4Key.p, a.p);
+                run("b4Image", n / 4, 256, slice.p, b4Key.p, a.p);
                 run("inverseB4", n * CW / 256, 128, a.p, inverse.p, layer[1].at(0, size_t(n) * CW * 4));
             });
             return;
@@ -548,7 +576,9 @@ struct Gpu : Context, pcs::Device {
     void sideWeights(int dst, const vector<F> &weights, int ng, F expected) override {
         int ny = blocks * K * R, fixed = 3 * K + blocks + R + 2, tail = weights.size() - fixed,
             len = ny + 2 * ng + tail;
-        b.clear(0, (dst + pcs::ceildiv(len, H) * H) * sizeof(F));
+        // imageWeights overwrites every B4 entry before the sumcheck.
+        CHECK(dst == blocks * K * CW);
+        b.clear(dst * sizeof(F), pcs::ceildiv(len, H) * H * sizeof(F));
         auto q = b.at(dst * sizeof(F), len * sizeof(F));
         params.put(weights.data(), fixed * sizeof(F));
         b.put(weights.data() + fixed, tail * sizeof(F), (dst + ny + 2 * ng) * sizeof(F));
@@ -612,7 +642,9 @@ struct Gpu : Context, pcs::Device {
         int size = imageWidth(step - 1), nd = imageDigits(step);
         bool final = step == last;
         int rows = final ? active : h, padded = std::bit_ceil(unsigned(rows));
-        CHECK(size_t(padded) * cols * (final ? sizeof(Pair) : sizeof(F)) <= a.bytes);
+        CHECK(size_t(padded) * cols * sizeof(F) <= b.bytes);
+        if (final)
+            CHECK(size_t(padded) * cols * sizeof(Pair) <= a.bytes);
         int first = step == 1 ? prev.ev : 0;
         b.clear(first * h * sizeof(F), (cols - first) * h * sizeof(F));
         b.upload(reset, prev.z * h * sizeof(F));
@@ -648,7 +680,12 @@ struct Gpu : Context, pcs::Device {
     vector<Pair> linear(int len, int count, const std::function<F(Round)> &consume) override {
         Buffer *in = &a, *out = &b;
         int digits = std::exchange(digitLayer, 0);
-        CHECK(size_t(len) * (digits ? sizeof(F) : sizeof(Pair)) <= a.bytes);
+        int bit = 0;
+        if (digits) {
+            CHECK(count >= 3 && len % 4096 == 0 && size_t(len) * sizeof(F) <= b.bytes &&
+                  size_t(len / 8) * sizeof(Pair) <= a.bytes);
+        } else
+            CHECK(size_t(len) * sizeof(Pair) <= a.bytes);
         driver(cuEventRecord(start, stream));
         while (count > 0 && len > 256) {
             --count;
@@ -657,10 +694,11 @@ struct Gpu : Context, pcs::Device {
             // memory. The host reads them only after the producing event.
             int size = groups > 32 ? pcs::ceildiv(groups, 512) : groups;
             auto dst = groups > 32 ? partial.p : mapped;
-            if (digits) {
-                CHECK(len % 1024 == 0 && size_t(len) * sizeof(F) <= b.bytes);
+            if (digits && !bit)
                 run("digitRound", groups, 128, layer[digits].p, b.p, dst, len);
-            } else
+            else if (digits)
+                run("ringRound", groups, 128, b.p, dst, len, 64 << bit);
+            else
                 run("reducePairs", groups, 128, in->p, dst, len);
             if (groups > 32)
                 run("aggregate", size, 128, partial.p, mapped, groups);
@@ -675,9 +713,14 @@ struct Gpu : Context, pcs::Device {
             // consume absorbs the message before deriving the next point.
             F r = consume(msg);
             driver(cuEventRecord(start, stream));
-            if (digits) {
-                run("digitInterpolate", len / 1024, 128, layer[digits].p, b.p, a.p, r,
-                    pcs::height[digits]);
+            if (digits && bit == 0) {
+                run("digitInterpolate", next / 128, 128, layer[digits].p, b.p, r);
+                ++bit;
+            } else if (digits && bit == 1) {
+                run("ringInterpolate", next / 128, 128, b.p, r);
+                ++bit;
+            } else if (digits) {
+                run("ringTranspose", next / 512, 128, b.p, a.p, r, pcs::height[digits]);
                 digits = 0;
             } else {
                 run("interpolate", pcs::ceildiv(next, 128), 128, in->p, out->p, r, len);

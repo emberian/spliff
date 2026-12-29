@@ -22,24 +22,37 @@ def report(root):
             raise ValueError(f"known-answer mismatch for {name}")
     groups, checks = defaultdict(list), defaultdict(list)
     metrics = None
+    allocation = None
     with (root / "runs.csv").open(newline="") as f:
         for row in csv.reader(f):
             if not row:
                 continue
             if row[0] == "DEVICE":
-                allocated = int(row[1])
+                base, allocated = map(int, row[1:])
+                if not 0 < base <= allocated <= 5_800_000_000:
+                    raise ValueError("invalid allocation counters")
+                allocation = base, allocated
             elif row[0] == "FIELDS":
                 fields = row
-            elif row[0] == "RUN" and int(row[4]) > 0:
+            elif row[0] == "RUN":
+                if allocation is None:
+                    raise ValueError("missing per-proof allocation counters")
+                base, allocated = allocation
+                allocation = None
+                if int(row[4]) == 0:
+                    continue
                 data = dict(zip(fields, row, strict=True))
                 key = tuple(row[1:4])
                 work, k, arm = key
                 path = root / f"{k}-{work}-{row[4]}.{arm}.proof"
                 size = path.stat().st_size
-                if not 0 < size == int(data["bytes"]) < 524288:
+                if not 0 < size == int(data["bytes"]) <= 115_000:
                     raise ValueError(f"wire size mismatch for {key}")
+                if not 1 <= int(data["attempts"]) <= 65536:
+                    raise ValueError(f"invalid attempt count for {key}")
                 data["digest"] = hashlib.sha256(path.read_bytes()).digest()
-                data["base_device_bytes"] = allocated
+                data["base_device_bytes"] = base
+                data["device_bytes"] = allocated
                 data["bridge_outer"] = float(data["bridge"]) + float(data["outer"])
                 data["gpu_bridge_outer"] = float(data["gpu_bridge"]) + float(data["gpu_outer"])
                 data["gpu_total"] = sum(float(data[n]) for n in fields if n.startswith("gpu_"))
@@ -65,8 +78,8 @@ def report(root):
     writer = csv.writer(sys.stdout, lineterminator="\n")
     writer.writerow(["work", "K", "arm", "b4_rank", "q36_rank", "q36_degree", "q36_modulus",
                      "leaf_rank", "bytes", "min_bytes", "max_bytes",
-                     "base_device_bytes", "trials", "verify_n", "verify", "verify_max", "verify_ge10",
-                     *metrics, "total_min", "total_max", "records_per_s",
+                     "base_device_bytes", "device_bytes", "trials", "verify_n", "verify", "verify_max", "verify_ge10",
+                     *metrics, "attempts_sum", "attempts_max", "total_min", "total_max", "records_per_s",
                      "live_gbit_s", "padded_gbit_s"])
     for key in expected:
         rows, times = groups[key], checks[key]
@@ -82,13 +95,16 @@ def report(root):
         unit = int(arity) * 65536
         padded = ((live + unit - 1) // unit) * unit
         totals = [float(r["total"]) for r in rows]
+        attempts = [int(r["attempts"]) for r in rows]
         median = statistics.median(totals)
         writer.writerow([*key, 7 if key[1] == "256" else 8, 20, 64, 2**36 - 303,
                          27, statistics.median(sizes), min(sizes), max(sizes),
-                         rows[0]["base_device_bytes"], len(rows), len(times),
+                         max(r["base_device_bytes"] for r in rows),
+                         max(r["device_bytes"] for r in rows), len(rows), len(times),
                          f"{statistics.median(times):.4f}", f"{max(times):.4f}",
                          sum(t >= 10 for t in times),
                          *(f"{statistics.median(float(r[m]) for r in rows):.6f}" for m in metrics),
+                         sum(attempts), max(attempts),
                          f"{min(totals):.6f}", f"{max(totals):.6f}", f"{records * 1000 / median:.1f}",
                          f"{live / (median * 1e6):.4f}", f"{padded / (median * 1e6):.4f}"])
 

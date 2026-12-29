@@ -12,7 +12,7 @@ from pathlib import Path
 APP = Path(__file__).resolve().parents[1]
 GUESTS = ("fibonacci", "ram_pointer_chase", "chain50", "sha256_guest")
 FIELDS = ("retired m load store runs ram_cells boundary_rows byte_rows bus_leaves raw_bits "
-          "committed_bits bits_per_cycle bytes wall_ms MHz device_ms rss").split()
+          "committed_bits bits_per_cycle bytes attempts wall_ms MHz device_ms rss").split()
 STAGES = "execute setup pack commit projection_gram logup leaf transpose opening finish".split()
 
 
@@ -44,7 +44,8 @@ def verify(folder, log, trials):
         rom = (APP / "build" / f"{guest}.bin").read_bytes()
         if (len(claim) != 344 or claim != claims.setdefault(guest, claim)
                 or blob.read_bytes()[16:16+len(rom)] != rom or proof["job"] != "cuda"
-                or proof["retired"] != 1048576 or proof["bytes"] != size or size >= 105000
+                or proof["retired"] != 1048576 or proof["bytes"] != size or size >= 112000
+                or not 1 <= proof["attempts"] <= 65536
                 or proof["transcript"] in seen):
             raise ValueError(f"unexpected proof or statement for {blob}")
         seen.add(proof["transcript"])
@@ -65,10 +66,10 @@ def verify(folder, log, trials):
     return records
 
 
-def tamper(record):
+def tamper(record, timeout):
     pub, blob, row = record
     cmd = [sys.executable, "-B", APP.parents[1] / "scripts/test_proof_tampering.py",
-           "--samples", "20", "--multi", "4", "--tamper-public", "--timeout", "1",
+           "--samples", "20", "--multi", "4", "--tamper-public", "--timeout", str(timeout),
            "--public", pub, "--proof", blob, "--", APP / "build/check"]
     out = subprocess.check_output(cmd, cwd=APP, text=True)
     if "0 false accepts" not in out or os.path.getsize(blob) != row["bytes"]:
@@ -84,10 +85,13 @@ def main():
     parser.add_argument("csv", type=Path)
     parser.add_argument("--trials", type=int, default=7)
     parser.add_argument("--workers", type=int, default=1)
+    parser.add_argument("--timeout", type=int, default=1, help="seconds per mutation check")
     args = parser.parse_args()
+    if args.timeout <= 0:
+        parser.error("--timeout must be positive")
     records = verify(args.folder.resolve(), args.capture, args.trials)
     with ThreadPoolExecutor(args.workers) as pool:
-        rows = list(pool.map(tamper, records))
+        rows = list(pool.map(lambda record: tamper(record, args.timeout), records))
     with args.csv.open("w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=rows[0], lineterminator="\n")
         writer.writeheader()

@@ -244,6 +244,7 @@ unsafe extern "C" {
 
 struct Verified {
     slot: u64,
+    columns: u8,
     carried: Certificate,
     same_slot: Option<Certificate>,
 }
@@ -273,7 +274,7 @@ fn verify(mut h: &[u8], body: &[u8]) -> Check<Verified> {
         "header",
     )?;
     let mut s = body;
-    check(take(&mut s, 8)? == wire::MAGIC, "expected SLDGR v6")?;
+    check(take(&mut s, 8)? == wire::MAGIC, "expected SLDGR v7")?;
     // Separate the bounded marker records before the expensive checks so
     // signature verification can overlap the CPU polynomial opening.
     fn record<'a>(s: &mut &'a [u8]) -> Check<&'a [u8]> {
@@ -321,6 +322,7 @@ fn verify(mut h: &[u8], body: &[u8]) -> Check<Verified> {
         sigs >= count && sha(&[&inner, lattice]) == bank,
         "bank hash",
     )?;
+    check(wire::valid_size(s, body.len()), "opening profile or size")?;
     let digest = wire::binding(header, &body[..body.len() - s.len()]);
     let (carried, same_slot) = std::thread::scope(|scope| {
         let auth = scope.spawn(move || -> Check<_> {
@@ -358,6 +360,7 @@ fn verify(mut h: &[u8], body: &[u8]) -> Check<Verified> {
     })?;
     Ok(Verified {
         slot,
+        columns: s[wire::PROFILE],
         carried,
         same_slot,
     })
@@ -386,6 +389,8 @@ fn main() {
             "finality":{"carried":v.carried.report(),"same_slot":v.same_slot.as_ref().map(Certificate::report)},
             "same_slot_finality":v.same_slot.is_some(),
             "muldiv_arithmetic_proven":true,"poh_transitions_proven":true,"transaction_signatures_proven":false,
+            "terminal_columns":v.columns,"sbpf_step_rows_proven":true,"memory_intervals_proven":true,
+            "blake3_compressions_proven":true,"edwards_membership_proven":true,
             "execution_proven":false,"bls_proven":true,"verify_ms":t.elapsed().as_secs_f64()*1000.})
         ),
         Err(e) => {
@@ -459,7 +464,7 @@ mod tests {
     // Run on fresh files produced by bench.py. Hold the transcript binding
     // constant to exercise the scalar equations independently of rehashing.
     #[test]
-    #[ignore = "requires both freshly generated SLDGR v6 files"]
+    #[ignore = "requires both freshly generated SLDGR v7 files"]
     fn packed_public_equations() {
         let dir = std::path::PathBuf::from(env::var_os("SLOT_TEST_DIR").unwrap());
         let mut files = Vec::new();
@@ -468,10 +473,10 @@ mod tests {
             let body = std::fs::read(dir.join(format!("{slot}.spliff"))).unwrap();
             let v = verify(&header, &body).unwrap();
             let mut obsolete = body.clone();
-            obsolete[5] = 5;
+            obsolete[5] = 6;
             assert!(matches!(
                 verify(&header, &obsolete),
-                Err("expected SLDGR v6")
+                Err("expected SLDGR v7")
             ));
             let mut s = &body[8..];
             let shreds = wire::Shreds::new(&header, s).unwrap();
@@ -498,29 +503,30 @@ mod tests {
             let mut changed = wire::Claim::new(shreds, digest, count, cu, sigs, pre, post);
             changed.first_chain[31] ^= 1;
             assert!(!unsafe { slot_verify_rows(&changed, s.as_ptr(), s.len()) });
-            // The two masked transcripts follow the 36-byte dimensions
-            // and context, then the first packed R36 root.
-            let depth = if count == 557 { 15 } else { 16 };
+            let root = wire::PROFILE + 1;
+            let logup = root + 6 * 64 * 36 / 8;
             let fields = |d: usize| 2 + 4 * d + d * (d - 1);
-            let account = 36 + 6 * 64 * 36 / 8;
-            let byte = account + 23 * fields(depth);
-            let product = byte + 23 * fields(17);
-            // Product batch sends an initial field, eight two-field
-            // rounds and a pair. MulDiv follows with its own pads.
-            let muldiv = product + 23 * (1 + 8 * 2 + 2);
+            let product = logup + 23 * fields(if count == 557 { 25 } else { 23 });
+            let masked = |rounds: usize| 23 * (1 + rounds * 2 + 2);
+            let muldiv = product + masked(7);
+            let curve = muldiv + masked(if count == 557 { 20 } else { 19 });
             let reject = |bad: &[u8]| {
                 let claim = wire::Claim::new(shreds, digest, count, cu, sigs, pre, post);
                 assert!(!unsafe { slot_verify_rows(&claim, bad.as_ptr(), bad.len()) });
             };
+            let mut swapped = s.to_vec();
+            swapped[wire::PROFILE] = if v.columns == 5 { 2 } else { 5 };
+            reject(&swapped);
             for offset in [
-                36,
-                account,
-                account + 6 * 23,
-                byte,
-                byte + 6 * 23,
+                wire::PROFILE,
+                root,
+                logup,
+                logup + 6 * 23,
                 product,
                 muldiv,
                 muldiv + 3 * 23,
+                curve,
+                curve + 3 * 23,
             ] {
                 let mut bad = s.to_vec();
                 bad[offset] ^= 1;
@@ -530,11 +536,11 @@ mod tests {
             // Q36. The 184th bit of a tight Fp3 must be zero.
             let mut bad = s.to_vec();
             let q = (1_u64 << 36) - 303;
-            bad[36..40].copy_from_slice(&q.to_le_bytes()[..4]);
-            bad[40] = (bad[40] & 0xf0) | ((q >> 32) as u8);
+            bad[root..root + 4].copy_from_slice(&q.to_le_bytes()[..4]);
+            bad[root + 4] = (bad[root + 4] & 0xf0) | ((q >> 32) as u8);
             reject(&bad);
             let mut bad = s.to_vec();
-            bad[account + 22] |= 0x80;
+            bad[logup + 22] |= 0x80;
             reject(&bad);
             let mut bad = s.to_vec();
             bad.push(0);

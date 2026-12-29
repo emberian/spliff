@@ -1,5 +1,13 @@
 // Uniform slot matrices. Index by (key, row, absolute ring) so long
 // columns do not repeat. Cache only public polynomials.
+struct KeyRows {
+    u64 start, n, rank;
+};
+#ifdef CAP_EMBEDDED
+extern "C" const KeyRows cap_directory[128];
+extern "C" const Slots cap_rows[];
+static_assert(sizeof(KeyRows) == 24 && sizeof(Slots) == 512);
+#endif
 struct Key {
     using Row = vector<Slots>;
     vector<std::shared_ptr<Row>> rows;
@@ -43,6 +51,15 @@ struct Key {
     }
     const Slots &cached_slots(int r, int k) const { return (*rows[k])[r]; }
     void expand(int k, int r, u64 *out) const {
+#ifdef CAP_EMBEDDED
+        if (unsigned(id) < 128) {
+            auto map = cap_directory[id];
+            if (unsigned(k) < map.rank && unsigned(r) < map.n) {
+                std::memcpy(out, cap_rows + map.start + r * map.rank + k, sizeof(Slots));
+                return;
+            }
+        }
+#endif
         auto s = generate(id, k, r);
         std::memcpy(out, s.data(), 64 * sizeof(u64));
     }
@@ -75,6 +92,7 @@ void spark_noise(i64 *v, size_t n, int threes, int twos, const u8 *seed) {
         for (size_t i = 0; i < n; ++i)
             v[i] = 2 * v[i] + g.sample_base_sigma8();
 }
-bool spark_accept(const i64 *v, const i64 *delta, size_t n, u64 var, u64 num, u64 den) {
-    return CdtGaussianSampler(secret()).accept_shifted(v, delta, n, var, num, den);
+bool spark_accept(const i64 *v, const i64 *delta, size_t n, u64 var) {
+    static_assert(LogM == 289 && LogMDen == 288);
+    return CdtGaussianSampler(secret()).accept_shifted(v, delta, n, var);
 }

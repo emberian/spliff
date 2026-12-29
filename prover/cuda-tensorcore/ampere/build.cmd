@@ -12,11 +12,18 @@ set "objs=public_hash.o blake3_dispatch.o blake3_portable.o blake3_avx2_x86-64_u
 if "%1"=="gpu" goto gpu
 if "%1"=="kernels" goto kernels
 clang -O3 -march=native -DBLAKE3_NO_SSE2 -DBLAKE3_NO_AVX512 -c public_hash.c blake3_dispatch.c blake3_portable.c blake3_avx2_x86-64_unix.S blake3_sse41_x86-64_unix.S || exit /b 1
+set "cap="
+if exist compact36.hpp (
+    clang++ %flags% -DARITY=256 cap_keys.cpp %objs% -o cap_keys.exe || exit /b 1
+    cap_keys.exe > cap_keys.bin || exit /b 1
+    clang -c cap_keys.S -o cap_keys.o || exit /b 1
+    set "cap=-DCAP_EMBEDDED cap_keys.o"
+)
 for %%k in (256 1024) do (
     clang++ %flags% -DARITY=%%k parameters.cpp %objs% -o parameters.exe || exit /b 1
     parameters.exe > build\parameters.bin || exit /b 1
     clang -c params.S -o params%%k.o || exit /b 1
-    clang++ %flags% -DARITY=%%k -DVERIFIER_ONLY main.cpp params%%k.o %objs% -o verify%%k.exe || exit /b 1
+    clang++ %flags% -DARITY=%%k -DVERIFIER_ONLY %cap% main.cpp params%%k.o %objs% -o verify%%k.exe || exit /b 1
 )
 if "%1"=="verify" exit /b 0
 :gpu

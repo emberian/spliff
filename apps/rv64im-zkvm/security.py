@@ -34,7 +34,8 @@ def layout():
     check((cap.Root, cap.Blind, cap.Base, cap.Planes, cap.Small) == (6, 23, 149, 5, 42), 'prefix')
     check((cap.LeafRank, cap.LeafSecret, cap.ColumnOp) == (27, 24, 289), 'leaf')
     check(cap.cols == [32, 12, 6, 4, 3] and cap.ranks == [5, 5, 5, 5, 27], 'hop keys')
-    check(cap.planes == [3, 2, 2, 2, 0] and (cap.Wide, cap.WideDen) == (7, 2), 'schedule')
+    check(cap.planes == [3, 2, 2, 2, 0] and (cap.Wide, cap.WideDen) == (12, 1), 'schedule')
+    check('static_assert(LogM == 289 && LogMDen == 288)' in source, 'rejection factor')
     check('3 * total <= 4 * u128(z.size()) * var' in source and 'sq > 196 * u128(var)' in source,
           'reader response bounds')
     outer = (HERE / 'outer.hpp').read_text().split('#ifdef RV_RUNS', 1)[1].split('#elif', 1)[0]
@@ -85,7 +86,8 @@ def main():
                           ('step', 'rings', 'm', 'h', 'n', 'rank', 'next', 'var', 'shift', 'threes', 'twos')),
                       f'runtime mismatch at hop {want["step"]}')
         leaf = hops[-1]
-        check(leaf['shift'] * cap.Wide**2 <= leaf['var'] * cap.WideDen**2, 'shift bound')
+        check(144 * leaf['shift'] <= leaf['var'], 'shift bound')
+        check(196 * leaf['var'] < ((2**36 - 303) // 2)**2, 'coordinate wrap')
         check(leaf['n'] * leaf['var'] <= reference['n'] * reference['var'], 'response bound')
         print(f"{rings} rings, {leaf['n'] * 64} response coordinates, variance {leaf['var']}")
     print('PASS parameter and norm regression. The 135-bit PQ target remains uncertified.')
