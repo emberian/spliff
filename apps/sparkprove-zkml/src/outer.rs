@@ -395,7 +395,15 @@ impl Carry {
             for (u, &a) in w.iter().zip(&root.image) {
                 f.v += u.scale(a);
             }
-            RootKey::new(root.label, root.n).adjoint(&w, &mut f.t[off..off + root.n], true);
+            if tr.proving {
+                RootKey::new(root.label, root.n).adjoint(&w, &mut f.t[off..off + root.n], true);
+            } else {
+                RootKey::verifier(root.label, root.n).adjoint(
+                    &w,
+                    &mut f.t[off..off + root.n],
+                    true,
+                );
+            }
             if root.label != "weights" {
                 fresh.push((w, f.v - before));
             }

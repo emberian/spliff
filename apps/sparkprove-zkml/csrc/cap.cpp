@@ -183,14 +183,15 @@ struct Dot {
 // Stream matrix rows directly into slot accumulators. The singleton
 // response has a much larger range than a digit and stays all-integer.
 template <typename T>
-Image commit(int id, const T *x, int m, int h, int rank, bool sparse) {
-    const Key matrix(id, h, rank);
+Image commit(int id, const T *x, int m, int h, int rank, bool sparse, bool cache_pages = true) {
+    const Key matrix(id, h, cache_pages ? rank : 0);
     const int workers = std::min(12, h), width = m * rank * 8;
     vector<Vec> parts(workers, Vec(width));
     par_for(workers, [&](int tid) {
         vector<Dot> sums(width);
         vector<Slots> columns(m);
         vector<int> active(m);
+        u64 raw[64];
         for (int r = tid * h / workers; r < (tid + 1) * h / workers; r++) {
             int count = 0;
             for (int j = 0; j < m; j++) {
@@ -205,12 +206,23 @@ Image commit(int id, const T *x, int m, int h, int rank, bool sparse) {
             }
             if (!count)
                 continue;
-            for (int k = 0; k < rank; k++) {
-                const Slots &sl = matrix.cached_slots(r, k);
-                for (int i = 0; i < count; i++) {
-                    const int j = active[i];
-                    for (int s = 0; s < 8; s++)
-                        sums[(j * rank + k) * 8 + s].add(columns[j][s], sl[s].c.data());
+            if (cache_pages) {
+                for (int k = 0; k < rank; k++) {
+                    const Slots &sl = matrix.cached_slots(r, k);
+                    for (int i = 0; i < count; i++) {
+                        const int j = active[i];
+                        for (int s = 0; s < 8; s++)
+                            sums[(j * rank + k) * 8 + s].add(columns[j][s], sl[s].c.data());
+                    }
+                }
+            } else {
+                for (int k = 0; k < rank; k++) {
+                    matrix.expand(k, r, raw);
+                    for (int i = 0; i < count; i++) {
+                        const int j = active[i];
+                        for (int s = 0; s < 8; s++)
+                            sums[(j * rank + k) * 8 + s].add(columns[j][s], raw + 8 * s);
+                    }
                 }
             }
         }
@@ -309,13 +321,14 @@ Alpha coins(const Wire &t, int id, int rank) {
 }
 void project(int id, int n, const Alpha &alpha, K *dst) {
     const int rank = int(alpha.size());
-    const Key matrix(id, n, rank);
+    const Key matrix(id, n);
     par_for(n, [&](int r) {
         Dot dot[8];
+        u64 raw[64];
         for (int k = 0; k < rank; k++) {
-            const Slots &sl = matrix.cached_slots(r, k);
+            matrix.expand(k, r, raw);
             for (int s = 0; s < 8; s++)
-                dot[s].add(alpha[k][s], sl[s].c.data());
+                dot[s].add(alpha[k][s], raw + 8 * s);
         }
         for (int s = 0; s < 8; s++)
             dst[r * 8 + s] = dot[s].value();
@@ -431,7 +444,7 @@ struct Bridge {
             int len = i < count ? stride_r : data_rings - r0;
             int rank = i < count ? Root : FinalRoot;
             bind_alphas[i] = coins(t, i, rank);
-            bind_keys.emplace_back(i, len, rank);
+            bind_keys.emplace_back(i, len);
             const u64 *img = images + i * 64 * Root;
             for (int j = 0; j < rank * 8; j++)
                 f.target = f.target + bind_alphas[i][j / 8][j % 8] * residue(img + 8 * j);
@@ -440,13 +453,14 @@ struct Bridge {
             int i = std::min(count, r / stride_r);
             int local_r = r - i * stride_r;
             Dot dot[8];
+            u64 raw[64];
             const auto &alpha = bind_alphas[i];
             const auto &mat = bind_keys[i];
             const int rank = int(alpha.size());
             for (int k = 0; k < rank; k++) {
-                const Slots &sl = mat.cached_slots(local_r, k);
+                mat.expand(k, local_r, raw);
                 for (int s = 0; s < 8; s++)
-                    dot[s].add(alpha[k][s], sl[s].c.data());
+                    dot[s].add(alpha[k][s], raw + 8 * s);
             }
             for (int s = 0; s < 8; s++)
                 f.q[r * 8 + s] = dot[s].value();
@@ -1168,7 +1182,7 @@ struct Hop : Layout {
             canonical.put_golomb_rice(z.data(), z.size());
             require(canonical.buf.size() == io.in.len - pos &&
                     std::equal(canonical.buf.begin(), canonical.buf.end(), io.in.data + pos));
-            auto c = commit(id, z.data(), 1, n, rank, false);
+            auto c = commit(id, z.data(), 1, n, rank, false, false);
             auto b = evaluate(z.data());
             Hash h = io.tr;
             h.put(d);

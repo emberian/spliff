@@ -203,26 +203,37 @@ fn tie(
     Ok(Mix { a, b, sparse })
 }
 fn bin1_verifier_dot(seed: &[u8; 32], h: usize, jy: &[F], rows: &[F]) -> F {
+    const STRIPE: usize = 1024;
     assert_eq!(jy.len(), 256);
     assert_eq!(rows.len(), h);
-    let tabs: Vec<[F; 256]> = rows.par_chunks_exact(8).map(crate::contract::subsets).collect();
-    let row_bytes = h / 4;
-    (0..256usize)
-        .into_par_iter()
-        .map(|b| {
-            let mut r = blake3::Hasher::new_keyed(seed).finalize_xof();
-            r.set_position((b * row_bytes) as u64);
-            let mut buf = vec![0u8; row_bytes];
-            r.fill(&mut buf);
-            let mut sum = ZERO;
-            for (pair, block16) in buf.chunks_exact(16).enumerate() {
-                let base = pair * 8;
-                for t in 0..8 {
-                    sum += tabs[base + t][block16[t] as usize]
-                        - tabs[base + t][block16[8 + t] as usize];
+    assert_eq!(h % 64, 0);
+    let stream = blake3::Hasher::new_keyed(seed).finalize_xof();
+    rows.par_chunks(STRIPE)
+        .enumerate()
+        .map(|(i, stripe)| {
+            let tabs: Vec<_> = stripe.chunks_exact(8).map(crate::contract::subsets).collect();
+            let mut reader = stream.clone();
+            let mut buf = [0u8; STRIPE / 4];
+            let used = &mut buf[..stripe.len() / 4];
+            let mut total = ZERO;
+            for (b, &weight) in jy.iter().enumerate() {
+                reader.set_position(((b * h + i * STRIPE) / 4) as u64);
+                reader.fill(used);
+                let mut plus = [0u128; 3];
+                let mut minus = [0u128; 3];
+                for (group, masks) in tabs.chunks_exact(8).zip(used.chunks_exact(16)) {
+                    for j in 0..8 {
+                        let a = group[j][masks[j] as usize];
+                        let b = group[j][masks[j + 8] as usize];
+                        for k in 0..3 {
+                            plus[k] += a.0[k] as u128;
+                            minus[k] += b.0[k] as u128;
+                        }
+                    }
                 }
+                total += weight * (F(plus.map(reduce_u128)) - F(minus.map(reduce_u128)));
             }
-            jy[b] * sum
+            total
         })
         .reduce(|| ZERO, |a, b| a + b)
 }

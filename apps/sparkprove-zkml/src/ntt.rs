@@ -466,8 +466,10 @@ impl RootKey {
             )
     }
     pub fn adjoint(&self, w: &[F], dest: &mut [F], parallel: bool) {
+        let generated;
         let base_a: &[u64] = if self.base.a.is_empty() {
-            panic!("RootKey::adjoint requires expanded base key");
+            generated = matrix(&self.base.seed, self.base.n * RANK);
+            &generated
         } else {
             &self.base.a
         };
@@ -545,45 +547,66 @@ impl RootKey {
         }
         let total_words = block_rings * C;
         let stripes = total_words.div_ceil(8192);
+        let workers = rayon::current_num_threads().max(1).min(stripes);
+        let per_worker = stripes.div_ceil(workers);
         let seed = self.base.seed;
         let middle_ref = &middle;
-        let [u0, v0, u1, v1] = (0..stripes)
+        let [u0, v0, u1, v1] = (0..workers)
             .into_par_iter()
-            .map(|s_idx| {
-                let st = s_idx * 8192;
-                let en = (st + 8192).min(total_words);
-                let child = blake3::keyed_hash(&seed, &(s_idx as u64).to_le_bytes());
-                let mut rng = Coins::new(child.as_bytes());
-                let mut acc = vec![[[0u128; 3]; 4]; C];
-                let mut pos = st;
-                while pos < en {
-                    let i = pos / C;
-                    let j_st = pos % C;
-                    let l = (C - j_st).min(en - pos);
-                    let bucket = (usize::from(i >= split) << 1) | usize::from(i >= short);
-                    let [m0, m1, m2] = middle_ref[(start + i) % B].0.map(u128::from);
-                    if (m0 | m1 | m2) == 0 {
-                        for _ in 0..l {
-                            let _ = rng.base();
-                        }
-                    } else {
-                        for a in &mut acc[j_st..j_st + l] {
-                            let x = rng.base() as u128;
-                            a[bucket][0] += m0 * x;
-                            a[bucket][1] += m1 * x;
-                            a[bucket][2] += m2 * x;
-                        }
-                    }
-                    pos += l;
-                }
+            .map(|tid| {
+                let s0 = tid * per_worker;
+                let s1 = (s0 + per_worker).min(stripes);
                 let mut out: [Vec<F>; 4] = std::array::from_fn(|_| vec![ZERO; C]);
-                for j in 0..C {
-                    for b in 0..4 {
-                        let a = acc[j][b];
-                        if (a[0] | a[1] | a[2]) != 0 {
-                            out[b][j] = F(a.map(reduce_u128));
+                if s0 >= s1 {
+                    return out;
+                }
+                let mut acc = vec![[[0u128; 3]; 4]; C];
+                let mut pending = 0usize;
+                let flush = |acc: &mut [[[u128; 3]; 4]], out: &mut [Vec<F>; 4]| {
+                    for j in 0..C {
+                        for b in 0..4 {
+                            let a = acc[j][b];
+                            if (a[0] | a[1] | a[2]) != 0 {
+                                out[b][j] += F(a.map(reduce_u128));
+                                acc[j][b] = [0; 3];
+                            }
                         }
                     }
+                };
+                for s_idx in s0..s1 {
+                    let st = s_idx * 8192;
+                    let en = (st + 8192).min(total_words);
+                    let child = blake3::keyed_hash(&seed, &(s_idx as u64).to_le_bytes());
+                    let mut rng = Coins::new(child.as_bytes());
+                    let mut pos = st;
+                    while pos < en {
+                        let i = pos / C;
+                        let j_st = pos % C;
+                        let l = (C - j_st).min(en - pos);
+                        let bucket = (usize::from(i >= split) << 1) | usize::from(i >= short);
+                        let [m0, m1, m2] = middle_ref[(start + i) % B].0.map(u128::from);
+                        if (m0 | m1 | m2) == 0 {
+                            for _ in 0..l {
+                                let _ = rng.base();
+                            }
+                        } else {
+                            for a in &mut acc[j_st..j_st + l] {
+                                let x = rng.base() as u128;
+                                a[bucket][0] += m0 * x;
+                                a[bucket][1] += m1 * x;
+                                a[bucket][2] += m2 * x;
+                            }
+                        }
+                        pos += l;
+                    }
+                    pending += 1;
+                    if pending == 6 {
+                        flush(&mut acc, &mut out);
+                        pending = 0;
+                    }
+                }
+                if pending > 0 {
+                    flush(&mut acc, &mut out);
                 }
                 out
             })
