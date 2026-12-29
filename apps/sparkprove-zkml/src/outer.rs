@@ -116,7 +116,51 @@ pub struct GramBin1Extra {
     pub gb: Vec<F>,
     pub lin: Vec<F>,
     pub jc: Vec<F>,
+    pub jb: Vec<F>,
     pub jy: Vec<F>,
+}
+impl GramBin1Extra {
+    // Keep the block/image/column factors separate. Materializing all
+    // coefficients here would retain 672 MiB through the first fold.
+    fn projection_value(&self, data: &[i64]) -> F {
+        let stride = self.jb.len() * D;
+        data[8192..][..stride * self.jc.len()]
+            .par_chunks_exact(stride)
+            .zip(&self.jc)
+            .map(|(column, &x)| {
+                let mut value = ZERO;
+                for (block, &z) in column.chunks_exact(D).zip(&self.jb) {
+                    // A signed block sum is at most 4096. Each component
+                    // accumulates at most 256 * 4096 * p before reduction.
+                    let mut sum = [0i128; 3];
+                    for (&y, &v) in self.jy.iter().zip(block) {
+                        for (dst, a) in sum.iter_mut().zip(y.0) {
+                            *dst += i128::from(a) * i128::from(v);
+                        }
+                    }
+                    value += z * F(sum.map(|v| signed((v % i128::from(P)) as i64)));
+                }
+                value * x
+            })
+            .reduce(|| ZERO, |x, y| x + y)
+            * -self.linear
+    }
+    fn add_projection(&self, dst: &mut [F], scale: F) {
+        let stride = self.jb.len() * D;
+        let factor = -scale * self.linear;
+        dst[8192..][..stride * self.jc.len()]
+            .par_chunks_exact_mut(stride)
+            .zip(&self.jc)
+            .for_each(|(column, &x)| {
+                let c = factor * x;
+                for (block, &z) in column.chunks_exact_mut(D).zip(&self.jb) {
+                    let w = c * z;
+                    for (t, &y) in block.iter_mut().zip(&self.jy) {
+                        *t += w * y;
+                    }
+                }
+            });
+    }
 }
 pub struct Form {
     pub t: Vec<F>,
@@ -255,19 +299,30 @@ impl Batch {
         let mask = aux + off;
         let sparse = !tr.options.constant_time_zk;
         let correction = if tr.is_proving() {
-            self.extra
-                .t
-                .par_iter()
-                .zip(roots.last().unwrap().data.par_iter())
-                .with_min_len(4096)
-                .map(|(&u, &x)| {
-                    if sparse {
-                        u.times(x)
-                    } else {
-                        u.scale(signed(x))
-                    }
-                })
-                .reduce(|| ZERO, |a, b| a + b)
+            let data = roots.last().unwrap().data.as_slice();
+            let mut correction = self
+                .extra
+                .sparse
+                .iter()
+                .fold(ZERO, |sum, &(i, v)| sum + v.scale(signed(data[i])));
+            if let Some(gb) = &self.extra.gram_bin1 {
+                correction += gb.projection_value(data);
+            }
+            correction
+                + self
+                    .extra
+                    .t
+                    .par_iter()
+                    .zip(data.par_iter())
+                    .with_min_len(4096)
+                    .map(|(&u, &x)| {
+                        if sparse {
+                            u.times(x)
+                        } else {
+                            u.scale(signed(x))
+                        }
+                    })
+                    .reduce(|| ZERO, |a, b| a + b)
         } else {
             ZERO
         };
@@ -415,6 +470,12 @@ impl Carry {
         for (t, &u) in f.t[self.aux..].iter_mut().zip(&self.extra.t) {
             *t += a * u;
         }
+        for &(i, v) in &self.extra.sparse {
+            f.t[self.aux + i] += a * v;
+        }
+        if let Some(gb) = &self.extra.gram_bin1 {
+            gb.add_projection(&mut f.t[self.aux..], a);
+        }
         let b = rng.f();
         f.v += b * self.target;
         add_mask(&mut f.t[self.mask..], &self.r, b);
@@ -503,7 +564,7 @@ impl Carry {
         while !tail.is_empty() {
             let pos = start % h;
             let len = tail.len().min(h - pos);
-            p.total += a * p.cols[start / h] * sc::dot(&tail[..len], &p.rows[pos..pos + len]);
+            p.total += a * p.cols[start / h] * p.row_dot(pos, &tail[..len]);
             tail = &tail[len..];
             start += len;
         }
@@ -513,24 +574,30 @@ impl Carry {
         if let Some(gb) = &self.extra.gram_bin1 {
             debug_assert_eq!(self.aux % 2, 0);
             let rad2 = ONE - r[0] + r[0].scale(RADIX);
-            let jy_eq = eq(&r[1..9]);
-            let jy_dot = sc::dot(&gb.jy, &jy_eq);
-            let base_pair = self.aux / 2;
-            let mut gram_sum = ZERO;
-            for i in 0..64 {
-                for l in 0..64 {
-                    let mut v = -gb.linear * gb.ga[i] * gb.gb[l];
-                    if i == l {
-                        v -= gb.linear * gb.lin[i];
-                    }
-                    let idx = self.aux + 2 * (64 * i + l);
-                    gram_sum += v * (p.at(idx) + p.at(idx + 1).scale(RADIX));
-                }
+            let col = eq(&r[1..7]);
+            let row = crate::freivalds_zk::Eq::new(&r[7..]);
+            let projected = sc::dot(&gb.gb, &col);
+            let gram = (0..64).fold(ZERO, |sum, i| {
+                let v = gb.ga[i] * projected + gb.lin[i] * col[i];
+                sum + v * row.at(self.aux / 128 + i)
+            });
+            // Layout [column, block, projection]. A non-aligned start
+            // splits the block weights across at most two column weights.
+            let start = (self.aux + 8192) / D;
+            let blocks = gb.jb.len();
+            let cut = 8 + log(blocks);
+            let mid = eq(&r[8..cut]);
+            let high = eq(&r[cut..]);
+            let split = start % blocks;
+            let (left, right) = gb.jb.split_at(blocks - split);
+            let first = start / blocks;
+            let mut cols =
+                sc::dot(left, &mid[split..]) * sc::dot(&gb.jc, &high[first..][..gb.jc.len()]);
+            if split != 0 {
+                cols += sc::dot(right, &mid[..split])
+                    * sc::dot(&gb.jc, &high[first + 1..][..gb.jc.len()]);
             }
-            let hi_r = eq(&r[9..]);
-            let bin1_start = base_pair / 256 + 16;
-            let jc_dot = sc::dot(&gb.jc, &hi_r[bin1_start..bin1_start + gb.jc.len()]);
-            p.total += a * (gram_sum - gb.linear * rad2 * jy_dot * jc_dot);
+            p.total -= a * gb.linear * (rad2 * gram + sc::dot(&gb.jy, &p.low) * cols);
         }
         let b = rng.f();
         f.v += b * self.target;
@@ -549,7 +616,7 @@ impl Carry {
         weight(&mut digit, ONE);
         let radix = sc::dot(&digit, &eq(&r[..2]));
         let lo = eq(&r[2..10]);
-        let hi = eq(&r[10..]);
+        let hi = crate::freivalds_zk::Eq::new(&r[10..]);
         let mut cm: Vec<_> = w
             .iter()
             .enumerate()
@@ -583,7 +650,7 @@ impl Carry {
                     for &(k, sign) in &c.terms {
                         v += row[k].times(sign);
                     }
-                    sum -= hi[self.cm[i] / (4 * D) + j] * v;
+                    sum -= hi.at(self.cm[i] / (4 * D) + j) * v;
                 }
                 let scale = b * self.coeff * ec[i];
                 for q in 0..3 {
@@ -591,19 +658,22 @@ impl Carry {
                     for &(k, s) in &c.terms {
                         v -= rot[q][k].times(s);
                     }
-                    sum += hi[self.eval / (4 * D) + 3 * i + q] * v;
+                    sum += hi.at(self.eval / (4 * D) + 3 * i + q) * v;
                 }
                 sum
             })
             .reduce(|| ZERO, |a, b| a + b);
         let z = self.len - 2 * self.key.n;
         let mut l = eq(&r[1..9]);
-        let hi = eq(&r[9..]);
+        let high = crate::freivalds_zk::Eq::new(&r[9..]);
+        let hi: Vec<_> = (0..self.key.n / D)
+            .map(|i| high.at(z / (2 * D) + i))
+            .collect();
         let radix = ONE - r[0] + r[0].scale(RADIX);
         let ey = sc::dot(&l, &y) * radix;
-        p.total += ey * sc::dot(&hi[z / (2 * D)..][..er.len()], &er);
+        p.total += ey * sc::dot(&hi[..er.len()], &er);
         forward(&mut l);
-        let weighted = self.key.contract(&hi[z / (2 * D)..][..self.key.n / D]);
+        let weighted = self.key.contract(&hi);
         for j in 0..C {
             p.total += w[j] * weighted[j] * l[j % D] * radix;
         }
@@ -627,11 +697,17 @@ impl Carry {
         Ok(cols)
     }
 }
+// For short columns the two extra pairs of deferred roots can cost
+// more bridge rings than the folds remove.
+pub(crate) fn extra_folds(len: usize) -> bool {
+    len > 200_000
+}
 pub(crate) fn hop_shape(len: usize, hop: usize) -> (&'static str, &'static str, usize, usize) {
     let (key_label, root_label) = match hop {
         2 => ("digit hop 2", "digit commitments 2"),
         3 => ("digit hop 3", "digit commitments 3"),
         4 => ("digit hop 4", "digit commitments 4"),
+        5 => ("digit hop 5", "digit commitments 5"),
         _ => unreachable!(),
     };
     // Minimize 2*(h+BLIND) folded digits plus k*(4*C+12*D) image digits.

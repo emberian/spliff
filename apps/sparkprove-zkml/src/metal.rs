@@ -190,7 +190,7 @@ pub fn stats(bits: &[u32], h: usize, j: &[u32], mask: Option<&[u8]>) -> (Vec<u32
     );
     launch(
         2,
-        256,
+        32,
         k,
         &[buf(bits), buf(j), buf(&[(h / 32) as u32]), flag, live],
         2,

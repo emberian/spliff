@@ -5,13 +5,15 @@ pub struct Coins {
     x: blake3::OutputReader,
     buf: [u8; 4096],
     p: usize,
+    end: usize,
 }
 impl Coins {
     pub fn new(seed: &[u8; 32]) -> Self {
         Self {
             x: blake3::Hasher::new_keyed(seed).finalize_xof(),
             buf: [0; 4096],
-            p: 4096,
+            p: 0,
+            end: 0,
         }
     }
     pub fn secret() -> Self {
@@ -21,8 +23,11 @@ impl Coins {
         Self::new(&crate::gaussian::entropy())
     }
     pub fn word(&mut self) -> u64 {
-        if self.p == 4096 {
-            self.x.fill(&mut self.buf);
+        if self.p == self.end {
+            // Most per-round readers consume just one cubic challenge.
+            // Continue the same XOF in large chunks for longer streams.
+            self.end = if self.end == 0 { 64 } else { self.buf.len() };
+            self.x.fill(&mut self.buf[..self.end]);
             self.p = 0;
         }
         self.p += 8;

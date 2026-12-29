@@ -371,6 +371,7 @@ impl Packed {
 pub struct Point {
     pub r: Vec<F>,
     pub rows: Vec<F>,
+    pub row_blocks: Vec<F>,
     pub cols: Vec<F>,
     pub total: F,
     pub low: Vec<F>,
@@ -384,16 +385,21 @@ impl Point {
         let claim = scan.send(ZERO)?;
         let r = sc::read(&mut scan, claim, n)?.r;
         let low = eq(&r[..log(lanes)]);
-        let high_base = eq(&r[log(lanes)..log(h)]);
-        let mut rows = vec![ZERO; h];
-        rows.par_chunks_exact_mut(lanes)
-            .zip(&high_base)
-            .for_each(|(dst, &hi)| {
-                for (x, &lo) in dst.iter_mut().zip(&low) {
-                    *x = hi * lo;
-                }
-            });
-        let mut high = high_base;
+        // Keep the full token-independent row table only within a
+        // projection block. Digit folds need just random access to eq.
+        let digit = lanes == crate::ntt::D;
+        let width = if digit {
+            lanes
+        } else {
+            crate::protocol::BIN1_BLOCK
+        };
+        let rows = eq(&r[..log(width)]);
+        let row_blocks = eq(&r[log(width)..log(h)]);
+        let mut high = if digit {
+            vec![]
+        } else {
+            eq(&r[log(lanes)..log(h)])
+        };
         // S[i] - 2^b S[i+b] reconstructs an entire shifted cell.
         high.push(ZERO);
         for i in (0..high.len() - 1).rev() {
@@ -401,6 +407,7 @@ impl Point {
         }
         Ok(Self {
             rows,
+            row_blocks,
             cols: eq(&r[log(h)..]),
             low,
             high,
@@ -409,15 +416,34 @@ impl Point {
         })
     }
     pub fn at(&self, i: usize) -> F {
-        self.rows[i % self.rows.len()] * self.cols[i / self.rows.len()]
+        let j = i / self.rows.len();
+        self.rows[i % self.rows.len()]
+            * self.row_blocks[j % self.row_blocks.len()]
+            * self.cols[j / self.row_blocks.len()]
+    }
+    pub fn row_dot(&self, at: usize, v: &[F]) -> F {
+        let w = self.rows.len();
+        let pos = at % w;
+        if pos + v.len() <= w {
+            sc::dot(v, &self.rows[pos..pos + v.len()]) * self.row_blocks[at / w]
+        } else {
+            let (a, b) = v.split_at(w - pos);
+            sc::dot(a, &self.rows[pos..]) * self.row_blocks[at / w] + self.row_dot(at + a.len(), b)
+        }
     }
     pub fn span(&self, i: usize, b: usize) -> F {
+        // Cell widths are at most 31. Fold the bits crossing bit 61
+        // directly, without a general field multiply by 2^b.
+        let shift = |v: F, b: usize| {
+            debug_assert!(b <= 31);
+            F(v.0.map(|x| red(((x << b) & ((1 << 61) - 1)) + (x >> (61 - b)) * 49663)))
+        };
         let h = self.high.len() - 1;
         let j = i % h;
         if j + b <= h {
-            (self.high[j] - self.high[j + b].scale(1 << b)) * self.cols[i / h]
+            (self.high[j] - shift(self.high[j + b], b)) * self.cols[i / h]
         } else {
-            self.high[j] * self.cols[i / h] + self.span(i + h - j, b - (h - j)).scale(1 << (h - j))
+            self.high[j] * self.cols[i / h] + shift(self.span(i + h - j, b - (h - j)), h - j)
         }
     }
 }

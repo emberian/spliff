@@ -21,20 +21,20 @@ pub fn contract(matrix: &[u64], w: &[F]) -> Vec<F> {
                     // C is a multiple of four. Both loads are inside row.
                     let p = row[4 * j..].as_ptr();
                     let (x, y) = unsafe { (v128_load(p.cast()), v128_load(p.add(2).cast())) };
-                    let l = i32x4_shuffle::<0, 2, 4, 6>(x, y);
-                    let h = i32x4_shuffle::<1, 3, 5, 7>(x, y);
+                    // Keep the low/high halves interleaved in memory
+                    // order. Pair them only once after the stripe.
                     for k in 0..3 {
                         let v = limb[k];
                         let s = &mut sum[k];
-                        s[0] = u64x2_add(s[0], u64x2_extmul_low_u32x4(l, v));
-                        s[1] = u64x2_add(s[1], u64x2_extmul_high_u32x4(l, v));
-                        s[2] = u64x2_add(s[2], u64x2_extmul_low_u32x4(h, v));
-                        s[3] = u64x2_add(s[3], u64x2_extmul_high_u32x4(h, v));
+                        s[0] = u64x2_add(s[0], u64x2_extmul_low_u32x4(x, v));
+                        s[1] = u64x2_add(s[1], u64x2_extmul_high_u32x4(x, v));
+                        s[2] = u64x2_add(s[2], u64x2_extmul_low_u32x4(y, v));
+                        s[3] = u64x2_add(s[3], u64x2_extmul_high_u32x4(y, v));
                     }
                 }
                 let t: [[u64; 8]; 3] = unsafe { std::mem::transmute(sum) };
                 for i in 0..4 {
-                    let limb = |k: usize| t[k][i] as u128 + ((t[k][4 + i] as u128) << 32);
+                    let limb = |k: usize| t[k][2 * i] as u128 + ((t[k][2 * i + 1] as u128) << 32);
                     let v = limb(0) + (limb(1) << 21);
                     let u = red(reduce_u128(v) + mul(reduce_u128(limb(2)), 1 << 42));
                     dst[i].0[c] = red(dst[i].0[c] + u);

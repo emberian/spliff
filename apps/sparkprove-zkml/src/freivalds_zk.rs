@@ -30,14 +30,14 @@ use crate::{
 };
 use rayon::prelude::*;
 fn lut_start(c: &Cone) -> usize {
-    c.products.len().next_multiple_of(16)
+    c.product_slots.next_multiple_of(16)
 }
 fn gemm_len(c: &Cone, m: &Model) -> usize {
     c.gemms
         .iter()
         .map(|g| g.matrices.len() * m.mats[g.matrices[0]].width)
         .sum::<usize>()
-        .next_multiple_of(16 * c.lanes())
+        .next_multiple_of(16.max(m.sh.d / m.sh.heads).max(c.lanes()) * c.lanes())
 }
 pub fn count(c: &Cone, m: &Model) -> usize {
     gemm_len(c, m) + (lut_start(c) + 16 * c.lookups.len()) * c.lanes()
@@ -63,9 +63,13 @@ impl Coeff {
                 let mut v = vec![ZERO; m.mats[g.matrices[0]].rows];
                 for _ in 0..18 {
                     let a = r.f();
+                    // Every signed byte is a sum of two nibble multiples.
+                    let lo = std::array::from_fn::<_, 16, _>(|i| a.times(i as i64));
+                    let hi =
+                        std::array::from_fn::<_, 16, _>(|i| a.times((i as u8 * 16) as i8 as i64));
                     for chunk in v.chunks_mut(8) {
                         for (x, b) in chunk.iter_mut().zip(r.word().to_le_bytes()) {
-                            *x += a.times(b as i8 as i64);
+                            *x += lo[usize::from(b & 15)] + hi[usize::from(b >> 4)];
                         }
                     }
                 }
@@ -153,15 +157,23 @@ fn products(c: &Cone, m: &Model, a: &Coeff, sparse: bool) -> Products {
             }
         });
     let (gates, luts) = terms.split_at_mut(lut_start(c) * d);
-    let mut weights = Vec::with_capacity(c.products.len());
-    for (g, &v) in c.gates.iter().zip(&a.gate) {
-        weights.resize(g.products as usize, v);
+    let mut weights = vec![ZERO; lut_start(c)];
+    let mut order = vec![None; lut_start(c)];
+    let mut start = 0;
+    for ((g, &v), &at) in c.gates.iter().zip(&a.gate).zip(&c.slot) {
+        let stop = g.products as usize;
+        for (index, product) in c.products[start..stop].iter().enumerate() {
+            weights[at + index] = v;
+            order[at + index] = Some(product);
+        }
+        start = stop;
     }
     gates
         .par_chunks_exact_mut(d)
-        .zip(&c.products)
+        .zip(&order)
         .with_min_len(1024)
-        .for_each(|(dst, &(i, j, k))| {
+        .for_each(|(dst, &product)| {
+            let Some(&(i, j, k)) = product else { return };
             let source = (j >> 24) as usize;
             let idx = (j & INDEX) as usize;
             let y = if source != 0 {
@@ -197,7 +209,7 @@ fn products(c: &Cone, m: &Model, a: &Coeff, sparse: bool) -> Products {
                 }
             }
         });
-    weights.resize(lut_start(c), ZERO);
+
     for &w in &a.lut {
         weights.extend([w; 16]);
     }
@@ -462,6 +474,59 @@ fn public_gates(
     let kv: Vec<_> = (0..n)
         .map(|i| (s.b * suffix[i] * p.low[i], s.b * suffix[i]))
         .collect();
+    // The low coordinate runs over features for scores and over source
+    // tokens for context. In both cases every row has the same left
+    // vector. Only the right endpoint carries the causal suffix.
+    let point = &s.r[log(c.lanes())..];
+    for scores in [true, false] {
+        let mut groups = c.attention.iter().filter(|g| g.scores == scores).peekable();
+        let Some(first) = groups.peek() else { continue };
+        let width = first.width;
+        let cut = log(width);
+        let inner = eq(&point[..cut]);
+        let outer = Eq::new(&point[cut..]);
+        let mut context = [ZERO; 2];
+        if !scores {
+            for (&e, &(v, b)) in inner.iter().zip(&kv) {
+                context[0] += e * v;
+                context[1] += e * b;
+            }
+        }
+        for head in groups {
+            let start = |i: usize| c.gates[i].products as usize - width;
+            let row = &c.products[start(head.gates[0])..][..width];
+            let mut lhs = [ZERO; 2];
+            let mut rhs = [ZERO; 2];
+            for (&(x, y, _), &e) in row.iter().zip(&inner) {
+                lhs[0] += e * spans[x as usize];
+                lhs[1] += e.times(c.cells[x as usize].bias.into());
+                if scores {
+                    let j = (y & INDEX) as usize;
+                    rhs[0] += e * spans[j];
+                    rhs[1] += e.times(c.cells[j].bias.into());
+                }
+            }
+            let mut factor = ZERO;
+            let mut source = [ZERO; 2];
+            for (j, &i) in head.gates.iter().enumerate() {
+                let e = outer.at((offset + c.slot[i]) >> cut);
+                factor += e * a.gate[i];
+                if scores {
+                    source[0] += e * kv[j].0;
+                    source[1] += e * kv[j].1;
+                } else {
+                    let y = (c.products[start(i)].1 & INDEX) as usize;
+                    rhs[0] += e * spans[y];
+                    rhs[1] += e.times(c.cells[y].bias.into());
+                }
+            }
+            if !scores {
+                source = context;
+            }
+            p.total += left * factor * lhs[0] + source[0] * rhs[0];
+            s.f.v += left_bias * factor * lhs[1] + source[1] * rhs[1];
+        }
+    }
     // Accumulate a product row before applying its gate coefficient.
     // The right endpoint depends only on the KV source, so the token
     // contraction for that endpoint can move outside the product loop.
@@ -470,7 +535,7 @@ fn public_gates(
         .par_chunks(4096)
         .enumerate()
         .map(|(chunk, gates)| {
-            let mut rhs = vec![[ZERO; 2]; n + 1];
+            let mut rhs = [ZERO; 2];
             let mut lhs = [ZERO; 2];
             let mut lin = [ZERO; 2];
             let mut causal_sum = ZERO;
@@ -481,7 +546,39 @@ fn public_gates(
                 let prev = &c.gates[start - 1];
                 (prev.linear as usize, prev.products as usize)
             };
-            for (g, &w) in gates.iter().zip(&a.gate[start..]) {
+            for (i, ((g, &w), &slot)) in gates
+                .iter()
+                .zip(&a.gate[start..])
+                .zip(&c.slot[start..])
+                .enumerate()
+            {
+                if g.kind != GateKind::Ordinary {
+                    // Saturation pairs and lookup triples may straddle a
+                    // chunk. Only the first gate consumes their weights.
+                    if g.kind == GateKind::Round {
+                        let j = start + i;
+                        let x = c.linear[l].0 as usize;
+                        let z = c.linear[l + 1].0 as usize;
+                        let scale = i64::from(g.constant) * 2;
+                        let &[y, upper, lower, rem] = spans[z..z + 4].first_chunk::<4>().unwrap();
+                        // Reuse the two weighted slacks in both the
+                        // linear terms (-127 and +128) and the products.
+                        let wa = a.gate[j + 1] * upper;
+                        let wb = a.gate[j + 2] * lower;
+                        let ea = high.at(offset + c.slot[j + 1]);
+                        let eb = high.at(offset + c.slot[j + 2]);
+                        let delta = spans[x] - rem - (y + upper - lower).times(scale);
+                        lin[0] += w * delta + (wb - wa).scale(128) + wa;
+                        let bias = i64::from(c.cells[x].bias) - 128 * scale - i64::from(g.constant);
+                        lin[1] += w.times(bias);
+                        lhs[0] += ea * wa + eb * wb;
+                        rhs[0] += (ea + eb) * y;
+                        rhs[1] += (ea + eb).scale(128);
+                    }
+                    l = g.linear as usize;
+                    q = g.products as usize;
+                    continue;
+                }
                 let mut bias = -i64::from(g.constant);
                 let mut sum = ZERO;
                 for &(u, k) in &c.linear[l..g.linear as usize] {
@@ -498,7 +595,8 @@ fn public_gates(
                 l = g.linear as usize;
                 lin[0] += w * sum;
                 lin[1] += w.times(bias);
-                if q == g.products as usize {
+                if q == g.products as usize || slot < c.attention_slots {
+                    q = g.products as usize;
                     continue;
                 }
                 let mut row = [ZERO; 2];
@@ -506,24 +604,19 @@ fn public_gates(
                     let (u, v, k) = c.products[index];
                     let x = u as usize;
                     let y = (v & INDEX) as usize;
-                    let e = high.at(offset + index);
+                    let e = high.at(offset + slot + index - q);
                     row[0] += e.times(k.into()) * spans[x];
                     row[1] += e.times(i64::from(c.cells[x].bias) * i64::from(k));
-                    let pair = &mut rhs[(v >> 24) as usize];
-                    pair[0] += e * spans[y];
-                    pair[1] += e.times(c.cells[y].bias.into());
+                    debug_assert_eq!(v >> 24, 0);
+                    rhs[0] += e * spans[y];
+                    rhs[1] += e.times(c.cells[y].bias.into());
                 }
                 q = g.products as usize;
                 lhs[0] += w * row[0];
                 lhs[1] += w * row[1];
             }
-            let mut sum =
-                linear_span * lin[0] + linear * causal_sum + left * lhs[0] + right * rhs[0][0];
-            let mut bias = linear_bias * lin[1] + left_bias * lhs[1] + right_bias * rhs[0][1];
-            for (&[v, b], &(x, y)) in rhs[1..].iter().zip(&kv) {
-                sum += v * x;
-                bias += b * y;
-            }
+            let sum = linear_span * lin[0] + linear * causal_sum + left * lhs[0] + right * rhs[0];
+            let bias = linear_bias * lin[1] + left_bias * lhs[1] + right_bias * rhs[1];
             [sum, bias]
         })
         .reduce(|| [ZERO; 2], |a, b| [a[0] + b[0], a[1] + b[1]]);
@@ -542,11 +635,29 @@ pub fn adjoint(c: &Cone, m: &Model, a: Coeff, mut s: Adjoint) {
     // and bypass the three dense per-cell gradient arrays entirely.
     let verifying = s.f.point.is_some();
     let mut spans: Vec<F> = if let Some(p) = s.f.point.as_ref() {
-        c.cells
-            .par_iter()
-            .with_min_len(2048)
-            .map(|cell| p.span(base + cell.start as usize, cell.bits as usize))
-            .collect()
+        let mut out = vec![ZERO; c.cells.len()];
+        out.par_chunks_mut(4096)
+            .enumerate()
+            .for_each(|(block, dst)| {
+                let start = block * 4096;
+                let mut i = start;
+                let mut lookup = c.lookups.partition_point(|l| l.col as usize + 16 <= start);
+                while i < start + dst.len() {
+                    let stop = c
+                        .lookups
+                        .get(lookup)
+                        .map_or(c.cells.len(), |l| l.row as usize);
+                    let end = stop.min(start + dst.len());
+                    while i < end {
+                        let cell = c.cells[i];
+                        dst[i - start] = p.span(base + cell.start as usize, cell.bits as usize);
+                        i += 1;
+                    }
+                    i = stop + 32;
+                    lookup += 1;
+                }
+            });
+        out
     } else {
         vec![]
     };
@@ -645,51 +756,75 @@ pub fn adjoint(c: &Cone, m: &Model, a: Coeff, mut s: Adjoint) {
             let mut row = ZERO;
             for (b, k) in [1, 2, 4, -8].into_iter().enumerate() {
                 let offset = start + b * m.sh.d;
-                row += sc::dot(&a.embed, &p.rows[offset..offset + m.sh.d]).times(k);
+                row += p.row_dot(offset, &a.embed).times(k);
             }
             p.total -= s.linear * x * row;
         }
     }
     let mut pos = 0;
     if verifying {
+        // All model rows and product ranges are aligned to one
+        // model-width chunk. Its inner coordinates are shared across
+        // matrices, output blocks, experts and INT4 planes.
+        let width = m.sh.d;
+        let cut = log(width);
+        let p = s.f.point.as_ref().unwrap();
+        let inner = eq(&s.r[..cut]);
+        let cross = s.a * sc::dot(&inner, &eq(&p.r[..cut]));
+        let products = Eq::new(&s.r[cut..]);
+        let weights = eq(&p.r[cut..log(m.h)]);
         let mut jobs = Vec::new();
+        let mut routed_total = ZERO;
         for (g, rho) in c.gemms.iter().zip(&a.rho) {
             for (u, &r) in g.outputs.iter().zip(rho) {
                 add_linear(u.i as usize, -(s.linear * r));
             }
+            let rows: Vec<_> = rho
+                .chunks(m.k)
+                .map(|rr| cross * sc::dot(rr, &p.cols[..rr.len()]))
+                .collect();
+            let routed = !c.routed_banks.is_empty() && g.matrices.len() > 1;
             for (&id, x) in g.matrices.iter().zip(&g.inputs) {
                 let mat = &m.mats[id];
-                jobs.push((mat, rho.as_slice(), x.as_slice(), pos));
+                debug_assert_eq!((pos | mat.start | mat.width) % width, 0);
+                let stride = mat.width / width;
+                for (j, inputs) in x.chunks_exact(width).enumerate() {
+                    let factor = products.at(pos / width + j);
+                    let mut out = ZERO;
+                    for (block, &a) in rows.iter().enumerate() {
+                        let at = mat.start / width + 4 * block * stride + j;
+                        let planes = weights[at]
+                            + weights[at + stride].scale(2)
+                            + weights[at + 2 * stride].scale(4)
+                            - weights[at + 3 * stride].scale(8);
+                        out += a * planes;
+                    }
+                    if routed {
+                        // Its input endpoint was handled with the selector bias above.
+                        routed_total += factor * out;
+                    } else {
+                        jobs.push((inputs, factor, out));
+                    }
+                }
                 pos += mat.width;
             }
         }
-        let p_ref = s.f.point.as_ref().unwrap();
-        let sa = s.a;
         let sb = s.b;
         let [gemm_ptot, gemm_val, gemm_bias] = jobs
             .into_par_iter()
-            .map(|(mat, rho, x, mpos)| {
-                let e: Vec<_> = (0..mat.width).map(|j| all.at(mpos + j)).collect();
-                let mut ptot = ZERO;
-                for (block, rr) in rho.chunks(m.k).enumerate() {
-                    let rows = sc::dot(rr, &p_ref.cols[..rr.len()]);
-                    for (b, k) in [1, 2, 4, -8].into_iter().enumerate() {
-                        let at = mat.start + (4 * block + b) * mat.width;
-                        ptot += (sa * rows * sc::dot(&e, &p_ref.rows[at..at + mat.width])).times(k);
-                    }
-                }
-                let mut lval = ZERO;
-                let mut lbias = ZERO;
-                for (u, &v) in x.iter().zip(&e) {
-                    let xv = sb * v;
+            .map(|(inputs, factor, out)| {
+                let mut val = ZERO;
+                let mut bias = ZERO;
+                for (u, &v) in inputs.iter().zip(&inner) {
                     let idx = u.i as usize;
-                    lval += xv * spans[idx];
-                    lbias += xv.times(c.cells[idx].bias.into());
+                    val += v * spans[idx];
+                    bias += v.times(c.cells[idx].bias.into());
                 }
-                [ptot, lval, lbias]
+                let x = sb * factor;
+                [factor * out, x * val, x * bias]
             })
             .reduce(|| [ZERO; 3], |a, b| [a[0] + b[0], a[1] + b[1], a[2] + b[2]]);
-        s.f.point.as_mut().unwrap().total += gemm_ptot;
+        s.f.point.as_mut().unwrap().total += gemm_ptot + routed_total;
         value += gemm_val;
         bias += gemm_bias;
     } else {
@@ -746,7 +881,7 @@ pub fn adjoint(c: &Cone, m: &Model, a: Coeff, mut s: Adjoint) {
         public_gates(c, &a, &mut s, &spans, pos, &lo, &suffix, &high);
         #[cfg(target_arch = "wasm32")]
         crate::profile("gates");
-        pos += c.products.len();
+        pos += c.product_slots;
     } else {
         // A fixed KV coordinate is used by all later queries. Contract
         // those suffixes once, then accumulate per KV cell and source token.
@@ -756,7 +891,7 @@ pub fn adjoint(c: &Cone, m: &Model, a: Coeff, mut s: Adjoint) {
         let mut l = 0;
         let mut q = 0;
         let sum_token = a.token.iter().copied().fold(ZERO, |a, b| a + b);
-        for (g, &w) in c.gates.iter().zip(&a.gate) {
+        for ((g, &w), &slot) in c.gates.iter().zip(&a.gate).zip(&c.slot) {
             let v = s.linear * w;
             for &(i, k) in &c.linear[l..g.linear as usize] {
                 let z = v.times(k as i64);
@@ -780,8 +915,8 @@ pub fn adjoint(c: &Cone, m: &Model, a: Coeff, mut s: Adjoint) {
                 }
             }
             s.f.v -= (v * sum_token).times(g.constant as i64);
-            for &(i, j, k) in &c.products[q..g.products as usize] {
-                let e = high.at(pos);
+            for (index, &(i, j, k)) in c.products[q..g.products as usize].iter().enumerate() {
+                let e = high.at(pos + slot + index);
                 grad[i as usize][1] += (e * s.a * w).times(k as i64);
                 if j >> 24 == 0 {
                     grad[j as usize][2] += e * s.b;
@@ -795,11 +930,11 @@ pub fn adjoint(c: &Cone, m: &Model, a: Coeff, mut s: Adjoint) {
                     }
                     coeff[(prior[cell] as usize - 1) * n + t] += e;
                 }
-                pos += 1;
             }
             l = g.linear as usize;
             q = g.products as usize;
         }
+        pos += c.product_slots;
         for (i, v) in keys.into_iter().zip(coeff.chunks_exact(n)) {
             for (t, &e) in v.iter().enumerate() {
                 let x = s.b * e * suffix[t];
@@ -821,6 +956,21 @@ pub fn adjoint(c: &Cone, m: &Model, a: Coeff, mut s: Adjoint) {
         let right = s.b * sc::dot(&p.low[..n], &lo[..n]);
         let linear = s.linear * sc::dot(&p.low, &a.token);
         let bias = s.linear * a.token.iter().copied().fold(ZERO, |s, x| s + x);
+        // A length-16 selector straddles at most two aligned groups.
+        // Tabulate both parts for every possible displacement once.
+        let cut = log(d);
+        let inside = eq(&p.r[cut..cut + 4]);
+        let outside = Eq::new(&p.r[cut + 4..]);
+        let windows = |weights: &[F]| {
+            std::array::from_fn::<_, 16, _>(|start| {
+                let (a, b) = weights.split_at(16 - start);
+                [sc::dot(a, &inside[start..]), sc::dot(b, &inside[..start])]
+            })
+        };
+        let ones = windows(&[ONE; 16]);
+        let index = windows(&std::array::from_fn::<_, 16, _>(|i| F::base(i as u64)));
+        let rows = windows(&row);
+        let columns = cols.map(|v| windows(&v));
         let sums = c
             .lookups
             .par_iter()
@@ -828,13 +978,33 @@ pub fn adjoint(c: &Cone, m: &Model, a: Coeff, mut s: Adjoint) {
             .enumerate()
             .with_min_len(128)
             .map(|(j, (l, &w))| {
-                // Both selector vectors consist of consecutive unsigned bits.
-                let x = sc::dot(&row, &spans[l.row as usize..][..16]);
-                let y = sc::dot(&cols[l.silu as usize], &spans[l.col as usize..][..16]);
+                let start = base + c.cells[l.row as usize].start as usize;
+                let shift = start % 16;
+                let block = start / 16;
+                let h = [
+                    outside.at(block),
+                    outside.at(block + 1),
+                    if shift == 0 {
+                        ZERO
+                    } else {
+                        outside.at(block + 2)
+                    },
+                ];
+                let project =
+                    |t: &[[F; 2]; 16], i: usize| t[shift][0] * h[i] + t[shift][1] * h[i + 1];
+                let x = project(&rows, 0);
+                let y = project(&columns[l.silu as usize], 1);
                 let out = l.out as usize;
-                let v =
-                    outer.at(pos / 16 + j) * (left * w * x + right * y) - linear * w * spans[out];
-                [v, -(bias * w).times(c.cells[out].bias.into())]
+                let input = l.input as usize;
+                let g = &a.gate[l.gate..][..3];
+                let selectors = g[0] * project(&ones, 0)
+                    + g[1] * project(&ones, 1)
+                    + g[2] * (project(&index, 0).scale(16) + project(&index, 1) - spans[input]);
+                let v = outer.at(pos / 16 + j) * (left * w * x + right * y)
+                    + linear * (selectors - w * spans[out]);
+                let target = g[0] + g[1] + g[2].times(128 - i64::from(c.cells[input].bias))
+                    - w.times(c.cells[out].bias.into());
+                [v, bias * target]
             })
             .reduce(|| [ZERO; 2], |x, y| [x[0] + y[0], x[1] + y[1]]);
         p.total += sums[0];
@@ -920,5 +1090,47 @@ pub fn adjoint(c: &Cone, m: &Model, a: Coeff, mut s: Adjoint) {
             hi,
             lo,
         });
+    }
+}
+
+#[test]
+fn rounding_groups_match_individual_equations() {
+    for (sh, n) in [(Shape::SMALL, 5), (Shape::MATCH, 64)] {
+        let m = Model::new(sh, None);
+        let (_, mut c) = run(&m, &vec![0; n], 1, Mode::Verify, Some(&[0]));
+        let size = (m.k + (c.bits * c.lanes()).div_ceil(m.h)).next_multiple_of(64) * m.h;
+        let mut rng = Coins::new(&[27; 32]);
+        let r: Vec<_> = (0..log(count(&c, &m) + size / 64 + 2))
+            .map(|_| rng.f())
+            .collect();
+        let [a, b, linear] = std::array::from_fn(|_| rng.f());
+        let evaluate = |c: &Cone| {
+            let tr = Tape::new(Some(vec![0; 4096]), &[], &[]);
+            let mut f = Form::empty(0);
+            f.point = Some(crate::contract::Point::read(&tr, size, m.h, c.lanes()).unwrap());
+            adjoint(
+                c,
+                &m,
+                Coeff::draw(c, &m, [53; 32]),
+                Adjoint {
+                    r: &r,
+                    a,
+                    b,
+                    linear,
+                    f: &mut f,
+                    packed: None,
+                },
+            );
+            (f.v, f.point.unwrap().total)
+        };
+        let grouped = evaluate(&c);
+        for j in 0..c.gates.len() {
+            if c.gates[j].kind == GateKind::Round {
+                for g in &mut c.gates[j..j + 3] {
+                    g.kind = GateKind::Ordinary;
+                }
+            }
+        }
+        assert_eq!(grouped, evaluate(&c));
     }
 }

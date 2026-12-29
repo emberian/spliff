@@ -64,7 +64,7 @@ fn bench(dir: &Path, mode: &str, options: ProverOptions) -> Result<()> {
         for sh in Shape::scaling() {
             let path = dir.join(format!("e{}", sh.experts));
             fs::create_dir(&path)?;
-            bench_shape(&path, "accepted-proof", sh, options)?;
+            bench_shape(&path, mode, sh, options)?;
         }
         return Ok(());
     }
@@ -94,8 +94,10 @@ fn bench_shape(dir: &Path, mode: &str, sh: Shape, options: ProverOptions) -> Res
     );
     let cases: &[(usize, usize)] = if small {
         &[(3, 2)]
-    } else if mode == "accepted-proof" {
+    } else if mode == "moe-scaling" {
         &[(61, 4)]
+    } else if mode == "accepted-proof" {
+        &[(61, 4), (8, 1)]
     } else {
         &[(61, 4), (8, 1), (8, 4), (64, 1)]
     };

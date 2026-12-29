@@ -13,6 +13,12 @@ use crate::{
     transcript::*,
 };
 use rayon::prelude::*;
+// One projection key, with separate 256-entry images for every block.
+// A block sum fits in one signed radix-65536 digit.
+pub(crate) const BIN1_BLOCK: usize = 4096;
+pub(crate) fn aux_start(n: usize) -> usize {
+    2 * 4096 + (n / BIN1_BLOCK) * 256
+}
 pub struct Offline {
     pub bits: Vec<u32>,
     pub cols: Vec<Vec<i64>>,
@@ -160,7 +166,6 @@ impl Blinds {
 struct Mix {
     a: F,
     b: F,
-    sparse: Vec<(usize, F)>,
 }
 fn tie(
     tr: &mut Tape,
@@ -178,32 +183,21 @@ fn tie(
     let d = r.f();
     let e = Eq::new(&end.r);
     let len = Blinds::size(n);
-    let mut sparse = Vec::new();
-    if tr.is_proving() {
-        let v = &mut extra.t[off..];
-        add_f(v, 0, a * e.at(n - 2));
-        add_f(v, 12, b * e.at(n - 1));
-        if linear != ZERO {
-            add_f(v, 24, d - linear.scale(1 << log(n)));
-        }
-        add_mask(&mut v[36..], &end.r, d);
-    } else {
-        let mut tmp = vec![ZERO; len];
-        add_f(&mut tmp, 0, a * e.at(n - 2));
-        add_f(&mut tmp, 12, b * e.at(n - 1));
-        if linear != ZERO {
-            add_f(&mut tmp, 24, d - linear.scale(1 << log(n)));
-        }
-        add_mask(&mut tmp[36..], &end.r, d);
-        sparse.extend(
-            tmp.into_iter()
-                .enumerate()
-                .filter(|(_, v)| *v != ZERO)
-                .map(|(i, v)| (off + i, v)),
-        );
+    let mut tmp = vec![ZERO; len];
+    add_f(&mut tmp, 0, a * e.at(n - 2));
+    add_f(&mut tmp, 12, b * e.at(n - 1));
+    if linear != ZERO {
+        add_f(&mut tmp, 24, d - linear.scale(1 << log(n)));
     }
+    add_mask(&mut tmp[36..], &end.r, d);
+    extra.sparse.extend(
+        tmp.into_iter()
+            .enumerate()
+            .filter(|(_, v)| *v != ZERO)
+            .map(|(i, v)| (off + i, v)),
+    );
     extra.v += a * x + b * y + d * (end.value - x * y);
-    Ok(Mix { a, b, sparse })
+    Ok(Mix { a, b })
 }
 #[cfg(target_arch = "wasm32")]
 use crate::simd::bin1_verifier_dot;
@@ -327,6 +321,35 @@ fn report_skips(c: &Cone, packed: &[u32], live: Option<&[u8]>) {
         );
     }
 }
+// Contract a translated binary interval against an equality polynomial.
+// Adding the circuit offset to the row index leaves just a one-bit carry
+// between positions. The same two carry sums serve all Gram columns.
+fn gram_rows(r: &[F], point: &[F], offset: usize, blocks: usize, scale: F, low: &[F]) -> Vec<F> {
+    let cut = log(low.len());
+    let base = offset % low.len();
+    let e = eq(&r[..cut]);
+    let (a, b) = low.split_at(low.len() - base);
+    let mut carry = [sc::dot(a, &e[base..]), sc::dot(b, &e[..base])];
+    for i in cut..point.len() {
+        let x = point[i];
+        let y = r[i];
+        let mut next = [ZERO; 2];
+        for (j, &v) in carry.iter().enumerate() {
+            let t = ((offset >> i) & 1) + j;
+            for bit in 0..2 {
+                let a = if bit == 0 { ONE - x } else { x };
+                let b = if (t + bit) & 1 == 0 { ONE - y } else { y };
+                next[(t + bit) / 2] += v * a * b;
+            }
+        }
+        carry = next;
+    }
+    let hi = eq(&r[point.len()..]);
+    let first = offset >> point.len();
+    (first..first + blocks)
+        .map(|j| scale * (carry[0] * hi[j] + carry[1] * hi.get(j + 1).copied().unwrap_or(ZERO)))
+        .collect()
+}
 pub(crate) fn combined(
     tr: &mut Tape,
     m: &Model,
@@ -367,9 +390,10 @@ pub(crate) fn combined(
         w.append(&mut act);
     }
     let u1 = Root::send(tr, "activations", 4 * C * (k - m.k), data)?;
-    let bin1_seed = tr.seed("Bin1");
+    let bin1_seed = tr.seed("Bin1 shared 4096 v1");
+    let blocks_per_column = h / BIN1_BLOCK;
     let j = if tr.is_proving() {
-        metal::projection(&bin1_seed, h)
+        metal::projection(&bin1_seed, BIN1_BLOCK)
     } else {
         Vec::new()
     };
@@ -379,15 +403,16 @@ pub(crate) fn combined(
     let n2 = circuit + gheight + 2;
     let mut data = vec![];
     if tr.is_proving() {
-        let (gram, proj) = metal::stats(&bits, h, &j, schedule.as_deref());
+        // stats computes Gram over 64 equal slices independently of the
+        // projection height. Treat each block as its own projection column.
+        let (gram, proj) = metal::stats(&bits, BIN1_BLOCK, &j, schedule.as_deref());
+        data.reserve_exact(aux_start(n) + 4096 + BLIND);
         for x in gram {
             digits(&mut data, x as i64, 2);
         }
-        for x in proj {
-            digits(&mut data, x as i64, 2);
-        }
+        data.extend(proj.into_iter().map(i64::from));
     }
-    let b0 = 2 * (4096 + k * 256);
+    let b0 = aux_start(n);
     let b1 = b0 + Blinds::size(n1);
     let mb = Blinds::new(tr, n1, &mut data, true);
     let mg = Blinds::new(tr, n2, &mut data, false);
@@ -395,7 +420,7 @@ pub(crate) fn combined(
     let mask = LinearMask::append(tr, n, aux_len, &mut data);
     let aux = Root::send(tr, "Gram Bin1 Libra", mask.len(n), data)?;
     tr.profile("commitments");
-    let mut extra = Form::empty(if tr.is_proving() { aux_len } else { 0 });
+    let mut extra = Form::empty(if tr.is_proving() { 8192 } else { 0 });
     let seed = tr.seed("Freivalds18 and circuit");
     let mut rng = tr.coins("V6 V7 Bin1 booleanity");
     let mut rand = |n| (0..n).map(|_| rng.f()).collect::<Vec<_>>();
@@ -406,6 +431,8 @@ pub(crate) fn combined(
     let lin = rand(64);
     let jy = rand(256);
     let jc = rand(k);
+    // Draw the block weights only after committing all block images.
+    let jb = rand(blocks_per_column);
     let sr = rand(log(n1));
     let end = crate::contract::bitness(tr, n, &bits, &sr, &mb.mask, mb.u, mb.v)?;
     tr.profile("bitness");
@@ -431,31 +458,21 @@ pub(crate) fn combined(
                 extra.t[off + 1] += v.scale(RADIX);
             }
         }
-        extra.t[8192..b0]
-            .par_chunks_exact_mut(512)
-            .zip(&jc)
-            .for_each(|(dst, &x)| {
-                let c = -linear * x;
-                for (t, &y) in dst.chunks_mut(2).zip(&jy) {
-                    let v = c * y;
-                    t[0] = v;
-                    t[1] = v.scale(RADIX);
-                }
-            });
-    } else {
-        extra.sparse.extend(bit.sparse);
-        extra.sparse.extend(mix.sparse);
-        extra.gram_bin1 = Some(crate::outer::GramBin1Extra {
-            linear,
-            ga: ga.clone(),
-            gb: gb.clone(),
-            lin: lin.clone(),
-            jc: jc.clone(),
-            jy: jy.clone(),
-        });
     }
+    extra.gram_bin1 = Some(GramBin1Extra {
+        linear,
+        ga: ga.clone(),
+        gb: gb.clone(),
+        lin: lin.clone(),
+        jc: jc.clone(),
+        jb: jb.clone(),
+        jy: jy.clone(),
+    });
     let proj = if tr.is_proving() {
-        pull_projection(&j, h, &jy)
+        let block = pull_projection(&j, BIN1_BLOCK, &jy);
+        jb.par_iter()
+            .flat_map_iter(|&w| block.iter().map(move |&x| w * x))
+            .collect()
     } else {
         Vec::new()
     };
@@ -463,7 +480,7 @@ pub(crate) fn combined(
     let ed = log(d);
     let offset = circuit / d;
     let stride = gheight / d;
-    let e = Eq::new(&end.r[ed..]);
+
     let low = eq(&end.r[..ed]);
     let mut form = Form::empty(0);
     let ey = eq(&bit_r[log(h)..]);
@@ -478,6 +495,9 @@ pub(crate) fn combined(
             bx = bx * ((ONE - x) * (ONE - y) * (ONE - z) + x * y * z);
             bit_rows = bit_rows * ((ONE - x) * (ONE - z) + x * z);
         }
+        let block_weight = sc::dot(&jb, &p.row_blocks);
+        let jy: Vec<_> = jy.iter().map(|&w| w * block_weight).collect();
+        let h = BIN1_BLOCK;
         let mut by = ZERO;
         for i in 0..k {
             by += ey[i] * sy[i] * p.cols[i];
@@ -490,15 +510,7 @@ pub(crate) fn combined(
         let r = eq(&p.r[ed..log(h)]);
         #[cfg(target_arch = "wasm32")]
         tr.profile("bin1");
-        let g: Vec<_> = (0..blocks)
-            .into_par_iter()
-            .map(|j| {
-                scale
-                    * r.iter()
-                        .enumerate()
-                        .fold(ZERO, |s, (i, &u)| s + u * e.at(offset + j * r.len() + i))
-            })
-            .collect();
+        let g = gram_rows(&end.r[ed..], &p.r[ed..log(m.h)], offset, blocks, scale, &r);
         for a in 0..64 {
             let t = &p.cols[a * blocks..(a + 1) * blocks];
             p.total += (mix.a * ga[a] + mix.b * gb[a]) * sc::dot(&g, t)
@@ -508,6 +520,7 @@ pub(crate) fn combined(
     } else {
         use crate::contract::{Packed, Term};
         let mut terms = vec![];
+        let e = Eq::new(&end.r[ed..]);
         let len = n / d;
         let u = Eq::new(&bit_r[ed..]);
         let v = Eq::new(&sr[ed..]);
@@ -583,9 +596,11 @@ pub(crate) fn combined(
     tr.profile("digit-fold-2");
     let mut last = digit_hop(tr, second, 3)?;
     tr.profile("digit-fold-3");
-    if last.len > 400_000 {
+    if extra_folds(last.len) {
         last = digit_hop(tr, last, 4)?;
         tr.profile("digit-fold-4");
+        last = digit_hop(tr, last, 5)?;
+        tr.profile("digit-fold-5");
     }
     terminal::open(tr, last)
 }
@@ -697,6 +712,8 @@ fn controls() {
     }
 }
 
+// The downstream protocol patch matches this assertion verbatim.
+#[rustfmt::skip]
 #[test]
 fn bin1_transpose() {
     let h = 1024;
@@ -757,4 +774,59 @@ fn identical_proof_with_public_and_audit_schedules() {
         "proof differs at {:?}",
         b.iter().zip(&bc).position(|(x, y)| x != y)
     );
+}
+
+#[test]
+fn translated_gram_rows_match_dense() {
+    let mut rng = Coins::new(&[95; 32]);
+    let r: Vec<_> = (0..15).map(|_| rng.f()).collect();
+    let point: Vec<_> = (0..11).map(|_| rng.f()).collect();
+    let rows = eq(&point);
+    let table = eq(&r);
+    let scale = rng.f();
+    for offset in [0, 1, 31, 32, 513, 2047, 4096, 5321] {
+        let dense: Vec<_> = table[offset..]
+            .chunks_exact(rows.len())
+            .map(|v| scale * sc::dot(v, &rows))
+            .collect();
+        for cut in [0, 5, 11] {
+            assert_eq!(
+                gram_rows(&r, &point, offset, dense.len(), scale, &eq(&point[..cut])),
+                dense
+            );
+        }
+    }
+}
+
+#[test]
+fn bin1_block_order() {
+    let mut rng = Coins::new(&[91; 32]);
+    let seed = [82; 32];
+    let key = metal::projection(&seed, BIN1_BLOCK);
+    let words = BIN1_BLOCK / 32;
+    let mut bits = vec![0; 64 * words];
+    // Give adjacent blocks distinct, known projections under the shared key.
+    bits[0] = 1;
+    bits[words] = 2;
+    let (_, proj) = metal::stats(&bits, BIN1_BLOCK, &key, None);
+    for row in 0..256 {
+        let start = 2 * row * words;
+        for b in 0..2 {
+            let mask = 1 << b;
+            let delta = (key[start] & mask != 0) as i32 - (key[start + 1] & mask != 0) as i32;
+            assert_eq!(proj[256 * b + row], delta);
+        }
+    }
+    assert!(proj[512..].iter().all(|&x| x == 0));
+    let w: Vec<_> = (0..256).map(|_| rng.f()).collect();
+    let block: Vec<_> = (0..64).map(|_| rng.f()).collect();
+    let j = pull_projection(&key, BIN1_BLOCK, &w);
+    let direct = block[0] * j[0] + block[1] * j[1];
+    let from_images = proj.chunks_exact(256).zip(block).fold(ZERO, |sum, (v, b)| {
+        sum + b * v
+            .iter()
+            .zip(&w)
+            .fold(ZERO, |a, (&y, &x)| a + x.times(y.into()))
+    });
+    assert_eq!(direct, from_images);
 }

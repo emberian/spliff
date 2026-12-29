@@ -75,6 +75,8 @@ for (const name of ['61-4', '8-1']) {
   }
   flip(proof, 0, 'root');
   flip(proof, 3456, 'sumcheck');
+  flip(proof, 20000, 'digit fold');
+  flip(proof, 25000, 'late digit fold');
   flip(proof, proof.len >>> 1, 'cascade');
   flip(proof, proof.len - 6, 'response');
   assert.notEqual(verify(proof.len - 1), 0, name + ' truncated');
@@ -85,16 +87,21 @@ for (const name of ['61-4', '8-1']) {
 
   for (let i = 0; i < 5; i++) assert.equal(verify(), 0);
   const times = [];
+  const cpuTimes = [];
   for (let i = 0; i < 21; i++) {
+    const cpu = threadMs();
     const t = performance.now();
     const status = verify();
     const elapsed = performance.now() - t;
+    if (cpu !== undefined) cpuTimes.push(threadMs() - cpu);
     assert.equal(status, 0);
     times.push(elapsed);
   }
   times.sort((a, b) => a - b);
   const median = times[10];
-  console.log(`${name} verify_packet trials=21 median_ms=${median.toFixed(3)} min_ms=${times[0].toFixed(3)} target_lt_8_ms=${median < 8}`);
+  cpuTimes.sort((a, b) => a - b);
+  const cpu = cpuTimes.length ? ` thread_cpu_median_ms=${cpuTimes[10].toFixed(3)}` : '';
+  console.log(`${name} verify_packet trials=21 median_ms=${median.toFixed(3)} min_ms=${times[0].toFixed(3)}${cpu} target_lt_8_ms=${median < 8}`);
   if (median >= 8) process.exitCode = 1;
   w.wasm_free(req.ptr);
   w.wasm_free(proof.ptr);

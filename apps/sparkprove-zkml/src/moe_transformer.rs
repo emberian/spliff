@@ -60,7 +60,10 @@ impl Shape {
             "matched" => return Some(Self::MATCH),
             _ => {}
         }
-        let v: Vec<usize> = s.split(',').map(|a| a.parse().ok()).collect::<Option<_>>()?;
+        let v: Vec<usize> = s
+            .split(',')
+            .map(|a| a.parse().ok())
+            .collect::<Option<_>>()?;
         let &[layers, d, heads, groups, experts, k, vocab] = v.as_slice() else {
             return None;
         };
@@ -360,7 +363,11 @@ impl Pass<'_> {
                         x: cache.get(at(j) + a).map_or(0, |x| x.x),
                     }
                 };
+                let mut score_rows = vec![];
                 for j in 0..len {
+                    if c.record() {
+                        score_rows.push(c.gates.len());
+                    }
                     let mut s = 0;
                     for (a, &u) in head.iter().enumerate() {
                         let v = read(ks, j, a);
@@ -371,8 +378,19 @@ impl Pass<'_> {
                     c.equation(&[(z, -1)], 0);
                     scores.push(c.rq(z, 8));
                 }
+                if c.record() {
+                    c.attention.push(Attention {
+                        scores: true,
+                        width: dh,
+                        gates: score_rows,
+                    });
+                }
                 let p = c.softmax(&scores, &self.exp);
+                let mut value_rows = vec![];
                 for a in 0..dh {
+                    if c.record() {
+                        value_rows.push(c.gates.len());
+                    }
                     let mut s = 0;
                     for (j, &b) in p.iter().enumerate() {
                         let v = read(vs, j, a);
@@ -382,6 +400,13 @@ impl Pass<'_> {
                     let y = c.int(s, 17);
                     c.equation(&[(y, -1)], 0);
                     ctx.push(c.rq(y, 7));
+                }
+                if c.record() {
+                    c.attention.push(Attention {
+                        scores: false,
+                        width: len,
+                        gates: value_rows,
+                    });
                 }
             }
         }
@@ -481,6 +506,7 @@ pub fn run(
             }
             p.cone.mode = Mode::Prove;
         }
+        p.cone.layout_products();
         return (p.cone.answers.clone(), p.cone);
     }
     let mut out = vec![];
@@ -553,4 +579,42 @@ fn verification_template_uses_no_private_tensors() {
     assert_eq!(&c.tokens[61..], &outputs[..3]);
     assert_eq!(c.answers, outputs);
     assert!(!c.gates.is_empty() && !c.lookups.is_empty() && !c.gemms.is_empty());
+}
+
+#[test]
+fn attention_products_have_disjoint_aligned_rows() {
+    for (shape, len) in [(Shape::SMALL, 1), (Shape::SMALL, 5), (Shape::MATCH, 64)] {
+        let model = Model::new(shape, None);
+        let (_, c) = run(&model, &vec![0; len], 1, Mode::Verify, Some(&[0]));
+        let mut occupied = vec![false; c.product_slots];
+        let mut start = 0;
+        for (g, &slot) in c.gates.iter().zip(&c.slot) {
+            let stop = g.products as usize;
+            for (j, &(_, v, _)) in c.products[start..stop].iter().enumerate() {
+                assert!(!std::mem::replace(&mut occupied[slot + j], true));
+                assert_eq!(v >> 24 != 0, slot < c.attention_slots);
+            }
+            start = stop;
+        }
+        for group in &c.attention {
+            let width = group.width;
+            let first = c.gates[group.gates[0]].products as usize - width;
+            for (i, &gate) in group.gates.iter().enumerate() {
+                assert_eq!(c.slot[gate] % width.next_power_of_two(), 0);
+                let stop = c.gates[gate].products as usize;
+                let row = &c.products[stop - width..stop];
+                for (j, &(x, y, k)) in row.iter().enumerate() {
+                    assert_eq!(x, c.products[first + j].0);
+                    assert_eq!(k, 1);
+                    assert_eq!(y >> 24, 1 + if group.scores { i } else { j } as u32);
+                    let source = if group.scores {
+                        c.products[first + j].1
+                    } else {
+                        row[0].1
+                    };
+                    assert_eq!(y & INDEX, source & INDEX);
+                }
+            }
+        }
+    }
 }

@@ -568,18 +568,24 @@ impl RootKey {
             if range.is_empty() {
                 continue;
             }
-            for (b, mix) in self.mix.chunks_exact(C).enumerate() {
-                if b * B + range.start >= len / D {
-                    break;
+            let complete = len / BLOCK + usize::from(short >= range.end);
+            let first = start / B + side;
+            if complete > 0 {
+                let scales = &upper[first..][..complete];
+                let matrix = &self.mix[..complete * C];
+                #[cfg(target_arch = "wasm32")]
+                side_weights[side].copy_from_slice(&crate::simd::contract(matrix, scales));
+                #[cfg(not(target_arch = "wasm32"))]
+                for (mix, &scale) in matrix.chunks_exact(C).zip(scales) {
+                    for (x, &v) in side_weights[side].iter_mut().zip(mix) {
+                        *x += scale.scale(v);
+                    }
                 }
-                let scale = upper[start / B + b + side];
-                let dst = if b * B + range.end <= len / D {
-                    &mut side_weights[side]
-                } else {
-                    &mut side_tail[side]
-                };
-                for (x, &v) in dst.iter_mut().zip(mix) {
-                    *x += scale.scale(v);
+            }
+            if range.start < short && short < range.end {
+                let scale = upper[first + complete];
+                for (x, &v) in side_tail[side].iter_mut().zip(&self.mix[complete * C..]) {
+                    *x = scale.scale(v);
                 }
             }
         }

@@ -200,6 +200,14 @@ def report(args):
         shape = profile_lines(args.profile)
         assert shape, "no cap=shape lines"
         rings = shape[0]["rings"]
+        layout = re.search(r"^bridge_roots=(\d+) final_digits=(\d+)$",
+                           Path(args.profile).read_text(), re.M)
+        if layout:
+            roots, digits = map(int, layout.groups())
+            assert args.roots is None or args.roots == roots
+            assert rings == roots * (10 * 7 * 256 // D + cap.Blind) + 3 * digits // D + cap.Blind + 3 + cap.Planes
+    if roots is None:
+        roots = 7 if args.profile else 11
     hops = cap.run(rings, cap.Planes)
     if args.profile:
         for want, got in zip(shape, hops):
@@ -286,6 +294,6 @@ def report(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--profile", help="stderr of a CONE_PROFILE=1 run")
-    parser.add_argument("--rings", type=int, default=16976, help="bridge rings when no profile is given")
-    parser.add_argument("--roots", type=int, default=7, help="deferred 61-bit roots")
+    parser.add_argument("--rings", type=int, default=10804, help="bridge rings when no profile is given")
+    parser.add_argument("--roots", type=int, help="deferred 61-bit roots (default from layout)")
     sys.exit(0 if report(parser.parse_args()) else 1)

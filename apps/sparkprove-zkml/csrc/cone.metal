@@ -82,19 +82,18 @@ kernel void gram(device const ulong4* w,device uint* out,constant uint2& shape,
 kernel void bin1(device const uint* w,device const uint* key,device int* out,constant uint& n,
    constant bool& constant_time_zk,device const uchar *live,
    uint2 gid [[threadgroup_position_in_grid]],uint j [[thread_index_in_threadgroup]]){
+    // gid.y is a single block. Eight SIMD groups evaluate eight
+    // projection rows against the same block without a shared reduction.
+    uint row=gid.x*8+j/32;
     int a=0;
-    for(uint k=j;k<n;k+=256){
+    for(uint k=j%32;k<n;k+=32){
         uint i=k+n*gid.y, u=w[i];
         if(constant_time_zk ? !(live[i/8] & (1u<<(i%8))) : u==0)continue;
-        uint b=2*(k+n*gid.x);
+        uint b=2*(k+n*row);
         a+=int(popcount(u&key[b]))-int(popcount(u&key[b+1]));
     }
-    threadgroup int v[256];v[j]=a;
-    for(uint d=128;d>0;d/=2){
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if(j<d)v[j]+=v[j+d];
-    }
-    if(j==0)out[256*gid.y+gid.x]=v[0];
+    int total=simd_sum(a);
+    if(j%32==0)out[256*gid.y+row]=total;
 }
 
 // One SIMD group transposes one cell across 32 token positions.

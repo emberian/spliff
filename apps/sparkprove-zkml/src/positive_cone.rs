@@ -13,12 +13,30 @@ pub struct Cell {
     pub bits: u32,
     pub bias: i32,
 }
+// The two saturation equations from rq share the same right operand.
+// The verifier evaluates them with the preceding round equation.
+#[derive(Clone, Copy, PartialEq)]
+pub enum GateKind {
+    Ordinary,
+    Round,
+    Grouped,
+}
 pub struct Gate {
     pub linear: u32,
     pub products: u32,
     pub constant: i32,
+    pub kind: GateKind,
+}
+// Each attention row reuses the left vector. For scores the row
+// selects a KV token, for context it selects a feature of the value.
+pub struct Attention {
+    pub scores: bool,
+    pub width: usize,
+    pub gates: Vec<usize>,
 }
 pub struct Lookup {
+    pub gate: usize,
+    pub input: u32,
     pub row: u32,
     pub col: u32,
     pub out: u32,
@@ -66,6 +84,10 @@ pub struct Cone {
     pub gates: Vec<Gate>,
     pub linear: Vec<(u32, i32)>,
     pub products: Vec<(u32, u32, i32)>,
+    pub attention: Vec<Attention>,
+    pub slot: Vec<usize>,
+    pub attention_slots: usize,
+    pub product_slots: usize,
     pub lookups: Vec<Lookup>,
     pub gemms: Vec<Gemm>,
     pub selections: Vec<u32>,
@@ -90,11 +112,40 @@ impl Cone {
             gates: vec![],
             linear: vec![],
             products: vec![],
+            attention: vec![],
+            slot: vec![],
+            attention_slots: 0,
+            product_slots: 0,
             lookups: vec![],
             gemms: vec![],
             selections: vec![],
             routed_banks: vec![],
         }
+    }
+    // Place each attention row at a binary boundary so its low
+    // equality weights are identical across all rows in the head.
+    pub fn layout_products(&mut self) {
+        let mut next = 0usize;
+        self.slot = vec![usize::MAX; self.gates.len()];
+        for head in &self.attention {
+            let stride = head.width.next_power_of_two();
+            next = next.next_multiple_of(stride);
+            for &i in &head.gates {
+                self.slot[i] = next;
+                next += stride;
+            }
+        }
+        self.attention_slots = next;
+        let mut prev = 0;
+        for (slot, gate) in self.slot.iter_mut().zip(&self.gates) {
+            let end = gate.products as usize;
+            if *slot == usize::MAX {
+                *slot = next;
+                next += end - prev;
+            }
+            prev = end;
+        }
+        self.product_slots = next;
     }
     pub fn lanes(&self) -> usize {
         self.tokens.len().next_power_of_two().max(32)
@@ -226,7 +277,16 @@ impl Cone {
                 linear: self.linear.len() as u32,
                 products: self.products.len() as u32,
                 constant: c,
+                kind: GateKind::Ordinary,
             });
+        }
+    }
+    fn group_last_three(&mut self, first: GateKind) {
+        if self.record() {
+            let i = self.gates.len() - 3;
+            self.gates[i].kind = first;
+            self.gates[i + 1].kind = GateKind::Grouped;
+            self.gates[i + 2].kind = GateKind::Grouped;
         }
     }
     pub fn equation(&mut self, t: &[(Wire, i32)], c: i32) {
@@ -275,6 +335,7 @@ impl Cone {
             self.equation(&[(a, -127)], 0);
             self.prod(b, z, 1);
             self.equation(&[(b, 128)], 0);
+            self.group_last_three(GateKind::Round);
         }
         z
     }
@@ -344,7 +405,10 @@ impl Cone {
             }
             self.equation(&[(x, -1)], -128);
             if self.record() {
+                self.group_last_three(GateKind::Grouped);
                 self.lookups.push(Lookup {
+                    gate: self.gates.len() - 3,
+                    input: x.i,
                     row,
                     col: row + 16,
                     out: y.i,

@@ -65,13 +65,6 @@ impl Verifier {
             root,
             graphs: BTreeMap::new(),
         };
-        // The third fold can have up to 400,000 digits. A fourth
-        // fold adds two deferred roots. Each shorter layout uses a
-        // prefix of every slot table because the stream ID and rank
-        // are independent of its length.
-        for count in [7, 9] {
-            cap::prepare(count, 400_000)?;
-        }
         // Warm the common attention lengths. Keep one more template
         // for other lengths, including when supplied by the host.
         for n in [8, 64] {
@@ -95,7 +88,7 @@ impl Verifier {
             .filter(|&x| x < 1 << 31)
             .ok_or("bit column size")?;
         let masks = |x| 36 + 24 * field::log(x);
-        let aux = 2 * (4096 + k * 256)
+        let aux = protocol::aux_start(size)
             + masks(size + 2)
             + masks(freivalds_zk::count(&c, m) + size / 64 + 2);
         let linear = |off, size| off + 24 * field::log(size) + 12;
@@ -110,19 +103,19 @@ impl Verifier {
             + root("Gram Bin1 Libra", linear(aux, size))
             + root("column evaluations", k * D * 12)
             + 2 * (h + BLIND);
-        for hop in 2..=4 {
-            if hop == 4 && len <= 400_000 {
+        let mut count = 3;
+        for hop in 2..=5 {
+            if hop == 4 && !outer::extra_folds(len) {
                 break;
             }
+            count += 2;
             let (key, label, h, k) = outer::hop_shape(len, hop);
             Key::verifier(key, h + BLIND);
             len = root(label, linear(4 * C * k, k * h))
                 + root("column evaluations", k * D * 12)
                 + 2 * (h + BLIND);
         }
-        if len > 400_000 {
-            return Err("unsupported final length");
-        }
+        cap::prepare(count, len)?;
         self.graphs.retain(|&t, _| matches!(t, 8 | 64));
         self.graphs.insert(n, c);
         Ok(())

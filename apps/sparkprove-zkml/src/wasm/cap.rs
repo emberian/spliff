@@ -466,9 +466,8 @@ fn bridge(
     rings: usize,
     count: usize,
     img: &[u64],
-    w: &[F],
     target: F,
-) -> Check<Form> {
+) -> Check<(Form, Lift)> {
     let data = rings - AUX - PLANES;
     let mut f = Form::new(rings);
     for i in 0..=count {
@@ -517,79 +516,143 @@ fn bridge(
         f.plane(data + AUX, i, mu[i].scale(pad[i]), PLANES);
         f.target = f.target + mu[i] * lift[i];
     }
-    let coeff = mu.map(|x| from_fn(|_| Rotations::new(x)));
-    // Index the five projections with the same six-bit limb.
-    let table: Vec<[[u64; REPS]; 64]> = beta
-        .iter()
-        .map(|b| from_fn(|x| b.map(|v| v * x as u64)))
-        .collect();
-    let mut row = [[0u64; 64]; REPS];
-    let mut flush = |r: usize, row: &[[u64; 64]; REPS]| {
-        let dual = (*row).map(slots::<true>);
-        for s in 0..8 {
-            f.q[r][s] = f.q[r][s] + Rotations::dot(&dual, &coeff, s);
-        }
-    };
-    let mut pos = 0;
-    for (i, &weight) in w.iter().enumerate() {
-        let mut v = weight;
-        let digits = if i < count * C { 10 } else { 3 };
-        for digit in 0..digits {
-            use core::arch::wasm32::*;
-            let mut first = u64x2_splat(0);
-            let mut second = u64x2_splat(0);
-            let mut last = 0;
-            for (&x, limbs) in v.0.iter().zip(table.chunks_exact(11)) {
-                for (k, b) in limbs.iter().enumerate() {
-                    let add = &b[((x >> (6 * k)) & 63) as usize];
-                    // Five adjacent products. Both vector loads are
-                    // wholly within the selected five-word table entry.
-                    unsafe {
-                        first = u64x2_add(first, v128_load(add.as_ptr().cast()));
-                        second = u64x2_add(second, v128_load(add.as_ptr().add(2).cast()));
-                    }
-                    last += add[4];
+    Ok((
+        f,
+        Lift {
+            beta,
+            mu,
+            extras,
+            data,
+        },
+    ))
+}
+struct Lift {
+    beta: [[u64; REPS]; CHECKS],
+    mu: [K; REPS],
+    extras: [[u64; AUX * 64]; REPS],
+    data: usize,
+}
+impl Lift {
+    // The dual slot map is linear over Q. Contract rings at the checked
+    // sumcheck point first, then apply the map only to the 64 remaining
+    // coordinates of each projection.
+    fn at(self, w: &[F], count: usize, h: usize, end: &End) -> K {
+        let Self {
+            beta,
+            mu,
+            extras,
+            data,
+        } = self;
+        // One 32-byte lookup supplies all five limb projections. A sum
+        // of 33 residues fits in 42 bits. Each of the first three lanes
+        // also has room for a 12-bit piece of the fifth residue and all
+        // its carries. No carry from a low lane can reach bit 42.
+        const LOW: u64 = (1 << 42) - 1;
+        let table: Vec<[[u64; 4]; 64]> = beta
+            .iter()
+            .map(|b| {
+                from_fn(|x| {
+                    let [a, b, c, d, e] = b.map(|v| reduce(v * x as u64));
+                    [
+                        a | ((e & 4095) << 42),
+                        b | (((e >> 12) & 4095) << 42),
+                        c | ((e >> 24) << 42),
+                        d,
+                    ]
+                })
+            })
+            .collect();
+        let mut row = [[0u64; 64]; REPS];
+        let mut acc = [[[0u64; 16]; 64]; REPS];
+        let mut folded = [[ZERO; 64]; REPS];
+        let mut pending = 0;
+        let mut flush = |r: usize, row: &[[u64; 64]; REPS]| {
+            let scale = end.er[r % h] * end.ec[r / h];
+            let low = scale.0.map(|x| x & 0x3ffff);
+            let high = scale.0.map(|x| x >> 18);
+            for (dst, v) in acc.iter_mut().flatten().zip(row.iter().flatten()) {
+                for j in 0..8 {
+                    dst[j] += v * low[j];
+                    dst[j + 8] += v * high[j];
                 }
             }
-            let products = [
-                u64x2_extract_lane::<0>(first),
-                u64x2_extract_lane::<1>(first),
-                u64x2_extract_lane::<0>(second),
-                u64x2_extract_lane::<1>(second),
-                last,
-            ];
+            pending += 1;
+            // 1024 products of a 36-bit and an 18-bit value fit in u64.
+            if pending == 1024 || r + 1 == data + AUX {
+                for (dst, v) in folded.iter_mut().flatten().zip(acc.iter_mut().flatten()) {
+                    *dst = *dst
+                        + K(from_fn(|j| {
+                            red(reduce(v[j]) + mul(reduce(v[j + 8]), 1 << 18))
+                        }));
+                    *v = [0; 16];
+                }
+                pending = 0;
+            }
+        };
+        let mut pos = 0;
+        for (i, &weight) in w.iter().enumerate() {
+            let mut v = weight;
+            let digits = if i < count * C { 10 } else { 3 };
+            for digit in 0..digits {
+                use core::arch::wasm32::*;
+                let mut sums = [[u64x2_splat(0); 2]; 3];
+                for ((&x, limbs), acc) in v.0.iter().zip(table.chunks_exact(11)).zip(&mut sums) {
+                    let limbs: &[[[u64; 4]; 64]; 11] = limbs.try_into().unwrap();
+                    for k in 0..11 {
+                        let add = &limbs[k][((x >> (6 * k)) & 63) as usize];
+                        // Both loads are within the four-word table entry.
+                        unsafe {
+                            acc[0] = u64x2_add(acc[0], v128_load(add.as_ptr().cast()));
+                            acc[1] = u64x2_add(acc[1], v128_load(add.as_ptr().add(2).cast()));
+                        }
+                    }
+                }
+                let sum = |i: usize| u64x2_add(sums[0][i], u64x2_add(sums[1][i], sums[2][i]));
+                let [a, b, c, d]: [u64; 4] = unsafe { std::mem::transmute([sum(0), sum(1)]) };
+                let e = (a >> 42) + ((b >> 42) << 12) + ((c >> 42) << 24);
+                for (dst, x) in row.iter_mut().zip([a & LOW, b & LOW, c & LOW, d, e]) {
+                    dst[pos % 64] = reduce(x);
+                }
+                pos += 1;
+                if pos % 64 == 0 {
+                    flush(pos / 64 - 1, &row);
+                }
+                if digit + 1 < digits {
+                    // 85 times a 61-bit value. The top four bits
+                    // contribute multiples of 2^57 * 85 before reduction.
+                    v = F(v.0.map(|x| {
+                        let lo = (x & ((1 << 57) - 1)) * 85;
+                        let hi = (x >> 57) * 85 + (lo >> 57);
+                        crate::field::red(
+                            (lo & ((1 << 57) - 1)) + ((hi & 15) << 57) + (hi >> 4) * 49663,
+                        )
+                    }))
+                }
+            }
+            if i < count * C && (i + 1) % C == 0 {
+                pos += BLIND * 64
+            }
+        }
+        assert_eq!(pos + 64 * BLIND, 64 * data);
+        for i in 0..AUX {
             for j in 0..REPS {
-                row[j][pos % 64] = reduce(products[j])
+                row[j].copy_from_slice(&extras[j][i * 64..][..64]);
             }
-            pos += 1;
-            if pos % 64 == 0 {
-                flush(pos / 64 - 1, &row);
-            }
-            if digit + 1 < digits {
-                // 85 times a 61-bit value. The top four bits
-                // contribute multiples of 2^57 * 85 before reduction.
-                v = F(v.0.map(|x| {
-                    let lo = (x & ((1 << 57) - 1)) * 85;
-                    let hi = (x >> 57) * 85 + (lo >> 57);
-                    crate::field::red(
-                        (lo & ((1 << 57) - 1)) + ((hi & 15) << 57) + (hi >> 4) * 49663,
-                    )
-                }))
-            }
+            flush(data + i, &row);
         }
-        if i < count * C && (i + 1) % C == 0 {
-            pos += BLIND * 64
+        let mut result = ZERO;
+        for i in 0..64 {
+            let mut basis = [0; 64];
+            basis[i] = 1;
+            let z = slots::<true>(basis)
+                .into_iter()
+                .zip(&end.es)
+                .fold(ZERO, |sum, (a, &b)| sum + a * b);
+            let value = folded.iter().zip(mu).fold(ZERO, |v, (a, b)| v + a[i] * b);
+            result = result + z * value;
         }
+        result
     }
-    assert_eq!(pos + 64 * BLIND, 64 * data);
-    for i in 0..AUX {
-        for j in 0..REPS {
-            row[j].copy_from_slice(&extras[j][i * 64..][..64]);
-        }
-        flush(data + i, &row);
-    }
-    profile("cap lift");
-    Ok(f)
 }
 
 type Gram = [i128; 64];
@@ -975,13 +1038,19 @@ pub fn verify(
         let mut prev: Option<(Hop, Vec<K>, Vec<K>, End, Vec<Slots>)> = None;
         for h in hops {
             let image = t.image(if h.dz == 0 { h.m * h.rank } else { 6 })?;
-            let f = if let Some((p, cm, ev, end, a)) = prev.take() {
-                p.equations(keys, &t, &cm, &ev, end, a)
+            let end = if let Some((p, cm, ev, end, a)) = prev.take() {
+                let f = p.equations(keys, &t, &cm, &ev, end, a);
+                let end = h.reduce(&mut t, f)?;
+                profile("cap fold");
+                end
             } else {
-                bridge(keys, &mut t, rings, count, img, w, target)?
+                let (f, lift) = bridge(keys, &mut t, rings, count, img, target)?;
+                let mut e = h.reduce(&mut t, f)?;
+                profile("cap first sumcheck");
+                e.coeff = e.coeff + lift.at(w, count, h.h, &e);
+                profile("cap lift");
+                e
             };
-            let end = h.reduce(&mut t, f)?;
-            profile("cap fold");
             if h.dz == 0 {
                 finish(keys, &mut t, h, end, &image, variance(rings, &hops)?)?;
                 return Ok(buf.len());

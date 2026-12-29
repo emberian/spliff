@@ -133,6 +133,10 @@ pub fn open(tr: &mut Tape, carry: Carry) -> Check<()> {
     let mut state = std::mem::take(&mut tr.deferred);
     assert_eq!((state.images.len() - FINAL_IMAGE) % IMAGE, 0);
     let count = (state.images.len() - FINAL_IMAGE) / IMAGE;
+    #[cfg(not(target_arch = "wasm32"))]
+    if std::env::var_os("CONE_PROFILE").is_some() {
+        eprintln!("bridge_roots={count} final_digits={n}");
+    }
     assert_eq!(state.weights.len(), count * C);
     assert_eq!(form.t.len(), n);
     if tr.is_proving() {
