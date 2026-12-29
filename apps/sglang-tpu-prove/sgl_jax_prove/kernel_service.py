@@ -22,8 +22,9 @@ import numpy as np
 
 from . import stage1_kernels as k1
 
-OP_INFO, OP_PUT_KEY, OP_COMMIT, OP_GRAM, OP_BIN1, OP_OUTER = range(6)
-NAMES = {OP_INFO: "info", OP_PUT_KEY: "put_key", OP_COMMIT: "commit", OP_GRAM: "gram", OP_BIN1: "bin1", OP_OUTER: "outer"}
+OP_INFO, OP_PUT_KEY, OP_COMMIT, OP_GRAM, OP_BIN1, OP_OUTER, OP_FOLD = range(7)
+NAMES = {OP_INFO: "info", OP_PUT_KEY: "put_key", OP_COMMIT: "commit", OP_GRAM: "gram",
+         OP_BIN1: "bin1", OP_OUTER: "outer", OP_FOLD: "fold"}
 
 
 def read_exact(conn, n):
@@ -113,6 +114,11 @@ class Service:
                 raise ValueError("gram columns")
             packed = np.frombuffer(bufs[0], "<u4").reshape(64, words)
             return [k1.gram(packed, self.gram_tile).astype("<u8").tobytes()]
+        if op == OP_FOLD:
+            columns, rings = args
+            packed = np.frombuffer(bufs[0], "<u4").reshape(columns, rings, 8)
+            terms = np.frombuffer(bufs[1], "<i4").reshape(columns, 48)
+            return [k1.fold(packed, terms).astype("<i4", copy=False).tobytes()]
         if op == OP_BIN1:
             columns, words = args
             packed = np.frombuffer(bufs[0], "<u4").reshape(columns, words)

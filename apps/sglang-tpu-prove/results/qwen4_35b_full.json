@@ -1,0 +1,60 @@
+{
+  "repo": "Qwen/Qwen4-35B-A3B",
+  "revision": "c93e56b88723044caa5fb44d752795e41f7a0cc8",
+  "date": "2026-12-29",
+  "status": "blocked_before_weight_transfer",
+  "gpu": null,
+  "allocation": {
+    "initial_active_sessions": 0,
+    "outcomes_in_priority_order": [
+      {"gpu": "NVIDIA H100", "high_memory": true, "outcome": "accelerator_rejected"},
+      {"gpu": "NVIDIA A100", "high_memory": true, "outcome": "HTTP 503"},
+      {"gpu": "NVIDIA A100", "high_memory": false, "outcome": "HTTP 503"},
+      {"gpu": "NVIDIA L4", "high_memory": false, "outcome": "HTTP 503"}
+    ],
+    "stop": "session_not_found",
+    "final_active_sessions": 0
+  },
+  "weight_bytes_downloaded_locally": 0,
+  "weight_bytes_downloaded_remotely": 0,
+  "metadata_only": {
+    "transformers_revision": "312d00aad03056da5ae56c1302b5db594b92e711",
+    "config_sha256": "14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1ba",
+    "index_sha256": "0e83dee470bca51ebfd44394ac57cd7136e3ce497660af7c47c171348242e947",
+    "text_tensor_names_matched": 1102,
+    "shards_with_text": 33,
+    "calculated_private_layout_bytes": 29950207672,
+    "shape_only_check": {
+      "device": "meta",
+      "active_and_gated_layouts_checked": true,
+      "output_shape": [64, 248320],
+      "tensor_values_evaluated": false
+    }
+  },
+  "planned_packet": {
+    "layers": 40,
+    "prompt_tokens": 48,
+    "generated_tokens": 16,
+    "routed_experts": 256,
+    "top_k": 8,
+    "possible_blocks": 655360,
+    "unselected_blocks_by_shape": 634880,
+    "unselected_percent_by_shape": 96.875
+  },
+  "prompt": null,
+  "prompt_ids": null,
+  "generated": null,
+  "generated_ids": null,
+  "modes_equal": null,
+  "measured_ring_skip_percent": null,
+  "offline_ms": null,
+  "native_64_token_forward_ms": null,
+  "online_prove_ms": null,
+  "model_bytes": null,
+  "request_bytes": null,
+  "proof_bytes": null,
+  "cpu_verify_ms": null,
+  "wasm_verify_ms": null,
+  "tampering": null,
+  "proof_status": "missing_online_circuit_and_verifier_support"
+}

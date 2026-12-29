@@ -1,6 +1,7 @@
 //! The accelerator ABI declared by `metal.rs` of the sparkprove app, without
 //! Metal. Every kernel has an exact host implementation here. The
-//! bit and digit commitments, Gram matrix and Bin1 projection can instead be sent to a kernel service that evaluates them as
+//! bit and digit commitments, Gram matrix, Bin1 projection and bit fold
+//! can instead be sent to a kernel service that evaluates them as
 //! INT8 matrix products; see `sgl_jax_prove/kernel_service.py`.
 //!
 //! The service is untrusted by construction: its outputs enter the proof as
@@ -82,6 +83,7 @@ const OP_COMMIT: u32 = 2;
 const OP_GRAM: u32 = 3;
 const OP_BIN1: u32 = 4;
 const OP_OUTER: u32 = 5;
+const OP_FOLD: u32 = 6;
 
 struct Remote {
     stream: UnixStream,
@@ -91,6 +93,7 @@ struct Remote {
     gram: bool,
     bin1: bool,
     outer: bool,
+    fold: bool,
     check: bool,
 }
 
@@ -162,8 +165,8 @@ fn remote() -> Option<&'static Mutex<Remote>> {
         let path = std::env::var_os("SPLIFF_KERNEL_SERVICE")?;
         let stream = UnixStream::connect(&path)
             .unwrap_or_else(|e| panic!("kernel service at {path:?}: {e}"));
-        let ops =
-            std::env::var("SPLIFF_KERNEL_OPS").unwrap_or_else(|_| "commit,gram,bin1,outer".into());
+        let ops = std::env::var("SPLIFF_KERNEL_OPS")
+            .unwrap_or_else(|_| "commit,gram,bin1,outer,fold".into());
         let has = |name: &str| ops.split(',').any(|o| o == name);
         let mut r = Remote {
             stream,
@@ -172,6 +175,7 @@ fn remote() -> Option<&'static Mutex<Remote>> {
             gram: has("gram"),
             bin1: has("bin1"),
             outer: has("outer"),
+            fold: has("fold"),
             check: std::env::var_os("SPLIFF_KERNEL_CHECK").is_some(),
         };
         let info = r.call(OP_INFO, &[], &[]);
@@ -181,6 +185,15 @@ fn remote() -> Option<&'static Mutex<Remote>> {
         Some(Mutex::new(r))
     })
     .as_ref()
+}
+
+pub fn require_gpu_commit() -> crate::Result<()> {
+    let mut r = remote().ok_or("missing kernel service")?.lock().unwrap();
+    let info = r.call(OP_INFO, &[], &[]);
+    if !r.commit || !r.outer || !std::str::from_utf8(&info[0])?.contains("\"platform\": \"gpu\"") {
+        return Err("GPU commitment and outer kernels required".into());
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -472,6 +485,28 @@ fn weight_planes(w: &[i8], out: &mut [u32], width: usize) {
         });
 }
 
+fn fold_remote(r: &mut Remote, bits: &[u32], terms: &[i32], out: &mut [i32], rings: usize) {
+    let h = rings * D;
+    let words = rings * 8;
+    assert_eq!(bits.len(), terms.len() / 48 * words);
+    assert_eq!(out.len(), (terms.len() / 48).div_ceil(32) * h);
+    for ((group, challenge), dst) in bits
+        .chunks(32 * words)
+        .zip(terms.chunks(32 * 48))
+        .zip(out.chunks_exact_mut(h))
+    {
+        let reply = r.call(
+            OP_FOLD,
+            &[(challenge.len() / 48) as u64, rings as u64],
+            &[bytes(group), bytes(challenge)],
+        );
+        assert_eq!(reply[0].len(), h * 4);
+        for (v, bytes) in dst.iter_mut().zip(reply[0].chunks_exact(4)) {
+            *v = i32::from_le_bytes(bytes.try_into().unwrap());
+        }
+    }
+}
+
 /// Signed negacyclic fold of 32-column groups, one 256-coefficient ring each.
 fn fold_bits(
     bits: &[u32],
@@ -643,16 +678,19 @@ pub unsafe extern "C" fn gpu_run(
             let out = output::<i32>(data, sizes, 2);
             let shape = input::<u32>(data, sizes, 3);
             let (ct, live) = (ct(4), input::<u8>(data, sizes, 5));
-            timed(6, || {
-                fold_bits(
-                    bits,
-                    terms,
-                    out,
-                    shape[0] as usize,
-                    shape[1] as usize,
-                    ct,
-                    live,
-                )
+            let (rings, q) = (shape[0] as usize, shape[1] as usize);
+            timed(6, || match remote() {
+                Some(r) if r.lock().unwrap().fold => {
+                    let mut r = r.lock().unwrap();
+                    REMOTE_CALLS[6].fetch_add(1, Relaxed);
+                    fold_remote(&mut r, bits, terms, out, rings);
+                    if r.check {
+                        let mut reference = vec![0; out.len()];
+                        fold_bits(bits, terms, &mut reference, rings, q, ct, live);
+                        assert!(reference == *out, "kernel service fold differs from host");
+                    }
+                }
+                _ => fold_bits(bits, terms, out, rings, q, ct, live),
             });
         }
         _ => return 0,
@@ -758,6 +796,36 @@ pub unsafe extern "C" fn gpu_round(
 mod tests {
     use super::*;
     use crate::transcript::Coins;
+
+    #[test]
+    fn bit_fold_groups() {
+        use crate::ntt::Challenge;
+        let mut rng = Coins::new(&[11; 32]);
+        let (columns, rings) = (35, 19);
+        let packed: Vec<_> = (0..columns * rings * 8)
+            .map(|_| rng.word() as u32)
+            .collect();
+        let challenges = Challenge::batch(&mut rng, columns);
+        let terms: Vec<_> = challenges
+            .iter()
+            .flat_map(|c| c.terms.iter().map(|&(j, s)| j as i32 + 256 * s as i32))
+            .collect();
+        let mut expected = vec![0; 2 * rings * D];
+        fold_bits(&packed, &terms, &mut expected, rings, columns, false, &[]);
+        let mut total = vec![0i64; rings * D];
+        for group in expected.chunks_exact(rings * D) {
+            for (x, &y) in total.iter_mut().zip(group) {
+                *x += i64::from(y);
+            }
+        }
+        assert_eq!(
+            crate::metal::fold_bits(&packed, rings * D, &challenges, None),
+            total
+        );
+        if remote().is_some() {
+            assert!(REMOTE_CALLS[6].load(Relaxed) > 0);
+        }
+    }
 
     #[test]
     fn inverse_transform_and_limbs_round_trip() {

@@ -59,7 +59,22 @@ def main():
     bits[:, :5] = 0
     proj = rng.integers(0, 2**32, (256, words, 2), dtype=np.uint32)
     assert np.array_equal(k1.bin1(bits, proj, tile=16), k1.reference_bin1(bits, proj)), "bin1"
-    print("PASS stage-1 kernels: commit, outer, gram, bin1 equal the integer references")
+    for columns in (1, 7, 32):
+        data = rng.integers(0, 2**32, (columns, 19, 8), dtype=np.uint32)
+        data[:, 0] = 0
+        data[:, 1] = 0xffffffff
+        shifts = np.stack([rng.choice(256, 48, replace=False) for _ in range(columns)])
+        signs = rng.choice([-1, 1], shifts.shape)
+        terms = (shifts + 256 * signs).astype(np.int32)
+        got = k1.fold(data, terms, tile=8)
+        ref = np.zeros((19, 256), np.int64)
+        for row, offsets, factors in zip(k1.reference_bits(data), shifts, signs):
+            for shift, sign in zip(offsets, factors):
+                rotated = np.roll(row, shift, axis=1)
+                rotated[:, :shift] *= -1
+                ref += sign * rotated
+        assert np.array_equal(got, ref), "signed fold"
+    print("PASS stage-1 kernels: commit, outer, gram, bin1, fold equal the integer references")
 
 
 if __name__ == "__main__":

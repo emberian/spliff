@@ -4,6 +4,26 @@ The Rust prover executes an integer transformer and proves its greedy output IDs
 
 **Research software.** The [shared protocol](../sparkprove-zkml/README.md) has no end-to-end soundness or zero-knowledge proof here. These experiments establish no post-quantum security level.
 
+## Qwen4-35B-A3B full text checkpoint
+
+**Blocked before weight transfer.** The [attempt record](results/qwen4_35b_full.json) contains no inference or proof measurements. The NVIDIA H100 request was rejected. Both NVIDIA A100 options and NVIDIA L4 returned HTTP 503. No session remained active. No checkpoint weight bytes reached the local machine.
+
+The metadata check compared all 1,102 text and output tensor names in the [pinned index](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/c93e56b88723044caa5fb44d752795e41f7a0cc8/model.safetensors.index.json) with the Rust layout. It also checked the [configuration](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/c93e56b88723044caa5fb44d752795e41f7a0cc8/config.json) and [Transformers source](https://github.com/huggingface/transformers/blob/312d00aad03056da5ae56c1302b5db594b92e711/src/transformers/models/qwen4_moe/modeling_qwen4_moe.py) by SHA-256. The 29,950,207,672-byte private layout is calculated from dimensions. The CUDA path, tensor shapes inside the shards, memory peaks and generated text remain unverified.
+
+The new driver covers preparation, offline commitment and inference. After building as described below, the first command reads public metadata and Python source only. The second requires a Linux NVIDIA host with CUDA PyTorch, Triton, Tokenizers, NumPy, GPU JAX and space for the private checkpoint. Keep the entire run directory on that host.
+
+```sh
+python -B bench/qwen4_run.py --bin "$bin" --metadata-only
+python -B bench/qwen4_run.py --bin "$bin" --private-run-dir "$work/qwen4"
+```
+
+* `bench/qwen4_checkpoint.py` checks for Linux and CUDA before shard access. It reads headers and contiguous text ranges in windows up to 64 MiB. It excludes vision and multi-token prediction weights. Routed matrices and the 128 n-gram shards use signed INT4, other projection weights and token embeddings use INT8. Each output row retains its FP32 scale.
+* `qwen4-commit` streams these files, scales, normalization vectors, convolution filters and lookup constants through the rank-seven bit commitment and outer root. The model header `Q4TEXT01` includes a digest of the revision and ordered file layout. The private file contains the column blinds and root opening. The offline command requires both commitment kernels on a GPU.
+* `bench/qwen4_forward.py` takes the first 48 tokens of the science prompt in `PROMPT` using `tokenizer-compat/tokenizer.json`. It requests 16 greedy outputs, checks each against the 248,320-way argmax and evaluates the final token as input too. The forward timer covers one warm 64-position call. Decoding by recomputing prefixes has a separate timer. The graph uses four streams, the n-gram module in the second layer, 30 recurrent and 10 indexed attention blocks, 40 routed and shared expert blocks, and the final normalized mixer. Weight projections use signed INT8 inputs and INT32 sums. Scales, nonlinearities, depthwise convolution, attention and recurrent state use FP32.
+* The driver compares selected expert products, routing IDs, stream states and logits bit for bit. It checks deselected products and counts zero rings in the gated inputs. The 655,360 possible blocks and 634,880 unselected blocks (96.875%) follow from the shape. Measured skip rates require a successful run. The independent 18-row projection checks do not bind the computations to the offline root.
+
+**Proof gap.** The shared online circuit lacks these operators and scaled arithmetic. Its current model width limit is 512. The Wasm verifier accepts only its two built-in shapes and requires fewer than 2³¹ packed bits. The routed weights alone occupy 128,849,018,880 bits at INT4. The current verifiers reject the new model header. The driver does not emit a proof. No CPU or Wasm acceptance, tampering result, latency target or security level has been established for this checkpoint.
+
 ## Tesla T4 measurements
 
 The host had two Intel Xeon vCPUs at 2.00 GHz and 12 GiB RAM. JAX 0.11.1 used one Tesla T4 with 15 GiB VRAM. Each case used seeded synthetic INT4 weights, a 61-token prompt and four greedy outputs. The checkpoint names identify routing shapes. The [pretrained layer measurements](#pretrained-layers) use actual checkpoint tensors separately.
@@ -84,7 +104,8 @@ To use the service outside the driver, start `python -B -m sgl_jax_prove.kernel_
 * **Bit commitment.** Split the coefficient-domain key into eight signed base-256 limbs per rank. The device multiplies 56 key rows by the signed rotation matrix of each live bit ring and sums by column.
 * **Outer roots and digit columns.** Split signed inputs into three balanced radix-255 digits. The digit range is -127 through 127 so negation is exact in INT8. The device multiplies all three planes and widens the INT32 dot products to INT64 before recombination. The host recombines key limbs modulo the commitment prime, transforms back and applies the public root block multipliers.
 * **Gram and Bin1.** The device unpacks bit stripes and computes the 64-row Gram matrix and 256 ternary projections. The CPU verifier generates the same public projection stream in 1,024-bit stripes. Only one stripe's byte subset tables per worker need to be resident.
-* **Host work.** The Rust trace, Freivalds arithmetic, sumchecks, folds and terminal R36 opening remain on CPU. Separate native JAX timings cover inference only. No TPU timing is claimed.
+* **Bit fold.** The optional `fold` service operation multiplies each bit ring by a signed rotation matrix built from the 48 challenge terms. The device sums groups of up to 32 columns. The host combines the partial sums. The historical measurements above used the host fold.
+* **Host work.** The Rust trace, Freivalds arithmetic, sumchecks, digit folds and terminal R36 opening remain on CPU. Separate native JAX timings cover inference only. No TPU timing is claimed.
 
 `build.rs` applies `src/protocol.patch` to private copies in Cargo's output directory. It reuses the shared routed circuit and transpose in `../sparkprove-zkml/src`, redirects packing, verification and commitment operations to this application and separates the transcript domain from earlier encodings. Earlier proofs require their original verifier.
 
@@ -116,6 +137,9 @@ cargo test --release --locked -- routed:: protocol::roundtrip protocol::controls
   protocol::bin1_transpose protocol::identical_proof_with_public_and_audit_schedules \
   metal::public_schedule_only_marks_structural_zeros backend::
 python -B tests/test_stage1_kernels.py
+python -B tests/test_qwen4.py
+python -B tests/test_qwen4_layout.py "$bin"
+cargo test --locked qwen4::full_layout
 python -B tests/test_untrusted_service.py "$bin" "$work/faults"
 python -B tests/test_int_engine.py "$bin" "$work/engine"
 python -B tests/test_statement_binding.py "$bin" "$work/statements"

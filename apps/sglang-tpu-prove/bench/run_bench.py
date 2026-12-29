@@ -7,7 +7,7 @@ For every case and backend this proves a seeded synthetic model, verifies the
 proof with a separate verifier process that receives only the model digest,
 the request and the proof, runs the bit-tampering gauntlet on that verifier,
 and times native inference of the same weights on the JAX device. The
-`service` backend sends the bit and digit commitments, Gram and Bin1 kernels to
+`service` backend sends the bit and digit commitments, Gram, Bin1 and bit fold to
 `sgl_jax_prove.kernel_service` on the JAX device, once with every result
 compared against the host and once timed.
 
@@ -169,7 +169,7 @@ def main():
     ap.add_argument("--tamper-multi", default="64")
     ap.add_argument("--no-tamper", action="store_true")
     ap.add_argument("--tamper-backends", default="host,service", help="which proofs get the tampering gauntlet")
-    ap.add_argument("--kernel-ops", default="commit,gram,bin1,outer", help="kernels the service evaluates")
+    ap.add_argument("--kernel-ops", default="commit,gram,bin1,outer,fold", help="kernels the service evaluates")
     ap.add_argument("--require-accelerator", action="store_true", help="fail on a CPU service or missing dispatch")
     ap.add_argument("--no-native", action="store_true")
     ap.add_argument("--commit-batch", type=int, default=2048)
@@ -221,7 +221,7 @@ def main():
                         raise RuntimeError("accelerator required")
                     for run_record in (checked, record):
                         for op in args.kernel_ops.split(","):
-                            k = run_record["kernels"][op]
+                            k = run_record["kernels"]["fold_bits" if op == "fold" else op]
                             if not k["calls"] or k["calls"] != k["remote_calls"]:
                                 raise RuntimeError(f"missing accelerator call for {op}")
                 certify(args, record, base / "service")

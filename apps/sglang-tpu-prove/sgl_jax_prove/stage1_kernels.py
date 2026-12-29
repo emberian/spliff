@@ -1,13 +1,14 @@
 """Stage-1 prover kernels as INT8 matrix products.
 
 The prover commits to packed bit planes (INT4 weight planes, activation
-planes). Four of its kernels are integer linear maps of those bits, so each is
+planes). Five of its kernels use integer products, so each is
 an exact `int8 x int8 -> int32` product:
 
 * ring commitment: every live 256-bit ring times its key ring in
   Z[X]/(X^256+1), with the 61-bit key split into eight signed byte limbs;
 * outer root blocks and digit columns with balanced radix-255 inputs;
 * Gram matrix of 64 super-columns;
+* signed negacyclic folding of groups of up to 32 columns;
 * Bin1: a ternary projection of every column.
 
 Each dot accumulates in int32. A compiled scan combines tiles in int64. Reduction modulo the commitment prime happens on the host after the
@@ -151,6 +152,33 @@ def bin1(packed, key, tile):
     """Packed [k, n] words and [256, n, 2] signs -> [k, 256]."""
     with jax.enable_x64():
         return np.array(_bin1(_tiles(packed, tile), _tiles(key, tile)))
+
+
+@jax.jit
+def _fold(packed, coeff):
+    index, sign = _negacyclic_tables()
+    rotation = coeff[:, index] * sign
+
+    def step(_, stripe):
+        bits = unpack_bits(stripe).reshape(stripe.shape[0], stripe.shape[1], D)
+        # At most 48 signed terms per column, at most 32 columns.
+        return None, int8_matmul(bits, rotation).sum(axis=0, dtype=jnp.int32)
+
+    return lax.scan(step, None, packed)[1]
+
+
+def fold(packed, terms, tile=256):
+    """Fold one group of [column, ring, 8] words with 48 shifts per column."""
+    columns, rings, words = packed.shape
+    if not (1 <= columns <= 32 and words == 8 and terms.shape == (columns, 48) and rings > 0):
+        raise ValueError("fold geometry")
+    shifts, signs = terms & 255, terms >> 8
+    if not np.all((signs == 1) | (signs == -1)):
+        raise ValueError("fold coefficient")
+    coeff = np.zeros((columns, D), np.int8)
+    np.add.at(coeff, (np.arange(columns)[:, None], shifts), signs)
+    stripes = _tiles(packed, min(tile, rings))
+    return np.array(_fold(stripes, coeff)).reshape(-1, D)[:rings]
 
 
 # NumPy references for the tests.
