@@ -1,0 +1,73 @@
+--- a/ntt.rs
++++ b/ntt.rs
+@@ -409,6 +409,9 @@
+         }
+     }
+     pub fn commit(&self, x: &[i64], sparse: bool) -> Image {
++        if let Some(image) = crate::backend::root(&self.base.a, &self.mix, x, BLOCK, sparse) {
++            return image;
++        }
+         x.par_chunks(BLOCK)
+             .zip(self.mix.par_chunks(C))
+             .map(|(block, mix)| {
+--- a/outer.rs
++++ b/outer.rs
+@@ -95,6 +95,9 @@
+     if cols.is_empty() {
+         return vec![];
+     }
++    if let Some(images) = crate::backend::outer(&key.a, cols, sparse) {
++        return cm_digits(&images);
++    }
+     let a: Vec<_> = cols
+         .par_iter()
+         .map(|c| key.commit_digits(c, sparse))
+--- a/protocol.rs
++++ b/protocol.rs
+@@ -265,6 +265,7 @@
+     };
+     println!("activation_rings={rings} skipped_rings={zero} skip_pct={:.3} skipped_words={words} word_skip_pct={:.3}",
+         100. * zero as f64/rings as f64,100. * words as f64/packed.len() as f64);
++    crate::routed::report(c, packed, live);
+     if c.report_routed(packed, live) {
+         return;
+     }
+@@ -315,8 +316,7 @@
+         let start = model_bits.len();
+         bits.resize(n / 32, 0);
+         bits[..start].copy_from_slice(model_bits);
+-        metal::activations_into(&c, &mut bits[start..start + c.bits * d / 32]);
+-        c.pack_routed(&mut bits[start..]);
++        crate::routed::pack(&c, &mut bits[start..start + c.bits * d / 32], schedule.is_some());
+         let mut act = blinds(k - m.k);
+         let live = schedule.as_deref().map(|v| &v[start / 8..]);
+         if tr.options.report_skips {
+@@ -432,7 +432,7 @@
+         }
+         p.total += bit.a * bx * by + bit.b * bit_rows * sc::dot(&ey[..k], &p.cols[..k]);
+         p.total +=
+-            linear * bin1_verifier_dot(&bin1_seed, h, &jy, &p.rows) * sc::dot(&jc, &p.cols[..k]);
++            linear * crate::verifier::bin1_verifier_dot(&bin1_seed, h, &jy, &p.rows) * sc::dot(&jc, &p.cols[..k]);
+         let blocks = k / 64;
+         let scale = sc::dot(&p.low, &low);
+         let r = eq(&p.r[ed..log(h)]);
+@@ -649,7 +649,7 @@
+     let y: Vec<_> = (0..256).map(|_| r.f()).collect();
+     let rows: Vec<_> = (0..h).map(|_| r.f()).collect();
+     let pulled = pull_projection(&key, h, &y);
+-    assert_eq!(bin1_verifier_dot(&seed, h, &y, &rows), sc::dot(&pulled, &rows));
++    assert_eq!(crate::verifier::bin1_verifier_dot(&seed, h, &y, &rows), sc::dot(&pulled, &rows));
+     for (i, x) in pulled.into_iter().enumerate() {
+         let mut v = ZERO;
+         for (j, &f) in y.iter().enumerate() {
+--- a/transcript.rs
++++ b/transcript.rs
+@@ -56,7 +56,7 @@
+ }
+ impl Tape {
+     pub fn new(proof: Option<Vec<u8>>, model: &[u8], request: &[u8]) -> Self {
+-        let mut h = blake3::Hasher::new_derive_key("sparkprove/int4/rank7/r36/v3");
++        let mut h = blake3::Hasher::new_derive_key("sglang/int4/rank7/r36/token-rings/v1");
+         for x in [model, request] {
+             h.update(&(x.len() as u64).to_le_bytes());
+             h.update(x);

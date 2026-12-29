@@ -11,11 +11,11 @@ import sys
 
 COLUMNS = [
     "case", "backend", "layers", "hidden", "experts", "top_k", "vocab", "int4_weights",
-    "prompt_len", "steps", "routed_pair_skip_pct", "routed_ring_skip_pct", "activation_ring_skip_pct",
+    "prompt_len", "steps", "routed_pair_skip_pct", "routed_ring_skip_pct", "expert_group_skip_pct", "activation_ring_skip_pct",
     "commit_rings", "commit_rings_skipped", "offline_ms", "prove_ms", "host_native_ms",
     "jax_native_active_ms", "jax_native_gated_ms", "prove_over_jax_native", "prove_over_host_native",
     "proof_bytes", "cpu_verify_ms", "tamper_rejected", "tamper_trials",
-    "commit_ms", "gram_ms", "bin1_ms", "fold_ms", "round_ms", "jax_device",
+    "commit_ms", "outer_ms", "gram_ms", "bin1_ms", "fold_ms", "round_ms", "jax_device",
 ]
 
 
@@ -41,6 +41,7 @@ def rows(entries):
                 "steps": run["steps"],
                 "routed_pair_skip_pct": round(100 * routing["skipped"] / pairs, 3) if pairs else "",
                 "routed_ring_skip_pct": skips.get("routed_skip_pct", ""),
+                "expert_group_skip_pct": skips.get("expert_skip_pct", ""),
                 "activation_ring_skip_pct": skips.get("skip_pct", ""),
                 "commit_rings": kernels["commit_rings"],
                 "commit_rings_skipped": kernels["commit_rings_skipped"],
@@ -51,11 +52,12 @@ def rows(entries):
                 "jax_native_gated_ms": round(gated, 4) if gated else "",
                 "prove_over_jax_native": round(run["prove_ms"] / active, 2) if active else "",
                 "prove_over_host_native": round(run["prove_ms"] / run["host_native_ms"], 2),
-                "proof_bytes": run["proof_bytes"],
+                "proof_bytes": run.get("proof_bytes", ""),
                 "cpu_verify_ms": run["cpu_verify_median_ms"],
                 "tamper_rejected": tamper.get("rejected", ""),
                 "tamper_trials": tamper.get("trials", ""),
                 "commit_ms": kernels["commit"]["ms"],
+                "outer_ms": kernels.get("outer", {}).get("ms", ""),
                 "gram_ms": kernels["gram"]["ms"],
                 "bin1_ms": kernels["bin1"]["ms"],
                 "fold_ms": kernels["fold_bits"]["ms"],
@@ -67,7 +69,7 @@ def rows(entries):
 def main():
     *sources, out = sys.argv[1:]
     with open(out, "w", newline="") as f:
-        writer = csv.DictWriter(f, COLUMNS)
+        writer = csv.DictWriter(f, COLUMNS, lineterminator="\n")
         writer.writeheader()
         for source in sources:
             data = json.load(open(source))

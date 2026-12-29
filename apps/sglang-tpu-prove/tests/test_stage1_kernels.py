@@ -32,6 +32,23 @@ def main():
     got = k1.commit(jnp.asarray(key), pairs, packed, columns, batch=64)
     assert np.array_equal(got, k1.reference_commit(key, pairs, packed, columns)), "commit bound"
 
+    # Negacyclic signs must be exact at both ends of the digit range.
+    # The result exceeds INT32 even though every dot product fits.
+    digits = rng.integers(-127, 128, (live, 3, k1.D), dtype=np.int8)
+    digits[:10] = -127
+    digits[10] = 127
+    got = k1.outer(jnp.asarray(key), pairs, digits, columns, batch=13)
+    values = np.einsum("ijk,j->ik", digits, np.array([1, 255, 65025], np.int64))
+    ref = np.zeros_like(got)
+    for (col, ring), poly in zip(pairs, values):
+        for dst, limb in zip(ref[col].reshape(-1, k1.D), key[ring]):
+            full = np.convolve(limb.astype(np.int64), poly)
+            dst += full[:k1.D]
+            dst[:-1] -= full[k1.D:]
+    assert np.max(np.abs(ref)) > 2**31
+    assert np.array_equal(got, ref), "signed outer"
+    assert not k1.commit(key, pairs[:0], packed[:0], columns, 32).any()
+
     words = 37
     bits = rng.integers(0, 2**32, (64, words), dtype=np.uint32)
     bits[:, 10:20] = 0
@@ -42,7 +59,7 @@ def main():
     bits[:, :5] = 0
     proj = rng.integers(0, 2**32, (256, words, 2), dtype=np.uint32)
     assert np.array_equal(k1.bin1(bits, proj, tile=16), k1.reference_bin1(bits, proj)), "bin1"
-    print("PASS stage-1 kernels: commit, gram, bin1 equal the integer references")
+    print("PASS stage-1 kernels: commit, outer, gram, bin1 equal the integer references")
 
 
 if __name__ == "__main__":

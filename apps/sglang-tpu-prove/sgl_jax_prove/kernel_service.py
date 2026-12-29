@@ -22,8 +22,8 @@ import numpy as np
 
 from . import stage1_kernels as k1
 
-OP_INFO, OP_PUT_KEY, OP_COMMIT, OP_GRAM, OP_BIN1 = range(5)
-NAMES = {OP_INFO: "info", OP_PUT_KEY: "put_key", OP_COMMIT: "commit", OP_GRAM: "gram", OP_BIN1: "bin1"}
+OP_INFO, OP_PUT_KEY, OP_COMMIT, OP_GRAM, OP_BIN1, OP_OUTER = range(6)
+NAMES = {OP_INFO: "info", OP_PUT_KEY: "put_key", OP_COMMIT: "commit", OP_GRAM: "gram", OP_BIN1: "bin1", OP_OUTER: "outer"}
 
 
 def read_exact(conn, n):
@@ -69,6 +69,7 @@ class Service:
         self.bin1_tile = bin1_tile
         self.stats = {name: {"calls": 0, "ms": 0.0, "in_bytes": 0} for name in NAMES.values()}
         self.stats["commit"]["rings"] = 0
+        self.stats["outer"]["rings"] = 0
         self.device = str(jax.devices()[0])
 
     def info(self):
@@ -99,6 +100,13 @@ class Service:
             self.stats["commit"]["rings"] += int(count)
             sums = k1.commit(self.keys[key_id], pairs, packed, columns, self.commit_batch)
             return [sums.astype("<i8").tobytes()]
+        if op == OP_OUTER:
+            key_id, columns, count = args
+            pairs = np.frombuffer(bufs[0], "<u4").reshape(count, 2)
+            digits = np.frombuffer(bufs[1], np.int8).reshape(count, 3, k1.D)
+            self.stats["outer"]["rings"] += int(count)
+            sums = k1.outer(self.keys[key_id], pairs, digits, columns, min(512, self.commit_batch))
+            return [sums.astype("<i8", copy=False).tobytes()]
         if op == OP_GRAM:
             columns, words = args
             if columns != 64:
@@ -147,6 +155,7 @@ def listen(path, service, stats=None, once=False, ready=None):
         while True:
             conn, _ = server.accept()
             with conn:
+                service.keys.clear()
                 try:
                     service.serve(conn)
                 except (ConnectionError, ValueError) as exc:

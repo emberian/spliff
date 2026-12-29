@@ -14,6 +14,7 @@ fn run(mut c: Command) {
 
 fn main() {
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
+    adapt_protocol(&out);
     let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
     let os = env::var("CARGO_CFG_TARGET_OS").unwrap();
     let apple = os == "macos";
@@ -64,7 +65,7 @@ fn main() {
         let mut c = Command::new(if *is_cxx { &cxx } else { &cc });
         if *is_cxx {
             c.args(["-std=c++20", "-I", headers, "-Wall", "-Wextra"]);
-            c.arg("-Wno-unused-parameter");
+            c.args(["-Wno-unused-parameter", "-include", "unordered_map"]);
             if !arm {
                 c.args(["-I", "csrc/compat"]);
             }
@@ -97,4 +98,29 @@ fn main() {
         println!("cargo:rustc-link-lib=pthread");
         println!("cargo:rustc-link-lib=dl");
     }
+}
+
+/// Keep changes to the shared circuit local to this application. Apply a
+/// checked unified diff only to fresh copies in Cargo's private build tree.
+fn adapt_protocol(out: &std::path::Path) {
+    let source = std::path::Path::new("../sparkprove-zkml/src");
+    println!("cargo:rustc-check-cfg=cfg(feature, values(\"external_routed\"))");
+    let modules = ["ntt", "outer", "protocol", "transcript"];
+    let mut declarations = String::new();
+    for name in modules {
+        declarations.push_str(&format!("mod {name};\n"));
+    }
+    std::fs::write(out.join("modules.rs"), declarations).unwrap();
+    for name in modules {
+        let src = source.join(format!("{name}.rs"));
+        println!("cargo:rerun-if-changed={}", src.display());
+        std::fs::copy(&src, out.join(src.file_name().unwrap())).unwrap();
+    }
+    println!("cargo:rerun-if-changed=src/protocol.patch");
+    let mut patch = Command::new("patch");
+    patch
+        .current_dir(out)
+        .args(["-p1", "-f", "-F0", "-i"])
+        .arg(std::fs::canonicalize("src/protocol.patch").unwrap());
+    run(patch);
 }

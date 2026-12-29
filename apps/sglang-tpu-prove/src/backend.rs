@@ -1,7 +1,6 @@
 //! The accelerator ABI declared by `metal.rs` of the sparkprove app, without
-//! Metal. Every kernel has an exact host implementation here. The three
-//! linear maps over packed bit planes (ring commitment, Gram matrix, Bin1
-//! projection) can instead be sent to a kernel service that evaluates them as
+//! Metal. Every kernel has an exact host implementation here. The
+//! bit and digit commitments, Gram matrix and Bin1 projection can instead be sent to a kernel service that evaluates them as
 //! INT8 matrix products; see `sgl_jax_prove/kernel_service.py`.
 //!
 //! The service is untrusted by construction: its outputs enter the proof as
@@ -28,7 +27,7 @@ use std::{
 /// Signed base-256 limbs of one coefficient of the commitment key.
 pub const LIMBS: usize = 8;
 
-const NAMES: [&str; 8] = [
+const NAMES: [&str; 9] = [
     "commit",
     "gram",
     "bin1",
@@ -37,10 +36,11 @@ const NAMES: [&str; 8] = [
     "round",
     "fold_bits",
     "key_upload",
+    "outer",
 ];
-static CALLS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
-static NANOS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
-static REMOTE_CALLS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+static CALLS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+static NANOS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+static REMOTE_CALLS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 static RINGS: AtomicU64 = AtomicU64::new(0);
 static RINGS_SKIPPED: AtomicU64 = AtomicU64::new(0);
 
@@ -81,6 +81,7 @@ const OP_PUT_KEY: u32 = 1;
 const OP_COMMIT: u32 = 2;
 const OP_GRAM: u32 = 3;
 const OP_BIN1: u32 = 4;
+const OP_OUTER: u32 = 5;
 
 struct Remote {
     stream: UnixStream,
@@ -89,6 +90,7 @@ struct Remote {
     commit: bool,
     gram: bool,
     bin1: bool,
+    outer: bool,
     check: bool,
 }
 
@@ -160,7 +162,8 @@ fn remote() -> Option<&'static Mutex<Remote>> {
         let path = std::env::var_os("SPLIFF_KERNEL_SERVICE")?;
         let stream = UnixStream::connect(&path)
             .unwrap_or_else(|e| panic!("kernel service at {path:?}: {e}"));
-        let ops = std::env::var("SPLIFF_KERNEL_OPS").unwrap_or_else(|_| "commit,gram,bin1".into());
+        let ops =
+            std::env::var("SPLIFF_KERNEL_OPS").unwrap_or_else(|_| "commit,gram,bin1,outer".into());
         let has = |name: &str| ops.split(',').any(|o| o == name);
         let mut r = Remote {
             stream,
@@ -168,6 +171,7 @@ fn remote() -> Option<&'static Mutex<Remote>> {
             commit: has("commit"),
             gram: has("gram"),
             bin1: has("bin1"),
+            outer: has("outer"),
             check: std::env::var_os("SPLIFF_KERNEL_CHECK").is_some(),
         };
         let info = r.call(OP_INFO, &[], &[]);
@@ -261,24 +265,34 @@ fn ring_live(bits: &[u32], ring: usize, ct: bool, live: &[u8]) -> bool {
 // Kernels
 
 /// Slot 0 of each column's `tile` partial images receives the whole sum.
-fn commit_host(bits: &[u32], key: &[u64], out: &mut [u64], rings: usize, tile: usize, ct: bool, live: &[u8]) {
-    out.par_chunks_mut(tile * C).enumerate().for_each(|(col, dst)| {
-        dst.fill(0);
-        let acc = &mut dst[..C];
-        for r in 0..rings {
-            let ring = col * rings + r;
-            if !ring_live(bits, ring, ct, live) {
-                continue;
+fn commit_host(
+    bits: &[u32],
+    key: &[u64],
+    out: &mut [u64],
+    rings: usize,
+    tile: usize,
+    ct: bool,
+    live: &[u8],
+) {
+    out.par_chunks_mut(tile * C)
+        .enumerate()
+        .for_each(|(col, dst)| {
+            dst.fill(0);
+            let acc = &mut dst[..C];
+            for r in 0..rings {
+                let ring = col * rings + r;
+                if !ring_live(bits, ring, ct, live) {
+                    continue;
+                }
+                let w = &bits[ring * 8..ring * 8 + 8];
+                let s: [i64; D] = std::array::from_fn(|j| i64::from((w[j / 32] >> (j % 32)) & 1));
+                let v = ntt(&s);
+                let m = &key[r * C..(r + 1) * C];
+                for j in 0..C {
+                    acc[j] = red(acc[j] + mul(v[j % D], m[j]));
+                }
             }
-            let w = &bits[ring * 8..ring * 8 + 8];
-            let s: [i64; D] = std::array::from_fn(|j| i64::from((w[j / 32] >> (j % 32)) & 1));
-            let v = ntt(&s);
-            let m = &key[r * C..(r + 1) * C];
-            for j in 0..C {
-                acc[j] = red(acc[j] + mul(v[j % D], m[j]));
-            }
-        }
-    });
+        });
 }
 
 fn commit_remote(
@@ -370,7 +384,8 @@ fn bin1_host(bits: &[u32], key: &[u32], out: &mut [i32], n: usize, ct: bool, liv
             for &w in &words {
                 let u = column[w as usize];
                 let w = w as usize;
-                acc += (u & row[2 * w]).count_ones() as i32 - (u & row[2 * w + 1]).count_ones() as i32;
+                acc +=
+                    (u & row[2 * w]).count_ones() as i32 - (u & row[2 * w + 1]).count_ones() as i32;
             }
             *s = acc;
         }
@@ -392,11 +407,21 @@ unsafe impl<T> Send for Shared<T> {}
 unsafe impl<T> Sync for Shared<T> {}
 
 /// One word per (bit plane, 32 token positions). Each cell owns its planes.
-fn bit_planes(cells: &[Cell], values: &[i32], out: &mut [u32], tokens: usize, words: usize) {
+fn bit_planes(
+    cells: &[Cell],
+    values: &[i32],
+    out: &mut [u32],
+    tokens: usize,
+    words: usize,
+    routed: &[bool],
+) {
     let n = cells.len();
     let limit = out.len();
     let dst = Shared(out.as_mut_ptr());
     cells.par_iter().enumerate().for_each(|(i, c)| {
+        if !routed.is_empty() && routed[i] {
+            return;
+        }
         let dst = dst;
         for g in 0..words {
             let mut plane = [0u32; 32];
@@ -419,6 +444,20 @@ fn bit_planes(cells: &[Cell], values: &[i32], out: &mut [u32], tokens: usize, wo
     });
 }
 
+pub fn ordinary(c: &crate::positive_cone::Cone, out: &mut [u32], routed: &[bool]) {
+    assert_eq!(out.len(), c.bits * c.lanes() / 32);
+    timed(3, || {
+        bit_planes(
+            &c.cells,
+            &c.values,
+            out,
+            c.tokens.len(),
+            c.lanes() / 32,
+            routed,
+        )
+    });
+}
+
 fn weight_planes(w: &[i8], out: &mut [u32], width: usize) {
     let per = width / 32;
     out.par_chunks_mut(4 * per)
@@ -434,7 +473,15 @@ fn weight_planes(w: &[i8], out: &mut [u32], width: usize) {
 }
 
 /// Signed negacyclic fold of 32-column groups, one 256-coefficient ring each.
-fn fold_bits(bits: &[u32], terms: &[i32], out: &mut [i32], rings: usize, q: usize, ct: bool, live: &[u8]) {
+fn fold_bits(
+    bits: &[u32],
+    terms: &[i32],
+    out: &mut [i32],
+    rings: usize,
+    q: usize,
+    ct: bool,
+    live: &[u8],
+) {
     out.par_chunks_mut(D).enumerate().for_each(|(index, dst)| {
         let (group, position) = (index / rings, index % rings);
         let mut acc = [0i32; D];
@@ -515,7 +562,10 @@ pub unsafe extern "C" fn gpu_run(
                     if r.check {
                         let mut reference = vec![0; out.len()];
                         commit_host(bits, key, &mut reference, rings, tile, ct, live);
-                        assert!(reference == *out, "kernel service commitment differs from host");
+                        assert!(
+                            reference == *out,
+                            "kernel service commitment differs from host"
+                        );
                     }
                 }
                 _ => commit_host(bits, key, out, rings, tile, ct, live),
@@ -532,7 +582,10 @@ pub unsafe extern "C" fn gpu_run(
                     if r.check {
                         let mut reference = vec![0; out.len()];
                         gram_host(bits, &mut reference);
-                        assert!(reference == *out, "kernel service Gram matrix differs from host");
+                        assert!(
+                            reference == *out,
+                            "kernel service Gram matrix differs from host"
+                        );
                     }
                 }
                 _ => gram_host(bits, out),
@@ -552,7 +605,10 @@ pub unsafe extern "C" fn gpu_run(
                     if r.check {
                         let mut reference = vec![0; out.len()];
                         bin1_host(bits, key, &mut reference, n, ct, live);
-                        assert!(reference == *out, "kernel service Bin1 projection differs from host");
+                        assert!(
+                            reference == *out,
+                            "kernel service Bin1 projection differs from host"
+                        );
                     }
                 }
                 _ => bin1_host(bits, key, out, n, ct, live),
@@ -564,7 +620,16 @@ pub unsafe extern "C" fn gpu_run(
             let out = output::<u32>(data, sizes, 2);
             let shape = input::<u32>(data, sizes, 3);
             assert_eq!(shape[0] as usize, cells.len());
-            timed(3, || bit_planes(cells, values, out, shape[1] as usize, shape[2] as usize));
+            timed(3, || {
+                bit_planes(
+                    cells,
+                    values,
+                    out,
+                    shape[1] as usize,
+                    shape[2] as usize,
+                    &[],
+                )
+            });
         }
         4 => {
             let w = input::<i8>(data, sizes, 0);
@@ -579,7 +644,15 @@ pub unsafe extern "C" fn gpu_run(
             let shape = input::<u32>(data, sizes, 3);
             let (ct, live) = (ct(4), input::<u8>(data, sizes, 5));
             timed(6, || {
-                fold_bits(bits, terms, out, shape[0] as usize, shape[1] as usize, ct, live)
+                fold_bits(
+                    bits,
+                    terms,
+                    out,
+                    shape[0] as usize,
+                    shape[1] as usize,
+                    ct,
+                    live,
+                )
             });
         }
         _ => return 0,
@@ -637,12 +710,22 @@ pub unsafe extern "C" fn gpu_round(
                 || [ZERO; 2],
                 |mut s, i| {
                     let (src, dst) = (src, dst);
-                    let get = |j: usize| if j < n { *src.0.add(j * step) } else { [ZERO; 2] };
+                    let get = |j: usize| {
+                        if j < n {
+                            *src.0.add(j * step)
+                        } else {
+                            [ZERO; 2]
+                        }
+                    };
                     let (a, b) = if action != 0 {
                         let l = 4 * i;
                         let second = l + 2 < n;
                         let a = lerp(get(l), get(l + 1));
-                        let b = if second { lerp(get(l + 2), get(l + 3)) } else { [ZERO; 2] };
+                        let b = if second {
+                            lerp(get(l + 2), get(l + 3))
+                        } else {
+                            [ZERO; 2]
+                        };
                         if action == 2 {
                             src.0.add(l * step).write(a);
                             if second {
@@ -690,4 +773,95 @@ mod tests {
         recombine(&sums, &mut back);
         assert_eq!(back, freq);
     }
+}
+
+/// Digit columns and root blocks use the same ring convolution as the bit
+/// columns. The preimages are signed, so split them into three balanced
+/// radix-255 limbs where negation is closed in i8.
+fn signed_commit(key: &[u64], cols: &[&[i64]], sparse: bool) -> Option<Vec<Vec<u64>>> {
+    let mut r = remote()?.lock().unwrap();
+    if !r.outer {
+        return None;
+    }
+    let id = r.key_id(key);
+    let mut images = Vec::with_capacity(cols.len());
+    for batch in cols.chunks(128) {
+        let result = timed(8, || {
+            let mut pairs = vec![];
+            let mut digits = vec![];
+            for (i, col) in batch.iter().enumerate() {
+                assert_eq!(col.len() % D, 0);
+                assert!(col.len() * RANK <= key.len());
+                for (j, ring) in col.chunks_exact(D).enumerate() {
+                    if sparse && ring.iter().all(|&x| x == 0) {
+                        continue;
+                    }
+                    pairs.extend([i as u32, j as u32]);
+                    let base = digits.len();
+                    digits.resize(base + 3 * D, 0i8);
+                    for (k, &x) in ring.iter().enumerate() {
+                        let mut y = x;
+                        for l in 0..3 {
+                            let d = (y + 127).rem_euclid(255) - 127;
+                            digits[base + l * D + k] = d as i8;
+                            y = (y - d) / 255;
+                        }
+                        assert_eq!(y, 0, "signed limb range");
+                    }
+                }
+            }
+            REMOTE_CALLS[8].fetch_add(1, Relaxed);
+            let reply = r.call(
+                OP_OUTER,
+                &[id, batch.len() as u64, (pairs.len() / 2) as u64],
+                &[bytes(&pairs), bytes(&digits)],
+            );
+            assert_eq!(reply[0].len(), batch.len() * C * LIMBS * 8);
+            reply[0]
+                .par_chunks_exact(C * LIMBS * 8)
+                .map(|part| {
+                    let sums: Vec<_> = part
+                        .chunks_exact(8)
+                        .map(|x| i64::from_le_bytes(x.try_into().unwrap()))
+                        .collect();
+                    let mut out = vec![0; C];
+                    recombine(&sums, &mut out);
+                    out
+                })
+                .collect::<Vec<_>>()
+        });
+        if r.check {
+            for (col, image) in batch.iter().zip(&result) {
+                let mut want = vec![0; C];
+                for (poly, k) in col.chunks_exact(D).zip(key.chunks_exact(C)) {
+                    let f = ntt(poly);
+                    for j in 0..C {
+                        want[j] = red(want[j] + mul(f[j % D], k[j]));
+                    }
+                }
+                assert!(want == *image, "outer commitment differs from host");
+            }
+        }
+        images.extend(result);
+    }
+    Some(images)
+}
+
+pub fn outer(key: &[u64], cols: &[Vec<i64>], sparse: bool) -> Option<Vec<Vec<u64>>> {
+    signed_commit(
+        key,
+        &cols.iter().map(Vec::as_slice).collect::<Vec<_>>(),
+        sparse,
+    )
+}
+
+pub fn root(key: &[u64], mix: &[u64], x: &[i64], block: usize, sparse: bool) -> Option<Vec<u64>> {
+    let blocks = signed_commit(key, &x.chunks(block).collect::<Vec<_>>(), sparse)?;
+    let mut out = vec![0; C];
+    for (image, k) in blocks.iter().zip(mix.chunks_exact(C)) {
+        for j in 0..C {
+            out[j] = red(out[j] + mul(image[j], k[j]));
+        }
+    }
+    Some(out)
 }

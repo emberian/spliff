@@ -6,26 +6,12 @@
 
 #[path = "../../sparkprove-zkml/src/aligned.rs"]
 mod aligned;
-#[path = "../../sparkprove-zkml/src/contract.rs"]
-mod contract;
 #[path = "../../sparkprove-zkml/src/field.rs"]
 mod field;
-#[path = "../../sparkprove-zkml/src/freivalds_zk.rs"]
-mod freivalds_zk;
 #[path = "../../sparkprove-zkml/src/gaussian.rs"]
 mod gaussian;
 #[path = "../../sparkprove-zkml/src/metal.rs"]
 mod metal;
-#[path = "../../sparkprove-zkml/src/moe_transformer.rs"]
-mod moe_transformer;
-#[path = "../../sparkprove-zkml/src/ntt.rs"]
-mod ntt;
-#[path = "../../sparkprove-zkml/src/outer.rs"]
-mod outer;
-#[path = "../../sparkprove-zkml/src/positive_cone.rs"]
-mod positive_cone;
-#[path = "../../sparkprove-zkml/src/protocol.rs"]
-mod protocol;
 #[path = "../../sparkprove-zkml/src/storage.rs"]
 mod storage;
 #[path = "../../sparkprove-zkml/src/sumcheck.rs"]
@@ -34,11 +20,21 @@ mod sumcheck;
 mod tables;
 #[path = "../../sparkprove-zkml/src/terminal.rs"]
 mod terminal;
-#[path = "../../sparkprove-zkml/src/transcript.rs"]
-mod transcript;
 #[cfg(test)]
 #[path = "../../sparkprove-zkml/src/privacy.rs"]
 mod privacy;
+// App-specific extensions live in the build directory.
+include!(concat!(env!("OUT_DIR"), "/modules.rs"));
+#[path = "../../sparkprove-zkml/src/moe_transformer.rs"]
+mod moe_transformer;
+#[path = "../../sparkprove-zkml/src/positive_cone.rs"]
+mod positive_cone;
+#[path = "../../sparkprove-zkml/src/freivalds_zk.rs"]
+mod freivalds_zk;
+#[path = "../../sparkprove-zkml/src/contract.rs"]
+mod contract;
+mod routed;
+mod verifier;
 mod backend;
 #[path = "kernels_portable.rs"]
 mod kernels;

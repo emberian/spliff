@@ -58,7 +58,13 @@ class Remote:
             if self.token:
                 request.add_header("Authorization", f"Bearer {self.token}")
             with urllib.request.urlopen(request, timeout=300) as response:
-                out += response.read()
+                expected = f"bytes {first}-{last}/"
+                if response.status != 206 or not response.headers.get("Content-Range", "").startswith(expected):
+                    raise IOError("checkpoint server returned the wrong range")
+                piece = response.read(last - first + 2)
+                if len(piece) != last - first + 1:
+                    raise IOError("incorrect checkpoint range length")
+                out += piece
         return bytes(out)
 
 
@@ -88,24 +94,29 @@ def quantise(w):
 def fetch_int4(remote, header, base, name, out_dim=None):
     """One tensor as INT4 with outputs on the second-to-last axis.
 
-    A stacked [experts, a, b] tensor is converted one expert at a time, so the
-    float copy never exceeds one expert. `out_dim` names the size of the output
+    Stacked experts are converted in bounded batches. `out_dim` names the size of the output
     axis when the stored order may be input-major.
     """
     entry = header[name]
     begin, end = entry["data_offsets"]
     shape, kind = entry["shape"], entry["dtype"]
-    raw = memoryview(remote.read(base + begin, end - begin))
     width = DTYPES[kind]
+    if int(np.prod(shape)) * width != end - begin:
+        raise ValueError("tensor length")
     if len(shape) == 2:
+        raw = memoryview(remote.read(base + begin, end - begin))
         return quantise(to_float(raw, kind).reshape(shape)), shape, kind
     swap = out_dim is not None and shape[1] != out_dim
     per = shape[1] * shape[2] * width
-    parts = []
-    for e in range(shape[0]):
-        block = to_float(raw[e * per : (e + 1) * per], kind).reshape(shape[1:])
-        parts.append(quantise(block.T if swap else block))
-    return np.stack(parts), shape, kind
+    # Keep the network window bounded even for multi-GiB expert stacks.
+    out = np.empty((shape[0], *shape[1:][::-1]) if swap else shape, np.int8)
+    window = max(1, CHUNK // per)
+    for e in range(0, shape[0], window):
+        count = min(shape[0] - e, window)
+        raw = remote.read(base + begin + e * per, count * per)
+        block = to_float(raw, kind).reshape(count, *shape[1:])
+        out[e:e+count] = quantise(block.swapaxes(-2, -1) if swap else block)
+    return out, shape, kind
 
 
 def bit_planes(q):
@@ -131,6 +142,7 @@ def main():
     ap.add_argument("repo", help="hub repository id, or a directory holding the same files")
     ap.add_argument("layer", type=int)
     ap.add_argument("out")
+    ap.add_argument("--revision", default="main", help="hub commit to fetch")
     ap.add_argument("--prefix", default="model.language_model.layers.{layer}.mlp.")
     ap.add_argument("--top-k", type=int, required=True)
     ap.add_argument("--tokens", type=int, default=64)
@@ -142,7 +154,7 @@ def main():
     local = os.path.isdir(args.repo)
 
     def locate(name):
-        return os.path.join(args.repo, name) if local else f"https://huggingface.co/{args.repo}/resolve/main/{name}"
+        return os.path.join(args.repo, name) if local else f"https://huggingface.co/{args.repo}/resolve/{args.revision}/{name}"
 
     index = json.loads(Remote(locate("model.safetensors.index.json"), token).read(0, 1 << 26) if local else
                        urllib.request.urlopen(urllib.request.Request(
@@ -185,6 +197,7 @@ def main():
     result = {
         "repo": os.path.basename(args.repo.rstrip("/")) if local else args.repo,
         "layer": args.layer,
+        "revision": None if local else args.revision,
         "tensors": {k: {"name": names[k], "shape": list(v)} for k, v in shapes.items()},
         "source_dtype": kind,
         "files": sorted(files),
@@ -201,19 +214,23 @@ def main():
     result["device"] = {"name": str(device), "platform": device.platform, "jax": jax.__version__}
 
     # Ring commitment over the layer's bit planes.
-    # Planes are packed one expert at a time; only the timed rings are kept.
+    # Retain only the timed sample across packing batches.
     began = time.perf_counter()
     rings = live_rings = 0
     kept = []
+    remaining = args.commit_rings
     for m in mats.values():
-        for block in m if m.ndim == 3 else [m]:
-            words = bit_planes(block)
+        rows = m.reshape(-1, m.shape[-1])
+        step = max(1, CHUNK // (4 * m.shape[-1]))
+        for start in range(0, len(rows), step):
+            words = bit_planes(rows[start:start+step])
             words = words[: len(words) // 8 * 8].reshape(-1, 8)
             alive = words[words.any(axis=1)]
             rings += len(words)
             live_rings += len(alive)
-            if sum(len(k) for k in kept) < args.commit_rings:
-                kept.append(alive[: args.commit_rings])
+            if remaining:
+                kept.append(alive[:remaining].copy())
+                remaining -= len(kept[-1])
     words = np.concatenate(kept)[: args.commit_rings]
     result["bit_planes"] = {"rings": rings, "live_rings": live_rings, "pack_s": time.perf_counter() - began}
     rng = np.random.default_rng(args.layer)

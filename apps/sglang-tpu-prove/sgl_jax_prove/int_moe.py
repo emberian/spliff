@@ -22,6 +22,7 @@ expert, each requantised on its own. The gated path, which multiplies every
 expert's input by its selection bit, has no upstream counterpart: it is the
 formulation of the prover's public graph.
 """
+import jax
 import jax.numpy as jnp
 import numpy as np
 
@@ -37,7 +38,12 @@ MODES = (GATED, ACTIVE)
 
 def gate_logits(hidden, kernel):
     """Router gate. hidden [T, d], kernel [E, d] to int32 logits [T, E]."""
-    return ops.int_matmul(hidden, kernel)
+    # Some INT8 backends require the output width to be a multiple of 32.
+    # Discard padding before top-k, so it cannot participate in routing.
+    experts = kernel.shape[0]
+    if experts % 32:
+        kernel = jnp.pad(kernel, ((0, -experts % 32), (0, 0)))
+    return ops.int_matmul(hidden, kernel)[..., :experts]
 
 
 def route(router_logits, k):
@@ -73,11 +79,9 @@ def _gated_rank(hidden, bits, wi_0, wi_1, wo, shift):
 
 def experts_gated(hidden, topk_bits, wi_0, wi_1, wo, shift):
     """Gated execution. Returns the per-rank outputs [T, k, d]."""
-    ranks = [
-        _gated_rank(hidden, topk_bits[:, j], wi_0, wi_1, wo, shift)
-        for j in range(topk_bits.shape[1])
-    ]
-    return jnp.stack(ranks, axis=1)
+    return jax.vmap(_gated_rank, in_axes=(None, 1, None, None, None, None), out_axes=1)(
+        hidden, topk_bits, wi_0, wi_1, wo, shift
+    )
 
 
 def permute(topk_ids, num_experts):

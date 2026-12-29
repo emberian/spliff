@@ -1,16 +1,16 @@
 """Stage-1 prover kernels as INT8 matrix products.
 
 The prover commits to packed bit planes (INT4 weight planes, activation
-planes). Three of its kernels are integer linear maps of those bits, so each is
+planes). Four of its kernels are integer linear maps of those bits, so each is
 an exact `int8 x int8 -> int32` product:
 
 * ring commitment: every live 256-bit ring times its key ring in
   Z[X]/(X^256+1), with the 61-bit key split into eight signed byte limbs;
+* outer root blocks and digit columns with balanced radix-255 inputs;
 * Gram matrix of 64 super-columns;
 * Bin1: a ternary projection of every column.
 
-Sums stay far below 2^31 inside one dispatch; the caller adds dispatches in
-int64. Reduction modulo the commitment prime happens on the host after the
+Each dot accumulates in int32. A compiled scan combines tiles in int64. Reduction modulo the commitment prime happens on the host after the
 limbs are recombined. All-zero rings are never sent to the commitment kernel.
 """
 
@@ -53,112 +53,104 @@ def _negacyclic_tables():
 
 
 @functools.lru_cache(maxsize=None)
-def commit_kernel():
-    """(packed [p, 8] u32, ring [p], column [p], key [r, 56, 256] i8) -> [128, 56, 256] i32.
-
-    Row `c` of the result for one ring is sum_j bit[j] X^j times key channel c.
-    The bit vector becomes its 256 x 256 negacyclic matrix, so the product is
-    one [56, 256] @ [256, 256] INT8 GEMM per live ring.
-    """
+def _commit_scan(columns, outer):
+    """One device loop and one return transfer per service request."""
     index, sign = _negacyclic_tables()
 
     @jax.jit
-    def run(packed, ring, column, key):
-        bits = unpack_bits(packed)
-        shifted = bits[:, index] * sign
-        rows = int8_matmul(key[ring], shifted)
-        return jax.ops.segment_sum(rows, column, num_segments=MAX_COLUMNS)
+    def run(key, pairs, data):
+        def step(total, inputs):
+            pair, values = inputs
+            col, ring = pair[:, 0], pair[:, 1]
+            if outer:
+                # Three balanced base-255 digits. Negation is exact even
+                # for the most negative digit (-127).
+                shifted = values[:, :, index] * sign
+                rhs = shifted.transpose(0, 2, 1, 3).reshape(-1, D, 3 * D)
+                y = int8_matmul(key[ring], rhs).reshape(-1, CHANNELS, 3, D)
+                y = y.astype(jnp.int64)
+                rows = y[:, :, 0] + 255 * (y[:, :, 1] + 255 * y[:, :, 2])
+            else:
+                shifted = unpack_bits(values)[:, index] * sign
+                rows = int8_matmul(key[ring], shifted)
+            # At most batch*256*128 for bit inputs. Signed digit sums
+            # already widened before the column reduction.
+            partial = jax.ops.segment_sum(rows, col, num_segments=columns)
+            return total + partial, None
+
+        init = jnp.zeros((columns, CHANNELS, D), jnp.int64)
+        return lax.scan(step, init, (pairs, data))[0]
 
     return run
 
 
-@functools.lru_cache(maxsize=None)
-def gram_kernel():
-    """packed [64, t] u32 -> [64, 64] i32 inner products of the unpacked rows."""
-
-    @jax.jit
-    def run(packed):
-        bits = unpack_bits(packed)
-        return int8_matmul(bits[None], bits.T[None])[0]
-
-    return run
-
-
-@functools.lru_cache(maxsize=None)
-def bin1_kernel():
-    """(packed [k, t] u32, key [256, t, 2] u32) -> [k, 256] i32.
-
-    Key word pairs hold the +1 and -1 positions of each projection row.
-    """
-
-    @jax.jit
-    def run(packed, key):
-        bits = unpack_bits(packed)
-        ternary = unpack_bits(key[:, :, 0]) - unpack_bits(key[:, :, 1])
-        return int8_matmul(bits[None], ternary.T[None])[0]
-
-    return run
+def _convolve(key, pairs, data, columns, batch, outer):
+    if not (0 < columns <= MAX_COLUMNS and 0 < batch < 2**31 // (D * 128)):
+        raise ValueError("commitment geometry")
+    if len(pairs) != len(data):
+        raise ValueError("pair count")
+    shape = (columns, RANK, LIMBS, D)
+    if not len(pairs):
+        return np.zeros(shape, np.int64)
+    pad = (-len(pairs)) % batch
+    p = np.pad(pairs, ((0, pad), (0, 0))).reshape(-1, batch, 2)
+    x = np.pad(data, ((0, pad),) + ((0, 0),) * (data.ndim - 1))
+    with jax.enable_x64():
+        out = _commit_scan(columns, outer)(key, p, x.reshape(-1, batch, *data.shape[1:]))
+        return np.array(out).reshape(shape)
 
 
 def commit(key, pairs, packed, columns, batch):
-    """Limb sums [columns, RANK, LIMBS, D] int64 over the given live rings.
+    """Packed bit rings -> [columns, RANK, LIMBS, D] exact limb sums."""
+    return _convolve(key, pairs, packed, columns, batch, False)
 
-    `key` is a device array [rings, 56, 256]; `pairs` is [p, 2] (column, ring);
-    `packed` is [p, 8] uint32.
-    """
-    assert columns <= MAX_COLUMNS and batch * D * 128 < 2**31
-    total = np.zeros((MAX_COLUMNS, CHANNELS, D), np.int64)
-    run = commit_kernel()
-    for start in range(0, len(pairs), batch):
-        part = pairs[start : start + batch]
-        words = packed[start : start + batch]
-        if len(part) < batch:
-            pad = batch - len(part)
-            part = np.concatenate([part, np.zeros((pad, 2), part.dtype)])
-            words = np.concatenate([words, np.zeros((pad, 8), words.dtype)])
-        out = run(
-            jnp.asarray(words),
-            jnp.asarray(part[:, 1].astype(np.int32)),
-            jnp.asarray(part[:, 0].astype(np.int32)),
-            key,
-        )
-        total += np.asarray(out, dtype=np.int64)
-    return total[:columns].reshape(columns, RANK, LIMBS, D)
+
+def outer(key, pairs, digits, columns, batch):
+    """Signed rings as [count, 3, D] balanced base-255 digits."""
+    return _convolve(key, pairs, digits, columns, batch, True)
+
+
+@jax.jit
+def _gram(packed):
+    def step(total, block):
+        bits = unpack_bits(block)
+        return total + int8_matmul(bits[None], bits.T[None])[0], None
+
+    return lax.scan(step, jnp.zeros((64, 64), jnp.int64), packed)[0]
+
+
+@jax.jit
+def _bin1(packed, key):
+    def step(total, block):
+        words, signs = block
+        ternary = unpack_bits(signs[:, :, 0]) - unpack_bits(signs[:, :, 1])
+        result = int8_matmul(unpack_bits(words)[None], ternary.T[None])[0]
+        return total + result, None
+
+    init = jnp.zeros((packed.shape[1], 256), jnp.int64)
+    return lax.scan(step, init, (packed, key))[0]
+
+
+def _tiles(array, tile):
+    if not 0 < tile < 2**31 // 32:
+        raise ValueError("tile size")
+    k, n = array.shape[:2]
+    pad = (-n) % tile
+    if pad:
+        array = np.pad(array, ((0, 0), (0, pad)) + ((0, 0),) * (array.ndim - 2))
+    return array.reshape(k, (n + pad) // tile, tile, *array.shape[2:]).swapaxes(0, 1)
 
 
 def gram(packed, tile):
-    """packed [64, n] uint32 -> [64, 64] int64. All-zero tiles cost nothing."""
-    assert tile * 32 < 2**31
-    total = np.zeros((64, 64), np.int64)
-    run = gram_kernel()
-    n = packed.shape[1]
-    for start in range(0, n, tile):
-        part = packed[:, start : start + tile]
-        if not part.any():
-            continue
-        if part.shape[1] < tile:
-            part = np.pad(part, ((0, 0), (0, tile - part.shape[1])))
-        total += np.asarray(run(jnp.asarray(part)), dtype=np.int64)
-    return total
+    """Packed [64, n] words -> [64, 64] inner products."""
+    with jax.enable_x64():
+        return np.array(_gram(_tiles(packed, tile)))
 
 
 def bin1(packed, key, tile):
-    """packed [k, n] uint32, key [256, n, 2] uint32 -> [k, 256] int64."""
-    assert tile * 32 < 2**31
-    k, n = packed.shape
-    total = np.zeros((k, 256), np.int64)
-    run = bin1_kernel()
-    for start in range(0, n, tile):
-        part = packed[:, start : start + tile]
-        if not part.any():
-            continue
-        rows = key[:, start : start + tile]
-        if part.shape[1] < tile:
-            pad = tile - part.shape[1]
-            part = np.pad(part, ((0, 0), (0, pad)))
-            rows = np.pad(rows, ((0, 0), (0, pad), (0, 0)))
-        total += np.asarray(run(jnp.asarray(part), jnp.asarray(rows)), dtype=np.int64)
-    return total
+    """Packed [k, n] words and [256, n, 2] signs -> [k, 256]."""
+    with jax.enable_x64():
+        return np.array(_bin1(_tiles(packed, tile), _tiles(key, tile)))
 
 
 # NumPy references for the tests.

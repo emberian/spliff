@@ -122,15 +122,8 @@ def top_k(scores, k):
         raise ValueError(f"top_k needs 0 < k <= {n}, got {k}")
     scores = scores.astype(I32)
     lanes = jnp.arange(n, dtype=I32)
-    taken = jnp.zeros(scores.shape, dtype=bool)
-    ids, bits = [], []
-    for _ in range(k):
-        win = jnp.argmax(jnp.where(taken, INT32_MIN, scores), axis=-1).astype(I32)
-        chosen = win[..., None] == lanes
-        taken = taken | chosen
-        ids.append(win)
-        bits.append(chosen.astype(I8))
-    return jnp.stack(ids, axis=-1), jnp.stack(bits, axis=-2)
+    _, ids = jax.lax.top_k(scores, k)
+    return ids, (ids[..., None] == lanes).astype(I8)
 
 
 def argmax(logits):

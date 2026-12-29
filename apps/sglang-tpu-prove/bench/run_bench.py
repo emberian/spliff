@@ -7,7 +7,7 @@ For every case and backend this proves a seeded synthetic model, verifies the
 proof with a separate verifier process that receives only the model digest,
 the request and the proof, runs the bit-tampering gauntlet on that verifier,
 and times native inference of the same weights on the JAX device. The
-`service` backend sends the commitment, Gram and Bin1 kernels to
+`service` backend sends the bit and digit commitments, Gram and Bin1 kernels to
 `sgl_jax_prove.kernel_service` on the JAX device, once with every result
 compared against the host and once timed.
 
@@ -15,6 +15,7 @@ Only this script starts processes that use the accelerator, one at a time.
 """
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -88,7 +89,18 @@ def prove(args, shape, length, steps, dest, env):
         else:
             for key, value in re.findall(r"(\w+)=([0-9.]+)", line):
                 skips[key] = float(value) if "." in value else int(value)
+    # Only publish a byte count once this specific file has passed
+    # verification and the mutation suite.
+    if record.pop("proof_bytes") != os.path.getsize(dest / "proof.bin"):
+        raise RuntimeError("serialized proof size changed")
     record["skips"] = skips
+    if "expert_groups" in skips:
+        groups = skips["expert_groups"]
+        zero = skips["expert_groups_skipped"]
+        if groups * record["top_k"] != skips["routed_input_rings"]:
+            raise RuntimeError("wrong number of routed rings")
+        if not record["constant_time_zk"] and zero * record["experts"] < groups * (record["experts"] - record["top_k"]):
+            raise RuntimeError("an inactive expert kept a ring live")
     record["process_wall_ms"] = (time.perf_counter() - began) * 1e3
     return record
 
@@ -108,12 +120,26 @@ def tamper(args, directory):
     proc = run(cmd, check=False, timeout=args.tamper_timeout)
     text = (proc.stdout + proc.stderr).strip()
     found = re.search(r"(\d+)/(\d+) bit/frame tampers REJECTED", text)
+    if proc.returncode or not found or found.group(1) != found.group(2):
+        raise RuntimeError(f"tamper checks failed: {text[-500:]}")
     return {
         "exit": proc.returncode,
         "rejected": int(found.group(1)) if found else None,
         "trials": int(found.group(2)) if found else None,
         "line": text.splitlines()[-1] if text else "",
     }
+
+
+def certify(args, record, directory):
+    proof = directory / "proof.bin"
+    digest = hashlib.sha256(proof.read_bytes()).hexdigest()
+    record.update(verify(args, directory))
+    if not args.no_tamper and directory.name in args.tamper_backends.split(","):
+        record["tamper"] = tamper(args, directory)
+        if digest != hashlib.sha256(proof.read_bytes()).hexdigest():
+            raise RuntimeError("proof changed while testing")
+        record["proof_sha256"] = digest
+        record["proof_bytes"] = os.path.getsize(proof)
 
 
 def native(args, record, directory):
@@ -143,7 +169,8 @@ def main():
     ap.add_argument("--tamper-multi", default="64")
     ap.add_argument("--no-tamper", action="store_true")
     ap.add_argument("--tamper-backends", default="host,service", help="which proofs get the tampering gauntlet")
-    ap.add_argument("--kernel-ops", default="commit,gram,bin1", help="kernels the service evaluates")
+    ap.add_argument("--kernel-ops", default="commit,gram,bin1,outer", help="kernels the service evaluates")
+    ap.add_argument("--require-accelerator", action="store_true", help="fail on a CPU service or missing dispatch")
     ap.add_argument("--no-native", action="store_true")
     ap.add_argument("--commit-batch", type=int, default=2048)
     ap.add_argument("--gram-tile", type=int, default=1 << 15)
@@ -152,6 +179,8 @@ def main():
     ap.add_argument("--tamper-timeout", type=float, default=7200)
     ap.add_argument("--native-timeout", type=float, default=1800)
     args = ap.parse_args()
+    if args.require_accelerator and "service" not in args.backends.split(","):
+        ap.error("--require-accelerator needs the service backend")
     args.work.mkdir(parents=True)
     backends = args.backends.split(",")
     results = []
@@ -169,9 +198,7 @@ def main():
         try:
             if "host" in backends:
                 record = prove(args, shape, length, steps, base / "host", {})
-                record.update(verify(args, base / "host"))
-                if not args.no_tamper and "host" in args.tamper_backends.split(","):
-                    record["tamper"] = tamper(args, base / "host")
+                certify(args, record, base / "host")
                 entry["runs"]["host"] = record
                 flush()
             if "service" in backends:
@@ -189,9 +216,15 @@ def main():
                     service.close()
                 record["kernel_service"] = json.loads(service.stats.read_text())
                 record["kernel_ops"] = args.kernel_ops
-                record.update(verify(args, base / "service"))
-                if not args.no_tamper and "service" in args.tamper_backends.split(","):
-                    record["tamper"] = tamper(args, base / "service")
+                if args.require_accelerator:
+                    if record["kernel_service"]["info"]["platform"] not in ("gpu", "tpu"):
+                        raise RuntimeError("accelerator required")
+                    for run_record in (checked, record):
+                        for op in args.kernel_ops.split(","):
+                            k = run_record["kernels"][op]
+                            if not k["calls"] or k["calls"] != k["remote_calls"]:
+                                raise RuntimeError(f"missing accelerator call for {op}")
+                certify(args, record, base / "service")
                 entry["runs"]["service"] = record
                 flush()
             if not args.no_native:
@@ -203,9 +236,11 @@ def main():
             flush()
             print(f"{name}: FAILED {str(exc)[-600:]}", flush=True)
             continue
-        summary = {k: (v["prove_ms"], v["proof_bytes"], v["cpu_verify_median_ms"]) for k, v in entry["runs"].items()}
+        summary = {k: (v["prove_ms"], v.get("proof_bytes"), v["cpu_verify_median_ms"]) for k, v in entry["runs"].items()}
         print(f"{name}: {summary}", flush=True)
     flush()
+    if any("error" in entry for entry in results):
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

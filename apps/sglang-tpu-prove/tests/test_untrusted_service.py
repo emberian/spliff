@@ -2,7 +2,7 @@
 
     python -B tests/test_untrusted_service.py PROVER_BINARY NEW_SCRATCH_DIR
 
-For each of the three served kernels, the service is run with that kernel's
+For each of the four served kernels, the service is run with that kernel's
 result off by one in a single entry. The prover (without its host cross-check)
 either stops, or writes a proof that the standalone verifier rejects. A clean
 service run is the positive control.
@@ -17,12 +17,12 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 from sgl_jax_prove import kernel_service  # noqa: E402
 from sgl_jax_prove import stage1_kernels as k1  # noqa: E402
 
-SHAPE = "2,64,4,2,8,2,256"
+SHAPE = "small"
 
 
 def attempt(binary, scratch, name, fault):
     """Returns (prover exit status, verifier exit status or None)."""
-    original = {op: getattr(k1, op) for op in ("commit", "gram", "bin1")}
+    original = {op: getattr(k1, op) for op in ("commit", "gram", "bin1", "outer")}
     if fault:
         def wrong(*args, **kwargs):
             out = original[fault](*args, **kwargs)
@@ -54,7 +54,7 @@ def main():
     binary, scratch = sys.argv[1:3]
     os.makedirs(scratch)
     assert attempt(binary, scratch, "clean", None) == (0, 0), "clean service run must be accepted"
-    for fault in ("commit", "gram", "bin1"):
+    for fault in ("commit", "gram", "bin1", "outer"):
         proved, verified = attempt(binary, scratch, fault, fault)
         outcome = "prover stopped" if proved != 0 else f"verifier exit {verified}"
         assert proved != 0 or verified != 0, f"wrong {fault} result was accepted"

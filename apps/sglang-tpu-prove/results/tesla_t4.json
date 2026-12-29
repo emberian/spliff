@@ -1,0 +1,1180 @@
+[
+ {
+  "case": "matched",
+  "shape": "matched",
+  "prompt_len": 61,
+  "steps": 4,
+  "runs": {
+   "service": {
+    "layers": 8,
+    "d": 512,
+    "heads": 4,
+    "groups": 2,
+    "experts": 4,
+    "top_k": 1,
+    "vocab": 512,
+    "weights": 28844032,
+    "weight_bits": 134217728,
+    "prompt_len": 61,
+    "steps": 4,
+    "prompt": [
+     243,
+     486,
+     218,
+     461,
+     192,
+     436,
+     167,
+     411,
+     142,
+     385,
+     117,
+     360,
+     91,
+     335,
+     66,
+     310,
+     41,
+     284,
+     16,
+     259,
+     503,
+     234,
+     477,
+     209,
+     452,
+     183,
+     427,
+     158,
+     402,
+     133,
+     376,
+     108,
+     351,
+     83,
+     326,
+     57,
+     301,
+     32,
+     275,
+     7,
+     250,
+     494,
+     225,
+     468,
+     200,
+     443,
+     174,
+     418,
+     149,
+     393,
+     124,
+     367,
+     99,
+     342,
+     74,
+     317,
+     48,
+     292,
+     23,
+     266,
+     510
+    ],
+    "output": [
+     364,
+     397,
+     25,
+     416
+    ],
+    "offline_ms": 3067.394,
+    "host_native_ms": 222.8487,
+    "prove_ms": 38763.318,
+    "model_bytes": 14404,
+    "request_bytes": 276,
+    "proof_bytes": 103101,
+    "constant_time_zk": false,
+    "kernels": {
+     "commit": {
+      "calls": 14,
+      "remote_calls": 14,
+      "ms": 5701.018
+     },
+     "gram": {
+      "calls": 1,
+      "remote_calls": 1,
+      "ms": 85.214
+     },
+     "bin1": {
+      "calls": 1,
+      "remote_calls": 1,
+      "ms": 92.779
+     },
+     "bit_planes": {
+      "calls": 1,
+      "remote_calls": 0,
+      "ms": 310.218
+     },
+     "weight_planes": {
+      "calls": 110,
+      "remote_calls": 0,
+      "ms": 112.741
+     },
+     "round": {
+      "calls": 44,
+      "remote_calls": 0,
+      "ms": 4686.783
+     },
+     "fold_bits": {
+      "calls": 1,
+      "remote_calls": 0,
+      "ms": 2757.001
+     },
+     "key_upload": {
+      "calls": 12,
+      "remote_calls": 12,
+      "ms": 291.365
+     },
+     "outer": {
+      "calls": 11,
+      "remote_calls": 11,
+      "ms": 3174.093
+     },
+     "commit_rings": 1835008,
+     "commit_rings_skipped": 679097,
+     "service": true
+    },
+    "skips": {
+     "activation_rings": 1310720,
+     "skipped_rings": 605497,
+     "skip_pct": 46.196,
+     "skipped_words": 5473413,
+     "word_skip_pct": 52.199,
+     "routed_input_rings": 49152,
+     "routed_skipped_rings": 36864,
+     "routed_skip_pct": 75.0,
+     "expert_groups": 49152,
+     "expert_groups_skipped": 36864,
+     "expert_skip_pct": 75.0
+    },
+    "process_wall_ms": 43394.10177000002,
+    "kernel_service": {
+     "info": {
+      "device": "cuda:0",
+      "device_kind": "Tesla T4",
+      "platform": "gpu",
+      "jax": "0.11.1",
+      "commit_batch": 1024,
+      "gram_tile_words": 32768,
+      "bin1_tile_words": 4096
+     },
+     "connections": 2,
+     "kernels": {
+      "info": {
+       "calls": 2,
+       "ms": 0.16471200012802,
+       "in_bytes": 0
+      },
+      "put_key": {
+       "calls": 24,
+       "ms": 298.87642999995023,
+       "in_bytes": 155287552
+      },
+      "commit": {
+       "calls": 28,
+       "ms": 14105.214592999799,
+       "in_bytes": 92472880,
+       "rings": 2311822
+      },
+      "gram": {
+       "calls": 2,
+       "ms": 435.82120900009613,
+       "in_bytes": 117440512
+      },
+      "bin1": {
+       "calls": 2,
+       "ms": 444.3986280000445,
+       "in_bytes": 150994944
+      },
+      "outer": {
+       "calls": 22,
+       "ms": 9112.862008999855,
+       "in_bytes": 251903568,
+       "rings": 324618
+      }
+     }
+    },
+    "kernel_ops": "commit,gram,bin1,outer",
+    "cpu_verify_ms": [
+     1065.689,
+     1117.294,
+     1094.327
+    ],
+    "cpu_verify_median_ms": 1094.327,
+    "proof_sha256": "7eda344f2868930d422fc6276685a2f924901b0f918032dac0587760cdb86c3f",
+    "tamper": {
+     "samples": 96,
+     "multi": 16,
+     "tamper_public": true,
+     "seed": 20261229,
+     "rejected": 654,
+     "trials": 654,
+     "accepted": 0,
+     "exit": 0
+    },
+    "initial_cpu_verify_ms": [
+     1408.273,
+     2646.616,
+     3336.073
+    ]
+   }
+  },
+  "seed": 42,
+  "native": {
+   "device": "cuda:0",
+   "platform": "gpu",
+   "jax": "0.11.1",
+   "modes": {
+    "active": {
+     "first_call_ms": 7335.190855000064,
+     "warm_ms": [
+      24.232583000070917,
+      18.864067999970757,
+      17.87433900005908,
+      18.082006000099682,
+      17.430515000000923,
+      17.498532999979943,
+      27.304727999990064
+     ],
+     "median_ms": 18.082006000099682
+    },
+    "gated": {
+     "first_call_ms": 8206.979140000043,
+     "warm_ms": [
+      21.753488000058496,
+      18.25401599990073,
+      18.02439499999764,
+      17.493125999976655,
+      17.81531599999653,
+      17.830507999974543,
+      18.306692000010116
+     ],
+     "median_ms": 18.02439499999764
+    }
+   },
+   "routing": {
+    "layers": [
+     {
+      "tokens": 64,
+      "experts": 4,
+      "routed": 64,
+      "skipped": 192
+     },
+     {
+      "tokens": 64,
+      "experts": 4,
+      "routed": 64,
+      "skipped": 192
+     },
+     {
+      "tokens": 64,
+      "experts": 4,
+      "routed": 64,
+      "skipped": 192
+     },
+     {
+      "tokens": 64,
+      "experts": 4,
+      "routed": 64,
+      "skipped": 192
+     }
+    ],
+    "routed": 256,
+    "skipped": 768
+   },
+   "tokens": [
+    364,
+    397,
+    25,
+    416
+   ]
+  },
+  "check": {
+   "host_cross_check": true,
+   "standalone_verified": true,
+   "serve_and_check_ms": 62609.353
+  },
+  "cpu": "Intel Xeon 2.00 GHz, 2 vCPUs",
+  "device": "Tesla T4",
+  "tamper_cpu": "Apple M2 Max"
+ },
+ {
+  "case": "qwen4",
+  "shape": "2,64,4,2,256,8,512",
+  "prompt_len": 61,
+  "steps": 4,
+  "runs": {
+   "service": {
+    "layers": 2,
+    "d": 64,
+    "heads": 4,
+    "groups": 2,
+    "experts": 256,
+    "top_k": 8,
+    "vocab": 512,
+    "weights": 3289088,
+    "weight_bits": 16777216,
+    "prompt_len": 61,
+    "steps": 4,
+    "prompt": [
+     243,
+     486,
+     218,
+     461,
+     192,
+     436,
+     167,
+     411,
+     142,
+     385,
+     117,
+     360,
+     91,
+     335,
+     66,
+     310,
+     41,
+     284,
+     16,
+     259,
+     503,
+     234,
+     477,
+     209,
+     452,
+     183,
+     427,
+     158,
+     402,
+     133,
+     376,
+     108,
+     351,
+     83,
+     326,
+     57,
+     301,
+     32,
+     275,
+     7,
+     250,
+     494,
+     225,
+     468,
+     200,
+     443,
+     174,
+     418,
+     149,
+     393,
+     124,
+     367,
+     99,
+     342,
+     74,
+     317,
+     48,
+     292,
+     23,
+     266,
+     510
+    ],
+    "output": [
+     94,
+     184,
+     343,
+     33
+    ],
+    "offline_ms": 538.459,
+    "host_native_ms": 10.3216,
+    "prove_ms": 17564.162,
+    "model_bytes": 14404,
+    "request_bytes": 276,
+    "proof_bytes": 102331,
+    "constant_time_zk": false,
+    "kernels": {
+     "commit": {
+      "calls": 8,
+      "remote_calls": 8,
+      "ms": 1038.76
+     },
+     "gram": {
+      "calls": 1,
+      "remote_calls": 1,
+      "ms": 68.918
+     },
+     "bin1": {
+      "calls": 1,
+      "remote_calls": 1,
+      "ms": 43.595
+     },
+     "bit_planes": {
+      "calls": 1,
+      "remote_calls": 0,
+      "ms": 205.704
+     },
+     "weight_planes": {
+      "calls": 785,
+      "remote_calls": 0,
+      "ms": 20.494
+     },
+     "round": {
+      "calls": 39,
+      "remote_calls": 0,
+      "ms": 2524.136
+     },
+     "fold_bits": {
+      "calls": 1,
+      "remote_calls": 0,
+      "ms": 289.142
+     },
+     "key_upload": {
+      "calls": 12,
+      "remote_calls": 12,
+      "ms": 265.91
+     },
+     "outer": {
+      "calls": 10,
+      "remote_calls": 10,
+      "ms": 1731.272
+     },
+     "commit_rings": 983040,
+     "commit_rings_skipped": 855534,
+     "service": true
+    },
+    "skips": {
+     "activation_rings": 917504,
+     "skipped_rings": 841390,
+     "skip_pct": 91.704,
+     "skipped_words": 6817625,
+     "word_skip_pct": 92.883,
+     "routed_input_rings": 786432,
+     "routed_skipped_rings": 783360,
+     "routed_skip_pct": 99.609375,
+     "expert_groups": 98304,
+     "expert_groups_skipped": 95232,
+     "expert_skip_pct": 96.875
+    },
+    "process_wall_ms": 18214.723924999988,
+    "kernel_service": {
+     "info": {
+      "device": "cuda:0",
+      "device_kind": "Tesla T4",
+      "platform": "gpu",
+      "jax": "0.11.1",
+      "commit_batch": 1024,
+      "gram_tile_words": 32768,
+      "bin1_tile_words": 4096
+     },
+     "connections": 2,
+     "kernels": {
+      "info": {
+       "calls": 2,
+       "ms": 0.15917799998987903,
+       "in_bytes": 0
+      },
+      "put_key": {
+       "calls": 24,
+       "ms": 410.9091000000831,
+       "in_bytes": 153681920
+      },
+      "commit": {
+       "calls": 16,
+       "ms": 6067.100947999961,
+       "in_bytes": 10200480,
+       "rings": 255012
+      },
+      "gram": {
+       "calls": 2,
+       "ms": 366.3114789999895,
+       "in_bytes": 62914560
+      },
+      "bin1": {
+       "calls": 2,
+       "ms": 378.3250239999916,
+       "in_bytes": 96468992
+      },
+      "outer": {
+       "calls": 20,
+       "ms": 5791.7954129999325,
+       "in_bytes": 134123840,
+       "rings": 172840
+      }
+     }
+    },
+    "kernel_ops": "commit,gram,bin1,outer",
+    "cpu_verify_ms": [
+     973.153,
+     959.369,
+     1453.661
+    ],
+    "cpu_verify_median_ms": 973.153,
+    "proof_sha256": "f97495fd735c58a161a27f11cc9d4185d08b9e75fcffc1abbb71b74dc3fb7691",
+    "tamper": {
+     "samples": 96,
+     "multi": 16,
+     "tamper_public": true,
+     "seed": 20261229,
+     "rejected": 654,
+     "trials": 654,
+     "accepted": 0,
+     "exit": 0
+    },
+    "initial_cpu_verify_ms": [
+     1813.852,
+     2003.288,
+     1243.826
+    ]
+   }
+  },
+  "native": {
+   "device": "cuda:0",
+   "platform": "gpu",
+   "jax": "0.11.1",
+   "modes": {
+    "active": {
+     "first_call_ms": 3925.415954000016,
+     "warm_ms": [
+      10.229132000006302,
+      9.486087999960091,
+      9.215465000011136,
+      9.361823999995522,
+      11.528353000016978,
+      9.369747999983247,
+      9.007041000018035
+     ],
+     "median_ms": 9.369747999983247
+    },
+    "gated": {
+     "first_call_ms": 4445.818738000071,
+     "warm_ms": [
+      15.263734999962253,
+      10.09509400000752,
+      10.323703999915779,
+      10.389924999913092,
+      9.93753500006278,
+      10.247755000023062,
+      10.37959299992508
+     ],
+     "median_ms": 10.323703999915779
+    }
+   },
+   "routing": {
+    "layers": [
+     {
+      "tokens": 64,
+      "experts": 256,
+      "routed": 512,
+      "skipped": 15872
+     }
+    ],
+    "routed": 512,
+    "skipped": 15872
+   },
+   "tokens": [
+    94,
+    184,
+    343,
+    33
+   ]
+  },
+  "seed": 42,
+  "check": {
+   "host_cross_check": true,
+   "standalone_verified": true,
+   "serve_and_check_ms": 36499.869
+  },
+  "cpu": "Intel Xeon 2.00 GHz, 2 vCPUs",
+  "device": "Tesla T4",
+  "tamper_cpu": "Apple M2 Max"
+ },
+ {
+  "case": "flash",
+  "shape": "2,64,4,2,512,10,512",
+  "prompt_len": 61,
+  "steps": 4,
+  "runs": {
+   "service": {
+    "layers": 2,
+    "d": 64,
+    "heads": 4,
+    "groups": 2,
+    "experts": 512,
+    "top_k": 10,
+    "vocab": 512,
+    "weights": 6451200,
+    "weight_bits": 33554432,
+    "prompt_len": 61,
+    "steps": 4,
+    "prompt": [
+     243,
+     486,
+     218,
+     461,
+     192,
+     436,
+     167,
+     411,
+     142,
+     385,
+     117,
+     360,
+     91,
+     335,
+     66,
+     310,
+     41,
+     284,
+     16,
+     259,
+     503,
+     234,
+     477,
+     209,
+     452,
+     183,
+     427,
+     158,
+     402,
+     133,
+     376,
+     108,
+     351,
+     83,
+     326,
+     57,
+     301,
+     32,
+     275,
+     7,
+     250,
+     494,
+     225,
+     468,
+     200,
+     443,
+     174,
+     418,
+     149,
+     393,
+     124,
+     367,
+     99,
+     342,
+     74,
+     317,
+     48,
+     292,
+     23,
+     266,
+     510
+    ],
+    "output": [
+     258,
+     440,
+     495,
+     277
+    ],
+    "offline_ms": 843.682,
+    "host_native_ms": 15.0093,
+    "prove_ms": 30631.613,
+    "model_bytes": 14404,
+    "request_bytes": 276,
+    "proof_bytes": 102798,
+    "constant_time_zk": false,
+    "kernels": {
+     "commit": {
+      "calls": 10,
+      "remote_calls": 10,
+      "ms": 1826.05
+     },
+     "gram": {
+      "calls": 1,
+      "remote_calls": 1,
+      "ms": 133.177
+     },
+     "bin1": {
+      "calls": 1,
+      "remote_calls": 1,
+      "ms": 124.332
+     },
+     "bit_planes": {
+      "calls": 1,
+      "remote_calls": 0,
+      "ms": 487.628
+     },
+     "weight_planes": {
+      "calls": 1553,
+      "remote_calls": 0,
+      "ms": 39.215
+     },
+     "round": {
+      "calls": 46,
+      "remote_calls": 0,
+      "ms": 4665.714
+     },
+     "fold_bits": {
+      "calls": 1,
+      "remote_calls": 0,
+      "ms": 507.5
+     },
+     "key_upload": {
+      "calls": 12,
+      "remote_calls": 12,
+      "ms": 464.13
+     },
+     "outer": {
+      "calls": 10,
+      "remote_calls": 10,
+      "ms": 2008.827
+     },
+     "commit_rings": 2359296,
+     "commit_rings_skipped": 2153669,
+     "service": true
+    },
+    "skips": {
+     "activation_rings": 2228224,
+     "skipped_rings": 2123397,
+     "skip_pct": 95.295,
+     "skipped_words": 17103120,
+     "word_skip_pct": 95.946,
+     "routed_input_rings": 1966080,
+     "routed_skipped_rings": 1962240,
+     "routed_skip_pct": 99.804688,
+     "expert_groups": 196608,
+     "expert_groups_skipped": 192768,
+     "expert_skip_pct": 98.046875
+    },
+    "process_wall_ms": 31644.028574000004,
+    "kernel_service": {
+     "info": {
+      "device": "cuda:0",
+      "device_kind": "Tesla T4",
+      "platform": "gpu",
+      "jax": "0.11.1",
+      "commit_batch": 1024,
+      "gram_tile_words": 32768,
+      "bin1_tile_words": 4096
+     },
+     "connections": 2,
+     "kernels": {
+      "info": {
+       "calls": 2,
+       "ms": 0.16160600000603154,
+       "in_bytes": 0
+      },
+      "put_key": {
+       "calls": 24,
+       "ms": 310.352312000191,
+       "in_bytes": 213090304
+      },
+      "commit": {
+       "calls": 20,
+       "ms": 5240.099960999828,
+       "in_bytes": 16450160,
+       "rings": 411254
+      },
+      "gram": {
+       "calls": 2,
+       "ms": 401.10674900006416,
+       "in_bytes": 150994944
+      },
+      "bin1": {
+       "calls": 2,
+       "ms": 305.6873650000398,
+       "in_bytes": 218103808
+      },
+      "outer": {
+       "calls": 20,
+       "ms": 6447.510403999786,
+       "in_bytes": 160857040,
+       "rings": 207290
+      }
+     }
+    },
+    "kernel_ops": "commit,gram,bin1,outer",
+    "cpu_verify_ms": [
+     2103.017,
+     1377.387,
+     1408.817
+    ],
+    "cpu_verify_median_ms": 1408.817,
+    "proof_sha256": "f60c4c88612215ff8e99f03c2a037882786d18ce784d8cfd6e43c9bde692e839",
+    "tamper": {
+     "samples": 96,
+     "multi": 16,
+     "tamper_public": true,
+     "seed": 20261229,
+     "rejected": 654,
+     "trials": 654,
+     "accepted": 0,
+     "exit": 0
+    },
+    "initial_cpu_verify_ms": [
+     2144.336,
+     2017.121,
+     2043.795
+    ]
+   }
+  },
+  "native": {
+   "device": "cuda:0",
+   "platform": "gpu",
+   "jax": "0.11.1",
+   "modes": {
+    "active": {
+     "first_call_ms": 5253.0653020000955,
+     "warm_ms": [
+      11.05081399998653,
+      10.566982999989705,
+      9.425685999985944,
+      9.743894000052933,
+      9.912055000086184,
+      10.982538999996905,
+      10.0197769999113
+     ],
+     "median_ms": 10.0197769999113
+    },
+    "gated": {
+     "first_call_ms": 3421.7132900000706,
+     "warm_ms": [
+      9.894712000004802,
+      8.738919000052192,
+      10.681457000032424,
+      9.420302000080483,
+      9.001456999953916,
+      9.383691000039107,
+      9.27833200000805
+     ],
+     "median_ms": 9.383691000039107
+    }
+   },
+   "routing": {
+    "layers": [
+     {
+      "tokens": 64,
+      "experts": 512,
+      "routed": 640,
+      "skipped": 32128
+     }
+    ],
+    "routed": 640,
+    "skipped": 32128
+   },
+   "tokens": [
+    258,
+    440,
+    495,
+    277
+   ]
+  },
+  "seed": 42,
+  "check": {
+   "host_cross_check": true,
+   "standalone_verified": true,
+   "serve_and_check_ms": 39905.731
+  },
+  "cpu": "Intel Xeon 2.00 GHz, 2 vCPUs",
+  "device": "Tesla T4",
+  "tamper_cpu": "Apple M2 Max"
+ },
+ {
+  "case": "maverick",
+  "shape": "2,256,4,2,128,1,512",
+  "prompt_len": 61,
+  "steps": 4,
+  "runs": {
+   "service": {
+    "layers": 2,
+    "d": 256,
+    "heads": 4,
+    "groups": 2,
+    "experts": 128,
+    "top_k": 1,
+    "vocab": 512,
+    "weights": 26443776,
+    "weight_bits": 134217728,
+    "prompt_len": 61,
+    "steps": 4,
+    "prompt": [
+     243,
+     486,
+     218,
+     461,
+     192,
+     436,
+     167,
+     411,
+     142,
+     385,
+     117,
+     360,
+     91,
+     335,
+     66,
+     310,
+     41,
+     284,
+     16,
+     259,
+     503,
+     234,
+     477,
+     209,
+     452,
+     183,
+     427,
+     158,
+     402,
+     133,
+     376,
+     108,
+     351,
+     83,
+     326,
+     57,
+     301,
+     32,
+     275,
+     7,
+     250,
+     494,
+     225,
+     468,
+     200,
+     443,
+     174,
+     418,
+     149,
+     393,
+     124,
+     367,
+     99,
+     342,
+     74,
+     317,
+     48,
+     292,
+     23,
+     266,
+     510
+    ],
+    "output": [
+     389,
+     285,
+     107,
+     256
+    ],
+    "offline_ms": 3444.96,
+    "host_native_ms": 24.5104,
+    "prove_ms": 16490.445,
+    "model_bytes": 14404,
+    "request_bytes": 276,
+    "proof_bytes": 102005,
+    "constant_time_zk": false,
+    "kernels": {
+     "commit": {
+      "calls": 4,
+      "remote_calls": 4,
+      "ms": 2894.687
+     },
+     "gram": {
+      "calls": 1,
+      "remote_calls": 1,
+      "ms": 65.561
+     },
+     "bin1": {
+      "calls": 1,
+      "remote_calls": 1,
+      "ms": 100.4
+     },
+     "bit_planes": {
+      "calls": 1,
+      "remote_calls": 0,
+      "ms": 125.883
+     },
+     "weight_planes": {
+      "calls": 401,
+      "remote_calls": 0,
+      "ms": 475.758
+     },
+     "round": {
+      "calls": 38,
+      "remote_calls": 0,
+      "ms": 2117.229
+     },
+     "fold_bits": {
+      "calls": 1,
+      "remote_calls": 0,
+      "ms": 1531.53
+     },
+     "key_upload": {
+      "calls": 12,
+      "remote_calls": 12,
+      "ms": 519.283
+     },
+     "outer": {
+      "calls": 10,
+      "remote_calls": 10,
+      "ms": 1112.721
+     },
+     "commit_rings": 917504,
+     "commit_rings_skipped": 402525,
+     "service": true
+    },
+    "skips": {
+     "activation_rings": 393216,
+     "skipped_rings": 291421,
+     "skip_pct": 74.112,
+     "skipped_words": 2430929,
+     "word_skip_pct": 77.277,
+     "routed_input_rings": 196608,
+     "routed_skipped_rings": 195072,
+     "routed_skip_pct": 99.21875,
+     "expert_groups": 196608,
+     "expert_groups_skipped": 195072,
+     "expert_skip_pct": 99.21875
+    },
+    "process_wall_ms": 20583.129860999976,
+    "kernel_service": {
+     "info": {
+      "device": "cuda:0",
+      "device_kind": "Tesla T4",
+      "platform": "gpu",
+      "jax": "0.11.1",
+      "commit_batch": 1024,
+      "gram_tile_words": 32768,
+      "bin1_tile_words": 4096
+     },
+     "connections": 2,
+     "kernels": {
+      "info": {
+       "calls": 2,
+       "ms": 0.1681980000398653,
+       "in_bytes": 0
+      },
+      "put_key": {
+       "calls": 24,
+       "ms": 442.04815599999847,
+       "in_bytes": 196689920
+      },
+      "commit": {
+       "calls": 8,
+       "ms": 6511.34494900009,
+       "in_bytes": 41198320,
+       "rings": 1029958
+      },
+      "gram": {
+       "calls": 2,
+       "ms": 475.6029609999928,
+       "in_bytes": 58720256
+      },
+      "bin1": {
+       "calls": 2,
+       "ms": 382.04438399998253,
+       "in_bytes": 125829120
+      },
+      "outer": {
+       "calls": 20,
+       "ms": 6802.578065000092,
+       "in_bytes": 74781568,
+       "rings": 96368
+      }
+     }
+    },
+    "kernel_ops": "commit,gram,bin1,outer",
+    "cpu_verify_ms": [
+     875.629,
+     869.302,
+     847.732
+    ],
+    "cpu_verify_median_ms": 869.302,
+    "proof_sha256": "253516652832abc407b73dd7cd50d1237d97242b541053ab64322b0407983ba5",
+    "tamper": {
+     "samples": 96,
+     "multi": 16,
+     "tamper_public": true,
+     "seed": 20261229,
+     "rejected": 654,
+     "trials": 654,
+     "accepted": 0,
+     "exit": 0
+    },
+    "initial_cpu_verify_ms": [
+     1626.77,
+     1751.746,
+     1855.686
+    ]
+   }
+  },
+  "native": {
+   "device": "cuda:0",
+   "platform": "gpu",
+   "jax": "0.11.1",
+   "modes": {
+    "active": {
+     "first_call_ms": 4501.27790800002,
+     "warm_ms": [
+      9.785614999998415,
+      10.36035599997831,
+      9.88667000001442,
+      9.19022400000813,
+      8.801712000035877,
+      10.966853000013543,
+      11.528895999958877
+     ],
+     "median_ms": 9.88667000001442
+    },
+    "gated": {
+     "first_call_ms": 7702.084415000001,
+     "warm_ms": [
+      16.88677499998903,
+      15.237255999977606,
+      15.542065000033745,
+      18.326385000023038,
+      19.096455999999762,
+      16.07565900002328,
+      15.168705000007776
+     ],
+     "median_ms": 16.07565900002328
+    }
+   },
+   "routing": {
+    "layers": [
+     {
+      "tokens": 64,
+      "experts": 128,
+      "routed": 64,
+      "skipped": 8128
+     }
+    ],
+    "routed": 64,
+    "skipped": 8128
+   },
+   "tokens": [
+    389,
+    285,
+    107,
+    256
+   ]
+  },
+  "seed": 42,
+  "check": {
+   "host_cross_check": true,
+   "standalone_verified": true,
+   "serve_and_check_ms": 30065.147
+  },
+  "cpu": "Intel Xeon 2.00 GHz, 2 vCPUs",
+  "device": "Tesla T4",
+  "tamper_cpu": "Apple M2 Max"
+ }
+]

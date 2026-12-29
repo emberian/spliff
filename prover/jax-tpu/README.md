@@ -3,10 +3,10 @@
 Two different things live in this directory. Keep their claims apart.
 
 - **`tpu_mxu_prover.py` is a prover.** Challenges are hashed from everything bound before
-  them, the outer argument is succinct, and the result is a proof file of 70,720–74,688
-  bytes that a standalone CPU verifier accepts or rejects without regenerating any trace.
-  **It has not yet run on a TPU**; see [Measurements](#measurements).
-- **Everything else is a stage-1 kernel microbenchmark** of the Gram-fold pipeline, with
+  them, the outer argument is succinct, and the result is a proof file
+  that a standalone CPU verifier accepts or rejects without regenerating any trace.
+  **It has not yet run on a TPU**; see [accelerator measurements](#historical-accelerator-measurements).
+- **The separate accelerator harnesses are stage-1 kernel microbenchmarks** of the Gram-fold pipeline, with
   exact integer cross-checks of each kernel. None of those scripts is a prover; their
   section is [below](#stage-1-kernel-microbenchmarks).
 
@@ -45,7 +45,7 @@ Gaussian opening run on the host. Sumcheck tables over the cubic extension are P
 integers up to 64 entries, compiled XLA kernels on the host CPU up to 2¹⁵, and compiled
 kernels on the accelerator beyond that (FastBool's row table has up to 2²³ entries) when
 the accelerator reproduces NumPy bit for bit and is faster than the host. The benchmark
-log records which was chosen. The verifier uses NumPy only.
+log records which was chosen. The verifier uses NumPy and optional exact CPU kernels.
 
 The dual-CRT B4 transform (256-coefficient rings, rank 7 at K = 256 and 8 at K = 1024)
 is **not** part of this proof and is not timed by this file. `B4_RANK` in `ntt_verify.py`
@@ -84,7 +84,24 @@ so the two transcripts cannot drift apart.
 Each message is absorbed before the next challenge is drawn. Each commitment reaches the
 wire as terminal images before the challenge that depends on it.
 
-### Measurements
+### CPU verifier
+
+From this directory, `make` builds the optional CPU kernels with C++17, OpenSSL and NumPy. Set `PYTHON` to select a Python interpreter and `OPENSSL` to supply the installation prefix if pkg-config cannot find it. The generated shared library lives under `~/.cache/spliff`. Set `MXU_CPU` to a custom build path or to the empty string for the NumPy reference.
+
+```sh
+make
+python3 -B test_cpu.py
+python3 -B tpu_mxu_prover.py verify sha16 256 spliff batch.public batch.proof 21
+python3 -B ../../scripts/test_proof_tampering.py --tamper-public \
+    --public batch.public --proof batch.proof -- \
+    python3 -B tpu_mxu_prover.py verify sha16 256 spliff '{public}' '{proof}'
+```
+
+The final optional argument requests additional full file verifications. The ACCEPT line reports the first check in milliseconds, including file reads and setup after Python imports. Additional checks report the median, minimum and maximum. They reuse the fixed configuration. Every check reads both files, hashes the public records, derives the projection from the transcript and checks the terminal response. No prover or JAX device runs during verification.
+
+The CPU build includes the fixed reverse gate programs and the public SHAKE keys for the standard workloads. A source digest prevents stale setup tables from overriding a changed circuit. Rebuild after edits. The verifier contracts the gate weights once per circuit and tensors them with the lane weights. Bin1 expansion overlaps independent checks. Its contraction uses weighted byte lookups on both planes. Key and ring checks reduce positions first, then apply degree-32 negacyclic products with 128-bit intermediates. The wire, field and challenge order are unchanged. The host packs balanced limbs with one carry-propagating integer add and extracts public records with a single indexed gather.
+
+### Historical accelerator measurements
 
 **No TPU measurement is recorded.** On 2026-12-29 the hosted runtime provider had no
 free `v6e-1` or `v5e-1` capacity: every allocation attempt over more than two hours timed out
@@ -98,16 +115,16 @@ On that backend the `int8` GEMMs go through cuBLASLt, which needs every dimensio
 to a multiple of 32; a TPU takes the shapes as they are. Cells are **SPLIFF / FastBool**, times in milliseconds,
 medians of five warm proofs per arm after one warm-up.
 
-| Batch | K | Proof bytes | Prove wall | Min – max | Device stages | Leaf | Bridge | Outer | CPU verify |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| SHA-256 16K | 256 | 70,816 / 70,720 | 1421.7 / 1352.3 | 1336–1588 / 1327–1890 | 243.2 / 226.0 | 137.8 / 54.5 | 324.0 / 375.7 | 664.5 / 698.0 | 586.5 / 587.9 |
-| SHA-256 64K | 256 | 71,056 / 70,912 | 2268.0 / 2378.8 | 2227–2774 / 2307–2729 | 719.1 / 640.6 | 199.5 / 127.1 | 587.6 / 802.2 | 748.4 / 747.1 | 683.3 / 677.0 |
-| SIMON-128 64K | 256 | 71,056 / 70,912 | 2273.6 / 2244.3 | 2106–2468 / 2197–2699 | 692.2 / 603.3 | 193.8 / 126.6 | 531.3 / 755.1 | 737.0 / 759.3 | 622.3 / 614.0 |
-| BLAKE3 64K | 256 | 71,056 / 70,912 | 2241.1 / 2256.1 | 2163–2703 / 2219–2727 | 706.3 / 618.7 | 190.3 / 126.7 | 538.9 / 756.5 | 726.3 / 742.6 | 636.6 / 615.8 |
-| SHA-256 16K | 1024 | 74,496 / 70,768 | 2218.2 / 1882.5 | 2162–2887 / 1784–2385 | 305.1 / 296.7 | 270.2 / 73.5 | 328.2 / 375.1 | 1209.6 / 1112.0 | 581.2 / 558.0 |
-| SHA-256 64K | 1024 | 74,688 / 70,960 | 2721.2 / 2746.6 | 2626–2801 / 2454–2879 | 690.4 / 618.7 | 283.1 / 101.8 | 451.2 / 625.4 | 1166.9 / 1190.7 | 661.6 / 983.7 |
-| SIMON-128 64K | 1024 | 74,688 / 70,960 | 2619.8 / 2464.0 | 2532–3125 / 2331–2834 | 615.3 / 579.6 | 300.1 / 106.2 | 386.7 / 581.3 | 1199.0 / 1146.3 | 895.8 / 581.5 |
-| BLAKE3 64K | 1024 | 74,688 / 70,960 | 2638.7 / 2427.3 | 2530–3299 / 2332–2743 | 656.4 / 564.1 | 284.4 / 102.2 | 380.1 / 573.0 | 1199.9 / 1138.6 | 608.9 / 605.5 |
+| Batch | K | Prove wall | Min – max | Device stages | Leaf | Bridge | Outer | CPU verify |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| SHA-256 16K | 256 | 1421.7 / 1352.3 | 1336–1588 / 1327–1890 | 243.2 / 226.0 | 137.8 / 54.5 | 324.0 / 375.7 | 664.5 / 698.0 | 586.5 / 587.9 |
+| SHA-256 64K | 256 | 2268.0 / 2378.8 | 2227–2774 / 2307–2729 | 719.1 / 640.6 | 199.5 / 127.1 | 587.6 / 802.2 | 748.4 / 747.1 | 683.3 / 677.0 |
+| SIMON-128 64K | 256 | 2273.6 / 2244.3 | 2106–2468 / 2197–2699 | 692.2 / 603.3 | 193.8 / 126.6 | 531.3 / 755.1 | 737.0 / 759.3 | 622.3 / 614.0 |
+| BLAKE3 64K | 256 | 2241.1 / 2256.1 | 2163–2703 / 2219–2727 | 706.3 / 618.7 | 190.3 / 126.7 | 538.9 / 756.5 | 726.3 / 742.6 | 636.6 / 615.8 |
+| SHA-256 16K | 1024 | 2218.2 / 1882.5 | 2162–2887 / 1784–2385 | 305.1 / 296.7 | 270.2 / 73.5 | 328.2 / 375.1 | 1209.6 / 1112.0 | 581.2 / 558.0 |
+| SHA-256 64K | 1024 | 2721.2 / 2746.6 | 2626–2801 / 2454–2879 | 690.4 / 618.7 | 283.1 / 101.8 | 451.2 / 625.4 | 1166.9 / 1190.7 | 661.6 / 983.7 |
+| SIMON-128 64K | 1024 | 2619.8 / 2464.0 | 2532–3125 / 2331–2834 | 615.3 / 579.6 | 300.1 / 106.2 | 386.7 / 581.3 | 1199.0 / 1146.3 | 895.8 / 581.5 |
+| BLAKE3 64K | 1024 | 2638.7 / 2427.3 | 2530–3299 / 2332–2743 | 656.4 / 564.1 | 284.4 / 102.2 | 380.1 / 573.0 | 1199.9 / 1138.6 | 608.9 / 605.5 |
 
 | Batch | K | Trace | Commit | Bin1 | Gram | Fold | Records/s | Live Gbit/s |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -131,8 +148,6 @@ medians of five warm proofs per arm after one warm-up.
   the layer that holds the committed Gram matrix (2 million digits) cost more host time.
   FastBool's leaf is cheap in this implementation because its column rounds are read off
   the same K × K Gram.
-* Proofs are 70,720–74,688 bytes. They are not comparable with the 84,672–85,392-byte
-  compact v4 proofs: this wire has no mask bank and a different layer layout.
 * The verifier ran in the prover's process, restricted to NumPy, on the same two cores. It
   reads the public file and the proof from disk; the time includes key expansion.
 * Each warm-up proof was verified from its two files and then re-verified after five
@@ -140,10 +155,6 @@ medians of five warm proofs per arm after one warm-up.
   file. All 96 corrupted copies were rejected.
 * Wall time excludes compilation (10–76 s per arm on the warm-up), key expansion and
   verification. Gaussian attempts had medians of 1–3.
-
-Full-size runs on a laptop's CPU backend gave the same proof sizes for SHA-256 16K
-(70,816 / 70,720 at K = 256, 74,496 / 70,768 at K = 1024). Their timings were taken on a
-loaded machine and are not recorded.
 
 ### Checks
 
@@ -174,7 +185,9 @@ the same batch. Each configuration gets one warm-up proof per arm, which is writ
 disk, verified from the two files and re-verified after single-bit flips of the proof and
 of the public file; all of those must be rejected. Wall time runs from the start of
 trace generation to the end of the terminal opening. It excludes key expansion,
-compilation and verification. `verify` needs NumPy only.
+compilation and verification. The CSV proof-size cell stays empty by default.
+Set `audit=1` for full configurations to run the repository tampering script on each
+final proof and public batch before recording the file size from disk.
 
 ## Stage-1 kernel microbenchmarks
 
@@ -195,7 +208,7 @@ hardware, with exact integer cross-checks of each kernel. None of them is a prov
 | `run_cuda_tc_bench.py` + `cuda_tc_fused.cu` | Fused shared-memory WMMA INT8 GEMM kernels, the pseudo-Mersenne NTT commitment kernel and warp-ballot trace generators, each checked against a reference before timing. |
 | `run_hybrid_best_bench.py` | The same trace kernels with `torch._int_mm` (cublasLt) GEMMs, and a sumcheck fold kernel timed on random tensors. Runs no commitment. |
 | `local_verify.py`, `cone_upgrades_verify.py`, `ntt_verify.py` | NumPy references and exact verifier checks used by the above. |
-| `tpu_mxu_prover.py`, `test_mxu_prover.py` | The MXU prover described above and its checks. Not a microbenchmark. |
+| `tpu_mxu_prover.py`, `test_mxu_prover.py`, `test_cpu.py` | The MXU prover described above and its checks. Not a microbenchmark. |
 | `t4_mxu_results.csv` | One recorded Tesla T4 run of `tpu_mxu_prover.py`: 16 configurations, five warm proofs each. Not a TPU measurement. |
 | `test_tiled.py` | Runs the JAX kernels on two tiles with a padded tail against the exact verifier. Needs `jax`. |
 | `t4_jax_results.json` | One recorded Tesla T4 run of an earlier `accel_bench.py`. |

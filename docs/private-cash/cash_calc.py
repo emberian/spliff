@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Gate-level cost model and parameter checks for the shielded-pool design in README.md.
+"""Gate-level cost model and parameter checks for the shielded-pool design in PRIVATE_CASH_ARCHITECTURE.md.
 
 Standard library only. Run: PYTHONDONTWRITEBYTECODE=1 python3 docs/private-cash/cash_calc.py
 
@@ -9,15 +9,20 @@ Standard library only. Run: PYTHONDONTWRITEBYTECODE=1 python3 docs/private-cash/
   (SHA3-256) and with test vectors produced by the bundled BLAKE3 C library
   (third_party/blake3). Every honest cone row must evaluate to 0 or 1, and
   tampering with an internal witness bit must make the cone energy positive.
-* Section 5 evaluates first-order Core-SVP heuristics (Micciancio-Regev subdimension,
-  Chen's root-Hermite model). They are estimates, not a security proof, and were
-  not cross-checked with the lattice estimator.
+* The profile checks pin the native parameters and check exact arithmetic
+  bounds. They do not estimate hardness or certify the combined protocol.
 * Nothing here measures a prover. No proving time, throughput, complete proof size
   or on-chain cost is claimed.
 """
 import hashlib
 import math
 import random
+from fractions import Fraction
+from functools import cache, lru_cache
+from pathlib import Path
+
+if not __debug__:
+    raise SystemExit("The calculator requires assertions. Run without -O.")
 
 # ===========================================================================
 # 1. Positive-cone gadget builder
@@ -92,6 +97,11 @@ class Cone:
         return self._wire('r', v, e)
 
     def secret(self, b):
+        if not self.record:
+            self.w += 1
+            self.r += 1
+            self.bad += b not in (0, 1)
+            return (b, False, None)
         x = self._wire('i', b)
         self.row([(1, x)])
         return x
@@ -221,6 +231,92 @@ class Ints:
         return v & self.m
 
 
+@cache
+def addition_shape(width, inputs):
+    """Propagate variable masks and fixed ones through Carry2 and Skip24."""
+    pending = [[] for _ in range(width+2)]
+    cost = mask = 0
+    for i in range(width):
+        column = [((v >> i) & 1, (m >> i) & 1) for v, m in inputs] + pending[i]
+        lo = sum(x for x, _ in column)
+        var = sum(m for _, m in column)
+        hi = lo + var
+        assert hi <= 7
+        if var:
+            mask |= 1 << i
+        if var >= 2:
+            cost += 1 + (hi >= 4)
+            pending[i+1].append((0, 1))
+            if hi >= 4:
+                pending[i+2].append((0, 1))
+        else:
+            for shift in (1, 2):
+                a, b = lo >> shift & 1, hi >> shift & 1
+                pending[i+shift].append((a & b, a ^ b))
+    return mask, cost
+
+
+class Packed:
+    """Word evaluation with one variable mask per word. Recorded runs use Bits."""
+    def __init__(self, cone, n):
+        self.c, self.n, self.mask = cone, n, (1 << n)-1
+
+    def charge(self, n):
+        self.c.w += n
+        self.c.r += n
+
+    def pack(self, bits):
+        return Bits.value(bits), sum((not b[1]) << i for i, b in enumerate(bits))
+
+    def unpack(self, word):
+        v, m = word
+        return [(v >> i & 1, not (m >> i & 1), None) for i in range(self.n)]
+
+    def const(self, x):
+        return x & self.mask, 0
+
+    def xor(self, a, b):
+        self.charge((a[1] & b[1]).bit_count())
+        return a[0] ^ b[0], a[1] | b[1]
+
+    def and_(self, a, b):
+        x, u = a
+        y, v = b
+        self.charge((u & v).bit_count())
+        return x & y, (u & v) | (u & y) | (v & x)
+
+    def andn(self, a, b):
+        # Bits.andn explicitly builds an affine complement, preserving constants.
+        return self.and_((self.mask ^ a[0], a[1]), b)
+
+    def parity(self, *words):
+        value = one = two = fixed = maybe = four = 0
+        for x, m in words:
+            value ^= x
+            two |= one & m
+            one |= m
+            # Bit-sliced population count of the maximum column sum.
+            a = x | m
+            four |= fixed & maybe & a
+            maybe ^= fixed & a
+            fixed ^= a
+        self.charge(two.bit_count() + (two & four).bit_count())
+        return value, one
+
+    def add(self, *words):
+        m, cost = addition_shape(self.n, tuple((x & ~mask, mask) for x, mask in words))
+        self.charge(cost)
+        return sum(x for x, _ in words) & self.mask, m
+
+    def rotl(self, word, shift):
+        v, m = word
+        back = self.n-shift
+        return ((v << shift) | (v >> back)) & self.mask, ((m << shift) | (m >> back)) & self.mask
+
+    def rotr(self, word, shift):
+        return self.rotl(word, self.n-shift)
+
+
 class Bits:
     """Width-n words as LSB-first lists of cone bits."""
 
@@ -257,8 +353,18 @@ class Bits:
         return sum(b[0] << i for i, b in enumerate(w))
 
 
+@cache
+def byte_bits(value, fixed):
+    return [(value >> i & 1, fixed, None) for i in range(8)]
+
+
 def bytes_to_bits(cone, kind, data):
     """kind in const / secret / public / existing; LSB-first bits per byte."""
+    if not cone.record:
+        if kind == 'secret':
+            cone.w += 8*len(data)
+            cone.r += 8*len(data)
+        return [byte_bits(byte, kind == 'const') for byte in data]
     make = {'const': cone.const, 'secret': cone.secret, 'public': cone.public, 'existing': cone.existing}[kind]
     return [[make(byte >> j & 1) for j in range(8)] for byte in data]
 
@@ -268,15 +374,27 @@ def bits_value(bytebits):
 
 
 def self_test_gadgets():
-    # Exhaustive 4-bit, 3-operand addition (Skip24 columns) with tamper detection.
-    for x in range(16):
-        for y in range(16):
-            for z in range(16):
-                c = Cone(record=True)
-                words = [[c.secret(v >> i & 1) for i in range(4)] for v in (x, y, z)]
-                s = c.add(*words)
-                assert Bits.value(s) == (x + y + z) % 16 and c.bad == 0
-                assert c.energy() == (0, 0)
+    # Walk a trie of all triples, extending the three operands one bit
+    # at a time. Check each distinct carry transition on the recorded circuit.
+    @cache
+    def transition(incoming, later, bits):
+        c = Cone(record=True)
+        inputs = tuple(bits >> i & 1 for i in range(3))
+        digit, carries = c.column([c.secret(v) for v in inputs + incoming])
+        assert c.energy() == (0, 0)
+        lo = later + tuple(b[0] for shift, b in carries if shift == 1)
+        hi = tuple(b[0] for shift, b in carries if shift == 2)
+        return lo, hi, digit[0], sum(inputs)
+
+    states = [((), (), 0, 0)]
+    for i in range(4):
+        following = []
+        for incoming, later, value, total in states:
+            for bits in range(8):
+                lo, hi, digit, weight = transition(incoming, later, bits)
+                following.append((lo, hi, value + (digit << i), total + (weight << i)))
+        states = following
+    assert len(states) == 4096 and all(v == s % 16 for _, _, v, s in states)
     # Every internal witness bit of one sample is pinned: flipping it raises energy.
     c = Cone(record=True)
     words = [[c.secret(v >> i & 1) for i in range(8)] for v in (201, 77, 154)]
@@ -335,6 +453,8 @@ def _key_words(key):
     return [int.from_bytes(key[4 * i:4 * i + 4], 'little') for i in range(8)] if key else B3_IV[:]
 
 
+# Repeated negative controls use the same deterministic fixture messages.
+@lru_cache(maxsize=64)
 def blake3_ref(msg, key=None):
     """BLAKE3 of one chunk (<= 1024 bytes), 32-byte output."""
     assert len(msg) <= 1024
@@ -350,9 +470,32 @@ def blake3_ref(msg, key=None):
     return b''.join(x.to_bytes(4, 'little') for x in cv)
 
 
+@cache
+def hash_shape(shape, key):
+    # Fixed zero and one have distinct codes. The circuit layout depends
+    # only on those codes and the positions of variable bits.
+    bits = [[(v & 1, v < 2, None) for v in shape[i:i+8]] for i in range(0, len(shape), 8)]
+    c = Cone()
+    out = _blake3_gates(c, bits, key)
+    assert c.bad == 0 and c.w == c.r and all(not b[1] for byte in out for b in byte)
+    return c.w
+
+
 def blake3_cone(cone, bytebits, key=None):
+    if cone.record:
+        return _blake3_gates(cone, bytebits, key)
+    shape = bytes(b[0] if b[1] else 2 for byte in bytebits for b in byte)
+    if 2 not in shape:
+        return _blake3_gates(cone, bytebits, key)
+    cost = hash_shape(shape, key)
+    cone.w += cost
+    cone.r += cost
+    return bytes_to_bits(cone, 'existing', blake3_ref(bits_value(bytebits), key))
+
+
+def _blake3_gates(cone, bytebits, key=None, *, engine=Packed):
     """The same hash over cone bits. bytebits: list of 8-bit lists. Returns 32 bytes of bits."""
-    E = Bits(cone, 32)
+    E = Bits(cone, 32) if cone.record else engine(cone, 32)
     cv = [E.const(x) for x in _key_words(key)]
     zero = [cone.const(0)] * 8
     nblk = max(1, -(-len(bytebits) // 64))
@@ -363,8 +506,10 @@ def blake3_cone(cone, bytebits, key=None):
         flags = (KEYED_HASH if key else 0) | (CHUNK_START if j == 0 else 0)
         if j == nblk - 1:
             flags |= CHUNK_END | ROOT
+        if not cone.record:
+            words = list(map(E.pack, words))
         cv = b3_compress(E, cv, words, 0, len(blk), flags)
-    out = sum(cv, [])
+    out = sum(cv if cone.record else map(E.unpack, cv), [])
     return [out[8 * i:8 * i + 8] for i in range(32)]
 
 
@@ -423,8 +568,13 @@ def sha3_256_cone(cone, bytebits):
     state += [pad] * (135 - len(state)) + [[cone.const(0x80 >> j & 1) for j in range(8)]]
     state += [pad] * (200 - len(state))
     lanes = [[sum(state[8 * (x + 5 * y):8 * (x + 5 * y) + 8], []) for y in range(5)] for x in range(5)]
-    A = keccak_f(Bits(cone, 64), lanes)
-    out = sum((A[x][0] for x in range(4)), [])
+    if cone.record:
+        A = keccak_f(Bits(cone, 64), lanes)
+        out = sum((A[x][0] for x in range(4)), [])
+    else:
+        E = Packed(cone, 64)
+        A = keccak_f(E, [list(map(E.pack, col)) for col in lanes])
+        out = sum((E.unpack(A[x][0]) for x in range(4)), [])
     return [out[8 * i:8 * i + 8] for i in range(32)]
 
 
@@ -457,6 +607,29 @@ def gfn_node(E, blocks):
     return out0, x0
 
 
+class ProbeWords(Packed):
+    """Rebuild each sampled word with the scalar gate builder and flip its witnesses."""
+    def checked(self, operation, words):
+        start = self.c.w
+        result = getattr(super(), operation)(*words)
+        while self.c.probes and self.c.probes[-1] < self.c.w:
+            offset = self.c.probes.pop() - start
+            scalar = Cone(record=True)
+            args = [[scalar.const(v) if fixed else scalar.existing(v)
+                     for v, fixed, _ in self.unpack(w)] for w in words]
+            out = getattr(Bits(scalar, self.n), operation)(*args)
+            assert self.pack(out) == result and scalar.w == self.c.w - start
+            witnesses = [i for i, kind in enumerate(scalar.kind) if kind == 'w']
+            assert scalar.bad == 0 and scalar.energy([witnesses[offset]])[0] > 0
+        return result
+
+    def xor(self, a, b):
+        return self.checked('xor', (a, b))
+
+    def add(self, *words):
+        return self.checked('add', words)
+
+
 def check_hashes():
     rng = random.Random(7)
     # BLAKE3 reference against the C library vectors.
@@ -465,14 +638,14 @@ def check_hashes():
     # Cone circuits against the references: 3-block unkeyed and 1-block keyed.
     for msg, key, want in (BLAKE3_KATS[3], BLAKE3_KATS[4]):
         c = Cone()
-        out = blake3_cone(c, bytes_to_bits(c, 'secret', msg), key)
+        out = _blake3_gates(c, bytes_to_bits(c, 'secret', msg), key)
         assert bits_value(out).hex() == want and c.bad == 0
-    # Tamper test on a recorded BLAKE3 compression: flip 64 random internal witnesses.
-    c = Cone(record=True)
-    blake3_cone(c, bytes_to_bits(c, 'secret', KAT_MSG[:64]), KAT_KEY)
-    internal = [i for i, k in enumerate(c.kind) if k == 'w']
-    assert c.energy() == (0, 0)
-    assert all(c.energy([i])[0] > 0 for i in rng.sample(internal, 64))
+    # Sample across all seven rounds and check the corresponding scalar rows.
+    c = Cone()
+    c.probes = sorted(rng.sample(range(512, 512+17724), 64), reverse=True)
+    out = _blake3_gates(c, bytes_to_bits(c, 'secret', KAT_MSG[:64]), KAT_KEY, engine=ProbeWords)
+    assert bits_value(out).hex() == BLAKE3_KATS[4][2]
+    assert c.w == c.r == 17724+512 and not c.probes and not c.bad
     # SHA3-256 against hashlib.
     msg = bytes(rng.randrange(256) for _ in range(64))
     c = Cone()
@@ -482,8 +655,9 @@ def check_hashes():
     blocks = [rng.getrandbits(128) for _ in range(4)]
     want = gfn_node(Ints(128), blocks)
     c = Cone()
-    got = gfn_node(Bits(c, 128), [[c.secret(b >> i & 1) for i in range(128)] for b in blocks])
-    assert tuple(Bits.value(w) for w in got) == want and c.bad == 0
+    E = Packed(c, 128)
+    got = gfn_node(E, [(b, E.mask) for b in blocks])
+    assert tuple(w[0] for w in got) == want and c.bad == 0
     return 'BLAKE3 (6 C-library vectors, 2 cone circuits, 64 tamper flips), SHA3-256 and Feistel references passed'
 
 
@@ -514,7 +688,8 @@ def merkle_level(c, hash_kind, rng):
         sha3_256_cone(c, [bb[8 * i:8 * i + 8] for i in range(64)])
     else:
         bb = left + right
-        gfn_node(Bits(c, 128), [bb[128 * i:128 * i + 128] for i in range(4)])
+        E = Packed(c, 128)
+        gfn_node(E, [E.pack(bb[128*i:128*i+128]) for i in range(4)])
 
 
 def hash_costs():
@@ -525,20 +700,21 @@ def hash_costs():
     sha = cost(lambda c: sha3_256_cone(c, bytes_to_bits(c, 'existing', KAT_MSG[:64])))
     rows['sha3'] = sha.w
     def gfn(c):
-        B = Bits(c, 128)
-        gfn_node(B, [[c.existing(rng.randrange(2)) for _ in range(128)] for _ in range(4)])
+        B = Packed(c, 128)
+        gfn_node(B, [(rng.getrandbits(128), B.mask) for _ in range(4)])
     rows['gfn'] = cost(gfn).w
 
     def simon(c):
         # Rejected baseline: one 68-round SIMON-128 Feistel permutation (128-bit state).
-        B = Bits(c, 64)
-        L = [c.existing(rng.randrange(2)) for _ in range(64)]
-        R = [c.existing(rng.randrange(2)) for _ in range(64)]
+        B = Packed(c, 64)
+        L, R = (rng.getrandbits(64), B.mask), (rng.getrandbits(64), B.mask)
         for _ in range(68):
             p = B.and_(B.rotl(L, 1), B.rotl(L, 8))
             L, R = B.parity(R, p, B.rotl(L, 2)), L
     rows['simon128'] = cost(simon).w
     levels = {k: cost(lambda c, k=k: merkle_level(c, k, rng)).w for k in ('blake3', 'sha3', 'gfn')}
+    assert rows == dict(blake3=17724, sha3=130112, gfn=123264, simon128=8704)
+    assert all(levels[k] == rows[k]+768 for k in levels)
     return rows, levels
 
 
@@ -552,12 +728,13 @@ MERKLE_KEY = KAT_KEY                                          # deployment const
 
 
 def u128_bits(c, kind, v):
+    assert 0 <= v < 1 << 128
     make = {'secret': c.secret, 'public': c.public, 'const': c.const}[kind]
     return [make(v >> i & 1) for i in range(128)]
 
 
 def spend_circuit(c, rng, amounts_in, amounts_out, fee, pub, assets_in, assets_out, sel_out,
-                  dummy=(0, 0)):
+                  dummy=(0, 0), depth=32):
     """Builds everything except the D Merkle levels (counted separately, identical per
     level). Values are concrete; equalities against public outputs are free."""
     parts = {}
@@ -581,11 +758,12 @@ def spend_circuit(c, rng, amounts_in, amounts_out, fee, pub, assets_in, assets_o
         cm = blake3_cone(c, bytes_to_bits(c, 'const', TAG_NOTE) + asset + amt + own + app + salt)
         mark('input note commitments (143 B)', w0)
         w0 = c.w
-        # leaf_idx: low 32 bits are the Merkle path selectors, bit 63 is is_dummy.
-        idx = rng.getrandbits(32)
+        # Every path selector enters the nullifier. Reserve bit 63 for dummies.
+        assert depth in (32, 40)
+        idx = rng.getrandbits(depth)
         is_dummy = c.secret(dummy[n])
-        low = bytes_to_bits(c, 'secret', idx.to_bytes(4, 'little'))
-        high = bytes_to_bits(c, 'const', bytes(3)) + [[c.const(0)] * 7 + [is_dummy]]
+        low = bytes_to_bits(c, 'secret', idx.to_bytes(depth//8, 'little'))
+        high = bytes_to_bits(c, 'const', bytes(7-depth//8)) + [[c.const(0)] * 7 + [is_dummy]]
         blake3_cone(c, bytes_to_bits(c, 'const', TAG_NF) + sk + cm + low + high
                     + bytes_to_bits(c, 'const', POOL_SCOPE))
         mark('nullifiers (111 B)', w0)
@@ -643,142 +821,71 @@ def spend_costs(levels):
         cc = Cone()
         spend_circuit(cc, random.Random(5), **bad)
         assert cc.bad + cc.eq_bad > 0
-    base = c.w
-    return parts, base, {d: base + 2 * d * levels['blake3'] for d in (32, 40)}
+    deep = Cone()
+    spend_circuit(deep, random.Random(5), **good, depth=40)
+    assert deep.bad == deep.eq_bad == 0
+    assert c.r-c.w == deep.r-deep.w == 768
+    blake3_ref.cache_clear()
+    return parts, c.w, {d: model.w + 2*d*levels['blake3'] for d, model in ((32, c), (40, deep))}
 
 
 # ===========================================================================
-# 4. Leakage traps (constructive)
+# 4. Native profile and exact arithmetic checks
 # ===========================================================================
 
-def single_column_blinding_leak():
-    """Z = W A + w0 a0^T leaks W A N for every integer N with a0^T N = 0."""
-    rng = random.Random(3)
-    M, K, tau = 40, 8, 17
-    W = [[rng.randrange(2) for _ in range(K)] for _ in range(M)]
-    A = [[rng.randrange(-127, 128) for _ in range(tau)] for _ in range(K)]
-    a0 = [rng.randrange(1, 128)] + [rng.randrange(-127, 128) for _ in range(tau - 1)]
-    w0 = [rng.randrange(-2**40, 2**40) for _ in range(M)]
-    Z = [[sum(W[i][k] * A[k][j] for k in range(K)) + w0[i] * a0[j] for j in range(tau)] for i in range(M)]
-    N = [[(a0[0] if r == j else 0) - (a0[j] if r == 0 else 0) for j in range(1, tau)] for r in range(tau)]
-    assert all(sum(a0[r] * N[r][j] for r in range(tau)) == 0 for j in range(tau - 1))
-    ZN = [[sum(Z[i][r] * N[r][j] for r in range(tau)) for j in range(tau - 1)] for i in range(M)]
-    WAN = [[sum(sum(W[i][k] * A[k][r] for k in range(K)) * N[r][j] for r in range(tau))
-            for j in range(tau - 1)] for i in range(M)]
-    assert ZN == WAN
-    return tau - 1
+TARGET = 135
+CHAILLOUX_LOYER = "0.257"
+P0, P1 = 2147483137, 2147478017
+Q36 = (1 << 36) - 303
+PROFILES = ((256, 18, 7), (1024, 19, 8))
 
 
-# ===========================================================================
-# 5. Lattice parameter checks (first-order Core-SVP heuristics)
-# ===========================================================================
+def profile_checks(totals):
+    """Cross-check against production constants without running an attack estimator."""
+    root = Path(__file__).resolve().parents[2]
+    # Read just the published target and convention as text. The hardware
+    # verifier has a different commitment layout from this pool design.
+    convention = (root / 'prover/linux-avx512-vulkan-xdna2/verify_params.py').read_text().splitlines()
+    assert any(line.partition('#')[0].strip() == f'TARGET_BITS = {TARGET}' for line in convention)
+    assert any('CHAILLOUX_LOYER =' in line and line.rstrip().endswith(CHAILLOUX_LOYER)
+               for line in convention)
+    headers = root / 'prover/libspliff/include/spliff'
 
-def chen_delta(b):
-    """Root-Hermite factor of BKZ-b in Chen's asymptotic model."""
-    return (((math.pi * b) ** (1.0 / b)) * b / (2.0 * math.pi * math.e)) ** (1.0 / (2.0 * (b - 1)))
+    def source(name):
+        return ' '.join(' '.join(line.partition('//')[0] for line in (headers / name).read_text().splitlines()).split())
+    common, cone, outer = map(source, ('common.hpp', 'cone.hpp', 'outer_pcs.hpp'))
+    assert f'P_B4[2] = {{{P0}u, {P1}u}}' in common
+    assert 'Q36 = (1ULL << 36) - 303ULL' in common
+    assert 'arity_k <= 256 ? 18 : 19' in cone and 'arity_k <= 256 ? 7 : 8' in cone
+    assert 'R(256), H_blk(65536)' in cone
+    assert 'kb_leaf = 20' in outer and 'leaf_linf_bound = 528884' in outer
+    assert 'u128(leaf_var) * u128(n_leaf_scalars) * 135ULL) / 100ULL' in outer
+    assert all((p-1) % 512 == 0 for p in (P0, P1))
+    assert 'vector<int>{96, 20, 8, 5, 4, 4}' in outer and 'vector<int>{128, 24, 10, 6, 4, 4}' in outer
+    assert 'cdt_level = 8' in outer and 'm_leaf = 6' in outer
+    assert '22 : (idx == 1 ? 20 : (idx == 2 ? 19 : 18))' in outer
+    assert 85**6 > Q36 and 2*528884 < Q36
+    assert 4*((1 << 128)-1) < 1 << 130
+    assert totals == {32: 1559644, 40: 1855532}, totals
+    for k, tau, rank in PROFILES:
+        # Coupled symmetric Gram bound plus resampling, scripts/verify_params.py.
+        s = 255
+        error = (Fraction(k, s**tau) + Fraction(1, s**(2*tau)) +
+                 sum(Fraction(2, s**(tau+i)) for i in range(tau)))
+        assert error * 2**TARGET < 1
+        assert (tau, rank) == {256: (18, 7), 1024: (19, 8)}[k]
+        # Honest bit-column fold and folded Gram entries for either depth.
+        peak = k*127
+        assert peak < min(P0, P1)//2
+        for bits in totals.values():
+            padded = ((bits+65535)//65536)*65536
+            assert (padded+768)*peak**2 < min(P0*P1, (1 << 61)-1)//2
+        yield f'B4 K={k}, rank={rank}, d=256, T={tau}, Gram + resampling bound ≈ 2^-{-math.log2(error):.2f}'
+    yield f'B4 primes {P0}, {P1}, Bin1 rows 256, block height 65536'
+    yield f'Q36={Q36}, d=64, extension degree 8, six balanced base-85 digits'
+    yield 'Terminal rank 20, infinity cap 528884, squared norm cap floor(135*variance*dimension/100)'
+    yield f'PQ target >= {TARGET} bits (Chailloux-Loyer convention, {CHAILLOUX_LOYER}). No end-to-end certificate.'
 
-
-def _bkz_for_delta(delta):
-    if chen_delta(50) <= delta:
-        return 50
-    lo, hi = 50, 100000
-    while lo < hi:
-        mid = (lo + hi) // 2
-        if chen_delta(mid) <= delta:
-            hi = mid
-        else:
-            lo = mid + 1
-    return lo
-
-
-def msis_core_svp(n_sis, q, beta):
-    """Euclidean MSIS with the optimal subdimension: ln delta = (ln beta)^2 / (4 n ln q).
-    Returns (BKZ block size, quantum Core-SVP bits 0.265 b). Assumes enough columns."""
-    if beta >= q:
-        return 0, 0.0
-    b = _bkz_for_delta(math.exp(math.log(beta) ** 2 / (4.0 * n_sis * math.log(q))))
-    return b, 0.265 * b
-
-
-def lwe_primal_core_svp(n_lwe, q, sigma):
-    """Rough primal-attack estimate: ln delta = ln(q / (sqrt(2 pi e) sigma))^2 / (4 n ln q)."""
-    ratio = q / (math.sqrt(2.0 * math.pi * math.e) * sigma)
-    b = _bkz_for_delta(math.exp(math.log(ratio) ** 2 / (4.0 * n_lwe * math.log(q))))
-    return b, 0.265 * b
-
-
-def lattice_checks():
-    out = []
-    q64 = 2**64 - 59
-    tau, B_alpha, delta_max = 17, 127, 254
-    # Uniform flooding: hiding one coordinate of W A at distance 2^-128 needs a range
-    # above 2^127 ||W A||_inf, which exceeds q for every K considered.
-    for M, K in ((2**16, 16), (2**18, 64)):
-        flood = 2**127 * B_alpha * K
-        assert flood > q64
-        out.append(f'flooding at K={K}: 2^{math.log2(flood):.1f} per coordinate > q = 2^64 (M={M})')
-    # Overstretched MLWE: ternary blinding at rank 4 over q = 2^64 - 59.
-    _, bits = lwe_primal_core_svp(4 * 256, q64, math.sqrt(2 / 3))
-    assert bits < 30
-    out.append(f'ternary rank-4 MLWE blinding over q = 2^64-59: about {bits:.1f} quantum bits (trap)')
-    _, bits = lwe_primal_core_svp(8 * 256, q64, 2.0**22)
-    assert bits >= 128
-    out.append(f'rank-8 MLWE with sigma = 2^22: about {bits:.1f} quantum bits')
-    # One terminal Gaussian rejection step: tail t with 2 exp(-t^2/2) = 2^-128 and
-    # eta solving t/eta + 1/(2 eta^2) = 1, so the repetition rate is e.
-    t = math.sqrt(2.0 * 129.0 * math.log(2.0))
-    eta = (t + math.sqrt(t * t + 2.0)) / 2.0
-    assert abs(t / eta + 1 / (2 * eta * eta) - 1) < 1e-12
-    out.append(f'rejection: t = {t:.4f}, eta = {eta:.4f}, expected repetitions = e')
-    # Direct stage-1 opening Z = W A + R over q = 2^64 - 59.
-    for M, K, kappa in ((2**16, 16, 6), (2**18, 64, 7)):
-        T = B_alpha * K * math.sqrt(M * tau)
-        sigma = eta * T
-        B_col = 1.05 * math.sqrt(M) * sigma
-        beta = max(4.0 * delta_max * B_col, B_col + K * B_alpha * 2.25 * math.sqrt(M) + 2.25 * B_col)
-        assert beta < q64 / 2
-        b, bits = msis_core_svp(kappa * 256, q64, beta)
-        assert bits >= 128
-        out.append(f'stage-1 M=2^{int(math.log2(M))}, K={K}: beta = 2^{math.log2(beta):.2f} < q/2, '
-                   f'kappa={kappa}, d=256: BKZ-{b}, {bits:.1f} quantum bits')
-    # 32-bit tail q = 2^32 - 527, d = 64.
-    q32, d_bar = 2**32 - 527, 64
-    leaf = 32 * d_bar
-    sigma_leaf = eta * 16.0 * math.sqrt(leaf) * 4.0
-    beta_bar = 16.0 * 1.15 * math.sqrt(leaf) * sigma_leaf
-    assert beta_bar < q32 / 2
-    kappa_bar = 1
-    while msis_core_svp(kappa_bar * d_bar, q32, beta_bar)[1] < 128.0:
-        kappa_bar += 1
-    b, bits = msis_core_svp(kappa_bar * d_bar, q32, beta_bar)
-    out.append(f'32-bit tail: beta = 2^{math.log2(beta_bar):.2f} < q/2, kappa_bar = {kappa_bar}: '
-               f'BKZ-{b}, {bits:.1f} quantum bits')
-    # Leftover-hash blinding of a rank-4, d = 256 commitment over q = 2^64 - 59.
-    target = 4 * 256 * math.log2(q64)
-    coords = math.ceil((target + 256) / 16)
-    assert coords * 16 - target >= 256
-    out.append(f'LHL: {coords:,} uniform int16 blinding coordinates give statistical distance '
-               f'<= 2^-{(coords * 16 - target) / 2:.0f} (needs a universal family; see README)')
-    return out, dict(eta=eta, t=t, sigma_leaf=sigma_leaf, kappa_bar=kappa_bar)
-
-
-def proof_size_model(p):
-    """Only components determined by the parameters above. Not a proof-size claim."""
-    q64_bits, q32_bits = 64, 32
-    rows = [
-        ('witness root u1 (kappa=4, d=256, 64-bit)', 4 * 256 * q64_bits // 8),
-        ('Gram root (kappa=4, d=256, 64-bit)', 4 * 256 * q64_bits // 8),
-        (f'tail root (kappa_bar={p["kappa_bar"]}, d=64, 32-bit)', p['kappa_bar'] * 64 * q32_bits // 8),
-        ('20-round degree-2 sumcheck over F_{q^2}', 20 * 3 * 16),
-        ('terminal leaf response (2,048 Gaussian coordinates)',
-         2048 * (math.ceil(math.log2(2 * p['t'] * p['sigma_leaf'])) + 1) // 8),
-    ]
-    missing = ['Gram-relation Sigma proof (z_Sigma, V2/V6/V7 openings)', 'projection rows',
-               'tail opening for the remaining committed columns', 'per-hop cascade data']
-    return rows, missing
-
-
-# ===========================================================================
 
 def main():
     print('1.', self_test_gadgets())
@@ -799,17 +906,9 @@ def main():
     print(f'   {"subtotal without Merkle paths":58} {base:9,}')
     for d, v in totals.items():
         print(f'   {"total, two Merkle paths of depth " + str(d):58} {v:9,}')
-    print(f'\n4. Single-column blinding leaves a {single_column_blinding_leak()}-dimensional exact leak (Z N = W A N)')
-    out, p = lattice_checks()
-    print('\n5. Lattice checks (first-order heuristics)')
-    for line in out:
+    print('\n4. Native profile and arithmetic bounds')
+    for line in profile_checks(totals):
         print('  ', line)
-    rows, missing = proof_size_model(p)
-    print('\n6. Parameter-determined proof components (bytes)')
-    for name, v in rows:
-        print(f'   {name:58} {v:9,}')
-    print(f'   {"sum of modeled components (lower bound only)":58} {sum(v for _, v in rows):9,}')
-    print('   not modeled:', '; '.join(missing))
     print('\nPASS (cost model and parameter checks; no prover measurement)')
 
 

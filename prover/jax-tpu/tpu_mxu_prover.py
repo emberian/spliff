@@ -10,7 +10,7 @@ contractions that feed the outer argument. Bit-sliced trace generation and limb
 recombination are elementwise (VPU) work. Fiat-Shamir, the reverse pass through the
 gates, weight tables and the Gaussian opening run on the host. Sumcheck tables over the
 cubic extension are compiled kernels on the host CPU, or on the accelerator when they
-are long and it reproduces NumPy bit for bit; the verifier uses NumPy only.
+are long and it reproduces NumPy bit for bit; the verifier uses NumPy with optional compiled CPU contractions.
 
 Pipeline (prover and verifier walk the same `protocol` function):
   trace -> block images of W -> [challenge J] -> Y = J W, Gram G -> [challenge alpha]
@@ -38,10 +38,13 @@ import hashlib
 import math
 import os
 import struct
+import subprocess
 import sys
 import time
 
 import numpy as np
+from functools import lru_cache
+from mxu_cpu import cpu
 
 P = (1 << 61) - 1          # Mersenne prime of the native image and the sumcheck field
 NONCUBE = 5                # F = F_p[X] / (X^3 - 5)
@@ -152,6 +155,10 @@ def f_sum(a, axis=0, xp=np):
 
 
 def f_dot(a, b, xp=np):
+    if xp is np and cpu and a.ndim == 2 and a.shape == b.shape and a.shape[1] == 3:
+        out = np.empty(3, np.uint64)
+        cpu.lib.dot(len(a), np.ascontiguousarray(a), np.ascontiguousarray(b), out)
+        return out
     return f_sum(f_mul(a, b, xp), 0, xp)
 
 
@@ -218,6 +225,8 @@ def f_int(x):
 
 def eq_table(point):
     """[2^n, 3] table of eq(point, i); bit k of i pairs with point[k]."""
+    if cpu and len(point) <= 24:
+        return cpu.eq(point)
     if len(point) <= 6:
         t = [ONE]
         for r in point:
@@ -254,6 +263,10 @@ def eq_bits(point, index):
 def mle(vec, point):
     """Multilinear extension of an F table at a point, by successive folds."""
     v = vec
+    if cpu and v.shape == (1 << len(point), 3):
+        if len(v) == 1:
+            return a_s(v[0])
+        return cpu.scalar("mle_eval", len(point), np.ascontiguousarray(v), np.asarray(point, np.uint64))
     if v.shape[0] <= 64:
         t = [a_s(x) for x in v]
         for r in point:
@@ -270,11 +283,16 @@ def mle(vec, point):
 def int_dot_f(m, v):
     """Integer array [..., n] times F values [n, ..., 3] over the shared axis, exactly.
 
-    The integers are split into 21-bit chunks and the residues into 21-bit limbs so
+    The CPU helper uses 128-bit partials. NumPy splits both operands into 21-bit limbs so
     that every partial sum stays below 2^53 in float64 BLAS.
     """
     m = np.asarray(m, dtype=np.int64)
     n = m.shape[-1]
+    if cpu and n and v.ndim >= 2 and v.shape[0] == n and v.shape[-1] == 3:
+        out = np.empty(m.shape[:-1] + v.shape[1:], dtype=np.uint64)
+        cpu.lib.idot(m.size // n, n, v.size // (3 * n), np.ascontiguousarray(m),
+                     np.ascontiguousarray(v), out)
+        return out
     if n > 2047:
         out = None
         for s in range(0, n, 2047):
@@ -309,6 +327,9 @@ def digits_of(v, count, bits, xp=np):
     into two int8 limbs.
     """
     c = fp_centered(v, xp)
+    if xp is np:
+        lim = limbs_of(c, count * bits // 8).astype(np.int32)
+        return lim if bits == 8 else lim[..., 0::2] + 256 * lim[..., 1::2]
     limbs = []
     for _ in range(count * bits // 8):
         d = ((c + 128) & 255) - 128
@@ -322,6 +343,12 @@ def digits_of(v, count, bits, xp=np):
 
 def limbs_of(x, n, xp=np):
     """Balanced base-256 limbs of signed integers; int8 [..., n]. Needs |x| < 2^(8n-2)."""
+    if xp is np and 1 <= n <= 8:
+        # Adding half the radix in every byte propagates all carries in a
+        # single integer add. Flipping the sign bits centers the result.
+        u = np.asarray(x, dtype=np.int64).view(np.uint64)
+        b = np.ascontiguousarray(np.add(u, np.uint64(0x8080808080808080)), dtype="<u8")
+        return (b.view(np.uint8).reshape(u.shape + (8,))[..., :n] ^ 128).view(np.int8)
     x = x.astype(xp.int64)
     out = []
     for _ in range(n - 1):
@@ -412,7 +439,8 @@ class Tape:
         return raw.reshape(n, 3)
 
     def chal1(self, tag):
-        return a_s(self.chal(tag, 1)[0])
+        x, y, z = struct.unpack("<3Q", self.xof(tag, 24))
+        return ((x & P) % P, (y & P) % P, (z & P) % P)
 
     def end(self):
         require(self.pos == len(self.buf), "trailing bytes")
@@ -420,7 +448,8 @@ class Tape:
 
 
 def xof_fp(label, n):
-    raw = np.frombuffer(hashlib.shake_256(b"spliff/jax-mxu/key\0" + label).digest(8 * n), dtype="<u8")
+    tag = b"spliff/jax-mxu/key\0" + label
+    raw = np.frombuffer(cpu.xof(tag, 8 * n) if cpu else hashlib.shake_256(tag).digest(8 * n), dtype="<u8")
     raw = raw & np.uint64(P)
     return np.where(raw == P, np.uint64(0), raw).astype(np.uint64)
 
@@ -543,6 +572,25 @@ class LinTape:
             val[word] = acc
         return val
 
+    def compile_pullback(self):
+        # One topological edge array per circuit, shared across all lanes and proofs.
+        w = self.width
+        ix = 1 + np.arange(w, dtype=np.int32)
+        edges = []
+        for word, op in reversed(list(enumerate(self.ops))):
+            if op is None:
+                continue
+            terms, const = op
+            dest = word * w + ix
+            if const.any():
+                edges.append(np.stack((dest, ix * 0, const), axis=1))
+            for src, perm, scale in terms:
+                edges.append(np.stack((dest, src * w + 1 + perm, scale * (perm >= 0)), axis=1))
+        edges = np.concatenate(edges).astype(np.int32)
+        self.edges = np.ascontiguousarray(edges[edges[:, 2] != 0])
+        self.wires = [np.asarray(words, np.intp) for words in
+                      (self.cone, [word for word, _ in self.ties], self.wit, self.pub)]
+
     def adjoint(self, cone_w, tie_w):
         """Pull weights on cone rows [n0, 3] and tie bits [len(ties) * width, 3] back.
 
@@ -550,6 +598,16 @@ class LinTape:
         public input bits [len(pub) * width, 3]).
         """
         w = self.width
+        if cpu:
+            if not hasattr(self, "edges"):
+                self.compile_pullback()
+            buf = np.zeros((1 + len(self.ops) * w, 3), np.uint64)
+            adj = buf[1:].reshape(-1, w, 3)
+            cone, ties, wit, pub = self.wires
+            adj[cone] = cone_w.reshape(-1, w, 3)
+            adj[ties] = fp_add(adj[ties], tie_w.reshape(-1, w, 3))
+            cpu.lib.pull(len(self.edges), self.edges, buf)
+            return adj[wit].reshape(-1, 3), a_s(buf[0]), adj[pub].reshape(-1, 3)
         adj = np.zeros((len(self.ops), w, 3), dtype=np.uint64)
         for i, word in enumerate(self.cone):
             adj[word] = fp_add(adj[word], cone_w[i * w:(i + 1) * w])
@@ -767,6 +825,8 @@ def simon_tape():
 # int32 partials are recombined modulo p with 64-bit adds and shifts only.
 # ---------------------------------------------------------------------------
 try:
+    if sys.argv[1:2] == ["verify"] or os.environ.get("MXU_SETUP") == "1":
+        raise ImportError
     import jax
     jax.config.update("jax_enable_x64", True)
     import jax.numpy as jnp
@@ -1047,8 +1107,8 @@ def planes_to_bits(planes):
 def records_from_planes(tape, words):
     """Host: record words as planes [n_words, width, G] -> 32-byte records [instances, 32]."""
     bits = planes_to_bits(np.asarray(words))                       # [n_words, width, instances]
-    sel = np.stack([bits[w, b] for w, b in tape.record], axis=1)   # [instances, 256]
-    return np.packbits(sel, axis=1, bitorder="little")
+    word, bit = np.asarray(tape.record).T
+    return np.ascontiguousarray(np.packbits(bits[word, bit], axis=0, bitorder="little").T)
 
 
 # ---------------------------------------------------------------------------
@@ -1144,12 +1204,14 @@ class WRing:
 
     def table(self):
         t = np.zeros((self.n_pad, self.r, D, 3), dtype=np.uint64)
-        for r in range(self.r):
-            t[:self.n, r] = ring_adj_f(self.c, self.v[r])
+        t[:self.n] = int_dot_f(ring_matrix(self.c), self.v.swapaxes(0, 1)).swapaxes(1, 2)
         return t.reshape(-1, 3)
 
     def mle(self, pt):
         lr = log2i(self.r)
+        if cpu and D == 32 and len(pt) == self.bits and self.n_pad >= self.n:
+            return cpu.scalar("ring", self.n, lr, self.bits-5-lr, np.ascontiguousarray(self.c.T),
+                              np.asarray(pt, np.uint64), np.ascontiguousarray(self.v))
         ek, er = eq_table(pt[:5]), eq_table(pt[5:5 + lr])
         ej = eq_table(pt[5 + lr:])[:self.n]
         cbar = int_dot_f(self.c.T, ej)                                   # [D, 3]
@@ -1188,6 +1250,8 @@ class WKey:
         return acc.reshape(-1, 3)
 
     def mle(self, pt):
+        if cpu and len(pt) == self.bits and self.key.shape == (4, 1 << (self.bits-5), 32):
+            return cpu.scalar("key_eval", self.bits-5, self.key, np.asarray(pt, np.uint64), self.w)
         ek, ep = eq_table(pt[:5]), eq_table(pt[5:])
         acc = ZERO
         kk = np.arange(D)
@@ -1519,9 +1583,16 @@ def sumcheck(tape, tag, nbits, claim, segs):
 # ---------------------------------------------------------------------------
 # Keys, the static layout of the committed layers, and the tail cascade.
 # ---------------------------------------------------------------------------
+@lru_cache(maxsize=32)
 def make_key(label, height):
     """Shared ring key: residues [RK, height / D, D]."""
-    return xof_fp(label, RK * height).reshape(RK, height // D, D)
+    if cpu and label.decode("ascii", "replace") in cpu.tables:
+        key = cpu.array(label.decode("ascii"))
+        require(key.shape == (RK, height // D, D), "verification key dimensions")
+        return key
+    key = xof_fp(label, RK * height).reshape(RK, height // D, D)
+    key.setflags(write=False)
+    return key
 
 
 def key_limbs(key):
@@ -1537,6 +1608,10 @@ def key_limbs(key):
 def host_image(key, x):
     """Image of one integer column on the host: residues [IMG]."""
     xr = np.asarray(x, dtype=np.int64).reshape(-1, D)
+    if cpu and key.shape == (4, len(xr), 32) and xr.min() >= -(2**31) and xr.max() < 2**31:
+        out = np.empty(IMG, np.uint64)
+        cpu.lib.image(len(xr), key, np.ascontiguousarray(xr), out)
+        return out
     return np.concatenate([ring_mul_f(xr, f_lift(key[r]))[:, 0] for r in range(RK)])
 
 
@@ -1639,6 +1714,14 @@ GAUSS_SHIFT = 10                                    # y = 2^10 a + b with a, b o
 GAUSS_VAR = GaussCDT.S0 ** 2 * ((1 << (2 * GAUSS_SHIFT)) + 1)
 
 
+def norm_sq(v):
+    # Sum 32 squares at a time. Even the largest permitted terminal
+    # response fits in a signed 64-bit partial sum.
+    if v.min() >= -(1 << 28) and v.max() <= 1 << 28:
+        return sum(map(int, np.sum(v.reshape(-1, 32)**2, axis=1)))
+    return int((v.astype(object)**2).sum())
+
+
 class Tail:
     """The committed layers after the first opening: binds, hops and the terminal."""
     def __init__(self, tape, plan, keys, commit=None, rnd=None, limbs=None, image=None):
@@ -1646,7 +1729,7 @@ class Tail:
         self.commit, self.rnd, self.image = commit, rnd, image
         self.limbs = limbs if limbs is not None else [None] * len(keys)
         self.flat = [np.zeros(1 << nb, dtype=np.int32) for nb in plan.nbits] if tape.prove else None
-        self.images = {}
+        self.images = np.empty((plan.ncols[-1], IMG), np.uint64)
         self.gram = None
         self.tries = 0
         self.clock = {}
@@ -1668,8 +1751,7 @@ class Tail:
             raw = tape.msg(b"img", None if img is None else to_bytes(img), 8 * IMG * len(cols))
             img = np.frombuffer(raw, dtype="<u8").reshape(len(cols), IMG).astype(np.uint64)
             require(bool((img < P).all()), "noncanonical image")
-            for j, c in enumerate(cols):
-                self.images[c] = img[j]
+            self.images[cols] = img
             return
         name = f"I{l}.{gname}"
         d = None
@@ -1773,7 +1855,7 @@ class Tail:
         ek, ej = eq_table(pk), eq_table(pj)[:ncols]
         got = a_s(f_dot(f_sum(f_mul(ev, ek[None, :, :]), 1), ej))
         require(got == vpt, "terminal evaluations")
-        u = np.stack([self.images[c] for c in range(ncols)]).reshape(ncols, RK, D)
+        u = self.images.reshape(ncols, RK, D)
         base = tape.h.copy()
         base.update(struct.pack("<QQ", GAUSS_VAR, h))
 
@@ -1800,11 +1882,11 @@ class Tail:
                 seed = nonce_seed(img, ring_eval(y))
                 c = challenges(seed)
                 shift = np.rint(xf @ ring_matrix(c).reshape(ncols * D, D).astype(np.float64)).astype(np.int64).reshape(-1)
-                norm = int((shift.astype(object) ** 2).sum())
+                norm = norm_sq(shift)
                 if 144 * norm > GAUSS_VAR:
                     continue
                 z = y + shift
-                delta = int((z.astype(object) ** 2).sum()) - int((y.astype(object) ** 2).sum())
+                delta = norm_sq(z) - norm_sq(y)
                 expo = 2 * GAUSS_VAR + delta
                 coin = int.from_bytes(self.rnd(8), "little") / 18446744073709551616.0
                 if expo <= 0 or coin < math.exp(-expo / (2.0 * GAUSS_VAR)):
@@ -1814,11 +1896,15 @@ class Tail:
         tape.end()
         z = np.frombuffer(raw, dtype="<i4").astype(np.int64)
         require(int(np.abs(z).max()) ** 2 <= 196 * GAUSS_VAR, "response bound")
-        require(3 * int((z.astype(object) ** 2).sum()) <= 4 * GAUSS_VAR * h, "response norm")
+        require(3 * norm_sq(z) <= 4 * GAUSS_VAR * h, "response norm")
         c = challenges(seed)
         img = host_image(key, z).reshape(RK, D)
-        img = fp_sub(img, np.stack([ring_mul_f(c, f_lift(u[:, r, :]))[:, 0] for r in range(RK)]))
-        evy = f_sub(ring_eval(z), ring_mul_f(c, ev))
+        # One batched ring contraction for all image ranks and the evaluation.
+        data = np.concatenate((f_lift(u.swapaxes(1, 2)), ev[:, :, None]), axis=2)
+        rot = ring_matrix(c).reshape(-1, D).T
+        folded = int_dot_f(rot, data.reshape(-1, RK + 1, 3))
+        img = fp_sub(img, folded[:, :RK, 0].T)
+        evy = f_sub(ring_eval(z), folded[:, RK])
         require(nonce_seed(img.reshape(-1), evy) == seed, "terminal response")
         self.clock["term"] = time.perf_counter() - t0
 
@@ -1843,16 +1929,21 @@ def circuit_tape(circ):
 
 
 class Cfg:
-    def __init__(self, work, arm, k, instances=None, hb=16, heights=(65536, 16384, 8192), limit=None):
+    def __init__(self, work, arm, k, instances=None, hb=16, heights=(65536, 16384, 8192), limit=None, relation=None, program=None):
         self.work, self.arm, self.k, self.limit = work, arm, k, limit
-        self.circ, n = WORKLOADS[work]
+        self.relation = relation
+        if relation is None:
+            self.circ, n = WORKLOADS[work]
+        else:
+            require(arm == "fastbool" and instances == k, "relation requires direct column opening")
+            self.circ, n = work, k
         self.instances = n if instances is None else instances
         self.fast = arm == "fastbool"
         require(arm in ("spliff", "fastbool"), "arm")
         self.lanes = self.instances // k
         require(self.lanes >= 1 and self.lanes * k == self.instances and self.lanes & (self.lanes - 1) == 0,
                 "instances per column")
-        self.tape = circuit_tape(self.circ)
+        self.tape = program or relation or circuit_tape(self.circ)
         self.hb, self.h = hb, 1 << hb
         require(self.h % self.lanes == 0 and self.h >= 1024, "block height")
         self.b = -(-self.tape.m0 * self.lanes // self.h)
@@ -1911,9 +2002,12 @@ def f_small(a, n):
     return f_scale(a, np.uint64(n % P))
 
 
+INV2, INV6 = s_int(pow(2, P - 2, P)), s_int(pow(6, P - 2, P))
+
+
 def lagrange4(g, r):
     """Value at r of the cubic through (0, g[0]) .. (3, g[3])."""
-    i2, i6 = s_int(pow(2, P - 2, P)), s_int(pow(6, P - 2, P))
+    i2, i6 = INV2, INV6
     r1, r2, r3 = s_sub(r, ONE), s_sub(r, s_int(2)), s_sub(r, s_int(3))
     l0 = s_sub(ZERO, s_mul(s_mul(s_mul(r1, r2), r3), i6))
     l1 = s_mul(s_mul(s_mul(r, r2), r3), i2)
@@ -2043,7 +2137,8 @@ def flat_limbs(f):
 class Prover:
     def __init__(self, cfg, keys):
         self.cfg, self.keys = cfg, keys
-        self.trace_fn = cached(("trace", cfg.work, cfg.k, cfg.instances, cfg.hb), lambda: make_trace(cfg))
+        if cfg.relation is None:
+            self.trace_fn = cached(("trace", cfg.work, cfg.k, cfg.instances, cfg.hb), lambda: make_trace(cfg))
         nlx = 0 if cfg.fast else limbs_for(127 * cfg.k)
         self.eng = cached(("engine", cfg.lanes, nlx), lambda: make_engine(cfg.lanes, nlx))
         self.clock = {}
@@ -2195,6 +2290,28 @@ def make_trace(cfg):
     return run
 
 
+class JointOpening:
+    """Sum two weight functions on the same committed table and open it once."""
+    def __init__(self, base, extra):
+        self.base, self.extra = base, extra
+        self.bits, self.offset, self.claim_y = base.bits, base.offset, base.claim_y
+
+    def msg(self):
+        a, l = self.base.msg()
+        b, m = self.extra.msg()
+        return s_add(a, b), s_add(l, m)
+
+    def bind(self, r):
+        self.base.bind(r)
+        self.extra.bind(r)
+
+    def final(self):
+        x, q = self.base.final()
+        y, t = self.extra.final()
+        require(x == y, "joint opening point")
+        return x, s_add(q, t)
+
+
 class OpenSeg:
     """The first opening of the table X[column j, row].
 
@@ -2324,20 +2441,23 @@ def io_weights(cfg, tw, upub):
     """Weights on the 256 public record bits, and the constant from the fixed ties."""
     t = cfg.tape
     w = t.width
-    consts = [(i, bits) for i, (_, bits) in enumerate(t.ties) if bits is not None]
-    outs = [i for i, (_, bits) in enumerate(t.ties) if bits is None]
-    tc = np.zeros(3, dtype=np.uint64)
-    for i, bits in consts:
-        tc = fp_add(tc, f_sum(f_scale(tw[i * w:(i + 1) * w], fp_from_int(bits))))
-    pw = np.zeros((256, 3), dtype=np.uint64)
-    nin = len(t.pub)
-    for bit, (word, pos) in enumerate(t.record):
-        pw[bit] = f_neg(upub[word * w + pos]) if word < nin else tw[outs[word - nin] * w + pos]
+    if not hasattr(t, "io"):
+        consts = [(i, bits) for i, (_, bits) in enumerate(t.ties) if bits is not None]
+        outs = [i for i, (_, bits) in enumerate(t.ties) if bits is None]
+        pos = np.array([word * w + bit for word, bit in t.record])
+        t.io = (np.array([i for i, _ in consts], np.intp),
+                np.array([bits for _, bits in consts], np.int64).reshape(-1), outs, pos)
+    idx, fixed, outs, pos = t.io
+    tw = tw.reshape(-1, w, 3)
+    tc = f_sum(tw[idx].reshape(-1, 3)[fixed != 0])
+    pw = np.concatenate((f_neg(upub), tw[outs].reshape(-1, 3)))[pos]
     return pw, a_s(tc)
 
 
 def io_eval(cfg, records, pw, el, orig):
     """sum over instances of el[lane] orig[column] <pw, record bits>."""
+    if cpu:
+        return cpu.scalar("io", cfg.lanes, cfg.k, records, pw, el, orig)
     vals = np.arange(256)
     bits = ((vals[:, None] >> np.arange(8)[None, :]) & 1).astype(np.int64)
     lut = int_dot_f(bits, np.transpose(pw.reshape(32, 8, 3), (1, 0, 2)))      # [value, byte, 3]
@@ -2357,9 +2477,12 @@ def protocol(tape, cfg, keys, records, pv=None, cdt=None, rnd=os.urandom):
     k, t = c.k, c.t
     lap = (lambda name, t0, *sync: pv.lap(name, t0, *sync)) if prove else (lambda name, t0, *sync: t0)
     t0 = time.perf_counter()
-    require(records.shape == (c.instances, 32), "public record length")
+    if c.relation is None:
+        require(records.shape == (c.instances, 32), "public record length")
+    else:
+        tape.absorb(b"affine.cone", c.relation.cone)
     tape.absorb(b"statement", c.describe().encode())
-    tape.absorb(b"records", hashlib.blake2b(records.tobytes(), digest_size=32).digest())
+    tape.absorb(b"records", hashlib.blake2b(records, digest_size=32).digest())
     tail = Tail(tape, c.plan, keys.tail, commit=pv.commit_tail if prove else None, rnd=rnd,
                 limbs=keys.dtail if prove else None, image=pv.nonce_image if prove else None)
     dl = (lambda name: getattr(keys, name)) if prove else (lambda name: None)
@@ -2368,6 +2491,8 @@ def protocol(tape, cfg, keys, records, pv=None, cdt=None, rnd=os.urandom):
     tail.bind(0, "W", {"OD": pv.commit()} if prove else None)
     t0 = lap("commit", t0)
     seed = tape.xof(b"bin1", 32)
+    if cpu and not prove:
+        stream = cpu.pool.submit(cpu.xof, b"spliff/jax-mxu/bin1\0" + seed, 64 * c.h)
     aux = None
     if prove:
         aux = {"OY": pv.bin1(seed)}
@@ -2399,7 +2524,7 @@ def protocol(tape, cfg, keys, records, pv=None, cdt=None, rnd=os.urandom):
         pd, vdiag = diag_sumcheck(tape, k, delta, g if prove else None, aa)
         row, x_end, y_end = leaf_spliff(tape, c, pv, a, d, gamma, s_sub(beta, s_mul(gamma, delta)))
         mm = tape.chal(b"open.mix", 2)
-        col = f_add(f_mul(a, mm[0][None, :]), f_mul(d, mm[1][None, :]))
+        col = f_sum(f_mul(np.stack((a, d)), mm[:, None, :]))
         colw = np.zeros((c.jp, 3), dtype=np.uint64)
         colw[:t] = col
         orig = int_dot_f(alpha, col)
@@ -2409,13 +2534,21 @@ def protocol(tape, cfg, keys, records, pv=None, cdt=None, rnd=os.urandom):
     # Pull the leaf point back through the gates; no gate is evaluated forward.
     tp = c.tape
     el = eq_table(row[:c.ll])
-    tw = tape.chal(b"tie", len(tp.ties) * tp.width)
-    uw_, kconst, upub = tp.adjoint(eq_table(row[c.ll:])[:tp.n0], tw)
-    uw = np.zeros((c.gn, 3), dtype=np.uint64)
-    uw[:tp.m0] = uw_
-    pw, tieconst = io_weights(c, tw, upub)
-    total = a_s(f_sum(orig))
-    rhs = s_add(s_add(leafval, s_mul(total, s_sub(tieconst, kconst))), io_eval(c, records, pw, el, orig))
+    extra = None
+    if c.relation is not None:
+        affine = c.relation.prepare(tape, row, orig)
+        rhs = leafval
+        if prove:
+            uw, bias, extra = affine(pv)
+            rhs = s_add(rhs, bias)
+    else:
+        tw = tape.chal(b"tie", len(tp.ties) * tp.width)
+        uw_, kconst, upub = tp.adjoint(eq_table(row[c.ll:])[:tp.n0], tw)
+        uw = np.zeros((c.gn, 3), dtype=np.uint64)
+        uw[:tp.m0] = uw_
+        pw, tieconst = io_weights(c, tw, upub)
+        total = a_s(f_sum(orig))
+        rhs = s_add(s_add(leafval, s_mul(total, s_sub(tieconst, kconst))), io_eval(c, records, pw, el, orig))
 
     # The projection check Y = J W rides on the same opening: random weights over the
     # 256 projection rows and over the blocks turn it into one more linear form on the rows.
@@ -2424,7 +2557,8 @@ def protocol(tape, cfg, keys, records, pv=None, cdt=None, rnd=os.urandom):
     wj, blk = eq_table(xy[:8]), eq_table(xy[8:])
     seg = None
     if prove:
-        seg = [OpenSeg(c, pv, uw, el, colw, f_mul(pv.proj_weights(wj), lam[None, :]), blk)]
+        opening = OpenSeg(c, pv, uw, el, colw, f_mul(pv.proj_weights(wj), lam[None, :]), blk)
+        seg = [JointOpening(opening, extra) if extra is not None else opening]
     vy = tape.field(b"proj.v", seg[0].claim_y if prove else None)
 
     # First opening: one sumcheck over the rows and columns of the opened table.
@@ -2432,13 +2566,32 @@ def protocol(tape, cfg, keys, records, pv=None, cdt=None, rnd=os.urandom):
     point, claim, final = sumcheck(tape, b"open", c.r + lj, s_add(rhs, vy), seg)
     vpt = tape.field(b"open.v", final[0] if prove else None)
     if prove:
-        q = final[1]
+        require(claim == s_mul(vpt, final[1]), "opening evaluation")
     else:
-        sy = a_s(f_dot(small_dot_f(bin1_matrix(seed, c.h), eq_table(point[:c.hb])), wj))
-        q = s_mul(mle(uw, point[c.ll:c.r]), eq_scalar(row[:c.ll], point[:c.ll]))
-        q = s_add(q, s_mul(a_s(lam), s_mul(sy, eq_scalar(xy[8:], point[c.hb:c.r]))))
-        q = s_mul(q, mle(colw, point[c.r:]))
-    require(claim == s_mul(vpt, q), "opening evaluation")
+        # This identity doesn't feed the transcript. Overlap its XOF with
+        # all subsequent checks, but always enforce it before accepting.
+        if cpu:
+            projection = cpu.pool.submit(cpu.project, stream, point[:c.hb], wj)
+        def check_opening():
+            expected = claim
+            if c.relation is not None:
+                weights, bias, linear = affine(None)
+                # Each quadratic round is affine in its incoming claim,
+                # with coefficient r. Postpone public-key expansion until
+                # every independent wire and terminal check has passed.
+                for r in point:
+                    bias = s_mul(bias, r)
+                expected = s_add(expected, bias)
+            else:
+                weights, linear = uw, None
+            gate = s_mul(mle(weights, point[c.ll:c.r]), eq_scalar(row[:c.ll], point[:c.ll]))
+            sy = (projection.result() if cpu else
+                  a_s(f_dot(small_dot_f(bin1_matrix(seed, c.h), eq_table(point[:c.hb])), wj)))
+            q = s_add(gate, s_mul(a_s(lam), s_mul(sy, eq_scalar(xy[8:], point[c.hb:c.r]))))
+            q = s_mul(q, mle(colw, point[c.r:]))
+            if linear is not None:
+                q = s_add(q, linear.mle(point))
+            require(expected == s_mul(vpt, q), "opening evaluation")
     pk, pt_, pb, pj = point[:5], point[5:c.hb], point[c.hb:c.r], point[c.r:]
     et, eb = eq_table(pt_), eq_table(pb)
 
@@ -2513,6 +2666,8 @@ def protocol(tape, cfg, keys, records, pv=None, cdt=None, rnd=os.urandom):
     for l in range(c.plan.n - 1):
         cl, target = tail.hop(l, cl, target)
     tail.finish(cl, target, cdt)
+    if not prove:
+        check_opening()
     t0 = lap("outer", t0)
     return tail
 
@@ -2547,9 +2702,11 @@ def prove(cfg, keys, pv, key, rnd=os.urandom):
 def verify(cfg, keys, records, proof):
     """Standalone verifier: public records and proof bytes only. Raises Reject."""
     saved = dict(FIELD)
-    FIELD["dev"] = FIELD["cpu"] = None                    # NumPy only, whatever the prover used
+    FIELD["dev"] = FIELD["cpu"] = None                    # no JAX in verification
     try:
-        records = np.frombuffer(bytes(records), dtype=np.uint8).reshape(-1, 32)
+        records = np.frombuffer(bytes(records), dtype=np.uint8)
+        if cfg.relation is None:
+            records = records.reshape(-1, 32)
         protocol(Tape(proof, cfg.limit), cfg, keys, records)
     except (ValueError, IndexError, OverflowError, ZeroDivisionError, struct.error) as exc:
         raise Reject(f"malformed proof: {exc}")
@@ -2568,16 +2725,33 @@ def make_cfg(work, arm, k):
     return Cfg(work, arm, k, **SMALL) if not SMALL else Cfg(work, arm, k, 2 * k, **SMALL)
 
 
+@lru_cache(maxsize=8)
+def verifier_setup(work, k, arm, small):
+    circ = WORKLOADS[work][0]
+    if cpu and not small and circ in cpu.tables:
+        width, words = cpu.tables[circ]
+        plan = LinTape(width)
+        plan.ops = range(words)
+        plan.edges = cpu.array(circ + "/edges")
+        plan.wires = [cpu.array(f"{circ}/wire{i}") for i in range(4)]
+        plan.cone, plan.ties, plan.wit, plan.pub = plan.wires
+        plan.io = tuple(cpu.array(f"{circ}/io{i}") for i in range(4))
+        cfg = Cfg(work, arm, k, program=plan)
+    else:
+        cfg = make_cfg(work, arm, k)
+    return cfg, Keys(cfg)
+
+
 def verify_files(work, k, arm, public_path, proof_path):
     """Read a public batch and a proof from disk and check them. Returns milliseconds."""
     start = time.perf_counter()
-    cfg = make_cfg(work, arm, k)
+    cfg, keys = verifier_setup(work, k, arm, tuple(SMALL.items()))
     with open(public_path, "rb") as f:
-        public = f.read()
+        public = f.read(32 * cfg.instances + 1)
     with open(proof_path, "rb") as f:
         proof = f.read((cfg.limit or Tape.LIMIT) + 1)
     require(len(public) == 32 * cfg.instances, "public record length")
-    verify(cfg, Keys(cfg), public, proof)
+    verify(cfg, keys, public, proof)
     return (time.perf_counter() - start) * 1e3
 
 
@@ -2647,7 +2821,18 @@ def describe_host():
     return lines
 
 
-def bench(out_csv, workdir, works, ks, arms, trials, verify_n):
+def audited_size(work, k, arm, base):
+    """Report a size only after the standalone positive and mutation controls."""
+    script = os.path.join(os.path.dirname(__file__), "..", "..", "scripts", "test_proof_tampering.py")
+    proof_path = base + ".proof"
+    subprocess.run([sys.executable, "-B", script, "--public", base + ".public",
+                    "--proof", proof_path, "--tamper-public", "--",
+                    sys.executable, "-B", __file__, "verify", work, str(k), arm,
+                    "{public}", "{proof}"], check=True)
+    return os.path.getsize(proof_path)
+
+
+def bench(out_csv, workdir, works, ks, arms, trials, verify_n, audit=False):
     os.makedirs(workdir, exist_ok=True)
     med = lambda xs: float(np.median(xs))
     rows = []
@@ -2671,8 +2856,8 @@ def bench(out_csv, workdir, works, ks, arms, trials, verify_n):
                 verify_files(work, k, arm, base + ".public", base + ".proof")
                 rejected = corruption_check(work, k, arm, base + ".public", base + ".proof")
                 print(f"warm-up {work} K={k} {arm}: {time.perf_counter() - t0:.1f}s incl. compile, "
-                      f"{len(proof)} B, {rejected} corruptions rejected", flush=True)
-                runs[arm] = dict(cfg=cfg, keys=keys, pv=pv, base=base, clocks=[], tries=[], sizes=[],
+                      f"{rejected} corruptions rejected", flush=True)
+                runs[arm] = dict(cfg=cfg, keys=keys, pv=pv, base=base, clocks=[], tries=[],
                                  rejected=rejected)
             for trial in range(trials):
                 key = jax.random.PRNGKey(1000 + trial)
@@ -2682,7 +2867,6 @@ def bench(out_csv, workdir, works, ks, arms, trials, verify_n):
                     proof, records, clock, tries = prove(r["cfg"], r["keys"], r["pv"], key)
                     r["clocks"].append(clock)
                     r["tries"].append(tries)
-                    r["sizes"].append(len(proof))
                     r["last"] = (proof, records)
             for arm in arms:
                 r = runs[arm]
@@ -2694,7 +2878,8 @@ def bench(out_csv, workdir, works, ks, arms, trials, verify_n):
                     f.write(proof)
                 vt = [verify_files(work, k, arm, r["base"] + ".public", r["base"] + ".proof") for _ in range(verify_n)]
                 tot = [c["total"] for c in r["clocks"]]
-                row = {"work": work, "K": k, "arm": arm, "device": device_name(), "proof_bytes": max(r["sizes"]),
+                size = audited_size(work, k, arm, r["base"]) if audit else ""
+                row = {"work": work, "K": k, "arm": arm, "device": device_name(), "proof_bytes": size,
                        "trials": trials, "verify_n": verify_n, "verify_ms": round(med(vt), 3),
                        "verify_max_ms": round(max(vt), 3), "attempts": med(r["tries"]),
                        "corruptions_rejected": r["rejected"]}
@@ -2718,26 +2903,35 @@ def bench(out_csv, workdir, works, ks, arms, trials, verify_n):
 
 
 def main(argv):
-    if len(argv) >= 6 and argv[0] == "verify":
+    if len(argv) in (6, 7) and argv[0] == "verify":
         try:
-            ms = verify_files(argv[1], int(argv[2]), argv[3], argv[4], argv[5])
-        except Reject as exc:
+            args = (argv[1], int(argv[2]), argv[3], argv[4], argv[5])
+            ms = verify_files(*args)
+            if len(argv) == 7:
+                count = int(argv[6])
+                require(count > 0, "repeat count")
+                times = [verify_files(*args) for _ in range(count)]
+                print(f"warm file verification, n={count}, median={np.median(times):.3f} ms, "
+                      f"min={min(times):.3f} ms, max={max(times):.3f} ms")
+        except (Reject, OSError, KeyError, ValueError) as exc:
             print(f"REJECT {exc}", file=sys.stderr)
             return 1
         print(f"ACCEPT,{argv[1]},{argv[2]},{argv[3]},{ms:.3f}")
         return 0
     if argv and argv[0] == "bench":
         opt = dict(a.split("=", 1) for a in argv[1:])
+        if opt.get("audit") == "1" and opt.get("small") == "1":
+            raise SystemExit("The standalone audit uses full configurations.")
         if opt.get("small") == "1":
             SMALL.update(hb=12, heights=(4096, 1024, 512), limit=10 ** 7)
         bench(opt.get("out", "tpu_results.csv"), opt.get("dir", "mxu-proofs"),
               opt.get("works", "sha16,sha64,simon,blake3").split(","),
               [int(x) for x in opt.get("k", "256,1024").split(",")],
               opt.get("arms", "spliff,fastbool").split(","),
-              int(opt.get("trials", "5")), int(opt.get("verify", "5")))
+              int(opt.get("trials", "5")), int(opt.get("verify", "5")), opt.get("audit") == "1")
         return 0
-    print("usage: tpu_mxu_prover.py bench [out=CSV] [dir=DIR] [works=..] [k=..] [arms=..] [trials=N] [verify=N] [small=1]\n"
-          "       tpu_mxu_prover.py verify WORK K ARM PUBLIC PROOF", file=sys.stderr)
+    print("usage: tpu_mxu_prover.py bench [out=CSV] [dir=DIR] [works=..] [k=..] [arms=..] [trials=N] [verify=N] [small=1] [audit=1]\n"
+          "       tpu_mxu_prover.py verify WORK K ARM PUBLIC PROOF [REPEATS]", file=sys.stderr)
     return 2
 
 
