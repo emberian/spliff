@@ -25,32 +25,41 @@ FN W rv_pop4(const U *x,U mask) {
 // One CTA owns 16 columns x 27 high products. All seven ranks read the
 // same input tile. Bounds per byte accumulator: 1024 * 64 * 255 < 2^24.
 ENTRY __launch_bounds__(288) rv_imma(const U *w,const W *key,const U *plan,U *out,uint4 cfg) {
-    __shared__ U tile[16][33];
+    __shared__ ulonglong2 tile[2][16][17];
     __shared__ U terms[27][128];
     int tid=threadIdx.x,warp=tid/32,lane=tid%32,g=lane/4,t=lane%4;
     int group=blockIdx.y,first=27*group+warp*3;
     U masks[2]={plan[first],plan[first+1]};
     int acc[3][8][4]={};
-    for(int r=0;r<1024;r+=32){
-        __syncthreads();
+    int col=(blockIdx.x+cfg.w)*16+tid/16;
+    auto prefetch = [&](int r) {
         if(tid<256){
-            int col=(blockIdx.x+cfg.w)*16+tid/16;
             auto p=w+((col%256)*cfg.x+col/256)*1024+r+2*(tid%16);
-            auto v=*reinterpret_cast<const ulonglong2*>(p);
-            tile[tid/16][(tid%16)*2]=v.x;
-            tile[tid/16][(tid%16)*2+1]=v.y;
+            auto dst=&tile[r/32%2][tid/16][tid%16];
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::
+                         "r"(unsigned(__cvta_generic_to_shared(dst))),"l"(p) : "memory");
         }
+        asm volatile("cp.async.commit_group;" ::: "memory");
+    };
+    prefetch(0);
+#pragma unroll 1
+    for(int r=0;r<1024;r+=32){
+        asm volatile("cp.async.wait_group 0;" ::: "memory");
         __syncthreads();
+        if(r+32<1024) prefetch(r+32);
+        // The same packed bits feed all ranks. Skip the masked product
+        // before loading any key bytes if this whole warp is zero.
         W a[3][4];
 #pragma unroll
         for(int i=0;i<4;i++){
-            auto p=tile[g+8*(i%2)]+4*t+16*(i/2);
+            auto p=reinterpret_cast<const U*>(tile[r/32%2][g+8*(i%2)])+4*t+16*(i/2);
             a[0][i]=rv_pop4(p,masks[0]);
             a[1][i]=rv_pop4(p,masks[1]);
             a[2][i]=a[0][i]+a[1][i];
         }
 #pragma unroll
-        for(int h=0;h<3;h++)
+        for(int h=0;h<3;h++) {
+            if(!__any_sync(~0u,a[h][0]|a[h][1]|a[h][2]|a[h][3])) continue;
 #pragma unroll
             for(int j=0;j<4;j++){
                 auto p=key+(((first+h)*32+r/32)*4+j)*128;
@@ -58,6 +67,7 @@ ENTRY __launch_bounds__(288) rv_imma(const U *w,const W *key,const U *plan,U *ou
                 imageMma(acc[h][2*j],a[h],b.x,b.y);
                 imageMma(acc[h][2*j+1],a[h],b.z,b.w);
             }
+        }
     }
 #pragma unroll
     for(int h=0;h<3;h++)

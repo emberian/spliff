@@ -79,7 +79,13 @@ struct Plan {
         require(bus <= 1 << 18 && mul <= 1 << 16, "auxiliary extent");
         bus = std::bit_ceil(unsigned(bus));
     }
+#ifdef RV_DISCRETE
+    std::optional<Digest> frozen;
+#endif
     Digest digest() const {
+#ifdef RV_DISCRETE
+        if (frozen) return *frozen;
+#endif
         Hash h("rv64/run-layout/v8");
         for (auto &t : tables) {
             DagHash d;
@@ -150,8 +156,8 @@ struct Row {
         auto &group = trace.groups[table.id];
         int index = table.base + row;
         if (type == Active)
-            return index < int(group.time.size());
-        index = std::min(index, int(group.time.size()) - 1);
+            return index < int(group.live);
+        index = std::min(index, int(group.live) - 1);
         auto time = group.time[index];
         if (type == Register)
             return log.entry(group.snap[index], i) ^
@@ -323,7 +329,7 @@ struct Planes {
                 if(t.kind==Code && fault.empty() &&
                    (type==Active || type==Clock || type==Register || type==Result)){
                     auto &group=trace.groups[t.id];
-                    int live=group.time.size();
+                    int live=group.live;
                     auto at=[&](u32 k){ return std::min(int(t.base+k),live-1); };
                     if(type==Active) for(u32 k=first;k<last;k++) put(k,int(t.base+k)<live);
                     else if(type==Clock) for(u32 k=first;k<last;k++) put(k,group.time[at(k)]);
@@ -363,7 +369,7 @@ struct Planes {
             lo=std::min(lo,i);
             hi=i+1;
         }
-        if(lo>=hi || hi-lo>(1u<<22) || log.cuts.empty() || log.rows.size()>=0xfffffff0u) return out;
+        if(lo>=hi || hi-lo>(1u<<22) || log.cuts.empty() || l.st.count>=0xfffffff0u) return out;
         // Tables of a run share its circuit, so one input list serves them all.
         vector<Op4> head(1+2*groups),tables,emits;
         vector<int> source(s.tables.size(),-1);
@@ -375,7 +381,7 @@ struct Planes {
             for(size_t i=0;i<s.tables.size();i++){
                 auto &t=s.tables[i];
                 if(t.kind!=Code || u32(t.id)!=g) continue;
-                int live=trace.groups[g].time.size();
+                int live=trace.groups[g].live;
                 if(live-1>=t.base && live-1<t.base+t.count) last=int(i);
                 if(!include[i]) continue;
                 if(!head[1+2*g][2]) for(auto [slot,pos,width]:streams[i].inputs){
@@ -412,19 +418,32 @@ struct Planes {
         }
         u32 count=log.cuts.size();
         Shared<Op4> slices(2*size_t(count));
-        Shared<u32> counts(size_t(count)*groups),memlog(std::max<size_t>(1,3*log.memory.size())),error(1);
+        Shared<u32> counts(size_t(count)*groups),memlog(std::max<size_t>(1,3*log.memoryCount())),error(1);
         Shared<u64> state(size_t(count)*32+1);
         std::fill_n(counts.p,counts.n,0u);
         error[0]=0;
         for(u32 j=0;j<count;j++){
             auto &cut=log.cuts[j];
-            slices[2*j]={cut.time,j+1<count?log.cuts[j+1].time:u32(log.rows.size()),cut.rom,cut.mem};
+            slices[2*j]={cut.time,j+1<count?log.cuts[j+1].time:u32(l.st.count),cut.rom,cut.mem};
             slices[2*j+1]={};
             std::copy(cut.reg.begin(),cut.reg.end(),state.p+size_t(j)*32);
             for(size_t g=0;g<cut.counts.size();g++) counts[size_t(j)*groups+trace.rank[g]]=cut.counts[g];
         }
         state[size_t(count)*32]=l.im.origin;
-        par(64,[&](int chunk){
+        const u32 *events = memlog.p;
+        if (log.cutsOnly && log.events.size()) {
+            events = log.events.data();
+            if (device) {
+#ifdef RV_DISCRETE
+                memlog.b->prepare(false);
+                Span::scope = "rv_replay";
+                memlog.b->stage(events);
+                Span::scope = "host";
+#else
+                std::copy_n(events, memlog.n, memlog.p);
+#endif
+            }
+        } else if (!log.cutsOnly) par(64,[&](int chunk){
             for(size_t j=log.memory.size()*chunk/64;j<log.memory.size()*(chunk+1)/64;j++){
                 auto &a=log.memory[j];
                 memlog[3*j]=u32(a.before);
@@ -439,7 +458,7 @@ struct Planes {
             // {rows, stream offset, first padding row, words} and the source row.
             auto &t=s.tables[i];
             auto &from=s.tables[source[i]];
-            int live=trace.groups[t.id].time.size();
+            int live=trace.groups[t.id].live;
             u32 position=0,mask=0;
             for(auto [slot,pos,width]:streams[i].inputs)
                 if(t.slots[slot].type==Active){
@@ -469,9 +488,18 @@ struct Planes {
             std::fill_n(raw.p,raw.n,0u);
             rvhost::RvQuad c{cfg[0],cfg[1],cfg[2],cfg[3]};
             par(count,[&](int j){
+                // Short, host-packed runs often occur only at startup or in
+                // the final slice. Skip every slice with no requested output.
+                auto &before = log.cuts[j].counts;
+                auto &after = u32(j + 1) < count ? log.cuts[j + 1].counts : log.count;
+                bool needed = false;
+                for (size_t g = 0; g < after.size(); ++g)
+                    if (head[2 + 2 * trace.rank[g]][0] && after[g] != (g < before.size() ? before[g] : 0))
+                        needed = true;
+                if (!needed) return;
                 rvhost::rv_slice(j,(const rvhost::RvQuad *)code.p,(const rvhost::RvQuad *)plan.p,
                                  (const rvhost::RvQuad *)slices.p,counts.p,(const rvhost::RvU *)state.p,
-                                 memlog.p,raw.p,error.p,c);
+                                 events,raw.p,error.p,c);
             });
             for(size_t i=0;i<s.tables.size();i++) if(source[i]>=0){
                 auto [shape,from]=padding(i);
@@ -551,7 +579,7 @@ struct Planes {
         vector<int> at{0};
         for (auto &t : s.tables) {
             auto &aux = taps.emplace_back();
-            aux.live = t.kind == Code ? std::clamp(int(trace.groups[t.id].time.size()) - t.base, 0, t.count)
+            aux.live = t.kind == Code ? std::clamp(int(trace.groups[t.id].live) - t.base, 0, t.count)
                                       : t.count;
             auto collect = [&](const Form &f) {
                 for (auto &p : f.parts)
@@ -574,7 +602,19 @@ struct Planes {
         // compares every replayed stream with the host reference.
         const char *mode=getenv("RV_REPLAY");
         bool check=mode&&!strcmp(mode,"check"),uploaded=mode&&!strcmp(mode,"host");
+#ifdef RV_DISCRETE
+        static vector<Stream> streams;
+        static std::optional<Digest> compiled;
+        bool cached = log.cutsOnly && s.frozen && s.frozen == compiled;
+        if (!cached) {
+            streams.clear();
+            streams.resize(s.tables.size());
+            compiled = log.cutsOnly ? s.frozen : std::nullopt;
+        }
+#else
         vector<Stream> streams(s.tables.size());
+        constexpr bool cached = false;
+#endif
         vector<bool> onDevice(s.tables.size()),code(s.tables.size()),onHost(s.tables.size());
         size_t hostInputs=0;
         for(size_t i=0;i<s.tables.size();i++){
@@ -583,12 +623,36 @@ struct Planes {
             onHost[i]=code[i]&&!onDevice[i];
             if(onHost[i]) hostInputs+=s.tables[i].slots.size()*size_t(s.tables[i].lanes)*K;
         }
-        bool replayHost=fault.empty()&&!uploaded&&hostInputs>=(1u<<15);
-        for(size_t i=0;i<s.tables.size();i++)
-            if(onDevice[i]||(code[i]&&(check||replayHost))) streams[i]=describe(s.tables[i],taps[i],!onDevice[i]);
+        // All tiles of a run need access to its last live instance for padding.
+        if (log.cutsOnly) {
+            vector<bool> shortRun(trace.groups.size());
+            for (size_t i=0; i<s.tables.size(); ++i)
+                if (onHost[i]) shortRun[s.tables[i].id]=true;
+            for (size_t i=0; i<s.tables.size(); ++i)
+                if (onDevice[i] && shortRun[s.tables[i].id]) {
+                    onHost[i]=true;
+                    onDevice[i]=false;
+                    taps[i].device=false;
+                }
+            for (size_t i=0; i<s.tables.size(); ++i)
+                at[i+1]=at[i]+(onDevice[i]?0:s.tables[i].lanes*K/64);
+        }
+        bool replayHost=fault.empty()&&!uploaded&&(log.cutsOnly ? hostInputs!=0 : hostInputs>=(1u<<15));
+        if (!cached)
+            for(size_t i=0;i<s.tables.size();i++)
+                if(onDevice[i]||(code[i]&&(check||replayHost))) streams[i]=describe(s.tables[i],taps[i],!onDevice[i]);
         if(check&&fault.empty()){
             auto host=replay(l,trace,log,streams,code,false);
             compare(l,trace,log,streams,code,host,"host");
+        }
+        // Queue long runs first. On CUDA their work overlaps the short
+        // tables and boundary data produced below on the host.
+        Resident resident;
+        if(gpu&&fault.empty()&&!uploaded&&std::count(onDevice.begin(),onDevice.end(),true)){
+            Span lap("pack.replay");
+            resident=replay(l,trace,log,streams,onDevice,true);
+            require(!log.cutsOnly || bool(resident), "device replay unavailable");
+            if(check&&resident) compare(l,trace,log,streams,onDevice,resident,"device");
         }
         // Tables packed on the host read their inputs from a host replay
         // once there are enough of them to repay the pass over the trace.
@@ -596,6 +660,7 @@ struct Planes {
         if(replayHost){
             Span lap("pack.host_replay");
             hosted=replay(l,trace,log,streams,onHost,false);
+            require(!log.cutsOnly || bool(hosted), "host replay unavailable");
         }
         Span::mark("pack.host_inputs", hostInputs);
         lap.emplace("pack.host");
@@ -709,12 +774,6 @@ struct Planes {
             }
         });
         lap.emplace("pack.rest");
-        Resident resident;
-        if(gpu&&fault.empty()&&!uploaded&&std::count(onDevice.begin(),onDevice.end(),true)){
-            Span lap("pack.replay");
-            resident=replay(l,trace,log,streams,onDevice,true);
-            if(check&&resident) compare(l,trace,log,streams,onDevice,resident,"device");
-        }
         if(gpu) for(size_t i=0;i<s.tables.size();i++){
             auto &t=s.tables[i];
             if(taps[i].device)

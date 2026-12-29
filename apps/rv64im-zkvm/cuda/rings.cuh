@@ -53,13 +53,16 @@ FN void digits(short *dst, S v, int planes, W *error) {
 template <int rows, bool packed, bool reset, bool adj>
 FN void matrix(const short *x, const Z *key, const Z *lut, const Z *tw, Z *out, uint4 cfg,
                const uint4 *map = nullptr) {
-    int t = threadIdx.x, lane = t % 32, col = blockIdx.y + cfg.w, n = cfg.x;
+    // Neighbouring CTAs use the same key slice across columns.
+    int tile = blockIdx.y * gridDim.x + blockIdx.x;
+    int part = tile / gridDim.y, slot = tile % gridDim.y;
+    int t = threadIdx.x, lane = t % 32, col = slot + cfg.w, n = cfg.x;
     Z acc[rows] = {};
-    for (int i = 4 * blockIdx.x + t / 32; i < n; i += 4 * gridDim.x) {
+    for (int i = 4 * part + t / 32; i < n; i += 4 * gridDim.x) {
         Z a;
         if (packed) {
             int j = reset ? i * cfg.y + col
-                    : adj ? blockIdx.y * cfg.y + map[cfg.z + i].x
+                    : adj ? slot * cfg.y + map[cfg.z + i].x
                           : ((col % 256) * cfg.y + col / 256) * 1024 + i;
             U v = reinterpret_cast<const U *>(x)[j];
             if (!v)
@@ -81,7 +84,7 @@ FN void matrix(const short *x, const Z *key, const Z *lut, const Z *tw, Z *out, 
     __syncthreads();
     for (int j = t; j < rows * 32; j += 128) {
         int k = j / 32 * 128 + lane,
-            dst = ((blockIdx.y * rows + j / 32) * gridDim.x + blockIdx.x) * 32 + lane;
+            dst = ((slot * rows + j / 32) * gridDim.x + part) * 32 + lane;
         Z a = add(add(tmp[k], tmp[k + 32]), add(tmp[k + 64], tmp[k + 96]));
         out[dst] = adj && cfg.z ? add(out[dst], a) : a;
     }
@@ -91,10 +94,35 @@ FN void matrix(const short *x, const Z *key, const Z *lut, const Z *tw, Z *out, 
         matrix<r, b, c, d>(x, key, lut, tw, out, cfg);                                                       \
     }
 MATRIX(rv_block, 7, true, false, false)
-MATRIX(rv_image, 20, false, false, false)
+// Transpose the reduction: each warp owns one output ring. Share
+// the ten input transforms with all ranks in this half of the image.
+// Two independent CTAs cover a rank-20 key.
+ENTRY rv_image(const short *x, const Z *key, const Z *, const Z *tw, Z *out, uint4 cfg) {
+    __shared__ Z a[320];
+    int lane = threadIdx.x%32, warp = threadIdx.x/32;
+    int slot = blockIdx.x, part = blockIdx.z;
+    int k = blockIdx.y*10 + warp;
+    int n = cfg.x;
+    Z acc{};
+    for (int i = 10*part; i < n; i += 10*gridDim.z) {
+        int j = i+warp;
+        Z v{};
+        if (j < n) {
+            auto p = x + (cfg.z+(cfg.w+slot)*n+j)*64 + lane;
+            v = fft<false>({residue(p[0]), residue(p[32])}, tw, lane);
+        }
+        __syncthreads();
+        a[threadIdx.x] = v;
+        __syncthreads();
+#pragma unroll
+        for (int r=0; r<10; ++r)
+            if (i+r < n)
+                acc = add(acc, times(a[r*32+lane], key[(k*n+i+r)*32+lane]));
+    }
+    out[((slot*20+k)*gridDim.z+part)*32+lane] = acc;
+}
 MATRIX(rv_row, 3, false, false, false)
 
-MATRIX(rv_wfold, 1, true, true, false)
 MATRIX(rv_reset, 1, false, true, false)
 ENTRY rv_store(const Z *src, const Z *tw, short *dst, W *err, uint4 cfg) {
     W i = IDX / 32, l = IDX % 32;
@@ -164,5 +192,111 @@ ENTRY rv_adjoint(const uint4 *map, const Z *key, const Z *eta, const Z *tw, F *q
         F f = j ? F{a[0].y, a[1].y, a[2].y} : F{a[0].x, a[1].x, a[2].x};
         q[dst] = q[dst] + f;
         q[dst + 64] = q[dst + 64] + f * 65536;
+    }
+}
+
+// The witness fold uses a signed quinary key. Pre-rotate it into three
+// two's-complement bit planes so BMMA can consume W without an NTT.
+ENTRY rv_wkey(const int *c, W *planes, uint4) {
+    int k = blockIdx.y, i = IDX / 64, b = IDX % 64;
+    int v = c[i*64 + ((k-b)&63)] * (k<b ? -1 : 1);
+#pragma unroll
+    for (int j=0; j<3; ++j) {
+        W p = __ballot_sync(~0u, (v>>j)&1);
+        if (!(b%32)) planes[(k*3+j)*512 + IDX/32] = p;
+    }
+}
+ENTRY rv_wdot(const U *w, const W *planes, short *dst, uint4 cfg) {
+    __shared__ U tile[32][33];
+    int warp = threadIdx.x/32, lane = threadIdx.x%32, g = lane/4, t = lane%4;
+    int acc[4][3][2] = {};
+    for (int i=0; i<256; i+=32) {
+        __syncthreads();
+#pragma unroll
+        for (int k=warp; k<32; k+=8)
+            tile[lane][k] = w[(i+k)*cfg.x + blockIdx.x*32 + lane];
+        __syncthreads();
+#pragma unroll
+        for (int b=0; b<32; b+=2) {
+            W y[3];
+#pragma unroll
+            for (int j=0; j<3; ++j)
+                y[j] = planes[((warp*8+g)*3+j)*512 + 2*(i+b) + t];
+#pragma unroll
+            for (int r=0; r<4; ++r) {
+                W x = W(tile[r*8+g][b+t/2] >> (32*(t%2)));
+#pragma unroll
+                for (int j=0; j<3; ++j) {
+                    auto p = acc[r][j];
+                    asm volatile("mma.sync.aligned.m8n8k128.row.col.s32.b1.b1.s32.and.popc "
+                                 "{%0,%1}, {%2}, {%3}, {%0,%1};"
+                                 : "+r"(p[0]), "+r"(p[1]) : "r"(x), "r"(y[j]));
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int r=0; r<4; ++r)
+        for (int j=0; j<2; ++j) {
+            int v = acc[r][0][j] + 2*acc[r][1][j] - 4*acc[r][2][j];
+            auto p = dst + cfg.y + (blockIdx.x*32+r*8+g)*128 + warp*8 + 2*t+j;
+            p[0] = short(v);
+            p[64] = (v-short(v))>>16;
+        }
+}
+
+// For tensors with at least 64 lanes, a whole ring has one gate
+// coefficient. Contract the binary witness against a strip of gates
+// before transforming it. The lane factor is shared across the strip.
+// This saves one 8-table binary transform per nonzero word.
+FN Z rv_times5(Z a) { return {norm(5*a.x), norm(5*a.y)}; }
+ENTRY rv_gate_eval(const U *w, const uint4 *jobs, const F *coeff, const Z *tw, Z *out, uint4 c) {
+    int t = threadIdx.x, lane = t%32, col = blockIdx.y;
+    Z acc[3] = {};
+    for (int job = blockIdx.x*4+t/32; job < c.x; job += gridDim.x*4) {
+        uint4 task = jobs[job];
+        int n = task.w & 65535, pitch = task.w >> 16;
+        const U *p = w + col*c.y + task.x;
+        F a{}, b{};
+        for (int i=0; i<n; i+=7) {
+#pragma unroll
+            for (int j=0; j<7; ++j) {
+                if (i+j >= n) break;
+                U bits = p[(i+j)*pitch];
+                if (!bits) continue;
+                F f = coeff[task.y+i+j];
+                if ((bits>>lane)&1) {
+                    a.a += f.a;
+                    a.b += f.b;
+                    a.c += f.c;
+                }
+                if ((bits>>(lane+32))&1) {
+                    b.a += f.a;
+                    b.b += f.b;
+                    b.c += f.c;
+                }
+            }
+            // Seven new terms plus the carried residue fit in 64 bits.
+            a = {norm(a.a), norm(a.b), norm(a.c)};
+            b = {norm(b.a), norm(b.b), norm(b.c)};
+        }
+        F r = coeff[task.z+lane], s = coeff[task.z+lane+32];
+        Z h = bar(fft<false>({r.a, s.a}, tw, lane));
+        Z i = bar(fft<false>({r.b, s.b}, tw, lane));
+        Z j = bar(fft<false>({r.c, s.c}, tw, lane));
+        Z x = fft<false>({a.a, b.a}, tw, lane);
+        Z y = fft<false>({a.b, b.b}, tw, lane);
+        Z z = fft<false>({a.c, b.c}, tw, lane);
+        acc[0] = add(acc[0], add(times(h,x), rv_times5(add(times(i,z), times(j,y)))));
+        acc[1] = add(acc[1], add(add(times(h,y), times(i,x)), rv_times5(times(j,z))));
+        acc[2] = add(acc[2], add(add(times(h,z), times(i,y)), times(j,x)));
+    }
+    __shared__ Z tmp[3*128];
+    for (int k=0; k<3; k++) tmp[k*128+t] = acc[k];
+    __syncthreads();
+    if (t < 96) {
+        int k = t/32*128+lane, dst = ((col*3+t/32)*gridDim.x+blockIdx.x)*32+lane;
+        Z v = add(add(tmp[k], tmp[k+32]), add(tmp[k+64], tmp[k+96]));
+        out[dst] = c.z ? add(out[dst], v) : v;
     }
 }

@@ -19,6 +19,7 @@ static void releasePages(void *p) {
 }
 #include "profile.hpp"
 #include <initializer_list>
+#include <future>
 struct Storage;
 using Buf = Storage *;
 static bool gpu = false;
@@ -31,53 +32,129 @@ static void driver(CUresult r) {
     cuGetErrorString(r, &s);
     throw std::runtime_error(s ? s : "CUDA driver error");
 }
-// Single-stream scratch. Blocks are recycled only after their last queued use.
-// Keep enough headroom for the display, driver and context on a 10 GiB card.
+// All uses (including reuse) are ordered on stream zero. Reserve a slab
+// up front, grow on demand, and coalesce returned neighbours within a slab.
 struct Arena {
-    std::multimap<size_t, CUdeviceptr> available;
-    size_t reserved = 0;
-    static constexpr size_t limit = 6400000000ull;
-    CUdeviceptr take(size_t &n) {
-        n = (n + 4095) & ~size_t(4095);
-        auto it = available.lower_bound(n);
-        if (it != available.end() && it->first <= n + n/4) {
-            auto [capacity, p] = *it;
-            n = capacity;
-            available.erase(it);
-            return p;
-        }
-        size_t avail, total;
-        driver(cuMemGetInfo(&avail, &total));
-        while (reserved + n > limit || n + (512ull << 20) > avail) {
-            if (available.empty())
-                throw std::runtime_error("device memory budget");
-            auto last = std::prev(available.end());
-            driver(cuMemFree(last->second));
-            reserved -= last->first;
-            available.erase(last);
-            driver(cuMemGetInfo(&avail, &total));
-        }
+    std::map<CUdeviceptr, size_t> free, slabs;
+    size_t budget = 0;
+    void grow(size_t n) {
+        if (n > budget) throw std::runtime_error("device memory budget");
         CUdeviceptr p;
         driver(cuMemAlloc(&p, n));
-        reserved += n;
-        return p;
+        slabs[p] = free[p] = n;
+        budget -= n;
+    }
+    void init() {
+        size_t avail, total;
+        driver(cuMemGetInfo(&avail, &total));
+        constexpr size_t margin = 512ull << 20;
+        budget = std::min<size_t>(6400000000ull, avail > margin ? avail - margin : 0);
+        grow(std::min<size_t>(budget, 1024ull << 20));
+    }
+    CUdeviceptr take(size_t &n) {
+        n = (n + 255) & ~size_t(255);
+        CHECK(n);
+        for (;;) {
+            for (auto [p, size] : free) {
+                if (size < n) continue;
+                free.erase(p);
+                if (size > n) free.emplace(p+n, size-n);
+                return p;
+            }
+            grow(std::max(n, std::min<size_t>(budget, 256ull << 20)));
+        }
+    }
+    void release(CUdeviceptr p, size_t n) {
+        auto it = free.lower_bound(p);
+        if (it != free.end() && p+n == it->first && !slabs.count(p+n)) {
+            n += it->second;
+            it = free.erase(it);
+        }
+        if (it != free.begin() && !slabs.count(p)) {
+            --it;
+            if (it->first+it->second == p) {
+                it->second += n;
+                return;
+            }
+        }
+        free.emplace(p,n);
     }
     ~Arena() {
-        for (auto [size, p] : available)
-            cuMemFree(p);
+        for (auto [p, size] : slabs) cuMemFree(p);
     }
 };
 static Arena arena;
-static CUevent beginEvent, endEvent;
+
+// Copy ephemeral host inputs to pinned pages before enqueueing DMA. A
+// readback fence retires every preceding upload, even if its Shared has
+// already gone out of scope. Timing events use the same lifetime.
+struct Stream {
+    struct Events { CUevent begin, end; const char *name; };
+    vector<Events> timers;
+    size_t used = 0, cursor = 0;
+    static constexpr size_t capacity = 32ull << 20;
+    u8 *pages = nullptr;
+    CUdeviceptr error = 0;
+    bool check = false;
+    void init() {
+        driver(cuMemAllocHost((void **)&pages, capacity));
+        driver(cuMemAlloc(&error, sizeof(u32)));
+        driver(cuMemsetD32Async(error, 0, 1, nullptr));
+    }
+    Events start(const char *name) {
+        if (used == timers.size()) {
+            auto &t = timers.emplace_back();
+            driver(cuEventCreate(&t.begin, 0));
+            driver(cuEventCreate(&t.end, 0));
+        }
+        timers[used].name = name;
+        auto t = timers[used++];
+        driver(cuEventRecord(t.begin, nullptr));
+        return t;
+    }
+    void sync() {
+        Span lap("batch.sync_ms");
+        Span::add("batch.fences", 1);
+        driver(cuStreamSynchronize(nullptr));
+        for (size_t i=0; i<used; ++i) {
+            float time;
+            driver(cuEventElapsedTime(&time, timers[i].begin, timers[i].end));
+            if (Span::on) Span::add(string("gpu.") + timers[i].name, time);
+            gpuMS += time;
+            maxGPU = std::max(maxGPU, double(time));
+        }
+        cursor = used = 0;
+    }
+    void upload(CUdeviceptr dst, const void *src, size_t n) {
+        if (n > capacity - cursor) {
+            // Unusually large transfers can outgrow the staging window.
+            driver(cuMemcpyHtoD(dst, src, n));
+            return;
+        }
+        memcpy(pages+cursor, src, n);
+        driver(cuMemcpyHtoDAsync(dst, pages+cursor, n, nullptr));
+        cursor += (n+63) & ~size_t(63);
+    }
+    ~Stream() {
+        for (auto t : timers) {
+            cuEventDestroy(t.begin);
+            cuEventDestroy(t.end);
+        }
+        if (pages) cuMemFreeHost(pages);
+        if (error) cuMemFree(error);
+    }
+};
+static Stream stream;
 static std::map<string, CUfunction> functions;
 static void metalInit() {
     driver(cuInit(0));
     CUcontext ctx;
+    driver(cuDevicePrimaryCtxSetFlags(0, CU_CTX_SCHED_SPIN));
     driver(cuDevicePrimaryCtxRetain(&ctx, 0));
     driver(cuCtxSetCurrent(ctx));
     driver(cuModuleLoad(&module, "rv.cubin"));
-    driver(cuEventCreate(&beginEvent, 0));
-    driver(cuEventCreate(&endEvent, 0));
+    arena.init();
+    stream.init();
     gpu = true;
 }
 // CUDA for Windows migrates managed allocations at synchronization points.
@@ -87,49 +164,36 @@ struct Storage {
     CUdeviceptr device = 0;
     void *contents;
     size_t bytes, capacity = 0;
-    bool current = false, pinned = false;
-    // Page-locked staging for large transfers. Recycled blocks keep their
-    // old contents, so only fully rewritten buffers may request one.
-    static inline std::multimap<size_t, void *> locked;
-    explicit Storage(size_t n, bool lock = false) : bytes(n), pinned(lock && n >= 65536) {
-        if (pinned) {
-            auto it = locked.find(n);
-            if (it != locked.end()) {
-                contents = it->second;
-                locked.erase(it);
-            } else
-                driver(cuMemAllocHost(&contents, n));
-        } else
-            contents = n >= 65536 ? hostPages(n) : calloc(1,n);
+    bool current = false;
+    explicit Storage(size_t n) : bytes(n) {
+        contents = n >= 65536 ? hostPages(n) : calloc(1,n);
         CHECK(contents);
     }
     ~Storage() {
-        if (device)
-            arena.available.emplace(capacity, device);
-        if (pinned) locked.emplace(bytes, contents);
-        else if (bytes >= 65536) releasePages(contents);
+        if (device) arena.release(device, capacity);
+        if (bytes >= 65536) releasePages(contents);
         else free(contents);
     }
-    void prepare(bool read, bool refresh) {
+    void stage(const void *src) {
+        Span lap("xfer.up_ms");
+        Span::add("xfer.up_bytes", double(bytes));
+        if (Span::on) Span::add(string("up.") + Span::scope, double(bytes));
+        stream.upload(device, src, bytes);
+    }
+    void prepare(bool read) {
         if (!device)
             device = arena.take(capacity = bytes);
-        if (read && (!current || refresh)) {
-            Span lap("xfer.up_ms");
-            Span::add("xfer.up_bytes", double(bytes));
-            if (Span::on)
-                Span::add(string("up.") + Span::scope, double(bytes));
-            driver(cuMemcpyHtoD(device, contents, bytes));
-        }
+        if (read && !current) stage(contents);
         current = true;
     }
     void clear() {
-        prepare(false,false);
-        driver(cuMemsetD8(device,0,bytes));
+        prepare(false);
+        driver(cuMemsetD8Async(device,0,bytes,nullptr));
     }
     void zero(size_t offset, size_t n) {
         CHECK(offset <= bytes && n <= bytes - offset);
-        prepare(false, false);
-        if (n) driver(cuMemsetD8(device + offset, 0, n));
+        prepare(false);
+        if (n) driver(cuMemsetD8Async(device + offset, 0, n, nullptr));
     }
     void stripes(size_t pitch,size_t start,size_t count) {
         if (!count) return;
@@ -144,15 +208,23 @@ struct Storage {
         Span lap("xfer.up_ms");
         Span::add("xfer.up_bytes", double(count) * K);
         Span::add("up.stripes", double(count) * K);
-        driver(cuMemcpy2DUnaligned(&cp));
+        if (count*K <= stream.capacity-stream.cursor) {
+            auto p = stream.pages+stream.cursor;
+            for (int i=0; i<K; ++i)
+                memcpy(p+i*count, (u8*)contents+start+i*pitch, count);
+            cp.srcPitch = count;
+            cp.srcHost = p;
+            driver(cuMemcpy2DAsync(&cp, nullptr));
+            stream.cursor += (count*K+63) & ~size_t(63);
+        } else driver(cuMemcpy2DUnaligned(&cp));
     }
     void upload(size_t offset, size_t n) {
         CHECK(offset <= bytes && n <= bytes-offset);
-        prepare(false, false);
+        prepare(false);
         Span lap("xfer.up_ms");
         Span::add("xfer.up_bytes", double(n));
         Span::add("up.ranges", double(n));
-        if (n) driver(cuMemcpyHtoD(device + offset, (u8 *)contents + offset, n));
+        if (n) stream.upload(device + offset, (u8 *)contents + offset, n);
     }
     void copy(size_t offset, size_t n) {
         CHECK(offset <= bytes && n <= bytes - offset);
@@ -168,15 +240,15 @@ template <class U> struct Shared {
     U *p;
     Buf b;
     size_t n;
-    explicit Shared(size_t count, bool rewritten = false)
-        : storage(count * sizeof(U), rewritten), p((U *)storage.contents), b(&storage), n(count) {}
+    explicit Shared(size_t count, bool = false)
+        : storage(count * sizeof(U)), p((U *)storage.contents), b(&storage), n(count) {}
     Shared(const Shared &) = delete;
     size_t size() const { return n * sizeof(U); }
     U &operator[](size_t i) const { return p[i]; }
     operator Buf() const { return b; }
 };
 struct Batch {
-    CUevent start = beginEvent, end = endEvent;
+    CUevent end = nullptr;
     struct Copy {
         Buf b;
         size_t first, count;
@@ -196,12 +268,26 @@ struct Batch {
         string op(name);
         // A buffer is uploaded on first use. Mutable CPU inputs are
         // refreshed explicitly. Scratch outputs skip the initial upload.
-        unsigned write = 0, refresh = 0;
-        if (op=="rv_expand_imma") write=4;
+        unsigned write = 0, scalar = 0;
+        if (op=="rv_seal") write=112;
+        else if (op=="rv_tuckend") {
+            scalar = 2;
+            write = 4;
+            readback(a[2]);
+        } else if (op=="rv_capstart") {
+            write = 12;
+            readback(a[3]);
+        } else if (op=="rv_wkey") write=2;
+        else if (op=="rv_wdot") write=4;
+        else if (op=="rv_dual") write=4;
+        else if (op=="rv_tuckeval") write=16;
+        else if (op=="rv_nonce") write=32;
+        else if (op=="rv_shift") write=8;
+        else if (op=="rv_expand_imma") write=4;
         else if (op=="rv_limbs") write=2;
         else if (op=="rv_replay") {
             write=64;
-            readback(a[7]);
+            stream.check = true;
         } else if (op=="rv_padrows") write=2;
         else if (op=="rv_tuckpairs") write=8;
         else if (op=="rv_rowkey") write=4;
@@ -212,7 +298,7 @@ struct Batch {
         else if (op=="rv_imma") write=8;
         else if (op=="rv_interpolate") {
             write=4;
-            readback(a[3]);
+            stream.check = true;
         } else if (op == "rv_unpack" || op == "rv_taps")
             write = 4;
         else if (op == "rv_nodes" || op == "rv_planes" || op == "rv_leaves") {
@@ -232,19 +318,18 @@ struct Batch {
             write = 4;
         else if (op == "rv_store") {
             write = 4;
-
-            readback(a[3]);
+            stream.check = true;
         } else if (op == "rv_fraction") {
             if (cfg[0] == 1)
                 readback(a[0], 0, size_t(cfg[1]) * 48);
         } else if (op == "rv_equal")
             write = 4;
         else if (op == "rv_cubic") {
-            refresh = 8;
+            scalar = 8;
             write = 4;
             readback(a[2], 0, 48 * x);
         } else if (op == "rv_gkr_fold") {
-            refresh = 16;
+            scalar = 16;
             write = 12;
             if (cfg[0] == 1024) {
                 readback(a[2], 0, 2048 * 48);
@@ -267,10 +352,10 @@ struct Batch {
         } else if (op == "rv_linear_first" || op == "rv_linear_second" || op == "rv_next") {
             int dst = buffers.size() - 1;
             write = 1 << dst;
-            refresh = op == "rv_linear_first" ? 0 : 4;
+            scalar = op == "rv_linear_first" ? 0 : 4;
             if (op == "rv_next") {
                 write |= 2;
-                if (cfg[0] < 2048)
+                if (cfg[0] < 2048 && !cfg[1])
                     readback(a[1], 0, 48 * ((cfg[0] + 1) / 2));
             }
             if (x <= 128)
@@ -278,7 +363,7 @@ struct Batch {
         } else if (op == "rv_combine") {
             write = 2;
             readback(a[1], 0, x * 72);
-        } else if (op == "rv_block" || op == "rv_evaluate" || op == "rv_wfold" || op == "rv_image" ||
+        } else if (op == "rv_gate_eval" || op == "rv_block" || op == "rv_evaluate" || op == "rv_image" ||
                    op == "rv_row" || op == "rv_reset") {
             write = 16;
         } else
@@ -286,12 +371,22 @@ struct Batch {
         int n = 0;
         Span::scope = name;
         for (auto b : buffers) {
-            b->prepare(!(write >> n & 1), refresh >> n & 1);
+            if ((n == 3 && (op == "rv_store" || op == "rv_interpolate")) ||
+                (n == 7 && op == "rv_replay")) {
+                arg[n++] = &stream.error;
+                continue;
+            }
+            if (scalar >> n & 1) {
+                CHECK(b->bytes == 24);
+                arg[n++] = b->contents;
+                continue;
+            }
+            b->prepare(!(write >> n & 1));
             arg[n++] = &b->device;
         }
         Span::scope = "host";
         if (!started) {
-            driver(cuEventRecord(start, nullptr));
+            end = stream.start(name).end;
             started = true;
         }
         arg[n] = cfg.data();
@@ -302,18 +397,41 @@ struct Batch {
         if (!started) return;
         driver(cuEventRecord(end, nullptr));
         Span::add("batch.count", 1);
-        {
-            Span lap("batch.sync_ms");
-            driver(cuEventSynchronize(end));
+        if (copies.empty()) return;
+        // Reserve all output slices before the fence. These are consumed
+        // immediately, so the same staging pages are free on return.
+        size_t offset = stream.cursor;
+        size_t bytes = stream.check ? sizeof(u32) : 0;
+        for (auto c : copies) bytes += c.count;
+        if (bytes > stream.capacity-offset) {
+            stream.sync();
+            offset = 0;
         }
-        float time;
-        driver(cuEventElapsedTime(&time, start, end));
-        Span::scope = "batch";
-        for (auto c : copies)
-            c.b->copy(c.first, c.count);
-        Span::scope = "host";
-        gpuMS += time;
-        maxGPU = std::max(maxGPU, double(time));
+        if (stream.check) {
+            driver(cuMemcpyDtoHAsync(stream.pages+offset, stream.error, sizeof(u32), nullptr));
+            offset += sizeof(u32);
+        }
+        size_t pos = offset;
+        for (auto c : copies) {
+            CHECK(c.first+c.count <= c.b->bytes);
+            if (pos+c.count <= stream.capacity) {
+                driver(cuMemcpyDtoHAsync(stream.pages+pos, c.b->device+c.first, c.count, nullptr));
+                Span::add("xfer.down_bytes", double(c.count));
+            } else c.b->copy(c.first,c.count);
+            pos += c.count;
+        }
+        stream.sync();
+        if (stream.check) {
+            u32 error;
+            memcpy(&error, stream.pages+offset-sizeof(error), sizeof(error));
+            if (error) throw std::runtime_error("device replay or digit overflow");
+            stream.check = false;
+        }
+        for (auto c : copies) {
+            if (offset+c.count <= stream.capacity)
+                memcpy((u8*)c.b->contents+c.first, stream.pages+offset, c.count);
+            offset += c.count;
+        }
     }
 };
 template <class Fn> static void slices(u32 n, u32 step, Fn issue) {

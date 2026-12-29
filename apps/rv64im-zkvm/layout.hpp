@@ -127,7 +127,8 @@ struct Trace {
         for (int i : order) {
             rank[i] = u32(groups.size());
             groups.emplace_back(std::move(rows[i]));
-            runs[i].capacity = Run::bucket(groups.back().time.size());
+            groups.back().live = log.count[i];
+            runs[i].capacity = Run::bucket(log.count[i]);
             layout.runs.emplace_back(runs[i]);
         }
         for (size_t j = 0; j < layout.fixed(); j++)

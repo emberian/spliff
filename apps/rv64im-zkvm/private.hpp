@@ -44,11 +44,19 @@ struct Tensor {
     struct Spectrum {
         ::Shared<array<u32, 4>> records;
         ::Shared<Ring> key;
+#ifdef RV_DISCRETE
+        int small = 0;
+        std::unique_ptr<::Shared<array<u32, 4>>> jobs;
+        std::unique_ptr<::Shared<F>> factors;
+#endif
         explicit Spectrum(int n) : records(n), key(3 * n) {}
     };
     std::unique_ptr<Spectrum> resident;
     void prepare() {
         vector<array<u32, 4>> records;
+#ifdef RV_DISCRETE
+        vector<array<u32, 4>> jobs;
+#endif
         Weights coeff;
         int end = 0;
         for (auto &term : terms) {
@@ -61,6 +69,19 @@ struct Tensor {
                 coeff.push_back({});
             u32 lane = coeff.size();
             coeff.insert(coeff.end(), term.lane.begin(), term.lane.end());
+#ifdef RV_DISCRETE
+            if (lanes >= D) {
+                require(lanes/D <= 65535, "tensor lane pitch");
+                for (int j=0; j<gates; j+=112) {
+                    int n = std::min(gates-j, 112);
+                    auto begin = term.gate.begin()+j;
+                    if (std::all_of(begin, begin+n, [](F v){ return v == F{}; })) continue;
+                    for (int i=0; i<lanes; i+=D)
+                        jobs.push_back({u32((term.start+j*lanes+i)/D), gate+j, lane+i,
+                                        u32(n) | (u32(lanes/D)<<16)});
+                }
+            }
+#endif
             for (int j = 0; j < lanes * gates; j += D) {
                 int start = j / lanes;
                 bool any = false;
@@ -78,8 +99,21 @@ struct Tensor {
         }
         resident = std::make_unique<Spectrum>(records.size());
         auto &r = *resident;
-        std::copy(records.begin(), records.end(), r.records.p);
+#ifdef RV_DISCRETE
+        // Keep the complete spectrum for the adjoint. Only the short
+        // lane tensors need the general packed evaluation.
+        r.small = std::partition(records.begin(), records.end(),
+                                 [](auto x){return x[3] < 6;}) - records.begin();
+        if (!jobs.empty()) {
+            r.jobs = std::make_unique<::Shared<array<u32, 4>>>(jobs.size());
+            std::copy(jobs.begin(), jobs.end(), r.jobs->p);
+        }
+        r.factors = std::make_unique<::Shared<F>>(coeff.size());
+        auto &factors = *r.factors;
+#else
         ::Shared<F> factors(coeff.size());
+#endif
+        std::copy(records.begin(), records.end(), r.records.p);
         std::copy(coeff.begin(), coeff.end(), factors.p);
         ::Batch batch;
         batch.run("rv_spectra", ceildiv(records.size(), 4), 1, 1, 128,
@@ -433,13 +467,30 @@ struct Batch {
     Buf packed = nil;
     Buf lut() const { return device::bitLut(bitFFT().get()); }
     void evaluateDevice() {
-        constexpr int parts = 64, tile = 16 * H / D;
+        constexpr int maxParts = 64;
         int n = blocks * H / D;
-        ::Shared<Ring> tmp(width * 3 * parts);
+        ::Shared<Ring> tmp(width * 3 * maxParts);
         device::Digits output;
         for (int m = 0; m < int(maps.size()); m++) {
             maps[m].prepare();
             auto &a = *maps[m].resident;
+#ifdef RV_DISCRETE
+            int jobs = a.jobs ? int(a.jobs->n) : 0;
+            int parts = std::clamp(ceildiv(std::max(a.small, jobs), 4), 1, maxParts);
+            ::Batch b;
+            if (a.small)
+                b.run("rv_evaluate", parts, width, 1, 128, {packed, a.key, lut(), a.records, tmp},
+                      {u32(a.small), u32(n), 0, u32(a.records.n)});
+            if (a.jobs)
+                b.run("rv_gate_eval", parts, width, 1, 128, {packed, *a.jobs, *a.factors, device::tw(), tmp},
+                      {u32(a.jobs->n), u32(n), u32(a.small)});
+            output.store(b, tmp, g.data.buffer(g.n), parts, width*3,
+                         E.off + m*width*3*D*limbs, limbs);
+            b.wait();
+            a.jobs.reset();
+            a.factors.reset();
+#else
+            constexpr int parts = maxParts, tile = 16 * H / D;
             ::slices(a.records.n, tile, [&](::Batch &b, u32 start, u32 count) {
                 b.run("rv_evaluate", parts, width, 1, 128, {packed, a.key, lut(), a.records, tmp},
                       {count, u32(n), start, u32(a.records.n)});
@@ -447,6 +498,7 @@ struct Batch {
                     output.store(b, tmp, g.data.buffer(g.n), parts, width * 3,
                                  E.off + m * width * 3 * D * limbs, limbs);
             });
+#endif
         }
         output.check();
     }
@@ -639,8 +691,21 @@ struct Batch {
         Z = g.take(blocks * H, 2);
 #ifdef RV_METAL_PROVER
         if (packed)
+#ifdef RV_DISCRETE
+        {
+            ::Shared<i32> key(width * D);
+            ::Shared<u32> planes(D*3*width*2);
+            std::copy_n(beta->c.p, key.n, key.p);
+            ::Batch b;
+            b.run("rv_wkey", width*D/128, D, 1, 128, {key, planes});
+            b.run("rv_wdot", Z.n/D/32, 1, 1, 256, {packed, planes, g.data.buffer(g.n)},
+                  {u32(Z.n/D), u32(Z.off)});
+            b.wait();
+        }
+#else
             device::matrix("rv_wfold", packed, lut(), beta->f, g.data.buffer(g.n), Z, width, 1,
                            blocks * H / D);
+#endif
         else
 #endif
             if (w.prove)

@@ -96,10 +96,12 @@ def report():
         variance = 9 * variance + 64
     sigma = sqrt(variance)
     length = 2 * (capacity + blind // 2 * D + mask_rows)
-    # The verifier accepts ||z||^2 <= 1.35 sigma^2 length. Two transcripts with
+    percent = constant(tucked, 'normPercent')
+    assert length * percent <= 22784 * 135, 'absolute response bound exceeds v8'
+    # The verifier accepts ||z||^2 <= percent/100 * sigma^2 * length. Two transcripts with
     # different challenges give c' U = A z' with ||z'|| <= 2B. Two such relaxed
     # openings of one root give a kernel vector of norm <= 2 * (2T) * (2B).
-    response = sqrt(1.35 * length) * sigma
+    response = sqrt(percent * length / 100) * sigma
     collision = 8 * operator * response
     rows = []
     b = sis_block(rank * D, logq, log2(collision), length)

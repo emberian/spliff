@@ -40,9 +40,9 @@ static void run(bool read, bool metal, const string &path, const string &stateme
     double start = ms();
     Timers tm;
     File f(proof, read);
-    u64 magic = 0x52473634494d0008ull;
+    u64 magic = 0x52473634494d0009ull;
     f.item(magic);
-    require(magic == 0x52473634494d0008ull, "receipt header");
+    require(magic == 0x52473634494d0009ull, "receipt header");
     // Small programs stay inline. Larger public images precede the
     // digest and final state in the claim. Both forms pin the image ID.
     File pub(statement, read);
@@ -74,7 +74,21 @@ static void run(bool read, bool metal, const string &path, const string &stateme
             im.code.at(1) ^= 2u << 20;
         if (inject == "mop")
             im.code.at(2) ^= 3u << 12; // MUL -> MULHU
-        st = execute(im, count, log);
+        const char *mode = getenv("RV_REPLAY");
+        bool compact = metal && inject.empty() && (!mode || (strcmp(mode, "host") && strcmp(mode, "check")));
+        if (compact) {
+            st = execute_cuts_only(im, count, log);
+            // The variable-shift table still counts byte pairs from host steps.
+            if (std::any_of(log.decoded.begin(), log.decoded.end(), [](auto d) { return shiftOp(d.op); })) {
+                log = {};
+                compact = false;
+            }
+        }
+        if (!compact)
+            st = execute(im, count, log);
+        Span::mark("execute.rows", log.rows.size());
+        Span::mark("execute.snapshots", log.snapCount);
+        Span::mark("execute.cuts", log.cuts.size());
         fault(inject, log, st);
         nm = log.mCount;
     }
@@ -102,7 +116,7 @@ static void run(bool read, bool metal, const string &path, const string &stateme
         trace.freq.at(0)[0]++;
     divs = log.divs;
     loads = log.loads;
-    stores = log.memory.size() - loads;
+    stores = log.memoryCount() - loads;
     br = log.branches;
     taken = log.taken;
     ramcells = trace.ramcells;
@@ -119,7 +133,7 @@ static void run(bool read, bool metal, const string &path, const string &stateme
     static_assert(sizeof(Run) == 12);
     f.vec(layout.runs);
     layout.validate();
-    Hash h("rv64/rom-runs/v8");
+    Hash h("rv64/rom-runs/v9");
     h.put(magic);
     h.put(id);
     h.put(st);
@@ -129,7 +143,21 @@ static void run(bool read, bool metal, const string &path, const string &stateme
         h.put(r);
     std::optional<Span> lap;
     lap.emplace("setup.plan");
+#ifdef RV_DISCRETE
+    // Reuse only the public circuit. Its key includes the image, final
+    // state, capacities and extra cell count. Re-execute every guest.
+    static std::optional<execution::Plan> compiled;
+    static Digest statementKey{};
+    auto key = h.digest();
+    if (!compiled || key != statementKey || !inject.empty()) {
+        compiled.emplace(layout);
+        compiled->frozen = compiled->digest();
+        statementKey = key;
+    }
+    const auto &si = *compiled;
+#else
     execution::Plan si(layout);
+#endif
     lap.emplace("setup.planes");
     execution::Planes first(si, read);
     lap.reset();

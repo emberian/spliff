@@ -29,26 +29,26 @@ ENTRY rv_linear_first(const Pair *q, const short *x, Round *out, uint4 c) {
     }
     reduce(p, out + c.w + blockIdx.x);
 }
-ENTRY rv_linear_second(Pair *q, const short *x, const F *r, Round *out, uint4 c) {
+ENTRY rv_linear_second(Pair *q, const short *x, F r, Round *out, uint4 c) {
     W i = (IDX + c.w * 128) * 2;
     Pair a[2] = {};
     if (i < c.x / 2) {
         for (int j = 0; j < 2; j++) {
             Pair b = q[i + j];
             int u = x[2 * (i + j)], v = x[2 * (i + j) + 1];
-            a[j] = {b.x + (b.y - b.x) * r[0], F{residue(u), 0, 0} + r[0] * residue(v - u)};
+            a[j] = {b.x + (b.y - b.x) * r, F{residue(u), 0, 0} + r * residue(v - u)};
             q[i + j] = a[j];
         }
     }
     reduce(term(a[0], a[1]), out + c.w + blockIdx.x);
 }
-ENTRY rv_next(const Pair *src, Pair *dst, const F *r, Round *out, uint4 c) {
+ENTRY rv_next(const Pair *src, Pair *dst, F r, Round *out, uint4 c) {
     W i = (IDX + c.w * 128) * 4;
     Pair a{}, b{};
     if (i < c.x) {
-        dst[i / 2] = a = interp(src[i], i + 1 < c.x ? src[i + 1] : Pair{}, *r);
+        dst[i / 2] = a = interp(src[i], i + 1 < c.x ? src[i + 1] : Pair{}, r);
         if (i + 2 < c.x)
-            dst[i / 2 + 1] = b = interp(src[i + 2], i + 3 < c.x ? src[i + 3] : Pair{}, *r);
+            dst[i / 2 + 1] = b = interp(src[i + 2], i + 3 < c.x ? src[i + 3] : Pair{}, r);
     }
     reduce(term(a, b), out + c.w + blockIdx.x);
 }
@@ -78,14 +78,14 @@ ENTRY rv_equal(const F *lo, const F *hi, F *dst, uint4 c) {
 FN F gate(Pair a, Pair b, F rho) {
     return a.x * b.y + (b.x + rho * b.y) * a.y;
 }
-ENTRY rv_cubic(const Pair *src, const F *eq, F *out, const F *rho, uint4 c) {
+ENTRY rv_cubic(const Pair *src, const F *eq, F *out, F rho, uint4 c) {
     F z[2] = {};
     for (W i = blockIdx.x * 512 + threadIdx.x; i < min(c.x, blockIdx.x * 512 + 512); i += 128) {
         auto p = src + c.y + 4 * i;
         Pair a = p[0], b = p[1], da{p[2].x - a.x, p[2].y - a.y}, db{p[3].x - b.x, p[3].y - b.y};
         F weight = eq[2 * i] + eq[2 * i + 1];
-        z[0] = z[0] + gate(a, b, *rho) * weight;
-        z[1] = z[1] + gate(da, db, *rho) * weight;
+        z[0] = z[0] + gate(a, b, rho) * weight;
+        z[1] = z[1] + gate(da, db, rho) * weight;
     }
     __shared__ F tmp[8];
     for (int j = 0; j < 2; j++) {
@@ -98,14 +98,14 @@ ENTRY rv_cubic(const Pair *src, const F *eq, F *out, const F *rho, uint4 c) {
     if (j < 2)
         out[2 * blockIdx.x + j] = tmp[j] + tmp[2 + j] + tmp[4 + j] + tmp[6 + j];
 }
-ENTRY rv_gkr_fold(const Pair *src, const F *eq, Pair *out, F *weights, const F *r, uint4 c) {
+ENTRY rv_gkr_fold(const Pair *src, const F *eq, Pair *out, F *weights, F r, uint4 c) {
     W i = IDX;
     if (i >= c.x)
         return;
-    weights[i] = eq[2 * i] + (eq[2 * i + 1] - eq[2 * i]) * r[0];
+    weights[i] = eq[2 * i] + (eq[2 * i + 1] - eq[2 * i]) * r;
     auto p = src + c.y + 4 * i;
     for (int k = 0; k < 2; k++)
-        out[2 * i + k] = interp(p[k], p[k + 2], *r);
+        out[2 * i + k] = interp(p[k], p[k + 2], r);
 }
 ENTRY rv_contract(const short *v, const Pair *mix, const Pair *bias, Pair *dst, uint4 c) {
     W i = c.w + IDX;
@@ -136,5 +136,32 @@ ENTRY rv_hom(const Z *key,const Z *ch,const F *bias,const Z *tw,F *q,uint4 c) {
             q[c.y+(i*c.w+k)*64+l+j*32]=v;
             v={radix(v.a,16),radix(v.b,16),radix(v.c,16)};
         }
+    }
+}
+
+
+ENTRY rv_tuckend(const Pair *src, F r, Pair *out, uint4) {
+    *out = interp(src[0], src[1], r);
+}
+
+// Evaluate the cap boundary and write the gate products in place.
+// Products for node zero are neutral, exactly as in the host loop.
+ENTRY rv_capstart(const Pair *tree, const Pair *weights, Pair *list, Pair *partial, uint4 c) {
+    int i = IDX, j = threadIdx.x;
+    auto w = weights[i%256], hi = weights[256+i/256], params = weights[c.z];
+    auto e = w.y*hi.y, scale = params.x*w.x*hi.x;
+    Pair a = i ? tree[2*i] : Pair{}, b = tree[2*i+1], v = tree[c.x+i];
+    list[c.y+2*i] = {a.x*scale, b.y};
+    list[c.y+2*i+1] = {a.y*scale, b.x+params.y*b.y};
+    __shared__ Pair parts[4];
+    Pair sum{warpSum(v.x*e), warpSum(v.y*e)};
+    if (!(j%32)) parts[j/32] = sum;
+    __syncthreads();
+    if (!j) {
+        for (int k=1; k<4; k++) {
+            sum.x = sum.x + parts[k].x;
+            sum.y = sum.y + parts[k].y;
+        }
+        partial[blockIdx.x] = sum;
     }
 }

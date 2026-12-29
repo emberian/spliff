@@ -21,8 +21,8 @@ template <class A> struct Scratch {
             auto next = std::make_unique<::Shared<A>>(std::max<size_t>(H, std::bit_ceil(n)));
             if (resident) {
 #ifdef RV_DISCRETE
-                next->b->prepare(false, false);
-                driver(cuMemcpyDtoD(next->b->device, resident->b->device, resident->size()));
+                next->b->prepare(false);
+                driver(cuMemcpyDtoDAsync(next->b->device, resident->b->device, resident->size(), nullptr));
 #else
                 memcpy(next->p, resident->p, resident->size());
 #endif
@@ -110,7 +110,8 @@ inline void sendRound(Wire &w, Messages &sc, Round msg) {
 #include "rounds.hpp"
 namespace paired {
 #endif
-inline F openRounds(Wire &w, Messages &sc, size_t n, bool disk, const auto &load, Pair *full = nullptr) {
+inline F openRounds(Wire &w, Messages &sc, size_t n, bool disk, const auto &load, Pair *full = nullptr,
+                    bool implicitClaim = false) {
     int dim = dimension(n);
     if (!w.prove) {
         for (int i = 0; i < dim; ++i)
@@ -178,7 +179,7 @@ inline F openRounds(Wire &w, Messages &sc, size_t n, bool disk, const auto &load
             auto actual = msg.at0 + msg.at1;
             w.consistent &= sc.claim == actual;
             sc.claim = actual;
-            w.field(sc.claim);
+            if (!implicitClaim) w.field(sc.claim);
             sc.tr.h.put(sc.claim);
         }
         sendRound(w, sc, msg);
@@ -238,8 +239,15 @@ struct Grid {
     void pad(int h) {
         size_t p = (h - n % h) % h;
         if (p) {
-            vector<i16> zeros(p);
-            data.io(true, n, zeros.data(), p);
+#ifdef RV_DISCRETE
+            if (::gpu && !data.disk)
+                data.buffer(n+p)->zero(n*sizeof(i16), p*sizeof(i16));
+            else
+#endif
+            {
+                vector<i16> zeros(p);
+                data.io(true, n, zeros.data(), p);
+            }
             n += p;
         }
     }
@@ -438,6 +446,9 @@ struct Cascade {
         tr.h.put(splitRank);
 #ifdef RV_RUNS
         opening.parameters(tr);
+#ifdef RV_DISCRETE
+        if (w.prove && ::gpu) opening.prefetch();
+#endif
 #endif
         for (auto &g : level)
             g.data.disk = disk;
@@ -579,19 +590,21 @@ struct Cascade {
                       [](auto &a,auto &b){return a.s.off<b.s.off;});
 #endif
             sc.claim = eq.rhs;
-            vector<i16> v(H);
-            vector<F> q(H);
 #ifdef RV_METAL_PROVER
             if (::gpu && !disk && g.n >= 16384 && g.n <= INT_MAX)
                 qr = device::Rounds(w, sc, g.n / 2).linear(g.n, g.data.buffer(g.n), eq);
             else
 #endif
+            {
+                vector<i16> v(H);
+                vector<F> q(H);
                 qr = openRounds(w, sc, g.n, disk, [&](size_t offset, span<Pair> p) {
                     g.data.io(false, offset, v.data(), p.size());
                     eq.fill(offset, span(q).first(p.size()));
                     for (size_t j = 0; j < p.size(); ++j)
                         p[j] = {q[j], F::from(v[j])};
                 });
+            }
         } else {
             w.field(sc.claim);
             auto initial = sc.claim;

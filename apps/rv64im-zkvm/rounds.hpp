@@ -75,15 +75,15 @@ struct Rounds {
         return msg;
     }
     // On entry the round for these n values has already been absorbed.
-    Pair finish(int n) {
+    Pair finish(int n, bool terminal = false) {
         auto in = &a, out = &b;
         while (n > 2) {
             Round msg{};
             point[0] = sc.r.back();
-            if (n >= 1024) {
+            if (n >= 1024 || terminal) {
                 msg = reduce(ceildiv(n, 512), [&](::Batch &batch, u32 start, u32 count) {
                     batch.run("rv_next", count, 1, 1, 128, {*in, *out, point, partial},
-                              {u32(n), 0, 0, start});
+                              {u32(n), u32(terminal), 0, start});
                 });
             } else {
                 auto fold = [&](int i) {
@@ -104,6 +104,16 @@ struct Rounds {
             n = (n + 1) / 2;
             std::swap(in, out);
         }
+#ifdef RV_DISCRETE
+        if (terminal) {
+            point[0] = sc.r.back();
+            ::Shared<Pair> value(1);
+            ::Batch batch;
+            batch.run("rv_tuckend", 1, 1, 1, 1, {*in, point, value});
+            batch.wait();
+            return value[0];
+        }
+#endif
         return (*in)[0] + ((*in)[1] - (*in)[0]) * sc.r.back();
     }
     Pair product(int n, const auto &load) {
@@ -124,7 +134,7 @@ struct Rounds {
         sendRound(wire, sc, msg);
         return finish(n);
     }
-    // Rounds over pairs already in a. The first message fixes the sum.
+    // Terminal pairs already in a. The checker derives the sum.
     F open(int n) {
         require(n % 1024 == 0, "opening tiles");
         int groups = n / 1024;
@@ -137,10 +147,13 @@ struct Rounds {
         auto actual = msg.at0 + msg.at1;
         wire.consistent &= sc.claim == actual;
         sc.claim = actual;
-        wire.field(sc.claim);
         sc.tr.h.put(sc.claim);
         sendRound(wire, sc, msg);
+#ifdef RV_DISCRETE
+        Pair p = finish(n, true);
+#else
         Pair p = finish(n);
+#endif
         require(p.prod() + sc.mask.eval_at_point(sc.r) == sc.claim, "opening terminal");
         return p.x;
     }

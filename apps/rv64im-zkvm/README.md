@@ -1,59 +1,54 @@
 # RV64IM guest receipts
 
-At 1,048,576 retired instructions, the v8 prover commits **112–208 bits/cycle** on Fibonacci, RAM pointer chase, SHA-256 and M50. On a GeForce RTX 3080 the median warm proof took **82.9–113.7 ms (9.22–12.64 MHz)**. Complete receipts measured **299,061–300,574 bytes**. The standalone CPU checker verified them without executing the guest.
+At 1,048,576 retired instructions, the v9 CUDA prover has warm median times of **44.76–72.51 ms** on a GeForce RTX 3080. That gives **14.46–23.43 MHz** and a **1.457–1.965×** speedup over the previous Gen 3 x16 medians. All four guests still exceed the 20–30 ms wall-time goal. The standalone checker verifies the receipt against its public claim without executing the guest.
 
-**The targets remain open.** Fibonacci is the only guest whose median warm proof finished within 100 ms, and none reached 15 MHz. No receipt is below 95 KB. The second target is out of reach for this protocol at the present security level, for the reason given under [Receipt size](#receipt-size). These are fixture measurements. Programs with many distinct short runs can cost much more per instruction.
-
-**Experimental security.** The rank-4 outer keys are gone. Every cascade hop and the terminal opening use rank-20 keys over p = 2⁶¹−1, and [security.py](security.py) estimates at least 135 post-quantum bits for each of them. Those are core-SVP estimates of known lattice attacks on the stated norm bounds, not proofs. The compact rank-7 block key is separate and unchanged. The integer-lift conditions for the positive-cone argument, the run compiler, the masked tree composition and the extraction slack accumulated across the four hops still lack an end-to-end security proof. The public run histogram discloses control-flow information. Treat these as research receipts. Do not rely on them for adversarial execution or secrets.
+**Experimental security.** All four cascade keys and the terminal key have rank 20 over p = 2⁶¹−1. [security.py](security.py) reports at least 135 post-quantum bits for its estimates. The separate rank-7 block key is unchanged. The estimates cover the stated key and norm parameters. There is no end-to-end security proof for the composed protocol, including the positive-cone integer lift, run compiler, masked tree and extraction slack across hops. The public run histogram discloses control flow. Do not rely on these research receipts for adversarial execution or secrets.
 
 ## Results
 
-[Per-proof measurements](measurements.csv) include the full wall time, device time, stage breakdown, file size, committed width and verification median for each sample. Each guest ran for 1,048,576 instructions with a 344-byte public claim. Effective MHz is `retired / (1000 * wall_ms)`. The native timer includes initialization, guest execution, packing, proving and file I/O. It excludes process launch. Verification uses a separate CPU executable.
+The [per-proof measurements](measurements.csv) cover Windows 11, CUDA 13.1, an i7-10700KF and an RTX 3080 on a PCIe Gen 3 x16 link. Each guest ran once cold and seven more times in the same process. Every proof executes the guest afresh. The warm prover reuses allocations, public keys and the public circuit for a matching image, final state and run layout. The native wall timer includes execution, packing, proving, serialization and file I/O. It excludes process launch. Effective MHz is `retired / (1000 * wall_ms)`.
 
-### GeForce RTX 3080, CUDA 13.1
+| Guest | Bits/cycle | Previous median ms | Median ms | Median MHz | Best ms | Best MHz | Speedup |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Fibonacci | 112 | 82.9326 | 44.7574 | 23.428 | 42.9337 | 24.423 | 1.853× |
+| RAM pointer chase | 208 | 105.6415 | 72.5134 | 14.460 | 64.9214 | 16.151 | 1.457× |
+| M50 (`chain50`) | 208 | 110.1760 | 60.0815 | 17.453 | 57.1968 | 18.333 | 1.834× |
+| SHA-256 | 128 | 113.6908 | 57.8581 | 18.123 | 55.0331 | 19.054 | 1.965× |
 
-The host is an i7-10700KF running Windows 11. The card was idle, on a PCIe Gen 3 x16 link that copied 8.8 GB/s from pageable host memory. Cold is the first receipt of a new process, as the median of five launches. Warm is the median of the next five proofs in one process. Verify is the median of 30 standalone Windows CPU checks per guest, five per receipt. The size range covers all 40 receipts. The macOS CPU checker accepted the 24 files of the warm sweep, with medians of 21.0–32.8 ms.
+The comparison uses the five warm v8 trials per guest recorded before the format change. The following table covers only the seven warm v9 files per guest. The proof file excludes the separate 344-byte public claim. The Windows checker ran five times per file. The macOS checker ran once per file before the mutation tests. Both columns report the median of those checks for the guest.
 
-| Guest | Bits/cycle | Cold ms | Cold MHz | Warm ms | Warm MHz | Best warm ms | Proof B | Verify ms |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| Fibonacci | 112 | 257.67 | 4.069 | 82.93 | 12.644 | 74.57 | 299,061–299,112 | 23.90 |
-| RAM pointer chase | 208 | 290.90 | 3.605 | 105.64 | 9.926 | 93.25 | 300,514–300,574 | 26.03 |
-| SHA-256 | 128 | 291.86 | 3.593 | 113.69 | 9.223 | 103.45 | 300,297–300,355 | 46.70 |
-| M50 | 208 | 283.70 | 3.696 | 110.18 | 9.517 | 100.96 | 299,398–299,447 | 25.44 |
-
-Warm samples of one guest spread by 15–33 ms. Part of that is the Gaussian response, which is redrawn 2.7 times on average and costs about 2.5 ms per draw.
-
-Two earlier sweeps of this card had it on a one-lane link that copied 0.65 GB/s. With the rank-4 outer keys and 103 KB files, cold proofs took 1,025–1,549 ms. With the present keys and the trace uploaded from the host, warm proofs took 116.6–196.9 ms. The [Ampere reference](../../prover/cuda-tensorcore/rtx3080.csv) proves a different statement with a different bus protocol and ring layout.
-
-### Apple M2 Max, Metal 4
-
-These samples ran while other workloads held the one-minute load average near 90. Cold is the first receipt in a new process. Warm is the median of the next three proofs. Verify is the median of 28 fresh checker runs per guest.
-
-| Guest | Bits/cycle | Cold ms | Warm ms | Warm MHz | Proof B | Verify ms |
-|---|---:|---:|---:|---:|---:|---:|
-| Fibonacci | 112 | 783.90 | 342.00 | 3.066 | 299,077–299,099 | 13.23 |
-| RAM pointer chase | 208 | 714.69 | 637.52 | 1.645 | 300,510–300,566 | 21.83 |
-| SHA-256 | 128 | 575.23 | 491.09 | 2.135 | 300,323–300,331 | 29.47 |
-| M50 | 208 | 729.61 | 578.39 | 1.813 | 299,389–299,450 | 18.54 |
+| Guest | Median proof B | Smallest–largest B | Windows ms | macOS ms |
+|---|---:|---:|---:|---:|
+| Fibonacci | 260,623 | 260,589–260,665 | 21.8355 | 23.9040 |
+| RAM pointer chase | 262,095 | 262,079–262,147 | 24.7963 | 24.2704 |
+| M50 | 260,991 | 260,986–261,036 | 23.8021 | 26.3294 |
+| SHA-256 | 261,842 | 261,825–261,868 | 44.9880 | 49.0752 |
 
 ### Where the time goes
 
-Median warm Fibonacci proof on the RTX 3080, in milliseconds: opening 45.0, execute 13.0, commit 6.6, logup 6.4, projection and Gram 5.3, pack 4.1, leaf 1.4. The device was busy for 34.5 ms of the 82.9. M50 keeps the device busy for 54.1 ms, so its device time alone exceeds the 52 ms that 20 MHz would allow.
+The table gives independent warm stage medians in milliseconds. GPU time sums CUDA event intervals around submitted batches and can overlap CPU work. A stage may enqueue work that finishes at a later stage's readback.
 
-The execution trace no longer crosses to the device. [Guest execution](vm.hpp) records a checkpoint about every 512 cycles: the registers, the position in the memory log, and how many instances of each run came before. The device [replays](replay.inc) each slice from its checkpoint and writes the raw inputs of every run instance it passes. A load or store contributes only its pre-value and gap. Fibonacci uploads 0.6 MB for this step and the RAM fixture 6.5 MB, where the packed trace took 11.9 and 20.5 MB. The same source file compiles for the host, Metal and CUDA. Small tables that are packed on the host read their inputs from a host replay.
+| Guest | Execute | Pack | Commit | Projection + Gram | LogUp | Opening | GPU |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Fibonacci | 4.66 | 3.56 | 4.80 | 2.98 | 4.93 | 21.47 | 23.73 |
+| RAM pointer chase | 10.05 | 5.92 | 7.46 | 4.68 | 9.09 | 27.16 | 37.05 |
+| M50 | 5.44 | 1.56 | 11.16 | 3.24 | 5.99 | 27.55 | 34.82 |
+| SHA-256 | 5.56 | 6.75 | 5.67 | 3.80 | 4.83 | 24.93 | 26.04 |
 
-The equation weights of every hop and of the terminal sumcheck are generated on the device from the challenges. Only small base planes for the mask sections cross the link. Product pairs, the tree cap and its digits, the terminal pairs and all sumcheck rounds stay on the device. A whole proof uploads 8.6–21 MB and reads back 3.4–5.2 MB.
+Opening remains the largest stage. The RAM and M50 GPU intervals alone exceed 30 ms. The [Ampere reference](../../prover/cuda-tensorcore/rtx3080.csv) uses a different statement, bus protocol and ring layout. These fixture results depend on the instruction mix and number of distinct runs.
 
-What remains on the host is guest execution at 9–15 ms, the Gaussian response, nineteen small round trips for the terminal roots at about 0.5 ms each, and the cost of about 275 separate submissions per proof. Setting `RV_PROFILE=1` adds per-span timings, transfer volumes and wire offsets to the JSON report.
+* [Execution](vm.hpp) keeps run counts, register checkpoints roughly every 512 cycles, and three words per memory access for the previous value and timestamp gap. [Replay](replay.inc) rebuilds the raw run inputs. Long runs execute on the GPU while the host replays only the slices needed by short tables. The four benchmark guests allocate no step or snapshot tapes. Variable shifts still need host rows for the byte histogram and trigger a full-log pass. Fault injection and explicit replay comparisons retain the reference path.
+* The [CUDA driver](cuda/driver.hpp) reserves a device arena, stages uploads in pinned memory and recycles buffers in stream order. Batches without readbacks queue without waiting. The next readback checks the accumulated replay and digit-overflow flag. [IMMA](cuda/imma.cuh) unpacks binary tiles in the commitment kernel and skips all-zero masked warp products before loading the key. The witness fold uses binary tensor cores with three signed key planes.
+* The [tree cap](cap.hpp) and product pairs stay on the GPU. For a gate-by-lane tensor with at least 64 lanes, [evaluation](cuda/rings.cuh) first sums gate weights selected by the witness bits, then transforms those sums and applies the shared lane factor. Smaller tensors use the general ring evaluator.
+* [Terminal CUDA kernels](cuda/terminal.cuh) split and commit every new column of a prefix in one launch. A single root array crosses back per prefix. Each dependent Fiat–Shamir challenge still follows its commitment. The prover retains digits and spectra for the terminal sumcheck, dual maps, nonce images and response shift. The CPU hashes the messages and checks exact Gaussian rejection. It samples three independent nonce candidates during the GPU work and draws more on demand. No sample carries over to another proof.
 
-The [Metal kernels](kernels.metal) and [CUDA backend](cuda) perform block commitments, bitmap-guided Bin1, Gram, folds, leaf reductions, fractional gates, row evaluations and their adjoints, and the large cascade operations. Kernels in [trace.inc](trace.inc) and [replay.inc](replay.inc) compile for both backends. CUDA reuses the [Ampere binary tensor tiles and INT8 folds](../../prover/cuda-tensorcore/ampere/) and implements the RV ring transforms and proof rounds separately.
+Set `RV_PROFILE=1` to collect transfer volumes, fence counts, wire offsets, and CPU and CUDA batch timings. CUDA batches are labeled by their first kernel. In a separate profiled Fibonacci run, 281 batches needed 134 host fences. The four linear sumchecks took 8.46 ms including weight generation. The `tucked.publish` span includes waits for earlier cascade work. It cannot isolate the cost of splitting and committing the terminal digits.
 
+### Receipt size and compatibility
 
-### Receipt size
+V9 packs the terminal grid into 14 columns for each benchmark guest, down from 19. The revised cascade heights and 10,944-digit capacity let two rank-20 images and a sumcheck mask share a column. Three columns cover the last 32,768 folded digits. The longer Gaussian response offsets some of the savings from removing five roots and their row evaluations. Its squared norm limit is now `1.08 * 28288 * sigma²`, below the previous `1.35 * 22784 * sigma²`. The Gaussian level, operator bound, shift ratio and 60 blinding rings are unchanged.
 
-A Fibonacci receipt of 299,071 bytes holds 19 terminal roots (185,440 bytes), 19 row evaluations (27,816), one Gaussian response (73,668), and 12,147 bytes of sumcheck rounds, logup messages and headers. The cascade already keeps every intermediate commitment as digits of the next level. Only the terminal roots are on the wire.
-
-Every commitment must be bound before the challenge that depends on it. With four hops that is at least twelve separate events, and each ends in a root on the wire. A rank-20 root over p is 9,760 bytes. Roots alone therefore cost 117 KB or more at this rank, before any response. A smaller modulus does not help. The Module-SIS estimate needs about 72,000 bits of root for the 2³⁸·⁷ collision norm the Gaussian response allows, whatever the split between rank and modulus. The earlier 103 KB receipts used 2,048-byte rank-4 roots.
+The verifier derives the terminal initial sum from the public equations. Both sides still absorb it. The previous protocol already reconstructed Schnorr nonce images, so there was no nonce field to remove. The new header, layout and transcript require a v9 checker. The CSV contains only v9 receipts.
 
 ## Reproduce
 
@@ -84,15 +79,27 @@ python3 -B cuda/stage.py tmp/rv-cuda
 cp build/*.bin tmp/rv-cuda/
 ```
 
-Copy that directory to a build host with CUDA 13.1. On Windows it needs Visual Studio 2022 Community and LLVM with OpenMP: `powershell -File run.ps1 build` builds for SM 8.6 and creates `rv.exe`, `rv.cubin` and a standalone `check.exe`. `run.ps1 bench -Trials 5` writes one cold and five warm receipts per guest and checks each five times. `run.ps1 test -Guest fibonacci` proves once in a new process. Add `-Spans` for the profile and `-Replay check` to compare every replayed input stream with the host reference. On Linux x86-64, `sh build_linux.sh` builds `rv`, `check` and a kernel module for the compute capability of the first GPU, and `sh run_linux.sh` runs the same sweep. The Linux checker was built with GCC 14 and accepted receipts from the Windows prover. The Linux prover has passed only a syntax check and has not run on a GPU. The staging script shares the application headers, prover and verifier, adapting the allocation, hashing, entropy, parallel loops and build environment. The binaries, intermediates and generated sources stay inside the staging directory.
+Copy that directory to a build host with CUDA 13.1. On Windows the build uses Visual Studio 2022 Community, LLVM with OpenMP and SM 8.6. Run these commands in the staged directory from `cmd.exe`.
 
-`python3 -B security.py` prints the Module-SIS and Module-LWE estimates and checks its constants against the headers.
+```bat
+powershell -NoProfile -File run.ps1 build
+powershell -NoProfile -File run.ps1 bench -Cycles 1048576 -Trials 7 > run.log
+```
+
+The sweep writes numbered `.claim-N` and `.proof-N` files. Sample zero is cold. Add `-Spans` for profiles or use `run.ps1 test -Guest fibonacci -Replay check` for a full-log comparison. Linux x86-64 has separate `build_linux.sh` and `run_linux.sh` scripts. The v9 measurements cover Windows CUDA and the macOS checker.
+
+Copy `run.log` and every numbered claim and proof into `tmp/sweep` on the Mac. Run the following from the app directory. The script checks the embedded guest, file lengths via `os.path.getsize`, distinct transcripts, consistent claims and all verifier outputs. It runs the repository's mutation tests on each file before writing the CSV.
+
+```sh
+make -j3 build/check guests
+python3 -B cuda/verify_sweep.py tmp/sweep tmp/sweep/run.log tmp/sweep/measurements.csv --workers 4
+```
 
 ## Statement and layout
 
 Pin the expected image digest and final state. The last 344 bytes of the little-endian claim hold the digest, retired count, final PC, halt code, 32 registers and four final I/O words at 0x300000. Other RAM has no public final-state digest. Programs up to 4,096 **bytes** stay inline in the proof. Larger public images precede the 344-byte suffix in the claim. Flat images and static ELF64 images must fit the ROM table and avoid the I/O page. The machine supports aligned accesses, immutable instructions, and ECALL or EBREAK halts.
 
-V8 receipts require the v8 checker. The header discloses the number of extra RAM words and a sorted list of `(first ROM word, length, capacity)`. A capacity rounds the instance count of a run up to a whole 256-column strip or one eighth of its binade, and a committed activity bit marks the live instances. This reveals which runs were used and roughly how often. Their chronological order, exact counts, register contents between runs and RAM transcript stay out of the file. All descriptions, capacities, circuit nodes and bus wiring enter the transcript before witness commitments.
+The v9 checker accepts v9 receipts only. The header discloses the number of extra RAM words and a sorted list of `(first ROM word, length, capacity)`. A capacity rounds the instance count of a run up to a whole 256-column strip or one eighth of its binade, and a committed activity bit marks the live instances. This reveals which runs were used and roughly how often. Their chronological order, exact counts, register contents between runs and RAM transcript stay out of the file. All descriptions, capacities, circuit nodes and bus wiring enter the transcript before witness commitments.
 
 * **ROM and control flow.** The [compiler](tables.hpp) decodes straight-line runs of at most 64 instructions from the public image. It rejects illegal fetched words and interior control transfers. It derives each selector, register index and immediate directly from ROM. A state bus links the clock, PC, halt code and written registers between runs, with explicit initial and final endpoints. The checker builds the static run circuits once per description. There is no per-cycle Boolean decoder or fetch port.
 * **Memory.** [Execution](vm.hpp) uses direct ROM indexing and an open-addressed RAM table. Each load or store contributes its own pre-value, gap and pair of timestamped events at the instruction's position in the run. Other instructions have no memory wires. Separate tables cover initial data, I/O and strictly increasing extra RAM addresses. The million-cycle RAM case had 322,216 loads, 169,300 stores and 16,384 touched words. Fibonacci had zero RAM accesses and nine fixed boundary rows.
@@ -106,20 +113,20 @@ The [masked fractional tree](fraction.hpp) combines two fractions as `(n₀d₁ 
 
 There is no per-event reciprocal commitment. V6 stored its signed reciprocals in the auxiliary grid, outside W. The cap still costs auxiliary space. For the RAM fixture its 65,536 numerator/denominator pairs use 1,572,864 signed 16-bit digits. The lower tree and folding buffers are temporary prover memory.
 
-The [shared opening](private.hpp) commits W before the projection, then the projection, Gram, masks and auxiliary data before the 18 folds. The linear V6 term uses the Gram diagonal. The quadratic term since V7 uses the full matrix. The RV [cascade](cascade.hpp) has four hops with column heights of 131,072, 65,536, 32,768 and 16,384, each committed under its own rank-20 key over p. Each hop seals the data and mask before its sumcheck, and the evaluations before the next column fold. No intermediate image leaves the prover.
+The [shared opening](private.hpp) commits W before the projection, then the projection, Gram, masks and auxiliary data before the 18 folds. The linear V6 term uses the Gram diagonal. The quadratic term since V7 uses the full matrix. The RV [cascade](cascade.hpp) has four hops with column heights of 131,072, 32,768, 16,384 and 16,384, each committed under its own rank-20 key over p. Each hop seals the data and mask before its sumcheck, and the evaluations before the next column fold. No intermediate image leaves the prover.
 
-The cascade ends in the [terminal opening](tucked.hpp). Each contiguous extension of the last grid becomes a column of at most 8,192 signed 16-bit digits. The column is split into signed bytes and committed under one rank-20 key over p. Thirty rings of uniform digits close every column. Their sixty byte rings blind the root and the three evaluation rings, which is 37 secret rings beyond the 23 module equations. A final sumcheck reduces the public weights to a common row query, with its mask in dedicated rows of the last column. One Gaussian response then opens all columns at once. Each column has its own quinary challenge, rejected unless it is a unit with operator norm at most 24.
+The cascade ends in the [terminal opening](tucked.hpp). Each contiguous extension of the last grid becomes one or more columns of at most 10,944 signed 16-bit digits. The prover splits each digit into two balanced base-256 digits and commits each column under the same rank-20 key over p. The high digit can be +128. Thirty rings of uniform digits close every column. Their sixty byte rings blind the root and the three evaluation rings, which is 37 secret rings beyond the 23 module equations. A final sumcheck reduces the public weights to a common row query, with its mask in dedicated rows of the last column. One Gaussian response then opens all columns at once. Each column has its own quinary challenge, rejected unless it is a unit with operator norm at most 24.
 
 The nonce images are never sent. The checker recomputes `A z - sum c_i U_i` and both evaluation functionals of the same combination, hashes them, and compares the digest from which the challenges were drawn. Sumcheck rounds send two of three coefficients. The other follows from the running claim.
 
 The wire packs canonical 61-bit residues and a signed Rice-coded response with checked final padding. Blinding, pad and mask seeds use `os_urandom_32` or Windows system entropy. The prover checks `144 * ||shift||² <= sigma²` before exact rejection sampling, with sigma = 2²³·⁶⁹. The verifier checks encodings, the response norm and infinity bounds, the challenge digest and end of file.
 
-[security.py](security.py) reads these constants from the headers. The verifier accepts a response of norm at most 2³¹·¹⁴, so two relaxed openings of one root give a kernel vector of norm at most 2³⁸·⁷³. For the rank-20 key the estimate is 136.5 post-quantum bits (150.4 classical). The cascade keys reach 135 bits for collisions up to norm 2³⁸·⁷⁵, against 2²⁴·⁵ for two honest digit columns. The Module-LWE estimate for the blinding is 145.0 bits (159.7 classical). The margin on the terminal key is thin: a longer column or a wider Gaussian needs rank 21.
+[security.py](security.py) reads these constants from the headers. The verifier accepts a response of norm at most 2³¹·¹⁴, so two relaxed openings of one root give a kernel vector of norm at most 2³⁸·⁷². For the rank-20 key the estimate is 136.5 post-quantum bits (150.4 classical). The cascade keys reach 135 bits for collisions up to norm 2³⁸·⁷⁵, against 2²⁴·⁵ for two honest digit columns. The Module-LWE estimate for the blinding is 145.0 bits (159.7 classical). Both the C++ verifier and the parameter regression check cap the absolute squared response bound at the v8 limit.
 
-`make wide` also raises the block key from rank 7 to rank 20. A 16,384-instruction wide Fibonacci smoke test produced a 299,729-byte receipt and verified in 32.36 ms. The measurements above exclude this profile.
+`make wide` raises the separate block key from rank 7 to rank 20. The CUDA measurements use the default rank-7 block key. A separate wide CPU proof and check matched on 16,384 Fibonacci instructions.
 
 ## Validation
 
-The suite checked 1,222 full-width and word M cases, 707 ALU/shift/load results, branches and jumps, SHA-256 of `abc`, decoder and immediate substitutions, RAM versions and addresses, byte counts, upper-tree nodes, masked rounds, state joins, altered claims and malformed receipts. CPU and Metal claims matched for flat and ELF fixtures. A separate repeated-XOR regression exercises the checked-copy fallback. Every proof of the suite also replays its runs from the checkpoints and compares each input stream with the reference rows, so the replay source is checked on all of these cases. The CUDA build of the same source passed that comparison on the four million-cycle guests. The Windows and macOS CPU checkers both accepted every CUDA receipt of the four benchmark guests.
+`make test` covers 1,222 full-width and word M cases, 707 ALU, shift and load results, branches and jumps, SHA-256 of `abc`, decoder substitutions, RAM versions and addresses, byte frequencies, upper-tree nodes, masked rounds, state joins and malformed receipts. CPU and Metal claims agree across flat images and ELF files. The suite compares replayed streams to reference rows, checks the cuts-only path on five guests, and exercises the variable-shift fallback.
 
-The tampering command above, run with the macOS checker on one warm RTX 3080 receipt per guest, accepted the four originals and rejected **3,492 of 3,492 mutations** with zero false accepts, 873 per receipt. These are black-box regression checks, with no claim of cryptographic soundness.
+The CUDA full-log replay comparisons matched all four million-cycle claims. The macOS checker also accepted the CUDA arithmetic and variable-shift fixtures, whose claims matched Metal. The Windows and macOS CPU checkers accepted all 32 benchmark receipts with matching transcripts. The [tampering suite](../../scripts/test_proof_tampering.py) accepted every original and rejected all **27,936** frame, proof and public-claim mutations, with zero false accepts. These regression checks do not establish cryptographic soundness.

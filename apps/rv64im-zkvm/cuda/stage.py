@@ -34,7 +34,7 @@ def stage(dst):
         impl=impl.replace(signature, '__attribute__((sysv_abi)) '+signature)
     headers.write_text(impl)
     shutil.copy(prover / 'wire_domains.h', dst)
-    for src in (here/'divide.hpp', here/'driver.hpp', here/'imma.cuh', here/'rings.cuh', here/'rounds.cuh', here/'build.cmd', here/'bench.cmd', here/'run.ps1', here/'build_linux.sh', here/'run_linux.sh', rv/'trace.inc', rv/'profile.hpp', rv/'ops.inc', rv/'replay.inc',
+    for src in (here/'divide.hpp', here/'driver.hpp', here/'imma.cuh', here/'rings.cuh', here/'terminal.cuh', here/'terminal.hpp', here/'rounds.cuh', here/'build.cmd', here/'bench.cmd', here/'run.ps1', here/'build_linux.sh', here/'run_linux.sh', rv/'trace.inc', rv/'profile.hpp', rv/'ops.inc', rv/'replay.inc',
                 ampere/'portable.hpp', ampere/'leaf.cuh', ampere/'binary_tiles.cuh'):
         shutil.copy(src, dst)
     # Linux links the system library, whose header declares the same helper.
@@ -47,7 +47,7 @@ def stage(dst):
     device += part((ampere/'native_image.cuh').read_text(), 'FN void imageMma', '// One CTA processes')
     plan=(ampere/'image_plan.hpp').read_text()
     (dst/'basis.hpp').write_text(part(plan,'namespace image_plan {','inline vector<u32> expand')+'}\n')
-    (dst/'kernels.cu').write_text(device + '#include "rings.cuh"\n#include "imma.cuh"\n#include "rounds.cuh"\n#include "trace.inc"\nenum RvOp {\n#include "ops.inc"\n};\n#include "replay.inc"\n')
+    (dst/'kernels.cu').write_text(device + '#include "rings.cuh"\n#include "terminal.cuh"\n#include "imma.cuh"\n#include "rounds.cuh"\n#include "trace.inc"\nenum RvOp {\n#include "ops.inc"\n};\n#include "replay.inc"\n')
 
     # Only the host-side, scalar pieces are used. Omit unrelated NEON
     # code, Apple dispatch, sample statements and reference circuits.
@@ -154,7 +154,7 @@ static void fold(Shared<u32>& w,int n,const Alpha &a,Shared<i16>& z){
     b.wait();
 }
 static void gram(Shared<u32>& v,int n,Shared<u32>& g){
-    std::fill_n(g.p,g.n,0u);
+    g.b->clear();
     Batch b;
     b.run("tensorGram",2,2,std::min(n/512,256),128,{v,g},{u32(n/32),256});
     b.wait();

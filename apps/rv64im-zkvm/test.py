@@ -2,8 +2,7 @@
 import hashlib, os, pathlib, json, struct, subprocess, random
 from pathlib import Path
 fds=(int(os.environ["BENCH_LOCK_FD"]),) if "BENCH_LOCK_FD" in os.environ else ()
-# Every proof also replays its runs from checkpoints and compares the
-# result with the reference rows, on the host and on the device.
+# Compare replay to the full host log except for explicit cuts-only checks.
 os.environ["RV_REPLAY"]="check"
 exe='build/rv'
 M=(1<<64)-1
@@ -107,6 +106,7 @@ def isa():
     _,gpu=demo('tmp/isa.bin',8000,engine='metal',save='tmp/isa-metal')
     assert gpu['byte_rows']==65536
     assert Path('tmp/isa-metal.claim').read_bytes()==Path(args[1]).read_bytes()
+    compact_replay("tmp/isa.bin", 8000, args[1], p["retired"])
     demo('tmp/isa.bin',8000,'byte','altered byte frequency')
     print('PASS',len(got),'ALU/shift/load results plus branches, jumps, sparse byte lanes, byte frequencies and fence')
 def long_affine_chain():
@@ -127,7 +127,7 @@ def immediates():
     print('PASS immediate-only shifts and word sign extension')
 
 def sha():
-    args,p=demo('build/sha256_guest.bin',16384,save='artifacts/sha')
+    args,p=demo('build/sha256_guest.bin',16384,save='tmp/sha')
     io=Path(args[1]).read_bytes()[-32:]
     digest=struct.pack(">8I",*struct.unpack("<8I",io))
     assert digest==hashlib.sha256(b'abc').digest()
@@ -160,7 +160,7 @@ def transport(args,p):
     a[2]=str(path)
     blob=bytearray(Path(args[2]).read_bytes())
     magic,rom=struct.unpack_from("<QQ",blob)
-    assert magic==0x52473634494d0008 and blob[16:16+rom]==Path(args[0]).read_bytes()
+    assert magic==0x52473634494d0009 and blob[16:16+rom]==Path(args[0]).read_bytes()
     assert len(blob)==p["bytes"]<4*1024*1024
     runs, extra = struct.unpack_from("<II", blob, 16+rom)
     assert runs == p["runs"]
@@ -183,6 +183,25 @@ def transport(args,p):
         else:pub[offset]^=1
         rejected(pub,True)
     path.unlink()
+
+def compact_replay(image, cycles, reference, expected_rows=0):
+    mode = os.environ.pop("RV_REPLAY")
+    profile = os.environ.get("RV_PROFILE")
+    try:
+        os.environ["RV_PROFILE"] = "1"
+        files, proof = demo(image, cycles, save="tmp/cuts", engine="metal")
+        marks = dict(proof["marks"])
+        assert marks["execute.rows"] == expected_rows and marks["execute.cuts"] > 0
+        if not expected_rows:
+            assert marks["execute.snapshots"] == 0
+        assert Path(files[1]).read_bytes() == Path(reference).read_bytes()
+        Path(files[2]).unlink()
+    finally:
+        os.environ["RV_REPLAY"] = mode
+        if profile is None:
+            os.environ.pop("RV_PROFILE")
+        else:
+            os.environ["RV_PROFILE"] = profile
 
 def main():
     import filecmp
@@ -210,9 +229,11 @@ def main():
             right,metal=demo(image,cycles,save="tmp/metal",engine="metal")
             assert filecmp.cmp(left[1],right[1],shallow=False)
             assert cpu["transcript"]!=metal["transcript"]  # fresh MLWE randomness
-            assert cpu["bytes"]==os.stat(left[2]).st_size and metal["bytes"]==os.stat(right[2]).st_size
+            assert cpu["bytes"]==os.path.getsize(left[2]) and metal["bytes"]==os.path.getsize(right[2])
             print("MATCH",image,cpu["bytes"],cpu["transcript"],flush=True)
-            if ext=="bin": flat=cpu
+            if ext=="bin":
+                compact_replay(image, cycles, left[1])
+                flat=cpu
             else:
                 assert all(flat[k]==cpu[k] for k in ["pc","halt","a0","io","m","div","load","store","branch","taken"])
             for pair in (left,right):Path(pair[2]).unlink()

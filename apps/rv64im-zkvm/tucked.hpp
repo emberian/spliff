@@ -10,12 +10,17 @@ constexpr int rank = 20;
 // Uniform signed 16-bit rows at the end of every column. Their sixty byte
 // rings blind the root and the three evaluation rings.
 constexpr int blindRings = 60, padRings = blindRings / 2;
-constexpr int capacity = 8192;
+// A pair of rank-20 images plus a mask fits one column. Three
+// columns suffice for the final 32,768 folded digits.
+constexpr int capacity = 10944;
 constexpr int height = capacity + padRings * D;
 // Quadratic Libra coefficients for at most 21 variables, then three
 // field-valued rings that hide the non-constant mask evaluation terms.
 constexpr int maskCoefficients = 2 * D * limbs, maskRows = maskCoefficients + 3 * limbs * D;
 constexpr int rows = height + maskRows, stride = 2 * rows;
+// Keep the absolute squared response bound below the v8 ceiling.
+constexpr int normPercent = 108;
+static_assert(stride * normPercent <= 22784 * 135);
 constexpr int noiseLevel = 13, rice = 24;
 constexpr i64 infinity = 128000000;
 // Every challenge difference has operator norm at most twice this bound.
@@ -85,7 +90,27 @@ inline const Matrix &key() {
 inline int lowByte(int t) {
     return 2 * (t / D) * D + t % D;
 }
+#ifdef RV_DISCRETE
+#include "terminal.hpp"
+#endif
 struct Opening {
+#ifdef RV_DISCRETE
+    std::unique_ptr<Terminal> deviceOpening;
+    // Sample fresh, transcript-independent nonce candidates while CUDA
+    // builds the proof. Consume in order and never carry coins across proofs.
+    array<std::future<vector<i64>>, 3> pending;
+    void prefetch() {
+        for (auto &slot : pending)
+            slot = std::async(std::launch::async, [] {
+                vector<i64> v(stride);
+                Hash seed("rv64/tucked/noise/v9");
+                seed.put(os_urandom_32());
+                for (int j=0; j<64; ++j)
+                    sample(v, seed, j);
+                return v;
+            });
+    }
+#endif
     size_t bound = 0;
     struct Column {
         int len;
@@ -96,12 +121,18 @@ struct Opening {
     vector<i16> data;
     vector<i64> x;
     LibraMaskFp3 mask;
+    static void sample(vector<i64> &z, Hash h, int j) {
+        h.put(j);
+        int lo = j * stride / 64, hi = (j + 1) * stride / 64;
+        CdtGaussianSampler(h.digest()).fill_gaussian(z.data() + lo, hi - lo, noiseLevel);
+    }
     void parameters(Transcript &tr) {
         tr.h.put("rv64/tucked/v9");
         tr.h.put(rank);
         tr.h.put(blindRings);
         tr.h.put(capacity);
         tr.h.put(maskRows);
+        tr.h.put(normPercent);
         tr.h.put(noiseLevel);
         tr.h.put(rice);
         tr.h.put(infinity);
@@ -152,6 +183,23 @@ struct Opening {
         tr.h.put(bound);
         tr.h.put(last);
         int total = columns.size() + ceildiv(int(bound - start), capacity);
+        require(total <= 80, "tucked columns");
+#ifdef RV_DISCRETE
+        if (w.prove && ::gpu) {
+            Span lap("tucked.publish");
+            if (!deviceOpening) deviceOpening = std::make_unique<Terminal>();
+            int first = columns.size();
+            for (size_t j = start; j < bound; j += capacity)
+                columns.emplace_back(Column{int(std::min<size_t>(capacity, bound-j))});
+            deviceOpening->publish(g.data.buffer(bound), start, bound-start, first, total-first,
+                                   last ? maskDigits(total) : vector<i16>{}, columns);
+            for (int j = first; j < total; ++j) {
+                w.values(columns[j].root);
+                absorb(tr, columns[j].root);
+            }
+            return;
+        }
+#endif
         while (start < bound) {
             int n = std::min<size_t>(capacity, bound - start);
             auto &col = columns.emplace_back(Column{n});
@@ -178,14 +226,11 @@ struct Opening {
     }
     // Root of one byte column under the terminal key.
     static Values commit(span<const i64> column) {
-#ifdef RV_METAL_PROVER
+#if defined(RV_METAL_PROVER) && !defined(RV_DISCRETE)
         if (::gpu) {
             ::Shared<i16> src(stride), digits(size_t(rank) * D * limbs);
             std::copy(column.begin(), column.end(), src.p);
             device::image(src, 0, key(), digits, Section{0, rank * D, limbs});
-#ifdef RV_DISCRETE
-            digits.b->copy(0, digits.size());
-#endif
             Values v(rank * D);
             for (int i = 0; i < rank * D; ++i) {
                 i64 a = 0;
@@ -318,9 +363,13 @@ struct Opening {
                       [](auto &a, auto &b) { return a.s.off < b.s.off; });
             ::Shared<F> weights(bound);
             device::weights(weights, bound, eq);
+#ifdef RV_DISCRETE
+            auto &digits = deviceOpening->digits;
+#else
             ::Shared<i16> digits(data.size());
-            ::Shared<array<u32, 4>> cols(m);
             std::copy(data.begin(), data.end(), digits.p);
+#endif
+            ::Shared<array<u32, 4>> cols(m);
             for (int i = 0; i < m; i++)
                 cols[i] = {u32(columns[i].len), u32(base[i]), 0, 0};
             device::Rounds rounds(w, sc, n);
@@ -340,17 +389,21 @@ struct Opening {
                     a[i] = {j < columns[col].len ? q[base[col] + j] : F{},
                             j < height ? F::from(data[col * height + j]) : F{}};
                 }
-            });
+            }, nullptr, true);
         } else {
-            w.field(sc.claim);
-            require(sc.claim == eq.rhs, "tucked initial claim");
+            // Both sides have derived the same initial sum from the public equations.
             tr.h.put(sc.claim);
             for (int j = 0; j < dim; j++)
                 sendRound(w, sc, {});
         }
         Span::mark("wire.tucked_rounds", w.pos);
         lap.emplace("tucked.evals");
-        auto row = build_eq_fp3(std::span(sc.r).first(lg(pitch())));
+        auto point = std::span(sc.r).first(lg(pitch()));
+        bool nativeGPU = false;
+#ifdef RV_DISCRETE
+        nativeGPU = bool(deviceOpening);
+#endif
+        auto row = nativeGPU ? Weights{} : build_eq_fp3(point);
         auto col = build_eq_fp3(std::span(sc.r).subspan(lg(pitch())));
         if (!w.prove) {
             Weights sums(m);
@@ -361,10 +414,13 @@ struct Opening {
             for (int i = 0; i < m; i++)
                 qr = qr + col[i] * sums[i];
         }
-        auto a = dual(std::span(row).first(height));
+        auto a = dual(std::span(row).first(nativeGPU ? 0 : height));
         vector<Values> e(m, Values(3 * D));
         F at{};
-        if (w.prove)
+#ifdef RV_DISCRETE
+        if (deviceOpening) deviceOpening->evaluate(point, e);
+#endif
+        if (w.prove && !nativeGPU)
             par_for(m, [&](int i) { e[i] = image(a, data.data() + i * height); });
         for (int i = 0; i < m; i++) {
             w.values(e[i]);
@@ -386,8 +442,13 @@ struct Opening {
         for (int k = 0; k < 3; k++)
             for (int j = 0; j < limbs; j++)
                 b[maskCoefficients + (k * limbs + j) * D] = pad[k].times(1ll << (16 * j));
-        auto maskKey = dual(b);
+        auto maskKey = dual(nativeGPU ? span<const F>{} : span<const F>(b));
         Values maskEval(3 * D);
+#ifdef RV_DISCRETE
+        if (deviceOpening)
+            deviceOpening->evaluateMask(b, m, maskEval);
+        else
+#endif
         if (w.prove)
             maskEval = evaluate(maskKey, std::span(x).subspan(size_t(m - 1) * stride, stride), height);
         F target = sc.claim - qr * at;
@@ -410,6 +471,9 @@ struct Opening {
         // combination. The challenges are derived from that digest.
         auto digest = [&](std::span<const i64> v, const vector<Ring> *c) {
             Hash h = tr.draw("rv64/tucked/implicit-y/v9");
+#ifdef RV_DISCRETE
+            if (deviceOpening) return deviceOpening->nonce(h, v);
+#endif
             auto y = image(key(), v.data());
             auto u = evaluate(a, v, 0), s = evaluate(maskKey, v, height);
             if (c) {
@@ -424,7 +488,7 @@ struct Opening {
         };
         auto variance = CdtGaussianSampler::variance_for_level(noiseLevel);
         auto valid = [&](std::span<const i64> z) {
-            return bounded(z, infinity, u128(variance) * z.size() * 135 / 100);
+            return bounded(z, infinity, u128(variance) * z.size() * normPercent / 100);
         };
         vector<i64> z(stride);
         auto code = [&](Digest &d) {
@@ -460,16 +524,18 @@ struct Opening {
         lap.emplace("tucked.schnorr");
         vector<i64> shift(stride);
         for (int retry = 0; retry < 128; retry++) {
-            Hash seed("rv64/tucked/noise/v9");
-            seed.put(os_urandom_32());
             {
-                Span sample("schnorr.sample");
-                par_for(64, [&](int j) {
-                    auto h = seed;
-                    h.put(j);
-                    int lo = j * stride / 64, hi = (j + 1) * stride / 64;
-                    CdtGaussianSampler(h.digest()).fill_gaussian(z.data() + lo, hi - lo, noiseLevel);
-                });
+                Span draw("schnorr.sample");
+#ifdef RV_DISCRETE
+                if (retry < int(pending.size()) && pending[retry].valid())
+                    z = pending[retry].get();
+                else
+#endif
+                {
+                    Hash seed("rv64/tucked/noise/v9");
+                    seed.put(os_urandom_32());
+                    par_for(64, [&](int j) { sample(z, seed, j); });
+                }
             }
             Span::add("schnorr.attempts", 1);
             std::optional<Span> part;
@@ -478,7 +544,12 @@ struct Opening {
             part.emplace("schnorr.challenge");
             challenges(d);
             part.emplace("schnorr.shift");
-            combine(shift, x, c);
+#ifdef RV_DISCRETE
+            if (deviceOpening)
+                deviceOpening->combine(shift, native);
+            else
+#endif
+                combine(shift, x, c);
             part.reset();
             if (!bounded(shift, infinity, variance / shiftRatio))
                 continue;

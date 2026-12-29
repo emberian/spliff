@@ -16,7 +16,7 @@ constexpr int maxVariables = 32;
 #ifdef RV_RUNS
 // The p61 intermediate images stay private. The wire carries only the
 // terminal roots of tucked.hpp, under a separate key of the same rank.
-constexpr int splitHeights[] = {2 * H, H, H / 2, H / 4};
+constexpr int splitHeights[] = {2 * H, H / 2, H / 4, H / 4};
 constexpr int splitRank = 20, splitBlind = 36 * D;
 #ifdef SPLIFF_WIDE_KEYS
 constexpr int blockRank = 20;

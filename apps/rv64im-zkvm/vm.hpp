@@ -299,6 +299,7 @@ template <class U> struct Tape {
     const U &operator[](size_t i) const { return block.p[i]; }
     U &back() { return block.p[n - 1]; }
     U *data() { return block.p.get(); }
+    const U *data() const { return block.p.get(); }
     U *begin() { return block.p.get(); }
     U *end() { return block.p.get() + n; }
 };
@@ -309,12 +310,17 @@ struct Access {
 // Instances of one straight-line run in time order, each with the
 // position of its entry snapshot in the shared register log.
 struct Instances {
+    u32 live = 0;
     vector<u32> time, snap;
 };
 struct Log {
+    bool cutsOnly = false;
     Tape<Step> rows;
     vector<Dec> decoded;
     Tape<Access> memory;
+    // The replay ABI needs just {before.low, before.high, gap}.
+    Tape<u32> events;
+    size_t memoryCount() const { return cutsOnly ? events.size()/3 : memory.size(); }
     Ram ram;
     // The first occurrence of a PC fixes the run length. Only the last
     // instance can be shorter, including termination inside a loop.
@@ -408,11 +414,13 @@ inline u32 Log::begin(const Image &im, u32 rom, u32 i, u32 lim, const u64 *reg, 
         l.count.push_back(0);
     }
     if (i >= l.nextCut) {
-        auto &cut = l.cuts.emplace_back(Cut{i, rom, u32(l.memory.size()), {}, l.count});
+        auto &cut = l.cuts.emplace_back(Cut{i, rom, u32(l.memoryCount()), {}, l.count});
         std::copy_n(reg, 32, cut.reg.begin());
         l.nextCut = i + sliceCycles;
     }
     l.count[g]++;
+    if (cutsOnly)
+        return l.spans[g][1];
     auto record = l.starts.data() + 3 * size_t(l.startCount++);
     record[0] = u32(g);
     record[1] = i;
@@ -459,7 +467,7 @@ static u64 mref(Op op, u64 x, u64 y) {
         throw std::runtime_error("M op");
     }
 }
-static State execute(const Image &im, u32 lim, Log &l) {
+template <bool cutsOnly = false> static State execute(const Image &im, u32 lim, Log &l) {
     State state;
     state.pc = im.entry;
     auto &reg = state.reg;
@@ -467,23 +475,34 @@ static State execute(const Image &im, u32 lim, Log &l) {
     decoded.resize(im.code.size());
     auto &mem = l.ram;
     mem = load(im);
-    l.rows.reserve(lim);
-    l.memory.reserve(lim);
+    l.cutsOnly = cutsOnly;
+    if constexpr (!cutsOnly) {
+        l.rows.reserve(lim);
+        l.reserve(lim);
+    }
+    l.cuts.reserve((lim + Log::sliceCycles - 1) / Log::sliceCycles);
+    if constexpr (cutsOnly)
+        l.events.reserve(size_t(lim)*3);
+    else
+        l.memory.reserve(lim);
     l.index.assign(im.code.size(), -1);
-    l.reserve(lim);
     u32 left = 0, written = 0;
     for (u32 i = 0; i < lim; i++) {
         u64 pc = state.pc;
-        u32 word = im.fetch(pc);
         u32 rom = u32((pc - im.origin) >> 2);
-        auto &d = decoded[rom];
-        if (d.op == INVALID) {
-            d = decode(word);
-            ++l.fetched;
+        // begin() validates and decodes the entire straight-line run.
+        // A cached interior run needs only a count increment.
+        if (!left) {
+            im.fetch(pc);
+            int g = l.index[rom];
+            if (cutsOnly && g >= 0 && i < l.nextCut && i + l.spans[g][1] <= lim) {
+                ++l.count[g];
+                left = l.spans[g][1];
+            } else
+                left = l.begin(im, rom, i, lim, reg, written);
         }
-        if (!left)
-            left = l.begin(im, rom, i, lim, reg, written);
         --left;
+        const auto &d = decoded[rom];
         u64 x = reg[d.rs1], y = reg[d.rs2], b = d.imm;
         u64 next=pc+4;
         Step s{x,y,0,u32((pc-im.origin)>>2),u32(l.memory.size())};
@@ -493,13 +512,19 @@ static State execute(const Image &im, u32 lim, Log &l) {
             ++l.mCount;
             l.divs += d.op >= DIV && d.op != MULW;
         } else if (d.mem()) {
-            auto &a = l.memory.push();
+            Access a;
             a.addr = x + b;
             int n = d.width();
             require(!(a.addr & (n - 1)), "misaligned data");
             Cell &c = mem[a.addr & ~7ull];
             a.before = c.val;
             a.gap = i - c.ts;
+            if constexpr (cutsOnly) {
+                l.events.push() = u32(a.before);
+                l.events.push() = u32(a.before >> 32);
+                l.events.push() = a.gap;
+            } else
+                l.memory.push() = a;
             c.ts = i + 1;
             l.loads += !d.store();
             int sh = (a.addr & 7) * 8;
@@ -633,19 +658,21 @@ static State execute(const Image &im, u32 lim, Log &l) {
             }
         s.z = z;
         if (d.rd) {
-            if (!(written >> d.rd & 1))
+            if (!cutsOnly && !(written >> d.rd & 1))
                 written = l.widen(written | 1u << d.rd);
             reg[d.rd] = z;
         }
         require(!(next & 3), "misaligned target");
         state.pc = next;
         state.count = i + 1;
-        l.rows.push() = s;
+        if constexpr (!cutsOnly)
+            l.rows.push() = s;
         if (state.halt)
             break;
     }
     l.written = written;
-    l.finish();
+    if constexpr (!cutsOnly)
+        l.finish();
     // Four little-endian output words at the guest I/O page.
     for (int i = 0; i < 4; ++i) {
         auto v = mem[0x300000 + 8 * i].val;
@@ -654,4 +681,7 @@ static State execute(const Image &im, u32 lim, Log &l) {
     return state;
 }
 
+[[maybe_unused]] static State execute_cuts_only(const Image &im, u32 lim, Log &log) {
+    return execute<true>(im, lim, log);
+}
 #endif

@@ -131,7 +131,9 @@ struct Bus {
 #ifndef CHECK_ONLY
         {
             pairs = std::make_unique<Shared<Pair>>(cap.end + K);
+#ifndef RV_DISCRETE
             std::fill_n(pairs->p, pairs->n, Pair{});
+#endif
             int size = s.bus * K;
             work = std::make_unique<Workspace>(size);
             auto &ws = *work;
@@ -240,6 +242,14 @@ struct Bus {
                 leaves[0].y = leaves[0].y + F::one();
             if (fault == "mport")
                 (*pairs)[0] = {};
+#ifdef RV_DISCRETE
+            if (resident && cap.bits) {
+                ws.top = 2;
+                cap.deviceTree = ws.tree.b;
+                cap.devicePairs = pairs->b;
+                deviceRanges.push_back({size_t(cap.base), size_t(2*cap.size)});
+            } else if (!cap.bits) ws.top = 2*size;
+#endif
             ws.root(size);
             if (fault == "cap") {
                 require(cap.bits > 0, "control needs a tree cap");
@@ -257,6 +267,9 @@ struct Bus {
         F actual{};
 #ifndef CHECK_ONLY
         gkr.run(b, fault, [&] { cap.start(b, gkr, work->tree.p, pairs->p); }, *work);
+#ifdef RV_DISCRETE
+        cap.deviceTree = cap.devicePairs = nil;
+#endif
         work.reset();
         for (int i = 0; i < int(gkr.products.size()); i++) {
             auto &[a, d] = gkr.products[i];
@@ -300,8 +313,8 @@ struct Bus {
             }
             void device(Buf dst) const {
 #ifdef RV_DISCRETE
-                dst->prepare(false, false);
-                driver(cuMemcpyDtoD(dst->device, list.b->device, list.size()));
+                dst->prepare(false);
+                driver(cuMemcpyDtoDAsync(dst->device, list.b->device, list.size(), nullptr));
 #else
                 memcpy(dst.contents, list.p, list.size());
 #endif

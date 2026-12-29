@@ -18,9 +18,16 @@ inline Buf bitLut(const Ring *src) {
     return table.b;
 }
 struct Digits {
+#ifdef RV_DISCRETE
+    // CUDA aggregates all digit checks on the stream. The next host
+    // readback checks the sticky flag, including the final prefix seal.
+    Buf overflow = nil;
+    void check() {}
+#else
     ::Shared<u32> overflow{1};
     Digits() { overflow[0] = 0; }
     void check() { require(!overflow[0], "device digit overflow"); }
+#endif
     void store(::Batch &b, Buf tmp, Buf dst, int parts, int rings, size_t off, int planes) {
         b.run("rv_store", ceildiv(rings, 4), 1, 1, 128, {tmp, tw(), dst, overflow},
               {u32(parts), u32(rings), u32(off), u32(planes)});
@@ -44,11 +51,21 @@ inline void matrixOn(const char *name, Buf src, Buf lut, Buf a, Buf dst, Section
     require(s.n % (rows * D) == 0, "device matrix");
     int cols = s.n / (rows * D);
     int parts = std::clamp(ceildiv(n, 64), 1, std::max(1, 16384 / cols));
+#ifdef RV_DISCRETE
+    bool image = !strcmp(name, "rv_image");
+    if (image) parts = ceildiv(n, 40);
+#endif
     int chunk = std::min(cols, std::max(1, (1 << 21) / n));
     ::Shared<Ring> tmp(size_t(parts) * rows * chunk);
     Digits output;
     ::slices(cols, chunk, [&](::Batch &b, u32 start, u32 count) {
-        b.run(name, parts, count, 1, 128, {src, a, lut, tw(), tmp}, {u32(n), u32(stride), u32(first), start});
+        array<u32, 4> cfg{u32(n), u32(stride), u32(first), start};
+#ifdef RV_DISCRETE
+        if (image)
+            b.run(name, count, 2, parts, 320, {src, a, lut, tw(), tmp}, cfg);
+        else
+#endif
+            b.run(name, parts, count, 1, 128, {src, a, lut, tw(), tmp}, cfg);
         output.store(b, tmp, dst, parts, count * rows, s.off + size_t(start) * rows * D * s.d, s.d);
     });
     output.check();

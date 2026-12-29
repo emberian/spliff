@@ -56,6 +56,29 @@ struct Cap {
         });
         b.g.data.io(true, data.off, dst.data(), dst.size());
     }
+#ifdef RV_DISCRETE
+    Buf deviceTree = nil, devicePairs = nil;
+    Pair startDevice() {
+        int n = 256 + size/256;
+        Shared<Pair> axes(n+1), partial(size/128);
+        auto fill = [&](int offset, span<const F> g, span<const F> e) {
+            auto w = build_eq_fp3(g), v = build_eq_fp3(e);
+            for (size_t i=0; i<w.size(); ++i)
+                axes[offset+i] = {w[i], v[i]};
+        };
+        fill(0, span(gate).first(8), span(edge).first(8));
+        fill(256, span(gate).subspan(8), span(edge).subspan(8));
+        axes[n] = {weight, rho};
+        Batch batch;
+        batch.run("rv_capstart", size/128, 1, 1, 128, {deviceTree, axes, devicePairs, partial},
+                  {u32(size), u32(base), u32(n)});
+        batch.wait();
+        Pair at{};
+        for (size_t i=0; i<partial.n; ++i)
+            at = at + partial[i];
+        return at;
+    }
+#endif
     void start(Sheet &b, Gkr &gkr, const Pair *tree, Pair *pairs) {
         if (!bits)
             return;
@@ -67,6 +90,10 @@ struct Cap {
             edge.push_back(gen.field());
         }
         Pair at{};
+#ifdef RV_DISCRETE
+        if (deviceTree) at = startDevice();
+        else
+#endif
         if (b.w.prove) {
             V w = build_eq_fp3(gate), e = build_eq_fp3(edge);
             array<Pair, 32> sums{};
