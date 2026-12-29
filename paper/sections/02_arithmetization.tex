@@ -1,0 +1,163 @@
+\section{Positive-cone integer arithmetization}\label{sec:arith}
+
+A chunk is a straight-line program with input ports, witness slots and output ports. A public description fixes their order, dimensions and padding. Let $w\in\Z^M$ be the stored column, $p$ the public data, and
+\begin{equation}\label{eq:aff}
+ v=Lw+Bp+c\in\Z^N
+\end{equation}
+the virtual rows. The matrices specify linear maps. The implementation evaluates a directed acyclic graph (DAG) without expanding a dense matrix. A \emph{cone row} asks that one coordinate of $v$ be a bit. A \emph{stored bit} is a position of $w$ that takes a binary value in an honest execution. Its Booleanity must follow from constraints even though extraction initially gives only an integer.
+
+\subsection{A compiler invariant}
+
+Define $b(z)=z(z-1)$. Consecutive integers have even product, and no integer lies strictly between zero and one. Consequently
+\begin{equation}\label{eq:defect}
+ b(z)\in 2\Z_{\geq0},\qquad b(z)=0\iff z\in\B .
+\end{equation}
+A bit violation therefore costs at least two. For affine rows $v_i$ and affine integer residuals $d_j$ that must vanish, take
+\begin{equation}\label{eq:cone}
+ E(w;p)=\sum_i b(v_i)+\sum_j d_j^2 .
+\end{equation}
+Every summand is nonnegative. Zero forces all predicates simultaneously. We use \emph{positive cone} for closure under addition and nonnegative integer scaling. This property need only hold on integer points. Squared equalities can be kept as a separate block. Alternatively $b(2d)=0$ forces $d=0$ for integral $d$.
+
+Primary private inputs receive Boolean rows. Public bits are decoded canonically and any stored copy must equal the corresponding port. The compiler maintains an environment of affine expressions known to be bits when all preceding rows pass. A copy, permutation, rotation, fixed shift with fill, or complement $1-x$ needs no new witness position. The inference for general affine combinations is more limited. Even $x+y$ can be two. For disjoint bits it is their OR, and for unrestricted bits a carry recovers their parity.
+
+\lead{AND and full addition.}
+Given upstream bits $x,y$, allocate an integer $z$ and emit just the row $u=x+y-2z$. Of the consecutive integers $x+y$ and $x+y-1$, exactly one is even. Requiring $u$ to be a bit forces $z=\lfloor(x+y)/2\rfloor=xy$. It simultaneously supplies $u=x\oplus y$. This is the complemented parity gadget of Williams and Xi \cite{wx}. With a third upstream bit $t$, replace $x+y$ by $x+y+t$. The sum belongs to $[0,3]$, so the same argument gives the majority bit $z$ and the three-way parity $u$. The carry has been certified without emitting $b(z)$.
+
+Without the upstream invariant, $(x,y,z)=(2,0,1)$ passes the AND parity row even though $z\ne xy$. In \eqref{eq:cone} the compiler can remove repeated input checks exactly when an earlier step established the precondition. An output may feed any number of later gates, since induction proves its value once.
+
+\subsection{A two-row five-input skip adder}\label{sec:skip}
+
+Take up to five $d$-bit words with unused inputs set to zero. At bit $j$ define the population
+\[
+ s_j=\sum_{i=1}^{5}x_{i,j}+l_{j-1}+h_{j-2},
+ \qquad l_{-1}=h_{-1}=h_{-2}=0 .
+\]
+The high carry travels two positions. Store $l_j,h_j$ and emit exactly two rows,
+\begin{equation}\label{eq:skip}
+ l_j,\qquad u_j=s_j-2l_j-4h_j .
+\end{equation}
+Assume the earlier carries have been certified. Then $0\le s_j\le7$. If both rows pass,
+\[
+     -3\le s_j-2l_j-u_j=4h_j\le7 .
+\]
+The only multiples of four in this interval are zero and four. Thus $h_j$ is a bit, and uniqueness of the three binary digits yields
+\[
+ (u_j,l_j,h_j)=
+ (s_j\bmod2,\ \lfloor s_j/2\rfloor\bmod2,\ \lfloor s_j/4\rfloor).
+\]
+Conversely these digits satisfy both rows of \eqref{eq:skip}. This equivalence justifies dropping $b(h_j)$ even though $h_j$ remains in the commitment.
+
+Multiplying by $2^j$ and summing cancels each incoming low and high carry against its earlier outgoing occurrence. The remaining boundary term is
+\[
+ 2^d(l_{d-1}+h_{d-2})+2^{d+1}h_{d-1}.
+\]
+The low word therefore represents addition modulo $2^d$. To certify a nonwrapping sum, retain and check the top carries too. For example, $s_j=7$ forces $(u_j,l_j,h_j)=(1,1,1)$. Routing both carry bits to $j+1$ would lose weight here. A sixth operand also changes the premise, since the upper bound could reach eight.
+
+\lead{From local uniqueness to a circuit.}
+For a fixed assignment to the primary ports, traverse the DAG in order. At each step the preceding argument gives exactly one extension of the stored values and their virtual outputs. Induction gives a unique honest column. Conversely, zero total energy implies every emitted row passes by \eqref{eq:defect}. The same induction identifies every coordinate with its honest value. Requiring each public output residual to vanish gives precisely the claimed computation. Existential private inputs can be handled separately for each allowed assignment. For a well-formed circuit $D$ with distinct input identifiers, the mechanized equivalence in \cref{tab:lean} is
+\[
+  (\exists w\in\Z^M,\ Lw+c\in\B^N)
+  \iff (\exists e,\ D(e)=1).
+\]
+Here $D(e)=1$ denotes acceptance in Boolean environment $e$. The compiler emits $(L,c)$ and a witness generator maps each accepting environment to a satisfying integer vector. In reverse, reading input slots recovers an environment whose generated witness agrees on every stored coordinate. Using a virtual affine expression as a Boolean operand requires a proof that it implements its stated semantics. The DAG constructor for the skip adder consumes five bits. The local digit lemma above also covers the total with both incoming carries.
+
+For an equality with residual $d$, the compiler emits $2d$ and $-2d$. Both are bits exactly when $d=0$, without any range assumption on $d$. The symmetric pair is a compiler convention. Either even row alone suffices over $\Z$. These rows cost no witness slots. The specialized SHA schedule below accounts for public ties separately. A decoder or optimizer changing the DAG still needs its own semantic justification.
+
+\begin{table}[t]
+\caption{Accounting for one SHA-256 compression. Each unit in the middle column is a 32-bit word. Stored bits and pruned cone rows have equal counts in this schedule.}\label{tab:sha}
+\centering\small
+\begin{tabularx}{\columnwidth}{@{}Yrr@{}}
+\toprule
+Component & Words & Rows\\\midrule
+Chaining value and block & $8+16$ &768\\
+Expansion, two small sigmas & $48\cdot2$ &3,072\\
+Expansion, skip additions & $48\cdot2$ &3,072\\
+Rounds, two large sigmas & $64\cdot2$ &4,096\\
+Choice and majority & $64\cdot3$ &6,144\\
+Five-input round addition & $64\cdot2$ &4,096\\
+Three ordinary additions & $64\cdot3$ &6,144\\
+Feed-forward & $8$ &256\\\midrule
+Total & 864 &27,648\\
+\bottomrule
+\end{tabularx}
+\src{Each word contributes 32 rows. The count includes input Booleanity and excludes public equality checks. See \cref{sec:circuit} for the independent wiring certificate.}
+\end{table}
+
+\subsection{Hash and permutation layouts}
+
+In SHA-256 \cite{sha} each schedule expansion uses two three-input parities and a four-operand skip addition. Each round computes choice as the sum of the mutually exclusive products $ef$ and $(1-e)g$. A three-input gate yields majority. The public round constant fits directly in the fifth slot of the first round addition. Keeping $b(h_j)$ for the 48 schedule and 64 round additions would append $(48+64)32=3,584$ rows, giving 31,232. Adding the round constant in a separate step instead increases the \emph{stored} height by $64\cdot32$ to 29,696. The two baselines answer different questions.
+
+The 27,648 by 27,648 map in \cref{tab:sha} is triangular in dependency order. The equations defining temporary variables have a unitriangular left-hand side when each definition is moved to the left with coefficient one. After substitution, the witness-to-row map $L$ has pivots $1,-2,-4$. Calling $L$ itself unitriangular over $\Z$ would incorrectly imply an integral inverse. The digit arguments supply divisibility on valid rows.
+
+SIMON128/128 \cite{simon} uses 68 rounds on two 64-bit halves. Per lane, one AND combines two rotations. A three-way parity combines that product, a third rotation and the opposite half. A fixed key bit may complement the result. Public plaintext enters \eqref{eq:aff} as an offset. This gives $68\cdot64\cdot2=8,704$ stored bits. Charging the 128 input bits as witness positions instead gives an 8,832-bit layout. Neither fixture proves a secret key schedule.
+
+\subsection{Static and secret lookup tables}
+
+\lead{Public bit table.}
+Pad a table to $H^2$ entries, mark the valid address range, and reshape it as $X\in\B^{H\times H}$. Use a selector $r$ of length $2H$ indexed by row and claimed bit $(a,o)$, and a selector $c'$ of length $H$ indexed by column $j$. For an integer vector $z$ put
+\[
+ \Psi(z)=\sum_i b(z_i)+2\Big(\sum_i z_i-1\Big)^2 .
+\]
+It vanishes exactly on unit selectors. Also $\norm z_2^2\le\Psi(z)+1$, since for $s=\sum z_i$ the difference is $(s-1)(2s-3)\ge0$ on integers. Define $J_X[(a,o),j]=[o\ne X_{a,j}]$. The Williams--Xi test \cite{wx} is
+\begin{align}
+ D&=\Psi(r)+\Psi(c'),\nonumber\\
+ \Lambda(r,c')&=(2H+1)D+2r\tp J_Xc'.\label{eq:lookup}
+\end{align}
+Exactly $H^2$ entries of $J_X$ are one. Cauchy--Schwarz and the arithmetic-geometric mean bound the absolute cross term by $H(D+2)$. For nonzero $D$, evenness gives $\Lambda\ge(H+1)D-2H\ge2$. At $D=0$ it is twice the selected mismatch. Together with fixed dimensions, the linear ties
+\[
+ \mathrm{addr}=H\sum_{a,o}a r_{a,o}+\sum_j j c'_j,
+ \qquad \mathrm{out}=\sum_{a,o}o r_{a,o}
+\]
+identify the claimed read. For many reads, enforce each selector sum individually or retain its square. One global sum permits compensating errors. The exact vector lengths are part of the statement, since an unchecked extra one-hot position would lack an address.
+
+This costs $3H$ selector slots. A selector indexed by a whole $d$-bit output would introduce a factor $2^d$ on the row side. Parallel bit lookups repeat checks and require consistent addresses. For many wide reads we instead use a read-only memory table with authenticated initial contents. A general bilinear lookup also changes the Gram kernel. Cross terms between two queries require both orientations of $J_X$, whereas ordinary binary rows use one population count.
+
+\lead{A secret four-input gate.}
+For a hidden truth table $T_g\in\Z^{16}$ and $r\in\Z^{32}$, write $r_{k,o}=r_{2k+o}$. With the table included among the variables, define the quadratic test
+\begin{align}
+ D_s&=\Psi(r)+2\sum_k b(T_{g,k}),\nonumber\\
+ M_s&=\sum_k\left[r_{k,1}(1-T_{g,k})+r_{k,0}T_{g,k}\right],\nonumber\\
+ \mathcal E_{\mathrm{secLUT}}(T_g,r)&=20D_s+2M_s.\label{eq:secret}
+\end{align}
+The mismatch vector paired with $r$ has squared norm $16+2\sum_k b(T_{g,k})$. Hence
+\[
+ 2|M_s|\le\norm r_2^2+16+2\sum_k b(T_{g,k})\le17+D_s .
+\]
+If $D_s>0$, the energy is at least $19D_s-17>0$. Otherwise it is twice a single Boolean mismatch. This proves nonnegativity and the asserted zero set. The four address bits and result are linear functions of the selected pair. Repeated uses must refer to one bound table. Function privacy additionally needs hiding and a public layout that does not identify the function.
+
+\subsection{A two-challenge memory bus}\label{sec:bus}
+
+For mutable memory, the desired predicate relates different rows. We describe how a sorted-trace memory check can hide the log. The execution receipts in \cref{sec:apps} disclose the log and let the verifier perform the scans. Take execution records $(a,t,v,w)$ with $w=1$ for writes and unique times in $[0,2^{W_t})$. A second array orders the same records by address and time. Primes on variables below denote this sorted array.
+
+\lead{Address and time.}
+For adjacent records allocate an address equality bit $s_i$ and $W_a$ bits of an unsigned integer $u_i$. Enforce
+\[
+ a'_{i+1}-a'_i=u_i+1-s_i,\qquad s_i+u_{i,b}\in\B .
+\]
+When $s_i=1$ every digit of $u_i$ vanishes. When $s_i=0$ the address increases. This equivalence matters because $s_i$ enables value propagation. For time, range-check
+\[
+     t'_{i+1}-t'_i+2^{W_t}(1-s_i)-1
+\]
+as an unsigned $W_t+1$ bit number. The additional bit admits the largest valid increase across an address change. Within an address the expression forces strict time increase.
+
+\lead{Initialization and value flow.}
+In zero-initialized memory the first record must satisfy $(1-w'_0)+v'_{0,b}\in\B$ for each value bit. For later records put $d_i=1-w'_{i+1}$ and compute $s_i d_i$ by the AND gadget. Constrain a single shared carry $t_b$ by
+\[
+ d_i+v'_{i+1,b}-2t_b\in\B,\qquad
+ s_i d_i+v'_{i,b}-2t_b\in\B .
+\]
+A write leaves the new value free. A read at a new address returns zero. A read at the same address returns the preceding value. For an initialized image, substitute the verified initial value at the first read of each address, or include explicit initialization records. This is essential for code and read-only data.
+
+\lead{Permutation and running products.}
+Use a separate prime $p$ and $\mathbb E=\F_{p^3}$. Encode every wide coordinate injectively, for example by two 32-bit limbs for a 64-bit value when $p>2^{32}$. Bind both arrays first. Draw $\zeta$ and independent $\gamma_i$ in one round, and form a factor
+\[
+ f=\zeta+a+\gamma_1t+\gamma_2v_{\rm lo}
+              +\gamma_3v_{\rm hi}+\gamma_4w
+\]
+for each record, splitting the address too if necessary. Distinct multisets give distinct formal products by unique factorization into monic linear factors. For $T$ records, equal evaluations of unequal products cost at most $T/|\mathbb E|$ in probability. At $T=2^{20}$ and $p=2^{61}-1$ the corresponding quadratic extension gives only about 102 bits for this test. The cubic field gives about 163.
+
+Bind running products $P_0=1,\ P_{i+1}=P_i f_i$ for both traces and compare endpoints. A second challenge $\rho$ checks a committed recurrence by
+\[
+       \sum_{i=0}^{T-1}\rho^i(P_{i+1}-P_i f_i)=0.
+\]
+For a fixed nonzero residual vector the error is at most $(T-1)/|\mathbb E|$ per chain. Separate challenges or separated exponent ranges keep the two tests distinct. These are field identities with an explicit error budget. The integer positivity argument does not apply to them. A hidden bus also needs authenticated product openings. In the public VM receipts the receiver regenerates factors and scans from the disclosed log, avoiding that last proof obligation. Hotwire \cite{hot} instead links unordered tables through one-hot pointers to positions, instructions and memory. Its logarithmic soundness dependence on trace size avoids the linear degree factor here, at the price of checking the pointer representation.

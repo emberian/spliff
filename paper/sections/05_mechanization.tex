@@ -1,0 +1,145 @@
+\section{Mechanized guarantees and their scope}\label{sec:lean}
+
+The mechanization connects three representations of a claim. An accepted byte string decodes to an accepting transcript. Extraction turns a family of transcripts into integer witnesses or an explicit exception. The compiler then recovers Boolean inputs from satisfying witnesses. Only the middle implication needs the supplied forks and reference pairs of \cref{thm:lift}. \Cref{tab:lean,tab:red} identify the precise statements behind these steps and the associated counting bounds.
+
+\begin{table*}[tp]
+\caption{Kernel-checked statements grouped by module in the \textsf{PositiveConeGram} namespace. The affine extraction and byte verification results use the same compiler.}\label{tab:lean}
+\footnotesize
+\renewcommand{\arraystretch}{1.08}
+\renewcommand{\code}[1]{{\footnotesize\nolinkurl{#1}}}
+\begin{tabularx}{\textwidth}{@{}l p{.447\textwidth} Y@{}}
+\toprule
+Module & Declaration & Scope\\\midrule
+\multirow{7}{*}{\module{Gates}}
+ &\code{boolDefect_eq_zero_iff} & Exact zero set on all integers.\\
+ &\code{topological_and_one_row_iff} & AND and parity given upstream bits.\\
+ &\code{topological_full_adder_one_row_iff} & Three upstream bits give carry and sum.\\
+ &\code{five_input_skip_adder_two_row_complete} & Honest digits exist for every total in $[0,7]$.\\
+ &\code{five_input_skip_adder_two_row_iff} & Unique digits from the two tests in \eqref{eq:skip}.\\
+ &\code{lambdaLookup_eq_zero_iff} & One-hot selectors and matching pairs.\\
+ &\code{memCheck_cone_no_teleport_iff} & Address step with Boolean slack digits.\\\midrule
+\multirow{5}{*}{\module{SchwartzZippel}}
+ &\code{gram_zero_prob_theorem_2_1} & Both finite counting bounds in \cref{thm:gram}.\\
+ &\code{gram_zero_tight_offdiag_2x2} & Exact count when the alphabet contains zero.\\
+ &\code{int8_sym_tau17_k64_lt_2neg128} & $K=64$, $s=255$, $\tau=17$.\\
+ &\code{int8_sym_tau18_k256_lt_2neg128} & $K=256$, $s=255$, $\tau=18$.\\
+ &\code{int16_sym_tau9_k256_lt_2neg128} & $K=256$, $s=65{,}535$, $\tau=9$.\\\midrule
+\multirow{8}{*}{\module{Extraction}}
+ &\code{honest_gram_fold_complete} & Completeness assuming the projection passes.\\
+ &\code{denominator_clear_over_Z} & Norm bound lifts a congruence to equality.\\
+ &\code{extracted_lift_unique_or_msis} & Different lifts imply a bounded collision.\\
+ &\code{gram_fold_soundness_or_msis} & Homogeneous extraction given short lifts.\\
+ &\code{two_outer_roots_preserve_quantifier_order} & Equal components or a compression collision.\\
+ &\code{gram_fold_wire_boolean_soundness_or_msis} & Wire conclusion for a given rewind family.\\
+ &\code{affine_gram_fold_soundness_or_msis} & Common affine offset and folded constant.\\
+ &\code{profileB3_certified}, \code{profileB4_certified} & Arithmetic predicates for \cref{tab:profiles}.\\\midrule
+\multirow{4}{*}{\module{Falsifiers}}
+ &\code{tooth1_half_integer_cone_collapse_delta2} & Numerator identity and even-challenge fixture.\\
+ &\code{tooth2_modular_wraparound_without_projection} & Modular equality can lose an integer defect.\\
+ &\code{tooth3_omitting_v6_linear_tie_breaks_soundness} & The remaining checks allow a wrong sum.\\
+ &\code{tooth4_composite_rns_12289_coprimality_failure} & Concrete nonunit in the three-prime system.\\\midrule
+\multirow{9}{*}{\module{Composition}}
+ &\code{streaming_bit_reset_sound_and_shrinks} & Decomposition and Gram recombination.\\
+ &\code{reset_expands_at_k64_k256} & Explicit expansion inequalities.\\
+ &\code{leaf_contraction_and_transpose_tie_lift} & Integer transpose, scalar lift and bilinear count.\\
+ &\code{zk_masked_gram_sound_or_msis} & Extraction with a reference mask.\\
+ &\code{countVec_inhomog_quad_symm_nonzero_le} & One quadratic test with lower-degree terms.\\
+ &\code{zk_full_rank_additive_hiding} & Modular and interior translations.\\
+ &\code{tooth5_rank1_blinding_nullspace_leak} & A pivot gives an unmasked direction.\\
+ &\code{deferred_genesis_matrix_batch_sound} & Fixed key and independent weights.\\
+ &\code{secLut_eq_zero_iff} & Secret table, selector and selected bit.\\
+\midrule
+\module{TopLevel}
+ &\code{two_row_zero_pin_iff} & Symmetric pin over unrestricted integers.\\
+ &\code{compileDag_complete} & Generate an honest witness.\\
+ &\code{compileDag_sound_over_Z} & Reconstruct every slot from the input slots.\\
+ &\code{compileDag_sat_iff} & Equivalence under both DAG premises.\\
+ &\code{tooth_unconstrained_and_inputs_unsound} & Parity alone needs upstream bits.\\
+\addlinespace[2pt]
+ \quad\emph{Projection} &\code{exists_coord_abs_ge_of_sq_ge} & Large squared norm gives a large coordinate.\\
+ &\code{rademacher_row_tail_bound} & Sign reflection over the integers.\\
+ &\code{rademacher_proj_tail_bound} & Independent sign rows, strict threshold.\\
+ &\code{binary_mod_row_tail_bound} & Toggle a bit in a modular row.\\
+ &\code{binary_mod_proj_tail_bound} & Uniform binary matrices under \eqref{eq:binaryhead}.\\
+ &\code{proj_hom_implies_small_or_badProj_or_msis} & Short lifts or an explicit exception.\\
+ &\code{closed_affine_gram_soundness} & Affine extraction through DAG evaluation.\\
+ &\code{closed_world_k256_r256_tau18_lt_2neg128} & Kernel arithmetic for \eqref{eq:closed}.\\
+\addlinespace[2pt]
+ \quad\emph{Bytes} &\code{decode_encode_roundtrip} & Inverse on admissible lengths and ranges.\\
+ &\code{int8_byte_rejection_unbiased} & Unique accepted byte per challenge.\\
+ &\code{verifyProofBytes_rejects_trailing_and_noncanonical} & Suffix, negative zero and residue checks.\\
+ &\code{verifyProofBytes_honest_accepts} & Acceptance given ranges, norms and draws.\\
+ &\code{verifyProofBytes_sound_or_msis_or_bad_event} & Recover the two roots and affine alternatives.\\
+\addlinespace[2pt]
+ \quad\emph{Privacy} &\code{hvzk_interior_box_pointwise_uniform} & Identical mass on the common interior.\\
+ &\code{count1DMaskOutsideInterior_le} & Count excluded masks per coordinate.\\
+ &\code{hvzk_box_mask_tv_bound} & Exact rational bound on exterior mass in \eqref{eq:box}.\\
+ &\code{tooth_unmasked_or_rank1_distinguishable} & A linear statistic separates two secrets.\\
+ \quad\emph{Fixture} &\code{katDag_wf_and_distinct} & The fixture meets both DAG premises.\\
+ &\code{kat_byte_verifier_suite} & Evaluate honest and modified proofs.\\
+\bottomrule
+\end{tabularx}
+\end{table*}
+
+\begin{table*}[t]
+\caption{Mechanized sampling and application results. The left column belongs to the \textsf{SecurityReduction} namespace and the right to \textsf{Gadgets}, both under \textsf{PositiveConeGram}. Each group identifies the predicate used in the indicated argument.}\label{tab:red}
+\centering\footnotesize
+\begin{tabularx}{\textwidth}{@{}Y@{\hspace{1.8em}}Y@{}}
+\toprule
+\textbf{Projections and challenge supply (\cref{sec:strict})} &\textbf{Polynomial carries (\cref{sec:osaka})}\\
+\redproof{honest_bin1_variance_and_fourth_moment}&\gadgetproof{polyCarryMul_polynomial_identity}\\
+\redproof{honest_bin1_markov_and_multicolumn_nonvacuous}&\gadgetproof{polyCarryMul_sound_over_Z}\\
+\redproof{honest_completeness_with_salt_liveness}&\gadgetproof{polyCarryMul_complete}\\
+\redproof{xof_int8_squeeze_unbiased_and_live}&\gadgetproof{polyCarryMul_coeff_bound_lifts_from_mod_p}\\
+\textbf{Independent restarts and mask reuse (\cref{sec:zk})}&\gadgetproof{polyCarryMul_profiles}\\
+\redproof{hvzk_restart_loop_live_and_unbiased}&\gadgetproof{polyCarryMul_root_bound}\\
+\redproof{tooth6_stale_round1_restart_skew}&\gadgetproof{polyCarryMul_width_witnesses}\\
+&\textbf{Optimality certificates (\cref{sec:opt})}\\
+\textbf{Row forks and extraction (\cref{sec:fold})}&\gadgetproof{kkt_auction_global_welfare_iff}\\
+\redproof{heavy_row_coordinate_fork_bound}&\gadgetproof{tooth_suboptimal_fill_rejected}\\
+\redproof{simultaneous_k_row_heavy_fiber_bound}&\gadgetproof{chvatal_gomory_divisions_complete}\\
+\redproof{pre_J_rational_pinning_or_msis}&\gadgetproof{chvatal_gomory_cut_valid_over_Z}\\
+\redproof{bin1_disjoint_coset_fractional_clearing}&\textbf{Replicated shares (\cref{sec:ratchet})}\\
+\redproof{unconditional_clt_free_gram_soundness}&\gadgetproof{replicated_single_worker_uniform}\\
+\textbf{Strict profiles (\cref{sec:strict})}&\gadgetproof{tooth_two_worker_views_reconstruct}\\
+\redproof{profileB3_strict_certified}&\gadgetproof{replicated_gram_cycle_identity}\\
+\redproof{profileB4_strict_certified}&\gadgetproof{replicated_gram_of_shares}\\
+&\gadgetproof{replicated_binary_gram_exact}\\
+\bottomrule
+\end{tabularx}
+\end{table*}
+
+\subsection{What the kernel checks}
+
+The eight modules and their root contain 16,548 lines of Lean 4.37.1, including 4,059 in \textsf{TopLevel}. The proofs use no Mathlib, placeholders or native decision procedures. The root checks the transitive axiom dependencies of 237 distinct declarations, including 70 from \textsf{TopLevel}, 18 from the finite reduction and 30 from the application module. A second pass checks all 2,349 theorem constants, including private proofs and generated equations. It permits only \code{propext}, \code{Classical.choice} and \code{Quot.sound}. The two profile certificates, three width inequalities and \eqref{eq:closed} have empty lists. Evaluating a proposition with \code{decide +kernel} can still use standard axioms through definitions on which the proposition depends. The byte suite below illustrates this distinction.
+
+For the probability bounds, a list of distinct integers and a tuple length specify the sample space. The proofs count successful tuples and compare fractions by cross multiplication. A nonzero minor justifies eliminating two coordinates in the kernel count. The finite sum of \cref{thm:gram} uses the integer numerator
+\[
+           (s-1)+2s(s^\tau-1)
+\]
+over $(s-1)s^{2\tau}$. There is no floating-point rounding in the three strict inequalities in \cref{tab:lean}. Interpreting a count as a probability requires an actual uniform sampler. Interpreting a bound for fixed $D$ after Fiat--Shamir additionally requires the prefix argument.
+
+\subsection{From a byte string to a Boolean environment}
+
+The encoder and decoder use a versioned \code{PCGF} prefix, dimensions and modulus, then $u_1,C,Y,u_2,G,Z$ in order. Both matrices and vectors have prescribed lengths. Residues must be below $q$. Signed values use a sign byte and eight magnitude bytes. The scalar decoders reject negative zero and out-of-range residues. Appending any nonempty suffix to a decodable proof makes the decoder and verifier reject. Honest acceptance assumes successful challenge expansion, valid ranges, satisfying environments and bounds on witness and projection norms.
+
+For the known-answer test (KAT), two assignments enter a three-input DAG with a complement, AND, full adder, skip adder and public pin. Seven stored bits produce nine rows. At $K=\tau=2$ and $q=65{,}537$, the test stream includes a rejected byte. The kernel evaluates the prover and verifier directly. The 279-byte proof passes. Changing $C$, $Y$, one off-diagonal of $G$ or $Z$ causes rejection, as does appending a byte. Recomputing $u_2$ after altering $G$ exercises the symmetry check beyond the hash comparison. The dependency list for this test contains all three permitted axioms. The device receipts in \cref{sec:hardware} use a different schema and projection.
+
+\subsection{Finite reductions and application predicates}\label{sec:reduction}
+
+The left column of \cref{tab:red} separates sampling from extraction. The honest moment bound gives a nonempty set of passing projections. The retry theorem takes a failure fraction as input. Each fiber of size $h$ contributes $h(h-1)$ ordered distinct accepting pairs, with a union bound over $K$ coordinates. The homogeneous extraction theorem takes forks with denominator one. None of these statements provides adaptive oracle access or forks for the affine byte verifier.
+
+\lead{Application predicates.}
+For two $l$-limb operands in radix $b$, honest carries are below $lb$. If the verifier allows carries in $[0,H)$, then $2(lb^2+bH)<p$ suffices to lift coefficient equalities modulo $p$. For prime $p$, a false product can then pass at most $2l-1$ distinct evaluation points. This counts roots of one polynomial, independently of the sumcheck implementation. The implementation must still tie the coefficients to the committed digits. \Cref{sec:ratchet,sec:opt} apply the share and optimality results in the same table.
+
+\subsection{Negative statements as specification tests}
+
+The examples of \cref{sec:teeth} have different strengths. The test omitting (V6) meets the other six acceptance checks. The modular example establishes only an arithmetic obstruction. Likewise the transpose result proves the integer identity for arbitrary weights, a scalar lifting rule and a finite bilinear count. It leaves the extension-field decoder and kernel implementation unchecked.
+
+The masked extraction theorem admits an inhomogeneous discrepancy. \Cref{tab:lean} includes a count for one quadratic with lower-degree terms. The interior calculation in \cref{sec:zk} covers only the response. A proof about the verifier's entire view would also need the commitments, challenge stream and retries.
+
+\subsection{From circuit descriptions to implementations}\label{sec:circuit}
+
+A shared circuit error can survive agreement between a scalar interpreter and a packed prover. An independent C++ and Python certificate therefore checks the source DAGs for Apple, AMD and NVIDIA. It recovers every ordered source and output index, expands the operators independently, and matches canonical digests including the ties. It checks all 36,352 cone rows against the local inference rules. The circuit check also reconstructs the SHA constants and the SIMON test key schedule, matches the wiring, and verifies the weighted slice equations for 312 SHA word additions.
+
+For SHA the expanded matrix has 4,352 pivots of $+1$, 19,712 of $-2$ and 3,584 of $-4$. Thus $|\det L|=2^{26{,}880}$. For SIMON every pivot is $-2$, giving $2^{8{,}704}$. The SHA cone by itself admits $2^{768}$ witnesses, one extension of each possible input bit string. The 768 input ties restore uniqueness for a given input. The 256 output ties then admit just the correct compression result. SIMON takes its 128 input bits through the offset and has 128 output ties. This is a source-level check of the integer operators. Its trusted base includes the certificate programs, and it does not verify the compiled kernels in Lean.

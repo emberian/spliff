@@ -1,0 +1,87 @@
+\documentclass[10pt,twocolumn]{article}
+\usepackage[letterpaper,left=.85in,right=.85in,top=.8in,bottom=.8in,
+  columnsep=.26in,headheight=13pt,headsep=14pt,footskip=24pt]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern,microtype}
+\usepackage{amsmath,amssymb,amsthm,mathtools}
+\usepackage{booktabs,tabularx,multirow,graphicx,xcolor}
+\usepackage{enumitem,caption,fancyhdr,titlesec}
+\usepackage{cite,xurl,flushend}
+\definecolor{ink}{HTML}{143650}
+\definecolor{sea}{HTML}{00635F}
+\usepackage[colorlinks=true,linkcolor=ink,citecolor=sea,urlcolor=sea,
+  pdfauthor={},pdftitle={Positive-Cone Integer Arithmetization and Constant-Round High-Arity Gram Folding}]{hyperref}
+\usepackage[capitalize,noabbrev]{cleveref}
+\titleformat{\section}{\large\bfseries\sffamily\color{ink}\raggedright}{\thesection}{.62em}{}
+\titleformat{\subsection}{\normalsize\bfseries\sffamily\color{ink}\raggedright}{\thesubsection}{.6em}{}
+\titlespacing*{\section}{0pt}{12pt plus 2pt}{5pt}
+\titlespacing*{\subsection}{0pt}{9pt plus 2pt}{4pt}
+\captionsetup{font=small,labelfont={bf,sf,color=ink},labelsep=quad,
+  justification=raggedright,singlelinecheck=false,skip=5pt}
+\captionsetup[table]{position=top}
+\raggedbottom
+\pagestyle{fancy}\fancyhf{}
+\fancyhead[L]{\footnotesize\sffamily\color{ink}Positive-cone integer arithmetization}
+\fancyhead[R]{\footnotesize\sffamily\color{ink}High-arity Gram folding}
+\fancyfoot[C]{\small\thepage}
+\renewcommand{\headrulewidth}{0.35pt}
+\renewcommand{\arraystretch}{1.10}
+\setlength{\tabcolsep}{4pt}
+\setlist{leftmargin=*,itemsep=2pt,topsep=4pt,parsep=0pt}
+\setlength{\emergencystretch}{1.25em}
+\setlength{\textfloatsep}{13pt plus 3pt minus 3pt}
+\setlength{\dbltextfloatsep}{13pt plus 3pt minus 3pt}
+\renewcommand{\topfraction}{.93}\renewcommand{\dbltopfraction}{.93}
+\renewcommand{\textfraction}{.06}
+\setcounter{topnumber}{3}\setcounter{dbltopnumber}{2}
+\setcounter{secnumdepth}{2}
+\newcommand{\Z}{\mathbb Z}\newcommand{\F}{\mathbb F}
+\newcommand{\Q}{\mathbb Q}\newcommand{\B}{\{0,1\}}
+\newcommand{\one}{\mathbf 1}\newcommand{\Alpha}{\boldsymbol{\alpha}}
+\newcommand{\tp}{^{\mathsf T}}\newcommand{\norm}[1]{\lVert #1\rVert}
+\newcommand{\gram}{\Pi_{\mathrm{Gram}}}
+\newcommand{\diag}{\operatorname{diag}}\newcommand{\ctr}{\operatorname{ctr}}
+\newcommand{\eqw}{\operatorname{eq}}\newcommand{\rank}{\operatorname{rank}}
+\newcommand{\eps}{\varepsilon}\newcommand{\bc}{B_{\mathrm{col}}}
+\newcommand{\bu}{\beta_{\mathrm{uniq}}}\newcommand{\bs}{\beta_{\mathrm{cons}}}
+\newcommand{\dm}{\Delta_{\max}}
+\newcommand{\code}[1]{{\small\nolinkurl{#1}}}
+\newcommand{\redproof}[1]{\nolinkurl{#1}}
+\newcommand{\gadgetproof}[1]{\nolinkurl{#1}}
+\newcommand{\module}[1]{\textsf{#1}}
+\newcommand{\src}[1]{\par\smallskip{\footnotesize\raggedright\textsf{\color{sea}Note}\enspace #1\par}}
+\newcommand{\lead}[1]{\par\smallskip\noindent\textbf{#1}\enspace}
+\newcommand{\headrow}{\color{ink}\bfseries}
+\newcolumntype{Y}{>{\raggedright\arraybackslash}X}
+\newtheorem{theorem}{Theorem}
+\newcommand{\papertitle}{Positive-Cone Integer Arithmetization and\\ Constant-Round High-Arity Gram Folding}
+\begin{document}
+\twocolumn[%
+\begin{@twocolumnfalse}
+\begin{center}
+{\sffamily\bfseries\fontsize{19}{23}\selectfont\color{ink}\papertitle\par}
+\vspace{5pt}
+{\small\sffamily Research manuscript v3 \enspace$\cdot$\enspace 29 December 2026\par}
+\end{center}
+\begin{list}{}{\leftmargin=16pt\rightmargin=16pt}\item
+\small\noindent\textbf{\color{sea}Abstract}\enspace
+For an integer $z$, the defect $z(z-1)$ vanishes exactly on bits and is otherwise positive. We compile a Boolean circuit into affine integer forms so that one unweighted sum of defects checks all its gates. A five-input adder needs two such forms per bit position. Across repeated executions, the prover computes a Gram matrix while the forms are still packed bits, then folds the columns with short scalar challenges. The off-diagonal equations give a finite error bound for this two-challenge protocol. Given accepting row forks and pre-projection references, a Lean proof traces byte verification to satisfying circuit inputs or one of four explicit exceptions. The projection bound assumes uniform binary matrices. A separate simulator covers one masked response. On 16,384 SHA-256 compressions, warm public receipts take 107.997\,ms on an Apple M2 Max and 40.34\,ms on an NVIDIA T4. These receipts reveal the folded witness and add 21 sumcheck rounds. In a matched Metal comparison, packed unweighted sumcheck is faster on both workloads, while Gram folding saves seven sequential challenges. For 64 linked SLH-DSA verifications, the M2 Max prover processes 24.57 signatures/s. The resulting public receipt exceeds a gigabyte and takes 7.54 seconds to check.
+\end{list}
+\vspace{8pt}
+\end{@twocolumnfalse}]
+\thispagestyle{plain}
+\input{sections/01_intro}
+\input{sections/02_arithmetization}
+\input{sections/03_gram_folding}
+\input{sections/04_closure_zk_qrom}
+\input{sections/05_mechanization}
+\input{sections/06_hardware}
+\input{sections/07_applications}
+\bibliographystyle{unsrt}
+\begingroup
+\fontsize{9}{10.25}\selectfont
+\let\originalbibliography\thebibliography
+\renewcommand{\thebibliography}[1]{\originalbibliography{#1}\setlength{\itemsep}{2pt}\setlength{\parsep}{0pt}}
+\bibliography{refs}
+\endgroup
+\end{document}

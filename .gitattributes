@@ -1,0 +1,10 @@
+* text=auto eol=lf
+*.bin binary
+*.pub binary
+*.wprg binary
+*.slbc binary
+*.keep binary
+# Empty trailing TSV fields carry transaction status.
+apps/solana-slot/reference/*.tsv text eol=lf whitespace=-blank-at-eol
+# Preserve the byte-for-byte upstream distribution.
+third_party/blake3/* -text -whitespace

@@ -1,0 +1,276 @@
+\section{Constant-round high-arity Gram folding}\label{sec:fold}
+
+The protocol tests two claims in sequence. A projection constrains the integer interpretation of the commitment. A matrix challenge then tests all pairwise products of the folded columns. \Cref{thm:lift} connects an accepting family to the compiler of \cref{sec:arith}. It names the exceptional events explicitly, so that each probability bound can be stated for the distribution to which it applies.
+
+We begin with explicit interactive messages. Use a common symmetric integer matrix $Q$ and vector $\ell$ for a relation
+\[
+         E(w)=w\tp Qw-\ell\tp w=0 .
+\]
+For homogeneous wires $Q=L\tp L$ and $\ell=L\tp\one$. The bilinear mismatch in \eqref{eq:lookup} occupies two transposed blocks of $Q$. A known final coordinate fixed to one can homogenize constant terms. We give the more efficient affine convention below.
+
+\subsection{Messages and verifier}
+
+Let $A$ be the public linear commitment key modulo an odd integer $q$. A module key over $(\Z/q\Z)[X]/(X^d+1)$ with $\kappa$ output polynomials gives $\kappa d$ coefficient rows. A plain matrix works with the same algebra. The distribution of $A$ determines the binding assumption. Write $W=[w_1,\ldots,w_K]$, and let $\beta_0$ bound each honest column norm. For binary columns one may use $\sqrt M$. Choose a finite alphabet $S\subset\Z$ of size $s\ge2$, with maximum magnitude $B_\alpha$ and diameter $\dm$. Put $\bc=K B_\alpha\beta_0$.
+
+\begin{figure}[t]
+\centering
+\small
+\begin{tabularx}{\columnwidth}{@{}r@{\quad}Y@{}}
+\toprule
+Sender & Message and dependence\\\midrule
+Prover & $C=AW\bmod q$ for the fixed statement.\\
+Verifier & Fresh modular projection $J$.\\
+Prover & $Y=\ctr_q(JW)$ and $G=W\tp QW$.\\
+Verifier & Independent entries of $\Alpha\in S^{K\times\tau}$, each uniform on $S$.\\
+Prover & $Z=W'=W\Alpha$ over $\Z$.\\
+\bottomrule
+\end{tabularx}
+\caption{The explicit fold $\gram$. A prover may compute $G$ concurrently with $C$. It must fix both $Y$ and $G$ before seeing $\Alpha$. The last message is the raw leaf.}\label{fig:protocol}
+\end{figure}
+
+After checking dimensions and canonical encodings in \cref{fig:protocol}, the verifier tests seven predicates. Write $z_j=Z_{:,j}$. The symbol $\equiv$ means entrywise congruence modulo $q$.
+\begin{align}
+  \norm{Y_{:,a}}_2 &\le B_{\rm proj} &&(\text{each }a) \tag{V1}\\
+  G&=G\tp \tag{V2}\\
+  \norm{z_j}_2 &\le\bc &&(\text{each }j) \tag{V3}\\
+  AZ&\equiv C\Alpha \tag{V4}\\
+  JZ&\equiv Y\Alpha \tag{V5}\\
+  \ell\tp Z&=\diag(G)\tp\Alpha \tag{V6}\\
+  Z\tp QZ&=\Alpha\tp G\Alpha .\tag{V7}
+\end{align}
+The projection threshold in (V1) belongs to the chosen distribution. Honest acceptance is deterministic given this threshold test, since (V3) follows from the triangle inequality, (V4)--(V5) from linearity, (V6) from the original relation, and (V7) from bilinearity. A distribution requiring honest resampling has its own completeness cost.
+
+For \eqref{eq:aff}, let $P$ collect the public data and $D_0=BP+c\one\tp$. Use $V=LW+D_0$, $G=V\tp V$ and
+\begin{equation}\label{eq:afffold}
+ V'=LZ+BP\Alpha+c\sigma\tp,\qquad
+ \sigma\tp=\one\tp\Alpha .
+\end{equation}
+Replace the left sides of (V6) and (V7) by $\one\tp V'$ and $(V')\tp V'$. A NOT row becomes the folded constant minus the folded argument. Using a literal one in each folded lane changes the relation. Public equalities, including input pins and output claims, must be incorporated in the energy or checked separately. We call the latter check (V8). For linear ports it compares the folded output of the DAG with the same fold of the claimed public values. A nonzero fixed port discrepancy costs a separate linear-test error if checked only after folding.
+
+\subsection{Why projection precedes folding}\label{sec:projection}
+
+A modular commitment does not select a short integer representative. Define $\ctr_q$ entrywise by taking the representative in $[-(q-1)/2,(q-1)/2]$. For the centered-lift argument we ask how often a random $J$ accepts a long vector. For \emph{each fixed} centered $w$ with $\norm w_2\ge\theta$, write
+\begin{equation}\label{eq:proj}
+ \Pr_J[\norm{\ctr_q(Jw)}_2\le B_{\rm proj}]
+       \le\eps_{\rm proj}.
+\end{equation}
+Here $\theta$ bounds the extracted norm and $B_{\rm proj}$ bounds a measured projection. The slack $\theta/\beta_0$ is not a verifier threshold.
+
+\lead{From sign rows to modular binary rows.}
+Take $M\ge1$, $T>0$ integral and $\norm z_2^2\ge MT^2$. Some coordinate $i$ has $|z_i|\ge T$. Over $\Z$, flipping sign $i$ in a Rademacher row changes the dot product by $\pm2z_i$. At most one member of each pair can have absolute dot product strictly below $T$. With $R$ independent rows, at most $(2^{M-1})^R$ of the $2^{MR}$ sign matrices pass all rows. This argument needs no central limit approximation.
+
+The sign argument does not survive reduction modulo $q$. For the centered lift $z_i=-(q-1)/2$ one has $2z_i\equiv1$. Instead sample $J$ uniformly from $\B^{R\times M}$. For integral $B=B_{\rm proj}\ge0$ assume
+\begin{equation}\label{eq:binaryhead}
+  4B<q,\qquad \theta^2\ge M(2B+1)^2 .
+\end{equation}
+If a fixed centered $z$ has norm at least $\theta$, choose $i$ with $|z_i|\ge2B+1$. Toggle the bit at $i$ in a row. Now the difference is $\pm z_i$ modulo $q$. Two centered outputs in $[-B,B]$ would have difference in $[-2B,2B]$, itself centered and therefore equal to $\pm z_i$. This contradicts the choice of $i$, including for the half-integer lift. Pairing rows again gives
+\[
+ \Pr_J[\norm{\ctr_q(Jz)}_\infty\le B]\le2^{-R}.
+\]
+The Euclidean test implies this box test. The price of the elementary count is the large $\theta$ required by \eqref{eq:binaryhead}. This proves \eqref{eq:proj} with $\eps_{\rm proj}=2^{-R}$ for the binary law. A union bound over $K$ fixed columns costs $K2^{-R}$ even though the columns share $J$.
+
+\lead{Other projection laws.}
+Ramakrishna gives modular bounds without a central limit approximation for several distributions \cite[Sec.~3, Table~4]{kestrel}. Dense $\mathrm{Bin}_1$ takes differences of independent bits, so the probabilities of $-1,0,1$ are $1/4,1/2,1/4$. Its 256-row example uses threshold $\sqrt{136}\,\beta_0$ with resampling, slack below 2.25 and headroom $q/1024$. The two-level version $\mathrm{Bin}_1^{(2)}$ uses a first map on blocks and a second map across the intermediate entries. The cited resampling regime has threshold $136\beta_0$, slack below six and headroom $q/5120$ under its block-size conditions. Flat $\mathrm{KN}^{(1)}(32,32)$ instead has 1,024 rows with 32 signed destinations per input, slack below 4.92 and headroom $q/56{,}000$.
+
+The two-level device implementation uses a no-retry limit of $220^2M$ on squared projected norm. We do not transfer a tail probability for one threshold to another.
+
+\subsection{From accepting folds to circuit inputs}
+
+Let a \emph{fork at row $a$} be a second accepting transcript with the same prefix $(C,J,Y,G)$ as an accepting anchor and a challenge matrix differing only in row $a$. Select a column where that row changes. Write $\delta_a$ for the change in its challenge and $\bar w_a$ for the corresponding difference of response columns. For any unit $\delta$ modulo $q$ put
+\[
+  \mathcal L(\delta,u)=\ctr_q(\delta^{-1}u).
+\]
+The fork yields $w_a^*=\mathcal L(\delta_a,\bar w_a)$. To apply a probability bound for a \emph{fixed} column, we must compare $w_a^*$ with a reference $w_a^0$ determined before $J$.
+
+Define two radii
+\begin{align}
+ \bu&=4\dm\bc,&\bs&=\bc+KB_\alpha\theta .
+ \label{eq:betas}
+\end{align}
+A collision at radius $\beta$ is an integer vector $e$ with $Ae\equiv0$, $e\not\equiv0$ and $\norm e_2\le\beta$. The associated binding assumption is short integer solution (SIS) for a uniform matrix or Module-SIS for the specified module key.
+
+\begin{theorem}[Affine integer extraction]\label{thm:lift}
+Consider a well-formed circuit with distinct input identifiers and common affine map $Lw+c$. Let $K,\tau\ge1$, $\theta>0$, $B=B_{\rm proj}\ge0$, $q\ge3$ odd and $2B<q$. Suppose all nonzero differences in $S-S$ are units modulo $q$ and
+\begin{equation}\label{eq:nowrap}
+ \dm\theta+2\bc<q,\qquad
+ \max(\bu,\bs)<q .
+\end{equation}
+Take an accepting anchor and one fork per row, all with challenges in $S$. Supply reference pairs $(\delta_a^0,\bar w_a^0)$ with $\delta_a^0$ a unit, $|\delta_a^0|\le\dm$,
+\[
+ \norm{\bar w_a^0}_2\le2\bc,\qquad
+ A\bar w_a^0\equiv\delta_a^0 C_a .
+\]
+Write $w_a^0=\mathcal L(\delta_a^0,\bar w_a^0)$, $W^*=[w_a^*]_a$, $V^*=LW^*+c\one\tp$ and $D=(V^*)\tp V^*-G$. At least one of the following holds.
+\begin{enumerate}
+\item A uniqueness collision has norm at most $\bu$.
+\item A consistency collision has norm below $\bs$.
+\item Some reference has norm at least $\theta$ but passes the projection box test of radius $B$.
+\item $D$ is symmetric and nonzero, yet $\Alpha\tp D\Alpha=0$.
+\item Each $w_a^*$ opens $C_a$ and is exactly the stored binary witness generated by an accepting input assignment.
+\end{enumerate}
+\end{theorem}
+
+\begin{proof}
+Suppress the index $a$. Subtract the two responses in the chosen column. In (V4)--(V6) all unchanged challenge rows cancel, leaving
+\begin{align*}
+ A\bar w&\equiv\delta C_a,& J\bar w&\equiv\delta Y_a,\\
+ \one\tp(L\bar w+\delta c)&=\delta G_{aa},&
+ \norm{\bar w}_2&\le2\bc .
+\end{align*}
+The norm bound follows from (V3). Multiplying the congruences by the inverse of $\delta$ shows that $w^*$ opens both $C_a$ and $Y_a$.
+
+The cross difference $e=\delta^0\bar w-\delta\bar w^0$ has zero commitment and norm at most $4\dm\bc$. Modulo $q$ it equals $\delta\delta^0(w^*-w^0)$. Different centered lifts therefore give the first outcome. This step uses only response bounds and remains valid even for two different projection draws.
+
+Otherwise the lifts agree in every column. By (V1) the centered projection of each reference lies in the box. Outside the third outcome all lifts thus have norm strictly below $\theta$. Now $\delta w^*-\bar w$ is divisible coordinatewise by $q$ and has infinity norm below $q$ by \eqref{eq:nowrap}. It vanishes over $\Z$. Cancelling $\delta$ in the linear identity gives
+\[
+           \one\tp(Lw^*+c)=G_{aa}.
+\]
+
+For each anchor column $j$, the difference $z_j-W^*\Alpha_{:,j}$ commits to zero by (V4) and has norm below $\bs$. If nonzero it gives the second outcome by \eqref{eq:nowrap}. Otherwise $Z=W^*\Alpha$. Substitution in (V7) gives $\Alpha\tp D\Alpha=0$, and (V2) gives symmetry. Unless the fourth outcome holds, $D=0$. Its diagonal and the linear identity make every column defect zero. The compiler invariant in \cref{sec:arith} recovers the input assignments and all stored bits.
+\end{proof}
+
+\lead{Scope of the implication.}
+The deterministic theorem takes the reference pairs and forks as inputs. The distribution of $J$ enters only when bounding the third event. The common-offset statement, including the last step back to the circuit, is mechanized (\cref{tab:lean}). For varying public ports the same subtraction supplies $\delta(Bp_a+c)$ in the notation of \eqref{eq:aff}. The device verifier also checks the public ties. For the homogeneous quadratic relation the argument uses $\ell\tp w^*=G_{aa}$ and $D=(W^*)\tp QW^*-G$. Given short lifts directly, the last three steps yield a consistency collision, a Gram discrepancy or $E(w_a^*)=0$ for every column.
+
+\lead{Fan-out and arithmetic width.}
+Only $A$ and $J$ act modulo $q$. Their argument is the stored witness. Thus $\norm L_{\rm op}$ is absent from \eqref{eq:nowrap} and \eqref{eq:betas}. It still matters for representing intermediate values safely. A verifier that checks (V7) in another field must justify an integer lift separately. Exact arithmetic includes preventing machine overflow on inputs to be rejected.
+
+\subsection{From a transcript family to a random experiment}
+
+Fix the prover's state and random tape after the commitment. For a given row and fixed other rows, let $h$ of the $s^\tau$ possible row challenges lead to acceptance. The anchor hits this fiber with probability $h/s^\tau$. If $h>0$, rejection sampling a second accepting row costs $s^\tau/h$ draws on average. Their product is one. The probability mass of accepting and returning the identical row is $(h/s^\tau)(1/h)=s^{-\tau}$. Empty fibers contribute zero. This explains both the \emph{unconditional} expected bound of $K+1$ calls including the anchor and the term $K/s^\tau$. Conditional on a rare acceptance the running time can be much larger.
+
+The remaining independence requirement concerns $J$. For a fixed state immediately after $C$, let $p_x$ be the probability mass of successful rewind families giving centered lift $x$ at a selected row, $p=\sum_xp_x$, and choose a reference lift maximizing $p_x$ with deterministic tie breaking. For positive mass, choose any realizing fork pair for the reference. A zero-mass state contributes nothing. The extractor need never find the mode. Two independent attempts from that state disagree with probability
+\[
+ p^2-\sum_x p_x^2
+ \ \ge\ p(p-\max_xp_x)
+ \ \ge\ (p-\max_xp_x)^2 .
+\]
+By the uniqueness calculation, disagreement implies a short collision. Averaging over states and applying Cauchy--Schwarz bounds the nonmodal mass by $\sqrt{\mathrm{Adv}_{\rm uniq}}$ per row for the corresponding two-run reduction. Advantages must cover the reduction's actual running time.
+
+Apply \eqref{eq:proj} to these fixed reference columns under the original unbiased $J$. One must bound the intersection of acceptance with a bad draw, since conditioning on successful extraction could bias the draw. After $(Y,G)$ has been sent, the discrepancy defined with the reference columns is fixed independently of the anchor $\Alpha$. This is the point at which the next counting argument applies.
+
+\subsection{Coupling the off-diagonal equations}
+
+\begin{theorem}[Symmetric matrix zero test]\label{thm:gram}
+Let $D$ be a fixed nonzero symmetric integer $K\times K$ matrix and let $\Alpha$ have independent uniform entries from $S$, with $\tau\ge1$. Then
+\begin{align}
+ \Pr[\Alpha\tp D\Alpha=0]
+ &\le s^{-2\tau}+2s^{-\tau}\sum_{i=0}^{\tau-1}s^{-i}\nonumber\\
+ &\le s^{-2\tau}+\frac{2s^{-\tau}}{1-1/s}
+ =:\eps_G .\label{eq:gramprob}
+\end{align}
+If $0\in S$, the matrix with diagonal zero and both off-diagonal entries one in dimension two has acceptance probability $2s^{-\tau}-s^{-2\tau}$.
+\end{theorem}
+
+\begin{proof}
+For a single column $x$, a nonzero linear constraint determines at most one value of a pivot coordinate. A nonzero diagonal entry of $D$ makes $x\tp Dx$ quadratic in one coordinate, so its zero probability is at most $2/s$. If the diagonal is zero, choose $a,b$ with $D_{ab}\ne0$. The coefficient $2(Dx)_a$ of $x_a$ vanishes with probability at most $1/s$ by pivoting on $x_b$. Otherwise the equation determines $x_a$. This gives the same upper bound.
+
+When $D$ has rank one over $\Q$, it is a nonzero rational multiple of $uu\tp$. A zero diagonal test then forces $u\tp x=0$. Independence gives $s^{-\tau}$. At rank at least two a nonsingular two-by-two minor fixes two coordinates of any kernel vector given the others. Thus $\Pr[Dx=0]\le s^{-2}$.
+
+Write the columns as $x_1,\ldots,x_\tau$. If all are in the kernel the probability is at most $s^{-2\tau}$. Otherwise let $i$ be the first index with $Dx_i\ne0$. The earlier columns cost at most $s^{-2(i-1)}$, and the simultaneous pivot and diagonal condition costs at most $2/s$. For each later column the off-diagonal equation $x_j\tp(Dx_i)=0$ is a nonzero linear constraint once $x_i$ is fixed. The conditional probability is at most $s^{-(\tau-i)}$ for all of them. Summing over $i$ gives \eqref{eq:gramprob}.
+
+For $D=\left(\begin{smallmatrix}0&1\\1&0\end{smallmatrix}\right)$ write the two rows of $\Alpha$ as $u\tp,v\tp$. The equations say $uv\tp+vu\tp=0$. If some $u_i\ne0$, the diagonal gives $v_i=0$ and the rest of row $i$ gives $v=0$. Otherwise $u=0$. Counting the union gives $2s^\tau-1$ matrices out of $s^{2\tau}$.
+\end{proof}
+
+The example attains the exponent and the limiting leading factor as $s$ grows. For finite $s$ we use the finite sum in \eqref{eq:gramprob} to compute \cref{tab:tau}.
+
+\begin{table}[t]
+\caption{Minimum width $\tau$ for a $2^{-128}$ budget. The first two bounds test the diagonal alone and the full Gram matrix, respectively.}\label{tab:tau}
+\centering\small
+\begin{tabular}{@{}rrrrr@{}}
+\toprule
+$s$ & $(2/s)^\tau$ & Gram & $K=64$ & $K=256$\\\midrule
+3 &219&82&85&86\\
+15&45&34&35&35\\
+255&19&17&17&18\\
+256&19&17&17&18\\
+65,535&9&9&9&9\\
+65,536&9&9&9&9\\\bottomrule
+\end{tabular}
+\src{The last two columns add $K/s^\tau$ to the finite Gram bound. Projection and computational terms are separate.}
+\end{table}
+
+With the preceding classical rewinding experiment the bookkeeping for one fold is
+\begin{align}
+ \eps_{\rm int}\ \le\ &K/s^\tau+\eps_G+K\eps_{\rm proj}\nonumber\\
+ &+K\sqrt{\mathrm{Adv}_{\rm uniq}}+\mathrm{Adv}_{\rm cons}.
+ \label{eq:err}
+\end{align}
+This bounds accepting mass without a successful witness under the stated projection and collision assumptions. It excludes any separate public-port, memory or opening errors. For example, at $K=256$, $s=255$ and $\tau=18$, the sum of the first two terms is approximately $2^{-135.89}$. The savings in \cref{tab:tau} concern the first two terms. Spending $2^{-128}$ per projection would already exceed that budget after a union bound.
+
+\lead{A binary projection budget.}
+If the references are fixed before $J$ and \eqref{eq:binaryhead} holds, the third outcome of \cref{thm:lift} contributes at most $K2^{-R}$ under independent uniform binary rows. At $K=R=256$, $s=255$, $\tau=18$, the kernel checks the numerical inequality
+\begin{equation}\label{eq:closed}
+ 256\,2^{-256}+256/255^{18}+\eps_G<2^{-128}.
+\end{equation}
+This adds the projection term to the row and Gram budget. It leaves collision advantages, adaptive query losses and the cost of obtaining the forks outside the inequality.
+
+\subsection{Clearing denominators with a dense binomial projection}\label{sec:strict}
+
+The binary count bounds the norm of a centered lift at the price of \eqref{eq:binaryhead}. For the homogeneous protocol one can ask a narrower question. Is the \emph{rational} column determined by a fork integral? The finite reduction in \cref{sec:reduction} uses one dense $\mathrm{Bin}_1$ map with independent differences of bits. The device implementation composes two maps and requires its own analysis.
+
+\lead{Honest acceptance.}
+Let $w$ be binary of weight $h$ and $X=\norm{Jw}_2^2$. When $2M\le q-1$, centering preserves every honest dot product. Counting the four equiprobable bit pairs at each entry gives
+\[
+ \mathbb E[X]=Rh/2,\qquad
+ \operatorname{Var}(2X)=R(2h^2-h).
+\]
+Indeed the fourth moment of one row product is $(3h^2-h)/4$. For $2B^2>RM$, Chebyshev and a union bound give
+\[
+ \Pr[\exists a:\norm{Jw_a}_2>B]
+ \le \frac{2KRM^2}{(2B^2-RM)^2}.
+\]
+For $M=2^{20}$, $K=R=256$ and $B=36{,}864$ this is $128/5329<1/41$. Thus some projections pass all columns. With fresh independent salted draws the probability of exhausting $T$ attempts is at most $41^{-T}$. A passing salt gives deterministic honest acceptance. A finite retry cap still permits failure.
+
+\lead{Rational pinning.}
+Reduce $\bar w/\delta$ to $u/d$ with $d>0$ and no common factor of $d$ and all the entries of $u$. Before using $J$, the cross difference of \cref{thm:lift} either gives a uniqueness collision or forces equality of the two rational vectors over $\Z$ after cross multiplication. Their reduced representations then coincide. We have $d\le\dm$, $\gcd(d,q)=1$ and $\norm u_2\le2\bc$.
+
+Fix such a reference before the draw. If $d>1$, pick $i$ with $d\nmid u_i$. Condition on every other coordinate of a projection row. The two zero choices for the bit difference at $i$ cannot pass alongside either signed choice when
+\begin{equation}\label{eq:coset}
+                 2\dm B+2\bc<q.
+\end{equation}
+Otherwise subtract the two centered dot products in the appropriate order. The difference $v$ has $|v|\le2B$ and $dv\equiv u_i$. By \eqref{eq:coset} this implies $dv=u_i$, a contradiction. At most two of four choices pass. Independent rows charge at most $2^{-R}$ for a surviving fractional reference. This controls denominators, with no upper-tail approximation.
+
+\lead{After clearing.}
+Once every denominator is one, each extracted column has norm at most $2\bc$ by (V3). The homogeneous extraction argument now uses
+\[
+          \beta_{\rm cons}^{\rm strict}=(1+2KB_\alpha)\bc
+\]
+in place of $\bs$. The price of dropping the short-lift premise is a larger consistency radius. The B3-Strict and B4-Strict arithmetic examples use rank seven at $M=2^{20}$, with $(K,\tau)=(64,17)$ or $(256,18)$. These are distinct from the profiles in \cref{tab:profiles}. The deterministic result still takes an accepting family with cleared denominators. Pinning and the preceding count explain how the randomized argument pays for this condition.
+
+\subsection{Four checks on the hypotheses}\label{sec:teeth}
+
+The following examples isolate the roles of integrality, integer equality, the linear check and invertible differences. \Cref{tab:lean} lists their formal statements.
+
+\lead{Integrality.}
+The vector $w=(1/2,1/2,1/2,3/2)$ has squared norm and sum both equal to three. At denominator $\delta=2$ its numerator $[1,1,1,3]$ has squared norm 12 and sum six. Scaling the defect equation cannot establish Booleanity. The one-column fixture with odd $q\ge7$ and a projection consisting solely of signs admits integral folded responses when all challenges are even. In a full signed byte alphabet this event has probability $2^{-\tau}$, hence $2^{-19}$ at width 19. This calculation concerns the sign-only fixture. The difference-of-bits law includes zeros. The centered representative of $1/2$ is $-(q-1)/2$, illustrating why the extracted norm matters.
+
+\lead{Modular reduction.}
+A coordinate $q$ commits like zero. Even centered coordinates can have a nonzero total defect divisible by $q$. With $h=(q-1)/2$ the vector $(-h,-h,-h,h)$ has defect $4h^2+2h=2hq$. Shortness and the integer equalities play distinct roles.
+
+\lead{Linear tie.}
+On $[2,0]$ the true Gram diagonal is four and the sum is two. The Gram identity remains valid at every challenge. Subject to the fixture's projection bound, the other checks admit this column when (V6) is removed.
+
+\lead{Units.}
+In the 16-bit residue system $12289\cdot40961\cdot61441$, a difference of 12,289 is a nonunit. The formal scalar example witnesses the failure of cancellation at this difference. A first-stage byte alphabet excludes it. All later stages must enforce their own difference bound.
+
+\subsection{What the parameter certificates cover}
+
+\begin{table}[t]
+\caption{Certified arithmetic parameters. Both use $d=256$, $B_\alpha=127$, $\dm=254$. The two ranks in the last column are B3 and B4.}\label{tab:profiles}
+\centering\small
+\begin{tabular}{@{}rrrrrr@{}}
+\toprule
+$M$ & $K$ & $\tau$ & Map & $\theta$ & $\kappa$\\\midrule
+$2^{20}$&64&17&$\mathrm{Bin}_1$&2,304&4 / 4\\
+$2^{20}$&256&18&$\mathrm{Bin}_1$&2,304&4 / 4\\
+$2^{22}$&256&18&$\mathrm{KN}^{(1)}$&10,077&4 / 5\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The design targets 128-bit post-quantum security. B3 uses $q=2^{64}-59$. B4 uses the product of $2{,}147{,}483{,}137$ and $2{,}147{,}478{,}017$. Each B4 factor is one modulo 512, enabling a degree-256 negacyclic number-theoretic transform (NTT). Both profiles permit every nonzero byte and 16-bit difference by the minimum-prime criterion. A 33-bit challenge range needs another check for B4.
+
+For \cref{tab:profiles} the kernel checks oddness, positivity conditions, units through 254, headroom, the strengthened bound $2(\dm\theta+2\bc)<q$, the two collision radii and the Gram-plus-row budget. The certified examples do not assert the distributional premise \eqref{eq:proj}. In particular the first two records have $B_{\rm proj}=36{,}864$ for $\beta_0=1{,}024$. This differs from Kestrel's dense resampling threshold. The large B4 record uses rank five. A measured rank-four kernel at an arbitrary height does not inherit this certificate. No kernel computation here proves hardness.
+
+For ring-free standard SIS the key is uniform over a full modular matrix. The coefficient-space verification equations are unchanged, but key generation, storage and multiplication differ greatly. The signed-byte matrix in the hardware comparison is a distinct distribution. We call that run \emph{dense byte} and reserve the standard SIS claim for the uniform-key construction.

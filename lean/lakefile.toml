@@ -1,0 +1,7 @@
+name = "PositiveConeGram"
+version = "0.1.0"
+defaultTargets = ["PositiveConeGram"]
+
+[[lean_lib]]
+name = "PositiveConeGram"
+globs = ["PositiveConeGram", "PositiveConeGram.+"]

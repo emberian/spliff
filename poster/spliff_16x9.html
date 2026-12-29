@@ -1,0 +1,515 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<title>SPLIFF — Sumcheck-Free Positive-Cone Lattice Integer Fast Folding</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    width: 1600px;
+    height: 900px;
+    overflow: hidden;
+    background: radial-gradient(circle at 15% 10%, #142442 0%, #0a0f1c 55%, #060912 100%);
+    color: #f8fafc;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", "Helvetica Neue", sans-serif;
+    padding: 24px 38px 20px 38px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    position: relative;
+  }
+  body::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background-image:
+      linear-gradient(rgba(148, 163, 184, 0.035) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(148, 163, 184, 0.035) 1px, transparent 1px);
+    background-size: 36px 36px;
+    pointer-events: none;
+  }
+  .mono { font-family: "SF Mono", "JetBrains Mono", "Menlo", monospace; }
+
+  /* Header */
+  .header {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-end;
+    border-bottom: 1px solid rgba(125, 211, 252, 0.22);
+    padding-bottom: 16px;
+    z-index: 1;
+  }
+  .title-row {
+    display: flex;
+    align-items: baseline;
+    gap: 16px;
+  }
+  .brand {
+    font-size: 50px;
+    font-weight: 900;
+    letter-spacing: -0.03em;
+    line-height: 1;
+    background: linear-gradient(92deg, #6ee7b7 0%, #38bdf8 55%, #c4b5fd 100%);
+    -webkit-background-clip: text;
+    -webkit-text-fill-color: transparent;
+  }
+  .expansion {
+    font-size: 21px;
+    font-weight: 650;
+    color: #e2e8f0;
+    letter-spacing: -0.01em;
+  }
+  .expansion b { color: #7dd3fc; }
+  .tagline {
+    font-size: 16.5px;
+    color: #cbd5e1;
+    margin-top: 8px;
+    font-weight: 450;
+  }
+  .tagline strong { color: #ffffff; font-weight: 700; }
+
+  .pills {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 7px;
+  }
+  .pill-row { display: flex; gap: 8px; }
+  .pill {
+    padding: 4px 12px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 750;
+    letter-spacing: 0.04em;
+    white-space: nowrap;
+  }
+  .p-green { background: rgba(52, 211, 153, 0.14); border: 1px solid rgba(52, 211, 153, 0.45); color: #6ee7b7; }
+  .p-blue  { background: rgba(56, 189, 248, 0.14); border: 1px solid rgba(56, 189, 248, 0.45); color: #7dd3fc; }
+  .p-violet{ background: rgba(167, 139, 250, 0.15); border: 1px solid rgba(167, 139, 250, 0.45); color: #ddd6fe; }
+
+  /* Main 2-column split: Left = Visual Intuition & Protocol (51%), Right = Visual Benchmarks (49%) */
+  .main {
+    display: grid;
+    grid-template-columns: 1.04fr 0.96fr;
+    gap: 20px;
+    flex: 1;
+    margin: 13px 0 11px 0;
+    z-index: 1;
+  }
+  .col { display: flex; flex-direction: column; gap: 13px; }
+
+  .panel {
+    background: linear-gradient(165deg, rgba(17, 26, 46, 0.9) 0%, rgba(10, 15, 29, 0.95) 100%);
+    border: 1px solid rgba(148, 163, 184, 0.22);
+    border-radius: 16px;
+    padding: 15px 18px;
+    box-shadow: 0 12px 30px rgba(0, 0, 0, 0.35);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .panel.blue { border-color: rgba(56, 189, 248, 0.38); }
+  .panel.amber { border-color: rgba(251, 191, 36, 0.38); }
+  .panel.green { border-color: rgba(52, 211, 153, 0.38); }
+
+  .sec-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }
+  .sec-head h2 {
+    font-size: 16px;
+    font-weight: 800;
+    letter-spacing: -0.01em;
+    color: #f8fafc;
+  }
+  .badge {
+    font-size: 11.5px;
+    font-weight: 700;
+    padding: 3px 9px;
+    border-radius: 7px;
+    background: rgba(56, 189, 248, 0.13);
+    color: #7dd3fc;
+  }
+  .badge.amber { background: rgba(251, 191, 36, 0.14); color: #fde68a; }
+  .badge.green { background: rgba(52, 211, 153, 0.14); color: #6ee7b7; }
+
+  /* Act 1 visual comparison + SVG parabola */
+  .idea-grid {
+    display: grid;
+    grid-template-columns: 1.05fr 0.95fr;
+    gap: 14px;
+    align-items: center;
+  }
+  .vs-stack { display: flex; flex-direction: column; gap: 10px; }
+  .vs-box {
+    border-radius: 11px;
+    padding: 11px 13px;
+    font-size: 13.3px;
+    line-height: 1.42;
+  }
+  .vs-old {
+    background: rgba(239, 68, 68, 0.08);
+    border: 1px solid rgba(248, 113, 113, 0.28);
+    color: #e2e8f0;
+  }
+  .vs-old .vt { color: #fca5a5; font-weight: 800; font-size: 12.5px; text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 3px; }
+  .vs-new {
+    background: rgba(52, 211, 153, 0.09);
+    border: 1px solid rgba(52, 211, 153, 0.36);
+    color: #f1f5f9;
+  }
+  .vs-new .vt { color: #6ee7b7; font-weight: 800; font-size: 12.5px; text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 3px; }
+
+  .svg-wrap {
+    background: rgba(5, 9, 20, 0.85);
+    border: 1px solid rgba(148, 163, 184, 0.2);
+    border-radius: 12px;
+    padding: 8px 10px 6px 10px;
+    text-align: center;
+  }
+  .svg-caption {
+    font-size: 11.5px;
+    color: #94a3b8;
+    margin-top: 3px;
+  }
+
+  /* 4-step protocol flow */
+  .steps {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 8px;
+  }
+  .st {
+    background: rgba(6, 11, 24, 0.85);
+    border: 1px solid rgba(125, 211, 252, 0.24);
+    border-radius: 10px;
+    padding: 9px 10px;
+  }
+  .st .n { font-size: 11px; font-weight: 800; color: #38bdf8; text-transform: uppercase; letter-spacing: 0.04em; }
+  .st .t { font-size: 13px; font-weight: 750; color: #ffffff; margin-top: 3px; }
+  .st .d { font-size: 11.5px; color: #94a3b8; margin-top: 3px; line-height: 1.3; }
+
+  /* Catch & Cure box */
+  .trap-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 12px;
+  }
+  .trap-card {
+    background: rgba(6, 10, 22, 0.78);
+    border: 1px solid rgba(251, 191, 36, 0.26);
+    border-radius: 10px;
+    padding: 10px 13px;
+    font-size: 13px;
+    line-height: 1.42;
+    color: #e2e8f0;
+  }
+  .trap-card.cure { border-color: rgba(56, 189, 248, 0.35); }
+  .trap-card .tt { font-size: 12px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.05em; margin-bottom: 4px; color: #fde68a; }
+  .trap-card.cure .tt { color: #7dd3fc; }
+
+  /* Right column: Visual benchmark bars */
+  .bench-list {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .b-item {
+    background: rgba(6, 11, 24, 0.74);
+    border: 1px solid rgba(148, 163, 184, 0.16);
+    border-radius: 11px;
+    padding: 9px 13px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+  .b-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 8px;
+  }
+  .b-name { font-size: 13.8px; font-weight: 750; color: #f8fafc; }
+  .b-sub { font-size: 11.4px; color: #94a3b8; font-weight: 500; margin-left: 6px; }
+  .b-win { font-size: 13.5px; font-weight: 850; color: #34d399; font-family: "SF Mono", monospace; white-space: nowrap; }
+
+  .bars { display: flex; flex-direction: column; gap: 4px; }
+  .bar-row { display: grid; grid-template-columns: 162px 1fr 140px; align-items: center; gap: 10px; font-size: 11.8px; }
+  .bar-lbl { color: #cbd5e1; font-weight: 600; white-space: nowrap; }
+  .bar-track { background: rgba(148, 163, 184, 0.12); height: 11px; border-radius: 999px; overflow: hidden; }
+  .bar-fill { height: 100%; border-radius: 999px; }
+  .fill-ours { background: linear-gradient(90deg, #34d399, #38bdf8); }
+  .fill-base { background: rgba(148, 163, 184, 0.45); }
+  .bar-val { text-align: right; font-family: "SF Mono", monospace; font-weight: 700; color: #f1f5f9; font-size: 11.6px; white-space: nowrap; }
+  .bar-val.muted { color: #94a3b8; font-weight: 500; }
+
+  /* Chip strip */
+  .chips {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 10px;
+  }
+  .chip {
+    background: rgba(6, 11, 24, 0.84);
+    border: 1px solid rgba(52, 211, 153, 0.28);
+    border-radius: 11px;
+    padding: 10px 12px;
+  }
+  .chip .cn { font-size: 17px; font-weight: 850; color: #38bdf8; font-family: "SF Mono", monospace; }
+  .chip.g .cn { color: #34d399; }
+  .chip.v .cn { color: #c4b5fd; }
+  .chip .cl { font-size: 11.8px; color: #cbd5e1; margin-top: 3px; line-height: 1.32; }
+
+  .footer {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    border-top: 1px solid rgba(148, 163, 184, 0.18);
+    padding-top: 10px;
+    font-size: 12.5px;
+    color: #94a3b8;
+    z-index: 1;
+  }
+  .footer b { color: #f1f5f9; }
+</style>
+</head>
+<body>
+
+  <div class="header">
+    <div>
+      <div class="title-row">
+        <span class="brand">SPLIFF</span>
+        <span class="expansion"><b>S</b>umcheck-Free <b>P</b>ositive-Cone <b>L</b>attice <b>I</b>nteger <b>F</b>ast <b>F</b>olding</span>
+      </div>
+      <div class="tagline">
+        Prove billions of logic gates using <strong>1-bit bitwise <code>popcount</code> and integer matrix multiply</strong> — zero extension fields, zero gate sumchecks, post-quantum secure.
+      </div>
+    </div>
+    <div class="pills">
+      <div class="pill-row">
+        <span class="pill p-green">128-Bit Post-Quantum (Module-SIS)</span>
+        <span class="pill p-violet">15,209 Lines of Lean 4 · 0 Sorry</span>
+      </div>
+      <div class="pill-row">
+        <span class="pill p-blue">Byte-Exact on CPU · Metal 4 · CUDA · Vulkan · AMD XDNA 2 NPU</span>
+      </div>
+    </div>
+  </div>
+
+  <div class="main">
+    <!-- LEFT COLUMN: HOW IT WORKS IN PLAIN HUMAN + CRYPTOGRAPHER TERMS -->
+    <div class="col">
+      <div class="panel blue">
+        <div class="sec-head">
+          <h2>1 · The Core Idea: Why Gate Sumchecks Disappear Over the Integers ℤ</h2>
+          <span class="badge">Zero Extension Fields</span>
+        </div>
+
+        <div class="idea-grid">
+          <div class="vs-stack">
+            <div class="vs-box vs-old">
+              <div class="vt">Why Standard SNARKs Are Slow</div>
+              If Gate 1 has error <b>+1</b> and Gate 2 has error <b>−1</b>, their sum is <b>0</b> (a fake proof passes!). To prevent cancellation, provers lift every bit into a 128-bit field and run <b>25–30 rounds of polynomial sumcheck</b> (80–90% of prover time).
+            </div>
+            <div class="vs-box vs-new">
+              <div class="vt">SPLIFF: Non-Negative Integer Cones</div>
+              Over ordinary integers <b>ℤ</b>, <span class="mono">b(x) = x(x−1)</span> equals <b>0</b> on bits <span class="mono">{0,1}</span> and is <b>≥ +2 on every other integer</b>! Because errors are <b>never negative</b>, they <b>cannot cancel</b>: <span class="mono">∑ b(vᵢ) = 0</span> forces every single gate wire into <span class="mono">{0,1}</span> at once.
+            </div>
+          </div>
+
+          <!-- Crisp SVG Plot of b(x) = x(x-1) showing integer points vs rational 1/2 dip -->
+          <div class="svg-wrap">
+            <svg viewBox="0 0 310 178" width="100%" height="156">
+              <!-- Axes -->
+              <line x1="25" y1="132" x2="295" y2="132" stroke="#475569" stroke-width="1.5"/>
+              <line x1="128" y1="14" x2="128" y2="165" stroke="#475569" stroke-width="1.2" stroke-dasharray="3,3"/>
+              <text x="286" y="126" fill="#94a3b8" font-size="10" font-family="monospace">x</text>
+              <text x="133" y="23" fill="#94a3b8" font-size="10" font-family="monospace">b(x)=x(x−1)</text>
+
+              <!-- Shaded positive cone region y >= 0 -->
+              <rect x="25" y="12" width="270" height="120" fill="rgba(52,211,153,0.05)"/>
+              <!-- Shaded forbidden rational dip y < 0 -->
+              <rect x="128" y="132" width="52" height="28" fill="rgba(251,191,36,0.11)"/>
+
+              <!-- Parabola x in [-1.35, 2.35], x_px = 128 + 52*x, y_px = 132 - 20*(x*(x-1)) -->
+              <path d="M 57.8 68.55 Q 154 205.45 250.2 68.55" fill="none" stroke="#38bdf8" stroke-width="2.4" opacity="0.9"/>
+
+              <!-- Integer points: x=-1 -> y=2 (76,92), x=0 -> y=0 (128,132), x=1 -> y=0 (180,132), x=2 -> y=2 (232,92) -->
+              <circle cx="76" cy="92" r="5.5" fill="#f87171"/>
+              <text x="43" y="88" fill="#fca5a5" font-size="10.5" font-weight="bold" font-family="monospace">x=−1 → +2</text>
+
+              <circle cx="232" cy="92" r="5.5" fill="#f87171"/>
+              <text x="240" y="88" fill="#fca5a5" font-size="10.5" font-weight="bold" font-family="monospace">x=2 → +2</text>
+
+              <circle cx="128" cy="132" r="6" fill="#34d399" stroke="#052e16" stroke-width="1.5"/>
+              <text x="108" y="150" fill="#6ee7b7" font-size="11" font-weight="bold" font-family="monospace">0</text>
+
+              <circle cx="180" cy="132" r="6" fill="#34d399" stroke="#052e16" stroke-width="1.5"/>
+              <text x="183" y="150" fill="#6ee7b7" font-size="11" font-weight="bold" font-family="monospace">1</text>
+
+              <!-- Rational x = 1/2 dip -> y = -1/4 (154, 137) -->
+              <circle cx="154" cy="137" r="4.5" fill="#fbbf24"/>
+              <text x="122" y="168" fill="#fde68a" font-size="10" font-weight="bold" font-family="monospace">x=½ → −¼ (only in ℚ!)</text>
+            </svg>
+            <div class="svg-caption">On integers <b>ℤ</b>, <span class="mono">x(x−1) ≥ 0</span> everywhere; negative values only exist at fractions!</div>
+          </div>
+        </div>
+
+        <div class="steps">
+          <div class="st">
+            <div class="n">Step 1 · Commit</div>
+            <div class="t">Lattice Commit 256 Chunks</div>
+            <div class="d">Fast 5-layer lookup NTT commits binary trace <span class="mono">W</span> under post-quantum Module-SIS.</div>
+          </div>
+          <div class="st">
+            <div class="n">Step 2 · Popcount</div>
+            <div class="t">256×256 Gram Matrix</div>
+            <div class="d">GPU/NPU computes <span class="mono">G = VᵀV</span> via 1-bit <span class="mono">popcount(vᵢ &amp; vⱼ)</span> (<b>0.81 ms</b> for 453M bits!).</div>
+          </div>
+          <div class="st">
+            <div class="n">Step 3 · INT8 Fold</div>
+            <div class="t">Crush 256 → 18 Columns</div>
+            <div class="d">One random <span class="mono">INT8</span> matrix folds <span class="mono">W′ = W·𝒜</span> over ℤ (<span class="mono">&lt; 2⁻¹³⁵</span> soundness error).</div>
+          </div>
+          <div class="st">
+            <div class="n">Step 4 · Verify</div>
+            <div class="t">Check 18-Col Leaf</div>
+            <div class="d">Check <span class="mono">(V′)ᵀV′ = 𝒜ᵀG𝒜</span> &amp; <span class="mono">𝟏ᵀV′ = diag(G)ᵀ𝒜</span> over ℤ; cap to <b>~82 KiB</b>.</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="panel amber" style="flex:1;">
+        <div class="sec-head">
+          <h2>2 · The Cryptographer's Question: What Stops the Half-Integer Attack?</h2>
+          <span class="badge amber">100% CLT-Free Proof</span>
+        </div>
+        <div class="trap-grid">
+          <div class="trap-card">
+            <div class="tt">⚠ The Fraction Trap (x = ½)</div>
+            Over ℚ, <span class="mono">w = (½, ½, ½, 3/2)</span> satisfies <span class="mono">‖w‖² = 3 = 𝟏ᵀw</span> (zero cone energy!). Without a guard, a cheater commits <span class="mono">2⁻¹[1,1,1,3] mod q</span> and hopes for even fold weights to clear the ½. (Even dense <span class="mono">±1</span> projections fail 100% here!)
+          </div>
+          <div class="trap-card cure">
+            <div class="tt">✓ The 1-Line Cure: Ternary Projection + Lift</div>
+            Before folding, project <span class="mono">W</span> with a random <span class="mono">{−1, 0, +1}</span> matrix <span class="mono">J</span>. Because <span class="mono">J</span> includes <b>0</b>, switching an entry from <span class="mono">0</span> to <span class="mono">±1</span> jumps any fraction <span class="mono">u/d mod q</span> by <b>~q/d (half the 62-bit modulus!)</b> — killing every fractional cheat w.p. <b>1 − 2⁻²⁵⁶</b>.
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- RIGHT COLUMN: CLEAN VISUAL BENCHMARKS HUMANS INSTANTLY GRASP -->
+    <div class="col">
+      <div class="panel green" style="flex:1; justify-content: space-between;">
+        <div class="sec-head">
+          <h2>3 · Real Measured Speedups (End-to-End, Standalone Verified)</h2>
+          <span class="badge green">Not Paper Estimates</span>
+        </div>
+
+        <div class="bench-list">
+          <!-- Benchmark 1: NIST SLH-DSA -->
+          <div class="b-item">
+            <div class="b-top">
+              <div><span class="b-name">NIST Post-Quantum Signatures</span><span class="b-sub">(FIPS-205 SLH-DSA-SHA2-128s, ~2,200 SHA-256s/sig)</span></div>
+              <span class="b-win">14.3× FASTER · 5× SMALLER</span>
+            </div>
+            <div class="bars">
+              <div class="bar-row">
+                <span class="bar-lbl"><b>SPLIFF</b> (2023 M2 Max)</span>
+                <div class="bar-track"><div class="bar-fill fill-ours" style="width: 96%;"></div></div>
+                <span class="bar-val">26.1 sig/s · 82 KiB</span>
+              </div>
+              <div class="bar-row">
+                <span class="bar-lbl">Binary Jolt (18t M5 Max)</span>
+                <div class="bar-track"><div class="bar-fill fill-base" style="width: 7%;"></div></div>
+                <span class="bar-val muted">1.82 sig/s · 417 KiB</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- Benchmark 2: Whole Ethereum Mainnet Block -->
+          <div class="b-item">
+            <div class="b-top">
+              <div><span class="b-name">Whole Ethereum Mainnet Block</span><span class="b-sub">(Osaka #26651203 · 59.94 MGas · all 281 txs · 85k Keccaks)</span></div>
+              <span class="b-win">4.77 s PROVE (12.6 MGas/s)</span>
+            </div>
+            <div class="bars">
+              <div class="bar-row">
+                <span class="bar-lbl"><b>SPLIFF</b> (Laptop M2 Max)</span>
+                <div class="bar-track"><div class="bar-fill fill-ours" style="width: 94%;"></div></div>
+                <span class="bar-val">4.77 s (6.85s cold)</span>
+              </div>
+              <div class="bar-row">
+                <span class="bar-lbl">ZoltraaK (Server EPYC)</span>
+                <div class="bar-track"><div class="bar-fill fill-base" style="width: 48%;"></div></div>
+                <span class="bar-val muted">13.44 s · 33 GiB RAM</span>
+              </div>
+              <div class="bar-row">
+                <span class="bar-lbl">Binary Jolt jeth (M4 Max)</span>
+                <div class="bar-track"><div class="bar-fill fill-base" style="width: 14%;"></div></div>
+                <span class="bar-val muted">48.56 s · 22 GiB RAM</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- Benchmark 3: Private LLM Inference -->
+          <div class="b-item">
+            <div class="b-top">
+              <div><span class="b-name">Zero-Knowledge Quantized MoE LLM</span><span class="b-sub">(Executed Gaussian ZK vs. Anthropic FlashProve)</span></div>
+              <span class="b-win">150× SMALLER · 1,000× VERIFY</span>
+            </div>
+            <div class="bars">
+              <div class="bar-row">
+                <span class="bar-lbl"><b>SPLIFF ConeProve</b></span>
+                <div class="bar-track"><div class="bar-fill fill-ours" style="width: 95%;"></div></div>
+                <span class="bar-val">128.5 KiB · 15.8 ms</span>
+              </div>
+              <div class="bar-row">
+                <span class="bar-lbl">FlashProve</span>
+                <div class="bar-track"><div class="bar-fill fill-base" style="width: 8%;"></div></div>
+                <span class="bar-val muted">19–24 MB · 17,000 ms</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- Benchmark 4: Solana Mainnet Slot -->
+          <div class="b-item">
+            <div class="b-top">
+              <div><span class="b-name">Whole 5-ELF Mainnet Solana Slot</span><span class="b-sub">(512 txs · 2.23M sBPF insts: Raydium, Orca, Token-2022, SPL)</span></div>
+              <span class="b-win">&lt; 400 ms SLOT TIME!</span>
+            </div>
+            <div class="bars">
+              <div class="bar-row">
+                <span class="bar-lbl"><b>SPLIFF</b> (Laptop M2 Max)</span>
+                <div class="bar-track"><div class="bar-fill fill-ours" style="width: 92%;"></div></div>
+                <span class="bar-val">350 ms best (398ms med)</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="chips">
+          <div class="chip g">
+            <div class="cn">414.6k SHA/s</div>
+            <div class="cl"><b>1.244M SIMON/s</b> on one 70W 2018 Tesla T4 (151.7k SHA/s on M2 Max).</div>
+          </div>
+          <div class="chip">
+            <div class="cn">38.8 MiB RAM</div>
+            <div class="cl">Streams <b>7.25 billion gate-bits</b> (262k SHA-256s) in constant O(1) memory.</div>
+          </div>
+          <div class="chip v">
+            <div class="cn">1.99M ILP/s</div>
+            <div class="cl">Certifies NP-hard 0-1 integer optima &amp; 21M auction orders/s via ℤ-duality.</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="footer">
+    <div><b>Open-Source AGPL-3.0:</b> Full 29-page paper + <b>15,209-line zero-sorry Lean 4.37.1 proof suite</b> + Metal 4, CUDA, Vulkan 1.4, AVX-512 &amp; AMD XDNA 2 NPU provers.</div>
+    <div class="mono" style="color:#7dd3fc;">github.com/emberian/spliff · Dec 2026</div>
+  </div>
+
+</body>
+</html>

@@ -1,0 +1,212 @@
+#pragma once
+#include "ntt.hpp"
+#include "leaf.hpp"
+// All verifier operations consume only the fixed B4 key, the statement,
+// and the proof. W,V, the prover's expanded J and alpha are unavailable.
+static bool validateRanges(const Shape &s, const Proof &p) {
+    for (int col = 0; col < K; col++) {
+        i128 sq = 0;
+        for (int i = 0; i < K; i++) {
+            auto a = p.g[col * K + i];
+            if (a > u32(s.m) || a != p.g[i * K + col])
+                return false;
+            i128 y = p.y[col * K + i];
+            sq += y * y;
+        }
+        if (sq > 220ll * 220 * s.m)
+            return false;
+        for (int i = 0; i < 2048; i++)
+            if (p.c[col * 2048 + i] >= P[i / 1024])
+                return false;
+    }
+    // Component bound implies the specified squared column bound.
+    int peak = 0;
+    for (size_t i = 0; i < p.z.n; i++)
+        peak = std::max(peak, std::abs(int(p.z[i])));
+    if (peak > 32512)
+        return false;
+    return true;
+}
+static bool checkCommit(const Key &key, const Proof &p, const Fold &fold) {
+    array<bool, T * 2> ok = {};
+    par(T * 2, [&](int h) {
+        int t = h / 2, i = h % 2;
+        u32 mod = P[i];
+        u64 acc[1024] = {};
+        for (u32 b = 0; b < key.rings; b++) {
+            u32 w[256];
+            for (int j = 0; j < 256; j++) {
+                int x = p.z[(b * 256 + j) * T + t];
+                w[j] = x < 0 ? mod + x : u32(x);
+            }
+            key.n[i].ntt(w);
+            auto a = key.freq.data() + (i * key.rings + b) * 1024;
+            for (int j = 0; j < 1024; j++)
+                acc[j] += u64(a[j]) * w[j % 256];
+            // Four products plus the previous reduced residue fit in u64.
+            if (b % 4 == 3)
+                for (auto &x : acc)
+                    x %= mod;
+        }
+        for (int j = 0; j < 1024; j++) {
+            i64 rhs = 0;
+            for (int c = 0; c < K; c++)
+                rhs += i64(p.c[c * 2048 + i * 1024 + j]) * fold.alpha[c * T + t];
+            if (i64(acc[j]) != (rhs % mod + mod) % mod)
+                return;
+        }
+        ok[h] = true;
+    });
+    return std::all_of(ok.begin(), ok.end(), [](bool x) { return x; });
+}
+static bool checkProjection(const Projection &j, const Proof &p, const Fold &fold) {
+    vector<i16> mask(4096 * K);
+    for (int k = 0; k < K * 4096; k++) {
+        u32 x = j.raw[(k / 32) * 2], y = j.raw[(k / 32) * 2 + 1];
+        mask[k] = int((x >> (k % 32)) & 1) - int((y >> (k % 32)) & 1);
+    }
+    vector<i32> u(T * j.len);
+    par(j.blocks, [&](int block) {
+        // Signed W' -> J1 W'. Exact i32 through all 4096 terms.
+        alignas(64) i16 z[T][4096];
+        for (int k = 0; k < 4096; k++)
+            for (int h = 0; h < T; h++)
+                z[h][k] = p.z[(block * 4096 + k) * T + h];
+        for (int row = 0; row < K; row++) {
+            auto a = mask.data() + row * 4096;
+            for (int t = 0; t < T; t++) {
+                i32 sum = 0;
+                for (int k = 0; k < 4096; k++)
+                    sum += i32(z[t][k]) * a[k];
+                u[t * j.len + block * K + row] = sum;
+            }
+        }
+    });
+    array<bool, K> ok = {};
+    par(K, [&](int row) {
+        vector<i32> b(j.len);
+        for (int k = 0; k < j.len; k += 32) {
+            auto r = (row * j.len + k) / 16;
+            u32 x = j.j2[r], y = j.j2[r + 1];
+            for (int l = 0; l < 32; l++)
+                b[k + l] = int((x >> l) & 1) - int((y >> l) & 1);
+        }
+        for (int t = 0; t < T; t++) {
+            i64 lhs = 0, rhs = 0;
+            for (int k = 0; k < j.len; k++)
+                lhs += i64(b[k]) * u[t * j.len + k];
+            for (int c = 0; c < K; c++)
+                rhs += i64(fold.alpha[c * T + t]) * p.y[c * K + row];
+            if (lhs != rhs)
+                return;
+        }
+        ok[row] = true;
+    });
+    return std::all_of(ok.begin(), ok.end(), [](bool x) { return x; });
+}
+// Evaluate L W' + c sigma independently in Z. Reject out-of-range wires
+// before reuse. All op sums are consequently safe even on malformed data.
+static bool checkInteger(const Dag &dag, const Proof &p, const PublicFold &io, const Target &goal) {
+    vector<i16> v(T * dag.m);
+    const int chunk = 32, groups = dag.lanes / chunk;
+    vector<u8> ok(T * groups);
+    par(T * groups, [&](int task) {
+        int t = task / groups, lane = (task % groups) * chunk;
+        using Line = array<i32, chunk>;
+        vector<Line> mem(dag.size());
+        mem[1].fill(goal.sigma[t]);
+        for (int j = 0; j < dag.inputs; j++)
+            for (int k = 0; k < chunk; k++)
+                mem[2 + j][k] = io.v[(j * dag.lanes + lane + k) * T + t];
+        for (int j = 0; j < dag.n; j++)
+            for (int k = 0; k < chunk; k++) {
+                auto x = p.z[(j * dag.lanes + lane + k) * T + t];
+                if (!dag.sim && j < dag.inputs && x != mem[2 + j][k])
+                    return;
+                mem[dag.wbase + j][k] = x;
+            }
+        for (int i = 0; i < int(dag.ops.size()); i++) {
+            auto &o = dag.ops[i];
+            auto &line = mem[dag.base + i];
+            for (int j = 0; j < o.count; j++) {
+                auto &src = mem[o.src[j]];
+                for (int k = 0; k < chunk; k++)
+                    line[k] += o.scale[j] * src[k];
+            }
+            int biggest = 0;
+            for (auto x : line)
+                biggest = std::max(biggest, std::abs(x));
+            if (biggest > 32512)
+                return;
+        }
+        for (int j = 0; j < dag.outputs; j++)
+            for (int k = 0; k < chunk; k++)
+                if (mem[dag.out[j]][k] != io.v[((dag.inputs + j) * dag.lanes + lane + k) * T + t])
+                    return;
+        for (int j = 0; j < dag.n; j++)
+            for (int k = 0; k < chunk; k++)
+                v[t * dag.m + j * dag.lanes + lane + k] = mem[dag.v[j]][k];
+        ok[task] = 1;
+    });
+    if (std::find(ok.begin(), ok.end(), 0) != ok.end())
+        return false;
+    array<bool, T> valid = {};
+    par(T, [&](int a) {
+        auto x = v.data() + a * dag.m;
+        i64 sum = 0;
+        for (int i = 0; i < dag.m; i++)
+            sum += x[i];
+        if (sum != goal.linear[a])
+            return;
+        for (int b = a; b < T; b++) {
+            auto y = v.data() + b * dag.m;
+            i64 sum2 = 0;
+            for (int i = 0; i < dag.m; i++)
+                sum2 += i64(x[i]) * y[i];
+            if (sum2 != goal.gram[a][b])
+                return;
+        }
+        valid[a] = true;
+    });
+    return std::all_of(valid.begin(), valid.end(), [](bool x) { return x; });
+}
+struct Verifier {
+    Dag dag;
+    const Key &key;
+    Projection j;
+    Fold f;
+    explicit Verifier(const Shape &s, const Key &key) : dag(s.sim), key(key), j(s.m), f(s.m) {
+        circuit(dag, s.sim);
+    }
+    const char *verify(const Statement &s, Proof &p, bool verbose = false) {
+        double t = ms();
+        if (!validateRanges(s, p))
+            return "range";
+        Transcript tr;
+        Hash seed = tr.bindC(s, p);
+        tr.bindYG(p, f);
+        Mixer mix = tr.bindZ(p);
+        Target goal(p, f);
+        F r[22] = {};
+        if (!verifyRounds(p, tr, mix, goal, r))
+            return "sumcheck";
+        double a = ms();
+        PublicFold io(s, f);
+        if (!(transposeTie(dag, mix, r, goal, io, p.z.p) == p.end))
+            return "transpose";
+        double b = ms();
+        if (!checkCommit(key, p, f))
+            return "commitment";
+        double c = ms();
+        j.expand(seed);
+        if (!checkProjection(j, p, f))
+            return "projection";
+        double d = ms();
+        if (!checkInteger(dag, p, io, goal))
+            return "integer";
+        if (verbose)
+            printf("verify %s replay=%.3f tie=%.3f AW=%.3f JW=%.3f exact=%.3f\n", s.name(), a - t, b - a,
+                   c - b, d - c, ms() - d);
+        return nullptr;
+    }
+};

@@ -1,0 +1,149 @@
+{
+  "Gates.lean": "6c47feca564ee7882d7ed35bb3f4aae4fe00a25d39d28718ba5b6b9b3729a786",
+  "format": "CW1",
+  "sha256": {
+    "dag_sha256": "9b57b1457f94ef1536a629b5e29ab6fa87cfe084e16c51ed06f21d084e623785",
+    "operator": {
+      "B_nnz": 0,
+      "L_nnz": 233505660,
+      "bytes": 1802251879,
+      "c_nnz": 18382,
+      "diag_1": 4352,
+      "diag_neg2": 19712,
+      "diag_neg4": 3584,
+      "max_abs_bits": 111,
+      "sha256": "c3d02848867d9963356e443cb6e805f3e845a18039a7edc7c098410396d5fd19",
+      "tie_lhs_nnz": 6450636
+    },
+    "operator_sha256_by_source": {
+      "apple-metal": "c3d02848867d9963356e443cb6e805f3e845a18039a7edc7c098410396d5fd19",
+      "cuda-tensorcore": "c3d02848867d9963356e443cb6e805f3e845a18039a7edc7c098410396d5fd19",
+      "cuda-tensorcore_sha64": "c3d02848867d9963356e443cb6e805f3e845a18039a7edc7c098410396d5fd19",
+      "linux-avx512-vulkan-xdna2": "c3d02848867d9963356e443cb6e805f3e845a18039a7edc7c098410396d5fd19"
+    },
+    "proof": {
+      "complements": 2048,
+      "det_exponent_2": 26880,
+      "det_sign": 1,
+      "input_ties": 768,
+      "inputs": 768,
+      "ops": 27392,
+      "outputs": 256,
+      "rows": 27648,
+      "rules": {
+        "and": 4096,
+        "full_adder": 15616,
+        "inputBit": 768,
+        "skip_pair": 3584
+      },
+      "slice_counts": {
+        "Ch.AND": 4096,
+        "Ch.composed": 2048,
+        "Maj": 2048,
+        "Sigma0": 2048,
+        "Sigma1": 2048,
+        "T1": 2048,
+        "T1+T2": 2048,
+        "T2": 2048,
+        "d+T1": 2048,
+        "feed_forward": 256,
+        "schedule": 1536,
+        "sigma0": 1536,
+        "sigma1": 1536
+      },
+      "total_assignments": 616448,
+      "truth_assignments": {
+        "Ch.AND": 16384,
+        "Ch.composed": 16384,
+        "Maj": 16384,
+        "Sigma0": 16384,
+        "Sigma1": 16384,
+        "T1": 262144,
+        "T1+T2": 16384,
+        "T2": 16384,
+        "d+T1": 16384,
+        "feed_forward": 2048,
+        "schedule": 196608,
+        "sigma0": 12288,
+        "sigma1": 12288
+      },
+      "two_nonzero_operands": 4920,
+      "untied_solution_count_exponent_2": 768,
+      "witness_bits": 27648,
+      "word_additions": {
+        "T1": 64,
+        "T1+T2": 64,
+        "T2": 64,
+        "d+T1": 64,
+        "feed_forward": 8,
+        "schedule": 48
+      }
+    }
+  },
+  "simon": {
+    "dag_sha256": "211ae53fd3be474a509bb2253c32c7f0b42aaeb647cfa1651f1c46e241a54efb",
+    "operator": {
+      "B_nnz": 318754,
+      "L_nnz": 8545510,
+      "bytes": 32509856,
+      "c_nnz": 8160,
+      "diag_1": 0,
+      "diag_neg2": 8704,
+      "diag_neg4": 0,
+      "max_abs_bits": 26,
+      "sha256": "ed9937c8f1110c9f24c28f0ab981afd0012dc38f6a18c5857a36c09bc9ed16eb",
+      "tie_lhs_nnz": 215218
+    },
+    "operator_sha256_by_source": {
+      "apple-metal": "ed9937c8f1110c9f24c28f0ab981afd0012dc38f6a18c5857a36c09bc9ed16eb",
+      "cuda-tensorcore": "ed9937c8f1110c9f24c28f0ab981afd0012dc38f6a18c5857a36c09bc9ed16eb",
+      "linux-avx512-vulkan-xdna2": "ed9937c8f1110c9f24c28f0ab981afd0012dc38f6a18c5857a36c09bc9ed16eb"
+    },
+    "proof": {
+      "complements": 2143,
+      "det_exponent_2": 8704,
+      "det_sign": 1,
+      "input_ties": 0,
+      "inputs": 128,
+      "ops": 10847,
+      "outputs": 128,
+      "rows": 8704,
+      "rules": {
+        "and": 4352,
+        "full_adder": 4352
+      },
+      "slice_counts": {
+        "SIMON.AND": 4352,
+        "SIMON.XOR": 4352,
+        "SIMON.composed": 4352
+      },
+      "total_assignments": 121856,
+      "truth_assignments": {
+        "SIMON.AND": 17408,
+        "SIMON.XOR": 34816,
+        "SIMON.composed": 69632
+      },
+      "two_nonzero_operands": 4352,
+      "untied_solution_count_exponent_2": 0,
+      "witness_bits": 8704,
+      "word_additions": {}
+    }
+  },
+  "sources_sha256": {
+    "apple-metal": {
+      "circuit.hpp": "9688a4b84fd714306df16df2433a11f9db03171b8ea2b7f7bed886f9e0f68f6d",
+      "compiled_sections": "5067f4db52dbdd184f722a30f095368fbae34e636324e80c1480b508d5864111",
+      "verifier_evaluator": "fd2b69e23ffee9aa4e10cb6d709f31428bef1a0a2b40000fa5d0180ba0e27e17"
+    },
+    "cuda-tensorcore": {
+      "circuit.hpp": "ac1e08b01dd38ed77a82deec19caf7a2245f4fcb54a14341c04d42c734adccd1",
+      "compiled_sections": "8ab768f2d211233577ca7c2048fc59e4b2511a5cf3bb317f8bf42e63744b8239",
+      "verifier_evaluator": "e0249405eb5c872c564905010849e3bec56270bdc3cac924bcb0c331b227eecf"
+    },
+    "linux-avx512-vulkan-xdna2": {
+      "circuit.hpp": "9688a4b84fd714306df16df2433a11f9db03171b8ea2b7f7bed886f9e0f68f6d",
+      "compiled_sections": "5067f4db52dbdd184f722a30f095368fbae34e636324e80c1480b508d5864111",
+      "verifier_evaluator": "fd2b69e23ffee9aa4e10cb6d709f31428bef1a0a2b40000fa5d0180ba0e27e17"
+    }
+  }
+}

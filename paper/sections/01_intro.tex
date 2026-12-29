@@ -1,0 +1,84 @@
+\section{Introduction}\label{sec:intro}
+
+A 64-bit word can hold one bit from each of 64 SHA-256 compressions. Can a prover check the circuit while its wires are still packed this way?
+
+Many arithmetic proof systems begin by computing, for each gate, a residual $g(x)$ that vanishes on a valid trace. Over a field, the plain sum of the residuals can vanish even if individual residuals do not. A verifier therefore chooses a point $r$ and asks for a weighted sum such as
+\[
+  \sum_{x\in\B^m}\eqw(r,x)g(x)=0 .
+\]
+Here $\eqw$ is the multilinear extension of equality. Packed tables can delay the cost of random weighting in the early rounds. Eventually the prover must represent folded values at the precision of the challenge field.
+
+In a lattice proof this cost can dominate an already fast commitment. Ramakrishna reports up to 2.65\,MHz for Lattice Jolt on Zen~5 with 16 virtual CPUs. The shared front-end sumchecks account for most of the time across commitment choices \cite[Secs.~5.1, 6.3]{kestrel}. The arithmetic includes extension-field work over $\F_{q^2}$. We ask which of those field operations the gate relation itself requires.
+
+\lead{A different order of operations.}
+Over the integers a wire value $z$ satisfies $z(z-1)\geq 0$. Suppose all the validity conditions of a circuit can be expressed by asking whether a list of affine forms consists of bits. Stack their values in $V$, with one column per chunk. For each column $v$, it suffices to check $\langle v,v\rangle=\langle\one,v\rangle$. Thus a word of 64 packed evaluations can contribute directly, by AND and population count, to the small matrix $G=V\tp V$. We perform the contraction along the long dimension while both operands are still binary.
+
+For $K$ columns the prover commits to the stored bits and fixes $G$ before the verifier samples $\Alpha\in\Z^{K\times\tau}$. Each of the $\tau$ columns specifies a short linear combination of the original $K$ columns. The verifier checks all pairwise products of the combinations at once, requiring
+\begin{equation}\label{eq:headline}
+ (V\Alpha)\tp(V\Alpha)=\Alpha\tp G\Alpha.
+\end{equation}
+Why does this test gate validity? The prover must also equate the diagonal of $G$ to the column sums of $V$. If $G$ is correct, each difference is precisely a sum of nonnegative integer defects. Without this linear check even an invalid trace satisfies \eqref{eq:headline} with its true Gram matrix. A commitment and a pre-fold projection allow the security argument to recover \emph{integer} columns. The verifier must also tie the folded values to the declared circuit and its public ports.
+
+\begin{table}[t]
+\caption{Warm raw proving on 16,384 SHA compressions, 65,536 SIMON permutations or the stated signature task. GPU times include host work. The first group includes serialization. Signature clocks end at the in-memory proof fields.}\label{tab:head}
+\centering\small
+\begin{tabularx}{\columnwidth}{@{}Yrr@{}}
+\toprule
+Engine and workload & ms & Instances/s\\\midrule
+M2 Max Metal, SHA &107.997&151,707\\
+M2 Max Metal, SIMON &143.264&457,450\\
+890M + Zen 5, SHA &261.77&62,589\\
+890M + Zen 5, SIMON &316.78&206,879\\
+890M + XDNA 2, SHA &530.99&\textemdash\\
+890M + XDNA 2, SIMON &628.38&\textemdash\\
+T4 CUDA B4, SHA &40.34&406,155\\
+T4 CUDA B4, SIMON &52.67&1,244,251\\\midrule
+M2 Max, SLH-DSA (64) &2,605.12&24.57\\
+M2 Max, XMSS-BLAKE3 &2,040.58&637.07\\
+M2 Max, XMSS-SHA256 &3,418.70&380.26\\
+\bottomrule
+\end{tabularx}
+\src{Consecutive Apple trials, rotating AMD schedules, tiled NPU runs and native CUDA trials in \cref{sec:hardware}. The M2 Max signature rates count 64 SLH-DSA or 1,300 leanXMSS tasks per batch on Metal 4 (\cref{sec:sigs}).}
+\end{table}
+
+\subsection{Contributions and scope}
+
+Three choices determine what the verifier learns and how much work it performs.
+
+\lead{Which values must be committed?}
+The compiler stores carries and reconstructs other wires as affine forms. In a five-operand addition one carry travels two positions. Two rows per position then certify all three output digits. We account for 27,648 stored bits and as many rows in a SHA-256 compression, including the effect of arbitrary fan-out (\cref{sec:arith}).
+
+\lead{Which randomness protects which claim?}
+The first challenge tests integer representatives. The second tests the Gram matrix. With a 255-element alphabet, the joint bound for the Gram test and repeated row challenges reaches $2^{-128}$ at width 17 for 64 columns and 18 for 256 columns. The off-diagonal equations are essential to this bound (\cref{sec:fold}). In Lean, an accepting byte string, suitable row forks and reference openings yield satisfying Boolean inputs or an explicit collision, projection or Gram event. We give separate arguments for uniform binary and dense binomial projections. Neither argument supplies a tail bound for the two-level map used in the hardware trials (\cref{sec:projection,sec:strict,sec:lean}).
+
+\lead{Who evaluates the folded circuit?}
+The public receipts in \cref{tab:head} disclose the signed folded witness $W'=W\Alpha$, where $W$ collects the stored columns. We call this opening a \emph{raw leaf}. At the smaller SHA batch the witness occupies 60.75\,MiB. The verifier reads it in full. Beyond the two challenges of the fold, a quadratic reduction takes 21 rounds for this batch (\cref{sec:leaf}). A simulator for one masked response addresses only part of the privacy problem (\cref{sec:zk}).
+
+The distinction matters in practice. In the matched Metal experiment on SHA-256, packed unweighted sumcheck takes 124.44\,ms and Gram folding takes 202.79\,ms. Folding saves seven sequential challenges. The 107.997\,ms in \cref{tab:head} comes from a separate series of consecutive proofs. We use the matched comparison to isolate the choice of reduction (\cref{sec:ablation}). The mechanization also covers arithmetic used outside the hash circuits, including polynomial carries, optimality certificates and the recombination of secret shares (\cref{tab:red}). The experiments vary the machine schedule, the statement and the work delegated to the receiver (\cref{sec:hardware,sec:apps}).
+
+\subsection{Relation to prior work}
+
+\lead{Integer Booleanity.}
+The use of an unweighted sum to check bits over the integers builds on the inner-product and norm techniques of Lyubashevsky, Nguyen and Plan\c con (LNP22) \cite{lnp,fast}. A range argument lets an inner product proved modulo an integer be interpreted over $\Z$. Dao's FastBool combines structured modular projections with unweighted Booleanity and packed sumcheck. Pairwise Hamming distances support its early rounds \cite{fast}. For bits $x_i$, coefficients $a_i$ and $s=\sum_i a_i$, expansion gives
+\[
+ \Big(\sum_i a_i x_i\Big)\Big(\sum_i a_i x_i-s\Big)
+ =-\sum_{i<j}a_i a_j(x_i\oplus x_j).
+\]
+The appearance of $s$ foreshadows the folded constant in our affine map. A virtual XOR still needs a parity carry unless another gate supplies it.
+
+Williams and Xi encode a deterministic chunk as a nonnegative quadratic with parity-based NAND, a square-root lookup, address and endpoint ties, and a matrix of pairwise chunk products \cite[Secs.~3.2--3.4]{wx}. Complementing the NAND output gives the AND row below. The same parity argument gives a full adder. Our contribution here is the specific carry schedule and its use in a committed, scalar, packed implementation.
+
+Their commitment-free Merlin--Arthur construction has a different cost model. For superpolynomial time $T$ and space $T^{o(1)}$, its simplified regime has $T^{3/4+o(1)}$ communication and verification. The message can include configurations and expensive table entries. The verifier can reconstruct light entries by replay. A transferable commitment-based receipt replaces that access pattern with a binding and opening obligation.
+
+There is also a finite-size issue. In the Viderman-style line test \cite{vid,wx}, write $L_c$ for code length and $\delta$ for the relative distance parameter. The distance multiplier and the resulting lower bound on rejection in the trace test of Williams and Xi are
+\[
+ \kappa_r=\frac{4(2r)^8}{\delta^{7r}},
+ \qquad \lambda=\frac{\delta^{2m}}{4L_c^2\kappa_{2m}}.
+\]
+For scale, substituting $m=2$, $\delta=1/2$ and $L_c=256$ gives $\lambda=2^{-76}\approx1.32\cdot10^{-23}$. This illustrative substitution in the bound makes no assertion about achievable code parameters or observed rejection. The $\delta^{7r}$ dependence makes an asymptotically useful guarantee weak at small sizes. It places no lower bound on the cost of \emph{every} tensor test.
+
+\lead{Folding and commitments.}
+LaBRADOR commits to symmetric pairwise products and linear terms, including commitments to commitments \cite{lab}. Symphony already combines high arity, low-norm challenges, projection and streaming \cite{symph}. Its compiler can avoid embedding Fiat--Shamir hashes in the statements being proved. Our fixed-key batching in \cref{sec:closure} addresses a different cost, namely repeated evaluation of the same public matrix. SALSAA integrates norm and sumcheck claims \cite{salsaa}, while RoKoko uses committed cross terms for split-and-fold \cite{rokoko}. Kestrel supplies the closest projection, centered modular reset, flat Ajtai commitment and tucked two-tier opening machinery \cite{kestrel}. Our use of two roots preserves the order in which a different pair of objects must be bound. The quadratic reduction in \cref{sec:leaf} converts \eqref{eq:headline} into two terminal linear evaluations that require authentication.
+
+\lead{Comparators.}
+Flock specializes a hash-based proof to batched Boolean R1CS with optimized zero and linear checks \cite{flock}. Binary Jolt instead proves RISC-V over binary fields \cite{bj}. Hotwire links unordered tables by one-hot pointers \cite{hot}. ZoltraaK organizes branching as calls between recursive constraint systems \cite{zol}. FlashProve proves inference against a committed model \cite{flash}. These systems illuminate different costs. Matching a hash, an instruction count or a matrix shape alone leaves disclosure, memory semantics, proof size and verifier work unspecified. We therefore use matched experiments within one implementation for causal comparisons.
