@@ -1,7 +1,7 @@
 # Run from a staged directory. No shared CUDA or compiler caches.
 param([ValidateSet("build","host","kernels","sample","bench","check","info","test")][string]$Task="info",
       [ValidatePattern('^[a-zA-Z0-9_-]+$')][string]$Guest="fibonacci",
-      [ValidateRange(1,30)][int]$Trials=5,[ValidateRange(1,1048576)][int]$Cycles=1048576,[switch]$Spans)
+      [ValidateRange(1,30)][int]$Trials=5,[ValidateRange(1,1048576)][int]$Cycles=1048576,[switch]$Spans,[ValidateSet("","check","host")][string]$Replay="")
 $ErrorActionPreference="Stop"
 Set-Location -LiteralPath $PSScriptRoot
 $env:PATH="$env:ProgramFiles\LLVM\bin;"+$env:PATH
@@ -11,6 +11,7 @@ $env:OMP_NUM_THREADS="8"
 $env:OMP_WAIT_POLICY="ACTIVE"
 $env:KMP_AFFINITY="disabled"
 if ($Spans) { $env:RV_PROFILE="1" }
+if ($Replay) { $env:RV_REPLAY=$Replay }
 function Invoke-Program([string]$File,[string]$Parameters,[int]$Timeout=45000) {
     $info=New-Object System.Diagnostics.ProcessStartInfo
     $info.FileName=if ($File.StartsWith(".")) { Join-Path $PSScriptRoot $File } else { $File }

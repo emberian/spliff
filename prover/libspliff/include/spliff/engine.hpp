@@ -1591,31 +1591,48 @@ inline K0_36 contract_single_verifier_bridge(
                 if (arm_mode == 0)
                     p_kd[k * T + t] = scale_data * kw.eq_lane[k] * mix_d[t];
             }
-        vector<K0_36> v8_parts(T, K0_36::zero());
-        par_for(T, [&](int t) {
-            K0_36 loc = K0_36::zero();
+        // One task per block and folded column. The 42 powers a row needs are the
+        // same for the whole block, and 42 products of a 36-bit and a 9-bit
+        // value fit 64 bits.
+        total = total + par_sum_k0(B * T, [&](int bt, K0_36 &sum) {
+            int b = bt / T, t = bt % T;
             int z_col_ring0 = h0.r_z_start + t * rings_per_col * 3;
-            for (int rb = 0; rb * 64 < sh.m; ++rb) {
-                int b = (rb * 64) >> 16, bt = b * T + t;
+            u64 cm[5][6][7], g7[5], g14[5];
+            for (int rep = 0; rep < 5; ++rep) {
+                g7[rep] = pw_dv8[rep][7];
+                g14[rep] = pw_dv8[rep][14];
+                for (int c = 0; c < n_v8_coords; ++c)
+                    for (int m = 0; m < 7; ++m)
+                        cm[rep][c][m] = pw_dv8[rep][(c * (B * T) + bt) * 21 + m];
+            }
+            for (int rb = b * 1024; rb < (b + 1) * 1024 && rb * 64 < sh.m; ++rb) {
                 u128 acc8[5][8] = {};
-                for (int e = 0; e < 64 && rb * 64 + e < sh.m; ++e) {
-                    int row = rb * 64 + e, k = row % sh.lanes;
-                    Fp3 aw = kw.adj_w[row / sh.lanes];
+                int row = rb * 64, j = row / sh.lanes, k = row % sh.lanes;
+                for (int e = 0; e < 64 && row < sh.m; ++e, ++row) {
+                    Fp3 aw = kw.adj_w[j];
+                    int lane = k;
+                    if (++k == sh.lanes) {
+                        k = 0;
+                        ++j;
+                    }
                     if (aw == Fp3::zero()) continue;
-                    Fp3 fa = aw * p_ka[k * T + t];
+                    Fp3 fa = aw * p_ka[lane * T + t];
                     u64 f6[6] = {fa.a, fa.b, fa.c, 0, 0, 0};
                     if (arm_mode == 0) {
-                        Fp3 fd = aw * p_kd[k * T + t];
+                        Fp3 fd = aw * p_kd[lane * T + t];
                         f6[3] = fd.a; f6[4] = fd.b; f6[5] = fd.c;
                     }
+                    u32 d9[6][7];
+                    for (int c = 0; c < n_v8_coords; ++c) {
+                        u64 v = f6[c];
+                        for (int m = 0; m < 7; ++m, v >>= 9) d9[c][m] = u32(v & 511ULL);
+                    }
                     for (int rep = 0; rep < 5; ++rep) {
-                        u128 ws = 0;
-                        for (int c = 0; c < n_v8_coords; ++c) {
-                            u64 v = f6[c];
-                            for (int m = 0; m < 7 && v != 0; ++m, v >>= 9)
-                                ws += u128(pw_dv8[rep][(c * (B * T) + bt) * 21 + m]) * (v & 511ULL);
-                        }
-                        u64 wt = q36_reduce(ws);
+                        u64 ws = 0;
+                        for (int c = 0; c < n_v8_coords; ++c)
+                            for (int m = 0; m < 7; ++m)
+                                ws += cm[rep][c][m] * d9[c][m];
+                        u64 wt = q36_reduce(u128(ws));
                         const u64 *ec = eq_c64[rep][e].c.data();
                         for (int d = 0; d < 8; ++d) acc8[rep][d] += u128(ec[d]) * wt;
                     }
@@ -1626,15 +1643,11 @@ inline K0_36 contract_single_verifier_bridge(
                 for (int rep = 0; rep < 5; ++rep) {
                     K0_36 base_k;
                     for (int d = 0; d < 8; ++d) base_k.c[d] = q36_reduce(acc8[rep][d]);
-                    u64 g7 = pw_dv8[rep][7], g14 = pw_dv8[rep][14];
-                    K0_36 r_comb = rw[0] + rw[1].scale(g7) + rw[2].scale(g14);
-                    loc = loc + r_comb * base_k;
+                    K0_36 r_comb = rw[0] + rw[1].scale(g7[rep]) + rw[2].scale(g14[rep]);
+                    sum = sum + r_comb * base_k;
                 }
             }
-            v8_parts[t] = loc;
         });
-        for (const auto &pt : v8_parts)
-            total = total + pt;
     }
 
     int masks_ring0 = h0.r_u1_c;

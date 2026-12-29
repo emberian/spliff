@@ -1,8 +1,8 @@
 # RV64IM guest receipts
 
-At 1,048,576 retired instructions, the v8 prover commits **112–208 bits/cycle** on Fibonacci, RAM pointer chase, SHA-256 and M50. On a GeForce RTX 3080 the median warm proof took **116.6–196.9 ms (5.33–8.99 MHz)**. Complete receipts measured **299,071–300,567 bytes**. The standalone CPU checker verified them without executing the guest.
+At 1,048,576 retired instructions, the v8 prover commits **112–208 bits/cycle** on Fibonacci, RAM pointer chase, SHA-256 and M50. On a GeForce RTX 3080 the median warm proof took **82.9–113.7 ms (9.22–12.64 MHz)**. Complete receipts measured **299,061–300,574 bytes**. The standalone CPU checker verified them without executing the guest.
 
-**Both targets remain open.** No million-cycle proof finished in 100 ms, so none reached 10 MHz. No receipt is below 95 KB. The second target is out of reach for this protocol at the present security level, for the reason given under [Receipt size](#receipt-size). These are fixture measurements. Programs with many distinct short runs can cost much more per instruction.
+**The targets remain open.** Fibonacci is the only guest whose median warm proof finished within 100 ms, and none reached 15 MHz. No receipt is below 95 KB. The second target is out of reach for this protocol at the present security level, for the reason given under [Receipt size](#receipt-size). These are fixture measurements. Programs with many distinct short runs can cost much more per instruction.
 
 **Experimental security.** The rank-4 outer keys are gone. Every cascade hop and the terminal opening use rank-20 keys over p = 2⁶¹−1, and [security.py](security.py) estimates at least 135 post-quantum bits for each of them. Those are core-SVP estimates of known lattice attacks on the stated norm bounds, not proofs. The compact rank-7 block key is separate and unchanged. The integer-lift conditions for the positive-cone argument, the run compiler, the masked tree composition and the extraction slack accumulated across the four hops still lack an end-to-end security proof. The public run histogram discloses control-flow information. Treat these as research receipts. Do not rely on them for adversarial execution or secrets.
 
@@ -12,43 +12,46 @@ At 1,048,576 retired instructions, the v8 prover commits **112–208 bits/cycle*
 
 ### GeForce RTX 3080, CUDA 13.1
 
-The host is an i7-10700KF running Windows 11, and the card was idle. Cold is the first receipt of a new process, as the median of five launches. Warm is the median of the next five proofs in one process. Verify is the median of 30 standalone Windows CPU checks per guest, five per receipt. The size range covers all 40 receipts. The macOS CPU checker accepted the 24 files of the warm sweep.
+The host is an i7-10700KF running Windows 11. The card was idle, on a PCIe Gen 3 x16 link that copied 8.8 GB/s from pageable host memory. Cold is the first receipt of a new process, as the median of five launches. Warm is the median of the next five proofs in one process. Verify is the median of 30 standalone Windows CPU checks per guest, five per receipt. The size range covers all 40 receipts. The macOS CPU checker accepted the 24 files of the warm sweep, with medians of 21.0–32.8 ms.
 
-| Guest | Bits/cycle | Cold ms | Cold MHz | Warm ms | Warm MHz | Proof B | Verify ms |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| Fibonacci | 112 | 353.57 | 2.966 | 116.64 | 8.990 | 299,071–299,109 | 21.04 |
-| RAM pointer chase | 208 | 409.94 | 2.558 | 162.36 | 6.458 | 300,520–300,567 | 23.90 |
-| SHA-256 | 128 | 398.16 | 2.634 | 170.45 | 6.152 | 300,288–300,340 | 43.41 |
-| M50 | 208 | 421.80 | 2.486 | 196.90 | 5.325 | 299,382–299,421 | 22.99 |
+| Guest | Bits/cycle | Cold ms | Cold MHz | Warm ms | Warm MHz | Best warm ms | Proof B | Verify ms |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Fibonacci | 112 | 257.67 | 4.069 | 82.93 | 12.644 | 74.57 | 299,061–299,112 | 23.90 |
+| RAM pointer chase | 208 | 290.90 | 3.605 | 105.64 | 9.926 | 93.25 | 300,514–300,574 | 26.03 |
+| SHA-256 | 128 | 291.86 | 3.593 | 113.69 | 9.223 | 103.45 | 300,297–300,355 | 46.70 |
+| M50 | 208 | 283.70 | 3.696 | 110.18 | 9.517 | 100.96 | 299,398–299,447 | 25.44 |
 
-The fastest single warm proof was Fibonacci at 113.97 ms. The previous receipts on this card took 1,025–1,549 ms cold, with rank-4 outer keys and 103 KB files. The [Ampere reference](../../prover/cuda-tensorcore/rtx3080.csv) reports 68.1054 ms for its `sha16` circuit. RV64IM uses a different statement, bus protocol and ring layout.
+Warm samples of one guest spread by 15–33 ms. Part of that is the Gaussian response, which is redrawn 2.7 times on average and costs about 2.5 ms per draw.
+
+Two earlier sweeps of this card had it on a one-lane link that copied 0.65 GB/s. With the rank-4 outer keys and 103 KB files, cold proofs took 1,025–1,549 ms. With the present keys and the trace uploaded from the host, warm proofs took 116.6–196.9 ms. The [Ampere reference](../../prover/cuda-tensorcore/rtx3080.csv) proves a different statement with a different bus protocol and ring layout.
 
 ### Apple M2 Max, Metal 4
 
-These samples ran while other workloads held the one-minute load average above 300, and they say little about the Metal path. Cold is the first receipt in a new process. Warm is the median of the next three proofs. Verify is the median of 28 fresh checker runs per guest.
+These samples ran while other workloads held the one-minute load average near 90. Cold is the first receipt in a new process. Warm is the median of the next three proofs. Verify is the median of 28 fresh checker runs per guest.
 
 | Guest | Bits/cycle | Cold ms | Warm ms | Warm MHz | Proof B | Verify ms |
 |---|---:|---:|---:|---:|---:|---:|
-| Fibonacci | 112 | 3,485.27 | 1,232.71 | 0.851 | 299,098–299,111 | 35.63 |
-| RAM pointer chase | 208 | 1,301.91 | 1,069.30 | 0.981 | 300,529–300,559 | 26.51 |
-| SHA-256 | 128 | 960.48 | 988.34 | 1.061 | 300,284–300,344 | 41.96 |
-| M50 | 208 | 1,096.93 | 887.59 | 1.181 | 299,385–299,438 | 30.07 |
-
-One Metal submission in an earlier run of this sweep was cancelled by the system for impacting interactivity. The same binary then completed every sample above.
+| Fibonacci | 112 | 783.90 | 342.00 | 3.066 | 299,077–299,099 | 13.23 |
+| RAM pointer chase | 208 | 714.69 | 637.52 | 1.645 | 300,510–300,566 | 21.83 |
+| SHA-256 | 128 | 575.23 | 491.09 | 2.135 | 300,323–300,331 | 29.47 |
+| M50 | 208 | 729.61 | 578.39 | 1.813 | 299,389–299,450 | 18.54 |
 
 ### Where the time goes
 
-Median warm Fibonacci proof on the RTX 3080, in milliseconds: opening 59.7, pack 21.8, logup 9.1, projection and Gram 8.3, execute 8.2, commit 6.9, leaf 1.5. The device was busy for 30.8 ms of the 116.6. The rest is host work and transfers.
+Median warm Fibonacci proof on the RTX 3080, in milliseconds: opening 45.0, execute 13.0, commit 6.6, logup 6.4, projection and Gram 5.3, pack 4.1, leaf 1.4. The device was busy for 34.5 ms of the 82.9. M50 keeps the device busy for 54.1 ms, so its device time alone exceeds the 52 ms that 20 MHz would allow.
 
-The card sits on a one-lane PCIe link, which moved about 0.65 GB/s in these runs. Before this work a proof uploaded 82 MB and spent 122 ms doing so. It now uploads 18–33 MB. Almost all of that is the execution trace, 11.9 MB for Fibonacci and 22.5 MB for M50, sent as one unpadded bit stream per run instance. The equation weights of every hop are generated on the device from the challenges. Only small base planes for the mask sections cross the link. Product pairs, the tree cap and its digits stay on the device.
+The execution trace no longer crosses to the device. [Guest execution](vm.hpp) records a checkpoint about every 512 cycles: the registers, the position in the memory log, and how many instances of each run came before. The device [replays](replay.inc) each slice from its checkpoint and writes the raw inputs of every run instance it passes. A load or store contributes only its pre-value and gap. Fibonacci uploads 0.6 MB for this step and the RAM fixture 6.5 MB, where the packed trace took 11.9 and 20.5 MB. The same source file compiles for the host, Metal and CUDA. Small tables that are packed on the host read their inputs from a host replay.
 
-Guest execution records run instances and entry registers as it goes, so no second pass over the trace is needed. The remaining host costs in the opening are the terminal sumcheck and response, at about 25 ms, and they run on eight CPU threads. Setting `RV_PROFILE=1` adds per-span timings, transfer volumes and wire offsets to the JSON report.
+The equation weights of every hop and of the terminal sumcheck are generated on the device from the challenges. Only small base planes for the mask sections cross the link. Product pairs, the tree cap and its digits, the terminal pairs and all sumcheck rounds stay on the device. A whole proof uploads 8.6–21 MB and reads back 3.4–5.2 MB.
 
-The [Metal kernels](kernels.metal) and [CUDA backend](cuda) perform block commitments, bitmap-guided Bin1, Gram, folds, leaf reductions, fractional gates, row evaluations and their adjoints, and the large cascade operations. Kernels in [trace.inc](trace.inc) compile for both backends. CUDA reuses the [Ampere binary tensor tiles and INT8 folds](../../prover/cuda-tensorcore/ampere/) and implements the RV ring transforms and proof rounds separately.
+What remains on the host is guest execution at 9–15 ms, the Gaussian response, nineteen small round trips for the terminal roots at about 0.5 ms each, and the cost of about 275 separate submissions per proof. Setting `RV_PROFILE=1` adds per-span timings, transfer volumes and wire offsets to the JSON report.
+
+The [Metal kernels](kernels.metal) and [CUDA backend](cuda) perform block commitments, bitmap-guided Bin1, Gram, folds, leaf reductions, fractional gates, row evaluations and their adjoints, and the large cascade operations. Kernels in [trace.inc](trace.inc) and [replay.inc](replay.inc) compile for both backends. CUDA reuses the [Ampere binary tensor tiles and INT8 folds](../../prover/cuda-tensorcore/ampere/) and implements the RV ring transforms and proof rounds separately.
+
 
 ### Receipt size
 
-A Fibonacci receipt of 299,071 bytes holds 19 terminal roots (185,440 bytes), 19 row evaluations (27,816), one Gaussian response (73,668), and 12,147 bytes of sumcheck rounds, logup messages and headers.
+A Fibonacci receipt of 299,071 bytes holds 19 terminal roots (185,440 bytes), 19 row evaluations (27,816), one Gaussian response (73,668), and 12,147 bytes of sumcheck rounds, logup messages and headers. The cascade already keeps every intermediate commitment as digits of the next level. Only the terminal roots are on the wire.
 
 Every commitment must be bound before the challenge that depends on it. With four hops that is at least twelve separate events, and each ends in a root on the wire. A rank-20 root over p is 9,760 bytes. Roots alone therefore cost 117 KB or more at this rank, before any response. A smaller modulus does not help. The Module-SIS estimate needs about 72,000 bits of root for the 2³⁸·⁷ collision norm the Gaussian response allows, whatever the split between rank and modulus. The earlier 103 KB receipts used 2,048-byte rank-4 roots.
 
@@ -81,7 +84,7 @@ python3 -B cuda/stage.py tmp/rv-cuda
 cp build/*.bin tmp/rv-cuda/
 ```
 
-Copy that directory to a Windows build host with Visual Studio 2022 Community, LLVM with OpenMP, and CUDA 13.1. `powershell -File run.ps1 build` builds for SM 8.6 and creates `rv.exe`, `rv.cubin` and a standalone `check.exe`. `run.ps1 bench -Trials 5` writes one cold and five warm receipts per guest and checks each five times. `run.ps1 test -Guest fibonacci` proves once in a new process. Add `-Spans` for the profile. The staging script shares the application headers, prover and verifier, adapting the allocation, hashing, entropy, parallel loops and build environment. The binaries, intermediates and generated sources stay inside the staging directory.
+Copy that directory to a build host with CUDA 13.1. On Windows it needs Visual Studio 2022 Community and LLVM with OpenMP: `powershell -File run.ps1 build` builds for SM 8.6 and creates `rv.exe`, `rv.cubin` and a standalone `check.exe`. `run.ps1 bench -Trials 5` writes one cold and five warm receipts per guest and checks each five times. `run.ps1 test -Guest fibonacci` proves once in a new process. Add `-Spans` for the profile and `-Replay check` to compare every replayed input stream with the host reference. On Linux x86-64, `sh build_linux.sh` builds `rv`, `check` and a kernel module for the compute capability of the first GPU, and `sh run_linux.sh` runs the same sweep. The Linux checker was built with GCC 14 and accepted receipts from the Windows prover. The Linux prover has passed only a syntax check and has not run on a GPU. The staging script shares the application headers, prover and verifier, adapting the allocation, hashing, entropy, parallel loops and build environment. The binaries, intermediates and generated sources stay inside the staging directory.
 
 `python3 -B security.py` prints the Module-SIS and Module-LWE estimates and checks its constants against the headers.
 
@@ -117,6 +120,6 @@ The wire packs canonical 61-bit residues and a signed Rice-coded response with c
 
 ## Validation
 
-The suite checked 1,222 full-width and word M cases, 707 ALU/shift/load results, branches and jumps, SHA-256 of `abc`, decoder and immediate substitutions, RAM versions and addresses, byte counts, upper-tree nodes, masked rounds, state joins, altered claims and malformed receipts. CPU and Metal claims matched for flat and ELF fixtures. A separate repeated-XOR regression exercises the checked-copy fallback. The Windows and macOS CPU checkers both accepted every CUDA receipt of the four benchmark guests.
+The suite checked 1,222 full-width and word M cases, 707 ALU/shift/load results, branches and jumps, SHA-256 of `abc`, decoder and immediate substitutions, RAM versions and addresses, byte counts, upper-tree nodes, masked rounds, state joins, altered claims and malformed receipts. CPU and Metal claims matched for flat and ELF fixtures. A separate repeated-XOR regression exercises the checked-copy fallback. Every proof of the suite also replays its runs from the checkpoints and compares each input stream with the reference rows, so the replay source is checked on all of these cases. The CUDA build of the same source passed that comparison on the four million-cycle guests. The Windows and macOS CPU checkers both accepted every CUDA receipt of the four benchmark guests.
 
 The tampering command above, run with the macOS checker on one warm RTX 3080 receipt per guest, accepted the four originals and rejected **3,492 of 3,492 mutations** with zero false accepts, 873 per receipt. These are black-box regression checks, with no claim of cryptographic soundness.

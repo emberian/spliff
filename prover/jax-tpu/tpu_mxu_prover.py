@@ -7,8 +7,10 @@ CPU verifier.
 Every O(witness) step is an int8 x int8 -> int32 `lax.dot_general` (the TPU MXU path):
 the shared-block commitment, the Bin1 projection, the K x K Gram, the INT8 fold and the
 contractions that feed the outer argument. Bit-sliced trace generation and limb
-recombination are elementwise (VPU) work. Fiat-Shamir, extension-field arithmetic on
-tables of at most a few hundred thousand entries and the Gaussian opening run on the host.
+recombination are elementwise (VPU) work. Fiat-Shamir, the reverse pass through the
+gates, weight tables and the Gaussian opening run on the host. Sumcheck tables over the
+cubic extension are compiled kernels on the host CPU, or on the accelerator when they
+are long and it reproduces NumPy bit for bit; the verifier uses NumPy only.
 
 Pipeline (prover and verifier walk the same `protocol` function):
   trace -> block images of W -> [challenge J] -> Y = J W, Gram G -> [challenge alpha]
@@ -116,7 +118,7 @@ def f_neg(a, xp=np):
 
 # Prover-side placement of extension-field work. "dev" holds long sumcheck tables, "cpu"
 # is the host XLA device used for large products; both stay None for the verifier.
-FIELD = {"dev": None, "cpu": None, "min": 1 << 11, "mul_min": 1 << 12}
+FIELD = {"dev": None, "cpu": None, "min": 1 << 15, "tiny": 64, "mul_min": 1 << 12}
 
 
 def f_mul(a, b, xp=np):
@@ -216,6 +218,15 @@ def f_int(x):
 
 def eq_table(point):
     """[2^n, 3] table of eq(point, i); bit k of i pairs with point[k]."""
+    if len(point) <= 6:
+        t = [ONE]
+        for r in point:
+            hi = [s_mul(v, r) for v in t]
+            t = [s_sub(v, h) for v, h in zip(t, hi)] + hi
+        return np.array(t, dtype=np.uint64)
+    if FIELD["cpu"] is not None:
+        pts = np.array(point, dtype=np.uint64).reshape(len(point), 3)
+        return np.asarray(_eq_j(jax.device_put(pts, FIELD["cpu"])))
     t = f_const(ONE, (1,))
     for r in point:
         hi = f_mul(t, s_arr(r)[None, :])
@@ -243,6 +254,12 @@ def eq_bits(point, index):
 def mle(vec, point):
     """Multilinear extension of an F table at a point, by successive folds."""
     v = vec
+    if v.shape[0] <= 64:
+        t = [a_s(x) for x in v]
+        for r in point:
+            t = [s_add(t[j], s_mul(r, s_sub(t[j + 1], t[j]))) for j in range(0, len(t), 2)]
+        assert len(t) == 1
+        return t[0]
     for r in point:
         lo, hi = v[0::2], v[1::2]
         v = f_add(lo, f_mul(f_sub(hi, lo), s_arr(r)[None, :]))
@@ -758,8 +775,28 @@ except ImportError:                                   # the verifier needs none 
     jax = jnp = lax = None
 
 
+_ALIGN = []
+
+
+def gemm_align():
+    """cuBLASLt serves int8 GEMMs only with every dimension a multiple of 32; a TPU takes any shape."""
+    if not _ALIGN:
+        _ALIGN.append(32 if jax.devices()[0].platform == "gpu" else 1)
+    return _ALIGN[0]
+
+
 def dev_gemm(a, b):
-    return lax.dot_general(a, b, (((a.ndim - 1,), (0,)), ((), ())), preferred_element_type=jnp.int32)
+    """int8 [m, k] times int8 [k, n] -> int32 [m, n]."""
+    al = gemm_align()
+    m, k = a.shape
+    n = b.shape[1]
+    pm, pk, pn = (-m) % al, (-k) % al, (-n) % al
+    if pm or pk:
+        a = jnp.pad(a, ((0, pm), (0, pk)))
+    if pk or pn:
+        b = jnp.pad(b, ((0, pk), (0, pn)))
+    out = lax.dot_general(a, b, (((1,), (0,)), ((), ())), preferred_element_type=jnp.int32)
+    return out[:m, :n] if pm or pn else out
 
 
 def dev_unpack(w):
@@ -1014,11 +1051,6 @@ def records_from_planes(tape, words):
     return np.packbits(sel, axis=1, bitorder="little")
 
 
-def record_bits(records):
-    """[instances, 32] bytes -> [instances, 256] bits."""
-    return np.unpackbits(np.ascontiguousarray(records, dtype=np.uint8), axis=1, bitorder="little")
-
-
 # ---------------------------------------------------------------------------
 # Public linear weights. The prover materialises a table; the verifier evaluates
 # the multilinear extension of the same table in closed form.
@@ -1134,12 +1166,16 @@ class WRing:
 
 class WKey:
     """Weights on x[pos, k] for sum_{r, k'} w[r, k'] (A x)[r, k']: the key transpose."""
-    def __init__(self, key, w):
+    def __init__(self, key, w, limbs=None):
         self.key = key                                                   # residues [RK, npos, D]
         self.w = np.asarray(w, dtype=np.uint64).reshape(RK, D, 3)
         self.bits = 5 + log2i(key.shape[1])
+        self.limbs = limbs                                               # device key limbs (prover)
 
     def table(self):
+        if self.limbs is not None:
+            wl = np.ascontiguousarray(np.transpose(f_limbs(self.w.reshape(IMG, 3)), (1, 0, 2)))
+            return np.asarray(_key_table_j(jnp.asarray(wl), self.limbs)).T
         kk = np.arange(D)
         idx = (kk[:, None] + kk[None, :])                                # [i, kappa] -> kappa + i
         acc = None
@@ -1156,8 +1192,9 @@ class WKey:
         acc = ZERO
         kk = np.arange(D)
         diff = kk[None, :] - kk[:, None]                                 # [kappa, k] -> k - kappa
+        cen = fp_centered(self.key)
         for r in range(RK):
-            abar = f_sum(fp_mul(self.key[r][:, :, None], ep[:, None, :]), 0)   # [D, 3]
+            abar = int_dot_f(cen[r].T, ep)                               # [D, 3]
             m = abar[diff % D]
             m = np.where((diff < 0)[:, :, None], f_neg(m), m)            # [kappa, k, 3]
             t = f_sum(f_mul(m, ek[:, None, :]), 0)                       # [k, 3]
@@ -1200,84 +1237,143 @@ def _pair_bind(x, q, r, xp):
             f_add(q0, f_mul(f_sub(q1, q0, xp), r[None, :], xp), xp))
 
 
+def _pair_step(x, q, r):
+    """Bind one variable and form the next round's message in the same kernel."""
+    x, q = _pair_bind(x, q, r, jnp)
+    a, l = _pair_msg(x, q, jnp)
+    return x, q, a, l
+
+
+def _eq_build(point):
+    t = jnp.zeros((1, 3), dtype=jnp.uint64).at[0, 0].set(1)
+    for k in range(point.shape[0]):
+        hi = f_mul(t, point[k][None, :], jnp)
+        t = jnp.concatenate([f_sub(t, hi, jnp), hi], axis=0)
+    return t
+
+
 _f_mul_j = kjit(lambda a, b: f_mul(a, b, jnp))
+_eq_j = kjit(_eq_build)
 _pair_msg_j = kjit(lambda x, q: _pair_msg(x, q, jnp))
-_pair_bind_j = kjit(lambda x, q, r: _pair_bind(x, q, r, jnp))
+_pair_step_j = kjit(_pair_step)
+_key_table_j = kjit(lambda wl, kl: dev_matvec(wl, jnp.transpose(kl, (1, 2, 0))))
+# digits [rest, nd] as residues against F vectors: sum over rest, and sum over digits
+_digit_contract_j = kjit(lambda xf, base: f_sum(fp_mul(xf[:, :, None], base[:, None, :], jnp), 0, jnp))
+_digit_expand_j = kjit(lambda xf, e: f_sum(fp_mul(xf[:, :, None], e[None, :, :], jnp), 1, jnp))
+
+
+def field_target(n):
+    """Where a table of n entries lives: Python integers, the accelerator, the host XLA device, or NumPy."""
+    if n <= FIELD["tiny"]:
+        return "py"
+    if FIELD["dev"] is not None and n >= FIELD["min"]:
+        return FIELD["dev"]
+    return FIELD["cpu"]
 
 
 class PairTable:
-    """Tables of a product sumcheck. Long tables stay on FIELD["dev"] as compiled kernels."""
+    """Tables of a product sumcheck.
+
+    Short tables are lists of Python integers, long ones are compiled kernels on a JAX
+    device when one has been enabled, and NumPy covers the rest.
+    """
     def __init__(self, x, q):
-        self.x, self.q = x, q
+        self.x, self.q, self.next, self.dev = x, q, None, None
         self.place()
 
     def place(self):
-        dev = FIELD["dev"]
-        self.on = dev is not None and self.x.shape[0] >= FIELD["min"]
-        if self.on:
-            self.x, self.q = jax.device_put(self.x, dev), jax.device_put(self.q, dev)
-        else:
+        dev = field_target(len(self.x))
+        if dev == "py":
+            if self.dev != "py":
+                self.x = [a_s(v) for v in np.asarray(self.x)]
+                self.q = [a_s(v) for v in np.asarray(self.q)]
+        elif dev is None:
             self.x, self.q = np.asarray(self.x), np.asarray(self.q)
+        else:
+            self.x, self.q = jax.device_put(self.x, dev), jax.device_put(self.q, dev)
+        self.dev = dev
 
     def msg(self):
-        a, b = _pair_msg_j(self.x, self.q) if self.on else _pair_msg(self.x, self.q, np)
-        return a_s(np.asarray(a)), a_s(np.asarray(b))
+        if self.dev == "py":
+            at0, lead = ZERO, ZERO
+            for j in range(0, len(self.x), 2):
+                x0, q0 = self.x[j], self.q[j]
+                at0 = s_add(at0, s_mul(x0, q0))
+                lead = s_add(lead, s_mul(s_sub(self.x[j + 1], x0), s_sub(self.q[j + 1], q0)))
+            return at0, lead
+        if self.next is None:
+            self.next = _pair_msg(self.x, self.q, np) if self.dev is None else _pair_msg_j(self.x, self.q)
+        return a_s(np.asarray(self.next[0])), a_s(np.asarray(self.next[1]))
 
     def bind(self, r):
-        if self.on:
-            self.x, self.q = _pair_bind_j(self.x, self.q, jax.device_put(s_arr(r), FIELD["dev"]))
-            self.place()
-        else:
+        self.next = None
+        if self.dev == "py":
+            x, q = self.x, self.q
+            self.x = [s_add(x[j], s_mul(r, s_sub(x[j + 1], x[j]))) for j in range(0, len(x), 2)]
+            self.q = [s_add(q[j], s_mul(r, s_sub(q[j + 1], q[j]))) for j in range(0, len(q), 2)]
+            return
+        if self.dev is None:
             self.x, self.q = _pair_bind(self.x, self.q, s_arr(r), np)
+        else:
+            self.x, self.q, a, l = _pair_step_j(self.x, self.q, s_arr(r))
+            self.next = (a, l)
+        if field_target(len(self.x)) is not self.dev:
+            self.next = None
+            self.place()
 
     def q0(self):
-        return np.asarray(self.q[0])
+        return s_arr(self.q[0]) if self.dev == "py" else np.asarray(self.q[0])
 
     def final(self):
+        if self.dev == "py":
+            return self.x[0], self.q[0]
         return a_s(np.asarray(self.x[0])), a_s(np.asarray(self.q[0]))
 
 
 def choose_field_device(log=print):
-    """Pick where long field tables run: each candidate must reproduce NumPy bit for bit."""
+    """Enable compiled field kernels where they reproduce NumPy bit for bit.
+
+    The host XLA device takes mid-size tables. The accelerator takes the long ones only
+    if it is also exact and faster than the host on a 2^17-entry table.
+    """
     rng = np.random.default_rng(0)
     n = 1 << 17
     x = rng.integers(0, P, size=(n, 3), dtype=np.uint64)
     q = rng.integers(0, P, size=(n, 3), dtype=np.uint64)
-    r = rng.integers(0, P, size=3, dtype=np.uint64)
+    r = a_s(rng.integers(0, P, size=3, dtype=np.uint64))
 
     def run():
         t = PairTable(x, q)
         t0 = time.perf_counter()
+        out = []
         for _ in range(3):
-            m = t.msg()
-            t.bind(a_s(r))
-        return m, t.final(), time.perf_counter() - t0
+            out.append(t.msg())
+            t.bind(r)
+        return out, time.perf_counter() - t0
 
     FIELD["dev"] = FIELD["cpu"] = None
-    ref = run()
-    best, best_t = None, ref[2]
-    cands = [jax.devices()[0]]
-    if cands[0].platform != "cpu":
-        cands.append(jax.devices("cpu")[0])
-    for dev in cands:
-        FIELD["dev"] = dev
+    ref, t_np = run()
+    times = {}
+    for name, dev in (("host", jax.devices("cpu")[0]), ("accelerator", jax.devices()[0])):
+        if name == "accelerator" and dev.platform == "cpu":
+            continue
+        FIELD["dev"], FIELD["cpu"] = None, None
+        FIELD["cpu" if name == "host" else "dev"] = dev
         try:
             run()
-            got = run()
+            got, t = run()
         except Exception as exc:                      # an unsupported 64-bit op on this backend
-            log(f"field tables on {dev}: unavailable ({type(exc).__name__})")
+            log(f"field kernels on {name} {dev}: unavailable ({type(exc).__name__})")
             continue
-        ok = got[:2] == ref[:2]
-        log(f"field tables on {dev}: {got[2] * 1e3:.1f} ms vs NumPy {ref[2] * 1e3:.1f} ms, exact={ok}")
-        if ok and got[2] < best_t:
-            best, best_t = dev, got[2]
-    FIELD["dev"] = best
-    cpu = jax.devices("cpu")[0]
-    a, b = x[:4096], q[:4096]
-    want = f_mul(a, b)
-    if np.array_equal(np.asarray(_f_mul_j(jax.device_put(a, cpu), jax.device_put(b, cpu))), want):
-        FIELD["cpu"] = cpu
-    return best
+        ok = got == ref
+        log(f"field kernels on {name} {dev}: {t * 1e3:.1f} ms vs NumPy {t_np * 1e3:.1f} ms, exact={ok}")
+        if ok:
+            times[name] = (t, dev)
+    FIELD["cpu"] = times["host"][1] if "host" in times else None
+    FIELD["dev"] = None
+    if "accelerator" in times and ("host" not in times or times["accelerator"][0] < times["host"][0]):
+        FIELD["dev"] = times["accelerator"][1]
+    return f"mid-size on {FIELD['cpu']}, long on {FIELD['dev'] or FIELD['cpu']}"
 
 
 class DigitSeg:
@@ -1290,10 +1386,15 @@ class DigitSeg:
         self.bits = self.nd_bits + log2i(base.shape[0])
         self.done = 0
         self.point = []
+        self.xf = None
+        if FIELD["cpu"] is not None and base.shape[0] >= 256:
+            self.xf = jax.device_put(fp_from_int(self.xi), FIELD["cpu"])
         if self.nd_bits == 0:
             self.tab = PairTable(f_int(self.xi[:, 0]), f_mul(base, dig[0][None, :]))
         elif self.bits == self.nd_bits:
             self.tab = PairTable(f_int(self.xi[0]), f_mul(dig, base[0][None, :]))
+        elif self.xf is not None:
+            self.tab = PairTable(_digit_contract_j(self.xf, jax.device_put(base, FIELD["cpu"])), dig.copy())
         else:
             self.tab = PairTable(int_dot_f(self.xi.T, base), dig.copy())
 
@@ -1306,7 +1407,12 @@ class DigitSeg:
         self.point.append(r)
         if self.done == self.nd_bits and self.bits > self.nd_bits:
             scale = self.tab.q0()
-            self.tab = PairTable(int_dot_f(self.xi, eq_table(self.point)), f_mul(self.base, scale[None, :]))
+            eqd = eq_table(self.point)
+            if self.xf is not None:
+                x = _digit_expand_j(self.xf, jax.device_put(eqd, FIELD["cpu"]))
+            else:
+                x = int_dot_f(self.xi, eqd)
+            self.tab = PairTable(x, f_mul(self.base, scale[None, :]))
 
     def final(self):
         return self.tab.final()
@@ -1535,9 +1641,10 @@ GAUSS_VAR = GaussCDT.S0 ** 2 * ((1 << (2 * GAUSS_SHIFT)) + 1)
 
 class Tail:
     """The committed layers after the first opening: binds, hops and the terminal."""
-    def __init__(self, tape, plan, keys, commit=None, rnd=None):
+    def __init__(self, tape, plan, keys, commit=None, rnd=None, limbs=None, image=None):
         self.tape, self.plan, self.keys = tape, plan, keys
-        self.commit, self.rnd = commit, rnd
+        self.commit, self.rnd, self.image = commit, rnd, image
+        self.limbs = limbs if limbs is not None else [None] * len(keys)
         self.flat = [np.zeros(1 << nb, dtype=np.int32) for nb in plan.nbits] if tape.prove else None
         self.images = {}
         self.gram = None
@@ -1646,7 +1753,7 @@ class Tail:
         add_claim(out, f"EV{l}", ONE, WOuter([WEq(pk), WEq(pj)]))
         add_claim(out, f"EV{l}", s_sub(ZERO, mu[0]), WRing(c, y[None], ncp))
         add_claim(out, f"ZH{l}", mu[0], WOuter([WVec(y), WVec(et)]))
-        add_claim(out, f"ZH{l}", mu[1], WKey(self.keys[l], w))
+        add_claim(out, f"ZH{l}", mu[1], WKey(self.keys[l], w, self.limbs[l]))
         for gname, cols in plan.cols[l].items():
             add_claim(out, f"I{l}.{gname}", s_sub(ZERO, mu[1]), WRing(c[cols], w))
         self.clock[tag.decode()] = time.perf_counter() - t0
@@ -1689,7 +1796,8 @@ class Tail:
                 self.tries += 1
                 require(self.tries <= 256, "Gaussian retry limit")
                 y = (cdt.draw(h, self.rnd) << GAUSS_SHIFT) + cdt.draw(h, self.rnd)
-                seed = nonce_seed(host_image(key, y), ring_eval(y))
+                img = self.image(y) if self.image is not None else host_image(key, y)
+                seed = nonce_seed(img, ring_eval(y))
                 c = challenges(seed)
                 shift = np.rint(xf @ ring_matrix(c).reshape(ncols * D, D).astype(np.float64)).astype(np.int64).reshape(-1)
                 norm = int((shift.astype(object) ** 2).sum())
@@ -1953,6 +2061,10 @@ class Prover:
     def commit_tail(self, l, x):
         nlx = 2 if self.cfg.plan.bits[l] == 16 else 1
         return np.asarray(k_matvec_cols(self.keys.dtail[l], jnp.asarray(x.T), nlx)).T
+
+    def nonce_image(self, y):
+        """Image of the terminal Gaussian nonce (28-bit entries) under the last tail key."""
+        return np.asarray(k_matvec_cols(self.keys.dtail[-1], jnp.asarray(y)[:, None], 4))[:, 0]
 
     def commit(self):
         c = self.cfg
@@ -2248,7 +2360,9 @@ def protocol(tape, cfg, keys, records, pv=None, cdt=None, rnd=os.urandom):
     require(records.shape == (c.instances, 32), "public record length")
     tape.absorb(b"statement", c.describe().encode())
     tape.absorb(b"records", hashlib.blake2b(records.tobytes(), digest_size=32).digest())
-    tail = Tail(tape, c.plan, keys.tail, commit=pv.commit_tail if prove else None, rnd=rnd)
+    tail = Tail(tape, c.plan, keys.tail, commit=pv.commit_tail if prove else None, rnd=rnd,
+                limbs=keys.dtail if prove else None, image=pv.nonce_image if prove else None)
+    dl = (lambda name: getattr(keys, name)) if prove else (lambda name: None)
 
     # Shared-block commitment, bound before the projection is drawn.
     tail.bind(0, "W", {"OD": pv.commit()} if prove else None)
@@ -2376,18 +2490,18 @@ def protocol(tape, cfg, keys, records, pv=None, cdt=None, rnd=os.urandom):
     add_claim(cl, "RZ", mu[2], WOuter([WEq(xk), WEq(xr), WEq(xb)]))
     add_claim(cl, "ED", neg(mu[2]), WRing(ch, eq_table(xk)[None], c.jp))
     # the folded image-digit record: its image and its evaluations
-    add_claim(cl, "ZD", mu[3], WKey(keys.a1, w1))
+    add_claim(cl, "ZD", mu[3], WKey(keys.a1, w1, dl("d1")))
     add_claim(cl, "OD", neg(mu[3]), WRing(ceff, w1))
     add_claim(cl, "ZD", mu[4], WOuter([WVec(y1), qpos]))
     add_claim(cl, "ED", neg(mu[4]), WRing(c2, y1[None], c.jp))
     # the block fold of z0: its image and its evaluations
-    add_claim(cl, "Z1", mu[5], WKey(keys.a0, w3))
+    add_claim(cl, "Z1", mu[5], WKey(keys.a0, w3, dl("d0")))
     add_claim(cl, "RZ", neg(mu[5]), WRing(cb, w3, c.bp))
     add_claim(cl, "Z1", mu[6], WOuter([WVec(y3), WVec(et)]))
     add_claim(cl, "EZ", neg(mu[6]), WRing(cb, y3[None], c.bp))
     # the projection records: the claimed value, the folded record's image and evaluations
     add_claim(cl, "EY", mu[9], WOuter([WEq(xy[:5]), WVec(colw)]))
-    add_claim(cl, "ZY", mu[10], WKey(keys.a1y, w2))
+    add_claim(cl, "ZY", mu[10], WKey(keys.a1y, w2, dl("d1y")))
     add_claim(cl, "OY", neg(mu[10]), WRing(ceff, w2))
     add_claim(cl, "ZY", mu[11], WOuter([WVec(y2), qy]))
     add_claim(cl, "EY", neg(mu[11]), WRing(c2, y2[None], c.jp))
@@ -2539,7 +2653,7 @@ def bench(out_csv, workdir, works, ks, arms, trials, verify_n):
     rows = []
     for line in describe_host():
         print(line, flush=True)
-    print("field tables:", choose_field_device(lambda m: print(" ", m, flush=True)), flush=True)
+    print("field kernels:", choose_field_device(lambda m: print(" ", m, flush=True)), flush=True)
     for k in ks:
         for work in works:
             runs = {}

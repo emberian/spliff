@@ -20,7 +20,7 @@ template <class A> struct Scratch {
         if (!resident || resident->n < n) {
             auto next = std::make_unique<::Shared<A>>(std::max<size_t>(H, std::bit_ceil(n)));
             if (resident) {
-#ifdef _WIN32
+#ifdef RV_DISCRETE
                 next->b->prepare(false, false);
                 driver(cuMemcpyDtoD(next->b->device, resident->b->device, resident->size()));
 #else
@@ -41,11 +41,11 @@ template <class A> struct Scratch {
                 require(resident && resident->n >= i + n, "device scratch extent");
                 if (write) {
                     std::copy_n(v, n, resident->p + i);
-#ifdef _WIN32
+#ifdef RV_DISCRETE
                     resident->b->upload(i * sizeof(A), n * sizeof(A));
 #endif
                 } else {
-#ifdef _WIN32
+#ifdef RV_DISCRETE
                     resident->b->copy(i * sizeof(A), n * sizeof(A));
 #endif
                     std::copy_n(resident->p + i, n, v);

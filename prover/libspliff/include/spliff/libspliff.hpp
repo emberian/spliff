@@ -577,7 +577,6 @@ inline void prove_hop0_and_cascade_zk(
         // [P0-1 FIX]: Commit the columns -> `t_s` -> `hops[step].u_pre` AND absorb `u_pre` into `tr`
         // STRICTLY BEFORE sampling challenges or running the sumcheck!!
         vector<u64> t_s;
-        memlog("hop start");
         if (step == 0)
             pk.hop_keys[0].commit_rings(rings, sp.m_cols, sp.r_col, sp.kb, t_s);
         else
@@ -681,7 +680,6 @@ inline void prove_hop0_and_cascade_zk(
             }
             tr.bytes(proof.hop0_lifts.data(), sizeof(proof.hop0_lifts));
 
-            memlog("hop0 lifts");
             vector<array<K0_36, 8>> alpha_u1(6), alpha_u2(6), alpha_u3(6);
             vector<array<K0_36, 8>> alpha_u1b(PlanarHop0Layout::U_BLK_KB), alpha_u3b(PlanarHop0Layout::U_BLK_KB);
             for (int k = 0; k < 6; ++k)
@@ -789,7 +787,6 @@ inline void prove_hop0_and_cascade_zk(
                                    masked_claim_unused, proof.hops[0].rounds, r_sc_cur, w_eval_at_r,
                                    q_at_r_exact);
 
-            memlog("hop0 sumcheck");
             // Per-column 8-slot evaluation `Z_s[col, s] = sum_r eq_r[r] * Psi(W[col, r])[s]`:
             auto eq_r = build_eq_k0_36(std::span<const K0_36>(r_sc_cur.data() + 3, bits_r0));
             z_ev_s.assign(size_t(sp.m_cols) * 64, 0ULL);
@@ -873,7 +870,6 @@ inline void prove_hop0_and_cascade_zk(
             for (int r = 0; r < n; ++r)
                 pack_ring_planar_i64(acc[r], sp.dz, &next_flat[size_t((r0 + r) * sp.dz) * 64]);
         });
-        memlog(step ? "hop fold" : "hop0 fold");
         if (step == 0 && tiling.release)
             tiling.release();
         memcpy(&next_flat[size_t(nxt_lay.off_t_prev) * 64], u_pre_planar.data(), u_pre_planar.size());

@@ -1,4 +1,4 @@
-"""Stage a Windows build in a fresh directory. Share the checker, DAG and wire with Metal."""
+"""Stage a CUDA build for Windows or Linux x86-64 in a fresh directory. Share the checker, DAG and wire with Metal."""
 from pathlib import Path
 import argparse
 import shutil
@@ -34,15 +34,20 @@ def stage(dst):
         impl=impl.replace(signature, '__attribute__((sysv_abi)) '+signature)
     headers.write_text(impl)
     shutil.copy(prover / 'wire_domains.h', dst)
-    for src in (here/'divide.hpp', here/'driver.hpp', here/'imma.cuh', here/'rings.cuh', here/'rounds.cuh', here/'build.cmd', here/'bench.cmd', here/'run.ps1', rv/'trace.inc', rv/'profile.hpp',
+    for src in (here/'divide.hpp', here/'driver.hpp', here/'imma.cuh', here/'rings.cuh', here/'rounds.cuh', here/'build.cmd', here/'bench.cmd', here/'run.ps1', here/'build_linux.sh', here/'run_linux.sh', rv/'trace.inc', rv/'profile.hpp', rv/'ops.inc', rv/'replay.inc',
                 ampere/'portable.hpp', ampere/'leaf.cuh', ampere/'binary_tiles.cuh'):
         shutil.copy(src, dst)
+    # Linux links the system library, whose header declares the same helper.
+    portable = (dst/'portable.hpp').read_text()
+    helper = part(portable, 'static void OPENSSL_cleanse(void *p, size_t n) {\n    volatile', 'static void *alignedBuffer(size_t n) {\n    void *p')
+    portable = portable.replace(helper, '#ifdef __APPLE__\n' + helper + '#else\n#include <openssl/crypto.h>\n#endif\n', 1)
+    (dst/'portable.hpp').write_text(portable)
     device = (ampere / 'kernels.cu').read_text()
     device = device.split('#include "')[0] + '#include "leaf.cuh"\n'
     device += part((ampere/'native_image.cuh').read_text(), 'FN void imageMma', '// One CTA processes')
     plan=(ampere/'image_plan.hpp').read_text()
     (dst/'basis.hpp').write_text(part(plan,'namespace image_plan {','inline vector<u32> expand')+'}\n')
-    (dst/'kernels.cu').write_text(device + '#include "rings.cuh"\n#include "imma.cuh"\n#include "rounds.cuh"\n#include "trace.inc"\n')
+    (dst/'kernels.cu').write_text(device + '#include "rings.cuh"\n#include "imma.cuh"\n#include "rounds.cuh"\n#include "trace.inc"\nenum RvOp {\n#include "ops.inc"\n};\n#include "replay.inc"\n')
 
     # Only the host-side, scalar pieces are used. Omit unrelated NEON
     # code, Apple dispatch, sample statements and reference circuits.
@@ -68,6 +73,17 @@ template<class Fn> inline void par_for(int n, Fn fn) {
     ring = (apple/'ring.hpp').read_text()
     text = '''#pragma once
 #include "gaussian.hpp"
+#ifndef _WIN32
+#include <openssl/evp.h>
+#endif
+#if defined(__GNUC__) && !defined(__clang__)
+// GCC has no builtin for an eight-bit reversal.
+static inline unsigned char __builtin_bitreverse8(unsigned char b) {
+    b = (b & 0xF0) >> 4 | (b & 0x0F) << 4;
+    b = (b & 0xCC) >> 2 | (b & 0x33) << 2;
+    return (b & 0xAA) >> 1 | (b & 0x55) << 1;
+}
+#endif
 #include <concepts>
 #include <limits>
 namespace spliff {
@@ -76,18 +92,36 @@ namespace spliff {
     text += part(paired,'struct Transcript {','    void statement(') + part(paired,'    F challenge(', 'struct Mix {')
     text += paired[paired.index('inline void normalize('):]
     ring = replace(ring, '            CCCryptorRef aes', '            u64 ctr', '''
+#ifdef _WIN32
             BCRYPT_KEY_HANDLE aes=nullptr;
             SPLIFF_CHECK(BCryptGenerateSymmetricKey(BCRYPT_AES_ECB_ALG_HANDLE,&aes,nullptr,0,
                 bytes.data(),32,0)>=0);
+#else
+            EVP_CIPHER_CTX *aes=EVP_CIPHER_CTX_new();
+            SPLIFF_CHECK(aes && EVP_EncryptInit_ex(aes,EVP_aes_256_ecb(),nullptr,bytes.data(),nullptr)==1 &&
+                EVP_CIPHER_CTX_set_padding(aes,0)==1);
+#endif
 ''')
     ring = replace(ring, '                size_t n = 0;', '                if (peak[0]', '''
-                ULONG written=0;
                 auto dst = (u64 *)(a.p + first);
+#ifdef _WIN32
+                ULONG written=0;
                 SPLIFF_CHECK(BCryptEncrypt(aes,(PUCHAR)ctr,count*8,nullptr,nullptr,0,(PUCHAR)dst,
                     count*8,&written,0)>=0 && written==count*8);
+#else
+                int written=0;
+                SPLIFF_CHECK(EVP_EncryptUpdate(aes,(unsigned char *)dst,&written,(const unsigned char *)ctr,
+                    count*8)==1 && written==count*8);
+#endif
                 u64 peak[2]{};
                 for(int j=0;j<count;j++)peak[0]|=(dst[j]&=P)==P;
-''').replace('CCCryptorRelease(aes);','BCryptDestroyKey(aes);')
+''').replace('CCCryptorRelease(aes);','''
+#ifdef _WIN32
+            BCryptDestroyKey(aes);
+#else
+            EVP_CIPHER_CTX_free(aes);
+#endif
+''')
     text += ring[ring.index('namespace paired {'):]
     (dst/'ring.hpp').write_text(text)
     common = (rv/'common.hpp').read_text()
@@ -132,9 +166,15 @@ static void gram(Shared<u32>& v,int n,Shared<u32>& g){
                  'decoder', 'ports', 'field', 'private', 'device', 'outer', 'cascade', 'rounds', 'response', 'tucked'):
         s = (rv/(name+'.hpp')).read_text().replace('../../prover/apple-metal/ring.hpp','ring.hpp')
         if name=='vm':
-            s=replace(s, '#include <sys/resource.h>', 'using Digest','')
-            s=replace(s,'    rusage r{};', 'static constexpr u64 base', '''    PROCESS_MEMORY_COUNTERS p{};
+            s=replace(s, '#include <sys/resource.h>', 'using Digest','#ifndef _WIN32\n#include <sys/resource.h>\n#endif\n')
+            s=replace(s,'    rusage r{};', 'static constexpr u64 base', '''#ifdef _WIN32
+    PROCESS_MEMORY_COUNTERS p{};
     return GetProcessMemoryInfo(GetCurrentProcess(),&p,sizeof(p)) ? p.PeakWorkingSetSize : 0;
+#else
+    rusage r{};
+    getrusage(RUSAGE_SELF, &r);
+    return u64(r.ru_maxrss) * 1024;
+#endif
 }
 ''')
         if name=='cascade':
@@ -153,7 +193,7 @@ static void gram(Shared<u32>& v,int n,Shared<u32>& g){
                     run(false, true, argv[2], argv[3]+suffix, argv[4]+suffix, count, "");
                 }
             } else run(false, mode == "cuda"''')
-    main = '#include "portable.hpp"\n#include "divide.hpp"\n#include <psapi.h>\n'+main
+    main = '#include "portable.hpp"\n#ifdef _WIN32\n#include "divide.hpp"\n#include <psapi.h>\n#endif\n'+main
     (dst/'main.cpp').write_text(main)
 
 

@@ -262,13 +262,20 @@ inline void commit_two_tier_planar(
     constexpr int KB_BLK = PlanarHop0Layout::U_BLK_KB;
     int mid_ring0 = r_start_in_w0 + r_raw_len;
 
-    vector<u64> mid_all;
-    blk_key.commit_cols_fast_slots(w0_planar, size_t(r_raw_len) * 64, n_blks, R_BLK, KB_BLK,
-                                   mid_all, size_t(r_start_in_w0) * 64);
-    par_for(n_blks * KB_BLK, [&](int bk) {
-        int dst_r = mid_ring0 + bk * 6;
-        pack_ring_planar_u36_slots(&mid_all[size_t(bk) * 64], &w0_planar[size_t(dst_r) * 64]);
-    });
+    // Each block is one column of the block key. Commit a few hundred at a
+    // time: the committer widens its whole input to 32 bits first.
+    constexpr int BATCH = 256;
+    vector<u64> mid;
+    for (int first = 0; first < n_blks; first += BATCH) {
+        int count = std::min(BATCH, n_blks - first);
+        size_t rings = std::min(size_t(count) * R_BLK, size_t(r_raw_len) - size_t(first) * R_BLK);
+        blk_key.commit_cols_fast_slots(w0_planar, rings * 64, count, R_BLK, KB_BLK, mid,
+                                       (size_t(r_start_in_w0) + size_t(first) * R_BLK) * 64);
+        par_for(count * KB_BLK, [&](int bk) {
+            int dst_r = mid_ring0 + (first * KB_BLK + bk) * 6;
+            pack_ring_planar_u36_slots(&mid[size_t(bk) * 64], &w0_planar[size_t(dst_r) * 64]);
+        });
+    }
 
     Hash hl(lhl_domain);
     hl.bytes(zk_seed.data(), 32);
@@ -394,7 +401,7 @@ inline void build_step_equations(
     const StepTieChallenges &ch,
     vector<K0_36> *prover_q_out,
     const vector<K0_36> *ver_r_cur,
-    K0_36 *ver_q_eval_out, K0_36 &target_out, ScratchTable<K0_36> *scratch = nullptr) {
+    K0_36 *ver_q_eval_out, K0_36 &target_out) {
 
     const auto &ring = ring36();
     PlanarStepInputLayout lay(m_prev, r_prev, kb_prev, dz_prev);
@@ -443,14 +450,13 @@ inline void build_step_equations(
         return off_libra_bank + PlanarLibraBankLayout::group_start(prev_step_idx, idx / 8);
     };
 
-    if (prover_q_out || scratch) {
-        if (scratch) scratch->zero(1ULL << n_vars_cur, true);
-        else prover_q_out->assign(1ULL << n_vars_cur, K0_36::zero());
+    if (prover_q_out) {
+        prover_q_out->assign(1ULL << n_vars_cur, K0_36::zero());
         auto add_ring_slot = [&](int flat_ring, int s, const K0_36 &wt) {
             int col = flat_ring / data_per_col_cur, r_in = flat_ring % data_per_col_cur;
             SPLIFF_CHECK(col < m_cur && r_in < data_per_col_cur);
             size_t idx = (((size_t(col) << bits_r_cur) + size_t(r_in)) << 3) | size_t(s);
-            auto &dst = scratch ? (*scratch)[idx] : (*prover_q_out)[idx];
+            auto &dst = (*prover_q_out)[idx];
             dst = dst + wt;
         };
 
@@ -477,7 +483,7 @@ inline void build_step_equations(
 
         // 3. Homomorphism `A_prev * z_prev - sum_{col < m_prev} c_prev[col] * T_prev[col] == 0`:
         ScratchTable<K0_36> q_a;
-        q_a.zero(size_t(r_prev) * 8, scratch != nullptr);
+        q_a.zero(size_t(r_prev) * 8);
         key_prev.build_slot_functional(r_prev, kb_prev, ch.alpha_hom, q_a);
         for (int r = 0; r < r_prev; ++r)
             for (int l = 0; l < dz_prev; ++l)

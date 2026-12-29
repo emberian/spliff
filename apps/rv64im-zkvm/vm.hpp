@@ -26,72 +26,7 @@ static void require(bool ok, const char *msg) {
 }
 static constexpr u64 base = 0x10000;
 enum Op {
-    ADD,
-    SLL,
-    SLT,
-    SLTU,
-    XOR,
-    SRL,
-    OR,
-    AND,
-    SUB,
-    SRA,
-    ADDI,
-    SLLI,
-    SLTI,
-    SLTIU,
-    XORI,
-    SRLI,
-    ORI,
-    ANDI,
-    SRAI,
-    ADDW,
-    SLLW,
-    SRLW,
-    SUBW,
-    SRAW,
-    ADDIW,
-    SLLIW,
-    SRLIW,
-    SRAIW,
-    LUI,
-    AUIPC,
-    JAL,
-    JALR,
-    BEQ,
-    BNE,
-    BLT,
-    BGE,
-    BLTU,
-    BGEU,
-    LB,
-    LH,
-    LW,
-    LD,
-    LBU,
-    LHU,
-    LWU,
-    SB,
-    SH,
-    SW,
-    SD,
-    FENCE,
-    ECALL,
-    EBREAK,
-    MUL,
-    MULH,
-    MULHSU,
-    MULHU,
-    DIV,
-    DIVU,
-    REM,
-    REMU,
-    MULW,
-    DIVW,
-    DIVUW,
-    REMW,
-    REMUW,
-    INVALID
+#include "ops.inc"
 };
 static_assert(MUL < 64 && INVALID - MUL < 64);
 struct Dec {
@@ -396,6 +331,20 @@ struct Log {
     u32 startCount = 0;
     vector<array<u32, 2>> epochs{{0, 0}};
     u32 written = 0;
+    // Restart points for the device replay, at run instance boundaries
+    // at least this many cycles apart: registers, position in the memory
+    // log, and how many instances of each run came before.
+    static constexpr u32 sliceCycles = 512;
+    struct Cut {
+        u32 time, rom, mem;
+        array<u64, 32> reg;
+        vector<u32> counts;
+    };
+    vector<Cut> cuts;
+    vector<u32> count;
+    u32 nextCut = 0;
+    // A final instance cut short by the cycle limit has its own run.
+    u32 tailTime = ~0u, tailGroup = 0;
     // Earlier snapshots omit a newly written register. It was zero.
     [[gnu::noinline]] u32 widen(u32 mask) {
         epochs.push_back({u32(snapCount), mask});
@@ -447,10 +396,23 @@ inline u32 Log::begin(const Image &im, u32 rom, u32 i, u32 lim, const u64 *reg, 
             if (e.branch() || e.halt() || e.op == JAL || e.op == JALR)
                 break;
         }
-        g = l.index[rom] = int(l.spans.size());
+        bool tail = g >= 0;
+        g = int(l.spans.size());
+        if (tail) {
+            l.tailTime = i;
+            l.tailGroup = u32(g);
+        } else
+            l.index[rom] = g;
         l.spans.push_back({rom, n});
         l.groups.emplace_back();
+        l.count.push_back(0);
     }
+    if (i >= l.nextCut) {
+        auto &cut = l.cuts.emplace_back(Cut{i, rom, u32(l.memory.size()), {}, l.count});
+        std::copy_n(reg, 32, cut.reg.begin());
+        l.nextCut = i + sliceCycles;
+    }
+    l.count[g]++;
     auto record = l.starts.data() + 3 * size_t(l.startCount++);
     record[0] = u32(g);
     record[1] = i;

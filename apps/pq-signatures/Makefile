@@ -25,7 +25,7 @@ interop: tmp/interop
 	./tmp/interop
 tmp/interop: interop.mm $(HEADERS) $(B3)
 	clang++ $(FLAGS) -I$(OPENSSL)/include -L$(OPENSSL)/lib $< $(B3) -lcrypto -o $@
-tmp/test_adjoint: test_adjoint.mm $(HEADERS) $(B3)
+tmp/test_adjoint tmp/test_tiles: tmp/%: %.mm $(HEADERS) $(B3)
 	clang++ $(FLAGS) -fobjc-arc $< $(B3) -o $@
 clean:
-	rm -f tmp/pq_prove tmp/pq_verify tmp/interop tmp/test_adjoint $(B3)
+	rm -f tmp/pq_prove tmp/pq_verify tmp/interop tmp/test_adjoint tmp/test_tiles $(B3)

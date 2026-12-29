@@ -133,8 +133,10 @@ static Pipe pipeline(const char *s) {
                                                  encoding:NSUTF8StringEncoding
                                                     error:&e];
     NSString *trace = [NSString stringWithContentsOfFile:@"trace.inc" encoding:NSUTF8StringEncoding error:&e];
-    CHECK(src && shared && paired && trace);
-    src=[src stringByAppendingFormat:@"\n%@", trace];
+    NSString *ops = [NSString stringWithContentsOfFile:@"ops.inc" encoding:NSUTF8StringEncoding error:&e];
+    NSString *replay = [NSString stringWithContentsOfFile:@"replay.inc" encoding:NSUTF8StringEncoding error:&e];
+    CHECK(src && shared && paired && trace && ops && replay);
+    src=[src stringByAppendingFormat:@"\n%@\nenum RvOp {\n%@};\n%@", trace, ops, replay];
     src = [NSString stringWithFormat:@"%@\n%@\n%@", shared, paired, src];
     MTLCompileOptions *opts = [MTLCompileOptions new];
     opts.languageVersion = MTLLanguageVersion4_0;

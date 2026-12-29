@@ -64,7 +64,7 @@ inline void matrix(const char *name, Buf src, Buf lut, span<const Ring> key, Buf
         memcpy(transient->p, key.data(), transient->size());
     }
     auto &a = resident ? keyBuffer(key) : *transient;
-#ifdef _WIN32
+#ifdef RV_DISCRETE
     if(!strcmp(name,"rv_block")) {
         require(rows==7 && n==1024 && s.d==4 && cols%16==0,"IMMA block layout");
         static ::Shared<u64> plan(729+8+16);
@@ -147,7 +147,7 @@ inline void image(Buf src, size_t start, const Matrix &a, Buf dst, Section s) {
 inline void project(Buf w, int blocks, Hash seed, Buf dst, Section s) {
     ::Shared<array<u64, 2>> key(projections * H / D);
     seed.get(key.p, key.size());
-#ifdef _WIN32
+#ifdef RV_DISCRETE
     ::Shared<u64> planes(2*256*1024);
     ::Shared<i32> values(size_t(blocks)*256*256);
     ::Batch b;

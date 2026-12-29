@@ -54,12 +54,14 @@ a rank-20 terminal key and 36 blinding rings per terminal column.
 ## What was measured
 
 On the shared Apple machine, a 262,144-leaf **trace check** used 218 blocks
-per column and peaked at 44,924,928 bytes of process RSS. A **64-leaf proof**
-peaked at 52,559,872 bytes and the CPU checker took 1,236 ms in that run.
-These are single smoke checks under load. The verifier exceeded 20 ms.
+per column and peaked at 43,679,744 bytes of process RSS. A **64-leaf proof**
+of 130,171 bytes took 5,347 ms and peaked at 187,400,192 bytes. The CPU
+checker took 509 ms at 46,235,648 bytes. These are single smoke checks
+under load. The verifier exceeded 20 ms.
 
-A full proof needs at least 258,534,801,408 bytes of scratch for the C and Z
-tables alone. The prover checks free space on the temporary volume before
-starting the opening. Additional scratch files and resident buffers are
-needed. The large proof, its 64 MiB RSS goal and the 135-bit security
-target have not been demonstrated. Use synthetic inputs.
+The outer opening writes no scratch files. The prover instead holds the
+digits of the first opening table in memory, 5,897,566,976 bytes for
+262,144 leaves, and rebuilds the bridge weights tile by tile. The packed
+trace of that size is a further 3.7 GB in unlinked files. The large proof,
+its 64 MiB RSS goal and the 135-bit security target have not been
+demonstrated. Use synthetic inputs.

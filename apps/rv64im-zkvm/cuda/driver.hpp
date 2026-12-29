@@ -1,6 +1,22 @@
 #pragma once
 #include <cuda.h>
 #include "basis.hpp"
+// Host and device memory are separate. Every transfer is explicit.
+#define RV_DISCRETE 1
+static void *hostPages(size_t n) {
+#ifdef _WIN32
+    return VirtualAlloc(nullptr, n, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+#else
+    return calloc(1, n);
+#endif
+}
+static void releasePages(void *p) {
+#ifdef _WIN32
+    VirtualFree(p, 0, MEM_RELEASE);
+#else
+    free(p);
+#endif
+}
 #include "profile.hpp"
 #include <initializer_list>
 struct Storage;
@@ -84,14 +100,14 @@ struct Storage {
             } else
                 driver(cuMemAllocHost(&contents, n));
         } else
-            contents = n >= 65536 ? VirtualAlloc(nullptr,n,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE) : calloc(1,n);
+            contents = n >= 65536 ? hostPages(n) : calloc(1,n);
         CHECK(contents);
     }
     ~Storage() {
         if (device)
             arena.available.emplace(capacity, device);
         if (pinned) locked.emplace(bytes, contents);
-        else if (bytes >= 65536) VirtualFree(contents,0,MEM_RELEASE);
+        else if (bytes >= 65536) releasePages(contents);
         else free(contents);
     }
     void prepare(bool read, bool refresh) {
@@ -183,6 +199,11 @@ struct Batch {
         unsigned write = 0, refresh = 0;
         if (op=="rv_expand_imma") write=4;
         else if (op=="rv_limbs") write=2;
+        else if (op=="rv_replay") {
+            write=64;
+            readback(a[7]);
+        } else if (op=="rv_padrows") write=2;
+        else if (op=="rv_tuckpairs") write=8;
         else if (op=="rv_rowkey") write=4;
         else if (op=="rv_zterm") write=32;
         else if (op=="rv_keyterm") write=8;

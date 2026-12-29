@@ -14,19 +14,22 @@ field and dual-CRT B4. Keep the two sets of executables and proofs separate.
 
 ### Measurements
 
-**SHA-256 64K, SPLIFF, K=1024** took **64.79 ms** per proof at the
-median, or **1,011,484 records/s**. The proof was 84,912 bytes and the
-CPU verifier took 8.40 ms. The seven wall times ranged from 63.54 to
-67.58 ms. Five of seven proofs cleared one million records/s.
+The card was in the PCIe Gen 3 x16 slot of an i7-10700KF host. During
+the timed run `nvidia-smi` reported link width 16 and generation 3.
+
+**SHA-256 64K, SPLIFF, K=1024** took **53.37 ms** per proof at the
+median, or **1,227,868 records/s**. The proof was 84,912 bytes and the
+CPU verifier took 8.08 ms. The seven wall times ranged from 52.15 to
+59.50 ms. All seven proofs cleared one million records/s.
 
 There are 27,136 witness bits per SHA-256 record. The 65,536 records
 occupy 1,778,384,896 live bits and 1,811,939,328 bits after padding to
-whole blocks at K=1024. Those counts give **27.45 Gbit/s live** and
-**27.97 Gbit/s padded**. Reaching 30 Gbit/s on the padded count would
-require 60.40 ms. A single read of the 226.49 MB buffer at 760 GB/s
-would take 0.30 ms. The prover also writes the trace, contracts the
-witness with the public key, opens the commitments and constructs the
-terminal response.
+whole blocks at K=1024. Those counts give **33.32 Gbit/s live** and
+**33.95 Gbit/s padded**. A rate of 30 Gbit/s on the padded count
+corresponds to 60.40 ms, and all seven proofs finished sooner. A single
+read of the 226.49 MB buffer at 760 GB/s would take 0.30 ms. The prover
+also writes the trace, contracts the witness with the public key, opens
+the commitments and constructs the terminal response.
 
 Paired cells give **SPLIFF / FastBool**. Times are milliseconds. Proof sizes
 exclude public records. GPU totals are sums of CUDA event intervals within
@@ -35,32 +38,36 @@ wall times, allocation sizes, sampling attempts and both bit rates.
 
 | Batch | K | Proof bytes | Prove wall | GPU total | CPU verify | CPU max |
 |---|---:|---:|---:|---:|---:|---:|
-| SHA-256 16K | 256 | 84,768 / 85,152 | 30.14 / 33.44 | 17.70 / 19.08 | 7.04 / 7.49 | 9.20 / 7.57 |
-| SHA-256 64K | 256 | 85,008 / 85,392 | 71.90 / 83.09 | 53.24 / 59.69 | 7.95 / 8.62 | 8.25 / 8.86 |
-| SIMON-128 64K | 256 | 84,912 / 85,392 | 52.93 / 61.28 | 37.62 / 41.52 | 7.59 / 8.09 | 7.86 / 8.55 |
-| BLAKE3 64K | 256 | 84,912 / 85,392 | 60.71 / 68.48 | 39.87 / 44.55 | 7.42 / 8.25 | 8.03 / 8.76 |
-| SHA-256 16K | 1024 | 84,672 / 85,200 | 30.80 / 34.84 | 16.47 / 19.05 | 7.50 / 7.21 | 9.51 / 7.70 |
-| SHA-256 64K | 1024 | 84,912 / 85,392 | 64.79 / 81.89 | 44.93 / 57.06 | 8.40 / 8.85 | 8.80 / 9.83 |
-| SIMON-128 64K | 1024 | 84,816 / 85,392 | 46.92 / 59.31 | 31.24 / 39.64 | 7.71 / 8.47 | 8.67 / 8.60 |
-| BLAKE3 64K | 1024 | 84,864 / 85,392 | 56.31 / 68.03 | 34.51 / 43.41 | 8.00 / 8.38 | 8.78 / 8.71 |
+| SHA-256 16K | 256 | 84,768 / 85,152 | 23.56 / 25.77 | 16.23 / 17.74 | 7.06 / 7.20 | 9.57 / 8.63 |
+| SHA-256 64K | 256 | 85,008 / 85,392 | 60.09 / 68.76 | 51.71 / 58.44 | 7.95 / 8.47 | 8.23 / 9.13 |
+| SIMON-128 64K | 256 | 84,912 / 85,392 | 43.84 / 55.49 | 36.10 / 43.74 | 7.57 / 7.90 | 7.83 / 8.32 |
+| BLAKE3 64K | 256 | 84,912 / 85,392 | 47.06 / 54.85 | 38.47 / 43.04 | 7.54 / 8.05 | 7.77 / 8.29 |
+| SHA-256 16K | 1024 | 84,672 / 85,200 | 23.09 / 27.34 | 15.24 / 17.69 | 7.34 / 7.01 | 10.25 / 7.69 |
+| SHA-256 64K | 1024 | 84,912 / 85,392 | 53.37 / 68.24 | 43.91 / 56.26 | 8.08 / 8.65 | 8.47 / 9.09 |
+| SIMON-128 64K | 1024 | 84,816 / 85,392 | 38.10 / 48.07 | 29.98 / 38.40 | 7.54 / 8.13 | 8.11 / 8.53 |
+| BLAKE3 64K | 1024 | 84,864 / 85,392 | 42.38 / 53.27 | 32.89 / 41.98 | 7.76 / 8.11 | 8.11 / 8.50 |
 
 #### Where the time went
 
-The earlier measurements were single observations. The new columns are
-medians of seven warm proofs per arm. On SHA-64K the trace improved 12.7×,
-commitment 3.9× and the combined Gram and Bin1 time about 8.1×. Overall
-wall time improved 2.91× on SHA-64K and 2.26× on SHA-16K at the arities
-shown. The 16K proof still exceeds 25 ms.
+The earlier measurements were single observations on a single-lane PCIe
+link. The new columns are medians of seven warm proofs per arm on the
+Gen 3 x16 link. On SHA-64K the trace improved 12.7×, commitment 3.9× and
+the combined Gram and Bin1 time about 8.3×. Overall wall time improved
+3.53× on SHA-64K and 2.89× on SHA-16K at the arities shown. Those two
+ratios include the link. The same seven-trial benchmark on the
+single-lane link took 64.79 and 30.14 ms, with GPU totals of 44.93 and
+17.70 ms. The 16K median is now below 25 ms. Its seven wall times
+ranged from 23.29 to 28.76 ms.
 
 | SPLIFF stage | 16K K=256 before | 16K now | 64K K=1024 before | 64K now |
 |---|---:|---:|---:|---:|
 | Trace GPU | 7.57 | 0.79 | 29.73 | 2.34 |
-| Commit GPU | 13.90 | 3.94 | 56.56 | 14.47 |
-| Bin1 GPU | 3.23 | 0.44 | 18.61 | 2.78 |
-| Gram GPU | 1.06 | 0.26 | 22.16 | 2.26 |
-| Bridge + outer GPU | 11.19 | 8.90 | 22.13 | 16.36 |
-| Wall minus GPU | 27.51 | 12.44 | 31.80 | 19.49 |
-| Full proof wall | 68.11 | 30.14 | 188.40 | 64.79 |
+| Commit GPU | 13.90 | 3.80 | 56.56 | 14.47 |
+| Bin1 GPU | 3.23 | 0.45 | 18.61 | 2.75 |
+| Gram GPU | 1.06 | 0.25 | 22.16 | 2.19 |
+| Bridge + outer GPU | 11.19 | 7.87 | 22.13 | 15.55 |
+| Wall minus GPU | 27.51 | 7.39 | 31.80 | 9.59 |
+| Full proof wall | 68.11 | 23.56 | 188.40 | 53.37 |
 
 * Each workload and arity used one deterministic warm-up per arm, then
   seven proofs per arm over a shared fresh random batch with fresh coins
@@ -68,7 +75,7 @@ shown. The 16K proof still exceeds 25 ms.
   extra coordinate checks and are excluded from every timing median.
 * Wall time starts before staging the inputs and binding the statement.
   It ends after closing the proof file and checking its length. It includes
-  transfers over a single-lane PCIe link, host work and Gaussian retries.
+  transfers over the PCIe Gen 3 x16 link, host work and Gaussian retries.
   Fixture preparation, writing the public records, device setup, key and
   circuit preparation, CDT loading and verification are separate.
   The largest explicit allocation total was 4,280,899,588 device bytes.
@@ -79,11 +86,17 @@ shown. The 16K proof still exceeds 25 ms.
   not sum to the median total.
 * Each Windows CPU verification used a new process and eight threads.
   Timing includes worker startup, file access and all transcript checks,
-  excluding process launch and teardown. File pages may be cached. With
-  the initial verifier, 5 of 144 checks reached 10 ms. After parallelizing
-  independent ring coordinates and skipping structurally zero weights,
-  the same proof set passed all 144 timed checks in under 10 ms. The
-  maximum was 9.8345 ms. The table and CSV use the revised verifier.
+  excluding process launch and teardown. File pages may be cached. The
+  verifier parallelizes independent ring coordinates and skips
+  structurally zero weights. Of the 144 timed checks, 143 finished in
+  under 10 ms. The first invocation of the K=1024 verifier, on a SHA-16K
+  SPLIFF proof, took 10.2501 ms.
+* A second run of the same script in a new output directory gave
+  56.93 ms for SHA-64K SPLIFF at K=1024, with wall times from 53.09 to
+  60.07 ms. Across the 16 cells its wall medians differed from the
+  table by a median of 1.4% and at most 10.2%, and all 144 of its
+  checks finished in under 10 ms. Gaussian retries vary from proof to
+  proof. The table and CSV report the first run only.
 
 ### Kernels and protocol
 
@@ -142,8 +155,8 @@ intervals for K blocks.
 
 | K | Rank | Compressed key | Coordinates per check | Earlier ms | New ms |
 |---:|---:|---:|---:|---:|---:|
-| 256 | 7 | 3.5 MiB | 917,504 | 0.417 | 0.622 |
-| 1,024 | 8 | 4 MiB | 4,194,304 | 1.788 | 2.483 |
+| 256 | 7 | 3.5 MiB | 917,504 | 0.417 | 0.621 |
+| 1,024 | 8 | 4 MiB | 4,194,304 | 1.788 | 2.489 |
 
 #### Protocol checks
 
@@ -228,12 +241,12 @@ python3 -B ampere/tamper.py /path/to/results --bin /path/to/verifiers --trial 2
 Omit `--trial` to test every proof, or use `--kat` for just the warm-ups.
 The independent Apple silicon readers accepted the 16 deterministic and
 112 fresh proofs. The [repository rejection suite](../../scripts/test_proof_tampering.py)
-ran with `--samples 256 --multi 64 --tamper-public` on trial 1 with the
-initial reader and trial 2 with the revised reader. Each run covered
-both arms at both arities for all four workloads. All 32 positive
-controls passed and all 27,960 mutations were rejected, with zero false
-accepts. The revised Windows readers accepted 32 additional controls and
-rejected all 48 response, public-record and test-domain changes.
+ran with `--samples 256 --multi 64 --tamper-public` on trial 2 with the
+Apple silicon readers. It covered both arms at both arities for all four
+workloads. All 16 positive controls passed and all 13,980 mutations were
+rejected, with zero false accepts. The Windows readers accepted 32
+additional controls and rejected all 48 response, public-record and
+test-domain changes.
 
 ## Original CUDA compact proofs
 

@@ -263,7 +263,7 @@ struct Bus {
             (*pairs)[cap.end + i] = {a.apply(gkr.raw), d.apply(gkr.raw)};
         }
         bool reduced = false;
-#ifdef _WIN32
+#ifdef RV_DISCRETE
         if (gpu) {
             // Only the host-written ranges cross to the device. The sum of
             // all products is the first reduction of the resident list.
@@ -299,7 +299,7 @@ struct Bus {
                 std::copy_n(list.p + off, dst.size(), dst.data());
             }
             void device(Buf dst) const {
-#ifdef _WIN32
+#ifdef RV_DISCRETE
                 dst->prepare(false, false);
                 driver(cuMemcpyDtoD(dst->device, list.b->device, list.size()));
 #else

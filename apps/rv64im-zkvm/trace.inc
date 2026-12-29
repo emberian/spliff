@@ -36,8 +36,8 @@ RV_ENTRY rv_unpack(RV_ARG(const uint,src,0),RV_ARG(const uint4,slots,1),RV_ARG(u
     // s.x is the bit position in the instance stream, s.z the width.
     uint4 s=slots[idx-1];
     uint word=s.x/32,shift=s.x%32;
-    uint v=src[word*cfg.x+row]>>shift;
-    if(shift+s.z>32) v|=src[(word+1)*cfg.x+row]<<(32-shift);
+    uint v=src[cfg.y+word*cfg.x+row]>>shift;
+    if(shift+s.z>32) v|=src[cfg.y+(word+1)*cfg.x+row]<<(32-shift);
     for(uint j=0;j<s.z;j++){
         uint b=RV_BALLOT((v>>j)&1);
         if(row%32==0) dst[((s.y+j)*cfg.x+row)/32]=b;
@@ -302,6 +302,18 @@ RV_ENTRY rv_gramweights(RV_ARG(const RV_F,v,0),RV_ARG(RV_F,q,1),RV_CFG){
         RV_F n={RV_RADIX(a.a),RV_RADIX(a.b),RV_RADIX(a.c)};
         a=n;
     }
+}
+// Pairs of the terminal sumcheck. Column c of pitch cfg.x holds its
+// weights and its signed digits. cols[c] = {weights, first weight}.
+RV_ENTRY rv_tuckpairs(RV_ARG(const RV_F,q,0),RV_ARG(const short,data,1),RV_ARG(const uint4,cols,2),
+                      RV_ARG(RV_PAIR,out,3),RV_CFG){
+    uint c=uint(id)/cfg.x,j=uint(id)%cfg.x;
+    if(c>=cfg.y) return;
+    RV_PAIR p={};
+    uint4 col=cols[c];
+    if(j<col.x) p.x=q[col.y+j];
+    if(j<cfg.z) p.y.a=RV_NEG(data[c*cfg.z+j]);
+    out[id]=p;
 }
 #ifndef __METAL_VERSION__
 #undef id

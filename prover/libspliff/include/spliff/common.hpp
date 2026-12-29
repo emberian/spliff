@@ -63,16 +63,6 @@ inline double now_ms() {
         .count();
 }
 
-#ifdef SPLIFF_MEMLOG
-#include <sys/resource.h>
-inline void memlog(const char *label) {
-    struct rusage ru{};
-    getrusage(RUSAGE_SELF, &ru);
-    fprintf(stderr, "[mem] %-28s peak=%6.0f MiB\n", label, double(ru.ru_maxrss) / 1048576.0);
-}
-#else
-inline void memlog(const char *) {}
-#endif
 inline int g_max_threads = 12;
 inline thread_local size_t parallel_worker = 0;
 

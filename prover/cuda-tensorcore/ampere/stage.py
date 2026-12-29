@@ -150,10 +150,10 @@ extern "C" const u64 public_parameters[];
     passes = replace(passes, "seed.expand(raw.p, raw.size()); }", "seed.expand(raw.p, raw.size()); }\n#endif")
     (root / "passes.hpp").write_text(passes)
     constants = circuit[circuit.index("constexpr u32 RC"):circuit.index("static auto schedule")]
-    program = circuit[circuit.index("template <class B> void circuit"):circuit.index("template <class U> static void traceWords")]
+    program = circuit[circuit.index("template <class B> void circuit"):circuit.index("#ifndef ARITY\ntemplate <class B> void circuit(B &q, bool sim)")]
     program = replace(program, "void circuit", "__device__ void circuit")
     program = replace(program, "std::copy_n(t, 16, w);", "for(int k=0;k<16;k++) w[k]=t[k];")
-    (root / "trace.inc").write_text(constants.replace("constexpr", "__constant__") + program.removesuffix("#ifdef ARITY\n"))
+    (root / "trace.inc").write_text(constants.replace("constexpr", "__constant__") + program)
     common = (src / "common.hpp").read_text()
     for header in ("immintrin.h", "sched.h", "sys/file.h", "unistd.h", "openssl/rand.h", "openssl/sha.h"):
         common = replace(common, f"#include <{header}>\n", "")

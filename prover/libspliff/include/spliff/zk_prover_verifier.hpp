@@ -25,7 +25,7 @@ struct ProverWorkspace {
     // For a streamed relation the first opening rebuilds its bridge weights
     // in tiles of this many rings and answers this many sumcheck rounds
     // from them. Zero rounds picks the count that keeps both field tables
-    // under about 256 MiB.
+    // within about 1 GiB.
     int opening_tile_rings = 4096;
     int opening_rounds = 0;
     explicit ProverWorkspace(const StreamedRelation &rel, bool metal = false)
@@ -254,7 +254,6 @@ inline SuccinctProofWire prove_cone_zk(
                            h0.r_u1_mid, h0.r_u1_top_tot, PC_WIRE_PREFIX "/u1_lhl/v3",
                            zk_seed, w0_planar, proof.u1_pre_j);
     lap(tm.commit_ms);
-    memlog("commit");
 
     // 4. Absorb `(u1_pre_j, u_libra)`, squeeze & expand `J_blk` (`4 MiB`), and project `Y`:
     TranscriptV2 tr;
@@ -304,7 +303,6 @@ inline SuccinctProofWire prove_cone_zk(
         }
         if (rel) rel->bus.check(K, coeff, g_flat);
         lap(tm.proj_ms);
-        memlog("project");
 #ifdef SPLIFF_ENABLE_METAL
         if (cb_gram_co != nil) {
             [cb_gram_co waitUntilCompleted];
@@ -380,7 +378,6 @@ inline SuccinctProofWire prove_cone_zk(
         }
         pack_and_commit_u2();
         lap(tm.gram_ms);
-        memlog("gram");
         tr.bind_u2_and_sample_alpha(proof.u2_post_j, folder);
         if (rel && !rel->fits_field(folder)) throw std::runtime_error("prime61_wrap_guard");
         SharedBuf<i32> v_fold_storage(rel ? 0 : size_t(batch_rows) * T, ws.use_metal);
@@ -784,7 +781,6 @@ inline SuccinctProofWire prove_cone_zk(
         SPLIFF_CHECK(proof.stage1_end.prod() + libra_s1.eval_at_point(r_s1) == running_s1);
         tr.h.put(proof.stage1_end);
         lap(tm.sumcheck_ms);
-        memlog("stage1");
     } else {
         // [P1-3 FIX]: `ZK-FastBool` Degree-3 ZeroCheck (`sum_x eq(tau, x) * V(x) * (V(x) - 1) == 0`)!
         //   - Prevents `V = -1` / `V = 2` cancellation (`2 * 1 + (-1) * (-2) = 4 != 0` under random `eq(tau, x)`!)!
@@ -1174,7 +1170,6 @@ inline SuccinctProofWire prove_cone_zk(
     Fp3 r_top_zk, coeff_mp, coeff_mq;
     compute_disjoint_mask_coeffs(r_s1, r_top_zk, coeff_mp, coeff_mq);
     lap(tm.tie_ms);
-    memlog("adjoint");
 
     // 7. [P0-2 FIX]: Pack `(Z, R_fold, p61_carries)` AND commit 2-tier `u3_post_s1` + absorb into `tr.h`
     //    STRICTLY BEFORE sampling `v4_rlc` or `ScalarBridgeChallenges`!!
@@ -1206,14 +1201,14 @@ inline SuccinctProofWire prove_cone_zk(
     std::optional<SingleProverBridge> single;
     vector<ProverHop0BridgeBuf::Entry> sparse;
     array<u64, 5> sparse_rhs{};
-    memlog("carries");
     Hop0Tiling tiling;
     if (rel) {
-        // Tables of 2^(variables - rounds) field elements stay under about 256 MiB.
+        // Each round answered from tiles costs a third of a sweep over every ring and
+        // halves both field tables. Stop once the two tables fit in about 1 GiB.
         const auto &s0 = spec.steps[0];
         int vars = 3 + int(std::bit_width(unsigned(s0.r_col - 1))) + int(std::bit_width(unsigned(s0.m_cols - 1)));
         tiling.tile_rings = ws.opening_tile_rings;
-        tiling.rounds = ws.opening_rounds ? ws.opening_rounds : 3 * std::max(1, (vars - 21 + 2) / 3);
+        tiling.rounds = ws.opening_rounds ? ws.opening_rounds : 3 * std::max(1, (vars - 23 + 2) / 3);
         tiling.release = [&] { vector<i8>().swap(w0_planar); };
     }
     prove_hop0_and_cascade_zk(
@@ -1240,7 +1235,6 @@ inline SuccinctProofWire prove_cone_zk(
         r_s1, s1_deg, exp_lib, libras_k0, ulibra_planar, w0_planar, zk_seed, tr.h, proof, tiling);
 
     lap(tm.outer_cap_ms);
-    memlog("cascade");
     tm.total_prove_ms = now_ms() - t_all;
     if (timings_out)
         *timings_out = tm;

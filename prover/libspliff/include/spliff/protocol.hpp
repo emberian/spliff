@@ -336,7 +336,7 @@ inline void fold_k0_slot_sumcheck(
 
     // Build slot-transformed witness table `p_table[idx(col, r, s)] = Psi(W[col, r])[s]`:
     ScratchTable<K0_36> p_table;
-    p_table.zero(n_pow2, q_cur.spilled());
+    p_table.zero(n_pow2);
     auto load_slots = [&](int col, int r) {
         u64 poly64[64];
         size_t base = (size_t(col) * r_col + r) * 64;

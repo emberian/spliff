@@ -251,7 +251,7 @@ int main(int argc, char **argv) try {
 #ifdef CHECK_ONLY
         throw std::runtime_error("verify only");
 #else
-        g_max_threads = 2; // Limit concurrent scratch windows in the low-memory prover.
+        g_max_threads = 2; // Each thread holds its own tile of bridge weights.
         double start = now_ms();
         PackedTrace trace(forest.relation(root).shape);
         root = forest.generate(trace, broken);
@@ -267,8 +267,8 @@ int main(int argc, char **argv) try {
                 rel.bus.project(rel.shape, b, block.data(), coeff, g);
             }
             rel.bus.check(forest.k, coeff, g);
-            printf("PASS trace leaves=%d K=%d lanes=%d rank=%d blocks=%d min_proof_scratch=%zu ms=%.3f\n",
-                   count, forest.k, forest.lanes, rel.shape.Rank, rel.shape.B_blks, rel.min_scratch_bytes(),
+            printf("PASS trace leaves=%d K=%d lanes=%d rank=%d blocks=%d witness_digit_bytes=%zu ms=%.3f\n",
+                   count, forest.k, forest.lanes, rel.shape.Rank, rel.shape.B_blks, rel.witness_digit_bytes(),
                    now_ms() - start);
         } else {
             ProverWorkspace ws(rel);

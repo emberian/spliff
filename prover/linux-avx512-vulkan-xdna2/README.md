@@ -35,23 +35,23 @@ Each pair gives **SPLIFF / FastBool** medians in milliseconds unless marked as b
 
 ### Comparison with the prior RX run and Ampere
 
-The [RTX 3080 measurements](../cuda-tensorcore/rtx3080.csv) use the same compact proof sizes. At K=1024 the SHA-64K wall-time ratio fell from 6.57× to 1.77×. The RX and RTX results are separate host runs. GPU timestamps cover intervals within the wall time.
+The [RTX 3080 measurements](../cuda-tensorcore/rtx3080.csv) use the same compact proof sizes. At K=1024 the SHA-64K wall-time ratio fell from 7.98× to 2.15×. The RX and RTX results are separate host runs, and the RTX 3080 was on a PCIe Gen 3 x16 link. GPU timestamps cover intervals within the wall time.
 
 | SPLIFF | Prior RX wall | RX wall | RX speedup | RX GPU total | RTX wall | RTX GPU total |
 |---|---:|---:|---:|---:|---:|---:|
-| SHA-16K, K=256 | 154.21 | 43.60 | 3.54× | 33.39 | 30.14 | 17.70 |
-| SHA-16K, K=1024 | 160.13 | 42.73 | 3.75× | 31.78 | 30.80 | 16.47 |
-| SHA-64K, K=256 | 445.34 | 127.31 | 3.50× | 113.24 | 71.90 | 53.24 |
-| SHA-64K, K=1024 | 425.82 | 114.93 | 3.71× | 100.67 | 64.79 | 44.93 |
+| SHA-16K, K=256 | 154.21 | 43.60 | 3.54× | 33.39 | 23.56 | 16.23 |
+| SHA-16K, K=1024 | 160.13 | 42.73 | 3.75× | 31.78 | 23.09 | 15.24 |
+| SHA-64K, K=256 | 445.34 | 127.31 | 3.50× | 113.24 | 60.09 | 51.71 |
+| SHA-64K, K=1024 | 425.82 | 114.93 | 3.71× | 100.67 | 53.37 | 43.91 |
 
 | SHA-64K SPLIFF, K=1024 | Prior RX | RX | RTX 3080 |
 |---|---:|---:|---:|
-| Trace, host interval | 25.04 | 3.53 | 8.42 |
+| Trace, host interval | 25.04 | 3.53 | 3.35 |
 | Trace, GPU | CPU trace | 1.84 | 2.34 |
 | Commitment, GPU | 218.32 | 36.14 | 14.47 |
-| Bin1, GPU | 19.52 | 11.18 | 2.78 |
-| Gram, GPU | 17.56 | 11.49 | 2.26 |
-| Bridge + outer, wall | 96.45 | 39.26 | 28.96 |
+| Bin1, GPU | 19.52 | 11.18 | 2.75 |
+| Gram, GPU | 17.56 | 11.49 | 2.19 |
+| Bridge + outer, wall | 96.45 | 39.26 | 23.24 |
 
 Commitment accounted for 182.19 ms of the reduction in GPU time. It remains the largest GPU interval. Bin1 and Gram together took 22.70 ms. Reaching 600,000 instances/s requires a wall time below 109.23 ms. The RX SHA-64K medians in the two batches were 115.89 and 114.04 ms. Eight of 15 measured trials finished below 115 ms, and the full set ranged from 113.37 to 122.21 ms with 1–11 sampling attempts.
 

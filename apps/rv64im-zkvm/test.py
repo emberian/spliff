@@ -2,6 +2,9 @@
 import hashlib, os, pathlib, json, struct, subprocess, random
 from pathlib import Path
 fds=(int(os.environ["BENCH_LOCK_FD"]),) if "BENCH_LOCK_FD" in os.environ else ()
+# Every proof also replays its runs from checkpoints and compares the
+# result with the reference rows, on the host and on the device.
+os.environ["RV_REPLAY"]="check"
 exe='build/rv'
 M=(1<<64)-1
 def child(args, reject=''):

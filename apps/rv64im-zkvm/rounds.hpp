@@ -2,6 +2,56 @@
 // Only the reduced messages cross the device boundary at each Fiat-Shamir
 // challenge. The scalar tail avoids dispatch latency on the last few pairs.
 namespace paired::device {
+// Write the equation weights of q[0, n) on the device. Only the base
+// plane of each host term crosses the link. A kernel adds its digit
+// expansion after the device-written sections, which must be in order.
+inline void weights(Buf q, size_t n, const System &eq) {
+    struct Job {
+        const System::Layer *layer;
+        size_t at;
+        int first, count;
+    };
+    vector<Job> jobs;
+    vector<size_t> at;
+    size_t total = 0;
+    for (auto &l : eq.layers) {
+        at.push_back(total);
+        for (int j = 0; j < l.s.n / D; j += 64)
+            jobs.push_back({&l, total, j, std::min(64, l.s.n / D - j)});
+        total += l.s.n;
+    }
+    ::Shared<F> base(std::max<size_t>(total, 1));
+    par_for(jobs.size(), [&](int t) {
+        auto [l, start, first, count] = jobs[t];
+        for (int j = first; j < first + count; ++j)
+            System::base(*l, j, base.p + start + size_t(j) * D);
+    });
+#ifdef RV_DISCRETE
+    // Recycled device memory is cleared between the device-written sections.
+    size_t pos = 0;
+    for (auto &t : eq.deviceTerms) {
+        require(t.s.off >= pos, "unordered device sections");
+        q->zero(pos * sizeof(F), (t.s.off - pos) * sizeof(F));
+        pos = t.s.off + t.s.len();
+    }
+    q->zero(pos * sizeof(F), (n - pos) * sizeof(F));
+#else
+    (void)n;
+#endif
+    for (auto &term : eq.deviceTerms)
+        term.fill(q);
+    if (total) {
+        ::Batch batch;
+        for (size_t i = 0; i < eq.layers.size(); ++i) {
+            auto s = eq.layers[i].s;
+            batch.run("rv_limbs", ceildiv(s.n, 128), 1, 1, 128, {base, q},
+                      {u32(at[i]), u32(s.d), u32(s.off), u32(s.n)});
+        }
+        batch.wait();
+    }
+    for (auto &add : eq.deviceAdds)
+        add(q);
+}
 struct Rounds {
     Wire &wire;
     Messages &sc;
@@ -74,61 +124,32 @@ struct Rounds {
         sendRound(wire, sc, msg);
         return finish(n);
     }
+    // Rounds over pairs already in a. The first message fixes the sum.
+    F open(int n) {
+        require(n % 1024 == 0, "opening tiles");
+        int groups = n / 1024;
+        ::Batch batch;
+        batch.run("leaf_reduce", groups, 1, 1, 128, {a, partial}, {u32(n / 2)});
+        batch.wait();
+        Round msg{};
+        for (int j = 0; j < groups; ++j)
+            msg = add(msg, partial[j]);
+        auto actual = msg.at0 + msg.at1;
+        wire.consistent &= sc.claim == actual;
+        sc.claim = actual;
+        wire.field(sc.claim);
+        sc.tr.h.put(sc.claim);
+        sendRound(wire, sc, msg);
+        Pair p = finish(n);
+        require(p.prod() + sc.mask.eval_at_point(sc.r) == sc.claim, "opening terminal");
+        return p.x;
+    }
     F linear(int n, Buf digits, const System &eq) {
         require(n % D == 0, "linear tiles");
         static_assert(sizeof(Pair) == 2 * sizeof(F));
-        auto q = reinterpret_cast<F *>(a.p);
         std::optional<Span> lap;
-        lap.emplace("linear.host_fill");
-        // Only the base plane of each host term crosses to the device.
-        // A kernel adds its digit expansion after the device-written
-        // sections. Nothing else of q is ever transferred.
-        (void)q;
-        struct Job {
-            const System::Layer *layer;
-            size_t at;
-            int first, count;
-        };
-        vector<Job> jobs;
-        vector<size_t> at;
-        size_t total = 0;
-        for (auto &l : eq.layers) {
-            Span::mark("layer.n", l.s.n);
-            at.push_back(total);
-            for (int j = 0; j < l.s.n / D; j += 64)
-                jobs.push_back({&l, total, j, std::min(64, l.s.n / D - j)});
-            total += l.s.n;
-        }
-        ::Shared<F> base(std::max<size_t>(total, 1));
-        par_for(jobs.size(), [&](int t) {
-            auto [l, start, first, count] = jobs[t];
-            for (int j = first; j < first + count; ++j)
-                System::base(*l, j, base.p + start + size_t(j) * D);
-        });
-#ifdef _WIN32
-        // Recycled device memory is cleared between the device-written sections.
-        size_t pos = 0;
-        for (auto &t : eq.deviceTerms) {
-            require(t.s.off >= pos, "unordered device sections");
-            a.b->zero(pos * sizeof(F), (t.s.off - pos) * sizeof(F));
-            pos = t.s.off + t.s.len();
-        }
-        a.b->zero(pos * sizeof(F), (n - pos) * sizeof(F));
-#endif
-        lap.emplace("linear.device_fill");
-        for (auto &term : eq.deviceTerms)
-            term.fill(a.b);
-        if (total) {
-            ::Batch batch;
-            for (size_t i = 0; i < eq.layers.size(); ++i) {
-                auto s = eq.layers[i].s;
-                batch.run("rv_limbs", ceildiv(s.n, 128), 1, 1, 128, {base, a},
-                          {u32(at[i]), u32(s.d), u32(s.off), u32(s.n)});
-            }
-            batch.wait();
-        }
-        for (auto &add : eq.deviceAdds)
-            add(a.b);
+        lap.emplace("linear.weights");
+        weights(a.b, n, eq);
         lap.emplace("linear.rounds");
         auto first = reduce(ceildiv(n, 256), [&](::Batch &batch, u32 start, u32 count) {
             batch.run("rv_linear_first", count, 1, 1, 128, {a, digits, partial}, {u32(n), 0, 0, start});

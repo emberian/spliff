@@ -169,12 +169,34 @@ struct Opening {
                 split(span<const i16>(p, height), 0, x.data() + at);
                 if (last && start + n == bound)
                     split(maskDigits(total), height, x.data() + at);
-                col.root = image(key(), x.data() + at);
+                col.root = commit(std::span<const i64>(x).subspan(at, stride));
             }
             w.values(col.root);
             absorb(tr, col.root);
             start += n;
         }
+    }
+    // Root of one byte column under the terminal key.
+    static Values commit(span<const i64> column) {
+#ifdef RV_METAL_PROVER
+        if (::gpu) {
+            ::Shared<i16> src(stride), digits(size_t(rank) * D * limbs);
+            std::copy(column.begin(), column.end(), src.p);
+            device::image(src, 0, key(), digits, Section{0, rank * D, limbs});
+#ifdef RV_DISCRETE
+            digits.b->copy(0, digits.size());
+#endif
+            Values v(rank * D);
+            for (int i = 0; i < rank * D; ++i) {
+                i64 a = 0;
+                for (int l = limbs - 1; l >= 0; --l)
+                    a = a * 65536 + digits[(i / D * limbs + l) * D + i % D];
+                v[i] = u64(a);
+            }
+            return v;
+        }
+#endif
+        return image(key(), column.data());
     }
     // The zero-sum mask of the final sumcheck occupies dedicated rows of
     // the last column. Every other column is zero there.
@@ -269,13 +291,19 @@ struct Opening {
         std::optional<Span> lap;
         lap.emplace("tucked.equations");
         System eq(tr);
+        bool resident = false;
+#ifdef RV_METAL_PROVER
+        // The weights, the pairs and the rounds stay on the device.
+        resident = eq.deviceLinear = ::gpu && w.prove;
+#endif
         equations(eq);
         lap.emplace("tucked.fill");
-        Weights q(bound);
-        par_for(ceildiv(bound, 4096), [&](int j) {
-            size_t off = size_t(j) * 4096;
-            eq.fill(off, std::span(q).subspan(off, std::min<size_t>(4096, bound - off)));
-        });
+        Weights q(resident ? 0 : bound);
+        if (!resident)
+            par_for(ceildiv(bound, 4096), [&](int j) {
+                size_t off = size_t(j) * 4096;
+                eq.fill(off, std::span(q).subspan(off, std::min<size_t>(4096, bound - off)));
+            });
         vector<int> base(m + 1);
         for (int i = 0; i < m; i++)
             base[i + 1] = base[i] + columns[i].len;
@@ -284,6 +312,27 @@ struct Opening {
         sc.claim = eq.rhs;
         F qr{};
         lap.emplace("tucked.rounds");
+#ifdef RV_METAL_PROVER
+        if (resident) {
+            std::sort(eq.deviceTerms.begin(), eq.deviceTerms.end(),
+                      [](auto &a, auto &b) { return a.s.off < b.s.off; });
+            ::Shared<F> weights(bound);
+            device::weights(weights, bound, eq);
+            ::Shared<i16> digits(data.size());
+            ::Shared<array<u32, 4>> cols(m);
+            std::copy(data.begin(), data.end(), digits.p);
+            for (int i = 0; i < m; i++)
+                cols[i] = {u32(columns[i].len), u32(base[i]), 0, 0};
+            device::Rounds rounds(w, sc, n);
+            {
+                ::Batch b;
+                b.run("rv_tuckpairs", n / 128, 1, 1, 128, {weights, digits, cols, rounds.a},
+                      {u32(pitch()), u32(m), u32(height)});
+                b.wait();
+            }
+            qr = rounds.open(n);
+        } else
+#endif
         if (w.prove) {
             qr = openRounds(w, sc, n, false, [&](size_t off, std::span<Pair> a) {
                 for (size_t i = 0; i < a.size(); i++) {

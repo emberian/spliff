@@ -84,6 +84,8 @@ struct Layout {
 #ifndef CHECK_ONLY
 struct Trace {
     vector<Instances> groups;
+    // Position of each run, in order of first execution, in the sorted list.
+    vector<u32> rank;
     vector<array<u32, 2>> freq;
     vector<Cell> fixed;
     vector<Ram::Entry> sparse;
@@ -121,7 +123,9 @@ struct Trace {
         for (int i = 0; i < int(rows.size()); ++i)
             order.push_back(i);
         std::sort(order.begin(), order.end(), [&](int i, int j) { return runs[i] < runs[j]; });
+        rank.resize(order.size());
         for (int i : order) {
+            rank[i] = u32(groups.size());
             groups.emplace_back(std::move(rows[i]));
             runs[i].capacity = Run::bucket(groups.back().time.size());
             layout.runs.emplace_back(runs[i]);

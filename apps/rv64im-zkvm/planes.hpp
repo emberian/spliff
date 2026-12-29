@@ -1,5 +1,12 @@
 #pragma once
 #include "tables.hpp"
+#ifndef CHECK_ONLY
+namespace rvhost {
+#define RV_HOST
+#include "replay.inc"
+#undef RV_HOST
+} // namespace rvhost
+#endif
 namespace execution {
 inline u64 fixedValue(const Layout &l, int row, Source type) {
     if (type == ByteData) {
@@ -216,7 +223,7 @@ struct Planes {
     vector<array<u32, 2>> freq;
     Planes(const Plan &s, bool read)
         : s(s), w(read ? 1 : K * size_t(s.m / 32)), v(read ? 1 : K * size_t(s.n / 32)) {
-#if !defined(CHECK_ONLY) && defined(_WIN32)
+#ifdef RV_DISCRETE
         if (gpu) {
             w.b->clear();
             v.b->clear();
@@ -227,19 +234,42 @@ struct Planes {
 #endif
     }
 #ifndef CHECK_ONLY
-    void unpack(const Layout &l,const Trace &trace,const Log &log,const string &fault,
-                const Table &t,Aux &aux){
-        using Op4=array<u32,4>;
-        u32 h=t.lanes,n=h*K,pitch=n/32;
-        // Raw inputs form one bit stream per instance, with no padding
-        // between them. A record names at most 32 consecutive bits.
-        struct Input {
-            u32 slot, pos, width;
-        };
+    // Largest node workspace of one table that is evaluated on the device.
+#ifdef RV_DISCRETE
+    static constexpr size_t deviceNodeBytes = 2048ull << 20;
+#else
+    static constexpr size_t deviceNodeBytes = 512ull << 20;
+#endif
+    using Op4=array<u32,4>;
+    // Raw inputs form one bit stream per instance, with no padding
+    // between them. A slot record names at most 32 consecutive bits.
+    struct Input {
+        u32 slot, pos, width;
+    };
+    struct Stream {
         vector<Input> inputs;
-        u32 stream=0;
-        vector<Op4> slots, destinations, program;
-        vector<vector<Op4>> levels(1);
+        vector<Op4> slots, destinations;
+        vector<vector<Op4>> levels;
+        u32 words=0;
+    };
+    // Host-packed tables need only the input positions.
+    Stream describe(const Table &t,const Aux &aux,bool inputsOnly=false) const {
+        Stream st;
+        st.levels.resize(1);
+        u32 h=t.lanes,stream=0;
+        if(inputsOnly){
+            for(u32 i=2;i<t.c.nodes.size();i++){
+                auto a=t.c.nodes[i];
+                if(a.op!=Circuit::Raw) continue;
+                if(a.y==0) st.inputs.push_back({u32(a.x),stream,0});
+                require(!st.inputs.empty() && st.inputs.back().slot==u32(a.x) &&
+                        st.inputs.back().width==u32(a.y) && a.y<64,"raw input order");
+                st.inputs.back().width++;
+                stream++;
+            }
+            st.words=(stream+31)/32;
+            return st;
+        }
         vector<int> depth(t.c.nodes.size());
         vector<bool> used(t.c.nodes.size());
         for(int j:t.c.cone) used[j]=true;
@@ -250,45 +280,38 @@ struct Planes {
         }
         for(u32 i=2;i<t.c.nodes.size();i++){
             auto a=t.c.nodes[i];
-            if(a.w>=0) destinations.push_back({i,(t.woff+a.w*h)/32,u32(s.m/32),0});
+            if(a.w>=0) st.destinations.push_back({i,(t.woff+a.w*h)/32,u32(s.m/32),0});
             if(a.op==Circuit::Raw){
-                if(a.y==0) inputs.push_back({u32(a.x),stream,0});
-                if(a.y%32==0) slots.push_back({stream,i,0,0});
-                require(!inputs.empty() && inputs.back().slot==u32(a.x) && inputs.back().width==u32(a.y) &&
-                        a.y<64,"raw input order");
-                slots.back()[2]++;
-                inputs.back().width++;
+                if(a.y==0) st.inputs.push_back({u32(a.x),stream,0});
+                if(a.y%32==0) st.slots.push_back({stream,i,0,0});
+                require(!st.inputs.empty() && st.inputs.back().slot==u32(a.x) &&
+                        st.inputs.back().width==u32(a.y) && a.y<64,"raw input order");
+                st.slots.back()[2]++;
+                st.inputs.back().width++;
                 stream++;
             } else if(used[i]||a.w>=0) {
                 int d=depth[i]=1+std::max({depth[a.x],depth[a.y],depth[a.z]});
-                if(d>=int(levels.size())) levels.resize(d+1);
-                levels[d].push_back({u32(a.x),u32(a.y),a.op==Circuit::Carry?u32(a.z):~0u,i});
+                if(d>=int(st.levels.size())) st.levels.resize(d+1);
+                st.levels[d].push_back({u32(a.x),u32(a.y),a.op==Circuit::Carry?u32(a.z):~0u,i});
             }
         }
         for(u32 j=0;j<t.c.cone.size();j++)
-            destinations.push_back({u32(t.c.cone[j]),(t.voff+j*h)/32,u32(s.n/32),1});
-        for(auto &level:levels) program.insert(program.end(),level.begin(),level.end());
-        u32 words=(stream+31)/32;
-        Shared<u32> raw(size_t(n)*words, true), bits(pitch*t.c.nodes.size()), indices(32*aux.parts.size());
-        Shared<Op4> layout(slots.size()), dst(destinations.size()), ops(std::max<size_t>(1,program.size()));
-        std::copy(slots.begin(),slots.end(),layout.p);
-        std::copy(destinations.begin(),destinations.end(),dst.p);
-        std::copy(program.begin(),program.end(),ops.p);
-        std::fill_n(indices.p,indices.n,0);
-        for(size_t j=0;j<aux.parts.size();j++) {
-            auto &v=aux.parts[j]->bits;
-            std::copy(v.begin(),v.end(),indices.p+32*j);
-        }
-        std::optional<Span> lap;
-        lap.emplace("pack.rows");
+            st.destinations.push_back({u32(t.c.cone[j]),(t.voff+j*h)/32,u32(s.n/32),1});
+        st.words=(stream+31)/32;
+        return st;
+    }
+    // Host reference for the stream rows of one table, word-major.
+    void rows(const Layout &l,const Trace &trace,const Log &log,const string &fault,const Table &t,
+              const Stream &st,u32 *raw) const {
+        u32 n=t.lanes*K;
         par(64,[&](int chunk){
             u32 first=n*chunk/64,last=n*(chunk+1)/64;
-            for(u32 j=0;j<words;j++) std::fill(raw.p+size_t(j)*n+first,raw.p+size_t(j)*n+last,0u);
-            for(auto [slot,pos,width]:inputs){
+            for(u32 j=0;j<st.words;j++) std::fill(raw+size_t(j)*n+first,raw+size_t(j)*n+last,0u);
+            for(auto [slot,pos,width]:st.inputs){
                 auto [type,reg,arg]=t.slots[slot];
                 u64 mask=width==64?~0ull:(1ull<<width)-1;
                 u32 shift=pos%32;
-                auto column=raw.p+size_t(pos/32)*n;
+                auto column=raw+size_t(pos/32)*n;
                 auto put=[&](u32 k,u64 a){
                     a&=mask;
                     column[k]|=u32(a<<shift);
@@ -313,11 +336,205 @@ struct Planes {
                     put(k,Row{l,trace,log,t,fault,int(k)}(t.slots[slot]));
             }
         });
+    }
+    // Stream rows of several tables in one buffer. Device replay writes
+    // them from execution checkpoints. The same core runs on the host.
+    struct Resident {
+        std::unique_ptr<Shared<u32>> raw;
+        vector<size_t> offset;
+        explicit operator bool() const { return bool(raw); }
+    };
+    static bool replayable(Source type){
+        return type==Active || type==Clock || type==Register || type==Result || type==ByteCarry ||
+               type==Before || type==Gap || type==Quotient || type==Remainder || type==Low || type==High ||
+               type==Column || type==ShiftParts || type==AndParts;
+    }
+    Resident replay(const Layout &l,const Trace &trace,const Log &log,const vector<Stream> &streams,
+                    const vector<bool> &include,bool device) const {
+        static_assert(RV_SRC_ACTIVE==Active && RV_SRC_CLOCK==Clock && RV_SRC_REGISTER==Register &&
+                      RV_SRC_RESULT==Result && RV_SRC_BYTECARRY==ByteCarry && RV_SRC_BEFORE==Before &&
+                      RV_SRC_GAP==Gap && RV_SRC_QUOTIENT==Quotient && RV_SRC_REMAINDER==Remainder &&
+                      RV_SRC_LOW==Low && RV_SRC_HIGH==High && RV_SRC_COLUMN==Column &&
+                      RV_SRC_SHIFTPARTS==ShiftParts && RV_SRC_ANDPARTS==AndParts && RV_RUN==maxRun);
+        Resident out;
+        u32 groups=trace.groups.size();
+        size_t lo=log.decoded.size(),hi=0;
+        for(size_t i=0;i<log.decoded.size();i++) if(log.decoded[i].op!=INVALID){
+            lo=std::min(lo,i);
+            hi=i+1;
+        }
+        if(lo>=hi || hi-lo>(1u<<22) || log.cuts.empty() || log.rows.size()>=0xfffffff0u) return out;
+        // Tables of a run share its circuit, so one input list serves them all.
+        vector<Op4> head(1+2*groups),tables,emits;
+        vector<int> source(s.tables.size(),-1);
+        out.offset.assign(s.tables.size(),0);
+        size_t total=0;
+        for(u32 g=0;g<groups;g++){
+            head[1+2*g]={l.runs[g].length,u32(emits.size()),0,u32(tables.size())};
+            int last=-1;
+            for(size_t i=0;i<s.tables.size();i++){
+                auto &t=s.tables[i];
+                if(t.kind!=Code || u32(t.id)!=g) continue;
+                int live=trace.groups[g].time.size();
+                if(live-1>=t.base && live-1<t.base+t.count) last=int(i);
+                if(!include[i]) continue;
+                if(!head[1+2*g][2]) for(auto [slot,pos,width]:streams[i].inputs){
+                    auto [type,index,arg]=t.slots[slot];
+                    if(!replayable(type)) return out;
+                    emits.push_back({u32(type),u32(index),u32(arg),width});
+                    head[1+2*g][2]++;
+                }
+                u32 n=t.lanes*K;
+                if(total+size_t(n)*streams[i].words>0xffffffffu) return out;
+                tables.push_back({u32(t.base),u32(t.count),u32(total),n});
+                out.offset[i]=total;
+                total+=size_t(n)*streams[i].words;
+                head[2+2*g][0]++;
+            }
+            // Padding rows copy the last live instance, which must be listed too.
+            for(size_t i=0;i<s.tables.size();i++)
+                if(include[i] && s.tables[i].kind==Code && u32(s.tables[i].id)==g){
+                    if(last<0 || !include[last]) return out;
+                    source[i]=last;
+                }
+        }
+        if(!total) return out;
+        head[0]={1,u32(1+2*groups),u32(1+2*groups+tables.size()),u32(lo)};
+        Shared<Op4> plan(head.size()+tables.size()+emits.size()),code(hi-lo);
+        std::copy(head.begin(),head.end(),plan.p);
+        std::copy(tables.begin(),tables.end(),plan.p+head.size());
+        std::copy(emits.begin(),emits.end(),plan.p+head.size()+tables.size());
+        for(size_t i=lo;i<hi;i++){
+            auto &d=log.decoded[i];
+            int g=log.index[i];
+            code[i-lo]={u32(d.op)|d.rd<<8|d.rs1<<16|d.rs2<<24,u32(d.imm),u32(d.imm>>32),
+                        g<0?~0u:trace.rank[g]};
+        }
+        u32 count=log.cuts.size();
+        Shared<Op4> slices(2*size_t(count));
+        Shared<u32> counts(size_t(count)*groups),memlog(std::max<size_t>(1,3*log.memory.size())),error(1);
+        Shared<u64> state(size_t(count)*32+1);
+        std::fill_n(counts.p,counts.n,0u);
+        error[0]=0;
+        for(u32 j=0;j<count;j++){
+            auto &cut=log.cuts[j];
+            slices[2*j]={cut.time,j+1<count?log.cuts[j+1].time:u32(log.rows.size()),cut.rom,cut.mem};
+            slices[2*j+1]={};
+            std::copy(cut.reg.begin(),cut.reg.end(),state.p+size_t(j)*32);
+            for(size_t g=0;g<cut.counts.size();g++) counts[size_t(j)*groups+trace.rank[g]]=cut.counts[g];
+        }
+        state[size_t(count)*32]=l.im.origin;
+        par(64,[&](int chunk){
+            for(size_t j=log.memory.size()*chunk/64;j<log.memory.size()*(chunk+1)/64;j++){
+                auto &a=log.memory[j];
+                memlog[3*j]=u32(a.before);
+                memlog[3*j+1]=u32(a.before>>32);
+                memlog[3*j+2]=a.gap;
+            }
+        });
+        Op4 cfg{count,groups,log.tailTime,log.tailTime==~0u?0:trace.rank[log.tailGroup]};
+        out.raw=std::make_unique<Shared<u32>>(total);
+        auto &raw=*out.raw;
+        auto padding=[&](size_t i){
+            // {rows, stream offset, first padding row, words} and the source row.
+            auto &t=s.tables[i];
+            auto &from=s.tables[source[i]];
+            int live=trace.groups[t.id].time.size();
+            u32 position=0,mask=0;
+            for(auto [slot,pos,width]:streams[i].inputs)
+                if(t.slots[slot].type==Active){
+                    position=pos/32;
+                    mask=1u<<(pos%32);
+                }
+            return std::pair{Op4{u32(t.lanes*K),u32(out.offset[i]),u32(std::clamp(live-t.base,0,t.count)),
+                                 streams[i].words},
+                             array<Op4,2>{Op4{u32(out.offset[source[i]]),u32(from.lanes*K),
+                                              u32(live-1-from.base),position},Op4{mask,0,0,0}}};
+        };
+        if(device){
+            Batch b;
+            b.run("rv_replay",paired::ceildiv(count,128),1,1,128,
+                  {code,plan,slices,counts,state,memlog,raw,error},cfg);
+            vector<std::unique_ptr<Shared<Op4>>> sources;
+            for(size_t i=0;i<s.tables.size();i++) if(source[i]>=0){
+                auto [shape,from]=padding(i);
+                if(shape[2]>=shape[0]) continue;
+                auto &buffer=sources.emplace_back(std::make_unique<Shared<Op4>>(2));
+                (*buffer)[0]=from[0];
+                (*buffer)[1]=from[1];
+                b.run("rv_padrows",paired::ceildiv(size_t(shape[0])*shape[3],128),1,1,128,{*buffer,raw},shape);
+            }
+            b.wait();
+        } else {
+            std::fill_n(raw.p,raw.n,0u);
+            rvhost::RvQuad c{cfg[0],cfg[1],cfg[2],cfg[3]};
+            par(count,[&](int j){
+                rvhost::rv_slice(j,(const rvhost::RvQuad *)code.p,(const rvhost::RvQuad *)plan.p,
+                                 (const rvhost::RvQuad *)slices.p,counts.p,(const rvhost::RvU *)state.p,
+                                 memlog.p,raw.p,error.p,c);
+            });
+            for(size_t i=0;i<s.tables.size();i++) if(source[i]>=0){
+                auto [shape,from]=padding(i);
+                for(u32 word=0;word<shape[3];word++)
+                    for(u32 row=shape[2];row<shape[0];row++){
+                        u32 v=raw[from[0][0]+size_t(word)*from[0][1]+from[0][2]];
+                        if(word==from[0][3]) v&=~from[1][0];
+                        raw[shape[1]+size_t(word)*shape[0]+row]=v;
+                    }
+            }
+        }
+        require(!error[0],"replay run table");
+        return out;
+    }
+    // Compare a replayed stream with the host reference rows.
+    void compare(const Layout &l,const Trace &trace,const Log &log,const vector<Stream> &streams,
+                 const vector<bool> &include,Resident &r,const char *what) const {
+        require(bool(r),"replay unavailable");
+#ifdef RV_DISCRETE
+        if(r.raw->b->device) r.raw->b->copy(0,r.raw->size());
+#endif
+        for(size_t i=0;i<s.tables.size();i++) if(include[i]){
+            auto &t=s.tables[i];
+            size_t n=size_t(t.lanes)*K*streams[i].words;
+            vector<u32> expect(n);
+            rows(l,trace,log,"",t,streams[i],expect.data());
+            for(size_t j=0;j<n;j++) if(expect[j]!=r.raw->p[r.offset[i]+j]){
+                fprintf(stderr,"replay %s: run %d base %d row %zu word %zu expected %08x found %08x\n",what,
+                        t.id,t.base,j%(size_t(t.lanes)*K),j/(size_t(t.lanes)*K),expect[j],
+                        r.raw->p[r.offset[i]+j]);
+                throw std::runtime_error("replay mismatch");
+            }
+        }
+    }
+    void unpack(const Layout &l,const Trace &trace,const Log &log,const string &fault,
+                const Table &t,Aux &aux,const Stream &st,Shared<u32> *resident,size_t offset){
+        u32 h=t.lanes,n=h*K,pitch=n/32;
+        vector<Op4> program;
+        for(auto &level:st.levels) program.insert(program.end(),level.begin(),level.end());
+        std::unique_ptr<Shared<u32>> local;
+        std::optional<Span> lap;
+        if(!resident){
+            lap.emplace("pack.rows");
+            local=std::make_unique<Shared<u32>>(size_t(n)*st.words,true);
+            rows(l,trace,log,fault,t,st,local->p);
+            resident=local.get();
+            offset=0;
+        }
         lap.emplace("pack.device");
+        Shared<u32> bits(pitch*t.c.nodes.size()), indices(32*aux.parts.size());
+        Shared<Op4> layout(st.slots.size()), dst(st.destinations.size()), ops(std::max<size_t>(1,program.size()));
+        std::copy(st.slots.begin(),st.slots.end(),layout.p);
+        std::copy(st.destinations.begin(),st.destinations.end(),dst.p);
+        std::copy(program.begin(),program.end(),ops.p);
+        std::fill_n(indices.p,indices.n,0);
+        for(size_t j=0;j<aux.parts.size();j++) {
+            auto &v=aux.parts[j]->bits;
+            std::copy(v.begin(),v.end(),indices.p+32*j);
+        }
         Batch b;
-        b.run("rv_unpack",n/128*(1+slots.size()),1,1,128,{raw,layout,bits},{n});
+        b.run("rv_unpack",n/128*(1+st.slots.size()),1,1,128,{*resident,layout,bits},{n,u32(offset)});
         u32 first=0;
-        for(auto &level:levels) if(!level.empty()) {
+        for(auto &level:st.levels) if(!level.empty()) {
             b.run("rv_nodes",paired::ceildiv(pitch*level.size(),128),1,1,128,{ops,bits},
                   {pitch,first,u32(level.size())});
             first+=level.size();
@@ -328,6 +545,8 @@ struct Planes {
         b.wait();
     }
     void pack(const Layout &l, const Trace &trace, const Log &log, const string &fault) {
+        std::optional<Span> lap;
+        lap.emplace("pack.plan");
         freq = trace.freq;
         vector<int> at{0};
         for (auto &t : s.tables) {
@@ -347,9 +566,39 @@ struct Planes {
             }
             aux.data = std::make_unique<Shared<u32>>(aux.parts.size() * t.lanes * K);
             aux.device = gpu && t.kind==Code && t.lanes>=32 && fault.empty() &&
-                         t.c.nodes.size()*size_t(t.lanes)*K/8 < (512ull<<20);
+                         t.c.nodes.size()*size_t(t.lanes)*K/8 < deviceNodeBytes;
             at.push_back(at.back() + (aux.device?0:t.lanes*K/64));
         }
+        lap.emplace("pack.streams");
+        // RV_REPLAY=host keeps the uploaded rows. RV_REPLAY=check also
+        // compares every replayed stream with the host reference.
+        const char *mode=getenv("RV_REPLAY");
+        bool check=mode&&!strcmp(mode,"check"),uploaded=mode&&!strcmp(mode,"host");
+        vector<Stream> streams(s.tables.size());
+        vector<bool> onDevice(s.tables.size()),code(s.tables.size()),onHost(s.tables.size());
+        size_t hostInputs=0;
+        for(size_t i=0;i<s.tables.size();i++){
+            onDevice[i]=gpu&&taps[i].device;
+            code[i]=s.tables[i].kind==Code;
+            onHost[i]=code[i]&&!onDevice[i];
+            if(onHost[i]) hostInputs+=s.tables[i].slots.size()*size_t(s.tables[i].lanes)*K;
+        }
+        bool replayHost=fault.empty()&&!uploaded&&hostInputs>=(1u<<15);
+        for(size_t i=0;i<s.tables.size();i++)
+            if(onDevice[i]||(code[i]&&(check||replayHost))) streams[i]=describe(s.tables[i],taps[i],!onDevice[i]);
+        if(check&&fault.empty()){
+            auto host=replay(l,trace,log,streams,code,false);
+            compare(l,trace,log,streams,code,host,"host");
+        }
+        // Tables packed on the host read their inputs from a host replay
+        // once there are enough of them to repay the pass over the trace.
+        Resident hosted;
+        if(replayHost){
+            Span lap("pack.host_replay");
+            hosted=replay(l,trace,log,streams,onHost,false);
+        }
+        Span::mark("pack.host_inputs", hostInputs);
+        lap.emplace("pack.host");
         // Each worker owns disjoint 64-bit planes. Short tables also
         // transpose across columns, so a one-row tile still uses all lanes.
         par(std::min(256, at.back()), [&](int worker) {
@@ -374,16 +623,47 @@ struct Planes {
                                 ((val >> k) & ((1ull << h) - 1)) << (dst % 64);
                     }
                 };
+                // A one-lane table puts each of the 64 rows in its own
+                    // column. Collect its wires and write them a word at a time.
+                bool single = h == 1 && t.woff % 64 == 0 && t.voff % 64 == 0;
+                auto flush = [&](u32 *ptr, int colbits, int offset, vector<u64> &values) {
+                    values.resize((values.size() + 63) & ~size_t(63));
+                    for (size_t b = 0; b < values.size(); b += 64) {
+                        transpose(values.data() + b);
+                        for (int k = 0; k < 64; k++)
+                            ((u64 *)ptr)[size_t(start + k) * (colbits / 64) + (offset + b) / 64] |= values[b + k];
+                    }
+                };
+                vector<u64> wires(single ? t.c.w : 0), cone(single ? t.c.cone.size() : 0);
                 for (size_t i = 2; i < t.c.nodes.size(); ++i) {
                     auto n = t.c.nodes[i];
                     u64 a;
                     if (n.op == Circuit::Raw) {
                         if (slot != n.x) {
                             slot = n.x;
-                            for (int k = 0; k < 64; k++) {
-                                Row src{l, trace, log, t, fault, t.active ? start + k : std::min(start + k, t.count - 1)};
-                                plane[k] = src(t.slots[slot]);
-                            }
+                            if (hosted && onHost[id] && t.active) {
+                                // Inputs appear in slot order in the stream.
+                                auto [which, pos, width] = streams[id].inputs[slot];
+                                require(which == u32(slot), "stream input order");
+                                auto raw = hosted.raw->p + hosted.offset[id];
+                                size_t rows = size_t(h) * K, word = pos / 32;
+                                u32 shift = pos % 32;
+                                u64 mask = width == 64 ? ~0ull : (1ull << width) - 1;
+                                for (int k = 0; k < 64; k++) {
+                                    size_t row = start + k;
+                                    u64 v = raw[word * rows + row] >> shift;
+                                    if (shift + width > 32)
+                                        v |= u64(raw[(word + 1) * rows + row]) << (32 - shift);
+                                    if (shift + width > 64)
+                                        v |= u64(raw[(word + 2) * rows + row]) << (64 - shift);
+                                    plane[k] = v & mask;
+                                }
+                            } else
+                                for (int k = 0; k < 64; k++) {
+                                    Row src{l, trace, log, t, fault,
+                                            t.active ? start + k : std::min(start + k, t.count - 1)};
+                                    plane[k] = src(t.slots[slot]);
+                                }
                             transpose(plane);
                         }
                         a = plane[n.y];
@@ -394,11 +674,23 @@ struct Planes {
                     else
                         a = bits[n.x] ^ bits[n.y];
                     bits[i] = a;
-                    if (n.w >= 0)
-                        store(w.p, s.m, t.woff, n.w, a);
+                    if (n.w >= 0) {
+                        if (single)
+                            wires[n.w] = a;
+                        else
+                            store(w.p, s.m, t.woff, n.w, a);
+                    }
                 }
-                for (int j = 0; j < int(t.c.cone.size()); j++)
-                    store(v.p, s.n, t.voff, j, bits[t.c.cone[j]]);
+                for (int j = 0; j < int(t.c.cone.size()); j++) {
+                    if (single)
+                        cone[j] = bits[t.c.cone[j]];
+                    else
+                        store(v.p, s.n, t.voff, j, bits[t.c.cone[j]]);
+                }
+                if (single) {
+                    flush(w.p, s.m, t.woff, wires);
+                    flush(v.p, s.n, t.voff, cone);
+                }
                 // Temporary 32-bit limbs are consumed by the field kernels.
                 for (size_t j = 0; j < aux.parts.size(); j += 2) {
                     std::fill_n(plane, 64, 0);
@@ -416,10 +708,18 @@ struct Planes {
                 }
             }
         });
+        lap.emplace("pack.rest");
+        Resident resident;
+        if(gpu&&fault.empty()&&!uploaded&&std::count(onDevice.begin(),onDevice.end(),true)){
+            Span lap("pack.replay");
+            resident=replay(l,trace,log,streams,onDevice,true);
+            if(check&&resident) compare(l,trace,log,streams,onDevice,resident,"device");
+        }
         if(gpu) for(size_t i=0;i<s.tables.size();i++){
             auto &t=s.tables[i];
-            if(taps[i].device) unpack(l,trace,log,fault,t,taps[i]);
-#ifdef _WIN32
+            if(taps[i].device)
+                unpack(l,trace,log,fault,t,taps[i],streams[i],resident?resident.raw.get():nullptr,resident.offset.empty()?0:resident.offset[i]);
+#ifdef RV_DISCRETE
             else {
                 w.b->stripes(s.m/8,t.woff/8,paired::ceildiv(t.c.w*t.lanes,64)*8);
                 v.b->stripes(s.n/8,t.voff/8,paired::ceildiv(t.c.cone.size()*t.lanes,64)*8);
