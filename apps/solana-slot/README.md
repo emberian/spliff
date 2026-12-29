@@ -4,6 +4,8 @@
 
 **Pass 6 emits `SLDGR` version 5 at 173,730 and 178,586 bytes, down from 253,482 and 261,558. It misses both targets: 110,000 bytes and 30 ms.** Under the current libspliff hop layout the R36 cascade alone needs about 126,000 bytes, and the verifier streams 1.5 to 1.8 GiB of public key. Version 5 adds private shred inclusion rows, Edwards canonical-range rows and CPI permission rows to the standalone relation. A separate 193-byte header accompanies each proof. See the [wire breakdown](#opening-and-limits), [verification scope](#standalone-wire-and-trust-boundary) and [measurements](#measured-results).
 
+**Pass 7 changed no proof format and met neither target.** Rebuilt against the current libspliff headers, the files are 173,718 and 178,625 bytes and the median verifier times were 466 and 338 ms on a heavily loaded machine. Three requested changes were examined and [not made](#pass-7-three-requested-changes-that-were-not-made): a periodic first key (it would stop binding the witness), a leaf below 110,000 bytes (the hop layout cannot reach it) and `execution_proven = true` (step rows alone would not make it true).
+
 ## Run both captures
 
 From this directory, use Apple silicon, Xcode with Metal 4 support, Rust with Cargo, Python 3.12 or newer, and GMP. The Makefile obtains the GMP prefix from Homebrew. Override it with `GMP_PREFIX` if necessary. The build uses [libspliff](../../prover/libspliff), the [Apple paired opening](../../prover/apple-metal), the repository's [BLAKE3 sources](../../third_party/blake3), and the descriptors in [cones](cones).
@@ -193,7 +195,7 @@ Transaction decoding and signatures, PoH, ROM and memory access, CPI, instructio
 
 ## Pass 7: three requested changes that were not made
 
-Pass 7 was asked to repeat the first key every 2,048 rings, to shrink the R36 leaf below 110,000 bytes in total, and to set `execution_proven = true` by committing byte-level sBPF step rows. None of the three was implemented, for the reasons below. The wire format is still `SLDGR` version 5. The only source change is a set of key-period checks in [tucked.hpp](tucked.hpp).
+Pass 7 was asked to repeat the first key every 2,048 rings, to shrink the R36 leaf below 110,000 bytes in total, and to set `execution_proven = true` by committing byte-level sBPF step rows. None of the three was implemented, for the reasons below. The wire format is still `SLDGR` version 5. [tucked.hpp](tucked.hpp) has the only two source changes: the key-period checks described next, and the layout field `r_dc_start`. The current libspliff prover opens the third root on the flat rings below that field. This adapter fills the hop-zero layout by hand and left the field at its default, so the prover aborted in the first R36 sumcheck until it was set to the end of the third section.
 
 ### A periodic first key does not bind the witness
 
@@ -241,7 +243,7 @@ done
 
 The Rust tests verify a real successor certificate separately from the ledger and reject changes to the vote, signature, bitmap and quorum. They flip the masked denominator and a round coefficient for each tree and the product sumcheck claim. They also hold the transcript binding fixed while changing CU, signature count, starting lattice and ending lattice independently. The tests also check the first root, an out-of-range R36 residue, the Fp3 padding bit, the previous wire version, truncated and extended responses, and both mixed-slot combinations.
 
-The external script accepted both original v5 files and rejected every mutation. The table reports the files of the self-check series, 173,758 and 178,590 bytes. Each slot passed cold and warm CPU/Metal parity checks and standalone verification. Both Rust tests passed.
+Pass 7 repeated all of this with binaries built against the current libspliff headers, and the counts are those of Pass 6. The external script accepted both original files, 173,715 and 178,608 bytes, and rejected every mutation. The self-check series produced 173,714 and 178,606 bytes. Each slot passed cold and warm CPU/Metal parity checks and standalone verification. Both Rust tests passed.
 
 | Slot | Primary rejected | Extended rejected | Byte table rejected | B4 bridge rejected | Opening rejected | File mutations rejected | False accepts |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -260,7 +262,32 @@ Cold time is setup plus the first reported total. Total time includes the privat
 
 ### Measured results
 
-#### Pass 6 on Apple M2 Max, December 29, 2026
+#### Pass 7 on Apple M2 Max, December 29, 2026
+
+**Heavily contended run.** The one-minute load average was 267.69 at the start and 171.91 at the end, about four times the Pass 6 load, so these times do not compare with Pass 6. No uncontended measurement was available. The command and settings were those of Pass 6 below. All timings are in milliseconds. The four iterations per slot produced 173,705 to 173,722 and 178,582 to 178,625 bytes.
+
+The measured binaries had SHA-256 prefixes `a3097c873aae` (prove_slot) and `325bfabd287d` (verify_slot), built against libspliff headers with prefixes `2cc30ee212e7` (outer_pcs.hpp), `bf6174b1622d` (libspliff.hpp), `9aaca41061da` (protocol.hpp), `6cbfabac8274` (cascade_tie.hpp) and `6629c75ec577` (zk_gaussian.hpp). Binaries and headers stayed unchanged through the controls, tampering and timing runs.
+
+| Slot | Header bytes | .spliff bytes | Cold total | Three warm totals | Median warm |
+|---|---:|---:|---:|---|---:|
+| 482653434 | 193 | 173,718 | 29,019.49 | 26,353.00, 26,537.52, 31,453.82 | 26,537.52 |
+| 482658242 | 193 | 178,625 | 20,398.38 | 20,052.68, 20,805.87, 19,096.01 | 20,052.68 |
+
+| Slot | Execution | Device checks | Local Metal stage | Standalone opening | Verification range | Verification median | Median with launch |
+|---|---:|---:|---:|---:|---|---:|---:|
+| 482653434 | 1,544.65 | 139.53 | 2,109.33 | 23,111.13 | 377.99–610.25 | 466.19 | 485.13 |
+| 482658242 | 528.90 | 64.04 | 815.95 | 18,636.64 | 293.38–378.57 | 337.56 | 346.46 |
+
+Each proving stage shows its own warm median. All 18 standalone trials accepted with `SOLCAP_DIR` absent. One `SLOT_PROFILE=1` verifier sample per slot, taken earlier at a load average near 255, split as follows.
+
+| Slot | Row weights | Bindings before the key | First key stream | R36 cascade, projection and row contraction | Whole verification |
+|---|---:|---:|---:|---:|---:|
+| 482653434 | 62.43 | 47.95 | 196.88 | 251.30 | 588.59 |
+| 482658242 | 80.77 | 137.39 | 240.37 | 353.54 | 836.18 |
+
+The key stream was 33 and 29 percent of those two samples. In one prover sample on 482658242 the first rank-20 Metal commitment took 13,833 ms and the GPU watchdog aborted 12 of its 64 batches.
+
+#### Pass 6 reference
 
 **Contended run.** Other CPU- and GPU-intensive jobs were active throughout. The one-minute load average was 58.60 at the start and 64.24 at the end. No uncontended measurement was available. CPU parity checks, profiling and the Accelerate share were off during timing. The controls and tampering tests ran separately.
 
