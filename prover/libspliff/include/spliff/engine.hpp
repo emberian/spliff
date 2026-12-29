@@ -75,30 +75,32 @@ struct FullCodewordV4Adjoints {
     }
 
     void init_bin1_adjoints(const SharedBlockBin1 &bin1_key, const ScalarBridgeChallenges &sc) {
-        for (int rep = 0; rep < 5; ++rep) {
-            j_adj[rep].assign(65536, 0ULL);
+        // Transpose one tile at a time. Decode each set bit once for
+        // all five repetitions. A signed sum of 256 residues fits i64.
+        for (auto &v : j_adj) v.resize(65536);
+        constexpr int tile = 256;
+        par_for(65536 / tile, [&](int group) {
+            i64 acc[tile][5]{};
             for (int r = 0; r < 256; ++r) {
-                u64 wr = sc.v5_r[rep][r];
-                u64 neg_wr = (wr == 0) ? 0ULL : (Q36 - wr);
-                const u32 *xr = bin1_key.raw.p + size_t(r) * 2 * 2048;
-                const u32 *dr = xr + 2048;
-                for (int w = 0; w < 2048; ++w) {
-                    u32 pos = xr[w] & ~dr[w];
-                    u32 neg = dr[w] & ~xr[w];
-                    int base = w * 32;
-                    while (pos) {
-                        int b = std::countr_zero(pos);
-                        j_adj[rep][base + b] = q36_add(j_adj[rep][base + b], wr);
-                        pos &= pos - 1;
+                const u32 *x = bin1_key.raw.p + size_t(r) * 4096 + group * (tile / 32);
+                const u32 *d = x + 2048;
+                i64 w[5];
+                for (int rep = 0; rep < 5; ++rep) w[rep] = sc.v5_r[rep][r];
+                for (int j = 0; j < tile / 32; ++j) {
+                    for (u32 mask = x[j] & ~d[j]; mask; mask &= mask - 1) {
+                        auto &row = acc[j * 32 + std::countr_zero(mask)];
+                        for (int rep = 0; rep < 5; ++rep) row[rep] += w[rep];
                     }
-                    while (neg) {
-                        int b = std::countr_zero(neg);
-                        j_adj[rep][base + b] = q36_add(j_adj[rep][base + b], neg_wr);
-                        neg &= neg - 1;
+                    for (u32 mask = d[j] & ~x[j]; mask; mask &= mask - 1) {
+                        auto &row = acc[j * 32 + std::countr_zero(mask)];
+                        for (int rep = 0; rep < 5; ++rep) row[rep] -= w[rep];
                     }
                 }
             }
-        }
+            for (int j = 0; j < tile; ++j)
+                for (int rep = 0; rep < 5; ++rep)
+                    j_adj[rep][group * tile + j] = q36_from_signed(acc[j][rep]);
+        });
     }
 };
 
@@ -1140,11 +1142,7 @@ inline void populate_single_prover_bridge(
         .fill(out);
 }
 
-// ============================================================================
-// Sublinear Kronecker-Factored Verifier Contraction (`< 2.5 ms` on 1 CPU Thread!!)
-//   - Contracts ALL `6.4M` entries of `C` in **`0.15 ms`** via `C_star[rep][pi][cg]` (`56` rings) x `sum_{bk, l}`!
-//   - Contracts ALL `Z` & `R_fold` entries of `(V4)+(V5)` in **`0.35 ms`** via `Ka_rb` (`1,024` rings) + `Kb_rg` (`56` rings)!
-// ============================================================================
+// Contract the public scalar bridge at the verifier's sumcheck point.
 inline K0_36 contract_single_verifier_bridge(
     const WorkloadShape &sh, u8 arm_mode, const PlanarHop0Layout &h0,
     const FullCodewordV4Adjoints &v4_adj_in, const V4FullRlcChallenges &v4_rlc,
@@ -1201,37 +1199,6 @@ inline K0_36 contract_single_verifier_bridge(
                                        lw5, p85_6, dummy_rhs, add_s_ver);
     }
 
-    auto contract_signed_5planes_arr = [&](int base_ring0, int n_ints, const array<Radix4ByteLut, 5> &luts5,
-                                           auto &&coeff_fn) {
-        const u128 p85[5] = {1ULL, 85ULL, 7225ULL, 614125ULL, 52200625ULL};
-        int n_grps = (n_ints + 63) / 64;
-        for (int gb = 0; gb < n_grps; ++gb) {
-            int r0 = base_ring0 + gb * 5;
-            u128 acc_l[5][8] = {};
-            int e_end = std::min(64, n_ints - gb * 64);
-            for (int e = 0; e < e_end; ++e) {
-                i128 sc_val = coeff_fn(gb * 64 + e);
-                if (sc_val == 0) continue;
-                bool neg = (sc_val < 0);
-                u128 c_abs = neg ? u128(-sc_val) : u128(sc_val);
-                for (int l = 0; l < 5; ++l) {
-                    u128 cp = c_abs * p85[l];
-                    for (int rep = 0; rep < 5; ++rep) {
-                        u64 w = luts5[rep].eval12(cp);
-                        if (neg && w != 0) w = Q36 - w;
-                        const u64 *ec = eq_c64[rep][e].c.data();
-                        for (int d = 0; d < 8; ++d) acc_l[l][d] += u128(ec[d]) * w;
-                    }
-                }
-            }
-            for (int l = 0; l < 5; ++l) {
-                K0_36 in_l;
-                for (int d = 0; d < 8; ++d) in_l.c[d] = q36_reduce(acc_l[l][d]);
-                total = total + ring_wt(r0 + l) * in_l;
-            }
-        }
-    };
-
     {
         vector<i128> neg_asum(size_t(N_EQS) * B * K, 0);
         for (int eq = 0; eq < N_EQS; ++eq)
@@ -1242,10 +1209,6 @@ inline K0_36 contract_single_verifier_bridge(
                         asum -= i128(v4_rlc.bt_w[eq][b * T + t]) * i128(folder.alpha[a * T + t]);
                     neg_asum[(eq * B + b) * K + a] = asum;
                 }
-        for (int eq = 0; eq < N_EQS; ++eq) {
-            int dz_off = eq * B * T * 12;
-            (void)dz_off;
-        }
         // Batch all `N_EQS` across `r_dz4_start`, `r_dr4_start`, `r_dc_start` in 64-element ring groups:
         auto contract_all_v4_ties = [&](int base_ring0, int n_ints, auto &&eq_and_coeff_fn) {
             const u128 p85[5] = {1ULL, 85ULL, 7225ULL, 614125ULL, 52200625ULL};
@@ -1294,7 +1257,6 @@ inline K0_36 contract_single_verifier_bridge(
             int bk = q % (B * K), eq = q / (B * K);
             return {eq, neg_asum[eq * (B * K) + bk] * p85_s[l]};
         });
-        (void)contract_signed_5planes_arr;
     }
 
     Fp3 scale_data = Fp3::one() - r_top_zk;
@@ -1397,103 +1359,72 @@ inline K0_36 contract_single_verifier_bridge(
 
     total = total + contract_dc_verifier(B * K, h0, v4_rlc, pw_dc, eq_c64, ring_wt);
 
-    // 4. Kronecker-Factored `Z` (`(V5)` + `D_Z_v4`) & `R_fold` (`D_R_v4`) Contraction (`< 0.45 ms` 1-thread!!):
+    // Z uses one shared 1,024-ring template per block. Contract the
+    // block weights for V4 and V5 first, including partial hop columns.
     {
-        array<vector<K0_36>, 5> Ka_rb, Kj_rb, Kb_rg;
+        constexpr int z_stride = 3 * 1024;
+        RepeatedRingWeights z(h0.r_z_start, h0.r_z, z_stride, s0_r_col, eq_c, eq_r);
+        RepeatedRingWeights rf(h0.r_rfold_start, h0.r_rfold, rf_rings_per_bt, s0_r_col, eq_c, eq_r);
         array<array<K0_36, 4>, 5> Ky_rg;
-        for (int rep = 0; rep < 5; ++rep) {
-            u64 g = sc.g_dz4[rep], g2 = q36_mul(g, g), g3 = q36_mul(g2, g);
-            u64 g_eq_step = pw_dz4[rep][12 * B * T];
-            u64 g_eq[N_EQS];
-            g_eq[0] = 1ULL;
-            for (int eq = 1; eq < N_EQS; ++eq) g_eq[eq] = q36_mul(g_eq[eq - 1], g_eq_step);
+        array<K0_36, 5> parts{};
+        par_for(5, [&](int rep) {
+            // Z is stored [t][b], while challenges are drawn [b][t].
+            auto bt = [&](int block) { return (block % B) * T + block / B; };
+            auto z4 = z.fold([&](int block) { return pw_dz4[rep][12 * bt(block)]; });
+            auto z5 = z.fold([&](int block) { return sc.v5_bt[rep][bt(block)]; });
+            auto r4 = rf.fold([&](int block) { return pw_dr4[rep][24 * block]; });
 
-            Ka_rb[rep].assign(1024, K0_36::zero());
-            Kj_rb[rep].assign(1024, K0_36::zero());
-            for (int rb = 0; rb < 1024; ++rb) {
-                u128 aa8[8] = {}, aj8[8] = {};
-                for (int e = 0; e < 64; ++e) {
-                    int idx = rb * 64 + e;
-                    u128 s = 0;
-                    for (int eq = 0; eq < N_EQS; ++eq) {
-                        u32 v = adj.a_adj[eq][idx];
-                        u64 am = q36_reduce(u128(v & 511u) + u128((v >> 9) & 511u) * g + u128((v >> 18) & 511u) * g2 + u128(v >> 27) * g3);
-                        s += u128(g_eq[eq]) * am;
+            // Fuse the four 9-bit limbs with the equation powers once.
+            // 16 * 4 * 511 * Q36 < 2^52, including all partial sums.
+            auto contract_template = [&](const auto &adjoint, int groups, int planes,
+                                         const BlockPowers36 &pw, const vector<K0_36> &folded,
+                                         bool with_j) {
+                u64 factors[N_EQS][4];
+                for (int eq = 0; eq < N_EQS; ++eq)
+                    for (int m = 0; m < 4; ++m)
+                        factors[eq][m] = pw[eq * B * T * planes * 4 + m];
+                K0_36 value{};
+                for (int rb = 0; rb < groups; ++rb) {
+                    u128 a[8]{}, j[8]{};
+                    for (int e = 0; e < 64; ++e) {
+                        int idx = rb * 64 + e;
+                        u64 acc = 0;
+                        for (int eq = 0; eq < N_EQS; ++eq) {
+                            u32 v = adjoint[eq][idx];
+                            for (int m = 0; m < 4; ++m, v >>= 9)
+                                acc += factors[eq][m] * (v & 511u);
+                        }
+                        u64 aw = q36_reduce(acc);
+                        for (int d = 0; d < 8; ++d) {
+                            u128 ec = eq_c64[rep][e].c[d];
+                            a[d] += ec * aw;
+                            if (with_j) j[d] += ec * adj.j_adj[rep][idx];
+                        }
                     }
-                    u64 a_st = q36_reduce(s);
-                    u64 j_st = adj.j_adj[rep][idx];
-                    const u64 *ec = eq_c64[rep][e].c.data();
+                    K0_36 ka{}, kj{}, rw{}, jw{};
                     for (int d = 0; d < 8; ++d) {
-                        aa8[d] += u128(ec[d]) * a_st;
-                        aj8[d] += u128(ec[d]) * j_st;
+                        ka.c[d] = q36_reduce(a[d]);
+                        if (with_j) kj.c[d] = q36_reduce(j[d]);
                     }
-                }
-                for (int d = 0; d < 8; ++d) {
-                    Ka_rb[rep][rb].c[d] = q36_reduce(aa8[d]);
-                    Kj_rb[rep][rb].c[d] = q36_reduce(aj8[d]);
-                }
-            }
-
-            u64 gr = sc.g_dr4[rep], gr2 = q36_mul(gr, gr), gr3 = q36_mul(gr2, gr);
-            u64 gr_eq_step = pw_dr4[rep][24 * B * T];
-            u64 gr_eq[N_EQS];
-            gr_eq[0] = 1ULL;
-            for (int eq = 1; eq < N_EQS; ++eq) gr_eq[eq] = q36_mul(gr_eq[eq - 1], gr_eq_step);
-
-            Kb_rg[rep].assign(blind_rings * 4, K0_36::zero());
-            for (int rg = 0; rg < blind_rings * 4; ++rg) {
-                u128 ab8[8] = {};
-                for (int e = 0; e < 64; ++e) {
-                    int idx = rg * 64 + e;
-                    u128 s = 0;
-                    for (int eq = 0; eq < N_EQS; ++eq) {
-                        u32 v = adj.b_adj[eq][idx];
-                        u64 bm = q36_reduce(u128(v & 511u) + u128((v >> 9) & 511u) * gr + u128((v >> 18) & 511u) * gr2 + u128(v >> 27) * gr3);
-                        s += u128(gr_eq[eq]) * bm;
+                    for (int l = 0; l < planes; ++l) {
+                        rw = rw + folded[planes * rb + l].scale(pw[l * 4]);
+                        if (with_j) jw = jw + z5[planes * rb + l].scale(p85_6[l]);
                     }
-                    u64 b_st = q36_reduce(s);
-                    const u64 *ec = eq_c64[rep][e].c.data();
-                    for (int d = 0; d < 8; ++d) ab8[d] += u128(ec[d]) * b_st;
+                    value = value + rw * ka;
+                    if (with_j) value = value + jw * kj;
                 }
-                for (int d = 0; d < 8; ++d) Kb_rg[rep][rg].c[d] = q36_reduce(ab8[d]);
-            }
-
+                return value;
+            };
+            parts[rep] = contract_template(adj.a_adj, 1024, 3, pw_dz4[rep], z4, true) +
+                         contract_template(adj.b_adj, blind_rings * 4, 6, pw_dr4[rep], r4, false);
             for (int rg = 0; rg < 4; ++rg) {
-                K0_36 sy = K0_36::zero();
+                K0_36 sy{};
                 for (int e = 0; e < 64; ++e)
                     sy = sy + eq_c64[rep][e].scale(sc.v5_r[rep][rg * 64 + e]);
                 Ky_rg[rep][rg] = sy;
             }
-        }
-
-        total = total + par_sum_k0(B * T, [&](int bt, K0_36 &total) {
-                int b = bt / T, t = bt % T;
-                int z_base = h0.r_z_start + (t * rings_per_col + b * 1024) * 3;
-                for (int rb = 0; rb < 1024; ++rb) {
-                    K0_36 rw[3] = {ring_wt(z_base + rb * 3 + 0), ring_wt(z_base + rb * 3 + 1),
-                                   ring_wt(z_base + rb * 3 + 2)};
-                    K0_36 rg3 = rw[0] + rw[1].scale(85ULL) + rw[2].scale(7225ULL);
-                    for (int rep = 0; rep < 5; ++rep) {
-                        K0_36 rz4 = rw[0].scale(pw_dz4[rep][bt * 12 + 0]) +
-                                    rw[1].scale(pw_dz4[rep][bt * 12 + 4]) +
-                                    rw[2].scale(pw_dz4[rep][bt * 12 + 8]);
-                        total = total + rg3 * Kj_rb[rep][rb].scale(sc.v5_bt[rep][bt]) +
-                                rz4 * Ka_rb[rep][rb];
-                    }
-                }
-
-                int rf_base = h0.r_rfold_start + bt * rf_rings_per_bt;
-                for (int rg = 0; rg < blind_rings * 4; ++rg) {
-                    K0_36 rw6[6];
-                    for (int l = 0; l < 6; ++l) rw6[l] = ring_wt(rf_base + rg * 6 + l);
-                    for (int rep = 0; rep < 5; ++rep) {
-                        K0_36 rr4 = K0_36::zero();
-                        for (int l = 0; l < 6; ++l)
-                            rr4 = rr4 + rw6[l].scale(pw_dr4[rep][bt * 24 + l * 4]);
-                        total = total + rr4 * Kb_rg[rep][rg];
-                    }
-                }
         });
+        for (const auto &p : parts) total = total + p;
 
         total = total + par_sum_k0(B * K, [&](int ba, K0_36 &total) {
                 int b = ba / K, a = ba % K;
@@ -1514,137 +1445,70 @@ inline K0_36 contract_single_verifier_bridge(
         });
     }
 
-    // 5. Kronecker-Factored `D_Z_v8` on `Z` + `(V2)/(V6/V7)` on `G` & `masks`:
-    if (sh.lanes % 64 == 0) {
-        // Factor `pw_dv8[rep][(c * B * T + bt) * 21 + m] == pw_dv8[rep][bt * 21] * pw_dv8[rep][c * B * T * 21 + m]`:
-        array<array<array<u64, 7>, 6>, 5> v8_cm_const = {};
-        for (int rep = 0; rep < 5; ++rep)
-            for (int c = 0; c < n_v8_coords; ++c)
-                for (int m = 0; m < 7; ++m)
-                    v8_cm_const[rep][c][m] = pw_dv8[rep][c * (B * T * 21) + m];
+    // The reverse DAG is already evaluated once in kw.adj_w. Factor the
+    // lane weights and all block powers outside the active-row contraction.
+    // The radix digits of an Fp3 product must be taken *after* reduction.
+    // Moving digit extraction through either product changes the equation.
+    {
+        vector<PairFp3> lane(size_t(T) * sh.lanes);
+        for (int t = 0; t < T; ++t)
+            for (int k = 0; k < sh.lanes; ++k) {
+                Fp3 a = (arm_mode == 0 ? scale_data : Fp3::one()) * kw.eq_lane[k];
+                lane[t * sh.lanes + k] = {a * mix_a[t], arm_mode == 0 ? a * mix_d[t] : Fp3{}};
+            }
+        u64 factors[6][7][5]{};
+        for (int c = 0; c < n_v8_coords; ++c)
+            for (int m = 0; m < 7; ++m)
+                for (int rep = 0; rep < 5; ++rep)
+                    factors[c][m][rep] = pw_dv8[rep][c * B * T * 21 + m];
 
-        vector<Fp3> p_ka(size_t(sh.lanes) * T), p_kd(size_t(sh.lanes) * T);
-        for (int k = 0; k < sh.lanes; ++k)
-            for (int t = 0; t < T; ++t) {
-                p_ka[k * T + t] = (arm_mode == 0 ? scale_data : Fp3::one()) * kw.eq_lane[k] * mix_a[t];
-                if (arm_mode == 0)
-                    p_kd[k * T + t] = scale_data * kw.eq_lane[k] * mix_d[t];
-            }
-        vector<K0_36> v8_parts(T, K0_36::zero());
-        par_for(T, [&](int t) {
-            K0_36 loc = K0_36::zero();
-            int z_col_ring0 = h0.r_z_start + t * rings_per_col * 3;
-            for (int j = 0; j < sh.n; ++j) {
-                Fp3 aw = kw.adj_w[j];
-                if (aw == Fp3::zero()) continue;
-                for (int w = 0; w < sh.words; ++w) {
-                    int rb = j * sh.words + w;
-                    int b = (rb * 64) >> 16;
-                    int bt = b * T + t;
-                    u128 acc8[5][8] = {};
-                    for (int e = 0; e < 64; ++e) {
-                        int k = w * 64 + e;
-                        Fp3 fa = aw * p_ka[k * T + t];
-                        u64 f6[6] = {fa.a, fa.b, fa.c, 0, 0, 0};
-                        if (arm_mode == 0) {
-                            Fp3 fd = aw * p_kd[k * T + t];
-                            f6[3] = fd.a; f6[4] = fd.b; f6[5] = fd.c;
-                        }
-                        u32 d9[6][7];
-                        for (int c = 0; c < n_v8_coords; ++c) {
-                            u64 v = f6[c];
-                            for (int m = 0; m < 7; ++m, v >>= 9) d9[c][m] = u32(v & 511ULL);
-                        }
-                        for (int rep = 0; rep < 5; ++rep) {
-                            u128 ws = 0;
-                            const auto &cm = v8_cm_const[rep];
-                            for (int c = 0; c < n_v8_coords; ++c)
-                                for (int m = 0; m < 7; ++m)
-                                    ws += u128(cm[c][m]) * d9[c][m];
-                            u64 wt = q36_reduce(ws);
-                            const u64 *ec = eq_c64[rep][e].c.data();
-                            for (int d = 0; d < 8; ++d) acc8[rep][d] += u128(ec[d]) * wt;
-                        }
-                    }
-                    K0_36 rw[3] = {ring_wt(z_col_ring0 + rb * 3 + 0),
-                                   ring_wt(z_col_ring0 + rb * 3 + 1),
-                                   ring_wt(z_col_ring0 + rb * 3 + 2)};
-                    for (int rep = 0; rep < 5; ++rep) {
-                        K0_36 base_k;
-                        for (int d = 0; d < 8; ++d) base_k.c[d] = q36_reduce(acc8[rep][d]);
-                        u64 g_bt = pw_dv8[rep][bt * 21];
-                        u64 g7 = pw_dv8[rep][7], g14 = pw_dv8[rep][14];
-                        K0_36 r_comb = (rw[0] + rw[1].scale(g7) + rw[2].scale(g14)).scale(g_bt);
-                        loc = loc + r_comb * base_k;
-                    }
-                }
-            }
-            v8_parts[t] = loc;
-        });
-        for (const auto &pt : v8_parts)
-            total = total + pt;
-    } else {
-        vector<Fp3> p_ka(size_t(sh.lanes) * T), p_kd(size_t(sh.lanes) * T);
-        for (int k = 0; k < sh.lanes; ++k)
-            for (int t = 0; t < T; ++t) {
-                p_ka[k * T + t] = (arm_mode == 0 ? scale_data : Fp3::one()) * kw.eq_lane[k] * mix_a[t];
-                if (arm_mode == 0)
-                    p_kd[k * T + t] = scale_data * kw.eq_lane[k] * mix_d[t];
-            }
-        // One task per block and folded column. The 42 powers a row needs are the
-        // same for the whole block, and 42 products of a 36-bit and a 9-bit
-        // value fit 64 bits.
-        total = total + par_sum_k0(B * T, [&](int bt, K0_36 &sum) {
-            int b = bt / T, t = bt % T;
-            int z_col_ring0 = h0.r_z_start + t * rings_per_col * 3;
-            u64 cm[5][6][7], g7[5], g14[5];
+        // One traversal of the template, including sub-word lane counts
+        // and short final rings. Tile across gates as well as columns.
+        constexpr int tile = 32;
+        int groups = (sh.m + 63) / 64;
+        int tiles = (groups + tile - 1) / tile;
+        total = total + par_sum_k0(tiles * T, [&](int task, K0_36 &sum) {
+            int t = task % T, start = (task / T) * tile;
+            int bt = (start / 1024) * T + t;
+            const auto *p = lane.data() + t * sh.lanes;
+            u64 g[5], g7[5], g14[5];
             for (int rep = 0; rep < 5; ++rep) {
+                g[rep] = pw_dv8[rep][bt * 21];
                 g7[rep] = pw_dv8[rep][7];
                 g14[rep] = pw_dv8[rep][14];
-                for (int c = 0; c < n_v8_coords; ++c)
-                    for (int m = 0; m < 7; ++m)
-                        cm[rep][c][m] = pw_dv8[rep][(c * (B * T) + bt) * 21 + m];
             }
-            for (int rb = b * 1024; rb < (b + 1) * 1024 && rb * 64 < sh.m; ++rb) {
-                u128 acc8[5][8] = {};
-                int row = rb * 64, j = row / sh.lanes, k = row % sh.lanes;
+            int row = start * 64, gate = row / sh.lanes, k = row % sh.lanes;
+            for (int rb = start; rb < std::min(groups, start + tile); ++rb) {
+                u128 acc[5][8]{};
+                bool active = false;
                 for (int e = 0; e < 64 && row < sh.m; ++e, ++row) {
-                    Fp3 aw = kw.adj_w[j];
-                    int lane = k;
-                    if (++k == sh.lanes) {
-                        k = 0;
-                        ++j;
-                    }
-                    if (aw == Fp3::zero()) continue;
-                    Fp3 fa = aw * p_ka[lane * T + t];
-                    u64 f6[6] = {fa.a, fa.b, fa.c, 0, 0, 0};
-                    if (arm_mode == 0) {
-                        Fp3 fd = aw * p_kd[lane * T + t];
-                        f6[3] = fd.a; f6[4] = fd.b; f6[5] = fd.c;
-                    }
-                    u32 d9[6][7];
+                    Fp3 aw = kw.adj_w[gate];
+                    int l = k;
+                    if (++k == sh.lanes) { k = 0; ++gate; }
+                    if (aw == Fp3{}) continue;
+                    active = true;
+                    Fp3 a = aw * p[l].x, d = arm_mode == 0 ? aw * p[l].y : Fp3{};
+                    const u64 coords[6] = {a.a, a.b, a.c, d.a, d.b, d.c};
+                    // Each sum is bounded by 42 * 511 * Q36 < 2^51.
+                    u64 ws[5]{};
                     for (int c = 0; c < n_v8_coords; ++c) {
-                        u64 v = f6[c];
-                        for (int m = 0; m < 7; ++m, v >>= 9) d9[c][m] = u32(v & 511ULL);
+                        u64 v = coords[c];
+                        for (int m = 0; m < 7; ++m, v >>= 9)
+                            for (int rep = 0; rep < 5; ++rep)
+                                ws[rep] += factors[c][m][rep] * (v & 511);
                     }
-                    for (int rep = 0; rep < 5; ++rep) {
-                        u64 ws = 0;
-                        for (int c = 0; c < n_v8_coords; ++c)
-                            for (int m = 0; m < 7; ++m)
-                                ws += cm[rep][c][m] * d9[c][m];
-                        u64 wt = q36_reduce(u128(ws));
-                        const u64 *ec = eq_c64[rep][e].c.data();
-                        for (int d = 0; d < 8; ++d) acc8[rep][d] += u128(ec[d]) * wt;
-                    }
+                    for (int rep = 0; rep < 5; ++rep)
+                        for (int i = 0; i < 8; ++i)
+                            acc[rep][i] += u128(eq_c64[rep][e].c[i]) * ws[rep];
                 }
-                K0_36 rw[3] = {ring_wt(z_col_ring0 + rb * 3 + 0),
-                               ring_wt(z_col_ring0 + rb * 3 + 1),
-                               ring_wt(z_col_ring0 + rb * 3 + 2)};
+                if (!active) continue;
+                int r = h0.r_z_start + (t * rings_per_col + rb) * 3;
+                auto x = ring_wt(r), y = ring_wt(r + 1), z = ring_wt(r + 2);
                 for (int rep = 0; rep < 5; ++rep) {
-                    K0_36 base_k;
-                    for (int d = 0; d < 8; ++d) base_k.c[d] = q36_reduce(acc8[rep][d]);
-                    K0_36 r_comb = rw[0] + rw[1].scale(g7[rep]) + rw[2].scale(g14[rep]);
-                    sum = sum + r_comb * base_k;
+                    K0_36 a;
+                    for (int i = 0; i < 8; ++i) a.c[i] = q36_reduce(acc[rep][i]);
+                    auto rw = x + y.scale(g7[rep]) + z.scale(g14[rep]);
+                    sum = sum + rw.scale(g[rep]) * a;
                 }
             }
         });
@@ -1666,7 +1530,7 @@ inline K0_36 contract_single_verifier_bridge(
                 A_mg[a] = A_mg[a] - fal * (mix_a[t] * gamma_v6);
             }
         int n_g_rings = (K * K) / 64;
-        for (int gb = 0; gb < n_g_rings; ++gb) {
+        total = total + par_sum_k0(n_g_rings, [&](int gb, K0_36 &sum) {
             u128 acc_l[5][8] = {};
             for (int e = 0; e < 64; ++e) {
                 int flat = gb * 64 + e;
@@ -1690,9 +1554,9 @@ inline K0_36 contract_single_verifier_bridge(
             for (int l = 0; l < 5; ++l) {
                 K0_36 in_l;
                 for (int d = 0; d < 8; ++d) in_l.c[d] = q36_reduce(acc_l[l][d]);
-                total = total + ring_wt(g_ring0 + gb * 5 + l) * in_l;
+                sum = sum + ring_wt(g_ring0 + gb * 5 + l) * in_l;
             }
-        }
+        });
     } else {
         auto eq_col_fb = build_eq_fp3(r_fastbool_col);
         emit_fp3_6limbs_radix4(masks_ring0, 6, coeff_mp, 0, sc, add_s_ver);

@@ -382,8 +382,8 @@ struct Hop0Tiling {
 // ============================================================================
 inline void pack_libra_s1_exact_carries(
     std::span<const Fp3> r_s1_full, int max_deg /* 2 or 3 */,
-    const vector<i64> &s1_coeff_limbs /* [768] */,
-    const i8 *ulibra_coeff_rings /* [60 * 64] */,
+    const vector<i64> &s1_coeff_limbs,
+    const i8 *ulibra_coeff_rings,
     Fp3 expected_lib_s1, i8 *dst_15_rings) {
 
     const u128 p85[5] = {1ULL, 85ULL, 7225ULL, 614125ULL, 52200625ULL};
@@ -401,7 +401,7 @@ inline void pack_libra_s1_exact_carries(
                            {fp61_reduce(u128(5) * cf.b), fp61_reduce(u128(5) * cf.c), cf.a}};
             Fp3 b_hi[3] = {cf_hi, {fp61_reduce(u128(5) * cf_hi.c), cf_hi.a, cf_hi.b},
                            {fp61_reduce(u128(5) * cf_hi.b), fp61_reduce(u128(5) * cf_hi.c), cf_hi.a}};
-            int flat0 = int((v * 4 + deg) * 6);
+            int flat0 = int((v * n_terms + deg) * 6);
             for (int coord = 0; coord < 3; ++coord) {
                 int f0 = flat0 + 2 * coord + 0, f1 = flat0 + 2 * coord + 1;
                 u64 blo3[3] = {b_lo[coord].a, b_lo[coord].b, b_lo[coord].c};
@@ -444,9 +444,9 @@ inline void build_leaf_s1_libra_weights(
                 q36_add(1ULL, sample_k0_36(tr, "ls1_otp", u64(rep * 8 + di)).c[0] % (Q36 - 1ULL));
     }
 
-    constexpr int N_COEFF_R = PlanarLibraBankLayout::R_S1_COEFFS_EXT; // 60
+    const int N_COEFF_R = PlanarLibraBankLayout::coeff_rings(int(r_s1_full.size()), max_deg);
     constexpr int N_QUO_R = PlanarLibraBankLayout::R_S1_QUO;          // 15
-    constexpr int N_LS1_RINGS = N_COEFF_R + N_QUO_R;                  // 75
+    const int N_LS1_RINGS = N_COEFF_R + N_QUO_R;
     array<vector<u64>, 5> ls1_coeff_w;
     for (int rep = 0; rep < 5; ++rep)
         ls1_coeff_w[rep].assign(size_t(N_LS1_RINGS) * 64, 0ULL);
@@ -473,7 +473,7 @@ inline void build_leaf_s1_libra_weights(
                            {fp61_reduce(u128(5) * cf.b), fp61_reduce(u128(5) * cf.c), cf.a}};
             Fp3 b_hi[3] = {cf_hi, {fp61_reduce(u128(5) * cf_hi.c), cf_hi.a, cf_hi.b},
                            {fp61_reduce(u128(5) * cf_hi.b), fp61_reduce(u128(5) * cf_hi.c), cf_hi.a}};
-            int flat0 = int((v * 4 + deg) * 6);
+            int flat0 = int((v * n_terms + deg) * 6);
             for (int coord = 0; coord < 3; ++coord) {
                 int f0 = flat0 + 2 * coord + 0, f1 = flat0 + 2 * coord + 1;
                 u64 blo3[3] = {b_lo[coord].a, b_lo[coord].b, b_lo[coord].c};
@@ -612,8 +612,11 @@ inline void prove_hop0_and_cascade_zk(
             const bool tiled = tiling.tile_rings > 0;
             const int tile = tiled ? tiling.tile_rings : 4096;
             const int bits_r0 = int(std::bit_width(unsigned(std::max(1, s0.r_col - 1))));
-            // Three rounds from tiles keep the default field tables an eighth of full height.
-            const int tiled_rounds = tiled ? std::min(tiling.rounds - tiling.rounds % 3, 3 + bits_r0 - bits_r0 % 3) : 3;
+            // Avoid a second bridge sweep when the two unfolded tables
+            // fit in 512 MiB. Streamed callers retain their own budget.
+            size_t table_bytes = (size_t(sp.m_cols) << bits_r0) * 8 * 2 * sizeof(K0_36);
+            const int tiled_rounds = tiled ? std::min(tiling.rounds - tiling.rounds % 3, 3 + bits_r0 - bits_r0 % 3)
+                                           : (table_bytes <= (512ULL << 20) ? 0 : 3);
 
             // Without tiling this buffer holds every ring. With tiling it is empty and
             // the call yields only the right-hand sides.
@@ -649,7 +652,7 @@ inline void prove_hop0_and_cascade_zk(
                 int n_chunks = std::min(n_tiles, 8 * std::max(1, g_max_threads));
                 vector<array<K0_36, 5>> parts(n_chunks);
                 par_for(n_chunks, [&](int chunk) {
-                    array<K0_36, 5> loc{};
+                    array<K0Dot, 5> loc{};
                     int t0 = int(i64(n_tiles) * chunk / n_chunks), t1 = int(i64(n_tiles) * (chunk + 1) / n_chunks);
                     for (int t = t0; t < t1; ++t) {
                         int lo = t * tile, hi = std::min(n_rings, lo + tile);
@@ -661,12 +664,17 @@ inline void prove_hop0_and_cascade_zk(
                                 for (int rep = 0; rep < 5; ++rep) {
                                     auto q_sl = rep_slots(b, fr, rep);
                                     for (int s = 0; s < 8; ++s)
-                                        loc[rep] = loc[rep] + q_sl[s] * w_sl[s];
+                                        loc[rep].add(q_sl[s], w_sl[s]);
+                                    // Once the scalar lift has consumed this ring, reuse
+                                    // its storage for the dual slots (including the OTP).
+                                    if (!tiled)
+                                        std::memcpy(whole.at(rep, fr), q_sl.data(), sizeof(q_sl));
                                 }
                             }
                         });
                     }
-                    parts[chunk] = loc;
+                    for (int rep = 0; rep < 5; ++rep)
+                        parts[chunk][rep] = loc[rep].sum();
                 });
                 for (int rep = 0; rep < 5; ++rep) {
                     K0_36 acc{};
@@ -681,7 +689,7 @@ inline void prove_hop0_and_cascade_zk(
             tr.bytes(proof.hop0_lifts.data(), sizeof(proof.hop0_lifts));
 
             vector<array<K0_36, 8>> alpha_u1(6), alpha_u2(6), alpha_u3(6);
-            vector<array<K0_36, 8>> alpha_u1b(PlanarHop0Layout::U_BLK_KB), alpha_u3b(PlanarHop0Layout::U_BLK_KB);
+            vector<array<K0_36, 8>> alpha_u1b(PlanarHop0Layout::U_BLK_KB), alpha_u2b(PlanarHop0Layout::U_BLK_KB), alpha_u3b(PlanarHop0Layout::U_BLK_KB);
             for (int k = 0; k < 6; ++k)
                 for (int s = 0; s < 8; ++s) {
                     alpha_u1[k][s] = sample_k0_36(tr, "h0_au1", u64(k * 8 + s));
@@ -689,10 +697,12 @@ inline void prove_hop0_and_cascade_zk(
                     alpha_u3[k][s] = sample_k0_36(tr, "h0_au3", u64(k * 8 + s));
                 }
             K0_36 gamma_u1b = sample_k0_36(tr, "h0_gu1b", 0);
+            K0_36 gamma_u2b = sample_k0_36(tr, "h0_gu2b", 0);
             K0_36 gamma_u3b = sample_k0_36(tr, "h0_gu3b", 0);
             for (int k = 0; k < PlanarHop0Layout::U_BLK_KB; ++k)
                 for (int s = 0; s < 8; ++s) {
                     alpha_u1b[k][s] = sample_k0_36(tr, "h0_au1b", u64(k * 8 + s));
+                    alpha_u2b[k][s] = sample_k0_36(tr, "h0_au2b", u64(k * 8 + s));
                     alpha_u3b[k][s] = sample_k0_36(tr, "h0_au3b", u64(k * 8 + s));
                 }
             array<K0_36, 5> mu_rep;
@@ -700,17 +710,20 @@ inline void prove_hop0_and_cascade_zk(
                 mu_rep[rep] = sample_k0_36(tr, "h0_mu", u64(rep));
 
 
-            // Openings of `u_1`, `u_2` and `u_3` (2-tier — [P0-2 FIX]!). Each key repeats
-            // every 2,048 rings, so one period of each functional is enough.
+            // Only block keys use block-local indices. Top keys use absolute
+            // indices within the top section, even for large sections.
             constexpr int KB = PlanarHop0Layout::U_BLK_KB, PERIOD = PlanarHop0Layout::U_BLK_RINGS;
             auto f_u1_top = pk.root_u1.slot_functional_base(h0.r_u1_top_tot, 6, alpha_u1);
             auto f_u1_blk = pk.root_u1_blk.slot_functional_base(PERIOD, KB, alpha_u1b);
-            auto f_u2 = pk.root_u2.slot_functional_base(h0.r_u2_tot, 6, alpha_u2);
+            auto f_u2_top = pk.root_u2.slot_functional_base(h0.u2_top_rings(), 6, alpha_u2);
+            auto f_u2_blk = pk.root_u2_blk.slot_functional_base(std::min(PERIOD, h0.r_u2_raw), KB, alpha_u2b);
             auto f_u3_top = pk.root_u3.slot_functional_base(h0.r_u3_top_tot, 6, alpha_u3);
             auto f_u3_blk = pk.root_u3_blk.slot_functional_base(PERIOD, KB, alpha_u3b);
-            vector<K0_36> g_u1(h0.n_u1_blks, K0_36::one()), g_u3(h0.n_u3_blks, K0_36::one());
+            vector<K0_36> g_u1(h0.n_u1_blks, K0_36::one()), g_u2(h0.n_u2_blks, K0_36::one()), g_u3(h0.n_u3_blks, K0_36::one());
             for (int i = 1; i < h0.n_u1_blks; ++i)
                 g_u1[i] = g_u1[i - 1] * gamma_u1b;
+            for (int i = 1; i < h0.n_u2_blks; ++i)
+                g_u2[i] = g_u2[i - 1] * gamma_u2b;
             for (int i = 1; i < h0.n_u3_blks; ++i)
                 g_u3[i] = g_u3[i - 1] * gamma_u3b;
             // Add the opening weights of flat ring `fr` to its eight slots.
@@ -723,7 +736,7 @@ inline void prove_hop0_and_cascade_zk(
                     return;
                 }
                 t -= raw;
-                const auto &f = f_top[t % PERIOD];
+                const auto &f = f_top[t];
                 for (int s = 0; s < 8; ++s)
                     q[s] = q[s] + f[s];
                 if (t < mid) {
@@ -735,11 +748,10 @@ inline void prove_hop0_and_cascade_zk(
             auto opening = [&](int fr, K0_36 *q) {
                 if (fr < h0.r_u2_start)
                     two_tier(fr, h0.r_u1_raw, h0.r_u1_mid, f_u1_blk, f_u1_top, g_u1, alpha_u1b, q);
-                else if (fr < h0.r_u3_start) {
-                    const auto &f = f_u2[(fr - h0.r_u2_start) % PERIOD];
-                    for (int s = 0; s < 8; ++s)
-                        q[s] = q[s] + f[s];
-                } else if (fr < h0.r_dc_start)
+                else if (fr < h0.r_u3_start)
+                    two_tier(fr - h0.r_u2_start, h0.r_u2_raw, h0.r_u2_mid, f_u2_blk, f_u2_top, g_u2,
+                             alpha_u2b, q);
+                else if (fr < h0.r_dc_start)
                     two_tier(fr - h0.r_u3_start, h0.r_u3_raw, h0.r_u3_mid, f_u3_blk, f_u3_top, g_u3,
                              alpha_u3b, q);
             };
@@ -776,7 +788,11 @@ inline void prove_hop0_and_cascade_zk(
                         if (!b.weights(0, fr) && !is_otp(fr))
                             continue;
                         for (int rep = 0; rep < 5; ++rep) {
-                            auto slots = rep_slots(b, fr, rep);
+                            array<K0_36, 8> slots;
+                            if (tiled)
+                                slots = rep_slots(b, fr, rep);
+                            else
+                                std::memcpy(slots.data(), b.weights(rep, fr), sizeof(slots));
                             for (int s = 0; s < 8; ++s)
                                 qr[s] = qr[s] + mu_rep[rep] * slots[s];
                         }
@@ -813,7 +829,7 @@ inline void prove_hop0_and_cascade_zk(
                                  pk.hop_roots_pre[step - 1], pk.hop_roots_post[step - 1],
                                  pk.root_ulibra, proof.u_libra,
                                  u_pre_prev, u_post_prev, c_prev, r_sc_prev, prev_final_claim,
-                                 q_prev_at_r, ch, &q_table.resident(), nullptr, nullptr, target_cur);
+                                 q_prev_at_r, ch, &q_table.resident(), nullptr, nullptr, target_cur, spec.bank);
             fold_k0_slot_sumcheck(w_cur, w_cur.size(), sp.m_cols, sp.r_col, q_table,
                                   target_cur, libra, tr, masked_claim_unused,
                                   proof.hops[step].rounds, r_sc_cur, z_ev_s, w_eval_at_r);
@@ -852,8 +868,8 @@ inline void prove_hop0_and_cascade_zk(
             c_prev[col] = sample_challenge_c64(tr, "hop_c", int(step * 1024 + col));
 
         const bool is_last_hop = (step + 1 == spec.steps.size());
-        int extra_bank_rings = is_last_hop ? PlanarLibraBankLayout::TOTAL_BANK_RINGS
-                                           : PlanarLibraBankLayout::U_LIBRA_RINGS;
+        int extra_bank_rings = is_last_hop ? spec.bank.total()
+                                           : spec.bank.committed();
         int total_flat_rings = nxt_lay.total_active_rings + extra_bank_rings;
 
         vector<i8> next_flat(size_t(total_flat_rings) * 64, 0);
@@ -922,7 +938,7 @@ inline void prove_hop0_and_cascade_zk(
     int dpc_leaf = spec.r_leaf - 36;
     PlanarStepInputLayout last_lay(last_sp.m_cols, last_sp.r_col, last_sp.kb, last_sp.dz);
     int off_libra_bank_leaf = last_lay.total_active_rings;
-    int total_data_before_cancel = off_libra_bank_leaf + PlanarLibraBankLayout::TOTAL_BANK_RINGS;
+    int total_data_before_cancel = off_libra_bank_leaf + spec.bank.total();
     SPLIFF_CHECK(total_data_before_cancel + 2 <= ML * dpc_leaf);
 
     int cancel_fr0 = total_data_before_cancel;
@@ -951,7 +967,7 @@ inline void prove_hop0_and_cascade_zk(
     array<vector<array<K0_36, 8>>, 5> ls1_q_slots;
     build_leaf_s1_libra_weights(r_s1_full, s1_max_deg, expected_lib_s1, tr, ls1_otp_w, ls1_rhs, ls1_q_slots);
 
-    constexpr int N_COEFF_R = PlanarLibraBankLayout::R_S1_COEFFS_EXT;
+    const int N_COEFF_R = PlanarLibraBankLayout::coeff_rings(int(r_s1_full.size()), s1_max_deg);
     constexpr int N_QUO_R = PlanarLibraBankLayout::R_S1_QUO;
     array<K0_36, 5> ls1_lift_full;
     for (int rep = 0; rep < 5; ++rep) {
@@ -966,7 +982,7 @@ inline void prove_hop0_and_cascade_zk(
         }
         for (int r = 0; r < N_QUO_R; ++r) {
             for (int j = 0; j < 64; ++j)
-                p64[j] = q36_from_signed(ulibra_planar[size_t(PlanarLibraBankLayout::OFF_S1_QUO + r) * 64 + j]);
+                p64[j] = q36_from_signed(ulibra_planar[size_t(spec.bank.committed() + r) * 64 + j]);
             auto sl = ring.poly_to_slots_k0(p64);
             for (int s = 0; s < 8; ++s)
                 acc = acc + ls1_q_slots[rep][N_COEFF_R + r][s] * sl[s];
@@ -975,7 +991,7 @@ inline void prove_hop0_and_cascade_zk(
             K0_36 otp_wt = K0_36::zero();
             otp_wt.c[di + 1] = ls1_otp_w[rep][di];
             for (int l = 0; l < 6; ++l) {
-                int ur = PlanarLibraBankLayout::OFF_ULIB_OTP + di * 6 + l;
+                int ur = spec.bank.otp_offset() + di * 6 + l;
                 for (int j = 0; j < 64; ++j)
                     p64[j] = q36_from_signed(ulibra_planar[size_t(ur) * 64 + j]);
                 auto sl_otp = ring.poly_to_slots_k0(p64);
@@ -1002,7 +1018,7 @@ inline void prove_hop0_and_cascade_zk(
                          pk.hop_roots_pre.back(), pk.hop_roots_post.back(),
                          pk.root_ulibra, proof.u_libra,
                          u_pre_prev, u_post_prev, c_prev, r_sc_prev, prev_final_claim,
-                         q_prev_at_r, leaf_ch, &q_leaf, nullptr, nullptr, target_leaf);
+                         q_prev_at_r, leaf_ch, &q_leaf, nullptr, nullptr, target_leaf, spec.bank);
 
     auto add_leaf_slot = [&](int fr, int s, const K0_36 &wt) {
         int col = fr / dpc_leaf, r_in = fr % dpc_leaf;
@@ -1016,13 +1032,13 @@ inline void prove_hop0_and_cascade_zk(
                 add_leaf_slot(off_libra_bank_leaf + r, s, mu_ls1[rep] * ls1_q_slots[rep][r][s]);
         for (int r = 0; r < N_QUO_R; ++r)
             for (int s = 0; s < 8; ++s)
-                add_leaf_slot(off_libra_bank_leaf + PlanarLibraBankLayout::OFF_S1_QUO + r, s,
+                add_leaf_slot(off_libra_bank_leaf + spec.bank.committed() + r, s,
                               mu_ls1[rep] * ls1_q_slots[rep][N_COEFF_R + r][s]);
         for (int di = 0; di < 7; ++di) {
             K0_36 otp_wt = K0_36::zero();
             otp_wt.c[di + 1] = ls1_otp_w[rep][di];
             for (int l = 0; l < 6; ++l)
-                add_leaf_slot(off_libra_bank_leaf + PlanarLibraBankLayout::OFF_ULIB_OTP + di * 6 + l,
+                add_leaf_slot(off_libra_bank_leaf + spec.bank.otp_offset() + di * 6 + l,
                               rep, mu_ls1[rep] * otp_wt.scale(p85_6[l]));
         }
     }
@@ -1200,8 +1216,8 @@ inline const char *verify_hop0_and_cascade_zk(
 
     ScalarBridgeChallenges sb_chal;
     vector<array<K0_36, 8>> alpha_u1(6), alpha_u2(6), alpha_u3(6);
-    vector<array<K0_36, 8>> alpha_u1b(PlanarHop0Layout::U_BLK_KB), alpha_u3b(PlanarHop0Layout::U_BLK_KB);
-    K0_36 gamma_u1b, gamma_u3b;
+    vector<array<K0_36, 8>> alpha_u1b(PlanarHop0Layout::U_BLK_KB), alpha_u2b(PlanarHop0Layout::U_BLK_KB), alpha_u3b(PlanarHop0Layout::U_BLK_KB);
+    K0_36 gamma_u1b, gamma_u2b, gamma_u3b;
     array<K0_36, 5> mu_rep;
 
     vector<K0_36> r_sc_prev;
@@ -1240,10 +1256,12 @@ inline const char *verify_hop0_and_cascade_zk(
                     alpha_u3[k][s] = sample_k0_36(tr, "h0_au3", u64(k * 8 + s));
                 }
             gamma_u1b = sample_k0_36(tr, "h0_gu1b", 0);
+            gamma_u2b = sample_k0_36(tr, "h0_gu2b", 0);
             gamma_u3b = sample_k0_36(tr, "h0_gu3b", 0);
             for (int k = 0; k < PlanarHop0Layout::U_BLK_KB; ++k)
                 for (int s = 0; s < 8; ++s) {
                     alpha_u1b[k][s] = sample_k0_36(tr, "h0_au1b", u64(k * 8 + s));
+                    alpha_u2b[k][s] = sample_k0_36(tr, "h0_au2b", u64(k * 8 + s));
                     alpha_u3b[k][s] = sample_k0_36(tr, "h0_au3b", u64(k * 8 + s));
                 }
             for (int rep = 0; rep < 5; ++rep)
@@ -1298,24 +1316,28 @@ inline const char *verify_hop0_and_cascade_zk(
             };
 
             // 1. `u_1` + `u_2` + `u_3` top keys:
+            int u2_mid0 = h0.r_u2_start + h0.r_u2_raw;
             int u3_mid0 = h0.r_u3_start + h0.r_u3_raw;
-            vector<K0_36> eq_u1_top(h0.r_u1_top_tot), eq_u2(h0.r_u2_tot), eq_u3_top(h0.r_u3_top_tot);
+            vector<K0_36> eq_u1_top(h0.r_u1_top_tot), eq_u2(h0.u2_top_rings()), eq_u3_top(h0.r_u3_top_tot);
             for (int r = 0; r < h0.r_u1_top_tot; ++r) eq_u1_top[r] = ring_wt(h0.r_u1_raw + r);
-            for (int r = 0; r < h0.r_u2_tot; ++r)     eq_u2[r] = ring_wt(h0.r_u2_start + r);
+            for (int r = 0; r < h0.u2_top_rings(); ++r) eq_u2[r] = ring_wt(u2_mid0 + r);
             for (int r = 0; r < h0.r_u3_top_tot; ++r) eq_u3_top[r] = ring_wt(u3_mid0 + r);
 
             q_cur_at_r = pk.root_u1.contract_verifier_fast_slots(h0.r_u1_top_tot, 6, eq_u1_top.data(),
                                                                  eq_slot.data(), alpha_u1) +
-                         pk.root_u2.contract_verifier_fast_slots(h0.r_u2_tot, 6, eq_u2.data(),
+                         pk.root_u2.contract_verifier_fast_slots(h0.u2_top_rings(), 6, eq_u2.data(),
                                                                  eq_slot.data(), alpha_u2) +
                          pk.root_u3.contract_verifier_fast_slots(h0.r_u3_top_tot, 6, eq_u3_top.data(),
                                                                  eq_slot.data(), alpha_u3);
 
-            // 2. `root_u1_blk` (`2,048` rings) + `root_u3_blk` (`2,048` rings):
+            // 2. Tie the distinct images of each root to its raw blocks.
             auto contract_2tier_blk = [&](const StreamMatrix36 &blk_key, int r_start_w0, int r_raw_len,
                                           int n_blks, int mid_r_start, K0_36 g_step,
                                           const vector<array<K0_36, 8>> &a_ub) -> K0_36 {
-                vector<K0_36> eq_folded(PlanarHop0Layout::U_BLK_RINGS, K0_36::zero());
+                if (!n_blks) return K0_36::zero();
+                int block_len = std::min(PlanarHop0Layout::U_BLK_RINGS, r_raw_len);
+                vector<K0_36> eq_folded(block_len), powers(n_blks);
+                const bool factor = sp.r_col - 3 >= 2 * PlanarHop0Layout::U_BLK_RINGS;
                 array<K0_36, PlanarHop0Layout::U_BLK_KB> s_aub;
                 for (int k = 0; k < PlanarHop0Layout::U_BLK_KB; ++k) {
                     K0_36 s_sum = K0_36::zero();
@@ -1327,8 +1349,10 @@ inline const char *verify_hop0_and_cascade_zk(
                 for (int b_idx = 0; b_idx < n_blks; ++b_idx) {
                     int r_off = b_idx * PlanarHop0Layout::U_BLK_RINGS;
                     int len_s = std::min(PlanarHop0Layout::U_BLK_RINGS, r_raw_len - r_off);
-                    for (int r_lo = 0; r_lo < len_s; ++r_lo)
-                        eq_folded[r_lo] = eq_folded[r_lo] + gp * ring_wt(r_start_w0 + r_off + r_lo);
+                    powers[b_idx] = gp;
+                    if (!factor)
+                        for (int r_lo = 0; r_lo < len_s; ++r_lo)
+                            eq_folded[r_lo] = eq_folded[r_lo] + gp * ring_wt(r_start_w0 + r_off + r_lo);
                     for (int k = 0; k < PlanarHop0Layout::U_BLK_KB; ++k) {
                         int mr0 = mid_r_start + (b_idx * PlanarHop0Layout::U_BLK_KB + k) * 6;
                         K0_36 rg = K0_36::zero();
@@ -1338,7 +1362,12 @@ inline const char *verify_hop0_and_cascade_zk(
                     }
                     gp = gp * g_step;
                 }
-                return blk_key.contract_verifier_fast_slots(PlanarHop0Layout::U_BLK_RINGS,
+                if (factor) {
+                    RepeatedRingWeights blocks(r_start_w0, r_raw_len, PlanarHop0Layout::U_BLK_RINGS,
+                                                sp.r_col, eq_c, eq_r);
+                    eq_folded = blocks.fold([&](int b) { return powers[b]; });
+                }
+                return blk_key.contract_verifier_fast_slots(block_len,
                                                             PlanarHop0Layout::U_BLK_KB,
                                                             eq_folded.data(), eq_slot.data(), a_ub) -
                        mid_sub;
@@ -1346,6 +1375,8 @@ inline const char *verify_hop0_and_cascade_zk(
             q_cur_at_r = q_cur_at_r +
                          contract_2tier_blk(pk.root_u1_blk, 0, h0.r_u1_raw, h0.n_u1_blks,
                                             h0.r_u1_raw, gamma_u1b, alpha_u1b) +
+                         contract_2tier_blk(pk.root_u2_blk, h0.r_u2_start, h0.r_u2_raw, h0.n_u2_blks,
+                                            u2_mid0, gamma_u2b, alpha_u2b) +
                          contract_2tier_blk(pk.root_u3_blk, h0.r_u3_start, h0.r_u3_raw, h0.n_u3_blks,
                                             u3_mid0, gamma_u3b, alpha_u3b);
 
@@ -1376,7 +1407,7 @@ inline const char *verify_hop0_and_cascade_zk(
                                  pk.hop_roots_pre[step - 1], pk.hop_roots_post[step - 1],
                                  pk.root_ulibra, proof.u_libra,
                                  u_pre_prev, u_post_prev, c_prev, r_sc_prev, prev_final_claim,
-                                 q_prev_at_r, step_ch, nullptr, &r_sc_cur, &q_cur_at_r, dummy_t);
+                                 q_prev_at_r, step_ch, nullptr, &r_sc_cur, &q_cur_at_r, dummy_t, spec.bank);
         }
 
         // [P0-1 FIX]: Absorb `hops[step].u_post` AFTER sumcheck and BEFORE `c_prev`!
@@ -1415,7 +1446,7 @@ inline const char *verify_hop0_and_cascade_zk(
     int dpc_leaf = spec.r_leaf - 36;
     PlanarStepInputLayout last_lay(last_sp.m_cols, last_sp.r_col, last_sp.kb, last_sp.dz);
     int off_libra_bank_leaf = last_lay.total_active_rings;
-    int cancel_fr0 = off_libra_bank_leaf + PlanarLibraBankLayout::TOTAL_BANK_RINGS;
+    int cancel_fr0 = off_libra_bank_leaf + spec.bank.total();
     int cancel_fr1 = cancel_fr0 + 1;
 
     array<array<u64, 7>, 5> ls1_otp_w;
@@ -1446,14 +1477,14 @@ inline const char *verify_hop0_and_cascade_zk(
                          pk.hop_roots_pre.back(), pk.hop_roots_post.back(),
                          pk.root_ulibra, proof.u_libra,
                          u_pre_prev, u_post_prev, c_prev, r_sc_prev, prev_final_claim,
-                         q_prev_at_r, leaf_ch, &q_leaf, nullptr, nullptr, target_leaf);
+                         q_prev_at_r, leaf_ch, &q_leaf, nullptr, nullptr, target_leaf, spec.bank);
 
     auto add_leaf_slot = [&](int fr, int s, const K0_36 &wt) {
         int col = fr / dpc_leaf, r_in = fr % dpc_leaf;
         size_t idx = (((size_t(col) << bits_rl) + size_t(r_in)) << 3) | size_t(s);
         q_leaf[idx] = q_leaf[idx] + wt;
     };
-    constexpr int N_COEFF_R = PlanarLibraBankLayout::R_S1_COEFFS_EXT;
+    const int N_COEFF_R = PlanarLibraBankLayout::coeff_rings(int(r_s1_full.size()), s1_max_deg);
     constexpr int N_QUO_R = PlanarLibraBankLayout::R_S1_QUO;
     for (int rep = 0; rep < 5; ++rep) {
         target_leaf = target_leaf + mu_ls1[rep] * ls1_lift_full[rep];
@@ -1462,13 +1493,13 @@ inline const char *verify_hop0_and_cascade_zk(
                 add_leaf_slot(off_libra_bank_leaf + r, s, mu_ls1[rep] * ls1_q_slots[rep][r][s]);
         for (int r = 0; r < N_QUO_R; ++r)
             for (int s = 0; s < 8; ++s)
-                add_leaf_slot(off_libra_bank_leaf + PlanarLibraBankLayout::OFF_S1_QUO + r, s,
+                add_leaf_slot(off_libra_bank_leaf + spec.bank.committed() + r, s,
                               mu_ls1[rep] * ls1_q_slots[rep][N_COEFF_R + r][s]);
         for (int di = 0; di < 7; ++di) {
             K0_36 otp_wt = K0_36::zero();
             otp_wt.c[di + 1] = ls1_otp_w[rep][di];
             for (int l = 0; l < 6; ++l)
-                add_leaf_slot(off_libra_bank_leaf + PlanarLibraBankLayout::OFF_ULIB_OTP + di * 6 + l,
+                add_leaf_slot(off_libra_bank_leaf + spec.bank.otp_offset() + di * 6 + l,
                               rep, mu_ls1[rep] * otp_wt.scale(p85_6[l]));
         }
     }

@@ -52,6 +52,7 @@ struct OuterPublicKeys {
     StreamMatrix36 root_u1_blk{PC_WIRE_PREFIX "/root_u1_blk/v3", 100};
     StreamMatrix36 root_u1{PC_WIRE_PREFIX "/root_u1/v3", 101};
     StreamMatrix36 root_ulibra{PC_WIRE_PREFIX "/root_ulibra/v3", 103};
+    StreamMatrix36 root_u2_blk{PC_WIRE_PREFIX "/root_u2_blk/v4", 106};
     StreamMatrix36 root_u2{PC_WIRE_PREFIX "/root_u2/v3", 102};
     StreamMatrix36 root_u3_blk{PC_WIRE_PREFIX "/root_u3_blk/v3", 104};
     StreamMatrix36 root_u3{PC_WIRE_PREFIX "/root_u3/v3", 105};
@@ -60,12 +61,14 @@ struct OuterPublicKeys {
     vector<StreamMatrix36> hop_roots_post; // commits `Z_ev_s` AFTER step sumcheck & BEFORE `c_s`!
     StreamMatrix36 leaf_key{PC_WIRE_PREFIX "/leaf_key/v3", 300};
 
-    explicit OuterPublicKeys(size_t n_hops) {
+    explicit OuterPublicKeys(size_t n_hops, bool metal = false) {
+        root_u1_blk.use_metal = root_u2_blk.use_metal = root_u3_blk.use_metal = metal;
         hop_keys.reserve(n_hops);
         hop_roots_pre.reserve(n_hops);
         hop_roots_post.reserve(n_hops);
         for (size_t i = 0; i < n_hops; ++i) {
             hop_keys.emplace_back(PC_WIRE_PREFIX "/hop_key/v3", int(200 + i));
+            hop_keys.back().use_metal = metal;
             hop_roots_pre.emplace_back(PC_WIRE_PREFIX "/hop_root_pre/v3", int(230 + i));
             hop_roots_post.emplace_back(PC_WIRE_PREFIX "/hop_root_post/v3", int(260 + i));
         }
@@ -282,15 +285,15 @@ inline void k0_table_rounds(auto &p_table, auto &q_cur, size_t len, int first, i
 
         par_for(nt, [&](int tid) {
             size_t b0 = size_t(tid) * chunk, b1 = std::min(half, b0 + chunk);
-            K0_36 a0 = K0_36::zero(), a1 = K0_36::zero(), ld = K0_36::zero();
+            K0Dot a0, a1, ld;
             for (size_t j = b0; j < b1; ++j) {
                 const K0_36 &p0 = p_table[2 * j], &p1 = p_table[2 * j + 1];
                 const K0_36 &q0 = q_cur[2 * j], &q1 = q_cur[2 * j + 1];
-                a0 = a0 + p0 * q0;
-                a1 = a1 + p1 * q1;
-                ld = ld + (p1 - p0) * (q1 - q0);
+                a0.add(p0, q0);
+                a1.add(p1, q1);
+                ld.add(p1 - p0, q1 - q0);
             }
-            parts[tid] = {a0, a1, ld};
+            parts[tid] = {a0.sum(), a1.sum(), ld.sum()};
         });
 
         RoundK0_36 data{};
@@ -447,10 +450,14 @@ inline void tiled_k0_slot_sumcheck(
         sweep([&](int chunk, int, int, const K0_36 *p, const K0_36 *q) {
             Products &m = sums[chunk];
             if (!level) {
+                K0Dot dots[8][8];
                 for (int r = 0; r < tile; ++r)
                     for (int i = 0; i < 8; ++i)
                         for (int j = 0; j < 8; ++j)
-                            m[i][j] = m[i][j] + p[r * 8 + i] * q[r * 8 + j];
+                            dots[i][j].add(p[r * 8 + i], q[r * 8 + j]);
+                for (int i = 0; i < 8; ++i)
+                    for (int j = 0; j < 8; ++j)
+                        m[i][j] = m[i][j] + dots[i][j].sum();
                 return;
             }
             for (int g = 0; g < tile; g += group) {

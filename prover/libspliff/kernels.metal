@@ -59,10 +59,19 @@ kernel void compact8_blk(device const uint *wt [[buffer(0)]], device const uint 
 
         if (flat_col < tot_cols) {
             for (uint j = 0; j < 8; ++j) {
+                // Both threadgroup barriers are outside this loop. All lanes
+                // still cooperate on loading the next shared key tile.
+                uint word[8], bits = 0;
+#pragma unroll
+                for (uint i = 0; i < 8; ++i) {
+                    word[i] = wt[((b + j) * 8 + i) * tot_cols + flat_col];
+                    bits |= word[i];
+                }
+                if (!simd_any(bits != 0)) continue;
                 uint v[8];
 #pragma unroll
                 for (uint i = 0; i < 8; ++i) {
-                    uint ix = wt[((b + j) * 8 + i) * tot_cols + flat_col];
+                    uint ix = word[i];
                     uint x = l1[ix & 255u], y = l1[256u + ((ix >> 8) & 255u)];
                     uint z = l1[512u + ((ix >> 16) & 255u)], h = l1[768u + (ix >> 24)];
                     v[i] = red31(x + y, p) + red31(z + h, p);
@@ -121,22 +130,23 @@ kernel void bin1_blk(device const uint4 *w [[buffer(0)]], device const uint4 *ra
     device const uint4 *dr = raw + (2u * r + 1u) * 512u;
 
     for (uint i = lane; i < 512u; i += 32u) {
-        uint4 x = xr[i], d = dr[i];
+        // Count X & W minus D & W directly. In the XOR formulation
+        // zero words still contributed to the bias correction.
         for (uint j = 0; j < 4u; ++j) {
             uint col = col_base + j;
             if (col < tot_cols) {
                 uint4 v = w[col * 512u + i];
-                int4 diff = int4(popcount(d ^ v)) - int4(popcount(x ^ v));
+                if ((v.x | v.y | v.z | v.w) == 0) continue;
+                int4 diff = int4(popcount(xr[i] & v)) - int4(popcount(dr[i] & v));
                 acc[j] += diff.x + diff.y + diff.z + diff.w;
             }
         }
     }
-    int b_r = bias[r];
     for (uint j = 0; j < 4u; ++j) {
         int s = simd_sum(acc[j]);
         uint col = col_base + j;
         if (lane == 0u && col < tot_cols)
-            y_out[col * 256u + r] = (b_r + s) / 2;
+            y_out[col * 256u + r] = s;
     }
 }
 
@@ -359,4 +369,54 @@ kernel void fastbool_zc_fold(device const Dual61 *a [[buffer(0)]], device Dual61
         return;
     Dual61 x = a[2u * j], y = a[2u * j + 1u];
     b[j] = {addf(x.x, mulf(subf(y.x, x.x), r)), addf(x.y, mulf(subf(y.y, x.y), r))};
+}
+
+// One SIMD group contracts one column, key row and segment of R_36.
+// The 8 x 64 key and 64 x 8 signed rotations yield all 64 coefficients.
+// Each FP32 accumulator is restarted after 64 products. Convert to int
+// before adding across rings, then combine the three limbs in 64 bits.
+kernel void commit_r36(device const char *w [[buffer(0)]],
+                       device const float *limbs [[buffer(1)]],
+                       device long *parts [[buffer(2)]], PARAM, IDS) {
+    threadgroup float b[64 * 8], c[3 * 64];
+    uint col = g.x, k = g.y, cols = cfg.y, kb = cfg.z;
+    uint first = g.z * cfg.w, last = min(first + cfg.w, cfg.x);
+    int2 sums[3] = {};
+    for (uint r = first; r < last; ++r) {
+        device const char *src = w + (r * cols + col) * 64;
+        for (uint i = t; i < 512; i += 32) {
+            uint j = (i >> 3) + 8 * (i & 7);
+            float v = float(src[j & 63]);
+            b[i] = j < 64 ? v : -v;
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_float8x8 acc[3];
+#pragma unroll
+        for (uint l = 0; l < 3; ++l)
+            acc[l] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        device const float *a = limbs + (r * kb + k) * (3 * 8 * 64);
+#pragma unroll
+        for (uint j = 0; j < 64; j += 8) {
+            simdgroup_float8x8 rhs;
+            simdgroup_load(rhs, b + j * 8, 8);
+#pragma unroll
+            for (uint l = 0; l < 3; ++l) {
+                simdgroup_float8x8 lhs;
+                simdgroup_load(lhs, a + l * 512 + j, 64);
+                simdgroup_multiply_accumulate(acc[l], lhs, rhs, acc[l]);
+            }
+        }
+#pragma unroll
+        for (uint l = 0; l < 3; ++l)
+            simdgroup_store(acc[l], c + l * 64, 8);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint l = 0; l < 3; ++l)
+            sums[l] += int2(c[l * 64 + t], c[l * 64 + t + 32]);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint i = 0; i < 2; ++i) {
+        uint d = (t >> 3) + i * 4, h = t & 7;
+        parts[(((g.z * kb + k) * 8 + d) * cols + col) * 8 + h] =
+            long(sums[0][i]) + long(sums[1][i]) * 4096L + long(sums[2][i]) * 16777216L;
+    }
 }

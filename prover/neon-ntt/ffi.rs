@@ -3,52 +3,93 @@ mod aligned;
 pub mod hash;
 pub mod ntt;
 use aligned::AlignedBuf;
-use ntt::{AjtaiKey, NttTables31, P1, P2};
-#[no_mangle]
-pub unsafe extern "C" fn init_key(n: usize, a: *const u32) -> *mut AjtaiKey {
-    if a.is_null() || n == 0 || n > (isize::MAX as usize) / (2048 * 4) {
+use ntt::{
+    AjtaiKey, AjtaiKey7, AjtaiKey8, NttTables31, RankedAjtaiKey, RankedCommitment, P1, P2, RING_D,
+};
+
+unsafe fn import_key<const W: usize>(n: usize, a: *const u32) -> *mut RankedAjtaiKey<W> {
+    if a.is_null() || n == 0 || n > (isize::MAX as usize) / (2 * W * size_of::<u32>()) {
         return std::ptr::null_mut();
     }
-    let mut k = AjtaiKey {
+    let len = n * W;
+    let mut k = RankedAjtaiKey {
         r_col: n,
         t1: NttTables31::new(P1),
         t2: NttTables31::new(P2),
-        a_ntt1: AlignedBuf::new_zeroed(n * 1024),
-        a_ntt2: AlignedBuf::new_zeroed(n * 1024),
+        a_ntt1: AlignedBuf::new_zeroed(len),
+        a_ntt2: AlignedBuf::new_zeroed(len),
     };
-    k.a_ntt1
-        .copy_from_slice(std::slice::from_raw_parts(a, n * 1024));
+    k.a_ntt1.copy_from_slice(std::slice::from_raw_parts(a, len));
     k.a_ntt2
-        .copy_from_slice(std::slice::from_raw_parts(a.add(n * 1024), n * 1024));
+        .copy_from_slice(std::slice::from_raw_parts(a.add(len), len));
     Box::into_raw(Box::new(k))
 }
-#[no_mangle]
-pub unsafe extern "C" fn rust_commit(k: &AjtaiKey, w: *const u32, out: *mut u32) {
-    let m = k.r_col * 8;
-    let v = k.commit_batch_neon(std::slice::from_raw_parts(w, m * 256), m, 256, 12);
+
+unsafe fn write_columns<const W: usize>(v: &[RankedCommitment<W>], out: *mut u32) {
     for (i, c) in v.iter().enumerate() {
-        std::ptr::copy_nonoverlapping(c.c1.as_ptr(), out.add(i * 2048), 1024);
-        std::ptr::copy_nonoverlapping(c.c2.as_ptr(), out.add(i * 2048 + 1024), 1024);
+        let dst = out.add(i * 2 * W);
+        std::ptr::copy_nonoverlapping(c.c1.as_ptr(), dst, W);
+        std::ptr::copy_nonoverlapping(c.c2.as_ptr(), dst.add(W), W);
     }
 }
-#[no_mangle]
-pub unsafe extern "C" fn drop_key(k: *mut AjtaiKey) {
-    if !k.is_null() {
-        drop(Box::from_raw(k));
-    }
+
+// Use separate symbols for the wider profiles. The caller's allocation
+// size and the key type must always agree with the selected rank.
+macro_rules! export_profile {
+    ($key:ty, $init:ident, $commit:ident, $folded:ident, $drop:ident) => {
+        /// # Safety
+        /// a contains two consecutive prime planes of n * rank * 256 words each.
+        #[no_mangle]
+        pub unsafe extern "C" fn $init(n: usize, a: *const u32) -> *mut $key {
+            import_key(n, a)
+        }
+
+        /// # Safety
+        /// w contains 256 columns of k.r_col * 8 packed words. out holds
+        /// 256 disjoint columns of 2 * rank * 256 residues.
+        #[no_mangle]
+        pub unsafe extern "C" fn $commit(k: &$key, w: *const u32, out: *mut u32) {
+            let m = k.r_col * (RING_D / 32);
+            let v = k.commit_batch_neon(std::slice::from_raw_parts(w, m * 256), m, 256, 12);
+            write_columns(&v, out);
+        }
+
+        /// # Safety
+        /// w contains k.r_col * 256 rows of 18 contiguous signed entries.
+        /// out holds 18 disjoint columns of 2 * rank * 256 residues.
+        #[no_mangle]
+        pub unsafe extern "C" fn $folded(k: &$key, w: *const i16, out: *mut u32) {
+            let m = k.r_col * RING_D;
+            let v = k.commit_i16_batch(std::slice::from_raw_parts(w, m * 18), m, 18, 12);
+            write_columns(&v, out);
+        }
+
+        /// # Safety
+        /// k is null or a live key from the matching initializer, released once.
+        #[no_mangle]
+        pub unsafe extern "C" fn $drop(k: *mut $key) {
+            if !k.is_null() {
+                drop(Box::from_raw(k));
+            }
+        }
+    };
 }
-/// # Safety
-/// `w` must have k.r_col * 256 rows of 18 contiguous signed entries.
-/// `out` must be disjoint writable storage for 18 * 2048 residues.
-#[no_mangle]
-pub unsafe extern "C" fn rust_folded(k: &AjtaiKey, w: *const i16, out: *mut u32) {
-    let m = k.r_col * 256;
-    let v = k.commit_i16_batch(std::slice::from_raw_parts(w, m * 18), m, 18, 12);
-    for (i, c) in v.iter().enumerate() {
-        std::ptr::copy_nonoverlapping(c.c1.as_ptr(), out.add(i * 2048), 1024);
-        std::ptr::copy_nonoverlapping(c.c2.as_ptr(), out.add(i * 2048 + 1024), 1024);
-    }
-}
+
+export_profile!(AjtaiKey, init_key, rust_commit, rust_folded, drop_key);
+export_profile!(
+    AjtaiKey7,
+    init_key_7,
+    rust_commit_7,
+    rust_folded_7,
+    drop_key_7
+);
+export_profile!(
+    AjtaiKey8,
+    init_key_8,
+    rust_commit_8,
+    rust_folded_8,
+    drop_key_8
+);
 
 #[cfg(test)]
 mod tests {
@@ -131,6 +172,47 @@ mod tests {
             assert_eq!(out[..1024], cm.c1);
             assert_eq!(out[1024..], cm.c2);
         }
+    }
+
+    #[test]
+    fn ranked_ffi_strides() {
+        macro_rules! check {
+            ($key:ty, $init:ident, $commit:ident, $folded:ident, $drop:ident) => {{
+                let k = <$key>::expand_from_seed(b"abi", 1);
+                let width = k.a_ntt1.len();
+                let a = [&k.a_ntt1[..], &k.a_ntt2[..]].concat();
+                let mut bits = vec![0u32; 256 * 8];
+                bits[255 * 8] = 1;
+                let mut folded = vec![0i16; 18 * RING_D];
+                folded[17] = 1;
+                let mut got = vec![u32::MAX; 256 * 2 * width + 1];
+                unsafe {
+                    let raw = $init(1, a.as_ptr());
+                    assert!(!raw.is_null());
+                    $commit(&*raw, bits.as_ptr(), got.as_mut_ptr());
+                    assert_eq!(&got[255 * 2 * width..256 * 2 * width], &a);
+                    assert_eq!(got[256 * 2 * width], u32::MAX);
+                    $folded(&*raw, folded.as_ptr(), got.as_mut_ptr());
+                    assert_eq!(&got[17 * 2 * width..18 * 2 * width], &a);
+                    assert!(got[..17 * 2 * width].iter().all(|&v| v == 0));
+                    $drop(raw);
+                }
+            }};
+        }
+        check!(
+            AjtaiKey7,
+            init_key_7,
+            rust_commit_7,
+            rust_folded_7,
+            drop_key_7
+        );
+        check!(
+            AjtaiKey8,
+            init_key_8,
+            rust_commit_8,
+            rust_folded_8,
+            drop_key_8
+        );
     }
 
     #[test]

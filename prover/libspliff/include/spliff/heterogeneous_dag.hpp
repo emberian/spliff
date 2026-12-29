@@ -1127,8 +1127,8 @@ struct HeterogeneousDagProver {
 
         int m_padded_tot = b_tot * 65536;
         PlanarHop0Layout h0(Rank, K, T, b_tot, 256, m_padded_tot, N * K * K);
-        OuterCascadeSpec spec = make_planar_cascade_spec(h0, K);
-        OuterPublicKeys pk(spec.steps.size());
+        OuterCascadeSpec spec = make_planar_cascade_spec(h0, K, n_s1_rounds, 2);
+        OuterPublicKeys pk(spec.steps.size(), use_metal);
         auto vk_root = compute_dag_vk_root(nodes, edges, K);
 
         StageTimings tm{};
@@ -1185,29 +1185,7 @@ struct HeterogeneousDagProver {
             libras_k0[st] = LibraMaskK0(nv, zk_seed, int(100 + st));
         }
 
-        vector<i8> ulibra_planar(size_t(PlanarLibraBankLayout::TOTAL_BANK_RINGS) * 64, 0);
-        vector<i64> s1_coeff_limbs(768, 0LL);
-        for (int v = 0; v < n_s1_rounds; ++v)
-            for (int deg = 0; deg <= 2; ++deg)
-                split_fp3_6limbs(libra_s1.coeffs[v][deg], &s1_coeff_limbs[(v * 4 + deg) * 6]);
-        for (int blk = 0; blk < 12; ++blk)
-            pack_ring_planar_i64(&s1_coeff_limbs[blk * 64], 5, &ulibra_planar[size_t(blk * 5) * 64]);
-        PlanarLibraBankLayout::pack_masks(libras_k0, ulibra_planar);
-        {
-            Hash hul(PC_WIRE_PREFIX "/ulibra_lhl/v3");
-            hul.bytes(zk_seed.data(), 32);
-            vector<u32> rnd(PlanarLibraBankLayout::R_ULIB_LHL * 64);
-            hul.get(rnd.data(), rnd.size() * sizeof(u32), 0);
-            int bl0 = PlanarLibraBankLayout::OFF_ULIB_BLIND;
-            for (size_t j = 0; j < rnd.size(); ++j)
-                ulibra_planar[size_t(bl0) * 64 + j] = i8(int(rnd[j] % 85) - 42);
-            pack_otp_7coords_planar(hul, &ulibra_planar[size_t(PlanarLibraBankLayout::OFF_ULIB_OTP) * 64]);
-            vector<u64> ul_v;
-            pk.root_ulibra.commit_cols_fast_slots(ulibra_planar.data(),
-                                                  size_t(PlanarLibraBankLayout::U_LIBRA_RINGS) * 64, 1,
-                                                  PlanarLibraBankLayout::U_LIBRA_RINGS, 10, ul_v);
-            std::copy_n(ul_v.begin(), 10 * 64, proof.u_libra.begin());
-        }
+        auto ulibra_planar = commit_libra_bank(spec.bank, pk, libra_s1, libras_k0, zk_seed, proof.u_libra);
 
         Fp3 mask_P, mask_Q;
         {
@@ -1328,19 +1306,7 @@ struct HeterogeneousDagProver {
             int n_g_blocks64 = h0.r_u2_g / 5;
             for (int gb = 0; gb < n_g_blocks64; ++gb)
                 pack_ring_planar_i64(&g_flat[gb * 64], 5, &w0_planar[size_t(g_ring0 + gb * 5) * 64]);
-            Hash hu2(PC_WIRE_PREFIX "/u2_lhl/v3");
-            hu2.bytes(zk_seed.data(), 32);
-            vector<u32> rnd(PlanarHop0Layout::R_ROOT_BLIND * 64);
-            hu2.get(rnd.data(), rnd.size() * sizeof(u32), 0);
-            int bl_start = h0.r_u2_start + h0.r_u2_y + h0.r_u2_g;
-            for (size_t j = 0; j < rnd.size(); ++j)
-                w0_planar[size_t(bl_start) * 64 + j] = i8(int(rnd[j] % 85) - 42);
-            pack_otp_7coords_planar(hu2, &w0_planar[size_t(bl_start + PlanarHop0Layout::R_ROOT_BLIND) * 64]);
-
-            vector<u64> u2_v;
-            pk.root_u2.commit_cols_fast_slots(&w0_planar[size_t(h0.r_u2_start) * 64],
-                                              size_t(h0.r_u2_tot) * 64, 1, h0.r_u2_tot, 6, u2_v);
-            std::copy_n(u2_v.begin(), 6 * 64, proof.u2_post_j.begin());
+            commit_u2_planar(h0, pk, zk_seed, w0_planar, proof.u2_post_j);
         }
         lap(tm.gram_ms);
 
@@ -1588,8 +1554,8 @@ struct HeterogeneousDagProver {
 
         // 7. Pack `Libra_s1(r_s1)` exact radix-4 carries & run per-node Kronecker adjoints:
         Fp3 exp_lib = running_s1 - proof.stage1_end.prod();
-        pack_libra_s1_exact_carries(r_s1, 2, s1_coeff_limbs, ulibra_planar.data(), exp_lib,
-                                    &ulibra_planar[size_t(PlanarLibraBankLayout::OFF_S1_QUO) * 64]);
+        pack_libra_s1_exact_carries(r_s1, 2, {}, ulibra_planar.data(), exp_lib,
+                                    &ulibra_planar[size_t(spec.bank.committed()) * 64]);
 
         vector<i64> sigma_t(T, 0LL);
         for (int a = 0; a < K; ++a)
@@ -1703,7 +1669,7 @@ struct HeterogeneousDagVerifier {
 
         int m_padded_tot = b_tot * 65536;
         PlanarHop0Layout h0(Rank, K, T, b_tot, 256, m_padded_tot, N * K * K);
-        OuterCascadeSpec spec = make_planar_cascade_spec(h0, K);
+        OuterCascadeSpec spec = make_planar_cascade_spec(h0, K, n_s1_rounds, 2);
         OuterPublicKeys pk(spec.steps.size());
         auto vk_root = compute_dag_vk_root(nodes, edges, K);
 

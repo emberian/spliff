@@ -50,7 +50,7 @@ inline void pack_otp_7coords_planar(const Hash &seed_h, i8 *dst_42_rings) {
 struct PlanarHop0Layout {
     static constexpr int R_OTP_RINGS = 7 * 6;   // 42 OTP rings masking `hop0_lifts`
     static constexpr int R_ROOT_BLIND = 16;     // [Z3 FIX]: 16 dense base-85 rings against rank-6 root (`+10` rings MLWE headroom!)
-    static constexpr int U_BLK_RINGS = 2048;    // Shared 2,048-ring inner MSIS block key for u_1 & u_3 (< 0.4 ms 1-thread verify!)
+    static constexpr int U_BLK_RINGS = StreamMatrix36::SHARED_BLK_RINGS;
     static constexpr int U_BLK_KB = 8;          // n_SIS = 512 over Q36 -> BKZ-638 (169b PQ MSIS!)
     static constexpr int QUAT_LIMBS = 60;       // 60 radix-4 (2-bit) limbs = 120-bit exact integer carry chain!
     static constexpr int R_CARRY_GRP = 5;       // 64 carry/quotient ints * 5 base-85 planes = 5 rings per scalar Z-eq!
@@ -74,7 +74,9 @@ struct PlanarHop0Layout {
     int r_u2_y = 0;
     int r_u2_g = 0;
     int r_u2_blind = R_ROOT_BLIND + R_OTP_RINGS; // 16 dense LHL + 42 OTP = 58 rings
+    int r_u2_raw = 0, n_u2_blks = 0, r_u2_mid = 0;
     int r_u2_tot = 0;
+    int u2_top_rings() const { return r_u2_tot - r_u2_raw; }
 
     // Section 3 (`u_3`, post-Stage-1, pre-`v4_cw` — [P0-2 FIX]!):
     int r_u3_start = 0;
@@ -114,7 +116,10 @@ struct PlanarHop0Layout {
         r_u2_start = r_u1_tot;
         r_u2_y = b_blks * k * (r_bin1 / 64) * 3;
         r_u2_g = ((g_entries + 63) / 64) * 5;
-        r_u2_tot = r_u2_y + r_u2_g + r_u2_blind;
+        r_u2_raw = r_u2_y + r_u2_g;
+        n_u2_blks = (r_u2_raw + U_BLK_RINGS - 1) / U_BLK_RINGS;
+        r_u2_mid = n_u2_blks * U_BLK_KB * 6;
+        r_u2_tot = r_u2_raw + r_u2_mid + r_u2_blind;
 
         // 3. `u_3` (`Z || R_fold || D_Z_v8 || p61_carries`, 2-tier shared-block committed into `u3_post_s1`!):
         r_u3_start = r_u2_start + r_u2_tot;
@@ -170,69 +175,50 @@ struct PlanarStepInputLayout {
     }
 };
 
-struct PlanarLibraBankLayout {
-    static constexpr int MAX_S1_VARS = 32;
-    static constexpr int MAX_K0_STEPS = 6;
-    static constexpr int MAX_K0_VARS = 32;
-    static constexpr int capacity(int step) { return step == 0 ? 32 : step == 5 ? 24 : 28; }
-    static constexpr int R_S1_COEFFS = 9 * 5;
-    static constexpr int R_S1_COEFFS_EXT = 12 * 5; // 60 rings (supports up to 32 vars * 4 Fp3 coeffs * 6 limbs)
-    static constexpr int OFF_K0_COEFFS = R_S1_COEFFS_EXT; // 60
-    static constexpr int R_K0_PER_STEP = 6 * 6;   // 36 rings per step
-    static constexpr int R_K0_COEFFS = MAX_K0_STEPS * (R_K0_PER_STEP + 6); // 252 rings
-
-    // Keep the original offsets for rounds 0..23. The previously unused
-    // seventh step holds six extra groups, two for hop zero and one each for hops 1..4.
-    static int group_start(int step, int group) {
-        SPLIFF_CHECK(step >= 0 && step < MAX_K0_STEPS && group >= 0 && group < capacity(step) / 4);
-        int index = group < 6 ? step * 6 + group : MAX_K0_STEPS * 6 + (group == 7 ? 5 : step);
-        return OFF_K0_COEFFS + index * 6;
-    }
-
-    static void pack_masks(const vector<LibraMaskK0> &masks, vector<i8> &bank) {
-        for (size_t st = 0; st < masks.size(); ++st) {
-            const auto &m = masks[st];
-            SPLIFF_CHECK(m.n_vars <= capacity(st));
-            for (int v = 0; v < m.n_vars; v += 4) {
-                u64 slots[64]{};
-                for (int j = 0; j < 4 && v + j < m.n_vars; ++j)
-                    for (int k = 0; k < 2; ++k)
-                        std::copy_n(m.coeffs[v + j][1 + k].c.data(), 8, slots + (2 * j + k) * 8);
-                pack_ring_planar_u36_slots(slots, &bank.at(size_t(group_start(int(st), v / 4)) * 64));
-            }
+inline void PlanarLibraBankLayout::pack(const vector<LibraMaskK0> &masks, vector<i8> &bank) const {
+    SPLIFF_CHECK(masks.size() <= MAX_K0_STEPS && bank.size() >= size_t(committed()) * 64);
+    vector<array<u64, 64>> groups((first_var.back() + 3) / 4);
+    for (size_t st = 0; st < masks.size(); ++st) {
+        const auto &m = masks[st];
+        SPLIFF_CHECK(m.n_vars <= first_var[st + 1] - first_var[st]);
+        for (int v = 0; v < m.n_vars; ++v) {
+            int var = first_var[st] + v;
+            for (int k = 0; k < 2; ++k)
+                std::copy_n(m.coeffs[v][1 + k].c.data(), 8,
+                            &groups[var / 4][(2 * (var % 4) + k) * 8]);
         }
     }
+    for (size_t i = 0; i < groups.size(); ++i)
+        pack_ring_planar_u36_slots(groups[i].data(), &bank[size_t(mask_ring(4 * i)) * 64]);
+}
 
-    static constexpr int OFF_ULIB_BLIND = OFF_K0_COEFFS + R_K0_COEFFS; // 312
-    static constexpr int R_ULIB_LHL = 20;         // [Z3 FIX]: 20 dense base-85 rings against rank-10 `u_libra` (`+10` rings MLWE headroom!)
-    static constexpr int R_ULIB_OTP = 7 * 6;      // 42 OTP rings masking `leaf_s1_lifts`
-    static constexpr int OFF_ULIB_OTP = OFF_ULIB_BLIND + R_ULIB_LHL; // 332
-    static constexpr int R_ULIB_BLIND = R_ULIB_LHL + R_ULIB_OTP;     // 62
-    static constexpr int U_LIBRA_RINGS = OFF_ULIB_BLIND + R_ULIB_BLIND; // 374 rings committed in `u_libra`!
-    // Exact radix-4 carry chains for the 3 `Libra_s1(r_s1)` `Fp3` equations (`3 * 5 = 15` rings):
-    static constexpr int OFF_S1_QUO = U_LIBRA_RINGS; // 374
-    static constexpr int R_S1_QUO = 3 * PlanarHop0Layout::R_CARRY_GRP; // 15 rings!
-    static constexpr int TOTAL_BANK_RINGS = U_LIBRA_RINGS + R_S1_QUO;  // 389 rings!
-};
-
-inline OuterCascadeSpec make_planar_cascade_spec(const PlanarHop0Layout &h0, int arity_k) {
+inline OuterCascadeSpec make_planar_cascade_spec(const PlanarHop0Layout &h0, int arity_k,
+                                                  int s1_rounds = 32, int degree = 3) {
     OuterCascadeSpec sp;
     sp.r0_rings = h0.total_rings;
     (void)arity_k;
-    vector<int> ms = {128, 32, 12, 5, 5, 5};
-    int rc_cur = sp.r0_rings;
-    for (size_t idx = 0; idx < ms.size(); ++idx) {
-        int m_s = ms[idx];
-        // [Z3 FIX]: +3 dense base-85 blinding rings per column!
-        int r_col = (rc_cur + m_s - 1) / m_s + 3;
-        int dz = (m_s >= 6) ? 3 : 2;
-        // Certified under `scripts/verify_reduction.py` (`msis_bkz_blocksize`):
-        //   `dz == 3` (`kb = 17`, `n_SIS = 1,088`) -> BKZ-499 (`145.7b` classical / `132.2b` quantum core-SVP!)
-        //   `dz == 2` (`kb = 10`, `n_SIS = 640`)   -> BKZ-508 (`148.3b` classical / `134.6b` quantum core-SVP!)
-        int kb = (dz == 3) ? 17 : 10;
-        sp.steps.push_back({m_s, r_col, kb, 6, dz});
-        PlanarStepInputLayout nxt(m_s, r_col, kb, dz);
-        rc_cur = nxt.total_active_rings + PlanarLibraBankLayout::U_LIBRA_RINGS;
+    constexpr int ms[] = {128, 32, 12, 5, 5, 5};
+    auto &bank = sp.bank;
+    bank.s1_rings = PlanarLibraBankLayout::coeff_rings(s1_rounds, degree);
+    // Hop widths determine round counts, and the mask bank contributes to
+    // the next width. Iterate from the empty bank to the least fixed point.
+    bank.first_var.fill(0);
+    int rc_cur;
+    for (;;) {
+        int committed = bank.committed();
+        rc_cur = sp.r0_rings;
+        sp.steps.clear();
+        for (int m : ms) {
+            int r = (rc_cur + m - 1) / m + 3;
+            int dz = m >= 6 ? 3 : 2;
+            int kb = dz == 3 ? 17 : 10;
+            size_t i = sp.steps.size();
+            int vars = 3 + std::bit_width(unsigned(r - 1)) + std::bit_width(unsigned(m - 1));
+            bank.first_var[i + 1] = bank.first_var[i] + vars;
+            sp.steps.push_back({m, r, kb, 6, dz});
+            rc_cur = PlanarStepInputLayout(m, r, kb, dz).total_active_rings + committed;
+        }
+        if (bank.committed() == committed) break;
     }
     // [Z2 + Compact Schnorr Leaf]: `m_leaf = 6` columns, `kb_leaf = 19` (`n_SIS = 1,216` -> BKZ-527,
     // `153.9b` classical / `139.7b` quantum core-SVP!), with 2 dedicated data rings (`+ 2`) for
@@ -251,7 +237,7 @@ inline OuterCascadeSpec make_planar_cascade_spec(const PlanarHop0Layout &h0, int
     return sp;
 }
 
-// Fast 2-tier shared-block commitment helper (used for BOTH `u_1` and `u_3` — Apple AMX `cblas_sgemm`!):
+// Each raw block produces its own image. Only the inner key is shared.
 inline void commit_two_tier_planar(
     const StreamMatrix36 &blk_key, const StreamMatrix36 &top_key,
     int r_start_in_w0, int r_raw_len, int n_blks, int r_mid_len, int r_top_tot,
@@ -262,14 +248,16 @@ inline void commit_two_tier_planar(
     constexpr int KB_BLK = PlanarHop0Layout::U_BLK_KB;
     int mid_ring0 = r_start_in_w0 + r_raw_len;
 
-    // Each block is one column of the block key. Commit a few hundred at a
-    // time: the committer widens its whole input to 32 bits first.
+    SPLIFF_CHECK(n_blks == (r_raw_len + R_BLK - 1) / R_BLK);
+    SPLIFF_CHECK(r_mid_len == n_blks * KB_BLK * 6);
+    SPLIFF_CHECK(r_top_tot >= r_mid_len + PlanarHop0Layout::R_ROOT_BLIND);
     constexpr int BATCH = 256;
     vector<u64> mid;
     for (int first = 0; first < n_blks; first += BATCH) {
         int count = std::min(BATCH, n_blks - first);
         size_t rings = std::min(size_t(count) * R_BLK, size_t(r_raw_len) - size_t(first) * R_BLK);
-        blk_key.commit_cols_fast_slots(w0_planar, rings * 64, count, R_BLK, KB_BLK, mid,
+        int rows = count == 1 ? int(rings) : R_BLK;
+        blk_key.commit_cols_fast_slots(w0_planar, rings * 64, count, rows, KB_BLK, mid,
                                        (size_t(r_start_in_w0) + size_t(first) * R_BLK) * 64);
         par_for(count * KB_BLK, [&](int bk) {
             int dst_r = mid_ring0 + (first * KB_BLK + bk) * 6;
@@ -289,6 +277,18 @@ inline void commit_two_tier_planar(
     top_key.commit_cols_fast_slots(w0_planar, size_t(r_top_tot) * 64, 1, r_top_tot, 6, u_v,
                                    size_t(mid_ring0) * 64);
     std::copy_n(u_v.begin(), 6 * 64, u_out.begin());
+}
+
+inline void commit_u2_planar(const PlanarHop0Layout &h0, const OuterPublicKeys &pk,
+                             const array<u8, 32> &zk_seed, auto &w0, array<u64, 6 * 64> &out) {
+    // The final OTP rings belong to the top commitment and remain at the
+    // end of the section for the scalar bridge.
+    Hash otp(PC_WIRE_PREFIX "/u2_otp/v4");
+    otp.bytes(zk_seed.data(), zk_seed.size());
+    pack_otp_7coords_planar(otp, &w0[size_t(h0.r_u3_start - h0.R_OTP_RINGS) * 64]);
+    commit_two_tier_planar(pk.root_u2_blk, pk.root_u2, h0.r_u2_start, h0.r_u2_raw,
+                           h0.n_u2_blks, h0.r_u2_mid, h0.u2_top_rings(),
+                           PC_WIRE_PREFIX "/u2_lhl/v3", zk_seed, w0, out);
 }
 
 // ============================================================================
@@ -357,6 +357,71 @@ inline std::pair<int, int> map_active_ring(int flat_ring, int r_col) {
     return {flat_ring / data_per_col, flat_ring % data_per_col};
 }
 
+// For repeated ring templates, contract the block weights into the high
+// equality coordinates before visiting the template. Within a hop column,
+// r and r + stride have identical low bits. Split at column boundaries
+// (the three blinders are outside the flat layout) and at partial blocks.
+struct RepeatedRingWeights {
+    struct Piece {
+        int col, offset, length, first, count, high, low;
+    };
+    const vector<K0_36> &columns;
+    int stride, step;
+    vector<K0_36> low, high;
+    vector<Piece> pieces;
+
+    RepeatedRingWeights(int start, int length, int period, int r_col,
+                        const vector<K0_36> &eq_c, const vector<K0_36> &eq_r)
+        : columns(eq_c), stride(period) {
+        const int data = r_col - 3;
+        int tile = std::min(int(eq_r.size()), stride & -stride);
+        step = stride / tile;
+        low.resize(tile);
+        high.resize(eq_r.size() / tile);
+        // Each equality vector sums to one. Marginals work even when
+        // some coordinates vanish, with no field inversions.
+        for (int i = 0; i < int(eq_r.size()); ++i) {
+            low[i % tile] = low[i % tile] + eq_r[i];
+            high[i / tile] = high[i / tile] + eq_r[i];
+        }
+        for (int c = start / data; c * data < start + length; ++c) {
+            int base = c * data - start;
+            int begin = std::max(0, base), end = std::min(length, base + data);
+            for (int j = 0, next; j < stride; j = next) {
+                next = stride;
+                if (begin % stride > j) next = std::min(next, begin % stride);
+                if (end % stride > j) next = std::min(next, end % stride);
+                int b0 = (begin + stride - 1 - j) / stride;
+                int b1 = (end + stride - 1 - j) / stride;
+                if (b0 == b1) continue;
+                int r = b0 * stride + j - base;
+                next = std::min(next, j + tile - r % tile);
+                pieces.push_back({c, j, next - j, b0, b1 - b0, r / tile, r % tile});
+            }
+        }
+    }
+
+    template <class Weight>
+    vector<K0_36> fold(Weight weight) const {
+        vector<K0_36> result(stride);
+        for (const auto &p : pieces) {
+            K0_36 acc{};
+            for (int i = 0; i < p.count; ++i) {
+                auto w = weight(p.first + i);
+                const auto &h = high[p.high + step * i];
+                if constexpr (std::is_same_v<decltype(w), K0_36>)
+                    acc = acc + h * w;
+                else
+                    acc = acc + h.scale(w);
+            }
+            acc = columns[p.col] * acc;
+            for (int i = 0; i < p.length; ++i)
+                result[p.offset + i] = result[p.offset + i] + low[p.low + i] * acc;
+        }
+        return result;
+    }
+};
+
 struct StepTieChallenges {
     vector<array<K0_36, 8>> alpha_u_pre;  // [6][8] for `u_pre` ([P0-1 FIX]!)
     vector<array<K0_36, 8>> alpha_u_post; // [6][8] for `u_post` ([P0-1 FIX]!)
@@ -401,7 +466,7 @@ inline void build_step_equations(
     const StepTieChallenges &ch,
     vector<K0_36> *prover_q_out,
     const vector<K0_36> *ver_r_cur,
-    K0_36 *ver_q_eval_out, K0_36 &target_out) {
+    K0_36 *ver_q_eval_out, K0_36 &target_out, const PlanarLibraBankLayout &bank = {}) {
 
     const auto &ring = ring36();
     PlanarStepInputLayout lay(m_prev, r_prev, kb_prev, dz_prev);
@@ -446,9 +511,8 @@ inline void build_step_equations(
     auto eq_r_prev = build_eq_k0_36(std::span<const K0_36>(r_sc_prev.data() + 3, bits_r_prev));
     auto eq_c_prev = build_eq_k0_36(std::span<const K0_36>(r_sc_prev.data() + 3 + bits_r_prev, bits_c_prev));
 
-    auto mask_ring = [&](int idx) {
-        return off_libra_bank + PlanarLibraBankLayout::group_start(prev_step_idx, idx / 8);
-    };
+    SPLIFF_CHECK(n_vars_prev <= bank.first_var[prev_step_idx + 1] - bank.first_var[prev_step_idx]);
+    auto mask_ring = [&](int idx) { return off_libra_bank + bank.mask_ring(idx / 2); };
 
     if (prover_q_out) {
         prover_q_out->assign(1ULL << n_vars_cur, K0_36::zero());
@@ -475,9 +539,9 @@ inline void build_step_equations(
                 add_ring_slot(lay.off_zev_prev + r, s, q_upst[size_t(r) * 8 + s]);
 
         // 2. `u_libra` root commitment:
-        vector<K0_36> q_ul(size_t(PlanarLibraBankLayout::U_LIBRA_RINGS) * 8, K0_36::zero());
-        root_ulibra.build_slot_functional(PlanarLibraBankLayout::U_LIBRA_RINGS, 10, ch.alpha_ulibra, q_ul.data());
-        for (int r = 0; r < PlanarLibraBankLayout::U_LIBRA_RINGS; ++r)
+        vector<K0_36> q_ul(size_t(bank.committed()) * 8, K0_36::zero());
+        root_ulibra.build_slot_functional(bank.committed(), 10, ch.alpha_ulibra, q_ul.data());
+        for (int r = 0; r < bank.committed(); ++r)
             for (int s = 0; s < 8; ++s)
                 add_ring_slot(off_libra_bank + r, s, q_ul[size_t(r) * 8 + s]);
 
@@ -530,7 +594,7 @@ inline void build_step_equations(
             const K0_36 &rv = r_sc_prev[v];
             K0_36 w1 = ch.rho_sc_bridge * (rv - half_k0);
             K0_36 w2 = ch.rho_sc_bridge * (rv * rv - half_k0);
-            int idx1 = 2 * v, idx2 = 2 * v + 1;
+            int idx1 = 2 * (bank.first_var[prev_step_idx] + v), idx2 = idx1 + 1;
             int r1 = mask_ring(idx1), s1 = idx1 % 8;
             int r2 = mask_ring(idx2), s2 = idx2 % 8;
             for (int l = 0; l < 6; ++l) {
@@ -562,11 +626,11 @@ inline void build_step_equations(
                root_post_prev.contract_verifier_fast_slots(lay.u_post_rings, 6, eq_upst.data(),
                                                            eq_slot.data(), ch.alpha_u_post);
 
-        vector<K0_36> eq_ul_rings(PlanarLibraBankLayout::U_LIBRA_RINGS);
-        for (int r = 0; r < PlanarLibraBankLayout::U_LIBRA_RINGS; ++r)
+        vector<K0_36> eq_ul_rings(bank.committed());
+        for (int r = 0; r < bank.committed(); ++r)
             eq_ul_rings[r] = ring_wt(off_libra_bank + r);
         q_ev = q_ev + root_ulibra.contract_verifier_fast_slots(
-                          PlanarLibraBankLayout::U_LIBRA_RINGS, 10, eq_ul_rings.data(),
+                          bank.committed(), 10, eq_ul_rings.data(),
                           eq_slot.data(), ch.alpha_ulibra);
 
         vector<K0_36> eq_z_rings(r_prev);
@@ -621,7 +685,7 @@ inline void build_step_equations(
             const K0_36 &rv = r_sc_prev[v];
             K0_36 w1 = ch.rho_sc_bridge * (rv - half_k0);
             K0_36 w2 = ch.rho_sc_bridge * (rv * rv - half_k0);
-            int idx1 = 2 * v, idx2 = 2 * v + 1;
+            int idx1 = 2 * (bank.first_var[prev_step_idx] + v), idx2 = idx1 + 1;
             int r1 = mask_ring(idx1), s1 = idx1 % 8;
             int r2 = mask_ring(idx2), s2 = idx2 % 8;
             K0_36 rg1 = K0_36::zero(), rg2 = K0_36::zero();

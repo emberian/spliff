@@ -138,28 +138,7 @@ static spliff::SuccinctProofWire build_full_recommitted_forgery(
         libras_k0[st] = LibraMaskK0(nv, zk_seed, int(100 + st));
     }
 
-    vector<i8> ulibra_planar(size_t(PlanarLibraBankLayout::TOTAL_BANK_RINGS) * 64, 0);
-    vector<i64> s1_coeff_limbs(768, 0LL);
-    for (int v = 0; v < n_s1_rounds; ++v)
-        for (int deg = 0; deg <= 2; ++deg)
-            split_fp3_6limbs(libra_s1.coeffs[v][deg], &s1_coeff_limbs[(v * 4 + deg) * 6]);
-    for (int blk = 0; blk < 12; ++blk)
-        pack_ring_planar_i64(&s1_coeff_limbs[blk * 64], 5, &ulibra_planar[size_t(blk * 5) * 64]);
-    PlanarLibraBankLayout::pack_masks(libras_k0, ulibra_planar);
-    {
-        Hash hul(PC_WIRE_PREFIX "/ulibra_lhl/v3");
-        hul.bytes(zk_seed.data(), 32);
-        vector<u32> rnd(PlanarLibraBankLayout::R_ULIB_LHL * 64);
-        hul.get(rnd.data(), rnd.size() * sizeof(u32), 0);
-        for (size_t j = 0; j < rnd.size(); ++j)
-            ulibra_planar[size_t(PlanarLibraBankLayout::OFF_ULIB_BLIND) * 64 + j] = i8(int(rnd[j] % 85) - 42);
-        pack_otp_7coords_planar(hul, &ulibra_planar[size_t(PlanarLibraBankLayout::OFF_ULIB_OTP) * 64]);
-        vector<u64> ul_v;
-        pk.root_ulibra.commit_cols_fast_slots(ulibra_planar.data(),
-                                              size_t(PlanarLibraBankLayout::U_LIBRA_RINGS) * 64, 1,
-                                              PlanarLibraBankLayout::U_LIBRA_RINGS, 10, ul_v);
-        std::copy_n(ul_v.begin(), 10 * 64, pf.u_libra.begin());
-    }
+    auto ulibra_planar = commit_libra_bank(spec.bank, pk, libra_s1, libras_k0, zk_seed, pf.u_libra);
 
     Fp3 mask_P, mask_Q;
     {
@@ -223,18 +202,7 @@ static spliff::SuccinctProofWire build_full_recommitted_forgery(
     for (int gb = 0; gb < h0.r_u2_g / 5; ++gb)
         pack_ring_planar_i64(&g_flat[gb * 64], 5, &w0_planar[size_t(g_ring0 + gb * 5) * 64]);
     {
-        Hash hu2(PC_WIRE_PREFIX "/u2_lhl/v3");
-        hu2.bytes(zk_seed.data(), 32);
-        vector<u32> rnd(PlanarHop0Layout::R_ROOT_BLIND * 64);
-        hu2.get(rnd.data(), rnd.size() * sizeof(u32), 0);
-        int bl_start = h0.r_u2_start + h0.r_u2_y + h0.r_u2_g;
-        for (size_t j = 0; j < rnd.size(); ++j)
-            w0_planar[size_t(bl_start) * 64 + j] = i8(int(rnd[j] % 85) - 42);
-        pack_otp_7coords_planar(hu2, &w0_planar[size_t(bl_start + PlanarHop0Layout::R_ROOT_BLIND) * 64]);
-        vector<u64> u2_v;
-        pk.root_u2.commit_cols_fast_slots(&w0_planar[size_t(h0.r_u2_start) * 64],
-                                          size_t(h0.r_u2_tot) * 64, 1, h0.r_u2_tot, 6, u2_v);
-        std::copy_n(u2_v.begin(), 6 * 64, pf.u2_post_j.begin());
+        commit_u2_planar(h0, pk, zk_seed, w0_planar, pf.u2_post_j);
     }
 
     Int8Folder folder(K, T, sh.m_padded, ws.use_metal);
@@ -335,8 +303,8 @@ static spliff::SuccinctProofWire build_full_recommitted_forgery(
     tr.h.put(pf.stage1_end);
 
     Fp3 exp_lib = libra_s1.eval_at_point(r_s1);
-    pack_libra_s1_exact_carries(r_s1, 2, s1_coeff_limbs, ulibra_planar.data(), exp_lib,
-                                &ulibra_planar[size_t(PlanarLibraBankLayout::OFF_S1_QUO) * 64]);
+    pack_libra_s1_exact_carries(r_s1, 2, {}, ulibra_planar.data(), exp_lib,
+                                &ulibra_planar[size_t(spec.bank.committed()) * 64]);
 
     vector<i64> sigma_t(T, 0LL);
     for (int a = 0; a < K; ++a)
@@ -568,9 +536,39 @@ static void run_active_forgery_tests(const spliff::ConeDesc &cone,
     }
 }
 
+static void check_repeated_ring_weights() {
+    using namespace spliff;
+    Hash h("libspliff/eq_factor_test/v1");
+    vector<K0_36> r(14), c(9);
+    for (int i = 0; i < int(r.size()); ++i) r[i] = sample_k0_36(h, "r", i);
+    for (int i = 0; i < int(c.size()); ++i) c[i] = sample_k0_36(h, "c", i);
+    auto eq_c = build_eq_k0_36(c);
+    auto weight = sample_k0_36(h, "b");
+    for (int data : {83, 2048, 7351, 13661}) {
+        auto eq_r = build_eq_k0_36(std::span<const K0_36>(r.data(), std::bit_width(unsigned(data + 2))));
+        for (int stride : {336, 384, 2048, 3072}) {
+            int first = data - 2, length = 11 * stride - 17;
+            RepeatedRingWeights blocks(first, length, stride, data + 3, eq_c, eq_r);
+            auto scalar = [](int b) { return u64(1 + 49381 * b); };
+            auto ext = [&](int b) { return weight.scale(scalar(b)); };
+            auto a = blocks.fold(scalar), b = blocks.fold(ext);
+            vector<K0_36> expected(stride);
+            for (int i = 0; i < length; ++i) {
+                auto [col, row] = map_active_ring(first + i, data + 3);
+                expected[i % stride] = expected[i % stride] + (eq_c[col] * eq_r[row]).scale(scalar(i / stride));
+            }
+            SPLIFF_CHECK(a == expected);
+            for (int j = 0; j < stride; ++j)
+                SPLIFF_CHECK(b[j] == expected[j] * weight);
+        }
+    }
+    std::printf("[BRIDGE] Factored block weights match direct contraction PASS!\n");
+}
+
 static int run_selftest(const fs::path &cones_dir, const fs::path &metal_path) {
     spliff::metal_ctx().init(metal_path);
     check_cone_kats(cones_dir);
+    check_repeated_ring_weights();
 
     auto simon_raw = spliff::read_binary_file(cones_dir / "simon128.cone");
     auto simon_cone = spliff::ConeDesc::from_bytes(simon_raw);
@@ -590,6 +588,17 @@ static int run_selftest(const fs::path &cones_dir, const fs::path &metal_path) {
         Hash hw("libspliff/amx_parity_test/v1");
         hw.get(w_test.p, w_test.byte_size(), 0);
 
+        // Exercise a whole zero SIMD group, mixed lanes and sparse words.
+        std::fill_n(w_test.p, 32 * 2048, 0u);
+        for (int col = 32; col < TEST_COLS; col += 3)
+            std::fill_n(w_test.p + col * 2048 + 16, 256, 0u);
+        for (int rank : {7, 8}) {
+            SharedBlockB4Key key(rank, true);
+            SharedBuf<u32> ref(TEST_COLS * rank * 512), got(ref.n, true), scratch(w_test.n, true);
+            key.commit_blocks(w_test, TEST_COLS, ref, true, scratch);
+            key.commit_blocks(w_test, TEST_COLS, got, false, scratch);
+            SPLIFF_CHECK(std::equal(ref.p, ref.p + ref.n, got.p));
+        }
         SharedBlockBin1 bin1_m(true);
         Hash hj("libspliff/amx_bin1_seed/v1");
         bin1_m.expand(hj);
@@ -617,8 +626,10 @@ static int run_selftest(const fs::path &cones_dir, const fs::path &metal_path) {
             SPLIFF_CHECK(z_amx[i] == z_lut[i] && z_amx[i] == z_mtl[i]);
 
         StreamMatrix36 sm("libspliff/amx_r36_test/v1", 7);
+        StreamMatrix36 gpu("libspliff/amx_r36_test/v1", 7);
+        gpu.use_metal = true;
         for (int r_col : {300, 4500}) {
-            int m_cols = 12, kb = 8;
+            int m_cols = r_col == 300 ? 5 : 12, kb = 8;
             vector<u32> rnd(size_t(m_cols) * r_col * 64);
             hw.get(rnd.data(), rnd.size() * sizeof(u32), 131072 + u64(r_col));
             vector<i8> w_r36(rnd.size());
@@ -630,9 +641,36 @@ static int run_selftest(const fs::path &cones_dir, const fs::path &metal_path) {
             vector<u64> t_amx, t_ref_unfolded;
             sm.commit_cols_fast_slots(w_r36, w_r36.size() - 19, m_cols, r_col, kb, t_amx);
             sm.commit_cols_scalar_ref(w_r36, w_r36.size() - 19, m_cols, r_col, kb, t_ref_unfolded, 0, false);
+            vector<u64> t_gpu;
+            gpu.commit_cols_fast_slots(w_r36, w_r36.size() - 19, m_cols, r_col, kb, t_gpu);
+            SPLIFF_CHECK(t_gpu == t_ref_unfolded && t_amx == t_ref_unfolded);
+            // Signed-byte callers outside the base-85 range use the exact fallback.
+            w_r36[270 * 64] = -128;
+            sm.commit_cols_fast_slots(w_r36, w_r36.size(), m_cols, r_col, kb, t_amx);
+            sm.commit_cols_scalar_ref(w_r36, w_r36.size(), m_cols, r_col, kb, t_ref_unfolded);
             SPLIFF_CHECK(t_amx == t_ref_unfolded);
         }
         std::printf("[AMX-EXACT] Apple AMX (cblas_sgemm) == NEON/LUT/Scalar == Metal 4 BIT-EXACT (Bin1 + INT8 Fold + R_36)!\n");
+    }
+
+    {
+        using namespace spliff;
+        constexpr int block = StreamMatrix36::SHARED_BLK_RINGS;
+        PlanarHop0Layout h0(stmt.shape, 0);
+        SPLIFF_CHECK(h0.r_u2_raw > block + 7 && h0.r_u2_mid == h0.n_u2_blks * 48);
+        OuterPublicKeys pk(0);
+        vector<i8> w(size_t(h0.r_u3_start) * 64);
+        array<u64, 6 * 64> zero{}, shifted{};
+        commit_u2_planar(h0, pk, zk_seed, w, zero);
+        size_t offset = size_t(h0.r_u2_start) * 64;
+        w[offset + 7 * 64] = 1;
+        w[offset + (block + 7) * 64] = -1;
+        commit_u2_planar(h0, pk, zk_seed, w, shifted);
+        SPLIFF_CHECK(shifted != zero);
+        vector<u64> flat;
+        pk.root_u2.commit_cols_fast_slots(w, size_t(h0.r_u2_raw) * 64, 1, h0.r_u2_raw, 6, flat, offset);
+        SPLIFF_CHECK(std::any_of(flat.begin(), flat.end(), [](u64 x) { return x != 0; }));
+        std::printf("[R36] Separate block images and absolute flat indices PASS!\n");
     }
 
     // 1. Verify `CPU == Metal 4 + AMX` bit-exact determinism (under `--fixed-zk-seed`) for BOTH `ZK-SPLIFF` & `ZK-FastBool`!

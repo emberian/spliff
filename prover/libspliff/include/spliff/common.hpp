@@ -422,7 +422,14 @@ inline u64 q36_reduce(u128 x) {
     u64 w = (z & ((1ULL << 36) - 1ULL)) + (z >> 36) * 303ULL;
     return w >= Q36 ? w - Q36 : w;
 }
-inline u64 q36_mul(u64 a, u64 b) { return q36_reduce(u128(a) * u128(b)); }
+inline u64 q36_mul(u64 a, u64 b) {
+    // Canonical inputs give a 72-bit product. Two folds suffice.
+    constexpr u64 mask = (1ULL << 36) - 1;
+    u128 x = u128(a) * b;
+    u64 y = (u64(x) & mask) + u64(x >> 36) * 303;
+    u64 z = (y & mask) + (y >> 36) * 303;
+    return z >= Q36 ? z - Q36 : z;
+}
 
 inline u64 q36_from_signed(i128 v) {
     if (v >= 0)
@@ -484,6 +491,24 @@ struct K0_36 {
     }
 };
 
+// Reduce a dot product only once. A coefficient receives at most
+// eight products of 36-bit residues per term, including before folding.
+struct K0Dot {
+    u128 coeff[15]{};
+    void add(const K0_36 &a, const K0_36 &b) {
+        for (int i = 0; i < 8; ++i)
+            for (int j = 0; j < 8; ++j)
+                coeff[i + j] += u128(a.c[i]) * b.c[j];
+    }
+    K0_36 sum() const {
+        K0_36 r;
+        for (int i = 0; i < 7; ++i)
+            r.c[i] = q36_reduce(coeff[i] + u128(OMEGA36) * q36_reduce(coeff[i + 8]));
+        r.c[7] = q36_reduce(coeff[7]);
+        return r;
+    }
+};
+
 struct RoundK0_36 {
     K0_36 at0, at1, leading;
     K0_36 eval(const K0_36 &r) const {
@@ -541,6 +566,7 @@ struct Ring36 {
     u64 lv1_root;
     u64 lv2_roots[2];
     u64 lv3_roots[4];
+    u64 dual_scale[8][8];
 
     Ring36() {
         w_pow[0] = 1;
@@ -554,6 +580,15 @@ struct Ring36 {
         lv3_roots[1] = w_pow[5];
         lv3_roots[2] = w_pow[3];
         lv3_roots[3] = w_pow[7];
+        // Combine the three inverse butterflies' 1/2 factors with
+        // the inverse slot permutation and dual-basis rotation.
+        u64 inv8 = 1;
+        for (int i = 0; i < 3; ++i) inv8 = q36_mul(inv8, (Q36 + 1) / 2);
+        for (int s = 0; s < 8; ++s)
+            for (int j = 0; j < 8; ++j) {
+                int exp = (j * EXP[s] + 7) / 8;
+                dual_scale[s][j] = q36_mul(inv8, w_pow[(16 - exp) & 15]);
+            }
     }
 
     inline void partial_ntt(u64 *a) const {
@@ -649,13 +684,12 @@ struct Ring36 {
     inline array<K0_36, 8> vec64_to_k0_dual(const u64 *v64) const {
         u64 g[64];
         std::copy_n(v64, 64, g);
-        const u64 inv2 = (Q36 + 1ULL) >> 1;
         {
             u64 r_inv = w_pow[12];
             for (int j = 0; j < 32; ++j) {
                 u64 u = g[j], v = q36_mul(g[j + 32], r_inv);
-                g[j] = q36_mul(q36_add(u, v), inv2);
-                g[j + 32] = q36_mul(q36_sub(u, v), inv2);
+                g[j] = q36_add(u, v);
+                g[j + 32] = q36_sub(u, v);
             }
         }
         for (int b = 0; b < 2; ++b) {
@@ -663,8 +697,8 @@ struct Ring36 {
             u64 *p = g + b * 32;
             for (int j = 0; j < 16; ++j) {
                 u64 u = p[j], v = q36_mul(p[j + 16], r_inv);
-                p[j] = q36_mul(q36_add(u, v), inv2);
-                p[j + 16] = q36_mul(q36_sub(u, v), inv2);
+                p[j] = q36_add(u, v);
+                p[j + 16] = q36_sub(u, v);
             }
         }
         for (int b = 0; b < 4; ++b) {
@@ -672,26 +706,16 @@ struct Ring36 {
             u64 *p = g + b * 16;
             for (int j = 0; j < 8; ++j) {
                 u64 u = p[j], v = q36_mul(p[j + 8], r_inv);
-                p[j] = q36_mul(q36_add(u, v), inv2);
-                p[j + 8] = q36_mul(q36_sub(u, v), inv2);
+                p[j] = q36_add(u, v);
+                p[j + 8] = q36_sub(u, v);
             }
         }
-        const u64 inv_omega = q36_sub(0, w_pow[7]);
-        array<K0_36, 8> alpha = {};
-        for (int s = 0; s < 8; ++s) {
-            int e = EXP[s];
-            u64 c_dual[8] = {};
+        array<K0_36, 8> alpha;
+        for (int s = 0; s < 8; ++s)
             for (int j = 0; j < 8; ++j) {
-                int je = j * e;
-                int deg = je & 7;
-                int q = (je >> 3) & 15;
-                u64 w_inv = (q == 0) ? 1ULL : w_pow[16 - q];
-                c_dual[deg] = q36_mul(g[s * 8 + j], w_inv);
+                int deg = (8 - ((j * EXP[s]) & 7)) & 7;
+                alpha[s].c[deg] = q36_mul(g[s * 8 + j], dual_scale[s][j]);
             }
-            alpha[s].c[0] = c_dual[0];
-            for (int deg = 1; deg < 8; ++deg)
-                alpha[s].c[8 - deg] = q36_mul(c_dual[deg], inv_omega);
-        }
         return alpha;
     }
 

@@ -1,5 +1,6 @@
 #pragma once
 #include "stage1.hpp"
+#include <mutex>
 
 namespace spliff {
 
@@ -41,7 +42,55 @@ struct OuterStepSpec {
     int dz = 2;      // Base-85 digits for folded response (3 if m_cols >= 12 else 2)
 };
 
+struct LibraMaskK0;
+struct PlanarLibraBankLayout {
+    static constexpr int MAX_S1_VARS = 32;
+    static constexpr int MAX_K0_STEPS = 6;
+    static constexpr int MAX_K0_VARS = 32;
+    static constexpr int capacity(int step) { return step == 0 ? 32 : step == 5 ? 24 : 28; }
+    static constexpr int R_S1_COEFFS = 9 * 5;
+    static constexpr int R_S1_COEFFS_EXT = 12 * 5; // 60 rings (supports up to 32 vars * 4 Fp3 coeffs * 6 limbs)
+    static constexpr int OFF_K0_COEFFS = R_S1_COEFFS_EXT; // 60
+    static constexpr int R_K0_PER_STEP = 6 * 6;   // 36 rings per step
+    static constexpr int R_K0_COEFFS = MAX_K0_STEPS * (R_K0_PER_STEP + 6); // 252 rings
+
+    static constexpr int OFF_ULIB_BLIND = OFF_K0_COEFFS + R_K0_COEFFS; // 312
+    static constexpr int R_ULIB_LHL = 20;         // [Z3 FIX]: 20 dense base-85 rings against rank-10 `u_libra` (`+10` rings MLWE headroom!)
+    static constexpr int R_ULIB_OTP = 7 * 6;      // 42 OTP rings masking `leaf_s1_lifts`
+    static constexpr int OFF_ULIB_OTP = OFF_ULIB_BLIND + R_ULIB_LHL; // 332
+    static constexpr int R_ULIB_BLIND = R_ULIB_LHL + R_ULIB_OTP;     // 62
+    static constexpr int U_LIBRA_RINGS = OFF_ULIB_BLIND + R_ULIB_BLIND; // Fixed-capacity custom layouts.
+    // Exact radix-4 carry chains for the 3 `Libra_s1(r_s1)` `Fp3` equations (`3 * 5 = 15` rings):
+    static constexpr int OFF_S1_QUO = U_LIBRA_RINGS; // 374
+    static constexpr int R_S1_QUO = 3 * 5; // 15 rings!
+    static constexpr int TOTAL_BANK_RINGS = U_LIBRA_RINGS + R_S1_QUO;  // 389 rings!
+
+    // The constants above describe capacity for callers constructing custom
+    // cascades. Factory-built cascades pack consecutive mask pairs across hops.
+    int s1_rings = R_S1_COEFFS_EXT;
+    array<int, MAX_K0_STEPS + 1> first_var{0, 32, 60, 88, 116, 144, 168};
+    int blind_offset() const { return s1_rings + 6 * ((first_var.back() + 3) / 4); }
+    int otp_offset() const { return blind_offset() + R_ULIB_LHL; }
+    int committed() const { return otp_offset() + R_ULIB_OTP; }
+    int total() const { return committed() + R_S1_QUO; }
+    int mask_ring(int var) const { return s1_rings + 6 * (var / 4); }
+    // Companion to pack_masks for fixed-capacity callers.
+    static int group_start(int step, int group) {
+        SPLIFF_CHECK(step >= 0 && step < MAX_K0_STEPS && group >= 0 && group < capacity(step) / 4);
+        PlanarLibraBankLayout bank;
+        return bank.mask_ring(bank.first_var[step] + 4 * group);
+    }
+    static int coeff_rings(int rounds, int degree) {
+        return ((rounds * (degree + 1) * 6 + 63) / 64) * 5;
+    }
+    void pack(const vector<LibraMaskK0> &masks, vector<i8> &bank) const;
+    static void pack_masks(const vector<LibraMaskK0> &masks, vector<i8> &bank) {
+        PlanarLibraBankLayout{}.pack(masks, bank);
+    }
+};
+
 struct OuterCascadeSpec {
+    PlanarLibraBankLayout bank;
     int r0_rings = 0;
     vector<OuterStepSpec> steps;
     int m_leaf = 6;
@@ -84,12 +133,9 @@ struct OuterCascadeSpec {
 
 // ============================================================================
 // Hardware AES-CTR Streamed R_36 Matrix Key (`A_s in R_36^{kb x r_col}`)
-//   - Prover commits `m_cols` columns simultaneously in 3-level partial-NTT slots!
-//   - Verifier contracts `<alpha, A_s * eq>` in coefficient space in `< 0.12 ms`
-//     for `r_col <= 1,500` (and `< 1.8 ms` for Hop 0 on 12 threads / `< 4 ms` 1t)!
 // ============================================================================
 struct StreamMatrix36 {
-    static constexpr int SHARED_BLK_RINGS = 2048; // Shared 2,048-ring block period (`BKZ-638 / 169b PQ MSIS`, `< 0.35 ms` 1t!)
+    static constexpr int SHARED_BLK_RINGS = 2048;
     array<u8, 32> seed;
     AesCtr128 aes;
 
@@ -103,13 +149,12 @@ struct StreamMatrix36 {
     StreamMatrix36(const char *domain, int step_id)
         : seed(derive_seed(domain, step_id)), aes(seed) {}
 
-    // [Fable CRS Stride Fix]: Stride by `64` AES blocks per ring (`>> 32` blocks consumed -> ZERO counter overlap!),
-    // with periodic `r % SHARED_BLK_RINGS` block key (`2,048` rings = `131,072` scalars -> BKZ-638 MSIS, `< 0.35 ms`!)
+    // The counter is global within the key. Block commitments restart the
+    // index explicitly by using a separate column for each block.
     inline void expand_poly(int row, int r, u64 *out64) const {
-        int r_mod = r & (SHARED_BLK_RINGS - 1);
         u64 dom = (u64(row) << 32) | 0x5233364dULL;
         int filled = 0;
-        for (u64 ctr = u64(r_mod) * 64ULL; filled < 64; ctr += 4) {
+        for (u64 ctr = u64(r) * 64ULL; filled < 64; ctr += 4) {
             uint8x16_t b0, b1, b2, b3;
             aes.blocks4(ctr, dom, b0, b1, b2, b3);
             u64 w[8];
@@ -125,439 +170,323 @@ struct StreamMatrix36 {
         }
     }
 
-    // Scalar reference commitment (with optional 2,048-ring period pre-folding):
+    // A key owns only public data. Materialize pages on demand so streamed
+    // proofs never need a full r_col by kb matrix. Copies share the cache.
+    static constexpr int PAGE = 256;
+    using Slots = array<K0_36, 8>;
+    struct Page {
+        int rows, kb;
+        vector<Slots> slots;
+        SharedBuf<float> limbs;
+        std::once_flag packed;
+
+        Page(int rows, int kb) : rows(rows), kb(kb), slots(size_t(rows) * kb) {}
+    };
+    struct Cache {
+        std::mutex lock;
+        vector<std::shared_ptr<Page>> pages;
+    };
+    std::shared_ptr<Cache> cache = std::make_shared<Cache>();
+    bool use_metal = false;
+
+    std::shared_ptr<Page> page(int first, int rows, int kb) const {
+        SPLIFF_CHECK(first >= 0 && first % PAGE == 0 && rows > 0 && rows <= PAGE);
+        // Keep at most one block's worth of pages and cap the number of
+        // cached polynomials for high-rank keys.
+        int index = first / PAGE;
+        bool retain = first < SHARED_BLK_RINGS && size_t(first + rows) * kb <= 16384;
+        std::unique_lock guard(cache->lock);
+        if (retain) {
+            if (int(cache->pages.size()) <= index)
+                cache->pages.resize(index + 1);
+            auto &p = cache->pages[index];
+            if (p && p->rows >= rows && p->kb == kb)
+                return p;
+        } else {
+            guard.unlock();
+        }
+        auto p = std::make_shared<Page>(rows, kb);
+        par_for(rows, [&](int r) {
+            for (int k = 0; k < kb; ++k) {
+                u64 raw[64];
+                expand_poly(k, first + r, raw);
+                auto &sl = p->slots[r * kb + k];
+                for (int s = 0; s < 8; ++s)
+                    std::copy_n(raw + s * 8, 8, sl[s].c.data());
+            }
+        });
+        if (retain)
+            cache->pages[index] = p;
+        return p;
+    }
+
+    // Eight consecutive Toeplitz rows suffice. Multiplication by X^(-8h)
+    // of the input yields the next eight outputs, including the wrap sign.
+    // Layout [r][k][limb][d % 8][j] is shared by Accelerate and Metal.
+    void prepare_limbs(Page &p) const {
+        std::call_once(p.packed, [&] {
+            p.limbs.alloc(p.slots.size() * 3 * 8 * 64, use_metal);
+            par_for(int(p.slots.size()), [&](int rk) {
+                u64 a[64];
+                ring36().k0_slots_to_poly(p.slots[rk], a);
+                for (int l = 0; l < 3; ++l) {
+                    float shift[128];
+                    for (int j = 0; j < 64; ++j) {
+                        float v = float((a[63 - j] >> (12 * l)) & 4095);
+                        shift[j] = v;
+                        shift[64 + j] = -v;
+                    }
+                    for (int d = 0; d < 8; ++d)
+                        std::copy_n(shift + 63 - d, 64, &p.limbs[((rk * 3 + l) * 8 + d) * 64]);
+                }
+            });
+        });
+    }
+
+    // Scalar contraction is also the exact fallback for wide inputs.
+    template <class Load>
+    void add_scalar_page(int first, int n, int m_cols, int kb, Load load, vector<u64> &t_out) const {
+        auto p = page(first, n, kb);
+        int nt = std::min(g_max_threads, n);
+        vector<vector<Slots>> parts(nt, vector<Slots>(size_t(m_cols) * kb));
+        par_for(nt, [&](int tid) {
+            for (int r = n * tid / nt; r < n * (tid + 1) / nt; ++r) {
+                for (int col = 0; col < m_cols; ++col) {
+                    u64 poly[64]{};
+                    if (!load(col, r, poly)) continue;
+                    auto sl = ring36().poly_to_slots_k0(poly);
+                    for (int k = 0; k < kb; ++k) {
+                        auto &dst = parts[tid][col * kb + k];
+                        const auto &a = p->slots[r * kb + k];
+                        for (int s = 0; s < 8; ++s)
+                            dst[s] = dst[s] + a[s] * sl[s];
+                    }
+                }
+            }
+        });
+        for (auto &part : parts)
+            for (size_t i = 0; i < t_out.size(); ++i)
+                t_out[i] = q36_add(t_out[i], part[i / 64][i / 8 % 8].c[i % 8]);
+    }
+
+    // Retain the old boolean parameter for callers. Both modes use the
+    // absolute key index, including for partial or offset columns.
     template <class T_in>
     void commit_cols_scalar_ref(const T_in &w, size_t w_len, int m_cols, int r_col, int kb,
-                                vector<u64> &t_out, size_t w_offset = 0,
-                                bool fold_period = true) const {
-        const auto &ring = ring36();
-        t_out.assign(size_t(m_cols) * kb * 64, 0ULL);
-        int blk_r = std::min(r_col, SHARED_BLK_RINGS);
-        vector<array<K0_36, 8>> a_cache(size_t(kb) * blk_r);
-        par_for(blk_r, [&](int r) {
-            u64 raw64[64];
-            for (int k = 0; k < kb; ++k) {
-                expand_poly(k, r, raw64);
-                for (int s = 0; s < 8; ++s)
-                    std::copy_n(raw64 + s * 8, 8, a_cache[size_t(k) * blk_r + r][s].c.data());
-            }
-        });
-
-        bool do_fold = fold_period && (r_col > SHARED_BLK_RINGS);
-        if (do_fold) {
-            vector<u64> w_mod(size_t(m_cols) * blk_r * 64, 0ULL);
-            par_for(blk_r, [&](int rm) {
-                for (int col = 0; col < m_cols; ++col) {
-                    u64 *dst = &w_mod[(size_t(col) * blk_r + rm) * 64];
-                    for (int r = rm; r < r_col; r += SHARED_BLK_RINGS) {
-                        size_t base = (size_t(col) * r_col + r) * 64;
-                        for (int j = 0; j < 64; ++j) {
-                            if (base + j < w_len)
-                                dst[j] = q36_add(dst[j], q36_from_signed(i64(w[w_offset + base + j])));
-                        }
-                    }
-                }
-            });
-            int nt = (blk_r >= 64) ? std::min(12, g_max_threads) : 1;
-            vector<vector<u64>> parts(nt, vector<u64>(t_out.size(), 0ULL));
-            int chunk = (blk_r + nt - 1) / nt;
-            par_for(nt, [&](int tid) {
-                int r0 = tid * chunk, r1 = std::min(blk_r, r0 + chunk);
-                if (r0 >= r1)
-                    return;
-                size_t n_cells = size_t(m_cols) * kb * 8;
-                vector<K0_36> acc(n_cells, K0_36::zero());
-                vector<array<u128, 8>> lo_blk(n_cells);
-                vector<array<u128, 7>> hi_blk(n_cells);
-                vector<array<K0_36, 8>> w_slots(m_cols);
-                for (int rb = r0; rb < r1; rb += 64) {
-                    int re = std::min(r1, rb + 64);
-                    for (size_t c = 0; c < n_cells; ++c) {
-                        lo_blk[c].fill(0);
-                        hi_blk[c].fill(0);
-                    }
-                    for (int r = rb; r < re; ++r) {
-                        for (int col = 0; col < m_cols; ++col)
-                            w_slots[col] = ring.poly_to_slots_k0(&w_mod[(size_t(col) * blk_r + r) * 64]);
-                        for (int col = 0; col < m_cols; ++col)
-                            for (int k = 0; k < kb; ++k) {
-                                const auto &ak = a_cache[size_t(k) * blk_r + r];
-                                size_t ib = (size_t(col) * kb + k) * 8;
-                                for (int s = 0; s < 8; ++s) {
-                                    const u64 *ac = ak[s].c.data();
-                                    const u64 *wc = w_slots[col][s].c.data();
-                                    u128 *lo = lo_blk[ib + s].data();
-                                    u128 *hi = hi_blk[ib + s].data();
-                                    for (int i = 0; i < 8; ++i) {
-                                        u128 ai = ac[i];
-                                        for (int j = 0; j < 8 - i; ++j)
-                                            lo[i + j] += ai * wc[j];
-                                        for (int j = 8 - i; j < 8; ++j)
-                                            hi[i + j - 8] += ai * wc[j];
-                                    }
-                                }
-                            }
-                    }
-                    for (size_t c = 0; c < n_cells; ++c) {
-                        K0_36 red;
-                        for (int d = 0; d < 7; ++d) {
-                            u64 hr = q36_reduce(hi_blk[c][d]);
-                            red.c[d] = q36_reduce(lo_blk[c][d] + u128(OMEGA36) * u128(hr));
-                        }
-                        red.c[7] = q36_reduce(lo_blk[c][7]);
-                        acc[c] = acc[c] + red;
-                    }
-                }
-                for (int col = 0; col < m_cols; ++col)
-                    for (int k = 0; k < kb; ++k) {
-                        size_t ib = (size_t(col) * kb + k) * 8;
-                        u64 *dst = parts[tid].data() + (size_t(col) * kb + k) * 64;
-                        for (int s = 0; s < 8; ++s)
-                            std::copy_n(acc[ib + s].c.data(), 8, dst + s * 8);
-                    }
-            });
-            for (int tid = 0; tid < nt; ++tid)
-                for (size_t i = 0; i < t_out.size(); ++i)
-                    t_out[i] = q36_add(t_out[i], parts[tid][i]);
-            return;
+                                vector<u64> &t_out, size_t w_offset = 0, bool = false) const {
+        t_out.assign(size_t(m_cols) * kb * 64, 0);
+        for (int first = 0; first < r_col; first += PAGE) {
+            add_scalar_page(first, std::min(PAGE, r_col - first), m_cols, kb, [&](int col, int r, u64 *a) {
+                size_t base = (size_t(col) * r_col + first + r) * 64;
+                if (base >= w_len) return false;
+                for (size_t j = 0; j < std::min<size_t>(64, w_len - base); ++j)
+                    a[j] = q36_from_signed(i64(w[w_offset + base + j]));
+                return true;
+            }, t_out);
         }
-
-        int nt = (r_col >= 64) ? std::min(12, g_max_threads) : 1;
-        vector<vector<u64>> parts(nt, vector<u64>(t_out.size(), 0ULL));
-        int chunk = (r_col + nt - 1) / nt;
-
-        par_for(nt, [&](int tid) {
-            int r0 = tid * chunk, r1 = std::min(r_col, r0 + chunk);
-            if (r0 >= r1)
-                return;
-            size_t n_cells = size_t(m_cols) * kb * 8;
-            vector<K0_36> acc(n_cells, K0_36::zero());
-            vector<array<u128, 8>> lo_blk(n_cells);
-            vector<array<u128, 7>> hi_blk(n_cells);
-            vector<array<K0_36, 8>> w_slots(m_cols);
-            u64 raw64[64];
-
-            for (int rb = r0; rb < r1; rb += 64) {
-                int re = std::min(r1, rb + 64);
-                for (size_t c = 0; c < n_cells; ++c) {
-                    lo_blk[c].fill(0);
-                    hi_blk[c].fill(0);
-                }
-                for (int r = rb; r < re; ++r) {
-                    int rm = r & (SHARED_BLK_RINGS - 1);
-                    for (int col = 0; col < m_cols; ++col) {
-                        size_t base = (size_t(col) * r_col + r) * 64;
-                        for (int j = 0; j < 64; ++j)
-                            raw64[j] = q36_from_signed(base + j < w_len ? i64(w[w_offset + base + j]) : 0);
-                        w_slots[col] = ring.poly_to_slots_k0(raw64);
-                    }
-                    for (int col = 0; col < m_cols; ++col)
-                        for (int k = 0; k < kb; ++k) {
-                            const auto &ak = a_cache[size_t(k) * blk_r + rm];
-                            size_t ib = (size_t(col) * kb + k) * 8;
-                            for (int s = 0; s < 8; ++s) {
-                                const u64 *ac = ak[s].c.data();
-                                const u64 *wc = w_slots[col][s].c.data();
-                                u128 *lo = lo_blk[ib + s].data();
-                                u128 *hi = hi_blk[ib + s].data();
-                                for (int i = 0; i < 8; ++i) {
-                                    u128 ai = ac[i];
-                                    for (int j = 0; j < 8 - i; ++j)
-                                        lo[i + j] += ai * wc[j];
-                                    for (int j = 8 - i; j < 8; ++j)
-                                        hi[i + j - 8] += ai * wc[j];
-                                }
-                            }
-                        }
-                }
-                for (size_t c = 0; c < n_cells; ++c) {
-                    K0_36 red;
-                    for (int d = 0; d < 7; ++d) {
-                        u64 hr = q36_reduce(hi_blk[c][d]);
-                        red.c[d] = q36_reduce(lo_blk[c][d] + u128(OMEGA36) * u128(hr));
-                    }
-                    red.c[7] = q36_reduce(lo_blk[c][7]);
-                    acc[c] = acc[c] + red;
-                }
-            }
-            for (int col = 0; col < m_cols; ++col)
-                for (int k = 0; k < kb; ++k) {
-                    size_t ib = (size_t(col) * kb + k) * 8;
-                    u64 *dst = parts[tid].data() + (size_t(col) * kb + k) * 64;
-                    for (int s = 0; s < 8; ++s)
-                        std::copy_n(acc[ib + s].c.data(), 8, dst + s * 8);
-                }
-        });
-
-        for (int tid = 0; tid < nt; ++tid)
-            for (size_t i = 0; i < t_out.size(); ++i)
-                t_out[i] = q36_add(t_out[i], parts[tid][i]);
     }
 
-    // The key repeats every 2,048 rings. Both entry points first add the
-    // rings of each residue, `w_fold[(residue * m_cols + col) * 64 + j]`.
-    void commit_folded(const vector<i32> &w_fold, int m_cols, int blk_r, int kb, vector<u64> &t_out) const {
-        const auto &ring = ring36();
-        t_out.assign(size_t(m_cols) * kb * 64, 0ULL);
-        if (!has_apple_amx() || m_cols < 4) {
-            vector<array<K0_36, 8>> a_cache(size_t(kb) * blk_r);
-            par_for(blk_r, [&](int r) {
-                u64 raw64[64];
-                for (int k = 0; k < kb; ++k) {
-                    expand_poly(k, r, raw64);
-                    for (int s = 0; s < 8; ++s)
-                        std::copy_n(raw64 + s * 8, 8, a_cache[size_t(k) * blk_r + r][s].c.data());
-                }
-            });
-            par_for(m_cols, [&](int col) {
-                vector<array<K0_36, 8>> acc(kb);
-                u64 raw64[64];
-                for (int r = 0; r < blk_r; ++r) {
-                    const i32 *src = &w_fold[(size_t(r) * m_cols + col) * 64];
-                    for (int j = 0; j < 64; ++j)
-                        raw64[j] = q36_from_signed(src[j]);
-                    auto slots = ring.poly_to_slots_k0(raw64);
-                    for (int k = 0; k < kb; ++k)
-                        for (int s = 0; s < 8; ++s)
-                            acc[k][s] = acc[k][s] + a_cache[size_t(k) * blk_r + r][s] * slots[s];
-                }
-                for (int k = 0; k < kb; ++k)
-                    for (int s = 0; s < 8; ++s)
-                        std::copy_n(acc[k][s].c.data(), 8, &t_out[(size_t(col) * kb + k) * 64 + s * 8]);
-            });
-            return;
+    // Existing ring-major i32 entry point. Every row is independent.
+    void commit_folded(const vector<i32> &w, int cols, int rows, int kb, vector<u64> &out) const {
+        SPLIFF_CHECK(w.size() == size_t(rows) * cols * 64);
+        out.assign(size_t(cols) * kb * 64, 0);
+        for (int first = 0; first < rows; first += PAGE) {
+            add_scalar_page(first, std::min(PAGE, rows - first), cols, kb, [&](int col, int r, u64 *a) {
+                const i32 *src = &w[(size_t(first + r) * cols + col) * 64];
+                for (int j = 0; j < 64; ++j) a[j] = q36_from_signed(src[j]);
+                return true;
+            }, out);
         }
-
-        vector<u64> a_poly(size_t(kb) * blk_r * 64);
-        par_for(blk_r, [&](int r) {
-            u64 raw64[64];
-            array<K0_36, 8> sl;
-            for (int k = 0; k < kb; ++k) {
-                expand_poly(k, r, raw64);
-                for (int s = 0; s < 8; ++s)
-                    std::copy_n(raw64 + s * 8, 8, sl[s].c.data());
-                ring.k0_slots_to_poly(sl, &a_poly[(size_t(k) * blk_r + r) * 64]);
-            }
-        });
-
-        i32 max_abs = 0;
-        for (i32 v : w_fold)
-            max_abs = std::max(max_abs, std::abs(v));
-        int d_w = (max_abs <= 128) ? 1 : ((max_abs <= 3612) ? 2 : 3);
-        int m_eff = m_cols * d_w;
-
-        constexpr int R_TILE = 4; // K_gemm <= 256 -> 256 * 511 * 128 = 16,744,448 < 2^24!
-        int n_tiles = (blk_r + R_TILE - 1) / R_TILE;
-        int nt = (n_tiles >= 8) ? std::min(12, g_max_threads) : 1;
-        int t_chunk = (n_tiles + nt - 1) / nt;
-        vector<vector<u64>> poly_parts(nt, vector<u64>(size_t(m_cols) * kb * 64, 0ULL));
-
-        par_for(nt, [&](int tid) {
-            int tb0 = tid * t_chunk, tb1 = std::min(n_tiles, tb0 + t_chunk);
-            if (tb0 >= tb1)
-                return;
-            vector<float> m_mat(size_t(kb * 4 * 64) * (R_TILE * 64));
-            vector<float> w_mat(size_t(R_TILE * 64) * m_eff);
-            vector<float> c_mat(size_t(kb * 4 * 64) * m_eff);
-            auto &pp = poly_parts[tid];
-
-            for (int tb = tb0; tb < tb1; ++tb) {
-                int rm0 = tb * R_TILE;
-                int rt_len = std::min(R_TILE, blk_r - rm0);
-                int k_gemm = rt_len * 64;
-
-                for (int k = 0; k < kb; ++k) {
-                    for (int rt = 0; rt < rt_len; ++rt) {
-                        const u64 *ap = &a_poly[(size_t(k) * blk_r + rm0 + rt) * 64];
-                        float al[4][64];
-                        for (int i = 0; i < 64; ++i) {
-                            u64 v = ap[i];
-                            al[0][i] = float(v & 511ULL);
-                            al[1][i] = float((v >> 9) & 511ULL);
-                            al[2][i] = float((v >> 18) & 511ULL);
-                            al[3][i] = float((v >> 27) & 511ULL);
-                        }
-                        for (int l = 0; l < 4; ++l)
-                            for (int d = 0; d < 64; ++d) {
-                                float *mrow = &m_mat[size_t((k * 4 + l) * 64 + d) * k_gemm + rt * 64];
-                                for (int j = 0; j <= d; ++j)
-                                    mrow[j] = al[l][d - j];
-                                for (int j = d + 1; j < 64; ++j)
-                                    mrow[j] = -al[l][d + 64 - j];
-                            }
-                    }
-                }
-
-                if (d_w == 1) {
-                    for (int rt = 0; rt < rt_len; ++rt)
-                        for (int col = 0; col < m_cols; ++col) {
-                            const i32 *src = &w_fold[(size_t(rm0 + rt) * m_cols + col) * 64];
-                            for (int j = 0; j < 64; ++j)
-                                w_mat[size_t(rt * 64 + j) * m_eff + col] = float(src[j]);
-                        }
-                } else {
-                    for (int rt = 0; rt < rt_len; ++rt)
-                        for (int col = 0; col < m_cols; ++col) {
-                            const i32 *src = &w_fold[(size_t(rm0 + rt) * m_cols + col) * 64];
-                            for (int j = 0; j < 64; ++j) {
-                                i8 dig[3];
-                                decomp_base85(src[j], d_w, dig);
-                                float *wdst = &w_mat[size_t(rt * 64 + j) * m_eff + col * d_w];
-                                for (int dl = 0; dl < d_w; ++dl)
-                                    wdst[dl] = float(dig[dl]);
-                            }
-                        }
-                }
-
-                amx_sgemm_row_major(false, false, kb * 4 * 64, m_eff, k_gemm, 1.0f,
-                                    m_mat.data(), k_gemm, w_mat.data(), m_eff, 0.0f,
-                                    c_mat.data(), m_eff);
-
-                constexpr i128 p85_3[3] = {1, 85, 7225};
-                for (int k = 0; k < kb; ++k)
-                    for (int d = 0; d < 64; ++d) {
-                        const float *c0 = &c_mat[size_t((k * 4 + 0) * 64 + d) * m_eff];
-                        const float *c1 = &c_mat[size_t((k * 4 + 1) * 64 + d) * m_eff];
-                        const float *c2 = &c_mat[size_t((k * 4 + 2) * 64 + d) * m_eff];
-                        const float *c3 = &c_mat[size_t((k * 4 + 3) * 64 + d) * m_eff];
-                        if (d_w == 1) {
-                            for (int col = 0; col < m_cols; ++col) {
-                                i64 s = i64(c0[col]) + (i64(c1[col]) << 9) +
-                                        (i64(c2[col]) << 18) + (i64(c3[col]) << 27);
-                                u64 &dst = pp[(size_t(col) * kb + k) * 64 + d];
-                                dst = q36_add(dst, q36_from_signed(s));
-                            }
-                        } else {
-                            for (int col = 0; col < m_cols; ++col) {
-                                i128 tot = 0;
-                                for (int dl = 0; dl < d_w; ++dl) {
-                                    int ec = col * d_w + dl;
-                                    i128 s = i128(i64(c0[ec])) + (i128(i64(c1[ec])) << 9) +
-                                             (i128(i64(c2[ec])) << 18) + (i128(i64(c3[ec])) << 27);
-                                    tot += s * p85_3[dl];
-                                }
-                                u64 &dst = pp[(size_t(col) * kb + k) * 64 + d];
-                                dst = q36_add(dst, q36_from_signed(tot));
-                            }
-                        }
-                    }
-            }
-        });
-
-        vector<u64> poly_tot(size_t(m_cols) * kb * 64, 0ULL);
-        for (int tid = 0; tid < nt; ++tid)
-            for (size_t i = 0; i < poly_tot.size(); ++i)
-                poly_tot[i] = q36_add(poly_tot[i], poly_parts[tid][i]);
-
-        par_for(m_cols * kb, [&](int ck) {
-            auto sl = ring.poly_to_slots_k0(&poly_tot[size_t(ck) * 64]);
-            u64 *dst = &t_out[size_t(ck) * 64];
-            for (int s = 0; s < 8; ++s)
-                std::copy_n(sl[s].c.data(), 8, dst + s * 8);
-        });
     }
 
-    // Columns given one ring at a time: `ring(col, r)` points at 64 digits.
+    // Each SGEMM result contains exactly one ring. Even the sum of
+    // absolute products is at most 64 * 4095 * 42 < 2^24. Accumulate
+    // across rings in signed integers (PAGE * 64 * 42 * 2^36 < 2^56).
+    static_assert(64 * 4095 * 42 < (1 << 24));
+    static void commit_amx(const Page &p, const i8 *w, int n, int cols, vector<i64> &sum) {
+        int nt = std::min(g_max_threads, n);
+        vector<vector<i64>> parts(nt, vector<i64>(sum.size()));
+        par_for(nt, [&](int tid) {
+            int width = cols * 8;
+            vector<float> b(size_t(width) * 64), c(size_t(width) * p.kb * 24);
+            for (int r = n * tid / nt; r < n * (tid + 1) / nt; ++r) {
+                for (int col = 0; col < cols; ++col) {
+                    const i8 *src = w + (size_t(r) * cols + col) * 64;
+                    float shifted[128];
+                    for (int j = 0; j < 64; ++j) {
+                        shifted[j] = float(src[j]);
+                        shifted[64 + j] = -shifted[j];
+                    }
+                    for (int h = 0; h < 8; ++h)
+                        std::copy_n(shifted + 8 * h, 64, &b[(col * 8 + h) * 64]);
+                }
+                amx_sgemm_row_major(false, true, p.kb * 24, width, 64, 1.0f,
+                                    &p.limbs[size_t(r) * p.kb * 24 * 64], 64,
+                                    b.data(), 64, 0.0f, c.data(), width);
+                for (int k = 0; k < p.kb; ++k)
+                    for (int d = 0; d < 8; ++d) {
+                        const float *v = &c[(k * 24 + d) * width];
+                        i64 *dst = &parts[tid][(k * 8 + d) * width];
+                        for (int i = 0; i < width; ++i)
+                            dst[i] += i64(v[i]) + 4096 * i64(v[i + width * 8]) +
+                                      16777216 * i64(v[i + width * 16]);
+                    }
+            }
+        });
+        for (auto &part : parts)
+            for (size_t i = 0; i < sum.size(); ++i)
+                sum[i] += part[i];
+    }
+
+#ifdef SPLIFF_ENABLE_METAL
+    static void commit_metal(const Page &p, const SharedBuf<i8> &w, int n, int cols, vector<i64> &sum) {
+        auto &ctx = metal_ctx();
+        constexpr int segment = 32;
+        int groups = (n + segment - 1) / segment;
+        SharedBuf<i64> parts(sum.size() * groups, true);
+        @autoreleasepool {
+            id<MTLCommandBuffer> cb = [ctx.queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            u32 cfg[4] = {u32(n), u32(cols), u32(p.kb), segment};
+            [enc setComputePipelineState:ctx.pipeline("commit_r36")];
+            [enc setBuffer:w.mtl offset:0 atIndex:0];
+            [enc setBuffer:p.limbs.mtl offset:0 atIndex:1];
+            [enc setBuffer:parts.mtl offset:0 atIndex:2];
+            [enc setBytes:cfg length:sizeof(cfg) atIndex:10];
+            [enc dispatchThreadgroups:MTLSizeMake(cols, p.kb, groups)
+                threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            SPLIFF_CHECK(cb.status == MTLCommandBufferStatusCompleted);
+        }
+        for (int g = 0; g < groups; ++g)
+            for (size_t i = 0; i < sum.size(); ++i)
+                sum[i] += parts[g * sum.size() + i];
+    }
+#endif
+
     template <class RingFn>
     void commit_rings(RingFn &&ring, int m_cols, int r_col, int kb, vector<u64> &t_out) const {
-        int blk_r = std::min(r_col, SHARED_BLK_RINGS);
-        vector<i32> w_fold(size_t(blk_r) * m_cols * 64, 0);
-        par_for(m_cols, [&](int col) {
-            for (int r = 0; r < r_col; ++r) {
-                const i8 *src = ring(col, r);
-                i32 *dst = &w_fold[(size_t(r & (SHARED_BLK_RINGS - 1)) * m_cols + col) * 64];
-                for (int j = 0; j < 64; ++j)
-                    dst[j] += i32(src[j]);
+        size_t size = size_t(m_cols) * kb * 64;
+        t_out.assign(size, 0);
+        vector<u64> poly(size);
+        bool gpu = false;
+#ifdef SPLIFF_ENABLE_METAL
+        gpu = use_metal && metal_ctx().dev && m_cols >= 4 && r_col >= 128;
+#endif
+        SharedBuf<i8> w(size_t(std::min(PAGE, r_col)) * m_cols * 64, gpu);
+        vector<i64> sum(size);
+        for (int first = 0; first < r_col; first += PAGE) {
+            int n = std::min(PAGE, r_col - first);
+            std::atomic<bool> wide{false};
+            par_for(n, [&](int r) {
+                for (int col = 0; col < m_cols; ++col) {
+                    i8 *dst = &w[(size_t(r) * m_cols + col) * 64];
+                    if constexpr (std::is_invocable_v<RingFn, int, int, i8 *>)
+                        ring(col, first + r, dst);
+                    else
+                        std::copy_n(ring(col, first + r), 64, dst);
+                    bool outside = false;
+                    for (int j = 0; j < 64; ++j)
+                        outside |= dst[j] < -42 || dst[j] > 42;
+                    if (outside) wide.store(true, std::memory_order_relaxed);
+                }
+            });
+            if (wide || !has_apple_amx()) {
+                // Arbitrary signed byte inputs do not have the 42 bound.
+                add_scalar_page(first, n, m_cols, kb, [&](int col, int r, u64 *a) {
+                    const i8 *src = &w[(size_t(r) * m_cols + col) * 64];
+                    for (int j = 0; j < 64; ++j) a[j] = q36_from_signed(src[j]);
+                    return true;
+                }, t_out);
+                continue;
+            }
+            auto p = page(first, n, kb);
+            prepare_limbs(*p);
+            std::fill(sum.begin(), sum.end(), 0);
+#ifdef SPLIFF_ENABLE_METAL
+            if (gpu && p->limbs.mtl)
+                commit_metal(*p, w, n, m_cols, sum);
+            else
+#endif
+                commit_amx(*p, w.p, n, m_cols, sum);
+            par_for(m_cols * kb, [&](int ck) {
+                int col = ck / kb, k = ck % kb;
+                for (int d = 0; d < 64; ++d) {
+                    i64 v = sum[((k * 8 + d % 8) * m_cols + col) * 8 + d / 8];
+                    auto &x = poly[ck * 64 + d];
+                    x = q36_add(x, q36_from_signed(v));
+                }
+            });
+        }
+        par_for(m_cols * kb, [&](int ck) {
+            auto sl = ring36().poly_to_slots_k0(&poly[size_t(ck) * 64]);
+            for (int j = 0; j < 64; ++j) {
+                auto &dst = t_out[ck * 64 + j];
+                dst = q36_add(dst, sl[j / 8].c[j % 8]);
             }
         });
-        commit_folded(w_fold, m_cols, blk_r, kb, t_out);
     }
 
-    // Bit-Exact Apple AMX (`cblas_sgemm`) Negacyclic `R_36` Commitment:
-    //   Uses `Psi(a_poly * w_poly) == A_slots * Psi(w_poly)` over `R_36 = Z_{Q36}[X]/(X^64 + 1)`,
-    //   splitting 36-bit `a_poly` coefficients into 4 unsigned 9-bit limbs `[0, 511]` in 4-ring
-    //   (`K_gemm = 256`) tiles: max partial sum `256 * 511 * 128 = 16,744,448 < 16,777,216 = 2^24`
-    //   (100% bit-exact IEEE-754 FP32 mantissa!).
     template <class T_in>
     void commit_cols_fast_slots(const T_in &w, size_t w_len, int m_cols, int r_col, int kb,
                                 vector<u64> &t_out, size_t w_offset = 0) const {
-        using ElemT = std::decay_t<decltype(w[0])>;
-        if constexpr (has_apple_amx() && sizeof(ElemT) == 1) {
-            if (m_cols >= 4 && r_col > 0) {
-                int blk_r = std::min(r_col, SHARED_BLK_RINGS);
-                vector<i32> w_fold(size_t(blk_r) * m_cols * 64, 0);
-                par_for(blk_r, [&](int rm) {
-                    for (int col = 0; col < m_cols; ++col) {
-                        i32 *dst = &w_fold[(size_t(rm) * m_cols + col) * 64];
-                        for (int r = rm; r < r_col; r += SHARED_BLK_RINGS) {
-                            size_t base = (size_t(col) * r_col + r) * 64;
-                            for (int j = 0; j < 64; ++j)
-                                if (base + j < w_len)
-                                    dst[j] += i32(w[w_offset + base + j]);
-                        }
-                    }
-                });
-                commit_folded(w_fold, m_cols, blk_r, kb, t_out);
+        if constexpr (std::is_same_v<std::decay_t<decltype(w[0])>, i8>) {
+            if (m_cols >= 4) {
+                commit_rings([&](int col, int r, i8 *dst) {
+                    size_t base = (size_t(col) * r_col + r) * 64;
+                    size_t count = base < w_len ? std::min<size_t>(64, w_len - base) : 0;
+                    for (size_t j = 0; j < count; ++j) dst[j] = w[w_offset + base + j];
+                    std::fill(dst + count, dst + 64, i8(0));
+                }, m_cols, r_col, kb, t_out);
                 return;
             }
         }
-        commit_cols_scalar_ref(w, w_len, m_cols, r_col, kb, t_out, w_offset, true);
+        commit_cols_scalar_ref(w, w_len, m_cols, r_col, kb, t_out, w_offset);
     }
 
-    // Prover adjoint vector `q_vec[r * 8 + s]` (`K0_36`) — expands at most `2,048` rings (`< 0.35 ms`!):
-    // One period of the functional: ring `r` takes entry `r & 2,047`.
     vector<array<K0_36, 8>> slot_functional_base(int r_col, int kb, const vector<array<K0_36, 8>> &alpha_ks,
                                                  K0_36 col_weight = K0_36::one()) const {
-        int blk_r = std::min(r_col, SHARED_BLK_RINGS);
-        vector<array<K0_36, 8>> base_q(blk_r);
-        par_for(blk_r, [&](int r) {
-            u64 raw64[64];
-            array<K0_36, 8> sum_s;
-            sum_s.fill(K0_36::zero());
-            for (int k = 0; k < kb; ++k) {
-                expand_poly(k, r, raw64);
-                for (int s = 0; s < 8; ++s) {
-                    K0_36 aks;
-                    std::copy_n(raw64 + s * 8, 8, aks.c.data());
-                    sum_s[s] = sum_s[s] + alpha_ks[k][s] * aks;
-                }
-            }
-            for (int s = 0; s < 8; ++s)
-                base_q[r][s] = col_weight * sum_s[s];
-        });
+        vector<Slots> base_q(r_col);
+        for (int first = 0; first < r_col; first += PAGE) {
+            int n = std::min(PAGE, r_col - first);
+            auto p = page(first, n, kb);
+            par_for(n, [&](int r) {
+                auto &sum = base_q[first + r];
+                for (int k = 0; k < kb; ++k)
+                    for (int s = 0; s < 8; ++s)
+                        sum[s] = sum[s] + alpha_ks[k][s] * p->slots[r * kb + k][s];
+                if (col_weight != K0_36::one())
+                    for (auto &v : sum) v = col_weight * v;
+            });
+        }
         return base_q;
     }
     void build_slot_functional(int r_col, int kb, const vector<array<K0_36, 8>> &alpha_ks,
                                auto &&q_slots_out /* [r_col * 8] */, K0_36 col_weight = K0_36::one()) const {
         auto base_q = slot_functional_base(r_col, kb, alpha_ks, col_weight);
         par_for(r_col, [&](int r) {
-            const auto &bq = base_q[r & (SHARED_BLK_RINGS - 1)];
+            const auto &bq = base_q[r];
             for (int s = 0; s < 8; ++s)
                 q_slots_out[size_t(r) * 8 + s] = q_slots_out[size_t(r) * 8 + s] + bq[s];
         });
     }
 
-    // Sublinear Slot-Space Verifier Contraction (`<= 2,048` rings expanded = `< 0.35 ms` on 1 CPU thread!!):
+    // Contract the same absolute ring indices used in the commitment.
     K0_36 contract_verifier_fast_slots(int r_col, int kb, const K0_36 *eq_r, const K0_36 *eq_slot8,
                                        const vector<array<K0_36, 8>> &alpha_ks) const {
-        int blk_r = std::min(r_col, SHARED_BLK_RINGS);
-        vector<K0_36> eq_folded(blk_r, K0_36::zero());
-        for (int r = 0; r < r_col; ++r) {
-            int rm = r & (SHARED_BLK_RINGS - 1);
-            eq_folded[rm] = eq_folded[rm] + eq_r[r];
-        }
-
         vector<array<K0_36, 8>> w_ks(kb);
         for (int k = 0; k < kb; ++k)
             for (int s = 0; s < 8; ++s)
                 w_ks[k][s] = alpha_ks[k][s] * eq_slot8[s];
 
-        int nt = (blk_r >= 512) ? std::min(12, g_max_threads) : 1;
+        int nt = (r_col >= 256) ? std::min(12, g_max_threads) : 1;
         vector<K0_36> parts(nt, K0_36::zero());
-        int chunk = (blk_r + nt - 1) / nt;
+        int chunk = (r_col + nt - 1) / nt;
 
         par_for(nt, [&](int tid) {
-            int r0 = tid * chunk, r1 = std::min(blk_r, r0 + chunk);
+            int r0 = tid * chunk, r1 = std::min(r_col, r0 + chunk);
             K0_36 acc = K0_36::zero();
             u64 raw64[64];
             for (int r = r0; r < r1; ++r) {
@@ -582,7 +511,7 @@ struct StreamMatrix36 {
                     r_sum.c[d] = q36_reduce(lo[d] + u128(OMEGA36) * u128(hr));
                 }
                 r_sum.c[7] = q36_reduce(lo[7]);
-                acc = acc + eq_folded[r] * r_sum;
+                acc = acc + eq_r[r] * r_sum;
             }
             parts[tid] = acc;
         });

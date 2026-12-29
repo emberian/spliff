@@ -291,7 +291,7 @@ struct StreamedRelation {
         return {s.Rank, s.K, s.T, s.B_blks, s.R, s.m_padded, s.K * s.K + bus.entries(s.K)};
     }
     OuterCascadeSpec spec() const {
-        auto sp = make_planar_cascade_spec(layout(), shape.K);
+        auto sp = make_planar_cascade_spec(layout(), shape.K, shape.bits + 1, 2);
         sp.kb_leaf = 20;
         return sp;
     }

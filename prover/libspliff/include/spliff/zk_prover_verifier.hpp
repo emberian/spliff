@@ -31,14 +31,15 @@ struct ProverWorkspace {
     explicit ProverWorkspace(const StreamedRelation &rel, bool metal = false)
         : cone(rel.descriptor), shape(rel.shape), use_metal(metal),
           b4_key(shape.Rank, metal), bin1_key(metal),
-          spec_spliff(rel.spec()), pk_spliff(spec_spliff.steps.size()), pk_fastbool(0), relation(&rel) {}
+          spec_spliff(rel.spec()), pk_spliff(spec_spliff.steps.size(), metal), pk_fastbool(0), relation(&rel) {}
 
     ProverWorkspace(const ConeDesc &c, int arity_k, int total_instances, bool metal)
         : cone(c), shape(c, arity_k, total_instances), use_metal(metal),
           b4_key(shape.Rank, metal), bin1_key(metal),
-          spec_spliff(make_planar_cascade_spec(PlanarHop0Layout(shape, 0), arity_k)),
-          spec_fastbool(make_planar_cascade_spec(PlanarHop0Layout(shape, 1), arity_k)),
-          pk_spliff(spec_spliff.steps.size()), pk_fastbool(spec_fastbool.steps.size()) {}
+          spec_spliff(make_planar_cascade_spec(PlanarHop0Layout(shape, 0), arity_k, shape.bits + 1, 2)),
+          spec_fastbool(make_planar_cascade_spec(PlanarHop0Layout(shape, 1), arity_k,
+                                                shape.bits + std::countr_zero(unsigned(arity_k)) + 1, 3)),
+          pk_spliff(spec_spliff.steps.size(), metal), pk_fastbool(spec_fastbool.steps.size(), metal) {}
 };
 
 inline void split_fp3_6limbs(Fp3 f, i64 *out6) {
@@ -47,6 +48,32 @@ inline void split_fp3_6limbs(Fp3 f, i64 *out6) {
         out6[2 * i + 0] = i64(c3[i] & 0x7fffffffULL);
         out6[2 * i + 1] = i64(c3[i] >> 31);
     }
+}
+
+inline vector<i8> commit_libra_bank(const PlanarLibraBankLayout &bank, const OuterPublicKeys &pk,
+                                     const LibraMaskFp3 &s1, const vector<LibraMaskK0> &masks,
+                                     const array<u8, 32> &seed, array<u64, 10 * 64> &root) {
+    SPLIFF_CHECK(bank.s1_rings == bank.coeff_rings(s1.n_vars, s1.max_deg));
+    vector<i8> digits(size_t(bank.total()) * 64);
+    vector<i64> limbs(size_t(bank.s1_rings / 5) * 64);
+    for (int v = 0; v < s1.n_vars; ++v)
+        for (int deg = 0; deg <= s1.max_deg; ++deg)
+            split_fp3_6limbs(s1.coeffs[v][deg], &limbs[(v * (s1.max_deg + 1) + deg) * 6]);
+    for (int blk = 0; blk < bank.s1_rings / 5; ++blk)
+        pack_ring_planar_i64(&limbs[blk * 64], 5, &digits[size_t(blk * 5) * 64]);
+    bank.pack(masks, digits);
+    Hash hul(PC_WIRE_PREFIX "/ulibra_lhl/v3");
+    hul.bytes(seed.data(), seed.size());
+    vector<u32> rnd(bank.R_ULIB_LHL * 64);
+    hul.get(rnd.data(), rnd.size() * sizeof(u32), 0);
+    for (size_t j = 0; j < rnd.size(); ++j)
+        digits[size_t(bank.blind_offset()) * 64 + j] = i8(int(rnd[j] % 85) - 42);
+    pack_otp_7coords_planar(hul, &digits[size_t(bank.otp_offset()) * 64]);
+    vector<u64> image;
+    pk.root_ulibra.commit_cols_fast_slots(digits, size_t(bank.committed()) * 64,
+                                         1, bank.committed(), 10, image);
+    std::copy_n(image.begin(), root.size(), root.begin());
+    return digits;
 }
 
 inline void compute_disjoint_mask_coeffs(std::span<const Fp3> r_s1, Fp3 &r_top_out,
@@ -152,32 +179,7 @@ inline SuccinctProofWire prove_cone_zk(
         libras_k0[st] = LibraMaskK0(nv, zk_seed, int(100 + st));
     }
 
-    // Build `ulibra_planar` (`389` rings: `374` committed in `u_libra` + `15` exact radix-4 carry rings filled post-S1):
-    vector<i8> ulibra_planar(size_t(PlanarLibraBankLayout::TOTAL_BANK_RINGS) * 64, 0);
-    vector<i64> s1_coeff_limbs(768, 0LL); // 32 vars * 4 degs * 6 limbs
-    for (int v = 0; v < n_s1_rounds; ++v)
-        for (int deg = 0; deg <= s1_deg; ++deg)
-            split_fp3_6limbs(libra_s1.coeffs[v][deg], &s1_coeff_limbs[(v * 4 + deg) * 6]);
-    for (int blk = 0; blk < 12; ++blk)
-        pack_ring_planar_i64(&s1_coeff_limbs[blk * 64], 5, &ulibra_planar[size_t(blk * 5) * 64]);
-
-    PlanarLibraBankLayout::pack_masks(libras_k0, ulibra_planar);
-    {
-        Hash hul(PC_WIRE_PREFIX "/ulibra_lhl/v3");
-        hul.bytes(zk_seed.data(), 32);
-        vector<u32> rnd(PlanarLibraBankLayout::R_ULIB_LHL * 64);
-        hul.get(rnd.data(), rnd.size() * sizeof(u32), 0);
-        int bl0 = PlanarLibraBankLayout::OFF_ULIB_BLIND;
-        for (size_t j = 0; j < rnd.size(); ++j)
-            ulibra_planar[size_t(bl0) * 64 + j] = i8(int(rnd[j] % 85) - 42);
-        pack_otp_7coords_planar(hul, &ulibra_planar[size_t(PlanarLibraBankLayout::OFF_ULIB_OTP) * 64]);
-
-        vector<u64> ul_v;
-        pk.root_ulibra.commit_cols_fast_slots(ulibra_planar.data(),
-                                              size_t(PlanarLibraBankLayout::U_LIBRA_RINGS) * 64, 1,
-                                              PlanarLibraBankLayout::U_LIBRA_RINGS, 10, ul_v);
-        std::copy_n(ul_v.begin(), 10 * 64, proof.u_libra.begin());
-    }
+    auto ulibra_planar = commit_libra_bank(spec.bank, pk, libra_s1, libras_k0, zk_seed, proof.u_libra);
 
     Fp3 mask_P, mask_Q;
     {
@@ -320,19 +322,7 @@ inline SuccinctProofWire prove_cone_zk(
         for (int gb = 0; gb < n_g_blocks64; ++gb)
             pack_ring_planar_i64(&g_flat[gb * 64], 5, &w0_planar[size_t(g_ring0 + gb * 5) * 64]);
 
-        Hash hu2(PC_WIRE_PREFIX "/u2_lhl/v3");
-        hu2.bytes(zk_seed.data(), 32);
-        vector<u32> rnd(PlanarHop0Layout::R_ROOT_BLIND * 64);
-        hu2.get(rnd.data(), rnd.size() * sizeof(u32), 0);
-        int bl_start = h0.r_u2_start + h0.r_u2_y + h0.r_u2_g;
-        for (size_t j = 0; j < rnd.size(); ++j)
-            w0_planar[size_t(bl_start) * 64 + j] = i8(int(rnd[j] % 85) - 42);
-        pack_otp_7coords_planar(hu2, &w0_planar[size_t(bl_start + PlanarHop0Layout::R_ROOT_BLIND) * 64]);
-
-        vector<u64> u2_v;
-        pk.root_u2.commit_cols_fast_slots(w0_planar, size_t(h0.r_u2_tot) * 64, 1, h0.r_u2_tot, 6,
-                                          u2_v, size_t(h0.r_u2_start) * 64);
-        std::copy_n(u2_v.begin(), 6 * 64, proof.u2_post_j.begin());
+        commit_u2_planar(h0, pk, zk_seed, w0_planar, proof.u2_post_j);
     };
 
     Int8Folder folder(K, T, sh.m_padded, ws.use_metal);
@@ -1155,8 +1145,8 @@ inline SuccinctProofWire prove_cone_zk(
     }
     Fp3 exp_lib = running_s1 - e_end_mult * proof.stage1_end.prod();
     SPLIFF_CHECK(libra_s1.eval_at_point(r_s1) == exp_lib);
-    pack_libra_s1_exact_carries(r_s1, s1_deg, s1_coeff_limbs, ulibra_planar.data(), exp_lib,
-                                &ulibra_planar[size_t(PlanarLibraBankLayout::OFF_S1_QUO) * 64]);
+    pack_libra_s1_exact_carries(r_s1, s1_deg, {}, ulibra_planar.data(), exp_lib,
+                                &ulibra_planar[size_t(spec.bank.committed()) * 64]);
 
     // 6. Fast Kronecker Reverse-DAG `L_inst^T` Adjoint Tie (`< 0.12 ms`!):
     vector<i64> sigma_t(T, 0LL);
@@ -1264,8 +1254,9 @@ struct VerifierWorkspace {
     VerifierWorkspace(const ConeDesc &c, int arity_k, int total_instances)
         : cone(c), shape(c, arity_k, total_instances),
           b4_key(shape.Rank, false), bin1_key(false),
-          spec_spliff(make_planar_cascade_spec(PlanarHop0Layout(shape, 0), arity_k)),
-          spec_fastbool(make_planar_cascade_spec(PlanarHop0Layout(shape, 1), arity_k)),
+          spec_spliff(make_planar_cascade_spec(PlanarHop0Layout(shape, 0), arity_k, shape.bits + 1, 2)),
+          spec_fastbool(make_planar_cascade_spec(PlanarHop0Layout(shape, 1), arity_k,
+                                                shape.bits + std::countr_zero(unsigned(arity_k)) + 1, 3)),
           pk_spliff(spec_spliff.steps.size()), pk_fastbool(spec_fastbool.steps.size()) {}
 };
 
