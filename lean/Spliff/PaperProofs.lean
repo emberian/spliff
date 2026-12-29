@@ -7,7 +7,7 @@ import Spliff.OuterCascade
 
 Machine-checks every theorem, probability/tail bound, ring-splitting criterion, and algebraic
 derivation from the manuscript sections (`04_gram_folding.tex`, `05_closure.tex`, and `A_proofs.tex`)
-in zero-Mathlib Lean 4.37.1 (`0` axioms beyond Lean's standard three, `0` opaque constants):
+in stdlib-only Lean 4.37.1 (`0` axioms beyond Lean's standard three, `0` opaque constants):
 
 1. **Theorem 3 (`thm:knowledge`, `A_proofs.tex`) — Expected-Call Fiber Resampling, Modal Pre-`J`
    Rational Reference & Cauchy–Schwarz `K * sqrt(Adv_uniq) + Adv_cons` Reduction**:
@@ -44,7 +44,6 @@ open PositiveConeGram.Composition
 open PositiveConeGram.TopLevel
 open PositiveConeGram.SecurityReduction
 open PositiveConeGram.GameExtractor
-open Lean.Grind
 
 /-! ## 0. Exact `Frac` & Finite-Sum Algebra Helpers -/
 
@@ -1609,7 +1608,7 @@ theorem expPoly_seven_one_ge : Frac.ofDiv 685 252 ≤ expPoly 7 (1 : Frac) := by
 
 /-- **Exact Central-Binomial Convolution Identity (`central_binom_conv_eq_pow4`)**:
 `∑_{i = 0}^m C(2i, i) * C(2(m - i), m - i) = 4^m` for all `m : Nat`, proved by elementary
-reversal-symmetry recurrence `2 * m * S(m) = 8 * m * S(m - 1)` without real analysis or Mathlib. -/
+reversal-symmetry recurrence `2 * m * S(m) = 8 * m * S(m - 1)` without real analysis or external libraries. -/
 theorem central_binom_conv_eq_pow4 : ∀ m : Nat,
     sumNat (m + 1) (fun i => binomPascal (2 * i) i * binomPascal (2 * (m - i)) (m - i)) = 4 ^ m
   | 0 => by simp [sumNat, binomPascal]
@@ -3511,6 +3510,13 @@ theorem lyubashevsky_rejection_hvzk_and_tail_lt_two_neg_100
 
 /-! ## 4. Lyubashevsky–Seiler Partially-Splitting Single-Column Leaf Unit Invertibility (`05_closure.tex`) -/
 
+open Lean.Grind
+
+private theorem fin_mul_comm {q : Nat} (a b : Fin q) : a * b = b * a := by
+  apply Fin.ext
+  change (a.val * b.val) % q = (b.val * a.val) % q
+  rw [Nat.mul_comm]
+
 /-- The 31-bit Lyubashevsky–Seiler prime `p_LS = 2^31 - 399 = 2,147,483,249` (`p_LS % 32 = 17`). -/
 def pLS : Nat := 2 ^ 31 - 399
 
@@ -3781,7 +3787,7 @@ theorem lucas_fermat_and_prime (q g : Nat) [NeZero q] (l : List (Nat × Nat))
         have h1 := congrArg (fun z : Fin q => z * (fk ^ (q - 2))) hprod0
         simp only [Semiring.zero_mul] at h1
         have hfk1 : fk * (fk ^ (q - 2)) = 1 := by
-          rw [Semiring.mul_comm, ← Semiring.pow_succ, show q - 2 + 1 = q - 1 by omega]
+          rw [fin_mul_comm, ← Semiring.pow_succ, show q - 2 + 1 = q - 1 by omega]
           exact hFermat fk hfk0
         rw [Semiring.mul_assoc, hfk1, Semiring.mul_one] at h1
         exact hfd0 h1
@@ -3800,7 +3806,7 @@ theorem invFq_spec (q : Nat) [NeZero q] (hq1 : 2 < q) (hq64 : q - 1 < 2 ^ 64)
   have hl : invFq q a * a = 1 := by
     rw [e, ← Semiring.pow_succ, show q - 2 + 1 = q - 1 by omega]
     exact hFermat a ha
-  exact ⟨hl, by rw [Semiring.mul_comm, hl]⟩
+  exact ⟨hl, by rw [fin_mul_comm, hl]⟩
 
 /-- Quadratic nonresidue criterion: if `q` is an odd prime (`2 < q`, `q % 2 = 1`) and
     `z^{(q - 1) / 2} ≠ 1`, then `x * x ≠ z` for every `x : Fin q`! -/
@@ -3897,6 +3903,10 @@ theorem int_sq_eq_two_sq_zero (x y : Int) (h : x * x = 2 * (y * y)) :
       have ⟨hbZ, _⟩ := ih (b.natAbs + a1.natAbs) hlt b a1 (Nat.le_refl _) hbEq
       exact hb0 hbZ
 
+private theorem int_sq_eq_sq_factor (X Y : Int) (h : X * X = Y * Y) :
+    (X - Y) * (X + Y) = 0 := by
+  grind only
+
 /-- **Exact Bounds & Non-Vanishing of the 8-Degree Negacyclic Norm (`norm8Int_pos_and_upper_bound`)**:
 For every `a ∈ ℤ[Y]/(Y^8 + 1)` and coefficient bound `B : Nat` (`∀ i : Fin 8, |a i| ≤ B`):
 1. Every non-constant coefficient of `norm8ChainPoly a` is identically `0` over `ℤ`,
@@ -3917,63 +3927,64 @@ theorem norm8Int_pos_and_upper_bound (a : Poly8Int) (B : Nat)
   let p2 := mulPoly8Int p1 (galPoly8Int p1 7)
   let p3 := norm8ChainPoly a
   have hp1_0 : p1 ⟨0, by decide⟩ = a0*a0 + a1*a1 + a2*a2 + a3*a3 + a4*a4 + a5*a5 + a6*a6 + a7*a7 := by
-    dsimp only [p1, mulPoly8Int, galPoly8Int, sumR, a0, a1, a2, a3, a4, a5, a6, a7]; grind only
+    simp (config := { decide := true }) only [p1, mulPoly8Int, galPoly8Int, sumR]; grind only
   have hp1_1 : p1 ⟨1, by decide⟩ = a1*a0 + a2*a1 + a3*a2 + a4*a3 + a5*a4 + a6*a5 + a7*a6 - a0*a7 := by
-    dsimp only [p1, mulPoly8Int, galPoly8Int, sumR, a0, a1, a2, a3, a4, a5, a6, a7]; grind only
+    simp (config := { decide := true }) only [p1, mulPoly8Int, galPoly8Int, sumR]; grind only
   have hp1_2 : p1 ⟨2, by decide⟩ = a2*a0 + a3*a1 + a4*a2 + a5*a3 + a6*a4 + a7*a5 - a0*a6 - a1*a7 := by
-    dsimp only [p1, mulPoly8Int, galPoly8Int, sumR, a0, a1, a2, a3, a4, a5, a6, a7]; grind only
+    simp (config := { decide := true }) only [p1, mulPoly8Int, galPoly8Int, sumR]; grind only
   have hp1_3 : p1 ⟨3, by decide⟩ = a3*a0 + a4*a1 + a5*a2 + a6*a3 + a7*a4 - a0*a5 - a1*a6 - a2*a7 := by
-    dsimp only [p1, mulPoly8Int, galPoly8Int, sumR, a0, a1, a2, a3, a4, a5, a6, a7]; grind only
+    simp (config := { decide := true }) only [p1, mulPoly8Int, galPoly8Int, sumR]; grind only
   have hp1_4 : p1 ⟨4, by decide⟩ = 0 := by
-    dsimp only [p1, mulPoly8Int, galPoly8Int, sumR, a0, a1, a2, a3, a4, a5, a6, a7]; grind only
+    simp (config := { decide := true }) only [p1, mulPoly8Int, galPoly8Int, sumR]; grind only
   have hp1_5 : p1 ⟨5, by decide⟩ = -(p1 ⟨3, by decide⟩) := by
-    rw [hp1_3]; dsimp only [p1, mulPoly8Int, galPoly8Int, sumR, a0, a1, a2, a3, a4, a5, a6, a7]; grind only
+    rw [hp1_3]; simp (config := { decide := true }) only [p1, mulPoly8Int, galPoly8Int, sumR]; grind only
   have hp1_6 : p1 ⟨6, by decide⟩ = -(p1 ⟨2, by decide⟩) := by
-    rw [hp1_2]; dsimp only [p1, mulPoly8Int, galPoly8Int, sumR, a0, a1, a2, a3, a4, a5, a6, a7]; grind only
+    rw [hp1_2]; simp (config := { decide := true }) only [p1, mulPoly8Int, galPoly8Int, sumR]; grind only
   have hp1_7 : p1 ⟨7, by decide⟩ = -(p1 ⟨1, by decide⟩) := by
-    rw [hp1_1]; dsimp only [p1, mulPoly8Int, galPoly8Int, sumR, a0, a1, a2, a3, a4, a5, a6, a7]; grind only
+    rw [hp1_1]; simp (config := { decide := true }) only [p1, mulPoly8Int, galPoly8Int, sumR]; grind only
   let b0 := p1 ⟨0, by decide⟩
   let b1 := p1 ⟨1, by decide⟩
   let b2 := p1 ⟨2, by decide⟩
   let b3 := p1 ⟨3, by decide⟩
-  have hp2_0 : p2 ⟨0, by decide⟩ = b0*b0 + 2*b2*b2 - 2*b1*b1 - 2*b3*b3 := by
-    dsimp only [p2, mulPoly8Int, galPoly8Int, sumR]
-    rw [hp1_4, hp1_5, hp1_6, hp1_7]; dsimp only [b0, b1, b2, b3]; grind only
+  have hp2_0 : p2 ⟨0, by decide⟩ = b0*b0 + 2*(b2*b2) - 2*(b1*b1) - 2*(b3*b3) := by
+    simp (config := { decide := true }) only [p2, mulPoly8Int, galPoly8Int, sumR]
+    rw [hp1_4, hp1_5, hp1_6, hp1_7]; grind only
   have hp2_1 : p2 ⟨1, by decide⟩ = 0 := by
-    dsimp only [p2, mulPoly8Int, galPoly8Int, sumR]
-    rw [hp1_4, hp1_5, hp1_6, hp1_7]; dsimp only [b0, b1, b2, b3]; grind only
-  have hp2_2 : p2 ⟨2, by decide⟩ = 2*b0*b2 - b1*b1 - 2*b1*b3 + b3*b3 := by
-    dsimp only [p2, mulPoly8Int, galPoly8Int, sumR]
-    rw [hp1_4, hp1_5, hp1_6, hp1_7]; dsimp only [b0, b1, b2, b3]; grind only
+    simp (config := { decide := true }) only [p2, mulPoly8Int, galPoly8Int, sumR]
+    rw [hp1_4, hp1_5, hp1_6, hp1_7]; grind only
+  have hp2_2 : p2 ⟨2, by decide⟩ = 2*(b0*b2) - b1*b1 - 2*(b1*b3) + b3*b3 := by
+    simp (config := { decide := true }) only [p2, mulPoly8Int, galPoly8Int, sumR]
+    rw [hp1_4, hp1_5, hp1_6, hp1_7]; grind only
   have hp2_3 : p2 ⟨3, by decide⟩ = 0 := by
-    dsimp only [p2, mulPoly8Int, galPoly8Int, sumR]
-    rw [hp1_4, hp1_5, hp1_6, hp1_7]; dsimp only [b0, b1, b2, b3]; grind only
+    simp (config := { decide := true }) only [p2, mulPoly8Int, galPoly8Int, sumR]
+    rw [hp1_4, hp1_5, hp1_6, hp1_7]; grind only
   have hp2_4 : p2 ⟨4, by decide⟩ = 0 := by
-    dsimp only [p2, mulPoly8Int, galPoly8Int, sumR]
-    rw [hp1_4, hp1_5, hp1_6, hp1_7]; dsimp only [b0, b1, b2, b3]; grind only
+    simp (config := { decide := true }) only [p2, mulPoly8Int, galPoly8Int, sumR]
+    rw [hp1_4, hp1_5, hp1_6, hp1_7]; grind only
   have hp2_5 : p2 ⟨5, by decide⟩ = 0 := by
-    dsimp only [p2, mulPoly8Int, galPoly8Int, sumR]
-    rw [hp1_4, hp1_5, hp1_6, hp1_7]; dsimp only [b0, b1, b2, b3]; grind only
+    simp (config := { decide := true }) only [p2, mulPoly8Int, galPoly8Int, sumR]
+    rw [hp1_4, hp1_5, hp1_6, hp1_7]; grind only
   have hp2_6 : p2 ⟨6, by decide⟩ = -(p2 ⟨2, by decide⟩) := by
-    rw [hp2_2]; dsimp only [p2, mulPoly8Int, galPoly8Int, sumR]
-    rw [hp1_4, hp1_5, hp1_6, hp1_7]; dsimp only [b0, b1, b2, b3]; grind only
+    rw [hp2_2]; simp (config := { decide := true }) only [p2, mulPoly8Int, galPoly8Int, sumR]
+    rw [hp1_4, hp1_5, hp1_6, hp1_7]; grind only
   have hp2_7 : p2 ⟨7, by decide⟩ = 0 := by
-    dsimp only [p2, mulPoly8Int, galPoly8Int, sumR]
-    rw [hp1_4, hp1_5, hp1_6, hp1_7]; dsimp only [b0, b1, b2, b3]; grind only
+    simp (config := { decide := true }) only [p2, mulPoly8Int, galPoly8Int, sumR]
+    rw [hp1_4, hp1_5, hp1_6, hp1_7]; grind only
   let c0 := p2 ⟨0, by decide⟩
   let c2 := p2 ⟨2, by decide⟩
-  have hp3_0 : norm8Int a = c0*c0 - 2*c2*c2 := by
+  have hp3_0 : norm8Int a = c0*c0 - 2*(c2*c2) := by
     unfold norm8Int norm8ChainPoly
-    change mulPoly8Int p2 (galPoly8Int p2 5) ⟨0, by decide⟩ = c0*c0 - 2*c2*c2
-    dsimp only [mulPoly8Int, galPoly8Int, sumR]
-    rw [hp2_1, hp2_3, hp2_4, hp2_5, hp2_6, hp2_7]; dsimp only [c0, c2]; grind only
+    change mulPoly8Int p2 (galPoly8Int p2 5) ⟨0, by decide⟩ = c0*c0 - 2*(c2*c2)
+    simp (config := { decide := true }) only [mulPoly8Int, galPoly8Int, sumR]
+    rw [hp2_1, hp2_3, hp2_4, hp2_5, hp2_6, hp2_7]; grind only
   have hp3_vanish : ∀ k : Fin 8, k.val ≠ 0 → norm8ChainPoly a k = 0 := by
     intro ⟨kv, hkl⟩ hne
+    dsimp only at hne
     have hcases : kv = 1 ∨ kv = 2 ∨ kv = 3 ∨ kv = 4 ∨ kv = 5 ∨ kv = 6 ∨ kv = 7 := by omega
     rcases hcases with rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> {
       unfold norm8ChainPoly
       change mulPoly8Int p2 (galPoly8Int p2 5) _ = 0
-      dsimp only [mulPoly8Int, galPoly8Int, sumR]
+      simp (config := { decide := true }) only [mulPoly8Int, galPoly8Int, sumR]
       rw [hp2_1, hp2_3, hp2_4, hp2_5, hp2_6, hp2_7]; grind only
     }
   -- General 4-tuple sum-of-2-squares identity `(x0^2+x1^2+x2^2+x3^2)^2 - 2*(x0(x1-x3)+x2(x1+x3))^2 = (x0^2-x2^2+2x1x3)^2 + (2x0x2-x1^2+x3^2)^2`!
@@ -3998,34 +4009,61 @@ theorem norm8Int_pos_and_upper_bound (a : Poly8Int) (B : Nat)
   let f3 := es3 - os2
   let SF := f0*f0 + f1*f1 + f2*f2 + f3*f3
   let TF := f0*(f1 - f3) + f2*(f1 + f3)
+  let be0 := a0*a0 + a2*a2 + a4*a4 + a6*a6
+  let bo0 := a1*a1 + a3*a3 + a5*a5 + a7*a7
+  let be2 := a0*(a2 - a6) + a4*(a2 + a6)
+  let bo2 := a1*(a3 - a7) + a5*(a3 + a7)
+  have hb0Eq : b0 = be0 + bo0 := by dsimp only [b0, be0, bo0]; rw [hp1_0]; grind only
+  have hb2Eq : b2 = be2 + bo2 := by dsimp only [b2, be2, bo2]; rw [hp1_2]; grind only
   have hSF_eq_c0 : SF = c0 := by
-    dsimp only [SF, f0, f1, f2, f3, es0, es1, es2, es3, os0, os1, os2, os3, c0]
-    rw [hp2_0]
-    dsimp only [b0, b1, b2, b3]
-    rw [hp1_0, hp1_1, hp1_2, hp1_3]
+    have hePart : es0*es0 + es1*es1 + es2*es2 + es3*es3 = be0*be0 + 2*(be2*be2) := by
+      dsimp only [es0, es1, es2, es3, be0, be2]; grind only
+    have hoPart : os0*os0 + os1*os1 + os2*os2 + os3*os3 = bo0*bo0 + 2*(bo2*bo2) := by
+      dsimp only [os0, os1, os2, os3, bo0, bo2]; grind only
+    have hCrossPart : 2*(es0*os3 - es1*os0 - es2*os1 - es3*os2) =
+        2*(be0*bo0) + 4*(be2*bo2) - 2*(b1*b1) - 2*(b3*b3) := by
+      dsimp only [es0, es1, es2, es3, os0, os1, os2, os3, be0, bo0, be2, bo2, b1, b3]
+      rw [hp1_1, hp1_3]
+      grind (ringSteps := 1000000) only
+    have hSplitSF : SF = (es0*es0 + es1*es1 + es2*es2 + es3*es3) +
+        (os0*os0 + os1*os1 + os2*os2 + os3*os3) +
+        2*(es0*os3 - es1*os0 - es2*os1 - es3*os2) := by
+      dsimp only [SF, f0, f1, f2, f3]; grind only
+    dsimp only [c0]
+    rw [hp2_0, hb0Eq, hb2Eq, hSplitSF, hePart, hoPart, hCrossPart]
     grind only
-  have hTF_eq_neg_c2 : TF * TF = c2 * c2 := by
-    have hTF : TF = -c2 := by
-      dsimp only [TF, f0, f1, f2, f3, es0, es1, es2, es3, os0, os1, os2, os3, c2]
-      rw [hp2_2]
-      dsimp only [b0, b1, b2, b3]
-      rw [hp1_0, hp1_1, hp1_2, hp1_3]
+  have hTF_eq_c2 : TF * TF = c2 * c2 := by
+    have hTF : TF = c2 := by
+      have heT : es0*(es1 - es3) + es2*(es1 + es3) = 2*(be0*be2) := by
+        dsimp only [es0, es1, es2, es3, be0, be2]; grind only
+      have hoT : os3*(-os0 + os2) - os1*(-os0 - os2) = 2*(bo0*bo2) := by
+        dsimp only [os0, os1, os2, os3, bo0, bo2]; grind only
+      have hCrossT : es0*(-os0 + os2) + os3*(es1 - es3) + es2*(-os0 - os2) - os1*(es1 + es3) =
+          2*(be0*bo2 + bo0*be2) - b1*b1 - 2*(b1*b3) + b3*b3 := by
+        dsimp only [es0, es1, es2, es3, os0, os1, os2, os3, be0, bo0, be2, bo2, b1, b3]
+        rw [hp1_1, hp1_3]
+        grind (ringSteps := 1000000) only
+      have hSplitTF : TF = (es0*(es1 - es3) + es2*(es1 + es3)) +
+          (os3*(-os0 + os2) - os1*(-os0 - os2)) +
+          (es0*(-os0 + os2) + os3*(es1 - es3) + es2*(-os0 - os2) - os1*(es1 + es3)) := by
+        dsimp only [TF, f0, f1, f2, f3]; grind only
+      dsimp only [c2]
+      rw [hp2_2, hb0Eq, hb2Eq, hSplitTF, heT, hoT, hCrossT]
       grind only
-    rw [hTF, Int.neg_mul_neg]
+    rw [hTF]
   have hN_eq_F : norm8Int a =
       (f0*f0 - f2*f2 + 2*f1*f3) * (f0*f0 - f2*f2 + 2*f1*f3) +
       (2*f0*f2 - f1*f1 + f3*f3) * (2*f0*f2 - f1*f1 + f3*f3) := by
-    rw [hp3_0, ← hSF_eq_c0, ← hTF_eq_neg_c2]
+    rw [hp3_0, ← hSF_eq_c0, ← hTF_eq_c2]
     exact hQuad4 f0 f1 f2 f3
-  have hSqNonneg : ∀ x : Int, 0 ≤ x * x := fun x => Int.mul_self_nonneg x
+  have hSqNonneg : ∀ x : Int, 0 ≤ x * x := fun x => mul_self_nonneg x
   have hN_nonneg : 0 ≤ norm8Int a := by
     rw [hN_eq_F]; have := hSqNonneg (f0*f0 - f2*f2 + 2*f1*f3); have := hSqNonneg (2*f0*f2 - f1*f1 + f3*f3); omega
   -- Helper: if `0 ≤ X0`, `0 ≤ Y0`, `0 ≤ X0^2 - 2 X1^2`, `0 ≤ Y0^2 - 2 Y1^2`, then `X0^2 - 2 X1^2 ≤ (X0 + Y0)^2 - 2 (X1 + Y1)^2`!
   have hMinkowski2 : ∀ (X0 X1 Y0 Y1 : Int),
-      0 ≤ X0 → 0 ≤ Y0 → 0 ≤ X0*X0 - 2*X1*X1 → 0 ≤ Y0*Y0 - 2*Y1*Y1 →
-      X0*X0 - 2*X1*X1 ≤ (X0 + Y0)*(X0 + Y0) - 2*(X1 + Y1)*(X1 + Y1) := by
+      0 ≤ X0 → 0 ≤ Y0 → 0 ≤ X0*X0 - 2*(X1*X1) → 0 ≤ Y0*Y0 - 2*(Y1*Y1) →
+      X0*X0 - 2*(X1*X1) ≤ (X0 + Y0)*(X0 + Y0) - 2*((X1 + Y1)*(X1 + Y1)) := by
     intro X0 X1 Y0 Y1 hX0 hY0 hX hY
-    -- Suffices `2 * X1 * Y1 ≤ X0 * Y0`: compare squares `(2 X1 Y1)^2 = (2 X1^2)*(2 Y1^2) ≤ X0^2 * Y0^2 = (X0 Y0)^2`!
     have hProdSq : (2*X1*Y1) * (2*X1*Y1) ≤ (X0*Y0) * (X0*Y0) := by
       have e1 : (2*X1*Y1) * (2*X1*Y1) = (2*(X1*X1)) * (2*(Y1*Y1)) := by grind only
       have e2 : (X0*Y0) * (X0*Y0) = (X0*X0) * (Y0*Y0) := by grind only
@@ -4047,53 +4085,47 @@ theorem norm8Int_pos_and_upper_bound (a : Poly8Int) (B : Nat)
           Int.mul_lt_mul_of_pos_right hgt (by omega)
         omega
       · omega
-    have hExpand : (X0 + Y0)*(X0 + Y0) - 2*(X1 + Y1)*(X1 + Y1) - (X0*X0 - 2*X1*X1) =
-        2 * (X0*Y0 - 2*X1*Y1) + (Y0*Y0 - 2*Y1*Y1) := by grind only
+    have hExpand : (X0 + Y0)*(X0 + Y0) - 2*((X1 + Y1)*(X1 + Y1)) - (X0*X0 - 2*(X1*X1)) =
+        2 * (X0*Y0 - 2*X1*Y1) + (Y0*Y0 - 2*(Y1*Y1)) := by grind only
     omega
   -- Upper bound `norm8Int a ≤ (b0^2 - 2 b2^2)^2 ≤ b0^4 ≤ (8 B^2)^4 = 4096 B^8`!
-  have hb0_ge_2b2 : 0 ≤ b0*b0 - 2*b2*b2 := by
-    let be0 := a0*a0 + a2*a2 + a4*a4 + a6*a6
-    let bo0 := a1*a1 + a3*a3 + a5*a5 + a7*a7
-    let be2 := a0*(a2 - a6) + a4*(a2 + a6)
-    let bo2 := a1*(a3 - a7) + a5*(a3 + a7)
+  have hb0_ge_2b2 : 0 ≤ b0*b0 - 2*(b2*b2) := by
     have hbe0 : 0 ≤ be0 := by
       have := hSqNonneg a0; have := hSqNonneg a2; have := hSqNonneg a4; have := hSqNonneg a6; omega
     have hbo0 : 0 ≤ bo0 := by
       have := hSqNonneg a1; have := hSqNonneg a3; have := hSqNonneg a5; have := hSqNonneg a7; omega
-    have hbe : 0 ≤ be0*be0 - 2*be2*be2 := by
+    have hbe : 0 ≤ be0*be0 - 2*(be2*be2) := by
       have he := hQuad4 a0 a2 a4 a6
-      have := hSqNonneg (a0*a0 - a4*a4 + 2*a2*a6); have := hSqNonneg (2*a0*a4 - a2*a2 + a6*a6)
+      have := hSqNonneg (a0*a0 - a4*a4 + 2*a2*a6)
+      have := hSqNonneg (2*a0*a4 - a2*a2 + a6*a6)
       dsimp only [be0, be2]; omega
-    have hbo : 0 ≤ bo0*bo0 - 2*bo2*bo2 := by
+    have hbo : 0 ≤ bo0*bo0 - 2*(bo2*bo2) := by
       have ho := hQuad4 a1 a3 a5 a7
-      have := hSqNonneg (a1*a1 - a5*a5 + 2*a3*a7); have := hSqNonneg (2*a1*a5 - a3*a3 + a7*a7)
+      have := hSqNonneg (a1*a1 - a5*a5 + 2*a3*a7)
+      have := hSqNonneg (2*a1*a5 - a3*a3 + a7*a7)
       dsimp only [bo0, bo2]; omega
-    have hb0Eq : b0 = be0 + bo0 := by dsimp only [b0, be0, bo0]; rw [hp1_0]; grind only
-    have hb2Eq : b2 = be2 + bo2 := by dsimp only [b2, be2, bo2]; rw [hp1_2]; grind only
     rw [hb0Eq, hb2Eq]
-    have hm := hMinkowski2 be0 be2 bo0 bo2 hbe0 hbo0 hbe hbo
-    omega
+    exact Int.le_trans hbe (hMinkowski2 be0 be2 bo0 bo2 hbe0 hbo0 hbe hbo)
   have hc0_nonneg : 0 ≤ c0 := by
     rw [← hSF_eq_c0]
     have := hSqNonneg f0; have := hSqNonneg f1; have := hSqNonneg f2; have := hSqNonneg f3; omega
   have hY0_nonneg : 0 ≤ 2*(b1*b1 + b3*b3) := by
     have := hSqNonneg b1; have := hSqNonneg b3; omega
-  have hY_cone : 0 ≤ (2*(b1*b1 + b3*b3))*(2*(b1*b1 + b3*b3)) - 2*(b1*b1 + 2*b1*b3 - b3*b3)*(b1*b1 + 2*b1*b3 - b3*b3) := by
-    have hid : (2*(b1*b1 + b3*b3))*(2*(b1*b1 + b3*b3)) - 2*(b1*b1 + 2*b1*b3 - b3*b3)*(b1*b1 + 2*b1*b3 - b3*b3) =
-        2 * ((b1*b1 - 2*b1*b3 - b3*b3) * (b1*b1 - 2*b1*b3 - b3*b3)) := by grind only
-    rw [hid]; have := hSqNonneg (b1*b1 - 2*b1*b3 - b3*b3); omega
+  have hY_cone : 0 ≤ (2*(b1*b1 + b3*b3))*(2*(b1*b1 + b3*b3)) - 2*((b1*b1 + 2*(b1*b3) - b3*b3)*(b1*b1 + 2*(b1*b3) - b3*b3)) := by
+    have hid : (2*(b1*b1 + b3*b3))*(2*(b1*b1 + b3*b3)) - 2*((b1*b1 + 2*(b1*b3) - b3*b3)*(b1*b1 + 2*(b1*b3) - b3*b3)) =
+        2 * ((b1*b1 - 2*(b1*b3) - b3*b3) * (b1*b1 - 2*(b1*b3) - b3*b3)) := by grind only
+    rw [hid]; have := hSqNonneg (b1*b1 - 2*(b1*b3) - b3*b3); omega
   have hN_le_b04 : norm8Int a ≤ (b0 * b0) * (b0 * b0) := by
-    have hm := hMinkowski2 c0 c2 (2*(b1*b1 + b3*b3)) (b1*b1 + 2*b1*b3 - b3*b3)
+    have hm := hMinkowski2 c0 c2 (2*(b1*b1 + b3*b3)) (b1*b1 + 2*(b1*b3) - b3*b3)
       hc0_nonneg hY0_nonneg (by rw [← hp3_0]; exact hN_nonneg) hY_cone
-    have hSum0 : c0 + 2*(b1*b1 + b3*b3) = b0*b0 + 2*b2*b2 := by dsimp only [c0]; rw [hp2_0]; grind only
-    have hSum1 : c2 + (b1*b1 + 2*b1*b3 - b3*b3) = 2*b0*b2 := by dsimp only [c2]; rw [hp2_2]; grind only
+    have hSum0 : c0 + 2*(b1*b1 + b3*b3) = b0*b0 + 2*(b2*b2) := by dsimp only [c0]; rw [hp2_0]; grind only
+    have hSum1 : c2 + (b1*b1 + 2*(b1*b3) - b3*b3) = 2*b0*b2 := by dsimp only [c2]; rw [hp2_2]; grind only
     rw [hSum0, hSum1, ← hp3_0] at hm
-    have hDiffSq : (b0*b0 + 2*b2*b2)*(b0*b0 + 2*b2*b2) - 2*(2*b0*b2)*(2*b0*b2) =
-        (b0*b0 - 2*b2*b2)*(b0*b0 - 2*b2*b2) := by grind only
+    have hDiffSq : (b0*b0 + 2*(b2*b2))*(b0*b0 + 2*(b2*b2)) - 2*((2*b0*b2)*(2*b0*b2)) =
+        (b0*b0 - 2*(b2*b2))*(b0*b0 - 2*(b2*b2)) := by grind only
     rw [hDiffSq] at hm
-    have hb2_nonneg : 0 ≤ 2 * (b2 * b2) := by have := hSqNonneg b2; omega
-    have hleB0 : b0*b0 - 2*b2*b2 ≤ b0*b0 := by have := hSqNonneg b2; omega
-    have hSqLe : (b0*b0 - 2*b2*b2)*(b0*b0 - 2*b2*b2) ≤ (b0*b0)*(b0*b0) := by
+    have hleB0 : b0*b0 - 2*(b2*b2) ≤ b0*b0 := by have := hSqNonneg b2; omega
+    have hSqLe : (b0*b0 - 2*(b2*b2))*(b0*b0 - 2*(b2*b2)) ≤ (b0*b0)*(b0*b0) := by
       have s1 := Int.mul_le_mul_of_nonneg_left hleB0 hb0_ge_2b2
       have s2 := Int.mul_le_mul_of_nonneg_right hleB0 (hSqNonneg b0)
       omega
@@ -4104,18 +4136,22 @@ theorem norm8Int_pos_and_upper_bound (a : Poly8Int) (B : Nat)
       have hi := hB i
       have hAbsSq : a i * a i = ((a i).natAbs : Int) * ((a i).natAbs : Int) := by
         rcases Int.natAbs_eq (a i) with h | h
-        · rw [h]
-        · have : ((a i).natAbs : Int) = -(a i) := by omega
-          rw [this, Int.neg_mul_neg]
+        · conv => lhs; rw [h]
+        · conv => lhs; rw [h]
+          rw [Int.neg_mul_neg]
       rw [hAbsSq]
       have hle : ((a i).natAbs : Int) ≤ (B : Int) := Int.ofNat_le.mpr hi
-      have s1 := Int.mul_le_mul_of_nonneg_left hle (Int.natCast_nonneg _)
-      have s2 := Int.mul_le_mul_of_nonneg_right hle (Int.natCast_nonneg _)
+      have s1 := Int.mul_le_mul_of_nonneg_left hle (Int.natCast_nonneg B)
+      have s2 := Int.mul_le_mul_of_nonneg_right hle (Int.natCast_nonneg (a i).natAbs)
       omega
-    have c0 := hCoord ⟨0, by decide⟩; have c1 := hCoord ⟨1, by decide⟩
-    have c2' := hCoord ⟨2, by decide⟩; have c3 := hCoord ⟨3, by decide⟩
-    have c4 := hCoord ⟨4, by decide⟩; have c5 := hCoord ⟨5, by decide⟩
-    have c6 := hCoord ⟨6, by decide⟩; have c7 := hCoord ⟨7, by decide⟩
+    have c0' := hCoord ⟨0, by decide⟩
+    have c1' := hCoord ⟨1, by decide⟩
+    have c2' := hCoord ⟨2, by decide⟩
+    have c3' := hCoord ⟨3, by decide⟩
+    have c4' := hCoord ⟨4, by decide⟩
+    have c5' := hCoord ⟨5, by decide⟩
+    have c6' := hCoord ⟨6, by decide⟩
+    have c7' := hCoord ⟨7, by decide⟩
     dsimp only [b0]; rw [hp1_0]; dsimp only [a0, a1, a2, a3, a4, a5, a6, a7] at *
     omega
   have hUpper : norm8Int a ≤ 4096 * ((B : Int) ^ 8) := by
@@ -4126,14 +4162,12 @@ theorem norm8Int_pos_and_upper_bound (a : Poly8Int) (B : Nat)
       omega
     let BB := 8 * ((B : Int) * (B : Int))
     have hBB_nn : 0 ≤ BB := by dsimp only [BB]; have := hSqNonneg (B : Int); omega
-    have hb02 : b0 * b0 ≤ BB * BB := by
-      have s1 := Int.mul_le_mul_of_nonneg_left hb0_le_8B2 hb0_nn
-      have s2 := Int.mul_le_mul_of_nonneg_right hb0_le_8B2 hBB_nn
-      omega
-    have hb04 : (b0 * b0) * (b0 * b0) ≤ (BB * BB) * (BB * BB) := by
-      have s1 := Int.mul_le_mul_of_nonneg_left hb02 (hSqNonneg b0)
-      have s2 := Int.mul_le_mul_of_nonneg_right hb02 (hSqNonneg BB)
-      omega
+    have hb02 : b0 * b0 ≤ BB * BB :=
+      Int.le_trans (Int.mul_le_mul_of_nonneg_left hb0_le_8B2 hb0_nn)
+        (Int.mul_le_mul_of_nonneg_right hb0_le_8B2 hBB_nn)
+    have hb04 : (b0 * b0) * (b0 * b0) ≤ (BB * BB) * (BB * BB) :=
+      Int.le_trans (Int.mul_le_mul_of_nonneg_left hb02 (hSqNonneg b0))
+        (Int.mul_le_mul_of_nonneg_right hb02 (hSqNonneg BB))
     have hBB4 : (BB * BB) * (BB * BB) = 4096 * ((B : Int) ^ 8) := by
       dsimp only [BB]
       have hp8 : (B : Int) ^ 8 = ((B : Int) * (B : Int)) * ((B : Int) * (B : Int)) *
@@ -4142,7 +4176,8 @@ theorem norm8Int_pos_and_upper_bound (a : Poly8Int) (B : Nat)
         simp [Int.pow_succ]
         ac_rfl
       rw [hp8]; ac_rfl
-    omega
+    rw [hBB4] at hb04
+    exact Int.le_trans hN_le_b04 hb04
   refine ⟨hp3_vanish, hN_nonneg, hUpper, ?_⟩
   -- Strict positivity: suppose `norm8Int a = 0` and derive `a0 = ... = a7 = 0`!
   intro ⟨i_nz, hi_nz⟩
@@ -4150,7 +4185,7 @@ theorem norm8Int_pos_and_upper_bound (a : Poly8Int) (B : Nat)
   · exfalso
     -- Step 1: `norm8Int a = 0` forces `SF^2 = 2 TF^2`, hence `SF = 0`, hence `f0 = f1 = f2 = f3 = 0`!
     have hSF_TF : SF * SF = 2 * (TF * TF) := by
-      rw [hSF_eq_c0, hTF_eq_neg_c2]; omega
+      rw [hSF_eq_c0, hTF_eq_c2]; omega
     have hSF0 : SF = 0 := (int_sq_eq_two_sq_zero SF TF hSF_TF).1
     have hf0 : f0 = 0 ∧ f1 = 0 ∧ f2 = 0 ∧ f3 = 0 := by
       dsimp only [SF] at hSF0
@@ -4164,30 +4199,43 @@ theorem norm8Int_pos_and_upper_bound (a : Poly8Int) (B : Nat)
       · rcases Int.mul_eq_zero.mp z1 with h | h <;> exact h
       · rcases Int.mul_eq_zero.mp z2 with h | h <;> exact h
       · rcases Int.mul_eq_zero.mp z3 with h | h <;> exact h
-    -- Step 2: `F = 0` means `E(Z)^2 = Z * O(Z)^2` in `ℤ[Z]/(Z^4 + 1)`, so on `ν_4(E) = (pe0, pe1)` and `ν_4(O) = (po0, po1)`:
-    -- `2 * (pe0 + pe1 W)^2 = ((po0 + po1) + (po1 - po0) W)^2` AND `2 * (pe0^2 + pe1^2) = (po0 + po1)^2 + (po1 - po0)^2`!
-    let pe0 := a0*a0 - a4*a4 + 2*a2*a6
-    let pe1 := 2*a0*a4 - a2*a2 + a6*a6
-    let po0 := a1*a1 - a5*a5 + 2*a3*a7
-    let po1 := 2*a1*a5 - a3*a3 + a7*a7
+    -- Step 2: `F = 0` means `E(Z)^2 = Z * O(Z)^2` in `ℤ[Z]/(Z^4 + 1)`!
+    let pe0 := a0*a0 - a4*a4 + 2*(a2*a6)
+    let pe1 := 2*(a0*a4) - a2*a2 + a6*a6
+    let po0 := a1*a1 - a5*a5 + 2*(a3*a7)
+    let po1 := 2*(a1*a5) - a3*a3 + a7*a7
     let u0 := po0 + po1
     let u1 := po1 - po0
+    have hNuE0 : es0*es0 - es2*es2 + 2*(es1*es3) = pe0*pe0 - pe1*pe1 := by
+      dsimp only [es0, es1, es2, es3, pe0, pe1]; grind only
+    have hNuE1 : 2*(es0*es2) - es1*es1 + es3*es3 = 2*(pe0*pe1) := by
+      dsimp only [es0, es1, es2, es3, pe0, pe1]; grind only
+    have hNuO0 : os0*os0 - os2*os2 + 2*(os1*os3) = po0*po0 - po1*po1 := by
+      dsimp only [os0, os1, os2, os3, po0, po1]; grind only
+    have hNuO1 : 2*(os0*os2) - os1*os1 + os3*os3 = 2*(po0*po1) := by
+      dsimp only [os0, os1, os2, os3, po0, po1]; grind only
+    have ⟨ef0, ef1, ef2, ef3⟩ := hf0
+    have hes0 : es0 = -os3 := by dsimp only [f0] at ef0; omega
+    have hes1 : es1 = os0 := by dsimp only [f1] at ef1; omega
+    have hes2 : es2 = os1 := by dsimp only [f2] at ef2; omega
+    have hes3 : es3 = os2 := by dsimp only [f3] at ef3; omega
+    have hPeDiff : pe0*pe0 - pe1*pe1 = 2*(po0*po1) := by
+      rw [← hNuE0, hes0, hes1, hes2, hes3, ← hNuO1]; grind only
+    have hPeCross : 2*(pe0*pe1) = -(po0*po0 - po1*po1) := by
+      rw [← hNuE1, hes0, hes1, hes2, hes3, ← hNuO0]; grind only
     have hReal : 2 * (pe0*pe0 - pe1*pe1) = u0*u0 - u1*u1 := by
-      dsimp only [pe0, pe1, u0, u1, po0, po1]
-      have ⟨e0, e1, e2, e3⟩ := hf0
-      dsimp only [f0, f1, f2, f3, es0, es1, es2, es3, os0, os1, os2, os3] at e0 e1 e2 e3
-      grind only
+      dsimp only [u0, u1]; rw [hPeDiff]; grind only
     have hNormEq : (pe0*pe0 + pe1*pe1) * (pe0*pe0 + pe1*pe1) = (po0*po0 + po1*po1) * (po0*po0 + po1*po1) := by
-      dsimp only [pe0, pe1, po0, po1]
-      have ⟨e0, e1, e2, e3⟩ := hf0
-      dsimp only [f0, f1, f2, f3, es0, es1, es2, es3, os0, os1, os2, os3] at e0 e1 e2 e3
-      grind only
+      calc (pe0*pe0 + pe1*pe1) * (pe0*pe0 + pe1*pe1)
+          = (pe0*pe0 - pe1*pe1) * (pe0*pe0 - pe1*pe1) + (2*(pe0*pe1)) * (2*(pe0*pe1)) := by grind only
+        _ = (2*(po0*po1)) * (2*(po0*po1)) + (-(po0*po0 - po1*po1)) * (-(po0*po0 - po1*po1)) := by
+            rw [hPeDiff, hPeCross]
+        _ = (po0*po0 + po1*po1) * (po0*po0 + po1*po1) := by grind only
     -- Since `pe0^2 + pe1^2 ≥ 0` and `po0^2 + po1^2 ≥ 0`, equal squares imply equal values!
     have hNormLin : pe0*pe0 + pe1*pe1 = po0*po0 + po1*po1 := by
       have hne1 : 0 ≤ pe0*pe0 + pe1*pe1 := by have := hSqNonneg pe0; have := hSqNonneg pe1; omega
       have hne2 : 0 ≤ po0*po0 + po1*po1 := by have := hSqNonneg po0; have := hSqNonneg po1; omega
-      have hdiff : (pe0*pe0 + pe1*pe1 - (po0*po0 + po1*po1)) *
-          (pe0*pe0 + pe1*pe1 + (po0*po0 + po1*po1)) = 0 := by grind only
+      have hdiff := int_sq_eq_sq_factor (pe0*pe0 + pe1*pe1) (po0*po0 + po1*po1) hNormEq
       rcases Int.mul_eq_zero.mp hdiff with h1 | h2 <;> omega
     have huNorm : u0*u0 + u1*u1 = 2 * (pe0*pe0 + pe1*pe1) := by
       have : u0*u0 + u1*u1 = 2 * (po0*po0 + po1*po1) := by dsimp only [u0, u1]; grind only
@@ -4206,28 +4254,34 @@ theorem norm8Int_pos_and_upper_bound (a : Poly8Int) (B : Nat)
     let te := a0*(a2 - a6) + a4*(a2 + a6)
     have hse_eq : se * se = 2 * (te * te) := by
       have hq := hQuad4 a0 a2 a4 a6
-      dsimp only [pe0, pe1] at hpe0 hpe1
+      have hpe0' : a0*a0 - a4*a4 + 2*a2*a6 = 0 := by dsimp only [pe0] at hpe0; grind only
+      have hpe1' : 2*a0*a4 - a2*a2 + a6*a6 = 0 := by dsimp only [pe1] at hpe1; grind only
       dsimp only [se, te]
-      rw [hpe0, hpe1] at hq
+      rw [hpe0', hpe1'] at hq
       omega
     have hse0 : se = 0 := (int_sq_eq_two_sq_zero se te hse_eq).1
     let so := a1*a1 + a3*a3 + a5*a5 + a7*a7
     let to_ := a1*(a3 - a7) + a5*(a3 + a7)
     have hso_eq : so * so = 2 * (to_ * to_) := by
       have hq := hQuad4 a1 a3 a5 a7
-      dsimp only [po0, po1] at hpo0 hpo1
+      have hpo0' : a1*a1 - a5*a5 + 2*a3*a7 = 0 := by dsimp only [po0] at hpo0; grind only
+      have hpo1' : 2*a1*a5 - a3*a3 + a7*a7 = 0 := by dsimp only [po1] at hpo1; grind only
       dsimp only [so, to_]
-      rw [hpo0, hpo1] at hq
+      rw [hpo0', hpo1'] at hq
       omega
     have hso0 : so = 0 := (int_sq_eq_two_sq_zero so to_ hso_eq).1
     have hall0 : ∀ idx : Fin 8, a idx = 0 := by
       dsimp only [se, so] at hse0 hso0
       have := hSqNonneg a0; have := hSqNonneg a2; have := hSqNonneg a4; have := hSqNonneg a6
       have := hSqNonneg a1; have := hSqNonneg a3; have := hSqNonneg a5; have := hSqNonneg a7
-      have z0 : a0*a0 = 0 := by omega; have z2 : a2*a2 = 0 := by omega
-      have z4 : a4*a4 = 0 := by omega; have z6 : a6*a6 = 0 := by omega
-      have z1 : a1*a1 = 0 := by omega; have z3 : a3*a3 = 0 := by omega
-      have z5 : a5*a5 = 0 := by omega; have z7 : a7*a7 = 0 := by omega
+      have z0 : a0*a0 = 0 := by omega
+      have z2 : a2*a2 = 0 := by omega
+      have z4 : a4*a4 = 0 := by omega
+      have z6 : a6*a6 = 0 := by omega
+      have z1 : a1*a1 = 0 := by omega
+      have z3 : a3*a3 = 0 := by omega
+      have z5 : a5*a5 = 0 := by omega
+      have z7 : a7*a7 = 0 := by omega
       have r0 : a0 = 0 := by rcases Int.mul_eq_zero.mp z0 with h | h <;> exact h
       have r1 : a1 = 0 := by rcases Int.mul_eq_zero.mp z1 with h | h <;> exact h
       have r2 : a2 = 0 := by rcases Int.mul_eq_zero.mp z2 with h | h <;> exact h
@@ -4345,19 +4399,25 @@ def Tower2 (q : Nat) : Nat → Type
 
 def towerZero (q : Nat) [NeZero q] : (t : Nat) → Tower2 q t
   | 0 => (0 : Fin q)
-  | t + 1 => (towerZero q t, towerZero q t)
+  | t + 1 =>
+    let z := towerZero q t
+    (z, z)
 
 def towerOne (q : Nat) [NeZero q] : (t : Nat) → Tower2 q t
   | 0 => (1 : Fin q)
   | t + 1 => (towerOne q t, towerZero q t)
 
 def towerAdd (q : Nat) [NeZero q] : (t : Nat) → Tower2 q t → Tower2 q t → Tower2 q t
-  | 0, a, b => a + b
-  | t + 1, (a0, a1), (b0, b1) => (towerAdd q t a0 b0, towerAdd q t a1 b1)
+  | 0 => fun (a b : Fin q) => a + b
+  | t + 1 =>
+    let addT := towerAdd q t
+    fun (a0, a1) (b0, b1) => (addT a0 b0, addT a1 b1)
 
 def towerNeg (q : Nat) [NeZero q] : (t : Nat) → Tower2 q t → Tower2 q t
-  | 0, a => -a
-  | t + 1, (a0, a1) => (towerNeg q t a0, towerNeg q t a1)
+  | 0 => fun (a : Fin q) => -a
+  | t + 1 =>
+    let negT := towerNeg q t
+    fun (a0, a1) => (negT a0, negT a1)
 
 def towerSub (q : Nat) [NeZero q] (t : Nat) (a b : Tower2 q t) : Tower2 q t :=
   towerAdd q t a (towerNeg q t b)
@@ -4365,19 +4425,25 @@ def towerSub (q : Nat) [NeZero q] (t : Nat) (a b : Tower2 q t) : Tower2 q t :=
 /-- Multiplication by the tower generator `Y_t` (`Y_0 = ζ`, `Y_{t+1} = (0, 1)`):
     `(0 + 1 * X_t) * (a_0 + a_1 * X_t) = (Y_t * a_1) + a_0 * X_t`! -/
 def towerMulY (q : Nat) [NeZero q] (zeta : Fin q) : (t : Nat) → Tower2 q t → Tower2 q t
-  | 0, a => zeta * a
-  | t + 1, (a0, a1) => (towerMulY q zeta t a1, a0)
+  | 0 => fun (a : Fin q) => zeta * a
+  | t + 1 => fun (a0, a1) => (towerMulY q zeta t a1, a0)
 
 def towerMul (q : Nat) [NeZero q] (zeta : Fin q) :
     (t : Nat) → Tower2 q t → Tower2 q t → Tower2 q t
-  | 0, a, b => a * b
-  | t + 1, (a0, a1), (b0, b1) =>
-    (towerAdd q t (towerMul q zeta t a0 b0) (towerMulY q zeta t (towerMul q zeta t a1 b1)),
-     towerAdd q t (towerMul q zeta t a0 b1) (towerMul q zeta t a1 b0))
+  | 0 => fun (a b : Fin q) => a * b
+  | t + 1 =>
+    let mulT := towerMul q zeta t
+    let addT := towerAdd q t
+    let mulYT := towerMulY q zeta t
+    fun (a0, a1) (b0, b1) =>
+      (addT (mulT a0 b0) (mulYT (mulT a1 b1)),
+       addT (mulT a0 b1) (mulT a1 b0))
 
 def towerScale (q : Nat) [NeZero q] (c : Fin q) : (t : Nat) → Tower2 q t → Tower2 q t
-  | 0, a => c * a
-  | t + 1, (a0, a1) => (towerScale q c t a0, towerScale q c t a1)
+  | 0 => fun (a : Fin q) => c * a
+  | t + 1 =>
+    let scaleT := towerScale q c t
+    fun (a0, a1) => (scaleT a0, scaleT a1)
 
 /-- Relative quadratic norm `N_{K_{t+1} / K_t}(a_0, a_1) = a_0^2 - Y_t * a_1^2`. -/
 def towerRelNorm (q : Nat) [NeZero q] (zeta : Fin q) (t : Nat)
@@ -4386,13 +4452,13 @@ def towerRelNorm (q : Nat) [NeZero q] (zeta : Fin q) (t : Nat)
 
 /-- Absolute norm `N_{K_t / 𝔽_q} : Tower2 q t → Fin q`. -/
 def towerNorm0 (q : Nat) [NeZero q] (zeta : Fin q) : (t : Nat) → Tower2 q t → Fin q
-  | 0, a => a
-  | t + 1, u => towerNorm0 q zeta t (towerRelNorm q zeta t u)
+  | 0 => fun (a : Fin q) => a
+  | t + 1 => fun u => towerNorm0 q zeta t (towerRelNorm q zeta t u)
 
 /-- Constructive field inverse in `Tower2 q t` via Capelli quadratic conjugation! -/
 def towerInv (q : Nat) [NeZero q] (zeta : Fin q) : (t : Nat) → Tower2 q t → Tower2 q t
-  | 0, a => invFq q a
-  | t + 1, u =>
+  | 0 => fun (a : Fin q) => invFq q a
+  | t + 1 => fun u =>
     let nInv := towerInv q zeta t (towerRelNorm q zeta t u)
     (towerMul q zeta t u.1 nInv, towerNeg q t (towerMul q zeta t u.2 nInv))
 
@@ -4428,7 +4494,7 @@ theorem tower2_field_inv_spec (q : Nat) [NeZero q]
       simp [ha]
     · change (a.val + (q - a.val) % q) % q = 0
       rw [Nat.mod_eq_of_lt (by omega : q - a.val < q), show a.val + (q - a.val) = q by omega, Nat.mod_self]
-  have hFqMulComm : ∀ a b : Fin q, a * b = b * a := Semiring.mul_comm
+  have hFqMulComm : ∀ a b : Fin q, a * b = b * a := fin_mul_comm
   have hFqMulAssoc : ∀ a b c : Fin q, (a * b) * c = a * (b * c) := Semiring.mul_assoc
   have hFqMulOne : ∀ a : Fin q, a * 1 = a := Semiring.mul_one
   have hFqMulZero : ∀ a : Fin q, a * 0 = 0 := Semiring.mul_zero
@@ -4503,7 +4569,7 @@ theorem tower2_field_inv_spec (q : Nat) [NeZero q]
           | zero => exact hFqMulZero zeta
           | succ s ihs => exact Prod.ext ihs rfl
         dsimp only [towerMul, towerZero]
-        rw [ih a0, ih a1, hY0 t, hAddZero, hAddZero]
+        rw [ih a0, ih a1, hY0 t, hAddZero]
     intro t; induction t with
     | zero => exact hFqMulOne
     | succ t ih =>
@@ -4522,8 +4588,8 @@ theorem tower2_field_inv_spec (q : Nat) [NeZero q]
       intro ⟨a0, a1⟩ ⟨b0, b1⟩
       dsimp only [towerMulY, towerMul]
       refine Prod.ext ?_ ?_
-      · rw [ih a1 b0, hMulYAdd, hAddComm]
-      · rw [ih a1 b1, hAddComm]
+      · rw [ih a1 b0, hMulYAdd, hAddComm t _ (towerMulY q zeta t (towerMul q zeta t a0 b1))]
+      · rw [ih a1 b1, hAddComm t _ (towerMul q zeta t a0 b0)]
   have hMulAdd : ∀ (t : Nat) (a b c : Tower2 q t),
       towerMul q zeta t a (towerAdd q t b c) =
       towerAdd q t (towerMul q zeta t a b) (towerMul q zeta t a c) := by
@@ -4547,7 +4613,7 @@ theorem tower2_field_inv_spec (q : Nat) [NeZero q]
       have hs := hMulAdd t a (towerZero q t) (towerZero q t)
       rw [hAddZero t (towerZero q t)] at hs
       have h1 := congrArg (fun z => towerAdd q t z (towerNeg q t (towerMul q zeta t a (towerZero q t)))) hs
-      rw [hAddAssoc, hAddNeg, hAddZero, hAddNeg] at h1
+      rw [hAddAssoc, hAddNeg, hAddZero] at h1
       exact h1.symm
     have hsum : towerAdd q t (towerMul q zeta t a b) (towerMul q zeta t a (towerNeg q t b)) = towerZero q t := by
       rw [← hMulAdd, hAddNeg, h0]
@@ -4587,27 +4653,24 @@ theorem tower2_field_inv_spec (q : Nat) [NeZero q]
           towerAdd q t (towerAdd q t x1 x2) (towerAdd q t y1 y2) := by
         intro x1 x2 y1 y2
         rw [hAddAssoc, ← hAddAssoc t y1 x2 y2, hAddComm t y1 x2, hAddAssoc, ← hAddAssoc]
-      refine Prod.ext ?_ ?_
-      · rw [hAddL, hAddL, hMulAdd, hMulAdd, hMulYAdd, hMulYAdd,
-            hMulYLinear, ih, ih, ih, ih,
-            hMulComm t (towerMulY q zeta t (towerMul q zeta t b1 c1)) a0,
-            hMulYLinear, hMulComm t (towerMul q zeta t b1 c1) a0, ih,
-            ← hMulYLinear t a1 (towerMul q zeta t b1 c0),
-            ← hMulComm t (towerMul q zeta t b1 c0) (towerMulY q zeta t a1),
-            hMulYLinear, hMulComm t (towerMul q zeta t b1 c0) a1, ih,
-            ← hMulYLinear t a1 (towerMul q zeta t b0 c1),
-            ← hMulComm t (towerMul q zeta t b0 c1) (towerMulY q zeta t a1),
-            hMulYLinear, hMulComm t (towerMul q zeta t b0 c1) a1, ih]
-        rw [hFour]
+      refine Prod.ext ?_ ?_ <;> dsimp only
+      · rw [hAddL, hAddL, hMulAdd, hMulAdd,
+            hMulYLinear t (towerMul q zeta t a1 b1) c0,
+            hMulComm t a0 (towerMulY q zeta t (towerMul q zeta t b1 c1)),
+            hMulYLinear, hMulComm t (towerMul q zeta t b1 c1) a0,
+            hMulYAdd, hMulYAdd,
+            ih, ih, ih, ih,
+            hFour]
         congr 1
-        rw [hAddComm]
-      · rw [hAddL, hAddL, hMulAdd, hMulAdd, hMulYAdd,
-            hMulYLinear, ih, ih, ih, ih,
-            ← hMulComm t (towerMulY q zeta t (towerMul q zeta t b1 c1)) a1,
-            hMulYLinear, hMulComm t (towerMul q zeta t b1 c1) a1, ih]
-        rw [hFour]
+        exact hAddComm t _ _
+      · rw [hAddL, hAddL, hMulAdd, hMulAdd,
+            hMulYLinear t (towerMul q zeta t a1 b1) c1,
+            hMulComm t a1 (towerMulY q zeta t (towerMul q zeta t b1 c1)),
+            hMulYLinear, hMulComm t (towerMul q zeta t b1 c1) a1,
+            ih, ih, ih, ih,
+            hFour]
         congr 1
-        rw [hAddComm]
+        exact hAddComm t _ _
   -- Multiplicativity of `towerRelNorm`: `N(u * v) = N(u) * N(v)`!
   have hRelNormMul : ∀ (t : Nat) (u v : Tower2 q (t + 1)),
       towerRelNorm q zeta t (towerMul q zeta (t + 1) u v) =
@@ -4654,7 +4717,6 @@ theorem tower2_field_inv_spec (q : Nat) [NeZero q]
         hMulYLinear, hMulComm t (towerMul q zeta t a1 b1) (towerMulY q zeta t _), hMulYLinear]
     rw [hCross1, hCross2, hCross3, hCross4, hCrossMid,
         hMulComm t (towerMul q zeta t a1 b0) (towerMul q zeta t a0 b1), hCrossMid]
-    rw [hMulYAdd, hMulYAdd]
     have hNegAdd : ∀ x y : Tower2 q t,
         towerNeg q t (towerAdd q t x y) = towerAdd q t (towerNeg q t x) (towerNeg q t y) := by
       intro x y
@@ -4670,12 +4732,12 @@ theorem tower2_field_inv_spec (q : Nat) [NeZero q]
         _ = towerAdd q t (towerZero q t) (towerAdd q t (towerNeg q t x) (towerNeg q t y)) := by
               rw [hAddComm t (towerNeg q t _) _, hAddNeg]
         _ = towerAdd q t (towerNeg q t x) (towerNeg q t y) := hZeroAdd _ _
-    rw [hNegAdd, hNegAdd, hNegAdd]
+    simp only [hMulYAdd, hNegAdd]
     -- Expand RHS:
     rw [hAddL, hMulAdd, hMulAdd]
     rw [hMulNegL, hMulNegL, hMulNegR, hMulNegR, hNegNeg]
     rw [hMulYLinear, hMulComm t A0 (towerMulY q zeta t B1), hMulYLinear, hMulComm t B1 A0,
-        hMulYLinear, hMulComm t A1 (towerMulY q zeta t B1), hMulYLinear]
+        hMulYLinear, hMulComm t A1 (towerMulY q zeta t B1), hMulYLinear, hMulComm t B1 A1]
     -- Now cancel `YC + YC + (-YC) + (-YC) = 0` on LHS!
     let P00 := towerMul q zeta t A0 B0
     let P11 := towerMulY q zeta t (towerMulY q zeta t (towerMul q zeta t A1 B1))
@@ -4707,44 +4769,52 @@ theorem tower2_field_inv_spec (q : Nat) [NeZero q]
       intro u v
       simp only [towerNorm0, hRelNormMul, ih]
   -- Evaluate `towerNorm0` on `Y_t`: `N_{K_0/F_q}(Y_0) = zeta`, and for `t ≥ 1`, `N_{K_t/F_q}(0, 1) = -zeta`!
+  have hZeroMulGen : ∀ s, towerMul q zeta s (towerZero q s) (towerZero q s) = towerZero q s := by
+    intro s; induction s with
+    | zero => exact hFqMulZero 0
+    | succ s ihs =>
+      have hy : ∀ r, towerMulY q zeta r (towerZero q r) = towerZero q r := by
+        intro r; induction r with | zero => exact hFqMulZero zeta | succ r ihr => exact Prod.ext ihr rfl
+      dsimp only [towerZero, towerMul]; rw [ihs, hy s, hAddZero]
+  have hMulYZeroGen : ∀ s, towerMulY q zeta s (towerZero q s) = towerZero q s := by
+    intro s; induction s with
+    | zero => exact hFqMulZero zeta
+    | succ s ihs => exact Prod.ext ihs rfl
+  have hNormZeroGen : ∀ s, towerNorm0 q zeta s (towerZero q s) = 0 := by
+    intro s; induction s with
+    | zero => rfl
+    | succ s ihs =>
+      have hz : towerRelNorm q zeta s (towerZero q (s + 1)) = towerZero q s := by
+        unfold towerRelNorm towerSub
+        dsimp only [towerZero]
+        rw [hZeroMulGen s, hMulYZeroGen s, hAddNeg]
+      simp only [towerNorm0, hz, ihs]
   have hNormY : ∀ t : Nat,
       towerNorm0 q zeta (t + 1) (towerZero q t, towerOne q t) = -zeta := by
     intro t; induction t with
     | zero =>
-      unfold towerNorm0 towerRelNorm towerSub towerZero towerOne towerMul towerMulY towerAdd towerNeg
+      simp only [towerNorm0, towerRelNorm, towerSub, towerZero, towerOne,
+                 towerMul, towerMulY, towerAdd, towerNeg]
       rw [hFqMulZero, hFqMulOne, hFqMulOne, hFqZeroAdd]
     | succ t ih =>
-      unfold towerNorm0 towerRelNorm towerSub
-      dsimp only
-      have h00 : towerMul q zeta (t + 1) (towerZero q (t + 1)) (towerZero q (t + 1)) = towerZero q (t + 1) := by
-        rw [hMulComm]; dsimp only [towerZero, towerMul]
-        have hz : ∀ s, towerMul q zeta s (towerZero q s) (towerZero q s) = towerZero q s := by
-          intro s; induction s with
-          | zero => exact hFqMulZero 0
-          | succ s ihs =>
-            have hy : ∀ r, towerMulY q zeta r (towerZero q r) = towerZero q r := by
-              intro r; induction r with | zero => exact hFqMulZero zeta | succ r ihr => exact Prod.ext ihr rfl
-            dsimp only [towerZero, towerMul]; rw [ihs, hy s, hAddZero]
-        have hy : towerMulY q zeta t (towerZero q t) = towerZero q t := by
-          induction t with | zero => exact hFqMulZero zeta | succ r ihr => exact Prod.ext ihr rfl
-        rw [hz t, hy, hAddZero]
-      rw [h00, hMulOne (t + 1) (towerOne q (t + 1)), hZeroAdd]
-      -- Now compute `towerNorm0 q zeta (t + 1) (towerNeg q (t + 1) (towerMulY q zeta (t + 1) (towerOne q (t + 1))))`!
-      -- Notice `(towerMulY q zeta (t + 1) (towerOne q (t + 1))) = (towerZero q t, towerOne q t)`,
-      -- and in `t + 1 ≥ 1`, `towerRelNorm (towerNeg v) = towerRelNorm v` because `(-a)^2 = a^2`!
+      have hRelStep : towerRelNorm q zeta (t + 1) (towerZero q (t + 1), towerOne q (t + 1)) =
+          towerNeg q (t + 1) (towerMulY q zeta (t + 1) (towerOne q (t + 1))) := by
+        unfold towerRelNorm towerSub
+        dsimp only
+        rw [hZeroMulGen (t + 1), hMulOne (t + 1) (towerOne q (t + 1)), hZeroAdd]
       have hRelNeg : ∀ (s : Nat) (v : Tower2 q (s + 1)),
           towerRelNorm q zeta s (towerNeg q (s + 1) v) = towerRelNorm q zeta s v := by
         intro s ⟨v0, v1⟩
         unfold towerRelNorm
         dsimp only [towerNeg]
         rw [hMulNegL, hMulNegR, hNegNeg, hMulNegL, hMulNegR, hNegNeg]
-      rw [hRelNeg t]
       have hY1 : towerMulY q zeta (t + 1) (towerOne q (t + 1)) = (towerZero q t, towerOne q t) := by
         dsimp only [towerOne, towerMulY]
-        have hy0 : ∀ s, towerMulY q zeta s (towerZero q s) = towerZero q s := by
-          intro s; induction s with | zero => exact hFqMulZero zeta | succ s ihs => exact Prod.ext ihs rfl
-        rw [hy0 t]
-      rw [hY1]
+        rw [hMulYZeroGen t]
+      change towerNorm0 q zeta (t + 1) (towerRelNorm q zeta (t + 1) (towerZero q (t + 1), towerOne q (t + 1))) = -zeta
+      rw [hRelStep]
+      change towerNorm0 q zeta t (towerRelNorm q zeta t (towerNeg q (t + 1) (towerMulY q zeta (t + 1) (towerOne q (t + 1))))) = -zeta
+      rw [hRelNeg t, hY1]
       exact ih
   -- Therefore `towerNorm0 q zeta t (towerMulY q zeta t w) = (± zeta) * towerNorm0 q zeta t w`!
   have hMulYEqGen : ∀ (t : Nat) (w : Tower2 q (t + 1)),
@@ -4756,7 +4826,7 @@ theorem tower2_field_inv_spec (q : Nat) [NeZero q]
       have h0 := hMulAdd s x (towerZero q s) (towerZero q s)
       rw [hAddZero s (towerZero q s)] at h0
       have h1 := congrArg (fun z => towerAdd q s z (towerNeg q s (towerMul q zeta s x (towerZero q s)))) h0
-      rw [hAddAssoc, hAddNeg, hAddZero, hAddNeg] at h1
+      rw [hAddAssoc, hAddNeg, hAddZero] at h1
       exact h1.symm
     rw [hzL t w0, hzL t w1, hZeroAdd, hZeroAdd,
         hMulComm t (towerOne q t) w1, hMulOne,
@@ -4781,45 +4851,9 @@ theorem tower2_field_inv_spec (q : Nat) [NeZero q]
           · exfalso
             have hn0 := (ih u0 h0).1
             have hsq0 : towerMul q zeta t u0 u0 = towerZero q t := by
-              rw [hEqSq]
-              have hz0 : towerMul q zeta t (towerZero q t) (towerZero q t) = towerZero q t := by
-                have h1 := (ih u0 h0).2.1
-                have := hMulAdd t (towerZero q t) (towerZero q t) (towerZero q t)
-                clear h1 this
-                induction t with
-                | zero => exact hFqMulZero 0
-                | succ r ihr =>
-                  have hy : ∀ s, towerMulY q zeta s (towerZero q s) = towerZero q s := by
-                    intro s; induction s with | zero => exact hFqMulZero zeta | succ s ihs => exact Prod.ext ihs rfl
-                  dsimp only [towerZero, towerMul]; rw [ihr, hy r, hAddZero]
-              have hy0 : ∀ s, towerMulY q zeta s (towerZero q s) = towerZero q s := by
-                intro s; induction s with | zero => exact hFqMulZero zeta | succ s ihs => exact Prod.ext ihs rfl
-              rw [hz0, hy0 t]
+              rw [hEqSq, hZeroMulGen t, hMulYZeroGen t]
             have hnm := hNorm0Mul t u0 u0
-            have hnZ : towerNorm0 q zeta t (towerZero q t) = 0 := by
-              clear * - hFqMulZero hFqAddZero hFqAddComm hFqAddNeg
-              induction t with
-              | zero => rfl
-              | succ s ihs =>
-                have hz : towerRelNorm q zeta s (towerZero q (s + 1)) = towerZero q s := by
-                  have h0mul : ∀ r, towerMul q zeta r (towerZero q r) (towerZero q r) = towerZero q r := by
-                    intro r; induction r with
-                    | zero => exact hFqMulZero 0
-                    | succ r ihr =>
-                      have hy : ∀ k, towerMulY q zeta k (towerZero q k) = towerZero q k := by
-                        intro k; induction k with | zero => exact hFqMulZero zeta | succ k ihk => exact Prod.ext ihk rfl
-                      dsimp only [towerZero, towerMul]; rw [ihr, hy r, ?_]
-                      clear * - hFqAddZero
-                      induction r with | zero => exact hFqAddZero 0 | succ k ihk => exact Prod.ext ihk ihk
-                  have hy : towerMulY q zeta s (towerZero q s) = towerZero q s := by
-                    induction s with | zero => exact hFqMulZero zeta | succ k ihk => exact Prod.ext ihk rfl
-                  unfold towerRelNorm towerSub
-                  dsimp only [towerZero]
-                  rw [h0mul s, hy]
-                  clear * - hFqAddNeg
-                  induction s with | zero => exact hFqAddNeg 0 | succ k ihk => exact Prod.ext ihk ihk
-                simp only [towerNorm0, hz, ihs]
-            rw [hsq0, hnZ] at hnm
+            rw [hsq0, hNormZeroGen t] at hnm
             -- `0 = N(u0) * N(u0)` in `Fin q` contradicts `N(u0) ≠ 0` by `invFq_spec`!
             have hinv := (invFq_spec q hq2 hq64 hFermat _ hn0).1
             have h1 := congrArg (fun x => invFq q (towerNorm0 q zeta t u0) * x) hnm.symm
@@ -4832,82 +4866,77 @@ theorem tower2_field_inv_spec (q : Nat) [NeZero q]
         let N1 := towerNorm0 q zeta t u1
         let invN1 := invFq q N1
         have hinv1 := (invFq_spec q hq2 hq64 hFermat N1 hn1_nz).2
+        have hFourSq : ∀ (z x y : Fin q), (z * (x * x)) * (y * y) = z * ((x * y) * (x * y)) := by
+          intro z x y
+          rw [Semiring.mul_assoc z (x * x) (y * y),
+              Semiring.mul_assoc x x (y * y),
+              ← Semiring.mul_assoc x y y,
+              fin_mul_comm (x * y) y,
+              ← Semiring.mul_assoc x y (x * y)]
         cases t with
         | zero =>
           -- `N0 * N0 = zeta * (N1 * N1)` in `Fin q`, so `(N0 * invN1)^2 = zeta`, contradicting `hNoSqPos`!
-          dsimp only [N0, N1, towerNorm0, towerMul, towerMulY] at hEqSq ⊢
-          have hSq : (u0 * invN1) * (u0 * invN1) = zeta := by
-            calc (u0 * invN1) * (u0 * invN1)
-                = (u0 * u0) * (invN1 * invN1) := by
-                  rw [Semiring.mul_assoc, ← Semiring.mul_assoc invN1 u0 invN1,
-                      Semiring.mul_comm invN1 u0, Semiring.mul_assoc, ← Semiring.mul_assoc]
-              _ = (zeta * (u1 * u1)) * (invN1 * invN1) := by rw [hEqSq]
-              _ = zeta * ((u1 * invN1) * (u1 * invN1)) := by
-                  rw [Semiring.mul_assoc, Semiring.mul_assoc u1 u1 _,
-                      ← Semiring.mul_assoc u1 invN1 invN1, Semiring.mul_comm (u1 * invN1) invN1,
-                      ← Semiring.mul_assoc invN1 u1 invN1, Semiring.mul_comm invN1 u1,
-                      Semiring.mul_assoc u1 (u1 * invN1) invN1,
-                      ← Semiring.mul_assoc u1 invN1 (u1 * invN1)]
-              _ = zeta * (1 * 1) := by rw [hinv1]
+          let u0' : Fin q := u0
+          let u1' : Fin q := u1
+          change u0' * u0' = zeta * (u1' * u1') at hEqSq
+          have hinv1' : u1' * invN1 = 1 := hinv1
+          have hSq : (u0' * invN1) * (u0' * invN1) = zeta := by
+            calc (u0' * invN1) * (u0' * invN1)
+                = (u0' * u0') * (invN1 * invN1) := by
+                  rw [Semiring.mul_assoc, ← Semiring.mul_assoc invN1 u0' invN1,
+                      fin_mul_comm invN1 u0', Semiring.mul_assoc, ← Semiring.mul_assoc]
+              _ = (zeta * (u1' * u1')) * (invN1 * invN1) := by rw [hEqSq]
+              _ = zeta * ((u1' * invN1) * (u1' * invN1)) := hFourSq zeta u1' invN1
+              _ = zeta * (1 * 1) := by rw [hinv1']
               _ = zeta := by rw [Semiring.mul_one, Semiring.mul_one]
-          exact hNoSqPos (u0 * invN1) hSq
+          exact hNoSqPos (u0' * invN1) hSq
         | succ r =>
           -- `N0 * N0 = (-zeta) * (N1 * N1)` in `Fin q`, so `(N0 * invN1)^2 = -zeta`, contradicting `hNoSqNeg`!
           have hN := congrArg (towerNorm0 q zeta (r + 1)) hEqSq
-          rw [hMulYEqGen r, hNorm0Mul, hNorm0Mul, hNorm0Mul, hNormY r] at hN
+          rw [hMulYEqGen r,
+              hNorm0Mul (r + 1) u0 u0,
+              hNorm0Mul (r + 1) ((towerZero q r, towerOne q r) : Tower2 q (r + 1)) (towerMul q zeta (r + 1) u1 u1),
+              hNorm0Mul (r + 1) u1 u1,
+              hNormY r] at hN
           change N0 * N0 = (-zeta) * (N1 * N1) at hN
           have hSq : (N0 * invN1) * (N0 * invN1) = -zeta := by
             calc (N0 * invN1) * (N0 * invN1)
                 = (N0 * N0) * (invN1 * invN1) := by
                   rw [Semiring.mul_assoc, ← Semiring.mul_assoc invN1 N0 invN1,
-                      Semiring.mul_comm invN1 N0, Semiring.mul_assoc, ← Semiring.mul_assoc]
+                      fin_mul_comm invN1 N0, Semiring.mul_assoc, ← Semiring.mul_assoc]
               _ = ((-zeta) * (N1 * N1)) * (invN1 * invN1) := by rw [hN]
-              _ = (-zeta) * ((N1 * invN1) * (N1 * invN1)) := by
-                  rw [Semiring.mul_assoc, Semiring.mul_assoc N1 N1 _,
-                      ← Semiring.mul_assoc N1 invN1 invN1, Semiring.mul_comm (N1 * invN1) invN1,
-                      ← Semiring.mul_assoc invN1 N1 invN1, Semiring.mul_comm invN1 N1,
-                      Semiring.mul_assoc N1 (N1 * invN1) invN1,
-                      ← Semiring.mul_assoc N1 invN1 (N1 * invN1)]
+              _ = (-zeta) * ((N1 * invN1) * (N1 * invN1)) := hFourSq (-zeta) N1 invN1
               _ = (-zeta) * (1 * 1) := by rw [hinv1]
               _ = -zeta := by rw [Semiring.mul_one, Semiring.mul_one]
           exact hNoSqNeg (N0 * invN1) hSq
     obtain ⟨hNormNz, hRelInvR, _⟩ := ih (towerRelNorm q zeta t (u0, u1)) hRelNz
-    refine ⟨hNormNz, ?_, ?_⟩
-    · -- `(u0, u1) * (u0 * nInv, -(u1 * nInv)) = (towerRelNorm (u0, u1) * nInv, 0) = (1, 0)`!
+    have hRightInv : towerMul q zeta (t + 1) (u0, u1) (towerInv q zeta (t + 1) (u0, u1)) =
+        towerOne q (t + 1) := by
       let nInv := towerInv q zeta t (towerRelNorm q zeta t (u0, u1))
-      change towerMul q zeta (t + 1) (u0, u1)
-          (towerMul q zeta t u0 nInv, towerNeg q t (towerMul q zeta t u1 nInv)) =
-        (towerOne q t, towerZero q t)
-      dsimp only [towerMul]
+      have hAddL : ∀ x y z : Tower2 q t,
+          towerAdd q t (towerMul q zeta t x z) (towerMul q zeta t y z) =
+          towerMul q zeta t (towerAdd q t x y) z := by
+        intro x y z; rw [hMulComm t (towerAdd q t x y) z, hMulAdd, hMulComm t z x, hMulComm t z y]
       refine Prod.ext ?_ ?_
-      · rw [hMulNegL, hMulYNeg,
+      · change towerAdd q t (towerMul q zeta t u0 (towerMul q zeta t u0 nInv))
+            (towerMulY q zeta t (towerMul q zeta t u1 (towerNeg q t (towerMul q zeta t u1 nInv)))) =
+          towerOne q t
+        rw [hMulNegR, hMulYNeg,
             ← hMulAssoc t u0 u0 nInv, ← hMulAssoc t u1 u1 nInv,
             ← hMulYLinear t (towerMul q zeta t u1 u1) nInv,
             ← hMulNegL t (towerMulY q zeta t (towerMul q zeta t u1 u1)) nInv,
-            ← hMulComm t nInv _, ← hMulComm t nInv (towerMul q zeta t u0 u0),
-            ← hMulAdd t nInv _ _, hMulComm t nInv _]
+            hAddL]
         exact hRelInvR
-      · rw [hMulNegR,
+      · change towerAdd q t (towerMul q zeta t u0 (towerNeg q t (towerMul q zeta t u1 nInv)))
+            (towerMul q zeta t u1 (towerMul q zeta t u0 nInv)) =
+          towerZero q t
+        rw [hMulNegR,
             ← hMulAssoc t u0 u1 nInv, ← hMulAssoc t u1 u0 nInv,
-            hMulComm t u1 u0, hAddNeg]
-    · rw [hMulComm]
-      -- Same as right inverse!
-      let nInv := towerInv q zeta t (towerRelNorm q zeta t (u0, u1))
-      change towerMul q zeta (t + 1) (u0, u1)
-          (towerMul q zeta t u0 nInv, towerNeg q t (towerMul q zeta t u1 nInv)) =
-        (towerOne q t, towerZero q t)
-      dsimp only [towerMul]
-      refine Prod.ext ?_ ?_
-      · rw [hMulNegL, hMulYNeg,
-            ← hMulAssoc t u0 u0 nInv, ← hMulAssoc t u1 u1 nInv,
-            ← hMulYLinear t (towerMul q zeta t u1 u1) nInv,
-            ← hMulNegL t (towerMulY q zeta t (towerMul q zeta t u1 u1)) nInv,
-            ← hMulComm t nInv _, ← hMulComm t nInv (towerMul q zeta t u0 u0),
-            ← hMulAdd t nInv _ _, hMulComm t nInv _]
-        exact hRelInvR
-      · rw [hMulNegR,
-            ← hMulAssoc t u0 u1 nInv, ← hMulAssoc t u1 u0 nInv,
-            hMulComm t u1 u0, hAddNeg]
+            hMulComm t u1 u0,
+            hAddComm t (towerNeg q t (towerMul q zeta t (towerMul q zeta t u0 u1) nInv)) _,
+            hAddNeg]
+    exact ⟨hNormNz, hRightInv,
+      by rw [hMulComm (t + 1) (towerInv q zeta (t + 1) (u0, u1)) ((u0, u1) : Tower2 q (t + 1))]; exact hRightInv⟩
 
 /-- `ζ`-twisted quotient ring `𝔽_q[X]/(X^m - ζ)` represented as `Fin m → Fin q`. -/
 abbrev SlotRing (q m : Nat) := Fin m → Fin q
@@ -4939,8 +4968,9 @@ def towerToSlot (q : Nat) [NeZero q] : (t : Nat) → Tower2 q t → SlotRing q (
   | 0, a => fun _ => a
   | t + 1, (u0, u1) =>
     fun k =>
-      let half : Fin (2 ^ t) := ⟨k.val / 2, by have := k.isLt; rw [Nat.pow_succ] at this; omega⟩
-      if k.val % 2 = 0 then towerToSlot q t u0 half else towerToSlot q t u1 half
+      let kv := k.val
+      let half : Fin (2 ^ t) := ⟨kv / 2, by have hkv : kv < 2 ^ (t + 1) := k.isLt; rw [Nat.pow_succ] at hkv; omega⟩
+      if kv % 2 = 0 then towerToSlot q t u0 half else towerToSlot q t u1 half
 
 theorem slotToTower_roundtrip (q : Nat) [NeZero q] : ∀ (t : Nat),
     (∀ f : SlotRing q (2 ^ t), towerToSlot q t (slotToTower q t f) = f) ∧
@@ -4979,7 +5009,7 @@ theorem slotToTower_roundtrip (q : Nat) [NeZero q] : ∀ (t : Nat),
           funext i
           have hm : (2 * i.val + 1) % 2 ≠ 0 := by omega
           have hd : (2 * i.val + 1) / 2 = i.val := by omega
-          simp [hm, hd]
+          simp only [hm, ↓reduceIte, hd]
         rw [h1, ih2]
 
 theorem slotToTower_zero_one (q : Nat) [NeZero q] : ∀ t : Nat,
@@ -4999,7 +5029,8 @@ theorem slotToTower_zero_one (q : Nat) [NeZero q] : ∀ t : Nat,
     · have ho : (fun i : Fin (2 ^ t) => oneSlot q (2 ^ (t + 1)) ⟨2 * i.val + 1, by have := i.isLt; rw [Nat.pow_succ]; omega⟩) =
           zeroSlot q (2 ^ t) := by
         funext i; unfold oneSlot zeroSlot; dsimp only
-        simp [show 2 * i.val + 1 ≠ 0 by omega]
+        have hnz : 2 * i.val + 1 ≠ 0 := by omega
+        simp only [hnz, ↓reduceIte]
       rw [ho, ih0]
 
 theorem towerToSlot_mul_hom (q : Nat) [NeZero q] (zeta : Fin q) : ∀ (t : Nat),
@@ -5017,16 +5048,16 @@ theorem towerToSlot_mul_hom (q : Nat) [NeZero q] (zeta : Fin q) : ∀ (t : Nat),
   | 0 => by
     refine ⟨fun _ _ => rfl, ?_, ?_⟩
     · intro u; funext ⟨k, hk⟩
-      have hk0 : k = 0 := by simp at hk; omega
+      have hk0 : k = 0 := by change k < 1 at hk; omega
       subst hk0; rfl
     · intro u v; funext ⟨k, hk⟩
-      have hk0 : k = 0 := by simp at hk; omega
+      have hk0 : k = 0 := by change k < 1 at hk; omega
       subst hk0
-      unfold towerToSlot towerMul mulSlot sumFq
-      dsimp only
-      simp only [Nat.le_refl, ↓reduceIte]
-      apply Fin.ext; change (u.val * v.val) % q = (0 + (u.val * v.val) % q) % q
-      simp
+      let u' : Fin q := u
+      let v' : Fin q := v
+      apply Fin.ext
+      change (u'.val * v'.val) % q = (0 + (u'.val * v'.val) % q) % q
+      rw [Nat.zero_add, Nat.mod_mod]
   | t + 1 => by
     let instT : NeZero (2 ^ t) := ⟨Nat.ne_of_gt (Nat.pow_pos (by decide))⟩
     let instT1 : NeZero (2 ^ (t + 1)) := ⟨Nat.ne_of_gt (Nat.pow_pos (by decide))⟩
@@ -5076,7 +5107,7 @@ theorem towerToSlot_mul_hom (q : Nat) [NeZero q] (zeta : Fin q) : ∀ (t : Nat),
           sumFq q n (fun a => F (2 * a)) + sumFq q n (fun a => F (2 * a + 1)) := by
         intro n; induction n with
         | zero =>
-          intro _; simp only [Nat.mul_zero, sumFq]
+          intro _; simp only [sumFq]
           apply Fin.ext; simp
         | succ n ihn =>
           intro F
@@ -5095,41 +5126,38 @@ theorem towerToSlot_mul_hom (q : Nat) [NeZero q] (zeta : Fin q) : ∀ (t : Nat),
       exact hgen (2 ^ t) F
     simp only [towerMul, towerToSlot]
     by_cases hev : k % 2 = 0
-    · -- Even output index `k = 2 * m0` (`m0 = k / 2 < 2^t`):
-      let m0 := k / 2
-      have hm0 : m0 < 2 ^ t := by rw [Nat.pow_succ] at hk; omega
-      have hkEq : k = 2 * m0 := by omega
-      simp only [hev, ↓reduceIte, ihAdd, ihMul, ihY (mulSlot q (2 ^ t) zeta (towerToSlot q t u1) (towerToSlot q t v1))]
+    · -- Even output index `k = 2 * (k / 2)` (`k / 2 < 2^t`):
+      have hm0 : k / 2 < 2 ^ t := by rw [Nat.pow_succ] at hk; omega
+      have hkEq : k = 2 * (k / 2) := by omega
+      simp only [hev, ↓reduceIte, ihAdd, ihY (towerMul q zeta t u1 v1), ihMul]
       unfold mulSlot
       rw [hSplitEvenOdd]
       dsimp only
       congr 1
       · apply sumFq_congr; intro a ha
-        have hleIff : (a ≤ m0) ↔ (2 * a ≤ k) := by omega
+        have hleIff : (a ≤ k / 2) ↔ (2 * a ≤ k) := by omega
         have ha2ev : (2 * a) % 2 = 0 := by omega
-        have ha2div : (2 * a) / 2 = a := by omega
         have haMod : a % (2 ^ t) = a := Nat.mod_eq_of_lt ha
         have ha2Mod : (2 * a) % (2 ^ (t + 1)) = 2 * a := Nat.mod_eq_of_lt (by rw [Nat.pow_succ]; omega)
-        by_cases ham : a ≤ m0
+        by_cases ham : a ≤ k / 2
         · have h2am : 2 * a ≤ k := hleIff.mp ham
           have hjEv : (k - 2 * a) % 2 = 0 := by omega
-          have hjDiv : (k - 2 * a) / 2 = m0 - a := by omega
-          have hjMod1 : (m0 - a) % (2 ^ t) = m0 - a := Nat.mod_eq_of_lt (by omega)
+          have hjMod1 : (k / 2 - a) % (2 ^ t) = k / 2 - a := Nat.mod_eq_of_lt (by omega)
           have hjMod2 : (k - 2 * a) % (2 ^ (t + 1)) = k - 2 * a := Nat.mod_eq_of_lt (by omega)
-          simp only [ham, h2am, ↓reduceIte, haMod, ha2Mod, hjMod1, hjMod2, towerToSlot, ha2ev, hjEv]
-          congr 2 <;> apply Fin.ext <;> dsimp only <;> omega
+          simp only [ham, h2am, ↓reduceIte, haMod, ha2Mod, hjMod1, hjMod2, ha2ev, hjEv]
+          congr 2 <;> apply Fin.ext <;> (try dsimp only) <;> omega
         · have h2am : ¬ (2 * a ≤ k) := fun h => ham (hleIff.mpr h)
           have hjEv : (k + 2 ^ (t + 1) - 2 * a) % 2 = 0 := by rw [Nat.pow_succ]; omega
-          have hjDiv : (k + 2 ^ (t + 1) - 2 * a) / 2 = m0 + 2 ^ t - a := by rw [Nat.pow_succ]; omega
-          have hjMod1 : (m0 + 2 ^ t - a) % (2 ^ t) = m0 + 2 ^ t - a := Nat.mod_eq_of_lt (by omega)
+          have hjMod1 : (k / 2 + 2 ^ t - a) % (2 ^ t) = k / 2 + 2 ^ t - a := Nat.mod_eq_of_lt (by omega)
           have hjMod2 : (k + 2 ^ (t + 1) - 2 * a) % (2 ^ (t + 1)) = k + 2 ^ (t + 1) - 2 * a :=
             Nat.mod_eq_of_lt (by rw [Nat.pow_succ]; omega)
-          simp only [ham, h2am, ↓reduceIte, haMod, ha2Mod, hjMod1, hjMod2, towerToSlot, ha2ev, hjEv]
-          congr 3 <;> apply Fin.ext <;> dsimp only <;> omega
-      · -- Odd `i = 2 * a + 1` matches `Y * (u1 * v1)` at `m0`!
-        by_cases hm0_0 : m0 = 0
+          simp only [ham, h2am, ↓reduceIte, haMod, ha2Mod, hjMod1, hjMod2, ha2ev, hjEv]
+          congr 3 <;> apply Fin.ext <;> (try dsimp only) <;> (try rw [Nat.pow_succ]) <;> omega
+      · -- Odd `i = 2 * a + 1` matches `Y * (u1 * v1)` at `k / 2`!
+        by_cases hm0_0 : k / 2 = 0
         · have hk0 : k = 0 := by omega
-          simp only [hm0_0, ↓reduceIte, sumFq_mul_left]
+          simp only [hm0_0, ↓reduceIte]
+          rw [← sumFq_mul_left]
           apply sumFq_congr; intro a ha
           have h2a_gt : ¬ (2 * a + 1 ≤ k) := by omega
           have hle1 : a ≤ 2 ^ t - 1 := by omega
@@ -5140,75 +5168,82 @@ theorem towerToSlot_mul_hom (q : Nat) [NeZero q] (zeta : Fin q) : ∀ (t : Nat),
             rw [hk0, Nat.zero_add]; exact Nat.mod_eq_of_lt (by rw [Nat.pow_succ]; omega)
           have haOdd : (2 * a + 1) % 2 ≠ 0 := by omega
           have hjOdd : (2 ^ (t + 1) - (2 * a + 1)) % 2 ≠ 0 := by rw [Nat.pow_succ]; omega
-          simp only [hle1, h2a_gt, ↓reduceIte, haMod, ha2Mod, hjMod1, hjMod2, towerToSlot, haOdd, hjOdd]
-          congr 3 <;> apply Fin.ext <;> dsimp only <;> (try rw [Nat.pow_succ]) <;> omega
+          simp only [hle1, h2a_gt, ↓reduceIte, haMod, ha2Mod, hjMod1, hjMod2, haOdd, hjOdd]
+          congr 3 <;> apply Fin.ext <;> (try dsimp only) <;> (try rw [Nat.pow_succ]) <;> omega
         · simp only [hm0_0, ↓reduceIte]
           apply sumFq_congr; intro a ha
-          have hleIff : (a ≤ m0 - 1) ↔ (2 * a + 1 ≤ k) := by omega
+          have hleIff : (a ≤ k / 2 - 1) ↔ (2 * a + 1 ≤ k) := by omega
           have haMod : a % (2 ^ t) = a := Nat.mod_eq_of_lt ha
           have ha2Mod : (2 * a + 1) % (2 ^ (t + 1)) = 2 * a + 1 := Nat.mod_eq_of_lt (by rw [Nat.pow_succ]; omega)
           have haOdd : (2 * a + 1) % 2 ≠ 0 := by omega
-          by_cases ham : a ≤ m0 - 1
+          by_cases ham : a ≤ k / 2 - 1
           · have h2am : 2 * a + 1 ≤ k := hleIff.mp ham
-            have hjMod1 : (m0 - 1 - a) % (2 ^ t) = m0 - 1 - a := Nat.mod_eq_of_lt (by omega)
+            have hjMod1 : (k / 2 - 1 - a) % (2 ^ t) = k / 2 - 1 - a := Nat.mod_eq_of_lt (by omega)
             have hjMod2 : (k - (2 * a + 1)) % (2 ^ (t + 1)) = k - (2 * a + 1) := Nat.mod_eq_of_lt (by omega)
             have hjOdd : (k - (2 * a + 1)) % 2 ≠ 0 := by omega
-            simp only [ham, h2am, ↓reduceIte, haMod, ha2Mod, hjMod1, hjMod2, towerToSlot, haOdd, hjOdd]
-            congr 2 <;> apply Fin.ext <;> dsimp only <;> omega
+            simp only [ham, h2am, ↓reduceIte, haMod, ha2Mod, hjMod1, hjMod2, haOdd, hjOdd]
+            congr 2 <;> apply Fin.ext <;> (try dsimp only) <;> omega
           · have h2am : ¬ (2 * a + 1 ≤ k) := fun h => ham (hleIff.mpr h)
-            have hjMod1 : (m0 - 1 + 2 ^ t - a) % (2 ^ t) = m0 - 1 + 2 ^ t - a := Nat.mod_eq_of_lt (by omega)
+            have hjMod1 : (k / 2 - 1 + 2 ^ t - a) % (2 ^ t) = k / 2 - 1 + 2 ^ t - a := Nat.mod_eq_of_lt (by omega)
             have hjMod2 : (k + 2 ^ (t + 1) - (2 * a + 1)) % (2 ^ (t + 1)) = k + 2 ^ (t + 1) - (2 * a + 1) :=
               Nat.mod_eq_of_lt (by rw [Nat.pow_succ]; omega)
             have hjOdd : (k + 2 ^ (t + 1) - (2 * a + 1)) % 2 ≠ 0 := by rw [Nat.pow_succ]; omega
-            simp only [ham, h2am, ↓reduceIte, haMod, ha2Mod, hjMod1, hjMod2, towerToSlot, haOdd, hjOdd]
-            congr 3 <;> apply Fin.ext <;> dsimp only <;> (try rw [Nat.pow_succ]) <;> omega
-    · -- Odd output index `k = 2 * m0 + 1` (`m0 = k / 2 < 2^t`):
-      let m0 := k / 2
-      have hm0 : m0 < 2 ^ t := by rw [Nat.pow_succ] at hk; omega
-      have hkEq : k = 2 * m0 + 1 := by omega
+            simp only [ham, h2am, ↓reduceIte, haMod, ha2Mod, hjMod1, hjMod2, haOdd, hjOdd]
+            congr 3 <;> apply Fin.ext <;> (try dsimp only) <;> (try rw [Nat.pow_succ]) <;> omega
+    · -- Odd output index `k = 2 * (k / 2) + 1` (`k / 2 < 2^t`):
+      have hm0 : k / 2 < 2 ^ t := by rw [Nat.pow_succ] at hk; omega
+      have hkEq : k = 2 * (k / 2) + 1 := by omega
       simp only [hev, ↓reduceIte, ihAdd, ihMul]
       unfold mulSlot
       rw [hSplitEvenOdd]
       dsimp only
       congr 1
       · apply sumFq_congr; intro a ha
-        have hleIff : (a ≤ m0) ↔ (2 * a ≤ k) := by omega
+        have hleIff : (a ≤ k / 2) ↔ (2 * a ≤ k) := by omega
         have haMod : a % (2 ^ t) = a := Nat.mod_eq_of_lt ha
         have ha2Mod : (2 * a) % (2 ^ (t + 1)) = 2 * a := Nat.mod_eq_of_lt (by rw [Nat.pow_succ]; omega)
         have haEv : (2 * a) % 2 = 0 := by omega
-        by_cases ham : a ≤ m0
+        by_cases ham : a ≤ k / 2
         · have h2am : 2 * a ≤ k := hleIff.mp ham
-          have hjMod1 : (m0 - a) % (2 ^ t) = m0 - a := Nat.mod_eq_of_lt (by omega)
+          have hjMod1 : (k / 2 - a) % (2 ^ t) = k / 2 - a := Nat.mod_eq_of_lt (by omega)
           have hjMod2 : (k - 2 * a) % (2 ^ (t + 1)) = k - 2 * a := Nat.mod_eq_of_lt (by omega)
           have hjOdd : (k - 2 * a) % 2 ≠ 0 := by omega
-          simp only [ham, h2am, ↓reduceIte, haMod, ha2Mod, hjMod1, hjMod2, towerToSlot, haEv, hjOdd]
-          congr 2 <;> apply Fin.ext <;> dsimp only <;> omega
+          simp only [ham, h2am, ↓reduceIte, haMod, ha2Mod, hjMod1, hjMod2, haEv, hjOdd]
+          congr 2 <;> apply Fin.ext <;> (try dsimp only) <;> omega
         · have h2am : ¬ (2 * a ≤ k) := fun h => ham (hleIff.mpr h)
-          have hjMod1 : (m0 + 2 ^ t - a) % (2 ^ t) = m0 + 2 ^ t - a := Nat.mod_eq_of_lt (by omega)
+          have hjMod1 : (k / 2 + 2 ^ t - a) % (2 ^ t) = k / 2 + 2 ^ t - a := Nat.mod_eq_of_lt (by omega)
           have hjMod2 : (k + 2 ^ (t + 1) - 2 * a) % (2 ^ (t + 1)) = k + 2 ^ (t + 1) - 2 * a :=
             Nat.mod_eq_of_lt (by rw [Nat.pow_succ]; omega)
           have hjOdd : (k + 2 ^ (t + 1) - 2 * a) % 2 ≠ 0 := by rw [Nat.pow_succ]; omega
-          simp only [ham, h2am, ↓reduceIte, haMod, ha2Mod, hjMod1, hjMod2, towerToSlot, haEv, hjOdd]
-          congr 3 <;> apply Fin.ext <;> dsimp only <;> (try rw [Nat.pow_succ]) <;> omega
+          simp only [ham, h2am, ↓reduceIte, haMod, ha2Mod, hjMod1, hjMod2, haEv, hjOdd]
+          congr 3 <;> apply Fin.ext <;> (try dsimp only) <;> (try rw [Nat.pow_succ]) <;> omega
       · apply sumFq_congr; intro a ha
-        have hleIff : (a ≤ m0) ↔ (2 * a + 1 ≤ k) := by omega
+        have hleIff : (a ≤ k / 2) ↔ (2 * a + 1 ≤ k) := by omega
         have haMod : a % (2 ^ t) = a := Nat.mod_eq_of_lt ha
         have ha2Mod : (2 * a + 1) % (2 ^ (t + 1)) = 2 * a + 1 := Nat.mod_eq_of_lt (by rw [Nat.pow_succ]; omega)
         have haOdd : (2 * a + 1) % 2 ≠ 0 := by omega
-        by_cases ham : a ≤ m0
+        by_cases ham : a ≤ k / 2
         · have h2am : 2 * a + 1 ≤ k := hleIff.mp ham
-          have hjMod1 : (m0 - a) % (2 ^ t) = m0 - a := Nat.mod_eq_of_lt (by omega)
+          have hjMod1 : (k / 2 - a) % (2 ^ t) = k / 2 - a := Nat.mod_eq_of_lt (by omega)
           have hjMod2 : (k - (2 * a + 1)) % (2 ^ (t + 1)) = k - (2 * a + 1) := Nat.mod_eq_of_lt (by omega)
           have hjEv : (k - (2 * a + 1)) % 2 = 0 := by omega
-          simp only [ham, h2am, ↓reduceIte, haMod, ha2Mod, hjMod1, hjMod2, towerToSlot, haOdd, hjEv]
-          congr 2 <;> apply Fin.ext <;> dsimp only <;> omega
+          simp only [ham, h2am, ↓reduceIte, haMod, ha2Mod, hjMod1, hjMod2, haOdd, hjEv]
+          congr 2 <;> apply Fin.ext <;> (try dsimp only) <;> omega
         · have h2am : ¬ (2 * a + 1 ≤ k) := fun h => ham (hleIff.mpr h)
-          have hjMod1 : (m0 + 2 ^ t - a) % (2 ^ t) = m0 + 2 ^ t - a := Nat.mod_eq_of_lt (by omega)
+          have hjMod1 : (k / 2 + 2 ^ t - a) % (2 ^ t) = k / 2 + 2 ^ t - a := Nat.mod_eq_of_lt (by omega)
           have hjMod2 : (k + 2 ^ (t + 1) - (2 * a + 1)) % (2 ^ (t + 1)) = k + 2 ^ (t + 1) - (2 * a + 1) :=
             Nat.mod_eq_of_lt (by rw [Nat.pow_succ]; omega)
           have hjEv : (k + 2 ^ (t + 1) - (2 * a + 1)) % 2 = 0 := by rw [Nat.pow_succ]; omega
-          simp only [ham, h2am, ↓reduceIte, haMod, ha2Mod, hjMod1, hjMod2, towerToSlot, haOdd, hjEv]
-          congr 3 <;> apply Fin.ext <;> dsimp only <;> (try rw [Nat.pow_succ]) <;> omega
+          simp only [ham, h2am, ↓reduceIte, haMod, ha2Mod, hjMod1, hjMod2, haOdd, hjEv]
+          congr 3 <;> apply Fin.ext <;> (try dsimp only) <;> (try rw [Nat.pow_succ]) <;> omega
+
+private theorem slot_idx_lt {s m r : Nat} (hs : s < 8) (hr : r < m) : s * m + r < 8 * m := by
+  have hm : (s + 1) * m ≤ 8 * m := Nat.mul_le_mul_right m (by omega)
+  rw [Nat.add_mul, Nat.one_mul] at hm
+  omega
+
+private theorem slot_mod_idx_lt (s : Nat) {m r : Nat} (hr : r < m) : (s % 8) * m + r < 8 * m :=
+  slot_idx_lt (Nat.mod_lt s (by decide)) hr
 
 /-- 8-slot negacyclic Vandermonde CRT evaluation `rqToSlots : Rq q (8 * m) → Fin 8 → SlotRing q m`:
     writes `g(X) = ∑_{r < m} X^r (∑_{s < 8} g_{s*m + r} Y^s)` with `Y = X^m` and evaluates `Y ↦ ζ_j`! -/
@@ -5219,7 +5254,7 @@ def rqToSlots (q m z16 : Nat) [NeZero q] (g : Rq q (8 * m)) : Fin 8 → SlotRing
   fun j r =>
     let zj := slotRoot q z16 j
     sumFq q 8 (fun s =>
-      (zj ^ s) * g ⟨s * m + r.val, by have := r.isLt; omega⟩)
+      (zj ^ s) * g ⟨(s % 8) * m + r.val, slot_mod_idx_lt s r.isLt⟩)
 
 /-- Inverse 8-slot Vandermonde CRT `slotsToRq : (Fin 8 → SlotRing q m) → Rq q (8 * m)`! -/
 def slotsToRq (q m z16 : Nat) [NeZero q] [hm : NeZero m]
@@ -5304,27 +5339,29 @@ theorem eight_slot_crt_ring_iso_and_inv (q t z16 : Nat) [NeZero q]
     intro g; funext k
     unfold slotsToRq rqToSlots
     dsimp only
-    let s1 : Fin 8 := ⟨k.val / m, by have := k.isLt; omega⟩
+    let kv := k.val
+    have hklt : kv < m * 8 := by have h : kv < 8 * m := k.isLt; rw [Nat.mul_comm] at h; exact h
+    let s1 : Fin 8 := ⟨k.val / m, Nat.div_lt_of_lt_mul hklt⟩
     let r : Fin m := ⟨k.val % m, Nat.mod_lt _ hmPos⟩
     -- Pull `sumFq q 8` over `s2` outside `sumFq q 8` over `j`:
     have hInner : sumFq q 8 (fun j =>
         (invFq q (Fin.ofNat q 8) * (slotRoot q z16 ⟨j % 8, Nat.mod_lt _ (by decide)⟩ ^ ((16 - s1.val) % 16))) *
         sumFq q 8 (fun s2 =>
           (slotRoot q z16 ⟨j % 8, Nat.mod_lt _ (by decide)⟩ ^ s2) *
-          g ⟨s2 * m + r.val, by have := r.isLt; omega⟩)) =
+          g ⟨(s2 % 8) * m + r.val, slot_mod_idx_lt s2 r.isLt⟩)) =
         sumFq q 8 (fun s2 =>
           sumFq q 8 (fun j =>
             ((invFq q (Fin.ofNat q 8) * (slotRoot q z16 ⟨j % 8, Nat.mod_lt _ (by decide)⟩ ^ ((16 - s1.val) % 16))) *
              (slotRoot q z16 ⟨j % 8, Nat.mod_lt _ (by decide)⟩ ^ s2))) *
-          g ⟨s2 * m + r.val, by have := r.isLt; omega⟩) := by
+          g ⟨(s2 % 8) * m + r.val, slot_mod_idx_lt s2 r.isLt⟩) := by
       calc _ = sumFq q 8 (fun j => sumFq q 8 (fun s2 =>
               ((invFq q (Fin.ofNat q 8) * (slotRoot q z16 ⟨j % 8, Nat.mod_lt _ (by decide)⟩ ^ ((16 - s1.val) % 16))) *
                (slotRoot q z16 ⟨j % 8, Nat.mod_lt _ (by decide)⟩ ^ s2)) *
-              g ⟨s2 * m + r.val, by have := r.isLt; omega⟩)) := by
+              g ⟨(s2 % 8) * m + r.val, slot_mod_idx_lt s2 r.isLt⟩)) := by
             apply sumFq_congr; intro j _
             rw [← sumFq_mul_left]
             apply sumFq_congr; intro s2 _
-            rw [Semiring.mul_assoc]
+            rw [← Semiring.mul_assoc]
         _ = _ := by
             rw [sumFq_swap]
             apply sumFq_congr; intro s2 _
@@ -5333,7 +5370,7 @@ theorem eight_slot_crt_ring_iso_and_inv (q t z16 : Nat) [NeZero q]
         (invFq q (Fin.ofNat q 8) * (slotRoot q z16 ⟨j % 8, Nat.mod_lt _ (by decide)⟩ ^ ((16 - s1.val) % 16))) *
         sumFq q 8 (fun s2 =>
           (slotRoot q z16 ⟨j % 8, Nat.mod_lt _ (by decide)⟩ ^ s2) *
-          g ⟨s2 * m + r.val, by have := r.isLt; omega⟩)) = g k
+          g ⟨(s2 % 8) * m + r.val, slot_mod_idx_lt s2 r.isLt⟩)) = g k
     rw [hInner]
     have hDelta : ∀ s2 < 8,
         sumFq q 8 (fun j =>
@@ -5343,13 +5380,13 @@ theorem eight_slot_crt_ring_iso_and_inv (q t z16 : Nat) [NeZero q]
       intro s2 hs2
       have ho := hOrthS s1 (List.mem_finRange s1) ⟨s2, hs2⟩ (List.mem_finRange _)
       simpa [decide_eq_true_eq] using ho
-    have h collapse : sumFq q 8 (fun s2 =>
-        (if s1.val = s2 then (1 : Fin q) else 0) * g ⟨s2 * m + r.val, by have := r.isLt; omega⟩) =
-        g ⟨s1.val * m + r.val, by have := s1.isLt; have := r.isLt; omega⟩ := by
+    have hcollapse : sumFq q 8 (fun s2 =>
+        (if s1.val = s2 then (1 : Fin q) else 0) * g ⟨(s2 % 8) * m + r.val, slot_mod_idx_lt s2 r.isLt⟩) =
+        g ⟨(s1.val % 8) * m + r.val, slot_mod_idx_lt s1.val r.isLt⟩ := by
       have hgen : ∀ n ≤ 8,
           sumFq q n (fun s2 =>
-            (if s1.val = s2 then (1 : Fin q) else 0) * g ⟨s2 * m + r.val, by have := r.isLt; omega⟩) =
-          if s1.val < n then g ⟨s1.val * m + r.val, by have := s1.isLt; have := r.isLt; omega⟩ else 0 := by
+            (if s1.val = s2 then (1 : Fin q) else 0) * g ⟨(s2 % 8) * m + r.val, slot_mod_idx_lt s2 r.isLt⟩) =
+          if s1.val < n then g ⟨(s1.val % 8) * m + r.val, slot_mod_idx_lt s1.val r.isLt⟩ else 0 := by
         intro n hn; induction n with
         | zero => simp [sumFq]
         | succ n ihn =>
@@ -5357,7 +5394,9 @@ theorem eight_slot_crt_ring_iso_and_inv (q t z16 : Nat) [NeZero q]
           by_cases hsn : s1.val = n
           · have hlt : ¬ (s1.val < n) := by omega
             have hlt1 : s1.val < n + 1 := by omega
-            simp only [hlt, hsn, hlt1, ↓reduceIte, Semiring.one_mul]
+            simp only [hlt, hlt1, ↓reduceIte]
+            rw [hsn]
+            simp only [↓reduceIte, Semiring.one_mul]
             apply Fin.ext; change (0 + (g _).val) % q = (g _).val
             rw [Nat.zero_add, Nat.mod_eq_of_lt (g _).isLt]
           · by_cases hlt : s1.val < n
@@ -5374,15 +5413,16 @@ theorem eight_slot_crt_ring_iso_and_inv (q t z16 : Nat) [NeZero q]
     rw [sumFq_congr q (fun s2 hs2 => by rw [hDelta s2 hs2]), hcollapse]
     congr 1; apply Fin.ext
     dsimp only [s1, r]
-    rw [Nat.mul_comm (k.val / m) m, Nat.div_add_mod]
+    rw [Nat.mod_eq_of_lt s1.isLt, Nat.mul_comm (k.val / m) m, Nat.div_add_mod]
   -- (1b) `rqToSlots (slotsToRq sl) = sl`:
   have hRight : ∀ sl : Fin 8 → SlotRing q m, rqToSlots q m z16 (slotsToRq q m z16 sl) = sl := by
     intro sl; funext j1 r
     unfold rqToSlots slotsToRq
     dsimp only
     have hSimpIdx : ∀ s < 8,
-        (s * m + r.val) / m = s ∧ (s * m + r.val) % m = r.val := by
-      intro s _
+        ((s % 8) * m + r.val) / m = s ∧ ((s % 8) * m + r.val) % m = r.val := by
+      intro s hs
+      rw [Nat.mod_eq_of_lt hs]
       have h1 : (r.val + m * s) / m = r.val / m + s := Nat.add_mul_div_left r.val s hmPos
       have h2 : r.val / m = 0 := Nat.div_eq_of_lt r.isLt
       have h3 : (r.val + m * s) % m = r.val % m := Nat.add_mul_mod_self_left r.val m s
@@ -5392,8 +5432,8 @@ theorem eight_slot_crt_ring_iso_and_inv (q t z16 : Nat) [NeZero q]
         (slotRoot q z16 j1 ^ s) *
         sumFq q 8 (fun j2 =>
           (invFq q (Fin.ofNat q 8) *
-           (slotRoot q z16 ⟨j2 % 8, Nat.mod_lt _ (by decide)⟩ ^ ((16 - (s * m + r.val) / m) % 16))) *
-          sl ⟨j2 % 8, Nat.mod_lt _ (by decide)⟩ ⟨(s * m + r.val) % m, Nat.mod_lt _ hmPos⟩)) =
+           (slotRoot q z16 ⟨j2 % 8, Nat.mod_lt _ (by decide)⟩ ^ ((16 - ((s % 8) * m + r.val) / m) % 16))) *
+          sl ⟨j2 % 8, Nat.mod_lt _ (by decide)⟩ ⟨((s % 8) * m + r.val) % m, Nat.mod_lt _ hmPos⟩)) =
         sumFq q 8 (fun j2 =>
           sumFq q 8 (fun s =>
             (slotRoot q z16 j1 ^ s) *
@@ -5409,8 +5449,8 @@ theorem eight_slot_crt_ring_iso_and_inv (q t z16 : Nat) [NeZero q]
             obtain ⟨hd, hm'⟩ := hSimpIdx s hs
             rw [← sumFq_mul_left]
             apply sumFq_congr; intro j2 _
-            rw [hd, Semiring.mul_assoc]
-            congr 2; apply Fin.ext; exact hm'
+            rw [hd, ← Semiring.mul_assoc]
+            congr 1; congr 1; apply Fin.ext; exact hm'
         _ = _ := by
             rw [sumFq_swap]
             apply sumFq_congr; intro j2 _
@@ -5442,7 +5482,9 @@ theorem eight_slot_crt_ring_iso_and_inv (q t z16 : Nat) [NeZero q]
           have hlt1 : j1.val < n + 1 := by omega
           have hjEq : (⟨n % 8, Nat.mod_lt _ (by decide)⟩ : Fin 8) = j1 := by
             apply Fin.ext; dsimp only; rw [Nat.mod_eq_of_lt (by omega), hjn]
-          simp only [hlt, hjn, hlt1, ↓reduceIte, Semiring.one_mul, hjEq]
+          simp only [hlt, hlt1, ↓reduceIte]
+          rw [hjn]
+          simp only [↓reduceIte, Semiring.one_mul, hjEq]
           apply Fin.ext; change (0 + (sl j1 r).val) % q = (sl j1 r).val
           rw [Nat.zero_add, Nat.mod_eq_of_lt (sl j1 r).isLt]
         · by_cases hlt : j1.val < n
@@ -5463,7 +5505,7 @@ theorem eight_slot_crt_ring_iso_and_inv (q t z16 : Nat) [NeZero q]
     intro a b j
     let zj := slotRoot q z16 j
     have hRootJ := hRoots j (List.mem_finRange j)
-    simp only [Bool.and_eq_true, decide_eq_true_eq, bne_iff_ne] at hRootJ
+    simp only [decide_eq_true_eq, bne_iff_ne] at hRootJ
     have hzj8 : zj ^ 8 = -(1 : Fin q) := hRootJ.1.1.2
     funext r
     unfold rqToSlots mulRq mulSlot
@@ -5502,21 +5544,21 @@ theorem eight_slot_crt_ring_iso_and_inv (q t z16 : Nat) [NeZero q]
         sumFq q 8 (fun s =>
           (zj ^ s) *
           sumFq q (8 * m) (fun i =>
-            let j_idx := if i ≤ s * m + r.val then (s * m + r.val) - i else (s * m + r.val) + 8 * m - i
+            let j_idx := if i ≤ (s % 8) * m + r.val then ((s % 8) * m + r.val) - i else ((s % 8) * m + r.val) + 8 * m - i
             let term := a ⟨i % (8 * m), Nat.mod_lt _ (by omega)⟩ * b ⟨j_idx % (8 * m), Nat.mod_lt _ (by omega)⟩
-            if i ≤ s * m + r.val then term else -term)) =
+            if i ≤ (s % 8) * m + r.val then term else -term)) =
         sumFq q m (fun r1 =>
           sumFq q 8 (fun s1 =>
             sumFq q 8 (fun s =>
               let i := s1 * m + r1
-              let j_idx := if i ≤ s * m + r.val then (s * m + r.val) - i else (s * m + r.val) + 8 * m - i
+              let j_idx := if i ≤ (s % 8) * m + r.val then ((s % 8) * m + r.val) - i else ((s % 8) * m + r.val) + 8 * m - i
               let term := a ⟨i % (8 * m), Nat.mod_lt _ (by omega)⟩ * b ⟨j_idx % (8 * m), Nat.mod_lt _ (by omega)⟩
-              (zj ^ s) * (if i ≤ s * m + r.val then term else -term)))) := by
+              (zj ^ s) * (if i ≤ (s % 8) * m + r.val then term else -term)))) := by
       calc _ = sumFq q 8 (fun s => sumFq q 8 (fun s1 => sumFq q m (fun r1 =>
               let i := s1 * m + r1
-              let j_idx := if i ≤ s * m + r.val then (s * m + r.val) - i else (s * m + r.val) + 8 * m - i
+              let j_idx := if i ≤ (s % 8) * m + r.val then ((s % 8) * m + r.val) - i else ((s % 8) * m + r.val) + 8 * m - i
               let term := a ⟨i % (8 * m), Nat.mod_lt _ (by omega)⟩ * b ⟨j_idx % (8 * m), Nat.mod_lt _ (by omega)⟩
-              (zj ^ s) * (if i ≤ s * m + r.val then term else -term)))) := by
+              (zj ^ s) * (if i ≤ (s % 8) * m + r.val then term else -term)))) := by
             apply sumFq_congr; intro s _
             rw [hSplit8m, ← sumFq_mul_left]
             apply sumFq_congr; intro s1 _
@@ -5534,13 +5576,13 @@ theorem eight_slot_crt_ring_iso_and_inv (q t z16 : Nat) [NeZero q]
     have hr2Mod : r2 % m = r2 := Nat.mod_eq_of_lt hr2
     have hRhsExpand :
         (let term :=
-          sumFq q 8 (fun s1 => (zj ^ s1) * a ⟨s1 * m + (r1 % m), by omega⟩) *
-          sumFq q 8 (fun s2 => (zj ^ s2) * b ⟨s2 * m + (r2 % m), by omega⟩)
+          sumFq q 8 (fun s1 => (zj ^ s1) * a ⟨(s1 % 8) * m + (r1 % m), slot_mod_idx_lt s1 (Nat.mod_lt _ hmPos)⟩) *
+          sumFq q 8 (fun s2 => (zj ^ s2) * b ⟨(s2 % 8) * m + (r2 % m), slot_mod_idx_lt s2 (Nat.mod_lt _ hmPos)⟩);
          if r1 ≤ r.val then term else zj * term) =
         sumFq q 8 (fun s1 =>
           sumFq q 8 (fun s2 =>
-            let prod := ((zj ^ s1) * a ⟨s1 * m + r1, by omega⟩) *
-                        ((zj ^ s2) * b ⟨s2 * m + r2, by omega⟩)
+            let prod := ((zj ^ s1) * a ⟨(s1 % 8) * m + r1, slot_mod_idx_lt s1 hr1⟩) *
+                        ((zj ^ s2) * b ⟨(s2 % 8) * m + r2, slot_mod_idx_lt s2 hr2⟩)
             if r1 ≤ r.val then prod else zj * prod)) := by
       dsimp only
       by_cases hle : r1 ≤ r.val
@@ -5550,45 +5592,62 @@ theorem eight_slot_crt_ring_iso_and_inv (q t z16 : Nat) [NeZero q]
         rw [← sumFq_mul_left]
         apply sumFq_congr; intro s1 _
         rw [← sumFq_mul_left, ← sumFq_mul_left]
-    change _ = (let term :=
-          sumFq q 8 (fun s1 => (zj ^ s1) * a ⟨s1 * m + (r1 % m), by omega⟩) *
-          sumFq q 8 (fun s2 => (zj ^ s2) * b ⟨s2 * m + (r2 % m), by omega⟩)
-         if r1 ≤ r.val then term else zj * term)
-    rw [hRhsExpand]
+    refine Eq.trans ?_ hRhsExpand.symm
     apply sumFq_congr; intro s1 hs1
     -- Reindex `s < 8` on LHS by `s = (s1 + s2 + carry) % 8` where `carry = if r1 ≤ r.val then 0 else 1`!
     -- Cyclic shift invariance of `sumFq q 8`: `∑_{s < 8} G s = ∑_{s2 < 8} G ((s2 + sh) % 8)`!
+    have hAddLen8 : ∀ (a0 b0 : Nat) (G : Nat → Fin q),
+        sumFq q (a0 + b0) G = sumFq q a0 G + sumFq q b0 (fun x => G (a0 + x)) := by
+      intro a0 b0; induction b0 with
+      | zero =>
+        intro G; simp only [Nat.add_zero, sumFq]; apply Fin.ext
+        change (sumFq q a0 G).val = ((sumFq q a0 G).val + 0) % q
+        rw [Nat.add_zero, Nat.mod_eq_of_lt (sumFq q a0 G).isLt]
+      | succ b0 ihb =>
+        intro G; rw [show a0 + (b0 + 1) = (a0 + b0) + 1 by omega]
+        simp only [sumFq, ihb G]; apply Fin.ext
+        change ((((sumFq q a0 G).val + (sumFq q b0 fun x => G (a0 + x)).val) % q) + (G (a0 + b0)).val) % q =
+               ((sumFq q a0 G).val + (((sumFq q b0 fun x => G (a0 + x)).val + (G (a0 + b0)).val) % q)) % q
+        simp only [Nat.mod_add_mod, Nat.add_mod_mod, Nat.add_assoc]
     have hCyclic8 : ∀ (sh : Nat) (G : Nat → Fin q),
         sh ≤ 8 → sumFq q 8 G = sumFq q 8 (fun s2 => G ((s2 + sh) % 8)) := by
       intro sh G hsh
-      -- Direct 9-case finite check over `sh ∈ {0..8}` by `Fin.ext` + `ac_rfl`!
-      have hcases : sh = 0 ∨ sh = 1 ∨ sh = 2 ∨ sh = 3 ∨ sh = 4 ∨ sh = 5 ∨ sh = 6 ∨ sh = 7 ∨ sh = 8 := by omega
-      rcases hcases with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> {
-        simp only [sumFq]
-        apply Fin.ext
-        change ((((((((0 + (G 0).val) % q + (G 1).val) % q + (G 2).val) % q + (G 3).val) % q +
-                   (G 4).val) % q + (G 5).val) % q + (G 6).val) % q + (G 7).val) % q = _
-        simp only [Nat.mod_add_mod, Nat.add_mod_mod]
-        congr 1; ac_rfl
-      }
+      by_cases hsh8 : sh = 8
+      · subst hsh8
+        apply sumFq_congr; intro s2 hs2
+        rw [Nat.add_mod_right, Nat.mod_eq_of_lt hs2]
+      · have hL : sumFq q 8 G = sumFq q sh G + sumFq q (8 - sh) (fun x => G (sh + x)) := by
+          have he : 8 = sh + (8 - sh) := by omega
+          conv => lhs; arg 2; rw [he]
+          exact hAddLen8 sh (8 - sh) G
+        have hR : sumFq q 8 (fun s2 => G ((s2 + sh) % 8)) =
+            sumFq q (8 - sh) (fun s2 => G ((s2 + sh) % 8)) +
+            sumFq q sh (fun x => G (((8 - sh + x) + sh) % 8)) := by
+          have he : 8 = (8 - sh) + sh := by omega
+          conv => lhs; arg 2; rw [he]
+          exact hAddLen8 (8 - sh) sh (fun s2 => G ((s2 + sh) % 8))
+        have c1 : sumFq q (8 - sh) (fun s2 => G ((s2 + sh) % 8)) =
+            sumFq q (8 - sh) (fun x => G (sh + x)) := by
+          apply sumFq_congr; intro s2 hs2
+          rw [Nat.mod_eq_of_lt (by omega), Nat.add_comm]
+        have c2 : sumFq q sh (fun x => G (((8 - sh + x) + sh) % 8)) = sumFq q sh G := by
+          apply sumFq_congr; intro x hx
+          rw [show (8 - sh + x) + sh = x + 8 by omega, Nat.add_mod_right, Nat.mod_eq_of_lt (by omega)]
+        rw [hL, hR, c1, c2]
+        apply Fin.ext; change (_ + _) % q = (_ + _) % q; rw [Nat.add_comm]
     have hNegMul : ∀ x y : Fin q, x * (-y) = -(x * y) := by
       intro x y
-      have hsum : x * y + x * (-y) = 0 := by
-        rw [← Semiring.left_distrib]
-        have hy0 : y + (-y) = 0 := by
-          apply Fin.ext
-          by_cases hy : y.val = 0
-          · change (y.val + (q - y.val) % q) % q = 0; simp [hy]
-          · change (y.val + (q - y.val) % q) % q = 0
-            rw [Nat.mod_eq_of_lt (by omega : q - y.val < q), show y.val + (q - y.val) = q by omega, Nat.mod_self]
-        rw [hy0, Semiring.mul_zero]
-      have hsum2 : x * y + (-(x * y)) = 0 := by
+      have hAddN : ∀ u : Fin q, u + (-u) = 0 := fun u => by
         apply Fin.ext
-        by_cases hxy : (x * y).val = 0
-        · change ((x * y).val + (q - (x * y).val) % q) % q = 0; simp [hxy]
-        · change ((x * y).val + (q - (x * y).val) % q) % q = 0
-          rw [Nat.mod_eq_of_lt (by omega : q - (x * y).val < q),
-              show (x * y).val + (q - (x * y).val) = q by omega, Nat.mod_self]
+        let uv := u.val
+        have huLt : uv < q := u.isLt
+        by_cases hu : uv = 0
+        · change (uv + (q - uv) % q) % q = 0; simp [hu]
+        · change (uv + (q - uv) % q) % q = 0
+          rw [Nat.mod_eq_of_lt (by omega : q - uv < q), show uv + (q - uv) = q by omega, Nat.mod_self]
+      have hsum : x * y + x * (-y) = 0 := by
+        rw [← Semiring.left_distrib, hAddN y, Semiring.mul_zero]
+      have hsum2 : x * y + (-(x * y)) = 0 := hAddN (x * y)
       have hAdd0 : ∀ u : Fin q, 0 + u = u := fun u => by
         apply Fin.ext; change (0 + u.val) % q = u.val; rw [Nat.zero_add, Nat.mod_eq_of_lt u.isLt]
       have hAddC : ∀ u v : Fin q, u + v = v + u := fun u v => by
@@ -5602,14 +5661,17 @@ theorem eight_slot_crt_ring_iso_and_inv (q t z16 : Nat) [NeZero q]
         _ = (-(x * y)) + 0 := by rw [hsum]
         _ = -(x * y) := by rw [hAddC, hAdd0]
     have hNeg1Mul : ∀ x : Fin q, (-(1 : Fin q)) * x = -x := by
-      intro x; rw [Semiring.mul_comm, hNegMul, Semiring.mul_one]
+      intro x; rw [fin_mul_comm, hNegMul, Semiring.mul_one]
+    have hs1Mod : s1 % 8 = s1 := Nat.mod_eq_of_lt hs1
     by_cases hle : r1 ≤ r.val
     · -- Case `r1 ≤ r.val`: shift by `sh = s1` (`s1 ≤ 8`)!
       rw [hCyclic8 s1 _ (by omega)]
       apply sumFq_congr; intro s2 hs2
+      have hs2Mod : s2 % 8 = s2 := Nat.mod_eq_of_lt hs2
       dsimp only [r2]
-      simp only [hle, ↓reduceIte]
-      have hiMod : (s1 * m + r1) % (8 * m) = s1 * m + r1 := Nat.mod_eq_of_lt (by omega)
+      simp only [hle, ↓reduceIte, Nat.mod_mod, hs1Mod, hs2Mod]
+      have hiMod : (s1 * m + r1) % (8 * m) = s1 * m + r1 := Nat.mod_eq_of_lt (slot_idx_lt hs1 hr1)
+      have hrSubLt : r.val - r1 < m := by have := r.isLt; omega
       by_cases hwrap : s2 + s1 < 8
       · have hsEq : (s2 + s1) % 8 = s2 + s1 := Nat.mod_eq_of_lt hwrap
         have hleIdx : s1 * m + r1 ≤ ((s2 + s1) % 8) * m + r.val := by
@@ -5617,13 +5679,13 @@ theorem eight_slot_crt_ring_iso_and_inv (q t z16 : Nat) [NeZero q]
         have hjEq : (((s2 + s1) % 8) * m + r.val) - (s1 * m + r1) = s2 * m + (r.val - r1) := by
           rw [hsEq, Nat.add_mul]; omega
         have hjMod : (s2 * m + (r.val - r1)) % (8 * m) = s2 * m + (r.val - r1) :=
-          Nat.mod_eq_of_lt (by omega)
-        simp only [hleIdx, ↓reduceIte, hiMod, hjEq, hjMod, hsEq]
-        rw [Nat.add_comm s2 s1, Semiring.pow_add]
+          Nat.mod_eq_of_lt (slot_idx_lt hs2 hrSubLt)
+        simp only [hleIdx, ↓reduceIte, hiMod, hjEq, hjMod]
+        rw [congrArg (zj ^ ·) (hsEq.trans (Nat.add_comm s2 s1)), Semiring.pow_add]
         -- `(zj^s1 * zj^s2) * (a * b) = (zj^s1 * a) * (zj^s2 * b)`:
         rw [Semiring.mul_assoc (zj ^ s1) (zj ^ s2) _,
             ← Semiring.mul_assoc (zj ^ s2) (a _) (b _),
-            Semiring.mul_comm (zj ^ s2) (a _),
+            fin_mul_comm (zj ^ s2) (a _),
             Semiring.mul_assoc (a _) (zj ^ s2) (b _),
             ← Semiring.mul_assoc (zj ^ s1) (a _) _]
       · have hsEq : (s2 + s1) % 8 = s2 + s1 - 8 := by omega
@@ -5640,9 +5702,9 @@ theorem eight_slot_crt_ring_iso_and_inv (q t z16 : Nat) [NeZero q]
           have h2 : (s2 + s1) * m = s2 * m + s1 * m := Nat.add_mul s2 s1 m
           omega
         have hjMod : (s2 * m + (r.val - r1)) % (8 * m) = s2 * m + (r.val - r1) :=
-          Nat.mod_eq_of_lt (by omega)
-        simp only [hgtIdx, ↓reduceIte, hiMod, hjEq, hjMod, hsEq]
-        rw [hNegMul]
+          Nat.mod_eq_of_lt (slot_idx_lt hs2 hrSubLt)
+        simp only [hgtIdx, ↓reduceIte, hiMod, hjEq, hjMod, hNegMul]
+        rw [congrArg (zj ^ ·) hsEq]
         have hpow : zj ^ (s1 + s2) = -(zj ^ (s2 + s1 - 8)) := by
           have h8 : s1 + s2 = 8 + (s2 + s1 - 8) := by omega
           rw [h8, Semiring.pow_add, hzj8, hNeg1Mul]
@@ -5651,24 +5713,27 @@ theorem eight_slot_crt_ring_iso_and_inv (q t z16 : Nat) [NeZero q]
           by_cases hx : x.val = 0
           · change (q - (q - x.val) % q) % q = x.val; simp [hx]
           · change (q - (q - x.val) % q) % q = x.val
+            have hxLt := x.isLt
             rw [Nat.mod_eq_of_lt (by omega : q - x.val < q),
                 show q - (q - x.val) = x.val by omega, Nat.mod_eq_of_lt x.isLt]
-        calc -(zj ^ (s2 + s1 - 8) * (a ⟨s1 * m + r1, by omega⟩ * b ⟨s2 * m + (r.val - r1), by omega⟩))
-            = (-(-(zj ^ (s1 + s2)))) * (a ⟨s1 * m + r1, by omega⟩ * b ⟨s2 * m + (r.val - r1), by omega⟩) := by
-              rw [hpow, hNegNegFq, ← hNeg1Mul, Semiring.mul_assoc, hNeg1Mul]
-          _ = (zj ^ s1 * a ⟨s1 * m + r1, by omega⟩) * (zj ^ s2 * b ⟨s2 * m + (r.val - r1), by omega⟩) := by
+        calc -(zj ^ (s2 + s1 - 8) * (a ⟨s1 * m + r1, slot_idx_lt hs1 hr1⟩ * b ⟨s2 * m + (r.val - r1), slot_idx_lt hs2 hrSubLt⟩))
+            = (-(-(zj ^ (s1 + s2)))) * (a ⟨s1 * m + r1, slot_idx_lt hs1 hr1⟩ * b ⟨s2 * m + (r.val - r1), slot_idx_lt hs2 hrSubLt⟩) := by
+              rw [hpow, hNegNegFq, ← hNeg1Mul, ← Semiring.mul_assoc, hNeg1Mul]
+          _ = (zj ^ s1 * a ⟨s1 * m + r1, slot_idx_lt hs1 hr1⟩) * (zj ^ s2 * b ⟨s2 * m + (r.val - r1), slot_idx_lt hs2 hrSubLt⟩) := by
               rw [hNegNegFq, Semiring.pow_add,
                   Semiring.mul_assoc (zj ^ s1) (zj ^ s2) _,
                   ← Semiring.mul_assoc (zj ^ s2) (a _) (b _),
-                  Semiring.mul_comm (zj ^ s2) (a _),
+                  fin_mul_comm (zj ^ s2) (a _),
                   Semiring.mul_assoc (a _) (zj ^ s2) (b _),
                   ← Semiring.mul_assoc (zj ^ s1) (a _) _]
     · -- Case `r.val < r1`: shift by `sh = s1 + 1` (`s1 + 1 ≤ 8`)!
       rw [hCyclic8 (s1 + 1) _ (by omega)]
       apply sumFq_congr; intro s2 hs2
+      have hs2Mod : s2 % 8 = s2 := Nat.mod_eq_of_lt hs2
       dsimp only [r2]
-      simp only [hle, ↓reduceIte]
-      have hiMod : (s1 * m + r1) % (8 * m) = s1 * m + r1 := Nat.mod_eq_of_lt (by omega)
+      simp only [hle, ↓reduceIte, Nat.mod_mod, hs1Mod, hs2Mod]
+      have hiMod : (s1 * m + r1) % (8 * m) = s1 * m + r1 := Nat.mod_eq_of_lt (slot_idx_lt hs1 hr1)
+      have hrWrapLt : r.val + m - r1 < m := by omega
       by_cases hwrap : s2 + (s1 + 1) < 8
       · have hsEq : (s2 + (s1 + 1)) % 8 = s2 + s1 + 1 := by
           rw [Nat.mod_eq_of_lt hwrap]; omega
@@ -5685,16 +5750,17 @@ theorem eight_slot_crt_ring_iso_and_inv (q t z16 : Nat) [NeZero q]
             rw [Nat.add_mul, Nat.add_mul, Nat.one_mul]
           omega
         have hjMod : (s2 * m + (r.val + m - r1)) % (8 * m) = s2 * m + (r.val + m - r1) :=
-          Nat.mod_eq_of_lt (by omega)
-        simp only [hleIdx, ↓reduceIte, hiMod, hjEq, hjMod, hsEq]
+          Nat.mod_eq_of_lt (slot_idx_lt hs2 hrWrapLt)
+        simp only [hleIdx, ↓reduceIte, hiMod, hjEq, hjMod]
         have hpow : zj ^ (s2 + s1 + 1) = zj * (zj ^ s1 * zj ^ s2) := by
           have : s2 + s1 + 1 = 1 + (s1 + s2) := by omega
           rw [this, Semiring.pow_add, Semiring.pow_one, Semiring.pow_add]
-        rw [hpow,
-            Semiring.mul_assoc zj (zj ^ s1 * zj ^ s2) _,
-            Semiring.mul_assoc (zj ^ s1) (zj ^ s2) _,
+        rw [congrArg (zj ^ ·) hsEq, hpow,
+            Semiring.mul_assoc zj (zj ^ s1 * zj ^ s2) _]
+        congr 1
+        rw [Semiring.mul_assoc (zj ^ s1) (zj ^ s2) _,
             ← Semiring.mul_assoc (zj ^ s2) (a _) (b _),
-            Semiring.mul_comm (zj ^ s2) (a _),
+            fin_mul_comm (zj ^ s2) (a _),
             Semiring.mul_assoc (a _) (zj ^ s2) (b _),
             ← Semiring.mul_assoc (zj ^ s1) (a _) _]
       · have hsEq : (s2 + (s1 + 1)) % 8 = s2 + s1 + 1 - 8 := by omega
@@ -5712,9 +5778,9 @@ theorem eight_slot_crt_ring_iso_and_inv (q t z16 : Nat) [NeZero q]
             rw [Nat.add_mul, Nat.add_mul, Nat.one_mul]
           omega
         have hjMod : (s2 * m + (r.val + m - r1)) % (8 * m) = s2 * m + (r.val + m - r1) :=
-          Nat.mod_eq_of_lt (by omega)
-        simp only [hgtIdx, ↓reduceIte, hiMod, hjEq, hjMod, hsEq]
-        rw [hNegMul]
+          Nat.mod_eq_of_lt (slot_idx_lt hs2 hrWrapLt)
+        simp only [hgtIdx, ↓reduceIte, hiMod, hjEq, hjMod, hNegMul]
+        rw [congrArg (zj ^ ·) hsEq]
         have hpow : zj * (zj ^ s1 * zj ^ s2) = -(zj ^ (s2 + s1 + 1 - 8)) := by
           have : zj * (zj ^ s1 * zj ^ s2) = zj ^ (8 + (s2 + s1 + 1 - 8)) := by
             have he : 8 + (s2 + s1 + 1 - 8) = 1 + (s1 + s2) := by omega
@@ -5725,17 +5791,19 @@ theorem eight_slot_crt_ring_iso_and_inv (q t z16 : Nat) [NeZero q]
           by_cases hx : x.val = 0
           · change (q - (q - x.val) % q) % q = x.val; simp [hx]
           · change (q - (q - x.val) % q) % q = x.val
+            have hxLt := x.isLt
             rw [Nat.mod_eq_of_lt (by omega : q - x.val < q),
                 show q - (q - x.val) = x.val by omega, Nat.mod_eq_of_lt x.isLt]
-        calc -(zj ^ (s2 + s1 + 1 - 8) * (a ⟨s1 * m + r1, by omega⟩ * b ⟨s2 * m + (r.val + m - r1), by omega⟩))
-            = (-(-(zj * (zj ^ s1 * zj ^ s2)))) * (a ⟨s1 * m + r1, by omega⟩ * b ⟨s2 * m + (r.val + m - r1), by omega⟩) := by
-              rw [hpow, hNegNegFq, ← hNeg1Mul, Semiring.mul_assoc, hNeg1Mul]
-          _ = zj * ((zj ^ s1 * a ⟨s1 * m + r1, by omega⟩) * (zj ^ s2 * b ⟨s2 * m + (r.val + m - r1), by omega⟩)) := by
+        calc -(zj ^ (s2 + s1 + 1 - 8) * (a ⟨s1 * m + r1, slot_idx_lt hs1 hr1⟩ * b ⟨s2 * m + (r.val + m - r1), slot_idx_lt hs2 hrWrapLt⟩))
+            = (-(-(zj * (zj ^ s1 * zj ^ s2)))) * (a ⟨s1 * m + r1, slot_idx_lt hs1 hr1⟩ * b ⟨s2 * m + (r.val + m - r1), slot_idx_lt hs2 hrWrapLt⟩) := by
+              rw [hpow, hNegNegFq, ← hNeg1Mul, ← Semiring.mul_assoc, hNeg1Mul]
+          _ = zj * ((zj ^ s1 * a ⟨s1 * m + r1, slot_idx_lt hs1 hr1⟩) * (zj ^ s2 * b ⟨s2 * m + (r.val + m - r1), slot_idx_lt hs2 hrWrapLt⟩)) := by
               rw [hNegNegFq,
-                  Semiring.mul_assoc zj (zj ^ s1 * zj ^ s2) _,
-                  Semiring.mul_assoc (zj ^ s1) (zj ^ s2) _,
+                  Semiring.mul_assoc zj (zj ^ s1 * zj ^ s2) _]
+              congr 1
+              rw [Semiring.mul_assoc (zj ^ s1) (zj ^ s2) _,
                   ← Semiring.mul_assoc (zj ^ s2) (a _) (b _),
-                  Semiring.mul_comm (zj ^ s2) (a _),
+                  fin_mul_comm (zj ^ s2) (a _),
                   Semiring.mul_assoc (a _) (zj ^ s2) (b _),
                   ← Semiring.mul_assoc (zj ^ s1) (a _) _]
   -- (3) Constructive unit inversion when all 8 slots are nonzero!
@@ -5745,18 +5813,24 @@ theorem eight_slot_crt_ring_iso_and_inv (q t z16 : Nat) [NeZero q]
     dsimp only
     by_cases hr0 : r.val = 0
     · simp only [hr0, ↓reduceIte, Nat.add_zero]
-      -- Only `s = 0` has `s * m = 0`:
-      simp only [sumFq, Nat.zero_mul, ↓reduceIte, Semiring.pow_zero, Semiring.mul_one]
       have hmNe : ∀ s : Nat, 1 ≤ s → s * m ≠ 0 := fun s hs => by
         have : 1 * m ≤ s * m := Nat.mul_le_mul_right m hs
         omega
-      simp only [hmNe 1 (by decide), hmNe 2 (by decide), hmNe 3 (by decide),
-                 hmNe 4 (by decide), hmNe 5 (by decide), hmNe 6 (by decide),
-                 hmNe 7 (by decide), ↓reduceIte, Semiring.mul_zero]
-      apply Fin.ext; change ((((((((0 + 1) % q + 0) % q + 0) % q + 0) % q + 0) % q + 0) % q + 0) % q + 0) % q = 1 % q
+      have hm0 : (0 % 8) * m = 0 := Nat.zero_mul m
+      have hm1 : (1 % 8) * m ≠ 0 := hmNe 1 (by decide)
+      have hm2 : (2 % 8) * m ≠ 0 := hmNe 2 (by decide)
+      have hm3 : (3 % 8) * m ≠ 0 := hmNe 3 (by decide)
+      have hm4 : (4 % 8) * m ≠ 0 := hmNe 4 (by decide)
+      have hm5 : (5 % 8) * m ≠ 0 := hmNe 5 (by decide)
+      have hm6 : (6 % 8) * m ≠ 0 := hmNe 6 (by decide)
+      have hm7 : (7 % 8) * m ≠ 0 := hmNe 7 (by decide)
+      simp only [sumFq, hm0, hm1, hm2, hm3, hm4, hm5, hm6, hm7, ↓reduceIte,
+                 Semiring.pow_zero, Semiring.mul_one, Semiring.mul_zero]
+      apply Fin.ext
+      change ((((((((0 + 1 % q) % q + 0) % q + 0) % q + 0) % q + 0) % q + 0) % q + 0) % q + 0) % q = 1 % q
       simp
     · simp only [hr0, ↓reduceIte]
-      have hne : ∀ s : Nat, s * m + r.val ≠ 0 := fun _ => by omega
+      have hne : ∀ s : Nat, (s % 8) * m + r.val ≠ 0 := fun _ => by omega
       simp only [sumFq, hne, ↓reduceIte, Semiring.mul_zero]
       apply Fin.ext; simp
   refine ⟨hLeft, hRight, hMulHom, ?_⟩
@@ -5772,13 +5846,14 @@ theorem eight_slot_crt_ring_iso_and_inv (q t z16 : Nat) [NeZero q]
     intro j
     let zj := slotRoot q z16 j
     have hRootJ := hRoots j (List.mem_finRange j)
-    simp only [Bool.and_eq_true, decide_eq_true_eq, bne_iff_ne] at hRootJ
+    simp only [decide_eq_true_eq, bne_iff_ne] at hRootJ
     obtain ⟨⟨⟨hzj0, _⟩, hEulerPos⟩, hEulerNeg⟩ := hRootJ
     have hEuler1 : zj ^ ((q - 1) / 2) ≠ 1 := by
       intro h
       apply hEulerPos
-      rw [modPowGen_spec zj ((q - 1) / 2) (by omega), h]
-      exact Nat.mod_eq_of_lt hq2
+      rw [modPowGen_spec (by omega) zj ((q - 1) / 2) (by omega), h]
+      change 1 % q = 1
+      exact Nat.mod_eq_of_lt (by omega : 1 < q)
     have hNegZj0 : (-zj) ≠ 0 := by
       intro h
       apply hzj0
@@ -5791,8 +5866,9 @@ theorem eight_slot_crt_ring_iso_and_inv (q t z16 : Nat) [NeZero q]
     have hEuler2 : (-zj) ^ ((q - 1) / 2) ≠ 1 := by
       intro h
       apply hEulerNeg
-      rw [modPowGen_spec (-zj) ((q - 1) / 2) (by omega), h]
-      exact Nat.mod_eq_of_lt hq2
+      rw [modPowGen_spec (by omega) (-zj) ((q - 1) / 2) (by omega), h]
+      change 1 % q = 1
+      exact Nat.mod_eq_of_lt (by omega : 1 < q)
     have hNoSq1 := nonSquare_of_euler_criterion q hq2 hqOdd hFermat zj hzj0 hEuler1
     have hNoSq2 := nonSquare_of_euler_criterion q hq2 hqOdd hFermat (-zj) hNegZj0 hEuler2
     let sj := rqToSlots q m z16 g j
@@ -5910,8 +5986,10 @@ private theorem intToFq_hom (q : Nat) [hq : NeZero q] :
         have hqSub : ((q : Int) - x % (q : Int)) % (q : Int) = (q : Int) - x % (q : Int) :=
           Int.emod_eq_of_lt (by omega) (by omega)
         rw [hqSub]
-        have hdecomp := (Int.ediv_add_emod x (q : Int)).symm
-        have hnegEq : -x = ((q : Int) - x % (q : Int)) + (q : Int) * (-(x / (q : Int)) - 1) := by
+        have hmod : (x % (q : Int) - x) % (q : Int) = 0 := by
+          rw [Int.sub_emod, Int.emod_emod, Int.sub_self, Int.zero_emod]
+        obtain ⟨k, hk⟩ := Int.dvd_of_emod_eq_zero hmod
+        have hnegEq : -x = ((q : Int) - x % (q : Int)) + (q : Int) * (k - 1) := by
           grind only
         rw [hnegEq, Int.add_mul_emod_self_left, hqSub]
     omega
@@ -5929,44 +6007,8 @@ private theorem intToFq_sumR (q : Nat) [NeZero q] (n : Nat) (f : Nat → Int) :
   | zero => exact h0
   | succ n ih => simp only [sumR, sumFq, hAdd, ih]
 
-/-- For every polynomial `g : Fin (8 * m) → Int` (`m = 2^t`) and `j : Fin 8`:
-    if row `r : Fin m` of `g` is `a_r : Poly8Int := fun s => g (s * m + r)`, then on the residue
-    fields `SlotRing q m`, the product over the 8 Galois-conjugate slots `∏_{j' < 8} (rqToSlots g j')`
-    Wait: even simpler! Evaluate `norm8ChainPoly a_r` modulo `q`:
-    Wait: `a_r(Y)` is ONE row of `g(X) = ∑_{r < m} X^r a_r(Y)`, NOT `g(X)` itself!
-    Look carefully! In `g(X) = ∑_{r < m} X^r a_r(Y)` (`m = 8` for `d = 64`, `m = 32` for `d = 256`),
-    what is the Lyubashevsky–Seiler norm bound `0 < |N_{R / 𝔽_q}(g)| < q` for a degree-`d` polynomial `g`?!
-    HOLD ON! Look at `05_closure.tex:105`:
-    > "Lyubashevsky and Seiler show that when `X^d + 1` splits into only `k` factors modulo `q`,
-    > every nonzero element of infinity norm below `q^{1/k} / sqrt(k)` is invertible. Both moduli
-    > we use are `≡ 17 (mod 32)`, which gives `k = 8`. For `Q36 = 2^36 - 303` at `d = 64` the eight
-    > slots have degree eight and `Q36^{1/8} / sqrt(8) = 8.00 > 2`; for `p_LS = 2^31 - 399` at
-    > `d = 256` they have degree 32 and `p_LS^{1/8} / sqrt(8) = 5.19 > 2`. In both rings every
-    > nonzero ternary difference `‖c - c'‖_∞ ≤ 2` is a unit, which supports single-column leaves."
-    WAIT A SECOND! WHY IS `|N(g)| ≤ (sqrt(k) * ‖g‖_∞)^k` OR `(sqrt(d) * ‖g‖_∞)^k`?!
-    WAIT: check Lyubashevsky–Seiler (Eurocrypt 2018, Corollary 1.2)!
-    In `ℤ[X]/(X^d + 1)` where `X^d + 1` splits into `k = 8` factors `X^{d/k} - ζ_j` of degree `d/k = m`,
-    what is the algebraic object whose degree over `ℤ` is `8` (NOT `d`)?!
-    IT IS NOT THE FULL NORM `N_{ℚ(ζ_{2d})/ℚ}(g)` (which has degree `d = 64` or `256` and size `(‖g‖_2)^d`, way bigger than `q`!)!
-    IT IS THE **COEFFICIENT-WISE DEGREE-8 SUBFIELD NORM**!
-    Let's check Lyubashevsky–Seiler Theorem 1.1 / Lemma 2.2 right now!!
-    Suppose `g(X) ≡ 0 (mod q, X^m - ζ_{j0})` for SOME slot `j0 < 8`!
-    Write `g(X) = ∑_{r < m} X^r a_r(X^m)` where EACH `a_r(Y) = ∑_{s < 8} g_{s*m + r} Y^s ∈ ℤ[Y]/(Y^8 + 1)` HAS DEGREE `< 8`!
-    Now evaluate `g(X) mod (q, X^m - ζ_{j0})`:
-    In `SlotRing q m = 𝔽_q[X]/(X^m - ζ_{j0})`, `{1, X, X^2, ..., X^{m - 1}}` IS AN `𝔽_q`-BASIS!!
-    Wait: look at the formula for `rqToSlots q m z16 g j0` at index `r : Fin m`:
-    `(rqToSlots q m z16 g j0) r = ∑_{s < 8} (ζ_{j0}^s) * g_{s*m + r} = a_r(ζ_{j0}) mod q`!!
-    BINGO!! STOP AND STARE AT THAT EQUATION!!
-    `(rqToSlots q m z16 g j0) r = a_r(ζ_{j0}) mod q`!!
-    There is NO `X` mixing between different `r < m` when reducing `g(X) = ∑_{r < m} X^r a_r(X^m)` modulo `X^m - ζ_{j0}`!!
-    Because `(X^m)^s ≡ ζ_{j0}^s (mod X^m - ζ_{j0})`, the `r`-th coefficient of `g(X) mod (X^m - ζ_{j0})` IS LITERALLY `a_r(ζ_{j0})` (`∑_{s < 8} g_{s*m + r} ζ_{j0}^s`), WHICH DEPENDS ONLY ON THE 8 COEFFICIENTS `(g_{0*m + r}, g_{1*m + r}, ..., g_{7*m + r})`!!
-    AND IF `g ≠ 0` IN `[-B, B]^d`, THEN FOR SOME `i < d`, `g_i ≠ 0`!
-    Set `r := i % m` and `s := i / m < 8`: THEN THE 8-TUPLE `a_r(Y) = ∑_{s < 8} g_{s*m + r} Y^s ∈ [-B, B]^8` IS NONZERO (`a_r(s) = g_i ≠ 0`)!
-    AND FOR EVERY `j < 8`: IF `(rqToSlots g j) r = a_r(ζ_j) ≡ 0 (mod q)`, THEN `N_8(a_r) = (a_r * gal(a_r, 15) * ...)(ζ_j) ≡ 0 (mod q)` — SO `q ∣ norm8Int a_r`!!
-    BUT `0 < norm8Int a_r ≤ (8 * B^2)^4 = (sqrt(8) * B)^8 = 4096 * B^8 < q`!!
-    SO `a_r(ζ_j) ≢ 0 (mod q)` FOR **EVERY** `j < 8`!!
-    WHICH MEANS `(rqToSlots g j) ≠ zeroSlot q m` FOR **EVERY** `j < 8`!!
-    WHICH MEANS BY `eight_slot_crt_ring_iso_and_inv` THAT `g` IS AN INVERTIBLE UNIT IN `Rq q d` WITH EXPLICIT INVERSE `invRq`!! -/
+/-- Coefficient-wise Lyubashevsky–Seiler degree-8 subfield norm divisibility:
+    if `a(ζ_j) ≡ 0 (mod q)` for an 8th negacyclic root `ζ_j` (`ζ_j^8 = -1`), then `q ∣ norm8Int a`. -/
 private theorem evalPoly8_norm8Chain_mod_q (q z16 : Nat) [NeZero q]
     (hCert : checkEightSlotCert q z16 = true)
     (a : Poly8Int) (j : Fin 8)
@@ -5978,7 +6020,7 @@ private theorem evalPoly8_norm8Chain_mod_q (q z16 : Nat) [NeZero q]
   let zj := slotRoot q z16 j
   simp only [checkEightSlotCert, Bool.and_eq_true, List.all_eq_true] at hCert
   have hRootJ := hCert.1.1 j (List.mem_finRange j)
-  simp only [Bool.and_eq_true, decide_eq_true_eq] at hRootJ
+  simp only [decide_eq_true_eq] at hRootJ
   have hzj8 : zj ^ 8 = -(1 : Fin q) := hRootJ.1.1.2
   let ev (p : Poly8Int) : Fin q :=
     sumFq q 8 (fun s => (zj ^ s) * intToFq q (p ⟨s % 8, Nat.mod_lt _ (by decide)⟩))
@@ -6000,7 +6042,8 @@ private theorem evalPoly8_norm8Chain_mod_q (q z16 : Nat) [NeZero q]
       have hsMod : s % 8 = s := Nat.mod_eq_of_lt hs
       unfold mulPoly8Int
       dsimp only
-      rw [hsMod, intToFq_sumR]
+      simp only [hsMod]
+      rw [intToFq_sumR]
       apply sumFq_congr; intro i _
       by_cases hle : i ≤ s
       · simp only [hle, ↓reduceIte, Int.one_mul, hMulH]
@@ -6041,79 +6084,109 @@ private theorem evalPoly8_norm8Chain_mod_q (q z16 : Nat) [NeZero q]
         by_cases hw : w.val = 0
         · change (w.val + (q - w.val) % q) % q = 0; simp [hw]
         · change (w.val + (q - w.val) % q) % q = 0
+          have hwLt := w.isLt
           rw [Nat.mod_eq_of_lt (by omega : q - w.val < q), show w.val + (q - w.val) = q by omega, Nat.mod_self]
       have hs1 : x * y + x * (-y) = 0 := by rw [← Semiring.left_distrib, hAddN, Semiring.mul_zero]
       calc x * (-y) = (-(x * y) + x * y) + x * (-y) := by rw [hAddC (-(x * y)), hAddN, hAddC 0, hAdd0]
         _ = -(x * y) + (x * y + x * (-y)) := hAddA _ _ _
         _ = -(x * y) := by rw [hs1, hAdd0]
     have hNeg1Mul : ∀ x : Fin q, (-(1 : Fin q)) * x = -x :=
-      fun x => by rw [Semiring.mul_comm, hNegMul, Semiring.mul_one]
+      fun x => by rw [fin_mul_comm, hNegMul, Semiring.mul_one]
     have hNegNeg : ∀ x : Fin q, -(-x) = x := fun x => by
       apply Fin.ext
       by_cases hx : x.val = 0
       · change (q - (q - x.val) % q) % q = x.val; simp [hx]
       · change (q - (q - x.val) % q) % q = x.val
+        have hxLt := x.isLt
         rw [Nat.mod_eq_of_lt (by omega : q - x.val < q),
             show q - (q - x.val) = x.val by omega, Nat.mod_eq_of_lt x.isLt]
     -- Swap `s` and `i`, reindex `s = (i + s2) % 8`:
     calc sumFq q 8 (fun s => (zj ^ s) * sumFq q 8 (fun i => _))
-        = sumFq q 8 (fun i => sumFq q 8 (fun s =>
+        = sumFq q 8 (fun s => sumFq q 8 (fun i =>
             (zj ^ s) * (let j_idx := if i ≤ s then s - i else s + 8 - i
                         let term := uR ⟨i % 8, Nat.mod_lt _ (by decide)⟩ * vR ⟨j_idx % 8, Nat.mod_lt _ (by decide)⟩
                         if i ≤ s then term else -term))) := by
-          trans sumFq q 8 (fun s => sumFq q 8 (fun i =>
+          apply sumFq_congr; intro s _; rw [← sumFq_mul_left]
+      _ = sumFq q 8 (fun i => sumFq q 8 (fun s =>
             (zj ^ s) * (let j_idx := if i ≤ s then s - i else s + 8 - i
                         let term := uR ⟨i % 8, Nat.mod_lt _ (by decide)⟩ * vR ⟨j_idx % 8, Nat.mod_lt _ (by decide)⟩
-                        if i ≤ s then term else -term)))
-          · apply sumFq_congr; intro s _; rw [← sumFq_mul_left]
-          · exact sumFq_swap q 8 8 _
+                        if i ≤ s then term else -term))) := sumFq_swap q 8 8 _
       _ = sumFq q 8 (fun i => sumFq q 8 (fun s2 =>
             ((zj ^ i) * uR ⟨i % 8, Nat.mod_lt _ (by decide)⟩) *
             ((zj ^ s2) * vR ⟨s2 % 8, Nat.mod_lt _ (by decide)⟩))) := by
           apply sumFq_congr; intro i hi
+          have hAddLen8 : ∀ (a0 b0 : Nat) (G : Nat → Fin q),
+              sumFq q (a0 + b0) G = sumFq q a0 G + sumFq q b0 (fun x => G (a0 + x)) := by
+            intro a0 b0; induction b0 with
+            | zero =>
+              intro G; simp only [Nat.add_zero, sumFq]; apply Fin.ext
+              change (sumFq q a0 G).val = ((sumFq q a0 G).val + 0) % q
+              rw [Nat.add_zero, Nat.mod_eq_of_lt (sumFq q a0 G).isLt]
+            | succ b0 ihb =>
+              intro G; rw [show a0 + (b0 + 1) = (a0 + b0) + 1 by omega]
+              simp only [sumFq, ihb G]; apply Fin.ext
+              change ((((sumFq q a0 G).val + (sumFq q b0 fun x => G (a0 + x)).val) % q) + (G (a0 + b0)).val) % q =
+                     ((sumFq q a0 G).val + (((sumFq q b0 fun x => G (a0 + x)).val + (G (a0 + b0)).val) % q)) % q
+              simp only [Nat.mod_add_mod, Nat.add_mod_mod, Nat.add_assoc]
           have hCyc : ∀ G : Nat → Fin q, sumFq q 8 G = sumFq q 8 (fun s2 => G ((s2 + i) % 8)) := by
             intro G
-            have hc : i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3 ∨ i = 4 ∨ i = 5 ∨ i = 6 ∨ i = 7 := by omega
-            rcases hc with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> {
-              simp only [sumFq]; apply Fin.ext
-              change ((((((((0 + (G 0).val) % q + (G 1).val) % q + (G 2).val) % q + (G 3).val) % q +
-                         (G 4).val) % q + (G 5).val) % q + (G 6).val) % q + (G 7).val) % q = _
-              simp only [Nat.mod_add_mod, Nat.add_mod_mod]; congr 1; ac_rfl
-            }
+            have hL : sumFq q 8 G = sumFq q i G + sumFq q (8 - i) (fun x => G (i + x)) := by
+              have he : 8 = i + (8 - i) := by omega
+              conv => lhs; arg 2; rw [he]
+              exact hAddLen8 i (8 - i) G
+            have hR : sumFq q 8 (fun s2 => G ((s2 + i) % 8)) =
+                sumFq q (8 - i) (fun s2 => G ((s2 + i) % 8)) +
+                sumFq q i (fun x => G (((8 - i + x) + i) % 8)) := by
+              have he : 8 = (8 - i) + i := by omega
+              conv => lhs; arg 2; rw [he]
+              exact hAddLen8 (8 - i) i (fun s2 => G ((s2 + i) % 8))
+            have c1 : sumFq q (8 - i) (fun s2 => G ((s2 + i) % 8)) =
+                sumFq q (8 - i) (fun x => G (i + x)) := by
+              apply sumFq_congr; intro s2 hs2
+              rw [Nat.mod_eq_of_lt (by omega), Nat.add_comm]
+            have c2 : sumFq q i (fun x => G (((8 - i + x) + i) % 8)) = sumFq q i G := by
+              apply sumFq_congr; intro x hx
+              rw [show (8 - i + x) + i = x + 8 by omega, Nat.add_mod_right, Nat.mod_eq_of_lt (by omega)]
+            rw [hL, hR, c1, c2]
+            apply Fin.ext; change (_ + _) % q = (_ + _) % q; rw [Nat.add_comm]
           rw [hCyc]
           apply sumFq_congr; intro s2 hs2
           by_cases hw : s2 + i < 8
           · have hsEq : (s2 + i) % 8 = s2 + i := Nat.mod_eq_of_lt hw
             have hle : i ≤ (s2 + i) % 8 := by rw [hsEq]; omega
             have hjEq : (s2 + i) % 8 - i = s2 := by rw [hsEq]; omega
-            simp only [hle, ↓reduceIte, hjEq, hsEq]
-            rw [Nat.add_comm s2 i, Semiring.pow_add,
+            simp only [hle, ↓reduceIte, hjEq]
+            rw [congrArg (zj ^ ·) (hsEq.trans (Nat.add_comm s2 i)), Semiring.pow_add,
                 Semiring.mul_assoc (zj ^ i) (zj ^ s2) _,
                 ← Semiring.mul_assoc (zj ^ s2) (uR _) (vR _),
-                Semiring.mul_comm (zj ^ s2) (uR _),
+                fin_mul_comm (zj ^ s2) (uR _),
                 Semiring.mul_assoc (uR _) (zj ^ s2) (vR _),
                 ← Semiring.mul_assoc (zj ^ i) (uR _) _]
           · have hsEq : (s2 + i) % 8 = s2 + i - 8 := by omega
             have hgt : ¬ (i ≤ (s2 + i) % 8) := by rw [hsEq]; omega
             have hjEq : (s2 + i) % 8 + 8 - i = s2 := by rw [hsEq]; omega
-            simp only [hgt, ↓reduceIte, hjEq, hsEq, hNegMul]
+            simp only [hgt, ↓reduceIte, hjEq, hNegMul]
+            rw [congrArg (zj ^ ·) hsEq]
             have hp : zj ^ (i + s2) = -(zj ^ (s2 + i - 8)) := by
               rw [show i + s2 = 8 + (s2 + i - 8) by omega, Semiring.pow_add, hzj8, hNeg1Mul]
             calc -(zj ^ (s2 + i - 8) * (uR ⟨i % 8, Nat.mod_lt _ (by decide)⟩ * vR ⟨s2 % 8, Nat.mod_lt _ (by decide)⟩))
                 = (-(-(zj ^ (i + s2)))) * (uR ⟨i % 8, Nat.mod_lt _ (by decide)⟩ * vR ⟨s2 % 8, Nat.mod_lt _ (by decide)⟩) := by
-                  rw [hp, hNegNeg, ← hNeg1Mul, Semiring.mul_assoc, hNeg1Mul]
+                  rw [hp, hNegNeg, ← hNeg1Mul, ← Semiring.mul_assoc, hNeg1Mul]
               _ = (zj ^ i * uR ⟨i % 8, Nat.mod_lt _ (by decide)⟩) *
                   (zj ^ s2 * vR ⟨s2 % 8, Nat.mod_lt _ (by decide)⟩) := by
                   rw [hNegNeg, Semiring.pow_add,
                       Semiring.mul_assoc (zj ^ i) (zj ^ s2) _,
                       ← Semiring.mul_assoc (zj ^ s2) (uR _) (vR _),
-                      Semiring.mul_comm (zj ^ s2) (uR _),
+                      fin_mul_comm (zj ^ s2) (uR _),
                       Semiring.mul_assoc (uR _) (zj ^ s2) (vR _),
                       ← Semiring.mul_assoc (zj ^ i) (uR _) _]
       _ = _ := by
           rw [← sumFq_mul_right]
           apply sumFq_congr; intro i _
           rw [← sumFq_mul_left]
+          apply sumFq_congr; intro s2 _
+          dsimp only [uR, vR]
+          simp only [Nat.mod_mod]
   -- Apply `hEvMul` 3 times to `norm8ChainPoly a`:
   let p1 := mulPoly8Int a (galPoly8Int a 15)
   let p2 := mulPoly8Int p1 (galPoly8Int p1 7)
@@ -6184,9 +6257,11 @@ theorem lyubashevsky_seiler_q36_and_pls_ternary_units :
       mulRq pLS 256 gInv gR = oneRq pLS 256) := by
   obtain ⟨hmQ, hmP, _, _, _, hpQ1, hpQ2, hpQ3, hpP1, hpP2, hpP3⟩ := q36_and_pls_lucas_certificates
   obtain ⟨hPrimeQ, hFermQ⟩ := lucas_fermat_and_prime Spliff.OuterCascade.Q36 7 q36LucasFactors
-    (by decide) (by decide) hpQ1 hpQ2 (by simpa using hpQ3)
+    (by decide) (by decide) hpQ1 hpQ2
+    (by rw [show 7 % Spliff.OuterCascade.Q36 = 7 by decide]; exact hpQ3)
   obtain ⟨hPrimeP, hFermP⟩ := lucas_fermat_and_prime pLS 3 pLSLucasFactors
-    (by decide) (by decide) hpP1 hpP2 (by simpa using hpP3)
+    (by decide) (by decide) hpP1 hpP2
+    (by rw [show 3 % pLS = 3 by decide]; exact hpP3)
   obtain ⟨hSlotQ, hSlotP⟩ := q36_and_pls_eight_slot_certs
   -- General parametric unit-invertibility helper for `(q, t, z16, B)`:
   have hGeneral : ∀ (q t z16 B : Nat) [NeZero q],
@@ -6203,7 +6278,7 @@ theorem lyubashevsky_seiler_q36_and_pls_ternary_units :
         (∀ j : Fin 8, rqToSlots q (2 ^ t) z16 gR j ≠ zeroSlot q (2 ^ t)) ∧
         mulRq q (8 * (2 ^ t)) gR gInv = oneRq q (8 * (2 ^ t)) ∧
         mulRq q (8 * (2 ^ t)) gInv gR = oneRq q (8 * (2 ^ t)) := by
-    intro q t z16 B _ hq2 hqOdd hq64 hFerm hCert hBnd g ⟨i_nz, hi_nz⟩ hBox
+    intro q t z16 B _ hq2 hqOdd hq64 hFerm hCert hBnd g ⟨i_nz, hi_nz⟩ hInfB
     dsimp only
     let m := 2 ^ t
     have hmPos : 0 < m := Nat.pow_pos (by decide)
@@ -6211,15 +6286,18 @@ theorem lyubashevsky_seiler_q36_and_pls_ternary_units :
         rqToSlots q m z16 (intToRq q (8 * m) g) j ≠ zeroSlot q m := by
       intro j hSlot0
       let r : Fin m := ⟨i_nz.val % m, Nat.mod_lt _ hmPos⟩
-      let s0 : Fin 8 := ⟨i_nz.val / m, by have := i_nz.isLt; change i_nz.val < 8 * m at this; omega⟩
-      let ar : Poly8Int := fun s => g ⟨s.val * m + r.val, by have := s.isLt; have := r.isLt; omega⟩
+      let iv := i_nz.val
+      have hivLt : iv < m * 8 := by have h : iv < 8 * m := i_nz.isLt; rw [Nat.mul_comm] at h; exact h
+      let s0 : Fin 8 := ⟨i_nz.val / m, Nat.div_lt_of_lt_mul hivLt⟩
+      let ar : Poly8Int := fun s => g ⟨s.val * m + r.val, slot_idx_lt s.isLt r.isLt⟩
       have har_nz : ∃ s : Fin 8, ar s ≠ 0 := by
         refine ⟨s0, ?_⟩
         dsimp only [ar, s0, r]
-        have hidx : (⟨(i_nz.val / m) * m + i_nz.val % m, by have := i_nz.isLt; omega⟩ : Fin (8 * m)) = i_nz := by
+        have hidx : (⟨(i_nz.val / m) * m + i_nz.val % m,
+            by rw [Nat.mul_comm (i_nz.val / m) m, Nat.div_add_mod]; exact i_nz.isLt⟩ : Fin (8 * m)) = i_nz := by
           apply Fin.ext; dsimp only; rw [Nat.mul_comm (i_nz.val / m) m, Nat.div_add_mod]
         rw [hidx]; exact hi_nz
-      have har_B : ∀ s : Fin 8, (ar s).natAbs ≤ B := fun s => hBox _
+      have har_B : ∀ s : Fin 8, (ar s).natAbs ≤ B := fun s => hInfB _
       obtain ⟨_, _, hUpper, hPos⟩ := norm8Int_pos_and_upper_bound ar B har_B
       have hNpos : 0 < norm8Int ar := hPos har_nz
       have hNltQ : norm8Int ar < (q : Int) := by
@@ -6232,13 +6310,7 @@ theorem lyubashevsky_seiler_q36_and_pls_ternary_units :
       have hr0 : rqToSlots q m z16 (intToRq q (8 * m) g) j r = 0 := by
         rw [hSlot0]; rfl
       have hEv0 : sumFq q 8 (fun s => (slotRoot q z16 j ^ s) *
-          intToFq q (ar ⟨s % 8, Nat.mod_lt _ (by decide)⟩)) = 0 := by
-        unfold rqToSlots intToRq at hr0
-        dsimp only [ar, intToFq]
-        rw [← hr0]
-        apply sumFq_congr; intro s hs
-        have hsMod : s % 8 = s := Nat.mod_eq_of_lt hs
-        congr 3; apply Fin.ext; dsimp only; rw [hsMod]
+          intToFq q (ar ⟨s % 8, Nat.mod_lt _ (by decide)⟩)) = 0 := hr0
       have ⟨k, hk⟩ := evalPoly8_norm8Chain_mod_q q z16 hCert ar j hEv0
       -- `0 < norm8Int ar = q * k < q` is impossible over `ℤ`!
       have hk_pos : 0 < k := by
@@ -6326,10 +6398,12 @@ theorem babybear_complete_split_zero_divisor :
   have hMod512 : pBabyBear % 512 = 1 := by decide
   have hOmega : modPowGen omega512BabyBear 256 pBabyBear = pBabyBear - 1 := by decide +kernel
   have hNorm1 : ∀ i : Fin 256, (babyBearZeroDivisorInt i).natAbs ≤ 1 := by
+    have h32 : ∀ k : Fin 32,
+        (babyBearZeroDivisorInt ⟨k.val, Nat.lt_trans k.isLt (by decide)⟩).natAbs ≤ 1 := by
+      decide +kernel
     intro ⟨iv, hil⟩
     by_cases hlt : iv < 32
-    · have : ∀ k : Fin 32, (babyBearZeroDivisorInt ⟨k.val, by omega⟩).natAbs ≤ 1 := by decide +kernel
-      exact this ⟨iv, hlt⟩
+    · exact h32 ⟨iv, hlt⟩
     · have hz : babyBearZeroDivisorInt ⟨iv, hil⟩ = 0 := by
         unfold babyBearZeroDivisorInt
         have hsz : babyBearZeroDivisorCoeffs.size = 32 := rfl
@@ -6353,7 +6427,7 @@ theorem babybear_complete_split_zero_divisor :
   -- Prove `w ^ 256 = -1` directly from `modPowGen_spec` + `hOmega` (zero `Fin` power expansion!):
   have hw256 : w ^ 256 = -(1 : Fin pBabyBear) := by
     apply Fin.ext
-    rw [← modPowGen_spec w 256 (by decide), hwVal, hOmega]
+    rw [← modPowGen_spec (by decide) w 256 (by decide), hwVal, hOmega]
     decide
   let evW (f : Rq pBabyBear 256) : Fin pBabyBear :=
     sumFq pBabyBear 256 (fun i => (w ^ i) * f ⟨i % 256, Nat.mod_lt _ (by decide)⟩)
@@ -6376,7 +6450,12 @@ theorem babybear_complete_split_zero_divisor :
                 (((sumFq pBabyBear b0 fun x => G (a0 + x)).val + (G (a0 + b0)).val) % pBabyBear)) % pBabyBear
         simp only [Nat.mod_add_mod, Nat.add_mod_mod, Nat.add_assoc]
     dsimp only [evW]
-    rw [show (256 : Nat) = 32 + 224 by decide, hSplit32 32 224]
+    have h256Split :
+        sumFq pBabyBear 256 (fun i => (w ^ i) * gR ⟨i % 256, Nat.mod_lt _ (by decide)⟩) =
+        sumFq pBabyBear 32 (fun i => (w ^ i) * gR ⟨i % 256, Nat.mod_lt _ (by decide)⟩) +
+        sumFq pBabyBear 224 (fun x => (w ^ (32 + x)) * gR ⟨(32 + x) % 256, Nat.mod_lt _ (by decide)⟩) :=
+      hSplit32 32 224 (fun i => (w ^ i) * gR ⟨i % 256, Nat.mod_lt _ (by decide)⟩)
+    rw [h256Split]
     have hTail0 : sumFq pBabyBear 224 (fun x =>
         (w ^ (32 + x)) * gR ⟨(32 + x) % 256, Nat.mod_lt _ (by decide)⟩) = 0 := by
       have hgTail : ∀ x < 224, gR ⟨(32 + x) % 256, Nat.mod_lt _ (by decide)⟩ = 0 := by
@@ -6425,6 +6504,7 @@ theorem babybear_complete_split_zero_divisor :
       by_cases hu : u.val = 0
       · change (u.val + (pBabyBear - u.val) % pBabyBear) % pBabyBear = 0; simp [hu]
       · change (u.val + (pBabyBear - u.val) % pBabyBear) % pBabyBear = 0
+        have huLt := u.isLt
         rw [Nat.mod_eq_of_lt (by omega : pBabyBear - u.val < pBabyBear),
             show u.val + (pBabyBear - u.val) = pBabyBear by omega, Nat.mod_self]
     have hs1 : x * y + x * (-y) = 0 := by rw [← Semiring.left_distrib, hAddN, Semiring.mul_zero]
@@ -6432,12 +6512,13 @@ theorem babybear_complete_split_zero_divisor :
       _ = -(x * y) + (x * y + x * (-y)) := hAddA _ _ _
       _ = -(x * y) := by rw [hs1, hAdd0]
   have hNeg1Mul : ∀ x : Fin pBabyBear, (-(1 : Fin pBabyBear)) * x = -x :=
-    fun x => by rw [Semiring.mul_comm, hNegMul, Semiring.mul_one]
+    fun x => by rw [fin_mul_comm, hNegMul, Semiring.mul_one]
   have hNegNeg : ∀ x : Fin pBabyBear, -(-x) = x := fun x => by
     apply Fin.ext
     by_cases hx : x.val = 0
     · change (pBabyBear - (pBabyBear - x.val) % pBabyBear) % pBabyBear = x.val; simp [hx]
     · change (pBabyBear - (pBabyBear - x.val) % pBabyBear) % pBabyBear = x.val
+      have hxLt := x.isLt
       rw [Nat.mod_eq_of_lt (by omega : pBabyBear - x.val < pBabyBear),
           show pBabyBear - (pBabyBear - x.val) = x.val by omega, Nat.mod_eq_of_lt x.isLt]
   -- Algebraic proof that `(mulRq gR H) k = w^{255 - k} * evW gR = 0` for every `k : Fin 256` (ZERO `decide`!):
@@ -6456,7 +6537,7 @@ theorem babybear_complete_split_zero_divisor :
         simp only [hle, ↓reduceIte, hjMod]
         change gR _ * (w ^ (255 - (k.val - i))) = (w ^ (255 - k.val)) * ((w ^ i) * gR _)
         have hexp : 255 - (k.val - i) = (255 - k.val) + i := by have := k.isLt; omega
-        rw [hexp, Semiring.pow_add, Semiring.mul_comm (gR _), Semiring.mul_assoc]
+        rw [hexp, Semiring.pow_add, fin_mul_comm (gR _), Semiring.mul_assoc]
       · have hjMod : (k.val + 256 - i) % 256 = k.val + 256 - i :=
           Nat.mod_eq_of_lt (by have := k.isLt; omega)
         simp only [hle, ↓reduceIte, hjMod]
@@ -6466,7 +6547,7 @@ theorem babybear_complete_split_zero_divisor :
         have hpow : (w ^ (255 - k.val)) * (w ^ i) = -(w ^ (255 - (k.val + 256 - i))) := by
           rw [← Semiring.pow_add, hexp, Semiring.pow_add, hw256, hNeg1Mul]
         rw [← Semiring.mul_assoc (w ^ (255 - k.val)) (w ^ i), hpow,
-            Semiring.mul_comm (gR _), ← hNeg1Mul (w ^ _), Semiring.mul_assoc, hNeg1Mul]
+            fin_mul_comm (gR _), ← hNeg1Mul (w ^ _), Semiring.mul_assoc, hNeg1Mul]
     rw [sumFq_congr pBabyBear hTermEq, sumFq_mul_left]
     change (w ^ (255 - k.val)) * evW gR = 0
     rw [hEvG0, Semiring.mul_zero]
@@ -6522,20 +6603,19 @@ theorem babybear_complete_split_zero_divisor :
             let j := if i ≤ hk then hk - i else hk + 256 - i
             let term := a ⟨i % 256, Nat.mod_lt _ (by decide)⟩ * b ⟨j % 256, Nat.mod_lt _ (by decide)⟩
             if i ≤ hk then term else -term))
-        = sumFq pBabyBear 256 (fun i => sumFq pBabyBear 256 (fun k =>
+        = sumFq pBabyBear 256 (fun k => sumFq pBabyBear 256 (fun i =>
             (w ^ k) * (let j := if i ≤ k then k - i else k + 256 - i
                        let term := a ⟨i % 256, Nat.mod_lt _ (by decide)⟩ * b ⟨j % 256, Nat.mod_lt _ (by decide)⟩
                        if i ≤ k then term else -term))) := by
-          trans sumFq pBabyBear 256 (fun k => sumFq pBabyBear 256 (fun i =>
+          apply sumFq_congr; intro k hk
+          rw [← sumFq_mul_left]
+          apply sumFq_congr; intro i _
+          have hkMod : k % 256 = k := Nat.mod_eq_of_lt hk
+          dsimp only; simp only [hkMod]
+      _ = sumFq pBabyBear 256 (fun i => sumFq pBabyBear 256 (fun k =>
             (w ^ k) * (let j := if i ≤ k then k - i else k + 256 - i
                        let term := a ⟨i % 256, Nat.mod_lt _ (by decide)⟩ * b ⟨j % 256, Nat.mod_lt _ (by decide)⟩
-                       if i ≤ k then term else -term)))
-          · apply sumFq_congr; intro k hk
-            rw [← sumFq_mul_left]
-            apply sumFq_congr; intro i _
-            have hkMod : k % 256 = k := Nat.mod_eq_of_lt hk
-            dsimp only; simp only [hkMod]
-          · exact sumFq_swap pBabyBear 256 256 _
+                       if i ≤ k then term else -term))) := sumFq_swap pBabyBear 256 256 _
       _ = sumFq pBabyBear 256 (fun i => sumFq pBabyBear 256 (fun j =>
             ((w ^ i) * a ⟨i % 256, Nat.mod_lt _ (by decide)⟩) *
             ((w ^ j) * b ⟨j % 256, Nat.mod_lt _ (by decide)⟩))) := by
@@ -6546,28 +6626,29 @@ theorem babybear_complete_split_zero_divisor :
           · have hkEq : (j + i) % 256 = j + i := Nat.mod_eq_of_lt hw
             have hle : i ≤ (j + i) % 256 := by rw [hkEq]; omega
             have hjEq : (j + i) % 256 - i = j := by rw [hkEq]; omega
-            simp only [hle, ↓reduceIte, hjEq, hkEq]
-            rw [Nat.add_comm j i, Semiring.pow_add,
+            simp only [hle, ↓reduceIte, hjEq]
+            rw [congrArg (w ^ ·) (hkEq.trans (Nat.add_comm j i)), Semiring.pow_add,
                 Semiring.mul_assoc (w ^ i) (w ^ j) _,
                 ← Semiring.mul_assoc (w ^ j) (a _) (b _),
-                Semiring.mul_comm (w ^ j) (a _),
+                fin_mul_comm (w ^ j) (a _),
                 Semiring.mul_assoc (a _) (w ^ j) (b _),
                 ← Semiring.mul_assoc (w ^ i) (a _) _]
           · have hkEq : (j + i) % 256 = j + i - 256 := by omega
             have hgt : ¬ (i ≤ (j + i) % 256) := by rw [hkEq]; omega
             have hjEq : (j + i) % 256 + 256 - i = j := by rw [hkEq]; omega
-            simp only [hgt, ↓reduceIte, hjEq, hkEq, hNegMul]
+            simp only [hgt, ↓reduceIte, hjEq, hNegMul]
+            rw [congrArg (w ^ ·) hkEq]
             have hp : w ^ (i + j) = -(w ^ (j + i - 256)) := by
               rw [show i + j = 256 + (j + i - 256) by omega, Semiring.pow_add, hw256, hNeg1Mul]
             calc -(w ^ (j + i - 256) * (a ⟨i % 256, Nat.mod_lt _ (by decide)⟩ * b ⟨j % 256, Nat.mod_lt _ (by decide)⟩))
                 = (-(-(w ^ (i + j)))) * (a ⟨i % 256, Nat.mod_lt _ (by decide)⟩ * b ⟨j % 256, Nat.mod_lt _ (by decide)⟩) := by
-                  rw [hp, hNegNeg, ← hNeg1Mul, Semiring.mul_assoc, hNeg1Mul]
+                  rw [hp, hNegNeg, ← hNeg1Mul, ← Semiring.mul_assoc, hNeg1Mul]
               _ = (w ^ i * a ⟨i % 256, Nat.mod_lt _ (by decide)⟩) *
                   (w ^ j * b ⟨j % 256, Nat.mod_lt _ (by decide)⟩) := by
                   rw [hNegNeg, Semiring.pow_add,
                       Semiring.mul_assoc (w ^ i) (w ^ j) _,
                       ← Semiring.mul_assoc (w ^ j) (a _) (b _),
-                      Semiring.mul_comm (w ^ j) (a _),
+                      fin_mul_comm (w ^ j) (a _),
                       Semiring.mul_assoc (a _) (w ^ j) (b _),
                       ← Semiring.mul_assoc (w ^ i) (a _) _]
       _ = _ := by
