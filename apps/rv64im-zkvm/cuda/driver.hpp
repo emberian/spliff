@@ -258,6 +258,12 @@ struct Batch {
         copies.push_back({b, first, std::min(count, b->bytes - first)});
     }
     bool started = false;
+    void prefix(Buf buffer, size_t offset, size_t length) {
+        end = stream.start("prefix").end;
+        started = true;
+        readback(buffer, offset, length);
+        wait();
+    }
     void run(const char *name, int x, int y, int z, int threads, std::initializer_list<Buf> buffers,
              array<u32, 4> cfg = {}) {
         auto &fn = functions[name];
@@ -269,27 +275,17 @@ struct Batch {
         // A buffer is uploaded on first use. Mutable CPU inputs are
         // refreshed explicitly. Scratch outputs skip the initial upload.
         unsigned write = 0, scalar = 0;
-        if (op=="rv_seal") write=112;
-        else if (op=="rv_tuckend") {
-            scalar = 2;
-            write = 4;
-            readback(a[2]);
-        } else if (op=="rv_capstart") {
+        if (op=="rv_capstart") {
             write = 12;
             readback(a[3]);
         } else if (op=="rv_wkey") write=2;
         else if (op=="rv_wdot") write=4;
-        else if (op=="rv_dual") write=4;
-        else if (op=="rv_tuckeval") write=16;
-        else if (op=="rv_nonce") write=32;
-        else if (op=="rv_shift") write=8;
         else if (op=="rv_expand_imma") write=4;
         else if (op=="rv_limbs") write=2;
         else if (op=="rv_replay") {
             write=64;
             stream.check = true;
         } else if (op=="rv_padrows") write=2;
-        else if (op=="rv_tuckpairs") write=8;
         else if (op=="rv_rowkey") write=4;
         else if (op=="rv_zterm") write=32;
         else if (op=="rv_keyterm") write=8;

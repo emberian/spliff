@@ -303,18 +303,6 @@ RV_ENTRY rv_gramweights(RV_ARG(const RV_F,v,0),RV_ARG(RV_F,q,1),RV_CFG){
         a=n;
     }
 }
-// Pairs of the terminal sumcheck. Column c of pitch cfg.x holds its
-// weights and its signed digits. cols[c] = {weights, first weight}.
-RV_ENTRY rv_tuckpairs(RV_ARG(const RV_F,q,0),RV_ARG(const short,data,1),RV_ARG(const uint4,cols,2),
-                      RV_ARG(RV_PAIR,out,3),RV_CFG){
-    uint c=uint(id)/cfg.x,j=uint(id)%cfg.x;
-    if(c>=cfg.y) return;
-    RV_PAIR p={};
-    uint4 col=cols[c];
-    if(j<col.x) p.x=q[col.y+j];
-    if(j<cfg.z) p.y.a=RV_NEG(data[c*cfg.z+j]);
-    out[id]=p;
-}
 #ifndef __METAL_VERSION__
 #undef id
 #endif

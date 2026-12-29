@@ -15,14 +15,10 @@ namespace paired {
 constexpr int maxVariables = 32;
 #ifdef RV_RUNS
 // The p61 intermediate images stay private. The wire carries only the
-// terminal roots of tucked.hpp, under a separate key of the same rank.
-constexpr int splitHeights[] = {2 * H, H / 2, H / 4, H / 4};
+// blinded prefix roots and the joint Q36 opening in tucked.hpp.
+constexpr int splitHeights[] = {2 * H, H};
 constexpr int splitRank = 20, splitBlind = 36 * D;
-#ifdef SPLIFF_WIDE_KEYS
 constexpr int blockRank = 20;
-#else
-constexpr int blockRank = 7;
-#endif
 constexpr int shiftRatio = 144;
 constexpr size_t maxWire = 4 * 1024 * 1024;
 #elif defined(SPLIFF_WIDE_KEYS)
@@ -42,8 +38,8 @@ static_assert(shiftRatio >= 144);
 // Each hop has a different, fixed public key. Verification workers own
 // disjoint slots. Nothing derived from guest data or coins is cached.
 inline const Matrix &publicMatrix(int id,int h,int n) {
-    static std::array<std::unique_ptr<Matrix>,depth+2> cache;
-    auto &a=cache.at(id==128?depth:id==512?depth+1:id-256);
+    static std::array<std::unique_ptr<Matrix>,depth+1> cache;
+    auto &a=cache.at(id==128?depth:id-256);
     if(!a){
         a=std::make_unique<Matrix>(h,n);
         a->expand(id);

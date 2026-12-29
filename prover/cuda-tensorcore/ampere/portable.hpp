@@ -91,3 +91,14 @@ static __uint128_t acceptanceThreshold(int64_t x, const unsigned char *factors) 
     }
     return (__uint128_t(p[2]) << 64) | p[1];
 }
+
+// Parameter generation also parses the shared scalar B4 reference on ARM.
+#ifndef __BMI2__
+static inline uint64_t depositBits(uint64_t x, uint64_t mask) {
+    uint64_t out = 0;
+    for (; mask; mask &= mask - 1, x >>= 1)
+        if (x & 1) out |= mask & -mask;
+    return out;
+}
+#define _pdep_u64 depositBits
+#endif

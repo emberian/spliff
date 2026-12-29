@@ -2,6 +2,8 @@
 from pathlib import Path
 import argparse
 import shutil
+import sys
+import subprocess
 
 here = Path(__file__).resolve().parent
 rv = here.parent
@@ -22,6 +24,7 @@ def replace(s, first, last, value):
 
 def stage(dst):
     dst.mkdir(exist_ok=False)
+    subprocess.run([sys.executable, "-B", ampere/"compact36.py", dst/"compact36.hpp"], check=True)
     for name in ('blake3.c', 'blake3.h', 'blake3_impl.h', 'blake3_portable.c', 'blake3_dispatch.c',
                  'blake3_avx2_x86-64_unix.S', 'blake3_sse41_x86-64_unix.S'):
         shutil.copy(prover.parent / 'third_party/blake3' / name, dst)
@@ -34,7 +37,7 @@ def stage(dst):
         impl=impl.replace(signature, '__attribute__((sysv_abi)) '+signature)
     headers.write_text(impl)
     shutil.copy(prover / 'wire_domains.h', dst)
-    for src in (here/'divide.hpp', here/'driver.hpp', here/'imma.cuh', here/'rings.cuh', here/'terminal.cuh', here/'terminal.hpp', here/'rounds.cuh', here/'build.cmd', here/'bench.cmd', here/'run.ps1', here/'build_linux.sh', here/'run_linux.sh', rv/'trace.inc', rv/'profile.hpp', rv/'ops.inc', rv/'replay.inc',
+    for src in (here/'divide.hpp', here/'driver.hpp', here/'imma.cuh', here/'rings.cuh', ampere/'slot.cuh', ampere/'compact36.cuh', here/'rounds.cuh', here/'build.cmd', here/'bench.cmd', here/'run.ps1', here/'build_linux.sh', here/'run_linux.sh', rv/'trace.inc', rv/'profile.hpp', rv/'ops.inc', rv/'replay.inc',
                 ampere/'portable.hpp', ampere/'leaf.cuh', ampere/'binary_tiles.cuh'):
         shutil.copy(src, dst)
     # Linux links the system library, whose header declares the same helper.
@@ -47,7 +50,7 @@ def stage(dst):
     device += part((ampere/'native_image.cuh').read_text(), 'FN void imageMma', '// One CTA processes')
     plan=(ampere/'image_plan.hpp').read_text()
     (dst/'basis.hpp').write_text(part(plan,'namespace image_plan {','inline vector<u32> expand')+'}\n')
-    (dst/'kernels.cu').write_text(device + '#include "rings.cuh"\n#include "terminal.cuh"\n#include "imma.cuh"\n#include "rounds.cuh"\n#include "trace.inc"\nenum RvOp {\n#include "ops.inc"\n};\n#include "replay.inc"\n')
+    (dst/'kernels.cu').write_text(device + '#include "rings.cuh"\n#include "slot.cuh"\n#include "compact36.cuh"\n#include "imma.cuh"\n#include "rounds.cuh"\n#include "trace.inc"\nenum RvOp {\n#include "ops.inc"\n};\n#include "replay.inc"\n')
 
     # Only the host-side, scalar pieces are used. Omit unrelated NEON
     # code, Apple dispatch, sample statements and reference circuits.

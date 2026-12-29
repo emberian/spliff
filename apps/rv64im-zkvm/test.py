@@ -22,7 +22,12 @@ def raw(name,words):
 def demo(image,count,fault='',reject='',save='tmp/test',engine='cpu'):
     args=[image,save+'.claim',save+'.receipt']
     p=child([engine,*args,count]+([fault] if fault else []))
-    v=child(['verify',*args],"linear initial claim" if reject else "")
+    # Substituting an opcode changes the run circuit and can change the
+    # number of packed rounds before the first byte-aligned R36 root.
+    expected = "linear initial claim" if reject else ""
+    if fault == "opcode":
+        expected += "|wire padding|invalid opening|noncanonical"
+    v=child(['verify',*args],expected)
     if not reject:
         assert p['transcript']==v['transcript']
         assert p["mul_rows"]==p["m"]
@@ -160,7 +165,7 @@ def transport(args,p):
     a[2]=str(path)
     blob=bytearray(Path(args[2]).read_bytes())
     magic,rom=struct.unpack_from("<QQ",blob)
-    assert magic==0x52473634494d0009 and blob[16:16+rom]==Path(args[0]).read_bytes()
+    assert magic==0x52473634494d000a and blob[16:16+rom]==Path(args[0]).read_bytes()
     assert len(blob)==p["bytes"]<4*1024*1024
     runs, extra = struct.unpack_from("<II", blob, 16+rom)
     assert runs == p["runs"]

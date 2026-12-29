@@ -446,9 +446,6 @@ struct Cascade {
         tr.h.put(splitRank);
 #ifdef RV_RUNS
         opening.parameters(tr);
-#ifdef RV_DISCRETE
-        if (w.prove && ::gpu) opening.prefetch();
-#endif
 #endif
         for (auto &g : level)
             g.data.disk = disk;

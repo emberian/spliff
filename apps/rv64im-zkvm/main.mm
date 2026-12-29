@@ -40,9 +40,9 @@ static void run(bool read, bool metal, const string &path, const string &stateme
     double start = ms();
     Timers tm;
     File f(proof, read);
-    u64 magic = 0x52473634494d0009ull;
+    u64 magic = 0x52473634494d000aull;
     f.item(magic);
-    require(magic == 0x52473634494d0009ull, "receipt header");
+    require(magic == 0x52473634494d000aull, "receipt header");
     // Small programs stay inline. Larger public images precede the
     // digest and final state in the claim. Both forms pin the image ID.
     File pub(statement, read);
@@ -133,7 +133,7 @@ static void run(bool read, bool metal, const string &path, const string &stateme
     static_assert(sizeof(Run) == 12);
     f.vec(layout.runs);
     layout.validate();
-    Hash h("rv64/rom-runs/v9");
+    Hash h("rv64/rom-runs/v10");
     h.put(magic);
     h.put(id);
     h.put(st);

@@ -2,251 +2,81 @@
 
 ## Ampere compact prover
 
-**NVIDIA GeForce RTX 3080 (10 GB GDDR6X, Ampere SM 86, CUDA 13.1)**
+The [Ampere prover](ampere/) now runs the dual-prime B4 commitment on the actual witness. Four rank-20 Q36 maps replace the former 128-coordinate native images. The default format adds a joint R36 opening and fits **108,984–109,862 bytes** across 112 measured proofs. It is incompatible with the previous native format. An optional `--shared-v5` build reproduces the larger Linux wire at revision `7129425`.
 
-The [Ampere backend](ampere/) implements both SPLIFF and FastBool on the
-[Linux compact v4 wire](../linux-avx512-vulkan-xdna2/README.md). It shares
-the circuit definitions, transcript, reverse program, ring equations and
-terminal checks with that implementation. Its proofs use four degree-32
-image polynomials over the native field, or 128 coefficients. The
-[original CUDA compact v4](#original-cuda-compact-proofs) uses a different
-field and dual-CRT B4. Keep the two sets of executables and proofs separate.
+**Open goals.** There is no 135-bit post-quantum certificate for this composition. The Linux [reference](../linux-avx512-vulkan-xdna2/) uses different terminal parameters. Its revision label does not certify the new proof. The fastest live throughput median was 5.19 Gbit/s, and all standalone CPU verification medians exceeded 10 ms. Use test data.
 
 ### Measurements
 
-The card was in the PCIe Gen 3 x16 slot of an i7-10700KF host. During
-the timed run `nvidia-smi` reported link width 16 and generation 3.
+[Full results](rtx3080.csv) are from Windows, CUDA 13.1, an i7-10700KF and a GeForce RTX 3080 on PCIe Gen 3 x16. Each pair is **SPLIFF / FastBool**. The table reports medians over seven fresh proofs and seven independent verifier process invocations per case.
 
-**SHA-256 64K, SPLIFF, K=1024** took **53.37 ms** per proof at the
-median, or **1,227,868 records/s**. The proof was 84,912 bytes and the
-CPU verifier took 8.08 ms. The seven wall times ranged from 52.15 to
-59.50 ms. All seven proofs cleared one million records/s.
+| Workload | K | Proof bytes | Prove ms | Verify ms | Live Gbit/s |
+|---|---:|---:|---:|---:|---:|
+| SHA-256 16K | 256 | 109,024 / 109,418 | 188.83 / 227.25 | 74.23 / 74.70 | 2.35 / 1.96 |
+| SHA-256 64K | 256 | 109,321 / 109,734 | 342.76 / 492.73 | 79.03 / 80.45 | 5.19 / 3.61 |
+| SIMON 64K | 256 | 109,324 / 109,697 | 295.60 / 346.83 | 77.29 / 74.25 | 3.86 / 3.29 |
+| BLAKE3 64K | 256 | 109,320 / 109,707 | 276.85 / 396.51 | 73.00 / 73.03 | 4.42 / 3.09 |
+| SHA-256 16K | 1024 | 109,033 / 109,502 | 185.38 / 219.62 | 73.41 / 70.38 | 2.40 / 2.02 |
+| SHA-256 64K | 1024 | 109,276 / 109,851 | 364.62 / 530.88 | 73.39 / 78.11 | 4.88 / 3.35 |
+| SIMON 64K | 1024 | 109,226 / 109,699 | 316.93 / 456.30 | 70.12 / 72.05 | 3.60 / 2.50 |
+| BLAKE3 64K | 1024 | 109,232 / 109,703 | 298.94 / 422.67 | 76.33 / 76.51 | 4.10 / 2.90 |
 
-There are 27,136 witness bits per SHA-256 record. The 65,536 records
-occupy 1,778,384,896 live bits and 1,811,939,328 bits after padding to
-whole blocks at K=1024. Those counts give **33.32 Gbit/s live** and
-**33.95 Gbit/s padded**. A rate of 30 Gbit/s on the padded count
-corresponds to 60.40 ms, and all seven proofs finished sooner. A single
-read of the 226.49 MB buffer at 760 GB/s would take 0.30 ms. The prover
-also writes the trace, contracts the witness with the public key, opens
-the commitments and constructs the terminal response.
+Each workload and arity has one deterministic warm-up per arm, then seven trials on a fresh batch with fresh coins, alternating which arm goes first. The wall timer includes staging the input planes through closing the proof file. It excludes key generation, fixture preparation and process startup. The verifier reads the public file and proof, evaluates the public circuit transpose and checks the proof without a CUDA context or private witness. Public batches are separate from the byte counts. The CSV reports medians and extrema of actual file lengths because the Gaussian response uses variable-length Rice coding.
 
-Paired cells give **SPLIFF / FastBool**. Times are milliseconds. Proof sizes
-exclude public records. GPU totals are sums of CUDA event intervals within
-a trial. The [CSV](rtx3080.csv) includes each stage, minimum and maximum
-wall times, allocation sizes, sampling attempts and both bit rates.
+### Where the time goes
 
-| Batch | K | Proof bytes | Prove wall | GPU total | CPU verify | CPU max |
+These are independent SPLIFF medians in milliseconds. The first four columns of times are CUDA event intervals. The last column measures wall time, including CPU work, waits and transfers. The CSV's `base_device_bytes` counts the main allocator's buffers. The cap also reserves 192 MiB of scratch and caches its public keys separately.
+
+| Workload | K | Trace | Commit | Bin1 | Gram | Bridge + outer |
 |---|---:|---:|---:|---:|---:|---:|
-| SHA-256 16K | 256 | 84,768 / 85,152 | 23.56 / 25.77 | 16.23 / 17.74 | 7.06 / 7.20 | 9.57 / 8.63 |
-| SHA-256 64K | 256 | 85,008 / 85,392 | 60.09 / 68.76 | 51.71 / 58.44 | 7.95 / 8.47 | 8.23 / 9.13 |
-| SIMON-128 64K | 256 | 84,912 / 85,392 | 43.84 / 55.49 | 36.10 / 43.74 | 7.57 / 7.90 | 7.83 / 8.32 |
-| BLAKE3 64K | 256 | 84,912 / 85,392 | 47.06 / 54.85 | 38.47 / 43.04 | 7.54 / 8.05 | 7.77 / 8.29 |
-| SHA-256 16K | 1024 | 84,672 / 85,200 | 23.09 / 27.34 | 15.24 / 17.69 | 7.34 / 7.01 | 10.25 / 7.69 |
-| SHA-256 64K | 1024 | 84,912 / 85,392 | 53.37 / 68.24 | 43.91 / 56.26 | 8.08 / 8.65 | 8.47 / 9.09 |
-| SIMON-128 64K | 1024 | 84,816 / 85,392 | 38.10 / 48.07 | 29.98 / 38.40 | 7.54 / 8.13 | 8.11 / 8.53 |
-| BLAKE3 64K | 1024 | 84,864 / 85,392 | 42.38 / 53.27 | 32.89 / 41.98 | 7.76 / 8.11 | 8.11 / 8.50 |
+| SHA-256 16K | 256 | 0.79 | 24.31 | 0.47 | 0.27 | 156.99 |
+| SHA-256 64K | 256 | 2.37 | 97.14 | 2.74 | 1.06 | 220.42 |
+| SIMON 64K | 256 | 1.67 | 62.00 | 1.70 | 0.63 | 216.55 |
+| BLAKE3 64K | 256 | 1.96 | 66.38 | 1.90 | 0.68 | 190.84 |
+| SHA-256 16K | 1024 | 0.80 | 27.23 | 0.49 | 0.54 | 149.75 |
+| SHA-256 64K | 1024 | 2.82 | 109.01 | 2.74 | 2.59 | 231.61 |
+| SIMON 64K | 1024 | 1.64 | 67.69 | 1.71 | 1.43 | 227.58 |
+| BLAKE3 64K | 1024 | 1.88 | 75.70 | 1.92 | 1.64 | 204.05 |
 
-#### Where the time went
+The earlier throughput used a much narrower native image. The [one-pass B4 kernel](ampere/shared_b4.cuh) was previously a separate diagnostic. The new `gpu_commit` includes the input permutation, both B4 transforms, inverse transform, recursive Q36 commitments and first prefix. At K=256 on SHA64 that interval alone exceeds the 52.3 ms wall budget for 34 Gbit/s. The [bit-sliced trace](ampere/trace.cuh), [BMMA Gram and Bin1 tiles](ampere/binary_tiles.cuh), projection stream and B4 kernel are unchanged. The new cost comes from using B4 in the proof, the larger tables it feeds and their opening.
 
-The earlier measurements were single observations on a single-lane PCIe
-link. The new columns are medians of seven warm proofs per arm on the
-Gen 3 x16 link. On SHA-64K the trace improved 12.7×, commitment 3.9× and
-the combined Gram and Bin1 time about 8.3×. Overall wall time improved
-3.53× on SHA-64K and 2.89× on SHA-16K at the arities shown. Those two
-ratios include the link. The same seven-trial benchmark on the
-single-lane link took 64.79 and 30.14 ms, with GPU totals of 44.93 and
-17.70 ms. The 16K median is now below 25 ms. Its seven wall times
-ranged from 23.29 to 28.76 ms.
+### Wire and implementation
 
-| SPLIFF stage | 16K K=256 before | 16K now | 64K K=1024 before | 64K now |
-|---|---:|---:|---:|---:|
-| Trace GPU | 7.57 | 0.79 | 29.73 | 2.34 |
-| Commit GPU | 13.90 | 3.80 | 56.56 | 14.47 |
-| Bin1 GPU | 3.23 | 0.45 | 18.61 | 2.75 |
-| Gram GPU | 1.06 | 0.25 | 22.16 | 2.19 |
-| Bridge + outer GPU | 11.19 | 7.87 | 22.13 | 15.55 |
-| Wall minus GPU | 27.51 | 7.39 | 31.80 | 9.59 |
-| Full proof wall | 68.11 | 23.56 | 188.40 | 53.37 |
-
-* Each workload and arity used one deterministic warm-up per arm, then
-  seven proofs per arm over a shared fresh random batch with fresh coins
-  for each proof. The arms alternated going first. The warm-ups include
-  extra coordinate checks and are excluded from every timing median.
-* Wall time starts before staging the inputs and binding the statement.
-  It ends after closing the proof file and checking its length. It includes
-  transfers over the PCIe Gen 3 x16 link, host work and Gaussian retries.
-  Fixture preparation, writing the public records, device setup, key and
-  circuit preparation, CDT loading and verification are separate.
-  The largest explicit allocation total was 4,280,899,588 device bytes.
-* Wall minus GPU is computed per trial before taking the median. It
-  includes CPU transcript work, transfers, synchronization, the reverse
-  circuit pass, the short sumcheck tails, sampling and file I/O.
-  It does not isolate launch latency. Independently computed medians need
-  not sum to the median total.
-* Each Windows CPU verification used a new process and eight threads.
-  Timing includes worker startup, file access and all transcript checks,
-  excluding process launch and teardown. File pages may be cached. The
-  verifier parallelizes independent ring coordinates and skips
-  structurally zero weights. Of the 144 timed checks, 143 finished in
-  under 10 ms. The first invocation of the K=1024 verifier, on a SHA-16K
-  SPLIFF proof, took 10.2501 ms.
-* A second run of the same script in a new output directory gave
-  56.93 ms for SHA-64K SPLIFF at K=1024, with wall times from 53.09 to
-  60.07 ms. Across the 16 cells its wall medians differed from the
-  table by a median of 1.4% and at most 10.2%, and all 144 of its
-  checks finished in under 10 ms. Gaussian retries vary from proof to
-  proof. The table and CSV report the first run only.
-
-### Kernels and protocol
-
-The [trace](ampere/trace.cuh) evaluates 32 independent records per word
-and 1,024 per warp. A seven-input counter uses a tree of Boolean full
-adders. Each warp writes a contiguous 128-byte plane. A shared-memory
-transpose restores the original column order, including the two 16-lane
-columns packed together for SHA-16K at K=1024. The device compares every
-output word with the statement. The host reuses pinned staging buffers
-and separate transfer and compute streams.
-
-The timed [native commitment](ampere/native_image.cuh) multiplies in
-the degree-32 negacyclic ring over the prime 2⁶¹ − 1. The
-[key expansion](ampere/image_plan.hpp) splits each of five coefficient
-index bits into three Karatsuba products. For a binary witness the
-selected sums are population counts in [0, 32]. Unsigned INT8 tensor
-instructions contract those counts with eight byte limbs per key
-coefficient. Each accumulator is bounded by 2,048 × 32 × 255. The
-kernel recombines the byte products modulo the prime and interpolates
-the high three index bits. A second kernel interpolates the two low
-bits and writes balanced digits straight into the next layer. This
-uses nine logical passes over packed words and reuses 60.75 MiB of
-leaf workspace on SHA-64K at K=1024. Keeping all nine groups in one
-kernel was slower. Actual GDDR6X traffic was not measured.
-
-[Gram and Bin1](ampere/binary_tiles.cuh) share a four-warp tile of
-128 × 128 binary dot products. Asynchronous copies stage alternating
-512-bit strips. Gram skips blocks below the diagonal and mirrors the
-upper triangle. Bin1 subtracts adjacent positive and negative planes.
-The [projection expander](ampere/projection.cuh) produces the 4 MiB
-BLAKE3 stream from its single input block on the GPU. Set
-`SPLIFF_POP_BIN=1` for the scalar projection reference. SM 86 disassembly
-showed BMMA in both dot kernels, IMMA in the native commitment and LOP3
-in the trace.
-
-The [leaf kernels](ampere/leaf.cuh) use signed INT8 folds. The
-[cascade](ampere/cascade.cuh) shares the rotated signed key across four
-columns and forms the first sumcheck round of each full layer directly
-from its digits and weights. The host reads the small endpoint sums
-from mapped memory after the event completes, then finishes tables of
-at most 256 pairs on the CPU. The first FastBool ring fold uses signed
-INT8 matrix products on anti-periodic rotations. SPLIFF pulls the short
-challenges back over the signed fold using packed four-byte dots.
-
-#### Separate B4 diagnostic
-
-[Dual-CRT B4](ampere/shared_b4.cuh) uses 256-coefficient rings and the
-same compressed key across 65,536-bit blocks. Each CTA loads two packed
-columns once and keeps them in shared memory for both primes. The first
-three splits use conditional additions and the remaining five use warp
-shuffles and Shoup butterflies. This removes the byte gathers and the
-128 MiB partial buffer at K=1024. The diagnostic became slower while
-using less memory. It runs separately from the native proof and has no
-effect on `gpu_commit`. Each new time is the median of four warm device
-intervals for K blocks.
-
-| K | Rank | Compressed key | Coordinates per check | Earlier ms | New ms |
-|---:|---:|---:|---:|---:|---:|
-| 256 | 7 | 3.5 MiB | 917,504 | 0.417 | 0.621 |
-| 1,024 | 8 | 4 MiB | 4,194,304 | 1.788 | 2.489 |
-
-#### Protocol checks
-
-The verifier uses one reverse traversal of the symbolic gate equations
-with factored lane weights. It never reconstructs the witness or evaluates
-the forward circuit. The two image and auxiliary commitments precede the
-projection and fold challenges respectively. Each cascade link binds its
-row evaluations before the short challenge, then commits the reset digits
-before the next sumcheck. Each transmitted sumcheck message is absorbed
-before its point is drawn. The (V6) diagonal contributes both to the Gram
-target and to the verifier's independent side equation.
-
-Normal proofs seed the mask and Gaussian streams from `BCryptGenRandom`
-on Windows, `getrandom` on Linux or `arc4random_buf` on macOS. The
-[shared Gaussian check](../linux-avx512-vulkan-xdna2/src/gaussian.hpp)
-requires σ² ≥ 144 ‖shift‖₂² before the acceptance draw. The private
-shift is a prover check. The reader checks response bounds, rank and
-the terminal challenge. Deterministic test inputs and coins have a
-distinct transcript domain.
-
-**Research prototype.** The native-field parameters and hiding distribution
-have no end-to-end security certificate. The verifier does not independently
-establish all hidden digit ranges, integer lifts or witness bitness.
-Use test data. Rejection tests measure implementation behavior only.
+* **Block maps.** The degree-256 B4 map uses both 31-bit primes, rank seven for K=256 and eight for K=1024. Interleaving four degree-64 rings into the four cosets of X⁴ lets the same degree-64 challenges act on both B4 images. [CUDA](ampere/q36.cuh) converts each inverse transform to centered coefficients.
+* **Outer maps.** The modulus is 2³⁶ − 303 and each rank-20 image has 1,280 coordinates. Three partial transform stages give eight degree-eight factors. The [cascade](ampere/cascade.cuh) keeps digit tables on the device. CUDA contracts the three radix-4,096 key limbs and their transpose. The host checks the exact integer division and carries. Each layer binds the evaluations before the column challenge and the reset before the equation weights.
+* **Terminal opening.** The v5 file sent 22–23 separate commitments, each with two evaluations. It already reconstructed an implicit Schnorr nonce. In the new profile, the bank, input, auxiliary, evaluation and reset prefixes have separate Fiat–Shamir deadlines. Each prefix gets a blinded 1,728-byte root before its next challenge. The checker expands the final factored column weights and verifies a single equation against these ordered roots. It never accepts a prover-supplied weight table.
+* **Joint proof.** [The adapter](ampere/compact36.py) shares the [SparkProve R36 opening](../../apps/sparkprove-zkml/csrc/cap.cpp) with [RV64IM](../../apps/rv64im-zkvm/). It encodes terminal bytes in two balanced base-85 digits. Prefix roots use rank six with 23 blinding rings. A radix-64 lift connects the three p61 components to the R36 checks. Four short-challenge folds use rank-five column keys and reduce 32 → 12 → 6 → 4 → 3 columns. Each hop tucks the column images and mask into one root and the row evaluations into another. The three rank-27 leaves share a Gaussian response. The verifier enforces its coordinate and norm bounds, reconstructs the nonce images, checks the challenge digest, and requires canonical padding, Rice coding and EOF.
+* **Scope.** The profile checks, cross-platform tests and known-answer vectors establish implementation behavior. They do not establish extraction across folds, hidden digit ranges, witness bitness, hiding or end-to-end soundness. The old parameter script for the native profile cannot certify this wire.
 
 ### Reproduce
 
-From this directory, stage a new build directory outside the source tree
-with Python 3.10 or newer. Use the current sibling Linux sources and
-vendored BLAKE3 files from the same checkout. Staging adapts platform
-headers and the circuit template in the build copy. It leaves those
-sources untouched.
+Run from this directory using Python 3.12 or newer and a Git checkout containing `7129425`. The [staging script](ampere/stage.py) reads that revision's Linux protocol with `git archive` to keep the parameter layout, known answers and device interface synchronized. It adapts the build copies for Windows and generates a different verifier parameter table for each arity.
 
 ```sh
 python3 -B ampere/stage.py /path/to/new-build
 ```
 
-In the staged directory on Windows, use Visual Studio 2022 Community with
-x64 C++ tools, Clang 22 with OpenMP and CUDA 13.1. The build separates
-the Clang C++20 host from the nvcc cubins. Run from PowerShell.
+Use a fresh directory on the CUDA host. With Visual Studio 2022 Community, LLVM with OpenMP and CUDA 13.1, run the following commands in the staged directory from `cmd.exe`.
 
-```powershell
-.\build.cmd
-$env:SPLIFF_CHECK_B4 = "1"
-$env:SPLIFF_CHECK_NATIVE = "1"
-$env:SPLIFF_CHECK_TRACE = "1"
-.\bench.ps1 -Out results -Trials 7 -Verify 9
+```bat
+build.cmd
+powershell -NoProfile -File bench.ps1 -Out results -Trials 7 -Verify 7
 ```
 
-The script checks all 16 warm-up proof hashes against
-[the pinned vectors](../linux-avx512-vulkan-xdna2/compact.sha256).
-The optional diagnostic flags above enable three additional checks.
+The harness checks all 16 deterministic warm-ups against [the CPU-opening vectors](ampere/cap.sha256). Set `SPLIFF_CPU_CAP=1` to run the cap on the CPU for comparison. Set `SPLIFF_CHECK_TRACE=1` to check the full trace, centered B4 images and projection on the SPLIFF warm-up. Leave both unset for the measured path. For compatibility testing, stage a second directory with `--shared-v5`. Its harness uses the Linux v5 vectors and its own checker.
 
-* `SPLIFF_CHECK_B4` compares all dual-CRT coordinates with an independent
-  CPU NTT, including zero and mixed rings.
-* `SPLIFF_CHECK_NATIVE` compares 16,384 native coordinates per case with
-  direct CPU convolution on zero, all-one, monomial and random columns.
-* `SPLIFF_CHECK_TRACE` compares the full padded witness and gate planes,
-  every first-layer image digit, the entire Bin1 byte stream and every
-  projection coordinate against the CPU trace, CPU commitment, vendored
-  BLAKE3 and scalar GPU projection. Across eight SPLIFF warm-ups these
-  checks covered 2,323,644,416 trace bytes, 18,153,472 image coefficients
-  and 36,306,944 projection entries. All matched.
+For one case run `prove256.exe prove sha16 both 0 sample` followed by `verify256.exe verify sha16 both 0 sample`. The single-file form is `verify256.exe check sha16 spliff 0 sample.spliff.proof sample.public`. Substitute 1024 for the other arity.
 
-Use a new output directory for each run. The script retains each proof
-separately. For one case, run `prove256.exe prove sha16 both 0 sample`
-and `verify256.exe verify sha16 both 0 sample`. The explicit verifier form
-is `verify256.exe check sha16 spliff 0 sample.spliff.proof sample.public`.
-Use `1024` in both executable names for the second arity.
-
-Run the following from the source directory with the results and
-verifier paths adjusted. On Apple silicon, stage another directory and
-run `sh host.sh` there with Homebrew GCC and the system C compiler to
-build independent CPU readers. The same host script supports x86-64
-Linux with GCC, OpenMP and OpenSSL.
+Copy the results to the source host. For an independent reader, stage a fresh directory and run `sh host.sh` inside it with Homebrew GCC and the system C compiler on Apple silicon. From the source directory run the following for the default profile.
 
 ```sh
 python3 -B ampere/report.py /path/to/results > rtx3080.csv
-python3 -B ampere/tamper.py /path/to/results --bin /path/to/verifiers --trial 2
+python3 -B ampere/tamper.py /path/to/results --bin /path/to/verifiers --trial 7
 ```
 
-Omit `--trial` to test every proof, or use `--kat` for just the warm-ups.
-The independent Apple silicon readers accepted the 16 deterministic and
-112 fresh proofs. The [repository rejection suite](../../scripts/test_proof_tampering.py)
-ran with `--samples 256 --multi 64 --tamper-public` on trial 2 with the
-Apple silicon readers. It covered both arms at both arities for all four
-workloads. All 16 positive controls passed and all 13,980 mutations were
-rejected, with zero false accepts. The Windows readers accepted 32
-additional controls and rejected all 48 response, public-record and
-test-domain changes.
+### Validation
+
+The Windows sweep matched all 16 CPU-opening vectors. The independent macOS readers accepted all 112 fresh proofs and all 16 deterministic warm-ups. The [repository mutation suite](../../scripts/test_proof_tampering.py) accepted the 16 trial-seven controls and rejected 592 frame, proof and public-record mutations. A second build with `--shared-v5` matched all 16 Linux v5 vectors. The K=1024 SHA64 trace diagnostic compared 452,984,832 trace bytes, 113,246,208 B4 coordinates and 7,077,888 projection entries.
 
 ## Original CUDA compact proofs
 

@@ -1,6 +1,7 @@
 """Join the measured CUDA runs to independent CPU verifier invocations."""
 import argparse
 import csv
+import hashlib
 import math
 import statistics
 import sys
@@ -9,6 +10,16 @@ from pathlib import Path
 
 
 def report(root):
+    # This report describes the compact profile only. A successful
+    # unmodified v5 sweep is a separate interoperability measurement.
+    vectors = Path(__file__).with_name("cap.sha256").read_text().splitlines()
+    if len(vectors) != 16:
+        raise ValueError("incomplete R36 known-answer vectors")
+    for v in vectors:
+        digest, name = v.split()
+        path = root / name.replace(".", "-kat.", 1)
+        if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+            raise ValueError(f"known-answer mismatch for {name}")
     groups, checks = defaultdict(list), defaultdict(list)
     metrics = None
     with (root / "runs.csv").open(newline="") as f:
@@ -23,10 +34,12 @@ def report(root):
                 data = dict(zip(fields, row, strict=True))
                 key = tuple(row[1:4])
                 work, k, arm = key
-                size = (root / f"{k}-{work}-{row[4]}.{arm}.proof").stat().st_size
-                if not 0 < size == int(data["bytes"]) < 105000:
+                path = root / f"{k}-{work}-{row[4]}.{arm}.proof"
+                size = path.stat().st_size
+                if not 0 < size == int(data["bytes"]) < 524288:
                     raise ValueError(f"wire size mismatch for {key}")
-                data["device_bytes"] = allocated
+                data["digest"] = hashlib.sha256(path.read_bytes()).digest()
+                data["base_device_bytes"] = allocated
                 data["bridge_outer"] = float(data["bridge"]) + float(data["outer"])
                 data["gpu_bridge_outer"] = float(data["gpu_bridge"]) + float(data["gpu_outer"])
                 data["gpu_total"] = sum(float(data[n]) for n in fields if n.startswith("gpu_"))
@@ -50,16 +63,18 @@ def report(root):
     if len({len(rows) for rows in groups.values()}) != 1 or len({len(v) for v in checks.values()}) != 1:
         raise ValueError("unbalanced trial counts")
     writer = csv.writer(sys.stdout, lineterminator="\n")
-    writer.writerow(["work", "K", "arm", "b4_test_rank", "native_image_coefficients", "bytes",
-                     "device_bytes", "trials", "verify_n", "verify", "verify_max", "verify_ge10",
+    writer.writerow(["work", "K", "arm", "b4_rank", "q36_rank", "q36_degree", "q36_modulus",
+                     "leaf_rank", "bytes", "min_bytes", "max_bytes",
+                     "base_device_bytes", "trials", "verify_n", "verify", "verify_max", "verify_ge10",
                      *metrics, "total_min", "total_max", "records_per_s",
                      "live_gbit_s", "padded_gbit_s"])
     for key in expected:
         rows, times = groups[key], checks[key]
         if [int(r["trial"]) for r in rows] != list(range(1, len(rows)+1)):
             raise ValueError(f"trial sequence for {key}")
-        if len({r["bytes"] for r in rows}) != 1:
-            raise ValueError(f"inconsistent sizes for {key}")
+        if len({r["digest"] for r in rows}) != len(rows):
+            raise ValueError(f"repeated proof for {key}")
+        sizes = [int(r["bytes"]) for r in rows]
         work, arity, _ = key
         records = 16384 if work == "sha16" else 65536
         gates = {"sha16": 27136, "sha64": 27136, "simon": 17408, "blake3": 18688}[work]
@@ -68,8 +83,9 @@ def report(root):
         padded = ((live + unit - 1) // unit) * unit
         totals = [float(r["total"]) for r in rows]
         median = statistics.median(totals)
-        writer.writerow([*key, 7 if key[1] == "256" else 8, 128, rows[0]["bytes"],
-                         rows[0]["device_bytes"], len(rows), len(times),
+        writer.writerow([*key, 7 if key[1] == "256" else 8, 20, 64, 2**36 - 303,
+                         27, statistics.median(sizes), min(sizes), max(sizes),
+                         rows[0]["base_device_bytes"], len(rows), len(times),
                          f"{statistics.median(times):.4f}", f"{max(times):.4f}",
                          sum(t >= 10 for t in times),
                          *(f"{statistics.median(float(r[m]) for r in rows):.6f}" for m in metrics),

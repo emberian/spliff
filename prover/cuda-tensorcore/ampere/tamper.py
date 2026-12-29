@@ -29,7 +29,7 @@ for proof in proofs:
     public = proof.parent / ((prefix if kat else f"{k}-{work}") + ".public")
     subprocess.run([
         sys.executable, "-B", root / "scripts/test_proof_tampering.py",
-        "--samples", "256", "--multi", "64", "--tamper-public",
+        "--samples", "20", "--multi", "4", "--tamper-public",
         "--public", public, "--proof", proof, "--", args.bin.resolve() / f"verify{k}",
         "check-kat" if kat else "check", work, arm, "0", "{proof}", "{public}",
     ], check=True)

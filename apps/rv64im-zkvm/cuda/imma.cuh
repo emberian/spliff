@@ -1,14 +1,14 @@
 // Multilinear Karatsuba at degree 64. Split the low and high three
 // bits of the exponent separately. See ampere/native_image.cuh for the
 // degree-32 variant. The CRS layout changes, the committed ring does not.
-ENTRY rv_expand_imma(const U *key,const U *masks,W *out,uint4) {
+ENTRY rv_expand_imma(const U *key,const U *masks,W *out,uint4 cfg) {
     int job=blockIdx.y, row=blockIdx.z, r=IDX*4;
     U m=masks[job];
     U y[4]={};
-    if(row<7) {
+    if(row<7 && row+cfg.x<cfg.y) {
         for(;m;m&=m-1) {
             int j=__ffsll(m)-1;
-            for(int t=0;t<4;t++) y[t]=canon(y[t]+key[(row*1024+r+t)*64+j]);
+            for(int t=0;t<4;t++) y[t]=canon(y[t]+key[((row+cfg.x)*1024+r+t)*64+j]);
         }
     }
     for(int b=0;b<8;b++) {
@@ -93,6 +93,7 @@ ENTRY __launch_bounds__(288) rv_imma(const U *w,const W *key,const U *plan,U *ou
 ENTRY rv_interpolate(const U *src,const U *plan,short *dst,W *overflow,uint4 cfg) {
     int j=IDX%64,z=j/8,k=j%8,rank=IDX/64%7,col=IDX/(7*64);
     int i=rank*16+col%16;
+    if(rank+cfg.y>=cfg.x) return;
     U v=0;
     for(int b=0;b<2;b++){
         U a=plan[737+k+8*b];
@@ -101,5 +102,5 @@ ENTRY rv_interpolate(const U *src,const U *plan,short *dst,W *overflow,uint4 cfg
         for(W m=W(a);m;m&=m-1) v=canon(v+p[(__ffs(m)-1)*8*112]);
         for(W m=W(a>>32);m;m&=m-1) v=canon(v+P-p[(__ffs(m)-1)*8*112]);
     }
-    digits(dst+cfg.z+((col+cfg.w*16)*7+rank)*256+j,S(v),4,overflow);
+    digits(dst+cfg.z+((col+cfg.w*16)*cfg.x+rank+cfg.y)*256+j,S(v),4,overflow);
 }

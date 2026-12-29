@@ -85,4 +85,5 @@ FN Round warpSum(Round x) { return {warpSum(x.a), warpSum(x.b), warpSum(x.c)}; }
 #include "leaf.cuh"
 #include "cascade.cuh"
 #include "shared_b4.cuh"
+#include "q36.cuh"
 #include "trace.cuh"

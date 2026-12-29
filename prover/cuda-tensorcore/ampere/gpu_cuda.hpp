@@ -1,6 +1,5 @@
 #pragma once
 #include <cuda.h>
-#include "image_plan.hpp"
 #include <unordered_map>
 
 inline void driver(CUresult res) {
@@ -64,8 +63,7 @@ struct Context {
         if (!kernel)
             driver(cuModuleGetFunction(&kernel, module, name));
         void *argv[] = {&args...};
-        driver(
-            cuLaunchKernel(kernel, grid.x, grid.y, grid.z, block, 1, 1, 0, stream, argv, nullptr));
+        driver(cuLaunchKernel(kernel, grid.x, grid.y, grid.z, block, 1, 1, 0, stream, argv, nullptr));
     }
 };
 struct Buffer {
@@ -86,8 +84,7 @@ struct Buffer {
             size_t avail = 0, total = 0;
             driver(cuMemGetInfo(&avail, &total));
             // Leave room for driver allocations, even on a busy GPU.
-            require(n + ctx.allocated < 6800000000ull && n + (512ull << 20) < avail,
-                    "device memory budget");
+            require(n + (512ull << 20) < avail, "device memory budget");
             driver(cuMemAlloc(&p, n));
             ctx.allocated += n;
         }
@@ -110,9 +107,14 @@ struct Buffer {
     }
 };
 struct Gpu : Context, pcs::Device {
+#ifdef CUDA_R36_CAP
+    std::unique_ptr<compact36::Device> capDevice;
+#endif
     Shape shape;
-    Buffer io, w, v, slice, g, raw, y, z, vf, alpha, a, b, imagesBuf, partial, params, values,
-        signs, columns, row, coeff, challenges, poly, lut, imagePlan, keys[5], layer[5], bad;
+    Buffer io, w, v, slice, g, raw, y, z, vf, alpha, a, b, imagesBuf, partial, params, values, signs,
+        columns, row, coeff, challenges, poly, lut, b4Key, inverse, keys[pcs::last + 1],
+        layer[pcs::last + 1], bad;
+    Buffer liftKeys[pcs::last];
     int blocks, pitch;
     bool binary = false;
     int digitLayer = 0;
@@ -126,7 +128,7 @@ struct Gpu : Context, pcs::Device {
     struct Interval {
         CUevent begin{}, end{};
     };
-    array<Interval, 32> intervals{};
+    array<Interval, 128> intervals{};
     int queued = 0;
     double dispatchMs = 0;
     template <class Fn> void timed(Fn fn) {
@@ -169,8 +171,7 @@ struct Gpu : Context, pcs::Device {
     Gpu(const Dag &s, const vector<pcs::KeyMap> &maps)
         : shape(s), blocks(s.blocks()), pitch(blocks * H) {
         using namespace pcs;
-        static_assert(D == 32 && width == 128 && last == 4 && responseN == 9472 &&
-                      height[last] == 6144);
+        static_assert(D == 64 && rank == 20 && width == 1280 && last == 5);
         driver(cuStreamCreate(&transfer, CU_STREAM_NON_BLOCKING));
         driver(cuEventCreate(&inputsReady, CU_EVENT_DISABLE_TIMING));
         driver(cuEventCreate(&outputsReady, CU_EVENT_DISABLE_TIMING));
@@ -186,24 +187,32 @@ struct Gpu : Context, pcs::Device {
         for (auto buf : {&w, &v, &slice})
             buf->alloc(*this, packed);
         int cols = K * blocks;
-        int entries = cols * (width * 4 + R + D * 12) + 2 * K * K + 8 * H;
+        int entries = cols * (CW + R + D * 12) + 2 * K * K + 8 * H;
         for (int step = 1; step < last; step++) {
             int h = height[step];
             cols = ceildiv(entries, h);
             layer[step].alloc(*this, size_t(cols) * h * 4);
-            leaves = std::max(leaves, size_t(cols) * h);
-            entries = cols * (width * 4 + D * 12) + 3 * h + (2 * step + 6) * height[step + 1];
+            leaves = std::max(leaves, size_t(cols) * h / 2);
+            entries = cols * (width * imageDigits(step + 1) + D * 3 * digits(step + 1)) +
+                      liftLength(step + 1) + (2 * step + 6) * height[step + 1];
         }
         layer[last].alloc(*this, (1u << terms) / std::bit_ceil(unsigned(active)) * responseN * 4);
-        for (int i = 0; i <= last; i++) {
-            keys[i].alloc(*this, maps[i].a.size() * 8);
-            keys[i].upload(maps[i].a);
+        leaves = std::max(leaves, size_t(1) << terms);
+        for (int i = 1; i <= last; i++) {
+            auto &key = maps[i].freq;
+            keys[i].alloc(*this, key.size() * 8);
+            for (size_t j = 0; j < key.size(); j += capacity / 8)
+                keys[i].put(key.data() + j, std::min(capacity, (key.size() - j) * 8), j * 8);
         }
-        auto plan = image_plan::expand(maps[0]);
-        imagePlan.alloc(*this, plan.size() * sizeof(u32));
-        imagePlan.upload(plan);
+        for (int step = 0; step < last; step++) {
+            const auto &key = maps[step].a;
+            liftKeys[step].alloc(*this, key.size() * 8);
+            for (size_t j = 0; j < key.size(); j += capacity / 8)
+                liftKeys[step].put(key.data() + j, std::min(capacity, (key.size() - j) * 8), j * 8);
+        }
+        installB4(*maps[0].b4);
         a.alloc(*this, leaves * sizeof(Pair));
-        b.alloc(*this, a.bytes / 2);
+        b.alloc(*this, a.bytes);
         partial.alloc(*this, 8192 * sizeof(Round));
         driver(cuMemHostAlloc(reinterpret_cast<void **>(&messages), 32 * sizeof(Round),
                               CU_MEMHOSTALLOC_DEVICEMAP));
@@ -216,53 +225,41 @@ struct Gpu : Context, pcs::Device {
         alpha.alloc(*this, K * 24);
         bad.alloc(*this, 4);
         for (auto buf : {&params, &coeff, &challenges, &poly, &lut})
-            buf->alloc(*this, 4 << 20);
+            buf->alloc(*this, 8 << 20);
         signs.alloc(*this, H * sizeof(F));
         columns.alloc(*this, K * sizeof(F));
         row.alloc(*this, H * sizeof(F));
-        imagesBuf.alloc(*this, 32 << 20);
-        values.alloc(*this, 64 << 20);
+        imagesBuf.alloc(*this, 48 << 20);
+        values.alloc(*this, 96 << 20);
         sync();
+#ifdef CUDA_R36_CAP
+        if (!getenv("SPLIFF_CPU_CAP"))
+            capDevice = std::make_unique<compact36::Device>(module, dispatchMs);
+#endif
         printf("DEVICE,%zu\n", allocated);
-        if (getenv("SPLIFF_CHECK_B4"))
-            checkB4();
-        if (getenv("SPLIFF_CHECK_NATIVE"))
-            checkNative(maps.front());
     }
-    void binaryImages(int n, int dst) {
-        CHECK(n % 32 == 0 && size_t(n) * 9 * 32 * 8 <= a.bytes);
-        run("binaryImage", {n / 32, 9}, 288, w.p, imagePlan.p, a.p);
-        constexpr int width = pcs::width * 4;
-        static_assert(K % (H / width) == 0);
-        CHECK(dst % H == 0 && n % (H / width) == 0);
-        run("imageFinish", {n / 32, 4}, 256, a.p, layer[1].at(4ull * dst, 4ull * n * width));
-    }
-    static vector<i32> engineDigits(const vector<pcs::Image> &ref) {
-        vector<i32> digits(ref.size() * pcs::width * 4);
-        for (size_t i = 0; i < ref.size(); ++i)
-            for (int j = 0; j < pcs::width; ++j)
-                pcs::split(ref[i][j], 16, 4, &digits[(i * pcs::width + j) * 4]);
-        return digits;
-    }
-    void checkNative(const pcs::KeyMap &key) {
-        constexpr int n = 128;
-        vector<u32> bits(n * 2048);
-        Hash("spliff/native-image/test").expand(bits.data(), bits.size() * 4);
-        std::fill_n(bits.begin(), 2048, 0u);
-        std::fill_n(bits.begin() + 2048, 2048, ~0u);
-        for (int i = 0; i < 32; ++i)
-            std::fill_n(bits.begin() + (i + 2) * 2048, 2048, 1u << i);
-        w.upload(bits);
-        binaryImages(n, 0);
-        vector<i32> got(n * pcs::width * 4);
-        layer[1].get(got.data(), got.size() * 4);
-        vector<pcs::Image> ref(n);
-        par(n, [&](int j) {
-            ref[j] = key.apply([&](int i) { return (bits[j * 2048 + i / 32] >> (i % 32)) & 1; });
-        });
-        auto digits = engineDigits(ref);
-        require(digits == got, "native image coordinate");
-        printf("NATIVE,%d,%d\n", K, n * pcs::width);
+    void installB4(const Key &key) {
+        vector<u32> ordered(key.compressed.n);
+        for (int q = 0; q < 2; ++q)
+            for (int r = 0; r < 256; ++r)
+                for (int h = 0; h < Rank; ++h)
+                    for (int f = 0; f < 256; ++f)
+                        ordered[((q * 256 + r) * Rank + h) * 256 + f] =
+                            key.compressed[(((q * 32 + f / 8) * 256 + r) * 8 + f % 8) * Rank + h];
+        b4Key.alloc(*this, key.compressed.size());
+        b4Key.upload(ordered);
+        inverse.alloc(*this, key.tw.size());
+        for (int q = 0; q < 2; ++q)
+            inverse.put(key.n[q].inv, sizeof(key.n[q].inv), q * sizeof(key.n[q].inv));
+        auto constant = [&](const char *name, const void *pointer, size_t n) {
+            CUdeviceptr dst;
+            size_t size;
+            driver(cuModuleGetGlobal(&dst, &size, module, name));
+            CHECK(size == n);
+            upload(dst, pointer, size);
+        };
+        constant("tw", key.tw.p, key.tw.size());
+        constant("qRoots", pcs::roots.data(), sizeof(pcs::roots));
     }
     // Optional KAT diagnostic, outside the measured benchmark. Compare
     // the full padded W/V planes and every first-layer balanced digit.
@@ -279,50 +276,15 @@ struct Gpu : Context, pcs::Device {
                 require(!memcmp(packed.data(), expected + off / 4, size), "trace plane");
             }
         }
-        constexpr int digits = 4 * pcs::width;
-        vector<i32> got(tile * digits);
+        vector<i32> got(tile * CW);
         for (int col = 0; col < K * blocks; col += tile) {
             int count = std::min(tile, K * blocks - col);
-            auto ref = engine.commit(0, reinterpret_cast<const i32 *>(left.p + col * (H / 32)),
-                                     count, true);
-            size_t bytes = count * digits * sizeof(i32);
-            download(got.data(), layer[1].at(col * digits * sizeof(i32), bytes), bytes);
-            auto expected = engineDigits(ref);
-            require(std::equal(expected.begin(), expected.end(), got.begin()), "trace image");
+            auto ref = engine.b4Images(reinterpret_cast<const i32 *>(left.p + col * (H / 32)), count);
+            size_t bytes = count * CW * sizeof(i32);
+            download(got.data(), layer[1].at(col * CW * sizeof(i32), bytes), bytes);
+            require(std::equal(ref.begin(), ref.end(), got.begin()), "B4 trace image");
         }
-        printf("PARITY,%s,%d,%zu,%d\n", s.name(), K, w.bytes + v.bytes, K * blocks * pcs::width);
-    }
-    void checkB4() {
-        Key key(H);
-        Buffer k;
-        vector<u32> ordered(key.compressed.n);
-        for (int q = 0; q < 2; ++q)
-            for (int r = 0; r < 256; ++r)
-                for (int h = 0; h < Rank; ++h)
-                    for (int f = 0; f < 256; ++f)
-                        ordered[((q * 256 + r) * Rank + h) * 256 + f] =
-                            key.compressed[(((q * 32 + f / 8) * 256 + r) * 8 + f % 8) * Rank + h];
-        k.alloc(*this, key.compressed.size());
-        k.upload(ordered);
-        CUdeviceptr tw;
-        size_t size;
-        driver(cuModuleGetGlobal(&tw, &size, module, "tw"));
-        CHECK(size == key.tw.size());
-        upload(tw, key.tw.p, size);
-        vector<u32> bits(K * H / 32), expected(K * CW), got(K * CW);
-        Hash("spliff/shared-b4/test").expand(bits.data(), bits.size() * 4);
-        for (int i = 0; i < K; i++) {
-            // Entire zero rings across warps, plus mixed active lanes.
-            std::fill_n(&bits[i * 2048], (i % 3 + 1) * 8, 0);
-        }
-        commitCPU(key, bits.data(), expected.data(), 1);
-        w.upload(bits);
-        auto launch = [&] { run("b4Image", K / 2, 256, w.p, k.p, imagesBuf.p); };
-        launch();
-        timed(launch);
-        imagesBuf.get(got.data(), got.size() * 4);
-        require(expected == got, "B4 coordinate");
-        printf("B4,%d,%d,%zu,%zu,%.6f\n", K, Rank, k.bytes, got.size(), elapsed());
+        printf("PARITY,%s,%d,%zu,%d\n", s.name(), K, w.bytes + v.bytes, K * blocks * CW);
     }
     void stagePlanes(const Statement &s) {
         size_t input = s.inputs * s.words * sizeof(u16);
@@ -354,8 +316,7 @@ struct Gpu : Context, pcs::Device {
         driver(cuStreamWaitEvent(stream, outputsReady, 0));
         timed([&] {
             int words = s.count() / 32 * s.outputs;
-            run("traceCheck", words / 256, 256, values.p, io.at(io.bytes - words * 4, words * 4),
-                bad.p);
+            run("traceCheck", words / 256, 256, values.p, io.at(io.bytes - words * 4, words * 4), bad.p);
         });
         u32 flag;
         bad.get(&flag, 4);
@@ -405,8 +366,8 @@ struct Gpu : Context, pcs::Device {
         timed([&] {
             if (fast)
                 run("sliceBits", v.bytes / 4096, 256, v.p, slice.p, int(v.bytes / 8192));
-            run("tensorGram", {n / 128, n / 128, n == 256 ? 256 : 32}, 128, fast ? slice.p : v.p,
-                g.p, int(v.bytes / n / 4), n);
+            run("tensorGram", {n / 128, n / 128, n == 256 ? 256 : 32}, 128, fast ? slice.p : v.p, g.p,
+                int(v.bytes / n / 4), n);
             run("symmetrize", n * n / 256, 256, g.p, n);
         });
         if (fast)
@@ -421,8 +382,7 @@ struct Gpu : Context, pcs::Device {
             alpha.upload(pack);
         }
         timed([&] {
-            run("foldBits", pitch / 1024, 256, cone ? v.p : w.p, alpha.p, cone ? vf.p : z.p,
-                pitch / 32);
+            run("foldBits", pitch / 1024, 256, cone ? v.p : w.p, alpha.p, cone ? vf.p : z.p, pitch / 32);
         });
     }
     F target(const Fold &f, const Mixer &m) {
@@ -442,15 +402,14 @@ struct Gpu : Context, pcs::Device {
         params.upload(m.a);
         params.upload(m.d, T * sizeof(F));
         params.put(&gamma, sizeof(F), 2 * T * sizeof(F));
-        timed([&] {
-            run("mixLeaf", (1 << shape.bits) / 256, 256, vf.p, params.p, a.p, shape.m, pitch);
-        });
+        timed(
+            [&] { run("mixLeaf", (1 << shape.bits) / 256, 256, vf.p, params.p, a.p, shape.m, pitch); });
     }
     void hamming(const F *table) {
         lut.put(table, 8192 * sizeof(F));
         timed([&] {
-            run("hamming", (1 << shape.bits) / 256 * (K / 256), 256, slice.p, lut.p, a.p,
-                blocks * 256, pitch / 32 * (K / 256), 1 << (shape.bits - 8));
+            run("hamming", (1 << shape.bits) / 256 * (K / 256), 256, slice.p, lut.p, a.p, blocks * 256,
+                pitch / 32 * (K / 256), 1 << (shape.bits - 8));
         });
     }
     Pair rounds(int n, const std::function<F(Round)> &consume) {
@@ -464,35 +423,72 @@ struct Gpu : Context, pcs::Device {
         auto p = out.at(4ull * start, 4ull * ceildiv(len, h) * stride(step));
         if (len % h)
             out.clear((start + len / h * stride(step) + len % h) * 4, (h - len % h) * 4);
-        run("digits", ceildiv(n, 256), 256, imagesBuf.p, p, n, planes, bits(step));
+        run("digits", ceildiv(n, 256), 256, imagesBuf.p, p, n, planes, bits(step), h, stride(step));
     }
-    void signedMac(int step, int off, int n) {
+    void qImages(int step, int off, int n) {
         using namespace pcs;
-        int chunks = 64, h = stride(step);
-        auto x = layer[step].at(off * 4, n * h * 4);
-        CHECK(n * chunks * sizeof(Image) <= values.bytes);
-        int tiled = n >= 32 ? n / 4 : 0;
-        if (tiled)
-            run("signedTile", {tiled, chunks}, 128, x, keys[step].p, values.p, h / D);
-        int first = tiled * 4;
-        if (first < n)
-            run("signedImage", {n - first, chunks}, 128, x + first * h * 4, keys[step].p,
-                values.p + first * chunks * sizeof(Image), h / D);
-        run("merge", n, 128, values.p, imagesBuf.p, chunks);
+        int rings = stride(step) / D, count = n * width, len = n * stride(step);
+        int chunks = std::clamp(8192 / n, 1, 64);
+        auto x = layer[step].at(size_t(off) * 4, size_t(len) * 4);
+        CHECK(size_t(len) * 8 <= a.bytes && size_t(count) * chunks * 8 <= values.bytes &&
+              size_t(count) * 8 <= imagesBuf.bytes && len % 128 == 0);
+        run("qForward", len / 128, 64, x, a.p);
+        run("qMac", {count / 128, chunks}, 128, a.p, keys[step].p, values.p, rings, count);
+        run("qInverse", count / 256, 128, values.p, imagesBuf.p, count, chunks);
     }
-    void images(int step, int off, int n, int dst, const i32 *packed) override {
+    void images(int step, int off, int n, int dst, vector<pcs::Image> &rawImages) override {
         using namespace pcs;
         if (!step) {
-            CHECK(!packed && n == K * blocks);
+            CHECK(!off && !dst && n == K * blocks && n * CW % H == 0 && size_t(n) * CW * 4 <= a.bytes);
+            timed([&] {
+                run("interleaveB4", n * 1024 / 256, 256, w.p, slice.p);
+                run("b4Image", n / 2, 256, slice.p, b4Key.p, a.p);
+                run("inverseB4", n * CW / 256, 128, a.p, inverse.p, layer[1].at(0, size_t(n) * CW * 4));
+            });
+            return;
         }
         timed([&] {
-            if (!step)
-                binaryImages(n, dst);
-            else {
-                signedMac(step, off, n);
-                decompose(step + 1, dst, n * width, digits(step + 1));
-            }
+            qImages(step, off, n);
+            decompose(step + 1, dst, n * width, imageDigits(step + 1));
         });
+        rawImages.resize(n);
+        for (size_t i = 0; i < rawImages.size(); i += 1024) {
+            size_t bytes = std::min<size_t>(1024, n - i) * sizeof(Image);
+            download(rawImages.data() + i, imagesBuf.at(i * sizeof(Image), bytes), bytes);
+        }
+    }
+    vector<i64> liftParts(const pcs::KeyMap &key, const vector<i64> &x) override {
+        int cols = key.cols, chunks = 64;
+        CHECK(key.n == int(x.size()) && size_t(cols) * 6 * chunks * 8 <= values.bytes);
+        params.upload(x);
+        timed([&] {
+            run("liftParts", {cols / 128, chunks}, 128, liftKeys[key.step].p, params.p, values.p,
+                key.n / 64, cols);
+            run("liftMerge", cols * 6 / 128, 128, values.p, imagesBuf.p, cols, chunks);
+        });
+        vector<i64> out(cols * 6);
+        imagesBuf.get(out.data(), out.size() * 8);
+        return out;
+    }
+    vector<F> liftTranspose(const pcs::KeyMap &key, const vector<F> &weights) override {
+        CHECK(weights.size() == size_t(3 * key.cols));
+        params.upload(weights);
+        timed([&] {
+            run("liftTranspose", key.n / 4, 128, liftKeys[key.step].p, params.p, values.p, key.cols);
+        });
+        vector<F> out(key.n);
+        values.get(out.data(), out.size() * sizeof(F));
+        return out;
+    }
+    void uploadDigits(int step, int off, const pcs::Table &digits) override {
+        using namespace pcs;
+        int h = height[step];
+        for (int i = 0; i < int(digits.size()); i += h) {
+            int len = std::min(h, int(digits.size()) - i);
+            size_t pos = size_t((off + i) / h) * stride(step);
+            layer[step].put(digits.data() + i, len * 4, pos * 4);
+            layer[step].clear((pos + len) * 4, (h - len) * 4);
+        }
     }
     vector<pcs::Image> terminal(int off, int n, const pcs::Table &x) override {
         using namespace pcs;
@@ -500,14 +496,22 @@ struct Gpu : Context, pcs::Device {
         for (int i = 0; i < n; i++)
             layer[last].put(x.data() + i * responseN + start, (responseN - start) * 4,
                             ((off + i) * responseN + start) * 4);
-        timed([&] { signedMac(last, off * responseN, n); });
+        timed([&] { qImages(last, off * responseN, n); });
         vector<Image> cm(n);
         imagesBuf.get(cm.data(), n * sizeof(Image));
         return cm;
     }
-    void terminalValues(pcs::Table &out) override {
-        layer[pcs::last].get(out.data(), out.size() * 4);
+#ifdef CUDA_R36_CAP
+    void prefix(int off, pcs::Table &out) override {
+        constexpr int h = pcs::height[pcs::last];
+        auto &x = layer[pcs::last];
+        for (int i = 0; i < int(out.size()); i += h) {
+            auto ptr = x.at(size_t(off + i / h) * pcs::responseN * 4, h * 4);
+            download(out.data() + i, ptr, h * 4);
+        }
     }
+#endif
+    void terminalValues(pcs::Table &out) override { layer[pcs::last].get(out.data(), out.size() * 4); }
     void auxiliary(int dst, int ng, const pcs::Table &tail) override {
         auto &x = layer[1];
         int ny = y.bytes / 4, n = ny + 2 * ng + tail.size();
@@ -537,8 +541,8 @@ struct Gpu : Context, pcs::Device {
         }
         timed([&] {
             run("signs", H / 128, 128, raw.p, row.p, signs.p);
-            run("bridgePairs", pitch / 512, 128, w.p, z.p, signs.p, params.p, lut.p, a.p, shape.m,
-                pitch, shape.lanes, int(fast));
+            run("bridgePairs", pitch / 512, 128, w.p, z.p, signs.p, params.p, lut.p, a.p, shape.m, pitch,
+                shape.lanes, int(fast));
         });
     }
     void sideWeights(int dst, const vector<F> &weights, int ng, F expected) override {
@@ -566,90 +570,85 @@ struct Gpu : Context, pcs::Device {
         CHECK(size_t(n) * chunks * sizeof(F) <= values.bytes);
         timed([&] {
             if (!step && binary) {
-                run("rowTable", 256, 256, row.p, lut.p);
-                run("binaryRows", n / 128, 128, w.p, lut.p, imagesBuf.p);
+                run("rowTable", 128, 256, row.p, lut.p);
+                run("binaryRows", pcs::ceildiv(n, 128), 128, w.p, lut.p, imagesBuf.p);
             } else {
                 run("openRows", {pcs::ceildiv(n, 128), chunks}, 128, source(step), row.p,
-                    chunks > 1 ? values.p : imagesBuf.p, int(r.size()), cols, int(!step && binary));
+                    chunks > 1 ? values.p : imagesBuf.p, int(r.size()), cols, int(step == 1));
                 if (chunks > 1)
                     run("mergeRows", pcs::ceildiv(n, 128), 128, values.p, imagesBuf.p, n, chunks);
             }
             decompose(step + 1, dst, n * 3, pcs::digits(step + 1));
         });
     }
-    void combine(int step, int dst, const vector<pcs::Ring> &c) override {
-        int h = pcs::height[step];
+    void combine(int step, vector<i64> &out, const vector<pcs::Ring> &c) override {
+        int h = pcs::height[step], chunks = std::min(128, int(c.size()));
+        CHECK(size_t(h) * chunks * 8 <= a.bytes);
         challenges.upload(c);
         timed([&] {
-            int chunks = std::max(1, pcs::ceildiv(c.size(), 32));
-            if (!step && binary) {
-                chunks = 64;
-                CHECK(size_t(h) * chunks * 4 <= vf.bytes);
-                CHECK(c.size() * 1024 <= values.bytes);
-                run("rotations", int(c.size()), 256, challenges.p, values.p, int(c.size()));
-                run("binaryFold", {32, chunks}, 128, w.p, values.p, vf.p, int(c.size()));
-            } else {
-                CHECK(size_t(h) * chunks * 4 <= vf.bytes);
-                run("combineZ", {h / 128, chunks}, 128, source(step), challenges.p, vf.p,
-                    int(c.size()), h);
-            }
-            run("foldFinish", h / 128, 128, vf.p, imagesBuf.p, h, chunks);
-            decompose(step + 1, dst, h, step + 1 == pcs::last ? 5 : 3);
+            run("combineZ", {h / 128, chunks}, 128, source(step), challenges.p, a.p, int(c.size()), h,
+                int(!step && binary));
+            run("foldFinish", h / 128, 128, a.p, imagesBuf.p, h, chunks);
         });
+        imagesBuf.get(out.data(), h * 8);
+    }
+    vector<i64> b4Sum(const vector<i32> &c) override {
+        int chunks = 1024;
+        CHECK(size_t(CW) * chunks * 8 <= a.bytes);
+        poly.upload(c);
+        timed([&] {
+            run("combineB4", {CW / 128, chunks}, 128, layer[1].p, poly.p, a.p, K * blocks, CW);
+            run("foldFinish", CW / 128, 128, a.p, imagesBuf.p, CW, chunks);
+        });
+        vector<i64> out(CW);
+        imagesBuf.get(out.data(), CW * 8);
+        return out;
     }
     void equations(int step, int cols, const pcs::Carry &prev, const vector<F> &weights,
-                   const vector<F> &yWeight, F scale, const vector<int> &counts,
-                   std::span<const F> bank) override {
+                   const vector<F> &yWeight, F scale, const vector<int> &counts, std::span<const F> bank,
+                   const vector<F> &reset) override {
         using namespace pcs;
-        int h = height[step], prior = height[step - 1], n = prev.c.size(), d = digits(step);
-        bool final = step == last, expand = step == 1 && !binary;
+        int h = height[step], n = prev.c.size(), d = digits(step);
+        int size = imageWidth(step - 1), nd = imageDigits(step);
+        bool final = step == last;
         int rows = final ? active : h, padded = std::bit_ceil(unsigned(rows));
-        CHECK(size_t(padded) * cols * sizeof(Pair) <= a.bytes);
+        CHECK(size_t(padded) * cols * (final ? sizeof(Pair) : sizeof(F)) <= a.bytes);
         int first = step == 1 ? prev.ev : 0;
         b.clear(first * h * sizeof(F), (cols - first) * h * sizeof(F));
-        // combine() uploaded this very challenge. Child commitments only
-        // access their image buffers before we enter equations().
-        CHECK(prev.c.size() * sizeof(Ring) <= challenges.bytes);
-        params.upload(weights);
+        b.upload(reset, prev.z * h * sizeof(F));
+        // The fold uploaded c and the B4 sum uploaded its alpha pullback.
+        params.put(weights.data(), size * sizeof(F));
         lut.upload(yWeight);
         coeff.upload(prev.coeff);
         if (step == 1)
             columns.upload(prev.columns);
-        row.upload(prev.row);
         if (final)
             poly.upload(bank);
         auto q = [&](int offset) { return b.at(offset * h * sizeof(F), h * sizeof(F)); };
         timed([&] {
             if (final)
                 run("bankWeights", ceildiv(bank.size(), 128), 128, poly.p, b.p, int(bank.size()));
-            if (expand)
-                run("poly", K * blocks * D / 128, 128, challenges.p, alpha.p, poly.p, blocks);
             int col = 0, off = prev.cm + int(final);
             for (int count : counts) {
-                run("imageWeights", count, 128, challenges.p + col * D,
-                    expand ? poly.p + col * D * 4 : CUdeviceptr{}, params.p, q(off), d);
+                run("imageWeights", count * size / 128, 128, challenges.p + col * D,
+                    step == 1 ? poly.p + col * D * 4 : CUdeviceptr{}, params.p, q(off), nd, size);
                 col += count;
-                off += ceildiv(count * width * d, h);
+                off += ceildiv(count * size * nd, h);
             }
-            CHECK(col == (expand ? K * blocks : n));
-            run("evaluationWeights", ceildiv(n * D, 128), 128, challenges.p, lut.p, coeff.p,
-                columns.p, scale, q(prev.ev), n * D, step == 1 ? blocks * D : 0, d);
-            run("resetWeights", prior / 128, 128, keys[step - 1].p, params.p, lut.p, row.p,
-                q(prev.z), final ? 5 : 3);
-            // The terminal layer has separate active and padded heights.
+            CHECK(col == (step == 1 ? K * blocks : n));
+            run("evaluationWeights", ceildiv(n * D, 128), 128, challenges.p, lut.p, coeff.p, columns.p,
+                scale, q(prev.ev), n * D, step == 1 ? blocks * D : 0, d);
             if (final)
-                run("packPairs", cols * padded / 512, 128, layer[step].p, b.p, a.p, padded,
-                    stride(step), rows, h);
-            else {
-                CHECK(rows == padded && padded == h && h == stride(step));
+                run("packPairs", cols * padded / 512, 128, layer[step].p, b.p, a.p, padded, stride(step),
+                    rows, h);
+            else
                 digitLayer = step;
-            }
         });
     }
     vector<Pair> linear(int len, int count, const std::function<F(Round)> &consume) override {
         Buffer *in = &a, *out = &b;
-        CHECK(size_t(len) * sizeof(Pair) <= a.bytes);
         int digits = std::exchange(digitLayer, 0);
+        CHECK(size_t(len) * (digits ? sizeof(F) : sizeof(Pair)) <= a.bytes);
         driver(cuEventRecord(start, stream));
         while (count > 0 && len > 256) {
             --count;

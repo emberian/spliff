@@ -77,6 +77,9 @@ static Digest statement(Tape &t, const Statement &s, const Dag &d, bool fast, bo
         t.h.put(x);
     t.h.put(pcs::height);
     t.h.put(prime);
+    t.h.put(P);
+    t.h.put(Rank);
+    t.h.put(pcs::Q36);
     t.h.put(5u);
     absorbPublic(t.h, s.records.data(), s.records.size());
     auto expected = t.h.digest(), sent = expected;

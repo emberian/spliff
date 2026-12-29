@@ -140,10 +140,6 @@ ENTRY rv_hom(const Z *key,const Z *ch,const F *bias,const Z *tw,F *q,uint4 c) {
 }
 
 
-ENTRY rv_tuckend(const Pair *src, F r, Pair *out, uint4) {
-    *out = interp(src[0], src[1], r);
-}
-
 // Evaluate the cap boundary and write the gate products in place.
 // Products for node zero are neutral, exactly as in the host loop.
 ENTRY rv_capstart(const Pair *tree, const Pair *weights, Pair *list, Pair *partial, uint4 c) {

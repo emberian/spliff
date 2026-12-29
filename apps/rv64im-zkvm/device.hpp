@@ -83,9 +83,10 @@ inline void matrix(const char *name, Buf src, Buf lut, span<const Ring> key, Buf
     auto &a = resident ? keyBuffer(key) : *transient;
 #ifdef RV_DISCRETE
     if(!strcmp(name,"rv_block")) {
-        require(rows==7 && n==1024 && s.d==4 && cols%16==0,"IMMA block layout");
+        require(rows==20 && n==1024 && s.d==4 && cols%16==0,"IMMA block layout");
         static ::Shared<u64> plan(729+8+16);
-        static ::Shared<u32> expanded(729*32*4*128);
+        constexpr int batches = (blockRank+6)/7;
+        static std::array<std::unique_ptr<::Shared<u32>>,batches> expanded;
         static bool ready=false;
         if(!ready) {
             for(int j=0;j<729;j++){
@@ -110,16 +111,21 @@ inline void matrix(const char *name, Buf src, Buf lut, span<const Ring> key, Buf
             ::Shared<Poly> coeff(key.size());
             par_for(key.size(),[&](int j){coeff[j]=ifft(key[j]);});
             ::Batch b;
-            b.run("rv_expand_imma",2,729,8,128,{coeff,plan,expanded});
+            for (int k=0; k<batches; k++) {
+                expanded[k] = std::make_unique<::Shared<u32>>(729*32*4*128);
+                b.run("rv_expand_imma",2,729,8,128,{coeff,plan,*expanded[k]},{u32(7*k),u32(rows)});
+            }
             b.wait();
             ready=true;
         }
         Digits output;
         ::Shared<u64> partial(size_t(std::min(cols/16,256))*27*8*112);
         ::slices(cols/16,256,[&](::Batch &b,u32 first,u32 count){
-            b.run("rv_imma",count,27,1,288,{src,expanded,plan,partial},{u32(stride),0,0,first});
-            b.run("rv_interpolate",count*56,1,1,128,{partial,plan,dst,output.overflow},
-                  {u32(stride),0,u32(s.off),first});
+            for(int k=0;k<batches;++k) {
+                b.run("rv_imma",count,27,1,288,{src,*expanded[k],plan,partial},{u32(stride),0,0,first});
+                b.run("rv_interpolate",count*56,1,1,128,{partial,plan,dst,output.overflow},
+                      {u32(rows),u32(7*k),u32(s.off),first});
+            }
         });
         output.check();
         return;

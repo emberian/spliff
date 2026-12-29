@@ -9,11 +9,13 @@ import shutil
 import subprocess
 import sys
 import textwrap
+import tarfile
+import tempfile
+import compact36
 from pathlib import Path
 
 here = Path(__file__).resolve().parent
 prover = here.parents[1]
-linux = prover / "linux-avx512-vulkan-xdna2"
 blake = prover.parent / "third_party/blake3"
 
 
@@ -29,15 +31,90 @@ def section(text, start, stop, new):
     return replace(text, text[a:b], new)
 
 
-def stage(root):
+def accelerate_lifts(root):
+    # Only offload the two dense integer contractions. Leave the exact
+    # division, signed digits, carry checks and verifier in the shared code.
+    hdr = root / "q36/ring.hpp"
+    hdr.write_text(replace(hdr.read_text(), "struct Device {", """struct Device {
+    virtual vector<i64> liftParts(const KeyMap &, const vector<i64> &) = 0;
+    virtual vector<F> liftTranspose(const KeyMap &, const vector<F> &) = 0;"""))
+    hdr = root / "q36/lift.hpp"
+    s = replace(hdr.read_text(), "const vector<i64> &sum, Table &v)", "const vector<i64> &sum, Table &v, Device *gpu)")
+    s = replace(s, "    par(cols / D, [&](int poly) {", """    auto parts = gpu ? gpu->liftParts(key,z) : vector<i64>{};
+    par(cols / D, [&](int poly) {""")
+    s = replace(s, "        for (int t = 0; t < key.n / D; ++t) {", """        if (gpu) {
+            for (int h = 0; h < limbs; ++h) {
+                auto src = parts.data() + h * 2 * cols + poly * D;
+                std::copy_n(src,D,lo[h]);
+                std::copy_n(src+cols,D,hi[h]);
+            }
+        } else for (int t = 0; t < key.n / D; ++t) {""")
+    hdr.write_text(s)
+    hdr = root / "q36/cascade.hpp"
+    s = replace(hdr.read_text(), "combinedImages(step, c), z);", "combinedImages(step, c), z, engine.device);")
+    s = replace(s, "auto a = transpose(key, w);", "auto a = engine.device ? engine.device->liftTranspose(key,w) : transpose(key, w);")
+    hdr.write_text(s)
+
+
+def specialize(root):
+    compact36.stage(root / "compact36.hpp")
+    opening = root / "opening.hpp"
+    s = replace(opening.read_text(), "spliff/private/b4-q36/v5", "spliff/private/b4-q36/r36-cap/v1")
+    opening.write_text(s)
+    hdr = root / "q36/ring.hpp"
+    s = replace(hdr.read_text(), "struct Device {", """struct Device {
+    virtual void prefix(int off, Table &v) = 0;""")
+    hdr.write_text(s)
+    hdr = root / "q36/cascade.hpp"
+    s = replace(hdr.read_text(), "    Terminal term;", """    Terminal term;
+    compact36::Opening cap;""")
+    s = replace(s, '        Table vals;', """        if (t.prove) cap.coins.seed.put(coins->next().digest());
+        Table vals;""")
+    s = section(s, '        if (tape.prove) {\n            // The bank', '        return off;',
+                textwrap.indent((here / "cap_bind.inc").read_text(), " " * 8))
+    # The cap checks the full public final equation. Earlier layers
+    # retain the factored Point verifier and the CUDA sumcheck.
+    s = replace(s, '        if (!tape.prove)\n            return;\n        int planes',
+                '        if (!tape.prove && step != last)\n            return;\n        int planes')
+    s = replace(s, '        vector<F> tmp(engine.device ?', '        bool useGPU = engine.device && step != last;\n        vector<F> tmp(useGPU ?')
+    s = replace(s, 'auto weights = engine.device ?', 'auto weights = useGPU ?')
+    s = replace(s, '        if (engine.device) {\n            vector<int> counts;', '        if (useGPU) {\n            vector<int> counts;')
+    call = '            equations(step, prev, step == 1 ? alpha : nullptr, blocks);'
+    s = replace(s, call, textwrap.indent((here / "cap_finish.inc").read_text(), " " * 12) + call)
+    hdr.write_text('#include "compact36.hpp"\n' + s)
+    common = root / "common.hpp"
+    common.write_text('#define CUDA_R36_CAP 1\n' + common.read_text())
+
+
+def stage(root, shared):
+    # v5 is a wire dependency, including the per-arity reverse programs
+    # and known-answer vectors. Later Linux profiles change these APIs.
+    with tempfile.TemporaryDirectory() as d:
+        base = Path(d)
+        tree = "712942510185d28a7ab82c762392022d44cd6e79:prover/linux-avx512-vulkan-xdna2"
+        archive = base / "source.tar"
+        subprocess.run(["git", "-C", prover.parent, "archive", "-o", archive, tree,
+                        "generate_cdt.py", "q36.sha256", "src"], check=True)
+        with tarfile.open(archive) as files:
+            files.extractall(base, filter="data")
+        stage_sources(root, base)
+        if shared:
+            shutil.copy(base / "q36.sha256", root / "vectors.sha256")
+    accelerate_lifts(root)
+    if not shared:
+        specialize(root)
+        shutil.copy(here / "cap.sha256", root / "vectors.sha256")
+
+
+def stage_sources(root, linux):
     root.mkdir(exist_ok=False)
     (root / "build").mkdir()
-    subprocess.run([sys.executable, "-B", linux / "generate_cdt.py", root / "build/cdt.bin"], check=True)
+    subprocess.run([sys.executable, "-B", linux / "generate_cdt.py", "--q36", root / "build/cdt.bin"], check=True)
     for name in ("blake3.c", "blake3.h", "blake3_dispatch.c", "blake3_impl.h", "blake3_neon.c",
                  "blake3_portable.c", "blake3_avx2_x86-64_unix.S", "blake3_sse41_x86-64_unix.S"):
         shutil.copy(blake / name, root)
     shutil.copy(prover / "wire_domains.h", root)
-    shutil.copy(linux / "compact.sha256", root)
+
     for f in here.iterdir():
         if f.suffix in (".c", ".cu", ".cuh", ".hpp", ".cpp", ".S", ".cmd", ".sh", ".ps1"):
             shutil.copy(f, root)
@@ -45,47 +122,21 @@ def stage(root):
     for name in ("zen", "ntt", "passes", "field", "circuit", "cone", "round", "reduction",
                  "partial", "ring", "gaussian", "contract", "cascade", "adjoint", "bridge", "target"):
         shutil.copy(src / (name + ".hpp"), root)
+    shutil.copytree(src / "q36", root / "q36")
+    shutil.copy(prover.parent / "apps/rv64im-zkvm/cuda/divide.hpp", root)
     circuit = (src / "circuit.hpp").read_text()
     circuit = replace(circuit, "vector<u8> records;", "PublicRecords records;")
     circuit = replace(circuit, "return b ? ~0ull : 0;", "return b ? X(~0ull) : X(0);")
     (root / "circuit.hpp").write_text('#include "common.hpp"\n#include "verify_fast.hpp"\n' + circuit)
-    # The public DAG and the projection are independent. The verifier
-    # can evaluate the former during the parallel projection. The prover
-    # still requires it before constructing the pair table.
-    adj = (src / "adjoint.hpp").read_text()
-    adj = replace(adj, "    par(ceildiv(dag.n, 2048), [&](int tile) {", """    auto init = [&](int tile) {""")
-    adj = replace(adj, "    });\n    code += dag.n;", """    };
-#if defined(_WIN32) && defined(__AVX2__)
-    for (int j = 0; j < ceildiv(dag.n, 2048); ++j) init(j);
-#else
-    par(ceildiv(dag.n, 2048), init);
-#endif
-    code += dag.n;""")
-    # Both Windows binaries link the same packed reverse program.
-    adj = replace(adj, "#ifdef VERIFIER_ONLY", "#if defined(VERIFIER_ONLY) || defined(_WIN32)")
-    adj = replace(adj, "namespace pcs {", """namespace pcs {
-#if defined(_WIN32) && !defined(VERIFIER_ONLY)
-extern "C" const u64 public_parameters[];
-#endif""")
-    (root / "adjoint.hpp").write_text(adj)
+    # Keep the v5 verifier's reverse program and arithmetic. Use the
+    # same worker team for projection and reverse traversal on Windows.
     bridge = (src / "bridge.hpp").read_text()
-    bridge = replace(bridge, "        auto a = adjoint(dag, s, r, lo, factor, out);", """#if defined(_WIN32) && defined(__AVX2__) && defined(VERIFIER_ONLY)
-        vector<F> a;
-#else
-        auto a = adjoint(dag, s, r, lo, factor, out);
-#endif""")
-    bridge = replace(bridge, " - io(a, out, lane) +", " +")
-    bridge = replace(bridge, "        Carry carry = outer.fold", """        rhs = rhs - io(a, out, lane);
-        Carry carry = outer.fold""")
     bridge = replace(bridge, '#include "adjoint.hpp"', '#include "adjoint.hpp"\n#include "project_at.hpp"')
-    bridge = replace(bridge, "Eval pulled = projectAt(proj, wj, lin.point);", """#if defined(_WIN32) && defined(__AVX2__) && defined(VERIFIER_ONLY)
-            Eval pulled = projectAVX(proj, wj, lin.point, [&] {
-                a = adjoint(dag, s, r, lo, factor, out);
-            });
-#elif defined(__AVX2__)
-            Eval pulled = projectAVX(proj, wj, lin.point);
+    bridge = replace(bridge, "            Eval pulled = projectAt(proj, wj, [&] { reverse(a); }, lin.point);",
+                     """#if defined(__AVX2__)
+            Eval pulled = projectAVX(proj, wj, lin.point, [&] { reverse(a); });
 #else
-            Eval pulled = projectAt(proj, wj, lin.point);
+            Eval pulled = projectAt(proj, wj, [&] { reverse(a); }, lin.point);
 #endif""")
     bridge = replace(bridge, "        vector<F> part(K);", """#if defined(__AVX2__)
         PublicLookup lookup(lut);
@@ -100,55 +151,6 @@ extern "C" const u64 public_parameters[];
 #endif
 """)
     (root / "bridge.hpp").write_text(bridge)
-    contract = (src / "contract.hpp").read_text()
-    contract = replace(contract, "struct Point {", '#include "short_dot.hpp"\nstruct Point {')
-    contract = replace(contract, "        vector<F> wc;", "        RingDot imageDot(dual);\n        vector<F> wc;")
-    contract = contract.replace("ShortDot::apply(dual, ", "imageDot(")
-    contract = replace(contract, "        vector<array<F, 3>> pre(m);", """        RingDot dots[]{RingDot(cy[0].data()),RingDot(cy[1].data()),RingDot(cy[2].data())};
-        vector<array<F, 3>> pre(m);""")
-    contract = replace(contract, "ShortDot::apply(cy[i].data(), prev.c[j])", "dots[i](prev.c[j])")
-    # The verifier splits D*planes weights at D-word boundaries.
-    # For a fixed slice only the coefficients in the corresponding
-    # floor-divided interval can be nonzero, even across a partial row.
-    contract = replace(contract, """                for (int j = 0; j < D; j++) {
-                    F t = low[l][j]""", """                for (int j = l * D / planes; j < ceildiv((l + 1) * D, planes); ++j) {
-                    F t = low[l][j]""")
-    contract = replace(contract, "        F dual[D] = {};", """        F dual[D] = {}, digitWeight[width];""")
-    contract = replace(contract, """            for (int k = 0; k < D; k++) {
-                auto v = z * w[j / D * D + (j + k) % D];""", """            digitWeight[j] = z;
-        }
-        par(D, [&](int k) {
-            for (int j = 0; j < width; ++j) {
-                auto v = digitWeight[j] * w[j / D * D + (j + k) % D];""")
-    contract = replace(contract, "        }\n        RingDot imageDot", "        });\n        RingDot imageDot")
-    contract = replace(contract, """        for (int i = 0; i < 3; i++)
-            for (int k = 0; k < D; k++)
-                for (int j = 0; j < D; ++j) {
-                    auto v = low[i][j] * y[(k + j) % D];
-                    cy[i][k] = k + j < D ? cy[i][k] + v : cy[i][k] - v;
-                }""", """        par(3 * D, [&](int task) {
-            int i = task / D, k = task % D;
-            F sum{};
-            for (int j = i * D / 3; j < ceildiv((i + 1) * D, 3); ++j) {
-                auto v = low[i][j] * y[(k + j) % D];
-                sum = k + j < D ? sum + v : sum - v;
-            }
-            cy[i][k] = sum;
-        });""")
-    contract = replace(contract, "scale * dot(low[i].data(), prev.coeff[j].data(), D);",
-                       """scale * dot(low[i].data() + i * D / 3,
-                                            prev.coeff[j].data() + i * D / 3,
-                                            ceildiv((i + 1) * D, 3) - i * D / 3);""")
-    (root / "contract.hpp").write_text(contract)
-    passes = (src / "passes.hpp").read_text()
-    passes = replace(passes, "    Shared<u32> raw{R * H / 16};", """#if defined(VERIFIER_ONLY) && defined(__AVX2__)
-    Shared<u32> raw{0};
-    Hash key{"spliff/private/bin1"};
-    void expand(const Hash &seed) { key = seed; }
-#else
-    Shared<u32> raw{R * H / 16};""")
-    passes = replace(passes, "seed.expand(raw.p, raw.size()); }", "seed.expand(raw.p, raw.size()); }\n#endif")
-    (root / "passes.hpp").write_text(passes)
     constants = circuit[circuit.index("constexpr u32 RC"):circuit.index("static auto schedule")]
     program = circuit[circuit.index("template <class B> void circuit"):circuit.index("#ifndef ARITY\ntemplate <class B> void circuit(B &q, bool sim)")]
     program = replace(program, "void circuit", "__device__ void circuit")
@@ -158,6 +160,7 @@ extern "C" const u64 public_parameters[];
     for header in ("immintrin.h", "sched.h", "sys/file.h", "unistd.h", "openssl/rand.h", "openssl/sha.h"):
         common = replace(common, f"#include <{header}>\n", "")
     common = common.replace("../../../third_party/blake3/", "").replace("../../../prover/", "")
+    common = '#define SPLIFF_Q36 1\n' + common
     common = section(common, "static void stamp()", "constexpr u32 P", "static void stamp() {}\n")
     common = replace(common, "CHECK(!posix_memalign((void **)&p, 64, size()))",
                      "{ p = (U *)alignedBuffer(size()); CHECK(p); }")
@@ -167,7 +170,7 @@ extern "C" const u64 public_parameters[];
 template <class F> void par""")
     common = replace(common, "static unsigned rev8", "#endif\nstatic unsigned rev8")
     (root / "common.hpp").write_text(
-        '#include "portable.hpp"\n#ifdef __x86_64__\n#include <immintrin.h>\n#endif\n' + common)
+        '#include "portable.hpp"\n#ifdef __x86_64__\n#include <immintrin.h>\n#endif\n#ifdef _WIN32\n#include "divide.hpp"\n#endif\n' + common)
     opening = replace((src / "opening.hpp").read_text(), "#include <openssl/bn.h>", "")
     opening = section(opening, "        using Big =", "        coins.next().get(&coin",
                       """        auto factors = (const u8 *)(cuts.data() + magnitudeCount);
@@ -204,4 +207,6 @@ template <class F> void par""")
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
-    stage(parser.parse_args().directory)
+    parser.add_argument("--shared-v5", action="store_true", help="reproduce the unmodified Linux v5 wire")
+    args = parser.parse_args()
+    stage(args.directory, args.shared_v5)

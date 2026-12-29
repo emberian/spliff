@@ -33,7 +33,7 @@ if($Phase -ne "verify") {
             Measure-Program "prove$k.exe" "bench $w both $Trials $Out\$k-$w" "runs.csv"
         }
     }
-    $vectors = Get-Content compact.sha256
+    $vectors = Get-Content vectors.sha256
     if(($vectors | Sort-Object -Unique).Count -ne 16){ throw "incomplete known-answer vectors" }
     foreach($line in $vectors) {
         $parts=$line -split '  '

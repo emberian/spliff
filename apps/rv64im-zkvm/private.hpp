@@ -524,7 +524,11 @@ struct Batch {
             a.expand(128);
 #endif
 #ifdef RV_METAL_PROVER
+#ifdef RV_DISCRETE
+            if (packed) {
+#else
             if (packed && rank == 7) {
+#endif
                 device::matrix("rv_block", packed, lut(), {a.a.p, a.a.n}, g.data.buffer(g.n), C, H / D, rank,
                                blocks);
             } else

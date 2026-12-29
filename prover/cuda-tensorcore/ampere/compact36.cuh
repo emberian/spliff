@@ -1,0 +1,234 @@
+#pragma once
+// Both applications use the same extension representation at the cap.
+// A warp converts 64 signed coefficients to eight slots. Each slot is
+// expressed in the common basis Y^8 = omega, including the twist.
+namespace capgpu {
+ENTRY capForward(const S *data, U *dst, int rings) {
+    int r = IDX / 32, lane = IDX % 32;
+    if (r >= rings)
+        return;
+    int j = r * 64 + lane;
+    S x = data[j], y = data[j + 32];
+    U a = x < 0 ? Q + x : x, b = y < 0 ? Q + y : y;
+    partialQ<false>(a, b);
+#pragma unroll
+    for (int h = 0; h < 2; h++) {
+        int s = lane / 8 + 4 * h;
+        int e = (lane % 8) * (1 + 2 * (__brev(s) >> 29));
+        dst[r * 64 + 8 * s + (e & 7)] = productQ(h ? b : a, qRoots[e >> 3]);
+    }
+}
+// Dot products in the extension field. Reduce the low and high halves
+// of the polynomial convolution separately, then multiply by omega.
+struct Acc {
+    U lo, hi;
+    FN void mac(U a, U b) {
+        U z = a * b;
+        lo += z;
+        hi += __umul64hi(a, b) + (lo < z);
+    }
+    FN U value() const { return reduceQ((lo & maskQ) + 303 * ((lo >> 36) | (hi << 28))); }
+};
+FN U join(Acc lo, Acc hi) {
+    U a = lo.value() + productQ(hi.value(), qRoots[1]);
+    return min(a, a - Q);
+}
+ENTRY capMac(const U *data, const U *key, U *out, int n, int rank) {
+    int i = threadIdx.x % 64, k = blockIdx.x % rank, col = blockIdx.x / rank;
+    Acc lo{}, hi{};
+    for (int r = threadIdx.x / 64; r < n; r += 4) {
+        auto x = data + (col * n + r) * 64 + (i & 56);
+        auto y = key + (k * n + r) * 64 + (i & 56);
+#pragma unroll
+        for (int j = 0; j < 8; j++) {
+            U a = x[j], b = y[(i - j) & 7];
+            if (j <= (i & 7))
+                lo.mac(a, b);
+            else
+                hi.mac(a, b);
+        }
+    }
+    __shared__ U tmp[256];
+    tmp[threadIdx.x] = join(lo, hi);
+    __syncthreads();
+    if (threadIdx.x < 64)
+        out[blockIdx.x * 64 + i] = reduceQ(tmp[i] + tmp[64 + i] + tmp[128 + i] + tmp[192 + i]);
+}
+
+// Short polynomial convolution over the integers, with the sign
+// change at X^64 = -1. The cap validates each ring norm separately.
+ENTRY capFold(const S *w, const signed char *c, S *z, int n, int m) {
+    int i = IDX, j = i % 64;
+    if (i >= n * 64)
+        return;
+    S y = 0;
+    for (int col = 0; col < m; col++) {
+        auto x = w + col * n * 64;
+        S a = x[i], b = x[i ^ 32];
+#pragma unroll
+        for (int k = 0; k < 64; k++) {
+            S v = __shfl_sync(~0u, (j ^ k) & 32 ? b : a, k & 31);
+            int d = c[col * 64 + ((j - k) & 63)];
+            y += v * (j < k ? -d : d);
+        }
+    }
+    z[i] = y;
+}
+} // namespace capgpu
+
+namespace capgpu {
+FN U plusQ(U a, U b) { return min(a + b, a + b - Q); }
+FN U minusQ(U a, U b) { return min(a - b, a + Q - b); }
+FN void mac(Acc &lo, Acc &hi, const U *a, const U *b, int lane) {
+#pragma unroll
+    for (int k = 0; k < 8; k++) {
+        if (k <= lane)
+            lo.mac(a[k], b[lane - k]);
+        else
+            hi.mac(a[k], b[8 + lane - k]);
+    }
+}
+ENTRY capProject(const U *keys, const U *alpha, U *out, int n, int rank) {
+    int i = IDX;
+    if (i >= 64 * n)
+        return;
+    Acc lo{}, hi{};
+    for (int k = 0; k < rank; k++)
+        mac(lo, hi, keys + k * n * 64 + (i & ~7), alpha + k * 64 + (i & 56), i % 8);
+    out[i] = join(lo, hi);
+}
+// Each group of eight lanes owns a K0 element. The dual transform is
+// the transposed inverse NTT followed by the inverse basis scaling.
+ENTRY capDual(const U *weights, const U *params, U *dual, int digits, int rings) {
+    int r = IDX / 32, k = IDX % 32;
+    if (r >= rings)
+        return;
+    U sums[5][2] = {};
+    if (r * 64 < digits) {
+#pragma unroll
+        for (int j = 0; j < 2; j++)
+            for (int c = 0; c < 3; c++) {
+                U a = weights[3 * (r * 64 + k + 32 * j) + c];
+                for (int h = 0; h < 11; h++, a >>= 6)
+#pragma unroll
+                    for (int rep = 0; rep < 5; rep++)
+                        sums[rep][j] += (a & 63) * params[33 * rep + c * 11 + h];
+            }
+    } else {
+        for (int rep = 0; rep < 5; rep++)
+            for (int j = 0; j < 2; j++)
+                sums[rep][j] = params[165 + rep * 192 + r * 64 - digits + k + j * 32];
+    }
+    for (int rep = 0; rep < 5; rep++) {
+        U a = reduceQ(sums[rep][0]), b = reduceQ(sums[rep][1]);
+#pragma unroll
+        for (int d = 32; d >= 8; d /= 2) {
+            if (d < 32) {
+                U u = __shfl_xor_sync(~0u, k & d ? a : b, d);
+                if (k & d)
+                    a = u;
+                else
+                    b = u;
+            }
+            int e = d == 32 ? 4 : d == 16 ? 2 + (k >> 4) * 4 : 1 + (k >> 3) * 2;
+            b = productQ(b, qRoots[16 - e]);
+            U t = minusQ(a, b);
+            a = plusQ(a, b);
+            b = t;
+            if (d < 32) {
+                U u = __shfl_xor_sync(~0u, k & d ? a : b, d);
+                if (k & d)
+                    a = u;
+                else
+                    b = u;
+            }
+        }
+        for (int h = 0; h < 2; h++) {
+            int s = k / 8 + 4 * h;
+            int e = (k % 8) * (1 + 2 * (__brev(s) >> 29));
+            U factor = productQ(Q - (Q - 1) / 8, qRoots[(16 - (e + 7) / 8) & 15]);
+            dual[(rep * rings + r) * 64 + s * 8 + ((-e) & 7)] = productQ(h ? b : a, factor);
+        }
+    }
+}
+// Each thread returns one coefficient of a partial sum. Accumulate
+// at most 32 slots before reducing the 128-bit products.
+FN U groupSum(U v, U *sm) {
+    int i = threadIdx.x;
+    sm[i] = v;
+    __syncthreads();
+    U a = 0;
+    if (i < 8) {
+#pragma unroll
+        for (int j = 0; j < 256; j += 8)
+            a += sm[i + j];
+    }
+    __syncthreads();
+    return reduceQ(a);
+}
+ENTRY capLiftDot(const U *dual, const U *row, U *out, int rings) {
+    __shared__ U sm[256];
+    int i = IDX, t = threadIdx.x;
+    for (int j = 0; j < 5; j++) {
+        Acc lo{}, hi{};
+        if (i < rings * 64)
+            mac(lo, hi, dual + j * rings * 64 + (i & ~7), row + (i & ~7), i % 8);
+        U x = groupSum(join(lo, hi), sm);
+        if (t < 8)
+            out[blockIdx.x * 40 + j * 8 + t] = x;
+    }
+}
+ENTRY capMerge(const U *dual, const U *mu, const U *q, U *out, int rings) {
+    int i = IDX;
+    if (i >= rings * 64)
+        return;
+    Acc lo{}, hi{};
+    for (int j = 0; j < 5; j++)
+        mac(lo, hi, dual + j * rings * 64 + (i & ~7), mu + 8 * j, i % 8);
+    out[i] = plusQ(q[i], join(lo, hi));
+}
+ENTRY capRound(const U *p, const U *q, U *out, int len) {
+    __shared__ U sm[256];
+    int i = IDX / 8 * 16, k = IDX % 8;
+    Acc x{}, y{}, a{}, b{};
+    for (; i < 8 * len; i += gridDim.x * 512) {
+        mac(x, y, p + i, q + i, k);
+#pragma unroll
+        for (int j = 0; j < 8; j++) {
+            int l = (k - j) & 7;
+            U v = minusQ(p[i + 8 + j], p[i + j]), w = minusQ(q[i + 8 + l], q[i + l]);
+            if (j <= k)
+                a.mac(v, w);
+            else
+                b.mac(v, w);
+        }
+    }
+    U at = groupSum(join(x, y), sm), lead = groupSum(join(a, b), sm);
+    if (threadIdx.x < 8) {
+        out[blockIdx.x * 16 + k] = at;
+        out[blockIdx.x * 16 + 8 + k] = lead;
+    }
+}
+struct Ext {
+    U c[8];
+};
+ENTRY capInterpolate(const U *p, const U *q, U *pp, U *qq, Ext r, int len) {
+    int i = IDX / 8 * 16, k = IDX % 8;
+    if (i >= len * 8)
+        return;
+#pragma unroll
+    for (int z = 0; z < 2; z++) {
+        auto src = (z ? q : p) + i;
+        Acc lo{}, hi{};
+#pragma unroll
+        for (int j = 0; j < 8; j++) {
+            U d = minusQ(src[8 + j], src[j]);
+            if (j <= k)
+                lo.mac(d, r.c[k - j]);
+            else
+                hi.mac(d, r.c[8 + k - j]);
+        }
+        (z ? qq : pp)[IDX] = plusQ(src[k], join(lo, hi));
+    }
+}
+} // namespace capgpu

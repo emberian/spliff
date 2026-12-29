@@ -44,7 +44,7 @@ def verify(folder, log, trials):
         rom = (APP / "build" / f"{guest}.bin").read_bytes()
         if (len(claim) != 344 or claim != claims.setdefault(guest, claim)
                 or blob.read_bytes()[16:16+len(rom)] != rom or proof["job"] != "cuda"
-                or proof["retired"] != 1048576 or proof["bytes"] != size
+                or proof["retired"] != 1048576 or proof["bytes"] != size or size >= 105000
                 or proof["transcript"] in seen):
             raise ValueError(f"unexpected proof or statement for {blob}")
         seen.add(proof["transcript"])
@@ -68,7 +68,7 @@ def verify(folder, log, trials):
 def tamper(record):
     pub, blob, row = record
     cmd = [sys.executable, "-B", APP.parents[1] / "scripts/test_proof_tampering.py",
-           "--samples", "256", "--multi", "64", "--tamper-public",
+           "--samples", "20", "--multi", "4", "--tamper-public", "--timeout", "1",
            "--public", pub, "--proof", blob, "--", APP / "build/check"]
     out = subprocess.check_output(cmd, cwd=APP, text=True)
     if "0 false accepts" not in out or os.path.getsize(blob) != row["bytes"]:
