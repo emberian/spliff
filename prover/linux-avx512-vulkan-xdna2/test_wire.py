@@ -1,14 +1,14 @@
 """Exercise external records, independent verification and malformed private wires."""
 
 import hashlib
-from pathlib import Path
 import subprocess
 import tempfile
+from pathlib import Path
 
 
 def call(*args, reject=False):
     result = subprocess.run(
-        args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True
+        args, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True
     )
     if reject:
         if result.returncode != 1 or "REJECT " not in result.stderr:
@@ -50,7 +50,7 @@ def exercise(k, root):
         path = prefix.with_suffix(f".{arm}.proof")
         blob = path.read_bytes()
         if (
-            not 0 < len(blob) < 105000
+            not 0 < len(blob) < 524288
             or blob[:32] != first[i][:32]
             or blob[32:1056] == first[i][32:1056]
         ):
@@ -62,7 +62,17 @@ def exercise(k, root):
             mutation[j] ^= 1
             path.write_bytes(mutation)
             call(*check, reject=True)
-        for malformed in (blob[:-1], blob + b"\0", blob[:32] + b"\xff" * 8 + blob[40:]):
+        # The first two residues occupy nine bytes directly after the
+        # statement digest. Exercise the exact boundary in both positions.
+        pair = int.from_bytes(blob[32:41], "little")
+        for shift in (0, 36):
+            mask = ((1 << 36) - 1) << shift
+            value = (pair & ~mask) | (((1 << 36) - 303) << shift)
+            path.write_bytes(blob[:32] + value.to_bytes(9, "little") + blob[41:])
+            result = subprocess.run(check, check=False, capture_output=True)
+            if result.returncode != 1 or b"noncanonical image" not in result.stderr:
+                raise ValueError("Q36 residue at the modulus")
+        for malformed in (blob[:-1], blob + b"\0", bytes(524288)):
             path.write_bytes(malformed)
             call(*check, reject=True)
         path.write_bytes(blob)

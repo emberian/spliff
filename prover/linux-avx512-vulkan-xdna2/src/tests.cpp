@@ -1,7 +1,5 @@
 #include "zen.hpp"
 #include "bridge.hpp"
-#include "image.hpp"
-#include "partial.hpp"
 #include "target.hpp"
 #include <limits>
 
@@ -79,6 +77,16 @@ static void folds() {
 static void matrices() {
     Key key(H);
     CHECK(key.compressed.size() == size_t(Rank) * 512 * 1024);
+    for (auto &n : key.n) {
+        array<u32, 256> a;
+        Hash("B4 inversion").expand(a.data(), sizeof(a));
+        for (auto &x : a)
+            x %= n.p;
+        auto copy = a;
+        n.ntt(a.data());
+        n.inverse(a.data());
+        CHECK(a == copy);
+    }
     Projection j;
     CHECK(j.raw.size() == 4 * 1024 * 1024);
     j.expand(Hash("projection"));
@@ -125,8 +133,7 @@ static void matrices() {
                         input[t] = (src[r * 8 + t / 32] >> (t % 32)) & 1;
                     key.n[i].ntt(input);
                     for (int t = 0; t < Row; t++)
-                        ref[t] =
-                            (ref[t] + u64(input[t % 256]) * key.freq[(i * L + r) * Row + t]) % P[i];
+                        ref[t] = (ref[t] + u64(input[t % 256]) * key.freq[(i * L + r) * Row + t]) % P[i];
                 }
                 CHECK(!memcmp(ref.data(), result + i * Row, sizeof(ref)));
             }
@@ -142,6 +149,36 @@ static void matrices() {
             CHECK(sum == y[b * R + r]);
         }
     }
+}
+// Compare the degree-256 product in each B4 prime to the degree-64
+// action used by the carry equations. Exercise all four cosets and
+// both signs of the negacyclic wrap independently of the swizzle.
+static void b4Basis() {
+    using namespace pcs;
+    KeyMap map(0);
+    auto &key = *map.b4;
+    array<u32, H / 32> words;
+    Hash("basis switch").expand(words.data(), sizeof(words));
+    auto bit = [&](int i) { return int((words[i / 32] >> (i % 32)) & 1); };
+    array<u32, CW> cm;
+    imageBoth(key, L, bit, cm.data());
+    for (int k = 0; k < CW; k += 256)
+        key.n[k / Row].inverse(cm.data() + k);
+    par(CW / D, [&](int out) {
+        i64 sum[D]{};
+        for (int t = 0; t < H / D; ++t) {
+            i64 a[D];
+            Ring x{};
+            for (int i = 0; i < D; i++) {
+                a[i] = map.a[t * CW + out * D + i];
+                x[i] = bit((t / 4) * 256 + 4 * i + t % 4);
+            }
+            shift(x, a, sum);
+        }
+        i64 p = modulus(0, out * D);
+        for (int i = 0; i < D; i++)
+            CHECK((sum[i] % p + p) % p == cm[out / 4 * 256 + 4 * i + out % 4]);
+    });
 }
 static void libra() {
     // Exercise more than 22 coordinates, with no large fixture needed.
@@ -166,7 +203,7 @@ static void libra() {
     cdt.draw(z, coins);
     for (auto x : z)
         CHECK(std::abs(x) <= 14 * Sigma);
-    CHECK(cdt.accept(0, coins) && !cdt.accept(1ll << 54, coins));
+    CHECK(cdt.accept(0, coins) && !cdt.accept(1ll << CDT::factorCount, coins));
 }
 static void terminalChecks() {
     using namespace pcs;
@@ -194,106 +231,90 @@ static void terminalChecks() {
     CHECK(!memcmp(actual, expected, sizeof(actual)));
 }
 static void rings() {
-    pcs::KeyMap key(3);
-    vector<i32> x(key.n);
+    using namespace pcs;
+    static_assert(D == 64 && width == 1280);
     Sample s(Hash("ring unit test"));
-    auto w = pcs::randoms(s, pcs::width);
-    for (auto &v : x)
-        v = int(s.limb() & 65535) - 32768;
-    auto u = key.apply([&](int j) { return x[j]; });
-    auto a = key.transpose(w);
-    Dot p, q;
-    for (int j = 0; j < pcs::width; j++)
-        p.add(w[j], u[j]);
-    for (int j = 0; j < key.n; j++)
-        q.add(a[j], x[j]);
-    CHECK(p.sum() == q.sum());
     for (int b : {8, 16})
         for (i64 v : array<i64, 7>{-127, -1, 0, 1, 32768, -32768, i64(prime) - 1}) {
             i32 z[8];
-            pcs::split(v, b, 64 / b, z);
+            split(v, b, 64 / b, z);
             i128 total = 0;
             for (int i = 64 / b; i-- > 0;)
                 total = total * (1 << b) + z[i];
             CHECK(total == v);
         }
-}
-// Check the previous partial transform against a direct convolution.
-static void partialNTT() {
-    using namespace pcs;
+    Ring one{};
+    CHECK(!unit(one));
+    one[0] = 1;
+    CHECK(unit(one));
+    array<u64, D> f{};
+    for (auto &x : f)
+        x = s.limb() % Q36;
+    auto p = f;
+    transform(p.data());
+    for (int i = 0; i < slots; i++)
+        for (int j = 0; j < degree; j++) {
+            u64 t = 0;
+            for (int k = slots; k-- > 0;)
+                t = (u128(t) * twist(i) + f[k * degree + j]) % Q36;
+            CHECK(t == p[i * degree + j]);
+        }
+    transform(p.data(), true);
+    CHECK(p == f);
+
+    // Compare the IFMA and scalar partial products with an independent
+    // signed negacyclic convolution, including the last input ring.
     KeyMap key(3);
-    PartialNTT plan(key);
-    constexpr int n = PartialNTT::N, offset = PartialNTT::lutSize;
-    auto &t = plan.data;
-    for (u32 word : {0U, 1U, 0x80000000U, 0xbab3a105U, ~0U}) {
-        auto ref = key.apply([&](int j) { return j < D ? (word >> j) & 1U : 0U; });
-        Quadratic transformed[n] = {};
-        for (int k = 0; k < n; k++) {
-            Quadratic x{}, y{};
-            for (int plane = 0; plane < 4; plane++) {
-                x = x + t[(plane * 16 + ((word >> (4 * plane)) & 15)) * n + k];
-                y = y + t[(plane * 16 + ((word >> (16 + 4 * plane)) & 15)) * n + k];
+    vector<i32> x(key.n);
+    for (int t : {0, 2, key.n / D - 1})
+        for (int k = 0; k < D; k++)
+            x[t * D + k] = int(s.limb() & 65535) - 32768;
+    Image cm = key.apply(x.data());
+    vector<i64> z(x.begin(), x.end()), sum(cm.begin(), cm.end());
+    for (int i = 0; i < width; i++) {
+        i128 v = 0;
+        for (int t : {0, 2, key.n / D - 1})
+            for (int j = 0; j < D; j++) {
+                int off = i % D - j;
+                i128 a = key.a[t * width + i / D * D + (off + D) % D];
+                v += (off < 0 ? -a : a) * x[t * D + j];
             }
-            transformed[k] = x + y * Quadratic{0, 1};
-        }
-        for (int poly = 0; poly < pcs::rank; poly++)
-            for (int j = 0; j < n; j++) {
-                Quadratic v{};
-                for (int k = 0; k < n; k++)
-                    v = v + transformed[k] * t[offset + n * n + poly * n + k] * t[offset + j * n + k];
-                CHECK(v.a == ref[poly * D + j] && v.b == ref[poly * D + j + n]);
-            }
+        CHECK(cm[i] == u64((v % Q36 + Q36) % Q36));
     }
-}
-// Decode the Vulkan byte layout and evaluate the interpolation polynomial
-// directly. The zero case isolates the correction for complemented bits.
-static void binaryImage() {
-    using namespace pcs;
-    KeyMap key(0);
-    BinaryPlan plan(key);
-    const auto &a = plan.data;
-    constexpr int basis[3][3] = {{1, -1, 0}, {0, -1, 1}, {0, 1, 0}};
-    constexpr u32 masks[] = {5, 10, 15, 3, 12, 15};
-    array<u32, H / D> w{};
-    for (int trial = 0; trial < 3; ++trial) {
-        if (trial == 1)
-            w.fill(~0u);
-        if (trial == 2)
-            Hash("binary image test").expand(w.data(), sizeof(w));
-        auto ref = key.apply([&](int i) { return (w[i / D] >> (i % D)) & 1u; });
-        i128 result[width] = {};
-        for (int t = 0; t < BinaryPlan::products; ++t) {
-            int h = t / 9, lo = t % 3, hi = t / 3 % 3;
-            u32 mask = (masks[lo] & masks[hi + 3]) * 0x11111111u;
-            i128 sums[pcs::rank] = {};
-            auto bytes = a.data() + BinaryPlan::header + t * BinaryPlan::words;
-            for (int r = 0; r < H / D; ++r) {
-                u32 x = ((w[r] & a[h]) ^ a[32 + h]) & mask;
-                int v = 0;
-                for (; x; x &= x - 1) {
-                    int j = std::countr_zero(x) / 4 % 4;
-                    v += h % 7 < 4 ? 1 : 1 << (h % 7 == 6 ? 3 - j : j);
-                }
-                CHECK(v <= 120);
-                for (int k = 0; k < 32; ++k) {
-                    u32 pack = bytes[r / 16 * 128 + k * 4 + r / 4 % 4];
-                    sums[k % 4] += i128(v * u8(pack >> (8 * (r % 4)))) << (8 * (k / 4));
-                }
-            }
-            for (int j = 0; j < pcs::rank; ++j) {
-                int off = 512 + (4 * t + j) * 2;
-                sums[j] -= a[off] | (u64(a[off + 1]) << 32);
-                for (int m = 0; m < 8; ++m)
-                    for (int u = 0; u < 3; ++u)
-                        for (int v = 0; v < 3; ++v) {
-                            int k = 4 * m + 2 * u + v;
-                            int f = i32(a[64 + 32 * m + h]) * basis[hi][u] * basis[lo][v];
-                            result[j * D + k % D] += sums[j] * (k < D ? f : -f);
-                        }
-            }
+    // Contract the carry equations in both directions.
+    int next = key.step + 1, nd = liftDigits(next);
+    Table lifted(key.n * planes(next));
+    int offset = lifted.size();
+    lift(key, z, sum, lifted);
+    auto w = randoms(s, width * limbs);
+    auto dual = transpose(key, w);
+    Dot contracted, expected;
+    for (int j = 0; j < key.n; j++)
+        contracted.add(dual[j], z[j]);
+    for (int i = 0; i < width; i++) {
+        expected.add(w[i], sum[i]);
+        for (int l = 0; l < limbs; l++) {
+            i64 v = 0;
+            for (int j = nd; j-- > 0;)
+                v = v * (1ll << bits(next)) + lifted[offset + (i * limbs + l) * nd + j];
+            contracted.add(carryWeight(key, w, i, l), v);
         }
-        for (int i = 0; i < width; ++i)
-            CHECK(fromSigned(result[i]) == ref[i]);
+    }
+    CHECK(contracted.sum() == expected.sum());
+    auto c = draw(Hash("contraction"), 1).front();
+    Dot check;
+    for (int j = 0; j < D; j++)
+        check.add(w[j], c[j]);
+    CHECK(ShortDot(w.data())(c) == check.sum());
+    Eval corr;
+    correlate(w.data(), w.data() + D, corr.data());
+    for (int k = 0; k < D; k++) {
+        F v{};
+        for (int j = 0; j < D; j++) {
+            auto t = w[j] * w[D + (k + j) % D];
+            v = k + j < D ? v + t : v - t;
+        }
+        CHECK(v == corr[k]);
     }
 }
 int main() {
@@ -303,11 +324,11 @@ int main() {
     arithmetic();
     folds();
     matrices();
+    b4Basis();
     libra();
     rings();
-    partialNTT();
-    binaryImage();
     terminalChecks();
-    printf("PASS K=%d arithmetic, mixer, signed tails, B4, V6/V7, partial NTT, binary image, "
-           "Bin1, Libra, CDT, shift and rank\n", K);
+    printf("PASS K=%d arithmetic, mixer, signed tails, B4, Q36, partial NTT, carries, "
+           "Bin1, Libra, CDT, shift and rank\n",
+           K);
 }

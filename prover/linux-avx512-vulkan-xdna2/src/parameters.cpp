@@ -1,8 +1,12 @@
 // Build the verifier's read-only parameters from the exact same key
 // generator and circuit definitions as the prover. No statement or proof
-// is needed. These maps are independent of arity.
+// is needed. The v5 B4 rank depends on arity.
 #include "zen.hpp"
+#ifdef SPLIFF_Q36
+#include "q36/gaussian.hpp"
+#else
 #include "ring.hpp"
+#endif
 int main() {
     for (Kind k : {SHA16, SHA64, SIMON, BLAKE}) {
         Dag d(k);
@@ -12,7 +16,14 @@ int main() {
     }
     for (int step = 0; step <= pcs::last; step++) {
         pcs::KeyMap key(step);
+#ifdef SPLIFF_Q36
+        if (step == pcs::last)
+            CHECK(pcs::blindOnto(key));
+        auto &table = step == pcs::last ? key.freq : key.a;
+        CHECK(fwrite(table.data(), 8, table.size(), stdout) == pcs::keySize(step));
+#else
         CHECK(fwrite(key.a.data(), 8, key.a.size(), stdout) == key.a.size());
+#endif
     }
     // Store the public transpose program once. Every edge uses a
     // signed byte coefficient and a 24-bit source index.

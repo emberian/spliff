@@ -25,10 +25,15 @@ struct Coins {
 // only on the exact prefix already absorbed by the prover and verifier.
 struct Tape {
     bool prove;
+#ifdef SPLIFF_Q36
+    Hash h{"spliff/private/b4-q36/v5"};
+    static constexpr size_t limit = 524288;
+#else
     Hash h{"spliff/private/v4"};
+    static constexpr size_t limit = 105000;
+#endif
     vector<u8> buf;
     size_t pos = 0;
-    static constexpr size_t limit = 105000;
     explicit Tape(bool prover, const char *path = nullptr) : prove(prover) {
         if (!prove) {
             std::ifstream in(path, std::ios::binary);
@@ -71,12 +76,23 @@ struct CDT {
     static constexpr int magnitudeCount = 14 * Sigma;
     static constexpr int bucketBits = 14;
     array<int, (1 << bucketBits) + 1> offset;
-    CDT() : cuts(magnitudeCount + 54 * 24 / 16) {
+#ifdef SPLIFF_Q36
+    static constexpr int factorCount = 58;
+#else
+    static constexpr int factorCount = 54;
+#endif
+    CDT() : cuts(magnitudeCount + factorCount * 24 / 16) {
         std::ifstream in("build/cdt.bin", std::ios::binary);
         require(in.read((char *)cuts.data(), cuts.size() * 16) && in.peek() == EOF, "CDT size");
+#ifdef SPLIFF_Q36
+        const Digest expected = {0x2a, 0xe8, 0x9a, 0x94, 0xff, 0x26, 0x94, 0x5e, 0x7e, 0x92, 0x3d,
+                                 0xa8, 0x6d, 0xb9, 0x4,  0x70, 0x2b, 0xc4, 0xe7, 0x2,  0x65, 0x3b,
+                                 0xec, 0x46, 0x7,  0x61, 0x18, 0x22, 0xba, 0x9c, 0xe9, 0x6a};
+#else
         const Digest expected = {0x8f, 0x79, 0x76, 0xc,  0x52, 0xac, 0x9f, 0xf4, 0xe,  0x1f, 0x2c,
                                  0x31, 0x7e, 0x7e, 0xf7, 0x32, 0x23, 0xdd, 0xd6, 0xb,  0x9a, 0x44,
                                  0x90, 0x88, 0xd4, 0x3c, 0x37, 0xda, 0x50, 0x3e, 0xe4, 0xb3};
+#endif
         Digest digest;
         require(SHA256((u8 *)cuts.data(), cuts.size() * 16, digest.data()) && digest == expected,
                 "CDT integrity");
@@ -93,7 +109,7 @@ struct CDT {
     bool accept(i64 x, Coins &coins) const {
         if (x <= 0)
             return true;
-        if (x >= (1ll << 54))
+        if (x >= (1ll << factorCount))
             return false;
         using Big = std::unique_ptr<BIGNUM, decltype(&BN_free)>;
         Big p(BN_new(), BN_free), f(BN_new(), BN_free);

@@ -13,12 +13,13 @@ static u32 power(u64 a, u32 e, u32 p) {
 struct Shoup {
     u32 w, s;
 };
-static Shoup shoup(u32 x, u32 p) {
-    return {x, u32((u64(x) << 32) / p)};
-}
+static Shoup shoup(u32 x, u32 p) { return {x, u32((u64(x) << 32) / p)}; }
 struct NTT {
     u32 p, root;
     Shoup z[256];
+#ifdef SPLIFF_Q36
+    Shoup inv[256];
+#endif
     NTT(u32 p) : p(p) {
         for (u32 g = 2;; g++) {
             root = power(g, (p - 1) / 512, p);
@@ -27,7 +28,35 @@ struct NTT {
         }
         for (unsigned i = 0; i < 256; i++)
             z[i] = shoup(power(root, rev8(i), p), p);
+#ifdef SPLIFF_Q36
+        inv[0] = shoup(p - (p - 1) / 256, p);
+        for (int i = 1; i < 256; i++)
+            inv[i] = shoup(power(z[i].w, p - 2, p), p);
+#endif
     }
+#ifdef SPLIFF_Q36
+    // Inverse butterflies visit the same tree in reverse. Shoup
+    // multiplication accepts the unreduced difference in [0, 2p).
+    void inverse(u32 *x) const {
+        auto mul = [&](u32 a, Shoup b) {
+            u32 q = (u64(a) * b.s) >> 32;
+            u32 v = a * b.w - q * p;
+            return std::min(v, v - p);
+        };
+        int k = 255;
+        for (int d = 1; d < 256; d *= 2)
+            for (int b = 256 - 2 * d; b >= 0; b -= 2 * d) {
+                Shoup w = inv[k--];
+                for (int j = b; j < b + d; j++) {
+                    u32 a = x[j], t = x[j + d];
+                    x[j] = std::min(a + t, a + t - p);
+                    x[j + d] = mul(a + p - t, w);
+                }
+            }
+        for (int i = 0; i < 256; i++)
+            x[i] = mul(x[i], inv[0]);
+    }
+#endif
     void ntt(u32 *x) const {
         int k = 1;
         for (int d = 128; d; d /= 2)
@@ -50,7 +79,7 @@ struct Key {
     Shared<u32> lut{2 * 32 * 1024};
     explicit Key(u32 m)
         : rings(m / 256),
-#ifndef ARITY
+#if !defined(ARITY) || defined(SPLIFF_Q36)
           coeff(size_t(2) * Rank * m),
 #endif
           freq(size_t(2) * Rank * m), key(size_t(2) * Rank * m), compressed(size_t(2) * Rank * m) {
@@ -84,7 +113,7 @@ struct Key {
                     if (x >= p)
                         continue;
                     size_t ix = size_t(k) * Row + j;
-#ifndef ARITY
+#if !defined(ARITY) || defined(SPLIFF_Q36)
                     coeff[ix] = x;
 #endif
                     freq[ix] = x;
@@ -96,8 +125,7 @@ struct Key {
                 auto x = freq.data() + size_t(k) * Row + row * 256;
                 n[i].ntt(x);
                 for (int f = 0; f < 256; f++) {
-                    size_t ix =
-                        ((i * 32 + f / 8) * size_t(rings) + r) * (8 * Rank) + f % 8 * Rank + row;
+                    size_t ix = ((i * 32 + f / 8) * size_t(rings) + r) * (8 * Rank) + f % 8 * Rank + row;
                     auto twiddle = shoup(x[f], p);
                     key[ix] = twiddle;
                     compressed[ix] = twiddle.s;

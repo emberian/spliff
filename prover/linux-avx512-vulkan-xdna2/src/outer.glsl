@@ -82,13 +82,6 @@ shared Pair tile[32*33];
 void transposePair(uint j,Pair v){
     tile[(j/32)*33+j%32]=v;
 }
-#elif defined(MERGE)
-IN(0,U,part);OUT(1,U,images);
-void main(){
-    U v=0;
-    for(uint i=0;i<pc.size;i++)v=plus(v,part[(G.x*pc.size+i)*128+L]);
-    images[I]=v;
-}
 #endif
 #ifdef BRIDGE
 IN(0,int,z);IN(1,F,signs);IN(2,F,wt);IN(3,F,bits);OUT(4,Pair,pairs);
@@ -110,7 +103,7 @@ void main(){
     }
     barrier();
     for(uint j=L;j<256;j+=128)
-        pairs[(first/65536)*65536+j/8*2048+(first%65536)/32+j%8]=tile[(j%8)*33+j/8];
+        pairs[(first/65536)*65536+j/4*1024+(first%65536)/64+j%4]=tile[(j%4)*66+(j/4)/32+(j/4)];
 }
 #endif
 #ifdef SIDE
@@ -151,12 +144,19 @@ void main(){
 #ifdef OPENROW
 IN(0,int,x);IN(1,F,row);OUT(2,F,v);
 void main(){
-    uint col=I/32;
+    uint col=I/64;
     if(col>=pc.step)return;
-    Acc d=zeros();
-    for(uint j=G.y;j<pc.size;j+=pc.tiles)
-        mac(d,row[j],x[(col*pc.size+j)*32+I%32]);
-    v[G.y*pc.step*32+I]=result(d);
+    F a=zero;
+    if(pc.pad!=0){
+        for(uint j=G.y;j<pc.size;j+=pc.tiles)
+            a=add(a,baseMul(row[j],fromInt(x[(col*pc.size+j)*64+I%64])));
+    }else{
+        Acc d=zeros();
+        for(uint j=G.y;j<pc.size;j+=pc.tiles)
+            mac(d,row[j],x[(col*pc.size+j)*64+I%64]);
+        a=result(d);
+    }
+    v[G.y*pc.step*64+I]=a;
 }
 #endif
 #ifdef MERGEROW
@@ -177,70 +177,47 @@ void main(){
     lut[I]=s;
 }
 #endif
-#ifdef ROTATE
-IN(0,int,c);OUT(1,uint,rot);
-void main(){
-    uint j=I%32,base=I/256*32,k=I/32%8*4,word=0;
-    [[unroll]] for(uint t=0;t<4;t++){
-        int v=c[base+((j-k-t)&31)];
-        word|=(uint(j<k+t?-v:v)&255)<<(8*t);
-    }
-    rot[I]=word;
-}
-#endif
 #ifdef COMBINEZ
-// Signed negacyclic convolution. Each subgroup owns one output ring.
-IN(0,int,x);IN(1,int,c);OUT(2,int,z);
+// The folded B4 coefficients are signed words. Keep a full i64
+// accumulator through the fold, including the negacyclic wrap.
+IN(0,int,x);IN(1,int,c);OUT(2,S,z);
+shared int challenge[64];
 void main(){
-    // At most 32 * 32 * 8 * 130048 per partial.
-    int acc=0;
+    S acc=0;
     for(uint i=G.y;i<pc.size;i+=pc.tiles){
-        int a=x[i*pc.step+I],d=c[i*32+I%32];
-        int dot=0;
-        [[unroll]] for(uint k=0;k<32;k++){
-            int f=subgroupShuffle(d,(I-k)&31);
-            dot+=(k<=I%32?f:-f)*subgroupBroadcast(a,k);
+        if(L<64)challenge[L]=c[i*64+L];
+        barrier();
+        uint at=i*pc.step+(I&~63u);
+        for(uint k=0;k<64;k++){
+            int v=challenge[(I-k)&63u];
+            acc+=signedProduct(x[at+k],k<=I%64?v:-v);
         }
-        acc+=dot;
+        barrier();
     }
     z[G.y*pc.step+I]=acc;
 }
 #endif
 #ifdef FOLDSUM
-IN(0,int,part);OUT(1,S,z);
+IN(0,S,part);OUT(1,S,z);
 void main(){
     S s=0;
     for(uint i=0;i<pc.size;i++)s+=part[i*pc.step+I];
     z[I]=s;
 }
 #endif
-#ifdef POLY
-// Pull the short ring challenges back over all K input columns.
-IN(0,int,c);IN(1,int,alpha);OUT(2,int,poly);
-void main(){
-    uint i=I/32,col=i/pc.step;
-    if(i>=pc.size)return;
-    int s=0;
-    for(uint t=0;t<pc.tiles;t++){
-        int a=bitfieldExtract(alpha[(col/4)*pc.tiles+t],int(8*(col%4)),8);
-        s+=a*c[(t*pc.step+i%pc.step)*32+I%32];
-    }
-    poly[I]=s;
-}
-#endif
 #ifdef IMGQ
 IN(0,int,c);IN(1,F,w);OUT(2,F,q);
 void main(){
     Acc d=zeros();
-    uint col=pc.step+G.x;
-    [[unroll]] for(uint k=0;k<32;k++){
-        int v=c[col*32+((k-L)&31)];
-        mac(d,w[(L&96)+k],k<L%32?v:-v);
+    uint col=pc.step+G.x,k0=G.y*128+L;
+    for(uint k=0;k<64;k++){
+        int v=c[col*64+((k-L)&63u)];
+        mac(d,w[(k0&~63u)+k],k<L%64?v:-v);
     }
     F f=result(d);
     for(uint j=0;j<pc.tiles;j++){
-        q[pc.pad+I*pc.tiles+j]=f;
-        f=advanceDigit(f,pc.tiles==8);
+        q[pc.pad+(G.x*pc.size+k0)*pc.tiles+j]=f;
+        f=advanceDigit(f,pc.tiles==5);
     }
 }
 #endif
@@ -249,14 +226,14 @@ IN(0,int,c);IN(1,F,y);IN(2,F,coeff);OUT(3,F,q);IN(4,F,columns);
 void main(){
     if(I>=pc.size)return;
     Acc d=zeros();
-    for(uint k=0;k<32;k++){
-        int v=c[(I&~31u)+((k-I)&31)];
-        mac(d,y[k],k<I%32?-v:v);
+    for(uint k=0;k<64;k++){
+        int v=c[(I&~63u)+((k-I)&63)];
+        mac(d,y[k],k<I%64?-v:v);
     }
     F v;
     if(pc.step!=0)v=mul(coeff[I%pc.step],columns[I/pc.step]);
     else v=coeff[I];
-    F f=sub(mul(y[32],v),result(d));
+    F f=sub(mul(y[64],v),result(d));
     for(uint j=0;j<3;j++){
         F a=f;
         for(uint k=0;k<pc.tiles;k++){
@@ -267,40 +244,27 @@ void main(){
     }
 }
 #endif
-#ifdef RESETQ
-IN(0,U,key);IN(1,F,w);IN(2,F,y);IN(3,F,row);OUT(4,F,q);
-void main(){
-    F f=mul(row[I/32],y[I%32]);
-    for(uint k=0;k<128;k++){
-        U a=key[(I/32)*128+(k&96)+((k-I)&31)];
-        F t=baseMul(w[k],a);
-        f=(k%32<I%32)?sub(f,t):add(f,t);
-    }
-    for(uint j=0;j<pc.tiles;j++){
-        q[pc.pad+I*pc.tiles+j]=f;
-        f=advanceDigit(f,pc.tiles==5);
-    }
-}
-#endif
 #ifdef DIGITINTERP
 // At nonterminal levels the first round reads signed digits directly.
 // Only its half-size interpolant needs a ring-major pair table.
 IN(0,int,x); IN(1,F,q); OUT(2,Pair,pairs);
 shared Pair tile[16*33];
 void main(){
+    uint group=G.x+G.y*gl_NumWorkGroups.x;
+    if(group>=pc.step)return;
     for(uint j=L;j<512;j+=128){
-        uint i=G.x*1024+j/32*64+j%32;
-        int a=x[i],b=x[i+32];
+        uint i=group*1024+j/64*128+j%64;
+        int a=x[i],b=x[i+64];
         F r=F(pc.ra,pc.rb,pc.rc);
         F f=baseMul(r,fromInt(b-a));
         f.a=plus(f.a,fromInt(a));
-        tile[j+j/32]=Pair(f,lerp3(q[i],q[i+32],r));
+        tile[j+j/32]=Pair(f,lerp3(q[i],q[i+64],r));
     }
     barrier();
-    uint first=G.x*512;
+    uint first=group*512;
     for(uint j=L;j<512;j+=128)
-        pairs[(first/pc.size)*pc.size+j/16*(pc.size/32)+(first%pc.size)/32+j%16]
-            =tile[(j%16)*33+j/16];
+        pairs[(first/pc.size)*pc.size+j/8*(pc.size/64)+(first%pc.size)/64+j%8]
+            =tile[(j%8)*66+(j/8)/32+j/8];
 }
 #endif
 #ifdef PACK
@@ -315,8 +279,8 @@ void main(){
     }
     barrier();
     for(uint j=L;j<1024;j+=128)
-        pairs[(first/pc.size)*pc.size+j/32*(pc.size/32)+(first%pc.size)/32+j%32]
-            =tile[(j%32)*33+j/32];
+        pairs[(first/pc.size)*pc.size+j/16*(pc.size/64)+(first%pc.size)/64+j%16]
+            =tile[(j%16)*66+(j/16)/32+j/16];
 }
 #endif
 #ifdef BANKQ

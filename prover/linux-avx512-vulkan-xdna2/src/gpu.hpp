@@ -2,7 +2,7 @@
 #include <vulkan/vulkan.h>
 #include "common.hpp"
 #ifdef ARITY
-#include "image.hpp"
+#include "ring.hpp"
 #endif
 #define VK_OK(call)                                                                                    \
     do {                                                                                               \
@@ -41,7 +41,7 @@ struct Gpu
     vector<Buffer *> all;
 #ifdef ARITY
     Buffer upload, readback, w, v, wt, raw, y, g, alpha, z, mix, point, a, b, partial, hamlut, scratch,
-        denseKey, denseBias, binaryKey, values, imageBuf, vf;
+        b4Key, b4Tw, b4Inv, b4Lut, values, imageBuf, vf;
     Buffer layer[pcs::last + 1], keysGPU[pcs::last + 1], io, constants, params, signs,
         challenges, poly, mixColumns;
     bool binaryOpening{};
@@ -59,7 +59,6 @@ struct Gpu
     const Shape shape;
 
     int digitLayer{};
-    const bool oneRead = getenv("SPLIFF_ONE_READ") != nullptr;
     const u32 batches;
 #endif
     static constexpr VkDeviceSize fillCap = 1ull << 28;
@@ -112,8 +111,6 @@ struct Gpu
                 !getenv("DEFAULT_WAVE");
         auto &lim = properties.limits;
 #ifdef ARITY
-        if (oneRead)
-            CHECK(lim.maxComputeWorkGroupInvocations >= 672 && lim.maxComputeWorkGroupSize[0] >= 672);
         CHECK(use32 && (sg.supportedOperations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) &&
               (sg.supportedOperations & VK_SUBGROUP_FEATURE_BALLOT_BIT) &&
               (sg.supportedOperations & VK_SUBGROUP_FEATURE_VOTE_BIT) && lim.maxComputeSharedMemorySize >= 65536 &&
@@ -203,12 +200,15 @@ struct Gpu
 #ifdef ARITY
         const char *prefix = "block-";
         const char *shaders[] = {
-            "BIN1", "GRAM", "SLICE", "FOLD", "HAMMING", "MIX", "REDUCE", "INTERP",
-            "PREPARE", "DENSE", "RMAC", oneRead ? "ONEREAD" : "BMAC", "IMAGE", "DIGITS",
-            "BITCOL", "BITROW", "BITFOLD", "TRACESHA", "TRACESIMON", "TRACEBLAKE", "TRACEPACK",
-            "AGGREGATE", "NORM", "AUX", "SIGNS", "BRIDGE", "SIDE", "CHECKSIDE", "MERGEROW",
-            "OPENROW", "COMBINEZ", "ROWTABLE", "ROTATE", "FOLDSUM", "POLY", "IMGQ", "EVALQ",
-            "RESETQ", "DIGITROUND", "DIGITINTERP", "PACK", "MERGE", "BANKQ", "TARGET"};
+            "BIN1",       "GRAM",       "SLICE",      "FOLD",        "HAMMING",
+            "MIX",        "REDUCE",     "INTERP",     "SWIZZLE",     Rank == 7 ? "COMMIT7" : "COMMIT8",
+            "B4INV",      "QFORWARD",   "QMAC",       "QINVERSE",    "DIGITS",
+            "BITCOL",     "BITROW",     "BITROT",     "BITFOLD",     "TRACESHA",
+            "TRACESIMON", "TRACEBLAKE", "TRACEPACK",  "AGGREGATE",   "NORM",
+            "AUX",        "SIGNS",      "BRIDGE",     "SIDE",        "CHECKSIDE",
+            "MERGEROW",   "OPENROW",    "COMBINEZ",   "ROWTABLE",    "FOLDSUM",
+            "IMGQ",       "EVALQ",      "DIGITROUND", "DIGITINTERP", "PACK",
+            "BANKQ",      "TARGET"};
 #else
         const char *prefix = "";
         const char *shaders[] = {"SWIZZLE", "COMMIT", "COMBINE", "FIRST",
@@ -412,9 +412,9 @@ struct Gpu
         alloc(io, s.iosize() * sizeof(u16));
         alloc(constants, sizeof(RC));
         alloc(scratch, 4);
-        alloc(values, 64ull << 20);
-        alloc(imageBuf, 32ull << 20);
-        static_assert(pcs::height[pcs::last] == 6144 && pcs::responseN == 9472);
+        alloc(values, 128ull << 20);
+        alloc(imageBuf, 64ull << 20);
+        static_assert(pcs::height[pcs::last] == 16384 && pcs::responseN == 23424);
         alloc(raw, VkDeviceSize(R) * H / 4);
         alloc(y, VkDeviceSize(R) * K * s.blocks() * 4);
         alloc(g, VkDeviceSize(K) * K * 4);
@@ -422,27 +422,35 @@ struct Gpu
         alloc(z, VkDeviceSize(T) * s.blocks() * H * 4);
         alloc(vf, VkDeviceSize(T) * s.blocks() * H * 4);
         alloc(a, leaves * sizeof(Pair));
-        alloc(b, a.bytes / 2);
+        alloc(b, a.bytes);
         alloc(mix, sizeof(F) * (2 * T + 3));
         alloc(point, sizeof(F));
         alloc(hamlut, 8192 * sizeof(F));
-        alloc(partial, ((leaves + 1023) / 1024) * sizeof(Round));
+        alloc(partial, ((leaves + 511) / 512) * sizeof(Round));
         alloc(upload, 32ull << 20, true);
-        alloc(readback, 4ull << 20, true);
-        pcs::BinaryPlan plan(keys[0]);
-        alloc(binaryKey, plan.data.size() * 4);
+        alloc(readback, 32ull << 20, true);
+        auto &key=*keys.front().b4;
+        alloc(b4Key,key.compressed.size());
+        alloc(b4Lut,key.lut.size());
+        alloc(b4Tw,key.tw.size());
+        alloc(b4Inv,key.tw.size());
+        Shoup inv[512];
+        for (int i = 0; i < 2; i++)
+            std::copy_n(key.n[i].inv, 256, inv + i * 256);
         begin();
-        alloc(denseKey, 64ull << 20);
-        alloc(denseBias, sizeof(pcs::Image));
-        auto bias = keys[1].apply([](int) { return 128; });
-        send(denseBias, bias.data());
         send(constants, RC);
-        send(binaryKey, plan.data.data());
-        for (int i = 0; i <= pcs::last; ++i)
-            send(keysGPU[i], keys[i].a.data());
-        run("PREPARE", 16384, 1, 1, {&keysGPU[1], &denseKey});
+        send(b4Key, key.compressed.p);
+        send(b4Lut, key.lut.p);
+        send(b4Tw, key.tw.p);
+        send(b4Inv, inv);
         submit();
         wait();
+        for (int i = 1; i <= pcs::last; i++) {
+            begin();
+            send(keysGPU[i], keys[i].freq.data());
+            submit();
+            wait();
+        }
     }
     void push(Buffer &b, const void *src, size_t n, size_t dst = 0) {
         CHECK(dst + n <= b.bytes && offset + n <= upload.bytes);
@@ -459,7 +467,7 @@ struct Gpu
         clear(scratch);
         bool split = s.lanes == 16;
         timer();
-        if (!split && s.m / 32 != s.stride()) {
+        if (!split && size_t(s.m / 32) != s.stride()) {
             // Padding belongs to the proof. Zero the tail of every column.
             for (int i = 0; i < K; ++i) {
                 size_t off = i * s.stride() + s.m / 32;

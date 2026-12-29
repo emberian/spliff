@@ -132,14 +132,19 @@ struct Bridge {
     }
     // The lowest six row coordinates address 64 rings. Reuse
     // eight subset tables across every projection and both signs.
-    static Eval projectAt(const Projection &j, const vector<F> &y, const vector<F> &point) {
-        auto low = eq(point.data(), 6), high = eq(point.data() + 6, 5);
+    static Eval projectAt(const Projection &j, const vector<F> &y,
+#if defined(SPLIFF_Q36) && defined(VERIFIER_ONLY)
+                          const std::function<void()> &reverse,
+#endif
+                          const vector<F> &point) {
+        auto low = eq(point.data(), 6),
+             high = eq(point.data() + 6, std::countr_zero(unsigned(H / D)) - 6);
         vector<F> tab(8 * 256);
         for (int b = 0; b < 8; b++)
             for (unsigned k = 1; k < 256; k++)
                 tab[b * 256 + k] = tab[b * 256 + (k & (k - 1))] + low[b * 8 + std::countr_zero(k)];
         vector<Eval> parts(R);
-        par(R, [&](int g) {
+        auto project = [&](int g) {
             Eval s{};
 #ifdef VERIFIER_ONLY
             alignas(32) u32 masks[4096];
@@ -147,6 +152,54 @@ struct Bridge {
 #else
             auto masks = j.raw.p + g * 4096;
 #endif
+#ifdef SPLIFF_Q36
+            for (int r = 0; r < H / (D * 64); r++) {
+                u64 sums[D][3]{}, neg[D][3]{};
+                for (int z = 0; z < 2; z++)
+                    for (int i = 0; i < 8; i++) {
+                        auto p = masks + z * (H / 32) + (r * 64 + i * 8) * (D / 32);
+#if defined(__AVX512F__) && defined(__AVX512VBMI__) && defined(__GFNI__)
+                        // Transpose eight 64-bit rows in parallel. The
+                        // resulting bytes index one subset table per row.
+                        alignas(64) static constexpr auto order = [] {
+                            array<u8, 64> idx{};
+                            for (int b = 0; b < 64; b++)
+                                idx[b] = b / 8 + (7 - b % 8) * 8;
+                            return idx;
+                        }();
+                        auto matrix = _mm512_permutexvar_epi8(_mm512_load_si512(order.data()),
+                                                              _mm512_loadu_si512(p));
+                        alignas(64) u8 index[64];
+                        _mm512_store_si512(index,
+                                           _mm512_gf2p8affine_epi64_epi8(
+                                               _mm512_set1_epi64(0x8040201008040201ull), matrix, 0));
+                        for (int k = 0; k < D; k++) {
+                            auto v = tab[i * 256 + index[k]];
+                            auto dst = z ? neg[k] : sums[k];
+                            dst[0] += v.a;
+                            dst[1] += v.b;
+                            dst[2] += v.c;
+                        }
+#else
+                        for (int half = 0; half < D / 32; half++) {
+                            auto t = tab.data() + i * 256;
+                            for (int k = 0; k < 8; k++) {
+                                u32 w = 0;
+                                for (int j = 0; j < 8; j++)
+                                    w |= ((p[(D / 32) * j + half] >> k) & 0x01010101u) << j;
+                                for (int j = 0; j < 4; j++) {
+                                    auto v = t[(w >> (j * 8)) & 255];
+                                    int ix = half * 32 + j * 8 + k;
+                                    auto dst = z ? neg[ix] : sums[ix];
+                                    dst[0] += v.a;
+                                    dst[1] += v.b;
+                                    dst[2] += v.c;
+                                }
+                            }
+                        }
+#endif
+                    }
+#else
             for (int r = 0; r < 32; r++) {
                 u64 sums[D][3] = {}, neg[D][3] = {};
 #if defined(__AVX512F__) && defined(__AVX512VBMI__) && defined(__GFNI__)
@@ -209,6 +262,7 @@ struct Bridge {
                         }
                     }
 #endif
+#endif
                 for (int k = 0; k < D; k++) {
                     auto f = [&](int l) {
                         return canonical(canonical((sums[k][l] & prime) + (sums[k][l] >> 61)) + prime -
@@ -219,7 +273,19 @@ struct Bridge {
             }
             for (int k = 0; k < D; k++)
                 parts[g][k] = s[k] * y[g];
-        });
+        };
+#if defined(SPLIFF_Q36) && defined(VERIFIER_ONLY)
+#pragma omp parallel
+        {
+#pragma omp master
+            { reverse(); }
+#pragma omp for schedule(dynamic, 1)
+            for (int g = 0; g < R; ++g)
+                project(g);
+        }
+#else
+        par(R, project);
+#endif
         Eval v{};
         for (auto &t : parts)
             for (int i = 0; i < D; i++)
@@ -245,7 +311,12 @@ struct Bridge {
         }
         int lo = lg(s.lanes);
         auto lane = eq(r.data(), lo);
+#if defined(SPLIFF_Q36) && defined(VERIFIER_ONLY)
+        std::function<void(vector<F> &)> reverse;
+        auto a = adjoint(dag, s, r, lo, factor, reverse, out);
+#else
         auto a = adjoint(dag, s, r, lo, factor, out);
+#endif
         col.resize(cols);
         vector<F> aa(K), dd(K);
         if (fast) {
@@ -264,8 +335,13 @@ struct Bridge {
                 original[i] = mx * u.x + my * u.y;
             }
         }
-        F rhs = mx * v.x + my * v.y + my * factor * (fast ? ONE : mix.gamma) - io(a, out, lane) +
-                maskWt * sc.prefix + targetWt * sc.initial;
+        F rhs = mx * v.x + my * v.y + my * factor * (fast ? ONE : mix.gamma);
+#if defined(SPLIFF_Q36) && defined(VERIFIER_ONLY)
+        // The public I/O term uses the reverse pass below.
+        rhs = rhs + maskWt * sc.prefix + targetWt * sc.initial;
+#else
+        rhs = rhs - io(a, out, lane) + maskWt * sc.prefix + targetWt * sc.initial;
+#endif
         auto gpu = outer.engine.device;
         LinearTable pairs(tape.prove && !gpu ? B * H : 0, H / D, false);
 #if defined(__AVX512F__) && defined(__AVX512IFMA__)
@@ -331,7 +407,7 @@ struct Bridge {
         }
         // Sumcheck over the ring index only. D coefficients and B
         // blocks remain independent summands at the final row point.
-        constexpr int n = 11;
+        constexpr int n = std::countr_zero(unsigned(H / D));
         static_assert((H / D) == (1 << n));
         F start{};
         Linear lin(tape, n, {}, outer.bank.data());
@@ -361,8 +437,13 @@ struct Bridge {
             auto er = eq(lin.point.data(), n);
             vector<Eval> w(B);
             // Pull the inner row point across J and the gate-lane product.
-            // Each projection word is a whole ring of binary coefficients.
+            // Each ring spans D / 32 consecutive projection words.
+#if defined(SPLIFF_Q36) && defined(VERIFIER_ONLY)
+            Eval pulled = projectAt(proj, wj, [&] { reverse(a); }, lin.point);
+            rhs = rhs - io(a, out, lane);
+#else
             Eval pulled = projectAt(proj, wj, lin.point);
+#endif
             par(B, [&](int j) {
                 int count = H / s.lanes;
                 if (s.lanes >= D) {
@@ -379,12 +460,12 @@ struct Bridge {
                         w[j][k] = y * v + block[j] * pulled[k];
                     }
                 } else {
-                    for (int z = 0; z < 2; z++) {
+                    for (int z = 0; z < D / s.lanes; z++) {
                         F v{};
-                        for (int i = z; i < count && j * count + i < s.n; i += 2)
-                            v = v + er[i / 2] * a[dag.wbase + j * count + i];
-                        for (int k = 0; k < 16; ++k)
-                            w[j][16 * z + k] = lane[k] * v + block[j] * pulled[16 * z + k];
+                        for (int i = z; i < count && j * count + i < s.n; i += D / s.lanes)
+                            v = v + er[i / (D / s.lanes)] * a[dag.wbase + j * count + i];
+                        for (int k = 0; k < s.lanes; ++k)
+                            w[j][s.lanes * z + k] = lane[k] * v + block[j] * pulled[s.lanes * z + k];
                     }
                 }
             });
@@ -397,6 +478,10 @@ struct Bridge {
         };
 #else
         auto &read = get;
+#endif
+#ifdef SPLIFF_Q36
+        outer.firstFold = fast ? nullptr : &fold;
+        outer.firstBlocks = B;
 #endif
         Carry carry = outer.fold(0, lin, std::move(evals), read, cols * B, fast ? bits : nullptr);
         auto &l = outer.layer[1];

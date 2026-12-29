@@ -59,6 +59,9 @@ static Digest statement(Tape &t, const Statement &s, const Dag &d, bool fast, bo
         t.h.put(x);
     t.h.put(pcs::height);
     t.h.put(prime);
+    t.h.put(P);
+    t.h.put(Rank);
+    t.h.put(pcs::Q36);
     t.h.put(5u);
     t.h.bytes(s.records.data(), s.records.size());
     auto expected = t.h.digest(), sent = expected;
@@ -127,7 +130,7 @@ struct Job {
         return 0.;
 #endif
     }
-    void run(bool fast, const string &path, int trial, bool kat, bool npu) {
+    void run(bool fast, const string &path, int trial, bool kat, [[maybe_unused]] bool npu) {
         stamp();
         double start = ms();
         Tape tape(true);
@@ -318,7 +321,8 @@ int main(int argc, char **argv) try {
     Job job(k);
     prepare(job.s, prefix, kat, argc == 8 ? argv[6] : nullptr, argc == 8 ? argv[7] : nullptr, false);
     puts("FIELDS,work,K,arm,trial,bytes,attempts,trace,commit,projection,gram,fold,leaf,bridge,outer,"
-         "total,gpu_trace,gpu_commit,gpu_bin1,gpu_gram,gpu_aux,gpu_fold,gpu_init,gpu_rounds,gpu_bridge,gpu_outer");
+         "total,gpu_trace,gpu_commit,gpu_bin1,gpu_gram,gpu_aux,gpu_fold,gpu_init,gpu_rounds,gpu_bridge,"
+         "gpu_outer");
     for (int t = 0; t <= trials; t++)
         for (int j = 0; j < 2; j++) {
             bool fast = (t + j) % 2;

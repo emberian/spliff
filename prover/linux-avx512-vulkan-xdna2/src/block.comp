@@ -5,7 +5,7 @@
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
-#if defined(FOLD) || defined(BITFOLD) || defined(BMAC) || defined(ONEREAD) || defined(DENSE)
+#if defined(FOLD) || defined(BITFOLD)
 #extension GL_EXT_integer_dot_product : require
 #endif
 #extension GL_KHR_shader_subgroup_shuffle : require
@@ -63,7 +63,7 @@ void main(){
             if(j<pc.tiles)z[j*pc.pad+I*2+i]=uint(acc[i][j]);
 }
 #endif
-#if defined(MIX) || defined(HAMMING) || defined(REDUCE) || defined(INTERP) || defined(BITCOL) || defined(BITROW) || defined(IMAGE) || defined(AGGREGATE) || defined(OUTER)
+#if defined(MIX) || defined(HAMMING) || defined(REDUCE) || defined(INTERP) || defined(BITCOL) || defined(BITROW) || defined(AGGREGATE) || defined(OUTER)
 #define U uint64_t
 const U P=(1ul<<61)-1ul;
 struct F{U a;U b;U c;};
@@ -92,7 +92,7 @@ F mul(F x,F y){
              norm(prod(x.a,y.c)+prod(x.b,y.b)+prod(x.c,y.a)));
 }
 F lerp3(F x,F y,F t){return add(x,mul(sub(y,x),t));}
-#if defined(MIX) || defined(HAMMING) || defined(IMAGE)
+#if defined(MIX) || defined(HAMMING)
 layout(local_size_x=256) in;
 #else
 layout(local_size_x=128) in;
@@ -158,19 +158,15 @@ U sum61(U x){
 F sumF(F x){return F(sum61(x.a),sum61(x.b),sum61(x.c));}
 Round combine(Round x,Round y){return Round(add(x.x,y.x),add(x.y,y.y),add(x.z,y.z));}
 void main(){
-#ifdef DIGITROUND
-    Acc left=zeros(),right=zeros(),slope=zeros();
-#else
     Round s=Round(zero,zero,zero);
-#endif
-    for(uint j=G.x*512+L;j<min(pc.size,G.x*512+512);j+=128){
+    uint group=G.x+G.y*gl_NumWorkGroups.x;
+    if(group*512>=pc.size)return;
+    for(uint j=group*512+L;j<min(pc.size,group*512+512);j+=128){
 #ifdef DIGITROUND
-        uint i=(j/32)*64+j%32;
-        int a=table[i],b=table[i+32];
-        F u=weights[i],v=weights[i+32];
-        mac(left,u,a);
-        mac(right,v,b);
-        mac(slope,sub(u,v),a-b);
+        uint i=(j/64)*128+j%64;
+        int a=table[i],b=table[i+64];
+        F u=weights[i],v=weights[i+64];
+        s=combine(s,Round(baseMul(u,fromInt(a)),baseMul(v,fromInt(b)),baseMul(sub(u,v),fromInt(a-b))));
 #elif defined(REDUCE)
         Pair x=pairs[2*j],y=(2*j+1<pc.step)?pairs[2*j+1]:Pair(zero,zero);
         s=combine(s,Round(mul(x.x,x.y),mul(y.x,y.y),mul(sub(x.x,y.x),sub(x.y,y.y))));
@@ -178,13 +174,11 @@ void main(){
         s=combine(s,parts[j]);
 #endif
     }
-#ifdef DIGITROUND
-    Round s=Round(result(left),result(right),result(slope));
-#endif
+
     Round q=Round(sumF(s.x),sumF(s.y),sumF(s.z));
     if(subgroupElect())tmp[gl_SubgroupID]=q;
     barrier();
-    if(L==0)partial[G.x]=combine(combine(tmp[0],tmp[1]),combine(tmp[2],tmp[3]));
+    if(L==0)partial[group]=combine(combine(tmp[0],tmp[1]),combine(tmp[2],tmp[3]));
 }
 #endif
 #ifdef INTERP
@@ -208,64 +202,18 @@ void main(){
     for(uint k=0;k<pc.tiles;k++){
         int t=((int(v)+m)&(2*m-1))-m;
         uint pos=pc.pad+I*pc.tiles+k;
-        if(pc.step==8)pos=(pos/6144)*9472+pos%6144;
+        if(pc.step==8)pos=(pos/16384)*23424+pos%16384;
         digit[pos]=t;
         v=(v-t)>>pc.step;
     }
 }
 #endif
 
-#include "image.glsl"
-#include "dense.glsl"
-
-// Negacyclic coefficient MACs. Lane l computes coefficient l mod 32
-// of one output polynomial. The key is reused across all columns.
-#ifdef RMAC
-layout(local_size_x=128) in;
-IN(0,uint,src);IN(1,uvec2,key);OUT(2,uint64_t,cm);
-const uint64_t modulus=(1ul<<61)-1ul;
-uint64_t reduce64(uint64_t x){
-    x=(x>>61)+(x&modulus);
-    return min(x,x-modulus);
-}
-uint64_t signed64(int64_t x){
-    return reduce64((uint64_t(x)&modulus)+uint64_t((x>>61)+int64_t(modulus)));
-}
-int64_t product(int a,int b){
-    int h,l;
-    imulExtended(a,b,h,l);
-    return int64_t(packUint2x32(uvec2(l,h)));
-}
-void main(){
-    // Use two positive 31-bit limbs. Each chunk accumulates at most
-    // 1024 signed 16-bit coordinates times a limb in signed 64 bits.
-    uint j=gl_SubgroupInvocationID;
-    int64_t lo[4],hi[4];
-    [[unroll]] for(uint h=0;h<4;h++){lo[h]=0;hi[h]=0;}
-    uint col=G.x*4;
-    for(uint t=G.y;t<pc.size;t+=pc.step){
-        int a[4];
-        [[unroll]] for(uint h=0;h<4;h++)
-            a[h]=int(src[pc.tiles+((col+min(h,pc.pad-1-col))*pc.size+t)*32+j]);
-        uvec2 u=key[128*t+L];
-        int l=int(u.x&0x7fffffffu),m=int((u.x>>31)|(u.y<<1));
-        [[unroll]] for(uint k=0;k<32;k++){
-            int x=subgroupShuffle(l,(j-k)&31),y=subgroupShuffle(m,(j-k)&31);
-            [[unroll]] for(uint h=0;h<4;h++){
-                int f=subgroupBroadcast(a[h],k);
-                f=k<=j?f:-f;
-                lo[h]+=product(x,f);
-                hi[h]+=product(y,f);
-            }
-        }
-    }
-    [[unroll]] for(uint h=0;h<4;h++){
-        if(col+h<pc.pad){
-            uint64_t a=signed64(lo[h]),b=signed64(hi[h]);
-            cm[((col+h)*pc.step+G.y)*128+L]=reduce64(a+((b<<31)&modulus)+(b>>30));
-        }
-    }
-}
+#if defined(SWIZZLE) || defined(COMMIT7) || defined(COMMIT8) || defined(B4INV)
+#include "b4.glsl"
+#endif
+#if defined(QFORWARD) || defined(QMAC) || defined(QINVERSE)
+#include "q36.glsl"
 #endif
 #ifdef BITCOL
 IN(0,uint,x);IN(1,F,lut);OUT(2,F,v);
@@ -284,37 +232,53 @@ void main(){
 IN(0,uint,x);IN(1,F,lut);OUT(2,F,v);
 void main(){
     F val=zero;
-    for(uint j=0;j<2048;j+=8){
+    for(uint j=0;j<1024;j+=8){
         uint idx=0;
         [[unroll]] for(uint k=0;k<8;k++)
-            idx|=((x[(I/32)*2048+j+k]>>(I%32))&1)<<k;
+            idx|=((x[(I/64)*2048+2*(j+k)+(I%64)/32]>>(I%32))&1)<<k;
         val=add(val,lut[j*32+idx]);
     }
     v[I]=val;
 }
 #endif
 
-#ifdef BITFOLD
-// One lane reuses a ring of 32 bits for eight output coefficients.
-// The work is split into independent strips along the column axis.
+#ifdef BITROT
+// Pack the anti-periodic challenge once for every ring. Word 64+j
+// contains c[j], c[j-1], c[j-2], c[j-3], each biased by eight.
 layout(local_size_x=128) in;
-IN(0,uint,x);IN(1,ivec4,rot);OUT(2,int,part);
+IN(0,int,c); OUT(1,uint,rot);
 void main(){
-    uint r=I%2048,first=I/2048*8;
-    int acc[8];
+    uint a=0;
+    [[unroll]] for(uint t=0;t<4;t++){
+        uint pos=L-t;
+        int x=c[G.x*64+(pos&63)];
+        a|=uint(8+((pos&64)!=0?x:-x))<<(8*t);
+    }
+    rot[I]=a;
+}
+#endif
+#ifdef BITFOLD
+layout(local_size_x=128) in;
+IN(0,uint,x);IN(1,uint,rot);OUT(2,int64_t,part);
+void main(){
+    uint r=I%1024,first=I/1024*8;
+    uint acc[8],bias=0;
     [[unroll]] for(uint j=0;j<8;j++)acc[j]=0;
     for(uint c=G.y;c<pc.size;c+=pc.step){
-        uint bits=x[c*2048+r];
-        if(subgroupAll(bits==0))continue;
-        [[unroll]] for(uint k=0;k<8;k++){
-            int p=int((((bits>>(4*k))&15)*0x00204081u)&0x01010101u);
-            [[unroll]] for(uint i=0;i<2;i++){
-                ivec4 d=rot[c*64+k*8+first/4+i];
-                [[unroll]] for(uint j=0;j<4;j++)acc[i*4+j]+=dotPacked4x8EXT(p,d[j]);
+        [[unroll]] for(uint h=0;h<2;h++){
+            uint bits=x[c*2048+2*r+h];
+            if(subgroupAll(bits==0))continue;
+            bias+=8*bitCount(bits);
+            [[unroll]] for(uint k=0;k<8;k++){
+                uint p=(((bits>>(4*k))&15)*0x00204081u)&0x01010101u;
+                uint at=c*128+64+first-h*32-k*4;
+                [[unroll]] for(uint j=0;j<8;j++)
+                    acc[j]+=dotPacked4x8EXT(p,rot[at+j]);
             }
         }
     }
-    [[unroll]] for(uint j=0;j<8;j++)part[G.y*65536+r*32+first+j]=acc[j];
+    [[unroll]] for(uint j=0;j<8;j++)
+        part[G.y*65536+r*64+first+j]=int(acc[j])-int(bias);
 }
 #endif
 

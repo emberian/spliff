@@ -1,25 +1,26 @@
-// Part of Gpu. A level has a single coefficient arena. All additions
-// to it are append-only until its opening and signed fold have finished.
+// Keep the signed column table on the device through the complete
+// opening. The child gets a separate image for every padded block.
 void allocateOuter(const vector<pcs::KeyMap> &keys, VkDeviceSize &leaves) {
     using namespace pcs;
     int cols = K * shape.blocks();
-    // Images, Bin1, Gram, evaluations, three fold planes and alignment.
-    int entries = cols * (width * 4 + R + D * 12) + 2 * K * K + 8 * H;
-    for (int step = 1; step < last; ++step) {
+    int entries = cols * (CW + R + D * 12) + 2 * K * K + 8 * H;
+    for (int step = 1; step < last; step++) {
         int h = height[step];
         cols = ceildiv(entries, h);
         alloc(layer[step], VkDeviceSize(cols) * h * 4);
-        leaves = std::max(leaves, VkDeviceSize(cols) * h);
-        // Each child image run occupies at most one extra aligned column.
-        entries = cols * (width * 4 + D * 12) + 3 * h + (2 * step + 6) * height[step + 1];
+        // The first interpolant has half as many pairs as digits.
+        leaves = std::max(leaves, VkDeviceSize(cols) * h / 2);
+        entries = cols * (width * imageDigits(step + 1) + D * 3 * digits(step + 1)) +
+                  liftLength(step + 1) + (2 * step + 6) * height[step + 1];
     }
     alloc(layer[last], (1u << terms) / std::bit_ceil(unsigned(active)) * responseN * 4);
-    for (int i = 0; i <= last; ++i)
-        alloc(keysGPU[i], keys[i].a.size() * 8);
+    leaves = std::max(leaves, VkDeviceSize(1) << terms);
+    for (int i = 1; i <= last; i++)
+        alloc(keysGPU[i], keys[i].freq.size() * 8);
     alloc(params, 4 << 20);
     alloc(mixColumns, K * sizeof(F));
-    alloc(challenges, 4 << 20);
-    alloc(poly, 4 << 20);
+    alloc(challenges, 8 << 20);
+    alloc(poly, 8 << 20);
     alloc(signs, H * sizeof(F));
 }
 void clearRange(Buffer &dst, size_t off, size_t bytes) {
@@ -48,51 +49,60 @@ void decompose(int level, int dst, int n, int planes) {
     run("DIGITS", (n + 255) / 256, 1, 1, {&imageBuf, &out},
         {u32(n), u32(pcs::bits(level)), u32(planes), u32(dst)});
 }
-void images(int step, int off, int n, int dst, const i32 *packed) override {
+void qImages(int step, int off, int n, vector<pcs::Image> &cm) {
+    using namespace pcs;
+    u32 rows = stride(step) / D, len = n * rows * D, count = n * width;
+    u32 chunks = std::clamp(8192u / u32(n), 1u, 64u);
+    CHECK(size_t(len) * 8 <= a.bytes && size_t(count) * 8 * chunks <= values.bytes);
+    CHECK(size_t(count) * 8 <= imageBuf.bytes && (off + size_t(len)) * 4 <= layer[step].bytes);
+    run("QFORWARD", rows * D / 128, n, 1, {&layer[step], &a}, {len, 0, 0, u32(off)});
+    run("QMAC", count / 128, chunks, 1, {&a, &keysGPU[step], &values}, {rows, chunks, count});
+    run("QINVERSE", count / 128, 1, 1, {&values, &imageBuf}, {count, chunks});
+    cm.resize(n);
+}
+void images(int step, int off, int n, int dst, vector<pcs::Image> &cm) override {
     using namespace pcs;
     begin();
+    timer();
     if (!step) {
-        CHECK(!packed);
-        timer();
-        CHECK(!dst && n % 32 == 0 && size_t(n) * BinaryPlan::products * rank * 8 <= a.bytes);
-        CHECK(size_t(n) * width * 16 <= layer[1].bytes);
-        run(oneRead ? "ONEREAD" : "BMAC", oneRead ? n / 8 : n / 32 * BinaryPlan::factors, 1, 1,
-            {&w, &binaryKey, &a});
-        run("IMAGE", n / 32, rank, 1, {&a, &binaryKey, &layer[1]});
+        CHECK(!off && !dst && n % 256 == 0 && size_t(n) * CW * 4 <= layer[1].bytes);
+        run("SWIZZLE", L / 32, 32, batches, {&w, &wt}, {L});
+        run(Rank == 7 ? "COMMIT7" : "COMMIT8", 32, 2, batches, {&wt, &b4Key, &b4Lut, &b4Tw, &a}, {L});
+        run("B4INV", n, 2 * Rank, 1, {&a, &b4Inv, &layer[1]}, {Rank});
+        padTable(1, 0, n * CW);
         return;
-    } else {
-        // Split tall signed MACs across independent groups. One reduced
-        // residue per group also bounds the signed limb accumulators.
-        u32 chunks = std::min(64, height[step] / D);
-        CHECK(size_t(n) * chunks * sizeof(Image) <= values.bytes);
-        CHECK(size_t(off + n * height[step]) * 4 <= layer[step].bytes);
-        timer();
-        // Layer 1 is balanced radix 2^16 except for Bin1, whose
-        // checked norm bounds each coordinate by 9216.
-        static_assert(B_proj_sq < (1u << 30) && H == 65536);
-        if (step == 1 && n >= 8)
-            run("DENSE", (n + 3) / 4, chunks, 1, {&layer[1], &denseKey, &values, &denseBias},
-                {0, chunks, u32(off), u32(n)});
-        else
-            run("RMAC", (n + 3) / 4, chunks, 1, {&layer[step], &keysGPU[step], &values},
-                {u32(height[step] / D), chunks, u32(off), u32(n)});
-        run("MERGE", n, 1, 1, {&values, &imageBuf}, {chunks});
     }
-    decompose(step + 1, dst, n * width, pcs::digits(step + 1));
+    qImages(step, off, n, cm);
+    decompose(step + 1, dst, n * width, imageDigits(step + 1));
+    submit(&imageBuf, n * sizeof(Image));
+    wait(cm.data(), n * sizeof(Image));
+}
+void uploadDigits(int step, int off, const pcs::Table &v) override {
+    using namespace pcs;
+    begin();
+    int h = height[step];
+    if (step == last) {
+        for (int i = 0; i < int(v.size()); i += h) {
+            int n = std::min(h, int(v.size()) - i);
+            int pos = ((off + i) / h) * responseN;
+            push(layer[step], v.data() + i, size_t(n) * 4, size_t(pos) * 4);
+            clearRange(layer[step], size_t(pos + n) * 4, size_t(h - n) * 4);
+        }
+    } else {
+        push(layer[step], v.data(), v.size() * 4, size_t(off) * 4);
+        padTable(step, off, v.size());
+    }
 }
 vector<pcs::Image> terminal(int off, int n, const pcs::Table &x) override {
     using namespace pcs;
-    constexpr u32 chunks = 64;
-    vector<Image> cm(n);
+    vector<Image> cm;
     begin();
     int start = off ? height[last] : 0;
-    for (int j = 0; j < n; ++j)
+    for (int j = 0; j < n; j++)
         push(layer[last], x.data() + j * responseN + start, size_t(responseN - start) * 4,
              size_t((off + j) * responseN + start) * 4);
     timer();
-    run("RMAC", (n + 3) / 4, chunks, 1, {&layer[last], &keysGPU[last], &values},
-        {responseN / D, chunks, u32(off * responseN), u32(n)});
-    run("MERGE", n, 1, 1, {&values, &imageBuf}, {chunks});
+    qImages(last, off * responseN, n, cm);
     submit(&imageBuf, n * sizeof(Image));
     wait(cm.data(), n * sizeof(Image));
     return cm;
@@ -114,8 +124,8 @@ void auxiliary(int dst, int ng, const pcs::Table &tail) override {
     if (ng)
         run("AUX", ng / 128, 1, 1, {&g, &x}, {u32(ng), K, 0, u32(dst + ny)});
 }
-void bridge(const vector<F> &wj, const vector<F> &block, const vector<F> &lane,
-            const F *gate, const vector<F> &col, bool fast) override {
+void bridge(const vector<F> &wj, const vector<F> &block, const vector<F> &lane, const F *gate,
+            const vector<F> &col, bool fast) override {
     binaryOpening = fast;
     u32 len = shape.blocks() * H;
     vector<F> weights(block);
@@ -169,14 +179,14 @@ void openRows(int step, int cols, int dst, const vector<F> &row) override {
     push(values, row.data(), row.size() * sizeof(F));
     timer();
     if (!step && binaryOpening) {
-        run("ROWTABLE", 512, 1, 1, {&values, &params});
+        run("ROWTABLE", 256, 1, 1, {&values, &params});
         run("BITROW", count / 128, 1, 1, {&w, &params, &imageBuf});
     } else {
         u32 chunks = std::clamp(262144 / count, 1, 64);
         CHECK(size_t(chunks) * count * sizeof(F) <= b.bytes);
         run("OPENROW", (count + 127) / 128, chunks, 1,
             {&source(step), &values, chunks == 1 ? &imageBuf : &b},
-            {u32(row.size()), u32(cols), chunks});
+            {u32(row.size()), u32(cols), chunks, u32(step == 1)});
         if (chunks > 1)
             run("MERGEROW", (count + 127) / 128, 1, 1, {&b, &imageBuf}, {u32(count), chunks});
     }
@@ -188,39 +198,54 @@ void uploadRings(const vector<pcs::Ring> &c) {
         std::copy_n(c[i].data(), pcs::D, &wide[i * pcs::D]);
     push(challenges, wide.data(), wide.size() * 4);
 }
-void combine(int step, int dst, const vector<pcs::Ring> &c) override {
-    int h = pcs::height[step];
+void combine(int step, vector<i64> &out, const vector<pcs::Ring> &c) override {
+    u32 h = pcs::height[step];
     begin();
     uploadRings(c);
     timer();
     bool binary = !step && binaryOpening;
-    u32 chunks = binary ? 64 : pcs::ceildiv(c.size(), 32);
-    CHECK(size_t(h) * chunks * 4 <= vf.bytes);
+    u32 chunks = std::min(128u, u32(c.size()));
+    CHECK(size_t(h) * chunks * 8 <= a.bytes);
     if (binary) {
-        CHECK(c.size() * 1024 <= values.bytes);
-        run("ROTATE", c.size() * 2, 1, 1, {&challenges, &values});
-        run("BITFOLD", H / 1024, chunks, 1, {&w, &values, &vf}, {u32(c.size()), chunks});
+        CHECK(c.size() * 128 * sizeof(u32) <= values.bytes);
+        run("BITROT", c.size(), 1, 1, {&challenges, &values});
+        run("BITFOLD", H / 1024, chunks, 1, {&w, &values, &a}, {u32(c.size()), chunks});
     } else {
-        run("COMBINEZ", h / 128, chunks, 1, {&source(step), &challenges, &vf},
-            {u32(c.size()), u32(h), chunks});
+        run("COMBINEZ", h / 128, chunks, 1, {&source(step), &challenges, &a}, {u32(c.size()), h, chunks});
     }
-    run("FOLDSUM", h / 128, 1, 1, {&vf, &imageBuf}, {chunks, u32(h)});
-    decompose(step + 1, dst, h, step + 1 == pcs::last ? 5 : 3);
+    run("FOLDSUM", h / 128, 1, 1, {&a, &imageBuf}, {chunks, h});
+    submit(&imageBuf, h * 8);
+    wait(out.data(), h * 8);
+}
+vector<i64> b4Sum(const vector<i32> &c) override {
+    u32 n = K * shape.blocks(), chunks = 1024;
+    begin();
+    push(poly, c.data(), c.size() * 4);
+    timer();
+    run("COMBINEZ", CW / 128, chunks, 1, {&layer[1], &poly, &a}, {n, CW, chunks});
+    run("FOLDSUM", CW / 128, 1, 1, {&a, &imageBuf}, {chunks, CW});
+    vector<i64> out(CW);
+    submit(&imageBuf, CW * 8);
+    wait(out.data(), CW * 8);
+    return out;
 }
 void equations(int step, int cols, const pcs::Carry &prev, const vector<F> &weight,
-               const vector<F> &yWeight, F scale, const vector<int> &counts,
-               std::span<const F> bank) override {
+               const vector<F> &yWeight, F scale, const vector<int> &counts, std::span<const F> bank,
+               const vector<F> &reset) override {
     using namespace pcs;
-    int h = height[step], prior = height[step - 1];
+    int h = height[step];
     int n = prev.c.size();
     bool final = step == last;
     u32 rows = final ? active : h, padded = std::bit_ceil(rows), d = pcs::digits(step);
-    CHECK(size_t(padded) * cols * sizeof(Pair) <= a.bytes);
+    CHECK(size_t(padded) * cols * (final ? sizeof(Pair) : sizeof(F)) <= a.bytes);
     begin();
     if (step == 1)
         clearRange(b, size_t(prev.ev * h) * sizeof(F), size_t((cols - prev.ev) * h) * sizeof(F));
     else
         clearRange(b, 0, size_t(cols * h) * sizeof(F));
+    barrier();
+    push(b, reset.data(), reset.size() * sizeof(F), size_t(prev.z * h) * sizeof(F));
+    int width = imageWidth(step - 1), nd = imageDigits(step);
     uploadRings(prev.c);
     push(params, weight.data(), width * sizeof(F));
     push(hamlut, yWeight.data(), D * sizeof(F));
@@ -228,30 +253,24 @@ void equations(int step, int cols, const pcs::Carry &prev, const vector<F> &weig
     push(values, prev.coeff.data(), prev.coeff.size() * sizeof(Eval));
     if (step == 1)
         push(mixColumns, prev.columns.data(), prev.columns.size() * sizeof(F));
-    push(signs, prev.row.data(), prev.row.size() * sizeof(F));
+
     if (final)
         push(poly, bank.data(), bank.size_bytes());
     timer();
     if (final)
         run("BANKQ", (bank.size() + 127) / 128, 1, 1, {&poly, &b}, {u32(bank.size())});
-    Buffer *c = &challenges;
-    if (step == 1 && !binaryOpening) {
-        run("POLY", K * shape.blocks() * D / 128, 1, 1, {&challenges, &alpha, &poly},
-            {u32(K * shape.blocks()), u32(shape.blocks()), T});
-        c = &poly;
-    }
+    Buffer *c = step == 1 ? &poly : &challenges;
     int col = 0, offset = prev.cm + int(final);
     for (int count : counts) {
-        run("IMGQ", count, 1, 1, {c, &params, &b}, {0, u32(col), d, u32(offset * h)});
+        run("IMGQ", count, width / 128, 1, {c, &params, &b},
+            {u32(width), u32(col), u32(nd), u32(offset * h)});
         col += count;
-        offset += ceildiv(count * width * d, h);
+        offset += ceildiv(count * width * nd, h);
     }
     CHECK(col == (c == &poly ? K * shape.blocks() : n));
     u32 span = step == 1 ? u32(shape.blocks() * D) : 0;
     run("EVALQ", (n * D + 127) / 128, 1, 1, {&challenges, &hamlut, &values, &b, &mixColumns},
         {u32(n * D), span, d, u32(prev.ev * h)});
-    run("RESETQ", prior / 128, 1, 1, {&keysGPU[step - 1], &params, &hamlut, &signs, &b},
-        {0, 0, final ? 5u : 3u, u32(prev.z * h)});
     if (final)
         run("PACK", cols * padded / 1024, 1, 1, {&layer[step], &b, &a},
             {padded, u32(stride(step)), rows, u32(h)});
@@ -271,12 +290,13 @@ vector<Pair> linear(int len, int count, const std::function<F(Round)> &consume) 
         u32 groups = (next + 511) / 512;
         // Write the last reduction straight to persistent host-visible
         // storage. Publish it to the CPU before deriving this round's point.
-        array<Round, 64> sums;
+        array<Round, 384> sums;
         Buffer *result = groups > sums.size() ? &partial : &readback;
+        u32 slices = (groups + 65534) / 65535, gx = (groups + slices - 1) / slices;
         if (digits)
-            run("DIGITROUND", groups, 1, 1, {&layer[digits], result, &b}, {next});
+            run("DIGITROUND", gx, slices, 1, {&layer[digits], result, &b}, {next});
         else
-            run("REDUCE", groups, 1, 1, {in, result}, {next, u32(len)});
+            run("REDUCE", gx, slices, 1, {in, result}, {next, u32(len)});
         if (result == &partial) {
             run("AGGREGATE", (groups + 511) / 512, 1, 1, {&partial, &readback}, {groups});
             groups = (groups + 511) / 512;
@@ -295,8 +315,8 @@ vector<Pair> linear(int len, int count, const std::function<F(Round)> &consume) 
         u32 tiles = (blocks + 65534) / 65535;
         if (digits) {
             CHECK(len % 1024 == 0 && size_t(len) * sizeof(F) <= b.bytes);
-            run("DIGITINTERP", len / 1024, 1, 1, {&layer[digits], &b, &a},
-                {u32(pcs::height[digits] / 2)});
+            run("DIGITINTERP", gx, slices, 1, {&layer[digits], &b, &a},
+                {u32(pcs::height[digits] / 2), u32(len / 1024)});
             digits = 0;
         } else {
             run("INTERP", (blocks + tiles - 1) / tiles, tiles, 1, {in, out}, {next, u32(len)});

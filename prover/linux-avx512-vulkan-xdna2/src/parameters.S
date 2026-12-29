@@ -2,5 +2,5 @@
 .balign 64
 .global public_parameters
 public_parameters:
-.incbin "build/parameters.bin"
+.incbin PARAMETERS
 .section .note.GNU-stack,"",@progbits

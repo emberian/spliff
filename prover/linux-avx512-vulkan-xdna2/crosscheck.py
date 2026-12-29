@@ -13,7 +13,7 @@ from benchmark import arities, arms, workloads
 
 def check(which, out):
     reference = {}
-    for line in Path("compact.sha256").read_text().splitlines():
+    for line in Path("q36.sha256").read_text().splitlines():
         digest, name = line.split()
         reference[name] = digest
     for k in arities:

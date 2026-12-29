@@ -1,4 +1,8 @@
 #pragma once
+// The separate CUDA staging script still consumes the v4 headers.
+#ifdef SPLIFF_Q36
+#include "q36/ring.hpp"
+#else
 #include "reduction.hpp"
 #include <span>
 #include <functional>
@@ -484,3 +488,4 @@ struct Engine {
     }
 };
 } // namespace pcs
+#endif

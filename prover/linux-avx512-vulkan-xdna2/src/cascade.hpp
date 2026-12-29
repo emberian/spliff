@@ -1,4 +1,8 @@
 #pragma once
+// The separate CUDA staging script still consumes the v4 headers.
+#ifdef SPLIFF_Q36
+#include "q36/cascade.hpp"
+#else
 #include "gaussian.hpp"
 #include "contract.hpp"
 
@@ -675,3 +679,4 @@ struct Cascade {
     }
 };
 } // namespace pcs
+#endif

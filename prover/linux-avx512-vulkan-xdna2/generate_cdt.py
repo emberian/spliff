@@ -1,6 +1,6 @@
 """Magnitude CDF for a discrete Gaussian, sigma 16384, cut at 14 sigma."""
 
-import sys
+import argparse
 from decimal import Decimal, localcontext
 from pathlib import Path
 
@@ -27,11 +27,16 @@ def table():
 
 
 if __name__ == "__main__":
-    Path(sys.argv[1]).write_bytes(b"".join(table()))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--q36", action="store_true", help="use v5 response parameters")
+    args = parser.parse_args()
+    factors, scale = (58, 8192) if args.q36 else (54, 512)
+    args.output.write_bytes(b"".join(table()))
     # Binary factors for exp(-x / (2 sigma^2)), Q192, little endian.
     with localcontext() as ctx:
         ctx.prec = 96
-        with Path(sys.argv[1]).open("ab") as out:
-            for i in range(54):
-                f = (-Decimal(1 << i) / (2 * 16384**2 * (512**2 + 1))).exp()
+        with args.output.open("ab") as out:
+            for i in range(factors):
+                f = (-Decimal(1 << i) / (2 * 16384**2 * (scale**2 + 1))).exp()
                 out.write(int(f * (1 << 192)).to_bytes(24, "little"))

@@ -1,10 +1,11 @@
-"""Measure both arms on one fresh batch. Verify in independent processes."""
+"""Measure both arms, verify in fresh processes and validate the saved files."""
 
 import argparse
 import csv
 import hashlib
 import os
 import pathlib
+import re
 import statistics
 import subprocess
 import sys
@@ -23,19 +24,22 @@ def log(command, stream, env=None):
     return result.stdout
 
 
-def collect(out, trials, kat, verify):
+def collect(out, trials, kat, verify, backend="gpu"):
     out.mkdir(parents=True, exist_ok=False)
     mode = "kat" if kat else "prove"
     with (out / "runs.csv").open("w") as stream:
         for k in arities:
             for work in workloads:
                 prefix = out / f"{k}-{work}"
-                print(prefix, flush=True)
-                log([f"./cone-gpu{k}", mode, work, "both", str(trials), prefix], stream)
+                print(prefix, flush=True, file=sys.stderr)
+                log(
+                    [f"./cone-{backend}{k}", mode, work, "both", str(trials), prefix],
+                    stream,
+                )
                 for arm in arms:
                     path = pathlib.Path(f"{prefix}.{arm}.proof")
-                    size = path.stat().st_size
-                    if not 0 < size < 105000:
+                    size = os.path.getsize(path)
+                    if not 0 < size < 524288:
                         raise ValueError(f"{path} length {size}")
                     digest = hashlib.sha256(path.read_bytes()).hexdigest()
                     print(
@@ -47,7 +51,7 @@ def collect(out, trials, kat, verify):
             verify_files(out, kat, stream)
 
 
-def verify_files(out, kat, stream, repetitions=9):
+def verify_files(out, kat, stream, repetitions=7):
     env = dict(
         os.environ,
         OMP_NUM_THREADS=os.getenv("VERIFY_THREADS", "8"),
@@ -74,10 +78,73 @@ def verify_files(out, kat, stream, repetitions=9):
                     )
 
 
+def validate_files(out, kat, stream):
+    env = dict(
+        os.environ,
+        OMP_NUM_THREADS=os.getenv("VERIFY_THREADS", "8"),
+        OMP_PLACES="cores",
+        OMP_PROC_BIND="close",
+        OMP_WAIT_POLICY="ACTIVE",
+    )
+    for k in arities:
+        for work in workloads:
+            prefix = out / f"{k}-{work}"
+            public = pathlib.Path(f"{prefix}.public")
+            for arm in arms:
+                proof = pathlib.Path(f"{prefix}.{arm}.proof")
+                command = [
+                    sys.executable,
+                    "-B",
+                    "../../scripts/test_proof_tampering.py",
+                    "--samples",
+                    "256",
+                    "--multi",
+                    "64",
+                    "--tamper-public",
+                    "--public",
+                    public,
+                    "--proof",
+                    proof,
+                    "--",
+                    f"./cone-verify{k}",
+                    "check-kat" if kat else "check",
+                    work,
+                    arm,
+                    "0",
+                    "{proof}",
+                    "{public}",
+                ]
+                result = subprocess.run(
+                    command, env=env, check=True, text=True, stdout=subprocess.PIPE
+                )
+                print(result.stdout, file=sys.stderr, end="", flush=True)
+                match = re.search(
+                    r"(\d+)/\1 bit/frame tampers REJECTED \(0 false accepts\)",
+                    result.stdout,
+                )
+                if not match or not int(match.group(1)):
+                    raise ValueError(f"missing rejection count for {proof}")
+                print(
+                    "CHECKED",
+                    work,
+                    k,
+                    arm,
+                    os.path.getsize(proof),
+                    hashlib.sha256(proof.read_bytes()).hexdigest(),
+                    hashlib.sha256(public.read_bytes()).hexdigest(),
+                    match.group(1),
+                    file=stream,
+                    sep=",",
+                    flush=True,
+                )
+
+
 def report(out):
     results = {}
     size = {}
     verify = {}
+    checked = {}
+    digests = {}
     for row in csv.reader((out / "runs.csv").open()):
         if not row:
             continue
@@ -85,6 +152,9 @@ def report(out):
             fields = row
         if row[0] == "FILE":
             size[tuple(row[1:4])] = int(row[4])
+            digests[tuple(row[1:4])] = row[5]
+        if row[0] == "CHECKED":
+            checked[tuple(row[1:4])] = row[4:]
         if row[0] == "ACCEPT":
             verify.setdefault(tuple(row[1:4]), []).append(float(row[4]))
         if row[0] == "LOAD":
@@ -96,10 +166,39 @@ def report(out):
             # can give a time that no trial achieved.
             record["bridge_outer"] = float(record["bridge"]) + float(record["outer"])
             record["gpu_total"] = sum(
-                float(value) for name, value in record.items() if name.startswith("gpu_")
+                float(value)
+                for name, value in record.items()
+                if name.startswith("gpu_")
             )
-            record["gpu_gram_bin1"] = float(record["gpu_gram"]) + float(record["gpu_bin1"])
+            record["gpu_gram_bin1"] = float(record["gpu_gram"]) + float(
+                record["gpu_bin1"]
+            )
             results.setdefault(tuple(row[1:4]), []).append(record)
+    expected = {
+        (work, str(k), arm) for k in arities for work in workloads for arm in arms
+    }
+    if any(set(records) != expected for records in (results, size, checked, verify)):
+        raise ValueError("incomplete run, standalone acceptance or tampering records")
+    for key in expected:
+        work, k, arm = key
+        if len(verify[key]) != 7:
+            raise ValueError(f"expected seven fresh verifier samples for {key}")
+        if [int(r["trial"]) for r in results[key]] != list(
+            range(1, len(results[key]) + 1)
+        ):
+            raise ValueError(f"incomplete or duplicate trials for {key}")
+        public = out / f"{k}-{work}.public"
+        proof = out / f"{k}-{work}.{arm}.proof"
+        n, digest, statement, rejected = checked[key]
+        if (
+            int(n) != os.path.getsize(proof)
+            or int(n) != size[key]
+            or digest != digests[key]
+            or digest != hashlib.sha256(proof.read_bytes()).hexdigest()
+            or statement != hashlib.sha256(public.read_bytes()).hexdigest()
+            or int(rejected) <= 0
+        ):
+            raise ValueError(f"invalid evidence for {key}")
     writer = csv.writer(sys.stdout, lineterminator="\n")
     cols = [
         "load",
@@ -146,9 +245,15 @@ def report(out):
             "total_min",
             "total_max",
             "records_per_s",
+            "rejected",
+            "proof_sha256",
+            "public_sha256",
+            "profile",
         ]
     )
-    for key in sorted(results, key=lambda k: (int(k[1]), workloads.index(k[0]), arms.index(k[2]))):
+    for key in sorted(
+        results, key=lambda k: (int(k[1]), workloads.index(k[0]), arms.index(k[2]))
+    ):
         rows = results[key]
         times = [float(r["total"]) for r in rows]
         count = 16384 if key[0] == "sha16" else 65536
@@ -159,15 +264,19 @@ def report(out):
                 *key,
                 size[key],
                 len(rows),
-                len(verify.get(key, [])),
-                f"{statistics.median(verify[key]):.5f}" if key in verify else "",
-                max(verify[key]) if key in verify else "",
-                sum(t >= 10 for t in verify[key]) if key in verify else "",
+                len(verify[key]),
+                f"{statistics.median(verify[key]):.5f}",
+                max(verify[key]),
+                sum(t >= 10 for t in verify[key]),
                 *(f"{statistics.median(float(r[c]) for r in rows):.4f}" for c in cols),
-                sum(t >= 8 for t in verify[key]) if key in verify else "",
+                sum(t >= 8 for t in verify[key]),
                 f"{min(times):.4f}",
                 f"{max(times):.4f}",
                 f"{count * 1000 / statistics.median(times):.1f}",
+                checked[key][-1],
+                digests[key],
+                checked[key][2],
+                "b4-q36-v5",
             ]
         )
 
@@ -176,23 +285,46 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("out", type=pathlib.Path)
     parser.add_argument(
-        "--trials", type=int, default=8, choices=range(1, 100), metavar="N"
+        "--trials", type=int, default=7, choices=range(1, 100), metavar="N"
     )
     parser.add_argument(
         "--kat", action="store_true", help="use deterministic test coins"
     )
-    parser.add_argument("--no-verify", action="store_true")
+    parser.add_argument("--backend", choices=("host", "gpu"), default="gpu")
     parser.add_argument(
+        "--no-verify",
+        action="store_true",
+        help="skip validation and reporting, collect only the selected timings",
+    )
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--tamper-only",
+        action="store_true",
+        help="run the tampering script on existing proof and public files",
+    )
+    mode.add_argument(
         "--report", action="store_true", help="read existing measurements only"
     )
-    parser.add_argument(
-        "--verify-only", action="store_true", help="append fresh process timings"
+    mode.add_argument(
+        "--verify-only",
+        action="store_true",
+        help="collect verifier timings on a prove-only run",
     )
     args = parser.parse_args()
+    if args.no_verify and (args.report or args.tamper_only):
+        parser.error("--no-verify needs a proving or verifier timing run")
     if args.verify_only:
+        with (args.out / "runs.csv").open() as existing:
+            if any(row and row[0] == "ACCEPT" for row in csv.reader(existing)):
+                parser.error(
+                    "verifier timings already present, use --tamper-only or --report"
+                )
         with (args.out / "runs.csv").open("a") as stream:
             verify_files(args.out, args.kat, stream)
-        args.report = True
-    if not args.report:
-        collect(args.out, args.trials, args.kat, not args.no_verify)
-    report(args.out)
+    elif not args.report and not args.tamper_only:
+        collect(args.out, args.trials, args.kat, not args.no_verify, args.backend)
+    if not args.no_verify:
+        if not args.report:
+            with (args.out / "runs.csv").open("a") as stream:
+                validate_files(args.out, args.kat, stream)
+        report(args.out)
