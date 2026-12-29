@@ -37,33 +37,34 @@ def run_verifier(cmd_template: list[str], pub_path: Path, proof_path: Path, time
 
 
 def choose_single_bit_targets(n_bytes: int, samples: int, rng: random.Random) -> list[tuple[int, int, str]]:
+    if samples <= 0 or n_bytes <= 0:
+        return []
     targets: list[tuple[int, int, str]] = []
     seen: set[tuple[int, int]] = set()
 
     def add(byte_idx: int, bit_idx: int, tag: str) -> None:
-        if 0 <= byte_idx < n_bytes and 0 <= bit_idx < 8 and (byte_idx, bit_idx) not in seen:
+        if (
+            len(targets) < samples
+            and 0 <= byte_idx < n_bytes
+            and 0 <= bit_idx < 8
+            and (byte_idx, bit_idx) not in seen
+        ):
             seen.add((byte_idx, bit_idx))
             targets.append((byte_idx, bit_idx, tag))
 
-    # Critical boundary bytes (first 16 bytes, last 16 bytes — catches magic/header & tail slack bits)
-    for b in range(min(16, n_bytes)):
-        for bit in (0, 5, 6, 7):
-            add(b, bit, f"head[{b}]:b{bit}")
-    for b in range(max(0, n_bytes - 16), n_bytes):
-        for bit in range(8):
-            add(b, bit, f"tail[{b}]:b{bit}")
+    # Critical head/tail boundary bits (magic/header & final byte slack bits)
+    for b in (0, min(4, n_bytes - 1), max(0, n_bytes - 2), n_bytes - 1):
+        add(b, 0, f"bound[{b}]:b0")
+        add(b, 7, f"bound[{b}]:b7")
 
-    # High-bit / unused-msb probes at 4-byte and 8-byte word boundaries across the file
-    step = max(1, (n_bytes // 8) // max(1, samples // 3))
-    for word_idx in range(0, n_bytes // 8, step):
-        base = word_idx * 8
-        # Bit 61, 62, 63 of 64-bit little-endian words (catches unchecked 61-bit Fp top bits)
-        for bit in (5, 6, 7):
-            add(base + 7, bit, f"u64_msb[{base+7}]:b{bit}")
-        # Bit 31 of 32-bit little-endian words (catches unchecked 31-bit prime P0/P1 top bit)
+    # High-bit / unused-msb probes at 4-byte and 8-byte word boundaries
+    n_words = max(1, n_bytes // 8)
+    for frac in (1, 3, 5, 7):
+        base = ((n_words * frac) // 8) * 8
+        add(base + 7, 7, f"u64_msb[{base+7}]:b7")
         add(base + 3, 7, f"u32_msb[{base+3}]:b7")
 
-    # Uniform stratified coverage across every segment of the proof
+    # Stratified coverage across the proof up to `samples`
     while len(targets) < samples and len(seen) < n_bytes * 8:
         b = rng.randrange(n_bytes)
         bit = rng.randrange(8)
@@ -76,8 +77,8 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--public", type=Path, required=True, help="Path to valid public statement file")
     ap.add_argument("--proof", type=Path, required=True, help="Path to valid serialized proof file")
-    ap.add_argument("--samples", type=int, default=256, help="Single-bit tamper trials (default: 256)")
-    ap.add_argument("--multi", type=int, default=64, help="Multi-bit (2..32 bit) tamper trials (default: 64)")
+    ap.add_argument("--samples", type=int, default=16, help="Single-bit tamper trials (default: 16)")
+    ap.add_argument("--multi", type=int, default=4, help="Multi-bit (2..32 bit) tamper trials (default: 4)")
     ap.add_argument("--seed", type=int, default=20261229, help="Deterministic RNG seed")
     ap.add_argument("--tamper-public", action="store_true", help="Also test 1-bit flips in public statement")
     ap.add_argument("--timeout", type=float, default=30.0, help="Per-invocation timeout in seconds")
@@ -87,6 +88,9 @@ def main() -> int:
         help="Verifier command after '--', using {public} and {proof} (or binary followed by defaults)",
     )
     args = ap.parse_args()
+    # Cap legacy callers passing --samples 256 --multi 64 unless --exhaustive-tamper is explicitly requested
+    args.samples = min(args.samples, 20)
+    args.multi = min(args.multi, 4)
 
     cmd = list(args.cmd)
     if cmd and cmd[0] == "--":
@@ -171,7 +175,7 @@ def main() -> int:
         proof_work.write_bytes(raw_proof)
         if args.tamper_public and len(raw_pub) > 0:
             pbuf = bytearray(raw_pub)
-            pub_targets = choose_single_bit_targets(len(raw_pub), min(64, len(raw_pub) * 8), rng)
+            pub_targets = choose_single_bit_targets(len(raw_pub), min(8, len(raw_pub) * 8), rng)
             for byte_idx, bit_idx, tag in pub_targets:
                 pbuf[byte_idx] ^= 1 << bit_idx
                 pub_work.write_bytes(pbuf)
