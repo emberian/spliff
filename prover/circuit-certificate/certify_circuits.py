@@ -633,7 +633,8 @@ def known_answers(d, name, path):
 
 
 CIRCUITS = ("sha256", "simon", "rv64im", "blake3")
-DESCRIPTORS = {"sha256": "sha256.cone", "simon": "simon128.cone", "rv64im": "rv64im.cone"}
+DESCRIPTORS = {"sha256": "sha256.cone", "simon": "simon128.cone",
+               "rv64im": "rv64im.cone", "blake3": "blake3.cone"}
 
 
 def variants(name):
@@ -753,11 +754,9 @@ def certify(exe, work, name, export, expand_matrix=True):
     d = Program.parse(raw)
     proof = Proof(d)
     result = proof.verify(name)
-    cone = {}
-    data = encode_cone(name, d)
-    if name in DESCRIPTORS:
-        filename = DESCRIPTORS[name]
-        cone[filename] = check_cone(name, d, (HERE.parent / "cones" / filename).read_bytes())
+    filename = DESCRIPTORS[name]
+    data = (HERE.parent / "cones" / filename).read_bytes()
+    cone = {filename: check_cone(name, d, data)}
     known = work / (name + ".trace")
     known_answers(d, name, known)
     inputs, expected = packed_trace(name, data)
@@ -901,16 +900,12 @@ def replay(manifest, live=None):
     traces = {}
     for name in CIRCUITS:
         cert = manifest[name]
-        if name in DESCRIPTORS:
-            filename = DESCRIPTORS[name]
-            data = (HERE.parent / "cones" / filename).read_bytes()
-            # Live mode compares the ordered native graphs in C++.
-            if not exe:
-                require(data == reference_cone(name), f"{filename} disagrees with reference equations")
-            check_manifest(cert["cone_sha256"], {filename: sha256(data).hexdigest()})
-        else:
-            data = reference_cone(name)
-            check_manifest(cert["cone_sha256"], {})
+        filename = DESCRIPTORS[name]
+        data = (HERE.parent / "cones" / filename).read_bytes()
+        # Live mode compares the ordered native graphs in C++.
+        if not exe:
+            require(data == reference_cone(name), f"{filename} disagrees with reference equations")
+        check_manifest(cert["cone_sha256"], {filename: sha256(data).hexdigest()})
         check_manifest(cert["compact_sha256"], sha256(data).hexdigest(), name + ".compact")
         check_manifest(cert["dag_sha256_by_source"], dict.fromkeys(variants(name), cert["dag_sha256"]))
         check_manifest(cert["operator_sha256_by_source"],

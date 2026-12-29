@@ -1,8 +1,8 @@
 # Circuit certificate
 
 The certificate compares 59,712 ordered rows, their signed operands, the input
-ties and the output wires. The three [Lean descriptors](../cones) are checked
-byte for byte. BLAKE3 has no Lean descriptor in this tree.
+ties and the output wires. All four [Lean descriptors](../cones) are checked
+byte for byte against the native graphs.
 
 | Computation | Rows | Native comparisons |
 |---|---:|---|
@@ -28,6 +28,13 @@ cache=$(mktemp -d)
 python3 -B certify_circuits.py --live "$cache"
 time python3 -B certify_circuits.py --live "$cache"
 ```
+
+[The BLAKE3 circuit](../../lean/Spliff/Blake3.lean) takes a 256-bit chaining
+value and a full 64-byte message block, with counter zero and flags
+`CHUNK_START | CHUNK_END | ROOT`. It returns the first 256 output bits.
+The emitter checks the [official 64-byte test vector](https://github.com/BLAKE3-team/BLAKE3/blob/master/test_vectors/test_vectors.json).
+To regenerate BLAKE3, SHA-256 and SIMON from the repository root, run
+`(cd lean && lake exe emit-cone --out-dir ../prover/cones)`.
 
 For BLAKE3 the checker specializes the 256 IV inputs, matches each SemVM
 gate by its input wires, and accounts for the rotated XOR row order. It

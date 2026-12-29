@@ -1,4 +1,4 @@
-import Spliff.Circuits
+import Spliff.Blake3
 open Spliff.Circuits PositiveConeGram.TopLevel
 
 namespace Emit
@@ -57,3 +57,9 @@ def main (args : List String) : IO Unit := do
   Emit.check empty (evalSha256Pure "") 32
   Emit.require (Emit.encode "sha256" empty.2 == Emit.encode "sha256" sha.2) "input-dependent bytes"
   Emit.emit dir "simon128" "simon" (simonRun plain) cipher 64
+  let blake := blake3Run blake3KatInput
+  Emit.emit dir "blake3" "blake3" blake blake3KatHash 32
+  let zero := blake3Run (fun _ => false)
+  Emit.check zero (blake3Reference (fun _ => false)) 32
+  Emit.require (Emit.encode "blake3" zero.2 == Emit.encode "blake3" blake.2)
+    "input-dependent BLAKE3 bytes"
