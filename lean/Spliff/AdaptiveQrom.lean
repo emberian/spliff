@@ -2,12 +2,12 @@ import PositiveConeGram.Reduction
 import Spliff.LeafSumcheck
 
 /-!
-Finite public coins, state restoration and a conditional quantum reduction.
+Finite public coins, state restoration and quantum oracle reductions.
 
 The classical experiment is a tree of uniform draws. Equal values can occur
 on different elementary outcomes (the two zero encodings in Bin1). A tape
 has weight the reciprocal product of the branching factors along that tape.
-The quantum experiment uses exact rational coordinates in a real basis.
+The quantum experiment uses exact Gaussian rational amplitudes.
 
 The concrete game tracks discrepancies under canonical openings. It gives
 an upper bound by allowing arbitrary authenticated changes of subcube data
@@ -17,9 +17,10 @@ Fin Q36, so its native challenges require a separate field reduction before
 using the Fp3 rate here. The game with fresh = true includes the random
 bilinear mixer. With fresh = false, faithful mixing is a condition.
 
-The quantum result is a finite transition lemma, conditional on Local.
-The last theorem displays the verification, switching, collapsing and
-single-fork assumptions explicitly. It does not construct those reductions.
+All oracle registers are finite. We sum over the entire function space.
+The compressed analysis keeps one orthogonal decomposition per address.
+The reprogramming simulator includes both query measurements and the
+terminal output branch. Cryptographic advantages are kept separate.
 -/
 
 namespace Spliff.AdaptiveQrom
@@ -1200,29 +1201,14 @@ theorem spliff_concrete_rbr_state_function_and_bound
   exact ⟨s,win,Rat.le_trans budget cap⟩
 
 
-/-! Finite real amplitudes represented by rationals. The index includes
-both the database and the adversary's workspace. -/
+/-! Finite Hilbert spaces over the Gaussian rationals. -/
 
 namespace Quantum
-
-abbrev Wave (Ω : Type) := Ω → Rat
-
-def mass (l : List α) (f : Wave α) := (l.map fun x => f x * f x).sum
-def mark (b : α → Bool) (f : Wave α) : Wave α := fun x => if b x then f x else 0
-def combine (xs : List β) (f : β → Wave α) : Wave α := fun y => (xs.map fun x => f x y).sum
 
 private theorem sq (x : Rat) : 0 ≤ x * x := by
   rcases Rat.nonneg_total x with h | h
   · exact Rat.mul_nonneg h h
   · simpa only [Rat.neg_mul, Rat.mul_neg, Rat.neg_neg] using Rat.mul_nonneg h h
-
-theorem mark_le (l : List α) (b : α → Bool) (f : Wave α) :
-    mass l (mark b f) ≤ mass l f := by
-  apply rsum_le
-  intro x _
-  cases h : b x
-  · simpa only [mark,h,Bool.false_eq_true,↓reduceIte,Rat.zero_mul] using sq (f x)
-  · exact (show _ from by simp only [mark,h,↓reduceIte]; exact Rat.le_refl)
 
 private theorem swap (l : List α) (xs : List β) (f : α → β → Rat) :
     (l.map fun y => (xs.map (f y)).sum).sum =
@@ -1252,430 +1238,1766 @@ theorem cauchy (xs : List β) (f : β → Rat) :
     simp only [List.map_cons, List.sum_cons, List.length_cons, Rat.natCast_add, Rat.natCast_ofNat]
     grind only
 
-private theorem combine_cap (l : List α) (xs : List β) (f : β → Wave α)
-    (e : Rat) (h : ∀ x ∈ xs, mass l (f x) ≤ e) :
-    mass l (combine xs f) ≤ (xs.length : Rat)^2 * e := by
-  refine Rat.le_trans (rsum_le l _ _ (fun y _ => cauchy xs (fun x => f x y))) ?_
-  rw [rsum_mul, swap l xs (fun y x => f x y * f x y)]
-  have bd := rsum_le xs (fun x => mass l (f x)) (fun _ => e) h
-  rw [rsum_const] at bd
-  rw [Rat.pow_succ, Rat.pow_one, Rat.mul_assoc]
-  exact Rat.mul_le_mul_of_nonneg_left bd Rat.natCast_nonneg
+variable {γ W X : Type} {N : Nat}
 
-def dot (l : List α) (f g : Wave α) := (l.map fun y => f y * g y).sum
-
-private theorem pythagoras (l : List α) (f g : Wave α) (h : dot l f g = 0) :
-    mass l (fun y => f y + g y) = mass l f + mass l g := by
-  have eq (y : α) : (f y+g y)*(f y+g y) =
-      (f y*f y+g y*g y) + 2*(f y*g y) := by grind only
-  unfold dot at h
-  simp only [mass, eq, rsum_add, rsum_mul, h, Rat.mul_zero, Rat.add_zero]
-
-private theorem dot_combine (l : List α) (xs : List β) (f : Wave α) (g : β → Wave α) :
-    dot l f (combine xs g) = (xs.map fun x => dot l f (g x)).sum := by
-  unfold dot combine
-  simp only [← rsum_mul]
-  exact swap l xs (fun y x => f y * g x y)
-
-private theorem orth_sum (l : List α) (xs : List β) (nd : xs.Nodup) (f : β → Wave α)
-    (orth : ∀ x y, x ≠ y → dot l (f x) (f y) = 0) :
-    mass l (combine xs f) = (xs.map fun x => mass l (f x)).sum := by
+private theorem flat (xs : List α) (g : α → List β) (f : β → Rat) :
+    ((xs.flatMap g).map f).sum = (xs.map fun x => ((g x).map f).sum).sum := by
   induction xs with
-  | nil => simp only [mass,combine,List.map_nil,List.sum_nil,Rat.mul_zero,rsum_const]
-  | cons x xs ih =>
-    obtain ⟨n,nd'⟩ := List.nodup_cons.mp nd
-    have h : dot l (f x) (combine xs f) = 0 := by
-      rw [dot_combine, List.map_congr_left (g := fun _ => (0:Rat))
-        (fun y hy => orth x y (fun eq => n (eq ▸ hy))), rsum_const, Rat.mul_zero]
-    rw [List.map_cons, List.sum_cons, ← ih nd', ← pythagoras l _ _ h]
-    rfl
+  | nil => rfl
+  | cons _ _ ih => simp only [List.flatMap_cons, List.map_append, List.sum_append,
+      List.map_cons, List.sum_cons, ih]
 
-private theorem scale_mass (l : List α) (c : Rat) (f : Wave α) :
-    mass l (fun y => c*f y) = (c*c) * mass l f := by
-  unfold mass
-  rw [← rsum_mul]
-  apply congrArg List.sum
-  exact List.map_congr_left fun _ _ => by grind only
+private theorem sum_nn (l : List α) (f : α → Rat) (h : ∀ x, 0 ≤ f x) :
+    0 ≤ (l.map f).sum := by
+  simpa only [rsum_const, Rat.mul_zero] using
+    rsum_le l (fun _ => 0) f (fun x _ => h x)
 
-private theorem scale_dot (l : List α) (c d : Rat) (f g : Wave α) (h : dot l f g = 0) :
-    dot l (fun y => c*f y) (fun y => d*g y) = 0 := by
-  have eq (y : α) : c*f y*(d*g y) = (c*d)*(f y*g y) := by grind only
-  unfold dot at *
-  simp only [eq, rsum_mul, h, Rat.mul_zero]
+private theorem term_le (l : List α) (f : α → Rat) (h : ∀ x, 0 ≤ f x) (x : α) (hx : x ∈ l) :
+    f x ≤ (l.map f).sum := by
+  induction l with
+  | nil => contradiction
+  | cons y l ih =>
+    rw [List.map_cons, List.sum_cons]
+    rcases List.mem_cons.mp hx with rfl | hx
+    · simpa only [Rat.add_zero] using plus (Rat.le_refl (a := f x)) (sum_nn l f h)
+    · simpa only [Rat.zero_add] using plus (h y) (ih hx)
 
+private theorem avg_mul (l : List α) (c : Rat) (f : α → Rat) :
+    avg l (fun x => c * f x) = c * avg l f := by
+  rw [avg, rsum_mul, avg, Rat.div_def, Rat.div_def, Rat.mul_assoc]
 
-abbrev Address (P : RBRProtocol) := P.Trace × P.Msg
-abbrev Database (P : RBRProtocol) := Address P → Option P.Ch
+private theorem avg_sum (l : List α) (t : List β) (f : α → β → Rat) :
+    avg l (fun x => (t.map (f x)).sum) = (t.map fun y => avg l (fun x => f x y)).sum := by
+  induction t with
+  | nil => simp [avg, rsum_const, Rat.div_def]
+  | cons y t ih => simp only [List.map_cons, List.sum_cons, avg_add, ih]
 
-def hit (a : Address P) (v : Option P.Ch) : Bool :=
-  match v with
-  | none => false
-  | some z => decide (a.1.length < P.r) && P.doomed a.1 && P.escape a.1 a.2 z
+private theorem avg_swap (l : List α) (t : List β) (f : α → β → Rat) :
+    avg l (fun x => avg t (f x)) = avg t (fun y => avg l (fun x => f x y)) := by
+  simp only [avg, Rat.div_def, Rat.mul_comm _ (_ : Rat)⁻¹, rsum_mul]
+  rw [swap l t f, ← Rat.mul_assoc, Rat.mul_comm _ (_ : Rat)⁻¹, Rat.mul_assoc]
 
-open Classical in
-noncomputable def flagged (db : α → Database P) (x : α) : Bool :=
-  decide (∃ a, hit a (db x a) = true)
+private theorem single [DecidableEq α] (l : List α) (nd : l.Nodup) (x : α) (hx : x ∈ l)
+    (c : Rat) : (l.map fun y => if y = x then c else 0).sum = c := by
+  induction l with
+  | nil => contradiction
+  | cons y ys ih =>
+    obtain ⟨n,d⟩ := List.nodup_cons.mp nd
+    rw [List.map_cons,List.sum_cons]
+    by_cases eq : y = x
+    · subst y
+      rw [ite_eq_left rfl, List.map_congr_left (g := fun _ => (0:Rat))
+        (fun z hz => ite_eq_right (fun e : z = x => n (e ▸ hz))), rsum_const, Rat.mul_zero, Rat.add_zero]
+    · rw [ite_eq_right eq, Rat.zero_add, ih d ((List.mem_cons.mp hx).resolve_left (Ne.symm eq))]
 
-def act (l : List α) (k : α → Wave α) (ψ : Wave α) :=
-  combine l fun x y => ψ x * k x y
-
-def Orthogonal (l : List α) (k : α → Wave α) : Prop :=
-  ∀ ψ, mass l (act l k ψ) = mass l ψ
-
-structure Query (P : RBRProtocol) (Ω : Type) where
-  work : Ω → Wave Ω
-  ask : Ω → Address P
-  col : Ω → Wave Ω
-
-variable {db : α → Database P} {l : List α} {allowed : Nat → Prop}
-
-noncomputable def leak (db : α → Database P) (q : Query P α) (x : α) : Wave α :=
-  fun y => if flagged db x then 0 else mark (flagged db) (q.col x) y
-
-/-- Per-basis sampling on the addressed cell, and no change elsewhere.
-The final line is an additional coherence condition on projected columns.
-Ordinary unitarity alone does not imply it. A fresh write retaining the
-input label in a private register has disjoint projected supports. -/
-def Local (l : List α) (db : α → Database P) (allowed : Nat → Prop)
-    (q : Query P α) : Prop :=
-  Orthogonal l q.work ∧ Orthogonal l q.col ∧
-  (∀ ψ, act l q.work (mark (flagged db) ψ) = mark (flagged db) (act l q.work ψ)) ∧
-  (∀ x y, q.col x y ≠ 0 → ∀ a, a ≠ q.ask x → db y a = db x a) ∧
-  (∀ x, flagged db x = false →
-    let a := q.ask x
-    a.1.length < P.r → P.Doomed a.1 →
-      allowed a.1.length ∧
-      mass l (mark (fun y => hit a (db y a)) (q.col x)) ≤
-        avg (P.coins a.1.length) (fun z => bit (P.escape a.1 a.2 z))) ∧
-  (∀ x y, x ≠ y → dot l (leak db q x) (leak db q y) = 0)
-
-/-- A sufficient structural condition for the projected orthogonality
-in Local. On newly flagged outputs the input label can be read back.
-The requirement is only on transitions across the two subspaces. -/
-theorem retained_label (l : List α) (db : α → Database P) (q : Query P α)
-    (read : α → α)
-    (kept : ∀ x y, flagged db x = false → flagged db y = true →
-      q.col x y ≠ 0 → read y = x) :
-    ∀ x y, x ≠ y → dot l (leak db q x) (leak db q y) = 0 := by
-  have label (x z : α) (nz : leak db q x z ≠ 0) : read z = x := by
-    cases hx : flagged db x <;> cases hz : flagged db z <;>
-      simp [leak,mark,hx,hz] at nz
-    exact kept x z hx hz nz
-  intro x y ne
-  have disjoint (z : α) : leak db q x z * leak db q y z = 0 := by
-    by_cases h : leak db q x z = 0
-    · rw [h,Rat.zero_mul]
-    by_cases h' : leak db q y z = 0
-    · rw [h',Rat.mul_zero]
-    exact False.elim (ne ((label x z h).symm.trans (label y z h')))
-  simp only [dot, disjoint, rsum_const, Rat.mul_zero]
-
-theorem basis_escape (s : P.Sound) (e : Rat) (he : 0 ≤ e)
-    (cap : ∀ i, i < P.r → allowed i → P.eps i ≤ e) (q : Query P α)
-    (ok : Local l db allowed q) (x : α) : mass l (leak db q x) ≤ e := by
+private theorem reindex (l : List α) (nd : l.Nodup) (full : ∀ x, x ∈ l)
+    (u v : α → α) (vu : ∀ x, v (u x) = x) (uv : ∀ x, u (v x) = x) (f : α → Rat) :
+    (l.map fun x => f (u x)).sum = (l.map f).sum := by
   classical
-  obtain ⟨_,_,_,change,sample,_⟩ := ok
-  by_cases zero : ∀ y, leak db q x y = 0
-  · simp only [mass,zero,rsum_const,Rat.mul_zero]
-    exact he
-  have cause (y : α) (hy : leak db q x y ≠ 0) :
-      flagged db x = false ∧ hit (q.ask x) (db y (q.ask x)) = true := by
-    have fx : flagged db x = false := by
-      cases h : flagged db x
-      · rfl
-      · simp [leak,h] at hy
-    have fy : flagged db y = true := by
-      cases h : flagged db y
-      · simp [leak,mark,h] at hy
-      · rfl
-    have non : q.col x y ≠ 0 := by simpa [leak,fx,mark,fy] using hy
-    obtain ⟨a,ha⟩ := of_decide_eq_true fy
-    refine ⟨fx,?_⟩
-    by_cases same : a = q.ask x
-    · exact same ▸ ha
-    rw [change x y non a same] at ha
-    have : flagged db x = true := decide_eq_true ⟨a,ha⟩
-    rw [fx] at this
-    contradiction
-  obtain ⟨y,hy⟩ := Classical.not_forall.mp zero
-  obtain ⟨fx,hcell⟩ := cause y hy
-  let a := q.ask x
-  have valid : a.1.length < P.r ∧ P.Doomed a.1 := by
-    change hit a (db y a) = true at hcell
-    cases h : db y a with
-    | none => rw [h] at hcell; contradiction
-    | some z =>
-      rw [h] at hcell
-      obtain ⟨h1,h2⟩ := Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp hcell).1
-      exact ⟨of_decide_eq_true h1,h2⟩
-  obtain ⟨eligible,bnd⟩ := sample x fx valid.1 valid.2
-  refine Rat.le_trans ?_ (Rat.le_trans bnd (Rat.le_trans ?_ (cap _ valid.1 eligible)))
-  · apply rsum_le
-    intro z _
-    by_cases hz : leak db q x z = 0
-    · rw [hz,Rat.zero_mul]; exact sq _
-    · have fz : flagged db z = true := decide_eq_true ⟨_,(cause z hz).2⟩
-      simp only [leak,fx,mark,fz,(cause z hz).2,↓reduceIte,Bool.false_eq_true]
-      exact Rat.le_refl
-  · rw [avg, indicator_sum, RBRProtocol.eps, Rat.div_def, Rat.div_def]
-    exact Rat.mul_le_mul_of_nonneg_right (Rat.natCast_le_natCast.mpr (s.sparse a.1 a.2 valid.1 valid.2))
-      (Rat.le_of_lt (Rat.inv_pos.mpr (Rat.natCast_pos.mpr (P.positive _ valid.1))))
+  let g := fun x y => if y = u x then f (u x) else 0
+  have col (y : α) : (l.map fun x => g x y).sum = f y := by
+    rw [← single l nd (v y) (full _) (f y)]
+    apply congrArg List.sum
+    apply List.map_congr_left
+    intro x _
+    by_cases e : x = v y
+    · simp [g,e,uv]
+    · exact (ite_eq_right (fun h : y = u x => e (by rw [h,vu]))).trans (ite_eq_right e).symm
+  have row (x : α) : (l.map (g x)).sum = f (u x) := single l nd _ (full _) _
+  simpa only [row,col] using swap l l g
 
-theorem coherent_escape (nd : l.Nodup) (s : P.Sound) (e : Rat) (he : 0 ≤ e)
-    (cap : ∀ i, i < P.r → allowed i → P.eps i ≤ e) (q : Query P α)
-    (ok : Local l db allowed q) (ψ : Wave α) (norm : mass l ψ ≤ 1) :
-    mass l (act l (leak db q) ψ) ≤ e := by
-  have orth := ok.2.2.2.2.2
-  unfold act
-  rw [orth_sum l l nd _ (fun x y ne => scale_dot l (ψ x) (ψ y) _ _ (orth x y ne))]
-  have lim := Rat.mul_le_mul_of_nonneg_left norm he
-  rw [Rat.mul_one] at lim
-  refine Rat.le_trans ?_ lim
-  rw [mass, ← rsum_mul]
-  apply rsum_le
-  intro x _
-  rw [scale_mass, Rat.mul_comm]
-  exact Rat.mul_le_mul_of_nonneg_right (basis_escape s e he cap q ok x) (sq _)
+structure ComplexQ where
+  re : Rat
+  im : Rat
+  deriving DecidableEq
 
+namespace ComplexQ
 
-def turn (l : List α) (q : Query P α) (ψ : Wave α) := act l q.col (act l q.work ψ)
+instance : Zero ComplexQ := ⟨⟨0,0⟩⟩
+instance : Add ComplexQ := ⟨fun z w => ⟨z.re + w.re,z.im + w.im⟩⟩
+instance : Neg ComplexQ := ⟨fun z => ⟨-z.re,-z.im⟩⟩
+instance : Sub ComplexQ := ⟨fun z w => ⟨z.re - w.re,z.im - w.im⟩⟩
+instance : Mul ComplexQ := ⟨fun z w =>
+  ⟨z.re*w.re - z.im*w.im,z.re*w.im + z.im*w.re⟩⟩
 
-/-- Reverse chronological order, with the most recent query at the head. -/
-def run (l : List α) (ψ : Wave α) : List (Query P α) → Wave α
-  | [] => ψ
-  | q::qs => turn l q (run l ψ qs)
+def conj (z : ComplexQ) : ComplexQ := ⟨z.re,-z.im⟩
+def scale (c : Rat) (z : ComplexQ) : ComplexQ := ⟨c*z.re,c*z.im⟩
+def normSq (z : ComplexQ) := z.re*z.re + z.im*z.im
 
-private theorem act_add (l : List α) (k : α → Wave α) (u v : Wave α) :
-    act l k (fun x => u x + v x) = fun y => act l k u y + act l k v y := by
-  funext y
-  simp only [act, combine, Rat.add_mul, rsum_add]
+@[ext] theorem ext {z w : ComplexQ} (h : z.re = w.re) (k : z.im = w.im) : z = w := by
+  cases z; cases w; simp_all
 
-private theorem act_zero (l : List α) (k : α → Wave α) :
-    act l k (fun _ => 0) = fun _ => 0 := by
-  funext y
-  simp only [act,combine,Rat.zero_mul,rsum_const,Rat.mul_zero]
+@[simp] theorem re_add (z w : ComplexQ) : (z+w).re = z.re+w.re := rfl
+@[simp] theorem im_add (z w : ComplexQ) : (z+w).im = z.im+w.im := rfl
+@[simp] theorem re_sub (z w : ComplexQ) : (z-w).re = z.re-w.re := rfl
+@[simp] theorem im_sub (z w : ComplexQ) : (z-w).im = z.im-w.im := rfl
+@[simp] theorem re_neg (z : ComplexQ) : (-z).re = -z.re := rfl
+@[simp] theorem im_neg (z : ComplexQ) : (-z).im = -z.im := rfl
+@[simp] theorem re_zero : (0 : ComplexQ).re = 0 := rfl
+@[simp] theorem im_zero : (0 : ComplexQ).im = 0 := rfl
+@[simp] theorem norm_zero : normSq 0 = 0 := by simp [normSq,Rat.add_zero]
+@[simp] theorem norm_neg (z : ComplexQ) : normSq (-z) = normSq z := by
+  simp [normSq, Rat.neg_mul, Rat.mul_neg]
+theorem nn (z : ComplexQ) : 0 ≤ normSq z := Rat.add_nonneg (sq _) (sq _)
+theorem eq_zero {z : ComplexQ} (h : normSq z ≤ 0) : z = 0 := by
+  have a := sq z.re
+  have b := sq z.im
+  have aux {r : Rat} (p : 0 ≤ r*r) (q : r*r ≤ 0) :=
+    (Rat.mul_eq_zero.mp (Rat.le_antisymm q p)).elim id id
+  unfold normSq at h
+  exact ext (aux a (by grind only)) (aux b (by grind only))
 
-private theorem propagate (l : List α) (q : Query P α) (b : α → Bool)
-    (xs : List (Wave α)) :
-    mark b (turn l q (combine xs id)) =
-      combine (xs.map fun v => mark b (turn l q v)) id := by
-  induction xs with
+def sum (l : List α) (f : α → ComplexQ) : ComplexQ :=
+  ⟨(l.map fun x => (f x).re).sum, (l.map fun x => (f x).im).sum⟩
+def mean (l : List α) (f : α → ComplexQ) : ComplexQ :=
+  scale (l.length : Rat)⁻¹ (sum l f)
+
+theorem mean_const {l : List α} (pos : 0 < l.length) (z : ComplexQ) :
+    mean l (fun _ => z) = z := by
+  have eq (r : Rat) : (l.length : Rat)⁻¹ * (l.map fun _ => r).sum = r := by
+    rw [Rat.mul_comm, ← Rat.div_def]
+    exact avg_const pos _
+  exact ext (eq _) (eq _)
+
+theorem mean_sub (l : List α) (f g : α → ComplexQ) :
+    mean l (fun x => f x - g x) = mean l f - mean l g := by
+  have eq (p q : α → Rat) : (l.map fun x => p x - q x).sum =
+      (l.map p).sum - (l.map q).sum := by
+    induction l with
+    | nil => simp [Rat.sub_eq_add_neg, Rat.add_zero]
+    | cons _ _ ih => simp only [List.map_cons,List.sum_cons,ih]; grind only
+  apply ext <;> simp only [mean, scale, sum, re_sub, im_sub, eq] <;> grind only
+
+theorem cauchy_sum (l : List α) (f : α → ComplexQ) :
+    normSq (sum l f) ≤ l.length * (l.map fun x => normSq (f x)).sum := by
+  simp only [normSq,sum,rsum_add,Rat.mul_add]
+  exact plus (cauchy l _) (cauchy l _)
+
+end ComplexQ
+
+abbrev Ket (S : Type) := S → ComplexQ
+open ComplexQ
+
+def inner (l : List α) (u v : Ket α) := ComplexQ.sum l fun x => conj (u x) * v x
+def normSqVec (l : List α) (v : Ket α) := (l.map fun x => normSq (v x)).sum
+def normSqOn (l : List α) (p : α → Bool) (v : Ket α) :=
+  (l.map fun x => if p x then normSq (v x) else 0).sum
+
+theorem complex_cauchy_schwarz (l : List α) (t : List β) (v : β → Ket α) :
+    normSqVec l (fun x => ComplexQ.sum t fun i => v i x) ≤
+    t.length * (t.map fun i => normSqVec l (v i)).sum := by
+  refine Rat.le_trans (rsum_le l _ _ (fun x _ => cauchy_sum t (fun i => v i x))) ?_
+  rw [rsum_mul, swap l t (fun x i => normSq (v i x))]
+  exact Rat.le_refl
+
+def IsUnitary (l : List α) (U : Ket α → Ket α) : Prop :=
+  ∀ u v, inner l (U u) (U v) = inner l u v
+
+private def dot (l : List α) (u v : Ket α) :=
+  (l.map fun x => (u x).re * (v x).re + (u x).im * (v x).im).sum
+
+private theorem IsUnitary.dot_eq {l : List α} {U : Ket α → Ket α} (h : IsUnitary l U)
+    (u v : Ket α) : dot l (U u) (U v) = dot l u v := by
+  have e := congrArg ComplexQ.re (h u v)
+  change (l.map fun x => (U u x).re*(U v x).re - (-(U u x).im)*(U v x).im).sum =
+    (l.map fun x => (u x).re*(v x).re - (-(u x).im)*(v x).im).sum at e
+  simpa only [dot, Rat.neg_mul, Rat.sub_eq_add_neg, Rat.neg_neg] using e
+
+theorem IsUnitary.norm {l : List α} {U : Ket α → Ket α} (h : IsUnitary l U)
+    (u : Ket α) : normSqVec l (U u) = normSqVec l u := h.dot_eq u u
+
+private theorem dot_comm (l : List α) (u v : Ket α) : dot l u v = dot l v u := by
+  unfold dot
+  exact congrArg List.sum (List.map_congr_left fun _ _ => by rw [Rat.mul_comm,Rat.mul_comm (u _).im])
+
+private theorem dot_add (l : List α) (u v w : Ket α) :
+    dot l u (fun x => v x + w x) = dot l u v + dot l u w := by
+  simp only [dot,re_add,im_add,Rat.mul_add,rsum_add]
+  grind only
+
+private theorem dot_scale (l : List α) (u v : Ket α) (c : Rat) :
+    dot l u (fun x => scale c (v x)) = c * dot l u v := by
+  unfold dot scale
+  rw [← rsum_mul]
+  exact congrArg List.sum (List.map_congr_left fun _ _ => by grind only)
+
+private theorem dot_ext (l : List α) (full : ∀ x, x ∈ l) (u v : Ket α)
+    (h : dot l u u = dot l u v) (k : dot l v u = dot l v v) : u = v := by
+  have eq : normSqVec l (fun x => u x - v x) = 0 := by
+    have d (x : α) : normSq (u x - v x) =
+        normSq (u x) + normSq (v x) + (-2)*((u x).re*(v x).re + (u x).im*(v x).im) := by
+      simp only [normSq, re_sub, im_sub]; grind only
+    simp only [normSqVec,d,rsum_add,rsum_mul]
+    rw [← rsum_add l (fun x => (u x).re*(v x).re)]
+    change dot l u u + dot l v v + -2 * dot l u v = _
+    rw [h,← k,dot_comm l v u]
+    grind only
+  funext x
+  have hz := ComplexQ.eq_zero (Rat.le_trans (term_le l (fun y => normSq (u y-v y))
+    (fun _ => nn _) x (full x)) (show normSqVec l (fun x => u x - v x) ≤ 0 by rw [eq]; exact Rat.le_refl))
+  apply ext
+  · have := congrArg ComplexQ.re hz; simp only [re_sub,re_zero] at this; grind only
+  · have := congrArg ComplexQ.im hz; simp only [im_sub,im_zero] at this; grind only
+
+theorem IsUnitary.add {l : List α} {U : Ket α → Ket α} (h : IsUnitary l U)
+    (full : ∀ x, x ∈ l) (u v : Ket α) :
+    U (fun x => u x + v x) = fun x => U u x + U v x := by
+  apply dot_ext l full
+  · simp only [h.dot_eq,dot_add]
+  · rw [dot_add, dot_comm _ _ (U _), dot_comm _ _ (U u), dot_comm _ _ (U v)]
+    simp only [dot_add,h.dot_eq]
+    rw [dot_comm l _ u, dot_comm l (fun x => u x + v x) v, dot_add,dot_add]
+
+theorem IsUnitary.smul {l : List α} {U : Ket α → Ket α} (h : IsUnitary l U)
+    (full : ∀ x, x ∈ l) (c : Rat) (u : Ket α) :
+    U (fun x => scale c (u x)) = fun x => scale c (U u x) := by
+  apply dot_ext l full
+  · simp only [h.dot_eq,dot_scale]
+  · rw [dot_scale, dot_comm _ _ (U _), dot_comm _ _ (U u), dot_scale, dot_scale,
+      h.dot_eq, h.dot_eq, dot_comm, dot_scale]
+
+private theorem IsUnitary.zero {l : List α} {U : Ket α → Ket α} (h : IsUnitary l U)
+    (full : ∀ x, x ∈ l) : U (fun _ => 0) = fun _ => 0 := by
+  simpa only [scale,Rat.zero_mul,show ComplexQ.mk 0 0 = 0 from rfl] using
+    h.smul full 0 (fun _ => 0)
+
+private theorem IsUnitary.map_sum {l : List α} {U : Ket α → Ket α} (h : IsUnitary l U)
+    (full : ∀ x, x ∈ l) (t : List β) (v : β → Ket α) :
+    U (fun x => ComplexQ.sum t fun i => v i x) = fun x => ComplexQ.sum t fun i => U (v i) x := by
+  induction t with
+  | nil => exact h.zero full
+  | cons i t ih =>
+    change U (fun x => v i x + ComplexQ.sum t fun j => v j x) =
+      fun x => U (v i) x + ComplexQ.sum t fun j => U (v j) x
+    rw [h.add full, ih]
+
+theorem IsUnitary.map_mean {l : List α} {U : Ket α → Ket α} (h : IsUnitary l U)
+    (full : ∀ x, x ∈ l) (t : List β) (v : β → Ket α) :
+    U (fun x => mean t fun i => v i x) = fun x => mean t fun i => U (v i) x := by
+  unfold mean
+  rw [h.smul full, h.map_sum full]
+
+theorem IsUnitary.sub {l : List α} {U : Ket α → Ket α} (h : IsUnitary l U)
+    (full : ∀ x, x ∈ l) (u v : Ket α) :
+    U (fun x => u x - v x) = fun x => U u x - U v x := by
+  have d (x y : ComplexQ) : x-y = x + scale (-1) y := by
+    apply ext <;> simp [scale, Rat.sub_eq_add_neg, Rat.neg_mul]
+  simp only [d, h.add full, h.smul full]
+
+/-- A complete finite basis, with no repeated states. -/
+class Register (S : Type) where
+  elems : List S
+  nodup : elems.Nodup
+  full : ∀ x, x ∈ elems
+
+def enum (S : Type) [Register S] := Register.elems (S := S)
+
+instance : Register (Fin N) := ⟨List.finRange N, List.nodup_finRange _, List.mem_finRange⟩
+
+instance [Register α] [Register β] : Register (α × β) where
+  elems := (enum α).flatMap fun a => (enum β).map (Prod.mk a)
+  nodup := pair_nd Register.nodup Register.nodup Prod.mk (fun _ _ _ _ h => Prod.mk.inj h)
+  full := fun ⟨x,y⟩ => List.mem_flatMap.mpr
+    ⟨x,Register.full _,List.mem_map.mpr ⟨y,Register.full _,rfl⟩⟩
+
+private theorem sum_pair [Register α] [Register β] (f : α × β → Rat) :
+    ((enum (α × β)).map f).sum =
+    ((enum α).map fun a => ((enum β).map fun b => f (a,b)).sum).sum := by
+  change (((enum α).flatMap fun a => (enum β).map (Prod.mk a)).map f).sum = _
+  simp only [flat,List.map_map,Function.comp_def]
+
+abbrev Basis (W X : Type) (N : Nat) := W × X × Fin N
+abbrev Oracle (X : Type) (N : Nat) := X → Fin N
+abbrev State (W X : Type) (N : Nat) := Ket (Basis W X N)
+
+private theorem sub_add (a b : Fin N) : a - b + b = a := by
+  apply Fin.ext
+  rw [Fin.val_add, Fin.val_sub, Nat.mod_add_mod,
+    show N - b.val + a.val + b.val = N + a.val by omega, Nat.add_mod_left, Nat.mod_eq_of_lt a.isLt]
+
+private theorem add_sub (a b : Fin N) : a + b - b = a := by
+  apply Fin.ext
+  rw [Fin.val_sub, Fin.val_add, Nat.add_mod_mod,
+    show N - b.val + (a.val + b.val) = N + a.val by omega, Nat.add_mod_left, Nat.mod_eq_of_lt a.isLt]
+
+private theorem reflect_fin (a b : Fin N) : a - (a - b) = b := by
+  have e : a - b + b = b + (a - b) := Fin.ext (by rw [Fin.val_add,Fin.val_add,Nat.add_comm])
+  exact (congrArg (fun y => y - (a-b)) ((sub_add a b).symm.trans e)).trans (add_sub _ _)
+
+private theorem shift_sum (z : Fin N) (f : Fin N → Rat) :
+    ((enum (Fin N)).map fun y => f (y-z)).sum = ((enum (Fin N)).map f).sum :=
+  reindex _ Register.nodup Register.full (· - z) (· + z) (fun _ => sub_add _ _) (fun _ => add_sub _ _) f
+
+/-- The pullback of the permutation (w,x,y) ↦ (w,x,y + H x) modulo N. -/
+def qromOracle (H : Oracle X N) (ψ : State W X N) : State W X N :=
+  fun s => ψ (s.1,s.2.1,s.2.2 - H s.2.1)
+
+theorem qromOracle_basis (H : Oracle X N) (ψ : State W X N) (w : W) (x : X) (y : Fin N) :
+    qromOracle H ψ (w,x,y + H x) = ψ (w,x,y) := by simp [qromOracle,add_sub]
+
+variable [Register W] [Register X]
+
+private theorem shift_basis (H : Oracle X N) (f : Basis W X N → Rat) :
+    ((enum (Basis W X N)).map fun s => f (s.1,s.2.1,s.2.2 - H s.2.1)).sum =
+    ((enum (Basis W X N)).map f).sum := by
+  simp only [sum_pair]
+  exact congrArg List.sum (List.map_congr_left fun w _ =>
+    congrArg List.sum (List.map_congr_left fun x _ => shift_sum _ (fun y => f (w,x,y))))
+
+theorem qromOracle_isUnitary (H : Oracle X N) :
+    IsUnitary (enum (Basis W X N)) (qromOracle H) := by
+  intro u v
+  exact ext (shift_basis H fun s => (conj (u s) * v s).re)
+    (shift_basis H fun s => (conj (u s) * v s).im)
+
+variable [DecidableEq X]
+omit [Register X] in
+section
+
+def update (H : Oracle X N) (a : X) (z : Fin N) : Oracle X N :=
+  fun b => if b = a then z else H b
+
+@[simp] theorem update_at (H : Oracle X N) (a : X) (z : Fin N) :
+    update H a z a = z := ite_eq_left rfl
+
+@[simp] theorem update_twice (H : Oracle X N) (a : X) (z t : Fin N) :
+    update (update H a z) a t = update H a t := by
+  funext b; by_cases e : b = a <;> simp [update,e]
+
+@[simp] theorem update_same (H : Oracle X N) (a : X) : update H a (H a) = H := by
+  funext b; by_cases e : b = a <;> simp [update,e]
+
+theorem update_commute (H : Oracle X N) {a b : X} (ne : a ≠ b) (z t : Fin N) :
+    update (update H a z) b t = update (update H b t) a z := by
+  funext c; by_cases e : c = a <;> simp [update,e,ne]
+
+variable [NeZero N]
+private def tables (xs : List X) : List (Oracle X N) :=
+  xs.foldr (fun a ts => ts.flatMap fun H => (enum (Fin N)).map (update H a)) [fun _ => 0]
+
+private theorem tables_cons (a : X) (t : List X) :
+    tables (N := N) (a::t) = (tables t).flatMap fun H => (enum (Fin N)).map (update H a) := rfl
+
+def allOracles (X : Type) [Register X] [DecidableEq X] (N : Nat) [NeZero N] :=
+  tables (N := N) (enum X)
+
+private theorem outside (l : List X) (H : Oracle X N) (h : H ∈ tables l) (a : X)
+    (ne : a ∉ l) : H a = 0 := by
+  induction l generalizing H with
+  | nil => simp only [tables,List.foldr_nil,List.mem_singleton] at h; rw [h]
+  | cons b l ih =>
+    obtain ⟨G,hG,r⟩ := List.mem_flatMap.mp h
+    obtain ⟨z,_,rfl⟩ := List.mem_map.mp r
+    simp at ne
+    simp [update,ne.1,ih G hG ne.2]
+
+private theorem tables_nd (l : List X) (nd : l.Nodup) : (tables (N := N) l).Nodup := by
+  induction l with
+  | nil => simp [tables]
+  | cons a t ih =>
+    obtain ⟨n,d⟩ := List.nodup_cons.mp nd
+    apply List.pairwise_flatMap.mpr
+    constructor
+    · intro H _
+      apply List.pairwise_map.mpr
+      exact (List.nodup_finRange N).imp fun ne e => ne (by simpa using congrFun e a)
+    · apply (ih d).imp_of_mem
+      intro G K hg hk ne x hx y hy eq
+      obtain ⟨u,_,rfl⟩ := List.mem_map.mp hx
+      obtain ⟨v,_,rfl⟩ := List.mem_map.mp hy
+      apply ne
+      funext b
+      by_cases e : b = a
+      · rw [e, outside t G hg a n, outside t K hk a n]
+      · simpa [update,e] using congrFun eq b
+
+private theorem tables_full (l : List X) (H : Oracle X N) (h : ∀ a, a ∉ l → H a = 0) :
+    H ∈ tables l := by
+  induction l generalizing H with
+  | nil => exact List.mem_singleton.mpr (funext fun a => h a (by simp))
+  | cons a t ih =>
+    refine List.mem_flatMap.mpr ⟨update H a 0, ih _ ?_,
+      List.mem_map.mpr ⟨H a,Register.full _, by simp⟩⟩
+    intro b n
+    by_cases e : b = a
+    · simp [e]
+    · simp [update,e,h b (by simp [e,n])]
+
+end
+
+variable [NeZero N]
+
+instance : Register (Oracle X N) where
+  elems := allOracles X N
+  nodup := tables_nd _ Register.nodup
+  full H := tables_full _ H (fun a h => False.elim (h (Register.full a)))
+
+theorem allOracles_length : (allOracles X N).length = N^(enum X).length := by
+  suffices ∀ l : List X, (tables (N := N) l).length = N^l.length from this _
+  intro l
+  induction l with
+  | nil => simp [tables]
+  | cons _ _ ih =>
+    have len : (enum (Fin N)).length = N := List.length_finRange
+    simp [tables_cons,List.length_flatMap,nat_sum_const,len,ih,Nat.pow_succ]
+
+private theorem opos : 0 < (allOracles X N).length := by
+  rw [allOracles_length]; exact Nat.pow_pos (Nat.pos_of_ne_zero (NeZero.ne N))
+
+private theorem fpos : 0 < (enum (Fin N)).length := by
+  change 0 < (List.finRange N).length
+  rw [List.length_finRange]; exact Nat.pos_of_ne_zero (NeZero.ne N)
+
+/-- Swapping the challenge with a table entry is an involution of the sample space. -/
+theorem oracle_swap (a : X) (f : Oracle X N → Fin N → Rat) :
+    avg (allOracles X N) (fun H => avg (enum (Fin N)) (fun z => f (update H a z) (H a))) =
+    avg (allOracles X N) (fun H => avg (enum (Fin N)) (f H)) := by
+  let swapAt := fun p : Oracle X N × Fin N => (update p.1 a p.2,p.1 a)
+  have inv (p) : swapAt (swapAt p) = p := by simp [swapAt]
+  have eq := reindex (enum (Oracle X N × Fin N)) Register.nodup Register.full swapAt swapAt inv inv (fun p => f p.1 p.2)
+  simp only [sum_pair,swapAt] at eq
+  simp only [avg, Rat.div_def, Rat.mul_comm _ (_ : Rat)⁻¹, rsum_mul]
+  rw [show allOracles X N = enum (Oracle X N) from rfl, eq]
+
+/-- Reverse chronological lists put the last work unitary at the head. -/
+structure Work (W X : Type) [Register W] [Register X] (N : Nat) where
+  apply : State W X N → State W X N
+  unitary : IsUnitary (enum (Basis W X N)) apply
+
+structure RealQromAlg (W X : Type) [Register W] [Register X] (N : Nat) [NeZero N] where
+  psi0 : State W X N
+  unit : normSqVec (enum (Basis W X N)) psi0 = 1
+  first : Work W X N
+  steps : List (Work W X N)
+
+def Work.identity (W X : Type) [Register W] [Register X] (N : Nat) : Work W X N :=
+  ⟨id,fun _ _ => rfl⟩
+
+/-- Prepare any computational basis state, then use the given gates. -/
+def RealQromAlg.fromBasis [DecidableEq W] (s : Basis W X N)
+    (first : Work W X N) (steps : List (Work W X N)) : RealQromAlg W X N where
+  psi0 t := if t = s then ⟨1,0⟩ else 0
+  unit := by
+    have one : normSq ⟨1,0⟩ = 1 := by simp [normSq,Rat.add_zero]
+    unfold normSqVec
+    simp only [apply_ite normSq,one,norm_zero]
+    exact single _ Register.nodup _ (Register.full _) _
+  first := first
+  steps := steps
+
+def evolve (v : State W X N) (H : Oracle X N) : List (Work W X N) → State W X N
+  | [] => v
+  | g::t => g.apply (qromOracle H (evolve v H t))
+
+def runQrom (A : RealQromAlg W X N) (H : Oracle X N) :=
+  evolve (A.first.apply A.psi0) H A.steps
+
+def winProb (A : RealQromAlg W X N) (win : Oracle X N → Basis W X N → Bool) :=
+  avg (allOracles X N) fun H => normSqOn (enum (Basis W X N)) (win H) (runQrom A H)
+
+omit [DecidableEq X] [NeZero N] in
+theorem evolve_norm (v : State W X N) (H : Oracle X N) (t : List (Work W X N)) :
+    normSqVec (enum (Basis W X N)) (evolve v H t) = normSqVec (enum (Basis W X N)) v := by
+  induction t with
+  | nil => rfl
+  | cons g t ih => rw [evolve,g.unitary.norm,(qromOracle_isUnitary H).norm,ih]
+
+omit [DecidableEq X] in
+theorem runQrom_unit (A : RealQromAlg W X N) (H : Oracle X N) :
+    normSqVec (enum (Basis W X N)) (runQrom A H) = 1 := by
+  rw [runQrom,evolve_norm,A.first.unitary.norm,A.unit]
+
+namespace DFMS
+
+/-! Branches carry subnormalised states. A negative sign is a global
+phase. The table used by a slot can already have overrides from other
+rounds. The mask intersects all measurements assigned to this slot. -/
+
+structure Slot (W X : Type) [Register W] [Register X] (N : Nat) where
+  work : Work W X N
+  reply : X → Fin N → Fin N
+  keep : X → Bool
+  minus : Bool
+
+def original (g : Work W X N) : Slot W X N := ⟨g,fun _ => id,fun _ => true,false⟩
+
+def phase (b : Bool) (z : ComplexQ) := if b then -z else z
+
+def readSlot (g : Slot W X N) (H : Oracle X N) (v : State W X N) : State W X N :=
+  let u := qromOracle (fun x => g.reply x (H x)) v
+  fun s => if g.keep s.2.1 then phase g.minus (u s) else 0
+
+def exec (v : State W X N) (H : Oracle X N) : List (Slot W X N) → State W X N
+  | [] => v
+  | g::t => g.work.apply (readSlot g H (exec v H t))
+
+omit [DecidableEq X] [NeZero N] in
+theorem exec_original (v : State W X N) (H : Oracle X N) (t : List (Work W X N)) :
+    exec v H (t.map original) = evolve v H t := by
+  induction t with
+  | nil => rfl
+  | cons g t ih => rw [List.map_cons,exec,evolve,ih]; rfl
+
+def patch (a : X) (z : Fin N) (g : Slot W X N) : Slot W X N :=
+  {g with reply := fun x y => g.reply x (if x = a then z else y)}
+
+def measure (a : X) (neg : Bool) (g : Slot W X N) : Slot W X N :=
+  {g with keep := fun x => g.keep x && decide (x = a), minus := xor neg g.minus}
+
+/-- Measure at the last slot (new or old reply), or propagate an earlier
+difference through the patched last slot. -/
+private def buildBranches (a : X) (z : Fin N) (t : List (Slot W X N)) :
+    List (Slot W X N) × List (List (Slot W X N)) :=
+  t.foldr (fun g p => (g :: p.1, (measure a false (patch a z g) :: p.1) ::
+      (measure a true g :: p.1) :: p.2.map (List.cons (patch a z g)))) ([],[])
+
+def differences (a : X) (z : Fin N) (t : List (Slot W X N)) := (buildBranches a z t).2
+
+omit [NeZero N] in
+private theorem diff_cons (a : X) (z : Fin N) (g : Slot W X N) (t : List (Slot W X N)) :
+    differences a z (g::t) = (measure a false (patch a z g) :: t) ::
+      (measure a true g :: t) :: (differences a z t).map (List.cons (patch a z g)) := by
+  have fst : (buildBranches a z t).1 = t := by
+    induction t with
+    | nil => rfl
+    | cons _ _ ih => exact congrArg (List.cons _) ih
+  change (measure a false (patch a z g) :: (buildBranches a z t).1) ::
+    (measure a true g :: (buildBranches a z t).1) :: _ = _
+  rw [fst]; rfl
+
+/-- The terminal measurement runs the unchanged circuit. -/
+def branches (a : X) (z : Fin N) (t : List (Slot W X N)) := t :: differences a z t
+
+omit [NeZero N] in
+theorem branch_count (a : X) (z : Fin N) (t : List (Slot W X N)) :
+    (branches a z t).length = 2*t.length + 1 := by
+  unfold branches
+  induction t with
+  | nil => rfl
+  | cons g t ih => simp only [diff_cons,List.length_cons,List.length_map] at *; omega
+
+omit [NeZero N] in
+private theorem split_query (a : X) (z : Fin N) (g : Slot W X N) (H : Oracle X N)
+    (v w : State W X N) :
+    readSlot g (update H a z) (fun s => v s + w s) = fun s =>
+      readSlot g H v s + (readSlot (measure a false (patch a z g)) H v s +
+        (readSlot (measure a true g) H v s + readSlot (patch a z g) H w s)) := by
+  funext s
+  by_cases eq : s.2.1 = a <;> try subst a
+  all_goals cases k : g.keep s.2.1 <;> cases m : g.minus <;>
+    apply ext <;> simp [readSlot,measure,patch,qromOracle,update,phase, *,
+      Rat.add_zero,Rat.zero_add] <;> grind only
+
+omit [DecidableEq X] [NeZero N] in
+private theorem read_sum (g : Slot W X N) (H : Oracle X N) (l : List β)
+    (v : β → State W X N) :
+    readSlot g H (fun s => ComplexQ.sum l fun i => v i s) =
+    fun s => ComplexQ.sum l fun i => readSlot g H (v i) s := by
+  funext s
+  induction l with
   | nil =>
-    have hz : combine ([] : List (Wave α)) id = fun _ => 0 := rfl
-    simp only [hz,List.map_nil,turn,act_zero]
-    funext x; simp [mark]
-  | cons v xs ih =>
-    rw [List.map_cons]
-    change mark b (turn l q (fun y => v y + combine xs id y)) =
-      fun y => mark b (turn l q v) y + combine (xs.map fun w => mark b (turn l q w)) id y
+    cases k : g.keep s.2.1 <;> cases m : g.minus <;>
+      apply ext <;> simp [readSlot,qromOracle,phase,k,m,ComplexQ.sum]
+  | cons i t ih =>
+    change readSlot g H (fun x => v i x + ComplexQ.sum t fun j => v j x) s =
+      readSlot g H (v i) s + ComplexQ.sum t (fun j => readSlot g H (v j) s)
     rw [← ih]
-    simp only [turn,act_add]
-    funext x; cases h : b x <;> simp [mark,h,Rat.zero_add]
+    cases k : g.keep s.2.1 <;> cases m : g.minus <;>
+      apply ext <;> simp [readSlot,qromOracle,phase,k,m,Rat.add_zero] <;> grind only
 
-private theorem split_turn (q : Query P α) (ok : Local l db allowed q) (ψ : Wave α) :
-    mark (flagged db) (turn l q ψ) =
-      fun y => act l (leak db q) (act l q.work ψ) y +
-        mark (flagged db) (turn l q (mark (flagged db) ψ)) y := by
-  unfold turn
-  rw [ok.2.2.1]
-  generalize act l q.work ψ = v
-  funext y
-  by_cases hy : flagged db y
-  · simp only [mark,hy,↓reduceIte,act,combine]
-    rw [← rsum_add]
-    exact congrArg List.sum (List.map_congr_left fun x _ => by
-      cases hx : flagged db x <;> simp [leak,mark,hx,hy,Rat.zero_add,Rat.add_zero])
-  · simp only [mark,hy,Bool.false_eq_true,↓reduceIte,act,combine,leak,ite_self,Rat.mul_zero,
-      rsum_const,Rat.add_zero]
+omit [NeZero N] in
+/-- The signed telescoping identity, before projecting on any winning
+predicate. The unmeasured prefix uses H and the suffix uses H[a ↦ z]. -/
+theorem telescope (v : State W X N) (H : Oracle X N) (a : X) (z : Fin N)
+    (t : List (Slot W X N)) :
+    exec v (update H a z) t =
+      fun s => ComplexQ.sum (branches a z t) fun b => exec v H b s := by
+  change exec v (update H a z) t =
+    fun s => exec v H t s + ComplexQ.sum (differences a z t) fun b => exec v H b s
+  induction t with
+  | nil =>
+    funext s
+    apply ext <;> simp [exec,differences,buildBranches,ComplexQ.sum,Rat.add_zero]
+  | cons g t ih =>
+    rw [exec,ih, split_query a z g H (exec v H t),read_sum]
+    rw [g.work.unitary.add Register.full, g.work.unitary.add Register.full,
+      g.work.unitary.add Register.full,
+      g.work.unitary.map_sum Register.full]
+    funext s
+    apply ext <;> simp only [diff_cons,ComplexQ.sum,List.map_cons,List.sum_cons,
+      List.map_map,Function.comp_def,exec,re_add,im_add,measure,patch]
 
-private theorem histories (nd : l.Nodup) (s : P.Sound) (e : Rat) (he : 0 ≤ e)
-    (cap : ∀ i, i < P.r → allowed i → P.eps i ≤ e)
-    (ψ : Wave α) (norm : mass l ψ ≤ 1) (init : mark (flagged db) ψ = fun _ => 0)
-    (qs : List (Query P α)) (ok : ∀ q ∈ qs, Local l db allowed q) :
-    mass l (run l ψ qs) ≤ 1 ∧ ∃ xs : List (Wave α), xs.length = qs.length ∧
-      mark (flagged db) (run l ψ qs) = combine xs id ∧ ∀ v ∈ xs, mass l v ≤ e := by
-  induction qs with
-  | nil => exact ⟨norm, [], rfl, init, by simp⟩
-  | cons q qs ih =>
-    obtain ⟨norm',xs,len,eq,bd⟩ := ih fun r hr => ok r (List.mem_cons_of_mem _ hr)
-    have valid := ok q List.mem_cons_self
-    have iso (v : Wave α) : mass l (turn l q v) = mass l v := (valid.2.1 _).trans (valid.1 _)
-    let w := act l q.work (run l ψ qs)
-    let leakNow := act l (leak db q) w
-    let old := fun v => mark (flagged db) (turn l q v)
-    rw [run, iso]
-    refine ⟨norm',leakNow :: xs.map old, by simp [len], ?_, ?_⟩
-    · rw [split_turn q valid, eq, propagate]
-      rfl
-    · intro v hv
-      rcases List.mem_cons.mp hv with h | h
-      · subst v
-        exact coherent_escape nd s e he cap q valid w (by rw [show mass l w = _ from valid.1 _]; exact norm')
-      · obtain ⟨u,hu,rfl⟩ := List.mem_map.mp h
-        exact Rat.le_trans (mark_le _ _ _) (by rw [iso]; exact bd u hu)
+def weight (s : Basis W X N) (v : State W X N) (t : List (Slot W X N))
+    (win : Oracle X N → Bool) :=
+  avg (allOracles X N) fun H => if win H then normSq (exec v H t s) else 0
 
+/-- Joint mass for a particular final basis outcome. The addresses are
+read from that outcome. Query projections enforce that the measured
+addresses agree with it. The terminal choice just reads the outcome.
+Each round draws an independent uniform challenge and a uniform slot
+choice, including both possible times of the oracle change. -/
+def simulate (s : Basis W X N) (v : State W X N) (t : List (Slot W X N))
+    (win : Oracle X N → Bool) : List X → Rat
+  | [] => weight s v t win
+  | a::xs => avg (enum (Fin N)) fun z => avg (branches a z t) fun b =>
+      simulate s v b (fun H => win (update H a z)) xs
+
+def loss (q : Nat) : Rat := 2*(q : Rat)+1
+
+private theorem loss_nn (q : Nat) : 0 ≤ loss q :=
+  Rat.add_nonneg (Rat.mul_nonneg (by decide) Rat.natCast_nonneg) (by decide)
+
+private theorem one (s : Basis W X N) (v : State W X N) (t : List (Slot W X N))
+    (win : Oracle X N → Bool) (a : X) :
+    weight s v t win ≤ loss t.length ^ 2 * simulate s v t win [a] := by
+  let k := loss t.length
+  let F := fun H => if win H then normSq (exec v H t s) else 0
+  have swapH : avg (allOracles X N) F =
+      avg (enum (Fin N)) (fun z => avg (allOracles X N) fun H => F (update H a z)) := by
+    rw [avg_swap]
+    simpa only [avg_const fpos] using (oracle_swap a (fun H _ => F H)).symm
+  change avg (allOracles X N) F ≤ _
+  rw [swapH,simulate,← avg_mul]
+  apply avg_mono fpos
+  intro z _
+  let bs := branches a z t
+  let G := fun H b => if win (update H a z) then normSq (exec v H b s) else 0
+  have lp : 0 < bs.length := by unfold bs; rw [branch_count]; omega
+  have len : (bs.length : Rat) = k := by
+    simp only [bs,branch_count,Rat.natCast_add,Rat.natCast_mul,Rat.natCast_ofNat,k,loss]
+  change _ ≤ k^2 * avg bs (fun b => avg (allOracles X N) fun H => G H b)
+  rw [avg_swap, ← avg_mul]
+  apply avg_mono opos
+  intro H _
+  rw [show k^2 * avg bs (G H) = k * (bs.map (G H)).sum by
+    rw [← len, Rat.pow_succ,Rat.pow_one,Rat.mul_assoc, Rat.mul_comm _ (avg _ _), avg,
+      Rat.div_mul_cancel (Rat.ne_of_gt (Rat.natCast_pos.mpr lp))]]
+  by_cases h : win (update H a z)
+  · simp only [F,G,h,↓reduceIte]
+    rw [telescope,← len]
+    exact cauchy_sum bs _
+  · simp only [F,G,h,Bool.false_eq_true,↓reduceIte,rsum_const,Rat.mul_zero]
+    exact Rat.le_refl
+
+private theorem many (s : Basis W X N) (v : State W X N) (t : List (Slot W X N))
+    (win : Oracle X N → Bool) (xs : List X) :
+    weight s v t win ≤ loss t.length ^ (2*xs.length) * simulate s v t win xs := by
+  induction xs generalizing t win with
+  | nil => simp [simulate]
+  | cons a xs ih =>
+    refine Rat.le_trans (one s v t win a) ?_
+    rw [List.length_cons,Nat.mul_succ,Lean.Grind.Semiring.pow_add,Rat.mul_comm _ (_ ^ 2),
+      Rat.mul_assoc]
+    apply Rat.mul_le_mul_of_nonneg_left _ (Rat.pow_nonneg (loss_nn _))
+    rw [simulate,simulate,← avg_mul]
+    apply avg_mono fpos
+    intro z _
+    rw [← avg_mul]
+    apply avg_mono (by rw [branch_count]; omega)
+    intro b hb
+    have size : b.length = t.length := by
+      rcases List.mem_cons.mp hb with rfl | rest
+      · rfl
+      clear ih hb
+      induction t generalizing b with
+      | nil => simp [differences,buildBranches] at rest
+      | cons g t ih =>
+        simp only [diff_cons,List.mem_cons,List.mem_map] at rest
+        rcases rest with rfl | rfl | ⟨b,hb,rfl⟩
+        · rfl
+        · rfl
+        · simp [ih b hb]
+    rw [simulate,← size]
+    exact ih _ _
+
+/-! Physical realisability of the branch sum. Fix all classical coins,
+including the choices of measurement times, but leave the measurement
+outcomes random. R s r means that outputs s and r have the same history
+of measured addresses. Overlapping masks on a common history must use
+the same slot. This prevents a choice of gate based on a future output. -/
+
+abbrev Family (W X : Type) [Register W] [Register X] (N : Nat) :=
+  Basis W X N → List (Slot W X N)
+
+inductive Causal : Family W X N → (Basis W X N → Basis W X N → Prop) → Prop
+  | start : Causal (fun _ => []) (fun _ _ => True)
+  | step {t : Family W X N} {R T} (g : Basis W X N → Slot W X N)
+      (past : Causal t R) (eqv : Equivalence T)
+      (same : ∀ s r, T s r → R s r ∧ g s = g r)
+      (overlap : ∀ s r x, R s r → (g s).keep x → (g r).keep x → T s r) :
+      Causal (fun s => g s :: t s) T
+
+section
+omit [DecidableEq X] [NeZero N]
+
+theorem Causal.equiv {t : Family W X N} {R} (h : Causal t R) : Equivalence R := by
+  cases h with
+  | start => exact ⟨fun _ => trivial,fun _ => trivial,fun _ _ => trivial⟩
+  | step _ _ eqv _ _ => exact eqv
+
+theorem Causal.agree {t : Family W X N} {R} (h : Causal t R)
+    (s r) (eq : R s r) : t s = t r := by
+  induction h with
+  | start => rfl
+  | step g _ _ same _ ih => dsimp only; rw [(same s r eq).2, ih (same s r eq).1]
+
+theorem original_causal (t : List (Work W X N)) :
+    Causal (fun _ => t.map original) (fun _ _ => True) := by
+  induction t with
+  | nil => exact .start
+  | cons g t ih =>
+    exact .step (fun _ => original g) ih ih.equiv (fun _ _ h => ⟨h,rfl⟩)
+      (fun _ _ _ h _ _ => h)
+
+omit [Register X] in
+private theorem refine_history {R : α → α → Prop} (e : Equivalence R) (a : α → X) :
+    Equivalence (fun s r => R s r ∧ a s = a r) :=
+  ⟨fun s => ⟨e.refl s,rfl⟩, fun h => ⟨e.symm h.1,h.2.symm⟩,
+    fun h k => ⟨e.trans h.1 k.1,h.2.trans k.2⟩⟩
+
+private theorem representatives (R : α → α → Prop) (e : Equivalence R) (l : List α) :
+    ∃ us : List α, us.Pairwise (fun x y => ¬R x y) ∧ ∀ s ∈ l, ∃ r ∈ us, R r s := by
+  induction l with
+  | nil => exact ⟨[],by simp,by simp⟩
+  | cons s l ih =>
+    obtain ⟨us,nd,cov⟩ := ih
+    by_cases h : ∃ r ∈ us, R r s
+    · exact ⟨us,nd,fun t ht => (List.mem_cons.mp ht).elim (fun eq => eq.symm ▸ h) (cov t)⟩
+    · refine ⟨s::us,List.pairwise_cons.mpr ⟨fun r hr k => h ⟨r,hr,e.symm k⟩,nd⟩,?_⟩
+      intro t ht
+      rcases List.mem_cons.mp ht with rfl | ht
+      · exact ⟨_,List.mem_cons_self,e.refl _⟩
+      obtain ⟨r,hr,k⟩ := cov _ ht
+      exact ⟨r,List.mem_cons_of_mem _ hr,k⟩
+
+private theorem disjoint_sum (l : List α) (p : α → Prop) [DecidablePred p]
+    (sep : l.Pairwise (fun s r => p s → p r → False)) (c : Rat) (hc : 0 ≤ c) :
+    (l.map fun s => if p s then c else 0).sum ≤ c := by
+  induction l with
+  | nil => exact hc
+  | cons s l ih =>
+    obtain ⟨no,d⟩ := List.pairwise_cons.mp sep
+    rw [List.map_cons,List.sum_cons]
+    by_cases h : p s
+    · rw [ite_eq_left h,List.map_congr_left (g := fun _ => (0:Rat))
+        (fun r hr => ite_eq_right (no r hr h)),rsum_const,Rat.mul_zero,Rat.add_zero]
+      exact Rat.le_refl
+    · rw [ite_eq_right h,Rat.zero_add]; exact ih d
+
+private theorem group_bound {R : α → α → Prop} [DecidableRel R] (e : Equivalence R)
+    (l : List α) (f g : α → Rat) (hn : ∀ s, 0 ≤ f s) (cap : Rat)
+    (groups : ∀ r, (l.map fun s => if R r s then f s else 0).sum ≤ g r)
+    (total : ∀ us : List α, us.Pairwise (fun r s => ¬R r s) → (us.map g).sum ≤ cap) :
+    (l.map f).sum ≤ cap := by
+  obtain ⟨us,nd,cov⟩ := representatives R e l
+  refine Rat.le_trans ?_ (Rat.le_trans (rsum_le us _ _ (fun r _ => groups r)) (total us nd))
+  rw [swap]
+  apply rsum_le
+  intro s hs
+  obtain ⟨r,hr,eq⟩ := cov s hs
+  have b := term_le us (fun t => if R t s then f s else 0)
+    (fun _ => by split; exact hn _; exact Rat.le_refl) r hr
+  rwa [ite_eq_left eq] at b
+
+private theorem slot_norm (g : Slot W X N) (H : Oracle X N) (v : State W X N) :
+    normSqVec (enum (Basis W X N)) (g.work.apply (readSlot g H v)) =
+    ((enum (Basis W X N)).map fun s => if g.keep s.2.1 then normSq (v s) else 0).sum := by
+  rw [g.work.unitary.norm,← shift_basis (fun x => g.reply x (H x))]
+  apply congrArg List.sum
+  apply List.map_congr_left
+  intro s _
+  cases h : g.keep s.2.1 <;> cases m : g.minus <;>
+    simp [readSlot,qromOracle,phase,h,m]
+
+/-- Keep one representative per history. Each projective measurement
+splits the incoming mass into disjoint parts. -/
+theorem Causal.budget {t : Family W X N} {R} (h : Causal t R)
+    (v : State W X N) (H : Oracle X N) (l : List (Basis W X N))
+    (nd : l.Pairwise (fun s r => ¬R s r)) :
+    (l.map fun s => normSqVec (enum (Basis W X N)) (exec v H (t s))).sum ≤
+      normSqVec (enum (Basis W X N)) v := by
+  classical
+  induction h generalizing l with
+  | start =>
+    cases l with
+    | nil => exact sum_nn _ _ (fun _ => nn _)
+    | cons s l =>
+      cases l with
+      | nil => simp [Rat.add_zero,exec]
+      | cons r l => exact False.elim ((List.pairwise_cons.mp nd).1 r List.mem_cons_self trivial)
+  | @step t R T g past eqv same overlap ih =>
+    refine group_bound past.equiv l _ (fun s => normSqVec _ (exec v H (t s)))
+      (fun _ => sum_nn _ _ (fun _ => nn _)) _ ?_ ih
+    intro r
+    let p := fun x s => R r s ∧ (g s).keep x = true
+    have row (s) : (if R r s then normSqVec (enum (Basis W X N))
+        (exec v H (g s :: t s)) else 0) =
+        ((enum (Basis W X N)).map fun u =>
+          if p u.2.1 s then normSq (exec v H (t r) u) else 0).sum := by
+      by_cases b : R r s
+      · rw [ite_eq_left b,exec,slot_norm,← past.agree r s b]
+        simp [p,b]
+      · simp [p,b,rsum_const,Rat.mul_zero]
+    unfold normSqVec at row
+    simp only [row]
+    rw [swap]
+    apply rsum_le
+    intro u _
+    apply disjoint_sum _ (p u.2.1) _ _ (nn _)
+    exact nd.imp fun {s k} ne hs hk => ne
+      (overlap s k _ (past.equiv.trans (past.equiv.symm hs.1) hk.1) hs.2 hk.2)
+
+theorem Causal.output {t : Family W X N} {R} (h : Causal t R)
+    (v : State W X N) (H : Oracle X N) :
+    ((enum (Basis W X N)).map fun s => normSq (exec v H (t s) s)).sum ≤
+      normSqVec (enum (Basis W X N)) v := by
+  classical
+  refine group_bound h.equiv _ _ (fun r => normSqVec _ (exec v H (t r))) (fun _ => nn _) _
+    ?_ (h.budget v H)
+  intro r
+  apply rsum_le
+  intro s _
+  split
+  · next b => rw [h.agree r s b]; exact Rat.le_refl
+  · exact nn _
+
+end
+
+omit [NeZero N] in
+/-- A single list of strategies independent of the final outcome.
+Measuring a slot refines the history by exactly one address. -/
+theorem schedules {t : Family W X N} {R} (h : Causal t R)
+    (a : Basis W X N → X) (z : Fin N) :
+    ∃ bs : List (Family W X N),
+      (∀ s, bs.map (fun b => b s) = differences (a s) z (t s)) ∧
+      ∀ b ∈ bs, Causal b (fun s r => R s r ∧ a s = a r) := by
+  induction h with
+  | start => exact ⟨[],fun _ => rfl,by simp⟩
+  | @step t R T g past eqv same overlap ih =>
+    obtain ⟨bs,proj,phys⟩ := ih
+    let now := fun s => measure (a s) false (patch (a s) z (g s))
+    let late := fun s => measure (a s) true (g s)
+    let lift := fun (b : Family W X N) s => patch (a s) z (g s) :: b s
+    refine ⟨(fun s => now s :: t s) :: (fun s => late s :: t s) :: bs.map lift,?_,?_⟩
+    · intro s
+      simp only [diff_cons,List.map_cons,List.map_map,Function.comp_def,lift,now,late]
+      rw [← proj,List.map_map]; rfl
+    · intro b hb
+      have inject (s r x) (h : R s r)
+          (u : (g s).keep x && decide (x = a s)) (w : (g r).keep x && decide (x = a r)) :
+          T s r ∧ a s = a r := by
+        obtain ⟨hs,es⟩ := Bool.and_eq_true_iff.mp u
+        obtain ⟨hr,er⟩ := Bool.and_eq_true_iff.mp w
+        exact ⟨overlap _ _ _ h hs hr,(of_decide_eq_true es).symm.trans (of_decide_eq_true er)⟩
+      simp only [List.mem_cons,List.mem_map] at hb
+      rcases hb with rfl | rfl | ⟨b,hb,rfl⟩
+      · exact .step now past (refine_history eqv a)
+          (fun s r k => ⟨(same s r k.1).1,by simp [now,k.2,(same s r k.1).2]⟩) inject
+      · exact .step late past (refine_history eqv a)
+          (fun s r k => ⟨(same s r k.1).1,by simp [late,k.2,(same s r k.1).2]⟩) inject
+      · exact .step (fun s => patch (a s) z (g s)) (phys b hb) (refine_history eqv a)
+          (fun s r k => ⟨⟨(same s r k.1).1,k.2⟩,by rw [k.2,(same s r k.1).2]⟩)
+          (fun s r x k u w => ⟨overlap s r x k.1 u w,k.2⟩)
+
+private theorem average_bound {l : List α} (pos : 0 < l.length) (f : α → Rat) (c : Rat)
+    (le : ∀ x ∈ l, f x ≤ c) : avg l f ≤ c := by
+  simpa only [avg_const pos] using avg_mono pos (f := f) (g := fun _ => c) le
+
+private theorem causal_total {t : Family W X N} {R} (h : Causal t R)
+    (v : State W X N) (c : Nat) (xs : Basis W X N → List X) (len : ∀ s, (xs s).length = c)
+    (win : Oracle X N → Basis W X N → Bool) :
+    ((enum (Basis W X N)).map fun s => simulate s v (t s) (fun H => win H s) (xs s)).sum ≤
+      normSqVec (enum (Basis W X N)) v := by
+  induction c generalizing t R xs win with
+  | zero =>
+    have empty (s) := List.eq_nil_of_length_eq_zero (len s)
+    simp only [empty,simulate,weight]
+    rw [← avg_sum (allOracles X N) _ (fun H s => if win H s then normSq (exec v H (t s) s) else 0)]
+    apply average_bound opos
+    intro H _
+    refine Rat.le_trans ?_ (h.output v H)
+    apply rsum_le
+    intro s _
+    split
+    · exact Rat.le_refl
+    · exact nn _
+  | succ c ih =>
+    let a := fun s => (xs s).headD s.2.1
+    let rest := fun s => (xs s).tail
+    have split_xs (s) : xs s = a s :: rest s := by
+      have e := len s
+      unfold a rest
+      cases eq : xs s with
+      | nil => simp [eq] at e
+      | cons => rfl
+    have sz (s) : (rest s).length = c := by
+      have e := len s
+      rw [split_xs,List.length_cons] at e
+      exact Nat.succ.inj e
+    let run := fun z (s : Basis W X N) b =>
+      simulate s v b (fun H => win (update H (a s) z) s) (rest s)
+    let mass := fun z s => avg (branches (a s) z (t s)) (run z s)
+    have rewrite_sim (s) : simulate s v (t s) (fun H => win H s) (xs s) =
+        avg (enum (Fin N)) (fun z => mass z s) := by
+      rw [split_xs,simulate]
+    simp only [rewrite_sim]
+    rw [← avg_sum _ _ mass]
+    apply average_bound fpos
+    intro z _
+    obtain ⟨bs,proj,phys⟩ := schedules h a z
+    have factor (s) : mass z s = avg (t::bs) (fun b => run z s (b s)) := by
+      unfold mass branches
+      rw [← proj,← List.map_cons (f := fun b : Family W X N => b s)]
+      simp only [avg,List.map_map,List.length_map,Function.comp_def]
+    change ((enum (Basis W X N)).map (mass z)).sum ≤ _
+    rw [List.map_congr_left (fun s _ => factor s)]
+    rw [← avg_sum (t::bs) _ (fun b s => run z s (b s))]
+    apply average_bound (by simp)
+    intro b hb
+    let check := fun H s => win (update H (a s) z) s
+    rcases List.mem_cons.mp hb with rfl | hb
+    · exact ih h rest sz check
+    · exact ih (phys b hb) rest sz check
+
+end DFMS
+
+open DFMS
+
+/-- Sum of disjoint joint outcome probabilities. In particular no address
+is sampled uniformly in place of measuring the query register. -/
+def simulatorProb (A : RealQromAlg W X N) (xs : Basis W X N → List X)
+    (win : Oracle X N → Basis W X N → Bool) :=
+  ((enum (Basis W X N)).map fun s => simulate s (A.first.apply A.psi0)
+    (A.steps.map original) (fun H => win H s) (xs s)).sum
+
+private theorem avg_nn {l : List α} (pos : 0 < l.length) (f : α → Rat) (h : ∀ x, 0 ≤ f x) :
+    0 ≤ avg l f := by
+  simpa only [avg_const pos] using avg_mono pos (f := fun _ => 0) (g := f) (fun x _ => h x)
+
+theorem simulatorProb_nonneg (A : RealQromAlg W X N) (xs : Basis W X N → List X)
+    (win : Oracle X N → Basis W X N → Bool) : 0 ≤ simulatorProb A xs win := by
+  apply sum_nn
+  intro s
+  suffices ∀ (t : List (Slot W X N)) (p : Oracle X N → Bool) (ys : List X),
+      0 ≤ simulate s (A.first.apply A.psi0) t p ys from this _ _ _
+  intro t p ys
+  induction ys generalizing t p with
+  | nil =>
+    rw [simulate,weight]
+    apply avg_nn opos
+    intro H
+    split
+    · exact nn _
+    · exact Rat.le_refl
+  | cons a ys ih =>
+    rw [simulate]
+    apply avg_nn fpos
+    intro z
+    exact avg_nn (by rw [branch_count]; omega) _ (fun b => ih b _)
+
+theorem simulatorProb_le_one (A : RealQromAlg W X N) (c : Nat)
+    (xs : Basis W X N → List X) (size : ∀ s, (xs s).length = c)
+    (win : Oracle X N → Basis W X N → Bool) : simulatorProb A xs win ≤ 1 := by
+  have h := causal_total (original_causal A.steps) (A.first.apply A.psi0) c xs size win
+  rw [A.first.unitary.norm,A.unit] at h
+  exact h
+
+theorem dfms_multiround_adaptive_measure_and_reprogram (A : RealQromAlg W X N)
+    (c : Nat) (xs : Basis W X N → List X) (size : ∀ s, (xs s).length = c)
+    (win : Oracle X N → Basis W X N → Bool) :
+    winProb A win ≤ (2*(A.steps.length : Rat)+1)^(2*c) * simulatorProb A xs win := by
+  unfold winProb normSqOn simulatorProb
+  rw [avg_sum,← rsum_mul]
+  apply rsum_le
+  intro s _
+  have h := DFMS.many s (A.first.apply A.psi0) (A.steps.map original) (fun H => win H s) (xs s)
+  simp only [weight,exec_original,List.length_map,size,loss] at h
+  exact h
+
+theorem dfms_measure_and_reprogram_unconditional (A : RealQromAlg W X N)
+    (out : Basis W X N → X) (accept : X → Fin N → Basis W X N → Bool) :
+    let win := fun H s => accept (out s) (H (out s)) s
+    winProb A win ≤ (2*(A.steps.length : Rat)+1)^2 * simulatorProb A (fun s => [out s]) win :=
+  dfms_multiround_adaptive_measure_and_reprogram A 1 (fun s => [out s]) (fun _ => rfl) _
+
+namespace Compressed
+
+/-! Purify by retaining an unnormalised copy of the state for each H.
+A uniform average in the squared norm supplies the normalisation. -/
+
+abbrev TableState (X : Type) (N : Nat) (S : Type) := Oracle X N → Ket S
+
+def P0 (a : X) (F : TableState X N α) : TableState X N α :=
+  fun H s => mean (enum (Fin N)) fun z => F (update H a z) s
+
+def Pperp (a : X) (F : TableState X N α) : TableState X N α :=
+  fun H s => F H s - P0 a F H s
+
+private theorem refresh (a : X) (f : Oracle X N → Rat) :
+    avg (allOracles X N) (fun H => avg (enum (Fin N)) (fun z => f (update H a z))) =
+      avg (allOracles X N) f := by
+  simpa only [avg_const fpos] using oracle_swap a (fun H _ => f H)
+
+omit [Register X] [NeZero N] in
+@[simp] theorem P0_update (a : X) (F : TableState X N α) (H : Oracle X N) (z : Fin N) :
+    P0 a F (update H a z) = P0 a F H := by funext s; simp [P0]
+
+omit [Register X] in
+theorem Pperp_initial (a : X) (v : Ket α) :
+    Pperp (N := N) a (fun _ => v) = fun _ _ => 0 := by
+  funext H s
+  apply ext <;> simp [Pperp,P0,mean_const fpos,Rat.sub_eq_add_neg,Rat.add_neg_cancel]
+
+omit [Register X] in
+theorem P0_idem (a : X) (F : TableState X N α) : P0 a (P0 a F) = P0 a F := by
+  funext H s
+  unfold P0
+  simp only [update_twice,mean_const fpos]
+
+omit [Register X] in
+theorem P0_perp (a : X) (F : TableState X N α) :
+    P0 a (Pperp a F) = fun _ _ => 0 := by
+  funext H s
+  change mean _ (fun z => F (update H a z) s - P0 a F (update H a z) s) = _
+  rw [mean_sub]
+  change P0 a F H s - P0 a (P0 a F) H s = _
+  rw [P0_idem]
+  apply ext <;> simp [Rat.sub_eq_add_neg,Rat.add_neg_cancel]
+
+omit [Register X] in
+theorem Pperp_idem (a : X) (F : TableState X N α) : Pperp a (Pperp a F) = Pperp a F := by
+  funext H s
+  change Pperp a F H s - P0 a (Pperp a F) H s = _
+  rw [P0_perp]
+  apply ext <;> simp [Rat.sub_eq_add_neg,Rat.add_zero]
+
+private theorem mean_re (l : List α) (v : Ket α) :
+    (mean l v).re = avg l (fun x => (v x).re) := by
+  simp only [mean,scale,ComplexQ.sum,avg,Rat.div_def,Rat.mul_comm]
+private theorem mean_im (l : List α) (v : Ket α) :
+    (mean l v).im = avg l (fun x => (v x).im) := by
+  simp only [mean,scale,ComplexQ.sum,avg,Rat.div_def,Rat.mul_comm]
+
+omit [Register X] [NeZero N] in
+theorem P0_commute {a b : X} (ne : a ≠ b) (F : TableState X N α) :
+    P0 a (P0 b F) = P0 b (P0 a F) := by
+  funext H s
+  apply ext <;> simp only [P0,mean_re,mean_im,update_commute _ ne] <;> rw [avg_swap]
+
+omit [Register X] [NeZero N] in
+private theorem P0_sub (a : X) (F G : TableState X N α) :
+    P0 a (fun H s => F H s - G H s) = fun H s => P0 a F H s - P0 a G H s := by
+  funext H s; exact mean_sub _ _ _
+
+omit [Register X] [NeZero N] in
+theorem Pperp_commute {a b : X} (ne : a ≠ b) (F : TableState X N α) :
+    Pperp a (Pperp b F) = Pperp b (Pperp a F) := by
+  funext H s
+  unfold Pperp
+  rw [P0_sub, P0_sub, P0_commute ne]
+  apply ext <;> simp only [re_sub,im_sub] <;> grind only
+
+private theorem orth_component (a : X) (F G : TableState X N α) (s : α)
+    (u v : ComplexQ → Rat)
+    (lin : ∀ f : Ket (Fin N), v (mean (enum (Fin N)) f) = avg (enum (Fin N)) fun z => v (f z))
+    (zero : v 0 = 0) :
+    avg (allOracles X N) (fun H => u (P0 a F H s) * v (Pperp a G H s)) = 0 := by
+  rw [← refresh a]
+  simp only [P0_update,avg_mul,← lin]
+  change avg _ (fun H => u (P0 a F H s) * v (P0 a (Pperp a G) H s)) = _
+  simp only [P0_perp,zero,Rat.mul_zero,avg_const opos]
+
+/-- Orthogonality for the complex inner product on the oracle register. -/
+theorem P0_orthogonal (a : X) (F G : TableState X N α) (s : α) :
+    mean (allOracles X N) (fun H => conj (P0 a F H s) * Pperp a G H s) = 0 := by
+  have r := fun u => orth_component a F G s u ComplexQ.re (mean_re _) rfl
+  have i := fun u => orth_component a F G s u ComplexQ.im (mean_im _) rfl
+  apply ext
+  · rw [mean_re]
+    change avg _ (fun H => (P0 a F H s).re * (Pperp a G H s).re -
+      (-(P0 a F H s).im) * (Pperp a G H s).im) = 0
+    simp only [Rat.neg_mul,Rat.sub_eq_add_neg,Rat.neg_neg,avg_add,r ComplexQ.re,
+      i ComplexQ.im,Rat.add_zero]
+  · rw [mean_im]
+    change avg _ (fun H => (P0 a F H s).re * (Pperp a G H s).im +
+      (-(P0 a F H s).im) * (Pperp a G H s).re) = 0
+    rw [avg_add,i ComplexQ.re,r (fun z => -z.im),Rat.add_zero]
+
+/-- Pythagoras on a single fibre. -/
+private theorem variance {l : List α} (pos : 0 < l.length) (v : Ket α) :
+    normSq (mean l v) + avg l (fun z => normSq (v z - mean l v)) =
+      avg l (fun z => normSq (v z)) := by
+  let m := mean l v
+  have d (z : α) : normSq (v z - m) = normSq (v z) +
+      (normSq m + ((-2*m.re)*(v z).re + (-2*m.im)*(v z).im)) := by
+    simp only [normSq,re_sub,im_sub]; grind only
+  change normSq m + avg l (fun z => normSq (v z - m)) = _
+  simp only [d,avg_add,avg_const pos,avg_mul,← mean_re,← mean_im]
+  unfold m normSq
+  grind only
+
+private theorem jensen {l : List α} (pos : 0 < l.length) (v : Ket α) :
+    normSq (mean l v) ≤ avg l (fun z => normSq (v z)) := by
+  rw [← variance pos]
+  simpa only [Rat.add_zero] using plus (Rat.le_refl (a := normSq (mean l v)))
+    (avg_nn pos (fun z => normSq (v z - mean l v)) (fun _ => nn _))
+
+private theorem diff_le (u v c : ComplexQ) :
+    normSq (u-v) ≤ 2*(normSq (u-c) + normSq (v-c)) := by
+  have h := nn ((u-c)+(v-c))
+  simp only [normSq,re_sub,im_sub,re_add,im_add] at *
+  rw [Rat.le_iff_sub_nonneg]
+  suffices 2*((u.re-c.re)*(u.re-c.re)+(u.im-c.im)*(u.im-c.im) +
+      ((v.re-c.re)*(v.re-c.re)+(v.im-c.im)*(v.im-c.im))) -
+      ((u.re-v.re)*(u.re-v.re)+(u.im-v.im)*(u.im-v.im)) =
+      (u.re-c.re+(v.re-c.re))*(u.re-c.re+(v.re-c.re))+
+      (u.im-c.im+(v.im-c.im))*(u.im-c.im+(v.im-c.im)) by rw [this]; exact h
+  grind only
+
+omit [NeZero N] in
+private theorem reflect_mean (v : Ket (Fin N)) (y : Fin N) :
+    mean (enum (Fin N)) (fun z => v (y-z)) = mean (enum (Fin N)) v := by
+  have eq := reindex (enum (Fin N)) Register.nodup Register.full (y-·) (y-·)
+    (reflect_fin y) (reflect_fin y)
+  apply ext <;> simp only [mean,scale,ComplexQ.sum]
+  · exact congrArg _ (eq (fun x => (v x).re))
+  · exact congrArg _ (eq (fun x => (v x).im))
+
+/-- For fixed workspace, address and other table entries, write v z y
+for the fibre with table entry z and response y. The two means are
+the uniform components before and after addition. Subtract their common
+constant component before using the two-term square inequality. -/
+theorem fibre_bound (v : Fin N → Ket (Fin N)) (z : Fin N) :
+    let l := enum (Fin N)
+    let m := fun y => mean l fun t => v t y
+    let d := fun y => mean l fun t => v t (y-t)
+    (l.map fun y => normSq (m (y-z) - d y)).sum ≤
+      2 * avg l (fun t => normSqVec l (v t)) := by
+  intro l m d
+  let c := mean l m
+  let r := fun t y => v t y - m y
+  have h1 : (l.map fun y => normSq (m (y-z) - c)).sum ≤ normSqVec l m := by
+    rw [shift_sum z (fun y => normSq (m y - c))]
+    have h := variance (l := l) fpos m
+    have le : avg l (fun y => normSq (m y - c)) ≤ avg l (fun y => normSq (m y)) := by
+      rw [← h]
+      simpa only [Rat.zero_add] using plus (nn c)
+        (Rat.le_refl (a := avg l (fun y => normSq (m y - c))))
+    unfold avg at le
+    rw [Rat.div_def,Rat.div_def] at le
+    exact Rat.le_of_mul_le_mul_right le (Rat.inv_pos.mpr (Rat.natCast_pos.mpr fpos))
+  have h2 : (l.map fun y => normSq (d y - c)).sum ≤
+      avg l (fun t => normSqVec l (r t)) := by
+    have eq (y) : d y - c = mean l (fun t => r t (y-t)) := by
+      unfold r
+      rw [mean_sub,reflect_mean]
+    simp only [eq]
+    refine Rat.le_trans (rsum_le l _ _ (fun y _ => jensen fpos (fun t => r t (y-t)))) ?_
+    rw [← avg_sum l l (fun t y => normSq (r t (y-t)))]
+    apply avg_mono fpos
+    intro t _
+    rw [shift_sum t (fun y => normSq (r t y))]
+    exact Rat.le_refl
+  have total : normSqVec l m + avg l (fun t => normSqVec l (r t)) =
+      avg l (fun t => normSqVec l (v t)) := by
+    unfold normSqVec
+    rw [avg_sum,avg_sum,← rsum_add]
+    exact congrArg List.sum (List.map_congr_left fun y _ => variance fpos (fun t => v t y))
+  refine Rat.le_trans (rsum_le l _ _ (fun y _ => diff_le (m (y-z)) (d y) c)) ?_
+  rw [rsum_mul,rsum_add,← total]
+  exact Rat.mul_le_mul_of_nonneg_left (plus h1 h2) (by decide)
+
+abbrev Lift (W X : Type) (N : Nat) := TableState X N (Basis W X N)
+abbrev Flag (X : Type) (N : Nat) := X → Fin N → Bool
+
+def query (F : Lift W X N) : Lift W X N := fun H => qromOracle H (F H)
+def work (g : Work W X N) (F : Lift W X N) : Lift W X N := fun H => g.apply (F H)
+
+omit [NeZero N] in
+theorem work_commutes (g : Work W X N) (a : X) (F : Lift W X N) :
+    P0 a (work g F) = work g (P0 a F) := by
+  funext H
+  exact (g.unitary.map_mean Register.full (enum (Fin N)) (fun z => F (update H a z))).symm
+
+omit [NeZero N] in
+theorem work_perp (g : Work W X N) (a : X) (F : Lift W X N) :
+    Pperp a (work g F) = work g (Pperp a F) := by
+  funext H
+  unfold Pperp
+  rw [work_commutes]
+  exact (g.unitary.sub Register.full _ _).symm
+
+/-- The commutator with the uniform projection is precisely the new
+contribution to the centred amplitude. It vanishes off the query address. -/
+def contribution (F : Lift W X N) (a : X) : Lift W X N :=
+  fun H s => query (P0 a F) H s - P0 a (query F) H s
+
+omit [Register W] [Register X] [NeZero N] in
+theorem off_address (F : Lift W X N) (a : X) (H : Oracle X N)
+    (s : Basis W X N) (ne : s.2.1 ≠ a) : contribution F a H s = 0 := by
+  apply ext <;> simp [contribution,query,qromOracle,P0,update,ne,
+    Rat.sub_eq_add_neg,Rat.add_neg_cancel]
+
+def energy (F : Lift W X N) :=
+  avg (allOracles X N) fun H => normSqVec (enum (Basis W X N)) (F H)
+
+/-- Sum of the squared marked components, one copy per address.
+This is a potential. The product of a hit mask with Pperp need not
+itself be a projection. -/
+def marked (hit : Flag X N) (D : X → Lift W X N) :=
+  avg (allOracles X N) fun H => ((enum (Basis W X N)).map fun s =>
+    ((enum X).map fun a => bit (hit a (H a)) * normSq (D a H s)).sum).sum
+
+def Sparse (hit : Flag X N) (e : Rat) :=
+  ∀ a, avg (enum (Fin N)) (fun z => bit (hit a z)) ≤ e
+
+private theorem bit_nn (b : Bool) : 0 ≤ bit b := by cases b <;> decide
+
+omit [Register X] [DecidableEq X] [NeZero N] in
+private theorem sparse_mul (hit : Flag X N) {e : Rat} (cap : Sparse hit e)
+    (a : X) (r : Rat) (hr : 0 ≤ r) :
+    avg (enum (Fin N)) (fun z => bit (hit a z) * r) ≤ e * r := by
+  simp only [Rat.mul_comm _ r,avg_mul]
+  exact Rat.mul_le_mul_of_nonneg_left (cap a) hr
+
+omit [Register W] in
+private theorem slice (F : Lift W X N) (hit : Flag X N) {e : Rat} (cap : Sparse hit e)
+    (w : W) (a : X) :
+    avg (allOracles X N) (fun H => ((enum (Fin N)).map fun y =>
+      bit (hit a (H a)) * normSq (contribution F a H (w,a,y))).sum) ≤
+    2*e * avg (allOracles X N) (fun H =>
+      ((enum (Fin N)).map fun y => normSq (F H (w,a,y))).sum) := by
+  rw [← refresh a, ← refresh a (fun H => ((enum (Fin N)).map fun y =>
+    normSq (F H (w,a,y))).sum),← avg_mul]
+  apply avg_mono opos
+  intro H _
+  let l := enum (Fin N)
+  let v := fun z y => F (update H a z) (w,a,y)
+  let r := avg l (fun t => normSqVec l (v t))
+  have hr : 0 ≤ r := avg_nn fpos _ (fun _ => sum_nn l _ (fun _ => nn _))
+  change _ ≤ 2*e*r
+  rw [show 2*e*r = e*(2*r) by grind only]
+  refine Rat.le_trans ?_ (sparse_mul hit cap a _ (Rat.mul_nonneg (by decide) hr))
+  apply avg_mono fpos
+  intro z _
+  rw [update_at,rsum_mul]
+  apply Rat.mul_le_mul_of_nonneg_left _ (bit_nn _)
+  simp only [contribution,query,qromOracle,P0,update_at,update_twice]
+  exact fibre_bound v z
+
+omit [NeZero N] in
+private theorem sum_single (a : X) (f : X → Rat) (h : ∀ b, a ≠ b → f b = 0) :
+    ((enum X).map f).sum = f a := by
+  rw [← single (enum X) Register.nodup a (Register.full _) (f a)]
+  apply congrArg List.sum
+  apply List.map_congr_left
+  intro b _
+  by_cases eq : b = a
+  · simp [eq]
+  · rw [ite_eq_right eq, h b (Ne.symm eq)]
+
+theorem contribution_bound (F : Lift W X N)
+    (hit : Flag X N) {e : Rat} (cap : Sparse hit e) :
+    marked hit (contribution F) ≤ 2*e * energy F := by
+  have reduce (H : Oracle X N) (s : Basis W X N) :
+      ((enum X).map fun a => bit (hit a (H a)) * normSq (contribution F a H s)).sum =
+      bit (hit s.2.1 (H s.2.1)) * normSq (contribution F s.2.1 H s) :=
+    sum_single s.2.1 _ (fun b ne => by rw [off_address F b H s ne,norm_zero,Rat.mul_zero])
+  simp only [marked,reduce,energy,normSqVec,sum_pair]
+  rw [avg_sum,avg_sum,← rsum_mul]
+  apply rsum_le
+  intro w _
+  rw [avg_sum,avg_sum,← rsum_mul]
+  exact rsum_le _ _ _ (fun a _ => slice F hit cap w a)
+
+private theorem marked_turn (hit : Flag X N) (g : Work W X N) (D : X → Lift W X N) :
+    marked hit (fun a => work g (query (D a))) = marked hit D := by
+  unfold marked
+  congr 1
+  funext H
+  rw [swap,swap (enum (Basis W X N)) (enum X)]
+  apply congrArg List.sum
+  apply List.map_congr_left
+  intro a _
+  rw [rsum_mul,rsum_mul]
+  exact congrArg _ ((g.unitary.norm _).trans ((qromOracle_isUnitary H).norm (D a H)))
+
+private theorem marked_work (hit : Flag X N) (g : Work W X N) (D : X → Lift W X N) :
+    marked hit (fun a => work g (D a)) = marked hit D := by
+  unfold marked
+  congr 1
+  funext H
+  rw [swap,swap (enum (Basis W X N)) (enum X)]
+  apply congrArg List.sum
+  apply List.map_congr_left
+  intro a _
+  rw [rsum_mul,rsum_mul]
+  exact congrArg _ (g.unitary.norm (D a H))
+
+/-- Propagate a separate vector for each time the centred component
+could have been created. The sum is coherent, even for repeated queries. -/
+private theorem histories (v : State W X N) (unit : normSqVec (enum (Basis W X N)) v = 1)
+    (hit : Flag X N) {e : Rat} (cap : Sparse hit e) (t : List (Work W X N)) :
+    let F := fun H => evolve v H t
+    ∃ ds : List (X → Lift W X N), ds.length = t.length ∧
+      (∀ a H s, Pperp a F H s = ComplexQ.sum ds fun D => D a H s) ∧
+      ∀ D ∈ ds, marked hit D ≤ 2*e := by
+  induction t with
+  | nil =>
+    refine ⟨[],rfl,?_,by simp⟩
+    intro a H s
+    change Pperp a (fun _ => v) H s = 0
+    rw [Pperp_initial]
+  | cons g t ih =>
+    obtain ⟨ds,len,eq,bd⟩ := ih
+    let F := fun H => evolve v H t
+    let new := fun a => work g (contribution F a)
+    let old := fun (D : X → Lift W X N) a => work g (query (D a))
+    refine ⟨new :: ds.map old,by simp [len],?_,?_⟩
+    · intro a H s
+      change Pperp a (work g (query F)) H s = _
+      have decomp : Pperp a (query F) H = fun u => contribution F a H u +
+          ComplexQ.sum ds (fun D => query (D a) H u) := by
+        funext u
+        let y := (u.1,u.2.1,u.2.2 - H u.2.1)
+        change Pperp a (query F) H u = contribution F a H u + ComplexQ.sum ds (fun D => D a H y)
+        rw [← eq]
+        change query F H u - P0 a (query F) H u =
+          (query (P0 a F) H u - P0 a (query F) H u) + (F H y - P0 a F H y)
+        change F H y - _ = (P0 a F H y - _) + _
+        apply ext <;> simp only [re_sub,im_sub,re_add,im_add] <;> grind only
+      rw [work_perp]
+      change g.apply (Pperp a (query F) H) s = _
+      rw [decomp,g.unitary.add Register.full,g.unitary.map_sum Register.full]
+      apply ext <;> simp only [ComplexQ.sum,List.map_cons,List.sum_cons,List.map_map,
+        Function.comp_def,re_add,im_add,new,old,work]
+    · intro D hD
+      rcases List.mem_cons.mp hD with rfl | hD
+      · unfold new
+        rw [marked_work]
+        have b := contribution_bound F hit cap
+        simpa only [energy,F,evolve_norm,unit,avg_const opos,Rat.mul_one] using b
+      · obtain ⟨D,hd,rfl⟩ := List.mem_map.mp hD
+        unfold old
+        rw [marked_turn]
+        exact bd D hd
+
+private theorem uniform_output (F : Lift W X N) (hit : Flag X N) {e : Rat} (cap : Sparse hit e)
+    (out : Basis W X N → X) :
+    avg (allOracles X N) (fun H => ((enum (Basis W X N)).map fun s =>
+      bit (hit (out s) (H (out s))) * normSq (P0 (out s) F H s)).sum) ≤ e * energy F := by
+  unfold energy normSqVec
+  rw [avg_sum,avg_sum,← rsum_mul]
+  apply rsum_le
+  intro s _
+  let a := out s
+  rw [← refresh a,← refresh a (fun H => normSq (F H s)),← avg_mul]
+  apply avg_mono opos
+  intro H _
+  simp only [show out s = a from rfl,update_at,P0_update]
+  refine Rat.le_trans (sparse_mul hit cap a _ (nn _)) ?_
+  have hn : 0 ≤ e := Rat.le_trans (avg_nn fpos _ (fun _ => bit_nn _)) (cap a)
+  exact Rat.mul_le_mul_of_nonneg_left (jensen fpos _) hn
+
+def selected (hit : Flag X N) (out : Basis W X N → X) (D : X → Lift W X N) :=
+  avg (allOracles X N) fun H => ((enum (Basis W X N)).map fun s =>
+    bit (hit (out s) (H (out s))) * normSq (D (out s) H s)).sum
+
+private theorem selected_le (hit : Flag X N) (out : Basis W X N → X) (D : X → Lift W X N) :
+    selected hit out D ≤ marked hit D := by
+  apply avg_mono opos
+  intro H _
+  apply rsum_le
+  intro s _
+  exact term_le (enum X) (fun a => bit (hit a (H a)) * normSq (D a H s))
+    (fun _ => Rat.mul_nonneg (bit_nn _) (nn _)) (out s) (Register.full _)
+
+theorem compressed_bound (A : RealQromAlg W X N) (hit : Flag X N) {e : Rat}
+    (cap : Sparse hit e) (out : Basis W X N → X) :
+    winProb A (fun H s => hit (out s) (H (out s))) ≤
+      ((A.steps.length : Rat)+1)^2 * (2*e) := by
+  have unit := (A.first.unitary.norm A.psi0).trans A.unit
+  obtain ⟨ds,len,eq,bd⟩ := histories _ unit hit cap A.steps
+  let F := runQrom A
+  let ts := (fun a => P0 a F) :: ds
+  have sz : (ts.length : Rat) = (A.steps.length : Rat)+1 := by simp [ts,len]
+  have dec (a H s) : F H s = ComplexQ.sum ts (fun D => D a H s) := by
+    change F H s = P0 a F H s + ComplexQ.sum ds (fun D => D a H s)
+    rw [← eq]
+    change F H s = P0 a F H s + (F H s - P0 a F H s)
+    apply ext <;> simp only [re_add,im_add,re_sub,im_sub] <;> grind only
+  have upper (D) (h : D ∈ ts) : selected hit out D ≤ 2*e := by
+    rcases List.mem_cons.mp h with rfl | h
+    · have b := uniform_output F hit cap out
+      have norm : energy F = 1 := by simp only [energy,F,runQrom_unit,avg_const opos]
+      rw [norm,Rat.mul_one] at b
+      have hn := Rat.le_trans (avg_nn opos _ (fun _ => sum_nn _ _
+        (fun _ => Rat.mul_nonneg (bit_nn _) (nn _)))) b
+      exact Rat.le_trans b (by grind only)
+    · exact Rat.le_trans (selected_le hit out D) (bd D h)
+  have sumBd := rsum_le ts (selected hit out) (fun _ => 2*e) upper
+  rw [rsum_const] at sumBd
+  rw [← sz,Rat.pow_succ,Rat.pow_one,Rat.mul_assoc]
+  refine Rat.le_trans ?_ (Rat.mul_le_mul_of_nonneg_left sumBd Rat.natCast_nonneg)
+  unfold selected
+  rw [← avg_sum,← avg_mul]
+  apply avg_mono opos
+  intro H _
+  rw [swap ts,← rsum_mul]
+  apply rsum_le
+  intro s _
+  let a := out s
+  change (if hit a (H a) then normSq (F H s) else 0) ≤ _
+  rw [dec a]
+  cases h : hit a (H a) <;> simp only [show out s = a from rfl,bit,Bool.false_eq_true,
+    ↓reduceIte,Rat.one_mul,Rat.zero_mul,rsum_const,Rat.mul_zero]
+  · exact Rat.le_refl
+  · exact cauchy_sum ts _
+
+end Compressed
 end Quantum
 
-open Quantum
+open Quantum Quantum.ComplexQ Quantum.Compressed
 
-/-- Orthogonal finite queries with a coherent leak bound. At most one
-previously unflagged database coordinate can account for a new hit.
-Cauchy–Schwarz is applied to the propagated contributions of all queries. -/
-theorem quantum_rbr_step_amplitude_transition_bound
-    (s : P.Sound) (l : List α) (nd : l.Nodup) (db : α → Database P)
-    (allowed : Nat → Prop) (e : Rat) (he : 0 ≤ e)
-    (cap : ∀ i, i < P.r → allowed i → P.eps i ≤ e)
-    (ψ : Wave α) (norm : mass l ψ ≤ 1) (init : mark (flagged db) ψ = fun _ => 0)
-    (qs : List (Query P α)) (ok : ∀ q ∈ qs, Local l db allowed q) :
-    mass l (mark (flagged db) (run l ψ qs)) ≤ (qs.length : Rat)^2 * e := by
-  obtain ⟨xs,len,eq,bd⟩ := (histories nd s e he cap ψ norm init qs ok).2
-  rw [eq, ← len]
-  exact combine_cap _ _ id e bd
+variable {W X : Type} {N : Nat} [Register W] [Register X] [DecidableEq X] [NeZero N]
 
+theorem quantum_rbr_step_amplitude_transition_bound (F : Lift W X N)
+    (hit : Flag X N) {e : Rat} (cap : Sparse hit e) :
+    marked hit (contribution F) ≤ 2*e * energy F :=
+  Compressed.contribution_bound F hit cap
 
-namespace Interference
+theorem zhandry_compressed_oracle_rbr_true_qrom_bound (A : RealQromAlg W X N)
+    (hit : Flag X N) {e : Rat} (cap : Sparse hit e) (out : Basis W X N → X) :
+    winProb A (fun H s => hit (out s) (H (out s))) ≤
+      ((A.steps.length : Rat)+1)^2 * (2*e) :=
+  compressed_bound A hit cap out
 
-/-! A single four-valued coordinate can already exhibit interference.
-Each column of this Walsh matrix puts 1/4 on the marked row. -/
+/-! Uniform decoding of the public coins. A common multiple of the round
+alphabet lengths permits one addition oracle. Repetitions are elementary
+outcomes, so this also works for non-injective encodings. -/
 
-def walsh (x y : Nat) : Rat :=
-  if (x = 1 ∧ (y = 1 ∨ y = 3)) ∨ (x = 2 ∧ (y = 2 ∨ y = 3)) ∨
-      (x = 3 ∧ (y = 1 ∨ y = 2)) then -(1/2) else 1/2
+private def copies (l : List α) (k : Nat) := (List.replicate k l).flatten
 
-def start : Wave Nat := fun x => if x = 1 then 3/5 else if x = 2 then 4/5 else 0
+private theorem copies_succ (l : List α) (k : Nat) : copies l (k+1) = l ++ copies l k := by
+  simp [copies,List.replicate_succ]
 
-def first (x : Nat) := decide (x = 0)
+private theorem copies_len (l : List α) (k : Nat) : (copies l k).length = l.length * k := by
+  induction k with
+  | zero => simp [copies]
+  | succ k ih => rw [copies_succ,List.length_append,ih,Nat.mul_succ,Nat.add_comm]
 
-theorem basis_bounds_insufficient :
-    let l := [0,1,2,3]
-    Orthogonal l walsh ∧
-    (∀ x ∈ l, mass l (mark first (walsh x)) = 1/4) ∧
-    mass l start = 1 ∧ mass l (mark first start) = 0 ∧
-    mass l (mark first (act l walsh start)) = 49/100 ∧ (1:Rat)/4 < 49/100 := by
-  intro l
-  refine ⟨?_,?_,?_,?_,?_,?_⟩
-  · intro f
-    simp [l, mass, act, combine, walsh, Rat.add_zero]
-    grind only
-  · intro x hx
-    simp [l] at hx
-    rcases hx with rfl | rfl | rfl | rfl <;> simp [l,mass,mark,first,walsh] <;> grind only
-  · simp [l,mass,start]; grind only
-  · simp [l,mass,mark,first,start,Rat.zero_add]
-  · simp [l,mass,act,mark,combine,first,start,walsh]; grind only
-  · grind only
-end Interference
+private theorem copies_sum (l : List α) (k : Nat) (f : α → Rat) :
+    ((copies l k).map f).sum = k * (l.map f).sum := by
+  induction k with
+  | zero => simp [copies]
+  | succ k ih =>
+    rw [copies_succ,List.map_append,List.sum_append,ih,Rat.natCast_add,Rat.add_mul,
+      Rat.natCast_ofNat,Rat.one_mul,Rat.add_comm]
 
+private theorem get_enum (l : List α) (n : Nat) (h : n = l.length) :
+    (enum (Fin n)).map (fun i => l.get (Fin.cast h i)) = l := by
+  subst n
+  change (List.ofFn (fun i : Fin l.length => i)).map (fun i => l.get i) = l
+  rw [List.map_ofFn]; exact List.ofFn_getElem
 
-/-! Relating a measured output to the database. The database is addressed
-by the complete prefix and next message. A transcript records only the
-suffix starting at cut, so that a separately handled early fork need not
-be counted again. -/
+def decode (l : List α) (k : Nat) (sz : N = l.length * k) (z : Fin N) : α :=
+  (copies l k).get (Fin.cast (sz.trans (copies_len l k).symm) z)
 
-def Recorded (D : Database P) (cut : Nat) : P.Trace → Prop
-  | [] => True
-  | (m,z)::tr => (cut ≤ tr.length → D (tr,m) = some z) ∧ Recorded D cut tr
+theorem decode_uniform (l : List α) (k : Nat) (sz : N = l.length * k)
+    (f : α → Rat) : avg (enum (Fin N)) (fun z => f (decode l k sz z)) = avg l f := by
+  have pos : 0 < N := Nat.pos_of_ne_zero (NeZero.ne N)
+  have hp : 0 < k := Nat.pos_of_ne_zero fun h => by simp [h] at sz; omega
+  have len : (enum (Fin N)).length = N := List.length_finRange
+  change avg (enum (Fin N)) (f ∘ decode l k sz) = _
+  unfold avg decode
+  rw [← List.map_map, get_enum, copies_sum,len,sz,Rat.natCast_mul]
+  have hl : 0 < (l.length : Rat) := Rat.natCast_pos.mpr
+    (Nat.pos_of_ne_zero fun h => by simp [h] at sz; omega)
+  have hk := Rat.natCast_pos.mpr hp
+  have cancel {x y : Rat} (eq : x * (l.length * (k : Rat)) = y * (l.length * (k : Rat))) :
+      x = y := by
+    have hn := Rat.ne_of_gt (Rat.mul_pos hl hk)
+    rw [← Rat.mul_div_cancel (a := x) hn,eq,Rat.mul_div_cancel hn]
+  apply cancel
+  rw [Rat.div_mul_cancel (Rat.ne_of_gt (Rat.mul_pos hl hk)),
+    ← Rat.mul_assoc, Rat.div_mul_cancel (Rat.ne_of_gt hl),Rat.mul_comm]
 
-def boundary (cut : Nat) (tr : P.Trace) : P.Trace := tr.drop (tr.length - cut)
+/-- An oracle address encodes the full preceding transcript and next
+message. Prefixes store the actual addresses as well as decoded coins.
+The length is the round tag. Unused addresses may have arbitrary data. -/
+structure Experiment (P : RBRProtocol) (W X : Type) [Register W] [Register X]
+    (N : Nat) [NeZero N] where
+  alg : RealQromAlg W X N
+  prior : X → List (X × P.Ch)
+  msg : X → P.Msg
+  addr : Basis W X N → Nat → X
+  claim : Basis W X N → Nat → P.Ch
+  repeats : Nat → Nat
+  size : ∀ i, i < P.r → N = (P.coins i).length * repeats i
 
-theorem recorded_escape (D : Database P) (cut : Nat) (tr : P.Trace)
-    (len : tr.length ≤ P.r) (known : Recorded D cut tr)
-    (before : P.Doomed (boundary (P := P) cut tr)) (escaped : ¬ P.Doomed tr) :
-    ∃ a, hit a (D a) = true := by
-  induction tr with
-  | nil => exact False.elim (escaped (by simpa [boundary] using before))
-  | cons hd tr ih =>
-    obtain ⟨m,z⟩ := hd
-    rw [List.length_cons] at len
-    by_cases enough : cut ≤ tr.length
-    · by_cases old : P.Doomed tr
-      · refine ⟨(tr,m), ?_⟩
-        rw [known.1 enough]
-        have hz : P.doomed ((m,z)::tr) = false := Bool.eq_false_iff.mpr escaped
-        simp only [hit, decide_eq_true (show tr.length < P.r from len),
-          show P.doomed tr = true from old, RBRProtocol.escape, hz]
-        rfl
-      · apply ih (by omega) known.2 _ old
-        unfold boundary at *
-        rw [List.length_cons, show tr.length+1-cut = tr.length-cut+1 by omega,
-          List.drop_succ_cons] at before
-        exact before
-    · unfold boundary at before
-      rw [List.length_cons, Nat.sub_eq_zero_of_le (by omega), List.drop_zero] at before
-      exact False.elim (escaped before)
+/-- A single response modulus that works for every valid round. -/
+def alphabet (P : RBRProtocol) (k : Nat) :=
+  ((List.range k).map fun i => (P.coins i).length).prod
 
-structure Experiment (P : RBRProtocol) (Ω : Type) where
-  basis : List Ω
-  table : Ω → Database P
-  initial : Wave Ω
-  queries : List (Query P Ω)
-  output : Ω → P.Trace
+theorem alphabet_spec (P : RBRProtocol) (k : Nat) (hk : k ≤ P.r) :
+    0 < alphabet P k ∧ ∀ i, i < k → (P.coins i).length ∣ alphabet P k := by
+  induction k with
+  | zero => simp [alphabet]
+  | succ k ih =>
+    obtain ⟨pos,dvd⟩ := ih (by omega)
+    have eq : alphabet P (k+1) = alphabet P k * (P.coins k).length := by
+      simp [alphabet,List.range_succ,List.prod_append]
+    rw [eq]
+    refine ⟨Nat.mul_pos pos (P.positive k hk),fun i hi => ?_⟩
+    by_cases h : i = k
+    · subst i; exact Nat.dvd_mul_left _ _
+    · exact Nat.dvd_trans (dvd i (by omega)) (Nat.dvd_mul_right _ _)
+
+instance (P : RBRProtocol) : NeZero (alphabet P P.r) :=
+  ⟨Nat.ne_of_gt (alphabet_spec P _ (Nat.le_refl _)).1⟩
 
 namespace Experiment
 
-def success (E : Experiment P α) (x : α) :=
-  decide ((E.output x).length = P.r) && P.accept (E.output x)
+/-- Construct the uniform decoder directly from the protocol. -/
+def uniform (P : RBRProtocol) (alg : RealQromAlg W X (alphabet P P.r))
+    (prior : X → List (X × P.Ch)) (msg : X → P.Msg)
+    (addr : Basis W X (alphabet P P.r) → Nat → X)
+    (claim : Basis W X (alphabet P P.r) → Nat → P.Ch) :
+    Experiment P W X (alphabet P P.r) where
+  alg := alg
+  prior := prior
+  msg := msg
+  addr := addr
+  claim := claim
+  repeats i := alphabet P P.r / (P.coins i).length
+  size i hi := (Nat.mul_div_cancel' ((alphabet_spec P _ (Nat.le_refl _)).2 i hi)).symm
 
-def early (E : Experiment P α) (cut : Nat) (x : α) :=
-  E.success x && !P.doomed (boundary (P := P) cut (E.output x))
+variable (E : Experiment P W X N)
 
-def chance (E : Experiment P α) (event : α → Bool) :=
-  mass E.basis (mark event (run E.basis E.initial E.queries))
+def path (s : Basis W X N) (i : Nat) : List (X × P.Ch) :=
+  ((List.range i).map (fun j => (E.addr s j,E.claim s j))).reverse
 
-def Valid (E : Experiment P α) (cut q : Nat) : Prop :=
-  E.basis.Nodup ∧ mass E.basis E.initial ≤ 1 ∧
-  mark (flagged E.table) E.initial = (fun _ => 0) ∧
-  E.queries.length = q + 1 ∧
-  (∀ u ∈ E.queries, Local E.basis E.table (fun i => cut ≤ i) u) ∧
-  ∀ x ∈ E.basis, E.success x → Recorded (E.table x) cut (E.output x)
+omit [DecidableEq X] in
+theorem path_succ (s : Basis W X N) (i : Nat) :
+    E.path s (i+1) = (E.addr s i,E.claim s i) :: E.path s i := by
+  simp [path,List.range_succ]
 
-theorem verified (E : Experiment P α) (s : P.Sound) (cut q : Nat) (ok : E.Valid cut q)
-    (e : Rat) (pos : 0 ≤ e) (cap : ∀ i, i < P.r → cut ≤ i → P.eps i ≤ e) :
-    E.chance E.success ≤ E.chance (E.early cut) + ((q : Rat)+1)^2 * e := by
-  classical
-  obtain ⟨nd,norm,init,n,localQ,records⟩ := ok
-  have qrom := quantum_rbr_step_amplitude_transition_bound s E.basis nd E.table
-    (fun i => cut ≤ i) e pos cap E.initial norm init E.queries localQ
-  rw [n,Rat.natCast_add,Rat.natCast_ofNat] at qrom
-  refine Rat.le_trans ?_ (Rat.add_le_add_left.mpr qrom)
-  unfold chance mass
-  rw [← rsum_add]
-  apply rsum_le
-  intro x hx
-  have nn (f : Wave α) := Quantum.sq (f x)
-  by_cases succ : E.success x
-  · by_cases u : P.Doomed (boundary (P := P) cut (E.output x))
-    · obtain ⟨sz,acc⟩ := Bool.and_eq_true_iff.mp succ
-      have len := of_decide_eq_true sz
-      have h : flagged E.table x = true := decide_eq_true
-        (recorded_escape _ cut _ (Nat.le_of_eq len) (records x hx succ) u
-          (s.finish _ len acc))
-      simp only [mark,succ,h,↓reduceIte]
-      rw [Rat.add_comm]
-      exact Rat.le_trans (by rw [Rat.add_zero]; exact Rat.le_refl)
-        (Rat.add_le_add_left.mpr (Quantum.sq _))
-    · have h : E.early cut x = true := by simpa [early,succ,RBRProtocol.Doomed] using u
-      simp only [mark,succ,h,↓reduceIte]
-      exact Rat.le_trans (by rw [Rat.add_zero]; exact Rat.le_refl)
-        (Rat.add_le_add_left.mpr (Quantum.sq _))
-  · rw [show mark E.success _ x = 0 from ite_eq_right succ, Rat.zero_mul]
-    exact Rat.add_nonneg (nn _) (nn _)
+def traceOf (p : List (X × P.Ch)) : P.Trace := p.map fun x => (E.msg x.1,x.2)
+def tr (s : Basis W X N) (i : Nat) := E.traceOf (E.path s i)
 
-theorem straightline (E : Experiment P α) (s : P.Sound) (q : Nat) (ok : E.Valid 0 q)
-    (e : Rat) (pos : 0 ≤ e) (cap : ∀ i, i < P.r → P.eps i ≤ e) :
-    E.chance E.success ≤ ((q : Rat)+1)^2 * e := by
-  have zero (x : α) : E.early 0 x = false := by
-    simp [early, boundary, show P.doomed [] = true from s.start]
-  have vanish : E.chance (E.early 0) = 0 := by
-    simp only [chance, mass, mark, zero, Bool.false_eq_true, ↓reduceIte,
-      rsum_const,Rat.mul_zero]
-  simpa only [vanish,Rat.zero_add] using E.verified s 0 q ok e pos (fun i hi _ => cap i hi)
+omit [DecidableEq X] in
+@[simp] theorem path_len (s : Basis W X N) (i : Nat) : (E.path s i).length = i := by
+  simp [path]
+
+def Valid (H : Oracle X N) (s : Basis W X N) : Prop :=
+  ∀ i, (hi : i < P.r) → E.prior (E.addr s i) = E.path s i ∧
+    E.claim s i = decode (P.coins i) (E.repeats i) (E.size i hi) (H (E.addr s i))
+
+omit [DecidableEq X] in
+theorem tag {H : Oracle X N} {s : Basis W X N} (ok : E.Valid H s)
+    {i : Nat} (hi : i < P.r) : (E.prior (E.addr s i)).length = i := by
+  rw [(ok i hi).1,path_len]
+
+omit [DecidableEq X] in
+theorem separated {H : Oracle X N} {s : Basis W X N} (ok : E.Valid H s)
+    {i j : Nat} (hi : i < P.r) (hj : j < P.r) (ne : i ≠ j) :
+    E.addr s i ≠ E.addr s j := by
+  intro e
+  exact ne ((E.tag ok hi).symm.trans ((congrArg (fun x => (E.prior x).length) e).trans (E.tag ok hj)))
+
+theorem later_preserves {H : Oracle X N} {s : Basis W X N} (ok : E.Valid H s)
+    {i j : Nat} (lt : i < j) (hj : j < P.r) (z : Fin N) :
+    update H (E.addr s j) z (E.addr s i) = H (E.addr s i) :=
+  ite_eq_right (E.separated ok (Nat.lt_trans lt hj) hj (Nat.ne_of_lt lt))
+
+omit [DecidableEq X] in
+/-- If the simulator reads a later address first, it already knows each
+earlier address and the claimed public coin. These can be submitted in
+protocol order. Inconsistent guesses are rejected by Valid. -/
+theorem prefix_readout {H : Oracle X N} {s : Basis W X N} (ok : E.Valid H s)
+    {j : Nat} (hj : j < P.r) :
+    (E.prior (E.addr s j)).reverse =
+    (List.range j).map (fun i => (E.addr s i,E.claim s i)) := by
+  rw [(ok j hj).1]
+  simp [path]
+
+open Classical in
+noncomputable def success (H : Oracle X N) (s : Basis W X N) :=
+  decide (E.Valid H s) && P.accept (E.tr s P.r)
+
+noncomputable def early (cut : Nat) (H : Oracle X N) (s : Basis W X N) :=
+  E.success H s && !P.doomed (E.tr s cut)
+
+def hit (cut : Nat) (x : X) (z : Fin N) : Bool :=
+  let p := E.prior x
+  if h : p.length < P.r then
+    decide (cut ≤ p.length) && P.doomed (E.traceOf p) &&
+      P.escape (E.traceOf p) (E.msg x)
+        (decode (P.coins p.length) (E.repeats p.length) (E.size _ h) z)
+  else false
+
+omit [DecidableEq X] in
+theorem sparse (sound : P.Sound) (cut : Nat) {e : Rat} (he : 0 ≤ e)
+    (cap : ∀ i, i < P.r → cut ≤ i → P.eps i ≤ e) : Sparse (E.hit cut) e := by
+  intro x
+  let p := E.prior x
+  let t := E.traceOf p
+  have len : t.length = p.length := List.length_map _
+  by_cases hi : p.length < P.r
+  · by_cases hd : cut ≤ p.length ∧ P.Doomed t
+    · have step := sound.sparse t (E.msg x) (by omega) hd.2
+      rw [len] at step
+      have eq (z : Fin N) : E.hit cut x z =
+          P.escape t (E.msg x) (decode (P.coins p.length) (E.repeats _) (E.size _ hi) z) := by
+        simp only [hit,show E.prior x = p from rfl,dite_eq_left hi,decide_eq_true hd.1,
+          show P.doomed (E.traceOf p) = true from hd.2,Bool.true_and]
+        rfl
+      simp only [eq]
+      rw [decode_uniform _ _ _ (fun z => bit (P.escape t (E.msg x) z))]
+      refine Rat.le_trans ?_ (cap _ hi hd.1)
+      rw [avg,indicator_sum,RBRProtocol.eps,Rat.div_def,Rat.div_def]
+      exact Rat.mul_le_mul_of_nonneg_right (Rat.natCast_le_natCast.mpr step)
+        (Rat.le_of_lt (Rat.inv_pos.mpr (Rat.natCast_pos.mpr (P.positive _ hi))))
+    · have no : (decide (cut ≤ p.length) && P.doomed (E.traceOf p)) = false := by
+        apply Bool.eq_false_iff.mpr
+        intro h
+        exact hd ⟨of_decide_eq_true (Bool.and_eq_true_iff.mp h).1,(Bool.and_eq_true_iff.mp h).2⟩
+      simpa only [hit,show E.prior x = p from rfl,dite_eq_left hi,no,Bool.false_and,bit_false,
+        avg_const Quantum.fpos] using he
+  · simpa only [hit,show E.prior x = p from rfl,dite_eq_right hi,bit_false,avg_const Quantum.fpos] using he
+
+/-- Selection uses only the output, independent of the table. -/
+def witness (s : Basis W X N) : Nat → X
+  | 0 => s.2.1
+  | i+1 => if P.doomed (E.tr s i) then E.addr s i else witness s i
+
+omit [DecidableEq X] in
+private theorem escaped (H : Oracle X N) (s : Basis W X N) (ok : E.Valid H s)
+    (cut : Nat) (before : P.Doomed (E.tr s cut)) (n : Nat) (lo : cut ≤ n) (hi : n ≤ P.r)
+    (after : ¬ P.Doomed (E.tr s n)) :
+    E.hit cut (E.witness s n) (H (E.witness s n)) := by
+  induction n with
+  | zero => exact False.elim (after (by simpa [Nat.eq_zero_of_le_zero lo] using before))
+  | succ n ih =>
+    have lt : cut ≤ n := by
+      by_cases eq : cut = n+1
+      · exact False.elim (after (eq ▸ before))
+      · omega
+    by_cases d : P.Doomed (E.tr s n)
+    · have hd : P.doomed (E.tr s n) = true := d
+      have ha : P.escape (E.tr s n) (E.msg (E.addr s n)) (E.claim s n) := by
+        unfold RBRProtocol.escape
+        rw [Bool.not_eq_true']
+        have last : E.tr s (n+1) = (E.msg (E.addr s n),E.claim s n) :: E.tr s n := by
+          rw [tr,path_succ]; rfl
+        rw [last] at after
+        exact Bool.eq_false_iff.mpr after
+      rw [witness,ite_eq_left hd]
+      unfold hit
+      simp only [(ok n hi).1,path_len,show n < P.r from hi,↓reduceDIte,decide_eq_true lt,
+        Bool.true_and]
+      rw [← (ok n hi).2]
+      exact Bool.and_eq_true_iff.mpr ⟨hd,ha⟩
+    · unfold RBRProtocol.Doomed at d
+      rw [witness,ite_eq_right d]
+      exact ih lt (by omega) d
+
 end Experiment
 
+private theorem event_mono (A : RealQromAlg W X N)
+    {f g : Oracle X N → Basis W X N → Bool} (h : ∀ H s, f H s → g H s) :
+    winProb A f ≤ winProb A g := by
+  apply avg_mono Quantum.opos
+  intro H _
+  apply rsum_le
+  intro s _
+  by_cases b : f H s
+  · rw [ite_eq_left b,ite_eq_left (h H s b)]; exact Rat.le_refl
+  · rw [ite_eq_right b]; split
+    · exact nn _
+    · exact Rat.le_refl
 
-/-! Conditional reductions. A CRS switch, a measurement of openings, and
-a single measure-and-reprogram reduction are cryptographic hypotheses.
-Their costs are separate from the finite counting and amplitude arguments. -/
+private theorem event_union (A : RealQromAlg W X N)
+    {f g k : Oracle X N → Basis W X N → Bool} (h : ∀ H s, f H s → g H s ∨ k H s) :
+    winProb A f ≤ winProb A g + winProb A k := by
+  unfold winProb normSqOn
+  rw [← avg_add]
+  apply avg_mono Quantum.opos
+  intro H _
+  rw [← rsum_add]
+  apply rsum_le
+  intro s _
+  have aux := h H s
+  have hn := nn (runQrom A H s)
+  cases hf : f H s <;> cases hg : g H s <;> cases hk : k H s <;>
+    simp_all only [Bool.false_eq_true,↓reduceIte,Rat.zero_add,Rat.add_zero] <;> grind only
+
+namespace Experiment
+variable (E : Experiment P W X N)
+
+theorem verified (sound : P.Sound) (cut : Nat) (lo : cut ≤ P.r)
+    {e : Rat} (he : 0 ≤ e) (cap : ∀ i, i < P.r → cut ≤ i → P.eps i ≤ e) :
+    winProb E.alg E.success ≤ winProb E.alg (E.early cut) +
+      ((E.alg.steps.length : Rat)+1)^2 * (2*e) := by
+  have bound := zhandry_compressed_oracle_rbr_true_qrom_bound E.alg (E.hit cut)
+    (E.sparse sound cut he cap) (fun s => E.witness s P.r)
+  classical
+  refine Rat.le_trans (event_union E.alg ?_) (Rat.add_le_add_left.mpr bound)
+  intro H s win
+  by_cases d : P.Doomed (E.tr s cut)
+  · obtain ⟨ok,acc⟩ := Bool.and_eq_true_iff.mp win
+    have len : (E.tr s P.r).length = P.r := by simp [tr,traceOf]
+    exact .inr (E.escaped H s (of_decide_eq_true ok) cut d _ lo (Nat.le_refl _)
+      (sound.finish _ len acc))
+  · left
+    simp [early,win,Bool.eq_false_iff.mpr d]
+
+theorem straightline (sound : P.Sound) {e : Rat} (he : 0 ≤ e)
+    (cap : ∀ i, i < P.r → P.eps i ≤ e) :
+    winProb E.alg E.success ≤ ((E.alg.steps.length : Rat)+1)^2 * (2*e) := by
+  have vanish : winProb E.alg (E.early 0) = 0 := by
+    have h (H s) : E.early 0 H s = false := by
+      simp [early,tr,traceOf,path,show P.doomed [] = true from sound.start]
+    simp only [winProb,normSqOn,h,Bool.false_eq_true,↓reduceIte,
+      rsum_const,Rat.mul_zero,avg_const Quantum.opos]
+  simpa only [vanish,Rat.zero_add] using E.verified sound 0 (Nat.zero_le _) he (fun i hi _ => cap i hi)
+
+def targets (cut : Nat) (s : Basis W X N) := (List.range cut).map (E.addr s)
+
+omit [DecidableEq X] in
+theorem targets_nodup {H : Oracle X N} {s : Basis W X N} (ok : E.Valid H s)
+    {cut : Nat} (lo : cut ≤ P.r) : (E.targets cut s).Nodup := by
+  apply List.pairwise_map.mpr
+  apply (List.nodup_range (n := cut)).imp_of_mem
+  intro i j hi hj ne
+  exact E.separated ok (Nat.lt_of_lt_of_le (List.mem_range.mp hi) lo)
+    (Nat.lt_of_lt_of_le (List.mem_range.mp hj) lo) ne
+
+/-- This is the probability of the simulator with independently drawn
+challenges. A query for a later opening may occur first. Its full prefix
+gives the earlier inputs by prefix_readout. On every accepted branch
+the round tags are distinct and Valid checks all earlier guesses. -/
+noncomputable def openingProbability (cut : Nat) :=
+  simulatorProb E.alg (E.targets cut) (E.early cut)
+
+theorem openingProbability_bounds (cut : Nat) :
+    0 ≤ E.openingProbability cut ∧ E.openingProbability cut ≤ 1 :=
+  ⟨simulatorProb_nonneg E.alg _ _, simulatorProb_le_one E.alg cut (E.targets cut)
+    (fun s => by simp [targets]) _⟩
+
+theorem adaptive (sound : P.Sound) (cut : Nat) (lo : cut ≤ P.r)
+    {e : Rat} (he : 0 ≤ e) (cap : ∀ i, i < P.r → cut ≤ i → P.eps i ≤ e) :
+    winProb E.alg E.success ≤ (2*(E.alg.steps.length : Rat)+1)^(2*cut) *
+      E.openingProbability cut + ((E.alg.steps.length : Rat)+1)^2 * (2*e) :=
+  Rat.le_trans (E.verified sound cut lo he cap) (Rat.add_le_add_right.mpr
+    (dfms_multiround_adaptive_measure_and_reprogram E.alg cut (E.targets cut)
+      (fun s => by simp [targets]) (E.early cut)))
+
+end Experiment
+
+/-! The two commitment games. A collision must exhibit two short openings
+of the same commitment. On agreement the verifier evaluates the pinned
+discrepancy transcript and checks its oracle answers. -/
 
 structure CommitmentKey where
   main : Key
@@ -1713,52 +3035,45 @@ open Classical in
 noncomputable def collision (v : Measurement α) (a : Anchor) (x : α) :=
   v.win x && !decide (v.Same a x)
 
-/-- Explicit interface to extraction or to the measured-opening reduction.
-On a win, both short openings refer to the same commitment. Agreement
-must transport the verifier checks to the pinned discrepancy transcript. -/
-def Realizes (v : Measurement α) (a : Anchor) {fresh : Bool}
-    (E : Experiment (a.protocol fresh) α) : Prop :=
-  ∀ x ∈ E.basis, v.win x →
-    (∀ i, i < a.gp.K →
-      (v.key x).Opens a.gp.M (v.C x i) (v.w x i) (v.r x i) ∧
-      (v.key x).Opens a.gp.M (v.C x i) (a.canonical i) (v.refBlind x i)) ∧
-    (v.Same a x → E.success x)
+def OpensBoth (v : Measurement α) (a : Anchor) (x : α) : Prop :=
+  ∀ i, i < a.gp.K →
+    (v.key x).Opens a.gp.M (v.C x i) (v.w x i) (v.r x i) ∧
+    (v.key x).Opens a.gp.M (v.C x i) (a.canonical i) (v.refBlind x i)
 
-theorem injective_transfer (v : Measurement α) (a : Anchor) {fresh : Bool}
-    (E : Experiment (a.protocol fresh) α) (link : v.Realizes a E)
-    (inj : ∀ x ∈ E.basis, (v.key x).InjectiveOnShort a.gp.M) :
-    E.chance v.win ≤ E.chance E.success := by
-  apply rsum_le
-  intro x hx
-  by_cases hw : v.win x
-  · obtain ⟨opens,transfer⟩ := link x hx hw
-    have ok := transfer fun i hi => inj x hx _ _ _ _ _ (opens i hi).1 (opens i hi).2
-    simp only [mark,hw,ok,↓reduceIte]
-    exact Rat.le_refl
-  · rw [show mark v.win _ x = 0 from ite_eq_right hw, Rat.zero_mul]
-    exact Quantum.sq _
+variable {fresh : Bool} (v : Measurement (Basis W X N)) (a : Anchor)
+    (E : Experiment (a.protocol fresh) W X N)
 
-theorem binding_transfer (v : Measurement α) (a : Anchor) {fresh : Bool}
-    (E : Experiment (a.protocol fresh) α) (link : v.Realizes a E) :
-    E.chance v.win ≤ E.chance (v.collision a) + E.chance E.success := by
+open Classical in
+noncomputable def pairCollision (s : Basis W X N) :=
+  v.collision a s && decide (v.OpensBoth a s)
+
+open Classical in
+/-- The measured hybrid gives the adversary a win on any valid collision.
+The same upper bound applies to any stricter check on that branch. -/
+noncomputable def measuredWin (H : Oracle X N) (s : Basis W X N) :=
+  v.win s && decide (v.OpensBoth a s) && (!decide (v.Same a s) || E.success H s)
+
+theorem injective_transfer (inj : ∀ s, (v.key s).InjectiveOnShort a.gp.M) :
+    winProb E.alg (v.measuredWin a E) ≤ winProb E.alg E.success := by
   classical
-  unfold Experiment.chance mass
-  rw [← rsum_add]
-  apply rsum_le
-  intro x hx
-  by_cases hw : v.win x
-  · by_cases hs : v.Same a x
-    · have ok := (link x hx hw).2 hs
-      simp only [mark,hw,ok,↓reduceIte]
-      rw [Rat.add_comm]
-      exact Rat.le_trans (by rw [Rat.add_zero]; exact Rat.le_refl)
-        (Rat.add_le_add_left.mpr (Quantum.sq _))
-    · have hc : v.collision a x := by simp [collision,hw,hs]
-      simp only [mark,hw,hc,↓reduceIte]
-      exact Rat.le_trans (by rw [Rat.add_zero]; exact Rat.le_refl)
-        (Rat.add_le_add_left.mpr (Quantum.sq _))
-  · rw [show mark v.win _ x = 0 from ite_eq_right hw, Rat.zero_mul]
-    exact Rat.add_nonneg (Quantum.sq _) (Quantum.sq _)
+  apply event_mono
+  intro H s hw
+  obtain ⟨ok,check⟩ := Bool.and_eq_true_iff.mp hw
+  have pair : v.OpensBoth a s := of_decide_eq_true (Bool.and_eq_true_iff.mp ok).2
+  have same : v.Same a s := fun i hi => inj s _ _ _ _ _ (pair i hi).1 (pair i hi).2
+  simpa [same] using check
+
+theorem binding_transfer :
+    winProb E.alg (v.measuredWin a E) ≤
+      winProb E.alg (fun _ => v.pairCollision a) + winProb E.alg E.success := by
+  classical
+  apply event_union
+  intro H s hw
+  obtain ⟨ok,check⟩ := Bool.and_eq_true_iff.mp hw
+  rcases Bool.or_eq_true_iff.mp check with diff | pass
+  · obtain ⟨win,pair⟩ := Bool.and_eq_true_iff.mp ok
+    exact .inl (Bool.and_eq_true_iff.mpr ⟨Bool.and_eq_true_iff.mpr ⟨win,diff⟩,pair⟩)
+  · exact .inr pass
 
 end Measurement
 
@@ -1766,24 +3081,6 @@ private theorem frac_nonneg (r : Frac) : 0 ≤ value r := by
   rw [value, Rat.div_def]
   exact Rat.mul_nonneg Rat.natCast_nonneg
     (Rat.le_of_lt (Rat.inv_pos.mpr (Rat.natCast_pos.mpr r.pos)))
-
-/-- Only the first c opening forks are reprogrammed. The one-fork
-hypotheses concern successive experiments, including any ordering loss
-in those experiments. No sumcheck round enters this induction. -/
-theorem reprogram_forks (q c : Nat) (fork : Nat → Rat) (loss : Rat)
-    (step : ∀ i, i < c → fork i ≤ (2*(q : Rat)+1)^2 * fork (i+1))
-    (last : fork c ≤ loss) :
-    fork 0 ≤ (2*(q : Rat)+1)^(2*c) * loss := by
-  induction c generalizing loss with
-  | zero => simpa using last
-  | succ c ih =>
-    have one := step c (Nat.lt_succ_self _)
-    have prev := ih _ (fun i hi => step i (Nat.lt_succ_of_lt hi)) one
-    rw [Nat.mul_succ, Lean.Grind.Semiring.pow_add, Rat.mul_assoc]
-    have hn : 0 ≤ 2*(q : Rat)+1 :=
-      Rat.add_nonneg (Rat.mul_nonneg (by decide) Rat.natCast_nonneg) (by decide)
-    exact Rat.le_trans prev (Rat.mul_le_mul_of_nonneg_left
-      (Rat.mul_le_mul_of_nonneg_left last (Rat.pow_nonneg hn)) (Rat.pow_nonneg hn))
 
 private theorem check_cap (a : Anchor) (fresh : Bool) (i : Nat) (hi : 2 ≤ i) :
     (a.protocol fresh).eps i ≤ value scRate := by
@@ -1798,45 +3095,78 @@ private theorem check_cap (a : Anchor) (fresh : Bool) (i : Nat) (hi : 2 ≤ i) :
   | _+3 => exact Rat.le_refl
 
 
-/-- Dual-mode and plain-CRS bounds for the same pinned instance.
-`dualReal` and `plainReal` are real-game success probabilities.
-The switch and collapse hypotheses are one-sided distinguishing gaps.
-The latter is independent of the cost of an actual short-opening collision.
-The final read is included in each experiment's query count. -/
+/-- A real-game success probability is itself an oracle experiment. -/
+structure Game (W X : Type) [Register W] [Register X] (N : Nat) [NeZero N] where
+  alg : RealQromAlg W X N
+  win : Oracle X N → Basis W X N → Bool
+
+def Game.chance (G : Game W X N) := winProb G.alg G.win
+
+theorem Game.chance_le_one (G : Game W X N) : G.chance ≤ 1 := by
+  refine Rat.le_trans (avg_mono Quantum.opos (g := fun _ => 1) ?_) ?_
+  · intro H _
+    rw [← runQrom_unit G.alg H]
+    apply rsum_le
+    intro s _
+    split
+    · exact Rat.le_refl
+    · exact nn _
+  · rw [avg_const Quantum.opos]
+    exact Rat.le_refl
+
+/-- The projection and Gram challenges are the two opening rounds. The
+optional mixer and all field checks are covered by the compressed bound.
+The opening term is an explicit probability, with no fork sequence. -/
 theorem spliff_composed_multiround_qrom_soundness
     (a : Anchor) (pin : a.Pinned) (hB : 0 < a.B) (ht : 1 ≤ a.gp.tau)
-    (bad : a.FalseOpening) (fresh : Bool) (qH c : Nat)
-    (dual : Experiment (a.protocol fresh) α) (ext : Measurement α)
-    (dualReal mlwe : Rat)
-    (switch : dualReal - dual.chance ext.win ≤ mlwe)
-    (injective : ∀ x ∈ dual.basis, (ext.key x).InjectiveOnShort a.gp.M)
-    (extracted : ext.Realizes a dual) (dualValid : dual.Valid 0 qH)
-    (plain : Experiment (a.protocol fresh) β) (measured : Measurement β)
-    (plainReal collapse binding opening : Rat)
-    (collapsing : plainReal - plain.chance measured.win ≤ collapse)
-    (shortCollision : plain.chance (measured.collision a) ≤ binding)
-    (anchored : measured.Realizes a plain) (plainValid : plain.Valid 2 qH)
-    (fork : Nat → Rat) (early : plain.chance (plain.early 2) ≤ fork 0)
-    (dfms : ∀ i, i < c → fork i ≤ (2*(qH : Rat)+1)^2 * fork (i+1))
-    (interactive : fork c ≤ opening) :
-    dualReal ≤ mlwe + ((qH : Rat)+1)^2 * a.maxRate ∧
-    plainReal ≤ collapse + (binding + ((2*(qH : Rat)+1)^(2*c) * opening +
-      ((qH : Rat)+1)^2 * value scRate)) := by
+    (bad : a.FalseOpening) (fresh : Bool)
+    (E : Experiment (a.protocol fresh) W X N) :
+    winProb E.alg E.success ≤
+      (2*(E.alg.steps.length : Rat)+1)^(2*2) * E.openingProbability 2 +
+        ((E.alg.steps.length : Rat)+1)^2 * (2*value scRate) := by
+  have lo : 2 ≤ (a.protocol fresh).r := by
+    change 2 ≤ a.rounds fresh
+    unfold Anchor.rounds; omega
+  exact E.adaptive (a.sound pin hB ht bad fresh) 2 lo (frac_nonneg _)
+    (fun i _ hi => check_cap a fresh i hi)
+
+variable {V Y : Type} {M : Nat} [Register V] [Register Y] [DecidableEq Y] [NeZero M]
+
+/-- One pinned instance, two CRS games. The advantages are the switch to
+the injective mode, the measured-opening gap and the probability of a
+pair of different short openings. The last conjunct gives the plain CRS
+bound without any simulator term as well. -/
+theorem spliff_bona_fide_adaptive_qrom_soundness
+    (a : Anchor) (pin : a.Pinned) (hB : 0 < a.B) (ht : 1 ≤ a.gp.tau)
+    (bad : a.FalseOpening) (fresh : Bool)
+    (dualReal : Game W X N) (dual : Experiment (a.protocol fresh) W X N)
+    (ext : Measurement (Basis W X N))
+    (injective : ∀ s, (ext.key s).InjectiveOnShort a.gp.M)
+    (plainReal : Game V Y M) (plain : Experiment (a.protocol fresh) V Y M)
+    (measured : Measurement (Basis V Y M))
+    (mlwe collapse msis_binding : Rat)
+    (switch : dualReal.chance - winProb dual.alg (ext.measuredWin a dual) ≤ mlwe)
+    (collapsing : plainReal.chance - winProb plain.alg (measured.measuredWin a plain) ≤ collapse)
+    (shortCollision : winProb plain.alg (fun _ => measured.pairCollision a) ≤ msis_binding) :
+    dualReal.chance ≤ mlwe + ((dual.alg.steps.length : Rat)+1)^2 * (2*a.maxRate) ∧
+    plainReal.chance ≤ collapse + (msis_binding +
+      ((2*(plain.alg.steps.length : Rat)+1)^(2*2) * plain.openingProbability 2 +
+       ((plain.alg.steps.length : Rat)+1)^2 * (2*value scRate))) ∧
+    plainReal.chance ≤ collapse + (msis_binding +
+      ((plain.alg.steps.length : Rat)+1)^2 * (2*a.maxRate)) := by
   have s := a.sound pin hB ht bad fresh
   have hn : 0 ≤ a.maxRate := Rat.le_trans (frac_nonneg a.binRate) (Anchor.left _ _)
   have hybrid {x y z : Rat} (h : x-y ≤ z) : x ≤ z+y := by
     have h' := (Rat.add_le_add_right (c := y)).mpr h
     rwa [Rat.sub_add_cancel] at h'
-  constructor
-  · refine Rat.le_trans (hybrid switch) (Rat.add_le_add_left.mpr ?_)
-    exact Rat.le_trans (ext.injective_transfer a dual extracted injective)
-      (dual.straightline s qH dualValid a.maxRate hn (fun i _ => a.cap fresh i))
-  · refine Rat.le_trans (hybrid collapsing) (Rat.add_le_add_left.mpr ?_)
-    refine Rat.le_trans (measured.binding_transfer a plain anchored) (plus shortCollision ?_)
-    have tail := plain.verified s 2 qH plainValid (value scRate) (frac_nonneg _)
-      (fun i _ hi => check_cap a fresh i hi)
-    exact Rat.le_trans tail (Rat.add_le_add_right.mpr
-      (Rat.le_trans early (reprogram_forks qH c fork opening dfms interactive)))
+  have transfer {b : Rat} (bound : winProb plain.alg plain.success ≤ b) :
+      plainReal.chance ≤ collapse + (msis_binding + b) :=
+    Rat.le_trans (hybrid collapsing) (Rat.add_le_add_left.mpr
+      (Rat.le_trans (measured.binding_transfer a plain) (plus shortCollision bound)))
+  exact ⟨Rat.le_trans (hybrid switch) (Rat.add_le_add_left.mpr
+    (Rat.le_trans (ext.injective_transfer a dual injective)
+      (dual.straightline s hn fun i _ => a.cap fresh i))),
+    transfer (spliff_composed_multiround_qrom_soundness a pin hB ht bad fresh plain),
+    transfer (plain.straightline s hn fun i _ => a.cap fresh i)⟩
 
 end Spliff.AdaptiveQrom
-

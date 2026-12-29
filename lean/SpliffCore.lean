@@ -1,5 +1,6 @@
 import PositiveConeGram
 import Spliff.Circuits
+import Spliff.Blake3
 import Spliff.Rv64
 import Spliff.LeafSumcheck
 import Spliff.CommittedBus
@@ -8,6 +9,9 @@ import Spliff.ZeroKnowledge
 import Spliff.SystemTheorems
 import Spliff.HeterogeneousDag
 import Spliff.OuterCascade
+import Spliff.PaperProofs
+import Spliff.CompletenessProofs
+import Spliff.AdaptiveQrom
 
 open PositiveConeGram.AxiomAudit
 open Lean Elab Command
@@ -187,6 +191,11 @@ open Lean Elab Command
   Spliff.Circuits.evalCone_complete
   Spliff.Circuits.sha256_sound_over_Z
   Spliff.Circuits.simon128_sound_over_Z
+  Spliff.Circuits.blake3Cone_certified
+  Spliff.Circuits.blake3Body_model
+  Spliff.Circuits.blake3_sound_over_Z
+  Spliff.Circuits.blake3_iff
+  Spliff.Circuits.blake3_descriptor_kat
   Spliff.Circuits.sha256_round_trip
   Spliff.Circuits.simon128_round_trip
   Spliff.Circuits.rvProgram_certified
