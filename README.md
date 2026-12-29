@@ -1,8 +1,6 @@
-# SPLIFF — Sumcheck-Free Positive-Cone Lattice Integer Fast Folding
+# SPLIFF — Short-Integer Positive-Cone Lattice Folding
 
-![SPLIFF Visual Overview](poster/spliff_poster_16x9.png)
-
-**SPLIFF** proves billions of Boolean, arithmetic carry-skip, lookup, and optimization gates by lifting constraints to the non-negative integer cone $b(x) = x(x - 1) \ge 0$ over $\mathbb{Z}$ and pairing high-arity (`K = 256 -> 18`) `INT8` matrix folding with pre-fold ternary (`{-1, 0, +1}`) modular projections and Bézout centered lifts under standard post-quantum **Module-SIS**.
+**SPLIFF** folds batches of Boolean, arithmetic carry-skip, lookup, and optimization gates by lifting constraints to the non-negative integer cone $b(x) = x(x - 1) \ge 0$ over $\mathbb{Z}$ and pairing high-arity (`K = 256 -> 18`, `K = 1,024 -> 18/19`) `INT8` matrix folding with pre-fold ternary (`{-1, 0, +1}`) modular projections and Bézout centered lifts under Module-SIS.
 
 Because $x(x - 1)$ vanishes on $\{0, 1\}$ and is strictly positive ($\ge +2$) on every other integer, gate errors **cannot go negative and cannot cancel across wires** — eliminating the 25–30 sequential extension-field gate sumcheck rounds that dominate conventional binary and lattice SNARK provers and reducing nonlinear gate proving to **1-bit bitwise `popcount` and integer/Tensor-Core matrix multiplication**.
 
@@ -66,8 +64,9 @@ python3 prover/circuit-certificate/certify_circuits.py
 
 - **[`lean/`](lean/)** — Zero-`sorry`, zero-Mathlib Lean `4.37.1` formalization (`16,548` lines across `Gates`, `SchwartzZippel`, `Extraction`, `Falsifiers`, `Composition`, `TopLevel`, `Reduction`, and `Gadgets`), compile-time gated by `#assert_std_axioms` across all `237` public theorems and `2,349` theorem constants: whole-DAG compiler equivalence over $\mathbb{Z}^M$, tight off-diagonal-coupled symmetric Gram bounds, CLT-free disjoint-coset fractional denominator clearing, pre-$J$ rational witness pinning, CRT sublattice vacuity, executable byte-level Logged-ROM verifier (`by decide +kernel` `279`-byte KATs), base-$2^{16}$ polynomial-carry BigInt multiplication, KKT auction welfare Sufficiency & Necessity, Chvátal–Gomory cuts, and 3-server replicated Shannon-blind sharing.
 - **[`prover/`](prover/)** — Native hardware provers (`apple-metal`, `linux-avx512-vulkan-xdna2`, `cuda-tensorcore`, `streaming-low-ram`, `ablation`, and the `36,352`-row `circuit-certificate` equivalence checker).
-- **[`apps/`](apps/)** — End-to-end applications (`pq-signatures`, `evm-block`, `solana-slot`, `semvm-contracts`, `rv64im-zkvm`, `coneprove-zkml`, `certified-optimization`, `homomorphic-delegation`).
-- **[`paper/`](paper/) & [`poster/`](poster/)** — Two-column LaTeX manuscript, compiled [`main.pdf`](paper/main.pdf), and 4K visual summary posters.
+- **[`apps/`](apps/)** — End-to-end applications and functional prototypes (`pq-signatures`, `evm-block`, `solana-slot`, `semvm-contracts`, `rv64im-zkvm`, `coneprove-zkml`, `certified-optimization`, `homomorphic-delegation`, `vfhe-blind-rotation`).
+- **[`docs/`](docs/)** — Architecture specifications and parameter verifiers ([`docs/private-cash/`](docs/private-cash/)).
+- **[`paper/`](paper/)** — Two-column LaTeX manuscript and compiled [`main.pdf`](paper/main.pdf).
 - **[`scripts/`](scripts/)** — Cryptographic parameter & multi-attack reduction verifiers (`verify_params.py`, `verify_reduction.py`), benchmark lock helper, and fail-closed publication audit (`hygiene_audit.py`).
 
 ---
