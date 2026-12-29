@@ -1,0 +1,103 @@
+\section{Lean 4 mechanization}\label{sec:lean}
+
+The development consists of two Lean~4.37.1 libraries without Mathlib. \textsf{PositiveConeGram} (nine modules and a root, 22,009 lines) formalizes the fold of \cref{sec:fold}: gates, the DAG compiler, the Gram count, extraction and the parameter profiles. \textsf{Spliff} (fourteen modules and a root, 16,264 lines) builds on it and formalizes concrete circuits and the closure of \cref{sec:closure}. \Cref{tab:lean} lists the principal declarations. This section states what each layer proves, how the proofs are audited, and where the mechanized statements stop.
+
+\begin{table*}[t]
+\caption{Principal mechanized declarations. The first eight are in \textsf{PositiveConeGram}, the remainder in \textsf{Spliff}; names are relative to the indicated module.}\label{tab:lean}
+\smalltable
+\renewcommand{\code}[1]{\nolinkurl{#1}}
+\begin{tabularx}{\textwidth}{@{}l l Y@{}}
+\toprule
+Module & Declaration & What is established\\\midrule
+\module{Gates}&\code{five_input_skip_adder_two_row_iff}&Two rows determine three digits under the input bounds (\cref{sec:skip}).\\
+\module{TopLevel}&\code{compileDag_sat_iff}&Existential equivalence for well-formed DAGs with distinct inputs.\\
+\module{SchwartzZippel}&\code{gram_zero_prob_theorem_2_1}&Finite count and geometric bound of \cref{thm:gram}.\\
+\module{Reduction}&\code{pre_J_rational_pinning_or_msis}&A uniqueness collision or equality of two reduced rationals.\\
+\module{Reduction}&\code{bin1_disjoint_coset_fractional_clearing}&The count behind \cref{lem:fraction} for one fractional reference.\\
+\module{Reduction}&\code{profileB4_strict_certified}&Units, margins \eqref{eq:radii}, CRT residues and the statistical sum for profile B4.\\
+\module{GameExtractor}&\code{two_stage_bin1_strict_knowledge_soundness}&Finite counting extraction over $\binlaw^{R\times M}\times S^{K\times\tau}$ with explicit collision vectors.\\
+\module{TopLevel}&\code{kat_byte_verifier_suite}&A byte-level verifier accepts an honest transcript and rejects five mutations.\\\midrule
+\module{Builder}&\code{evalCone_sound_over_Z}&Any builder state satisfying the code invariant yields a descriptor sound over $\Z$.\\
+\module{Circuits}&\code{sha256_sound_over_Z}&An integer witness accepted by the SHA-256 descriptor is the exact Boolean run, for every single-block message from the standard initial value.\\
+\module{Circuits}&\code{simon128_sound_over_Z}&The same for SIMON-128 and every public input.\\
+\module{Circuits}&\code{sha256_abc_kat_true}&The certified run reproduces the known digest of \texttt{"abc"}, by kernel evaluation.\\
+\module{Rv64}&\code{rv64im_sound_over_Z}&The RV64IM block descriptor computes $((xy+z)\oplus y)\bmod2^{64}$ on its three registers.\\
+\module{LeafSumcheck}&\code{leaf_closure_Fp3}&Acceptance count of the $\F_{p^3}$ leaf when (V7) fails over $\Z$, at most $2/|S_{\rm mix}|+2m/|S_{\rm sc}|$.\\
+\module{SuccinctSplitFold}&\code{shared_block_bin1_union_bound}&Per-block fractional survival, $BK\cdot2^{-R}$ in total.\\
+\module{OuterCascade}&\code{commit_before_sumcheck_step_sound}&One hop authenticates the mixed evaluation of the committed columns, or gives a collision.\\
+\module{OuterCascade}&\code{tight_limb_bridge}&Congruence modulo $\bar q$ and $p$ with $2(|X|+p|Q|)<M_{\rm crt}$ forces $X=pQ$.\\
+\module{OuterCascade}&\code{blinding_36_26}&Systematic $[I_{26}\mid D]$ on 36 rings: surjective, no left kernel, ten free ring coordinates.\\
+\module{ZeroKnowledge}&\code{libra_simulator_exact_bijection}&Mask shifts map the masked sumcheck transcript of any witness to that of any other.\\
+\module{HeterogeneousDag}&\code{knowledge_soundness}&Deterministic special soundness of the pooled opening: extracted tables satisfy every node, or a block collision exists.\\
+\module{SystemTheorems}&\code{spliff_succinct_end_to_end_knowledge_soundness}&Three statements for a parsed descriptor: rejection of malformed bytes, the leaf bound, and witness-or-collision extraction for the fold.\\
+\bottomrule
+\end{tabularx}
+\end{table*}
+
+\subsection{Verified circuit compilation}
+
+The circuits are ordinary transparent definitions. A builder state carries a DAG, the affine code emitted so far and a Boolean trace, and \module{Builder} proves that each of its operations preserves \code{CodeInvariant} (\cref{sec:compiler}). From the invariant alone it derives \code{evalCone_sound_over_Z} and \code{evalCone_complete}: an integer vector accepted by the emitted descriptor agrees with the generated witness on every slot and reproduces the model outputs, and the generated witness is accepted. \module{Circuits} writes SHA-256 and SIMON-128 as compositions of typed fragments whose slot costs add up in the type (26,880 slots for the SHA-256 body beside 768 input slots, 8,704 for SIMON), proves that each program satisfies the invariant, and concludes \code{sha256_sound_over_Z} and \code{simon128_sound_over_Z}. The SHA-256 statement ranges over every single-block message, with all 768 inputs tied publicly to the standard initial value and the padded block; the SIMON statement ranges over every public input. The Boolean models are tied to the standards by known-answer theorems that the kernel evaluates: the certified run of the SHA-256 program on \texttt{"abc"} equals an independent pure definition of the digest, and the SIMON-128 run reproduces the published test vector. Iff forms with pinned outputs and round-trip theorems close the loop from accepted integer witnesses to public outputs.
+
+\module{Rv64} applies the same builder to a multiply, add and exclusive-or block on three 64-bit registers. Here the model is proved equal to the arithmetic reference $((xy+z)\oplus y)\bmod2^{64}$ for all inputs by induction over the 64 partial-product rows, so soundness is against the instruction semantics and not only against a test vector.
+
+\lead{Descriptors.}
+The library prover of \cref{sec:impl} does not reimplement these circuits. An emitter serializes each certified builder run, checks the decoder round trip and writes the descriptor file the library loads. The release check of \cref{sec:audit} reruns the emitters against the checked modules and compares bytes: the SHA-256 descriptor (696,286 bytes), the SIMON-128 descriptor (219,957 bytes) and the RV64IM block descriptor (95,629 bytes) are byte-identical to the files in the prover tree. The digests of the first two equal those pinned by the operator certificate, which also extracts the same operators from the Metal, Vulkan, CUDA and streaming back ends. Two gaps remain. Each soundness theorem speaks about the descriptor of its own run, and independence of the descriptor from the input is checked at emission on two inputs for SHA-256 and for the RV64IM block, not proved. And the compact provers benchmarked in \cref{sec:outer} build their own circuits for private-input variants of the three hash and cipher workloads; those circuits, like BLAKE3, Keccak and the virtual-machine tables of \cref{sec:apps}, have no kernel-checked compiler statement and rest on the operator certificate or on tests.
+
+\subsection{Protocol reductions}
+
+\lead{The fold.}
+\module{SchwartzZippel} proves \cref{thm:gram} as an exact count over $S^{K\times\tau}$, with the tight example in two dimensions. \module{Reduction} proves the count behind \cref{lem:fraction} and the collision-or-equality step for two reduced rationals. It also defines a decidable strict-profile predicate that checks $\kappa d\ge1{,}792$, units through 254, the margins \eqref{eq:radii} and the full statistical sum $(K+1)/255^\tau+\eG+K2^{-R}<2^{-128}$ with the port term. Profiles B3 and B4 are certified by name, as are their rank-eight variants at $K=1{,}024$, and the release check of \cref{sec:audit} decides the predicate again in the kernel for every shape of \cref{tab:strict}. A further lemma checks the CRT exponent inequality of \cref{sec:proofs}.
+
+\module{GameExtractor} states extraction as a finite game. Its main theorem counts over the full challenge product and returns an outcome type whose collision vectors are explicit terms built from accepting oracle answers; a companion theorem shows the outcome is unobtainable for a never-accepting prover, so the statement is not vacuous. Because it counts instead of running a two-attempt algorithm, it has no $K\sqrt{\Au}$ loss. It complements \cref{thm:knowledge} and does not replace it: the kernel contains no randomized rewinding machine, no running-time bound and no reduction to an asymptotic assumption.
+
+\lead{Leaf, blocks and cascade.}
+\module{LeafSumcheck} defines $\F_{p^3}$ with its inverse, proves the quadratic sumcheck count and the adaptive leaf bound \code{leaf_closure_Fp3} under an explicit no-wraparound hypothesis $2\cdot\mathrm{bound}<p$. \module{SuccinctSplitFold} proves that the shared-block functional factors as a Kronecker product, the per-block union bound, and extraction across two layers with a certified rank-eight split profile. \module{CommittedBus} proves the multiset and fractional-sum bus arguments of \cref{sec:gadgets}, including zero factors and duplicates, and the limb cone of \cref{sec:mul}. \module{OuterCascade} proves the base-85 digit lemmas, the dual-modulus quotient bridge with its five-digit certificate over the whole signed range, one-hop soundness for the message order of \cref{sec:cascade}, the reduction of a hop to the next table, and the systematic blinding rank. \module{HeterogeneousDag} proves key binding, completeness and special soundness for pooled folds, with a nonempty two-node example.
+
+\lead{Zero knowledge.}
+\module{ZeroKnowledge} proves the Libra mask bijection and with it perfect simulation of the masked sumcheck transcript, homomorphy of blinded commitments under the fold, and that a uniform pad makes the commitment payload witness-independent. Its composite statement is a conjunction of these bijections with one inequality between distinguishing advantages. The real, hybrid and simulated transcripts in that inequality are abstract functions of the coins, not the protocol's transcript, and the hypothesis is that the hybrid and the simulator are indistinguishable by count; what the conclusion leaves on its right-hand side is the Module-LWE advantage between the real transcript and the hybrid. Its rejection clause is the arithmetic inequality $12\,b_{\rm shift}\le\sigma$ for a per-coordinate bound $b_{\rm shift}=32{,}512$ and $\sigma=390{,}144$, together with box bounds on an accepted response. It is neither the Euclidean condition of \cref{sec:zk} nor the width $\sigma=16{,}384$ of the compact implementation, and no discrete-Gaussian tail or rejection-sampling distribution is formalized.
+
+\lead{Composition.}
+\module{SystemTheorems} lowers a descriptor to the linear operator and port matrices of \eqref{eq:aff} and defines an executable verifier that parses descriptor bytes and runs the fold checks with the leaf. Its main theorem is a conjunction of three statements that are not combined into one bound: malformed bytes are always rejected; the leaf bound applies when (V7) fails; and, for the fold with a raw response, acceptance above $K2^{-R}+Ks^{-\tau}+\eG$ yields a satisfying witness for every column or a named collision vector. The third statement fixes one shared tied input across columns with per-column outputs. The executable verifier requires the descriptor height to be a power of two equal to $M$, which none of the three emitted descriptors satisfies without padding, so the theorem does not yet apply to them as emitted. Further theorems cover honest completeness with the $40/41$ projection pass rate of \eqref{eq:honest}, a state-machine statement combining \textsf{MemCheck} with the fractional-sum bus, optimality certificates (\cref{sec:proofs}) and threshold sharing (\cref{sec:apps}).
+
+\subsection{Auditing the statements}\label{sec:audit}
+
+A proof assistant guarantees that theorems follow from definitions. It does not guarantee that a theorem says something. Four controls address this. The last three run in the \emph{release check}, a script executed whenever this paper is built, which also regenerates every measured table from the repository's records.
+
+\lead{Axiom gate.}
+Each library root runs a compile-time gate over its own environment. It rejects every axiom and every opaque constant, and checks each theorem constant, generated and private ones included, for dependence on anything beyond \texttt{propext}, \texttt{Classical.choice} and \texttt{Quot.sound}. The gate passes 2,811 theorem constants of \textsf{PositiveConeGram} with 301 named declarations, and 2,414 theorem constants across the fourteen \textsf{Spliff} modules. Sources contain no \texttt{sorry}, \texttt{native\_decide} or added axiom.
+
+\lead{Kernel re-evaluation.}
+The release check feeds both roots to the kernel again, re-decides the byte-level known-answer suite with \texttt{decide +kernel}, re-decides the strict predicate for every parameter shape in the paper, including both integers adjacent to each irrational $\sqrt{1{,}296M}$, and requires each to report no axioms.
+
+\lead{Mutation controls.}
+A statement that survives arbitrary changes is vacuous. The byte verifier's suite rejects mutations of $C$, $Y$, one off-diagonal Gram entry, $Z$ and a trailing byte. In addition the release check submits mutated \emph{statements} to the kernel and requires each to fail: a strict profile with $\tau$ lowered to 16, with rank lowered to six and with an oversized projection bound, a perturbed RV64IM reference vector, a perturbed base-85 recomposition, a blinding rank equal to the number of equations, and a Gaussian width one below $12\,b_{\rm shift}$. All seven are rejected while their five unmutated counterparts hold. These are hand-written controls on the load-bearing statements, not an exhaustive mutation campaign.
+
+\lead{Counterexamples.}
+Seven named counterexamples (\texttt{tooth1}--\texttt{tooth7}) are theorems: each exhibits a transcript or parameter choice that a weakened protocol would accept, which documents why the corresponding hypothesis is present.
+
+\subsection{Specification and trust boundary}
+
+\begin{table*}[t]
+\caption{What is proved where. Each row compares one obligation across the paper's theorems, the mechanized libraries and the executed provers and verifiers.}\label{tab:gap}
+\smalltable
+\renewcommand{\arraystretch}{1.22}
+\begin{tabularx}{\textwidth}{@{}Y Y Y@{}}
+\toprule
+Paper & Lean & Executed code\\\midrule
+\textbf{Projection law.} Dense $\binlaw$, full height or shared block. & $\binlaw$ counts for both layouts; uniform bits in the byte fixture. & Dense $\binlaw$ planes from the transcript stream, one shared block.\\
+\textbf{(V1) threshold.} $\Bj$ obeys \eqref{eq:radii} and \eqref{eq:honest}. & A parameter, tested by the strict predicate. & Squared norm at most $1{,}296M$ per column or block; enforced by the prover on the compact wire.\\
+\textbf{Denominators.} \Cref{lem:fraction}. & Exact count for one fixed reference. & No extraction is executed.\\
+\textbf{Rank.} $\kappa=7$ with shared blocks; full columns as in \cref{tab:strict}. & Predicate requires $\kappa d\ge1{,}792$ and no Core-SVP estimate; both ranks certified. & Rank-7 and rank-8 block keys; 128 native-field coefficients on the compact wire.\\
+\textbf{Statement.} Distinct public ports per column. & Per-column outputs with a shared tied input; common offset in the byte fixture. & Per-column inputs and outputs.\\
+\textbf{Circuit.} Any well-formed DAG. & SHA-256, SIMON-128 and one RV64IM block, sound over $\Z$ with known answers. & The library loads the same descriptors byte for byte; the compact provers' circuits and the VM tables rest on a certificate or tests.\\
+\textbf{(V7).} Integer identity, or leaf sumcheck with a lift. & Leaf count under a no-wraparound hypothesis. & $\F_{p^3}$ sumcheck; hidden digit ranges not independently proved on the compact wire.\\
+\textbf{Cascade.} Message order and quotient ties of \cref{sec:cascade}. & One-hop soundness, digit and bridge lemmas; no multi-hop composition. & Four hops (compact) or the $\Ro$ cascade (library).\\
+\textbf{Fiat--Shamir.} Binding order; no adaptive theorem. & None. The byte fixture takes challenges from fixed functions. & Running BLAKE3 transcript over the full prefix.\\
+\textbf{Probability.} Interactive bound \eqref{eq:err} with $K\sqrt{\Au}$. & Finite product counts and explicit-provenance extraction; no rewinding machine. & Deterministic verification.\\
+\textbf{Zero knowledge.} Design of \cref{sec:zk}; no composed simulator. & Mask and pad bijections, rank and per-coordinate width inequalities, over abstract transcripts. & Masks and Gaussians from the system generator.\\
+\textbf{Implementation.} Not modelled. & An executable verifier fixture (279-byte known answer). & C++, Metal, Vulkan and CUDA code, tested by pinned digests and mutation suites.\\
+\bottomrule
+\end{tabularx}
+\end{table*}
+
+\Cref{tab:gap} compares the three artifacts obligation by obligation. Three boundaries deserve emphasis. First, the probabilistic statements of the paper are interactive and classical, and Lean proves their counting cores; no theorem programs a random oracle or bounds an adaptive prover. Second, the mechanized closure is modular: the leaf, one cascade hop, the quotient bridge and the blinding rank are each proved, and their multi-hop composition with the fold into one soundness or zero-knowledge statement is not. Third, nothing connects the C++ and GPU implementations to the Lean definitions except the shared descriptors, pinned transcript digests and tests. The operator certificate narrows the last gap for circuits: it recompiles source sections of each back end, compares complete ordered graphs and expanded operators, and pins their digests. It covers circuit construction and says nothing about accelerator execution or transcripts.

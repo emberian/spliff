@@ -1,0 +1,776 @@
+//! The verifier uses the transpose of exactly the two multilinear forms
+//! produced by the prover. The model column for row o holds that row's
+//! bitplanes across matrices. R acts on the columns, so opening a coordinate
+//! of R*C is opening the same linear combination of their preimages.
+use crate::{
+    field::*, moe_transformer::*, outer::*, positive_cone::*, sumcheck::Pair, transcript::*,
+};
+
+pub struct Eq {
+    lo: Vec<F>,
+    hi: Vec<F>,
+    shift: usize,
+}
+impl Eq {
+    pub fn new(r: &[F]) -> Self {
+        let shift = r.len() / 2;
+        Self {
+            lo: eq(&r[..shift]),
+            hi: eq(&r[shift..]),
+            shift,
+        }
+    }
+    pub fn at(&self, i: usize) -> F {
+        self.lo[i % self.lo.len()] * self.hi[i >> self.shift]
+    }
+}
+use crate::{
+    contract::{Packed, Term},
+    sumcheck as sc,
+};
+use rayon::prelude::*;
+fn lut_start(c: &Cone) -> usize {
+    c.products.len().next_multiple_of(16)
+}
+fn gemm_len(c: &Cone, m: &Model) -> usize {
+    c.gemms
+        .iter()
+        .map(|g| g.matrices.len() * m.mats[g.matrices[0]].width)
+        .sum::<usize>()
+        .next_multiple_of(16 * c.lanes())
+}
+pub fn count(c: &Cone, m: &Model) -> usize {
+    gemm_len(c, m) + (lut_start(c) + 16 * c.lookups.len()) * c.lanes()
+}
+pub struct Coeff {
+    token: Vec<F>,
+    embed: Vec<F>,
+    rho: Vec<Vec<F>>,
+    gate: Vec<F>,
+    lut: Vec<F>,
+    winner: Vec<F>,
+}
+impl Coeff {
+    pub fn draw(c: &Cone, m: &Model, seed: [u8; 32]) -> Self {
+        let mut r = Coins::new(&seed);
+        let rho = c
+            .gemms
+            .par_iter()
+            .enumerate()
+            .map(|(i, g)| {
+                let mut r =
+                    Coins::new(blake3::keyed_hash(&seed, &(i as u64).to_le_bytes()).as_bytes());
+                let mut v = vec![ZERO; m.mats[g.matrices[0]].rows];
+                for _ in 0..18 {
+                    let a = r.f();
+                    for chunk in v.chunks_mut(8) {
+                        for (x, b) in chunk.iter_mut().zip(r.word().to_le_bytes()) {
+                            *x += a.times(b as i8 as i64);
+                        }
+                    }
+                }
+                v
+            })
+            .collect();
+        let mut draw = |n: usize| {
+            let salt: [u8; 32] = std::array::from_fn(|_| r.word() as u8);
+            let mut out = vec![ZERO; n];
+            out.par_chunks_mut(4096).enumerate().for_each(|(i, chunk)| {
+                let mut r =
+                    Coins::new(blake3::keyed_hash(&salt, &(i as u64).to_le_bytes()).as_bytes());
+                for x in chunk {
+                    *x = r.f();
+                }
+            });
+            out
+        };
+        let mut token = draw(c.tokens.len());
+        token.resize(c.lanes(), ZERO);
+        Self {
+            token,
+            rho,
+            embed: draw(m.sh.d),
+            gate: draw(c.gates.len()),
+            lut: draw(c.lookups.len()),
+            winner: draw(m.sh.vocab * c.answers.len()),
+        }
+    }
+}
+// Coefficients of a gate and a token are drawn separately after binding
+// the trace. Product slots run token-fast, including zero padded lanes.
+fn products(c: &Cone, m: &Model, a: &Coeff, sparse: bool) -> Products {
+    let d = c.lanes();
+    let n = c.tokens.len();
+    let rows: Vec<_> = c.values.chunks_exact(c.cells.len()).collect();
+    let mut mats = vec![[ZERO; 2]; gemm_len(c, m)];
+    let mut terms = vec![[0i32; 2]; count(c, m) - mats.len()];
+    let mut jobs = vec![];
+    let mut left = mats.as_mut_slice();
+    for (g, rho) in c.gemms.iter().zip(&a.rho) {
+        for (&id, x) in g.matrices.iter().zip(&g.inputs) {
+            let mat = &m.mats[id];
+            let (dest, rest) = left.split_at_mut(mat.width);
+            left = rest;
+            jobs.push((dest, mat, rho, x, g.matrices.len() > 1));
+        }
+    }
+    jobs.into_par_iter()
+        .for_each(|(dest, mat, rho, x, routed)| {
+            for (row, &w) in mat.w.chunks_exact(mat.width).zip(rho) {
+                let lut: [F; 16] = std::array::from_fn(|i| w.times(i as i64 - 8));
+                for (p, &v) in dest.iter_mut().zip(row) {
+                    p[0] += lut[(v + 8) as usize];
+                }
+            }
+            // Routed inputs are contiguous signed cells. Skip a full zero
+            // token vector before field arithmetic. The weight endpoint
+            // above is still required even for an unused expert.
+            if sparse && routed {
+                let start = x[0].i as usize;
+                debug_assert!(x.iter().enumerate().all(|(i, u)| u.i as usize == start + i));
+                for (row, &w) in rows.iter().zip(&a.token) {
+                    let values = &row[start..start + x.len()];
+                    if values.iter().all(|&v| v == 0) {
+                        continue;
+                    }
+                    for (p, &v) in dest.iter_mut().zip(values) {
+                        p[1] += w.times(v.into());
+                    }
+                }
+                return;
+            }
+            for (row, &w) in rows.iter().zip(&a.token) {
+                for (p, u) in dest.iter_mut().zip(x) {
+                    let v = i64::from(row[u.i as usize]);
+                    if sparse {
+                        if v != 0 {
+                            p[1] += w.times(v);
+                        }
+                    } else {
+                        p[1] += w.scale(signed(v));
+                    }
+                }
+            }
+        });
+    let (gates, luts) = terms.split_at_mut(lut_start(c) * d);
+    let mut weights = Vec::with_capacity(c.products.len());
+    for (g, &v) in c.gates.iter().zip(&a.gate) {
+        weights.resize(g.products as usize, v);
+    }
+    gates
+        .par_chunks_exact_mut(d)
+        .zip(&c.products)
+        .with_min_len(1024)
+        .for_each(|(dst, &(i, j, k))| {
+            let source = (j >> 24) as usize;
+            let idx = (j & INDEX) as usize;
+            let y = if source != 0 {
+                rows[source - 1][idx]
+            } else {
+                0
+            };
+            for t in 0..n {
+                let x = rows[t][i as usize];
+                let y = if source == 0 {
+                    rows[t][idx]
+                } else if t >= source - 1 {
+                    y
+                } else {
+                    0
+                };
+                dst[t] = [x.checked_mul(k).unwrap(), y];
+            }
+        });
+    let tabs = [EXP_TABLE, SILU_TABLE];
+    luts.par_chunks_exact_mut(16 * d)
+        .zip(&c.lookups)
+        .for_each(|(dst, l)| {
+            for (i, col) in dst.chunks_mut(d).enumerate() {
+                let tab = &tabs[l.silu as usize][16 * i..][..16];
+                for (t, row) in rows.iter().enumerate() {
+                    let y: i32 = tab
+                        .iter()
+                        .zip(&row[l.col as usize..])
+                        .map(|(x, y)| x * y)
+                        .sum();
+                    col[t] = [row[l.row as usize + i], y];
+                }
+            }
+        });
+    weights.resize(lut_start(c), ZERO);
+    for &w in &a.lut {
+        weights.extend([w; 16]);
+    }
+    assert_eq!(weights.len() * d, terms.len());
+    Products {
+        mats,
+        terms,
+        weight: weights,
+        gram: vec![],
+        lanes: d,
+    }
+}
+
+// Four token slots are contracted before allocating the Metal table.
+// GEMM projections and Gram pairs are already field elements. All other
+// right operands are i32 and the left side is gate * token * i32.
+const PACK: usize = 4;
+struct Products {
+    mats: Vec<Pair>,
+    terms: Vec<[i32; 2]>,
+    weight: Vec<F>,
+    gram: Vec<Pair>,
+    lanes: usize,
+}
+fn dense_cross(p: &[Pair]) -> [F; PACK * PACK] {
+    p.par_chunks(8192)
+        .map(|chunk| {
+            let mut g = [ZERO; PACK * PACK];
+            for row in chunk.chunks(PACK) {
+                for (i, x) in row.iter().enumerate() {
+                    for (j, y) in row.iter().enumerate() {
+                        g[i * PACK + j] += x[0] * y[1];
+                    }
+                }
+            }
+            g
+        })
+        .reduce(
+            || [ZERO; PACK * PACK],
+            |a, b| std::array::from_fn(|i| a[i] + b[i]),
+        )
+}
+impl Products {
+    fn cross(&self, token: &[F], sparse: bool) -> Vec<F> {
+        let d = self.lanes;
+        // Accumulate 512 gate coefficients before reducing. x and y are
+        // bounded by the circuit (at most 22 and 31 magnitude bits), so
+        // 61 + 22 + 31 + 9 < 127. Negative operands use signed i128.
+        let packed = self
+            .terms
+            .par_chunks(512 * d)
+            .zip(self.weight.par_chunks(512))
+            .map(|(block, w)| {
+                let mut tmp = vec![[0i128; 3]; d * PACK];
+                for (group, w) in block.chunks_exact(d).zip(w) {
+                    for (xy, dst) in group
+                        .chunks_exact(PACK)
+                        .zip(tmp.chunks_exact_mut(PACK * PACK))
+                    {
+                        for (x, row) in xy.iter().zip(dst.chunks_exact_mut(PACK)) {
+                            let a = i64::from(x[0]);
+                            if sparse && a == 0 {
+                                continue;
+                            }
+                            for (y, v) in xy.iter().zip(row) {
+                                let b = i128::from(a * i64::from(y[1]));
+                                for (dst, coefficient) in v.iter_mut().zip(w.0) {
+                                    *dst += b * i128::from(coefficient);
+                                }
+                            }
+                        }
+                    }
+                }
+                let mut part = [ZERO; PACK * PACK];
+                for (i, v) in tmp.into_iter().enumerate() {
+                    part[i % (PACK * PACK)] +=
+                        F(v.map(|x| signed((x % i128::from(P)) as i64))) * token[i / PACK];
+                }
+                part
+            })
+            .reduce(
+                || [ZERO; PACK * PACK],
+                |a, b| std::array::from_fn(|i| a[i] + b[i]),
+            );
+        let m = dense_cross(&self.mats);
+        let g = dense_cross(&self.gram);
+        (0..PACK * PACK).map(|i| m[i] + packed[i] + g[i]).collect()
+    }
+    fn interpolate(self, token: &[F], r: &[F], sparse: bool) -> crate::metal::Table {
+        let d = self.lanes;
+        let mut table = crate::metal::Table::new(
+            (self.mats.len() + self.terms.len() + self.gram.len()).div_ceil(PACK),
+        );
+        let (front, rest) = table.data().split_at_mut(self.mats.len() / PACK);
+        let (middle, tail) = rest.split_at_mut(self.terms.len() / PACK);
+        let dense = |src: &[Pair], dst: &mut [Pair]| {
+            dst.par_iter_mut()
+                .zip(src.par_chunks(PACK))
+                .with_min_len(2048)
+                .for_each(|(p, row)| {
+                    for (q, &x) in row.iter().zip(r) {
+                        p[0] += q[0] * x;
+                        p[1] += q[1] * x;
+                    }
+                });
+        };
+        dense(&self.mats, front);
+        dense(&self.gram, tail);
+        let low: Vec<_> = token
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| v * r[i % PACK])
+            .collect();
+        middle
+            .par_chunks_exact_mut(d / PACK)
+            .zip(self.terms.par_chunks_exact(d))
+            .zip(&self.weight)
+            .with_min_len(256)
+            .for_each(|((out, terms), &w)| {
+                for (i, (v, t)) in out.iter_mut().zip(terms.chunks_exact(PACK)).enumerate() {
+                    if sparse && t.iter().all(|&q| q == [0, 0]) {
+                        continue;
+                    }
+                    for j in 0..PACK {
+                        let [x, y] = t[j].map(i64::from);
+                        if sparse {
+                            v[0] += low[i * PACK + j].times(x);
+                            v[1] += r[j].times(y);
+                        } else {
+                            v[0] += low[i * PACK + j].scale(signed(x));
+                            v[1] += r[j].scale(signed(y));
+                        }
+                    }
+                    v[0] = v[0] * w;
+                }
+            });
+        table
+    }
+}
+pub fn quadratic(
+    tr: &mut Tape,
+    c: &mut Cone,
+    m: &Model,
+    a: &Coeff,
+    n: usize,
+    bits: &[u32],
+    ga: &[F],
+    gb: &[F],
+    mask: &[Pair],
+    delta: F,
+    u: F,
+    v: F,
+) -> Check<(F, sc::End)> {
+    if !tr.proving {
+        let claim = tr.send(ZERO)?;
+        return Ok((claim, sc::read(tr, claim, n)?));
+    }
+    let sparse = !tr.options.constant_time_zk;
+    let mut p = products(c, m, a, sparse);
+    drop(std::mem::take(&mut c.values));
+    tr.profile("products");
+    let height = n - count(c, m) - 2;
+    p.gram.resize(height + 2, [ZERO; 2]);
+    assert!(height.is_multiple_of(32));
+    p.gram[..height]
+        .par_chunks_exact_mut(32)
+        .enumerate()
+        .with_min_len(128)
+        .for_each(|(i, rows)| {
+            for j in 0..64 {
+                let mut word = bits[j * (height / 32) + i];
+                if sparse {
+                    while word != 0 {
+                        let row = &mut rows[word.trailing_zeros() as usize];
+                        row[0] += ga[j];
+                        row[1] += gb[j];
+                        word &= word - 1;
+                    }
+                } else {
+                    for (l, row) in rows.iter_mut().enumerate() {
+                        row[0] += ga[j].bit(word, l);
+                        row[1] += gb[j].bit(word, l);
+                    }
+                }
+            }
+        });
+    p.gram[height] = [u, ZERO];
+    p.gram[height + 1] = [ZERO, v];
+    let g = p.cross(&a.token, sparse);
+    let sum = (0..PACK).fold(delta.scale(1 << log(n)), |s, i| s + g[i * PACK + i]);
+    let claim = tr.send(sum)?;
+    let mut rounds = sc::Rounds::new(tr, claim, n, mask, delta);
+    let r = rounds.prefix(g, PACK)?;
+    let table = p.interpolate(&a.token, &r, sparse);
+    let end = rounds.finish(n.div_ceil(PACK), Some(table))?;
+    Ok((claim, end))
+}
+
+pub struct Adjoint<'a> {
+    pub r: &'a [F],
+    pub a: F,
+    pub b: F,
+    pub linear: F,
+    pub f: &'a mut Form,
+    pub packed: Option<&'a mut Packed>,
+}
+fn spike(s: &mut Adjoint, c: &Cone, base: usize, i: usize, t: usize, x: F) {
+    let cell = c.cells[i];
+    let j = base + cell.start as usize;
+    s.f.v += x.times(cell.bias as i64);
+    if let Some(p) = s.f.point.as_mut() {
+        p.total += x * p.low[t] * p.span(j, cell.bits as usize);
+    } else {
+        let mut v = x;
+        let dst = &mut s.packed.as_mut().unwrap().spikes;
+        for k in j..j + cell.bits as usize {
+            dst.push((k * c.lanes() + t, v));
+            v += v;
+        }
+    }
+}
+fn weight_spike(s: &mut Adjoint, i: usize, x: F) {
+    if let Some(p) = s.f.point.as_mut() {
+        p.total += x * p.at(i);
+    } else {
+        s.packed.as_mut().unwrap().spikes.push((i, x));
+    }
+}
+// Contract repeated gates at the public opening point. Each worker reads
+// only the public wiring, challenges and bit-span evaluations. The three
+// factors correspond to linear, left-product and right-product terms.
+fn public_gates(
+    c: &Cone,
+    a: &Coeff,
+    s: &mut Adjoint,
+    spans: &[F],
+    offset: usize,
+    lo: &[F],
+    suffix: &[F],
+    high: &Eq,
+) {
+    let p = s.f.point.as_mut().unwrap();
+    let n = c.tokens.len();
+    let mut causal = vec![ZERO; n + 1];
+    for t in (0..n).rev() {
+        causal[t] = causal[t + 1] + a.token[t] * p.low[t];
+    }
+    let token = a.token.iter().copied().fold(ZERO, |a, b| a + b);
+    let mixed: Vec<_> = (0..n).map(|i| lo[i] * a.token[i]).collect();
+    let left = s.a * sc::dot(&p.low[..n], &mixed);
+    let left_bias = s.a * mixed.iter().copied().fold(ZERO, |a, b| a + b);
+    let right = s.b * sc::dot(&p.low[..n], &lo[..n]);
+    let right_bias = s.b * suffix[0];
+    let linear = s.linear;
+    let linear_span = linear * causal[0];
+    let linear_bias = linear * token;
+    let kv: Vec<_> = (0..n)
+        .map(|i| (s.b * suffix[i] * p.low[i], s.b * suffix[i]))
+        .collect();
+    let total = c
+        .gates
+        .par_iter()
+        .enumerate()
+        .with_min_len(1024)
+        .fold(
+            || [ZERO; 2],
+            |mut acc, (i, g)| {
+                let (l, q) = if i == 0 {
+                    (0, 0)
+                } else {
+                    let prev = &c.gates[i - 1];
+                    (prev.linear as usize, prev.products as usize)
+                };
+                let w = a.gate[i];
+                let mut bias = -i64::from(g.constant);
+                let mut sum = ZERO;
+                for &(u, k) in &c.linear[l..g.linear as usize] {
+                    let j = (u & INDEX) as usize;
+                    if u >> 24 == 0 {
+                        sum += spans[j].times(k.into());
+                        bias += i64::from(c.cells[j].bias) * i64::from(k);
+                    } else {
+                        debug_assert_eq!(c.cells[j].bias, 0);
+                        acc[0] += (linear * w * causal[(u >> 24) as usize - 1] * spans[j])
+                            .times(k.into());
+                    }
+                }
+                acc[0] += linear_span * w * sum;
+                if bias != 0 {
+                    acc[1] += (linear_bias * w).times(bias);
+                }
+                for index in q..g.products as usize {
+                    let (u, v, k) = c.products[index];
+                    let x = u as usize;
+                    let y = (v & INDEX) as usize;
+                    let e = high.at(offset + index);
+                    let factor = (e * w).times(k.into());
+                    let (rhs, rb) = if v >> 24 == 0 {
+                        (right, right_bias)
+                    } else {
+                        kv[(v >> 24) as usize - 1]
+                    };
+                    acc[0] += factor * left * spans[x] + e * rhs * spans[y];
+                    if c.cells[x].bias != 0 {
+                        acc[1] += (factor * left_bias).times(c.cells[x].bias.into());
+                    }
+                    if c.cells[y].bias != 0 {
+                        acc[1] += (e * rb).times(c.cells[y].bias.into());
+                    }
+                }
+                acc
+            },
+        )
+        .reduce(|| [ZERO; 2], |a, b| [a[0] + b[0], a[1] + b[1]]);
+    p.total += total[0];
+    s.f.v += total[1];
+}
+
+pub fn adjoint(c: &Cone, m: &Model, a: Coeff, mut s: Adjoint) {
+    let d = c.lanes();
+    let n = c.tokens.len();
+    let base = m.k * m.h / d;
+    let lo = eq(&s.r[..log(d)]);
+    let high = Eq::new(&s.r[log(d)..]);
+    let all = Eq::new(s.r);
+    // The verifier needs only an inner product. Evaluate bit spans once
+    // and bypass the three dense per-cell gradient arrays entirely.
+    let verifying = s.f.point.is_some();
+    let spans: Vec<F> = if let Some(p) = s.f.point.as_ref() {
+        c.cells
+            .par_iter()
+            .with_min_len(2048)
+            .map(|cell| p.span(base + cell.start as usize, cell.bits as usize))
+            .collect()
+    } else {
+        vec![]
+    };
+    let mut grad = if verifying {
+        vec![]
+    } else {
+        vec![[ZERO; 3]; c.cells.len()]
+    };
+    let mut value = ZERO;
+    let mut bias = ZERO;
+    let mut add_linear = |i: usize, x: F| {
+        if verifying {
+            value += x * spans[i];
+            bias += x.times(c.cells[i].bias.into());
+        } else {
+            grad[i][0] += x;
+        }
+    };
+    let mut weight = if s.packed.is_some() {
+        vec![ZERO; base]
+    } else {
+        vec![]
+    };
+    for (j, &w) in a.embed.iter().enumerate() {
+        let v = s.linear * w;
+        add_linear(j, v);
+        // A public token selects a complete row, including the second
+        // vocabulary block of the small model.
+        for (t, &tok) in c.tokens.iter().enumerate() {
+            let i = m.row(&m.mats[0], tok) + j;
+            let x = -v * a.token[t];
+            for (b, k) in [1, 2, 4, -8].into_iter().enumerate() {
+                weight_spike(&mut s, i + b * m.sh.d, x.times(k));
+            }
+        }
+    }
+    let mut pos = 0;
+    for (g, rho) in c.gemms.iter().zip(&a.rho) {
+        for (u, &r) in g.outputs.iter().zip(rho) {
+            add_linear(u.i as usize, -(s.linear * r));
+        }
+        for (&id, x) in g.matrices.iter().zip(&g.inputs) {
+            let mat = &m.mats[id];
+            let e: Vec<_> = (0..mat.width).map(|j| all.at(pos + j)).collect();
+            if let Some(p) = s.f.point.as_mut() {
+                for (block, rr) in rho.chunks(m.k).enumerate() {
+                    let rows = sc::dot(rr, &p.cols[..rr.len()]);
+                    for (b, k) in [1, 2, 4, -8].into_iter().enumerate() {
+                        let at = mat.start + (4 * block + b) * mat.width;
+                        p.total += (s.a * rows * sc::dot(&e, &p.rows[at..at + mat.width])).times(k);
+                    }
+                }
+            } else {
+                for (o, &v) in rho.iter().enumerate() {
+                    let start = m.row(mat, o);
+                    let v = s.a * v;
+                    for (b, k) in [1, 2, 4, -8].into_iter().enumerate() {
+                        let i = start + b * mat.width;
+                        if mat.width.is_multiple_of(d)
+                            && pos.is_multiple_of(d)
+                            && i.is_multiple_of(d)
+                        {
+                            for j in 0..mat.width / d {
+                                weight[i / d + j] += v.times(k) * high.at(pos / d + j);
+                            }
+                        } else {
+                            for (j, &x) in e.iter().enumerate() {
+                                weight_spike(&mut s, i + j, v.times(k) * x);
+                            }
+                        }
+                    }
+                }
+            }
+            for (u, &v) in x.iter().zip(&e) {
+                add_linear(u.i as usize, s.b * v);
+            }
+            pos += mat.width;
+        }
+    }
+    if let Some(p) = s.packed.as_mut() {
+        p.terms.push(Term {
+            start: 0,
+            hi: weight,
+            lo: lo.clone(),
+        });
+    }
+    pos = gemm_len(c, m) / d;
+    let mut suffix = lo.clone();
+    for i in (0..n).rev() {
+        suffix[i] = lo[i] + if i + 1 < n { suffix[i + 1] } else { ZERO };
+    }
+    if let Some(p) = s.f.point.as_mut() {
+        p.total += value * sc::dot(&p.low, &a.token);
+        s.f.v += bias * a.token.iter().copied().fold(ZERO, |s, x| s + x);
+        public_gates(c, &a, &mut s, &spans, pos, &lo, &suffix, &high);
+        pos += c.products.len();
+    } else {
+        // A fixed KV coordinate is used by all later queries. Contract
+        // those suffixes once, then accumulate per KV cell and source token.
+        let mut prior = vec![0u32; c.cells.len()];
+        let mut keys = vec![];
+        let mut coeff = vec![];
+        let mut l = 0;
+        let mut q = 0;
+        let sum_token = a.token.iter().copied().fold(ZERO, |a, b| a + b);
+        for (g, &w) in c.gates.iter().zip(&a.gate) {
+            let v = s.linear * w;
+            for &(i, k) in &c.linear[l..g.linear as usize] {
+                let z = v.times(k as i64);
+                if i >> 24 == 0 {
+                    grad[i as usize][0] += z;
+                } else {
+                    let first = (i >> 24) as usize - 1;
+                    let cell = c.cells[(i & INDEX) as usize];
+                    debug_assert_eq!(cell.bias, 0);
+                    for t in first..n {
+                        spike(&mut s, c, base, (i & INDEX) as usize, t, z * a.token[t]);
+                    }
+                }
+            }
+            s.f.v -= (v * sum_token).times(g.constant as i64);
+            for &(i, j, k) in &c.products[q..g.products as usize] {
+                let e = high.at(pos);
+                grad[i as usize][1] += (e * s.a * w).times(k as i64);
+                if j >> 24 == 0 {
+                    grad[j as usize][2] += e * s.b;
+                } else {
+                    let t = (j >> 24) as usize - 1;
+                    let cell = (j & INDEX) as usize;
+                    if prior[cell] == 0 {
+                        keys.push(cell);
+                        prior[cell] = keys.len() as u32;
+                        coeff.resize(keys.len() * n, ZERO);
+                    }
+                    coeff[(prior[cell] as usize - 1) * n + t] += e;
+                }
+                pos += 1;
+            }
+            l = g.linear as usize;
+            q = g.products as usize;
+        }
+        for (i, v) in keys.into_iter().zip(coeff.chunks_exact(n)) {
+            for (t, &e) in v.iter().enumerate() {
+                let x = s.b * e * suffix[t];
+                spike(&mut s, c, base, i, t, x);
+            }
+        }
+    }
+    let tabs = [EXP_TABLE, SILU_TABLE];
+    pos = pos.next_multiple_of(16);
+    let row = eq(&s.r[log(d)..log(d) + 4]);
+    let outer = Eq::new(&s.r[log(d) + 4..]);
+    let cols = tabs.map(|tab| {
+        std::array::from_fn::<_, 16, _>(|j| {
+            (0..16).fold(ZERO, |v, i| v + row[i].times(tab[16 * i + j] as i64))
+        })
+    });
+    if let Some(p) = s.f.point.as_mut() {
+        let left = s.a * (0..n).fold(ZERO, |v, i| v + p.low[i] * lo[i] * a.token[i]);
+        let right = s.b * sc::dot(&p.low[..n], &lo[..n]);
+        let linear = s.linear * sc::dot(&p.low, &a.token);
+        let bias = s.linear * a.token.iter().copied().fold(ZERO, |s, x| s + x);
+        let sums = c
+            .lookups
+            .par_iter()
+            .zip(&a.lut)
+            .enumerate()
+            .with_min_len(128)
+            .map(|(j, (l, &w))| {
+                // Both selector vectors consist of consecutive unsigned bits.
+                let x = sc::dot(&row, &spans[l.row as usize..][..16]);
+                let y = sc::dot(&cols[l.silu as usize], &spans[l.col as usize..][..16]);
+                let out = l.out as usize;
+                let v =
+                    outer.at(pos / 16 + j) * (left * w * x + right * y) - linear * w * spans[out];
+                [v, -(bias * w).times(c.cells[out].bias.into())]
+            })
+            .reduce(|| [ZERO; 2], |x, y| [x[0] + y[0], x[1] + y[1]]);
+        p.total += sums[0];
+        s.f.v += sums[1];
+        pos += c.lookups.len() * 16;
+    } else {
+        for (l, &w) in c.lookups.iter().zip(&a.lut) {
+            grad[l.out as usize][0] -= w * s.linear;
+            let t = outer.at(pos / 16);
+            let left = w * t * s.a;
+            let right = t * s.b;
+            for i in 0..16 {
+                grad[l.row as usize + i][1] += left * row[i];
+                grad[l.col as usize + i][2] += right * cols[l.silu as usize][i];
+            }
+            pos += 16;
+        }
+    }
+    assert_eq!(pos * d, count(c, m));
+    let logits = &c.gemms.last().unwrap().outputs;
+    for (z, &winner) in c.answers.iter().enumerate() {
+        let t = n - c.answers.len() + z;
+        for (j, u) in logits.iter().enumerate() {
+            let x = s.linear * a.winner[z * m.sh.vocab + j];
+            spike(&mut s, c, base, logits[winner].i as usize, t, x);
+            spike(&mut s, c, base, u.i as usize, t, -x);
+            spike(&mut s, c, base, c.slack + j, t, -x);
+            if j < winner {
+                s.f.v += x;
+            }
+        }
+    }
+    if verifying {
+        return;
+    }
+    let mut live = lo;
+    live[n..].fill(ZERO);
+    let mixed = (0..d).map(|i| live[i] * a.token[i]).collect();
+    let basis = [a.token, mixed, live];
+    let mut bias = [ZERO; 3];
+    for (cell, g) in c.cells.iter().zip(&grad) {
+        if cell.bias != 0 {
+            for j in 0..3 {
+                bias[j] += g[j].times(cell.bias as i64);
+            }
+        }
+    }
+    for j in 0..3 {
+        s.f.v += bias[j] * basis[j].iter().copied().fold(ZERO, |x, y| x + y);
+    }
+    for (j, lo) in basis.into_iter().enumerate() {
+        let mut hi = Vec::with_capacity(c.bits);
+        for (cell, g) in c.cells.iter().zip(&grad) {
+            let mut x = g[j];
+            for _ in 0..cell.bits {
+                hi.push(x);
+                x += x;
+            }
+        }
+        s.packed.as_mut().unwrap().terms.push(Term {
+            start: base,
+            hi,
+            lo,
+        });
+    }
+}

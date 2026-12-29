@@ -15,7 +15,7 @@ struct Proof {
     vector<Round> rounds;
     Pair end;
     explicit Proof(const Shape &s, bool b)
-        : plain(b), c((b ? AROWS : 2048) * K), z(T * s.m), rounds(s.bits) {}
+        : plain(b), c((b ? AROWS : CommitWidth) * K), z(T * s.m), rounds(s.bits) {}
     size_t size() const {
         return c.size() + g.size() + y.size() + z.size() + rounds.size() * sizeof(Round) + sizeof(end);
     }
@@ -35,7 +35,7 @@ static void bindBlob(Hash &h, const void *ptr, size_t n) {
     par(parts.size(), [&](int i) {
         Hash b(PC_WIRE_PREFIX "/blob/v1");
         b.put(i);
-        size_t off = i * chunk;
+        size_t off = size_t(i) * chunk;
         b.bytes((const u8 *)ptr + off, std::min(n - off, size_t(chunk)));
         parts[i] = b.digest();
     });
@@ -43,9 +43,18 @@ static void bindBlob(Hash &h, const void *ptr, size_t n) {
     h.bytes(parts.data(), parts.size() * 32);
 }
 struct Transcript {
-    Hash h{PC_CUDA_TRANSCRIPT_V1};
+    Hash h{PC_WIRE_PREFIX "/cuda/positive-cone/v2"};
     Hash bindC(const Statement &s, Proof &p) {
+        h.put(u32(s.kind));
+        h.put(u32(s.sim));
+        h.put(u32(s.blake));
         h.put(u32(p.plain));
+        h.put(Rank);
+        h.put(AROWS);
+        h.put(s.inputs);
+        h.put(s.outputs);
+        h.put(s.m);
+        h.put(s.words);
         h.put(L);
         h.put(s.n);
         h.put(s.lanes);
@@ -110,7 +119,8 @@ struct Target {
         F x = {};
         for (int i = 0; i < T; i++)
             x = x + mix.a[i] * mix.dot(gram[i]).y;
-        return x;
+        // Combine the V7 Gram and V6 diagonal claims in one quadratic.
+        return x - mix.gamma * mix.dot(linear).x;
     }
 };
 struct PublicFold {
@@ -137,6 +147,9 @@ static Pair transposeTie(const Dag &dag, const Mixer &mix, const F *r, const Tar
         }
     }
     Pair total = mix.dot(goal.sigma) * adj[1]; // sum of lane weights = 1
+    // The constant is present only on real rows. Padded rows have two zeros.
+    for (int j = 0; j < dag.n; ++j)
+        total.y = total.y - mix.gamma * row[j];
     constexpr int bs = 128;
     vector<Pair> partial((dag.n + bs - 1) / bs);
     par(partial.size(), [&](int block) {

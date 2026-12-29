@@ -1,7 +1,20 @@
 name = "PositiveConeGram"
 version = "0.1.0"
-defaultTargets = ["PositiveConeGram"]
+defaultTargets = ["PositiveConeGram", "SpliffCore", "emit-cone", "check-protocol"]
 
 [[lean_lib]]
 name = "PositiveConeGram"
 globs = ["PositiveConeGram", "PositiveConeGram.+"]
+
+[[lean_lib]]
+name = "SpliffCore"
+roots = ["SpliffCore"]
+globs = ["SpliffCore", "Spliff.+"]
+
+[[lean_exe]]
+name = "emit-cone"
+root = "EmitCone"
+
+[[lean_exe]]
+name = "check-protocol"
+root = "ProtocolTests"

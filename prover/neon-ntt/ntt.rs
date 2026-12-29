@@ -6,17 +6,16 @@
 //! with outer-ring / inner-column loop tiling so each key block is read from DRAM ONCE for all K columns!
 
 use std::arch::aarch64::*;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
 use crate::aligned::AlignedBuf;
-use crate::transcript::FastPrg;
+use crate::hash::Hash;
 
 pub const RING_D: usize = 256;
 pub const KAPPA: usize = 4;
 pub const P1: u32 = 2_147_483_137; // 2^31 - 511, 1 mod 512
 pub const P2: u32 = 2_147_478_017; // 2^31 - 5631, 1 mod 512
-pub const C1_MERSENNE: u64 = 511;  // 2^31 - P1
+pub const C1_MERSENNE: u64 = 511; // 2^31 - P1
 pub const C2_MERSENNE: u64 = 5631; // 2^31 - P2
 pub const Q_CRT: i128 = (P1 as i128) * (P2 as i128);
 
@@ -25,7 +24,11 @@ pub fn reduce64_p1(x: u64) -> u32 {
     let x1 = (x & 0x7FFF_FFFF) + (x >> 31) * C1_MERSENNE;
     let x2 = (x1 & 0x7FFF_FFFF) + (x1 >> 31) * C1_MERSENNE;
     let r = x2 as u32;
-    if r >= P1 { r - P1 } else { r }
+    if r >= P1 {
+        r - P1
+    } else {
+        r
+    }
 }
 
 #[inline(always)]
@@ -33,7 +36,11 @@ pub fn reduce64_p2(x: u64) -> u32 {
     let x1 = (x & 0x7FFF_FFFF) + (x >> 31) * C2_MERSENNE;
     let x2 = (x1 & 0x7FFF_FFFF) + (x1 >> 31) * C2_MERSENNE;
     let r = x2 as u32;
-    if r >= P2 { r - P2 } else { r }
+    if r >= P2 {
+        r - P2
+    } else {
+        r
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -85,7 +92,11 @@ pub fn crt_centered(r1: u32, r2: u32) -> i128 {
     let diff = ((r2 as i128) - (r1 as i128)).rem_euclid(p2);
     let k = (diff * p1_inv_p2).rem_euclid(p2);
     let x = (r1 as i128) + p1 * k;
-    if x > Q_CRT / 2 { x - Q_CRT } else { x }
+    if x > Q_CRT / 2 {
+        x - Q_CRT
+    } else {
+        x
+    }
 }
 
 fn find_primitive_512th_root(p: u32) -> u32 {
@@ -141,7 +152,11 @@ impl NttTables31 {
             zeta[i] = z;
             zeta_shoup[i] = (((z as u64) << 32) / (p as u64)) as u32;
         }
-        Self { p, zeta, zeta_shoup }
+        Self {
+            p,
+            zeta,
+            zeta_shoup,
+        }
     }
 
     #[inline(always)]
@@ -150,7 +165,11 @@ impl NttTables31 {
         let ws = self.zeta_shoup[k];
         let q = (((x as u64) * (ws as u64)) >> 32) as u32;
         let t = x.wrapping_mul(w).wrapping_sub(q.wrapping_mul(self.p));
-        if t >= self.p { t - self.p } else { t }
+        if t >= self.p {
+            t - self.p
+        } else {
+            t
+        }
     }
 
     #[inline]
@@ -184,7 +203,8 @@ impl NttTables31 {
                         let out0 = vbslq_u32(vcgeq_u32(sum, vp), vsubq_u32(sum, vp), sum);
 
                         let ge_uv = vcgeq_u32(u, v);
-                        let out1 = vbslq_u32(ge_uv, vsubq_u32(u, v), vsubq_u32(vaddq_u32(u, vp), v));
+                        let out1 =
+                            vbslq_u32(ge_uv, vsubq_u32(u, v), vsubq_u32(vaddq_u32(u, vp), v));
 
                         vst1q_u32(a.as_mut_ptr().add(j), out0);
                         vst1q_u32(a.as_mut_ptr().add(j + len), out1);
@@ -234,43 +254,48 @@ impl AjtaiKey {
     pub fn expand_from_seed(seed_domain: &[u8], r_col: usize) -> Self {
         let t1 = NttTables31::new(P1);
         let t2 = NttTables31::new(P2);
-        let total = r_col * KAPPA * RING_D;
+        assert!(r_col <= u32::MAX as usize / 2);
+        const WIDTH: usize = KAPPA * RING_D;
+        let total = r_col.checked_mul(WIDTH).expect("key size overflow");
         let mut a_ntt1 = AlignedBuf::<u32>::new_zeroed(total);
         let mut a_ntt2 = AlignedBuf::<u32>::new_zeroed(total);
-
-        let n_threads = 12usize.min(r_col.max(1));
-        let next_r = AtomicUsize::new(0);
-        let s1_ptr = a_ntt1.as_mut_ptr() as usize;
-        let s2_ptr = a_ntt2.as_mut_ptr() as usize;
-
-        thread::scope(|s| {
-            for _ in 0..n_threads {
-                let nr = &next_r;
-                s.spawn(move || {
-                    loop {
-                        let r_base = nr.fetch_add(64, Ordering::Relaxed);
-                        if r_base >= r_col {
-                            break;
-                        }
-                        let r_end = (r_base + 64).min(r_col);
-                        for r in r_base..r_end {
-                            let mut prg = FastPrg::from_domain(seed_domain, r as u64);
-                            let r_off = r * KAPPA * RING_D;
-                            for row in 0..KAPPA {
-                                let off = r_off + row * RING_D;
-                                for i in 0..RING_D {
-                                    let u = prg.next_u64();
-                                    let v1 = ((u as u32) & 0x7FFF_FFFF) % P1;
-                                    let v2 = (((u >> 32) as u32) & 0x7FFF_FFFF) % P2;
-                                    unsafe {
-                                        *(s1_ptr as *mut u32).add(off + i) = v1;
-                                        *(s2_ptr as *mut u32).add(off + i) = v2;
+        // Independent, non-overlapping slices. Prime 2 starts after *all*
+        // rings of prime 1, regardless of the number of worker threads.
+        let batch = r_col.div_ceil(12).max(1) * WIDTH;
+        thread::scope(|scope| {
+            for (prime, (table, dst)) in [(&t1, &mut a_ntt1), (&t2, &mut a_ntt2)]
+                .into_iter()
+                .enumerate()
+            {
+                for (idx, chunk) in dst.chunks_mut(batch).enumerate() {
+                    scope.spawn(move || {
+                        for (r, ring) in chunk.chunks_exact_mut(WIDTH).enumerate() {
+                            let mut h = Hash::new(seed_domain);
+                            h.put_u32((prime * r_col + idx * (batch / WIDTH) + r) as u32);
+                            let mut buf = [0u8; WIDTH * 4];
+                            let mut seek = 0;
+                            let mut written = 0;
+                            while written < WIDTH {
+                                h.get(seek, &mut buf);
+                                seek += buf.len() as u64;
+                                for bytes in buf.chunks_exact(4) {
+                                    let x =
+                                        u32::from_le_bytes(bytes.try_into().unwrap()) & 0x7fff_ffff;
+                                    if x < table.p {
+                                        ring[written] = x;
+                                        written += 1;
+                                        if written == WIDTH {
+                                            break;
+                                        }
                                     }
                                 }
                             }
+                            for row in ring.chunks_exact_mut(RING_D) {
+                                table.forward_ntt_neon(row.try_into().unwrap());
+                            }
                         }
-                    }
-                });
+                    });
+                }
             }
         });
 
@@ -289,7 +314,11 @@ impl AjtaiKey {
         unsafe {
             let dst = out.as_mut_ptr();
             for w_idx in 0..8 {
-                let w = if w_idx < words8.len() { words8[w_idx] } else { 0 };
+                let w = if w_idx < words8.len() {
+                    words8[w_idx]
+                } else {
+                    0
+                };
                 let base = w_idx * 32;
                 for nib in 0..8 {
                     let v = ((w >> (nib * 4)) & 0xF) as usize;
@@ -313,111 +342,128 @@ impl AjtaiKey {
         let nt = threads.max(1).min(self.r_col.max(1));
         let r_per_thread = (self.r_col + nt - 1) / nt;
 
-        let partials: Vec<(Vec<[u32; KAPPA * RING_D]>, Vec<[u32; KAPPA * RING_D]>)> = thread::scope(|s| {
-            let mut handles = Vec::with_capacity(nt);
-            for tid in 0..nt {
-                let r_start = tid * r_per_thread;
-                let r_end = (r_start + r_per_thread).min(self.r_col);
-                handles.push(s.spawn(move || {
-                    let mut out1 = vec![[0u32; KAPPA * RING_D]; k_cols];
-                    let mut out2 = vec![[0u32; KAPPA * RING_D]; k_cols];
-                    if r_start >= r_end {
-                        return (out1, out2);
-                    }
-
-                    // Stream each pair of 4 KiB key blocks across the full batch.
-                    let col_slab = k_cols;
-                    let mut acc1 = vec![[0u64; KAPPA * RING_D]; col_slab.min(k_cols)];
-                    let mut acc2 = vec![[0u64; KAPPA * RING_D]; col_slab.min(k_cols)];
-                    let mut buf1 = [0u32; RING_D];
-                    let mut buf2 = [0u32; RING_D];
-
-                    let mut c_base = 0usize;
-                    while c_base < k_cols {
-                        let c_len = (k_cols - c_base).min(col_slab);
-                        for c in 0..c_len {
-                            acc1[c].fill(0);
-                            acc2[c].fill(0);
+        let partials: Vec<(Vec<[u32; KAPPA * RING_D]>, Vec<[u32; KAPPA * RING_D]>)> =
+            thread::scope(|s| {
+                let mut handles = Vec::with_capacity(nt);
+                for tid in 0..nt {
+                    let r_start = tid * r_per_thread;
+                    let r_end = (r_start + r_per_thread).min(self.r_col);
+                    handles.push(s.spawn(move || {
+                        let mut out1 = vec![[0u32; KAPPA * RING_D]; k_cols];
+                        let mut out2 = vec![[0u32; KAPPA * RING_D]; k_cols];
+                        if r_start >= r_end {
+                            return (out1, out2);
                         }
 
-                        let mut step_cnt = 0usize;
-                        for r in r_start..r_end {
-                            let a_off = r * KAPPA * RING_D;
-                            let w_off = r * 8;
-                            unsafe {
-                                let a1_blk = self.a_ntt1.as_ptr().add(a_off);
-                                let a2_blk = self.a_ntt2.as_ptr().add(a_off);
+                        // Stream each pair of 4 KiB key blocks across the full batch.
+                        let col_slab = k_cols;
+                        let mut acc1 = vec![[0u64; KAPPA * RING_D]; col_slab.min(k_cols)];
+                        let mut acc2 = vec![[0u64; KAPPA * RING_D]; col_slab.min(k_cols)];
+                        let mut buf1 = [0u32; RING_D];
+                        let mut buf2 = [0u32; RING_D];
 
-                                for c in 0..c_len {
-                                    let col = c_base + c;
-                                    let col_base = col * n_u32_col;
-                                    // Zero-extend only an incomplete final ring.
-                                    let slice = if w_off < n_u32_col {
-                                        let end = (w_off + 8).min(n_u32_col);
-                                        &w_u32[col_base + w_off..col_base + end]
-                                    } else {
-                                        &[]
-                                    };
-                                    Self::unpack_256_bits_neon(slice, &mut buf1);
-                                    buf2.copy_from_slice(&buf1);
+                        let mut c_base = 0usize;
+                        while c_base < k_cols {
+                            let c_len = (k_cols - c_base).min(col_slab);
+                            for c in 0..c_len {
+                                acc1[c].fill(0);
+                                acc2[c].fill(0);
+                            }
 
-                                    self.t1.forward_ntt_neon(&mut buf1);
-                                    self.t2.forward_ntt_neon(&mut buf2);
+                            let mut step_cnt = 0usize;
+                            for r in r_start..r_end {
+                                let a_off = r * KAPPA * RING_D;
+                                let w_off = r * 8;
+                                unsafe {
+                                    let a1_blk = self.a_ntt1.as_ptr().add(a_off);
+                                    let a2_blk = self.a_ntt2.as_ptr().add(a_off);
 
-                                    let ac1_ptr = acc1[c].as_mut_ptr();
-                                    let ac2_ptr = acc2[c].as_mut_ptr();
-                                    for idx in (0..(KAPPA * RING_D)).step_by(4) {
-                                        let off_in_ring = idx & 255;
-                                        let vw1 = vld1q_u32(buf1.as_ptr().add(off_in_ring));
-                                        let va1 = vld1q_u32(a1_blk.add(idx));
-                                        vst1q_u64(
-                                            ac1_ptr.add(idx),
-                                            vmlal_u32(vld1q_u64(ac1_ptr.add(idx)), vget_low_u32(va1), vget_low_u32(vw1)),
-                                        );
-                                        vst1q_u64(
-                                            ac1_ptr.add(idx + 2),
-                                            vmlal_u32(vld1q_u64(ac1_ptr.add(idx + 2)), vget_high_u32(va1), vget_high_u32(vw1)),
-                                        );
+                                    for c in 0..c_len {
+                                        let col = c_base + c;
+                                        let col_base = col * n_u32_col;
+                                        // Zero-extend only an incomplete final ring.
+                                        let slice = if w_off < n_u32_col {
+                                            let end = (w_off + 8).min(n_u32_col);
+                                            &w_u32[col_base + w_off..col_base + end]
+                                        } else {
+                                            &[]
+                                        };
+                                        Self::unpack_256_bits_neon(slice, &mut buf1);
+                                        buf2.copy_from_slice(&buf1);
 
-                                        let vw2 = vld1q_u32(buf2.as_ptr().add(off_in_ring));
-                                        let va2 = vld1q_u32(a2_blk.add(idx));
-                                        vst1q_u64(
-                                            ac2_ptr.add(idx),
-                                            vmlal_u32(vld1q_u64(ac2_ptr.add(idx)), vget_low_u32(va2), vget_low_u32(vw2)),
-                                        );
-                                        vst1q_u64(
-                                            ac2_ptr.add(idx + 2),
-                                            vmlal_u32(vld1q_u64(ac2_ptr.add(idx + 2)), vget_high_u32(va2), vget_high_u32(vw2)),
-                                        );
+                                        self.t1.forward_ntt_neon(&mut buf1);
+                                        self.t2.forward_ntt_neon(&mut buf2);
+
+                                        let ac1_ptr = acc1[c].as_mut_ptr();
+                                        let ac2_ptr = acc2[c].as_mut_ptr();
+                                        for idx in (0..(KAPPA * RING_D)).step_by(4) {
+                                            let off_in_ring = idx & 255;
+                                            let vw1 = vld1q_u32(buf1.as_ptr().add(off_in_ring));
+                                            let va1 = vld1q_u32(a1_blk.add(idx));
+                                            vst1q_u64(
+                                                ac1_ptr.add(idx),
+                                                vmlal_u32(
+                                                    vld1q_u64(ac1_ptr.add(idx)),
+                                                    vget_low_u32(va1),
+                                                    vget_low_u32(vw1),
+                                                ),
+                                            );
+                                            vst1q_u64(
+                                                ac1_ptr.add(idx + 2),
+                                                vmlal_u32(
+                                                    vld1q_u64(ac1_ptr.add(idx + 2)),
+                                                    vget_high_u32(va1),
+                                                    vget_high_u32(vw1),
+                                                ),
+                                            );
+
+                                            let vw2 = vld1q_u32(buf2.as_ptr().add(off_in_ring));
+                                            let va2 = vld1q_u32(a2_blk.add(idx));
+                                            vst1q_u64(
+                                                ac2_ptr.add(idx),
+                                                vmlal_u32(
+                                                    vld1q_u64(ac2_ptr.add(idx)),
+                                                    vget_low_u32(va2),
+                                                    vget_low_u32(vw2),
+                                                ),
+                                            );
+                                            vst1q_u64(
+                                                ac2_ptr.add(idx + 2),
+                                                vmlal_u32(
+                                                    vld1q_u64(ac2_ptr.add(idx + 2)),
+                                                    vget_high_u32(va2),
+                                                    vget_high_u32(vw2),
+                                                ),
+                                            );
+                                        }
                                     }
                                 }
-                            }
-                            step_cnt += 1;
-                            if step_cnt == 4 {
-                                for c in 0..c_len {
-                                    for idx in 0..(KAPPA * RING_D) {
-                                        acc1[c][idx] = reduce64_p1(acc1[c][idx]) as u64;
-                                        acc2[c][idx] = reduce64_p2(acc2[c][idx]) as u64;
+                                step_cnt += 1;
+                                if step_cnt == 4 {
+                                    for c in 0..c_len {
+                                        for idx in 0..(KAPPA * RING_D) {
+                                            acc1[c][idx] = reduce64_p1(acc1[c][idx]) as u64;
+                                            acc2[c][idx] = reduce64_p2(acc2[c][idx]) as u64;
+                                        }
                                     }
+                                    step_cnt = 0;
                                 }
-                                step_cnt = 0;
                             }
-                        }
 
-                        for c in 0..c_len {
-                            let col = c_base + c;
-                            for idx in 0..(KAPPA * RING_D) {
-                                out1[col][idx] = reduce64_p1(acc1[c][idx]);
-                                out2[col][idx] = reduce64_p2(acc2[c][idx]);
+                            for c in 0..c_len {
+                                let col = c_base + c;
+                                for idx in 0..(KAPPA * RING_D) {
+                                    out1[col][idx] = reduce64_p1(acc1[c][idx]);
+                                    out2[col][idx] = reduce64_p2(acc2[c][idx]);
+                                }
                             }
+                            c_base += c_len;
                         }
-                        c_base += c_len;
-                    }
-                    (out1, out2)
-                }));
-            }
-            handles.into_iter().map(|h| h.join().unwrap()).collect()
-        });
+                        (out1, out2)
+                    }));
+                }
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
 
         let mut final_cms = vec![RnsCommitment::default(); k_cols];
         for (p1_vec, p2_vec) in partials {
@@ -435,84 +481,123 @@ impl AjtaiKey {
     }
 
     /// Commit `tau1` signed `i16` folded witness columns in outer-ring / inner-column L1-tiled order (Verifier Check V4!).
-    pub fn commit_i16_batch(&self, w_folded: &[i16], m_rows: usize, tau1: usize, threads: usize) -> Vec<RnsCommitment> {
+    pub fn commit_i16_batch(
+        &self,
+        w_folded: &[i16],
+        m_rows: usize,
+        tau1: usize,
+        threads: usize,
+    ) -> Vec<RnsCommitment> {
         let nt = threads.max(1).min(self.r_col.max(1));
         let r_per_thread = (self.r_col + nt - 1) / nt;
+        assert_eq!(w_folded.len(), m_rows.checked_mul(tau1).unwrap());
         let p1_i = P1 as i32;
         let p2_i = P2 as i32;
 
-        let partials: Vec<(Vec<[u32; KAPPA * RING_D]>, Vec<[u32; KAPPA * RING_D]>)> = thread::scope(|s| {
-            let mut handles = Vec::with_capacity(nt);
-            for tid in 0..nt {
-                let r_start = tid * r_per_thread;
-                let r_end = (r_start + r_per_thread).min(self.r_col);
-                handles.push(s.spawn(move || {
-                    let mut out1 = vec![[0u32; KAPPA * RING_D]; tau1];
-                    let mut out2 = vec![[0u32; KAPPA * RING_D]; tau1];
-                    if r_start >= r_end {
-                        return (out1, out2);
-                    }
-                    let mut acc1 = vec![[0u64; KAPPA * RING_D]; tau1];
-                    let mut acc2 = vec![[0u64; KAPPA * RING_D]; tau1];
-                    let mut buf1 = [0u32; RING_D];
-                    let mut buf2 = [0u32; RING_D];
+        let partials: Vec<(Vec<[u32; KAPPA * RING_D]>, Vec<[u32; KAPPA * RING_D]>)> =
+            thread::scope(|s| {
+                let mut handles = Vec::with_capacity(nt);
+                for tid in 0..nt {
+                    let r_start = tid * r_per_thread;
+                    let r_end = (r_start + r_per_thread).min(self.r_col);
+                    handles.push(s.spawn(move || {
+                        let mut out1 = vec![[0u32; KAPPA * RING_D]; tau1];
+                        let mut out2 = vec![[0u32; KAPPA * RING_D]; tau1];
+                        if r_start >= r_end {
+                            return (out1, out2);
+                        }
+                        let mut acc1 = vec![[0u64; KAPPA * RING_D]; tau1];
+                        let mut acc2 = vec![[0u64; KAPPA * RING_D]; tau1];
+                        let mut buf1 = [0u32; RING_D];
+                        let mut buf2 = [0u32; RING_D];
 
-                    let mut step_cnt = 0usize;
-                    for r in r_start..r_end {
-                        let a_off = r * KAPPA * RING_D;
-                        let row_base = r * RING_D;
-                        unsafe {
-                            let a1_blk = self.a_ntt1.as_ptr().add(a_off);
-                            let a2_blk = self.a_ntt2.as_ptr().add(a_off);
+                        let mut step_cnt = 0usize;
+                        for r in r_start..r_end {
+                            let a_off = r * KAPPA * RING_D;
+                            let row_base = r * RING_D;
+                            unsafe {
+                                let a1_blk = self.a_ntt1.as_ptr().add(a_off);
+                                let a2_blk = self.a_ntt2.as_ptr().add(a_off);
 
-                            for j in 0..tau1 {
-                                let z_col = &w_folded[j * m_rows..(j + 1) * m_rows];
-                                for i in 0..RING_D {
-                                    let v = if row_base + i < m_rows { z_col[row_base + i] as i32 } else { 0 };
-                                    buf1[i] = (if v >= 0 { v } else { v + p1_i }) as u32;
-                                    buf2[i] = (if v >= 0 { v } else { v + p2_i }) as u32;
-                                }
-                                self.t1.forward_ntt_neon(&mut buf1);
-                                self.t2.forward_ntt_neon(&mut buf2);
+                                for j in 0..tau1 {
+                                    for i in 0..RING_D {
+                                        let v = if row_base + i < m_rows {
+                                            w_folded[(row_base + i) * tau1 + j] as i32
+                                        } else {
+                                            0
+                                        };
+                                        buf1[i] = (if v >= 0 { v } else { v + p1_i }) as u32;
+                                        buf2[i] = (if v >= 0 { v } else { v + p2_i }) as u32;
+                                    }
+                                    self.t1.forward_ntt_neon(&mut buf1);
+                                    self.t2.forward_ntt_neon(&mut buf2);
 
-                                let ac1_ptr = acc1[j].as_mut_ptr();
-                                let ac2_ptr = acc2[j].as_mut_ptr();
-                                for idx in (0..(KAPPA * RING_D)).step_by(4) {
-                                    let off_in_ring = idx & 255;
-                                    let vw1 = vld1q_u32(buf1.as_ptr().add(off_in_ring));
-                                    let va1 = vld1q_u32(a1_blk.add(idx));
-                                    vst1q_u64(ac1_ptr.add(idx), vmlal_u32(vld1q_u64(ac1_ptr.add(idx)), vget_low_u32(va1), vget_low_u32(vw1)));
-                                    vst1q_u64(ac1_ptr.add(idx + 2), vmlal_u32(vld1q_u64(ac1_ptr.add(idx + 2)), vget_high_u32(va1), vget_high_u32(vw1)));
+                                    let ac1_ptr = acc1[j].as_mut_ptr();
+                                    let ac2_ptr = acc2[j].as_mut_ptr();
+                                    for idx in (0..(KAPPA * RING_D)).step_by(4) {
+                                        let off_in_ring = idx & 255;
+                                        let vw1 = vld1q_u32(buf1.as_ptr().add(off_in_ring));
+                                        let va1 = vld1q_u32(a1_blk.add(idx));
+                                        vst1q_u64(
+                                            ac1_ptr.add(idx),
+                                            vmlal_u32(
+                                                vld1q_u64(ac1_ptr.add(idx)),
+                                                vget_low_u32(va1),
+                                                vget_low_u32(vw1),
+                                            ),
+                                        );
+                                        vst1q_u64(
+                                            ac1_ptr.add(idx + 2),
+                                            vmlal_u32(
+                                                vld1q_u64(ac1_ptr.add(idx + 2)),
+                                                vget_high_u32(va1),
+                                                vget_high_u32(vw1),
+                                            ),
+                                        );
 
-                                    let vw2 = vld1q_u32(buf2.as_ptr().add(off_in_ring));
-                                    let va2 = vld1q_u32(a2_blk.add(idx));
-                                    vst1q_u64(ac2_ptr.add(idx), vmlal_u32(vld1q_u64(ac2_ptr.add(idx)), vget_low_u32(va2), vget_low_u32(vw2)));
-                                    vst1q_u64(ac2_ptr.add(idx + 2), vmlal_u32(vld1q_u64(ac2_ptr.add(idx + 2)), vget_high_u32(va2), vget_high_u32(vw2)));
+                                        let vw2 = vld1q_u32(buf2.as_ptr().add(off_in_ring));
+                                        let va2 = vld1q_u32(a2_blk.add(idx));
+                                        vst1q_u64(
+                                            ac2_ptr.add(idx),
+                                            vmlal_u32(
+                                                vld1q_u64(ac2_ptr.add(idx)),
+                                                vget_low_u32(va2),
+                                                vget_low_u32(vw2),
+                                            ),
+                                        );
+                                        vst1q_u64(
+                                            ac2_ptr.add(idx + 2),
+                                            vmlal_u32(
+                                                vld1q_u64(ac2_ptr.add(idx + 2)),
+                                                vget_high_u32(va2),
+                                                vget_high_u32(vw2),
+                                            ),
+                                        );
+                                    }
                                 }
                             }
-                        }
-                        step_cnt += 1;
-                        if step_cnt == 4 {
-                            for j in 0..tau1 {
-                                for idx in 0..(KAPPA * RING_D) {
-                                    acc1[j][idx] = reduce64_p1(acc1[j][idx]) as u64;
-                                    acc2[j][idx] = reduce64_p2(acc2[j][idx]) as u64;
+                            step_cnt += 1;
+                            if step_cnt == 4 {
+                                for j in 0..tau1 {
+                                    for idx in 0..(KAPPA * RING_D) {
+                                        acc1[j][idx] = reduce64_p1(acc1[j][idx]) as u64;
+                                        acc2[j][idx] = reduce64_p2(acc2[j][idx]) as u64;
+                                    }
                                 }
+                                step_cnt = 0;
                             }
-                            step_cnt = 0;
                         }
-                    }
-                    for j in 0..tau1 {
-                        for idx in 0..(KAPPA * RING_D) {
-                            out1[j][idx] = reduce64_p1(acc1[j][idx]);
-                            out2[j][idx] = reduce64_p2(acc2[j][idx]);
+                        for j in 0..tau1 {
+                            for idx in 0..(KAPPA * RING_D) {
+                                out1[j][idx] = reduce64_p1(acc1[j][idx]);
+                                out2[j][idx] = reduce64_p2(acc2[j][idx]);
+                            }
                         }
-                    }
-                    (out1, out2)
-                }));
-            }
-            handles.into_iter().map(|h| h.join().unwrap()).collect()
-        });
+                        (out1, out2)
+                    }));
+                }
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
 
         let mut out = vec![RnsCommitment::default(); tau1];
         for (p1_vec, p2_vec) in partials {
@@ -541,7 +626,11 @@ impl AjtaiKey {
         for r in 0..rings {
             let base = r * RING_D;
             for i in 0..RING_D {
-                let v = if base + i < z_col.len() { z_col[base + i] } else { 0 };
+                let v = if base + i < z_col.len() {
+                    z_col[base + i]
+                } else {
+                    0
+                };
                 buf1[i] = v.rem_euclid(p1_i) as u32;
                 buf2[i] = v.rem_euclid(p2_i) as u32;
             }

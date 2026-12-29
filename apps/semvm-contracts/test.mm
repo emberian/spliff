@@ -1,16 +1,18 @@
-#include "field.hpp"
-#include "execution.hpp"
+#include "state.hpp"
 #include <random>
 static bool validate(const Dag &d, const u64 *r) {
     vector<u64> in(d.inputs), mem(d.sz), w(d.n);
     for (int j = 0; j < d.inputs; j++)
         in[j] = 0 - ((r[j / 64] >> (j % 64)) & 1);
-    return d.run(in.data(), mem.data(), w.data()) && d.checkProducts(r);
+    if (!d.run(in.data(), mem.data(), w.data()))
+        return false;
+    return true;
 }
 static void arithmetic() {
     Dag d(20);
     Word a = d.input(0), b = d.input(1);
     auto z = d.mul64x64_128(a, b, 0);
+    CHECK(d.n == 256 + 2 * 64 * 64);
     d.same(z[0], d.input(2));
     d.same(z[1], d.input(3));
     int n = d.n;
@@ -82,18 +84,25 @@ static void arithmetic() {
                 break;
             }
         CHECK(validate(d, w));
+        if (i == 15) {
+            for (int bit = 0; bit < 256; ++bit) {
+                w[bit / 64] ^= 1ull << (bit % 64);
+                CHECK(!validate(d, w));
+                w[bit / 64] ^= 1ull << (bit % 64);
+            }
+        }
         w[3] ^= 1;
         CHECK(!validate(d, w));
     }
-    puts("PASS 1024 arithmetic/shift rows, high-half product mutations, 64 and 256-bit counts");
+    puts("PASS 1024 arithmetic/shift rows, high-half mutations, all 256 product and operand bits, 64 and "
+         "256-bit counts");
 }
 static void known() {
     CHECK(weth.size() == 3124);
-    CHECK(keccak(weth) ==
-          big(unhex("d0a06b12ac47863b5c7be4185c2deaad1c61557033f56c7d4ea74429cbb25e23")));
+    CHECK(keccak(weth) == big(unhex("d0a06b12ac47863b5c7be4185c2deaad1c61557033f56c7d4ea74429cbb25e23")));
     CHECK(keccak({}) == big(unhex("c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470")));
     Dag d(72);
-    frame(d, false);
+    frame(d);
     u64 r[108] = {};
     prepare(Mode::Full, 0, r);
     execute(Mode::Full, r);
@@ -105,26 +114,61 @@ static void known() {
     CHECK(!validate(d, r));
     puts("PASS deployed WETH9 code hash, Anvil addresses, mapping slots, final balances, gas, RETURN, "
          "bad key");
-    Dag c(108);
-    checked(c);
-    prepare(Mode::Spl, 0, r);
-    execute(Mode::Spl, r);
-    CHECK(validate(c, r));
-    for (int i : {0,  1,  5,  14, 23, 31, 37, 44, 48, 52, 53, 66, 75,  83,  84,
-                  85, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 101, 102, 103}) {
-        u64 prev = r[i];
-        r[i] = i == 0 || i == 31 || i == 52    ? 0
-               : i == 14 || i == 66 || i == 37 ? prev ^ (1ull << 32)
-               : i == 89                       ? 355
-                                               : prev ^ 1;
-        CHECK(!validate(c, r));
-        r[i] = prev;
+    for (Mode mode : {Mode::Full, Mode::Core}) {
+        Dag frameDag(72);
+        if (mode == Mode::Core) {
+            paymentCore(frameDag);
+            CHECK(!frameDag.hashBits && !frameDag.sops);
+        } else {
+            frame(frameDag);
+            CHECK(frameDag.hashBits == 2 * 104992);
+        }
+        for (int side : {0, 4}) {
+            prepare(mode, 0, r);
+            execute(mode, r);
+            u64 other[4] = {0x12345678};
+            put4(r + 20 + side, accountKey(mode, other));
+            put4(r + 44 + side, accountKey(mode, other));
+            r[28 + side] = r[52 + side] = ~0ull;
+            if (!side)
+                r[68] = r[52];
+            transfer(r);
+            CHECK(!validate(frameDag, r));
+        }
+        prepare(mode, 0, r);
+        std::fill_n(r + 32, 4, ~0ull);
+        execute(mode, r);
+        CHECK(r[40] == r[8] - 1 && !r[41] && !r[42] && !r[43] && validate(frameDag, r));
+        r[8] = 1;
+        execute(mode, r);
+        CHECK(!r[40] && !r[41] && !r[42] && !r[43] && validate(frameDag, r));
+        r[64] = 1;
+        CHECK(!validate(frameDag, r));
     }
-    std::copy_n(r + 27, 4, r + 79);
-    execute(Mode::Spl, r);
-    CHECK(validate(c, r) && r[102] == r[9] && r[103] == r[9]);
-    puts("PASS ELF writeback and 31 negative header, mint, program, balance and signer checks, "
-         "duplicate no-op");
+    puts("PASS WETH9 and direct Core reject victim and recipient substitution, accept wrapping ADD");
+    if (getenv("SPL_TOKEN_ELF")) {
+        Dag c(108);
+        checked(c);
+        prepare(Mode::Spl, 0, r);
+        execute(Mode::Spl, r);
+        CHECK(validate(c, r));
+        for (int i : {0,  1,  5,  14, 23, 31, 37, 44, 48, 52, 53, 66, 75,  83,  84,
+                      85, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 101, 102, 103}) {
+            u64 prev = r[i];
+            r[i] = i == 0 || i == 31 || i == 52    ? 0
+                   : i == 14 || i == 66 || i == 37 ? prev ^ (1ull << 32)
+                   : i == 89                       ? 355
+                                                   : prev ^ 1;
+            CHECK(!validate(c, r));
+            r[i] = prev;
+        }
+        std::copy_n(r + 27, 4, r + 79);
+        execute(Mode::Spl, r);
+        CHECK(validate(c, r) && r[102] == r[9] && r[103] == r[9]);
+        puts("PASS ELF writeback and 31 negative header, mint, program, balance and signer checks, "
+             "duplicate no-op");
+    } else
+        puts("SKIP SPL Token ELF tests (set SPL_TOKEN_ELF)");
     Dag q(33);
     payment(q);
     for (int i = 0; i < 512; i++) {
@@ -195,7 +239,59 @@ static void rows() {
     puts("PASS 256 ELF executions against all 131 literal WPRG, 37 SLBC and fused rows, 512 paired "
          "mutations");
 }
+static void thetaCounts() {
+    Dag d(1);
+    Word bits = d.input(0);
+    for (int n : {5, 10})
+        d.parity(std::span(bits).first(n));
+    vector<u64> mem(d.sz), w(d.n);
+    for (unsigned base = 0; base < 1024; base += 64) {
+        array<u64, 64> in{};
+        for (int bit = 0; bit < 10; ++bit)
+            for (int lane = 0; lane < 64; ++lane)
+                in[bit] |= u64(((base + lane) >> bit) & 1) << lane;
+        CHECK(d.run(in.data(), mem.data(), w.data()));
+        for (auto op : d.ops) {
+            for (int j = 1; j <= op.width; ++j)
+                CHECK(w[op.w + j - 1] == mem[op.out + j]);
+            for (int lane = 0; lane < 64; ++lane) {
+                int count = 0;
+                for (int j = 0; j <= op.width; ++j)
+                    count |= ((mem[op.out + j] >> lane) & 1) << j;
+                CHECK(count == std::popcount((base + lane) & ((1u << op.count) - 1)));
+            }
+        }
+    }
+    puts("PASS 5- and 10-input bit-sliced counts and carries across 1,024 inputs");
+}
+static void wordGuards() {
+    for (auto tag : {SemProgram::Trap, SemProgram::Not, SemProgram::HashRead, SemProgram::HashAlloc}) {
+        SemProgram book;
+        book.code.clear();
+        book.next = 17;
+        book.fuel = 1;
+        int dst = book.emit(tag, 3, 12);
+        if (tag == SemProgram::Not)
+            book.emit(SemProgram::Trap, dst);
+        Dag d(33);
+        book.lower(d);
+        for (u64 a : {0ull, 1ull, 2ull, 1ull << 63, ~1ull, ~0ull}) {
+            u64 r[33] = {};
+            r[3] = a;
+            bool ok = book.run(r);
+            CHECK(validate(d, r) == ok);
+        }
+    }
+    puts("PASS SemVM full-width Not, Trap and hash handles");
+}
 static void fieldCheck() {
+    using F = spliff::Fp3;
+    constexpr auto prime = spliff::PRIME61;
+    for (i128 v : {std::numeric_limits<i128>::min(), std::numeric_limits<i128>::max(), -i128(prime), i128(0),
+                   i128(-1), i128(prime) * prime + 1}) {
+        i128 residue = v % prime;
+        CHECK(spliff::fp61_from_signed(v) == u64(residue < 0 ? residue + prime : residue));
+    }
     u64 p = prime;
     auto power = [&](u64 x, u64 n) {
         u64 y = 1;
@@ -216,14 +312,81 @@ static void fieldCheck() {
     puts("PASS cubic field parameter and signed transpose coefficients");
 }
 
-// Untimed export of the deterministic public records for crosscheck.py.
+// Independently pack the ordered balance vectors from a stream of
+// little-endian pre/post word pairs. No circuit execution or proof input.
+static void balanceRoots(Mode mode, int count) {
+    int words = mode == Mode::Sem || mode == Mode::Spl ? 2 : 8;
+    int lanes = count / K;
+    CHECK(count == K * lanes && std::has_single_bit(unsigned(lanes)) && lanes >= 8 && lanes <= 512);
+    int blocks = (lanes * words * 64 + H - 1) / H;
+    int height = 2 * blocks * H;
+    vector<u32> packed(size_t(height) * K / 32);
+    for (int row = 0; row < count; ++row) {
+        for (int side = 0; side < 2; ++side) {
+            size_t first = size_t(row / lanes) * height + side * blocks * H + row % lanes;
+            for (int j = 0; j < words; ++j) {
+                u64 amount;
+                CHECK(fread(&amount, sizeof(amount), 1, stdin) == 1);
+                for (int i = 0; i < 64; ++i) {
+                    size_t k = first + (64 * j + i) * lanes;
+                    packed[k / 32] |= u32((amount >> i) & 1) << (k % 32);
+                }
+            }
+        }
+    }
+    CHECK(getchar() == EOF);
+    spliff::SharedBlockB4Key key(7, false);
+    Shared<u32> w(K * H / 32), wt(w.n), c(K * 512 * 7);
+    spliff::B4Prefix prefix;
+    vector<i64> coins(K * 14 * 256);
+    vector<i32> noise(coins.size());
+    for (int b = 0; b < 2 * blocks; ++b) {
+        for (int a = 0; a < K; ++a)
+            std::copy_n(&packed[(size_t(a) * height + b * H) / 32], H / 32, &w[a * H / 32]);
+        key.commit_blocks(w, K, c, true, wt);
+        spliff::CdtGaussianSampler cdt(contract::stateCoins(b, {w.p, w.n}));
+        cdt.fill_gaussian(coins.data(), coins.size(), 7);
+        std::copy(coins.begin(), coins.end(), noise.begin());
+        for (int a = 0; a < K; ++a)
+            key.add_mlwe_blinding(&noise[a * 14 * 256], &c[a * 512 * 7]);
+        prefix.images.insert(prefix.images.end(), c.p, c.p + c.n);
+    }
+    auto roots = contract::stateRoots(prefix, lanes);
+    CHECK(fwrite(roots.data(), 1, 64, stdout) == 64);
+    CHECK(fwrite(prefix.images.data(), 4, prefix.images.size(), stdout) == prefix.images.size());
+}
+
+// Native fixture records for the independent arithmetic audit only.
 int main(int argc, char **argv) {
-    if (argc == 4 && string(argv[1]) == "records") {
+    if (argc == 4 && string(argv[1]) == "trace") {
+        for (int i = 0; i < 4; ++i) {
+            if (argv[2] != string(names[i])) continue;
+            Statement s(Mode(i), std::stoi(argv[3]));
+            s.generate();
+            s.run();
+            s.pack();
+            contract::Public pub(s);
+            pub.pack();
+            pub.memory();
+            auto rel = contract::relation(pub);
+            spliff::PackedTrace data(rel.shape);
+            trace(s, data);
+            printf("PASS trace %s count=%d blocks=%d min_proof_scratch=%zu\n", s.name(), s.count(),
+                   rel.shape.B_blks, rel.min_scratch_bytes());
+            return 0;
+        }
+        return 1;
+    }
+    if (argc == 4 && (string(argv[1]) == "records" || string(argv[1]) == "roots")) {
         int count = std::stoi(argv[3]);
         CHECK(count > 0 && count <= 131072);
         for (int i = 0; i < 4; i++)
             if (string(argv[2]) == names[i]) {
                 Mode m = Mode(i);
+                if (string(argv[1]) == "roots") {
+                    balanceRoots(m, count);
+                    return 0;
+                }
                 vector<u64> r(slots(m));
                 for (int t = 0; t < count; t++) {
                     prepare(m, t, r.data());
@@ -236,7 +399,10 @@ int main(int argc, char **argv) {
     }
     CHECK(argc == 1);
     fieldCheck();
-    rows();
+    thetaCounts();
+    wordGuards();
+    if (getenv("SPL_TOKEN_ELF"))
+        rows();
     arithmetic();
     known();
 }

@@ -1,16 +1,17 @@
-\documentclass[10pt,twocolumn]{article}
+\documentclass[10pt]{article}
 \usepackage[letterpaper,left=.85in,right=.85in,top=.8in,bottom=.8in,
-  columnsep=.26in,headheight=13pt,headsep=14pt,footskip=24pt]{geometry}
+  columnsep=.26in,headheight=14pt,headsep=14pt,footskip=24pt]{geometry}
 \usepackage[T1]{fontenc}
 \usepackage{lmodern,microtype}
 \usepackage{amsmath,amssymb,amsthm,mathtools}
 \usepackage{booktabs,tabularx,multirow,graphicx,xcolor}
-\usepackage{enumitem,caption,fancyhdr,titlesec}
-\usepackage{cite,xurl,flushend}
+\usepackage{float,enumitem,caption,fancyhdr,titlesec}
+\usepackage{cite,xurl,tikz}
+\usetikzlibrary{arrows.meta,positioning}
 \definecolor{ink}{HTML}{143650}
 \definecolor{sea}{HTML}{00635F}
 \usepackage[colorlinks=true,linkcolor=ink,citecolor=sea,urlcolor=sea,
-  pdfauthor={},pdftitle={Positive-Cone Integer Arithmetization and Constant-Round High-Arity Gram Folding}]{hyperref}
+  pdfauthor={},pdftitle={SPLIFF: Short-Integer Positive-Cone Lattice Folding for Boolean and Arithmetic Circuits}]{hyperref}
 \usepackage[capitalize,noabbrev]{cleveref}
 \titleformat{\section}{\large\bfseries\sffamily\color{ink}\raggedright}{\thesection}{.62em}{}
 \titleformat{\subsection}{\normalsize\bfseries\sffamily\color{ink}\raggedright}{\thesubsection}{.6em}{}
@@ -20,15 +21,16 @@
   justification=raggedright,singlelinecheck=false,skip=5pt}
 \captionsetup[table]{position=top}
 \raggedbottom
+\linespread{1.023}
 \pagestyle{fancy}\fancyhf{}
-\fancyhead[L]{\footnotesize\sffamily\color{ink}Positive-cone integer arithmetization}
-\fancyhead[R]{\footnotesize\sffamily\color{ink}High-arity Gram folding}
+\fancyhead[L]{\footnotesize\sffamily\color{ink}SPLIFF}
+\fancyhead[R]{\footnotesize\sffamily\color{ink}Short-integer positive-cone lattice folding}
 \fancyfoot[C]{\small\thepage}
 \renewcommand{\headrulewidth}{0.35pt}
 \renewcommand{\arraystretch}{1.10}
 \setlength{\tabcolsep}{4pt}
 \setlist{leftmargin=*,itemsep=2pt,topsep=4pt,parsep=0pt}
-\setlength{\emergencystretch}{1.25em}
+\setlength{\emergencystretch}{1.65em}
 \setlength{\textfloatsep}{13pt plus 3pt minus 3pt}
 \setlength{\dbltextfloatsep}{13pt plus 3pt minus 3pt}
 \renewcommand{\topfraction}{.93}\renewcommand{\dbltopfraction}{.93}
@@ -54,34 +56,76 @@
 \newcommand{\headrow}{\color{ink}\bfseries}
 \newcolumntype{Y}{>{\raggedright\arraybackslash}X}
 \newtheorem{theorem}{Theorem}
-\newcommand{\papertitle}{Positive-Cone Integer Arithmetization and\\ Constant-Round High-Arity Gram Folding}
+\newtheorem{lemma}{Lemma}
+\definecolor{rust}{HTML}{A3411D}
+\definecolor{gold}{HTML}{DBA340}
+\newcommand{\Rq}{\mathcal R_q}\newcommand{\Ro}{\mathcal R_{36}}
+\newcommand{\Bp}{B_{\mathrm{pub}}}
+\newcommand{\Bj}{B_{\mathrm{proj}}}
+\newcommand{\Vo}{\widehat V}
+\newcommand{\DG}{\Delta_G}
+\newcommand{\Au}{\mathrm{Adv}_{\mathrm{uniq}}}
+\newcommand{\Ac}{\mathrm{Adv}_{\mathrm{cons}}}
+\newcommand{\eG}{\varepsilon_G}
+\newcommand{\E}{\mathbb E}
+\newcommand{\bits}{\mathcal B}
+\newcommand{\binlaw}{\mathrm{Bin}_1}
+\newcommand{\smalltable}{\fontsize{8.5}{10.6}\selectfont\setlength{\tabcolsep}{3pt}}
+\newcommand{\callout}[1]{\par\medskip\noindent\begingroup
+ \setlength{\fboxsep}{7pt}\colorbox{sea!6}{\parbox{\dimexpr\linewidth-14pt\relax}{\small\raggedright #1}}\endgroup\par\medskip}
+\newcommand{\papertitle}{SPLIFF: Short-Integer Positive-Cone Lattice Folding\\for Boolean and Arithmetic Circuits}
+\makeatletter
+\newcommand{\dataset}[1]{\@@input data/#1.tex }
+\setlength{\@fptop}{0pt}\setlength{\@dblfptop}{0pt}
+\setlength{\@fpsep}{18pt}\setlength{\@dblfpsep}{18pt}
+\makeatother
+\dataset{facts}
 \begin{document}
 \twocolumn[%
 \begin{@twocolumnfalse}
 \begin{center}
-{\sffamily\bfseries\fontsize{19}{23}\selectfont\color{ink}\papertitle\par}
+{\sffamily\bfseries\fontsize{18}{22}\selectfont\color{ink}\papertitle\par}
 \vspace{5pt}
-{\small\sffamily Research manuscript v3 \enspace$\cdot$\enspace 29 December 2026\par}
+{\small\sffamily 29 December 2026\par}
 \end{center}
-\begin{list}{}{\leftmargin=16pt\rightmargin=16pt}\item
+\begin{list}{}{\leftmargin=12pt\rightmargin=12pt}\item
 \small\noindent\textbf{\color{sea}Abstract}\enspace
-For an integer $z$, the defect $z(z-1)$ vanishes exactly on bits and is otherwise positive. We compile a Boolean circuit into affine integer forms so that one unweighted sum of defects checks all its gates. A five-input adder needs two such forms per bit position. Across repeated executions, the prover computes a Gram matrix while the forms are still packed bits, then folds the columns with short scalar challenges. The off-diagonal equations give a finite error bound for this two-challenge protocol. Given accepting row forks and pre-projection references, a Lean proof traces byte verification to satisfying circuit inputs or one of four explicit exceptions. The projection bound assumes uniform binary matrices. A separate simulator covers one masked response. On 16,384 SHA-256 compressions, warm public receipts take 107.997\,ms on an Apple M2 Max and 40.34\,ms on an NVIDIA T4. These receipts reveal the folded witness and add 21 sumcheck rounds. In a matched Metal comparison, packed unweighted sumcheck is faster on both workloads, while Gram folding saves seven sequential challenges. For 64 linked SLH-DSA verifications, the M2 Max prover processes 24.57 signatures/s. The resulting public receipt exceeds a gigabyte and takes 7.54 seconds to check.
+Succinct arguments for Boolean computation spend most of their proving time on nonlinear gates: every batch of gates passes through a sumcheck whose rounds each sweep the whole trace over an extension field. We present \emph{SPLIFF} (Short-Integer Positive-Cone Lattice Folding), which moves that work into machine words. A verified compiler turns a circuit into a positive-cone integer quadratic system, so that all wire constraints of an execution collapse to the single sphere equation $\langle v,v\rangle=\langle\one,v\rangle$ over $\Z$. The prover computes the $K\times K$ Gram matrix of $K$ executions by bit-sliced population count, commits to it, and folds the $K$ columns into $\tau\in\{17,18,19\}$ short integer columns with scalar challenges from an alphabet of size $s$. Commitments and projections reuse one cache-resident shared block, $A=I_B\otimes A_{\rm blk}$ and $J=I_B\otimes J_{\rm blk}$ ($3.5$--$4.0$\,MiB each), and a commit-before-sumcheck cascade over $\Ro={\F_q[X]}/(X^{64}+1)$, $q=2^{36}-303$, closes the fold into a succinct masked opening.
+
+\smallskip
+Theorem~1 bounds the probability that any fixed nonzero symmetric Gram discrepancy survives the fold by
+$\eG=s^{-2\tau}+2s^{-\tau}\sum_{i=0}^{\tau-1}s^{-i}$.
+Theorem~3 combines it with $R$ dense $\binlaw$ projection rows and two expected-time Module-SIS assumptions into a classical interactive extractor that makes at most $K+1$ calls in expectation and has knowledge error at most
+\[
+ (K+1)s^{-\tau}+\eG+K2^{-R}+K\sqrt{\Au(\bu)}+\Ac(\bs).
+\]
+Under shared blocks, rank $\kappa=7$ reaches BKZ block size 1275 at $K=256$ and 1093 at $K=1{,}024$ for the governing uniqueness radius in the Core-SVP model. A Lean~4.37.1 development with no axioms beyond the three standard ones and no opaque constants checks the compiler's soundness over $\Z$ for transparent SHA-256, SIMON-128 and RV64IM-block descriptors (byte-identical to those the library prover loads), the counting and extraction lemmas behind Theorems~1--3, the bounded base-85 and CRT quotient ties of the outer cascade, and exact simulation of the masked sumcheck.
+
+\smallskip
+We evaluate zero-replay proofs of \factBytesLo{} to \factBytesHi{} bytes (under \factKiB\,KiB) for batches of 16,384 to 65,536 SHA-256, BLAKE3 and SIMON-128 instances, against a FastBool-style unweighted sumcheck implemented in the same framework. SPLIFF has the lower median proving time in all eight workload and arity pairs on each of four devices: an NVIDIA RTX~3080 under CUDA (\factRtxWallLo--\factRtxWallHi\,ms, \factRtxLowerLo--\factRtxLowerHi\% lower, over one million SHA-256 compressions per second), an AMD RX~6750~XT under Vulkan (\factRxLowerLo--\factRxLowerHi\% lower), an integrated Radeon~890M (\factIgpuLowerLo--\factIgpuLowerHi\% lower) and a Zen~5 CPU with AVX-512 and no GPU (\factCpuLowerLo--\factCpuLowerHi\% lower), with standalone CPU verification medians of \factVerifyShortLo--\factVerifyShortHi\,ms. The advantage comes from the first outer hop, which opens $18$ or $19$ integer columns rather than $K$ extension-field column weights. Two boundaries qualify these numbers. On raw openings at $K=256$ the baseline's front end is the faster one (128 versus 142\,ms for SHA-256 on an Apple M2~Max), so the gain is a property of the closed protocol. And the benchmarked compact wire commits a 128-coefficient native-field image that lies below the strict parameter profile of Theorem~3; the certified-profile $\Ro$ path is implemented in a single-source library, which proves 16,384 SHA-256 compressions on Apple Metal~4 in 124,596 bytes, byte-identical to its CPU proof.
 \end{list}
-\vspace{8pt}
+\vspace{6pt}
 \end{@twocolumnfalse}]
 \thispagestyle{plain}
 \input{sections/01_intro}
-\input{sections/02_arithmetization}
-\input{sections/03_gram_folding}
-\input{sections/04_closure_zk_qrom}
-\input{sections/05_mechanization}
-\input{sections/06_hardware}
-\input{sections/07_applications}
+\input{sections/02_preliminaries}
+\input{sections/03_arithmetization}
+\input{sections/04_gram_folding}
+\input{sections/05_closure}
+\input{sections/06_mechanization}
+\input{sections/07_evaluation}
+\input{sections/08_applications}
+\input{sections/09_discussion}
+\clearpage
+\appendix
+\input{sections/A_proofs}
+\input{sections/B_tables}
+\clearpage
 \bibliographystyle{unsrt}
 \begingroup
-\fontsize{9}{10.25}\selectfont
+\fontsize{9}{10.6}\selectfont\raggedright
 \let\originalbibliography\thebibliography
-\renewcommand{\thebibliography}[1]{\originalbibliography{#1}\setlength{\itemsep}{2pt}\setlength{\parsep}{0pt}}
+\renewcommand{\thebibliography}[1]{\originalbibliography{#1}\setlength{\itemsep}{3pt}\setlength{\parsep}{0pt}}
 \bibliography{refs}
 \endgroup
 \end{document}

@@ -2,8 +2,8 @@
 #include "cuda_common.cuh"
 // All coordinates of a pair are stored in separate planes. The initial
 // contraction splits the 61-bit limbs at bit 31. Partial sums fit in i64.
-__constant__ F factors[2 * T];
-__constant__ F challenges[24];
+__constant__ F factors[2 * T + 1];
+__constant__ F challenges[32];
 __device__ __forceinline__ Pair mix18(const i16 *v) {
     i64 lo[6] = {}, hi[6] = {};
 #pragma unroll 3
@@ -61,7 +61,12 @@ __device__ void blockRound(Round v, Round *dest) {
 }
 __global__ void contract(const i16 *vf, u64 *dst, int m, int n) {
     int j = blockIdx.x * 256 + threadIdx.x;
-    savePair(dst, n, j, j < m ? mix18(vf + j * T) : Pair{});
+    Pair x{};
+    if (j < m) {
+        x = mix18(vf + j * T);
+        x.y = x.y - factors[2 * T]; // V6 shift
+    }
+    savePair(dst, n, j, x);
 }
 __global__ void evaluate(const u64 *src, int n, Round *partial) {
     Round a = {};
@@ -92,7 +97,7 @@ struct SumGPU {
     Response<Pair> terminal{1};
     explicit SumGPU(int bits) : n(1 << bits), a(n * 6), b(n * 3) {}
     void prove(Proof &p, const i16 *vf, Transcript &tr, const Mixer &mix, const Target &goal, F *r) {
-        static_assert(sizeof(Mixer) == sizeof(F) * T * 2);
+        static_assert(sizeof(Mixer) == sizeof(F) * (T * 2 + 1));
         CU(cudaMemcpyToSymbol(factors, &mix, sizeof(mix)));
         F claim = goal.contract(mix);
         contract<<<n / 256, 256>>>(vf, a.p, p.z.n / T, n);
@@ -178,7 +183,7 @@ __global__ void tieRows(const i16 *z, const F *lane, const F *adj, Pair *dest) {
         dest[j] = a * adj[j];
 }
 __global__ void tieFinish(const Pair *rows, int n, const F *adj, const int2 *constant, int count,
-                          Pair sigma, Pair *out) {
+                          Pair sigma, const F *weights, int live, Pair *out) {
     Pair x = {};
     F c = {};
     for (int j = threadIdx.x; j < n; j += 256)
@@ -187,6 +192,10 @@ __global__ void tieFinish(const Pair *rows, int n, const F *adj, const int2 *con
         int2 e = constant[j];
         c = c + adj[e.x].times(e.y);
     }
+    F mass{};
+    for (int j = threadIdx.x; j < live; j += 256)
+        mass = mass + weights[j];
+    x.y = x.y - factors[2 * T] * mass;
     x = blockPair(x + sigma * c);
     if (!threadIdx.x)
         *out = x;
@@ -203,6 +212,7 @@ struct TieGPU {
     TieGPU(Kind k)
         : d(k), nodes(3 * d.n), edges(12 * d.n), constants(3 * d.n), off(3 * d.n), row(d.n),
           lane(d.lanes), adj(3 * d.n), rows(d.n + d.inputs) {
+        CHECK(d.lanes > 0 && d.lanes <= 256 && d.lanes % 32 == 0 && d.bits <= 32);
         circuit(d, k);
         vector<vector<int2>> uses(d.size());
         vector<int> depth(d.size()), wire(d.size(), -1);
@@ -250,7 +260,7 @@ struct TieGPU {
         if (d.sim)
             tieRows<<<d.inputs, d.lanes>>>(pub, lane.p, adj.p + 2, rows.p + d.n);
         tieFinish<<<1, 256>>>(rows.p, d.n + (d.sim ? d.inputs : 0), adj.p, constants.p, cc,
-                              mix.dot(goal.sigma), result.p);
+                              mix.dot(goal.sigma), row.p, d.n, result.p);
         Pair out;
         result.get(&out);
         return out;

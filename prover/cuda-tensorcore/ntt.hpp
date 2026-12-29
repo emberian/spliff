@@ -49,7 +49,22 @@ struct Key {
     Shared<Shoup> tw{512};
     Shared<u32> compressed;
     Shared<u32> lut{2 * 32 * 1024};
-    explicit Key(u32 m) : rings(m / 256), coeff(8 * m), freq(8 * m), compressed(8 * m) {
+    static void sampleCoefficients(u32 k, u32 p, u32 *out) {
+        Hash h(PC_WIRE_PREFIX "/B4/coeff/v1");
+        h.put(k);
+        u32 a[PrimeWidth + 32];
+        h.get(a, sizeof(a));
+        int b = 0;
+        for (int j = 0; j < PrimeWidth; j++) {
+            u32 x;
+            do {
+                CHECK(b < PrimeWidth + 32);
+                x = a[b++] & 0x7fffffff;
+            } while (x >= p);
+            out[j] = x;
+        }
+    }
+    explicit Key(u32 m) : rings(m / 256), coeff(2 * Rank * m), freq(2 * Rank * m), compressed(2 * Rank * m) {
         CHECK(rings % 32 == 0);
         for (int i = 0; i < 2; i++) {
             std::copy_n(n[i].z, 256, tw.p + i * 256);
@@ -69,24 +84,13 @@ struct Key {
         }
         par(2 * rings, [&](u32 k) {
             u32 i = k / rings, r = k % rings, p = P[i];
-            Hash h(PC_WIRE_PREFIX "/B4/coeff/v1");
-            h.put(k);
-            u32 a[1056];
-            h.get(a, sizeof(a));
-            int b = 0;
-            for (int j = 0; j < 1024; j++) {
-                u32 x;
-                do {
-                    CHECK(b < 1056);
-                    x = a[b++] & 0x7fffffff;
-                } while (x >= p);
-                coeff[k * 1024 + j] = freq[k * 1024 + j] = x;
-            }
-            for (int j = 0; j < 4; j++) {
-                auto x = &freq[k * 1024 + j * 256];
+            sampleCoefficients(k, p, &coeff[k * PrimeWidth]);
+            std::copy_n(&coeff[k * PrimeWidth], PrimeWidth, &freq[k * PrimeWidth]);
+            for (int j = 0; j < Rank; j++) {
+                auto x = &freq[k * PrimeWidth + j * 256];
                 n[i].ntt(x);
                 for (int f = 0; f < 256; f++) {
-                    u32 ix = ((i * 32 + f / 8) * rings + r) * 32 + f % 8 * 4 + j;
+                    u32 ix = ((i * 32 + f / 8) * rings + r) * (8 * Rank) + f % 8 * Rank + j;
                     compressed[ix] = shoup(x[f], p).s;
                 }
             }

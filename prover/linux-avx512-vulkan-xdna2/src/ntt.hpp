@@ -48,8 +48,13 @@ struct Key {
     Shared<Shoup> key, tw{512};
     Shared<u32> compressed;
     Shared<u32> lut{2 * 32 * 1024};
-    explicit Key(u32 m) : rings(m / 256), coeff(8 * m), freq(8 * m), key(8 * m), compressed(8 * m) {
-        CHECK(rings % 32 == 0);
+    explicit Key(u32 m)
+        : rings(m / 256),
+#ifndef ARITY
+          coeff(size_t(2) * Rank * m),
+#endif
+          freq(size_t(2) * Rank * m), key(size_t(2) * Rank * m), compressed(size_t(2) * Rank * m) {
+        CHECK(m % 256 == 0 && rings % 32 == 0);
         for (int i = 0; i < 2; i++) {
             std::copy_n(n[i].z, 256, tw.p + i * 256);
             // x^(8) = psi^(8*(1+2*rev5(f))) at the leaves of this subtree.
@@ -70,24 +75,32 @@ struct Key {
             u32 i = k / rings, r = k % rings, p = P[i];
             Hash h(PC_WIRE_PREFIX "/B4/coeff/v1");
             h.put(k);
-            u32 a[1056];
-            h.get(a, sizeof(a));
-            int b = 0;
-            for (int j = 0; j < 1024; j++) {
-                u32 x;
-                do {
-                    CHECK(b < 1056);
-                    x = a[b++] & 0x7fffffff;
-                } while (x >= p);
-                coeff[k * 1024 + j] = freq[k * 1024 + j] = x;
+            u32 a[Row + 32];
+            int j = 0;
+            for (u64 seek = 0; j < Row; seek += sizeof(a)) {
+                h.get(a, sizeof(a), seek);
+                for (u32 x : a) {
+                    x &= 0x7fffffff;
+                    if (x >= p)
+                        continue;
+                    size_t ix = size_t(k) * Row + j;
+#ifndef ARITY
+                    coeff[ix] = x;
+#endif
+                    freq[ix] = x;
+                    if (++j == Row)
+                        break;
+                }
             }
-            for (int j = 0; j < 4; j++) {
-                auto x = &freq[k * 1024 + j * 256];
+            for (int row = 0; row < Rank; row++) {
+                auto x = freq.data() + size_t(k) * Row + row * 256;
                 n[i].ntt(x);
                 for (int f = 0; f < 256; f++) {
-                    u32 ix = ((i * 32 + f / 8) * rings + r) * 32 + f % 8 * 4 + j;
-                    key[ix] = shoup(x[f], p);
-                    compressed[ix] = key[ix].s;
+                    size_t ix =
+                        ((i * 32 + f / 8) * size_t(rings) + r) * (8 * Rank) + f % 8 * Rank + row;
+                    auto twiddle = shoup(x[f], p);
+                    key[ix] = twiddle;
+                    compressed[ix] = twiddle.s;
                 }
             }
         });

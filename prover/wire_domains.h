@@ -1,5 +1,7 @@
 #pragma once
-// Immutable wire octets. Each transcript includes the terminating NUL.
-// Keep these independent of the display name and of the build directory.
-#define PC_WIRE_PREFIX "\x61\x73\x74\x72\x61"
-#define PC_CUDA_TRANSCRIPT_V1 PC_WIRE_PREFIX "/\x63\x6f\x6c\x61\x62/v1"
+// Wire octets. Each transcript includes the terminating NUL. These are
+// protocol labels, not branding: a later display-name change or a different
+// build directory must leave them alone. Editing either line changes every
+// Fiat-Shamir transcript and invalidates every pinned fixture digest.
+#define PC_WIRE_PREFIX "spliff"
+#define PC_CUDA_TRANSCRIPT_V1 PC_WIRE_PREFIX "/spliff/v1"

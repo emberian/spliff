@@ -1,0 +1,30 @@
+@echo off
+setlocal
+set "TMP=%CD%"
+set "TEMP=%CD%"
+set "VSCMD_SKIP_SENDTELEMETRY=1"
+call "%ProgramFiles%\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat" >nul || exit /b 1
+set "CUDA=%ProgramFiles%\NVIDIA GPU Computing Toolkit\CUDA\v13.1"
+set "PATH=%ProgramFiles%\LLVM\bin;%CUDA%\bin;%PATH%"
+set "OMP_NUM_THREADS=8"
+set "flags=-std=c++20 -O3 -march=native -fopenmp -fno-strict-aliasing -D_CRT_SECURE_NO_WARNINGS -D_CRT_NONSTDC_NO_WARNINGS"
+set "objs=public_hash.o blake3_dispatch.o blake3_portable.o blake3_avx2_x86-64_unix.o blake3_sse41_x86-64_unix.o -lbcrypt"
+if "%1"=="gpu" goto gpu
+if "%1"=="kernels" goto kernels
+clang -O3 -march=native -DBLAKE3_NO_SSE2 -DBLAKE3_NO_AVX512 -c public_hash.c blake3_dispatch.c blake3_portable.c blake3_avx2_x86-64_unix.S blake3_sse41_x86-64_unix.S || exit /b 1
+clang++ %flags% -DARITY=256 parameters.cpp %objs% -o parameters.exe || exit /b 1
+parameters.exe > build\parameters.bin || exit /b 1
+clang -c params.S || exit /b 1
+for %%k in (256 1024) do (
+    clang++ %flags% -DARITY=%%k -DVERIFIER_ONLY main.cpp params.o %objs% -o verify%%k.exe || exit /b 1
+)
+if "%1"=="verify" exit /b 0
+:gpu
+for %%k in (256 1024) do (
+    clang++ %flags% -DARITY=%%k -I"%CUDA%\include" main.cpp params.o %objs% -L"%CUDA%\lib\x64" -lcuda -o prove%%k.exe || exit /b 1
+)
+if "%1"=="gpu" exit /b 0
+:kernels
+for %%k in (256 1024) do (
+    nvcc -std=c++17 -O3 -arch=sm_86 -DARITY=%%k --cubin kernels.cu -o kernels%%k.cubin || exit /b 1
+)

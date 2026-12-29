@@ -312,7 +312,7 @@ def verify_pillar1_hvzk_restart_and_tooth6():
     eta = 13.4115
     M_rej = math.exp(1.0)  # e^1 ~ 2.7182818
     p0 = 1.0 / M_rej
-    # Gaussian tail at eta = 13.4115: 2 * exp(-eta^2 / 2) ? Wait: Lyubashevsky Lemma 4.5:
+    # Rejection tail at eta = 13.4115, by Lyubashevsky Lemma 4.5:
     # With sigma = sqrt(2) * eta * T_shift and M = exp(1/(2*alpha^2) + ...), at M = e^1:
     # Pr_{z <- D_sigma}[D(z) / D(z - v) > e] = Pr[<z, v>/sigma^2 > 1 - ||v||^2/(2*sigma^2)]
     # With ||v|| / sigma <= 1 / (sqrt(2) * eta), standard sub-Gaussian tail exp(-(1 - 1/(4*eta^2))^2 * eta^2)
@@ -323,7 +323,8 @@ def verify_pillar1_hvzk_restart_and_tooth6():
     eps_lhl_bits = -129.0  # 65,792-bit binary LHL chunk over 65,536-bit R_q^4: 1/2 * 2^(-256/2) = 2^-129!
     tv_total = (2.0**eps_lhl_bits + 2.0**std_tail_bits) / p0
     tv_total_bits = math.log2(tv_total)
-    # Wait: let's check eta = 13.55 vs 13.4115 so TV_total is strictly < 2^-128 AFTER dividing by p0 = 1/e!
+    # At eta = 13.4115 the bound above is not below 2^-128 once divided by p0 = 1/e.
+    # eta = 13.60 with 8 more LHL bits is.
     eta_strict = 13.60
     std_tail_strict_bits = -(0.5 * eta_strict * eta_strict) * math.log2(math.e)  # -133.43 bits
     eps_lhl_strict_bits = -131.0  # 65,800 bits (+8 bits!) gives 1/2 * 2^(-264/2) = 2^-133!
@@ -600,7 +601,7 @@ def verify_pillar2_composed_security_and_crt_attacks():
 
     for log_qh in [0, 64, 80]:
         qh = 2**log_qh if log_qh > 0 else 1
-        # Wait: when log_qh == 0 (interactive, Q_H = 0 hash queries, 1 verification draw), factor is 1!
+        # log_qh == 0 is the interactive case: no hash queries and one verification draw, so the factor is 1.
         q_factor = 1 if log_qh == 0 else (qh + 1)
         core_err = q_factor * stat_core_per_q
         full_err = q_factor * stat_full_per_q

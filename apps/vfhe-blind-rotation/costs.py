@@ -1,5 +1,9 @@
-"""Reproduce the engineering scenarios in README.md.
+"""Gram-cost extrapolations for the scenarios in README.md. Not measurements.
 All Gram inputs have 64 columns. Times in ms, no transfers or launches.
+M2: linear scaling of one isolated 38-core Metal Gram, 3.26 ms by shader timestamp
+for 640 * 2^22 bits (paper/sections/06_hardware.tex; 9.91 ms with buffer wrapping).
+H100 and v6e: roofline models assuming 25% of memory bandwidth and 10% of peak INT8
+throughput. No H100 or TPU run backs them.
 """
 from math import ceil
 from vfhe_cone_proto import M, K, TAU, LUT_M
@@ -32,6 +36,9 @@ for name,m in [('toy',M),('BR',br),('local',61*2**20//64),('CKKS ranges',ceil((2
 print('BSK bytes, states, digits',64*9*1024*8,64*s*8,64*s*33//8)
 print('one 64-way direct CMUX MACs, projected MACs',64*s*s,TAU*64*s*s)
 print('million local ops, 10 Gb/s packed Z ms',61*2**20//64*TAU*14/1e7)
+# Linear scaling of prover/jax-tpu/t4_jax_results.json stage1_batches[0]
+# (p1_int8_left_gemm_ms, p2_proj_gram_ms, p3_fold_ms) measured at 452,984,832 witness bits.
+# The first is an unreduced INT8 GEMM of the pass-1 shape, not a commitment.
 print('T4 linear kernel extrapolation BR, local (ms)')
 for n in [64*br,61*2**20]:
     print([n*ms/452984832 for ms in (43.24895812500529,46.76158899999905,7.077268499998013)])

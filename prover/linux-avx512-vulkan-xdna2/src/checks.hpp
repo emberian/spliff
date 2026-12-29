@@ -162,7 +162,7 @@ static void negative(Statement &s, Proof &p, Verifier &v) {
     reject("interior-round", "sumcheck");
     p.rounds[7].at1.a ^= 1;
     std::swap(p.end.x, p.end.y);
-    reject("product-preserving-swap", "transpose");
+    reject("swapped terminal pair");
     std::swap(p.end.x, p.end.y);
     i16 old = p.z[0];
     p.z[0] = -32768;
@@ -170,10 +170,10 @@ static void negative(Statement &s, Proof &p, Verifier &v) {
     p.z[0] = old;
     // Explicitly exercise each later verifier independently of transcript rejection.
     Transcript tr;
-    v.j.expand(tr.bindC(s, p));
+    v.j.expand(tr.bindC(s, p, v.dag));
     tr.bindYG(p, v.f);
     PublicFold pub(s, v.f);
-    Target goal(p, v.f);
+    Target goal(p.g.p, v.f);
     p.c[0] ^= 1;
     CHECK(!checkCommit(v.key, p, v.f));
     p.c[0] ^= 1;

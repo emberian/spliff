@@ -5,7 +5,7 @@ import subprocess
 import tempfile
 import unittest
 
-from certify_circuits import HERE, Invalid, Program, Proof, build
+from certify_circuits import HERE, Invalid, Program, Proof, build, check_cone
 
 
 class RejectionTests(unittest.TestCase):
@@ -13,15 +13,21 @@ class RejectionTests(unittest.TestCase):
     def setUpClass(cls):
         with tempfile.TemporaryDirectory(dir=HERE) as tmp:
             exe, _ = build(Path(tmp))
-            for name in ("sha256", "simon"):
-                raw = subprocess.check_output([exe, "apple-metal", name, "dag"])
+            for name in ("sha256", "simon", "blake3"):
+                source = "cuda-tensorcore" if name == "blake3" else "apple-metal"
+                raw = subprocess.check_output([exe, source, name, "dag"])
+                if name != "blake3":
+                    streamed = subprocess.check_output([exe, "streaming-low-ram", name, "dag"])
+                    if streamed != raw:
+                        raise AssertionError("register program differs")
                 program = Program.parse(raw)
                 Proof(program).verify(name)
                 setattr(cls, name, program)
 
     def reject(self, dag, reason, **changes):
         with self.assertRaisesRegex(Invalid, reason):
-            Proof(replace(dag, **changes)).verify("sha256" if dag is self.sha256 else "simon")
+            name = next(n for n in ("sha256", "simon", "blake3") if getattr(self, n) is dag)
+            Proof(replace(dag, **changes)).verify(name)
 
     def change_term(self, dag, index, position, term, reason):
         ops = dag.ops.copy()
@@ -29,6 +35,21 @@ class RejectionTests(unittest.TestCase):
         op[position] = term
         ops[index] = tuple(op)
         self.reject(dag, reason, ops=ops)
+
+    def test_blake3_rotation(self):
+        self.change_term(self.blake3, 64, 0, (1, -1), "BLAKE3 round 0")
+
+    def test_blake3_output_tie(self):
+        self.reject(self.blake3, "output wiring", out=self.blake3.out[::-1])
+
+    def test_cone_bytes(self):
+        for name, filename in (("simon", "simon128"), ("sha256", "sha256")):
+            raw = (HERE.parent / "cones" / (filename + ".cone")).read_bytes()
+            d = getattr(self, name)
+            check_cone(name, d, raw)
+            for changed in (raw[:-1], raw + b"x", raw[:-1] + bytes([raw[-1] ^ 1])):
+                with self.assertRaisesRegex(Invalid, "descriptor"):
+                    check_cone(name, d, changed)
 
     def test_missing_input_tie(self):
         self.reject(self.sha256, "layout/ties", ties=767)

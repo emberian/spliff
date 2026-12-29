@@ -1,0 +1,428 @@
+#pragma once
+#include "slot_layout.hpp"
+#include "slot_cascade.hpp"
+#include "bridge_row.hpp"
+#include "packed_commit.hpp"
+#include "lookup.hpp"
+#include "shred_row.hpp"
+
+// The native p61 commitment covers the B4 witness and its folded
+// coefficient equations. The full local transcript remains private.
+namespace slot {
+
+using namespace paired;
+
+// Pull a random multilinear row through the fee and Edwards descriptors. The two
+// tied inputs removed to fit CONE1 are private here, so restore both checks
+// in separate virtual rows. Unused copies are valid all-zero inputs.
+inline void cone_weights(const ConeDesc &d, F *w, F *extra, F &constant) {
+    Weights adj(d.total_wires());
+    for (u32 i = 0; i < d.n; i++)
+        adj[d.v_rows[i]] = adj[d.v_rows[i]] + w[i];
+    for (int i = int(d.ops.size()) - 1; i >= 0; --i) {
+        const auto &op = d.ops[i];
+        for (int j = 0; j < op.count; j++) {
+            auto &v = adj[op.src[j]];
+            v = v + adj[d.base + i].times(op.scale[j]);
+        }
+    }
+    constant = constant + adj[1];
+    for (u32 j = 0; j < d.inputs; j++)
+        adj[d.wbase + j] = adj[d.wbase + j] + adj[2 + j];
+    for (int j = 0; j < 2; j++)
+        adj[d.wbase + j] = adj[d.wbase + j] + extra[j];
+    std::copy_n(adj.data() + d.wbase, d.n, w);
+    extra[0] = extra[1] = {};
+}
+
+struct Linear {
+    Weights row, lo, hi;
+    BridgeRow bridge;
+    int suffix, countAccounts, ledger;
+    Weights private_path;
+    std::array<F, 128> delta{};
+    std::array<F, 64> carry{};
+    Pair pub{};
+    Linear(const Claim &c, const Layout &l, const ConeDesc &fee, const ConeDesc &ed, const shred::Cones &cones, int rows,
+           span<const F> point, span<const Pair> col, const Digest &leaf, SampleFp3 coins)
+        : bridge(leaf, l.height, coins) {
+        lo = build_eq_fp3(point.first(6));
+        hi = build_eq_fp3(point.subspan(6));
+        suffix = l.delta;
+        countAccounts = l.accounts;
+        row.resize(gpu ? rows : suffix);
+        par_for(row.size() / D, [&](int i) {
+            for (int k = 0; k < D; k++)
+                row[D * i + k] = lo[k] * hi[i];
+        });
+        F constant{};
+        Weights rhs(256);
+        auto word = [&](int base, int n, F wt) {
+            for (int k = 0; k < n; ++k)
+                row[base + k] = row[base + k] + wt.times(1LL << k);
+        };
+        for (int i = 0; i < l.counter; i += 640) {
+            cone_weights(fee, row.data() + i, row.data()+i+fee.n, constant);
+            // Exactly the first tx instances are writable payer debits.
+            auto payer = coins.field(), wr = coins.field();
+            word(i + 193, 1, payer);
+            word(i + 194, 1, wr);
+            for (int j = 0; j < 256; j++)
+                if (i / 640 * 256 + j < l.tx)
+                    rhs[j] = rhs[j] + payer + wr;
+        }
+        // Every transaction contributes one bounded CU and one positive
+        // signature count. The other columns have zero totals.
+        F cu = coins.field(), sig = coins.field();
+        for (int i = 0; i < l.tx; i++) {
+            word(l.counter + 32 * i, 21, cu);
+            word(l.counter + 32 * i + 21, 8, sig);
+        }
+        rhs[0] = rhs[0] + cu.times(c.cu) + sig.times(c.sigs - c.count);
+        for (int i=0; l.ed+512*i < l.restored; ++i)
+            cone_weights(ed,row.data()+l.ed+512*i,row.data()+l.restored+2*i,constant);
+        // Each parent-minus-child bit must also be Boolean. Escalation
+        // produces -1. Both permission pairs are checked independently.
+        for (int i=l.cpi; i<l.bytes; i+=8)
+            for (int k=0; k<2; ++k) {
+                int parent = i+2+2*k;
+                row[parent] = row[parent] + row[i+k];
+                row[parent+1] = row[parent+1] - row[i+k];
+                row[i+k] = {};
+            }
+        // The dense 2^16 table has a unique key at every position. Check
+        // the two multiplicities against the requested count at every key.
+        for (int i = 0; i < 256; i++) {
+            F weight = coins.field();
+            int offset = l.bytes + i * 96;
+            word(offset, 32, weight);
+            word(offset + 32, 32, weight);
+            word(offset + 64, 32, F{} - weight);
+        }
+        // The bus is in (account, version) order on each side. Pair
+        // send and receive in a single column and compare all ten words.
+        for (int i = l.ports; i < l.delta; i += 640) {
+            for (int k = 0; k < 10; k++) {
+                F weight = coins.field();
+                word(i + 32 * k, 32, weight);
+                word(i + 320 + 32 * k, 32, F{} - weight);
+            }
+        }
+        // Four independent u16 lanes per column. Signed quotient q is
+        // encoded as q+32768. All products fit well below p61.
+        for (int k = 0; k < 4; k++) {
+            F a = coins.field();
+            for (int bit = 0; bit < 16; bit++) {
+                int j = 16 * k + bit;
+                delta[64 + j] = a.times(1LL << bit);
+                delta[j] = F{} - delta[64 + j];
+                carry[j] = a.times(-(65536LL << bit));
+            }
+            for (int j = 0; j < 256; j++) {
+                int ix = 4 * j + k;
+                rhs[j] = rhs[j] +
+                         a.times(i64(Layout::lane(c.post, ix)) - Layout::lane(c.pre, ix) - (1LL << 31));
+            }
+        }
+        ledger = l.height + bridge::extra;
+        int np = rows - ledger;
+        if (!gpu) {
+            private_path.resize(np);
+            par_for(np / D, [&](int i) {
+                for (int k = 0; k < D; k++)
+                    private_path[D * i + k] = lo[k] * hi[ledger / D + i];
+            });
+        }
+        shred::bind(c, cones, coins, gpu ? row.data() + ledger : private_path.data(), rhs, constant);
+        for (int j = 0; j < 256; j++)
+            pub = pub + col[j] * (constant - rhs[j]);
+        if (gpu) {
+            bridge.expand(row);
+            for (int i = 0; i < l.accounts; i++)
+                for (int j = 0; j < 128; j++)
+                    row[l.delta + 128 * i + j] = row[l.delta + 128 * i + j] + delta[j];
+            for (int j = 0; j < 64; j++)
+                row[l.carry + j] = row[l.carry + j] + carry[j];
+        }
+    }
+
+    // Only the short prefix has nonuniform row weights. On the identity
+    // suffix, eq(r,i) separates into a low 64-coefficient ring and a high
+    // scalar. Push the three basis vectors through the transpose once.
+    void contract(paired::Point &p, Section z, const array<FR, 3> &eta) const {
+        auto v = p.dualRow(eta);
+        auto b4 = bridge.contract(v);
+        F factor[3]{};
+        for (int u = 0; u < 3; u++) {
+            F block[D];
+            for (int i = 0; i < D; i++)
+                block[i] = basis(lo[i], u);
+            factor[u] = paired::Point::rowDot(block, v);
+        }
+        F neg = paired::Point::rowDot(delta.data(), v),
+          pos = paired::Point::rowDot(delta.data() + 64, v);
+        F quotient = paired::Point::rowDot(carry.data(), v);
+        int start = suffix / D;
+        int last = start + 2 * (countAccounts);
+        Weights part(96);
+        par_for(96, [&](int t) {
+            F sum{};
+            for (int i = (z.n / D) * t / 96; i < (z.n / D) * (t + 1) / 96; i++) {
+                F x;
+                if (i >= ledger / D) {
+                    sum = sum + p.scale(z, i) *
+                                    paired::Point::rowDot(private_path.data() + i * D - ledger, v);
+                    continue;
+                }
+                if (i < start)
+                    x = paired::Point::rowDot(row.data() + D * i, v);
+                else {
+                    F a = hi[i];
+                    x = factor[0].times(a.a) + factor[1].times(a.b) + factor[2].times(a.c);
+                    if (i < last)
+                        x = x + ((i - start) % 2 ? pos : neg);
+                    if (i == last)
+                        x = x + quotient;
+                }
+                int b = i / (H / D);
+                if (b < int(bridge.weight.size())) {
+                    F term = b4[i % (H / D)];
+                    x = bridge.weight[b] > 0 ? x + term : x - term;
+                } else
+                    x = x + b4[i - (bridge.weight.size() - 1) * (H / D)];
+                sum = sum + p.scale(z, i) * x;
+            }
+            part[t] = sum;
+        });
+        for (auto x : part)
+            p.value = p.value + x;
+    }
+};
+
+inline void prove_or_verify(const Claim &claim, RowWire &wire, int rows, Digest leaf, SharedBuf<u32> *w,
+                            SharedBuf<u32> *v, SharedBuf<u32> *gram, bool self_check = false) {
+    double t = now_ms();
+    auto lap = [&](const char *stage) {
+        if (getenv("SLOT_PROFILE")) {
+            double end = now_ms();
+            fprintf(stderr, "%s %.2f ms\n", stage, end - t);
+            t = end;
+        }
+    };
+    const Layout l(claim.count);
+    require(claim.sigs >= claim.count && claim.sigs <= 256 * claim.count &&
+                claim.cu < (claim.count << 21),
+            "counter range");
+    wire.data(&rows, 4);
+    wire.data(leaf.data(), leaf.size());
+    require(rows == l.height + bridge::extra + shred::rows(l.tx) && rows >= l.end, "row dimensions");
+    auto fee = ConeDesc::from_bytes({claim.fee_cone, claim.fee_len});
+    require(fee.n == 591 && fee.inputs == 196 && fee.ties == 196, "fee descriptor");
+    auto ed = ConeDesc::from_bytes({claim.ed.data,claim.ed.len});
+    require(ed.n == 512 && ed.inputs == 256 && ed.ties == 256, "Edwards descriptor");
+    shred::Cones cones(claim);
+    ConeDesc shape;
+    shape.n = rows;
+    const Shape s(shape, 256, 256);
+    int dim = s.bits + 1;
+    Transcript tr;
+    tr.h = Hash("solcap/packed-columns/v5");
+    tr.h.put(claim.binding);
+    tr.h.put(leaf);
+    tr.h.put(rows);
+    tr.h.put(fee.cone_sha256);
+    tr.h.put(ed.cone_sha256);
+    tr.h.put(l.points);
+    tr.h.put(l.privileges);
+    tr.h.put(cones.sha.cone_sha256);
+    tr.h.put(cones.swap.cone_sha256);
+    tucked::parameters(tr.h);
+    tr.h.put(l.fees);
+    tr.h.put(l.accounts);
+    tr.h.put(l.ports_n);
+    tr.h.put(s.rank);
+    tr.h.put(s.T);
+    tr.h.put(H);
+#ifdef SPLIFF_ENABLE_METAL
+    // The CLI has a single resident capture per process. Only public CRS
+    // matrices are reused. Reset their deterministic order each iteration.
+    static thread_local Keys keys;
+    if (!keys.cache.empty() && keys.cache[0]->n != rows / D)
+        keys.cache.clear();
+    keys.cursor = 0;
+#else
+    Keys keys;
+    // Reserve the same key index as the prover, but stream its coordinates.
+    keys.cache.emplace_back(new Matrix(s.rank, rows / D, false));
+#endif
+    auto &a = keys.get(s.rank, rows / D);
+    paired::Layout layout;
+    auto c = layout.take(s.K * s.rank * D);
+    lookup::Argument arg(tr, wire, layout, lg(l.ports_n));
+    tucked::Phases phases;
+    phases.self_check = self_check;
+    tucked::Phase first(keys, layout, 0);
+    auto y = layout.take(s.K * R, 2);
+    auto gr = layout.take(s.K * s.K, 2);
+    auto maskData = layout.take(3 * (3 + 2 * dim));
+    tucked::Phase second(keys, layout, y.off);
+    auto e = layout.take(s.K * 3 * D);
+    lookup::Read accounts(layout), bytes(layout);
+    tucked::Phase third(keys, layout, e.off);
+    // The quinary reset of 256 binary columns has magnitude <= 2*64*256.
+    auto z = layout.take(rows, 1);
+    Data x = tucked::allocate_native(layout.size, 0);
+    LibraMaskFp3 mask;
+    Messages sc(tr, mask, gpu);
+    Projection projection(rows / D);
+#ifdef SPLIFF_ENABLE_METAL
+    SharedBuf<u32> tile(w->n, true);
+    par_for(rows / H * s.K, [&](int i) {
+        std::copy_n(w->p + i * (H / 32), H / 32,
+                    tile.p + (i % (rows / H) * s.K + i / (rows / H)) * (H / 32));
+    });
+    lap("setup+tile");
+    packed_commit(a, tile, x, c);
+    if (self_check)
+        check_column(a, *w, x, c);
+    Hash h("solcap/disjoint/v2");
+    h.put(os_urandom_32());
+    SampleFp3 coins(h);
+    sc.extra = true;
+    sc.pads = {coins.field(), coins.field()};
+    storeMask(x, maskData, mask, dim, false, sc.pads);
+#else
+    (void)w;
+    (void)v;
+    (void)gram;
+#endif
+    lap("p61 commit");
+    arg.init(x);
+    first.send(phases, x, wire, tr);
+    auto seed = tr.draw("solcap/slot/bin1/v4");
+    arg.tree(l, w, rows / 32, false, accounts);
+    arg.tree(l, w, rows / 32, true, bytes);
+    arg.finish();
+    lap("lookup arguments");
+    projection.expand(seed);
+#ifdef SPLIFF_ENABLE_METAL
+    SharedBuf<u64> raw(s.K * R, true);
+    auto task =
+        submit("ternary", 64, s.K / 8, {w->mtl, projection.raw.mtl, raw.mtl}, {u32(projection.n)});
+    projection.transform();
+    complete(task);
+    digits(x, y.off, span(raw.p, raw.n), 2);
+    compute_gram(*v, rows, s.K, *gram, false);
+    Values g(gram->p, gram->p + gram->n);
+    digits(x, gr.off, g, 2);
+#endif
+    lap("projection+gram");
+    second.send(phases, x, wire, tr);
+    Int8Folder fold(s.K, s.T, rows, false);
+    fold.sample(tr.draw("spliff/paired/alpha/v2"));
+    Mix mix(s, tr, Method::Gram);
+    auto col = mix.columns(s, fold.alpha.p);
+    Pair end{};
+#ifdef SPLIFF_ENABLE_METAL
+    sc.start(mix.target(s, col, gram->p));
+    wire.field(sc.initial);
+    {
+        paired::Leaf engine(s, false);
+        engine.initLut(col);
+        auto last = engine.sumcheck(s, *v, sc, mix.gamma, false);
+        F r = sc.submit(products(last, sc.shadow));
+        end = last + (sc.shadow - last) * r;
+        require(sc.claim == end.prod() + mask.eval_at_point(sc.r), "masked leaf evaluation");
+    }
+    wire.rounds(sc, dim);
+#else
+    wire.field(sc.initial);
+    sc.start({});
+    wire.rounds(sc, dim);
+#endif
+    wire.field(end.x);
+    wire.field(end.y);
+    tr.h.put(end);
+    lap("sumcheck");
+    Linear tie(claim, l, fee, ed, cones, rows, span(sc.r).first(s.bits), col, leaf,
+               SampleFp3(tr.draw("solcap/affine/v3")));
+#ifdef SPLIFF_ENABLE_METAL
+    lap("linear");
+    evaluate_bits(tile, x, e, tie.row);
+    accounts.publish(tile, x);
+    bytes.publish(tile, x);
+#endif
+    lap("p61 eval");
+    third.send(phases, x, wire, tr);
+    Fold beta(s.K, tr.draw("spliff/paired/witness-fold/v2"));
+#ifdef SPLIFF_ENABLE_METAL
+    SharedBuf<array<u64, 4>> planes(s.K, true);
+    for (int i = 0; i < s.K; i++) {
+        planes[i] = {};
+        for (int j = 0; j < D; j++) {
+            int v = beta.c[i * D + j];
+            if (v)
+                planes[i][2 * (std::abs(v) - 1) + (v < 0)] |= 1ULL << j;
+        }
+    }
+    run("slot_reset", rows / 128, 1, {tile.mtl, planes.mtl, x.mtl}, {u32(rows), u32(s.K), u32(z.off)});
+#endif
+    // Commit T and Libra coefficients before sampling the
+    // equations, including the bridge to Z. No coordinates are sampled away.
+    lap("reset");
+    tucked::reduce(keys, wire, tr, phases, 0, x, layout.size, [&](System &eq) {
+        first.bind(phases, eq);
+        second.bind(phases, eq);
+        third.bind(phases, eq);
+        arg.bind(eq);
+        accounts.bind(eq, arg.hidden, beta, z);
+        bytes.bind(eq, arg.hidden, beta, z);
+        Hom hom(eq, s.rank), proj(eq, projections);
+        hom.columns(eq, c, beta.f);
+        proj.columns(eq, y, beta.f);
+        F initial = eq.rng.field(), final = eq.rng.field();
+        F u = eq.rng.field(), v = eq.rng.field();
+        F top = sc.r.back(), low = F::one() - top, pad = top;
+        for (int i = 1; i < dim - 1; i++)
+            pad = pad * (F::one() - sc.r[i]);
+        eq.ext(maskData, 0, pad * (F::one() - sc.r[0]) * u);
+        eq.ext(maskData, 1, pad * sc.r[0] * v);
+        F half = initial.times(1LL << (dim - 1));
+        eq.ext(maskData, 2, half + half + final);
+        for (int i = 0; i < dim; i++) {
+            F r = sc.r[i];
+            eq.ext(maskData, 3 + 2 * i, half + final * r);
+            eq.ext(maskData, 4 + 2 * i, half + final * r * r);
+        }
+        eq.rhs = eq.rhs + initial * sc.initial + final * (sc.claim - end.prod()) +
+                 u * (end.x - low * tie.pub.x) + v * (end.y - low * (tie.pub.y - mix.gamma));
+        auto sym = eq.random(s.K), other = eq.random(s.K);
+        if (eq.point)
+            eq.point->gram(gr, col, sym, other, initial, mix.gamma);
+        else
+            par_for(s.K, [&](int j) {
+                F a = initial * col[j].x;
+                for (int k = 0; k < s.K; k++)
+                    eq.add(gr, j * s.K + k,
+                           a * (j == k ? col[k].y - mix.gamma : col[k].y) + sym[j] * other[k] -
+                               sym[k] * other[j]);
+            });
+        Weights weights(s.K);
+        for (int j = 0; j < s.K; j++)
+            weights[j] = low * (u * col[j].x + v * col[j].y);
+        EvalTie eval(eq, e, beta, weights);
+#ifndef SPLIFF_ENABLE_METAL
+        if (eq.point) {
+            lap("prior");
+            column_key(*eq.point, z, a, hom.f, 0);
+            lap("streamed key");
+            eq.point->project(projection, z, proj.f);
+            tie.contract(*eq.point, z, eval.eta);
+        } else
+#endif
+            eval.folded(eq, z, tie.row, a, hom, &projection, &proj);
+    });
+    lap("cascade");
+    require(wire.pos == wire.buf.size(), "trailing proof bytes");
+}
+} // namespace slot

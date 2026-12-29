@@ -589,127 +589,119 @@ def transposeApply (N : Nat) (L : Mat) (e : Vec) : Vec :=
 def countBilinearZero (S : List Int) (tau : Nat) (E : Mat) : Nat :=
   sumOverVec S tau (fun a => countVec S tau (fun d => decide (quadForm tau E a d = 0)))
 
-/-- **Theorem C.2 (`leaf_contraction_and_transpose_tie_lift`) — Peregrine-Style Leaf Contraction & Transpose Tie Lifting to `ℤ`**:
-1. **(a) Exact Transpose Linear Functional Identity Over `ℤ`**:
-   `⟨e_r, L W'_{:,j} + σ_j c⟩ = ⟨L^T e_r, W'_{:,j}⟩ + σ_j ⟨e_r, c⟩` identically over `ℤ`!
-2. **(b) Modular-to-`ℤ` Exact Lifting (`|R| < p / 2`)**:
-   Whenever `2 * |R| < p` and `R % p = 0` (i.e. `R ≡ 0 (mod p)`), `R = 0` identically over `ℤ`!
-3. **(c) Bilinear Leaf-Contraction Soundness (`≤ 2 / |S_leaf|`)**:
-   For any duplicate-free `S_leaf ⊂ ℤ` (`|S_leaf| ≥ 1`) and nonzero `τ × τ` residual matrix
-   `E = (V')^T V' - Alpha^T G Alpha ≠ 0`, at most `2 * |S_leaf|^{2τ - 1}` of `|S_leaf|^{2τ}` pairs
-   `(a, d)` satisfy `a^T E d = 0` (`Frac` probability `≤ 2 / |S_leaf|`)! -/
-theorem leaf_contraction_and_transpose_tie_lift
-    (M N K tau p : Nat) (L : Mat) (c e : Vec) (Alpha : Mat) (W' : Nat → Vec) (j : Nat)
-    (R : Int) (S_leaf : List Int) (E : Mat) :
-    -- (a) Exact transpose linear functional identity over `ℤ`:
-    (ip N e (foldedAffineWire M K L c Alpha W' j) =
-      ip M (transposeApply N L e) (W' j) + (sumR K (fun a => Alpha a j)) * ip N e c) ∧
-    -- (b) Exact modular-to-`ℤ` lift under `2 |R| < p`:
-    (2 * R.natAbs < p → R % (p : Int) = 0 → R = 0) ∧
-    -- (c) Exact finite bilinear contraction soundness `≤ 2 / |S_leaf|` whenever `E ≠ 0`:
-    (S_leaf.Nodup → 1 ≤ S_leaf.length → (∃ j1, j1 < tau ∧ ∃ j2, j2 < tau ∧ E j1 j2 ≠ 0) →
-      countBilinearZero S_leaf tau E ≤ 2 * (S_leaf.length ^ (2 * tau - 1)) ∧
-      Frac.ofDiv (countBilinearZero S_leaf tau E) (S_leaf.length ^ (2 * tau)) ≤
-        Frac.ofDiv 2 S_leaf.length) := by
-  refine ⟨?_, ?_, ?_⟩
-  · -- (a) Transpose identity:
-    unfold foldedAffineWire transposeApply ip
-    dsimp only
-    let σj := sumR K (fun a => Alpha a j)
-    calc sumR N (fun r => e r * (sumR M (fun i => L r i * W' j i) + c r * σj))
-        = sumR N (fun r => e r * sumR M (fun i => L r i * W' j i)) +
-          sumR N (fun r => e r * (c r * σj)) := by
-            rw [← sumR_add_ext]
-            apply sumR_congr_ext; intro r _; rw [Int.mul_add]
-      _ = sumR M (fun i => sumR N (fun r => L r i * e r) * W' j i) +
-          σj * sumR N (fun r => e r * c r) := by
-            congr 1
-            · calc sumR N (fun r => e r * sumR M (fun i => L r i * W' j i))
-                  = sumR N (fun r => sumR M (fun i => (L r i * e r) * W' j i)) := by
-                      apply sumR_congr_ext; intro r _
-                      rw [← sumR_mul_left_ext]
-                      apply sumR_congr_ext; intro i _; ac_rfl
-                _ = sumR M (fun i => sumR N (fun r => (L r i * e r) * W' j i)) :=
-                      sumR_comm_comp N M _
-                _ = sumR M (fun i => sumR N (fun r => L r i * e r) * W' j i) := by
-                      apply sumR_congr_ext; intro i _
-                      rw [← sumR_mul_right_ext]
-            · rw [← sumR_mul_left_ext]
-              apply sumR_congr_ext; intro r _; ac_rfl
-  · -- (b) Modular-to-`ℤ` lift when `2 * |R| < p`:
-    intro h2lt hmod0
-    have hp_pos : 0 < p := by omega
-    have hdvd : (p : Int) ∣ R := Int.dvd_of_emod_eq_zero hmod0
-    exact eq_zero_of_dvd_of_abs_lt p R hp_pos hdvd (by omega) (by omega)
-  · -- (c) Bilinear contraction bound `countBilinearZero S_leaf tau E ≤ 2 * |S_leaf|^{2*tau - 1}`:
-    intro hNodup hPos ⟨j1, hj1, j2, hj2, hEj12⟩
-    have htau_pos : 1 ≤ tau := by omega
-    -- Express `quadForm tau E a d` as `ip tau d (fun k => sumR tau (fun j => a j * E j k))`!
-    let vOf : Vec → Vec := fun a k => sumR tau (fun j => a j * E j k)
-    have hqf_eq : ∀ a d : Vec, quadForm tau E a d = ip tau d (vOf a) := by
-      intro a d
-      unfold quadForm matVec ip vOf
-      calc sumR tau (fun j => a j * sumR tau (fun k => E j k * d k))
-          = sumR tau (fun j => sumR tau (fun k => d k * (a j * E j k))) := by
-              apply sumR_congr_ext; intro j _
-              rw [← sumR_mul_left_ext]
-              apply sumR_congr_ext; intro k _; ac_rfl
-        _ = sumR tau (fun k => sumR tau (fun j => d k * (a j * E j k))) :=
-              sumR_comm_comp tau tau _
-        _ = sumR tau (fun k => d k * sumR tau (fun j => a j * E j k)) := by
-              apply sumR_congr_ext; intro k _; exact sumR_mul_left_ext tau _ _
-    -- Pointwise bound over `a ∈ S_leaf^tau`:
-    have hpoint : ∀ a : Vec,
-        countVec S_leaf tau (fun d => decide (quadForm tau E a d = 0)) ≤
-          (if decide (vOf a j2 = 0) then 1 else 0) * (S_leaf.length ^ tau) +
-          S_leaf.length ^ (tau - 1) := by
-      intro a
-      have hcongr_d : countVec S_leaf tau (fun d => decide (quadForm tau E a d = 0)) =
-          countVec S_leaf tau (fun d => decide (ip tau d (vOf a) = 0)) := by
-        unfold countVec
-        exact sumOverVec_congr_comp S_leaf tau _ _ (fun d => by simp only [hqf_eq a d])
-      rw [hcongr_d]
-      by_cases hv0 : vOf a j2 = 0
-      · simp only [hv0, decide_true, ↓reduceIte, Nat.one_mul]
-        have htot := countVec_le_total_comp S_leaf tau (fun d => decide (ip tau d (vOf a) = 0))
-        omega
-      · simp only [hv0, decide_false, Bool.false_eq_true, ↓reduceIte, Nat.zero_mul, Nat.zero_add]
-        exact countVec_linear_zero_le S_leaf hNodup tau (vOf a) ⟨j2, hj2, hv0⟩
-    -- Sum pointwise bound over `a ∈ S_leaf^tau`:
-    have hbad_a : countVec S_leaf tau (fun a => decide (vOf a j2 = 0)) ≤
+/-- **Theorem C.2a (`transpose_tie_identity_over_Z`) — Exact Transpose Linear Functional Identity Over `ℤ`**:
+`⟨e, L W'_{:,j} + σ_j c⟩ = ⟨L^T e, W'_{:,j}⟩ + σ_j ⟨e, c⟩` identically over `ℤ`. -/
+theorem transpose_tie_identity_over_Z
+    (M N K : Nat) (L : Mat) (c e : Vec) (Alpha : Mat) (W' : Nat → Vec) (j : Nat) :
+    ip N e (foldedAffineWire M K L c Alpha W' j) =
+      ip M (transposeApply N L e) (W' j) + (sumR K (fun a => Alpha a j)) * ip N e c := by
+  unfold foldedAffineWire transposeApply ip
+  dsimp only
+  let σj := sumR K (fun a => Alpha a j)
+  calc sumR N (fun r => e r * (sumR M (fun i => L r i * W' j i) + c r * σj))
+      = sumR N (fun r => e r * sumR M (fun i => L r i * W' j i)) +
+        sumR N (fun r => e r * (c r * σj)) := by
+          rw [← sumR_add_ext]
+          apply sumR_congr_ext; intro r _; rw [Int.mul_add]
+    _ = sumR M (fun i => sumR N (fun r => L r i * e r) * W' j i) +
+        σj * sumR N (fun r => e r * c r) := by
+          congr 1
+          · calc sumR N (fun r => e r * sumR M (fun i => L r i * W' j i))
+                = sumR N (fun r => sumR M (fun i => (L r i * e r) * W' j i)) := by
+                    apply sumR_congr_ext; intro r _
+                    rw [← sumR_mul_left_ext]
+                    apply sumR_congr_ext; intro i _; ac_rfl
+              _ = sumR M (fun i => sumR N (fun r => (L r i * e r) * W' j i)) :=
+                    sumR_comm_comp N M _
+              _ = sumR M (fun i => sumR N (fun r => L r i * e r) * W' j i) := by
+                    apply sumR_congr_ext; intro i _
+                    rw [← sumR_mul_right_ext]
+          · rw [← sumR_mul_left_ext]
+            apply sumR_congr_ext; intro r _; ac_rfl
+
+/-- **Theorem C.2b (`mod_p_zero_lifts_to_Z_of_abs_lt_half`) — Modular-to-`ℤ` Exact Zero Lift (`|R| < p / 2`)**:
+Whenever `2 * |R| < p` and `R % p = 0` (i.e. `R ≡ 0 (mod p)`), `R = 0` identically over `ℤ`. -/
+theorem mod_p_zero_lifts_to_Z_of_abs_lt_half (p : Nat) (R : Int)
+    (h2lt : 2 * R.natAbs < p) (hmod0 : R % (p : Int) = 0) : R = 0 := by
+  have hp_pos : 0 < p := by omega
+  have hdvd : (p : Int) ∣ R := Int.dvd_of_emod_eq_zero hmod0
+  exact eq_zero_of_dvd_of_abs_lt p R hp_pos hdvd (by omega) (by omega)
+
+/-- **Theorem C.2c (`bilinear_contraction_zero_count_le`) — Finite Integer-Alphabet Bilinear Contraction Bound (`≤ 2 / |S_leaf|`)**:
+For any duplicate-free finite integer challenge subset `S_leaf ⊂ ℤ` (`|S_leaf| ≥ 1`) and any
+nonzero `τ × τ` integer matrix `E` (`∃ j1 < τ, ∃ j2 < τ, E j1 j2 ≠ 0`), at most
+`2 * |S_leaf|^{2τ - 1}` of `|S_leaf|^{2τ}` pairs `(a, d) ∈ S_leaf^τ × S_leaf^τ` satisfy
+`a^T E d = 0` over `ℤ` (`Frac` fraction `≤ 2 / |S_leaf|`). -/
+theorem bilinear_contraction_zero_count_le
+    (tau : Nat) (S_leaf : List Int) (E : Mat)
+    (hNodup : S_leaf.Nodup) (hPos : 1 ≤ S_leaf.length)
+    (hNz : ∃ j1, j1 < tau ∧ ∃ j2, j2 < tau ∧ E j1 j2 ≠ 0) :
+    countBilinearZero S_leaf tau E ≤ 2 * (S_leaf.length ^ (2 * tau - 1)) ∧
+    Frac.ofDiv (countBilinearZero S_leaf tau E) (S_leaf.length ^ (2 * tau)) ≤
+      Frac.ofDiv 2 S_leaf.length := by
+  obtain ⟨j1, hj1, j2, hj2, hEj12⟩ := hNz
+  have htau_pos : 1 ≤ tau := by omega
+  let vOf : Vec → Vec := fun a k => sumR tau (fun j => a j * E j k)
+  have hqf_eq : ∀ a d : Vec, quadForm tau E a d = ip tau d (vOf a) := by
+    intro a d
+    unfold quadForm matVec ip vOf
+    calc sumR tau (fun j => a j * sumR tau (fun k => E j k * d k))
+        = sumR tau (fun j => sumR tau (fun k => d k * (a j * E j k))) := by
+            apply sumR_congr_ext; intro j _
+            rw [← sumR_mul_left_ext]
+            apply sumR_congr_ext; intro k _; ac_rfl
+      _ = sumR tau (fun k => sumR tau (fun j => d k * (a j * E j k))) :=
+            sumR_comm_comp tau tau _
+      _ = sumR tau (fun k => d k * sumR tau (fun j => a j * E j k)) := by
+            apply sumR_congr_ext; intro k _; exact sumR_mul_left_ext tau _ _
+  have hpoint : ∀ a : Vec,
+      countVec S_leaf tau (fun d => decide (quadForm tau E a d = 0)) ≤
+        (if decide (vOf a j2 = 0) then 1 else 0) * (S_leaf.length ^ tau) +
         S_leaf.length ^ (tau - 1) := by
-      have hcol : ∀ a, vOf a j2 = ip tau a (fun j => E j j2) := fun _ => rfl
-      exact countVec_linear_zero_le S_leaf hNodup tau (fun j => E j j2) ⟨j1, hj1, hEj12⟩
-    have hcount_le : countBilinearZero S_leaf tau E ≤ 2 * (S_leaf.length ^ (2 * tau - 1)) := by
-      unfold countBilinearZero
-      calc sumOverVec S_leaf tau (fun a => countVec S_leaf tau (fun d => decide (quadForm tau E a d = 0)))
-          ≤ sumOverVec S_leaf tau (fun a =>
-              (if decide (vOf a j2 = 0) then 1 else 0) * (S_leaf.length ^ tau) +
-              S_leaf.length ^ (tau - 1)) := sumOverVec_le_comp S_leaf tau _ _ hpoint
-        _ = countVec S_leaf tau (fun a => decide (vOf a j2 = 0)) * (S_leaf.length ^ tau) +
-            (S_leaf.length ^ (tau - 1)) * (S_leaf.length ^ tau) := by
-              rw [sumOverVec_add_comp, sumOverVec_mul_right_comp, sumOverVec_const_comp]; rfl
-        _ ≤ (S_leaf.length ^ (tau - 1)) * (S_leaf.length ^ tau) +
-            (S_leaf.length ^ (tau - 1)) * (S_leaf.length ^ tau) :=
-              Nat.add_le_add_right (Nat.mul_le_mul_right _ hbad_a) _
-        _ = 2 * (S_leaf.length ^ (2 * tau - 1)) := by
-              rw [← Nat.pow_add]
-              have hexp : (tau - 1) + tau = 2 * tau - 1 := by omega
-              rw [hexp, ← Nat.two_mul]
-    refine ⟨hcount_le, ?_⟩
-    -- Convert Nat bound to exact cross-multiplied `Frac` bound `≤ 2 / |S_leaf|`:
-    have hden_pos1 : 0 < S_leaf.length ^ (2 * tau) := Nat.pow_pos (by omega)
-    have hden_pos2 : 0 < S_leaf.length := by omega
-    unfold Frac.ofDiv
-    simp only [hden_pos1, hden_pos2, ↓reduceDIte, Frac.le_def]
-    calc countBilinearZero S_leaf tau E * S_leaf.length
-        ≤ (2 * (S_leaf.length ^ (2 * tau - 1))) * S_leaf.length :=
-          Nat.mul_le_mul_right _ hcount_le
-      _ = 2 * (S_leaf.length ^ (2 * tau - 1) * S_leaf.length) := by ac_rfl
-      _ = 2 * (S_leaf.length ^ (2 * tau)) := by
-          rw [← Nat.pow_succ]
-          have hs : (2 * tau - 1).succ = 2 * tau := by omega
-          rw [hs]
+    intro a
+    have hcongr_d : countVec S_leaf tau (fun d => decide (quadForm tau E a d = 0)) =
+        countVec S_leaf tau (fun d => decide (ip tau d (vOf a) = 0)) := by
+      unfold countVec
+      exact sumOverVec_congr_comp S_leaf tau _ _ (fun d => by simp only [hqf_eq a d])
+    rw [hcongr_d]
+    by_cases hv0 : vOf a j2 = 0
+    · simp only [hv0, decide_true, ↓reduceIte, Nat.one_mul]
+      have htot := countVec_le_total_comp S_leaf tau (fun d => decide (ip tau d (vOf a) = 0))
+      omega
+    · simp only [hv0, decide_false, Bool.false_eq_true, ↓reduceIte, Nat.zero_mul, Nat.zero_add]
+      exact countVec_linear_zero_le S_leaf hNodup tau (vOf a) ⟨j2, hj2, hv0⟩
+  have hbad_a : countVec S_leaf tau (fun a => decide (vOf a j2 = 0)) ≤
+      S_leaf.length ^ (tau - 1) := by
+    exact countVec_linear_zero_le S_leaf hNodup tau (fun j => E j j2) ⟨j1, hj1, hEj12⟩
+  have hcount_le : countBilinearZero S_leaf tau E ≤ 2 * (S_leaf.length ^ (2 * tau - 1)) := by
+    unfold countBilinearZero
+    calc sumOverVec S_leaf tau (fun a => countVec S_leaf tau (fun d => decide (quadForm tau E a d = 0)))
+        ≤ sumOverVec S_leaf tau (fun a =>
+            (if decide (vOf a j2 = 0) then 1 else 0) * (S_leaf.length ^ tau) +
+            S_leaf.length ^ (tau - 1)) := sumOverVec_le_comp S_leaf tau _ _ hpoint
+      _ = countVec S_leaf tau (fun a => decide (vOf a j2 = 0)) * (S_leaf.length ^ tau) +
+          (S_leaf.length ^ (tau - 1)) * (S_leaf.length ^ tau) := by
+            rw [sumOverVec_add_comp, sumOverVec_mul_right_comp, sumOverVec_const_comp]; rfl
+      _ ≤ (S_leaf.length ^ (tau - 1)) * (S_leaf.length ^ tau) +
+          (S_leaf.length ^ (tau - 1)) * (S_leaf.length ^ tau) :=
+            Nat.add_le_add_right (Nat.mul_le_mul_right _ hbad_a) _
+      _ = 2 * (S_leaf.length ^ (2 * tau - 1)) := by
+            rw [← Nat.pow_add]
+            have hexp : (tau - 1) + tau = 2 * tau - 1 := by omega
+            rw [hexp, ← Nat.two_mul]
+  refine ⟨hcount_le, ?_⟩
+  have hden_pos1 : 0 < S_leaf.length ^ (2 * tau) := Nat.pow_pos (by omega)
+  have hden_pos2 : 0 < S_leaf.length := by omega
+  unfold Frac.ofDiv
+  simp only [hden_pos1, hden_pos2, ↓reduceDIte, Frac.le_def]
+  calc countBilinearZero S_leaf tau E * S_leaf.length
+      ≤ (2 * (S_leaf.length ^ (2 * tau - 1))) * S_leaf.length :=
+        Nat.mul_le_mul_right _ hcount_le
+    _ = 2 * (S_leaf.length ^ (2 * tau - 1) * S_leaf.length) := by ac_rfl
+    _ = 2 * (S_leaf.length ^ (2 * tau)) := by
+        rw [← Nat.pow_succ]
+        have hs : (2 * tau - 1).succ = 2 * tau := by omega
+        rw [hs]
 
 /-! ## 3. Full-Rank Zero-Knowledge Masked Gram Soundness & Rank-1 Nullspace Leak Tooth -/
 
@@ -1167,7 +1159,9 @@ theorem zk_masked_gram_sound_or_msis
     let Wstar := extractZkWitnessMatrix p rwFam
     let Ecross : Mat := fun a j => quadForm p.M spec.Q (Wstar a) (Rref j) - Gcross a j
     let Emask : Mat := fun j1 j2 => quadForm p.M spec.Q (Rref j1) (Rref j2) - Gmask j1 j2
-    (∃ z : Vec, MSISCollisionLt p A (betaConsZk p bMask thetaR) z) ∨
+    (∃ j, j < p.tau ∧
+      MSISCollisionLt p A (betaConsZk p bMask thetaR)
+        (fun i => Z0 j i - (honestFold p Wstar Alpha0 j i + Rref j i))) ∨
     (let D : Mat := fun a b => quadForm p.M spec.Q (Wstar a) (Wstar b) - G a b
      IsSymm p.K D ∧ IsNonzeroMat p.K D ∧
      (∀ j1, j1 < p.tau → ∀ j2, j2 < p.tau →
@@ -1452,7 +1446,7 @@ theorem zk_masked_gram_sound_or_msis
       have h1 : 0 ≤ (p.K : Int) * p.bAlpha * p.theta :=
         Int.mul_nonneg (Int.mul_nonneg (Int.natCast_nonneg p.K) (Int.le_of_lt hBa)) (Int.le_of_lt hth)
       unfold betaConsZk; omega
-    refine ⟨ej, ⟨i0, hi0, ?_⟩, ?_, hej_lt⟩
+    refine ⟨j, hj, ⟨i0, hi0, ?_⟩, ?_, hej_lt⟩
     · -- `¬ (q ∣ ej i0)` because `ej i0 ≠ 0` and `|ej i0| < betaConsZk < q`!
       intro hdvd
       have hcsq : ej i0 * ej i0 < betaConsZk p bMask thetaR * betaConsZk p bMask thetaR :=
@@ -2136,5 +2130,124 @@ theorem secLut_eq_zero_iff (Tg : Fin 16 → Int) (r : Fin 32 → Int) :
     unfold secLutEnergy
     rw [hP0, hB0, hmis0]
     decide
+
+/-! ## 6. Constructive Inhabitation Producer for `ZkRowRewindFamily` -/
+
+/-- Unit-step row-`a` perturbation at column `0` (`Alpha0` bumped by `+1` at `(a, 0)`). -/
+def bumpRowCol0 (Alpha0 : Mat) (a : Nat) : Mat :=
+  fun r c => if r = a ∧ c = 0 then Alpha0 r c + 1 else Alpha0 r c
+
+/-- Constructive producer building a valid `ZkRowRewindFamily` directly from an honest witness `W`,
+    full-rank mask `R`, and interior challenge `Alpha0` (`Alpha0 a 0 + 1 ≤ p.bAlpha`),
+    proving `ZkRowRewindFamily` is inhabited without assuming any external rewind family. -/
+def ZkRowRewindFamily.ofHonestUnitFork
+    (p : GramParams) (spec : PositiveConeSpec p.M) (bMask bProjMask : Int)
+    (A J : Mat) (W R : Nat → Vec) (Alpha0 : Mat)
+    (hq3 : 3 ≤ p.q) (hOdd : p.q % 2 = 1) (hTau : 1 ≤ p.tau)
+    (hBa : 0 ≤ p.bAlpha) (hb0 : 0 ≤ p.beta0) (hbMask : 0 ≤ bMask)
+    (hDm : 1 ≤ p.deltaMax) (hBetaTheta : p.beta0 < p.theta)
+    (hTwoBetaQ : 2 * p.beta0 < (p.q : Int))
+    (hAlpha0 : AlphaBounded p Alpha0)
+    (hInterior : ∀ a, a < p.K → Alpha0 a 0 + 1 ≤ p.bAlpha)
+    (hCone : ∀ a, a < p.K → energy p.M spec (W a) = 0)
+    (hNorm : ∀ a, a < p.K → sq p.M (W a) ≤ p.beta0 * p.beta0)
+    (hMaskNorm : ∀ j, j < p.tau → sq p.M (R j) ≤ bMask * bMask)
+    (hProjW : ∀ a, a < p.K → sq p.nProj (honestProj p J W a) ≤ p.bProj * p.bProj)
+    (hProjR : ∀ j, j < p.tau →
+      sq p.nProj (fun r => ctrMod p.q (ip p.M (J r) (R j))) ≤ bProjMask * bProjMask) :
+    ZkRowRewindFamily p spec bMask bProjMask A J
+      (honestCommit p A W)
+      (fun j k => ip p.M (A k) (R j) % (p.q : Int))
+      (honestProj p J W)
+      (fun j r => ctrMod p.q (ip p.M (J r) (R j)))
+      (fun j => ip p.M spec.ell (R j))
+      (honestGram p spec.Q W)
+      Alpha0
+      (fun j i => honestFold p W Alpha0 j i + R j i) where
+  jStar := fun _ => 0
+  Alpha' := fun a => bumpRowCol0 Alpha0 a
+  Z' := fun a j i => honestFold p W (bumpRowCol0 Alpha0 a) j i + R j i
+  hjStar := fun _ _ => hTau
+  hAccept := fun a ha => by
+    have hBndA : AlphaBounded p (bumpRowCol0 Alpha0 a) := by
+      intro r hr c hc
+      unfold bumpRowCol0
+      have h0 := hAlpha0 r hr c hc
+      have hInt := hInterior a ha
+      by_cases hrc : r = a ∧ c = 0
+      · obtain ⟨rfl, rfl⟩ := hrc; simp only [and_self, ↓reduceIte]; omega
+      · simp only [hrc, ↓reduceIte]; exact h0
+    exact (honest_zk_masked_gram_complete p spec bMask bProjMask A J W R
+      (bumpRowCol0 Alpha0 a) (by omega) hBa hb0 hbMask hBndA hCone hNorm hMaskNorm hProjW hProjR).1
+  hOtherRows := fun a _ b _ hba => by
+    unfold bumpRowCol0; simp [hba]
+  hDeltaNe := fun a _ => by
+    unfold bumpRowCol0; simp only [and_self, ↓reduceIte]; omega
+  hDeltaBnd := fun a _ => by
+    unfold bumpRowCol0; simp only [and_self, ↓reduceIte]; omega
+  hCoprime := fun a _ => by
+    have h1 : (bumpRowCol0 Alpha0 a a 0 - Alpha0 a 0).natAbs = 1 := by
+      unfold bumpRowCol0; simp only [and_self, ↓reduceIte]; omega
+    rw [h1]; exact Nat.gcd_one_left p.q
+  hShortLift := fun a ha => by
+    have hdelta1 : bumpRowCol0 Alpha0 a a 0 - Alpha0 a 0 = 1 := by
+      unfold bumpRowCol0; simp only [and_self, ↓reduceIte]; omega
+    have hwBarEq : ∀ i, (honestFold p W (bumpRowCol0 Alpha0 a) 0 i + R 0 i) -
+        (honestFold p W Alpha0 0 i + R 0 i) = W a i := by
+      intro i
+      have hsub : honestFold p W (bumpRowCol0 Alpha0 a) 0 i - honestFold p W Alpha0 0 i =
+          sumR p.K (fun r => W r i * (bumpRowCol0 Alpha0 a r 0 - Alpha0 r 0)) := by
+        unfold honestFold; rw [← sumR_sub_ext]
+        apply sumR_congr_ext; intro r _; rw [Int.mul_sub]
+      have hunit : sumR p.K (fun r => W r i * (bumpRowCol0 Alpha0 a r 0 - Alpha0 r 0)) = W a i := by
+        rw [sumR_extract_one_comp p.K a ha]
+        have h0_rest : sumR p.K (fun r => if r = a then 0 else W r i * (bumpRowCol0 Alpha0 a r 0 - Alpha0 r 0)) =
+            sumR p.K (fun _ => 0) := by
+          apply sumR_congr_ext; intro r _
+          by_cases hra : r = a
+          · simp [hra]
+          · simp only [hra, ↓reduceIte, bumpRowCol0, false_and]; omega
+        have hz0 : ∀ n, sumR n (fun _ => (0 : Int)) = 0 := by intro n; induction n <;> simp_all [sumR]
+        rw [h0_rest, hz0, hdelta1]; omega
+      omega
+    have hLiftEq : ∀ i, i < p.M →
+        extractCenteredLift p.q (bumpRowCol0 Alpha0 a a 0 - Alpha0 a 0)
+          (fun k => (honestFold p W (bumpRowCol0 Alpha0 a) 0 k + R 0 k) -
+                    (honestFold p W Alpha0 0 k + R 0 k)) i = W a i := by
+      intro i hi
+      unfold extractCenteredLift
+      dsimp only
+      rw [hdelta1, hwBarEq i]
+      have hcop1 : Nat.gcd (1 : Int).natAbs p.q = 1 := Nat.gcd_one_left p.q
+      obtain ⟨m1, hm1⟩ := modInv_mul_dvd_sub_one 1 p.q hcop1
+      obtain ⟨mc, hmc⟩ := ctrMod_dvd_sub p.q (modInv 1 p.q * W a i)
+      have hdvd : (p.q : Int) ∣ (ctrMod p.q (modInv 1 p.q * W a i) - W a i) := by
+        refine ⟨mc + m1 * W a i, ?_⟩
+        have h1 : (1 : Int) * modInv 1 p.q - 1 = (p.q : Int) * m1 := hm1
+        have h2 : ctrMod p.q (modInv 1 p.q * W a i) - modInv 1 p.q * W a i = (p.q : Int) * mc := hmc
+        calc ctrMod p.q (modInv 1 p.q * W a i) - W a i
+            = (ctrMod p.q (modInv 1 p.q * W a i) - modInv 1 p.q * W a i) +
+              ((1 * modInv 1 p.q - 1) * W a i) := by grind only
+          _ = (p.q : Int) * mc + ((p.q : Int) * m1) * W a i := by rw [h2, h1]
+          _ = (p.q : Int) * (mc + m1 * W a i) := by grind only
+      have hw_abs := abs_le_of_sq_le (W a i) p.beta0 hb0
+        (Int.le_trans (coord_sq_le_sq p.M (W a) i hi) (hNorm a ha))
+      exact ctrMod_eq_of_dvd_sub p.q _ (W a i) (by omega)
+        (ctrMod_two_mul_abs_lt p.q _ hq3 hOdd) (by omega) hdvd
+    have hsqEq : sq p.M (extractCenteredLift p.q (bumpRowCol0 Alpha0 a a 0 - Alpha0 a 0)
+        (fun k => (honestFold p W (bumpRowCol0 Alpha0 a) 0 k + R 0 k) -
+                  (honestFold p W Alpha0 0 k + R 0 k))) = sq p.M (W a) := by
+      unfold sq
+      apply sumR_congr_ext; intro i hi
+      rw [hLiftEq i hi]
+    dsimp only
+    rw [hsqEq]
+    have hthSq : p.beta0 * p.beta0 < p.theta * p.theta := by
+      have h1 : p.beta0 * p.beta0 ≤ p.beta0 * p.theta :=
+        Int.mul_le_mul_of_nonneg_left (by omega) hb0
+      have h2 : p.beta0 * p.theta < p.theta * p.theta :=
+        Int.mul_lt_mul_of_pos_right hBetaTheta (by omega)
+      omega
+    exact Int.lt_of_le_of_lt (hNorm a ha) hthSq
 
 end PositiveConeGram.Composition

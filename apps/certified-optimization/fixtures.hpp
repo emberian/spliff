@@ -30,8 +30,7 @@ struct Random {
 };
 // Reserve a replacement one tick worse than a marginal order. It loses the
 // auction and can receive one unit in the adversarial solution.
-inline Book book(int id) {
-    Random rng{0x411000000ULL + id};
+template<class R> inline Book randomBook(R &rng) {
     for (;;) {
         Book b{};
         for (int i = 0; i < 64; i++) {
@@ -50,8 +49,11 @@ inline Book book(int id) {
             }
     }
 }
-inline Network network(int id) {
-    Random rng{0x522000000ULL + id};
+inline Book book(int id) {
+    Random rng{0x411000000ULL + id};
+    return randomBook(rng);
+}
+template<class R> inline Network randomNetwork(R &rng) {
     Network a;
     for (int e = 0; e < 32; e++) {
         a.cap[e] = rng.next() & 65535;
@@ -65,6 +67,10 @@ inline Network network(int id) {
     a.cap[17] %= 16001;
     a.amount = a.cap[0] + 32001;
     return a;
+}
+inline Network network(int id) {
+    Random rng{0x522000000ULL + id};
+    return randomNetwork(rng);
 }
 inline Graph graph(int id) {
     Random rng{0x633000000ULL + id};
@@ -127,10 +133,8 @@ inline int pairId(int i, int j) {
 struct Cut {
     int u[E], q[N + 1], r[N + 1];
 };
-inline Cut separate(const Graph &g) {
+inline Cut cycleCut(const int *p) {
     Cut c{};
-    int p[N] = {};
-    REQUIRE(cycle(g, p));
     for (int i = 0; i < N; i++) {
         int x = p[i], y = p[(i + 1) % N], w = i ? 2 : 3;
         c.u[pairId(x, y)] = w;
@@ -143,6 +147,11 @@ inline Cut separate(const Graph &g) {
         c.r[i] %= 4;
     }
     return c;
+}
+inline Cut separate(const Graph &g) {
+    int p[N] = {};
+    REQUIRE(cycle(g, p));
+    return cycleCut(p);
 }
 inline long long welfare(const Book &b, const Trade &t) {
     long long w = 0;

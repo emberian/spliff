@@ -220,27 +220,25 @@ static inline int sha256_from_iv(const u32 iv_pre[8], const u8 *data,
 }
 
 // BLAKE3 single-chunk compression (len <= 1024 bytes => 1 chunk, exact RFC/spec match)
-static inline void blake3_g(u32 s[16], int a, int b, int c, int d, u32 mx,
-                            u32 my) {
+template<int N> static inline u32 b3ror(u32 v) { return std::rotr(v, N); }
+template<int N> static inline uint32x4_t b3ror(uint32x4_t v) {
+    return vsriq_n_u32(vshlq_n_u32(v, 32 - N), v, N);
+}
+template<class U>
+static inline void blake3_g(U s[16], int a, int b, int c, int d, U mx,
+                            U my) {
     s[a] = s[a] + s[b] + mx;
-    s[d] = std::rotr(s[d] ^ s[a], 16);
+    s[d] = b3ror<16>(s[d] ^ s[a]);
     s[c] = s[c] + s[d];
-    s[b] = std::rotr(s[b] ^ s[c], 12);
+    s[b] = b3ror<12>(s[b] ^ s[c]);
     s[a] = s[a] + s[b] + my;
-    s[d] = std::rotr(s[d] ^ s[a], 8);
+    s[d] = b3ror<8>(s[d] ^ s[a]);
     s[c] = s[c] + s[d];
-    s[b] = std::rotr(s[b] ^ s[c], 7);
+    s[b] = b3ror<7>(s[b] ^ s[c]);
 }
 
-static inline void blake3_compress_ref(u32 cv[8], const u8 block[64],
-                                       u32 block_len, u32 flags) {
-    u32 m[16];
-    for (int i = 0; i < 16; i++)
-        m[i] = load_le32(block + 4 * i);
-    u32 s[16] = {cv[0],        cv[1],        cv[2],        cv[3],
-                 cv[4],        cv[5],        cv[6],        cv[7],
-                 BLAKE3_IV[0], BLAKE3_IV[1], BLAKE3_IV[2], BLAKE3_IV[3],
-                 0u,           0u,           block_len,    flags};
+template<class U> static inline void blake3_rounds(U s[16], const U m[16]) {
+#pragma clang loop unroll(full)
     for (int r = 0; r < 7; r++) {
         const u8 *sc = BLAKE3_SCHED[r];
         blake3_g(s, 0, 4, 8, 12, m[sc[0]], m[sc[1]]);
@@ -252,6 +250,18 @@ static inline void blake3_compress_ref(u32 cv[8], const u8 block[64],
         blake3_g(s, 2, 7, 8, 13, m[sc[12]], m[sc[13]]);
         blake3_g(s, 3, 4, 9, 14, m[sc[14]], m[sc[15]]);
     }
+}
+
+static inline void blake3_compress_ref(u32 cv[8], const u8 block[64],
+                                       u32 block_len, u32 flags) {
+    u32 m[16];
+    for (int i = 0; i < 16; i++)
+        m[i] = load_le32(block + 4 * i);
+    u32 s[16] = {cv[0],        cv[1],        cv[2],        cv[3],
+                 cv[4],        cv[5],        cv[6],        cv[7],
+                 BLAKE3_IV[0], BLAKE3_IV[1], BLAKE3_IV[2], BLAKE3_IV[3],
+                 0u,           0u,           block_len,    flags};
+    blake3_rounds(s, m);
     for (int i = 0; i < 8; i++)
         cv[i] = s[i] ^ s[i + 8];
 }
@@ -512,24 +522,79 @@ struct LeanXmssValidator {
         memcpy(&r_lo, R0, 8);
         memcpy(&r_hi, R0 + 8, 8);
 
-        // Parallelize codeword grinding across 8 chunks if needed, or fast serial loop
-        // Using pre-built block buffer for single/two-compression trials!
-        u8 m_rho[48];
-        memcpy(m_rho, M, m_len);
-        LeanXmssAddr amsg = LeanXmssAddr::msg(layer, e);
+        // Compute the invariant prefix once. Test the twelve required zero
+        // bits first. For BLAKE3, evaluate four candidate nonces in parallel
+        // and select in counter order to preserve the deterministic fixture.
+        auto addr = LeanXmssAddr::msg(layer, e);
         u8 digits[64];
+        auto nonce = [&](u64 c, u8 *out) {
+            u64 lo = r_lo + c, hi = r_hi + u64(lo < r_lo);
+            memcpy(out, &lo, 8);
+            memcpy(out + 8, &hi, 8);
+        };
         bool found = false;
-        for (u64 c = 0; c < (1ull << 30); c++) {
-            u64 lo = r_lo + c;
-            u64 hi = r_hi + (lo < r_lo ? 1ull : 0ull);
-            memcpy(m_rho + m_len, &lo, 8);
-            memcpy(m_rho + m_len + 8, &hi, 8);
-            u8 D[16];
-            lx_th(use_sha256, pk.P, iv_ptr, amsg, m_rho, m_len + 16, D);
-            if (lx_is_codeword(D, digits)) {
-                memcpy(out_ls.rho, m_rho + m_len, 16);
-                found = true;
-                break;
+        if (use_sha256) {
+            u8 blocks[128]{};
+            memcpy(blocks, addr.bytes, 16);
+            memcpy(blocks + 16, M, m_len);
+            const int bytes = int(32 + m_len);
+            blocks[bytes] = 0x80;
+            store_be32(blocks + (bytes == 64 ? 124 : 60), (64 + bytes) * 8);
+            for (u64 c = 0; c < (1ull << 30); ++c) {
+                u32 state[8];
+                memcpy(state, iv_ptr, sizeof(state));
+                nonce(c, blocks + bytes - 16);
+                sha256_compress_fast(state, blocks);
+                if (bytes == 64) sha256_compress_fast(state, blocks + 64);
+                if (state[3] & 0xf0ff) continue;
+                u8 D[16];
+                for (int i = 0; i < 4; ++i) store_be32(D + 4*i, state[i]);
+                if (lx_is_codeword(D, digits)) {
+                    nonce(c, out_ls.rho);
+                    found = true;
+                    break;
+                }
+            }
+        } else {
+            u8 prefix[64]{};
+            memcpy(prefix, pk.P, 16);
+            memcpy(prefix + 16, addr.bytes, 16);
+            memcpy(prefix + 32, M, m_len);
+            u32 cv[8];
+            memcpy(cv, BLAKE3_IV, sizeof(cv));
+            bool two = m_len == 32;
+            if (two) blake3_compress_ref(cv, prefix, 64, 1);
+            uint32x4_t init[16]{}, words[16]{};
+            for (int i = 0; i < 8; ++i) init[i] = vdupq_n_u32(cv[i]);
+            for (int i = 0; i < 4; ++i) init[i+8] = vdupq_n_u32(BLAKE3_IV[i]);
+            init[14] = vdupq_n_u32(two ? 16 : 64);
+            init[15] = vdupq_n_u32(two ? 10 : 11);
+            if (!two)
+                for (int i = 0; i < 12; ++i)
+                    words[i] = vdupq_n_u32(load_le32(prefix + 4*i));
+            for (u64 c = 0; c < (1ull << 30) && !found; c += 4) {
+                u32 nonces[16];
+                for (int j = 0; j < 4; ++j)
+                    nonce(c+j, reinterpret_cast<u8 *>(nonces + 4*j));
+                auto n = vld4q_u32(nonces);
+                for (int i = 0; i < 4; ++i)
+                    words[(two ? 0 : 12) + i] = n.val[i];
+                uint32x4_t state[16];
+                memcpy(state, init, sizeof(state));
+                blake3_rounds(state, words);
+                auto last = state[3] ^ state[11];
+                if (vminvq_u32(last) >= (1u << 20)) continue;
+                for (int j = 0; j < 4; ++j) {
+                    if (last[j] >= (1u << 20)) continue;
+                    u8 D[16];
+                    for (int i = 0; i < 4; ++i)
+                        store_le32(D+4*i, state[i][j] ^ state[i+8][j]);
+                    if (lx_is_codeword(D, digits)) {
+                        nonce(c+j, out_ls.rho);
+                        found = true;
+                        break;
+                    }
+                }
             }
         }
         CHECK(found);
@@ -730,17 +795,38 @@ static inline void slh_prf(const u32 iv_seed[8], const u8 sk_seed[16],
     slh_th(iv_seed, ad, sk_seed, 16, out16);
 }
 
-// FIPS 205 §11.2.1 H_msg(R, PK.seed, PK.root, M) -> 30-byte digest -> (md[14], idx_tree, idx_leaf)
+// FIPS 205 algorithms 22 and 24, pure mode for the 32-byte workload.
+using Context = std::span<const u8>;
+static inline vector<u8> slh_pure_message(const u8 msg[32], Context ctx) {
+    if (ctx.size() > 255) throw std::invalid_argument("SLH-DSA context too long");
+    vector<u8> framed(34 + ctx.size());
+    framed[1] = u8(ctx.size());
+    std::copy(ctx.begin(), ctx.end(), framed.begin() + 2);
+    memcpy(framed.data() + 2 + ctx.size(), msg, 32);
+    return framed;
+}
+
+// Deterministic signing uses PK.seed as opt_rand.
+static inline void slh_prf_msg(const SlhSk &sk, const u8 msg[32], Context ctx,
+                               u8 out[16]) {
+    auto in = slh_pure_message(msg, ctx);
+    in.insert(in.begin(), sk.pk.seed, sk.pk.seed + 16);
+    u8 full[32];
+    CCHmac(kCCHmacAlgSHA256, sk.prf, sizeof(sk.prf), in.data(), in.size(), full);
+    memcpy(out, full, 16);
+}
+
 static inline int slh_h_msg(const u8 R[16], const SlhPk &pk,
                             const u8 msg32[32], u16 fors_idx[SLH_K],
-                            u64 &idx_tree, u32 &idx_leaf) {
-    u8 in1[80];
-    memcpy(in1, R, 16);
-    memcpy(in1 + 16, pk.seed, 16);
-    memcpy(in1 + 32, pk.root, 16);
-    memcpy(in1 + 48, msg32, 32);
+                            u64 &idx_tree, u32 &idx_leaf, Context ctx = {}) {
+    auto framed = slh_pure_message(msg32, ctx);
+    vector<u8> in1(48 + framed.size());
+    memcpy(in1.data(), R, 16);
+    memcpy(in1.data() + 16, pk.seed, 16);
+    memcpy(in1.data() + 32, pk.root, 16);
+    memcpy(in1.data() + 48, framed.data(), framed.size());
     u8 seed32[32];
-    int comps = sha256_full(in1, 80, seed32); // 2 compressions
+    int comps = sha256_full(in1.data(), in1.size(), seed32);
 
     u8 mgf_in[68];
     memcpy(mgf_in, R, 16);
@@ -846,23 +932,17 @@ static inline SlhSk slh_keygen(u32 seed_id) {
     return sk;
 }
 
-static inline SlhSig slh_sign(const SlhSk &sk, const u8 msg32[32]) {
+static inline SlhSig slh_sign(const SlhSk &sk, const u8 msg32[32], Context ctx = {}) {
     SlhSig sig{};
     u32 iv_seed[8];
     slh_seed_iv(sk.pk.seed, iv_seed);
 
-    // Deterministic R = Trunc16(SHA256(sk.prf || msg32))
-    u8 prf_in[48];
-    memcpy(prf_in, sk.prf, 16);
-    memcpy(prf_in + 16, msg32, 32);
-    u8 r_full[32];
-    sha256_full(prf_in, 48, r_full);
-    memcpy(sig.R, r_full, 16);
+    slh_prf_msg(sk, msg32, ctx, sig.R);
 
     u16 fors_idx[SLH_K];
     u64 idx_tree = 0;
     u32 idx_leaf = 0;
-    slh_h_msg(sig.R, sk.pk, msg32, fors_idx, idx_tree, idx_leaf);
+    slh_h_msg(sig.R, sk.pk, msg32, fors_idx, idx_tree, idx_leaf, ctx);
 
     // 1. FORS: 14 full 2^12 = 4,096-leaf Merkle trees
     u8 fors_roots[SLH_K * 16];
@@ -944,7 +1024,8 @@ static inline SlhSig slh_sign(const SlhSk &sk, const u8 msg32[32]) {
 // FIPS 205 Alg. 20 Verifier (also returns exact executed SHA-256 compression count!)
 static inline bool slh_verify_native(const SlhPk &pk, const u8 msg32[32],
                                      const SlhSig &sig,
-                                     int *out_compressions = nullptr) {
+                                     int *out_compressions = nullptr, Context ctx = {}) {
+    if (ctx.size() > 255) return false;
     u32 iv_seed[8];
     slh_seed_iv(pk.seed, iv_seed);
     int comps = 1; // PK.seed pre-block
@@ -952,7 +1033,7 @@ static inline bool slh_verify_native(const SlhPk &pk, const u8 msg32[32],
     u16 fors_idx[SLH_K];
     u64 idx_tree = 0;
     u32 idx_leaf = 0;
-    comps += slh_h_msg(sig.R, pk, msg32, fors_idx, idx_tree, idx_leaf); // +4
+    comps += slh_h_msg(sig.R, pk, msg32, fors_idx, idx_tree, idx_leaf, ctx); // +4
 
     u8 fors_roots[SLH_K * 16];
     for (int t = 0; t < SLH_K; t++) {

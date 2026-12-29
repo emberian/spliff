@@ -1,0 +1,212 @@
+//! The 61-bit roots remain part of the same linear equation. Bind each
+//! image before its challenge, but defer opening its coordinates until
+//! the last fold. Only the public model root is already known verbatim.
+use crate::{field::*, ntt::C, outer::Carry, transcript::*};
+
+const Q: u64 = (1 << 36) - 303;
+const IMAGE: usize = 6 * 64;
+const BLIND: usize = 36 * 64;
+const MAX_CAP: usize = 256 * 1024;
+extern "C" {
+    fn spark_bind(
+        index: usize,
+        digits: *const i8,
+        len: usize,
+        image: *mut u64,
+        constant_time_zk: bool,
+        amx: bool,
+    ) -> bool;
+    fn spark_open(
+        prove: bool,
+        constant_time_zk: bool,
+        seed: *const u8,
+        data: *const i8,
+        images: *const u64,
+        weights: *const F,
+        target: *const F,
+        count: usize,
+        len: usize,
+        bytes: *mut u8,
+        size: usize,
+    ) -> usize;
+}
+
+#[derive(Default)]
+pub struct Deferred {
+    digits: Vec<i8>,
+    images: Vec<u64>,
+    weights: Vec<F>,
+    known: F,
+}
+fn put<const N: usize>(out: &mut Vec<i8>, mut x: i64) {
+    for _ in 0..N {
+        let v = (x + 42).rem_euclid(85) - 42;
+        out.push(v as i8);
+        x = (x - v) / 85;
+    }
+    assert_eq!(x, 0);
+}
+fn bind(tr: &mut Tape, append: impl FnOnce(&mut Vec<i8>)) -> Check<()> {
+    let mut image = [0u64; IMAGE];
+    let index = tr.deferred.images.len() / IMAGE;
+    if tr.proving {
+        let data = &mut tr.deferred.digits;
+        let start = data.len();
+        append(data);
+        let mut rng = Coins::secret();
+        for _ in 0..BLIND {
+            let mut x = rng.word();
+            // Exactly one excess value in the 64-bit sampling range.
+            const { assert!(u64::MAX.is_multiple_of(85)) };
+            while x == u64::MAX {
+                x = rng.word();
+            }
+            data.push((x % 85) as i8 - 42);
+        }
+        let raw = &data[start..];
+        assert!(raw.len().is_multiple_of(64));
+        let amx = std::env::var_os("SPARK_R36_AMX").is_some_and(|v| v == "1");
+        if !unsafe {
+            spark_bind(
+                index,
+                raw.as_ptr(),
+                raw.len(),
+                image.as_mut_ptr(),
+                tr.options.constant_time_zk,
+                amx,
+            )
+        } {
+            return Err("commitment failed");
+        }
+    }
+    tr.fixed(&mut image, 36)?;
+    if image.iter().any(|&x| x >= Q) {
+        return Err("noncanonical commitment");
+    }
+    tr.deferred.images.extend(image);
+    Ok(())
+}
+pub fn root(tr: &mut Tape, image: &[u64]) -> Check<()> {
+    assert_eq!(image.len(), C);
+    bind(tr, |out| {
+        out.reserve(C * 10 + BLIND);
+        for &x in image {
+            put::<10>(out, x as i64);
+        }
+    })
+}
+impl Deferred {
+    // If V_prover = V_verifier + <w,I>, the next bridge multiplies
+    // that difference by a and adds the fresh root projections.
+    pub fn extend(&mut self, a: F, fresh: &[(Vec<F>, F)]) {
+        for x in &mut self.weights {
+            *x = *x * a;
+        }
+        self.known = self.known * a;
+        for (w, v) in fresh {
+            self.weights.extend_from_slice(w);
+            self.known += *v;
+        }
+    }
+}
+pub fn open(tr: &mut Tape, carry: Carry) -> Check<()> {
+    let n = carry.len;
+    bind(tr, |out| {
+        out.reserve(n * 3 + BLIND);
+        for &x in &carry.raw {
+            put::<3>(out, x);
+        }
+    })?;
+    let form = carry.equations(tr, n);
+    #[cfg(test)]
+    if tr.proving && !tr.inject {
+        form.check(&carry.raw);
+    }
+    tr.profile("bridge");
+    let seed = tr.seed("R36 split fold and opening v3");
+    let mut state = std::mem::take(&mut tr.deferred);
+    let count = state.images.len() / IMAGE - 1;
+    assert_eq!(state.weights.len(), count * C);
+    assert_eq!(form.t.len(), n);
+    if tr.proving {
+        assert_eq!(state.digits.len(), count * (10 * C + BLIND) + 3 * n + BLIND);
+    }
+    for x in &mut state.weights {
+        *x = -*x;
+    }
+    state.weights.extend(form.t);
+    let target = form.v - state.known;
+    let start = tr.offset();
+    if tr.proving {
+        tr.bytes.resize(start + MAX_CAP, 0);
+    }
+    let tail = &mut tr.bytes[start..];
+    let used = unsafe {
+        spark_open(
+            tr.proving,
+            tr.options.constant_time_zk,
+            seed.as_ptr(),
+            state.digits.as_ptr(),
+            state.images.as_ptr(),
+            state.weights.as_ptr(),
+            &target,
+            count,
+            n,
+            tail.as_mut_ptr(),
+            tail.len(),
+        )
+    };
+    if used == 0 || used > tail.len() {
+        return Err("R36 opening");
+    }
+    tr.finish_at(start + used)
+}
+
+#[test]
+fn balanced_planes() {
+    for v in [-32768, -1, 0, 1, 32767] {
+        let mut x = vec![];
+        put::<3>(&mut x, v);
+        assert!(x.iter().all(|i| i.abs() <= 42));
+        assert_eq!(x.iter().rev().fold(0, |a, &d| a * 85 + d as i64), v);
+    }
+}
+
+#[test]
+fn r36_integer_and_accelerate_agree() {
+    let mut rng = Coins::new(&[87; 32]);
+    let mut data: Vec<_> = (0..64 * 73).map(|_| (rng.word() % 85) as i8 - 42).collect();
+    data[..64].fill(42);
+    data[64..128].fill(-42);
+    data[128..256].fill(0);
+    let bind = |data: &[i8], ct, amx| {
+        let mut image = [0; IMAGE];
+        unsafe { spark_bind(5, data.as_ptr(), data.len(), image.as_mut_ptr(), ct, amx) }
+            .then_some(image)
+    };
+    let reference = bind(&data, true, false).unwrap();
+    for ct in [true, false] {
+        assert_eq!(reference, bind(&data, ct, true).unwrap());
+        assert_eq!(reference, bind(&data, ct, false).unwrap());
+    }
+    data[128] = 43;
+    assert!(bind(&data, false, true).is_none());
+}
+
+// Two different digit vectors must not share a root. A key that repeats
+// every 2,048 rings would map these two to the same image.
+#[test]
+fn long_roots_bind_ring_order() {
+    let mut rng = Coins::new(&[88; 32]);
+    let rings = 2048 * 3 + 100;
+    let a: Vec<_> = (0..64 * rings).map(|_| (rng.word() % 85) as i8 - 42).collect();
+    let mut b = a.clone();
+    b.swap(64 * 5 + 7, 64 * (5 + 2048) + 7);
+    assert_ne!(a, b);
+    let bind = |data: &[i8]| {
+        let mut image = [0; IMAGE];
+        assert!(unsafe { spark_bind(9, data.as_ptr(), data.len(), image.as_mut_ptr(), true, false) });
+        image
+    };
+    assert_ne!(bind(&a), bind(&b));
+}

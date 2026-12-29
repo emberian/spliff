@@ -1,0 +1,16 @@
+name = "SolanaSlot"
+version = "0.1.0"
+defaultTargets = ["SolanaSlot", "emit-solana-cones"]
+
+[[require]]
+name = "PositiveConeGram"
+path = "../../../lean"
+
+[[lean_lib]]
+name = "SolanaSlot"
+globs = ["SolanaSlot", "SolanaSlot.+"]
+
+[[lean_exe]]
+name = "emit-solana-cones"
+root = "EmitSolanaCones"
+needs = ["SolanaSlot"]

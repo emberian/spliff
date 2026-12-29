@@ -1,0 +1,131 @@
+\section{Preliminaries}\label{sec:prelim}
+
+An \emph{instance} is one circuit invocation. A \emph{column} stacks a fixed number of instances, with a common ordering of positions across the batch. A \emph{raw opening} transmits the entire response $Z$, and a \emph{raw receipt} also includes commitments, projections, Gram data and the leaf transcript. A \emph{zero-replay} proof is one whose verifier neither receives nor recomputes the trace. The public statement travels separately in every case. \Cref{tab:notation} collects the notation.
+
+\begin{table}[ht]
+\caption{Notation. All norms without a subscript are Euclidean.}\label{tab:notation}
+\smalltable
+\begin{tabularx}{\linewidth}{@{}lY@{}}
+\toprule
+Symbol & Meaning \\\midrule
+$\mathcal C,\bits$ & Circuit and bit set $\bits=\B$.\\
+$M,N,K$ & Stored height, row height and number of columns.\\
+$H_{\rm blk},B$ & Shared-block height ($65{,}536$) and block count $\lceil M/H_{\rm blk}\rceil$.\\
+$W,V$ & Stored and virtual values, of sizes $M\times K$ and $N\times K$.\\
+$P,\Bp,c,L$ & Public data columns, public map, constant and stored-value map.\\
+$O,U$ & Port map and required values after moving known offsets to the right.\\
+$q,d,\kappa$ & Commitment modulus, ring degree and module rank. $n_{\rm SIS}=\kappa d$.\\
+$A,C$ & Public key and $C=AW\bmod q$.\\
+$R,J,Y$ & Number of projection rows, map and centred projections.\\
+$G,\DG$ & Claimed Gram and true minus claimed Gram.\\
+$S,s,\Alpha,\tau$ & Alphabet, cardinality, challenge matrix and its width.\\
+$B_\alpha,\dm$ & Maximum absolute challenge and alphabet diameter.\\
+$\beta_0,\Bj,\bc$ & Honest input, projection and response column norm bounds.\\
+$\bu,\bs$ & Uniqueness and consistency radii.\\
+$\mathcal B_{\rm uniq}^{\mathcal P^*},\mathcal B_{\rm cons}^{\mathcal P^*}$ & Expected-time Module-SIS reductions with advantages $\Au,\Ac$.\\
+$\delta,\bar w,u/\nu$ & Challenge difference, answer difference and reduced rational candidate.\\
+$Z,\Vo,\sigma\tp$ & Folded stored and virtual columns and $\one\tp\Alpha$.\\
+$p,\E,m,\eqw(r)$ & Leaf prime, extension field, row variables and multilinear equality vector.\\
+$\lambda,\mu,B_V$ & Independent leaf mixers and folded virtual entry bound.\\
+$\Ro,\bar q,\bar d$ & Outer ring, its modulus $2^{36}-303$ and degree $64$.\\
+$b_{\rm enc},\omega$ & Response bit width and circuit word width.\\
+$B_m,H_m,M_{\rm rej}$ & Mask radius, shift limit and rejection constant.\\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{Rings, norms and lattice assumptions}
+
+Take odd $q\ge3$. We write $\equiv$ for congruence modulo $q$ and $\ctr_q$ for the representative of each coordinate between $-(q-1)/2$ and $(q-1)/2$. Commitments live over the power-of-two cyclotomic ring
+\[
+ \Rq=(\Z/q\Z)[X]/(X^d+1).
+\]
+The public key is a uniform module matrix over $\Rq$ with $\kappa$ rows. With zero padding to complete polynomials, its coefficient map $A$ has $n_{\rm SIS}=\kappa d$ integer rows, and the key is shared across all columns. Norms are taken on integer coefficient vectors. Computational binding depends on this key distribution; a uniformly sampled unstructured matrix would give a different assumption and different setup costs. We use two moduli at $d=256$. Profile \emph{B3} takes the prime $q=2^{64}-59$. Profile \emph{B4}, the one all implementations use, takes $q=p_1p_2$ with the 31-bit primes $p_1=2{,}147{,}483{,}137$ and $p_2=2{,}147{,}478{,}017$, both $\equiv1\pmod{512}$, and stores the two residues separately.
+
+\lead{Module-SIS.}
+For radius $\beta$, the Module-SIS event is to produce $e\in\Z^M$ satisfying
+\[
+ Ae\equiv0,\qquad e\not\equiv0,\qquad \norm e_2\le\beta .
+\]
+We state hardness directly for expected-time adversaries: Module-SIS at radius $\beta$ has $b$ bits in the time-to-success sense if every algorithm of expected running time $T$ outputs a valid $e$, over key generation and its coins, with probability at most $T\cdot 2^{-b}$. In \cref{thm:knowledge}, $\Au(\bu)$ and $\Ac(\bs)$ denote the success probabilities of two explicit Las Vegas reductions $\mathcal B_{\rm uniq}^{\mathcal P^*}$ and $\mathcal B_{\rm cons}^{\mathcal P^*}$ making at most $2(K+1)$ and $K+1$ calls in expectation to a prover $\mathcal P^*$. Stating the assumption for expected time avoids truncation after the fact: cutting off $\mathcal B_{\rm uniq}^{\mathcal P^*}$ at $1/\gamma$ times its mean would place Markov slack $\gamma$ inside a square root, requiring $\gamma\le2^{-288}$ for a $2^{-136}$ budget.
+
+\lead{Module-LWE.}
+Hiding (\cref{sec:zk}) uses the decision form. For a uniform blinding matrix $A_{\rm blind}$ over the ring in question and a short secret $r$ drawn from the blinding distribution, Module-LWE with $m_{\rm mlwe}$ secret ring elements states that $A_{\rm blind}r$ is computationally indistinguishable from uniform, with the same $T\cdot2^{-b}$ convention.
+
+\subsection{Positive-cone quadratic systems over the integers}\label{sec:cone}
+
+Following Williams and Xi \cite[Sec.~3.2]{wx}, define $b(z)=z(z-1)$. Consecutive integers have even product, and no integer lies strictly between zero and one. Consequently
+\begin{equation}\label{eq:defect}
+ b(z)\in 2\Z_{\geq0},\qquad b(z)=0\iff z\in\B .
+\end{equation}
+A bit violation therefore costs at least two. For affine rows $v_i$ and affine integer residuals $\eta_j$ that must vanish, take
+\begin{equation}\label{eq:cone}
+ E(w;P_{:,a})=\sum_i b(v_i)+\sum_j \eta_j^2 .
+\end{equation}
+Every summand is nonnegative, so $E=0$ forces all predicates simultaneously. We use \emph{positive cone} for closure under addition and nonnegative integer scaling; the property need only hold on integer points. Squared equalities can be kept as a separate block, or encoded by $b(2\eta)=0$, which forces $\eta=0$ for integral $\eta$.
+
+Summing the Booleanity rows and completing the square gives the geometry of the test,
+\begin{equation}\label{eq:sphere}
+ \langle v,v\rangle=\langle\one,v\rangle
+ \iff \left\|v-\tfrac12\one\right\|_2^2=N/4 .
+\end{equation}
+The cube corners are exactly the lattice points closest to the centre. An integer coordinate outside $\B$ increases the squared distance by at least $(3/2)^2-(1/2)^2=2$. There is no such separation for rational coordinates, which is why the protocol must establish integrality before it uses \eqref{eq:sphere}.
+
+\par\smallskip\noindent\begin{minipage}{\linewidth}
+\centering
+\begin{tikzpicture}[x=1.05cm,y=1.05cm,font=\scriptsize]
+\begin{scope}
+ \draw[ink!25] (-1.23,0)--(2.23,0) (0,-.48)--(0,1.58);
+ \draw[ink!45,dashed] (0,0) rectangle (1,1);
+ \draw[sea,thick] (.5,.5) circle[radius=.707107];
+ \foreach \i in {0,1}\foreach \j in {0,1}\fill[ink] (\i,\j) circle(2pt);
+ \foreach \i in {-1,2}{
+  \draw[rust,very thick] (\i-.06,-.06)--(\i+.06,.06) (\i-.06,.06)--(\i+.06,-.06);
+  \node[below=2pt,rust] at (\i,0) {$(\i,0)$};}
+ \fill[sea] (.5,.5) circle(1.2pt);
+ \node[above,ink] at (.5,1.42) {$N=2$};
+ \node[below,ink] at (.5,-.46) {integer lattice};
+\end{scope}
+\begin{scope}[shift={(4.02,.5)}]
+ \draw[ink!25,->] (-1.18,0)--(1.24,0) node[right=1pt,ink!75,font=\tiny] {$v_1-\tfrac12$};
+ \draw[ink!25,->] (0,-1.08)--(0,1.16) node[above=0pt,ink!75,font=\tiny] {$v_4-\tfrac12$};
+ \draw[ink!40,densely dashed] (0,0) circle[radius=.707107];
+ \draw[sea,thick] (0,0) circle[radius=1];
+ \fill[sea] (0,0) circle(1.2pt);
+ \draw[sea,dashed] (0,0)--(0,1);
+ \fill[rust] (0,1) circle(2.2pt);
+ \node[right=2pt,rust] at (.02,.96) {$\tfrac12(1,1,1,3)$};
+ \node[below,ink] at (0,-1.08) {$N=4,\;v_2=v_3=1/2$};
+\end{scope}
+\end{tikzpicture}\par
+\par\smallskip\raggedright
+{\small\noindent\textbf{Integer points and a fractional witness.}
+Left, the four corners lie on the radius-$1/\sqrt 2$ circle around $(1/2,1/2)$. Right, on the slice $v_2=v_3=1/2$ in coordinates $(v_1-1/2,v_4-1/2)$, Boolean corners project to the dashed radius-$1/\sqrt 2$ circle, whereas $(0,1)$ represents $(1,1,1,3)/2$ on the outer radius-$1$ slice of the $N=4$ sphere (sum and squared norm both three).\par}
+\end{minipage}\par\smallskip
+
+\subsection{Statement and relation}
+
+Fix the circuit, dimensions including padding, and public data before any challenge. For each $a\in\{1,\ldots,K\}$ the relation asks for a stored column $w_a$ generated by a valid assignment with
+\begin{equation}\label{eq:aff}
+ v_a=Lw_a+\Bp P_{:,a}+c\in\bits^N,\quad
+ Ow_a=U_{:,a}.
+\end{equation}
+A port can bind a copied input or a computed output. Any affine port expression is put in this form by subtracting known public and constant terms from the target. Different columns may specify different executions, and a satisfying assignment for one column need not work for the others.
+
+\subsection{Challenges and dense \texorpdfstring{$\binlaw$}{Bin1} projections}
+
+The projection $J\in\Z^{R\times M}$ is drawn once. Each entry is the difference of two independent fair bits, with masses $1/4,1/2,1/4$ on $-1,0,1$; this is dense $\binlaw$, and all entries are independent. Sharing the matrix across columns does not require independence between column tests.
+
+The second challenge has independent uniform entries in $S\subset\Z$, with $s=|S|\ge2$. Every nonzero difference of two alphabet elements must be invertible modulo $q$. The condition concerns scalar integers even when commitments use polynomial multiplication. For $S=[-127,127]\cap\Z$ we have $s=255$, $B_\alpha=127$ and $\dm=254$. We require $K,\tau,R,M,N\ge1$. For binary $W$ take $\beta_0\ge\sqrt M$ and set
+\[
+ \bc=K B_\alpha\beta_0 ,
+\]
+which bounds each column of an honest $Z$ by the triangle inequality. We write $C_a,Y_a$ for columns of the two prefix messages and $z_j$ for column $j$ of $Z$.
+
+\subsection{Shared-block commitments}\label{sec:blocks}
+
+A full-height key for a column of $M$ bits occupies hundreds of megabytes and must be streamed. Instead, a column is split into $B=\lceil M/H_{\rm blk}\rceil$ vertical blocks of height $H_{\rm blk}=65{,}536$, committed and projected under the Kronecker maps
+\[
+ A=I_B\otimes A_{\rm blk},\qquad J=I_B\otimes J_{\rm blk},
+\]
+with $A_{\rm blk}\in\Rq^{\kappa\times(H_{\rm blk}/d)}$ (256 ring columns at $d=256$) and $J_{\rm blk}\in\binlaw^{R\times H_{\rm blk}}$ with $R=256$. At $\kappa=7$ ($\kappa=8$) the block key occupies $3.50$\,MiB ($4.00$\,MiB) across two 31-bit CRT primes, and the two bit planes of $J_{\rm blk}$ occupy $4.00$\,MiB, so both stay resident in a last-level or GPU cache. Each honest binary block has norm at most $\beta_{0,\rm blk}=\sqrt{H_{\rm blk}}=256$ and projection bound $\Bj=\sqrt{1{,}296H_{\rm blk}}=9{,}216$. \Cref{sec:lattice} gives the effect on the lattice parameters.

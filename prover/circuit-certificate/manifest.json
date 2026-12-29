@@ -1,8 +1,76 @@
 {
-  "Gates.lean": "6c47feca564ee7882d7ed35bb3f4aae4fe00a25d39d28718ba5b6b9b3729a786",
+  "Gates.lean": "8da7ffcfe29d2ab0a6532ee3dfcfd4a7947c83e88b1f8f1c812a12e123bb6e9a",
+  "blake3": {
+    "cone_sha256": {},
+    "dag_sha256": "83e1e0a9e112981ca79f21cb61e4c53980cb85109cd05e9107d8875601c02f57",
+    "dag_sha256_by_source": {
+      "cuda-tensorcore": "83e1e0a9e112981ca79f21cb61e4c53980cb85109cd05e9107d8875601c02f57"
+    },
+    "operator": {
+      "B_nnz": 0,
+      "L_nnz": 131529760,
+      "bytes": 671231863,
+      "c_nnz": 17490,
+      "diag_1": 768,
+      "diag_neg2": 18176,
+      "diag_neg4": 0,
+      "max_abs_bits": 50,
+      "sha256": "bed56fa56cd544d1a6f12602d210290562d1579180947fad8eb50ce59e1809fe",
+      "tie_lhs_nnz": 4143516
+    },
+    "operator_sha256_by_source": {
+      "cuda-tensorcore": "bed56fa56cd544d1a6f12602d210290562d1579180947fad8eb50ce59e1809fe"
+    },
+    "proof": {
+      "complements": 0,
+      "det_exponent_2": 18176,
+      "det_sign": 1,
+      "input_ties": 768,
+      "inputs": 768,
+      "ops": 18176,
+      "outputs": 256,
+      "rows": 18944,
+      "rules": {
+        "and": 7424,
+        "full_adder": 10752,
+        "inputBit": 768
+      },
+      "slice_counts": {
+        "BLAKE3.XOR": 7424,
+        "a+b": 3584,
+        "a+b+m": 3584,
+        "c+d": 3584
+      },
+      "total_assignments": 115712,
+      "truth_assignments": {
+        "BLAKE3.XOR": 29696,
+        "a+b": 28672,
+        "a+b+m": 28672,
+        "c+d": 28672
+      },
+      "two_nonzero_operands": 7687,
+      "untied_solution_count_exponent_2": 768,
+      "witness_bits": 18944,
+      "word_additions": {
+        "a+b": 112,
+        "a+b+m": 112,
+        "c+d": 112
+      }
+    }
+  },
   "format": "CW1",
   "sha256": {
+    "cone_sha256": {
+      "sha256.cone": "713dbe09b49ee591b9c1b5e9e4be8cf972bf99809bb536d541f97020c8ae89e4"
+    },
     "dag_sha256": "9b57b1457f94ef1536a629b5e29ab6fa87cfe084e16c51ed06f21d084e623785",
+    "dag_sha256_by_source": {
+      "apple-metal": "9b57b1457f94ef1536a629b5e29ab6fa87cfe084e16c51ed06f21d084e623785",
+      "cuda-tensorcore": "9b57b1457f94ef1536a629b5e29ab6fa87cfe084e16c51ed06f21d084e623785",
+      "cuda-tensorcore_sha64": "9b57b1457f94ef1536a629b5e29ab6fa87cfe084e16c51ed06f21d084e623785",
+      "linux-avx512-vulkan-xdna2": "9b57b1457f94ef1536a629b5e29ab6fa87cfe084e16c51ed06f21d084e623785",
+      "streaming-low-ram": "9b57b1457f94ef1536a629b5e29ab6fa87cfe084e16c51ed06f21d084e623785"
+    },
     "operator": {
       "B_nnz": 0,
       "L_nnz": 233505660,
@@ -19,7 +87,8 @@
       "apple-metal": "c3d02848867d9963356e443cb6e805f3e845a18039a7edc7c098410396d5fd19",
       "cuda-tensorcore": "c3d02848867d9963356e443cb6e805f3e845a18039a7edc7c098410396d5fd19",
       "cuda-tensorcore_sha64": "c3d02848867d9963356e443cb6e805f3e845a18039a7edc7c098410396d5fd19",
-      "linux-avx512-vulkan-xdna2": "c3d02848867d9963356e443cb6e805f3e845a18039a7edc7c098410396d5fd19"
+      "linux-avx512-vulkan-xdna2": "c3d02848867d9963356e443cb6e805f3e845a18039a7edc7c098410396d5fd19",
+      "streaming-low-ram": "c3d02848867d9963356e443cb6e805f3e845a18039a7edc7c098410396d5fd19"
     },
     "proof": {
       "complements": 2048,
@@ -81,7 +150,16 @@
     }
   },
   "simon": {
+    "cone_sha256": {
+      "simon128.cone": "d2fbf1f2771483d7095111e8a17a64210c0fab894d3c5b3252f6dc5a1ebde65f"
+    },
     "dag_sha256": "211ae53fd3be474a509bb2253c32c7f0b42aaeb647cfa1651f1c46e241a54efb",
+    "dag_sha256_by_source": {
+      "apple-metal": "211ae53fd3be474a509bb2253c32c7f0b42aaeb647cfa1651f1c46e241a54efb",
+      "cuda-tensorcore": "211ae53fd3be474a509bb2253c32c7f0b42aaeb647cfa1651f1c46e241a54efb",
+      "linux-avx512-vulkan-xdna2": "211ae53fd3be474a509bb2253c32c7f0b42aaeb647cfa1651f1c46e241a54efb",
+      "streaming-low-ram": "211ae53fd3be474a509bb2253c32c7f0b42aaeb647cfa1651f1c46e241a54efb"
+    },
     "operator": {
       "B_nnz": 318754,
       "L_nnz": 8545510,
@@ -97,7 +175,8 @@
     "operator_sha256_by_source": {
       "apple-metal": "ed9937c8f1110c9f24c28f0ab981afd0012dc38f6a18c5857a36c09bc9ed16eb",
       "cuda-tensorcore": "ed9937c8f1110c9f24c28f0ab981afd0012dc38f6a18c5857a36c09bc9ed16eb",
-      "linux-avx512-vulkan-xdna2": "ed9937c8f1110c9f24c28f0ab981afd0012dc38f6a18c5857a36c09bc9ed16eb"
+      "linux-avx512-vulkan-xdna2": "ed9937c8f1110c9f24c28f0ab981afd0012dc38f6a18c5857a36c09bc9ed16eb",
+      "streaming-low-ram": "ed9937c8f1110c9f24c28f0ab981afd0012dc38f6a18c5857a36c09bc9ed16eb"
     },
     "proof": {
       "complements": 2143,
@@ -132,18 +211,23 @@
   "sources_sha256": {
     "apple-metal": {
       "circuit.hpp": "9688a4b84fd714306df16df2433a11f9db03171b8ea2b7f7bed886f9e0f68f6d",
-      "compiled_sections": "5067f4db52dbdd184f722a30f095368fbae34e636324e80c1480b508d5864111",
+      "compiled_sections": "6367e24ea7d0653adac1cc60975b1eb097ea61fb9af7f9d7b5f19579ff695508",
       "verifier_evaluator": "fd2b69e23ffee9aa4e10cb6d709f31428bef1a0a2b40000fa5d0180ba0e27e17"
     },
     "cuda-tensorcore": {
       "circuit.hpp": "ac1e08b01dd38ed77a82deec19caf7a2245f4fcb54a14341c04d42c734adccd1",
-      "compiled_sections": "8ab768f2d211233577ca7c2048fc59e4b2511a5cf3bb317f8bf42e63744b8239",
+      "compiled_sections": "9681a6fd7e3d1a94f81426bbda54691024ba6af9da5db2f3ccef43a569bdbb71",
       "verifier_evaluator": "e0249405eb5c872c564905010849e3bec56270bdc3cac924bcb0c331b227eecf"
     },
     "linux-avx512-vulkan-xdna2": {
-      "circuit.hpp": "9688a4b84fd714306df16df2433a11f9db03171b8ea2b7f7bed886f9e0f68f6d",
-      "compiled_sections": "5067f4db52dbdd184f722a30f095368fbae34e636324e80c1480b508d5864111",
+      "circuit.hpp": "95a026ec749422ba6d417cdf33a678f8aa167ff87b247d1394199e06d12d72ac",
+      "compiled_sections": "e2beb69745b2b9de3770fa39577221ca033d6d13993175e4bb74f4a7f32b53e5",
       "verifier_evaluator": "fd2b69e23ffee9aa4e10cb6d709f31428bef1a0a2b40000fa5d0180ba0e27e17"
+    },
+    "streaming-low-ram": {
+      "compiled_sections": "5dd806d1666bc1a5d82300c6ceeff66a3c2153c38893afcc7d92ce31b7137368",
+      "evaluator": "2199b4bcd7a674db736c1f13d62205e2b16d247baef96882a15c69af88d76cbb",
+      "program": "87a664ae50c092e028e70642f11bfb9cb107970407d15787927d2d413a3301ed"
     }
   }
 }

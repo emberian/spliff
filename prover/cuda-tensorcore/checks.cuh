@@ -30,9 +30,32 @@ static void cross(const Statement &s, const TraceGPU &t, const Fold &f, const Pr
     });
     printf("CROSS %s %s folds=%zu Y=%d\n", s.name(), p.plain ? "B" : "A", 2 * x.size(), K * K);
 }
+// Exercise a partial vector group and a partial CTA stripe on either side
+// of the boundary. Reference each entry to scalar AND/popcount.
+static void gramTails() {
+    for (int words : {3, 4, 1028, 2044, 2048, 2049, 2052}) {
+        Gram gram(32 * words);
+        vector<u32> data(K * words), expected(K * K), got(K * K);
+        Hash(PC_WIRE_PREFIX "/gram-tail").expand(data.data(), data.size() * 4);
+        Dev<u32> v(data.size());
+        v.put(data.data());
+        par(K, [&](int a) {
+            for (int b = 0; b < K; ++b)
+                for (int j = 0; j < words; ++j)
+                    expected[a * K + b] += __builtin_popcount(data[a * words + j] & data[b * words + j]);
+        });
+        for (int mode = 0; mode < 5; ++mode) {
+            gram.run(v.p, mode);
+            gram.g.get(got.data());
+            CHECK(expected == got);
+        }
+    }
+    puts("Gram tail checks passed");
+}
 static void small() {
+    gramTails();
     int m = 1 << 18;
-    Dev<u32> w(m * 8), c(K * 2048);
+    Dev<u32> w(m * 8), c(K * CommitWidth);
     Dev<i8> scratch(BatchSize * K * L);
     vector<u32> x(w.n);
     Hash(PC_WIRE_PREFIX "/micro").expand(x.data(), w.size());

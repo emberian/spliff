@@ -15,7 +15,7 @@ struct MaskCode {
 // A Gate creates m binary witnesses for floor(sum/2) and a virtual parity.
 // For m=1 integrality + Boolean parity suffice. For m>1 also test each digit.
 struct WordConeBuilder {
-    enum Kind : u8 { Gate, Not, Or, Union, Equal, Pin };
+    enum Kind : u8 { Gate, Not, Or, Union, Equal, Pin, Private };
     struct Op {
         int src, out, w;
         Kind kind;
@@ -25,7 +25,15 @@ struct WordConeBuilder {
     vector<int> args, v;
     int inputs, sz, n = 0, hashBits = 0, sops = 0, gas = 0;
     explicit WordConeBuilder(int words) : inputs(64 * words), sz(2 + inputs) {}
+    std::map<int, Word> privateInputs;
+    void hide(int slot) {
+        CHECK(!privateInputs.contains(slot));
+        auto bits = hiddenWord(slot);
+        privateInputs.emplace(slot, bits);
+    }
     Word input(int slot) const {
+        if (auto it = privateInputs.find(slot); it != privateInputs.end())
+            return it->second;
         CHECK(slot >= 0 && 64 * slot < inputs);
         Word a;
         for (int i = 0; i < 64; i++)
@@ -104,7 +112,7 @@ struct WordConeBuilder {
         args.insert(args.end(), a.begin(), a.end());
         n += width;
         sz += 1 + (k == Gate ? width : 0);
-        if (k == Gate || k == Pin || k == Equal)
+        if (k == Gate || k == Pin || k == Private || k == Equal)
             v.push_back(z);
         if (k == Gate && width > 1)
             for (int j = 1; j <= width; j++)
@@ -213,27 +221,45 @@ struct WordConeBuilder {
         u256_sub(a, b, &t);
         return t;
     }
-    // Public IntMul row. The opening is evaluated over Z by both endpoints.
-    // Each operand and both result limbs are pinned to the same statement.
-    struct Product {
-        int x, y, lo, hi;
-    };
-    vector<Product> products;
-    array<Word, 2> mul64x64_128(const Word &a, const Word &b, int base) {
-        same(a, input(base));
-        same(b, input(base + 1));
-        products.push_back({base, base + 1, base + 2, base + 3});
-        return {input(base + 2), input(base + 3)};
+    // These are witness sources only. No affine edge from the public record.
+    Word hiddenWord(int slot) {
+        Word word = input(slot);
+        for (auto &x : word)
+            x = emit(Private, array{x}, 1);
+        return word;
     }
-    bool checkProducts(const u64 *r) const {
-        for (auto p : products)
-            if (u128(r[p.x]) * r[p.y] != (u128(r[p.hi]) << 64 | r[p.lo]))
-                return false;
-        return true;
+    array<Word, 4> mul64x64_128(int base) {
+
+        Word x = hiddenWord(base), y = hiddenWord(base + 1);
+        Word lo = hiddenWord(base + 2), hi = hiddenWord(base + 3);
+        // Schoolbook partial products with bit-sliced full adders.
+        // The previous partial sum has no bit above i + 63.
+        array<Bit, 128> product{};
+        for (int i = 0; i < 64; ++i) {
+            Bit carry = 0;
+            for (int j = 0; j < 64; ++j) {
+                auto sum = gate(product[i + j], land(x[j], y[i]), carry);
+                product[i + j] = sum;
+                carry = sum + 1;
+            }
+            product[i + 64] = carry;
+        }
+        for (int i = 0; i < 64; ++i) {
+            same(lo[i], product[i]);
+            same(hi[i], product[64 + i]);
+        }
+        return {x, y, lo, hi};
+    }
+    array<Word, 2> mul64x64_128(const Word &a, const Word &b, int base) {
+        auto [x, y, lo, hi] = mul64x64_128(base);
+        same(a, x);
+        same(b, y);
+        return {lo, hi};
     }
     // Bit-sliced population count. Lower bits are virtual, carry digits
     // are consecutive witness coordinates. Equal expects the zero row.
     bool run(const u64 *pub, u64 *mem, u64 *w) const {
+
         mem[0] = 0;
         mem[1] = ~0ull;
         std::copy_n(pub, inputs, mem + 2);
@@ -243,6 +269,9 @@ struct WordConeBuilder {
             u64 x = mem[a[0]];
             auto z = mem + o.out;
             switch (o.kind) {
+            case Private:
+                *z = a[0] ? (w[o.w] = x) : w[o.w];
+                break;
             case Pin:
                 w[o.w] = *z = x;
                 break;
@@ -262,10 +291,33 @@ struct WordConeBuilder {
                     u64 y = mem[a[1]], c = o.count == 3 ? mem[a[2]] : 0;
                     *z = x ^ y ^ c;
                     w[o.w] = z[1] = (x & y) | ((x ^ y) & c);
+                } else if (o.count == 5 || o.count == 10) {
+                    // Two full adders and one half adder count five planes
+                    // in each of 64 independent lanes. Theta needs 5 or 10.
+                    auto count5 = [&](const int *q) {
+                        u64 a = mem[q[0]], b = mem[q[1]], c = mem[q[2]];
+                        u64 d = mem[q[3]], e = mem[q[4]];
+                        u64 t = a ^ b ^ c;
+                        u64 hi = (a & b) | ((a ^ b) & c);
+                        u64 lo = (d & e) | ((d ^ e) & t);
+                        return array<u64, 3>{t ^ d ^ e, hi ^ lo, hi & lo};
+                    };
+                    auto x = count5(a);
+                    if (o.count == 5) {
+                        std::copy_n(x.data(), 3, z);
+                    } else {
+                        auto y = count5(a + 5);
+                        u64 carry = 0;
+                        for (int j = 0; j < 3; ++j) {
+                            u64 t = x[j] ^ y[j];
+                            z[j] = t ^ carry;
+                            carry = (x[j] & y[j]) | (t & carry);
+                        }
+                        z[3] = carry;
+                    }
+                    std::copy_n(z + 1, o.width, w + o.w);
                 } else {
-                    z[0] = z[1] = z[2] = 0;
-                    if (o.width == 3)
-                        z[3] = 0;
+                    std::fill_n(z, o.width + 1, 0);
                     for (int j = 0; j < o.count; j++) {
                         u64 c = mem[a[j]];
                         for (int h = 0; h <= o.width; h++) {
@@ -274,8 +326,7 @@ struct WordConeBuilder {
                             c &= b;
                         }
                     }
-                    for (int h = 1; h <= o.width; h++)
-                        w[o.w + h - 1] = z[h];
+                    std::copy_n(z + 1, o.width, w + o.w);
                 }
                 break;
             }
@@ -286,6 +337,7 @@ struct WordConeBuilder {
     template <class Fn> void terms(Op o, Fn f) const {
         auto a = args.data() + o.src;
         switch (o.kind) {
+        case Private:
         case Pin:
             break;
         case Not:
@@ -312,6 +364,6 @@ struct WordConeBuilder {
         }
     }
     array<Word, 4> blake3_compress(array<Word, 8> in);
-    array<Word, 25> keccak256_perm(array<Word, 25> a);
+    array<Word, 4> keccak256_perm(array<Word, 25> a);
 };
 using Dag = WordConeBuilder;

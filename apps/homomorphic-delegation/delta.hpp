@@ -1,148 +1,59 @@
 #pragma once
-#include "engine.hpp"
-struct Delta : Engine {
-    Tiles tiles;
-    Shared<u32> changed;
-    Shared<Index> pairs{K * (K + 1) / 2};
-    u32 pairCount = 0;
-    Delta(bool sim, Key &k) : Engine(sim, k), tiles(s.m), changed(w.n) {}
-    // The caller supplies a set of replacement public columns. All other
-    // statement columns remain owned by the cache, as do their packed traces.
-    Times prove_incremental_delta(const Statement &patch, std::span<const int> cols) {
-        double start = ms();
-        auto stride = s.iosize() / K;
-        int words = s.m / 32;
-        array<bool, K> dirty{};
-        CHECK(patch.sim == s.sim);
-        for (int c : cols) {
-            CHECK(c >= 0 && c < K && !dirty[c]);
-            dirty[c] = true;
-        }
-        par(cols.size(), [&](int ix) {
-            int c = cols[ix];
-            auto pub = s.pub.data() + c * stride;
-            std::copy_n(patch.pub.data() + c * stride, stride, pub);
-            for (int i = 0; i < s.words; i++) {
-                Packed b{pub + i, (u64 *)(changed.p + c * words) + i, (u64 *)(v.p + c * words) + i,
-                         s.words};
-                circuit(b, s.sim);
-            }
-        });
-        double a = ms();
-        u32 n = 0;
-        for (u32 c = 0; c < K; c++) {
-            tiles.off[c] = n;
-            if (dirty[c])
-                for (u32 r = 0; r < key.rings; r += 32) {
-                    int offset = c * words + r * 8;
-                    if (memcmp(w.p + offset, changed.p + offset, 1024))
-                        tiles.jobs[n++] = {c, r};
-                }
-        }
-        tiles.off[K] = n;
-        tiles.run(key, changed, p.c, 0, &w);
-        par(cols.size(), [&](int ix) {
-            int offset = cols[ix] * words;
-            memcpy(w.p + offset, changed.p + offset, words * 4);
-        });
-        double b = ms();
-        pairCount = 0;
-        for (u32 c : cols)
-            for (u32 k = 0; k < K; k++)
-                if (!dirty[k] || c <= k)
-                    pairs[pairCount++] = {c, k};
-        CHECK(pairCount == cols.size() * (2 * K - cols.size() + 1) / 2);
-        if (pairCount) {
-            Batch cmd;
-            cmd.run("dirty_gram", pairCount, 1, 1, 256, {v, pairs, p.g}, {u32(s.m / 128), 0, 0, 0});
-            cmd.wait();
-        }
-        double g = ms();
-        Transcript tr;
-        // On a real update even clean columns need a new J1. Only reuse U
-        // when both its seed and the underlying packed W are unchanged.
-        project(tr, n != 0);
-        double e = ms();
-        finish(tr);
-        double h = ms();
-        return {a - start, b - a, g - b, e - g, h - e, h - start};
-    }
-};
+#include "delegation.hpp"
 
-static void runDelta(bool sim, int reps, const string &base) {
-    Key k(Shape(sim).m);
-    Delta cache(sim, k);
-    Engine cold(sim, k);
-    Statement patch(sim);
-    cache.s.generate(17);
-    cache.prove_full();
-    cold.s = cache.s;
-    cold.prove_full();
-    CHECK(cold.wire == cache.wire);
-    int step = 0;
-    puts("FIELDS,work,rep,dirty,engine,trace,commit,gram,projection,tail,total,tiles,pairs");
-    for (int rep = 0; rep <= reps; rep++) {
-        for (int count : {256, 64, 16, 4, 1})
-            @autoreleasepool {
-                patch.generate(1000 + step);
-                vector<int> cols(count);
-                for (int i = 0; i < count; i++) {
-                    int c = cols[i] = (step * 13 + i * 73) % K;
-                    int n = patch.iosize() / K;
-                    std::copy_n(patch.pub.data() + c * n, n, cold.s.pub.data() + c * n);
-                }
-                Engine::Times inc{}, full{};
-                auto oldSeed = cache.previous;
-                for (int i = 0; i < 2; i++) {
-                    if ((step + i) % 2)
-                        full = cold.prove_full();
-                    else
-                        inc = cache.prove_incremental_delta(patch, cols);
-                }
-                CHECK(oldSeed != cache.previous && cache.previous == cold.previous);
-                CHECK(cache.wire == cold.wire && cache.s.pub == cold.s.pub);
-                CHECK(!memcmp(cache.j.u.p, cold.j.u.p, cold.j.u.size()));
-                CHECK(!memcmp(cache.w.p, cold.w.p, cold.w.size()));
-                CHECK(!memcmp(cache.v.p, cold.v.p, cold.v.size()));
-                auto timing = [&](const char *name, Engine::Times x, int tiles, int pairs) {
-                    printf("DELTA,%s,%d,%d,%s,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%d,%d\n", cache.s.name(),
-                           rep, count, name, x.trace, x.commit, x.gram, x.projection, x.tail, x.total,
-                           tiles, pairs);
-                };
-                timing("cold", full, cache.tiles.jobs.n, K * (K + 1) / 2);
-                timing("inc", inc, cache.tiles.off[K], cache.pairCount);
-                printf("PASS %s step=%d dirty=%d bytes=%zu fresh_J1 U W V wire=equal digest=",
-                       cache.s.name(), step, count, cache.wire.size());
-                printHash(cache.wire);
-                if (rep == reps)
-                    saveStandard(base + "-" + std::to_string(count), cache.s, cache.wire);
-                step++;
-            }
-    }
-    cache.prove_incremental_delta(cache.s, {});
-    CHECK(!cache.tiles.off[K] && !cache.pairCount && cache.wire == cold.wire);
-    puts("PASS empty update cached U no tiles no pairs wire=equal");
-    // A single changed record with a second, over-reported dirty column.
-    // This also exercises a list whose tile count need not be a multiple of four.
-    int c = 41;
-    auto &s = cold.s;
-    u64 *io = s.pub.data() + c * (s.iosize() / K);
-    io[(s.inputs - 1) * s.words] ^= 1;
-    alignas(8) u32 input[24] = {}, output[8] = {};
-    for (int bit = 0; bit < s.inputs; bit++)
-        input[bit / 32] |= u32(io[bit * s.words] & 1) << (bit % 32);
-    if (sim)
-        simon((u64 *)input, (u64 *)output);
-    else
-        sha(input, output);
-    for (int bit = 0; bit < s.outputs; bit++) {
-        auto &word = io[(s.inputs + bit) * s.words];
-        word = (word & ~1ull) | ((output[bit / 32] >> (bit % 32)) & 1);
-    }
-    cold.prove_full();
-    cache.prove_incremental_delta(s, array<int, 2>{c, 199});
-    CHECK(cache.wire == cold.wire && cache.tiles.off[K] > 0 && cache.tiles.off[K] <= k.rings / 32);
-    CHECK(cache.tiles.off[200] == cache.tiles.off[199]);
-    printf("PASS one record, second column unchanged, dispatched %u/%u tiles, wire=equal\n",
-           cache.tiles.off[K], 2 * k.rings / 32);
+namespace delegation {
+inline Digest state(const Job &job, const vector<u32> &images) {
+    Hash h("spliff/delegation/state/v1");
+    h.put(job.cone.cone_sha256);
+    h.bytes(images.data(), images.size() * sizeof(u32));
+    return h.digest();
 }
+inline bool changed_one(const Job &job) {
+    u32 col = job.extra[0];
+    if (col >= K) return false;
+    auto prior = job.pins.images;
+    auto old = job.extra.data() + 1;
+    for (int j = 0; j < job.cw(); ++j) {
+        if (old[j] >= P_B4[j / (job.cw() / 2)]) return false;
+        prior[col * job.cw() + j] = old[j];
+    }
+    return prior != job.pins.images &&
+           !memcmp(state(job, prior).data(), old + job.cw(), sizeof(Digest));
+}
+
+#ifdef SPLIFF_ENABLE_METAL
+// Reconstruct the previous first-block cache using the same blind on clean
+// columns and independent randomness for the replaced column. Update just
+// that column by committing the signed bit and blind differences.
+inline void update(Job &job, const SharedBlockB4Key &key, const WitnessInputs &old,
+                   std::span<const u32> bits, std::span<const i32> r) {
+    const auto &s = job.pub.shape;
+    int dirty = job.extra[0], rlen = key.blind_rings * 256;
+    vector<i64> old_blind(rlen);
+    CdtGaussianSampler(os_urandom_32()).fill_gaussian(old_blind.data(), old_blind.size(), 7);
+    vector<u32> previous(job.words()), delta(key.cw);
+    par_for(K, [&](int col) {
+        vector<u64> w(s.n), v(s.n), scratch;
+        job.cone.eval_64lanes(old.priv_in.data() + col * s.total_inputs, 1,
+                              w.data(), v.data(), 1, nullptr, scratch);
+        vector<i32> x(s.H_blk);
+        for (int j = 0; j < s.H_blk; ++j) x[j] = (w[j / 64] >> (j % 64)) & 1;
+        int ab = col * s.B_blks;
+        vector<i64> mask(r.data() + ab * rlen, r.data() + (ab + 1) * rlen);
+        key.commit_signed_block_with_blind(x.data(), 1, col == dirty ? old_blind.data() : mask.data(),
+                                           previous.data() + col * key.cw);
+        if (col != dirty) return;
+        for (int j = 0; j < s.H_blk; ++j)
+            x[j] = int((bits[ab * (s.H_blk / 32) + j / 32] >> (j % 32)) & 1) - x[j];
+        for (int j = 0; j < rlen; ++j) mask[j] -= old_blind[j];
+        key.commit_signed_block_with_blind(x.data(), 1, mask.data(), delta.data());
+    });
+    auto image = previous.data() + dirty * key.cw;
+    std::copy_n(image, key.cw, job.extra.data() + 1);
+    memcpy(job.extra.data() + 1 + key.cw, state(job, previous).data(), sizeof(Digest));
+    for (int j = 0; j < key.cw; ++j)
+        image[j] = (u64(image[j]) + delta[j]) % P_B4[j / (key.cw / 2)];
+    require(previous == job.pins.images && changed_one(job), "delta/full recomputation");
+}
+#endif
+} // namespace delegation

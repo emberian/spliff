@@ -1,5 +1,6 @@
 #pragma once
 #include "kernels.hpp"
+#include "libra.hpp"
 struct Claim {
     array<i64, T> lin{};
     array<i64, T * T> gram{};
@@ -102,7 +103,7 @@ struct Wide {
         b += i128(e.b) * n;
         c += i128(e.c) * n;
     }
-    static u64 reduce(i128 x) { return x < 0 ? subq(0, red(-x)) : red(x); }
+    static u64 reduce(i128 x) { return fromSigned(x); }
     E finish() const { return {reduce(a), reduce(b), reduce(c)}; }
 };
 struct Pair {
@@ -119,19 +120,23 @@ struct Round {
     E at(E x) const { return p0 + x * (p1 - p0 + (x - one) * quad); }
 };
 struct Mix {
-    E a[T], b[T];
+    E a[T], b[T], gamma;
     explicit Mix(Hash h) {
         Coins c(h, "two-sided");
         for (int i = 0; i < T; i++)
             a[i] = c.next(), b[i] = c.next();
+        gamma = c.next();
     }
     E start(const Claim &g) const {
         E y{};
         for (int j = 0; j < T; j++)
             for (int k = 0; k < T; k++)
                 y = y + (a[j] * b[k]).signedTimes(g.gram[j * T + k]);
+        for (int j = 0; j < T; ++j)
+            y = y - (gamma * a[j]).signedTimes(g.lin[j]);
         return y;
     }
+    E combined(Pair p) const { return p.l * (p.r - gamma); }
     template <class I> Pair dot(const I *z) const {
         Wide x, y;
         for (int j = 0; j < T; j++) {
@@ -152,7 +157,8 @@ static E challenge(Hash &h, Round p) {
 // Prove the polynomial identity for the rank-one contraction of V'^t V'.
 // Layout [wire][padded row]. Implicit zero padding in the last dimension
 // of the cube is handled by pairing a missing neighbor with (0,0).
-static vector<Round> sumcheck(const Shape &s, const Alpha &a, const i16 *z, Hash h) {
+static vector<Round> sumcheck(const Shape &s, const Alpha &a, const i16 *z, Hash h,
+                              const Key &key, Libra<E> &mask, Libra<E>::Opening &opening) {
     Mix mix(h);
     Vec sig = sigma(a);
     int v = s.c.cone.size(), height = padded(s.h);
@@ -167,6 +173,8 @@ static vector<Round> sumcheck(const Shape &s, const Alpha &a, const i16 *z, Hash
         }
     });
     vector<Round> proof;
+    vector<E> point;
+    int bits = std::bit_width(unsigned(n - 1));
     while (n > 1) {
         int m = (n + 1) / 2;
         vector<Round> partial((m + 8191) / 8192);
@@ -178,19 +186,24 @@ static vector<Round> sumcheck(const Shape &s, const Alpha &a, const i16 *z, Hash
         };
         each([&](int k, int, Pair x, Pair y) {
             auto &p = partial[k];
-            p.p0 = p.p0 + x.product();
-            p.p1 = p.p1 + y.product();
+            p.p0 = p.p0 + mix.combined(x);
+            p.p1 = p.p1 + mix.combined(y);
             p.quad = p.quad + (y - x).product();
         });
         Round p{};
         for (auto q : partial)
             p = {p.p0 + q.p0, p.p1 + q.p1, p.quad + q.quad};
+        int i = proof.size();
+        mask.mask(i, bits - i - 1, p.p0, p.p1, p.quad);
         proof.push_back(p);
         E r = challenge(h, p);
+        point.push_back(r);
+        mask.advance(i, r);
         each([&](int, int i, Pair x, Pair y) { next[i] = x + (y - x).scale(r); });
         cur.swap(next);
         n = m;
     }
+    mask.open(key, h, point, opening);
     return proof;
 }
 static vector<E> equality(const vector<E> &r, int start, int n) {
@@ -251,7 +264,7 @@ static Pair transposeTie(const Shape &s, const Alpha &a, const i16 *z, const Mix
     return total;
 }
 static void verifyLeaf(const Shape &s, const Alpha &a, const i16 *z, const Claim &g, Hash h,
-                       const vector<Round> &proof) {
+                       const vector<Round> &proof, const Key &key, const Libra<E>::Opening &opening) {
     Mix mix(h);
     E y = mix.start(g);
     vector<E> r;
@@ -260,5 +273,6 @@ static void verifyLeaf(const Shape &s, const Alpha &a, const i16 *z, const Claim
         r.push_back(challenge(h, p));
         y = p.at(r.back());
     }
-    require(y == transposeTie(s, a, z, mix, r).product(), "sumcheck L^t terminal");
+    require(Libra<E>::verify(key, h, r, opening), "Libra terminal opening");
+    require(y == mix.combined(transposeTie(s, a, z, mix, r)) + opening.value[0], "sumcheck L^t terminal");
 }

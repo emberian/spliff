@@ -4,13 +4,13 @@ import PositiveConeGram.Extraction
 import PositiveConeGram.Composition
 
 /-!
-# `PositiveConeGram.TopLevel` — End-to-End `seL4`-Bar System Crown Theorems
+# `PositiveConeGram.TopLevel` — Whole-DAG Compiler, Binary Projection Tail, & Byte-Verifier Soundness
 
-Mechanizes the five top-level system closure theorems of **Positive-Cone Integer Arithmetization +
+Mechanizes the five top-level closure results of **Positive-Cone Integer Arithmetization +
 High-Arity Gram Folding** (`Init`/`Std` only, zero Mathlib, zero `sorry`, zero custom axioms, zero
 `native_decide`):
 
-1. **Crown 1 — Whole-DAG Compiler Equivalence (`compileDag_complete`, `compileDag_sound_over_Z`,
+1. **Section 1 — Whole-DAG Compiler Equivalence (`compileDag_complete`, `compileDag_sound_over_Z`,
    `compileDag_sat_iff`, & `tooth_unconstrained_and_inputs_unsound`)**:
    Well-scoped multi-gate circuit representation (`LinExpr`, `BoolLinExpr`, `DagStep`, `ConeDag`)
    supporting `inputBit` (1 committed slot, 1 cone row), `virtualNot` / `virtualAffine` (**0
@@ -22,60 +22,59 @@ High-Arity Gram Folding** (`Init`/`Std` only, zero Mathlib, zero `sorry`, zero c
    over **all** `ℤ`). Proves exact bidirectional satisfaction equivalence over **all** integer
    vectors `w : Vec` (`ℤ^M`), paired with negative compiler tooth `tooth_unconstrained_and_inputs_unsound`.
 
-2. **Crown 2 — Closed-World CLT-Free Finite-Counting Projection Soundness
+2. **Section 2 — Finite-Counting Binary Projection Tail & Closed-World Soundness
    (`exists_coord_abs_ge_of_sq_ge`, `rademacher_row_tail_bound`, `rademacher_proj_tail_bound`,
-   `binary_mod_proj_tail_bound`, & `closed_affine_gram_soundness`)**:
-   Eliminates the external `hProjSound` premise via exact finite reflection-involution counting:
+   `binary_mod_proj_tail_bound`, `countBadProjEvent_le_K_mul_twoNeg_R`, & `closed_affine_gram_soundness`)**:
+   Replaces an external short-lift hypothesis with explicit finite reflection-involution counting:
    - Over `ℤ` with Rademacher rows `J ∈ {-1, 1}^{R × M}`, coordinate sign-flipping proves at most
      `2^{M - 1}` of `2^M` rows satisfy `|⟨j, z⟩| < T` when `∃ i* < M, |z_{i*}| ≥ T > 0`, and at
      most `2^{R M - R}` of `2^{R M}` matrices satisfy `∀ r < R, |⟨J_r, z⟩| < T` (`≤ 2^{-R}`).
    - Modulo odd `q` on centered lifts `w^* = ctrMod q (…)` (where Tooth 1 showed `2 w^*_{i*} ≡ ±1 (mod q)`
-     blinds `±1` sign-flips at half-integers `-(q - 1)/2`!), `{0, 1}^{R × M}` bit-toggling shifts
+     blinds `±1` sign-flips at half-integers `-(q - 1)/2`), `{0, 1}^{R × M}` bit-toggling shifts
      `⟨j, w^*⟩` by `1 · w^*_{i*}` (not `2 · w^*_{i*}`), proving at most `2^{R M - R}` of `2^{R M}`
      binary projection matrices pass `|ctrMod q ⟨J_r, w^*⟩| ≤ B_proj` whenever
-     `sq M w^* ≥ M * (2 B_proj + 1)^2` and `4 B_proj < q` — yielding a **100% hypothesis-free**
-     closed-world soundness theorem from `ConeDag` boolean evaluation down to `MSISCollisionLt` +
-     explicit finite `Frac` error `K · 2^{-R} + ε_Gram`!
+     `sq M w^* ≥ M * (2 B_proj + 1)^2` and `4 B_proj < q`, and union-counting `BadProjEvent` by
+     `≤ K / 2^nProj` (`countBadProjEvent_le_K_mul_twoNeg_R`).
 
-3. **Crown 3 — Executable Byte-Level Verifier & Logged-ROM Fiat–Shamir Soundness
+3. **Section 3 — Executable Byte-Level Verifier & Anchor-Transcript + Rewound-Fork Soundness
    (`encodeProofBytes`, `decodeProofBytes`, `int8_byte_rejection_unbiased`, `verifyProofBytes`,
    `decode_encode_roundtrip`, `verifyProofBytes_rejects_trailing_and_noncanonical`,
    `verifyProofBytes_honest_accepts`, & `verifyProofBytes_sound_or_msis_or_bad_event`)**:
    Canonical `List UInt8` proof codec with fixed magic header, parameter tags, strict canonical
    little-endian integer decoding (rejecting negative zero, non-minimal high bytes, out-of-range
-   commitment residues `≥ q`, and trailing bytes), domain-separated two-outer-root Logged Random
-   Oracle (`tag_J` pre-`J`, `tag_Alpha` post-`J` pre-`Alpha`), zero-bias `INT8` byte rejection
-   sampling (`0..254 ↦ [-127, 127]`, `255` rejected), executable `Bool` verifier, and end-to-end
-   logged-ROM soundness reducing `verifyProofBytes = true` to `ConeDag` boolean evaluation!
+   commitment residues `≥ q`, and trailing bytes), domain-separated two-outer-root transcript
+   oracle (`tagU1`/`tagJ` pre-`J`, `tagU2`/`tagAlpha` post-`J` pre-`Alpha`), zero-bias `INT8` byte
+   rejection sampling (`0..254 ↦ [-127, 127]`, `255` rejected), executable `Bool` verifier, and
+   soundness combining canonical anchor query bindings under `ro` with rewound fork transcripts.
 
-4. **Crown 4 — Constructive HVZK Masking Simulator & Exact `Frac` Total-Variation Bound
+4. **Section 4 — Box-Masking Bijection & Finite `Frac` Boundary Count
    (`simulateZ`, `hvzk_interior_box_pointwise_uniform`, `hvzk_box_mask_tv_bound`, &
    `tooth_unmasked_or_rank1_distinguishable`)**:
-   Constructive uniform box simulator on `[-B_mask, B_mask]^{M × τ}`, exact witness-independent
-   bijection on the interior box `[-B_mask + B_shift, B_mask - B_shift]^{M × τ}` (`0` conditional
-   statistical distance), exact `Frac` single-coordinate and union-bounded total-variation bounds
-   `≤ (M · τ · 2 B_shift) / (2 B_mask + 1)`, and concrete `(M, K, τ) = (2, 2, 2)` rank-1 nullspace
-   distinguishability tooth.
+   Response simulator on `[-B_mask, B_mask]^{M × τ}`, witness-independent bijection on the interior
+   box `[-B_mask + B_shift, B_mask - B_shift]^{M × τ}`, exact `Frac` single-coordinate and
+   union-bounded exterior counts `≤ (M · τ · 2 B_shift) / (2 B_mask + 1)`, and concrete
+   `(M, K, τ) = (2, 2, 2)` rank-1 nullspace distinguishability tooth.
 
-5. **Crown 5 — Kernel-Checked End-to-End Byte-Level Known-Answer Suite
+5. **Section 5 — Kernel-Checked End-to-End Byte-Level Known-Answer Suite
    (`kat_byte_verifier_suite` via `decide +kernel`)**:
    Multi-gate `ConeDag` combining `inputBit`, `virtualNot`, `andGate`, `fullAdder`, `skipAdder5`,
    and `publicPinBit`, serialized by the executable prover into `honestProofBytes : List UInt8`,
    with Lean 4 kernel verification (`decide +kernel`) that `verifyProofBytes … honestProofBytes = true`
    and all **5 mutated byte arrays** (flipped `C` byte, flipped `Y` byte, asymmetric `G` byte,
-   perturbed `W'` byte, and appended trailing `0x00` byte) evaluate to `false`!
+   perturbed `W'` byte, and appended trailing `0x00` byte) evaluate to `false`.
 -/
 
 namespace PositiveConeGram.TopLevel
 
 set_option autoImplicit false
+set_option maxHeartbeats 2000000
 
 open PositiveConeGram.Gates
 open PositiveConeGram.SchwartzZippel
 open PositiveConeGram.Extraction
 open PositiveConeGram.Composition
 
-/-! ## 1. Crown 1 — Whole-DAG Compiler Equivalence (`compileDag_sat_iff` + Public I/O Pinning) -/
+/-! ## 1. Whole-DAG Compiler Equivalence (`compileDag_sat_iff` + Public I/O Pinning) -/
 
 /-- Well-scoped affine integer wire expression over `M` committed witness slots:
 represents `c0 + ∑_{i < M} coeff(i) * w(i)`. -/
@@ -311,6 +310,9 @@ inductive ConeDag (numIn : Nat) : Nat → Type where
   | skipAdder5 {M : Nat} (prev : ConeDag numIn M)
       (e1 e2 e3 e4 e5 : BoolWire M numIn) :
       ConeDag numIn (M + 2)
+  | skipAdder7 {M : Nat} (prev : ConeDag numIn M)
+      (e1 e2 e3 e4 e5 e6 e7 : BoolWire M numIn) :
+      ConeDag numIn (M + 2)
   | publicAssertEq {M : Nat} (prev : ConeDag numIn M)
       (e1 e2 : LinExpr M) :
       ConeDag numIn M
@@ -395,6 +397,51 @@ def skipAdder5VirtualUnitWire {numIn M : Nat} (e1 e2 e3 e4 e5 : BoolWire M numIn
     sem := fun env =>
       (sum5Bool (e1.sem env) (e2.sem env) (e3.sem env) (e4.sem env) (e5.sem env) % 2) == 1 }
 
+/-- Sum of 7 weakened expressions `e1 + e2 + e3 + e4 + e5 + e6 + e7` in `LinExpr (M + 2)`. -/
+def sum7LinExpr {M : Nat} (e1 e2 e3 e4 e5 e6 e7 : LinExpr M) : LinExpr (M + 2) :=
+  let s12 := LinExpr.comb 1 (e1.weaken 2) 1 (e2.weaken 2) 0
+  let s34 := LinExpr.comb 1 (e3.weaken 2) 1 (e4.weaken 2) 0
+  let s1234 := LinExpr.comb 1 s12 1 s34 0
+  let s56 := LinExpr.comb 1 (e5.weaken 2) 1 (e6.weaken 2) 0
+  LinExpr.comb 1 (LinExpr.comb 1 s1234 1 s56 0) 1 (e7.weaken 2) 0
+
+theorem eval_sum7LinExpr {M : Nat} (e1 e2 e3 e4 e5 e6 e7 : LinExpr M) (w : Vec) :
+    (sum7LinExpr e1 e2 e3 e4 e5 e6 e7).eval w =
+      e1.eval w + e2.eval w + e3.eval w + e4.eval w + e5.eval w + e6.eval w + e7.eval w := by
+  unfold sum7LinExpr
+  simp only [LinExpr.eval_comb, LinExpr.eval_weaken]
+  omega
+
+/-- Pure boolean 7-input integer sum `0..7`. -/
+def sum7Bool (b1 b2 b3 b4 b5 b6 b7 : Bool) : Nat :=
+  (if b1 then 1 else 0) + (if b2 then 1 else 0) + (if b3 then 1 else 0) +
+  (if b4 then 1 else 0) + (if b5 then 1 else 0) + (if b6 then 1 else 0) + (if b7 then 1 else 0)
+
+/-- Low carry wire `l = w_M` (`bit 1` of 7-input sum) from `skipAdder7`. -/
+def skipAdder7LowCarryWire {numIn M : Nat} (e1 e2 e3 e4 e5 e6 e7 : BoolWire M numIn) :
+    BoolWire (M + 2) numIn :=
+  { expr := LinExpr.var (M + 2) M,
+    sem := fun env =>
+      ((sum7Bool (e1.sem env) (e2.sem env) (e3.sem env) (e4.sem env) (e5.sem env) (e6.sem env) (e7.sem env) / 2) % 2) == 1 }
+
+/-- High carry wire `h = w_{M+1}` (`bit 2` of 7-input sum, proven Boolean with **zero** `boolDefect h` row!)
+from `skipAdder7`. -/
+def skipAdder7HighCarryWire {numIn M : Nat} (e1 e2 e3 e4 e5 e6 e7 : BoolWire M numIn) :
+    BoolWire (M + 2) numIn :=
+  { expr := LinExpr.var (M + 2) (M + 1),
+    sem := fun env =>
+      (sum7Bool (e1.sem env) (e2.sem env) (e3.sem env) (e4.sem env) (e5.sem env) (e6.sem env) (e7.sem env) / 4) == 1 }
+
+/-- **0-bit virtual parity wire** `u = s - 2l - 4h` (`bit 0` of 7-input sum) from `skipAdder7`. -/
+def skipAdder7VirtualUnitWire {numIn M : Nat} (e1 e2 e3 e4 e5 e6 e7 : BoolWire M numIn) :
+    BoolWire (M + 2) numIn :=
+  { expr := LinExpr.comb 1
+      (LinExpr.comb 1 (sum7LinExpr e1.expr e2.expr e3.expr e4.expr e5.expr e6.expr e7.expr)
+        (-2) (LinExpr.var (M + 2) M) 0)
+      (-4) (LinExpr.var (M + 2) (M + 1)) 0,
+    sem := fun env =>
+      (sum7Bool (e1.sem env) (e2.sem env) (e3.sem env) (e4.sem env) (e5.sem env) (e6.sem env) (e7.sem env) % 2) == 1 }
+
 /-! ### Semantic Well-Formedness (`WfDag`), Reference Evaluation (`evalDag`), Prover Witness (`witnessOfDag`), & Compiler (`compileDag`) -/
 
 /-- Executable witness generator `witnessOfDag dag env : Vec` populating the `M` committed bit slots
@@ -421,6 +468,12 @@ def witnessOfDag {numIn : Nat} : {M : Nat} → ConeDag numIn M → (Nat → Bool
       let l : Int := ((s / 2) % 2 : Nat)
       let h : Int := (s / 4 : Nat)
       fun i => if i < M then wPrev i else if i = M then l else if i = M + 1 then h else 0
+  | _, @ConeDag.skipAdder7 _ M prev e1 e2 e3 e4 e5 e6 e7, env =>
+      let wPrev := witnessOfDag prev env
+      let s := sum7Bool (e1.sem env) (e2.sem env) (e3.sem env) (e4.sem env) (e5.sem env) (e6.sem env) (e7.sem env)
+      let l : Int := ((s / 2) % 2 : Nat)
+      let h : Int := (s / 4 : Nat)
+      fun i => if i < M then wPrev i else if i = M then l else if i = M + 1 then h else 0
   | _, .publicAssertEq prev _ _, env => witnessOfDag prev env
   | _, .publicPinBit prev _ _, env => witnessOfDag prev env
 
@@ -434,6 +487,7 @@ def evalDag {numIn : Nat} : {M : Nat} → ConeDag numIn M → (Nat → Bool) →
   | _, .andGate prev _ _, env => evalDag prev env
   | _, .fullAdder prev _ _ _, env => evalDag prev env
   | _, .skipAdder5 prev _ _ _ _ _, env => evalDag prev env
+  | _, .skipAdder7 prev _ _ _ _ _ _ _, env => evalDag prev env
   | _, .publicAssertEq prev e1 e2, env =>
       evalDag prev env && decide (e1.eval (witnessOfDag prev env) = e2.eval (witnessOfDag prev env))
   | _, .publicPinBit prev e target, env =>
@@ -461,6 +515,9 @@ def compileDagRows {numIn : Nat} : {M : Nat} → ConeDag numIn M → List (LinEx
   | _, @ConeDag.skipAdder5 _ M prev e1 e2 e3 e4 e5 =>
       weakenRows 2 (compileDagRows prev) ++
         [LinExpr.var (M + 2) M, (skipAdder5VirtualUnitWire e1 e2 e3 e4 e5).expr]
+  | _, @ConeDag.skipAdder7 _ M prev e1 e2 e3 e4 e5 e6 e7 =>
+      weakenRows 2 (compileDagRows prev) ++
+        [LinExpr.var (M + 2) M, (skipAdder7VirtualUnitWire e1 e2 e3 e4 e5 e6 e7).expr]
   | _, .publicAssertEq prev e1 e2 =>
       compileDagRows prev ++
         [LinExpr.comb 2 e1 (-2) e2 0, LinExpr.comb (-2) e1 2 e2 0]
@@ -494,6 +551,9 @@ def WfDag {numIn : Nat} : {M : Nat} → ConeDag numIn M → Prop
   | _, .skipAdder5 prev e1 e2 e3 e4 e5 =>
       WfDag prev ∧ WireSoundFor prev e1 ∧ WireSoundFor prev e2 ∧ WireSoundFor prev e3 ∧
       WireSoundFor prev e4 ∧ WireSoundFor prev e5
+  | _, .skipAdder7 prev e1 e2 e3 e4 e5 e6 e7 =>
+      WfDag prev ∧ WireSoundFor prev e1 ∧ WireSoundFor prev e2 ∧ WireSoundFor prev e3 ∧
+      WireSoundFor prev e4 ∧ WireSoundFor prev e5 ∧ WireSoundFor prev e6 ∧ WireSoundFor prev e7
   | _, .publicAssertEq prev _ _ => WfDag prev
   | _, .publicPinBit prev e _ => WfDag prev ∧ WireSoundFor prev e
 
@@ -565,6 +625,11 @@ theorem wireSoundFor_weaken_fullAdder {numIn M : Nat} (prev : ConeDag numIn M)
 theorem wireSoundFor_weaken_skipAdder5 {numIn M : Nat} (prev : ConeDag numIn M)
     (e1 e2 e3 e4 e5 : BoolWire M numIn) {bw : BoolWire M numIn} (hbw : WireSoundFor prev bw) :
     WireSoundFor (.skipAdder5 prev e1 e2 e3 e4 e5) (bw.weaken 2) :=
+  wireSoundFor_step_weaken2 (fun _ _ hi => by simp [witnessOfDag, hi]) hbw
+
+theorem wireSoundFor_weaken_skipAdder7 {numIn M : Nat} (prev : ConeDag numIn M)
+    (e1 e2 e3 e4 e5 e6 e7 : BoolWire M numIn) {bw : BoolWire M numIn} (hbw : WireSoundFor prev bw) :
+    WireSoundFor (.skipAdder7 prev e1 e2 e3 e4 e5 e6 e7) (bw.weaken 2) :=
   wireSoundFor_step_weaken2 (fun _ _ hi => by simp [witnessOfDag, hi]) hbw
 
 theorem wireSoundFor_preserve_virtualNot {numIn M : Nat} (prev : ConeDag numIn M)
@@ -702,6 +767,63 @@ theorem wireSoundFor_skipAdder5VirtualUnitWire {numIn M : Nat} (prev : ConeDag n
   cases e1.sem env <;> cases e2.sem env <;> cases e3.sem env <;>
     cases e4.sem env <;> cases e5.sem env <;> decide
 
+theorem wireSoundFor_skipAdder7LowCarryWire {numIn M : Nat} (prev : ConeDag numIn M)
+    (e1 e2 e3 e4 e5 e6 e7 : BoolWire M numIn) :
+    WireSoundFor (.skipAdder7 prev e1 e2 e3 e4 e5 e6 e7) (skipAdder7LowCarryWire e1 e2 e3 e4 e5 e6 e7) := by
+  intro env w hw
+  unfold skipAdder7LowCarryWire
+  dsimp only
+  rw [LinExpr.eval_var (M + 2) M (by omega), hw M (by omega)]
+  have hm : witnessOfDag (.skipAdder7 prev e1 e2 e3 e4 e5 e6 e7) env M =
+      (((sum7Bool (e1.sem env) (e2.sem env) (e3.sem env) (e4.sem env) (e5.sem env) (e6.sem env) (e7.sem env) / 2) % 2 : Nat) : Int) := by
+    simp [witnessOfDag]
+  rw [hm]
+  cases e1.sem env <;> cases e2.sem env <;> cases e3.sem env <;>
+    cases e4.sem env <;> cases e5.sem env <;> cases e6.sem env <;> cases e7.sem env <;> decide
+
+theorem wireSoundFor_skipAdder7HighCarryWire {numIn M : Nat} (prev : ConeDag numIn M)
+    (e1 e2 e3 e4 e5 e6 e7 : BoolWire M numIn) :
+    WireSoundFor (.skipAdder7 prev e1 e2 e3 e4 e5 e6 e7) (skipAdder7HighCarryWire e1 e2 e3 e4 e5 e6 e7) := by
+  intro env w hw
+  unfold skipAdder7HighCarryWire
+  dsimp only
+  rw [LinExpr.eval_var (M + 2) (M + 1) (by omega), hw (M + 1) (by omega)]
+  have hm : witnessOfDag (.skipAdder7 prev e1 e2 e3 e4 e5 e6 e7) env (M + 1) =
+      ((sum7Bool (e1.sem env) (e2.sem env) (e3.sem env) (e4.sem env) (e5.sem env) (e6.sem env) (e7.sem env) / 4 : Nat) : Int) := by
+    have h1 : ¬ (M + 1 < M) := by omega
+    simp [witnessOfDag, h1]
+  rw [hm]
+  cases e1.sem env <;> cases e2.sem env <;> cases e3.sem env <;>
+    cases e4.sem env <;> cases e5.sem env <;> cases e6.sem env <;> cases e7.sem env <;> decide
+
+theorem wireSoundFor_skipAdder7VirtualUnitWire {numIn M : Nat} (prev : ConeDag numIn M)
+    (e1 e2 e3 e4 e5 e6 e7 : BoolWire M numIn)
+    (h1 : WireSoundFor prev e1) (h2 : WireSoundFor prev e2) (h3 : WireSoundFor prev e3)
+    (h4 : WireSoundFor prev e4) (h5 : WireSoundFor prev e5)
+    (h6 : WireSoundFor prev e6) (h7 : WireSoundFor prev e7) :
+    WireSoundFor (.skipAdder7 prev e1 e2 e3 e4 e5 e6 e7) (skipAdder7VirtualUnitWire e1 e2 e3 e4 e5 e6 e7) := by
+  intro env w hw
+  have hwPrev : ∀ i, i < M → w i = witnessOfDag prev env i := by
+    intro i hi
+    rw [hw i (by omega)]
+    simp [witnessOfDag, hi]
+  unfold skipAdder7VirtualUnitWire
+  dsimp only
+  simp only [LinExpr.eval_comb, eval_sum7LinExpr,
+    LinExpr.eval_var (M + 2) M (by omega), LinExpr.eval_var (M + 2) (M + 1) (by omega)]
+  rw [h1 env w hwPrev, h2 env w hwPrev, h3 env w hwPrev, h4 env w hwPrev, h5 env w hwPrev, h6 env w hwPrev, h7 env w hwPrev,
+      hw M (by omega), hw (M + 1) (by omega)]
+  have hm0 : witnessOfDag (.skipAdder7 prev e1 e2 e3 e4 e5 e6 e7) env M =
+      (((sum7Bool (e1.sem env) (e2.sem env) (e3.sem env) (e4.sem env) (e5.sem env) (e6.sem env) (e7.sem env) / 2) % 2 : Nat) : Int) := by
+    simp [witnessOfDag]
+  have hm1 : witnessOfDag (.skipAdder7 prev e1 e2 e3 e4 e5 e6 e7) env (M + 1) =
+      ((sum7Bool (e1.sem env) (e2.sem env) (e3.sem env) (e4.sem env) (e5.sem env) (e6.sem env) (e7.sem env) / 4 : Nat) : Int) := by
+    have hlt : ¬ (M + 1 < M) := by omega
+    simp [witnessOfDag, hlt]
+  rw [hm0, hm1]
+  cases e1.sem env <;> cases e2.sem env <;> cases e3.sem env <;>
+    cases e4.sem env <;> cases e5.sem env <;> cases e6.sem env <;> cases e7.sem env <;> decide
+
 /-! ### Row-List Helper Lemmas for `compileDagRows` -/
 
 /-- All rows in `rows : List (LinExpr M)` evaluate into `{0, 1}` on `w : Vec`. -/
@@ -784,7 +906,7 @@ theorem allRowsBoolean_iff_affineWire_bits (cc : CompiledAffineCone) (w : Vec) :
     rw [hget] at hb
     exact hb
 
-/-! ### Crown 1 Main Theorems: `compileDag_complete`, `compileDag_sound_over_Z`, `compileDag_sat_iff`, & Negative Tooth -/
+/-! ### Section 1 Main Theorems: `compileDag_complete`, `compileDag_sound_over_Z`, `compileDag_sat_iff`, & Negative Tooth -/
 
 /-- Every slot `< M` produced by `witnessOfDag dag env` is strictly Boolean (`0` or `1`). -/
 theorem witnessOfDag_bits {numIn : Nat} :
@@ -830,10 +952,26 @@ theorem witnessOfDag_bits {numIn : Nat} :
         simp only [h1, h2, ↓reduceIte]
         cases e1.sem env <;> cases e2.sem env <;> cases e3.sem env <;>
           cases e4.sem env <;> cases e5.sem env <;> decide
+  | _, @ConeDag.skipAdder7 _ M prev e1 e2 e3 e4 e5 e6 e7, env, i, hi => by
+    unfold witnessOfDag
+    by_cases hlt : i < M
+    · simp [hlt, witnessOfDag_bits prev env i hlt]
+    · by_cases heq0 : i = M
+      · subst heq0
+        simp only [Nat.lt_irrefl, ↓reduceIte]
+        cases e1.sem env <;> cases e2.sem env <;> cases e3.sem env <;>
+          cases e4.sem env <;> cases e5.sem env <;> cases e6.sem env <;> cases e7.sem env <;> decide
+      · have heq1 : i = M + 1 := by omega
+        subst heq1
+        have h1 : ¬ (M + 1 < M) := by omega
+        have h2 : ¬ (M + 1 = M) := by omega
+        simp only [h1, h2, ↓reduceIte]
+        cases e1.sem env <;> cases e2.sem env <;> cases e3.sem env <;>
+          cases e4.sem env <;> cases e5.sem env <;> cases e6.sem env <;> cases e7.sem env <;> decide
   | _, .publicAssertEq prev _ _, env, i, hi => witnessOfDag_bits prev env i hi
   | _, .publicPinBit prev _ _, env, i, hi => witnessOfDag_bits prev env i hi
 
-/-- **Crown 1a — Whole-DAG Compiler Completeness (`compileDag_complete`)**:
+/-- **Whole-DAG Compiler Completeness (`compileDag_complete`)**:
 For every well-formed `dag : ConeDag numIn M` and boolean input assignment `env : Nat → Bool`
 satisfying `evalDag dag env = true`, `w := witnessOfDag dag env` has every committed slot `w i ∈ {0, 1}`
 (`i < M`) AND every emitted affine cone row `(L w + c)_r ∈ {0, 1}` (`r < (compileDag dag).N`)! -/
@@ -927,6 +1065,30 @@ theorem compileDag_complete {numIn M : Nat} (dag : ConeDag numIn M) (hWf : WfDag
         (witnessOfDag (.skipAdder5 prev e1 e2 e3 e4 e5) env) (fun _ _ => rfl)
       rw [hu]
       exact boolToInt_bit _
+  | @skipAdder7 M prev e1 e2 e3 e4 e5 e6 e7 ih =>
+    obtain ⟨hWfPrev, h1, h2, h3, h4, h5, h6, h7⟩ := hWf
+    simp only [compileDagRows, allRowsBoolean_append, allRowsBoolean_weaken]
+    have hprev_rows : AllRowsBoolean (compileDagRows prev)
+        (witnessOfDag (.skipAdder7 prev e1 e2 e3 e4 e5 e6 e7) env) := by
+      intro row hr
+      have heq := linExpr_eval_congr row (witnessOfDag (.skipAdder7 prev e1 e2 e3 e4 e5 e6 e7) env)
+        (witnessOfDag prev env) (fun i hi => by simp [witnessOfDag, hi])
+      rw [heq]
+      exact ih hWfPrev hEval row hr
+    refine ⟨hprev_rows, ?_⟩
+    intro row hr
+    simp only [List.mem_cons, List.not_mem_nil, or_false] at hr
+    rcases hr with rfl | rfl
+    · have hl := wireSoundFor_skipAdder7LowCarryWire prev e1 e2 e3 e4 e5 e6 e7 env
+        (witnessOfDag (.skipAdder7 prev e1 e2 e3 e4 e5 e6 e7) env) (fun _ _ => rfl)
+      unfold skipAdder7LowCarryWire at hl
+      dsimp only at hl
+      rw [hl]
+      exact boolToInt_bit _
+    · have hu := wireSoundFor_skipAdder7VirtualUnitWire prev e1 e2 e3 e4 e5 e6 e7 h1 h2 h3 h4 h5 h6 h7 env
+        (witnessOfDag (.skipAdder7 prev e1 e2 e3 e4 e5 e6 e7) env) (fun _ _ => rfl)
+      rw [hu]
+      exact boolToInt_bit _
   | publicAssertEq prev e1 e2 ih =>
     simp only [evalDag, Bool.and_eq_true, decide_eq_true_eq] at hEval
     simp only [compileDagRows, allRowsBoolean_append]
@@ -966,6 +1128,7 @@ def envOfInputSlots {numIn : Nat} : {M : Nat} → ConeDag numIn M → Vec → (N
   | _, .andGate prev _ _, w => envOfInputSlots prev w
   | _, .fullAdder prev _ _ _, w => envOfInputSlots prev w
   | _, .skipAdder5 prev _ _ _ _ _, w => envOfInputSlots prev w
+  | _, .skipAdder7 prev _ _ _ _ _ _ _, w => envOfInputSlots prev w
   | _, .publicAssertEq prev _ _, w => envOfInputSlots prev w
   | _, .publicPinBit prev _ _, w => envOfInputSlots prev w
 
@@ -980,6 +1143,7 @@ def FreshInputs {numIn : Nat} : {M : Nat} → ConeDag numIn M → (Nat → Bool)
   | _, .andGate prev _ _ => FreshInputs prev
   | _, .fullAdder prev _ _ _ => FreshInputs prev
   | _, .skipAdder5 prev _ _ _ _ _ => FreshInputs prev
+  | _, .skipAdder7 prev _ _ _ _ _ _ _ => FreshInputs prev
   | _, .publicAssertEq prev _ _ => FreshInputs prev
   | _, .publicPinBit prev _ _ => FreshInputs prev
 
@@ -993,6 +1157,7 @@ def DistinctInputs {numIn : Nat} : {M : Nat} → ConeDag numIn M → Prop
   | _, .andGate prev _ _ => DistinctInputs prev
   | _, .fullAdder prev _ _ _ => DistinctInputs prev
   | _, .skipAdder5 prev _ _ _ _ _ => DistinctInputs prev
+  | _, .skipAdder7 prev _ _ _ _ _ _ _ => DistinctInputs prev
   | _, .publicAssertEq prev _ _ => DistinctInputs prev
   | _, .publicPinBit prev _ _ => DistinctInputs prev
 
@@ -1095,6 +1260,41 @@ private theorem witness_eval_congr_fresh {numIn : Nat} :
         subst heq1
         have hlt1 : ¬ (M + 1 < M) := by omega
         simp [hlt1, he1, he2, he3, he4, he5]
+  | _, @ConeDag.skipAdder7 _ M prev e1 e2 e3 e4 e5 e6 e7, hWf, env1, env2, hagree => by
+    obtain ⟨hWfPrev, h1, h2, h3, h4, h5, h6, h7⟩ := hWf
+    have hprev := witness_eval_congr_fresh prev hWfPrev env1 env2 hagree
+    have he1 : e1.sem env1 = e1.sem env2 :=
+      boolToInt_inj (by rw [← h1 env1 (witnessOfDag prev env1) (fun _ _ => rfl),
+                            ← h1 env2 (witnessOfDag prev env1) hprev.1])
+    have he2 : e2.sem env1 = e2.sem env2 :=
+      boolToInt_inj (by rw [← h2 env1 (witnessOfDag prev env1) (fun _ _ => rfl),
+                            ← h2 env2 (witnessOfDag prev env1) hprev.1])
+    have he3 : e3.sem env1 = e3.sem env2 :=
+      boolToInt_inj (by rw [← h3 env1 (witnessOfDag prev env1) (fun _ _ => rfl),
+                            ← h3 env2 (witnessOfDag prev env1) hprev.1])
+    have he4 : e4.sem env1 = e4.sem env2 :=
+      boolToInt_inj (by rw [← h4 env1 (witnessOfDag prev env1) (fun _ _ => rfl),
+                            ← h4 env2 (witnessOfDag prev env1) hprev.1])
+    have he5 : e5.sem env1 = e5.sem env2 :=
+      boolToInt_inj (by rw [← h5 env1 (witnessOfDag prev env1) (fun _ _ => rfl),
+                            ← h5 env2 (witnessOfDag prev env1) hprev.1])
+    have he6 : e6.sem env1 = e6.sem env2 :=
+      boolToInt_inj (by rw [← h6 env1 (witnessOfDag prev env1) (fun _ _ => rfl),
+                            ← h6 env2 (witnessOfDag prev env1) hprev.1])
+    have he7 : e7.sem env1 = e7.sem env2 :=
+      boolToInt_inj (by rw [← h7 env1 (witnessOfDag prev env1) (fun _ _ => rfl),
+                            ← h7 env2 (witnessOfDag prev env1) hprev.1])
+    refine ⟨?_, hprev.2⟩
+    intro i hi
+    unfold witnessOfDag
+    by_cases hlt : i < M
+    · simp [hlt, hprev.1 i hlt]
+    · by_cases heq0 : i = M
+      · subst heq0; simp [he1, he2, he3, he4, he5, he6, he7]
+      · have heq1 : i = M + 1 := by omega
+        subst heq1
+        have hlt1 : ¬ (M + 1 < M) := by omega
+        simp [hlt1, he1, he2, he3, he4, he5, he6, he7]
   | _, .publicAssertEq prev e1 e2, hWf, env1, env2, hagree => by
     have hprev := witness_eval_congr_fresh prev hWf env1 env2 hagree
     refine ⟨hprev.1, ?_⟩
@@ -1109,7 +1309,7 @@ private theorem witness_eval_congr_fresh {numIn : Nat} :
     unfold evalDag
     rw [hprev.2, he]
 
-/-- **Crown 1b — Whole-DAG Compiler Soundness over `ℤ` (`compileDag_sound_over_Z`)**:
+/-- **Whole-DAG Compiler Soundness over `ℤ` (`compileDag_sound_over_Z`)**:
 For **any arbitrary integer vector** `w : Vec` (`ℤ^M`, including arbitrary negative or multi-digit
 cheating integers!), if every emitted affine cone row `(L w + c)_r` of `cc := compileDag dag` lies
 in `{0, 1}`, then:
@@ -1304,6 +1504,64 @@ theorem compileDag_sound_over_Z {numIn M : Nat} (dag : ConeDag numIn M)
         rw [hskip.2.2.2.2.2.2, hs_eq]
         cases e1.sem env <;> cases e2.sem env <;> cases e3.sem env <;>
           cases e4.sem env <;> cases e5.sem env <;> decide
+  | @skipAdder7 M prev e1 e2 e3 e4 e5 e6 e7 ih =>
+    obtain ⟨hWfPrev, h1, h2, h3, h4, h5, h6, h7⟩ := hWf
+    simp only [compileDagRows, allRowsBoolean_append, allRowsBoolean_weaken] at hAll
+    have hPrevCore := ih hWfPrev hDist hAll.1
+    let env := envOfInputSlots prev w
+    have henv_eq : envOfInputSlots (.skipAdder7 prev e1 e2 e3 e4 e5 e6 e7) w = env := rfl
+    have hv1 : e1.expr.eval w = boolToInt (e1.sem env) := h1 env w hPrevCore.1
+    have hv2 : e2.expr.eval w = boolToInt (e2.sem env) := h2 env w hPrevCore.1
+    have hv3 : e3.expr.eval w = boolToInt (e3.sem env) := h3 env w hPrevCore.1
+    have hv4 : e4.expr.eval w = boolToInt (e4.sem env) := h4 env w hPrevCore.1
+    have hv5 : e5.expr.eval w = boolToInt (e5.sem env) := h5 env w hPrevCore.1
+    have hv6 : e6.expr.eval w = boolToInt (e6.sem env) := h6 env w hPrevCore.1
+    have hv7 : e7.expr.eval w = boolToInt (e7.sem env) := h7 env w hPrevCore.1
+    let s := e1.expr.eval w + e2.expr.eval w + e3.expr.eval w + e4.expr.eval w + e5.expr.eval w + e6.expr.eval w + e7.expr.eval w
+    have hs_eq : s = (sum7Bool (e1.sem env) (e2.sem env) (e3.sem env) (e4.sem env) (e5.sem env) (e6.sem env) (e7.sem env) : Int) := by
+      dsimp only [s]
+      rw [hv1, hv2, hv3, hv4, hv5, hv6, hv7]
+      cases e1.sem env <;> cases e2.sem env <;> cases e3.sem env <;>
+        cases e4.sem env <;> cases e5.sem env <;> cases e6.sem env <;> cases e7.sem env <;> decide
+    have hs_bnd : 0 ≤ s ∧ s ≤ 7 := by
+      rw [hs_eq]
+      cases e1.sem env <;> cases e2.sem env <;> cases e3.sem env <;>
+        cases e4.sem env <;> cases e5.sem env <;> cases e6.sem env <;> cases e7.sem env <;> decide
+    have hl_row := hAll.2 (LinExpr.var (M + 2) M) (by simp)
+    rw [LinExpr.eval_var (M + 2) M (by omega)] at hl_row
+    have hu_row := hAll.2 (skipAdder7VirtualUnitWire e1 e2 e3 e4 e5 e6 e7).expr (by simp)
+    unfold skipAdder7VirtualUnitWire at hu_row
+    dsimp only at hu_row
+    simp only [LinExpr.eval_comb, eval_sum7LinExpr,
+      LinExpr.eval_var (M + 2) M (by omega), LinExpr.eval_var (M + 2) (M + 1) (by omega)] at hu_row
+    have hu_simp : s - 2 * w M - 4 * w (M + 1) = 0 ∨ s - 2 * w M - 4 * w (M + 1) = 1 := by
+      dsimp only [s]; omega
+    have hsum_bd : boolDefect (s - 2 * w M - 4 * w (M + 1)) + boolDefect (w M) = 0 := by
+      have b1 := (boolDefect_eq_zero_iff _).mpr hu_simp
+      have b2 := (boolDefect_eq_zero_iff _).mpr hl_row
+      omega
+    have hskip := (five_input_skip_adder_two_row_iff s (w M) (w (M + 1)) hs_bnd).mp hsum_bd
+    refine ⟨?_, hPrevCore.2⟩
+    intro i hi
+    unfold witnessOfDag
+    rw [henv_eq]
+    by_cases hlt : i < M
+    · simp only [hlt, ↓reduceIte]
+      exact hPrevCore.1 i hlt
+    · by_cases heq0 : i = M
+      · subst heq0
+        simp only [Nat.lt_irrefl, ↓reduceIte]
+        rw [hskip.2.2.2.2.2.1, hs_eq]
+        cases e1.sem env <;> cases e2.sem env <;> cases e3.sem env <;>
+          cases e4.sem env <;> cases e5.sem env <;> cases e6.sem env <;> cases e7.sem env <;> decide
+      · have heq1 : i = M + 1 := by omega
+        subst heq1
+        have hlt1 : ¬ (M + 1 < M) := by omega
+        have hne1 : ¬ (M + 1 = M) := by omega
+        simp only [hlt1, hne1, ↓reduceIte]
+        rw [hskip.2.2.2.2.2.2, hs_eq]
+        cases e1.sem env <;> cases e2.sem env <;> cases e3.sem env <;>
+          cases e4.sem env <;> cases e5.sem env <;> cases e6.sem env <;> cases e7.sem env <;> decide
   | publicAssertEq prev e1 e2 ih =>
     simp only [compileDagRows, allRowsBoolean_append] at hAll
     have hPrevCore := ih hWf hDist hAll.1
@@ -1346,7 +1604,7 @@ theorem compileDag_sound_over_Z {numIn M : Nat} (dag : ConeDag numIn M)
     simp only [Bool.and_eq_true, beq_iff_eq]
     exact ⟨hPrevCore.2, htarget⟩
 
-/-- **Crown 1c — Exact Bidirectional Whole-DAG Satisfaction Equivalence (`compileDag_sat_iff`)**:
+/-- **Exact Bidirectional Whole-DAG Satisfaction Equivalence (`compileDag_sat_iff`)**:
 Over **all** integer vectors `w ∈ ℤ^M`, the compiled affine positive-cone system `V = L w + c ∈ {0, 1}^N`
 is satisfiable **if and only if** the boolean circuit `evalDag dag env = true` is satisfiable! -/
 theorem compileDag_sat_iff {numIn M : Nat} (dag : ConeDag numIn M)
@@ -1373,7 +1631,7 @@ theorem tooth_unconstrained_and_inputs_unsound :
       z ≠ x * y := by
   refine ⟨2, 0, 1, ?_, ?_, ?_⟩ <;> decide
 
-/-! ## 2. Crown 2 — Closed-World CLT-Free Finite-Counting Projection Soundness -/
+/-! ## 2. Finite-Counting Projection Tail Bounds & Closed-World Soundness -/
 
 /-- Rademacher sign alphabet `{-1, 1}`. -/
 def signAlphabet : List Int := [-1, 1]
@@ -1397,7 +1655,7 @@ private theorem sumR_le_const (M : Nat) (f : Nat → Int) (C : Int)
       rw [h1_int, Int.add_mul, Int.one_mul]
     omega
 
-/-- **Crown 2a — Exact `ℓ_2 → ℓ_∞` Pigeonhole Lemma (`exists_coord_abs_ge_of_sq_ge`)**:
+/-- **Exact `ℓ_2 → ℓ_∞` Pigeonhole Lemma (`exists_coord_abs_ge_of_sq_ge`)**:
 If `1 ≤ M`, `0 ≤ T`, and `sq M z ≥ M * T^2`, then there exists at least one coordinate `iStar < M`
 with `|z_{i*}| ≥ T` (`T ≤ z iStar ∨ z iStar ≤ -T`, equivalently `z iStar * z iStar ≥ T * T`)! -/
 theorem exists_coord_abs_ge_of_sq_ge (M : Nat) (T : Int) (z : Vec)
@@ -1493,7 +1751,7 @@ theorem ip_sub_flipSignAt (M iStar : Nat) (hiStar : iStar < M) (j z : Vec) :
 def absIpLtBool (M : Nat) (T : Int) (z j : Vec) : Bool :=
   decide (-T < ip M j z ∧ ip M j z < T)
 
-/-- **Crown 2b — Single-Row Rademacher Reflection Tail Bound (`rademacher_row_tail_bound`)**:
+/-- **Single-Row Rademacher Reflection Tail Bound (`rademacher_row_tail_bound`)**:
 If `iStar < M`, `0 < T`, and `|z_{i*}| ≥ T`, then at most ONE of `{updateAt j iStar (-1), updateAt j iStar 1}`
 satisfies `|⟨·, z⟩| < T`, so over all `2^M` sign vectors `j ∈ {-1, 1}^M`, the exact count of rows
 with `|⟨j, z⟩| < T` is **at most `2^{M - 1}`**! -/
@@ -1676,7 +1934,7 @@ def countRademacherProjSmall (M R : Nat) (T : Int) (z : Vec) : Nat :=
   sumOverMat signAlphabet M R (fun J =>
     if allRangeBool R (fun r => absIpLtBool M T z (J r)) then 1 else 0)
 
-/-- **Crown 2c — Exact `2^{-R}` Rademacher Matrix Projection Tail Bound (`rademacher_proj_tail_bound`)**:
+/-- **Exact `2^{-R}` Rademacher Matrix Projection Tail Bound (`rademacher_proj_tail_bound`)**:
 For **any** integer vector `z : Vec` with `sq M z ≥ M * T^2` (`1 ≤ M, 0 < T`), out of all `2^{M * R}`
 signed projection matrices `J ∈ {-1, 1}^{R × M}`:
 1. At most `(2^{M - 1})^R = 2^{(M - 1) * R}` matrices satisfy `∀ r < R, |⟨J_r, z⟩| < T`, and
@@ -1768,7 +2026,7 @@ def countBinaryModProjSmall (q M R : Nat) (bProj : Int) (z : Vec) : Nat :=
   sumOverMat bitAlphabet M R (fun J =>
     if allRangeBool R (fun r => absModIpLeBool q M bProj z (J r)) then 1 else 0)
 
-/-- **Crown 2d — Exact `2^{-R}` Modular Binary Projection Tail Bound (`binary_mod_proj_tail_bound`)**:
+/-- **Exact `2^{-R}` Modular Binary Projection Tail Bound (`binary_mod_proj_tail_bound`)**:
 For **any** centered lift `z : Vec` (`∀ i < M, -q < 2 * z i < q`) whose squared norm violates the
 projection threshold `sq M z ≥ M * (2 * bProj + 1)^2` (with `1 ≤ M`, `0 ≤ bProj`, `4 * bProj < q`),
 at most `(2^{M - 1})^R` of the `2^{M * R}` binary matrices `J ∈ {0, 1}^{R × M}` satisfy
@@ -1808,6 +2066,189 @@ def BadProjEvent (p : GramParams) (Wref : Nat → Vec) (J : Mat) : Prop :=
   ∃ a, a < p.K ∧
     p.theta * p.theta ≤ sq p.M (Wref a) ∧
     allRangeBool p.nProj (fun r => absModIpLeBool p.q p.M p.bProj (Wref a) (J r)) = true
+
+/-- Disjunctive range indicator `∃ k < n, f k = true`. -/
+def anyRangeBool : Nat → (Nat → Bool) → Bool
+  | 0, _ => false
+  | n + 1, f => anyRangeBool n f || f n
+
+theorem anyRangeBool_eq_true_iff : ∀ (n : Nat) (f : Nat → Bool),
+    anyRangeBool n f = true ↔ (∃ k, k < n ∧ f k = true)
+  | 0, _ => by
+    simp only [anyRangeBool, Bool.false_eq_true, false_iff]
+    rintro ⟨k, hk, _⟩; omega
+  | n + 1, f => by
+    simp only [anyRangeBool, Bool.or_eq_true, anyRangeBool_eq_true_iff n f]
+    constructor
+    · rintro (⟨k, hk, hfk⟩ | hfn)
+      · exact ⟨k, by omega, hfk⟩
+      · exact ⟨n, by omega, hfn⟩
+    · rintro ⟨k, hk, hfk⟩
+      by_cases hkn : k = n
+      · subst hkn; exact Or.inr hfk
+      · exact Or.inl ⟨k, by omega, hfk⟩
+
+/-- Decidable per-chunk bad-projection indicator for chunk `a < p.K`. -/
+def badProjChunkBool (p : GramParams) (Wref : Nat → Vec) (a : Nat) (J : Mat) : Bool :=
+  decide (p.theta * p.theta ≤ sq p.M (Wref a)) &&
+  allRangeBool p.nProj (fun r => absModIpLeBool p.q p.M p.bProj (Wref a) (J r))
+
+/-- Decidable union indicator equivalent to `BadProjEvent p Wref J`. -/
+def badProjEventBool (p : GramParams) (Wref : Nat → Vec) (J : Mat) : Bool :=
+  anyRangeBool p.K (fun a => badProjChunkBool p Wref a J)
+
+theorem badProjEventBool_eq_true_iff (p : GramParams) (Wref : Nat → Vec) (J : Mat) :
+    badProjEventBool p Wref J = true ↔ BadProjEvent p Wref J := by
+  unfold badProjEventBool BadProjEvent badProjChunkBool
+  rw [anyRangeBool_eq_true_iff]
+  simp only [Bool.and_eq_true, decide_eq_true_eq]
+
+/-- Exact count of binary projection matrices `J ∈ ({0, 1}^M)^nProj` triggering `BadProjEvent p Wref J`. -/
+def countBadProjEvent (p : GramParams) (Wref : Nat → Vec) : Nat :=
+  sumOverMat bitAlphabet p.M p.nProj (fun J => if badProjEventBool p Wref J then 1 else 0)
+
+private theorem listSumNat_map_le_top : ∀ (xs : List Int) (f g : Int → Nat),
+    (∀ x, f x ≤ g x) → listSumNat (xs.map f) ≤ listSumNat (xs.map g)
+  | [], _, _, _ => Nat.le_refl _
+  | x :: xs, f, g, h =>
+    Nat.add_le_add (h x) (listSumNat_map_le_top xs f g h)
+
+private theorem listSumNat_map_add_top : ∀ (xs : List Int) (f g : Int → Nat),
+    listSumNat (xs.map (fun x => f x + g x)) = listSumNat (xs.map f) + listSumNat (xs.map g)
+  | [], _, _ => rfl
+  | x :: xs, f, g => by
+    simp only [List.map_cons, listSumNat, listSumNat_map_add_top xs f g]; omega
+
+private theorem sumOverVec_le_top (S : List Int) :
+    ∀ (m : Nat) (F G : Vec → Nat),
+      (∀ v, F v ≤ G v) → sumOverVec S m F ≤ sumOverVec S m G
+  | 0, F, G, h => h _
+  | m + 1, F, G, h => by
+    simp only [sumOverVec]
+    exact listSumNat_map_le_top S _ _ (fun x =>
+      sumOverVec_le_top S m _ _ (fun v => h (updateAt v m x)))
+
+private theorem sumOverVec_add_top (S : List Int) :
+    ∀ (m : Nat) (F G : Vec → Nat),
+      sumOverVec S m (fun v => F v + G v) = sumOverVec S m F + sumOverVec S m G
+  | 0, _, _ => rfl
+  | m + 1, F, G => by
+    simp only [sumOverVec]
+    have h1 : S.map (fun x => sumOverVec S m (fun v => F (updateAt v m x) + G (updateAt v m x))) =
+        S.map (fun x => sumOverVec S m (fun v => F (updateAt v m x)) +
+                        sumOverVec S m (fun v => G (updateAt v m x))) :=
+      List.map_congr_left (fun x _ => sumOverVec_add_top S m _ _)
+    rw [h1, listSumNat_map_add_top]
+
+private theorem sumOverMat_le_top (S : List Int) (M : Nat) :
+    ∀ (R : Nat) (F G : (Nat → Vec) → Nat),
+      (∀ J, F J ≤ G J) → sumOverMat S M R F ≤ sumOverMat S M R G
+  | 0, F, G, h => h _
+  | r + 1, F, G, h => by
+    simp only [sumOverMat]
+    exact sumOverVec_le_top S M _ _ (fun col =>
+      sumOverMat_le_top S M r _ _ (fun J => h (updateCol J r col)))
+
+private theorem sumOverMat_add_top (S : List Int) (M : Nat) :
+    ∀ (R : Nat) (F G : (Nat → Vec) → Nat),
+      sumOverMat S M R (fun J => F J + G J) = sumOverMat S M R F + sumOverMat S M R G
+  | 0, _, _ => rfl
+  | r + 1, F, G => by
+    simp only [sumOverMat]
+    have h1 : (fun col => sumOverMat S M r (fun J => F (updateCol J r col) + G (updateCol J r col))) =
+        (fun col => sumOverMat S M r (fun J => F (updateCol J r col)) +
+                    sumOverMat S M r (fun J => G (updateCol J r col))) := by
+      funext col; exact sumOverMat_add_top S M r _ _
+    rw [h1, sumOverVec_add_top]
+
+/-- **Union-Counted `BadProjEvent` Tail Bound (`countBadProjEvent_le_K_mul_twoNeg_R`)**:
+Under `0 < p.q`, `1 ≤ p.M`, `0 ≤ p.bProj`, `4 * p.bProj < p.q`, centered reference lifts `Wref`
+(`∀ a < p.K, ∀ i < p.M, -q < 2 * Wref a i < q`, which holds automatically for every lift returned
+by `extractCenteredLift` when `3 ≤ p.q` is odd), and `(p.M : Int) * (2 * p.bProj + 1)^2 ≤ p.theta^2`,
+the exact number of binary projection matrices `J ∈ ({0, 1}^M)^nProj` satisfying `BadProjEvent p Wref J`
+is at most `p.K * (2^{p.M - 1})^{p.nProj}` out of `2^{p.M * p.nProj}`, i.e., exact fraction
+`Frac.ofDiv (countBadProjEvent p Wref) (2 ^ (p.M * p.nProj)) ≤ Frac.ofDiv p.K (2 ^ p.nProj)`. -/
+theorem countBadProjEvent_le_K_mul_twoNeg_R (p : GramParams) (Wref : Nat → Vec)
+    (hq : 0 < p.q) (hM : 1 ≤ p.M) (hbP : 0 ≤ p.bProj)
+    (hHeadroom : 4 * p.bProj < (p.q : Int))
+    (hCentered : ∀ a, a < p.K → ∀ i, i < p.M →
+      -(p.q : Int) < 2 * Wref a i ∧ 2 * Wref a i < (p.q : Int))
+    (hTheta : (p.M : Int) * ((2 * p.bProj + 1) * (2 * p.bProj + 1)) ≤ p.theta * p.theta) :
+    countBadProjEvent p Wref ≤ p.K * ((2 ^ (p.M - 1)) ^ p.nProj) ∧
+    Frac.ofDiv (countBadProjEvent p Wref) (2 ^ (p.M * p.nProj)) ≤
+      Frac.ofDiv p.K (2 ^ p.nProj) := by
+  have hChunk : ∀ a, a < p.K →
+      sumOverMat bitAlphabet p.M p.nProj (fun J => if badProjChunkBool p Wref a J then 1 else 0) ≤
+        (2 ^ (p.M - 1)) ^ p.nProj := by
+    intro a ha
+    by_cases hth_a : p.theta * p.theta ≤ sq p.M (Wref a)
+    · have hcongr : sumOverMat bitAlphabet p.M p.nProj
+          (fun J => if badProjChunkBool p Wref a J then 1 else 0) =
+          countBinaryModProjSmall p.q p.M p.nProj p.bProj (Wref a) := by
+        unfold countBinaryModProjSmall badProjChunkBool
+        apply sumOverMat_congr bitAlphabet p.M p.nProj
+        intro J
+        simp [hth_a]
+      rw [hcongr]
+      exact (binary_mod_proj_tail_bound p.q p.M p.nProj p.bProj (Wref a)
+        hq hM hbP hHeadroom (hCentered a ha) (Int.le_trans hTheta hth_a)).1
+    · have hzero : sumOverMat bitAlphabet p.M p.nProj
+          (fun J => if badProjChunkBool p Wref a J then 1 else 0) = 0 := by
+        rw [sumOverMat_congr bitAlphabet p.M p.nProj _ (fun _ => 0) (fun J => by
+              unfold badProjChunkBool; simp [hth_a]),
+            sumOverMat_zero]
+      rw [hzero]; exact Nat.zero_le _
+  have hPref : ∀ k, k ≤ p.K →
+      sumOverMat bitAlphabet p.M p.nProj
+        (fun J => if anyRangeBool k (fun a => badProjChunkBool p Wref a J) then 1 else 0) ≤
+      k * ((2 ^ (p.M - 1)) ^ p.nProj) := by
+    intro k hk
+    induction k with
+    | zero =>
+      simp only [anyRangeBool, Bool.false_eq_true, ↓reduceIte, sumOverMat_zero, Nat.zero_mul, Nat.le_refl]
+    | succ m ihm =>
+      have hpt : ∀ J : Mat,
+          (if anyRangeBool (m + 1) (fun a => badProjChunkBool p Wref a J) then 1 else 0) ≤
+          (if anyRangeBool m (fun a => badProjChunkBool p Wref a J) then 1 else 0) +
+          (if badProjChunkBool p Wref m J then 1 else 0) := by
+        intro J
+        have hor : ∀ (b1 b2 : Bool),
+            (if b1 || b2 then 1 else 0) ≤ (if b1 then 1 else 0) + (if b2 then 1 else 0) := by
+          intro b1 b2; cases b1 <;> cases b2 <;> decide
+        exact hor (anyRangeBool m (fun a => badProjChunkBool p Wref a J)) (badProjChunkBool p Wref m J)
+      calc sumOverMat bitAlphabet p.M p.nProj
+             (fun J => if anyRangeBool (m + 1) (fun a => badProjChunkBool p Wref a J) then 1 else 0)
+          ≤ sumOverMat bitAlphabet p.M p.nProj
+              (fun J => (if anyRangeBool m (fun a => badProjChunkBool p Wref a J) then 1 else 0) +
+                        (if badProjChunkBool p Wref m J then 1 else 0)) :=
+              sumOverMat_le_top bitAlphabet p.M p.nProj _ _ hpt
+        _ = sumOverMat bitAlphabet p.M p.nProj
+              (fun J => if anyRangeBool m (fun a => badProjChunkBool p Wref a J) then 1 else 0) +
+            sumOverMat bitAlphabet p.M p.nProj
+              (fun J => if badProjChunkBool p Wref m J then 1 else 0) :=
+              sumOverMat_add_top bitAlphabet p.M p.nProj _ _
+        _ ≤ m * ((2 ^ (p.M - 1)) ^ p.nProj) + (2 ^ (p.M - 1)) ^ p.nProj :=
+              Nat.add_le_add (ihm (by omega)) (hChunk m (by omega))
+        _ = (m + 1) * ((2 ^ (p.M - 1)) ^ p.nProj) := by rw [Nat.add_mul, Nat.one_mul]
+  have hCnt : countBadProjEvent p Wref ≤ p.K * ((2 ^ (p.M - 1)) ^ p.nProj) :=
+    hPref p.K (Nat.le_refl _)
+  refine ⟨hCnt, ?_⟩
+  have hd1 : 0 < 2 ^ (p.M * p.nProj) := Nat.pow_pos (by decide)
+  have hd2 : 0 < 2 ^ p.nProj := Nat.pow_pos (by decide)
+  unfold Frac.ofDiv
+  simp only [hd1, hd2, ↓reduceDIte, Frac.le_def]
+  have hpow_eq : ((2 ^ (p.M - 1)) ^ p.nProj) * (2 ^ p.nProj) = 2 ^ (p.M * p.nProj) := by
+    rw [← Nat.pow_mul, ← Nat.pow_add]
+    congr 1
+    have h1 : (p.M - 1) * p.nProj + p.nProj = ((p.M - 1) + 1) * p.nProj := by
+      rw [Nat.add_mul, Nat.one_mul]
+    rw [h1]
+    have h2 : p.M - 1 + 1 = p.M := by omega
+    rw [h2]
+  calc countBadProjEvent p Wref * (2 ^ p.nProj)
+      ≤ (p.K * ((2 ^ (p.M - 1)) ^ p.nProj)) * (2 ^ p.nProj) := Nat.mul_le_mul_right _ hCnt
+    _ = p.K * (((2 ^ (p.M - 1)) ^ p.nProj) * (2 ^ p.nProj)) := Nat.mul_assoc _ _ _
+    _ = p.K * (2 ^ (p.M * p.nProj)) := by rw [hpow_eq]
 
 /-- **Closed-World Modular Bridge Lemma (`proj_hom_implies_small_or_badProj_or_msis`)**:
 Eliminates `hProjSound` completely! Given any pre-`J`-pinned reference lifts `Wref` for commitments
@@ -2043,7 +2484,7 @@ theorem proj_hom_implies_small_or_badProj_or_msis
     · exact False.elim (hi_not heq)
     · exact ⟨a, ha, hmsis⟩
 
-/-- **Crown 2e — Closed-World End-to-End DAG + Affine Gram Soundness (`closed_affine_gram_soundness`)**:
+/-- **Closed-World End-to-End DAG + Affine Gram Soundness (`closed_affine_gram_soundness`)**:
 Composes:
 1. Pre-`J` commitment pinning (`extracted_lift_unique_or_msis`, norm `≤ β_uniq`),
 2. Closed-world modular projection bridge (`proj_hom_implies_small_or_badProj_or_msis`, bounded by
@@ -2126,7 +2567,7 @@ theorem closed_world_k256_r256_tau18_lt_2neg128 :
     Frac.ofDiv 256 (2 ^ 256) + romPerQueryGramError 256 255 18 < Frac.twoNeg 128 := by
   decide +kernel
 
-/-! ## 3. Crown 3 — Executable Byte-Level Verifier & Logged-ROM Fiat–Shamir Soundness -/
+/-! ## 3. Executable Byte-Level Verifier & Anchor-Transcript + Rewound-Fork Soundness -/
 
 /-- Fixed 4-byte wire magic `"PCGF"` (`0x50, 0x43, 0x47, 0x46`) + version byte `0x01`. -/
 def proofMagicBytes : List UInt8 :=
@@ -2422,7 +2863,7 @@ def ValidWireProofRanges (p : GramParams) (wp : WireProof) : Prop :=
   (∀ x ∈ wp.G_flat, x.natAbs < 256 ^ 8) ∧
   (∀ x ∈ wp.W_flat, x.natAbs < 256 ^ 8)
 
-/-- **Crown 3a — Exact Canonical Byte Codec Roundtrip (`decode_encode_roundtrip`)**: -/
+/-- **Exact Canonical Byte Codec Roundtrip (`decode_encode_roundtrip`)**: -/
 theorem decode_encode_roundtrip (p : GramParams) (wp : WireProof)
     (hq_pos : 0 < p.q) (hq_lt : p.q ≤ 256 ^ 8) (hValid : ValidWireProofRanges p wp) :
     decodeProofBytes p (encodeProofBytes p wp) = some wp := by
@@ -2466,7 +2907,7 @@ def countByte256 (P : UInt8 → Bool) : Nat :=
   listSumNat ((List.range 256).map (fun n => if P (UInt8.ofNat n) then 1 else 0))
 
 set_option maxRecDepth 8192 in
-/-- **Crown 3b — Exact Zero-Bias `INT8` Byte Rejection Sampling Theorem (`int8_byte_rejection_unbiased`)**:
+/-- **Exact Zero-Bias `INT8` Byte Rejection Sampling Theorem (`int8_byte_rejection_unbiased`)**:
 1. Every accepted byte (`b.toNat < 255`) lands strictly inside `[-127, 127]`,
 2. Every target challenge `v ∈ [-127, 127]` has a **unique** accepted preimage byte
    `b = UInt8.ofNat (v + 127).toNat` (`b.toNat < 255`), so the induced distribution over accepted
@@ -2692,7 +3133,7 @@ def verifyProofBytes {numIn : Nat} (p : GramParams) (dag : ConeDag numIn p.M) (A
       else
         false
 
-/-! ### Executable Prover (`proveBytes`) & Crown 3 Theorems -/
+/-! ### Executable Prover (`proveBytes`) & Section 3 Theorems -/
 
 /-- Flatten a 2D table `f : Nat → Nat → Int` of dimensions `rows × cols` in row-major order. -/
 def flattenTable (rows cols : Nat) (f : Nat → Nat → Int) : List Int :=
@@ -2758,7 +3199,7 @@ def proveBytes {numIn : Nat} (p : GramParams) (dag : ConeDag numIn p.M) (A : Mat
               u2 := u2, G_flat := gFlat, W_flat := wFlat }
           some (encodeProofBytes p wp)
 
-/-! ### Crown 3c — Non-Malleability: Trailing Bytes, Non-Canonical Zero, & Out-of-Range Residue Rejection -/
+/-! ### Parser Non-Malleability: Trailing Bytes, Non-Canonical Zero, & Out-of-Range Residue Rejection -/
 
 private theorem decodeNatLE_append_extra : ∀ (w : Nat) (bs extra : List UInt8) (n : Nat) (r : List UInt8),
     decodeNatLE w bs = some (n, r) →
@@ -2859,7 +3300,7 @@ private theorem stripPrefixBytes_some_append : ∀ (pref bs rest : List UInt8),
       exact stripPrefixBytes_some_append ps bs rest h extra
     · simp [hpb] at h
 
-/-- **Crown 3c — Strict Byte-Level Parser Non-Malleability (`verifyProofBytes_rejects_trailing_and_noncanonical`)**:
+/-- **Strict Byte-Level Parser Non-Malleability (`verifyProofBytes_rejects_trailing_and_noncanonical`)**:
 1. Appending **any** non-empty trailing byte list `extra ≠ []` to ANY valid proof `bs` causes
    `decodeProofBytes` to return `none` and `verifyProofBytes` to return `false`!
 2. Non-canonical negative zero (`0x01 :: [0,0,0,0,0,0,0,0]`) is strictly rejected by `decodeSigned64`.
@@ -2957,7 +3398,7 @@ theorem verifyProofBytes_rejects_trailing_and_noncanonical
     have hnot : ¬ (r < p.q) := by omega
     simp [hnot]
 
-/-- **Crown 3d — Byte-Level Honest Prover Completeness (`verifyProofBytes_honest_accepts`)**:
+/-- **Byte-Level Honest Prover Completeness (`verifyProofBytes_honest_accepts`)**:
 Whenever every chunk `a < p.K` satisfies `evalDag dag (envs a) = true`, the parameter bounds fit
 inside 64-bit canonical integers, `ro.hashRoot` outputs 64-bit roots `< 256^8`, and `ro.expandBytes`
 supplies enough bytes for `deriveJFromRO` and `deriveAlphaFromRO` (`bAlpha = 127`), `proveBytes`
@@ -3235,21 +3676,28 @@ theorem verifyProofBytes_honest_accepts
           sumR_congr_ext p.K _ _ (fun b hb => by rw [hG_eq a ha b hb]))
       rw [hlhs, hrhs]; exact hHonestAcc.2 j1 hj1 j2 hj2
 
-/-- **Crown 3e — Logged-ROM Byte-Verifier Soundness (`verifyProofBytes_sound_or_msis_or_bad_event`)**:
-If `verifyProofBytes p dag A ro pubBytes proofBytes = true` (with `bAlpha = 127`), then:
-1. `proofBytes` canonically decodes to a unique `wp : WireProof` with `wp.u1 = ro.hashRoot .tagU1 (u1Payload …)`
-   (fixing `C` strictly pre-`J`) and `wp.u2 = ro.hashRoot .tagU2 (u2Payload …)` (fixing `(Y, G)`
-   strictly post-`J` and pre-`Alpha`),
-2. `deriveJFromRO` and `deriveAlphaFromRO` succeed with `AlphaBounded p Alpha0` (`|Alpha0_{a,j}| ≤ 127`),
-3. Given pre-`J` commitment forks `(deltaRef, wBarRef)` and post-`u_2` row-rewound transcripts `fam`
-   sharing `(wp.u1, J, wp.u2)` (or else a `hashRoot` collision occurred via
-   `two_outer_roots_preserve_quantifier_order`), **either**:
+/-- **Byte-Verifier Anchor & Rewound-Fork Soundness (`verifyProofBytes_sound_or_msis_or_bad_event`)**:
+Separates the fixed anchor transcript oracle `ro : LoggedRO` from the rewound transcripts across
+reprogrammed challenge draws:
+1. If `verifyProofBytes p dag A ro pubBytes proofBytes = true` (with `bAlpha = 127`), then
+   `proofBytes` canonically decodes to a unique `wp : WireProof` whose anchor query bindings satisfy
+   `wp.u1 = ro.hashRoot .tagU1 (u1Payload …)` (binding `C` before `J` is derived from `wp.u1`) and
+   `wp.u2 = ro.hashRoot .tagU2 (u2Payload …)` (binding `(wp.u1, Y, G)` before `Alpha0` is derived
+   from `(wp.u1, wp.u2)`), with `AlphaBounded p Alpha0` (`|Alpha0_{a,j}| ≤ 127`) and
+   `AcceptAffineGram` holding on `(wp.C, wp.Y, wp.G, Alpha0, wp.W')`.
+2. Given pre-`J` reference commitment forks `(deltaRef, wBarRef)` and an `AffineRowRewindFamily`
+   `fam` supplying rewound transcripts across distinct `Alpha` draws for the same `(wp.C, J, wp.Y, wp.G)`,
+   **either**:
    - an explicit `MSISCollisionLe` of norm `≤ β_uniq` or `MSISCollisionLt` of norm `< β_cons` exists,
-   - **or** an explicit finite statistical RO bad event (`BadProjEvent p Wref J` of measure `≤ K · 2^{-nProj}`,
-     or nonzero symmetric `D` with `Alpha0^T D Alpha0 = 0` of measure `≤ epsGram(255, τ)`) occurred,
+   - **or** `BadProjEvent p Wref J` occurred (bounded across `{0, 1}^{nProj × M}` by `≤ K / 2^nProj`
+     under the hypotheses of `countBadProjEvent_le_K_mul_twoNeg_R`),
+   - **or** a nonzero symmetric matrix `D` satisfies `Alpha0^T D Alpha0 = 0` (bounded across
+     `[-127, 127]^{K × τ}` by `≤ epsGram(255, τ)` via Theorem 2.1),
    - **or** for **every** chunk `a < p.K`, the extracted integer vector `Wstar a` opens `C_a` mod `q`,
-     has strictly Boolean slots `{0, 1}^M`, equals `witnessOfDag dag env_a`, and satisfies
-     `evalDag dag env_a = true`! -/
+     has Boolean slots `{0, 1}^M`, equals `witnessOfDag dag env_a`, and satisfies
+     `evalDag dag env_a = true`.
+(For constructive black-box extraction directly from a heavy accepting adversary over
+`Bin_1^{nProj × M} × S^{K × τ}`, see `GameExtractor.two_stage_bin1_strict_knowledge_soundness`.) -/
 theorem verifyProofBytes_sound_or_msis_or_bad_event
     {numIn : Nat} (p : GramParams) (dag : ConeDag numIn p.M)
     (hWf : WfDag dag) (hDist : DistinctInputs dag)
@@ -3350,7 +3798,7 @@ theorem verifyProofBytes_sound_or_msis_or_bad_event
         · simp [hu2] at hVer
     · simp [hu1] at hVer
 
-/-! ## 4. Crown 4 — Constructive HVZK Masking Simulator & Exact `Frac` Total-Variation Bound -/
+/-! ## 4. Box-Masking Bijection & Exact `Frac` Exterior Count -/
 
 /-- Symmetric integer box `[-B, B]` represented as the canonical `List Int` of length `2 * B + 1`. -/
 def symmBoxList (B : Nat) : List Int :=
@@ -3392,8 +3840,7 @@ def acceptInteriorBoxBool (M tau : Nat) (bMask bShift : Nat) (Z : Nat → Vec) :
 def realMaskedZ (K : Nat) (W : Nat → Vec) (Alpha : Mat) (R : Nat → Vec) (j i : Nat) : Int :=
   sumR K (fun a => W a i * Alpha a j) + R j i
 
-/-- **Crown 4a — Exact Pointwise Uniformity & Zero Statistical Distance on the Interior Box
-(`hvzk_interior_box_pointwise_uniform`)**:
+/-- **Exact Pointwise Bijection on the Interior Box (`hvzk_interior_box_pointwise_uniform`)**:
 Suppose `bShift ≤ bMask`. For **every** target response `Z` passing the interior-box filter
 `InBoxMat M tau (bMask - bShift) Z` and **every** witness shift `S = W Alpha` satisfying
 `InBoxMat M tau bShift S`:
@@ -3684,7 +4131,7 @@ private theorem countVecMaskOutside_le (bMask bShift : Nat) (hLe : bShift ≤ bM
       _ = (m + 1) * (2 * bShift) * S.length ^ (m + 1) := by
             rw [Nat.add_mul, Nat.one_mul, Nat.add_mul]
 
-/-- **Crown 4b — Exact Finite Counting & `Frac` Total-Variation / Rejection Bound (`hvzk_box_mask_tv_bound`)**:
+/-- **Exact Finite Counting & `Frac` Exterior-Box Bound (`hvzk_box_mask_tv_bound`)**:
 For **any** witness shift matrix `S = W Alpha` satisfying `InBoxMat M tau bShift S` (`bShift ≤ bMask`):
 1. **1D Exact Bound**: For every coordinate `(j, i)` (`j < tau, i < M`), at most `2 * bShift` out
    of the `2 * bMask + 1` mask values `r ∈ [-bMask, bMask]` miss the witness-independent interior box,
@@ -3816,7 +4263,7 @@ theorem hvzk_box_mask_tv_bound
               congr 1
               rw [Nat.add_mul]
 
-/-- **Crown 4c — Negative Privacy Tooth on `(M, K, τ) = (2, 2, 2)` (`tooth_unmasked_or_rank1_distinguishable`)**:
+/-- **Negative Privacy Tooth on `(M, K, τ) = (2, 2, 2)` (`tooth_unmasked_or_rank1_distinguishable`)**:
 Concretely exhibits on `(M, K, τ) = (2, 2, 2)` that replacing full-rank `M × τ` masking `R` with a
 rank-1 blinding column `w_0` (`Z = w_0 α_0^T + w_1 α_1^T`) leaks the secret witness `w_1` with
 probability `1` whenever `α_0^T v = 0` and `α_1^T v ≠ 0`:
@@ -3847,7 +4294,7 @@ theorem tooth_unmasked_or_rank1_distinguishable :
   simp only [sumR, ↓reduceIte, Nat.one_ne_zero]
   omega
 
-/-! ## 5. Crown 5 — Kernel-Checked End-to-End Byte-Level Known-Answer Suite (`decide +kernel`) -/
+/-! ## 5. Kernel-Checked End-to-End Byte-Level Known-Answer Suite (`decide +kernel`) -/
 
 /-- Non-trivial multi-gate `ConeDag 3 7` exercising **every** gate family in `ConeDag`:
 1. Three `inputBit` allocations (`x0, x1, x2`),
@@ -4035,7 +4482,7 @@ def katMutatedWBytes : List UInt8 := flipByteAt katHonestProofBytes 154
 def katMutatedTrailingBytes : List UInt8 := katHonestProofBytes ++ [UInt8.ofNat 0]
 
 set_option maxRecDepth 16384 in
-/-- **Crown 5 — Kernel-Checked End-to-End Byte-Level Known-Answer Suite (`kat_byte_verifier_suite`)**:
+/-- **Kernel-Checked End-to-End Byte-Level Known-Answer Suite (`kat_byte_verifier_suite`)**:
 Verified directly inside the Lean 4 kernel (`by decide +kernel`, zero `native_decide`!):
 1. Both chunks satisfy `evalDag katDag (katEnvs a) = true`, and `proveBytes` succeeds (`isSome = true`)
    producing `279` canonical bytes,

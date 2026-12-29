@@ -1,0 +1,186 @@
+\section{High-arity short-integer Gram folding}\label{sec:fold}
+
+\subsection{The affine verifier}
+The verifier of \cref{fig:protocol} checks dimensions, padding and canonical encodings before doing arithmetic. Superscript $\mathsf T$ denotes transpose. With $\sigma\tp=\one\tp\Alpha$, define
+\begin{equation}\label{eq:afffold}
+ \Vo=LZ+\Bp(P\Alpha)+c\sigma\tp .
+\end{equation}
+The verifier can compute this matrix without reading $W$, and in an honest execution $\Vo=V\Alpha$. The two challenge draws are independent. Fixing $Y,G$ before the second draw is essential even if the prover finishes computing $G$ before the first.
+
+\begin{center}
+\begin{minipage}{\linewidth}
+\centering
+\begin{tikzpicture}[x=1cm,y=.58cm,font=\small]
+ \node[ink,font=\small\bfseries\sffamily] at (0,0) {Prover};
+ \node[ink,font=\small\bfseries\sffamily] at (6.3,0) {Verifier};
+ \draw[ink!35] (0,-.45)--(0,-6.35) (6.3,-.45)--(6.3,-6.35);
+ \foreach \y/\msg in {1/{C=AW\bmod q},3.5/{Y=\ctr_q(JW),\quad G=V\tp V},6/{Z=W\Alpha\quad\text{over }\Z}}{
+   \draw[ink,thick,->] (0,-\y)--node[above=0pt] {$\msg$}(6.3,-\y);}
+ \draw[sea,thick,->] (6.3,-2.25)--node[above=0pt] {$J\gets\binlaw^{R\times M}$}(0,-2.25);
+ \draw[sea,thick,->] (6.3,-4.75)--node[above=0pt] {$\Alpha\gets S^{K\times\tau}$}(0,-4.75);
+\end{tikzpicture}
+\small
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lll@{}}
+\toprule
+& Check & Domain\\\midrule
+(V1)&$\norm{Y_a}_2\le\Bj$ for all $a$&$\Z$\\
+(V2)&$G=G\tp$&$\Z$\\
+(V3)&$\norm{z_j}_2\le\bc$ for all $j$&$\Z$\\
+(V4)&$AZ\equiv C\Alpha$&mod $q$\\
+(V5)&$JZ\equiv Y\Alpha$&mod $q$\\
+(V6)&$\one\tp\Vo=\diag(G)\tp\Alpha$&$\Z$\\
+(V7)&$\Vo\tp\Vo=\Alpha\tp G\Alpha$&$\Z$\\
+(V8)&$OZ=U\Alpha$&$\Z$\\
+\bottomrule
+\end{tabular*}
+\captionsetup{hypcap=false}\captionof{figure}{The SPLIFF fold. Prover arrows show honest message expressions, whereas the verifier tests (V1)--(V8) on arbitrary parsed messages. Public offsets enter both Gram checks via \eqref{eq:afffold}.}\label{fig:protocol}
+\end{minipage}
+\end{center}
+
+\lead{Necessity of the checks.}
+Four small examples, each mechanized as a named counterexample, isolate one hypothesis apiece.
+\emph{Integrality} (\texttt{tooth1}): the rational point of \cref{sec:cone} meets the sphere equation; its numerator has squared norm 12 and sum six, and clearing denominators gives $12=2\cdot6$, which says nothing about coordinatewise division by two. The projection and its tie, (V1) and (V5), are what justify division.
+\emph{Integer equality} (\texttt{tooth2}): for $q'=(q-1)/2$ the centred vector $(-q',-q',-q',q')$ has defect $4(q')^2+2q'=2q'q$, which a modular test loses. Hence (V6)--(V8) are equalities over $\Z$, distinct from the congruences (V4)--(V5), and range checks precede any machine arithmetic that could overflow.
+\emph{Linear tie} (\texttt{tooth3}): the column $(2,0)\tp$ has squared norm four and sum two, and its true Gram satisfies (V7) for every challenge; with empty ports only (V6) excludes it.
+\emph{Invertibility} (\texttt{tooth4}): a challenge difference of $12{,}289$ cannot be cancelled modulo $12{,}289\cdot40{,}961\cdot61{,}441$, so every alphabet used by a later fold needs its own unit check.
+
+\subsection{Coupled symmetric Gram soundness}
+
+The counting argument for (V7) is independent of the commitment.
+
+\begin{theorem}[Symmetric Gram test]\label{thm:gram}
+Fix any nonzero symmetric integer $K\times K$ matrix $\DG$ before sampling $\Alpha$. Then
+\begin{align}
+ \Pr[\Alpha\tp\DG\Alpha=0]&\le\eG,\nonumber\\
+ \eG&=s^{-2\tau}+2s^{-\tau}\sum_{i=0}^{\tau-1}s^{-i}\nonumber\\
+ &\le s^{-2\tau}+\frac{2s^{-\tau}}{1-1/s}.\label{eq:gramprob}
+\end{align}
+When $0\in S$ a two-dimensional example attains $2s^{-\tau}-s^{-2\tau}$.
+\end{theorem}
+
+The proof is in \cref{sec:proofs}. Its idea is that the $\tau$ diagonal entries of $\Alpha\tp\DG\Alpha$ are not the only constraints. Testing them alone costs $(2/s)^\tau$, because a single column $\alpha$ satisfies the quadratic $\alpha\tp\DG\alpha=0$ with probability up to $2/s$. But once one column $\alpha$ lies outside the kernel of $\DG$, every later column must also be orthogonal to the fixed nonzero vector $\DG\alpha$, a linear condition that costs $1/s$ each. Summing over the position of the first such column gives the geometric series in \eqref{eq:gramprob}, and the bound is tight up to the factor $(1-1/s)^{-1}$.
+
+\begin{table}[ht]
+\caption{Least $\tau$ at statistical error at most $2^{-128}$ for symmetric alphabets. The final three columns charge row resampling and public ports, requiring $\eG+(K+1)s^{-\tau}\le2^{-128}$. Projection and binding are separate.}\label{tab:tau}
+\centering\smalltable
+\begin{tabular}{@{}rrrrrr@{}}
+\toprule
+$s$ & $(2/s)^\tau$ & $\eG$ & $K=64$ & $K=256$ & $K=1{,}024$\\\midrule
+3 &219&82&85&86&88\\
+15&45&34&35&35&36\\
+255&19&17&17&18&18\\
+65,535&9&9&9&9&9\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+At $s=255$, a diagonal-only check requires $\tau=19$ before resampling. Coupling the cross terms reduces the bare Gram width to 17, and charging $(K+1)s^{-\tau}$ selects $\tau=18$ for both $K=256$ ($2^{-135.9}$) and $K=1{,}024$ ($2^{-133.9}$). The $K=1{,}024$ runs of \cref{sec:hardware} use a conservative $\tau=19$ ($2^{-141.9}$) to match the statistical slack of $K=256$; under the uniform $2^{-128}$ rule of \cref{tab:tau}, $\tau=18$ would shrink the $K=1{,}024$ SHA-256 raw receipt from 95,569,432 to 91,588,120 bytes (40.4\% of $W$).
+
+\subsection{Deterministic affine extraction}\label{sec:strict}
+
+Consider an accepting \emph{anchor} $(C,J,Y,G,\Alpha,Z)$. For each row $a$, supply a second transcript with the same prefix through $G$ passing (V1)--(V6). In one selected challenge column $j$ all entries agree with the anchor except at position $a$; the other columns of this fork need not agree. Let $\delta_a$ be the changed entry minus the original and $\bar w_a$ the corresponding change in response column $j$. Define a rational candidate
+\[
+ x_a=\bar w_a/\delta_a=u_a/\nu_a,
+\]
+where $\nu_a>0$ and the gcd of $\nu_a$ with all the numerator entries together is one. Since $\delta_a$ is a unit, so is $\nu_a$. The numerator has norm at most $2\bc$, and $\nu_a\le\dm$.
+
+A \emph{reference pair} $(\delta_a^0,\bar w_a^0)$ satisfies
+\begin{align*}
+ 0<|\delta_a^0|\le\dm,\quad &\gcd(\delta_a^0,q)=1,\\
+ \norm{\bar w_a^0}_2\le 2\bc,\quad &A\bar w_a^0\equiv\delta_a^0 C_a .
+\end{align*}
+It represents $x_a^0=\bar w_a^0/\delta_a^0$. For the probability argument these references must be fixed before $J$; for the deterministic argument they are simply given. Write $[x]_q=\ctr_q(\nu^{-1}u)$ for the modular representative of $x=u/\nu$.
+
+\lead{Strict hypotheses.}
+Use the statement, scalar units and bounds of \cref{sec:prelim}. Require the compiler invariant of \cref{sec:compiler} for each public column, including well-formedness and distinct input identifiers. Take $\Bj\ge0$, $2\Bj<q$, and
+\begin{align}
+ 2\dm\Bj+2\bc&<q,\nonumber\\
+ \bu=4\dm\bc&<q,\nonumber\\
+ \bs=(1+2KB_\alpha)\bc&<q .\label{eq:radii}
+\end{align}
+The first line separates projection values, the second allows rational comparison, and the third allows an integer consistency check. No short-lift slack parameter occurs.
+
+\begin{theorem}[Deterministic affine extraction]\label{thm:lift}
+Under the strict hypotheses, given the anchor, the $K$ forks and one reference pair per row, either the candidates are stored binary witnesses opening all $C_a$ for the specified public statements, or at least one of the following events occurs.
+\begin{enumerate}[label=(\roman*)]
+\item A uniqueness or consistency collision occurs at radius $\bu$ or $\bs$, respectively.
+\item Some fractional reference passes the norm test $\norm{\ctr_q(J[x_a^0]_q)}_2\le\Bj$.
+\item All references are integral. With $W^0=[x_a^0]_a$, $V^0=LW^0+\Bp P+c\one\tp$ and $\DG=(V^0)\tp V^0-G$, the symmetric matrix $\DG$ is nonzero but $\Alpha\tp\DG\Alpha=0$.
+\item All references are integral and $OW^0-U$ is nonzero but $(OW^0-U)\Alpha=0$.
+\end{enumerate}
+\end{theorem}
+
+The proof (\cref{sec:proofs}) subtracts the two responses in the selected column, which cancels every unchanged challenge entry in (V4)--(V6) and leaves a short opening of $\delta_a C_a$. Two such openings that disagree as rationals give a Module-SIS solution of norm at most $\bu$ by cross-multiplication. Agreement with an integral reference yields $Z=W^0\Alpha$ up to a consistency collision of norm at most $\bs$, after which (V6)--(V8) become statements about the fixed matrix $W^0$.
+
+\subsection{Fractional reference clearing and knowledge soundness}\label{sec:projection}
+
+\begin{lemma}[Fractional references]\label{lem:fraction}
+Fix a reduced fractional reference $x=u/\nu$ before sampling $J$. Under \eqref{eq:radii} and the reference bounds, its centred projection passes (V1) with probability at most $2^{-R}$.
+\end{lemma}
+
+\begin{proof}
+Pick a coordinate $i$ with $\nu\nmid u_i$. Condition on every other entry of one projection row. The two bit pairs of difference zero give one output. If that output and either signed choice both have centred magnitude at most $\Bj$, subtract in the appropriate order to get an integer $v$ with $|v|\le2\Bj$ and $\nu v\equiv u_i$. But
+\[
+ |\nu v-u_i|\le2\dm\Bj+2\bc<q .
+\]
+Thus $\nu v=u_i$, a contradiction. Among the four equiprobable pairs, either the two zero choices or at most the two signed choices pass. The Euclidean test implies all row tests, and independence gives $2^{-R}$.
+\end{proof}
+
+Notice that $\Bj$ enters only through $2\dm\Bj+2\bc<q$: in this route (V1) serves as a centring threshold and not as a Euclidean norm bound. This is the collapse argument of Aerie and FastBool~\cite{aerie,fast}, applied to a denominator. It replaces the usual norm-slack parameter of projection lemmas, which fails on sparse vectors (\cref{sec:proofs}, \texttt{tooth7}).
+
+\begin{theorem}[Interactive knowledge soundness]\label{thm:knowledge}
+Let a classical prover $\mathcal P^*$ with resettable state and fixed random tape convince the interactive verifier of \cref{fig:protocol} (which draws fresh $J\gets\binlaw^{R\times M}$ and $\Alpha\gets S^{K\times\tau}$ without retries and reads $Z$ directly) with probability $\eps$ over key generation and the challenges. Fix the statement before the challenges, and assume the circuit and scalar hypotheses of \cref{sec:prelim}, the compiler invariant and distinct inputs, $2\Bj<q$, $\Bj\ge0$ and \eqref{eq:radii}.
+
+There is an extractor $\mathcal E^{\mathcal P^*}$ making at most $K+1$ calls to $\mathcal P^*$ in expectation, including the anchor, that outputs witnesses opening all $K$ commitments for the claimed assignments with probability at least $\eps-\eps_{\rm int}$, where
+\begin{align}
+ \eps_{\rm int}={}&\underbrace{K s^{-\tau}}_{\text{row repeats}}+
+ \underbrace{s^{-\tau}}_{\text{ports}}+\eG+K2^{-R}\nonumber\\
+ &+K\sqrt{\Au(\bu)}+\Ac(\bs).
+ \label{eq:err}
+\end{align}
+Here $\Au(\bu)$ and $\Ac(\bs)$ are the Module-SIS success probabilities on input $A$ of two explicit reductions $\mathcal B_{\rm uniq}^{\mathcal P^*}$ and $\mathcal B_{\rm cons}^{\mathcal P^*}$ that make at most $2(K+1)$ and $K+1$ calls to $\mathcal P^*$ in expectation (plus $O(KM)$ transcript arithmetic) and output $e\in\Z^M\setminus\{0\}$ with $Ae\equiv0$ and $\norm e_2\le\bu$ or $\bs$, respectively.
+\end{theorem}
+
+\lead{Proof outline.}
+The extractor runs one anchor and, for each row of $\Alpha$ independently, resamples that row from the saved post-$G$ state until the transcript verifies. A fibre with $k_{\rm acc}$ accepting rows out of $s^\tau$ is entered with probability $k_{\rm acc}/s^\tau$ and costs $s^\tau/k_{\rm acc}$ further calls in expectation, which gives the $K+1$ bound, and the accepted row repeats the anchor with joint mass $s^{-\tau}$. The delicate step is to obtain a reference that does not depend on $J$. For the state immediately after $C$, take the most frequent rational column over complete attempts. Two independent attempts from that state disagree with probability at least the square of the off-mode mass, and any disagreement is a uniqueness collision, which yields the term $K\sqrt{\Au(\bu)}$ by Cauchy--Schwarz. On the remaining mass the candidates equal references fixed before $J$, so \cref{lem:fraction} charges $K2^{-R}$, a single-attempt reduction charges $\Ac(\bs)$, and \cref{thm:gram} with one linear test for the ports charges $\eG+s^{-\tau}$ under the unconditioned $\Alpha$. \Cref{sec:proofs} gives the full argument.
+
+One can drop the port term by requiring each fork to satisfy (V8), since subtracting the two port equations gives $O\bar w_a=\delta_a U_{:,a}$ directly. We display the more conservative bound.
+
+\subsection{Completeness and concrete parameters}\label{sec:lattice}
+
+\lead{Sub-Gaussian completeness.}
+For an honest binary column of weight $h\le M$ ($2M\le q-1$), a $\binlaw$ row dot product has second moment $h/2$ and fourth moment $(3h^2-h)/4$, giving $\mathrm{E}[\norm{Jw}_2^2]=Rh/2$ and $\mathrm{Var}(2\norm{Jw}_2^2)=R(2h^2-h)$. For $2\Bj^2>RM$, fourth-moment Chebyshev and a union bound give
+\begin{equation}\label{eq:honest}
+ \Pr[\text{honest rejection}]\le
+ \frac{2KRM^2}{(2\Bj^2-RM)^2},
+\end{equation}
+which is $128/5329<1/41$ at $K=R=256$ and $\Bj^2=1{,}296M$ ($10.125$ times the maximum mean $RM/2$). The actual tail is far smaller. Each row satisfies $\mathrm{E}[\exp(t\langle j,w\rangle)]=\cosh(t/2)^{2h}\le\exp(ht^2/4)$, so Gaussian integration gives $\mathrm{E}[\exp(\gamma\norm{Jw}_2^2/M)]\le(1-\gamma)^{-R/2}$ for $0\le\gamma<1$. Setting $\gamma=1-1/10.125=73/81$ bounds single-draw rejection across $K=256$ columns below $256\exp(-1{,}296\gamma)(1-\gamma)^{-128}<2^{-1249}$.
+
+\begin{table*}[t]
+\caption{Strict parameters and Core-SVP estimates ($0.292b$ classical / $0.265b$ quantum \cite{cn,adps}; $d=R=256$, $s=255$, $\beta_0=\lceil\sqrt M\rceil$, $\Bj=\lceil\sqrt{1{,}296M}\rceil$), with CRT sub-modulus versus full-modulus root-Hermite exponents, for the eight measured full-column shapes ($\kappa=7$, $n_{\rm SIS}=1{,}792$), their rank-eight upgrades ($n_{\rm SIS}=2{,}048$), the shared block of height $H_{\rm blk}=65{,}536$ and the prime-modulus profile B3 ($q=2^{64}-59$). Req is $b_{\rm uniq}$ from \eqref{eq:req}; $b_{\rm cons}$ needs $135,137,139$ at $K=64,256,1{,}024$.}\label{tab:strict}
+\centering\fontsize{6.6}{8.4}\selectfont\setlength{\tabcolsep}{0.6pt}
+\begin{tabular*}{\textwidth}{@{\extracolsep{\fill}}lrrrrrrrrrrrr@{}}
+\toprule
+Shape & $K$ & $\tau$ & $M$ & $\beta_0$ & $\Bj$ & $\log_2\bu/\bs$ & $\bu$: $b$/Cl/PQ & $\bs$: $b$/Cl/PQ & Req & Margin & CRT/full $\bu$ & CRT/full $\bs$\\\midrule
+\dataset{strict}
+\bottomrule
+\end{tabular*}
+\end{table*}
+
+\lead{Rank selection.}
+Under the time-to-success convention of \cref{sec:prelim}, a prover of time $T_{\mathcal P}$ incurs
+$K\sqrt{\Au(\bu)}\le K\sqrt{2(K+1)T_{\mathcal P}}\,2^{-b_{\rm uniq}/2}$ and $\Ac(\bs)\le(K+1)T_{\mathcal P}\,2^{-b_{\rm cons}}$.
+Each of the two computational terms is at most $T_{\mathcal P}\cdot2^{-128}$, the first in fact at most $\sqrt{T_{\mathcal P}}\,2^{-128}$, alongside the statistical sum $257/255^{18}+\eG+256\cdot2^{-256}<2^{-135}$ at $K=256$, whenever
+\begin{align}
+ b_{\rm uniq}&\ge 256+2\log_2 K+\log_2(2(K+1)),\nonumber\\
+ b_{\rm cons}&\ge 128+\log_2(K+1).\label{eq:req}
+\end{align}
+Rounding up to whole bits gives uniqueness thresholds $276,282,288$ and consistency thresholds $135,137,139$ at $K=64,256,1{,}024$. The square root in \eqref{eq:err} is what doubles the uniqueness requirement. \Cref{tab:strict} lists geometric-series Core-SVP estimates \cite{cn,adps} for both radii; these are heuristic work factors and not proofs of \eqref{eq:req}. The consistency radius is the larger one and has the smaller block sizes, but its requirement is half as large and every row clears it, so the uniqueness column governs.
+
+For full-height columns at $M=2^{20}$ and $K=256$ ($\bu=33{,}824{,}964{,}608$, $\bs=2{,}164{,}831{,}027{,}200$; at $K=64$, $\bu=8{,}456{,}241{,}152$ and $\bs=135{,}308{,}181{,}504$), rank $\kappa=7$ clears $282$ in both the classical and the quantum model (1093/319/290). The margin shrinks as the trace grows, because $\bu$ is proportional to $K\sqrt M$. At $K=256$ the classical estimate clears the threshold on every measured shape, by 6 to 37 bits, whereas the quantum estimate meets it exactly on the 16,384-instance SHA-256 shape and falls short by 4 and 20 bits on the two 65,536-instance shapes. At $K=1{,}024$ both full-column shapes miss $288$ even classically (919/268/244, margin $-20/-44$ on SHA-256; 976/285/259, $-3/-29$ on SIMON). Raising to $\kappa=8$ restores SHA-256 at $K=1{,}024$ to 1096/320/290 ($+32/+2$) for $2{,}097{,}152$ further bytes of commitment.
+
+\lead{Shared blocks.}
+Under the layout of \cref{sec:blocks}, any nonzero kernel vector of $I_B\otimes A_{\rm blk}$ restricts on some active block to a collision of block height, where $\beta_{0,\rm blk}=256$ replaces $\lceil\sqrt M\rceil$. At $\kappa=7$ this moves $K=256$ from 1063/310/282 on the 16,384-instance SHA-256 shape to 1275/372/338 ($+90/+56$) and clears $K=1{,}024$ at 1093/319/290 ($+31/+2$), in both models and with no dependence on the trace height; the consistency radius stands at block sizes 820 and 630, or 239 and 184 classical bits against requirements of 137 and 139. Fractional survival is charged per block: across all $BK$ block columns the union bound is $BK\cdot2^{-256}<2^{-240}$ for $BK\le2^{15}$, once per-block centring $\norm{Y_{b,a}}_2\le9{,}216$ is enforced. The same block key therefore serves every circuit and every batch size.
+
+\lead{Moduli.}
+In profile B4 the polynomial $X^{256}+1$ splits completely modulo both primes, and differences up to $254$ are units in both factors. A composite modulus admits vectors that vanish in one CRT component; \cref{sec:proofs} shows that the corresponding sublattice attack needs BKZ-4,304 or more where direct reduction needs BKZ-542 to 1,093, so it never governs \cref{tab:strict}.

@@ -23,8 +23,8 @@ static bool validateRanges(const Shape &s, const Proof &p) {
                     return false;
             }
         } else
-            for (int i = 0; i < 2048; i++)
-                if (p.c[col * 2048 + i] >= P[i / 1024])
+            for (int i = 0; i < CommitWidth; i++)
+                if (p.c[col * CommitWidth + i] >= P[i / PrimeWidth])
                     return false;
     }
     // Component bound implies the specified squared column bound.
@@ -46,7 +46,7 @@ static bool checkCommit(const Key &key, const Proof &p, const Fold &fold) {
         }
 #endif
         u32 mod = P[i];
-        u64 acc[1024] = {};
+        u64 acc[PrimeWidth] = {};
         for (u32 b = 0; b < key.rings; b++) {
             u32 w[256];
             for (int j = 0; j < 256; j++) {
@@ -54,18 +54,19 @@ static bool checkCommit(const Key &key, const Proof &p, const Fold &fold) {
                 w[j] = x < 0 ? mod + x : u32(x);
             }
             key.n[i].ntt(w);
-            auto a = key.freq.data() + (i * key.rings + b) * 1024;
-            for (int j = 0; j < 1024; j++)
+            auto a = key.freq.data() + (i * key.rings + b) * PrimeWidth;
+            for (int j = 0; j < PrimeWidth; j++)
                 acc[j] += u64(a[j]) * w[j % 256];
             // Four products plus the previous reduced residue fit in u64.
             if (b % 4 == 3)
                 for (auto &x : acc)
                     x %= mod;
         }
-        for (int j = 0; j < 1024; j++) {
+        for (int j = 0; j < PrimeWidth; j++) {
+            acc[j] %= mod;
             i64 rhs = 0;
             for (int c = 0; c < K; c++)
-                rhs += i64(p.c[c * 2048 + i * 1024 + j]) * fold.alpha[c * T + t];
+                rhs += i64(p.c[c * CommitWidth + i * PrimeWidth + j]) * fold.alpha[c * T + t];
             if (i64(acc[j]) != (rhs % mod + mod) % mod)
                 return;
         }
@@ -235,12 +236,12 @@ struct Verifier {
         tr.bindYG(p, f);
         Mixer mix = tr.bindZ(p);
         Target goal(p, f);
-        F r[24] = {};
-        if (!verifyRounds(p, tr, mix, goal, r))
+        std::vector<F> r(s.bits);
+        if (!verifyRounds(p, tr, mix, goal, r.data()))
             return "sumcheck";
         double a = ms();
         PublicFold io(s, f);
-        if (!(transposeTie(dag, mix, r, goal, io, p.z.p) == p.end))
+        if (!(transposeTie(dag, mix, r.data(), goal, io, p.z.p) == p.end))
             return "transpose";
         double b = ms();
         if (!(p.plain ? checkPlain(p, f) : checkCommit(*key, p, f)))

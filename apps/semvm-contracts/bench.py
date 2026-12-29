@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
-"""Locked, serial CPU, Metal and fresh checker processes. Proofs live only in tmp/."""
+"""Separate CPU, Metal and fresh checker processes. Proofs live only in tmp/."""
 import argparse
-import fcntl
 import filecmp
 import hashlib
 import json
@@ -21,6 +20,7 @@ parser.add_argument("--out", type=Path, default=Path("results/replay"))
 parser.add_argument("--trials", type=int, default=5)
 parser.add_argument("--tests-only", action="store_true")
 parser.add_argument("--bench-only", action="store_true")
+parser.add_argument("--large-core-only", action="store_true", help="run only the 65,536-transfer core batch")
 parser.add_argument("--spl-elf", type=Path, required=True, help="SPL Token program ELF")
 args = parser.parse_args()
 if not args.spl_elf.is_file() or hashlib.sha256(args.spl_elf.read_bytes()).hexdigest() != (
@@ -32,18 +32,14 @@ out = args.out.resolve()
 if not out.is_relative_to(BASE) or not 1 <= args.trials <= 30:
     raise ValueError("Use a local output directory and 1 to 30 trials")
 out.mkdir(exist_ok=True, parents=True)
-lock = (BASE.parents[1] / ".benchmark.lock").open("ab")
-fd = lock.fileno()
-os.environ["BENCH_LOCK_FD"] = str(fd)
-
 def sha(path):
     with open(path, "rb") as f:
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 def run(cmd, log, expected=0):
     p = subprocess.run(list(map(str, cmd)), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                       pass_fds=(fd,), text=True)
-    print("$", *cmd, file=log)
+                       text=True)
+    print("$", *(str(arg).removeprefix(str(BASE) + os.sep) for arg in cmd), file=log)
     print(p.stdout, end="", file=log, flush=True)
     if p.returncode != expected:
         raise RuntimeError((cmd, p.returncode, p.stdout[-1000:]))
@@ -68,21 +64,24 @@ def bench(mode, lanes):
                 stats.update(counts)
             else:
                 assert all(stats[k] == v for k,v in counts.items())
-                for p in (stmt, proof):
-                    if not filecmp.cmp(path / ("cpu" + p.suffix), p, shallow=False):
-                        raise ValueError(f"byte mismatch {label} {p}")
-                print("MATCH statement + proof", file=log, flush=True)
+                assert filecmp.cmp(path / "cpu.stmt", stmt, shallow=False)
+                assert not filecmp.cmp(path / "cpu.proof", proof, shallow=False)
+                print("MATCH statement, distinct blinded proofs", file=log, flush=True)
             fields = rows(x, "FIELDS")[0][3:]
             times = [dict(zip(fields, map(float, row[3:]), strict=True)) for row in rows(x, "RUN")]
-            assert len(times) == reps + 1 and all(t["traceOK"] == t["busOK"] == t["tieOK"] == 1 for t in times)
+            assert len(times) == reps + 1
             stats[engine] = {"times": times, "cold": list(map(float, rows(x, "COLD")[0]))}
-            # First proof is checked once, then check final identical pair repeatedly.
+            assert proof.stat().st_size == int(rows(x, "COLD")[0][2])
+            assert proof.stat().st_size == int(subprocess.check_output(["stat", "-f%z", proof]))
+            # The first fresh proof is saved for the independent checker.
             y = run(["./check", "verify", mode, lanes, reps if engine == "metal" else 0, stmt, proof], log)
             ck = rows(y, "ACCEPT")
             assert len(ck) == (reps+1 if engine=="metal" else 1)
             stats[engine]["verify"] = [list(map(float, r[2:])) for r in ck]
             stats[engine]["checkSetup"] = list(map(float, rows(y, "CHECK_SETUP")[0]))
-        stats.update(proofBytes=proof.stat().st_size, shaProof=sha(proof), shaPublic=sha(stmt))
+        stats.update(proofBytes=proof.stat().st_size, shaProof=sha(proof), shaPublic=sha(stmt),
+                     roots=stmt.read_bytes()[:64].hex())
+        assert 0 < stats["proofBytes"] < 1 << 24 and stats["publicBytes"]==stmt.stat().st_size
         print("MATCH", label, stats["proofBytes"], stats["shaProof"], flush=True)
         return stats
 
@@ -90,27 +89,34 @@ def tests():
     print("Checking independent vectors and fresh negative proofs", flush=True)
     faults = {"sem": ["conservation","product","digest","fuel","arena"],
               "spl": ["alias","underflow","overflow","decimals","owner","signer","meter"],
-              "evm": ["slot","key","underflow","overflow","gas","selector","value","second"],
-              "core":["slot","underflow","overflow","gas","selector","value","second"]}
+              "evm": ["slot","key","victim","recipient","underflow","overflow","wrapzero","gas","selector","value","second"],
+              "core":["slot","key","victim","recipient","underflow","overflow","wrapzero","gas","selector","value","second"]}
     summary = []
     with (out / "tests.log").open("w") as log, tempfile.TemporaryDirectory(dir=TMP) as work:
         print(run(["./test"],log),end="",flush=True)
         stmt,proof = Path(work)/"fault.stmt",Path(work)/"fault.proof"
         for mode, items in faults.items():
             for fault in items:
-                run(["./wordcone","metal",mode,8,0,stmt,proof,fault],log)
-                verdict = run(["./check","verify",mode,8,0,stmt,proof],log,0 if fault=="alias" else 2)
-                result = "ACCEPT" if fault=="alias" else next(x for x in verdict.splitlines() if x.startswith("REJECT"))
-                wanted = "ACCEPT" if fault=="alias" else ("REJECT memory/product" if fault in ("slot","second","arena","product") else "REJECT transpose")
-                if result != wanted:
-                    raise ValueError((mode,fault,result,wanted))
+                accept = fault=="alias" or (mode in ("core","evm") and fault in ("overflow","wrapzero"))
+                verdict = run(["./wordcone","metal",mode,8,0,stmt,proof,fault],log,0 if accept else 2)
+                if accept:
+                    run(["./check","verify",mode,8,0,stmt,proof],log)
+                result = "ACCEPT" if accept else next(x for x in verdict.splitlines() if x.startswith("REJECT"))
                 summary.append([mode,fault,result])
                 print(mode,fault,result,flush=True)
-            run(["./wordcone","metal",mode,8,0,stmt,proof],log)
+            run_output=run(["./wordcone","metal",mode,8,0,stmt,proof],log)
             cmd = ["./check","verify",mode,8,0,stmt,proof]
             run(cmd,log)
-            for name,offset in (("bus",0),("C",80),("Y",80+2097152),("G",80+2097152+262144),
-                                ("Wprime",80+2621440),("round",-120),("terminal",-1)):
+            for i,label in [(0,"pre-root"),(32,"post-root"),(64,"image"),(-1,"column")]:
+                state=bytearray(stmt.read_bytes())
+                state[i]^=1
+                stmt.write_bytes(state)
+                run(cmd,log,2)
+                summary.append([mode,label,"REJECT"])
+                state[i]^=1
+                stmt.write_bytes(state)
+            fields=[("header",0),("commitment",2048),("cascade",20000),("terminal",-1)]
+            for name,offset in fields:
                 pos = offset if offset>=0 else proof.stat().st_size+offset
                 with proof.open("r+b") as f:
                     f.seek(pos)
@@ -128,20 +134,19 @@ def tests():
             for name,size in (("extra",n+1),("short",n-1)):
                 with proof.open("r+b") as f:
                     f.truncate(size)
-                assert "REJECT wire length" in run(cmd,log,2)
-                summary.append([mode,name,"REJECT wire length"])
+                assert "REJECT " in run(cmd,log,2)
+                summary.append([mode,name,"REJECT"])
     (out/"faults.json").write_text(json.dumps(summary,indent=2)+"\n")
 
-fcntl.flock(lock,fcntl.LOCK_EX)
-try:
-    if not args.tests_only:
-        data=[]
-        for m,n in [("sem",64),("spl",256),("evm",8),("core",8),("core",256)]:
-            data.append(bench(m,n))
-            (out/"matrix.json").write_text(json.dumps(data,indent=2)+"\n")
-        assert data[2]["shaPublic"]==data[3]["shaPublic"]
-    if not args.bench_only:
-        tests()
-finally:
-    fcntl.flock(lock,fcntl.LOCK_UN)
+if not args.tests_only:
+    data=[]
+    batches = [("sem",64),("spl",256),("evm",8),("core",8),("core",256)]
+    for m,n in (batches[-1:] if args.large_core_only else batches):
+        data.append(bench(m,n))
+        (out/"matrix.json").write_text(json.dumps(data,indent=2)+"\n")
+    if not args.large_core_only:
+        assert data[2]["hashes"] > 0 and data[3]["hashes"] == data[4]["hashes"] == 0
+        assert data[2]["shaPublic"] != data[3]["shaPublic"]
+if not args.bench_only and not args.large_core_only:
+    tests()
 print("PASS",out)

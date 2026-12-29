@@ -1,5 +1,6 @@
 #pragma once
 #include "semvm.hpp"
+#include <CommonCrypto/CommonDigest.h>
 enum class Mode : int { Sem, Spl, Full, Core };
 static const char *names[] = {"sem", "spl", "evm", "core"};
 static int slots(Mode m) {
@@ -7,14 +8,19 @@ static int slots(Mode m) {
 }
 inline const Addr token = {0x93a165d7e1f6dd06, 0xac79ebce46e1cbd9, 0x91375b5fed85b41c,
                            0xa900ff7e85f58c3a};
-static const Bytes spl = [] {
-    const char *path = getenv("SPL_TOKEN_ELF");
-    if (!path) {
-        fprintf(stderr, "Set SPL_TOKEN_ELF or use bench.py --spl-elf PATH\n");
-        exit(2);
-    }
-    return file(path);
-}();
+static const Bytes &tokenProgram() {
+    static const Bytes program = [] {
+        const char *path = getenv("SPL_TOKEN_ELF");
+        require(path, "set SPL_TOKEN_ELF or use bench.py --spl-elf PATH");
+        auto data = file(path);
+        array<u8, CC_SHA256_DIGEST_LENGTH> digest;
+        CC_SHA256(data.data(), CC_LONG(data.size()), digest.data());
+        require(hexBytes(digest) == "8190d3f7ceb6cb7a7a8d8924bff89f9f611e15ce1f806f2b6237f3311a98f697",
+                "SPL Token ELF digest");
+        return data;
+    }();
+    return program;
+}
 static const Bytes wprg = file("fixtures/spl_token_transfer_checked.wprg");
 static const Bytes weth = []() {
     auto a = file("fixtures/weth9.runtime.hex");

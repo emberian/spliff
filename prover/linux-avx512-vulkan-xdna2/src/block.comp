@@ -1,0 +1,336 @@
+#version 460
+#extension GL_KHR_shader_subgroup_vote : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#if defined(FOLD) || defined(BITFOLD) || defined(BMAC) || defined(ONEREAD) || defined(DENSE)
+#extension GL_EXT_integer_dot_product : require
+#endif
+#extension GL_KHR_shader_subgroup_shuffle : require
+#define IN(b,t,v) layout(set=0,binding=b,std430) readonly buffer B##b {t v[];}
+#define OUT(b,t,v) layout(set=0,binding=b,std430) buffer B##b {t v[];}
+#define G gl_WorkGroupID
+#define L gl_LocalInvocationIndex
+#define I gl_GlobalInvocationID.x
+layout(push_constant) uniform Push {uint size;uint step;uint tiles;uint pad;
+#if defined(INTERP) || defined(DIGITINTERP)
+    uint64_t ra,rb,rc;
+#endif
+} pc;
+#ifdef SLICE
+// Move row coordinates 8..15 to the outside. The other row bits
+// stay contiguous within each 256-bit strip.
+layout(local_size_x=256) in;
+IN(0,uvec4,src); OUT(1,uvec4,dst);
+void main(){
+    uint strip=I/512,slice=(I/2)%256;
+    dst[(slice*pc.size+strip)*2+I%2]=src[I];
+}
+#endif
+
+#if defined(GRAM) || defined(BIN1)
+#include "binary.glsl"
+#endif
+#ifdef FOLD
+layout(local_size_x=64) in;
+IN(0,uint,w);IN(1,int,alpha);OUT(2,uint,z);
+void main(){
+    int acc[2][19];
+    [[unroll]] for(uint i=0;i<2;i++)
+        [[unroll]] for(uint h=0;h<19;h++)acc[i][h]=0;
+    for(uint c=0;c<pc.step/4;c++){
+        uint x[2];
+        [[unroll]] for(uint i=0;i<2;i++)x[i]=0;
+        [[unroll]] for(uint j=0;j<4;j++){
+            uint bits=w[(4*c+j)*pc.size+I*2/32];
+            [[unroll]] for(uint i=0;i<2;i++)
+                x[i]|=((bits>>((I*2+i)%32))&1)<<(8*j);
+        }
+        [[unroll]] for(uint h=0;h<18;h++){
+            int a=alpha[c*pc.tiles+h];
+            [[unroll]] for(uint i=0;i<2;i++)
+                acc[i][h]+=dotPacked4x8EXT(int(x[i]),a);
+        }
+        if(pc.tiles==19){
+            [[unroll]] for(uint i=0;i<2;i++)
+                acc[i][18]+=dotPacked4x8EXT(int(x[i]),alpha[c*19+18]);
+        }
+    }
+    [[unroll]] for(uint i=0;i<2;i++)
+        [[unroll]] for(uint j=0;j<19;j++)
+            if(j<pc.tiles)z[j*pc.pad+I*2+i]=uint(acc[i][j]);
+}
+#endif
+#if defined(MIX) || defined(HAMMING) || defined(REDUCE) || defined(INTERP) || defined(BITCOL) || defined(BITROW) || defined(IMAGE) || defined(AGGREGATE) || defined(OUTER)
+#define U uint64_t
+const U P=(1ul<<61)-1ul;
+struct F{U a;U b;U c;};
+struct Pair{F x;F y;};
+struct Round{F x;F y;F z;};
+const F zero=F(0,0,0);
+U norm(U x){x=(x&P)+(x>>61);return min(x,x-P);}
+U plus(U x,U y){return min(x+y,x+y-P);}
+U minus(U x,U y){return min(x-y,x+P-y);}
+F add(F x,F y){return F(plus(x.a,y.a),plus(x.b,y.b),plus(x.c,y.c));}
+F sub(F x,F y){return F(minus(x.a,y.a),minus(x.b,y.b),minus(x.c,y.c));}
+// Reduce the cross product at bit 29 before shifting the low limb.
+U wide(uint a,uint b){
+    uint h,l;
+    umulExtended(a,b,h,l);
+    return packUint2x32(uvec2(l,h));
+}
+U prod(U x,U y){
+    uint a=uint(x),b=uint(x>>32),c=uint(y),d=uint(y>>32);
+    U mid=wide(a,d)+wide(b,c),lo=wide(a,c);
+    return norm((lo&P)+(lo>>61)+(wide(b,d)<<3)+((mid&0x1ffffffful)<<32)+(mid>>29));
+}
+F mul(F x,F y){
+    return F(norm(prod(x.a,y.a)+5ul*plus(prod(x.b,y.c),prod(x.c,y.b))),
+             norm(prod(x.a,y.b)+prod(x.b,y.a)+5ul*prod(x.c,y.c)),
+             norm(prod(x.a,y.c)+prod(x.b,y.b)+prod(x.c,y.a)));
+}
+F lerp3(F x,F y,F t){return add(x,mul(sub(y,x),t));}
+#if defined(MIX) || defined(HAMMING) || defined(IMAGE)
+layout(local_size_x=256) in;
+#else
+layout(local_size_x=128) in;
+#endif
+#endif
+#ifdef OUTER
+#include "outer.glsl"
+#endif
+#ifdef MIX
+IN(0,uint,z); IN(1,U,coeff); OUT(2,Pair,pairs);
+U squash(U lo,U hi){return norm(lo+((hi&0x1ffffffful)<<32)+(hi>>29));}
+void main(){
+    U lo[6],hi[6];
+    [[unroll]] for(uint k=0;k<6;k++){lo[k]=0;hi[k]=0;}
+    if(I<pc.size)for(uint j=0;j<pc.tiles;j++){
+        int v=int(z[j*pc.pad+I]);
+        uint q=uint(v+int(pc.step));
+        [[unroll]] for(uint k=0;k<6;k++){
+            U x=coeff[((k/3)*pc.tiles+j)*3+k%3];
+            lo[k]+=U(uint(x))*q; hi[k]+=(x>>32)*q;
+        }
+    }
+    F x=F(squash(lo[0],hi[0]),squash(lo[1],hi[1]),squash(lo[2],hi[2]));
+    F y=F(squash(lo[3],hi[3]),squash(lo[4],hi[4]),squash(lo[5],hi[5]));
+    uint b=6*pc.tiles;
+    if(I<pc.size){x=sub(x,F(coeff[b],coeff[b+1],coeff[b+2]));y=sub(y,F(coeff[b+3],coeff[b+4],coeff[b+5]));}
+    pairs[I]=Pair(x,sub(y,F(coeff[b+6],coeff[b+7],coeff[b+8])));
+}
+#endif
+#ifdef HAMMING
+IN(0,uint,w); IN(1,F,lut); OUT(2,Pair,pairs);
+void main(){
+    uint col=I/pc.tiles,r=I%pc.tiles;
+    F v=zero;
+    if(r<pc.size){
+        uint offset=col*(pc.size/32)+r/32;
+        for(uint g=0;g<32;g++){
+            uint ix=0;
+            [[unroll]] for(uint j=0;j<8;j++){
+                uint i=(g*8+j)*pc.step+offset;
+                ix|=((w[i]>>(r%32))&1)<<j;
+            }
+            v=add(v,lut[g*256+ix]);
+        }
+    }
+    pairs[I]=Pair(v,sub(v,F(1,0,0)));
+}
+#endif
+#if defined(REDUCE) || defined(AGGREGATE) || defined(DIGITROUND)
+#ifdef DIGITROUND
+IN(0,int,table);IN(2,F,weights);
+#elif defined(REDUCE)
+IN(0,Pair,pairs);
+#else
+IN(0,Round,parts);
+#endif
+OUT(1,Round,partial);
+shared Round tmp[4];
+U sum61(U x){
+    uint a=subgroupAdd(uint(x)&0x3ffffffu),b=subgroupAdd(uint(x>>26)&0x3ffffffu),c=subgroupAdd(uint(x>>52));
+    return norm(U(a)+(U(b)<<26)+(U(c&511u)<<52)+(c>>9));
+}
+F sumF(F x){return F(sum61(x.a),sum61(x.b),sum61(x.c));}
+Round combine(Round x,Round y){return Round(add(x.x,y.x),add(x.y,y.y),add(x.z,y.z));}
+void main(){
+#ifdef DIGITROUND
+    Acc left=zeros(),right=zeros(),slope=zeros();
+#else
+    Round s=Round(zero,zero,zero);
+#endif
+    for(uint j=G.x*512+L;j<min(pc.size,G.x*512+512);j+=128){
+#ifdef DIGITROUND
+        uint i=(j/32)*64+j%32;
+        int a=table[i],b=table[i+32];
+        F u=weights[i],v=weights[i+32];
+        mac(left,u,a);
+        mac(right,v,b);
+        mac(slope,sub(u,v),a-b);
+#elif defined(REDUCE)
+        Pair x=pairs[2*j],y=(2*j+1<pc.step)?pairs[2*j+1]:Pair(zero,zero);
+        s=combine(s,Round(mul(x.x,x.y),mul(y.x,y.y),mul(sub(x.x,y.x),sub(x.y,y.y))));
+#else
+        s=combine(s,parts[j]);
+#endif
+    }
+#ifdef DIGITROUND
+    Round s=Round(result(left),result(right),result(slope));
+#endif
+    Round q=Round(sumF(s.x),sumF(s.y),sumF(s.z));
+    if(subgroupElect())tmp[gl_SubgroupID]=q;
+    barrier();
+    if(L==0)partial[G.x]=combine(combine(tmp[0],tmp[1]),combine(tmp[2],tmp[3]));
+}
+#endif
+#ifdef INTERP
+IN(0,Pair,a);OUT(1,Pair,b);
+void main(){
+    uint i=I+G.y*gl_NumWorkGroups.x*128;
+    if(i>=pc.size)return;
+    Pair x=a[i*2],y=(2*i+1<pc.step)?a[i*2+1]:Pair(zero,zero);
+    F r=F(pc.ra,pc.rb,pc.rc);
+    b[i]=Pair(lerp3(x.x,y.x,r),lerp3(x.y,y.y,r));
+}
+#endif
+
+#ifdef DIGITS
+layout(local_size_x=256) in;
+IN(0,int64_t,x);OUT(1,int,digit);
+void main(){
+    if(I>=pc.size)return;
+    int64_t v=x[I];
+    int m=1<<(pc.step-1);
+    for(uint k=0;k<pc.tiles;k++){
+        int t=((int(v)+m)&(2*m-1))-m;
+        uint pos=pc.pad+I*pc.tiles+k;
+        if(pc.step==8)pos=(pos/6144)*9472+pos%6144;
+        digit[pos]=t;
+        v=(v-t)>>pc.step;
+    }
+}
+#endif
+
+#include "image.glsl"
+#include "dense.glsl"
+
+// Negacyclic coefficient MACs. Lane l computes coefficient l mod 32
+// of one output polynomial. The key is reused across all columns.
+#ifdef RMAC
+layout(local_size_x=128) in;
+IN(0,uint,src);IN(1,uvec2,key);OUT(2,uint64_t,cm);
+const uint64_t modulus=(1ul<<61)-1ul;
+uint64_t reduce64(uint64_t x){
+    x=(x>>61)+(x&modulus);
+    return min(x,x-modulus);
+}
+uint64_t signed64(int64_t x){
+    return reduce64((uint64_t(x)&modulus)+uint64_t((x>>61)+int64_t(modulus)));
+}
+int64_t product(int a,int b){
+    int h,l;
+    imulExtended(a,b,h,l);
+    return int64_t(packUint2x32(uvec2(l,h)));
+}
+void main(){
+    // Use two positive 31-bit limbs. Each chunk accumulates at most
+    // 1024 signed 16-bit coordinates times a limb in signed 64 bits.
+    uint j=gl_SubgroupInvocationID;
+    int64_t lo[4],hi[4];
+    [[unroll]] for(uint h=0;h<4;h++){lo[h]=0;hi[h]=0;}
+    uint col=G.x*4;
+    for(uint t=G.y;t<pc.size;t+=pc.step){
+        int a[4];
+        [[unroll]] for(uint h=0;h<4;h++)
+            a[h]=int(src[pc.tiles+((col+min(h,pc.pad-1-col))*pc.size+t)*32+j]);
+        uvec2 u=key[128*t+L];
+        int l=int(u.x&0x7fffffffu),m=int((u.x>>31)|(u.y<<1));
+        [[unroll]] for(uint k=0;k<32;k++){
+            int x=subgroupShuffle(l,(j-k)&31),y=subgroupShuffle(m,(j-k)&31);
+            [[unroll]] for(uint h=0;h<4;h++){
+                int f=subgroupBroadcast(a[h],k);
+                f=k<=j?f:-f;
+                lo[h]+=product(x,f);
+                hi[h]+=product(y,f);
+            }
+        }
+    }
+    [[unroll]] for(uint h=0;h<4;h++){
+        if(col+h<pc.pad){
+            uint64_t a=signed64(lo[h]),b=signed64(hi[h]);
+            cm[((col+h)*pc.step+G.y)*128+L]=reduce64(a+((b<<31)&modulus)+(b>>30));
+        }
+    }
+}
+#endif
+#ifdef BITCOL
+IN(0,uint,x);IN(1,F,lut);OUT(2,F,v);
+void main(){
+    F val=zero;
+    for(uint c=0;c<pc.step;c+=8){
+        uint k=0;
+        [[unroll]] for(uint j=0;j<8;j++)
+            k|=((x[(c+j)*pc.size+I/32]>>(I%32))&1)<<j;
+        val=add(val,lut[c*32+k]);
+    }
+    v[I]=val;
+}
+#endif
+#ifdef BITROW
+IN(0,uint,x);IN(1,F,lut);OUT(2,F,v);
+void main(){
+    F val=zero;
+    for(uint j=0;j<2048;j+=8){
+        uint idx=0;
+        [[unroll]] for(uint k=0;k<8;k++)
+            idx|=((x[(I/32)*2048+j+k]>>(I%32))&1)<<k;
+        val=add(val,lut[j*32+idx]);
+    }
+    v[I]=val;
+}
+#endif
+
+#ifdef BITFOLD
+// One lane reuses a ring of 32 bits for eight output coefficients.
+// The work is split into independent strips along the column axis.
+layout(local_size_x=128) in;
+IN(0,uint,x);IN(1,ivec4,rot);OUT(2,int,part);
+void main(){
+    uint r=I%2048,first=I/2048*8;
+    int acc[8];
+    [[unroll]] for(uint j=0;j<8;j++)acc[j]=0;
+    for(uint c=G.y;c<pc.size;c+=pc.step){
+        uint bits=x[c*2048+r];
+        if(subgroupAll(bits==0))continue;
+        [[unroll]] for(uint k=0;k<8;k++){
+            int p=int((((bits>>(4*k))&15)*0x00204081u)&0x01010101u);
+            [[unroll]] for(uint i=0;i<2;i++){
+                ivec4 d=rot[c*64+k*8+first/4+i];
+                [[unroll]] for(uint j=0;j<4;j++)acc[i*4+j]+=dotPacked4x8EXT(p,d[j]);
+            }
+        }
+    }
+    [[unroll]] for(uint j=0;j<8;j++)part[G.y*65536+r*32+first+j]=acc[j];
+}
+#endif
+
+#if defined(TRACESHA) || defined(TRACESIMON) || defined(TRACEBLAKE)
+#include "trace.glsl"
+#endif
+#ifdef TRACEPACK
+// SHA16 at K=1024 packs two 16-record columns into each wave.
+layout(local_size_x=256) in;
+IN(0,uvec2,a0); IN(1,uvec2,a1); OUT(2,uint,w); OUT(3,uint,v);
+uint joinPlanes(uvec2 p){
+    return G.y%2==0?(p.x&65535)|(p.y<<16):(p.x>>16)|(p.y&0xffff0000u);
+}
+void main(){
+    uint i=G.y/2*pc.size+I,j=G.y*pc.step+I;
+    w[j]=I<pc.size?joinPlanes(a0[i]):0;
+    v[j]=I<pc.size?joinPlanes(a1[i]):0;
+}
+#endif

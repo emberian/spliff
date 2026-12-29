@@ -1,5 +1,5 @@
 // Build with certify_circuits.py. The generated include holds verbatim slices of
-// the three production headers in separate namespaces. No platform SDK needed.
+// the production headers in separate namespaces. No platform SDK needed.
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -201,16 +201,66 @@ template<class D, class Kind> void emit(Kind kind, bool matrix) {
     CHECK(std::cout.good());
 }
 
+// Symbolically execute the allocated register machine. Each register holds
+// the ID of its most recent definition. Reconstruct every edge, including
+// reads of reused slots, before expanding the resulting DAG.
+static void stream_program(bool sim, bool matrix) {
+    using namespace streaming;
+    Program p(sim);
+    Dag d(sim);
+    CHECK(p.slots >= 2 && p.slots <= 65536);
+    vector<int> regs(p.slots, -1);
+    regs[0] = 0;
+    regs[1] = 1;
+    auto write = [&](int dest, int value) {
+        CHECK(dest > 1 && dest < p.slots);
+        regs[dest] = value;
+    };
+    auto read = [&](int src) {
+        CHECK(src >= 0 && src < p.slots && regs[src] >= 0);
+        return regs[src];
+    };
+    CHECK(int(p.input.size()) == (sim ? d.inputs : 0));
+    for (int j = 0; j < int(p.input.size()); ++j) write(p.input[j], 2 + j);
+    CHECK(int(p.gates.size()) == d.n);
+    for (const auto &gate : p.gates) {
+        write(gate.w, d.wbase + d.idx++);
+        CHECK(gate.stop >= int(d.ops.size()) && gate.stop <= int(p.ops.size()));
+        while (int(d.ops.size()) < gate.stop) {
+            const auto &step = p.ops[d.ops.size()];
+            Op op{};
+            op.count = step.count;
+            CHECK(op.count > 0 && op.count <= 9);
+            for (int k = 0; k < op.count; ++k) {
+                op.src[k] = read(step.src[k]);
+                op.scale[k] = step.scale[k];
+            }
+            write(step.dest, d.size());
+            d.ops.push_back(op);
+        }
+        d.v.push_back(read(gate.v));
+    }
+    CHECK(d.ops.size() == p.ops.size());
+    for (auto slot : p.output) d.out.push_back(read(slot));
+    std::cout << program(d);
+    if (matrix) Expand<Dag>(d).run();
+    std::cout.flush();
+    CHECK(std::cout.good());
+}
+
 int main(int argc, char **argv) {
     std::ios::sync_with_stdio(false);
     CHECK(argc == 4);
     std::string source(argv[1]), name(argv[2]), mode(argv[3]);
     bool sim = name == "simon", matrix = mode == "matrix";
-    CHECK(sim || name == "sha256");
+    CHECK(sim || name == "sha256" || (name == "blake3" && source == "cuda-tensorcore"));
     CHECK(matrix || mode == "dag");
     if (source == "apple-metal") emit<opt::Dag>(sim, matrix);
     else if (source == "linux-avx512-vulkan-xdna2") emit<x86_backend::Dag>(sim, matrix);
-    else if (source == "cuda-tensorcore") emit<cuda_backend::Dag>(sim ? cuda_backend::SIMON : cuda_backend::SHA16, matrix);
+    else if (source == "streaming-low-ram") stream_program(sim, matrix);
+    else if (source == "cuda-tensorcore")
+        emit<cuda_backend::Dag>(sim ? cuda_backend::SIMON :
+                                name == "blake3" ? cuda_backend::BLAKE : cuda_backend::SHA16, matrix);
     else {
         CHECK(source == "cuda-tensorcore_sha64" && !sim);
         emit<cuda_backend::Dag>(cuda_backend::SHA64, matrix);

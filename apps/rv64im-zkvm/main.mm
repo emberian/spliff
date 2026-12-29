@@ -1,125 +1,209 @@
 #include <iostream>
 #include "receipt.hpp"
+#ifndef CHECK_ONLY
 static void fault(string name, Log &l, State &st) {
     if (name == "alu") {
         auto &s = l.rows.back();
-        Dec d = decode(s.word);
+        Dec d = l.decoded.at(s.rom);
         require(!d.mem() && !d.mul() && !d.branch() && d.rd, "fault requires last ALU write");
         s.z ^= 1;
         st.reg[d.rd] = s.z;
-    } else if (name == "fetch")
-        l.rows[0].word ^= 6 << 12;
-    else if (name == "ld") {
+    } else if (name == "ld") {
         for (auto &s : l.rows)
-            if (decode(s.word).op == LD) {
-                s.before ^= 1;
+            if (l.decoded.at(s.rom).op == LD) {
+                // Keep the LD, its output register and the writeback
+                // locally consistent. The consumed cell alone is false.
+                auto rd = l.decoded.at(s.rom).rd;
+                require(rd && !(l.memory[s.access].addr & 7), "LD control");
+                l.memory[s.access].before ^= 1;
+                s.z = st.reg[rd] = l.memory[s.access].before;
                 return;
             }
         throw std::runtime_error("no LD");
     } else if (name == "div") {
         auto &s = l.rows.back();
-        auto op = decode(s.word);
+        auto op = l.decoded.at(s.rom);
         require(op.op == DIVU && op.rd && s.y && s.z && s.x % s.y == 0, "fault requires exact final DIVU");
         // Keep A=B*Q+R and the claimed destination consistent. Only R<B fails.
         s.z--;
-        l.m.front().z = s.z;
         st.reg[op.rd] = s.z;
     } else
-        require(name.empty(), "unknown fault");
+        require(name.empty() || name == "activity" || name == "cap" || name == "byte" || name == "fetch" || name == "opcode" ||
+                    name == "immediate" || name == "mop" || name == "pc" || name == "clock" ||
+                    name == "stamp" || name == "address" || name == "factor" || name == "round" ||
+                    name == "eval" || name == "join" || name == "mport",
+                "unknown fault");
 }
-static void run(bool read, bool metal, const string &path, const string &statement, const string &receipt,
+#endif
+static void run(bool read, bool metal, const string &path, const string &statement, const string &proof,
                 u32 count, string inject) {
     double start = ms();
     Timers tm;
-    if (metal && !gpu)
-        metalInit();
-    Circuit i = makeI(), m = makeM();
-    Image im(path);
-    tm.split("setup");
+    File f(proof, read);
+    u64 magic = 0x52473634494d0008ull;
+    f.item(magic);
+    require(magic == 0x52473634494d0008ull, "receipt header");
+    // Small programs stay inline. Larger public images precede the
+    // digest and final state in the claim. Both forms pin the image ID.
+    File pub(statement, read);
+    vector<u8> rom;
+    if (!read)
+        rom = Image::readImage(path);
+    u64 size = rom.size();
+    f.item(size);
+    require(size && size <= 1 << 26, "ROM length");
+    if (read)
+        rom.resize(size);
+    (size <= 4096 ? f : pub).vec(rom);
+    Image im(std::move(rom));
+    Digest id = im.id;
     State st;
-    Log l;
+    u64 nm = 0, divs = 0, loads = 0, stores = 0, br = 0, taken = 0, ramcells = 0, fetchcells = 0;
+#ifndef CHECK_ONLY
+    Log log;
     if (!read) {
-        st = execute(im, count, l);
-        fault(inject, l, st);
+        if (metal && !gpu)
+            metalInit();
+        // Negative controls execute and prove an internally consistent
+        // alternate ROM while the original public image remains bound.
+        if (inject == "fetch")
+            im.code.at(1) = im.code.at(0);
+        if (inject == "opcode")
+            im.code.at(1) ^= 6u << 12; // ADDI -> ORI
+        if (inject == "immediate")
+            im.code.at(1) ^= 2u << 20;
+        if (inject == "mop")
+            im.code.at(2) ^= 3u << 12; // MUL -> MULHU
+        st = execute(im, count, log);
+        fault(inject, log, st);
+        nm = log.mCount;
     }
+#else
+    require(read, "checker only");
+    (void)count;
+    (void)metal;
+    (void)path;
+#endif
     double traced = ms();
     tm.split("execute");
-    Digest id = im.id;
+    pub.item(id);
+    pub.item(st);
+    pub.end();
+    require(id == im.id && st.count && st.count <= (1 << 20) && st.halt <= 2 && !st.reg[0],
+            "statement image or state");
+    Layout layout(im, st);
+#ifndef CHECK_ONLY
+    Trace trace;
     {
-        File pub(statement, read);
-        pub.item(id);
-        pub.item(st);
-        pub.end();
+        Span lap("setup.collect");
+        trace.collect(layout, log);
     }
-    require(id == im.id && st.count && st.count <= (1 << 20), "statement image or cycles");
-    Hash h("rv64/gram-v1/B4-256-18");
+    if (inject == "byte")
+        trace.freq.at(0)[0]++;
+    divs = log.divs;
+    loads = log.loads;
+    stores = log.memory.size() - loads;
+    br = log.branches;
+    taken = log.taken;
+    ramcells = trace.ramcells;
+    fetchcells = log.fetched;
+#endif
+    if (inject == "pc")
+        im.entry += 4;
+    u32 groups = layout.runs.size();
+    f.item(groups);
+    f.item(layout.extra);
+    require(groups && groups <= im.code.size() + 1 && groups <= st.count, "run histogram");
+    if (read)
+        layout.runs.resize(groups);
+    static_assert(sizeof(Run) == 12);
+    f.vec(layout.runs);
+    layout.validate();
+    Hash h("rv64/rom-runs/v8");
+    h.put(magic);
     h.put(id);
     h.put(st);
-    File f(receipt, read);
-    u64 magic = 0x52473634494d0001ull, nm = l.m.size();
-    f.item(magic);
-    f.item(nm);
-    require(magic == 0x52473634494d0001ull && nm <= st.count, "receipt header");
-    h.put(nm);
-    if (read) {
-        l.rows.resize(st.count);
-        l.m.resize(nm);
-    }
-    f.vec(l.rows);
-    f.vec(l.m);
-    h.put(tree(l.rows.data(), st.count * sizeof(Step)));
-    h.put(tree(l.m.data(), nm * sizeof(MRow)));
-    tm.split("ports");
-    Bus b = memcheck(im, st, l, h, read);
-    Acc a = b.lhs, d = b.rhs;
-    f.item(a);
-    f.item(d);
-    require(!memcmp(&a, &b.lhs, sizeof(a)) && !memcmp(&d, &b.rhs, sizeof(d)), "prefix commitment");
-    h.put(a);
-    h.put(d);
-    tm.split("bus");
-    Shape si(i, false, st.count), sm(m, true, nm);
-    table(si, l, h, f, tm, false);
-    if (nm)
-        table(sm, l, h, f, tm, inject == "div");
+    h.put(groups);
+    h.put(layout.extra);
+    for (auto &r : layout.runs)
+        h.put(r);
+    std::optional<Span> lap;
+    lap.emplace("setup.plan");
+    execution::Plan si(layout);
+    lap.emplace("setup.planes");
+    execution::Planes first(si, read);
+    lap.reset();
+    tm.split("setup");
+#ifndef CHECK_ONLY
+    first.pack(layout, trace, log, inject);
+    log = {};
+    trace = {};
+    tm.split("pack");
+#endif
+    receipt(f, h, layout, first, tm, inject);
+    require(f.bytes < paired::maxWire, "receipt size");
     f.end();
     tm.split("finish");
     double end = ms();
     std::ostringstream o;
     o << std::fixed << std::setprecision(4);
-    o << "{\"job\":\""
-      << (read    ? "verify"
-          : metal ? "metal"
-                  : "cpu")
-      << "\",\"retired\":" << st.count << ",\"m\":" << nm << ",\"div\":" << b.divs << ",\"load\":" << b.loads
-      << ",\"store\":" << b.stores << ",\"branch\":" << b.br << ",\"taken\":" << b.taken
-      << ",\"ram_cells\":" << b.ramcells << ",\"fetch_cells\":" << b.fetchcells << ",\"factors\":" << b.pairs
-      << ",\"ipads\":" << si.h * K - st.count << ",\"mpads\":" << sm.h * K - nm << ",\"iw\":" << si.m
-      << ",\"iv\":" << si.n << ",\"mw\":" << sm.m << ",\"mv\":" << sm.n << ",\"bytes\":" << f.bytes
-      << ",\"rss\":" << peak() << ",\"device_ms\":" << gpuMS << ",\"longest_device_ms\":" << maxGPU
-      << ",\"wall_ms\":" << end - start << ",\"trace_ms\":" << end - traced << ",\"image\":\"" << hexstr(id)
-      << "\",\"pc\":" << st.pc << ",\"a0\":" << st.reg[10] << ",\"halt\":" << st.halt << ",\"memory\":\""
-      << hexstr(st.mem) << "\",\"transcript\":\"" << hexstr(h.digest()) << "\",\"ms\":{";
-    bool first = true;
+    o << "{\"job\":\"" << (read ? "verify" : metal ? "metal" : "cpu") << "\",\"retired\":" << st.count;
+    if (!read)
+        o << ",\"m\":" << nm << ",\"div\":" << divs << ",\"load\":" << loads << ",\"store\":" << stores
+          << ",\"branch\":" << br << ",\"taken\":" << taken << ",\"ram_cells\":" << ramcells
+          << ",\"fetch_cells\":" << fetchcells;
+    if (!read)
+        o << ",\"MHz\":" << std::setprecision(9) << st.count / (1000 * (end - start)) << std::setprecision(4);
+    o << ",\"factors\":" << si.events << ",\"bus_leaves\":" << si.bus * K << ",\"runs\":" << groups
+      << ",\"ram_rows\":" << (read ? layout.mem : loads + stores) << ",\"boundary_rows\":" << layout.fixed() + layout.extra
+      << ",\"byte_rows\":" << (layout.byteTable ? 65536 : 0) << ",\"mul_rows\":" << (read ? layout.m : nm)
+      << ",\"raw_bits\":" << si.raw << ",\"committed_bits\":" << u64(si.m) * K
+      << ",\"bits_per_cycle\":" << double(si.m) * K / st.count << ",\"iw\":" << si.m << ",\"iv\":" << si.n
+      << ",\"bytes\":" << f.bytes << ",\"rss\":" << peak() << ",\"device_ms\":" << gpuMS
+      << ",\"longest_device_ms\":" << maxGPU << ",\"wall_ms\":" << end - start
+      << ",\"trace_ms\":" << end - traced << ",\"image\":\"" << hexstr(id) << "\",\"pc\":" << st.pc
+      << ",\"a0\":" << st.reg[10] << ",\"halt\":" << st.halt << ",\"io\":\"" << hexstr(st.io)
+      << "\",\"transcript\":\"" << hexstr(h.digest()) << "\",\"ms\":{";
+    bool comma = false;
     for (auto &[k, v] : tm.times) {
-        if (!first)
+        if (comma)
             o << ",";
         o << "\"" << k << "\":" << v;
-        first = false;
+        comma = true;
     }
-    std::cout << o.str() << "}}" << std::endl;
+    o << "}";
+    if (Span::on) {
+        o << ",\"spans\":{";
+        comma = false;
+        for (auto &[k, v] : Span::total) {
+            o << (comma ? "," : "") << "\"" << k << "\":" << v;
+            comma = true;
+        }
+        o << "},\"marks\":[";
+        comma = false;
+        for (auto &[k, v] : Span::marks) {
+            o << (comma ? "," : "") << "[\"" << k << "\"," << v << "]";
+            comma = true;
+        }
+        o << "]";
+        Span::marks.clear();
+        Span::total.clear();
+    }
+    std::cout << o.str() << "}" << std::endl;
 }
 int main(int argc, char **argv) {
     @autoreleasepool {
         try {
             checkLock();
 #ifdef WARM_RUN
-            require(argc == 6, "usage: python3 ../../scripts/locked.py build/warm cpu|metal guest claim receipt N");
+            require(argc == 6 || argc == 7, "usage: build/warm cpu|metal guest claim receipt N [samples]");
             bool metal = string(argv[1]) == "metal";
             require(metal || string(argv[1]) == "cpu", "backend");
             u64 n = std::stoull(argv[5]);
             require(n && n <= (1 << 20), "cycle limit");
-            for (int i = 0; i <= 10; i++) {
+            int samples = argc == 7 ? std::stoi(argv[6]) : 10;
+            require(samples > 0 && samples <= 30, "samples");
+            for (int i = 0; i <= samples; i++) {
                 @autoreleasepool {
                     maxGPU = gpuMS = 0;
                     run(false, metal, argv[2], argv[3], argv[4], n, "");
@@ -130,19 +214,15 @@ int main(int argc, char **argv) {
                 }
             }
 #elif defined(CHECK_ONLY)
-            require(argc == 4, "usage: python3 ../../scripts/locked.py build/check guest claim receipt");
-            run(true, false, argv[1], argv[2], argv[3], 0, "");
+            require(argc == 3, "usage: build/check claim receipt");
+            run(true, false, "", argv[1], argv[2], 0, "");
 #else
-            require(
-                argc >= 5,
-                "usage: python3 ../../scripts/locked.py build/rv cpu|metal|verify guest.bin statement receipt [N] [fault]");
+            require(argc == 6 || argc == 7, "usage: build/rv cpu|metal program claim receipt N [fault]");
             string mode = argv[1];
-            bool read = mode == "verify";
-            require((read && argc == 5) || ((mode == "cpu" || mode == "metal") && (argc == 6 || argc == 7)),
-                    "mode or args");
-            u64 count = read ? 1 : std::stoull(argv[5]);
+            require(mode == "cpu" || mode == "metal", "engine");
+            u64 count = std::stoull(argv[5]);
             require(count && count <= (1 << 20), "cycle limit");
-            run(read, mode == "metal", argv[2], argv[3], argv[4], count, argc == 7 ? argv[6] : "");
+            run(false, mode == "metal", argv[2], argv[3], argv[4], count, argc == 7 ? argv[6] : "");
 #endif
         } catch (const std::exception &e) {
             fprintf(stderr, "REJECT %s\n", e.what());

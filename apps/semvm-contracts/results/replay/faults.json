@@ -1,0 +1,427 @@
+[
+  [
+    "sem",
+    "conservation",
+    "REJECT transpose"
+  ],
+  [
+    "sem",
+    "product",
+    "REJECT polynomial-carry transpose"
+  ],
+  [
+    "sem",
+    "digest",
+    "REJECT transpose"
+  ],
+  [
+    "sem",
+    "fuel",
+    "REJECT transpose"
+  ],
+  [
+    "sem",
+    "arena",
+    "REJECT memory"
+  ],
+  [
+    "sem",
+    "bus",
+    "REJECT memory"
+  ],
+  [
+    "sem",
+    "C",
+    "REJECT memory"
+  ],
+  [
+    "sem",
+    "Y",
+    "REJECT sumcheck"
+  ],
+  [
+    "sem",
+    "G",
+    "REJECT sumcheck"
+  ],
+  [
+    "sem",
+    "blind",
+    "REJECT sumcheck"
+  ],
+  [
+    "sem",
+    "Wprime",
+    "REJECT sumcheck"
+  ],
+  [
+    "sem",
+    "round",
+    "REJECT sumcheck"
+  ],
+  [
+    "sem",
+    "terminal",
+    "REJECT sumcheck"
+  ],
+  [
+    "sem",
+    "u2",
+    "REJECT sumcheck"
+  ],
+  [
+    "sem",
+    "mask_eval",
+    "REJECT sumcheck"
+  ],
+  [
+    "sem",
+    "gaussian",
+    "REJECT sumcheck"
+  ],
+  [
+    "sem",
+    "polarization",
+    "REJECT sumcheck"
+  ],
+  [
+    "sem",
+    "extra",
+    "REJECT wire length"
+  ],
+  [
+    "sem",
+    "short",
+    "REJECT wire length"
+  ],
+  [
+    "spl",
+    "alias",
+    "ACCEPT"
+  ],
+  [
+    "spl",
+    "underflow",
+    "REJECT transpose"
+  ],
+  [
+    "spl",
+    "overflow",
+    "REJECT transpose"
+  ],
+  [
+    "spl",
+    "decimals",
+    "REJECT transpose"
+  ],
+  [
+    "spl",
+    "owner",
+    "REJECT transpose"
+  ],
+  [
+    "spl",
+    "signer",
+    "REJECT transpose"
+  ],
+  [
+    "spl",
+    "meter",
+    "REJECT transpose"
+  ],
+  [
+    "spl",
+    "bus",
+    "REJECT memory"
+  ],
+  [
+    "spl",
+    "C",
+    "REJECT memory"
+  ],
+  [
+    "spl",
+    "Y",
+    "REJECT sumcheck"
+  ],
+  [
+    "spl",
+    "G",
+    "REJECT sumcheck"
+  ],
+  [
+    "spl",
+    "blind",
+    "REJECT sumcheck"
+  ],
+  [
+    "spl",
+    "Wprime",
+    "REJECT sumcheck"
+  ],
+  [
+    "spl",
+    "round",
+    "REJECT sumcheck"
+  ],
+  [
+    "spl",
+    "terminal",
+    "REJECT sumcheck"
+  ],
+  [
+    "spl",
+    "u2",
+    "REJECT sumcheck"
+  ],
+  [
+    "spl",
+    "mask_eval",
+    "REJECT sumcheck"
+  ],
+  [
+    "spl",
+    "gaussian",
+    "REJECT sumcheck"
+  ],
+  [
+    "spl",
+    "extra",
+    "REJECT wire length"
+  ],
+  [
+    "spl",
+    "short",
+    "REJECT wire length"
+  ],
+  [
+    "evm",
+    "slot",
+    "REJECT memory"
+  ],
+  [
+    "evm",
+    "key",
+    "REJECT transpose"
+  ],
+  [
+    "evm",
+    "victim",
+    "REJECT transpose"
+  ],
+  [
+    "evm",
+    "recipient",
+    "REJECT transpose"
+  ],
+  [
+    "evm",
+    "underflow",
+    "REJECT transpose"
+  ],
+  [
+    "evm",
+    "overflow",
+    "ACCEPT"
+  ],
+  [
+    "evm",
+    "gas",
+    "REJECT transpose"
+  ],
+  [
+    "evm",
+    "selector",
+    "REJECT transpose"
+  ],
+  [
+    "evm",
+    "value",
+    "REJECT transpose"
+  ],
+  [
+    "evm",
+    "second",
+    "REJECT transpose"
+  ],
+  [
+    "evm",
+    "bus",
+    "REJECT memory"
+  ],
+  [
+    "evm",
+    "C",
+    "REJECT memory"
+  ],
+  [
+    "evm",
+    "Y",
+    "REJECT sumcheck"
+  ],
+  [
+    "evm",
+    "G",
+    "REJECT sumcheck"
+  ],
+  [
+    "evm",
+    "blind",
+    "REJECT sumcheck"
+  ],
+  [
+    "evm",
+    "Wprime",
+    "REJECT sumcheck"
+  ],
+  [
+    "evm",
+    "round",
+    "REJECT sumcheck"
+  ],
+  [
+    "evm",
+    "terminal",
+    "REJECT sumcheck"
+  ],
+  [
+    "evm",
+    "u2",
+    "REJECT sumcheck"
+  ],
+  [
+    "evm",
+    "mask_eval",
+    "REJECT sumcheck"
+  ],
+  [
+    "evm",
+    "gaussian",
+    "REJECT sumcheck"
+  ],
+  [
+    "evm",
+    "extra",
+    "REJECT wire length"
+  ],
+  [
+    "evm",
+    "short",
+    "REJECT wire length"
+  ],
+  [
+    "core",
+    "slot",
+    "REJECT memory"
+  ],
+  [
+    "core",
+    "key",
+    "REJECT transpose"
+  ],
+  [
+    "core",
+    "victim",
+    "REJECT transpose"
+  ],
+  [
+    "core",
+    "recipient",
+    "REJECT transpose"
+  ],
+  [
+    "core",
+    "underflow",
+    "REJECT transpose"
+  ],
+  [
+    "core",
+    "overflow",
+    "ACCEPT"
+  ],
+  [
+    "core",
+    "gas",
+    "REJECT transpose"
+  ],
+  [
+    "core",
+    "selector",
+    "REJECT transpose"
+  ],
+  [
+    "core",
+    "value",
+    "REJECT transpose"
+  ],
+  [
+    "core",
+    "second",
+    "REJECT transpose"
+  ],
+  [
+    "core",
+    "bus",
+    "REJECT memory"
+  ],
+  [
+    "core",
+    "C",
+    "REJECT memory"
+  ],
+  [
+    "core",
+    "Y",
+    "REJECT sumcheck"
+  ],
+  [
+    "core",
+    "G",
+    "REJECT sumcheck"
+  ],
+  [
+    "core",
+    "blind",
+    "REJECT sumcheck"
+  ],
+  [
+    "core",
+    "Wprime",
+    "REJECT sumcheck"
+  ],
+  [
+    "core",
+    "round",
+    "REJECT sumcheck"
+  ],
+  [
+    "core",
+    "terminal",
+    "REJECT sumcheck"
+  ],
+  [
+    "core",
+    "u2",
+    "REJECT sumcheck"
+  ],
+  [
+    "core",
+    "mask_eval",
+    "REJECT sumcheck"
+  ],
+  [
+    "core",
+    "gaussian",
+    "REJECT sumcheck"
+  ],
+  [
+    "core",
+    "extra",
+    "REJECT wire length"
+  ],
+  [
+    "core",
+    "short",
+    "REJECT wire length"
+  ]
+]

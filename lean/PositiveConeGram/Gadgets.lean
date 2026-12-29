@@ -617,7 +617,14 @@ def KKT (A : Auction) (x : Vec) (P : Int) (a b u z : Vec) : Prop :=
 def Certified (A : Auction) (x : Vec) : Prop :=
   ∃ P a b u z, A.KKT x P a b u z
 
-private theorem regime_best {bits : Nat} {q x r a b u z : Int}
+theorem feasible_zero (A : Auction) : A.Feasible (fun _ => 0) := by
+  refine ⟨fun i hi => ⟨Int.le_refl 0, A.capacity i hi⟩, ?_⟩
+  unfold total
+  have hz : ∀ m, sumR m (fun _ => (0 : Int)) = 0 := by
+    intro m; induction m <;> simp_all [sumR]
+  simpa only [Int.mul_zero] using hz A.n
+
+theorem regime_best {bits : Nat} {q x r a b u z : Int}
     (h : Regime bits q x r a b u z) {y : Int} (hy : 0 ≤ y ∧ y ≤ q) :
     r * y ≤ r * x := by
   have ha := (Gates.boolDefect_eq_zero_iff a).mp h.aBit
@@ -636,6 +643,19 @@ private theorem regime_best {bits : Nat} {q x r a b u z : Int}
   · rw [hb, Int.mul_one] at hr
     have he := h.empty hb
     exact Int.mul_le_mul_of_nonpos_left (by omega) (by omega)
+
+theorem Regime.bounds_and_disjoint {bits : Nat} {q x r a b u z : Int}
+    (h : Regime bits q x r a b u z) :
+    (a = 0 ∨ a = 1) ∧ (b = 0 ∨ b = 1) ∧ ¬ (a = 1 ∧ b = 1) ∧
+    x ≤ q ∧ (∀ y, 0 ≤ y ∧ y ≤ q → r * y ≤ r * x) := by
+  have ha := (Gates.boolDefect_eq_zero_iff a).mp h.aBit
+  have hb := (Gates.boolDefect_eq_zero_iff b).mp h.bBit
+  have hex := (Gates.boolDefect_eq_zero_iff (a + b)).mp h.exclusive
+  have hu := h.unused
+  have hs := h.slack
+  refine ⟨ha, hb, ?_, by omega, fun y hy => regime_best h hy⟩
+  rintro ⟨rfl, rfl⟩
+  rcases hex with h0 | h1 <;> omega
 
 private theorem reduced_total {A : Auction} {x : Vec} (hx : A.Feasible x) (P : Int) :
     sumR A.n (fun i => A.benefit P i * x i) = A.welfare x := by

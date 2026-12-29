@@ -1,14 +1,26 @@
 #include "io.hpp"
 #include "faults.hpp"
 #include "kat.hpp"
+#include "compact_verify.hpp"
 int main(int argc, char **argv) {
     setbuf(stdout, nullptr);
     CHECK(argc >= 4);
-    knownAnswers();
     int k = atoi(argv[1]), trials = atoi(argv[3]);
     CHECK(k >= 0 && k < 4);
-    Statement s{Kind(k)};
     bool b = argv[2][0] == 'B';
+    if (argc > 4 && string(argv[4]) == "zk") {
+        try {
+            compact::require(string(argv[2]) == "A" && (argc == 5 || argc == 7),
+                             "usage: verify 0..3 A 1 zk [public proof]");
+            compact::verifyFiles(Kind(k), argc == 7 ? argv[5] : nullptr, argc == 7 ? argv[6] : nullptr);
+            return 0;
+        } catch (const std::exception &e) {
+            fprintf(stderr, "REJECT %s\n", e.what());
+            return 1;
+        }
+    }
+    knownAnswers();
+    Statement s{Kind(k)};
     readFile(string(s.name()) + ".public", s.pub.data(), 8 * s.pub.size());
     Proof p(s, b);
     vector<u8> wire(p.size());

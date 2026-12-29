@@ -2,6 +2,7 @@
 """Fail closed on private content, unreadable paths or generated files."""
 import os
 from pathlib import Path
+import re
 import stat
 import sys
 
@@ -22,21 +23,58 @@ RULES = {
     ],
     "internal identifier": [
         ("toke", "man"), ("xb", "us"), ("swarm", "-build"), ("swarm", "-slot"),
-        ("bench", "-mode"), ("ast", "ra_opt"), ("ast", "ra_", "co", "lab"),
-        ("ast", "ra_", "pers", "vati"), ("halcy", "oxai"), ("cmr", "x64"),
+        ("bench", "-mode"), ("halcy", "oxai"), ("cmr", "x64"),
         ("lunar", ".town"), ("sub", "carbon"), ("PROM", "PT.md"),
     ],
 }
+# These two also occur inside ordinary identifiers (a BLAS enum spells the
+# first), so they count only when no letter adjoins them.
+WHOLE = [("ast", "ra"), ("co", "lab")]
+RULES["internal identifier"] += WHOLE
 PATTERNS = [(category, "".join(parts).lower().encode())
             for category, group in RULES.items() for parts in group]
-OVERLAP = max(len(word) for _, word in PATTERNS) - 1
+BOUNDED = {"".join(parts).encode(): re.compile(rb"(?<![a-z])" + "".join(parts).encode() + rb"(?![a-z])")
+           for parts in WHOLE}
+
+# A word written as character escapes or as a hex dump yields the same
+# octets once compiled or read, so every such spelling is decoded and matched too.
+ESCAPE = re.compile(
+    rb"\\[xX]([0-9a-fA-F]{2})|\\u\{([0-9a-fA-F]{1,6})\}|\\U([0-9a-fA-F]{8})|\\u([0-9a-fA-F]{4})"
+    rb"|%([0-9a-fA-F]{2})|&#[xX]([0-9a-fA-F]{1,6});|\\([0-7]{1,3})|&#([0-9]{1,7});")
+GAP = rb"[\s,:;-]{1,16}(?:0[xX])?"
+DUMP = re.compile(rb"[0-9a-fA-F]{2}(?:" + GAP + rb"[0-9a-fA-F]{2}){3,}")
+PAIR = re.compile(rb"(?:0[xX])?([0-9a-fA-F]{2})")
+HEX = re.compile(rb"[0-9a-fA-F]{8,}")
+# The widest spelling of one character is twenty octets: a 0x byte and sixteen separators.
+OVERLAP = 20 * max(len(word) for _, word in PATTERNS) - 1
 BUILD_DIRS = {"target", ".lake"}
 ARTIFACTS = {".a", ".o", ".olean", ".proof", ".pyc", ".dylib", ".spv", ".xclbin"}
 
 
+def octet(match):
+    index = match.lastindex
+    value = int(match.group(index), 8 if index == 7 else 10 if index == 8 else 16)
+    return bytes([value]) if value < 256 else b"?"
+
+
+def spellings(data):
+    """Return the data followed by every octet string its escapes and hex dumps spell."""
+    parts = [data]
+    if b"\\" in data or b"%" in data or b"&#" in data:
+        parts.append(ESCAPE.sub(octet, data))
+    for run in DUMP.findall(data):
+        parts.append(bytes.fromhex(b"".join(PAIR.findall(run)).decode()))
+    for run in HEX.findall(data):
+        # Either nibble alignment may hold the text.
+        for digits in (run[:len(run) & ~1], run[1:][:(len(run) - 1) & ~1]):
+            parts.append(bytes.fromhex(digits.decode()))
+    return b"\0".join(parts)
+
+
 def matches(data):
-    folded = data.lower()
-    return {label for label, word in PATTERNS if word in folded}
+    folded = spellings(data).lower()
+    return {label for label, word in PATTERNS
+            if (BOUNDED[word].search(folded) if word in BOUNDED else word in folded)}
 
 
 def scan_file(path):

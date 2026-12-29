@@ -1,5 +1,7 @@
 #pragma once
+#ifndef CHECK_ONLY
 #import <Metal/Metal.h>
+#endif
 #import <Foundation/Foundation.h>
 #include <Accelerate/Accelerate.h>
 #include <arm_neon.h>
@@ -18,6 +20,7 @@
 #include <unistd.h>
 #include "../../third_party/blake3/blake3.h"
 #include "../../prover/wire_domains.h"
+#include "profile.hpp"
 using std::array, std::vector, std::string;
 using u8 = uint8_t;
 using i8 = int8_t;
@@ -38,8 +41,9 @@ constexpr u32 P[] = {2147483137, 2147478017};
             abort();                                                                                         \
         }                                                                                                    \
     } while (0)
-static void checkLock() {
+[[maybe_unused]] static void checkLock() {
     const char *s = getenv("BENCH_LOCK_FD");
+    if (!s) return;
     CHECK(s);
     int fd = atoi(s);
     struct stat a, b;
@@ -48,10 +52,14 @@ static void checkLock() {
     CHECK(flock(fd, LOCK_EX | LOCK_NB) == 0);
 }
 template <class F> void par(int n, F fn) {
+#ifdef RV_SERIAL_CHECK
+    for (int i = 0; i < n; ++i) fn(i);
+#else
     dispatch_apply_f(n, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), &fn,
                      [](void *p, size_t i) { (*static_cast<F *>(p))(i); });
+#endif
 }
-static double ms() {
+[[maybe_unused]] static double ms() {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch())
         .count();
 }
@@ -77,6 +85,20 @@ struct Hash {
         return d;
     }
 };
+#ifdef CHECK_ONLY
+// The standalone checker has no device object, command submission
+// code, GPU allocation, shader loader or Metal framework dependency.
+template <class U> struct Shared {
+    std::unique_ptr<U[]> storage;
+    U *p;
+    size_t n;
+    explicit Shared(size_t count, bool = false)
+        : storage(std::make_unique<U[]>(count)), p(storage.get()), n(count) {}
+    size_t size() const { return n * sizeof(U); }
+    U &operator[](size_t i) const { return p[i]; }
+};
+static constexpr double gpuMS = 0, maxGPU = 0;
+#else
 using Buf = id<MTLBuffer>;
 static id<MTLDevice> gpu;
 static id<MTL4CommandQueue> queue;
@@ -96,7 +118,7 @@ static Pipe pipeline(const char *s) {
     }
     return p;
 }
-static void metalInit() {
+[[maybe_unused]] static void metalInit() {
     gpu = MTLCreateSystemDefaultDevice();
     CHECK(gpu && gpu.hasUnifiedMemory && [gpu supportsFamily:MTLGPUFamilyMetal4]);
     queue = [gpu newMTL4CommandQueue];
@@ -104,7 +126,16 @@ static void metalInit() {
     NSError *e = nil;
     NSString *src =
         [NSString stringWithContentsOfFile:@"kernels.metal" encoding:NSUTF8StringEncoding error:&e];
-    CHECK(src);
+    NSString *shared =
+        [NSString stringWithContentsOfFile:@"../../prover/libspliff/kernels.metal"
+                                  encoding:NSUTF8StringEncoding error:&e];
+    NSString *paired = [NSString stringWithContentsOfFile:@"../../prover/apple-metal/paired.metal"
+                                                 encoding:NSUTF8StringEncoding
+                                                    error:&e];
+    NSString *trace = [NSString stringWithContentsOfFile:@"trace.inc" encoding:NSUTF8StringEncoding error:&e];
+    CHECK(src && shared && paired && trace);
+    src=[src stringByAppendingFormat:@"\n%@", trace];
+    src = [NSString stringWithFormat:@"%@\n%@\n%@", shared, paired, src];
     MTLCompileOptions *opts = [MTLCompileOptions new];
     opts.languageVersion = MTLLanguageVersion4_0;
     lib = [gpu newLibraryWithSource:src options:opts error:&e];
@@ -117,7 +148,8 @@ template <class U> struct Shared {
     Buf b = nil;
     U *p;
     size_t n;
-    explicit Shared(size_t n) : n(n) {
+    // The flag marks a buffer its owner rewrites in full before use.
+    explicit Shared(size_t n, bool = false) : n(n) {
         if (!gpu) {
             p = (U *)calloc(n, sizeof(U));
             CHECK(p);
@@ -182,7 +214,8 @@ struct Batch {
         [enc setArgumentTable:table];
         [enc dispatchThreadgroups:MTLSizeMake(x, y, z) threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
     }
-    void wait() {
+    void wait() { waitWith([]{}); }
+    template<class Fn> void waitWith(Fn alongside) {
         [enc endEncoding];
         [resources commit];
         [cb endCommandBuffer];
@@ -199,6 +232,7 @@ struct Batch {
         }];
         id<MTL4CommandBuffer> buffers[] = {cb};
         [queue commit:buffers count:1 options:opt];
+        alongside();
         dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
         if (!success)
             throw std::runtime_error("Metal 4 submission failed");
@@ -216,3 +250,4 @@ template <class F> static void slices(u32 n, u32 step, F issue) {
         }
     }
 }
+#endif

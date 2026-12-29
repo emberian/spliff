@@ -144,10 +144,11 @@ void main(){
 layout(local_size_x=128) in;
 IN(0,uvec2,raw);OUT(1,uint,packedJ);
 void main(){
-    uvec2 x=raw[I/8]>>((I%8)*4);
+    uint idx=I+G.y*gl_NumWorkGroups.x*128;
+    uvec2 x=raw[idx/8]>>((idx%8)*4);
     uint y=0;
     [[unroll]] for(uint j=0;j<4;j++)y|=((((x.x>>j)&1)-((x.y>>j)&1))&255)<<(8*j);
-    packedJ[I]=y;
+    packedJ[idx]=y;
 }
 #endif
 

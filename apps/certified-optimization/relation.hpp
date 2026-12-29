@@ -2,29 +2,18 @@
 #include "fixtures.hpp"
 
 namespace opt {
-// W is the committed binary vector, I the public binary vector, then a constant 1.
-// V consists of W, the additional cone rows, and zeros for alignment.
-// Equalities are separate integer rows, checked on every folded lane.
+// Reference relation on private bits, public fields and a final constant one.
+constexpr int flowPiBits = 20, flowZBits = 21;
 struct Shape {
     Kind kind;
-    int lanes, words, prefix, used, n, inputs, m, rows, vm, bits;
+    int prefix, n, inputs;
     explicit Shape(Kind k) : kind(k) {
-        lanes = k == Packing ? 256 : 64;
-        words = lanes / 64;
         prefix = k == Auction ? 2048 : k == Flow ? 1024 : 0;
-        used = k == Auction ? 64 * 66 : k == Flow ? 32 * 69 + 16 * 18 : 4 * E + 6 * N + 9;
+        n = k == Auction ? 64 * 66 : k == Flow ? 32 * (50 + flowZBits) + 16 * flowPiBits : 4 * E + 6 * N + 9;
         inputs = k == Auction ? 64 * 16 + 16 : k == Flow ? 32 * 16 + 16 * 22 : E + N;
-        int align = 8192 / lanes;
-        n = (used + align - 1) / align * align;
-        int extra = k == Auction ? 64 * 49 : k == Flow ? 32 * 52 : 2 * E;
-        rows = (n + extra + align - 1) / align * align;
-        m = n * lanes;
-        vm = rows * lanes;
-        bits = std::bit_width(unsigned(vm - 1));
     }
-    int count() const { return lanes * 256; }
+    int count() const { return kind == Packing ? 65536 : 16384; }
     const char *name() const { return kind == Auction ? "auction" : kind == Flow ? "flow" : "ilp"; }
-    int iosize() const { return inputs * words * 256; }
 };
 struct Term {
     int src, scale;
@@ -42,9 +31,6 @@ struct Dag : Shape {
             cg();
         else
             kkt();
-        for (int i = used; i < n; i++)
-            linear.push_back({{{i, 1}}});
-        REQUIRE(n + int(cone.size()) <= rows);
         // Bound every partial sum, including on malformed openings.
         for (auto table : {&cone, &linear})
             for (auto &eq : *table) {
@@ -58,7 +44,7 @@ struct Dag : Shape {
     }
     void kkt() {
         bool flow = kind == Flow;
-        int edges = flow ? 32 : 64, width = flow ? 19 : 16;
+        int edges = flow ? 32 : 64, width = flow ? flowZBits : 16;
         int pi = prefix + (width + 18) * edges;
         vector<Row> balance(flow ? 16 : 1);
         for (int e = 0; e < edges; e++) {
@@ -73,8 +59,8 @@ struct Dag : Shape {
             price.word(minus, 1, 1 << width);
             if (flow) {
                 price.word(cost, 16, -1);
-                price.word(pi + 18 * tail(e), 18, -1);
-                price.word(pi + 18 * head(e), 18);
+                price.word(pi + flowPiBits * tail(e), flowPiBits, -1);
+                price.word(pi + flowPiBits * head(e), flowPiBits);
                 balance[tail(e)].word(x, 16, -1);
                 balance[head(e)].word(x, 16);
             } else {
@@ -189,9 +175,9 @@ template <class Sink> void encodeTrade(Sink &s, const Book &b, const Trade &t, b
 }
 template <class Sink> void encodeFlow(Sink &s, const Network &a, const Route &r, bool cheat = false) {
     for (int e = 0; e < 32; e++)
-        regime(s, 19, a.cap[e], r.f[e], r.pi[head(e)] - r.pi[tail(e)] - a.cost[e], cheat);
+        regime(s, flowZBits, a.cap[e], r.f[e], r.pi[head(e)] - r.pi[tail(e)] - a.cost[e], cheat);
     for (int v = 0; v < 16; v++) {
-        s.w(18, r.pi[v]);
+        s.w(flowPiBits, r.pi[v]);
         int b = v == 0 ? -a.amount : v == 15 ? a.amount : 0;
         s.pub(22, unsigned(b) & ((1u << 22) - 1));
     }
@@ -222,7 +208,7 @@ struct Scalar {
     void w(int width, unsigned x) { put(i, width, x); }
     void pub(int width, unsigned x) { put(j, width, x); }
     bool valid(const Dag &d) const {
-        REQUIRE(i == d.used && j == d.n + d.inputs);
+        REQUIRE(i == d.n && j == d.n + d.inputs);
         return d.check([&](int k) { return data[k]; });
     }
 };

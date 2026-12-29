@@ -1,20 +1,31 @@
-export TMPDIR := $(CURDIR)/tmp
-export CLANG_MODULE_CACHE_PATH := $(CURDIR)/tmp/modules
-FLAGS=-O3 -mcpu=native -Wall -Wextra -Wno-unused-parameter -fno-strict-aliasing -g0
-B3=tmp/blake3.o tmp/blake3_neon.o tmp/blake3_portable.o tmp/blake3_dispatch.o
+all: aggregate
+export PYTHONDONTWRITEBYTECODE := 1
+LIB := ../../prover/libspliff
+FLAGS := -std=c++20 -O3 -mcpu=native -fno-strict-aliasing -Wall -Wextra -Wno-unused-parameter -isystem $(LIB)/include
+B3 := tmp/blake3.o tmp/blake3_neon.o tmp/blake3_portable.o tmp/blake3_dispatch.o
+HEADERS := $(wildcard *.hpp $(LIB)/include/spliff/*.hpp) ../../prover/wire_domains.h Makefile
 
-all: ef_pq_bench
-
-ef_pq_bench: main.mm $(wildcard *.hpp) ../../prover/wire_domains.h kernels.metal $(B3) | tmp
-	clang++ $(FLAGS) -std=c++20 -fobjc-arc -DACCELERATE_NEW_LAPACK main.mm $(B3) -framework Accelerate -framework Metal -framework Foundation -o $@
-
-tmp/%.o: ../../third_party/blake3/%.c | tmp
-	clang $(FLAGS) -DBLAKE3_USE_NEON=1 -c $< -o $@
-
+tmp/%.o: ../../third_party/blake3/%.c $(wildcard ../../third_party/blake3/*.h) | tmp
+	clang -O3 -mcpu=native -DBLAKE3_USE_NEON=1 -c $< -o $@
 tmp:
-	mkdir -p tmp results
+	mkdir -p tmp
 
+.PHONY: all aggregate test test-aggregate clean interop
+aggregate: tmp/pq_prove tmp/pq_verify
+tmp/pq_verify: FLAGS += -DCHECK_ONLY
+tmp/pq_prove: FLAGS += -DSPLIFF_ENABLE_METAL -framework Metal -framework Foundation
+tmp/pq_prove tmp/pq_verify: aggregate.mm $(HEADERS) $(B3)
+	clang++ $(FLAGS) -fobjc-arc $< $(B3) -o $@
+
+test test-aggregate: aggregate
+	python3 -B check_aggregate.py --hash-test
+
+OPENSSL ?= /opt/homebrew/opt/openssl@3
+interop: tmp/interop
+	./tmp/interop
+tmp/interop: interop.mm $(HEADERS) $(B3)
+	clang++ $(FLAGS) -I$(OPENSSL)/include -L$(OPENSSL)/lib $< $(B3) -lcrypto -o $@
+tmp/test_adjoint: test_adjoint.mm $(HEADERS) $(B3)
+	clang++ $(FLAGS) -fobjc-arc $< $(B3) -o $@
 clean:
-	rm -rf ef_pq_bench tmp/*.o
-
-$(B3): $(wildcard ../../third_party/blake3/*.h)
+	rm -f tmp/pq_prove tmp/pq_verify tmp/interop tmp/test_adjoint $(B3)

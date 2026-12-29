@@ -1,0 +1,19 @@
+name = "OsakaZkEvm"
+version = "0.1.0"
+defaultTargets = ["ZkEvm", "RealOsakaZkEvm", "emit-zkevm-cones"]
+
+[[require]]
+name = "PositiveConeGram"
+path = "../../../lean"
+
+[[lean_lib]]
+name = "ZkEvm"
+globs = ["ZkEvm", "ZkEvm.+"]
+
+[[lean_lib]]
+name = "RealOsakaZkEvm"
+roots = ["RealOsakaZkEvm"]
+
+[[lean_exe]]
+name = "emit-zkevm-cones"
+root = "EmitZkEvmCones"

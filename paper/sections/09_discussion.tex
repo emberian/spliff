@@ -1,0 +1,21 @@
+\section{Related work and conclusion}\label{sec:discussion}
+
+\lead{Integer arithmetization.}
+Williams and Xi \cite[Sec.~3.2]{wx} introduced the nonnegative bit defect, the parity gadget, the selector and mismatch forms $\Psi,\Lambda$ and the chunk bilinear forms underlying the Gram representation. Their setting is an unconditional Merlin--Arthur computation check. Here topological induction removes repeated input checks and extends the carry construction to full and skip adders, and the circuits supply a relation for a computational argument. Norm proofs over lattices already use bounds to justify reading modular equalities over the integers \cite{lnp}.
+
+\lead{Amortization and folding.}
+Beullens and Seiler's LaBRADOR \cite{lab} commits, projects, binds pairwise inner products and linear terms, then checks the amortized response. Both that message order and the quadratic identity of \cref{fig:protocol} follow this design. Our choices are short scalar combinations over $\Z$ in $\tau$ parallel columns, a probabilistic zero test that couples their off-diagonal entries, and packed population counts for $G$. Symphony \cite{symph} also pursues high-arity lattice folding, and SALSAA and RoKoko \cite{salsaa,rokoko} develop sumcheck-based reductions and committed refinement; their interfaces help separate a folding step from a completed argument.
+
+\lead{Packed Booleanity.}
+FastBool \cite{fast} obtains early sumcheck rounds from packed Hamming distances, and its projection analysis builds on the collapse lemma of Aerie \cite{aerie}, which \cref{lem:fraction} applies to a denominator. FastBool ships a mechanized bound of $2^{-136}$ for high-norm acceptance under its implemented layered projection in its stated parameter range; that result concerns a different sharing pattern and threshold from our dense and shared-block projections and neither transfers to the other. Our baseline arm reimplements FastBool's front end inside our framework and is not its authors' prover. Flock \cite{flock} proves batch Boolean computation with a hash-based succinct argument, a different point in the design space with no lattice assumption.
+
+\lead{Outer openings.}
+Greyhound \cite{greyhound} gives sublinear verification of lattice polynomial evaluation proofs. Kestrel \cite{kestrel} offers a multilinear commitment and describes a Falcon aggregation application called Peregrine, from which the leaf contraction of \cref{sec:leaf} is taken; the homonymous work of Garg, Kondi and Wang \cite{peregrine} concerns MPC-friendly signing with Falcon verification. Connecting polynomial evaluation to the two general adjoints of \eqref{eq:tie} needs a reduction that respects their structure, which is what the factored reverse pass provides.
+
+\subsection{Conclusion}
+
+SPLIFF proves the nonlinear layer of a Boolean computation with population counts and one short-integer fold. Coupling the cross terms of the folded Gram identity saves a response column, and clearing denominators with dense $\binlaw$ rows removes norm slack from the extraction, so that rank seven with one shared 65,536-row block clears the Core-SVP thresholds at both $K=256$ and $K=1{,}024$. The compiler behind the relation, the counting core of the analysis and the algebra of the closure are checked in Lean, down to descriptors that the library prover loads byte for byte.
+
+The measurements locate the benefit precisely. As a front end at $K=256$, exposing the Gram matrix is slower than keeping Hamming statistics local. Once the opening is succinct, the fold's $18$ or $19$ integer columns are the cheapest possible input to the first outer hop, and SPLIFF is faster than the baseline in all \factComparisons{} comparisons on three GPUs and one CPU, at under \factKiB\,KiB with verification medians under 10\,ms.
+
+Three steps separate this from a certified succinct zero-knowledge argument: benchmarking the $\Ro$ cascade at the strict profile instead of the compact native-field image; a composed soundness and simulation proof for the fold, leaf and cascade under Fiat--Shamir, where the mechanized modules already supply the per-layer statements; and, for the virtual-machine applications, a proof that the committed rows are the execution of the program.

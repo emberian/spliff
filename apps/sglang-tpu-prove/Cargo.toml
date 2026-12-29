@@ -1,0 +1,22 @@
+[package]
+name = "sglang_tpu_prove"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+
+[[bin]]
+name = "sglang_tpu_prove"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+
+[dependencies]
+blake3 = "1.8"
+crypto-bigint = "0.5.5"
+num-bigint = "0.4"
+subtle = "2.6"
+rayon = "1.12"

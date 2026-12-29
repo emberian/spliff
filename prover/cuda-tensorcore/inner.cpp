@@ -2,29 +2,7 @@
 // from the accepted inner data; discarded outer rounds are never reused.
 #include "io.hpp"
 #include "verifier.hpp"
-static void reproject(const u32 *w, Projection &j, Proof &p) {
-    vector<i8> j2(j.len * K);
-    expandSigns(j.j2, j2.data());
-    par(K, [&](int col) {
-        vector<i32> u(j.len);
-        for (int t = 0; t < j.blocks; t++)
-            for (int r = 0; r < K; r++) {
-                int sum = 0;
-                const auto x = w + (col * j.blocks + t) * (L / 32);
-                const auto a = j.raw.p + 2 * r * (L / 32);
-                for (int k = 0; k < L / 32; k++)
-                    sum += __builtin_popcount(x[k] & a[2 * k]) - __builtin_popcount(x[k] & a[2 * k + 1]);
-                u[t * K + r] = sum;
-            }
-        for (int r = 0; r < K; r++) {
-            i64 sum = 0;
-            for (int i = 0; i < j.len; i++)
-                sum += i64(j2[r * j.len + i]) * u[i];
-            CHECK(sum >= INT32_MIN && sum <= INT32_MAX);
-            p.y[col * K + r] = sum;
-        }
-    });
-}
+#include "reproject.hpp"
 int main(int argc, char **argv) {
     setbuf(stdout, nullptr);
     CHECK(argc == 2);
@@ -72,9 +50,9 @@ int main(int argc, char **argv) {
             u32 a[256] = {};
             a[row % 256] = delta > 0 ? 1 : P[i] - 1;
             key->n[i].ntt(a);
-            for (int r = 0; r < 1024; r++) {
-                auto &x = p.c[col * 2048 + i * 1024 + r];
-                x = (x + u64(a[r % 256]) * key->freq[(i * key->rings + row / 256) * 1024 + r]) % P[i];
+            for (int r = 0; r < PrimeWidth; r++) {
+                auto &x = p.c[col * CommitWidth + i * PrimeWidth + r];
+                x = (x + u64(a[r % 256]) * key->freq[(i * key->rings + row / 256) * PrimeWidth + r]) % P[i];
             }
         }
     }

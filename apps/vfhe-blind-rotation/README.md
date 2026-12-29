@@ -1,15 +1,39 @@
-# Verifiable FHE Blind-Rotation & Secret-LUT Positive-Cone Prototype
+# Verifiable FHE blind rotation: functional model
 
-Exact-integer functional reference and cost model for proving TFHE `CMUX` blind-rotation gadget decompositions, rounding steps, committed secret 4-bit lookup tables, and multi-party carry checks over the non-negative integer cone.
+This directory holds an exact-integer functional model of positive-cone checks for a TFHE `CMUX` blind rotation. It covers gadget decomposition, rounding, modulus switching, a committed 4-bit lookup table, and two-prime C127 arithmetic. It also contains a Gram-cost extrapolation. It is a Python model with toy FHE parameters, not a prover. The model is not zero knowledge and the verifier is not succinct (see Limitations).
 
 ## Usage
 
+Python 3.12 or later with numpy. From this directory:
+
 ```sh
-python3 vfhe_cone_proto.py
-python3 costs.py
+PYTHONDONTWRITEBYTECODE=1 python3 vfhe_cone_proto.py   # about 10 s
+PYTHONDONTWRITEBYTECODE=1 python3 costs.py
 ```
 
-- [`vfhe_cone_proto.py`](vfhe_cone_proto.py) — Deterministic exact-integer 64-step `CMUX` blind-rotation & positive-cone LUT verifier (`(V1)–(V7)`) with fault-injection checks (`64/64` ciphertext faults, `6/6` rounding/witness faults, `16/16` committed secret LUT addresses, `16/16` encrypted GLWE LUT addresses, `4,096/4,096` carry cases).
-- [`costs.py`](costs.py) — Gate-bit and kernel cost calculator across `CMUX` blind-rotation, key-switching rescale, and quantized `C127` matrix-multiplication schedules.
+- [`vfhe_cone_proto.py`](vfhe_cone_proto.py) runs 64 chained `CMUX` steps, the fold checks V1–V7, the step relations, and negative controls. The controls cover eleven verifier faults including blind range and blind opening, six witness faults, three re-proved body faults, and seven lookup faults. They also include all 16 lookup addresses, 864 local lookup flips, all 2^20 rounding inputs, 4,096 carry cases and C127 GEMM faults. `--sweep` injects a body fault at every step.
+- [`costs.py`](costs.py) extrapolates Gram cost for several schedules. The M2 column scales one isolated 3.26 ms Metal Gram measurement linearly ([paper §6](../../paper/sections/06_hardware.tex)). The H100 and v6e columns are roofline models with assumed efficiencies; no H100 or TPU run backs them. The T4 lines scale [`prover/jax-tpu/t4_jax_results.json`](../../prover/jax-tpu/t4_jax_results.json) linearly.
 
-*Scope note:* This prototype models exact integer functional relations on deterministic fixtures without zero-knowledge masking or outer succinct PCS compression.
+## Commitments
+
+Every commitment is `A [w ‖ r]` over `R_q = Z_q[X]/(X^256 + 1)`. Here r is fresh blinding drawn from `os.urandom`. This covers the witness columns, the table, every lookup input and every lookup output. The verifier checks each folded opening `A [z_t ‖ rz_t] = Σ_k α_{t,k} C_k` and bounds `rz_t` in both the infinity and Euclidean norms.
+
+| Parameter | This model | libspliff rank-7 B4 key |
+|---|---|---|
+| Ring | `Z_q[X]/(X^256 + 1)`, negacyclic NTT | same |
+| Modulus | `q = 2,147,483,137 · 2,147,478,017` (CRT) | same primes |
+| Rank | 7 (8 would apply at K = 1,024) | 7 |
+| Matrix | uniform in the NTT domain, from SHAKE-256 | shared block key |
+| Blinding | 28 ring elements of uniform int16 coordinates (leftover hash lemma) | MLWE secret and error |
+| Hiding (script output) | statistical distance ≤ 2^-1793 if the family is universal | computational |
+| Folded-opening binding (script output) | β = 2^32.1, infinity norm 2^29 < q/2, MSIS n = 1,792: BKZ-1365, about 362 quantum bits | — |
+
+The binding figure is a first-order Core-SVP heuristic for one folded opening. It does not cover extraction of per-column openings, which multiplies β by challenge differences, and it was not checked with the lattice estimator. Both primes are 1 mod 512, so `X^256 + 1` splits completely. A leftover-hash argument over such a ring needs a ring regularity lemma, which has not been worked out here.
+
+The earlier version of this model used a rank-8 scalar map over `2^61 - 1` with no blinding. A one-bit output commitment was `a_0 · y mod P`, so `y = c_0 · a_0^{-1}`. A 16-bit table fell to a 2^16 brute force, and LLL breaks binding at those dimensions. The script now checks that recommitting a guessed output or table without its blinding matches nothing.
+
+## Limitations
+
+- **The folded witness is public.** `Z = W α` and the folded blinds go in the clear. Z reveals 17 integer combinations of the 64 witness columns. In the lookup proof it reveals `sum(α_t) · T`, and the script recovers the table from an accepted proof. The commitments hide the statement only from someone who does not see a proof. A private lookup needs masked columns and a hidden terminal opening, which this model does not have.
+- **The verifier does about as much work as replay.** The `CMUX` trace is public. Each step multiplies by its own GGSW matrix, so `Σ_i α_i Uᵀ M_i d_i` is not a function of Z. The verifier therefore derives the unique gadget digits of every step from the public trace, pins them to Z, and evaluates each step's map with a random left projection. Dropping that work would let a prover fold false products. A replay-free verifier would need private intermediate states and a sumcheck reducing the column-specific forms to an authenticated evaluation of the committed witness. Neither is implemented.
+- **The FHE parameters are toys:** N = 16, Q = 2^20, base 16, four levels. They give no FHE security and the fixtures are deterministic. No CCA, simulation or concrete security claim is made.

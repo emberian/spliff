@@ -54,13 +54,14 @@ template <bool Binary, int R> __global__ void mmaGram(const u32 *__restrict__ v,
         return;
     int lane = threadIdx.x % 32, group = lane / 4, k = lane % 4;
     int acc[R][R][2] = {};
-    int span = words / gridDim.z;
-    for (int w = blockIdx.z * span + (threadIdx.x / 32) * 4 + k; w < (blockIdx.z + 1) * span; w += 16) {
+    // Every lane must participate in MMA, including the final four-word group.
+    for (int base = blockIdx.z * 16 + (threadIdx.x / 32) * 4; base < words; base += 16 * gridDim.z) {
+        int w = base + k;
         u32 x[R], y[R];
 #pragma unroll
         for (int j = 0; j < R; j++) {
-            x[j] = v[(a + 8 * j + group) * words + w];
-            y[j] = v[(b + 8 * j + group) * words + w];
+            x[j] = w < words ? v[(a + 8 * j + group) * words + w] : 0;
+            y[j] = w < words ? v[(b + 8 * j + group) * words + w] : 0;
         }
 #pragma unroll
         for (int h = 0; h < (Binary ? 1 : 8); h++) {
@@ -111,20 +112,22 @@ __global__ void reflect(u32 *g, const u32 *d) {
 struct Gram {
     Dev<u32> g{K * K}, d{K};
     int words, choice = 0;
-    explicit Gram(int m) : words(m / 32) {}
+    explicit Gram(int m) : words(m / 32) { CHECK(m > 0 && m % 32 == 0); }
     void run(const u32 *v, int mode) {
         g.clear();
-        if (mode == 0)
+        if (mode == 0 && words % 4)
+            mmaGram<false, 4><<<dim3(8, 8, 32), 128>>>(v, g.p, words);
+        else if (mode == 0)
             popGram<<<dim3(32, 32, 8), 128>>>((const uint4 *)v, g.p, words / 4);
         if (mode == 1)
             mmaGram<false, 4><<<dim3(8, 8, 32), 128>>>(v, g.p, words);
         if (mode >= 2) {
             d.clear();
             weights<<<dim3(256, 8), 256>>>(v, words, d.p);
-            if (mode == 3)
-                stripedGram<<<dim3(8, 8, words / 2048), 128>>>((const uint4 *)v, g.p, words / 4);
-            else if (mode == 4)
-                stripedGram<<<dim3(8, 8, words / 1024), 128>>>((const uint4 *)v, g.p, words / 4);
+            if (mode == 3 && words % 4 == 0)
+                stripedGram<512><<<dim3(8, 8, (words + 2047) / 2048), 128>>>((const uint4 *)v, g.p, words / 4);
+            else if (mode == 4 && words % 4 == 0)
+                stripedGram<256><<<dim3(8, 8, (words + 1023) / 1024), 128>>>((const uint4 *)v, g.p, words / 4);
             else
                 mmaGram<true, 4><<<dim3(8, 8, 32), 128>>>(v, g.p, words);
         }

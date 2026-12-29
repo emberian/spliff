@@ -103,8 +103,17 @@ struct SemProgram {
     }
     void lower(Dag &d) const {
         array<Word, 80> w{};
-        for (int i = 0; i < 17; i++)
-            w[i] = d.input(i);
+        auto isZero = [&](const Word &word) {
+            Bit z = 1;
+            for (Bit x : word)
+                z = d.land(z, d.inv(x));
+            return z;
+        };
+        // All four multiplication words live only in W. Subsequent SSA
+        // references to the operands and the result use the same wires.
+        auto cost = d.mul64x64_128(8);
+        for (int i = 0; i < 17; ++i)
+            w[i] = (8 <= i && i < 12) ? cost[i - 8] : d.input(i);
         for (auto [tag, dst, i, j] : code) {
             Word &y = w[dst];
             const Word &a = w[i], &b = w[j];
@@ -116,8 +125,8 @@ struct SemProgram {
                 y = d.xor64(a, b);
                 break;
             case Not:
-                y.fill(d.inv(a[0]));
-                break; // mask-valued tests only
+                y = d.not64(a);
+                break;
             case Shift:
                 y = Dag::rsm(a, 0, 0, {6, 0, 0});
                 break;
@@ -128,26 +137,22 @@ struct SemProgram {
                 y = d.sub64(a, b);
                 break;
             case Mul: {
-                auto z = d.mul64x64_128(a, b, 8);
-                y = z[0];
-                w[dst + 1] = z[1];
+                CHECK(i == 8 && j == 9);
+                y = w[10];
+                w[dst + 1] = w[11];
                 break;
             }
             case Ltu:
                 y.fill(d.lt64(a, b));
                 break;
-            case IsZero: {
-                Bit bit = 1;
-                for (int x : a)
-                    bit = d.land(bit, d.inv(x));
-                y.fill(bit);
+            case IsZero:
+                y.fill(isZero(a));
                 break;
-            }
             case Trap:
-                d.same(a[0], 0);
+                d.same(a, Word{});
                 break;
             case HashRead:
-                d.same(a[0], 1);
+                d.same(isZero(a), 0);
                 d.same(b, d.input(12));
                 for (int h = 0; h < 4; h++)
                     w[dst + h] = d.input(17 + h);
@@ -164,14 +169,14 @@ struct SemProgram {
                 break;
             }
             case HashAlloc:
-                d.same(a[0], 1);
+                d.same(isZero(a), 0);
                 y = d.input(12); // next version of the same pair of cells
                 for (int h = 0; h < 4; h++)
                     d.same(w[j + h], d.input(21 + h));
                 break;
             }
         }
-        d.same(w[fuel], d.input(2));
+        d.same(w[fuel], d.hiddenWord(2));
         d.sops = code.size();
     }
 };

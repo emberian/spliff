@@ -739,7 +739,7 @@ static inline vector<array<array<X, 32>, 16>> shaMakeRawPaddedBlocks(
     return blks;
 }
 
-template <class B> static inline void runSlhDsaSegmentCircuit(B &ir) {
+template <class B> static inline void runSlhDsaSegmentCircuit(B &ir, pq_native::Context ctx = {}) {
     using X = typename B::X;
     using W = array<X, 32>;
     using B16 = array<X, 128>;
@@ -930,23 +930,22 @@ template <class B> static inline void runSlhDsaSegmentCircuit(B &ir) {
     finishXmssWotsOutput(c0_ch, c0_st, fors_iv_seed);
 
     // Cores 1..4: H_msg (needs all 8 words!)
-    vector<X> hmsg_in1(80 * 8);
+    auto framed = pq_native::slh_pure_message(array<u8,32>{}.data(), ctx);
+    vector<X> hmsg_in1((48 + framed.size()) * 8);
     for (int b = 0; b < 128; b++) {
         hmsg_in1[b] = R_rand[b];
         hmsg_in1[128 + b] = pk_seed[b];
         hmsg_in1[256 + b] = pk_root[b];
     }
-    for (int b = 0; b < 256; b++)
-        hmsg_in1[384 + b] = msg32[b];
-    auto hmsg_b1 = shaMakeRawPaddedBlocks(ir, hmsg_in1);
-
-    auto [c1_ch, c1_st] = nextXmssWotsInput(x_iv, x_blk);
-    auto h_st1 = runSharedSha(sha_std_iv, hmsg_b1[0], x_iv, x_blk, 8);
-    finishXmssWotsOutput(c1_ch, c1_st, h_st1);
-
-    auto [c2_ch, c2_st] = nextXmssWotsInput(x_iv, x_blk);
-    auto h_st2 = runSharedSha(h_st1, hmsg_b1[1], x_iv, x_blk, 8);
-    finishXmssWotsOutput(c2_ch, c2_st, h_st2);
+    for (size_t b = 0; b < (2 + ctx.size()) * 8; ++b)
+        hmsg_in1[384 + b] = ir.bit((framed[b/8] >> (b % 8)) & 1u);
+    std::copy(msg32.begin(), msg32.end(), hmsg_in1.end() - 256);
+    auto h_st2 = sha_std_iv;
+    for (const auto &block : shaMakeRawPaddedBlocks(ir, hmsg_in1)) {
+        auto [ch, st] = nextXmssWotsInput(x_iv, x_blk);
+        h_st2 = runSharedSha(h_st2, block, x_iv, x_blk, 8);
+        finishXmssWotsOutput(ch, st, h_st2);
+    }
 
     B32 seed32;
     for (int w = 0; w < 8; w++)
@@ -1120,10 +1119,10 @@ template <class B> static inline void runSlhDsaSegmentCircuit(B &ir) {
         ir.assertZero(ir.band(is_last_seg, ir.bxor(xnode[b], pk_root[b])));
 }
 
-static inline CompiledDag buildSlhDsaSegmentDag() {
+static inline CompiledDag buildSlhDsaSegmentDag(pq_native::Context ctx = {}) {
     IrBackend ir;
     ir.link_man_bits = SlhCircuitLayout::LINK_MAN_BITS;
-    runSlhDsaSegmentCircuit(ir);
+    runSlhDsaSegmentCircuit(ir, ctx);
     CHECK(ir.pub_bits == SlhCircuitLayout::PUB_BITS);
     CHECK(ir.priv_bits == SlhCircuitLayout::PRIV_BITS);
     return ir.finalize();
@@ -1138,8 +1137,73 @@ enum class CircuitKind : u8 {
     SLH_DSA_SHA2_128S = 2,
 };
 
+// SLH-DSA uses seed || root with slot zero. leanXMSS uses P || root
+// with the full unsigned 32-bit index, including its upper tree number.
+struct PublicRecord {
+    array<u8, 16> seed{}, root{};
+    array<u8, 32> msg{};
+    u32 slot = 0;
+    PublicRecord() = default;
+    PublicRecord(const pq_native::SlhPk &pk, const array<u8, 32> &m)
+        : seed(std::to_array(pk.seed)), root(std::to_array(pk.root)), msg(m) {}
+    PublicRecord(const pq_native::LeanXmssPk &pk, const array<u8, 32> &m, u32 idx)
+        : seed(std::to_array(pk.P)), root(std::to_array(pk.root)), msg(m), slot(idx) {}
+};
+
+struct Statement {
+    CircuitKind kind;
+    vector<PublicRecord> records;
+    vector<u8> context{};
+    void validate() const {
+        bool slh = kind == CircuitKind::SLH_DSA_SHA2_128S;
+        if (!slh && kind != CircuitKind::LEANXMSS_BLAKE3 &&
+            kind != CircuitKind::LEANXMSS_SHA256)
+            throw std::invalid_argument("unknown circuit");
+        size_t n = records.size();
+        if (slh ? (n != 8 && n != 64) : (n != 32 && n != 1408))
+            throw std::invalid_argument("unsupported signature count");
+        if (context.size() > 255 || (!slh && !context.empty()))
+            throw std::invalid_argument("invalid context");
+        if (slh) for (const auto &rec : records)
+            if (rec.slot) throw std::invalid_argument("SLH-DSA has no slot");
+    }
+    CompiledDag compile() const {
+        validate();
+        if (kind == CircuitKind::SLH_DSA_SHA2_128S)
+            return buildSlhDsaSegmentDag(context);
+        return buildLeanXmssSegmentDag(kind == CircuitKind::LEANXMSS_SHA256);
+    }
+};
+
+inline CompiledDag descriptor(CircuitKind kind, pq_native::Context context = {}) {
+    auto emit = [&](auto &ir) {
+        if (kind == CircuitKind::SLH_DSA_SHA2_128S) {
+            ir.link_man_bits = SlhCircuitLayout::LINK_MAN_BITS;
+            runSlhDsaSegmentCircuit(ir, context);
+        } else {
+            ir.link_man_bits = LeanXmssCircuitLayout::LINK_MAN_BITS;
+            runLeanXmssSegmentCircuit(ir, kind == CircuitKind::LEANXMSS_SHA256);
+        }
+        return ir.finalize();
+    };
+    Symbolic<Record::Count> counter;
+    auto shape = emit(counter);
+    Symbolic<Record::Digest> encoder(&shape);
+    auto result = emit(encoder);
+    CHECK(result.n == shape.n && result.nw == shape.nw && result.opCount == shape.opCount);
+    return result;
+}
+
+static inline void putBytes(u8 *dst, int off, const u8 *bytes, int nbytes) {
+    for (int b = 0; b < nbytes; b++)
+        for (int k = 0; k < 8; k++)
+            dst[off + b * 8 + k] = (bytes[b] >> k) & 1u;
+}
+
 struct WorkloadBatch {
+    bool hash_test = false;
     string name;
+    vector<u8> context;
     CircuitKind ckind = CircuitKind::LEANXMSS_BLAKE3;
     ProfileCfg cfg;
     int num_sigs = 0;
@@ -1147,6 +1211,18 @@ struct WorkloadBatch {
     int lanes_per_col = 1;
     int m = 0;
     int bits = 0;
+    int cone_rows = 0;
+    // The lane index is the low coordinate of the multilinear extension.
+    // Eleven lanes occupy a virtual cube of sixteen. Store only live pairs.
+    int laneBits() const { return std::bit_width(unsigned(lanes_per_col - 1)); }
+    size_t pairsAt(int round) const {
+        if (round < laneBits())
+            return size_t(cone_rows) * (((lanes_per_col - 1) >> (round + 1)) + 1);
+        return ((cone_rows - 1) >> (round + 1 - laneBits())) + 1;
+    }
+    size_t pairWidth(int round) const {
+        return round < laneBits() ? size_t(((lanes_per_col - 1) >> round) + 1) : 0;
+    }
     int link_man_rows = 0;
     vector<int> active_even_links;
     vector<int> active_odd_links;
@@ -1155,18 +1231,72 @@ struct WorkloadBatch {
     vector<u32> pub_cols;
     vector<vector<u8>> inst_pub_bits;
     vector<vector<u8>> inst_priv_bits;
+    // Large batches store the private input (not gate traces) directly in
+    // 64-instance words. Small tests need individually mutable witness bits.
+    vector<vector<u64>> privateWords;
+    u8 privateBit(int inst, int bit) const {
+        if (privateWords.empty()) return inst_priv_bits[inst][bit];
+        return u8((privateWords[inst/64][bit] >> (inst%64)) & 1);
+    }
 
-    void initDims(const CompiledDag &dag) {
+    void initDims(const CompiledDag &dag, bool private_inputs) {
         int raw_m = lanes_per_col * dag.n;
-        m = ((raw_m + 8191) / 8192) * 8192;
-        bits = int(std::bit_width(unsigned(m - 1)));
+        m = ((raw_m + BLOCK_BITS - 1) / BLOCK_BITS) * BLOCK_BITS;
+        cone_rows = dag.n;
+        bits = laneBits() + std::bit_width(unsigned(cone_rows - 1));
         link_man_rows = lanes_per_col * dag.link_man_bits;
         pub_rows_col = ((lanes_per_col * dag.pub_bits + 31) / 32) * 32;
         pub_cols.assign(size_t(cfg.K) * (pub_rows_col / 32), 0u);
         inst_pub_bits.assign(size_t(cfg.K * lanes_per_col),
                              vector<u8>(dag.pub_bits, 0));
-        inst_priv_bits.assign(size_t(cfg.K * lanes_per_col),
-                              vector<u8>(dag.priv_bits, 0));
+        inst_priv_bits.clear();
+        privateWords.clear();
+        if (private_inputs)
+            inst_priv_bits.assign(size_t(cfg.K * lanes_per_col), vector<u8>(dag.priv_bits));
+    }
+
+    WorkloadBatch() = default;
+    WorkloadBatch(const Statement &st, const CompiledDag &dag, bool private_inputs = false)
+        : context(st.context), ckind(st.kind), num_sigs(int(st.records.size())) {
+        st.validate();
+        bool slh = ckind == CircuitKind::SLH_DSA_SHA2_128S;
+        name = (slh ? "slh_dsa_sha2_128s_" :
+                (ckind == CircuitKind::LEANXMSS_SHA256 ? "leanxmss_sha256_" :
+                                                        "leanxmss_blake3_"))
+             + std::to_string(num_sigs);
+        segs_per_sig = slh ? 8 : 2;
+        int K = num_sigs * segs_per_sig == 64 ? 64 : 256;
+        cfg = {K, blockRank(K), K == 64 ? 17 : 18};
+        lanes_per_col = num_sigs * segs_per_sig / K;
+        initDims(dag, private_inputs);
+        for (int col = 0; col < K; col++) {
+            int seg = col % segs_per_sig;
+            bool last = seg + 1 == segs_per_sig;
+            if (!last) (col & 1 ? active_odd_links : active_even_links).push_back(col);
+            for (int l = 0; l < lanes_per_col; l++) {
+                auto &rec = st.records[(col / segs_per_sig) * lanes_per_col + l];
+                u8 *pb = inst_pub_bits[col * lanes_per_col + l].data();
+                pb[0] = col & 1;
+                pb[1] = !last;
+                pb[2] = last;
+                if (slh) {
+                    pb[3] = seg == 0;
+                    for (int k = 0; k < 4; ++k)
+                        pb[4 + k] = (std::max(0, seg - 1) >> k) & 1;
+                    putBytes(pb, 8, rec.seed.data(), 16);
+                    putBytes(pb, 136, rec.root.data(), 16);
+                    putBytes(pb, 264, rec.msg.data(), 32);
+                } else {
+                    pb[3] = seg;
+                    putBytes(pb, 4, rec.seed.data(), 16);
+                    u32 idx = rec.slot >> (seg * 16);
+                    for (int b = 0; b < 32; ++b) pb[132 + b] = (idx >> b) & 1;
+                    if (!seg) putBytes(pb, 164, rec.msg.data(), 32);
+                    else putBytes(pb, 420, rec.root.data(), 16);
+                }
+            }
+        }
+        syncPubCols(dag);
     }
 
     void syncPubCols(const CompiledDag &dag) {
@@ -1186,100 +1316,19 @@ struct WorkloadBatch {
         }
     }
 
-    // Native -O3 64-lane bit-sliced trace generator (ZERO bytecode interpreter!)
-    int generateTrace(const CompiledDag &dag, Shared<u32> &w,
-                      Shared<u32> &v) const {
-        int words_per_col = m / 32;
-        std::atomic<int> bad_total{0};
-
-        // Pick maximum cols_per_task <= 64 with cols_per_task * lanes_per_col <= 64
-        // while keeping at least 8 tasks to saturate all 8 M2 Max P-cores in 1 wave!
-        int cols_per_task = std::min(64, 64 / lanes_per_col);
-        while (cols_per_task > 1 && cfg.K / cols_per_task < 8)
-            cols_per_task >>= 1;
-        int num_tasks = (cfg.K + cols_per_task - 1) / cols_per_task;
-
-        par(num_tasks, [&](int tid) {
-            int c_beg = tid * cols_per_task;
-            int c_end = std::min(cfg.K, c_beg + cols_per_task);
-            int c_cnt = c_end - c_beg;
-
-            vector<u64> pub64(dag.pub_bits, 0ull);
-            vector<u64> priv64(dag.priv_bits, 0ull);
-            u32 *wp[64]{}, *vp[64]{};
-
-            for (int ci = 0; ci < c_cnt; ci++) {
-                int col = c_beg + ci;
-                wp[ci] = w.p + size_t(col) * words_per_col;
-                vp[ci] = v.p + size_t(col) * words_per_col;
-                // Zero trailing padding words at end of column
-                int written_words = (lanes_per_col * dag.n) / 32;
-                if (written_words < words_per_col) {
-                    memset(wp[ci] + written_words, 0,
-                           size_t(words_per_col - written_words) * 4);
-                    memset(vp[ci] + written_words, 0,
-                           size_t(words_per_col - written_words) * 4);
-                }
-                for (int l = 0; l < lanes_per_col; l++) {
-                    int b = ci * lanes_per_col + l;
-                    int inst = col * lanes_per_col + l;
-                    const u8 *pb = inst_pub_bits[inst].data();
-                    const u8 *pr = inst_priv_bits[inst].data();
-                    u64 mask = 1ull << b;
-                    for (int j = 0; j < dag.pub_bits; j++)
-                        if (pb[j])
-                            pub64[j] |= mask;
-                    for (int j = 0; j < dag.priv_bits; j++)
-                        if (pr[j])
-                            priv64[j] |= mask;
-                }
-            }
-
-            PackedBackend runner(pub64.data(), priv64.data(), c_cnt,
-                                 lanes_per_col, wp, vp);
-            if (ckind == CircuitKind::LEANXMSS_BLAKE3)
-                runLeanXmssSegmentCircuit(runner, false);
-            else if (ckind == CircuitKind::LEANXMSS_SHA256)
-                runLeanXmssSegmentCircuit(runner, true);
-            else
-                runSlhDsaSegmentCircuit(runner);
-            runner.finishFlush();
-            CHECK(runner.w_cursor == dag.n);
-
-            u64 bad = runner.bad_mask & runner.valid_mask;
-            if (bad)
-                bad_total.fetch_add(std::popcount(bad),
-                                    std::memory_order_relaxed);
-        });
-        return bad_total.load();
-    }
 };
 
-// Populate WorkloadBatch for 1,300 leanXMSS signatures (BLAKE3 or SHA-256)
-static inline void populateLeanXmssBatch(
+// Populate WorkloadBatch for 1,408 leanXMSS signatures (BLAKE3 or SHA-256)
+static inline Statement populateLeanXmssBatch(
     bool use_sha256, const CompiledDag &dag, WorkloadBatch &wb,
     vector<pq_native::LeanXmssPk> &out_pks, vector<array<u8, 32>> &out_msgs,
-    vector<pq_native::LeanXmssSig> &out_sigs) {
-    wb.name = use_sha256 ? "leanxmss_sha256_1300" : "leanxmss_blake3_1300";
-    wb.ckind = use_sha256 ? CircuitKind::LEANXMSS_SHA256
-                          : CircuitKind::LEANXMSS_BLAKE3;
-    wb.cfg = {256, 5, 18};
-    wb.num_sigs = 1300;
-    wb.segs_per_sig = 2;
-    wb.lanes_per_col = 11;
-    wb.initDims(dag);
-
-    wb.active_even_links.clear();
-    wb.active_odd_links.clear();
-    for (int p = 0; p < 128; p++)
-        wb.active_even_links.push_back(2 * p);
-
-    constexpr int NUM_VALS = 4;
+    vector<pq_native::LeanXmssSig> &out_sigs, int total_slots = 1408) {
+    CHECK(total_slots == 32 || total_slots == 1408);
+    const int NUM_VALS = total_slots == 32 ? 1 : 4;
     vector<pq_native::LeanXmssValidator> vals(NUM_VALS);
     for (int v = 0; v < NUM_VALS; v++)
         vals[v].init(use_sha256, 100u + u32(v), u32(v + 1));
 
-    int total_slots = 128 * wb.lanes_per_col;
     out_pks.resize(total_slots);
     out_msgs.resize(total_slots);
     out_sigs.resize(total_slots);
@@ -1297,13 +1346,14 @@ static inline void populateLeanXmssBatch(
             use_sha256, out_pks[s], out_msgs[s].data(), out_sigs[s]));
     });
 
-    auto putBytes = [](u8 *dst, int off, const u8 *bytes, int nbytes) {
-        for (int b = 0; b < nbytes; b++)
-            for (int k = 0; k < 8; k++)
-                dst[off + b * 8 + k] = (bytes[b] >> k) & 1u;
-    };
-
-    for (int p = 0; p < 128; p++) {
+    Statement st{use_sha256 ? CircuitKind::LEANXMSS_SHA256
+                           : CircuitKind::LEANXMSS_BLAKE3, {}};
+    for (int s = 0; s < total_slots; ++s)
+        st.records.emplace_back(out_pks[s], out_msgs[s], out_sigs[s].idx);
+    bool packed = total_slots == 1408;
+    wb = WorkloadBatch(st, dag, !packed);
+    if (packed) wb.privateWords.assign(total_slots*2/64, vector<u64>(dag.priv_bits));
+    for (int p = 0; p < wb.cfg.K / 2; p++) {
         for (int l = 0; l < wb.lanes_per_col; l++) {
             int s = p * wb.lanes_per_col + l;
             const auto &pk = out_pks[s];
@@ -1323,24 +1373,9 @@ static inline void populateLeanXmssBatch(
             for (int seg = 0; seg < 2; seg++) {
                 int col = 2 * p + seg;
                 int inst = col * wb.lanes_per_col + l;
-                u8 *pb = wb.inst_pub_bits[inst].data();
-                u8 *pr = wb.inst_priv_bits[inst].data();
-                std::fill_n(pb, dag.pub_bits, 0);
-                std::fill_n(pr, dag.priv_bits, 0);
-
-                pb[0] = u8(col & 1);
-                pb[1] = u8(seg == 0 ? 1 : 0);
-                pb[2] = u8(seg == 1 ? 1 : 0);
-                pb[3] = u8(seg);
-                putBytes(pb, 4, pk.P, 16);
+                array<u8, LeanXmssCircuitLayout::PRIV_BITS> bits{};
+                u8 *pr = packed ? bits.data() : wb.inst_priv_bits[inst].data();
                 u32 e_val = (seg == 0) ? sig.idx : (sig.idx >> 16);
-                for (int b = 0; b < 32; b++)
-                    pb[132 + b] = (e_val >> b) & 1u;
-                if (seg == 0)
-                    putBytes(pb, 164, msg.data(), 32);
-                else
-                    putBytes(pb, 420, pk.root, 16);
-
                 for (int b = 0; b < 128; b++) {
                     u8 xbit = (X_bot[b / 8] >> (b % 8)) & 1u;
                     pr[LeanXmssCircuitLayout::OFF_R_EVEN + b] = xbit;
@@ -1378,40 +1413,21 @@ static inline void populateLeanXmssBatch(
                 for (int lam = 0; lam < 16; lam++)
                     putBytes(pr, LeanXmssCircuitLayout::OFF_PATH + lam * 128,
                              ls.path[lam], 16);
+                if (packed) {
+                    auto &dst = wb.privateWords[inst/64];
+                    for (int i=0; i<dag.priv_bits; ++i) dst[i] |= u64(bits[i]) << (inst%64);
+                }
             }
         }
     }
-    wb.syncPubCols(dag);
+    return st;
 }
 
-static inline void populateSlhDsaBatch(
+static inline Statement populateSlhDsaBatch(
     int num_sigs, const CompiledDag &dag, WorkloadBatch &wb,
     vector<pq_native::SlhPk> &out_pks, vector<array<u8, 32>> &out_msgs,
     vector<pq_native::SlhSig> &out_sigs, vector<int> &out_compr_counts) {
     CHECK(num_sigs == 8 || num_sigs == 64);
-    wb.name = (num_sigs == 8) ? "slh_dsa_sha2_128s_8" : "slh_dsa_sha2_128s_64";
-    wb.ckind = CircuitKind::SLH_DSA_SHA2_128S;
-    if (num_sigs == 8) {
-        wb.cfg = {64, 4, 17};
-        wb.lanes_per_col = 1;
-    } else {
-        wb.cfg = {256, 5, 18};
-        wb.lanes_per_col = 2;
-    }
-    wb.num_sigs = num_sigs;
-    wb.segs_per_sig = 8;
-    wb.initDims(dag);
-
-    int chains = wb.cfg.K / 8;
-    wb.active_even_links.clear();
-    wb.active_odd_links.clear();
-    for (int p = 0; p < chains; p++) {
-        for (int s : {0, 2, 4, 6})
-            wb.active_even_links.push_back(8 * p + s);
-        for (int s : {1, 3, 5})
-            wb.active_odd_links.push_back(8 * p + s);
-    }
-
     out_pks.resize(num_sigs);
     out_msgs.resize(num_sigs);
     out_sigs.resize(num_sigs);
@@ -1423,20 +1439,18 @@ static inline void populateSlhDsaBatch(
         hm.put(u32(s));
         hm.get(out_msgs[s].data(), 32);
         out_pks[s] = sk.pk;
-        out_sigs[s] = pq_native::slh_sign(sk, out_msgs[s].data());
+        out_sigs[s] = pq_native::slh_sign(sk, out_msgs[s].data(), wb.context);
         int comps = 0;
         CHECK(pq_native::slh_verify_native(out_pks[s], out_msgs[s].data(),
-                                           out_sigs[s], &comps));
+                                           out_sigs[s], &comps, wb.context));
         out_compr_counts[s] = comps;
     });
 
-    auto putBytes = [](u8 *dst, int off, const u8 *bytes, int nbytes) {
-        for (int b = 0; b < nbytes; b++)
-            for (int k = 0; k < 8; k++)
-                dst[off + b * 8 + k] = (bytes[b] >> k) & 1u;
-    };
-
-    for (int p = 0; p < chains; p++) {
+    Statement st{CircuitKind::SLH_DSA_SHA2_128S, {}, wb.context};
+    for (int s = 0; s < num_sigs; ++s)
+        st.records.emplace_back(out_pks[s], out_msgs[s]);
+    wb = WorkloadBatch(st, dag, true);
+    for (int p = 0; p < wb.cfg.K / 8; p++) {
         for (int l = 0; l < wb.lanes_per_col; l++) {
             int s = p * wb.lanes_per_col + l;
             const auto &pk = out_pks[s];
@@ -1453,7 +1467,7 @@ static inline void populateSlhDsaBatch(
             u64 idx_tree = 0;
             u32 idx_leaf = 0;
             pq_native::slh_h_msg(sig.R, pk, msg.data(), fors_idx, idx_tree,
-                                 idx_leaf);
+                                 idx_leaf, wb.context);
 
             u8 fors_roots[14 * 16];
             for (int t = 0; t < 14; t++) {
@@ -1554,22 +1568,7 @@ static inline void populateSlhDsaBatch(
             for (int seg = 0; seg < 8; seg++) {
                 int col = 8 * p + seg;
                 int inst = col * wb.lanes_per_col + l;
-                u8 *pb = wb.inst_pub_bits[inst].data();
                 u8 *pr = wb.inst_priv_bits[inst].data();
-                std::fill_n(pb, dag.pub_bits, 0);
-                std::fill_n(pr, dag.priv_bits, 0);
-
-                pb[0] = u8(col & 1);
-                pb[1] = u8(seg < 7 ? 1 : 0);
-                pb[2] = u8(seg == 7 ? 1 : 0);
-                pb[3] = u8(seg == 0 ? 1 : 0);
-                u32 lid = (seg == 0) ? 0u : u32(seg - 1);
-                for (int k = 0; k < 4; k++)
-                    pb[4 + k] = (lid >> k) & 1u;
-                putBytes(pb, 8, pk.seed, 16);
-                putBytes(pb, 136, pk.root, 16);
-                putBytes(pb, 264, msg.data(), 32);
-
                 const auto &even_vec =
                     (seg % 2 == 0) ? bnd[seg] : bnd[seg - 1];
                 const auto &odd_vec =
@@ -1612,7 +1611,7 @@ static inline void populateSlhDsaBatch(
             }
         }
     }
-    wb.syncPubCols(dag);
+    return st;
 }
 
 } // namespace pq_circuits

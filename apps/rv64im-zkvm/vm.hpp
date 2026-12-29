@@ -3,14 +3,14 @@
 #include <fstream>
 #include <sstream>
 #include <stdexcept>
-#include <unordered_map>
+#include <limits>
 #include <sys/resource.h>
 using Digest = array<u8, 32>;
 static void require(bool ok, const char *msg) {
     if (!ok)
         throw std::runtime_error(msg);
 }
-static string hexstr(Digest d) {
+[[maybe_unused]] static string hexstr(Digest d) {
     string s;
     for (u8 b : d) {
         char h[3];
@@ -19,7 +19,7 @@ static string hexstr(Digest d) {
     }
     return s;
 }
-static u64 peak() {
+[[maybe_unused]] static u64 peak() {
     rusage r{};
     getrusage(RUSAGE_SELF, &r);
     return r.ru_maxrss;
@@ -108,7 +108,7 @@ struct Dec {
 static u64 sx(u64 x, int b) {
     return i64(x << (64 - b)) >> (64 - b);
 }
-static Dec decode(u32 w) {
+[[maybe_unused]] static Dec decode(u32 w) {
     Dec d;
     u32 f = (w >> 12) & 7, g = w >> 25, h = w >> 20;
     d.rs1 = (w >> 15) & 31;
@@ -188,21 +188,34 @@ static Dec decode(u32 w) {
         break;
     }
     require(d.op != INVALID, "illegal instruction");
+    // Unused register ports issue neutral reads at x0. Their instruction
+    // bits may instead carry part of an immediate.
+    if (d.op == LUI || d.op == AUIPC || d.op == JAL || d.op == FENCE || d.halt())
+        d.rs1 = 0;
+    if (!(d.op <= SRA || (d.op >= ADDW && d.op <= SRAW) || d.branch() || d.store() || d.mul()))
+        d.rs2 = 0;
     return d;
 }
 struct Image {
     vector<u32> code;
+    vector<u8> bytes;
     Digest id;
     u64 origin = base, entry = base;
     // Static little-endian ELF64 executables or raw little-endian words. The
     // data image is zero-filled before copying PT_LOAD ranges.
-    explicit Image(const string &path) {
+    static vector<u8> readImage(const string &path) {
         std::ifstream f(path, std::ios::binary | std::ios::ate);
         auto n = f.tellg();
         require(n > 0 && n <= (1 << 26), "image size");
         vector<u8> bytes(n);
         f.seekg(0);
         require(bool(f.read((char *)bytes.data(), n)), "binary read");
+        return bytes;
+    }
+    explicit Image(const string &path) : Image(readImage(path)) {}
+    explicit Image(vector<u8> buf) : bytes(std::move(buf)) {
+        size_t n = bytes.size();
+        require(n && n <= 1 << 26, "image length");
         Hash h("rv/image/v1");
         h.bytes(bytes.data(), bytes.size());
         id = h.digest();
@@ -259,39 +272,197 @@ struct Image {
         return i < code.size() ? code[i] | (u64(i + 1 < code.size() ? code[i + 1] : 0) << 32) : 0;
     }
 };
+struct State {
+    u64 count = 0, pc = base, halt = 0, reg[32] = {};
+    Digest io{};
+    bool operator==(const State &) const = default;
+};
+// Longest straight-line run in one table row.
+constexpr u32 maxRun = 64;
+#ifndef CHECK_ONLY
 struct Cell {
     u64 val = 0;
     u32 ts = 0;
 };
-using Ram = std::unordered_map<u64, Cell>;
+// All data addresses here are aligned, including the highest possible RV64 word.
+struct Ram {
+    struct Entry {
+        u64 key = ~0ull;
+        Cell cell{};
+    };
+    vector<Entry> slots = vector<Entry>(64);
+    size_t used = 0;
+    Entry &find(u64 addr) {
+        size_t mask = slots.size() - 1;
+        size_t i = ((addr >> 3) * 0x9e3779b97f4a7c15ull) >> std::countl_zero(u64(mask));
+        while (slots[i].key != ~0ull && slots[i].key != addr)
+            i = (i + 1) & mask;
+        return slots[i];
+    }
+    Cell &operator[](u64 addr) {
+        if (3 * used >= 2 * slots.size()) {
+            auto old = std::move(slots);
+            slots = vector<Entry>(old.size() * 2);
+            for (auto &e : old)
+                if (e.key != ~0ull)
+                    find(e.key) = e;
+        }
+        auto &e = find(addr);
+        if (e.key == ~0ull) {
+            e.key = addr;
+            ++used;
+        }
+        return e.cell;
+    }
+};
 struct Step {
-    u64 pc, x, y, old, z, next, addr, before, after;
-    u32 word, src[5]; // instruction, rs1, rs2, rd and data RAM
+    u64 x, y, z;
+    u32 rom, access;
 };
-struct MRow {
-    u64 x, y, z, op;
+// An append-only log sized once for the cycle limit. Elements are left
+// uninitialized, so untouched pages cost nothing. One block per element
+// type is kept for the next proof in this process, with its pages mapped.
+template <class U> struct Tape {
+    static_assert(std::is_trivially_copyable_v<U> && std::is_trivially_destructible_v<U>);
+    struct Block {
+        std::unique_ptr<U[]> p;
+        size_t capacity = 0;
+    };
+    static Block &spare() {
+        static Block b;
+        return b;
+    }
+    Block block;
+    size_t n = 0;
+    Tape() = default;
+    Tape(Tape &&) = default;
+    Tape &operator=(Tape &&other) {
+        release();
+        block = std::move(other.block);
+        n = other.n;
+        other.n = 0;
+        return *this;
+    }
+    ~Tape() { release(); }
+    void release() {
+        if (block.capacity > spare().capacity)
+            spare() = std::move(block);
+        block = {};
+    }
+    void reserve(size_t capacity) {
+        release();
+        if (spare().capacity >= capacity)
+            block = std::move(spare()), spare() = {};
+        else
+            block = {std::unique_ptr<U[]>(new U[capacity]), capacity};
+        n = 0;
+    }
+    U &push() { return block.p[n++]; }
+    void resize(size_t count) { n = count; }
+    size_t size() const { return n; }
+    U &operator[](size_t i) { return block.p[i]; }
+    const U &operator[](size_t i) const { return block.p[i]; }
+    U &back() { return block.p[n - 1]; }
+    U *data() { return block.p.get(); }
+    U *begin() { return block.p.get(); }
+    U *end() { return block.p.get() + n; }
 };
-struct State {
-    u64 count = 0, pc = base, halt = 0, reg[32] = {};
-    Digest mem{};
-    bool operator==(const State &) const = default;
+struct Access {
+    u64 addr, before;
+    u32 gap;
+};
+// Instances of one straight-line run in time order, each with the
+// position of its entry snapshot in the shared register log.
+struct Instances {
+    vector<u32> time, snap;
 };
 struct Log {
-    vector<Step> rows;
-    vector<MRow> m;
-};
-static Digest memory(const Ram &r) {
-    vector<std::pair<u64, u64>> x;
-    for (auto &[a, v] : r)
-        if (v.val)
-            x.emplace_back(a, v.val);
-    std::sort(x.begin(), x.end());
-    Hash h("rv/sparse-nonzero-le64/v1");
-    for (auto [a, v] : x) {
-        h.put(a);
-        h.put(v);
+    Tape<Step> rows;
+    vector<Dec> decoded;
+    Tape<Access> memory;
+    Ram ram;
+    // The first occurrence of a PC fixes the run length. Only the last
+    // instance can be shorter, including termination inside a loop.
+    vector<array<u32, 2>> spans;
+    vector<Instances> groups;
+    vector<int> index;
+    // An entry snapshot holds the registers written so far, in index
+    // order. Each epoch records where a wider register set begins.
+    // Both logs are plain arrays sized for the cycle limit. Only the
+    // pages execution writes are ever touched.
+    Tape<u64> snaps;
+    Tape<u32> starts;
+    u64 snapCount = 0;
+    u32 startCount = 0;
+    vector<array<u32, 2>> epochs{{0, 0}};
+    u32 written = 0;
+    // Earlier snapshots omit a newly written register. It was zero.
+    [[gnu::noinline]] u32 widen(u32 mask) {
+        epochs.push_back({u32(snapCount), mask});
+        return mask;
     }
-    return h.digest();
+    void reserve(u32 lim) {
+        snaps.reserve(size_t(lim) * 31 + 1);
+        starts.reserve(size_t(lim) * 3);
+    }
+    // Distribute the time-ordered instance records to their runs.
+    void finish() {
+        vector<u32> count(spans.size());
+        for (u32 k = 0; k < startCount; k++)
+            count[starts[3 * k]]++;
+        for (size_t g = 0; g < groups.size(); g++) {
+            groups[g].time.resize(count[g]);
+            groups[g].snap.resize(count[g]);
+            count[g] = 0;
+        }
+        for (u32 k = 0; k < startCount; k++) {
+            u32 g = starts[3 * k], j = count[g]++;
+            groups[g].time[j] = starts[3 * k + 1];
+            groups[g].snap[j] = starts[3 * k + 2];
+        }
+    }
+    // Start of a run instance at cycle i. Kept out of the interpreter loop.
+    [[gnu::noinline]] u32 begin(const struct Image &im, u32 rom, u32 i, u32 lim, const u64 *reg, u32 written);
+    u64 entry(u32 snap, int j) const {
+        auto e = std::upper_bound(epochs.begin(), epochs.end(), snap,
+                                  [](u32 v, const array<u32, 2> &a) { return v < a[0]; });
+        u32 mask = (e - 1)->at(1);
+        return (mask >> j & 1) ? snaps[snap + std::popcount(mask & ((1u << j) - 1))] : 0;
+    }
+    u64 mCount = 0, loads = 0, divs = 0, branches = 0, taken = 0, fetched = 0;
+};
+inline u32 Log::begin(const Image &im, u32 rom, u32 i, u32 lim, const u64 *reg, u32 written) {
+    auto &l = *this;
+    int g = l.index[rom];
+    if (g < 0 || i + l.spans[g][1] > lim) {
+        u32 n = 0;
+        while (n < maxRun && i + n < lim) {
+            require(rom + n < im.code.size(), "bad pc");
+            auto &e = decoded[rom + n];
+            if (e.op == INVALID) {
+                e = decode(im.code[rom + n]);
+                ++l.fetched;
+            }
+            ++n;
+            if (e.branch() || e.halt() || e.op == JAL || e.op == JALR)
+                break;
+        }
+        g = l.index[rom] = int(l.spans.size());
+        l.spans.push_back({rom, n});
+        l.groups.emplace_back();
+    }
+    auto record = l.starts.data() + 3 * size_t(l.startCount++);
+    record[0] = u32(g);
+    record[1] = i;
+    record[2] = u32(l.snapCount);
+    // A snapshot is never empty, so positions identify epochs.
+    auto out = l.snaps.data() + l.snapCount;
+    if (!written)
+        *out++ = 0;
+    for (u32 bits = written; bits; bits &= bits - 1)
+        *out++ = reg[std::countr_zero(bits)];
+    l.snapCount = out - l.snaps.data();
+    return l.spans[g][1];
 }
 static Ram load(const Image &im) {
     Ram r;
@@ -326,44 +497,50 @@ static u64 mref(Op op, u64 x, u64 y) {
         throw std::runtime_error("M op");
     }
 }
-static u32 clockAt(u32 i) {
-    return 4 * i + 1;
-}
 static State execute(const Image &im, u32 lim, Log &l) {
     State state;
     state.pc = im.entry;
     auto &reg = state.reg;
-    u32 time[32] = {};
-    vector<u32> fetch(im.code.size());
-    auto mem = load(im);
+    auto &decoded=l.decoded;
+    decoded.resize(im.code.size());
+    auto &mem = l.ram;
+    mem = load(im);
     l.rows.reserve(lim);
+    l.memory.reserve(lim);
+    l.index.assign(im.code.size(), -1);
+    l.reserve(lim);
+    u32 left = 0, written = 0;
     for (u32 i = 0; i < lim; i++) {
         u64 pc = state.pc;
         u32 word = im.fetch(pc);
-        Dec d = decode(word);
-        u32 t = clockAt(i);
+        u32 rom = u32((pc - im.origin) >> 2);
+        auto &d = decoded[rom];
+        if (d.op == INVALID) {
+            d = decode(word);
+            ++l.fetched;
+        }
+        if (!left)
+            left = l.begin(im, rom, i, lim, reg, written);
+        --left;
         u64 x = reg[d.rs1], y = reg[d.rs2], b = d.imm;
-        Step s{pc, x, y, reg[d.rd], 0, pc + 4, 0, 0, 0, word, {}};
-        auto stamp = [&](int j, u32 &last, u32 now) {
-            s.src[j] = last;
-            last = now;
-        };
-        stamp(0, fetch[(pc - im.origin) / 4], t);
-        stamp(1, time[d.rs1], t);
-        stamp(2, time[d.rs2], t + 1);
-        stamp(3, time[d.rd], t + 2);
+        u64 next=pc+4;
+        Step s{x,y,0,u32((pc-im.origin)>>2),u32(l.memory.size())};
         u64 z = 0;
         if (d.mul()) {
             z = mref(d.op, x, y);
-            l.m.push_back({x, y, z, u64(d.op)});
+            ++l.mCount;
+            l.divs += d.op >= DIV && d.op != MULW;
         } else if (d.mem()) {
-            s.addr = x + b;
+            auto &a = l.memory.push();
+            a.addr = x + b;
             int n = d.width();
-            require(!(s.addr & (n - 1)), "misaligned data");
-            Cell &c = mem[s.addr & ~7ull];
-            s.before = c.val;
-            stamp(4, c.ts, t);
-            int sh = (s.addr & 7) * 8;
+            require(!(a.addr & (n - 1)), "misaligned data");
+            Cell &c = mem[a.addr & ~7ull];
+            a.before = c.val;
+            a.gap = i - c.ts;
+            c.ts = i + 1;
+            l.loads += !d.store();
+            int sh = (a.addr & 7) * 8;
             u64 mask = ~0ull >> (64 - 8 * n);
             if (d.store())
                 c.val = (c.val & ~(mask << sh)) | ((y & mask) << sh);
@@ -372,7 +549,6 @@ static State execute(const Image &im, u32 lim, Log &l) {
                 if (d.op <= LD)
                     z = sx(z, n * 8);
             }
-            s.after = c.val;
         } else if (d.branch()) {
             bool take = d.op == BEQ    ? x == y
                         : d.op == BNE  ? x != y
@@ -380,8 +556,10 @@ static State execute(const Image &im, u32 lim, Log &l) {
                         : d.op == BGE  ? i64(x) >= i64(y)
                         : d.op == BLTU ? x < y
                                        : x >= y;
+            ++l.branches;
+            l.taken += take;
             if (take)
-                s.next = pc + b;
+                next = pc + b;
         } else
             switch (d.op) {
             case ADD:
@@ -476,11 +654,11 @@ static State execute(const Image &im, u32 lim, Log &l) {
                 break;
             case JAL:
                 z = pc + 4;
-                s.next = pc + b;
+                next = pc + b;
                 break;
             case JALR:
                 z = pc + 4;
-                s.next = (x + b) & ~1ull;
+                next = (x + b) & ~1ull;
                 break;
             case FENCE:
                 break;
@@ -492,16 +670,26 @@ static State execute(const Image &im, u32 lim, Log &l) {
                 throw std::runtime_error("unhandled op");
             }
         s.z = z;
-        if (d.rd)
+        if (d.rd) {
+            if (!(written >> d.rd & 1))
+                written = l.widen(written | 1u << d.rd);
             reg[d.rd] = z;
-        require(!(s.next & 3), "misaligned target");
-        state.pc = s.next;
+        }
+        require(!(next & 3), "misaligned target");
+        state.pc = next;
         state.count = i + 1;
-        l.rows.push_back(s);
+        l.rows.push() = s;
         if (state.halt)
             break;
     }
-    std::reverse(l.m.begin(), l.m.end());
-    state.mem = memory(mem);
+    l.written = written;
+    l.finish();
+    // Four little-endian output words at the guest I/O page.
+    for (int i = 0; i < 4; ++i) {
+        auto v = mem[0x300000 + 8 * i].val;
+        memcpy(state.io.data() + 8 * i, &v, 8);
+    }
     return state;
 }
+
+#endif

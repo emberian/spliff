@@ -17,7 +17,10 @@ HD inline u64 reduce(u128 x) {
     return canonical((z & prime) + (z >> 61));
 }
 HD inline u64 fromSigned(i128 x) {
-    return reduce(u128(x + (i128(prime) << 61) - prime));
+    // Unsigned subtraction also handles the most negative signed i128.
+    if (x >= 0)
+        return reduce(u128(x));
+    return canonical(prime - reduce(u128(0) - u128(x)));
 }
 struct F {
     u64 a, b, c;
@@ -70,6 +73,7 @@ struct Pair {
 static_assert(sizeof(Pair) == 48);
 struct Mixer {
     Factors a, d;
+    F gamma;
     template <class U> Pair dot(const U *v) const {
         Dot x, y;
         for (int i = 0; i < T; i++) {
@@ -104,6 +108,7 @@ struct Sample {
             x = field();
         for (auto &x : m.d)
             x = field();
+        m.gamma = field();
         return m;
     }
 };

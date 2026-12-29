@@ -1,14 +1,14 @@
 """Black-box machine-code, arithmetic, transport, and receipt tests. Run via make test."""
 import hashlib, os, pathlib, json, struct, subprocess, random
 from pathlib import Path
-fd=int(os.environ["BENCH_LOCK_FD"])
+fds=(int(os.environ["BENCH_LOCK_FD"]),) if "BENCH_LOCK_FD" in os.environ else ()
 exe='build/rv'
 M=(1<<64)-1
 def child(args, reject=''):
-    cmd=['build/check',*args[1:]] if args[0]=='verify' else [exe,*args]
-    p=subprocess.run(list(map(str,cmd)),text=True,capture_output=True,pass_fds=(fd,))
+    cmd=['build/check',*args[2:]] if args[0]=='verify' else [exe,*args]
+    p=subprocess.run(list(map(str,cmd)),text=True,capture_output=True,pass_fds=fds)
     if reject:
-        assert p.returncode==1 and reject in p.stderr, (args,p.stderr,p.stdout)
+        assert p.returncode==1 and any(reason in p.stderr for reason in reject.split('|')), (args,p.stderr,p.stdout)
         print('PASS',reject,'=>',p.stderr.strip())
         return
     assert p.returncode==0,(args,p.stderr)
@@ -20,13 +20,17 @@ def raw(name,words):
 def demo(image,count,fault='',reject='',save='tmp/test',engine='cpu'):
     args=[image,save+'.claim',save+'.receipt']
     p=child([engine,*args,count]+([fault] if fault else []))
-    v=child(['verify',*args],reject)
-    if not reject: assert p['transcript']==v['transcript']
+    v=child(['verify',*args],"linear initial claim" if reject else "")
+    if not reject:
+        assert p['transcript']==v['transcript']
+        assert p["mul_rows"]==p["m"]
+        assert p["ram_rows"]==p["load"]+p["store"]
+        assert p["committed_bits"]==v["committed_bits"]==p["iw"]*256
+        assert 0<p["raw_bits"]<=p["committed_bits"]
     return args,p
-def rows(args,n):
-    with open(args[2],'rb') as f:
-        f.seek(16)
-        yield from struct.iter_unpack('<9Q6I',f.read(n*96))
+def results(image,n):
+    out=subprocess.check_output(["build/reference",image,str(n)],text=True,pass_fds=fds)
+    return [tuple(map(int,line.split())) for line in out.splitlines()]
 def signed(x,b=64):
     return ((x+(1<<(b-1)))%(1<<b))-(1<<(b-1))
 def conformance():
@@ -56,8 +60,11 @@ def conformance():
     image=raw('arith',words+[0]*(16384-len(words))+[v>>shift&0xffffffff for p in inputs for v in p for shift in [0,32]])
     args,p=demo(image,len(words)+5)
     assert p['halt']==1 and p['retired']==len(words)
-    trace=list(rows(args,len(words)))
-    for i,z in tests:assert trace[i][4]==z,(i,trace[i],z)
+    _,metal=demo(image,len(words)+5,save='tmp/mcases',engine='metal')
+    assert metal['m']==p['m']==len(tests) and p['transcript']!=metal['transcript']
+    assert Path('tmp/test.claim').read_bytes()==Path('tmp/mcases.claim').read_bytes()
+    trace=results(image,len(words))
+    for i,z in tests:assert trace[i][1]==z,(i,trace[i],z)
     print('PASS',len(tests),'full-width and word M cases, ECALL, nonuniform padding')
 def isa():
     # Generate every integer ALU operation with unmodified assembler encodings.
@@ -91,45 +98,120 @@ def isa():
     subprocess.run([llvm+'llvm-objcopy','-O','binary','tmp/isa.elf','tmp/isa.bin'],check=True)
     args,p=demo('tmp/isa.bin',8000)
     assert p['halt']==1
-    got=[s[4] for s in rows(args,p['retired']) if (s[9]>>7)&31==12 and (s[9]&127) in [0x13,0x1b,0x33,0x3b,3]]
+    got=[z for word,z in results(args[0],p['retired']) if (word>>7)&31==12 and (word&127) in [0x13,0x1b,0x33,0x3b,3]]
     assert got==targets,(len(got),len(targets))
-    print('PASS',len(got),'ALU/shift/load results plus branches, jumps, sparse byte lanes and fence')
+    assert p['byte_rows']==65536
+    _,gpu=demo('tmp/isa.bin',8000,engine='metal',save='tmp/isa-metal')
+    assert gpu['byte_rows']==65536
+    assert Path('tmp/isa-metal.claim').read_bytes()==Path(args[1]).read_bytes()
+    demo('tmp/isa.bin',8000,'byte','altered byte frequency')
+    print('PASS',len(got),'ALU/shift/load results plus branches, jumps, sparse byte lanes, byte frequencies and fence')
+def long_affine_chain():
+    # Consecutive affine XOR results would otherwise grow exponentially
+    # in the conservative bound on signed openings.
+    words = [0x00100093] + [0x0010c0b3] * 32
+    _, p = demo(raw('chain-xor', words), len(words))
+    registers = struct.unpack_from('<32Q', Path('tmp/test.claim').read_bytes(), 56)
+    assert registers[1] == 0 and p['retired'] == len(words)
+    print('PASS repeated affine register writes')
+
+def immediates():
+    # This ROM selects the direct permutation path for four distinct shifts.
+    words = [0xfff00513, 0x03f51593, 0x43f5d613, 0x01f5569b, 0x41f5571b, 0x73]
+    _, p = demo(raw('immediates', words), len(words), engine='metal')
+    registers = struct.unpack_from('<32Q', Path('tmp/test.claim').read_bytes(), 56)
+    assert registers[11:15] == (1<<63, M, 1, M) and p['halt']==1
+    print('PASS immediate-only shifts and word sign extension')
+
 def sha():
     args,p=demo('build/sha256_guest.bin',16384,save='artifacts/sha')
-    out={}
-    for s in rows(args,p['retired']):
-        if 0x300000<=s[6]<0x300020:out[s[6]]=s[2]&0xffffffff
-    digest=b''.join(out[i].to_bytes(4,'big') for i in sorted(out))
+    io=Path(args[1]).read_bytes()[-32:]
+    digest=struct.pack(">8I",*struct.unpack("<8I",io))
     assert digest==hashlib.sha256(b'abc').digest()
     print('PASS SHA256(abc)',digest.hex())
-    return args
+    return args,p
 def faults():
     print('ALU result, adjusted claimed register')
     demo('build/fibonacci.bin',5,'alu','sumcheck recurrence')
+    demo(raw('neutral-m',[0x02000033,0x73]),2,engine='metal')
     print('LD consumed cell')
     demo(raw('read',[0x00003503,0x73]),2,'ld','MemCheck balance')
     print('DIVU witness R=B')
     demo(raw('divu',[0x03700513,0x00b00593,0x02b55533]),3,'div','sumcheck recurrence')
+    print('M bus substitution with a valid neutral product')
+    demo(raw('mul',[0x03700513,0x00b00593,0x02b50533]),3,'mport','MemCheck balance')
     print('wrong instruction at PC')
     demo('build/fibonacci.bin',10,'fetch','MemCheck balance')
-def transport(args):
-    a=args.copy();path=Path('tmp/altered');a[2]=str(path)
+    demo('build/fibonacci.bin',65536,'cap','altered upper tree node')
+    for fault in ["stamp","address"]:
+        demo(raw('write',[0x00003023,0x73]),2,fault,'RAM consistency')
+    demo(raw('mul',[0x03700513,0x00b00593,0x02b50533]),3,'mop','M opcode')
+    for fault in ["activity","clock","pc","factor","round","eval","join","opcode","immediate"]:
+        print("fault",fault,flush=True)
+        reason={"factor":"MemCheck balance","round":"LogUp sumcheck","eval":"LogUp evaluation row",
+                "join":"column chaining","pc":"MemCheck balance","address":"sumcheck","clock":"MemCheck balance"}.get(fault,"sumcheck")
+        demo("build/fibonacci.bin",128,fault,reason)
+def transport(args,p):
+    a=args.copy()
+    path=Path("tmp/altered")
+    a[2]=str(path)
     blob=bytearray(Path(args[2]).read_bytes())
-    for i,label in [(16+16384*96,'prefix commitment'),(16+16384*96+112,'public port fold'),(-1,'sumcheck L^t terminal')]:
+    magic,rom=struct.unpack_from("<QQ",blob)
+    assert magic==0x52473634494d0008 and blob[16:16+rom]==Path(args[0]).read_bytes()
+    assert len(blob)==p["bytes"]<4*1024*1024
+    runs, extra = struct.unpack_from("<II", blob, 16+rom)
+    assert runs == p["runs"]
+    for j in range(runs):
+        first, length, cap = struct.unpack_from("<III", blob, 24+rom+12*j)
+        assert 0 < length <= 64 and cap >= 256 and cap % 256 == 0
+    def rejected(data,statement=False):
+        path.write_bytes(data)
+        pair=[path,args[2]] if statement else [args[1],path]
+        child(["verify",args[0],*pair],"REJECT")
+    for i in (0,16,16+rom,16+rom+2048,16+rom+4096,len(blob)//2,-4096,-1):
         blob[i]^=1
-        path.write_bytes(blob);child(['verify',*a],label);blob[i]^=1
-    path.write_bytes(blob+b'X');child(['verify',*a],'trailing bytes')
-    path.write_bytes(blob[:-1]);child(['verify',*a],'receipt I/O')
-    child(['verify','build/fibonacci.bin',*args[1:]],'statement image')
-    pub=bytearray(Path(args[1]).read_bytes());pub[56+8*10]^=1
-    path.write_bytes(pub);child(['verify',args[0],path,args[2]],'MemCheck balance')
+        rejected(blob)
+        blob[i]^=1
+    rejected(blob+b"X")
+    rejected(blob[:-1])
+    for offset in (0,32,56+8*10,-1):
+        pub=bytearray(Path(args[1]).read_bytes())
+        if offset==32:struct.pack_into("<Q",pub,offset,p["retired"]-1)
+        else:pub[offset]^=1
+        rejected(pub,True)
+    path.unlink()
+
 def main():
+    import filecmp
+    assert b"Metal.framework" not in subprocess.check_output(["otool","-L","build/check"])
     assert pow(5,((1<<61)-2)//3,(1<<61)-1)!=1
-    conformance();isa();args=sha();faults();transport(args)
-    for name in ['fibonacci','sha256_guest','ram_pointer_chase','chain50','chain88']:
-        _,flat=demo('build/'+name+'.bin',16384)
-        _,elf=demo('build/'+name+'.elf',16384,engine='metal')
-        assert all(flat[k]==elf[k] for k in ['pc','halt','a0','memory','m','div','load','store','branch','taken'])
-    print('PASS all five static ELF images vs flat binaries')
-    print('All checks passed')
-if __name__=='__main__':main()
+    subprocess.run(["build/controls"],check=True)
+    conformance()
+    isa()
+    long_affine_chain()
+    immediates()
+    args,p=sha()
+    faults()
+    transport(args,p)
+    Path(args[2]).unlink()
+    Path("tmp/test.receipt").unlink()
+    for guest in ["fibonacci","sha256_guest","ram_pointer_chase","chain50","chain88"]:
+        for ext in ["bin","elf"]:
+            image=f"build/{guest}.{ext}"
+            # The first 8192 iterations of the RAM guest initialize its linked list.
+            cycles=98304 if guest=="ram_pointer_chase" else 16384
+            left,cpu=demo(image,cycles,save="tmp/cpu")
+            if guest=="ram_pointer_chase":
+                assert cpu["load"] and cpu["store"]
+                print("RAM reads",cpu["load"],"writes",cpu["store"],flush=True)
+            right,metal=demo(image,cycles,save="tmp/metal",engine="metal")
+            assert filecmp.cmp(left[1],right[1],shallow=False)
+            assert cpu["transcript"]!=metal["transcript"]  # fresh MLWE randomness
+            assert cpu["bytes"]==os.stat(left[2]).st_size and metal["bytes"]==os.stat(right[2]).st_size
+            print("MATCH",image,cpu["bytes"],cpu["transcript"],flush=True)
+            if ext=="bin": flat=cpu
+            else:
+                assert all(flat[k]==cpu[k] for k in ["pc","halt","a0","io","m","div","load","store","branch","taken"])
+            for pair in (left,right):Path(pair[2]).unlink()
+    print("All checks passed")
+if __name__=="__main__": main()

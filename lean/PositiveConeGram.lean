@@ -7,11 +7,12 @@ import PositiveConeGram.Composition
 import PositiveConeGram.TopLevel
 import PositiveConeGram.Reduction
 import PositiveConeGram.Gadgets
+import PositiveConeGram.GameExtractor
 
 /-!
 # `PositiveConeGram` — Root Entrypoint & Compile-Time Axiom Audit
 
-Imports all eight mechanization modules of **Positive-Cone Integer Arithmetization + High-Arity
+Imports all nine mechanization modules of **Positive-Cone Integer Arithmetization + High-Arity
 Gram Folding**:
 1. `PositiveConeGram.Gates` — Positive-cone gates, topological 1-row `AND`/`FA`, 2-row 5-input
    skip-adder, `Williams–Xi` Lemma 3.3 2D `√N_lut` lookup, and `MemCheck` address monotonicity.
@@ -20,32 +21,39 @@ Gram Folding**:
 3. `PositiveConeGram.Extraction` — Two-outer-root transcript quantifier order (`u_1` pre-`J`,
    `u_2` post-`J` pre-`Alpha`), `Π_Gram` `(V1)–(V7)`, zero-error completeness, Bézout centered
    modular denominator-clearing over `ℤ`, pre-`J` witness pinning (`β_uniq`), Theorem 1.1
-   deterministic extraction dichotomy, affine circuit folding (`V' = L W' + c (1^T Alpha)`), and
-   certified `Profile B3` & `Profile B4`.
-4. `PositiveConeGram.Falsifiers` — All 4 substantive negative falsifiability teeth (`δ = 2`
-   `[1, 1, 1, 3]` half-integer collapse, modular wraparound without projection, omitting `(V6)`,
-   and 16-bit RNS `12289` Stage-2 coprimality failure).
-5. `PositiveConeGram.Composition` — Streaming bit-plane norm-reset & compression, Peregrine-style
-   leaf contraction & transpose tie lifting, full-rank ZK masked Gram soundness + Tooth 5 rank-1
-   nullspace leak, deferred fixed-key genesis matrix batching, and function-private secret-circuit
-   `4-LUT` (`secLut_nonneg` & `secLut_eq_zero_iff`).
+   deterministic extraction dichotomy, affine and per-column public-I/O `(V1)–(V8)` circuit
+   folding (`per_column_public_io_gram_soundness_or_msis`), and certified `Profile B3` & `Profile B4`
+   (`bProj < theta`).
+4. `PositiveConeGram.Falsifiers` — Negative falsifiability teeth (`δ = 2` `[1, 1, 1, 3]`
+   half-integer collapse, modular wraparound without projection, omitting `(V6)`, 16-bit RNS `12289`
+   Stage-2 coprimality failure, and Tooth 7 1-sparse `w = θ · e_0` bypass when `R · θ^2 ≤ B_proj^2`).
+5. `PositiveConeGram.Composition` — Streaming bit-plane norm-reset & compression, transpose tie
+   identity, modular-to-`ℤ` zero lift, finite bilinear contraction count, full-rank ZK masked Gram
+   soundness + Tooth 5 rank-1 nullspace leak, deferred fixed-key genesis matrix batching, and
+   function-private secret-circuit `4-LUT` (`secLut_nonneg` & `secLut_eq_zero_iff`).
 6. `PositiveConeGram.TopLevel` — Whole-DAG compiler equivalence (`compileDag_complete`,
    `compileDag_sound_over_Z`, `compileDag_sat_iff`, `tooth_unconstrained_and_inputs_unsound`),
-   CLT-free reflection-involution `2^{-R}` projection soundness (`rademacher_proj_tail_bound`,
-   `binary_mod_proj_tail_bound`, `closed_affine_gram_soundness`), executable byte-level verifier
-   & logged-ROM Fiat–Shamir soundness (`decode_encode_roundtrip`, `int8_byte_rejection_unbiased`,
-   `verifyProofBytes_rejects_trailing_and_noncanonical`, `verifyProofBytes_honest_accepts`,
-   `verifyProofBytes_sound_or_msis_or_bad_event`), constructive HVZK box simulator
-   (`hvzk_interior_box_pointwise_uniform`, `hvzk_box_mask_tv_bound`,
+   reflection-involution `2^{-R}` projection tail bounds & union-counted `BadProjEvent` bound
+   (`countBadProjEvent_le_K_mul_twoNeg_R`, `closed_affine_gram_soundness`), executable byte-level
+   verifier & anchor-transcript + rewound-fork soundness (`decode_encode_roundtrip`,
+   `int8_byte_rejection_unbiased`, `verifyProofBytes_rejects_trailing_and_noncanonical`,
+   `verifyProofBytes_honest_accepts`, `verifyProofBytes_sound_or_msis_or_bad_event`), box-masking
+   bijection & exterior count (`hvzk_interior_box_pointwise_uniform`, `hvzk_box_mask_tv_bound`,
    `tooth_unmasked_or_rank1_distinguishable`), and kernel-checked `decide +kernel` byte KAT suite
    (`kat_byte_verifier_suite`).
-7. `PositiveConeGram.Reduction` — the `SecurityReduction` namespace, including honest
-   projection moments, liveness, adaptive forking and strict profile inequalities.
-8. `PositiveConeGram.Gadgets` — polynomial carries, finite root bounds, auction
-   optimality, integer cuts, replicated view counts and Gram reconstruction.
+7. `PositiveConeGram.Reduction` — `SecurityReduction` namespace: honest `Bin_1` projection moments,
+   liveness, coordinate forking, disjoint-coset & 1-sparse `Bin_1` tail bounds
+   (`bin1_one_sparse_tail_bound`), cleared-denominator soundness (`cleared_denominator_gram_soundness`),
+   strict profile checks, and CRT sublattice Hermite exponent comparison (`crt_sublattice_hermite_exponent_lt`).
+8. `PositiveConeGram.Gadgets` — polynomial carries, finite root bounds, auction optimality, integer
+   cuts, replicated view counts and Gram reconstruction.
+9. `PositiveConeGram.GameExtractor` — Constructive adversary rewinding & interactive knowledge
+   soundness (Theorem 3: `countAnyIsolatedRow_le`, `exists_distinct_row_fork`, `buildRowRewindFamily`,
+   `adversary_heavy_accept_extracts_witness_or_msis`,
+   `adversary_per_column_public_io_extracts_witness_or_msis`, and
+   `two_stage_adversary_knowledge_soundness`).
 
-The standard-axiom gate covers every public theorem. The explicit axiom
-reports below include the main results of all eight modules.
+The standard-axiom gate covers every theorem in every `PositiveConeGram.*` module.
 -/
 
 namespace PositiveConeGram.AxiomAudit
@@ -82,6 +90,7 @@ run_cmd do
       let mut checked : Nat := 0
       for c in data.constants do
         if let .axiomInfo _ := c then throwError "package axiom {c.name}"
+        if let .opaqueInfo _ := c then throwError "package opaque {c.name}"
         if c.isTheorem then
           liftCoreM <| ensureStdAxioms c.name
           checked := checked + 1
@@ -98,6 +107,7 @@ open PositiveConeGram.Composition
 open PositiveConeGram.TopLevel
 open PositiveConeGram.SecurityReduction
 open PositiveConeGram.Gadgets
+open PositiveConeGram.GameExtractor
 
 /-! ## Compile-Time Standard-Axiom Gate Across All Public Theorems -/
 
@@ -145,6 +155,8 @@ open PositiveConeGram.Gadgets
   tooth2_modular_wraparound_without_projection
   tooth3_omitting_v6_linear_tie_breaks_soundness
   tooth4_composite_rns_12289_coprimality_failure
+  tooth7_sparse_theta_passes_when_bProj_ge_sqrtR_theta
+  tooth7_sparse_theta_passes_when_R_theta_sq_le_bProj_sq
   -- Module 3: SchwartzZippel
   Frac.le_def
   Frac.lt_def
@@ -209,6 +221,11 @@ open PositiveConeGram.Gadgets
   foldedAffineWire_eq_combine
   honest_affine_gram_fold_complete
   affine_gram_fold_soundness_or_msis
+  foldedPerColAffineWire_eq_combine
+  honest_per_column_public_io_gram_complete
+  countMatLinearZero_le
+  per_column_public_io_gram_soundness_or_msis
+  per_column_public_io_v8_fork_soundness_or_msis
   profileB3_certified
   profileB4_certified
   -- Module 5: Composition
@@ -216,7 +233,9 @@ open PositiveConeGram.Gadgets
   honest_signed_bit_decomposition_exists
   streaming_bit_reset_sound_and_shrinks
   reset_expands_at_k64_k256
-  leaf_contraction_and_transpose_tie_lift
+  transpose_tie_identity_over_Z
+  mod_p_zero_lifts_to_Z_of_abs_lt_half
+  bilinear_contraction_zero_count_le
   honest_zk_masked_gram_complete
   countVec_inhomog_quad_symm_nonzero_le
   zk_masked_gram_sound_or_msis
@@ -236,12 +255,14 @@ open PositiveConeGram.Gadgets
   two_row_zero_pin_iff
   CompiledAffineCone.affineWire_eq_rowAt_eval
   eval_sum5LinExpr
+  eval_sum7LinExpr
   wireSoundFor_const
   wireSoundFor_vnot
   wireSoundFor_weaken_inputBit
   wireSoundFor_weaken_andGate
   wireSoundFor_weaken_fullAdder
   wireSoundFor_weaken_skipAdder5
+  wireSoundFor_weaken_skipAdder7
   wireSoundFor_preserve_virtualNot
   wireSoundFor_preserve_virtualAffine
   wireSoundFor_preserve_publicAssertEq
@@ -254,6 +275,9 @@ open PositiveConeGram.Gadgets
   wireSoundFor_skipAdder5LowCarryWire
   wireSoundFor_skipAdder5HighCarryWire
   wireSoundFor_skipAdder5VirtualUnitWire
+  wireSoundFor_skipAdder7LowCarryWire
+  wireSoundFor_skipAdder7HighCarryWire
+  wireSoundFor_skipAdder7VirtualUnitWire
   allRowsBoolean_iff_affineWire_bits
   witnessOfDag_bits
   compileDag_complete
@@ -270,6 +294,9 @@ open PositiveConeGram.Gadgets
   rademacher_proj_tail_bound
   binary_mod_row_tail_bound
   binary_mod_proj_tail_bound
+  anyRangeBool_eq_true_iff
+  badProjEventBool_eq_true_iff
+  countBadProjEvent_le_K_mul_twoNeg_R
   proj_hom_implies_small_or_badProj_or_msis
   closed_affine_gram_soundness
   closed_world_k256_r256_tau18_lt_2neg128
@@ -312,10 +339,13 @@ open PositiveConeGram.Gadgets
   pre_J_rational_pinning_or_msis
   sumBin1RowNat_fiber_bound
   bin1_disjoint_coset_fractional_clearing
-  unconditional_clt_free_gram_soundness
+  bin1_one_sparse_tail_bound
+  cleared_denominator_gram_soundness
   profileB3_strict_certified
   profileB4_strict_certified
-  crt_sublattice_hermite_strictly_harder
+  profileB3_strict_kap8_certified
+  profileB4_strict_kap8_certified
+  crt_sublattice_hermite_exponent_lt
   -- Module 8: Gadgets
   polyCarryMul_expansion
   polyCarryMul_polynomial_identity
@@ -330,6 +360,9 @@ open PositiveConeGram.Gadgets
   schwartz_zippel_univariate
   schwartz_zippel_over_Z
   polyCarryMul_root_bound
+  Auction.feasible_zero
+  Auction.regime_best
+  Auction.Regime.bounds_and_disjoint
   Auction.kkt_sufficient
   Auction.clearing_interval
   Auction.kkt_necessary
@@ -347,6 +380,48 @@ open PositiveConeGram.Gadgets
   replicated_gram_mod_p
   replicated_binary_gram_exact
   replicated_gram_of_shares
+  -- Module 9: GameExtractor
+  setMatRow_idem
+  setMatRow_getMatRow
+  setMatRow_updateCol
+  inAlphabetMat_setMatRow
+  alphaBounded_of_inAlphabetMat
+  sumOverVec_sum_updateAt
+  sumOverMat_sumOverVec_setMatRow
+  rowFiberAcceptCount_setMatRow
+  countIsolatedRow_le
+  countAnyIsolatedRow_le
+  acceptCount_le_nonIsolated_add_isolated
+  exists_of_sumOverVec_pos
+  exists_of_sumOverMat_pos
+  exists_distinct_row_fork
+  checkGramBool_eq_true_iff
+  checkPerColPublicIoGramBool_eq_true_iff
+  buildRowRewindFamily_isBlackBox
+  buildPerColPublicIoRewindFamily_isBlackBox
+  rewind_families_agree_or_msis
+  never_accepting_stage2_blackbox_outcome_false
+  adversary_heavy_accept_extracts_witness_or_msis
+  adversary_per_column_public_io_extracts_witness_or_msis
+  two_stage_adversary_knowledge_soundness
+  never_accepting_two_stage_bin1_outcome_false
+  two_stage_bin1_strict_knowledge_soundness
+  msisCollisionLeBool_eq_true_iff
+  validExtractedWitnessBool_eq_true_iff
+  runTwoStageBin1Extractor_sound
+  exists_winning_coins_runTwoStageBin1Extractor
+  int8ChallengeAlphabet_nodup
+  int8ChallengeAlphabet_length
+  validChallengeAlphabet_int8_of_strict
+  profileB4_strict_M20_K256_two_stage_soundness
+  profileB3_strict_M20_K256_two_stage_soundness
+  profileB4_strict_kap8_K1024_two_stage_soundness
+  profileB4_strict_kap8_sha64k_K1024_two_stage_soundness
+  energy_nonneg
+  sum_energy_eq_zero_iff
+  honest_twoRootTranscript_complete
+  Stage2PerColBlackBoxOutcome.elim_sound
+  TwoStageBinaryBlackBoxOutcome.elim_sound
 
 /-! ## Explicit `#print axioms` Reports on Selected Theorems -/
 
@@ -366,6 +441,7 @@ open PositiveConeGram.Gadgets
 #print axioms tooth2_modular_wraparound_without_projection
 #print axioms tooth3_omitting_v6_linear_tie_breaks_soundness
 #print axioms tooth4_composite_rns_12289_coprimality_failure
+#print axioms tooth7_sparse_theta_passes_when_bProj_ge_sqrtR_theta
 #print axioms gram_zero_prob_theorem_2_1
 #print axioms gram_zero_tight_offdiag_2x2
 #print axioms int8_sym_tau17_k64_lt_2neg128
@@ -379,11 +455,16 @@ open PositiveConeGram.Gadgets
 #print axioms gram_fold_wire_boolean_soundness_or_msis
 #print axioms honest_affine_gram_fold_complete
 #print axioms affine_gram_fold_soundness_or_msis
+#print axioms honest_per_column_public_io_gram_complete
+#print axioms per_column_public_io_gram_soundness_or_msis
+#print axioms per_column_public_io_v8_fork_soundness_or_msis
 #print axioms profileB3_certified
 #print axioms profileB4_certified
 #print axioms streaming_bit_reset_sound_and_shrinks
 #print axioms reset_expands_at_k64_k256
-#print axioms leaf_contraction_and_transpose_tie_lift
+#print axioms transpose_tie_identity_over_Z
+#print axioms mod_p_zero_lifts_to_Z_of_abs_lt_half
+#print axioms bilinear_contraction_zero_count_le
 #print axioms honest_zk_masked_gram_complete
 #print axioms countVec_inhomog_quad_symm_nonzero_le
 #print axioms zk_masked_gram_sound_or_msis
@@ -399,6 +480,7 @@ open PositiveConeGram.Gadgets
 #print axioms exists_coord_abs_ge_of_sq_ge
 #print axioms rademacher_proj_tail_bound
 #print axioms binary_mod_proj_tail_bound
+#print axioms countBadProjEvent_le_K_mul_twoNeg_R
 #print axioms closed_affine_gram_soundness
 #print axioms closed_world_k256_r256_tau18_lt_2neg128
 #print axioms decode_encode_roundtrip
@@ -424,10 +506,13 @@ open PositiveConeGram.Gadgets
 #print axioms pre_J_rational_pinning_or_msis
 #print axioms sumBin1RowNat_fiber_bound
 #print axioms bin1_disjoint_coset_fractional_clearing
-#print axioms unconditional_clt_free_gram_soundness
+#print axioms bin1_one_sparse_tail_bound
+#print axioms cleared_denominator_gram_soundness
 #print axioms profileB3_strict_certified
 #print axioms profileB4_strict_certified
-#print axioms crt_sublattice_hermite_strictly_harder
+#print axioms profileB3_strict_kap8_certified
+#print axioms profileB4_strict_kap8_certified
+#print axioms crt_sublattice_hermite_exponent_lt
 #print axioms polyCarryMul_expansion
 #print axioms polyCarryMul_polynomial_identity
 #print axioms polyCarryMul_sound_over_Z
@@ -458,3 +543,18 @@ open PositiveConeGram.Gadgets
 #print axioms replicated_gram_mod_p
 #print axioms replicated_binary_gram_exact
 #print axioms replicated_gram_of_shares
+#print axioms sumOverMat_sumOverVec_setMatRow
+#print axioms countAnyIsolatedRow_le
+#print axioms exists_distinct_row_fork
+#print axioms never_accepting_stage2_blackbox_outcome_false
+#print axioms adversary_heavy_accept_extracts_witness_or_msis
+#print axioms adversary_per_column_public_io_extracts_witness_or_msis
+#print axioms two_stage_adversary_knowledge_soundness
+#print axioms never_accepting_two_stage_bin1_outcome_false
+#print axioms two_stage_bin1_strict_knowledge_soundness
+#print axioms runTwoStageBin1Extractor_sound
+#print axioms exists_winning_coins_runTwoStageBin1Extractor
+#print axioms profileB4_strict_M20_K256_two_stage_soundness
+#print axioms profileB3_strict_M20_K256_two_stage_soundness
+#print axioms profileB4_strict_kap8_K1024_two_stage_soundness
+#print axioms profileB4_strict_kap8_sha64k_K1024_two_stage_soundness

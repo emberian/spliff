@@ -6,6 +6,7 @@
 #include "blob.cuh"
 
 #include "checks.cuh"
+#include "compact_gpu.cuh"
 struct Prover {
     Statement &s;
     TraceGPU traceGPU;
@@ -13,7 +14,7 @@ struct Prover {
     Project proj;
     Fold f;
     Folds folds;
-    Dev<u32> c{2048 * K}, pub;
+    Dev<u32> c{CommitWidth * K}, pub;
     Dev<i8> scratch{BatchSize * K * L};
     Dev<i16> z, vf, io;
     SumGPU sc;
@@ -44,10 +45,15 @@ struct Prover {
         std::unique_ptr<Plain> b;
         Proof p(s, plain);
         GPUBlob blob(p.z.size());
-        vector<u8> wire(p.size());
-        // DMA the largest field straight to its serialized offset.
-        CU(cudaHostRegister(wire.data(), wire.size(), cudaHostRegisterDefault));
-        p.z.p = (i16 *)(wire.data() + p.c.size() + p.y.size() + p.g.size());
+        vector<u8> wire;
+        {
+            // Free the original buffer before allocating the raw wire. DMA
+            // into its Z field.
+            p.z.mem.reset();
+            wire.resize(p.size());
+            p.z.p = (i16 *)(wire.data() + p.c.size() + p.y.size() + p.g.size());
+        }
+        CU(cudaHostRegister(p.z.p, p.z.size(), cudaHostRegisterDefault));
         if (plain)
             b.reset(new Plain(s.m));
         else
@@ -122,10 +128,10 @@ struct Prover {
                 last = now;
             };
             tick();
-            F r[24] = {};
-            sc.prove(p, vf.p, tr, mix, goal, r);
+            std::vector<F> r(s.bits);
+            sc.prove(p, vf.p, tr, mix, goal, r.data());
             tick();
-            Pair end = tie.check(r, mix, goal, z.p, io.p);
+            Pair end = tie.check(r.data(), mix, goal, z.p, io.p);
             CHECK(end == p.end);
             tick();
             blob.wait();
@@ -143,7 +149,7 @@ struct Prover {
         }
         if (test)
             cross(s, traceGPU, f, proj, p, vf);
-        CU(cudaHostUnregister(wire.data()));
+        CU(cudaHostUnregister(p.z.p));
         if (compare) {
             readFile(file(s, plain), prev.data(), prev.size());
             CHECK(wire == prev);
@@ -157,6 +163,18 @@ struct Prover {
 int main(int argc, char **argv) {
     setbuf(stdout, nullptr);
     CHECK(argc >= 4);
+    if (argc > 4 && string(argv[4]) == "zk") {
+        try {
+            int kind = std::stoi(argv[1]);
+            compact::require(kind >= 0 && kind < 4 && string(argv[2]) == "A" && argc <= 6,
+                             "usage: prover 0..3 A 1 zk [input]");
+            compact::generate(Kind(kind), argc == 6 ? argv[5] : nullptr, compact::deviceTables);
+            return 0;
+        } catch (const std::exception &e) {
+            fprintf(stderr, "FAIL %s\n", e.what());
+            return 1;
+        }
+    }
     knownAnswers();
     printf("FIELDS shape mode trial trace AW bindCJ J1 J2 gram bindYG foldW foldVIO_hashZ SC tie drain "
            "encode throughW total\n");

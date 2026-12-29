@@ -164,7 +164,16 @@ static void tinyFlows(const Dag &d) {
     }
     Route r{};
     REQUIRE(route(a, r) && feasible(a, r) && r.pi[15] == 15 * 65535 && r.pi[15] >= (1 << 18));
-    printf("PASS flow %d termwise comparisons, infeasible demands, 18-bit completeness boundary\n",
+    Scalar full(d);
+    channels(full, a);
+    encodeFlow(full, a, r);
+    REQUIRE(full.valid(d));
+    ++r.pi[15];
+    Scalar invalid(d);
+    channels(invalid, a);
+    encodeFlow(invalid, a, r);
+    REQUIRE(!invalid.valid(d));
+    printf("PASS flow %d termwise comparisons, infeasible demands, 15-edge 20-bit potential\n",
            comparisons);
 }
 static bool feasible(const Graph &g, const Set &s) {

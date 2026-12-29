@@ -33,16 +33,18 @@ __global__ void compact8(const u32 *__restrict__ wt, const u32 *__restrict__ quo
                          const u32 *__restrict__ lut, u32 *__restrict__ part, int rings) {
     int t = threadIdx.x, f = blockIdx.x % 32, q = blockIdx.x / 32, beg = blockIdx.y * Tile;
     u32 p = q ? 2147478017u : 2147483137u;
-    __shared__ Shoup key[256];
+    __shared__ Shoup key[64 * Rank];
     __shared__ u32 tab[1024];
-    u32 acc[8][4] = {};
+    u32 acc[8][Rank] = {};
 #pragma unroll
     for (int i = 0; i < 1024; i += 256)
         tab[i + t] = lut[blockIdx.x * 1024 + i + t];
     for (int b = beg; b < min(beg + Tile, rings); b += 8) {
-        u32 s = quotient[(blockIdx.x * rings + b) * 32 + t];
         __syncthreads();
-        key[t] = {__umulhi(s, p) + u32(s != 0), s};
+        for (int k = t; k < 64 * Rank; k += 256) {
+            u32 s = quotient[(blockIdx.x * rings + b) * (8 * Rank) + k];
+            key[k] = {__umulhi(s, p) + u32(s != 0), s};
+        }
         __syncthreads();
 #pragma unroll 1
         for (int j = 0; j < 8; j++) {
@@ -69,35 +71,35 @@ __global__ void compact8(const u32 *__restrict__ wt, const u32 *__restrict__ quo
 #pragma unroll
             for (int i = 0; i < 8; i++) {
 #pragma unroll
-                for (int h = 0; h < 4; h++)
-                    acc[i][h] = red(acc[i][h] + mulShoup(v[i], key[j * 32 + 4 * i + h], p), p);
+                for (int h = 0; h < Rank; h++)
+                    acc[i][h] = red(acc[i][h] + mulShoup(v[i], key[(j * 8 + i) * Rank + h], p), p);
             }
         }
     }
 #pragma unroll
     for (int i = 0; i < 8; i++) {
 #pragma unroll
-        for (int h = 0; h < 4; h++)
-            part[((blockIdx.y * 2048 + q * 1024 + h * 256 + f * 8 + i) * K) + t] = acc[i][h];
+        for (int h = 0; h < Rank; h++)
+            part[((blockIdx.y * CommitWidth + q * PrimeWidth + h * 256 + f * 8 + i) * K) + t] = acc[i][h];
     }
 }
 __global__ void combine(const u32 *part, u32 *c, int tiles) {
     int i = blockIdx.x, t = threadIdx.x;
-    u32 p = i < 1024 ? 2147483137u : 2147478017u, x = 0;
+    u32 p = i < PrimeWidth ? 2147483137u : 2147478017u, x = 0;
     for (int k = 0; k < tiles; k++)
-        x = red(x + part[(k * 2048 + i) * K + t], p);
-    c[t * 2048 + i] = x;
+        x = red(x + part[(k * CommitWidth + i) * K + t], p);
+    c[t * CommitWidth + i] = x;
 }
 // Independent coefficient-domain schoolbook: signed rotations, no LUT,
 // Shoup constants, device twiddles or frequency-domain key.
 __global__ void school(const u32 *w, const u32 *key, u32 *coeff, int rings) {
-    int j = blockIdx.x % 256, h = blockIdx.x / 256, q = h / 4, c = threadIdx.x;
+    int j = blockIdx.x % 256, h = blockIdx.x / 256, q = h / Rank, c = threadIdx.x;
     u32 p = q ? 2147478017u : 2147483137u;
     __shared__ i32 rot[256];
     i64 a = 0;
     for (int r = 0; r < rings; r++) {
         int pos = j - c;
-        i32 x = key[((q * rings + r) * 4 + h % 4) * 256 + (pos & 255)];
+        i32 x = key[((q * rings + r) * Rank + h % Rank) * 256 + (pos & 255)];
         __syncthreads();
         rot[c] = pos < 0 ? -x : x;
         __syncthreads();
@@ -112,19 +114,19 @@ __global__ void school(const u32 *w, const u32 *key, u32 *coeff, int rings) {
     coeff[blockIdx.x * K + c] = (a % p + p) % p;
 }
 __global__ void horner(const u32 *coeff, const u32 *roots, u32 *c) {
-    int h = blockIdx.x / 256, q = h / 4, t = threadIdx.x;
+    int h = blockIdx.x / 256, q = h / Rank, t = threadIdx.x;
     u32 p = q ? 2147478017u : 2147483137u;
     u64 x = roots[q * 256 + blockIdx.x % 256], v = 0;
     for (int j = 255; j >= 0; j--)
         v = (x * v + coeff[(h * 256 + j) * K + t]) % p;
-    c[t * 2048 + blockIdx.x] = v;
+    c[t * CommitWidth + blockIdx.x] = v;
 }
 struct B4 {
     Key key;
     Dev<u32> quotient, lut{65536}, wt, partial;
     int rings;
     explicit B4(int m)
-        : key(m), quotient(8 * m), wt(m * 8), partial(((m / 256 + 63) / 64) * 2048 * K), rings(m / 256) {
+        : key(m), quotient(2 * Rank * m), wt(m * 8), partial(((m / 256 + 63) / 64) * CommitWidth * K), rings(m / 256) {
         quotient.put(key.compressed.p);
         lut.put(key.lut.p);
         CU(cudaMemcpyToSymbol(twiddles, key.tw.p, key.tw.size()));
@@ -133,19 +135,19 @@ struct B4 {
         int tiles = (rings + Tile - 1) / Tile;
         swizzle<<<dim3(rings / 4, 8), 256>>>(w, wt.p, rings);
         compact8<Tile><<<dim3(64, tiles), 256>>>(wt.p, quotient.p, lut.p, partial.p, rings);
-        combine<<<2048, K>>>(partial.p, c, tiles);
+        combine<<<CommitWidth, K>>>(partial.p, c, tiles);
     }
     void test(const char *name, const u32 *w, Dev<u32> &c) {
-        Dev<u32> coeff(2048 * K), ref(2048 * K), a(key.coeff.size()), roots(512);
+        Dev<u32> coeff(CommitWidth * K), ref(CommitWidth * K), a(key.coeff.size()), roots(512);
         u32 x[512];
         for (int i = 0; i < 512; i++)
             x[i] = power(key.n[i / 256].root, 1 + 2 * rev8(i % 256), P[i / 256]);
         roots.put(x);
         a.put(key.coeff.data());
         double start = ms();
-        school<<<2048, 256>>>(w, a.p, coeff.p, rings);
-        horner<<<2048, 256>>>(coeff.p, roots.p, ref.p);
-        vector<u32> expected(2048 * K), got(2048 * K);
+        school<<<CommitWidth, 256>>>(w, a.p, coeff.p, rings);
+        horner<<<CommitWidth, 256>>>(coeff.p, roots.p, ref.p);
+        vector<u32> expected(CommitWidth * K), got(CommitWidth * K);
         ref.get(expected.data());
         c.get(got.data(), got.size());
         CHECK(got == expected);

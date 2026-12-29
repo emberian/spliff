@@ -6,6 +6,12 @@ static void put4(u64 *r, Addr a) {
 static bool eq4(const u64 *a, const u64 *b) {
     return std::equal(a, a + 4, b);
 }
+static Addr accountKey(Mode mode, const u64 *address) {
+    if (mode == Mode::Full)
+        return slotKey(address);
+    CHECK(mode == Mode::Core);
+    return {address[0], address[1], address[2], address[3]};
+}
 static void transfer(u64 *r) {
     u64 borrow = 0, carry = 0;
     for (int j = 0; j < 4; j++) {
@@ -96,6 +102,7 @@ struct Buffer {
     // Only the measured no-delegate, non-native success superblock. No calls
     // or relocations are encountered. Virtual input base = 0, stack follows.
     int sbpf() {
+        const auto &spl = tokenProgram();
         u64 r[11] = {};
         r[10] = 0x20000;
         u64 spill = 0;
@@ -253,8 +260,8 @@ static void prepare(Mode m, int i, u64 *r) {
             put4(r + 32, {0xde0b6b3a7640000});
             r[17] = 12862;
         }
-        put4(r + 20, slotKey(r));
-        put4(r + 24, slotKey(r + 4));
+        put4(r + 20, accountKey(m, r));
+        put4(r + 24, accountKey(m, r + 4));
     }
 }
 static void execute(Mode m, u64 *r) {
@@ -281,11 +288,8 @@ static void execute(Mode m, u64 *r) {
         r[106] = r[102];
         r[107] = r[103];
     } else {
-        if (m == Mode::Full) {
-            put4(r + 44, slotKey(r));
-            put4(r + 48, slotKey(r + 4));
-        } else
-            std::copy_n(r + 20, 8, r + 44);
+        put4(r + 44, accountKey(m, r));
+        put4(r + 48, accountKey(m, r + 4));
         std::copy_n(r + 28, 8, r + 52);
         std::copy_n(r + 28, 4, r + 68);
         transfer(r);

@@ -18,7 +18,7 @@ static inline __m512i vMul(__m512i x, Shoup a, __m512i p) {
 static bool check16(const Key &key, const Proof &p, const Fold &fold, int i) {
     u32 mod = P[i];
     auto vmod = _mm512_set1_epi32(mod);
-    __m512i acc[1024] = {};
+    __m512i acc[PrimeWidth] = {};
     for (u32 b = 0; b < key.rings; b++) {
         __m512i w[256];
         for (int j = 0; j < 256; j++) {
@@ -36,19 +36,19 @@ static bool check16(const Key &key, const Proof &p, const Fold &fold, int i) {
                     w[j + d] = vRed(_mm512_sub_epi32(_mm512_add_epi32(x, vmod), y), vmod);
                 }
             }
-        auto a = key.freq.data() + (i * key.rings + b) * 1024;
-        for (int j = 0; j < 1024; j++) {
+        auto a = key.freq.data() + (i * key.rings + b) * PrimeWidth;
+        for (int j = 0; j < PrimeWidth; j++) {
             auto prod = vMul(w[j % 256], shoup(a[j], mod), vmod);
             acc[j] = vRed(_mm512_add_epi32(acc[j], prod), vmod);
         }
     }
-    for (int j = 0; j < 1024; j++) {
+    for (int j = 0; j < PrimeWidth; j++) {
         alignas(64) u32 lhs[16];
         _mm512_store_si512(lhs, acc[j]);
         i64 rhs[16] = {};
         for (int c = 0; c < K; c++)
             for (int t = 0; t < 16; t++)
-                rhs[t] += i64(p.c[c * 2048 + i * 1024 + j]) * fold.alpha[c * T + t];
+                rhs[t] += i64(p.c[c * CommitWidth + i * PrimeWidth + j]) * fold.alpha[c * T + t];
         for (int t = 0; t < 16; t++)
             if (lhs[t] != (rhs[t] % mod + mod) % mod)
                 return false;

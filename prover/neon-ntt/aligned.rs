@@ -97,11 +97,15 @@ impl<T: Copy> AlignedBuf<T> {
     pub fn new_zeroed(len: usize) -> Self {
         let elem_size = core::mem::size_of::<T>();
         assert!(elem_size > 0);
-        let raw_bytes = len.checked_mul(elem_size).expect("AlignedBuf size overflow");
+        let raw_bytes = len
+            .checked_mul(elem_size)
+            .expect("AlignedBuf size overflow");
         let alloc_bytes = if raw_bytes == 0 {
             APPLE_PAGE_SIZE
         } else {
-            (raw_bytes + APPLE_PAGE_SIZE - 1) & !(APPLE_PAGE_SIZE - 1)
+            raw_bytes
+                .checked_next_multiple_of(APPLE_PAGE_SIZE)
+                .expect("page alignment overflow")
         };
         let mut raw_ptr: *mut core::ffi::c_void = core::ptr::null_mut();
         let rc = unsafe { posix_memalign(&mut raw_ptr, APPLE_PAGE_SIZE, alloc_bytes) };

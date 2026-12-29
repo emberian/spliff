@@ -1,0 +1,854 @@
+#pragma once
+#include <arm_neon.h>
+#include <dispatch/dispatch.h>
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <bit>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <utility>
+#include <vector>
+#ifdef __APPLE__
+#ifdef SPLIFF_HAS_ACCELERATE_LINK
+#include <Accelerate/Accelerate.h>
+#else
+#include <dlfcn.h>
+#endif
+#endif
+#include "../../../../third_party/blake3/blake3.h"
+#include "../../../wire_domains.h"
+
+namespace spliff {
+
+using std::array, std::vector, std::string;
+using u8 = uint8_t;
+using i8 = int8_t;
+using u16 = uint16_t;
+using i16 = int16_t;
+using u32 = uint32_t;
+using i32 = int32_t;
+using u64 = uint64_t;
+using i64 = int64_t;
+using u128 = __uint128_t;
+using i128 = __int128_t;
+
+constexpr u32 P_B4[2] = {2147483137u, 2147478017u}; // Both = 1 (mod 512), prime
+constexpr u64 PRIME61 = (1ULL << 61) - 1ULL;        // Mersenne-61 prime
+
+#define SPLIFF_CHECK(x)                                                                                 \
+    do {                                                                                                \
+        if (!(x)) {                                                                                     \
+            fprintf(stderr, "[libspliff] Failed %s at %s:%d\n", #x, __FILE__, __LINE__);                \
+            abort();                                                                                    \
+        }                                                                                               \
+    } while (0)
+
+inline double now_ms() {
+    return std::chrono::duration<double, std::milli>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+#ifdef SPLIFF_MEMLOG
+#include <sys/resource.h>
+inline void memlog(const char *label) {
+    struct rusage ru{};
+    getrusage(RUSAGE_SELF, &ru);
+    fprintf(stderr, "[mem] %-28s peak=%6.0f MiB\n", label, double(ru.ru_maxrss) / 1048576.0);
+}
+#else
+inline void memlog(const char *) {}
+#endif
+inline int g_max_threads = 12;
+inline thread_local size_t parallel_worker = 0;
+
+template <class Fn> inline void par_for(int n, Fn fn) {
+    if (n <= 0)
+        return;
+    int workers = std::min(n, g_max_threads);
+    if (workers <= 1) {
+        for (int i = 0; i < n; ++i)
+            fn(i);
+        return;
+    }
+    std::atomic<int> next{0};
+    int step = std::max(1, n / 256);
+    auto work = [&] {
+        for (;;) {
+            int i = next.fetch_add(step, std::memory_order_relaxed);
+            if (i >= n)
+                break;
+            int end = std::min(n, i + step);
+            for (; i < end; ++i)
+                fn(i);
+        }
+    };
+    dispatch_apply_f(workers, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), &work,
+                     [](void *p, size_t id) {
+                         size_t prev = parallel_worker;
+                         parallel_worker = id;
+                         (*static_cast<decltype(work) *>(p))();
+                         parallel_worker = prev;
+                     });
+}
+
+inline void verify_bench_lock_if_set() {
+    const char *s = getenv("BENCH_LOCK_FD");
+    if (!s)
+        return;
+    int fd = atoi(s);
+    struct stat a{};
+    SPLIFF_CHECK(fstat(fd, &a) == 0 && flock(fd, LOCK_EX | LOCK_NB) == 0);
+}
+
+// ============================================================================
+// Framed BLAKE3 Hash / XOF (P1-4 fix: 64-bit size_t offsets everywhere!)
+// ============================================================================
+struct Hash {
+    blake3_hasher h;
+    explicit Hash(const char *domain) {
+        blake3_hasher_init(&h);
+        bytes(domain, strlen(domain) + 1);
+    }
+    void bytes(const void *p, size_t n) { blake3_hasher_update(&h, p, n); }
+    template <class U> void put(const U &x) {
+        static_assert(std::is_trivially_copyable_v<U>);
+        bytes(&x, sizeof(x));
+    }
+    void get(void *p, size_t n, u64 seek = 0) const {
+        blake3_hasher_finalize_seek(&h, seek, static_cast<u8 *>(p), n);
+    }
+    array<u8, 32> digest() const {
+        array<u8, 32> d;
+        get(d.data(), 32, 0);
+        return d;
+    }
+};
+
+inline void bind_blob(Hash &h, const void *ptr, size_t n) {
+    constexpr size_t chunk = 65536;
+    size_t num_parts = (n + chunk - 1) / chunk;
+    vector<array<u8, 32>> parts(num_parts);
+    par_for(int(num_parts), [&](int i) {
+        Hash b(PC_WIRE_PREFIX "/blob/v2");
+        u64 idx64 = u64(i);
+        b.put(idx64);
+        size_t off = size_t(i) * chunk;
+        b.bytes(static_cast<const u8 *>(ptr) + off, std::min(n - off, chunk));
+        parts[i] = b.digest();
+    });
+    u64 len64 = u64(n);
+    h.put(len64);
+    if (!parts.empty())
+        h.bytes(parts.data(), parts.size() * 32);
+}
+
+inline array<u8, 32> blake3_raw_digest(const void *ptr, size_t n) {
+    blake3_hasher h;
+    blake3_hasher_init(&h);
+    blake3_hasher_update(&h, ptr, n);
+    array<u8, 32> out;
+    blake3_hasher_finalize(&h, out.data(), 32);
+    return out;
+}
+
+// ============================================================================
+// FIPS 180-4 SHA-256 ONLY for Pinning the Raw `.cone` Descriptor File Digest
+// (Fable Round 2 §4.6 #7: absorb SHA-256 of `.cone` bytes into Fiat-Shamir!)
+// ============================================================================
+inline array<u8, 32> sha256_file_bytes(const u8 *msg, size_t len) {
+    static constexpr u32 K256[64] = {
+        0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+        0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+        0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+        0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+        0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+        0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+        0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+        0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u};
+    u32 st[8] = {0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+                 0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u};
+    size_t bit_len = len * 8;
+    size_t pad_len = ((len + 9 + 63) / 64) * 64;
+    vector<u8> buf(pad_len, 0);
+    if (len)
+        memcpy(buf.data(), msg, len);
+    buf[len] = 0x80;
+    for (int i = 0; i < 8; ++i)
+        buf[pad_len - 1 - i] = u8((bit_len >> (8 * i)) & 0xff);
+    for (size_t off = 0; off < pad_len; off += 64) {
+        u32 w[64];
+        for (int i = 0; i < 16; ++i)
+            w[i] = (u32(buf[off + 4 * i]) << 24) | (u32(buf[off + 4 * i + 1]) << 16) |
+                   (u32(buf[off + 4 * i + 2]) << 8) | u32(buf[off + 4 * i + 3]);
+        for (int i = 16; i < 64; ++i) {
+            u32 s0 = std::rotr(w[i - 15], 7) ^ std::rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+            u32 s1 = std::rotr(w[i - 2], 17) ^ std::rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        }
+        u32 a = st[0], b = st[1], c = st[2], d = st[3], e = st[4], f = st[5], g = st[6], h = st[7];
+        for (int i = 0; i < 64; ++i) {
+            u32 S1 = std::rotr(e, 6) ^ std::rotr(e, 11) ^ std::rotr(e, 25);
+            u32 ch = (e & f) ^ (~e & g);
+            u32 t1 = h + S1 + ch + K256[i] + w[i];
+            u32 S0 = std::rotr(a, 2) ^ std::rotr(a, 13) ^ std::rotr(a, 22);
+            u32 maj = (a & b) ^ (a & c) ^ (b & c);
+            u32 t2 = S0 + maj;
+            h = g; g = f; f = e; e = d + t1;
+            d = c; c = b; b = a; a = t1 + t2;
+        }
+        st[0] += a; st[1] += b; st[2] += c; st[3] += d;
+        st[4] += e; st[5] += f; st[6] += g; st[7] += h;
+    }
+    array<u8, 32> out;
+    for (int i = 0; i < 8; ++i) {
+        out[4 * i + 0] = u8(st[i] >> 24);
+        out[4 * i + 1] = u8(st[i] >> 16);
+        out[4 * i + 2] = u8(st[i] >> 8);
+        out[4 * i + 3] = u8(st[i]);
+    }
+    return out;
+}
+
+// ============================================================================
+// ARMv8 Hardware AES-CTR Deterministic Matrix Streamer (`vaeseq_u8`, < 0.4 ms)
+// ============================================================================
+struct AesCtr128 {
+    array<uint8x16_t, 11> rk;
+    explicit AesCtr128(const array<u8, 32> &seed) {
+        Hash h(PC_WIRE_PREFIX "/aes_rk/v2");
+        h.bytes(seed.data(), 32);
+        u8 raw[176];
+        h.get(raw, sizeof(raw), 0);
+        for (int i = 0; i < 11; ++i)
+            rk[i] = vld1q_u8(raw + 16 * i);
+    }
+    inline void blocks4(u64 ctr, u64 dom, uint8x16_t &b0, uint8x16_t &b1, uint8x16_t &b2,
+                        uint8x16_t &b3) const {
+        u64 p0[2] = {ctr + 0, dom}, p1[2] = {ctr + 1, dom}, p2[2] = {ctr + 2, dom},
+            p3[2] = {ctr + 3, dom};
+        b0 = vreinterpretq_u8_u64(vld1q_u64(p0));
+        b1 = vreinterpretq_u8_u64(vld1q_u64(p1));
+        b2 = vreinterpretq_u8_u64(vld1q_u64(p2));
+        b3 = vreinterpretq_u8_u64(vld1q_u64(p3));
+#pragma clang loop unroll(full)
+        for (int r = 0; r < 9; ++r) {
+            b0 = vaesmcq_u8(vaeseq_u8(b0, rk[r]));
+            b1 = vaesmcq_u8(vaeseq_u8(b1, rk[r]));
+            b2 = vaesmcq_u8(vaeseq_u8(b2, rk[r]));
+            b3 = vaesmcq_u8(vaeseq_u8(b3, rk[r]));
+        }
+        b0 = veorq_u8(vaeseq_u8(b0, rk[9]), rk[10]);
+        b1 = veorq_u8(vaeseq_u8(b1, rk[9]), rk[10]);
+        b2 = veorq_u8(vaeseq_u8(b2, rk[9]), rk[10]);
+        b3 = veorq_u8(vaeseq_u8(b3, rk[9]), rk[10]);
+    }
+};
+
+// ============================================================================
+// Extension Field F_{p^3} = F_p[X]/(X^3 - 5), p = 2^61 - 1
+// Fixes BOTH [P0-3] (`fromSigned` silent +64 underflow) AND [P1-2] (`times(int)`)!
+// ============================================================================
+inline u64 fp61_canonical(u64 x) { return x >= PRIME61 ? x - PRIME61 : x; }
+
+inline u64 fp61_reduce(u128 x) {
+    u128 y = (x & PRIME61) + (x >> 61);
+    u64 z = u64(y & PRIME61) + u64(y >> 61);
+    return fp61_canonical((z & PRIME61) + (z >> 61));
+}
+
+inline u64 fp61_from_signed(i128 x) {
+    if (x >= 0)
+        return fp61_reduce(u128(x));
+    u64 r = fp61_reduce(u128(-(x + 1)) + 1ULL);
+    return r == 0 ? 0 : PRIME61 - r;
+}
+
+struct Fp3 {
+    u64 a = 0, b = 0, c = 0;
+    constexpr bool valid() const { return a < PRIME61 && b < PRIME61 && c < PRIME61; }
+    static Fp3 zero() { return {0, 0, 0}; }
+    static Fp3 one() { return {1, 0, 0}; }
+    static Fp3 from(i64 v) { return {fp61_from_signed(i128(v)), 0, 0}; }
+    static Fp3 from_i128(i128 v) { return {fp61_from_signed(v), 0, 0}; }
+    bool operator==(const Fp3 &) const = default;
+
+    Fp3 operator+(Fp3 y) const {
+        return {fp61_canonical(a + y.a), fp61_canonical(b + y.b), fp61_canonical(c + y.c)};
+    }
+    Fp3 operator-(Fp3 y) const {
+        return {fp61_canonical(a + PRIME61 - y.a), fp61_canonical(b + PRIME61 - y.b),
+                fp61_canonical(c + PRIME61 - y.c)};
+    }
+    Fp3 operator*(Fp3 y) const {
+        u128 u = a, v = b, w = c;
+        return {fp61_reduce(u * y.a + 5 * (v * y.c + w * y.b)),
+                fp61_reduce(u * y.b + v * y.a + 5 * w * y.c),
+                fp61_reduce(u * y.c + v * y.b + w * y.a)};
+    }
+    Fp3 times(i64 k) const {
+        if (k == 0)
+            return zero();
+        Fp3 x = *this;
+        u64 mag;
+        if (k < 0) {
+            x = zero() - x;
+            mag = u64(-(i128(k)));
+        } else {
+            mag = u64(k);
+        }
+        if (mag == 1)
+            return x;
+        if (mag == 2)
+            return x + x;
+        if (mag == 3)
+            return x + x + x;
+        if (mag == 4) {
+            Fp3 d = x + x;
+            return d + d;
+        }
+        u64 s = fp61_reduce(u128(mag));
+        return {fp61_reduce(u128(x.a) * s), fp61_reduce(u128(x.b) * s), fp61_reduce(u128(x.c) * s)};
+    }
+};
+static_assert(sizeof(Fp3) == 24);
+
+struct DotFp3 {
+    u128 a = 0, b = 0, c = 0;
+    int count = 0;
+    inline void add(Fp3 f, i128 x) {
+        u64 m = fp61_from_signed(x);
+        a += u128(f.a) * m;
+        b += u128(f.b) * m;
+        c += u128(f.c) * m;
+        if (++count == 32) {
+            a = fp61_reduce(a);
+            b = fp61_reduce(b);
+            c = fp61_reduce(c);
+            count = 0;
+        }
+    }
+    inline Fp3 sum() const { return {fp61_reduce(a), fp61_reduce(b), fp61_reduce(c)}; }
+};
+
+struct PairFp3 {
+    Fp3 x, y;
+    PairFp3 operator+(PairFp3 p) const { return {x + p.x, y + p.y}; }
+    PairFp3 operator-(PairFp3 p) const { return {x - p.x, y - p.y}; }
+    PairFp3 operator*(Fp3 s) const { return {x * s, y * s}; }
+    Fp3 prod() const { return x * y; }
+    bool operator==(const PairFp3 &) const = default;
+};
+static_assert(sizeof(PairFp3) == 48);
+
+struct RoundFp3 {
+    Fp3 at0, at1, leading;
+    Fp3 eval(Fp3 r) const { return at0 + r * (at1 - at0 + (r - Fp3::one()) * leading); }
+    // Cubic evaluation when `(at0, at1, leading=at2, at3)` represent `(f(0), f(1), f(2), f(3))` (`arm_mode == 1` FastBool ZeroCheck!):
+    Fp3 eval_cubic_pts(Fp3 r, Fp3 at3) const {
+        // Newton forward differences at 0, 1, 2, 3 (`1/2` and `1/6` mod PRIME61!):
+        constexpr u64 INV2 = (PRIME61 + 1ULL) / 2ULL;
+        constexpr u64 INV6 = (5ULL * PRIME61 + 1ULL) / 6ULL; // PRIME61 is 1 mod 6.
+        static_assert((6ULL * INV6) % PRIME61 == 1ULL);
+        Fp3 d1 = at1 - at0;
+        Fp3 d2 = leading - at1 - d1;
+        Fp3 d3 = (at3 - leading) - (leading - at1) - d2;
+        Fp3 c2 = {fp61_reduce(u128(d2.a) * INV2), fp61_reduce(u128(d2.b) * INV2), fp61_reduce(u128(d2.c) * INV2)};
+        Fp3 c3 = {fp61_reduce(u128(d3.a) * INV6), fp61_reduce(u128(d3.b) * INV6), fp61_reduce(u128(d3.c) * INV6)};
+        Fp3 rm1 = r - Fp3::one(), rm2 = r - Fp3::from(2);
+        return at0 + r * (d1 + rm1 * (c2 + rm2 * c3));
+    }
+    bool valid() const { return at0.valid() && at1.valid() && leading.valid(); }
+};
+static_assert(sizeof(RoundFp3) == 72);
+
+struct SampleFp3 {
+    Hash h;
+    u64 buf[128];
+    int j = 128;
+    u64 off = 0;
+    explicit SampleFp3(const Hash &hash) : h(hash) {}
+    u64 limb() {
+        for (;;) {
+            if (j == 128) {
+                h.get(buf, sizeof(buf), off);
+                j = 0;
+                off += sizeof(buf);
+            }
+            u64 x = buf[j++] & PRIME61;
+            if (x != PRIME61)
+                return x;
+        }
+    }
+    Fp3 field() { return {limb(), limb(), limb()}; }
+};
+
+inline vector<Fp3> build_eq_fp3(std::span<const Fp3> r) {
+    SPLIFF_CHECK(r.size() <= 30);
+    size_t n = 1ULL << r.size();
+    vector<Fp3> w(n);
+    w[0] = Fp3::one();
+    for (size_t k = 0; k < r.size(); ++k) {
+        size_t step = 1ULL << k;
+        Fp3 rk = r[k];
+        for (size_t i = 0; i < step; ++i) {
+            Fp3 t = w[i] * rk;
+            w[i + step] = t;
+            w[i] = w[i] - t;
+        }
+    }
+    return w;
+}
+
+// ============================================================================
+// Outer 36-bit Crandall Prime Q36 = 2^36 - 303 & 8-Slot Extension K0 = F_{Q36^8}
+// ============================================================================
+constexpr u64 Q36 = (1ULL << 36) - 303ULL; // 68719476433ULL
+constexpr u64 OMEGA36 = 56092626265ULL;
+
+inline u64 q36_add(u64 a, u64 b) {
+    u64 s = a + b;
+    return s >= Q36 ? s - Q36 : s;
+}
+inline u64 q36_sub(u64 a, u64 b) { return a >= b ? a - b : (Q36 - b) + a; }
+
+inline u64 q36_reduce(u128 x) {
+    u128 y = (x & ((1ULL << 36) - 1ULL)) + (x >> 36) * 303ULL;
+    u64 z = u64(y & ((1ULL << 36) - 1ULL)) + u64(y >> 36) * 303ULL;
+    u64 w = (z & ((1ULL << 36) - 1ULL)) + (z >> 36) * 303ULL;
+    return w >= Q36 ? w - Q36 : w;
+}
+inline u64 q36_mul(u64 a, u64 b) { return q36_reduce(u128(a) * u128(b)); }
+
+inline u64 q36_from_signed(i128 v) {
+    if (v >= 0)
+        return q36_reduce(u128(v));
+    u64 r = q36_reduce(u128(-(v + 1)) + 1ULL);
+    return r == 0 ? 0 : Q36 - r;
+}
+
+struct K0_36 {
+    array<u64, 8> c = {};
+    bool valid() const {
+        for (u64 x : c)
+            if (x >= Q36)
+                return false;
+        return true;
+    }
+    bool operator==(const K0_36 &) const = default;
+    static K0_36 zero() { return {}; }
+    static K0_36 one() { return {{1, 0, 0, 0, 0, 0, 0, 0}}; }
+    static K0_36 from_i64(i64 v) { return {{q36_from_signed(v), 0, 0, 0, 0, 0, 0, 0}}; }
+
+    K0_36 operator+(const K0_36 &y) const {
+        K0_36 r;
+        for (int i = 0; i < 8; ++i)
+            r.c[i] = q36_add(c[i], y.c[i]);
+        return r;
+    }
+    K0_36 operator-(const K0_36 &y) const {
+        K0_36 r;
+        for (int i = 0; i < 8; ++i)
+            r.c[i] = q36_sub(c[i], y.c[i]);
+        return r;
+    }
+    K0_36 scale(u64 s) const {
+        K0_36 r;
+        for (int i = 0; i < 8; ++i)
+            r.c[i] = q36_mul(c[i], s);
+        return r;
+    }
+    K0_36 scale_signed(i64 v) const { return scale(q36_from_signed(v)); }
+
+    K0_36 operator*(const K0_36 &y) const {
+        u128 lo[8] = {}, hi[7] = {};
+        for (int i = 0; i < 8; ++i)
+            for (int j = 0; j < 8; ++j) {
+                u128 prod = u128(c[i]) * u128(y.c[j]);
+                if (i + j < 8)
+                    lo[i + j] += prod;
+                else
+                    hi[i + j - 8] += prod;
+            }
+        K0_36 r;
+        for (int k = 0; k < 7; ++k) {
+            u64 h_red = q36_reduce(hi[k]);
+            r.c[k] = q36_reduce(lo[k] + u128(OMEGA36) * u128(h_red));
+        }
+        r.c[7] = q36_reduce(lo[7]);
+        return r;
+    }
+};
+
+struct RoundK0_36 {
+    K0_36 at0, at1, leading;
+    K0_36 eval(const K0_36 &r) const {
+        return at0 + r * (at1 - at0 + (r - K0_36::one()) * leading);
+    }
+    bool valid() const { return at0.valid() && at1.valid() && leading.valid(); }
+};
+
+inline K0_36 sample_k0_36(const Hash &tr, const char *tag, u64 idx = 0) {
+    Hash h(PC_WIRE_PREFIX "/k0_36/v2");
+    h.bytes(tag, strlen(tag) + 1);
+    h.put(tr.digest());
+    h.put(idx);
+    u64 buf[32];
+    int pos = 32;
+    u64 seek = 0;
+    K0_36 out;
+    for (int k = 0; k < 8; ++k) {
+        for (;;) {
+            if (pos == 32) {
+                h.get(buf, sizeof(buf), seek);
+                pos = 0;
+                seek += sizeof(buf);
+            }
+            u64 v = buf[pos++] & ((1ULL << 36) - 1ULL);
+            if (v < Q36) {
+                out.c[k] = v;
+                break;
+            }
+        }
+    }
+    return out;
+}
+
+inline vector<K0_36> build_eq_k0_36(std::span<const K0_36> r) {
+    SPLIFF_CHECK(r.size() <= 28);
+    size_t n = 1ULL << r.size();
+    vector<K0_36> w(n);
+    w[0] = K0_36::one();
+    for (size_t k = 0; k < r.size(); ++k) {
+        size_t step = 1ULL << k;
+        const K0_36 &rk = r[k];
+        for (size_t i = 0; i < step; ++i) {
+            K0_36 t = w[i] * rk;
+            w[i + step] = t;
+            w[i] = w[i] - t;
+        }
+    }
+    return w;
+}
+
+struct Ring36 {
+    static constexpr int EXP[8] = {1, 9, 5, 13, 3, 11, 7, 15};
+    u64 w_pow[16];
+    u64 lv1_root;
+    u64 lv2_roots[2];
+    u64 lv3_roots[4];
+
+    Ring36() {
+        w_pow[0] = 1;
+        for (int k = 1; k < 16; ++k)
+            w_pow[k] = q36_mul(w_pow[k - 1], OMEGA36);
+        SPLIFF_CHECK(w_pow[8] == Q36 - 1);
+        lv1_root = w_pow[4];
+        lv2_roots[0] = w_pow[2];
+        lv2_roots[1] = w_pow[6];
+        lv3_roots[0] = w_pow[1];
+        lv3_roots[1] = w_pow[5];
+        lv3_roots[2] = w_pow[3];
+        lv3_roots[3] = w_pow[7];
+    }
+
+    inline void partial_ntt(u64 *a) const {
+        for (int j = 0; j < 32; ++j) {
+            u64 u = a[j], v = q36_mul(a[j + 32], lv1_root);
+            a[j] = q36_add(u, v);
+            a[j + 32] = q36_sub(u, v);
+        }
+        for (int b = 0; b < 2; ++b) {
+            u64 r = lv2_roots[b];
+            u64 *p = a + b * 32;
+            for (int j = 0; j < 16; ++j) {
+                u64 u = p[j], v = q36_mul(p[j + 16], r);
+                p[j] = q36_add(u, v);
+                p[j + 16] = q36_sub(u, v);
+            }
+        }
+        for (int b = 0; b < 4; ++b) {
+            u64 r = lv3_roots[b];
+            u64 *p = a + b * 16;
+            for (int j = 0; j < 8; ++j) {
+                u64 u = p[j], v = q36_mul(p[j + 8], r);
+                p[j] = q36_add(u, v);
+                p[j + 8] = q36_sub(u, v);
+            }
+        }
+    }
+
+    inline void inv_partial_ntt(u64 *a) const {
+        const u64 inv2 = (Q36 + 1ULL) >> 1;
+        for (int b = 0; b < 4; ++b) {
+            u64 r_inv = w_pow[16 - (b == 0 ? 1 : b == 1 ? 5 : b == 2 ? 3 : 7)];
+            u64 *p = a + b * 16;
+            for (int j = 0; j < 8; ++j) {
+                u64 x = p[j], y = p[j + 8];
+                p[j] = q36_mul(q36_add(x, y), inv2);
+                p[j + 8] = q36_mul(q36_mul(q36_sub(x, y), inv2), r_inv);
+            }
+        }
+        for (int b = 0; b < 2; ++b) {
+            u64 r_inv = w_pow[16 - (b == 0 ? 2 : 6)];
+            u64 *p = a + b * 32;
+            for (int j = 0; j < 16; ++j) {
+                u64 x = p[j], y = p[j + 16];
+                p[j] = q36_mul(q36_add(x, y), inv2);
+                p[j + 16] = q36_mul(q36_mul(q36_sub(x, y), inv2), r_inv);
+            }
+        }
+        u64 r1_inv = w_pow[12];
+        for (int j = 0; j < 32; ++j) {
+            u64 x = a[j], y = a[j + 32];
+            a[j] = q36_mul(q36_add(x, y), inv2);
+            a[j + 32] = q36_mul(q36_mul(q36_sub(x, y), inv2), r1_inv);
+        }
+    }
+
+    inline K0_36 slot_to_k0(int s, const u64 *slot8) const {
+        int e = EXP[s];
+        K0_36 out = {};
+        for (int j = 0; j < 8; ++j) {
+            int je = j * e;
+            int deg = je & 7;
+            int q = (je >> 3) & 15;
+            out.c[deg] = q36_mul(slot8[j], w_pow[q]);
+        }
+        return out;
+    }
+
+    inline array<K0_36, 8> poly_to_slots_k0(const u64 *poly64) const {
+        u64 tmp[64];
+        std::copy_n(poly64, 64, tmp);
+        partial_ntt(tmp);
+        array<K0_36, 8> out;
+        for (int s = 0; s < 8; ++s)
+            out[s] = slot_to_k0(s, tmp + 8 * s);
+        return out;
+    }
+
+    inline void k0_slots_to_poly(const array<K0_36, 8> &slots, u64 *out64) const {
+        for (int s = 0; s < 8; ++s) {
+            int e = EXP[s];
+            for (int j = 0; j < 8; ++j) {
+                int je = j * e;
+                int deg = je & 7;
+                int q = (je >> 3) & 15;
+                u64 winv = (q == 0) ? 1ULL : w_pow[16 - q];
+                out64[s * 8 + j] = q36_mul(slots[s].c[deg], winv);
+            }
+        }
+        inv_partial_ntt(out64);
+    }
+
+    inline array<K0_36, 8> vec64_to_k0_dual(const u64 *v64) const {
+        u64 g[64];
+        std::copy_n(v64, 64, g);
+        const u64 inv2 = (Q36 + 1ULL) >> 1;
+        {
+            u64 r_inv = w_pow[12];
+            for (int j = 0; j < 32; ++j) {
+                u64 u = g[j], v = q36_mul(g[j + 32], r_inv);
+                g[j] = q36_mul(q36_add(u, v), inv2);
+                g[j + 32] = q36_mul(q36_sub(u, v), inv2);
+            }
+        }
+        for (int b = 0; b < 2; ++b) {
+            u64 r_inv = w_pow[16 - (b == 0 ? 2 : 6)];
+            u64 *p = g + b * 32;
+            for (int j = 0; j < 16; ++j) {
+                u64 u = p[j], v = q36_mul(p[j + 16], r_inv);
+                p[j] = q36_mul(q36_add(u, v), inv2);
+                p[j + 16] = q36_mul(q36_sub(u, v), inv2);
+            }
+        }
+        for (int b = 0; b < 4; ++b) {
+            u64 r_inv = w_pow[16 - (b == 0 ? 1 : b == 1 ? 5 : b == 2 ? 3 : 7)];
+            u64 *p = g + b * 16;
+            for (int j = 0; j < 8; ++j) {
+                u64 u = p[j], v = q36_mul(p[j + 8], r_inv);
+                p[j] = q36_mul(q36_add(u, v), inv2);
+                p[j + 8] = q36_mul(q36_sub(u, v), inv2);
+            }
+        }
+        const u64 inv_omega = q36_sub(0, w_pow[7]);
+        array<K0_36, 8> alpha = {};
+        for (int s = 0; s < 8; ++s) {
+            int e = EXP[s];
+            u64 c_dual[8] = {};
+            for (int j = 0; j < 8; ++j) {
+                int je = j * e;
+                int deg = je & 7;
+                int q = (je >> 3) & 15;
+                u64 w_inv = (q == 0) ? 1ULL : w_pow[16 - q];
+                c_dual[deg] = q36_mul(g[s * 8 + j], w_inv);
+            }
+            alpha[s].c[0] = c_dual[0];
+            for (int deg = 1; deg < 8; ++deg)
+                alpha[s].c[8 - deg] = q36_mul(c_dual[deg], inv_omega);
+        }
+        return alpha;
+    }
+
+    inline array<K0_36, 64> slot_weights_to_coeff64(const K0_36 *eq_slot) const {
+        struct Basis {
+            array<array<K0_36, 8>, 64> img;
+            explicit Basis(const Ring36 &r) {
+                for (int j = 0; j < 64; ++j) {
+                    u64 ej[64] = {};
+                    ej[j] = 1;
+                    img[j] = r.vec64_to_k0_dual(ej);
+                }
+            }
+        };
+        static const Basis tbl(*this);
+        array<K0_36, 64> out;
+        for (int j = 0; j < 64; ++j) {
+            K0_36 acc = K0_36::zero();
+            for (int s = 0; s < 8; ++s)
+                acc = acc + eq_slot[s] * tbl.img[j][s];
+            out[j] = acc;
+        }
+        return out;
+    }
+};
+
+inline const Ring36 &ring36() {
+    static const Ring36 r;
+    return r;
+}
+
+inline void negacyclic_mul64_i64(const i8 *c64, const i64 *d64, i64 *acc64) {
+    for (int i = 0; i < 64; ++i) {
+        i64 ci = c64[i];
+        if (ci == 0)
+            continue;
+        for (int j = 0; j < 64 - i; ++j)
+            acc64[i + j] += ci * d64[j];
+        for (int j = 64 - i; j < 64; ++j)
+            acc64[i + j - 64] -= ci * d64[j];
+    }
+}
+
+inline array<i8, 64> sample_challenge_c64(const Hash &tr, const char *tag, int col_idx) {
+    Hash h(PC_WIRE_PREFIX "/chal_c64/v2");
+    h.bytes(tag, strlen(tag) + 1);
+    h.put(tr.digest());
+    h.put(col_idx);
+    u32 rnd[128];
+    h.get(rnd, sizeof(rnd), 0);
+    int perm[64];
+    for (int i = 0; i < 64; ++i)
+        perm[i] = i;
+    int rp = 0;
+    for (int i = 63; i > 0; --i) {
+        u32 m = i + 1;
+        u32 lim = (0xffffffffu / m) * m;
+        u32 r;
+        do {
+            SPLIFF_CHECK(rp < 128);
+            r = rnd[rp++];
+        } while (r >= lim);
+        std::swap(perm[i], perm[r % m]);
+    }
+    u64 signs = (u64(rnd[126]) << 32) | u64(rnd[127]);
+    array<i8, 64> c = {};
+    for (int k = 0; k < 40; ++k) {
+        int mag = (k < 31) ? 1 : (k < 39 ? 2 : 3);
+        int sgn = ((signs >> k) & 1ULL) ? -1 : 1;
+        c[perm[k]] = i8(sgn * mag);
+    }
+    return c;
+}
+
+// ============================================================================
+// Bit-Exact Apple AMX (`cblas_sgemm`, IEEE-754 FP32 Exact 24-Bit Integer Mantissa
+// `[-16,777,216, +16,777,216]`) + NEON Bit-to-FP32 Unpackers
+// ============================================================================
+inline constexpr bool has_apple_amx() {
+#ifdef __APPLE__
+    return true;
+#else
+    return false;
+#endif
+}
+
+inline void amx_sgemm_row_major(bool trans_a, bool trans_b, int m, int n, int k, float alpha,
+                                const float *a, int lda, const float *b, int ldb, float beta,
+                                float *c, int ldc) {
+#if defined(__APPLE__) && defined(SPLIFF_HAS_ACCELERATE_LINK)
+    static_assert(int(CblasRowMajor) == 101 && int(CblasNoTrans) == 111 && int(CblasTrans) == 112);
+    ::cblas_sgemm(CblasRowMajor, trans_a ? CblasTrans : CblasNoTrans,
+                  trans_b ? CblasTrans : CblasNoTrans, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc);
+#elif defined(__APPLE__)
+    using SgemmFn = void (*)(int, int, int, int, int, int, float, const float *, int,
+                             const float *, int, float, float *, int);
+    static const SgemmFn fn = []() -> SgemmFn {
+        void *hdl = dlopen("/System/Library/Frameworks/Accelerate.framework/Accelerate",
+                           RTLD_LAZY | RTLD_LOCAL);
+        SPLIFF_CHECK(hdl != nullptr);
+        auto f = reinterpret_cast<SgemmFn>(dlsym(hdl, "cblas_sgemm"));
+        SPLIFF_CHECK(f != nullptr);
+        return f;
+    }();
+    fn(101, trans_a ? 112 : 111, trans_b ? 112 : 111, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc);
+#else
+    for (int i = 0; i < m; ++i)
+        for (int j = 0; j < n; ++j) {
+            float acc = 0.0f;
+            for (int p = 0; p < k; ++p) {
+                float av = trans_a ? a[p * lda + i] : a[i * lda + p];
+                float bv = trans_b ? b[j * ldb + p] : b[p * ldb + j];
+                acc += av * bv;
+            }
+            c[i * ldc + j] = (beta == 0.0f) ? (alpha * acc) : (alpha * acc + beta * c[i * ldc + j]);
+        }
+#endif
+}
+
+alignas(64) inline constexpr float BIT_NIBBLE_FP32[16][4] = {
+    {0.f, 0.f, 0.f, 0.f}, {1.f, 0.f, 0.f, 0.f}, {0.f, 1.f, 0.f, 0.f}, {1.f, 1.f, 0.f, 0.f},
+    {0.f, 0.f, 1.f, 0.f}, {1.f, 0.f, 1.f, 0.f}, {0.f, 1.f, 1.f, 0.f}, {1.f, 1.f, 1.f, 0.f},
+    {0.f, 0.f, 0.f, 1.f}, {1.f, 0.f, 0.f, 1.f}, {0.f, 1.f, 0.f, 1.f}, {1.f, 1.f, 0.f, 1.f},
+    {0.f, 0.f, 1.f, 1.f}, {1.f, 0.f, 1.f, 1.f}, {0.f, 1.f, 1.f, 1.f}, {1.f, 1.f, 1.f, 1.f},
+};
+
+inline void unpack_bits_to_fp32_neon(const u32 *words, int n_words, float *dst) {
+    const u8 *bytes = reinterpret_cast<const u8 *>(words);
+    int n_bytes = n_words * 4;
+    for (int i = 0; i < n_bytes; ++i) {
+        u8 b = bytes[i];
+        vst1q_f32(dst + 8 * i + 0, vld1q_f32(BIT_NIBBLE_FP32[b & 0x0fu]));
+        vst1q_f32(dst + 8 * i + 4, vld1q_f32(BIT_NIBBLE_FP32[b >> 4]));
+    }
+}
+
+inline void unpack_bin1_to_fp32_neon(const u32 *x_words, const u32 *d_words, int n_words, float *dst) {
+    const u8 *xb = reinterpret_cast<const u8 *>(x_words);
+    const u8 *db = reinterpret_cast<const u8 *>(d_words);
+    int n_bytes = n_words * 4;
+    for (int i = 0; i < n_bytes; ++i) {
+        u8 x = xb[i], d = db[i];
+        vst1q_f32(dst + 8 * i + 0,
+                  vsubq_f32(vld1q_f32(BIT_NIBBLE_FP32[x & 0x0fu]), vld1q_f32(BIT_NIBBLE_FP32[d & 0x0fu])));
+        vst1q_f32(dst + 8 * i + 4,
+                  vsubq_f32(vld1q_f32(BIT_NIBBLE_FP32[x >> 4]), vld1q_f32(BIT_NIBBLE_FP32[d >> 4])));
+    }
+}
+
+} // namespace spliff

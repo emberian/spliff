@@ -34,6 +34,12 @@ using u128 = __uint128_t;
 using i128 = __int128_t;
 constexpr int K = 256, T = 18;
 constexpr u32 P[] = {2147483137, 2147478017};
+#ifndef SPLIFF_CUDA_RANK
+#define SPLIFF_CUDA_RANK 7
+#endif
+constexpr int Rank = SPLIFF_CUDA_RANK;
+static_assert(Rank == 7 || Rank == 8);
+constexpr int PrimeWidth = Rank * 256, CommitWidth = 2 * PrimeWidth;
 #define CHECK(x)                                                                                        \
     do {                                                                                                \
         if (!(x)) {                                                                                     \

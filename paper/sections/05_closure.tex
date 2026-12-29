@@ -1,0 +1,137 @@
+\section{Succinct zero-knowledge closure, Fiat--Shamir and heterogeneous DAGs}\label{sec:closure}
+
+The fold of \cref{sec:fold} ends with $\tau$ integer columns of full trace height. A verifier that reads $Z$ can check (V1)--(V8) exactly, but it then works as hard as a native evaluator and learns $Z$. This section replaces the raw opening by a succinct one and adds the masking that hides it. The ingredients are a quadratic sumcheck for (V7), a factored adjoint that turns its terminal evaluations into a linear functional of $Z$, an outer commitment cascade that opens that functional, and blinding at every published value.
+
+\subsection{A quadratic leaf over \texorpdfstring{$\F_{p^3}$}{Fp3}}\label{sec:leaf}
+
+Let $p=2^{61}-1$ and $\E=\F_p[X]/(X^3-5)$; the polynomial is irreducible because $5$ is a cubic non-residue modulo $p$. Let $T_G=\Alpha\tp G\Alpha$. Bind $Z$ before sampling independent uniform mixers $\lambda,\mu\in\E^\tau$. Pad $\Vo$ with zeros to $2^m$ rows, and for $\iota\in\bits^m$ form
+\[
+ f(\iota)=\Vo_{\iota,:}\lambda,\qquad g(\iota)=\Vo_{\iota,:}\mu .
+\]
+The quadratic contraction used in the Falcon aggregation application of Kestrel \cite[Sec.~5.2]{kestrel} leads to the sumcheck claim \cite{lfkn}
+\begin{equation}\label{eq:sc}
+ \lambda\tp T_G\mu=
+ \sum_{\iota\in\bits^m}\widetilde f(\iota)\widetilde g(\iota),
+\end{equation}
+where tildes denote multilinear extension. If the field residual $\Vo\tp\Vo-T_G$ is nonzero, a nonzero row annihilates $\mu$ with probability at most $1/|\E|$; otherwise the residual times $\mu$ defines a nonzero linear form on $\lambda$. The mixing loss is at most $2/|\E|$.
+
+The product of the two extensions need not equal the extension of the pointwise product off the cube, so the sumcheck keeps them separate. After fixing the previous challenges, sum the product over Boolean suffixes to obtain a polynomial of degree at most two in the next variable. Its endpoints $q_i(0),q_i(1)$ and leading coefficient $c_{i,2}$ specify
+\begin{align*}
+ q_i(X)={}&(1-X)q_i(0)+Xq_i(1)\\
+           &+c_{i,2}X(X-1).
+\end{align*}
+The receiver checks the endpoint sum against the incoming claim, draws a fresh $r_i$ and continues with $q_i(r_i)$. A false incoming value forces a nonzero polynomial difference, which a uniform point misses with probability at most $2/|\E|$ per round, for a total error of at most $(2+2m)/|\E|$ given correct terminal evaluations. Across all rounds the prover folds $2^m-1$ adjacent pairs. This is the only pass over full-height field elements in the protocol, and it runs on $\tau$ folded columns contracted to two.
+
+\lead{Lifting to the integers.}
+The sumcheck proves (V7) modulo $p$. To conclude the integer identity, every entry of the integer residual must be smaller than $p/2$ in magnitude before mixing. With $|\Vo_{ij}|\le B_V$ and $|G_{ab}|\le N$ the entries are bounded by $N B_V^2+N K^2 B_\alpha^2$, about $2^{56}$ at $K=1{,}024$ once wire ranges are enforced; unchecked virtual wires could exceed $p/2$.
+
+\subsection{Kronecker reverse-DAG adjoints}\label{sec:adjoint}
+
+At the final point $r$, let $\eqw(r)$ be the multilinear equality weights restricted to the original $N$ rows,
+$\eqw_\iota(r)=\prod_i((1-r_i)(1-\iota_i)+r_i \iota_i)$.
+The first terminal value must satisfy
+\begin{align}
+ \widetilde f(r)={}&(L\tp \eqw(r))\tp Z\lambda
+  +\eqw(r)\tp\Bp(P\Alpha)\lambda\nonumber\\
+ &+(\eqw(r)\tp c)\sigma\tp\lambda ,\label{eq:tie}
+\end{align}
+and similarly for $\widetilde g(r)$ with $\mu$ in place of $\lambda$; checking only their product would miss an exchange of factors. The vector $L\tp\eqw(r)$ is computed without forming $L$: reversing the DAG accumulates $t_i$ times the weight of $y=\sum_i t_i b_i+c_y$ onto each operand $b_i$.
+
+When each column stacks $n_{\rm lane}=2^{m_{\rm lane}}$ identical instances of a single-instance operator, $L=I_{n_{\rm lane}}\otimes L_{\rm lane}$, partitioning $r=(r_{\rm lane},r_{\rm gate})$ factors $\eqw(r)=\eqw(r_{\rm lane})\otimes\eqw(r_{\rm gate})$, and the linear functional across all $\tau$ folded columns factors as
+\[
+ \lambda\otimes\eqw(r_{\rm lane})\otimes\big(L_{\rm lane}\tp\eqw(r_{\rm gate})\big).
+\]
+The verifier therefore performs a single reverse pass over one instance, $O(|L_{\rm lane}|)$ operations (27,648 rows for SHA-256), and never evaluates the forward circuit or reconstructs the witness. What remains is to open one linear functional of the committed $Z$.
+
+\subsection{The commit-before-sumcheck \texorpdfstring{$\Ro$}{R36} cascade}\label{sec:cascade}
+
+\begin{table}[ht]
+\caption{Packed responses for $B_\alpha=127$. The last column is the size of packed $W$ divided by that of $Z$ alone.}\label{tab:reset}
+\centering\smalltable
+\begin{tabular}{@{}rrrrr@{}}
+\toprule
+$K$ & $\tau$ & $b_{\rm enc}$ & Planes & $|W|/|Z|$\\\midrule
+64&17&14&238&0.269\\
+256&18&16&288&0.889\\
+1,024&18&18&324&3.16\\
+1,024&19&18&342&2.99\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\lead{Response width.}
+An honest binary witness gives $|Z_{ij}|\le KB_\alpha$, with deterministic signed width $b_{\rm enc}=1+\lceil\log_2(KB_\alpha+1)\rceil$. The folded response is $b_{\rm enc}\tau$ bit planes against $K$ for the witness (\cref{tab:reset}), so $Z$ is smaller than $W$ only for $K>b_{\rm enc}\tau$; at $K=256$ it is slightly larger. An outer opening must therefore decompose $Z$ into small digits and recommit, and every later layer repeats the step on a shorter table.
+
+\lead{Hops.}
+The cascade works over $\Ro=\F_{\bar q}[X]/(X^{64}+1)$ with the 36-bit prime $\bar q=2^{36}-303$, chosen so that the ring splits only partially (\cref{sec:terminal}). A hop takes a committed table of short columns, a claimed evaluation of their multilinear extensions, and reduces it to a claim about a table one layer shorter. Its message order is fixed by soundness:
+\begin{enumerate}[label=(\roman*)]
+\item the prover sends a root of the column commitments $T_s$;
+\item only then is the sumcheck point $r_s$ drawn and the sumcheck run;
+\item the prover sends a second root binding the per-column evaluations at $r_s$;
+\item only then is the short fold challenge drawn, the columns folded, and the folded column decomposed into balanced digits that form the next table.
+\end{enumerate}
+A prover that learned $r_s$ before step~(i) could choose columns to fit, and one that learned the fold challenge before step~(iii) could solve an underdetermined linear system for the evaluations. For a hop with message order (i)--(iv) and no modular wraparound, the mechanized statement is that an accepting fold either authenticates the mixed evaluation of the \emph{committed} columns at $r_s$ or exhibits a Module-SIS collision for the hop key, and that accepting unit-weight folds for every column either reduce the claim to the next table exactly or exhibit such a collision (\cref{sec:lean}). At hop~$0$ the committed object is the whole of $Z$ together with the folded commitment randomness, and the equations it must satisfy contract (V4) across all $2\kappa d$ commitment coordinates of both CRT limbs; a small preselected subset of coordinates would collapse to a low-rank instance. Per-block (V1) and digit ranges are enforced so that (V5) holds over $\Z$.
+
+\lead{Balanced digits.}
+Digits are taken in base 85, $\mathrm{digit}(x)=((x+42)\bmod85)-42\in[-42,42]$. If $2|x|<85^n$ then $n$ such digits recompose $x$ exactly with zero residual carry, and every centred residue modulo $\bar q$ has a six-digit representation, since $85^6>\bar q$.
+
+\lead{Cross-field ties.}
+The leaf produces equations modulo $p=2^{61}-1$ and the commitment equations hold modulo the 31-bit CRT primes, while the cascade commits modulo $\bar q\approx2^{36}$. Emulating a relation $X\equiv0\pmod p$ inside $\Ro$ by an unconstrained quotient witness $Q$ with $X-pQ\equiv0\pmod{\bar q}$ proves nothing: $Q\equiv p^{-1}X$ zeroes any residual. The cascade instead proves exact integer division. The quotient is committed as balanced digits with a range bound, and the identity $X=pQ$ is checked modulo both $\bar q$ and $p$. Whenever
+\[
+ 2\,(|X|+p\,|Q|)<M_{\rm crt}=\bar q\,(2^{61}-1),
+\]
+the two congruences imply $X=pQ$ over $\Z$. Five balanced base-85 digits of $Q$ and $|X|\le2^{95}$ satisfy the bound, and the whole signed five-digit range has a quotient certificate. Wider integers use a limb chain with local signed carries in which every step $c+x-pq=85d$ is checked exactly and both boundary carries are pinned, so that no carry can wrap; the implementation carries sixty radix-4 limbs per scalar equation.
+
+\subsection{Implicit terminal masking and partially splitting leaves}\label{sec:terminal}
+
+The last table is opened by a Schnorr-type response $z=y+\sum_j c_jx_j$ with a Gaussian mask $y$ and short challenges $c_j$. Three lossless savings shorten the terminal message without weakening binding. First, in the manner of FIPS~204 \cite{fips204}, the mask commitment $t_y=A_{\rm leaf}y$ is not sent; the proof carries the 32-byte digest $h_c=H(\mathrm{tr}\mathbin{\|}t_y)$, and the verifier recomputes $t_y'=A_{\rm leaf}z-\sum_j c_j T_j$ and tests $H(\mathrm{tr}\mathbin{\|}t_y')=h_c$. Second, the first commitment root and the sumcheck mask bank share the same position in the quantifier order, before $J$, and merge into one root. Third, sumcheck rounds omit $q_i(1)=\mathrm{claim}_i-q_i(0)$.
+
+Collapsing the terminal opening to one ring column requires every nonzero challenge difference to be invertible, and this \emph{fails} over completely splitting primes $\bar q\equiv1\pmod{2\bar d}$. For example, over the 31-bit prime $P_B=15\cdot2^{27}+1$ at $\bar d=256$ the polynomial $X^{256}+1$ splits into 256 linear factors, and about $P_B\approx2^{30.9}$ hash queries find a challenge difference that vanishes in a chosen slot, which annihilates a forged coordinate there. Lyubashevsky and Seiler \cite{ls18} show that when $X^{\bar d}+1$ splits into only $k$ factors modulo $\bar q$, every nonzero element of infinity norm below $\bar q^{1/k}/\sqrt k$ is invertible. Both moduli we use are $\equiv17\pmod{32}$, which gives $k=8$. For $\bar q=2^{36}-303$ at $\bar d=64$ the eight slots have degree eight and $\bar q^{1/8}/\sqrt 8=8.00>2$; for $p_{\rm LS}=2^{31}-399$ at $\bar d=256$ they have degree 32 and $p_{\rm LS}^{1/8}/\sqrt 8=5.19>2$. In both rings every nonzero ternary difference $\norm{c-c'}_\infty\le2$ is a unit, which supports single-column leaves.
+
+\subsection{Honest-verifier zero knowledge}\label{sec:zk}
+
+A raw receipt discloses the response, the Gram matrix and the projections. Hiding the witness needs three separate mechanisms, one for each kind of published value, and each has a failure mode that fixes its parameters.
+
+\lead{Commitments: surjective Module-LWE blinding.}
+Every published commitment is $Aw+A_{\rm blind}r$ with fresh short $r$. The values $(Y,G)$ are deterministic functions of the witness, so an under-ranked blinding map leaves a residual that a distinguisher can test against a candidate witness, and any left-kernel vector of the map leaks a linear function of $w$ outright. The blinding rank must therefore satisfy
+\[
+ m_{\rm blind}\ge m_{\rm eq}+m_{\rm mlwe},
+\]
+where $m_{\rm eq}$ counts all revealed commitment and cross-evaluation ring equations and $m_{\rm mlwe}$ is the Module-LWE secret dimension left over. With the published equations in systematic form $[I_{m_{\rm eq}}\mid D]$ the blinding map is surjective with trivial left kernel and has $m_{\rm mlwe}$ free ring coordinates. Two instances appear in this paper and should not be confused: the mechanized one has $m_{\rm eq}=26$ equations and $m_{\rm mlwe}=10$ free rings, $36=26+10$, whereas the compact wire of \cref{sec:hardware} has ten terminal equations and 36 blinding rings, 26 to spare. The first-round roots use a rectangular $\kappa\times2\kappa$ blinding matrix. One blind direction is never enough: for $Z=W\Alpha+w_0\alpha_0\tp$, every $v$ orthogonal to $\alpha_0$ gives $Zv=W\Alpha v$, which leaves $\tau-1$ unmasked directions (\texttt{tooth5}).
+
+\lead{Sumchecks: Libra masks.}
+Each sumcheck adds a committed mask polynomial with known sum \cite{libra}, of the separable form $\sum_k(c_k+b_kX_k+a_kX_k^2)$ for a quadratic round polynomial. Shifting the mask coefficients is a bijection that maps the transcript of any witness to the transcript of any other, the all-zero witness included, so the masked round messages are perfectly simulatable; terminal evaluations are covered by separate one-time pads.
+
+\lead{Responses: Gaussian rejection.}
+For a centred discrete-Gaussian mass $\rho_\sigma$, shift $v$ and rejection constant $M_{\rm rej}$, Lyubashevsky rejection \cite{lyu} accepts $z$ with probability $\min\{1,\rho_\sigma(z)/(M_{\rm rej}\rho_\sigma(z-v))\}$. With $M_{\rm rej}=\exp(1+1/288)$ and
+\[
+ \sigma\ge12\norm{v}_2
+\]
+over the \emph{entire} folded shift, data and blinding rings together, the ratio exceeds one only when $|\langle z,v\rangle|>12\sigma\norm v_2$, which has probability at most $2^{-100}$ over the response; that constant of Lyubashevsky's analysis, and not $2^{-128}$, bounds the statistical distance of an accepted response from the unshifted Gaussian. Sizing $\sigma$ from the data part alone clamps the ratio on a constant fraction of responses and biases them, and the extracted Module-SIS bounds must use the widened $\sigma$. The provers enforce $144\norm v_2^2\le\sigma^2$ or a stricter bound before each acceptance draw and seed masks and Gaussians from the operating system's generator. Retries must redraw everything: for independent full attempts the conditional law of an accepted view is preserved under any cap on the number of attempts, whereas reusing the first mask across retries skews the conditional probability of a zero response from $1/3$ to $3/8$ in a three-point example (\texttt{tooth6}). A uniform box mask of radius $B_m$ is the statistical alternative; \cref{sec:proofs} gives its total-variation bound, which needs $B_m>2^{167}$ and is why the design uses Gaussians.
+
+\lead{Scope of the hiding argument.}
+The three mechanisms are individually standard. \Cref{sec:lean} mechanizes the Libra bijection, the commitment pad that remains after a Module-LWE hop, the rank conditions, and a per-coordinate form of the width inequality; it does not formalize a Gaussian distribution. We do not claim a simulator for the composed transcript. The classical leftover hash lemma \cite{ill,hill} and its quantum counterpart \cite{lhl} would give a statistical alternative for the roots at a cost in dimension that we do not pay, and a structured ring map would need its own justification. Masking also changes the binding analysis: with a response mask $R_m$ the folded virtual matrix moves by $LR_m$, its Gram acquires cross terms and $(LR_m)\tp LR_m$, and the discrepancy becomes inhomogeneous, outside the scope of \cref{thm:gram}. The cascade avoids this by masking at the terminal opening and inside the sumchecks, leaving the fold identities themselves unmasked but hidden under commitments.
+
+\subsection{Fiat--Shamir and the quantum random-oracle model}\label{sec:fs}
+
+\Cref{thm:knowledge} is interactive: it draws fresh challenges on rewinds, whereas a fixed hash function returns the same output on a repeated input. We describe the non-interactive transform and state what is known about it.
+
+\lead{Binding order.}
+Each stage binds the statement, parameters, key identity, circuit digest, stage label and full prefix through an unambiguous domain-separated encoding. For explicit messages $C$ precedes $J$ and $(Y,G)$ precedes $\Alpha$. When roots replace messages, each root must authenticate a bounded decoding of what it commits to \emph{before} the challenge that tests it, in the order (i)--(iv) of \cref{sec:cascade}. The implementations use a running BLAKE3 transcript that binds shape, primes, arity, width and public bytes with $C$, then absorbs $(Y,G)$ and later $Z$ or its root.
+
+\lead{Sampling.}
+Discard byte 255 and subtract 127 from every remaining byte; each challenge in $[-127,127]$ then has a unique accepted preimage. For 4,608 challenges from 4,768 independent uniform bytes, exhaustion requires at least 161 discarded positions, and a union bound gives
+$\binom{4768}{161}/256^{161}<2^{-128}$
+in the ideal stream.
+
+\lead{Retries and adaptivity.}
+Fresh salts reduce honest rejection in \eqref{eq:honest}, and they also let a prover choose among projections. Even for references fixed before each of $Q_J$ fresh queries, fractional survival costs up to $(Q_J+1)K2^{-R}$ by a union bound for that predicate alone. A complete adaptive analysis must in addition justify reference selection for adaptive prefixes and account for rewinding at a selected query, for both collision reductions and for root binding. The multi-round framework of Attema, Fehr and Kloo{\ss} \cite{afk} is the natural tool; we give no adaptive theorem for the implemented transcripts, and classical special soundness alone does not supply one in the presence of computational exceptions.
+
+\lead{Quantum random oracles.}
+The generic measure-and-reprogram bound of Don, Fehr and Majenz \cite{dfm} loses a factor of order $Q_H^{2n}$ for $n$ challenge rounds and $Q_H$ oracle queries, subject to its hypotheses and correction terms. The fold contributes a constant $n=2$. The leaf and each cascade hop contribute $\Theta(m)$ sumcheck rounds, so the constant-round analysis covers the fold and the terminal opening, and the logarithmic-round reductions need a tighter, sumcheck-specific treatment. Our classical extractor supplies no quantum interactive premise for either.
+
+\subsection{Heterogeneous multi-circuit DAG folding}\label{sec:dag}
+
+Circuit structure enters the protocol in four places only: the local population-count Gram, the $\tau$-column fold, the leaf sumcheck and the $O(|L_i|)$ reverse pass. Nothing is shared between circuits except the block key. An arbitrary directed acyclic graph of heterogeneous circuits, each given by its own descriptor and linked by public bit-slice equalities $\mathrm{out}_u=\mathrm{in}_v$ on its edges, therefore folds without a universal circuit and without selector overhead.
+
+At the commitment boundary every node $i$ emits $B_iK_i$ blocks of height $H_{\rm blk}$ under the \emph{same} key $A_{\rm blk}$ and projection $J_{\rm blk}$. Linear folds of the per-node tables are homomorphic for the shared key, so all $\sum_iB_i\tau$ folded block columns pool into one outer opening. Each node has a deterministic verification key, a digest of its serialized descriptor (which fixes its height, ports and rows) together with $(B_i,K_i)$, and the node keys are bound with the block-key seed and the ordered edge list into a single key \code{vk_dag}. No trusted setup is involved at any level: equal keys imply equal seeds, block keys, edge lists and block counts, and equal node descriptors unless two distinct descriptors collide under the digest. The mechanized DAG statement (\cref{sec:lean}) is deterministic special soundness for the pooled opening. Given a pooled anchor, one unit shift per block column and unit openings that satisfy each node's Gram leaf, the tables extracted from the shifts open every node commitment and satisfy every node relation and wire tie, or two inconsistent openings of one block give a Module-SIS collision. It contains no challenge and no probability; those enter through \cref{thm:knowledge} per node.

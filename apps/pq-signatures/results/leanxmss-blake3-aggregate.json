@@ -1,0 +1,10 @@
+{
+  "format": "PQSPLF-1",
+  "workload": "leanxmss-blake3",
+  "disk_bytes": 107712,
+  "public_bytes": 95758,
+  "prove_ms": 30729.367,
+  "verify_ms": 210.771,
+  "prove_peak_MiB": 300.406,
+  "verify_peak_MiB": 211.531
+}

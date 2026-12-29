@@ -35,6 +35,6 @@ static string fingerprint(const vector<u8> &wire) {
     char out[65] = {};
     auto d = h.digest();
     for (int i = 0; i < 32; i++)
-        sprintf(out + 2 * i, "%02x", d[i]);
+        snprintf(out + 2 * i, 3, "%02x", d[i]);
     return out;
 }

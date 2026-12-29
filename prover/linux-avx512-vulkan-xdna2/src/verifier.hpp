@@ -49,6 +49,7 @@ static bool checkCommit(const Key &key, const Proof &p, const Fold &fold) {
                     x %= mod;
         }
         for (int j = 0; j < 1024; j++) {
+            acc[j] %= mod;
             i64 rhs = 0;
             for (int c = 0; c < K; c++)
                 rhs += i64(p.c[c * 2048 + i * 1024 + j]) * fold.alpha[c * T + t];
@@ -183,16 +184,16 @@ struct Verifier {
         if (!validateRanges(s, p))
             return "range";
         Transcript tr;
-        Hash seed = tr.bindC(s, p);
+        Hash seed = tr.bindC(s, p, dag);
         tr.bindYG(p, f);
         Mixer mix = tr.bindZ(p);
-        Target goal(p, f);
-        F r[22] = {};
-        if (!verifyRounds(p, tr, mix, goal, r))
+        Target goal(p.g.p, f);
+        std::vector<F> r(p.rounds.size());
+        if (!verifyRounds(p, tr, mix, goal, r.data()))
             return "sumcheck";
         double a = ms();
         PublicFold io(s, f);
-        if (!(transposeTie(dag, mix, r, goal, io, p.z.p) == p.end))
+        if (!(transposeTie(dag, mix, r.data(), goal, io, p.z.p) == p.end))
             return "transpose";
         double b = ms();
         if (!checkCommit(key, p, f))

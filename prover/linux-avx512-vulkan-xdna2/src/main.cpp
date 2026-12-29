@@ -4,17 +4,12 @@
 #include "gpu.hpp"
 #endif
 
-// Collect load outside the wall interval. Keep each uptime stamp in the log.
-static void stamp() {
-    fflush(stdout);
-    CHECK(system("uptime") == 0);
-}
 static void checkGram(int m, const u32 *v, const u32 *g) {
     par(K, [&](int a) {
         for (int b = 0; b < K; b++) {
             u32 x = 0;
             for (int i = 0; i < m / 32; i++)
-                x += std::popcount(v[a * (m / 32) + i] & v[b * (m / 32) + i]);
+                x += std::popcount(v[size_t(a) * (m / 32) + i] & v[size_t(b) * (m / 32) + i]);
             CHECK(g[a * K + b] == x);
         }
     });
@@ -48,30 +43,14 @@ static void plain(int d, const u32 *w, int runs) {
         for (int c = 0; c < K; c++) {
             i64 z = 0;
             for (int j = 0; j < d; j++)
-                z += i64(b[j]) * ((w[(c * d + j) / 32] >> (j % 32)) & 1u);
+                z += i64(b[j]) * ((w[(size_t(c) * d + j) / 32] >> (j % 32)) & 1u);
             CHECK(y[c * n + r] == z && residues[c * n + r] == (z < 0 ? q + z : u64(z)));
         }
     });
     puts("PASS plain 393216 canonical residues vs packed-bit scalar definition");
 }
 #endif
-// An inherited local socketpair is used only in the XDNA experiment.
-// The NPU worker receives packed V, then returns the entire 256 x 256 G.
-static void transferGram(bool sendData, void *ptr, size_t n) {
-    const char *env = getenv("GRAM_FD");
-    CHECK(env);
-    int fd = atoi(env);
-    CHECK(fd >= 3);
-    auto p = (u8 *)ptr;
-    while (n) {
-        ssize_t step = sendData ? write(fd, p, n) : read(fd, p, n);
-        if (step < 0 && errno == EINTR)
-            continue;
-        CHECK(step > 0);
-        p += step;
-        n -= step;
-    }
-}
+#include "gram_socket.hpp"
 struct Prover {
     const Statement &s;
     Dag dag;
@@ -137,7 +116,7 @@ struct Prover {
         if (hybrid)
             gpu->startGram(v);
 #endif
-        proj.expand(tr.bindC(s, p));
+        proj.expand(tr.bindC(s, p, dag));
         double c = ms(), d, e;
 #ifdef VULKAN
         if (vk) {
@@ -185,13 +164,13 @@ struct Prover {
         }
         double j = ms();
         Mixer mix = tr.bindZ(p);
-        Target goal(p, fold);
+        Target goal(p.g.p, fold);
         PublicFold pub(s, fold);
         double l = ms();
-        F r[22];
-        sc.prove(s, p, vf.p, tr, mix, goal, r);
+        std::vector<F> r(p.rounds.size());
+        sc.prove(s, p, vf.p, tr, mix, goal, r.data());
         double n = ms();
-        CHECK(transposeTie(dag, mix, r, goal, pub, p.z.p) == p.end);
+        CHECK(transposeTie(dag, mix, r.data(), goal, pub, p.z.p) == p.end);
         double q = ms();
         encode(p, wire);
         double end = ms();

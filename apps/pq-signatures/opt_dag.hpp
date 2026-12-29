@@ -15,6 +15,7 @@
 struct LinearOp {
     u8 count;
     i8 scale[9];
+    u8 reserved[2]; // explicit zero bytes for canonical DAG hashing
     i32 src[9];
 };
 
@@ -22,11 +23,15 @@ struct CompiledDag {
     int pub_bits = 0;
     int priv_bits = 0;
     int link_man_bits = 0;
-    int n = 0; // committed witness bits per instance == cone rows per instance
+    int n = 0; // cone rows, including both signs of each assertion
+    int opCount = 0;
+    int nw = 0; // committed witness rows
+    array<u8, 32> dag_sha256{};
     int wbase = 0;
     int base = 0;
     vector<LinearOp> ops;
     vector<i32> v; // size == n
+    vector<int> assertions;
     int size() const { return base + int(ops.size()); }
 };
 
@@ -336,7 +341,10 @@ template <class Derived> struct CircuitOps {
 // ============================================================================
 // 1. Symbolic DAG Backend (runs ONCE at setup to emit CompiledDag)
 // ============================================================================
-struct IrBackend : CircuitOps<IrBackend> {
+// For the streamed prover, count first, then hash canonical untagged
+// operations in emission order. Only V's 32-bit references survive the pass.
+enum class Record { Full, Count, Digest };
+template<Record mode> struct Symbolic : CircuitOps<Symbolic<mode>> {
     // Tagged IDs before finalize():
     //   0 = const 0, 1 = const 1
     //   [2 .. 2+pub-1] = public inputs
@@ -353,10 +361,34 @@ struct IrBackend : CircuitOps<IrBackend> {
     int n_commit = 0;
     vector<LinearOp> ops;
     vector<i32> v_tagged;
+    vector<int> assertions;
 
-    IrBackend() {
-        ops.reserve(1 << 22);
-        v_tagged.reserve(1 << 22);
+    int nops = 0, rows = 0;
+    CC_SHA256_CTX ctx{};
+    int wb = 0, ob = 0;
+    explicit Symbolic(const CompiledDag *shape = nullptr) {
+        if constexpr (mode == Record::Full) {
+            ops.reserve(1 << 22);
+            v_tagged.reserve(1 << 22);
+        } else if constexpr (mode == Record::Digest) {
+            wb = shape->wbase;
+            ob = shape->base;
+            u32 header[] = {u32(shape->pub_bits), u32(shape->priv_bits),
+                            u32(shape->link_man_bits), u32(shape->n),
+                            u32(shape->nw), u32(shape->opCount)};
+            CC_SHA256_Init(&ctx);
+            CC_SHA256_Update(&ctx, header, sizeof(header));
+            v_tagged.reserve(shape->n);
+        }
+    }
+    static i32 index(i32 x, int w, int op) {
+        int tag = x & TAG_MASK, i = x & ~TAG_MASK;
+        return tag == TAG_W ? w+i : tag == TAG_OP ? op+i : x;
+    }
+    void row(X x) {
+        ++rows;
+        if constexpr (mode == Record::Full) v_tagged.push_back(x);
+        if constexpr (mode == Record::Digest) v_tagged.push_back(index(x, wb, ob));
     }
 
     X zeroVal() const { return 0; }
@@ -369,11 +401,13 @@ struct IrBackend : CircuitOps<IrBackend> {
     X privBit() {
         priv_bits++;
         X wid = TAG_W | (n_commit++);
-        v_tagged.push_back(wid);
+        row(wid);
         return wid;
     }
 
     X emitOp(std::initializer_list<std::pair<i32, int>> terms) {
+        i32 id = TAG_OP | nops++;
+        if constexpr (mode == Record::Count) return id;
         LinearOp op{};
         for (auto [src, sc] : terms) {
             if (src != 0 && sc != 0) {
@@ -382,8 +416,11 @@ struct IrBackend : CircuitOps<IrBackend> {
                 op.count++;
             }
         }
-        i32 id = TAG_OP | i32(ops.size());
-        ops.push_back(op);
+        if constexpr (mode == Record::Digest) {
+            for (int i = 0; i < op.count; ++i)
+                op.src[i] = index(op.src[i], wb, ob);
+            CC_SHA256_Update(&ctx, &op, sizeof(op));
+        } else ops.push_back(op);
         return id;
     }
 
@@ -393,14 +430,14 @@ struct IrBackend : CircuitOps<IrBackend> {
     std::pair<X, X> rawGate2(X a, X b) {
         X wid = TAG_W | (n_commit++);
         X xid = emitOp({{a, 1}, {b, 1}, {wid, -2}});
-        v_tagged.push_back(xid);
+        row(xid);
         return {wid, xid};
     }
 
     std::pair<X, X> rawGate3(X a, X b, X c) {
         X wid = TAG_W | (n_commit++);
         X xid = emitOp({{a, 1}, {b, 1}, {c, 1}, {wid, -2}});
-        v_tagged.push_back(xid);
+        row(xid);
         return {wid, xid};
     }
 
@@ -416,47 +453,57 @@ struct IrBackend : CircuitOps<IrBackend> {
                         {ins[6], 1},
                         {wlo, -2},
                         {whi, -4}});
-        v_tagged.push_back(wlo);
-        v_tagged.push_back(sid);
+        row(wlo);
+        row(sid);
         return {wlo, whi, sid};
     }
 
     void rawAssertEq(X a, X b) {
-        n_commit += 2; // 2 zero committed slots paired with d1 = a - b, d2 = b - a
+        // Assertions consume V rows only. Neither difference needs a witness.
+        assertions.push_back(rows);
         X d1 = emitOp({{a, 1}, {b, -1}});
         X d2 = emitOp({{b, 1}, {a, -1}});
-        v_tagged.push_back(d1);
-        v_tagged.push_back(d2);
+        row(d1);
+        row(d2);
     }
 
-    CompiledDag finalize() const {
-        CHECK(int(v_tagged.size()) == n_commit);
+    CompiledDag finalize() {
         CompiledDag d;
         d.pub_bits = pub_bits;
         d.priv_bits = priv_bits;
         d.link_man_bits = link_man_bits;
-        d.n = n_commit;
+        d.n = rows;
+        d.opCount = nops;
+        d.nw = n_commit;
         d.wbase = 2 + pub_bits;
         d.base = d.wbase + n_commit;
 
-        auto untag = [&](i32 x) -> i32 {
-            i32 tag = x & TAG_MASK;
-            i32 val = x & ~TAG_MASK;
-            if (tag == 0)
-                return x;
-            if (tag == TAG_W)
-                return d.wbase + val;
-            CHECK(tag == TAG_OP);
-            return d.base + val;
-        };
-
-        d.ops = ops;
+        if constexpr (mode != Record::Full) {
+            if constexpr (mode == Record::Digest) {
+                CC_SHA256_Update(&ctx, v_tagged.data(), CC_LONG(rows * sizeof(i32)));
+                CC_SHA256_Final(d.dag_sha256.data(), &ctx);
+            }
+            d.assertions = std::move(assertions);
+            return d;
+        }
+        auto untag = [&](i32 x) { return index(x, d.wbase, d.base); };
+        d.ops = std::move(ops);
         for (auto &op : d.ops)
             for (int k = 0; k < op.count; k++)
                 op.src[k] = untag(op.src[k]);
-        d.v.resize(n_commit);
-        for (int j = 0; j < n_commit; j++)
-            d.v[j] = untag(v_tagged[j]);
+        d.assertions = std::move(assertions);
+        d.v = std::move(v_tagged);
+        for (auto &x : d.v) x = untag(x);
+        static_assert(sizeof(LinearOp) == 48 && std::endian::native == std::endian::little);
+        // The serialized counts fix the boundaries of the two arrays.
+        u32 header[] = {u32(pub_bits), u32(priv_bits), u32(link_man_bits),
+                        u32(d.n), u32(d.nw), u32(d.ops.size())};
+        CC_SHA256_CTX ctx;
+        CC_SHA256_Init(&ctx);
+        CC_SHA256_Update(&ctx, header, sizeof(header));
+        CC_SHA256_Update(&ctx, d.ops.data(), CC_LONG(d.ops.size() * sizeof(LinearOp)));
+        CC_SHA256_Update(&ctx, d.v.data(), CC_LONG(d.v.size() * sizeof(i32)));
+        CC_SHA256_Final(d.dag_sha256.data(), &ctx);
         return d;
     }
 };
@@ -465,91 +512,21 @@ struct IrBackend : CircuitOps<IrBackend> {
 // 2. Native Compiled -O3 64-Way Bit-Sliced Trace Backend (PackedBackend)
 //    Streams W and V sequentially via L1 register rolling 64-bit accumulators!
 // ============================================================================
-struct PackedBackend : CircuitOps<PackedBackend> {
+using IrBackend = Symbolic<Record::Full>;
+
+template<class Sink> struct BitSliced : CircuitOps<BitSliced<Sink>>, Sink {
+    using Sink::Sink;
+    using Sink::pushWV;
+    using Sink::pushV;
+    using Sink::bad_mask;
+    using Sink::pub_in;
+    using Sink::priv_in;
+    using Sink::pub_idx;
+    using Sink::priv_idx;
     struct X {
         u64 v;
         i8 k; // -1 = dynamic, 0 = const 0, 1 = const 1
     };
-
-    const u64 *pub_in;
-    const u64 *priv_in;
-    int pub_idx = 0;
-    int priv_idx = 0;
-    int w_cursor = 0;
-
-    int c_cnt;         // number of columns owned by this task (<= 8)
-    int lanes_per_col; // L (<= 32, c_cnt * L <= 64)
-    u64 l_mask;
-    u64 valid_mask;
-    u32 *w_ptrs[64];
-    u32 *v_ptrs[64];
-    u64 cur_w[64]{};
-    u64 cur_v[64]{};
-    int bit_fill = 0;
-    int word_out_idx = 0;
-    u64 bad_mask = 0ull;
-
-    PackedBackend(const u64 *pub_p, const u64 *priv_p, int cols, int lanes,
-                  u32 **wp, u32 **vp)
-        : pub_in(pub_p), priv_in(priv_p), c_cnt(cols), lanes_per_col(lanes),
-          l_mask((lanes == 64) ? ~0ull : ((1ull << lanes) - 1ull)) {
-        int tot = cols * lanes;
-        valid_mask = (tot == 64) ? ~0ull : ((1ull << tot) - 1ull);
-        for (int c = 0; c < cols; c++) {
-            w_ptrs[c] = wp[c];
-            v_ptrs[c] = vp[c];
-        }
-    }
-
-    inline void pushWV(u64 wval, u64 vval) {
-        w_cursor++;
-        if (lanes_per_col == 1) {
-            for (int c = 0; c < c_cnt; c++) {
-                cur_w[c] |= ((wval >> c) & 1ull) << bit_fill;
-                cur_v[c] |= ((vval >> c) & 1ull) << bit_fill;
-            }
-            if (++bit_fill == 32) {
-                for (int c = 0; c < c_cnt; c++) {
-                    w_ptrs[c][word_out_idx] = u32(cur_w[c]);
-                    v_ptrs[c][word_out_idx] = u32(cur_v[c]);
-                    cur_w[c] = 0ull;
-                    cur_v[c] = 0ull;
-                }
-                word_out_idx++;
-                bit_fill = 0;
-            }
-        } else {
-            for (int c = 0; c < c_cnt; c++) {
-                int sh = c * lanes_per_col;
-                cur_w[c] |= ((wval >> sh) & l_mask) << bit_fill;
-                cur_v[c] |= ((vval >> sh) & l_mask) << bit_fill;
-            }
-            bit_fill += lanes_per_col;
-            if (bit_fill >= 32) {
-                for (int c = 0; c < c_cnt; c++) {
-                    w_ptrs[c][word_out_idx] = u32(cur_w[c]);
-                    v_ptrs[c][word_out_idx] = u32(cur_v[c]);
-                    cur_w[c] >>= 32;
-                    cur_v[c] >>= 32;
-                }
-                word_out_idx++;
-                bit_fill -= 32;
-            }
-        }
-    }
-
-    inline void finishFlush() {
-        if (bit_fill > 0) {
-            for (int c = 0; c < c_cnt; c++) {
-                w_ptrs[c][word_out_idx] = u32(cur_w[c]);
-                v_ptrs[c][word_out_idx] = u32(cur_v[c]);
-                cur_w[c] = 0ull;
-                cur_v[c] = 0ull;
-            }
-            word_out_idx++;
-            bit_fill = 0;
-        }
-    }
 
     X zeroVal() const { return {0ull, 0}; }
     X oneVal() const { return {~0ull, 1}; }
@@ -600,8 +577,8 @@ struct PackedBackend : CircuitOps<PackedBackend> {
     void rawAssertEq(X a, X b) {
         u64 d1 = a.v & ~b.v;
         u64 d2 = b.v & ~a.v;
-        pushWV(0ull, d1);
-        pushWV(0ull, d2);
+        pushV(d1);
+        pushV(d2);
         bad_mask |= (d1 | d2);
     }
 };

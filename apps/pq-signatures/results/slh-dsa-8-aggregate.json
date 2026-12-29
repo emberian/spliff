@@ -1,0 +1,10 @@
+{
+  "format": "PQSPLF-1",
+  "workload": "slh-dsa-8",
+  "disk_bytes": 104976,
+  "public_bytes": 558,
+  "prove_ms": 19605.367,
+  "verify_ms": 929.832,
+  "prove_peak_MiB": 193.625,
+  "verify_peak_MiB": 147.422
+}

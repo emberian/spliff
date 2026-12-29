@@ -12,6 +12,7 @@ import json
 from math import isqrt
 import os
 from pathlib import Path
+from struct import pack
 import subprocess
 import tempfile
 
@@ -44,7 +45,7 @@ def section(text, start, end):
 def build(work):
     """Avoid SDK dependencies. Copy whole definitions, without editing their bodies."""
     gates = sha256(GATES.read_bytes()).hexdigest()
-    require(gates == "6c47feca564ee7882d7ed35bb3f4aae4fe00a25d39d28718ba5b6b9b3729a786",
+    require(gates == "8da7ffcfe29d2ab0a6532ee3dfcfd4a7947c83e88b1f8f1c812a12e123bb6e9a",
             "Gates.lean changed. Recheck the correspondence of the integer rules.")
     sources = {}
     headers = []
@@ -69,17 +70,40 @@ def build(work):
             require("return std::find(badIO.begin(), badIO.end(), 1) != badIO.end() ? "
                     "Relation::Public : Relation::Good;" in verifier, "CUDA output rejection")
         parts = [
-            section(common, "using std::array", "constexpr u32 P[]"),
+            section(common, "enum Kind", "extern") if namespace == "x86_backend" else "",
+            section(common, "using std::array", "static void require" if namespace == "x86_backend"
+                    else "constexpr u32 P[]"),
             section(common, "constexpr int L =", "inline unsigned rev8") if namespace == "cuda_backend" else "",
             section(s, '#include "common.hpp"\n', '// Independent native reference').split('\n', 1)[1],
             section(s, "struct Shape {", "struct Statement"),
-            section(s, "struct Op {", "static void trace("),
+            section(s, "struct Op {", "#ifdef ARITY\ntemplate <class U> static void traceWords"
+                    if namespace == "x86_backend" else "static void trace("),
+            section(s, "template <class B> void circuit(B &q, bool sim)", "static void trace(")
+            if namespace == "x86_backend" else "",
         ]
         body = '\n'.join(parts)
         headers.append("namespace " + namespace + " {\n" + body + "\n}\n")
         sources[source] = {"circuit.hpp": sha256(code).hexdigest(),
                            "compiled_sections": sha256(body.encode()).hexdigest(),
                            "verifier_evaluator": expected}
+    root = HERE.parent / "ablation"
+    base = (root / "circuit.hpp").read_text()
+    common = (root / "common.hpp").read_text()
+    affine = (HERE.parent / "streaming-low-ram/affine.hpp").read_text()
+    transducer = section(affine, "struct Program {", "// Each register")
+    body = "\n".join([
+        section(common, "using std::array", "constexpr u32 P[]"),
+        section(base, '#include "common.hpp"\n', '// Independent native reference').split('\n', 1)[1],
+        section(base, "struct Shape {", "struct Statement"),
+        section(base, "struct Op {", "static void trace("),
+        transducer,
+    ])
+    headers.append("namespace streaming {\n" + body + "\n}\n")
+    sources["streaming-low-ram"] = {
+        "program": sha256(transducer.encode()).hexdigest(),
+        "compiled_sections": sha256(body.encode()).hexdigest(),
+        "evaluator": sha256(section(affine, "struct Affine {", "// Transpose taken").encode()).hexdigest(),
+    }
     (work / "emitters.hpp").write_text("".join(headers))
     exe = work / "certify_circuits"
     env = dict(os.environ, TMPDIR=str(work), CLANG_MODULE_CACHE_PATH=str(work / "modules"))
@@ -177,6 +201,20 @@ class Program:
                     f"non-topological operation {i}")
             terms.append(op)
         return cls(n, p, q, wb, base, ties, rows, out, terms)
+
+
+def check_cone(name, d, raw):
+    """Re-encode the verified graph in EmitCone.lean order, including every signed term."""
+    encoded = bytearray(f"CONE1 {name}\n".encode())
+    encoded.extend(pack("<5I", d.n, d.inputs, d.outputs, d.ties, len(d.ops)))
+    for wires in (d.rows, d.out):
+        encoded.extend(pack(f"<{len(wires)}I", *wires))
+    for op in d.ops:
+        encoded.append(len(op))
+        for src, scale in op:
+            encoded.extend(pack("<Ib", src, scale))
+    require(encoded == raw, f"{name} CONE1 descriptor disagrees with DAG")
+    return sha256(raw).hexdigest()
 
 
 def round_constants():
@@ -398,6 +436,42 @@ class Proof:
         return [x for v, init in zip(state, iv, strict=True)
                 for x in self.add("feed_forward", v, init)]
 
+    def blake3(self):
+        """One full 64-byte BLAKE3 root block, counter 0, flags START|END|ROOT."""
+        d = self.d
+        require((d.n, d.inputs, d.outputs, d.ties) == (18944, 768, 256, 768), "BLAKE3 layout/ties")
+        words = []
+        for j in range(d.inputs):
+            x = d.wbase + j
+            self.bind([x], "inputBit", [1])
+            self.proven.add(x)
+            if j % 32 == 0:
+                words.append([])
+            words[-1].append(x)
+        state = words[:8] + [bits([x], 32) for x in
+                             (0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0, 0, 64, 11)]
+        msg = words[8:]
+        perm = (2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8)
+
+        def xor_rotate(a, b, rotation):
+            return ror([self.gate("BLAKE3.XOR", x, y)[1]
+                        for x, y in zip(a, b, strict=True)], rotation)
+
+        for rnd in range(7):
+            for i, (a, b, c, h) in enumerate((
+                    (0, 4, 8, 12), (1, 5, 9, 13), (2, 6, 10, 14), (3, 7, 11, 15),
+                    (0, 5, 10, 15), (1, 6, 11, 12), (2, 7, 8, 13), (3, 4, 9, 14))):
+                self.where = f"BLAKE3 round {rnd} G[{i}]"
+                for j, (r1, r2) in enumerate(((16, 12), (8, 7))):
+                    ab = self.add("a+b", state[a], state[b])
+                    state[a] = self.add("a+b+m", ab, msg[2*i + j])
+                    state[h] = xor_rotate(state[h], state[a], r1)
+                    state[c] = self.add("c+d", state[c], state[h])
+                    state[b] = xor_rotate(state[b], state[c], r2)
+            msg = [msg[j] for j in perm]
+        self.where = "BLAKE3 feed-forward"
+        return [x for i in range(8) for x in xor_rotate(state[i], state[8+i], 0)]
+
     def simon(self):
         d = self.d
         require((d.n, d.inputs, d.outputs, d.ties) == (8704, 128, 128, 0), "SIMON layout/ties")
@@ -422,8 +496,9 @@ class Proof:
 
     def verify(self, name):
         d = self.d
-        require(name in ("sha256", "simon"), "unknown circuit")
-        expected = self.sha256() if name == "sha256" else self.simon()
+        checks = {"sha256": self.sha256, "simon": self.simon, "blake3": self.blake3}
+        require(name in checks, "unknown circuit")
+        expected = checks[name]()
         self.check_bits(d.out)
         if d.out != expected:
             self.fail("public output wiring")
@@ -483,6 +558,13 @@ def known_answers(d, name, path):
         # Two distinct integer witnesses satisfy the bare cone at the SAME P.
         require(w != other and other[:d.ties] != public, "input counterexample")
         require(trace(d, public, other) == (other, other_v, other_out), "untied replay")
+    elif name == "blake3":
+        iv = (0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+              0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19)
+        public = bits(iv, 32) + bits(range(64), 8)
+        w, v, out = trace(d, public)
+        digest = bytes.fromhex("4eed7141ea4a5cd4b788606bd23f46e212af9cacebacdc7d1f4c6dc7f2511b98")
+        require(out == bits(digest, 8), "BLAKE3 KAT")
     else:
         public = bits([0x6373656420737265, 0x6c6c657661727420], 64)
         w, v, out = trace(d, public)
@@ -491,26 +573,32 @@ def known_answers(d, name, path):
 
 
 def certify(exe, work, name, export):
-    variants = list(SOURCES)
+    variants = ["cuda-tensorcore"] if name == "blake3" else [*SOURCES, "streaming-low-ram"]
+    reference = variants[0]
     if name == "sha256":
         variants.append("cuda-tensorcore_sha64")
     programs = {s: subprocess.check_output([exe, s, name, "dag"]) for s in variants}
-    raw = programs["apple-metal"]
+    raw = programs[reference]
     for source, program in programs.items():
         require(raw == program, f"{name} program differs in {source}")
     d = Program.parse(raw)
     proof = Proof(d)
     result = proof.verify(name)
+    cone = {}
+    if name != "blake3":
+        filename = "sha256.cone" if name == "sha256" else "simon128.cone"
+        data = (HERE.parent / "cones" / filename).read_bytes()
+        cone[filename] = check_cone(name, d, data)
     known = work / (name + ".trace")
     known_answers(d, name, known)
     ends = boundaries(d)
     print(f"{name}: {d.n:,} rows, {result['total_assignments']:,} assignments, "
-          f"{len(variants)} identical DAGs, known answers passed", flush=True)
+          f"{len(variants)} DAG source(s), known answers passed", flush=True)
     if export:
         (export / (name + ".dag")).write_bytes(raw)
     matrices = {}
     for source in variants:
-        save = export and source == "apple-metal"
+        save = export and source == reference
         with ((export / (name + ".cw1")).open("xb") if save else nullcontext()) as stream:
             matrix = expand(exe, source, name, raw, known, ends, stream)
         require(matrix["bytes"] > 0 and matrix["L_nnz"] >= d.n, "empty expansion")
@@ -519,11 +607,24 @@ def certify(exe, work, name, export):
         if name == "sha256":
             require(matrix["B_nnz"] == 0, "unexpected SHA public coefficient")
         matrices[source] = matrix
-        require(matrix == matrices["apple-metal"], f"{source} {name} expansion mismatch")
+        require(matrix == matrices[reference], f"{source} {name} expansion mismatch")
         print(f"  {source}  {matrix['sha256']}", flush=True)
-    return {"dag_sha256": sha256(raw).hexdigest(), "operator": matrices["apple-metal"],
+    return {"dag_sha256": sha256(raw).hexdigest(), "operator": matrices[reference],
+            "dag_sha256_by_source": {k: sha256(v).hexdigest() for k, v in programs.items()},
+            "cone_sha256": cone,
             "operator_sha256_by_source": {k: v["sha256"] for k, v in matrices.items()},
             "proof": result}
+
+
+def check_manifest(expected, actual, key="manifest"):
+    if isinstance(expected, dict) and isinstance(actual, dict):
+        require(expected.keys() == actual.keys(),
+                f"{key} fields changed: {sorted(expected.keys() ^ actual.keys())}")
+        for name in expected:
+            check_manifest(expected[name], actual[name], f"{key}.{name}")
+    else:
+        require(type(expected) is type(actual) and expected == actual,
+                f"{key} mismatch: expected {expected!r}, got {actual!r}")
 
 
 def main():
@@ -531,7 +632,7 @@ def main():
     parser.add_argument("--write-manifest", action="store_true",
                         help="replace manifest.json after all checks pass")
     parser.add_argument("--export", action="store_true",
-                        help="also save compact DAGs and CW1 operators in a new directory (~1.84 GB)")
+                        help="also save compact DAGs and CW1 operators in a new directory (~2.6 GB)")
     args = parser.parse_args()
     export = Path(tempfile.mkdtemp(prefix="operators-", dir=HERE)) if args.export else None
     if export:
@@ -540,14 +641,14 @@ def main():
         work = Path(tmp)
         exe, result = build(work)
         result["format"] = "CW1"
-        for name in ("sha256", "simon"):
+        for name in ("sha256", "simon", "blake3"):
             result[name] = certify(exe, work, name, export)
         if args.write_manifest:
             pending = work / MANIFEST.name
             pending.write_text(json.dumps(result, sort_keys=True, indent=2) + '\n')
             pending.replace(MANIFEST)
         else:
-            require(json.loads(MANIFEST.read_text()) == result, "manifest mismatch")
+            check_manifest(json.loads(MANIFEST.read_text()), result)
     print("PASS  manifest.json " + ("written" if args.write_manifest else "verified"))
 
 

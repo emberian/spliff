@@ -1,17 +1,33 @@
-"""Exact-integer functional model, Python 3.12+. Public ciphertext trace.
-Toy dimensions and deterministic fixtures. No ZK, production binding or CCA claim.
+"""Exact-integer functional model of a verifiable TFHE blind rotation. Python 3.12+, numpy.
+
+* The CMUX trace is public: the statement contains every intermediate GLWE state.
+* Every commitment is a module commitment A [w || r] over R_q = Z_q[X]/(X^256 + 1)
+  with q = q1 q2 (the CRT primes of the repository's rank-7 B4 key), rank 7, and
+  fresh leftover-hash blinding r drawn from os.urandom.
+* The folded witness Z = W alpha and the folded blinds are sent in the clear. This is
+  not zero knowledge: Z reveals TAU integer combinations of the witness columns, and for
+  the lookup table it reveals sum(alpha) * T (test_lut_hiding_and_leak shows this).
+* The CMUX verifier derives the gadget digits of every step from the public trace and
+  evaluates each step's GGSW map on them. That costs about as much as replay; see
+  verify().
+Deterministic fixtures. No production binding, hiding, CCA or simulation claim.
 All vectors are tuples. A sequence of witness vectors stores columns, not rows.
 """
 import hashlib
 import json
+import math
+import os
 import random
 from dataclasses import dataclass, replace
 from functools import cache
-from math import sumprod as dot
+from math import isqrt, sumprod as dot
 from time import perf_counter
 
-K, TAU, PROJ, RANK = 64, 17, 256, 8
-P = (1 << 61) - 1                  # commitment only
+import numpy as np
+
+K, TAU, PROJ = 64, 17, 256
+RANK = 7 if K <= 256 else 8        # profile rule: 7 up to K=256, 8 at K=1024
+P = (1 << 61) - 1                  # Bin1 projection modulus
 N, BITS, LOG_B, LEVELS = 16, 20, 4, 4
 Q, B = 1 << BITS, 1 << LOG_B
 D = Q // B**LEVELS
@@ -21,6 +37,15 @@ H = (S*LEVELS*(B//2)).bit_length() + 1  # signed external quotient
 M = S*(BITS + 1 + BITS + H) + BITS + 1
 LUT_M = 54
 T = tuple
+G_MAX = 1 << 31                    # honest Gram entries stay below 2^15
+# Python integers do not wrap, a verifier on 64-bit words would. From an accepted
+# encoding (|G| <= G_MAX, V3 on Z) these are the largest sums it can form.
+_z = isqrt((128*K)**2*M) + 1       # one coordinate of Z after V3
+_h = (_z << H) + (128*K << (H-1))  # decoded quotient with its bias removed
+assert max((128*K)**2*G_MAX,                     # a^t G b in V7
+           128*K * 128*S*Q * (B//2)*S*LEVELS,    # folded U^t M d
+           128*S*((_z << BITS) + Q*_h + 128*K*Q) # U^t (y + Q h - x)
+           ) < 1 << 63, 'verifier sums exceed 64 bits'
 
 class Reject(ValueError):
     pass
@@ -35,12 +60,157 @@ def digest(tag, *xs):
 def stream(tag, seed, n):
     return hashlib.shake_256((tag + '/' + seed).encode()).digest(n)
 
+# ---------------------------------------------------------------------------
+# Module commitment over Z_q[X]/(X^256 + 1), q = q1 q2, rank RANK.
+# ---------------------------------------------------------------------------
+QS = (2147483137, 2147478017)      # both are 1 mod 512, so X^256 + 1 splits completely
+DEG = 256
+QQ = QS[0] * QS[1]
+BLIND_BOUND = 1 << 15              # blinding coordinates are uniform in [-2^15, 2^15)
+# Leftover hash lemma: the blinding min-entropy must exceed log2 |R_q^RANK| + 256.
+TARGET_BITS = RANK * DEG * sum(math.log2(q) for q in QS)
+BLIND = math.ceil((TARGET_BITS + 256) / 16 / DEG)   # blinding ring elements
+NB = BLIND * DEG
+
+def _psi(q):
+    for g in range(2, 1000):
+        psi = pow(g, (q - 1) // (2*DEG), q)
+        if pow(psi, DEG, q) == q - 1:
+            return psi
+    raise ValueError('no primitive 512th root')
+
+_BREV = [int(f'{i:08b}'[::-1], 2) for i in range(DEG)]
+ZETAS = [np.array([pow(_psi(q), _BREV[i], q) for i in range(DEG)], dtype=np.int64) for q in QS]
+
+def ntt(a, p):
+    """Negacyclic NTT along axis 0 (length 256); entries in [0, q). Products stay below 2^62."""
+    q, z = QS[p], ZETAS[p]
+    a = a.copy()
+    k, ln = 0, DEG // 2
+    while ln:
+        for st in range(0, DEG, 2*ln):
+            k += 1
+            t = (z[k] * a[st+ln:st+2*ln]) % q
+            a[st+ln:st+2*ln] = (a[st:st+ln] - t) % q
+            a[st:st+ln] = (a[st:st+ln] + t) % q
+        ln //= 2
+    return a
+
 @cache
-def matrix(n):
-    # Degree-one Ajtai-style linear map. Deliberately tiny, deterministic test CRS.
-    buf = stream('A', str(n), 8*n*RANK)
-    a = [int.from_bytes(buf[i:i+8], 'little') % P for i in range(0,len(buf),8)]
-    return T(T(a[i:i+n]) for i in range(0,len(a),n))
+def key(m):
+    """Uniform A in the NTT domain for m ring elements: shape (2, RANK, m, 256)."""
+    out = []
+    for p, q in enumerate(QS):
+        need = RANK * m * DEG
+        raw = np.frombuffer(stream('A/v2', f'{m}/{p}', 4*(need + need//64 + 64)), dtype='<u4')
+        raw = raw.astype(np.int64) & 0x7fffffff
+        raw = raw[raw < q][:need]
+        assert raw.size == need
+        out.append(raw.reshape(RANK, m, DEG))
+    return np.stack(out)
+
+def blinds(cols):
+    """Fresh CSPRNG blinding, int64 array (cols, NB), uniform in [-2^15, 2^15)."""
+    return np.frombuffer(os.urandom(2*cols*NB), dtype='<i2').astype(np.int64).reshape(cols, NB)
+
+def commit_cols(data, r):
+    """A [w || r] for each column, in the NTT domain: int64 array (cols, 2, RANK, 256)."""
+    X = np.array(data, dtype=np.int64)
+    cols, n = X.shape
+    md = -(-n // DEG)
+    X = np.concatenate([X, np.zeros((cols, md*DEG - n), np.int64), np.asarray(r, np.int64)], axis=1)
+    m = md + BLIND
+    A = key(m)
+    out = np.empty((cols, 2, RANK, DEG), np.int64)
+    for p, q in enumerate(QS):
+        xh = ntt((X % q).reshape(cols*m, DEG).T, p).T.reshape(cols, m, DEG)
+        acc = np.zeros((cols, RANK, DEG), np.int64)
+        for j in range(m):
+            acc = (acc + A[p][:, j][None] * xh[:, j][:, None]) % q
+        out[:, p] = acc
+    return out
+
+def fold_commit(C, alpha):
+    """sum_k alpha[t][k] C_k mod q for each t."""
+    a = np.array(alpha, dtype=np.int64)
+    out = (a @ C.reshape(C.shape[0], -1)).reshape(len(a), 2, RANK, DEG)
+    for p, q in enumerate(QS):
+        out[:, p] %= q
+    return out
+
+def fold_blinds(R, alpha):
+    return np.array(alpha, dtype=np.int64) @ R
+
+def cdig(C):
+    return hashlib.sha256(np.ascontiguousarray(C).tobytes()).hexdigest()
+
+def commitment_ok(C, cols):
+    return (isinstance(C, np.ndarray) and C.dtype == np.int64 and C.shape == (cols, 2, RANK, DEG)
+            and all(((C[:, p] >= 0) & (C[:, p] < q)).all() for p, q in enumerate(QS)))
+
+def blinds_ok(rz, coeffs, l2_exact=False):
+    """Bounds on folded blinds rz[t] = sum_k coeffs[t][k] r_k. Infinity: ||coeffs_t||_1 2^15.
+    Euclidean: 2 ||coeffs_t||^2 E[r^2] NB for independent columns (honest failure
+    probability is negligible at 7,168 coordinates); with l2_exact, the worst case
+    ||coeffs_t||_1^2 2^30 NB for one repeated blind."""
+    a = np.array(coeffs, dtype=np.int64)
+    if not (isinstance(rz, np.ndarray) and rz.dtype == np.int64 and rz.shape == (len(a), NB)):
+        return False
+    for row, c in zip(rz, a):
+        l1, l2 = int(np.abs(c).sum()), int((c*c).sum())
+        sq = int((row.astype(object)**2).sum())
+        if int(np.abs(row).max()) > l1 * BLIND_BOUND:
+            return False
+        if (sq > l1*l1 * (1 << 30) * NB) if l2_exact else (3*sq > 2 * l2 * (1 << 30) * NB):
+            return False
+    return True
+
+# --- first-order Core-SVP heuristic for the binding report -------------------
+def chen_delta(b):
+    return (((math.pi * b) ** (1.0 / b)) * b / (2.0 * math.pi * math.e)) ** (1.0 / (2.0 * (b - 1)))
+
+def msis_bits(n_sis, q, beta):
+    delta = math.exp(math.log(beta) ** 2 / (4.0 * n_sis * math.log(q)))
+    lo, hi = 50, 100000
+    while lo < hi:
+        mid = (lo + hi) // 2
+        lo, hi = (lo, mid) if chen_delta(mid) <= delta else (mid + 1, hi)
+    return lo, 0.265 * lo
+
+def commitment_report(n=M):
+    """Hiding: leftover hash distance. Binding of one folded opening (z, rz): two openings
+    accepted under V3 differ by a vector of Euclidean norm at most beta."""
+    lhl = (16 * NB - TARGET_BITS) / 2 + 1
+    bz2 = (128*K)**2 * n
+    br2 = 2 * K * 128**2 * (1 << 30) * NB / 3
+    beta = 2 * math.sqrt(bz2 + br2)
+    inf = 2 * max(128*K*isqrt(n) + 1, K*128*BLIND_BOUND)
+    assert inf < QQ // 2 and beta < QQ
+    bkz, bits = msis_bits(RANK * DEG, QQ, beta)
+    assert bits >= 128
+    return (f'commitment: rank {RANK} over Z_q[X]/(X^256+1), q = {QS[0]} * {QS[1]}, '
+            f'{BLIND} blinding ring elements of int16\n'
+            f'  hiding: leftover-hash distance <= 2^-{lhl:.0f} (assumes a universal family; '
+            f'needs the ring regularity lemma for this split ring)\n'
+            f'  folded-opening binding: beta = 2^{math.log2(beta):.1f}, infinity 2^{math.log2(inf):.1f} '
+            f'< q/2, MSIS n = {RANK*DEG}: BKZ-{bkz}, about {bits:.0f} quantum bits (first-order)')
+
+def ntt_self_test():
+    rng = random.Random(1)
+    for p, q in enumerate(QS):
+        a = [rng.randrange(-2**15, 2**15) for _ in range(DEG)]
+        b = [rng.randrange(q) for _ in range(DEG)]
+        c = [0] * DEG
+        for i, x in enumerate(a):
+            for j, y in enumerate(b):
+                if i + j < DEG:
+                    c[i+j] += x*y
+                else:
+                    c[i+j-DEG] -= x*y
+        na, nb_, nc = (ntt(np.array(v, dtype=np.int64)[:, None] % q, p)[:, 0] for v in (a, b, [x % q for x in c]))
+        assert np.array_equal((na * nb_) % q, nc)
+
+# ---------------------------------------------------------------------------
 
 def projection(seed, n):
     raw = stream('Bin1', seed, PROJ*n)
@@ -53,9 +223,6 @@ def int8(tag, seed, n):
 
 def ctr(x):
     return (x + P//2) % P - P//2
-
-def commit(w):
-    return T(dot(a,w) % P for a in matrix(len(w)))
 
 def fold(cols, alphas):
     rows = T(zip(*cols, strict=True))
@@ -93,21 +260,28 @@ def forms(w):
 
 @dataclass(frozen=True)
 class Proof:
-    C: tuple
+    C: object       # (K, 2, RANK, 256) blinded column commitments
     Y: tuple
     G: tuple
     Z: tuple
+    RZ: object      # (TAU, NB) folded blinds
 
-def prove(W, statement, fake_diagonal=None):
-    C = T(map(commit, W))
-    seed = digest('proj-v1', statement, C)
+def challenges(statement, C, Y, G):
+    seed = digest('proj-v1', statement, cdig(C))
+    fs = digest('fold-v1', seed, Y, G)
+    return seed, fs, int8('alpha', fs, K)
+
+def prove(W, statement, fake_diagonal=None, R=None):
+    R = blinds(len(W)) if R is None else R
+    C = commit_cols(W, R)
+    seed = digest('proj-v1', statement, cdig(C))
     J = projection(seed, len(W[0]))
     Y = T(T(ctr(dot(r,w)) for r in J) for w in W)
     V,lin = zip(*map(forms,W))
     G = T(T(dot(x,y) if i != j or i != fake_diagonal else lin[i]
             for j,y in enumerate(V)) for i,x in enumerate(V))
-    alpha = int8('alpha', digest('fold-v1',seed,Y,G), K)
-    return Proof(C,Y,G,fold(W,alpha))
+    alpha = challenges(statement, C, Y, G)[2]
+    return Proof(C,Y,G,fold(W,alpha),fold_blinds(R,alpha))
 
 def shape(X, rows, cols, bound):
     return (type(X) is tuple and len(X)==rows and
@@ -116,17 +290,13 @@ def shape(X, rows, cols, bound):
 
 def verify_fold(pi, statement, n):
     C,Y,G,Z = pi.C,pi.Y,pi.G,pi.Z
-    check(shape(C,K,RANK,P-1) and all(min(c)>=0 for c in C)
-          and shape(Y,K,PROJ,P//2) and shape(G,K,K,2**63-1)
+    check(commitment_ok(C,K) and shape(Y,K,PROJ,P//2) and shape(G,K,K,G_MAX)
           and shape(Z,TAU,n,2**63-1), 'encoding')
     check(all(dot(y,y)<=PROJ*n for y in Y), 'V1')
     check(G==T(zip(*G)), 'V2')
-    check(all(dot(z,z)<=(128*K)**2*n for z in Z), 'V3')
-    seed = digest('proj-v1', statement, C)
-    fs = digest('fold-v1',seed,Y,G)
-    alpha = int8('alpha',fs,K)
-    for z,c in zip(Z,fold(C,alpha)):
-        check(commit(z)==T(x % P for x in c), 'V4')
+    seed, fs, alpha = challenges(statement, C, Y, G)
+    check(all(dot(z,z)<=(128*K)**2*n for z in Z) and blinds_ok(pi.RZ, alpha), 'V3')
+    check(np.array_equal(commit_cols(Z, pi.RZ), fold_commit(C, alpha)), 'V4')
     J = projection(seed,n)
     for z,y in zip(Z,fold(Y,alpha)):
         check(all((dot(r,z)-v)%P==0 for r,v in zip(J,y)), 'V5')
@@ -269,14 +439,23 @@ def statement(job, states, output):
                   job.mask,job.keys,states,output)
 
 def verify(job,states,output,pi):
+    """Folded checks on a public CMUX trace.
+
+    Each step multiplies by its own GGSW matrix M_i, so sum_i alpha_i U^t M_i d_i is not a
+    function of the folded witness Z. This verifier therefore derives the unique centered
+    gadget digits d_i of every step from the public trace, pins them to Z, and evaluates
+    the per-step maps (a Freivalds check with a random left projection U). That is
+    statement-side work comparable to replaying the CMUX products. Without it, a prover
+    could fold false GGSW products. A replay-free verifier needs private intermediate states
+    and a sumcheck reducing the column-specific forms to an authenticated evaluation of the
+    committed witness. Neither is implemented here.
+    """
     check(shape(states,K,S,Q-1) and all(min(y)>=0 for y in states)
           and output==states[-1], 'boundary')
     alpha,fs = verify_fold(pi,statement(job,states,output),M)
     xs = (job.initial,) + states[:-1]
     shifts = T((c+SW//2)//SW for c in job.mask)
     cs = T(diff(x,a) for x,a in zip(xs,shifts))
-    # Public trace permits computing the unique centered digits by a second
-    # algorithm. Bind them to Z, since distinct GGSWs do not commute with folding.
     bias = (B//2)*sum(B**j for j in range(LEVELS))
     ds = T(T(((((c+ D//2)//D+bias) >> (j*LOG_B)) % B)-B//2
              for off in (0,N) for j in range(LEVELS) for c in row[off:off+N])
@@ -325,18 +504,41 @@ def lut_column(table,i):
     e = bits(1 << i,16)
     return table + e + T(a*b for a,b in zip(table,e)) + bits(i,4) + (table[i],1)
 
-def lut_statement(table,cols):
-    return (commit(table), T(commit(w[48:52]) for w in cols),
-            T(commit((w[52],)) for w in cols))
+@dataclass(frozen=True)
+class LutProof:
+    fold: Proof
+    rt: object      # sum(alpha_t) r_T, one row per folded column
+    rx: object      # folded input blinds
+    ry: object      # folded output blinds
 
-def verify_lut(public,pi):
+def lut_statement(table,cols,r):
+    """Blinded commitments to the table, every input and every output."""
+    rT,rX,rY = r
+    return (commit_cols([table],rT), commit_cols([w[48:52] for w in cols],rX),
+            commit_cols([(w[52],) for w in cols],rY))
+
+def lut_digest(pub):
+    return digest('4-LUT-v2', *map(cdig, pub))
+
+def prove_lut(pub,W,r,**kw):
+    rT,rX,rY = r
+    pi = prove(W,lut_digest(pub),**kw)
+    alpha = challenges(lut_digest(pub),pi.C,pi.Y,pi.G)[2]
+    sums = [[sum(a)] for a in alpha]
+    return LutProof(pi,fold_blinds(rT,sums),fold_blinds(rX,alpha),fold_blinds(rY,alpha))
+
+def verify_lut(public,lp):
     table,ins,outs = public
-    alpha,_ = verify_fold(pi,digest('4-LUT-v1',public),LUT_M)
-    for z,a,x,y in zip(pi.Z,alpha,fold(ins,alpha),fold(outs,alpha)):
-        check(z[53]==sum(a),'unit')
-        check(commit(z[:16])==T(c*sum(a)%P for c in table),'table')
-        check(commit(z[48:52])==T(c%P for c in x),'input')
-        check(commit((z[52],))==T(c%P for c in y),'output')
+    check(commitment_ok(table,1) and commitment_ok(ins,K) and commitment_ok(outs,K), 'encoding')
+    alpha,_ = verify_fold(lp.fold,lut_digest(public),LUT_M)
+    sums = [[sum(a)] for a in alpha]
+    check(blinds_ok(lp.rt,sums,l2_exact=True) and blinds_ok(lp.rx,alpha)
+          and blinds_ok(lp.ry,alpha), 'V3')
+    Z = lp.fold.Z
+    check(all(z[53]==s for z,(s,) in zip(Z,sums)),'unit')
+    check(np.array_equal(commit_cols([z[:16] for z in Z],lp.rt),fold_commit(table,sums)),'table')
+    check(np.array_equal(commit_cols([z[48:52] for z in Z],lp.rx),fold_commit(ins,alpha)),'input')
+    check(np.array_equal(commit_cols([(z[52],) for z in Z],lp.ry),fold_commit(outs,alpha)),'output')
     return True
 
 def edit(xs,i,v):
@@ -353,11 +555,14 @@ def expect(label,fn,*args):
         return
     raise RuntimeError(f'accepted fault {label}')
 
-def test_lut(table):
+def lut_setup(table):
     cols = T(lut_column(table,i%16) for i in range(K))
-    pub = lut_statement(table,cols)
-    st = digest('4-LUT-v1',pub)
-    verify_lut(pub,prove(cols,st))
+    r = (blinds(1),blinds(K),blinds(K))
+    return cols,r,lut_statement(table,cols,r)
+
+def test_lut(table):
+    cols,r,pub = lut_setup(table)
+    verify_lut(pub,prove_lut(pub,cols,r))
     # Check 16 selections and all single-coordinate flips including unit.
     for i,w in enumerate(cols[:16]):
         check(dot(w[:16],w[16:32])==w[52]==table[i], 'index')
@@ -366,12 +571,34 @@ def test_lut(table):
             f,l = lut_forms(v)
             check((dot(f,f)>l or v[53]!=1 or v[:16]!=table), 'LUT flip')
     for j in (16,32,48,52):
-        expect('V6',verify_lut,pub,prove(toggle(cols,0,j),st))
+        expect('V6',verify_lut,pub,prove_lut(pub,toggle(cols,0,j),r))
     bad = toggle(cols,0,52)
-    expect('V7',verify_lut,pub,prove(bad,st,fake_diagonal=0))
+    expect('V7',verify_lut,pub,prove_lut(pub,bad,r,fake_diagonal=0))
     # Locally valid alternative table at an unselected address.
-    expect('table',verify_lut,pub,prove(toggle(cols,0,1),st))
-    print('LUT A: all 16 addresses, 864 local flips and 6 folded negatives passed')
+    expect('table',verify_lut,pub,prove_lut(pub,toggle(cols,0,1),r))
+    # Openings with the wrong blinds.
+    lp = prove_lut(pub,cols,r)
+    ry = lp.ry.copy()
+    ry[0,0] += 1
+    expect('output',verify_lut,pub,replace(lp,ry=ry))
+    print('LUT A: all 16 addresses, 864 local flips and 7 folded negatives passed')
+
+def test_lut_hiding_and_leak(table):
+    cols,r,pub = lut_setup(table)
+    # The statement commitments are randomized. Under the old deterministic scheme a
+    # one-bit output was c_0 * a_0^-1; recommitting a guess now matches nothing.
+    zero = np.zeros((1,NB),np.int64)
+    for y in (0,1):
+        check(not np.array_equal(commit_cols([(y,)],zero)[0],pub[2][0]),'output commitment is deterministic')
+    check(not np.array_equal(commit_cols([table],blinds(1)),pub[0]),'table commitment is deterministic')
+    # LIMITATION, demonstrated: the raw folded witness reveals sum(alpha_t) * T.
+    lp = prove_lut(pub,cols,r)
+    verify_lut(pub,lp)
+    alpha = challenges(lut_digest(pub),lp.fold.C,lp.fold.Y,lp.fold.G)[2]
+    t = next(i for i,a in enumerate(alpha) if sum(a))
+    recovered = T(x // sum(alpha[t]) for x in lp.fold.Z[t][:16])
+    check(recovered==table,'leak demonstration')
+    print('LUT hiding: statement commitments are randomized; the raw folded witness still reveals the table')
 
 def phase(ct,sk):
     return T((v-z+Q//2)%Q-Q//2 for v,z in zip(ct[N:],mul(ct[:N],sk)))
@@ -446,7 +673,7 @@ def test_extra():
                 check((a//4+b//4+c//4+carry)%4==(total%16)//4,'carry')
     print('C127 two-prime GEMM and faults passed; 4096/4096 divisible carry cases')
 
-def test_verifier(job,states,W,pi):
+def test_verifier(job,states,W,pi,R):
     output = states[-1]
     st = statement(job,states,output)
     def change(name,a,b,x):
@@ -455,22 +682,29 @@ def test_verifier(job,states,W,pi):
     expect('V1',verify_fold,change('Y',0,0,10**6),st,M)
     expect('V2',verify_fold,change('G',1,0,pi.G[1][0]+1),st,M)
     expect('V3',verify_fold,change('Z',0,0,10**8),st,M)
+    big = pi.RZ.copy()
+    big[0,0] = 1 << 40
+    expect('V3',verify_fold,replace(pi,RZ=big),st,M)
     expect('V4',verify_fold,change('Z',0,0,pi.Z[0][0]+1),st,M)
+    off = pi.RZ.copy()
+    off[0,0] += 1
+    expect('V4',verify_fold,replace(pi,RZ=off),st,M)
     # Compile a coherent transcript with one false projection; V4 must still pass.
     altered = change('Y',0,0,pi.Y[0][0]+1)
-    seed = digest('proj-v1',st,pi.C)
-    alpha = int8('alpha',digest('fold-v1',seed,altered.Y,pi.G),K)
-    expect('V5',verify_fold,replace(altered,Z=fold(W,alpha)),st,M)
+    alpha = challenges(st,pi.C,altered.Y,pi.G)[2]
+    expect('V5',verify_fold,replace(altered,Z=fold(W,alpha),RZ=fold_blinds(R,alpha)),st,M)
     nonbit = edit(W,0,edit(W[0],0,2))
     expect('V6',verify_fold,prove(nonbit,st),st,M)
     expect('V7',verify_fold,prove(nonbit,st,0),st,M)
     expect('V4',verify,replace(job,nonce='unrelated'),states,output,pi)
     expect('boundary',verify,job,states,edit(output,0,output[0]^1),pi)
-    print('Independent V1-V7, job replay and output substitution negatives passed')
+    print('Independent V1-V7 (including blind range and opening), job replay and output substitution negatives passed')
 
 def main(sweep):
     import platform
     print(platform.python_version(), platform.machine(), 'K',K,'tau',TAU,'M',M,'bits',K*M)
+    ntt_self_test()
+    print(commitment_report())
     for x in range(Q):
         z,r = round_div(x,D)
         check(-D//2<=r<D//2 and x==D*z+r, 'rounding')
@@ -486,7 +720,8 @@ def main(sweep):
     states,W = execute(job)
     out = states[-1]
     t1 = perf_counter()
-    pi = prove(W,statement(job,states,out))
+    R = blinds(K)
+    pi = prove(W,statement(job,states,out),R=R)
     t2 = perf_counter()
     verify(job,states,out,pi)
     t3 = perf_counter()
@@ -496,8 +731,9 @@ def main(sweep):
     check(error<Q//8,'toy noise budget')
     print('64 chained CMUX passed; final phase max error',error)
     times = (t0,t1,t2,t3,t4)
-    print('ms execute/prove/verify/replay',*(round((b-a)*1000,2) for a,b in zip(times,times[1:])))
-    test_verifier(job,states,W,pi)
+    print('ms execute/prove/verify/replay (Python model, not a benchmark)',
+          *(round((b-a)*1000,2) for a,b in zip(times,times[1:])))
+    test_verifier(job,states,W,pi,R)
     faults = (('digits',0),('round',S*LEVELS*LOG_B),('round',S*BITS),
               ('link',S*(BITS+1)),('Freivalds',S*(2*BITS+1)),('switch',M-1))
     for i,(expected,j) in enumerate(faults):
@@ -515,6 +751,7 @@ def main(sweep):
     print(f'Both paths rejected 6/6 witness faults and {len(indices)}/{len(indices)} re-proved CMUX body faults')
     table = bits(0xCA53,16)
     test_lut(table)
+    test_lut_hiding_and_leak(table)
     encrypted_lookup(table)
     test_extra()
     print('PASS (functional fixtures only)')

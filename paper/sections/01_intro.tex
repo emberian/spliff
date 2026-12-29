@@ -1,84 +1,53 @@
 \section{Introduction}\label{sec:intro}
 
-A 64-bit word can hold one bit from each of 64 SHA-256 compressions. Can a prover check the circuit while its wires are still packed this way?
+\begin{figure*}[t]
+\centering
+\begin{tikzpicture}[font=\scriptsize\sffamily,
+  box/.style={draw=ink,rounded corners=2pt,fill=sea!6,text width=2.28cm,align=center,
+              minimum height=1.62cm,inner sep=3pt},
+  arr/.style={-{Stealth[length=4pt]},ink,thick},node distance=.34cm]
+ \node[box] (a) {\textbf{Compile}\\[1pt] circuit DAG to $(L,c)$;\\ wires $v=Lw+c$\\ over $\Z$};
+ \node[box,right=of a] (b) {\textbf{Bit-slice}\\[1pt] $K$ executions,\\ columns of $W$\\ in $64$-bit words};
+ \node[box,right=of b] (c) {\textbf{Commit, project}\\[1pt] $C=(I_B\otimes A_{\rm blk})W$\\ $Y=(I_B\otimes J_{\rm blk})W$\\ $G=V\tp V$ by popcount};
+ \node[box,right=of c] (d) {\textbf{Fold}\\[1pt] $Z=W\Alpha$ over $\Z$,\\ $\tau\le19$ columns,\\ checks (V1)--(V8)};
+ \node[box,right=of d] (e) {\textbf{Leaf}\\[1pt] quadratic sumcheck\\ over $\F_{p^3}$ and one\\ reverse-DAG pass};
+ \node[box,right=of e] (f) {\textbf{Close}\\[1pt] $\Ro$ cascade,\\ masked terminal;\\ proof ${<}$\,\factKiB\,KiB};
+ \foreach \u/\v in {a/b,b/c,c/d,d/e,e/f}\draw[arr] (\u)--(\v);
+ \node[below=2pt of b,ink!75] {machine words};
+ \node[below=2pt of c,ink!75] {machine words};
+ \node[below=2pt of d,ink!75] {8-bit challenges};
+ \node[below=2pt of e,ink!75] {height-$N$ field work};
+ \node[below=2pt of f,ink!75] {$\tau$ columns, not $K$};
+ \node[below=2pt of a,ink!75] {checked in Lean};
+\end{tikzpicture}
+\caption{The SPLIFF pipeline. Everything left of the leaf runs on bits and short integers; the only extension-field work of full trace height is one quadratic sumcheck over the $\tau$ folded columns. The outer cascade opens those $\tau$ integer columns, where a column-wise sumcheck opens $K$ columns with extension-field weights.}\label{fig:pipeline}
+\end{figure*}
 
-Many arithmetic proof systems begin by computing, for each gate, a residual $g(x)$ that vanishes on a valid trace. Over a field, the plain sum of the residuals can vanish even if individual residuals do not. A verifier therefore chooses a point $r$ and asks for a weighted sum such as
-\[
-  \sum_{x\in\B^m}\eqw(r,x)g(x)=0 .
-\]
-Here $\eqw$ is the multilinear extension of equality. Packed tables can delay the cost of random weighting in the early rounds. Eventually the prover must represent folded values at the precision of the challenge field.
+\subsection{The gate-sumcheck bottleneck}
 
-In a lattice proof this cost can dominate an already fast commitment. Ramakrishna reports up to 2.65\,MHz for Lattice Jolt on Zen~5 with 16 virtual CPUs. The shared front-end sumchecks account for most of the time across commitment choices \cite[Secs.~5.1, 6.3]{kestrel}. The arithmetic includes extension-field work over $\F_{q^2}$. We ask which of those field operations the gate relation itself requires.
+Lattice- and hash-based succinct arguments prove a Boolean computation by committing to its trace and then showing that every gate holds. The linear part of that task is cheap: commitments, openings and wiring checks are sums. The nonlinear part is expensive. A product gate $z=xy$, or the Booleanity constraint $x(x-1)=0$ it rests on, is degree two, and the standard tool for a batch of degree-two constraints is a sumcheck over an extension field large enough for soundness. Each of its twenty-five to thirty rounds sweeps a table as tall as the trace and multiplies elements several machine words wide. The trace itself consists of single bits. A SHA-256 compression has 27,648 of them, and a prover that packs one bit from each of 64 compressions into a machine word can evaluate 64 gates with one \texttt{AND}; the sumcheck then unpacks every bit into a field element and gives that advantage back.
 
-\lead{A different order of operations.}
-Over the integers a wire value $z$ satisfies $z(z-1)\geq 0$. Suppose all the validity conditions of a circuit can be expressed by asking whether a list of affine forms consists of bits. Stack their values in $V$, with one column per chunk. For each column $v$, it suffices to check $\langle v,v\rangle=\langle\one,v\rangle$. Thus a word of 64 packed evaluations can contribute directly, by AND and population count, to the small matrix $G=V\tp V$. We perform the contraction along the long dimension while both operands are still binary.
+Two lines of work reduce this cost. Binary-field and hash-based systems keep the witness small, and FastBool~\cite{fast} computes the first sumcheck rounds from packed Hamming distances. Lattice folding schemes in the line of LaBRADOR~\cite{lab} replace many witnesses by one short combination. Both still carry an extension-field sumcheck through the gate layer, and when the result is opened under a commitment the opening inherits one extension-field weight per folded column.
 
-For $K$ columns the prover commits to the stored bits and fixes $G$ before the verifier samples $\Alpha\in\Z^{K\times\tau}$. Each of the $\tau$ columns specifies a short linear combination of the original $K$ columns. The verifier checks all pairwise products of the combinations at once, requiring
-\begin{equation}\label{eq:headline}
- (V\Alpha)\tp(V\Alpha)=\Alpha\tp G\Alpha.
-\end{equation}
-Why does this test gate validity? The prover must also equate the diagonal of $G$ to the column sums of $V$. If $G$ is correct, each difference is precisely a sum of nonnegative integer defects. Without this linear check even an invalid trace satisfies \eqref{eq:headline} with its true Gram matrix. A commitment and a pre-fold projection allow the security argument to recover \emph{integer} columns. The verifier must also tie the folded values to the declared circuit and its public ports.
+\subsection{Overview of SPLIFF}
 
-\begin{table}[t]
-\caption{Warm raw proving on 16,384 SHA compressions, 65,536 SIMON permutations or the stated signature task. GPU times include host work. The first group includes serialization. Signature clocks end at the in-memory proof fields.}\label{tab:head}
-\centering\small
-\begin{tabularx}{\columnwidth}{@{}Yrr@{}}
-\toprule
-Engine and workload & ms & Instances/s\\\midrule
-M2 Max Metal, SHA &107.997&151,707\\
-M2 Max Metal, SIMON &143.264&457,450\\
-890M + Zen 5, SHA &261.77&62,589\\
-890M + Zen 5, SIMON &316.78&206,879\\
-890M + XDNA 2, SHA &530.99&\textemdash\\
-890M + XDNA 2, SIMON &628.38&\textemdash\\
-T4 CUDA B4, SHA &40.34&406,155\\
-T4 CUDA B4, SIMON &52.67&1,244,251\\\midrule
-M2 Max, SLH-DSA (64) &2,605.12&24.57\\
-M2 Max, XMSS-BLAKE3 &2,040.58&637.07\\
-M2 Max, XMSS-SHA256 &3,418.70&380.26\\
-\bottomrule
-\end{tabularx}
-\src{Consecutive Apple trials, rotating AMD schedules, tiled NPU runs and native CUDA trials in \cref{sec:hardware}. The M2 Max signature rates count 64 SLH-DSA or 1,300 leanXMSS tasks per batch on Metal 4 (\cref{sec:sigs}).}
-\end{table}
+SPLIFF removes the extension field from the gate layer. It rests on an observation of Williams and Xi~\cite{wx}: over the integers the defect $b(z)=z(z-1)$ is nonnegative and vanishes exactly on bits, so defects cannot cancel one another, and a circuit whose remaining wires are affine in its stored bits is satisfied exactly when one quadratic form vanishes. Writing $v$ for the vector of all $N$ wire expressions of one execution, that condition is the sphere equation $\langle v,v\rangle=\langle\one,v\rangle$. For $K$ executions the prover needs only the $K\times K$ Gram matrix $G=V\tp V$ of the wire matrix, and each entry of $G$ is a population count of the \texttt{AND} of two bit-packed columns. \Cref{fig:pipeline} shows the resulting pipeline.
 
-\subsection{Contributions and scope}
+\lead{Fold.}
+The prover commits to the stored bits $W$ with a public linear map, receives a random projection $J$, sends the projected columns and $G$, receives $\tau$ short integer combinations of the $K$ columns collected in $\Alpha\in[-127,127]^{K\times\tau}$, and opens $Z=W\Alpha$. The verifier compares $(V\Alpha)\tp(V\Alpha)$ with $\Alpha\tp G\Alpha$ and ties $\diag(G)$ to the column sums of $V$. This is LaBRADOR's commit, project and amortize flow~\cite{lab} with three changes: challenges are scalars in $\Z$, the $\tau$ responses are sent in parallel, and the whole Gram matrix is tested by one probabilistic identity whose source entries are computed on packed bits. Three ingredients carry the security argument. The quadratic identity alone would accept an invalid trace sent with its true Gram matrix; the linear tie places each recovered column on the sphere; and the projection shows that a rational column recovered from two responses is integral.
 
-Three choices determine what the verifier learns and how much work it performs.
+\lead{Closure.}
+The fold leaves $\tau$ integer columns of trace height. A quadratic sumcheck over $\F_{p^3}$, $p=2^{61}-1$, reduces the folded Gram identity to two evaluations of the folded wire matrix, and one reverse pass over the circuit DAG turns those into a linear functional of $Z$. An outer cascade of commit-before-sumcheck hops over the small ring $\Ro$ then opens that functional. The first hop is where the design pays off: it opens $\tau\le19$ columns with integer weights, where a protocol that keeps its column variables inside the sumcheck must open all $K$ columns under extension-field weights.
 
-\lead{Which values must be committed?}
-The compiler stores carries and reconstructs other wires as affine forms. In a five-operand addition one carry travels two positions. Two rows per position then certify all three output digits. We account for 27,648 stored bits and as many rows in a SHA-256 compression, including the effect of arbitrary fan-out (\cref{sec:arith}).
+\subsection{Contributions}
 
-\lead{Which randomness protects which claim?}
-The first challenge tests integer representatives. The second tests the Gram matrix. With a 255-element alphabet, the joint bound for the Gram test and repeated row challenges reaches $2^{-128}$ at width 17 for 64 columns and 18 for 256 columns. The off-diagonal equations are essential to this bound (\cref{sec:fold}). In Lean, an accepting byte string, suitable row forks and reference openings yield satisfying Boolean inputs or an explicit collision, projection or Gram event. We give separate arguments for uniform binary and dense binomial projections. Neither argument supplies a tail bound for the two-level map used in the hardware trials (\cref{sec:projection,sec:strict,sec:lean}).
+\begin{enumerate}[label=\textcolor{sea}{\bfseries\arabic*.}]
+\item \textbf{Positive-cone arithmetization (\cref{sec:arith}).} Topological pruning of input checks, a one-row full adder and a two-row five-input skip adder give 27,648 stored bits and equally many rows per SHA-256 compression (\cref{tab:sha}). Radix-$2^{16}$ polynomial carries handle 256- and 384-bit multiplication, and static tables, a memory-checking bus and a 65,536-row byte-pair table tied by a fractional-sum argument cover virtual machines. Every stage-one operation is homogeneous over bits, so all-zero bit planes are skipped without changing the proof.
+\item \textbf{A coupled Gram test and its extraction (\cref{sec:fold}).} \Cref{thm:gram} bounds all cross terms of the folded Gram identity together, saving one response column at $s=255$ (\cref{tab:tau}). \Cref{thm:lift} gives deterministic recovery from an anchor and $K$ forks. \Cref{lem:fraction} clears rational denominators with dense $\binlaw$ rows and no norm slack, and \cref{thm:knowledge} assembles an interactive knowledge-soundness bound with explicit Module-SIS reductions. Sharing one 65,536-row block of key and projection raises the Core-SVP estimate for the uniqueness radius at rank seven to BKZ-1275 (\cref{tab:strict}).
+\item \textbf{A succinct masked closure (\cref{sec:closure}).} We specify the $\F_{p^3}$ leaf, factored reverse-DAG adjoints, the $\Ro$ cascade with range-bounded cross-field quotients, implicit terminal masking over partially splitting rings, the blinding ranks, sumcheck masks and Gaussian widths that honest-verifier zero knowledge requires, the Fiat--Shamir binding order, and folding of heterogeneous circuit DAGs under one key.
+\item \textbf{Mechanization (\cref{sec:lean}).} Two Lean~4.37.1 libraries check the compiler end to end for three transparent circuits, the counting core of \cref{thm:gram,thm:knowledge}, a finite extraction game, and the algebra of the leaf, cascade, masking and DAG layers. \Cref{tab:gap} states which obligations they do not cover.
+\item \textbf{Implementation and evaluation (\cref{sec:hardware,sec:apps}).} Provers for CUDA, Vulkan, Metal and AVX-512 produce zero-replay proofs under \factKiB\,KiB that a CPU verifies in under 10\,ms at the median. SPLIFF outpaces a FastBool-style baseline in all eight workload and arity pairs on each of three GPUs and on a CPU alone (\cref{tab:cuda,tab:vulkan,tab:cpu}), while the baseline keeps the faster front end on raw openings at $K=256$ (\cref{tab:fair}). Case studies cover post-quantum signature aggregation, virtual machines and mainnet block captures, integer-model inference, optimization certificates, threshold delegation and a shielded-pool cost model.
+\end{enumerate}
 
-\lead{Who evaluates the folded circuit?}
-The public receipts in \cref{tab:head} disclose the signed folded witness $W'=W\Alpha$, where $W$ collects the stored columns. We call this opening a \emph{raw leaf}. At the smaller SHA batch the witness occupies 60.75\,MiB. The verifier reads it in full. Beyond the two challenges of the fold, a quadratic reduction takes 21 rounds for this batch (\cref{sec:leaf}). A simulator for one masked response addresses only part of the privacy problem (\cref{sec:zk}).
-
-The distinction matters in practice. In the matched Metal experiment on SHA-256, packed unweighted sumcheck takes 124.44\,ms and Gram folding takes 202.79\,ms. Folding saves seven sequential challenges. The 107.997\,ms in \cref{tab:head} comes from a separate series of consecutive proofs. We use the matched comparison to isolate the choice of reduction (\cref{sec:ablation}). The mechanization also covers arithmetic used outside the hash circuits, including polynomial carries, optimality certificates and the recombination of secret shares (\cref{tab:red}). The experiments vary the machine schedule, the statement and the work delegated to the receiver (\cref{sec:hardware,sec:apps}).
-
-\subsection{Relation to prior work}
-
-\lead{Integer Booleanity.}
-The use of an unweighted sum to check bits over the integers builds on the inner-product and norm techniques of Lyubashevsky, Nguyen and Plan\c con (LNP22) \cite{lnp,fast}. A range argument lets an inner product proved modulo an integer be interpreted over $\Z$. Dao's FastBool combines structured modular projections with unweighted Booleanity and packed sumcheck. Pairwise Hamming distances support its early rounds \cite{fast}. For bits $x_i$, coefficients $a_i$ and $s=\sum_i a_i$, expansion gives
-\[
- \Big(\sum_i a_i x_i\Big)\Big(\sum_i a_i x_i-s\Big)
- =-\sum_{i<j}a_i a_j(x_i\oplus x_j).
-\]
-The appearance of $s$ foreshadows the folded constant in our affine map. A virtual XOR still needs a parity carry unless another gate supplies it.
-
-Williams and Xi encode a deterministic chunk as a nonnegative quadratic with parity-based NAND, a square-root lookup, address and endpoint ties, and a matrix of pairwise chunk products \cite[Secs.~3.2--3.4]{wx}. Complementing the NAND output gives the AND row below. The same parity argument gives a full adder. Our contribution here is the specific carry schedule and its use in a committed, scalar, packed implementation.
-
-Their commitment-free Merlin--Arthur construction has a different cost model. For superpolynomial time $T$ and space $T^{o(1)}$, its simplified regime has $T^{3/4+o(1)}$ communication and verification. The message can include configurations and expensive table entries. The verifier can reconstruct light entries by replay. A transferable commitment-based receipt replaces that access pattern with a binding and opening obligation.
-
-There is also a finite-size issue. In the Viderman-style line test \cite{vid,wx}, write $L_c$ for code length and $\delta$ for the relative distance parameter. The distance multiplier and the resulting lower bound on rejection in the trace test of Williams and Xi are
-\[
- \kappa_r=\frac{4(2r)^8}{\delta^{7r}},
- \qquad \lambda=\frac{\delta^{2m}}{4L_c^2\kappa_{2m}}.
-\]
-For scale, substituting $m=2$, $\delta=1/2$ and $L_c=256$ gives $\lambda=2^{-76}\approx1.32\cdot10^{-23}$. This illustrative substitution in the bound makes no assertion about achievable code parameters or observed rejection. The $\delta^{7r}$ dependence makes an asymptotically useful guarantee weak at small sizes. It places no lower bound on the cost of \emph{every} tensor test.
-
-\lead{Folding and commitments.}
-LaBRADOR commits to symmetric pairwise products and linear terms, including commitments to commitments \cite{lab}. Symphony already combines high arity, low-norm challenges, projection and streaming \cite{symph}. Its compiler can avoid embedding Fiat--Shamir hashes in the statements being proved. Our fixed-key batching in \cref{sec:closure} addresses a different cost, namely repeated evaluation of the same public matrix. SALSAA integrates norm and sumcheck claims \cite{salsaa}, while RoKoko uses committed cross terms for split-and-fold \cite{rokoko}. Kestrel supplies the closest projection, centered modular reset, flat Ajtai commitment and tucked two-tier opening machinery \cite{kestrel}. Our use of two roots preserves the order in which a different pair of objects must be bound. The quadratic reduction in \cref{sec:leaf} converts \eqref{eq:headline} into two terminal linear evaluations that require authentication.
-
-\lead{Comparators.}
-Flock specializes a hash-based proof to batched Boolean R1CS with optimized zero and linear checks \cite{flock}. Binary Jolt instead proves RISC-V over binary fields \cite{bj}. Hotwire links unordered tables by one-hot pointers \cite{hot}. ZoltraaK organizes branching as calls between recursive constraint systems \cite{zol}. FlashProve proves inference against a committed model \cite{flash}. These systems illuminate different costs. Matching a hash, an instruction count or a matrix shape alone leaves disclosure, memory semantics, proof size and verifier work unspecified. We therefore use matched experiments within one implementation for causal comparisons.
+\lead{Scope.}
+\Cref{thm:knowledge} is a classical interactive statement for the fold with a raw opening of $Z$. The measured compact proofs add an outer commitment whose 128-coefficient native-field image is smaller than the strict profile, and neither that wire nor the larger $\Ro$ profile has an end-to-end proof of knowledge soundness or zero knowledge for the composed protocol. \Cref{sec:hardware} keeps the two parameter profiles apart, and \cref{sec:apps} reports for each application which statement its verifier checks.

@@ -42,8 +42,9 @@ static U256 mapping(Dag &d, const U256 &addr, const U256 &slot) {
 }
 // Symbolically execute the deployed WETH9 happy path. Control-flow decisions
 // at JUMPI become constraints, and static addresses must be literal wires.
-// Price only distinct cold, clean nonzero slots set to other nonzero values.
-static void frame(Dag &d, bool core) {
+// Price distinct cold, clean, initially nonzero slots before any transaction
+// refund. A transfer may empty the caller or wrap the recipient to zero.
+static void frame(Dag &d) {
     CHECK(weth.size() == 3124);
     auto caller = d.wide(0), to = d.wide(4), amount = d.wide(8), value = d.wide(12);
     for (auto ptr : {&caller, &to}) {
@@ -54,8 +55,11 @@ static void frame(Dag &d, bool core) {
         a[2] = Dag::mask(a[2], 0xffffffff);
     }
     auto ka = d.wide(44), kb = d.wide(48);
+    // The bytecode reads the caller twice. Both reads use this same key.
+    d.same(mapping(d, caller, Dag::lit(3)), ka);
+    d.same(mapping(d, to, Dag::lit(3)), kb);
     d.same(d.equal(ka, kb), 0);
-    for (int p : {8, 52, 56, 60, 64})
+    for (int p : {8, 52, 56})
         d.same(d.equal(d.wide(p), {}), 0);
     Word selector = d.input(16);
     d.same(Dag::shifted(selector, 2, 32), Word{});
@@ -128,16 +132,24 @@ static void frame(Dag &d, bool core) {
         case 0x03: {
             auto x = pop(), y = pop();
             gas += 3;
+            // EVM arithmetic is modulo 2^256. The bytecode's JUMPI
+            // already guards the caller's balance before subtraction.
             if (fixed(x) && fixed(y)) {
-                auto l = indexOf(x), r = indexOf(y);
-                CHECK(op == 1 ? l + r >= l : l >= r);
-                push(Dag::lit(op == 1 ? l + r : l - r));
-            } else {
-                Bit overflow;
-                auto z = op == 1 ? d.u256_add(x, y, &overflow) : d.u256_sub(x, y, &overflow);
-                d.same(overflow, 0);
-                push(z);
-            }
+                Addr result{};
+                u64 carry = op == 3;
+                for (int j = 0; j < 4; ++j) {
+                    u64 a = 0, b = 0;
+                    for (int k = 0; k < 64; ++k) {
+                        a |= u64(x[j][k]) << k;
+                        b |= u64(y[j][k]) << k;
+                    }
+                    u128 sum = u128(a) + (op == 3 ? ~b : b) + carry;
+                    result[j] = u64(sum);
+                    carry = sum >> 64;
+                }
+                push(literal(result));
+            } else
+                push(op == 1 ? d.u256_add(x, y) : d.u256_sub(x, y));
             break;
         }
         case 4: {
@@ -180,10 +192,7 @@ static void frame(Dag &d, bool core) {
             CHECK(!off && len == 64 && mem.at(32) == Dag::lit(3));
             bool recipient = hashes == 2;
             CHECK(mem.at(0) == (recipient ? to : caller));
-            auto key = recipient ? kb : ka;
-            if (!core && hashes != 1)
-                d.same(mapping(d, mem.at(0), mem.at(32)), key);
-            push(key);
+            push(recipient ? kb : ka);
             hashes++;
             gas += 42;
             break;

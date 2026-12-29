@@ -46,7 +46,10 @@ for k,test,*vals in parse(gpu,'MICRO'):
 wires={k+m:(int(n),h,int(bits.split('=')[1])) for k,m,n,h,bits in parse(gpu,'WIRE')}
 assert len(wires)==8
 assert len(parse(gpu,'TRACE'))==4
-assert len(parse(gpu,'SCHOOL'))==5 and sum(int(s[2]) for s in parse(gpu,'SCHOOL'))==5*524288
+schools = parse(gpu, 'SCHOOL')
+assert len(schools) == 5
+rank = int(schools[0][2]) // (2 * 256 * 256)
+assert rank in (7, 8) and all(int(s[2]) == rank * 2 * 256 * 256 for s in schools)
 assert len(parse(gpu,'CROSS'))==8 and len(parse(gpu,'PROJECTION'))==len(parse(gpu,'GRAM'))==4
 if full:
     for k,m,n,h in parse(cpu,'READ'):
@@ -93,7 +96,8 @@ for k,(name,bits,n) in shapes.items():
         key=k+m
         size,h,rounds=wires[key]
         assert rounds==(M-1).bit_length()
-        assert size==36*M+72*rounds+48+2*256**2*4+(2048 if m=='A' else 1536)*256*4
+        width = 2 * rank * 256 if m == 'A' else 1536
+        assert size == 36*M + 72*rounds + 48 + 2*256**2*4 + width*256*4
         row=[name,m]
         run,ng=series(gpu,'RUN',k,m)
         rate=bits*1000/metric(run['total'])
@@ -111,7 +115,7 @@ for k,(name,bits,n) in shapes.items():
         _,_,elapsed,free=next(z for z in parse(gpu,'SETUP') if z[:2]==[k,m])
         setup.append(row+[f'{float(elapsed):,.1f}',f'{int(free.split("=")[1]):,}'])
 
-        entry=dict(gram=gram_winner,b4_tile=int(best_tile) if m=="A" else None,count=bits,bits_per_instance=n,rows=M,rounds=rounds,wire_bytes=size,wire_fingerprint=h,gpu_ms=run,gpu_trials=ng,operations_per_second=rate)
+        entry=dict(rank=rank,gram=gram_winner,b4_tile=int(best_tile) if m=="A" else None,count=bits,bits_per_instance=n,rows=M,rounds=rounds,wire_bytes=size,wire_fingerprint=h,gpu_ms=run,gpu_trials=ng,operations_per_second=rate)
         if second:
             entry['reference_ms']=old
         summary.append(row+[span(run['total']),f"{rate:,.0f}",span(run['throughW']),f"{size:,}"])

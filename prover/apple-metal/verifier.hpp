@@ -19,12 +19,16 @@ static bool validateRanges(const Shape &s, const Proof &p) {
             if (p.c[col * 2048 + i] >= P[i / 1024])
                 return false;
     }
-    // Component bound implies the specified squared column bound.
-    int peak = 0;
-    for (size_t i = 0; i < p.z.n; i++)
-        peak = std::max(peak, std::abs(int(p.z[i])));
-    if (peak > 32512)
-        return false;
+    i128 squared[T] = {};
+    for (size_t i = 0; i < p.z.n; ++i) {
+        i64 x = p.z[i];
+        if (std::abs(x) > K * 127)
+            return false;
+        squared[i % T] += x * x;
+    }
+    for (auto norm : squared)
+        if (norm > i128(s.m) * K * K * 127 * 127)
+            return false;
     return true;
 }
 static bool checkCommit(const Key &key, const Proof &p, const Fold &fold) {
@@ -49,6 +53,7 @@ static bool checkCommit(const Key &key, const Proof &p, const Fold &fold) {
                     x %= mod;
         }
         for (int j = 0; j < 1024; j++) {
+            acc[j] %= mod;
             i64 rhs = 0;
             for (int c = 0; c < K; c++)
                 rhs += i64(p.c[c * 2048 + i * 1024 + j]) * fold.alpha[c * T + t];
@@ -193,12 +198,12 @@ struct Verifier {
         tr.bindYG(p, f);
         Mixer mix = tr.bindZ(p);
         Target goal(p, f);
-        F r[22] = {};
-        if (!verifyRounds(p, tr, mix, goal, r))
+        std::vector<F> r(s.bits);
+        if (!verifyRounds(p, tr, mix, goal, r.data()))
             return "sumcheck";
         double a = ms();
         PublicFold io(s, f);
-        if (!(transposeTie(dag, mix, r, goal, io, p.z.p) == p.end))
+        if (!(transposeTie(dag, mix, r.data(), goal, io, p.z.p) == p.end))
             return "transpose";
         double b = ms();
         if (!checkCommit(key, p, f))

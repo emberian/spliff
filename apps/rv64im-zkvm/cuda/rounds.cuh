@@ -1,0 +1,140 @@
+#pragma once
+FN Pair interp(Pair a, Pair b, F r) {
+    return {a.x + (b.x - a.x) * r, a.y + (b.y - a.y) * r};
+}
+FN Round term(Pair a, Pair b) {
+    return {a.x * a.y, b.x * b.y, (b.x - a.x) * (b.y - a.y)};
+}
+FN void reduce(Round v, Round *dst) {
+    __shared__ Round parts[4];
+    auto a = warpSum(v);
+    if (threadIdx.x % 32 == 0)
+        parts[threadIdx.x / 32] = a;
+    __syncthreads();
+    if (!threadIdx.x)
+        *dst = parts[0] + parts[1] + parts[2] + parts[3];
+}
+ENTRY leaf_reduce(const Pair *src, Round *out, uint4 c) {
+    Round p{};
+    for (W i = blockIdx.x * 512 + threadIdx.x; i < min(c.x, blockIdx.x * 512 + 512); i += 128)
+        p = p + term(src[2 * i], src[2 * i + 1]);
+    reduce(p, out + blockIdx.x);
+}
+ENTRY rv_linear_first(const Pair *q, const short *x, Round *out, uint4 c) {
+    W i = IDX + c.w * 128;
+    Round p{};
+    if (i < c.x / 2) {
+        int a = x[2 * i], b = x[2 * i + 1];
+        p = {q[i].x * residue(a), q[i].y * residue(b), (q[i].y - q[i].x) * residue(b - a)};
+    }
+    reduce(p, out + c.w + blockIdx.x);
+}
+ENTRY rv_linear_second(Pair *q, const short *x, const F *r, Round *out, uint4 c) {
+    W i = (IDX + c.w * 128) * 2;
+    Pair a[2] = {};
+    if (i < c.x / 2) {
+        for (int j = 0; j < 2; j++) {
+            Pair b = q[i + j];
+            int u = x[2 * (i + j)], v = x[2 * (i + j) + 1];
+            a[j] = {b.x + (b.y - b.x) * r[0], F{residue(u), 0, 0} + r[0] * residue(v - u)};
+            q[i + j] = a[j];
+        }
+    }
+    reduce(term(a[0], a[1]), out + c.w + blockIdx.x);
+}
+ENTRY rv_next(const Pair *src, Pair *dst, const F *r, Round *out, uint4 c) {
+    W i = (IDX + c.w * 128) * 4;
+    Pair a{}, b{};
+    if (i < c.x) {
+        dst[i / 2] = a = interp(src[i], i + 1 < c.x ? src[i + 1] : Pair{}, *r);
+        if (i + 2 < c.x)
+            dst[i / 2 + 1] = b = interp(src[i + 2], i + 3 < c.x ? src[i + 3] : Pair{}, *r);
+    }
+    reduce(term(a, b), out + c.w + blockIdx.x);
+}
+ENTRY rv_combine(const Round *p, Round *out, uint4 c) {
+    reduce(IDX < c.x ? p[IDX] : Round{}, out + blockIdx.x);
+}
+ENTRY rv_image_weights(const F *row, const F *block, F *out, uint4 c) {
+    W i = IDX;
+    F v = row[i % c.x] * block[i / c.x];
+    if(!c.w) v = F{} - v;
+    for (W j = 0; j < c.y; j++) {
+        out[c.z + (i / 64 * c.y + j) * 64 + i % 64] = v;
+        v = {radix(v.a, 16), radix(v.b, 16), radix(v.c, 16)};
+    }
+}
+ENTRY rv_fraction(Pair *tree, uint4 c) {
+    W j = IDX + c.x;
+    if (IDX >= c.x)
+        return;
+    auto a = tree[2 * j], b = tree[2 * j + 1];
+    tree[j] = {a.x * b.y + a.y * b.x, a.y * b.y};
+}
+ENTRY rv_equal(const F *lo, const F *hi, F *dst, uint4 c) {
+    if (IDX < c.x)
+        dst[IDX] = lo[IDX % c.y] * hi[IDX / c.y];
+}
+FN F gate(Pair a, Pair b, F rho) {
+    return a.x * b.y + (b.x + rho * b.y) * a.y;
+}
+ENTRY rv_cubic(const Pair *src, const F *eq, F *out, const F *rho, uint4 c) {
+    F z[2] = {};
+    for (W i = blockIdx.x * 512 + threadIdx.x; i < min(c.x, blockIdx.x * 512 + 512); i += 128) {
+        auto p = src + c.y + 4 * i;
+        Pair a = p[0], b = p[1], da{p[2].x - a.x, p[2].y - a.y}, db{p[3].x - b.x, p[3].y - b.y};
+        F weight = eq[2 * i] + eq[2 * i + 1];
+        z[0] = z[0] + gate(a, b, *rho) * weight;
+        z[1] = z[1] + gate(da, db, *rho) * weight;
+    }
+    __shared__ F tmp[8];
+    for (int j = 0; j < 2; j++) {
+        F v = warpSum(z[j]);
+        if (threadIdx.x % 32 == 0)
+            tmp[2 * (threadIdx.x / 32) + j] = v;
+    }
+    __syncthreads();
+    int j = threadIdx.x;
+    if (j < 2)
+        out[2 * blockIdx.x + j] = tmp[j] + tmp[2 + j] + tmp[4 + j] + tmp[6 + j];
+}
+ENTRY rv_gkr_fold(const Pair *src, const F *eq, Pair *out, F *weights, const F *r, uint4 c) {
+    W i = IDX;
+    if (i >= c.x)
+        return;
+    weights[i] = eq[2 * i] + (eq[2 * i + 1] - eq[2 * i]) * r[0];
+    auto p = src + c.y + 4 * i;
+    for (int k = 0; k < 2; k++)
+        out[2 * i + k] = interp(p[k], p[k + 2], *r);
+}
+ENTRY rv_contract(const short *v, const Pair *mix, const Pair *bias, Pair *dst, uint4 c) {
+    W i = c.w + IDX;
+    Dot x{}, y{};
+    for (int k = 0; k < T; k++) {
+        int value = v[i * T + k] + 32512;
+        x.mac(mix[k].x, value);
+        y.mac(mix[k].y, value);
+    }
+    dst[i] = {x.sum() - bias->x, y.sum() - bias->y};
+}
+ENTRY narrow(const int *v, short *z, uint4 c) {
+    W i = IDX;
+    if (i < c.x)
+        for (int k = 0; k < T; k++)
+            z[i * T + k] = short(v[k * c.y + i]);
+}
+ENTRY rv_hom(const Z *key,const Z *ch,const F *bias,const Z *tw,F *q,uint4 c) {
+    W i=IDX/32,l=IDX%32;
+    if(i>=c.z) return;
+    Z f=bar(ch[i/c.x*32+l]),a[3];
+    for(int j=0;j<3;j++)
+        a[j]=fft<true>(times(f,key[(3*(i%c.x)+j)*32+l]),tw,l);
+    for(int j=0;j<2;j++) {
+        F v=j?F{a[0].y,a[1].y,a[2].y}:F{a[0].x,a[1].x,a[2].x};
+        v=((j|l)?F{}:bias[i])-v;
+        for(W k=0;k<c.w;k++){
+            q[c.y+(i*c.w+k)*64+l+j*32]=v;
+            v={radix(v.a,16),radix(v.b,16),radix(v.c,16)};
+        }
+    }
+}

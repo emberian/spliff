@@ -53,7 +53,7 @@ python3 prover/circuit-certificate/certify_circuits.py
 |---|---|
 | macOS ARM64 NEON + Metal 4 (`SHA-256` & `SIMON-128`) | `make -C prover/apple-metal reproduce` |
 | Constant-memory (`38.8 MiB` across `7.25B` bits) streaming prover | `make -C prover/streaming-low-ram bench` |
-| Matched 3-way ablation (`DirectBatch-Fq3` vs `FastBool` vs `SPLIFF`) | `bash prover/ablation/reproduce.sh` |
+| Matched ablation (`ZK-FastBool` vs `ZK-SPLIFF` on one statement and one key set) | `make -C prover/ablation reproduce` |
 | Linux `Zen 5 AVX-512` / `Vulkan 1.4` / `AMD XDNA 2 NPU` | `make -C prover/linux-avx512-vulkan-xdna2 compare` |
 | NVIDIA CUDA Tensor Cores (`BMMA` + LUT-`B4`) | `make -C prover/cuda-tensorcore reproduce ARCH=75` |
 | Compile 29-page manuscript (`TeX Live` + `latexmk`) | `(cd paper && latexmk -pdf -halt-on-error main.tex)` |

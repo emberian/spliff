@@ -1,6 +1,7 @@
 #pragma once
-#include "trace.hpp"
-
+// Source fixture extracted by circuit-certificate/certify_circuits.py.
+// The live SHA proof uses ConeDesc::adjoint_fp3_split.
+#if 0
 // Schedule the reference affine DAG as a streaming transducer. A row
 // consumes its W' line, runs the newly available operations, and emits V'.
 // Reuse a register only after the last read, including output checks.
@@ -127,77 +128,5 @@ struct Affine {
     }
 };
 
-// Transpose taken once for all stripes. Keep only the adjoints used by
-// the final inner product, then accumulate lane weights during replay.
-struct Tie {
-    const Mixer &mix;
-    vector<F> lane, w, pub;
-    Pair total{};
-    Tie(const Dimensions &s, const Mixer &m, const F *r, const Target &goal) : mix(m) {
-        Dag d(s.sim);
-        circuit(d, s.sim);
-        int low = std::countr_zero(unsigned(s.lanes));
-        lane = eq(r, low);
-        auto row = eq(r + low, s.bits - low);
-        vector<F> adj(d.size());
-        for (int i = 0; i < d.n; i++)
-            adj[d.v[i]] = adj[d.v[i]] + row[i];
-        for (int i = int(d.ops.size()) - 1; i >= 0; i--) {
-            auto &o = d.ops[i];
-            F x = adj[d.base + i];
-            for (int k = 0; k < o.count; k++) {
-                auto &a = adj[o.src[k]];
-                a = a + x.times(o.scale[k]);
-            }
-        }
-        total = mix.dot(goal.sigma) * adj[1];
-        w.assign(adj.begin() + d.wbase, adj.begin() + d.base);
-        if (d.sim)
-            pub.assign(adj.begin() + 2, adj.begin() + d.wbase);
-    }
-    void update(int l, int i, int rows, const i16 *z, bool isPublic = false) {
-        auto &weights = isPublic ? pub : w;
-        constexpr int group = 8 * Slice;
-        array<Pair, Tile / group> part{};
-        CHECK(rows <= Tile && rows % group == 0);
-        par(rows / group, [&](int b) {
-            Pair acc{};
-            for (int j = b * group; j < (b + 1) * group; j += Slice) {
-                Pair x{};
-                for (int k = 0; k < Slice; k++)
-                    x = x + mix.dot(z + (j + k) * T) * lane[l * Slice + k];
-                acc = acc + x * weights[(i + j) / Slice];
-            }
-            part[b] = acc;
-        });
-        for (int b = 0; b < rows / group; b++)
-            total = total + part[b];
-    }
-};
-
-static void foldBits(const Fold &fold, const u64 *bits, int n, i16 *out) {
-    // [column][bit] 64-lane words -> [bit][lane][challenge].
-    par(n, [&](int j) {
-        i16 *dst = out + j * Slice * T;
-        std::fill_n(dst, Slice * T, 0);
-        for (int c = 0; c < K; c++) {
-            u64 mask = bits[c * n + j];
-            while (mask) {
-                int k = std::countr_zero(mask);
-                mask &= mask - 1;
-                for (int t = 0; t < T; t++)
-                    dst[k * T + t] += fold.alpha[c * T + t];
-            }
-        }
-    });
-}
-static void simonInputs(const Dimensions &s, const Fold &fold, int l, i16 *out) {
-    vector<u64> data(K * s.inputs);
-    par(K, [&](int c) {
-        u64 buf[128 * 4];
-        inputSeed(c).get(buf, sizeof buf);
-        for (int i = 0; i < s.inputs; i++)
-            data[c * s.inputs + i] = buf[i * s.words + l];
-    });
-    foldBits(fold, data.data(), s.inputs, out);
-}
+// Transpose taken by the library.
+#endif

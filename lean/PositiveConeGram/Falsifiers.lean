@@ -531,4 +531,163 @@ theorem tooth4_composite_rns_12289_coprimality_failure :
     · intro j _; dsimp only; decide
     · intro j1 _ j2 _; dsimp only; decide
 
+/-! ## 5. Tooth 7 — 1-Sparse `w = θ · e_0` Projection Bypass When `B_proj ≥ √R · θ` -/
+
+/-- 1-sparse integer vector `w = t · e_0` (`w 0 = t`, `w i = 0` for `i ≥ 1`). -/
+def sparseCoord0Vec (t : Int) : Vec :=
+  fun i => if i = 0 then t else 0
+
+private theorem sq_sparseCoord0Vec (t : Int) :
+    ∀ m : Nat, sq (m + 1) (sparseCoord0Vec t) = t * t
+  | 0 => by simp [sq, sumR, sparseCoord0Vec]
+  | n + 1 => by
+    have ih := sq_sparseCoord0Vec t n
+    change sq (n + 1) (sparseCoord0Vec t) +
+      sparseCoord0Vec t (n + 1) * sparseCoord0Vec t (n + 1) = t * t
+    rw [ih]
+    simp [sparseCoord0Vec]
+
+private theorem ip_sparseCoord0Vec (t : Int) (j : Vec) :
+    ∀ m : Nat, ip (m + 1) j (sparseCoord0Vec t) = j 0 * t
+  | 0 => by simp [ip, sumR, sparseCoord0Vec]
+  | n + 1 => by
+    have ih := ip_sparseCoord0Vec t j n
+    change ip (n + 1) j (sparseCoord0Vec t) + j (n + 1) * sparseCoord0Vec t (n + 1) = j 0 * t
+    rw [ih]
+    simp [sparseCoord0Vec]
+
+private theorem sumR_le_const_fals (R : Nat) (f : Nat → Int) (C : Int)
+    (h : ∀ r, r < R → f r ≤ C) :
+    sumR R f ≤ (R : Int) * C := by
+  induction R with
+  | zero => simp [sumR]
+  | succ r ih =>
+    simp only [sumR]
+    have h1 := ih (fun k hk => h k (by omega))
+    have h2 := h r (by omega)
+    have hcast : ((r + 1 : Nat) : Int) * C = (r : Int) * C + C := by
+      rw [Int.natCast_add]
+      have h1_int : ((1 : Nat) : Int) = 1 := rfl
+      rw [h1_int, Int.add_mul, Int.one_mul]
+    omega
+
+/-- **Tooth 7 (`tooth7_sparse_theta_passes_when_bProj_ge_sqrtR_theta`) — 1-Sparse `w = θ · e_0` Passes `(V1)` Identically When `R · θ^2 ≤ B_proj^2`**:
+1. **General Counterexample**: Whenever `(p.nProj : Int) * (p.theta * p.theta) ≤ p.bProj * p.bProj`
+   (with `3 ≤ p.q`, `p.q % 2 = 1`, `1 ≤ p.M`, `0 ≤ p.theta`, and `2 * p.theta < p.q`), the 1-sparse
+   vector `w = θ · e_0` satisfies `sq p.M w = p.theta^2` (violating `sq p.M w < p.theta^2`), yet
+   for **every** ternary projection matrix `J` (`∀ r < p.nProj, -1 ≤ J r 0 ∧ J r 0 ≤ 1`, covering
+   100% of `Bin_1`, binary `{0, 1}`, signed `{-1, +1}`, and `KN^{(1)}` matrices),
+   `sq p.nProj (fun r => ctrMod p.q (ip p.M (J r) w)) ≤ p.bProj * p.bProj` (passing `(V1)` with
+   probability `1`)!
+2. **Concrete Witness vs Repaired `CertifiedProfile`**:
+   - At the retired `R = 256, θ = 2304, B_proj = 36864` setting, `256 * 2304^2 = 36864^2`, triggering (1).
+   - Under repaired `CertifiedProfile` (`profileB3_M20_K256_Bin1`, where `B_proj = 36864 < θ = 40960`),
+     `p.bProj < p.theta`, and **any single nonzero entry** `J r0 0 ∈ {-1, 1}` (`r0 < p.nProj`) forces
+     `sq p.nProj (fun r => ctrMod p.q (ip p.M (J r) (θ · e_0))) > p.bProj * p.bProj`! -/
+theorem tooth7_sparse_theta_passes_when_bProj_ge_sqrtR_theta :
+    -- (1) General `100%` pass theorem whenever `R * θ^2 ≤ B_proj^2`:
+    (∀ (p : GramParams),
+      3 ≤ p.q → p.q % 2 = 1 → 1 ≤ p.M → 0 ≤ p.theta → 2 * p.theta < (p.q : Int) →
+      (p.nProj : Int) * (p.theta * p.theta) ≤ p.bProj * p.bProj →
+      let w := sparseCoord0Vec p.theta
+      sq p.M w = p.theta * p.theta ∧
+      (∀ J : Mat, (∀ r, r < p.nProj → -1 ≤ J r 0 ∧ J r 0 ≤ 1) →
+        sq p.nProj (fun r => ctrMod p.q (ip p.M (J r) w)) ≤ p.bProj * p.bProj)) ∧
+    -- (2) Retired `(R = 256, θ = 2304, B_proj = 36864)` hits `R * θ^2 = B_proj^2` identically,
+    -- whereas repaired `profileB3_M20_K256_Bin1` (`θ = 40960 > B_proj = 36864`) rejects on ANY single nonzero row `J r0 0 ∈ {-1, 1}`:
+    ((256 : Int) * (2304 * 2304) = 36864 * 36864 ∧
+     profileB3_M20_K256_Bin1.bProj < profileB3_M20_K256_Bin1.theta ∧
+     (∀ (J : Mat) (r0 : Nat),
+        r0 < profileB3_M20_K256_Bin1.nProj →
+        (J r0 0 = -1 ∨ J r0 0 = 1) →
+        profileB3_M20_K256_Bin1.bProj * profileB3_M20_K256_Bin1.bProj <
+          sq profileB3_M20_K256_Bin1.nProj
+            (fun r => ctrMod profileB3_M20_K256_Bin1.q
+              (ip profileB3_M20_K256_Bin1.M (J r) (sparseCoord0Vec profileB3_M20_K256_Bin1.theta))))) := by
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · intro p hq3 hOdd hM hth h2th hRth
+    dsimp only
+    have hM_eq : p.M = (p.M - 1) + 1 := by omega
+    have hsq_w : sq p.M (sparseCoord0Vec p.theta) = p.theta * p.theta := by
+      rw [hM_eq]; exact sq_sparseCoord0Vec p.theta (p.M - 1)
+    refine ⟨hsq_w, ?_⟩
+    intro J hJ
+    have hrow_sq : ∀ r, r < p.nProj →
+        (fun r' => ctrMod p.q (ip p.M (J r') (sparseCoord0Vec p.theta))) r *
+        (fun r' => ctrMod p.q (ip p.M (J r') (sparseCoord0Vec p.theta))) r ≤
+        p.theta * p.theta := by
+      intro r hr
+      dsimp only
+      have hip_r : ip p.M (J r) (sparseCoord0Vec p.theta) = J r 0 * p.theta := by
+        rw [hM_eq]; exact ip_sparseCoord0Vec p.theta (J r) (p.M - 1)
+      rw [hip_r]
+      have hJr := hJ r hr
+      have hbnd : -p.theta ≤ J r 0 * p.theta ∧ J r 0 * p.theta ≤ p.theta := by
+        have h1 : (-1 : Int) * p.theta ≤ J r 0 * p.theta := Int.mul_le_mul_of_nonneg_right hJr.1 hth
+        have h2 : J r 0 * p.theta ≤ (1 : Int) * p.theta := Int.mul_le_mul_of_nonneg_right hJr.2 hth
+        omega
+      have hctr_eq : ctrMod p.q (J r 0 * p.theta) = J r 0 * p.theta :=
+        ctrMod_eq_of_dvd_sub p.q _ (J r 0 * p.theta) (by omega)
+          (ctrMod_two_mul_abs_lt p.q _ hq3 hOdd) (by omega)
+          (ctrMod_dvd_sub p.q (J r 0 * p.theta))
+      rw [hctr_eq]
+      have p1 : 0 ≤ (p.theta - J r 0 * p.theta) * (p.theta + J r 0 * p.theta) :=
+        Int.mul_nonneg (by omega) (by omega)
+      have p2 : (p.theta - J r 0 * p.theta) * (p.theta + J r 0 * p.theta) =
+          p.theta * p.theta - (J r 0 * p.theta) * (J r 0 * p.theta) := by
+        rw [Int.sub_mul, Int.mul_add, Int.mul_add, Int.mul_comm (J r 0 * p.theta) p.theta]; omega
+      omega
+    have hsum := sumR_le_const_fals p.nProj _ (p.theta * p.theta) hrow_sq
+    unfold sq
+    exact Int.le_trans hsum hRth
+  · decide
+  · decide
+  · intro J r0 hr0 hJr0
+    let p := profileB3_M20_K256_Bin1
+    have hcoord := coord_sq_le_sq p.nProj
+      (fun r => ctrMod p.q (ip p.M (J r) (sparseCoord0Vec p.theta))) r0 hr0
+    have hM_eq : p.M = (p.M - 1) + 1 := by decide
+    have hip_r0 : ip p.M (J r0) (sparseCoord0Vec p.theta) = J r0 0 * p.theta := by
+      rw [hM_eq]; exact ip_sparseCoord0Vec p.theta (J r0) (p.M - 1)
+    rw [hip_r0] at hcoord
+    have hq3 : 3 ≤ p.q := by decide
+    have hOdd : p.q % 2 = 1 := by decide
+    have hctr_r0 : ctrMod p.q (J r0 0 * p.theta) * ctrMod p.q (J r0 0 * p.theta) = p.theta * p.theta := by
+      rcases hJr0 with hm1 | hp1
+      · rw [hm1]
+        have hc : ctrMod p.q ((-1 : Int) * p.theta) = -p.theta :=
+          ctrMod_eq_of_dvd_sub p.q _ (-p.theta) (by decide)
+            (ctrMod_two_mul_abs_lt p.q _ hq3 hOdd) (by decide)
+            (by simpa using ctrMod_dvd_sub p.q (-p.theta))
+        rw [hc, Int.neg_mul, Int.mul_neg, Int.neg_neg]
+      · rw [hp1]
+        have hc : ctrMod p.q ((1 : Int) * p.theta) = p.theta :=
+          ctrMod_eq_of_dvd_sub p.q _ p.theta (by decide)
+            (ctrMod_two_mul_abs_lt p.q _ hq3 hOdd) (by decide)
+            (by simpa using ctrMod_dvd_sub p.q p.theta)
+        rw [hc]
+    rw [hctr_r0] at hcoord
+    have hlt : p.bProj * p.bProj < p.theta * p.theta := by decide
+    exact Int.lt_of_lt_of_le hlt hcoord
+
+/-- Alias for `tooth7_sparse_theta_passes_when_bProj_ge_sqrtR_theta`. -/
+theorem tooth7_sparse_theta_passes_when_R_theta_sq_le_bProj_sq :
+    (∀ (p : GramParams),
+      3 ≤ p.q → p.q % 2 = 1 → 1 ≤ p.M → 0 ≤ p.theta → 2 * p.theta < (p.q : Int) →
+      (p.nProj : Int) * (p.theta * p.theta) ≤ p.bProj * p.bProj →
+      let w := sparseCoord0Vec p.theta
+      sq p.M w = p.theta * p.theta ∧
+      (∀ J : Mat, (∀ r, r < p.nProj → -1 ≤ J r 0 ∧ J r 0 ≤ 1) →
+        sq p.nProj (fun r => ctrMod p.q (ip p.M (J r) w)) ≤ p.bProj * p.bProj)) ∧
+    ((256 : Int) * (2304 * 2304) = 36864 * 36864 ∧
+     profileB3_M20_K256_Bin1.bProj < profileB3_M20_K256_Bin1.theta ∧
+     (∀ (J : Mat) (r0 : Nat),
+        r0 < profileB3_M20_K256_Bin1.nProj →
+        (J r0 0 = -1 ∨ J r0 0 = 1) →
+        profileB3_M20_K256_Bin1.bProj * profileB3_M20_K256_Bin1.bProj <
+          sq profileB3_M20_K256_Bin1.nProj
+            (fun r => ctrMod profileB3_M20_K256_Bin1.q
+              (ip profileB3_M20_K256_Bin1.M (J r) (sparseCoord0Vec profileB3_M20_K256_Bin1.theta))))) :=
+  tooth7_sparse_theta_passes_when_bProj_ge_sqrtR_theta
+
 end PositiveConeGram.Falsifiers

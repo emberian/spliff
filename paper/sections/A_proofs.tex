@@ -1,0 +1,111 @@
+\section{Deferred proofs and derivations}\label{sec:proofs}
+
+\subsection{Proof of the symmetric Gram test}
+
+\begin{proof}[Proof of \cref{thm:gram}]
+A nonzero linear form in a uniform column $\alpha$ vanishes with probability at most $1/s$: condition on all but a coordinate with nonzero coefficient, and at most one choice remains.
+
+For $\alpha\tp\DG \alpha$, a nonzero diagonal entry gives a nonzero quadratic in its coordinate, with at most two roots. If the diagonal vanishes, select $(\DG)_{ab}\ne0$. The coefficient of $\alpha_a$ is $2(\DG \alpha)_a$. It is independent of $\alpha_a$ and vanishes with probability at most $1/s$ by the pivot $\alpha_b$; otherwise at most one $\alpha_a$ works. Both cases give a bound of $2/s$. Testing only the diagonal entries of the folded matrix thus gives $(2/s)^\tau$ by independence.
+
+If $\DG$ has rank one over $\Q$, symmetry gives $\DG=tyy\tp$ for $t\ne0$, $y\ne0$. Every column must then satisfy $y\tp \alpha=0$, costing at most $s^{-\tau}$. At higher rank a nonsingular two-by-two minor determines two coordinates of a kernel vector once the others are fixed, so a column lies in the kernel with probability at most $s^{-2}$.
+
+If all columns lie in the kernel, the cost is at most $s^{-2\tau}$. Otherwise let $i$ count the kernel columns preceding the first column $\alpha$ outside the kernel. Their cost is at most $s^{-2i}$. The joint event that $\alpha$ is outside and passes its diagonal equation costs at most $2/s$. Conditional on this $\alpha$, each later column must be orthogonal to the same nonzero vector $\DG \alpha$, and these independent linear tests cost at most $s^{-(\tau-i-1)}$. Summing the products over $0\le i<\tau$ gives \eqref{eq:gramprob}.
+
+Finally take $\DG$ with zero diagonal and two off-diagonal ones. For the two rows $\alpha_1\tp,\alpha_2\tp$ of $\Alpha$ the condition is $\alpha_1\alpha_2\tp+\alpha_2\alpha_1\tp=0$. If $\alpha_{1,i}\ne0$, the diagonal forces $\alpha_{2,i}=0$ and row $i$ forces $\alpha_2=0$; otherwise $\alpha_1=0$. The union of these two events has probability $2s^{-\tau}-s^{-2\tau}$.
+\end{proof}
+
+\subsection{Proof of deterministic extraction}
+
+\begin{proof}[Proof of \cref{thm:lift}]
+Fix $a$ and suppress its index on the differences. Subtracting the two responses in the selected column cancels all unchanged challenge entries in (V4)--(V6). With $c_a=\Bp P_{:,a}+c$ this gives
+\begin{align*}
+ A\bar w&\equiv\delta C_a,&J\bar w&\equiv\delta Y_a,\\
+ \one\tp(L\bar w+\delta c_a)&=\delta G_{aa},&
+ \norm{\bar w}_2&\le2\bc .
+\end{align*}
+The norm bound uses (V3) twice. In particular $[x_a]_q$ opens $C_a$ and projects to $Y_a$ modulo $q$.
+
+The cross difference $e=\delta^0\bar w-\delta\bar w^0$ has $Ae\equiv0$ and norm at most $4\dm\bc$. If the rational columns differ, $e$ is a nonzero integer vector, and by $\bu<q$ it is nonzero modulo $q$, giving (i). This comparison uses no agreement on $J$ between the pair defining the reference and the actual fork.
+
+Otherwise $x_a=x_a^0$. By (V1) and $2\Bj<q$, $Y_a$ is already the centred projection of this reference. Outside (ii) the candidate is integral. Thus $\bar w=\delta x_a$ over the integers, $\norm{x_a}_2\le2\bc$, invertibility of $\delta$ modulo $q$ yields $Ax_a\equiv C_a$ from $A\bar w\equiv\delta C_a$, and cancelling $\delta$ over $\Z$ gives $\one\tp(Lx_a+c_a)=G_{aa}$.
+
+For each response column, (V4) implies that $z_j-W^0\Alpha_{:,j}$ commits to zero. Its norm is at most $\bc+KB_\alpha(2\bc)=\bs<q$. If any difference is nonzero, it gives (i). Otherwise $Z=W^0\Alpha$, hence $\Vo=V^0\Alpha$. Conditions (V2), (V7) now imply symmetry and $\Alpha\tp\DG\Alpha=0$, and (V8) gives $(OW^0-U)\Alpha=0$.
+
+Outside (iii) and (iv), the Gram diagonal and the extracted linear equations place every integral virtual column on \eqref{eq:sphere}, with the prescribed ports. The compiler induction of \cref{sec:compiler} identifies every stored coordinate and recovers the accepting assignments.
+\end{proof}
+
+\subsection{Proof of interactive knowledge soundness}
+
+\begin{proof}[Proof of \cref{thm:knowledge}]
+Sample $A$ and run $\mathcal P^*$ up to $C$; if $\mathcal P^*$ is randomized, the linear bound \eqref{eq:err} holds after averaging over its random tape. Save its commitment state. Draw $J$, obtain $Y,G$, save the second state, and sample the anchor challenge and response. If verification fails, stop. Otherwise, for each row independently restore the second state, replace just that row by fresh uniform entries, and repeat until the resulting transcript verifies. If any accepted row repeats the anchor row, report failure. Select the first changed component in each other row. Compute all rational candidates of \cref{thm:lift}, check integrality, the commitments and the circuit, and output the recovered assignments when valid.
+
+\lead{Time and repeats.}
+Fix the state through $G$ and all anchor rows except one. Let $k_{\rm acc}$ of the $s^\tau$ possible choices of that row accept. A nonempty fibre is entered with probability $k_{\rm acc}/s^\tau$ and costs $s^\tau/k_{\rm acc}$ further calls in expectation, so the product is one, and an empty fibre contributes zero. The accepted draw is uniform on its fibre, hence the joint mass of accepting and repeating the anchor is $(k_{\rm acc}/s^\tau)/k_{\rm acc}=s^{-\tau}$ for $k_{\rm acc}>0$. Summing expectations and taking a union bound proves the time claim and the first term. These are unconditional quantities.
+
+\lead{A reference before projection.}
+Call an attempt complete if the anchor accepts and all rows have distinct alternatives. Fix the state immediately after $C$, which determines $A$, the statement and $C$. For row $a$ let $\pi_x$ be the mass of complete attempts producing rational column $x$, and $\pi=\sum_x\pi_x$. Choose the most frequent $x$ as reference with deterministic tie breaking, using a realizing pair. The support is finite by the response and difference bounds. If $\pi=0$ there is no loss to charge. The extractor need never find this mode.
+
+The reduction $\mathcal B_{\rm uniq}^{\mathcal P^*}(A)$ runs $\mathcal P^*$ to $C$ and executes two independent attempts from that commitment state with fresh projections, $2(K+1)$ expected calls in all, outputting the cross difference $e=\delta_a^{(1)}\bar w_a^{(2)}-\delta_a^{(2)}\bar w_a^{(1)}$ of the first row $a$ whose rational candidates disagree. Conditioned on the post-$C$ state, two complete attempts disagree at row $a$ with probability
+\[
+ \pi^2-\sum_x\pi_x^2
+ \ge\pi(\pi-\max_x\pi_x)
+ \ge(\pi-\max_x\pi_x)^2 .
+\]
+By \cref{thm:lift} any disagreement yields a valid uniqueness collision of norm at most $\bu$. Averaging over $A$ and applying Cauchy--Schwarz bounds the unconditional off-mode mass at row $a$ by $\sqrt{\Au(\bu)}$, and a union bound pays for all $K$ rows.
+
+\lead{Charging fixed tests.}
+On the remaining complete attempts the candidates equal the references fixed before $J$. Intersecting with the event that any fractional reference passes (V1) costs at most $K2^{-R}$ under the unconditioned $J$ draw by \cref{lem:fraction}. For integral references, the single-attempt reduction $\mathcal B_{\rm cons}^{\mathcal P^*}(A)$, with $K+1$ expected calls, runs one complete attempt, forms the candidate matrix $W$, and returns the first nonzero difference $z_j-W\Alpha_{:,j}$ of norm at most $\bs$ with $A(z_j-W\Alpha_{:,j})\equiv0$. Whenever all candidates match $W^0$, this covers all $\tau$ columns with one term $\Ac(\bs)$ without knowing $W^0$ in advance.
+
+After $Y,G$ are fixed, so are $\DG$ and $OW^0-U$. Under the unconditioned $\Alpha$ draw, missing a nonzero symmetric $\DG$ costs at most $\eG$ by \cref{thm:gram}, and missing one fixed nonzero row of $OW^0-U$ costs at most $s^{-\tau}$ with no union over ports. \Cref{thm:lift} supplies valid witnesses on every remaining accepting run.
+\end{proof}
+
+\subsection{The centred-lift variant and sparse vectors}
+
+The mechanized byte-level theorem uses a different route from \cref{thm:lift}. It compares the centred lifts $[x_a]_q$ and $[x_a^0]_q$ directly; a difference of centred lifts already implies a nonzero kernel vector by the unit property, so the comparison needs no $\bu<q$. In place of fractional survival it treats a passing reference of norm at least a slack parameter $\theta>0$ as exceptional. Its deterministic conditions are
+\[
+ 2\Bj<q,\quad \dm\theta+2\bc<q,\quad
+ \bc+KB_\alpha\theta<q ,
+\]
+which force $\delta[x_a]_q=\bar w$ over $\Z$ outside the exceptions. The binary row count additionally requires $4\Bj<q$ and $\theta^2\ge M(2\Bj+1)^2$: a long centred column then has a coordinate of magnitude at least $2\Bj+1$, toggling that bit of a projection row cannot give two centred answers in $[-\Bj,\Bj]$, and independent rows cost $2^{-R}$.
+
+Combining a tight slack $\theta$ with an independently chosen completeness threshold $\Bj$ fails on sparse vectors (\texttt{tooth7}). At $\theta=2{,}304$, $R=256$ and $\Bj=36{,}864=\sqrt R\,\theta$, the one-sparse vector $w=\theta e_1$ satisfies $\norm{\ctr_q(Jw)}_2\le\sqrt R\,\theta=\Bj$ for \emph{every} $\binlaw$ matrix $J$, so the projection never rejects it. The strict route of \cref{lem:fraction} has no such parameter and is the one \cref{thm:knowledge} uses.
+
+\subsection{Vectors vanishing in one CRT component}
+
+For $q=p_1p_2$, any $z'$ with $Az'\equiv0\pmod{p_1}$ and $\norm{z'}_2\le\beta/p_2$ gives a valid solution $z=p_2 z'$ modulo $q$. Such solutions are covered by the full-modulus assumption; the question is whether they are easier to find. At $K=256$ and $M=2^{20}$, $\bu/p_2\approx15.8$ and $\bs/p_2\approx1{,}008$ ($20{,}965$ for SHA-256 at $K=1{,}024$). Reaching norm $\beta/p_2$ in the $p_1$-ary lattice requires root-Hermite exponent $\log_2^2(\beta/p_2)/(4n_{\rm SIS}\log_2 p_1)$, against $\log_2^2\beta/(4n_{\rm SIS}\log_2 q)$ for direct reduction modulo $q$: $0.00007$ against $0.0028$ on $\bu$, $0.00045$ against $0.0038$ on $\bs$, and $0.00093$ against $0.0046$ on $\bs$ at $K=1{,}024$ (\cref{tab:strict}). In block sizes this is BKZ-4,304 or more for the sublattice, against BKZ-542 to 1,093 for direct reduction on the same shapes. In general, for $L_i=\ln p_i$ and $L_2\le B=\ln\beta\le L_1+L_2$,
+\begin{multline*}
+ L_1 B^2-(L_1+L_2)(B-L_2)^2\\
+ =L_2(B-L_2)(2L_1+L_2-B)+L_1 L_2^2>0,
+\end{multline*}
+so $(B-L_2)^2/L_1<B^2/(L_1+L_2)$, and the scaled lattice $p_2\Lambda_{p_1}^\perp(A)$ has strictly larger covolume than $\Lambda_q^\perp(A)$ in every subdimension. The inequality compares heuristic exponents; it is not a reduction.
+
+\subsection{A secret four-input truth table}
+
+The table gadget of \cref{sec:gadgets} extends to a table that is itself part of the witness. Include a table $\mathcal T_g\in\Z^{16}$ and a selector $r\in\Z^{32}$ among the variables. Write $t_i=(\mathcal T_g)_i$ and $r_{i,o}=r_{2i+o}$, and define
+\begin{align*}
+ \eta_g&=\Psi(r)+2\sum_i b(t_i),\\
+ \xi_g&=\sum_i[r_{i,1}(1-t_i)+r_{i,0}t_i],\\
+ E_g&=20\eta_g+2\xi_g .
+\end{align*}
+The mismatch vector paired with $r$ has squared norm $16+2\sum_i b(t_i)$, thus $2|\xi_g|\le17+\eta_g$. If $\eta_g>0$ then $E_g\ge19\eta_g-17>0$. Otherwise the table is Boolean and $E_g$ is twice one mismatch. The selected pair gives the four address bits and the result linearly, and all invocations must use the same committed table. Hiding the function additionally requires hiding commitments and a layout independent of its contents.
+
+\subsection{Statistical masking with a uniform box}
+
+Let $S_m=W\Alpha$ have entries of magnitude at most $H_m$. Draw $R_m$ uniformly from the integer box of radius $B_m\ge H_m$ in $M\tau$ coordinates. For $Z=S_m+R_m$, every point of radius at most $B_m-H_m$ has the unique preimage $Z-S_m$ for every allowed shift, and the uniform unshifted simulator has the same point mass there. At most $2H_m$ values per coordinate miss this interior, so
+\[
+ d_{\rm TV}(Z,R_m)\le\frac{2M\tau H_m}{2B_m+1}.
+\]
+At $M=2^{20}$, $\tau=18$ and $H_m=32{,}512$, a bound of $2^{-128}$ requires $B_m>2^{167}$; with $B_m$ near $M\tau H_m$ a column can still have norm of order $2^{49}$. Conditioning on the common interior gives identical response laws, which is the rejection-sampling view, and the Gaussian of \cref{sec:zk} achieves it at a width proportional to the shift norm instead of to $M\tau H_m$.
+
+\subsection{Optimality without a solver trace}\label{sec:opt}
+
+For a uniform-price auction let $\xi_i$ be a fill, $q^{\rm cap}_i$ its capacity and $r_i=\epsilon_i(\varrho_i-\varrho_*)$ its benefit at clearing price $\varrho_*$, where $\epsilon_i$ is $+1$ for a buyer and $-1$ for a seller. Require saturation for positive benefit, zero fill for negative benefit and feasibility at a tie. For any feasible $\xi'$ the price cancels by conservation, and the welfare advantage is $\sum_i r_i(\xi_i-\xi'_i)\ge0$. Network flow substitutes the negative reduced cost $-(w_{ij}+\phi_i-\phi_j)$; flow conservation cancels the potentials, proving minimal cost whenever a certificate fits.
+
+Encode unused capacity $d_i=q^{\rm cap}_i-\xi_i$ and shifted benefit $z=r_i+2^\omega\chi_-$ in $\omega$ bits. For selector bits $\chi_+,\chi_-$ require each of
+\[
+ \chi_++\chi_-,\quad \chi_++d_{i,j},\quad
+ \chi_-+\xi_{i,j},\quad \chi_++\chi_--z_k
+\]
+to be a bit for all relevant digits. Positive benefit forces full use, negative benefit forces zero, and with neither selector active all $z_k$ vanish. This replaces price-times-fill products by affine rows.
+
+For the planted packing instances an odd cycle through all 15 vertices suffices. Weight each edge inequality by two and one of them by three. Dividing by four and rounding down gives coefficient one per vertex and right side $\lfloor31/4\rfloor=7$; nonnegative integer variables justify this Chv\'atal--Gomory cut, and an independent set of size seven attains it. The certificate concerns this family and promises no short cuts for general integer programs.

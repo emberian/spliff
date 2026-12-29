@@ -53,10 +53,11 @@ def sumBin1Row : Nat → (Vec → Int) → Int
 def sumBin1RowNat : Nat → (Vec → Nat) → Nat
   | 0, F => F (fun _ => 0)
   | m + 1, F =>
-    sumBin1RowNat m (fun j => F (updateAt j m 0)) +
+    let s0 := sumBin1RowNat m (fun j => F (updateAt j m 0))
+    s0 +
     sumBin1RowNat m (fun j => F (updateAt j m (-1))) +
     sumBin1RowNat m (fun j => F (updateAt j m 1)) +
-    sumBin1RowNat m (fun j => F (updateAt j m 0))
+    s0
 
 /-- Update row `r` of a matrix `J : Mat`. -/
 def updateRow (J : Mat) (r : Nat) (row : Vec) : Mat :=
@@ -2764,9 +2765,218 @@ theorem bin1_disjoint_coset_fractional_clearing
       sumR_congr_ext R _ _ (fun r hr => by dsimp only; rw [hYaEq r hr])
     rw [hsq_eq]; exact hYaSq
 
-/-! ## 7. Pillar II.4 — Unconditional CLT-Free End-to-End Soundness Dichotomy & Strict Profiles -/
+/-- **1-Sparse `Bin_1` Tail Bound (`bin1_one_sparse_tail_bound`) — Companion to `CertifiedProfile` (`bProj < theta`) & `Tooth 7`**:
+When `bProj < t` and `2 * t < q` (`3 ≤ q`, `q % 2 = 1`, `iStar < M`, `0 ≤ bProj`), the 1-sparse
+vector `wSparse := fun i => if i = iStar then t else 0` (e.g. `t = p.theta` in repaired
+`CertifiedProfile`) fails `|ctrMod q ⟨j, wSparse⟩| ≤ bProj` on both `j iStar = ±1` bit pairs, so
+at most `2 * 4^{M - 1}` of `4^M` `Bin_1` rows and at most `2^{2 R M - R}` of `4^{R M}` `Bin_1`
+matrices pass `(V1)` (`Frac` fraction `≤ 2^{-R}`). -/
+theorem bin1_one_sparse_tail_bound
+    (q R M iStar : Nat) (bProj t : Int)
+    (hq3 : 3 ≤ q) (hOdd : q % 2 = 1) (hiStar : iStar < M)
+    (hbProj : 0 ≤ bProj) (hGt : bProj < t) (h2t : 2 * t < (q : Int)) :
+    let wSparse : Vec := fun i => if i = iStar then t else 0
+    countBin1RowShort q M bProj wSparse ≤ 2 * (4 ^ (M - 1)) ∧
+    countBin1MatPassV1 q R M bProj wSparse ≤ 2 ^ (2 * R * M - R) ∧
+    Frac.ofDiv (countBin1MatPassV1 q R M bProj wSparse) (4 ^ (R * M)) ≤ Frac.twoNeg R := by
+  dsimp only
+  let wSparse : Vec := fun i => if i = iStar then t else 0
+  have hip_sparse : ∀ (j : Vec) (x : Int), ip M (updateAt j iStar x) wSparse = x * t := by
+    intro j x
+    unfold ip wSparse
+    have hex : ∀ n, iStar < n →
+        sumR n (fun i => updateAt j iStar x i * (if i = iStar then t else 0)) = x * t := by
+      intro n hn; induction n with
+      | zero => omega
+      | succ n ihn =>
+        simp only [sumR]
+        by_cases hin : iStar = n
+        · subst hin
+          simp only [updateAt, ↓reduceIte]
+          have hpre : sumR iStar (fun i => (if i = iStar then x else j i) * (if i = iStar then t else 0)) = 0 := by
+            have hc : sumR iStar (fun i => (if i = iStar then x else j i) * (if i = iStar then t else 0)) =
+                sumR iStar (fun _ => 0) :=
+              sumR_congr_ext iStar _ _ (fun i hi => by
+                have hne : i ≠ iStar := by omega
+                simp [hne])
+            rw [hc]
+            clear hiStar ihn hc
+            induction iStar with
+            | zero => rfl
+            | succ k ihk => simp [sumR, ihk]
+          rw [hpre, Int.zero_add]
+        · rw [ihn (by omega)]
+          have hne : n ≠ iStar := by omega
+          simp [hne]
+    exact hex M hiStar
+  have hRowBound : countBin1RowShort q M bProj wSparse ≤ 2 * (4 ^ (M - 1)) := by
+    unfold countBin1RowShort
+    apply sumBin1RowNat_fiber_bound M iStar hiStar _ 2
+    intro j
+    rw [hip_sparse j 0, hip_sparse j (-1), hip_sparse j 1]
+    have h0 : (0 : Int) * t = 0 := Int.zero_mul t
+    have hm1 : (-1 : Int) * t = -t := by omega
+    have hp1 : (1 : Int) * t = t := Int.one_mul t
+    rw [h0, hm1, hp1]
+    have hc_pos : ctrMod q t = t :=
+      ctrMod_eq_of_dvd_sub q _ t (by omega)
+        (ctrMod_two_mul_abs_lt q _ hq3 hOdd) (by omega) (ctrMod_dvd_sub q t)
+    have hc_neg : ctrMod q (-t) = -t :=
+      ctrMod_eq_of_dvd_sub q _ (-t) (by omega)
+        (ctrMod_two_mul_abs_lt q _ hq3 hOdd) (by omega) (ctrMod_dvd_sub q (-t))
+    rw [hc_pos, hc_neg]
+    have hnp : ¬ (-bProj ≤ t ∧ t ≤ bProj) := by omega
+    have hnm : ¬ (-bProj ≤ -t ∧ -t ≤ bProj) := by omega
+    simp only [hnp, hnm, decide_false, Bool.false_eq_true, ↓reduceIte]
+    split <;> omega
+  have hMatAllRows : ∀ r,
+      sumBin1MatNat M r (fun J =>
+        if allRangeBool r (fun k =>
+          decide (-bProj ≤ ctrMod q (ip M (J k) wSparse) ∧ ctrMod q (ip M (J k) wSparse) ≤ bProj))
+        then 1 else 0) ≤ (2 * (4 ^ (M - 1))) ^ r := by
+    intro r; induction r with
+    | zero => simp [sumBin1MatNat, allRangeBool]
+    | succ r ihr =>
+      simp only [sumBin1MatNat]
+      have hsplit : ∀ row : Vec,
+          sumBin1MatNat M r (fun J =>
+            if allRangeBool (r + 1) (fun k =>
+              decide (-bProj ≤ ctrMod q (ip M (updateRow J r row k) wSparse) ∧
+                      ctrMod q (ip M (updateRow J r row k) wSparse) ≤ bProj))
+            then 1 else 0) =
+          (if decide (-bProj ≤ ctrMod q (ip M row wSparse) ∧ ctrMod q (ip M row wSparse) ≤ bProj) then 1 else 0) *
+          sumBin1MatNat M r (fun J =>
+            if allRangeBool r (fun k =>
+              decide (-bProj ≤ ctrMod q (ip M (J k) wSparse) ∧ ctrMod q (ip M (J k) wSparse) ≤ bProj))
+            then 1 else 0) := by
+        intro row
+        have hall_upd : ∀ J : Mat,
+            allRangeBool (r + 1) (fun k =>
+              decide (-bProj ≤ ctrMod q (ip M (updateRow J r row k) wSparse) ∧
+                      ctrMod q (ip M (updateRow J r row k) wSparse) ≤ bProj)) =
+            (allRangeBool r (fun k =>
+              decide (-bProj ≤ ctrMod q (ip M (J k) wSparse) ∧ ctrMod q (ip M (J k) wSparse) ≤ bProj)) &&
+             decide (-bProj ≤ ctrMod q (ip M row wSparse) ∧ ctrMod q (ip M row wSparse) ≤ bProj)) := by
+          intro J
+          simp only [allRangeBool, updateRow, ↓reduceIte]
+          congr 1
+          have haux : ∀ k, k ≤ r →
+              allRangeBool k (fun s =>
+                decide (-bProj ≤ ctrMod q (ip M (if s = r then row else J s) wSparse) ∧
+                        ctrMod q (ip M (if s = r then row else J s) wSparse) ≤ bProj)) =
+              allRangeBool k (fun s =>
+                decide (-bProj ≤ ctrMod q (ip M (J s) wSparse) ∧
+                        ctrMod q (ip M (J s) wSparse) ≤ bProj)) := by
+            intro k hk; induction k with
+            | zero => rfl
+            | succ k ihk =>
+              simp only [allRangeBool, ihk (by omega)]
+              have hne : k ≠ r := by omega
+              simp [hne]
+          exact haux r (Nat.le_refl _)
+        by_cases hrow_ok : -bProj ≤ ctrMod q (ip M row wSparse) ∧ ctrMod q (ip M row wSparse) ≤ bProj
+        · have hdec_t : decide (-bProj ≤ ctrMod q (ip M row wSparse) ∧ ctrMod q (ip M row wSparse) ≤ bProj) = true :=
+            decide_eq_true hrow_ok
+          rw [hdec_t]; simp only [↓reduceIte, Nat.one_mul]
+          apply Nat.le_antisymm
+          · exact sumBin1MatNat_le M r _ _ (fun J => by rw [hall_upd J, hdec_t, Bool.and_true]; exact Nat.le_refl _)
+          · exact sumBin1MatNat_le M r _ _ (fun J => by rw [hall_upd J, hdec_t, Bool.and_true]; exact Nat.le_refl _)
+        · have hdec_f : decide (-bProj ≤ ctrMod q (ip M row wSparse) ∧ ctrMod q (ip M row wSparse) ≤ bProj) = false :=
+            decide_eq_false hrow_ok
+          rw [hdec_f]; simp only [Bool.false_eq_true, ↓reduceIte, Nat.zero_mul]
+          have hzero : sumBin1MatNat M r (fun _ => 0) = 0 := by rw [sumBin1MatNat_const, Nat.mul_zero]
+          apply Nat.le_antisymm _ (Nat.zero_le _)
+          calc sumBin1MatNat M r (fun J =>
+                if allRangeBool (r + 1) (fun k =>
+                  decide (-bProj ≤ ctrMod q (ip M (updateRow J r row k) wSparse) ∧
+                          ctrMod q (ip M (updateRow J r row k) wSparse) ≤ bProj))
+                then 1 else 0)
+              ≤ sumBin1MatNat M r (fun _ => 0) :=
+                sumBin1MatNat_le M r _ _ (fun J => by rw [hall_upd J, hdec_f, Bool.and_false]; simp)
+            _ = 0 := hzero
+      have hmul_row : ∀ (m c : Nat) (F : Vec → Nat),
+          sumBin1RowNat m (fun j => F j * c) = sumBin1RowNat m F * c := by
+        intro m c; induction m with
+        | zero => intro F; rfl
+        | succ m ihm => intro F; simp only [sumBin1RowNat, ihm, Nat.add_mul]
+      have hcongr_r : ∀ (m : Nat) (A B : Vec → Nat), (∀ j, A j = B j) →
+          sumBin1RowNat m A = sumBin1RowNat m B := by
+        intro m A B hAB
+        exact Nat.le_antisymm
+          (sumBin1RowNat_le m A B (fun j => by rw [hAB j]; exact Nat.le_refl _))
+          (sumBin1RowNat_le m B A (fun j => by rw [hAB j]; exact Nat.le_refl _))
+      rw [hcongr_r M _ _ hsplit, hmul_row]
+      calc countBin1RowShort q M bProj wSparse *
+             sumBin1MatNat M r (fun J =>
+               if allRangeBool r (fun k =>
+                 decide (-bProj ≤ ctrMod q (ip M (J k) wSparse) ∧ ctrMod q (ip M (J k) wSparse) ≤ bProj))
+               then 1 else 0)
+          ≤ (2 * (4 ^ (M - 1))) * ((2 * (4 ^ (M - 1))) ^ r) := Nat.mul_le_mul hRowBound ihr
+        _ = (2 * (4 ^ (M - 1))) ^ (r + 1) := by rw [Nat.pow_succ, Nat.mul_comm]
+  have hV1_le_AllRows : countBin1MatPassV1 q R M bProj wSparse ≤ (2 * (4 ^ (M - 1))) ^ R := by
+    calc countBin1MatPassV1 q R M bProj wSparse
+        ≤ sumBin1MatNat M R (fun J =>
+            if allRangeBool R (fun k =>
+              decide (-bProj ≤ ctrMod q (ip M (J k) wSparse) ∧ ctrMod q (ip M (J k) wSparse) ≤ bProj))
+            then 1 else 0) := by
+          unfold countBin1MatPassV1
+          apply sumBin1MatNat_le
+          intro J
+          by_cases hsq : sq R (fun r => ctrMod q (ip M (J r) wSparse)) ≤ bProj * bProj
+          · have hall_true : ∀ k, k ≤ R →
+                allRangeBool k (fun s =>
+                  decide (-bProj ≤ ctrMod q (ip M (J s) wSparse) ∧ ctrMod q (ip M (J s) wSparse) ≤ bProj)) = true := by
+              intro k hk; induction k with
+              | zero => rfl
+              | succ k ihk =>
+                simp only [allRangeBool, ihk (by omega), Bool.true_and, decide_eq_true_eq]
+                exact abs_le_of_sq_le _ bProj hbProj
+                  (Int.le_trans (coord_sq_le_sq R (fun r => ctrMod q (ip M (J r) wSparse)) k (by omega)) hsq)
+            rw [decide_eq_true hsq, hall_true R (Nat.le_refl _)]
+            exact Nat.le_refl _
+          · rw [decide_eq_false hsq]; simp
+      _ ≤ (2 * (4 ^ (M - 1))) ^ R := hMatAllRows R
+  have h2_4 : 2 * (4 ^ (M - 1)) = 2 ^ (2 * M - 1) := by
+    have h4 : 4 ^ (M - 1) = 2 ^ (2 * (M - 1)) := by
+      have : (4 : Nat) = 2 ^ 2 := rfl
+      rw [this, ← Nat.pow_mul]
+    rw [h4]
+    have hexp : 1 + 2 * (M - 1) = 2 * M - 1 := by omega
+    calc 2 * (2 ^ (2 * (M - 1))) = (2 ^ 1) * (2 ^ (2 * (M - 1))) := by simp
+      _ = 2 ^ (1 + 2 * (M - 1)) := (Nat.pow_add 2 1 (2 * (M - 1))).symm
+      _ = 2 ^ (2 * M - 1) := by rw [hexp]
+  have hPowEq : (2 * (4 ^ (M - 1))) ^ R = 2 ^ (2 * R * M - R) := by
+    rw [h2_4, ← Nat.pow_mul]
+    congr 1
+    calc (2 * M - 1) * R = R * (2 * M - 1) := Nat.mul_comm _ _
+      _ = R * (2 * M) - R * 1 := Nat.mul_sub_left_distrib R (2 * M) 1
+      _ = 2 * R * M - R := by
+          have : R * (2 * M) = 2 * R * M := by ac_rfl
+          rw [this, Nat.mul_one]
+  have hPow4RM : (2 ^ (2 * R * M - R)) * (2 ^ R) = 4 ^ (R * M) := by
+    rw [← Nat.pow_add]
+    have hRle : R ≤ 2 * R * M := by
+      have h2M_ge1 : 1 ≤ 2 * M := by omega
+      have := Nat.mul_le_mul_left R h2M_ge1
+      have hcomm : R * (2 * M) = 2 * R * M := by ac_rfl
+      omega
+    have hexp : (2 * R * M - R) + R = 2 * (R * M) := by
+      have : 2 * R * M = 2 * (R * M) := Nat.mul_assoc 2 R M
+      omega
+    rw [hexp, Nat.pow_mul]
+  have hCntPow : countBin1MatPassV1 q R M bProj wSparse ≤ 2 ^ (2 * R * M - R) := by
+    rw [← hPowEq]; exact hV1_le_AllRows
+  refine ⟨hRowBound, hCntPow, ?_⟩
+  have hd1 : 0 < 4 ^ (R * M) := Nat.pow_pos (by decide)
+  unfold Frac.ofDiv Frac.twoNeg
+  simp only [hd1, ↓reduceDIte, Frac.le_def, Nat.one_mul]
+  calc countBin1MatPassV1 q R M bProj wSparse * (2 ^ R)
+      ≤ (2 ^ (2 * R * M - R)) * (2 ^ R) := Nat.mul_le_mul_right _ hCntPow
+    _ = 4 ^ (R * M) := hPow4RM
 
-/-- Unconditional CLT-free consistency MSIS norm `β_cons^uncond = (1 + 2 K B_α) B_col`. -/
+/-! ## 7. Pillar II.4 — Cleared-Denominator End-to-End Soundness Dichotomy & Strict Profiles -/
+
+/-- Cleared-denominator consistency MSIS norm `β_cons^uncond = (1 + 2 K B_α) B_col`. -/
 def betaConsUncond (p : GramParams) : Int :=
   (1 + 2 * (p.K : Int) * p.bAlpha) * bCol p
 
@@ -2788,17 +2998,18 @@ private theorem sumR_comm_red (n m : Nat) (f : Nat → Nat → Int) :
     simp [sumR, hz]
   | succ n ih => simp only [sumR, ih, sumR_add_ext]
 
-/-- **Pillar II.4a (`unconditional_clt_free_gram_soundness`) — 100% CLT-Free Unconditional Knowledge Soundness Dichotomy (ZERO `hProjSound` Premise!)**:
-Once every fractional forgery `d_a ≥ 2` has been eliminated at `RO_J` with exact probability
-`≤ K · 2^{-R}` by `bin1_disjoint_coset_fractional_clearing`, every row `a < K` has `d_a = 1`, so
-`Δw_a = δ_a • u_a` over `ℤ` and `||u_a||_2 ≤ 2 B_col` from `(V3)` **alone**!
-Under `betaUniq p < p.q` and `betaConsUncond p < p.q` (**ZERO `hProjSound` hypothesis and ZERO `θ` parameter!**):
+/-- **Pillar II.4a (`cleared_denominator_gram_soundness`) — Cleared-Denominator Knowledge Soundness Dichotomy**:
+Assuming `hCleared : ∀ a < p.K, extractRowDenominator p fam a = 1` (which holds outside the
+`≤ K · 2^{-R}` coset-clearing event of `bin1_disjoint_coset_fractional_clearing`), every row `a < K`
+satisfies `Δw_a = δ_a • u_a` over `ℤ` and `‖u_a‖_2 ≤ 2 B_col` from `(V3)` alone, without requiring
+an external `θ` / `hProjSound` bound. Under `betaUniq p < p.q` and `betaConsUncond p < p.q`:
 - **EITHER (i)** an explicit `MSISCollisionLe p A (betaConsUncond p) ej` at norm `≤ (1 + 2 K B_α) B_col < q`,
-- **OR (ii)** `Alpha0^T D Alpha0 = 0` for symmetric nonzero `D = (W^*)^T Q W^* - G` (bounded by `≤ epsGram(|S|, τ) < 2^-128` via Theorem 2.1),
+- **OR (ii)** `Alpha0^T D Alpha0 = 0` for symmetric nonzero `D = (W^*)^T Q W^* - G` (bounded by
+  `≤ epsGram(|S|, τ)` via Theorem 2.1),
 - **OR (iii)** for **every** `a < K`, `Wstar a` satisfies:
   `A (Wstar a) ≡ C_a (mod q)`, `J (Wstar a) ≡ Y_a (mod q)`, `sq p.M (Wstar a) ≤ (2 * bCol p)^2`,
-  AND `energy p.M spec (Wstar a) = 0` identically over `ℤ`! -/
-theorem unconditional_clt_free_gram_soundness
+  and `energy p.M spec (Wstar a) = 0` identically over `ℤ`. -/
+theorem cleared_denominator_gram_soundness
     (p : GramParams) (spec : PositiveConeSpec p.M) (A J : Mat)
     (C Y : Nat → Vec) (G Alpha0 : Mat) (W0 : Nat → Vec)
     (fam : RowRewindFamily p spec A J C Y G Alpha0 W0)
@@ -3064,25 +3275,27 @@ theorem unconditional_clt_free_gram_soundness
         exact haux p.K (Nat.le_refl _)
       rw [hsum_mod, ← Int.sub_emod, Int.sub_self, Int.zero_emod]
 
-/-- Decidable verification predicate for **100% CLT-Free Strict Parameter Profiles**
-(`Profile B3-Strict` and `Profile B4-Strict`, `κ = 7, n_SIS = 1,792`):
+/-- Decidable arithmetic & statistical verification predicate for **Strict Parameter Profiles**
+(`Profile B3-Strict` and `Profile B4-Strict`, `κ ≥ 7, n_SIS ≥ 1,792`):
 1. Odd modulus `q % 2 = 1`, `3 ≤ q`, coprimality `gcd(d, q) = 1` for all `1 ≤ d ≤ Δ_max`.
 2. Honest no-wraparound `2 * M ≤ q - 1`, Markov `≥ 9/10` single-column bound `5 * R * M ≤ B_proj^2`,
-   AND 4th-moment `K`-column non-vacuity `8 * K * R * M^2 < (2 * B_proj^2 - R * M)^2`.
-3. Disjoint-coset fractional clearing margin `2 * Δ_max * B_proj + 2 * B_col < q` AND
+   and 4th-moment `K`-column non-vacuity `8 * K * R * M^2 < (2 * B_proj^2 - R * M)^2`.
+3. Disjoint-coset fractional clearing margin `2 * Δ_max * B_proj + 2 * B_col < q` and
    fractional forgery union bound `K * 2^{-R} < 2^{-128}`.
-4. Unconditional MSIS margins `betaUniq p < q` AND `betaConsUncond p < q` (zero `θ` / `hProjSound`!).
-5. ROM per-query Gram + coordinate-rewind error `K / 255^τ + epsGram(255, τ) < 2^{-128}`. -/
+4. Cleared-denominator MSIS no-wraparound `betaUniq p < q` and `betaConsUncond p < q`.
+5. Full Theorem 3 interactive statistical budget `(K + 1) / 255^τ + epsGram(255, τ) + K / 2^R < 2^{-128}`
+   (including the `(V8)` output-port linear charge `1 / 255^τ`). -/
 def CertifiedStrictProfile (p : GramParams) : Prop :=
   3 ≤ p.q ∧
   p.q % 2 = 1 ∧
+  1 ≤ p.M ∧
   1 ≤ p.K ∧
   1 ≤ p.tau ∧
   0 < p.bAlpha ∧
   0 ≤ p.beta0 ∧
   0 < p.bProj ∧
   1 ≤ p.deltaMax ∧
-  p.kappa * p.d = 1792 ∧
+  1792 ≤ p.kappa * p.d ∧
   ((List.range p.deltaMax.toNat).all (fun d => Nat.gcd (d + 1) p.q == 1)) = true ∧
   2 * (p.M : Int) ≤ (p.q : Int) - 1 ∧
   5 * (p.nProj : Int) * (p.M : Int) ≤ p.bProj * p.bProj ∧
@@ -3093,13 +3306,14 @@ def CertifiedStrictProfile (p : GramParams) : Prop :=
   betaUniq p < (p.q : Int) ∧
   betaConsUncond p < (p.q : Int) ∧
   Frac.ofDiv p.K (2 ^ p.nProj) < Frac.twoNeg 128 ∧
-  (Frac.ofDiv p.K (255 ^ p.tau) + epsGram 255 p.tau) < Frac.twoNeg 128
+  (Frac.ofDiv p.K (255 ^ p.tau) + epsGram 255 p.tau) < Frac.twoNeg 128 ∧
+  (Frac.ofDiv (p.K + 1) (255 ^ p.tau) + epsGram 255 p.tau +
+    Frac.ofDiv p.K (2 ^ p.nProj)) < Frac.twoNeg 128
 
 instance (p : GramParams) : Decidable (CertifiedStrictProfile p) := by
   unfold CertifiedStrictProfile; exact inferInstance
 
-/-- **Profile B3-Strict** (`q = 2^64 - 59, d = 256, κ = 7, n_SIS = 1,792`):
-`BKZ b = 748 => 218.4b Classical / 198.2b Quantum / 155.2b Paranoid Sieve Core-SVP`! -/
+/-- **Profile B3-Strict** (`q = 2^64 - 59, d = 256, κ = 7, n_SIS = 1,792`). -/
 def profileB3_strict_M20_K64 : GramParams :=
   { d := 256, kappa := 7, M := 2 ^ 20, K := 64, tau := 17, nProj := 256,
     q := qProfileB3, beta0 := 1024, bAlpha := 127, deltaMax := 254,
@@ -3110,8 +3324,7 @@ def profileB3_strict_M20_K256 : GramParams :=
     q := qProfileB3, beta0 := 1024, bAlpha := 127, deltaMax := 254,
     bProj := 36864, theta := 0 }
 
-/-- **Profile B4-Strict** (`q = 2147483137 * 2147478017, d = 256, κ = 7, n_SIS = 1,792`):
-`BKZ b = 717 => 209.4b Classical / 190.0b Quantum / 148.8b Paranoid Sieve Core-SVP`! -/
+/-- **Profile B4-Strict** (`q = 2147483137 * 2147478017, d = 256, κ = 7, n_SIS = 1,792`). -/
 def profileB4_strict_M20_K64 : GramParams :=
   { d := 256, kappa := 7, M := 2 ^ 20, K := 64, tau := 17, nProj := 256,
     q := qProfileB4, beta0 := 1024, bAlpha := 127, deltaMax := 254,
@@ -3123,8 +3336,7 @@ def profileB4_strict_M20_K256 : GramParams :=
     bProj := 36864, theta := 0 }
 
 set_option maxRecDepth 8192 in
-/-- Kernel-checked certification of **Profile B3-Strict** (`q = 2^64 - 59, κ = 7, n_SIS = 1,792`,
-zero `θ` / `hProjSound` premise!). -/
+/-- Kernel-checked certification of **Profile B3-Strict** (`q = 2^64 - 59, κ = 7, n_SIS = 1,792`). -/
 theorem profileB3_strict_certified :
     CertifiedStrictProfile profileB3_strict_M20_K64 ∧
     CertifiedStrictProfile profileB3_strict_M20_K256 := by
@@ -3132,7 +3344,7 @@ theorem profileB3_strict_certified :
 
 set_option maxRecDepth 8192 in
 /-- Kernel-checked certification of **Profile B4-Strict** (`q = 2147483137 * 2147478017, κ = 7, n_SIS = 1,792`,
-both primes `≡ 1 mod 512`, zero `θ` / `hProjSound` premise!). -/
+both primes `≡ 1 mod 512`). -/
 theorem profileB4_strict_certified :
     p31ProfileB4_1 % 512 = 1 ∧
     p31ProfileB4_2 % 512 = 1 ∧
@@ -3140,15 +3352,54 @@ theorem profileB4_strict_certified :
     CertifiedStrictProfile profileB4_strict_M20_K256 := by
   decide +kernel
 
-/-- **Universal Composite-Modulus CRT Sublattice Hardness Theorem (`crt_sublattice_hermite_strictly_harder`)**:
-For ANY nontrivial factorization `q = Q_1 * Q_2` (`L_1 = log Q_1 > 0, L_2 = log Q_2 > 0`) and ANY
-SIS norm bound `Q_2 ≤ β ≤ Q_1 * Q_2` (`L_2 ≤ B ≤ L_1 + L_2`), scaling `z = Q_2 * z'` to zero out
-modulus `Q_2` and solving `A z' ≡ 0 (mod Q_1)` at reduced norm `β' = β / Q_2` (`log β' = B - L_2`)
-requires root-Hermite exponent `(B - L_2)^2 / (4 n L_1)`, which is **STRICTLY SMALLER (strictly
-harder, strictly larger BKZ blocksize!)** than the full-`q` root-Hermite exponent
-`B^2 / (4 n (L_1 + L_2))`:
-$$L_1 B^2 - (L_1 + L_2)(B - L_2)^2 = L_2 \big((B - L_2)(2 L_1 + L_2 - B) + L_1 L_2\big) > 0!$$ -/
-theorem crt_sublattice_hermite_strictly_harder
+/-- **Profile B3-Strict `κ = 8` (`n_SIS = 2,048`)** for high-arity `K = 1,024` compression
+(`M = 2^20` and `SHA-256 64-instance` `M = 1,769,472`, clearing `K √Adv_uniq < 2^{-135}` PQ). -/
+def profileB3_strict_kap8_K1024 : GramParams :=
+  { d := 256, kappa := 8, M := 2 ^ 20, K := 1024, tau := 19, nProj := 256,
+    q := qProfileB3, beta0 := 1024, bAlpha := 127, deltaMax := 254,
+    bProj := 36864, theta := 0 }
+
+def profileB3_strict_kap8_sha64k_K1024 : GramParams :=
+  { d := 256, kappa := 8, M := 1769472, K := 1024, tau := 19, nProj := 256,
+    q := qProfileB3, beta0 := 1331, bAlpha := 127, deltaMax := 254,
+    bProj := 49152, theta := 0 }
+
+/-- **Profile B4-Strict `κ = 8` (`n_SIS = 2,048`)** for high-arity `K = 1,024` compression
+(`M = 2^20` and `SHA-256 64-instance` `M = 1,769,472`, `BKZ-1096` = `290.4b` PQ -> `K √Adv_uniq < 2^{-135.2}` PQ). -/
+def profileB4_strict_kap8_K1024 : GramParams :=
+  { d := 256, kappa := 8, M := 2 ^ 20, K := 1024, tau := 19, nProj := 256,
+    q := qProfileB4, beta0 := 1024, bAlpha := 127, deltaMax := 254,
+    bProj := 36864, theta := 0 }
+
+def profileB4_strict_kap8_sha64k_K1024 : GramParams :=
+  { d := 256, kappa := 8, M := 1769472, K := 1024, tau := 19, nProj := 256,
+    q := qProfileB4, beta0 := 1331, bAlpha := 127, deltaMax := 254,
+    bProj := 49152, theta := 0 }
+
+set_option maxRecDepth 8192 in
+/-- Kernel-checked certification of **Profile B3-Strict `κ = 8` (`K = 1,024`)**. -/
+theorem profileB3_strict_kap8_certified :
+    profileB3_strict_kap8_K1024.kappa * profileB3_strict_kap8_K1024.d = 2048 ∧
+    CertifiedStrictProfile profileB3_strict_kap8_K1024 ∧
+    CertifiedStrictProfile profileB3_strict_kap8_sha64k_K1024 := by
+  decide +kernel
+
+set_option maxRecDepth 8192 in
+/-- Kernel-checked certification of **Profile B4-Strict `κ = 8` (`K = 1,024`)**. -/
+theorem profileB4_strict_kap8_certified :
+    profileB4_strict_kap8_K1024.kappa * profileB4_strict_kap8_K1024.d = 2048 ∧
+    CertifiedStrictProfile profileB4_strict_kap8_K1024 ∧
+    CertifiedStrictProfile profileB4_strict_kap8_sha64k_K1024 := by
+  decide +kernel
+
+/-- **Composite-Modulus CRT Sublattice Root-Hermite Exponent Inequality (`crt_sublattice_hermite_exponent_lt`)**:
+Proves the algebraic inequality comparing the root-Hermite exponent numerator/denominator ratio of
+a CRT sub-modulus lattice against the full-modulus lattice (not a computational hardness reduction):
+for any nontrivial log-modulus split `L_1 > 0, L_2 > 0` (`log q = L_1 + L_2`) and log-norm bound
+`L_2 ≤ B ≤ L_1 + L_2`, scaling `z = Q_2 · z'` to zero out `Q_2` gives sub-modulus exponent factor
+`(B - L_2)^2 / L_1` strictly smaller than full-modulus `B^2 / (L_1 + L_2)`:
+$$L_1 B^2 - (L_1 + L_2)(B - L_2)^2 = L_2 \big((B - L_2)(2 L_1 + L_2 - B) + L_1 L_2\big) > 0.$$ -/
+theorem crt_sublattice_hermite_exponent_lt
     (L1 L2 B : Int) (hL1 : 0 < L1) (hL2 : 0 < L2) (hLo : L2 ≤ B) (hHi : B ≤ L1 + L2) :
     L1 * (B * B) - (L1 + L2) * ((B - L2) * (B - L2)) =
       L2 * ((B - L2) * (2 * L1 + L2 - B) + L1 * L2) ∧
