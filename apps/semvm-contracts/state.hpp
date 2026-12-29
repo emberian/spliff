@@ -45,44 +45,49 @@ struct Public {
     vector<int> index;
     vector<const u64 *> literal;
     vector<u64> fixed;
-    explicit Public(const Statement &s) : s(s), index(s.words, -1), fixed(s.words) {
+    const Hash domain;
+    explicit Public(const Statement &s) : s(s), index(s.words, -1), fixed(s.words), domain(regionHash()) {
         prefix.images.resize(size_t(2) * s.stateBlocks * K * 7 * 512);
     }
     u64 get(int i, int row) const { return index[i] < 0 ? fixed[i] : literal[index[i]][row]; }
     void pack() {
-        words.clear();
-        vector<int> variable;
-        for (int i = 0; i < s.words; ++i)
-            if (!s.hidden(i)) {
-                int ref = -1;
-                for (int j : variable) {
-                    if (s.row(0)[i] != s.row(0)[j])
-                        continue;
-                    int t = 0;
-                    while (t < s.count() && s.row(t)[i] == s.row(t)[j])
-                        ++t;
-                    if (t == s.count()) {
-                        ref = j;
-                        break;
-                    }
-                }
-                if (ref >= 0) {
-                    words.push_back(2 + ref);
-                    continue;
-                }
-                int t = 1;
-                while (t < s.count() && s.row(t)[i] == s.row(0)[i])
-                    ++t;
-                if (t == s.count()) {
-                    words.push_back(0);
-                    words.push_back(s.row(0)[i]);
-                } else {
-                    variable.push_back(i);
-                    words.push_back(1);
-                    for (int r = 0; r < s.count(); ++r)
-                        words.push_back(s.row(r)[i]);
+        // Classify columns independently. A duplicate always points at
+        // its first occurrence, preserving the canonical dictionary.
+        vector<int> tag(s.words, -1);
+        par(s.words, [&](int i) {
+            if (s.hidden(i)) return;
+            int t = 1;
+            while (t < s.count() && s.row(t)[i] == s.row(0)[i]) ++t;
+            if (t == s.count()) {
+                tag[i] = 0;
+                return;
+            }
+            tag[i] = 1;
+            for (int j = 0; j < i; ++j) {
+                if (s.hidden(j) || s.row(0)[i] != s.row(0)[j] || s.row(t)[i] != s.row(t)[j]) continue;
+                int r = 1;
+                while (r < s.count() && s.row(r)[i] == s.row(r)[j]) ++r;
+                if (r == s.count()) {
+                    tag[i] = 2 + j;
+                    return;
                 }
             }
+        });
+        vector<size_t> offset(s.words);
+        size_t size = 0;
+        for (int i = 0; i < s.words; ++i) {
+            offset[i] = size;
+            if (tag[i] >= 0) size += 1 + (tag[i] == 0 ? 1 : tag[i] == 1 ? s.count() : 0);
+        }
+        words.resize(size);
+        par(s.words, [&](int i) {
+            if (tag[i] < 0) return;
+            auto dest = words.data() + offset[i];
+            *dest++ = tag[i];
+            if (!tag[i]) *dest = s.row(0)[i];
+            else if (tag[i] == 1)
+                for (int r = 0; r < s.count(); ++r) dest[r] = s.row(r)[i];
+        });
         decode();
     }
     void decode() {
@@ -153,7 +158,7 @@ struct Public {
         require(std::all_of(valid.begin(), valid.end(), [](u8 x) { return x; }), "memory");
     }
     // Bind the compiled region and every public byte before deriving J.
-    Digest digest() const {
+    Hash regionHash() const {
         DagHash dag;
         auto &d = s.d;
         dag.words.reserve(d.ops.size() * 6 + d.args.size() + d.v.size() + 256);
@@ -177,7 +182,11 @@ struct Public {
         }
         if (s.mode == Mode::Full)
             spliff::bind_blob(h, weth.data(), weth.size());
-        spliff::bind_blob(h, words.data(), words.size() * 8);
+        return h;
+    }
+    Digest digest() const {
+        auto h = domain;
+        spliff::bind_blob(h, words.data(), words.size() * sizeof(u64));
         return h.digest();
     }
     // Collapse constant and duplicate slots before scanning public data.
@@ -239,7 +248,7 @@ struct Public {
         return total;
     }
 };
-[[maybe_unused]] static spliff::StreamedRelation relation(const Public &pub) {
+[[maybe_unused]] static spliff::StreamedRelation relation(const Public &pub, const Digest &statement) {
     auto &s = pub.s;
     // Track reduced affine norms, stopping at Boolean V rows and W wires.
     vector<i64> norm(s.d.sz, 1);
@@ -252,7 +261,7 @@ struct Public {
         peak = std::max(peak, l1);
     }
     spliff::StreamedRelation rel(
-        K, s.lanes, std::max(s.n, s.rows), peak, pub.digest(),
+        K, s.lanes, std::max(s.n, s.rows), peak, statement,
         [&pub](auto r, auto lane, const auto &col, const Hash &transcript, auto &gate) {
             auto &s = pub.s;
             auto &d = s.d;

@@ -22,6 +22,7 @@ struct Graph {
     DagNodePublic &operator[](Node n) { return nodes.at(index(n)); }
 
     explicit Graph(bool wide) : wide(wide) {
+        nodes.reserve(wide ? 7 : 3);
         auto add = [&](Node n, const u8 *begin, const u8 *end, int pub) {
             require(index(n) == nodes.size(), "node order");
             auto &node = nodes.emplace_back();
@@ -46,22 +47,34 @@ struct Graph {
         }
         // Both sides derive every endpoint. No prover-selected topology.
         size_t bits = 0;
-        for (auto r : routes) bits += r.width;
-        edges.reserve(K * lanes * bits);
         for (auto r : routes) {
             require(index(r.src) < index(r.dst) && r.width <= (*this)[r.src].cone.outputs &&
                     r.offset + r.width <= (*this)[r.dst].cone.pub_in_bits, "edge shape");
-            for (u32 col = 0; col < K; ++col)
+            bits += r.width;
+        }
+        // Preserve the wire order [route][column][lane][bit]. Each
+        // column owns a disjoint interval in each route's edge table.
+        edges.resize(K * lanes * bits);
+        par_for(K, [&](u32 col) {
+            size_t base = 0;
+            for (auto r : routes) {
+                auto edge = edges.data() + base + col * lanes * r.width;
+                u32 src = index(r.src), dst = index(r.dst);
                 for (u32 lane = 0; lane < lanes; ++lane)
                     for (u32 j = 0; j < r.width; ++j)
-                        edges.push_back({index(r.src), col, lane, j, index(r.dst), col, lane, r.offset + j});
-        }
+                        *edge++ = {src, col, lane, j, dst, col, lane, r.offset + j};
+                base += K * lanes * r.width;
+            }
+        });
     }
-    Bytes encode() const {
+    Bytes encode(const Digest &root) const {
         BitWriter w;
+        size_t bytes = sizeof(magic) + 1 + sizeof(root);
+        for (const auto &n : nodes) bytes += n.stmt.pub.size() * sizeof(u64);
+        w.buf.reserve(bytes + sizeof(Digest)); // receipt::save appends the pair ID
         w.put_pod(magic);
         w.put_byte(wide);
-        w.put_pod(compute_dag_vk_root(nodes, edges, K));
+        w.put_pod(root); // The prover already hashed every edge.
         for (auto &n : nodes) write_planes(w, n.stmt);
         return std::move(w.buf);
     }

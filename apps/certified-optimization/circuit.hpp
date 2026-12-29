@@ -92,6 +92,8 @@ struct Job {
 
     Bytes encode() const {
         BitWriter w;
+        w.buf.reserve(sizeof(magic) + 1 + size_t(pub.shape.K) * dag.inputs * sizeof(u64)
+                      + image_count() * sizeof(u32) + sizeof(Digest));
         w.put_pod(magic);
         w.put_byte(dag.kind);
         for (int col = 0; col < pub.shape.K; ++col)

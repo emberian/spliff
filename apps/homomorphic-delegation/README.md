@@ -13,9 +13,19 @@ make tamper
 make replay
 ```
 
+For a shorter validation build, run `make -j3 quick`. This selects `-O1`
+for the C++ binaries. A subsequent `make -j3 all` rebuilds them with the
+default `-O3` for measurements.
+
 `make test` proves and verifies a seeded 2-of-3 SIMON batch. `make tamper` runs the repository mutation suite for that case. `make replay` runs both circuits through all four modes. `python3 -B replay.py --controls` also exercises the verifier after file integrity checks. For a single case, try `python3 -B replay.py delta sha --controls`. Set `SPLIFF_CPU=1` for CPU proving.
 
-To retain the files, use a separate prefix per receipt.
+Use `./suite all sha PREFIX` or `./suite all simon PREFIX` to keep all
+four receipts. The suffixes are `.seed`, `.tape`, `.delta` and `.stream`.
+Each circuit uses one workspace with fresh private inputs and masks per
+mode. Workers reuse their 64-lane scratch across columns. Delta retains
+the previous first block of the edited column only.
+
+For individual receipts, use a separate prefix per invocation.
 
 ```sh
 dir=$(mktemp -d)

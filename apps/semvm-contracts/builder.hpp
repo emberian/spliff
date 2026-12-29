@@ -258,11 +258,18 @@ struct WordConeBuilder {
     }
     // Bit-sliced population count. Lower bits are virtual, carry digits
     // are consecutive witness coordinates. Equal expects the zero row.
-    bool run(const u64 *pub, u64 *mem, u64 *w) const {
-
+    // Padding rows read wire zero. All other witness digits are already
+    // in the gate register file, immediately after the parity or at a pin.
+    vector<int> witnessRows() const {
+        vector<int> ids(n);
+        for (auto o : ops)
+            for (int j = 0; j < o.width; ++j)
+                ids[o.w + j] = o.out + (o.kind == Gate) + j;
+        return ids;
+    }
+    bool evaluate(u64 *mem) const {
         mem[0] = 0;
         mem[1] = ~0ull;
-        std::copy_n(pub, inputs, mem + 2);
         u64 bad = 0;
         for (auto o : ops) {
             auto a = args.data() + o.src;
@@ -270,10 +277,8 @@ struct WordConeBuilder {
             auto z = mem + o.out;
             switch (o.kind) {
             case Private:
-                *z = a[0] ? (w[o.w] = x) : w[o.w];
-                break;
             case Pin:
-                w[o.w] = *z = x;
+                *z = x;
                 break;
             case Equal:
                 bad |= x ^ mem[a[1]];
@@ -290,7 +295,7 @@ struct WordConeBuilder {
                 if (o.width == 1) {
                     u64 y = mem[a[1]], c = o.count == 3 ? mem[a[2]] : 0;
                     *z = x ^ y ^ c;
-                    w[o.w] = z[1] = (x & y) | ((x ^ y) & c);
+                    z[1] = (x & y) | ((x ^ y) & c);
                 } else if (o.count == 5 || o.count == 10) {
                     // Two full adders and one half adder count five planes
                     // in each of 64 independent lanes. Theta needs 5 or 10.
@@ -315,7 +320,6 @@ struct WordConeBuilder {
                         }
                         z[3] = carry;
                     }
-                    std::copy_n(z + 1, o.width, w + o.w);
                 } else {
                     std::fill_n(z, o.width + 1, 0);
                     for (int j = 0; j < o.count; j++) {
@@ -326,7 +330,6 @@ struct WordConeBuilder {
                             c &= b;
                         }
                     }
-                    std::copy_n(z + 1, o.width, w + o.w);
                 }
                 break;
             }

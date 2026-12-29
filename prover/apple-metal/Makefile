@@ -1,6 +1,7 @@
 DRIVER := metal
 REPRODUCE_FLAGS := --cpu --fixed-zk-seed
 include ../libspliff/driver.mk
+tmp/$(DRIVER): common.hpp
 
 # Arm C proved once on Metal 4 and once on CPU under one ZK seed (the two proofs
 # must be byte-identical), verified cold by the standalone verifier, then
@@ -29,3 +30,10 @@ tamper: all
 	    $(TAMPER) --public $(subst smoke,tamper,$(CASE)).public --proof $(subst smoke,tamper,$(CASE))-$$f.spliff --samples 256 --multi 64 --tamper-public -- tmp/spliff_verify --quiet || exit 1; \
 	done
 	rm -rf tmp/tamper
+
+.PHONY: check-packing
+check-packing: tmp/test_packing
+	tmp/test_packing
+
+tmp/test_packing: test_packing.cpp $(HDRS) $(B3_OBJS)
+	clang++ $(CXXFLAGS) $< $(B3_OBJS) -o $@

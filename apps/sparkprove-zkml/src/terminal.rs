@@ -5,13 +5,15 @@ use crate::{field::*, ntt::C, outer::Carry, transcript::*};
 
 const Q: u64 = (1 << 36) - 303;
 const IMAGE: usize = 6 * 64;
-const BLIND: usize = 36 * 64;
+const FINAL_IMAGE: usize = 7 * 64;
+const BLIND: usize = 23 * 64;
 const MAX_CAP: usize = 256 * 1024;
 extern "C" {
     fn spark_bind(
         index: usize,
         digits: *const i8,
         len: usize,
+        rank: usize,
         image: *mut u64,
         constant_time_zk: bool,
         amx: bool,
@@ -46,8 +48,9 @@ fn put<const N: usize>(out: &mut Vec<i8>, mut x: i64) {
     }
     assert_eq!(x, 0);
 }
-fn bind(tr: &mut Tape, append: impl FnOnce(&mut Vec<i8>)) -> Check<()> {
-    let mut image = [0u64; IMAGE];
+fn bind_ranked(tr: &mut Tape, rank: usize, append: impl FnOnce(&mut Vec<i8>)) -> Check<()> {
+    let mut image = vec![0u64; rank * 64];
+    assert_eq!(tr.deferred.images.len() % IMAGE, 0);
     let index = tr.deferred.images.len() / IMAGE;
     if tr.proving {
         let data = &mut tr.deferred.digits;
@@ -65,12 +68,13 @@ fn bind(tr: &mut Tape, append: impl FnOnce(&mut Vec<i8>)) -> Check<()> {
         }
         let raw = &data[start..];
         assert!(raw.len().is_multiple_of(64));
-        let amx = std::env::var_os("SPARK_R36_AMX").is_some_and(|v| v == "1");
+        let amx = std::env::var_os("SPARK_R36_AMX").is_none_or(|v| v != "0");
         if !unsafe {
             spark_bind(
                 index,
                 raw.as_ptr(),
                 raw.len(),
+                rank,
                 image.as_mut_ptr(),
                 tr.options.constant_time_zk,
                 amx,
@@ -88,7 +92,7 @@ fn bind(tr: &mut Tape, append: impl FnOnce(&mut Vec<i8>)) -> Check<()> {
 }
 pub fn root(tr: &mut Tape, image: &[u64]) -> Check<()> {
     assert_eq!(image.len(), C);
-    bind(tr, |out| {
+    bind_ranked(tr, IMAGE / 64, |out| {
         out.reserve(C * 10 + BLIND);
         for &x in image {
             put::<10>(out, x as i64);
@@ -111,7 +115,7 @@ impl Deferred {
 }
 pub fn open(tr: &mut Tape, carry: Carry) -> Check<()> {
     let n = carry.len;
-    bind(tr, |out| {
+    bind_ranked(tr, FINAL_IMAGE / 64, |out| {
         out.reserve(n * 3 + BLIND);
         for &x in &carry.raw {
             put::<3>(out, x);
@@ -125,7 +129,8 @@ pub fn open(tr: &mut Tape, carry: Carry) -> Check<()> {
     tr.profile("bridge");
     let seed = tr.seed("R36 split fold and opening v3");
     let mut state = std::mem::take(&mut tr.deferred);
-    let count = state.images.len() / IMAGE - 1;
+    assert_eq!((state.images.len() - FINAL_IMAGE) % IMAGE, 0);
+    let count = (state.images.len() - FINAL_IMAGE) / IMAGE;
     assert_eq!(state.weights.len(), count * C);
     assert_eq!(form.t.len(), n);
     if tr.proving {
@@ -181,8 +186,18 @@ fn r36_integer_and_accelerate_agree() {
     data[128..256].fill(0);
     let bind = |data: &[i8], ct, amx| {
         let mut image = [0; IMAGE];
-        unsafe { spark_bind(5, data.as_ptr(), data.len(), image.as_mut_ptr(), ct, amx) }
-            .then_some(image)
+        unsafe {
+            spark_bind(
+                5,
+                data.as_ptr(),
+                data.len(),
+                IMAGE / 64,
+                image.as_mut_ptr(),
+                ct,
+                amx,
+            )
+        }
+        .then_some(image)
     };
     let reference = bind(&data, true, false).unwrap();
     for ct in [true, false] {
@@ -203,10 +218,22 @@ fn long_roots_bind_ring_order() {
     let mut b = a.clone();
     b.swap(64 * 5 + 7, 64 * (5 + 2048) + 7);
     assert_ne!(a, b);
-    let bind = |data: &[i8]| {
-        let mut image = [0; IMAGE];
-        assert!(unsafe { spark_bind(9, data.as_ptr(), data.len(), image.as_mut_ptr(), true, false) });
-        image
-    };
-    assert_ne!(bind(&a), bind(&b));
+    for amx in [false, true] {
+        let bind = |data: &[i8]| {
+            let mut image = [0; FINAL_IMAGE];
+            assert!(unsafe {
+                spark_bind(
+                    9,
+                    data.as_ptr(),
+                    data.len(),
+                    FINAL_IMAGE / 64,
+                    image.as_mut_ptr(),
+                    true,
+                    amx,
+                )
+            });
+            image
+        };
+        assert!(bind(&a) != bind(&b));
+    }
 }

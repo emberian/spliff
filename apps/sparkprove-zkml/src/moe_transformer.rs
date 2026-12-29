@@ -253,6 +253,10 @@ impl Pass<'_> {
                     } else {
                         Vec::new()
                     };
+                    let app_routed = !cfg!(feature = "external_routed");
+                    if c.record() && app_routed {
+                        c.begin_routed(r[0][j].1[e], m.width);
+                    }
                     for (i, &u) in x.iter().enumerate() {
                         let b = r[i / m.width][j].1[e];
                         let v = c.int(u.x * b.x, 8);
@@ -263,6 +267,12 @@ impl Pass<'_> {
                         }
                     }
                     if c.record() {
+                        if app_routed {
+                            for w in &col {
+                                c.cells[w.i as usize].bias = 0;
+                            }
+                            c.bits = c.bits.next_multiple_of(256);
+                        }
                         inputs.push(col);
                     }
                 }

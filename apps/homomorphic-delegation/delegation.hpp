@@ -65,29 +65,39 @@ struct Job {
     explicit Job(Profile p) : profile(p),
         native(ConeDesc::from_bytes(p.sim ? View(simon128, simon128_end) : View(sha256, sha256_end))),
         cone(p.sim ? private_simon(native) : native.with_pub_inputs(0)), pub(statement(cone, K)) {
-        profile.validate();
         require(cone.ties == cone.inputs && cone.inputs <= 1024, "leading input block");
-        pins.images.resize(words());
+        reset(p);
+    }
+    void reset(Profile p) {
+        require(p.sim == profile.sim, "different delegation circuit");
+        p.validate();
+        profile = p;
+        extra.clear();
+        pins = {};
         if (p.blind()) extra.resize(p.n * words());
         if (p.mode == Delta) extra.resize(1 + cw() + 8); // index, old image, prior digest
-        if (p.mode == Stream) extra.resize(epochs * 8);
     }
     WitnessInputs inputs() {
         WitnessInputs w;
         w.priv_in.resize(pub.shape.priv_in_u64_count());
-        vector<u64> scratch;
-        for (int col = 0; col < K; ++col) {
-            auto src = w.priv_in.data() + col * cone.inputs;
-            arc4random_buf(src, native.inputs * sizeof(u64));
-            auto dst = profile.sim ? src + native.inputs : pub.pub.data() + col * cone.outputs;
-            native.eval_64lanes(src, 1, nullptr, nullptr, 0, dst, scratch);
-        }
+        const int workers = std::min(K, g_max_threads);
+        par_for(workers, [&](int worker) {
+            vector<u64> scratch;
+            for (int col = worker; col < K; col += workers) {
+                auto src = w.priv_in.data() + col * cone.inputs;
+                arc4random_buf(src, native.inputs * sizeof(u64));
+                auto dst = profile.sim ? src + native.inputs : pub.pub.data() + col * cone.outputs;
+                native.eval_64lanes(src, 1, nullptr, nullptr, 0, dst, scratch);
+            }
+        });
         return w;
     }
     // Bind all mode parameters and application records before the library
     // samples J. The verifier derives lengths from its embedded circuit.
     Bytes encode() {
         BitWriter w;
+        w.buf.reserve(8 + (profile.sim ? 0 : pub.pub.size() * sizeof(u64))
+                        + (words() + extra.size()) * sizeof(u32) + sizeof(Digest));
         profile.write(w);
         if (!profile.sim) write_planes(w, pub);
         w.put_bytes(pins.images.data(), words() * sizeof(u32));
@@ -97,6 +107,8 @@ struct Job {
     }
     void read(BitReader &r, View raw) {
         if (!profile.sim) read_planes(r, pub);
+        pins.images.resize(words());
+        if (profile.mode == Stream) extra.resize(epochs * 8);
         require(r.get_bytes(pins.images.data(), words() * sizeof(u32)) &&
                 r.get_bytes(extra.data(), extra.size() * sizeof(u32)) && r.at_exact_end(),
                 "delegation statement length");

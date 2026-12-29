@@ -4,8 +4,8 @@
 #include <spliff/outer_pcs.hpp>
 
 extern "C" void spark_seed(uint8_t *);
-extern "C" void spark_noise(int64_t *, size_t, uint64_t, const uint8_t *);
-extern "C" bool spark_accept(const int64_t *, const int64_t *, size_t, uint64_t);
+extern "C" void spark_noise(int64_t *, size_t, uint32_t, uint32_t, const uint8_t *);
+extern "C" bool spark_accept(const int64_t *, const int64_t *, size_t, uint64_t, uint64_t, uint64_t);
 namespace {
 using namespace spliff;
 using K = K0_36;
@@ -14,7 +14,7 @@ using Seed = array<u8, 32>;
 using Digits = vector<i64>;
 using Vec = vector<K>;
 using Image = vector<u64>;
-constexpr int C = 7 * 256, Blind = 36, Root = 6;
+constexpr int C = 7 * 256, Blind = 23, Root = 6, FinalRoot = 7;
 constexpr int Base = 149, Planes = 5;
 constexpr u64 P = (1ULL << 61) - 49663;
 static_assert(149ULL * 149 * 149 * 149 * 149 > Q36);
@@ -22,8 +22,33 @@ static_assert(149ULL * 149 * 149 * 149 * 149 > Q36);
 // blind, a balanced base-149 digit, and the l1 norm of one fold challenge
 // (31 coefficients of magnitude 1, eight of 2 and one of 3).
 constexpr i64 Small = 42, Digit = Base / 2, ChallengeL1 = 31 + 2 * 8 + 3;
+// The same limits as squared l2 norms of one 64-coefficient ring.
+constexpr u64 Small2 = 64 * Small * Small, Digit2 = 64 * Digit * Digit;
 // The last of five base-149 planes of a centered residue is no larger than a digit.
 static_assert(((((i64(Q36 / 2) + Digit) / Base + Digit) / Base + Digit) / Base + Digit) / Base <= Digit);
+// Every fold challenge c satisfies |c(zeta)|^2 <= ColumnOp for all roots zeta of
+// X^64 + 1, so ||c w|| <= 17 ||w|| and a difference of two challenges has
+// operator norm at most 34. Of the 2^129.04 weight patterns over half pass,
+// leaving more than 2^128 challenges per column.
+constexpr u64 ColumnOp = 289;
+// A row of m challenges also satisfies sum_j |c_j(zeta)|^2 <= row_op(m), which
+// gives ||sum_j c_j w_j||^2 <= row_op(m) sum_j ||w_j||^2 by Cauchy-Schwarz.
+// About 40% of rows of accepted columns pass on the first draw.
+constexpr u64 row_op(int m) {
+    constexpr int width[] = {2, 3, 4, 5, 6, 8, 12, 16, 24, 32};
+    constexpr u64 limit[] = {356, 472, 580, 688, 790, 992, 1378, 1756, 2492, 3210};
+    for (size_t i = 0; i < std::size(width); i++)
+        if (width[i] == m)
+            return limit[i];
+    return 0;
+}
+// The terminal variance is at least alpha^2 = (Wide / WideDen)^2 times the largest
+// squared shift, and rejection uses ln M = 12 / alpha + 1 / (2 alpha^2).
+constexpr u64 Wide = 7, WideDen = 2;
+constexpr u64 LogM = 24 * Wide * WideDen + WideDen * WideDen, LogMDen = 2 * Wide * Wide;
+// Terminal columns end in uniform base-85 rings. Those beyond the commitment
+// rank are the Module-LWE secret that hides the column images.
+constexpr int LeafRank = 27, LeafSecret = 24, LeafBlind = LeafRank + LeafSecret;
 void require(bool ok) {
     if (!ok)
         throw std::invalid_argument("invalid opening");
@@ -52,7 +77,47 @@ Slots to_slots(const i64 *p) {
         a[i] = q36_from_signed(p[i]);
     return ring36().poly_to_slots_k0(a);
 }
-StreamMatrix36 key(int i) { return StreamMatrix36("sparkprove/r36/matrix/v3", i); }
+// One independent stream for each 2,048-ring block. A single StreamMatrix36
+// repeats its columns with that period, and two rings one period apart could
+// then exchange contents without changing the image.
+struct Key {
+    static constexpr int Period = StreamMatrix36::SHARED_BLK_RINGS;
+    static constexpr int Page = StreamMatrix36::PAGE;
+    vector<StreamMatrix36> blocks;
+    vector<std::shared_ptr<StreamMatrix36::Page>> pages;
+    int cached_rank = 0;
+    Key(int id, int rings, int rank_for_pages = 0) {
+        require(id >= 0 && id < 4096 && rings > 0);
+        static std::mutex lock;
+        static std::unordered_map<int, StreamMatrix36> pool;
+        blocks.resize((rings + Period - 1) / Period);
+        {
+            std::lock_guard<std::mutex> guard(lock);
+            for (size_t b = 0; b < blocks.size(); b++) {
+                int key_id = id + 4096 * int(b);
+                auto it = pool.find(key_id);
+                if (it == pool.end())
+                    it = pool.emplace(key_id, StreamMatrix36("sparkprove/r36/matrix/v4", key_id)).first;
+                blocks[b] = it->second;
+            }
+        }
+        if (rank_for_pages > 0) {
+            cached_rank = rank_for_pages;
+            int total_pages = (rings + Page - 1) / Page;
+            pages.resize(total_pages);
+            for (int pg = 0; pg < total_pages; pg++) {
+                int r0 = pg * Page;
+                int blk_idx = r0 / Period;
+                int local_r0 = r0 % Period;
+                pages[pg] = blocks[blk_idx].page(local_r0, Page, rank_for_pages);
+            }
+        }
+    }
+    void expand(int k, int r, u64 *out) const { blocks[r / Period].expand_poly(k, r % Period, out); }
+    inline const Slots &cached_slots(int r, int k) const {
+        return pages[r / Page]->slots[(r % Page) * cached_rank + k];
+    }
+};
 Seed secret() {
     Seed s;
     spark_seed(s.data());
@@ -119,7 +184,7 @@ struct Dot {
 // response has a much larger range than a digit and stays all-integer.
 template <typename T>
 Image commit(int id, const T *x, int m, int h, int rank, bool sparse) {
-    const auto matrix = key(id);
+    const Key matrix(id, h, rank);
     const int workers = std::min(12, h), width = m * rank * 8;
     vector<Vec> parts(workers, Vec(width));
     par_for(workers, [&](int tid) {
@@ -141,12 +206,11 @@ Image commit(int id, const T *x, int m, int h, int rank, bool sparse) {
             if (!count)
                 continue;
             for (int k = 0; k < rank; k++) {
-                u64 raw[64];
-                matrix.expand_poly(k, r, raw);
+                const Slots &sl = matrix.cached_slots(r, k);
                 for (int i = 0; i < count; i++) {
                     const int j = active[i];
                     for (int s = 0; s < 8; s++)
-                        sums[(j * rank + k) * 8 + s].add(columns[j][s], raw + 8 * s);
+                        sums[(j * rank + k) * 8 + s].add(columns[j][s], sl[s].c.data());
                 }
             }
         }
@@ -163,50 +227,40 @@ Image commit(int id, const T *x, int m, int h, int rank, bool sparse) {
     return image;
 }
 
-// Only the deferred rank-six roots have strictly base-85 inputs. The
-// matrix is sampled in slots, so invert it before splitting coefficients.
-// Each SGEMM contracts exactly ONE ring. Combine rings in signed integers.
-Image bind_amx(int id, const i8 *x, int h, bool sparse) {
+// Only the deferred roots have strictly base-85 inputs. Use pre-cached 12-bit
+// Toeplitz limb pages (`prepare_limbs`) + batched Apple AMX `cblas_sgemm` across
+// 256-ring pages (`commit_amx`), avoiding per-ring key expansion and NTT inversion.
+Image bind_amx(int id, const i8 *x, int h, int rank, bool sparse) {
     static_assert(64 * 4095 * Small < (1 << 24));
-    const auto matrix = key(id);
-    const int workers = std::min(12, h);
-    vector<array<i128, Root * 64>> parts(workers);
-    par_for(workers, [&](int tid) {
-        alignas(64) float rotations[64 * 64], limbs[3 * Root * 64], product[3 * Root * 64];
-        for (int r = tid * h / workers; r < (tid + 1) * h / workers; r++) {
-            const i8 *p = x + 64 * r;
-            if (sparse && std::all_of(p, p + 64, [](i8 v) { return !v; }))
+    require(rank == Root || rank == FinalRoot);
+    const Key matrix(id, h);
+    vector<i64> sum(size_t(rank) * 64, 0);
+    constexpr int Page = StreamMatrix36::PAGE;
+    for (int first = 0; first < h; first += Page) {
+        int n = std::min(Page, h - first);
+        const auto &blk = matrix.blocks[first / Key::Period];
+        int local_first = first % Key::Period;
+        auto p = blk.page(local_first, Page, rank);
+        blk.prepare_limbs(*p);
+        if (sparse) {
+            bool any = false;
+            for (int i = 0; i < n * 64; i++) {
+                if (x[first * 64 + i] != 0) {
+                    any = true;
+                    break;
+                }
+            }
+            if (!any)
                 continue;
-            for (int i = 0; i < 64; i++)
-                for (int j = 0; j < 64; j++)
-                    rotations[i * 64 + j] = float(j <= i ? p[i - j] : -p[64 + i - j]);
-            for (int k = 0; k < Root; k++) {
-                u64 raw[64], poly[64];
-                matrix.expand_poly(k, r, raw);
-                Slots slots;
-                for (int s = 0; s < 8; s++)
-                    slots[s] = residue(raw + s * 8);
-                ring36().k0_slots_to_poly(slots, poly);
-                for (int b = 0; b < 3; b++)
-                    for (int i = 0; i < 64; i++)
-                        limbs[(3 * k + b) * 64 + i] = float((poly[i] >> (12 * b)) & 4095);
-            }
-            amx_sgemm_row_major(false, true, 3 * Root, 64, 64, 1, limbs, 64, rotations, 64, 0, product, 64);
-            for (int k = 0; k < Root; k++) {
-                const float *v = product + k * 192;
-                for (int i = 0; i < 64; i++)
-                    parts[tid][64 * k + i] += i64(v[i]) + 4096 * (i64(v[i + 64]) + 4096 * i64(v[i + 128]));
-            }
         }
-    });
-    Image image(Root * 64);
-    for (int k = 0; k < Root; k++) {
+        StreamMatrix36::commit_amx(*p, x + size_t(first) * 64, n, 1, sum);
+    }
+    Image image(rank * 64);
+    for (int k = 0; k < rank; k++) {
         u64 poly[64];
-        for (int i = 0; i < 64; i++) {
-            i128 sum = 0;
-            for (auto &part : parts)
-                sum += part[k * 64 + i];
-            poly[i] = q36_from_signed(sum);
+        for (int d = 0; d < 64; d++) {
+            i64 v = sum[(k * 8 + d % 8) * 8 + d / 8];
+            poly[d] = q36_from_signed(v);
         }
         auto slots = ring36().poly_to_slots_k0(poly);
         for (int s = 0; s < 8; s++)
@@ -218,7 +272,7 @@ struct Wire {
     bool prove, sparse;
     BitReader in;
     BitWriter out;
-    Hash tr{"sparkprove/r36/cascade/v3"};
+    Hash tr{"sparkprove/r36/cascade/v4"};
     double start = now_ms();
     Wire(bool p, bool ct, const u8 *seed, u8 *bytes, size_t n)
         : prove(p), sparse(p && !ct), in(bytes, n) {
@@ -254,22 +308,17 @@ Alpha coins(const Wire &t, int id, int rank) {
     return a;
 }
 void project(int id, int n, const Alpha &alpha, K *dst) {
-    auto matrix = key(id);
-    // expand_poly uses r modulo the shared block size. Reuse this
-    // projection only within the current matrix and challenge.
-    const int period = std::min(n, StreamMatrix36::SHARED_BLK_RINGS);
-    par_for(period, [&](int r) {
+    const int rank = int(alpha.size());
+    const Key matrix(id, n, rank);
+    par_for(n, [&](int r) {
         Dot dot[8];
-        u64 raw[64];
-        for (int k = 0; k < int(alpha.size()); k++) {
-            matrix.expand_poly(k, r, raw);
+        for (int k = 0; k < rank; k++) {
+            const Slots &sl = matrix.cached_slots(r, k);
             for (int s = 0; s < 8; s++)
-                dot[s].add(alpha[k][s], raw + 8 * s);
+                dot[s].add(alpha[k][s], sl[s].c.data());
         }
         for (int s = 0; s < 8; s++)
             dst[r * 8 + s] = dot[s].value();
-        for (int j = r + period; j < n; j += period)
-            std::copy_n(dst + r * 8, 8, dst + j * 8);
     });
 }
 struct Form {
@@ -283,10 +332,10 @@ struct Form {
             x = x.scale(radix);
         }
     }
-    void bind(const Wire &t, int id, int r, int len, const u64 *image) {
-        auto a = coins(t, id, Root);
+    void bind(const Wire &t, int id, int r, int len, const u64 *image, int rank = Root) {
+        auto a = coins(t, id, rank);
         project(id, len, a, &q[r * 8]);
-        for (int j = 0; j < Root * 8; j++)
+        for (int j = 0; j < rank * 8; j++)
             target = target + a[j / 8][j % 8] * residue(image + 8 * j);
     }
 };
@@ -303,14 +352,16 @@ constexpr i64 MaxAux = Top * 42 + (85LL * 85 * 85 * 85 - 1) / 2;
 static_assert(2000000LL * 42 * 63 + MaxAux * (63 + 65) + 63 < i64(Q36 / 2));
 constexpr u64 limb(u64 x, int i) { return (x >> (6 * i)) & 63; }
 struct Bridge {
-    int count, digits, rings;
-    const u64 *images, *target;
+    int count, last_len, digits, rings;
+    const u64 *images, *raw_weights, *target;
     vector<array<u64, 3>> weights;
     Digits witness;
     Bridge(const Wire &io, const i8 *x, const u64 *img, const u64 *w, const u64 *v, int cnt, int n)
-        : count(cnt), digits(cnt * (10 * C + 64 * Blind) + 3 * n + 64 * Blind),
-          rings(digits / 64 + Aux + Pad), images(img), target(v) {
+        : count(cnt), last_len(n), digits(cnt * (10 * C + 64 * Blind) + 3 * n + 64 * Blind),
+          rings(digits / 64 + Aux + Pad), images(img), raw_weights(w), target(v) {
         require(digits % 64 == 0 && digits <= 2000000);
+        if (!io.prove)
+            return;
         weights.resize(digits);
         par_for(count + 1, [&](int i) {
             int l = i < count ? 10 : 3;
@@ -328,8 +379,6 @@ struct Bridge {
                 }
             }
         });
-        if (!io.prove)
-            return;
         witness.resize(rings * 64);
         std::copy_n(x, digits, witness.begin());
         for (int c = 0; c < 3; c++) {
@@ -361,7 +410,7 @@ struct Bridge {
         }
         // Independent post-commitment multipliers check the zero constant
         // coordinate of each lift pad. Its seven other coordinates are fresh.
-        Hash h("sparkprove/r36/lift/v3");
+        Hash h("sparkprove/r36/lift/v4");
         h.put(secret());
         Slots pad;
         for (int i = 0; i < 8; i++) {
@@ -372,36 +421,177 @@ struct Bridge {
     }
     Form equations(Wire &t) const {
         Form f(rings);
+        const int stride_r = C * 10 / 64 + Blind;
+        const int data_rings = digits / 64;
+        vector<Alpha> bind_alphas(count + 1);
+        vector<Key> bind_keys;
+        bind_keys.reserve(count + 1);
         for (int i = 0; i <= count; i++) {
-            int r = i * (C * 10 / 64 + Blind);
-            int len = i < count ? C * 10 / 64 + Blind : digits / 64 - r;
-            f.bind(t, i, r, len, images + i * 64 * Root);
+            int r0 = i * stride_r;
+            int len = i < count ? stride_r : data_rings - r0;
+            int rank = i < count ? Root : FinalRoot;
+            bind_alphas[i] = coins(t, i, rank);
+            bind_keys.emplace_back(i, len, rank);
+            const u64 *img = images + i * 64 * Root;
+            for (int j = 0; j < rank * 8; j++)
+                f.target = f.target + bind_alphas[i][j / 8][j % 8] * residue(img + 8 * j);
         }
-        Vec row(8 * (digits / 64 + Aux));
-        if (t.prove)
-            par_for(int(row.size() / 8), [&](int r) {
-                auto v = to_slots(&witness[64 * r]);
-                std::copy(v.begin(), v.end(), row.begin() + 8 * r);
+        par_for(data_rings, [&](int r) {
+            int i = std::min(count, r / stride_r);
+            int local_r = r - i * stride_r;
+            Dot dot[8];
+            const auto &alpha = bind_alphas[i];
+            const auto &mat = bind_keys[i];
+            const int rank = int(alpha.size());
+            for (int k = 0; k < rank; k++) {
+                const Slots &sl = mat.cached_slots(local_r, k);
+                for (int s = 0; s < 8; s++)
+                    dot[s].add(alpha[k][s], sl[s].c.data());
+            }
+            for (int s = 0; s < 8; s++)
+                f.q[r * 8 + s] = dot[s].value();
+        });
+
+        if (!t.prove) {
+            array<array<u64, Checks>, Reps> betas;
+            array<array<u64, Aux * 64>, Reps> extras{};
+            array<K, Reps> lift{};
+            array<u64, Reps> pad_weight{};
+            for (int rep = 0; rep < Reps; rep++) {
+                for (int i = 0; i < Checks; i++)
+                    betas[rep][i] = t.coin("limb equation", rep * Checks + i).c[0];
+                for (int c = 0; c < 3; c++)
+                    for (int i = 0; i < Limbs; i++) {
+                        int j = c * Limbs + i;
+                        lift[rep].c[0] = q36_add(lift[rep].c[0], q36_mul(betas[rep][j], limb(target[c], i)));
+                        auto add = [&](int index, i64 scale) {
+                            const u64 a = q36_mul(betas[rep][j], q36_from_signed(scale));
+                            constexpr u64 power[] = {1, 85, 85 * 85, 85 * 85 * 85, Top};
+                            for (int k = 0; k < 5; k++)
+                                extras[rep][5 * index + k] =
+                                    q36_add(extras[rep][5 * index + k], q36_mul(a, power[k]));
+                        };
+                        add(c * Limbs, -i64(limb(P, i)));
+                        if (i)
+                            add(j, 1);
+                        if (i + 1 < Limbs)
+                            add(j + 1, -64);
+                    }
+                pad_weight[rep] = t.coin("zero trace", rep).c[0];
+            }
+            for (auto &v : lift)
+                t.field(v.c.data() + 1, 7);
+            array<K, Reps> mu;
+            for (int rep = 0; rep < Reps; rep++) {
+                mu[rep] = t.coin("combine lifts", rep);
+                f.plane(data_rings + Aux, rep, mu[rep].scale(pad_weight[rep]));
+                f.target = f.target + mu[rep] * lift[rep];
+            }
+            constexpr u64 pow85[10] = {
+                1ULL,
+                85ULL,
+                7225ULL,
+                614125ULL,
+                52200625ULL,
+                4437053125ULL,
+                377149515625ULL,
+                32057708828125ULL,
+                2724905250390625ULL,
+                231616946283203125ULL,
+            };
+            auto mul_p61 = [](u64 a, u64 b) -> u64 {
+                u128 prod = u128(a) * b;
+                u128 y = (prod & ((1ULL << 61) - 1)) + (prod >> 61) * 49663;
+                u64 s = u64(y & ((1ULL << 61) - 1)) + u64(y >> 61) * 49663;
+                return s >= P ? s - P : s;
+            };
+            const int total_r = data_rings + Aux;
+            par_for(total_r, [&](int r) {
+                array<u64, 64> v_rep[Reps];
+                if (r >= data_rings) {
+                    int off = (r - data_rings) * 64;
+                    for (int rep = 0; rep < Reps; rep++)
+                        std::copy_n(&extras[rep][off], 64, v_rep[rep].data());
+                } else {
+                    int blk = std::min(count, r / stride_r);
+                    int in_blk_dig = (r - blk * stride_r) * 64;
+                    int active_lim = blk < count ? 10 * C : 3 * last_len;
+                    if (in_blk_dig >= active_lim)
+                        return;
+                    int l = blk < count ? 10 : 3;
+                    for (int rep = 0; rep < Reps; rep++)
+                        v_rep[rep].fill(0);
+                    for (int j = 0; j < 64 && in_blk_dig + j < active_lim; j++) {
+                        int d_idx = in_blk_dig + j;
+                        int w_idx = d_idx / l;
+                        int p_idx = d_idx - w_idx * l;
+                        const u64 *src = raw_weights + 3 * (blk * C + w_idx);
+                        u64 wc0 = p_idx ? mul_p61(src[0], pow85[p_idx]) : src[0];
+                        u64 wc1 = p_idx ? mul_p61(src[1], pow85[p_idx]) : src[1];
+                        u64 wc2 = p_idx ? mul_p61(src[2], pow85[p_idx]) : src[2];
+                        u64 z0 = 0, z1 = 0, z2 = 0, z3 = 0, z4 = 0;
+                        const u64 wcs[3] = {wc0, wc1, wc2};
+                        for (int c = 0; c < 3; c++) {
+                            u64 val = wcs[c];
+                            int base_i = Limbs * c;
+                            for (int i = 0; i < Limbs; i++) {
+                                u64 lb = (val >> (6 * i)) & 63;
+                                if (!lb)
+                                    continue;
+                                int bi = base_i + i;
+                                z0 += lb * betas[0][bi];
+                                z1 += lb * betas[1][bi];
+                                z2 += lb * betas[2][bi];
+                                z3 += lb * betas[3][bi];
+                                z4 += lb * betas[4][bi];
+                            }
+                        }
+                        v_rep[0][j] = q36_reduce(z0);
+                        v_rep[1][j] = q36_reduce(z1);
+                        v_rep[2][j] = q36_reduce(z2);
+                        v_rep[3][j] = q36_reduce(z3);
+                        v_rep[4][j] = q36_reduce(z4);
+                    }
+                }
+                Slots s_rep[Reps];
+                for (int rep = 0; rep < Reps; rep++)
+                    s_rep[rep] = ring36().vec64_to_k0_dual(v_rep[rep].data());
+                for (int s = 0; s < 8; s++) {
+                    Dot dot;
+                    for (int rep = 0; rep < Reps; rep++)
+                        dot.add(mu[rep], s_rep[rep][s].c.data());
+                    f.q[8 * r + s] = f.q[8 * r + s] + dot.value();
+                }
             });
+            return f;
+        }
+
+        const int total_r = digits / 64 + Aux;
+        Vec row(8 * total_r);
+        par_for(total_r, [&](int r) {
+            auto v = to_slots(&witness[64 * r]);
+            std::copy(v.begin(), v.end(), row.begin() + 8 * r);
+        });
         // Lift each independent scalar equation into K via the dual
         // transform. Only the masked nonconstant coordinates travel.
+        array<array<u64, Checks>, Reps> betas;
+        array<array<u64, Aux * 64>, Reps> extras{};
         array<Vec, Reps> dual;
         array<K, Reps> lift{};
         array<u64, Reps> pad_weight{};
         for (int rep = 0; rep < Reps; rep++) {
-            array<u64, Checks> beta;
             for (int i = 0; i < Checks; i++)
-                beta[i] = t.coin("limb equation", rep * Checks + i).c[0];
-            array<u64, Aux * 64> extra{};
+                betas[rep][i] = t.coin("limb equation", rep * Checks + i).c[0];
             for (int c = 0; c < 3; c++)
                 for (int i = 0; i < Limbs; i++) {
                     int j = c * Limbs + i;
-                    lift[rep].c[0] = q36_add(lift[rep].c[0], q36_mul(beta[j], limb(target[c], i)));
+                    lift[rep].c[0] = q36_add(lift[rep].c[0], q36_mul(betas[rep][j], limb(target[c], i)));
                     auto add = [&](int index, i64 scale) {
-                        const u64 a = q36_mul(beta[j], q36_from_signed(scale));
+                        const u64 a = q36_mul(betas[rep][j], q36_from_signed(scale));
                         constexpr u64 power[] = {1, 85, 85 * 85, 85 * 85 * 85, Top};
                         for (int k = 0; k < 5; k++)
-                            extra[5 * index + k] = q36_add(extra[5 * index + k], q36_mul(a, power[k]));
+                            extras[rep][5 * index + k] =
+                                q36_add(extras[rep][5 * index + k], q36_mul(a, power[k]));
                     };
                     add(c * Limbs, -i64(limb(P, i)));
                     if (i)
@@ -409,37 +599,63 @@ struct Bridge {
                     if (i + 1 < Limbs)
                         add(j + 1, -64);
                 }
-            auto &a = dual[rep];
-            a.resize(row.size());
-            par_for(int(row.size() / 8), [&](int r) {
-                u64 v[64];
-                if (64 * r >= digits)
-                    std::copy_n(&extra[64 * r - digits], 64, v);
-                else
+            pad_weight[rep] = t.coin("zero trace", rep).c[0];
+            dual[rep].resize(row.size());
+        }
+        const int workers = std::min(12, total_r);
+        vector<array<Dot, Reps>> sums(workers);
+        par_for(workers, [&](int tid) {
+            for (int r = tid * total_r / workers; r < (tid + 1) * total_r / workers; r++) {
+                array<u64, 64> v_rep[Reps];
+                if (64 * r >= digits) {
+                    int off = 64 * r - digits;
+                    for (int rep = 0; rep < Reps; rep++)
+                        std::copy_n(&extras[rep][off], 64, v_rep[rep].data());
+                } else {
                     for (int j = 0; j < 64; j++) {
                         auto w = weights[r * 64 + j];
-                        u64 z = 0;
-                        for (int c = 0; c < 3; c++)
-                            for (int i = 0; i < Limbs; i++)
-                                z += limb(w[c], i) * beta[Limbs * c + i];
-                        v[j] = q36_reduce(z);
+                        u64 z0 = 0, z1 = 0, z2 = 0, z3 = 0, z4 = 0;
+                        for (int c = 0; c < 3; c++) {
+                            u64 val = w[c];
+                            int base_i = Limbs * c;
+                            for (int i = 0; i < Limbs; i++) {
+                                u64 lb = (val >> (6 * i)) & 63;
+                                if (!lb)
+                                    continue;
+                                int bi = base_i + i;
+                                z0 += lb * betas[0][bi];
+                                z1 += lb * betas[1][bi];
+                                z2 += lb * betas[2][bi];
+                                z3 += lb * betas[3][bi];
+                                z4 += lb * betas[4][bi];
+                            }
+                        }
+                        v_rep[0][j] = q36_reduce(z0);
+                        v_rep[1][j] = q36_reduce(z1);
+                        v_rep[2][j] = q36_reduce(z2);
+                        v_rep[3][j] = q36_reduce(z3);
+                        v_rep[4][j] = q36_reduce(z4);
                     }
-                auto s = ring36().vec64_to_k0_dual(v);
-                std::copy(s.begin(), s.end(), a.begin() + 8 * r);
-            });
-            u64 pad = pad_weight[rep] = t.coin("zero trace", rep).c[0];
-            if (t.prove) {
-                Dot sum;
-                for (size_t j = 0; j < a.size(); j++)
-                    sum.add(a[j], row[j].c.data());
-                K full = sum.value();
-                for (int i = 0; i < Planes; i++) {
-                    full = full + to_slots(&witness[digits + (Aux + i) * 64])[rep].scale(pad);
-                    pad = q36_mul(pad, Base);
                 }
-                for (int i = 1; i < 8; i++)
-                    lift[rep].c[i] = full.c[i];
+                for (int rep = 0; rep < Reps; rep++) {
+                    auto s = ring36().vec64_to_k0_dual(v_rep[rep].data());
+                    std::copy(s.begin(), s.end(), dual[rep].begin() + 8 * r);
+                    for (int k = 0; k < 8; k++)
+                        sums[tid][rep].add(s[k], row[8 * r + k].c.data());
+                }
             }
+        });
+        for (int rep = 0; rep < Reps; rep++) {
+            K full{};
+            for (int tid = 0; tid < workers; tid++)
+                full = full + sums[tid][rep].value();
+            u64 pad = pad_weight[rep];
+            for (int i = 0; i < Planes; i++) {
+                full = full + to_slots(&witness[digits + (Aux + i) * 64])[rep].scale(pad);
+                pad = q36_mul(pad, Base);
+            }
+            for (int i = 1; i < 8; i++)
+                lift[rep].c[i] = full.c[i];
         }
         for (auto &v : lift)
             t.field(v.c.data() + 1, 7);
@@ -467,7 +683,7 @@ struct Layout {
     Layout(int step, int rings, int columns, int kb, int nd)
         : id(100 + 4 * step), m(columns), h(ceildiv(rings, m)), rank(kb), dz(nd), rows(lg(h)),
           slots(rows + 3), vars(slots + lg(m)), nmask(nd ? 2 * vars : slots + vars),
-          maskrings(ceildiv(nmask, 8) * Planes), n(h + (nd ? 1 : maskrings + 24)), off(n * dz),
+          maskrings(ceildiv(nmask, 8) * Planes), n(h + (nd ? 1 : maskrings + LeafBlind)), off(n * dz),
           cm(m * rank * Planes + maskrings + Blind), ev(m * Planes + Blind), next(off + cm + ev),
           leaf(!nd) {}
 };
@@ -476,16 +692,93 @@ struct End {
     K coeff{}, claim{};
 };
 using Challenges = vector<array<i8, 64>>;
-Challenges draw(const Hash &tr, int m) {
-    Challenges a(m);
-    for (int i = 0; i < m; i++) {
-        a[i] = sample_challenge_c64(tr, "fold", i);
-        i64 l1 = 0;
-        for (i8 c : a[i])
-            l1 += std::abs(c);
-        require(l1 == ChallengeL1);
+// c(X) c(1/X) in Z[X]/(X^64+1). At a root zeta of X^64+1 its value is |c(zeta)|^2.
+using Gram = array<i128, 64>;
+Gram gram(const array<i8, 64> &c) {
+    Gram g{};
+    for (int a = 0; a < 64; a++)
+        for (int b = 0; c[a] && b < 64; b++)
+            if (a >= b)
+                g[a - b] += c[a] * c[b];
+            else
+                g[a - b + 64] -= c[a] * c[b];
+    return g;
+}
+// g is fixed by X -> 1/X, so every g(zeta) is real and g(zeta)^8 = (g^8)(zeta)
+// is at most the l1 norm of g^8. That norm being at most limit^8 therefore
+// bounds g at every root, in integers and without rounding. A coefficient of
+// g^k is an average of g(zeta)^k over the roots. Callers keep g(zeta) below
+// 64 * ColumnOp, so no partial sum reaches 2^122.
+bool below(Gram g, u64 limit) {
+    for (int round = 0; round < 3; round++) {
+        Gram sq{};
+        for (int i = 0; i < 64; i++)
+            for (int j = 0; j < 64; j++)
+                if (i + j < 64)
+                    sq[i + j] += g[i] * g[j];
+                else
+                    sq[i + j - 64] -= g[i] * g[j];
+        g = sq;
     }
-    return a;
+    u128 l1 = 0, cap = 1;
+    for (i128 v : g)
+        l1 += u128(v < 0 ? -v : v);
+    for (int i = 0; i < 8; i++)
+        cap *= limit;
+    return l1 <= cap;
+}
+static_assert(u128(ChallengeL1) * ChallengeL1 <= 64 * ColumnOp);
+// Counters separate rows and candidates. Each loop stops at its first accepted
+// draw, which depends on the transcript alone.
+Challenges draw(const Hash &tr, int m) {
+    const u64 row = row_op(m);
+    require(row && m <= 64);
+    Challenges a(m);
+    vector<Gram> grams(m);
+    for (int epoch = 0;; epoch++) {
+        require(epoch < 256);
+        vector<int> failed(m);
+        auto sample_col = [&](int i) {
+            for (int attempt = 0; attempt < 256; attempt++) {
+                a[i] = sample_challenge_c64(tr, "fold", (epoch << 14) | (attempt << 6) | i);
+                i64 l1 = 0;
+                for (i8 c : a[i])
+                    l1 += std::abs(c);
+                grams[i] = gram(a[i]);
+                if (l1 == ChallengeL1 && below(grams[i], ColumnOp))
+                    return;
+            }
+            failed[i] = 1;
+        };
+        if (m >= 8)
+            par_for(m, sample_col);
+        else
+            for (int i = 0; i < m; i++)
+                sample_col(i);
+        Gram total{};
+        for (int i = 0; i < m; i++) {
+            require(!failed[i]);
+            for (int k = 0; k < 64; k++)
+                total[k] += grams[i][k];
+        }
+        if (below(total, row))
+            return a;
+    }
+}
+u64 ring_norm(const i64 *x) {
+    u128 sum = 0;
+    for (int k = 0; k < 64; k++)
+        sum += u128(i128(x[k]) * x[k]);
+    return sum > UINT64_MAX ? UINT64_MAX : u64(sum);
+}
+// Smallest integer whose square is at least x.
+u64 root_up(u128 x) {
+    u64 r = u64(std::sqrt(double(x)));
+    while (u128(r) * r < x)
+        r++;
+    while (r && u128(r - 1) * (r - 1) >= x)
+        r--;
+    return r;
 }
 Digits fold(const Digits &w, int n, const Challenges &a, bool sparse) {
     Digits z(n * 64);
@@ -505,51 +798,67 @@ struct Hop : Layout {
     Image t, cm_root, ev_root;
     End end;
     Challenges a;
-    // Public magnitude limits: `in` per ring of the input vector, `sum[r]` for
-    // ring r summed over the columns. The terminal response variance follows.
-    vector<i64> in, sum;
+    // Public limits on squared l2 norms: `in` per ring of the input vector,
+    // `sum[r]` for ring r summed over the columns. The terminal response
+    // variance follows from them.
+    vector<u64> in, sum;
     u64 var = 0;
+    u128 shift = 0;
+    int threes = 0, twos = 0;
     explicit Hop(Layout l) : Layout(l) {}
-    // Limit on every coefficient of ring r of column j: input rings first,
+    // Limit on the squared norm of ring r of column j: input rings first,
     // then the packed terminal mask planes, then uniform blinds.
-    i64 limit(int j, int r) const {
+    u64 limit(int j, int r) const {
         if (r < h) {
             size_t i = size_t(j) * h + r;
             return i < in.size() ? in[i] : 0;
         }
-        return leaf && r < h + maskrings ? Digit : Small;
+        return leaf && r < h + maskrings ? Digit2 : Small2;
     }
-    // Every coefficient of ring r of fold(w, n, a) is at most ChallengeL1 * sum[r]
-    // in magnitude, for every challenge. Returns the limits of the rings of `raw`.
-    // At the leaf it fixes the response variance instead: rejection sampling with
-    // M = exp(1 + 1/288) needs var >= 144 |shift|^2, and the smallest level of the
-    // sampler's recurrence that covers the worst case is the one used.
-    vector<i64> bound(vector<i64> limits) {
+    // Ring r of fold(w, n, a) has squared norm at most row_op(m) * sum[r] for
+    // every accepted challenge row. Returns the limits of the rings of `raw`:
+    // each balanced division by the base adds at most a ring of digits to the
+    // norm before dividing it. At the leaf the same bound, summed over the
+    // rings, limits the squared shift. The response variance is the smallest
+    // value of the sampler's schedule that is at least alpha^2 times that
+    // limit, whatever the witness and the challenge.
+    vector<u64> bound(vector<u64> limits) {
         in = std::move(limits);
         sum.assign(n, 0);
         for (int j = 0; j < m; j++)
             for (int r = 0; r < n; r++)
                 sum[r] += limit(j, r);
-        vector<i64> out;
+        const u64 row = row_op(m);
+        require(row);
+        vector<u64> out;
         if (!leaf) {
-            out.assign(next, Digit);
+            out.assign(next, Digit2);
             for (int r = 0; r < n; r++) {
-                i64 top = ChallengeL1 * sum[r];
+                u64 norm = root_up(u128(row) * sum[r]);
                 for (int i = 0; i + 1 < dz; i++)
-                    top = (top + Digit) / Base;
-                out[r * dz + dz - 1] = top;
+                    norm = (norm + 8 * Digit + Base - 1) / Base;
+                require(norm < (1ULL << 31));
+                out[r * dz + dz - 1] = norm * norm;
             }
+            std::fill_n(out.begin() + off + cm - Blind, Blind, Small2);
+            std::fill_n(out.begin() + next - Blind, Blind, Small2);
             return out;
         }
-        u128 shift = 0;
-        for (i64 v : sum)
-            shift += 64 * u128(ChallengeL1 * v) * u128(ChallengeL1 * v);
-        int level = 0;
-        while (level < 17 && CdtGaussianSampler::variance_for_level(level) < 144 * shift)
-            level++;
-        var = CdtGaussianSampler::variance_for_level(level);
+        for (u64 v : sum)
+            shift += u128(row) * v;
+        const u128 need = (shift * Wide * Wide + WideDen * WideDen - 1) / (WideDen * WideDen);
+        // Radix-three steps first, then at most six radix-two steps.
+        for (int a = 0; a <= 24; a++) {
+            u128 v = 64;
+            for (int i = 0; i < a; i++)
+                v = 9 * v + 64;
+            for (int b = 0; b <= 6; b++, v = 4 * v + 64)
+                if (v >= need && v < (u128(1) << 62) && (!var || v < var))
+                    var = u64(v), threes = a, twos = b;
+        }
         // Covered, and fourteen standard deviations stay below q/2.
-        require(var >= 144 * shift && 196 * u128(var) < u128(Q36 / 2) * (Q36 / 2));
+        require(var && u128(var) * WideDen * WideDen >= shift * Wide * Wide &&
+                196 * u128(var) < u128(Q36 / 2) * (Q36 / 2));
         return out;
     }
     // The commitment root includes the zero-sum mask before any
@@ -558,7 +867,7 @@ struct Hop : Layout {
         if (io.prove) {
             w.resize(m * n * 64);
             masks.resize((leaf ? m : 1) * maskrings / Planes * 8);
-            Hash random("sparkprove/r36/libra/v3");
+            Hash random("sparkprove/r36/libra/v4");
             random.put(secret());
             for (size_t j = 0; j < masks.size(); j++)
                 masks[j] = sample_k0_36(random, "coefficient", j);
@@ -570,10 +879,10 @@ struct Hop : Layout {
                 if (leaf)
                     for (int b = 0; b < maskrings / Planes; b++)
                         pack(&masks[(j * (maskrings / Planes) + b) * 8], dst + (h + b * Planes) * 64);
-                randomize(dst + (n - (leaf ? 24 : 1)) * 64, leaf ? 24 * 64 : 64);
+                const int blind = leaf ? LeafBlind : 1;
+                randomize(dst + (n - blind) * 64, blind * 64);
                 for (int r = 0; r < n; r++)
-                    for (int k = 0; k < 64; k++)
-                        invariant(std::abs(dst[r * 64 + k]) <= limit(j, r));
+                    invariant(ring_norm(dst + r * 64) <= limit(j, r));
             }
         }
         if (leaf) {
@@ -759,7 +1068,7 @@ struct Hop : Layout {
         return f;
     }
     // The same slot functional acts on a data column, the Gaussian
-    // nonce and the response. The last 24 rings only blind the image.
+    // nonce and the response. The last LeafBlind rings only blind the image.
     Slots evaluate(const i64 *x) const {
         Slots out{};
         for (int r = 0; r < h; r++) {
@@ -816,9 +1125,10 @@ struct Hop : Layout {
         if (io.prove) {
             // An attempt ends in acceptance with probability 1/M up to the
             // negligible tails cut by `bounded`, whatever the witness and the
-            // challenge, so 256 attempts all fail with probability below 2^-160.
+            // challenge. With ln M < 6.2 the cap fails with probability below 2^-190.
+            static_assert(LogM * 10 < 62 * LogMDen);
             for (int tries = 0;; tries++) {
-                invariant(tries < 256);
+                invariant(tries < 65536);
                 // Assign independent seeds to stripes before dispatch. Worker
                 // scheduling must not affect which stream a stripe uses.
                 array<Seed, 12> seeds;
@@ -826,23 +1136,25 @@ struct Hop : Layout {
                     s = secret();
                 par_for(12, [&](int i) {
                     auto l = i * z.size() / 12, r = (i + 1) * z.size() / 12;
-                    spark_noise(z.data() + l, r - l, var, seeds[i].data());
+                    spark_noise(z.data() + l, r - l, threes, twos, seeds[i].data());
                 });
                 auto c = commit(id, z.data(), 1, n, rank, false);
                 d = digest(io, c, evaluate(z.data()));
                 Hash h = io.tr;
                 h.put(d);
-                auto shift = fold(w, n, draw(h, m), io.sparse);
+                auto offset = fold(w, n, draw(h, m), io.sparse);
                 u128 norm = 0;
-                for (size_t j = 0; j < z.size(); j++) {
-                    invariant(std::abs(shift[j]) <= ChallengeL1 * sum[j / 64]);
-                    norm += i128(shift[j]) * shift[j];
-                    z[j] += shift[j];
+                for (int r = 0; r < n; r++) {
+                    u64 ring = ring_norm(&offset[64 * r]);
+                    invariant(ring <= u128(row_op(m)) * sum[r]);
+                    norm += ring;
                 }
+                for (size_t j = 0; j < z.size(); j++)
+                    z[j] += offset[j];
                 // Implied by the line above and the choice of var. Which
                 // challenge was drawn never decides whether to draw again.
-                invariant(144 * norm <= var);
-                if (bounded(z) && spark_accept(z.data(), shift.data(), z.size(), var))
+                invariant(norm <= shift && norm * Wide * Wide <= u128(var) * WideDen * WideDen);
+                if (bounded(z) && spark_accept(z.data(), offset.data(), z.size(), var, LogM, LogMDen))
                     break;
             }
             io.out.put_bytes(d.data(), 32);
@@ -880,15 +1192,19 @@ struct Hop : Layout {
     }
 };
 void cascade(Wire &io, const Bridge &bridge) {
-    constexpr int cols[] = {16, 8, 6, 5, 6}, ranks[] = {22, 20, 19, 18, 20}, planes[] = {3, 2, 2, 2, 0};
+    constexpr int cols[] = {32, 12, 6, 4, 3}, ranks[] = {5, 5, 5, 5, LeafRank}, planes[] = {3, 2, 2, 2, 0};
     std::unique_ptr<Hop> prev;
     // Base-85 data, quotient and carry digits, then the base-149 lift pad.
-    vector<i64> limits(bridge.rings, Small);
-    std::fill(limits.end() - Pad, limits.end(), Digit);
+    vector<u64> limits(bridge.rings, Small2);
+    std::fill(limits.end() - Pad, limits.end(), Digit2);
     for (int step = 0; step < 5; step++) {
         auto hop = std::make_unique<Hop>(
             Layout(step, prev ? prev->next : bridge.rings, cols[step], ranks[step], planes[step]));
         limits = hop->bound(std::move(limits));
+        if (std::getenv("CONE_PROFILE"))
+            fprintf(stderr, "cap=shape step=%d rings=%d m=%d h=%d n=%d rank=%d next=%d var=%llu threes=%d twos=%d shift=%.0f\n",
+                    step, prev ? prev->next : bridge.rings, hop->m, hop->h, hop->n, hop->rank, hop->next,
+                    (unsigned long long)hop->var, hop->threes, hop->twos, double(hop->shift));
         hop->bind(io, prev ? prev->raw : bridge.witness);
         Form f = prev ? prev->equations(io) : bridge.equations(io);
         hop->reduce(io, std::move(f));
@@ -899,14 +1215,14 @@ void cascade(Wire &io, const Bridge &bridge) {
     }
 }
 } // namespace
-extern "C" bool spark_bind(size_t index, const int8_t *digits, size_t len, uint64_t *out,
+extern "C" bool spark_bind(size_t index, const int8_t *digits, size_t len, size_t rank, uint64_t *out,
                            bool constant_time_zk, bool amx) noexcept {
     try {
-        require(len && len % 64 == 0 && len <= 2000000);
+        require(len && len % 64 == 0 && len <= 2000000 && (int(rank) == Root || int(rank) == FinalRoot));
         if (amx)
             require(std::all_of(digits, digits + len, [](i8 v) { return -Small <= v && v <= Small; }));
-        auto image = amx ? bind_amx(int(index), digits, int(len / 64), !constant_time_zk)
-                         : commit(int(index), digits, 1, int(len / 64), Root, !constant_time_zk);
+        auto image = amx ? bind_amx(int(index), digits, int(len / 64), int(rank), !constant_time_zk)
+                         : commit(int(index), digits, 1, int(len / 64), int(rank), !constant_time_zk);
         std::copy(image.begin(), image.end(), out);
         return true;
     } catch (...) {

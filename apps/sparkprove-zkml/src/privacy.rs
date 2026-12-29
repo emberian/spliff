@@ -69,7 +69,7 @@ fn draws(value: i64, w: Width) -> Vec<i64> {
         for (x, &v) in y.iter_mut().zip(&shift) {
             *x += v;
         }
-        let mut ratio = gaussian::Ratio::new();
+        let mut ratio = gaussian::Ratio::new(LOG_M.0, LOG_M.1);
         ratio.add(&y, &shift, w);
         if rng.accept(ratio) {
             for (j, b) in key.commit(&y).into_iter().enumerate() {
@@ -80,9 +80,14 @@ fn draws(value: i64, w: Width) -> Vec<i64> {
     }
     sample
 }
+// The width ratio alpha = 7 / 2 of the R36 terminal and its ln M = 12 / alpha + 1 / (2 alpha^2).
+const WIDE: (u128, u128) = (7, 2);
+const LOG_M: (u64, u64) = (170, 49);
 #[test]
 fn hiding_ks() {
-    let w = Width::covering(144 * D as u128 * (48 * 8u128).pow(2));
+    let w = Width::covering(
+        (D as u128 * (48 * 8u128).pow(2) * WIDE.0 * WIDE.0).div_ceil(WIDE.1 * WIDE.1),
+    );
     let a = draws(-8, w);
     let b = draws(7, w);
     let mut s = vec![0; 512];

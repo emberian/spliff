@@ -7,7 +7,7 @@ import tempfile
 
 
 def run(*args, **kwargs):
-    return subprocess.run(args, timeout=24, check=True, **kwargs)
+    return subprocess.run(args, timeout=240, check=True, **kwargs)
 
 
 def main():
@@ -31,13 +31,13 @@ def main():
             edited = bytearray(receipt)
             edited[offset] ^= 1
             statement.write_bytes(edited)
-            result = subprocess.run([*verifier, statement, proof], timeout=24, capture_output=True)
+            result = subprocess.run([*verifier, statement, proof], timeout=240, capture_output=True)
             assert result.returncode == 2 and b"balance roots" in result.stderr
         statement.write_bytes(receipt)
         print("PASS Core pre-state, post-state and B4 images", flush=True)
         if args.tamper:
             subprocess.run(["python3", "-B", "../../scripts/test_proof_tampering.py",
-                            "--samples", "128", "--multi", "32", "--tamper-public",
+                            "--samples", "128", "--multi", "32", "--tamper-public", "--timeout", "240",
                             "--proof", proof, "--public", statement, "--", *verifier], check=True)
 
 

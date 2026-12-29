@@ -1,12 +1,10 @@
 #include "state.hpp"
 #include <random>
 static bool validate(const Dag &d, const u64 *r) {
-    vector<u64> in(d.inputs), mem(d.sz), w(d.n);
+    vector<u64> mem(d.sz);
     for (int j = 0; j < d.inputs; j++)
-        in[j] = 0 - ((r[j / 64] >> (j % 64)) & 1);
-    if (!d.run(in.data(), mem.data(), w.data()))
-        return false;
-    return true;
+        mem[2 + j] = 0 - ((r[j / 64] >> (j % 64)) & 1);
+    return d.evaluate(mem.data());
 }
 static void arithmetic() {
     Dag d(20);
@@ -244,16 +242,18 @@ static void thetaCounts() {
     Word bits = d.input(0);
     for (int n : {5, 10})
         d.parity(std::span(bits).first(n));
-    vector<u64> mem(d.sz), w(d.n);
+    vector<u64> mem(d.sz);
+    auto ids = d.witnessRows();
     for (unsigned base = 0; base < 1024; base += 64) {
         array<u64, 64> in{};
         for (int bit = 0; bit < 10; ++bit)
             for (int lane = 0; lane < 64; ++lane)
                 in[bit] |= u64(((base + lane) >> bit) & 1) << lane;
-        CHECK(d.run(in.data(), mem.data(), w.data()));
+        std::copy(in.begin(), in.end(), mem.begin() + 2);
+        CHECK(d.evaluate(mem.data()));
         for (auto op : d.ops) {
             for (int j = 1; j <= op.width; ++j)
-                CHECK(w[op.w + j - 1] == mem[op.out + j]);
+                CHECK(mem[ids[op.w + j - 1]] == mem[op.out + j]);
             for (int lane = 0; lane < 64; ++lane) {
                 int count = 0;
                 for (int j = 0; j <= op.width; ++j)
@@ -356,23 +356,87 @@ static void balanceRoots(Mode mode, int count) {
     CHECK(fwrite(prefix.images.data(), 4, prefix.images.size(), stdout) == prefix.images.size());
 }
 
+// Check sampled executions across both block and column boundaries,
+// including every zero-padded row, against direct single-record inputs.
+static void checkPacking(const Statement &s, const Trace &data) {
+    vector<u64> mem(s.d.sz);
+    for (int record : {0, s.lanes - 1, s.lanes, 63, 64, s.count() - 1}) {
+        for (int j = 0; j < s.inputs; ++j)
+            mem[2 + j] = 0 - ((s.row(record)[j / 64] >> (j % 64)) & 1);
+        CHECK(s.d.evaluate(mem.data()));
+        for (int v : {0, 1}) {
+            auto &ids = v ? s.d.v : data.witness;
+            for (int row = 0; row < data.blocks * H / s.lanes; ++row) {
+                int pos = row * s.lanes + record % s.lanes;
+                size_t block = v * data.blocks + pos / H;
+                size_t word = (block * K + record / s.lanes) * (H / 64) + pos % H / 64;
+                u64 bit = (data.planes[word] >> (pos % 64)) & 1;
+                CHECK(bit == (row < int(ids.size()) ? mem[ids[row]] & 1 : 0));
+            }
+        }
+    }
+}
+
+// The packed SPL relation can be tested with independent arithmetic
+// even when the separate ELF execution fixture is unavailable.
+static void splPacking() {
+    Statement s(Mode::Spl, 256);
+    s.generate();
+    par(K, [&](int col) {
+        for (int j = 0; j < s.lanes; ++j) {
+            u64 *r = s.row(col * s.lanes + j);
+            bool alias = j % 2;
+            if (alias) std::copy_n(r + 27, 4, r + 79);
+            auto &b = serializeAccounts(r, alias);
+            if (j < 4) {
+                Buffer fresh;
+                fresh.encode(r, alias);
+                CHECK(fresh.b == b.b);
+            }
+            b.parse(r);
+            r[101] = r[100] - 105;
+            r[102] = r[106] = alias ? r[9] : r[9] - r[83];
+            r[103] = r[107] = alias ? r[9] : r[61] + r[83];
+            r[104] = r[9];
+            r[105] = r[61];
+            if (!alias) {
+                b.set(160, r[102]);
+                b.set(21088, r[103]);
+            }
+        }
+    });
+    Trace data(s);
+    data.pack(s);
+    checkPacking(s, data);
+    puts("PASS SPL packing with 65,536 arithmetic and duplicate-account records");
+}
+
 // Native fixture records for the independent arithmetic audit only.
 int main(int argc, char **argv) {
+    if (argc == 2 && string(argv[1]) == "spl-packing") {
+        splPacking();
+        return 0;
+    }
     if (argc == 4 && string(argv[1]) == "trace") {
         for (int i = 0; i < 4; ++i) {
             if (argv[2] != string(names[i])) continue;
             Statement s(Mode(i), std::stoi(argv[3]));
             s.generate();
             s.run();
-            s.pack();
             contract::Public pub(s);
             pub.pack();
             pub.memory();
-            auto rel = contract::relation(pub);
-            spliff::PackedTrace data(rel.shape);
-            trace(s, data);
-            printf("PASS trace %s count=%d blocks=%d min_proof_scratch=%zu\n", s.name(), s.count(),
-                   rel.shape.B_blks, rel.min_scratch_bytes());
+            for (int i = 0; i < s.words; ++i)
+                if (!s.hidden(i))
+                    for (int t = 0; t < s.count(); ++t)
+                        CHECK(pub.get(i, t) == s.row(t)[i]);
+            auto rel = contract::relation(pub, pub.digest());
+            Trace data(s);
+            data.pack(s);
+            CHECK(data.blocks == rel.shape.B_blks);
+            checkPacking(s, data);
+            printf("PASS trace %s count=%d blocks=%d packed_words=%zu\n", s.name(), s.count(),
+                   rel.shape.B_blks, data.planes.size());
             return 0;
         }
         return 1;

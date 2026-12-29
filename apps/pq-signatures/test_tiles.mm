@@ -59,6 +59,7 @@ int main(int argc, char **argv) try {
         ws.opening_rounds = rounds;
         auto proof = spliff::prove_streamed_zk(ws, std::ref(trace), nullptr, nullptr, seed).serialize();
         trace.finish();
+        require(trace.generations == 1, "trace generations");
         spliff::VerifierWorkspace checker(rel);
         if (auto err = spliff::verify_streamed_zk(checker, proof))
             throw std::runtime_error(err);
@@ -66,7 +67,7 @@ int main(int argc, char **argv) try {
             first = proof;
         require(proof == first, "proof depends on the tile size");
     }
-    printf("PASS tiles lanes=%d blocks=%d bytes=%zu peak_MiB=%.3f\n", lanes, rel.shape.B_blks, first.size(),
+    printf("PASS tiles lanes=%d blocks=%d peak_MiB=%.3f\n", lanes, rel.shape.B_blks,
            peakRssGiB() * 1024);
     return 0;
 } catch (const std::exception &e) {

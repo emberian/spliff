@@ -1,5 +1,5 @@
 //! Shared Ajtai matrix in the NTT basis of F_p[X]/(X^256+1).
-//! The last sixteen rings of each column are independent short blinders.
+//! The last twenty rings of each column are independent short blinders.
 use crate::{
     field::*,
     gaussian::{Masks, Width},
@@ -9,8 +9,11 @@ use rayon::prelude::*;
 pub const D: usize = 256;
 pub const RANK: usize = 7;
 pub const C: usize = D * RANK;
-// Two blind rings per output, rounded up for the four-plane root layout.
-pub const BLIND: usize = (2 * RANK).next_multiple_of(4) * D;
+// The blind rings beyond the rank are the Module-LWE secret that hides an
+// image. Thirteen of them, the count the four-plane root layout rounds up to,
+// keep security.py above its target. Nine did not.
+pub const SECRET: usize = 13;
+pub const BLIND: usize = (RANK + SECRET).next_multiple_of(4) * D;
 pub type Image = Vec<u64>;
 pub fn pad(n: usize) -> usize {
     n.next_multiple_of(D)
@@ -76,40 +79,157 @@ fn matrix(seed: &[u8; 32], n: usize) -> Vec<u64> {
 }
 pub struct Key {
     pub n: usize,
-    pub a: Vec<u64>,
+    seed: [u8; 32],
+    pub a: std::sync::Arc<Vec<u64>>,
 }
 impl Key {
-    pub fn new(label: &str, n: usize) -> Self {
+    fn derive_seed(label: &str, n: usize) -> [u8; 32] {
         assert_eq!(n % D, 0);
         let mut h = blake3::Hasher::new_derive_key("sparkprove/ajtai7/61/v3");
         h.update(label.as_bytes());
         h.update(&(n as u64).to_le_bytes());
-        let a = matrix(h.finalize().as_bytes(), n * RANK);
-        Self { n, a }
+        *h.finalize().as_bytes()
+    }
+    pub fn new(label: &str, n: usize) -> Self {
+        static CACHE: std::sync::OnceLock<
+            std::sync::Mutex<std::collections::HashMap<[u8; 32], std::sync::Arc<Vec<u64>>>>,
+        > = std::sync::OnceLock::new();
+        let seed = Self::derive_seed(label, n);
+        let map = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+        if let Some(a) = map.lock().unwrap().get(&seed).cloned() {
+            return Self { n, seed, a };
+        }
+        let a = std::sync::Arc::new(matrix(&seed, n * RANK));
+        map.lock().unwrap().insert(seed, a.clone());
+        Self { n, seed, a }
+    }
+    pub fn verifier(label: &str, n: usize) -> Self {
+        let seed = Self::derive_seed(label, n);
+        Self {
+            n,
+            seed,
+            a: std::sync::Arc::new(Vec::new()),
+        }
+    }
+    pub fn from_slice(n: usize, a: Vec<u64>) -> Self {
+        Self {
+            n,
+            seed: [0; 32],
+            a: std::sync::Arc::new(a),
+        }
+    }
+    /// Stream the `8192`-word BLAKE3 key stripes directly into per-worker `u128`
+    /// accumulators without allocating the multi-megabyte key matrix on the verifier.
+    pub fn contract(&self, weights: &[F]) -> Vec<F> {
+        assert_eq!(weights.len(), self.n / D);
+        let total = self.n * RANK;
+        if total == 0 {
+            return vec![ZERO; C];
+        }
+        let stripes = total.div_ceil(8192);
+        let workers = rayon::current_num_threads().max(1).min(stripes);
+        let per_worker = stripes.div_ceil(workers);
+        let seed = self.seed;
+        let parts: Vec<Vec<F>> = (0..workers)
+            .into_par_iter()
+            .map(|tid| {
+                let s0 = tid * per_worker;
+                let s1 = (s0 + per_worker).min(stripes);
+                let mut out = vec![ZERO; C];
+                if s0 >= s1 {
+                    return out;
+                }
+                let mut acc = vec![[0u128; 3]; C];
+                let mut pending = 0usize;
+                let flush = |acc: &mut [[u128; 3]], out: &mut [F]| {
+                    for (dst, a) in out.iter_mut().zip(acc.iter_mut()) {
+                        if (a[0] | a[1] | a[2]) != 0 {
+                            *dst = *dst + F(a.map(reduce_u128));
+                            *a = [0; 3];
+                        }
+                    }
+                };
+                for s_idx in s0..s1 {
+                    let start = s_idx * 8192;
+                    let end = (start + 8192).min(total);
+                    let child = blake3::keyed_hash(&seed, &(s_idx as u64).to_le_bytes());
+                    let mut rng = Coins::new(child.as_bytes());
+                    let mut pos = start;
+                    while pos < end {
+                        let r = pos / C;
+                        let j_start = pos % C;
+                        let len = (C - j_start).min(end - pos);
+                        let [u0, u1, u2] = weights[r].0.map(u128::from);
+                        if (u0 | u1 | u2) == 0 {
+                            for _ in 0..len {
+                                let _ = rng.base();
+                            }
+                        } else {
+                            for a in &mut acc[j_start..j_start + len] {
+                                let x = rng.base() as u128;
+                                a[0] += u0 * x;
+                                a[1] += u1 * x;
+                                a[2] += u2 * x;
+                            }
+                        }
+                        pos += len;
+                    }
+                    pending += 1;
+                    if pending == 6 {
+                        flush(&mut acc, &mut out);
+                        pending = 0;
+                    }
+                }
+                if pending > 0 {
+                    flush(&mut acc, &mut out);
+                }
+                out
+            })
+            .collect();
+        let mut total_out = vec![ZERO; C];
+        for part in parts {
+            for (dst, v) in total_out.iter_mut().zip(part) {
+                *dst += v;
+            }
+        }
+        total_out
     }
     pub fn commit(&self, x: &[i64]) -> Image {
         self.commit_digits(x, false)
     }
     pub fn commit_digits(&self, x: &[i64], sparse: bool) -> Image {
         assert_eq!(self.n, x.len());
-        let mut out = vec![0; C];
+        let mut out = vec![0u128; C];
         for (m, s) in self.a.chunks_exact(C).zip(x.chunks_exact(D)) {
             if sparse && s.iter().all(|&x| x == 0) {
                 continue;
             }
             let v = ntt(s);
             for j in 0..C {
-                out[j] = red(out[j] + mul(v[j % D], m[j]));
+                out[j] += u128::from(v[j % D]) * u128::from(m[j]);
+            }
+            if out[0] > (1u128 << 126) {
+                for u in &mut out {
+                    *u = u128::from(reduce_u128(*u));
+                }
             }
         }
-        out
+        out.into_iter().map(reduce_u128).collect()
     }
     // Transpose the actual commitment, including the short blind, into a
     // single random linear constraint. No secret data is read here.
     pub fn adjoint(&self, w: &[F]) -> Vec<F> {
+        let generated;
+        let a: &[u64] = if self.a.is_empty() {
+            assert_ne!(self.seed, [0; 32]);
+            generated = matrix(&self.seed, self.n * RANK);
+            &generated
+        } else {
+            &self.a
+        };
         let mut out = vec![ZERO; self.n];
         out.par_chunks_mut(D)
-            .zip(self.a.par_chunks_exact(C))
+            .zip(a.par_chunks_exact(C))
             .for_each(|(dst, m)| {
                 for j in 0..C {
                     dst[j % D] += w[j].scale(m[j]);
@@ -159,6 +279,7 @@ impl Challenge {
     pub fn add(&self, x: &[i64], out: &mut [i64]) {
         self.add_digits(x, out, false)
     }
+    #[cfg(test)]
     fn add_digits(&self, x: &[i64], out: &mut [i64], sparse: bool) {
         assert_eq!(x.len(), out.len());
         for (a, b) in x.chunks_exact(D).zip(out.chunks_exact_mut(D)) {
@@ -193,27 +314,41 @@ impl Challenge {
 }
 pub fn fold(cols: &[Vec<i64>], c: &[Challenge], sparse: bool) -> Vec<i64> {
     let n = cols[0].len();
-    cols.par_iter()
-        .zip(c)
-        .fold(
-            || vec![0; n],
-            |mut acc, (w, q)| {
-                q.add_digits(w, &mut acc, sparse);
-                acc
-            },
-        )
-        .reduce_with(|mut a, b| {
-            for (x, y) in a.iter_mut().zip(b) {
-                *x += y;
+    assert_eq!(n % D, 0);
+    let mut out = vec![0i64; n];
+    out.par_chunks_exact_mut(D)
+        .enumerate()
+        .for_each(|(r, dst)| {
+            let start = r * D;
+            for (w, q) in cols.iter().zip(c) {
+                let a = &w[start..start + D];
+                if sparse && a.iter().all(|&x| x == 0) {
+                    continue;
+                }
+                for &(j, s) in &q.terms {
+                    for k in j..D {
+                        dst[k] += s * a[k - j];
+                    }
+                    for k in 0..j {
+                        dst[k] -= s * a[D + k - j];
+                    }
+                }
             }
-            a
-        })
-        .unwrap()
+        });
+    out
 }
 #[test]
 fn linear_maps() {
     let key = Key::new("test", D * 2);
     let mut rng = Coins::new(&[11; 32]);
+    let weights = [rng.f(), rng.f()];
+    let mut reference = vec![ZERO; C];
+    for (a, &u) in key.a.chunks_exact(C).zip(&weights) {
+        for (dst, &x) in reference.iter_mut().zip(a) {
+            *dst += u.scale(x);
+        }
+    }
+    assert_eq!(Key::verifier("test", D * 2).contract(&weights), reference);
     let c = Challenge::draw(&mut rng);
     let x: Vec<_> = (0..D * 2)
         .map(|_| (rng.word() % 501) as i64 - 250)
@@ -225,6 +360,7 @@ fn linear_maps() {
         assert_eq!(b, mul(a[j], c.freq[j % D]));
     }
     let w: Vec<_> = (0..C).map(|_| rng.f()).collect();
+    assert_eq!(Key::verifier("test", D * 2).adjoint(&w), key.adjoint(&w));
     assert_eq!(
         w.iter().zip(a).fold(ZERO, |s, (f, v)| s + f.scale(v)),
         key.adjoint(&w)
@@ -282,24 +418,42 @@ impl RootKey {
             mix: matrix(h.finalize().as_bytes(), C * n.div_ceil(BLOCK)),
         }
     }
+    pub fn verifier(label: &str, n: usize) -> Self {
+        let base = Key::verifier(&format!("block/{label}"), n.min(BLOCK));
+        let mut h = blake3::Hasher::new_derive_key("sparkprove/root-blocks/v3");
+        h.update(label.as_bytes());
+        h.update(&(n as u64).to_le_bytes());
+        Self {
+            base,
+            mix: matrix(h.finalize().as_bytes(), C * n.div_ceil(BLOCK)),
+        }
+    }
     pub fn commit(&self, x: &[i64], sparse: bool) -> Image {
         x.par_chunks(BLOCK)
             .zip(self.mix.par_chunks(C))
             .map(|(block, mix)| {
-                let mut v = vec![0; C];
+                let mut acc = vec![0u128; C];
+                let mut count = 0usize;
                 for (s, k) in block.chunks_exact(D).zip(self.base.a.chunks_exact(C)) {
                     if sparse && s.iter().all(|&x| x == 0) {
                         continue;
                     }
                     let u = ntt(s);
                     for j in 0..C {
-                        v[j] = red(v[j] + mul(u[j % D], k[j]));
+                        acc[j] += u128::from(u[j % D]) * u128::from(k[j]);
+                    }
+                    count += 1;
+                    if count == 32 {
+                        for u in &mut acc {
+                            *u = u128::from(reduce_u128(*u));
+                        }
+                        count = 0;
                     }
                 }
-                for (x, &m) in v.iter_mut().zip(mix) {
-                    *x = mul(*x, m);
-                }
-                v
+                acc.into_iter()
+                    .zip(mix)
+                    .map(|(x, &m)| mul(reduce_u128(x), m))
+                    .collect::<Vec<_>>()
             })
             .reduce(
                 || vec![0; C],
@@ -312,9 +466,14 @@ impl RootKey {
             )
     }
     pub fn adjoint(&self, w: &[F], dest: &mut [F], parallel: bool) {
+        let base_a: &[u64] = if self.base.a.is_empty() {
+            panic!("RootKey::adjoint requires expanded base key");
+        } else {
+            &self.base.a
+        };
         let run = |(block, mix): (&mut [F], &[u64])| {
             let v: Vec<_> = w.iter().zip(mix).map(|(&x, &a)| x.scale(a)).collect();
-            for (dst, m) in block.chunks_mut(D).zip(self.base.a.chunks_exact(C)) {
+            for (dst, m) in block.chunks_mut(D).zip(base_a.chunks_exact(C)) {
                 for j in 0..C {
                     dst[j % D] += v[j].scale(m[j]);
                 }
@@ -359,52 +518,94 @@ impl RootKey {
         // The start offset may split a logical block across two
         // consecutive equality weights. The final block can be short.
         let start = offset / D;
-        (0..C / 64)
+        let split = B - start % B;
+        let short = len / D % B;
+        let block_rings = (len / D).min(B);
+        let mut side_weights = [[ZERO; C]; 2];
+        let mut side_tail = [[ZERO; C]; 2];
+        for side in 0..2 {
+            let range = if side == 0 { 0..split } else { split..B };
+            if range.is_empty() {
+                continue;
+            }
+            for (b, mix) in self.mix.chunks_exact(C).enumerate() {
+                if b * B + range.start >= len / D {
+                    break;
+                }
+                let scale = upper[start / B + b + side];
+                let dst = if b * B + range.end <= len / D {
+                    &mut side_weights[side]
+                } else {
+                    &mut side_tail[side]
+                };
+                for (x, &v) in dst.iter_mut().zip(mix) {
+                    *x += scale.scale(v);
+                }
+            }
+        }
+        let total_words = block_rings * C;
+        let stripes = total_words.div_ceil(8192);
+        let seed = self.base.seed;
+        let middle_ref = &middle;
+        let [u0, v0, u1, v1] = (0..stripes)
             .into_par_iter()
-            .map(|chunk| {
-                let pos = chunk * 64;
-                let mut result = ZERO;
-                for side in 0..2 {
-                    let split = B - start % B;
-                    let range = if side == 0 { 0..split } else { split..B };
-                    if range.is_empty() {
-                        continue;
-                    }
-                    let mut weights = [ZERO; 64];
-                    let mut tail = [ZERO; 64];
-                    for (b, mix) in self.mix.chunks_exact(C).enumerate() {
-                        if b * B + range.start >= len / D {
-                            break;
+            .map(|s_idx| {
+                let st = s_idx * 8192;
+                let en = (st + 8192).min(total_words);
+                let child = blake3::keyed_hash(&seed, &(s_idx as u64).to_le_bytes());
+                let mut rng = Coins::new(child.as_bytes());
+                let mut acc = vec![[[0u128; 3]; 4]; C];
+                let mut pos = st;
+                while pos < en {
+                    let i = pos / C;
+                    let j_st = pos % C;
+                    let l = (C - j_st).min(en - pos);
+                    let bucket = (usize::from(i >= split) << 1) | usize::from(i >= short);
+                    let [m0, m1, m2] = middle_ref[(start + i) % B].0.map(u128::from);
+                    if (m0 | m1 | m2) == 0 {
+                        for _ in 0..l {
+                            let _ = rng.base();
                         }
-                        let scale = upper[start / B + b + side];
-                        let dst = if b * B + range.end <= len / D {
-                            &mut weights
-                        } else {
-                            &mut tail
-                        };
-                        for (x, &v) in dst.iter_mut().zip(&mix[pos..]) {
-                            *x += scale.scale(v);
-                        }
-                    }
-                    let short = len / D % B;
-                    let mut u = [ZERO; 64];
-                    let mut v = [ZERO; 64];
-                    for i in range.take_while(|&i| i < len / D) {
-                        let scale = middle[(start + i) % B];
-                        let dst = if i < short { &mut u } else { &mut v };
-                        for (x, &a) in dst.iter_mut().zip(&self.base.a[i * C + pos..]) {
-                            *x += scale.scale(a);
+                    } else {
+                        for a in &mut acc[j_st..j_st + l] {
+                            let x = rng.base() as u128;
+                            a[bucket][0] += m0 * x;
+                            a[bucket][1] += m1 * x;
+                            a[bucket][2] += m2 * x;
                         }
                     }
-                    for j in 0..64 {
-                        result += w[pos + j]
-                            * low[(pos + j) % D]
-                            * (weights[j] * (u[j] + v[j]) + tail[j] * u[j]);
+                    pos += l;
+                }
+                let mut out: [Vec<F>; 4] = std::array::from_fn(|_| vec![ZERO; C]);
+                for j in 0..C {
+                    for b in 0..4 {
+                        let a = acc[j][b];
+                        if (a[0] | a[1] | a[2]) != 0 {
+                            out[b][j] = F(a.map(reduce_u128));
+                        }
                     }
                 }
-                result
+                out
             })
-            .reduce(|| ZERO, |a, b| a + b)
+            .reduce(
+                || std::array::from_fn(|_| vec![ZERO; C]),
+                |mut a, b| {
+                    for k in 0..4 {
+                        for (x, y) in a[k].iter_mut().zip(&b[k]) {
+                            *x += *y;
+                        }
+                    }
+                    a
+                },
+            );
+        let mut result = ZERO;
+        for j in 0..C {
+            let wl = w[j] * low[j % D];
+            let s0 = side_weights[0][j] * (u0[j] + v0[j]) + side_tail[0][j] * u0[j];
+            let s1 = side_weights[1][j] * (u1[j] + v1[j]) + side_tail[1][j] * u1[j];
+            result += wl * (s0 + s1);
+        }
+        result
     }
 }
 

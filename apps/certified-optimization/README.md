@@ -13,7 +13,19 @@ make tamper
 bash reproduce.sh
 ```
 
+For a shorter validation build, run `make -j3 quick`. This selects `-O1`
+for the C++ binaries. A subsequent `make -j3 all` rebuilds them with the
+default `-O3` for measurements.
+
 `make test` runs the scalar solver checks, the compiled constraints and a Packing receipt. `make tamper` runs the file mutation suite on Packing. `reproduce.sh` proves and verifies all three workloads. Use `TAMPER=1 bash reproduce.sh --controls` for the full set of file mutations and direct verifier checks. The optional `make rv_count` instruction counter also needs LLVM and LLD.
+
+The solvers emit whole integer fields into 64-lane tiles. Each worker
+transposes its columns in place and checks the compiled constraints on
+all 64 lanes at once. The scalar encoder remains a test oracle.
+
+`./bench all PREFIX` writes `PREFIX.auction`, `PREFIX.flow` and `PREFIX.ilp`
+receipts. The prover updates the layout for each circuit and reuses compatible
+keys. Each proof gets a fresh seed. This is the default path in `run.py`.
 
 For a persistent receipt, choose `auction`, `flow` or `ilp` (`packing` is an alias).
 

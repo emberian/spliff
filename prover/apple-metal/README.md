@@ -53,19 +53,25 @@ Arm C SHA-256 proof from the [arm comparison](../ablation). At rank 7 the shared
 Under that load one proof took over 100 s and one check 30 s or more, so
 the timed matrix waits for an idle host.
 
-## Earlier headers that remain
+## Shared code
 
-The earlier Apple prover, its raw-wire benchmark and the paired p61
-experiment are gone from this directory's build. These files stay only
-because other directories still read them. Each can go when its last
-reader moves to libspliff.
+The driver uses libspliff's parallel 64-lane witness generator and keeps
+one workspace per backend. Run `make check-packing` to compare every
+public and witness plane at 16,384 and 65,536 instances across two
+column layouts. This CPU check also covers the ablation driver’s shared
+generator. [common.hpp](common.hpp) checks the dimensions
+and moduli read by [verify_params.py](../../scripts/verify_params.py)
+against the library at compile time. [bit_planes.hpp](bit_planes.hpp)
+provides the in-place 64 by 64 transpose used by the contract and
+optimization adapters. [check_batch.py](check_batch.py) runs a fresh
+standalone checker for each receipt produced by a native batch.
+
+The following headers and kernels serve other applications.
 
 | Files | Still read by |
 |---|---|
 | `split.hpp`, `opening.hpp`, `adjoint.hpp`, `contract.hpp`, `make_cdt.py` | [solana-slot](../../apps/solana-slot) (`tucked.hpp`, `build.rs`, `Makefile`) |
 | `ring.hpp`, `engines_paired.hpp`, `paired.hpp`, `statement.hpp`, `paired.metal` | solana-slot and [rv64im-zkvm](../../apps/rv64im-zkvm) (`outer.hpp`, `receipt.hpp`, `common.hpp`) |
-| `verifier.hpp` | The [circuit certificate](../circuit-certificate) hashes its evaluator text. The headers it includes are removed, so it no longer compiles. |
-| `circuit.hpp`, `common.hpp` | circuit certificate and [verify_params.py](../../scripts/verify_params.py) |
 
 `results/paired.json` and `results/stages.md` are the records of the removed
 paired harness at its earlier, smaller parameters. Its tables and the

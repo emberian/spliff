@@ -7,7 +7,8 @@ int main(int argc, char **argv) {
                 "usage: verify PUBLIC PROOF [controls]");
         Files f(argv[1], argv[2]);
         auto g = Graph::decode(f.pub);
-        auto verify = [&] { return spliff::verify_dag_zk(g.nodes, g.edges, f.proof); };
+        HeterogeneousDagVerifier ws(K);
+        auto verify = [&] { return ws.verify(g.nodes, g.edges, f.proof); };
         check(verify());
         if (argc == 4) {
             controls(f.proof, verify);

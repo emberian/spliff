@@ -110,10 +110,20 @@ pub fn cm_digits(a: &[Image]) -> Vec<i64> {
     }
     v
 }
+pub struct GramBin1Extra {
+    pub linear: F,
+    pub ga: Vec<F>,
+    pub gb: Vec<F>,
+    pub lin: Vec<F>,
+    pub jc: Vec<F>,
+    pub jy: Vec<F>,
+}
 pub struct Form {
     pub t: Vec<F>,
     pub v: F,
     pub point: Option<crate::contract::Point>,
+    pub sparse: Vec<(usize, F)>,
+    pub gram_bin1: Option<GramBin1Extra>,
 }
 impl Form {
     pub fn empty(n: usize) -> Self {
@@ -121,6 +131,8 @@ impl Form {
             t: vec![ZERO; n],
             v: ZERO,
             point: None,
+            sparse: Vec::new(),
+            gram_bin1: None,
         }
     }
     #[cfg(test)]
@@ -191,20 +203,35 @@ pub struct Batch {
     pub extra: Form,
 }
 fn evaluate(w: &[i64], e: &[F], sparse: bool) -> Vec<F> {
-    let mut a = vec![ZERO; D];
+    let mut a = vec![[0i128; 3]; D];
+    let mut pending = 0usize;
+    let flush = |a: &mut [[i128; 3]]| {
+        for acc in a.iter_mut() {
+            for c in acc.iter_mut() {
+                *c = i128::from(signed((*c % i128::from(P)) as i64));
+            }
+        }
+    };
     for (s, &f) in w.chunks_exact(D).zip(e) {
         if sparse && s.iter().all(|&x| x == 0) {
             continue;
         }
+        let [f0, f1, f2] = f.0.map(i128::from);
         for j in 0..D {
-            a[j] += if sparse {
-                f.times(s[j])
-            } else {
-                f.scale(signed(s[j]))
-            };
+            let x = i128::from(s[j]);
+            a[j][0] += f0 * x;
+            a[j][1] += f1 * x;
+            a[j][2] += f2 * x;
+        }
+        pending += 1;
+        if pending == 8192 {
+            flush(&mut a);
+            pending = 0;
         }
     }
-    a
+    a.into_iter()
+        .map(|v| F(v.map(|x| signed((x % i128::from(P)) as i64))))
+        .collect()
 }
 impl Batch {
     pub fn reduce(mut self, tr: &mut Tape, form: Form) -> Check<Carry> {
@@ -450,7 +477,7 @@ impl Carry {
             for (&u, &v) in w.iter().zip(&root.image) {
                 f.v += u.scale(v);
             }
-            p.total += RootKey::new(root.label, root.n).at(&w, r, off, root.n);
+            p.total += RootKey::verifier(root.label, root.n).at(&w, r, off, root.n);
             if root.label != "weights" {
                 fresh.push((w, f.v - before));
             }
@@ -466,6 +493,31 @@ impl Carry {
             p.total += a * p.cols[start / h] * sc::dot(&tail[..len], &p.rows[pos..pos + len]);
             tail = &tail[len..];
             start += len;
+        }
+        for &(idx, val) in &self.extra.sparse {
+            p.total += a * val * p.at(self.aux + idx);
+        }
+        if let Some(gb) = &self.extra.gram_bin1 {
+            debug_assert_eq!(self.aux % 2, 0);
+            let rad2 = ONE - r[0] + r[0].scale(RADIX);
+            let jy_eq = eq(&r[1..9]);
+            let jy_dot = sc::dot(&gb.jy, &jy_eq);
+            let base_pair = self.aux / 2;
+            let mut gram_sum = ZERO;
+            for i in 0..64 {
+                for l in 0..64 {
+                    let mut v = -gb.linear * gb.ga[i] * gb.gb[l];
+                    if i == l {
+                        v -= gb.linear * gb.lin[i];
+                    }
+                    let idx = self.aux + 2 * (64 * i + l);
+                    gram_sum += v * (p.at(idx) + p.at(idx + 1).scale(RADIX));
+                }
+            }
+            let hi_r = eq(&r[9..]);
+            let bin1_start = base_pair / 256 + 16;
+            let jc_dot = sc::dot(&gb.jc, &hi_r[bin1_start..bin1_start + gb.jc.len()]);
+            p.total += a * (gram_sum - gb.linear * rad2 * jy_dot * jc_dot);
         }
         let b = rng.f();
         f.v += b * self.target;
@@ -533,17 +585,7 @@ impl Carry {
         let ey = sc::dot(&l, &y) * radix;
         p.total += ey * sc::dot(&hi[z / (2 * D)..][..er.len()], &er);
         forward(&mut l);
-        let mut weighted = vec![ZERO; C];
-        weighted
-            .par_chunks_mut(64)
-            .enumerate()
-            .for_each(|(j, dst)| {
-                for (a, &u) in self.key.a.chunks_exact(C).zip(&hi[z / (2 * D)..]) {
-                    for (v, &x) in dst.iter_mut().zip(&a[j * 64..]) {
-                        *v += u.scale(x);
-                    }
-                }
-            });
+        let weighted = self.key.contract(&hi[z / (2 * D)..][..self.key.n / D]);
         for j in 0..C {
             p.total += w[j] * weighted[j] * l[j % D] * radix;
         }
@@ -581,7 +623,11 @@ pub fn digit_hop(tr: &mut Tape, mut carry: Carry, hop: usize) -> Check<Carry> {
         .unwrap();
     let k = carry.len.div_ceil(h);
     let cols = carry.split(tr, h)?;
-    let key = Key::new(key_label, h + BLIND);
+    let key = if tr.proving {
+        Key::new(key_label, h + BLIND)
+    } else {
+        Key::verifier(key_label, h + BLIND)
+    };
     let mut data = commit_cols(&key, &cols, !tr.options.constant_time_zk);
     let mask = LinearMask::append(tr, k * h, k * 4 * C, &mut data);
     let root = Root::send(tr, root_label, mask.len(k * h), data)?;

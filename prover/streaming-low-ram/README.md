@@ -16,13 +16,15 @@ export PYTHONDONTWRITEBYTECODE=1
 make -j2
 python3 -B check_root.py --tamper
 ./stream --check-trace sha 262144
+./stream --check-epochs sha 262144
 ```
 
 The first check generates a 64-leaf proof in a temporary directory, checks
 the public size and proof magic, and verifies it in a separate process.
-The optional mutation run includes the digest. The second command generates
-and packs the large trace and checks projected links and pins without
-creating a proof. To keep a small proof, run the native tools directly.
+The optional mutation run includes the digest. The two native checks
+validate the large trace and its links. The epoch check also exercises
+the signed bit-plane reset. Neither check emits a proof. To keep a
+small proof, run the native tools directly.
 
 ```sh
 ./stream prove-zk sha 64 tmp/tree.public tmp/tree.proof
@@ -45,23 +47,41 @@ roots. The 128 digest blocks and padding block finish the computation.
 
 [The shared relation](../libspliff/include/spliff/streamed_relation.hpp)
 pins IVs, padding and the final digest and links private child and parent
-ports. Packed W and V live in unlinked temporary files. The prover reads
-65,536-bit blocks for the shared B4 commitment, projection, Gram and
-folding passes. The large layout uses rank 8. The smaller 64- and 256-column
-layouts use rank 7. All use the R_36 cascade with the radix-4 carry bridge,
-a rank-20 terminal key and 36 blinding rings per terminal column.
+ports. The large layout uses rank 8. The smaller 64- and 256-column
+layouts use rank 7.
 
-## What was measured
+## Diskless reads
 
-On the shared Apple machine, a 262,144-leaf **trace check** used 218 blocks
-per column and peaked at 43,679,744 bytes of process RSS. A **64-leaf proof**
-of 130,171 bytes took 5,347 ms and peaked at 187,400,192 bytes. The CPU
-checker took 509 ms at 46,235,648 bytes. These are single smoke checks
-under load. The verifier exceeded 20 ms.
+The [trace reader](trace.hpp) keeps a private seed and the final
+input of each heap. For each library block request it walks the pinned
+cone backwards from the selected W or V rows and retains the operations
+needed for that block. The same plan serves every column. The reader
+recreates a heap from the seed, transposes its inputs and evaluates
+up to 128 nodes per NEON vector. Output goes directly to the caller's
+block. The reader trades repeated computation for bounded storage.
+It never creates a temporary trace file.
 
-The outer opening writes no scratch files. The prover instead holds the
-digits of the first opening table in memory, 5,897,566,976 bytes for
-262,144 leaves, and rebuilds the bridge weights tile by tile. The packed
-trace of that size is a further 3.7 GB in unlinked files. The large proof,
-its 64 MiB RSS goal and the 135-bit security target have not been
-demonstrated. Use synthetic inputs.
+Both checks run the library's full 64-lane evaluator, one heap at a
+time. Port digests allow links and pins to be checked across columns.
+`--check-trace` also reads every W and V block through the production
+callback, hashes the blocks in column order and compares each column
+with the full evaluator, including padding.
+
+## Epochs and memory
+
+`--check-epochs` feeds one SHA witness per column to the library's
+1,024-column signed fold. Each of its 19 outputs lies in the range
+from −130,048 to 130,048. Adding 131,072 and retaining 18 bit planes
+per output gives 342 Boolean columns. Each subsequent epoch accepts
+682 fresh witnesses alongside the carry. A partial final epoch is
+zero padded. The check compares one row of each product against a
+direct sum and reconstructs every signed value from its stored bits.
+The buffers are reused across epochs.
+
+This is a local arithmetic and trace check. The proof commands use
+the library's full forest relation and its original transcript. The
+shared prover allocates the full first opening table in memory, over
+5 GiB for 262,144 leaves before keys and other workspace. The 45 MiB
+RSS target applies successfully to the trace and epoch checks only.
+Use `python3 -B check_root.py --large --tamper` for the separate,
+memory-intensive full proof test. Use synthetic inputs.

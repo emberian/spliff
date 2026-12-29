@@ -74,12 +74,11 @@ struct Forest {
         root = hashes[0];
         return nodes;
     }
-    Digest generate(PackedTrace &trace, bool broken) const {
-        Digest secret = os_urandom_32(), digest{};
+    Digest prepare(const Digest &secret, vector<Input> &last, bool broken) const {
+        Digest digest{};
         vector<State> roots(k), merged(k);
-        vector<Input> last(k);
-        for (int c = 0; c < k; ++c)
-            heap(c, secret, roots[c]);
+        last.resize(k);
+        par_for(k, [&](int c) { heap(c, secret, roots[c]); });
         auto join = [&](int c, int base, int i) {
             insert(last[c], 0, iv);
             for (int j = 0; j < 2; ++j)
@@ -101,32 +100,6 @@ struct Forest {
             digest[j] = state[j / 4] >> (24 - 8 * (j % 4));
         if (broken)
             last[0][8] ^= 1;
-        vector<u64> scratch;
-        for (int c = 0; c < k; ++c) {
-            auto nodes = heap(c, secret, roots[c]);
-            nodes.back() = last[c];
-            int words = (lanes + 63) / 64;
-            vector<u64> in(768 * words), w((cone.n + 256) * words), v(w.size());
-            for (int i = 0; i < lanes; ++i)
-                for (int j = 0; j < 768; ++j)
-                    in[j * words + i / 64] |= u64((nodes[i][j / 32] >> (j % 32)) & 1) << (i % 64);
-            for (int i = 0; i < words; ++i)
-                cone.eval_64lanes(in.data() + i, words, w.data() + i, v.data() + i, words,
-                                  w.data() + cone.n * words + i, scratch);
-            auto store = [&](bool side, const vector<u64> &data) {
-                if (lanes >= 64) {
-                    trace.write(side, c, 0, {reinterpret_cast<const u8 *>(data.data()), data.size() * 8});
-                } else {
-                    vector<u8> packed(data.size() * lanes / 8);
-                    for (size_t j = 0; j < data.size(); ++j)
-                        for (int i = 0; i < lanes; ++i)
-                            packed[(j * lanes + i) / 8] |= ((data[j] >> i) & 1) << ((j * lanes + i) % 8);
-                    trace.write(side, c, 0, packed);
-                }
-            };
-            store(false, w);
-            store(true, v);
-        }
         return digest;
     }
     StreamedRelation relation(const Digest &digest) const {
@@ -214,10 +187,14 @@ struct Forest {
     }
 };
 } // namespace forest
+#ifndef CHECK_ONLY
+#include "trace.hpp"
+#endif
 
 int main(int argc, char **argv) try {
     using namespace forest;
-    bool check_trace = argc == 4 && string(argv[1]) == "--check-trace";
+    bool check_epochs = argc == 4 && string(argv[1]) == "--check-epochs";
+    bool check_trace = check_epochs || (argc == 4 && string(argv[1]) == "--check-trace");
     if (!check_trace && argc != 6 && argc != 7)
         throw std::runtime_error("stream prove-zk|verify-zk sha COUNT PUBLIC PROOF");
     string mode = argv[1];
@@ -228,7 +205,8 @@ int main(int argc, char **argv) try {
         (broken && (verify || string(argv[6]) != "break-edge")) || string(argv[2]) != "sha" || count < 64 ||
         count > 262144 || !std::has_single_bit(unsigned(count)))
         throw std::runtime_error("invalid workload");
-    auto cone = ConeDesc::load(SHA_CONE).with_pub_inputs(0);
+    auto path = std::filesystem::canonical(argv[0]).parent_path() / "../cones/sha256.cone";
+    auto cone = ConeDesc::load(path).with_pub_inputs(0);
     constexpr Digest pinned = {0x71, 0x3d, 0xbe, 0x09, 0xb4, 0x9e, 0xe5, 0x91, 0xb9, 0xc1, 0xb5,
                                0xe9, 0xe4, 0xbe, 0x8c, 0xf9, 0x72, 0xbf, 0x99, 0x80, 0x9b, 0xb5,
                                0x36, 0xd5, 0x41, 0xf9, 0x70, 0x20, 0xc8, 0xae, 0x89, 0xe4};
@@ -251,39 +229,36 @@ int main(int argc, char **argv) try {
 #ifdef CHECK_ONLY
         throw std::runtime_error("verify only");
 #else
-        g_max_threads = 2; // Each thread holds its own tile of bridge weights.
+        // Bound per-worker wire buffers and opening tiles.
+        g_max_threads = 2;
         double start = now_ms();
-        PackedTrace trace(forest.relation(root).shape);
-        root = forest.generate(trace, broken);
+        Trace trace(forest, broken);
+        root = trace.digest;
         auto rel = forest.relation(root);
         if (check_trace) {
-            Hash seed("spliff/forest/check-trace/v1");
-            seed.put(os_urandom_32());
-            auto coeff = ColumnBus::weights(seed, rel.bus.width() * ColumnBus::reps);
-            vector<i64> g(forest.k * forest.k + rel.bus.entries(forest.k));
-            vector<u32> block(forest.k * 2048);
-            for (int b = 0; b < rel.shape.B_blks; ++b) {
-                trace(false, b, block);
-                rel.bus.project(rel.shape, b, block.data(), coeff, g);
-            }
-            rel.bus.check(forest.k, coeff, g);
-            printf("PASS trace leaves=%d K=%d lanes=%d rank=%d blocks=%d witness_digit_bytes=%zu ms=%.3f\n",
+            int epochs = trace.check(rel, check_epochs);
+            printf("PASS trace leaves=%d K=%d lanes=%d rank=%d blocks=%d witness_digit_bytes=%zu "
+                   "epochs=%d trace_scratch_bytes=0 ms=%.3f\n",
                    count, forest.k, forest.lanes, rel.shape.Rank, rel.shape.B_blks, rel.witness_digit_bytes(),
-                   now_ms() - start);
+                   epochs, now_ms() - start);
         } else {
             ProverWorkspace ws(rel);
+            ws.opening_tile_rings = 512;
+            ws.opening_rounds = 9;
             StageTimings tm{};
             auto proof = prove_streamed_zk(ws, std::cref(trace), &tm).serialize();
             write_binary_file(argv[4], root);
             write_binary_file(argv[5], proof);
-            printf("OK prove_ms=%.3f bytes=%zu rank=%d l1=%lld public_replay=0\n", now_ms() - start,
-                   proof.size(), rel.shape.Rank, (long long)cone.max_reduced_l1);
+            printf("OK prove_ms=%.3f rank=%d l1=%lld trace_scratch_bytes=0\n", now_ms() - start,
+                   rel.shape.Rank, (long long)cone.max_reduced_l1);
         }
 #endif
     }
     rusage usage{};
     getrusage(RUSAGE_SELF, &usage);
     printf("maxrss=%ld\n", usage.ru_maxrss);
+    if (check_trace && usage.ru_maxrss >= 45L * 1024 * 1024)
+        throw std::runtime_error("trace exceeds RSS budget");
     return 0;
 } catch (const std::exception &e) {
     fprintf(stderr, "REJECT %s\n", e.what());

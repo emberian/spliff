@@ -264,13 +264,21 @@ static void prepare(Mode m, int i, u64 *r) {
         put4(r + 24, accountKey(m, r + 4));
     }
 }
+// Each layout writes the same byte ranges on every execution. Preserve
+// the zero realloc padding and overwrite every account, including both
+// locations touched by sbpf(). Alias records have different offsets.
+static Buffer &serializeAccounts(const u64 *r, bool alias) {
+    static thread_local Buffer images[2];
+    auto &image = images[alias];
+    image.encode(r, alias);
+    return image;
+}
 static void execute(Mode m, u64 *r) {
     if (m == Mode::Sem) {
         CHECK(paymentBook.run(r));
     } else if (m == Mode::Spl) {
         bool alias = eq4(r + 27, r + 79);
-        Buffer b;
-        b.encode(r, alias);
+        auto &b = serializeAccounts(r, alias);
         b.parse(r);
         if (alias) {
             r[102] = r[103] = r[9];

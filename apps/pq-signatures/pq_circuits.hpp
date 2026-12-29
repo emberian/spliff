@@ -1353,9 +1353,11 @@ static inline Statement populateLeanXmssBatch(
     bool packed = total_slots == 1408;
     wb = WorkloadBatch(st, dag, !packed);
     if (packed) wb.privateWords.assign(total_slots*2/64, vector<u64>(dag.priv_bits));
-    for (int p = 0; p < wb.cfg.K / 2; p++) {
-        for (int l = 0; l < wb.lanes_per_col; l++) {
-            int s = p * wb.lanes_per_col + l;
+    // Each group owns an integral number of packed private words.
+    par(wb.cfg.K / 64, [&](int group) {
+        int slots = 32 * wb.lanes_per_col;
+        for (int s = group * slots; s < (group + 1) * slots; ++s) {
+            int p = s / wb.lanes_per_col, l = s % wb.lanes_per_col;
             const auto &pk = out_pks[s];
             const auto &msg = out_msgs[s];
             const auto &sig = out_sigs[s];
@@ -1419,7 +1421,7 @@ static inline Statement populateLeanXmssBatch(
                 }
             }
         }
-    }
+    });
     return st;
 }
 
@@ -1450,7 +1452,7 @@ static inline Statement populateSlhDsaBatch(
     for (int s = 0; s < num_sigs; ++s)
         st.records.emplace_back(out_pks[s], out_msgs[s]);
     wb = WorkloadBatch(st, dag, true);
-    for (int p = 0; p < wb.cfg.K / 8; p++) {
+    par(wb.cfg.K / 8, [&](int p) {
         for (int l = 0; l < wb.lanes_per_col; l++) {
             int s = p * wb.lanes_per_col + l;
             const auto &pk = out_pks[s];
@@ -1610,7 +1612,7 @@ static inline Statement populateSlhDsaBatch(
                 }
             }
         }
-    }
+    });
     return st;
 }
 

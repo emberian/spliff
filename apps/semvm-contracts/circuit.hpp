@@ -1,6 +1,7 @@
 #pragma once
 #include "execution.hpp"
 #include "payment_core.hpp"
+#include "../../prover/apple-metal/bit_planes.hpp"
 struct Shape {
     Mode mode;
     int n, lanes, inputs, m, vm, bits, rows, words, stateBlocks;
@@ -69,9 +70,8 @@ struct Shape {
 };
 struct Statement : Shape {
     vector<u64> raw;
-    vector<u32> pub;
     Statement(Mode which, int l, bool reader = false)
-        : Shape(which, l), raw(reader ? 0 : words * count()), pub(reader ? 0 : K * lanes * inputs / 32) {}
+        : Shape(which, l), raw(reader ? 0 : words * count()) {}
     const u64 *row(int i) const { return raw.data() + i * words; }
     u64 *row(int i) { return raw.data() + i * words; }
     // The internal SSA record keeps its slot numbers. Skip private slots
@@ -79,22 +79,6 @@ struct Statement : Shape {
     int publicWords() const { return words - int(d.privateInputs.size()) - (mode == Mode::Sem ? 5 : 0); }
     bool hidden(int i) const {
         return d.privateInputs.contains(i) || (mode == Mode::Sem && (i == 2 || (i >= 8 && i <= 11)));
-    }
-    vector<u64> statement() const {
-        vector<u64> out;
-        out.reserve(count() * publicWords());
-        for (int t = 0; t < count(); ++t)
-            for (int i = 0; i < words; ++i)
-                if (!hidden(i))
-                    out.push_back(row(t)[i]);
-        return out;
-    }
-    void unpack(const vector<u64> &data) {
-        size_t off = 0;
-        for (int t = 0; t < count(); ++t)
-            for (int i = 0; i < words; ++i)
-                row(t)[i] = hidden(i) ? 0 : data.at(off++);
-        CHECK(off == data.size());
     }
     void generate() {
         par(K, [&](int c) {
@@ -108,56 +92,84 @@ struct Statement : Shape {
                 execute(mode, row(i));
         });
     }
-    // Transpose public words into [column][wire][lane]. Each eight-row
-    // group fits in one byte even in the short Keccak batches.
-    void pack() {
-        par(K, [&](int c) {
-            for (int k = 0; k < lanes; k += 8) {
-                auto r = row(c * lanes + k);
-                auto dst = (u8 *)pub.data() + c * inputs * lanes / 8 + k / 8;
-                for (int i = 0; i < words; i++) {
-                    u64 x[8];
-                    for (int j = 0; j < 8; j++)
-                        x[j] = r[i + j * words];
-                    for (int j = 0; j < 8; j++) {
-                        u64 a = 0;
-                        for (int h = 0; h < 8; h++)
-                            a |= ((x[h] >> j) & 0x0101010101010101ull) << h;
-                        for (int h = 0; h < 8; h++)
-                            dst[(64 * i + 8 * h + j) * (lanes / 8)] = a >> (8 * h);
+};
+
+// ReadTraceBlock asks for one complete band each time the prover revisits
+// it. Store the two matrices directly in [block][column][word] order.
+struct Trace {
+    static constexpr int columnWords = H / 64;
+    static constexpr int bandWords = K * columnWords;
+    int blocks;
+    vector<int> witness;
+    vector<u64> planes;
+    vector<vector<u64>> scratch;
+
+    explicit Trace(const Statement &s)
+        : blocks((std::max(s.n, s.rows) * s.lanes + H - 1) / H),
+          witness(s.d.witnessRows()), planes(size_t(2) * blocks * bandWords),
+          scratch(std::min(s.count() / 64, spliff::g_max_threads)) {}
+
+    void operator()(bool v, int b, std::span<u32> dst) const {
+        CHECK(b >= 0 && b < blocks && dst.size_bytes() == bandWords * sizeof(u64));
+        memcpy(dst.data(), planes.data() + size_t(v * blocks + b) * bandWords, dst.size_bytes());
+    }
+
+    // A short slice contains several adjacent columns. No dummy lanes,
+    // including for eight-lane Keccak. Each worker owns all bytes it writes.
+    template<class Unit>
+    void scatter(u64 *first, const vector<int> &ids, const u64 *mem, int lanes, int offset) {
+        constexpr int width = sizeof(Unit) * 8;
+        int rowsPerBlock = H / lanes;
+        for (int start = 0; start < int(ids.size()); start += rowsPerBlock) {
+            auto base = first + size_t(start / rowsPerBlock) * bandWords;
+            int rows = std::min(rowsPerBlock, int(ids.size()) - start);
+            for (int j = 0; j < rows; ++j) {
+                u64 bits = mem[ids[start + j]];
+                if constexpr (width == 64) {
+                    base[j * (lanes / 64) + offset / 64] = bits;
+                } else {
+                    for (int c = 0; c < 64 / width; ++c) {
+                        Unit part = Unit(bits >> (c * width));
+                        memcpy(reinterpret_cast<u8 *>(base + c * columnWords) + j * sizeof(Unit),
+                               &part, sizeof(Unit));
                     }
                 }
             }
+        }
+    }
+
+    void pack(const Statement &s) {
+        int slices = s.count() / 64;
+        int workers = int(scratch.size());
+        vector<u8> valid(workers, 1);
+        par(workers, [&](int worker) {
+            auto &mem = scratch[worker];
+            mem.resize(s.d.sz);
+            for (int slice = worker * slices / workers; slice < (worker + 1) * slices / workers; ++slice) {
+                auto src = s.row(slice * 64);
+                for (int i = 0; i < s.words; ++i) {
+                    auto a = mem.data() + 2 + 64 * i;
+                    for (int j = 0; j < 64; ++j) a[j] = src[i + j * s.words];
+                    bit_planes::transpose64(a);
+                }
+                if (!s.d.evaluate(mem.data())) {
+                    valid[worker] = 0;
+                    return;
+                }
+                auto store = [&](bool v, const vector<int> &ids) {
+                    auto base = planes.data() + size_t(v * blocks) * bandWords
+                              + (slice * 64 / s.lanes) * columnWords;
+                    switch (s.lanes) {
+                    case 8:  scatter<u8>(base, ids, mem.data(), 8, 0); break;
+                    case 16: scatter<u16>(base, ids, mem.data(), 16, 0); break;
+                    case 32: scatter<u32>(base, ids, mem.data(), 32, 0); break;
+                    default: scatter<u64>(base, ids, mem.data(), s.lanes, slice * 64 % s.lanes);
+                    }
+                };
+                store(false, witness);
+                store(true, s.d.v);
+            }
         });
+        require(std::all_of(valid.begin(), valid.end(), [](u8 x) { return x; }), "invalid contract trace");
     }
 };
-// Each group writes whole columns. Short batches use the low lanes
-// of the last word. Zero rows in the prefix isolate the two balances.
-[[maybe_unused]] static void trace(const Statement &s, spliff::PackedTrace &dst) {
-    const auto &d = s.d;
-    const int stride = s.lanes / 8;
-    vector<u64> in(s.inputs), mem(d.sz), z(s.n);
-    vector<u8> w(s.n * stride), v(s.rows * stride);
-    for (int c = 0; c < K; ++c) {
-        auto src = reinterpret_cast<const u8 *>(s.pub.data()) + size_t(c) * s.inputs * stride;
-        for (int off = 0; off < stride; off += 8) {
-            int width = std::min(8, stride - off);
-            std::fill(in.begin(), in.end(), 0);
-            for (int i = 0; i < s.inputs; ++i)
-                memcpy(&in[i], src + i * stride + off, width);
-            // Replicate a live lane outside the short slice so predicates
-            // on nonzero constants are also true in the unused lanes.
-            if (width < 8)
-                for (auto &x : in)
-                    if (x & 1)
-                        x |= ~u64(0) << (width * 8);
-            require(d.run(in.data(), mem.data(), z.data()), "invalid contract trace");
-            for (int j = 0; j < s.n; ++j)
-                memcpy(&w[j * stride + off], &z[j], width);
-            for (int j = 0; j < s.rows; ++j)
-                memcpy(&v[j * stride + off], &mem[d.v[j]], width);
-        }
-        dst.write(false, c, 0, w);
-        dst.write(true, c, 0, v);
-    }
-}

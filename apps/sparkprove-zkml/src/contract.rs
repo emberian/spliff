@@ -108,11 +108,96 @@ pub struct Term {
     pub hi: Vec<F>,
     pub lo: Vec<F>,
 }
+#[derive(Default)]
+pub struct RoutedProjection {
+    pub blocks: Vec<(usize, [F; 32])>,
+    pub token: Vec<F>,
+}
+impl RoutedProjection {
+    pub fn cross(&self, bits: &[u32], g: &mut [F], sparse: bool) {
+        if self.blocks.is_empty() {
+            return;
+        }
+        let d = self.token.len();
+        let tokens = &self.token;
+        let sums = self
+            .blocks
+            .par_iter()
+            .with_min_len(64)
+            .fold(
+                || vec![ZERO; d * d / 8],
+                |mut acc, &(start_row, ref coeff)| {
+                    let start = start_row * d / 32;
+                    let mut folded = [ZERO; 256];
+                    for (&a, ring) in tokens.iter().zip(bits[start..].chunks_exact(8)) {
+                        for (word, dst) in ring.iter().zip(folded.chunks_exact_mut(32)) {
+                            if sparse {
+                                let mut w = *word;
+                                while w != 0 {
+                                    dst[w.trailing_zeros() as usize] += a;
+                                    w &= w - 1;
+                                }
+                            } else {
+                                for (i, v) in dst.iter_mut().enumerate() {
+                                    *v += a.bit(*word, i);
+                                }
+                            }
+                        }
+                    }
+                    for (row, cs) in folded.chunks_exact(d).zip(coeff.chunks_exact(d / 8)) {
+                        for (&v, dest) in row.iter().zip(acc.chunks_exact_mut(d / 8)) {
+                            if sparse && v == ZERO {
+                                continue;
+                            }
+                            for (x, &k) in dest.iter_mut().zip(cs) {
+                                *x += v * k;
+                            }
+                        }
+                    }
+                    acc
+                },
+            )
+            .reduce_with(|mut a, b| {
+                for (x, y) in a.iter_mut().zip(b) {
+                    *x += y;
+                }
+                a
+            });
+        if let Some(sums) = sums {
+            for (mut x, byte) in sums.into_iter().zip(g.chunks_exact_mut(8)) {
+                for v in byte {
+                    *v += x;
+                    x += x;
+                }
+            }
+        }
+    }
+    pub fn fold(&self, table: &mut [Pair], low: &[F]) {
+        if self.blocks.is_empty() {
+            return;
+        }
+        let d = low.len();
+        let bytes: Vec<_> = low
+            .chunks_exact(8)
+            .map(|bits| bits.iter().rev().fold(ZERO, |a, &v| a + a + v))
+            .collect();
+        for &(start_row, ref coeff) in &self.blocks {
+            let dst = &mut table[start_row..][..256];
+            for (i, cs) in coeff.chunks_exact(d / 8).enumerate() {
+                let v = sc::dot(cs, &bytes);
+                for (row, &t) in dst[i..].iter_mut().step_by(256 / d).zip(&self.token) {
+                    row[1] += v * t;
+                }
+            }
+        }
+    }
+}
 pub struct Packed {
     pub bits: Vec<u32>,
     pub live: Option<Vec<u8>>,
     pub d: usize,
     pub terms: Vec<Term>,
+    pub routed_proj: RoutedProjection,
     pub spikes: Vec<(usize, F)>,
     pub projection: Vec<F>,
     pub columns: Vec<F>,
@@ -185,6 +270,7 @@ impl Packed {
                 }
             }
         }
+        self.routed_proj.cross(&self.bits, &mut g, sparse);
         // Bin1 has a different coefficient at every bit within a column.
         // First contract the column axis, then take d-by-d outer products.
         let k = self.columns.len();
@@ -264,6 +350,7 @@ impl Packed {
                 };
                 *p = [z, self.columns[i / pr.len()] * pr[i % pr.len()]];
             });
+        self.routed_proj.fold(a, &r);
         for t in std::mem::take(&mut self.terms) {
             let c = sc::dot(&t.lo, &r);
             a[t.start..][..t.hi.len()]
@@ -296,16 +383,26 @@ impl Point {
         let mut scan = tr.peek((1 + 2 * log(n)) * 24);
         let claim = scan.send(ZERO)?;
         let r = sc::read(&mut scan, claim, n)?.r;
-        let mut high = eq(&r[log(lanes)..log(h)]);
+        let low = eq(&r[..log(lanes)]);
+        let high_base = eq(&r[log(lanes)..log(h)]);
+        let mut rows = vec![ZERO; h];
+        rows.par_chunks_exact_mut(lanes)
+            .zip(&high_base)
+            .for_each(|(dst, &hi)| {
+                for (x, &lo) in dst.iter_mut().zip(&low) {
+                    *x = hi * lo;
+                }
+            });
+        let mut high = high_base;
         // S[i] - 2^b S[i+b] reconstructs an entire shifted cell.
         high.push(ZERO);
         for i in (0..high.len() - 1).rev() {
             high[i] = high[i] + high[i + 1] + high[i + 1];
         }
         Ok(Self {
-            rows: eq(&r[..log(h)]),
+            rows,
             cols: eq(&r[log(h)..]),
-            low: eq(&r[..log(lanes)]),
+            low,
             high,
             r,
             total: ZERO,

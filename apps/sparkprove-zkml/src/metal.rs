@@ -93,6 +93,7 @@ pub fn public_mask(m: &Model, cone: Option<&Cone>, n: usize) -> Vec<u8> {
                 mask[i / 8] &= !(((1 << zero) - 1) << (i % 8));
             }
         }
+        c.mask_routed(start, &mut mask);
     }
     mask
 }
@@ -114,10 +115,7 @@ pub fn commit(key: &Key, packed: &[u32], cols: &[Vec<i64>], mask: Option<&[u8]>)
     let tile = 8;
     assert!(h.is_multiple_of(D));
     assert_eq!(packed.len(), cols.len() * h / 32);
-    let bkey = Key {
-        n: BLIND,
-        a: key.a[h * RANK..].to_vec(),
-    };
+    let bkey = Key::from_slice(BLIND, key.a[h * RANK..].to_vec());
     let mut out = Vec::with_capacity(cols.len());
     let mut v = vec![0u64; cols.len().min(128) * tile * C];
     for (w, part) in cols.chunks(128).zip(packed.chunks(128 * h / 32)) {
@@ -383,6 +381,7 @@ fn metal_products_and_planes() {
             }
         }
     }
+    c.pack_routed(&mut bits);
     let mut rng = Coins::new(&[3; 32]);
     let n = 130003;
     let mut src = Table::new(n);
@@ -536,6 +535,7 @@ fn public_schedule_only_marks_structural_zeros() {
         let end = start + c.bits * c.lanes() / 32;
         bits.resize(end.next_multiple_of(m.h / 32), 0);
         activations_into(&c, &mut bits[start..end]);
+        c.pack_routed(&mut bits[start..]);
         let mask = public_mask(&m, Some(&c), bits.len() * 32);
         assert!(mask.contains(&0));
         for (j, word) in bits.iter().enumerate() {

@@ -1,5 +1,6 @@
 DRIVER := ablation
 include ../libspliff/driver.mk
+tmp/$(DRIVER): common.hpp
 
 # Both arms proved once on one statement, verified cold by the standalone
 # verifier, then bit-flipped. No timing is taken from this target.

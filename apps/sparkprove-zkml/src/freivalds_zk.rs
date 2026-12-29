@@ -404,12 +404,17 @@ pub struct Adjoint<'a> {
     pub f: &'a mut Form,
     pub packed: Option<&'a mut Packed>,
 }
-fn spike(s: &mut Adjoint, c: &Cone, base: usize, i: usize, t: usize, x: F) {
+fn spike(s: &mut Adjoint, c: &Cone, base: usize, spans: &[F], i: usize, t: usize, x: F) {
     let cell = c.cells[i];
     let j = base + cell.start as usize;
     s.f.v += x.times(cell.bias as i64);
     if let Some(p) = s.f.point.as_mut() {
-        p.total += x * p.low[t] * p.span(j, cell.bits as usize);
+        let sp = if spans.is_empty() {
+            p.span(j, cell.bits as usize)
+        } else {
+            spans[i]
+        };
+        p.total += x * p.low[t] * sp;
     } else {
         let mut v = x;
         let dst = &mut s.packed.as_mut().unwrap().spikes;
@@ -526,7 +531,7 @@ pub fn adjoint(c: &Cone, m: &Model, a: Coeff, mut s: Adjoint) {
     // The verifier needs only an inner product. Evaluate bit spans once
     // and bypass the three dense per-cell gradient arrays entirely.
     let verifying = s.f.point.is_some();
-    let spans: Vec<F> = if let Some(p) = s.f.point.as_ref() {
+    let mut spans: Vec<F> = if let Some(p) = s.f.point.as_ref() {
         c.cells
             .par_iter()
             .with_min_len(2048)
@@ -535,6 +540,51 @@ pub fn adjoint(c: &Cone, m: &Model, a: Coeff, mut s: Adjoint) {
     } else {
         vec![]
     };
+    if let Some(p) = s.f.point.as_mut() {
+        if !c.routed_banks.is_empty() {
+            let ed = log(d);
+            let byte: Vec<_> = eq(&p.r[..8])
+                .chunks_exact(8)
+                .map(|bits| bits.iter().rev().fold(ZERO, |acc, &v| acc + acc + v))
+                .collect();
+            let routed = sc::dot(&a.token, &eq(&p.r[8..8 + ed]));
+            let ordinary = sc::dot(&a.token, &p.low).scale(128);
+            let high_r = Eq::new(&p.r[8 + ed..]);
+            let mut gpos = 0;
+            let offsets: Vec<_> = c
+                .gemms
+                .iter()
+                .map(|g| {
+                    let st = gpos;
+                    gpos += g.matrices.len() * m.mats[g.matrices[0]].width;
+                    st
+                })
+                .collect();
+            p.total += c
+                .routed_banks
+                .par_iter()
+                .map(|col| {
+                    let at =
+                        offsets[col.gemm] + col.first - c.gemms[col.gemm].inputs[0][0].i as usize;
+                    let mut sum = ZERO;
+                    let mut val = ZERO;
+                    for j in (0..col.width).step_by(32) {
+                        let mut block = ZERO;
+                        for (k, &w) in byte.iter().take((col.width - j).min(32)).enumerate() {
+                            let q = s.b * all.at(at + j + k) - s.linear * a.gate[col.gate + j + k];
+                            sum += q;
+                            block += q * w;
+                        }
+                        val += block * high_r.at((base + col.start) / 256 + j / 32);
+                    }
+                    val * routed - sum * spans[col.selector] * ordinary
+                })
+                .reduce(|| ZERO, |x, y| x + y);
+            for col in &c.routed_banks {
+                spans[col.first..][..col.width].fill(ZERO);
+            }
+        }
+    }
     let mut grad = if verifying {
         vec![]
     } else {
@@ -569,22 +619,55 @@ pub fn adjoint(c: &Cone, m: &Model, a: Coeff, mut s: Adjoint) {
         }
     }
     let mut pos = 0;
-    for (g, rho) in c.gemms.iter().zip(&a.rho) {
-        for (u, &r) in g.outputs.iter().zip(rho) {
-            add_linear(u.i as usize, -(s.linear * r));
+    if verifying {
+        let mut jobs = Vec::new();
+        for (g, rho) in c.gemms.iter().zip(&a.rho) {
+            for (u, &r) in g.outputs.iter().zip(rho) {
+                add_linear(u.i as usize, -(s.linear * r));
+            }
+            for (&id, x) in g.matrices.iter().zip(&g.inputs) {
+                let mat = &m.mats[id];
+                jobs.push((mat, rho.as_slice(), x.as_slice(), pos));
+                pos += mat.width;
+            }
         }
-        for (&id, x) in g.matrices.iter().zip(&g.inputs) {
-            let mat = &m.mats[id];
-            let e: Vec<_> = (0..mat.width).map(|j| all.at(pos + j)).collect();
-            if let Some(p) = s.f.point.as_mut() {
+        let p_ref = s.f.point.as_ref().unwrap();
+        let sa = s.a;
+        let sb = s.b;
+        let [gemm_ptot, gemm_val, gemm_bias] = jobs
+            .into_par_iter()
+            .map(|(mat, rho, x, mpos)| {
+                let e: Vec<_> = (0..mat.width).map(|j| all.at(mpos + j)).collect();
+                let mut ptot = ZERO;
                 for (block, rr) in rho.chunks(m.k).enumerate() {
-                    let rows = sc::dot(rr, &p.cols[..rr.len()]);
+                    let rows = sc::dot(rr, &p_ref.cols[..rr.len()]);
                     for (b, k) in [1, 2, 4, -8].into_iter().enumerate() {
                         let at = mat.start + (4 * block + b) * mat.width;
-                        p.total += (s.a * rows * sc::dot(&e, &p.rows[at..at + mat.width])).times(k);
+                        ptot += (sa * rows * sc::dot(&e, &p_ref.rows[at..at + mat.width])).times(k);
                     }
                 }
-            } else {
+                let mut lval = ZERO;
+                let mut lbias = ZERO;
+                for (u, &v) in x.iter().zip(&e) {
+                    let xv = sb * v;
+                    let idx = u.i as usize;
+                    lval += xv * spans[idx];
+                    lbias += xv.times(c.cells[idx].bias.into());
+                }
+                [ptot, lval, lbias]
+            })
+            .reduce(|| [ZERO; 3], |a, b| [a[0] + b[0], a[1] + b[1], a[2] + b[2]]);
+        s.f.point.as_mut().unwrap().total += gemm_ptot;
+        value += gemm_val;
+        bias += gemm_bias;
+    } else {
+        for (g, rho) in c.gemms.iter().zip(&a.rho) {
+            for (u, &r) in g.outputs.iter().zip(rho) {
+                add_linear(u.i as usize, -(s.linear * r));
+            }
+            for (&id, x) in g.matrices.iter().zip(&g.inputs) {
+                let mat = &m.mats[id];
+                let e: Vec<_> = (0..mat.width).map(|j| all.at(pos + j)).collect();
                 for (o, &v) in rho.iter().enumerate() {
                     let start = m.row(mat, o);
                     let v = s.a * v;
@@ -604,11 +687,11 @@ pub fn adjoint(c: &Cone, m: &Model, a: Coeff, mut s: Adjoint) {
                         }
                     }
                 }
+                for (u, &v) in x.iter().zip(&e) {
+                    add_linear(u.i as usize, s.b * v);
+                }
+                pos += mat.width;
             }
-            for (u, &v) in x.iter().zip(&e) {
-                add_linear(u.i as usize, s.b * v);
-            }
-            pos += mat.width;
         }
     }
     if let Some(p) = s.packed.as_mut() {
@@ -648,7 +731,7 @@ pub fn adjoint(c: &Cone, m: &Model, a: Coeff, mut s: Adjoint) {
                     let cell = c.cells[(i & INDEX) as usize];
                     debug_assert_eq!(cell.bias, 0);
                     for t in first..n {
-                        spike(&mut s, c, base, (i & INDEX) as usize, t, z * a.token[t]);
+                        spike(&mut s, c, base, &spans, (i & INDEX) as usize, t, z * a.token[t]);
                     }
                 }
             }
@@ -676,7 +759,7 @@ pub fn adjoint(c: &Cone, m: &Model, a: Coeff, mut s: Adjoint) {
         for (i, v) in keys.into_iter().zip(coeff.chunks_exact(n)) {
             for (t, &e) in v.iter().enumerate() {
                 let x = s.b * e * suffix[t];
-                spike(&mut s, c, base, i, t, x);
+                spike(&mut s, c, base, &spans, i, t, x);
             }
         }
     }
@@ -732,9 +815,9 @@ pub fn adjoint(c: &Cone, m: &Model, a: Coeff, mut s: Adjoint) {
         let t = n - c.answers.len() + z;
         for (j, u) in logits.iter().enumerate() {
             let x = s.linear * a.winner[z * m.sh.vocab + j];
-            spike(&mut s, c, base, logits[winner].i as usize, t, x);
-            spike(&mut s, c, base, u.i as usize, t, -x);
-            spike(&mut s, c, base, c.slack + j, t, -x);
+            spike(&mut s, c, base, &spans, logits[winner].i as usize, t, x);
+            spike(&mut s, c, base, &spans, u.i as usize, t, -x);
+            spike(&mut s, c, base, &spans, c.slack + j, t, -x);
             if j < winner {
                 s.f.v += x;
             }
@@ -742,6 +825,26 @@ pub fn adjoint(c: &Cone, m: &Model, a: Coeff, mut s: Adjoint) {
     }
     if verifying {
         return;
+    }
+    if !c.routed_banks.is_empty() {
+        let mut blocks = Vec::new();
+        for col in &c.routed_banks {
+            let mut sum = ZERO;
+            for (j, chunk) in grad[col.first..][..col.width].chunks_mut(32).enumerate() {
+                let mut coeff = [ZERO; 32];
+                for (dst, x) in coeff.iter_mut().zip(chunk) {
+                    assert_eq!([x[1], x[2]], [ZERO; 2]);
+                    *dst = std::mem::replace(&mut x[0], ZERO);
+                    sum += *dst;
+                }
+                blocks.push((base + col.start + j * 256, coeff));
+            }
+            grad[col.selector][0] -= sum.scale(128);
+        }
+        s.packed.as_mut().unwrap().routed_proj = crate::contract::RoutedProjection {
+            blocks,
+            token: a.token.clone(),
+        };
     }
     let mut live = lo;
     live[n..].fill(ZERO);
@@ -761,6 +864,7 @@ pub fn adjoint(c: &Cone, m: &Model, a: Coeff, mut s: Adjoint) {
     for (j, lo) in basis.into_iter().enumerate() {
         let mut hi = Vec::with_capacity(c.bits);
         for (cell, g) in c.cells.iter().zip(&grad) {
+            hi.resize(cell.start as usize, ZERO);
             let mut x = g[j];
             for _ in 0..cell.bits {
                 hi.push(x);

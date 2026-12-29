@@ -122,7 +122,7 @@ static int command(int argc, char **argv) {
         require(!stat(argv[6], &st) && st.st_size > 0 && size_t(st.st_size) < (1 << 24), "wire length");
         wire.resize(st.st_size);
         load(argv[6], wire.data(), wire.size());
-        auto rel = contract::relation(pub);
+        auto rel = contract::relation(pub, pub.digest());
         spliff::VerifierWorkspace ws(rel);
         double setup = now_ms();
         printf("CHECK_SETUP,%.6f,%.6f\n", built - start, setup - built);
@@ -146,8 +146,11 @@ static int command(int argc, char **argv) {
         std::copy_n(s.row(0) + 27, 4, s.row(0) + 79);
     }
     printf("FIELDS,mode,engine,trial,execute,pack_trace,Gram,opening,total\n");
+    Trace data(s);
+    std::optional<spliff::StreamedRelation> rel;
+    std::optional<spliff::ProverWorkspace> ws;
     double setup = now_ms();
-    contract::Digest prior{};
+    contract::Digest prior{}, statement{};
     for (int trial = 0; trial <= trials; ++trial) {
         double t = now_ms();
         s.run();
@@ -155,25 +158,29 @@ static int command(int argc, char **argv) {
         pub.pack();
         pub.memory();
         double exec = now_ms();
-        s.pack();
-        auto rel = contract::relation(pub);
-        spliff::PackedTrace data(rel.shape);
-        trace(s, data);
+        data.pack(s);
         double packed = now_ms();
-        spliff::ProverWorkspace ws(rel, !cpu);
+        if (!trial) {
+            statement = pub.digest();
+            rel.emplace(contract::relation(pub, statement));
+            CHECK(data.blocks == rel->shape.B_blks);
+            ws.emplace(*rel, !cpu);
+        } else {
+            require(statement == pub.digest(), "changed statement between trials");
+        }
         spliff::StageTimings tm{};
-        auto wire = spliff::prove_streamed_zk(ws, std::cref(data), &tm, &pub.prefix).serialize();
+        auto wire = spliff::prove_streamed_zk(*ws, std::cref(data), &tm, &pub.prefix).serialize();
         pub.roots = contract::stateRoots(pub.prefix, s.lanes);
         double end = now_ms();
         printf("RUN,%s,%s,%d,%.6f,%.6f,%.6f,%.6f,%.6f\n", s.name(), action.c_str(), trial,
                exec - t, packed - exec, tm.gram_ms, end - packed - tm.gram_ms, end - t);
         if (!trial) {
             printf("SHAPE,%s,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%zu\n", s.name(), l, s.count(), s.n, s.rows,
-                   s.d.hashBits, s.d.sops, s.m, s.vm, rel.shape.bits, s.publicWords(),
+                   s.d.hashBits, s.d.sops, s.m, s.vm, rel->shape.bits, s.publicWords(),
                    pub.header() + pub.words.size() * 8);
             pub.save(argv[5]);
             save(argv[6], wire.data(), wire.size());
-            printf("COLD,%.6f,%.6f,%zu\n", setup - start, now_ms() - start, wire.size());
+            printf("COLD,%.6f,%.6f\n", setup - start, now_ms() - start);
         }
         Hash h("apps/check-freshness");
         h.bytes(wire.data(), wire.size());

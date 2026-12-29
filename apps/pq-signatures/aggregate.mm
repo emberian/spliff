@@ -14,7 +14,7 @@ static void verify(const WorkloadBatch &batch, const CompiledDag &dag, const str
     spliff::VerifyTimings tm{};
     if (auto err = spliff::verify_streamed_zk(ws, proof, &tm))
         throw std::runtime_error(err);
-    printf("PASS %s bytes=%zu verify_ms=%.3f peak_MiB=%.3f\n", batch.name.c_str(), proof.size(),
+    printf("PASS %s verify_ms=%.3f public_replay=0 peak_MiB=%.3f\n", batch.name.c_str(),
            tm.total_verify_ms, peakRssGiB() * 1024);
 }
 #else
@@ -40,6 +40,15 @@ static void checkTrace(const Fixture &fixture) {
                     continue;
                 trace(v, b, block);
                 digest[v].bytes(block.data(), block.size() * sizeof(u32));
+                if (sweep == 0) {
+                    int lanes = wb.lanes_per_col;
+                    int lo = b * BLOCK_BITS;
+                    int hi = std::min(lo + BLOCK_BITS, lanes * fixture.dag.priv_bits);
+                    for (int a = 0; a < wb.cfg.K; ++a)
+                        for (int i = lo; i < hi; ++i)
+                            require(bit(a, i - lo) == wb.privateBit(a * lanes + i % lanes, i / lanes),
+                                    "packed private input");
+                }
                 if (sweep == 0 && b == 0)
                     for (auto [p, a, q, c] : rel.bus.links) {
                         auto &src = rel.bus.rows.at(p);
@@ -53,16 +62,16 @@ static void checkTrace(const Fixture &fixture) {
                 continue;
             if (sweep == 0 || sweep == 2)
                 seen[v] = digest[v].digest();
-            require(seen[v] == digest[v].digest(), "regenerated trace differs between passes");
+            require(seen[v] == digest[v].digest(), "packed trace differs between passes");
         }
         sweep_ms[sweep] = ms() - start;
     }
     trace.finish();
-    require(trace.generations == 4, "trace generations");
-    printf("PASS trace %s rows=%d blocks=%d generations=%d sweep_ms=%.0f,%.0f,%.0f,%.0f trace_scratch_bytes=0 "
-           "peak_MiB=%.3f\n",
-           wb.name.c_str(), fixture.dag.n, rel.shape.B_blks, trace.generations, sweep_ms[0], sweep_ms[1],
-           sweep_ms[2], sweep_ms[3], peakRssGiB() * 1024);
+    require(trace.generations == 1, "trace generations");
+    printf("PASS trace %s rows=%d blocks=%d trace_generations=%d trace_ms=%.3f "
+           "sweep_ms=%.0f,%.0f,%.0f,%.0f trace_scratch_bytes=0 peak_MiB=%.3f\n",
+           wb.name.c_str(), fixture.dag.n, rel.shape.B_blks, trace.generations, trace.generation_ms,
+           sweep_ms[0], sweep_ms[1], sweep_ms[2], sweep_ms[3], peakRssGiB() * 1024);
 }
 
 static void checkShapes() {
@@ -89,12 +98,12 @@ static void checkShapes() {
             }
             auto h = rel.layout();
             printf("PASS shape %s rows=%d lanes=%d blocks=%d leaf=%d hop0_rings=%d c_rings=%d z_rings=%d "
-                   "hop0_vars=%d witness_digit_bytes=%zu\n",
+                   "hop0_vars=%d witness_digit_bytes=%zu packed_bytes=%zu\n",
                    wb.name.c_str(), dag.n, wb.lanes_per_col, rel.shape.B_blks, sp.kb_leaf, h.total_rings,
                    h.r_u1_c, h.r_z,
                    3 + std::bit_width(unsigned(sp.steps[0].r_col - 1)) +
                        std::bit_width(unsigned(sp.steps[0].m_cols - 1)),
-                   rel.witness_digit_bytes());
+                   rel.witness_digit_bytes(), bands::Reader::bytes(wb));
         }
     }
 }
@@ -116,17 +125,31 @@ static void prove(const WorkloadBatch &batch, const CompiledDag &dag, const stri
     auto rel = relation(batch, dag);
     requireMemoryBudget(rel);
     double start = ms();
-    bands::Reader trace(batch, dag);
     bool metal = !batch.hash_test && !getenv("SPLIFF_CPU");
     if (metal)
         spliff::metal_ctx().init("../../prover/libspliff/kernels.metal");
+    bands::Reader trace(batch, dag, metal);
+    // The public transpose starts after the last Stage 1 sweep. Drop
+    // both banks before allocating the reverse tape and opening tables.
+    auto transpose = std::move(rel.transpose);
+    rel.transpose = [&](auto r, auto lane, const auto &cols, const Hash &h, auto &adj) {
+        trace.release();
+        return transpose(r, lane, cols, h, adj);
+    };
     spliff::ProverWorkspace ws(rel, metal);
-    auto proof = spliff::prove_streamed_zk(ws, std::ref(trace)).serialize();
+    spliff::StageTimings tm{};
+    auto proof = spliff::prove_streamed_zk(ws, std::ref(trace), &tm).serialize();
     trace.finish();
+    require(trace.generations == 1, "trace generations");
+    printf("trace_ms=%.3f packed_bytes=%zu trace_scratch_bytes=0 commit_ms=%.3f proj_ms=%.3f "
+           "gram_ms=%.3f fold_ms=%.3f sumcheck_ms=%.3f tie_ms=%.3f outer_cap_ms=%.3f\n",
+           trace.generation_ms, trace.bytes(batch), tm.commit_ms, tm.proj_ms, tm.gram_ms,
+           tm.fold_ms, tm.sumcheck_ms, tm.tie_ms, tm.outer_cap_ms);
     wire::Output out(path);
     out.bytes(proof.data(), proof.size());
-    printf("PASS %s bytes=%zu prove_ms=%.3f trace_generations=%d peak_MiB=%.3f\n", batch.name.c_str(),
-           out.finish(), ms() - start, trace.generations, peakRssGiB() * 1024);
+    require(out.finish() == proof.size(), "incomplete proof write");
+    printf("PASS %s prove_ms=%.3f trace_generations=%d peak_MiB=%.3f\n", batch.name.c_str(),
+           ms() - start, trace.generations, peakRssGiB() * 1024);
 }
 #endif
 } // namespace aggregate

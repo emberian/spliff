@@ -13,6 +13,13 @@ pub fn red(x: u64) -> u64 {
     }
 }
 #[inline(always)]
+pub fn reduce_u128(v: u128) -> u64 {
+    const M: u128 = (1 << 61) - 1;
+    let y = (v & M) + (v >> 61) * 49663;
+    let z = (y & M) + (y >> 61) * 49663;
+    red((z & M) as u64 + (z >> 61) as u64 * 49663)
+}
+#[inline(always)]
 fn reduce(v: u128) -> u64 {
     const M: u128 = (1 << 61) - 1;
     let y = (v & M) + (v >> 61) * 49663;

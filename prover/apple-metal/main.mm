@@ -1,7 +1,7 @@
 // Metal 4 driver for spliff::prove_cone_zk. With --cpu the same statement is
 // also proved on the CPU backend, and under --fixed-zk-seed the two proofs must
 // be byte-identical.
-#include <spliff/measure.hpp>
+#include "common.hpp"
 
 int main(int argc, char **argv) {
     using namespace spliff;

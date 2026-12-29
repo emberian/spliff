@@ -1,9 +1,57 @@
 # Circuit certificate
 
-Run `python3 certify_circuits.py` here with Python 3.11+ and a C++20 compiler. Set `CXX` to select the compiler. No GPU or platform SDK is needed. Run `python3 -B -m unittest` for negative tests.
+The certificate compares 59,712 ordered rows, their signed operands, the input
+ties and the output wires. The three [Lean descriptors](../cones) are checked
+byte for byte. BLAKE3 has no Lean descriptor in this tree.
 
-The checker compiles source sections from the Apple, Linux and CUDA implementations. For streaming it tracks the live wire in each register of `Program` and checks reads, overwrites, row emissions and public output ties against the DAG. The two CUDA SHA batch sizes share the same per-instance operator.
+| Computation | Rows | Native comparisons |
+|---|---:|---|
+| SHA-256 compression | 27,648 | libspliff, Linux and both CUDA batch sizes |
+| SIMON128/128 | 8,704 | libspliff, Linux and CUDA |
+| RV64IM multiply, add and XOR | 4,416 | libspliff and an independent lowering to the Linux packed gates |
+| BLAKE3 single-block root | 18,944 | libspliff, CUDA and the fixed-IV SemVM region |
 
-The checker compares the complete ordered graphs, checks the SHA-256, SIMON128/128 and CUDA BLAKE3 computations against independent rules and known answers, and checks both [CONE1 descriptors](../cones) byte for byte. It expands the integer affine operators and public ties into a streaming digest, with independent Python substitution at the boundaries.
+## Fast checks
 
-The manifest pins source sections, verifier evaluators, the Lean gate file, per-source DAG SHA-256 digests, descriptor hashes and expanded operators. The three circuits have 55,296 rows in total. This certificate covers circuit construction and the stated checks. Accelerator execution, proof transcripts and cryptographic security are outside its scope. Use `--write-manifest` only after reviewing deliberate changes. The normal check leaves the manifest untouched.
+Run from this directory with Python 3.11 or newer. The default command
+regenerates the four compact operators from the reference equations. It checks
+the source fingerprints and replays 64 lanes in Python against the issued
+native trace digests. The live command compares every ordered operand and tie from the native
+graphs with the descriptors, runs the C++ packed generators and checks
+the witness, row and output planes. Its first call
+builds a C++20 checker. Reuse the same private cache directory for subsequent
+calls. Only the executable is cached.
+
+```sh
+python3 -B certify_circuits.py
+cache=$(mktemp -d)
+python3 -B certify_circuits.py --live "$cache"
+time python3 -B certify_circuits.py --live "$cache"
+```
+
+For BLAKE3 the checker specializes the 256 IV inputs, matches each SemVM
+gate by its input wires, and accounts for the rotated XOR row order. It
+checks the carry and parity planes under this correspondence. For SHA and
+SIMON the native audit also reconstructs every live register edge in the
+streaming fixture.
+
+## Reissue and audit
+
+Set `CXX` to select a compiler. These checks build in a temporary directory.
+They require neither a GPU nor an accelerator SDK.
+
+```sh
+python3 -B certify_circuits.py --native
+python3 -B certify_circuits.py --full
+python3 -B -m unittest
+```
+
+`--native` builds the emitters afresh, compares complete native graphs, checks
+the integer gate rules, and runs known answers and both packed evaluators.
+`--full` additionally expands each common affine operator and its ties once,
+checks the pivots and boundary rows, and compares the CW1 digests. Use
+`--write-manifest` after reviewing intentional changes to the checked code or
+operators. It runs the full audit before replacing the manifest. The manifest
+checksum detects accidental edits. Review of its source pins and the generating
+code remains necessary. The certificate covers host circuit construction and
+packed evaluation. Device execution and proof transcripts are outside its scope.

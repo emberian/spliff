@@ -8,6 +8,10 @@
 #include <cstdlib>
 #include <iostream>
 #include <memory>
+#include <map>
+#include <span>
+#include <stdexcept>
+#include <cstring>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -16,6 +20,20 @@
 #define CHECK(test) do { if (!(test)) { \
     std::cerr << __FILE__ << ':' << __LINE__ << " failed " #test "\n"; std::exit(1); \
 } } while (false)
+#define SPLIFF_CHECK CHECK
+namespace runtime {
+using std::array, std::string, std::vector;
+using u8 = uint8_t;
+using i8 = int8_t;
+using u32 = uint32_t;
+using u64 = uint64_t;
+using i64 = int64_t;
+using i128 = __int128_t;
+// Digest fields are unused by the gate interpreter. The Python harness
+// separately authenticates the complete file and emitted operator.
+array<u8, 32> sha256_file_bytes(const u8 *, size_t) { return {}; }
+array<u8, 32> blake3_raw_digest(const u8 *, size_t) { return {}; }
+}
 #include "emitters.hpp"
 
 using std::vector;
@@ -248,15 +266,174 @@ static void stream_program(bool sim, bool matrix) {
     CHECK(std::cout.good());
 }
 
+// Independent lowering of the Lean rvMulRow and rvXor order using the
+// same gate interface as the native packed and symbolic SHA emitters.
+struct RvDag : x86_backend::Dag {
+    RvDag() : Dag(false) {
+        inputs = 192;
+        outputs = 64;
+        n = 4416;
+        wbase = 2 + inputs;
+        base = wbase + n;
+    }
+};
+template<class B> void rv_block(B &q) {
+    using Word = std::array<typename B::X, 64>;
+    Word x, y, acc;
+    for (int i = 0; i < 64; ++i) x[i] = q.input(i, true);
+    for (int i = 0; i < 64; ++i) y[i] = q.input(64 + i, true);
+    for (int i = 0; i < 64; ++i) acc[i] = q.input(128 + i, true);
+    for (int i = 0; i < 64; ++i) {
+        auto carry = q.zero();
+        for (int j = i; j < 64; ++j) {
+            auto product = q.gate(x[j - i], y[i]).first;
+            auto [next, sum] = q.gate(acc[j], product, carry);
+            acc[j] = sum;
+            carry = next;
+        }
+    }
+    for (int i = 0; i < 64; ++i) q.output(q.gate(acc[i], y[i]).second, 192 + i);
+    CHECK(q.idx == 4416);
+}
+
+// SemVM hardwires the IV and emits rotated XOR rows in destination
+// order. Match the specialized circuit by its ordered gate inputs, then
+// check the corresponding carry, parity and output planes under that map.
+static void check_sem(const runtime::ConeDesc &c, const vector<uint64_t> &io,
+                      const vector<uint64_t> &w, const vector<uint64_t> &v) {
+    sem::Dag d(8);
+    std::array<sem::Word, 8> input;
+    for (int i = 0; i < 8; ++i) input[i] = d.input(i);
+    auto outputs = d.blake3_compress(input);
+    CHECK(unsigned(d.n) + 256 == c.n && int(d.v.size()) == d.n);
+    vector<uint64_t> mem(d.sz);
+    std::copy_n(io.data() + 256, 512, mem.data() + 2);
+    CHECK(d.evaluate(mem.data()));
+    vector<int> id(c.total_wires(), -1);
+    id[0] = 0;
+    id[1] = 1;
+    for (int i = 0; i < 256; ++i) {
+        CHECK(io[i] == 0 || io[i] == UINT64_MAX);
+        id[c.wbase + i] = io[i] != 0;
+    }
+    std::multimap<std::array<int, 3>, int> gates;
+    for (auto op : d.ops) {
+        auto a = d.args.data() + op.src;
+        if (op.kind == sem::Dag::Pin) {
+            CHECK(op.w < 512 && a[0] == 2 + op.w);
+            id[c.wbase + 256 + op.w] = op.out;
+            CHECK(mem[op.out] == w[256 + op.w] && d.v[op.w] == op.out);
+        } else {
+            CHECK(op.kind == sem::Dag::Gate && op.width == 1 && op.count == 3);
+            CHECK(d.v[op.w] == op.out);
+            std::array<int, 3> key{a[0], a[1], a[2]};
+            std::sort(key.begin(), key.end());
+            gates.emplace(key, op.out);
+        }
+    }
+    for (unsigned i = 0; i < c.ops.size(); ++i) {
+        auto &op = c.ops[i];
+        CHECK(op.count >= 1 && op.count <= 4 && op.scale[op.count - 1] == -2);
+        std::array<int, 3> key{};
+        for (int k = 0; k < op.count - 1; ++k) {
+            CHECK(op.scale[k] == 1 && id[op.src[k]] >= 0);
+            key[k] = id[op.src[k]];
+        }
+        std::sort(key.begin(), key.end());
+        auto it = gates.lower_bound(key);
+        CHECK(it != gates.end() && it->first == key);
+        int z = it->second;
+        gates.erase(it);
+        id[c.base + i] = z;
+        id[op.src[op.count - 1]] = z + 1;
+        CHECK(mem[z] == v[768 + i] && mem[z + 1] == w[768 + i]);
+    }
+    CHECK(gates.empty());
+    for (int i = 0; i < 256; ++i)
+        CHECK(id[c.out_wires[i]] == outputs[i / 64][i % 64]);
+}
+
+// Compare ordered terms before running any sample lanes. In particular,
+// identical Boolean results cannot hide a changed coefficient or tie.
+template<class D>
+static void check_graph(const runtime::ConeDesc &c, const D &d) {
+    CHECK(d.idx == int(c.n) && d.inputs == int(c.inputs) && d.outputs == int(c.outputs));
+    CHECK(c.ties == (d.sim ? 0 : c.inputs) && d.ops.size() == c.ops.size());
+    CHECK(std::equal(c.v_rows.begin(), c.v_rows.end(), d.v.begin(), d.v.end(),
+                     [](unsigned i, int j) { return int(i) == j; }));
+    CHECK(std::equal(c.out_wires.begin(), c.out_wires.end(), d.out.begin(), d.out.end(),
+                     [](unsigned i, int j) { return int(i) == j; }));
+    for (size_t i = 0; i < c.ops.size(); ++i) {
+        auto &a = c.ops[i];
+        auto &b = d.ops[i];
+        CHECK(a.count == b.count);
+        for (int j = 0; j < a.count; ++j)
+            CHECK(int(a.src[j]) == b.src[j] && a.scale[j] == b.scale[j]);
+    }
+}
+
+static void check_packed(const std::string &name) {
+    using namespace runtime;
+    u32 size;
+    CHECK(std::cin.read(reinterpret_cast<char *>(&size), sizeof(size)) && size <= (1 << 22));
+    vector<u8> bytes(size);
+    CHECK(std::cin.read(reinterpret_cast<char *>(bytes.data()), size));
+    auto c = ConeDesc::from_bytes(bytes);
+    vector<u64> io(c.inputs + c.outputs), w(c.extended_w_rows()), v(w.size()), scratch;
+    CHECK(std::cin.read(reinterpret_cast<char *>(io.data()), c.inputs * sizeof(u64)));
+    c.eval_64lanes(io.data(), 1, w.data(), v.data(), 1, io.data() + c.inputs, scratch);
+    for (u32 i = c.n; i < w.size(); ++i)
+        CHECK(w[i] == v[i] && w[i] == io[i - c.n + std::max(c.pub_in_bits, c.ties)]);
+    w.resize(c.n);
+    v.resize(c.n);
+    auto compare = [&]<class Packed>(auto &&dag, auto fn) {
+        fn(dag);
+        check_graph(c, dag);
+        vector<u64> carry(c.n), rows(c.n);
+        Packed p{io.data(), carry.data(), rows.data(), 1};
+        fn(p);
+        CHECK(p.idx == int(c.n) && carry == w && rows == v);
+    };
+    if (name == "rv64im") {
+        compare.operator()<x86_backend::Packed<u64>>(RvDag{}, [](auto &p) { rv_block(p); });
+    } else {
+        bool sim = name == "simon", blake = name == "blake3";
+        auto cuda = [&](cuda_backend::Kind kind) {
+            compare.operator()<cuda_backend::Packed>(cuda_backend::Dag(kind),
+                [&](auto &p) { cuda_backend::circuit(p, kind); });
+        };
+        cuda(sim ? cuda_backend::SIMON : blake ? cuda_backend::BLAKE : cuda_backend::SHA16);
+        if (!blake && !sim) cuda(cuda_backend::SHA64);
+        if (blake) check_sem(c, io, w, v);
+        else compare.operator()<x86_backend::Packed<u64>>(x86_backend::Dag(sim),
+            [&](auto &p) { x86_backend::circuit(p, sim); });
+    }
+    for (auto p : {&w, &v, &io})
+        std::cout.write(reinterpret_cast<const char *>(p->data()), p->size() * sizeof(u64));
+    CHECK(std::cout.good());
+}
+
 int main(int argc, char **argv) {
     std::ios::sync_with_stdio(false);
+    if (argc >= 3 && std::string(argv[1]) == "packed") {
+        for (int i = 2; i < argc; ++i) check_packed(argv[i]);
+        CHECK(std::cin.peek() == EOF);
+        return 0;
+    }
     CHECK(argc == 4);
     std::string source(argv[1]), name(argv[2]), mode(argv[3]);
     bool sim = name == "simon", matrix = mode == "matrix";
+    if (name == "rv64im") {
+        CHECK(source == "libspliff");
+        RvDag d;
+        rv_block(d);
+        std::cout << program(d);
+        if (matrix) Expand<RvDag>(d).run();
+        return 0;
+    }
     CHECK(sim || name == "sha256" || (name == "blake3" && source == "cuda-tensorcore"));
     CHECK(matrix || mode == "dag");
-    if (source == "apple-metal") emit<opt::Dag>(sim, matrix);
-    else if (source == "linux-avx512-vulkan-xdna2") emit<x86_backend::Dag>(sim, matrix);
+    if (source == "linux-avx512-vulkan-xdna2") emit<x86_backend::Dag>(sim, matrix);
     else if (source == "streaming-low-ram") stream_program(sim, matrix);
     else if (source == "cuda-tensorcore")
         emit<cuda_backend::Dag>(sim ? cuda_backend::SIMON :

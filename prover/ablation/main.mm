@@ -1,6 +1,6 @@
 // Arm B (ZK-FastBool) against Arm C (ZK-SPLIFF) on one statement, one witness,
 // one backend and one set of keys. Both arms are spliff::prove_cone_zk.
-#include <spliff/measure.hpp>
+#include "common.hpp"
 
 int main(int argc, char **argv) {
     using namespace spliff;

@@ -8,3 +8,5 @@ replay: all
 	python3 replay.py
 tamper: all
 	python3 replay.py seed simon --tamper
+
+include ../../prover/apple-metal/build_mode.mk

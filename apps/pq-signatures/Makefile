@@ -13,11 +13,12 @@ tmp:
 .PHONY: all aggregate test test-aggregate clean interop
 aggregate: tmp/pq_prove tmp/pq_verify
 tmp/pq_verify: FLAGS += -DCHECK_ONLY
-tmp/pq_prove: FLAGS += -DSPLIFF_ENABLE_METAL -framework Metal -framework Foundation
+tmp/pq_prove: FLAGS += -DSPLIFF_HAS_ACCELERATE_LINK -DACCELERATE_NEW_LAPACK -framework Accelerate -DSPLIFF_ENABLE_METAL -framework Metal -framework Foundation
 tmp/pq_prove tmp/pq_verify: aggregate.mm $(HEADERS) $(B3)
 	clang++ $(FLAGS) -fobjc-arc $< $(B3) -o $@
 
-test test-aggregate: aggregate
+test test-aggregate: aggregate tmp/test_bands
+	./tmp/test_bands
 	python3 -B check_aggregate.py --hash-test
 
 OPENSSL ?= /opt/homebrew/opt/openssl@3
@@ -25,7 +26,7 @@ interop: tmp/interop
 	./tmp/interop
 tmp/interop: interop.mm $(HEADERS) $(B3)
 	clang++ $(FLAGS) -I$(OPENSSL)/include -L$(OPENSSL)/lib $< $(B3) -lcrypto -o $@
-tmp/test_adjoint tmp/test_tiles: tmp/%: %.mm $(HEADERS) $(B3)
+tmp/test_adjoint tmp/test_tiles tmp/test_bands: tmp/%: %.mm $(HEADERS) $(B3)
 	clang++ $(FLAGS) -fobjc-arc $< $(B3) -o $@
 clean:
-	rm -f tmp/pq_prove tmp/pq_verify tmp/interop tmp/test_adjoint tmp/test_tiles $(B3)
+	rm -f tmp/pq_prove tmp/pq_verify tmp/interop tmp/test_adjoint tmp/test_tiles tmp/test_bands $(B3)

@@ -108,6 +108,21 @@ impl Masks {
             *z = x;
         }
     }
+    // Convolve with radix three, then radix two. A radix-two step leaves
+    // conditional variance at least 64/5 on the integer fibre, more than a
+    // radix-three step, so both orders of magnitude share one smoothing bound.
+    pub fn fill_convolved(&mut self, out: &mut [i64], threes: u32, twos: u32) {
+        for z in out {
+            let mut x = self.base();
+            for _ in 0..threes {
+                x = 3 * x + self.base();
+            }
+            for _ in 0..twos {
+                x = 2 * x + self.base();
+            }
+            *z = x;
+        }
+    }
     pub fn accept(&mut self, ratio: Ratio) -> bool {
         let (limit, all) = ratio.threshold();
         (self.word() < limit) | all
@@ -122,8 +137,14 @@ fn fixed_mul(a: U256, b: U256) -> U256 {
     U256::shr_vartime_wide(a.mul_wide(&b), 192).0
 }
 impl Ratio {
-    pub fn new() -> Self {
-        Self(UNIT.wrapping_add(&UNIT.wrapping_div(&U256::from(288u64))))
+    // Starts at ln M = num / den. With variance alpha^2 |shift|^2 the bound
+    // 12 / alpha + 1 / (2 alpha^2) covers all but the 2^-103 tail of <z, shift>.
+    pub fn new(num: u64, den: u64) -> Self {
+        assert!(den != 0 && num / den < 64);
+        Self(
+            UNIT.wrapping_mul(&U256::from(num))
+                .wrapping_div(&U256::from(den)),
+        )
     }
     pub fn add(&mut self, z: &[i64], shift: &[i64], sigma: Width) {
         assert_eq!(z.len(), shift.len());
@@ -169,11 +190,17 @@ unsafe extern "C" fn spark_seed(out: *mut u8) {
 }
 
 // Called only on the prover's buffers, one independent stream per stripe.
-// The variance follows the public radix-three recurrence in the cap.
+// The cap derives the public schedule and its exact variance from the shape.
 #[no_mangle]
-unsafe extern "C" fn spark_noise(out: *mut i64, n: usize, variance: u64, seed: *const [u8; 32]) {
+unsafe extern "C" fn spark_noise(
+    out: *mut i64,
+    n: usize,
+    threes: u32,
+    twos: u32,
+    seed: *const [u8; 32],
+) {
     let dst = std::slice::from_raw_parts_mut(out, n);
-    Masks::with_seed(&*seed).fill_discrete_gaussian(dst, Width(u128::from(variance)));
+    Masks::with_seed(&*seed).fill_convolved(dst, threes, twos);
 }
 
 #[no_mangle]
@@ -182,8 +209,10 @@ unsafe extern "C" fn spark_accept(
     shift: *const i64,
     n: usize,
     variance: u64,
+    log_m_num: u64,
+    log_m_den: u64,
 ) -> bool {
-    let mut ratio = Ratio::new();
+    let mut ratio = Ratio::new(log_m_num, log_m_den);
     ratio.add(
         std::slice::from_raw_parts(z, n),
         std::slice::from_raw_parts(shift, n),
@@ -200,7 +229,7 @@ mod tests {
         assert!(WEIGHTS.windows(2).all(|x| x[0] >= x[1]));
         assert_eq!(WEIGHTS[111], 0);
         assert_eq!(
-            Ratio::new().threshold(),
+            Ratio::new(289, 288).threshold(),
             (124748977931616604560320392510944734677, false)
         );
         assert_eq!(Ratio(UNIT.wrapping_neg()).threshold(), (0, true));
@@ -208,11 +237,31 @@ mod tests {
             Ratio(UNIT.wrapping_mul(&U256::from(89u64))).threshold(),
             (0, false)
         );
-        let mut a = Ratio::new();
+        let mut a = Ratio::new(289, 288);
         a.add(&[10], &[2], Width::BASE);
         assert_eq!(
             a.threshold(),
             (94165468850436937569743147340904151261, false)
         );
+    }
+    // The mixed schedule has the variance of its recurrence, and its radix-three
+    // prefix is the same stream as the single-radix sampler.
+    #[test]
+    fn mixed_radix_schedule() {
+        let seed = [91; 32];
+        let (mut a, mut b) = (vec![0; 4096], vec![0; 4096]);
+        Masks::with_seed(&seed).fill_convolved(&mut a, 3, 0);
+        Masks::with_seed(&seed).fill_discrete_gaussian(&mut b, Width(64 * (9 * 9 * 9 + 9 * 9 + 9 + 1)));
+        assert_eq!(a, b);
+        let mut x = vec![0i64; 1 << 18];
+        Masks::with_seed(&seed).fill_convolved(&mut x, 2, 3);
+        let variance = ((64 * 9 + 64) * 9 + 64) as f64;
+        let variance = ((variance * 4. + 64.) * 4. + 64.) * 4. + 64.;
+        let n = x.len() as f64;
+        let mean = x.iter().sum::<i64>() as f64 / n;
+        let second = x.iter().map(|&v| (v * v) as f64).sum::<f64>() / n;
+        // Six standard errors of each estimate.
+        assert!(mean.abs() < 6. * (variance / n).sqrt());
+        assert!((second / variance - 1.).abs() < 6. * (2. / n).sqrt());
     }
 }

@@ -1,6 +1,6 @@
 # Heterogeneous DAG receipts
 
-This frontend uses [libspliff's DAG prover and verifier](../../prover/libspliff/include/spliff/heterogeneous_dag.hpp). Each invocation produces one `SPLF` proof for the whole graph. The verifier embeds the same Lean `CONE1` descriptors as the prover. It reconstructs the verification keys and all edge coordinates from the selected profile.
+This frontend uses [libspliff's DAG prover and verifier](../../prover/libspliff/include/spliff/heterogeneous_dag.hpp). Each graph receives one `SPLF` proof for the whole graph. The verifier embeds the same Lean `CONE1` descriptors as the prover. It reconstructs the verification keys and all edge coordinates from the selected profile.
 
 ## Run
 
@@ -13,7 +13,11 @@ make tamper
 make replay
 ```
 
-`make test` runs the three-node graph. `make replay` runs the wider graph. To keep a receipt and run controls against the library directly, use
+For a shorter validation build, run `make -j3 quick`. This selects `-O1`
+for the C++ binaries. A subsequent `make -j3 all` rebuilds them with the
+default `-O3` for measurements.
+
+`make test` runs the three-node graph. `make replay` runs both graphs in one prover process. To keep a receipt and run controls against the library directly, use
 
 ```sh
 dir=$(mktemp -d)
@@ -21,7 +25,11 @@ dir=$(mktemp -d)
 ./verify "$dir/job.public" "$dir/job.proof" controls
 ```
 
-Omit `wide` for the smaller graph. Set `SPLIFF_CPU=1` for the CPU prover. The standalone `verify` binary always runs on the CPU.
+Omit `wide` for the smaller graph. Use `both` to generate `job.small` and
+`job.wide` receipts with shared block keys and fresh proof seeds. A worker
+evaluates all nodes of a column in topological order across 64 parallel lanes,
+reusing wire storage across nodes. Each output bit occupies one 64-bit word.
+Set `SPLIFF_CPU=1` for the CPU prover. The standalone `verify` binary always runs on the CPU.
 
 ## Statements
 

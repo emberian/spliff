@@ -33,8 +33,9 @@ python3 -B check_aggregate.py --hash-test --tamper
 `--check-shapes` builds the four layouts, checks mask capacity and prints
 the size of the first opening table. `--check-trace PROFILE` generates the
 fixture and reads the whole trace four times: W, W, V, then W and V
-together. It checks the private links and requires every read of a block
-to return the same bits. No proof is produced. The `--check-lean32` option
+together. All four reads share one generation. It checks every private
+input bit against the packed W rows, checks the segment links and compares
+digests across repeated reads. No proof is produced. The `--check-lean32` option
 runs the same two-layer circuit on 32 signatures in 64 columns.
 [The adjoint test](test_adjoint.mm) accepts the same four profile names.
 It compares the verifier's linear map on W with a direct evaluation of the
@@ -51,14 +52,17 @@ The separate `--hash-test` smoke relation runs a leanXMSS BLAKE3 hash per
 segment with linked private messages.
 It has its own transcript domain, public input encoding and explicit verifier
 flag. A successful hash test provides no evidence that a full signature batch
-verified. `make test` runs this short proof with a fresh standalone checker.
+verified. `make test` checks the [packing code](test_bands.mm) against
+individual bits, tests out-of-order reads and invalid segment rejection,
+then runs the short proof with a fresh standalone checker.
 
 ## Full batch
 
-The prover and the checker write no scratch files. The prover holds the
-digits of the first opening table in memory for the whole proof, 1.07 to
-5.98 GiB ([sizes below](#how-the-trace-enters-the-proof)). It refuses a
-profile whose table exceeds `PQ_RAM_LIMIT_GIB`, which defaults to 8.
+The prover and checker write no trace or opening scratch files.
+`PQ_RAM_LIMIT_GIB` limits the first opening's digit table and defaults
+to 8. Total RSS also includes the packed W/V cache, keys, field tables
+and the reverse pass. Run `--check-shapes` for the sizes calculated
+from the installed library headers.
 
 Choose an unused output path. The writer creates both files exclusively.
 The default prover uses the library's Metal Stage 1 kernels. Set
@@ -72,43 +76,50 @@ The default prover uses the library's Metal Stage 1 kernels. Set
 [check_aggregate.py](check_aggregate.py) accepts a profile and an optional
 `--tamper` flag. It proves once, verifies the pair in a fresh process under
 `/usr/bin/time -l`, optionally mutates the proof and the public file, records
-a `*-spliff.json` result for full batches and removes the files. Older
-measurements in the results directory describe a different implementation.
+a `*-spliff.json` result for successful full-batch tamper runs and
+removes the files. Add `--keep` to retain the proof and statement
+under `tmp/` across interruptions. The script rejects repeated generation, replay and
+trace scratch. It reports proof size from `os.path.getsize` only after
+standalone verification and the mutation test.
 
 ## How the trace enters the proof
 
-[Bit-sliced workers](stream.hpp) retain their hash state across bands and
-pack W and V into one band held in memory. Nothing of the trace is written
-to disk. Stage 1 reads the blocks in six sweeps: W for the commitments, W
-for the projections, V for the Gram matrix, W and V together for folding
-and the first three leaf sumcheck rounds, V for rounds three to five, and V
-for the folded leaf table. A sweep that returns to the first block runs the
-circuit again, so a proof costs six trace generations. Each read supplies
-65,536 bits per column. Eleven live lanes use a virtual 16-lane cube with
-zero padding. Adjacent segments share private input ports. Their equations
-enter the shared opening alongside the projected and folded witness. The
-[reverse pass](affine.hpp) derives the public linear map from an operation
-tape. The prover and the checker both hold the tape and the resulting row
-weights in memory, about 650 MiB for SLH-DSA.
+The [workers](stream.hpp) run the native signature circuit once, with
+one independent segment per bit of a 128-bit NEON vector. Each job owns
+whole columns. A vector covers up to 128 one-lane columns, 64 two-lane
+columns or 11 eleven-lane columns. The eight-signature case has only
+64 live segments and one job. Larger batches use the library's GCD
+parallel loop. Unused vector bits never enter the trace.
 
-All profiles use rank-7 Shared-Block B4 and the shared radix-4 carry bridge,
-R_36 cascade, rank-20 terminal key and 36 blinding rings per terminal column.
+W and V each have a 32-row staging tile per job. Assertions emit V
+without W. The two streams flush independently, with zero padding at
+the end. The workers transpose directly into alternating even and odd
+block banks in column order. On Metal these banks are shared buffers.
+A reader can copy a complete block to the library's destination while
+the workers produce later blocks. The callback currently requires one
+copy per read.
 
-The first opening table holds every block commitment, projection and
-folded row as base-85 digits, in rings of 64. A block of 65,536 trace bits
-contributes 280 rings of commitment alone, more than the block itself.
-The table's size therefore follows the trace and not the column layout.
-The prover keeps the digits and nothing else at full height. It rebuilds
-the bridge weights 4,096 rings at a time in each sweep over the table, one
-sweep for the lifts and one per three sumcheck rounds. After six or nine
-rounds the two field tables are small enough to build.
+The library commits W before sampling J, projects W, computes the Gram
+matrix from V and then samples the fold coefficients. It packs folded
+W into the base-85 opening table once. The later V reads for sumcheck
+use the same cache. The prover releases both banks at the start
+of the [reverse pass](affine.hpp), which reconstructs the public map
+from the circuit. The standalone checker has no cache or
+access to the witness.
 
-| Profile | Rings | Of which commitments | Of which folded rows | Digits held | Sumcheck variables | Rounds from tiles | Field tables |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| slh-dsa-8 | 17,941,799 | 4,032,000 | 11,750,400 | 1.07 GiB | 28 | 6 | 512 MiB |
-| slh-dsa-64 | 63,818,122 | 32,256,000 | 24,883,200 | 3.80 GiB | 29 | 6 | 1 GiB |
-| leanxmss-blake3 | 65,377,806 | 33,044,480 | 25,491,456 | 3.90 GiB | 29 | 6 | 1 GiB |
-| leanxmss-sha256 | 100,261,872 | 50,677,760 | 39,094,272 | 5.98 GiB | 30 | 9 | 256 MiB |
+| Profile | Packed W and V | Opening digits | Fold columns |
+|---|---:|---:|---:|
+| slh-dsa-8 | 225 MiB | 1.07 GiB | 17 |
+| slh-dsa-64 | 1,800 MiB | 3.81 GiB | 18 |
+| leanxmss-blake3 | 1,844 MiB | 3.90 GiB | 18 |
+| leanxmss-sha256 | 2,828 MiB | 5.98 GiB | 18 |
+
+The digit table includes commitments, projections, folded rows and
+other opening data. Its exact layout depends on the library revision.
+`trace_ms` measures generation including packing, which overlaps the
+commitment. `prove_ms` includes the full opening and serialization,
+excluding fixture generation and relation construction. The library's
+streamed fold work runs inside its sumcheck timer.
 
 ## Fixtures and limits
 
@@ -118,7 +129,3 @@ compares deterministic signatures for contexts of lengths 0, 4 and 255 with
 Homebrew OpenSSL. Set `OPENSSL` to its installation prefix if needed.
 leanXMSS uses deterministic upper siblings, both layers and the full 32-bit
 slot. These are synthetic fixtures.
-
-## What was measured
-
-MEASURED

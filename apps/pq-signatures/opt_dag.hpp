@@ -5,9 +5,7 @@
 // ============================================================================
 // Lockstep CRTP Positive-Cone Circuit System (CircuitOps<Derived>):
 //   - IrBackend:     records symbolic CompiledDag ONCE during untimed setup.
-//   - PackedBackend: executes compiled native ARM64 -O3 64-lane bit-sliced u64
-//                    gates directly into rolling L1 sequential u32 column buffers
-//                    (zero bytecode interpreter, zero scattered RMW writes!).
+//   - BitSliced: evaluates 128 segment instances in parallel on NEON.
 //   - Both backends share 100% of constant-folding logic in CircuitOps<Derived>,
 //     guaranteeing wire-for-wire lockstep identity across all circuits!
 // ============================================================================
@@ -509,8 +507,7 @@ template<Record mode> struct Symbolic : CircuitOps<Symbolic<mode>> {
 };
 
 // ============================================================================
-// 2. Native Compiled -O3 64-Way Bit-Sliced Trace Backend (PackedBackend)
-//    Streams W and V sequentially via L1 register rolling 64-bit accumulators!
+// 2. Native bit-sliced trace backend
 // ============================================================================
 using IrBackend = Symbolic<Record::Full>;
 
@@ -524,19 +521,19 @@ template<class Sink> struct BitSliced : CircuitOps<BitSliced<Sink>>, Sink {
     using Sink::pub_idx;
     using Sink::priv_idx;
     struct X {
-        u64 v;
+        uint32x4_t v;
         i8 k; // -1 = dynamic, 0 = const 0, 1 = const 1
     };
 
-    X zeroVal() const { return {0ull, 0}; }
-    X oneVal() const { return {~0ull, 1}; }
+    X zeroVal() const { return {vdupq_n_u32(0), 0}; }
+    X oneVal() const { return {vdupq_n_u32(~0u), 1}; }
     bool isConst0(X x) const { return x.k == 0; }
     bool isConst1(X x) const { return x.k == 1; }
 
     X pubInput() { return {pub_in[pub_idx++], -1}; }
 
     X privBit() {
-        u64 b = priv_in[priv_idx++];
+        uint32x4_t b = priv_in[priv_idx++];
         pushWV(b, b);
         return {b, -1};
     }
@@ -545,38 +542,38 @@ template<class Sink> struct BitSliced : CircuitOps<BitSliced<Sink>>, Sink {
     X rawDisjOr(X a, X b) { return {a.v | b.v, -1}; }
 
     std::pair<X, X> rawGate2(X a, X b) {
-        u64 c = a.v & b.v;
-        u64 s = a.v ^ b.v;
+        uint32x4_t c = a.v & b.v;
+        uint32x4_t s = a.v ^ b.v;
         pushWV(c, s);
         return {{c, -1}, {s, -1}};
     }
 
     std::pair<X, X> rawGate3(X a, X b, X c) {
-        u64 ab = a.v ^ b.v;
-        u64 carry = (a.v & b.v) | (ab & c.v);
-        u64 sum = ab ^ c.v;
+        uint32x4_t ab = a.v ^ b.v;
+        uint32x4_t carry = (a.v & b.v) | (ab & c.v);
+        uint32x4_t sum = ab ^ c.v;
         pushWV(carry, sum);
         return {{carry, -1}, {sum, -1}};
     }
 
     array<X, 3> rawSkip7(const X ins[7]) {
-        u64 a = ins[0].v, b = ins[1].v, c = ins[2].v, d = ins[3].v,
+        uint32x4_t a = ins[0].v, b = ins[1].v, c = ins[2].v, d = ins[3].v,
             e = ins[4].v, f = ins[5].v, g = ins[6].v;
-        u64 u = a ^ b ^ c, w = d ^ e ^ f;
-        u64 a1 = (a & b) | ((a ^ b) & c);
-        u64 b1 = (d & e) | ((d ^ e) & f);
-        u64 c1 = (u & w) | ((u ^ w) & g);
-        u64 lo = a1 ^ b1 ^ c1;
-        u64 hi = (a1 & b1) | ((a1 ^ b1) & c1);
-        u64 sum = u ^ w ^ g;
+        uint32x4_t u = a ^ b ^ c, w = d ^ e ^ f;
+        uint32x4_t a1 = (a & b) | ((a ^ b) & c);
+        uint32x4_t b1 = (d & e) | ((d ^ e) & f);
+        uint32x4_t c1 = (u & w) | ((u ^ w) & g);
+        uint32x4_t lo = a1 ^ b1 ^ c1;
+        uint32x4_t hi = (a1 & b1) | ((a1 ^ b1) & c1);
+        uint32x4_t sum = u ^ w ^ g;
         pushWV(lo, lo);
         pushWV(hi, sum);
         return {{{lo, -1}, {hi, -1}, {sum, -1}}};
     }
 
     void rawAssertEq(X a, X b) {
-        u64 d1 = a.v & ~b.v;
-        u64 d2 = b.v & ~a.v;
+        uint32x4_t d1 = a.v & ~b.v;
+        uint32x4_t d2 = b.v & ~a.v;
         pushV(d1);
         pushV(d2);
         bad_mask |= (d1 | d2);

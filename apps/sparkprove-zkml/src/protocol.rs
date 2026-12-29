@@ -157,6 +157,7 @@ impl Blinds {
 struct Mix {
     a: F,
     b: F,
+    sparse: Vec<(usize, F)>,
 }
 fn tie(
     tr: &mut Tape,
@@ -173,17 +174,59 @@ fn tie(
     let b = r.f();
     let d = r.f();
     let e = Eq::new(&end.r);
-    let v = &mut extra.t[off..];
-    add_f(v, 0, a * e.at(n - 2));
-    add_f(v, 12, b * e.at(n - 1));
-    // The bitness sumcheck starts at zero, so its mask has no constant.
-    if linear != ZERO {
-        add_f(v, 24, d - linear.scale(1 << log(n)));
+    let len = Blinds::size(n);
+    let mut sparse = Vec::new();
+    if tr.proving {
+        let v = &mut extra.t[off..];
+        add_f(v, 0, a * e.at(n - 2));
+        add_f(v, 12, b * e.at(n - 1));
+        if linear != ZERO {
+            add_f(v, 24, d - linear.scale(1 << log(n)));
+        }
+        add_mask(&mut v[36..], &end.r, d);
+    } else {
+        let mut tmp = vec![ZERO; len];
+        add_f(&mut tmp, 0, a * e.at(n - 2));
+        add_f(&mut tmp, 12, b * e.at(n - 1));
+        if linear != ZERO {
+            add_f(&mut tmp, 24, d - linear.scale(1 << log(n)));
+        }
+        add_mask(&mut tmp[36..], &end.r, d);
+        sparse.extend(
+            tmp.into_iter()
+                .enumerate()
+                .filter(|(_, v)| *v != ZERO)
+                .map(|(i, v)| (off + i, v)),
+        );
     }
-    add_mask(&mut v[36..], &end.r, d);
     extra.v += a * x + b * y + d * (end.value - x * y);
-    Ok(Mix { a, b })
+    Ok(Mix { a, b, sparse })
 }
+fn bin1_verifier_dot(seed: &[u8; 32], h: usize, jy: &[F], rows: &[F]) -> F {
+    assert_eq!(jy.len(), 256);
+    assert_eq!(rows.len(), h);
+    let tabs: Vec<[F; 256]> = rows.par_chunks_exact(8).map(crate::contract::subsets).collect();
+    let row_bytes = h / 4;
+    (0..256usize)
+        .into_par_iter()
+        .map(|b| {
+            let mut r = blake3::Hasher::new_keyed(seed).finalize_xof();
+            r.set_position((b * row_bytes) as u64);
+            let mut buf = vec![0u8; row_bytes];
+            r.fill(&mut buf);
+            let mut sum = ZERO;
+            for (pair, block16) in buf.chunks_exact(16).enumerate() {
+                let base = pair * 8;
+                for t in 0..8 {
+                    sum += tabs[base + t][block16[t] as usize]
+                        - tabs[base + t][block16[8 + t] as usize];
+                }
+            }
+            jy[b] * sum
+        })
+        .reduce(|| ZERO, |a, b| a + b)
+}
+
 fn pull_projection(j: &[u32], h: usize, b: &[F]) -> Vec<F> {
     // Transpose eight Bin1 rows at a time. Each byte indexes all
     // subset sums of eight coefficients, one lookup per sign plane.
@@ -240,6 +283,9 @@ fn report_skips(c: &Cone, packed: &[u32], live: Option<&[u8]>) {
     };
     println!("activation_rings={rings} skipped_rings={zero} skip_pct={:.3} skipped_words={words} word_skip_pct={:.3}",
         100. * zero as f64/rings as f64,100. * words as f64/packed.len() as f64);
+    if c.report_routed(packed, live) {
+        return;
+    }
     // The selected-input cells for each matrix are contiguous. Drop
     // partial rings at both ends to exclude neighboring cells.
     let mut routed = 0;
@@ -273,7 +319,11 @@ fn combined(
     let d = c.lanes();
     let k = (m.k + (c.bits * d).div_ceil(h)).next_multiple_of(64);
     let n = k * h;
-    let key = Key::new("bit columns", h + BLIND);
+    let key = if tr.proving {
+        Key::new("bit columns", h + BLIND)
+    } else {
+        Key::verifier("bit columns", h + BLIND)
+    };
     let mut data = vec![];
     let mut bits = vec![];
     let mut w = vec![];
@@ -284,6 +334,7 @@ fn combined(
         bits.resize(n / 32, 0);
         bits[..start].copy_from_slice(model_bits);
         metal::activations_into(&c, &mut bits[start..start + c.bits * d / 32]);
+        c.pack_routed(&mut bits[start..]);
         let mut act = blinds(k - m.k);
         let live = schedule.as_deref().map(|v| &v[start / 8..]);
         if tr.options.report_skips {
@@ -295,7 +346,12 @@ fn combined(
         w.append(&mut act);
     }
     let u1 = Root::send(tr, "activations", 4 * C * (k - m.k), data)?;
-    let j = metal::projection(&tr.seed("Bin1"), h);
+    let bin1_seed = tr.seed("Bin1");
+    let j = if tr.proving {
+        metal::projection(&bin1_seed, h)
+    } else {
+        Vec::new()
+    };
     let circuit = fv::count(&c, m);
     let gheight = n / 64;
     let n1 = n + 2;
@@ -318,7 +374,7 @@ fn combined(
     let mask = LinearMask::append(tr, n, aux_len, &mut data);
     let aux = Root::send(tr, "Gram Bin1 Libra", mask.len(n), data)?;
     tr.profile("commitments");
-    let mut extra = Form::empty(aux_len);
+    let mut extra = Form::empty(if tr.proving { aux_len } else { 0 });
     let seed = tr.seed("Freivalds18 and circuit");
     let mut rng = tr.coins("V6 V7 Bin1 booleanity");
     let mut rand = |n| (0..n).map(|_| rng.f()).collect::<Vec<_>>();
@@ -342,29 +398,46 @@ fn combined(
     let linear = tr.coins("initial product claim").f();
     let mix = tie(tr, &end, n2, &mut extra, b1, linear)?;
     extra.v -= linear * claim;
-    for i in 0..64 {
-        for (l, &y) in gb.iter().enumerate() {
-            let mut v = -linear * ga[i] * y;
-            if i == l {
-                v -= linear * lin[i];
+    if tr.proving {
+        for i in 0..64 {
+            for (l, &y) in gb.iter().enumerate() {
+                let mut v = -linear * ga[i] * y;
+                if i == l {
+                    v -= linear * lin[i];
+                }
+                let off = 2 * (64 * i + l);
+                extra.t[off] += v;
+                extra.t[off + 1] += v.scale(RADIX);
             }
-            let off = 2 * (64 * i + l);
-            extra.t[off] += v;
-            extra.t[off + 1] += v.scale(RADIX);
         }
-    }
-    extra.t[8192..b0]
-        .par_chunks_exact_mut(512)
-        .zip(&jc)
-        .for_each(|(dst, &x)| {
-            let c = -linear * x;
-            for (t, &y) in dst.chunks_mut(2).zip(&jy) {
-                let v = c * y;
-                t[0] = v;
-                t[1] = v.scale(RADIX);
-            }
+        extra.t[8192..b0]
+            .par_chunks_exact_mut(512)
+            .zip(&jc)
+            .for_each(|(dst, &x)| {
+                let c = -linear * x;
+                for (t, &y) in dst.chunks_mut(2).zip(&jy) {
+                    let v = c * y;
+                    t[0] = v;
+                    t[1] = v.scale(RADIX);
+                }
+            });
+    } else {
+        extra.sparse.extend(bit.sparse);
+        extra.sparse.extend(mix.sparse);
+        extra.gram_bin1 = Some(crate::outer::GramBin1Extra {
+            linear,
+            ga: ga.clone(),
+            gb: gb.clone(),
+            lin: lin.clone(),
+            jc: jc.clone(),
+            jy: jy.clone(),
         });
-    let proj = pull_projection(&j, h, &jy);
+    }
+    let proj = if tr.proving {
+        pull_projection(&j, h, &jy)
+    } else {
+        Vec::new()
+    };
     tr.profile("projection");
     let ed = log(d);
     let offset = circuit / d;
@@ -389,11 +462,13 @@ fn combined(
             by += ey[i] * sy[i] * p.cols[i];
         }
         p.total += bit.a * bx * by + bit.b * bit_rows * sc::dot(&ey[..k], &p.cols[..k]);
-        p.total += linear * sc::dot(&proj, &p.rows) * sc::dot(&jc, &p.cols[..k]);
+        p.total +=
+            linear * bin1_verifier_dot(&bin1_seed, h, &jy, &p.rows) * sc::dot(&jc, &p.cols[..k]);
         let blocks = k / 64;
         let scale = sc::dot(&p.low, &low);
         let r = eq(&p.r[ed..log(h)]);
         let g: Vec<_> = (0..blocks)
+            .into_par_iter()
             .map(|j| {
                 scale
                     * r.iter()
@@ -448,6 +523,7 @@ fn combined(
             live: schedule,
             d,
             terms,
+            routed_proj: Default::default(),
             spikes: vec![],
             projection: proj,
             columns: jc.into_iter().map(|x| linear * x).collect(),
@@ -480,10 +556,12 @@ fn combined(
     tr.profile("bit-column-fold");
     let second = digit_hop(tr, first, 2)?;
     tr.profile("digit-fold-2");
-    let last = digit_hop(tr, second, 3)?;
+    let mut last = digit_hop(tr, second, 3)?;
     tr.profile("digit-fold-3");
-    let last = digit_hop(tr, last, 4)?;
-    tr.profile("digit-fold-4");
+    if last.len > 400_000 {
+        last = digit_hop(tr, last, 4)?;
+        tr.profile("digit-fold-4");
+    }
     terminal::open(tr, last)
 }
 #[test]
@@ -597,10 +675,14 @@ fn controls() {
 #[test]
 fn bin1_transpose() {
     let h = 1024;
-    let key = metal::projection(&[33; 32], h);
+    let seed = [33; 32];
+    let key = metal::projection(&seed, h);
     let mut r = Coins::new(&[67; 32]);
     let y: Vec<_> = (0..256).map(|_| r.f()).collect();
-    for (i, x) in pull_projection(&key, h, &y).into_iter().enumerate() {
+    let rows: Vec<_> = (0..h).map(|_| r.f()).collect();
+    let pulled = pull_projection(&key, h, &y);
+    assert_eq!(bin1_verifier_dot(&seed, h, &y, &rows), sc::dot(&pulled, &rows));
+    for (i, x) in pulled.into_iter().enumerate() {
         let mut v = ZERO;
         for (j, &f) in y.iter().enumerate() {
             let k = (j * h + i) / 32 * 2;

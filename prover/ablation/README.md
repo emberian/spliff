@@ -82,7 +82,8 @@ no longer reproducible from this tree. `results/paired.md` and
 `results/verification.json` are records of the removed paired harness at
 its earlier, smaller parameters. Its tables are in this file's history.
 
-`common.hpp` and `circuit.hpp` stay only because the
-[circuit certificate](../circuit-certificate) compiles sections of both
-and [verify_params.py](../../scripts/verify_params.py) reads the first.
-They can go when those two read libspliff instead.
+The two arms share libspliff's parallel 64-lane witness generator and
+one proving workspace. [common.hpp](common.hpp) checks the default
+dimensions and primes read by [verify_params.py](../../scripts/verify_params.py)
+against the compiled library. The [circuit certificate](../circuit-certificate)
+checks the shared evaluator directly.

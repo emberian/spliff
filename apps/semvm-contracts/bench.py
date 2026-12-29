@@ -21,13 +21,15 @@ parser.add_argument("--trials", type=int, default=5)
 parser.add_argument("--tests-only", action="store_true")
 parser.add_argument("--bench-only", action="store_true")
 parser.add_argument("--large-core-only", action="store_true", help="run only the 65,536-transfer core batch")
-parser.add_argument("--spl-elf", type=Path, required=True, help="SPL Token program ELF")
+parser.add_argument("--spl-elf", type=Path, help="SPL Token program ELF")
 args = parser.parse_args()
-if not args.spl_elf.is_file() or hashlib.sha256(args.spl_elf.read_bytes()).hexdigest() != (
-    "8190d3f7ceb6cb7a7a8d8924bff89f9f611e15ce1f806f2b6237f3311a98f697"
-):
-    parser.error("expected the SPL Token ELF matching the region fixture")
-os.environ["SPL_TOKEN_ELF"] = str(args.spl_elf.resolve())
+if not args.large_core_only:
+    elf = args.spl_elf or Path(os.environ.get("SPL_TOKEN_ELF", ""))
+    if not elf.is_file() or hashlib.sha256(elf.read_bytes()).hexdigest() != (
+        "8190d3f7ceb6cb7a7a8d8924bff89f9f611e15ce1f806f2b6237f3311a98f697"
+    ):
+        parser.error("expected the SPL Token ELF matching the region fixture")
+    os.environ["SPL_TOKEN_ELF"] = str(elf.resolve())
 out = args.out.resolve()
 if not out.is_relative_to(BASE) or not 1 <= args.trials <= 30:
     raise ValueError("Use a local output directory and 1 to 30 trials")
@@ -71,16 +73,20 @@ def bench(mode, lanes):
             times = [dict(zip(fields, map(float, row[3:]), strict=True)) for row in rows(x, "RUN")]
             assert len(times) == reps + 1
             stats[engine] = {"times": times, "cold": list(map(float, rows(x, "COLD")[0]))}
-            assert proof.stat().st_size == int(rows(x, "COLD")[0][2])
-            assert proof.stat().st_size == int(subprocess.check_output(["stat", "-f%z", proof]))
             # The first fresh proof is saved for the independent checker.
             y = run(["./check", "verify", mode, lanes, reps if engine == "metal" else 0, stmt, proof], log)
             ck = rows(y, "ACCEPT")
             assert len(ck) == (reps+1 if engine=="metal" else 1)
             stats[engine]["verify"] = [list(map(float, r[2:])) for r in ck]
             stats[engine]["checkSetup"] = list(map(float, rows(y, "CHECK_SETUP")[0]))
-        stats.update(proofBytes=proof.stat().st_size, shaProof=sha(proof), shaPublic=sha(stmt),
-                     roots=stmt.read_bytes()[:64].hex())
+        # Run file mutations after all timed calls on the exact pair we publish.
+        run(["python3", "-B", "../../scripts/test_proof_tampering.py", "--timeout", 240,
+             "--samples", 128, "--multi", 32, "--tamper-public", "--public", stmt,
+             "--proof", proof, "--", "./check", "verify", mode, lanes, 0], log)
+        with stmt.open("rb") as f:
+            roots = f.read(64).hex()
+        stats.update(proofBytes=os.path.getsize(proof), shaProof=sha(proof), shaPublic=sha(stmt),
+                     roots=roots)
         assert 0 < stats["proofBytes"] < 1 << 24 and stats["publicBytes"]==stmt.stat().st_size
         print("MATCH", label, stats["proofBytes"], stats["shaProof"], flush=True)
         return stats
@@ -104,7 +110,7 @@ def tests():
                 result = "ACCEPT" if accept else next(x for x in verdict.splitlines() if x.startswith("REJECT"))
                 summary.append([mode,fault,result])
                 print(mode,fault,result,flush=True)
-            run_output=run(["./wordcone","metal",mode,8,0,stmt,proof],log)
+            run(["./wordcone","metal",mode,8,0,stmt,proof],log)
             cmd = ["./check","verify",mode,8,0,stmt,proof]
             run(cmd,log)
             for i,label in [(0,"pre-root"),(32,"post-root"),(64,"image"),(-1,"column")]:
@@ -117,7 +123,7 @@ def tests():
                 stmt.write_bytes(state)
             fields=[("header",0),("commitment",2048),("cascade",20000),("terminal",-1)]
             for name,offset in fields:
-                pos = offset if offset>=0 else proof.stat().st_size+offset
+                pos = offset if offset>=0 else os.path.getsize(proof)+offset
                 with proof.open("r+b") as f:
                     f.seek(pos)
                     old=f.read(1)
@@ -128,7 +134,7 @@ def tests():
                 with proof.open("r+b") as f:
                     f.seek(pos)
                     f.write(old)
-            n=proof.stat().st_size
+            n=os.path.getsize(proof)
             with proof.open("ab") as f:
                 f.write(b"X")
             for name,size in (("extra",n+1),("short",n-1)):

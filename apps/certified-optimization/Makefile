@@ -3,6 +3,7 @@ EXTRA_CLEAN := test_opt rv_count
 include ../receipts/app.mk
 
 all: test_opt
+bench: ../../prover/apple-metal/bit_planes.hpp
 test_opt: test_opt.cpp fixtures.hpp solvers.hpp relation.hpp
 	$(CXX) $(CXXFLAGS) $< -o $@
 test: all
@@ -26,3 +27,6 @@ tmp/%.bin: tmp/%.elf
 	$(LLVM)/llvm-objdump -M no-aliases --no-show-raw-insn -d $< > tmp/$*.asm
 rv_count: rv_count.cpp fixtures.hpp solvers.hpp $(GUESTS)
 	$(CXX) $(CXXFLAGS) $< -o $@
+
+MODE_TARGETS := bench verify test_opt
+include ../../prover/apple-metal/build_mode.mk

@@ -29,6 +29,14 @@ pub struct Gemm {
     pub inputs: Vec<Vec<Wire>>,
     pub outputs: Vec<Wire>,
 }
+pub struct RouteBank {
+    pub start: usize,
+    pub first: usize,
+    pub selector: usize,
+    pub gate: usize,
+    pub width: usize,
+    pub gemm: usize,
+}
 #[derive(Clone, Copy, PartialEq)]
 pub enum Mode {
     Native,
@@ -61,6 +69,7 @@ pub struct Cone {
     pub lookups: Vec<Lookup>,
     pub gemms: Vec<Gemm>,
     pub selections: Vec<u32>,
+    pub routed_banks: Vec<RouteBank>,
 }
 // Public lookup tables, pinned by the model descriptor: SILU_TABLE[i] is
 // round(16 v / (1 + e^-v)) and EXP_TABLE[i] is max(1, round(4096 e^(v - 127/16)))
@@ -84,6 +93,7 @@ impl Cone {
             lookups: vec![],
             gemms: vec![],
             selections: vec![],
+            routed_banks: vec![],
         }
     }
     pub fn lanes(&self) -> usize {
@@ -122,6 +132,83 @@ impl Cone {
     }
     pub fn int(&mut self, x: i32, bits: u8) -> Wire {
         self.alloc(x, bits, 1 << (bits - 1))
+    }
+    pub fn begin_routed(&mut self, selector: Wire, width: usize) {
+        self.bits = self.bits.next_multiple_of(256);
+        self.routed_banks.push(RouteBank {
+            start: self.bits,
+            first: self.cells.len(),
+            selector: selector.i as usize,
+            gate: self.gates.len(),
+            width,
+            gemm: self.gemms.len(),
+        });
+    }
+    pub fn pack_routed(&self, bits: &mut [u32]) {
+        if self.routed_banks.is_empty() {
+            return;
+        }
+        let d = self.lanes();
+        for col in &self.routed_banks {
+            let at = col.start / 256 * d * 8;
+            let blocks = col.width.div_ceil(32);
+            let dst = &mut bits[at..][..blocks * d * 8];
+            dst.fill(0);
+            for (t, row) in self.values.chunks_exact(self.cells.len()).enumerate() {
+                let b = row[col.selector];
+                for (j, v) in row[col.first..][..col.width].chunks(4).enumerate() {
+                    let bytes =
+                        std::array::from_fn(|k| v.get(k).map_or(0, |&val| (val + 128 * b) as u8));
+                    dst[(j / 8 * d + t) * 8 + j % 8] = u32::from_le_bytes(bytes);
+                }
+            }
+        }
+    }
+    pub fn mask_routed(&self, act_start_words: usize, mask: &mut [u8]) {
+        if self.routed_banks.is_empty() {
+            return;
+        }
+        let d = self.lanes();
+        let live_toks = self.tokens.len();
+        if live_toks >= d {
+            return;
+        }
+        for col in &self.routed_banks {
+            let base_ring = act_start_words / 8 + (col.start / 256) * d;
+            for blk in 0..col.width.div_ceil(32) {
+                for t in live_toks..d {
+                    mask[base_ring + blk * d + t] = 0;
+                }
+            }
+        }
+    }
+    pub fn report_routed(&self, bits: &[u32], live: Option<&[u8]>) -> bool {
+        if self.routed_banks.is_empty() {
+            return false;
+        }
+        let mut rings = 0usize;
+        let mut skipped = 0usize;
+        let d = self.lanes();
+        for col in &self.routed_banks {
+            for j in 0..col.width.div_ceil(32) {
+                for t in 0..self.tokens.len() {
+                    let i = (col.start / 256 + j) * d + t;
+                    let skip = match live {
+                        Some(mask) => mask[i] == 0,
+                        None => bits[i * 8..][..8].iter().all(|&x| x == 0),
+                    };
+                    rings += 1;
+                    skipped += usize::from(skip);
+                }
+            }
+        }
+        if rings != 0 {
+            println!(
+                "routed_input_rings={rings} routed_skipped_rings={skipped} routed_skip_pct={:.3}",
+                100. * skipped as f64 / rings as f64
+            );
+        }
+        true
     }
     pub fn lin(&mut self, x: Wire, c: i32) {
         if self.record() {

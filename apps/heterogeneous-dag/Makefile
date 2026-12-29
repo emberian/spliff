@@ -10,8 +10,10 @@ test: all
 tamper: all
 	python3 tests.py --tamper
 replay: all
-	python3 tests.py --wide
+	python3 tests.py --both
 check-emit: | build
 	cd ../../lean && lake build Spliff.Rv64 && lake env lean --run ../apps/heterogeneous-dag/EmitRv.lean ../apps/heterogeneous-dag/build/reemit.cone
 	cmp ../../prover/cones/rv64im.cone build/reemit.cone
 	$(RM) build/reemit.cone
+
+include ../../prover/apple-metal/build_mode.mk

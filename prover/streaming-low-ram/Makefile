@@ -12,10 +12,13 @@ tmp:
 
 stream-verify: FLAGS += -DCHECK_ONLY
 stream stream-verify: main.mm $(HEADERS) $(B3)
-	clang++ $(FLAGS) -DSHA_CONE='"$(abspath ../cones/sha256.cone)"' $< $(B3) -o $@
+	clang++ $(FLAGS) $< $(B3) -o $@
 
-.PHONY: all test clean
+.PHONY: all test test-epochs clean
 test: all
 	python3 -B check_root.py
+test-epochs: stream
+	./stream --check-trace sha 262144
+	./stream --check-epochs sha 262144
 clean:
 	rm -f stream stream-verify $(B3)

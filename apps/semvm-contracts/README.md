@@ -20,6 +20,10 @@ make -j3 all test
 python3 -B check_receipt.py --tamper
 ```
 
+For a shorter validation build, run `make -j3 quick`. This selects `-O1`
+for the C++ binaries. A subsequent `make -j3 all` rebuilds them with the
+default `-O3` for measurements.
+
 [check_receipt.py](check_receipt.py) proves Core 2,048 once, reconstructs both
 roots and all prefix images from the balance records, and runs the standalone
 checker. The optional mutation test includes both the proof and public bytes.
@@ -42,6 +46,16 @@ checks and trace packing without the outer proof.
 | SPL Token | spl | 256 | 65,536 | TransferChecked success path, duplicate accounts and checked token arithmetic |
 | WETH9 | evm | 8 | 2,048 | Keccak mapping keys, funds, debit, wrapping credit and the fixed gas path |
 | Core | core | 8 or 256 | 2,048 or 65,536 | Direct address keys, transfer arithmetic and fixed fee |
+
+The packer transposes groups of 64 records and evaluates the DAG on whole
+64-bit planes. For widths below 64 it groups adjacent columns. It writes
+W and V directly into zero-padded in-memory bands. The streamed reader
+copies each requested band into the library buffer. The same packed
+allocation and proving workspace serve repeated trials of a fixed statement.
+`make trace` tests the packing boundaries and the public dictionary. It
+checks 65,536 SPL records with arithmetic reference outputs and duplicate
+accounts. It also runs native SPL execution when `SPL_TOKEN_ELF` is set.
+`make tamper` runs the Core receipt check with file mutations.
 
 ## Statement and proof
 
@@ -68,11 +82,13 @@ randomness. Use synthetic data.
 
 ## Validation scope
 
-The short proof test covers Core 2,048. All five requested shapes were checked
-through native execution and trace packing. The Core CPU and Metal provers
-produced identical 7,537,088-byte statements, including the images.
-The CPU checker accepted both proofs. CPU verification took
-5,222 ms in a single run under load, above the requested latency.
-The larger batches require substantial local scratch.
-The library checks a lower bound on free space before proving. The numerical
-security target, hiding properties and full-size proof timings remain unverified.
+The short proof test covers Core 2,048. The trace checks cover all five
+rows of the workload matrix, including both Core sizes. Budget memory for
+the packed W and V bands and the library's opening buffers. Each band holds
+256 columns of 65,536 bits. The streamed prover uses no trace scratch file.
+
+For a recorded replay, `bench.py` runs the standalone checker on both
+engines' receipts. It tests mutations on the exact Metal pair after the
+timed calls, then obtains the published proof length from the file on disk.
+Full-size proof timings, hiding properties and the numerical security target
+remain unverified.
