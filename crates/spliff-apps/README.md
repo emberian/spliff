@@ -325,6 +325,19 @@ trusted relation for the intended prefix and the expected statement.
 
 ## Qwen4-35B-A3B
 
+### Unsloth UD-Q4_K_M
+
+`spliff zkml unsloth-q4km --input DIRECTORY --layer 0 --position 0`
+proves the 27 active integer projections and stable top eight for a
+public schedule. `unsloth-q4km-routers` covers all positions and layers.
+The [GGUF benchmark](../../benchmarks/e2e/unsloth_qwen4_35b_q4km.md) includes
+the pinned download, catalog setup and public input fixture. Use
+`unsloth_gguf::verifier` to derive the expected relation from the public
+model, token IDs and schedule. The receipts expose intermediate values
+and leave floating-point operations outside the relation.
+
+### Q4TEXT02 checkpoint
+
 The [checkpoint benchmark](../../benchmarks/e2e/qwen4_35b_real.md)
 has preparation commands, timings and the scope of each statement.
 All commands require the private capture directory on the proving side.

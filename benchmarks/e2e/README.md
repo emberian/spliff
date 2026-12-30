@@ -4,6 +4,11 @@
 from the [standalone measurements](qwen4_35b_real.csv) for authenticated
 expert projections, router decisions and vocabulary comparisons.
 
+The [Unsloth GGUF benchmark](unsloth_qwen4_35b_q4km.md) uses the
+unmodified community UD-Q4_K_M weights. Its [CSV](unsloth_qwen4_35b_q4km.csv)
+records all 80 layer receipts, the routing receipt and two direct runs.
+The public inputs cover two tokens. Floating-point transitions are external.
+
 The [RV64IM comparison](rv64im_v03.csv) covers five instruction traces
 and a [compiled BLAKE3 rollup](../../crates/spliff-apps/guest/README.md).
 Each row records one CPU proof and the median of three standalone
