@@ -16,6 +16,30 @@ pub(crate) mod twist;
 use poly::Product;
 use twist::Twist;
 
+/// Dense index, time and two-factor row terms share the PCS quadratic
+/// kernel. A zero pair in either factor contributes zero on the whole grid.
+pub(crate) fn quadratic_grid(a: &[F], b: &[F], degree: usize) -> Vec<F> {
+    debug_assert_eq!(a.len(), b.len());
+    let pairs = a.as_chunks::<2>().0.iter().zip(b.as_chunks::<2>().0);
+    let grid = crate::pcs::pair_grid(pairs.filter_map(|(&[a, c], &[b, d])| {
+        if (a == F::ZERO && c == F::ZERO) || (b == F::ZERO && d == F::ZERO) {
+            None
+        } else {
+            Some([[a, b], [c, d]])
+        }
+    }));
+    let mut out = Vec::with_capacity(degree + 1);
+    out.extend(grid);
+    // In a mixed row round the other terms may need a longer grid.
+    let mut delta = grid[2].sub(grid[1]);
+    let second = delta.sub(grid[1].sub(grid[0]));
+    for i in 3..=degree {
+        delta = delta.add(second);
+        out.push(out[i - 1].add(delta));
+    }
+    out
+}
+
 struct Matrix<'a> {
     s: &'a SrelBundle,
     l: &'a Layout,

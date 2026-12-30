@@ -1148,6 +1148,12 @@ impl LinkPoly {
         }
         let d = self.cols.len();
         let eval = |range: core::ops::Range<usize>| {
+            if let &[a, b] = self.cols.as_slice() {
+                if let (LinkColumn::Dense(x), LinkColumn::Dense(y)) = (&columns[a], &columns[b]) {
+                    let rows = 2 * range.start..2 * range.end;
+                    return crate::links::quadratic_grid(&x[rows.clone()], &y[rows], degree);
+                }
+            }
             // Long one-hot pointers often agree on most high chunks in
             // adjacent rows. A constant factor needs one multiplication,
             // and only the varying factors determine the polynomial degree.
@@ -1437,6 +1443,7 @@ impl<'a> LinkProver<'a> {
                         t == term.t
                             && match (prior, factor) {
                                 (Factor::W(a), Factor::W(b)) => a == b,
+                                (Factor::Limbs(a), Factor::Limbs(b)) => a == b,
                                 (Factor::Eq(a), Factor::Eq(b)) | (Factor::Lt(a), Factor::Lt(b)) => {
                                     a == b
                                 }
@@ -3401,19 +3408,21 @@ mod tests {
                 LinkColumn::Dense(v)
             })
             .collect();
-        let term = LinkPoly {
-            coeff: tr.draw_e4(b"mix"),
-            cols: (0..cols.len()).collect(),
-        };
-        let grid = term.round(19, &cols);
-        for (i, &y) in grid.iter().enumerate() {
-            let want = (0..20).fold(E4::ZERO, |sum, h| {
-                sum.add(cols.iter().fold(term.coeff, |prod, c| {
-                    let a = c.at(2 * h);
-                    prod.mul(a.add(c.at(2 * h + 1).sub(a).scale(i as u64)))
-                }))
-            });
-            assert_eq!(y, want);
+        for count in [2, cols.len()] {
+            let term = LinkPoly {
+                coeff: tr.draw_e4(b"mix"),
+                cols: (0..count).collect(),
+            };
+            let grid = term.round(19, &cols);
+            for (i, &y) in grid.iter().enumerate() {
+                let want = (0..20).fold(E4::ZERO, |sum, h| {
+                    sum.add(cols[..count].iter().fold(term.coeff, |prod, c| {
+                        let a = c.at(2 * h);
+                        prod.mul(a.add(c.at(2 * h + 1).sub(a).scale(i as u64)))
+                    }))
+                });
+                assert_eq!(y, want);
+            }
         }
     }
 

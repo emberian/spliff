@@ -83,6 +83,10 @@ impl Product {
         }
         let d = self.cols.len();
         let eval = |range: core::ops::Range<usize>| {
+            if let [a, b] = self.cols.as_slice() {
+                let rows = 2 * range.start..2 * range.end;
+                return super::quadratic_grid(&a[rows.clone()], &b[rows], 2);
+            }
             let mut sum = vec![F::ZERO; d + 1];
             let mut prod = vec![F::ONE; d + 1];
             for h in range {
