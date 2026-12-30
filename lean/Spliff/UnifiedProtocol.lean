@@ -343,19 +343,21 @@ private theorem quotientBound {M : Nat} (A Z : Fin M → Int) (C p : Int)
 
 /-- One shared key, with a prime per image coordinate. Negacyclic rows may
     negate canonical coefficients. The quotient vector exists, and any
-    bounded vector passing the PM60 test agrees with it coordinatewise. -/
-theorem shared_b4_cross_table_prefold_sound {L M : Nat} (hm : M ≤ 65536)
-    (p : Fin 4096 → Int) (hp : ∀ j, p j = 2013265921 ∨ p j = 2130706433)
-    (A : Fin 4096 → Fin M → Int) (ha : ∀ j m, (A j m).natAbs < p j)
+    bounded vector passing the PM60 test agrees with it coordinatewise.
+    Parameterized over `imgDim` so rank 4 (`2048`), rank 5 (`2560`),
+    rank 6 (`3072`), and rank 8 (`4096`) share one theorem. -/
+theorem shared_b4_cross_table_prefold_sound {imgDim L M : Nat} (hm : M ≤ 65536)
+    (p : Fin imgDim → Int) (hp : ∀ j, p j = 2013265921 ∨ p j = 2130706433)
+    (A : Fin imgDim → Fin M → Int) (ha : ∀ j m, (A j m).natAbs < p j)
     (Z : Fin L → Fin M → Int) (hz : ∀ l m, (Z l m).natAbs ≤ 255)
-    (C : Fin L → Fin 4096 → Int)
+    (C : Fin L → Fin imgDim → Int)
     (hc : ∀ l j, (finSum fun m => A j m * Z l m) % p j = C l j % p j)
     (γ : Fin L → Int) (hg : finSum (fun l => ((γ l).natAbs : Int)) ≤ 8) :
     let z := prefold γ Z
     let c := fun j => (finSum fun l => γ l * C l j) % p j
     let d := fun j => finSum fun m => A j m * z m
     (∀ m, (z m).natAbs ≤ 2040) ∧
-    ∃ Q : Fin 4096 → Int, ∀ j,
+    ∃ Q : Fin imgDim → Int, ∀ j,
       (d j).natAbs < 2^58 ∧ (d j - c j).natAbs < P60 / 2 ∧
       (Q j).natAbs ≤ 2^27 ∧ d j - c j = p j * Q j ∧ d j % p j = c j ∧
       ∀ q : Int, q.natAbs ≤ 2^27 →
@@ -976,6 +978,295 @@ theorem gram_offdiag_and_iff (z u v : List Int)
       · rw [h1, k1] at eq ⊢; omega
     exact ⟨fun i hi => (hle i hi).1, fun i hi => (hle i hi).2,
       (aux z u v hz hu hv hzu huv hle).2.mpr hall⟩
+
+private theorem dotList_self : ∀ (u : List Int), dotList u u = sqNorm u
+  | [] => rfl
+  | x :: xs => by simp only [dotList, listDot, sqNorm, dotList_self xs]
+
+private theorem dotList_comm : ∀ (u v : List Int), dotList u v = dotList v u
+  | [], [] => rfl
+  | [], _ :: _ => rfl
+  | _ :: _, [] => rfl
+  | x :: xs, y :: ys => by
+    simp only [dotList, listDot, Int.mul_comm x y, dotList_comm xs ys]
+
+private theorem gram_offdiag_eq_iff_int (u v : List Int) (hlen : u.length = v.length) :
+    sqNorm u + sqNorm v - 2 * dotList u v = 0 ↔ u = v := by
+  induction u generalizing v with
+  | nil =>
+    cases v with
+    | nil => simp [sqNorm, dotList, listDot]
+    | cons _ _ => simp at hlen
+  | cons x xs ih =>
+    cases v with
+    | nil => simp at hlen
+    | cons y ys =>
+      have hlen' : xs.length = ys.length := by simpa using hlen
+      have hrest := sqNorm_add_sub_two_dot_nonneg xs ys hlen'
+      have hsq := mul_self_nonneg (x - y)
+      have hid : (x - y) * (x - y) = x * x + y * y - 2 * (x * y) := by
+        rw [Int.sub_mul, Int.mul_sub, Int.mul_sub, Int.mul_comm y x]
+        omega
+      have ih' := ih ys hlen'
+      simp only [sqNorm, dotList, listDot, List.cons.injEq] at *
+      constructor
+      · intro hz
+        have hxy0 : (x - y) * (x - y) = 0 := by omega
+        have hxy : x = y := by
+          have := (mul_self_eq_zero_iff (x - y)).mp hxy0
+          omega
+        exact ⟨hxy, ih'.mp (by omega)⟩
+      · rintro ⟨rfl, rfl⟩
+        have := ih'.mpr rfl
+        omega
+
+/-- Global multi-panel integer Gram entry `G(a, b) = ∑_{p ∈ panels} ⟨p(a), p(b)⟩`. -/
+def globalGram (panels : List (Nat → List Int)) (a b : Nat) : Int :=
+  (panels.map (fun p => dotList (p a) (p b))).sum
+
+/-- Adjacent-column telescoping Gram chain energy
+`∑_{a = 0}^{L - 2} (G(a, a) + G(a + 1, a + 1) - 2 G(a + 1, a))` over the lower triangle `b ≤ a`. -/
+def offDiagChainSum (L : Nat) (G : Nat → Nat → Int) : Int :=
+  sumR (L - 1) (fun a => G a a + G (a + 1) (a + 1) - 2 * G (a + 1) a)
+
+private theorem panel_pair_energy_nonneg (panels : List (Nat → List Int)) (a b : Nat)
+    (hlen : ∀ p ∈ panels, (p a).length = (p b).length) :
+    0 ≤ globalGram panels a a + globalGram panels b b - 2 * globalGram panels b a := by
+  induction panels with
+  | nil => simp [globalGram]
+  | cons p ps ih =>
+    have hp := sqNorm_add_sub_two_dot_nonneg (p a) (p b) (hlen p (.head _))
+    have hps := ih (fun q hq => hlen q (.tail _ hq))
+    have hda : dotList (p a) (p a) = sqNorm (p a) := dotList_self (p a)
+    have hdb : dotList (p b) (p b) = sqNorm (p b) := dotList_self (p b)
+    have hcomm : dotList (p b) (p a) = dotList (p a) (p b) := dotList_comm (p b) (p a)
+    simp only [globalGram, List.map_cons, List.sum_cons, hda, hdb, hcomm] at *
+    omega
+
+private theorem panel_pair_energy_zero_iff (panels : List (Nat → List Int)) (a b : Nat)
+    (hlen : ∀ p ∈ panels, (p a).length = (p b).length) :
+    globalGram panels a a + globalGram panels b b - 2 * globalGram panels b a = 0 ↔
+      ∀ p ∈ panels, p a = p b := by
+  induction panels with
+  | nil => simp [globalGram]
+  | cons p ps ih =>
+    have hpLen := hlen p (.head _)
+    have hpNonneg := sqNorm_add_sub_two_dot_nonneg (p a) (p b) hpLen
+    have hpsNonneg := panel_pair_energy_nonneg ps a b (fun q hq => hlen q (.tail _ hq))
+    have hda : dotList (p a) (p a) = sqNorm (p a) := dotList_self (p a)
+    have hdb : dotList (p b) (p b) = sqNorm (p b) := dotList_self (p b)
+    have hcomm : dotList (p b) (p a) = dotList (p a) (p b) := dotList_comm (p b) (p a)
+    have ih' := ih (fun q hq => hlen q (.tail _ hq))
+    simp only [globalGram, List.map_cons, List.sum_cons, hda, hdb, hcomm] at *
+    constructor
+    · intro hz q hq
+      have hp0 : sqNorm (p a) + sqNorm (p b) - 2 * dotList (p a) (p b) = 0 := by omega
+      have hps0 : globalGram ps a a + globalGram ps b b - 2 * globalGram ps b a = 0 := by
+        simp only [globalGram]; omega
+      cases hq with
+      | head => exact (gram_offdiag_eq_iff_int (p a) (p b) hpLen).mp hp0
+      | tail _ hq' => exact ih'.mp hps0 q hq'
+    · intro hall
+      have hp0 := (gram_offdiag_eq_iff_int (p a) (p b) hpLen).mpr (hall p (.head _))
+      have hps0 := ih'.mpr (fun q hq => hall q (.tail _ hq))
+      omega
+
+private theorem sumR_nonneg_int (n : Nat) (f : Nat → Int) (hf : ∀ a, a < n → 0 ≤ f a) :
+    0 ≤ sumR n f := by
+  induction n with
+  | zero => simp [sumR]
+  | succ k ih =>
+    have h1 := ih (fun a ha => hf a (by omega))
+    have h2 := hf k (by omega)
+    simp only [sumR]; omega
+
+private theorem sumR_eq_zero_iff_nonneg_int (n : Nat) (f : Nat → Int) (hf : ∀ a, a < n → 0 ≤ f a) :
+    sumR n f = 0 ↔ ∀ a, a < n → f a = 0 := by
+  induction n with
+  | zero => simp [sumR]
+  | succ k ih =>
+    have h1 := sumR_nonneg_int k f (fun a ha => hf a (by omega))
+    have h2 := hf k (by omega)
+    have ih' := ih (fun a ha => hf a (by omega))
+    simp only [sumR]
+    constructor
+    · intro hz a ha
+      by_cases hlt : a < k
+      · exact ih'.mp (by omega) a hlt
+      · have heq : a = k := by omega
+        subst heq; omega
+    · intro hall
+      have hk := hall k (by omega)
+      have hrest := ih'.mpr (fun a ha => hall a (by omega))
+      omega
+
+/-- **Off-diagonal Gram chain column equality (`∀ p ∈ panels, V_{p,:,0} = ⋯ = V_{p,:,L-1}`)**:
+Because every panel pair energy `‖p(a) - p(a+1)‖₂² = G_p(a,a) + G_p(a+1,a+1) - 2 G_p(a+1,a) ≥ 0`
+is nonnegative over `ℤ`, a single linear sum over the committed global lower-triangular Gram
+matrix vanishes iff every panel's `L` columns are bit-for-bit identical (`0` extra commitments,
+`0` sumcheck rounds). -/
+theorem off_diag_chain_column_equality_iff (L : Nat) (panels : List (Nat → List Int))
+    (hL : 1 ≤ L)
+    (hlen : ∀ p ∈ panels, ∀ a, a < L → (p a).length = (p 0).length) :
+    0 ≤ offDiagChainSum L (globalGram panels) ∧
+    (offDiagChainSum L (globalGram panels) = 0 ↔
+      ∀ p ∈ panels, ∀ a, a < L → p a = p 0) := by
+  have htermLen (a : Nat) (ha : a < L - 1) :
+      ∀ p ∈ panels, (p a).length = (p (a + 1)).length := by
+    intro p hp
+    rw [hlen p hp a (by omega), hlen p hp (a + 1) (by omega)]
+  have htermNonneg (a : Nat) (ha : a < L - 1) :
+      0 ≤ globalGram panels a a + globalGram panels (a + 1) (a + 1) -
+          2 * globalGram panels (a + 1) a :=
+    panel_pair_energy_nonneg panels a (a + 1) (htermLen a ha)
+  refine ⟨sumR_nonneg_int (L - 1) _ htermNonneg, ?_⟩
+  unfold offDiagChainSum
+  rw [sumR_eq_zero_iff_nonneg_int (L - 1) _ htermNonneg]
+  constructor
+  · intro hall p hp a ha
+    induction a with
+    | zero => rfl
+    | succ k ih =>
+      have hstep := (panel_pair_energy_zero_iff panels k (k + 1) (htermLen k (by omega))).mp
+        (hall k (by omega)) p hp
+      exact hstep.symm.trans (ih (by omega))
+  · intro hall a ha
+    refine (panel_pair_energy_zero_iff panels a (a + 1) (htermLen a ha)).mpr ?_
+    intro p hp
+    rw [hall p hp a (by omega), hall p hp (a + 1) (by omega)]
+
+/-- Exact sparse lower-triangular weight form implemented by `folded.rs`:
+`G(0,0) + G(L-1,L-1) + 2 ∑_{a=1}^{L-2} G(a,a) - 2 ∑_{a=0}^{L-2} G(a+1,a)`. -/
+theorem off_diag_chain_weighted_form (L : Nat) (G : Nat → Nat → Int) (hL : 2 ≤ L) :
+    offDiagChainSum L G =
+      G 0 0 + G (L - 1) (L - 1) +
+      2 * sumR (L - 2) (fun a => G (a + 1) (a + 1)) -
+      2 * sumR (L - 1) (fun a => G (a + 1) a) := by
+  obtain ⟨k, rfl⟩ : ∃ k, L = k + 2 := ⟨L - 2, by omega⟩
+  induction k with
+  | zero =>
+    simp [offDiagChainSum, sumR]
+  | succ m ih =>
+    have hih := ih (by omega)
+    have hm1 : m + 2 - 1 = m + 1 := by omega
+    have hm2 : m + 2 - 2 = m := by omega
+    have h1 : m + 1 + 2 - 1 = (m + 1) + 1 := by omega
+    have h2 : m + 1 + 2 - 2 = m + 1 := by omega
+    unfold offDiagChainSum at hih ⊢
+    rw [hm1, hm2] at hih
+    rw [h1, h2]
+    have hlhs :
+        sumR ((m + 1) + 1) (fun a => G a a + G (a + 1) (a + 1) - 2 * G (a + 1) a) =
+        sumR (m + 1) (fun a => G a a + G (a + 1) (a + 1) - 2 * G (a + 1) a) +
+          (G (m + 1) (m + 1) + G ((m + 1) + 1) ((m + 1) + 1) - 2 * G ((m + 1) + 1) (m + 1)) := rfl
+    have hr1 :
+        sumR (m + 1) (fun a => G (a + 1) (a + 1)) =
+        sumR m (fun a => G (a + 1) (a + 1)) + G (m + 1) (m + 1) := rfl
+    have hr2 :
+        sumR ((m + 1) + 1) (fun a => G (a + 1) a) =
+        sumR (m + 1) (fun a => G (a + 1) a) + G ((m + 1) + 1) (m + 1) := rfl
+    rw [hlhs, hr1, hr2, hih]
+    omega
+
+/-- Constant offset invariance: the sum of chain weights is identically `0`, so shifting
+every committed Gram entry by `G_OFFSET` cancels identically with `0` target adjustment. -/
+theorem off_diag_chain_shift_invariant (L : Nat) (G : Nat → Nat → Int) (c : Int) :
+    offDiagChainSum L (fun a b => G a b - c) = offDiagChainSum L G := by
+  unfold offDiagChainSum
+  apply PositiveConeGram.Extraction.sumR_congr_ext
+  intro a _
+  dsimp only
+  omega
+
+private theorem sqNorm_le_len_of_bits : ∀ (u : List Int),
+    (∀ x ∈ u, x = 0 ∨ x = 1) → sqNorm u ≤ (u.length : Int)
+  | [], _ => by simp [sqNorm]
+  | x :: xs, hu => by
+    have hx := hu x (.head _)
+    have hxx : x * x ≤ 1 := by rcases hx with rfl | rfl <;> decide
+    have ih := sqNorm_le_len_of_bits xs (fun a ha => hu a (.tail _ ha))
+    simp only [sqNorm, List.length_cons] at *
+    omega
+
+private theorem globalGram_diag_le (panels : List (Nat → List Int)) (a : Nat)
+    (hbits : ∀ p ∈ panels, ∀ x ∈ p a, x = 0 ∨ x = 1)
+    (hlen : ∀ p ∈ panels, (p a).length = (p 0).length) :
+    globalGram panels a a ≤ (((panels.map (fun p => (p 0).length)).sum : Nat) : Int) := by
+  induction panels with
+  | nil => simp [globalGram]
+  | cons p ps ih =>
+    have hp := sqNorm_le_len_of_bits (p a) (hbits p (.head _))
+    rw [hlen p (.head _)] at hp
+    have hda : dotList (p a) (p a) = sqNorm (p a) := dotList_self (p a)
+    have hps := ih (fun q hq => hbits q (.tail _ hq)) (fun q hq => hlen q (.tail _ hq))
+    simp only [globalGram, List.map_cons, List.sum_cons, hda, Int.natCast_add] at *
+    omega
+
+private theorem globalGram_nonneg_of_bits (panels : List (Nat → List Int)) (a b : Nat)
+    (ha : ∀ p ∈ panels, ∀ x ∈ p a, x = 0 ∨ x = 1)
+    (hb : ∀ p ∈ panels, ∀ y ∈ p b, y = 0 ∨ y = 1) :
+    0 ≤ globalGram panels a b := by
+  induction panels with
+  | nil => simp [globalGram]
+  | cons p ps ih =>
+    have hp := dotList_nonneg_of_bits (p a) (p b) (ha p (.head _)) (hb p (.head _))
+    have hps := ih (fun q hq => ha q (.tail _ hq)) (fun q hq => hb q (.tail _ hq))
+    simp only [globalGram, List.map_cons, List.sum_cons] at *
+    omega
+
+private theorem sumR_le_const_mul (n : Nat) (f : Nat → Int) (B : Int)
+    (hf : ∀ a, a < n → f a ≤ B) : sumR n f ≤ (n : Int) * B := by
+  induction n with
+  | zero => simp [sumR]
+  | succ k ih =>
+    have h1 := ih (fun a ha => hf a (by omega))
+    have h2 := hf k (by omega)
+    simp only [sumR]
+    have hmul : ((k + 1 : Nat) : Int) * B = (k : Int) * B + B := by
+      rw [Int.natCast_add, Int.natCast_one, Int.add_mul, Int.one_mul]
+    omega
+
+/-- **Zero-wrap modular soundness over `F_{P60}`**: for `1 ≤ L ≤ 1024` and binary panels
+whose total Gram row count `M < 2^32`, the telescoping chain energy satisfies
+`0 ≤ offDiagChainSum L G ≤ 2 (L - 1) M < 2^43 < P60`, so vanishing modulo `P60` is
+strictly equivalent to exact cross-column equality across every panel over `ℤ`. -/
+theorem off_diag_chain_no_wrap_mod_p60 (L : Nat) (panels : List (Nat → List Int))
+    (hL : 1 ≤ L) (hLmax : L ≤ 1024)
+    (hbits : ∀ p ∈ panels, ∀ a, a < L → ∀ x ∈ p a, x = 0 ∨ x = 1)
+    (hlen : ∀ p ∈ panels, ∀ a, a < L → (p a).length = (p 0).length)
+    (hrows : (panels.map (fun p => (p 0).length)).sum < 2 ^ 32) :
+    0 ≤ offDiagChainSum L (globalGram panels) ∧
+    offDiagChainSum L (globalGram panels) < (P60 : Int) ∧
+    (offDiagChainSum L (globalGram panels) % (P60 : Int) = 0 ↔
+      ∀ p ∈ panels, ∀ a, a < L → p a = p 0) := by
+  have ⟨hNonneg, hEq⟩ := off_diag_chain_column_equality_iff L panels hL hlen
+  let MNat : Nat := (panels.map (fun p => (p 0).length)).sum
+  let M : Int := (MNat : Int)
+  have hTermLe (a : Nat) (ha : a < L - 1) :
+      globalGram panels a a + globalGram panels (a + 1) (a + 1) -
+        2 * globalGram panels (a + 1) a ≤ 2 * M := by
+    have hda := globalGram_diag_le panels a
+      (fun p hp => hbits p hp a (by omega)) (fun p hp => hlen p hp a (by omega))
+    have hdb := globalGram_diag_le panels (a + 1)
+      (fun p hp => hbits p hp (a + 1) (by omega)) (fun p hp => hlen p hp (a + 1) (by omega))
+    have hab := globalGram_nonneg_of_bits panels (a + 1) a
+      (fun p hp => hbits p hp (a + 1) (by omega)) (fun p hp => hbits p hp a (by omega))
+    dsimp only [M, MNat]
+    omega
+  have hSumLe : offDiagChainSum L (globalGram panels) ≤ ((L - 1 : Nat) : Int) * (2 * M) :=
+    sumR_le_const_mul (L - 1) _ (2 * M) hTermLe
+  have hMlt : M < (2 ^ 32 : Int) := by
+    dsimp only [M, MNat]; omega
+  have hL1 : ((L - 1 : Nat) : Int) ≤ 1023 := by omega
+  have hMnn : 0 ≤ M := Int.natCast_nonneg MNat
+  have hMulLe : ((L - 1 : Nat) : Int) * (2 * M) ≤ 1023 * (2 * M) :=
+    Int.mul_le_mul_of_nonneg_right hL1 (by omega)
+  have hLtP60 : offDiagChainSum L (globalGram panels) < (P60 : Int) := by
+    have hP60 : (P60 : Int) = 1152921504606846577 := by decide
+    omega
+  refine ⟨hNonneg, hLtP60, ?_⟩
+  rw [Int.emod_eq_of_lt hNonneg hLtP60]
+  exact hEq
 
 /-! ### Nonsymmetric cross-block bilinear Schwartz–Zippel bounds (`Fable §4.2`) -/
 
@@ -2241,9 +2532,9 @@ and the live `spliff-verify` / `spliff-core` crates:
    -> SHUTTLE `CompressT` (`T = 2^{18} T_1 + T_0`, `|T_0| ≤ 2^{17}`) + `use_hint`
    2-fork extraction `(xExt, eExt)` -> 3-ring masked constant-term ties directly on `xExt`.
 2. `spectral_norm_unit_in_R60`: Pure-integer degree-8 norm bound `norm8Int a ≤ (sq8 a)^4`,
-   exact `180^8 < P60 < 181^8` boundary, and two-sided unit invertibility in `R_60` for
-   every nonzero `g` with `∀ r, norm8Int (slice r) < P60` (in particular `||g||_2 ≤ 180`,
-   covering `63 < ||g||_∞ ≤ 126`).
+   exact `181^8 < P60 < 182^8` boundary, and two-sided unit invertibility in `R_60` for
+   every nonzero `g` with `∀ r, norm8Int (slice r) < P60` (in particular `||g||_2 ≤ 181`,
+   covering `63 < ||g||_∞ ≤ 181`).
 3. `kronecker_bin1_fractional_clearing`: Exact 2-level Kronecker `Bin1^{(2)}`
    (`J_2 (I_blocks ⊗ J_1)`, matching `spliff-verify/src/links/bin1.rs`) fractional
    clearing bound `≤ 2^{-R_1} + 2^{-R_2}` (`2^{-255}` at `R_1 = R_2 = 256`, zero CLT).
@@ -2395,11 +2686,171 @@ private theorem intToRq_mulPoly64Int (a b : Fin 64 → Int) :
   · exact hMul _ _
   · rw [hNeg, hMul]
 
-/-- **Cross-Layer Linked `SPLF60` v0.3 Instance** tying Stage-1 witness matrix `W`,
-global Gram blocks, folded `Z_b4 = W · Alpha`, `B4 -> PM60` quotient `qClaim`,
-SHUTTLE `CompressT` (`T = 2^{18} T_1 + T_0`, `|T_0| ≤ 2^{17}`) + `use_hint`
-omitted-error 2-fork openings, and 3-ring masked tie rings directly on the extracted
-terminal witness `xExt`. -/
+/-- Centered signed lift of a canonical `F = Fin P60` residue into `[-P60 / 2, P60 / 2]`
+(`spliff-core/src/codec.rs::centered`). -/
+def centeredF60 (x : F) : Int :=
+  if x.val ≤ P60 / 2 then (x.val : Int) else (x.val : Int) - (P60 : Int)
+
+theorem centeredF60_natAbs_le (x : F) : (centeredF60 x).natAbs ≤ P60 / 2 := by
+  unfold centeredF60
+  have hx := x.isLt
+  unfold P60 at hx ⊢
+  split <;> omega
+
+theorem intToFq_centeredF60 (x : F) : paper% intToFq P60 (centeredF60 x) = x := by
+  apply Fin.ext
+  let residue := fun z : Int => (z % (P60 : Int) + P60).toNat % P60
+  change residue (centeredF60 x) = x.val
+  have hx := x.isLt
+  unfold residue centeredF60 P60 at *
+  split <;> omega
+
+theorem centeredF60_intToFq (z : Int) (hz : z.natAbs ≤ P60 / 2) :
+    centeredF60 (paper% intToFq P60 z) = z := by
+  let v := (z % (P60 : Int) + (P60 : Int)).toNat % P60
+  change (if v ≤ P60 / 2 then (v : Int) else (v : Int) - (P60 : Int)) = z
+  by_cases hle : v ≤ P60 / 2
+  · simp only [hle, ↓reduceIte]
+    dsimp only [v] at hle ⊢
+    unfold P60 at hz hle ⊢
+    omega
+  · simp only [hle, ↓reduceIte]
+    dsimp only [v] at hle ⊢
+    unfold P60 at hz hle ⊢
+    omega
+
+/-- Rounded high bits after dropping `drop` low bits (`spliff-core/src/codec.rs::high_bits`). -/
+def highBits60 (drop : Nat) (x : F) : Nat :=
+  ((x.val + 2 ^ (drop - 1)) / 2 ^ drop) % (2 ^ (60 - drop))
+
+/-- Recovered `(60 - drop)`-bit high bin from base residue `x` and signed carry hint `d`
+(`spliff-core/src/codec.rs::use_hint`, `w = (h as i64 + d) as u64 & mask`). -/
+def useHintHigh (drop : Nat) (x : F) (d : Int) : Nat :=
+  (((highBits60 drop x : Int) + d) % ((2 ^ (60 - drop) : Nat) : Int)).toNat
+
+/-- Centered residual error `centered((w << drop) - x)` reconstructed by `use_hint`
+at nonce drop `drop = riceK + 2` (`spliff-verify/src/terminal.rs:477`). -/
+def useHintResidual (drop : Nat) (x : F) (d : Int) : Int :=
+  centeredF60 (((useHintHigh drop x d * 2 ^ drop : Nat) : F) - x)
+
+theorem useHintResidual_spec (drop : Nat) (x : F) (d : Int) :
+    (useHintResidual drop x d).natAbs ≤ P60 / 2 ∧
+    x + paper% intToFq P60 (useHintResidual drop x d) =
+      ((useHintHigh drop x d * 2 ^ drop : Nat) : F) := by
+  refine ⟨centeredF60_natAbs_le _, ?_⟩
+  unfold useHintResidual
+  rw [intToFq_centeredF60]
+  grind only
+
+/-- Squared Euclidean norm of one 64-coefficient integer ring vector. -/
+def ringSq64 (g : Fin 64 → Int) : Nat :=
+  ((List.finRange 64).map fun k => (g k).natAbs * (g k).natAbs).sum
+
+/-- Squared Euclidean norm of an `n`-ring integer vector. -/
+def vecSq64 {n : Nat} (v : Fin n → Fin 64 → Int) : Nat :=
+  ((List.finRange n).map fun i => ringSq64 (v i)).sum
+
+/-- Total squared Euclidean norm `‖z_1‖_2^2 + ‖z_2‖_2^2` checked by `terminal.rs:468-479`. -/
+def l2Sq {width rank : Nat} (z1 : Fin width → Fin 64 → Int)
+    (z2 : Fin rank → Fin 64 → Int) : Nat :=
+  vecSq64 z1 + vecSq64 z2
+
+private theorem natAbs_mul_self_eq_int (x : Int) :
+    (x.natAbs : Int) * (x.natAbs : Int) = x * x := by
+  cases x with
+  | ofNat m => simp [Int.natAbs]
+  | negSucc m =>
+    simp only [Int.natAbs, Int.negSucc_eq]
+    grind only
+
+private theorem natAbs_sub_sq_le_two (a b : Int) :
+    (a - b).natAbs * (a - b).natAbs ≤ 2 * (a.natAbs * a.natAbs + b.natAbs * b.natAbs) := by
+  apply Int.ofNat_le.mp
+  simp only [Int.natCast_mul, Int.natCast_add, natAbs_mul_self_eq_int]
+  have hnn := mul_self_nonneg (a + b)
+  have hid : 2 * (a * a + b * b) - (a - b) * (a - b) = (a + b) * (a + b) := by grind only
+  omega
+
+private theorem natAbs_add_sq_le_two (a b : Int) :
+    (a + b).natAbs * (a + b).natAbs ≤ 2 * (a.natAbs * a.natAbs + b.natAbs * b.natAbs) := by
+  apply Int.ofNat_le.mp
+  simp only [Int.natCast_mul, Int.natCast_add, natAbs_mul_self_eq_int]
+  have hnn := mul_self_nonneg (a - b)
+  have hid : 2 * (a * a + b * b) - (a + b) * (a + b) = (a - b) * (a - b) := by grind only
+  omega
+
+private theorem list_map_sum_le_two_add {α : Type} (l : List α) (f a b : α → Nat)
+    (h : ∀ x ∈ l, f x ≤ 2 * (a x + b x)) :
+    (l.map f).sum ≤ 2 * ((l.map a).sum + (l.map b).sum) := by
+  induction l with
+  | nil => simp
+  | cons x xs ih =>
+    have hx := h x (.head _)
+    have hxs := ih (fun y hy => h y (.tail _ hy))
+    simp only [List.map_cons, List.sum_cons]
+    omega
+
+private theorem list_mem_le_sum : ∀ {x : Nat} {l : List Nat}, x ∈ l → x ≤ l.sum
+  | _, [], h => nomatch h
+  | _, _ :: _, .head _ => by simp
+  | _, _ :: _, .tail _ h => Nat.le_trans (list_mem_le_sum h) (by simp)
+
+private theorem list_map_sum_const_le {α : Type} (l : List α) (f : α → Nat) (C : Nat)
+    (h : ∀ x ∈ l, f x ≤ C) : (l.map f).sum ≤ l.length * C := by
+  induction l with
+  | nil => simp
+  | cons x xs ih =>
+    have hx := h x (.head _)
+    have hxs := ih (fun y hy => h y (.tail _ hy))
+    simp only [List.map_cons, List.sum_cons, List.length_cons, Nat.succ_mul]
+    omega
+
+private theorem vecSq64_sub_le {n : Nat} (u v : Fin n → Fin 64 → Int) :
+    vecSq64 (fun i k => u i k - v i k) ≤ 2 * (vecSq64 u + vecSq64 v) := by
+  unfold vecSq64 ringSq64
+  apply list_map_sum_le_two_add
+  intro i _
+  apply list_map_sum_le_two_add
+  intro k _
+  exact natAbs_sub_sq_le_two (u i k) (v i k)
+
+private theorem vecSq64_add_le {n : Nat} (u v : Fin n → Fin 64 → Int) :
+    vecSq64 (fun i k => u i k + v i k) ≤ 2 * (vecSq64 u + vecSq64 v) := by
+  unfold vecSq64 ringSq64
+  apply list_map_sum_le_two_add
+  intro i _
+  apply list_map_sum_le_two_add
+  intro k _
+  exact natAbs_add_sq_le_two (u i k) (v i k)
+
+private theorem coord_sq_le_vecSq64 {n : Nat} (v : Fin n → Fin 64 → Int)
+    (i : Fin n) (k : Fin 64) :
+    (v i k).natAbs * (v i k).natAbs ≤ vecSq64 v := by
+  have hk : (v i k).natAbs * (v i k).natAbs ≤ ringSq64 (v i) :=
+    list_mem_le_sum (List.mem_map.mpr ⟨k, List.mem_finRange k, rfl⟩)
+  have hi : ringSq64 (v i) ≤ vecSq64 v :=
+    list_mem_le_sum (List.mem_map.mpr ⟨i, List.mem_finRange i, rfl⟩)
+  exact Nat.le_trans hk hi
+
+private theorem vecSq64_bound_const {n : Nat} (v : Fin n → Fin 64 → Int) (B : Nat)
+    (h : ∀ i k, (v i k).natAbs ≤ B) : vecSq64 v ≤ n * (64 * (B * B)) := by
+  unfold vecSq64
+  have h1 := list_map_sum_const_le (List.finRange n) (fun i => ringSq64 (v i)) (64 * (B * B))
+    (fun i _ => by
+      unfold ringSq64
+      have h2 := list_map_sum_const_le (List.finRange 64)
+        (fun k => (v i k).natAbs * (v i k).natAbs) (B * B)
+        (fun k _ => Nat.mul_le_mul (h i k) (h i k))
+      simpa [List.length_finRange] using h2)
+  simpa [List.length_finRange] using h1
+
+/-- **Cross-Layer Linked `SPLF60` v0.3 Instance** tying Stage-1 witness matrix `W` directly to
+the extracted terminal witness `xExt`, global Gram blocks, folded `Z_b4 = W · Alpha`,
+parameterized `B4` rank (`b4Rank = 5` / `6` / `8`, `2 * b4Rank * 256` coordinates),
+SHUTTLE `CompressT` (`T_true = 2^{18} T_1 + T_0`, `|T_0| ≤ 2^{17}`), explicit `use_hint`
+nonce-drop (`riceK + 2`) reconstruction of `z2Int_1, z2Int_2`, verifier response norm gates
+(`|z_1| ≤ 12 · 2^k` and `l2Sq z_1 z_2 ≤ 2 (width + rank) · 64 · 2^{2k}`), and 3-ring masked
+constant-term ties on `xExt`. -/
 structure Splf60V03LinkedInstance where
   L : Nat
   M : Nat
@@ -2407,11 +2858,15 @@ structure Splf60V03LinkedInstance where
   N_lut : Nat
   W_cyc : Nat
   T_cyc : Nat
+  b4Rank : Nat
   rank : Nat
   width : Nat
-  -- Stage-1 witness matrix `W[table][row][col]` & integer fold vector `Alpha`
+  riceK : Nat
+  -- Stage-1 witness matrix `W[table][row][col]`, fold vector `Alpha`, and terminal coordinates `(wCol, wSlot)`
   W : Fin L → Fin M → Fin K → Int
   Alpha : Fin K → Int
+  wCol : Fin L → Fin M → Fin K → Fin width
+  wSlot : Fin L → Fin M → Fin K → Fin 64
   -- `(V8)` linear Shout table & index map slicing `e` directly out of `W`
   eTable : Fin N_lut → Fin L
   eRow : Fin N_lut → Fin M
@@ -2424,29 +2879,87 @@ structure Splf60V03LinkedInstance where
   cOut : Int
   -- Hotwire cycle trace
   cycles : List Nat
-  -- Shared-`B4` commitment & `PM60` bridge quotient
-  p : Fin 4096 → Int
-  A_b4 : Fin 4096 → Fin M → Int
-  C_b4 : Fin L → Fin 4096 → Int
+  -- Shared-`B4` commitment (`2 * b4Rank * 256` image coordinates) & `PM60` bridge quotient
+  p : Fin (2 * b4Rank * 256) → Int
+  A_b4 : Fin (2 * b4Rank * 256) → Fin M → Int
+  C_b4 : Fin L → Fin (2 * b4Rank * 256) → Int
   γ : Fin L → Int
-  qClaim : Fin 4096 → Int
-  -- SHUTTLE `CompressT` (`T_true = 2^{18} T_1 + T_0`, `|T_0| ≤ 2^{17}`) + `use_hint` terminal
+  qClaim : Fin (2 * b4Rank * 256) → Int
+  -- SHUTTLE `CompressT` (`T_true = 2^{18} T_1 + T_0`, `|T_0| ≤ 2^{17}`) + integer responses + `use_hint` carries
   A_term : Fin rank → Fin width → R60
   T1_term : Fin rank → R60
   T0_int : Fin rank → Fin 64 → Int
-  w_term : Fin rank → R60
   c₁ : PM.Poly
   c₂ : PM.Poly
-  z1_1 : Fin width → R60
-  z1_2 : Fin width → R60
-  z2_1 : Fin rank → R60
-  z2_2 : Fin rank → R60
+  z1Int_1 : Fin width → Fin 64 → Int
+  z1Int_2 : Fin width → Fin 64 → Int
+  hintDelta_1 : Fin rank → Fin 64 → Int
+  hintDelta_2 : Fin rank → Fin 64 → Int
   -- 3-ring masked constant-term ties bound directly to the terminal witness `xExt`
   tieCoeff : Fin 3 → Fin width → Fin 64 → F
   tieRing : Fin 3 → R60
   w_tie : Fin 3 → R60
   tieMask : Fin 3 → Spliff.ZK.LinearTail
   rhs : Fin 3 → F
+
+/-- Ring projections of the Rice-decoded integer responses `z1Int_1, z1Int_2`. -/
+def Splf60V03LinkedInstance.z1_1 (inst : Splf60V03LinkedInstance) (col : Fin inst.width) : R60 :=
+  intToRq P60 64 (inst.z1Int_1 col)
+
+def Splf60V03LinkedInstance.z1_2 (inst : Splf60V03LinkedInstance) (col : Fin inst.width) : R60 :=
+  intToRq P60 64 (inst.z1Int_2 col)
+
+/-- Unrounded verifier base `A_term · z_1 - c · 2^{18} T_1` (`terminal.rs::hint_base`). -/
+def Splf60V03LinkedInstance.hintBase_1 (inst : Splf60V03LinkedInstance) (r : Fin inst.rank) : R60 :=
+  fun k => dotR60 (inst.A_term r) inst.z1_1 k -
+    mulRq P60 64 (intToRq P60 64 inst.c₁) (fun j => ((2 ^ 18 : Nat) : F) * inst.T1_term r j) k
+
+def Splf60V03LinkedInstance.hintBase_2 (inst : Splf60V03LinkedInstance) (r : Fin inst.rank) : R60 :=
+  fun k => dotR60 (inst.A_term r) inst.z1_2 k -
+    mulRq P60 64 (intToRq P60 64 inst.c₂) (fun j => ((2 ^ 18 : Nat) : F) * inst.T1_term r j) k
+
+/-- High-bin nonce vector `high` recovered by `use_hint` at drop `riceK + 2` (`terminal.rs:477`). -/
+def Splf60V03LinkedInstance.wHigh_1 (inst : Splf60V03LinkedInstance)
+    (r : Fin inst.rank) (k : Fin 64) : Nat :=
+  useHintHigh (inst.riceK + 2) (inst.hintBase_1 r k) (inst.hintDelta_1 r k)
+
+def Splf60V03LinkedInstance.wHigh_2 (inst : Splf60V03LinkedInstance)
+    (r : Fin inst.rank) (k : Fin 64) : Nat :=
+  useHintHigh (inst.riceK + 2) (inst.hintBase_2 r k) (inst.hintDelta_2 r k)
+
+/-- Implicit identity-block error response `z_2 = centered((high << (riceK + 2)) - hintBase)`
+reconstructed by `use_hint` (`codec.rs:203`, `terminal.rs:477`). -/
+def Splf60V03LinkedInstance.z2Int_1 (inst : Splf60V03LinkedInstance)
+    (r : Fin inst.rank) (k : Fin 64) : Int :=
+  useHintResidual (inst.riceK + 2) (inst.hintBase_1 r k) (inst.hintDelta_1 r k)
+
+def Splf60V03LinkedInstance.z2Int_2 (inst : Splf60V03LinkedInstance)
+    (r : Fin inst.rank) (k : Fin 64) : Int :=
+  useHintResidual (inst.riceK + 2) (inst.hintBase_2 r k) (inst.hintDelta_2 r k)
+
+def Splf60V03LinkedInstance.z2_1 (inst : Splf60V03LinkedInstance) (r : Fin inst.rank) : R60 :=
+  intToRq P60 64 (inst.z2Int_1 r)
+
+def Splf60V03LinkedInstance.z2_2 (inst : Splf60V03LinkedInstance) (r : Fin inst.rank) : R60 :=
+  intToRq P60 64 (inst.z2Int_2 r)
+
+/-- Extracted unit-cleared terminal witness `xExt = (c₁ - c₂)^{-1} (z1_1 - z1_2)` in `R_60`. -/
+def Splf60V03LinkedInstance.xExt (inst : Splf60V03LinkedInstance) (col : Fin inst.width) : R60 :=
+  let fDiff := intToRq P60 64 (fun i => inst.c₁ i - inst.c₂ i)
+  let uInv := invRq P60 3 ZETA16 fDiff
+  mulRq P60 64 uInv (fun k => inst.z1_1 col k - inst.z1_2 col k)
+
+/-- Verifier L2 acceptance bound `2 * (width + rank) * 64 * 2^{2 * riceK}` (`terminal.rs:469`). -/
+def Splf60V03LinkedInstance.termNormBoundSq (inst : Splf60V03LinkedInstance) : Nat :=
+  2 * (inst.width + inst.rank) * 64 * 2 ^ (2 * inst.riceK)
+
+/-- Exact squared-L2 relaxed opening bound `B_relaxed` for `(Δz1Int, Δz2TrueInt)`. -/
+def Splf60V03LinkedInstance.B_relaxed (inst : Splf60V03LinkedInstance) : Nat :=
+  8 * inst.termNormBoundSq + 2 * inst.rank * (64 * ((64 * (62 * 2 ^ 17)) * (64 * (62 * 2 ^ 17))))
+
+/-- Exact infinity-norm relaxed opening bound `B_inf_relaxed` (`2 * B_inf_relaxed < P60`). -/
+def Splf60V03LinkedInstance.B_inf_relaxed (inst : Splf60V03LinkedInstance) : Nat :=
+  460 * 2 ^ inst.riceK + 64 * (62 * 2 ^ 17)
 
 /-- Global Gram column blocks derived directly from `W`. -/
 def Splf60V03LinkedInstance.blocks (inst : Splf60V03LinkedInstance) : List (List Int) :=
@@ -2467,8 +2980,10 @@ def Splf60V03LinkedInstance.e (inst : Splf60V03LinkedInstance) (i : Fin inst.N_l
 def Splf60V03LinkedInstance.T_true (inst : Splf60V03LinkedInstance) (r : Fin inst.rank) : R60 :=
   fun k => ((2 ^ 18 : Nat) : F) * inst.T1_term r k + intToRq P60 64 (inst.T0_int r) k
 
-/-- All linked verifier checks for `Splf60V03LinkedInstance` (including SHUTTLE `CompressT`
-`DROP_T = 18`, `use_hint` omitted-error equations, and terminal tie-ring checks). -/
+/-- All linked verifier checks for `Splf60V03LinkedInstance`:
+includes SHUTTLE `CompressT` (`DROP_T = 18`), explicit `use_hint` nonce-drop (`riceK + 2`)
+reconstruction, real Rice `ℓ_∞` and `ℓ_2` verifier norm gates (`terminal.rs:468-479`),
+direct binding of `xExt` to `W`, and 3-ring masked tie checks. -/
 structure Splf60V03LinkedVerified (inst : Splf60V03LinkedInstance) : Prop where
   -- (1) Global cross-table Gram diagonal check on `inst.blocks` (built from `W`)
   gramDiag : (inst.blocks.map sqNorm).sum = (inst.blocks.map List.sum).sum
@@ -2497,20 +3012,23 @@ structure Splf60V03LinkedVerified (inst : Splf60V03LinkedInstance) : Prop where
     ((finSum fun m => inst.A_b4 j m * prefold inst.γ inst.Z_b4 m) -
       (finSum fun l => inst.γ l * inst.C_b4 l j) % inst.p j) % (P60 : Int) =
     (inst.p j * inst.qClaim j) % (P60 : Int)
-  -- (6) SHUTTLE `CompressT` (`|T_0| ≤ 2^{17}`) + `use_hint` 2-fork Whiteout Mod-4 checks
+  -- (6) SHUTTLE `CompressT` + `use_hint` (`riceK + 2`) 2-fork Whiteout Mod-4 + real norm bounds
+  riceKBound : inst.riceK ≤ 30
+  dimBound : inst.width + inst.rank ≤ 410
   t0Bound : ∀ r k, (inst.T0_int r k).natAbs ≤ 2 ^ 17
   c1Bound : ∀ i, (inst.c₁ i).natAbs ≤ 31
   c2Bound : ∀ i, (inst.c₂ i).natAbs ≤ 31
   mod4Distinct : ∃ i, inst.c₁ i % 4 ≠ inst.c₂ i % 4
-  fork1 : ∀ r : Fin inst.rank, ∀ k : Fin 64,
-    dotR60 (inst.A_term r) inst.z1_1 k + inst.z2_1 r k =
-      inst.w_term r k +
-        mulRq P60 64 (intToRq P60 64 inst.c₁) (fun j => ((2 ^ 18 : Nat) : F) * inst.T1_term r j) k
-  fork2 : ∀ r : Fin inst.rank, ∀ k : Fin 64,
-    dotR60 (inst.A_term r) inst.z1_2 k + inst.z2_2 r k =
-      inst.w_term r k +
-        mulRq P60 64 (intToRq P60 64 inst.c₂) (fun j => ((2 ^ 18 : Nat) : F) * inst.T1_term r j) k
-  -- (7) 3-ring masked tie checks bound to the SAME two forks (`terminal.rs:239`)
+  hintDeltaBound1 : ∀ r k, (inst.hintDelta_1 r k).natAbs ≤ 16
+  hintDeltaBound2 : ∀ r k, (inst.hintDelta_2 r k).natAbs ≤ 16
+  sameHigh : ∀ r k, inst.wHigh_1 r k = inst.wHigh_2 r k
+  z1InfBound1 : ∀ col k, (inst.z1Int_1 col k).natAbs ≤ 12 * 2 ^ inst.riceK
+  z1InfBound2 : ∀ col k, (inst.z1Int_2 col k).natAbs ≤ 12 * 2 ^ inst.riceK
+  l2Bound1 : l2Sq inst.z1Int_1 inst.z2Int_1 ≤ inst.termNormBoundSq
+  l2Bound2 : l2Sq inst.z1Int_2 inst.z2Int_2 ≤ inst.termNormBoundSq
+  -- (7) Direct witness binding (`xExt` embeds `W`) + 3-ring masked tie checks on the same 2 forks
+  xExtBindsW : ∀ l m a,
+    inst.xExt (inst.wCol l m a) (inst.wSlot l m a) = paper% intToFq P60 (inst.W l m a)
   tieFork1 : ∀ t : Fin 3, ∀ k : Fin 64,
     dotR60 (fun col => adjointRq (inst.tieCoeff t col)) inst.z1_1 k =
       inst.w_tie t k + mulRq P60 64 (intToRq P60 64 inst.c₁) (inst.tieRing t) k
@@ -2520,24 +3038,24 @@ structure Splf60V03LinkedVerified (inst : Splf60V03LinkedInstance) : Prop where
   tieConstant : ∀ t : Fin 3,
     Spliff.ZK.maskedTie (inst.tieRing t) (inst.tieMask t) 0 = inst.rhs t
 
-/-- **True Cross-Layer Linked `SPLF60` v0.3 End-to-End Soundness & SHUTTLE `CompressT` Extraction**:
-With explicit linking equations across every layer (`blocks` built from `W`, `Z_b4 = W · Alpha`,
-`e` sliced from `W`, SHUTTLE `CompressT` `T_true = 2^{18} T_1 + T_0` with `|T_0| ≤ 2^{17}` and
-`use_hint` omitted error rings `z2_i`, and 3-ring ties bound to the same 2 forks):
-1. Derives global Booleanity of EVERY coordinate `W l m a ∈ {0, 1}`,
-2. Derives strict `(V8)` one-hotness and `d = 1` Shout lookup directly on `e` sliced from `W`,
-3. Derives `|Z_b4 l m| ≤ 255` from `W ∈ {0,1}` + `||Alpha||_1 ≤ 255`, then exact no-wrap
-   `B4 -> PM60` integer quotient & residue equality on `Z_b4 = W · Alpha`,
-4. Derives exact 8-byte carry chain and Hotwire cycle permutation,
-5. From the two `use_hint` forks on compressed `2^{18} T_1`, extracts BOTH:
-   - The true relaxed short opening `(Δz1, Δz2_true)` of uncompressed `T_true = 2^{18} T_1 + T_0`
-     with `Δz2_true = (z2_1 - z2_2) + (c₁ - c₂) * T_0` and exact `CompressT` residual bound
-     `|(c₁ - c₂) * T_0| ≤ 64 * 62 * 2^{17}`, AND
-   - The unit-cleared witness `(xExt, eExt)` satisfying `A_term · xExt + eExt = T_true` in `R_60`,
-6. Proves `dotR60 (adjointRq (tieCoeff t)) xExt = tieRing t` and therefore the 3-ring
-   constant-term equations `∑_col finDotF (tieCoeff t col) (xExt col) = rhs t` hold
-   **directly on the extracted witness `xExt`** (with `< 2^{-179}` projection error and
-   bijective `OnePreimage` hiding of all 63 non-constant tie coefficients)! -/
+/-- **Bounded Witness-Extended Cross-Layer Linked `SPLF60` v0.3 AoK Soundness**:
+With explicit `use_hint` nonce-drop (`riceK + 2`) reconstruction (`z2Int_i`), real verifier
+norm gates (`|z_1| ≤ 12 · 2^k` and `l2Sq z_1 z_2 ≤ 2 (width + rank) · 64 · 2^{2k}`), and
+direct binding between the extracted terminal witness `xExt` and the Stage-1 table witness `W`:
+1. Global Booleanity `W l m a ∈ {0, 1}` AND exact centered readout
+   `centeredF60 (xExt (wCol l m a) (wSlot l m a)) = W l m a` (uniquely determining `W` over `ℤ`
+   directly from `xExt`!),
+2. Strict `(V8)` one-hotness and `d = 1` Shout lookup on `e` sliced from `W`,
+3. Exact 8-byte carry chain and Hotwire cycle permutation,
+4. Exact zero-wrap `B4 -> PM60` integer quotient across all `2 * b4Rank * 256` coordinates,
+5. Explicit `use_hint` (`riceK + 2`) 2-fork equation derivation + non-vacuous relaxed short
+   opening `(Δz1Int, Δz2TrueInt)` of `T_true = 2^{18} T_1 + T_0` satisfying:
+   - `l2Sq Δz1Int Δz2TrueInt ≤ inst.B_relaxed`,
+   - `∀ col k, (Δz1Int col k).natAbs ≤ 24 * 2 ^ inst.riceK ∧ 2 * (Δz1Int col k).natAbs < P60`,
+   - `∀ r k, (Δz2TrueInt r k).natAbs ≤ inst.B_inf_relaxed ∧ 2 * inst.B_inf_relaxed < P60`,
+   - `A_term · Δz1 + Δz2_true = (c₁ - c₂) · T_true` and `A_term · xExt + eExt = T_true` in `R_60`,
+6. 3-ring constant-term tie equations `∑_col finDotF (tieCoeff t col) (xExt col) = rhs t`
+   directly on `xExt` + bijective `OnePreimage` non-constant tie hiding. -/
 theorem spliff_v03_linked_end_to_end_soundness (inst : Splf60V03LinkedInstance)
     (hv : Splf60V03LinkedVerified inst) :
     let zFold := prefold inst.γ inst.Z_b4
@@ -2546,14 +3064,19 @@ theorem spliff_v03_linked_end_to_end_soundness (inst : Splf60V03LinkedInstance)
     let δc : Fin 64 → Int := fun i => inst.c₁ i - inst.c₂ i
     let fDiff := intToRq P60 64 δc
     let uInv := invRq P60 3 ZETA16 fDiff
+    let Δz1Int : Fin inst.width → Fin 64 → Int :=
+      fun col k => inst.z1Int_1 col k - inst.z1Int_2 col k
     let Δz1 : Fin inst.width → R60 := fun col k => inst.z1_1 col k - inst.z1_2 col k
     let t0Shift : Fin inst.rank → Fin 64 → Int := fun r => mulPoly64Int δc (inst.T0_int r)
+    let Δz2TrueInt : Fin inst.rank → Fin 64 → Int :=
+      fun r k => (inst.z2Int_1 r k - inst.z2Int_2 r k) + t0Shift r k
     let Δz2_true : Fin inst.rank → R60 :=
       fun r k => (inst.z2_1 r k - inst.z2_2 r k) + intToRq P60 64 (t0Shift r) k
-    let xExt : Fin inst.width → R60 := fun col => mulRq P60 64 uInv (Δz1 col)
+    let xExt : Fin inst.width → R60 := inst.xExt
     let eExt : Fin inst.rank → R60 := fun r => mulRq P60 64 uInv (Δz2_true r)
-    -- (1) Global Booleanity of `W`
-    (∀ l m a, inst.W l m a = 0 ∨ inst.W l m a = 1) ∧
+    -- (1) Global Booleanity of `W` & exact centered recovery of `W` from `xExt`
+    ((∀ l m a, inst.W l m a = 0 ∨ inst.W l m a = 1) ∧
+     (∀ l m a, centeredF60 (xExt (inst.wCol l m a) (inst.wSlot l m a)) = inst.W l m a)) ∧
     -- (2) Strict `(V8)` one-hotness and `d = 1` Shout on `e` sliced from `W`
     (∃ y : Fin inst.N_lut,
       (inst.e y = 1 ∧ ∀ i, i ≠ y → inst.e i = 0) ∧
@@ -2563,12 +3086,20 @@ theorem spliff_v03_linked_end_to_end_soundness (inst : Splf60V03LinkedInstance)
      inst.cycles.Perm (List.range inst.T_cyc)) ∧
     -- (4) Exact zero-wrap `B4 -> PM60` integer quotient on linked `Z_b4 = W · Alpha`
     ((∀ l m, (inst.Z_b4 l m).natAbs ≤ 255) ∧
-     ∀ j : Fin 4096,
+     ∀ j : Fin (2 * inst.b4Rank * 256),
        (dFold j - cFold j).natAbs < P60 / 2 ∧
        dFold j - cFold j = inst.p j * inst.qClaim j ∧
        dFold j % inst.p j = cFold j) ∧
-    -- (5) SHUTTLE `CompressT` + `use_hint` 2-fork short opening & unit-cleared extraction of `T_true`
+    -- (5) `use_hint` (`riceK + 2`) 2-fork bounded relaxed short opening & unit-cleared extraction
     ((∀ r k, (t0Shift r k).natAbs ≤ 64 * (62 * 2 ^ 17)) ∧
+     l2Sq Δz1Int Δz2TrueInt ≤ inst.B_relaxed ∧
+     2 * inst.B_inf_relaxed < P60 ∧
+     (∀ col k, (Δz1Int col k).natAbs ≤ 24 * 2 ^ inst.riceK ∧
+       2 * (Δz1Int col k).natAbs < P60 ∧
+       intToRq P60 64 (Δz1Int col) k = Δz1 col k) ∧
+     (∀ r k, (Δz2TrueInt r k).natAbs ≤ inst.B_inf_relaxed ∧
+       2 * (Δz2TrueInt r k).natAbs < P60 ∧
+       intToRq P60 64 (Δz2TrueInt r) k = Δz2_true r k) ∧
      (∀ r : Fin inst.rank, ∀ k : Fin 64,
        dotR60 (inst.A_term r) Δz1 k + Δz2_true r k = mulRq P60 64 fDiff (inst.T_true r) k) ∧
      (mulRq P60 64 fDiff uInv = oneRq P60 64 ∧ mulRq P60 64 uInv fDiff = oneRq P60 64) ∧
@@ -2581,8 +3112,8 @@ theorem spliff_v03_linked_end_to_end_soundness (inst : Splf60V03LinkedInstance)
         (fun col acc => finDotF (inst.tieCoeff t col) (xExt col) + acc) (0 : F) = inst.rhs t ∧
       PositiveConeGram.Gadgets.OnePreimage (fun m : Spliff.ZK.LinearTail =>
         fun j : Fin 63 => Spliff.ZK.maskedTie (inst.tieRing t) m j.succ)) := by
-  intro zFold cFold dFold δc fDiff uInv Δz1 t0Shift Δz2_true xExt eExt
-  -- (1) Global Booleanity of `W` from `inst.blocks`
+  intro zFold cFold dFold δc fDiff uInv Δz1Int Δz1 t0Shift Δz2TrueInt Δz2_true xExt eExt
+  -- (1) Global Booleanity of `W` from `inst.blocks` + centered recovery from `xExt`
   have hblocks := (shared_gram_diagonal_iff inst.blocks).mp hv.gramDiag
   have hWbits : ∀ l m a, inst.W l m a = 0 ∨ inst.W l m a = 1 := by
     intro l m a
@@ -2593,6 +3124,14 @@ theorem spliff_v03_linked_end_to_end_soundness (inst : Splf60V03LinkedInstance)
     have hxMem : inst.W l m a ∈ ((List.finRange inst.M).map fun m' => inst.W l m' a) :=
       List.mem_map.mpr ⟨m, List.mem_finRange m, rfl⟩
     exact hblocks _ hcolMem _ hxMem
+  have hWrec : ∀ l m a, centeredF60 (xExt (inst.wCol l m a) (inst.wSlot l m a)) = inst.W l m a := by
+    intro l m a
+    change centeredF60 (inst.xExt (inst.wCol l m a) (inst.wSlot l m a)) = inst.W l m a
+    rw [hv.xExtBindsW l m a]
+    apply centeredF60_intToFq
+    rcases hWbits l m a with h0 | h1
+    · rw [h0]; decide
+    · rw [h1]; decide
   -- (2) `(V8)` one-hotness and `d = 1` Shout on `e` sliced from `W`
   have heBits : ∀ i, inst.e i = 0 ∨ inst.e i = 1 := fun i =>
     hWbits (inst.eTable i) (inst.eRow i) (inst.eCol i)
@@ -2634,7 +3173,7 @@ theorem spliff_v03_linked_end_to_end_soundness (inst : Splf60V03LinkedInstance)
     omega
   obtain ⟨_, Q, hQ⟩ := shared_b4_cross_table_prefold_sound hv.mBound inst.p hv.primes
     inst.A_b4 hv.aBound inst.Z_b4 hzBound inst.C_b4 hv.b4Commit inst.γ hv.gammaBound
-  have hb4 : ∀ j : Fin 4096,
+  have hb4 : ∀ j : Fin (2 * inst.b4Rank * 256),
       (dFold j - cFold j).natAbs < P60 / 2 ∧
       dFold j - cFold j = inst.p j * inst.qClaim j ∧
       dFold j % inst.p j = cFold j := by
@@ -2642,18 +3181,128 @@ theorem spliff_v03_linked_end_to_end_soundness (inst : Splf60V03LinkedInstance)
     obtain ⟨_, hdiff, _, hexact, hres, huniq⟩ := hQ j
     have hqEq : inst.qClaim j = Q j := (huniq (inst.qClaim j) (hv.qBound j)).2 (hv.pm60Congr j)
     exact ⟨hdiff, hqEq ▸ hexact, hres⟩
-  -- (5) Whiteout Mod-4 unit diff + SHUTTLE `CompressT` (`2^{18} T_1 + T_0`) + `use_hint` extraction
+  -- (5) Whiteout Mod-4 unit diff + explicit `use_hint` (`riceK + 2`) reconstruction + norm bounds
   obtain ⟨hδBnd, hfu, huf⟩ := mod4_lift_unit_diff inst.c₁ inst.c₂ hv.c1Bound hv.c2Bound hv.mod4Distinct
   have ht0ShiftBnd : ∀ r k, (t0Shift r k).natAbs ≤ 64 * (62 * 2 ^ 17) := fun r k =>
     mulPoly64Int_bound δc (inst.T0_int r) 62 (2 ^ 17) hδBnd (hv.t0Bound r) k
+  -- Squared-L2 bound `l2Sq Δz1Int Δz2TrueInt ≤ inst.B_relaxed`
+  have hl2Relaxed : l2Sq Δz1Int Δz2TrueInt ≤ inst.B_relaxed := by
+    have hdz1 : vecSq64 Δz1Int ≤ 2 * (vecSq64 inst.z1Int_1 + vecSq64 inst.z1Int_2) :=
+      vecSq64_sub_le inst.z1Int_1 inst.z1Int_2
+    have hdz2sub : vecSq64 (fun r k => inst.z2Int_1 r k - inst.z2Int_2 r k) ≤
+        2 * (vecSq64 inst.z2Int_1 + vecSq64 inst.z2Int_2) :=
+      vecSq64_sub_le inst.z2Int_1 inst.z2Int_2
+    have hdz2tot : vecSq64 Δz2TrueInt ≤
+        2 * (vecSq64 (fun r k => inst.z2Int_1 r k - inst.z2Int_2 r k) + vecSq64 t0Shift) :=
+      vecSq64_add_le (fun r k => inst.z2Int_1 r k - inst.z2Int_2 r k) t0Shift
+    have ht0Sq : vecSq64 t0Shift ≤
+        inst.rank * (64 * ((64 * (62 * 2 ^ 17)) * (64 * (62 * 2 ^ 17)))) :=
+      vecSq64_bound_const t0Shift (64 * (62 * 2 ^ 17)) ht0ShiftBnd
+    have hb1 := hv.l2Bound1
+    have hb2 := hv.l2Bound2
+    unfold l2Sq at hb1 hb2
+    unfold l2Sq Splf60V03LinkedInstance.B_relaxed
+    omega
+  -- Exact `< P60` non-wrap infinity bounds from `riceK ≤ 30` and `width + rank ≤ 410`
+  have hpowK : 2 ^ inst.riceK ≤ 2 ^ 30 := Nat.pow_le_pow_right (by decide) hv.riceKBound
+  have hBinfNoWrap : 2 * inst.B_inf_relaxed < P60 := by
+    unfold Splf60V03LinkedInstance.B_inf_relaxed P60
+    omega
+  have hintHomSub (a b : Fin 64 → Int) (k : Fin 64) :
+      intToRq P60 64 (fun j => a j - b j) k = intToRq P60 64 a k - intToRq P60 64 b k := by
+    obtain ⟨_, hAdd, hNeg, _⟩ := paper% intToFq_hom P60
+    change paper% intToFq P60 (a k - b k) = paper% intToFq P60 (a k) - paper% intToFq P60 (b k)
+    rw [Int.sub_eq_add_neg, hAdd, hNeg]
+    grind only
+  have hintHomAdd (a b : Fin 64 → Int) (k : Fin 64) :
+      intToRq P60 64 (fun j => a j + b j) k = intToRq P60 64 a k + intToRq P60 64 b k := by
+    obtain ⟨_, hAdd, _, _⟩ := paper% intToFq_hom P60
+    exact hAdd (a k) (b k)
+  have hΔz1Props : ∀ col k, (Δz1Int col k).natAbs ≤ 24 * 2 ^ inst.riceK ∧
+      2 * (Δz1Int col k).natAbs < P60 ∧
+      intToRq P60 64 (Δz1Int col) k = Δz1 col k := by
+    intro col k
+    have h1 := hv.z1InfBound1 col k
+    have h2 := hv.z1InfBound2 col k
+    have htri := Int.natAbs_sub_le (inst.z1Int_1 col k) (inst.z1Int_2 col k)
+    have hle : (Δz1Int col k).natAbs ≤ 24 * 2 ^ inst.riceK := by dsimp only [Δz1Int]; omega
+    have hlt : 2 * (Δz1Int col k).natAbs < P60 := by unfold P60; omega
+    exact ⟨hle, hlt, hintHomSub (inst.z1Int_1 col) (inst.z1Int_2 col) k⟩
+  have hz2CoordLe (z1 : Fin inst.width → Fin 64 → Int) (z2 : Fin inst.rank → Fin 64 → Int)
+      (hl2 : l2Sq z1 z2 ≤ inst.termNormBoundSq) (r : Fin inst.rank) (k : Fin 64) :
+      (z2 r k).natAbs ≤ 230 * 2 ^ inst.riceK := by
+    have hcsq : (z2 r k).natAbs * (z2 r k).natAbs ≤ vecSq64 z2 := coord_sq_le_vecSq64 z2 r k
+    have hleTot : vecSq64 z2 ≤ inst.termNormBoundSq := by
+      unfold l2Sq at hl2; omega
+    have hdim := hv.dimBound
+    have htermLe : inst.termNormBoundSq ≤ 52480 * (2 ^ inst.riceK * 2 ^ inst.riceK) := by
+      unfold Splf60V03LinkedInstance.termNormBoundSq
+      rw [Nat.two_mul inst.riceK, Nat.pow_add]
+      have h1 : 2 * (inst.width + inst.rank) * 64 ≤ 52480 := by omega
+      exact Nat.mul_le_mul_right _ h1
+    have hsqLt : (z2 r k).natAbs * (z2 r k).natAbs <
+        (230 * 2 ^ inst.riceK + 1) * (230 * 2 ^ inst.riceK + 1) := by
+      have h529 : 52480 * (2 ^ inst.riceK * 2 ^ inst.riceK) <
+          (230 * 2 ^ inst.riceK + 1) * (230 * 2 ^ inst.riceK + 1) := by
+        have hpos : 0 < 2 ^ inst.riceK := Nat.pow_pos (by decide)
+        have hexp : (230 * 2 ^ inst.riceK + 1) * (230 * 2 ^ inst.riceK + 1) =
+            52900 * (2 ^ inst.riceK * 2 ^ inst.riceK) + 460 * 2 ^ inst.riceK + 1 := by
+          grind only
+        rw [hexp]; omega
+      exact Nat.lt_of_le_of_lt (Nat.le_trans hcsq (Nat.le_trans hleTot htermLe)) h529
+    apply Classical.byContradiction
+    intro hgt
+    have hge : 230 * 2 ^ inst.riceK + 1 ≤ (z2 r k).natAbs := by omega
+    have := Nat.mul_le_mul hge hge
+    omega
+  have hΔz2Props : ∀ r k, (Δz2TrueInt r k).natAbs ≤ inst.B_inf_relaxed ∧
+      2 * (Δz2TrueInt r k).natAbs < P60 ∧
+      intToRq P60 64 (Δz2TrueInt r) k = Δz2_true r k := by
+    intro r k
+    have hz2_1 := hz2CoordLe inst.z1Int_1 inst.z2Int_1 hv.l2Bound1 r k
+    have hz2_2 := hz2CoordLe inst.z1Int_2 inst.z2Int_2 hv.l2Bound2 r k
+    have ht0 := ht0ShiftBnd r k
+    have htri1 := Int.natAbs_sub_le (inst.z2Int_1 r k) (inst.z2Int_2 r k)
+    have htri2 := Int.natAbs_add_le (inst.z2Int_1 r k - inst.z2Int_2 r k) (t0Shift r k)
+    have hle : (Δz2TrueInt r k).natAbs ≤ inst.B_inf_relaxed := by
+      dsimp only [Δz2TrueInt]; unfold Splf60V03LinkedInstance.B_inf_relaxed; omega
+    have hlt : 2 * (Δz2TrueInt r k).natAbs < P60 := Nat.lt_of_le_of_lt (Nat.mul_le_mul_left 2 hle) hBinfNoWrap
+    have hRq : intToRq P60 64 (Δz2TrueInt r) k = Δz2_true r k := by
+      dsimp only [Δz2TrueInt, Δz2_true]
+      rw [hintHomAdd (fun j => inst.z2Int_1 r j - inst.z2Int_2 r j) (t0Shift r) k,
+        hintHomSub (inst.z2Int_1 r) (inst.z2Int_2 r) k]
+      rfl
+    exact ⟨hle, hlt, hRq⟩
+  -- Derive `fork1` and `fork2` directly from `useHintResidual_spec` at drop `riceK + 2`
+  have hfork1 (r : Fin inst.rank) (k : Fin 64) :
+      dotR60 (inst.A_term r) inst.z1_1 k + inst.z2_1 r k =
+        ((inst.wHigh_1 r k * 2 ^ (inst.riceK + 2) : Nat) : F) +
+          mulRq P60 64 (intToRq P60 64 inst.c₁) (fun j => ((2 ^ 18 : Nat) : F) * inst.T1_term r j) k := by
+    have hu := (useHintResidual_spec (inst.riceK + 2) (inst.hintBase_1 r k) (inst.hintDelta_1 r k)).2
+    change dotR60 (inst.A_term r) inst.z1_1 k +
+        paper% intToFq P60 (useHintResidual (inst.riceK + 2) (inst.hintBase_1 r k) (inst.hintDelta_1 r k)) =
+      ((useHintHigh (inst.riceK + 2) (inst.hintBase_1 r k) (inst.hintDelta_1 r k) * 2 ^ (inst.riceK + 2) : Nat) : F) + _
+    unfold Splf60V03LinkedInstance.hintBase_1 at hu ⊢
+    grind only
+  have hfork2 (r : Fin inst.rank) (k : Fin 64) :
+      dotR60 (inst.A_term r) inst.z1_2 k + inst.z2_2 r k =
+        ((inst.wHigh_1 r k * 2 ^ (inst.riceK + 2) : Nat) : F) +
+          mulRq P60 64 (intToRq P60 64 inst.c₂) (fun j => ((2 ^ 18 : Nat) : F) * inst.T1_term r j) k := by
+    rw [hv.sameHigh r k]
+    have hu := (useHintResidual_spec (inst.riceK + 2) (inst.hintBase_2 r k) (inst.hintDelta_2 r k)).2
+    change dotR60 (inst.A_term r) inst.z1_2 k +
+        paper% intToFq P60 (useHintResidual (inst.riceK + 2) (inst.hintBase_2 r k) (inst.hintDelta_2 r k)) =
+      ((useHintHigh (inst.riceK + 2) (inst.hintBase_2 r k) (inst.hintDelta_2 r k) * 2 ^ (inst.riceK + 2) : Nat) : F) + _
+    unfold Splf60V03LinkedInstance.hintBase_2 at hu ⊢
+    grind only
   have hRelaxed : ∀ r : Fin inst.rank, ∀ k : Fin 64,
       dotR60 (inst.A_term r) Δz1 k + Δz2_true r k = mulRq P60 64 fDiff (inst.T_true r) k := by
     intro r k
     have hsub : dotR60 (inst.A_term r) Δz1 k + (inst.z2_1 r k - inst.z2_2 r k) =
         mulRq P60 64 fDiff (fun j => ((2 ^ 18 : Nat) : F) * inst.T1_term r j) k := by
       have hdot := congrFun (dotR60_sub (inst.A_term r) inst.z1_1 inst.z1_2) k
-      have hf1 := hv.fork1 r k
-      have hf2 := hv.fork2 r k
+      have hf1 := hfork1 r k
+      have hf2 := hfork2 r k
       have hmd := mulDiff inst.c₁ inst.c₂ (fun j => ((2 ^ 18 : Nat) : F) * inst.T1_term r j) k
       change dotR60 (inst.A_term r) Δz1 k =
         dotR60 (inst.A_term r) inst.z1_1 k - dotR60 (inst.A_term r) inst.z1_2 k at hdot
@@ -2675,6 +3324,8 @@ theorem spliff_v03_linked_end_to_end_soundness (inst : Splf60V03LinkedInstance)
     have hfun : (fun j => dotR60 (inst.A_term r) Δz1 j + Δz2_true r j) =
         mulRq P60 64 fDiff (inst.T_true r) := funext (hRelaxed r)
     have hmulU := congrArg (mulRq P60 64 uInv) hfun
+    change dotR60 (inst.A_term r) (fun col => mulRq P60 64 uInv (Δz1 col)) k +
+      mulRq P60 64 uInv (Δz2_true r) k = inst.T_true r k
     rw [mulRq_add_right, ← dotR60_scale, ← mulRq_assoc, huf, mulRq_one_left] at hmulU
     exact congrFun hmulU k
   -- (6) Tie extraction directly on `xExt`
@@ -2700,8 +3351,63 @@ theorem spliff_v03_linked_end_to_end_soundness (inst : Splf60V03LinkedInstance)
     have h0 := hv.tieConstant t
     rw [hct, ← htieEq, dotR60_adjoint_const_term] at h0
     exact h0
-  exact ⟨hWbits, ⟨y', hyOne, hy'Lookup⟩, ⟨hcarry, hcyc⟩, ⟨hzBound, hb4⟩,
-    ⟨ht0ShiftBnd, hRelaxed, ⟨hfu, huf⟩, hExt⟩, hTie⟩
+  exact ⟨⟨hWbits, hWrec⟩, ⟨y', hyOne, hy'Lookup⟩, ⟨hcarry, hcyc⟩, ⟨hzBound, hb4⟩,
+    ⟨ht0ShiftBnd, hl2Relaxed, hBinfNoWrap, hΔz1Props, hΔz2Props, hRelaxed, ⟨hfu, huf⟩, hExt⟩, hTie⟩
+
+/-- Named theorem `spliff_v03_bounded_aok_soundness` upgrading the linked end-to-end AoK
+soundness claim with explicit `use_hint` (`k + 2`) reconstruction, verifier response norm gates,
+and direct `xExt -> W` witness recovery (`lean-a.md` `#3`). -/
+theorem spliff_v03_bounded_aok_soundness (inst : Splf60V03LinkedInstance)
+    (hv : Splf60V03LinkedVerified inst) :
+    let zFold := prefold inst.γ inst.Z_b4
+    let cFold := fun j => (finSum fun l => inst.γ l * inst.C_b4 l j) % inst.p j
+    let dFold := fun j => finSum fun m => inst.A_b4 j m * zFold m
+    let δc : Fin 64 → Int := fun i => inst.c₁ i - inst.c₂ i
+    let fDiff := intToRq P60 64 δc
+    let uInv := invRq P60 3 ZETA16 fDiff
+    let Δz1Int : Fin inst.width → Fin 64 → Int :=
+      fun col k => inst.z1Int_1 col k - inst.z1Int_2 col k
+    let Δz1 : Fin inst.width → R60 := fun col k => inst.z1_1 col k - inst.z1_2 col k
+    let t0Shift : Fin inst.rank → Fin 64 → Int := fun r => mulPoly64Int δc (inst.T0_int r)
+    let Δz2TrueInt : Fin inst.rank → Fin 64 → Int :=
+      fun r k => (inst.z2Int_1 r k - inst.z2Int_2 r k) + t0Shift r k
+    let Δz2_true : Fin inst.rank → R60 :=
+      fun r k => (inst.z2_1 r k - inst.z2_2 r k) + intToRq P60 64 (t0Shift r) k
+    let xExt : Fin inst.width → R60 := inst.xExt
+    let eExt : Fin inst.rank → R60 := fun r => mulRq P60 64 uInv (Δz2_true r)
+    ((∀ l m a, inst.W l m a = 0 ∨ inst.W l m a = 1) ∧
+     (∀ l m a, centeredF60 (xExt (inst.wCol l m a) (inst.wSlot l m a)) = inst.W l m a)) ∧
+    (∃ y : Fin inst.N_lut,
+      (inst.e y = 1 ∧ ∀ i, i ≠ y → inst.e i = 0) ∧
+      ((List.finRange inst.N_lut).map (fun i => inst.lut i * inst.e i)).sum = inst.lut y) ∧
+    ((∃ c, CarryChain 8 inst.aByte inst.bByte inst.sByte c ∧ c 8 = inst.cOut) ∧
+     inst.cycles.Perm (List.range inst.T_cyc)) ∧
+    ((∀ l m, (inst.Z_b4 l m).natAbs ≤ 255) ∧
+     ∀ j : Fin (2 * inst.b4Rank * 256),
+       (dFold j - cFold j).natAbs < P60 / 2 ∧
+       dFold j - cFold j = inst.p j * inst.qClaim j ∧
+       dFold j % inst.p j = cFold j) ∧
+    ((∀ r k, (t0Shift r k).natAbs ≤ 64 * (62 * 2 ^ 17)) ∧
+     l2Sq Δz1Int Δz2TrueInt ≤ inst.B_relaxed ∧
+     2 * inst.B_inf_relaxed < P60 ∧
+     (∀ col k, (Δz1Int col k).natAbs ≤ 24 * 2 ^ inst.riceK ∧
+       2 * (Δz1Int col k).natAbs < P60 ∧
+       intToRq P60 64 (Δz1Int col) k = Δz1 col k) ∧
+     (∀ r k, (Δz2TrueInt r k).natAbs ≤ inst.B_inf_relaxed ∧
+       2 * (Δz2TrueInt r k).natAbs < P60 ∧
+       intToRq P60 64 (Δz2TrueInt r) k = Δz2_true r k) ∧
+     (∀ r : Fin inst.rank, ∀ k : Fin 64,
+       dotR60 (inst.A_term r) Δz1 k + Δz2_true r k = mulRq P60 64 fDiff (inst.T_true r) k) ∧
+     (mulRq P60 64 fDiff uInv = oneRq P60 64 ∧ mulRq P60 64 uInv fDiff = oneRq P60 64) ∧
+     (∀ r : Fin inst.rank, ∀ k : Fin 64,
+       dotR60 (inst.A_term r) xExt k + eExt r k = inst.T_true r k)) ∧
+    (∀ t : Fin 3,
+      dotR60 (fun col => adjointRq (inst.tieCoeff t col)) xExt = inst.tieRing t ∧
+      (List.finRange inst.width).foldr
+        (fun col acc => finDotF (inst.tieCoeff t col) (xExt col) + acc) (0 : F) = inst.rhs t ∧
+      PositiveConeGram.Gadgets.OnePreimage (fun m : Spliff.ZK.LinearTail =>
+        fun j : Fin 63 => Spliff.ZK.maskedTie (inst.tieRing t) m j.succ)) :=
+  spliff_v03_linked_end_to_end_soundness inst hv
 
 /-! ### 2. Spectral-Norm & `ℓ_2` Lyubashevsky–Seiler Unit Theorem in `R_60` -/
 

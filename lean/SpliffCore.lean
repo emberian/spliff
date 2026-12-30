@@ -222,18 +222,6 @@ open Lean Elab Command
   Spliff.Bus.fastRowCone_complete
   Spliff.Bus.evalRowFold_col_sound
   Spliff.Bus.logUp_zero_count_le
-  Spliff.ZK.libra_sumcheck_witness_indistinguishable
-  Spliff.ZK.libra_simulator_exact_bijection
-  Spliff.ZK.blindedCom_fold_homomorphic
-  Spliff.ZK.mlwe_uniform_pad_bijection
-  Spliff.ZK.shiftTerminalNonce_bijection
-  Spliff.ZK.production_rejection_regime_certified
-  Spliff.ZK.production_blinding_rank_certified
-  Spliff.ZK.full_zk_mlwe_libra_rejection_reduction
-  Spliff.ZK.mkRealZkView_zTail_linear_homomorphic
-  Spliff.ZK.concrete_zk_coin_bijection_roundtrip
-  Spliff.ZK.hyb1_sim_exact_filter_count_eq
-  Spliff.ZK.concrete_zk_simulator_mlwe_reduction
   Spliff.System.eval_coneWireLinExpr
   Spliff.System.evalCone_iff_linear_and_ports
   Spliff.System.inputs_zero_implies_witnessInputOnly
@@ -265,10 +253,40 @@ open Lean Elab Command
   Spliff.AdaptiveQrom.two_sided_rotation_linear_loss_bound
   Spliff.AdaptiveQrom.OneHot.selected_columns
   Spliff.AdaptiveQrom.chen_sparse_onehot_hash_collapsing_interface
+  Spliff.AdaptiveQrom.Splf60.e4Coins_spec
+  Spliff.AdaptiveQrom.Splf60.slot8Coins_spec
+  Spliff.AdaptiveQrom.Splf60.unrestrictedBinding_implies_collision
+  Spliff.AdaptiveQrom.Splf60.unrestrictedBinding_false_of_noRational
+  Spliff.AdaptiveQrom.Splf60.splf60_unrestricted_adaptive_qrom_soundness
+  Spliff.AdaptiveQrom.Splf60.splf60_no_rational_opening_pure_statistical
+  Spliff.AdaptiveQrom.Splf60.splf60_collapsing_adaptive_qrom_soundness
+  Spliff.AdaptiveQrom.Splf60.splf60_slot8_unrestricted_adaptive_qrom_soundness
+  Spliff.AdaptiveQrom.Splf60.splf60_e4_unrestricted_adaptive_qrom_soundness
+  Spliff.AdaptiveQrom.Splf60.splf60_slot8_q64_sumcheck_tail_lt_2neg348
+  Spliff.AdaptiveQrom.Splf60.splf60_e4_q54_sumcheck_tail_lt_2neg128
+  Spliff.AdaptiveQrom.Splf60.splf60_slot8_q64_full_qrom_loss_lt_2neg128
+  Spliff.AdaptiveQrom.Splf60.splf60_slot8_q64_rat_bound_lt_2neg128
   Spliff.ZK.whiteout_mod4_challenge_unit_in_R60
   Spliff.ZK.linear_tie_zero_ct_mask_hides_nonconstant
   Spliff.ZK.stat_lhl_v4_all_255_slot_characters_bound
   Spliff.ZK.whiteout_mod4_irs_zero_tv_simulation
+  Spliff.ZK.linear_tie_limb_mask_hides_nonconstant
+  Spliff.ZK.V4.stat_limb_sum_exactly_uniform
+  Spliff.ZK.V4.compact_limb_sum_exactly_uniform
+  Spliff.ZK.V4.digits15_bijection
+  Spliff.ZK.V4.statLimbs_injective
+  Spliff.ZK.V4.statLimbs_surjective
+  Spliff.ZK.V4.tied_support_size
+  Spliff.ZK.V4.tied_projection_entropy
+  Spliff.ZK.V4.weighted_hiding_of_budget
+  Spliff.ZK.V4.statistical_hiding_of_budget
+  Spliff.ZK.V4.pm60_statistical_hiding
+  Spliff.ZK.LibraSlot.masked_sumcheck_pad_bijection
+  Spliff.ZK.LibraSlot.masked_sumcheck_exact_zero_knowledge
+  Spliff.ZK.LibraSlot.half_P60
+  Spliff.ZK.LibraSlot.slot8_masked_sumcheck
+  Spliff.ZK.LibraSlot.e4_masked_sumcheck
+  Spliff.ZK.full_zk_mlwe_libra_rejection_reduction
   Spliff.SingleRingZeroBridge.p60_prime
   Spliff.SingleRingZeroBridge.zeta16_order
   Spliff.SingleRingZeroBridge.p60_eight_slot_splitting
@@ -288,6 +306,16 @@ open Lean Elab Command
   Spliff.InteractiveRewinding.runBuniqWald_calls_le
   Spliff.InteractiveRewinding.wald_repeat_until_complete_linear_uniqueness
   Spliff.InteractiveRewinding.theorem3_wald_linear_knowledge_soundness
+  Spliff.InteractiveRewinding.evalOracleReply_calls_eq_opExpectedCalls
+  Spliff.InteractiveRewinding.opExpectedCalls_bind
+  Spliff.InteractiveRewinding.resampleRowProg_support
+  Spliff.InteractiveRewinding.resampleRowProg_halting_law_and_calls
+  Spliff.InteractiveRewinding.resampleRowsProg_halting_law_and_calls
+  Spliff.InteractiveRewinding.attemptProg_calls_and_law
+  Spliff.InteractiveRewinding.repeatCompleteProg_halting_law_and_calls
+  Spliff.InteractiveRewinding.op_runners_calls_le
+  Spliff.InteractiveRewinding.extractorOp_sound
+  Spliff.InteractiveRewinding.theorem3_operational_wald_linear_knowledge_soundness
   Spliff.UnifiedProtocol.z_onehot_linear_iff
   Spliff.UnifiedProtocol.virtual_byte_carry_add64_iff
   Spliff.UnifiedProtocol.b4_to_pm60_nowrap_sound
@@ -305,6 +333,10 @@ open Lean Elab Command
   Spliff.UnifiedProtocol.gram_offdiag_disjoint_iff
   Spliff.UnifiedProtocol.gram_offdiag_le_iff
   Spliff.UnifiedProtocol.gram_offdiag_and_iff
+  Spliff.UnifiedProtocol.off_diag_chain_column_equality_iff
+  Spliff.UnifiedProtocol.off_diag_chain_weighted_form
+  Spliff.UnifiedProtocol.off_diag_chain_shift_invariant
+  Spliff.UnifiedProtocol.off_diag_chain_no_wrap_mod_p60
   Spliff.UnifiedProtocol.nonsym_cross_block_bilin_bound
   Spliff.UnifiedProtocol.nonsym_gram_fold_kernel_bound
   Spliff.UnifiedProtocol.negacyclic_adjoint_constant_term
@@ -338,11 +370,19 @@ open Lean Elab Command
   Spliff.ConfidenceTheorems.bin1_256_clt_free_lower_tail
   Spliff.ConfidenceTheorems.b4_wald_rank_reduction_sound
   Spliff.ConfidenceTheorems.sequential_kernel_tv_bound
+  Spliff.ConfidenceTheorems.whiteout_mod4_irs_subMarkov_simulation
+  Spliff.ConfidenceTheorems.whiteout_step_acceptance_mass
+  Spliff.ConfidenceTheorems.whiteout_attempt_acceptance_mass
+  Spliff.ConfidenceTheorems.whiteout_truncated_chain_tv
   Spliff.ConfidenceTheorems.finite_precision_irs_tv_bound
   Spliff.ConfidenceTheorems.encodeOp_prefix_free
   Spliff.ConfidenceTheorems.framed_transcript_injective
   Spliff.ConfidenceTheorems.certified_v03_profiles_budget
   Spliff.ConfidenceTheorems.tensor_bin1_fractional_clearing
+  Spliff.ConfidenceTheorems.tensor_bin1_deployed_margin
+  Spliff.ConfidenceTheorems.deployed_b4_and_pm60_strict_radii_certified
+  Spliff.ConfidenceTheorems.b4_rank6_unconditioned_radii
+  Spliff.ConfidenceTheorems.closed_world_k1024_tau18_lt_2neg133
   Spliff.Recursion.folded_row_nowrap
   Spliff.Recursion.recursion_stage_row_nowrap
   Spliff.Recursion.residue_sound_complete
@@ -370,13 +410,29 @@ open Lean Elab Command
   Spliff.Recursion.treeBudget_arithmetic
   Spliff.Recursion.chain_conditional_extraction
   Spliff.Recursion.chainBudget_arithmetic
+  Spliff.Recursion.treeBudget_union_bound
+  Spliff.Recursion.chainBudget_union_bound
   Spliff.CoSpliff.rep3_local_gram_decomposition
   Spliff.CoSpliff.rep3_zero_sum_mask_perfect_privacy
   Spliff.CoSpliff.rep3_any_party_corruption_privacy
   Spliff.CoSpliff.rep3_column_fold_commutes
   Spliff.CoSpliff.rep3_quadratic_round_poly_decomposition
   Spliff.CoSpliff.rep3_quadratic_round_poly_SlotE_and_Fp3
-  Spliff.CoSpliff.cospliff_abort_free_lhl_opening_completeness
+  Spliff.CoSpliff.cospliff_response_reconstruction
+  Spliff.CoSpliff.rep3_gram_difference_packet_is_tape_only
+  Spliff.CoSpliff.rep3_gram_difference_packets_sum_to_zero
+  Spliff.CoSpliff.box_rejection_exact
+  Spliff.CoSpliff.acceptingMasks_eq
+  Spliff.CoSpliff.limbs_recombine
+  Spliff.CoSpliff.three_party_pad_hides
+  Spliff.CoSpliff.rejection_accepted_mass
+  Spliff.CoSpliff.rejection_exact_on_unclamped
+  Spliff.CoSpliff.cospliff_public_transcript_witness_independent
+  Spliff.CoSpliff.cospliff_tag5_parameters
+  Spliff.CoSpliff.Tag5.budgets
+  Spliff.CoSpliff.Tag5.labels_le
+  Spliff.CoSpliff.Tag5.SlotCollision.aggregate
+  Spliff.CoSpliff.cospliff_rejected_attempt_and_root_lhl_hiding
   Spliff.CoSpliff.stat_lhl_two_col_92_all_255_subsets_bound
   Spliff.CoSpliff.two_col_92_pm60_statistical_hiding
   Spliff.Circuits.sha256Compact_certified
@@ -405,6 +461,9 @@ open Lean Elab Command
   Spliff.Srel.checkForwardSatisfiesMatrix_sem_iff
   Spliff.Srel.checkForwardSatisfiesMatrix_iff
   Spliff.Srel.Build.choose_correct
+  Spliff.Srel.Emit.Plan.encode_correct
+  Spliff.Srel.Emit.emitted_bundle_correct
+  Spliff.Srel.Emit.emitted_table_forward_satisfies_matrix
   Spliff.Srel.Vm.chunks_layout
   Spliff.Srel.Vm.vm_not_forward_iff_matrix
   Spliff.Srel.Vm.vm_and_forward_iff_matrix

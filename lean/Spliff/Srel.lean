@@ -426,27 +426,202 @@ private def zeroPermutation : Array Nat := #[
   0x940c7922ae3a2614, 0x1841f924a2c509e4, 0x16f53526e70465c2, 0x75f644e97f30a13b,
   0xeaf1ff7b5ceca249]
 
-private def checkKeccak (t : TableSpec) (hw : HotwireLinkSpec) (out : Array Wire) : IO Unit := do
-  let some link := hw.regions[0]? | throw (IO.userError "missing Keccak region")
+/-! ### Certified emission
+
+A case supplies public ties and hints to the *same table* that will be
+encoded. Include a negative test for each case, changing a public bit,
+an address selector, or a fixed opcode bit. These are local executions.
+In particular the VM rows do not assert that the guest trace is valid. -/
+
+structure Example where
+  pub : Array Bool
+  hints : Array Bool
+  deriving Inhabited
+
+private def Example.mutate (e : Example) (t : TableSpec) : Example :=
+  if !e.pub.isEmpty then {e with pub := e.pub.set! 0 (!e.pub[0]!)}
+  else
+    let i := (t.onehotChunks[0]?.map (·.baseWire - 2)).getD 0
+    {e with hints := e.hints.set! i (!e.hints[i]!)}
+
+private def Example.test (t : TableSpec) (e : Example) : Bool :=
+  let bad := e.mutate t
+  checkForwardSatisfiesMatrix t e.pub e.hints &&
+    !checkForwardSatisfiesMatrix t bad.pub bad.hints
+
+/-- A positive execution and a refuted mutation. The witness satisfies
+the integer interpretation of each emitted row, including weighted rows. -/
+def Satisfies (t : TableSpec) (e : Example) : Prop :=
+  checkForwardSatisfiesMatrix t e.pub e.hints = true ∧
+  checkForwardSatisfiesMatrix t (e.mutate t).pub (e.mutate t).hints = false ∧
+  ∃ w, runForward t e.pub e.hints = some w ∧
+    w.size = t.numWires ∧ w[0]! = false ∧ w[1]! = true ∧
+    (∀ i, i < e.pub.size → w[2+i]! = e.pub[i]!) ∧
+    (∀ i (h : i < t.onehotChunks.size), OneHotAt w t.onehotChunks[i]) ∧
+    (∀ i (h : i < t.constraints.size), RowSatisfied w t.constraints[i])
+
+structure Plan where
+  bundle : SrelBundle
+  cases : TableSpec → List Example
+
+def Plan.check (p : Plan) : Bool :=
+  !p.bundle.tables.isEmpty && p.bundle.tables.all fun t =>
+    let es := p.cases t
+    !t.constraints.isEmpty && !es.isEmpty && es.all (Example.test t)
+
+def Plan.encode (p : Plan) : Option ByteArray :=
+  if p.check then checkedEncode p.bundle else none
+
+def Plan.Correct (p : Plan) (bytes : ByteArray) : Prop :=
+  decodeSrel bytes = some p.bundle ∧ p.bundle.WellFormed ∧
+  p.bundle.tables.isEmpty = false ∧
+  ∀ t ∈ p.bundle.tables, t.constraints.isEmpty = false ∧
+    (p.cases t).isEmpty = false ∧ ∀ e ∈ p.cases t, Satisfies t e
+
+theorem Plan.encode_correct {p : Plan} {bytes : ByteArray} (h : p.encode = some bytes) :
+    p.Correct bytes := by
+  unfold Plan.encode at h
+  split at h
+  · rename_i checked
+    have dec := (checkedEncode_roundtrip h).2
+    obtain ⟨hne, tables⟩ := Bool.and_eq_true_iff.mp checked
+    refine ⟨dec, (encodeSrel_decodeSrel dec).2, (by simpa using hne), ?_⟩
+    rw [Array.all_eq_true] at tables
+    intro t ht
+    obtain ⟨i, hi, rfl⟩ := Array.mem_iff_getElem.mp ht
+    have row := tables i hi
+    simp only [Bool.and_eq_true, Bool.not_eq_true', List.all_eq_true] at row
+    refine ⟨row.1.1, row.1.2, ?_⟩
+    intro e he
+    have pass := row.2 e he
+    simp only [Example.test, Bool.and_eq_true, Bool.not_eq_true'] at pass
+    exact ⟨pass.1, pass.2, (checkForwardSatisfiesMatrix_sem_iff _ _ _).mp pass.1⟩
+  · contradiction
+
+private def hashPlan (name : String) (t : TableSpec) (model : (Nat → Bool) → Array Nat)
+    (kat : Nat → Bool) (answer : Array Nat) : Plan :=
+  let extra : List (Nat → Bool) := [(shaShape "").sample, fun _ => false,
+    fun _ => true, fun i => i % 7 < 3]
+  let mk := fun input digest => Example.mk (bits 256 (unpack digest 32)) (bits 768 input)
+  ⟨{name, tables := #[t]}, fun _ => mk kat answer :: extra.map fun x => mk x (model x)⟩
+
+/-- Local ISA row with PC = 0x10000, zero immediate and zero source
+registers except for the JALR target or the upper half of a memory word.
+The exit row supplies the pinned digest and a zero return register. -/
+private def vmExample (t : TableSpec) : Example := Id.run do
+  if !t.onehotChunks.isEmpty then return ⟨#[], Vm.smokeHints t⟩
+  if t.name == "exit" then
+    let digest := #[0x241a51831a2ec40f,0x57af8dc2efbf8dab,0x8e249ad33d2032e6,0xd98250da66a4d7d9]
+    return ⟨bits 256 (unpack digest 64) ++ bits 2368 (· == 16), bits 9 (fun _ => false)⟩
+  let hex := fun n => ("0123456789abcdef".toList[n%16]!).toString
+  for op in [0x003,0x013,0x017,0x01b,0x023,0x033,0x037,0x067,0x093,0x0e3,0x103,0x123,
+             0x183,0x1a3,0x233,0x29b,0x333,0x3b3] do
+    for offset in [0,4] do
+      if t.name == s!"isa_{hex (op/256)}{hex (op/16)}{hex op}_{offset}" then
+        let x := if op == 0x67 then 65536 else offset
+        let z := if op == 0x67 then 65540 else if op == 0x17 then 65536 else 0
+        let h := bits t.numHints fun i =>
+          if i < 12 then op.testBit i
+          else if 50 ≤ i && i < 114 then x.testBit (i-50)
+          else if 184 ≤ i && i < 248 then z.testBit (i-184)
+          else i == 257 && op != 0x67
+        return ⟨#[], h⟩
+  return ⟨#[], #[]⟩
+
+private def keccakCases (t : TableSpec) (hw : HotwireLinkSpec) (out : Array Wire) : Except String (List Example) := do
+  let some link := hw.regions[0]? | throw "missing Keccak region"
   let zero := Array.replicate 1600 false
+  let mut rows := #[]
   let mut state := zero
   let mut prev := zero ++ bits 24 (· == 0)
   for r in [:24] do
     let head := state ++ bits 24 (· == r)
     let ptr := bits 4 (· == r%4) ++ bits 4 (· == r/4%4) ++ bits 2 (· == r/16)
-    let some w := runForward t zero (head ++ zero ++ ptr) | throw (IO.userError "Keccak schedule")
+    let some w := runForward t zero (head ++ zero ++ ptr) | throw "Keccak schedule"
     state := out.map fun i => w[i]!
     let pub := if r == 23 then bits 1600 (unpack zeroPermutation 64) else zero
     let hints := head ++ state ++ ptr
-    check t pub hints
-    let some actual := runForward t pub hints | throw (IO.userError "Keccak row")
-    require (prev == link.startWires.map (fun i => actual[i]!)) s!"Keccak link {r}"
+    rows := rows.push (Example.mk pub hints)
+    let some actual := runForward t pub hints | throw "Keccak row"
+    unless prev == link.startWires.map (fun i => actual[i]!) do throw s!"Keccak link {r}"
     prev := link.endWires.map fun i => actual[i]!
-  require (prev == zero ++ bits 24 (· == 0)) "Keccak cycle closure"
+  unless prev == zero ++ bits 24 (· == 0) do throw "Keccak cycle closure"
+  return rows.toList
+
+inductive Generator where
+  | sha256 | blake3 | simon128 | keccak | rv64im (guest : ByteArray)
+
+def prepare : Generator → Except String Plan
+  | .sha256 => .ok (hashPlan "sha256" Weighted.sha256 sha256CompactReference
+      (shaShape "abc").sample abc)
+  | .blake3 => .ok (hashPlan "blake3" Weighted.blake3 blake3Reference blake3KatInput blake3KatHash)
+  | .simon128 => do
+    let d := ConeDesc.ofMachine "simon128" (simonRun plain).2
+    let t ← Build.lower d.key d
+    return ⟨{name := "simon128", tables := #[t]}, fun _ =>
+      [⟨bits (64*cipher.size) (unpack cipher 64), bits d.inputs plain⟩]⟩
+  | .keccak => do
+    let (s,out) := Build.keccak
+    let some t := s.tables[0]? | throw "missing Keccak table"
+    let some hw := s.hotwire | throw "missing Keccak links"
+    let rows ← keccakCases t hw out
+    return ⟨s, fun _ => rows⟩
+  | .rv64im code => do
+    let some vm := Vm.rv64im code | throw "bad RV64IM image"
+    return ⟨vm, fun t => [vmExample t]⟩
+
+/-- The only path from a core generator to the file writer. -/
+def generate (g : Generator) : Except String (Plan × ByteArray) :=
+  match prepare g with
+  | .error err => .error err
+  | .ok p =>
+    match p.encode with
+    | none => .error s!"{p.bundle.name}: encoding or matrix check failed"
+    | some bytes => .ok (p, bytes)
+
+/-- For all five generators, including any supplied guest, successful
+generation gives a well-formed decoded bundle and nonempty forward
+executions satisfying every table. This does not quantify over arbitrary
+hints or prove functional equivalence to the hash or ISA specification. -/
+theorem emitted_bundle_correct (g : Generator) {p : Plan} {bytes : ByteArray}
+    (h : generate g = .ok (p, bytes)) :
+    prepare g = .ok p ∧ p.Correct bytes := by
+  unfold generate at h
+  split at h
+  · contradiction
+  · rename_i plan hp
+    split at h
+    · contradiction
+    · rename_i bs he
+      cases h
+      exact ⟨hp, Plan.encode_correct he⟩
+
+/-- A consumer decoding emitted bytes obtains a well-formed bundle.
+Every table, including ISA kernels with no address selectors, has a
+valid schedule and at least one satisfying execution of the right arity. -/
+theorem emitted_table_forward_satisfies_matrix (g : Generator) {p : Plan}
+    {bytes : ByteArray} (h : generate g = .ok (p, bytes)) :
+    ∃ s : SrelBundle, decodeSrel bytes = some s ∧ s.WellFormed ∧ s.tables.isEmpty = false ∧
+      ∀ t ∈ s.tables, checkSchedule t = true ∧
+        ∃ pub hints : Array Bool, pub.size = t.publicTies ∧ hints.size = t.numHints ∧
+          checkForwardSatisfiesMatrix t pub hints = true := by
+  obtain ⟨_, dec, wf, ne, tables⟩ := emitted_bundle_correct g h
+  refine ⟨p.bundle, dec, wf, ne, ?_⟩
+  intro t ht
+  obtain ⟨_, present, tested⟩ := tables t ht
+  cases casesEq : p.cases t with
+  | nil => rw [casesEq] at present; contradiction
+  | cons e es =>
+    have pass := tested e (by rw [casesEq]; exact .head _)
+    obtain ⟨w, hw, _⟩ := pass.2.2
+    obtain ⟨pub, hints, schedule, _⟩ := runForward_invariants hw
+    exact ⟨schedule, e.pub, e.hints, pub, hints, pass.1⟩
 
 private def write (dir : System.FilePath) (kernels : Option System.FilePath)
-    (s : SrelBundle) (stem := s.name) : IO Unit := do
-  let some bytes := checkedEncode s | throw (IO.userError s!"{s.name}: round trip")
+    (g : Generator) : IO Unit := do
+  let (plan,bytes) ← IO.ofExcept (generate g)
+  let s := plan.bundle
+  let stem := match g with | .rv64im _ => "rv64im" | _ => s.name
   IO.FS.writeBinFile (dir / (stem ++ ".srel")) bytes
   for t in s.tables do
     IO.println s!"{s.name}/{t.name}: {t.numWires} wires, {t.constraints.size} equations, {t.onehotChunks.size} one-hot chunks"
@@ -455,14 +630,6 @@ private def write (dir : System.FilePath) (kernels : Option System.FilePath)
           ("metal",emitMetal),("comp",emitGlsl)] do
         let some code := gen t | throw (IO.userError s!"{t.name}: code generation")
         IO.FS.writeFile (dst / (t.name ++ "." ++ ext)) code
-
-private def circuit (dir : System.FilePath) (kernels : Option System.FilePath)
-    (name : String) (d : ConeDesc) (width : Nat)
-    (cases : List ((Nat → Bool) × Array Nat)) : IO Unit := do
-  let t ← IO.ofExcept (Build.lower d.key d)
-  for (input,expected) in cases do
-    check t (bits (width*expected.size) (unpack expected width)) (bits d.inputs input)
-  write dir kernels {name, tables := #[t]}
 
 private def selfTest : IO Unit := do
   let t : TableSpec := {
@@ -509,29 +676,18 @@ def run (dir : System.FilePath) (kernels : Option System.FilePath) : IO Unit := 
   selfTest
   IO.FS.createDirAll dir
   if let some path := kernels then IO.FS.createDirAll path
-  let emit := circuit dir kernels
-  for (name,t,model,kat,answer) in
-      [("sha256",Weighted.sha256,sha256CompactReference,(shaShape "abc").sample,abc),
-       ("blake3",Weighted.blake3,blake3Reference,blake3KatInput,blake3KatHash)] do
-    check t (bits 256 (unpack answer 32)) (bits 768 kat)
-    for input in [(shaShape "").sample,fun _ => false,fun _ => true,fun i => i % 7 < 3] do
-      check t (bits 256 (unpack (model input) 32)) (bits 768 input)
-    write dir kernels {name, tables := #[t]}
-  emit "simon128" (ConeDesc.ofMachine "simon128" (simonRun plain).2) 64 [(plain,cipher)]
+  let emit := write dir kernels
+  emit .sha256
+  emit .blake3
+  emit .simon128
   let input := unpack #[0xffffffffffffffff,0x123456789abcdef,0x7777777777777777] 64
   -- Retain the certified mul-add-xor regression independently of the guest.
   let alu ← IO.ofExcept (Build.lower rvKey (ConeDesc.ofMachine rvKey (rvRun input).2))
   check alu (bits 64 (unpack #[0x7777776864606467] 64)) (bits 192 input)
   check alu (bits 64 (unpack #[rvReference 5 7 11] 64)) (bits 192 (unpack #[5,7,11] 64))
   let code ← IO.FS.readBinFile "../crates/spliff-apps/guest/sha256_guest.bin"
-  let some vm := Vm.rv64im code | throw (IO.userError "bad RV64IM image")
-  require (Vm.checkTables vm) "RV64IM schedule or address row"
-  write dir kernels vm "rv64im"
-  let (s,out) := Build.keccak
-  let some t := s.tables[0]? | throw (IO.userError "missing Keccak table")
-  let some hw := s.hotwire | throw (IO.userError "missing Keccak links")
-  checkKeccak t hw out
-  write dir kernels s
+  emit (.rv64im code)
+  emit .keccak
   let path := (← IO.FS.realPath dir) / "osaka_evm.srel"
   for args in [#["build","ZkEvm"],#["env","lean","--run","EmitOsakaSrel.lean",path.toString]] do
     let child ← IO.Process.spawn {cmd := "lake", args, cwd := some "../apps/evm-block/lean"}

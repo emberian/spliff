@@ -31,8 +31,8 @@ grief-repellent accountable `(t, N)` blind delegation (`0 sorry`, `0` custom axi
    the `Bin_1` projection threshold, with unconditional `> 40/41` single-salt pass rate and
    `< (1/41)^T` geometric retry decay (`< 2^{-128}` at `T = 24`).
 3. **`spliff_zero_knowledge_simulator_hiding`**:
-   Libra and terminal bijections, homomorphic commitment folding, a box abort bound
-   and a hybrid advantage bound under the supplied equality of transcript counts.
+   Libra and terminal bijections, homomorphic commitment folding and a box abort bound,
+   for the earlier `Fp3` box-rejection design (not the PM60 prover).
 4. **`spliff_logup_eval_rows_state_machine_soundness`**:
    Multi-table VM transition soundness composing `Gates.memCheck_cone_no_teleport_iff` sorted
    address-monotonic scans, `Bus.evalRowFold_col_sound` `Fp3` Evaluation-Row authentication, and
@@ -2005,12 +2005,12 @@ def runSimZK {q : Int} (nRows d : Nat)
     termEvalR := maskTerminalEval 0 etaR
     zTail := simulateZ R_box }
 
-/-- The simulator combines Libra and terminal bijections with a box-masked
-    response. The shift bound is coordinatewise. The width and scalar checks
-    provide neither a matrix rank proof nor a Gaussian tail estimate.
-    For arbitrary transcript functions the advantage comparison requires
-    equality of the hybrid and simulator counts. See
-    `ZK.concrete_zk_simulator_mlwe_reduction` for the concrete box view. -/
+/-- The simulator of the earlier `Fp3` box-rejection design: Libra and terminal
+    bijections with a box-masked response. This is not the PM60 prover. The shift
+    bound is coordinatewise. The width and scalar checks provide neither a matrix
+    rank proof nor a Gaussian tail estimate. No distinguishing advantage is
+    bounded here: `ZK.concrete_zk_simulator_mlwe_reduction` does that for the
+    concrete box view. -/
 theorem spliff_zero_knowledge_simulator_hiding
     {q : Int} (hq : 0 < q) (nRows M M_blind d : Nat)
     (hRank : CertifiedSurjectiveBlindingRank nRows M_blind) (hd : 0 < d)
@@ -2019,14 +2019,7 @@ theorem spliff_zero_knowledge_simulator_hiding
     (termL termR : Fp3)
     (tau K bMask bShift sigma : Nat) (hRej : CertifiedRejectionRegime bShift sigma bMask)
     (Alpha : Mat) (W0 : Nat → Vec) (Z_acc : Nat → Vec)
-    (hShift0 : InBoxMat M tau (bShift : Int) (fun j i => sumR K (fun a => W0 a i * Alpha a j)))
-    (hInt : InBoxMat M tau ((bMask : Int) - (bShift : Int)) Z_acc)
-    {Coin View : Type} (coins : List Coin) (hPos : 0 < coins.length)
-    (realTranscript hybMlweTranscript simTranscript : Coin → View)
-    (hSimEqHyb : ∀ D : View → Bool,
-      (coins.filter (fun c => D (hybMlweTranscript c))).length =
-      (coins.filter (fun c => D (simTranscript c))).length)
-    (D : View → Bool) :
+    (hShift0 : InBoxMat M tau (bShift : Int) (fun j i => sumR K (fun a => W0 a i * Alpha a j))) :
     let phiPad := fun (u : Fin nRows → Residue q) (r : Fin nRows) =>
       padResidue hq (ip M (A r.val) w) (u r)
     let phiLibra := shiftLibraMask d wit (zeroWitnessTranscript d)
@@ -2049,21 +2042,21 @@ theorem spliff_zero_knowledge_simulator_hiding
        maskTerminalEval termL etaL = simOut.termEvalL ∧
        maskTerminalEval termR etaR = simOut.termEvalR ∧
        (∀ j < tau, ∀ i < M, simOut.zTail j i = Z_acc j i)) ∧
-    -- (3) Exterior abort fraction bound + tight computational MLWE advantage bound:
+    -- (3) Exterior abort fraction bound:
     (Frac.ofDiv (countMatMaskOutsideInterior M tau bMask bShift
         (fun j i => sumR K (fun a => W0 a i * Alpha a j))) ((2 * bMask + 1) ^ (M * tau)) ≤
-      Frac.ofDiv (M * tau * (2 * bShift)) (2 * bMask + 1)) ∧
-    distAdv coins realTranscript simTranscript D ≤ distAdv coins realTranscript hybMlweTranscript D := by
-  have hFull := full_zk_mlwe_libra_rejection_reduction hq nRows M M_blind d hRank hd
-    A w rs wit hv termL termR tau K bMask bShift sigma hRej Alpha W0 Z_acc hShift0 hInt
-    coins hPos realTranscript hybMlweTranscript simTranscript hSimEqHyb D
-  obtain ⟨hRk, hPad, ⟨hLibOne, hLibEq⟩, ⟨hTLOne, hTLEq⟩, ⟨hTROne, hTREq⟩, _, hAdv⟩ := hFull
+      Frac.ofDiv (M * tau * (2 * bShift)) (2 * bMask + 1)) := by
+  have hRk : nRows < M_blind := hRank
+  have hPad := mlwe_uniform_pad_bijection hq nRows M A w
+  obtain ⟨hLibOne, hLibEq⟩ := libra_simulator_exact_bijection d hd rs wit hv
+  obtain ⟨hTLOne, hTLEq⟩ := shiftTerminalNonce_bijection termL 0
+  obtain ⟨hTROne, hTREq⟩ := shiftTerminalNonce_bijection termR 0
   have hAbort := (hvzk_box_mask_tv_bound M tau bMask bShift
     (fun j i => sumR K (fun a => W0 a i * Alpha a j)) hRej.2 hShift0).2
   refine ⟨⟨hRk, fun j row => blindedCom_fold_homomorphic q.toNat M M_blind K A A_blind W_mat R_blind α_mat j row⟩,
     ⟨hPad, hLibOne, hTLOne, hTROne, fun u m etaL etaR =>
       ⟨rfl, hLibEq m, hTLEq etaL, hTREq etaR, fun _ _ _ _ => rfl⟩⟩,
-    hAbort, hAdv⟩
+    hAbort⟩
 
 /-! ## 5. Theorem 4 — Multi-Table State-Machine Soundness via `MemCheck` + `Fp3` LogUp + Evaluation Rows -/
 

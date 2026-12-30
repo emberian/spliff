@@ -210,7 +210,7 @@ private theorem finSum_mul_bound {n : Nat} (a b : Fin n → Int) (B : Nat)
     omega
 
 /-- **Law 2 (`v8_row_independent_headroom_vs_v7_row_ceiling`)**:
-For ANY table height `N : Nat` (arbitrarily large), any chunk bit-width `w ≤ 16`,
+The table height does not enter this row bound. For any chunk bit-width `w ≤ 16`,
 any column count `K ≤ 1024`, and any fold alphabet bound `B_alpha ≤ 127`:
 1. Placing a width-`w` one-hot or linear port check `O_r W = U_r`
    (`||O_r||_1 + |U_r| ≤ 2^w + 1`) into `(V8)` yields folded integer residual
@@ -221,7 +221,7 @@ any column count `K ≤ 1024`, and any fold alphabet bound `B_alpha ≤ 127`:
    `128 * (w + logN)` wire bytes for `d ≥ 2` Shout), and leaves `> 35` bits of linear
    headroom (`(2^w + 1) * 256 * 127 < 2^24 < P60 / 2`). -/
 theorem v8_row_independent_headroom_vs_v7_row_ceiling
-    (_N M K w : Nat) (B_alpha : Nat)
+    (M K w : Nat) (B_alpha : Nat)
     (hw : w ≤ 16) (hK : K ≤ 1024) (hB : B_alpha ≤ 127)
     (O_r : Fin M → Int) (U_r : Int)
     (W : Fin M → Fin K → Int) (hW : ∀ m a, W m a = 0 ∨ W m a = 1)
@@ -1069,18 +1069,23 @@ whose panel indices permute `List.finRange B`:
    and `Z`) reduces directly on the raw arrival stream to the exact canonical sum! -/
 theorem heterogeneous_schedule_invariance {PanelOut : Type} (B D : Nat)
     (defaultOut : PanelOut) (exec : Fin B → PanelOut)
-    (_owner₁ _owner₂ : Fin B → Fin D)
+    (run : Fin D → Fin B → PanelOut) (owner₁ owner₂ : Fin B → Fin D)
+    (correct : ∀ device b, run device b = exec b)
     (arr₁ arr₂ : List (Fin B × PanelOut))
     (hperm₁ : (arr₁.map Prod.fst).Perm (List.finRange B))
     (hperm₂ : (arr₂.map Prod.fst).Perm (List.finRange B))
-    (hexec₁ : ∀ p ∈ arr₁, p.2 = exec p.1)
-    (hexec₂ : ∀ p ∈ arr₂, p.2 = exec p.1) :
+    (hrun₁ : ∀ p ∈ arr₁, p.2 = run (owner₁ p.1) p.1)
+    (hrun₂ : ∀ p ∈ arr₂, p.2 = run (owner₂ p.1) p.1) :
     canonicalOrder B defaultOut arr₁ = (List.finRange B).map exec ∧
     canonicalOrder B defaultOut arr₁ = canonicalOrder B defaultOut arr₂ ∧
     ∀ (op : PanelOut → PanelOut → PanelOut) (zero : PanelOut),
       (∀ x y, op x y = op y x) → (∀ x y z, op (op x y) z = op x (op y z)) →
       (arr₁.map Prod.snd).foldr op zero = ((List.finRange B).map exec).foldr op zero ∧
       (arr₁.map Prod.snd).foldr op zero = (arr₂.map Prod.snd).foldr op zero := by
+  have hexec₁ : ∀ p ∈ arr₁, p.2 = exec p.1 :=
+    fun p hp => (hrun₁ p hp).trans (correct _ _)
+  have hexec₂ : ∀ p ∈ arr₂, p.2 = exec p.1 :=
+    fun p hp => (hrun₂ p hp).trans (correct _ _)
   have hcanon (arr : List (Fin B × PanelOut))
       (hp : (arr.map Prod.fst).Perm (List.finRange B))
       (he : ∀ p ∈ arr, p.2 = exec p.1) :
@@ -1141,62 +1146,100 @@ private theorem finSum_zero_int {n : Nat} : finSum (fun _ : Fin n => (0 : Int)) 
   | succ n ih => rw [finSum, ih]; rfl
 
 /-- **Law 7a (`grief_repellent_fault_localization`)**:
-For arbitrary `(t, N)` threshold quorum `S : List (Fin N)` (`1 ≤ t ≤ N`, `t ≤ S.length`)
+For arbitrary `(t, N)` threshold quorum `S : List (Fin N)` (`1 ≤ t ≤ S.length`, `S.Nodup`)
 and arbitrary linear weights `λ : Fin N → Int` aggregating shares
 `Z_agg = ∑_{i ∈ S} λ_i Z_i` and commitments `C_agg = (∑_{i ∈ S} λ_i C_i) mod q`:
-1. **`honest_never_accused`**: Any honest participant `i` whose share opens `C_i` always
-   passes `checkShare i` regardless of arbitrary Byzantine behavior by other parties;
-2. **`corrupt_always_pinpointed`**: Whenever the aggregate opening fails
+1. **`nonempty_bounded_quorum`**: `1 ≤ S.length ∧ S.length ≤ N` (ruling out empty-quorum vacuity
+   and bounding quorum cardinality by the committee size `N`);
+2. **`honest_never_accused`**: Any participant `i : Fin N` who computed an exact integer linear
+   commitment `∀ r, ∑_c A_{r,c} Z_{i,c} = C_{i,r}` over `ℤ` passes `checkShare q A C Z i` modulo `q`
+   regardless of arbitrary Byzantine behavior by other parties;
+3. **`corrupt_always_pinpointed`**: Whenever the aggregate modular opening fails
    (`∃ r, linCommitMod q A Z_agg r ≠ C_agg r`), there exists an explicitly identifiable
-   corrupt participant `i ∈ S` failing `checkShare i` in-band! -/
+   corrupt participant `i ∈ S` failing `checkShare q A C Z i` in-band;
+4. **`quorum_honest_survivor`**: Whenever at least `N - t + 1` distinct parties in `Fin N` pass
+   `checkShare` (at most `t - 1` Byzantine faults), pigeonhole overlap on `Fin N` guarantees
+   that `S` also contains at least one honest participant `h ∈ S` passing `checkShare`! -/
 theorem grief_repellent_fault_localization {m n N t : Nat}
-    (_ht : 1 ≤ t) (_htN : t ≤ N) (q : Int) (A : Fin m → Fin n → Int)
-    (S : List (Fin N)) (_hS : t ≤ S.length)
+    (ht : 1 ≤ t) (q : Int) (A : Fin m → Fin n → Int)
+    (S : List (Fin N)) (hS : t ≤ S.length) (hNodup : S.Nodup)
     (lam : Fin N → Int) (C : Fin N → Fin m → Int) (Z : Fin N → Fin n → Int) :
     let Z_agg : Fin n → Int := fun c => (S.map fun i => lam i * Z i c).sum
     let C_agg : Fin m → Int := fun r => (S.map fun i => lam i * C i r).sum % q
-    -- (1) Honest share is never falsely accused
-    (∀ i : Fin N, (∀ r : Fin m, linCommitMod q A (Z i) r = C i r % q) →
+    -- (1) Non-empty committee-bounded quorum (`1 ≤ S.length ≤ N`)
+    (1 ≤ S.length ∧ S.length ≤ N) ∧
+    -- (2) Honest integer-committed share always passes modular `checkShare`
+    (∀ i : Fin N, (∀ r : Fin m, (finSum fun c => A r c * Z i c) = C i r) →
       checkShare q A C Z i) ∧
-    -- (2) Any aggregate mismatch pinpoints a real corrupt share in `S`
+    -- (3) Any aggregate mismatch pinpoints a real corrupt share in `S`
     ((∃ r : Fin m, linCommitMod q A Z_agg r ≠ C_agg r) →
-      ∃ i ∈ S, ¬ checkShare q A C Z i) := by
+      ∃ i ∈ S, ¬ checkShare q A C Z i) ∧
+    -- (4) Under `≤ t - 1` faults (`≥ N - t + 1` honest parties), `S` retains an honest share
+    (∀ honest : List (Fin N), honest.Nodup → N - t + 1 ≤ honest.length →
+      (∀ h ∈ honest, checkShare q A C Z h) →
+      ∃ h ∈ S, h ∈ honest ∧ checkShare q A C Z h) := by
   intro Z_agg C_agg
-  refine ⟨fun _ h => h, ?_⟩
-  intro hbad
-  -- Homomorphic aggregation over any list `L` of valid shares
-  have hhom : ∀ L : List (Fin N), (∀ i ∈ L, checkShare q A C Z i) →
-      ∀ r : Fin m,
-        linCommitMod q A (fun c => (L.map fun i => lam i * Z i c).sum) r =
-        (L.map fun i => lam i * C i r).sum % q := by
-    intro L
-    induction L with
-    | nil =>
-      intro _ r
-      simp only [List.map_nil, List.sum_nil, linCommitMod]
-      have hz : (fun c : Fin n => A r c * (0 : Int)) = (fun _ => 0) :=
-        funext fun _ => Int.mul_zero _
-      rw [hz, finSum_zero_int]
-    | cons i rest ih =>
-      intro hall r
-      have hi := hall i (.head _) r
-      have hrest := ih (fun j hj => hall j (.tail _ hj)) r
-      simp only [List.map_cons, List.sum_cons, linCommitMod] at hi hrest ⊢
-      have hsplit : (finSum fun c => A r c * (lam i * Z i c + (rest.map fun j => lam j * Z j c).sum)) =
-          lam i * (finSum fun c => A r c * Z i c) +
-          (finSum fun c => A r c * (rest.map fun j => lam j * Z j c).sum) := by
-        have h1 : (fun c : Fin n => A r c * (lam i * Z i c + (rest.map fun j => lam j * Z j c).sum)) =
-            (fun c => lam i * (A r c * Z i c) + A r c * (rest.map fun j => lam j * Z j c).sum) := by
-          funext c
-          rw [Int.mul_add, ← Int.mul_assoc, Int.mul_comm (A r c) (lam i), Int.mul_assoc]
-        rw [h1, finSum_add_int, finSum_mul_left_int]
-      rw [hsplit, Int.add_emod, Int.mul_emod, hi, ← Int.mul_emod, hrest, ← Int.add_emod]
-  apply Classical.byContradiction
-  intro hno
-  have hall : ∀ i ∈ S, checkShare q A C Z i := fun i hi =>
-    Classical.byContradiction fun hfail => hno ⟨i, hi, hfail⟩
-  obtain ⟨r, hne⟩ := hbad
-  exact hne (hhom S hall r)
+  -- Helper: any duplicate-free list over `Fin N` has length `≤ N`
+  have nodup_len_le_N : ∀ L : List (Fin N), L.Nodup → L.length ≤ N := by
+    intro L hnd
+    simpa using hnd.length_le_of_subset (l₂ := List.finRange N) (fun x _ => List.mem_finRange x)
+  refine ⟨⟨Nat.le_trans ht hS, nodup_len_le_N S hNodup⟩, ?_, ?_, ?_⟩
+  · intro i hInt r
+    unfold linCommitMod
+    exact congrArg (· % q) (hInt r)
+  · intro hbad
+    -- Homomorphic aggregation over any list `L` of valid shares
+    have hhom : ∀ L : List (Fin N), (∀ i ∈ L, checkShare q A C Z i) →
+        ∀ r : Fin m,
+          linCommitMod q A (fun c => (L.map fun i => lam i * Z i c).sum) r =
+          (L.map fun i => lam i * C i r).sum % q := by
+      intro L
+      induction L with
+      | nil =>
+        intro _ r
+        simp only [List.map_nil, List.sum_nil, linCommitMod]
+        have hz : (fun c : Fin n => A r c * (0 : Int)) = (fun _ => 0) :=
+          funext fun _ => Int.mul_zero _
+        rw [hz, finSum_zero_int]
+      | cons i rest ih =>
+        intro hall r
+        have hi := hall i (.head _) r
+        have hrest := ih (fun j hj => hall j (.tail _ hj)) r
+        simp only [List.map_cons, List.sum_cons, linCommitMod] at hi hrest ⊢
+        have hsplit : (finSum fun c => A r c * (lam i * Z i c + (rest.map fun j => lam j * Z j c).sum)) =
+            lam i * (finSum fun c => A r c * Z i c) +
+            (finSum fun c => A r c * (rest.map fun j => lam j * Z j c).sum) := by
+          have h1 : (fun c : Fin n => A r c * (lam i * Z i c + (rest.map fun j => lam j * Z j c).sum)) =
+              (fun c => lam i * (A r c * Z i c) + A r c * (rest.map fun j => lam j * Z j c).sum) := by
+            funext c
+            rw [Int.mul_add, ← Int.mul_assoc, Int.mul_comm (A r c) (lam i), Int.mul_assoc]
+          rw [h1, finSum_add_int, finSum_mul_left_int]
+        rw [hsplit, Int.add_emod, Int.mul_emod, hi, ← Int.mul_emod, hrest, ← Int.add_emod]
+    apply Classical.byContradiction
+    intro hno
+    have hall : ∀ i ∈ S, checkShare q A C Z i := fun i hi =>
+      Classical.byContradiction fun hfail => hno ⟨i, hi, hfail⟩
+    obtain ⟨r, hne⟩ := hbad
+    exact hne (hhom S hall r)
+  · intro honest hHonNodup hHonLen hHonOk
+    apply Classical.byContradiction
+    intro hDisj
+    have hndApp : (S ++ honest).Nodup := by
+      have aux : ∀ L : List (Fin N), L.Nodup → (∀ x ∈ L, x ∉ honest) → (L ++ honest).Nodup := by
+        intro L; induction L with
+        | nil => intro _ _; simpa using hHonNodup
+        | cons a as iha =>
+          intro hndL hdis
+          obtain ⟨hna, hndAs⟩ := List.nodup_cons.mp hndL
+          rw [List.cons_append, List.nodup_cons]
+          refine ⟨fun hmem => ?_, iha hndAs (fun x hx => hdis x (.tail _ hx))⟩
+          rcases List.mem_append.mp hmem with hInAs | hInHon
+          · exact hna hInAs
+          · exact hdis a (.head _) hInHon
+      exact aux S hNodup (fun x hx hInHon => hDisj ⟨x, hx, hInHon, hHonOk x hInHon⟩)
+    have hBound := nodup_len_le_N (S ++ honest) hndApp
+    rw [List.length_append] at hBound
+    omega
 
 /-- Inductive `C`-step reachability relation for flat continuation chains. -/
 inductive Reach {State : Type} (Step : State → State → Prop) : Nat → State → State → Prop
@@ -1205,7 +1248,11 @@ inductive Reach {State : Type} (Step : State → State → Prop) : Nat → State
       Reach Step k s₀ s₁ → Step s₁ s₂ → Reach Step (k + 1) s₀ s₂
 
 /-- **Law 7b (`flat_continuation_chain_soundness`)**:
-Given a `C`-chunk flat continuation chain with per-chunk proven transitions
+In v0.3.0 there is no `ContinuationSpec` wire mode. The split chain in
+`recursion/split/chain.rs` extends the supplied head by one child.
+The verifier checks each extension from genesis. This abstract lemma
+requires all `C` transitions and their matching endpoint digests.
+Given the transitions
 `Step (stStart i) (stEnd i)` and digest chain `dig : Fin (C + 1) → Digest` linking
 `H S_0 = dig 0`, `H (stStart i) = dig i`, `H (stEnd i) = dig (i + 1)`, and
 `H S_C = dig C`:
@@ -1312,6 +1359,10 @@ theorem tooth13_rademacher_tensor_mod2_blindspot :
     have hmul : (4 : Int) * inv2 = (2 : Int) * (2 * inv2) := by omega
     rw [hmul, Int.mul_emod, hinv, ← Int.mul_emod, Int.mul_one]
     rfl
+
+/- The PCS-specific results live with their proofs and axiom checks
+in `Spliff.PcsSoundness`. In particular `two_col_hop_three_fork_nowrap_blowup`
+concerns the retired two-column hop. -/
 
 end Spliff.DesignLaws
 

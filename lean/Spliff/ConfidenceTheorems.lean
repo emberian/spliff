@@ -4,9 +4,7 @@ import Spliff.InteractiveRewinding
 /-!
 # `Spliff.ConfidenceTheorems` — Closing the Remaining Confidence Gaps in Pure-Kernel Lean 4
 
-Mechanizes four substantive confidence theorems closing the gap between SPLIFF v0.3's
-ideal mathematical proofs and its deployed prover/verifier/wire formats, with zero `sorry`,
-zero `native_decide`, zero Mathlib, and strictly standard Lean axioms:
+Finite probability, transcript encoding and parameter checks for SPLIFF v0.3.
 
 1. **CLT-Free Discrete `Bin1` / Rademacher Anti-Concentration & `B4` Rank-Reduction Certificate**
    (`rademacher_fourth_moment_exact`, `bin1_fourth_moment_exact`, `paley_zygmund_expect`,
@@ -20,14 +18,22 @@ zero `native_decide`, zero Mathlib, and strictly standard Lean axioms:
    - Proves for `R = 256` independent `Bin1` rows both `Pr[‖J w‖₂² < (1/128)‖w‖₂²] < 2^{-144}`
      (Paley–Zygmund at `θ = 1/64`) and `Pr[‖J w‖₂² < ‖w‖₂²] < 2^{-140}` (discrete-secant MGF),
      plus `(V1)` no-wrap over `ℤ` (`√M · 2β_c < q_{B4}/2`) and the tightened consistency radius
-     `β_s' = 37 β_c < β_u = 1016 β_c` certifying `B4` rank reduction (`7 → 4` at `K = 256`,
-     `8 → 5` at `K = 1024`).
-2. **Finite-Precision Q63 Discrete Sampler TV Transfer** (`sequential_kernel_tv_bound`,
-   `finite_precision_irs_tv_bound`):
-   - Proves L1 contraction of finite-support sub-Markov kernels, one-step kernel perturbation,
-     and `d`-step hybrid telescoping (`≤ ε_init + d · ε_step`), specializing to `d = 64` steps
-     of the Whiteout mod-4 iterative sampler (`64 · 2^{-55} = 2^{-49}`) composed with
-     `Spliff.ZK.whiteout_mod4_irs_zero_tv_simulation`.
+     `β_s' = 37 β_c < β_u = 1016 β_c` in a conditional model. Section 6
+     uses the unconditioned radius for the rank-six deployment.
+2. **Whiteout sampler as a sub-Markov chain and its fixed-point transfer**
+   (`sequential_kernel_tv_bound`, `whiteout_mod4_irs_subMarkov_simulation`,
+   `whiteout_step_acceptance_mass`, `whiteout_attempt_acceptance_mass`,
+   `whiteout_truncated_chain_tv`, `finite_precision_irs_tv_bound`):
+   - L1 contraction of finite-support sub-Markov kernels, one-step kernel perturbation and
+     `d`-step hybrid telescoping (`≤ ε_init + d · ε_step`).
+   - Over `ℚ`, with nonnegative move probabilities and acceptance at most one as hypotheses,
+     the Whiteout mod-4 step is a sub-Markov kernel on every finite list, its acceptance mass
+     on the target law is the constant `ρ` for every secret, and the chain truncated to a
+     finite list is within an explicit tail of the ideal accepted law `ρ^64 · law`.
+   - `finite_precision_irs_tv_bound` composes the three: a fixed-point chain within `ε_init`
+     and `ε_step` of the Whiteout kernel is within `ε_init + 64 ε_step + τ` of the ideal
+     accepted law (`< 2^-80 + τ` at the error bounds documented in
+     `crates/spliff-prover/src/terminal.rs`, which are hypotheses here).
 3. **Canonical `SPLF60` Framed Transcript & Proof Wire Injectivity** (`encodeOp_prefix_free`,
    `framed_transcript_injective`):
    - Models the exact `spliff-core/src/transcript.rs` length-delimited typed framing
@@ -35,11 +41,10 @@ zero `native_decide`, zero Mathlib, and strictly standard Lean axioms:
      keyed BLAKE3 headers (`BEGIN_DOMAIN`, `NONCE_DOMAIN`, `CASCADE_DOMAIN`), proving strict
      prefix-freeness, sequence injectivity, and concrete cross-type non-collision.
 4. **Machine-Checked Concrete v0.3 Parameter-Budget Certificate** (`certified_v03_profiles_budget`):
-   - Certifies in-kernel that `CompactZk`, `ZeroAbortZk`, and `StatisticalLhlZk72` all
-     simultaneously satisfy Lyubashevsky–Seiler unit invertibility (`2 · 31 = 62 ≤ 63`),
-     `ℓ_2` operator-norm unit margin (`2 · 80 = 160 < 181`, `181^8 < P60`), `< P60 / 2`
-     no-wrap margins for 1-col and 2-col 2-fork extraction, `P60^3 > 2^{179}` 3-tie soundness,
-     and (for `StatisticalLhlZk72`) exact `13,608 ≥ 13,224` 255-slot union-bounded LHL entropy.
+   - Tags 1–4 use one opening and operator limits 80, 160, 160 and 160.
+     The statistical tags use 78 secret rings and 26 image rings.
+5. Three-factor Bin1 clearing at 768 and 1024 rows.
+6. Stage-1 unconditioned radii, no-wrap margins and statistical sums.
 -/
 
 namespace Spliff.ConfidenceTheorems
@@ -2328,54 +2333,606 @@ theorem sequential_kernel_tv_bound {α : Type} (Ω : List α)
     rw [Rat.natCast_add, Rat.natCast_ofNat]
     grind only
 
-/-- **Finite-Precision Q63 64-Step IRS Joint TV Transfer (`finite_precision_irs_tv_bound`)**:
-Closes `TERMINAL.md`'s finite-precision sampler gap:
-1. Averaged over ANY label distribution `labels : LinExpect Label`, if for every label `b` the
-   Q63-rounded 64-step transition chain `K_q63 b` deviates by at most `ε_step` per 1D step from
-   the exact ideal 64-step kernel `K_ideal b` whose terminal law matches the witness-free
-   simulator `simLaw b` (as certified for exact arithmetic by
-   `Spliff.ZK.whiteout_mod4_irs_zero_tv_simulation`), then the joint `(label, (c, z))` total
-   variation distance between the finite-precision sampler and the ideal simulator is at most
-   `ε_init + 64 * ε_step`.
-2. At Q63 per-step precision `ε_step ≤ 1 / 2^55`, the 64-step cumulative TV drift satisfies
-   `64 * ε_step ≤ 1 / 2^49` (and `ε_init + 64 * ε_step < 1 / 2^48` when `ε_init ≤ 1 / 2^55`). -/
-theorem finite_precision_irs_tv_bound {Label State : Type}
-    (labels : LinExpect Label) (Ω : List State)
-    (K_q63 K_ideal : Label → Nat → State → State → Rat)
-    (μ₀_q63 μ₀_ideal simLaw : Label → State → Rat)
-    (ε_init ε_step : Rat) (hε : 0 ≤ ε_step)
-    (hinitSub : ∀ b, SubProb Ω (μ₀_q63 b))
-    (hinitTV : ∀ b, TVDist Ω (μ₀_q63 b) (μ₀_ideal b) ≤ ε_init)
-    (hKq63 : ∀ b, ∀ j, j < 64 → SubMarkov Ω (K_q63 b j))
-    (hKideal : ∀ b, ∀ j, j < 64 → SubMarkov Ω (K_ideal b j))
-    (hstepTV : ∀ b, ∀ j, j < 64 → ∀ x ∈ Ω, TVDist Ω (K_q63 b j x) (K_ideal b j x) ≤ ε_step)
-    (hidealSim : ∀ b, runKernels Ω (K_ideal b) 64 (μ₀_ideal b) = simLaw b) :
-    labels.E (fun b => TVDist Ω (runKernels Ω (K_q63 b) 64 (μ₀_q63 b)) (simLaw b)) ≤
-      ε_init + 64 * ε_step ∧
-    (ε_step ≤ 1 / ((2 ^ 55 : Nat) : Rat) →
-      64 * ε_step ≤ 1 / ((2 ^ 49 : Nat) : Rat)) ∧
-    (ε_init ≤ 1 / ((2 ^ 55 : Nat) : Rat) → ε_step ≤ 1 / ((2 ^ 55 : Nat) : Rat) →
-      ε_init + 64 * ε_step < 1 / ((2 ^ 48 : Nat) : Rat)) := by
-  refine ⟨?_, ?_, ?_⟩
-  · have hpt : ∀ b, TVDist Ω (runKernels Ω (K_q63 b) 64 (μ₀_q63 b)) (simLaw b) ≤
-        ε_init + 64 * ε_step := by
+/-! ### The Whiteout step as a sub-Markov kernel on a finite list -/
+
+private theorem ite_iff_congr {c c' : Prop} [Decidable c] [Decidable c'] (h : c ↔ c')
+    (a b : Rat) : (if c then a else b) = (if c' then a else b) := by
+  by_cases hc : c
+  · rw [ite_eq_left hc, ite_eq_left (h.mp hc)]
+  · rw [ite_eq_right hc, ite_eq_right (fun h' => hc (h.mpr h'))]
+
+private theorem finListSum_zero_of {α : Type} (Ω : List α) (f : α → Rat)
+    (h : ∀ p ∈ Ω, f p = 0) : finListSum Ω f = 0 := by
+  induction Ω with
+  | nil => rfl
+  | cons c Ω ih =>
+    rw [finListSum_cons, h c List.mem_cons_self,
+      ih (fun p hp => h p (List.mem_cons_of_mem _ hp))]
+    grind only
+
+private theorem finListSum_indicator_not_mem {α : Type} (Ω : List α) (a : α) (A : Rat)
+    [∀ p : α, Decidable (p = a)] (ha : a ∉ Ω) :
+    finListSum Ω (fun p => if p = a then A else 0) = 0 :=
+  finListSum_zero_of Ω _ fun p hp => ite_eq_right (fun (e : p = a) => ha (e ▸ hp))
+
+private theorem finListSum_indicator_mem {α : Type} (Ω : List α) (hΩ : Ω.Nodup) (a : α)
+    (A : Rat) [∀ p : α, Decidable (p = a)] (ha : a ∈ Ω) :
+    finListSum Ω (fun p => if p = a then A else 0) = A := by
+  induction Ω with
+  | nil => cases ha
+  | cons c Ω ih =>
+    obtain ⟨hc, hnd⟩ := List.nodup_cons.mp hΩ
+    rw [finListSum_cons]
+    by_cases e : c = a
+    · rw [ite_eq_left e, finListSum_indicator_not_mem Ω a A (fun h => hc (e ▸ h))]
+      grind only
+    · have tail : a ∈ Ω := by
+        rcases List.mem_cons.mp ha with h | h
+        · exact absurd h.symm e
+        · exact h
+      rw [ite_eq_right e, ih hnd tail]
+      grind only
+
+private theorem finListSum_append {α : Type} (l₁ l₂ : List α) (f : α → Rat) :
+    finListSum (l₁ ++ l₂) f = finListSum l₁ f + finListSum l₂ f := by
+  induction l₁ with
+  | nil =>
+    rw [List.nil_append]
+    change _ = (0 : Rat) + _
+    grind only
+  | cons a l ih =>
+    rw [List.cons_append, finListSum_cons, finListSum_cons, ih]
+    grind only
+
+private theorem finListSum_map {α : Type} (l : List α) (σ : α → α) (f : α → Rat) :
+    finListSum (l.map σ) f = finListSum l (fun q => f (σ q)) := by
+  induction l with
+  | nil => rfl
+  | cons a l ih => rw [List.map_cons, finListSum_cons, finListSum_cons, ih]
+
+private theorem finListSum_filter_out {α : Type} (S Ω : List α) (f : α → Rat)
+    [∀ p : α, Decidable (p ∈ Ω)] :
+    finListSum S (fun p => if p ∈ Ω then 0 else f p) =
+      finListSum (S.filter (fun p => decide (p ∉ Ω))) f := by
+  induction S with
+  | nil => rfl
+  | cons c S ih =>
+    rw [finListSum_cons, ih]
+    by_cases m : c ∈ Ω
+    · rw [ite_eq_left m, List.filter_cons_of_neg (p := fun p => decide (p ∉ Ω))
+        (fun h => (_root_.of_decide_eq_true h) m)]
+      grind only
+    · rw [ite_eq_right m, List.filter_cons_of_pos (p := fun p => decide (p ∉ Ω))
+        (_root_.decide_eq_true m), finListSum_cons]
+
+private theorem applyKernel_mass_le {α : Type} (Ω : List α) (K : α → α → Rat) (f : α → Rat)
+    (hK : SubMarkov Ω K) (hf : ∀ p ∈ Ω, 0 ≤ f p) :
+    finListSum Ω (applyKernel Ω K f) ≤ finListSum Ω f := by
+  unfold applyKernel
+  rw [finListSum_swap]
+  apply finListSum_le
+  intro p hp
+  rw [finListSum_smul]
+  have h1 := Rat.mul_le_mul_of_nonneg_left (hK.2 p hp) (hf p hp)
+  simpa [Rat.mul_one] using h1
+
+section WhiteoutKernel
+
+open Spliff.ZK Spliff.ZK.Whiteout
+
+variable {n : Nat} {d : Target Rat n} {x : Response n}
+
+/-- `ρ θ₀/θᵣ`: the constant `1/(M M')` times the dummy-test correction of step `j`. -/
+def whiteoutGain (d : Target Rat n) (ρ : Rat) (b : Whiteout.Label) (j : Fin 64) : Rat :=
+  ρ * (d.norm (labelAt b (j.val+1)) / d.norm (labelAt b j.val))
+
+/-- The order hypotheses under which `Lines.step` is a probability statement:
+both moves have nonnegative probability and a step accepts with probability at most one. -/
+structure WhiteoutStepProb (l : Lines d x) (ρ : Rat) : Prop where
+  norm_pos : ∀ b, 0 < d.norm b
+  left_nonneg : ∀ j r p, 0 ≤ l.left j r p
+  right_nonneg : ∀ j r p, 0 ≤ l.right j r p
+  rho_nonneg : 0 ≤ ρ
+  accept_le_one : ∀ (b : Whiteout.Label) (j : Fin 64) (p : Point n),
+    ρ * (d.norm (labelAt b (j.val+1)) / d.norm (labelAt b j.val)) * l.ratio j (b j) p ≤ 1
+
+/-- The target is a subprobability law for every label: nonnegative weights, and
+every finite set of points has mass at most one. -/
+structure WhiteoutTargetProb (d : Target Rat n) : Prop where
+  weight_nonneg : ∀ p, 0 ≤ d.weight p
+  mass_le_one : ∀ (b : Whiteout.Label) (L : List (Point n)), L.Nodup →
+    finListSum L (d.law b) ≤ 1
+
+open Classical in
+/-- Transition probabilities of step `j` from `p`: to `p + r` with probability
+`ρ (θ₀/θᵣ) right`, to `p + r - 4` with probability `ρ (θ₀/θᵣ) left`, abort otherwise. -/
+noncomputable def whiteoutStepKernel (l : Lines d x) (ρ : Rat) (b : Whiteout.Label)
+    (j : Fin 64) (p q : Point n) : Rat :=
+  if Lifts (labelAt b j.val) p.1 then
+    (if q = shift x j ((b j).val : Int) p then
+      whiteoutGain d ρ b j * l.right j (b j) p else 0) +
+    (if q = shift x j (((b j).val : Int) - 4) p then
+      whiteoutGain d ρ b j * l.left j (b j) p else 0)
+  else 0
+
+/-- The 64 step kernels indexed by time. -/
+noncomputable def whiteoutKernel (l : Lines d x) (ρ : Rat) (b : Whiteout.Label) (k : Nat) :
+    Point n → Point n → Rat :=
+  if h : k < 64 then whiteoutStepKernel l ρ b ⟨k,h⟩ else fun _ _ => 0
+
+open Classical in
+/-- On a duplicate-free list, pushing a law through the kernel is `Lines.step`
+of the law restricted to the list. -/
+theorem whiteoutStepKernel_apply (l : Lines d x) (ρ : Rat) (b : Whiteout.Label) (j : Fin 64)
+    (Ω : List (Point n)) (hΩ : Ω.Nodup) (μ : Point n → Rat) (q : Point n) :
+    applyKernel Ω (whiteoutStepKernel l ρ b j) μ q =
+      l.step ρ b j (fun p => if p ∈ Ω then μ p else 0) q := by
+  obtain ⟨r, hr⟩ : ∃ r : Int, r = ((b j).val : Int) := ⟨_, rfl⟩
+  obtain ⟨p₁, hp₁⟩ : ∃ p₁, p₁ = shift x j (-r) q := ⟨_, rfl⟩
+  obtain ⟨p₂, hp₂⟩ : ∃ p₂, p₂ = shift x j 4 p₁ := ⟨_, rfl⟩
+  have hlt := (b j).isLt
+  have hp₂' : p₂ = shift x j (-r + 4) q := by rw [hp₂, hp₁, shift_add]
+  have q₁ : shift x j r p₁ = q := by rw [hp₁]; exact shift_cancel x j (-r) r (by omega) q
+  have q₂ : shift x j (r - 4) p₂ = q := by
+    rw [hp₂']; exact shift_cancel x j (-r + 4) (r - 4) (by omega) q
+  have e₁ (p : Point n) : q = shift x j r p ↔ p = p₁ := by
+    constructor
+    · intro e; rw [hp₁, e]; exact (shift_cancel x j r (-r) (by omega) p).symm
+    · intro e; rw [e]; exact q₁.symm
+  have e₂ (p : Point n) : q = shift x j (r - 4) p ↔ p = p₂ := by
+    constructor
+    · intro e; rw [hp₂', e]; exact (shift_cancel x j (r - 4) (-r + 4) (by omega) p).symm
+    · intro e; rw [e]; exact q₂.symm
+  have L₁ : Lifts (labelAt b (j.val+1)) q.1 ↔ Lifts (labelAt b j.val) p₁.1 := by
+    have h := lifts_shift x b j r (by omega) p₁
+    rw [q₁] at h; exact h
+  have L₂ : Lifts (labelAt b (j.val+1)) q.1 ↔ Lifts (labelAt b j.val) p₂.1 := by
+    have h := lifts_shift x b j (r - 4) (by omega) p₂
+    rw [q₂] at h; exact h
+  have ne : p₂ ≠ p₁ := by rw [hp₂]; exact shift_four_ne x j p₁
+  have term (p : Point n) : μ p * whiteoutStepKernel l ρ b j p q =
+      (if p = p₁ then (if Lifts (labelAt b (j.val+1)) q.1 then
+          μ p₁ * (whiteoutGain d ρ b j * l.right j (b j) p₁) else 0) else 0) +
+      (if p = p₂ then (if Lifts (labelAt b (j.val+1)) q.1 then
+          μ p₂ * (whiteoutGain d ρ b j * l.left j (b j) p₂) else 0) else 0) := by
+    unfold whiteoutStepKernel
+    rw [← hr, ite_iff_congr (e₁ p), ite_iff_congr (e₂ p)]
+    by_cases c₁ : p = p₁
+    · have c₂ : p ≠ p₂ := fun e => ne (e.symm.trans c₁)
+      rw [ite_eq_left c₁, ite_eq_right c₂, ite_eq_left c₁, ite_eq_right c₂]
+      by_cases hL : Lifts (labelAt b j.val) p.1
+      · rw [ite_eq_left hL, ite_eq_left (L₁.mpr (c₁ ▸ hL)), c₁]; grind only
+      · rw [ite_eq_right hL, ite_eq_right (fun h => hL (c₁ ▸ L₁.mp h))]; grind only
+    · rw [ite_eq_right c₁, ite_eq_right c₁]
+      by_cases c₂ : p = p₂
+      · rw [ite_eq_left c₂, ite_eq_left c₂]
+        by_cases hL : Lifts (labelAt b j.val) p.1
+        · rw [ite_eq_left hL, ite_eq_left (L₂.mpr (c₂ ▸ hL)), c₂]; grind only
+        · rw [ite_eq_right hL, ite_eq_right (fun h => hL (c₂ ▸ L₂.mp h))]; grind only
+      · rw [ite_eq_right c₂, ite_eq_right c₂]
+        by_cases hL : Lifts (labelAt b j.val) p.1
+        · rw [ite_eq_left hL]; grind only
+        · rw [ite_eq_right hL]; grind only
+  have s₁ (A : Rat) : finListSum Ω (fun p => if p = p₁ then A else 0) =
+      if p₁ ∈ Ω then A else 0 := by
+    by_cases m : p₁ ∈ Ω
+    · rw [ite_eq_left m, finListSum_indicator_mem Ω hΩ p₁ A m]
+    · rw [ite_eq_right m, finListSum_indicator_not_mem Ω p₁ A m]
+  have s₂ (A : Rat) : finListSum Ω (fun p => if p = p₂ then A else 0) =
+      if p₂ ∈ Ω then A else 0 := by
+    by_cases m : p₂ ∈ Ω
+    · rw [ite_eq_left m, finListSum_indicator_mem Ω hΩ p₂ A m]
+    · rw [ite_eq_right m, finListSum_indicator_not_mem Ω p₂ A m]
+  unfold applyKernel
+  rw [show (fun p => μ p * whiteoutStepKernel l ρ b j p q) = _ from funext term,
+    finListSum_add, s₁, s₂, Lines.step_eq, ← hr, ← hp₁, ← hp₂]
+  unfold whiteoutGain
+  generalize ρ * (d.norm (labelAt b (j.val+1)) / d.norm (labelAt b j.val)) = G
+  by_cases hq : Lifts (labelAt b (j.val+1)) q.1
+  · rw [ite_eq_left hq, ite_eq_left hq, ite_eq_left hq]
+    by_cases m₁ : p₁ ∈ Ω <;> by_cases m₂ : p₂ ∈ Ω <;>
+      simp only [m₁, m₂, ↓reduceIte] <;> grind only
+  · rw [ite_eq_right hq, ite_eq_right hq, ite_eq_right hq]
+    simp only [ite_self]
+    grind only
+
+open Classical in
+/-- **The Whiteout step is a sub-Markov kernel.** Under `WhiteoutStepProb` every
+entry is nonnegative and each row has mass at most `ρ (θ₀/θᵣ) ratio ≤ 1`. -/
+theorem whiteoutStepKernel_subMarkov (l : Lines d x) (ρ : Rat) (hs : WhiteoutStepProb l ρ)
+    (b : Whiteout.Label) (j : Fin 64) (Ω : List (Point n)) (hΩ : Ω.Nodup) :
+    SubMarkov Ω (whiteoutStepKernel l ρ b j) := by
+  have hG : 0 ≤ whiteoutGain d ρ b j := by
+    unfold whiteoutGain
+    rw [Rat.div_def]
+    exact Rat.mul_nonneg hs.rho_nonneg (Rat.mul_nonneg (Rat.le_of_lt (hs.norm_pos _))
+      (Rat.le_of_lt (Rat.inv_pos.mpr (hs.norm_pos _))))
+  have pos (c : Prop) [Decidable c] (v : Rat) (hv : 0 ≤ v) : 0 ≤ (if c then v else 0) := by
+    by_cases h : c
+    · rw [ite_eq_left h]; exact hv
+    · rw [ite_eq_right h]; exact Rat.le_refl
+  constructor
+  · intro p _ q _
+    unfold whiteoutStepKernel
+    by_cases hL : Lifts (labelAt b j.val) p.1
+    · rw [ite_eq_left hL]
+      exact Rat.add_nonneg (pos _ _ (Rat.mul_nonneg hG (hs.right_nonneg _ _ _)))
+        (pos _ _ (Rat.mul_nonneg hG (hs.left_nonneg _ _ _)))
+    · rw [ite_eq_right hL]; exact Rat.le_refl
+  · intro p _
+    by_cases hL : Lifts (labelAt b j.val) p.1
+    · have row : whiteoutStepKernel l ρ b j p = fun q =>
+          (if q = shift x j ((b j).val : Int) p then
+            whiteoutGain d ρ b j * l.right j (b j) p else 0) +
+          (if q = shift x j (((b j).val : Int) - 4) p then
+            whiteoutGain d ρ b j * l.left j (b j) p else 0) := by
+        funext q
+        unfold whiteoutStepKernel
+        rw [ite_eq_left hL]
+      have bound (a : Point n) (A : Rat) (hA : 0 ≤ A) :
+          finListSum Ω (fun q => if q = a then A else 0) ≤ A := by
+        by_cases m : a ∈ Ω
+        · rw [finListSum_indicator_mem Ω hΩ a A m]; exact Rat.le_refl
+        · rw [finListSum_indicator_not_mem Ω a A m]; exact hA
+      rw [row, finListSum_add]
+      have b₁ := bound (shift x j ((b j).val : Int) p) _
+        (Rat.mul_nonneg hG (hs.right_nonneg j (b j) p))
+      have b₂ := bound (shift x j (((b j).val : Int) - 4) p) _
+        (Rat.mul_nonneg hG (hs.left_nonneg j (b j) p))
+      have acc : whiteoutGain d ρ b j * l.ratio j (b j) p ≤ 1 := hs.accept_le_one b j p
+      have split : l.right j (b j) p = l.ratio j (b j) p - l.left j (b j) p := rfl
+      rw [split] at b₁
+      grind only
+    · rw [finListSum_zero_of Ω _ (fun q _ => by unfold whiteoutStepKernel; rw [ite_eq_right hL])]
+      decide
+
+/-- **The acceptance mass of a step is the constant `ρ`.** Applied to the target
+law of the first `j` residues, step `j` returns exactly `ρ` times the target law of
+the first `j + 1` residues, on every finite set, for every secret `x`, every `Lines`
+structure over it and every label. The right-hand side mentions neither `x` nor `l`. -/
+theorem whiteout_step_acceptance_mass (l : Lines d x) (ρ : Rat) (b : Whiteout.Label)
+    (j : Fin 64) (L : List (Point n)) :
+    finListSum L (l.step ρ b j (d.law (labelAt b j.val))) =
+      ρ * finListSum L (d.law (labelAt b (j.val+1))) := by
+  have e : l.step ρ b j (d.law (labelAt b j.val)) =
+      fun q => ρ * d.law (labelAt b (j.val+1)) q := by
+    funext q
+    have h := l.step_law 1 ρ b j q
+    rw [show (fun p => (1 : Rat) * d.law (labelAt b j.val) p) = d.law (labelAt b j.val) from
+      funext fun p => Rat.one_mul _, Rat.one_mul] at h
+    exact h
+  rw [e, finListSum_smul]
+
+/-- **The acceptance mass of an attempt is `ρ^64` for every secret.** On every
+finite set the mass of the ideal 64-step chain is `ρ^64` times the mass of the
+target law of the label, and any two secrets give the same mass. An abort therefore
+carries no information about the secret, which is what lets the prover restart.
+The label enters only through the target mass of the set. -/
+theorem whiteout_attempt_acceptance_mass (l : Lines d x) (ρ : Rat) (b : Whiteout.Label)
+    (L : List (Point n)) :
+    finListSum L (l.run ρ b 64) = ρ^64 * finListSum L (d.law b) ∧
+    ∀ (x' : Response n) (l' : Lines d x'),
+      finListSum L (l'.run ρ b 64) = finListSum L (l.run ρ b 64) := by
+  have e (y : Response n) (m : Lines d y) : m.run ρ b 64 = fun q => ρ^64 * d.law b q := by
+    rw [m.run_law ρ b 64 (Nat.le_refl 64), label_done]
+  exact ⟨by rw [e x l, finListSum_smul], fun x' l' => by rw [e x' l', e x l]⟩
+
+/-- `whiteoutKernel` at a time below 64 is the step kernel. -/
+theorem whiteoutKernel_lt (l : Lines d x) (ρ : Rat) (b : Whiteout.Label) (k : Nat)
+    (h : k < 64) : whiteoutKernel l ρ b k = whiteoutStepKernel l ρ b ⟨k,h⟩ :=
+  dite_eq_left h
+
+open Classical in
+private theorem whiteout_outside_mass (ht : WhiteoutTargetProb d) (b : Whiteout.Label)
+    (Ω : List (Point n)) (hΩ : Ω.Nodup) (a : Rat) (ha : 0 ≤ a)
+    (σ : Point n → Point n) (inj : ∀ p q, σ p = σ q → p = q) :
+    finListSum Ω (fun q => if σ q ∈ Ω then 0 else a * d.law b (σ q)) ≤
+      a * (1 - finListSum Ω (d.law b)) := by
+  have hmap : (Ω.map σ).Nodup :=
+    List.pairwise_map.mpr (hΩ.imp (fun {p q} hne e => hne (inj p q e)))
+  have hV : ((Ω.map σ).filter (fun p => decide (p ∉ Ω))).Nodup :=
+    hmap.sublist List.filter_sublist
+  have nd : (Ω ++ (Ω.map σ).filter (fun p => decide (p ∉ Ω))).Nodup :=
+    List.nodup_append.mpr ⟨hΩ, hV, fun p hp q hq e =>
+      (_root_.of_decide_eq_true (List.mem_filter.mp hq).2) (e ▸ hp)⟩
+  have mass := ht.mass_le_one b _ nd
+  rw [finListSum_append] at mass
+  have e : finListSum Ω (fun q => if σ q ∈ Ω then 0 else a * d.law b (σ q)) =
+      a * finListSum ((Ω.map σ).filter (fun p => decide (p ∉ Ω))) (d.law b) := by
+    rw [← finListSum_smul, ← finListSum_filter_out, finListSum_map]
+  rw [e]
+  exact Rat.mul_le_mul_of_nonneg_left (by grind only) ha
+
+private theorem deficit_arith (G R L v₁ v₂ n₁ n₂ : Rat) (hG : 0 ≤ G) (hR : 0 ≤ R)
+    (hL : 0 ≤ L) (hGR : G * R ≤ 1) (hGL : G * L ≤ 1) (hn₁ : 0 ≤ n₁) (hn₂ : 0 ≤ n₂)
+    (h₁ : n₁ ≤ v₁) (h₂ : n₂ ≤ v₂) (c₁ c₂ : Prop) [Decidable c₁] [Decidable c₂] :
+    0 ≤ G * ((if c₁ then n₁ else 0) * R + (if c₂ then n₂ else 0) * L) ∧
+    G * ((if c₁ then n₁ else 0) * R + (if c₂ then n₂ else 0) * L) ≤ G * (v₁ * R + v₂ * L) ∧
+    G * (v₁ * R + v₂ * L) - G * ((if c₁ then n₁ else 0) * R + (if c₂ then n₂ else 0) * L) ≤
+      G * ((if c₁ then v₁ - n₁ else 0) * R + (if c₂ then v₂ - n₂ else 0) * L) +
+        ((if c₁ then 0 else v₁) + (if c₂ then 0 else v₂)) := by
+  have gr := Rat.mul_nonneg hG hR
+  have gl := Rat.mul_nonneg hG hL
+  have a₁ := Rat.mul_nonneg gr hn₁
+  have a₂ := Rat.mul_nonneg gl hn₂
+  have b₁ := Rat.mul_nonneg gr (show 0 ≤ v₁ - n₁ by grind only)
+  have b₂ := Rat.mul_nonneg gl (show 0 ≤ v₂ - n₂ by grind only)
+  have k₁ := Rat.mul_le_mul_of_nonneg_right hGR (show 0 ≤ v₁ by grind only)
+  have k₂ := Rat.mul_le_mul_of_nonneg_right hGL (show 0 ≤ v₂ by grind only)
+  have z₁ := Rat.mul_nonneg gr (show 0 ≤ v₁ by grind only)
+  have z₂ := Rat.mul_nonneg gl (show 0 ≤ v₂ by grind only)
+  by_cases m₁ : c₁ <;> by_cases m₂ : c₂ <;> simp only [m₁, m₂, ↓reduceIte] <;>
+    refine ⟨?_, ?_, ?_⟩ <;> grind only
+
+open Classical in
+/-- One step of the truncated chain against one step of the ideal chain. The
+truncated law stays below the ideal one, and the mass it loses in this step is at
+most twice the ideal mass outside the list. -/
+private theorem whiteout_step_deficit (l : Lines d x) (ρ : Rat) (hs : WhiteoutStepProb l ρ)
+    (ht : WhiteoutTargetProb d) (b : Whiteout.Label) (j : Fin 64)
+    (Ω : List (Point n)) (hΩ : Ω.Nodup) (a : Rat) (ha : 0 ≤ a) (ν : Point n → Rat)
+    (h0 : ∀ p, 0 ≤ ν p) (h1 : ∀ p, ν p ≤ a * d.law (labelAt b j.val) p) :
+    (∀ q, 0 ≤ applyKernel Ω (whiteoutStepKernel l ρ b j) ν q ∧
+      applyKernel Ω (whiteoutStepKernel l ρ b j) ν q ≤
+        a * ρ * d.law (labelAt b (j.val+1)) q) ∧
+    finListSum Ω (fun q => a * ρ * d.law (labelAt b (j.val+1)) q -
+        applyKernel Ω (whiteoutStepKernel l ρ b j) ν q) ≤
+      finListSum Ω (fun p => a * d.law (labelAt b j.val) p - ν p) +
+        2 * (a * (1 - finListSum Ω (d.law (labelAt b j.val)))) := by
+  have hG : 0 ≤ ρ * (d.norm (labelAt b (j.val+1)) / d.norm (labelAt b j.val)) := by
+    rw [Rat.div_def]
+    exact Rat.mul_nonneg hs.rho_nonneg (Rat.mul_nonneg (Rat.le_of_lt (hs.norm_pos _))
+      (Rat.le_of_lt (Rat.inv_pos.mpr (hs.norm_pos _))))
+  have hGR (p : Point n) :
+      ρ * (d.norm (labelAt b (j.val+1)) / d.norm (labelAt b j.val)) * l.right j (b j) p ≤ 1 := by
+    have acc := hs.accept_le_one b j p
+    have nl := Rat.mul_nonneg hG (hs.left_nonneg j (b j) p)
+    have split : l.right j (b j) p = l.ratio j (b j) p - l.left j (b j) p := rfl
+    rw [split]
+    grind only
+  have hGL (p : Point n) :
+      ρ * (d.norm (labelAt b (j.val+1)) / d.norm (labelAt b j.val)) * l.left j (b j) p ≤ 1 := by
+    have acc := hs.accept_le_one b j p
+    have nr := Rat.mul_nonneg hG (hs.right_nonneg j (b j) p)
+    have split : l.right j (b j) p = l.ratio j (b j) p - l.left j (b j) p := rfl
+    rw [split] at nr
+    grind only
+  have key (q : Point n) :
+      0 ≤ applyKernel Ω (whiteoutStepKernel l ρ b j) ν q ∧
+      applyKernel Ω (whiteoutStepKernel l ρ b j) ν q ≤
+        a * ρ * d.law (labelAt b (j.val+1)) q ∧
+      a * ρ * d.law (labelAt b (j.val+1)) q -
+          applyKernel Ω (whiteoutStepKernel l ρ b j) ν q ≤
+        applyKernel Ω (whiteoutStepKernel l ρ b j)
+            (fun p => a * d.law (labelAt b j.val) p - ν p) q +
+          ((if shift x j (-((b j).val : Int)) q ∈ Ω then 0
+              else a * d.law (labelAt b j.val) (shift x j (-((b j).val : Int)) q)) +
+           (if shift x j 4 (shift x j (-((b j).val : Int)) q) ∈ Ω then 0
+              else a * d.law (labelAt b j.val)
+                (shift x j 4 (shift x j (-((b j).val : Int)) q)))) := by
+    rw [whiteoutStepKernel_apply l ρ b j Ω hΩ ν q,
+      whiteoutStepKernel_apply l ρ b j Ω hΩ (fun p => a * d.law (labelAt b j.val) p - ν p) q,
+      ← l.step_law a ρ b j q, Lines.step_eq, Lines.step_eq, Lines.step_eq]
+    by_cases hq : Lifts (labelAt b (j.val+1)) q.1
+    · simp only [ite_eq_left hq]
+      exact deficit_arith _ _ _ _ _ _ _ hG (hs.right_nonneg _ _ _) (hs.left_nonneg _ _ _)
+        (hGR _) (hGL _) (h0 _) (h0 _) (h1 _) (h1 _) _ _
+    · simp only [ite_eq_right hq]
+      have o₁ : 0 ≤ a * d.law (labelAt b j.val) (shift x j (-((b j).val : Int)) q) :=
+        Rat.le_trans (h0 _) (h1 _)
+      have o₂ : 0 ≤ a * d.law (labelAt b j.val)
+          (shift x j 4 (shift x j (-((b j).val : Int)) q)) := Rat.le_trans (h0 _) (h1 _)
+      refine ⟨Rat.le_refl, Rat.le_refl, ?_⟩
+      by_cases m₁ : shift x j (-((b j).val : Int)) q ∈ Ω <;>
+        by_cases m₂ : shift x j 4 (shift x j (-((b j).val : Int)) q) ∈ Ω <;>
+        simp only [m₁, m₂, ↓reduceIte] <;> grind only
+  refine ⟨fun q => ⟨(key q).1, (key q).2.1⟩, ?_⟩
+  have h3 := finListSum_le Ω _ _ (fun q _ => (key q).2.2)
+  rw [finListSum_add, finListSum_add] at h3
+  have hin := applyKernel_mass_le Ω (whiteoutStepKernel l ρ b j)
+    (fun p => a * d.law (labelAt b j.val) p - ν p)
+    (whiteoutStepKernel_subMarkov l ρ hs b j Ω hΩ)
+    (fun p _ => by have := h1 p; grind only)
+  have ho₁ : finListSum Ω (fun q => if shift x j (-((b j).val : Int)) q ∈ Ω then 0
+      else a * d.law (labelAt b j.val) (shift x j (-((b j).val : Int)) q)) ≤
+      a * (1 - finListSum Ω (d.law (labelAt b j.val))) :=
+    whiteout_outside_mass ht (labelAt b j.val) Ω hΩ a ha
+      (fun q => shift x j (-((b j).val : Int)) q) (fun p q e => shift_inj x j _ p q e)
+  have ho₂ : finListSum Ω (fun q =>
+      if shift x j 4 (shift x j (-((b j).val : Int)) q) ∈ Ω then 0
+      else a * d.law (labelAt b j.val) (shift x j 4 (shift x j (-((b j).val : Int)) q))) ≤
+      a * (1 - finListSum Ω (d.law (labelAt b j.val))) :=
+    whiteout_outside_mass ht (labelAt b j.val) Ω hΩ a ha
+      (fun q => shift x j 4 (shift x j (-((b j).val : Int)) q))
+      (fun p q e => shift_inj x j _ p q (shift_inj x j _ _ _ e))
+  grind only
+
+/-- Ideal mass missed by the list before step `k`, weighted by the mass `ρ^i` the
+ideal chain still carries: `Σ_{i<k} ρ^i (1 - Σ_{p ∈ Ω} law_i p)`. -/
+noncomputable def whiteoutTail (d : Target Rat n) (ρ : Rat) (b : Whiteout.Label) (Ω : List (Point n)) :
+    Nat → Rat
+  | 0 => 0
+  | k+1 => whiteoutTail d ρ b Ω k + ρ^k * (1 - finListSum Ω (d.law (labelAt b k)))
+
+private theorem rat_pow_nonneg (ρ : Rat) (h : 0 ≤ ρ) (k : Nat) : 0 ≤ ρ^k := by
+  induction k with
+  | zero => rw [Semiring.pow_zero]; decide
+  | succ k ih => rw [Semiring.pow_succ]; exact Rat.mul_nonneg ih h
+
+/-- **Finite-support truncation of the Whiteout chain.** Run the 64 step kernels
+on a duplicate-free list `Ω`, started from the target law of the zero label. The
+result is pointwise below the ideal accepted law `l.run ρ b 64 = ρ^64 · law b`,
+and its total-variation distance from it on `Ω` is at most `whiteoutTail`. -/
+theorem whiteout_truncated_chain_tv (l : Lines d x) (ρ : Rat) (hs : WhiteoutStepProb l ρ)
+    (ht : WhiteoutTargetProb d) (b : Whiteout.Label) (Ω : List (Point n)) (hΩ : Ω.Nodup) :
+    (∀ q, 0 ≤ runKernels Ω (whiteoutKernel l ρ b) 64 (d.law (labelAt b 0)) q ∧
+      runKernels Ω (whiteoutKernel l ρ b) 64 (d.law (labelAt b 0)) q ≤ l.run ρ b 64 q) ∧
+    TVDist Ω (runKernels Ω (whiteoutKernel l ρ b) 64 (d.law (labelAt b 0))) (l.run ρ b 64) ≤
+      whiteoutTail d ρ b Ω 64 := by
+  have lawnn (c : Whiteout.Label) (p : Point n) : 0 ≤ d.law c p := by
+    unfold Target.law
+    split
+    · exact Rat.mul_nonneg (Rat.le_of_lt (hs.norm_pos c)) (ht.weight_nonneg p)
+    · exact Rat.le_refl
+  have inv (k : Nat) (hk : k ≤ 64) :
+      (∀ q, 0 ≤ runKernels Ω (whiteoutKernel l ρ b) k (d.law (labelAt b 0)) q ∧
+        runKernels Ω (whiteoutKernel l ρ b) k (d.law (labelAt b 0)) q ≤
+          ρ^k * d.law (labelAt b k) q) ∧
+      finListSum Ω (fun q => ρ^k * d.law (labelAt b k) q -
+          runKernels Ω (whiteoutKernel l ρ b) k (d.law (labelAt b 0)) q) ≤
+        2 * whiteoutTail d ρ b Ω k := by
+    induction k with
+    | zero =>
+      refine ⟨fun q => ⟨lawnn _ q, ?_⟩, ?_⟩
+      · change d.law (labelAt b 0) q ≤ ρ^0 * d.law (labelAt b 0) q
+        rw [Semiring.pow_zero, Rat.one_mul]
+        exact Rat.le_refl
+      · rw [finListSum_zero_of Ω _ (fun q _ => by
+          change ρ^0 * d.law (labelAt b 0) q - d.law (labelAt b 0) q = 0
+          rw [Semiring.pow_zero]; grind only)]
+        change (0 : Rat) ≤ 2 * 0
+        rw [Rat.mul_zero]
+        exact Rat.le_refl
+    | succ k ih =>
+      have lt : k < 64 := hk
+      obtain ⟨bounds, deficit⟩ := ih (by omega)
+      have step := whiteout_step_deficit l ρ hs ht b ⟨k,lt⟩ Ω hΩ (ρ^k)
+        (rat_pow_nonneg ρ hs.rho_nonneg k) _ (fun p => (bounds p).1) (fun p => (bounds p).2)
+      rw [← whiteoutKernel_lt l ρ b k lt] at step
+      change (∀ q, 0 ≤ runKernels Ω (whiteoutKernel l ρ b) (k+1) (d.law (labelAt b 0)) q ∧
+        runKernels Ω (whiteoutKernel l ρ b) (k+1) (d.law (labelAt b 0)) q ≤
+          ρ^k * ρ * d.law (labelAt b (k+1)) q) ∧
+        finListSum Ω (fun q => ρ^k * ρ * d.law (labelAt b (k+1)) q -
+          runKernels Ω (whiteoutKernel l ρ b) (k+1) (d.law (labelAt b 0)) q) ≤
+        finListSum Ω (fun p => ρ^k * d.law (labelAt b k) p -
+          runKernels Ω (whiteoutKernel l ρ b) k (d.law (labelAt b 0)) p) +
+          2 * (ρ^k * (1 - finListSum Ω (d.law (labelAt b k)))) at step
+      rw [Semiring.pow_succ]
+      refine ⟨step.1, ?_⟩
+      have := step.2
+      change _ ≤ 2 * (whiteoutTail d ρ b Ω k + ρ^k * (1 - finListSum Ω (d.law (labelAt b k))))
+      grind only
+  obtain ⟨bounds, deficit⟩ := inv 64 (Nat.le_refl 64)
+  have ideal : l.run ρ b 64 = fun q => ρ^64 * d.law (labelAt b 64) q :=
+    l.run_law ρ b 64 (Nat.le_refl 64)
+  rw [ideal]
+  refine ⟨bounds, ?_⟩
+  unfold TVDist L1Dist
+  have abs : (fun q => (runKernels Ω (whiteoutKernel l ρ b) 64 (d.law (labelAt b 0)) q -
+      ρ^64 * d.law (labelAt b 64) q).abs) =
+      fun q => ρ^64 * d.law (labelAt b 64) q -
+        runKernels Ω (whiteoutKernel l ρ b) 64 (d.law (labelAt b 0)) q := by
+    funext q
+    rw [Rat.abs_of_nonpos (by have := (bounds q).2; grind only)]
+    grind only
+  rw [abs]
+  grind only
+
+open Classical in
+/-- **Whiteout mod-4 IRS as a probability statement** (Whiteout, Def. 2.5 and
+Thm. 2.7; the kernel `Kernel::decide` of `crates/spliff-prover/src/terminal.rs`
+runs in every profile, for exact arithmetic). Over `ℚ`, under `WhiteoutStepProb`:
+
+1. every step kernel is sub-Markov on every duplicate-free list
+   (`ConfidenceTheorems.SubMarkov`);
+2. pushing a law through the kernel is `Lines.step` of the law restricted to the list;
+3. the joint law of (label, accepted point), for a uniform label, is `ρ^64` times
+   the simulator's law. The field identity behind (3) is `Lines.run_law`, which
+   `Spliff.ZK.whiteout_mod4_irs_zero_tv_simulation` states after dividing by `ρ^64`.
+
+The weights are rational here. The Gaussian weights of the protocol are real
+numbers, and this repository has no real numbers: the proofs use only the ordered
+field axioms, and nothing here establishes that the line masses of a discrete
+Gaussian satisfy `WhiteoutStepProb` for the admitted secrets (Whiteout, Lemma 2.6). -/
+theorem whiteout_mod4_irs_subMarkov_simulation (l : Lines d x) (ρ : Rat)
+    (hs : WhiteoutStepProb l ρ) :
+    (∀ (b : Whiteout.Label) (k : Nat) (Ω : List (Point n)), Ω.Nodup →
+      SubMarkov Ω (whiteoutKernel l ρ b k)) ∧
+    (∀ (b : Whiteout.Label) (j : Fin 64) (Ω : List (Point n)), Ω.Nodup →
+      ∀ (μ : Point n → Rat) (q : Point n),
+        applyKernel Ω (whiteoutKernel l ρ b j.val) μ q =
+          l.step ρ b j (fun p => if p ∈ Ω then μ p else 0) q) ∧
+    (∀ v : Whiteout.Label × Point n,
+      (4^64 : Rat)⁻¹ * l.run ρ v.1 64 v.2 = ρ^64 * d.simulator v) := by
+  refine ⟨fun b k Ω hΩ => ?_, fun b j Ω hΩ μ q => ?_, fun v => ?_⟩
+  · by_cases h : k < 64
+    · rw [whiteoutKernel_lt l ρ b k h]
+      exact whiteoutStepKernel_subMarkov l ρ hs b ⟨k,h⟩ Ω hΩ
+    · unfold whiteoutKernel
+      rw [dite_eq_right h]
+      refine ⟨fun _ _ _ _ => Rat.le_refl, fun p _ => ?_⟩
+      rw [finListSum_zero_of Ω _ (fun _ _ => rfl)]
+      decide
+  · rw [whiteoutKernel_lt l ρ b j.val j.isLt]
+    exact whiteoutStepKernel_apply l ρ b j Ω hΩ μ q
+  · have raw : l.run ρ v.1 64 v.2 = ρ^64 * d.law v.1 v.2 := by
+      rw [l.run_law ρ v.1 64 (Nat.le_refl 64), label_done]
+    rw [raw]
+    change _ = ρ^64 * ((4^64 : Rat)⁻¹ * d.law v.1 v.2)
+    grind only
+
+/-- **Finite-precision 64-step IRS transfer, composed with the Whiteout kernel**
+(`finite_precision_irs_tv_bound`). `K_fp` and `μ₀_fp` are the fixed-point step
+kernels and start law the prover runs (`Kernel::decide`, `initial_lift` and
+`DiscreteGaussian::fill_fixed` in `crates/spliff-prover/src/terminal.rs`),
+restricted to a finite duplicate-free list `Ω` of points. If the start is within
+`ε_init` of the target law of the zero label and every step kernel is within
+`ε_step` of the Whiteout kernel on `Ω`, then, averaged over any label law, the
+64-step output is within `ε_init + 64 ε_step + τ` of the ideal accepted law
+`l.run ρ b 64 = ρ^64 · law b`, where `τ` bounds `whiteoutTail`, the ideal mass
+that `Ω` misses. Both laws are unconditioned: they include the abort mass.
+
+The second clause is arithmetic only. `terminal.rs` documents a start error of at
+most `64 · 19 · 2^-128 + N · 2^-110` for `N` response coordinates and a step
+error below `2^-88`; for `N ≤ 2^17` these give `ε_init + 64 ε_step < 2^-80`.
+Those two bounds are measured and documented in `terminal.rs`. They are
+hypotheses here, not theorems of this file. -/
+theorem finite_precision_irs_tv_bound (labels : LinExpect Whiteout.Label)
+    (l : Lines d x) (ρ : Rat) (hs : WhiteoutStepProb l ρ) (ht : WhiteoutTargetProb d)
+    (Ω : List (Point n)) (hΩ : Ω.Nodup)
+    (K_fp : Whiteout.Label → Nat → Point n → Point n → Rat)
+    (μ₀_fp : Whiteout.Label → Point n → Rat)
+    (ε_init ε_step τ : Rat) (hε : 0 ≤ ε_step)
+    (hinitSub : ∀ b, SubProb Ω (μ₀_fp b))
+    (hinitTV : ∀ b, TVDist Ω (μ₀_fp b) (d.law (labelAt b 0)) ≤ ε_init)
+    (hKfp : ∀ b, ∀ j, j < 64 → SubMarkov Ω (K_fp b j))
+    (hstepTV : ∀ b, ∀ j, j < 64 → ∀ p ∈ Ω,
+      TVDist Ω (K_fp b j p) (whiteoutKernel l ρ b j p) ≤ ε_step)
+    (htail : ∀ b, whiteoutTail d ρ b Ω 64 ≤ τ) :
+    labels.E (fun b => TVDist Ω (runKernels Ω (K_fp b) 64 (μ₀_fp b)) (l.run ρ b 64)) ≤
+      ε_init + 64 * ε_step + τ ∧
+    (∀ N : Nat, N ≤ 2^17 →
+      ε_init ≤ 64 * 19 * (1 / ((2 ^ 128 : Nat) : Rat)) +
+        (N : Rat) * (1 / ((2 ^ 110 : Nat) : Rat)) →
+      ε_step ≤ 1 / ((2 ^ 88 : Nat) : Rat) →
+      ε_init + 64 * ε_step < 1 / ((2 ^ 80 : Nat) : Rat)) := by
+  refine ⟨?_, ?_⟩
+  · have hpt : ∀ b, TVDist Ω (runKernels Ω (K_fp b) 64 (μ₀_fp b)) (l.run ρ b 64) ≤
+        ε_init + 64 * ε_step + τ := by
       intro b
-      rw [← hidealSim b]
-      exact (sequential_kernel_tv_bound Ω (K_q63 b) (K_ideal b) (μ₀_q63 b) (μ₀_ideal b) 64
-        ε_init ε_step hε (hinitSub b) (hinitTV b) (hKq63 b) (hKideal b) (hstepTV b)).2
+      have fp := (sequential_kernel_tv_bound Ω (K_fp b) (whiteoutKernel l ρ b) (μ₀_fp b)
+        (d.law (labelAt b 0)) 64 ε_init ε_step hε (hinitSub b) (hinitTV b) (hKfp b)
+        (fun j _ => (whiteout_mod4_irs_subMarkov_simulation l ρ hs).1 b j Ω hΩ)
+        (hstepTV b)).2
+      have trunc := (whiteout_truncated_chain_tv l ρ hs ht b Ω hΩ).2
+      have tri := tvDist_triangle Ω (runKernels Ω (K_fp b) 64 (μ₀_fp b))
+        (runKernels Ω (whiteoutKernel l ρ b) 64 (d.law (labelAt b 0))) (l.run ρ b 64)
+      have tl := htail b
+      rw [show ((64 : Nat) : Rat) = 64 from rfl] at fp
+      grind only
     have hE := labels.mono hpt
     rw [labels.const] at hE
     exact hE
-  · intro h55
-    have h1 := Rat.mul_le_mul_of_nonneg_left h55 (by grind only : (0 : Rat) ≤ 64)
-    have hnum : (64 : Rat) * (1 / ((2 ^ 55 : Nat) : Rat)) = 1 / ((2 ^ 49 : Nat) : Rat) := by
-      decide +kernel
-    rw [hnum] at h1
-    exact h1
-  · intro h55i h55s
-    have hnum : 1 / ((2 ^ 55 : Nat) : Rat) + 64 * (1 / ((2 ^ 55 : Nat) : Rat)) <
-        1 / ((2 ^ 48 : Nat) : Rat) := by decide +kernel
+  · intro N hN hi hstep
+    have hNr : (N : Rat) ≤ ((2^17 : Nat) : Rat) := Rat.natCast_le_natCast.mpr hN
+    have hmul := Rat.mul_le_mul_of_nonneg_right hNr
+      (show (0 : Rat) ≤ 1 / ((2 ^ 110 : Nat) : Rat) by decide +kernel)
+    have hnum : (64 : Rat) * 19 * (1 / ((2 ^ 128 : Nat) : Rat)) +
+        ((2^17 : Nat) : Rat) * (1 / ((2 ^ 110 : Nat) : Rat)) +
+        64 * (1 / ((2 ^ 88 : Nat) : Rat)) < 1 / ((2 ^ 80 : Nat) : Rat) := by decide +kernel
     grind only
+
+end WhiteoutKernel
 
 /-! ## Section 3: Canonical `SPLF60` Framed Transcript & Proof Wire Injectivity -/
 
@@ -2563,7 +3120,7 @@ def SpliffTranscriptAction.toOps : SpliffTranscriptAction → List FramedOp
    `ops₁.length = ops₂.length`, then `ops₁ = ops₂ ∧ tail₁ = tail₂`.
 3. **Full keyed-BLAKE3 domain + VK + op-sequence injectivity**: for fixed 32-byte `vk₁, vk₂`,
    `encodeTranscript d₁ vk₁ ops₁ = encodeTranscript d₂ vk₂ ops₂ → d₁ = d₂ ∧ vk₁ = vk₂ ∧ ops₁ = ops₂`.
-4. **Disjoint 32-byte domain keys**: `BEGIN_DOMAIN`, `NONCE_DOMAIN`, and `CASCADE_DOMAIN` all
+4. **Disjoint 32-byte domain keys in the core transcript**: `BEGIN_DOMAIN`, `NONCE_DOMAIN`, and `CASCADE_DOMAIN` all
    have exact length `32` and are pairwise distinct.
 5. **Cross-type & variable-length framing collision impossibility + exact `squeeze_digest` wire layout**:
    - `absorbSlot8` never collides with `8 × absorbU64`,
@@ -2674,52 +3231,64 @@ structure TerminalProfileSpec where
   maxDataRings : Nat
   maxUnaryQ : Nat
 
-/-- `CompactZk`: Whiteout mod-4 exact-TV profile (`rank=22, l_sec=24, k=24, |c|_∞≤31, ‖c‖_op≤80, TIES=3`). -/
+/-- `CompactZk` (tag 1): Whiteout mod-4 exact-TV profile (`rank=22, l_sec=24, k=24, |c|_∞≤31, ‖c‖_op≤80, TIES=3`). -/
 def profileCompactZk : TerminalProfileSpec :=
   { rank := 22, lSec := 24, riceK := 24, cInf := 31, cOp := 80, ties := 3, dropT := 18,
-    maxDataRings := 128, maxUnaryQ := 24 }
+    maxDataRings := 384, maxUnaryQ := 24 }
 
-/-- `ZeroAbortZk`: SHUTTLE-Mod4 zero-abort profile (`rank=24, l_sec=26, k=25, |c|_∞≤31, ‖c‖_op≤80, TIES=3`). -/
+/-- `ZeroAbortZk` (tag 2): SHUTTLE-Mod4 zero-abort profile (`rank=24, l_sec=26, k=25, |c|_∞≤31, ‖c‖_op≤160, TIES=3`). -/
 def profileZeroAbortZk : TerminalProfileSpec :=
-  { rank := 24, lSec := 26, riceK := 25, cInf := 31, cOp := 80, ties := 3, dropT := 18,
-    maxDataRings := 128, maxUnaryQ := 24 }
+  { rank := 24, lSec := 26, riceK := 25, cInf := 31, cOp := 160, ties := 3, dropT := 18,
+    maxDataRings := 384, maxUnaryQ := 24 }
 
-/-- `StatisticalLhlZk72`: Pure statistical LHL 72-ring profile (`rank=24, l_sec=72, k=26, |c|_∞≤31, ‖c‖_op≤80, TIES=3`). -/
+/-- `StatisticalLhlZk` (tag 3): Three-tie statistical LHL profile (`rank=26, l_sec=78, k=26, |c|_∞≤31, ‖c‖_op≤160, TIES=3`). -/
+def profileStatLhlZk : TerminalProfileSpec :=
+  { rank := 26, lSec := 78, riceK := 26, cInf := 31, cOp := 160, ties := 3, dropT := 18,
+    maxDataRings := 384, maxUnaryQ := 24 }
+
+/-- `StatisticalLhlZk72` (tag 4): Legacy wire tag sharing `StatisticalLhlZk` parameters (`rank=26, l_sec=78, k=26, |c|_∞≤31, ‖c‖_op≤160, TIES=3`). -/
 def profileStatLhlZk72 : TerminalProfileSpec :=
-  { rank := 24, lSec := 72, riceK := 26, cInf := 31, cOp := 80, ties := 3, dropT := 18,
-    maxDataRings := 128, maxUnaryQ := 24 }
+  { rank := 26, lSec := 78, riceK := 26, cInf := 31, cOp := 160, ties := 3, dropT := 18,
+    maxDataRings := 384, maxUnaryQ := 24 }
 
-/-- Per-profile concrete cryptographic & integer-margin soundness predicate. -/
+/-- Per-profile concrete cryptographic & integer-margin soundness predicate:
+- `2 * cInf ≤ 63` is the actual `R_60` Lyubashevsky–Seiler unit-invertibility condition
+  (`181^8 < P60 < 182^8`, `√8 · 63 < 181`);
+- `1 ≤ cOp ≤ 160` matches `terminal.rs::profile_operator_bound` (`80` for `CompactZk`, `160` for
+  `ZeroAbortZk` / `StatisticalLhlZk` / `StatisticalLhlZk72`), bounding 2-fork cross-cleared
+  Module-SIS `ℓ_2` norms across up to `maxDataRings = 384` data rings! -/
 def ProfileBudgetOk (prof : TerminalProfileSpec) : Prop :=
   2 * prof.cInf ≤ 63 ∧
-  2 * prof.cOp < 181 ∧ 181 ^ 8 < P60 ∧
+  1 ≤ prof.cOp ∧ prof.cOp ≤ 160 ∧ 181 ^ 8 < P60 ∧
   let maxAbs1 := (prof.maxUnaryQ / 2 + 1) * 2 ^ prof.riceK
-  let maxAbs2 := (prof.maxUnaryQ / 2 + 1) * 2 ^ (prof.riceK + 4)
-  maxAbs1 < P60 / 2 ∧ maxAbs2 < P60 / 2 ∧
+  let maxAbsFolded := (prof.maxUnaryQ / 2 + 1) * 2 ^ 26
+  maxAbs1 < P60 / 2 ∧ maxAbsFolded < P60 / 2 ∧
   let nTot := (prof.maxDataRings + prof.lSec + prof.rank) * 64
   let bzSq1 := 2 * nTot * 2 ^ (2 * prof.riceK)
-  let bzSq2 := 2 * nTot * 2 ^ (2 * (prof.riceK + 4))
+  let bzSqFolded := 2 * nTot * 2 ^ (2 * 26)
   (8 * prof.cOp) * (8 * prof.cOp) * bzSq1 < (P60 / 2) * (P60 / 2) ∧
-  (8 * prof.cOp) * (8 * prof.cOp) * bzSq2 < (P60 / 2) * (P60 / 2) ∧
+  (8 * prof.cOp) * (8 * prof.cOp) * bzSqFolded < (P60 / 2) * (P60 / 2) ∧
   2 ^ (prof.dropT - 1) < 2 ^ prof.riceK ∧
   2 ^ 179 < P60 ^ prof.ties ∧ 2 ^ 128 ≤ P60 ^ prof.ties
 
 /-- **Machine-Checked Concrete v0.3 Parameter-Budget Certificate (`certified_v03_profiles_budget`)**:
-Verifies inside Lean 4's kernel that all three deployed v0.3 terminal profiles
-(`CompactZk`, `ZeroAbortZk`, `StatisticalLhlZk72`) simultaneously satisfy:
-1. Full `ProfileBudgetOk` (`2 * 31 = 62 ≤ 63` unit invertibility, `2 * 80 = 160 < 181` with
-   `181^8 < P60`, 1-col & 2-col 2-fork `< P60 / 2` no-wrap, `drop_t = 18` headroom,
-   `2^179 < P60^3` tie soundness);
+Verifies inside Lean 4's kernel that all four deployed v0.3 terminal profiles
+(`CompactZk`, `ZeroAbortZk`, `StatisticalLhlZk`, `StatisticalLhlZk72`) simultaneously satisfy:
+1. Full `ProfileBudgetOk` (`2 * 31 = 62 ≤ 63` unit invertibility, `cOp = 80` on `CompactZk` and
+   `cOp = 160` on `ZeroAbortZk` / `StatisticalLhlZk` / `StatisticalLhlZk72` matching `terminal.rs`,
+   `maxDataRings = 384`, 2-fork `< P60 / 2` no-wrap, `drop_t = 18` headroom, `2^179 < P60^3` tie soundness);
 2. Universal constructive unit invertibility of every distinct mod-4 challenge lift pair
-   (`c₁ ≠ c₂`, `|c₁_i|, |c₂_i| ≤ 31`) in `R_60` via `mod4_lift_unit_diff`;
-3. For `StatisticalLhlZk72`, exact 255-slot union-bounded statistical LHL entropy across ALL
-   nonempty CRT slot supports `S : Fin 8 → Bool` (`s = 1`: `13,608 ≥ 13,224`, and globally
-   `256 * (2^128 * 2^128) * 2^(capacity S) ≤ 2^(entropy S)` via `Spliff.ZK.V4.budget .threeTies`). -/
+   (`c₁ ≠ c₂`, `|c₁_i|, |c₂_i| ≤ 31`) in `R_60` via `p60_lyubashevsky_seiler`;
+3. For `StatisticalLhlZk` / `StatisticalLhlZk72` (`rank = 26, lSec = 78`), exact 255-slot
+   union-bounded statistical LHL entropy across ALL nonempty CRT slot supports `S : Fin 8 → Bool`
+   (`s = 1`: `14,760 ≥ 14,184`, and globally `256 * (2^128 * 2^128) * 2^(capacity S) ≤ 2^(entropy S)`
+   via `Spliff.ZK.V4.budget .threeTies`). -/
 theorem certified_v03_profiles_budget :
     ProfileBudgetOk profileCompactZk ∧
     ProfileBudgetOk profileZeroAbortZk ∧
+    ProfileBudgetOk profileStatLhlZk ∧
     ProfileBudgetOk profileStatLhlZk72 ∧
-    (∀ prof ∈ [profileCompactZk, profileZeroAbortZk, profileStatLhlZk72],
+    (∀ prof ∈ [profileCompactZk, profileZeroAbortZk, profileStatLhlZk, profileStatLhlZk72],
       ∀ (c₁ c₂ : Fin 64 → Int),
         (∀ i, (c₁ i).natAbs ≤ prof.cInf) →
         (∀ i, (c₂ i).natAbs ≤ prof.cInf) →
@@ -2727,8 +3296,8 @@ theorem certified_v03_profiles_budget :
         let f := intToRq P60 64 (fun i => c₁ i - c₂ i)
         let u := invRq P60 3 ZETA16 f
         mulRq P60 64 f u = oneRq P60 64 ∧ mulRq P60 64 u f = oneRq P60 64) ∧
-    ((8 * 1 * (profileStatLhlZk72.lSec + profileStatLhlZk72.rank) - 12) * 18 = 13608 ∧
-     8 * 1 * (profileStatLhlZk72.rank + profileStatLhlZk72.ties) * 60 + 256 + 8 = 13224 ∧
+    ((8 * 1 * (profileStatLhlZk72.lSec + profileStatLhlZk72.rank) - 12) * 18 = 14760 ∧
+     8 * 1 * (profileStatLhlZk72.rank + profileStatLhlZk72.ties) * 60 + 256 + 8 = 14184 ∧
      (∀ S : Spliff.ZK.V4.Support, (∃ i, S i) →
        let s := Spliff.ZK.V4.slots S
        8 * s * (profileStatLhlZk72.rank + profileStatLhlZk72.ties) * 60 + 256 + 8 ≤
@@ -2738,11 +3307,12 @@ theorem certified_v03_profiles_budget :
          Spliff.ZK.V4.size (Spliff.ZK.V4.entropy .threeTies S))) := by
   refine ⟨by unfold ProfileBudgetOk profileCompactZk; decide +kernel,
     by unfold ProfileBudgetOk profileZeroAbortZk; decide +kernel,
+    by unfold ProfileBudgetOk profileStatLhlZk; decide +kernel,
     by unfold ProfileBudgetOk profileStatLhlZk72; decide +kernel, ?_, by decide, by decide, ?_⟩
   · intro prof hmem c₁ c₂ h1 h2 hdiff
     have hcInf : prof.cInf = 31 := by
       simp only [List.mem_cons, List.not_mem_nil, or_false] at hmem
-      rcases hmem with rfl | rfl | rfl <;> rfl
+      rcases hmem with rfl | rfl | rfl | rfl <;> rfl
     rw [hcInf] at h1 h2
     have hnz : ∃ i, c₁ i - c₂ i ≠ 0 := by
       obtain ⟨i, hi⟩ := hdiff
@@ -2759,8 +3329,8 @@ theorem certified_v03_profiles_budget :
     have hs := Spliff.ZK.stat_lhl_v4_all_255_slot_characters_bound S hn
     dsimp only at hs
     refine ⟨?_, hbud⟩
-    change 8 * Spliff.ZK.V4.slots S * (24 + 3) * 60 + 256 + 8 ≤
-      (8 * Spliff.ZK.V4.slots S * (72 + 24) - 12) * 18
+    change 8 * Spliff.ZK.V4.slots S * (26 + 3) * 60 + 256 + 8 ≤
+      (8 * Spliff.ZK.V4.slots S * (78 + 26) - 12) * 18
     unfold Spliff.ZK.V4.slots
     omega
 
@@ -3375,6 +3945,12 @@ private theorem pow7_768_lt : 7 ^ 768 * 2 ^ 147 < 8 ^ 768 := by
   rw [Nat.mul_pow, ← Nat.pow_mul, ← Nat.pow_mul, ← Nat.pow_mul] at h3
   exact h3
 
+set_option exponentiation.threshold 4096 in
+private theorem pow7_1024_lt : 7 ^ 1024 * 2 ^ 197 < 8 ^ 1024 := by decide +kernel
+
+/-- Deployed `B4` 2-prime product modulus `2013265921 * 2130706433` (`crates/spliff-core/src/b4.rs`). -/
+def Q_B4_DEPLOYED : Nat := 2013265921 * 2130706433
+
 /-- **True All-`Bin1` Tensor Fractional Clearing (`tensor_bin1_fractional_clearing`)**:
 By contrast with `tooth13_rademacher_tensor_mod2_blindspot` (where Rademacher `±1` tensor
 factors suffer a 100% `mod 2` blindspot), using `Bin1 ∈ {-1, 0, +1}` (weights `1/4, 1/2, 1/4`)
@@ -3392,7 +3968,11 @@ for EVERY tensor factor achieves pure-discrete, CLT-free exponential fractional 
    (`8 * countPass3D ≤ 7 * 4^{n₁ + n₂ + n₃}`), `R` independent rows satisfy
    `countPass3D_R = countPass3D^R` with probability `≤ (7/8)^R`, and:
    - at `R = 688` rows: `7^688 * 2^132 < 8^688` and `Pr[all 688 rows pass] < 2^{-132}`,
-   - at `R = 768` rows: `7^768 * 2^147 < 8^768` and `Pr[all 768 rows pass] < 2^{-147}`. -/
+   - at `R = 768` rows: `7^768 * 2^147 < 8^768` and `Pr[all 768 rows pass] < 2^{-147}`,
+   - at deployed `R = 1024` rows (`tensor_bin1.rs::R = 1024`, `MAX_LOG_J = 38`):
+     `7^1024 * 2^197 < 8^1024`, `Pr[all 1024 rows pass] < 2^{-197}`, and the exact
+     `MAX_LOG_J = 38` no-wrap margin `254 * 524800 + 2^38 * 32760 < q` holds for BOTH
+     `P60` and `Q_B4_DEPLOYED`! -/
 theorem tensor_bin1_fractional_clearing :
     -- (1) 1-Factor `Bin1^n` clearing (`≤ 1/2`)
     (∀ (q ν n B_proj B_u iStar : Nat) (wMod u : Vec),
@@ -3444,8 +4024,14 @@ theorem tensor_bin1_fractional_clearing :
          Frac.twoNeg 132 ∧
        7 ^ 768 * 2 ^ 147 < 8 ^ 768 ∧
        Frac.ofDiv (countPass3D_R q n1 n2 n3 768 B_proj wMod) (4 ^ (768 * (n1 + n2 + n3))) <
-         Frac.twoNeg 147)) := by
-  refine ⟨?_, ?_, ?_⟩
+         Frac.twoNeg 147 ∧
+       7 ^ 1024 * 2 ^ 197 < 8 ^ 1024 ∧
+       Frac.ofDiv (countPass3D_R q n1 n2 n3 1024 B_proj wMod) (4 ^ (1024 * (n1 + n2 + n3))) <
+         Frac.twoNeg 197)) ∧
+    -- (4) Deployed `R = 1024, MAX_LOG_J = 38` (`B_proj = 524800, B_u = 32760, Δ_max = 254`) no-wrap margin
+    (254 * 524800 + 2 ^ 38 * 32760 < P60 ∧
+     254 * 524800 + 2 ^ 38 * 32760 < Q_B4_DEPLOYED) := by
+  refine ⟨?_, ?_, ?_, by decide +kernel⟩
   · -- (1) 1-Factor `Bin1^n`
     intro q ν n B_proj B_u iStar wMod u hq hi hnd hcong hu hmargin
     have himp : ∀ b, (∀ i, i < n → b i = 0 ∨ b i = -1 ∨ b i = 1) →
@@ -3629,9 +4215,117 @@ theorem tensor_bin1_fractional_clearing :
       exact Nat.lt_of_mul_lt_mul_left hlt
     exact ⟨h8single, hfrac1, hR,
       pow7_688_lt, htail 688 132 pow7_688_lt,
-      pow7_768_lt, htail 768 147 pow7_768_lt⟩
+      pow7_768_lt, htail 768 147 pow7_768_lt,
+      pow7_1024_lt, htail 1024 197 pow7_1024_lt⟩
 
 end TensorBin1Clearing
+
+/-- Discharge the clearing premise at every permitted tensor shape, for
+either modulus. The pointwise cap is the difference of two Z digits
+reconstructed at radix 181. The margin does not depend on the row count. -/
+theorem tensor_bin1_deployed_margin (ν n1 n2 n3 B_proj B_u q : Nat)
+    (den : ν ≤ 254) (shape : n1 * n2 * n3 ≤ 2^38)
+    (proj : B_proj ≤ 524800) (num : B_u ≤ 2 * 16380)
+    (modulus : q = P60 ∨ q = Q_B4_DEPLOYED) :
+    ν * B_proj + n1 * n2 * n3 * B_u < q := by
+  apply Nat.lt_of_le_of_lt (Nat.add_le_add (Nat.mul_le_mul den proj) (Nat.mul_le_mul shape num))
+  rcases modulus with rfl | rfl <;> decide +kernel
+
+/-! ## Section 6. Stage-1 radii -/
+
+section DeployedStage1Radii
+
+open PositiveConeGram.Extraction PositiveConeGram.SecurityReduction
+open PositiveConeGram.TopLevel PositiveConeGram.SchwartzZippel
+
+/-- Folded Z has coordinate cap 16380. Round its Euclidean bound up to
+the next multiple of K times 127 as required by `bCol`. For Y, the norm
+cap is 32 times the per-row cap over 1024 rows. -/
+private def foldedGramParams (d rank q K sqrtM : Nat) : GramParams :=
+  { d, kappa := rank, M := sqrtM^2, K, tau := 18, nProj := 1024,
+    q, beta0 := ((16380 * sqrtM + 127*K - 1) / (127*K) : Nat),
+    bAlpha := 127, deltaMax := 254, bProj := 32 * 524800, theta := 0 }
+
+def deployedB4GramParams (sqrtM : Nat) : GramParams :=
+  foldedGramParams 256 6 Q_B4_DEPLOYED 1024 sqrtM
+
+def deployedPm60GramParams (K sqrtM : Nat) : GramParams :=
+  foldedGramParams 64 12 P60 K sqrtM
+
+/-- The explicit link verifier bounds squared norms by `4·127²·K·M`
+and `256²·M`. At K=1024, M=2^20 the first cap is exactly (64·127·K)². -/
+def explicitB4GramParams : GramParams :=
+  { deployedB4GramParams 1024 with beta0 := 64, bProj := 256*1024, nProj := 256 }
+
+/-- Unconditioned extraction margins, alphabet units and projection bounds. -/
+def DeployedStage1RadiiOk (p : GramParams) : Prop :=
+  Spliff.InteractiveRewinding.Strict p ∧
+  ((List.range p.deltaMax.toNat).all (fun d => Nat.gcd (d + 1) p.q == 1)) = true ∧
+  2 * (p.M : Int) ≤ (p.q : Int) - 1 ∧
+  2 * p.deltaMax * p.bProj + 2 * (p.M : Int) * (p.K : Int) * p.bAlpha < (p.q : Int) ∧
+  (Frac.ofDiv (p.K + 1) (255 ^ p.tau) + epsGram 255 p.tau) < Frac.twoNeg 128 ∧
+  Frac.ofDiv (p.K * 7 ^ p.nProj) (8 ^ p.nProj) < Frac.twoNeg 187
+
+private def strict_decidable (p : GramParams) :
+    Decidable (Spliff.InteractiveRewinding.Strict p) := by
+  let P : Prop :=
+    3 ≤ p.q ∧ p.q % 2 = 1 ∧ 0 ≤ p.bAlpha ∧ 0 ≤ bCol p ∧ 1 ≤ p.deltaMax ∧
+    0 ≤ p.bProj ∧ 2 * p.bProj < (p.q : Int) ∧
+    2 * p.deltaMax * p.bProj + 2 * bCol p < (p.q : Int) ∧
+    betaUniq p < (p.q : Int) ∧ betaConsUncond p < (p.q : Int)
+  have hiff : P ↔ Spliff.InteractiveRewinding.Strict p :=
+    ⟨fun ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10⟩ => ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10⟩,
+     fun ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10⟩ => ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10⟩⟩
+  exact decidable_of_iff P hiff
+
+instance (p : GramParams) : Decidable (DeployedStage1RadiiOk p) := by
+  unfold DeployedStage1RadiiOk
+  haveI : Decidable (Spliff.InteractiveRewinding.Strict p) := strict_decidable p
+  exact inferInstance
+
+set_option exponentiation.threshold 4096 in
+set_option maxRecDepth 8192 in
+/-- At one full B4 block and at the tensor size limit, the actual
+moduli satisfy the strict extraction inequalities without a Wald premise. -/
+theorem deployed_b4_and_pm60_strict_radii_certified :
+    DeployedStage1RadiiOk (deployedB4GramParams 1024) ∧
+    DeployedStage1RadiiOk (deployedB4GramParams (2^19)) ∧
+    DeployedStage1RadiiOk (deployedPm60GramParams 128 1024) ∧
+    DeployedStage1RadiiOk (deployedPm60GramParams 1024 (2^19)) ∧
+    Spliff.InteractiveRewinding.Strict explicitB4GramParams := by
+  exact ⟨by decide +kernel, by decide +kernel, by decide +kernel,
+    by decide +kernel, by constructor <;> decide +kernel⟩
+
+/-- Pin both rank and radius. The first pair of radii uses the exact
+folded cap. The second uses the slightly larger integral Gram parameter.
+The explicit path has its own lower norm caps. -/
+theorem b4_rank6_unconditioned_radii :
+    let p := deployedB4GramParams 1024
+    let c : Int := 16380 * 1024
+    p.d * p.kappa = 1536 ∧ p.K = 1024 ∧ p.tau = 18 ∧ p.M = 2^20 ∧
+    c ≤ bCol p ∧ p.nProj * 524800^2 = p.bProj.toNat^2 ∧
+    (1 + 2 * (p.K : Int) * p.bAlpha) * c = 4362638192640 ∧
+    4 * p.deltaMax * c = 17041489920 ∧
+    betaConsUncond p = 4363437210624 ∧ betaUniq p = 17044611072 ∧
+    betaConsUncond p < (p.q : Int) ∧ betaUniq p < (p.q : Int) ∧
+    bCol explicitB4GramParams ^ 2 = 4 * 127^2 * 1024 * 2^20 ∧
+    betaConsUncond explicitB4GramParams = 2164806057984 ∧
+    betaUniq explicitB4GramParams = 8456241152 ∧
+    (16380 : Int) * 2^19 ≤ bCol (deployedB4GramParams (2^19)) ∧
+    profileStatLhlZk.rank = 26 ∧ profileStatLhlZk.lSec = 78 := by
+  decide +kernel
+
+set_option exponentiation.threshold 4096 in
+/-- Include the extra port term in the K+1 numerator, as well as the
+union over all K columns for each projection law. -/
+theorem closed_world_k1024_tau18_lt_2neg133 :
+    let base := Frac.ofDiv 1025 (255^18) + epsGram 255 18
+    Frac.ofDiv 1024 (2^256) + base < Frac.twoNeg 133 ∧
+    Frac.ofDiv (1024 * 7^1024) (8^1024) + base < Frac.twoNeg 133 ∧
+    Frac.ofDiv (1024 * 7^768) (8^768) + base < Frac.twoNeg 133 := by
+  decide +kernel
+
+end DeployedStage1Radii
 
 end Spliff.ConfidenceTheorems
 
@@ -3647,8 +4341,16 @@ open PositiveConeGram.AxiomAudit in
   Spliff.ConfidenceTheorems.bin1_256_clt_free_lower_tail
   Spliff.ConfidenceTheorems.b4_wald_rank_reduction_sound
   Spliff.ConfidenceTheorems.sequential_kernel_tv_bound
+  Spliff.ConfidenceTheorems.whiteout_mod4_irs_subMarkov_simulation
+  Spliff.ConfidenceTheorems.whiteout_step_acceptance_mass
+  Spliff.ConfidenceTheorems.whiteout_attempt_acceptance_mass
+  Spliff.ConfidenceTheorems.whiteout_truncated_chain_tv
   Spliff.ConfidenceTheorems.finite_precision_irs_tv_bound
   Spliff.ConfidenceTheorems.encodeOp_prefix_free
   Spliff.ConfidenceTheorems.framed_transcript_injective
   Spliff.ConfidenceTheorems.certified_v03_profiles_budget
   Spliff.ConfidenceTheorems.tensor_bin1_fractional_clearing
+  Spliff.ConfidenceTheorems.deployed_b4_and_pm60_strict_radii_certified
+  Spliff.ConfidenceTheorems.tensor_bin1_deployed_margin
+  Spliff.ConfidenceTheorems.b4_rank6_unconditioned_radii
+  Spliff.ConfidenceTheorems.closed_world_k1024_tau18_lt_2neg133

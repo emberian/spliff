@@ -23,10 +23,15 @@ columns, carry radix `2^23`, digit width `20`). Sections 9 and 10 are not about 
 5. `lattice_digit_matrix_check`, `lattice_slot_product_check`: the `matrix-dot`,
    `matrix-wrap` and `matrix-image` rows of `lattice` are equivalent to the product equation
    modulo `P60` at one output position of one slot (`digit20_spec`).
-6. `squareForm_value`, `norm_range_check`, `norm_chain_sound_complete`: the squares, range
-   rows and running sum of `norm`.
-7. `dot60_sound`: `Kernel::dot60` is exact by the Chinese remainder theorem over its 23
-   moduli.
+6. `squareForm_value`, `wireLinkProduct_exact`, `wireLink_square_single_sound_complete`,
+   `wireLink_square_two_limb_unsigned_sound_complete`,
+   `wireLink_square_two_limb_signed_sound_complete`, `wireLink_square_i32_sound_complete`,
+   `norm_range_check`, `norm_chain_sound_complete`: the squares (including zero-AND
+   `WireLink::Product` limb squaring), range rows and running sum of `norm`.
+7. `dot60_sound`, `karatsuba3_20_mul_sound_complete`,
+   `dot60_wireLink_karatsuba_sound_complete`, `dot60_wireLink_schoolbook_sound_complete`,
+   `dot60_wireLink_l1_headroom`: exact `Kernel::dot60` over `ℤ`, both via the legacy
+   23-modulus CRT and via zero-AND `3 × 20`-bit `WireLink::Product` limbs with `Kernel::zero`.
 8. `ntt16_slot8_mul_sound`: the 16-point product of `Kernel::spectrum` and
    `Kernel::interpolate` equals the product in `F_P60[X]/(X^8 - zeta)`.
 9. The norm-reset fold. `norm_reset_honest_fold_invariant`: an honest prover keeps a short
@@ -37,7 +42,8 @@ columns, carry radix `2^23`, digit width `20`). Sections 9 and 10 are not about 
    openings. No verifier in the reference implementation checks the fold.
 10. `tree_conditional_extraction`, `chain_conditional_extraction`: induction over an ASSUMED
     per-node extraction step. No object in the Rust satisfies that assumption, and
-    `treeBudget`, `chainBudget` are definitions that bound no probability.
+    `treeBudget_union_bound` and `chainBudget_union_bound` bound accepting extraction
+    failures given unconditional bounds for the individual nodes of a finite run.
 
 Not modelled: the copy links that route wires between stages, the slot transform stage
 (`ring_transform_stage`), `Kernel::canonical`, the `nonce` and `operator` stages, the hash
@@ -1110,6 +1116,335 @@ theorem squareForm_value {weight : Int} {twos : Bool} {x : List Int} {v : Int}
     generalize (2 : Int) ^ l.length = P
     grind
 
+/-- **`WireLink::Product` exactness over `ℤ`.** For bit widths `a_bits + b_bits ≤ 59`, an
+unsigned `a_bits`-bit word `a ∈ [0, 2^a_bits)`, an unsigned `b_bits`-bit word
+`b ∈ [0, 2^b_bits)`, and an unsigned `(a_bits + b_bits)`-bit word `p ∈ [0, 2^(a_bits + b_bits))`:
+both `a * b` and `p` lie strictly below `2^59 < P60`, so `a * b ≡ p (mod P60)` is equivalent to
+exact integer equality `a * b = p`. -/
+theorem wireLinkProduct_exact (a_bits b_bits : Nat) (hw : a_bits + b_bits ≤ 59)
+    (a b p : Int)
+    (ha : 0 ≤ a ∧ a < 2 ^ a_bits) (hb : 0 ≤ b ∧ b < 2 ^ b_bits)
+    (hp : 0 ≤ p ∧ p < 2 ^ (a_bits + b_bits)) :
+    (0 ≤ a * b ∧ a * b < 2 ^ (a_bits + b_bits) ∧ (2 : Int) ^ (a_bits + b_bits) < (P60 : Int)) ∧
+    ((a * b - p) % (P60 : Int) = 0 ↔ a * b = p) := by
+  have hpa : (1 : Int) ≤ 2 ^ a_bits := Int.pow_pos (by decide)
+  have hpb : (1 : Int) ≤ 2 ^ b_bits := Int.pow_pos (by decide)
+  have hmul_nn : 0 ≤ a * b := Int.mul_nonneg ha.1 hb.1
+  have hmul_lt : a * b < 2 ^ (a_bits + b_bits) := by
+    have h1 : a * b ≤ (2 ^ a_bits - 1) * b := Int.mul_le_mul_of_nonneg_right (by omega) hb.1
+    have h2 : (2 ^ a_bits - 1) * b ≤ (2 ^ a_bits - 1) * (2 ^ b_bits - 1) :=
+      Int.mul_le_mul_of_nonneg_left (by omega) (by omega)
+    have h3 : ((2 : Int) ^ a_bits - 1) * ((2 : Int) ^ b_bits - 1) =
+        (2 : Int) ^ a_bits * (2 : Int) ^ b_bits - (2 : Int) ^ a_bits - (2 : Int) ^ b_bits + 1 := by
+      rw [Int.sub_mul, Int.mul_sub, Int.mul_sub, Int.one_mul, Int.mul_one]
+      omega
+    rw [Int.pow_add]
+    omega
+  have hpow_lt : (2 : Int) ^ (a_bits + b_bits) < (P60 : Int) := by
+    have hnat : 2 ^ (a_bits + b_bits) ≤ 2 ^ 59 := Nat.pow_le_pow_right (by decide) hw
+    have h59 : 2 ^ 59 < P60 := by decide
+    have hlt : 2 ^ (a_bits + b_bits) < P60 := Nat.lt_of_le_of_lt hnat h59
+    rw [← natCast_two_pow]
+    exact Int.ofNat_lt.mpr hlt
+  refine ⟨⟨hmul_nn, hmul_lt, hpow_lt⟩, ?_⟩
+  constructor
+  · intro hmod
+    have hlt : (a * b - p).natAbs < (P60 : Int).natAbs := by
+      rw [Int.natAbs_natCast]
+      have hP : (0 : Int) < (P60 : Int) := by decide
+      omega
+    have hz : a * b - p = 0 :=
+      Int.eq_zero_of_dvd_of_natAbs_lt_natAbs (Int.dvd_of_emod_eq_zero hmod) hlt
+    omega
+  · intro heq
+    rw [heq, Int.sub_self]
+    rfl
+
+/-- **Single `WireLink::Product` squaring (`w ≤ 29`, `w + w ≤ 58 ≤ 59`, zero `AND` gates).**
+1. Unsigned `w`-bit word `x ∈ [0, 2^w)`: one `WireLink::Product` gives exact `p = x^2` over `ℤ`.
+2. Signed two's complement `w`-bit word (`1 ≤ w ≤ 29`, `FitsSigned w x`): shifting
+   `y = x + 2^(w - 1) ∈ [0, 2^w)` and taking one `WireLink::Product` `p ≡ y * y (mod P60)`
+   gives exact `p - 2^w * x - 2^(2 * w - 2) = x * x` over `ℤ`, with completeness.
+3. Magnitude decomposition (`|x| < 2^29`): for sign bit `s ∈ {0, 1}` and unsigned 29-bit
+   magnitude `mag ∈ [0, 2^29)` with `mag - x = 2 * (s * mag)`, one `29 × 29 → 58`
+   `WireLink::Product` `p ≡ mag * mag (mod P60)` gives exact `p = x * x` over `ℤ`, with
+   completeness. -/
+theorem wireLink_square_single_sound_complete :
+    (∀ (w : Nat), w ≤ 29 → ∀ (x p : Int),
+      0 ≤ x ∧ x < 2 ^ w → 0 ≤ p ∧ p < 2 ^ (w + w) →
+      ((x * x - p) % (P60 : Int) = 0 ↔ p = x * x)) ∧
+    (∀ (w : Nat), 1 ≤ w → w ≤ 29 → ∀ (x : Int), FitsSigned w x →
+      (∀ (y p : Int), 0 ≤ y ∧ y < 2 ^ w → 0 ≤ p ∧ p < 2 ^ (w + w) →
+        y - x - 2 ^ (w - 1) = 0 → (y * y - p) % (P60 : Int) = 0 →
+        p - 2 ^ w * x - 2 ^ (2 * w - 2) = x * x) ∧
+      (∃ (y p : Int), (0 ≤ y ∧ y < 2 ^ w) ∧ (0 ≤ p ∧ p < 2 ^ (w + w)) ∧
+        y - x - 2 ^ (w - 1) = 0 ∧ (y * y - p) % (P60 : Int) = 0 ∧
+        p - 2 ^ w * x - 2 ^ (2 * w - 2) = x * x)) ∧
+    (∀ (x : Int), x.natAbs < 2 ^ 29 →
+      (∀ (s mag p : Int), (s = 0 ∨ s = 1) → 0 ≤ mag ∧ mag < 2 ^ 29 → 0 ≤ p ∧ p < 2 ^ 58 →
+        mag - x = 2 * (s * mag) → (mag * mag - p) % (P60 : Int) = 0 →
+        p = x * x) ∧
+      (∃ (s mag p : Int), (s = 0 ∨ s = 1) ∧ (0 ≤ mag ∧ mag < 2 ^ 29) ∧ (0 ≤ p ∧ p < 2 ^ 58) ∧
+        mag - x = 2 * (s * mag) ∧ (mag * mag - p) % (P60 : Int) = 0 ∧ p = x * x)) := by
+  refine ⟨?_, ?_, ?_⟩
+  · intro w hw x p hx hp
+    have hex := (wireLinkProduct_exact w w (by omega) x x p hx hx hp).2
+    constructor
+    · intro h; exact (hex.mp h).symm
+    · intro h; exact hex.mpr h.symm
+  · intro w hw1 hw29 x hfit
+    have hpow_w : (2 : Int) ^ w = 2 * 2 ^ (w - 1) := by
+      have hw' : w = (w - 1) + 1 := by omega
+      conv => lhs; rw [hw', Int.pow_succ]
+      omega
+    have hpow_2w : (2 : Int) ^ (2 * w - 2) = 2 ^ (w - 1) * 2 ^ (w - 1) := by
+      have he : 2 * w - 2 = (w - 1) + (w - 1) := by omega
+      rw [he, Int.pow_add]
+    have hfit' : -(2 : Int) ^ (w - 1) ≤ x ∧ x < 2 ^ (w - 1) := hfit
+    have hsound : ∀ (y p : Int), 0 ≤ y ∧ y < 2 ^ w → 0 ≤ p ∧ p < 2 ^ (w + w) →
+        y - x - 2 ^ (w - 1) = 0 → (y * y - p) % (P60 : Int) = 0 →
+        p - 2 ^ w * x - 2 ^ (2 * w - 2) = x * x := by
+      intro y p hy hp hyx hmod
+      have hp_eq : y * y = p := (wireLinkProduct_exact w w (by omega) y y p hy hy hp).2.mp hmod
+      rw [← hp_eq, hpow_w, hpow_2w]
+      generalize (2 : Int) ^ (w - 1) = S at hyx ⊢
+      grind
+    refine ⟨hsound, ?_⟩
+    let y : Int := x + 2 ^ (w - 1)
+    have hy : 0 ≤ y ∧ y < 2 ^ w := by dsimp only [y]; rw [hpow_w]; omega
+    have hpy : 0 ≤ y * y ∧ y * y < 2 ^ (w + w) :=
+      let h0 := (wireLinkProduct_exact w w (by omega) y y 0 hy hy ⟨Int.le_refl 0, Int.pow_pos (by decide)⟩).1
+      ⟨h0.1, h0.2.1⟩
+    refine ⟨y, y * y, hy, hpy, by dsimp only [y]; omega, by rw [Int.sub_self]; rfl, ?_⟩
+    exact hsound y (y * y) hy hpy (by dsimp only [y]; omega) (by rw [Int.sub_self]; rfl)
+  · intro x hx
+    have hsound : ∀ (s mag p : Int), (s = 0 ∨ s = 1) → 0 ≤ mag ∧ mag < 2 ^ 29 →
+        0 ≤ p ∧ p < 2 ^ 58 → mag - x = 2 * (s * mag) → (mag * mag - p) % (P60 : Int) = 0 →
+        p = x * x := by
+      intro s mag p hs hmag hp hrel hmod
+      have hp_eq : mag * mag = p :=
+        (wireLinkProduct_exact 29 29 (by decide) mag mag p hmag hmag hp).2.mp hmod
+      rw [← hp_eq]
+      rcases hs with rfl | rfl
+      · have : mag = x := by omega
+        rw [this]
+      · have : mag = -x := by omega
+        rw [this, Int.neg_mul_neg]
+    refine ⟨hsound, ?_⟩
+    let s : Int := if x < 0 then 1 else 0
+    let mag : Int := (x.natAbs : Int)
+    have hs : s = 0 ∨ s = 1 := by
+      dsimp only [s]; split
+      · exact Or.inr rfl
+      · exact Or.inl rfl
+    have hmag : 0 ≤ mag ∧ mag < 2 ^ 29 := by
+      dsimp only [mag]
+      rw [← natCast_two_pow]
+      exact ⟨Int.natCast_nonneg _, Int.ofNat_lt.mpr hx⟩
+    have hrel : mag - x = 2 * (s * mag) := by
+      dsimp only [s, mag]
+      split
+      · omega
+      · omega
+    have hpm : 0 ≤ mag * mag ∧ mag * mag < 2 ^ 58 :=
+      let h0 := (wireLinkProduct_exact 29 29 (by decide) mag mag 0 hmag hmag
+        ⟨Int.le_refl 0, Int.pow_pos (by decide)⟩).1
+      ⟨h0.1, h0.2.1⟩
+    refine ⟨s, mag, mag * mag, hs, hmag, hpm, hrel, by rw [Int.sub_self]; rfl, ?_⟩
+    exact hsound s mag (mag * mag) hs hmag hpm hrel (by rw [Int.sub_self]; rfl)
+
+/-- **Two-limb unsigned `WireLink::Product` squaring (`m, h_bits ≤ 29`, `3` products, zero `AND`
+gates).** Covers unsigned words up to 58 bits (in particular the 38-bit unsigned `limit` of
+`challenge-operator` at `m = 19, h_bits = 19`). -/
+theorem wireLink_square_two_limb_unsigned_sound_complete (m h_bits : Nat)
+    (hm : m ≤ 29) (hh : h_bits ≤ 29) :
+    (∀ (l h p_ll p_lh p_hh : Int),
+      (0 ≤ l ∧ l < 2 ^ m) → (0 ≤ h ∧ h < 2 ^ h_bits) →
+      (0 ≤ p_ll ∧ p_ll < 2 ^ (m + m)) →
+      (0 ≤ p_lh ∧ p_lh < 2 ^ (m + h_bits)) →
+      (0 ≤ p_hh ∧ p_hh < 2 ^ (h_bits + h_bits)) →
+      (l * l - p_ll) % (P60 : Int) = 0 →
+      (l * h - p_lh) % (P60 : Int) = 0 →
+      (h * h - p_hh) % (P60 : Int) = 0 →
+      p_ll + 2 ^ (m + 1) * p_lh + 2 ^ (2 * m) * p_hh = (l + 2 ^ m * h) * (l + 2 ^ m * h)) ∧
+    (∀ (x : Int), 0 ≤ x ∧ x < 2 ^ (m + h_bits) →
+      ∃ (l h p_ll p_lh p_hh : Int),
+        (0 ≤ l ∧ l < 2 ^ m) ∧ (0 ≤ h ∧ h < 2 ^ h_bits) ∧
+        l + 2 ^ m * h = x ∧
+        (0 ≤ p_ll ∧ p_ll < 2 ^ (m + m)) ∧
+        (0 ≤ p_lh ∧ p_lh < 2 ^ (m + h_bits)) ∧
+        (0 ≤ p_hh ∧ p_hh < 2 ^ (h_bits + h_bits)) ∧
+        (l * l - p_ll) % (P60 : Int) = 0 ∧
+        (l * h - p_lh) % (P60 : Int) = 0 ∧
+        (h * h - p_hh) % (P60 : Int) = 0 ∧
+        p_ll + 2 ^ (m + 1) * p_lh + 2 ^ (2 * m) * p_hh = x * x) := by
+  have hsound : ∀ (l h p_ll p_lh p_hh : Int),
+      (0 ≤ l ∧ l < 2 ^ m) → (0 ≤ h ∧ h < 2 ^ h_bits) →
+      (0 ≤ p_ll ∧ p_ll < 2 ^ (m + m)) →
+      (0 ≤ p_lh ∧ p_lh < 2 ^ (m + h_bits)) →
+      (0 ≤ p_hh ∧ p_hh < 2 ^ (h_bits + h_bits)) →
+      (l * l - p_ll) % (P60 : Int) = 0 →
+      (l * h - p_lh) % (P60 : Int) = 0 →
+      (h * h - p_hh) % (P60 : Int) = 0 →
+      p_ll + 2 ^ (m + 1) * p_lh + 2 ^ (2 * m) * p_hh = (l + 2 ^ m * h) * (l + 2 ^ m * h) := by
+    intro l h p_ll p_lh p_hh hl hhr hpll hplh hphh ell elh ehh
+    have h1 : l * l = p_ll := (wireLinkProduct_exact m m (by omega) l l p_ll hl hl hpll).2.mp ell
+    have h2 : l * h = p_lh := (wireLinkProduct_exact m h_bits (by omega) l h p_lh hl hhr hplh).2.mp elh
+    have h3 : h * h = p_hh := (wireLinkProduct_exact h_bits h_bits (by omega) h h p_hh hhr hhr hphh).2.mp ehh
+    rw [← h1, ← h2, ← h3, Int.pow_succ, Nat.two_mul, Int.pow_add]
+    generalize (2 : Int) ^ m = P
+    grind
+  refine ⟨hsound, ?_⟩
+  intro x hx
+  have hpm : (0 : Int) < 2 ^ m := Int.pow_pos (by decide)
+  let l : Int := x % 2 ^ m
+  let h : Int := x / 2 ^ m
+  have hl : 0 ≤ l ∧ l < 2 ^ m :=
+    ⟨Int.emod_nonneg x (Int.ne_of_gt hpm), Int.emod_lt_of_pos x hpm⟩
+  have hdecomp : l + 2 ^ m * h = x := Int.emod_add_mul_ediv x (2 ^ m)
+  have hhr : 0 ≤ h ∧ h < 2 ^ h_bits := by
+    have hnn : 0 ≤ h := Int.ediv_nonneg hx.1 (Int.le_of_lt hpm)
+    have hlt : h < 2 ^ h_bits := by
+      apply Classical.byContradiction
+      intro hcon
+      have hge : 2 ^ h_bits ≤ h := by omega
+      have hmul := Int.mul_le_mul_of_nonneg_left hge (Int.le_of_lt hpm)
+      rw [← Int.pow_add] at hmul
+      omega
+    exact ⟨hnn, hlt⟩
+  have hpll : 0 ≤ l * l ∧ l * l < 2 ^ (m + m) :=
+    let h0 := (wireLinkProduct_exact m m (by omega) l l 0 hl hl
+      ⟨Int.le_refl 0, Int.pow_pos (by decide)⟩).1
+    ⟨h0.1, h0.2.1⟩
+  have hplh : 0 ≤ l * h ∧ l * h < 2 ^ (m + h_bits) :=
+    let h0 := (wireLinkProduct_exact m h_bits (by omega) l h 0 hl hhr
+      ⟨Int.le_refl 0, Int.pow_pos (by decide)⟩).1
+    ⟨h0.1, h0.2.1⟩
+  have hphh : 0 ≤ h * h ∧ h * h < 2 ^ (h_bits + h_bits) :=
+    let h0 := (wireLinkProduct_exact h_bits h_bits (by omega) h h 0 hhr hhr
+      ⟨Int.le_refl 0, Int.pow_pos (by decide)⟩).1
+    ⟨h0.1, h0.2.1⟩
+  refine ⟨l, h, l * l, l * h, h * h, hl, hhr, hdecomp, hpll, hplh, hphh,
+    by rw [Int.sub_self]; rfl, by rw [Int.sub_self]; rfl, by rw [Int.sub_self]; rfl, ?_⟩
+  rw [← hdecomp]
+  exact hsound l h (l * l) (l * h) (h * h) hl hhr hpll hplh hphh
+    (by rw [Int.sub_self]; rfl) (by rw [Int.sub_self]; rfl) (by rw [Int.sub_self]; rfl)
+
+/-- **Two-limb signed two's complement `WireLink::Product` squaring (`1 ≤ h_bits ≤ 29`,
+`m ≤ 29`, `W = m + h_bits`, `3` products, zero `AND` gates).**
+Writing `x = l + 2^m * h` with unsigned `l ∈ [0, 2^m)` and two's complement `h` of `h_bits`
+bits, shifting the high limb to unsigned `h' = h + 2^(h_bits - 1) ∈ [0, 2^h_bits)` makes
+`l + 2^m * h' = x + 2^(W - 1)`. Three `WireLink::Product`s `l*l`, `l*h'`, `h'*h'` then give
+exact `x^2 = p_ll + 2^(m+1) p_lh + 2^(2m) p_hh - 2^W x - 2^(2W-2)` over `ℤ`.
+Covers full signed 32-bit `i32` in `norm` (`m = 16, h_bits = 16`) and 43-bit signed `v` in
+`challenge-operator` (`m = 21, h_bits = 22`). -/
+theorem wireLink_square_two_limb_signed_sound_complete (m h_bits : Nat)
+    (hh1 : 1 ≤ h_bits) (hm : m ≤ 29) (hh : h_bits ≤ 29) :
+    let W := m + h_bits
+    (∀ (l h h' p_ll p_lh p_hh : Int),
+      (0 ≤ l ∧ l < 2 ^ m) → (0 ≤ h' ∧ h' < 2 ^ h_bits) →
+      h' - h - 2 ^ (h_bits - 1) = 0 →
+      (0 ≤ p_ll ∧ p_ll < 2 ^ (m + m)) →
+      (0 ≤ p_lh ∧ p_lh < 2 ^ (m + h_bits)) →
+      (0 ≤ p_hh ∧ p_hh < 2 ^ (h_bits + h_bits)) →
+      (l * l - p_ll) % (P60 : Int) = 0 →
+      (l * h' - p_lh) % (P60 : Int) = 0 →
+      (h' * h' - p_hh) % (P60 : Int) = 0 →
+      let x := l + 2 ^ m * h
+      p_ll + 2 ^ (m + 1) * p_lh + 2 ^ (2 * m) * p_hh - 2 ^ W * x - 2 ^ (2 * W - 2) = x * x) ∧
+    (∀ (x : Int), FitsSigned W x →
+      ∃ (l h h' p_ll p_lh p_hh : Int),
+        (0 ≤ l ∧ l < 2 ^ m) ∧ FitsSigned h_bits h ∧ (0 ≤ h' ∧ h' < 2 ^ h_bits) ∧
+        l + 2 ^ m * h = x ∧ h' - h - 2 ^ (h_bits - 1) = 0 ∧
+        (0 ≤ p_ll ∧ p_ll < 2 ^ (m + m)) ∧
+        (0 ≤ p_lh ∧ p_lh < 2 ^ (m + h_bits)) ∧
+        (0 ≤ p_hh ∧ p_hh < 2 ^ (h_bits + h_bits)) ∧
+        (l * l - p_ll) % (P60 : Int) = 0 ∧
+        (l * h' - p_lh) % (P60 : Int) = 0 ∧
+        (h' * h' - p_hh) % (P60 : Int) = 0 ∧
+        p_ll + 2 ^ (m + 1) * p_lh + 2 ^ (2 * m) * p_hh - 2 ^ W * x - 2 ^ (2 * W - 2) = x * x) := by
+  intro W
+  have huns := wireLink_square_two_limb_unsigned_sound_complete m h_bits hm hh
+  have hpow_shift : (2 : Int) ^ m * 2 ^ (h_bits - 1) = 2 ^ (W - 1) := by
+    rw [← Int.pow_add]; congr 1; omega
+  have hpow_W : (2 : Int) ^ W = 2 * 2 ^ (W - 1) := by
+    have hW : W = (W - 1) + 1 := by omega
+    conv => lhs; rw [hW, Int.pow_succ]
+    omega
+  have hpow_2W : (2 : Int) ^ (2 * W - 2) = 2 ^ (W - 1) * 2 ^ (W - 1) := by
+    have h2W : 2 * W - 2 = (W - 1) + (W - 1) := by omega
+    rw [h2W, Int.pow_add]
+  have hsound : ∀ (l h h' p_ll p_lh p_hh : Int),
+      (0 ≤ l ∧ l < 2 ^ m) → (0 ≤ h' ∧ h' < 2 ^ h_bits) →
+      h' - h - 2 ^ (h_bits - 1) = 0 →
+      (0 ≤ p_ll ∧ p_ll < 2 ^ (m + m)) →
+      (0 ≤ p_lh ∧ p_lh < 2 ^ (m + h_bits)) →
+      (0 ≤ p_hh ∧ p_hh < 2 ^ (h_bits + h_bits)) →
+      (l * l - p_ll) % (P60 : Int) = 0 →
+      (l * h' - p_lh) % (P60 : Int) = 0 →
+      (h' * h' - p_hh) % (P60 : Int) = 0 →
+      let x := l + 2 ^ m * h
+      p_ll + 2 ^ (m + 1) * p_lh + 2 ^ (2 * m) * p_hh - 2 ^ W * x - 2 ^ (2 * W - 2) = x * x := by
+    intro l h h' p_ll p_lh p_hh hl hh' hshift hpll hplh hphh ell elh ehh x
+    have hsq := huns.1 l h' p_ll p_lh p_hh hl hh' hpll hplh hphh ell elh ehh
+    have hy : l + 2 ^ m * h' = x + 2 ^ (W - 1) := by
+      dsimp only [x]
+      have hh'eq : h' = h + 2 ^ (h_bits - 1) := by omega
+      rw [hh'eq, Int.mul_add, hpow_shift]
+      omega
+    rw [hsq, hy, hpow_W, hpow_2W]
+    generalize (2 : Int) ^ (W - 1) = S
+    grind
+  refine ⟨hsound, ?_⟩
+  intro x hfit
+  have hfit' : -(2 : Int) ^ (W - 1) ≤ x ∧ x < 2 ^ (W - 1) := hfit
+  have hy_range : 0 ≤ x + 2 ^ (W - 1) ∧ x + 2 ^ (W - 1) < 2 ^ (m + h_bits) := by
+    change 0 ≤ x + 2 ^ (W - 1) ∧ x + 2 ^ (W - 1) < 2 ^ W
+    rw [hpow_W]; omega
+  obtain ⟨l, h', p_ll, p_lh, p_hh, hl, hh', hdecomp, hpll, hplh, hphh, ell, elh, ehh, _⟩ :=
+    huns.2 (x + 2 ^ (W - 1)) hy_range
+  let h : Int := h' - 2 ^ (h_bits - 1)
+  have hh_pow : (2 : Int) ^ h_bits = 2 * 2 ^ (h_bits - 1) := by
+    have he : h_bits = (h_bits - 1) + 1 := by omega
+    conv => lhs; rw [he, Int.pow_succ]
+    omega
+  have hh_fit : FitsSigned h_bits h := by
+    unfold FitsSigned; dsimp only [h]; omega
+  have hx_eq : l + 2 ^ m * h = x := by
+    dsimp only [h]
+    rw [Int.mul_sub, hpow_shift]
+    omega
+  have hshift : h' - h - 2 ^ (h_bits - 1) = 0 := by dsimp only [h]; omega
+  refine ⟨l, h, h', p_ll, p_lh, p_hh, hl, hh_fit, hh', hx_eq, hshift,
+    hpll, hplh, hphh, ell, elh, ehh, ?_⟩
+  have hs := hsound l h h' p_ll p_lh p_hh hl hh' hshift hpll hplh hphh ell elh ehh
+  simpa only [hx_eq] using hs
+
+/-- **Full signed 32-bit (`i32`) squaring via `3` `16 × 16 → 32`-bit `WireLink::Product`s**
+(`norm` in `crates/spliff-apps/src/recursion.rs`, zero `AND` gates). Covers every two's
+complement 32-bit coordinate `x ∈ [-2^31, 2^31)` (both response `|z| ≤ 12 * 2^26 < 2^30` and
+error `|err| ≤ 56 * 2^25 < 2^31`). -/
+theorem wireLink_square_i32_sound_complete :
+    (∀ (l h h' p_ll p_lh p_hh : Int),
+      (0 ≤ l ∧ l < 2 ^ 16) → (0 ≤ h' ∧ h' < 2 ^ 16) →
+      h' - h - 2 ^ 15 = 0 →
+      (0 ≤ p_ll ∧ p_ll < 2 ^ 32) → (0 ≤ p_lh ∧ p_lh < 2 ^ 32) → (0 ≤ p_hh ∧ p_hh < 2 ^ 32) →
+      (l * l - p_ll) % (P60 : Int) = 0 →
+      (l * h' - p_lh) % (P60 : Int) = 0 →
+      (h' * h' - p_hh) % (P60 : Int) = 0 →
+      let x := l + 2 ^ 16 * h
+      p_ll + 2 ^ 17 * p_lh + 2 ^ 32 * p_hh - 2 ^ 32 * x - 2 ^ 62 = x * x) ∧
+    (∀ (x : Int), FitsSigned 32 x →
+      ∃ (l h h' p_ll p_lh p_hh : Int),
+        (0 ≤ l ∧ l < 2 ^ 16) ∧ FitsSigned 16 h ∧ (0 ≤ h' ∧ h' < 2 ^ 16) ∧
+        l + 2 ^ 16 * h = x ∧ h' - h - 2 ^ 15 = 0 ∧
+        (0 ≤ p_ll ∧ p_ll < 2 ^ 32) ∧ (0 ≤ p_lh ∧ p_lh < 2 ^ 32) ∧ (0 ≤ p_hh ∧ p_hh < 2 ^ 32) ∧
+        (l * l - p_ll) % (P60 : Int) = 0 ∧
+        (l * h' - p_lh) % (P60 : Int) = 0 ∧
+        (h' * h' - p_hh) % (P60 : Int) = 0 ∧
+        p_ll + 2 ^ 17 * p_lh + 2 ^ 32 * p_hh - 2 ^ 32 * x - 2 ^ 62 = x * x) :=
+  wireLink_square_two_limb_signed_sound_complete 16 16 (by decide) (by decide) (by decide)
+
 /-- The two range rows of `norm` for one coordinate `x = lo + 2^k * hi`, with `lo` the low
 `k < 32` wires and `bound` a 6-wire word. The rows `bound + hi = s1` (7-wire slack) and
 `32 * bound - 32 * hi - popcount(lo) = s2` (12-wire slack) hold for some slacks if and only if
@@ -1338,6 +1673,410 @@ theorem dot60_sound {n : Nat} (hn : n ≤ 8) (a b : Fin n → Int)
   have hzero := dot60_crt_exact ((finSum fun i => a i * b i) - (P60 : Int) * q - y)
     (by rw [h124, p60_lit]; omega) hmod
   omega
+
+/-- **Exact `60 × 60 → 120` unsigned multiplication via `3 × 20`-bit limbs and `6` Karatsuba
+`WireLink::Product`s (`3` of `20 × 20 → 40` and `3` of `21 × 21 → 42`, all `≤ 42 ≤ 59`, zero
+`AND` gates).** Matches `Kernel::mul60_karatsuba` in `crates/spliff-apps/src/recursion.rs`. -/
+theorem karatsuba3_20_mul_sound_complete (a b : Int)
+    (ha : 0 ≤ a ∧ a < 2 ^ 60) (hb : 0 ≤ b ∧ b < 2 ^ 60) :
+    let a0 := digit20 a 0; let a1 := digit20 a 1; let a2 := digit20 a 2
+    let b0 := digit20 b 0; let b1 := digit20 b 1; let b2 := digit20 b 2
+    (∀ (s01 s02 s12 t01 t02 t12 d0 d1 d2 m01 m02 m12 : Int),
+      s01 = a0 + a1 → s02 = a0 + a2 → s12 = a1 + a2 →
+      t01 = b0 + b1 → t02 = b0 + b2 → t12 = b1 + b2 →
+      (0 ≤ d0 ∧ d0 < 2 ^ 40) → (0 ≤ d1 ∧ d1 < 2 ^ 40) → (0 ≤ d2 ∧ d2 < 2 ^ 40) →
+      (0 ≤ m01 ∧ m01 < 2 ^ 42) → (0 ≤ m02 ∧ m02 < 2 ^ 42) → (0 ≤ m12 ∧ m12 < 2 ^ 42) →
+      (a0 * b0 - d0) % (P60 : Int) = 0 →
+      (a1 * b1 - d1) % (P60 : Int) = 0 →
+      (a2 * b2 - d2) % (P60 : Int) = 0 →
+      (s01 * t01 - m01) % (P60 : Int) = 0 →
+      (s02 * t02 - m02) % (P60 : Int) = 0 →
+      (s12 * t12 - m12) % (P60 : Int) = 0 →
+      d0 + 2 ^ 20 * (m01 - d0 - d1) + 2 ^ 40 * (m02 - d0 - d2 + d1)
+        + 2 ^ 60 * (m12 - d1 - d2) + 2 ^ 80 * d2 = a * b) ∧
+    (∃ (s01 s02 s12 t01 t02 t12 d0 d1 d2 m01 m02 m12 : Int),
+      (0 ≤ s01 ∧ s01 < 2 ^ 21) ∧ (0 ≤ s02 ∧ s02 < 2 ^ 21) ∧ (0 ≤ s12 ∧ s12 < 2 ^ 21) ∧
+      (0 ≤ t01 ∧ t01 < 2 ^ 21) ∧ (0 ≤ t02 ∧ t02 < 2 ^ 21) ∧ (0 ≤ t12 ∧ t12 < 2 ^ 21) ∧
+      s01 = a0 + a1 ∧ s02 = a0 + a2 ∧ s12 = a1 + a2 ∧
+      t01 = b0 + b1 ∧ t02 = b0 + b2 ∧ t12 = b1 + b2 ∧
+      (0 ≤ d0 ∧ d0 < 2 ^ 40) ∧ (0 ≤ d1 ∧ d1 < 2 ^ 40) ∧ (0 ≤ d2 ∧ d2 < 2 ^ 40) ∧
+      (0 ≤ m01 ∧ m01 < 2 ^ 42) ∧ (0 ≤ m02 ∧ m02 < 2 ^ 42) ∧ (0 ≤ m12 ∧ m12 < 2 ^ 42) ∧
+      (a0 * b0 - d0) % (P60 : Int) = 0 ∧
+      (a1 * b1 - d1) % (P60 : Int) = 0 ∧
+      (a2 * b2 - d2) % (P60 : Int) = 0 ∧
+      (s01 * t01 - m01) % (P60 : Int) = 0 ∧
+      (s02 * t02 - m02) % (P60 : Int) = 0 ∧
+      (s12 * t12 - m12) % (P60 : Int) = 0 ∧
+      d0 + 2 ^ 20 * (m01 - d0 - d1) + 2 ^ 40 * (m02 - d0 - d2 + d1)
+        + 2 ^ 60 * (m12 - d1 - d2) + 2 ^ 80 * d2 = a * b) := by
+  intro a0 a1 a2 b0 b1 b2
+  have haSpec := digit20_spec a ha.1 ha.2
+  have hbSpec := digit20_spec b hb.1 hb.2
+  have ha0 : 0 ≤ a0 ∧ a0 < 2 ^ 20 := haSpec.1 0
+  have ha1 : 0 ≤ a1 ∧ a1 < 2 ^ 20 := haSpec.1 1
+  have ha2 : 0 ≤ a2 ∧ a2 < 2 ^ 20 := haSpec.1 2
+  have hb0 : 0 ≤ b0 ∧ b0 < 2 ^ 20 := hbSpec.1 0
+  have hb1 : 0 ≤ b1 ∧ b1 < 2 ^ 20 := hbSpec.1 1
+  have hb2 : 0 ≤ b2 ∧ b2 < 2 ^ 20 := hbSpec.1 2
+  have haEq : a0 + 2 ^ 20 * a1 + 2 ^ 40 * a2 = a := haSpec.2.1
+  have hbEq : b0 + 2 ^ 20 * b1 + 2 ^ 40 * b2 = b := hbSpec.2.1
+  have hp21 : (2 : Int) ^ 21 = 2 * 2 ^ 20 := by decide
+  have hs01r : 0 ≤ a0 + a1 ∧ a0 + a1 < 2 ^ 21 := by rw [hp21]; omega
+  have hs02r : 0 ≤ a0 + a2 ∧ a0 + a2 < 2 ^ 21 := by rw [hp21]; omega
+  have hs12r : 0 ≤ a1 + a2 ∧ a1 + a2 < 2 ^ 21 := by rw [hp21]; omega
+  have ht01r : 0 ≤ b0 + b1 ∧ b0 + b1 < 2 ^ 21 := by rw [hp21]; omega
+  have ht02r : 0 ≤ b0 + b2 ∧ b0 + b2 < 2 ^ 21 := by rw [hp21]; omega
+  have ht12r : 0 ≤ b1 + b2 ∧ b1 + b2 < 2 ^ 21 := by rw [hp21]; omega
+  have hsound : ∀ (s01 s02 s12 t01 t02 t12 d0 d1 d2 m01 m02 m12 : Int),
+      s01 = a0 + a1 → s02 = a0 + a2 → s12 = a1 + a2 →
+      t01 = b0 + b1 → t02 = b0 + b2 → t12 = b1 + b2 →
+      (0 ≤ d0 ∧ d0 < 2 ^ 40) → (0 ≤ d1 ∧ d1 < 2 ^ 40) → (0 ≤ d2 ∧ d2 < 2 ^ 40) →
+      (0 ≤ m01 ∧ m01 < 2 ^ 42) → (0 ≤ m02 ∧ m02 < 2 ^ 42) → (0 ≤ m12 ∧ m12 < 2 ^ 42) →
+      (a0 * b0 - d0) % (P60 : Int) = 0 →
+      (a1 * b1 - d1) % (P60 : Int) = 0 →
+      (a2 * b2 - d2) % (P60 : Int) = 0 →
+      (s01 * t01 - m01) % (P60 : Int) = 0 →
+      (s02 * t02 - m02) % (P60 : Int) = 0 →
+      (s12 * t12 - m12) % (P60 : Int) = 0 →
+      d0 + 2 ^ 20 * (m01 - d0 - d1) + 2 ^ 40 * (m02 - d0 - d2 + d1)
+        + 2 ^ 60 * (m12 - d1 - d2) + 2 ^ 80 * d2 = a * b := by
+    intro s01 s02 s12 t01 t02 t12 d0 d1 d2 m01 m02 m12
+      hs01 hs02 hs12 ht01 ht02 ht12 hd0 hd1 hd2 hm01 hm02 hm12
+      ed0 ed1 ed2 em01 em02 em12
+    subst hs01 hs02 hs12 ht01 ht02 ht12
+    have h0 : a0 * b0 = d0 := (wireLinkProduct_exact 20 20 (by decide) a0 b0 d0 ha0 hb0 hd0).2.mp ed0
+    have h1 : a1 * b1 = d1 := (wireLinkProduct_exact 20 20 (by decide) a1 b1 d1 ha1 hb1 hd1).2.mp ed1
+    have h2 : a2 * b2 = d2 := (wireLinkProduct_exact 20 20 (by decide) a2 b2 d2 ha2 hb2 hd2).2.mp ed2
+    have h3 : (a0 + a1) * (b0 + b1) = m01 :=
+      (wireLinkProduct_exact 21 21 (by decide) _ _ m01 hs01r ht01r hm01).2.mp em01
+    have h4 : (a0 + a2) * (b0 + b2) = m02 :=
+      (wireLinkProduct_exact 21 21 (by decide) _ _ m02 hs02r ht02r hm02).2.mp em02
+    have h5 : (a1 + a2) * (b1 + b2) = m12 :=
+      (wireLinkProduct_exact 21 21 (by decide) _ _ m12 hs12r ht12r hm12).2.mp em12
+    rw [← h0, ← h1, ← h2, ← h3, ← h4, ← h5, ← haEq, ← hbEq]
+    have p40 : (2 : Int) ^ 40 = (2 : Int) ^ 20 * 2 ^ 20 := by decide
+    have p60 : (2 : Int) ^ 60 = (2 : Int) ^ 20 * 2 ^ 20 * 2 ^ 20 := by decide
+    have p80 : (2 : Int) ^ 80 = (2 : Int) ^ 20 * 2 ^ 20 * 2 ^ 20 * 2 ^ 20 := by decide
+    rw [p40, p60, p80]
+    generalize (2 : Int) ^ 20 = B
+    grind
+  refine ⟨hsound, ?_⟩
+  have hd0 : 0 ≤ a0 * b0 ∧ a0 * b0 < 2 ^ 40 :=
+    let h := (wireLinkProduct_exact 20 20 (by decide) a0 b0 0 ha0 hb0
+      ⟨Int.le_refl 0, Int.pow_pos (by decide)⟩).1
+    ⟨h.1, h.2.1⟩
+  have hd1 : 0 ≤ a1 * b1 ∧ a1 * b1 < 2 ^ 40 :=
+    let h := (wireLinkProduct_exact 20 20 (by decide) a1 b1 0 ha1 hb1
+      ⟨Int.le_refl 0, Int.pow_pos (by decide)⟩).1
+    ⟨h.1, h.2.1⟩
+  have hd2 : 0 ≤ a2 * b2 ∧ a2 * b2 < 2 ^ 40 :=
+    let h := (wireLinkProduct_exact 20 20 (by decide) a2 b2 0 ha2 hb2
+      ⟨Int.le_refl 0, Int.pow_pos (by decide)⟩).1
+    ⟨h.1, h.2.1⟩
+  have hm01 : 0 ≤ (a0 + a1) * (b0 + b1) ∧ (a0 + a1) * (b0 + b1) < 2 ^ 42 :=
+    let h := (wireLinkProduct_exact 21 21 (by decide) _ _ 0 hs01r ht01r
+      ⟨Int.le_refl 0, Int.pow_pos (by decide)⟩).1
+    ⟨h.1, h.2.1⟩
+  have hm02 : 0 ≤ (a0 + a2) * (b0 + b2) ∧ (a0 + a2) * (b0 + b2) < 2 ^ 42 :=
+    let h := (wireLinkProduct_exact 21 21 (by decide) _ _ 0 hs02r ht02r
+      ⟨Int.le_refl 0, Int.pow_pos (by decide)⟩).1
+    ⟨h.1, h.2.1⟩
+  have hm12 : 0 ≤ (a1 + a2) * (b1 + b2) ∧ (a1 + a2) * (b1 + b2) < 2 ^ 42 :=
+    let h := (wireLinkProduct_exact 21 21 (by decide) _ _ 0 hs12r ht12r
+      ⟨Int.le_refl 0, Int.pow_pos (by decide)⟩).1
+    ⟨h.1, h.2.1⟩
+  refine ⟨a0 + a1, a0 + a2, a1 + a2, b0 + b1, b0 + b2, b1 + b2,
+    a0 * b0, a1 * b1, a2 * b2, (a0 + a1) * (b0 + b1), (a0 + a2) * (b0 + b2), (a1 + a2) * (b1 + b2),
+    hs01r, hs02r, hs12r, ht01r, ht02r, ht12r, rfl, rfl, rfl, rfl, rfl, rfl,
+    hd0, hd1, hd2, hm01, hm02, hm12,
+    by rw [Int.sub_self]; rfl, by rw [Int.sub_self]; rfl, by rw [Int.sub_self]; rfl,
+    by rw [Int.sub_self]; rfl, by rw [Int.sub_self]; rfl, by rw [Int.sub_self]; rfl, ?_⟩
+  exact hsound _ _ _ _ _ _ _ _ _ _ _ _ rfl rfl rfl rfl rfl rfl hd0 hd1 hd2 hm01 hm02 hm12
+    (by rw [Int.sub_self]; rfl) (by rw [Int.sub_self]; rfl) (by rw [Int.sub_self]; rfl)
+    (by rw [Int.sub_self]; rfl) (by rw [Int.sub_self]; rfl) (by rw [Int.sub_self]; rfl)
+
+/-- **`Kernel::dot60` via `3 × 20`-bit Karatsuba `WireLink::Product` limbs and `Kernel::zero`
+(zero `AND` gates, zero CRT moduli).**
+For any `n` with `1 ≤ n ≤ 8` (in particular `n ∈ {1, 4, 8}`) and 60-bit unsigned words
+`a i, b i ∈ [0, 2^60)`:
+1. **Soundness over `ℤ`**: Given 6 Karatsuba `WireLink::Product`s per pair and the exact integer
+   identity that `Kernel::zero` enforces (`∑ karatsuba_i + 399 * q - 2^60 * q - y = 0`), the
+   dot product equals `P60 * q + y` **exactly over `ℤ`** (for any integer `q` and `y`).
+2. **Completeness & quotient width**: For `q = (∑ a_i b_i) / P60` and `y = (∑ a_i b_i) % P60`,
+   `q` fits the `61 + Nat.log2 n` unsigned bits allocated by Rust (`61` for `n = 1`, `63` for
+   `n = 4`, `64` for `n = 8`), `y < P60 < 2^60`, and canonical Karatsuba witnesses exist that
+   satisfy every `WireLink::Product` congruence and the `Kernel::zero` identity. -/
+theorem dot60_wireLink_karatsuba_sound_complete {n : Nat} (hn1 : 1 ≤ n) (hn8 : n ≤ 8)
+    (a b : Fin n → Int)
+    (ha : ∀ i, 0 ≤ a i ∧ a i < 2 ^ 60) (hb : ∀ i, 0 ≤ b i ∧ b i < 2 ^ 60) :
+    (∀ (s01 s02 s12 t01 t02 t12 d0 d1 d2 m01 m02 m12 : Fin n → Int) (q y : Int),
+      (∀ i,
+        s01 i = digit20 (a i) 0 + digit20 (a i) 1 ∧
+        s02 i = digit20 (a i) 0 + digit20 (a i) 2 ∧
+        s12 i = digit20 (a i) 1 + digit20 (a i) 2 ∧
+        t01 i = digit20 (b i) 0 + digit20 (b i) 1 ∧
+        t02 i = digit20 (b i) 0 + digit20 (b i) 2 ∧
+        t12 i = digit20 (b i) 1 + digit20 (b i) 2 ∧
+        (0 ≤ d0 i ∧ d0 i < 2 ^ 40) ∧ (0 ≤ d1 i ∧ d1 i < 2 ^ 40) ∧ (0 ≤ d2 i ∧ d2 i < 2 ^ 40) ∧
+        (0 ≤ m01 i ∧ m01 i < 2 ^ 42) ∧ (0 ≤ m02 i ∧ m02 i < 2 ^ 42) ∧ (0 ≤ m12 i ∧ m12 i < 2 ^ 42) ∧
+        (digit20 (a i) 0 * digit20 (b i) 0 - d0 i) % (P60 : Int) = 0 ∧
+        (digit20 (a i) 1 * digit20 (b i) 1 - d1 i) % (P60 : Int) = 0 ∧
+        (digit20 (a i) 2 * digit20 (b i) 2 - d2 i) % (P60 : Int) = 0 ∧
+        (s01 i * t01 i - m01 i) % (P60 : Int) = 0 ∧
+        (s02 i * t02 i - m02 i) % (P60 : Int) = 0 ∧
+        (s12 i * t12 i - m12 i) % (P60 : Int) = 0) →
+      (finSum fun i =>
+        d0 i + 2 ^ 20 * (m01 i - d0 i - d1 i) + 2 ^ 40 * (m02 i - d0 i - d2 i + d1 i)
+          + 2 ^ 60 * (m12 i - d1 i - d2 i) + 2 ^ 80 * d2 i)
+        + 399 * q - 2 ^ 60 * q - y = 0 →
+      (finSum fun i => a i * b i) = (P60 : Int) * q + y) ∧
+    (let total := finSum fun i => a i * b i
+     let q := total / (P60 : Int)
+     let y := total % (P60 : Int)
+     (0 ≤ q ∧ q < 2 ^ (61 + Nat.log2 n)) ∧
+     (0 ≤ y ∧ y < (P60 : Int)) ∧
+     (∃ (s01 s02 s12 t01 t02 t12 d0 d1 d2 m01 m02 m12 : Fin n → Int),
+       (∀ i,
+         (0 ≤ s01 i ∧ s01 i < 2 ^ 21) ∧ (0 ≤ s02 i ∧ s02 i < 2 ^ 21) ∧ (0 ≤ s12 i ∧ s12 i < 2 ^ 21) ∧
+         (0 ≤ t01 i ∧ t01 i < 2 ^ 21) ∧ (0 ≤ t02 i ∧ t02 i < 2 ^ 21) ∧ (0 ≤ t12 i ∧ t12 i < 2 ^ 21) ∧
+         s01 i = digit20 (a i) 0 + digit20 (a i) 1 ∧
+         s02 i = digit20 (a i) 0 + digit20 (a i) 2 ∧
+         s12 i = digit20 (a i) 1 + digit20 (a i) 2 ∧
+         t01 i = digit20 (b i) 0 + digit20 (b i) 1 ∧
+         t02 i = digit20 (b i) 0 + digit20 (b i) 2 ∧
+         t12 i = digit20 (b i) 1 + digit20 (b i) 2 ∧
+         (0 ≤ d0 i ∧ d0 i < 2 ^ 40) ∧ (0 ≤ d1 i ∧ d1 i < 2 ^ 40) ∧ (0 ≤ d2 i ∧ d2 i < 2 ^ 40) ∧
+         (0 ≤ m01 i ∧ m01 i < 2 ^ 42) ∧ (0 ≤ m02 i ∧ m02 i < 2 ^ 42) ∧ (0 ≤ m12 i ∧ m12 i < 2 ^ 42) ∧
+         (digit20 (a i) 0 * digit20 (b i) 0 - d0 i) % (P60 : Int) = 0 ∧
+         (digit20 (a i) 1 * digit20 (b i) 1 - d1 i) % (P60 : Int) = 0 ∧
+         (digit20 (a i) 2 * digit20 (b i) 2 - d2 i) % (P60 : Int) = 0 ∧
+         (s01 i * t01 i - m01 i) % (P60 : Int) = 0 ∧
+         (s02 i * t02 i - m02 i) % (P60 : Int) = 0 ∧
+         (s12 i * t12 i - m12 i) % (P60 : Int) = 0) ∧
+       (finSum fun i =>
+         d0 i + 2 ^ 20 * (m01 i - d0 i - d1 i) + 2 ^ 40 * (m02 i - d0 i - d2 i + d1 i)
+           + 2 ^ 60 * (m12 i - d1 i - d2 i) + 2 ^ 80 * d2 i)
+         + 399 * q - 2 ^ 60 * q - y = 0)) := by
+  have hP60_eq : (2 : Int) ^ 60 - 399 = (P60 : Int) := by decide
+  constructor
+  · intro s01 s02 s12 t01 t02 t12 d0 d1 d2 m01 m02 m12 q y hterms hzero
+    have hsum :
+        (finSum fun i =>
+          d0 i + 2 ^ 20 * (m01 i - d0 i - d1 i) + 2 ^ 40 * (m02 i - d0 i - d2 i + d1 i)
+            + 2 ^ 60 * (m12 i - d1 i - d2 i) + 2 ^ 80 * d2 i) =
+        finSum fun i => a i * b i := by
+      apply congrArg; funext i
+      obtain ⟨hs01, hs02, hs12, ht01, ht02, ht12, hd0, hd1, hd2, hm01, hm02, hm12,
+        ed0, ed1, ed2, em01, em02, em12⟩ := hterms i
+      exact (karatsuba3_20_mul_sound_complete (a i) (b i) (ha i) (hb i)).1
+        (s01 i) (s02 i) (s12 i) (t01 i) (t02 i) (t12 i)
+        (d0 i) (d1 i) (d2 i) (m01 i) (m02 i) (m12 i)
+        hs01 hs02 hs12 ht01 ht02 ht12 hd0 hd1 hd2 hm01 hm02 hm12
+        ed0 ed1 ed2 em01 em02 em12
+    rw [hsum] at hzero
+    have hP60_mul : 399 * q - 2 ^ 60 * q = -((P60 : Int) * q) := by
+      rw [← hP60_eq]; grind
+    omega
+  · intro total q y
+    have hPpos : (0 : Int) < (P60 : Int) := by decide
+    have htot_nn : 0 ≤ total :=
+      finSum_nonneg_rec _ (fun i => Int.mul_nonneg (ha i).1 (hb i).1)
+    have h60 : (2 : Int) ^ 60 = 1152921504606846976 := by decide
+    have htot_le : total ≤ (n : Int) * (1152921504606846975 * 1152921504606846975) := by
+      have hterm : ∀ i : Fin n, (a i * b i).natAbs ≤ 1152921504606846975 * 1152921504606846975 := by
+        intro i
+        have hai := ha i; have hbi := hb i
+        rw [h60] at hai hbi
+        rw [Int.natAbs_mul]
+        exact Nat.mul_le_mul (by omega) (by omega)
+      have hnat := finSum_natAbs_le_const (fun i => a i * b i) _ hterm
+      omega
+    have hq_nn : 0 ≤ q := Int.ediv_nonneg htot_nn (Int.le_of_lt hPpos)
+    have hq_lt : q < 2 ^ (61 + Nat.log2 n) := by
+      have hdm := Int.emod_add_mul_ediv total (P60 : Int)
+      have hy_nn : 0 ≤ y := Int.emod_nonneg total (Int.ne_of_gt hPpos)
+      have hpow_split : (2 : Int) ^ (61 + Nat.log2 n) = 2 ^ 61 * 2 ^ Nat.log2 n := Int.pow_add 2 61 _
+      have hstep : (n : Int) * (1152921504606846975 * 1152921504606846975) <
+          (P60 : Int) * (2 ^ 61 * (2 : Int) ^ Nat.log2 n) := by
+        have : n = 1 ∨ n = 2 ∨ n = 3 ∨ n = 4 ∨ n = 5 ∨ n = 6 ∨ n = 7 ∨ n = 8 := by omega
+        rcases this with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> decide
+      rw [hpow_split]
+      apply Classical.byContradiction
+      intro hcon
+      have hge : 2 ^ 61 * (2 : Int) ^ Nat.log2 n ≤ q := by omega
+      have hmul := Int.mul_le_mul_of_nonneg_left hge (Int.le_of_lt hPpos)
+      dsimp only [q, y] at hmul hy_nn
+      omega
+    have hy_range : 0 ≤ y ∧ y < (P60 : Int) :=
+      ⟨Int.emod_nonneg total (Int.ne_of_gt hPpos), Int.emod_lt_of_pos total hPpos⟩
+    refine ⟨⟨hq_nn, hq_lt⟩, hy_range, ?_⟩
+    let a0 : Fin n → Int := fun i => digit20 (a i) 0
+    let a1 : Fin n → Int := fun i => digit20 (a i) 1
+    let a2 : Fin n → Int := fun i => digit20 (a i) 2
+    let b0 : Fin n → Int := fun i => digit20 (b i) 0
+    let b1 : Fin n → Int := fun i => digit20 (b i) 1
+    let b2 : Fin n → Int := fun i => digit20 (b i) 2
+    let s01 : Fin n → Int := fun i => a0 i + a1 i
+    let s02 : Fin n → Int := fun i => a0 i + a2 i
+    let s12 : Fin n → Int := fun i => a1 i + a2 i
+    let t01 : Fin n → Int := fun i => b0 i + b1 i
+    let t02 : Fin n → Int := fun i => b0 i + b2 i
+    let t12 : Fin n → Int := fun i => b1 i + b2 i
+    let d0 : Fin n → Int := fun i => a0 i * b0 i
+    let d1 : Fin n → Int := fun i => a1 i * b1 i
+    let d2 : Fin n → Int := fun i => a2 i * b2 i
+    let m01 : Fin n → Int := fun i => s01 i * t01 i
+    let m02 : Fin n → Int := fun i => s02 i * t02 i
+    let m12 : Fin n → Int := fun i => s12 i * t12 i
+    have hp21 : (2 : Int) ^ 21 = 2 * 2 ^ 20 := by decide
+    have hgood : ∀ i : Fin n,
+        (0 ≤ s01 i ∧ s01 i < 2 ^ 21) ∧ (0 ≤ s02 i ∧ s02 i < 2 ^ 21) ∧ (0 ≤ s12 i ∧ s12 i < 2 ^ 21) ∧
+        (0 ≤ t01 i ∧ t01 i < 2 ^ 21) ∧ (0 ≤ t02 i ∧ t02 i < 2 ^ 21) ∧ (0 ≤ t12 i ∧ t12 i < 2 ^ 21) ∧
+        s01 i = a0 i + a1 i ∧ s02 i = a0 i + a2 i ∧ s12 i = a1 i + a2 i ∧
+        t01 i = b0 i + b1 i ∧ t02 i = b0 i + b2 i ∧ t12 i = b1 i + b2 i ∧
+        (0 ≤ d0 i ∧ d0 i < 2 ^ 40) ∧ (0 ≤ d1 i ∧ d1 i < 2 ^ 40) ∧ (0 ≤ d2 i ∧ d2 i < 2 ^ 40) ∧
+        (0 ≤ m01 i ∧ m01 i < 2 ^ 42) ∧ (0 ≤ m02 i ∧ m02 i < 2 ^ 42) ∧ (0 ≤ m12 i ∧ m12 i < 2 ^ 42) ∧
+        (a0 i * b0 i - d0 i) % (P60 : Int) = 0 ∧
+        (a1 i * b1 i - d1 i) % (P60 : Int) = 0 ∧
+        (a2 i * b2 i - d2 i) % (P60 : Int) = 0 ∧
+        (s01 i * t01 i - m01 i) % (P60 : Int) = 0 ∧
+        (s02 i * t02 i - m02 i) % (P60 : Int) = 0 ∧
+        (s12 i * t12 i - m12 i) % (P60 : Int) = 0 := by
+      intro i
+      have haS := digit20_spec (a i) (ha i).1 (ha i).2
+      have hbS := digit20_spec (b i) (hb i).1 (hb i).2
+      have ha0 := haS.1 0; have ha1 := haS.1 1; have ha2 := haS.1 2
+      have hb0 := hbS.1 0; have hb1 := hbS.1 1; have hb2 := hbS.1 2
+      have hs01 : 0 ≤ s01 i ∧ s01 i < 2 ^ 21 := by dsimp only [s01, a0, a1]; rw [hp21]; omega
+      have hs02 : 0 ≤ s02 i ∧ s02 i < 2 ^ 21 := by dsimp only [s02, a0, a2]; rw [hp21]; omega
+      have hs12 : 0 ≤ s12 i ∧ s12 i < 2 ^ 21 := by dsimp only [s12, a1, a2]; rw [hp21]; omega
+      have ht01 : 0 ≤ t01 i ∧ t01 i < 2 ^ 21 := by dsimp only [t01, b0, b1]; rw [hp21]; omega
+      have ht02 : 0 ≤ t02 i ∧ t02 i < 2 ^ 21 := by dsimp only [t02, b0, b2]; rw [hp21]; omega
+      have ht12 : 0 ≤ t12 i ∧ t12 i < 2 ^ 21 := by dsimp only [t12, b1, b2]; rw [hp21]; omega
+      have hd0 : 0 ≤ d0 i ∧ d0 i < 2 ^ 40 :=
+        let h := (wireLinkProduct_exact 20 20 (by decide) (a0 i) (b0 i) 0 ha0 hb0
+          ⟨Int.le_refl 0, Int.pow_pos (by decide)⟩).1
+        ⟨h.1, h.2.1⟩
+      have hd1 : 0 ≤ d1 i ∧ d1 i < 2 ^ 40 :=
+        let h := (wireLinkProduct_exact 20 20 (by decide) (a1 i) (b1 i) 0 ha1 hb1
+          ⟨Int.le_refl 0, Int.pow_pos (by decide)⟩).1
+        ⟨h.1, h.2.1⟩
+      have hd2 : 0 ≤ d2 i ∧ d2 i < 2 ^ 40 :=
+        let h := (wireLinkProduct_exact 20 20 (by decide) (a2 i) (b2 i) 0 ha2 hb2
+          ⟨Int.le_refl 0, Int.pow_pos (by decide)⟩).1
+        ⟨h.1, h.2.1⟩
+      have hm01 : 0 ≤ m01 i ∧ m01 i < 2 ^ 42 :=
+        let h := (wireLinkProduct_exact 21 21 (by decide) (s01 i) (t01 i) 0 hs01 ht01
+          ⟨Int.le_refl 0, Int.pow_pos (by decide)⟩).1
+        ⟨h.1, h.2.1⟩
+      have hm02 : 0 ≤ m02 i ∧ m02 i < 2 ^ 42 :=
+        let h := (wireLinkProduct_exact 21 21 (by decide) (s02 i) (t02 i) 0 hs02 ht02
+          ⟨Int.le_refl 0, Int.pow_pos (by decide)⟩).1
+        ⟨h.1, h.2.1⟩
+      have hm12 : 0 ≤ m12 i ∧ m12 i < 2 ^ 42 :=
+        let h := (wireLinkProduct_exact 21 21 (by decide) (s12 i) (t12 i) 0 hs12 ht12
+          ⟨Int.le_refl 0, Int.pow_pos (by decide)⟩).1
+        ⟨h.1, h.2.1⟩
+      refine ⟨hs01, hs02, hs12, ht01, ht02, ht12, rfl, rfl, rfl, rfl, rfl, rfl,
+        hd0, hd1, hd2, hm01, hm02, hm12,
+        by dsimp only [d0]; rw [Int.sub_self]; rfl,
+        by dsimp only [d1]; rw [Int.sub_self]; rfl,
+        by dsimp only [d2]; rw [Int.sub_self]; rfl,
+        by dsimp only [m01]; rw [Int.sub_self]; rfl,
+        by dsimp only [m02]; rw [Int.sub_self]; rfl,
+        by dsimp only [m12]; rw [Int.sub_self]; rfl⟩
+    refine ⟨s01, s02, s12, t01, t02, t12, d0, d1, d2, m01, m02, m12, hgood, ?_⟩
+    have hsum :
+        (finSum fun i =>
+          d0 i + 2 ^ 20 * (m01 i - d0 i - d1 i) + 2 ^ 40 * (m02 i - d0 i - d2 i + d1 i)
+            + 2 ^ 60 * (m12 i - d1 i - d2 i) + 2 ^ 80 * d2 i) = total := by
+      dsimp only [total]; apply congrArg; funext i
+      have hi := hgood i
+      exact (karatsuba3_20_mul_sound_complete (a i) (b i) (ha i) (hb i)).1
+        (s01 i) (s02 i) (s12 i) (t01 i) (t02 i) (t12 i)
+        (d0 i) (d1 i) (d2 i) (m01 i) (m02 i) (m12 i)
+        hi.2.2.2.2.2.2.1 hi.2.2.2.2.2.2.2.1 hi.2.2.2.2.2.2.2.2.1
+        hi.2.2.2.2.2.2.2.2.2.1 hi.2.2.2.2.2.2.2.2.2.2.1 hi.2.2.2.2.2.2.2.2.2.2.2.1
+        hi.2.2.2.2.2.2.2.2.2.2.2.2.1 hi.2.2.2.2.2.2.2.2.2.2.2.2.2.1 hi.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
+        hi.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 hi.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
+        hi.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
+        hi.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
+        hi.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
+        hi.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
+        hi.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
+        hi.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
+        hi.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2
+    rw [hsum]
+    have hdm := Int.emod_add_mul_ediv total (P60 : Int)
+    have hP60_mul : 399 * q - 2 ^ 60 * q = -((P60 : Int) * q) := by
+      rw [← hP60_eq]; grind
+    dsimp only [q, y] at hP60_mul ⊢
+    omega
+
+private theorem schoolbook3_poly_eq (B a0 a1 a2 b0 b1 b2 : Int) :
+    a0 * b0
+    + B * (a0 * b1 + a1 * b0)
+    + B * B * (a0 * b2 + a1 * b1 + a2 * b0)
+    + B * B * B * (a1 * b2 + a2 * b1)
+    + B * B * B * B * (a2 * b2) =
+    (a0 + B * a1 + B * B * a2) * (b0 + B * b1 + B * B * b2) := by
+  grind
+
+/-- **`Kernel::dot60` via `9` schoolbook `20 × 20 → 40`-bit `WireLink::Product`s per pair.**
+Summing degree-`0..4` base-`2^20` limb columns over `i < n` and equating to `P60 * q + y` over
+`ℤ` implies `(∑ a_i b_i) = P60 * q + y` over `ℤ`. -/
+theorem dot60_wireLink_schoolbook_sound_complete {n : Nat} (a b : Fin n → Int)
+    (ha : ∀ i, 0 ≤ a i ∧ a i < 2 ^ 60) (hb : ∀ i, 0 ≤ b i ∧ b i < 2 ^ 60)
+    (p : Fin n → Fin 3 → Fin 3 → Int)
+    (hpRange : ∀ i r s, 0 ≤ p i r s ∧ p i r s < 2 ^ 40)
+    (hpMod : ∀ i r s, (digit20 (a i) r.val * digit20 (b i) s.val - p i r s) % (P60 : Int) = 0)
+    (q y : Int)
+    (hzero :
+      (finSum fun i =>
+        p i 0 0
+        + 2 ^ 20 * (p i 0 1 + p i 1 0)
+        + 2 ^ 40 * (p i 0 2 + p i 1 1 + p i 2 0)
+        + 2 ^ 60 * (p i 1 2 + p i 2 1)
+        + 2 ^ 80 * p i 2 2)
+      + 399 * q - 2 ^ 60 * q - y = 0) :
+    (finSum fun i => a i * b i) = (P60 : Int) * q + y := by
+  have hP60_eq : (2 : Int) ^ 60 - 399 = (P60 : Int) := by decide
+  have hsum :
+      (finSum fun i =>
+        p i 0 0
+        + 2 ^ 20 * (p i 0 1 + p i 1 0)
+        + 2 ^ 40 * (p i 0 2 + p i 1 1 + p i 2 0)
+        + 2 ^ 60 * (p i 1 2 + p i 2 1)
+        + 2 ^ 80 * p i 2 2) =
+      finSum fun i => a i * b i := by
+    apply congrArg; funext i
+    have haS := digit20_spec (a i) (ha i).1 (ha i).2
+    have hbS := digit20_spec (b i) (hb i).1 (hb i).2
+    have hpeq : ∀ r s : Fin 3, digit20 (a i) r.val * digit20 (b i) s.val = p i r s := fun r s =>
+      (wireLinkProduct_exact 20 20 (by decide) _ _ (p i r s)
+        (haS.1 r.val) (hbS.1 s.val) (hpRange i r s)).2.mp (hpMod i r s)
+    rw [← hpeq 0 0, ← hpeq 0 1, ← hpeq 1 0, ← hpeq 0 2, ← hpeq 1 1, ← hpeq 2 0,
+      ← hpeq 1 2, ← hpeq 2 1, ← hpeq 2 2]
+    conv => rhs; rw [← haS.2.1, ← hbS.2.1]
+    have p40 : (2 : Int) ^ 40 = (2 : Int) ^ 20 * 2 ^ 20 := by decide
+    have p60 : (2 : Int) ^ 60 = (2 : Int) ^ 20 * 2 ^ 20 * 2 ^ 20 := by decide
+    have p80 : (2 : Int) ^ 80 = (2 : Int) ^ 20 * 2 ^ 20 * 2 ^ 20 * 2 ^ 20 := by decide
+    rw [p40, p60, p80]
+    exact schoolbook3_poly_eq (2 ^ 20) (digit20 (a i) 0) (digit20 (a i) 1) (digit20 (a i) 2)
+      (digit20 (b i) 0) (digit20 (b i) 1) (digit20 (b i) 2)
+  rw [hsum] at hzero
+  have hP60_mul : 399 * q - 2 ^ 60 * q = -((P60 : Int) * q) := by
+    rw [← hP60_eq]; grind
+  omega
+
+/-- Concrete `Kernel::zero` radix-`2^23` L1 headroom for `dot60` (`n ≤ 8`): even with all
+`102` shifted word occurrences overlapping one 23-bit window plus an 8-bit carry out, the row
+L1 norm stays below `2^32 < 2^42`, and `2^42 * 1024 * 127 < P60 / 2`. -/
+theorem dot60_wireLink_l1_headroom :
+    102 * (2 ^ 23 - 1) + (2 ^ 8 - 1) * 2 ^ 23 < 2 ^ 32 ∧
+    (2 ^ 32 : Nat) < 2 ^ 42 ∧
+    2 ^ 42 * 1024 * 127 < P60 / 2 := by
+  decide
 
 /-! ## 8. 16-point cyclic NTT `Slot8` multiplication (`Kernel::spectrum`, `Kernel::interpolate`) -/
 
@@ -2971,10 +3710,8 @@ theorem norm_reset_decider_accepts_every_target {cols rank : Nat}
 No object in the Rust satisfies the hypotheses of this section. No step circuit verifies a
 proof of itself, and the enclosing proofs are folded-PCS proofs for which no in-circuit
 verifier exists, so nothing instantiates `ChainScheme.StepVerify` or the per-node
-implications `hLeafExt`, `hStepExt`. The budgets `treeBudget` and `chainBudget` are
-definitions: no probability space, adversary or failure event is related to them. The two
-extraction lemmas are induction over an assumed deterministic per-node implication, and the
-predicates named `Break…` are arbitrary. -/
+implications `hLeafExt`, `hStepExt`. The final two theorems put those implications in
+a finite experiment. They require per-node failure bounds and allow correlated runs. -/
 
 /-- An abstract proof system on a `K`-ary tree of statements. It has no instance in this
 development. -/
@@ -3058,7 +3795,7 @@ def TreeBound {K : Nat} (P : TreeScheme K) :
             omega⟩)
 
 /-- The expression `geomNodes K d * ε_outer + K^d * ε_leaf`: one term per internal node and
-one per leaf of a depth-`d` tree. A definition only. -/
+one per leaf of a depth-`d` tree. -/
 def treeBudget (K d : Nat) (ε_outer ε_leaf : Frac) : Frac :=
   ((geomNodes K d : Nat) : Frac) * ε_outer + ((K ^ d : Nat) : Frac) * ε_leaf
 
@@ -3175,7 +3912,7 @@ theorem tree_conditional_extraction {K : Nat} (P : TreeScheme K)
         exact (hChildSpec k).1
     · exact .inr (.inr ⟨d, Nat.lt_succ_self d, s, π, hbrk⟩)
 
-/-- **Arithmetic on the definition `treeBudget`.** No probability is bounded: these are
+/-- **Arithmetic on the definition `treeBudget`.** These are
 identities and inequalities between the rational expressions.
 
 1. `treeBudget K (d + 1) a b` equals `a + K * treeBudget K d a b`.
@@ -3306,7 +4043,7 @@ def ValidChain {rank width : Nat} (I : ChainScheme rank width)
               (states ⟨t.val + 1, Nat.succ_lt_succ t.isLt⟩)
               (wits t)
 
-/-- The expression `(T + 1) * (ε_step + ε_acc)`. A definition only. -/
+/-- The expression `(T + 1) * (ε_step + ε_acc)`. -/
 def chainBudget (T : Nat) (ε_step ε_acc : Frac) : Frac :=
   ((T + 1 : Nat) : Frac) * (ε_step + ε_acc)
 
@@ -3405,7 +4142,7 @@ theorem chain_conditional_extraction {rank width : Nat}
     · exact Or.inr (Or.inr (Or.inr hBM))
   · exact Or.inr (Or.inl hBAcc)
 
-/-- **Arithmetic on the definition `chainBudget`.** No probability is bounded.
+/-- **Arithmetic on the definition `chainBudget`.**
 
 1. `chainBudget (T + 1) a b` equals `chainBudget T a b + (a + b)`, and
    `chainBudget T a b ≤ (T + 1) * e` whenever `a + b ≤ e`.
@@ -3473,6 +4210,157 @@ theorem chainBudget_arithmetic :
       exact Nat.lt_of_mul_lt_mul_right hltAll
     exact ⟨hlt130, h3⟩
 
+/-! ### Failure probabilities in a finite experiment
+
+A draw is an entire execution, including the adversary and all extractor coins.
+Repeating a draw in the list gives it proportionally more mass. The same draw
+is used at every node, so the events may be arbitrarily correlated. -/
+section
+variable {Ω : Type} (coins : List Ω) (live : 0 < coins.length)
+
+open Classical in
+noncomputable def failureProbability (bad : Ω → Prop) : Frac :=
+  Frac.ofDiv (coins.filter (fun ω => decide (bad ω))).length coins.length
+
+include live
+
+private theorem splitFailure {bad left right : Ω → Prop}
+    (cover : ∀ ω, bad ω → left ω ∨ right ω) :
+    failureProbability coins bad ≤
+      failureProbability coins left + failureProbability coins right := by
+  classical
+  have count (xs : List Ω) :
+      (xs.filter (fun ω => decide (bad ω))).length ≤
+        (xs.filter (fun ω => decide (left ω))).length +
+        (xs.filter (fun ω => decide (right ω))).length := by
+    induction xs with
+    | nil => exact Nat.le_refl 0
+    | cons x xs ih =>
+      have hx := cover x
+      by_cases hb : bad x <;> by_cases hl : left x <;> by_cases hr : right x
+      · simp [hb, hl, hr]; omega
+      · simp [hb, hl, hr]; omega
+      · simp [hb, hl, hr]; omega
+      · exact absurd (hx hb) (by intro h; rcases h with h | h <;> contradiction)
+      · simp [hb, hl, hr]; omega
+      · simp [hb, hl, hr]; omega
+      · simp [hb, hl, hr]; omega
+      · simp [hb, hl, hr]; omega
+  unfold failureProbability
+  exact Frac.le_trans (Frac.ofDiv_le_ofDiv_same_den live (count coins))
+    ((Frac.eqv_iff_le_and_ge _ _).mp (Frac.ofDiv_add_same_den _ _ _ live)).2
+
+private theorem nodeUnion (n : Nat) (fail : Nat → Ω → Prop) (ε : Frac)
+    (localBound : ∀ i, i < n → failureProbability coins (fail i) ≤ ε) :
+    failureProbability coins (fun ω => ∃ i, i < n ∧ fail i ω) ≤ (n : Frac) * ε := by
+  classical
+  induction n with
+  | zero =>
+    have hf : ∀ xs : List Ω, xs.filter (fun _ => false) = [] := by
+      intro xs; induction xs with
+      | nil => rfl
+      | cons _ _ ih => exact ih
+    simp [failureProbability, Frac.ofDiv, live, Frac.le_def, hf coins]
+  | succ n ih =>
+    have cover (ω : Ω) : (∃ i, i < n + 1 ∧ fail i ω) →
+        (∃ i, i < n ∧ fail i ω) ∨ fail n ω := by
+      rintro ⟨i, hi, hf⟩
+      rcases Nat.lt_or_eq_of_le (Nat.le_of_lt_succ hi) with lt | rfl
+      · exact .inl ⟨i, lt, hf⟩
+      · exact .inr hf
+    apply Frac.le_trans (splitFailure coins live cover)
+    apply Frac.le_trans (Frac.add_le_add (ih fun i hi => localBound i (by omega))
+      (localBound n (Nat.lt_succ_self n)))
+    rw [Frac.le_def]
+    change (n * ε.num * ε.den + ε.num * (1 * ε.den)) * (1 * ε.den) ≤
+      ((n + 1) * ε.num) * (1 * ε.den * ε.den)
+    simp only [Nat.one_mul, Nat.add_mul, Nat.mul_assoc]
+    exact Nat.le_refl _
+
+/-- Probability of accepting a root with no related family of leaf witnesses.
+Each local extraction exception must be charged to a node in the corresponding
+finite level class. The scheme may depend on the draw, e.g. to restrict
+verification to the nodes reached in that execution. -/
+theorem treeBudget_union_bound {K : Nat} (scheme : Ω → TreeScheme K)
+    (vk : ∀ ω, Nat → (scheme ω).VK)
+    (d : Nat) (s : ∀ ω, (scheme ω).Stmt) (π : ∀ ω, (scheme ω).Proof)
+    (outer leaf : Nat → Ω → Prop) (εo εl : Frac)
+    (ho : ∀ i, i < geomNodes K d → failureProbability coins (outer i) ≤ εo)
+    (hl : ∀ i, i < K^d → failureProbability coins (leaf i) ≤ εl)
+    (leafExt : ∀ ω a p, (scheme ω).Verify (vk ω 0) a p = true →
+      (∃ w, (scheme ω).Rel a w) ∨ ∃ i, i < K^d ∧ leaf i ω)
+    (stepExt : ∀ ω j a p, (scheme ω).Verify (vk ω (j+1)) a p = true →
+      (∃ (cs : Fin K → (scheme ω).Stmt) (cp : Fin K → (scheme ω).Proof), (scheme ω).AggStmt a cs ∧ ∀ k : Fin K, (scheme ω).Verify (vk ω j) (cs k) (cp k) = true) ∨
+        ∃ i, i < geomNodes K d ∧ outer i ω) :
+    failureProbability coins (fun ω => (scheme ω).Verify (vk ω d) (s ω) (π ω) = true ∧
+      ¬ ∃ (ls : Fin (K^d) → (scheme ω).Stmt) (ws : Fin (K^d) → (scheme ω).Wit), TreeBound (scheme ω) d (s ω) ls ∧ ∀ i : Fin (K^d), (scheme ω).Rel (ls i) (ws i)) ≤
+      treeBudget K d εo εl := by
+  apply Frac.le_trans _ (Frac.add_le_add (nodeUnion coins live _ _ _ ho)
+    (nodeUnion coins live _ _ _ hl))
+  apply splitFailure coins live
+  rintro ω ⟨ok, absent⟩
+  rcases tree_conditional_extraction (scheme ω) (vk ω) (fun _ _ => ∃ i, i < K^d ∧ leaf i ω)
+      (fun _ _ _ => ∃ i, i < geomNodes K d ∧ outer i ω)
+      (leafExt ω) (stepExt ω) d (s ω) (π ω) ok with good | ⟨_, _, h⟩ | ⟨_, _, _, _, h⟩
+  · exact False.elim (absent good)
+  · exact .inr h
+  · exact .inl h
+
+/-- Probability of accepting a tip without a valid chain and a bounded tip opening.
+An accumulator event includes either a failed opening or a failed unfolding
+at the corresponding height. -/
+theorem chainBudget_union_bound {rank width : Nat} (scheme : Ω → ChainScheme rank width)
+    (T : Nat) (s : ∀ ω, (scheme ω).State) (r : ∀ ω, ChainTipReceipt (scheme ω))
+    (step acc : Nat → Ω → Prop) (εs εa : Frac)
+    (hs : ∀ i, i ≤ T → failureProbability coins (step i) ≤ εs)
+    (ha : ∀ i, i ≤ T → failureProbability coins (acc i) ≤ εa)
+    (accExt : ∀ ω u α, (scheme ω).AccVerify u α = true →
+      (∃ W, AccDecides (scheme ω).A (scheme ω).B_acc_sq u W) ∨ acc T ω)
+    (baseExt : ∀ ω a u p W, (scheme ω).StepVerify 0 a u p = true → AccDecides (scheme ω).A (scheme ω).B_acc_sq u W →
+      a = (scheme ω).s0 ∨ step 0 ω)
+    (stepExt : ∀ ω t a u p W, (scheme ω).StepVerify (t+1) a u p = true → AccDecides (scheme ω).A (scheme ω).B_acc_sq u W →
+      (∃ b w v q V, (scheme ω).StepRel b a w ∧ (scheme ω).StepVerify t b v q = true ∧
+        AccDecides (scheme ω).A (scheme ω).B_acc_sq v V) ∨ step (t+1) ω ∨ acc (t+1) ω) :
+    failureProbability coins (fun ω => TipVerify (scheme ω) T (s ω) (r ω) = true ∧
+      ¬ ∃ states wits W, ValidChain (scheme ω) T (s ω) states wits ∧
+        AccDecides (scheme ω).A (scheme ω).B_acc_sq (r ω).accInst W) ≤ chainBudget T εs εa := by
+  have localBound (i : Nat) (hi : i < T + 1) :
+      failureProbability coins (fun ω => step i ω ∨ acc i ω) ≤ εs + εa :=
+    Frac.le_trans (splitFailure coins live (fun _ h => h))
+      (Frac.add_le_add (hs i (Nat.le_of_lt_succ hi)) (ha i (Nat.le_of_lt_succ hi)))
+  have cover (ω : Ω) (ok : TipVerify (scheme ω) T (s ω) (r ω) = true)
+      (absent : ¬ ∃ states wits W, ValidChain (scheme ω) T (s ω) states wits ∧
+        AccDecides (scheme ω).A (scheme ω).B_acc_sq (r ω).accInst W) :
+      ∃ i, i < T + 1 ∧ (step i ω ∨ acc i ω) := by
+    rcases chain_conditional_extraction (scheme ω) (fun _ _ => acc T ω) (fun i _ _ _ => step i ω)
+        (fun i _ => acc i ω) (accExt ω) (baseExt ω) (stepExt ω) T (s ω) (r ω) ok with
+      good | h | ⟨i, hi, _, _, _, h⟩ | ⟨i, hi, _, h⟩
+    · exact False.elim (absent good)
+    · exact ⟨T, Nat.lt_succ_self _, .inr h⟩
+    · exact ⟨i, Nat.lt_succ_of_le hi, .inl h⟩
+    · exact ⟨i, Nat.lt_succ_of_le hi, .inr h⟩
+  apply Frac.le_trans _ (nodeUnion coins live (T+1) (fun i ω => step i ω ∨ acc i ω)
+    (εs + εa) localBound)
+  unfold failureProbability
+  apply Frac.ofDiv_le_ofDiv_same_den live
+  have hmono : ∀ (xs : List Ω) (p q : Ω → Bool),
+      (∀ ω, p ω = true → q ω = true) → (xs.filter p).length ≤ (xs.filter q).length := by
+    intro xs p q himp
+    induction xs with
+    | nil => exact Nat.le_refl 0
+    | cons x xs ih =>
+      cases hp : p x <;> cases hq : q x
+      · simp [hp, hq]; exact ih
+      · simp [hp, hq]; omega
+      · exact absurd (himp x hp) (by rw [hq]; decide)
+      · simp [hp, hq]; omega
+  apply hmono
+  intro ω h
+  have h' := @of_decide_eq_true _ (Classical.propDecidable _) h
+  exact @decide_eq_true _ (Classical.propDecidable _) (cover ω h'.1 h'.2)
+
+end
+
 end Spliff.Recursion
 
 open PositiveConeGram.AxiomAudit in
@@ -3498,12 +4386,21 @@ open PositiveConeGram.AxiomAudit in
   Spliff.Recursion.lattice_slot_product_check
   Spliff.Recursion.squareBase_eq
   Spliff.Recursion.squareForm_value
+  Spliff.Recursion.wireLinkProduct_exact
+  Spliff.Recursion.wireLink_square_single_sound_complete
+  Spliff.Recursion.wireLink_square_two_limb_unsigned_sound_complete
+  Spliff.Recursion.wireLink_square_two_limb_signed_sound_complete
+  Spliff.Recursion.wireLink_square_i32_sound_complete
   Spliff.Recursion.norm_range_check
   Spliff.Recursion.norm_chain_sound_complete
   Spliff.Recursion.norm_cap_fits
   Spliff.Recursion.dot60_moduli_facts
   Spliff.Recursion.dot60_crt_exact
   Spliff.Recursion.dot60_sound
+  Spliff.Recursion.karatsuba3_20_mul_sound_complete
+  Spliff.Recursion.dot60_wireLink_karatsuba_sound_complete
+  Spliff.Recursion.dot60_wireLink_schoolbook_sound_complete
+  Spliff.Recursion.dot60_wireLink_l1_headroom
   Spliff.Recursion.ntt16_slot8_mul_sound
   Spliff.Recursion.balDigit_contraction
   Spliff.Recursion.norm_reset_equations_hold_for_any_opening
@@ -3527,3 +4424,5 @@ open PositiveConeGram.AxiomAudit in
   Spliff.Recursion.treeBudget_arithmetic
   Spliff.Recursion.chain_conditional_extraction
   Spliff.Recursion.chainBudget_arithmetic
+  Spliff.Recursion.treeBudget_union_bound
+  Spliff.Recursion.chainBudget_union_bound

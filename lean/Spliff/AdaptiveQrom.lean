@@ -5429,4 +5429,2427 @@ theorem onehot_fiat_shamir_bound {w d rows : Nat}
   rw [price] at h
   exact h
 
+/-! ## `SPLF60` (`P60 = 2^60 - 399`, `Slot8` / `E4`) Unrestricted Adaptive QROM Soundness
+
+Upgrades the adaptive QROM reduction from legacy `Fp3` (`p = 2^61 - 1`, where
+`2(Q+1)^2 * 3/p^3 < 2^-128` breaks above `Q = 2^26.2`) to `SPLF60` over
+`P60 = 2^60 - 399` and its degree-8 extension `Slot8 = F_{P60^8}` (and degree-4
+subfield `E4 = F_{P60^4}`), AND discharges the `¬ ∃ o, Opens C o` branch of
+`unrestricted` via two-layer outer/Gram terminal extraction (`PublicFacts.short`,
+`.binds`, `.projBinds`) so the bound holds for **all** `Q`-query quantum adversaries
+with NO `ValidSender` and NO `KeepsCommitment` restriction.
+-/
+
+namespace Splf60
+
+open Spliff.SingleRingZeroBridge
+open PositiveConeGram.SchwartzZippel PositiveConeGram.Extraction PositiveConeGram.Composition
+open PositiveConeGram.SecurityReduction PositiveConeGram.GameExtractor PositiveConeGram.TopLevel
+open Spliff.System Spliff.Circuits
+attribute [local instance] Lean.Grind.Ring.intCast Lean.Grind.Semiring.natCast
+
+private theorem allRangeBool_congr (n : Nat) {f h : Nat → Bool}
+    (eq : ∀ i, i < n → f i = h i) : allRangeBool n f = allRangeBool n h := by
+  induction n with
+  | zero => rfl
+  | succ n ih => simp only [allRangeBool, ih (fun i hi => eq i (by omega)), eq n (Nat.lt_succ_self _)]
+
+/-! ### `P60` Extension Field Enumerators (`E4` and `Slot8`) -/
+
+def e2Coins : List Slot.E2 :=
+  (List.finRange P60).flatMap fun a => (List.finRange P60).map fun b => ⟨a, b⟩
+
+def e4Coins : List Slot.E4 :=
+  e2Coins.flatMap fun a => e2Coins.map fun b => ⟨a, b⟩
+
+def slot8Coins : List Slot.E :=
+  e4Coins.flatMap fun a => e4Coins.map fun b => ⟨a, b⟩
+
+private theorem e2Coins_spec : e2Coins.Nodup ∧ e2Coins.length = P60 ^ 2 := by
+  constructor
+  · exact pair_nd (List.nodup_finRange P60) (List.nodup_finRange P60) Slot.Double.mk
+      (fun _ _ _ _ eq => ⟨congrArg Slot.Double.a eq, congrArg Slot.Double.b eq⟩)
+  · simp [e2Coins, List.length_flatMap, nat_sum_const, Nat.pow_succ]
+
+theorem e4Coins_spec : e4Coins.Nodup ∧ e4Coins.length = P60 ^ 4 := by
+  constructor
+  · exact pair_nd e2Coins_spec.1 e2Coins_spec.1 Slot.Double.mk
+      (fun _ _ _ _ eq => ⟨congrArg Slot.Double.a eq, congrArg Slot.Double.b eq⟩)
+  · simp only [e4Coins, List.length_flatMap, List.length_map, nat_sum_const, e2Coins_spec.2,
+      ← Nat.pow_add]
+
+theorem slot8Coins_spec : slot8Coins.Nodup ∧ slot8Coins.length = P60 ^ 8 := by
+  constructor
+  · exact pair_nd e4Coins_spec.1 e4Coins_spec.1 Slot.Double.mk
+      (fun _ _ _ _ eq => ⟨congrArg Slot.Double.a eq, congrArg Slot.Double.b eq⟩)
+  · simp only [slot8Coins, List.length_flatMap, List.length_map, nat_sum_const, e4Coins_spec.2,
+      ← Nat.pow_add]
+
+attribute [irreducible] e2Coins e4Coins slot8Coins
+
+/-- Concrete `P60 = 2^60 - 399` extension field interface instantiated for both
+    degree-8 `Slot8 = Slot.E` (`|Slot8| = P60^8 ≈ 2^480`) and degree-4 `E4 = Slot.E4`
+    (`|E4| = P60^4 ≈ 2^240`). -/
+structure Splf60Field (F : Type) [Lean.Grind.CommRing F] [DecidableEq F] [Domain F] where
+  deg : Nat
+  coins : List F
+  coins_nd : coins.Nodup
+  coins_pos : 0 < coins.length
+  embed : Int → F
+  embed_zero : embed 0 = 0
+  embed_add : ∀ x y, embed (x + y) = embed x + embed y
+  embed_mul : ∀ x y, embed (x * y) = embed x * embed y
+  residue : ∀ x : Int, embed x = 0 → x % (P60 : Int) = 0
+  component : F → Vec
+  pack : Vec → F
+  component_pack : ∀ x : F, pack (component x) = x
+  pack_add : ∀ u v : Vec, pack (fun k => u k + v k) = pack u + pack v
+  pack_scale : ∀ (u : Vec) (y : Int), pack (fun k => u k * y) = pack u * embed y
+  pack_congr : ∀ u v : Vec, (∀ k, k < deg → u k = v k) → pack u = pack v
+
+def e4Field : Splf60Field Slot.E4 where
+  deg := 4
+  coins := e4Coins
+  coins_nd := e4Coins_spec.1
+  coins_pos := by rw [e4Coins_spec.2]; exact Nat.pow_pos (by decide)
+  embed := Slot.embedE4
+  embed_zero := Lean.Grind.Ring.intCast_zero
+  embed_add := Lean.Grind.Ring.intCast_add
+  embed_mul := Lean.Grind.Ring.intCast_mul
+  residue := Slot.residueE4
+  component := Slot.componentE4
+  pack := Slot.packVecE4
+  component_pack := Slot.component_packE4
+  pack_add := Slot.packVecE4_add
+  pack_scale := Slot.packVecE4_scale
+  pack_congr := Slot.packVecE4_congr
+
+def slot8Field : Splf60Field Slot.E where
+  deg := 8
+  coins := slot8Coins
+  coins_nd := slot8Coins_spec.1
+  coins_pos := by rw [slot8Coins_spec.2]; exact Nat.pow_pos (by decide)
+  embed := Slot.embed
+  embed_zero := Lean.Grind.Ring.intCast_zero
+  embed_add := Lean.Grind.Ring.intCast_add
+  embed_mul := Lean.Grind.Ring.intCast_mul
+  residue := Slot.residue
+  component := Slot.componentSlot8
+  pack := Slot.packVecSlot8
+  component_pack := Slot.component_packSlot8
+  pack_add := Slot.packVecSlot8_add
+  pack_scale := Slot.packVecSlot8_scale
+  pack_congr := Slot.packVecSlot8_congr
+
+/-! ### Generic `P60` Leaf & Sumcheck Helpers Over `Splf60Field F` -/
+
+section FieldOps
+
+variable {F : Type} [Lean.Grind.CommRing F] [DecidableEq F] [Domain F] (sf : Splf60Field F)
+
+theorem mod_p60_lift (x : Int) (small : 2 * x.natAbs < P60) (h : sf.embed x = 0) : x = 0 :=
+  mod_p_zero_lifts_to_Z_of_abs_lt_half P60 x small (sf.residue x h)
+
+def weightF : List F → Nat → F
+  | [], _ => 1
+  | r :: rs, i => weightF rs (i / 2) * (if i % 2 = 0 then 1 - r else r)
+
+omit [DecidableEq F] [Domain F] in
+theorem expand_mleF (f : Nat → F) (rs : List F) :
+    mle f rs = total (2 ^ rs.length) (fun i => weightF rs i * f i) := by
+  induction rs generalizing f with
+  | nil => simp only [mle, List.length_nil, Nat.pow_zero, total, weightF]; grind only
+  | cons r rs ih =>
+      rw [mle, ih, List.length_cons, Nat.pow_succ, Nat.mul_comm _ 2]
+      generalize 2 ^ rs.length = n
+      induction n with
+      | zero => rfl
+      | succ n hn =>
+          simp only [Nat.mul_succ, total]
+          rw [← hn, weightF, weightF]
+          simp only [show 2 * n / 2 = n by omega, show (2 * n + 1) / 2 = n by omega,
+            show 2 * n % 2 = 0 by omega, show (2 * n + 1) % 2 = 1 by omega,
+            Nat.one_ne_zero, ↓reduceIte, restrictBit]
+          grind only
+
+def weightsF (rs : List F) (k : Nat) : Vec := fun i => sf.component (weightF rs i) k
+
+theorem total_linearF (rs : List F) (f : Vec) (n : Nat) :
+    total n (fun i => weightF rs i * sf.embed (f i)) = sf.pack (fun k => ip n (weightsF sf rs k) f) := by
+  induction n with
+  | zero =>
+      have hz : sf.pack (fun _ => 0) = 0 := by
+        have h := sf.pack_scale (fun _ => 0) 0
+        have h0 : (fun _ : Nat => (0 : Int) * 0) = (fun _ => 0) := by funext _; rfl
+        rw [h0, sf.embed_zero, Lean.Grind.Semiring.mul_zero] at h
+        exact h
+      exact hz.symm
+  | succ n ih =>
+      rw [total, ih]
+      change sf.pack (fun k => ip n (weightsF sf rs k) f) + weightF rs n * sf.embed (f n) =
+        sf.pack (fun k => ip n (weightsF sf rs k) f + sf.component (weightF rs n) k * f n)
+      rw [sf.pack_add (fun k => ip n (weightsF sf rs k) f) (fun k => sf.component (weightF rs n) k * f n),
+          sf.pack_scale, sf.component_pack]
+
+theorem inner_intF (f g : Vec) (n : Nat) :
+    total n (fun i => sf.embed (f i) * sf.embed (g i)) = sf.embed (ip n f g) := by
+  unfold ip
+  induction n with
+  | zero => exact sf.embed_zero.symm
+  | succ n ih => rw [total, ih, sumR, sf.embed_add, sf.embed_mul]
+
+structure ComparisonF (F : Type) [Lean.Grind.CommRing F] where
+  d : Nat
+  sent : F → F
+  truth : F → F
+  small : d ≤ 3
+  ds : Degree d sent
+  dt : Degree d truth
+
+def ComparisonF.input (u : ComparisonF F) := (u.sent 0 + u.sent 1) - (u.truth 0 + u.truth 1)
+def ComparisonF.out (u : ComparisonF F) (x : F) := u.sent x - u.truth x
+
+def ComparisonF.quad (m : Nat) (q : Quad F) (f g : Nat → F) : ComparisonF F :=
+  ⟨2, q.eval, roundTrue m f g, by decide, q.degree, degree_round m f g⟩
+
+omit [DecidableEq F] [Domain F] in
+theorem ComparisonF.quad_link (m : Nat) (q : Quad F) (f g : Nat → F) (x : F) :
+    (ComparisonF.quad m q f g).input = (q.eval 0 + q.eval 1) - inner (m + 1) f g ∧
+    (ComparisonF.quad m q f g).out x = q.eval x - inner m (restrictBit x f) (restrictBit x g) := by
+  unfold ComparisonF.quad ComparisonF.input
+  simp only [round_sum]
+  exact ⟨trivial, rfl⟩
+
+theorem ComparisonF.roots (u : ComparisonF F) (h : u.input ≠ 0) :
+    (sf.coins.filter fun x => decide (u.out x = 0)).length ≤ u.d := by
+  apply roots_le (degree_sub u.ds u.dt) _ (sf.coins_nd.filter _)
+  · exact fun x hx => of_decide_eq_true (List.mem_filter.mp hx).2
+  · apply Classical.byContradiction
+    intro none
+    have eq (x : F) : u.sent x - u.truth x = 0 :=
+      Classical.byContradiction fun ne => none ⟨x, ne⟩
+    apply h
+    have h0 := eq 0
+    have h1 := eq 1
+    unfold ComparisonF.input
+    grind only
+
+abbrev FMF (F : Type) := Nat → Nat → F
+abbrev MixF (F : Type) := List F × List F
+
+def mixersF (t : Nat) : List (MixF F) :=
+  (tuples sf.coins t).flatMap fun x => (tuples sf.coins t).map (Prod.mk x)
+
+def contractF (t : Nat) (E : FMF F) (b : MixF F) : F :=
+  quadFormField t E (fun j => b.1.getD j 0) (fun k => b.2.getD k 0)
+
+def nonzeroF (t : Nat) (E : FMF F) : Prop :=
+  ∃ j, j < t ∧ ∃ k, k < t ∧ E j k ≠ 0
+
+theorem mixer_countF (t : Nat) (E : FMF F) (ne : nonzeroF t E) :
+    ((mixersF sf t).filter fun b => decide (contractF t E b = 0)).length * sf.coins.length ≤
+      2 * (mixersF sf t).length := by
+  have h := (domain_bilinear_zero_count_le sf.coins sf.coins_nd sf.coins_pos t E ne).2
+  have ht : 0 < sf.coins.length ^ (2 * t) := Nat.pow_pos sf.coins_pos
+  simp only [Frac.ofDiv, sf.coins_pos, ht, ↓reduceDIte, Frac.le_def] at h
+  have size : (mixersF sf t).length = sf.coins.length ^ (2 * t) := by
+    simp only [mixersF, List.length_flatMap, List.length_map, nat_sum_const,
+      tuples_size, Nat.two_mul, Nat.pow_add]
+  rw [size]
+  simp only [mixersF, List.filter_flatMap, List.filter_map, List.length_flatMap, List.length_map,
+    Function.comp_def, contractF] at *
+  exact h
+
+def scRate60 : Frac := ⟨3, sf.coins.length, sf.coins_pos⟩
+
+end FieldOps
+
+/-! ### Core Combinatorial Extraction Lemmas (Binary Involution & Alphabet Uniqueness) -/
+
+def flipBit (jStar : Nat) (d : Vec) : Vec :=
+  fun j => if j = jStar then 1 - d j else d j
+
+private theorem vec_bin_bits {n : Nat} {v : Vec} (hv : v ∈ vectors [0, 1] n)
+    {j : Nat} (hj : j < n) : v j = 0 ∨ v j = 1 := by
+  induction n generalizing v with
+  | zero => omega
+  | succ n ih =>
+      rw [vectors] at hv
+      obtain ⟨x, hx, hmem⟩ := List.mem_flatMap.mp hv
+      obtain ⟨w, hw, rfl⟩ := List.mem_map.mp hmem
+      unfold updateAt
+      split
+      · simp only [List.mem_cons, List.not_mem_nil, or_false] at hx; exact hx
+      · exact ih hw (by omega)
+
+private theorem binary_exclusive_vec_count_le (n jStar : Nat) (hj : jStar < n) (P : Vec → Bool)
+    (excl : ∀ d ∈ vectors [0, 1] n, P d = true → P (flipBit jStar d) = false) :
+    ((vectors [0, 1] n).filter P).length * 2 ≤ (vectors [0, 1] n).length := by
+  induction n generalizing P with
+  | zero => omega
+  | succ n ih =>
+      have hlen : (vectors [0, 1] (n + 1)).length = (vectors [0, 1] n).length * 2 := by
+        simp only [vectors, List.length_flatMap, List.length_map, List.map_cons, List.map_nil,
+          List.sum_cons, List.sum_nil, Nat.add_zero, Nat.mul_two]
+      rw [hlen]
+      have hsplit : ((vectors [0, 1] (n + 1)).filter P).length =
+          ((vectors [0, 1] n).filter (fun v => P (updateAt v n 0))).length +
+          ((vectors [0, 1] n).filter (fun v => P (updateAt v n 1))).length := by
+        simp only [vectors, List.filter_flatMap, List.length_flatMap, List.filter_map,
+          List.length_map, List.map_cons, List.map_nil, List.sum_cons, List.sum_nil, Nat.add_zero]
+        rfl
+      rw [hsplit]
+      by_cases heq : jStar = n
+      · subst jStar
+        have hpair : ∀ l : List Vec, (∀ v ∈ l, v ∈ vectors [0, 1] n) →
+            (l.filter (fun v => P (updateAt v n 0))).length +
+            (l.filter (fun v => P (updateAt v n 1))).length ≤ l.length := by
+          intro l hl
+          induction l with
+          | nil => simp
+          | cons v l ihl =>
+              have hv := hl v (.head _)
+              have hrest := ihl (fun w hw => hl w (.tail _ hw))
+              have hmem0 : updateAt v n 0 ∈ vectors [0, 1] (n + 1) :=
+                List.mem_flatMap.mpr ⟨0, by simp, List.mem_map.mpr ⟨v, hv, rfl⟩⟩
+              have hflip : flipBit n (updateAt v n 0) = updateAt v n 1 := by
+                funext j; by_cases e : j = n <;> simp [flipBit, updateAt, e]
+              cases hp0 : P (updateAt v n 0)
+              · cases hp1 : P (updateAt v n 1) <;> simp [hp0, hp1] <;> omega
+              · have hp1 : P (updateAt v n 1) = false := hflip ▸ excl _ hmem0 hp0
+                simp [hp0, hp1]; omega
+        have hle := hpair (vectors [0, 1] n) (fun _ h => h)
+        omega
+      · have hlt : jStar < n := by omega
+        have hex0 : ∀ v ∈ vectors [0, 1] n, P (updateAt v n 0) = true →
+            P (updateAt (flipBit jStar v) n 0) = false := by
+          intro v hv hp
+          have hmem : updateAt v n 0 ∈ vectors [0, 1] (n + 1) :=
+            List.mem_flatMap.mpr ⟨0, by simp, List.mem_map.mpr ⟨v, hv, rfl⟩⟩
+          have hcomm : flipBit jStar (updateAt v n 0) = updateAt (flipBit jStar v) n 0 := by
+            funext j; by_cases e1 : j = n <;> by_cases e2 : j = jStar <;>
+              simp [flipBit, updateAt, e1, e2] at * <;> omega
+          exact hcomm ▸ excl _ hmem hp
+        have hex1 : ∀ v ∈ vectors [0, 1] n, P (updateAt v n 1) = true →
+            P (updateAt (flipBit jStar v) n 1) = false := by
+          intro v hv hp
+          have hmem : updateAt v n 1 ∈ vectors [0, 1] (n + 1) :=
+            List.mem_flatMap.mpr ⟨1, by simp, List.mem_map.mpr ⟨v, hv, rfl⟩⟩
+          have hcomm : flipBit jStar (updateAt v n 1) = updateAt (flipBit jStar v) n 1 := by
+            funext j; by_cases e1 : j = n <;> by_cases e2 : j = jStar <;>
+              simp [flipBit, updateAt, e1, e2] at * <;> omega
+          exact hcomm ▸ excl _ hmem hp
+        have h0 := ih hlt (fun v => P (updateAt v n 0)) hex0
+        have h1 := ih hlt (fun v => P (updateAt v n 1)) hex1
+        omega
+
+theorem binary_exclusive_mat_count_le (τ kOut jStar : Nat) (hj : jStar < τ) (P : Vec → Bool)
+    (excl : ∀ d ∈ vectors [0, 1] τ, P d = true → P (flipBit jStar d) = false) :
+    ((matrices [0, 1] τ kOut).filter (fun D => allRangeBool kOut (fun u => P (D u)))).length *
+      2 ^ kOut ≤ (matrices [0, 1] τ kOut).length := by
+  have hvec := binary_exclusive_vec_count_le τ jStar hj P excl
+  induction kOut with
+  | zero => simp [matrices, allRangeBool]
+  | succ k ih =>
+      have hlen : (matrices [0, 1] τ (k + 1)).length =
+          (vectors [0, 1] τ).length * (matrices [0, 1] τ k).length := by
+        simp [matrices, List.length_flatMap, nat_sum_const]
+      have hfilt : ((matrices [0, 1] τ (k + 1)).filter (fun D => allRangeBool (k + 1) (fun u => P (D u)))).length =
+          ((vectors [0, 1] τ).filter P).length *
+          ((matrices [0, 1] τ k).filter (fun D => allRangeBool k (fun u => P (D u)))).length := by
+        simp only [matrices, List.filter_flatMap, List.length_flatMap, List.filter_map, List.length_map]
+        have hrow (v : Vec) : ((matrices [0, 1] τ k).filter
+            (fun M => allRangeBool (k + 1) (fun u => P (updateCol M k v u)))).length =
+            if P v then ((matrices [0, 1] τ k).filter (fun M => allRangeBool k (fun u => P (M u)))).length else 0 := by
+          have heq : (fun M => allRangeBool (k + 1) (fun u => P (updateCol M k v u))) =
+              (fun M => allRangeBool k (fun u => P (M u)) && P v) := by
+            funext M
+            simp only [allRangeBool, updateCol, ↓reduceIte]
+            congr 1
+            apply allRangeBool_congr k; intro u hu
+            simp [Nat.ne_of_lt hu]
+          rw [heq]
+          cases hp : P v
+          · exact no_hits _ _ (fun _ => by simp)
+          · simp
+        simp only [Function.comp_def, hrow]
+        have hsum (l : List Vec) (c : Nat) :
+            (l.map (fun v => if P v then c else 0)).sum = (l.filter P).length * c := by
+          induction l with
+          | nil => simp
+          | cons v l ihl => cases hp : P v <;> simp [hp, ihl, Nat.succ_mul] <;> omega
+        exact hsum _ _
+      rw [hlen, hfilt, Nat.pow_succ]
+      calc (((vectors [0, 1] τ).filter P).length *
+            ((matrices [0, 1] τ k).filter (fun D => allRangeBool k (fun u => P (D u)))).length) * (2 ^ k * 2)
+          = (((vectors [0, 1] τ).filter P).length * 2) *
+            (((matrices [0, 1] τ k).filter (fun D => allRangeBool k (fun u => P (D u)))).length * 2 ^ k) := by ac_rfl
+        _ ≤ (vectors [0, 1] τ).length * (matrices [0, 1] τ k).length :=
+            Nat.mul_le_mul hvec ih
+
+private theorem alphabet_unique_vec_count_le (S : List Int) (nd : S.Nodup) (K aStar : Nat)
+    (ha : aStar < K) (Q : Vec → Bool)
+    (uniq : ∀ v ∈ vectors S K, ∀ x ∈ S, ∀ y ∈ S, x ≠ y →
+      Q (updateAt v aStar x) = true → Q (updateAt v aStar y) = false) :
+    ((vectors S K).filter Q).length * S.length ≤ (vectors S K).length := by
+  induction K generalizing Q with
+  | zero => omega
+  | succ K ih =>
+      have hlen : (vectors S (K + 1)).length = S.length * (vectors S K).length := by
+        simp [vectors, List.length_flatMap, nat_sum_const]
+      rw [hlen]
+      have hfilt : ((vectors S (K + 1)).filter Q).length =
+          (S.map fun x => ((vectors S K).filter (fun v => Q (updateAt v K x))).length).sum := by
+        simp only [vectors, List.filter_flatMap, List.length_flatMap, List.filter_map, List.length_map,
+          Function.comp_def]
+      rw [hfilt]
+      by_cases heq : aStar = K
+      · subst aStar
+        have hswap : ∀ (xs : List Int) (vs : List Vec) (f : Int → Vec → Nat),
+            (xs.map fun x => (vs.map fun v => f x v).sum).sum =
+            (vs.map fun v => (xs.map fun x => f x v).sum).sum := by
+          intro xs vs f
+          induction xs with
+          | nil =>
+              simp only [List.map_nil, List.sum_nil]
+              induction vs with
+              | nil => rfl
+              | cons _ _ ihv =>
+                  simp only [List.map_cons, List.sum_cons, Nat.zero_add]
+                  exact ihv
+          | cons x xs ihx =>
+              simp only [List.map_cons, List.sum_cons, ihx]
+              have hadd : ∀ (l : List Vec) (g h : Vec → Nat),
+                  (l.map fun v => g v + h v).sum = (l.map g).sum + (l.map h).sum := by
+                intro l g h; induction l with
+                | nil => simp
+                | cons _ _ ihl => simp [ihl]; omega
+              rw [← hadd]
+        have hleOne : ∀ (v : Vec), v ∈ vectors S K →
+            (S.filter (fun x => Q (updateAt v K x))).length ≤ 1 := by
+          intro v hv
+          have hmem (x : Int) (hx : x ∈ S) : updateAt v K x ∈ vectors S (K + 1) :=
+            List.mem_flatMap.mpr ⟨x, hx, List.mem_map.mpr ⟨v, hv, rfl⟩⟩
+          have haux : ∀ (l : List Int), l.Nodup → (∀ x ∈ l, x ∈ S) →
+              (l.filter (fun x => Q (updateAt v K x))).length ≤ 1 := by
+            intro l hnd hl
+            induction l with
+            | nil => simp
+            | cons x l ihl =>
+                obtain ⟨hxNot, hndL⟩ := List.nodup_cons.mp hnd
+                cases hq : Q (updateAt v K x)
+                · simp [hq]; exact ihl hndL (fun y hy => hl y (.tail _ hy))
+                · simp only [List.filter_cons, hq, ↓reduceIte, List.length_cons]
+                  have hrest0' : ∀ (m : List Int), (∀ y ∈ m, y ∈ S ∧ x ≠ y) →
+                      (m.filter (fun y => Q (updateAt v K y))).length = 0 := by
+                    intro m hm; induction m with
+                    | nil => rfl
+                    | cons y m ihm =>
+                        obtain ⟨hyS, hne⟩ := hm y (.head _)
+                        have hupd : updateAt (updateAt v K x) K x = updateAt v K x := by
+                          funext j; by_cases e : j = K <;> simp [updateAt, e]
+                        have hupdY : updateAt (updateAt v K x) K y = updateAt v K y := by
+                          funext j; by_cases e : j = K <;> simp [updateAt, e]
+                        have hfalse := uniq (updateAt v K x) (hmem x (hl x (.head _)))
+                          x (hl x (.head _)) y hyS hne (hupd.symm ▸ hq)
+                        rw [hupdY] at hfalse
+                        simp only [List.filter_cons, hfalse, Bool.false_eq_true, ↓reduceIte]
+                        exact ihm (fun z hz => hm z (.tail _ hz))
+                  rw [hrest0' l (fun y hy => ⟨hl y (.tail _ hy), fun e => hxNot (e ▸ hy)⟩)]
+                  exact Nat.le_refl 1
+          exact haux S nd (fun _ h => h)
+        have htotal : (S.map fun x => ((vectors S K).filter (fun v => Q (updateAt v K x))).length).sum ≤
+            (vectors S K).length := by
+          simp only [count_map]
+          rw [hswap]
+          have hsumLe : ∀ (vs : List Vec), (∀ v ∈ vs, v ∈ vectors S K) →
+              (vs.map fun v => (S.map fun x => if Q (updateAt v K x) then 1 else 0).sum).sum ≤ vs.length := by
+            intro vs hvs
+            induction vs with
+            | nil => simp
+            | cons v vs ihv =>
+                simp only [List.map_cons, List.sum_cons, List.length_cons]
+                have h1 : (S.map fun x => if Q (updateAt v K x) then 1 else 0).sum ≤ 1 := by
+                  rw [← count_map]; exact hleOne v (hvs v (.head _))
+                have h2 := ihv (fun w hw => hvs w (.tail _ hw))
+                omega
+          exact hsumLe (vectors S K) (fun _ h => h)
+        calc (S.map fun x => ((vectors S K).filter (fun v => Q (updateAt v K x))).length).sum * S.length
+            ≤ (vectors S K).length * S.length := Nat.mul_le_mul_right _ htotal
+          _ = S.length * (vectors S K).length := Nat.mul_comm _ _
+      · have hlt : aStar < K := by omega
+        have hsumLe : ∀ (l : List Int), (∀ x ∈ l, x ∈ S) →
+            (l.map fun x => ((vectors S K).filter (fun v => Q (updateAt v K x))).length).sum * S.length ≤
+            l.length * (vectors S K).length := by
+          intro l hl
+          induction l with
+          | nil => simp
+          | cons x l ihl =>
+              have hx := hl x (.head _)
+              have huniqX : ∀ v ∈ vectors S K, ∀ a ∈ S, ∀ b ∈ S, a ≠ b →
+                  Q (updateAt (updateAt v aStar a) K x) = true →
+                  Q (updateAt (updateAt v aStar b) K x) = false := by
+                intro v hv a haS b hbS hne hqa
+                have hmem : updateAt v K x ∈ vectors S (K + 1) :=
+                  List.mem_flatMap.mpr ⟨x, hx, List.mem_map.mpr ⟨v, hv, rfl⟩⟩
+                have hcomm (c : Int) : updateAt (updateAt v K x) aStar c = updateAt (updateAt v aStar c) K x := by
+                  funext j; by_cases e1 : j = K <;> by_cases e2 : j = aStar <;>
+                    simp [updateAt, e1, e2] at * <;> omega
+                rw [← hcomm b]
+                exact uniq (updateAt v K x) hmem a haS b hbS hne (hcomm a ▸ hqa)
+              have h1 := ih hlt (fun v => Q (updateAt v K x)) huniqX
+              have h2 := ihl (fun y hy => hl y (.tail _ hy))
+              simp only [List.map_cons, List.sum_cons, List.length_cons, Nat.add_mul, Nat.succ_mul]
+              omega
+        exact hsumLe S (fun _ h => h)
+
+theorem alphabet_unique_mat_count_le (S : List Int) (nd : S.Nodup) (K τ aStar : Nat)
+    (ha : aStar < K) (Q : Vec → Bool)
+    (uniq : ∀ v ∈ vectors S K, ∀ x ∈ S, ∀ y ∈ S, x ≠ y →
+      Q (updateAt v aStar x) = true → Q (updateAt v aStar y) = false) :
+    ((matrices S K τ).filter (fun A => allRangeBool τ (fun j => Q (A j)))).length * S.length ^ τ ≤
+      (matrices S K τ).length := by
+  have hvec := alphabet_unique_vec_count_le S nd K aStar ha Q uniq
+  induction τ with
+  | zero => simp [matrices, allRangeBool]
+  | succ t ih =>
+      have hlen : (matrices S K (t + 1)).length = (vectors S K).length * (matrices S K t).length := by
+        simp [matrices, List.length_flatMap, nat_sum_const]
+      have hfilt : ((matrices S K (t + 1)).filter (fun A => allRangeBool (t + 1) (fun j => Q (A j)))).length =
+          ((vectors S K).filter Q).length *
+          ((matrices S K t).filter (fun A => allRangeBool t (fun j => Q (A j)))).length := by
+        simp only [matrices, List.filter_flatMap, List.length_flatMap, List.filter_map, List.length_map]
+        have hrow (v : Vec) : ((matrices S K t).filter
+            (fun M => allRangeBool (t + 1) (fun j => Q (updateCol M t v j)))).length =
+            if Q v then ((matrices S K t).filter (fun M => allRangeBool t (fun j => Q (M j)))).length else 0 := by
+          have heq : (fun M => allRangeBool (t + 1) (fun j => Q (updateCol M t v j))) =
+              (fun M => allRangeBool t (fun j => Q (M j)) && Q v) := by
+            funext M
+            simp only [allRangeBool, updateCol, ↓reduceIte]
+            congr 1
+            apply allRangeBool_congr t; intro j hj
+            simp [Nat.ne_of_lt hj]
+          rw [heq]
+          cases hq : Q v
+          · exact no_hits _ _ (fun _ => by simp)
+          · simp
+        simp only [Function.comp_def, hrow]
+        have hsum (l : List Vec) (c : Nat) :
+            (l.map (fun v => if Q v then c else 0)).sum = (l.filter Q).length * c := by
+          induction l with
+          | nil => simp
+          | cons v l ihl => cases hq : Q v <;> simp [hq, ihl, Nat.succ_mul] <;> omega
+        exact hsum _ _
+      rw [hlen, hfilt, Nat.pow_succ]
+      calc (((vectors S K).filter Q).length *
+            ((matrices S K t).filter (fun A => allRangeBool t (fun j => Q (A j)))).length) * (S.length ^ t * S.length)
+          = (((vectors S K).filter Q).length * S.length) *
+            (((matrices S K t).filter (fun A => allRangeBool t (fun j => Q (A j)))).length * S.length ^ t) := by ac_rfl
+        _ ≤ (vectors S K).length * (matrices S K t).length := Nat.mul_le_mul hvec ih
+
+/-! ### `SPLF60` Transcript, Verifier, Outer Extraction, and Unrestricted QROM Theorem -/
+
+section Protocol
+
+variable {F : Type} [Lean.Grind.CommRing F] [DecidableEq F] [Domain F] (sf : Splf60Field F)
+
+abbrev HistoryF (F : Type) := List (Quad F × F)
+
+inductive InputF (F : Type) where
+  | projection (C : Mat)
+  | gram (C J Y G : Mat)
+  | mixer (f : FsFold)
+  | check (f : FsFold) (b : MixF F) (previous : HistoryF F) (q : Quad F)
+  | outer (f : FsFold) (b : MixF F) (rounds : HistoryF F) (post : Mat)
+
+def historyF (prev : HistoryF F) (P : Strategy F) : List F → HistoryF F
+  | [] => prev
+  | x :: xs => historyF ((P [], x) :: prev) (afterRound P x) xs
+
+def pointsF (prev : HistoryF F) : List F := (prev.map Prod.snd).reverse
+
+omit [Lean.Grind.CommRing F] [DecidableEq F] [Domain F] in
+@[simp] theorem historyF_points (prev : HistoryF F) (P : Strategy F) (rs : List F) :
+    pointsF (historyF prev P rs) = pointsF prev ++ rs := by
+  induction rs generalizing prev P with
+  | nil => simp [historyF]
+  | cons x xs ih => rw [historyF, ih]; simp [pointsF]
+
+structure TranscriptF (F : Type) where
+  f : FsFold
+  b : MixF F
+  qs : Array (Quad F)
+  rs : List F
+  post : Mat
+  D : Mat
+  Z : Mat
+
+def TranscriptF.strategy (t : TranscriptF F) : Strategy F :=
+  fun prev => t.qs[prev.length]?.getD ⟨0, 0, 0⟩
+
+def TranscriptF.gramInput (t : TranscriptF F) : InputF F := InputF.gram t.f.C t.f.J t.f.Y t.f.G
+
+def TranscriptF.outerInput (t : TranscriptF F) : InputF F :=
+  InputF.outer t.f t.b (historyF [] t.strategy t.rs) t.post
+
+def yRhs (p : FsStatement) (f : FsFold) (r : Nat) : Vec :=
+  fun j => sumR p.gp.K fun i => f.Y i r * f.A j i
+
+def transF (p : FsStatement) (d : ConeDesc) (rs : List F) (k : Nat) : Vec :=
+  PositiveConeGram.Composition.transposeApply (2 ^ p.m) (paddedConeLinearOp d p.shared)
+    (weightsF sf rs k)
+
+def claimF (p : FsStatement) (f : FsFold) (lam mu : Nat → F) : F :=
+  quadFormField p.gp.tau
+    (fun j k => sf.embed (sumR p.gp.K (fun x => sumR p.gp.K (fun y =>
+      f.A j x * (f.G x y * f.A k y)))))
+    lam mu
+
+def terminalF (p : FsStatement) (d : ConeDesc) (f : FsFold) (rs : List F) (post : Mat)
+    (l : Nat → F) : F :=
+  total p.gp.tau fun j => l j * sf.pack (fun k => post k j +
+    sumR p.gp.K fun i => f.A j i * ip (2 ^ p.m) (weightsF sf rs k) (coneConstVec d p.shared))
+
+/-- Public `SPLF60` (`P60 = 2^60 - 399`, `Slot8` / `E4`) wire-succinct verifier.
+    Checks ALL public equations `(V1)–(V8)`, `P60` no-wrap margin, `F`-sumcheck,
+    and outer `{0, 1}`-mixed binding against both the commitment key `K` and `Bin_1` matrix `J`. -/
+def verifySplf60 (p : FsStatement) (t : TranscriptF F) : Bool :=
+  match decodeCone p.bytes with
+  | none => false
+  | some d =>
+      let L := paddedConeLinearOp d p.shared
+      let cVec := coneConstVec d p.shared
+      let nPub := d.ties + d.outputs.length
+      let L_pub := paddedConePubMatrix d p.shared
+      let ell_L := p.ell d
+      let lam := fun i => t.b.1.getD i 0
+      let mu := fun i => t.b.2.getD i 0
+      decide (d.n ≤ p.gp.M ∧ d.rows.length = d.n ∧ d.ties ≤ d.n ∧
+              2 ^ p.m = p.gp.M ∧ t.rs.length = p.m ∧ t.qs.size = p.m) &&
+      (witnessInputOnly d ||
+        allRangeBool p.gp.K (fun a => allRangeBool d.ties (fun j =>
+          decide (p.input a j = p.shared j)))) &&
+      allRangeBool p.gp.K (fun a => decide (sq p.gp.nProj (t.f.Y a) ≤ p.gp.bProj * p.gp.bProj)) &&
+      allRangeBool p.gp.K (fun a => allRangeBool p.gp.K (fun b =>
+        decide (t.f.G a b = t.f.G b a ∧ (t.f.G a b).natAbs ≤ p.bG))) &&
+      allRangeBool p.gp.K (fun a => allRangeBool p.gp.tau (fun j =>
+        decide ((t.f.A j a).natAbs ≤ p.gp.bAlpha.toNat))) &&
+      allRangeBool (2 ^ p.m) (fun r =>
+        decide (sumR p.gp.M (fun i => ((L r i).natAbs : Int)) * (2 * (p.bOuter : Int)) +
+          (p.gp.K : Int) * p.gp.bAlpha * ((cVec r).natAbs : Int) ≤ (p.bV : Int))) &&
+      decide (2 * ((2 ^ p.m) * p.bV * p.bV +
+        p.gp.K * p.gp.K * p.gp.bAlpha.toNat * p.gp.bAlpha.toNat * p.bG) < P60) &&
+      verifyQuadSumcheck (claimF sf p t.f lam mu) t.strategy
+        (terminalF sf p d t.f t.rs t.post lam) (terminalF sf p d t.f t.rs t.post mu) t.rs &&
+      allRangeBool p.kOut (fun u =>
+        allRangeBool p.gp.M (fun i => decide ((t.Z u i).natAbs ≤ p.bOuter)) &&
+        allRangeBool (nSis p.gp) (fun k =>
+          decide (ip p.gp.M ((p.key.joint p.n).A k) (t.Z u) % (p.gp.q : Int) =
+            ip p.gp.tau (p.rhs t.f k) (t.D u) % (p.gp.q : Int))) &&
+        allRangeBool p.gp.nProj (fun r =>
+          decide (ip p.gp.M (t.f.J r) (t.Z u) % (p.gp.q : Int) =
+            ip p.gp.tau (yRhs p t.f r) (t.D u) % (p.gp.q : Int))) &&
+        decide (ip p.gp.M ell_L (t.Z u) + ip p.gp.tau (p.off d t.f) (t.D u) =
+          ip p.gp.tau (p.diag t.f) (t.D u)) &&
+        allRangeBool nPub (fun r =>
+          decide (ip p.gp.M (L_pub r) (t.Z u) = ip p.gp.tau (p.port d t.f r) (t.D u))) &&
+        allRangeBool sf.deg (fun k =>
+          decide (ip p.gp.M (transF sf p d t.rs k) (t.Z u) = ip p.gp.tau (t.post k) (t.D u))))
+
+def FitsF (p : FsStatement) (N : Nat) : Prop :=
+  p.projections.length ∣ N ∧ p.folds.length ∣ N ∧ (mixersF sf p.gp.tau).length ∣ N ∧
+  sf.coins.length ∣ N ∧ p.outerCoins.length ∣ N
+
+structure CodecF (F X : Type) where
+  addr : InputF F → X
+  read : X → InputF F
+
+section CodecDef
+variable {X : Type} {N : Nat} [NeZero N] (c : CodecF F X) (p : FsStatement) (fit : FitsF sf p N)
+
+def AtF (H : Oracle X N) (x : InputF F) (d : Fin N → α) (z : α) : Prop :=
+  c.read (c.addr x) = x ∧ z = d (H (c.addr x))
+
+def ChecksF (H : Oracle X N) (f : FsFold) (b : MixF F) (prev : HistoryF F)
+    (P : Strategy F) : List F → Prop
+  | [] => True
+  | x :: xs => AtF c H (.check f b prev (P [])) (draw sf.coins fit.2.2.2.1) x ∧
+      ChecksF H f b ((P [], x) :: prev) (afterRound P x) xs
+
+def LinkedF (H : Oracle X N) (t : TranscriptF F) : Prop :=
+  AtF c H (.projection t.f.C) (draw p.projections fit.1) t.f.J ∧
+  AtF c H t.gramInput (draw p.folds fit.2.1) t.f.A ∧
+  AtF c H (.mixer t.f) (draw (mixersF sf p.gp.tau) fit.2.2.1) t.b ∧
+  ChecksF sf c p fit H t.f t.b [] t.strategy t.rs ∧
+  AtF c H t.outerInput (draw p.outerCoins fit.2.2.2.2) t.D
+
+open Classical in
+noncomputable def verifyLinkF (H : Oracle X N) (t : TranscriptF F) : Bool :=
+  decide (LinkedF sf c p fit H t) && verifySplf60 sf p t
+
+end CodecDef
+
+structure ConcreteSplf60Game (F W X : Type) [Lean.Grind.CommRing F] [DecidableEq F] [Domain F]
+    [Register W] [Register X] (sf : Splf60Field F) (N : Nat) [NeZero N] where
+  statement : FsStatement
+  fit : FitsF sf statement N
+  codec : CodecF F X
+  A : RealQromAlg W X N
+  output : Basis W X N → TranscriptF F
+
+noncomputable def ConcreteSplf60Game.win {W X : Type} [Register W] [Register X] {N : Nat} [NeZero N]
+    (G : ConcreteSplf60Game F W X sf N) (H : Oracle X N) (s : Basis W X N) : Bool :=
+  verifyLinkF sf G.codec G.statement G.fit H (G.output s)
+
+noncomputable def ConcreteSplf60Game.chance {W X : Type} [Register W] [Register X] [DecidableEq X]
+    {N : Nat} [NeZero N] (G : ConcreteSplf60Game F W X sf N) : Rat :=
+  winProb G.A G.win
+
+/-! ### `SPLF60` PublicFacts, Parameters, and Rates -/
+
+inductive RowF (p : FsStatement) (d : ConeDesc) (f : FsFold) (rs : List F) (post : Mat) :
+    Vec → Vec → Prop
+  | linear : RowF p d f rs post (p.ell d) (fun j => p.diag f j - p.off d f j)
+  | publicPort (r : Nat) (hr : r < d.ties + d.outputs.length) :
+      RowF p d f rs post (paddedConePubMatrix d p.shared r) (p.port d f r)
+  | transpose (k : Nat) (hk : k < sf.deg) : RowF p d f rs post (transF sf p d rs k) (post k)
+
+structure PublicFacts60 (p : FsStatement) (d : ConeDesc) (t : TranscriptF F) : Prop where
+  len : t.rs.length = p.m
+  yBound : ∀ a, a < p.gp.K → sq p.gp.nProj (t.f.Y a) ≤ p.gp.bProj * p.gp.bProj
+  symm : IsSymm p.gp.K t.f.G
+  gramBound : ∀ i, i < p.gp.K → ∀ j, j < p.gp.K → (t.f.G i j).natAbs ≤ p.bG
+  wireBound : ∀ r, r < 2 ^ p.m →
+    sumR p.gp.M (fun i => ((paddedConeLinearOp d p.shared r i).natAbs : Int)) *
+      (2 * (p.bOuter : Int)) + (p.gp.K : Int) * p.gp.bAlpha *
+        ((coneConstVec d p.shared r).natAbs : Int) ≤ (p.bV : Int)
+  margin60 : 2 * ((2 ^ p.m) * p.bV * p.bV +
+    p.gp.K * p.gp.K * p.gp.bAlpha.toNat * p.gp.bAlpha.toNat * p.bG) < P60
+  alpha : ∀ i, i < p.gp.K → ∀ j, j < p.gp.tau → (t.f.A j i).natAbs ≤ p.gp.bAlpha.toNat
+  sc : let l := fun i => t.b.1.getD i 0
+       let r := fun i => t.b.2.getD i 0
+       verifyQuadSumcheck (claimF sf p t.f l r) t.strategy
+         (terminalF sf p d t.f t.rs t.post l) (terminalF sf p d t.f t.rs t.post r) t.rs
+  short : ∀ u, u < p.kOut → Small p.gp.M p.bOuter (t.Z u)
+  binds : ∀ u, u < p.kOut → ∀ k, k < nSis p.gp →
+    ip p.gp.M ((p.key.joint p.n).A k) (t.Z u) % (p.gp.q : Int) =
+      ip p.gp.tau (p.rhs t.f k) (t.D u) % (p.gp.q : Int)
+  projBinds : ∀ u, u < p.kOut → ∀ r, r < p.gp.nProj →
+    ip p.gp.M (t.f.J r) (t.Z u) % (p.gp.q : Int) =
+      ip p.gp.tau (yRhs p t.f r) (t.D u) % (p.gp.q : Int)
+  rows : ∀ u, u < p.kOut → ∀ w y, RowF sf p d t.f t.rs t.post w y →
+    ip p.gp.M w (t.Z u) = ip p.gp.tau y (t.D u)
+
+set_option maxHeartbeats 900000 in
+theorem unpack60 (p : FsStatement) (d : ConeDesc) (parsed : decodeCone p.bytes = some d)
+    (t : TranscriptF F) (ok : verifySplf60 sf p t) : PublicFacts60 sf p d t := by
+  unfold verifySplf60 at ok
+  rw [parsed] at ok
+  simp only [Bool.and_eq_true, decide_eq_true_eq, allRangeBool_eq_true_iff] at ok
+  obtain ⟨⟨⟨⟨⟨⟨⟨⟨shape, _⟩, yb⟩, gram⟩, alpha⟩, wb⟩, margin⟩, sc⟩, outer⟩ := ok
+  refine ⟨shape.2.2.2.2.1, yb, fun i j hi hj => (gram i hi j hj).1,
+    fun i hi j hj => (gram i hi j hj).2, wb, margin, alpha, sc, ?_, ?_, ?_, ?_⟩
+  · intro u hu; exact (outer u hu).1.1.1.1.1
+  · intro u hu; exact (outer u hu).1.1.1.1.2
+  · intro u hu; exact (outer u hu).1.1.1.2
+  · intro u hu w y row
+    obtain ⟨⟨⟨⟨⟨_, _⟩, _⟩, lin⟩, ports⟩, post⟩ := outer u hu
+    cases row with
+    | linear =>
+        rw [show ip p.gp.tau (fun j => p.diag t.f j - p.off d t.f j) (t.D u) =
+            ip p.gp.tau (p.diag t.f) (t.D u) - ip p.gp.tau (p.off d t.f) (t.D u) by
+              simp only [ip, Int.sub_mul, sumR_sub_ext], ← lin, Int.add_sub_cancel]
+    | publicPort r hr => exact ports r hr
+    | transpose k hk => exact post k hk
+
+/-- Unrestricted-opening parameters for `SPLF60` (`P60 = 2^60 - 399`). -/
+def respBoundExt (p : FsStatement) : Nat :=
+  max p.bOuter (p.gp.tau * (p.gp.K * (p.gp.bAlpha.toNat * (4 * p.bOuter))))
+
+def msisRadius60 (p : FsStatement) : Nat :=
+  max (2 * respBoundExt p) (16 * p.gp.bAlpha.toNat * p.bOuter)
+
+def Parameters60 (p : FsStatement) : Prop :=
+  p.gp.M = p.n + p.key.width ∧
+  p.key.main.rows = nSis p.gp ∧
+  p.key.main.q = p.gp.q ∧
+  3 ≤ p.gp.q ∧ p.gp.q % 2 = 1 ∧
+  0 ≤ p.gp.bProj ∧
+  0 < p.gp.bAlpha.toNat ∧ (p.gp.bAlpha : Int) = (p.gp.bAlpha.toNat : Int) ∧
+  1 ≤ p.gp.tau ∧
+  (∀ d : Nat, 1 ≤ d → d ≤ 2 * p.gp.bAlpha.toNat → Nat.gcd d p.gp.q = 1) ∧
+  2 * ((2 * p.gp.bAlpha.toNat : Nat) : Int) * p.gp.bProj + 4 * (p.bOuter : Int) < (p.gp.q : Int) ∧
+  msisRadius60 p < p.gp.q
+
+def binRate60 (p : FsStatement) : Frac := ⟨p.gp.K, 2 ^ p.gp.nProj, Nat.pow_pos (by decide)⟩
+def tailRate60 (p : FsStatement) : Rat := Anchor.larger (value (scRate60 sf)) (value (Frac.twoNeg p.kOut))
+def fullRate60 (p : FsStatement) : Rat :=
+  Anchor.larger (value (binRate60 p)) (Anchor.larger (value p.gramRate) (tailRate60 sf p))
+
+/-- Unbounded integer unsatisfiability predicate (`FalseStatement` over all integer openings `o`,
+    automatically implied by `¬ ∃ W, p.Satisfies d W`). -/
+def FalseStatementUnbounded (p : FsStatement) (d : ConeDesc) : Prop :=
+  ∀ o : Opening, (p.anchor d (fun _ => o) (fun _ _ => 0)).FalseOpening
+
+theorem falseUnbounded_of_unsatisfied (p : FsStatement) (d : ConeDesc)
+    (pad : d.n ≤ p.gp.M) (rows : d.rows.length = d.n)
+    (ties : d.ties ≤ d.n) (height : 2 ^ p.m = p.gp.M)
+    (mode : witnessInputOnly d ∨ ∀ i, i < p.gp.K → ∀ j, j < d.ties → p.input i j = p.shared j)
+    (unsat : ¬ ∃ W, p.Satisfies d W) : FalseStatementUnbounded p d := by
+  intro o _
+  let a := p.anchor d (fun _ => o) (fun _ _ => 0)
+  by_cases ports : a.BadPorts
+  · exact .inr ports
+  left
+  apply Classical.byContradiction
+  intro wires
+  apply unsat
+  refine ⟨p.packOpening o, fun i hi => ?_⟩
+  have bits (r : Nat) (hr : r < p.gp.M) : a.V i r = 0 ∨ a.V i r = 1 :=
+    Classical.byContradiction fun ne => wires ⟨i, hi, r, height.symm ▸ hr, ne⟩
+  have io (r : Nat) (hr : r < a.nPub) :
+      ip a.gp.M (a.L_pub r) (a.z i) = a.pubTarget i r :=
+    Int.sub_eq_zero.mp (Classical.byContradiction fun ne => ports ⟨r, hr, i, hi, ne⟩)
+  obtain ⟨perCol, shared, exactTies⟩ := evalCone_padded_per_col_of_ports d p.gp.M
+    p.shared p.input p.output i (p.packOpening o i) pad rows ties bits io
+  refine ⟨?_, exactTies⟩
+  split
+  · exact perCol ‹_›
+  · exact shared ((mode.resolve_left (by assumption)) i hi)
+
+/-! ### Three-Class Commitment Partition (Discharge of `¬ ∃ o, Opens C o`) -/
+
+def ColOpens (p : FsStatement) (b : Nat) (c : Vec) (d : Nat) (u : Vec) : Prop :=
+  Small p.gp.M b u ∧
+  ∀ k, k < nSis p.gp → ip p.gp.M ((p.key.joint p.n).A k) u % (p.gp.q : Int) = (d * c k) % (p.gp.q : Int)
+
+def AugColOpens (p : FsStatement) (b : Nat) (J : Mat) (c y : Vec) (d : Nat) (u : Vec) : Prop :=
+  ColOpens p b c d u ∧
+  ∀ r, r < p.gp.nProj → ip p.gp.M (J r) u % (p.gp.q : Int) = (d * y r) % (p.gp.q : Int)
+
+def ColIntegral (p : FsStatement) (c : Vec) : Prop :=
+  ∃ u, ColOpens p (4 * p.bOuter) c 1 u
+
+def ColRational (p : FsStatement) (c : Vec) : Prop :=
+  ∃ d u, 1 ≤ d ∧ d ≤ 2 * p.gp.bAlpha.toNat ∧ ColOpens p (4 * p.bOuter) c d u
+
+def AllIntegral (p : FsStatement) (C : Mat) : Prop :=
+  ∀ a, a < p.gp.K → ColIntegral p (C a)
+
+def HasFractional (p : FsStatement) (C : Mat) : Prop :=
+  ¬ AllIntegral p C ∧ ∀ a, a < p.gp.K → ColRational p (C a)
+
+def NoRational (p : FsStatement) (C : Mat) : Prop :=
+  ¬ ∀ a, a < p.gp.K → ColRational p (C a)
+
+def ColOpensVec (p : FsStatement) (b : Nat) (t : Vec) : Prop :=
+  ∃ w, Small p.gp.M b w ∧
+    ∀ k, k < nSis p.gp → ip p.gp.M ((p.key.joint p.n).A k) w % (p.gp.q : Int) = t k % (p.gp.q : Int)
+
+def AugOpensVec (p : FsStatement) (b : Nat) (J : Mat) (t y : Vec) : Prop :=
+  ∃ w, Small p.gp.M b w ∧
+    (∀ k, k < nSis p.gp → ip p.gp.M ((p.key.joint p.n).A k) w % (p.gp.q : Int) = t k % (p.gp.q : Int)) ∧
+    (∀ r, r < p.gp.nProj → ip p.gp.M (J r) w % (p.gp.q : Int) = y r % (p.gp.q : Int))
+
+def foldColImg (p : FsStatement) (C : Mat) (v : Vec) : Vec :=
+  fun k => sumR p.gp.K (fun a => C a k * v a)
+
+def foldProjImg (p : FsStatement) (Y : Mat) (v : Vec) : Vec :=
+  fun r => sumR p.gp.K (fun a => Y a r * v a)
+
+def PassRat (p : FsStatement) (d : Nat) (u : Vec) (J : Mat) : Bool :=
+  let wMod := fun i => ctrMod p.gp.q (modInv (d : Int) p.gp.q * u i)
+  decide (sq p.gp.nProj (fun r => ctrMod p.gp.q (ip p.gp.M (J r) wMod)) ≤ p.gp.bProj * p.gp.bProj)
+
+open Classical in
+/-- Canonical integral opening selector for Class III commitments (`AllIntegral p C`). -/
+noncomputable def intRef (p : FsStatement) (C : Mat) : Opening :=
+  (fun a i => if h : ColIntegral p (C a) then h.choose i else 0,
+   fun a i => if h : ColIntegral p (C a) then h.choose (p.n + i) else 0)
+
+theorem intRef_spec (p : FsStatement) (_params : Parameters60 p) {C : Mat} (h : AllIntegral p C)
+    {a : Nat} (ha : a < p.gp.K) :
+    Small p.gp.M (4 * p.bOuter) (p.packOpening (intRef p C) a) ∧
+    ∀ k, k < nSis p.gp →
+      ip p.gp.M ((p.key.joint p.n).A k) (p.packOpening (intRef p C) a) % (p.gp.q : Int) = C a k % (p.gp.q : Int) := by
+  have hc := h a ha
+  have hu := hc.choose_spec
+  have heq (i : Nat) (hi : i < p.gp.M) : p.packOpening (intRef p C) a i = hc.choose i := by
+    unfold FsStatement.packOpening CommitmentKey.joinVec intRef
+    by_cases hlt : i < p.n
+    · simp [hlt, hc]
+    · have hsub : p.n + (i - p.n) = i := by omega
+      simp [hlt, hc, hsub]
+  refine ⟨fun i hi => by rw [heq i hi]; exact hu.1 i hi, fun k hk => ?_⟩
+  have hip : ip p.gp.M ((p.key.joint p.n).A k) (p.packOpening (intRef p C) a) =
+      ip p.gp.M ((p.key.joint p.n).A k) hc.choose :=
+    sumR_congr_ext _ _ _ fun i hi => congrArg (_ * ·) (heq i hi)
+  rw [hip, hu.2 k hk, show ((1 : Nat) : Int) * C a k = C a k from Int.one_mul _]
+
+open Classical in
+/-- Canonical fractional column index and rational witness `(a*, d*, u*)` for Class II. -/
+noncomputable def fracColIdx (p : FsStatement) (C : Mat) : Nat :=
+  if h : ∃ a, a < p.gp.K ∧ ¬ ColIntegral p (C a) then h.choose else 0
+
+open Classical in
+noncomputable def fracWitness (p : FsStatement) (C : Mat) : Nat × Vec :=
+  let a := fracColIdx p C
+  if h : ColRational p (C a) then (h.choose, h.choose_spec.choose) else (1, fun _ => 0)
+
+private theorem fracWitness_spec (p : FsStatement) (params : Parameters60 p) {C : Mat}
+    (hf : HasFractional p C) :
+    let a := fracColIdx p C
+    let w := fracWitness p C
+    a < p.gp.K ∧ ¬ ColIntegral p (C a) ∧
+    2 ≤ w.1 ∧ w.1 ≤ 2 * p.gp.bAlpha.toNat ∧ Nat.gcd w.1 p.gp.q = 1 ∧
+    ColOpens p (4 * p.bOuter) (C a) w.1 w.2 ∧
+    ∃ i, i < p.gp.M ∧ ¬ ((w.1 : Int) ∣ w.2 i) := by
+  have hex : ∃ a, a < p.gp.K ∧ ¬ ColIntegral p (C a) := by
+    apply Classical.byContradiction; intro h
+    exact hf.1 fun a ha => Classical.byContradiction fun hni => h ⟨a, ha, hni⟩
+  have haSpec := hex.choose_spec
+  have haEq : fracColIdx p C = hex.choose := dite_eq_left hex
+  have hrat : ColRational p (C (fracColIdx p C)) := hf.2 _ (haEq ▸ haSpec.1)
+  have hwEq : fracWitness p C = (hrat.choose, hrat.choose_spec.choose) := by
+    unfold fracWitness; simp only [dite_eq_left hrat]
+  obtain ⟨hd1, hdMax, hop⟩ := hrat.choose_spec.choose_spec
+  have hcop : Nat.gcd hrat.choose p.gp.q = 1 := params.2.2.2.2.2.2.2.2.2.1 hrat.choose hd1 hdMax
+  have hnotDiv : ∃ i, i < p.gp.M ∧ ¬ ((hrat.choose : Int) ∣ hrat.choose_spec.choose i) := by
+    apply Classical.byContradiction
+    intro hall
+    apply haEq ▸ haSpec.2
+    let u := hrat.choose_spec.choose
+    let d := hrat.choose
+    let qv : Vec := fun i => u i / (d : Int)
+    have hmul (i : Nat) (hi : i < p.gp.M) : (d : Int) * qv i = u i :=
+      Int.mul_ediv_cancel' (Classical.byContradiction fun nd => hall ⟨i, hi, nd⟩)
+    refine ⟨qv, fun i hi => ?_, fun k hk => ?_⟩
+    · have hu := hop.1 i hi
+      have hdiv : (qv i).natAbs ≤ (u i).natAbs := by
+        have hm := hmul i hi
+        have hda : (d : Int).natAbs * (qv i).natAbs = (u i).natAbs := by
+          rw [← Int.natAbs_mul, hm]
+        have hdge : 1 ≤ (d : Int).natAbs := by omega
+        calc (qv i).natAbs = 1 * (qv i).natAbs := (Nat.one_mul _).symm
+          _ ≤ (d : Int).natAbs * (qv i).natAbs := Nat.mul_le_mul_right _ hdge
+          _ = (u i).natAbs := hda
+      exact Nat.le_trans hdiv hu
+    · have hscale : (d : Int) * ip p.gp.M ((p.key.joint p.n).A k) qv =
+          ip p.gp.M ((p.key.joint p.n).A k) u := by
+        unfold ip; rw [← sumR_mul_left_ext]
+        apply sumR_congr_ext; intro i hi; rw [Int.mul_left_comm, hmul i hi]
+      have hcong : ((d : Int) * ip p.gp.M ((p.key.joint p.n).A k) qv) % (p.gp.q : Int) =
+          ((d : Int) * C (fracColIdx p C) k) % (p.gp.q : Int) := by
+        rw [hscale]; exact hop.2 k hk
+      have hcopI : Nat.gcd (d : Int).natAbs p.gp.q = 1 := by
+        simpa only [Int.natAbs_natCast] using hcop
+      obtain ⟨m, hm⟩ := modInv_mul_dvd_sub_one (d : Int) p.gp.q hcopI
+      have hinv (z : Int) : modInv (d : Int) p.gp.q * ((d : Int) * z) % (p.gp.q : Int) = z % (p.gp.q : Int) := by
+        rw [show modInv (d : Int) p.gp.q * ((d : Int) * z) = z + (p.gp.q : Int) * (m * z) by
+          rw [Int.mul_left_comm, ← Int.mul_assoc, show (d : Int) * modInv (d : Int) p.gp.q = 1 + (p.gp.q : Int) * m by omega]
+          grind only, Int.add_mul_emod_self_left]
+      rw [show ((1 : Nat) : Int) * C (fracColIdx p C) k = C (fracColIdx p C) k from Int.one_mul _,
+          ← hinv (ip p.gp.M ((p.key.joint p.n).A k) qv), ← hinv (C (fracColIdx p C) k),
+          Int.mul_emod, hcong, ← Int.mul_emod]
+  have hd2 : 2 ≤ hrat.choose := by
+    obtain ⟨i, _, hnd⟩ := hnotDiv
+    by_cases h1 : hrat.choose = 1
+    · exfalso
+      apply hnd
+      have h1z : (hrat.choose : Int) = 1 := by omega
+      rw [h1z]
+      exact Int.one_dvd _
+    · omega
+  dsimp only
+  rw [hwEq]
+  exact ⟨haEq ▸ haSpec.1, haEq ▸ haSpec.2, hd2, hdMax, hcop, hop, hnotDiv⟩
+
+/-- Class II augmented-opening check: whether `(C a*, Y a*)` admits a second short
+    rational opening `(d', u')` under `(K, J)`. -/
+def AugRationalAt (p : FsStatement) (J : Mat) (c y : Vec) : Prop :=
+  ∃ d' u', 1 ≤ d' ∧ d' ≤ 2 * p.gp.bAlpha.toNat ∧ AugColOpens p (4 * p.bOuter) J c y d' u'
+
+/-- Class III expected outer response `Dᵀ Aᵀ intRef(C)`. -/
+noncomputable def expectedExt (p : FsStatement) (f : FsFold) (D : Mat) (u : Nat) : Vec :=
+  Leaf.mix p.gp.tau (fun j => Leaf.mix p.gp.K (p.packOpening (intRef p f.C)) (f.A j)) (D u)
+
+noncomputable def responseDiffExt (p : FsStatement) (t : TranscriptF F) (u : Nat) : Vec :=
+  fun i => t.Z u i - expectedExt p t.f t.D u i
+
+/-- Unrestricted binding violation predicate:
+    - Class III (`AllIntegral`): explicit `ResponseCollision` on `t.Z u - expectedExt p t.f t.D u`;
+    - Class II (`HasFractional`): `J` cleared the fractional witness, `Y` met `(V1)`, and
+      an augmented rational opening `(d', u')` of `(C a*, Y a*)` yields the explicit MSIS
+      collision `d* · u' - d' · u*` at radius `16 * B_α * bOuter`;
+    - Class I (`NoRational`): **identically `False`** (purely information-theoretic!). -/
+def UnrestrictedBinding (p : FsStatement) (t : TranscriptF F) : Prop :=
+  (AllIntegral p t.f.C ∧
+    ∃ u, u < p.kOut ∧ Collision (p.key.joint p.n) p.gp.M (2 * respBoundExt p) (responseDiffExt p t u)) ∨
+  (HasFractional p t.f.C ∧
+    ¬ PassRat p (fracWitness p t.f.C).1 (fracWitness p t.f.C).2 t.f.J ∧
+    sq p.gp.nProj (t.f.Y (fracColIdx p t.f.C)) ≤ p.gp.bProj * p.gp.bProj ∧
+    AugRationalAt p t.f.J (t.f.C (fracColIdx p t.f.C)) (t.f.Y (fracColIdx p t.f.C)))
+
+omit [Lean.Grind.CommRing F] [DecidableEq F] [Domain F] in
+/-- Every state satisfying `UnrestrictedBinding` produces a genuine MSIS `Collision`
+    of `p.key.joint p.n` at radius `msisRadius60 p`, and on Class I (`NoRational`)
+    `UnrestrictedBinding` is identically `False`. -/
+theorem unrestrictedBinding_implies_collision (p : FsStatement) (params : Parameters60 p)
+    (t : TranscriptF F) (hb : UnrestrictedBinding p t) :
+    ∃ z, Collision (p.key.joint p.n) p.gp.M (msisRadius60 p) z := by
+  rcases hb with ⟨_, u, _, hcol⟩ | ⟨hf, hnoPass, hyBnd, d', u', hd'1, hd'Max, haug⟩
+  · refine ⟨responseDiffExt p t u, hcol.1, hcol.2.1, Int.le_trans hcol.2.2 ?_⟩
+    have hle : 2 * respBoundExt p ≤ msisRadius60 p := Nat.le_max_left _ _
+    have hsq : ((2 * respBoundExt p : Nat) : Int) * (2 * respBoundExt p) ≤
+        ((msisRadius60 p : Nat) : Int) * msisRadius60 p :=
+      Int.mul_le_mul (Int.ofNat_le.mpr hle) (Int.ofNat_le.mpr hle)
+        (Int.natCast_nonneg _) (Int.natCast_nonneg _)
+    have hmul := Int.mul_le_mul_of_nonneg_left hsq (Int.natCast_nonneg p.gp.M)
+    grind only
+  · obtain ⟨ha, _, hd2, hdMax, hcop, hop, iStar, hiStar, hnd⟩ := fracWitness_spec p params hf
+    let d := (fracWitness p t.f.C).1
+    let u := (fracWitness p t.f.C).2
+    let a := fracColIdx p t.f.C
+    have hqPos : 0 < p.gp.q := by have := params.2.2.2.1; omega
+    have hcop' : Nat.gcd d' p.gp.q = 1 := params.2.2.2.2.2.2.2.2.2.1 d' hd'1 hd'Max
+    have hcoord : -(2 * (2 * (p.bOuter : Int))) ≤ u iStar ∧ u iStar ≤ 2 * (2 * (p.bOuter : Int)) := by
+      have hb : (u iStar).natAbs ≤ 4 * p.bOuter := hop.1 iStar hiStar
+      omega
+    -- By Lemma 1 contrapositive, `J` disagrees with `Y a` on `modImage(d, u)` at some row `r*`!
+    have hmargin : 2 * ((2 * p.gp.bAlpha.toNat : Nat) : Int) * p.gp.bProj + 2 * (2 * (p.bOuter : Int)) < (p.gp.q : Int) := by
+      have := params.2.2.2.2.2.2.2.2.2.2.1; omega
+    have hdisagree : ∃ r, r < p.gp.nProj ∧
+        ip p.gp.M (t.f.J r) (fun i => ctrMod p.gp.q (modInv (d : Int) p.gp.q * u i)) % (p.gp.q : Int) ≠
+          t.f.Y a r % (p.gp.q : Int) := by
+      apply Classical.byContradiction
+      intro hall
+      have hpass := (bin1_disjoint_coset_fractional_clearing p.gp.q p.gp.nProj p.gp.M d iStar
+        (2 * p.gp.bAlpha.toNat : Nat) p.gp.bProj (2 * (p.bOuter : Int)) u params.2.2.2.1
+        params.2.2.2.2.1 hd2 (by dsimp only [d]; omega) hcop hiStar params.2.2.2.2.2.1 (by omega) hcoord hnd hmargin).2.2.2
+        t.f.J (t.f.Y a) hyBnd (fun r hr => Classical.byContradiction fun hne => hall ⟨r, hr, hne⟩)
+      exact hnoPass (decide_eq_true hpass)
+    obtain ⟨rStar, hrStar, hneMod⟩ := hdisagree
+    let z : Vec := fun i => (d : Int) * u' i - (d' : Int) * u i
+    have hzSmall : Small p.gp.M (16 * p.gp.bAlpha.toNat * p.bOuter) z := by
+      intro i hi
+      have hu1 : (u i).natAbs ≤ 4 * p.bOuter := hop.1 i hi
+      have hu2 : (u' i).natAbs ≤ 4 * p.bOuter := haug.1.1 i hi
+      have hdLe : d ≤ 2 * p.gp.bAlpha.toNat := hdMax
+      have h1 : ((d : Int) * u' i).natAbs ≤ (2 * p.gp.bAlpha.toNat) * (4 * p.bOuter) := by
+        rw [Int.natAbs_mul, Int.natAbs_natCast]; exact Nat.mul_le_mul hdLe hu2
+      have h2 : ((d' : Int) * u i).natAbs ≤ (2 * p.gp.bAlpha.toNat) * (4 * p.bOuter) := by
+        rw [Int.natAbs_mul, Int.natAbs_natCast]; exact Nat.mul_le_mul hd'Max hu1
+      have htri : (z i).natAbs ≤ ((d : Int) * u' i).natAbs + ((d' : Int) * u i).natAbs := by
+        unfold z; rw [Int.sub_eq_add_neg]; exact Nat.le_trans (Int.natAbs_add_le _ _) (by simp)
+      have hcalc : (2 * p.gp.bAlpha.toNat) * (4 * p.bOuter) + (2 * p.gp.bAlpha.toNat) * (4 * p.bOuter) =
+          16 * p.gp.bAlpha.toNat * p.bOuter := by grind only
+      omega
+    have hzSmallR : Small p.gp.M (msisRadius60 p) z :=
+      fun i hi => Nat.le_trans (hzSmall i hi) (Nat.le_max_right _ _)
+    have hzNotZero : ∃ i, i < p.gp.M ∧ ¬ ((p.key.joint p.n).q : Int) ∣ z i := by
+      apply Classical.byContradiction
+      intro hall
+      have hdivAll : ∀ i, i < p.gp.M → z i % (p.gp.q : Int) = 0 := by
+        intro i hi
+        have hdvd : (p.gp.q : Int) ∣ z i := by
+          have := Classical.byContradiction fun h => hall ⟨i, hi, h⟩
+          simpa only [CommitmentKey.joint, params.2.2.1] using this
+        exact Int.emod_eq_zero_of_dvd hdvd
+      have hipZ : ip p.gp.M (t.f.J rStar) z % (p.gp.q : Int) = 0 := by
+        have haux : ∀ m, m ≤ p.gp.M → ip m (t.f.J rStar) z % (p.gp.q : Int) = 0 := by
+          intro m hm; induction m with
+          | zero => simp [ip, sumR]
+          | succ m ihm =>
+              unfold ip at ihm ⊢
+              rw [sumR, Int.add_emod, ihm (by omega), Int.mul_emod, hdivAll m (by omega),
+                  Int.mul_zero, Int.zero_emod, Int.add_zero, Int.zero_emod]
+        exact haux p.gp.M (Nat.le_refl _)
+      have hlin : ip p.gp.M (t.f.J rStar) z =
+          (d : Int) * ip p.gp.M (t.f.J rStar) u' - (d' : Int) * ip p.gp.M (t.f.J rStar) u := by
+        unfold ip z
+        simp only [Int.mul_sub, sumR_sub_ext, ← sumR_mul_left_ext]
+        congr 1 <;> (apply sumR_congr_ext; intro i _; ac_rfl)
+      have hcong : ((d : Int) * ip p.gp.M (t.f.J rStar) u') % (p.gp.q : Int) =
+          ((d' : Int) * ip p.gp.M (t.f.J rStar) u) % (p.gp.q : Int) :=
+        Int.emod_eq_emod_iff_emod_sub_eq_zero.mpr (hlin ▸ hipZ)
+      have hu'Eq := haug.2 rStar hrStar
+      have hlhs : ((d : Int) * ip p.gp.M (t.f.J rStar) u') % (p.gp.q : Int) =
+          ((d : Int) * ((d' : Int) * t.f.Y a rStar)) % (p.gp.q : Int) := by
+        rw [Int.mul_emod, hu'Eq, ← Int.mul_emod]
+      have hcopI : Nat.gcd (d : Int).natAbs p.gp.q = 1 := by
+        simpa only [Int.natAbs_natCast] using hcop
+      have hcopI' : Nat.gcd (d' : Int).natAbs p.gp.q = 1 := by
+        simpa only [Int.natAbs_natCast] using hcop'
+      have hmodImg : ((d : Int) * ip p.gp.M (t.f.J rStar) (fun i => ctrMod p.gp.q (modInv (d : Int) p.gp.q * u i))) % (p.gp.q : Int) =
+          ip p.gp.M (t.f.J rStar) u % (p.gp.q : Int) := by
+        obtain ⟨m, hm⟩ := modInv_mul_dvd_sub_one (d : Int) p.gp.q hcopI
+        have he : (d : Int) * modInv (d : Int) p.gp.q = 1 + (p.gp.q : Int) * m := by omega
+        unfold ip; rw [← sumR_mul_left_ext]
+        apply Split.mod_sum; intro i _
+        have h1 : (d : Int) * (t.f.J rStar i * ctrMod p.gp.q (modInv (d : Int) p.gp.q * u i)) % (p.gp.q : Int) =
+            (d : Int) * (t.f.J rStar i * (modInv (d : Int) p.gp.q * u i)) % (p.gp.q : Int) := by
+          rw [Int.mul_emod, Int.mul_emod (t.f.J rStar i), ctrMod_emod_eq _ _ hqPos,
+              ← Int.mul_emod (t.f.J rStar i), ← Int.mul_emod]
+        rw [h1]
+        have h2 : (d : Int) * (t.f.J rStar i * (modInv (d : Int) p.gp.q * u i)) =
+            t.f.J rStar i * u i + (p.gp.q : Int) * (m * (t.f.J rStar i * u i)) := by
+          have : (d : Int) * (t.f.J rStar i * (modInv (d : Int) p.gp.q * u i)) =
+              ((d : Int) * modInv (d : Int) p.gp.q) * (t.f.J rStar i * u i) := by ac_rfl
+          rw [this, he]; grind only
+        rw [h2, Int.add_mul_emod_self_left]
+      have hdd : (((d : Int) * (d' : Int)) * t.f.Y a rStar) % (p.gp.q : Int) =
+          (((d : Int) * (d' : Int)) * ip p.gp.M (t.f.J rStar) (fun i => ctrMod p.gp.q (modInv (d : Int) p.gp.q * u i))) % (p.gp.q : Int) := by
+        rw [Int.mul_assoc, ← hlhs, hcong, Int.mul_comm (d : Int) (d' : Int), Int.mul_assoc,
+            Int.mul_emod (d' : Int) ((d : Int) * _), hmodImg, ← Int.mul_emod]
+      have cancel1 {c x y : Int} (hc : Nat.gcd c.natAbs p.gp.q = 1)
+          (h : (c * x) % (p.gp.q : Int) = (c * y) % (p.gp.q : Int)) :
+          x % (p.gp.q : Int) = y % (p.gp.q : Int) := by
+        obtain ⟨m, hm⟩ := modInv_mul_dvd_sub_one c p.gp.q hc
+        have hi (v : Int) : modInv c p.gp.q * (c * v) % (p.gp.q : Int) = v % (p.gp.q : Int) := by
+          rw [show modInv c p.gp.q * (c * v) = v + (p.gp.q : Int) * (m * v) by
+            rw [Int.mul_left_comm, ← Int.mul_assoc, show c * modInv c p.gp.q = 1 + (p.gp.q : Int) * m by omega]
+            grind only, Int.add_mul_emod_self_left]
+        rw [← hi x, ← hi y, Int.mul_emod, h, ← Int.mul_emod]
+      have hstep1 := cancel1 hcopI (by simpa only [Int.mul_assoc] using hdd)
+      have hstep2 := cancel1 hcopI' hstep1
+      exact hneMod hstep2.symm
+    refine ⟨z, hzNotZero, ?_, small_sq hzSmallR⟩
+    intro k hk
+    have hk' : k < nSis p.gp := params.2.1 ▸ hk
+    unfold Key.apply
+    rw [show (p.key.joint p.n).q = p.gp.q from params.2.2.1]
+    have hlinK : ip p.gp.M ((p.key.joint p.n).A k) z =
+        (d : Int) * ip p.gp.M ((p.key.joint p.n).A k) u' -
+        (d' : Int) * ip p.gp.M ((p.key.joint p.n).A k) u := by
+      unfold ip z
+      simp only [Int.mul_sub, sumR_sub_ext, ← sumR_mul_left_ext]
+      congr 1 <;> (apply sumR_congr_ext; intro i _; ac_rfl)
+    rw [hlinK, ← Int.emod_eq_emod_iff_emod_sub_eq_zero,
+        Int.mul_emod, haug.1.2 k hk', ← Int.mul_emod,
+        Int.mul_emod (d' : Int), hop.2 k hk', ← Int.mul_emod]
+    congr 1; ac_rfl
+
+omit [Lean.Grind.CommRing F] [DecidableEq F] [Domain F] in
+theorem unrestrictedBinding_false_of_noRational (p : FsStatement) (hB : 0 < p.gp.bAlpha.toNat)
+    (t : TranscriptF F) (hno : NoRational p t.f.C) : ¬ UnrestrictedBinding p t := by
+  rintro (⟨hall, _⟩ | ⟨hf, _⟩)
+  · exact hno fun a ha => ⟨1, (hall a ha).choose, by decide, by omega, (hall a ha).choose_spec⟩
+  · exact hno hf.2
+
+/-! ### Leaf & Sumcheck Verification Helpers for Class III (`AllIntegral`) Over `Splf60Field F` -/
+
+def leafF (p : FsStatement) (d : ConeDesc) (ref : Mat → Opening) (f : FsFold) :
+    Leaf.PerColInstance := (p.anchor d ref f.C).leaf f.G f.A
+
+def embedMatF (p : FsStatement) (d : ConeDesc) (ref : Mat → Opening) (f : FsFold) : FMF F :=
+  fun j k => sf.embed ((leafF p d ref f).residual j k)
+
+def tableF (p : FsStatement) (d : ConeDesc) (ref : Mat → Opening) (f : FsFold) (l : Nat → F) :
+    Nat → F :=
+  fun i => total p.gp.tau fun j => l j * sf.embed ((leafF p d ref f).V j i)
+
+private theorem contraction_identityF (p : FsStatement) (d : ConeDesc) (ref : Mat → Opening)
+    (f : FsFold) (b : MixF F) :
+    let l := fun i => b.1.getD i 0
+    let r := fun i => b.2.getD i 0
+    contractF p.gp.tau (embedMatF sf p d ref f) b =
+      inner p.m (tableF sf p d ref f l) (tableF sf p d ref f r) - claimF sf p f l r := by
+  intro l r
+  let a := leafF p d ref f
+  have h1 : inner p.m (tableF sf p d ref f l) (tableF sf p d ref f r) =
+      quadFormField p.gp.tau (fun j k => sf.embed (ip (2 ^ p.m) (a.V j) (a.V k))) l r := by
+    unfold inner tableF quadFormField
+    -- Expand `total (2^m) (fun i => (total τ (l j * V j i)) * (total τ (r k * V k i)))`
+    have htotal_add : ∀ (n : Nat) (g h : Nat → F),
+        total n (fun i => g i + h i) = total n g + total n h := by
+      intro n g h; induction n with
+      | zero => simp only [total]; grind only
+      | succ n ihn => rw [total, total, total, ihn]; grind only
+    have htotal_mul_l : ∀ (n : Nat) (c : F) (g : Nat → F),
+        total n (fun i => c * g i) = c * total n g := by
+      intro n c g; induction n with
+      | zero => simp only [total]; grind only
+      | succ n ihn => rw [total, total, ihn]; grind only
+    have htotal_mul_r : ∀ (n : Nat) (g : Nat → F) (c : F),
+        total n (fun i => g i * c) = total n g * c := by
+      intro n g c; induction n with
+      | zero => simp only [total]; grind only
+      | succ n ihn => rw [total, total, ihn]; grind only
+    have htotal_swap : ∀ (m n : Nat) (g : Nat → Nat → F),
+        total m (fun i => total n (fun j => g i j)) = total n (fun j => total m (fun i => g i j)) := by
+      intro m n g; induction m with
+      | zero =>
+          simp only [total]
+          induction n with
+          | zero => rfl
+          | succ n ihn => rw [total, ← ihn]; grind only
+      | succ m ihm => rw [total, ihm, ← htotal_add]; rfl
+    have hexp : ∀ i, total p.gp.tau (fun j => l j * sf.embed (a.V j i)) *
+        total p.gp.tau (fun k => r k * sf.embed (a.V k i)) =
+        total p.gp.tau (fun j => total p.gp.tau (fun k =>
+          l j * (sf.embed (a.V j i) * sf.embed (a.V k i) * r k))) := by
+      intro i
+      rw [← htotal_mul_r]
+      apply congrArg (total p.gp.tau); funext j
+      rw [← htotal_mul_l]
+      apply congrArg (total p.gp.tau); funext k
+      grind only
+    change total (2 ^ p.m) (fun i =>
+      total p.gp.tau (fun j => l j * sf.embed (a.V j i)) *
+      total p.gp.tau (fun k => r k * sf.embed (a.V k i))) = _
+    simp only [hexp]
+    rw [htotal_swap]
+    apply congrArg (total p.gp.tau); funext j
+    rw [htotal_swap, ← htotal_mul_l]
+    apply congrArg (total p.gp.tau); funext k
+    have hpull : total (2 ^ p.m) (fun i => l j * (sf.embed (a.V j i) * sf.embed (a.V k i) * r k)) =
+        l j * (total (2 ^ p.m) (fun i => sf.embed (a.V j i) * sf.embed (a.V k i)) * r k) := by
+      rw [htotal_mul_l, htotal_mul_r]
+    rw [hpull, inner_intF]
+  rw [h1]
+  unfold contractF embedMatF claimF quadFormField
+  have hsub : ∀ (n : Nat) (g h : Nat → F),
+      total n (fun i => g i - h i) = total n g - total n h := by
+    intro n g h; induction n with
+    | zero => simp only [total]; grind only
+    | succ n ihn => rw [total, total, total, ihn]; grind only
+  rw [← hsub]
+  apply congrArg (total p.gp.tau); funext j
+  have hres (k : Nat) : sf.embed (a.residual j k) =
+      sf.embed (ip (2 ^ p.m) (a.V j) (a.V k)) -
+      sf.embed (sumR p.gp.K (fun x => sumR p.gp.K (fun y => f.A j x * (f.G x y * f.A k y)))) := by
+    have h0 : a.residual j k + sumR p.gp.K (fun x => sumR p.gp.K (fun y => f.A j x * (f.G x y * f.A k y))) =
+        ip (2 ^ p.m) (a.V j) (a.V k) := by
+      unfold Leaf.PerColInstance.residual Leaf.PerColInstance.target a leafF
+      simp only [FsStatement.anchor, Anchor.leaf]
+      exact Int.sub_add_cancel _ _
+    have he := congrArg sf.embed h0
+    rw [sf.embed_add] at he
+    grind only
+  have hinnerSub :
+      total p.gp.tau (fun k => sf.embed (a.residual j k) * r k) =
+      total p.gp.tau (fun k => sf.embed (ip (2 ^ p.m) (a.V j) (a.V k)) * r k) -
+      total p.gp.tau (fun k => sf.embed (sumR p.gp.K (fun x => sumR p.gp.K (fun y => f.A j x * (f.G x y * f.A k y)))) * r k) := by
+    rw [← hsub]
+    apply congrArg (total p.gp.tau); funext k
+    rw [hres k]; grind only
+  rw [hinnerSub]; grind only
+
+private theorem terminalF_eq_mle (p : FsStatement) (d : ConeDesc) (ref : Mat → Opening)
+    (f : FsFold) (rs : List F) (post : Mat) (len : rs.length = p.m)
+    (htrans : ∀ k, k < sf.deg → ∀ j, j < p.gp.tau →
+      ip p.gp.M (transF sf p d rs k) ((leafF p d ref f).Z j) = post k j)
+    (l : Nat → F) :
+    mle (tableF sf p d ref f l) rs = terminalF sf p d f rs post l := by
+  let a := leafF p d ref f
+  rw [expand_mleF, len]
+  unfold tableF terminalF
+  have htotal_add : ∀ (n : Nat) (g h : Nat → F),
+      total n (fun i => g i + h i) = total n g + total n h := by
+    intro n g h; induction n with
+    | zero => simp only [total]; grind only
+    | succ n ihn => rw [total, total, total, ihn]; grind only
+  have htotal_mul_l : ∀ (n : Nat) (c : F) (g : Nat → F),
+      total n (fun i => c * g i) = c * total n g := by
+    intro n c g; induction n with
+    | zero => simp only [total]; grind only
+    | succ n ihn => rw [total, total, ihn]; grind only
+  have htotal_swap : ∀ (m n : Nat) (g : Nat → Nat → F),
+      total m (fun i => total n (fun j => g i j)) = total n (fun j => total m (fun i => g i j)) := by
+    intro m n g; induction m with
+    | zero =>
+        simp only [total]
+        induction n with
+        | zero => rfl
+        | succ n ihn => rw [total, ← ihn]; grind only
+    | succ m ihm => rw [total, ihm, ← htotal_add]; rfl
+  have hinner : total (2 ^ p.m) (fun i => weightF rs i * total p.gp.tau (fun j => l j * sf.embed (a.V j i))) =
+      total p.gp.tau (fun j => l j * total (2 ^ p.m) (fun i => weightF rs i * sf.embed (a.V j i))) := by
+    have h1 : ∀ i, weightF rs i * total p.gp.tau (fun j => l j * sf.embed (a.V j i)) =
+        total p.gp.tau (fun j => l j * (weightF rs i * sf.embed (a.V j i))) := by
+      intro i
+      rw [← htotal_mul_l]
+      apply congrArg (total p.gp.tau); funext j; grind only
+    simp only [h1]
+    rw [htotal_swap]
+    apply congrArg (total p.gp.tau); funext j
+    rw [htotal_mul_l]
+  rw [hinner]
+  have htot : ∀ t, t ≤ p.gp.tau →
+      total t (fun j => l j * total (2 ^ p.m) (fun i => weightF rs i * sf.embed (a.V j i))) =
+      total t (fun j => l j * sf.pack (fun k => post k j +
+        sumR p.gp.K fun i => f.A j i * ip (2 ^ p.m) (weightsF sf rs k) (coneConstVec d p.shared))) := by
+    intro t ht; induction t with
+    | zero => rfl
+    | succ t iht =>
+        rw [total, total, iht (by omega)]
+        congr 2
+        rw [total_linearF sf rs (a.V t) (2 ^ p.m)]
+        apply sf.pack_congr; intro k hk
+        have htie := a.perCol_transpose_tie_over_Z (2 ^ p.m) (weightsF sf rs k) t
+        change ip (2 ^ p.m) (weightsF sf rs k) (a.V t) = _
+        rw [htie]
+        change ip p.gp.M (transF sf p d rs k) ((leafF p d ref f).Z t) +
+          sumR p.gp.K (fun x => f.A t x * ip (2 ^ p.m) (weightsF sf rs k) (coneConstVec d p.shared)) = _
+        rw [htrans k hk t (by omega)]
+  exact htot p.gp.tau (Nat.le_refl _)
+
+def BadRowF (p : FsStatement) (d : ConeDesc) (ref : Mat → Opening) (f : FsFold)
+    (rs : List F) (post : Mat) : Prop :=
+  ∃ v, (∃ w y, RowF sf p d f rs post w y ∧ v = p.errorRow d ref f w y) ∧
+    IsNonzeroVec p.gp.tau v
+
+def NoWrap60 (p : FsStatement) (d : ConeDesc) (ref : Mat → Opening) (f : FsFold) : Prop :=
+  ∀ j, j < p.gp.tau → ∀ k, k < p.gp.tau → 2 * ((leafF p d ref f).residual j k).natAbs < P60
+
+def Cleared60 (p : FsStatement) (d : ConeDesc) (ref : Mat → Opening) (C G A : Mat) : Prop :=
+  let a := p.anchor d ref C
+  IsSymm p.gp.K G ∧ (a.leaf G A).checkV6AndPorts ∧
+  (∀ j, j < p.gp.tau → ∀ k, k < p.gp.tau → 2 * ((a.leaf G A).residual j k).natAbs < P60) ∧
+  ¬ nonzeroF p.gp.tau (fun j k => sf.embed ((a.leaf G A).residual j k))
+
+private theorem lift_fold60 (p : FsStatement) (d : ConeDesc) (ref : Mat → Opening)
+    (C G A : Mat)
+    (nw : ∀ j, j < p.gp.tau → ∀ k, k < p.gp.tau → 2 * (((p.anchor d ref C).leaf G A).residual j k).natAbs < P60)
+    (zero : ¬ nonzeroF p.gp.tau (fun j k => sf.embed (((p.anchor d ref C).leaf G A).residual j k))) :
+    gramZeroBool p.gp.K p.gp.tau ((p.anchor d ref C).D G) A := by
+  let a := p.anchor d ref C
+  unfold gramZeroBool
+  apply (allRangeBool_eq_true_iff _ _).mpr; intro j hj
+  apply (allRangeBool_eq_true_iff _ _).mpr; intro k hk
+  have eq : sf.embed ((a.leaf G A).residual j k) = 0 :=
+    Classical.byContradiction fun ne => zero ⟨j, hj, k, hk, ne⟩
+  exact decide_eq_true ((a.leaf_residual G A j k).symm.trans (mod_p60_lift sf _ (nw j hj k hk) eq))
+
+private theorem safe60 (p : FsStatement) (d : ConeDesc) (ref : Mat → Opening)
+    (params : Parameters60 p) (t : TranscriptF F) (facts : PublicFacts60 sf p d t)
+    (hSmallZ : ∀ j, j < p.gp.tau → Small p.gp.M (2 * p.bOuter) ((leafF p d ref t.f).Z j)) :
+    NoWrap60 p d ref t.f := by
+  intro j hj k hk
+  let a := leafF p d ref t.f
+  have hv : ∀ j', j' < p.gp.tau → ∀ r, r < 2 ^ p.m → (a.V j' r).natAbs ≤ p.bV := by
+    intro j' hj' r hr
+    let l := paddedConeLinearOp d p.shared r
+    let const := coneConstVec d p.shared r
+    have hbudget : ((ip p.gp.M l (a.Z j')).natAbs : Int) ≤
+        sumR p.gp.M (fun i => ((l i).natAbs : Int)) * (2 * (p.bOuter : Int)) := by
+      have aux : ∀ m, m ≤ p.gp.M → ((ip m l (a.Z j')).natAbs : Int) ≤
+          sumR m (fun i => ((l i).natAbs : Int)) * (2 * (p.bOuter : Int)) := by
+        intro m hm; induction m with
+        | zero => simp [ip, sumR]
+        | succ m ihm =>
+            have prev := ihm (by omega)
+            have hzm : (a.Z j' m).natAbs ≤ 2 * p.bOuter := hSmallZ j' hj' m (by omega)
+            have top := Int.mul_le_mul_of_nonneg_left
+              (show ((a.Z j' m).natAbs : Int) ≤ 2 * (p.bOuter : Int) by omega)
+              (Int.natCast_nonneg (l m).natAbs)
+            have add := Int.natAbs_add_le (ip m l (a.Z j')) (l m * a.Z j' m)
+            unfold ip at prev add ⊢
+            rw [sumR, sumR, Int.add_mul]
+            rw [Int.natAbs_mul] at add
+            omega
+      exact aux p.gp.M (Nat.le_refl _)
+    have ub : sumR p.gp.M (fun i => ((l i).natAbs : Int)) * (2 * (p.bOuter : Int)) +
+        (p.gp.K : Int) * p.gp.bAlpha * (const.natAbs : Int) ≤ (p.bV : Int) :=
+      facts.wireBound r hr
+    have offBound := Split.sum_abs (n := p.gp.K) (b := p.gp.bAlpha.toNat * const.natAbs)
+      (f := fun i => const * t.f.A j' i) (fun i hi => by
+        rw [Int.natAbs_mul, Nat.mul_comm]
+        exact Nat.mul_le_mul_right _ (facts.alpha i hi j' hj'))
+    have cast : ((p.gp.K * (p.gp.bAlpha.toNat * const.natAbs) : Nat) : Int) =
+        (p.gp.K : Int) * p.gp.bAlpha * (const.natAbs : Int) := by
+      rw [Int.natCast_mul, Int.natCast_mul, ← params.2.2.2.2.2.2.2.1, Int.mul_assoc]
+    change (ip p.gp.M l (a.Z j') + sumR p.gp.K (fun i => const * t.f.A j' i)).natAbs ≤ p.bV
+    have htri := Int.natAbs_add_le (ip p.gp.M l (a.Z j')) (sumR p.gp.K (fun i => const * t.f.A j' i))
+    omega
+  exact Nat.lt_of_le_of_lt (Nat.mul_le_mul_left 2
+    (a.residual_entry_bound_of_V2_V3 p.bV p.bG p.gp.bAlpha.toNat hv facts.gramBound facts.alpha j hj k hk))
+    facts.margin60
+
+/-! ### Unified Unrestricted Compressed-Oracle Flag Across All 5 Tags -/
+
+def restrictHistoryF (v : Nat → F) : HistoryF F → Nat → F
+  | [] => v
+  | (_, x) :: prev => restrictBit x (restrictHistoryF v prev)
+
+noncomputable def compareAtF (p : FsStatement) (d : ConeDesc) (f : FsFold)
+    (b : MixF F) (prev : HistoryF F) (q : Quad F) : ComparisonF F :=
+  ComparisonF.quad (p.m - (prev.length + 1)) q
+    (restrictHistoryF (tableF sf p d (intRef p) f fun i => b.1.getD i 0) prev)
+    (restrictHistoryF (tableF sf p d (intRef p) f fun i => b.2.getD i 0) prev)
+
+open Classical in
+/-- Unified per-query flag for ALL unrestricted `Q`-query adversaries over `Splf60Field F`:
+    - `.projection C`: (Class II) `J` passes `Bin_1` clearing on the canonical fractional witness
+      (rate `≤ K / 2^{nProj} = binRate60`).
+    - `.gram C J Y G`:
+      * Class I (`NoRational C`): every folded column `(C · A)_j` has a `(2 * bOuter)`-short
+        opening (rate `≤ |S|^{-τ} ≤ gramRate`).
+      * Class II (`HasFractional C`, `¬ PassRat`, `¬ AugRationalAt`): every folded column
+        `((C · A)_j, (Y · A)_j)` has an augmented `(2 * bOuter)`-short opening
+        (rate `≤ |S|^{-τ} ≤ gramRate`).
+      * Class III (`AllIntegral C`): `Cleared60` (rate `≤ gramRate`).
+    - `.mixer f` / `.check f b prev q`: (Class III) bilinear mixer or `F`-sumcheck escape
+      (rate `≤ 3 / |F| = scRate60`).
+    - `.outer f b prev post`:
+      * Class I (with some un-openable `(C · A)_{j*}`): `D` admits a `bOuter`-short opening
+        of `(C · A · D)_u` for all `u < kOut` (rate `≤ 2^{-kOut}`).
+      * Class II (with `¬ PassRat`, `¬ AugRationalAt`, and some un-openable `((C · A)_{j*}, (Y · A)_{j*})`):
+        `D` admits an augmented `bOuter`-short opening of `((C · A · D)_u, (Y · A · D)_u)`
+        for all `u < kOut` (rate `≤ 2^{-kOut}`).
+      * Class III: if some `(leafF.Z j*)` violates `Small (2 * bOuter)`, `D` still keeps
+        `expectedExt` inside `Small bOuter` (rate `≤ 2^{-kOut}`); otherwise `BadRowF`
+        annihilation (rate `≤ 2^{-kOut}`). -/
+noncomputable def unrestrictedFlag {N : Nat} [NeZero N] (p : FsStatement) (d : ConeDesc)
+    (fit : FitsF sf p N) : InputF F → Fin N → Bool
+  | .projection C, z =>
+      if HasFractional p C then
+        let w := fracWitness p C
+        PassRat p w.1 w.2 (draw p.projections fit.1 z)
+      else false
+  | .gram C J Y G, z =>
+      let A := draw p.folds fit.2.1 z
+      if NoRational p C then
+        allRangeBool p.gp.tau (fun j => decide (ColOpensVec p (2 * p.bOuter) (foldColImg p C (A j))))
+      else if HasFractional p C then
+        let a := fracColIdx p C
+        let w := fracWitness p C
+        if ¬ PassRat p w.1 w.2 J ∧ ¬ AugRationalAt p J (C a) (Y a) then
+          allRangeBool p.gp.tau (fun j =>
+            decide (AugOpensVec p (2 * p.bOuter) J (foldColImg p C (A j)) (foldProjImg p Y (A j))))
+        else false
+      else
+        decide (AllIntegral p C ∧ Cleared60 sf p d (intRef p) C G A)
+  | .mixer f, z =>
+      if AllIntegral p f.C then
+        let E := embedMatF sf p d (intRef p) f
+        if nonzeroF p.gp.tau E then
+          decide (contractF p.gp.tau E (draw (mixersF sf p.gp.tau) fit.2.2.1 z) = 0)
+        else false
+      else false
+  | .check f b prev q, z =>
+      if AllIntegral p f.C then
+        let u := compareAtF sf p d f b prev q
+        if u.input ≠ 0 then decide (u.out (draw sf.coins fit.2.2.2.1 z) = 0) else false
+      else false
+  | .outer f _ prev post, z =>
+      let D := draw p.outerCoins fit.2.2.2.2 z
+      if NoRational p f.C then
+        if ∃ j, j < p.gp.tau ∧ ¬ ColOpensVec p (2 * p.bOuter) (foldColImg p f.C (f.A j)) then
+          allRangeBool p.kOut (fun u =>
+            decide (ColOpensVec p p.bOuter (fun k => ip p.gp.tau (p.rhs f k) (D u))))
+        else false
+      else if HasFractional p f.C then
+        let a := fracColIdx p f.C
+        let w := fracWitness p f.C
+        if ¬ PassRat p w.1 w.2 f.J ∧ ¬ AugRationalAt p f.J (f.C a) (f.Y a) ∧
+            ∃ j, j < p.gp.tau ∧ ¬ AugOpensVec p (2 * p.bOuter) f.J (foldColImg p f.C (f.A j)) (foldProjImg p f.Y (f.A j)) then
+          allRangeBool p.kOut (fun u =>
+            decide (AugOpensVec p p.bOuter f.J (fun k => ip p.gp.tau (p.rhs f k) (D u))
+              (fun r => ip p.gp.tau (yRhs p f r) (D u))))
+        else false
+      else if AllIntegral p f.C then
+        if hBig : ∃ j, j < p.gp.tau ∧ ∃ i, i < p.gp.M ∧ ¬ (((leafF p d (intRef p) f).Z j i).natAbs ≤ 2 * p.bOuter) then
+          let iStar := hBig.choose_spec.2.choose
+          allRangeBool p.kOut (fun u =>
+            decide ((ip p.gp.tau (fun j => (leafF p d (intRef p) f).Z j iStar) (D u)).natAbs ≤ p.bOuter))
+        else if hBad : BadRowF sf p d (intRef p) f (pointsF prev) post then
+          p.outerTest hBad.choose D
+        else false
+      else false
+
+private theorem draw_bound60 {N : Nat} [NeZero N] (l : List α) (h : l.length ∣ N)
+    (test : α → Bool) (r : Frac) (cnt : (l.filter test).length * r.den ≤ r.num * l.length) :
+    avg (enum (Fin N)) (fun z => bit (test (draw l h z))) ≤ value r := by
+  have pos : 0 < l.length := Nat.pos_of_dvd_of_pos h (Nat.pos_of_ne_zero (NeZero.ne _))
+  rw [draw, decode_uniform l _ _ (fun y => bit (test y)), avg, indicator_sum]
+  exact value_mono (a := ⟨_, l.length, pos⟩) cnt
+
+set_option maxHeartbeats 1600000 in
+/-- Exact per-query sparsity of `unrestrictedFlag` across all 5 oracle tags (`≤ fullRate60`). -/
+theorem unrestrictedFlag_sparse {X : Type} {N : Nat} [NeZero N]
+    (p : FsStatement) (d : ConeDesc) (fit : FitsF sf p N) (c : CodecF F X)
+    (params : Parameters60 p) (bad : FalseStatementUnbounded p d) :
+    Sparse (fun x => unrestrictedFlag sf p d fit (c.read x)) (fullRate60 sf p) := by
+  classical
+  intro x
+  have hNN : (0 : Rat) ≤ fullRate60 sf p :=
+    Rat.le_trans (frac_nonneg (binRate60 p)) (Anchor.left _ _)
+  have hNo : avg (enum (Fin N)) (fun _ => bit false) ≤ fullRate60 sf p := by
+    rw [avg_const Quantum.fpos]; exact hNN
+  have hBinLe : value (binRate60 p) ≤ fullRate60 sf p := Anchor.left _ _
+  have hGramLe : value p.gramRate ≤ fullRate60 sf p :=
+    Rat.le_trans (Anchor.left _ _) (Anchor.right _ _)
+  have hScLe : value (scRate60 sf) ≤ fullRate60 sf p :=
+    Rat.le_trans (Anchor.left _ _) (Rat.le_trans (Anchor.right _ _) (Anchor.right _ _))
+  have hOutLe : value (Frac.twoNeg p.kOut) ≤ fullRate60 sf p :=
+    Rat.le_trans (Anchor.right _ _) (Rat.le_trans (Anchor.right _ _) (Anchor.right _ _))
+  have hSlen : (box p.gp.bAlpha.toNat).length = 2 * p.gp.bAlpha.toNat + 1 := by simp [box]
+  have hS2 : 2 ≤ (box p.gp.bAlpha.toNat).length := by have := params.2.2.2.2.2.2.1; omega
+  have hLinGram : Frac.ofDiv 1 ((box p.gp.bAlpha.toNat).length ^ p.gp.tau) ≤ p.gramRate := by
+    have hr : p.gramRate = epsGramExact (box p.gp.bAlpha.toNat).length p.gp.tau := by
+      rw [hSlen]; rfl
+    rw [hr]
+    exact Anchor.linear_rate _ _ hS2
+  have hRangeMem : ∀ x ∈ box p.gp.bAlpha.toNat, -(p.gp.bAlpha.toNat : Int) ≤ x ∧ x ≤ p.gp.bAlpha.toNat := by
+    intro y hy
+    obtain ⟨i, hi, rfl⟩ := List.mem_map.mp hy
+    have hlt := List.mem_range.mp hi
+    omega
+  change avg _ (fun z => bit (unrestrictedFlag sf p d fit (c.read x) z)) ≤ _
+  cases hread : c.read x with
+  | projection C =>
+      simp only [unrestrictedFlag]
+      by_cases hf : HasFractional p C
+      · simp only [hf, ↓reduceIte]
+        obtain ⟨ha, _, hd2, hdMax, hcop, hop, iStar, hiStar, hnd⟩ := fracWitness_spec p params hf
+        let w := fracWitness p C
+        have hcoord : -(2 * (2 * (p.bOuter : Int))) ≤ w.2 iStar ∧ w.2 iStar ≤ 2 * (2 * (p.bOuter : Int)) := by
+          have hb : (w.2 iStar).natAbs ≤ 4 * p.bOuter := hop.1 iStar hiStar
+          omega
+        have hmargin : 2 * ((2 * p.gp.bAlpha.toNat : Nat) : Int) * p.gp.bProj + 2 * (2 * (p.bOuter : Int)) < (p.gp.q : Int) := by
+          have := params.2.2.2.2.2.2.2.2.2.2.1; omega
+        have hbin := (bin1_disjoint_coset_fractional_clearing p.gp.q p.gp.nProj p.gp.M w.1 iStar
+          (2 * p.gp.bAlpha.toNat : Nat) p.gp.bProj (2 * (p.bOuter : Int)) w.2 params.2.2.2.1
+          params.2.2.2.2.1 hd2 (by dsimp only [w]; omega) hcop hiStar params.2.2.2.2.2.1 (by omega) hcoord hnd hmargin).2.2.1.2
+        have hpos4 : 0 < 4 ^ (p.gp.nProj * p.gp.M) := Nat.pow_pos (by decide)
+        simp only [Frac.ofDiv, hpos4, ↓reduceDIte, Frac.twoNeg, Frac.le_def, Nat.one_mul,
+          countBin1MatPassV1] at hbin
+        refine Rat.le_trans (draw_bound60 p.projections fit.1 (PassRat p w.1 w.2) (binRate60 p) ?_) hBinLe
+        rw [FsStatement.projections, matrix_count, mat_bin, matrix_size, Nat.mul_comm p.gp.M,
+            show bin.length = 4 from rfl]
+        have hkPos : 0 < p.gp.K := Nat.lt_of_le_of_lt (Nat.zero_le _) ha
+        exact Nat.le_trans hbin (Nat.le_mul_of_pos_left _ hkPos)
+      · simp only [hf, ↓reduceIte]; exact hNo
+  | gram C J Y G =>
+      simp only [unrestrictedFlag]
+      by_cases hno : NoRational p C
+      · simp only [hno, ↓reduceIte]
+        have hex : ∃ a, a < p.gp.K ∧ ¬ ColRational p (C a) := by
+          apply Classical.byContradiction; intro h
+          exact hno fun a ha => Classical.byContradiction fun hnr => h ⟨a, ha, hnr⟩
+        obtain ⟨aStar, haStar, hnoRat⟩ := hex
+        let Q : Vec → Bool := fun v => decide (ColOpensVec p (2 * p.bOuter) (foldColImg p C v))
+        have huniq : ∀ v ∈ vectors (box p.gp.bAlpha.toNat) p.gp.K,
+            ∀ x ∈ box p.gp.bAlpha.toNat, ∀ y ∈ box p.gp.bAlpha.toNat, x ≠ y →
+            Q (updateAt v aStar x) = true → Q (updateAt v aStar y) = false := by
+          intro v _ x hx y hy hne hqx
+          apply Bool.eq_false_iff.mpr; intro hqy
+          obtain ⟨wx, hwxS, hwxK⟩ := of_decide_eq_true hqx
+          obtain ⟨wy, hwyS, hwyK⟩ := of_decide_eq_true hqy
+          have hbx := hRangeMem x hx; have hby := hRangeMem y hy
+          have hdiff (w1 w2 : Vec) (z1 z2 : Int) (hgt : z2 < z1)
+              (hs1 : Small p.gp.M (2 * p.bOuter) w1) (hs2 : Small p.gp.M (2 * p.bOuter) w2)
+              (hk1 : ∀ k, k < nSis p.gp → ip p.gp.M ((p.key.joint p.n).A k) w1 % (p.gp.q : Int) =
+                foldColImg p C (updateAt v aStar z1) k % (p.gp.q : Int))
+              (hk2 : ∀ k, k < nSis p.gp → ip p.gp.M ((p.key.joint p.n).A k) w2 % (p.gp.q : Int) =
+                foldColImg p C (updateAt v aStar z2) k % (p.gp.q : Int))
+              (hbd : z1 - z2 ≤ 2 * (p.gp.bAlpha.toNat : Int)) : False := by
+            let dNat : Nat := (z1 - z2).toNat
+            let uVec : Vec := fun i => w1 i - w2 i
+            apply hnoRat
+            refine ⟨dNat, uVec, by omega, by omega, fun i hi => ?_, fun k hk => ?_⟩
+            · have h1 := hs1 i hi; have h2 := hs2 i hi; dsimp only [uVec]; omega
+            · have hsub : ip p.gp.M ((p.key.joint p.n).A k) uVec =
+                  ip p.gp.M ((p.key.joint p.n).A k) w1 - ip p.gp.M ((p.key.joint p.n).A k) w2 :=
+                ip_difference _ _ _ _
+              have himgSub : foldColImg p C (updateAt v aStar z1) k - foldColImg p C (updateAt v aStar z2) k =
+                  (dNat : Int) * C aStar k := by
+                unfold foldColImg
+                rw [← sumR_sub_ext]
+                have haux : ∀ m, m ≤ p.gp.K →
+                    sumR m (fun a => C a k * updateAt v aStar z1 a - C a k * updateAt v aStar z2 a) =
+                    if aStar < m then (dNat : Int) * C aStar k else 0 := by
+                  intro m hm; induction m with
+                  | zero => simp [sumR]
+                  | succ m ihm =>
+                      rw [sumR, ihm (by omega)]
+                      by_cases eq : m = aStar
+                      · subst eq
+                        have hnot : ¬ (m < m) := by omega
+                        have hlt : m < m + 1 := by omega
+                        simp only [hnot, hlt, ↓reduceIte, updateAt, Int.zero_add]
+                        have hd : (dNat : Int) = z1 - z2 := by omega
+                        rw [hd]; grind only
+                      · have hiff : aStar < m + 1 ↔ aStar < m := by omega
+                        simp [hiff, updateAt, eq, Int.sub_self, Int.add_zero]
+                simpa [haStar] using haux p.gp.K (Nat.le_refl _)
+              rw [hsub, Int.sub_emod, hk1 k hk, hk2 k hk, ← Int.sub_emod, himgSub]
+          rcases Int.lt_or_gt_of_ne hne with hlt | hgt
+          · exact hdiff wy wx y x hlt hwyS hwxS hwyK hwxK (by omega)
+          · exact hdiff wx wy x y hgt hwxS hwyS hwxK hwyK (by omega)
+        have hcnt := alphabet_unique_mat_count_le (box p.gp.bAlpha.toNat) (box_nd _) p.gp.K p.gp.tau aStar haStar Q huniq
+        have hle : ((p.folds.filter (fun A => allRangeBool p.gp.tau (fun j => Q (A j)))).length) *
+            p.gramRate.den ≤ p.gramRate.num * p.folds.length := by
+          have hpos : 0 < (box p.gp.bAlpha.toNat).length ^ p.gp.tau := Nat.pow_pos (by omega)
+          have hlg := hLinGram
+          simp only [Frac.ofDiv, hpos, ↓reduceDIte, Frac.le_def, Nat.one_mul] at hlg
+          have hmul := Nat.mul_le_mul_right p.gramRate.den hcnt
+          have hmul2 := Nat.mul_le_mul_left p.folds.length hlg
+          have hpowPos : 0 < (box p.gp.bAlpha.toNat).length ^ p.gp.tau := hpos
+          exact Nat.le_of_mul_le_mul_right (by
+            calc ((p.folds.filter (fun A => allRangeBool p.gp.tau (fun j => Q (A j)))).length * p.gramRate.den) *
+                  (box p.gp.bAlpha.toNat).length ^ p.gp.tau
+                = ((p.folds.filter (fun A => allRangeBool p.gp.tau (fun j => Q (A j)))).length *
+                  (box p.gp.bAlpha.toNat).length ^ p.gp.tau) * p.gramRate.den := by ac_rfl
+              _ ≤ p.folds.length * p.gramRate.den := hmul
+              _ ≤ p.folds.length * (p.gramRate.num * (box p.gp.bAlpha.toNat).length ^ p.gp.tau) := hmul2
+              _ = (p.gramRate.num * p.folds.length) * (box p.gp.bAlpha.toNat).length ^ p.gp.tau := by ac_rfl) hpowPos
+        exact Rat.le_trans (draw_bound60 p.folds fit.2.1
+          (fun A => allRangeBool p.gp.tau (fun j => Q (A j))) p.gramRate hle) hGramLe
+      · simp only [ite_eq_right hno]
+        by_cases hf : HasFractional p C
+        · simp only [ite_eq_left hf]
+          let aStar := fracColIdx p C
+          let w := fracWitness p C
+          by_cases hcond : ¬ PassRat p w.1 w.2 J ∧ ¬ AugRationalAt p J (C aStar) (Y aStar)
+          · have hcond' : ¬ PassRat p (fracWitness p C).1 (fracWitness p C).2 J ∧
+                ¬ AugRationalAt p J (C (fracColIdx p C)) (Y (fracColIdx p C)) := hcond
+            simp only [ite_eq_left hcond']
+            obtain ⟨haStar, _, _, _, _, _, _, _, _⟩ := fracWitness_spec p params hf
+            let Q : Vec → Bool := fun v =>
+              decide (AugOpensVec p (2 * p.bOuter) J (foldColImg p C v) (foldProjImg p Y v))
+            have huniq : ∀ v ∈ vectors (box p.gp.bAlpha.toNat) p.gp.K,
+                ∀ x ∈ box p.gp.bAlpha.toNat, ∀ y ∈ box p.gp.bAlpha.toNat, x ≠ y →
+                Q (updateAt v aStar x) = true → Q (updateAt v aStar y) = false := by
+              intro v _ x hx y hy hne hqx
+              apply Bool.eq_false_iff.mpr; intro hqy
+              obtain ⟨wx, hwxS, hwxK, hwxJ⟩ := of_decide_eq_true hqx
+              obtain ⟨wy, hwyS, hwyK, hwyJ⟩ := of_decide_eq_true hqy
+              have hbx := hRangeMem x hx; have hby := hRangeMem y hy
+              have hdiff (w1 w2 : Vec) (z1 z2 : Int) (hgt : z2 < z1)
+                  (hs1 : Small p.gp.M (2 * p.bOuter) w1) (hs2 : Small p.gp.M (2 * p.bOuter) w2)
+                  (hk1 : ∀ k, k < nSis p.gp → ip p.gp.M ((p.key.joint p.n).A k) w1 % (p.gp.q : Int) =
+                    foldColImg p C (updateAt v aStar z1) k % (p.gp.q : Int))
+                  (hk2 : ∀ k, k < nSis p.gp → ip p.gp.M ((p.key.joint p.n).A k) w2 % (p.gp.q : Int) =
+                    foldColImg p C (updateAt v aStar z2) k % (p.gp.q : Int))
+                  (hj1 : ∀ r, r < p.gp.nProj → ip p.gp.M (J r) w1 % (p.gp.q : Int) =
+                    foldProjImg p Y (updateAt v aStar z1) r % (p.gp.q : Int))
+                  (hj2 : ∀ r, r < p.gp.nProj → ip p.gp.M (J r) w2 % (p.gp.q : Int) =
+                    foldProjImg p Y (updateAt v aStar z2) r % (p.gp.q : Int))
+                  (hbd : z1 - z2 ≤ 2 * (p.gp.bAlpha.toNat : Int)) : False := by
+                let dNat : Nat := (z1 - z2).toNat
+                let uVec : Vec := fun i => w1 i - w2 i
+                apply hcond.2
+                have hfoldSub (M0 : Mat) (idx : Nat) :
+                    sumR p.gp.K (fun a => M0 a idx * updateAt v aStar z1 a) -
+                    sumR p.gp.K (fun a => M0 a idx * updateAt v aStar z2 a) = (dNat : Int) * M0 aStar idx := by
+                  rw [← sumR_sub_ext]
+                  have haux : ∀ m, m ≤ p.gp.K →
+                      sumR m (fun a => M0 a idx * updateAt v aStar z1 a - M0 a idx * updateAt v aStar z2 a) =
+                      if aStar < m then (dNat : Int) * M0 aStar idx else 0 := by
+                    intro m hm; induction m with
+                    | zero => simp [sumR]
+                    | succ m ihm =>
+                        rw [sumR, ihm (by omega)]
+                        by_cases eq : m = aStar
+                        · rw [eq]
+                          have hnot : ¬ (aStar < aStar) := by omega
+                          have hlt : aStar < aStar + 1 := by omega
+                          simp only [hnot, hlt, ↓reduceIte, updateAt, Int.zero_add]
+                          have hd : (dNat : Int) = z1 - z2 := by omega
+                          rw [hd]; grind only
+                        · have hiff : aStar < m + 1 ↔ aStar < m := by omega
+                          simp [hiff, updateAt, eq, Int.sub_self, Int.add_zero]
+                  have haStar' : aStar < p.gp.K := haStar
+                  simpa [haStar'] using haux p.gp.K (Nat.le_refl _)
+                refine ⟨dNat, uVec, by omega, by omega, ⟨fun i hi => ?_, fun k hk => ?_⟩, fun r hr => ?_⟩
+                · have h1 := hs1 i hi; have h2 := hs2 i hi; dsimp only [uVec]; omega
+                · rw [ip_difference, Int.sub_emod, hk1 k hk, hk2 k hk, ← Int.sub_emod]
+                  exact congrArg (· % (p.gp.q : Int)) (hfoldSub C k)
+                · rw [ip_difference, Int.sub_emod, hj1 r hr, hj2 r hr, ← Int.sub_emod]
+                  exact congrArg (· % (p.gp.q : Int)) (hfoldSub Y r)
+              rcases Int.lt_or_gt_of_ne hne with hlt | hgt
+              · exact hdiff wy wx y x hlt hwyS hwxS hwyK hwxK hwyJ hwxJ (by omega)
+              · exact hdiff wx wy x y hgt hwxS hwyS hwxK hwyK hwxJ hwyJ (by omega)
+            have hcnt := alphabet_unique_mat_count_le (box p.gp.bAlpha.toNat) (box_nd _) p.gp.K p.gp.tau aStar haStar Q huniq
+            have hle : ((p.folds.filter (fun A => allRangeBool p.gp.tau (fun j => Q (A j)))).length) *
+                p.gramRate.den ≤ p.gramRate.num * p.folds.length := by
+              have hpos : 0 < (box p.gp.bAlpha.toNat).length ^ p.gp.tau := Nat.pow_pos (by omega)
+              have hlg := hLinGram
+              simp only [Frac.ofDiv, hpos, ↓reduceDIte, Frac.le_def, Nat.one_mul] at hlg
+              exact Nat.le_of_mul_le_mul_right (by
+                calc ((p.folds.filter (fun A => allRangeBool p.gp.tau (fun j => Q (A j)))).length * p.gramRate.den) *
+                      (box p.gp.bAlpha.toNat).length ^ p.gp.tau
+                    = ((p.folds.filter (fun A => allRangeBool p.gp.tau (fun j => Q (A j)))).length *
+                      (box p.gp.bAlpha.toNat).length ^ p.gp.tau) * p.gramRate.den := by ac_rfl
+                  _ ≤ p.folds.length * p.gramRate.den := Nat.mul_le_mul_right _ hcnt
+                  _ ≤ p.folds.length * (p.gramRate.num * (box p.gp.bAlpha.toNat).length ^ p.gp.tau) :=
+                      Nat.mul_le_mul_left _ hlg
+                  _ = (p.gramRate.num * p.folds.length) * (box p.gp.bAlpha.toNat).length ^ p.gp.tau := by ac_rfl) hpos
+            exact Rat.le_trans (draw_bound60 p.folds fit.2.1
+              (fun A => allRangeBool p.gp.tau (fun j => Q (A j))) p.gramRate hle) hGramLe
+          · have hcond' : ¬ (¬ PassRat p (fracWitness p C).1 (fracWitness p C).2 J ∧
+                ¬ AugRationalAt p J (C (fracColIdx p C)) (Y (fracColIdx p C))) := hcond
+            simp only [ite_eq_right hcond']; exact hNo
+        · simp only [ite_eq_right hf]
+          let a := p.anchor d (intRef p) C
+          refine Rat.le_trans (draw_bound60 p.folds fit.2.1
+            (fun A => decide (AllIntegral p C ∧ Cleared60 sf p d (intRef p) C G A)) p.gramRate ?_) hGramLe
+          by_cases hok : AllIntegral p C ∧ IsSymm p.gp.K G
+          · have hfalse : a.FalseOpening := bad (intRef p C)
+            have hint : a.integral := by simp [a, Anchor.integral, FsStatement.anchor]
+            rcases hfalse hint with wire | ports
+            · refine Nat.le_trans (Nat.mul_le_mul_right _ (filter_mono _ ?_))
+                (a.gram_bound params.2.2.2.2.2.2.1 params.2.2.2.2.2.2.2.2.1 G hok.2 (.inl wire))
+              intro A hv
+              obtain ⟨_, _, v6, nw, nz⟩ := of_decide_eq_true hv
+              exact Bool.and_eq_true_iff.mpr ⟨a.v6_linear G A v6, lift_fold60 sf p d (intRef p) C G A nw nz⟩
+            · exact Nat.le_trans (Nat.mul_le_mul_right _ (filter_mono _ fun _ hv =>
+                (of_decide_eq_true hv).2.2.1)) (a.port_bound params.2.2.2.2.2.2.1 G ports)
+          · rw [no_hits]
+            · simp
+            · intro A
+              exact Bool.eq_false_iff.mpr fun hv =>
+                hok ⟨(of_decide_eq_true hv).1, (of_decide_eq_true hv).2.1⟩
+  | mixer f =>
+      simp only [unrestrictedFlag]
+      by_cases hi : AllIntegral p f.C
+      · simp only [hi, ↓reduceIte]
+        let E := embedMatF sf p d (intRef p) f
+        by_cases ne : nonzeroF p.gp.tau E
+        · simp only [show nonzeroF p.gp.tau (embedMatF sf p d (intRef p) f) from ne, ↓reduceIte]
+          have h23 : 2 ≤ (scRate60 sf).num := Nat.le_succ 2
+          exact Rat.le_trans (draw_bound60 (mixersF sf p.gp.tau) fit.2.2.1
+            (fun b => decide (contractF p.gp.tau E b = 0)) (scRate60 sf)
+            (Nat.le_trans (mixer_countF sf _ E ne) (Nat.mul_le_mul_right _ h23))) hScLe
+        · simp only [← show E = embedMatF sf p d (intRef p) f from rfl, ite_eq_right ne]; exact hNo
+      · simp only [ite_eq_right hi]; exact hNo
+  | check f b prev q =>
+      simp only [unrestrictedFlag]
+      by_cases hi : AllIntegral p f.C
+      · simp only [hi, ↓reduceIte]
+        let u := compareAtF sf p d f b prev q
+        by_cases ne : u.input ≠ 0
+        · simp only [← show u = compareAtF sf p d f b prev q from rfl, ite_eq_left ne]
+          refine Rat.le_trans (draw_bound60 sf.coins fit.2.2.2.1 (fun y => decide (u.out y = 0))
+            (scRate60 sf) ?_) hScLe
+          exact Nat.mul_le_mul_right _ (Nat.le_trans (u.roots sf ne) u.small)
+        · simp only [← show u = compareAtF sf p d f b prev q from rfl, ite_eq_right ne]; exact hNo
+      · simp only [ite_eq_right hi]; exact hNo
+  | outer f b prev post =>
+      simp only [unrestrictedFlag]
+      have hTwoNeg (P : Vec → Bool) (jStar : Nat) (hj : jStar < p.gp.tau)
+          (hexcl : ∀ v ∈ vectors [0, 1] p.gp.tau, P v = true → P (flipBit jStar v) = false) :
+          avg (enum (Fin N)) (fun z => bit (allRangeBool p.kOut (fun u =>
+            P (draw p.outerCoins fit.2.2.2.2 z u)))) ≤ fullRate60 sf p := by
+        refine Rat.le_trans (draw_bound60 p.outerCoins fit.2.2.2.2
+          (fun D => allRangeBool p.kOut (fun u => P (D u))) (Frac.twoNeg p.kOut) ?_) hOutLe
+        unfold FsStatement.outerCoins
+        simpa only [Frac.twoNeg, Nat.one_mul] using
+          binary_exclusive_mat_count_le p.gp.tau p.kOut jStar hj P hexcl
+      have hflipIp (v : Vec) (jStar : Nat) (hj : jStar < p.gp.tau) (dVec : Vec) :
+          ip p.gp.tau v (flipBit jStar dVec) - ip p.gp.tau v dVec =
+            (1 - 2 * dVec jStar) * v jStar := by
+        unfold ip; rw [← sumR_sub_ext]
+        have haux : ∀ m, m ≤ p.gp.tau →
+            sumR m (fun j => v j * flipBit jStar dVec j - v j * dVec j) =
+            if jStar < m then (1 - 2 * dVec jStar) * v jStar else 0 := by
+          intro m hm; induction m with
+          | zero => simp [sumR]
+          | succ m ihm =>
+              rw [sumR, ihm (by omega)]
+              by_cases eq : m = jStar
+              · subst eq
+                have hnot : ¬ (m < m) := by omega
+                have hlt : m < m + 1 := by omega
+                simp only [hnot, hlt, ↓reduceIte, flipBit, Int.zero_add]
+                grind only
+              · have hiff : jStar < m + 1 ↔ jStar < m := by omega
+                simp [hiff, flipBit, eq, Int.sub_self, Int.add_zero]
+        simpa [hj] using haux p.gp.tau (Nat.le_refl _)
+      by_cases hno : NoRational p f.C
+      · simp only [hno, ↓reduceIte]
+        by_cases hmiss : ∃ j, j < p.gp.tau ∧ ¬ ColOpensVec p (2 * p.bOuter) (foldColImg p f.C (f.A j))
+        · simp only [hmiss, ↓reduceIte]
+          obtain ⟨jStar, hjStar, hnotOpen⟩ := hmiss
+          apply hTwoNeg (fun dVec => decide (ColOpensVec p p.bOuter (fun k => ip p.gp.tau (p.rhs f k) dVec))) jStar hjStar
+          intro dVec hdMem hdOpen
+          apply Bool.eq_false_iff.mpr; intro hfOpen
+          obtain ⟨w1, hw1S, hw1K⟩ := of_decide_eq_true hdOpen
+          obtain ⟨w2, hw2S, hw2K⟩ := of_decide_eq_true hfOpen
+          apply hnotOpen
+          rcases vec_bin_bits hdMem hjStar with h0 | h1
+          · refine ⟨fun i => w2 i - w1 i, fun i hi => by have h1' := hw1S i hi; have h2' := hw2S i hi; dsimp only; omega, fun k hk => ?_⟩
+            rw [ip_difference, Int.sub_emod, hw2K k hk, hw1K k hk, ← Int.sub_emod, hflipIp _ jStar hjStar, h0]
+            simp [FsStatement.rhs, foldColImg]
+          · refine ⟨fun i => w1 i - w2 i, fun i hi => by have h1' := hw1S i hi; have h2' := hw2S i hi; dsimp only; omega, fun k hk => ?_⟩
+            rw [ip_difference, Int.sub_emod, hw1K k hk, hw2K k hk, ← Int.sub_emod]
+            have hsub := hflipIp (p.rhs f k) jStar hjStar dVec
+            rw [h1] at hsub
+            have h1eq : (1 - 2 * (1 : Int)) * p.rhs f k jStar = -foldColImg p f.C (f.A jStar) k := by
+              unfold FsStatement.rhs foldColImg; grind only
+            rw [h1eq] at hsub
+            have hneg : ip p.gp.tau (p.rhs f k) dVec - ip p.gp.tau (p.rhs f k) (flipBit jStar dVec) =
+                foldColImg p f.C (f.A jStar) k := by omega
+            rw [hneg]
+        · simp only [ite_eq_right hmiss]; exact hNo
+      · simp only [ite_eq_right hno]
+        by_cases hf : HasFractional p f.C
+        · simp only [ite_eq_left hf]
+          let a := fracColIdx p f.C
+          let w := fracWitness p f.C
+          by_cases hcond : ¬ PassRat p w.1 w.2 f.J ∧ ¬ AugRationalAt p f.J (f.C a) (f.Y a) ∧
+              ∃ j, j < p.gp.tau ∧ ¬ AugOpensVec p (2 * p.bOuter) f.J (foldColImg p f.C (f.A j)) (foldProjImg p f.Y (f.A j))
+          · have hcond' : ¬ PassRat p (fracWitness p f.C).1 (fracWitness p f.C).2 f.J ∧
+                ¬ AugRationalAt p f.J (f.C (fracColIdx p f.C)) (f.Y (fracColIdx p f.C)) ∧
+                ∃ j, j < p.gp.tau ∧ ¬ AugOpensVec p (2 * p.bOuter) f.J (foldColImg p f.C (f.A j)) (foldProjImg p f.Y (f.A j)) := hcond
+            simp only [ite_eq_left hcond']
+            obtain ⟨_, _, jStar, hjStar, hnotOpen⟩ := hcond
+            apply hTwoNeg (fun dVec => decide (AugOpensVec p p.bOuter f.J
+              (fun k => ip p.gp.tau (p.rhs f k) dVec) (fun r => ip p.gp.tau (yRhs p f r) dVec))) jStar hjStar
+            intro dVec hdMem hdOpen
+            apply Bool.eq_false_iff.mpr; intro hfOpen
+            obtain ⟨w1, hw1S, hw1K, hw1J⟩ := of_decide_eq_true hdOpen
+            obtain ⟨w2, hw2S, hw2K, hw2J⟩ := of_decide_eq_true hfOpen
+            apply hnotOpen
+            rcases vec_bin_bits hdMem hjStar with h0 | h1
+            · refine ⟨fun i => w2 i - w1 i, fun i hi => by have h1' := hw1S i hi; have h2' := hw2S i hi; dsimp only; omega,
+                fun k hk => ?_, fun r hr => ?_⟩
+              · rw [ip_difference, Int.sub_emod, hw2K k hk, hw1K k hk, ← Int.sub_emod, hflipIp _ jStar hjStar, h0]
+                simp [FsStatement.rhs, foldColImg]
+              · rw [ip_difference, Int.sub_emod, hw2J r hr, hw1J r hr, ← Int.sub_emod, hflipIp _ jStar hjStar, h0]
+                simp [yRhs, foldProjImg]
+            · refine ⟨fun i => w1 i - w2 i, fun i hi => by have h1' := hw1S i hi; have h2' := hw2S i hi; dsimp only; omega,
+                fun k hk => ?_, fun r hr => ?_⟩
+              · rw [ip_difference, Int.sub_emod, hw1K k hk, hw2K k hk, ← Int.sub_emod]
+                have hsub := hflipIp (p.rhs f k) jStar hjStar dVec; rw [h1] at hsub
+                have h1eq : (1 - 2 * (1 : Int)) * p.rhs f k jStar = -foldColImg p f.C (f.A jStar) k := by
+                  unfold FsStatement.rhs foldColImg; grind only
+                rw [h1eq] at hsub
+                have hneg : ip p.gp.tau (p.rhs f k) dVec - ip p.gp.tau (p.rhs f k) (flipBit jStar dVec) =
+                    foldColImg p f.C (f.A jStar) k := by omega
+                rw [hneg]
+              · rw [ip_difference, Int.sub_emod, hw1J r hr, hw2J r hr, ← Int.sub_emod]
+                have hsub := hflipIp (yRhs p f r) jStar hjStar dVec; rw [h1] at hsub
+                have h1eq : (1 - 2 * (1 : Int)) * yRhs p f r jStar = -foldProjImg p f.Y (f.A jStar) r := by
+                  unfold yRhs foldProjImg; grind only
+                rw [h1eq] at hsub
+                have hneg : ip p.gp.tau (yRhs p f r) dVec - ip p.gp.tau (yRhs p f r) (flipBit jStar dVec) =
+                    foldProjImg p f.Y (f.A jStar) r := by omega
+                rw [hneg]
+          · have hcond' : ¬ (¬ PassRat p (fracWitness p f.C).1 (fracWitness p f.C).2 f.J ∧
+                ¬ AugRationalAt p f.J (f.C (fracColIdx p f.C)) (f.Y (fracColIdx p f.C)) ∧
+                ∃ j, j < p.gp.tau ∧ ¬ AugOpensVec p (2 * p.bOuter) f.J (foldColImg p f.C (f.A j)) (foldProjImg p f.Y (f.A j))) := hcond
+            simp only [ite_eq_right hcond']; exact hNo
+        · simp only [ite_eq_right hf]
+          by_cases hi : AllIntegral p f.C
+          · simp only [hi, ↓reduceIte]
+            by_cases hBig : ∃ j, j < p.gp.tau ∧ ∃ i, i < p.gp.M ∧ ¬ (((leafF p d (intRef p) f).Z j i).natAbs ≤ 2 * p.bOuter)
+            · simp only [hBig, ↓reduceDIte]
+              let jStar := hBig.choose
+              have hjStar : jStar < p.gp.tau := hBig.choose_spec.1
+              let iStar := hBig.choose_spec.2.choose
+              have hgt : ¬ (((leafF p d (intRef p) f).Z jStar iStar).natAbs ≤ 2 * p.bOuter) :=
+                hBig.choose_spec.2.choose_spec.2
+              apply hTwoNeg (fun dVec =>
+                decide ((ip p.gp.tau (fun j => (leafF p d (intRef p) f).Z j iStar) dVec).natAbs ≤ p.bOuter)) jStar hjStar
+              intro dVec hdMem hdSmall
+              apply Bool.eq_false_iff.mpr; intro hfSmall
+              have h1 := of_decide_eq_true hdSmall
+              have h2 := of_decide_eq_true hfSmall
+              have hsub := hflipIp (fun j => (leafF p d (intRef p) f).Z j iStar) jStar hjStar dVec
+              rcases vec_bin_bits hdMem hjStar with h0 | h1b
+              · rw [h0] at hsub; apply hgt; omega
+              · rw [h1b] at hsub; apply hgt; omega
+            · simp only [hBig, ↓reduceDIte]
+              by_cases hBad : BadRowF sf p d (intRef p) f (pointsF prev) post
+              · simp only [hBad, ↓reduceDIte]
+                refine Rat.le_trans (draw_bound60 p.outerCoins fit.2.2.2.2 (p.outerTest hBad.choose)
+                  (Frac.twoNeg p.kOut) ?_) hOutLe
+                have count := (countMatLinearZero_le [0, 1] (by decide) (by decide)
+                  _ p.kOut _ hBad.choose_spec.2).2
+                have pos (n : Nat) : 0 < 2 ^ n := Nat.pow_pos (by decide)
+                simp only [Frac.ofDiv, show ([0, 1] : List Int).length = 2 from rfl, pos, ↓reduceDIte, Frac.le_def] at count
+                rw [FsStatement.outerCoins, matrix_count, matrix_size]
+                exact count
+              · simp only [hBad, ↓reduceDIte]; exact hNo
+          · simp only [ite_eq_right hi]; exact hNo
+
+/-- Output-dependent witness of a compressed-oracle hit across ALL 5 tags. -/
+def HitLocation {X : Type} {N : Nat} [NeZero N] (p : FsStatement) (d : ConeDesc)
+    (fit : FitsF sf p N) (c : CodecF F X) (t : TranscriptF F) : Prop :=
+  ∃ x, ∀ H, LinkedF sf c p fit H t → unrestrictedFlag sf p d fit (c.read x) (H x)
+
+private theorem drawn_mem60 {N : Nat} [NeZero N] (l : List α) (h : l.length ∣ N) (z : Fin N) :
+    draw l h z ∈ l := by
+  have mem : draw l h z ∈ copies l (N / l.length) := List.get_mem _ _
+  obtain ⟨m, hm, hz⟩ := List.mem_flatten.mp mem
+  exact (List.mem_replicate.mp hm).2 ▸ hz
+
+private theorem binary60 {m n : Nat} {D : Mat} (h : D ∈ matrices [0, 1] m n)
+    {j : Nat} (hj : j < n) : Small m 1 (D j) := by
+  induction n generalizing D with
+  | zero => omega
+  | succ n ih =>
+      rw [matrices] at h
+      obtain ⟨v, hv, mem⟩ := List.mem_flatMap.mp h
+      obtain ⟨A, ha, rfl⟩ := List.mem_map.mp mem
+      unfold updateCol
+      split
+      · intro i hi
+        rcases vec_bin_bits hv hi with h0 | h1
+        · simp [h0]
+        · simp [h1]
+      · exact ih ha (by omega)
+
+private theorem round_markF {X : Type} {N : Nat} [NeZero N]
+    (p : FsStatement) (d : ConeDesc) (fit : FitsF sf p N) (c : CodecF F X)
+    (f : FsFold) (hi : AllIntegral p f.C) (b : MixF F) (prev : HistoryF F)
+    (P : Strategy F) (rs : List F) (z : F)
+    (len : prev.length + rs.length = p.m)
+    (g h : Nat → F)
+    (lg : g = restrictHistoryF (tableF sf p d (intRef p) f fun i => b.1.getD i 0) prev)
+    (lh : h = restrictHistoryF (tableF sf p d (intRef p) f fun i => b.2.getD i 0) prev)
+    (gap : z - Spliff.inner rs.length g h ≠ 0) (ok : passes z P g h rs) :
+    ∃ x, ∀ H, ChecksF sf c p fit H f b prev P rs → unrestrictedFlag sf p d fit (c.read x) (H x) := by
+  induction rs generalizing prev P z g h with
+  | nil =>
+      simp only [passes, verifyQuadSumcheck, mle] at ok
+      simp only [List.length_nil, Spliff.inner, Nat.pow_zero, total] at gap
+      exact False.elim (gap (by grind only))
+  | cons y ys ih =>
+      obtain ⟨sum, next⟩ := Bool.and_eq_true_iff.mp ok
+      let u := ComparisonF.quad ys.length (P []) g h
+      have eq : compareAtF sf p d f b prev (P []) = u := by
+        simp only [compareAtF, u, lg, lh, show p.m - (prev.length + 1) = ys.length by
+          rw [List.length_cons] at len; omega]
+      have nz : u.input ≠ 0 := by
+        rw [show u.input = _ from (ComparisonF.quad_link ys.length (P []) g h y).1,
+            of_decide_eq_true sum]
+        exact gap
+      by_cases out : u.out y = 0
+      · refine ⟨c.addr (.check f b prev (P [])), fun H okH => ?_⟩
+        obtain ⟨tag, coin⟩ := okH.1
+        rw [tag, unrestrictedFlag]
+        simp only [hi, ↓reduceIte, eq, ite_eq_left nz, ← coin, out, decide_true]
+      · rw [show u.out y = _ from (ComparisonF.quad_link ys.length (P []) g h y).2] at out
+        obtain ⟨x, hx⟩ := ih ((P [], y) :: prev) (afterRound P y) ((P []).eval y)
+          (by simp only [List.length_cons] at *; omega) (restrictBit y g) (restrictBit y h)
+          (by rw [lg]; rfl) (by rw [lh]; rfl) out next
+        exact ⟨x, fun H hc => hx H hc.2⟩
+
+/-- Pointwise discharge for ANY unrestricted transcript `t` accepted by `verifyLinkF`:
+    either `UnrestrictedBinding p t` holds (yielding an explicit MSIS collision, and
+    identically `False` on Class I `NoRational`), OR `t` deterministically locates a
+    `HitLocation` oracle address `x` triggering `unrestrictedFlag`. -/
+theorem unrestricted_measured_path {X : Type} {N : Nat} [NeZero N]
+    (p : FsStatement) (d : ConeDesc) (fit : FitsF sf p N) (c : CodecF F X)
+    (parsed : decodeCone p.bytes = some d) (params : Parameters60 p)
+    (H : Oracle X N) (t : TranscriptF F) (ok : verifyLinkF sf c p fit H t) :
+    UnrestrictedBinding p t ∨ HitLocation sf p d fit c t := by
+  classical
+  obtain ⟨hLinkB, hVer⟩ := Bool.and_eq_true_iff.mp ok
+  have link : LinkedF sf c p fit H t := of_decide_eq_true hLinkB
+  have facts := unpack60 sf p d parsed t hVer
+  by_cases hno : NoRational p t.f.C
+  · right
+    by_cases hall : ∀ j, j < p.gp.tau → ColOpensVec p (2 * p.bOuter) (foldColImg p t.f.C (t.f.A j))
+    · refine ⟨c.addr t.gramInput, fun H' link' => ?_⟩
+      obtain ⟨tag, coin⟩ := link'.2.1
+      rw [tag, TranscriptF.gramInput, unrestrictedFlag]
+      rw [ite_eq_left hno]
+      change allRangeBool p.gp.tau (fun j =>
+        decide (ColOpensVec p (2 * p.bOuter) (foldColImg p t.f.C (draw p.folds fit.2.1 (H' (c.addr t.gramInput)) j)))) = true
+      rw [← coin]
+      exact (allRangeBool_eq_true_iff _ _).mpr fun j hj => decide_eq_true (hall j hj)
+    · have hmiss : ∃ j, j < p.gp.tau ∧ ¬ ColOpensVec p (2 * p.bOuter) (foldColImg p t.f.C (t.f.A j)) := by
+        apply Classical.byContradiction; intro h
+        exact hall fun j hj => Classical.byContradiction fun hne => h ⟨j, hj, hne⟩
+      refine ⟨c.addr t.outerInput, fun H' link' => ?_⟩
+      obtain ⟨tag, coin⟩ := link'.2.2.2.2
+      rw [tag, TranscriptF.outerInput, unrestrictedFlag]
+      rw [ite_eq_left hno, ite_eq_left hmiss]
+      change allRangeBool p.kOut (fun u =>
+        decide (ColOpensVec p p.bOuter (fun k => ip p.gp.tau (p.rhs t.f k) (draw p.outerCoins fit.2.2.2.2 (H' (c.addr t.outerInput)) u)))) = true
+      rw [← coin]
+      exact (allRangeBool_eq_true_iff _ _).mpr fun u hu => decide_eq_true ⟨t.Z u, facts.short u hu, facts.binds u hu⟩
+  · by_cases hf : HasFractional p t.f.C
+    · let a := fracColIdx p t.f.C
+      let w := fracWitness p t.f.C
+      by_cases hpass : PassRat p w.1 w.2 t.f.J
+      · right
+        refine ⟨c.addr (.projection t.f.C), fun H' link' => ?_⟩
+        obtain ⟨tag, coin⟩ := link'.1
+        rw [tag, unrestrictedFlag]
+        simp only [ite_eq_left hf, ← coin]
+        exact hpass
+      · by_cases haug : AugRationalAt p t.f.J (t.f.C a) (t.f.Y a)
+        · left
+          obtain ⟨ha, _, _, _, _, _, _, _, _⟩ := fracWitness_spec p params hf
+          exact .inr ⟨hf, hpass, facts.yBound a ha, haug⟩
+        · right
+          by_cases hall : ∀ j, j < p.gp.tau →
+              AugOpensVec p (2 * p.bOuter) t.f.J (foldColImg p t.f.C (t.f.A j)) (foldProjImg p t.f.Y (t.f.A j))
+          · refine ⟨c.addr t.gramInput, fun H' link' => ?_⟩
+            obtain ⟨tag, coin⟩ := link'.2.1
+            rw [tag, TranscriptF.gramInput, unrestrictedFlag]
+            have hcond : ¬ PassRat p w.1 w.2 t.f.J ∧ ¬ AugRationalAt p t.f.J (t.f.C a) (t.f.Y a) := ⟨hpass, haug⟩
+            rw [ite_eq_right hno, ite_eq_left hf, ite_eq_left hcond]
+            change allRangeBool p.gp.tau (fun j => decide (AugOpensVec p (2 * p.bOuter) t.f.J
+              (foldColImg p t.f.C (draw p.folds fit.2.1 (H' (c.addr t.gramInput)) j))
+              (foldProjImg p t.f.Y (draw p.folds fit.2.1 (H' (c.addr t.gramInput)) j)))) = true
+            rw [← coin]
+            exact (allRangeBool_eq_true_iff _ _).mpr fun j hj => decide_eq_true (hall j hj)
+          · have hmiss : ∃ j, j < p.gp.tau ∧
+                ¬ AugOpensVec p (2 * p.bOuter) t.f.J (foldColImg p t.f.C (t.f.A j)) (foldProjImg p t.f.Y (t.f.A j)) := by
+              apply Classical.byContradiction; intro h
+              exact hall fun j hj => Classical.byContradiction fun hne => h ⟨j, hj, hne⟩
+            refine ⟨c.addr t.outerInput, fun H' link' => ?_⟩
+            obtain ⟨tag, coin⟩ := link'.2.2.2.2
+            rw [tag, TranscriptF.outerInput, unrestrictedFlag]
+            have hcond : ¬ PassRat p w.1 w.2 t.f.J ∧ ¬ AugRationalAt p t.f.J (t.f.C a) (t.f.Y a) ∧
+                ∃ j, j < p.gp.tau ∧ ¬ AugOpensVec p (2 * p.bOuter) t.f.J (foldColImg p t.f.C (t.f.A j)) (foldProjImg p t.f.Y (t.f.A j)) :=
+              ⟨hpass, haug, hmiss⟩
+            rw [ite_eq_right hno, ite_eq_left hf, ite_eq_left hcond]
+            change allRangeBool p.kOut (fun u => decide (AugOpensVec p p.bOuter t.f.J
+              (fun k => ip p.gp.tau (p.rhs t.f k) (draw p.outerCoins fit.2.2.2.2 (H' (c.addr t.outerInput)) u))
+              (fun r => ip p.gp.tau (yRhs p t.f r) (draw p.outerCoins fit.2.2.2.2 (H' (c.addr t.outerInput)) u)))) = true
+            rw [← coin]
+            exact (allRangeBool_eq_true_iff _ _).mpr fun u hu =>
+              decide_eq_true ⟨t.Z u, facts.short u hu, facts.binds u hu, facts.projBinds u hu⟩
+    · have hi : AllIntegral p t.f.C := by
+        apply Classical.byContradiction; intro hnotInt
+        exact hf ⟨hnotInt, Classical.not_not.mp hno⟩
+      have hbits : t.D ∈ p.outerCoins := link.2.2.2.2.2.symm ▸ drawn_mem60 _ fit.2.2.2.2 _
+      have hexpShort (u : Nat) (hu : u < p.kOut) : Small p.gp.M (respBoundExt p) (expectedExt p t.f t.D u) := by
+        intro i hiM
+        refine Nat.le_trans ?_ (Nat.le_max_right _ _)
+        apply Split.sum_abs; intro j hj
+        rw [Int.natAbs_mul]
+        refine Nat.le_trans (Nat.mul_le_mul_left _ (binary60 hbits hu j hj)) ?_
+        rw [Nat.mul_one]
+        apply Split.sum_abs; intro a ha
+        rw [Int.natAbs_mul]
+        have hopen := (intRef_spec p params hi ha).1 i hiM
+        have halp := facts.alpha a ha j hj
+        have hmul := Nat.mul_le_mul hopen halp
+        simpa only [Nat.mul_comm (4 * p.bOuter)] using hmul
+      have hexpImg (u k : Nat) (hk : k < p.key.main.rows) :
+          (p.key.joint p.n).apply p.gp.M (expectedExt p t.f t.D u) k =
+            ip p.gp.tau (p.rhs t.f k) (t.D u) % (p.gp.q : Int) := by
+        unfold Key.apply expectedExt
+        rw [Leaf.mix_ip, show (p.key.joint p.n).q = p.gp.q from params.2.2.1]
+        apply Split.mod_sum; intro j _
+        rw [Leaf.mix_ip, Int.mul_emod, Int.mul_emod (p.rhs t.f k j)]
+        suffices (sumR p.gp.K fun a =>
+            ip p.gp.M ((p.key.joint p.n).A k) (p.packOpening (intRef p t.f.C) a) * t.f.A j a) %
+            (p.gp.q : Int) = p.rhs t.f k j % (p.gp.q : Int) by rw [this]
+        apply Split.mod_sum; intro a ha
+        have hbind := (intRef_spec p params hi ha).2 k (params.2.1 ▸ hk)
+        rw [Int.mul_emod, hbind, ← Int.mul_emod]
+      have hresp : (∀ u, u < p.kOut → ∀ i, i < p.gp.M → t.Z u i = expectedExt p t.f t.D u i) ∨
+          (∃ u, u < p.kOut ∧ Collision (p.key.joint p.n) p.gp.M (2 * respBoundExt p) (responseDiffExt p t u)) := by
+        by_cases hcol : ∃ u, u < p.kOut ∧ Collision (p.key.joint p.n) p.gp.M (2 * respBoundExt p) (responseDiffExt p t u)
+        · exact .inr hcol
+        left; intro u hu
+        have hsmZ : Small p.gp.M (respBoundExt p) (t.Z u) :=
+          fun i hiM => Nat.le_trans (facts.short u hu i hiM) (Nat.le_max_left _ _)
+        have hltQ : 2 * respBoundExt p < (p.key.joint p.n).q := by
+          rw [show (p.key.joint p.n).q = p.gp.q from params.2.2.1]
+          exact Nat.lt_of_le_of_lt (Nat.le_max_left _ _) params.2.2.2.2.2.2.2.2.2.2.2
+        refine (opening_unique_or_msis (k := p.key.joint p.n) hltQ hsmZ (hexpShort u hu) ?_).resolve_right
+          (fun hc => hcol ⟨u, hu, hc⟩)
+        intro k hk
+        rw [hexpImg u k hk]
+        unfold Key.apply
+        rw [show (p.key.joint p.n).q = p.gp.q from params.2.2.1]
+        exact facts.binds u hu k (params.2.1 ▸ hk)
+      rcases hresp with hAgree | hCol
+      · right
+        by_cases hBig : ∃ j, j < p.gp.tau ∧ ∃ i, i < p.gp.M ∧ ¬ (((leafF p d (intRef p) t.f).Z j i).natAbs ≤ 2 * p.bOuter)
+        · refine ⟨c.addr t.outerInput, fun H' link' => ?_⟩
+          obtain ⟨tag, coin⟩ := link'.2.2.2.2
+          rw [tag, TranscriptF.outerInput, unrestrictedFlag]
+          rw [ite_eq_right hno, ite_eq_right hf, ite_eq_left hi, dite_eq_left hBig]
+          let iStar := hBig.choose_spec.2.choose
+          have hiStar : iStar < p.gp.M := hBig.choose_spec.2.choose_spec.1
+          change allRangeBool p.kOut (fun u =>
+            decide ((ip p.gp.tau (fun j => (leafF p d (intRef p) t.f).Z j iStar)
+              (draw p.outerCoins fit.2.2.2.2 (H' (c.addr t.outerInput)) u)).natAbs ≤ p.bOuter)) = true
+          rw [← coin]
+          apply (allRangeBool_eq_true_iff _ _).mpr; intro u hu
+          have heq : ip p.gp.tau (fun j => (leafF p d (intRef p) t.f).Z j iStar) (t.D u) = t.Z u iStar := by
+            rw [hAgree u hu iStar hiStar]
+            unfold expectedExt Leaf.mix Split.fold ip leafF FsStatement.anchor Anchor.leaf
+            apply sumR_congr_ext; intro j _; rfl
+          rw [heq]; exact decide_eq_true (facts.short u hu iStar hiStar)
+        · have hSmallZ : ∀ j, j < p.gp.tau → Small p.gp.M (2 * p.bOuter) ((leafF p d (intRef p) t.f).Z j) := by
+            intro j hj i hiM
+            exact Classical.byContradiction fun hgt => hBig ⟨j, hj, i, hiM, hgt⟩
+          by_cases hBad : BadRowF sf p d (intRef p) t.f t.rs t.post
+          · have hkilled : p.outerTest hBad.choose t.D := by
+              obtain ⟨w, y, row, eq⟩ := hBad.choose_spec.1
+              rw [eq, FsStatement.outerTest, allRangeBool_eq_true_iff]
+              intro u hu
+              have lin := facts.rows u hu _ _ row
+              have same : ip p.gp.M w (t.Z u) = ip p.gp.M w (expectedExt p t.f t.D u) :=
+                sumR_congr_ext _ _ _ fun i hiM => congrArg (w i * ·) (hAgree u hu i hiM)
+              rw [same, expectedExt, Leaf.mix_ip] at lin
+              apply decide_eq_true
+              rw [Leaf.Instance.ip_swap]
+              simp only [ip, FsStatement.errorRow, Int.sub_mul, sumR_sub_ext, Int.sub_eq_zero]
+              exact lin
+            refine ⟨c.addr t.outerInput, fun H' link' => ?_⟩
+            obtain ⟨tag, coin⟩ := link'.2.2.2.2
+            rw [tag, TranscriptF.outerInput, unrestrictedFlag]
+            have hpts : pointsF (historyF [] t.strategy t.rs) = t.rs := by
+              rw [historyF_points]; rfl
+            rw [ite_eq_right hno, ite_eq_right hf, ite_eq_left hi, dite_eq_right hBig]
+            simp only [hpts, dite_eq_left hBad]
+            change p.outerTest hBad.choose (draw p.outerCoins fit.2.2.2.2 (H' (c.addr t.outerInput))) = true
+            rw [← coin]
+            exact hkilled
+          · have hEqRow (w y : Vec) (row : RowF sf p d t.f t.rs t.post w y) (j : Nat) (hj : j < p.gp.tau) :
+                ip p.gp.M w ((leafF p d (intRef p) t.f).Z j) = y j :=
+              Int.sub_eq_zero.mp (Classical.byContradiction fun ne => hBad ⟨_, ⟨_, _, row, rfl⟩, j, hj, ne⟩)
+            by_cases hNz : nonzeroF p.gp.tau (embedMatF sf p d (intRef p) t.f)
+            · by_cases hZero : contractF p.gp.tau (embedMatF sf p d (intRef p) t.f) t.b = 0
+              · refine ⟨c.addr (.mixer t.f), fun H' link' => ?_⟩
+                obtain ⟨tag, coin⟩ := link'.2.2.1
+                rw [tag, unrestrictedFlag]
+                simp only [ite_eq_left hi, ite_eq_left hNz, ← coin]
+                exact decide_eq_true hZero
+              · let l := fun i => t.b.1.getD i 0
+                let r := fun i => t.b.2.getD i 0
+                have hterm (u : Nat → F) :
+                    mle (tableF sf p d (intRef p) t.f u) t.rs = terminalF sf p d t.f t.rs t.post u :=
+                  terminalF_eq_mle sf p d (intRef p) t.f t.rs t.post facts.len
+                    (fun k hk j hj => hEqRow _ _ (.transpose k hk) j hj) u
+                have hpass : passes (claimF sf p t.f l r) t.strategy
+                    (tableF sf p d (intRef p) t.f l) (tableF sf p d (intRef p) t.f r) t.rs := by
+                  rw [passes, hterm l, hterm r]; exact facts.sc
+                have hgap : claimF sf p t.f l r -
+                    Spliff.inner t.rs.length (tableF sf p d (intRef p) t.f l) (tableF sf p d (intRef p) t.f r) ≠ 0 := by
+                  rw [facts.len]
+                  have hc := contraction_identityF sf p d (intRef p) t.f t.b
+                  grind only
+                obtain ⟨x, hx⟩ := round_markF sf p d fit c t.f hi t.b [] t.strategy t.rs _
+                  (by simp [facts.len]) _ _ rfl rfl hgap hpass
+                exact ⟨x, fun H' link' => hx H' link'.2.2.2.1⟩
+            · have hv68 : ((p.anchor d (intRef p) t.f.C).leaf t.f.G t.f.A).checkV6AndPorts = true := by
+                rw [Leaf.PerColInstance.checkV6AndPorts, Bool.and_eq_true, allBelow_iff, allBelow_iff]
+                constructor
+                · intro j hj
+                  apply decide_eq_true
+                  have lin := hEqRow _ _ .linear j hj
+                  rw [FsStatement.ell_eq] at lin
+                  change sumR (2 ^ p.m) (fun r => ip p.gp.M (paddedConeLinearOp d p.shared r)
+                    ((leafF p d (intRef p) t.f).Z j) +
+                    sumR p.gp.K (fun i => coneConstVec d p.shared r * t.f.A j i)) = p.diag t.f j
+                  rw [sumR_add_ext, lin]
+                  exact Int.sub_add_cancel _ _
+                · intro r hr
+                  exact allBelow_iff.mpr fun j hj => decide_eq_true (hEqRow _ _ (.publicPort r hr) j hj)
+              have hnw := safe60 sf p d (intRef p) params t facts hSmallZ
+              have hclr : Cleared60 sf p d (intRef p) t.f.C t.f.G t.f.A :=
+                ⟨facts.symm, hv68, hnw, hNz⟩
+              refine ⟨c.addr t.gramInput, fun H' link' => ?_⟩
+              obtain ⟨tag, coin⟩ := link'.2.1
+              rw [tag, TranscriptF.gramInput, unrestrictedFlag]
+              rw [ite_eq_right hno, ite_eq_right hf]
+              change decide (AllIntegral p t.f.C ∧
+                Cleared60 sf p d (intRef p) t.f.C t.f.G (draw p.folds fit.2.1 (H' (c.addr t.gramInput)))) = true
+              rw [← coin]
+              exact decide_eq_true ⟨hi, hclr⟩
+      · left; exact .inl ⟨hi, hCol⟩
+
+open Classical in
+noncomputable def ConcreteSplf60Game.unrestrictedBindingProb {W X : Type}
+    [Register W] [Register X] [DecidableEq X] {N : Nat} [NeZero N]
+    (G : ConcreteSplf60Game F W X sf N) : Rat :=
+  winProb G.A (fun _ s => decide (UnrestrictedBinding G.statement (G.output s)))
+
+open Classical in
+noncomputable def ConcreteSplf60Game.hitAddr {W X : Type} [Register W] [Register X]
+    {N : Nat} [NeZero N] (G : ConcreteSplf60Game F W X sf N) (d : ConeDesc) (s : Basis W X N) : X :=
+  if h : HitLocation sf G.statement d G.fit G.codec (G.output s) then h.choose else s.2.1
+
+/-- **Unrestricted `SPLF60` (`P60 = 2^60 - 399`, `Slot8` / `E4`) Adaptive QROM Soundness Theorem**:
+    Closes `lean-b.md` Findings `F1`, `F2`, and `F3`:
+    Holds for **EVERY** `Q`-query quantum adversary `G` with **NO `ValidSender`**, **NO `KeepsCommitment`**,
+    **NO collapsing-game cut**, and **NO unbounded `simulatorProb`**!
+    The `¬ ∃ o, Opens C o` branch is completely discharged via two-layer outer/Gram extraction:
+    - Every accepting output either triggers `UnrestrictedBinding` (which yields an explicit MSIS
+      `Collision` witness of radius `msisRadius60 p`, and is identically `False` on Class I
+      `NoRational` commitments!), OR hits `unrestrictedFlag` (bounded by `(Q + 1)^2 * (2 * fullRate60)`
+      via Zhandry's compressed-oracle bound). -/
+theorem splf60_unrestricted_adaptive_qrom_soundness {W X : Type}
+    [Register W] [Register X] [DecidableEq X] {N : Nat} [NeZero N]
+    (G : ConcreteSplf60Game F W X sf N) (d : ConeDesc)
+    (parsed : decodeCone G.statement.bytes = some d)
+    (params : Parameters60 G.statement)
+    (bad : FalseStatementUnbounded G.statement d) :
+    let Q : Rat := G.A.steps.length
+    (∀ s, UnrestrictedBinding G.statement (G.output s) →
+      ∃ z, Collision (G.statement.key.joint G.statement.n) G.statement.gp.M (msisRadius60 G.statement) z) ∧
+    (∀ s, NoRational G.statement (G.output s).f.C → ¬ UnrestrictedBinding G.statement (G.output s)) ∧
+    G.chance ≤ G.unrestrictedBindingProb + (Q + 1) ^ 2 * (2 * fullRate60 sf G.statement) := by
+  classical
+  intro Q
+  refine ⟨fun s hb => unrestrictedBinding_implies_collision G.statement params (G.output s) hb,
+    fun s hno => unrestrictedBinding_false_of_noRational G.statement params.2.2.2.2.2.2.1 (G.output s) hno, ?_⟩
+  let hitEv : Oracle X N → Basis W X N → Bool := fun H s =>
+    unrestrictedFlag sf G.statement d G.fit
+      (G.codec.read (ConcreteSplf60Game.hitAddr sf G d s)) (H (ConcreteSplf60Game.hitAddr sf G d s))
+  have hComp := zhandry_compressed_oracle_rbr_true_qrom_bound G.A
+    (fun x => unrestrictedFlag sf G.statement d G.fit (G.codec.read x))
+    (unrestrictedFlag_sparse sf G.statement d G.fit G.codec params bad) (ConcreteSplf60Game.hitAddr sf G d)
+  have hUnion : winProb G.A (fun H s =>
+      decide (UnrestrictedBinding G.statement (G.output s)) || hitEv H s) ≤
+      G.unrestrictedBindingProb + winProb G.A hitEv :=
+    event_union G.A (fun _ _ => Bool.or_eq_true_iff.mp)
+  refine Rat.le_trans (event_mono G.A ?_) (Rat.le_trans hUnion (Rat.add_le_add_left.mpr hComp))
+  intro H s hwin
+  apply Bool.or_eq_true_iff.mpr
+  rcases unrestricted_measured_path sf G.statement d G.fit G.codec parsed params H (G.output s) hwin with
+    hBind | hHit
+  · exact .inl (decide_eq_true hBind)
+  · right
+    simp only [hitEv, ConcreteSplf60Game.hitAddr, hHit, ↓reduceDIte]
+    exact hHit.choose_spec H (of_decide_eq_true (Bool.and_eq_true_iff.mp hwin).1)
+
+/-- Corollary directly refuting `lean-b.md` F1's non-openable commitment counterexample
+    (`C := fun _ _ => 1` under a key with no short opening): on ANY `Q`-query quantum
+    adversary whose outputs lie in `NoRational`, `unrestrictedBindingProb = 0` identically
+    and soundness is purely information-theoretic `≤ 2(Q + 1)^2 * fullRate60`! -/
+theorem splf60_no_rational_opening_pure_statistical {W X : Type}
+    [Register W] [Register X] [DecidableEq X] {N : Nat} [NeZero N]
+    (G : ConcreteSplf60Game F W X sf N) (d : ConeDesc)
+    (parsed : decodeCone G.statement.bytes = some d)
+    (params : Parameters60 G.statement)
+    (bad : FalseStatementUnbounded G.statement d)
+    (noOpen : ∀ s, NoRational G.statement (G.output s).f.C) :
+    let Q : Rat := G.A.steps.length
+    G.unrestrictedBindingProb = 0 ∧
+    G.chance ≤ (Q + 1) ^ 2 * (2 * fullRate60 sf G.statement) := by
+  classical
+  have hMain := splf60_unrestricted_adaptive_qrom_soundness sf G d parsed params bad
+  have hZero : G.unrestrictedBindingProb = 0 := by
+    unfold ConcreteSplf60Game.unrestrictedBindingProb winProb normSqOn
+    have hf (s : Basis W X N) : decide (UnrestrictedBinding G.statement (G.output s)) = false :=
+      Bool.eq_false_iff.mpr (fun h => hMain.2.1 s (noOpen s) (of_decide_eq_true h))
+    simp only [hf, Bool.false_eq_true, ↓reduceIte, rsum_const, Rat.mul_zero, avg_const Quantum.opos]
+  refine ⟨hZero, ?_⟩
+  simpa only [hZero, Rat.zero_add] using hMain.2.2
+
+/-- **Collapsing-Game `SPLF60` (`Slot8` / `E4`) Adaptive QROM Soundness Theorem**:
+    Direct `SPLF60` upgrade of `spliff_bona_fide_adaptive_qrom_soundness` for any
+    `UnruhCollapsingGame` (requires NO `ValidSender` either!). -/
+theorem splf60_collapsing_adaptive_qrom_soundness {W X : Type} {D : Nat}
+    [Register W] [Register X] [DecidableEq X] {N : Nat} [NeZero N] [NeZero D]
+    (p : FsStatement) (d : ConeDesc) (parsed : decodeCone p.bytes = some d)
+    (params : Parameters60 p) (bad : FalseStatementUnbounded p d)
+    (c : CodecF F X) (fit : FitsF sf p N)
+    (U : UnruhCollapsingGame W X N D) (out : Basis W X N → TranscriptF F) :
+    let real : ConcreteSplf60Game F W X sf N := ⟨p, fit, c, U.A, out⟩
+    let measured : ConcreteSplf60Game F (Fin D × W) X sf N := ⟨p, fit, c, U.measured, fun s => out (forget s)⟩
+    let Q : Rat := U.A.steps.length
+    real.chance ≤ U.collapsingAdv real.win +
+      (measured.unrestrictedBindingProb + (Q + 1) ^ 2 * (2 * fullRate60 sf p)) := by
+  intro real measured Q
+  have h1 := (U.shift real.win).1
+  have h2 := (splf60_unrestricted_adaptive_qrom_soundness sf measured d parsed params bad).2.2
+  rw [show measured.A.steps.length = U.A.steps.length from U.same_queries] at h2
+  exact Rat.le_trans h1 (Rat.add_le_add_left.mpr h2)
+
+end Protocol
+
+/-! ### Explicit Concrete Instantiations & Kernel-Checked `Q = 2^64` Security Certificates -/
+
+/-- Specialized Unrestricted `SPLF60` Adaptive QROM Soundness for **degree-8 `Slot8` (`|Slot8| = P60^8`)**. -/
+theorem splf60_slot8_unrestricted_adaptive_qrom_soundness {W X : Type}
+    [Register W] [Register X] [DecidableEq X] {N : Nat} [NeZero N]
+    (G : ConcreteSplf60Game Slot.E W X slot8Field N) (d : ConeDesc)
+    (parsed : decodeCone G.statement.bytes = some d)
+    (params : Parameters60 G.statement)
+    (bad : FalseStatementUnbounded G.statement d) :
+    let Q : Rat := G.A.steps.length
+    G.chance ≤ G.unrestrictedBindingProb + (Q + 1) ^ 2 * (2 * fullRate60 slot8Field G.statement) :=
+  (splf60_unrestricted_adaptive_qrom_soundness slot8Field G d parsed params bad).2.2
+
+/-- Specialized Unrestricted `SPLF60` Adaptive QROM Soundness for **degree-4 `E4` (`|E4| = P60^4`)**. -/
+theorem splf60_e4_unrestricted_adaptive_qrom_soundness {W X : Type}
+    [Register W] [Register X] [DecidableEq X] {N : Nat} [NeZero N]
+    (G : ConcreteSplf60Game Slot.E4 W X e4Field N) (d : ConeDesc)
+    (parsed : decodeCone G.statement.bytes = some d)
+    (params : Parameters60 G.statement)
+    (bad : FalseStatementUnbounded G.statement d) :
+    let Q : Rat := G.A.steps.length
+    G.chance ≤ G.unrestrictedBindingProb + (Q + 1) ^ 2 * (2 * fullRate60 e4Field G.statement) :=
+  (splf60_unrestricted_adaptive_qrom_soundness e4Field G d parsed params bad).2.2
+
+section NumericCerts
+set_option exponentiation.threshold 2048
+set_option maxRecDepth 16384
+
+private theorem scRate60_lt_twoNeg {F : Type} [Lean.Grind.CommRing F] [DecidableEq F] [Domain F]
+    (sf : Splf60Field F) (L factor exp : Nat) (hL : sf.coins.length = L)
+    (h : (factor * 3) * 2 ^ exp < 1 * L) :
+    ((factor : Nat) : Frac) * scRate60 sf < Frac.twoNeg exp := by
+  rw [Frac.lt_def]
+  change (factor * 3) * 2 ^ exp < 1 * (1 * sf.coins.length)
+  rw [Nat.one_mul, hL]
+  exact h
+
+/-- **Kernel-Checked `Q = 2^64` `Slot8` Sumcheck/Mixer Loss `< 2^{-348} << 2^{-128}`**:
+    Directly resolves `lean-b.md` Finding `F2`: whereas legacy `Fp3` (`p = 2^61 - 1`) broke
+    above `Q = 2^26.2`, `SPLF60` `Slot8` (`|Slot8| = P60^8 ≈ 2^480`) keeps the quadratic
+    compressed-oracle sumcheck loss below `2^{-348}` (more than 220 bits better than `2^{-128}`!)
+    even at **`Q = 2^64` quantum random-oracle queries**! -/
+theorem splf60_slot8_q64_sumcheck_tail_lt_2neg348 :
+    let Q : Nat := 2 ^ 64
+    let scLoss : Frac := ((2 * (Q + 1) * (Q + 1) : Nat) : Frac) * scRate60 slot8Field
+    scLoss < Frac.twoNeg 348 ∧ scLoss < Frac.twoNeg 128 := by
+  have h1 : (2 * (Spliff.PaperProofs.fastPowNat 2 7 64 + 1) *
+      (Spliff.PaperProofs.fastPowNat 2 7 64 + 1) * 3) * Spliff.PaperProofs.fastPowNat 2 9 348 <
+      1 * Spliff.PaperProofs.fastPowNat P60 4 8 := by decide +kernel
+  have h2 : (2 * (Spliff.PaperProofs.fastPowNat 2 7 64 + 1) *
+      (Spliff.PaperProofs.fastPowNat 2 7 64 + 1) * 3) * Spliff.PaperProofs.fastPowNat 2 8 128 <
+      1 * Spliff.PaperProofs.fastPowNat P60 4 8 := by decide +kernel
+  rw [Spliff.PaperProofs.fastPowNat_eq 2 7 64 (by decide),
+      Spliff.PaperProofs.fastPowNat_eq 2 9 348 (by decide),
+      Spliff.PaperProofs.fastPowNat_eq P60 4 8 (by decide)] at h1
+  rw [Spliff.PaperProofs.fastPowNat_eq 2 7 64 (by decide),
+      Spliff.PaperProofs.fastPowNat_eq 2 8 128 (by decide),
+      Spliff.PaperProofs.fastPowNat_eq P60 4 8 (by decide)] at h2
+  exact ⟨scRate60_lt_twoNeg slot8Field (P60 ^ 8) _ 348 slot8Coins_spec.2 h1,
+    scRate60_lt_twoNeg slot8Field (P60 ^ 8) _ 128 slot8Coins_spec.2 h2⟩
+
+/-- **Kernel-Checked `Q = 2^54` `E4` Sumcheck/Mixer Loss `< 2^{-128}`** (`|E4| = P60^4 ≈ 2^240`). -/
+theorem splf60_e4_q54_sumcheck_tail_lt_2neg128 :
+    let Q : Nat := 2 ^ 54
+    let scLoss : Frac := ((2 * (Q + 1) * (Q + 1) : Nat) : Frac) * scRate60 e4Field
+    scLoss < Frac.twoNeg 128 := by
+  have h1 : (2 * (Spliff.PaperProofs.fastPowNat 2 6 54 + 1) *
+      (Spliff.PaperProofs.fastPowNat 2 6 54 + 1) * 3) * Spliff.PaperProofs.fastPowNat 2 8 128 <
+      1 * Spliff.PaperProofs.fastPowNat P60 3 4 := by decide +kernel
+  rw [Spliff.PaperProofs.fastPowNat_eq 2 6 54 (by decide),
+      Spliff.PaperProofs.fastPowNat_eq 2 8 128 (by decide),
+      Spliff.PaperProofs.fastPowNat_eq P60 3 4 (by decide)] at h1
+  exact scRate60_lt_twoNeg e4Field (P60 ^ 4) _ 128 e4Coins_spec.2 h1
+
+/-- **Kernel-Checked `Q = 2^64` `SPLF60` (`Slot8`) Tail, Projection & Full QROM Rate `< 2^{-128}`**:
+    At **`Q = 2^64` quantum random-oracle queries**, certifies all four components of `fullRate60`
+    simultaneously under `2 * (Q + 1)^2 * r < 2^{-128}`:
+    1. `Slot8` sumcheck/mixer loss `< 2^{-348} < 2^{-128}`,
+    2. `Bin_1` projection clearing loss at `K = 1024, R = 280` (and `R = 1024`) `< 2^{-128}`,
+    3. Outer `{0, 1}` extraction/tail loss at `kOut = 260` `< 2^{-128}`,
+    4. Gram fold loss at `B_α = 127` (`|S| = 255`), `τ = 33` `< 2^{-128}`. -/
+theorem splf60_slot8_q64_full_qrom_loss_lt_2neg128 :
+    let Q : Nat := 2 ^ 64
+    let factor : Frac := ((2 * (Q + 1) * (Q + 1) : Nat) : Frac)
+    factor * scRate60 slot8Field < Frac.twoNeg 128 ∧
+    factor * Frac.ofDiv 1024 (2 ^ 280) < Frac.twoNeg 128 ∧
+    factor * Frac.twoNeg 260 < Frac.twoNeg 128 ∧
+    factor * epsGramExact 255 33 < Frac.twoNeg 128 := by
+  refine ⟨splf60_slot8_q64_sumcheck_tail_lt_2neg348.2, ?_, ?_, ?_⟩
+  · have h : (2 * (Spliff.PaperProofs.fastPowNat 2 7 64 + 1) *
+        (Spliff.PaperProofs.fastPowNat 2 7 64 + 1) * 1024) * Spliff.PaperProofs.fastPowNat 2 8 128 <
+        1 * (1 * Spliff.PaperProofs.fastPowNat 2 9 280) := by decide +kernel
+    rw [Spliff.PaperProofs.fastPowNat_eq 2 7 64 (by decide),
+        Spliff.PaperProofs.fastPowNat_eq 2 8 128 (by decide),
+        Spliff.PaperProofs.fastPowNat_eq 2 9 280 (by decide)] at h
+    have hpos : 0 < 2 ^ 280 := Nat.pow_pos (by decide)
+    simp only [Frac.ofDiv, hpos, ↓reduceDIte, Frac.lt_def, Frac.twoNeg]
+    exact h
+  · have h : (2 * (Spliff.PaperProofs.fastPowNat 2 7 64 + 1) *
+        (Spliff.PaperProofs.fastPowNat 2 7 64 + 1) * 1) * Spliff.PaperProofs.fastPowNat 2 8 128 <
+        1 * (1 * Spliff.PaperProofs.fastPowNat 2 9 260) := by decide +kernel
+    rw [Spliff.PaperProofs.fastPowNat_eq 2 7 64 (by decide),
+        Spliff.PaperProofs.fastPowNat_eq 2 8 128 (by decide),
+        Spliff.PaperProofs.fastPowNat_eq 2 9 260 (by decide)] at h
+    exact h
+  · have h : (2 * (Spliff.PaperProofs.fastPowNat 2 7 64 + 1) *
+        (Spliff.PaperProofs.fastPowNat 2 7 64 + 1) *
+        ((255 - 1) + 2 * 255 * (Spliff.PaperProofs.fastPowNat 255 6 33 - 1))) *
+        Spliff.PaperProofs.fastPowNat 2 8 128 <
+        1 * (1 * ((255 - 1) * Spliff.PaperProofs.fastPowNat 255 7 66)) := by decide +kernel
+    rw [Spliff.PaperProofs.fastPowNat_eq 2 7 64 (by decide),
+        Spliff.PaperProofs.fastPowNat_eq 2 8 128 (by decide),
+        Spliff.PaperProofs.fastPowNat_eq 255 6 33 (by decide),
+        Spliff.PaperProofs.fastPowNat_eq 255 7 66 (by decide)] at h
+    have hpos : 0 < (255 - 1) * 255 ^ (2 * 33) := Nat.mul_pos (by decide) (Nat.pow_pos (by decide))
+    simp only [epsGramExact, Frac.ofDiv, hpos, ↓reduceDIte, Frac.lt_def, Frac.twoNeg]
+    exact h
+
+/-- **Kernel-Checked `SPLF60` `Q = 2^64` `Rat` Evaluation for `fullRate60`**:
+    Connects the exact `Rat` expression `((Q : Rat) + 1)^2 * (2 * fullRate60 slot8Field p) < 1 / 2^128`
+    directly to `splf60_slot8_unrestricted_adaptive_qrom_soundness`! -/
+theorem splf60_slot8_q64_rat_bound_lt_2neg128 (p : FsStatement)
+    (hK : p.gp.K = 1024) (hR : p.gp.nProj = 280)
+    (hB : p.gp.bAlpha.toNat = 127) (hTau : p.gp.tau = 33) (hOut : p.kOut = 260) :
+    (((2 ^ 64 : Nat) : Rat) + 1) ^ 2 * (2 * fullRate60 slot8Field p) <
+      value (Frac.twoNeg 128) := by
+  have hlt (a b : Frac) (h : a < b) : value a < value b := by
+    have ha := Rat.natCast_pos.mpr a.pos
+    have hb := Rat.natCast_pos.mpr b.pos
+    apply Rat.lt_of_mul_lt_mul_right _ (Rat.le_of_lt (Rat.mul_pos ha hb))
+    unfold value
+    rw [← Rat.mul_assoc, Rat.div_mul_cancel (Rat.ne_of_gt ha),
+      Rat.mul_comm (a.den : Rat), ← Rat.mul_assoc, Rat.div_mul_cancel (Rat.ne_of_gt hb),
+      ← Rat.natCast_mul, ← Rat.natCast_mul]
+    exact Rat.natCast_lt_natCast.mpr h
+  have hfac (r : Frac) :
+      (((2 ^ 64 : Nat) : Rat) + 1) ^ 2 * (2 * value r) =
+      value ((((2 * (2 ^ 64 + 1) * (2 ^ 64 + 1) : Nat) : Frac) * r)) := by
+    unfold value
+    change (((2 ^ 64 : Nat) : Rat) + 1) ^ 2 * (2 * ((r.num : Rat) / (r.den : Rat))) =
+      (((2 * (2 ^ 64 + 1) * (2 ^ 64 + 1) * r.num : Nat) : Rat) / ((1 * r.den : Nat) : Rat))
+    rw [Nat.one_mul, Rat.natCast_mul, Rat.natCast_mul, Rat.natCast_mul, Rat.natCast_add,
+      Rat.natCast_ofNat, Rat.natCast_ofNat, Rat.pow_succ, Rat.pow_one, Rat.div_def, Rat.div_def]
+    grind only
+  obtain ⟨hSc, hBin, hOutB, hGram⟩ := splf60_slot8_q64_full_qrom_loss_lt_2neg128
+  have h1 : (((2 ^ 64 : Nat) : Rat) + 1) ^ 2 * (2 * value (scRate60 slot8Field)) < value (Frac.twoNeg 128) := by
+    rw [hfac]; exact hlt _ _ hSc
+  have h2 : (((2 ^ 64 : Nat) : Rat) + 1) ^ 2 * (2 * value (binRate60 p)) < value (Frac.twoNeg 128) := by
+    have hbEq : value (binRate60 p) = value (Frac.ofDiv 1024 (2 ^ 280)) := by
+      have hpos : 0 < 2 ^ 280 := Nat.pow_pos (by decide)
+      unfold value binRate60 Frac.ofDiv
+      simp only [hpos, ↓reduceDIte]
+      change (p.gp.K : Rat) / ((2 ^ p.gp.nProj : Nat) : Rat) = (1024 : Rat) / ((2 ^ 280 : Nat) : Rat)
+      rw [hK, hR]
+      rfl
+    rw [hbEq, hfac]; exact hlt _ _ hBin
+  have h3 : (((2 ^ 64 : Nat) : Rat) + 1) ^ 2 * (2 * value (Frac.twoNeg p.kOut)) < value (Frac.twoNeg 128) := by
+    rw [hOut, hfac]; exact hlt _ _ hOutB
+  have h4 : (((2 ^ 64 : Nat) : Rat) + 1) ^ 2 * (2 * value p.gramRate) < value (Frac.twoNeg 128) := by
+    have hgEq : p.gramRate = epsGramExact 255 33 := by
+      unfold FsStatement.gramRate; rw [hB, hTau]
+    rw [hgEq, hfac]; exact hlt _ _ hGram
+  have hMulMax (a b : Rat)
+      (ha : (((2 ^ 64 : Nat) : Rat) + 1) ^ 2 * (2 * a) < value (Frac.twoNeg 128))
+      (hb : (((2 ^ 64 : Nat) : Rat) + 1) ^ 2 * (2 * b) < value (Frac.twoNeg 128)) :
+      (((2 ^ 64 : Nat) : Rat) + 1) ^ 2 * (2 * Anchor.larger a b) < value (Frac.twoNeg 128) := by
+    unfold Anchor.larger; split <;> assumption
+  exact hMulMax _ _ h2 (hMulMax _ _ h4 (hMulMax _ _ h1 h3))
+
+end NumericCerts
+
+end Splf60
+
 end Spliff.AdaptiveQrom
+
+open PositiveConeGram.AxiomAudit in
+#assert_std_axioms
+  Spliff.AdaptiveQrom.spliff_bona_fide_adaptive_qrom_soundness
+  Spliff.AdaptiveQrom.two_sided_rotation_linear_loss_bound
+  Spliff.AdaptiveQrom.OneHot.selected_columns
+  Spliff.AdaptiveQrom.chen_sparse_onehot_hash_collapsing_interface
+  Spliff.AdaptiveQrom.Splf60.e4Coins_spec
+  Spliff.AdaptiveQrom.Splf60.slot8Coins_spec
+  Spliff.AdaptiveQrom.Splf60.binary_exclusive_mat_count_le
+  Spliff.AdaptiveQrom.Splf60.alphabet_unique_mat_count_le
+  Spliff.AdaptiveQrom.Splf60.unrestrictedBinding_implies_collision
+  Spliff.AdaptiveQrom.Splf60.unrestrictedBinding_false_of_noRational
+  Spliff.AdaptiveQrom.Splf60.unrestrictedFlag_sparse
+  Spliff.AdaptiveQrom.Splf60.unrestricted_measured_path
+  Spliff.AdaptiveQrom.Splf60.splf60_unrestricted_adaptive_qrom_soundness
+  Spliff.AdaptiveQrom.Splf60.splf60_no_rational_opening_pure_statistical
+  Spliff.AdaptiveQrom.Splf60.splf60_collapsing_adaptive_qrom_soundness
+  Spliff.AdaptiveQrom.Splf60.splf60_slot8_unrestricted_adaptive_qrom_soundness
+  Spliff.AdaptiveQrom.Splf60.splf60_e4_unrestricted_adaptive_qrom_soundness
+  Spliff.AdaptiveQrom.Splf60.splf60_slot8_q64_sumcheck_tail_lt_2neg348
+  Spliff.AdaptiveQrom.Splf60.splf60_e4_q54_sumcheck_tail_lt_2neg128
+  Spliff.AdaptiveQrom.Splf60.splf60_slot8_q64_full_qrom_loss_lt_2neg128
+  Spliff.AdaptiveQrom.Splf60.splf60_slot8_q64_rat_bound_lt_2neg128

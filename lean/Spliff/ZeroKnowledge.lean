@@ -6,31 +6,37 @@ import PositiveConeGram.Gadgets
 /-!
 # SPLIFF hiding, simulation, and PM60 masks
 
-1. **Libra Univariate-Sum Masking over `Fp3` (`libra_sumcheck_witness_indistinguishable` &
-   `libra_simulator_exact_bijection`)**:
-   Masks a `d`-round quadratic sumcheck over `Fp3` with the degree-2 separable polynomial
-   `R(X_0, …, X_{d-1}) = ∑_{k < d} (c_k + b_k X_k + a_k X_k^2)`.
-   - Proves exact sumcheck round-sum consistency of the hypercube-marginalized round quadratics
-     `libraRoundQuad d mask rs k` (`libraRoundQuad_round0_sum`, `libraRoundQuad_step_sum`,
-     `libraRoundQuad_terminal`).
-   - Constructs an **explicit two-sided bijection** `shiftLibraMask d wit₀ wit₁` on `(Quad Fp3)^d`
-     mapping the mask coins under witness `wit₀` to mask coins producing the **exact same transcript**
-     under any other witness `wit₁` (including the all-zero witness used by the witness-free
-     simulator `simLibraSumcheck`!), proving **exact statistical distance `0`** (zero Hamming-weight
-     or Gram-overlap `G_{a,b}` leakage!).
+## The shipped protocol (PM60)
 
-2. **Homomorphic MLWE Commitment Blinding Compatibility (`blindedCom_fold_homomorphic` &
-   `mlwe_uniform_pad_bijection`)**:
-   - Proves `Com(w; r) = (A w + A_blind r) mod q` is additively homomorphic across `INT8` Gram
-     folding (`Z = W α`, `R' = R_blind α`), preserving `(V4)` with folded randomness `R'`.
-   - Proves that under the MLWE game hop replacing `A_blind s + e mod q` with uniform `u ∈ ℤ_q^n`,
-     the blinded commitment / outer-root payload `(A w + u) mod q` is an exact witness-independent
-     bijection on `[0, q)^n` (`OnePreimage`) for the modeled pad.
+1. **Whiteout lifts and the mod-4 sampler** (`whiteout_mod4_challenge_unit_in_R60`,
+   `whiteout_mod4_irs_zero_tv_simulation`). Bounded lifts give units. The 64 mass
+   transfers of `Lines.step` compose to `ρ^64` times the target law: a field
+   identity. Its reading as a sub-Markov chain, the constant acceptance mass and
+   the transfer to the fixed-point sampler of
+   `crates/spliff-prover/src/terminal.rs` are in `Spliff.ConfidenceTheorems`.
+2. **Mask limbs** (`V4.stat_limb_sum_exactly_uniform`,
+   `V4.compact_limb_sum_exactly_uniform`, `linear_tie_limb_mask_hides_nonconstant`).
+   Each four-limb group that `uniform_groups` writes has a sum that is exactly
+   uniform modulo `P60`, so the 63 non-constant coefficients of a tie ring are a
+   one-time pad of the witness part.
+3. **Statistical tags** (`V4.pm60_statistical_hiding`). The root alone is the hash
+   and the tie rings are leakage: given the ties, (key, root) is within `2^-128`
+   of (key, uniform), under a collision law for the key family that is a
+   hypothesis here.
+4. **Libra masking of the direct sumcheck**
+   (`LibraSlot.masked_sumcheck_pad_bijection`,
+   `LibraSlot.masked_sumcheck_exact_zero_knowledge`). For fixed challenges the pads
+   and the transcript of `crates/spliff-prover/src/sumcheck.rs::prove_masked`
+   determine each other, for every witness.
 
-3. **PM60**. Whiteout's bounded lifts give units, and the one-dimensional
-   mass transfers compose to its accepted joint law. The linear tie uses
-   an independent uniform tail. The V4 leftover-hash argument counts CRT
-   projection fibres and makes the key-family collision law explicit.
+## An earlier design (sections 1 to 7)
+
+Sections 1 to 7 are about a protocol the Rust does not run: a sumcheck over the
+cubic extension of `2^61 - 1` with three mask coefficients per round and
+nonce-masked terminal evaluations, a box-rejection response, and a commitment
+hidden by a one-time pad of uniform residues. They are kept as statements about
+that model. None of them is a statement about the PM60 prover, and the Module-LWE
+step they mention is not modeled: the pad is uniform by definition.
 -/
 
 namespace Spliff.ZK
@@ -39,6 +45,10 @@ open Lean.Grind _root_.PositiveConeGram.SchwartzZippel _root_.PositiveConeGram.E
   _root_.PositiveConeGram.Gadgets _root_.PositiveConeGram.TopLevel
 set_option autoImplicit false
 set_option maxHeartbeats 1500000
+
+/-! ## Earlier design, sections 1 to 7 (`Fp3` Libra, box rejection, uniform-pad commitment)
+
+Not the shipped protocol: see the module header. -/
 
 /-! ## 1. Invertible Powers of `2` in `Fp3` (`p = 2^{61} - 1` is odd) -/
 
@@ -759,73 +769,7 @@ theorem production_blinding_rank_certified :
     CertifiedSurjectiveBlindingRank 2048 4096 := by
   unfold CertifiedSurjectiveBlindingRank; decide +kernel
 
-/-- Combine the individual bijections and box bounds. The final comparison
-    assumes equality of the hybrid and simulator counts for the supplied
-    views. The concrete box construction below proves this equality. -/
-theorem full_zk_mlwe_libra_rejection_reduction
-    {q : Int} (hq : 0 < q) (nRows M M_blind d : Nat)
-    (hRank : CertifiedSurjectiveBlindingRank nRows M_blind) (hd : 0 < d)
-    (A : Mat) (w : Vec) (rs : Nat → Fp3)
-    (wit : SumcheckTranscript d) (hv : ValidSumcheckChain d rs wit)
-    (termL termR : Fp3)
-    (tau K bMask bShift sigma : Nat) (hRej : CertifiedRejectionRegime bShift sigma bMask)
-    (Alpha : Mat) (W0 : Nat → Vec) (Z_acc : Nat → Vec)
-    (hShift0 : InBoxMat M tau (bShift : Int) (fun j i => sumR K (fun a => W0 a i * Alpha a j)))
-    (hInt : InBoxMat M tau ((bMask : Int) - (bShift : Int)) Z_acc)
-    {Coin View : Type} (coins : List Coin) (hPos : 0 < coins.length)
-    (realTranscript hybMlweTranscript simTranscript : Coin → View)
-    (hSimEqHyb : ∀ D : View → Bool,
-      (coins.filter (fun c => D (hybMlweTranscript c))).length =
-      (coins.filter (fun c => D (simTranscript c))).length)
-    (D : View → Bool) :
-    let phiPad := fun (u : Fin nRows → Residue q) (r : Fin nRows) =>
-      padResidue hq (ip M (A r.val) w) (u r)
-    let phiLibra := shiftLibraMask d wit (zeroWitnessTranscript d)
-    let phiTermL := shiftTerminalNonce termL 0
-    let phiTermR := shiftTerminalNonce termR 0
-    -- (0) Blinding dimensions:
-    nRows < M_blind ∧
-    -- (1) Commitment pad after MLWE hop is an exact bijection:
-    OnePreimage phiPad ∧
-    -- (2) Libra sumcheck round polynomials have exact 1-to-1 bijection with witness-free `simLibraSumcheck`:
-    (OnePreimage phiLibra ∧
-      ∀ m : LibraMask, TranscriptEq d (maskTranscript d wit m rs) (simLibraSumcheck d (phiLibra m) rs)) ∧
-    -- (3) Terminal sumcheck evaluations `(termL + η_L, termR + η_R)` have exact 1-to-1 bijection with `(0 + η'_L, 0 + η'_R)`:
-    (OnePreimage phiTermL ∧ ∀ eta, maskTerminalEval termL eta = maskTerminalEval 0 (phiTermL eta)) ∧
-    (OnePreimage phiTermR ∧ ∀ eta, maskTerminalEval termR eta = maskTerminalEval 0 (phiTermR eta)) ∧
-    -- (4) Scalar parameter check and box membership of both preimages:
-    (12 * bShift ≤ sigma ∧
-      InBoxMat M tau (bMask : Int) (fun j i => Z_acc j i - sumR K (fun a => W0 a i * Alpha a j)) ∧
-      InBoxMat M tau (bMask : Int) Z_acc) ∧
-    -- (5) Advantage under the supplied equality of hybrid and simulator counts:
-    distAdv coins realTranscript simTranscript D ≤ distAdv coins realTranscript hybMlweTranscript D := by
-  have hPad := mlwe_uniform_pad_bijection hq nRows M A w
-  have hLib := libra_simulator_exact_bijection d hd rs wit hv
-  have hTL := shiftTerminalNonce_bijection termL 0
-  have hTR := shiftTerminalNonce_bijection termR 0
-  have hIntBox := hvzk_interior_box_pointwise_uniform M tau K bMask bShift hRej.2
-    Alpha W0 W0 Z_acc hShift0 hShift0 hInt
-  refine ⟨hRank, hPad, hLib, hTL, hTR, ⟨hRej.1, hIntBox.1, hIntBox.2.2.2.2.2.2.1⟩, ?_⟩
-  have hTri := distAdv_triangle coins hPos realTranscript hybMlweTranscript simTranscript D
-  apply Frac.le_trans hTri
-  have hadd0 : ∀ (f : Frac), f + Frac.ofDiv 0 coins.length ≤ f := by
-    intro f
-    unfold Frac.ofDiv
-    simp only [hPos, ↓reduceDIte]
-    rw [Frac.le_def]
-    change (f.num * coins.length + 0 * f.den) * f.den ≤ f.num * (f.den * coins.length)
-    simp only [Nat.zero_mul, Nat.add_zero]
-    have heq : f.num * coins.length * f.den = f.num * (f.den * coins.length) := by ac_rfl
-    rw [heq]; exact Nat.le_refl _
-  have hhyb0 : distAdv coins hybMlweTranscript simTranscript D = Frac.ofDiv 0 coins.length := by
-    unfold distAdv
-    dsimp only
-    rw [hSimEqHyb D]
-    simp only [Nat.le_refl, ↓reduceIte, Nat.sub_self]
-  rw [hhyb0]
-  exact hadd0 _
-
-/-! ## 7. Assumption-Free Concrete Product-Coin HVZK Simulator Reduction (No `hSimEqHyb` Premise) -/
+/-! ## 7. Concrete product-coin simulator for the box model -/
 
 /-- Canonical finite-domain randomness tuple for the concrete zero-knowledge prover, MLWE hybrid,
     and witness-free simulator `Sim_ZK`. -/
@@ -1300,13 +1244,13 @@ theorem hyb1_sim_exact_filter_count_eq
     view. Instantiation with a Module-LWE distribution requires a separate
     computational assumption and a choice of map and randomness. -/
 theorem concrete_zk_simulator_mlwe_reduction
-    {q : Int} (hq : 0 < q) (nRows M M_blind d tau K : Nat)
-    (hRank : CertifiedSurjectiveBlindingRank nRows M_blind) (hd : 0 < d)
+    {q : Int} (hq : 0 < q) (nRows M d tau K : Nat)
+    (hd : 0 < d)
     (mlwePad : (Fin nRows → Residue q) → (Fin nRows → Residue q))
     (A : Mat) (w : Vec) (rs : Nat → Fp3)
     (wit : SumcheckTranscript d) (hv : ValidSumcheckChain d rs wit)
     (termL termR : Fp3)
-    (bMask bShift sigma : Nat) (hRej : CertifiedRejectionRegime bShift sigma bMask)
+    (bMask bShift : Nat)
     (Alpha : Mat) (W0 : Nat → Vec)
     (hShift : ∀ (j : Fin tau) (i : Fin M),
       -(bShift : Int) ≤ foldedShiftFin K tau M Alpha W0 j i ∧
@@ -1314,9 +1258,6 @@ theorem concrete_zk_simulator_mlwe_reduction
     (coins : List (ConcreteZkCoin q nRows d tau M))
     (hCoins : ValidFullZkCoinSpace bMask coins)
     (D : Option (ConcreteZkView q nRows d tau M) → Bool) :
-    nRows < M_blind ∧
-    12 * bShift ≤ sigma ∧
-    bShift ≤ bMask ∧
     (∀ c v u j,
       mkRealZkView hq nRows M d tau K mlwePad A w rs wit termL termR bMask bShift Alpha W0 c = some v →
       sumR M (fun i => if hi : i < M then u i * v.zTail j ⟨i, hi⟩ else 0) =
@@ -1327,12 +1268,6 @@ theorem concrete_zk_simulator_mlwe_reduction
     distAdv coins
         (mkRealZkView hq nRows M d tau K mlwePad A w rs wit termL termR bMask bShift Alpha W0)
         (mkSimZkView rs bMask bShift) D =
-      distAdv coins
-        (mkRealZkView hq nRows M d tau K mlwePad A w rs wit termL termR bMask bShift Alpha W0)
-        (mkHyb1UniformPadView hq nRows M d tau K A w rs wit termL termR bMask bShift Alpha W0) D ∧
-    distAdv coins
-        (mkRealZkView hq nRows M d tau K mlwePad A w rs wit termL termR bMask bShift Alpha W0)
-        (mkSimZkView rs bMask bShift) D ≤
       distAdv coins
         (mkRealZkView hq nRows M d tau K mlwePad A w rs wit termL termR bMask bShift Alpha W0)
         (mkHyb1UniformPadView hq nRows M d tau K A w rs wit termL termR bMask bShift Alpha W0) D := by
@@ -1347,12 +1282,46 @@ theorem concrete_zk_simulator_mlwe_reduction
     unfold distAdv
     dsimp only
     rw [hCountEq]
-  refine ⟨hRank, hRej.1, hRej.2,
-    fun c v u j hAcc =>
+  refine ⟨fun c v u j hAcc =>
       mkRealZkView_zTail_linear_homomorphic hq nRows M d tau K mlwePad A w rs wit termL termR
         bMask bShift Alpha W0 c v hAcc u j,
-    hCountEq, hDistEq, ?_⟩
-  rw [hDistEq, Frac.le_def]
+    hCountEq, hDistEq⟩
+
+/-- Hybrid bound for the earlier box model. The Libra bijection, terminal
+nonce translations and the count of accepted boxes give zero cost for the
+second hop, including distinguishers which inspect aborts. Only the first
+hop depends on the supplied pad sampler. -/
+theorem full_zk_mlwe_libra_rejection_reduction
+    {q : Int} (hq : 0 < q) (nRows M d tau K : Nat)
+    (hd : 0 < d)
+    (mlwePad : (Fin nRows → Residue q) → (Fin nRows → Residue q))
+    (A : Mat) (w : Vec) (rs : Nat → Fp3)
+    (wit : SumcheckTranscript d) (hv : ValidSumcheckChain d rs wit)
+    (termL termR : Fp3)
+    (bMask bShift : Nat)
+    (Alpha : Mat) (W0 : Nat → Vec)
+    (hShift : ∀ (j : Fin tau) (i : Fin M),
+      -(bShift : Int) ≤ foldedShiftFin K tau M Alpha W0 j i ∧
+      foldedShiftFin K tau M Alpha W0 j i ≤ (bShift : Int))
+    (coins : List (ConcreteZkCoin q nRows d tau M))
+    (hCoins : ValidFullZkCoinSpace bMask coins)
+    (D : Option (ConcreteZkView q nRows d tau M) → Bool) :
+    let real := mkRealZkView hq nRows M d tau K mlwePad A w rs wit termL termR bMask bShift Alpha W0
+    let hybrid := mkHyb1UniformPadView hq nRows M d tau K A w rs wit termL termR bMask bShift Alpha W0
+    distAdv coins real (mkSimZkView rs bMask bShift) D ≤ distAdv coins real hybrid D := by
+  intro real hybrid
+  have counts := hyb1_sim_exact_filter_count_eq hq nRows M d tau K hd A w rs wit hv
+    termL termR bMask bShift Alpha W0 hShift coins hCoins D
+  apply Frac.le_trans (distAdv_triangle coins hCoins.1 real hybrid _ D)
+  generalize distAdv coins real hybrid D = cost
+  unfold distAdv hybrid
+  simp only [counts, Nat.le_refl, ↓reduceIte, Nat.sub_self]
+  unfold Frac.ofDiv
+  simp only [hCoins.1, ↓reduceDIte]
+  rw [Frac.le_def]
+  change (cost.num * coins.length + 0 * cost.den) * cost.den ≤
+    cost.num * (cost.den * coins.length)
+  rw [Nat.zero_mul, Nat.add_zero, Nat.mul_assoc, Nat.mul_comm coins.length]
   exact Nat.le_refl _
 
 /-! ## PM60 challenge lifts and linear openings -/
@@ -1415,8 +1384,10 @@ def linearMask (m : LinearTail) : Fin 64 → F := Fin.cases 0 m
 def maskedTie (inner : Fin 64 → F) (m : LinearTail) (j : Fin 64) : F :=
   inner j + linearMask m j
 
-/-- A fresh uniform vector of 63 residues gives every joint tail exactly one
-preimage, for every fixed inner product polynomial. Only the scalar is public. -/
+/-- A uniform vector of 63 residues gives every joint tail exactly one preimage,
+for every fixed inner product polynomial. Only the scalar is public. The prover
+does not sample the tail directly: `linear_tie_limb_mask_hides_nonconstant` shows
+that the limb masks of `crates/spliff-prover/src/terminal.rs::blind` are such a tail. -/
 theorem linear_tie_zero_ct_mask_hides_nonconstant (inner : Fin 64 → F) :
     (∀ m, linearMask m 0 = 0 ∧ maskedTie inner m 0 = inner 0) ∧
     OnePreimage (fun m : LinearTail => fun j : Fin 63 => maskedTie inner m j.succ) := by
@@ -1432,26 +1403,34 @@ theorem linear_tie_zero_ct_mask_hides_nonconstant (inner : Fin 64 → F) :
     rw [← e]
     grind only
 
-/-- The historical single-tie profile uses 64 secret and 24 error rings.
-Both three-tie tags use 78 secret and 26 error rings. Deduct all twelve
-fixed constant coefficients even on a single-slot support. -/
+/-- Integer budget of the leftover-hash argument across the 255 nonempty slot
+supports. The historical single-tie profile has 64 secret and 24 error rings and a
+root of rank 24. Both three-tie tags have 78 secret and 26 error rings and a root
+of rank 26 (`crates/spliff-core/src/codec.rs::TerminalProfile`). For a support of
+`s` slots, `bits` is the entropy of the salt projection after the pinned constant
+digits are removed, `leak` is what the tie coefficients in the projection can
+reveal (one field element of at most 60 bits each), and `capacity` counts the root
+rows of the projection. What is left after the leakage covers the root with
+`2·128 + 8` bits to spare. -/
 theorem stat_lhl_v4_all_255_slot_characters_bound (S : Fin 8 → Bool) (nonempty : ∃ j, S j) :
     let s := ((List.finRange 8).filter S).length
-    let bits := s * 8 * (64 + 24) * 18
-    let capacity := s * 8 * 60 * (24 + 1)
+    let bits := s * 8 * (64 + 24) * 18 - 4 * 18
+    let leak := 1 * (s * 8 * 60)
+    let capacity := s * 8 * 60 * 24
     let threeBits := s * 8 * (78 + 26) * 18 - 12 * 18
-    let threeCapacity := s * 8 * 60 * (26 + 3)
+    let threeLeak := 3 * (s * 8 * 60)
+    let threeCapacity := s * 8 * 60 * 26
     P60 < 2^60 ∧ 2^8 - 1 = (255 : Nat) ∧ 1 ≤ s ∧ s ≤ 8 ∧
-    capacity + 256 ≤ bits ∧ bits = capacity + 672 * s ∧
-    (s = 1 → bits = 12672 ∧ capacity + 256 = 12256) ∧
-    threeCapacity + 256 ≤ threeBits ∧
-    (s = 1 → threeBits = 14760 ∧ threeCapacity + 256 = 14176) := by
-  intro s bits capacity threeBits threeCapacity
+    capacity + 264 ≤ bits - leak ∧
+    (s = 1 → bits - leak = 12120 ∧ capacity + 264 = 11784) ∧
+    threeCapacity + 264 ≤ threeBits - threeLeak ∧
+    (s = 1 → threeBits - threeLeak = 13320 ∧ threeCapacity + 264 = 12744) := by
+  intro s bits leak capacity threeBits threeLeak threeCapacity
   obtain ⟨j,hj⟩ := nonempty
   have lo : 0 < s := List.length_pos_of_mem (List.mem_filter.mpr ⟨List.mem_finRange j,hj⟩)
   have hi : s ≤ 8 := by simpa using List.length_filter_le S (List.finRange 8)
   refine ⟨by decide, by decide, lo, hi, ?_⟩
-  unfold bits capacity threeBits threeCapacity
+  unfold bits leak capacity threeBits threeLeak threeCapacity
   omega
 
 /-! ## Whiteout, Definition 2.5 and Theorem 2.7
@@ -1517,6 +1496,36 @@ theorem shift_mask (x : Response n) (j : Fin 64) (t : Int) (p : Point n) :
   omega
 
 def labelAt (b : Label) (k : Nat) : Label := fun i => if i.val < k then b i else 0
+
+theorem shift_cancel (x : Response n) (j : Fin 64) (s t : Int) (hst : s + t = 0)
+    (p : Point n) : shift x j t (shift x j s p) = p := by
+  rw [shift_add, hst, shift_zero]
+
+theorem shift_inj (x : Response n) (j : Fin 64) (t : Int) (p q : Point n)
+    (e : shift x j t p = shift x j t q) : p = q := by
+  have h := congrArg (shift x j (-t)) e
+  rwa [shift_cancel x j t (-t) (by omega), shift_cancel x j t (-t) (by omega)] at h
+
+theorem shift_four_ne (x : Response n) (j : Fin 64) (p : Point n) : shift x j 4 p ≠ p := by
+  intro e
+  have h := congrFun (congrArg Prod.fst e) j
+  simp only [shift, ↓reduceIte] at h
+  omega
+
+/-- A move of size `t ≡ b j (mod 4)` at position `j` carries lifts of the first
+`j` residues to lifts of the first `j + 1`, and back. -/
+theorem lifts_shift (x : Response n) (b : Label) (j : Fin 64) (t : Int)
+    (ht : t % 4 = ((b j).val : Int)) (p : Point n) :
+    Lifts (labelAt b (j.val+1)) (shift x j t p).1 ↔ Lifts (labelAt b j.val) p.1 := by
+  constructor <;> intro h i <;> have hi := h i <;>
+    simp only [labelAt, shift] at hi ⊢ <;> by_cases e : i = j
+  all_goals
+    first
+    | subst i
+      simp only [Nat.lt_irrefl, Nat.lt_succ_self, ↓reduceIte, Fin.val_zero] at hi ⊢
+      omega
+    | have : i.val ≠ j.val := fun he => e (Fin.ext he)
+      simpa only [e, ↓reduceIte, show i.val < j.val+1 ↔ i.val < j.val by omega] using hi
 
 /-- Either move of the one-dimensional sampler, including the stay for residue zero. -/
 def path (x : Response n) (b : Label) (minus : Fin 64 → Bool) (p : Point n) :
@@ -1625,6 +1634,20 @@ noncomputable def Lines.step (l : Lines d x) (ρ : R) (b : Label) (j : Fin 64)
       (μ p * l.right j r p + μ p' * l.left j r p')
   else 0
 
+open Classical in
+/-- `Lines.step` written out. The two sources of `q` are `q - r` and `q - r + 4`
+on its line. -/
+theorem Lines.step_eq (l : Lines d x) (ρ : R) (b : Label) (j : Fin 64)
+    (μ : Point n → R) (q : Point n) :
+    l.step ρ b j μ q =
+      if Lifts (labelAt b (j.val+1)) q.1 then
+        ρ * (d.norm (labelAt b (j.val+1)) / d.norm (labelAt b j.val)) *
+          (μ (shift x j (-((b j).val : Int)) q) *
+              l.right j (b j) (shift x j (-((b j).val : Int)) q) +
+           μ (shift x j 4 (shift x j (-((b j).val : Int)) q)) *
+              l.left j (b j) (shift x j 4 (shift x j (-((b j).val : Int)) q)))
+      else 0 := rfl
+
 private theorem sources (b : Label) (j : Fin 64) (q : Point n)
     (hq : Lifts (labelAt b (j.val+1)) q.1) :
     let p := shift x j (-((b j).val : Int)) q
@@ -1690,9 +1713,18 @@ noncomputable def Target.simulator (d : Target R n) (v : Label × Point n) : R :
 
 end Whiteout
 
-/-- Pointwise equality of the *joint* laws gives zero total variation. This
-is for a uniform independent label and the IRS acceptance event of Thm 2.7.
-The line CDFs may depend on the witness, the simulator cannot. -/
+/-- The algebraic core of Whiteout, Thm. 2.7, over any field: 64 applications of
+`Lines.step` to the target law of the zero label give `ρ^64` times the target law
+of the label, and each path keeps the mask. The line functions `lower` and `ratio`
+may depend on the secret; `Target.simulator` does not.
+
+This is a field identity. Nothing here says that `left` and `right` are
+probabilities or that the weights are summable, and the identity also holds for
+line data with negative `left`. Its reading as a statement about laws, with the
+order hypotheses and the sub-Markov property of the step, is
+`Spliff.ConfidenceTheorems.whiteout_mod4_irs_subMarkov_simulation`; the transfer
+to the fixed-point sampler of `crates/spliff-prover/src/terminal.rs` is
+`Spliff.ConfidenceTheorems.finite_precision_irs_tv_bound`. -/
 theorem whiteout_mod4_irs_zero_tv_simulation {R : Type} [Field R] {n : Nat}
     (d : Target R n) (x : Response n) (l : Lines d x) (ρ : R) (live : ρ^64 ≠ 0) :
     (∀ b minus p, Lifts (labelAt b 0) p.1 →
@@ -1710,9 +1742,10 @@ theorem whiteout_mod4_irs_zero_tv_simulation {R : Type} [Field R] {n : Nat}
 
 /-! ## Finite leftover hashing for the V4 slot budget
 
-Charge a pair of salts to its actual slot agreement set. The collision
-allowance per agreeing slot covers the profile’s commitment rows and every tie.
-Deduct the entropy of all fixed mask digits even in the smallest projection.
+The hash is the root alone. Charge a pair of salts to its actual slot agreement
+set; the collision allowance per agreeing slot covers the root rows of the profile.
+The tie rings are leakage on the salt: the entropy of a projection is counted after
+removing the pinned mask digits and the tie coefficients that lie in it.
 -/
 namespace V4
 
@@ -1738,8 +1771,11 @@ def Profile.ties : Profile → Nat
 
 variable (P : Profile)
 
-def capacity (S : Support) := slots S * 8 * 60 * (P.rank + P.ties)
-def entropy (S : Support) := slots S * 8 * P.rings * 18 - P.ties*4*18
+/-- Bits of root in an `s`-slot projection. -/
+def capacity (S : Support) := slots S * 8 * 60 * P.rank
+/-- Bits of salt in an `s`-slot projection, given the ties. -/
+def entropy (S : Support) :=
+  slots S * 8 * P.rings * 18 - P.ties*4*18 - P.ties * (slots S * 8 * 60)
 def size (b : Nat) : Rat := ((2^b : Nat) : Rat)
 
 set_option exponentiation.threshold 512 in
@@ -1901,17 +1937,18 @@ open Classical in
 def agree (project : A → Fin 8 → T) (x z : A) : Support :=
   fun i => decide (project x i = project z i)
 
-private def charge (project : A → Fin 8 → T) (x z : A) (S : Support) :=
-  size (capacity P S) * hit S (agree project x z)
+private def charge (cap : Support → Nat) (project : A → Fin 8 → T) (x z : A) (S : Support) :=
+  size (cap S) * hit S (agree project x z)
 
-private theorem pointwise (keys : Sample K) (m : Rat) (hash : K → A → Y)
+private theorem pointwise (cap : Support → Nat) (cap0 : cap (fun _ => false) = 0)
+    (keys : Sample K) (m : Rat) (hash : K → A → Y)
     (project : A → Fin 8 → T) (x z : A)
     (collision : m * keys.E (fun k => hit (hash k x) (hash k z)) ≤
-      size (capacity P (agree project x z)))
+      size (cap (agree project x z)))
     (ss : List Support) (covers : ∀ S, (∃ i, S i) → S ∈ ss) :
-    excess keys m hash x z ≤ total ss (charge P project x z) := by
+    excess keys m hash x z ≤ total ss (charge cap project x z) := by
   let S := agree project x z
-  have nn (l : List Support) : 0 ≤ total l (charge P project x z) := by
+  have nn (l : List Support) : 0 ≤ total l (charge cap project x z) := by
     rw [← Rat.mul_zero (l.length : Rat), ← total_const]
     apply total_le
     intro t _
@@ -1922,21 +1959,21 @@ private theorem pointwise (keys : Sample K) (m : Rat) (hash : K → A → Y)
   unfold excess
   by_cases some : ∃ i, S i
   · have mem := covers S some
-    have part (l : List Support) (hl : S ∈ l) : size (capacity P S) ≤ total l (charge P project x z) := by
+    have part (l : List Support) (hl : S ∈ l) : size (cap S) ≤ total l (charge cap project x z) := by
       induction l with
       | nil => contradiction
       | cons t l ih =>
         rw [cons]
         rcases List.mem_cons.mp hl with eq | later
         · subst t
-          have val : charge P project x z S = size (capacity P S) := by
+          have val : charge cap project x z S = size (cap S) := by
             unfold charge hit
             rw [ite_eq_left (show S = agree project x z from rfl), Rat.mul_one]
           rw [val]
           have := nn l
           grind only
         · have nonneg := nn [t]
-          rw [cons,show total [] (charge P project x z) = 0 from rfl,Rat.add_zero] at nonneg
+          rw [cons,show total [] (charge cap project x z) = 0 from rfl,Rat.add_zero] at nonneg
           have := ih later
           grind only
     have := part ss mem
@@ -1947,10 +1984,10 @@ private theorem pointwise (keys : Sample K) (m : Rat) (hash : K → A → Y)
       cases h : S i with
       | false => rfl
       | true => exact False.elim (some ⟨i,h⟩)
-    have ec : size (capacity P (agree project x z)) = 1 := by
-      change size (capacity P S) = 1
+    have ec : size (cap (agree project x z)) = 1 := by
+      change size (cap S) = 1
       rw [empty]
-      rw [show capacity P (fun _ => false) = 0 by cases P <;> decide, size, Nat.pow_zero,Rat.natCast_ofNat]
+      rw [cap0, size, Nat.pow_zero,Rat.natCast_ofNat]
     have := nn ss
     grind only
 
@@ -1999,10 +2036,12 @@ open Classical in
 def fibre (project : A → Fin 8 → T) (x : A) (S : Support) (z : A) : Rat :=
   if ∀ i, S i → project x i = project z i then 1 else 0
 
-private theorem one_support (salts : Sample A) (project : A → Fin 8 → T)
-    (x : A) (S : Support) (hn : ∃ i, S i)
-    (small : size (entropy P S) * salts.E (fibre project x S) ≤ 1) :
-    (256 * (size 128 * size 128)) * salts.E (fun z => charge P project x z S) ≤ 1 := by
+private theorem one_support (cap ent : Support → Nat) (salts : Sample A)
+    (project : A → Fin 8 → T) (x : A) (S : Support)
+    (bud : 256 * (size 128 * size 128) * size (cap S) ≤ size (ent S))
+    (w : Rat) (hw : 0 ≤ w)
+    (small : size (ent S) * (w * salts.E (fibre project x S)) ≤ 1) :
+    (w * (256 * (size 128 * size 128))) * salts.E (fun z => charge cap project x z S) ≤ 1 := by
   classical
   have comp : salts.E (fun z => hit S (agree project x z)) ≤ salts.E (fibre project x S) := by
     apply Sample.mono
@@ -2021,11 +2060,14 @@ private theorem one_support (salts : Sample A) (project : A → Fin 8 → T)
     unfold fibre
     split <;> grind only
   unfold charge
-  rw [Sample.mul, ← Rat.mul_assoc]
+  rw [Sample.mul, Rat.mul_assoc w, ← Rat.mul_assoc (256 * _)]
   have pos (b) : 0 ≤ size b := Rat.natCast_nonneg
+  rw [← Rat.mul_assoc, Rat.mul_comm (size (ent S)) w, Rat.mul_assoc] at small
+  apply Rat.le_trans _ small
+  apply Rat.mul_le_mul_of_nonneg_left _ hw
   exact Rat.le_trans (Rat.mul_le_mul_of_nonneg_left comp
     (Rat.mul_nonneg (Rat.mul_nonneg (by decide) (Rat.mul_nonneg (pos _) (pos _))) (pos _)))
-    (Rat.le_trans (Rat.mul_le_mul_of_nonneg_right (budget P S hn) nn) small)
+    (Rat.mul_le_mul_of_nonneg_right bud nn)
 
 private theorem tangent (q a : Rat) : 2*q*a.abs ≤ q*q*(a*a) + 1 := by
   have sq (z : Rat) : 0 ≤ z*z := by
@@ -2039,29 +2081,32 @@ private theorem tangent (q a : Rat) : 2*q*a.abs ≤ q*q*(a*a) + 1 := by
   · rw [Rat.abs_of_nonpos h] at *
     grind only
 
-/-- Finite statistical LHL with a public key. The hypotheses concern
-the output alphabet, the salt projections and the key family separately.
-In particular no computational indistinguishability hypothesis occurs. -/
-theorem statistical_hiding (keys : Sample K) (ys : Sample Y) (salts : Sample A)
+/-- Weighted LHL for one value of a public disclosure. Multiplying both
+the fibre probability and the TV contribution by the likelihood ratio
+`w` lets us sum over disclosures without any lower bound on their mass. -/
+theorem weighted_hiding_of_budget (w : Rat) (hw : 0 ≤ w) (cap ent : Support → Nat)
+    (cap0 : cap (fun _ => false) = 0)
+    (bud : ∀ S, (∃ i, S i) → 256 * (size 128 * size 128) * size (cap S) ≤ size (ent S))
+    (keys : Sample K) (ys : Sample Y) (salts : Sample A)
     (m : Rat) (hash : K → A → Y) (project : A → Fin 8 → T)
     (uniform : ∀ y, m * ys.E (hit y) = 1)
-    (minEntropy : ∀ x S, (∃ i, S i) → size (entropy P S) * salts.E (fibre project x S) ≤ 1)
+    (minEntropy : ∀ x S, (∃ i, S i) → size (ent S) * (w * salts.E (fibre project x S)) ≤ 1)
     (collision : ∀ x z, m * keys.E (fun k => hit (hash k x) (hash k z)) ≤
-      size (capacity P (agree project x z))) :
-    distance keys ys salts m hash < 1 / size 128 := by
+      size (cap (agree project x z))) :
+    2 * size 128 * (w * distance keys ys salts m hash) ≤ 255 / 256 + w := by
   let q := size 128
-  let B := 256 * (q*q)
+  let B := w * (256 * (q*q))
   have qpos : 0 < q := Rat.natCast_pos.mpr (Nat.pow_pos (by decide))
-  have Bnn : 0 ≤ B := Rat.mul_nonneg (by decide)
-    (Rat.mul_nonneg (Rat.le_of_lt qpos) (Rat.le_of_lt qpos))
+  have Bnn : 0 ≤ B := Rat.mul_nonneg hw (Rat.mul_nonneg (by decide)
+    (Rat.mul_nonneg (Rat.le_of_lt qpos) (Rat.le_of_lt qpos)))
   have row (x : A) : B * salts.E (excess keys m hash x) ≤ 255 := by
-    have h := salts.mono fun z => pointwise P keys m hash project x z (collision x z)
+    have h := salts.mono fun z => pointwise cap cap0 keys m hash project x z (collision x z)
       supports (fun S => (support_mem S).mpr)
     apply Rat.le_trans (Rat.mul_le_mul_of_nonneg_left h Bnn)
     rw [Sample.sum,← total_mul]
     have costs := total_le supports
-      (fun S => B * salts.E (fun z => charge P project x z S)) (fun _ => 1)
-      (fun S mem => one_support P salts project x S ((support_mem S).mp mem)
+      (fun S => B * salts.E (fun z => charge cap project x z S)) (fun _ => 1)
+      (fun S mem => one_support cap ent salts project x S (bud S ((support_mem S).mp mem)) w hw
         (minEntropy x S ((support_mem S).mp mem)))
     rw [total_const,support_count,Rat.natCast_ofNat,Rat.mul_one] at costs
     exact costs
@@ -2069,11 +2114,45 @@ theorem statistical_hiding (keys : Sample K) (ys : Sample Y) (salts : Sample A)
   rw [Sample.mul,Sample.const,← moment keys ys salts m hash uniform] at variance
   have t := keys.mono fun k => ys.mono fun y => tangent q (deviation salts m hash k y)
   simp only [Sample.add,Sample.mul,Sample.const] at t
-  apply Rat.lt_of_mul_lt_mul_right _ (Rat.le_of_lt qpos)
-  rw [Rat.div_mul_cancel (Rat.ne_of_gt qpos)]
+  have tw := Rat.mul_le_mul_of_nonneg_left t hw
   unfold distance
   unfold B at variance
+  change 2 * q * _ ≤ _
   grind only
+
+/-- Finite statistical LHL with a public key, for any integer budget. `cap S`
+bounds the bits of hash output in the slots `S`, `ent S` the min-entropy of the
+projection of the source onto `S`: the source may be any finite sample, with
+repetitions for multiplicity, and `minEntropy` asks that no value of a projection
+has probability above `2^-(ent S)`. The hypotheses concern the output alphabet,
+the source and the key family separately. No computational hypothesis occurs. -/
+theorem statistical_hiding_of_budget (cap ent : Support → Nat)
+    (cap0 : cap (fun _ => false) = 0)
+    (bud : ∀ S, (∃ i, S i) → 256 * (size 128 * size 128) * size (cap S) ≤ size (ent S))
+    (keys : Sample K) (ys : Sample Y) (salts : Sample A)
+    (m : Rat) (hash : K → A → Y) (project : A → Fin 8 → T)
+    (uniform : ∀ y, m * ys.E (hit y) = 1)
+    (minEntropy : ∀ x S, (∃ i, S i) → size (ent S) * salts.E (fibre project x S) ≤ 1)
+    (collision : ∀ x z, m * keys.E (fun k => hit (hash k x) (hash k z)) ≤
+      size (cap (agree project x z))) :
+    distance keys ys salts m hash < 1 / size 128 := by
+  have h := weighted_hiding_of_budget 1 (by decide) cap ent cap0 bud keys ys salts m hash
+    project uniform (fun x S hn => by rw [Rat.one_mul]; exact minEntropy x S hn) collision
+  have pos : 0 < size 128 := Rat.natCast_pos.mpr (Nat.pow_pos (by decide))
+  apply Rat.lt_of_mul_lt_mul_right _ (Rat.le_of_lt pos)
+  rw [Rat.div_mul_cancel (Rat.ne_of_gt pos)]
+  grind only
+
+/-- The budget of a profile: `capacity P` against `entropy P`. -/
+theorem statistical_hiding (keys : Sample K) (ys : Sample Y) (salts : Sample A)
+    (m : Rat) (hash : K → A → Y) (project : A → Fin 8 → T)
+    (uniform : ∀ y, m * ys.E (hit y) = 1)
+    (minEntropy : ∀ x S, (∃ i, S i) → size (entropy P S) * salts.E (fibre project x S) ≤ 1)
+    (collision : ∀ x z, m * keys.E (fun k => hit (hash k x) (hash k z)) ≤
+      size (capacity P (agree project x z))) :
+    distance keys ys salts m hash < 1 / size 128 :=
+  statistical_hiding_of_budget (capacity P) (entropy P) (by cases P <;> decide) (budget P)
+    keys ys salts m hash project uniform minEntropy collision
 
 end
 
@@ -2185,6 +2264,323 @@ theorem center_inj {a b : Digit} (eq : center a = center b) : a = b := by
     grind only
   exact Fin.ext (congrArg (fun x : F => x.val) eq')
 
+/-! ### Mask limbs: four short digits with an exactly uniform sum
+
+`crates/spliff-prover/src/terminal.rs::uniform_groups` draws a residue `v` uniform
+on `[0, P60)` (60 random bits, rejected when at least `P60`) and writes its four
+radix-`2^15` digits into a group of four limbs. A tie row reads the group with the
+weights `DIGITS = [1, 2^15, 2^30, 2^45]`
+(`crates/spliff-verify/src/sumcheck.rs::masked_row`), and so does
+`crates/spliff-prover/src/sumcheck.rs::pad`. -/
+
+section Limbs
+
+open Fin.NatCast
+
+/-- A group of four, by its entries. -/
+def quad {α : Type} (a b c d : α) (l : Fin 4) : α :=
+  match l.val with
+  | 0 => a
+  | 1 => b
+  | 2 => c
+  | _ => d
+
+theorem quad_ext {α : Type} (f g : Fin 4 → α) (h0 : f 0 = g 0) (h1 : f 1 = g 1)
+    (h2 : f 2 = g 2) (h3 : f 3 = g 3) : f = g := by
+  funext l
+  match l with
+  | ⟨0,_⟩ => exact h0
+  | ⟨1,_⟩ => exact h1
+  | ⟨2,_⟩ => exact h2
+  | ⟨3,_⟩ => exact h3
+  | ⟨n+4,h⟩ => omega
+
+/-- High three bits and low fifteen bits of an 18-bit digit. -/
+def high (a : Digit) : Nat := a.val / 32768
+def low (a : Digit) : Nat := a.val % 32768
+
+theorem high_lt (a : Digit) : high a < 8 := by
+  have := a.isLt
+  unfold high
+  omega
+
+/-- The residue held in the low bits of a group. -/
+def lowResidue (g : Fin 4 → Digit) : Nat :=
+  low (g 0) + 32768 * low (g 1) + 1073741824 * low (g 2) + 35184372088832 * low (g 3)
+
+/-- The twelve high bits of a group, with the weights of their limbs. -/
+def highPart (g : Fin 4 → Digit) : Nat :=
+  high (g 0) + 32768 * high (g 1) + 1073741824 * high (g 2) + 35184372088832 * high (g 3)
+
+/-- Value of a group in the field, `Σ_l 2^(15 l) · limb_l` with centered limbs. -/
+def limbSum (g : Fin 4 → Digit) : F :=
+  center (g 0) + 32768 * center (g 1) + 1073741824 * center (g 2) +
+    35184372088832 * center (g 3)
+
+/-- Translation of a group sum by its high bits and by the centering. -/
+def highShift (h : Nat) : F := 32768 * (h : F) - 131072 * 35185445863425
+
+theorem natCast_val (v : F) : ((v.val : Nat) : F) = v := by
+  apply Fin.ext
+  rw [Fin.val_natCast]
+  exact Nat.mod_eq_of_lt v.isLt
+
+theorem natCast_inj {a b : Nat} (ha : a < P60) (hb : b < P60) (e : (a : F) = (b : F)) :
+    a = b := by
+  have h := congrArg Fin.val e
+  rw [Fin.val_natCast, Fin.val_natCast, Nat.mod_eq_of_lt ha, Nat.mod_eq_of_lt hb] at h
+  exact h
+
+private theorem center_split (a : Digit) :
+    center a = 32768 * ((high a : Nat) : F) + ((low a : Nat) : F) - 131072 := by
+  have c : center a = ((a.val : Nat) : F) - 131072 := by
+    unfold center
+    congr 1
+    apply Fin.ext
+    rw [Fin.val_natCast]
+    exact (Nat.mod_eq_of_lt (by have := a.isLt; unfold P60; omega)).symm
+  have e : a.val = 32768 * high a + low a := (Nat.div_add_mod a.val 32768).symm
+  have s : ((a.val : Nat) : F) = 32768 * ((high a : Nat) : F) + ((low a : Nat) : F) := by
+    rw [e]
+    grind only
+  rw [c, s]
+
+private theorem limb_ring_identity {R : Type} [CommRing R] (l0 l1 l2 l3 h0 h1 h2 h3 : R) :
+    (32768 * h0 + l0 - 131072) + 32768 * (32768 * h1 + l1 - 131072) +
+      1073741824 * (32768 * h2 + l2 - 131072) + 35184372088832 * (32768 * h3 + l3 - 131072) =
+    (l0 + 32768 * l1 + 1073741824 * l2 + 35184372088832 * l3) +
+      (32768 * (h0 + 32768 * h1 + 1073741824 * h2 + 35184372088832 * h3) -
+        131072 * 35185445863425) := by
+  grind only
+
+/-- A group sum is its low residue plus a term that depends on the high bits only. -/
+theorem limbSum_eq (g : Fin 4 → Digit) :
+    limbSum g = ((lowResidue g : Nat) : F) + highShift (highPart g) := by
+  have s₁ : ((lowResidue g : Nat) : F) = ((low (g 0) : Nat) : F) +
+      32768 * ((low (g 1) : Nat) : F) + 1073741824 * ((low (g 2) : Nat) : F) +
+      35184372088832 * ((low (g 3) : Nat) : F) := by
+    unfold lowResidue
+    grind only
+  have s₂ : ((highPart g : Nat) : F) = ((high (g 0) : Nat) : F) +
+      32768 * ((high (g 1) : Nat) : F) + 1073741824 * ((high (g 2) : Nat) : F) +
+      35184372088832 * ((high (g 3) : Nat) : F) := by
+    unfold highPart
+    grind only
+  unfold limbSum highShift
+  rw [center_split, center_split, center_split, center_split, s₁, s₂]
+  exact limb_ring_identity _ _ _ _ _ _ _ _
+
+/-- A limb with high bits `h` and the low fifteen bits of `n`. -/
+def mkLimb (h : Fin 8) (n : Nat) : Digit :=
+  ⟨h.val * 32768 + n % 32768, by
+    have := h.isLt
+    have := Nat.mod_lt n (show 0 < 32768 by decide)
+    omega⟩
+
+theorem high_mkLimb (h : Fin 8) (n : Nat) : high (mkLimb h n) = h.val := by
+  have := h.isLt
+  change (h.val * 32768 + n % 32768) / 32768 = h.val
+  omega
+
+theorem low_mkLimb (h : Fin 8) (n : Nat) : low (mkLimb h n) = n % 32768 := by
+  change (h.val * 32768 + n % 32768) % 32768 = n % 32768
+  omega
+
+/-- Statistical tags (`blind`, `|old, digit| (old & !32767) | digit`): limb `l`
+keeps its three high bits `hi l` and takes the `l`-th radix-`2^15` digit of the
+residue `v` in its low fifteen bits. -/
+def statLimbs (v : Nat) (hi : Fin 4 → Fin 8) : Fin 4 → Digit :=
+  quad (mkLimb (hi 0) v) (mkLimb (hi 1) (v / 32768)) (mkLimb (hi 2) (v / 1073741824))
+    (mkLimb (hi 3) (v / 35184372088832))
+
+theorem lowResidue_statLimbs (v : Nat) (hv : v < 2^60) (hi : Fin 4 → Fin 8) :
+    lowResidue (statLimbs v hi) = v := by
+  change low (mkLimb (hi 0) v) + 32768 * low (mkLimb (hi 1) (v / 32768)) +
+    1073741824 * low (mkLimb (hi 2) (v / 1073741824)) +
+    35184372088832 * low (mkLimb (hi 3) (v / 35184372088832)) = v
+  rw [low_mkLimb, low_mkLimb, low_mkLimb, low_mkLimb]
+  omega
+
+theorem highPart_statLimbs (v : Nat) (hi : Fin 4 → Fin 8) :
+    highPart (statLimbs v hi) = (hi 0).val + 32768 * (hi 1).val +
+      1073741824 * (hi 2).val + 35184372088832 * (hi 3).val := by
+  change high (mkLimb (hi 0) v) + 32768 * high (mkLimb (hi 1) (v / 32768)) +
+    1073741824 * high (mkLimb (hi 2) (v / 1073741824)) +
+    35184372088832 * high (mkLimb (hi 3) (v / 35184372088832)) = _
+  rw [high_mkLimb, high_mkLimb, high_mkLimb, high_mkLimb]
+
+/-- The limbs determine the residue and the high bits. -/
+theorem statLimbs_injective (v v' : Nat) (hv : v < 2^60) (hv' : v' < 2^60)
+    (hi hi' : Fin 4 → Fin 8) (e : statLimbs v hi = statLimbs v' hi') : v = v' ∧ hi = hi' := by
+  have r := congrArg lowResidue e
+  rw [lowResidue_statLimbs v hv, lowResidue_statLimbs v' hv'] at r
+  have h (l : Fin 4) : high (statLimbs v hi l) = high (statLimbs v' hi' l) := by rw [e]
+  have h0 : high (mkLimb (hi 0) v) = high (mkLimb (hi' 0) v') := h 0
+  have h1 : high (mkLimb (hi 1) (v / 32768)) = high (mkLimb (hi' 1) (v' / 32768)) := h 1
+  have h2 : high (mkLimb (hi 2) (v / 1073741824)) =
+      high (mkLimb (hi' 2) (v' / 1073741824)) := h 2
+  have h3 : high (mkLimb (hi 3) (v / 35184372088832)) =
+      high (mkLimb (hi' 3) (v' / 35184372088832)) := h 3
+  rw [high_mkLimb, high_mkLimb] at h0 h1 h2 h3
+  exact ⟨r, quad_ext hi hi' (Fin.ext h0) (Fin.ext h1) (Fin.ext h2) (Fin.ext h3)⟩
+
+/-- Every group whose low residue is below `P60` is written by `uniform_groups`:
+it is `statLimbs` of its own residue and high bits. -/
+theorem statLimbs_surjective (g : Fin 4 → Digit) :
+    statLimbs (lowResidue g) (fun l => ⟨high (g l), high_lt (g l)⟩) = g := by
+  have b0 := Nat.mod_lt (g 0).val (show 0 < 32768 by decide)
+  have b1 := Nat.mod_lt (g 1).val (show 0 < 32768 by decide)
+  have b2 := Nat.mod_lt (g 2).val (show 0 < 32768 by decide)
+  have b3 := Nat.mod_lt (g 3).val (show 0 < 32768 by decide)
+  apply quad_ext <;> apply Fin.ext
+  · change high (g 0) * 32768 + lowResidue g % 32768 = (g 0).val
+    unfold lowResidue high low; omega
+  · change high (g 1) * 32768 + lowResidue g / 32768 % 32768 = (g 1).val
+    unfold lowResidue high low; omega
+  · change high (g 2) * 32768 + lowResidue g / 1073741824 % 32768 = (g 2).val
+    unfold lowResidue high low; omega
+  · change high (g 3) * 32768 + lowResidue g / 35184372088832 % 32768 = (g 3).val
+    unfold lowResidue high low; omega
+
+/-- **Exactly uniform mask sums, statistical tags.** For every choice of the twelve
+high bits, the group sum is the residue translated by a constant, so the map from
+the residue `v ∈ [0, P60)` to the sum is a bijection of the field: a uniform `v`
+gives an exactly uniform sum, independent of the high bits. -/
+theorem stat_limb_sum_exactly_uniform (hi : Fin 4 → Fin 8) :
+    (∀ v : F, limbSum (statLimbs v.val hi) =
+      v + highShift ((hi 0).val + 32768 * (hi 1).val + 1073741824 * (hi 2).val +
+        35184372088832 * (hi 3).val)) ∧
+    OnePreimage (fun v : F => limbSum (statLimbs v.val hi)) := by
+  have sum (v : F) : limbSum (statLimbs v.val hi) =
+      v + highShift ((hi 0).val + 32768 * (hi 1).val + 1073741824 * (hi 2).val +
+        35184372088832 * (hi 3).val) := by
+    rw [limbSum_eq, lowResidue_statLimbs v.val (by have := v.isLt; unfold P60 at this; omega),
+      highPart_statLimbs, natCast_val]
+  refine ⟨sum, fun y => ⟨y - highShift ((hi 0).val + 32768 * (hi 1).val +
+    1073741824 * (hi 2).val + 35184372088832 * (hi 3).val), ?_, fun z hz => ?_⟩⟩
+  · change limbSum (statLimbs _ hi) = y
+    rw [sum]
+    grind only
+  · have e : limbSum (statLimbs z.val hi) = y := hz
+    rw [sum] at e
+    grind only
+
+/-- The four radix-`2^15` digits of `v`, and the value of a digit tuple. -/
+def digits15 (v : Nat) : Fin 4 → Fin 32768 :=
+  quad ⟨v % 32768, Nat.mod_lt _ (by decide)⟩ ⟨v / 32768 % 32768, Nat.mod_lt _ (by decide)⟩
+    ⟨v / 1073741824 % 32768, Nat.mod_lt _ (by decide)⟩
+    ⟨v / 35184372088832 % 32768, Nat.mod_lt _ (by decide)⟩
+
+def value15 (d : Fin 4 → Fin 32768) : Nat :=
+  (d 0).val + 32768 * (d 1).val + 1073741824 * (d 2).val + 35184372088832 * (d 3).val
+
+/-- Radix-`2^15` digits are a bijection between `[0, 2^60)` and digit tuples, hence
+between `[0, P60)` and the tuples of value below `P60`. -/
+theorem digits15_bijection :
+    (∀ v, v < 2^60 → value15 (digits15 v) = v) ∧
+    (∀ d, value15 d < 2^60 ∧ digits15 (value15 d) = d) := by
+  refine ⟨fun v hv => ?_, fun d => ?_⟩
+  · change v % 32768 + 32768 * (v / 32768 % 32768) + 1073741824 * (v / 1073741824 % 32768) +
+      35184372088832 * (v / 35184372088832 % 32768) = v
+    omega
+  · have b0 := (d 0).isLt
+    have b1 := (d 1).isLt
+    have b2 := (d 2).isLt
+    have b3 := (d 3).isLt
+    refine ⟨by unfold value15; omega, ?_⟩
+    apply quad_ext <;> apply Fin.ext
+    · change value15 d % 32768 = (d 0).val
+      unfold value15; omega
+    · change value15 d / 32768 % 32768 = (d 1).val
+      unfold value15; omega
+    · change value15 d / 1073741824 % 32768 = (d 2).val
+      unfold value15; omega
+    · change value15 d / 35184372088832 % 32768 = (d 3).val
+      unfold value15; omega
+
+/-- `CompactZk` and `ZeroAbortZk` (`blind`, `|_, digit| digit - 16384`): limb `l`
+is the `l`-th radix-`2^15` digit of the residue `v`, minus `16384`. -/
+def compactSum (v : Nat) : F :=
+  (((digits15 v 0).val : Nat) : F) - 16384 +
+    32768 * ((((digits15 v 1).val : Nat) : F) - 16384) +
+    1073741824 * ((((digits15 v 2).val : Nat) : F) - 16384) +
+    35184372088832 * ((((digits15 v 3).val : Nat) : F) - 16384)
+
+/-- **Exactly uniform mask sums, `CompactZk` and `ZeroAbortZk`.** The group sum is
+the residue minus the constant `16384 · (2^60 - 1)/(2^15 - 1) = 16384 · 35185445863425`,
+so a uniform residue `v ∈ [0, P60)` gives an exactly uniform sum. -/
+theorem compact_limb_sum_exactly_uniform :
+    (∀ v : F, compactSum v.val = v - 16384 * 35185445863425) ∧
+    OnePreimage (fun v : F => compactSum v.val) := by
+  have sum (v : F) : compactSum v.val = v - 16384 * 35185445863425 := by
+    have e : v.val % 32768 + 32768 * (v.val / 32768 % 32768) +
+        1073741824 * (v.val / 1073741824 % 32768) +
+        35184372088832 * (v.val / 35184372088832 % 32768) = v.val := by
+      have := v.isLt
+      unfold P60 at this
+      omega
+    have c : ((v.val % 32768 + 32768 * (v.val / 32768 % 32768) +
+        1073741824 * (v.val / 1073741824 % 32768) +
+        35184372088832 * (v.val / 35184372088832 % 32768) : Nat) : F) = v := by
+      rw [e]
+      exact natCast_val v
+    have s : ((v.val % 32768 + 32768 * (v.val / 32768 % 32768) +
+        1073741824 * (v.val / 1073741824 % 32768) +
+        35184372088832 * (v.val / 35184372088832 % 32768) : Nat) : F) =
+        ((v.val % 32768 : Nat) : F) + 32768 * ((v.val / 32768 % 32768 : Nat) : F) +
+        1073741824 * ((v.val / 1073741824 % 32768 : Nat) : F) +
+        35184372088832 * ((v.val / 35184372088832 % 32768 : Nat) : F) := by
+      grind only
+    have hv := c.symm.trans s
+    change ((v.val % 32768 : Nat) : F) - 16384 +
+      32768 * (((v.val / 32768 % 32768 : Nat) : F) - 16384) +
+      1073741824 * (((v.val / 1073741824 % 32768 : Nat) : F) - 16384) +
+      35184372088832 * (((v.val / 35184372088832 % 32768 : Nat) : F) - 16384) = _
+    generalize ((v.val % 32768 : Nat) : F) = d0 at hv ⊢
+    generalize ((v.val / 32768 % 32768 : Nat) : F) = d1 at hv ⊢
+    generalize ((v.val / 1073741824 % 32768 : Nat) : F) = d2 at hv ⊢
+    generalize ((v.val / 35184372088832 % 32768 : Nat) : F) = d3 at hv ⊢
+    grind only
+  refine ⟨sum, fun y => ⟨y + 16384 * 35185445863425, ?_, fun z hz => ?_⟩⟩
+  · change compactSum _ = y
+    rw [sum]
+    grind only
+  · have e : compactSum z.val = y := hz
+    rw [sum] at e
+    grind only
+
+/-- The pinned constant coefficient: four limbs of value zero sum to zero. -/
+theorem limbSum_pinned : limbSum (fun _ => (⟨131072, by decide⟩ : Digit)) = 0 := by
+  decide +kernel
+
+/-- A group is determined by its high bits, its sum, and a low residue below `P60`. -/
+theorem tied_group_unique (g h : Fin 4 → Digit) (hi : ∀ l, high (g l) = high (h l))
+    (rg : lowResidue g < P60) (rh : lowResidue h < P60) (sum : limbSum g = limbSum h) :
+    g = h := by
+  have hp : highPart g = highPart h := by
+    unfold highPart
+    rw [hi 0, hi 1, hi 2, hi 3]
+  rw [limbSum_eq, limbSum_eq, hp] at sum
+  have c : ((lowResidue g : Nat) : F) = ((lowResidue h : Nat) : F) := by grind only
+  have e := natCast_inj rg rh c
+  have g0 := Nat.mod_lt (g 0).val (show 0 < 32768 by decide)
+  have g1 := Nat.mod_lt (g 1).val (show 0 < 32768 by decide)
+  have g2 := Nat.mod_lt (g 2).val (show 0 < 32768 by decide)
+  have g3 := Nat.mod_lt (g 3).val (show 0 < 32768 by decide)
+  have k0 := Nat.mod_lt (h 0).val (show 0 < 32768 by decide)
+  have k1 := Nat.mod_lt (h 1).val (show 0 < 32768 by decide)
+  have k2 := Nat.mod_lt (h 2).val (show 0 < 32768 by decide)
+  have k3 := Nat.mod_lt (h 3).val (show 0 < 32768 by decide)
+  have i0 := hi 0
+  have i1 := hi 1
+  have i2 := hi 2
+  have i3 := hi 3
+  unfold lowResidue low at e
+  unfold high at i0 i1 i2 i3
+  apply quad_ext <;> apply Fin.ext <;> omega
+
+end Limbs
+
 def projectSalt (a : Salt P) (j : Fin 8) (r : Fin P.rings) :=
   rqToSlots P60 8 ZETA16 (fun i => center (a r i)) j
 
@@ -2274,19 +2670,553 @@ theorem projection_entropy (salts : Sample (Salt P)) (nd : salts.data.Nodup)
   rw [Rat.mul_inv_cancel _ (Rat.ne_of_gt pos)] at h
   grind only
 
-/-- PM60 statistical hiding for families satisfying the slot collision
-law, averaged over the public seed. -/
+/-! ### Salt entropy given the ties
+
+The three tie rings are leakage on the salt. Tie `t` publishes, at each non-constant
+coefficient `i`, the sum of the four limbs that rings `4t .. 4t+3` hold at `i`, plus a
+function of the witness and the pad rings
+(`crates/spliff-verify/src/sumcheck.rs::masked_row`, `MASK_RINGS`, `LIMBS`). Given
+those sums the salt is uniform on the salts consistent with them: in each tied group
+only the twelve high bits remain free. -/
+
+theorem mask_rings_le : 4 * P.ties ≤ P.rings := by cases P <;> decide
+
+/-- The four limbs of tie `t` at coefficient `i`. -/
+def tieGroup (a : Salt P) (t : Fin P.ties) (i : Fin 64) (l : Fin 4) : Digit :=
+  a ⟨4 * t.val + l.val, by
+    have := mask_rings_le P
+    have := t.isLt
+    have := l.isLt
+    omega⟩ i
+
+/-- The salt is consistent with the mask values `τ`: at every non-constant
+coefficient each tie group is one that `uniform_groups` writes (low residue below
+`P60`) and its sum is the given field element. -/
+def Tied (τ : Fin P.ties → Fin 64 → F) (a : Salt P) : Prop :=
+  ∀ (t : Fin P.ties) (i : Fin 64), i.val ≠ 0 →
+    lowResidue (tieGroup P a t i) < P60 ∧ limbSum (tieGroup P a t i) = τ t i
+
+/-- The twelve high bits of a group as one symbol. -/
+def high12 (g : Fin 4 → Digit) : Fin (2^12) :=
+  ⟨high (g 0) + 8 * high (g 1) + 64 * high (g 2) + 512 * high (g 3), by
+    have := high_lt (g 0)
+    have := high_lt (g 1)
+    have := high_lt (g 2)
+    have := high_lt (g 3)
+    omega⟩
+
+private theorem high12_inj (g h : Fin 4 → Digit) (e : high12 g = high12 h) (l : Fin 4) :
+    high (g l) = high (h l) := by
+  have v : high (g 0) + 8 * high (g 1) + 64 * high (g 2) + 512 * high (g 3) =
+      high (h 0) + 8 * high (h 1) + 64 * high (h 2) + 512 * high (h 3) := congrArg Fin.val e
+  have := high_lt (g 0)
+  have := high_lt (g 1)
+  have := high_lt (g 2)
+  have := high_lt (g 3)
+  have := high_lt (h 0)
+  have := high_lt (h 1)
+  have := high_lt (h 2)
+  have := high_lt (h 3)
+  match l with
+  | ⟨0,_⟩ => change high (g 0) = high (h 0); omega
+  | ⟨1,_⟩ => change high (g 1) = high (h 1); omega
+  | ⟨2,_⟩ => change high (g 2) = high (h 2); omega
+  | ⟨3,_⟩ => change high (g 3) = high (h 3); omega
+  | ⟨n+4,hl⟩ => omega
+
+/-- What remains free above the first `8 s` coefficients once the ties are fixed:
+twelve bits per tied group, and every digit of the other rings. -/
+def maskCode (S : Support) (a : Salt P) (t : Fin P.ties) (i : Fin (64-8*slots S)) :
+    Fin (2^12) :=
+  high12 (tieGroup P a t ⟨i.val+8*slots S,by omega⟩)
+
+def restCode (S : Support) (a : Salt P) (r : Fin (P.rings - 4*P.ties))
+    (i : Fin (64-8*slots S)) : Digit :=
+  a ⟨4*P.ties + r.val,by have := r.isLt; omega⟩ ⟨i.val+8*slots S,by omega⟩
+
+private theorem tied_high (S : Support) (hn : ∃ i, S i) (τ : Fin P.ties → Fin 64 → F)
+    (a b : Salt P) (ta : Tied P τ a) (tb : Tied P τ b)
+    (em : maskCode P S a = maskCode P S b) (er : restCode P S a = restCode P S b) :
+    highDigits P S a = highDigits P S b := by
+  have positive : 0 < slots S := (stat_lhl_v4_all_255_slot_characters_bound S hn).2.2.1
+  have le := mask_rings_le P
+  funext r i
+  change a r ⟨i.val+8*slots S,by omega⟩ = b r ⟨i.val+8*slots S,by omega⟩
+  by_cases hr : r.val < 4 * P.ties
+  · have ht : r.val / 4 < P.ties := by omega
+    have nz : (⟨i.val+8*slots S,by omega⟩ : Fin 64).val ≠ 0 := by
+      change i.val + 8*slots S ≠ 0
+      omega
+    have ha := ta ⟨r.val / 4,ht⟩ ⟨i.val+8*slots S,by omega⟩ nz
+    have hb := tb ⟨r.val / 4,ht⟩ ⟨i.val+8*slots S,by omega⟩ nz
+    have code : high12 (tieGroup P a ⟨r.val / 4,ht⟩ ⟨i.val+8*slots S,by omega⟩) =
+        high12 (tieGroup P b ⟨r.val / 4,ht⟩ ⟨i.val+8*slots S,by omega⟩) :=
+      congrFun (congrFun em ⟨r.val / 4,ht⟩) i
+    have geq := tied_group_unique _ _ (high12_inj _ _ code) ha.1 hb.1 (ha.2.trans hb.2.symm)
+    have hr' : r = ⟨4 * (r.val / 4) + r.val % 4,by omega⟩ :=
+      Fin.ext (by change r.val = 4 * (r.val / 4) + r.val % 4; omega)
+    rw [hr']
+    exact congrFun geq ⟨r.val % 4,by omega⟩
+  · have hr' : r = ⟨4 * P.ties + (r.val - 4 * P.ties),by have := r.isLt; omega⟩ :=
+      Fin.ext (by change r.val = 4 * P.ties + (r.val - 4 * P.ties); omega)
+    rw [hr']
+    exact congrFun (congrFun er ⟨r.val - 4 * P.ties,by have := r.isLt; omega⟩) i
+
+private def pairs {α β : Type} (xs : List α) (ys : List β) : List (α × β) :=
+  xs.flatMap fun a => ys.map fun b => (a,b)
+
+private theorem pairs_mem {α β : Type} (xs : List α) (ys : List β) (a : α) (b : β)
+    (ha : a ∈ xs) (hb : b ∈ ys) : (a,b) ∈ pairs xs ys :=
+  List.mem_flatMap.mpr ⟨a,ha,List.mem_map.mpr ⟨b,hb,rfl⟩⟩
+
+private theorem pairs_length {α β : Type} (xs : List α) (ys : List β) :
+    (pairs xs ys).length = xs.length * ys.length := by
+  induction xs with
+  | nil => simp [pairs]
+  | cons a l ih =>
+    unfold pairs at ih ⊢
+    rw [List.flatMap_cons,List.length_append,List.length_map,ih,List.length_cons,
+      Nat.succ_mul,Nat.add_comm]
+
+open Classical in
+private theorem tied_fibre_count (salts : List (Salt P)) (nd : salts.Nodup)
+    (τ : Fin P.ties → Fin 64 → F) (tied : ∀ a ∈ salts, Tied P τ a)
+    (x : Salt P) (S : Support) (hn : ∃ i, S i) :
+    let inClass := fun z => decide (∀ i, S i → projectSalt P x i = projectSalt P z i)
+    (salts.filter inClass).length ≤
+      2^(12 * (64 - 8*slots S) * P.ties + 18 * (64 - 8*slots S) * (P.rings - 4*P.ties)) := by
+  intro inClass
+  let group := salts.filter inClass
+  let code := fun a : Salt P => (maskCode P S a, restCode P S a)
+  let values := pairs (tables (tables (List.finRange (2^12)) (64-8*slots S)) P.ties)
+    (tables (tables (List.finRange (2^18)) (64-8*slots S)) (P.rings - 4*P.ties))
+  have distinct : (group.map code).Nodup := by
+    apply List.pairwise_map.mpr
+    have aux (l : List (Salt P)) (nd' : l.Nodup)
+        (ok : ∀ a ∈ l, (∀ j, S j → projectSalt P x j = projectSalt P a j) ∧ Tied P τ a) :
+        l.Pairwise (fun a b => code a ≠ code b) := by
+      induction l with
+      | nil => exact List.Pairwise.nil
+      | cons a l ih =>
+        have h := List.nodup_cons.mp nd'
+        apply List.pairwise_cons.mpr
+        refine ⟨fun b hb eq => ?_,ih h.2 (fun b hb => ok b (.tail _ hb))⟩
+        have oa := ok a List.mem_cons_self
+        have ob := ok b (.tail _ hb)
+        have hd := tied_high P S hn τ a b oa.2 ob.2 (congrArg Prod.fst eq) (congrArg Prod.snd eq)
+        exact h.1 ((high_inj P S hn a b (fun j hj =>
+          (oa.1 j hj).symm.trans (ob.1 j hj)) hd).symm ▸ hb)
+    exact aux group (nd.sublist List.filter_sublist) fun a ha =>
+      ⟨_root_.of_decide_eq_true (List.mem_filter.mp ha).2,tied a (List.mem_filter.mp ha).1⟩
+  have bound := distinct.length_le_of_subset (l₂ := values)
+    (fun c _ => pairs_mem _ _ c.1 c.2
+      (tables_mem _ (tables_mem _ List.mem_finRange _) P.ties c.1)
+      (tables_mem _ (tables_mem _ List.mem_finRange _) (P.rings - 4*P.ties) c.2))
+  unfold values at bound
+  rw [List.length_map,pairs_length,tables_length,tables_length,tables_length,tables_length,
+    List.length_finRange,List.length_finRange,← Nat.pow_mul,← Nat.pow_mul,← Nat.pow_mul,
+    ← Nat.pow_mul,← Nat.pow_add] at bound
+  simpa only [Nat.mul_assoc] using bound
+
+/-- Base-two logarithm, less one, of the number of salts consistent with given tie
+values: each of the `63` non-constant coefficients of a tie leaves `2^12` groups,
+the constant coefficients of the mask rings are pinned, and the other rings are free.
+One bit is given up because the groups of the other bank rings are also drawn by
+`uniform_groups`, which leaves `P60 · 2^12` of the `2^72` values of a group
+(`tied_support_size`). -/
+def condBits := (P.rings - 4*P.ties) * 64 * 18 + P.ties * 63 * 12 - 1
+
+/-- The count behind `condBits`, for a bank whose non-mask rings hold sixteen
+`uniform_groups` groups each and whose `rank` error rings are free. -/
+theorem tied_support_size :
+    2^(condBits P) ≤ (2^12)^(63 * P.ties) *
+      (P60 * 2^12)^(16 * (P.rings - P.rank - 4*P.ties)) * (2^18)^(64 * P.rank) := by
+  cases P <;> decide +kernel
+
+/-- **Projection entropy of the salt given the ties.** For a duplicate-free support
+of at least `2^condBits` salts, all consistent with the tie values `τ`, an `s`-slot
+projection of the salt has collision probability at most `2^-(entropy P S)`:
+the unconditional `144 s` bits per ring, less the fixed constants, less
+`ties · 8 s · 60` bits for the tie coefficients that lie in the projection. -/
+theorem tied_projection_entropy (salts : Sample (Salt P)) (nd : salts.data.Nodup)
+    (τ : Fin P.ties → Fin 64 → F) (tied : ∀ a ∈ salts.data, Tied P τ a)
+    (large : 2^(condBits P) ≤ salts.data.length)
+    (x : Salt P) (S : Support) (hn : ∃ i, S i) :
+    size (entropy P S) * salts.E (fibre (projectSalt P) x S) ≤ 1 := by
+  classical
+  let inClass := fun z => decide (∀ i, S i → projectSalt P x i = projectSalt P z i)
+  have count (l : List (Salt P)) :
+      (l.map (fibre (projectSalt P) x S)).sum = ((l.filter inClass).length : Rat) := by
+    induction l with
+    | nil => rfl
+    | cons z l ih =>
+      rw [List.map_cons,List.sum_cons,ih]
+      by_cases e : ∀ i, S i → projectSalt P x i = projectSalt P z i
+      · have h : inClass z = true := decide_eq_true e
+        rw [List.filter_cons_of_pos h,List.length_cons,Rat.natCast_add,Rat.natCast_ofNat,
+          fibre,ite_eq_left e,Rat.add_comm]
+      · have h : ¬ inClass z = true := fun he => e (of_decide_eq_true he)
+        rw [List.filter_cons_of_neg h,fibre,ite_eq_right e,Rat.zero_add]
+  have e : entropy P S + (12 * (64 - 8*slots S) * P.ties +
+      18 * (64 - 8*slots S) * (P.rings - 4*P.ties)) ≤ condBits P := by
+    have bounds := stat_lhl_v4_all_255_slot_characters_bound S hn
+    dsimp only at bounds
+    unfold entropy condBits slots
+    cases P <;> simp only [Profile.rings,Profile.ties] <;> omega
+  have card : 2^(entropy P S) * (salts.data.filter inClass).length ≤ salts.data.length := by
+    apply Nat.le_trans (Nat.mul_le_mul_left _ (tied_fibre_count P salts.data nd τ tied x S hn))
+    rw [← Nat.pow_add]
+    exact Nat.le_trans (Nat.pow_le_pow_right (by decide) e) large
+  have rate := Rat.natCast_le_natCast.mpr card
+  rw [Rat.natCast_mul] at rate
+  change size (entropy P S) * ((salts.data.length : Rat)⁻¹ *
+    (salts.data.map (fibre (projectSalt P) x S)).sum) ≤ 1
+  rw [count, size]
+  have pos := Rat.natCast_pos.mpr salts.pos
+  have h := Rat.mul_le_mul_of_nonneg_right rate (Rat.le_of_lt (Rat.inv_pos.mpr pos))
+  rw [Rat.mul_inv_cancel _ (Rat.ne_of_gt pos)] at h
+  grind only
+
+/-- Collision law of the root for the key family: two salts whose slot projections
+agree exactly on `S` collide with probability at most `2^(capacity P S) / m`,
+`m` the number of root values. For a uniform key `[A | I]` this holds because the
+key is independent across the eight CRT slots and each slot is a field: on a slot
+where the salts differ the root difference is uniform or never zero, and on a slot
+where they agree it is zero. That argument is not formalized here; the law is a
+hypothesis on the key family. -/
+def RootCollisionLaw {K Y : Type} (keys : Sample K) (m : Rat) (root : K → Salt P → Y) :
+    Prop :=
+  ∀ x z, m * keys.E (fun k => hit (root k x) (root k z)) ≤
+    size (capacity P (agree (projectSalt P) x z))
+
+/-- **PM60 statistical hiding of the root given the ties.** `salts` is the law of the
+salt conditioned on the three tie rings: uniform on a duplicate-free support of at
+least `2^condBits` salts, each consistent with the tie values `τ`
+(`crates/spliff-prover/src/terminal.rs::blind`, statistical tags, after
+`uniform_groups`). `root k` is the commitment root as a function of the salt for the
+key `k`; the witness and the pad rings are fixed inside it. Under `RootCollisionLaw`
+the key-averaged distance of (key, root) from (key, uniform) is below `2^-128`, for
+every value `τ` of the ties, hence also on average over the ties.
+
+The tie rings themselves are not part of the hash: their non-constant coefficients
+are exactly uniform (`stat_limb_sum_exactly_uniform`,
+`linear_tie_limb_mask_hides_nonconstant`). Pad rings and the two-column bank are not
+modeled here. -/
 theorem pm60_statistical_hiding {K Y : Type}
     (keys : Sample K) (ys : Sample Y) (salts : Sample (Salt P))
-    (nd : salts.data.Nodup) (large : 2^((P.rings*64-P.ties*4)*18) ≤ salts.data.length)
-    (m : Rat) (hash : K → Salt P → Y)
+    (nd : salts.data.Nodup) (τ : Fin P.ties → Fin 64 → F)
+    (tied : ∀ a ∈ salts.data, Tied P τ a)
+    (large : 2^(condBits P) ≤ salts.data.length)
+    (m : Rat) (root : K → Salt P → Y)
     (uniform : ∀ y, m * ys.E (hit y) = 1)
-    (collision : ∀ x z, m * keys.E (fun k => hit (hash k x) (hash k z)) ≤
-      size (capacity P (agree (projectSalt P) x z))) :
-    distance keys ys salts m hash < 1 / size 128 :=
-  statistical_hiding P keys ys salts m hash (projectSalt P) uniform
-    (projection_entropy P salts nd (P.ties*4) (by cases P <;> decide) large) collision
+    (collision : RootCollisionLaw P keys m root) :
+    distance keys ys salts m root < 1 / size 128 :=
+  statistical_hiding P keys ys salts m root (projectSalt P) uniform
+    (tied_projection_entropy P salts nd τ tied large) collision
 
 end V4
+
+private theorem sub_eq_add_zero_sub {R : Type} [CommRing R] (v c : R) : v - c = v + (0 - c) := by
+  grind only
+
+open V4 in
+/-- **The tie mask the prover builds is an exactly uniform tail.** The first clause
+is the pinned constant coefficient. For the statistical tags and every choice of
+the high bits, and for `CompactZk` and `ZeroAbortZk`, the map from the 63 residues
+that `uniform_groups` draws to the 63 published non-constant tie coefficients is a
+bijection of `F^63`, whatever the inner product `inner`. This discharges the
+uniform-tail premise of `linear_tie_zero_ct_mask_hides_nonconstant` for the masks
+of `crates/spliff-prover/src/terminal.rs::blind`. -/
+theorem linear_tie_limb_mask_hides_nonconstant (inner : Fin 64 → F) :
+    limbSum (fun _ => (⟨131072, by decide⟩ : Digit)) = 0 ∧
+    (∀ hi : Fin 63 → Fin 4 → Fin 8,
+      OnePreimage (fun v : LinearTail => fun j : Fin 63 =>
+        maskedTie inner (fun i => limbSum (statLimbs (v i).val (hi i))) j.succ)) ∧
+    OnePreimage (fun v : LinearTail => fun j : Fin 63 =>
+      maskedTie inner (fun i => compactSum (v i).val) j.succ) := by
+  have shifted (g : Fin 63 → F → F) (c : Fin 63 → F) (hg : ∀ j v, g j v = v + c j) :
+      OnePreimage (fun v : LinearTail => fun j : Fin 63 =>
+        maskedTie inner (fun i => g i (v i)) j.succ) := by
+    intro t
+    refine ⟨fun j => t j - inner j.succ - c j, ?_, ?_⟩
+    · funext j
+      change inner j.succ + g j (t j - inner j.succ - c j) = t j
+      rw [hg]
+      grind only
+    · intro v eq
+      funext j
+      have e : inner j.succ + g j (v j) = t j := congrFun eq j
+      rw [hg] at e
+      grind only
+  refine ⟨limbSum_pinned, fun hi => ?_, ?_⟩
+  · exact shifted (fun j v => limbSum (statLimbs v.val (hi j))) _
+      (fun j v => (stat_limb_sum_exactly_uniform (hi j)).1 v)
+  · exact shifted (fun _ v => compactSum v.val) (fun _ => 0 - 16384 * 35185445863425)
+      (fun _ v => (compact_limb_sum_exactly_uniform.1 v).trans (sub_eq_add_zero_sub _ _))
+
+/-! ## Libra masking of the direct sumcheck
+
+Model of `crates/spliff-prover/src/sumcheck.rs::prove_masked` at fixed challenges,
+over any commutative ring in which `2` and the two dummy equality weights are
+invertible (`Slot8`, `E4`). The table has `2^n` rows; rows `2^n - 2` and `2^n - 1`
+are the dummy rows `(padA, 0, 0)` and `(0, padB, 0)`. Round `i` sends
+
+  `(zero_i + half_i + u_i, two_i + half_i + 2 (v_i - u_i) - u_i)`,
+
+where `zero_i`, `two_i` are the values at `0` and `2` of the round polynomial of
+the unmasked table, `half_i` is half the mask evaluation carried from the earlier
+rounds, and `u_i (1 - 2X) + v_i X (X - 1)` is the fresh mask on the basis of
+`crates/spliff-verify/src/sumcheck.rs::basis`. The final pair `(a, b)` is sent in
+the clear. -/
+
+namespace LibraSlot
+
+variable {E : Type} [CommRing E]
+
+/-- What a witness contributes once the challenges are fixed. `zero i A B` and
+`two i A B` are the values at `0` and `2` of the round-`i` polynomial of the
+unmasked table with dummy pads `A`, `B`; they may depend on the witness, the row
+weights, the earlier challenges and both pads in any way. `left` and `right` are
+the witness rows' part of the final multiplicands. -/
+structure Witness (E : Type) where
+  zero : Nat → E → E → E
+  two : Nat → E → E → E
+  left : E
+  right : E
+
+/-- Pads: `(u_i, v_i)` for each round, then `padA` and `padB`. -/
+abbrev Pads (E : Type) := List (E × E) × E × E
+
+/-- Transcript: the two sent values of each round, then the final pair `(a, b)`. -/
+abbrev Transcript (E : Type) := List (E × E) × E × E
+
+/-- `zero + half + u` with `half = mask / 2`. -/
+def msgZero (inv2 zero m u : E) : E := zero + inv2 * m + u
+
+/-- `two + half + d + d - u` with `d = v - u`. -/
+def msgTwo (inv2 two m u v : E) : E := two + inv2 * m + (v - u) + (v - u) - u
+
+/-- The mask evaluation `half + u (1 - 2c) + v c (c - 1)` at the challenge `c`. -/
+def nextMask (inv2 m u v c : E) : E := inv2 * m + u * (1 - (c + c)) + v * (c * (c - 1))
+
+def padU (inv2 zero m s : E) : E := s - zero - inv2 * m
+
+def padV (inv2 two m u t : E) : E := inv2 * (t - two - inv2 * m + u + u + u)
+
+theorem padU_msgZero (inv2 zero m u : E) : padU inv2 zero m (msgZero inv2 zero m u) = u := by
+  unfold padU msgZero
+  grind only
+
+theorem msgZero_padU (inv2 zero m s : E) : msgZero inv2 zero m (padU inv2 zero m s) = s := by
+  unfold padU msgZero
+  grind only
+
+theorem padV_msgTwo (inv2 : E) (h2 : (1 + 1) * inv2 = 1) (two m u v : E) :
+    padV inv2 two m u (msgTwo inv2 two m u v) = v := by
+  unfold padV msgTwo
+  grind only
+
+theorem msgTwo_padV (inv2 : E) (h2 : (1 + 1) * inv2 = 1) (two m u t : E) :
+    msgTwo inv2 two m u (padV inv2 two m u t) = t := by
+  unfold padV msgTwo
+  grind only
+
+/-- The round messages from round `i` on, given the mask evaluation `m` carried in. -/
+def messages (inv2 : E) (r : Nat → E) (w : Witness E) (A B : E) :
+    Nat → E → List (E × E) → List (E × E)
+  | _, _, [] => []
+  | i, m, (u, v) :: ps =>
+    (msgZero inv2 (w.zero i A B) m u, msgTwo inv2 (w.two i A B) m u v) ::
+      messages inv2 r w A B (i+1) (nextMask inv2 m u v (r i)) ps
+
+/-- The pads that produce given round messages, round by round. -/
+def unmask (inv2 : E) (r : Nat → E) (w : Witness E) (A B : E) :
+    Nat → E → List (E × E) → List (E × E)
+  | _, _, [] => []
+  | i, m, (s, t) :: ms =>
+    (padU inv2 (w.zero i A B) m s,
+        padV inv2 (w.two i A B) m (padU inv2 (w.zero i A B) m s) t) ::
+      unmask inv2 r w A B (i+1)
+        (nextMask inv2 m (padU inv2 (w.zero i A B) m s)
+          (padV inv2 (w.two i A B) m (padU inv2 (w.zero i A B) m s) t) (r i)) ms
+
+theorem messages_length (inv2 : E) (r : Nat → E) (w : Witness E) (A B : E)
+    (ps : List (E × E)) : ∀ i m, (messages inv2 r w A B i m ps).length = ps.length := by
+  induction ps with
+  | nil => intro i m; rfl
+  | cons p ps ih =>
+    intro i m
+    obtain ⟨u, v⟩ := p
+    simp only [messages, List.length_cons, ih]
+
+theorem unmask_length (inv2 : E) (r : Nat → E) (w : Witness E) (A B : E)
+    (ms : List (E × E)) : ∀ i m, (unmask inv2 r w A B i m ms).length = ms.length := by
+  induction ms with
+  | nil => intro i m; rfl
+  | cons p ms ih =>
+    intro i m
+    obtain ⟨s, t⟩ := p
+    simp only [unmask, List.length_cons, ih]
+
+theorem unmask_messages (inv2 : E) (h2 : (1 + 1) * inv2 = 1) (r : Nat → E) (w : Witness E)
+    (A B : E) (ps : List (E × E)) :
+    ∀ i m, unmask inv2 r w A B i m (messages inv2 r w A B i m ps) = ps := by
+  induction ps with
+  | nil => intro i m; rfl
+  | cons p ps ih =>
+    intro i m
+    obtain ⟨u, v⟩ := p
+    simp only [messages, unmask]
+    rw [padU_msgZero, padV_msgTwo inv2 h2, ih]
+
+theorem messages_unmask (inv2 : E) (h2 : (1 + 1) * inv2 = 1) (r : Nat → E) (w : Witness E)
+    (A B : E) (ms : List (E × E)) :
+    ∀ i m, messages inv2 r w A B i m (unmask inv2 r w A B i m ms) = ms := by
+  induction ms with
+  | nil => intro i m; rfl
+  | cons p ms ih =>
+    intro i m
+    obtain ⟨s, t⟩ := p
+    simp only [unmask, messages]
+    rw [msgZero_padU, msgTwo_padV inv2 h2, ih]
+
+/-- `r_1 ⋯ r_k`. -/
+def suffixProd (r : Nat → E) : Nat → E
+  | 0 => 1
+  | k+1 => suffixProd r k * r (k+1)
+
+/-- Equality weight of row `2^n - 2` at the point `r` (low bit first, as
+`crates/spliff-verify/src/sumcheck.rs::cube`): `(1 - r_0) r_1 ⋯ r_{n-1}`. -/
+def weightA (r : Nat → E) (n : Nat) : E := (1 - r 0) * suffixProd r (n - 1)
+
+/-- Equality weight of row `2^n - 1`: `r_0 r_1 ⋯ r_{n-1}`. -/
+def weightB (r : Nat → E) (n : Nat) : E := r 0 * suffixProd r (n - 1)
+
+/-- The transcript of an `n`-round masked sumcheck from the pads. -/
+def transcript (inv2 : E) (r : Nat → E) (n : Nat) (w : Witness E) (p : Pads E) :
+    Transcript E :=
+  (messages inv2 r w p.2.1 p.2.2 0 0 p.1,
+    w.left + weightA r n * p.2.1, w.right + weightB r n * p.2.2)
+
+/-- The pads from the transcript: the final pair gives the two dummy pads, and then
+each round gives its two pads. -/
+def recover (inv2 : E) (r : Nat → E) (ia ib : E) (w : Witness E) (t : Transcript E) :
+    Pads E :=
+  (unmask inv2 r w ((t.2.1 - w.left) * ia) ((t.2.2 - w.right) * ib) 0 0 t.1,
+    (t.2.1 - w.left) * ia, (t.2.2 - w.right) * ib)
+
+/-- **The pads and the transcript determine each other.** For fixed challenges whose
+two dummy equality weights are units, with `2` a unit, and for every witness, the
+map from the pads `((u_i, v_i)_i, padA, padB)` to the transcript
+`((zero_i, two_i)_i, a, b)` has the two-sided inverse `recover` and keeps the number
+of rounds. -/
+theorem masked_sumcheck_pad_bijection (inv2 : E) (h2 : (1 + 1) * inv2 = 1) (r : Nat → E)
+    (n : Nat) (ia ib : E) (ha : weightA r n * ia = 1) (hb : weightB r n * ib = 1)
+    (w : Witness E) :
+    (∀ p, recover inv2 r ia ib w (transcript inv2 r n w p) = p) ∧
+    (∀ t, transcript inv2 r n w (recover inv2 r ia ib w t) = t) ∧
+    (∀ p, (transcript inv2 r n w p).1.length = p.1.length) ∧
+    (∀ t, (recover inv2 r ia ib w t).1.length = t.1.length) := by
+  refine ⟨fun p => ?_, fun t => ?_, fun p => messages_length inv2 r w _ _ _ 0 0,
+    fun t => unmask_length inv2 r w _ _ _ 0 0⟩
+  · obtain ⟨ps, A, B⟩ := p
+    have eA : (w.left + weightA r n * A - w.left) * ia = A := by
+      generalize weightA r n = wa at ha ⊢
+      grind only
+    have eB : (w.right + weightB r n * B - w.right) * ib = B := by
+      generalize weightB r n = wb at hb ⊢
+      grind only
+    dsimp only [recover, transcript]
+    rw [eA, eB, unmask_messages inv2 h2]
+  · obtain ⟨ms, a, b⟩ := t
+    have ea : w.left + weightA r n * ((a - w.left) * ia) = a := by
+      generalize weightA r n = wa at ha ⊢
+      grind only
+    have eb : w.right + weightB r n * ((b - w.right) * ib) = b := by
+      generalize weightB r n = wb at hb ⊢
+      grind only
+    dsimp only [recover, transcript]
+    rw [messages_unmask inv2 h2, ea, eb]
+
+private theorem filter_count_of_bijection {α : Type} (coins : List α) (nd : coins.Nodup)
+    (σ τ : α → α) (hτσ : ∀ c, τ (σ c) = c) (hστ : ∀ c, σ (τ c) = c)
+    (hσ : ∀ c ∈ coins, σ c ∈ coins) (hτ : ∀ c ∈ coins, τ c ∈ coins) (g : α → Bool) :
+    (coins.filter (fun c => g (σ c))).length = (coins.filter g).length := by
+  apply Nat.le_antisymm
+  · have h := nodup_length_le_of_subset ((coins.filter (fun c => g (σ c))).map σ)
+      (coins.filter g) (nodup_map_of_left_inv hτσ (nd.sublist List.filter_sublist))
+      (fun y hy => by
+        obtain ⟨c, hc, rfl⟩ := List.mem_map.mp hy
+        obtain ⟨m, gc⟩ := List.mem_filter.mp hc
+        exact List.mem_filter.mpr ⟨hσ c m, gc⟩)
+    rwa [List.length_map] at h
+  · have h := nodup_length_le_of_subset ((coins.filter g).map τ)
+      (coins.filter (fun c => g (σ c))) (nodup_map_of_left_inv hστ (nd.sublist List.filter_sublist))
+      (fun y hy => by
+        obtain ⟨c, hc, rfl⟩ := List.mem_map.mp hy
+        obtain ⟨m, gc⟩ := List.mem_filter.mp hc
+        exact List.mem_filter.mpr ⟨hτ c m, by rw [hστ]; exact gc⟩)
+    rwa [List.length_map] at h
+
+/-- **Exact zero knowledge of the masked sumcheck transcript, honest verifier.**
+Fix the challenges `r_0, …, r_{n-1}` so that the two dummy equality weights and `2`
+are units. Let `coins` list every pad tuple of `n` rounds exactly once (uniform
+pads over a finite `E`). Then for any two witnesses and any test `D` of the
+transcript, the same number of pad tuples pass: the transcript has the same law
+for both. Taking the second witness to be zero gives a simulator that needs no
+witness.
+
+The pads are the limb sums that `uniform_groups` makes exactly uniform
+(`V4.stat_limb_sum_exactly_uniform`, `V4.compact_limb_sum_exactly_uniform`), eight
+per `Slot8`. Not covered: challenges derived from the transcript by Fiat-Shamir,
+and the terminal opening that ties the pads to the commitment. -/
+theorem masked_sumcheck_exact_zero_knowledge (inv2 : E) (h2 : (1 + 1) * inv2 = 1)
+    (r : Nat → E) (n : Nat) (ia ib : E) (ha : weightA r n * ia = 1)
+    (hb : weightB r n * ib = 1) (w₀ w₁ : Witness E)
+    (coins : List (Pads E)) (nd : coins.Nodup) (full : ∀ p, p ∈ coins ↔ p.1.length = n)
+    (D : Transcript E → Bool) :
+    (coins.filter (fun p => D (transcript inv2 r n w₀ p))).length =
+      (coins.filter (fun p => D (transcript inv2 r n w₁ p))).length := by
+  obtain ⟨l₀, r₀, len₀, back₀⟩ := masked_sumcheck_pad_bijection inv2 h2 r n ia ib ha hb w₀
+  obtain ⟨l₁, r₁, len₁, back₁⟩ := masked_sumcheck_pad_bijection inv2 h2 r n ia ib ha hb w₁
+  have same : (fun p => D (transcript inv2 r n w₀ p)) =
+      fun p => D (transcript inv2 r n w₁ (recover inv2 r ia ib w₁ (transcript inv2 r n w₀ p))) := by
+    funext p
+    rw [r₁]
+  rw [same]
+  exact filter_count_of_bijection coins nd
+    (fun p => recover inv2 r ia ib w₁ (transcript inv2 r n w₀ p))
+    (fun p => recover inv2 r ia ib w₀ (transcript inv2 r n w₁ p))
+    (fun p => by rw [r₁, l₀]) (fun p => by rw [r₀, l₁])
+    (fun p hp => (full _).mpr (by rw [back₁, len₀]; exact (full p).mp hp))
+    (fun p hp => (full _).mpr (by rw [back₀, len₁]; exact (full p).mp hp))
+    (fun p => D (transcript inv2 r n w₁ p))
+
+/-- `P60.div_ceil(2)`, the scalar by which the Rust halves a `Slot8`, is the inverse
+of `2` in the base field, so `2` is a unit in every extension of it. -/
+theorem half_P60 : (1 + 1 : F) * (⟨576460752303423289, by decide⟩ : F) = 1 := by
+  decide +kernel
+
+/-- At fixed challenges, all tests of the round messages and the two
+terminal values have equal counts for any two witnesses. -/
+def ExactMasking (half : E) : Prop :=
+  ∀ (r : Nat → E) (n : Nat) (ia ib : E), weightA r n * ia = 1 → weightB r n * ib = 1 →
+    ∀ (w₀ w₁ : Witness E) (coins : List (Pads E)), coins.Nodup →
+      (∀ p, p ∈ coins ↔ p.1.length = n) → ∀ D : Transcript E → Bool,
+        (coins.filter (fun p => D (transcript half r n w₀ p))).length =
+        (coins.filter (fun p => D (transcript half r n w₁ p))).length
+
+/-- Direct sumcheck over the eight-limb P60 tower. -/
+theorem slot8_masked_sumcheck :
+    ExactMasking (576460752303423289 : Slot.E) :=
+  masked_sumcheck_exact_zero_knowledge _ (by decide +kernel)
+
+/-- Four-limb specialization of the same masking law. This requires
+the two dummy rows and uniform pads, even for a folded application. -/
+theorem e4_masked_sumcheck :
+    ExactMasking (576460752303423289 : Slot.E4) :=
+  masked_sumcheck_exact_zero_knowledge _ (by decide +kernel)
+
+end LibraSlot
 
 end Spliff.ZK

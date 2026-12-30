@@ -1,11 +1,10 @@
 import Spliff.UnifiedProtocol
 
 /-!
-# `Spliff.CoSpliff` — Constant-Round Post-Quantum Collaborative Proving (`co-SPLIFF`) & 2-Column Statistical-LHL
+# `Spliff.CoSpliff` — Three-party `REP3` collaborative proving (`co-SPLIFF`)
 
-Mechanizes the algebraic, privacy, round-complexity, and statistical-hiding foundations of
-**3-party Replicated Secret Sharing (`REP3`) collaborative proving (`co-SPLIFF`)** and closes
-the **2-column (`columns = 2`) Statistical-LHL 255-subset entropy & TV hiding proof**:
+The v0.3.0 wire allows `columns ∈ {0, 1, 3, 5}`. Three-party direct
+receipts use profile `CoSpliffZk` (tag 5) and one opening (`columns = 1`).
 
 1. **Zero-Communication Local Gram Decomposition (`rep3_local_gram_decomposition`)**:
    Under `REP3` sharing `V = V0 + V1 + V2` of an `N × K` integer matrix (party `p` holds
@@ -33,15 +32,35 @@ the **2-column (`columns = 2`) Statistical-LHL 255-subset entropy & TV hiding pr
      per row round, `0` Beaver triples, saving all `log₂ K` column rounds), and verifier
      challenge folding preserves the `REP3` sharing with `0` communication.
 
-4. **Single-Round Deterministic Abort-Free Terminal Opening (`cospliff_abort_free_lhl_opening_completeness`)**:
+4. **Linear reconstruction of the opened response (`cospliff_response_reconstruction`)**:
    Under additive mask sharing `y = y0 + y1 + y2` and witness sharing `x = x0 + x1 + x2`,
-   `z_p = y_p + c * x_p` reconstructs `z = y + c * x` and satisfies
-   `A_term * (z0 + z1 + z2) ≡ (w0 + w1 + w2) + c * (T0 + T1 + T2) (mod P60)` in **1 single
-   deterministic abort-free round** (with per-party verification for in-band fault localization),
-   and aggregate norm `‖z0 + z1 + z2‖_∞ ≤ 3 * B_party` fits cleanly inside `StatisticalLhlZk72`
-   (both 1-column `k = 26` and 2-column `k = 30`) with zero `P60` wraparound.
+   `z_p = y_p + c * x_p` reconstructs `z = y + c * x` and the opened sums satisfy
+   `A_term * z ≡ (w0 + w1 + w2) + c * (T0 + T1 + T2) (mod P60)`.
 
-5. **2-Column (`columns = 2`) Statistical-LHL 255-Subset Entropy & TV Hiding Proof
+4a. **Hidden Gram fold (`rep3_gram_difference_packet_is_tape_only`,
+   `rep3_gram_difference_packets_sum_to_zero`)**: the packet a party broadcasts in the folded
+   identity check of `co_spliff/gram.rs` equals `alphaᵀ mask alpha + check`, a function of its
+   edge tapes alone, and the three packets sum to zero. No function of `G` is opened.
+
+4b. **Exact rejection on the data coordinates (`box_rejection_exact`, `acceptingMasks_eq`)**:
+   for shifts `|v_i| ≤ beta` every response in the inner box has exactly one mask, accepted masks
+   of two shifts correspond by translation, and `top - 2 beta` of `top` masks are accepted
+   whatever the shift is. This is the predicate `co_spliff/direct.rs` evaluates under REP3.
+
+4c. **Pads, local rejection and the composed public view (`limbs_recombine`,
+   `three_party_pad_hides`, `rejection_accepted_mass`, `rejection_exact_on_unclamped`,
+   `cospliff_public_transcript_witness_independent`, `cospliff_tag5_parameters`)**: one party's
+   uniform limb group hides an opened tie or sumcheck value from the other two; a party's
+   rejection test opens a short response `z` with mass `D z / M` whatever its secret, where it
+   does not clamp; and an explicit bijection of the uniform coins carries the opened ties and
+   sumcheck values, the data bit and the data response of one witness to those of any other
+   while keeping that mass. The image bounds below are separate.
+
+5. **Exact images** (`cospliff_rejected_attempt_and_root_lhl_hiding`).
+   Under the source, rejection and slot collision hypotheses,
+   the key-averaged distance to uniform is below `2^-128` for each image.
+
+6. **Historical two-column model (retired) Statistical-LHL 255-Subset Entropy & TV Hiding Proof
    (`stat_lhl_two_col_92_all_255_subsets_bound`, `two_col_92_pm60_statistical_hiding`)**:
    In 2-column `hop`, `2 × 24` root rings + `3` diagonal tie rings + `6` cross-tie rings
    `= 57` released rings (`57 * 8 * s' * 60` capacity bits on a nonempty CRT slot subset of
@@ -110,18 +129,6 @@ private theorem finSum_swap {m n : Nat} (f : Fin m → Fin n → Int) :
   | succ m ih =>
     simp only [finSum]
     rw [ih (fun i j => f ⟨i.val, Nat.lt_succ_of_lt i.isLt⟩ j), ← finSum_add]
-
-private theorem finSum_le {n : Nat} (f g : Fin n → Int) (h : ∀ i, f i ≤ g i) :
-    finSum f ≤ finSum g := by
-  induction n with
-  | zero => simp [finSum]
-  | succ n ih =>
-    simp only [finSum]
-    have h1 := ih (fun i => f ⟨i.val, Nat.lt_succ_of_lt i.isLt⟩)
-      (fun i => g ⟨i.val, Nat.lt_succ_of_lt i.isLt⟩)
-      (fun i => h ⟨i.val, Nat.lt_succ_of_lt i.isLt⟩)
-    have h2 := h ⟨n, Nat.lt_succ_self n⟩
-    omega
 
 private theorem finSum_const_int (n : Nat) (c : Int) :
     finSum (fun _ : Fin n => c) = (n : Int) * c := by
@@ -696,7 +703,7 @@ theorem rep3_quadratic_round_poly_SlotE_and_Fp3 {M : Nat} :
      (rep3_quadratic_round_poly_decomposition L0_lo L0_hi L1_lo L1_hi L2_lo L2_hi
        R0_lo R0_hi R1_lo R1_hi R2_lo R2_hi).2.1⟩
 
-/-! ## 4. Single-Round Deterministic Abort-Free Terminal Opening over `R_60` -/
+/-! ## 4. Linear reconstruction of the opened response over `R_60` -/
 
 /-- Exact integer negacyclic polynomial multiplication in `ℤ[X]/(X^{64} + 1)`. -/
 def mulPolyInt64 (a b : Fin 64 → Int) : Fin 64 → Int :=
@@ -966,59 +973,23 @@ private theorem dotR60_scale_r60 {width : Nat} (s : R60) (row x : Fin width → 
       rw [hcomm]
   exact aux (List.finRange width)
 
-/-- Deployed `StatisticalLhlZk72` Rice parameter `k`: `26` (1-column) and `30` (2-column). -/
-def statLhlZk72Rice (twoCol : Bool) : Nat :=
-  if twoCol then 30 else 26
+/-- **Linear reconstruction of the opened response (`cospliff_response_reconstruction`)**.
 
-/-- Deployed `StatisticalLhlZk72` per-coordinate infinity-norm bound `12 * 2^k`. -/
-def statLhlZk72InfBound (twoCol : Bool) : Nat :=
-  12 * 2 ^ (statLhlZk72Rice twoCol)
+    Models `co_spliff/direct.rs`: `Prover::commit` and `Prover::mask` (each party maps its own
+    additive component of `x` and of the mask `y` under the public key), `Prover::respond`
+    (`z_p = y_p + c x_p`) and `open` (the sum of the three broadcasts). The components are
+    arbitrary integer representatives, as the data components are uniform field elements.
 
-/-- Deployed `StatisticalLhlZk72` aggregate squared Euclidean norm bound
-    `2 * ((width + rank) * 64) * 2^{2k}`. -/
-def statLhlZk72L2SqBound (twoCol : Bool) (width rank : Nat) : Nat :=
-  2 * ((width + rank) * 64) * 2 ^ (2 * statLhlZk72Rice twoCol)
+    1. `z_0 + z_1 + z_2 = y + c x` over `ℤ[X]/(X^64 + 1)`, and the same in `R_60`;
+    2. `A z = (w_0 + w_1 + w_2) + c (T_0 + T_1 + T_2)` in `R_60`, the equation the verifier
+       checks on the opened sums.
 
-private theorem sq_natAbs_le_mul {x : Int} {B : Nat} (h : x.natAbs ≤ B) :
-    x * x ≤ ((B * B : Nat) : Int) := by
-  have h1 : x * x = ((x.natAbs * x.natAbs : Nat) : Int) := by
-    cases x with
-    | ofNat n => simp
-    | negSucc n => simp [Int.negSucc_eq]; grind only
-  rw [h1]
-  exact Int.ofNat_le.mpr (Nat.mul_le_mul h h)
-
-/-- **Single-Round Abort-Free `co-SPLIFF` Opening Completeness & `StatisticalLhlZk72` Norm Fit
-    (`cospliff_abort_free_lhl_opening_completeness`)**:
-    Under additive integer mask sharing `y = y0 + y1 + y2` and witness sharing `x = x0 + x1 + x2`,
-    each party `p ∈ {0, 1, 2}` computes its single-round response `z_p = y_p + c * x_p`
-    deterministically (`0` distributed rejection aborts!). Then:
-    1. **Exact integer & `R_60` reconstruction**:
-       `zInt0 + zInt1 + zInt2 = yInt + c * xInt` over `ℤ[X]/(X^{64} + 1)`, and its `R_60`
-       reduction satisfies `z = z0 + z1 + z2 = y + c * x`;
-    2. **Exact 1-round `R_60` (`mod P60`) verification equation**:
-       `A_term * (z0 + z1 + z2) = (w0 + w1 + w2) + c * (T0 + T1 + T2)` in `R_60` (`mod P60`),
-       AND each party `p`'s individual share satisfies `A_term * z_p = w_p + c * T_p` (enabling
-       instant in-band fault localization!);
-    3. **Aggregate infinity-norm & squared L2-norm bounds**:
-       `‖z0 + z1 + z2‖_∞ ≤ 3 * B_party` and `‖z0 + z1 + z2‖₂² ≤ width * 64 * (3 * B_party)²`;
-    4. **`StatisticalLhlZk72` compliance (both 1-col `k = 26` and 2-col `k = 30`)**:
-       - Whenever `3 * B_party ≤ statLhlZk72InfBound twoCol`, every coordinate passes the
-         `StatisticalLhlZk72` infinity-norm check AND has `< P60 / 2` centered no-wrap margin;
-       - Whenever `(3 * B_party)² ≤ 2 * 2^{2k}`, the aggregate L2 squared norm passes the
-         full `StatisticalLhlZk72` verifier bound `2 * ((width + rank) * 64) * 2^{2k}`
-         deterministically with `0` aborts;
-       - Concrete certified operating points for both 1-column (`B_party = 15 * 2^21` for L2+L∞,
-         up to `4 * 2^26` for L∞) and 2-column (`B_party = 15 * 2^25` for L2+L∞, up to `4 * 2^30`
-         for L∞) `StatisticalLhlZk72`. -/
-theorem cospliff_abort_free_lhl_opening_completeness {rank width : Nat}
+    Not modelled here: which responses are opened. That is the content of
+    `box_rejection_exact` and `cospliff_public_transcript_witness_independent` below. -/
+theorem cospliff_response_reconstruction {rank width : Nat}
     (A_term : Fin rank → Fin width → R60)
     (cInt : Fin 64 → Int)
-    (xInt0 xInt1 xInt2 yInt0 yInt1 yInt2 : Fin width → Fin 64 → Int)
-    (B_party : Nat)
-    (hz0 : ∀ col k, (yInt0 col k + mulPolyInt64 cInt (xInt0 col) k).natAbs ≤ B_party)
-    (hz1 : ∀ col k, (yInt1 col k + mulPolyInt64 cInt (xInt1 col) k).natAbs ≤ B_party)
-    (hz2 : ∀ col k, (yInt2 col k + mulPolyInt64 cInt (xInt2 col) k).natAbs ≤ B_party) :
+    (xInt0 xInt1 xInt2 yInt0 yInt1 yInt2 : Fin width → Fin 64 → Int) :
     let xInt : Fin width → Fin 64 → Int := fun col k => xInt0 col k + xInt1 col k + xInt2 col k
     let yInt : Fin width → Fin 64 → Int := fun col k => yInt0 col k + yInt1 col k + yInt2 col k
     let zInt0 : Fin width → Fin 64 → Int := fun col k => yInt0 col k + mulPolyInt64 cInt (xInt0 col) k
@@ -1044,42 +1015,14 @@ theorem cospliff_abort_free_lhl_opening_completeness {rank width : Nat}
     let w0 : Fin rank → R60 := fun r => dotR60 (A_term r) y0
     let w1 : Fin rank → R60 := fun r => dotR60 (A_term r) y1
     let w2 : Fin rank → R60 := fun r => dotR60 (A_term r) y2
-    -- (1) Exact integer & `R_60` response reconstruction `z0 + z1 + z2 = y + c * x`
     (∀ col k, zInt col k = yInt col k + mulPolyInt64 cInt (xInt col) k) ∧
     (∀ col k,
       z col k = z0 col k + z1 col k + z2 col k ∧
       z col k = y col k + mulRq P60 64 c (x col) k) ∧
-    -- (2) Exact 1-round `R_60` (`mod P60`) verification equation + per-party checkability
     (∀ (r : Fin rank) (k : Fin 64),
       dotR60 (A_term r) z k =
         (w0 r k + w1 r k + w2 r k) +
-          mulRq P60 64 c (fun j => T0 r j + T1 r j + T2 r j) k ∧
-      dotR60 (A_term r) z0 k = w0 r k + mulRq P60 64 c (T0 r) k ∧
-      dotR60 (A_term r) z1 k = w1 r k + mulRq P60 64 c (T1 r) k ∧
-      dotR60 (A_term r) z2 k = w2 r k + mulRq P60 64 c (T2 r) k) ∧
-    -- (3) Aggregate infinity-norm `≤ 3 * B_party` and L2 squared-norm bound
-    (∀ col k, (zInt col k).natAbs ≤ 3 * B_party) ∧
-    (finSum (fun col : Fin width => finSum (fun k : Fin 64 => zInt col k * zInt col k)) ≤
-      ((width * 64 * (3 * B_party) * (3 * B_party) : Nat) : Int)) ∧
-    -- (4) `StatisticalLhlZk72` compliance (1-col `k = 26` and 2-col `k = 30`) + centered no-wrap
-    (∀ twoCol : Bool,
-      (3 * B_party ≤ statLhlZk72InfBound twoCol →
-        ∀ col k, (zInt col k).natAbs ≤ statLhlZk72InfBound twoCol ∧
-                 (zInt col k).natAbs < P60 / 2) ∧
-      ((3 * B_party) * (3 * B_party) ≤ 2 * 2 ^ (2 * statLhlZk72Rice twoCol) →
-        finSum (fun col : Fin width => finSum (fun k : Fin 64 => zInt col k * zInt col k)) ≤
-          (statLhlZk72L2SqBound twoCol width rank : Int))) ∧
-    -- (5) Concrete certified `StatisticalLhlZk72` per-party norm operating points
-    (3 * (15 * 2 ^ 21) ≤ statLhlZk72InfBound false ∧
-     (3 * (15 * 2 ^ 21)) * (3 * (15 * 2 ^ 21)) ≤ 2 * 2 ^ (2 * statLhlZk72Rice false) ∧
-     3 * (15 * 2 ^ 21) < P60 / 2 ∧
-     3 * (4 * 2 ^ 26) = statLhlZk72InfBound false ∧
-     3 * (4 * 2 ^ 26) < P60 / 2 ∧
-     3 * (15 * 2 ^ 25) ≤ statLhlZk72InfBound true ∧
-     (3 * (15 * 2 ^ 25)) * (3 * (15 * 2 ^ 25)) ≤ 2 * 2 ^ (2 * statLhlZk72Rice true) ∧
-     3 * (15 * 2 ^ 25) < P60 / 2 ∧
-     3 * (4 * 2 ^ 30) = statLhlZk72InfBound true ∧
-     3 * (4 * 2 ^ 30) < P60 / 2) := by
+          mulRq P60 64 c (fun j => T0 r j + T1 r j + T2 r j) k) := by
   intro xInt yInt zInt0 zInt1 zInt2 zInt c x0 x1 x2 y0 y1 y2 z0 z1 z2 x y z T0 T1 T2 w0 w1 w2
   have hZInt : ∀ col k, zInt col k = yInt col k + mulPolyInt64 cInt (xInt col) k := by
     intro col k
@@ -1093,15 +1036,6 @@ theorem cospliff_abort_free_lhl_opening_completeness {rank width : Nat}
       rw [h1, h2]
     dsimp only [zInt, zInt0, zInt1, zInt2, yInt]
     omega
-  have hZ0Rq : ∀ col, z0 col = fun k => y0 col k + mulRq P60 64 c (x0 col) k := by
-    intro col; dsimp only [z0, zInt0, y0, c, x0]
-    rw [intToRq_add, intToRq_mulPolyInt64]
-  have hZ1Rq : ∀ col, z1 col = fun k => y1 col k + mulRq P60 64 c (x1 col) k := by
-    intro col; dsimp only [z1, zInt1, y1, c, x1]
-    rw [intToRq_add, intToRq_mulPolyInt64]
-  have hZ2Rq : ∀ col, z2 col = fun k => y2 col k + mulRq P60 64 c (x2 col) k := by
-    intro col; dsimp only [z2, zInt2, y2, c, x2]
-    rw [intToRq_add, intToRq_mulPolyInt64]
   have hZRqSum : ∀ col, z col = fun k => z0 col k + z1 col k + z2 col k := by
     intro col; dsimp only [z, zInt, z0, z1, z2]
     rw [intToRq_add (fun k => zInt0 col k + zInt1 col k) (zInt2 col),
@@ -1120,13 +1054,6 @@ theorem cospliff_abort_free_lhl_opening_completeness {rank width : Nat}
       funext fun k => hZInt col k
     dsimp only [z, y, c, x]
     rw [hEq, intToRq_add, intToRq_mulPolyInt64]
-  have hVerifyParty : ∀ (r : Fin rank) (xP yP zP : Fin width → R60),
-      (∀ col, zP col = fun k => yP col k + mulRq P60 64 c (xP col) k) →
-      ∀ k : Fin 64,
-        dotR60 (A_term r) zP k = dotR60 (A_term r) yP k + mulRq P60 64 c (dotR60 (A_term r) xP) k := by
-    intro r xP yP zP hzp k
-    have hfn : zP = fun col j => yP col j + mulRq P60 64 c (xP col) j := funext hzp
-    rw [hfn, dotR60_add_r60, dotR60_scale_r60]
   have hVerifyAgg : ∀ (r : Fin rank) (k : Fin 64),
       dotR60 (A_term r) z k =
         (w0 r k + w1 r k + w2 r k) +
@@ -1140,58 +1067,839 @@ theorem cospliff_abort_free_lhl_opening_completeness {rank width : Nat}
       have hyEq : y = fun col j => (y0 col j + y1 col j) + y2 col j := funext hYRqSum
       rw [hyEq, dotR60_add_r60 (A_term r) (fun col j => y0 col j + y1 col j) y2,
         dotR60_add_r60 (A_term r) y0 y1]
-    have hMain := hVerifyParty r x y z hZRq k
-    rw [hMain, hW, hT]
-  have hInf : ∀ col k, (zInt col k).natAbs ≤ 3 * B_party := by
-    intro col k
-    have h1 := Int.natAbs_add_le (zInt0 col k + zInt1 col k) (zInt2 col k)
-    have h2 := Int.natAbs_add_le (zInt0 col k) (zInt1 col k)
-    have b0 := hz0 col k
-    have b1 := hz1 col k
-    have b2 := hz2 col k
-    dsimp only [zInt, zInt0, zInt1, zInt2] at h1 h2 ⊢
-    omega
-  have hL2 : finSum (fun col : Fin width => finSum (fun k : Fin 64 => zInt col k * zInt col k)) ≤
-      ((width * 64 * (3 * B_party) * (3 * B_party) : Nat) : Int) := by
-    have hRow : ∀ col : Fin width,
-        finSum (fun k : Fin 64 => zInt col k * zInt col k) ≤
-          ((64 * ((3 * B_party) * (3 * B_party)) : Nat) : Int) := by
-      intro col
-      have hle := finSum_le (fun k : Fin 64 => zInt col k * zInt col k)
-        (fun _ => (((3 * B_party) * (3 * B_party) : Nat) : Int))
-        (fun k => sq_natAbs_le_mul (hInf col k))
-      rw [finSum_const_int, ← Int.natCast_mul] at hle
-      exact hle
-    have hAll := finSum_le
-      (fun col : Fin width => finSum (fun k : Fin 64 => zInt col k * zInt col k))
-      (fun _ => ((64 * ((3 * B_party) * (3 * B_party)) : Nat) : Int)) hRow
-    rw [finSum_const_int, ← Int.natCast_mul] at hAll
-    have hAssoc : width * (64 * ((3 * B_party) * (3 * B_party))) =
-        width * 64 * (3 * B_party) * (3 * B_party) := by ac_rfl
-    simpa only [hAssoc] using hAll
-  refine ⟨hZInt, fun col k => ⟨congrFun (hZRqSum col) k, congrFun (hZRq col) k⟩,
-    fun r k => ⟨hVerifyAgg r k, hVerifyParty r x0 y0 z0 hZ0Rq k,
-      hVerifyParty r x1 y1 z1 hZ1Rq k, hVerifyParty r x2 y2 z2 hZ2Rq k⟩,
-    hInf, hL2, ?_, by decide +kernel⟩
-  intro twoCol
-  refine ⟨?_, ?_⟩
-  · intro hB col k
-    have hc := hInf col k
-    have hNoWrap : statLhlZk72InfBound twoCol < P60 / 2 := by
-      cases twoCol <;> decide
-    exact ⟨Nat.le_trans hc hB, Nat.lt_of_le_of_lt (Nat.le_trans hc hB) hNoWrap⟩
-  · intro hSq
-    have hNat : width * 64 * (3 * B_party) * (3 * B_party) ≤ statLhlZk72L2SqBound twoCol width rank := by
-      unfold statLhlZk72L2SqBound
-      have hW : width * 64 ≤ (width + rank) * 64 := Nat.mul_le_mul_right 64 (Nat.le_add_right width rank)
-      calc width * 64 * (3 * B_party) * (3 * B_party)
-          = (width * 64) * ((3 * B_party) * (3 * B_party)) := by ac_rfl
-        _ ≤ ((width + rank) * 64) * (2 * 2 ^ (2 * statLhlZk72Rice twoCol)) :=
-            Nat.mul_le_mul hW hSq
-        _ = 2 * ((width + rank) * 64) * 2 ^ (2 * statLhlZk72Rice twoCol) := by ac_rfl
-    exact Int.le_trans hL2 (Int.ofNat_le.mpr hNat)
+    have hfn : z = fun col j => y col j + mulRq P60 64 c (x col) j := funext hZRq
+    rw [hfn, dotR60_add_r60, dotR60_scale_r60, hW, hT]
+  exact ⟨hZInt, fun col k => ⟨congrFun (hZRqSum col) k, congrFun (hZRq col) k⟩, hVerifyAgg⟩
 
-/-! ## 5. 2-Column (`columns = 2`) Statistical-LHL 255-Subset Entropy & Finite TV Hiding Proof -/
+/-! ## 4a. Hidden Gram fold: a party's broadcast is a function of its tapes -/
+
+/-- `(alphaᵀ G alpha)_{s, t}` for a `K × K` integer matrix `G`. -/
+def foldForm {K tau : Nat} (Alpha : Fin K → Fin tau → Int) (G : Fin K → Fin K → Int)
+    (s t : Fin tau) : Int :=
+  finSum fun a : Fin K => finSum fun b : Fin K => Alpha a s * G a b * Alpha b t
+
+private theorem foldForm_add {K tau : Nat} (Alpha : Fin K → Fin tau → Int)
+    (G H : Fin K → Fin K → Int) (s t : Fin tau) :
+    foldForm Alpha (fun a b => G a b + H a b) s t =
+      foldForm Alpha G s t + foldForm Alpha H s t := by
+  unfold foldForm
+  rw [← finSum_add]
+  apply finSum_congr
+  intro a
+  rw [← finSum_add]
+  apply finSum_congr
+  intro b
+  grind only
+
+private theorem foldForm_zero {K tau : Nat} (Alpha : Fin K → Fin tau → Int) (s t : Fin tau) :
+    foldForm Alpha (fun _ _ => 0) s t = 0 := by
+  unfold foldForm
+  have inner : ∀ a : Fin K,
+      (finSum fun b : Fin K => Alpha a s * (0 : Int) * Alpha b t) = 0 := by
+    intro a
+    have h : (finSum fun b : Fin K => Alpha a s * (0 : Int) * Alpha b t) =
+        finSum fun _ : Fin K => (0 : Int) :=
+      finSum_congr fun b => by rw [Int.mul_zero, Int.zero_mul]
+    rw [h, finSum_const_int, Int.mul_zero]
+  have outer : (finSum fun a : Fin K => finSum fun b : Fin K => Alpha a s * (0 : Int) * Alpha b t) =
+      finSum fun _ : Fin K => (0 : Int) := finSum_congr inner
+  rw [outer, finSum_const_int, Int.mul_zero]
+
+private theorem gramMat_fold {N K tau : Nat} (U W : Fin N → Fin K → Int)
+    (Alpha : Fin K → Fin tau → Int) (s t : Fin tau) :
+    gramMat (matMulInt U Alpha) (matMulInt W Alpha) s t = foldForm Alpha (gramMat U W) s t := by
+  unfold gramMat matMulInt foldForm
+  have hExpand : ∀ i : Fin N,
+      (finSum fun a : Fin K => U i a * Alpha a s) * (finSum fun b : Fin K => W i b * Alpha b t) =
+      finSum fun a : Fin K => finSum fun b : Fin K => Alpha a s * (U i a * W i b) * Alpha b t := by
+    intro i
+    rw [← finSum_mul_right]
+    apply finSum_congr
+    intro a
+    rw [← finSum_mul_left]
+    apply finSum_congr
+    intro b
+    grind only
+  calc (finSum fun i : Fin N =>
+          (finSum fun a : Fin K => U i a * Alpha a s) *
+          (finSum fun b : Fin K => W i b * Alpha b t))
+      = finSum fun i : Fin N => finSum fun a : Fin K =>
+          finSum fun b : Fin K => Alpha a s * (U i a * W i b) * Alpha b t :=
+        finSum_congr hExpand
+    _ = finSum fun a : Fin K => finSum fun i : Fin N =>
+          finSum fun b : Fin K => Alpha a s * (U i a * W i b) * Alpha b t :=
+        finSum_swap _
+    _ = finSum fun a : Fin K => finSum fun b : Fin K =>
+          finSum fun i : Fin N => Alpha a s * (U i a * W i b) * Alpha b t :=
+        finSum_congr fun a => finSum_swap _
+    _ = finSum fun a : Fin K => finSum fun b : Fin K =>
+          Alpha a s * (finSum fun i : Fin N => U i a * W i b) * Alpha b t := by
+        apply finSum_congr; intro a
+        apply finSum_congr; intro b
+        rw [finSum_mul_right, finSum_mul_left]
+
+private theorem foldForm_localGram {N K tau : Nat} (U W : Fin N → Fin K → Int)
+    (Alpha : Fin K → Fin tau → Int) (s t : Fin tau) :
+    foldForm Alpha (rep3LocalGram U W) s t =
+      rep3LocalGram (matMulInt U Alpha) (matMulInt W Alpha) s t := by
+  have h1 := foldForm_add Alpha (fun a b => gramMat U U a b + gramMat U W a b) (gramMat W U) s t
+  have h2 := foldForm_add Alpha (gramMat U U) (gramMat U W) s t
+  have e1 := gramMat_fold U U Alpha s t
+  have e2 := gramMat_fold U W Alpha s t
+  have e3 := gramMat_fold W U Alpha s t
+  show foldForm Alpha (fun a b => gramMat U U a b + gramMat U W a b + gramMat W U a b) s t =
+    gramMat (matMulInt U Alpha) (matMulInt U Alpha) s t +
+      gramMat (matMulInt U Alpha) (matMulInt W Alpha) s t +
+      gramMat (matMulInt W Alpha) (matMulInt U Alpha) s t
+  omega
+
+/-- One party's broadcast in the folded identity check, `gram.rs::difference`: its share of
+    `alpha_sᵀ G alpha_t` minus its share of `⟨Z_s, Z_t⟩`, plus its zero-sum check mask.
+    `U, W` are the party's two components of the matrix, `mask` is the symmetric extension of the
+    edge-tape mask on its Gram share (`GramShare::triangle`), and `check` is the edge-tape mask of
+    the packet. The Rust computes these integers modulo `2^32`. -/
+def gramDifferencePacket {N K tau : Nat} (U W : Fin N → Fin K → Int)
+    (Alpha : Fin K → Fin tau → Int) (mask : Fin K → Fin K → Int)
+    (check : Fin tau → Fin tau → Int) (s t : Fin tau) : Int :=
+  foldForm Alpha (fun a b => rep3LocalGram U W a b + mask a b) s t
+    - rep3LocalGram (matMulInt U Alpha) (matMulInt W Alpha) s t + check s t
+
+/-- **The difference packet is a function of the tapes (`rep3_gram_difference_packet_is_tape_only`)**.
+
+    A party's local Gram term folds to its local product term identically, so the packet of
+    `gram.rs::difference` equals `alphaᵀ mask alpha + check`: the matrix components cancel. Hence
+    two matrices, shared in any way, give the same three packets for the same edge tapes (the
+    identity is the bijection of the unseen tape), and nothing the parties broadcast after the
+    commitments depends on `G`. Mirrors the Rust test
+    `rep3_gram_broadcasts_do_not_depend_on_the_matrix`.
+
+    Not modelled: the hash commitments to the Gram shares (hiding by their nonces in the
+    random-oracle model), and reduction modulo `2^32` (a ring homomorphism applied to both sides). -/
+theorem rep3_gram_difference_packet_is_tape_only {N K tau : Nat}
+    (U W U' W' : Fin N → Fin K → Int) (Alpha : Fin K → Fin tau → Int)
+    (mask : Fin K → Fin K → Int) (check : Fin tau → Fin tau → Int) (s t : Fin tau) :
+    gramDifferencePacket U W Alpha mask check s t = foldForm Alpha mask s t + check s t ∧
+    gramDifferencePacket U W Alpha mask check s t =
+      gramDifferencePacket U' W' Alpha mask check s t := by
+  have hl := foldForm_add Alpha (rep3LocalGram U W) mask s t
+  have hf := foldForm_localGram U W Alpha s t
+  have hl' := foldForm_add Alpha (rep3LocalGram U' W') mask s t
+  have hf' := foldForm_localGram U' W' Alpha s t
+  unfold gramDifferencePacket
+  constructor <;> omega
+
+/-- **The three packets cancel (`rep3_gram_difference_packets_sum_to_zero`)**: with zero-sum
+    Gram-share masks and zero-sum check masks, the opened sum of `gram.rs::fold_with` is `0`
+    at every pair `(s, t)`, which is the test that function applies. -/
+theorem rep3_gram_difference_packets_sum_to_zero {N K tau : Nat}
+    (V0 V1 V2 : Fin N → Fin K → Int) (Alpha : Fin K → Fin tau → Int)
+    (m0 m1 m2 : Fin K → Fin K → Int) (c0 c1 c2 : Fin tau → Fin tau → Int)
+    (hm : ∀ a b, m0 a b + m1 a b + m2 a b = 0) (hc : ∀ s t, c0 s t + c1 s t + c2 s t = 0)
+    (s t : Fin tau) :
+    gramDifferencePacket V0 V1 Alpha m0 c0 s t + gramDifferencePacket V1 V2 Alpha m1 c1 s t +
+      gramDifferencePacket V2 V0 Alpha m2 c2 s t = 0 := by
+  have p0 := (rep3_gram_difference_packet_is_tape_only V0 V1 V0 V1 Alpha m0 c0 s t).1
+  have p1 := (rep3_gram_difference_packet_is_tape_only V1 V2 V1 V2 Alpha m1 c1 s t).1
+  have p2 := (rep3_gram_difference_packet_is_tape_only V2 V0 V2 V0 Alpha m2 c2 s t).1
+  have a1 := foldForm_add Alpha (fun a b => m0 a b + m1 a b) m2 s t
+  have a2 := foldForm_add Alpha m0 m1 s t
+  have hz : (fun a b => m0 a b + m1 a b + m2 a b) = fun _ _ => (0 : Int) :=
+    funext fun a => funext fun b => hm a b
+  rw [hz, foldForm_zero] at a1
+  have := hc s t
+  omega
+
+/-! ## 4b. Exact rejection on the data coordinates -/
+
+/-- `direct.rs::inner`. A data coordinate has the shared uniform mask `u ∈ [0, top)`
+    (`top = 2^DATA_BITS`; the opened value is offset by `top / 2`) and the shift `v = (c W)_i`.
+    Its response is opened when it lies in the mask range shrunk by `beta` on both sides. -/
+def boxAccepts (beta top v u : Int) : Prop := beta ≤ u + v ∧ u + v < top - beta
+
+instance (beta top v u : Int) : Decidable (boxAccepts beta top v u) := by
+  unfold boxAccepts
+  exact inferInstance
+
+/-- **Box rejection is exact (`box_rejection_exact`)**, for vectors of any length `n` and shifts
+    with `|v_i| ≤ beta`, `|v'_i| ≤ beta`. Models the predicate that `direct.rs::predicate`
+    evaluates under REP3 and `data_accept` opens.
+
+    1. Every response `z` in the inner box has exactly one mask in `[0, top)^n`, and that mask is
+       accepted: the number of masks opening `z` is `1` whatever the shift is.
+    2. An accepted mask for `v` lies in `[0, top)^n`, and translating it by `v - v'` gives a mask
+       in range that is accepted for `v'` and opens the same response. With the roles exchanged
+       this is its inverse, so the accepted masks of any two shifts correspond one to one. -/
+theorem box_rejection_exact {n : Nat} (beta top : Int) (v v' : Fin n → Int)
+    (hv : ∀ i, -beta ≤ v i ∧ v i ≤ beta) (hv' : ∀ i, -beta ≤ v' i ∧ v' i ≤ beta) :
+    (∀ z : Fin n → Int, (∀ i, beta ≤ z i ∧ z i < top - beta) →
+      ∃ u : Fin n → Int, (∀ i, 0 ≤ u i ∧ u i < top) ∧
+        (∀ i, boxAccepts beta top (v i) (u i)) ∧ (∀ i, u i + v i = z i) ∧
+        ∀ u' : Fin n → Int, (∀ i, u' i + v i = z i) → u' = u) ∧
+    (∀ u : Fin n → Int, (∀ i, boxAccepts beta top (v i) (u i)) →
+      (∀ i, 0 ≤ u i ∧ u i < top) ∧
+      (∀ i, 0 ≤ u i + v i - v' i ∧ u i + v i - v' i < top) ∧
+      (∀ i, boxAccepts beta top (v' i) (u i + v i - v' i)) ∧
+      (∀ i, (u i + v i - v' i) + v' i = u i + v i)) := by
+  constructor
+  · intro z hz
+    refine ⟨fun i => z i - v i, ?_, ?_, ?_, ?_⟩
+    · intro i
+      have := hz i
+      have := hv i
+      show 0 ≤ z i - v i ∧ z i - v i < top
+      omega
+    · intro i
+      have := hz i
+      show beta ≤ z i - v i + v i ∧ z i - v i + v i < top - beta
+      omega
+    · intro i
+      show z i - v i + v i = z i
+      omega
+    · intro u' hu'
+      funext i
+      have := hu' i
+      show u' i = z i - v i
+      omega
+  · intro u hacc
+    refine ⟨?_, ?_, ?_, ?_⟩
+    · intro i
+      have h : beta ≤ u i + v i ∧ u i + v i < top - beta := hacc i
+      have := hv i
+      omega
+    · intro i
+      have h : beta ≤ u i + v i ∧ u i + v i < top - beta := hacc i
+      have := hv' i
+      omega
+    · intro i
+      have h : beta ≤ u i + v i ∧ u i + v i < top - beta := hacc i
+      show beta ≤ u i + v i - v' i + v' i ∧ u i + v i - v' i + v' i < top - beta
+      omega
+    · intro i
+      omega
+
+private theorem range_filter_interval (lo hi : Nat) : ∀ n : Nat,
+    ((List.range n).filter fun u : Nat => decide (lo ≤ u ∧ u < hi)).length =
+      min hi n - min lo n := by
+  intro n
+  induction n with
+  | zero => simp
+  | succ n ih =>
+    have hs : (List.filter (fun u : Nat => decide (lo ≤ u ∧ u < hi)) [n]).length =
+        if lo ≤ n ∧ n < hi then 1 else 0 := by
+      by_cases hc : lo ≤ n ∧ n < hi
+      · have e : (if lo ≤ n ∧ n < hi then 1 else 0) = 1 := by simp [hc]
+        rw [e, List.filter_cons_of_pos (by simpa using hc)]
+        rfl
+      · have e : (if lo ≤ n ∧ n < hi then 1 else 0) = 0 := by simp [hc]
+        rw [e, List.filter_cons_of_neg (by simpa using hc)]
+        rfl
+    rw [List.range_succ, List.filter_append, List.length_append, ih, hs]
+    simp only [Nat.min_def]
+    repeat' split
+    all_goals omega
+
+/-- The number of masks `u ∈ [0, top)` that `boxAccepts` admits for the shift `v`. -/
+def acceptingMasks (beta top : Nat) (v : Int) : Nat :=
+  ((List.range top).filter fun u : Nat => decide (boxAccepts beta top v u)).length
+
+/-- **The acceptance count does not depend on the shift (`acceptingMasks_eq`)**: for `|v| ≤ beta`
+    and `2 beta ≤ top` exactly `top - 2 beta` of the `top` masks are accepted, so a coordinate is
+    accepted with probability `1 - 2 beta / top` for every witness. The Rust tests check this
+    count for all `|v| ≤ 128` at `top = 2^10` and the rate at `top = 2^26`. -/
+theorem acceptingMasks_eq (beta top : Nat) (v : Int)
+    (hv : -(beta : Int) ≤ v ∧ v ≤ beta) (ht : 2 * beta ≤ top) :
+    acceptingMasks beta top v = top - 2 * beta := by
+  unfold acceptingMasks
+  have hp : ∀ u ∈ List.range top,
+      decide (boxAccepts beta top v u) =
+        decide (((beta : Int) - v).toNat ≤ u ∧ u < ((top : Int) - beta - v).toNat) := by
+    intro u _
+    apply decide_eq_decide.mpr
+    unfold boxAccepts
+    omega
+  rw [List.filter_congr hp, range_filter_interval]
+  simp only [Nat.min_def]
+  repeat' split
+  all_goals omega
+
+/-! ## 4c. Masks, pads and the composed public view -/
+
+private theorem onePreimage_of_inverse {α : Type} (f g : α → α)
+    (hgf : ∀ t, g (f t) = t) (hfg : ∀ t, f (g t) = t) : OnePreimage f := by
+  intro y
+  exact ⟨g y, hfg y, fun z hz => by rw [← hz, hgf]⟩
+
+/-- Translation of a residue: of one coordinate of the shared data mask by `(c (W - W'))_i`
+    modulo `top`, or of one uniform pad by the change of the value it hides modulo `p`. -/
+def shiftResidue {M : Int} (hM : 0 < M) (d : Int) (u : Residue M) : Residue M :=
+  residue hM (u.val + d)
+
+private theorem shiftResidue_cancel {M : Int} (hM : 0 < M) (d : Int) (u : Residue M) :
+    shiftResidue hM (-d) (shiftResidue hM d u) = u := by
+  apply Subtype.ext
+  show ((u.val + d) % M + -d) % M = u.val
+  have h : (u.val + d) % M + -d = (u.val + d) % M - d := by omega
+  rw [h, emod_sub_left_emod_eq]
+  have h2 : u.val + d - d = u.val := by omega
+  rw [h2, Int.emod_eq_of_lt u.property.1 u.property.2]
+
+private theorem shiftResidue_cancel' {M : Int} (hM : 0 < M) (d : Int) (u : Residue M) :
+    shiftResidue hM d (shiftResidue hM (-d) u) = u := by
+  have h := shiftResidue_cancel hM (-d) u
+  rw [Int.neg_neg] at h
+  exact h
+
+private theorem shiftResidue_accepts {beta top : Int} (ht : 0 < top) (v v' : Int)
+    (hv' : -beta ≤ v' ∧ v' ≤ beta) (u : Residue top) (h : boxAccepts beta top v u.val) :
+    (shiftResidue ht (v - v') u).val = u.val + (v - v') ∧
+      boxAccepts beta top v' (shiftResidue ht (v - v') u).val := by
+  have h' : beta ≤ u.val + v ∧ u.val + v < top - beta := h
+  have hval : (shiftResidue ht (v - v') u).val = u.val + (v - v') := by
+    show (u.val + (v - v')) % top = u.val + (v - v')
+    exact Int.emod_eq_of_lt (by omega) (by omega)
+  refine ⟨hval, ?_⟩
+  rw [hval]
+  show beta ≤ u.val + (v - v') + v' ∧ u.val + (v - v') + v' < top - beta
+  omega
+
+/-- `direct.rs::digits`: the four centered radix-`2^15` limbs of a canonical field element
+    recombine, with the weights `sumcheck::DIGITS`, to the element minus a public constant, and
+    each limb lies in `[-2^14, 2^14)`. A limb group drawn from a uniform element therefore adds
+    a uniform element to the tie coefficient or sumcheck value it masks. -/
+theorem limbs_recombine (v : Int) (h0 : 0 ≤ v) (h1 : v < 1152921504606846976) :
+    (v % 32768 - 16384) + 32768 * (v / 32768 % 32768 - 16384) +
+        1073741824 * (v / 32768 / 32768 % 32768 - 16384) +
+        35184372088832 * (v / 32768 / 32768 / 32768 % 32768 - 16384) =
+      v - 16384 * (1 + 32768 + 1073741824 + 35184372088832) ∧
+    (-16384 ≤ v % 32768 - 16384 ∧ v % 32768 - 16384 < 16384) ∧
+    (-16384 ≤ v / 32768 / 32768 / 32768 % 32768 - 16384 ∧
+      v / 32768 / 32768 / 32768 % 32768 - 16384 < 16384) := by
+  omega
+
+/-- **One uniform contribution hides the opened value (`three_party_pad_hides`)**.
+
+    A tie coefficient or sumcheck value is opened as `w + u_0 + u_1 + u_2 (mod p)`, where `w`
+    depends on the witness and `u_q` is party `q`'s limb group (`direct.rs::short_contribution`,
+    `pad`), exactly uniform by `limbs_recombine`. Fix two of the three contributions, as known to
+    an observer. Then the opened value is a bijective function of the third, and translating the
+    third by `w - w'` carries the opening for `w` to the opening for `w'`. One party's pad is
+    enough against the other two together, hence against one corrupt party. -/
+theorem three_party_pad_hides {p : Int} (hp : 0 < p) (w w' : Int) (u0 u2 : Residue p) :
+    OnePreimage (fun u1 : Residue p => residue hp (w + u0.val + u1.val + u2.val)) ∧
+    OnePreimage (shiftResidue hp (w - w')) ∧
+    ∀ u1 : Residue p,
+      residue hp (w + u0.val + u1.val + u2.val) =
+        residue hp (w' + u0.val + (shiftResidue hp (w - w') u1).val + u2.val) := by
+  refine ⟨?_, ?_, ?_⟩
+  · have hfn : (fun u1 : Residue p => residue hp (w + u0.val + u1.val + u2.val)) =
+        (fun u1 : Residue p => residue hp (u1.val + (w + u0.val + u2.val))) := by
+      funext u1
+      apply residue_eq_of_mod_eq hp
+      congr 1
+      omega
+    rw [hfn]
+    exact residue_shift_onePreimage hp (w + u0.val + u2.val)
+  · exact onePreimage_of_inverse _ (shiftResidue hp (-(w - w')))
+      (shiftResidue_cancel hp (w - w')) (shiftResidue_cancel' hp (w - w'))
+  · intro u1
+    apply residue_eq_of_mod_eq hp
+    show (w + u0.val + u1.val + u2.val) % p =
+      (w' + u0.val + (u1.val + (w - w')) % p + u2.val) % p
+    have h : w' + u0.val + (u1.val + (w - w')) % p + u2.val =
+        (w' + u0.val + u2.val) + (u1.val + (w - w')) % p := by omega
+    rw [h, Int.add_emod_emod]
+    congr 1
+    omega
+
+/-! ### One party's rejection test
+
+`direct.rs::accepts` with `direct.rs::exponent`. A party masks its short vector with `y` of
+weight `D y` (the discrete Gaussian of width `2^LOG_SIGMA`), forms `z = y + v` for its shift
+`v = c s_p`, and opens `z` with probability `min(1, D z / (M D (z - v)))`:
+`exponent` is `|z|^2 - |y|^2 = 2 <y, v> + |v|^2` and `LN_M` is `ln M`. -/
+
+/-- The mask behind the response `z` for the shift `v`. -/
+def maskOf {k : Nat} (v z : Fin k → Int) : Fin k → Int := fun i => z i - v i
+
+/-- Mass with which the unclamped test opens `z` under the shift `v`: the weight of the mask
+    times the acceptance probability. -/
+def acceptedMass {R : Type} [Field R] {k : Nat} (D : (Fin k → Int) → R) (M : R)
+    (v z : Fin k → Int) : R :=
+  D (maskOf v z) * (D z / (M * D (maskOf v z)))
+
+/-- **Rejection identity (`rejection_accepted_mass`)**, over any field: the mass with which the
+    unclamped test opens `z` is `D z / M`, for every shift `v` whose mask has nonzero weight.
+    The right-hand side does not mention `v`, so the opened response carries nothing about the
+    party's short secret. -/
+theorem rejection_accepted_mass {R : Type} [Field R] {k : Nat} (D : (Fin k → Int) → R) (M : R)
+    (hM : M ≠ 0) (v z : Fin k → Int) (hD : D (maskOf v z) ≠ 0) :
+    acceptedMass D M v z = D z / M := by
+  unfold acceptedMass
+  generalize D (maskOf v z) = a at hD
+  generalize D z = b
+  grind
+
+/-- The test as run clamps the acceptance probability at one. -/
+def clampedAccept {k : Nat} (D : (Fin k → Int) → Rat) (M : Rat) (v z : Fin k → Int) : Rat :=
+  if D z ≤ M * D (maskOf v z) then D z / (M * D (maskOf v z)) else 1
+
+/-- **Named residual: the clamp.** The responses on which the test does not clamp. Outside this
+    set the opened mass is `D (z - v)` instead of `D z / M`. `direct.rs::accepts` states that the
+    complement has mass below `2^-100` per attempt once `sigma ≥ ALPHA |v|`; that tail bound is
+    not proved here. -/
+def Unclamped {k : Nat} (D : (Fin k → Int) → Rat) (M : Rat) (v z : Fin k → Int) : Prop :=
+  D z ≤ M * D (maskOf v z)
+
+/-- **The clamped test is exact where it does not clamp (`rejection_exact_on_unclamped`)**: for
+    a positive weight `D` and `M > 0`, on `Unclamped` the acceptance probability lies in `[0, 1]`
+    and the opened mass is `D z / M`, whatever the shift. -/
+theorem rejection_exact_on_unclamped {k : Nat} (D : (Fin k → Int) → Rat) (M : Rat) (hM : 0 < M)
+    (hD : ∀ y, 0 < D y) (v z : Fin k → Int) (hu : Unclamped D M v z) :
+    0 ≤ clampedAccept D M v z ∧ clampedAccept D M v z ≤ 1 ∧
+    D (maskOf v z) * clampedAccept D M v z = D z / M := by
+  have den : 0 < M * D (maskOf v z) := Rat.mul_pos hM (hD _)
+  have inv := Rat.le_of_lt (Rat.inv_pos.mpr den)
+  have hu' : D z ≤ M * D (maskOf v z) := hu
+  unfold clampedAccept
+  rw [ite_eq_left hu']
+  refine ⟨?_, ?_, rejection_accepted_mass D M (Rat.ne_of_gt hM) v z (Rat.ne_of_gt (hD _))⟩
+  · rw [Rat.div_def]
+    exact Rat.mul_nonneg (Rat.le_of_lt (hD z)) inv
+  · rw [Rat.div_def]
+    have h := Rat.mul_le_mul_of_nonneg_right hu' inv
+    rw [Rat.mul_inv_cancel _ (Rat.ne_of_gt den)] at h
+    exact h
+
+/-- The uniform coins behind one public transcript that the public does not see: `m` uniform
+    pads (one per opened tie coefficient or sumcheck value, from one honest party) and the
+    shared uniform mask of the `n` data coordinates as residues modulo `top`. The parties'
+    Gaussian masks are not uniform coins; their law enters through `acceptedMass`. -/
+abbrev CoSpliffCoins (p top : Int) (m n : Nat) :=
+  (Fin m → Residue p) × (Fin n → Residue top)
+
+/-- The coupling of the uniform coins for two witnesses: translate every pad by the change of
+    the value it hides, and every data mask coordinate by the change of its shift. -/
+def coSpliffCouple {p top : Int} (hp : 0 < p) (ht : 0 < top) {m n : Nat}
+    (f f' : Fin m → Int) (v v' : Fin n → Int) (c : CoSpliffCoins p top m n) :
+    CoSpliffCoins p top m n :=
+  (fun j => shiftResidue hp (f j - f' j) (c.1 j),
+   fun i => shiftResidue ht (v i - v' i) (c.2 i))
+
+private theorem coSpliffCouple_onePreimage {p top : Int} (hp : 0 < p) (ht : 0 < top)
+    {m n : Nat} (f f' : Fin m → Int) (v v' : Fin n → Int) :
+    OnePreimage (coSpliffCouple hp ht f f' v v') := by
+  rintro ⟨yp, ym⟩
+  have hA : (fun j => shiftResidue hp (f j - f' j) (shiftResidue hp (-(f j - f' j)) (yp j))) = yp :=
+    funext fun j => shiftResidue_cancel' hp (f j - f' j) (yp j)
+  have hB : (fun i => shiftResidue ht (v i - v' i) (shiftResidue ht (-(v i - v' i)) (ym i))) = ym :=
+    funext fun i => shiftResidue_cancel' ht (v i - v' i) (ym i)
+  refine ⟨(fun j => shiftResidue hp (-(f j - f' j)) (yp j),
+    fun i => shiftResidue ht (-(v i - v' i)) (ym i)), ?_, ?_⟩
+  · show ((fun j => shiftResidue hp (f j - f' j) (shiftResidue hp (-(f j - f' j)) (yp j))),
+        (fun i => shiftResidue ht (v i - v' i) (shiftResidue ht (-(v i - v' i)) (ym i)))) =
+      (yp, ym)
+    rw [hA, hB]
+  · rintro ⟨zp, zm⟩ hz
+    have hz' : ((fun j => shiftResidue hp (f j - f' j) (zp j)),
+        (fun i => shiftResidue ht (v i - v' i) (zm i))) = (yp, ym) := hz
+    simp only [Prod.mk.injEq] at hz'
+    obtain ⟨h1, h2⟩ := hz'
+    have ep : zp = fun j => shiftResidue hp (-(f j - f' j)) (yp j) := by
+      funext j
+      rw [← congrFun h1 j, shiftResidue_cancel]
+    have em : zm = fun i => shiftResidue ht (-(v i - v' i)) (ym i) := by
+      funext i
+      rw [← congrFun h2 i, shiftResidue_cancel]
+    rw [ep, em]
+
+/-- **The public co-SPLIFF view has the same law for every witness
+    (`cospliff_public_transcript_witness_independent`)**.
+
+    Fix the public challenge. For a witness, `f j` is the witness-dependent value under pad `j`
+    (the unmasked tie coefficient or sumcheck value, after the invertible change of variables of
+    `sumcheck::basis` on the two pads of a round) and `v i = (c W)_i` is the shift of data
+    coordinate `i`, with `|v i| ≤ beta`. `shortShift` gives a party's shift `c s_p` as a function
+    of the pads, which are among its short coordinates. The view consists of
+    * the opened ties and sumcheck values `f j + pad_j (mod p)`,
+    * the data bit of `direct.rs::data_accept`, and when it is 1 the opened data response,
+    * each party's accept bit and, when it accepts, its opened short response `z`.
+
+    For any two witnesses `coSpliffCouple` is a bijection of the uniform coins that carries the
+    first three of the first witness to those of the second, and for every short response `z`
+    the mass with which a party opens `z` is the same before and after the coupling: both are
+    `D z / M` (`rejection_accepted_mass`). So every view with all tests accepting has the same
+    mass for both witnesses, and the probability that a party rejects is one minus a sum of
+    masses that do not depend on the witness.
+
+    Hypotheses: the shift bounds, which hold because the lift has `‖c‖₁ ≤ 128 = beta` and the
+    witness is binary; `M ≠ 0`; and nonzero mask weights.
+
+    Modelling assumptions that remain, none of them proved here:
+    * the test does not clamp (`Unclamped`, `rejection_exact_on_unclamped`);
+    * the mask is drawn with weight exactly `D` and `accepts` compares exactly (`direct.rs`
+      documents `2^-110` and `2^-92`);
+    * the rejection mass is not formed, since the weights have infinite support;
+    * the challenge is a label independent of the coins, not a hash of the mask image;
+    * the root `T = A x` and the mask image of a rejected attempt are covered separately and
+      conditionally by `cospliff_rejected_attempt_and_root_lhl_hiding`; the rounding hints are
+      public functions of the root, the challenge and the opened response;
+    * rejected attempts as seen by the parties, and the corrupt party's own view. -/
+theorem cospliff_public_transcript_witness_independent
+    {p top beta : Int} (hp : 0 < p) (ht : 0 < top) {m n k : Nat} {R : Type} [Field R]
+    (D : (Fin k → Int) → R) (M : R) (hM : M ≠ 0)
+    (shortShift : (Fin m → Residue p) → Fin k → Int)
+    (f f' : Fin m → Int) (v v' : Fin n → Int)
+    (hv : ∀ i, -beta ≤ v i ∧ v i ≤ beta) (hv' : ∀ i, -beta ≤ v' i ∧ v' i ≤ beta) :
+    OnePreimage (coSpliffCouple hp ht f f' v v') ∧
+    ∀ c : CoSpliffCoins p top m n,
+      (∀ j, residue hp (f j + (c.1 j).val) =
+        residue hp (f' j + ((coSpliffCouple hp ht f f' v v' c).1 j).val)) ∧
+      ((∀ i, boxAccepts beta top (v i) (c.2 i).val) ↔
+        (∀ i, boxAccepts beta top (v' i) ((coSpliffCouple hp ht f f' v v' c).2 i).val)) ∧
+      ((∀ i, boxAccepts beta top (v i) (c.2 i).val) →
+        ∀ i, ((coSpliffCouple hp ht f f' v v' c).2 i).val + v' i = (c.2 i).val + v i) ∧
+      (∀ z : Fin k → Int, D (maskOf (shortShift c.1) z) ≠ 0 →
+        D (maskOf (shortShift (coSpliffCouple hp ht f f' v v' c).1) z) ≠ 0 →
+        acceptedMass D M (shortShift c.1) z =
+          acceptedMass D M (shortShift (coSpliffCouple hp ht f f' v v' c).1) z) := by
+  refine ⟨coSpliffCouple_onePreimage hp ht f f' v v', ?_⟩
+  intro c
+  refine ⟨?_, ⟨?_, ?_⟩, ?_, ?_⟩
+  · intro j
+    apply residue_eq_of_mod_eq hp
+    show (f j + (c.1 j).val) % p = (f' j + ((c.1 j).val + (f j - f' j)) % p) % p
+    rw [Int.add_emod_emod]
+    congr 1
+    omega
+  · intro h i
+    exact (shiftResidue_accepts ht (v i) (v' i) (hv' i) (c.2 i) (h i)).2
+  · intro h i
+    have back := (shiftResidue_accepts ht (v' i) (v i) (hv i)
+      (shiftResidue ht (v i - v' i) (c.2 i)) (h i)).2
+    have e : v' i - v i = -(v i - v' i) := by omega
+    rw [e, shiftResidue_cancel] at back
+    exact back
+  · intro h i
+    have hval := (shiftResidue_accepts ht (v i) (v' i) (hv' i) (c.2 i) (h i)).1
+    show (shiftResidue ht (v i - v' i) (c.2 i)).val + v' i = (c.2 i).val + v i
+    omega
+  · intro z h1 h2
+    rw [rejection_accepted_mass D M hM _ z h1, rejection_accepted_mass D M hM _ z h2]
+
+/-- **Tag-5 parameters as run (`cospliff_tag5_parameters`)**, mirroring the constants of
+    `co_spliff/direct.rs` and its tests: on every nonempty set of CRT slots one party's 13-bit
+    salt on the 109 free rings and 14 credited error rings covers the 26-ring root image with
+    `256 + 8` bits to spare; the short-norm cap `⌊2^58 / (36 · 24)^2⌋` gives
+    `sigma ≥ ALPHA · OPERATOR · ‖s_p‖`; three Gaussians of width `2^29` have variance below
+    `2^60`; and the verifier's bound `12 · 2^30` does not wrap modulo `P60`. -/
+theorem cospliff_tag5_parameters (S : V4.Support) (nonempty : ∃ j, S j) :
+    V4.slots S * 8 * 60 * 26 + (256 + 8) ≤ V4.slots S * 8 * (109 + 14) * 13 ∧
+    (2 ^ 58 / (36 * 24 * (36 * 24)) = 386111079164 ∧
+      386111079164 * (36 * 24 * (36 * 24)) ≤ 2 ^ 58) ∧
+    3 * 2 ^ 58 < 2 ^ 60 ∧ 12 * 2 ^ 30 < P60 / 2 := by
+  have hs := stat_lhl_v4_all_255_slot_characters_bound S nonempty
+  dsimp only at hs
+  obtain ⟨_, _, h1, _, _⟩ := hs
+  refine ⟨?_, by decide, by decide, by decide⟩
+  simp only [V4.slots]
+  omega
+
+/-! ## 5. Tag 5, one opening
+
+The raw source below consists solely of one honest party's 109 free rings
+and 26 errors. Fix the other two contributions, data, and pads inside the
+image maps. The three ties are side information. Charging their full width
+avoids treating deterministic ties as independent random-key hash rows. -/
+namespace Tag5
+open V4
+noncomputable section
+open Classical
+
+abbrev Block := Fin (109 + 26) → Fin 64 → F
+abbrev Image := Fin 26 → Fin 64 → F
+
+def project (x : Block) (j : Fin 8) (r : Fin (109 + 26)) :=
+  rqToSlots P60 8 ZETA16 (x r) j
+
+def mass (s : Sample Block) (p : Block → Prop) : Rat :=
+  s.E fun x => if p x then 1 else 0
+
+private theorem mass_mono (s : Sample Block) {p q : Block → Prop} (h : ∀ x, p x → q x) :
+    mass s p ≤ mass s q := by
+  apply Sample.mono
+  intro x
+  split <;> split <;> grind only
+
+/-- Coefficients are numbered across the 135 rings before advancing to
+the next degree. Dropping the first 8s degrees leaves precisely the high
+coefficients used in the slot interpolation lemma. -/
+def index (r : Fin (109 + 26)) (i : Fin 64) := i.val * (109 + 26) + r.val
+
+def sameExcept (k : Nat) (a b : Block) : Prop :=
+  ∀ r i, index r i ≠ k → a r i = b r i
+
+/-- Conditional point-mass bound for one coefficient, even after revealing
+the other coordinates. In each fibre of the other coordinates the event
+`p` guesses at most one value. An independent source with maximum atom
+2^(-bits) has this property. Marginal entropy alone would not suffice. -/
+def CoordinateEntropy (s : Sample Block) (bits : Nat) : Prop :=
+  ∀ k, k < 64 * (109 + 26) → ∀ p : Block → Prop,
+    (∀ a b, p a → p b → sameExcept k a b → a = b) →
+    size bits * mass s p ≤ mass s (fun b => ∃ a, p a ∧ sameExcept k a b)
+
+private def possible (x : Block) (S : Support) (k : Nat) (a : Block) : Prop :=
+  ∃ b : Block, (∀ j, S j → project x j = project b j) ∧
+    ∀ r i, k ≤ index r i → a r i = b r i
+
+private theorem raw_entropy (s : Sample Block) {bits : Nat} (fresh : CoordinateEntropy s bits)
+    (x : Block) (S : Support) (hn : ∃ j, S j) (k : Nat) (hk : k ≤ 8 * slots S * (109+26)) :
+    size (k * bits) * s.E (fibre project x S) ≤ mass s (possible x S k) := by
+  induction k with
+  | zero =>
+    rw [Nat.zero_mul, show size 0 = 1 by decide, Rat.one_mul]
+    apply Sample.mono
+    intro z
+    unfold fibre
+    split
+    · rename_i eq
+      rw [ite_eq_left (show possible x S 0 z from ⟨z, eq, fun _ _ _ => rfl⟩)]
+      exact Rat.le_refl
+    · split <;> grind only
+  | succ k ih =>
+    have slots_le : slots S ≤ 8 := by
+      simpa [slots] using List.length_filter_le S (List.finRange 8)
+    have unique : ∀ a b, possible x S k a → possible x S k b → sameExcept k a b → a = b := by
+      rintro a b ⟨u, hu, au⟩ ⟨v, hv, bv⟩ eq
+      have uv : u = v := by
+        funext r
+        apply projection_injective S hn
+        · intro i hi
+          have lt : k < index r i := by unfold index; omega
+          exact (au r i (by omega)).symm.trans
+            ((eq r i (by omega)).trans (bv r i (by omega)))
+        · intro j hj
+          exact congrFun ((hu j hj).symm.trans (hv j hj)) r
+      subst v
+      funext r i
+      by_cases h : index r i = k
+      · exact (au r i (by omega)).trans (bv r i (by omega)).symm
+      · exact eq r i h
+    have step := fresh k (by omega) _ unique
+    rw [Nat.succ_mul, Nat.add_comm, show size (bits + k*bits) = size bits * size (k*bits) by
+      unfold size; rw [Nat.pow_add, Rat.natCast_mul], Rat.mul_assoc]
+    apply Rat.le_trans (Rat.mul_le_mul_of_nonneg_left (ih (by omega)) Rat.natCast_nonneg)
+    apply Rat.le_trans step
+    apply mass_mono
+    rintro b ⟨a, ⟨u, hu, au⟩, eq⟩
+    exact ⟨u, hu, fun r i hi => (eq r i (by omega)).symm.trans (au r i (by omega))⟩
+
+/-- The 255 supports all have the same worst case at one slot.
+Even charging all 192 mask-tie coefficients and four further bits leaves
+at least 1024 spare bits above the statistical budget. -/
+theorem budgets (S : Support) (hn : ∃ j, S j) :
+    let n := 8 * slots S * (109 + 26)
+    let cost := slots S * 8 * 60 * 26 + 256 + 8
+    cost + 1024 ≤ n * 13 ∧
+    cost + 1024 + (3 * 64 * 60 + 4) ≤ n * 30 ∧
+    entropy .threeTies S ≤ n * 13 ∧
+    entropy .threeTies S + (3 * 64 * 60 + 4 + 128) ≤ n * 30 := by
+  have pos : 0 < slots S := (stat_lhl_v4_all_255_slot_characters_bound S hn).2.2.1
+  simp only [entropy, Profile.rings, Profile.ties]
+  omega
+
+private theorem projection_entropy_of_leakage (raw seen : Sample Block) {bits loss : Nat}
+    (fresh : CoordinateEntropy raw bits) (w : Rat)
+    (leak : ∀ p, w * mass seen p ≤ size loss * mass raw p)
+    (x : Block) (S : Support) (hn : ∃ j, S j)
+    (room : entropy .threeTies S + loss ≤ 8 * slots S * (109+26) * bits) :
+    size (entropy .threeTies S) * (w * seen.E (fibre project x S)) ≤ 1 := by
+  let p := fun z => ∀ j, S j → project x j = project z j
+  have nn : 0 ≤ mass raw p := by
+    rw [← raw.const 0]
+    apply Sample.mono
+    intro z
+    split <;> grind only
+  have bound := raw_entropy raw fresh x S hn _ (Nat.le_refl _)
+  have eq (s : Sample Block) : s.E (fibre project x S) = mass s p := by
+    unfold mass
+    apply congrArg s.E
+    funext z
+    unfold fibre p
+    split <;> rfl
+  rw [eq seen]
+  rw [eq raw] at bound
+  have pos : 0 ≤ size (entropy .threeTies S) := Rat.natCast_nonneg
+  apply Rat.le_trans (Rat.mul_le_mul_of_nonneg_left (leak p) pos)
+  rw [← Rat.mul_assoc, show size (entropy .threeTies S) * size loss =
+    size (entropy .threeTies S + loss) by unfold size; rw [Nat.pow_add, Rat.natCast_mul]]
+  apply Rat.le_trans (Rat.mul_le_mul_of_nonneg_right
+    (Rat.natCast_le_natCast.mpr (Nat.pow_le_pow_right (n := 2) (by decide) room)) nn)
+  apply Rat.le_trans bound
+  rw [← raw.const 1]
+  apply Sample.mono
+  intro z
+  split <;> grind only
+
+/-- Three complete tie rings and four bits of outcome information.
+For early exits a bit pattern can encode the stopping stage. -/
+abbrev Disclosure := (Fin 3 → Fin 64 → F) × (Fin 4 → Bool)
+
+def labels : Rat := ((P60 ^ (3*64) * 2^4 : Nat) : Rat)
+
+theorem labels_le : labels ≤ size (3*64*60 + 4) := by
+  unfold labels size
+  apply Rat.natCast_le_natCast.mpr
+  decide +kernel
+
+private theorem size_add (a b : Nat) : size (a+b) = size a * size b := by
+  unfold size
+  rw [Nat.pow_add, Rat.natCast_mul]
+
+/-- A finite distribution of the public disclosure and one party's
+remaining masks. The density w is relative to the uniform alphabet,
+so observing d has probability w(d)/labels. Zero-probability values
+are permitted. The subdistribution on rejection is part of the original
+experiment before filtering. Only the total rejection probability needs
+a lower bound, regardless of how rare individual disclosures are. -/
+structure Rejection (raw : Sample Block) where
+  alphabet : Sample Disclosure
+  uniform : ∀ d, labels * alphabet.E (hit d) = 1
+  w : Disclosure → Rat
+  nonneg : ∀ d, 0 ≤ w d
+  normalized : alphabet.E w = 1
+  given : Disclosure → Sample Block
+  probability : Rat
+  frequent : 1 ≤ size 128 * probability
+  sub : ∀ p, probability * alphabet.E (fun d => w d * mass (given d) p) ≤ mass raw p
+
+private theorem mass_nonneg (s : Sample Block) (p : Block → Prop) : 0 ≤ mass s p := by
+  rw [← s.const 0]
+  apply Sample.mono
+  intro x
+  split <;> grind only
+
+/-- Bound the unnormalized mass of a single disclosure. In particular,
+no conditional entropy bound on an individual reject bit is assumed. -/
+private theorem Rejection.point {raw : Sample Block} (r : Rejection raw)
+    (d : Disclosure) (p : Block → Prop) :
+    r.w d * mass (r.given d) p ≤ size (3*64*60 + 4 + 128) * mass raw p := by
+  let f := fun e => r.w e * mass (r.given e) p
+  have nn (e) : 0 ≤ f e := Rat.mul_nonneg (r.nonneg e) (mass_nonneg _ _)
+  have part : r.alphabet.E (fun e => f d * hit d e) ≤ r.alphabet.E f := by
+    apply Sample.mono
+    intro e
+    unfold hit
+    split
+    · rename_i eq; rw [eq, Rat.mul_one]; exact Rat.le_refl
+    · rw [Rat.mul_zero]; exact nn _
+  rw [Sample.mul] at part
+  have total : 0 ≤ r.alphabet.E f := by
+    rw [← r.alphabet.const 0]
+    exact r.alphabet.mono nn
+  have count : 0 ≤ labels := Rat.natCast_nonneg
+  have loss : 0 ≤ size 128 := Rat.natCast_nonneg
+  calc
+    f d = labels * (f d * r.alphabet.E (hit d)) := by
+      rw [← Rat.mul_assoc, Rat.mul_comm labels, Rat.mul_assoc, r.uniform, Rat.mul_one]
+    _ ≤ size (3*64*60 + 4) * r.alphabet.E f :=
+      Rat.le_trans (Rat.mul_le_mul_of_nonneg_left part count)
+        (Rat.mul_le_mul_of_nonneg_right labels_le total)
+    _ ≤ size (3*64*60 + 4) * (size 128 * mass raw p) := by
+      apply Rat.mul_le_mul_of_nonneg_left _ (show 0 ≤ size _ from Rat.natCast_nonneg)
+      have h := Rat.mul_le_mul_of_nonneg_right r.frequent total
+      rw [Rat.one_mul, Rat.mul_assoc] at h
+      exact Rat.le_trans h (Rat.mul_le_mul_of_nonneg_left (r.sub p) loss)
+    _ = _ := by rw [← Rat.mul_assoc, ← size_add]
+
+/-- The collision hypothesis is for the 26 keyed image rows only. -/
+def SlotCollision {K : Type} (keys : Sample K) (m : Rat) (image : K → Block → Image) : Prop :=
+  ∀ x z, m * keys.E (fun k => hit (image k x) (image k z)) ≤
+    size (capacity .threeTies (agree project x z))
+
+/-- Restrict the terminal matrix to the free columns of one honest
+party. The final 26 rings form the identity block in `Matrix::map`. -/
+def honestImage {K : Type} (A : K → Fin 26 → Fin 109 → R60)
+    (k : K) (x : Block) : Image :=
+  fun r i => dotR60 (A k r) (fun c => x ⟨c.val, by omega⟩) i +
+    x ⟨109 + r.val, by omega⟩ i
+
+/-- Add both other parties' images and the fixed data and pad contribution. -/
+def aggregate {K : Type} (image : K → Block → Image) (offset : K → Image)
+    (k : K) (x : Block) : Image :=
+  fun r i => image k x r i + offset k r i
+
+theorem SlotCollision.aggregate {K : Type} {keys : Sample K} {m : Rat}
+    {image : K → Block → Image} (law : SlotCollision keys m image) (offset : K → Image) :
+    SlotCollision keys m (Tag5.aggregate image offset) := by
+  intro x z
+  have eq (k : K) :
+      Tag5.aggregate image offset k x = Tag5.aggregate image offset k z ↔ image k x = image k z := by
+    constructor
+    · intro h
+      funext r i
+      have hi : image k x r i + offset k r i = image k z r i + offset k r i :=
+        congrFun (congrFun h r) i
+      grind only
+    · intro h
+      unfold Tag5.aggregate
+      rw [h]
+  simpa only [hit, eq] using law x z
+
+/-- TV from replacing the image by an independent uniform image while
+retaining the disclosure, averaged over the public key and disclosure. -/
+def rejectedDistance {K : Type} {raw : Sample Block} (r : Rejection raw)
+    (keys : Sample K) (ys : Sample Image) (m : Rat) (mask : Disclosure → K → Block → Image) :=
+  r.alphabet.E fun d => r.w d * distance keys ys (r.given d) m (mask d)
+
+end
+end Tag5
+
+open Tag5 V4 in
+/-- Tag-5 root and rejected mask images. Fix both other parties' contributions
+inside the image maps. The rejected experiment is independent of the public
+image key, and may correlate the source arbitrarily with all three mask ties
+and the accept bits. We charge their entire alphabet plus 128 bits for
+conditioning on rejection. The simulator retains the disclosure.
+The coordinate laws and slot collision bounds are assumptions. This does
+not prove smoothing of the ties, the sampler implementation, or independence
+from a challenge derived by hashing the image. -/
+theorem cospliff_rejected_attempt_and_root_lhl_hiding {K : Type}
+    (keys : Sample K) (ys : Sample Image) (m : Rat)
+    (uniform : ∀ y, m * ys.E (hit y) = 1)
+    (salt masks : Sample Block) (rejected : Rejection masks)
+    (A : K → Fin 26 → Fin 109 → R60)
+    (fixedRoot : K → Image) (fixedMask : Disclosure → K → Image)
+    (saltBits : CoordinateEntropy salt 13) (maskBits : CoordinateEntropy masks 30)
+    (law : SlotCollision keys m (honestImage A)) :
+    let root := aggregate (honestImage A) fixedRoot
+    let mask := fun d => aggregate (honestImage A) (fixedMask d)
+    distance keys ys salt m root < 1 / size 128 ∧
+    rejectedDistance rejected keys ys m mask < 1 / size 128 := by
+  intro root mask
+  constructor
+  · apply statistical_hiding .threeTies keys ys salt m root project uniform _ (law.aggregate fixedRoot)
+    intro x S hn
+    have small := projection_entropy_of_leakage salt salt saltBits 1 (loss := 0)
+      (fun p => by rw [show size 0 = 1 by decide]; exact Rat.le_refl)
+      x S hn (budgets S hn).2.2.1
+    rwa [Rat.one_mul] at small
+  · have joint := rejected.alphabet.mono fun d =>
+      weighted_hiding_of_budget (rejected.w d) (rejected.nonneg d)
+        (capacity .threeTies) (entropy .threeTies) (by decide) (budget .threeTies)
+        keys ys (rejected.given d) m (mask d) project uniform
+        (fun x S hn => projection_entropy_of_leakage masks (rejected.given d) maskBits
+          (rejected.w d) (rejected.point d) x S hn (budgets S hn).2.2.2) (law.aggregate (fixedMask d))
+    rw [Sample.mul, Sample.add, Sample.const, rejected.normalized] at joint
+    have pos : 0 < size 128 := Rat.natCast_pos.mpr (Nat.pow_pos (by decide))
+    apply Rat.lt_of_mul_lt_mul_right _ (Rat.le_of_lt pos)
+    rw [Rat.div_mul_cancel (Rat.ne_of_gt pos)]
+    unfold rejectedDistance
+    grind only
+
+/-! ## 6. Historical two-column entropy calculation
+
+The retired `columns = 2` hop is not a v0.3.0 wire mode. All results
+below refer to the earlier single-prover design only. -/
 
 /-- Released `R_60` rings in 2-column `hop`:
     `2 × 24` root rings + `3` diagonal tie rings + `6` cross-tie rings = `57` rings. -/
@@ -1215,13 +1923,13 @@ def twoColRawEntropy (S : V4.Support) : Nat :=
   V4.slots S * 8 * twoColTotalRings * 18
 
 /-- Tie-mask-adjusted 2-column source min-entropy after deducting `fixedDigits` zeroed
-    18-bit constant-term mask digits (`24` for `2 × 12` deployed mask digits, or `36`
+    18-bit constant-term mask digits (`24` for `2 × 12` original mask digits, or `36`
     conservatively covering all `9` diagonal + cross ties × `4` limbs). -/
 def twoColEntropy (fixedDigits : Nat) (S : V4.Support) : Nat :=
   twoColRawEntropy S - fixedDigits * 18
 
 set_option exponentiation.threshold 512 in
-/-- **2-Column (`columns = 2`) Statistical-LHL 255-Subset Entropy Bound
+/-- **Historical two-column Statistical-LHL 255-Subset Entropy Bound
     (`stat_lhl_two_col_92_all_255_subsets_bound`)**:
     In 2-column `hop`, `2 × 24` root rings + `3` diagonal tie rings + `6` cross-tie rings
     `= 57` released rings (`57 * 8 * s' * 60 = 27360 * s'` capacity bits on any nonempty CRT
@@ -1230,7 +1938,7 @@ set_option exponentiation.threshold 512 in
     column (`2 × 106 = 212` rings total across the 2 columns), proves for EVERY nonempty CRT
     slot subset `S` (`1 ≤ s' ≤ 8`, all `2^8 - 1 = 255` supports):
     - `rawEntropy(s') - capacity(s') = 3168 * s' ≥ 256 + 8`;
-    - `entropy24(s') - capacity(s') ≥ 256 + 8` (deducting all `24` deployed constant-term mask digits;
+    - `entropy24(s') - capacity(s') ≥ 256 + 8` (deducting all `24` original constant-term mask digits;
       at `s' = 1`: `30096 - 27360 = 2736 ≥ 264`);
     - `entropy36(s') - capacity(s') ≥ 256 + 8` (conservatively deducting all `36 = 9 × 4` tie mask digits;
       at `s' = 1`: `29880 - 27360 = 2520 ≥ 264`);
@@ -1330,49 +2038,6 @@ private theorem finTables_length {A : Type} (xs : List A) (k : Nat) :
           Nat.mul_succ, Nat.add_comm]
     rw [finTables, len, Nat.pow_succ]
 
-private def allNonemptySupports : List V4.Support :=
-  (finTables [false, true] 8).filter fun s => (List.finRange 8).any s
-
-private theorem allNonemptySupports_mem (S : V4.Support) :
-    S ∈ allNonemptySupports ↔ ∃ i, S i := by
-  rw [allNonemptySupports, List.mem_filter]
-  have full : ∀ x : Bool, x ∈ [false, true] := by decide
-  simp only [finTables_mem _ full, true_and, List.any_eq_true, List.mem_finRange]
-
-private theorem allNonemptySupports_length : allNonemptySupports.length = 255 := by
-  decide +kernel
-
-private theorem list_sum_mul {A : Type} (l : List A) (c : Rat) (f : A → Rat) :
-    (l.map fun a => c * f a).sum = c * (l.map f).sum := by
-  induction l with
-  | nil => exact (Rat.mul_zero c).symm
-  | cons a ls ih => simp only [List.map_cons, List.sum_cons, ih, Rat.mul_add]
-
-private theorem list_sum_const {A : Type} (l : List A) (c : Rat) :
-    (l.map fun _ => c).sum = (l.length : Rat) * c := by
-  induction l with
-  | nil => simp
-  | cons a ls ih =>
-    simp only [List.map_cons, List.sum_cons, List.length_cons, ih, Rat.natCast_add, Rat.natCast_ofNat]
-    grind only
-
-private theorem list_sum_le {A : Type} (l : List A) (f g : A → Rat) (h : ∀ a ∈ l, f a ≤ g a) :
-    (l.map f).sum ≤ (l.map g).sum := by
-  induction l with
-  | nil => exact Rat.le_refl
-  | cons a ls ih =>
-    simp only [List.map_cons, List.sum_cons]
-    have h1 := h a (.head _)
-    have h2 := ih fun b hb => h b (.tail _ hb)
-    grind only
-
-private theorem sample_sum_list {A B : Type} (s : V4.Sample A) (l : List B) (f : A → B → Rat) :
-    s.E (fun a => (l.map (f a)).sum) = (l.map fun b => s.E fun a => f a b).sum := by
-  induction l with
-  | nil => simpa using s.const 0
-  | cons b bs ih =>
-    simp only [List.map_cons, List.sum_cons, s.add, ih]
-
 open Classical in
 private theorem twoCol_fibre_count (salts : List TwoColSalt) (nd : salts.Nodup)
     (x : TwoColSalt) (S : V4.Support) (hn : ∃ i, S i) :
@@ -1406,108 +2071,6 @@ private theorem twoCol_fibre_count (salts : List TwoColSalt) (nd : salts.Nodup)
 noncomputable section TwoColLhl
 
 open Classical
-
-private theorem twoCol_orthogonal {Y : Type} (ys : V4.Sample Y) (m : Rat)
-    (uniform : ∀ y, m * ys.E (V4.hit y) = 1) (a b : Y) :
-    ys.E (fun y => V4.signal m a y * V4.signal m b y) = m * V4.hit a b + (-1) := by
-  have same (y : Y) : V4.hit a y * V4.hit b y = V4.hit a b * V4.hit a y := by
-    unfold V4.hit
-    split <;> split <;> split <;> grind only
-  have eq : (fun y => V4.signal m a y * V4.signal m b y) =
-      fun y => (m * V4.hit a b - 1) * (m * V4.hit a y) + (-1) * (m * V4.hit b y) + 1 := by
-    funext y; unfold V4.signal; have := same y; grind only
-  rw [eq, ys.add, ys.add, ys.mul, ys.mul, ys.mul, ys.mul, ys.const, uniform, uniform]
-  grind only
-
-private theorem twoCol_moment {A K Y : Type} (keys : V4.Sample K) (ys : V4.Sample Y)
-    (salts : V4.Sample A) (m : Rat) (hash : K → A → Y)
-    (uniform : ∀ y, m * ys.E (V4.hit y) = 1) :
-    keys.E (fun k => ys.E fun y => V4.deviation salts m hash k y * V4.deviation salts m hash k y) =
-    salts.E (fun x => salts.E fun z => V4.excess keys m hash x z) := by
-  have sq (s : V4.Sample A) (f : A → Rat) :
-      s.E f * s.E f = s.E (fun x => s.E fun z => f x * f z) := by
-    simp only [V4.Sample.mul]
-    have eq (x : A) : f x * s.E f = s.E f * f x := Rat.mul_comm _ _
-    simp only [eq, V4.Sample.mul]
-  have ex {U V : Type} (s : V4.Sample U) (t : V4.Sample V) (f : U → V → V → Rat) :
-      s.E (fun i => t.E fun x => t.E fun z => f i x z) =
-        t.E (fun x => t.E fun z => s.E fun i => f i x z) := by
-    rw [s.commute t]
-    apply congrArg t.E
-    funext x
-    exact s.commute t _
-  simp only [V4.deviation, sq]
-  simp only [ex ys salts]
-  rw [ex keys salts]
-  apply congrArg salts.E
-  funext x
-  apply congrArg salts.E
-  funext z
-  simp only [twoCol_orthogonal ys m uniform, V4.Sample.add, V4.Sample.mul, V4.Sample.const, V4.excess]
-
-private def twoColCharge {A T : Type} (project : A → Fin 8 → T) (x z : A) (S : V4.Support) : Rat :=
-  V4.size (twoColCapacity S) * V4.hit S (V4.agree project x z)
-
-private theorem twoCol_pointwise {A K Y T : Type} (keys : V4.Sample K) (m : Rat) (hash : K → A → Y)
-    (project : A → Fin 8 → T) (x z : A)
-    (collision : m * keys.E (fun k => V4.hit (hash k x) (hash k z)) ≤
-      V4.size (twoColCapacity (V4.agree project x z))) :
-    V4.excess keys m hash x z ≤ (allNonemptySupports.map (twoColCharge project x z)).sum := by
-  let S := V4.agree project x z
-  have nn (l : List V4.Support) : 0 ≤ (l.map (twoColCharge project x z)).sum := by
-    rw [← Rat.mul_zero (l.length : Rat), ← list_sum_const]
-    apply list_sum_le
-    intro t _
-    unfold twoColCharge V4.hit
-    split
-    · rw [Rat.mul_one]; exact Rat.natCast_nonneg
-    · rw [Rat.mul_zero]; exact Rat.le_refl
-  unfold V4.excess
-  by_cases some : ∃ i, S i
-  · have mem := (allNonemptySupports_mem S).mpr some
-    have part (l : List V4.Support) (hl : S ∈ l) :
-        V4.size (twoColCapacity S) ≤ (l.map (twoColCharge project x z)).sum := by
-      induction l with
-      | nil => contradiction
-      | cons t l ih =>
-        simp only [List.map_cons, List.sum_cons]
-        rcases List.mem_cons.mp hl with rfl | later
-        · have val : twoColCharge project x z S = V4.size (twoColCapacity S) := by
-            unfold twoColCharge V4.hit
-            rw [ite_eq_left (show S = V4.agree project x z from rfl), Rat.mul_one]
-          rw [val]
-          have := nn l
-          grind only
-        · have nonneg := nn [t]
-          simp only [List.map_cons, List.map_nil, List.sum_cons, List.sum_nil, Rat.add_zero] at nonneg
-          have := ih later
-          grind only
-    have := part allNonemptySupports mem
-    unfold S at *
-    grind only
-  · have empty : S = fun _ => false := by
-      funext i
-      cases h : S i with
-      | false => rfl
-      | true => exact False.elim (some ⟨i, h⟩)
-    have ec : V4.size (twoColCapacity (V4.agree project x z)) = 1 := by
-      change V4.size (twoColCapacity S) = 1
-      rw [empty]
-      rw [show twoColCapacity (fun _ => false) = 0 by decide, V4.size, Nat.pow_zero, Rat.natCast_ofNat]
-    have := nn allNonemptySupports
-    grind only
-
-private theorem twoCol_tangent (q a : Rat) : 2 * q * a.abs ≤ q * q * (a * a) + 1 := by
-  have sq (z : Rat) : 0 ≤ z * z := by
-    rcases Rat.nonneg_total z with h | h
-    · exact Rat.mul_nonneg h h
-    · simpa only [Rat.neg_mul, Rat.mul_neg, Rat.neg_neg] using Rat.mul_nonneg h h
-  have := sq (q * a.abs - 1)
-  rcases (Rat.le_total : 0 ≤ a ∨ a ≤ 0) with h | h
-  · rw [Rat.abs_of_nonneg h] at *
-    grind only
-  · rw [Rat.abs_of_nonpos h] at *
-    grind only
 
 /-- **Full Finite Statistical-LHL Hiding for 2-Column 212-Ring `PM60` Salts
     (`two_col_92_pm60_statistical_hiding`)**:
@@ -1571,54 +2134,9 @@ theorem two_col_92_pm60_statistical_hiding {K Y : Type}
     have h := Rat.mul_le_mul_of_nonneg_right rate (Rat.le_of_lt (Rat.inv_pos.mpr pos))
     rw [Rat.mul_inv_cancel _ (Rat.ne_of_gt pos)] at h
     grind only
-  let q := V4.size 128
-  let B := 256 * (q * q)
-  have qpos : 0 < q := Rat.natCast_pos.mpr (Nat.pow_pos (by decide))
-  have Bnn : 0 ≤ B := Rat.mul_nonneg (by decide)
-    (Rat.mul_nonneg (Rat.le_of_lt qpos) (Rat.le_of_lt qpos))
-  have oneSup (x : TwoColSalt) (S : V4.Support) (hn : ∃ i, S i) :
-      B * salts.E (fun z => twoColCharge projectTwoColSalt x z S) ≤ 1 := by
-    have comp : salts.E (fun z => V4.hit S (V4.agree projectTwoColSalt x z)) ≤
-        salts.E (V4.fibre projectTwoColSalt x S) := by
-      apply V4.Sample.mono
-      intro z
-      unfold V4.hit V4.fibre
-      split
-      next eq =>
-        rw [ite_eq_left (show ∀ i, S i → projectTwoColSalt x i = projectTwoColSalt z i from
-          fun i h => _root_.of_decide_eq_true
-            (show decide (projectTwoColSalt x i = projectTwoColSalt z i) = true from
-              (congrFun eq i).symm.trans h))]
-        exact Rat.le_refl
-      next => split <;> grind only
-    have nn : 0 ≤ salts.E (V4.fibre projectTwoColSalt x S) := by
-      rw [← salts.const 0]
-      apply V4.Sample.mono
-      intro z; unfold V4.fibre; split <;> grind only
-    unfold twoColCharge
-    rw [V4.Sample.mul, ← Rat.mul_assoc]
-    have hBud := (stat_lhl_two_col_92_all_255_subsets_bound S hn).2.2.2.2.2.2.2.2.2.2.2.2.2
-    exact Rat.le_trans (Rat.mul_le_mul_of_nonneg_left comp
-      (Rat.mul_nonneg Bnn Rat.natCast_nonneg))
-      (Rat.le_trans (Rat.mul_le_mul_of_nonneg_right hBud nn) (minEntropy x S hn))
-  have row (x : TwoColSalt) : B * salts.E (V4.excess keys m hash x) ≤ 255 := by
-    have h := salts.mono fun z => twoCol_pointwise keys m hash projectTwoColSalt x z (collision x z)
-    apply Rat.le_trans (Rat.mul_le_mul_of_nonneg_left h Bnn)
-    rw [sample_sum_list, ← list_sum_mul]
-    have costs := list_sum_le allNonemptySupports
-      (fun S => B * salts.E fun z => twoColCharge projectTwoColSalt x z S) (fun _ => 1)
-      (fun S mem => oneSup x S ((allNonemptySupports_mem S).mp mem))
-    rw [list_sum_const, allNonemptySupports_length, Rat.natCast_ofNat, Rat.mul_one] at costs
-    exact costs
-  have variance := salts.mono row
-  rw [V4.Sample.mul, V4.Sample.const, ← twoCol_moment keys ys salts m hash uniform] at variance
-  have t := keys.mono fun k => ys.mono fun y => twoCol_tangent q (V4.deviation salts m hash k y)
-  simp only [V4.Sample.add, V4.Sample.mul, V4.Sample.const] at t
-  apply Rat.lt_of_mul_lt_mul_right _ (Rat.le_of_lt qpos)
-  rw [Rat.div_mul_cancel (Rat.ne_of_gt qpos)]
-  unfold V4.distance
-  unfold B at variance
-  grind only
+  exact V4.statistical_hiding_of_budget twoColCapacity (twoColEntropy 36) (by decide)
+    (fun S hn => (stat_lhl_two_col_92_all_255_subsets_bound S hn).2.2.2.2.2.2.2.2.2.2.2.2.2)
+    keys ys salts m hash projectTwoColSalt uniform minEntropy collision
 
 end TwoColLhl
 
