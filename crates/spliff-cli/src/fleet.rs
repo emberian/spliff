@@ -15,28 +15,27 @@ pub fn capabilities() -> String {
 #[cfg(not(target_family = "wasm"))]
 pub fn capabilities() -> String {
     let cpu = CpuEngine::new().name().trim_start_matches("spliff-cpu-");
-    let threads = std::thread::available_parallelism().map_or(1, usize::from);
+    let threads = rayon::current_num_threads();
     let status = |name| match Fleet::open(name) {
-        Ok(_) => "ready",
-        Err(_) => "unavailable",
+        Ok(_) => "ready".to_owned(),
+        Err(e) => format!("unavailable ({e})"),
     };
     let cuda = status("cuda");
     let metal = status("metal");
-    let adapters = spliff_vulkan::VulkanRdnaEngine::available_devices()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|d| {
-            if d.discrete {
-                format!("{} (discrete)", d.name)
-            } else {
-                d.name
-            }
-        })
-        .collect::<Vec<_>>();
-    let vulkan = if adapters.is_empty() {
-        "none compatible".into()
-    } else {
-        adapters.join(", ")
+    let vulkan = match spliff_vulkan::VulkanRdnaEngine::available_devices() {
+        Err(e) => format!("unavailable ({e})"),
+        Ok(adapters) if adapters.is_empty() => "none compatible".into(),
+        Ok(adapters) => adapters
+            .into_iter()
+            .map(|d| {
+                if d.discrete {
+                    format!("{} (discrete)", d.name)
+                } else {
+                    d.name
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", "),
     };
     // Starting the XDNA worker compiles a program and can take minutes.
     // For info, identify the driver behind the device the worker would open.
@@ -119,7 +118,7 @@ impl Fleet {
         }
         let auto = name == "composite";
         let requested = |device: &str| name.split('+').any(|x| x == device);
-        // Auto selects one API per physical GPU. Explicit selections
+        // Automatic composites use at most one GPU backend. Explicit selections
         // fail at initialization if the requested driver is unavailable.
         let cuda = if requested("cuda") {
             Some(spliff_cuda::CudaAmpereEngine::try_new()?)
@@ -135,11 +134,15 @@ impl Fleet {
         } else {
             None
         };
-        let metal = requested("metal") || (auto && cfg!(target_os = "macos"));
-        #[cfg(not(target_os = "macos"))]
-        if metal {
-            return Err("Metal requires macOS".into());
-        }
+        let metal = if requested("metal") {
+            Some(spliff_metal::MetalAmxEngine::try_new()?)
+        } else if auto && cfg!(target_os = "macos") {
+            spliff_metal::MetalAmxEngine::try_new()
+                .inspect_err(|e| eprintln!("Metal unavailable ({e})"))
+                .ok()
+        } else {
+            None
+        };
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         let xdna =
             if requested("xdna2") || (auto && std::path::Path::new("/dev/accel/accel0").exists()) {
@@ -164,7 +167,7 @@ impl Fleet {
         };
         let feeders = usize::from(cuda.is_some())
             + usize::from(vulkan.is_some())
-            + usize::from(metal)
+            + usize::from(metal.is_some())
             + usize::from(npu);
         let mut engine = if !auto && !requested("cpu") {
             CompositeEngine::new(0)
@@ -187,11 +190,8 @@ impl Fleet {
             engine.add(g, Duration::from_millis(3));
         }
         #[cfg(target_os = "macos")]
-        if metal {
-            engine.add(
-                spliff_metal::MetalAmxEngine::try_new()?,
-                Duration::from_millis(4),
-            );
+        if let Some(g) = metal {
+            engine.add(g, Duration::from_millis(4));
         }
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         if let Some(d) = &xdna {

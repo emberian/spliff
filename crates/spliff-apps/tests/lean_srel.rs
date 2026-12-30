@@ -64,11 +64,14 @@ fn rv64im_retirements_match_lean() {
     let (id, cycles, start, end) = &w.srel.hotwire.as_ref().unwrap().regions[0];
     let t = &w.srel.tables[*id as usize];
     let stream = w.streams()[*id as usize];
-    let mut previous = None;
+    let mut previous = Vec::with_capacity(end.len());
+    let mut planes = vec![0; t.num_hints as usize];
+    let mut hints = vec![false; planes.len()];
     for i in 0..stream.total_rows() {
-        let mut planes = vec![0; t.num_hints as usize];
         stream.fill_batch(i, 1, &mut [], &mut planes);
-        let hints: Vec<bool> = planes.iter().map(|&v| v != 0).collect();
+        for (hint, &plane) in hints.iter_mut().zip(&planes) {
+            *hint = plane != 0;
+        }
         let row = t.checked_row(&[], &hints).unwrap();
         let mut cycle = 0;
         for chunk in cycles.iter().rev() {
@@ -80,10 +83,10 @@ fn rv64im_retirements_match_lean() {
             cycle = (cycle << chunk.log_width) | digit as u64;
         }
         assert_eq!(cycle, i);
-        let read = |ws: &[u32]| ws.iter().map(|&j| row[j as usize]).collect::<Vec<_>>();
-        if let Some(pc) = previous {
-            assert_eq!(read(start), pc);
+        if i > 0 {
+            assert!(start.iter().map(|&j| row[j as usize]).eq(previous.iter().copied()));
         }
-        previous = Some(read(end));
+        previous.clear();
+        previous.extend(end.iter().map(|&j| row[j as usize]));
     }
 }

@@ -37,9 +37,10 @@ uint64_t red60(uint64_t x) {
     return min(v,v-P);
 }
 uint64_t add60(uint64_t x,uint64_t y) { return min(x+y,x+y-P); }
-uint64_t sub60(uint64_t x,uint64_t y) { return x>=y?x-y:x+P-y; }
+uint64_t sub60(uint64_t x,uint64_t y) { return min(x-y,x-y+P); }
 uint64_t div8_60(uint64_t x) { return (x+((0ul-x)&7ul)*P)>>3; }
-uint64_t signed60(int64_t x) { return uint64_t(x)+(x<0?P:0ul); }
+// Signed inputs have magnitude strictly below P.
+uint64_t signed60(int64_t x) { return uint64_t(x)+(uint64_t(x>>63)&P); }
 
 struct Wide { uint64_t lo,hi; };
 uint64_t product32(uint a,uint b) {

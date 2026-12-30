@@ -6,9 +6,10 @@ license.workspace = true
 
 [features]
 default = ["std"]
-std = ["blake3/std"]
+std = ["blake3/std", "blake3/zeroize"]
 # Opt in on Apple CPUs where the paired kernel beats scalar mul/umulh.
 neon-pairs = []
 
 [dependencies]
 blake3 = { workspace = true }
+zeroize = { version = "1", default-features = false }

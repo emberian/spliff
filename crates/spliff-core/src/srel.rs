@@ -12,21 +12,43 @@
 //!   + virtual cross-table operand reads (`0` re-committed operands, `0` LogUp fractional GKR!).
 
 use alloc::{string::String, vec::Vec};
+use zeroize::Zeroize;
 
 pub const SREL_MAGIC: &[u8; 8] = b"SREL\x01\x00\x00\x00";
 
-/// Which decisions the prover may take from witness values. Both modes
-/// produce the same commitments and the same transcript: the mode changes
-/// only the time and the memory accesses of the prover.
+/// Transpose a tile of packed rows into bit planes or vice versa.
+/// Input word i, bit j becomes output word j, bit i (both LSB first).
+#[inline]
+pub fn transpose32(x: &mut [u32; 32]) {
+    #[inline(always)]
+    fn swap<const D: usize>(x: &mut [u32; 32], mask: u32) {
+        for pair in x.chunks_exact_mut(2 * D) {
+            let (a, b) = pair.split_at_mut(D);
+            for (l, r) in a.iter_mut().zip(b) {
+                let bits = ((*l >> D) ^ *r) & mask;
+                *l ^= bits << D;
+                *r ^= bits;
+            }
+        }
+    }
+    swap::<16>(x, 0x0000_ffff);
+    swap::<8>(x, 0x00ff_00ff);
+    swap::<4>(x, 0x0f0f_0f0f);
+    swap::<2>(x, 0x3333_3333);
+    swap::<1>(x, 0x5555_5555);
+}
+
+/// Controls local prover execution and scratch-buffer cleanup. With identical
+/// inputs and random coins, both modes produce bit-identical commitments,
+/// transcripts and zero-knowledge receipts on the wire. The default skips
+/// zeros. `ZkConstantTime` pads timing and cache accesses in the paths below
+/// and scrubs engine scratch. Neither mode certifies end-to-end constant time.
 ///
-/// The mode acts in three places, listed under each variant. All other
-/// prover code is outside it, in particular:
+/// The mode covers the operations listed under each variant. Exclusions include
 /// - Aborts. A witness that violates the relation or a digit bound ends
 ///   proving with an error, and the terminal sampler retries by its own rule.
-/// - The host contractions that are not commitments: the Z fold (a
-///   256-entry table indexed by witness bits), the `Bin1` projection, the
-///   Gram matrix, and the Shout, Twist and Hotwire link provers, which read
-///   tables at witness addresses and skip zero terms.
+/// - The `Bin1` projection, Gram matrix, digit buckets and link provers.
+///   Some of these operations read tables at witness addresses or skip zero terms.
 /// - Engine and device kernels (CPU, CUDA, Metal, Vulkan, TPU) beyond the
 ///   mask of active rings, and the B4 column route built on them.
 /// - What the compiler and the CPU do with branch-free source: field
@@ -37,23 +59,32 @@ pub enum PrivacyMode {
     /// - The engines commit every ring of a panel.
     /// - The host stage-1 images commit every witness word as a ring of
     ///   zeros and ones through the dense block commitment of the PCS.
+    /// - The host Z fold masks each public weight with the corresponding
+    ///   witness bit and accumulates every live column.
     /// - The host PCS (tree commitment, partial evaluations, layer folds)
     ///   transforms and multiplies every ring, zero or not, including rings
     ///   that are zero by the public layout.
     ///
-    /// In the two host paths no branch, skip or loop bound is taken from a
-    /// witness value and no table is indexed by one.
+    /// These host paths avoid witness-indexed tables and zero-dependent skips.
     ZkConstantTime,
-    /// Faster, and its running time and cache footprint depend on the witness:
-    /// - The engines skip rings that the public table shape leaves zero.
+    /// Running time and cache footprint can depend on the witness.
+    /// - Engines may skip zero witness words and rings and retain scratch
+    ///   contents until overwritten or released.
     /// - The host stage-1 images use byte tables indexed by witness bytes
     ///   and skip zero witness words.
+    /// - The host Z fold indexes tables of public weight sums by witness bytes.
     /// - The host PCS compares each ring with zero and skips it. That covers
     ///   layout padding and equally a ring the witness happens to leave zero.
     ///
-    /// Use it when the zero pattern of the witness is public or the prover's
-    /// timing cannot be observed.
+    /// Byte lookups also depend on nonzero values. Use this mode only when
+    /// the resulting timing and memory access patterns may be disclosed.
     ZkStructuralZeroSkip,
+}
+
+impl Default for PrivacyMode {
+    fn default() -> Self {
+        Self::ZkStructuralZeroSkip
+    }
 }
 
 /// Straight-line topological forward bit-slice step (executes across 32/64/512 instances per word).
@@ -360,6 +391,11 @@ impl SparseRow {
     }
 
     pub fn wires_in_range(&self, width: u32) -> bool {
+        if let (RowKind::Weighted, terms) = self.parts() {
+            return terms.iter().all(|&(w, _)| {
+                w >> Self::WIRE_BITS <= Self::MAX_SHIFT && (w & Self::WIRE_MASK) < width
+            });
+        }
         self.mul_pair.is_none_or(|(a, b)| a < width && b < width)
             && self.coefficients().all(|(i, _)| i < width)
             && self
@@ -402,7 +438,7 @@ impl SparseRow {
     // tagged row has room for its marker without shifting the payload.
     fn decode(r: &mut Reader<'_>) -> Option<Self> {
         let count = usize::from(r.u16()?);
-        let mut payload = Reader(r.take(count * 5)?);
+        let payload = r.take(count * 5)?;
         let kind = match r.u8()? {
             0 => RowKind::Linear,
             1 => RowKind::Product(r.u32()?, r.u32()?),
@@ -413,32 +449,38 @@ impl SparseRow {
         };
         let (marker, mul_pair) = match kind {
             RowKind::Linear | RowKind::BilinearProduct => (None, None),
-            RowKind::Product(a, b) => (None, Some((a, b))),
+            RowKind::Product(a, b) => {
+                if a == u32::MAX || b == u32::MAX {
+                    return None;
+                }
+                (None, Some((a, b)))
+            }
             RowKind::AffineBit => (Some(Self::BIT), None),
             RowKind::Weighted => (Some(Self::WEIGHTED), None),
         };
-        let mut terms = Vec::with_capacity(count + usize::from(marker.is_some()));
-        terms.extend(marker);
-        // Tag 4 appends two more length-prefixed forms to the output.
-        let mut append = |bytes: &mut Reader<'_>, n: usize| {
-            for _ in 0..n {
-                let w = bytes.u32()?;
+        // Read both factor lengths before allocating a tag-4 row. Write
+        // the header first so no payload needs to move.
+        let (mut terms, lhs, rhs) = if kind == RowKind::BilinearProduct {
+            let n = usize::from(r.u16()?);
+            let lhs = r.take(n * 5)?;
+            let m = usize::from(r.u16()?);
+            let rhs = r.take(m * 5)?;
+            let mut terms = Vec::with_capacity(3 + count + n + m);
+            terms.extend([Self::BILINEAR, (count as u32, 0), (n as u32, 0)]);
+            (terms, lhs, rhs)
+        } else {
+            let mut terms = Vec::with_capacity(count + usize::from(marker.is_some()));
+            terms.extend(marker);
+            (terms, &[][..], &[][..])
+        };
+        for bytes in [payload, lhs, rhs] {
+            for &[a, b, c, d, k] in bytes.as_chunks::<5>().0 {
+                let w = u32::from_le_bytes([a, b, c, d]);
                 if !Self::valid_word(kind, w) {
                     return None;
                 }
-                terms.push((w, bytes.u8()? as i8));
+                terms.push((w, k as i8));
             }
-            Some(())
-        };
-        append(&mut payload, count)?;
-        if kind == RowKind::BilinearProduct {
-            let n = usize::from(r.u16()?);
-            let mut lhs = Reader(r.take(n * 5)?);
-            let m = usize::from(r.u16()?);
-            let mut rhs = Reader(r.take(m * 5)?);
-            append(&mut lhs, n)?;
-            append(&mut rhs, m)?;
-            terms.splice(..0, [Self::BILINEAR, (count as u32, 0), (n as u32, 0)]);
         }
         Some(Self { terms, mul_pair })
     }
@@ -461,6 +503,9 @@ impl SparseRow {
         match kind {
             RowKind::Linear => out.push(0),
             RowKind::Product(u, v) => {
+                if u == u32::MAX || v == u32::MAX {
+                    return None;
+                }
                 out.push(1);
                 out.extend_from_slice(&u.to_le_bytes());
                 out.extend_from_slice(&v.to_le_bytes());
@@ -1310,6 +1355,57 @@ impl SrelBundle {
     }
 }
 
+/// Reuse one checked schedule and wire buffer for a stream of rows.
+pub struct RowEvaluator<'a> {
+    table: &'a TableSpec,
+    wires: Vec<bool>,
+}
+
+impl RowEvaluator<'_> {
+    /// The returned row remains available until the next evaluation.
+    pub fn evaluate(&mut self, public: &[bool], hints: &[bool]) -> Option<&[bool]> {
+        self.table.evaluate_row(public, hints, &mut self.wires)?;
+        Some(&self.wires)
+    }
+
+    /// Evaluate one row of a packed batch. Public words are row-major,
+    /// hint planes are hint-major, and both use least significant bit first.
+    pub fn evaluate_packed(
+        &mut self,
+        public: &[u32],
+        hints: &[u32],
+        rows: usize,
+        row: usize,
+    ) -> Option<&[bool]> {
+        let ties = self.table.public_ties as usize;
+        let stride = ties.div_ceil(32);
+        let pitch = rows.div_ceil(32);
+        if row >= rows
+            || public.len() != rows.checked_mul(stride)?
+            || hints.len() != pitch.checked_mul(self.table.num_hints as usize)?
+        {
+            return None;
+        }
+        let words = &public[row * stride..][..stride];
+        for (dst, &word) in self.wires[2..2 + ties].chunks_mut(32).zip(words) {
+            for (i, bit) in dst.iter_mut().enumerate() {
+                *bit = word >> i & 1 != 0;
+            }
+        }
+        // Read each requested hint directly from its plane.
+        self.table.execute(&mut self.wires, |i| {
+            hints[i * pitch + row / 32] >> (row % 32) & 1 != 0
+        })?;
+        Some(&self.wires)
+    }
+}
+
+impl Drop for RowEvaluator<'_> {
+    fn drop(&mut self) {
+        self.wires.as_mut_slice().zeroize();
+    }
+}
+
 impl TableSpec {
     /// Translate into the existing ten-word GPU/TPU instruction set.
     /// Doubling a triple makes SkipAdd return the sum and carry. Scratch
@@ -1348,10 +1444,20 @@ impl TableSpec {
         Some(Cow::Owned(ops))
     }
 
-    /// Validate that `forward_schedule` satisfies SSA read-before-write (`written[src]`),
-    /// never clobbers const wires `0`, `1`, or any `public_ties` wire (`2..2 + public_ties`),
-    /// keeps all wire/hint indices in range, and never aliases `SkipAdd` destinations.
+    /// Check initialization before every read, protected inputs, index bounds
+    /// and distinct SkipAdd destinations. Scratch wires may be reused.
     pub fn check_schedule(&self) -> bool {
+        self.validate_schedule(&mut Vec::new())
+    }
+
+    /// Validate once before executing multiple rows of this table.
+    pub fn row_evaluator(&self) -> Option<RowEvaluator<'_>> {
+        let mut wires = Vec::new();
+        self.validate_schedule(&mut wires)
+            .then_some(RowEvaluator { table: self, wires })
+    }
+
+    fn validate_schedule(&self, written: &mut Vec<bool>) -> bool {
         let nw = self.num_wires as usize;
         let pt = self.public_ties as usize;
         let nh = self.num_hints as usize;
@@ -1359,7 +1465,11 @@ impl TableSpec {
             return false;
         }
         let min_dst = 2 + pt;
-        let mut written = alloc::vec![false; nw];
+        written.clear();
+        if written.try_reserve_exact(nw).is_err() {
+            return false;
+        }
+        written.resize(nw, false);
         written[..min_dst].fill(true);
         for op in &self.forward_schedule {
             match *op {
@@ -1438,73 +1548,63 @@ impl TableSpec {
         true
     }
 
-    /// Evaluate `forward_schedule` on `(pub_inputs, hints)` and verify every one-hot chunk and
-    /// every linear/quadratic `SparseRow` in `constraints` over `Z` (mirroring Lean
-    /// `Spliff.Srel.checkForwardSatisfiesMatrix`).
+    /// Evaluate the schedule and check all one-hot chunks and integer constraints.
     pub fn check_forward_satisfies_matrix(&self, pub_inputs: &[bool], hints: &[bool]) -> bool {
-        self.checked_row(pub_inputs, hints).is_some()
+        self.evaluated_row(pub_inputs, hints).is_some()
     }
 
     /// Evaluate the same row that passed the integer matrix checks.
     pub fn checked_row(&self, pub_inputs: &[bool], hints: &[bool]) -> Option<Vec<bool>> {
-        let nw = self.num_wires as usize;
-        let pt = self.public_ties as usize;
-        let nh = self.num_hints as usize;
-        if pt > nw.saturating_sub(2) || nw < 2 || pub_inputs.len() != pt || hints.len() != nh {
+        let mut row = self.evaluated_row(pub_inputs, hints)?;
+        Some(core::mem::take(&mut row.wires))
+    }
+
+    // Keep the scratch under RowEvaluator's drop guard, including on failure.
+    fn evaluated_row(&self, pub_inputs: &[bool], hints: &[bool]) -> Option<RowEvaluator<'_>> {
+        if pub_inputs.len() != self.public_ties as usize || hints.len() != self.num_hints as usize {
             return None;
         }
-        let min_dst = 2 + pt;
-        let mut w = alloc::vec![false; nw];
+        let mut row = self.row_evaluator()?;
+        row.evaluate(pub_inputs, hints)?;
+        Some(row)
+    }
+
+    fn evaluate_row(&self, pub_inputs: &[bool], hints: &[bool], w: &mut [bool]) -> Option<()> {
+        let pt = self.public_ties as usize;
+        if pub_inputs.len() != pt || hints.len() != self.num_hints as usize {
+            return None;
+        }
+        w[2..2 + pt].copy_from_slice(pub_inputs);
+        self.execute(w, |i| hints[i])
+    }
+
+    fn execute(&self, w: &mut [bool], hint: impl Fn(usize) -> bool) -> Option<()> {
+        // The validation bitmap doubles as row storage. Untouched wires
+        // are false and each other wire is initialized before its first read.
         w[0] = false;
         w[1] = true;
-        w[2..2 + pt].copy_from_slice(pub_inputs);
         for op in &self.forward_schedule {
             match *op {
                 BitSliceOp::Hint { dst, hint_idx } => {
-                    let (d, hi) = (dst as usize, hint_idx as usize);
-                    if d < min_dst || d >= nw || hi >= nh {
-                        return None;
-                    }
-                    w[d] = hints[hi] && w[1];
+                    w[dst as usize] = hint(hint_idx as usize);
                 }
                 BitSliceOp::And { dst, a, b } => {
-                    let (d, ia, ib) = (dst as usize, a as usize, b as usize);
-                    if d < min_dst || d >= nw || ia >= nw || ib >= nw {
-                        return None;
-                    }
-                    w[d] = w[ia] && w[ib];
+                    w[dst as usize] = w[a as usize] & w[b as usize];
                 }
                 BitSliceOp::Xor { dst, a, b } => {
-                    let (d, ia, ib) = (dst as usize, a as usize, b as usize);
-                    if d < min_dst || d >= nw || ia >= nw || ib >= nw {
-                        return None;
-                    }
-                    w[d] = w[ia] ^ w[ib];
+                    w[dst as usize] = w[a as usize] ^ w[b as usize];
                 }
                 BitSliceOp::Not { dst, a } => {
-                    let (d, ia) = (dst as usize, a as usize);
-                    if d < min_dst || d >= nw || ia >= nw {
-                        return None;
-                    }
-                    w[d] = w[1] ^ w[ia];
+                    w[dst as usize] = !w[a as usize];
                 }
                 BitSliceOp::Maj3 { dst, a, b, c } => {
-                    let (d, ia, ib, ic) = (dst as usize, a as usize, b as usize, c as usize);
-                    if d < min_dst || d >= nw || ia >= nw || ib >= nw || ic >= nw {
-                        return None;
-                    }
-                    w[d] = (w[ia] && w[ib]) ^ ((w[ia] ^ w[ib]) && w[ic]);
+                    let (x, y, z) = (w[a as usize], w[b as usize], w[c as usize]);
+                    w[dst as usize] = (x & y) | ((x ^ y) & z);
                 }
                 BitSliceOp::PopCount { dst, ref inputs } => {
                     let width = popcount_width(inputs.len())?;
                     let d = dst as usize;
-                    if d < min_dst || d > nw.saturating_sub(width) {
-                        return None;
-                    }
-                    let mut count = 0u32;
-                    for &i in inputs {
-                        count += u32::from(*w.get(i as usize)?);
-                    }
+                    let count: u32 = inputs.iter().map(|&i| u32::from(w[i as usize])).sum();
                     for j in 0..width {
                         w[d + j] = count & (1 << j) != 0;
                     }
@@ -1514,24 +1614,17 @@ impl TableSpec {
                     dst_hi,
                     inputs,
                 } => {
-                    let (dl, dh) = (dst_lo as usize, dst_hi as usize);
-                    if dl < min_dst || dl >= nw || dh < min_dst || dh >= nw || dl == dh {
-                        return None;
-                    }
-                    let mut sum: u32 = 0;
-                    for idx in inputs {
-                        let ix = idx as usize;
-                        if ix >= nw {
-                            return None;
-                        }
-                        sum += w[ix] as u32;
-                    }
-                    w[dl] = ((sum / 2) % 2) == 1;
-                    w[dh] = (sum / 4) == 1;
+                    let sum: u32 = inputs.iter().map(|&i| u32::from(w[i as usize])).sum();
+                    w[dst_lo as usize] = sum & 2 != 0;
+                    w[dst_hi as usize] = sum & 4 != 0;
                 }
             }
         }
-        (w[2..2 + pt] == *pub_inputs && self.check_assignment(&w)).then_some(w)
+        if !self.check_assignment(w) {
+            w.zeroize();
+            return None;
+        }
+        Some(())
     }
 
     /// Check the integer relation independently of the witness generator.
@@ -1561,30 +1654,40 @@ impl TableSpec {
                 return None;
             }
         }
+        let eval = |terms: Terms<'_>| {
+            terms.iter().try_fold(0i64, |acc, &(i, k)| {
+                acc.checked_add(i64::from(k) * i64::from(*w.get(i as usize)?))
+            })
+        };
         for row in &self.constraints {
-            let mut lhs: i64 = 0;
-            for (wire_idx, coeff) in row.coefficients() {
-                let ix = wire_idx as usize;
-                if ix >= nw {
-                    return None;
+            let (kind, terms) = row.parts();
+            let valid = match kind {
+                RowKind::Weighted => {
+                    // A term has magnitude at most 2^52. Even a full
+                    // u16-length row fits in i128 before cancellation.
+                    let mut lhs = 0i128;
+                    for &(word, k) in terms {
+                        let shift = word >> SparseRow::WIRE_BITS;
+                        if shift > SparseRow::MAX_SHIFT {
+                            return None;
+                        }
+                        let bit = *w.get((word & SparseRow::WIRE_MASK) as usize)?;
+                        lhs += (i128::from(k) * i128::from(bit)) << shift;
+                    }
+                    lhs == 0
                 }
-                lhs = lhs.checked_add(coeff * i64::from(w[ix]))?;
-            }
-            let valid = match row.kind() {
-                RowKind::Linear | RowKind::Weighted => lhs == 0,
-                RowKind::AffineBit => (0..=1).contains(&lhs),
+                RowKind::Linear => eval(terms)? == 0,
+                RowKind::AffineBit => (0..=1).contains(&eval(terms)?),
                 RowKind::BilinearProduct => {
                     let g = row.bilinear()?;
                     let bit = |terms: Terms<'_>| {
-                        let n = terms.iter().try_fold(0i64, |acc, &(i, k)| {
-                            acc.checked_add(i64::from(k) * i64::from(*w.get(i as usize)?))
-                        })?;
+                        let n = eval(terms)?;
                         (0..=1).contains(&n).then_some(n)
                     };
-                    lhs == bit(g.lhs)? * bit(g.rhs)?
+                    eval(g.out)? == bit(g.lhs)? * bit(g.rhs)?
                 }
                 RowKind::Product(u, v) => {
-                    lhs == i64::from(*w.get(u as usize)? & *w.get(v as usize)?)
+                    eval(terms)? == i64::from(*w.get(u as usize)? & *w.get(v as usize)?)
                 }
             };
             if !valid {
@@ -1713,6 +1816,91 @@ mod tests {
     use super::*;
 
     #[test]
+    fn checked_rows_reuse_scratch_and_reject_uninitialized_inputs() {
+        use BitSliceOp::*;
+        let mut table = TableSpec {
+            name: String::new(),
+            num_wires: 6,
+            public_ties: 1,
+            num_hints: 1,
+            constraints: alloc::vec![SparseRow::linear(alloc::vec![(4, 1), (2, -1)])],
+            onehot_chunks: Vec::new(),
+            forward_schedule: alloc::vec![
+                Hint { dst: 3, hint_idx: 0 },
+                Xor { dst: 3, a: 3, b: 1 },
+                And { dst: 4, a: 3, b: 2 },
+            ],
+        };
+        {
+            let mut rows = table.row_evaluator().unwrap();
+            for (p, h) in [(true, false), (true, true), (false, true), (true, false)] {
+                let row = rows.evaluate(&[p], &[h]);
+                assert_eq!(row, table.checked_row(&[p], &[h]).as_deref());
+                if p && h {
+                    assert!(row.is_none());
+                } else {
+                    assert_eq!(row.unwrap(), [false, true, p, !h, p, false]);
+                }
+            }
+        }
+        table.forward_schedule.swap(0, 1);
+        assert!(!table.check_schedule());
+        assert!(table.row_evaluator().is_none());
+        assert!(table.checked_row(&[false], &[false]).is_none());
+    }
+
+    #[test]
+    fn packed_rows_match_scalar_across_word_boundaries() {
+        let table = TableSpec {
+            name: String::new(),
+            num_wires: 37,
+            public_ties: 33,
+            num_hints: 2,
+            constraints: Vec::new(),
+            onehot_chunks: Vec::new(),
+            forward_schedule: alloc::vec![
+                BitSliceOp::Hint { dst: 35, hint_idx: 1 },
+                BitSliceOp::Hint { dst: 36, hint_idx: 0 },
+            ],
+        };
+        let public: [u32; 66] = core::array::from_fn(|i| (i as u32).wrapping_mul(0x9e37_79b9));
+        let hints = [0xdead_beefu32, 0, 0x9876_5432, 1];
+        let mut eval = table.row_evaluator().unwrap();
+        for r in 0..33 {
+            let p: [bool; 33] =
+                core::array::from_fn(|i| public[2 * r + i / 32] >> (i % 32) & 1 != 0);
+            let h: [bool; 2] =
+                core::array::from_fn(|i| hints[2 * i + r / 32] >> (r % 32) & 1 != 0);
+            assert_eq!(
+                eval.evaluate_packed(&public, &hints, 33, r),
+                table.checked_row(&p, &h).as_deref()
+            );
+        }
+        assert!(eval.evaluate_packed(&public, &hints, 33, 33).is_none());
+        assert!(eval.evaluate_packed(&public[..65], &hints, 33, 0).is_none());
+        assert!(eval.evaluate_packed(&public, &hints[..3], 33, 0).is_none());
+    }
+
+    #[test]
+    fn weighted_equations_allow_wide_cancellation_and_reject_invalid_shifts() {
+        let terms = core::iter::repeat_n((1, 127, 45), 4096)
+            .chain(core::iter::repeat_n((1, -127, 45), 4096));
+        let mut table = TableSpec {
+            name: String::new(),
+            num_wires: 2,
+            public_ties: 0,
+            num_hints: 0,
+            constraints: alloc::vec![SparseRow::weighted(terms)],
+            onehot_chunks: Vec::new(),
+            forward_schedule: Vec::new(),
+        };
+        assert!(table.check_assignment(&[false, true]));
+        table.constraints[0].terms[1].0 |= 64 << SparseRow::WIRE_BITS;
+        assert!(!table.constraints[0].wires_in_range(2));
+        assert!(!table.check_assignment(&[false, true]));
+    }
+
+    #[test]
     fn coalesce_bindings_preserves_runs_and_barriers() {
         use WireLink::{Copy, Pin};
         let a = |w| Port(0, 7, w);
@@ -1839,6 +2027,8 @@ mod tests {
         // Reserved wire, excessive shift and unknown tag.
         for (offset, replacement) in [
             (2, &u32::MAX.to_le_bytes()[..]),
+            (16, &u32::MAX.to_le_bytes()[..]),
+            (20, &u32::MAX.to_le_bytes()[..]),
             (37, &[46]),
             (39, &[5]),
             (48, &[255, 255]),

@@ -12,14 +12,36 @@ pub(super) const STRIPE_WORDS: u32 = 16 << 20;
 pub(super) const IMAGE: u32 = (B4_RANK * B4_N * 2) as u32;
 pub use spliff_core::b4::ROOTS;
 
+// Term counts fit in the arena. Use the top two bits to select a
+// bit-sliced implementation from the public coefficients alone.
+fn affine_descriptor(terms: &[u32]) -> u32 {
+    let n = terms.len() as u32;
+    let coefficient = |t: u32| (t >> 24) as i8;
+    if matches!(n, 3 | 4)
+        && coefficient(terms[terms.len() - 1]) == -2
+        && terms[..terms.len() - 1].iter().all(|&t| coefficient(t) == 1)
+    {
+        return n | (1 << 30);
+    }
+    let norm: u64 = terms
+        .iter()
+        .map(|&t| u64::from(coefficient(t).unsigned_abs()))
+        .sum();
+    if norm <= 14 {
+        n | (1 << 31)
+    } else {
+        n
+    }
+}
+
 fn shoup_pair(a: u32, b: u32) -> [u32; 4] {
     [a, b, shoup(a, B4_P1)[1], shoup(b, B4_P2)[1]]
 }
 
 /// Ten words per op: opcode, destination, seven operands, second destination.
 /// Public planes precede hint planes. Both the TPU and Vulkan
-/// consume this program in order. Temporary planes can be reused after
-/// their last read, but the input planes always remain immutable.
+/// consume this program in order. Hint loads copy from immutable inputs
+/// into reusable wires. Constants and public wires cannot be overwritten.
 pub fn schedule(t: &TableSpec) -> Result<Vec<u32>, String> {
     use BitSliceOp::*;
     if !(2..=MAX_WIDTH).contains(&t.num_wires)
@@ -37,10 +59,8 @@ pub fn schedule(t: &TableSpec) -> Result<Vec<u32>, String> {
     let mut assigned = vec![false; planes];
     assigned[..2].fill(true);
     let mut code = Vec::new();
-    let mut input = assigned.clone();
     for j in 0..t.public_ties {
         assigned[2 + j as usize] = true;
-        input[2 + j as usize] = true;
         code.extend([0, 2 + j, j, 0, 0, 0, 0, 0, 0, 0]);
     }
     for op in schedule.iter() {
@@ -74,14 +94,10 @@ pub fn schedule(t: &TableSpec) -> Result<Vec<u32>, String> {
             .into_iter()
             .take(1 + usize::from(args[0] == 5))
         {
-            if dst as usize >= planes
-                || input[dst as usize]
-                || (args[0] == 0 && assigned[dst as usize])
-            {
+            if dst as usize >= planes || dst < 2 + t.public_ties {
                 return Err("invalid destination".into());
             }
             assigned[dst as usize] = true;
-            input[dst as usize] = args[0] == 0;
         }
         code.extend(args);
     }
@@ -103,7 +119,7 @@ pub struct Plan {
     init: Vec<u32>,
     trace: [u32; 19],
     producer: usize,
-    pub(super) public_words: u32,
+    public_words: u32,
     pub batch_size: usize,
     gram: [u32; 15],
     commit: [u32; 18],
@@ -111,7 +127,6 @@ pub struct Plan {
     fold: [u32; 11],
     output: Range<u32>,
     dynamic: u32,
-    hint_words: usize,
     ring_step: u32,
     cv_words: u32,
     scratch: u32,
@@ -150,6 +165,7 @@ impl Plan {
         } = program;
         let m = t.num_wires.checked_mul(pack).ok_or("panel too large")?;
         if !(2..=MAX_WIDTH).contains(&m)
+            || !(1..=64).contains(&pack)
             || k == 0
             || k > 1024
             || !k.is_multiple_of(32)
@@ -165,6 +181,9 @@ impl Plan {
             || !positive.len().is_multiple_of(words as usize)
         {
             return Err("invalid B4 or Bin1 shape".into());
+        }
+        if init.len() > ARENA_WORDS as usize || words * k > RING_WORDS {
+            return Err("Vulkan arena exhausted".into());
         }
         let steps = init.len() as u32;
         let v = steps;
@@ -183,25 +202,25 @@ impl Plan {
             if cone.rows.len() == t.num_wires as usize {
                 0
             } else {
-                // Bit 31 of an affine length is free (the entire
-                // descriptor fits the arena). Signed sums bounded by
-                // 14 can be checked exactly with four bit planes.
+                let rows = u32::try_from(cone.rows.len())
+                    .ok()
+                    .and_then(|rows| rows.checked_mul(pack))
+                    .filter(|&n| n <= MAX_WIDTH * 4)
+                    .ok_or("oversized projection")?;
+                if cone.rows.as_flattened().len() + cone.terms.len()
+                    > ARENA_WORDS as usize - init.len()
+                {
+                    return Err("Vulkan projection metadata too large".into());
+                }
                 for [first, len] in &mut cone.rows {
                     if *first & spliff_cpu::cone::AFFINE != 0 {
                         let at = (*first & !spliff_cpu::cone::AFFINE) as usize;
-                        let norm: u64 = cone.terms[at..at + *len as usize]
-                            .iter()
-                            .map(|&v| u64::from(((v >> 24) as i8).unsigned_abs()))
-                            .sum();
-                        if norm <= 14 {
-                            *len |= 1 << 31;
-                        }
+                        *len = affine_descriptor(&cone.terms[at..at + *len as usize]);
                     }
                 }
-                init.extend(cone.encode());
-                (cone.rows.len() as u32)
-                    .checked_mul(pack)
-                    .ok_or("oversized projection")?
+                init.extend_from_slice(cone.rows.as_flattened());
+                init.extend(cone.terms);
+                rows
             }
         };
         let hot = if key.is_empty() {
@@ -211,16 +230,33 @@ impl Plan {
         };
         let mask = init.len() as u32;
         init.extend_from_slice(&hot.mask);
-        // Validate each selector over the original chunk, including
-        // chunks spanning rings. Each ring lists just its intersecting IDs.
+        // Validate whole logical selectors, even when the SIMD plan splits
+        // a long chunk or falls back to dense arithmetic for overlaps.
         let chunks = init.len() as u32;
-        let nc = hot.chunks.len() as u32;
-        init.extend_from_slice(hot.chunks.as_flattened());
-        let spans = if nc == 0 {
+        let mut selectors = Vec::new();
+        if !key.is_empty() {
+            if t.onehot_chunks.len() > (RING_WORDS / k / pack) as usize {
+                return Err("too many Vulkan selectors".into());
+            }
+            for chunk in &t.onehot_chunks {
+                let len = 1u32
+                    .checked_shl(chunk.log_width.into())
+                    .ok_or("selector width")?;
+                if len > t.num_wires || chunk.base_wire > t.num_wires - len {
+                    return Err("selector outside row".into());
+                }
+                for row in 0..pack {
+                    selectors.push([row * t.num_wires + chunk.base_wire, len]);
+                }
+            }
+        }
+        let nc = selectors.len() as u32;
+        init.extend_from_slice(selectors.as_flattened());
+        let spans = if hot.mask.is_empty() {
             0
         } else {
             let mut lists = vec![Vec::new(); rings as usize];
-            for (i, &[start, len]) in hot.chunks.iter().enumerate() {
+            for (i, &[start, len]) in selectors.iter().enumerate() {
                 for r in start / 256..=(start + len - 1) / 256 {
                     lists[r as usize].push(i as u32);
                 }
@@ -263,7 +299,7 @@ impl Plan {
                 .sum();
             init.push(bias);
         }
-        if init.len() > ARENA_WORDS as usize || nv > MAX_WIDTH * 4 || nc > RING_WORDS / k {
+        if init.len() > ARENA_WORDS as usize {
             return Err("Vulkan panel metadata too large".into());
         }
         let dynamic = init.len() as u32;
@@ -273,34 +309,40 @@ impl Plan {
             .checked_mul(pack * (k / 32))
             .filter(|&w| w < ARENA_WORDS)
             .ok_or("too many hints")?;
-        // Keep at most 16 MiB of live bit planes. Independent workgroups
-        // evaluate these panels concurrently before their ordered transcripts.
-        let batch_size = (RING_WORDS / (words * k).max(hint_words).max(IMAGE * k / 4)).clamp(1, 64);
-        let hints = dynamic + batch_size * (k / 4 + 4 * k);
+        // Render-only and resident plans have no replay weights, images
+        // or digest. Keep the packed batch within its 16 MiB allocation.
+        let replay = u32::from(!key.is_empty());
+        let batch_size =
+            (RING_WORDS / (words * k).max(hint_words).max(replay * IMAGE * k / 4)).clamp(1, 64);
+        let hints = dynamic + replay * batch_size * (k / 4 + 4 * k);
         let z = (hints + hint_words * batch_size + m).next_multiple_of(2) - m;
         let image = z + m;
         let output = z..image + IMAGE;
         let gram = output.end;
         let bin = gram + k * k;
         let images = bin + jrows * k;
-        let planes = images + IMAGE * k * batch_size;
+        let planes = if key.is_empty() {
+            hints + hint_words * batch_size
+        } else {
+            images + IMAGE * k * batch_size
+        };
         let packed = planes + m * (k / 32) * batch_size;
-        let packed_v = packed + RING_WORDS;
+        let packed_v = packed + words * k * batch_size;
         let selectors = packed_v + vw * k;
         let invalid = selectors + nc * k;
         let scratch = invalid + 1;
-        let cv_words = (128 + (4 + k * (IMAGE + k + jrows)).div_ceil(256 * 64)) * 8;
+        let cv_words = replay * (128 + (4 + k * (IMAGE + k + jrows)).div_ceil(256 * 64)) * 8;
         let ntt = (scratch + cv_words * batch_size).next_multiple_of(2);
         // Wide tables can exceed the arena if all evaluations coexist.
         // Reuse the same suffix for consecutive, disjoint ring stripes.
         let stripe = (ARENA_WORDS.saturating_sub(ntt).min(STRIPE_WORDS) / (k * 512)).min(rings);
-        if ntt > ARENA_WORDS || (!key.is_empty() && stripe == 0) || words * k > RING_WORDS {
+        if ntt > ARENA_WORDS || (!key.is_empty() && stripe == 0) {
             return Err("Vulkan arena exhausted".into());
         }
         Ok(Self {
             init,
             producer,
-            public_words: if resident.is_some() && producer != device::TRACE_WINDOW {
+            public_words: if producer != device::TRACE_WINDOW {
                 t.public_ties / 32
             } else {
                 0
@@ -328,8 +370,8 @@ impl Plan {
             ],
             batch_size: batch_size as usize,
             gram: [
-                packed, packed_v, pos, neg, gram, bin, k, jrows, words, vw, mask, chunks, nc,
-                selectors, 0,
+                packed, packed_v, pos, neg, gram, bin, k, jrows, words, vw, mask, chunks,
+                if spans == 0 { 0 } else { nc }, selectors, 0,
             ],
             commit: [
                 packed, words, ntt, tw, a, images, mask, spans, powers, selectors, k, 0, rings, 0,
@@ -339,7 +381,6 @@ impl Plan {
             fold: [planes, k, dynamic, 0, z, m, images, image, weights, 0, 0],
             output,
             dynamic,
-            hint_words: hint_words as usize,
             ring_step: words * k,
             cv_words,
             scratch,
@@ -366,34 +407,48 @@ impl Plan {
         }
     }
 
+    pub fn inputs<'g>(&self, gpu: &'g mut Gpu, count: usize) -> &'g mut [u32] {
+        assert!((1..=self.batch_size).contains(&count));
+        let start = self.trace[7];
+        gpu.inputs(start..start + self.trace[14] * count as u32)
+    }
+
+    pub fn prepare(
+        &self,
+        gpu: &mut Gpu,
+        batch: crate::trace::Inputs<'_>,
+        parallel: bool,
+    ) -> Result<(), spliff_prover::ProveError> {
+        let height = (self.trace[2] * self.trace[3]) as usize;
+        let dst = self.inputs(gpu, batch.rows.div_ceil(height));
+        batch.fill(dst, height, self.public_words != 0, parallel)
+    }
+
     fn begin_trace(
         &mut self,
         gpu: &Gpu,
-        hints: &[u32],
         batch_rows: u32,
         first: bool,
     ) -> Result<u32, String> {
         let k = self.trace[2];
         let count = batch_rows.div_ceil(k * self.trace[3]);
-        if count == 0
-            || count as usize > self.batch_size
-            || hints.len() != self.hint_words * count as usize
-        {
+        if count == 0 || count as usize > self.batch_size {
             return Err("incorrect panel data length".into());
         }
-        let start = if !self.init.is_empty() {
+        let hints = self.trace[7]..self.trace[7] + self.trace[14] * count;
+        let clear = if first { self.output.clone() } else { 0..0 };
+        if !self.init.is_empty() {
             gpu.upload(0, &self.init);
+            gpu.begin(0..self.init.len() as u32, clear)?;
+            if !hints.is_empty() {
+                gpu.copy_upload(hints);
+            }
             self.init = Vec::new();
-            0
         } else {
-            self.trace[7]
-        };
-        gpu.upload(self.trace[7], hints);
-        gpu.begin(
-            start..self.trace[7] + hints.len() as u32,
-            if first { self.output.clone() } else { 0..0 },
-        )?;
-        gpu.clear(self.trace[15]..self.scratch);
+            gpu.begin(hints, clear)?;
+        }
+        // A short final group writes only the live CV slots.
+        gpu.clear(self.trace[15]..self.scratch + self.cv_words * count);
         gpu.barrier();
         self.trace[4] = batch_rows;
         let groups = if self.producer == device::TRACE_WINDOW {
@@ -402,7 +457,7 @@ impl Plan {
             // Transpose the 32 input words into the temporary plane area.
             let mut inputs = self.trace;
             inputs[0] = 5;
-            // Compiled standalone writers consume public u32 words
+            // Compiled writers consume public u32 words
             // directly alongside the transposed private hints.
             inputs[17] = self.public_words;
             gpu.dispatch(device::TRACE_BITSLICE, &inputs, inputs[14] / 128, count);
@@ -446,6 +501,7 @@ impl Plan {
         if cone && params[17] != 0 {
             gpu.barrier();
             params[0] = 3;
+            params[4] = self.trace[4] - slot * k * self.trace[3];
             gpu.dispatch(
                 device::TRACE_BITSLICE,
                 &params,
@@ -458,13 +514,12 @@ impl Plan {
 
     pub fn keep(
         &mut self,
-        gpu: &Gpu,
+        gpu: &mut Gpu,
         storage: &device::Storage<'_>,
         offset: u32,
-        hints: &[u32],
         rows: u32,
     ) -> Result<bool, String> {
-        let count = self.begin_trace(gpu, hints, rows, false)?;
+        let count = self.begin_trace(gpu, rows, false)?;
         let k = self.trace[2];
         let base = self.trace[9];
         for slot in 0..count {
@@ -485,8 +540,8 @@ impl Plan {
         Ok(gpu.read(invalid..invalid + 1)[0] == 0)
     }
 
-    pub fn trace_only(&mut self, gpu: &Gpu, hints: &[u32], rows: u32) -> Result<Vec<u32>, String> {
-        let count = self.begin_trace(gpu, hints, rows, false)?;
+    pub fn trace_only<'g>(&mut self, gpu: &'g mut Gpu, rows: u32) -> Result<&'g [u32], String> {
+        let count = self.begin_trace(gpu, rows, false)?;
         let base = self.trace[9];
         for i in 0..count {
             self.pack(gpu, i, base + i * self.ring_step, false);
@@ -498,14 +553,13 @@ impl Plan {
 
     /// One product submission and one fold submission for the whole batch.
     /// Reuse W/V/Gram after each digest, retain only planes, C and compact CVs.
-    pub fn run(
+    pub fn run<'g>(
         &mut self,
-        gpu: &Gpu,
-        hints: &[u32],
+        gpu: &'g mut Gpu,
         panels: &[(u32, i32)],
         first: bool,
         mut binding: Binding<'_>,
-    ) -> Result<([f64; 3], Vec<u32>), String> {
+    ) -> Result<([f64; 3], &'g [u32]), String> {
         let k = self.trace[2];
         let height = k * self.trace[3];
         if self.commit[4] == self.gram[2] {
@@ -521,7 +575,7 @@ impl Plan {
             return Err("invalid panel batch".into());
         }
         let batch_rows = panels.iter().map(|x| x.0).sum();
-        let count = self.begin_trace(gpu, hints, batch_rows, first)?;
+        let count = self.begin_trace(gpu, batch_rows, first)?;
         let mut leaves = Vec::with_capacity(panels.len());
         for (slot, &(rows, _)) in panels.iter().enumerate() {
             let slot = slot as u32;
@@ -558,13 +612,15 @@ impl Plan {
         let mut times = gpu.finish(range.clone())?;
         let data = gpu.read(range);
         if data[0] != 0 {
-            return Err("non-Boolean cone or multi-hot selector".into());
+            return Err("non-Boolean cone or invalid one-hot selector".into());
         }
-        let mut weights = Vec::new();
+        let mut weights = Vec::with_capacity(panels.len() * (k / 4 + 4 * k) as usize);
         let mut range = 0..0;
         for (slot, &(rows, beta)) in panels.iter().enumerate() {
             let cols = rows.div_ceil(self.trace[3]);
-            let mut alpha = match &mut binding {
+            let mut padded = [0i8; 1024];
+            let alpha = &mut padded[..k as usize];
+            match &mut binding {
                 Binding::Transcript(digest, last) => {
                     if *last {
                         range = self.output.clone();
@@ -572,7 +628,7 @@ impl Plan {
                     digest.consume(
                         &data[1 + slot * self.cv_words as usize..],
                         leaves[slot],
-                        cols as usize,
+                        &mut alpha[..cols as usize],
                     )
                 }
                 #[cfg(test)]
@@ -580,16 +636,15 @@ impl Plan {
                     assert_eq!(panels.len(), 1);
                     assert_eq!(a.len(), cols as usize);
                     range = self.output.start..self.commit[5] + IMAGE * cols;
-                    a.to_vec()
+                    alpha[..cols as usize].copy_from_slice(a);
                 }
             };
-            alpha.resize(k as usize, 0);
             for c in alpha.chunks_exact(4) {
                 weights.push(u32::from_le_bytes([
                     c[0] as u8, c[1] as u8, c[2] as u8, c[3] as u8,
                 ]));
             }
-            for x in alpha {
+            for &x in alpha.iter() {
                 let w = i64::from(x) * i64::from(beta);
                 weights.extend(shoup_pair(
                     w.rem_euclid(B4_P1.into()) as u32,
@@ -648,7 +703,7 @@ pub fn unpack(data: &[u32], m: usize) -> (Vec<i32>, Vec<B4Ring>) {
 
 /// Commit an already transposed global tile. No trace, Bin1 draw or
 /// replay fold is performed here.
-pub fn binary_tile(gpu: &Gpu, t: &spliff_cpu::global::Tile<'_>) -> Result<Vec<u32>, String> {
+pub fn binary_tile(gpu: &mut Gpu, t: &spliff_cpu::global::Tile<'_>) -> Result<Vec<u32>, String> {
     let cols = (t.w.len() / t.stride) as u32;
     let k = cols.next_multiple_of(32);
     let plan = Plan::new(Program::packed(&t.spec), k, 1, t.key, &[], &[])?;

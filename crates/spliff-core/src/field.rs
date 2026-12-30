@@ -49,12 +49,16 @@ pub struct Slot8(pub [u64; 8]);
 #[repr(C, align(32))]
 pub struct E4(pub [u64; 4]);
 
+impl zeroize::DefaultIsZeroes for E4 {}
+
 /// Stage-1 ring element over `Z_{p1}[X]/(X^256+1) × Z_{p2}[X]/(X^256+1)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct B4Ring {
     pub p1: [u32; B4_N],
     pub p2: [u32; B4_N],
 }
+
+impl zeroize::DefaultIsZeroes for B4Ring {}
 
 impl Default for B4Ring {
     fn default() -> Self {
@@ -65,13 +69,10 @@ impl Default for B4Ring {
     }
 }
 
+/// Reduce a value below 2P60 with a single conditional subtraction.
 #[inline(always)]
 pub const fn canon60(x: u64) -> u64 {
-    if x >= P60 {
-        x - P60
-    } else {
-        x
-    }
+    x.wrapping_sub(P60 & ((x >= P60) as u64).wrapping_neg())
 }
 
 #[inline(always)]
@@ -81,11 +82,8 @@ pub const fn add60(a: u64, b: u64) -> u64 {
 
 #[inline(always)]
 pub const fn sub60(a: u64, b: u64) -> u64 {
-    if a >= b {
-        a - b
-    } else {
-        a + P60 - b
-    }
+    let (diff, borrow) = a.overflowing_sub(b);
+    diff.wrapping_add(P60 & (borrow as u64).wrapping_neg())
 }
 
 // Take four i32s across the call boundary. With two i64 parameters
@@ -351,7 +349,7 @@ impl E4 {
     }
 }
 
-// Same bit-reversed slot order as qwen4_native_int4/ring.rs.
+/// Modular exponentiation for a public exponent.
 pub const fn pow60(mut a: u64, mut k: u64) -> u64 {
     let mut x = 1;
     while k != 0 {
@@ -491,7 +489,7 @@ fn portable_stages(x: &mut Ring60, inverse: bool) {
     }
 }
 
-/// Compact runtime-stride butterfly for `wasm32` (avoids 6x monomorphized unrolling -> `-4.5 KiB`!).
+/// Share one runtime-stride butterfly across all six Wasm stages.
 #[cfg(target_arch = "wasm32")]
 fn portable_stages(x: &mut Ring60, inverse: bool) {
     let table = if inverse { &INV } else { &FWD };
@@ -561,13 +559,14 @@ pub fn transform_ring60(x: &mut Ring60, inverse: bool) {
     }
 }
 
+/// Transform the first 64 signed coefficients, reducing the full i64 range.
 pub fn slots60(x: &[i64]) -> Ring60 {
     let mut r = core::array::from_fn(|i| {
-        if x[i] < 0 {
-            (P60 as i64 + x[i]) as u64
-        } else {
-            x[i] as u64
-        }
+        // The signed high digit is in -8..=7 and 2^60 = 399 mod P.
+        // A negative fold needs one addition, a positive one at most
+        // one subtraction. Neither correction needs a sign branch.
+        let v = (x[i] & ((1 << 60) - 1)) + (x[i] >> 60) * 399;
+        canon60((v + ((v >> 63) & P60 as i64)) as u64)
     });
     transform_ring60(&mut r, false);
     r
@@ -678,9 +677,8 @@ pub fn inner60(a: &[Ring60], b: &[Ring60]) -> Ring60 {
             return x86::inner_avx2(a, b);
         }
     }
-    // On M2 Max the transfer of two 63-bit lanes into scalar multiply
-    // registers costs more than the paired additions save. Keep the
-    // NEON butterflies on all NEON targets and allow A/B measurements.
+    // Lane transfers to scalar multipliers can outweigh the paired adds.
+    // The NEON butterflies are independent of this choice.
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     if cfg!(any(not(target_vendor = "apple"), feature = "neon-pairs")) {
         return neon::inner(a, b);

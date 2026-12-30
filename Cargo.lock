@@ -605,6 +605,9 @@ name = "arrayvec"
 version = "0.7.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
+dependencies = [
+ "zeroize",
+]
 
 [[package]]
 name = "ascii"
@@ -731,6 +734,7 @@ dependencies = [
  "cfg-if",
  "constant_time_eq",
  "cpufeatures 0.3.2",
+ "zeroize",
 ]
 
 [[package]]
@@ -3057,6 +3061,7 @@ dependencies = [
  "keccak 0.1.6",
  "ml-dsa",
  "num-bigint",
+ "num-integer",
  "rayon",
  "revm",
  "serde_json",
@@ -3067,6 +3072,7 @@ dependencies = [
  "spliff-cpu",
  "spliff-prover",
  "spliff-verify",
+ "zeroize",
 ]
 
 [[package]]
@@ -3086,6 +3092,7 @@ dependencies = [
  "spliff-verify",
  "spliff-vulkan",
  "toml_edit 0.22.27",
+ "zeroize",
 ]
 
 [[package]]
@@ -3093,6 +3100,7 @@ name = "spliff-core"
 version = "0.3.0"
 dependencies = [
  "blake3",
+ "zeroize",
 ]
 
 [[package]]
@@ -3105,6 +3113,7 @@ dependencies = [
  "spliff-core",
  "spliff-prover",
  "spliff-verify",
+ "zeroize",
 ]
 
 [[package]]
@@ -3141,6 +3150,7 @@ dependencies = [
  "spliff-core",
  "spliff-cpu",
  "spliff-verify",
+ "zeroize",
 ]
 
 [[package]]
@@ -3152,6 +3162,7 @@ dependencies = [
  "spliff-core",
  "spliff-cpu",
  "spliff-prover",
+ "zeroize",
 ]
 
 [[package]]

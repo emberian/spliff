@@ -23,15 +23,16 @@
 //! when a party rejects, or when the data bit is 0. The response is opened
 //! only after all four accept.
 //!
-//! Distance of the short part from the ideal rejection: below `2^-90` per
-//! attempt, which is three parties at `2^-96.6 + 2^-92 + 2^-108` each.
-//! The terms are the sampler (each draw within `2^-110` of the discrete
-//! Gaussian, at most 10,496 draws a party, which is `MAX_ROUNDS`), the
-//! fixed-point acceptance test (within `2^-92` of the ideal one), and the
-//! clamp of the ideal test (probability below `2^-108`). This is the
-//! number to quote for the response. The `2^-128` of `SHORT_NORM_SQ` is
-//! the probability of the retry at setup and bounds only the bias of the
-//! limb groups.
+//! Statistical distance of the short part (the three local bits, and the
+//! short response when it is opened) from the ideal rejection: below
+//! `2^-90` per attempt, which is three parties at
+//! `2^-96.6 + 2^-92 + 2^-108` each. The terms are the sampler (each draw
+//! within `2^-110` of the discrete Gaussian, at most 10,496 draws a party
+//! at `MAX_ROUNDS`), the fixed-point acceptance test (within `2^-92` of
+//! the ideal one), and the clamp of the ideal test (probability below
+//! `2^-108`). This is the number to quote for the response. The `2^-128`
+//! of `SHORT_NORM_SQ` is the probability of the retry at setup: it bounds
+//! the bias of the limb groups and is no bound on the response.
 //!
 //! A rejected attempt leaves the parties with the exact mask image `A y`,
 //! the mask ties and the accept bits. In `lean/Spliff/CoSpliff.lean`,
@@ -133,6 +134,14 @@ struct Row {
     o: Slot8,
 }
 
+impl Zeroize for Row {
+    fn zeroize(&mut self) {
+        self.l.0.zeroize();
+        self.r.0.zeroize();
+        self.o.0.zeroize();
+    }
+}
+
 impl Row {
     fn fold(self, b: Self, t: Slot8) -> Self {
         let f = |x: Slot8, y: Slot8| x.add(t.mul(y.sub(x)));
@@ -166,7 +175,7 @@ pub(super) fn digits(v: u64) -> [i64; LIMBS] {
 /// Canonical field elements from the operating system, by rejection.
 fn uniform_private(n: usize) -> Result<Vec<u64>> {
     let mut out = Vec::with_capacity(n);
-    let mut buf = vec![0; 8 * n];
+    let mut buf = Zeroizing::new(vec![0; 8 * n]);
     while out.len() < n {
         entropy(&mut buf)?;
         out.extend(
@@ -266,8 +275,12 @@ pub(super) fn predicate(lift: &[i8; PM60_D], bits: usize) -> (trace::Plan, usize
     let mask = |i: usize, k: usize| 2 + PM60_D + i * bits + k;
     let mut plan = trace::Plan::new(2 + PM60_D * (1 + bits));
     let mut ok = Vec::with_capacity(PM60_D);
+    let mut columns: [VecDeque<usize>; LOW + 2] = array::from_fn(|_| VecDeque::new());
+    let mut high = Vec::with_capacity(bits - LOW);
     for i in 0..PM60_D {
-        let mut columns = vec![VecDeque::new(); LOW + 2];
+        for column in &mut columns {
+            column.clear();
+        }
         let mut negative = 0;
         for (j, &w) in lift.iter().enumerate() {
             let (m, w) = if j <= i {
@@ -311,10 +324,13 @@ pub(super) fn predicate(lift: &[i8; PM60_D], bits: usize) -> (trace::Plan, usize
             }
             sum[k] = columns[k].pop_front().unwrap_or(trace::ZERO);
         }
-        let high: Vec<_> = (LOW..bits).map(|k| mask(i, k)).collect();
+        high.clear();
+        high.extend((LOW..bits).map(|k| mask(i, k)));
         let ones = plan.all(&high);
-        let inverted: Vec<_> = high.iter().map(|&n| plan.not(n)).collect();
-        let zeros = plan.all(&inverted);
+        for n in &mut high {
+            *n = plan.not(*n);
+        }
+        let zeros = plan.all(&high);
         let (n8, n9) = (plan.not(sum[LOW - 1]), plan.not(sum[LOW]));
         let under = plan.all(&[zeros, n9, n8]);
         let over = plan.and(ones, sum[LOW]);
@@ -349,14 +365,15 @@ pub(super) fn predicate_inputs(
                 if i < coords {
                     load(2 + j, trace::bit(&wires[h], i));
                 }
-                for k in 0..bits {
-                    load(
-                        2 + PM60_D + j * bits + k,
-                        trace::bit(&mask[h], i * bits + k),
-                    );
-                }
             }
         }
+        trace::unpack_rows(
+            &mask[h],
+            rings,
+            PM60_D * bits,
+            &mut nodes[(2 + PM60_D) * pitch..],
+            h,
+        );
     }
     nodes
 }
@@ -375,13 +392,13 @@ pub(super) fn data_accept(
     let [s0, s1, s2] = states;
     let (plan, out) = predicate(c, bits);
     let pitch = rings.div_ceil(64);
-    let nodes = trace::run(
+    let nodes = Zeroizing::new(trace::run(
         &plan,
         [&mut *s0, &mut *s1, &mut *s2],
         inputs,
         rings,
         channel,
-    );
+    ));
     let mut all = trace::Plan::new(2 + rings);
     let top = all.all(&(2..2 + rings).collect::<Vec<_>>());
     let inputs = array::from_fn(|id| {
@@ -394,7 +411,8 @@ pub(super) fn data_accept(
         }
         v
     });
-    let nodes = trace::run(&all, [s0, s1, s2], inputs, 1, channel);
+    drop(nodes);
+    let nodes = Zeroizing::new(trace::run(&all, [s0, s1, s2], inputs, 1, channel));
     // Party p receives the component it lacks from party p+1.
     let sent = channel.exchange(nodes.each_ref().map(|n| vec![(n[top][1] & 1) as u8]));
     let opened: Three<u8> =
@@ -429,7 +447,7 @@ pub(super) fn short_contribution(rounds: usize, dummy: &[i64]) -> Result<Vec<i64
     let bank = sumcheck::bank_width(PROFILE, rounds, false);
     let mut s = vec![0; (bank + RANK) * PM60_D];
     let ties = MASK_RINGS * PM60_D / LIMBS;
-    let groups = uniform_private(ties + rounds * PM60_D / LIMBS)?;
+    let groups = Zeroizing::new(uniform_private(ties + rounds * PM60_D / LIMBS)?);
     for (g, &v) in groups[..ties].iter().enumerate() {
         let (tie, k) = (g / PM60_D, g % PM60_D);
         if k != 0 {
@@ -449,12 +467,29 @@ pub(super) fn short_contribution(rounds: usize, dummy: &[i64]) -> Result<Vec<i64
     }
     s[end..end + PM60_D].copy_from_slice(dummy);
     let salt = &mut s[end + PM60_D..];
-    let mut bytes = vec![0; 2 * salt.len()];
+    let mut bytes = Zeroizing::new(vec![0; 2 * salt.len()]);
     entropy(&mut bytes)?;
     for (dst, b) in salt.iter_mut().zip(bytes.as_chunks::<2>().0) {
         *dst = i64::from(u16::from_le_bytes(*b) & ((1 << SALT_BITS) - 1)) - (1 << (SALT_BITS - 1));
     }
     Ok(s)
+}
+
+impl Drop for Prover {
+    fn drop(&mut self) {
+        self.data.zeroize();
+        self.wires.zeroize();
+        self.short.zeroize();
+        self.x.zeroize();
+        self.y.zeroize();
+        self.y_short.zeroize();
+        self.mask.zeroize();
+        self.table.zeroize();
+        for value in self.pads.iter_mut().chain(self.endpoints.iter_mut().flatten()) {
+            value.0.zeroize();
+        }
+        self.prefix.0.zeroize();
+    }
 }
 
 impl Prover {
@@ -464,34 +499,40 @@ impl Prover {
             x: data,
             bits: wires,
         } = input;
-        let mut x = data[0].clone();
-        x.resize(x.len().next_multiple_of(PM60_D), 0);
         let bank = sumcheck::bank_width(PROFILE, rounds, false);
         if bank != MASK_RINGS + rounds + 1 + FREE_RINGS {
             return Err("co-SPLIFF bank layout".into());
         }
         // Only the dummy row ring needs replication for the local cross
         // products. Component p comes from edge stream p.
-        let pair = state
-            .uniform(PM60_D / LIMBS)
-            .map(|v| v.into_iter().flat_map(digits).collect::<Vec<_>>());
+        let groups = Zeroizing::new(state.uniform(PM60_D / LIMBS));
+        let pair = Zeroizing::new(
+            groups
+                .each_ref()
+                .map(|v| fields(v).flat_map(digits).collect::<Vec<_>>()),
+        );
         // A witness-independent retry of probability below 2^-128 (see
         // MAX_ROUNDS), so the limb groups stay uniform up to that distance.
         let short = loop {
-            let s = short_contribution(rounds, &pair[0])?;
+            let mut s = short_contribution(rounds, &pair[0])?;
             if norm_sq(&s) <= SHORT_NORM_SQ {
                 break s;
             }
+            s.zeroize();
         };
         let dummy = PAD_START + rounds * PM60_D;
         let pads = short[PAD_START..dummy]
             .chunks_exact(PM60_D / 2)
             .map(pad)
             .collect();
-        let endpoints = pair.map(|v| [pad(&v), pad(&v[PM60_D / 2..])]);
-        x.extend(&short);
-        let mut seed = [0; 32];
-        entropy(&mut seed)?;
+        let endpoints = pair.each_ref().map(|v| [pad(v), pad(&v[PM60_D / 2..])]);
+        let padded = data[0].len().next_multiple_of(PM60_D);
+        let mut x = Zeroizing::new(Vec::with_capacity(padded + short.len()));
+        x.extend_from_slice(&data[0]);
+        x.resize(padded, 0);
+        x.extend_from_slice(&short);
+        let mut seed = Zeroizing::new([0; 32]);
+        entropy(&mut seed[..])?;
         let gaussian = Self::gaussian(&seed)?;
         Ok(Self {
             state,
@@ -598,6 +639,9 @@ impl Prover {
             self.table[j] =
                 array::from_fn(|h| self.table[2 * j][h].fold(self.table[2 * j + 1][h], t));
         }
+        for row in &mut self.table[half..] {
+            row.zeroize();
+        }
         self.table.truncate(half);
     }
 
@@ -622,7 +666,8 @@ impl Prover {
             0
         };
         // This party's additive component of the shared uniform mask.
-        let mut y: Vec<i64> = d.field[0]
+        let mut y = Zeroizing::new(Vec::with_capacity(self.x.len() * PM60_D));
+        y.extend(d.field[0]
             .chunks_exact(DATA_BITS)
             .map(|limbs| {
                 let v = limbs
@@ -630,11 +675,12 @@ impl Prover {
                     .enumerate()
                     .fold(0, |v, (k, &b)| add60(v, mul60(1 << k, b)));
                 sub60(v, offset) as i64
-            })
-            .collect();
+            }));
         assert_eq!(y.len(), self.data_len());
-        y.extend(self.draw_short());
-        self.y = rings(&y);
+        y.extend_from_slice(self.draw_short());
+        self.y.clear();
+        self.y.extend(y.chunks_exact(PM60_D).map(slots60));
+        self.mask.zeroize();
         self.mask = d.bits;
         let image = vk
             .terminal_key_slots

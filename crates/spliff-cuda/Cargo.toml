@@ -8,14 +8,11 @@ authors.workspace = true
 [dependencies]
 spliff-core = { workspace = true, features = ["std"] }
 spliff-prover = { workspace = true }
+spliff-cpu = { workspace = true }
+spliff-verify = { workspace = true, features = ["std"] }
 blake3 = { workspace = true, features = ["std", "pure"] }
 
 spliff-apps = { workspace = true, optional = true }
-
-spliff-cpu = { workspace = true }
-
-[dev-dependencies]
-spliff-verify = { workspace = true, features = ["std"] }
 
 [[example]]
 name = "cuda_roofline"

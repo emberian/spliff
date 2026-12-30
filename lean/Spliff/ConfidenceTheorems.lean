@@ -43,7 +43,8 @@ Finite probability, transcript encoding and parameter checks for SPLIFF v0.3.
 4. **Machine-Checked Concrete v0.3 Parameter-Budget Certificate** (`certified_v03_profiles_budget`):
    - Tags 1–4 use one opening and operator limits 80, 160, 160 and 160.
      The statistical tags use 78 secret rings and 26 image rings.
-5. Three-factor Bin1 clearing at 768 and 1024 rows.
+     Tag 5 is direct only with 109 free rings, Rice k = 30 and operator limit 24.
+5. Three-factor Bin1 clearing at 768 live rows and the 1024-row alternative.
 6. Stage-1 unconditioned radii, no-wrap margins and statistical sums.
 -/
 
@@ -1994,7 +1995,9 @@ Combines:
    satisfies the CLT-free `Bin1` lower-tail event `‖x_a‖₂² ≤ ‖J x_a‖₂²` (which fails for each
    column with probability `< 2^{-140}` by `bin1_256_clt_free_lower_tail`), the consistency
    difference `z_cons = Z_j - ∑_a α_a x_a` obeys `‖z_cons‖₂² ≤ (β_c + K B_α B_J)^2`.
-3. **Concrete `B4` rank-reduction budget (`K = 256` `κ: 7 → 4`, `K = 1024` `κ: 8 → 5`)**:
+3. **Historical conditional calculation**. The earlier rank-four and rank-five
+   proposals do not determine the v0.3.0 key. Section 6 uses rank six for every arity.
+   The following estimates hold
    at `M = 65,536`, `B_α = 127`, `B_J = 36 · 256 = 9,216`, `Q_B4 = B4_P1 · B4_P2`:
    - Zero modular wrap of `J x_a` (`M · (2 β_c)^2 < (Q_B4 / 2)^2`),
    - Tightened `β_s' = 37 β_c < 1016 β_c = β_u < Q_B4 / 2` (consistency strictly dominated by
@@ -2020,7 +2023,7 @@ theorem b4_wald_rank_reduction_sound :
       (∀ a, norm2Sq (X a) ≤ projNorm2Sq (X a) J) →
       norm2Sq (fun i => Z i - linCombCols α X i) ≤
         (β_c + K * B_α * B_J) * (β_c + K * B_α * B_J)) ∧
-    -- (3) Concrete `B4` certificate for `K = 256` (`κ: 7 → 4`) and `K = 1024` (`κ: 8 → 5`)
+    -- (3) Earlier conditional budget at K = 256 and K = 1024
     (B4_P1 % 512 = 1 ∧ B4_P2 % 512 = 1 ∧ B4_P1 ≠ B4_P2 ∧ Q_B4 % 2 = 1 ∧
      (∀ K : Nat, K = 256 ∨ K = 1024 →
        let M := 65536
@@ -3231,52 +3234,67 @@ structure TerminalProfileSpec where
   maxDataRings : Nat
   maxUnaryQ : Nat
 
-/-- `CompactZk` (tag 1): Whiteout mod-4 exact-TV profile (`rank=22, l_sec=24, k=24, |c|_∞≤31, ‖c‖_op≤80, TIES=3`). -/
+/-- `CompactZk` (tag 1): Whiteout mod-4 profile (`rank=22, l_sec=24, k=24, |c|_∞≤31, ‖c‖_op≤80, TIES=3`). -/
 def profileCompactZk : TerminalProfileSpec :=
   { rank := 22, lSec := 24, riceK := 24, cInf := 31, cOp := 80, ties := 3, dropT := 18,
-    maxDataRings := 384, maxUnaryQ := 24 }
+    maxDataRings := V03.dataRings, maxUnaryQ := 24 }
 
-/-- `ZeroAbortZk` (tag 2): SHUTTLE-Mod4 zero-abort profile (`rank=24, l_sec=26, k=25, |c|_∞≤31, ‖c‖_op≤160, TIES=3`). -/
+/-- `ZeroAbortZk` (tag 2): Whiteout mod-4 profile (`rank=24, l_sec=26, k=25, |c|_∞≤31, ‖c‖_op≤160, TIES=3`). -/
 def profileZeroAbortZk : TerminalProfileSpec :=
   { rank := 24, lSec := 26, riceK := 25, cInf := 31, cOp := 160, ties := 3, dropT := 18,
-    maxDataRings := 384, maxUnaryQ := 24 }
+    maxDataRings := V03.dataRings, maxUnaryQ := 24 }
 
 /-- `StatisticalLhlZk` (tag 3): Three-tie statistical LHL profile (`rank=26, l_sec=78, k=26, |c|_∞≤31, ‖c‖_op≤160, TIES=3`). -/
 def profileStatLhlZk : TerminalProfileSpec :=
   { rank := 26, lSec := 78, riceK := 26, cInf := 31, cOp := 160, ties := 3, dropT := 18,
-    maxDataRings := 384, maxUnaryQ := 24 }
+    maxDataRings := V03.dataRings, maxUnaryQ := 24 }
 
 /-- `StatisticalLhlZk72` (tag 4): Legacy wire tag sharing `StatisticalLhlZk` parameters (`rank=26, l_sec=78, k=26, |c|_∞≤31, ‖c‖_op≤160, TIES=3`). -/
-def profileStatLhlZk72 : TerminalProfileSpec :=
-  { rank := 26, lSec := 78, riceK := 26, cInf := 31, cOp := 160, ties := 3, dropT := 18,
-    maxDataRings := 384, maxUnaryQ := 24 }
+def profileStatLhlZk72 : TerminalProfileSpec := profileStatLhlZk
 
-/-- Per-profile concrete cryptographic & integer-margin soundness predicate:
-- `2 * cInf ≤ 63` is the actual `R_60` Lyubashevsky–Seiler unit-invertibility condition
-  (`181^8 < P60 < 182^8`, `√8 · 63 < 181`);
-- `1 ≤ cOp ≤ 160` matches `terminal.rs::profile_operator_bound` (`80` for `CompactZk`, `160` for
-  `ZeroAbortZk` / `StatisticalLhlZk` / `StatisticalLhlZk72`), bounding 2-fork cross-cleared
-  Module-SIS `ℓ_2` norms across up to `maxDataRings = 384` data rings! -/
+/-- Dedicated three-party direct tag. The 109 rings exclude masks and pads. -/
+def profileCoSpliffZk : TerminalProfileSpec :=
+  { rank := 26, lSec := 109, riceK := 30, cInf := 31, cOp := 24, ties := 3, dropT := 18,
+    maxDataRings := V03.dataRings, maxUnaryQ := 24 }
+
+def ordinarySpec : V03.Ordinary → TerminalProfileSpec
+  | .compact => profileCompactZk
+  | .zeroAbort => profileZeroAbortZk
+  | .statistical => profileStatLhlZk
+  | .statistical72 => profileStatLhlZk72
+
+def receiptSpec : V03.Receipt → TerminalProfileSpec
+  | .direct p _ => ordinarySpec p
+  | .foldedPm60 p _ | .foldedB4 p => { ordinarySpec p with riceK := 26 }
+  | .coSpliff => profileCoSpliffZk
+
+/-- `sumcheck::bank_width(profile, rounds, false)`. Statistical tags
+count the twelve tie masks inside the salt bank. -/
+def bankWidth (r : V03.Receipt) (rounds : Nat) : Nat :=
+  let p := receiptSpec r
+  let masks := if r.tag = 3 ∨ r.tag = 4 then 0 else 4 * p.ties
+  p.lSec + masks + (if rounds = 0 then 0 else rounds + 1)
+
+/-- The width includes the entire bank. Bound the norm using the largest
+key stride, even when the prover uses a smaller prefix. The unary quotient
+is capped at 24 and the verifier separately enforces |z₁| ≤ 12 · 2^k. -/
 def ProfileBudgetOk (prof : TerminalProfileSpec) : Prop :=
   2 * prof.cInf ≤ 63 ∧
   1 ≤ prof.cOp ∧ prof.cOp ≤ 160 ∧ 181 ^ 8 < P60 ∧
-  let maxAbs1 := (prof.maxUnaryQ / 2 + 1) * 2 ^ prof.riceK
-  let maxAbsFolded := (prof.maxUnaryQ / 2 + 1) * 2 ^ 26
-  maxAbs1 < P60 / 2 ∧ maxAbsFolded < P60 / 2 ∧
-  let nTot := (prof.maxDataRings + prof.lSec + prof.rank) * 64
-  let bzSq1 := 2 * nTot * 2 ^ (2 * prof.riceK)
-  let bzSqFolded := 2 * nTot * 2 ^ (2 * 26)
-  (8 * prof.cOp) * (8 * prof.cOp) * bzSq1 < (P60 / 2) * (P60 / 2) ∧
-  (8 * prof.cOp) * (8 * prof.cOp) * bzSqFolded < (P60 / 2) * (P60 / 2) ∧
+  prof.rank ≤ 26 ∧ prof.maxUnaryQ = 24 ∧
+  let maxAbs := (prof.maxUnaryQ / 2) * 2 ^ prof.riceK
+  maxAbs < P60 / 2 ∧
+  let nTot := (prof.maxDataRings + 128 + prof.rank) * 64
+  let bzSq := 2 * nTot * 2 ^ (2 * prof.riceK)
+  (8 * prof.cOp) * (8 * prof.cOp) * bzSq < (P60 / 2) * (P60 / 2) ∧
   2 ^ (prof.dropT - 1) < 2 ^ prof.riceK ∧
   2 ^ 179 < P60 ^ prof.ties ∧ 2 ^ 128 ≤ P60 ^ prof.ties
 
 /-- **Machine-Checked Concrete v0.3 Parameter-Budget Certificate (`certified_v03_profiles_budget`)**:
-Verifies inside Lean 4's kernel that all four deployed v0.3 terminal profiles
-(`CompactZk`, `ZeroAbortZk`, `StatisticalLhlZk`, `StatisticalLhlZk72`) simultaneously satisfy:
+All five v0.3.0 profiles, including direct-only `CoSpliffZk` (operator limit 24), satisfy:
 1. Full `ProfileBudgetOk` (`2 * 31 = 62 ≤ 63` unit invertibility, `cOp = 80` on `CompactZk` and
    `cOp = 160` on `ZeroAbortZk` / `StatisticalLhlZk` / `StatisticalLhlZk72` matching `terminal.rs`,
-   `maxDataRings = 384`, 2-fork `< P60 / 2` no-wrap, `drop_t = 18` headroom, `2^179 < P60^3` tie soundness);
+   `maxDataRings = 1048`, 2-fork `< P60 / 2` no-wrap, `drop_t = 18` headroom, `2^179 < P60^3` tie soundness);
 2. Universal constructive unit invertibility of every distinct mod-4 challenge lift pair
    (`c₁ ≠ c₂`, `|c₁_i|, |c₂_i| ≤ 31`) in `R_60` via `p60_lyubashevsky_seiler`;
 3. For `StatisticalLhlZk` / `StatisticalLhlZk72` (`rank = 26, lSec = 78`), exact 255-slot
@@ -3288,7 +3306,8 @@ theorem certified_v03_profiles_budget :
     ProfileBudgetOk profileZeroAbortZk ∧
     ProfileBudgetOk profileStatLhlZk ∧
     ProfileBudgetOk profileStatLhlZk72 ∧
-    (∀ prof ∈ [profileCompactZk, profileZeroAbortZk, profileStatLhlZk, profileStatLhlZk72],
+    ProfileBudgetOk profileCoSpliffZk ∧
+    (∀ prof ∈ [profileCompactZk, profileZeroAbortZk, profileStatLhlZk, profileStatLhlZk72, profileCoSpliffZk],
       ∀ (c₁ c₂ : Fin 64 → Int),
         (∀ i, (c₁ i).natAbs ≤ prof.cInf) →
         (∀ i, (c₂ i).natAbs ≤ prof.cInf) →
@@ -3308,11 +3327,12 @@ theorem certified_v03_profiles_budget :
   refine ⟨by unfold ProfileBudgetOk profileCompactZk; decide +kernel,
     by unfold ProfileBudgetOk profileZeroAbortZk; decide +kernel,
     by unfold ProfileBudgetOk profileStatLhlZk; decide +kernel,
-    by unfold ProfileBudgetOk profileStatLhlZk72; decide +kernel, ?_, by decide, by decide, ?_⟩
+    by unfold ProfileBudgetOk profileStatLhlZk72; decide +kernel,
+    by unfold ProfileBudgetOk profileCoSpliffZk; decide +kernel, ?_, by decide, by decide, ?_⟩
   · intro prof hmem c₁ c₂ h1 h2 hdiff
     have hcInf : prof.cInf = 31 := by
       simp only [List.mem_cons, List.not_mem_nil, or_false] at hmem
-      rcases hmem with rfl | rfl | rfl | rfl <;> rfl
+      rcases hmem with rfl | rfl | rfl | rfl | rfl <;> rfl
     rw [hcInf] at h1 h2
     have hnz : ∃ i, c₁ i - c₂ i ≠ 0 := by
       obtain ⟨i, hi⟩ := hdiff
@@ -3968,10 +3988,10 @@ for EVERY tensor factor achieves pure-discrete, CLT-free exponential fractional 
    (`8 * countPass3D ≤ 7 * 4^{n₁ + n₂ + n₃}`), `R` independent rows satisfy
    `countPass3D_R = countPass3D^R` with probability `≤ (7/8)^R`, and:
    - at `R = 688` rows: `7^688 * 2^132 < 8^688` and `Pr[all 688 rows pass] < 2^{-132}`,
-   - at `R = 768` rows: `7^768 * 2^147 < 8^768` and `Pr[all 768 rows pass] < 2^{-147}`,
-   - at deployed `R = 1024` rows (`tensor_bin1.rs::R = 1024`, `MAX_LOG_J = 38`):
+   - at deployed `R = 768` rows: `7^768 * 2^147 < 8^768` and `Pr[all 768 rows pass] < 2^{-147}`,
+   - at the alternative `R = 1024` rows:
      `7^1024 * 2^197 < 8^1024`, `Pr[all 1024 rows pass] < 2^{-197}`, and the exact
-     `MAX_LOG_J = 38` no-wrap margin `254 * 524800 + 2^38 * 32760 < q` holds for BOTH
+     `MAX_LOG_J = 38` no-wrap margin `254 * 524800 + 2^38 * 32768 < q` holds for BOTH
      `P60` and `Q_B4_DEPLOYED`! -/
 theorem tensor_bin1_fractional_clearing :
     -- (1) 1-Factor `Bin1^n` clearing (`≤ 1/2`)
@@ -4028,9 +4048,9 @@ theorem tensor_bin1_fractional_clearing :
        7 ^ 1024 * 2 ^ 197 < 8 ^ 1024 ∧
        Frac.ofDiv (countPass3D_R q n1 n2 n3 1024 B_proj wMod) (4 ^ (1024 * (n1 + n2 + n3))) <
          Frac.twoNeg 197)) ∧
-    -- (4) Deployed `R = 1024, MAX_LOG_J = 38` (`B_proj = 524800, B_u = 32760, Δ_max = 254`) no-wrap margin
-    (254 * 524800 + 2 ^ 38 * 32760 < P60 ∧
-     254 * 524800 + 2 ^ 38 * 32760 < Q_B4_DEPLOYED) := by
+    -- (4) Both 768 and 1024 rows, `MAX_LOG_J = 38` (`B_proj = 524800, B_u = 32768, Δ_max = 254`) no-wrap margin
+    (254 * 524800 + 2 ^ 38 * 32768 < P60 ∧
+     254 * 524800 + 2 ^ 38 * 32768 < Q_B4_DEPLOYED) := by
   refine ⟨?_, ?_, ?_, by decide +kernel⟩
   · -- (1) 1-Factor `Bin1^n`
     intro q ν n B_proj B_u iStar wMod u hq hi hnd hcong hu hmargin
@@ -4221,11 +4241,11 @@ theorem tensor_bin1_fractional_clearing :
 end TensorBin1Clearing
 
 /-- Discharge the clearing premise at every permitted tensor shape, for
-either modulus. The pointwise cap is the difference of two Z digits
-reconstructed at radix 181. The margin does not depend on the row count. -/
+either modulus. The difference bound covers both one signed 15-bit
+digit and two balanced radix-181 digits (90 · 182 = 16380). The margin does not depend on the row count. -/
 theorem tensor_bin1_deployed_margin (ν n1 n2 n3 B_proj B_u q : Nat)
     (den : ν ≤ 254) (shape : n1 * n2 * n3 ≤ 2^38)
-    (proj : B_proj ≤ 524800) (num : B_u ≤ 2 * 16380)
+    (proj : B_proj ≤ 524800) (num : B_u ≤ 2 * 16384)
     (modulus : q = P60 ∨ q = Q_B4_DEPLOYED) :
     ν * B_proj + n1 * n2 * n3 * B_u < q := by
   apply Nat.lt_of_le_of_lt (Nat.add_le_add (Nat.mul_le_mul den proj) (Nat.mul_le_mul shape num))
@@ -4238,19 +4258,20 @@ section DeployedStage1Radii
 open PositiveConeGram.Extraction PositiveConeGram.SecurityReduction
 open PositiveConeGram.TopLevel PositiveConeGram.SchwartzZippel
 
-/-- Folded Z has coordinate cap 16380. Round its Euclidean bound up to
+/-- Folded Z has coordinate cap 16384. Round its Euclidean bound up to
 the next multiple of K times 127 as required by `bCol`. For Y, the norm
-cap is 32 times the per-row cap over 1024 rows. -/
+cap uses 32 times the per-row cap, covering the 768 independent rows
+as well as the 1024-row alternative. Padding Y adds no challenges. -/
 private def foldedGramParams (d rank q K sqrtM : Nat) : GramParams :=
-  { d, kappa := rank, M := sqrtM^2, K, tau := 18, nProj := 1024,
-    q, beta0 := ((16380 * sqrtM + 127*K - 1) / (127*K) : Nat),
+  { d, kappa := rank, M := sqrtM^2, K, tau := 18, nProj := V03.tensorRows,
+    q, beta0 := ((16384 * sqrtM + 127*K - 1) / (127*K) : Nat),
     bAlpha := 127, deltaMax := 254, bProj := 32 * 524800, theta := 0 }
 
 def deployedB4GramParams (sqrtM : Nat) : GramParams :=
-  foldedGramParams 256 6 Q_B4_DEPLOYED 1024 sqrtM
+  foldedGramParams 256 V03.b4Rank Q_B4_DEPLOYED 1024 sqrtM
 
 def deployedPm60GramParams (K sqrtM : Nat) : GramParams :=
-  foldedGramParams 64 12 P60 K sqrtM
+  foldedGramParams 64 V03.pcsRank P60 K sqrtM
 
 /-- The explicit link verifier bounds squared norms by `4·127²·K·M`
 and `256²·M`. At K=1024, M=2^20 the first cap is exactly (64·127·K)². -/
@@ -4264,7 +4285,7 @@ def DeployedStage1RadiiOk (p : GramParams) : Prop :=
   2 * (p.M : Int) ≤ (p.q : Int) - 1 ∧
   2 * p.deltaMax * p.bProj + 2 * (p.M : Int) * (p.K : Int) * p.bAlpha < (p.q : Int) ∧
   (Frac.ofDiv (p.K + 1) (255 ^ p.tau) + epsGram 255 p.tau) < Frac.twoNeg 128 ∧
-  Frac.ofDiv (p.K * 7 ^ p.nProj) (8 ^ p.nProj) < Frac.twoNeg 187
+  Frac.ofDiv (p.K * 7 ^ p.nProj) (8 ^ p.nProj) < Frac.twoNeg (if p.nProj = 768 then 137 else 187)
 
 private def strict_decidable (p : GramParams) :
     Decidable (Spliff.InteractiveRewinding.Strict p) := by
@@ -4296,22 +4317,22 @@ theorem deployed_b4_and_pm60_strict_radii_certified :
   exact ⟨by decide +kernel, by decide +kernel, by decide +kernel,
     by decide +kernel, by constructor <;> decide +kernel⟩
 
-/-- Pin both rank and radius. The first pair of radii uses the exact
-folded cap. The second uses the slightly larger integral Gram parameter.
+/-- Pin both rank and radius. The first pair of radii uses the common
+15-bit digit cap. The second uses the slightly larger integral Gram parameter.
 The explicit path has its own lower norm caps. -/
 theorem b4_rank6_unconditioned_radii :
     let p := deployedB4GramParams 1024
-    let c : Int := 16380 * 1024
+    let c : Int := 16384 * 1024
     p.d * p.kappa = 1536 ∧ p.K = 1024 ∧ p.tau = 18 ∧ p.M = 2^20 ∧
-    c ≤ bCol p ∧ p.nProj * 524800^2 = p.bProj.toNat^2 ∧
-    (1 + 2 * (p.K : Int) * p.bAlpha) * c = 4362638192640 ∧
-    4 * p.deltaMax * c = 17041489920 ∧
-    betaConsUncond p = 4363437210624 ∧ betaUniq p = 17044611072 ∧
+    c ≤ bCol p ∧ p.nProj = 768 ∧ p.nProj * 524800^2 ≤ p.bProj.toNat^2 ∧
+    (1 + 2 * (p.K : Int) * p.bAlpha) * c = 4363703549952 ∧
+    4 * p.deltaMax * c = 17045651456 ∧
+    betaConsUncond p = 4397262305280 ∧ betaUniq p = 17176739840 ∧
     betaConsUncond p < (p.q : Int) ∧ betaUniq p < (p.q : Int) ∧
     bCol explicitB4GramParams ^ 2 = 4 * 127^2 * 1024 * 2^20 ∧
     betaConsUncond explicitB4GramParams = 2164806057984 ∧
     betaUniq explicitB4GramParams = 8456241152 ∧
-    (16380 : Int) * 2^19 ≤ bCol (deployedB4GramParams (2^19)) ∧
+    (16384 : Int) * 2^19 ≤ bCol (deployedB4GramParams (2^19)) ∧
     profileStatLhlZk.rank = 26 ∧ profileStatLhlZk.lSec = 78 := by
   decide +kernel
 
@@ -4324,6 +4345,58 @@ theorem closed_world_k1024_tau18_lt_2neg133 :
     Frac.ofDiv (1024 * 7^1024) (8^1024) + base < Frac.twoNeg 133 ∧
     Frac.ofDiv (1024 * 7^768) (8^768) + base < Frac.twoNeg 133 := by
   decide +kernel
+
+/-- Direct profile tuples and their zero-round bank widths, indexed
+by the actual wire tag. All ordinary folds override only Rice k. -/
+def ReceiptBudget (r : V03.Receipt) : Prop :=
+  let p := receiptSpec r
+  let k := fun direct => if r.columns = 1 then direct else 26
+  V03.ReceiptLayout r ∧ ProfileBudgetOk p ∧
+  p.cInf = 31 ∧ p.ties = 3 ∧ p.dropT = 18 ∧ p.maxDataRings = V03.dataRings ∧
+  (p.rank, p.lSec, p.riceK, p.cOp, bankWidth r 0) =
+    (match r.tag with
+     | 1 => (22, 24, k 24, 80, 36)
+     | 2 => (24, 26, k 25, 160, 38)
+     | 3 | 4 => (26, 78, 26, 160, 78)
+     | 5 => (26, 109, 30, 24, 121)
+     | _ => (0, 0, 0, 0, 0))
+
+theorem receipt_budget (r : V03.Receipt) : ReceiptBudget r := by
+  refine ⟨V03.spliff_v03_receipt_layout.1 r, ?_⟩
+  cases r with
+  | coSpliff => unfold ProfileBudgetOk; decide +kernel
+  | direct p linked | foldedPm60 p linked =>
+    cases linked <;> cases p <;> unfold ProfileBudgetOk <;> decide +kernel
+  | foldedB4 p => cases p <;> unfold ProfileBudgetOk <;> decide +kernel
+
+/-- The shared stage-one key dimensions, both tensor row budgets,
+SREL and Gram equations and the per-receipt PM60 profile. -/
+structure V03Parameters : Prop where
+  layout : V03IntegerLayout
+  receipt : ∀ r, ReceiptBudget r
+  shape : V03.pcsRank = 12 ∧ V03.b4Rank = 6 ∧ V03.b4Image = 3072 ∧
+    V03.gramDigits = 4 ∧ V03.tensorRows ∈ [768, 1024] ∧
+    (deployedB4GramParams 1024).kappa = V03.b4Rank ∧
+    (deployedPm60GramParams 1024 1024).kappa = V03.pcsRank ∧
+    (deployedB4GramParams 1024).nProj = V03.tensorRows ∧
+    (deployedPm60GramParams 1024 1024).nProj = V03.tensorRows
+  radii : DeployedStage1RadiiOk (deployedB4GramParams 1024) ∧
+    DeployedStage1RadiiOk (deployedB4GramParams (2^19)) ∧
+    DeployedStage1RadiiOk (deployedPm60GramParams 128 1024) ∧
+    DeployedStage1RadiiOk (deployedPm60GramParams 1024 (2^19)) ∧
+    Spliff.InteractiveRewinding.Strict explicitB4GramParams
+  tensor : ∀ rows ∈ [768, 1024],
+    Frac.ofDiv (1024 * 7^rows) (8^rows) +
+      (Frac.ofDiv 1025 (255^18) + epsGram 255 18) < Frac.twoNeg 133
+
+theorem spliff_v03_deployed_parameters : V03Parameters := by
+  refine ⟨spliff_v03_integer_layout, receipt_budget, by decide,
+    deployed_b4_and_pm60_strict_radii_certified, ?_⟩
+  intro rows hr
+  simp only [List.mem_cons, List.not_mem_nil, or_false] at hr
+  rcases hr with rfl | rfl
+  · exact closed_world_k1024_tau18_lt_2neg133.2.2
+  · exact closed_world_k1024_tau18_lt_2neg133.2.1
 
 end DeployedStage1Radii
 
@@ -4349,6 +4422,7 @@ open PositiveConeGram.AxiomAudit in
   Spliff.ConfidenceTheorems.encodeOp_prefix_free
   Spliff.ConfidenceTheorems.framed_transcript_injective
   Spliff.ConfidenceTheorems.certified_v03_profiles_budget
+  Spliff.ConfidenceTheorems.spliff_v03_deployed_parameters
   Spliff.ConfidenceTheorems.tensor_bin1_fractional_clearing
   Spliff.ConfidenceTheorems.deployed_b4_and_pm60_strict_radii_certified
   Spliff.ConfidenceTheorems.tensor_bin1_deployed_margin

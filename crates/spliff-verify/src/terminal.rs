@@ -14,17 +14,25 @@ use spliff_core::{
 /// Reserve columns for the largest profile, including dedicated Libra pads and the identity block.
 pub const BLIND: usize = 128 + PM60_RANK;
 
-/// Expand by input column so a single prefix serves any smaller dimension.
-/// The last RANK columns form the identity (the error part of the mask).
+/// Expand the non-identity columns in column order, stored by row.
+/// Smaller widths use a prefix of each row. The error block is implicit.
 pub fn expand(digest: &[u8; 32], cols: usize) -> Vec<Ring60> {
-    let mut reader = blake3::Hasher::new_keyed(digest)
-        .update(b"spliff/pm60/terminal-key/v2")
-        .finalize_xof();
+    expand_matrix(digest, b"spliff/pm60/terminal-key/v2", PM60_RANK, cols)
+}
+
+pub(crate) fn expand_matrix(
+    digest: &[u8; 32],
+    domain: &[u8],
+    rank: usize,
+    cols: usize,
+) -> Vec<Ring60> {
+    let mut reader = blake3::Hasher::new_keyed(digest).update(domain).finalize_xof();
     let mut buf = [0; 8192];
     let mut pos = buf.len();
-    let mut key = alloc::vec![[0;PM60_D];cols*PM60_RANK];
+    let len = cols.checked_mul(rank).expect("matrix size overflow");
+    let mut key = alloc::vec![[0; PM60_D]; len];
     for c in 0..cols {
-        for row in 0..PM60_RANK {
+        for row in 0..rank {
             for x in &mut key[row * cols + c] {
                 loop {
                     if pos == buf.len() {
@@ -54,72 +62,43 @@ pub struct TerminalKey {
 }
 
 // A direct proof uses only a prefix of the expanded key. Populate
-// spectra in 64-column blocks (1.5 MiB each) as wider openings arrive.
+// spectra in 64-column blocks as wider openings arrive.
 const BLOCK: usize = 64;
 
-enum Spectra {
-    #[cfg(not(target_family = "wasm"))]
-    Short(crate::prepared::Prepared),
-    Blocks(Vec<crate::LazyKey<Vec<ntt16::Spectrum>>>),
+struct Spectra {
+    blocks: Vec<crate::LazyKey<Vec<ntt16::Spectrum>>>,
 }
 
 impl Spectra {
-    fn new(slots: &[Ring60]) -> Self {
-        let stride = slots.len() / PM60_RANK;
-        // Reuse the native PCS implementation for standalone keys that
-        // fit in one block and hence within its 96-column limit.
-        #[cfg(not(target_family = "wasm"))]
-        if stride <= BLOCK {
-            if let Some(key) = crate::prepared::Prepared::new(slots) {
-                return Self::Short(key);
-            }
-        }
-        Self::Blocks(
-            (0..stride.div_ceil(BLOCK))
+    fn new(stride: usize) -> Self {
+        Self {
+            blocks: (0..stride.div_ceil(BLOCK))
                 .map(|_| crate::LazyKey::new())
                 .collect(),
-        )
+        }
     }
 
-    fn response(
-        &self,
-        slots: &[Ring60],
-        stride: usize,
-        z: &[Ring60],
-    ) -> Option<Vec<ntt16::Spectrum>> {
-        match self {
-            #[cfg(not(target_family = "wasm"))]
-            Self::Short(key) => key.response(z),
-            Self::Blocks(blocks) => {
-                for (j, cell) in blocks[..z.len().div_ceil(BLOCK)].iter().enumerate() {
-                    // Keep initialization sequential, even on a Rayon worker.
-                    cell.get_or_init(|| {
-                        let start = j * BLOCK;
-                        let end = (start + BLOCK).min(stride);
-                        let mut rows = Vec::with_capacity(PM60_RANK * (end - start));
-                        for row in slots.chunks_exact(stride) {
-                            rows.extend(row[start..end].iter().map(ntt16::forward));
-                        }
-                        rows
-                    });
+    fn prepare(&self, slots: &[Ring60], stride: usize, cols: usize) {
+        for (j, cell) in self.blocks[..cols.div_ceil(BLOCK)].iter().enumerate() {
+            // Keep initialization sequential, even on a Rayon worker.
+            cell.get_or_init(|| {
+                let start = j * BLOCK;
+                let end = (start + BLOCK).min(stride);
+                let mut rows = Vec::with_capacity(PM60_RANK * (end - start));
+                for row in slots.chunks_exact(stride) {
+                    rows.extend(row[start..end].iter().map(ntt16::forward));
                 }
-                Some(z.iter().map(ntt16::forward).collect())
-            }
+                rows
+            });
         }
     }
 
     fn product(&self, i: usize, input: &[ntt16::Spectrum]) -> Ring60 {
-        match self {
-            #[cfg(not(target_family = "wasm"))]
-            Self::Short(key) => key.product(i, input),
-            Self::Blocks(blocks) => {
-                ntt16::dot(blocks.iter().zip(input.chunks(BLOCK)).map(|(cell, z)| {
-                    let rows = cell.get().unwrap();
-                    let start = i * (rows.len() / PM60_RANK);
-                    (&rows[start..start + z.len()], z)
-                }))
-            }
-        }
+        ntt16::dot(self.blocks.iter().zip(input.chunks(BLOCK)).map(|(cell, z)| {
+            let rows = cell.get().unwrap();
+            let start = i * (rows.len() / PM60_RANK);
+            (&rows[start..start + z.len()], z)
+        }))
     }
 }
 
@@ -161,18 +140,17 @@ pub fn map<'a>(key: impl Into<Matrix<'a>>, secret: &[Ring60], rank: usize) -> Op
 /// The constant coefficient of the negacyclic product with the adjoint
 /// is the scalar dot product.
 pub fn adjoint(coeff: &[u64]) -> Vec<Ring60> {
-    coeff
-        .chunks(PM60_D)
-        .map(|a| {
-            let mut r = [0; PM60_D];
-            r[0] = a[0];
-            for j in 1..a.len() {
-                r[PM60_D - j] = sub60(0, a[j]);
-            }
-            transform_ring60(&mut r, false);
-            r
-        })
-        .collect()
+    coeff.chunks(PM60_D).map(adjoint_ring).collect()
+}
+
+pub(crate) fn adjoint_ring(a: &[u64]) -> Ring60 {
+    let mut r = [0; PM60_D];
+    r[0] = a[0];
+    for j in 1..a.len() {
+        r[PM60_D - j] = sub60(0, a[j]);
+    }
+    transform_ring60(&mut r, false);
+    r
 }
 
 pub fn begin(p: &SpliffProof) -> Transcript {
@@ -284,9 +262,14 @@ impl<'a> Matrix<'a> {
         {
             return None;
         }
-        let prepared = self.prepared.filter(|_| !z.is_empty()).and_then(|cell| {
-            let k = cell.get_or_init(|| Spectra::new(self.slots));
-            k.response(self.slots, stride, z).map(|input| (k, input))
+        let prepared = self.prepared.filter(|_| !z.is_empty()).map(|cell| {
+            let k = cell.get_or_init(|| Spectra::new(stride));
+            k.prepare(self.slots, stride, z.len());
+            let input: Vec<_> = z.iter().map(ntt16::forward).collect();
+            // Native callers also use this path for witnesses and masks.
+            #[cfg(not(target_family = "wasm"))]
+            let input = zeroize::Zeroizing::new(input);
+            (k, input)
         });
         Some(move |i| {
             if let Some((k, input)) = &prepared {
@@ -383,8 +366,7 @@ pub(crate) fn verify_direct<'a>(
     verify_and_summarize(key, p, tr, linear, &root, &p.linear_tie_rings, None, summary)
 }
 
-/// Optional factored `A_inner * v` leaf contribution added directly to each terminal tie check
-/// (`24` contiguous `inner60`s instead of `3 * 448` strided `inner60(len=12)`s — `34x` faster!).
+/// Share one product of the inner matrix and the leaf across all ties.
 pub(crate) struct LeafAExtra<'a> {
     pub pcs_key: &'a crate::pcs::PcsKey,
     pub adj_v: [[Ring60; crate::pcs::PCS_RANK]; spliff_core::wire::TIES],
@@ -460,11 +442,11 @@ pub(crate) fn verify_and_summarize<'a>(
         {
             use rayon::prelude::*;
             if rayon::current_num_threads() > 1 {
-                let rows: Vec<Ring60> = (0..crate::pcs::PCS_RANK)
-                    .into_par_iter()
-                    .map(compute_row)
-                    .collect();
-                return rows.try_into().unwrap();
+                let mut rows = [[0; PM60_D]; crate::pcs::PCS_RANK];
+                rows.par_iter_mut()
+                    .enumerate()
+                    .for_each(|(i, row)| *row = compute_row(i));
+                return rows;
             }
         }
         core::array::from_fn(compute_row)
@@ -593,13 +575,11 @@ mod tests {
             );
             match key.prepared.get() {
                 None => assert_eq!(n, 0),
-                Some(Spectra::Blocks(blocks)) => {
-                    for (i, cell) in blocks.iter().enumerate() {
+                Some(spectra) => {
+                    for (i, cell) in spectra.blocks.iter().enumerate() {
                         assert_eq!(cell.get().is_some(), i * BLOCK < n);
                     }
                 }
-                #[cfg(not(target_family = "wasm"))]
-                Some(Spectra::Short(_)) => panic!("wide key used the short layout"),
             }
         }
         let root = &v[..PM60_RANK];

@@ -2,14 +2,15 @@ import Spliff.Builder
 import Spliff.SuccinctSplitFold
 import Spliff.LeafSumcheck
 import Spliff.CommittedBus
-import Spliff.ZeroKnowledge
+import Spliff.ZeroKnowledge.Base
 import Spliff.OuterCascade
 import PositiveConeGram.GameExtractor
 
 /-!
 # `Spliff.SystemTheorems` — Whole-System End-to-End Guarantees
 
-Mechanizes five genuine, non-vacuous whole-system top-level theorems over the executable
+The v0.3.0 header and matrix dimensions are recorded in `Spliff.V03` below.
+The following five results concern the earlier executable
 `CONE1` binary descriptor interface (`decodeCone`, `evalCone`), shared-block `Bin_1` folding,
 `Fp3`-mixed leaf sumcheck, `Fp3` LogUp + Evaluation-Row state machines, Libra + MLWE +
 rejection-sampling zero-knowledge simulation, global integer optimization certificates, and
@@ -2711,7 +2712,9 @@ theorem SystemSoundnessOutcome.elim_sound
 
 /-- **Concrete Kernel-Certified Whole-System Instantiation
     (`profileB4_kap8_K1024_succinct_system_soundness`)**:
-    Instantiates `spliff_succinct_end_to_end_knowledge_soundness` on the production `κ = 8`
+    Historical Fp3 example. The deployed B4 layout uses rank 6, τ = 18 and
+    768 tensor rows (see `ConfidenceTheorems.deployedB4GramParams`).
+    Instantiates `spliff_succinct_end_to_end_knowledge_soundness` at `κ = 8`
     (`n_SIS = 2,048`) high-arity compression profile `profileB4_strict_kap8_K1024` (`M = 2^{20},
     K = 1,024, τ = 19, R = 256`), `int8ChallengeAlphabet` (`|S| = 255`), and explicit non-empty
     `Fp3` challenge domain `[0, 1]`, discharging every profile and alphabet premise by kernel decision! -/
@@ -4704,3 +4707,96 @@ theorem spliff_true_composed_succinct_knowledge_soundness
         exact ⟨hAw, hTiesEq, hEvalWio, hEvalShared⟩
 
 end Spliff.System
+
+/-! ## v0.3.0 receipt boundary
+
+`wire.rs` encodes a non-replay column tag as `columns + 1`. These are
+dispatch tags. Each path ends in a single PM60 opening. Legacy replay
+(byte zero) needs a separate fold binding. The CoSpliff parser admits
+only unlinked direct receipts. -/
+namespace Spliff.V03
+
+def pcsRank : Nat := 12
+def b4Rank : Nat := 6
+def b4Image : Nat := 2 * b4Rank * 256
+def gramDigits : Nat := 4
+def tensorRows : Nat := 768
+
+/-- `TERMINAL_DATA_RINGS` and the largest non-identity key stride in
+`spliff-verify/src/lib.rs`. The 128 extra columns include the entire bank. -/
+def dataRings : Nat := max (max (1024 + 2 * pcsRank) (128 + 2 * pcsRank)) (13312 / 64)
+def terminalWidth : Nat := dataRings + 128
+
+inductive Ordinary where
+  | compact | zeroAbort | statistical | statistical72
+  deriving DecidableEq
+
+def Ordinary.tag : Ordinary → Nat
+  | .compact => 1
+  | .zeroAbort => 2
+  | .statistical => 3
+  | .statistical72 => 4
+
+inductive Receipt where
+  | direct (profile : Ordinary) (linked : Bool)
+  | foldedPm60 (profile : Ordinary) (linked : Bool)
+  | foldedB4 (profile : Ordinary)
+  | coSpliff
+
+def Receipt.tag : Receipt → Nat
+  | .direct p _ | .foldedPm60 p _ | .foldedB4 p => p.tag
+  | .coSpliff => 5
+
+def Receipt.columns : Receipt → Nat
+  | .direct .. | .coSpliff => 1
+  | .foldedPm60 .. => 3
+  | .foldedB4 .. => 5
+
+def decodeColumns : Nat → Option Nat
+  | 0 => some 0
+  | 2 => some 1
+  | 4 => some 3
+  | 6 => some 5
+  | _ => none
+
+/-- Number of openings selected by a non-replay column tag. -/
+def terminalColumns : Nat → Option Nat
+  | 1 | 3 | 5 => some 1
+  | _ => none
+
+/-- The header test in `VerifierKey::masks_transcript`. -/
+def masksHeader : Nat → Bool
+  | 2 | 4 | 6 => true
+  | _ => false
+
+def ReceiptLayout (r : Receipt) : Prop :=
+  decodeColumns (r.columns + 1) = some r.columns ∧
+  r.columns ∈ [1, 3, 5] ∧ terminalColumns r.columns = some 1 ∧
+  masksHeader (r.columns + 1) = true ∧
+  (r.tag = 5 ↔ r = .coSpliff)
+
+/-- Every modeled receipt round-trips the wire mode. No byte decodes
+to a retired two-column mode. -/
+theorem spliff_v03_receipt_layout :
+    (∀ r, ReceiptLayout r) ∧
+    (∀ b c, decodeColumns b = some c → c = 0 ∨ c ∈ [1, 3, 5]) ∧
+    decodeColumns 0 = some 0 ∧ masksHeader 0 = false ∧
+    pcsRank = 12 ∧ b4Rank = 6 ∧ b4Image = 3072 ∧
+    gramDigits * 15 = 60 ∧ tensorRows = 768 ∧ tensorRows ∈ [768, 1024] ∧
+    dataRings = 1048 ∧ terminalWidth + 26 = 1202 := by
+  refine ⟨?_, ?_, by decide⟩
+  · intro r
+    cases r with
+    | coSpliff => simp [ReceiptLayout, Receipt.columns, Receipt.tag, masksHeader,
+        decodeColumns, terminalColumns]
+    | direct p _ | foldedPm60 p _ | foldedB4 p =>
+      cases p <;> simp [ReceiptLayout, Receipt.columns, Receipt.tag, Ordinary.tag,
+        masksHeader, decodeColumns, terminalColumns]
+  · intro b c h
+    unfold decodeColumns at h
+    split at h <;> simp_all
+
+end Spliff.V03
+
+open PositiveConeGram.AxiomAudit in
+#assert_std_axioms Spliff.V03.spliff_v03_receipt_layout

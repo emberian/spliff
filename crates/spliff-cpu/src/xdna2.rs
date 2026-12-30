@@ -1,6 +1,6 @@
 //! Eight-column XDNA 2 GEMM. The child owns HRX for the engine lifetime.
-//! At most two shared tiles exist. Packing tile i+1, consuming i-1 and
-//! executing i use disjoint slots and never move witnesses through a pipe.
+//! The host consumes and refills one slot while the device uses the other.
+//! Only control bytes cross the pipes.
 use crate::{
     composite::{Batch, Lane, PanelWorker},
     panel::{Products, Session, PROJECTIONS},
@@ -182,17 +182,20 @@ impl Runner {
         stride: usize,
         signed: bool,
     ) -> io::Result<Vec<i32>> {
-        let m = left.len() / stride / if signed { 2 } else { 1 };
+        let planes = if signed { 2 } else { 1 };
+        assert!(stride > 0 && left.len().is_multiple_of(stride * planes));
+        assert!(right.len().is_multiple_of(stride));
+        let m = left.len() / stride / planes;
         let n = right.len() / stride;
-        assert!(m <= N && n <= N);
+        assert!((1..=N).contains(&m) && (1..=N).contains(&n));
         let mut out = vec![0; m * n];
         let (pos, neg) = left.split_at(m * stride);
         self.tiles(
             stride.div_ceil(K / 32),
             |tile, a, b| {
-                let first = tile * K / 32;
+                let first = tile * (K / 32);
                 let len = (stride - first).min(K / 32);
-                for (src, dst, minus) in [(pos, a, neg), (right, b, &[][..])] {
+                let pack = |src: &[u32], dst: &mut [i8], minus: &[u32]| {
                     let rows = src.len() / stride;
                     dst[rows * K..].fill(0);
                     for (r, row) in dst.chunks_exact_mut(K).take(rows).enumerate() {
@@ -205,6 +208,12 @@ impl Runner {
                         expand(&src[start..start + len], sub, &mut row[..len * 32]);
                         row[len * 32..].fill(0);
                     }
+                };
+                pack(pos, a, neg);
+                if !signed && std::ptr::eq(left, right) {
+                    b.copy_from_slice(a);
+                } else {
+                    pack(right, b, &[]);
                 }
             },
             |_, c| {
@@ -246,7 +255,7 @@ unsafe fn expand_avx512(words: &[u32], minus: Option<&[u32]>, dst: &mut [i8]) {
 }
 
 #[derive(Clone)]
-pub struct Xdna2(std::sync::Arc<Mutex<Runner>>);
+pub struct Xdna2(std::sync::Arc<Mutex<Option<Runner>>>);
 impl Xdna2 {
     pub fn try_new() -> Result<Self, String> {
         if !is_x86_feature_detected!("avx512bw") || !is_x86_feature_detected!("avx512f") {
@@ -256,8 +265,23 @@ impl Xdna2 {
             return Err("no XDNA accel0".into());
         }
         Runner::start()
-            .map(|r| Self(std::sync::Arc::new(Mutex::new(r))))
+            .map(|r| Self(std::sync::Arc::new(Mutex::new(Some(r)))))
             .map_err(|e| format!("HRX startup: {e}"))
+    }
+
+    fn with_runner<T>(&self, run: impl FnOnce(&mut Runner) -> io::Result<T>) -> Result<T, String> {
+        let mut slot = self.0.lock().map_err(|_| "XDNA mutex poisoned")?;
+        // On failure or unwind, stop the child and wipe its mapping now,
+        // even if another handle to this engine survives.
+        let mut runner = slot.take().ok_or("XDNA runner failed")?;
+        let output = run(&mut runner).map_err(|e| e.to_string())?;
+        runner.failed = true;
+        runner.child.stdin.as_mut().unwrap().write_all(b"S")
+            .map_err(|e| format!("XDNA scrub request: {e}"))?;
+        runner.wait(b'S', 10_000).map_err(|e| format!("XDNA scrub: {e}"))?;
+        runner.failed = false;
+        *slot = Some(runner);
+        Ok(output)
     }
 
     /// Q4TEXT02 weights use signed low-nibble-first int4, activations
@@ -273,22 +297,25 @@ impl Xdna2 {
             return Err("invalid Q4 expert shape".into());
         }
         let (m, n) = (weights.len() / (width / 2), inputs.len() / width);
-        let mut out = vec![0; m.checked_mul(n).ok_or("expert output too large")?];
-        let mut runner = self.0.lock().map_err(|_| "XDNA mutex poisoned")?;
+        let len = m.checked_mul(n).ok_or("expert output too large")?;
+        let mut out = Vec::new();
+        out.try_reserve_exact(len).map_err(|_| "expert output too large")?;
+        out.resize(len, 0);
         let col_tiles = n.div_ceil(N);
         let offsets = |i: usize| (i / col_tiles * N, i % col_tiles * N);
-        runner
-            .tiles(
+        self.with_runner(|runner| {
+            runner.tiles(
                 m.div_ceil(N) * col_tiles,
                 |tile, a, b| {
                     let (row, col) = offsets(tile);
-                    a.fill(0);
-                    b.fill(0);
+                    a[(m - row).min(N) * K..].fill(0);
+                    b[(n - col).min(N) * K..].fill(0);
                     for (d, src) in a
                         .chunks_exact_mut(K)
                         .zip(weights[row * (width / 2)..].chunks_exact(width / 2))
                     {
-                        for (pair, &v) in d.chunks_exact_mut(2).zip(src) {
+                        d[width..].fill(0);
+                        for (pair, &v) in d[..width].chunks_exact_mut(2).zip(src) {
                             pair[0] = (v << 4) as i8 >> 4;
                             pair[1] = v as i8 >> 4;
                         }
@@ -297,7 +324,8 @@ impl Xdna2 {
                         .chunks_exact_mut(K)
                         .zip(inputs[col * width..].chunks_exact(width))
                     {
-                        for (x, &v) in d.iter_mut().zip(src) {
+                        d[width..].fill(0);
+                        for (x, &v) in d[..width].iter_mut().zip(src) {
                             *x = (v ^ 128) as i8;
                         }
                     }
@@ -310,7 +338,7 @@ impl Xdna2 {
                     }
                 },
             )
-            .map_err(|e| e.to_string())?;
+        })?;
         Ok(out)
     }
 }
@@ -332,19 +360,19 @@ impl PanelWorker for Xdna2 {
             let start = Instant::now();
             let (w, v) = trace::render_into(isa, s, &p, input, true, &mut scratch);
             let trace_ms = start.elapsed().as_secs_f64() * 1e3;
-            let mut runner = self.0.lock().map_err(|_| "XDNA mutex poisoned")?;
-            let (cm, bin1, gram) = std::thread::scope(|scope| -> io::Result<_> {
-                let image = scope.spawn(|| s.plan.commit(isa, w, s.stride, &p.active));
-                let bin1 = runner.counts(&s.j, w, s.stride, true)?;
-                let gram = if v.is_empty() {
-                    vec![0; p.cols * p.cols]
-                } else {
-                    runner.counts(v, v, s.vstride, false)?
-                };
-                Ok((image.join().unwrap(), bin1, gram))
-            })
-            .map_err(|e| e.to_string())?;
-            drop(runner);
+            let (cm, bin1, gram) = std::thread::scope(|scope| -> Result<_, String> {
+                let image = scope.spawn(|| {
+                    s.plan.commit_with_privacy(isa, w, s.stride, &p.active, s.privacy)
+                });
+                let counts = self.with_runner(|runner| {
+                    let bin1 = runner.counts(&s.j, w, s.stride, true)?;
+                    let gram = runner.counts(v, v, s.vstride, false)?;
+                    Ok((bin1, gram))
+                });
+                let cm = image.join().map_err(|_| "XDNA commitment worker panicked")?;
+                let (bin1, gram) = counts?;
+                Ok((cm, bin1, gram))
+            })?;
             debug_assert_eq!(bin1.len(), PROJECTIONS * p.cols);
             s.bind(&mut p, &cm, &gram, &bin1);
             // Only the dense counts need the NPU. Fold the packed columns

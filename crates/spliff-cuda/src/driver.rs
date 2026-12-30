@@ -148,8 +148,9 @@ pub struct ContextGuard {
 }
 impl Drop for ContextGuard {
     fn drop(&mut self) {
-        unsafe {
-            (self.set)(self.previous);
+        let code = unsafe { (self.set)(self.previous) };
+        if code != 0 {
+            eprintln!("CUDA context restore failed ({code})");
         }
     }
 }
@@ -171,6 +172,9 @@ pub struct Driver {
     /// Base address and size in bytes.
     allocations: Vec<(DevicePtr, usize)>,
     pinned: Vec<(Handle, usize)>,
+    // Only a completed readback or drain permits teardown without waiting.
+    pub idle: bool,
+    pub needs_scrub: bool,
 }
 
 /// The device steps of giving a buffer back, so that their order can be
@@ -209,10 +213,19 @@ pub fn wipe_all(dev: &mut impl Retire, buffers: &[DevicePtr]) -> Result<()> {
     status
 }
 
+/// Release idle structural-mode buffers without launching a fill or a wait.
+pub fn free_all(dev: &mut impl Retire, buffers: &[DevicePtr]) -> Result<()> {
+    let mut status = Ok(());
+    for &ptr in buffers {
+        status = status.and(dev.free(ptr));
+    }
+    status
+}
+
 /// Zero `buffers`, wait, then free them. Every fill and every permitted
 /// free is attempted. A buffer is freed only after its fill has run: when
 /// the fill or the wait fails it stays allocated, and `Driver::drop`
-/// zeroes it again before the context goes away. Returns the first error.
+/// retries the wipe before releasing the context. Returns the first error.
 pub fn retire(dev: &mut impl Retire, buffers: &[DevicePtr]) -> Result<()> {
     let mut status = Ok(());
     let (queued, settled) = wipe_each(dev, buffers, &mut status);
@@ -227,8 +240,25 @@ pub fn retire(dev: &mut impl Retire, buffers: &[DevicePtr]) -> Result<()> {
     status
 }
 
+pub struct Cleanup<'a>(pub &'a mut Driver, pub Stream);
+
+impl Retire for Cleanup<'_> {
+    fn wipe(&mut self, ptr: DevicePtr) -> Result<()> {
+        self.0.wipe(self.1, ptr)
+    }
+    fn settle(&mut self) -> Result<()> {
+        self.0.sync(self.1)
+    }
+    fn free(&mut self, ptr: DevicePtr) -> Result<()> {
+        self.0.free(ptr)
+    }
+}
+
 impl Driver {
     pub fn new() -> Result<Self> {
+        if cfg!(target_endian = "big") {
+            return Err("CUDA buffers require a little-endian host".into());
+        }
         static PTX: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ampere.ptx"));
         if PTX.len() <= 1 {
             return Err("CUDA PTX unavailable. Rebuild with nvcc or SPLIFF_CUDA_PTX".into());
@@ -256,6 +286,8 @@ impl Driver {
             events: Vec::new(),
             allocations: Vec::new(),
             pinned: Vec::new(),
+            idle: false,
+            needs_scrub: false,
         };
         let _ctx = d.bind()?;
         call!(
@@ -310,7 +342,7 @@ impl Driver {
     /// Release a proof-local buffer after its last stream operation.
     /// On driver failure it stays registered for session teardown.
     /// The contents are not cleared here: see `retire`.
-    pub fn free(&mut self, ptr: DevicePtr) -> Result<()> {
+    fn free(&mut self, ptr: DevicePtr) -> Result<()> {
         let i = self
             .allocations
             .iter()
@@ -321,7 +353,7 @@ impl Driver {
         Ok(())
     }
     /// Queue a zero fill of the whole allocation that starts at `ptr`.
-    pub fn wipe(&self, s: Stream, ptr: DevicePtr) -> Result<()> {
+    fn wipe(&self, s: Stream, ptr: DevicePtr) -> Result<()> {
         let &(_, bytes) = self
             .allocations
             .iter()
@@ -329,9 +361,7 @@ impl Driver {
             .ok_or("unknown allocation")?;
         self.clear(s, ptr, bytes)
     }
-    /// Zero every pinned host page. A transfer still in flight on a page
-    /// would be corrupted, so the caller synchronizes first or has retired
-    /// the session.
+    /// Zero every pinned host page after all DMA has completed.
     pub fn wipe_pinned(&self) {
         for &(p, bytes) in &self.pinned {
             // The pages are released through the driver, never by Rust,
@@ -363,6 +393,13 @@ impl Driver {
     }
     pub fn sync(&self, s: Stream) -> Result<()> {
         call!(self.api, cuStreamSynchronize(s.0))
+    }
+    pub fn drain(&self) -> Result<()> {
+        let mut status = Ok(());
+        for &s in &self.streams {
+            status = status.and(self.sync(s));
+        }
+        status
     }
     pub fn clear(&self, s: Stream, p: DevicePtr, bytes: usize) -> Result<()> {
         call!(self.api, cuMemsetD8Async(p, 0, bytes, s.0))
@@ -416,41 +453,47 @@ impl Driver {
 
 impl Drop for Driver {
     fn drop(&mut self) {
-        if let Ok(_ctx) = self.bind() {
-            unsafe {
-                for s in &self.streams {
-                    (self.api.cuStreamSynchronize)(s.0);
-                }
-                // Proof data must not outlive the context in device or
-                // pinned memory. Fall back to the default stream when no
-                // explicit stream was created yet.
-                let wipe_stream = self.streams.first().map_or(null_mut(), |s| s.0);
-                for &(p, bytes) in &self.allocations {
-                    (self.api.cuMemsetD8Async)(p, 0, bytes, wipe_stream);
-                }
-                (self.api.cuStreamSynchronize)(wipe_stream);
+        let mut status = self.bind().and_then(|_ctx| {
+            let drained = if self.idle { Ok(()) } else { self.drain() };
+            let scrub = self.needs_scrub;
+            let stream = self.streams.first().copied().unwrap_or(Stream(null_mut()));
+            let buffers: Vec<_> = self.allocations.iter().map(|&(p, _)| p).collect();
+            let mut cleanup = Cleanup(self, stream);
+            // If draining failed, a pending writer could undo a fill. Leave
+            // those allocations to the context instead of freeing them.
+            let drained_ok = drained.is_ok();
+            let mut result = if !scrub {
+                drained.and_then(|()| free_all(&mut cleanup, &buffers))
+            } else if drained_ok {
+                retire(&mut cleanup, &buffers)
+            } else {
+                drained.and(wipe_all(&mut cleanup, &buffers))
+            };
+            // A stream may have reported an earlier asynchronous error.
+            // Retry the wait before touching any pinned page in that case.
+            let host_idle = drained_ok || self.drain().is_ok();
+            if host_idle && scrub {
                 self.wipe_pinned();
-                for e in &self.events {
-                    (self.api.cuEventDestroy_v2)(e.0);
-                }
-                for s in &self.streams {
-                    (self.api.cuStreamDestroy_v2)(s.0);
-                }
+            }
+            for e in &self.events {
+                result = result.and(call!(self.api, cuEventDestroy_v2(e.0)));
+            }
+            for s in &self.streams {
+                result = result.and(call!(self.api, cuStreamDestroy_v2(s.0)));
+            }
+            if host_idle {
                 for &(p, _) in &self.pinned {
-                    (self.api.cuMemFreeHost)(p);
-                }
-                for &(p, _) in &self.allocations {
-                    (self.api.cuMemFree_v2)(p);
-                }
-                if !self.module.is_null() {
-                    (self.api.cuModuleUnload)(self.module);
+                    result = result.and(call!(self.api, cuMemFreeHost(p)));
                 }
             }
-        } else {
-            self.wipe_pinned();
-        }
-        unsafe {
-            (self.api.cuDevicePrimaryCtxRelease_v2)(self.device);
+            if !self.module.is_null() {
+                result = result.and(call!(self.api, cuModuleUnload(self.module)));
+            }
+            result
+        });
+        status = status.and(call!(self.api, cuDevicePrimaryCtxRelease_v2(self.device)));
+        if let Err(msg) = status {
+            eprintln!("CUDA driver teardown failed: {msg}");
         }
     }
 }
@@ -485,6 +528,16 @@ mod tests {
         fn free(&mut self, ptr: DevicePtr) -> Result<()> {
             self.step(format!("free {ptr}"))
         }
+    }
+
+    #[test]
+    fn structural_cleanup_only_frees_and_attempts_every_buffer() {
+        let mut dev = Mock {
+            fail: vec!["free 2"],
+            ..Default::default()
+        };
+        assert_eq!(free_all(&mut dev, &[1, 2, 3]), Err("free 2".into()));
+        assert_eq!(dev.log, ["free 1", "free 2", "free 3"]);
     }
 
     #[test]

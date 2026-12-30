@@ -30,8 +30,8 @@ for adapter in VulkanRdnaEngine::available_devices()? {
 The device needs Vulkan 1.3, maintenance4, full compute subgroups with
 size control and shuffle, integer dot products, timestamps, 16 KiB of
 workgroup storage, and cached coherent host-visible staging memory.
-Each compute pipeline layout has six storage buffer bindings. PM60,
-the PCS stripes and the range kernels also need shaderInt64. Devices
+Each compute pipeline layout has six storage buffer bindings. PM60 and
+the PCS stripes also need shaderInt64. Devices
 without it can still render traces and execute the B4 kernels.
 The transpose, NTT and PCS pipelines request full wave32. A default
 subgroup size of 64 is fine if the driver can honor this request.
@@ -56,15 +56,10 @@ words for ordinary wire links.
 A full-width PCS batch takes up to 64 blocks. The device transforms 16
 blocks at a time so the spectrum occupies at most 32 MiB. It retains
 signed C and Z digits when memory permits. The trace releases its queue
-before range lookup. The delayed W0 contraction reuses the digits after
+before the host sumchecks. The delayed W0 contraction reuses the digits after
 the coefficient challenges arrive.
 
-The range tree keeps its inputs as signed shorts and stores internal
-fractions in four banks. It reuses the space of consumed layers for
-interpolation. A tree of N leaves needs 66N bytes plus the histogram,
-in addition to the arenas and any retained digits. Insufficient storage
-selects the host implementation before submission. The host draws all
-challenges and finishes each layer at 512 pairs.
+The host checks the digit ranges with the masked radix-four sumcheck.
 
 Run standalone application proofs and check 25 mutations per receipt
 with the same verifier used by the CLI. The timer covers proving only.
@@ -75,7 +70,7 @@ SPLIFF_FOLDED_TIMINGS=1 cargo run --release -p spliff-vulkan --features spliff-a
 ```
 
 The timings log reports `resident=true`, `host_w_bytes=0` for these
-unlinked hashes, and `range_device=true` when lookup fits on the GPU.
+unlinked hashes.
 
 ## Panel execution
 
@@ -128,8 +123,8 @@ cargo test --release -p spliff-vulkan --features spliff-apps --lib tests:: -- \
 
 These tests compare packed wires, folds and panel digests to the CPU,
 force descriptor fallback, and check the shared commitment API. The
-standalone cases cover partial panels, signed digits, PCS stripe reuse,
-range-layer interpolation and a verified PM60 receipt. For the application
+standalone cases cover partial panels, signed digits, PCS stripe reuse
+and a verified PM60 receipt. For the application
 schedules, the panel example includes input fill, transfers and host reduction.
 
 ```sh

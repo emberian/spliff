@@ -49,11 +49,7 @@ fn main() -> Result<()> {
             .iter()
             .map(|s| s.parse())
             .collect::<std::result::Result<_, _>>()?;
-        let n = if matches!(scope, Scope::Routers) {
-            40 * tokens.len()
-        } else {
-            1
-        };
+        let n = scope.schedule_len(tokens.len())?;
         let ids = statement
             .get(..344 * n)
             .ok_or("missing public schedule")?
@@ -78,8 +74,11 @@ fn main() -> Result<()> {
         return Ok(());
     }
     if action == "tamper" {
+        if statement.len() <= 56 {
+            return Err("missing public schedule".into());
+        }
         for i in 0..25 {
-            let at = i * (proof.len() - 1) / 24;
+            let at = ((proof.len() - 1) as u128 * i / 24) as usize;
             proof[at] ^= 1 << (i % 8);
             assert!(!vk.verify(&statement, &proof));
             proof[at] ^= 1 << (i % 8);

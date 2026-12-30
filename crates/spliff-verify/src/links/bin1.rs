@@ -1,7 +1,7 @@
 //! Kestrel §3.4. The second matrix acts on all first-level
 //! outputs, i.e. J2 (I_blocks ⊗ J1). Both matrices have 256 rows.
 use super::protocol::eq_table;
-use crate::tensor_bin1::signed_dot;
+use crate::tensor_bin1::{sample_bin1, signed_dot};
 use alloc::{vec, vec::Vec};
 use spliff_core::{Transcript, E4 as F};
 pub const R: usize = 256;
@@ -11,15 +11,9 @@ pub struct Bin1 {
     pub inner: Vec<i8>,
     pub outer: Vec<i8>,
 }
-fn sample(tr: &mut Transcript, label: &[u8], len: usize) -> Vec<i8> {
+fn sample(tr: &mut Transcript, label: &[u8], len: usize) -> Option<Vec<i8>> {
     let mut rng = blake3::Hasher::new_keyed(&tr.squeeze_digest(label)).finalize_xof();
-    let mut bytes = vec![0; len.div_ceil(4)];
-    rng.fill(&mut bytes);
-    bytes
-        .into_iter()
-        .flat_map(|b| [0, 2, 4, 6].map(|i| ((b >> i) & 1) as i8 - ((b >> (i + 1)) & 1) as i8))
-        .take(len)
-        .collect()
+    sample_bin1(&mut rng, len)
 }
 /// Evaluate a single J_row ⊗ J_col summand without expanding the
 /// product. Columns occupy the low bits of the multilinear point.
@@ -39,18 +33,25 @@ pub fn tensor_mle(row: &[i8], col: &[i8], point: &[F]) -> Option<F> {
 }
 
 impl Bin1 {
-    pub fn new(tr: &mut Transcript, log_m: usize) -> Option<Self> {
+    /// Number of signed bytes in each factor, without sampling the transcript.
+    pub fn factor_lengths(log_m: usize) -> Option<(usize, usize)> {
         // Balance n1 and n2=256*blocks, retaining power-of-two factors.
         let low = (log_m.checked_add(8)? / 2).min(log_m);
         if log_m - low > 16 || log_m >= usize::BITS as usize {
             return None;
         }
         let blocks = 1usize << (log_m - low);
+        let inner = R.checked_mul(1usize << low)?;
+        let outer = (R * R).checked_mul(blocks)?;
+        (inner.max(outer) <= isize::MAX as usize).then_some((inner, outer))
+    }
+    pub fn new(tr: &mut Transcript, log_m: usize) -> Option<Self> {
+        let (inner, outer) = Self::factor_lengths(log_m)?;
         Some(Self {
-            low,
-            blocks,
-            inner: sample(tr, b"Bin1-inner", R.checked_shl(low as u32)?),
-            outer: sample(tr, b"Bin1-outer", R * R * blocks),
+            low: (inner / R).ilog2() as usize,
+            blocks: outer / (R * R),
+            inner: sample(tr, b"Bin1-inner", inner)?,
+            outer: sample(tr, b"Bin1-outer", outer)?,
         })
     }
     /// O(256 * (n1 + n2)) using only the two factors. No M-entry array.
@@ -60,19 +61,31 @@ impl Bin1 {
         }
         let low = eq_table(&r[..self.low]);
         let high = eq_table(&r[self.low..]);
-        let mut tmp = [F::ZERO; R];
-        for (v, row) in tmp.iter_mut().zip(self.inner.chunks_exact(low.len())) {
-            *v = signed_dot(row, &low);
+        let inner = |i: usize| signed_dot(&self.inner[i * low.len()..][..low.len()], &low);
+        #[cfg(all(feature = "std", not(target_family = "wasm")))]
+        let tmp = if self.inner.len() >= 131_072 && rayon::current_num_threads() > 1 {
+            use rayon::prelude::*;
+            let mut tmp = [F::ZERO; R];
+            tmp.par_iter_mut().enumerate().for_each(|(i, v)| *v = inner(i));
+            tmp
+        } else {
+            core::array::from_fn(inner)
+        };
+        #[cfg(not(all(feature = "std", not(target_family = "wasm"))))]
+        let tmp: [F; R] = core::array::from_fn(inner);
+        let n = R * self.blocks;
+        let project = |(&a, row): (&F, &[i8])| {
+            let v = F::sum_products(high.iter().zip(row.chunks_exact(R))
+                .map(|(&b, block)| (b, signed_dot(block, &tmp))));
+            a.mul(v)
+        };
+        #[cfg(all(feature = "std", not(target_family = "wasm")))]
+        if self.outer.len() >= 131_072 && rayon::current_num_threads() > 1 {
+            use rayon::prelude::*;
+            return Some(eta.par_iter().zip(self.outer.par_chunks_exact(n))
+                .map(project).reduce(|| F::ZERO, F::add));
         }
-        let mut sum = F::ZERO;
-        for (&a, row) in eta.iter().zip(self.outer.chunks_exact(R * self.blocks)) {
-            let mut v = F::ZERO;
-            for (&b, block) in high.iter().zip(row.chunks_exact(R)) {
-                v = v.add(b.mul(signed_dot(block, &tmp)));
-            }
-            sum = sum.add(a.mul(v));
-        }
-        Some(sum)
+        Some(eta.iter().zip(self.outer.chunks_exact(n)).map(project).fold(F::ZERO, F::add))
     }
     /// Dense prover table for the product sumcheck.
     pub fn transpose(&self, eta: &[F]) -> Vec<F> {

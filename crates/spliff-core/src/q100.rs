@@ -1,6 +1,6 @@
-//! Q100 fixed point in `i128` for the response samplers. Every operation
-//! has a fixed trip count and no secret-dependent branch or table index.
-//! Magnitudes stay below 2^27, so products are taken through 256 bits.
+//! Q100 fixed point in `i128` for the response samplers. Loop counts and
+//! table indices depend only on public precision parameters. Products use
+//! 256 bits before truncation. Callers must keep scaled results in range.
 
 pub const ONE: i128 = 1 << 100;
 /// pi/2, pi^2/8 and ln 2, rounded down.
@@ -81,15 +81,16 @@ const LN1P: [u128; 56] = [
 
 /// The 256-bit product as (high, low).
 #[inline(always)]
-pub fn wide(a: u128, b: u128) -> (u128, u128) {
+pub const fn wide(a: u128, b: u128) -> (u128, u128) {
+    use crate::field::wide_mul;
     const LOW: u128 = 0xffff_ffff_ffff_ffff;
-    let (a1, a0) = (a >> 64, a & LOW);
-    let (b1, b0) = (b >> 64, b & LOW);
-    let (m1, m2) = (a1 * b0, a0 * b1);
-    let low = a0 * b0;
+    let (a1, a0) = ((a >> 64) as u64, a as u64);
+    let (b1, b0) = ((b >> 64) as u64, b as u64);
+    let (m1, m2) = (wide_mul(a1, b0), wide_mul(a0, b1));
+    let low = wide_mul(a0, b0);
     let mid = (low >> 64) + (m1 & LOW) + (m2 & LOW);
     (
-        a1 * b1 + (m1 >> 64) + (m2 >> 64) + (mid >> 64),
+        wide_mul(a1, b1) + (m1 >> 64) + (m2 >> 64) + (mid >> 64),
         (mid << 64) | (low & LOW),
     )
 }
@@ -97,6 +98,7 @@ pub fn wide(a: u128, b: u128) -> (u128, u128) {
 /// floor(a b / 2^shift) for 1 <= shift <= 127. The quotient must fit.
 #[inline(always)]
 pub fn scale(a: u128, b: u128, shift: u32) -> u128 {
+    assert!((1..=127).contains(&shift));
     let (high, low) = wide(a, b);
     (high << (128 - shift)) | (low >> shift)
 }
@@ -106,17 +108,20 @@ pub fn scale(a: u128, b: u128, shift: u32) -> u128 {
 pub fn mul(a: i128, b: i128) -> i128 {
     let sign = (a ^ b) >> 127;
     let v = scale(a.unsigned_abs(), b.unsigned_abs(), 100) as i128;
-    (v ^ sign) - sign
+    (v ^ sign).wrapping_sub(sign)
 }
 
-/// floor(n 2^frac / d) modulo 2^128, by restoring division. d < 2^127.
+/// floor(n 2^frac / d) modulo 2^128, by restoring division with nonzero d.
 pub fn div(n: u128, d: u128, frac: u32) -> u128 {
+    assert_ne!(d, 0);
     let (mut rem, mut q) = (0u128, 0u128);
-    for i in (0..128 + frac).rev() {
-        let bit = if i >= frac { (n >> (i - frac)) & 1 } else { 0 };
+    let integer = (0..128).rev().map(|i| (n >> i) & 1);
+    for bit in integer.chain((0..frac).map(|_| 0)) {
+        // The shifted remainder may need a 129th bit for large divisors.
+        let carry = rem >> 127;
         rem = (rem << 1) | bit;
-        let take = u128::from(rem >= d);
-        rem -= d & take.wrapping_neg();
+        let take = carry | u128::from(rem >= d);
+        rem = rem.wrapping_sub(d & take.wrapping_neg());
         q = (q << 1) | take;
     }
     q
@@ -126,8 +131,14 @@ pub fn div(n: u128, d: u128, frac: u32) -> u128 {
 /// [0, ln 2). The omitted term is below 2^-140. The result is within
 /// 2^-93 of the true value.
 pub fn exp_neg(x: i128) -> i128 {
-    let n = div(x as u128, LN2 as u128, 0);
+    // The reciprocal rounds down by less than one unit in 2^128.
+    // Thus the estimated quotient is exact or one short for x >= 0.
+    const RECIP: u128 = u128::MAX / LN2 as u128;
+    let n = wide(x as u128, RECIP).0;
     let f = x - n as i128 * LN2;
+    let correction = i128::from(f >= LN2);
+    let f = f - correction * LN2;
+    let n = n + correction as u128;
     let mut acc = ONE;
     for i in (1..=32).rev() {
         acc = ONE - mul(mul(f, acc), INV[i]);
@@ -140,7 +151,7 @@ pub fn exp_neg(x: i128) -> i128 {
 /// cos(pi/2 t), by the even series on the reduced angle in [-pi, pi).
 /// The omitted term pi^50/50! is below 2^-130. The error is below 2^-90.
 pub fn cos_quarter(t: i128) -> i128 {
-    let reduced = ((t + 2 * ONE) & (4 * ONE - 1)) - 2 * ONE;
+    let reduced = (t.wrapping_add(2 * ONE) & (4 * ONE - 1)) - 2 * ONE;
     let angle = mul(reduced, PI_HALF);
     let square = mul(angle, angle);
     let mut sum = ONE;
@@ -201,6 +212,10 @@ mod tests {
         assert_eq!(scale(3 << 100, 5 << 100, 100), 15 << 100);
         assert_eq!(mul(-3 * ONE, 5 * ONE), -15 * ONE);
         assert_eq!(mul(-3 * ONE, -ONE / 2), 3 * ONE / 2);
+        assert_eq!(mul(i128::MIN, ONE), i128::MIN);
+        assert_eq!(cos_quarter(i128::MAX), cos_quarter(-1));
+        assert_eq!(div(1 << 127, u128::MAX, 1), 1);
+        assert_eq!(div(u128::MAX - 1, u128::MAX, 127), (1 << 127) - 1);
         assert_eq!(div(22, 7, 0), 3);
         assert_eq!(div(1, 3, 100), (1 << 100) / 3);
         assert_eq!(div(u128::MAX, (1 << 127) - 1, 0), 2);
@@ -241,6 +256,11 @@ mod tests {
             assert!(tight(ln1p(e) + ln1p(inv1p(e) - ONE), 0));
         }
         assert_eq!(exp_neg(0), ONE);
+        for n in 1..=101 {
+            assert_eq!(exp_neg(n * LN2), ONE >> n);
+            assert_eq!(exp_neg(n * LN2 + 1), (ONE - 1) >> n);
+        }
+        assert_eq!(exp_neg(i128::MAX), 0);
         assert_eq!(exp_neg(200 * ONE), 0);
         assert_eq!(cos_quarter(0), ONE);
         assert!(tight(cos_quarter(ONE), 0));

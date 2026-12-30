@@ -1,12 +1,12 @@
 //! The bottom PCS stripe and the later W0 projection share one upload.
-//! Only the digit allocations survive the trace lease, so lookup can
-//! freely use the same queue before the coefficient weights are known.
+//! Only the digit allocations survive the trace lease until the
+//! coefficient weights are known.
 use crate::{
     device::{self, Lease, Storage},
     resident::{decode, encode, failure, Proof},
     VulkanRdnaEngine,
 };
-use spliff_core::E4;
+use spliff_core::{PrivacyMode, E4};
 use spliff_prover::{
     stage1::{W0Contraction, W0Projection, W0Source, S1_RANK},
     ProveError::{Layout, Unsupported},
@@ -57,7 +57,7 @@ impl<'a> Cache<'a> {
 
     pub fn batch(
         &mut self,
-        gpu: &Lease<'a>,
+        gpu: &mut Lease<'a>,
         key: Option<&[[u64; 128]]>,
         digits: &[[i16; 64]],
     ) -> Proof<Vec<[[u64; 128]; S1_RANK]>> {
@@ -73,10 +73,9 @@ impl<'a> Cache<'a> {
         {
             return Err(Layout);
         }
+        self.initialized = false;
         let start = if let Some(key) = key {
-            let data = encode(key.iter().flatten().copied());
-            gpu.upload(0, &data);
-            self.initialized = true;
+            gpu.upload_u64(key.as_flattened());
             if let Some((index, len)) = self.next {
                 if self.sources[index].is_some() {
                     return Err(Layout);
@@ -92,6 +91,7 @@ impl<'a> Cache<'a> {
                         written: 0,
                     });
                 } else {
+                    // Retention is optional. An absent source is projected by the host.
                     self.next = None;
                 }
             }
@@ -99,27 +99,17 @@ impl<'a> Cache<'a> {
         } else {
             INPUT
         };
-        let mut packed: Vec<_> = digits
-            .as_flattened()
-            .chunks_exact(2)
-            .map(|v| v[0] as u16 as u32 | ((v[1] as u16 as u32) << 16))
-            .collect();
-        gpu.upload(INPUT, &packed);
-        device::wipe_host(&mut packed);
-        let end = INPUT + packed.len() as u32;
+        let end = gpu.upload_digits(INPUT, digits.as_flattened());
         gpu.begin(start..end, 0..0).map_err(failure)?;
         gpu.stamp(1);
         if let Some((index, len)) = self.next {
-            let d = self.sources[index].as_mut().ok_or(Layout)?;
+            let d = self.sources[index].as_ref().ok_or(Layout)?;
             if d.written + n > len.next_multiple_of(BLOCK) {
                 return Err(Layout);
             }
             gpu.store(&d.storage, (d.written * 32) as u32, INPUT..end);
-            d.written += n;
-            if d.written == len.next_multiple_of(BLOCK) {
-                self.next = None;
-            }
         }
+        let mode = u32::from(gpu.privacy == PrivacyMode::ZkStructuralZeroSkip);
         let blocks = (n / BLOCK) as u32;
         for first in (0..blocks).step_by(TILE as usize) {
             let count = (blocks - first).min(TILE);
@@ -128,17 +118,25 @@ impl<'a> Cache<'a> {
             if first != 0 {
                 gpu.barrier();
             }
-            gpu.dispatch(device::SPECTRUM, &[src, 0, SPECTRUM, 0], BLOCK as u32, count);
+            gpu.dispatch(device::SPECTRUM, &[src, 0, SPECTRUM, 0, mode], BLOCK as u32, count);
             gpu.barrier();
             gpu.dispatch(
                 device::TREE_DOT,
-                &[SPECTRUM, dst, S1_RANK as u32],
+                &[SPECTRUM, dst, S1_RANK as u32, mode],
                 count,
                 S1_RANK as u32,
             );
         }
         let range = OUT..OUT + blocks * S1_RANK as u32 * 256;
         gpu.finish(range.clone()).map_err(failure)?;
+        self.initialized = true;
+        if let Some((index, len)) = self.next {
+            let d = self.sources[index].as_mut().ok_or(Layout)?;
+            d.written += n;
+            if d.written == len.next_multiple_of(BLOCK) {
+                self.next = None;
+            }
+        }
         Ok(gpu
             .read(range)
             .chunks_exact(S1_RANK * 256)
@@ -147,12 +145,17 @@ impl<'a> Cache<'a> {
             })
             .collect())
     }
-    pub fn detach(&mut self, engine: &'a VulkanRdnaEngine) -> Option<Box<dyn W0Contraction + 'a>> {
+    pub fn detach(
+        &mut self,
+        engine: &'a VulkanRdnaEngine,
+        privacy: PrivacyMode,
+    ) -> Option<Box<dyn W0Contraction + 'a>> {
         if self.sources.iter().all(Option::is_none) {
             return None;
         }
         Some(Box::new(Pending {
             engine,
+            privacy,
             cache: std::mem::take(self),
         }))
     }
@@ -160,6 +163,7 @@ impl<'a> Cache<'a> {
 
 struct Pending<'a> {
     engine: &'a VulkanRdnaEngine,
+    privacy: PrivacyMode,
     cache: Cache<'a>,
 }
 
@@ -169,7 +173,7 @@ impl Drop for Pending<'_> {
         if storages.is_empty() {
             return;
         }
-        match Lease::new(&self.engine.gpu) {
+        match Lease::new(&self.engine.gpu, self.privacy) {
             Ok(gpu) => {
                 if let Err(msg) = gpu.release_all(storages) {
                     eprintln!("Vulkan W0 cache could not clear device memory: {msg}");
@@ -184,7 +188,8 @@ impl Drop for Pending<'_> {
 
 impl W0Contraction for Pending<'_> {
     fn contract(mut self: Box<Self>, weights: &[E4; 64]) -> Proof<W0Projection> {
-        let gpu = Lease::new(&self.engine.gpu).map_err(failure)?;
+        let mut gpu = Lease::new(&self.engine.gpu, self.privacy).map_err(failure)?;
+        let mode = u32::from(self.privacy == PrivacyMode::ZkStructuralZeroSkip);
         let result = (|| {
             gpu.upload(0, &encode(weights.iter().flat_map(|v| v.0)));
             let mut result = W0Projection::default();
@@ -206,7 +211,7 @@ impl W0Contraction for Pending<'_> {
                     gpu.stamp(1);
                     gpu.dispatch(
                         device::SPECTRUM,
-                        &[first as u32 * 32, 0, 512, n],
+                        &[first as u32 * 32, 0, 512, n, mode],
                         n.div_ceil(32),
                         1,
                     );
@@ -222,9 +227,7 @@ impl W0Contraction for Pending<'_> {
             Ok(result)
         })();
         gpu.bind(1, None);
-        let released = gpu.release_all(self.cache.take_storages());
-        let out = result?;
-        released.map_err(failure)?;
-        Ok(out)
+        gpu.release_all(self.cache.take_storages()).map_err(failure)?;
+        result
     }
 }

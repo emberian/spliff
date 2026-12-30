@@ -18,8 +18,9 @@ mod sumcheck;
 mod terminal;
 pub use spliff_core::TerminalProfile;
 use spliff_core::{B4Ring, PrivacyMode, Slot8, SrelBundle, TableSpec};
+use zeroize::Zeroizing;
 
-/// Measured hardware traffic & compute telemetry enforced by `roofline_gate`.
+/// Backend-reported traffic estimates and phase timings.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct EngineTelemetry {
     pub device_name: &'static str,
@@ -32,9 +33,9 @@ pub struct EngineTelemetry {
 }
 
 impl EngineTelemetry {
-    /// Rejects juvenile `32x` / `64x` DRAM re-read regressions automatically in `cargo test`.
+    /// Enforce the four-pass budget for reported traffic on witnesses of at least 1 MiB.
     pub fn assert_no_reread_regression(&self) {
-        let min_witness_bytes = (self.total_witness_bits + 7) / 8;
+        let min_witness_bytes = self.total_witness_bits.div_ceil(8);
         if min_witness_bytes >= (1 << 20) && self.estimated_dram_bytes_moved > 0 {
             assert!(
                 self.estimated_dram_bytes_moved <= 4 * min_witness_bytes,
@@ -122,17 +123,6 @@ pub trait FusedTableEngine: Send + Sync {
         Err(ProveError::Unsupported)
     }
 
-    /// Optional B4 digit lookup. Positions in the counts interval are
-    /// public table entries with negated multiplicities as numerators.
-    fn b4_range_tree(
-        &self,
-        _digits: &[i16],
-        _start: usize,
-        _counts: &[i64],
-        _pole: spliff_core::E4,
-    ) -> Result<Box<dyn stage1::RangeTree + '_>, ProveError> {
-        Err(ProveError::Unsupported)
-    }
 
     /// Optional resident standalone backend. Unsupported shapes use the
     /// host implementation. Errors after accepting a proof are propagated.
@@ -219,8 +209,7 @@ pub enum ProveError {
     Sumcheck,
     Response,
     Size,
-    /// No receipt format that masks its transcript can carry this relation at
-    /// this size. See `try_prove_hiding`.
+    /// Reserved for callers handling older proving routes.
     NotHiding,
 }
 
@@ -246,11 +235,8 @@ pub fn try_prove_relation(
 /// standalone zero-replay `SPLF60` receipt verified by `vk.verify(&stmt, &proof)`,
 /// in whichever format fits: direct, direct with links, or folded.
 ///
-/// The profile describes the terminal opening only. Folded receipts carry
-/// deterministic commitments and unmasked linear combinations of the
-/// witness (`VerifierKey::masks_transcript` is false for them), so a
-/// candidate witness can be tested against the receipt. Use
-/// [try_prove_hiding] when the witness must stay private.
+/// The profile selects the terminal opening and the folded root blinding
+/// distribution. Both direct and folded routes mask their sumchecks.
 pub fn try_prove_relation_with_profile(
     engine: &dyn FusedTableEngine,
     srel: &SrelBundle,
@@ -259,7 +245,7 @@ pub fn try_prove_relation_with_profile(
     privacy: PrivacyMode,
     profile: TerminalProfile,
 ) -> Result<Vec<u8>, ProveError> {
-    prove_routed(engine, srel, statement, streams, privacy, profile, false, None)
+    prove_routed(engine, srel, statement, streams, privacy, profile, None)
 }
 
 /// Support for negative tests of the verifier. Runs the ordinary prover on
@@ -281,14 +267,11 @@ pub fn prove_claiming_for_tests(
     profile: TerminalProfile,
 ) -> Result<Vec<u8>, ProveError> {
     let digest = *blake3::hash(claimed).as_bytes();
-    prove_routed(engine, srel, proved, streams, privacy, profile, false, Some(digest))
+    prove_routed(engine, srel, proved, streams, privacy, profile, Some(digest))
 }
 
-/// Prove only in a format whose transcript is masked: a direct receipt
-/// (`columns = 1`). A relation with Shout, Twist, Hotwire or one-hot
-/// links qualifies while its rows and link pads fit that format. Returns
-/// `ProveError::NotHiding` instead of falling back to a folded receipt.
-/// `VerifierKey::verify_hiding` is the matching check on the receiving side.
+/// Prove with transcript masking for direct, PM60 folded and B4 folded
+/// receipts. Use `VerifierKey::verify_hiding` to check the receipt.
 pub fn try_prove_hiding(
     engine: &dyn FusedTableEngine,
     srel: &SrelBundle,
@@ -297,7 +280,7 @@ pub fn try_prove_hiding(
     privacy: PrivacyMode,
     profile: TerminalProfile,
 ) -> Result<Vec<u8>, ProveError> {
-    prove_routed(engine, srel, statement, streams, privacy, profile, true, None)
+    try_prove_relation_with_profile(engine, srel, statement, streams, privacy, profile)
 }
 
 fn prove_routed(
@@ -307,7 +290,6 @@ fn prove_routed(
     streams: &[&dyn TableInputStream],
     privacy: PrivacyMode,
     profile: TerminalProfile,
-    hiding: bool,
     claimed: Option<[u8; 32]>,
 ) -> Result<Vec<u8>, ProveError> {
     if streams.len() != srel.tables.len() || streams.is_empty() || streams.len() > u16::MAX as usize
@@ -323,11 +305,7 @@ fn prove_routed(
     if counts.iter().any(|&c| c == 0) {
         return Err(ProveError::Layout);
     }
-    // Every route that leaves the direct format has an unmasked transcript.
     let fold = || {
-        if hiding {
-            return Err(ProveError::NotHiding);
-        }
         folded::prove_with_width(
             Some(engine),
             &vk,
@@ -341,9 +319,6 @@ fn prove_routed(
         )
     };
     let fold_or_b4 = || {
-        if hiding {
-            return Err(ProveError::NotHiding);
-        }
         if claimed.is_none()
             && engine.accelerated_b4()
             && spliff_verify::b4_folded::eligible(srel, counts[0])
@@ -413,38 +388,33 @@ fn prove_routed(
     {
         return fold_or_b4();
     }
-    let mut x = Vec::with_capacity(sys.coords);
+    let mut x = terminal_buffer(profile, data_rings, rounds);
     for ((t, &stream), &n) in srel.tables.iter().zip(streams).zip(&counts) {
         let width = t.num_wires as usize;
-        if n > limit
+        if width < 2
+            || n > limit
             || x.len() + width * n > limit
             || t.num_hints as usize > limit
             || t.public_ties as usize > width - 2
         {
             return fold_or_b4();
         }
-        let pitch = n.div_ceil(32);
-        let pw = (t.public_ties as usize).div_ceil(32);
-        let mut public = vec![0; pw * n];
-        let mut hints = vec![0; pitch * t.num_hints as usize];
-        stream.fill_batch(0, n, &mut public, &mut hints);
-        for r in 0..n {
-            let p: Vec<_> = (0..t.public_ties as usize)
-                .map(|i| public[r * pw + i / 32] >> (i % 32) & 1 != 0)
-                .collect();
-            let a: Vec<_> = (0..t.num_hints as usize)
-                .map(|i| hints[i * pitch + r / 32] >> (r % 32) & 1 != 0)
-                .collect();
-            let w = t.checked_row(&p, &a).ok_or(ProveError::InvalidRow)?;
-            for bit in w {
-                x.push(i64::from(bit));
-            }
-        }
+        stage1::checked_rows(t, stream, n, |_, row| {
+            x.extend(row.iter().copied().map(i64::from));
+            Ok(())
+        })?;
     }
     match prove_direct(&vk, statement_digest, profile, tables, sys, layout, x) {
         Err(ProveError::Size) => fold_or_b4(),
         res => res,
     }
+}
+
+// Reserve the pad, mask and error blocks before writing any witness data.
+// Growing the allocation later could leave an unwiped copy behind.
+fn terminal_buffer(profile: TerminalProfile, data_rings: usize, rounds: usize) -> Zeroizing<Vec<i64>> {
+    let bank = spliff_verify::sumcheck::bank_width(profile, rounds, false);
+    Zeroizing::new(Vec::with_capacity((data_rings + bank + profile.rank()) * PM60_D))
 }
 
 // The device-backed pair API and ordinary direct proofs commit all rows together.
@@ -455,7 +425,7 @@ fn prove_direct(
     tables: Vec<TableFoldSummary>,
     mut sys: relation::System,
     layout: Option<spliff_verify::links::fold::Layout>,
-    mut x: Vec<i64>,
+    mut x: Zeroizing<Vec<i64>>,
 ) -> Result<Vec<u8>, ProveError> {
     if sys.coords != x.len() {
         return Err(ProveError::Layout);
@@ -505,13 +475,7 @@ fn prove_direct(
         rounds,
         &mut rng,
         reserved,
-    )
-    // Too many pads for this profile: the caller leaves the direct format.
-    .ok_or(if pads > 0 {
-        ProveError::Size
-    } else {
-        ProveError::Response
-    })?;
+    )?;
     proof.root_commitment = commitment.root;
     let mut tr = begin(&proof);
     let prefix = if let Some(l) = layout {
@@ -556,8 +520,7 @@ fn prove_direct(
     }
 }
 
-/// Deterministic shape-only direct receipt byte bound used to choose direct vs.
-/// folded formatting before running the direct prover.
+/// Shape-based estimate for routing. The encoded length is checked separately.
 fn direct_size_upper_bound(
     profile: TerminalProfile,
     tables: usize,
@@ -599,8 +562,8 @@ impl From<&FoldedTableState> for TableFoldSummary {
 }
 
 fn entropy() -> Result<blake3::OutputReader, ProveError> {
-    let mut seed = [0; 32];
-    getrandom::fill(&mut seed).map_err(|_| ProveError::Entropy)?;
+    let mut seed = Zeroizing::new([0; 32]);
+    getrandom::fill(&mut seed[..]).map_err(|_| ProveError::Entropy)?;
     Ok(blake3::Hasher::new_keyed(&seed).finalize_xof())
 }
 
@@ -616,6 +579,13 @@ fn encode(proof: SpliffProof) -> Result<Vec<u8>, ProveError> {
     encode_checked(&proof)
 }
 
+/// Replay panels encode their table index as four little-endian bytes.
+pub fn replay_seed(vk: &[u8; 32], statement_digest: &[u8; 32], table: u16) -> [u8; 32] {
+    let mut h = blake3::Hasher::new_keyed(vk);
+    h.update(statement_digest).update(&u32::from(table).to_le_bytes());
+    *h.finalize().as_bytes()
+}
+
 fn fold_tables(
     engine: &dyn FusedTableEngine,
     vk: &VerifierKey,
@@ -624,7 +594,7 @@ fn fold_tables(
     privacy: PrivacyMode,
 ) -> Result<Vec<FoldedTableState>, ProveError> {
     let srel = &vk.srel;
-    if streams.len() != srel.tables.len() {
+    if streams.len() != srel.tables.len() || streams.is_empty() || streams.len() > u16::MAX as usize {
         return Err(ProveError::Layout);
     }
     let mut states = Vec::with_capacity(streams.len());
@@ -632,14 +602,11 @@ fn fold_tables(
         let width = t.num_wires as usize;
         let rows = stream.total_rows();
         let (pack, k) = spliff_core::b4::layout(width).ok_or(ProveError::Layout)?;
-        if rows == 0 || rows > u64::from(u32::MAX) * (pack * k) as u64 {
+        if rows == 0 || rows.div_ceil(pack as u64) > i32::MAX as u64 / 127 {
             return Err(ProveError::Layout);
         }
-        let mut h = blake3::Hasher::new_keyed(&vk.vk_digest);
-        h.update(statement_digest)
-            .update(&(idx as u32).to_le_bytes());
-        let state =
-            engine.prove_table_fused(idx as u16, t, stream, h.finalize().as_bytes(), privacy);
+        let seed = replay_seed(&vk.vk_digest, statement_digest, idx as u16);
+        let state = engine.prove_table_fused(idx as u16, t, stream, &seed, privacy);
         state.telemetry.assert_no_reread_regression();
         if state.table_idx as usize != idx
             || state.active_rows != rows

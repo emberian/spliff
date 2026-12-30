@@ -1,9 +1,9 @@
 //! Shared-column B4 tiling. All engines receive the same packed bits and
 //! globally indexed key slice. A tile ending in a partial ring is zero padded.
-use crate::{b4, CpuEngine};
+use crate::{b4, CpuEngine, Scratch};
 use spliff_core::{
-    b4::{OneHotPlan, IMAGE, PRIMES},
-    B4Ring, OneHotChunkSpec, TableSpec,
+    b4::{IMAGE, PRIMES},
+    B4Ring, OneHotChunkSpec, PrivacyMode, TableSpec,
 };
 use spliff_prover::ProveError;
 
@@ -14,19 +14,44 @@ pub struct Tile<'a> {
     pub spec: TableSpec,
 }
 
+impl zeroize::Zeroize for Tile<'_> {
+    fn zeroize(&mut self) {
+        crate::wipe(&mut self.w);
+    }
+}
+
 pub fn commit(
     columns: &[Vec<u8>],
     chunks: &[OneHotChunkSpec],
     run: impl FnMut(&Tile<'_>) -> Result<Vec<u32>, ProveError>,
 ) -> Result<Vec<u32>, ProveError> {
+    commit_with_privacy(columns, chunks, PrivacyMode::default(), run)
+}
+
+pub fn commit_with_privacy(
+    columns: &[Vec<u8>],
+    chunks: &[OneHotChunkSpec],
+    privacy: PrivacyMode,
+    run: impl FnMut(&Tile<'_>) -> Result<Vec<u32>, ProveError>,
+) -> Result<Vec<u32>, ProveError> {
     let (words, width) = spliff_prover::stage1::pack_binary(columns)?;
-    commit_packed(&words, width, chunks, run)
+    commit_packed_with_privacy(&Scratch(words, privacy), width, chunks, privacy, run)
 }
 
 pub fn commit_packed(
     columns: &[Vec<u64>],
     width: usize,
     chunks: &[OneHotChunkSpec],
+    run: impl FnMut(&Tile<'_>) -> Result<Vec<u32>, ProveError>,
+) -> Result<Vec<u32>, ProveError> {
+    commit_packed_with_privacy(columns, width, chunks, PrivacyMode::default(), run)
+}
+
+pub fn commit_packed_with_privacy(
+    columns: &[Vec<u64>],
+    width: usize,
+    chunks: &[OneHotChunkSpec],
+    privacy: PrivacyMode,
     mut run: impl FnMut(&Tile<'_>) -> Result<Vec<u32>, ProveError>,
 ) -> Result<Vec<u32>, ProveError> {
     if width == 0
@@ -48,6 +73,15 @@ pub fn commit_packed(
         if b >= width || n > width - b {
             return Err(ProveError::Layout);
         }
+        // The global matrix includes padded rows. Check the entire chunk
+        // even when two different tiles will commit its halves.
+        let mut invalid = false;
+        for column in columns {
+            invalid |= b4::selector_weight::<64>(b, n, |i| column[i]) > 1;
+        }
+        if invalid {
+            return Err(ProveError::InvalidRow);
+        }
         // Chunks crossing a tile boundary stay dense on both sides.
         if n <= 65536 - b % 65536 {
             by_tile[b / 65536].push(OneHotChunkSpec {
@@ -61,7 +95,7 @@ pub fn commit_packed(
         .enumerate()
     {
         let start = i * 65536;
-        let end = (start + 65536).min(width);
+        let end = start.saturating_add(65536).min(width);
         let stride = (keys.len() / spliff_core::field::B4_RANK) * 8;
         let mut w = vec![0; stride * columns.len()];
         for (dst, c) in w.chunks_exact_mut(stride).zip(columns) {
@@ -78,12 +112,16 @@ pub fn commit_packed(
             constraints: vec![],
             forward_schedule: vec![],
         };
-        let part = run(&Tile {
-            w,
-            stride,
-            key: &keys,
-            spec,
-        })?;
+        let tile = Scratch(
+            Tile {
+                w,
+                stride,
+                key: &keys,
+                spec,
+            },
+            privacy,
+        );
+        let part = run(&tile)?;
         if part.len() != images.len() {
             return Err(ProveError::Layout);
         }
@@ -101,11 +139,14 @@ pub fn commit_packed(
 
 impl CpuEngine {
     pub fn commit_tile(&self, t: &Tile<'_>) -> Vec<u32> {
+        b4::check_selectors(&t.spec, &t.w, t.stride, 1, None);
+        self.commit_validated_tile(t, PrivacyMode::default())
+    }
+
+    pub(super) fn commit_validated_tile(&self, t: &Tile<'_>, privacy: PrivacyMode) -> Vec<u32> {
         use rayon::prelude::*;
-        let hot = OneHotPlan::new(&t.spec, 1);
-        if !hot.chunks.is_empty() {
-            let _ = b4::Selectors::new(&t.w, &hot);
-        }
+        assert!(t.stride > 0 && t.stride.is_multiple_of(8) && t.w.len().is_multiple_of(t.stride));
+        assert_eq!(t.key.len(), t.stride / 8 * spliff_core::field::B4_RANK);
         let plan = b4::Plan::new(t.key);
         let active: Vec<_> = (0..(t.stride / 8) as u32).collect();
         let cols = t.w.len() / t.stride;
@@ -115,7 +156,7 @@ impl CpuEngine {
             .zip(t.w.par_chunks(BATCH * t.stride))
             .for_each(|(dst, w_chunk)| {
                 crate::pin_current_rayon_worker();
-                let cm = plan.commit(self.isa, w_chunk, t.stride, &active);
+                let cm = plan.commit_with_privacy(self.isa, w_chunk, t.stride, &active, privacy);
                 for (slot, c) in dst.chunks_exact_mut(512).zip(cm) {
                     slot[..256].copy_from_slice(&c.p1);
                     slot[256..].copy_from_slice(&c.p2);
@@ -131,6 +172,7 @@ pub(super) fn packed(
     engine: &CpuEngine,
     fl: &spliff_prover::stage1::FoldedLayout,
     words: &[u64],
+    privacy: PrivacyMode,
 ) -> Result<Vec<u32>, ProveError> {
     use rayon::prelude::*;
     use spliff_core::field::B4_RANK;
@@ -142,16 +184,29 @@ pub(super) fn packed(
         return Err(ProveError::Layout);
     };
     let (wr, pack, panels) = (*wr, *pack, *panels);
-    if wr == 0 || pack == 0 || fl.k == 0 || words.len() != panels * fl.k * wr {
+    if wr == 0
+        || pack == 0
+        || fl.k == 0
+        || panels == 0
+        || pack > panels.checked_next_power_of_two().ok_or(ProveError::Size)?
+        || panels.checked_mul(fl.k).and_then(|n| n.checked_mul(wr)) != Some(words.len())
+    {
         return Err(ProveError::Layout);
     }
     let blocks = wr.div_ceil(4);
+    let rings = blocks.checked_mul(pack).ok_or(ProveError::Size)?;
     let rank = spliff_core::field::b4_rank_for_k(fl.k);
     let image_words = spliff_core::b4::image_words(rank);
-    let mut images = vec![0u32; panels.div_ceil(pack) * fl.k * image_words];
+    let size = panels.div_ceil(pack)
+        .checked_mul(fl.k)
+        .and_then(|n| n.checked_mul(image_words))
+        .ok_or(ProveError::Size)?;
+    let mut images = Vec::new();
+    images.try_reserve_exact(size).map_err(|_| ProveError::Size)?;
+    images.resize(size, 0u32);
     const TILE: usize = 128;
-    const BATCH: usize = 32;
-    for (b, key) in spliff_core::b4::key_tiles(blocks * pack, TILE).enumerate() {
+    const BATCH: usize = 8;
+    for (b, key) in spliff_core::b4::key_tiles(rings, TILE).enumerate() {
         let plan = b4::Plan::for_rank(&key, rank);
         let len = key.len() / B4_RANK;
         let active: Vec<_> = (0..len as u32).collect();
@@ -159,36 +214,46 @@ pub(super) fn packed(
         images
             .par_chunks_mut(BATCH * image_words)
             .enumerate()
-            .for_each(|(batch, dst)| {
-                let mut packed = vec![0u32; dst.len() / image_words * stride];
-                for (a, col) in packed.chunks_exact_mut(stride).enumerate() {
-                    let u = batch * BATCH + a;
-                    for (r, ring) in col.chunks_exact_mut(8).enumerate() {
-                        let block = b * TILE + r;
-                        let panel = u / fl.k * pack + block / blocks;
-                        let first = block % blocks * 4;
-                        let start = (panel * fl.k + u % fl.k) * wr + first;
-                        if panel < panels {
-                            for (pair, &word) in
-                                ring.chunks_exact_mut(2).zip(&words[start..][..wr - first])
-                            {
+            .for_each_init(
+                || (Scratch(vec![0u32; BATCH * stride], privacy), Vec::new()),
+                |(buffer, part), (batch, dst)| {
+                    crate::pin_current_rayon_worker();
+                    let packed = &mut buffer[..dst.len() / image_words * stride];
+                    for (a, col) in packed.chunks_exact_mut(stride).enumerate() {
+                        let u = batch * BATCH + a;
+                        let mut panel = u / fl.k * pack + b * TILE / blocks;
+                        let mut offset = b * TILE % blocks;
+                        let mut rest = col;
+                        // Copy a contiguous span up to the next panel or tile
+                        // boundary. Only the final ring of a row needs padding.
+                        while !rest.is_empty() && panel < panels {
+                            let take = (blocks - offset).min(rest.len() / 8);
+                            let (span, tail) = rest.split_at_mut(take * 8);
+                            let start = (panel * fl.k + u % fl.k) * wr + offset * 4;
+                            let n = (wr - offset * 4).min(take * 4);
+                            for (pair, &word) in span.chunks_exact_mut(2).zip(&words[start..start + n]) {
                                 pair.copy_from_slice(&[word as u32, (word >> 32) as u32]);
+                            }
+                            span[n * 2..].fill(0);
+                            rest = tail;
+                            offset = 0;
+                            panel += 1;
+                        }
+                        rest.fill(0);
+                    }
+                    plan.commit_into(engine.isa, packed, stride, &active, part, privacy);
+                    for (row, cm) in dst.chunks_exact_mut(512).zip(part.iter()) {
+                        for ((chunk, coeff), p) in
+                            row.chunks_exact_mut(256).zip([&cm.p1, &cm.p2]).zip(PRIMES)
+                        {
+                            for (v, &x) in chunk.iter_mut().zip(coeff) {
+                                let sum = *v + x;
+                                *v = sum.min(sum.wrapping_sub(p));
                             }
                         }
                     }
-                }
-                let part = plan.commit(engine.isa, &packed, stride, &active);
-                for (row, cm) in dst.chunks_exact_mut(512).zip(part) {
-                    for ((chunk, coeff), p) in
-                        row.chunks_exact_mut(256).zip([cm.p1, cm.p2]).zip(PRIMES)
-                    {
-                        for (v, x) in chunk.iter_mut().zip(coeff) {
-                            let sum = *v + x;
-                            *v = sum.min(sum.wrapping_sub(p));
-                        }
-                    }
-                }
-            });
+                },
+            );
     }
     Ok(images)
 }

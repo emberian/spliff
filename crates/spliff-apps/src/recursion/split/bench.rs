@@ -112,7 +112,7 @@ fn fixtures() -> Result<()> {
         &w.srel,
         &w.statement,
         &w.streams(),
-        PrivacyMode::ZkConstantTime,
+        PrivacyMode::default(),
         PROFILE,
     )
     .map_err(|e| format!("direct proof failed ({e:?})"))?;

@@ -3,9 +3,107 @@ mod standalone;
 use spliff_core::{srel::SparseRow, B4Ring, BitSliceOp::*, B4_P1, B4_P2};
 
 #[test]
+fn staged_inputs_match_compact_planes() {
+    const HEIGHT: usize = 128;
+    const N: usize = HEIGHT + 35;
+    for ties in [0usize, 1, 4, 5, 32, 35, 63, 256] {
+        let spec = TableSpec {
+            name: "staging".into(),
+            num_wires: ties as u32 + 7,
+            num_hints: 5,
+            public_ties: ties as u32,
+            forward_schedule: vec![],
+            onehot_chunks: vec![],
+            constraints: vec![],
+        };
+        let stream = FixtureRows(&spec, N as u64);
+        let pitch = ties.div_ceil(32);
+        let mut public = vec![0; pitch * N];
+        stream.fill_batch(0, N, &mut public, &mut vec![0; 5 * N.div_ceil(32)]);
+        let mut statement = vec![0u8; (3 + ties * N).div_ceil(8)];
+        for r in 0..N {
+            for i in 0..ties {
+                let bit = public[r * pitch + i / 32] >> (i % 32) & 1;
+                let pos = 3 + r * ties + i;
+                statement[pos / 8] |= (bit as u8) << (pos % 8);
+            }
+        }
+        let stride = HEIGHT / 32;
+        let words = stride * (ties + 5);
+        let fill = |dst: &mut [u32], bytes: &[u8], compiled, parallel| {
+            trace::Inputs {
+                spec: &spec,
+                stream: &stream,
+                start: 0,
+                rows: N,
+                statement: Some((bytes, 3)),
+            }
+            .fill(dst, HEIGHT, compiled, parallel)
+        };
+        let mut dst = vec![0; words * 2];
+        fill(&mut dst, &statement, false, true).unwrap();
+        for (i, panel) in dst.chunks_exact(words).enumerate() {
+            let start = i * HEIGHT;
+            let n = HEIGHT.min(N - start);
+            let reference = spliff_cpu::panel::inputs(&spec, &stream, start as u64, n);
+            for (got, want) in panel
+                .chunks_exact(stride)
+                .zip(reference.chunks_exact(n.div_ceil(32)))
+            {
+                assert_eq!(&got[..want.len()], want);
+                assert!(got[want.len()..].iter().all(|&x| x == 0));
+            }
+        }
+        if ties == 256 {
+            let mut direct = vec![0; words * 2];
+            fill(&mut direct, &statement, true, false).unwrap();
+            for (i, panel) in direct.chunks_exact(words).enumerate() {
+                let src = &public[i * HEIGHT * pitch..];
+                let n = src.len().min(HEIGHT * pitch);
+                assert_eq!(&panel[..n], &src[..n]);
+                assert!(panel[n..ties * stride].iter().all(|&x| x == 0));
+                let expected = &dst[i * words + ties * stride..(i + 1) * words];
+                assert_eq!(&panel[ties * stride..], expected);
+            }
+        }
+        if ties != 0 {
+            statement[0] ^= 1 << 3;
+            dst.fill(0);
+            assert!(matches!(
+                fill(&mut dst, &statement, false, false),
+                Err(spliff_prover::ProveError::InvalidRow)
+            ));
+        }
+    }
+}
+
+#[test]
+fn schedule_reuses_hint_destinations_and_checks_constraints() {
+    let mut t = TableSpec {
+        name: "reuse".into(),
+        num_wires: 4,
+        num_hints: 1,
+        public_ties: 1,
+        forward_schedule: vec![
+            Hint { dst: 3, hint_idx: 0 },
+            Not { dst: 3, a: 3 },
+            Hint { dst: 3, hint_idx: 0 },
+        ],
+        onehot_chunks: vec![],
+        constraints: vec![],
+    };
+    assert!(t.check_schedule());
+    assert!(Program::new(&t).is_ok());
+    t.constraints.push(SparseRow::affine_bit(vec![(4, 1)]));
+    assert!(Program::new(&t).is_err());
+    t.forward_schedule.push(Not { dst: 2, a: 3 });
+    assert!(schedule(&t).is_err());
+}
+
+#[test]
 #[ignore = "requires Vulkan 1.3 wave32 hardware"]
 fn packed_panel() {
-    let gpu = device::Gpu::open(0).expect("Vulkan device");
+    let mut gpu = device::Gpu::open(0).expect("Vulkan device");
     let mut ops: Vec<_> = (0..260)
         .map(|hint_idx| Hint {
             dst: 2 + hint_idx,
@@ -72,16 +170,16 @@ fn packed_panel() {
         }
         let hints: Vec<_> = (0..520).map(|_| rand()).collect();
         let alpha: Vec<_> = (0..n).map(|_| (rand() >> 24) as i8).collect();
+        plan.inputs(&mut gpu, 1).copy_from_slice(&hints);
         let (ms, out) = plan
             .run(
-                &gpu,
-                &hints,
+                &mut gpu,
                 &[(n as u32, beta)],
                 n == 64,
                 panel::Binding::Fixed(&alpha),
             )
             .unwrap();
-        eprintln!("{} {n} columns trace, reduce, copy (ms) {ms:?}", gpu.name);
+        eprintln!("{n} columns trace, reduce, copy (ms) {ms:?}");
         let mut w = [[0i32; 268]; 64];
         for i in 0..n {
             let a = &mut w[i];
@@ -100,7 +198,7 @@ fn packed_panel() {
                 z[j] += a[j] * alpha[i] as i32 * beta;
             }
         }
-        let (got, cm) = panel::unpack(&out, 268);
+        let (got, cm) = panel::unpack(out, 268);
         assert_eq!(got, z);
         let gram = &out[268 + spliff_core::b4::IMAGE..];
         for i in 0..64 {
@@ -396,11 +494,14 @@ fn shared_columns_and_affine_gather() {
     let run = |e: &dyn FusedTableEngine| e.prove_table_fused(0, &t, &Rows, &[42; 32], mode);
     let trace = |e: &dyn FusedTableEngine| {
         let mut bits = Vec::new();
-        e.trace_table(&t, &Rows, mode, &mut |_, _, words| {
+        let mut sizes = Vec::new();
+        e.trace_table(&t, &Rows, mode, &mut |n, _, words| {
+            sizes.push(n);
             bits.extend_from_slice(words);
             Ok(())
         })
         .unwrap();
+        assert_eq!(sizes, [8192, 1]);
         bits
     };
     assert!(trace(&cpu) == trace(&gpu));
@@ -425,6 +526,66 @@ fn shared_columns_and_affine_gather() {
     assert!(gpu
         .commit_binary(&malformed, &t.onehot_chunks, mode)
         .is_err());
+}
+
+#[test]
+#[ignore = "requires Vulkan hardware"]
+fn replay_checks_whole_selectors_and_padding() {
+    struct Row(u32);
+    impl TableInputStream for Row {
+        fn total_rows(&self) -> u64 {
+            1
+        }
+        fn fill_batch(&self, _: u64, _: usize, _: &mut [u32], hints: &mut [u32]) {
+            hints[0] = self.0 & 1;
+            hints[1] = self.0 >> 1;
+        }
+    }
+    let t = TableSpec {
+        name: "wide-selector".into(),
+        num_wires: 16386,
+        public_ties: 0,
+        num_hints: 2,
+        onehot_chunks: vec![spliff_core::OneHotChunkSpec { base_wire: 2, log_width: 14 }],
+        constraints: vec![],
+        forward_schedule: vec![
+            Hint { dst: 2, hint_idx: 0 },
+            Hint { dst: 16385, hint_idx: 1 },
+        ],
+    };
+    let gpu = VulkanRdnaEngine::try_new().unwrap();
+    for bits in 0u32..4 {
+        let result = gpu.try_prove_table(0, &t, &Row(bits), &[9; 32], PrivacyMode::ZkConstantTime);
+        assert_eq!(result.is_ok(), bits.count_ones() == 1);
+    }
+}
+
+#[test]
+#[ignore = "requires Vulkan hardware"]
+fn packed_hint_steps_match_cpu() {
+    let gpu = VulkanRdnaEngine::try_new().unwrap();
+    for pack in [2, 4, 8, 16] {
+        let t = TableSpec {
+            name: "packed-hints".into(),
+            num_wires: 65536 / pack,
+            public_ties: 0,
+            num_hints: 3,
+            onehot_chunks: vec![],
+            constraints: vec![],
+            forward_schedule: (0..3).map(|i| Hint { dst: 2 + i, hint_idx: i }).collect(),
+        };
+        let stream = FixtureRows(&t, u64::from(37 * pack + 1));
+        let trace = |engine: &dyn FusedTableEngine| {
+            let mut out = Vec::new();
+            engine.trace_table(&t, &stream, PrivacyMode::ZkConstantTime, &mut |_, p, words| {
+                assert_eq!(p, pack as usize);
+                out.extend_from_slice(words);
+                Ok(())
+            }).unwrap();
+            out
+        };
+        assert!(trace(&gpu) == trace(&spliff_cpu::CpuEngine::scalar()));
+    }
 }
 
 fn fixture(name: &str) -> spliff_core::SrelBundle {

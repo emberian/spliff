@@ -1,5 +1,5 @@
-//! Keep only live source rows. C uses signed i16 planes and Z needs
-//! two signed bytes per value, with a zero suffix in the last word.
+//! Keep only live source rows. Z uses one i16 or two i8 planes per
+//! response, with a zero suffix in the last word.
 //! Layout padding outside live rectangles stays implicit.
 use super::*;
 
@@ -51,44 +51,78 @@ pub(super) fn c_ring(fl: &FoldedLayout, images: &[Vec<Image>], i: usize) -> [i32
     [0; PM60_D]
 }
 
-type ZRing = [[i8; PM60_D]; 2 * TAU];
+type Single = [[i16; PM60_D]; TAU];
+type Split = [[i8; PM60_D]; 2 * TAU];
+
+pub(super) enum Planes<A, B> {
+    Single(A),
+    Split(B),
+}
 
 pub(super) struct ZDigits {
     words: usize,
-    rings: Vec<ZRing>,
+    rings: Planes<Zeroizing<Vec<Single>>, Zeroizing<Vec<Split>>>,
 }
 
 impl ZDigits {
-    pub fn new(z: &[Row], nw: usize) -> Option<Self> {
+    pub fn new(z: &[Row], nw: usize, digits: usize) -> Option<Self> {
+        if nw == 0 || !z.len().is_multiple_of(nw) {
+            return None;
+        }
         let words = nw.div_ceil(PM60_D);
         let count = (z.len() / nw).checked_mul(words)?;
-        let mut rings = vec![[[0; PM60_D]; 2 * TAU]; count];
-        rings
-            .par_iter_mut()
-            .enumerate()
-            .try_for_each(|(i, ring)| {
-                let p = i / words;
-                let start = p * nw + i % words * PM60_D;
-                for (c, row) in z[start..(start + PM60_D).min((p + 1) * nw)]
-                    .iter()
-                    .enumerate()
-                {
-                    for (pair, &value) in ring.as_chunks_mut::<2>().0.iter_mut().zip(row) {
-                        let [lo, hi] = decomp_z_181(value)?;
-                        pair[0][c] = lo as i8;
-                        pair[1][c] = hi as i8;
+        let rows = |i: usize| {
+            let p = i / words;
+            let start = p * nw + i % words * PM60_D;
+            z[start..(start + PM60_D).min((p + 1) * nw)]
+                .iter()
+                .enumerate()
+        };
+        let rings = match digits {
+            1 => {
+                let mut rings = Zeroizing::new(vec![[[0i16; PM60_D]; TAU]; count]);
+                rings.par_iter_mut().enumerate().try_for_each(|(i, ring)| {
+                    for (c, row) in rows(i) {
+                        for (plane, &value) in ring.iter_mut().zip(row) {
+                            // Even the largest supported single-plane fold fits.
+                            if value.unsigned_abs() > 128 * 127 {
+                                return None;
+                            }
+                            plane[c] = value;
+                        }
                     }
-                }
-                Some(())
-            })?;
+                    Some(())
+                })?;
+                Planes::Single(rings)
+            }
+            2 => {
+                let mut rings = Zeroizing::new(vec![[[0i8; PM60_D]; 2 * TAU]; count]);
+                rings.par_iter_mut().enumerate().try_for_each(|(i, ring)| {
+                    for (c, row) in rows(i) {
+                        for (pair, &value) in ring.as_chunks_mut::<2>().0.iter_mut().zip(row) {
+                            let [lo, hi] = decomp_z_181(value)?;
+                            pair[0][c] = lo as i8;
+                            pair[1][c] = hi as i8;
+                        }
+                    }
+                    Some(())
+                })?;
+                Planes::Split(rings)
+            }
+            _ => return None,
+        };
         Some(Self { words, rings })
     }
 
-    pub fn ring(&self, panel: usize, word: usize) -> Option<&ZRing> {
+    pub fn ring(&self, panel: usize, word: usize) -> Option<Planes<&Single, &Split>> {
         if word >= self.words {
             return None;
         }
-        self.rings.get(panel * self.words + word)
+        let i = panel.checked_mul(self.words)?.checked_add(word)?;
+        match &self.rings {
+            Planes::Single(v) => v.get(i).map(Planes::Single),
+            Planes::Split(v) => v.get(i).map(Planes::Split),
+        }
     }
 }
 
@@ -101,7 +135,11 @@ pub(super) fn z_ring(fl: &FoldedLayout, z: &[ZDigits], i: usize) -> [i32; PM60_D
         let row = rel / fl.w_pad_rings[t];
         let p = row % fl.p_pad[t];
         if let Some(ring) = z[t].ring(p, rel % fl.w_pad_rings[t]) {
-            return ring[row / fl.p_pad[t]].map(i32::from);
+            let d = row / fl.p_pad[t];
+            return match ring {
+                Planes::Single(v) => v[d].map(i32::from),
+                Planes::Split(v) => v[d].map(i32::from),
+            };
         }
         break;
     }
@@ -116,19 +154,33 @@ mod tests {
     fn signed_digits_reject_overflow_and_pad_only_missing_wires() {
         let nw = 65;
         let mut z = vec![[0; TAU]; 2 * nw];
-        z[0][0] = -16380;
-        z[nw * 2 - 1][TAU - 1] = 16380;
-        let digits = ZDigits::new(&z, nw).unwrap();
-        assert_eq!(digits.ring(0, 0).unwrap()[0][0], -90);
-        assert_eq!(digits.ring(0, 0).unwrap()[1][0], -90);
-        let last = digits.ring(1, 1).unwrap();
-        assert_eq!(last[2 * TAU - 1][0], 90);
-        assert!(last.iter().all(|r| r[1..].iter().all(|&v| v == 0)));
-        assert!(digits.ring(0, 2).is_none());
-        assert!(digits.ring(2, 0).is_none());
-        for bad in [-16381, 16381] {
-            z[nw][1] = bad;
-            assert!(ZDigits::new(&z, nw).is_none());
+        assert!(ZDigits::new(&z, 0, 1).is_none());
+        assert!(ZDigits::new(&z[1..], nw, 2).is_none());
+        for (n, limit) in [(1, 16256), (2, 16380)] {
+            z[0][0] = -limit;
+            z[nw * 2 - 1][TAU - 1] = limit;
+            let digits = ZDigits::new(&z, nw, n).unwrap();
+            match (digits.ring(0, 0).unwrap(), digits.ring(1, 1).unwrap()) {
+                (Planes::Single(a), Planes::Single(b)) => {
+                    assert_eq!(a[0][0], -limit);
+                    assert_eq!(b[TAU - 1][0], limit);
+                    assert!(b.iter().all(|r| r[1..].iter().all(|&v| v == 0)));
+                }
+                (Planes::Split(a), Planes::Split(b)) => {
+                    assert_eq!([a[0][0], a[1][0]], [-90, -90]);
+                    assert_eq!(b[2 * TAU - 1][0], 90);
+                    assert!(b.iter().all(|r| r[1..].iter().all(|&v| v == 0)));
+                }
+                _ => unreachable!(),
+            }
+            assert!(digits.ring(0, 2).is_none());
+            assert!(digits.ring(2, 0).is_none());
+            assert!(digits.ring(usize::MAX, 0).is_none());
+            for bad in [-limit - 1, limit + 1] {
+                z[nw][1] = bad;
+                assert!(ZDigits::new(&z, nw, n).is_none());
+            }
+            z[nw][1] = 0;
         }
     }
 }

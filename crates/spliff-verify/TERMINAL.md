@@ -121,7 +121,8 @@ of a pair enter the same root before the verifier draws the matrix challenges.
 The transcript binds the key, statement, profile, column tag, table
 summaries and roots. Terminal roots use 42-bit bin indices, dropping
 18 low bits in coefficient order. The separate PCS roots in the folded
-format use 32-bit indices. Ordinary field elements use canonical 60-bit
+format use 32-bit indices for trees and pairs of words (32 and 20 bits)
+for the last column fold. Ordinary field elements use canonical 60-bit
 packing.
 
 Every profile uses the same **32-byte lift**. The nonce digest supplies

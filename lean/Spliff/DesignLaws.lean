@@ -1,4 +1,5 @@
 import Spliff.UnifiedProtocol
+import Spliff.Srel.Weighted
 import PositiveConeGram.Falsifiers
 
 /-!
@@ -217,8 +218,7 @@ any column count `K ≤ 1024`, and any fold alphabet bound `B_alpha ≤ 127`:
    `|(O_r Z - U_r (1ᵀ α))| ≤ (2^w + 1) * K * B_alpha < P60 / 2` — **strictly independent
    of `N`**, so congruence modulo `P60` lifts unconditionally to exact equality over `ℤ`.
 2. In the flat `d = 1` `(V8)` regime (`w ≤ 8`), `2^w ≤ 256` fits in a single `B4` ring
-   (`B4_N = 256`), requires `0` `Slot8` sumcheck rounds (vs. `w + logN` rounds and
-   `128 * (w + logN)` wire bytes for `d ≥ 2` Shout), and leaves `> 35` bits of linear
+   (`B4_N = 256`). The arithmetic bound at `K = 256` leaves `> 35` bits of linear
    headroom (`(2^w + 1) * 256 * 127 < 2^24 < P60 / 2`). -/
 theorem v8_row_independent_headroom_vs_v7_row_ceiling
     (M K w : Nat) (B_alpha : Nat)
@@ -1360,14 +1360,45 @@ theorem tooth13_rademacher_tensor_mod2_blindspot :
     rw [hmul, Int.mul_emod, hinv, ← Int.mul_emod, Int.mul_one]
     rfl
 
-/- The PCS-specific results live with their proofs and axiom checks
-in `Spliff.PcsSoundness`. In particular `two_col_hop_three_fork_nowrap_blowup`
-concerns the retired two-column hop. -/
+/-- In the v0.3.0 SREL codec opcode 6 packs a population count of
+1..31 inputs. The maximal 15- and 31-input groups each use one integer
+row with no AND constraint. The largest shift is also the exponent
+of the fourth balanced digit of a 60-bit Gram entry stored in a u64.
+The prover admits entries below P60 / 2. Recomposition works for the
+entire 60-bit range. -/
+def V03IntegerLayout : Prop :=
+  V03.gramDigits = 4 ∧ Srel.Weighted.MAX_SHIFT = 45 ∧
+  Srel.Weighted.MAX_SHIFT = 15 * (V03.gramDigits - 1) ∧
+  Srel.popcountWidth 15 = 4 ∧ Srel.popcountWidth 31 = 5 ∧
+  (∀ dst xs, Srel.Write.op (.popCount dst xs) = (do
+    guard (0 < xs.size && xs.size ≤ 31)
+    Srel.Write.byte 6
+    Srel.Write.byte xs.size.toUInt8
+    Srel.Write.u32 dst
+    Srel.Write.putList Srel.Write.u32 xs.toList)) ∧
+  (∀ xs ys : List Bool, 1 ≤ xs.length ∧ xs.length ≤ 31 →
+    ys.length = Srel.popcountWidth xs.length →
+    (ys = Srel.popcountForward xs ↔
+      ((xs.map Bool.toNat).sum : Int) - (Srel.countValue ys : Int) = 0)) ∧
+  (∀ g : UInt64, g.toNat < P60 / 2 → g.toNat < 2^60) ∧
+  (∀ g : UInt64, g.toNat < 2^60 →
+    let x := (g.toNat : Int)
+    x = x % 32768 - 16384 + 32768 * ((x / 32768) % 32768 - 16384) +
+      1073741824 * ((x / 1073741824) % 32768 - 16384) +
+      35184372088832 * ((x / 35184372088832) % 32768 - 16384) +
+      16384*(1 + 32768 + 1073741824 + 35184372088832))
+
+theorem spliff_v03_integer_layout : V03IntegerLayout := by
+  refine ⟨rfl, rfl, rfl, rfl, rfl, fun _ _ => rfl, Srel.popcount_forward_iff_matrix, ?_, ?_⟩
+  · intro g hg; unfold P60 at hg; omega
+  intro g hg
+  exact gram_four_digits g.toNat (by omega)
 
 end Spliff.DesignLaws
 
 open PositiveConeGram.AxiomAudit in
 #assert_std_axioms
+  Spliff.DesignLaws.spliff_v03_integer_layout
   Spliff.DesignLaws.cone_monotone_composition_iff
   Spliff.DesignLaws.tooth8_finite_char_defect_and_onehot_collapse
   Spliff.DesignLaws.v8_row_independent_headroom_vs_v7_row_ceiling

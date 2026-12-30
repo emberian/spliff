@@ -129,10 +129,17 @@ impl Products {
         }
     }
 
-    pub fn write(&self, src: &[u8], columns: &mut [i64], hints: &mut Row<'_>) {
+    pub fn write(
+        &self,
+        src: &[u8],
+        columns: &mut [i64],
+        hints: &mut Row<'_>,
+        values: &mut Vec<[u64; 2]>,
+    ) {
         let (a, b) = src.split_at(src.len() / 2);
         let digit = |x: &[u8]| x.iter().rev().fold(0u64, |v, &b| (v << 8) | u64::from(b));
-        let mut values = Vec::with_capacity(a.len().div_ceil(3) + self.sums.len());
+        values.clear();
+        values.reserve(a.len().div_ceil(3) + self.sums.len());
         for (x, y) in a.chunks(3).zip(b.chunks(3)) {
             values.push([digit(x), digit(y)]);
         }

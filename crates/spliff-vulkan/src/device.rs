@@ -1,8 +1,9 @@
 //! One queue, one command pool, one arena. The enclosing mutex serializes submissions.
 //! All offsets exposed to the kernels and callers are in u32 words.
 use ash::{vk, Device, Entry, Instance};
+use spliff_core::PrivacyMode;
 use std::sync::{Mutex, MutexGuard};
-use std::{ffi::CStr, io::Cursor, ops::Range, slice};
+use std::{cell::Cell, ffi::CStr, io::Cursor, ops::Range, slice};
 
 include!(concat!(env!("OUT_DIR"), "/shaders.rs"));
 
@@ -60,10 +61,13 @@ pub struct Gpu {
     pub int64: bool,
     staging: Buffer,
     mapped: Mapped,
+    staging_end: Cell<u32>,
+    arena_dirty: Cell<bool>,
+    pub privacy: PrivacyMode,
 }
 
 // SAFETY: host-coherent memory has no thread affinity. The engine mutex
-// protects both the host mapping and the single queue. No references escape.
+// protects the mapping and the queue. Mapped slices borrow the GPU exclusively.
 struct Mapped(*mut u32);
 unsafe impl Send for Mapped {}
 
@@ -121,6 +125,11 @@ impl std::ops::Deref for Lease<'_> {
         &self.0
     }
 }
+impl std::ops::DerefMut for Lease<'_> {
+    fn deref_mut(&mut self) -> &mut Gpu {
+        &mut self.0
+    }
+}
 
 pub struct Storage<'a> {
     buffer: Buffer,
@@ -140,8 +149,14 @@ impl Drop for Storage<'_> {
 }
 
 impl<'a> Lease<'a> {
-    pub fn new(gpu: &'a Mutex<Gpu>) -> Result<Self> {
-        Ok(Self(gpu.lock().unwrap_or_else(|e| e.into_inner())))
+    pub fn new(gpu: &'a Mutex<Gpu>, privacy: PrivacyMode) -> Result<Self> {
+        let mut guard = gpu.lock().unwrap_or_else(|e| e.into_inner());
+        // A failed drop-time wipe leaves the arena dirty. Retry before reuse.
+        if guard.arena_dirty.get() {
+            guard.scrub()?;
+        }
+        guard.privacy = privacy;
+        Ok(Self(guard))
     }
     pub fn alloc(&self, words: usize) -> Result<Storage<'a>> {
         if words == 0 || words > (self.max_storage / 4) as usize {
@@ -164,15 +179,16 @@ impl<'a> Lease<'a> {
         Ok(s)
     }
     pub fn release(&self, storage: Storage<'a>) -> Result<()> {
-        let status = self.fill_zero(storage.buffer.handle, u64::from(storage.words) * 4);
-        drop(storage);
-        status
+        if self.privacy == PrivacyMode::ZkConstantTime {
+            self.wipe_buffers([(storage.buffer.handle, storage.words)])?;
+        }
+        Ok(())
     }
     pub fn release_all(&self, storages: Vec<Storage<'a>>) -> Result<()> {
-        let refs: Vec<_> = storages.iter().collect();
-        let status = self.wipe_buffers(&refs);
-        drop(storages);
-        status
+        if self.privacy == PrivacyMode::ZkConstantTime {
+            self.wipe_buffers(storages.iter().map(|s| (s.buffer.handle, s.words)))?;
+        }
+        Ok(())
     }
 }
 impl Drop for Lease<'_> {
@@ -184,15 +200,6 @@ impl Drop for Lease<'_> {
             eprintln!("Vulkan arena scrub failed: {msg}");
         }
     }
-}
-
-/// Zero a host witness buffer before its allocation is returned.
-pub fn wipe_host(words: &mut [u32]) {
-    for word in words.iter_mut() {
-        // SAFETY: valid, aligned, exclusive reference.
-        unsafe { std::ptr::write_volatile(word, 0) };
-    }
-    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
 }
 
 fn err(e: vk::Result) -> String {
@@ -379,6 +386,9 @@ impl Gpu {
                 vram: Default::default(),
                 staging: Default::default(),
                 mapped: Mapped(std::ptr::null_mut()),
+                staging_end: Cell::new(0),
+                arena_dirty: Cell::new(false),
+                privacy: PrivacyMode::default(),
                 queries: Default::default(),
                 fence: Default::default(),
                 period: f64::from(props.limits.timestamp_period),
@@ -495,7 +505,7 @@ impl Gpu {
             if !self.int64
                 && matches!(
                     kernel,
-                    PM60 | PARENTS | QUADRATIC | BIND_RANGE | SPECTRUM | TREE_DOT
+                    PM60 | SPECTRUM | TREE_DOT
                 )
             {
                 self.pipelines.push(vk::Pipeline::null());
@@ -583,10 +593,28 @@ impl Gpu {
         }
     }
 
-    // Caller never observes an uninitialized mapping. Each range is completely
-    // overwritten by the host upload or by a device copy before it is read.
+    fn touch_staging(&self, end: u32) {
+        assert!(end <= ARENA_WORDS);
+        if self.privacy == PrivacyMode::ZkConstantTime {
+            self.staging_end.set(self.staging_end.get().max(end));
+        }
+    }
+
+    /// Streams may OR bits into their outputs and leave padding untouched.
+    pub fn inputs(&mut self, range: Range<u32>) -> &mut [u32] {
+        assert!(range.start <= range.end);
+        self.touch_staging(range.end);
+        // SAFETY: the mapping is idle, exclusively borrowed and initialized here.
+        unsafe {
+            let dst = self.mapped.0.add(range.start as usize);
+            dst.write_bytes(0, range.len());
+            slice::from_raw_parts_mut(dst, range.len())
+        }
+    }
+
     pub fn upload(&self, offset: u32, words: &[u32]) {
-        assert!(offset as usize + words.len() <= ARENA_WORDS as usize);
+        assert!(offset <= ARENA_WORDS && words.len() <= (ARENA_WORDS - offset) as usize);
+        self.touch_staging(offset + words.len() as u32);
         unsafe {
             std::ptr::copy_nonoverlapping(
                 words.as_ptr(),
@@ -596,14 +624,47 @@ impl Gpu {
         }
     }
 
-    pub fn read(&self, range: Range<u32>) -> Vec<u32> {
-        assert!(range.start <= range.end && range.end <= ARENA_WORDS);
+    /// Pack straight into staging. The input need only be aligned for i16.
+    pub fn upload_digits(&self, offset: u32, digits: &[i16]) -> u32 {
+        let (pairs, tail) = digits.as_chunks::<2>();
+        assert!(tail.is_empty() && offset <= ARENA_WORDS);
+        assert!(pairs.len() <= (ARENA_WORDS - offset) as usize);
+        let end = offset + pairs.len() as u32;
+        self.touch_staging(end);
+        // SAFETY: the checked destination is idle and does not alias the input.
         unsafe {
-            slice::from_raw_parts(self.mapped.0.add(range.start as usize), range.len()).to_vec()
+            let dst = self.mapped.0.add(offset as usize);
+            for (i, &[lo, hi]) in pairs.iter().enumerate() {
+                dst.add(i).write(lo as u16 as u32 | ((hi as u16 as u32) << 16));
+            }
         }
+        end
+    }
+
+    pub fn upload_u64(&self, words: &[u64]) -> u32 {
+        assert!(words.len() <= ARENA_WORDS as usize / 2);
+        let end = 2 * words.len() as u32;
+        self.touch_staging(end);
+        // SAFETY: each checked destination pair is aligned for u32.
+        unsafe {
+            let dst = self.mapped.0.cast::<[u32; 2]>();
+            for (i, &word) in words.iter().enumerate() {
+                dst.add(i).write([word as u32, (word >> 32) as u32]);
+            }
+        }
+        end
+    }
+
+    /// Borrow a completed download until the next use of the queue or mapping.
+    pub fn read(&mut self, range: Range<u32>) -> &[u32] {
+        assert!(range.start <= range.end && range.end <= ARENA_WORDS);
+        unsafe { slice::from_raw_parts(self.mapped.0.add(range.start as usize), range.len()) }
     }
 
     pub fn begin(&self, upload: Range<u32>, clear: Range<u32>) -> Result<()> {
+        if self.privacy == PrivacyMode::ZkConstantTime {
+            self.arena_dirty.set(true);
+        }
         unsafe {
             let d = &self.device;
             d.reset_command_pool(self.pool, vk::CommandPoolResetFlags::empty())
@@ -616,12 +677,7 @@ impl Gpu {
             .map_err(err)?;
             d.cmd_reset_query_pool(self.cmd, self.queries, 0, 4);
             if !upload.is_empty() {
-                d.cmd_copy_buffer(
-                    self.cmd,
-                    self.staging.handle,
-                    self.vram.handle,
-                    &[copy(upload)],
-                );
+                self.copy_upload(upload);
             }
             self.clear(clear);
             d.cmd_bind_descriptor_sets(
@@ -650,6 +706,7 @@ impl Gpu {
     }
 
     pub fn copy_download(&self, range: Range<u32>) {
+        self.touch_staging(range.end);
         self.barrier();
         unsafe {
             self.device.cmd_copy_buffer(
@@ -663,13 +720,17 @@ impl Gpu {
 
     pub fn clear(&self, clear: Range<u32>) {
         assert!(clear.end <= ARENA_WORDS);
-        unsafe {
-            let d = &self.device;
-            for start in (clear.start..clear.end).step_by(64 << 20) {
-                let count = (clear.end - start).min(64 << 20);
-                d.cmd_fill_buffer(
+        self.fill_zero(self.vram.handle, clear);
+    }
+
+    fn fill_zero(&self, buffer: vk::Buffer, words: Range<u32>) {
+        const CHUNK: u32 = 64 << 20;
+        for start in (words.start..words.end).step_by(CHUNK as usize) {
+            let count = (words.end - start).min(CHUNK);
+            unsafe {
+                self.device.cmd_fill_buffer(
                     self.cmd,
-                    self.vram.handle,
+                    buffer,
                     u64::from(start) * 4,
                     u64::from(count) * 4,
                     0,
@@ -733,6 +794,7 @@ impl Gpu {
             self.barrier();
             self.stamp(2);
             if !download.is_empty() {
+                self.touch_staging(download.end);
                 d.cmd_copy_buffer(
                     self.cmd,
                     self.vram.handle,
@@ -752,16 +814,7 @@ impl Gpu {
                 );
             }
             self.stamp(3);
-            d.end_command_buffer(self.cmd).map_err(err)?;
-            d.queue_submit(
-                self.queue,
-                &[vk::SubmitInfo::default().command_buffers(&[self.cmd])],
-                self.fence,
-            )
-            .map_err(err)?;
-            d.wait_for_fences(&[self.fence], true, u64::MAX)
-                .map_err(err)?;
-            d.reset_fences(&[self.fence]).map_err(err)?;
+            self.submit()?;
             // The fence already covers all four timestamps. A missing
             // stamp must report NOT_READY rather than wait indefinitely.
             let mut t = [0u64; 4];
@@ -773,13 +826,29 @@ impl Gpu {
             }))
         }
     }
-    fn fill_zero(&self, buffer: vk::Buffer, bytes: u64) -> Result<()> {
-        if buffer == vk::Buffer::null()
-            || bytes == 0
-            || self.pool == vk::CommandPool::null()
-            || self.cmd == vk::CommandBuffer::null()
-            || self.fence == vk::Fence::null()
-        {
+    fn submit(&self) -> Result<()> {
+        unsafe {
+            let d = &self.device;
+            d.end_command_buffer(self.cmd).map_err(err)?;
+            d.queue_submit(
+                self.queue,
+                &[vk::SubmitInfo::default().command_buffers(&[self.cmd])],
+                self.fence,
+            )
+            .map_err(err)?;
+            if let Err(e) = d.wait_for_fences(&[self.fence], true, u64::MAX) {
+                // Even on a wait error, retire submitted work before cleanup.
+                d.queue_wait_idle(self.queue).map_err(err)?;
+                d.reset_fences(&[self.fence]).map_err(err)?;
+                return Err(err(e));
+            }
+            d.reset_fences(&[self.fence]).map_err(err)
+        }
+    }
+
+    fn wipe_buffers(&self, buffers: impl IntoIterator<Item = (vk::Buffer, u32)>) -> Result<()> {
+        let mut buffers = buffers.into_iter().peekable();
+        if buffers.peek().is_none() {
             return Ok(());
         }
         unsafe {
@@ -792,87 +861,35 @@ impl Gpu {
                     .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
             )
             .map_err(err)?;
-            const CHUNK: u64 = 256 << 20;
-            let mut offset = 0u64;
-            while offset < bytes {
-                let size = (bytes - offset).min(CHUNK);
-                d.cmd_fill_buffer(self.cmd, buffer, offset, size, 0);
-                offset += size;
-            }
-            d.end_command_buffer(self.cmd).map_err(err)?;
-            d.queue_submit(
-                self.queue,
-                &[vk::SubmitInfo::default().command_buffers(&[self.cmd])],
-                self.fence,
-            )
-            .map_err(err)?;
-            d.wait_for_fences(&[self.fence], true, u64::MAX)
-                .map_err(err)?;
-            d.reset_fences(&[self.fence]).map_err(err)?;
         }
-        Ok(())
+        for (buffer, words) in buffers {
+            self.fill_zero(buffer, 0..words);
+        }
+        self.submit()
     }
 
-    pub fn wipe_buffers(&self, buffers: &[&Storage<'_>]) -> Result<()> {
-        if buffers.is_empty()
-            || self.pool == vk::CommandPool::null()
-            || self.cmd == vk::CommandBuffer::null()
-            || self.fence == vk::Fence::null()
-        {
-            return Ok(());
-        }
-        unsafe {
-            let d = &self.device;
-            d.reset_command_pool(self.pool, vk::CommandPoolResetFlags::empty())
-                .map_err(err)?;
-            d.begin_command_buffer(
-                self.cmd,
-                &vk::CommandBufferBeginInfo::default()
-                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
-            )
-            .map_err(err)?;
-            const CHUNK: u64 = 256 << 20;
-            for s in buffers {
-                if s.buffer.handle == vk::Buffer::null() {
-                    continue;
-                }
-                let bytes = u64::from(s.words) * 4;
-                let mut offset = 0u64;
-                while offset < bytes {
-                    let size = (bytes - offset).min(CHUNK);
-                    d.cmd_fill_buffer(self.cmd, s.buffer.handle, offset, size, 0);
-                    offset += size;
-                }
-            }
-            d.end_command_buffer(self.cmd).map_err(err)?;
-            d.queue_submit(
-                self.queue,
-                &[vk::SubmitInfo::default().command_buffers(&[self.cmd])],
-                self.fence,
-            )
-            .map_err(err)?;
-            d.wait_for_fences(&[self.fence], true, u64::MAX)
-                .map_err(err)?;
-            d.reset_fences(&[self.fence]).map_err(err)?;
-        }
-        Ok(())
-    }
-
-    pub fn wipe_staging(&self) {
-        if !self.mapped.0.is_null() {
-            // SAFETY: `self.mapped.0` covers `ARENA_WORDS` u32 words of HOST_COHERENT
-            // memory owned exclusively under the engine mutex while the queue is idle.
+    fn scrub(&self) -> Result<()> {
+        // Wipe host writes even when a submission or the device wipe fails.
+        let words = self.staging_end.replace(0) as usize;
+        if words != 0 {
+            // SAFETY: the queue is idle and the entire prefix is mapped. Volatile
+            // array stores also cover gaps between disjoint transfer ranges.
             unsafe {
-                std::ptr::write_bytes(self.mapped.0, 0, ARENA_WORDS as usize);
+                let dst = self.mapped.0;
+                for i in 0..words / 64 {
+                    dst.cast::<[u32; 64]>().add(i).write_volatile([0; 64]);
+                }
+                for i in words / 64 * 64..words {
+                    dst.add(i).write_volatile(0);
+                }
             }
             std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
         }
-    }
-
-    pub fn scrub(&self) -> Result<()> {
-        let vram = self.fill_zero(self.vram.handle, BYTES);
-        self.wipe_staging();
-        vram
+        if self.arena_dirty.get() {
+            self.wipe_buffers([(self.vram.handle, ARENA_WORDS)])?;
+            self.arena_dirty.set(false);
+        }
+        Ok(())
     }
 }
 
@@ -889,8 +906,12 @@ impl Drop for Gpu {
     fn drop(&mut self) {
         unsafe {
             let d = &self.device;
-            let _ = d.device_wait_idle();
-            let _ = self.scrub();
+            if let Err(e) = d.device_wait_idle() {
+                eprintln!("Vulkan device wait failed during cleanup: {e:?}");
+            }
+            if let Err(msg) = self.scrub() {
+                eprintln!("Vulkan arena scrub failed during cleanup: {msg}");
+            }
             d.destroy_command_pool(self.pool, None);
             d.destroy_query_pool(self.queries, None);
             d.destroy_fence(self.fence, None);

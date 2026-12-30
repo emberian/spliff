@@ -32,6 +32,12 @@ void main() {
         }
         barrier();
     }
+    // The final loop barrier retires every reader of the witness tiles.
+    for(uint k=x;k<32;k+=16) {
+        rhs[y][k]=0;
+        if(!bin) lhs[y][k]=0;
+    }
+    memoryBarrierShared();
     if(bin) {
         if(i>=p.jrows) return;
         sum-=int(a[p.negative+p.jrows*words+i]);
@@ -43,7 +49,7 @@ void main() {
             for(uint k=start/32;k<(end+31)/32;k++) {
                 uint negative=a[p.negative+i*words+k], positive=a[left+k]^negative;
                 int v=int((positive>>(b&31))&1)-int((negative>>(b&31))&1);
-                sign+=b/32==k ? v:0;
+                sign+=v*int(b/32==k);
             }
             sum+=sign;
         }

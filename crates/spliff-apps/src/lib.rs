@@ -23,6 +23,8 @@ pub use zkml_and_contracts::{contract, qwen};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
+const APP_DOMAIN: &[u8] = b"SPLIFF-APP\x01";
+
 pub struct Witness {
     pub srel: SrelBundle,
     /// Dense public row bits, then the domain, workload and row counts.
@@ -35,8 +37,9 @@ impl Witness {
     /// The trailer payload is application context. The statement digest
     /// authenticates these bytes, but only public row wires carry equations.
     fn new(name: &str, public: &[u8]) -> Self {
-        let mut statement = b"SPLIFF-APP\x01".to_vec();
-        statement.extend_from_slice(&(name.len() as u32).to_le_bytes());
+        let mut statement = APP_DOMAIN.to_vec();
+        let name_len = u32::try_from(name.len()).expect("application name too long");
+        statement.extend_from_slice(&name_len.to_le_bytes());
         statement.extend_from_slice(name.as_bytes());
         statement.extend_from_slice(&(public.len() as u64).to_le_bytes());
         statement.extend_from_slice(public);
@@ -64,7 +67,7 @@ impl Witness {
             "application table {} has no equations or one-hot constraints",
             spec.name
         );
-        let index = self.srel.tables.len() as u16;
+        let index = u16::try_from(self.srel.tables.len()).expect("too many application tables");
         self.statement
             .extend_from_slice(&stream.total_rows().to_le_bytes());
         self.srel.tables.push(spec);
@@ -107,7 +110,7 @@ impl<S: TableInputStream> TableInputStream for PublicRows<S> {
     }
     fn fill_batch(&self, start: u64, n: usize, pub_out: &mut [u32], hints: &mut [u32]) {
         self.source.fill_batch(start, n, &mut [], hints);
-        assert!(pub_out.len() >= n * self.width);
+        assert!(n <= pub_out.len() / self.width);
         if self.period == 1 {
             let offset = start as usize * self.width;
             let (live, tail) = pub_out.split_at_mut(n * self.width);
@@ -116,12 +119,13 @@ impl<S: TableInputStream> TableInputStream for PublicRows<S> {
             return;
         }
         pub_out.fill(0);
-        for (j, row) in pub_out.chunks_exact_mut(self.width).take(n).enumerate() {
-            let i = start as usize + j;
-            if i % self.period + 1 == self.period {
-                let k = i / self.period * self.width;
-                row.copy_from_slice(&self.words[k..k + self.width]);
-            }
+        let first = self.period - 1 - start as usize % self.period;
+        let offset = start as usize / self.period * self.width;
+        for (j, words) in (first..n)
+            .step_by(self.period)
+            .zip(self.words[offset..].chunks_exact(self.width))
+        {
+            pub_out[j * self.width..][..self.width].copy_from_slice(words);
         }
     }
 }
@@ -149,37 +153,34 @@ impl Witness {
         outputs: Option<Vec<u8>>,
         period: usize,
     ) -> u16 {
-        let n = source.total_rows() as usize;
         if let Some(data) = outputs {
+            let n = usize::try_from(source.total_rows()).expect("too many public rows");
             let width = t.public_ties.div_ceil(32) as usize;
-            assert_eq!(data.len(), 4 * width * (n / period));
             // A public row in the engine is u32-padded. The statement is
             // instead bit-contiguous across all rows and tables.
             assert_eq!(n % period, 0);
             let bits = t.public_ties as usize;
             assert!(bits > 0);
+            assert_eq!((4 * width).checked_mul(n / period), Some(data.len()));
+            let end = n
+                .checked_mul(bits)
+                .and_then(|len| self.public_bits.checked_add(len))
+                .expect("public bit count overflow");
             let old_len = self.public_bits.div_ceil(8);
-            let metadata = self.statement.split_off(old_len);
-            let new_len = (self.public_bits + n * bits).div_ceil(8);
-            self.statement.reserve(new_len - old_len + metadata.len());
+            let new_len = end.div_ceil(8);
+            let old_end = self.statement.len();
+            self.statement.resize(new_len + (old_end - old_len), 0);
+            self.statement.copy_within(old_len..old_end, new_len);
             if period == 1 && self.public_bits % 8 == 0 && bits % 32 == 0 {
-                self.statement.extend_from_slice(&data);
+                self.statement[old_len..new_len].copy_from_slice(&data);
             } else {
-                self.statement.resize(new_len, 0);
+                self.statement[old_len..new_len.min(old_end)].fill(0);
                 for (i, bytes) in data.chunks_exact(width * 4).enumerate() {
                     let offset = self.public_bits + ((i + 1) * period - 1) * bits;
-                    if offset % 8 == 0 && bits % 32 == 0 {
-                        self.statement[offset / 8..(offset + bits) / 8].copy_from_slice(bytes);
-                        continue;
-                    }
-                    for j in 0..bits {
-                        let k = offset + j;
-                        self.statement[k / 8] |= (bytes[j / 8] >> (j % 8) & 1) << (k % 8);
-                    }
+                    pack_public(&mut self.statement, offset, bits, bytes);
                 }
             }
-            self.statement.extend(metadata);
-            self.public_bits += n * bits;
+            self.public_bits = end;
             let words = data
                 .chunks_exact(4)
                 .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
@@ -195,6 +196,31 @@ impl Witness {
             )
         } else {
             self.push(t, source)
+        }
+    }
+}
+
+// Append only the live bits of a padded row. Bytes beyond the current
+// public prefix are zero, including any skipped rows in a round table.
+fn pack_public(statement: &mut [u8], offset: usize, bits: usize, bytes: &[u8]) {
+    let dst = &mut statement[offset / 8..(offset + bits).div_ceil(8)];
+    let shift = offset % 8;
+    let whole = bits / 8;
+    if shift == 0 {
+        dst[..whole].copy_from_slice(&bytes[..whole]);
+    } else {
+        let mut carry = dst[0];
+        for (out, &byte) in dst.iter_mut().zip(&bytes[..whole]) {
+            *out = carry | (byte << shift);
+            carry = byte >> (8 - shift);
+        }
+        dst[whole] = carry;
+    }
+    if bits % 8 != 0 {
+        let tail = bytes[whole] & ((1 << (bits % 8)) - 1);
+        dst[whole] |= tail << shift;
+        if shift + bits % 8 > 8 {
+            dst[whole + 1] = tail >> (8 - shift);
         }
     }
 }
@@ -216,7 +242,8 @@ impl<F: Fn(usize, &mut Row) + Send + Sync> TableInputStream for Inputs<F> {
         assert!(start <= self.total_rows() && count as u64 <= self.total_rows() - start);
         public.fill(0);
         let stride = count.div_ceil(32);
-        let (dst, extra) = hints.split_at_mut(self.width * stride);
+        let len = self.width.checked_mul(stride).expect("hint batch size");
+        let (dst, extra) = hints.split_at_mut(len);
         extra.fill(0);
         if count == 0 {
             return;
@@ -233,12 +260,15 @@ impl<F: Fn(usize, &mut Row) + Send + Sync> TableInputStream for Inputs<F> {
         } else {
             1
         };
-        let mut scratch = vec![0u64; count.min(32 * groups) * words];
+        let len = count.min(32 * groups).checked_mul(words).expect("row scratch size");
+        let mut scratch = zeroize::Zeroizing::new(vec![0u64; len]);
         for first in (0..stride).step_by(groups) {
             let n = (count - first * 32).min(groups * 32);
             let batch = &mut scratch[..n * words];
             let write = |(group, rows): (usize, &mut [u64])| {
-                rows.fill(0);
+                if first != 0 {
+                    rows.fill(0);
+                }
                 for (lane, data) in rows.chunks_exact_mut(words).enumerate() {
                     let mut row = Row { data, pos: 0 };
                     (self.write)(start as usize + (first + group) * 32 + lane, &mut row);
@@ -368,6 +398,21 @@ fn pointer(t: &mut TableSpec, mut base: u32, bits: u8) -> Vec<OneHotChunkSpec> {
     chunks
 }
 
+fn decode_pointer(t: &mut TableSpec, chunks: &[OneHotChunkSpec], mut base: u32) {
+    for c in chunks {
+        for bit in 0..c.log_width {
+            linear(
+                t,
+                (0..1u32 << c.log_width)
+                    .filter(|v| (v >> bit) & 1 == 1)
+                    .map(|v| (c.base_wire + v, 1))
+                    .chain([(base, -1)]),
+            );
+            base += 1;
+        }
+    }
+}
+
 fn signed_delta(base: u32, bits: u32) -> Vec<(u32, i64)> {
     (0..bits)
         .map(|i| {
@@ -473,7 +518,7 @@ mod tests {
             .trace_table(
                 t,
                 &stream,
-                spliff_core::PrivacyMode::ZkConstantTime,
+                spliff_core::PrivacyMode::default(),
                 &mut |n, pack, words| {
                     let stride = (pack * width).next_multiple_of(256);
                     for i in [0, n / 2, n - 1] {
@@ -506,6 +551,24 @@ mod tests {
         }
         assert_eq!(&w.statement[..2], &[0b0101_1101, 1]);
         assert_eq!(&w.statement[2..8], b"SPLIFF");
+    }
+
+    #[test]
+    fn public_packing_ignores_padding_at_every_alignment() {
+        for offset in 0..8 {
+            for bits in 1..=65 {
+                let bytes = [0xad; 12];
+                let mut expected = [0u8; 10];
+                expected[0] = (1u8 << offset) - 1;
+                let mut actual = expected;
+                pack_public(&mut actual, offset, bits, &bytes);
+                for j in 0..bits {
+                    expected[(offset + j) / 8] |=
+                        ((bytes[j / 8] >> (j % 8)) & 1) << ((offset + j) % 8);
+                }
+                assert_eq!(actual, expected);
+            }
+        }
     }
 
     #[test]

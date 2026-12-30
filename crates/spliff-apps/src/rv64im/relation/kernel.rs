@@ -203,7 +203,7 @@ fn branch(t: &mut TableSpec, x: Word, y: Word, f: u32) -> u32 {
     let test = match f & !1 {
         0 => zero(t, diff),
         4 => {
-            // Signed less-than = borrow + sign(x) - sign(y).
+            // Opposite signs reverse the unsigned ordering.
             let sign = xor(t, x[63], y[63]);
             xor(t, lt, sign)
         }
@@ -368,7 +368,7 @@ pub(super) fn install(
     packet: u32,
     tag: u32,
     offset: u8,
-    rows: Vec<(u32, usize)>,
+    rows: Vec<(u32, u32)>,
     ram: Option<memory::Ram>,
     bytes: Option<u16>,
 ) {
@@ -390,14 +390,14 @@ pub(super) fn install(
             let r = ram.unwrap();
             l.push(WireLink::Copy(
                 here(base),
-                Port(r.id, r.first + aux as u32, r.old),
+                Port(r.id, r.first + aux, r.old),
                 192 + u16::from(layout.time),
             ));
         } else if is_byte(tag) {
             for j in 0..8 {
                 l.push(WireLink::Copy(
                     here(base + (record * j) as u32),
-                    Port(bytes.unwrap(), (8 * aux + j) as u32, 34),
+                    Port(bytes.unwrap(), 8 * aux + j as u32, 34),
                     record as u16,
                 ));
             }
@@ -406,6 +406,7 @@ pub(super) fn install(
     let data = data.clone();
     w.table(t, rows.len(), move |i, r| {
         let (cycle, aux) = rows[i];
+        let aux = aux as usize;
         let idx = cycle as usize;
         let tr = &data.trace;
         let d = data.at(idx);

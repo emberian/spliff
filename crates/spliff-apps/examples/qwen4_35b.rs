@@ -53,8 +53,11 @@ fn main() -> Result<()> {
         _ => (args, None),
     };
     let [case, model, request, dir] = inputs else {
-        return Err("usage: qwen4_35b CASE MODEL REQUEST DIRECTORY [--emit-srel NEW_FILE]".into());
+        return Err("usage: qwen4_35b CASE MODEL REQUEST DIRECTORY [--emit-srel NEW_FILE | --tamper FIRST END | --batch FIRST END]".into());
     };
+    if emit.is_some() && range.is_some() {
+        return Err("choose either relation export or a verification range".into());
+    }
     let model = fs::read(model)?;
     let req = fs::read(request)?;
     if case == "components" && emit.is_none() && range.is_none() {
@@ -91,11 +94,11 @@ fn main() -> Result<()> {
                 Some(index) => ("moe", index.parse::<usize>()?),
                 None => (case.as_str(), 47),
             };
-            let (scope, count, legacy_name) = match part {
-                "down" | "down-zero" => (Scope::Down, 3, "qwen4-35b-a3b/routed-projections"),
-                "expert" => (Scope::Expert(0), 5, "qwen4-35b-a3b/routed-projections"),
-                "top8" => (Scope::Top8, 33, "qwen4-35b-a3b/routed-projections"),
-                "moe" => (Scope::Moe, 43, "qwen4-35b-a3b/moe-projections"),
+            let scope = match part {
+                "down" | "down-zero" => Scope::Down,
+                "expert" => Scope::Expert(0),
+                "top8" => Scope::Top8,
+                "moe" => Scope::Moe,
                 _ => return Err("unknown case".into()),
             };
             let proj = Projections {
@@ -103,19 +106,7 @@ fn main() -> Result<()> {
                 position,
                 scope,
             };
-            let legacy = stmt
-                .get(count * 32..)
-                .and_then(|t| t.strip_prefix(b"SPLIFF-APP\x01"))
-                .is_some_and(|rest| {
-                    rest.len() >= 4 + legacy_name.len()
-                        && rest[..4] == (legacy_name.len() as u32).to_le_bytes()
-                        && &rest[4..4 + legacy_name.len()] == legacy_name.as_bytes()
-                });
-            if legacy {
-                proj.verifier_unsalted(&model, &req, digests(count)?)?
-            } else {
-                proj.verifier(&model, &req, digests(count)?)?
-            }
+            proj.verifier_for_statement(&model, &req, &stmt)?
         }
     };
     if expected != stmt || (emit.is_none() && vk.srel.encode() != read("relation.srel")?) {
@@ -129,7 +120,9 @@ fn main() -> Result<()> {
         println!("verified {case} and exported its relation");
         return Ok(());
     }
-    assert_eq!(std::env::var("RAYON_NUM_THREADS")?, "1");
+    if rayon::current_num_threads() != 1 {
+        return Err("set RAYON_NUM_THREADS=1 for single-thread measurements".into());
+    }
     if let Some((range, batch)) = range {
         if batch {
             let start = Instant::now();
@@ -137,7 +130,7 @@ fn main() -> Result<()> {
             println!("{:.3}", start.elapsed().as_secs_f64() * 1e3);
         }
         for i in range {
-            let at = i * (proof.len() - 1) / 24;
+            let at = ((proof.len() - 1) as u128 * i as u128 / 24) as usize;
             proof[at] ^= 1 << (i % 8);
             assert!(!vk.verify(&stmt, &proof));
             proof[at] ^= 1 << (i % 8);

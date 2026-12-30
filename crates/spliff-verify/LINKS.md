@@ -8,10 +8,10 @@ column tags without replay. A link claim can enter the opening in two ways.
 | SPLF60 path | How the verifier binds the link claim |
 | --- | --- |
 | Direct, `columns = 1` | Transpose the claim into linear equations on the committed row bits and link pads. The link transcript is sent under those pads. |
-| Folded, `columns = 3` | Bind the partial evaluations to the committed folded matrix through the PCS opening. The link transcript is in the clear. |
+| Folded, `columns = 3` | Bind the partial evaluations to the committed folded matrix through the PCS opening. The first tree root commits the link pads. |
 
-`VerifierKey::masks_transcript` reports which of the two a receipt is.
-`try_prove_hiding` produces only the first.
+Both routes use the masked link session. `VerifierKey::verify_hiding`
+checks the proof and terminal profile on either route.
 
 The prover uses a standalone fold for large linked jobs, including an RV64IM
 run with 65,536 retirements. Both the linked RV64IM example and the unlinked
@@ -75,7 +75,7 @@ of K.
 The experimental CPU K=1024 fold applies to linked PM60 proofs with
 more than 512 rows in at least one table. The verifier identifies the
 schedule from the panel count, validates every table count, and uses a
-distinct `folded/v3/k1024` transcript domain. The normal K cap remains
+distinct `folded/hiding/v4/k1024` transcript domain. The normal K cap remains
 128 for both ordinary folds and explicit responses.
 
 The optional `SPLIFF-APP\x01` trailer follows the dense public bits.

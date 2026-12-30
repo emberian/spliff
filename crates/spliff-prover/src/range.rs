@@ -1,462 +1,387 @@
-//! Prover for the digit range check in `spliff_verify::range`.
-//!
-//! The widest tree levels are streamed from the signed digits. Beyond the
-//! frontier each round binds the first coordinates on demand instead of
-//! keeping one pair of extension fractions per input pair.
-
-use crate::{
-    pcs::{E4Sink, RingReader},
-    stage1::RangeTree,
-    FusedTableEngine, ProveError,
-};
+//! Sumcheck over the actual signed digit planes. A logical coefficient
+//! occupies eight consecutive entries, so the first two rounds need only
+//! sixteen and 256 pattern buckets. Accumulate public weights by addition
+//! before evaluating the polynomial on each distinct pattern.
+use crate::pcs::E4Sink;
 use rayon::prelude::*;
-use spliff_core::{field::*, Transcript, E4};
+use spliff_core::{field::signed60, Transcript, E4};
 use spliff_verify::{
-    pcs::e4_sc_next,
-    range::{interpolate, join, mix, Claim, Fraction, Shape},
+    pcs::{e4_dot, layers::Linear},
+    range::{self, p2, p4, Vanish},
     tensor_bin1::eq_e4,
 };
 
-type Pair = [Fraction; 2];
+type Grid = [E4; 10];
 
-fn fold(a: Pair, b: Pair, x: E4) -> Pair {
-    core::array::from_fn(|i| interpolate(a[i], b[i], x))
-}
-
-/// Numerator plus `m` times denominator of the joined pair.
-fn product([[x, a], [y, b]]: Pair, m: E4) -> E4 {
-    x.mul(b).add(a.mul(y.add(m.mul(b))))
-}
-
-enum Round<'a> {
-    Host(&'a (dyn Fn(usize) -> Pair + Sync)),
-    Device(&'a mut dyn RangeTree),
-}
-
-/// One round on the cofactor of the equality polynomial. The cofactor is a
-/// quadratic fixed by its value at 0, its leading term and the running claim.
-fn round(
-    source: Round<'_>,
-    point: &[E4],
-    m: E4,
-    claim: &mut E4,
-    tr: &mut Transcript,
-    sink: &mut E4Sink,
-) -> Result<E4, ProveError> {
-    let (&first, rest) = point.split_first().ok_or(ProveError::Layout)?;
-    let (lo, hi) = rest.split_at(rest.len().div_ceil(2));
-    let low = eq_e4(lo);
-    let high = eq_e4(hi);
-    let len = low.len() * high.len();
-    let [zero, leading] = match source {
-        Round::Device(tree) => tree.quadratic(&low, &high, m, false)?,
-        Round::Host(read) => (0..len)
-            .into_par_iter()
-            .with_min_len(256)
-            .map(|i| {
-                let a = read(2 * i);
-                let b = read(2 * i + 1);
-                let w = low[i % low.len()].mul(high[i / low.len()]);
-                let diff = core::array::from_fn(|k| core::array::from_fn(|l| b[k][l].sub(a[k][l])));
-                [product(a, m).mul(w), product(diff, m).mul(w)]
-            })
-            .reduce(|| [E4::ZERO; 2], |a, b| [a[0].add(b[0]), a[1].add(b[1])]),
-    };
-    // The verifier rejects a zero coordinate, so there is no second form.
-    let one = claim
-        .sub(E4::ONE.sub(first).mul(zero))
-        .mul(first.inv().ok_or(ProveError::Sumcheck)?);
-    let two = one.add(one).sub(zero).add(leading).add(leading);
-    for y in [zero, two] {
-        sink.push_e4(y);
-        tr.absorb_e4(&y);
+fn plus(mut a: Grid, b: Grid) -> Grid {
+    for (x, y) in a.iter_mut().zip(b) {
+        *x = x.add(y);
     }
-    let x = tr.draw_e4(b"range/sc");
-    *claim = e4_sc_next(zero.add(one), zero, two, x);
-    Ok(x)
+    a
 }
 
-/// The fraction of the subtree of height `h` whose first leaf is `i`.
-fn node(data: &[i16], start: usize, counts: &[i64], pole: E4, i: usize, h: usize) -> Fraction {
-    if h == 0 {
-        let j = i.wrapping_sub(start);
-        let (n, v) = if j < counts.len() {
-            (-counts[j], j as i64 - counts.len() as i64 / 2)
-        } else {
-            (1, i64::from(data[i]))
+#[inline]
+fn lerp(a: E4, b: E4, x: E4) -> E4 {
+    a.add(x.mul(b.sub(a)))
+}
+
+struct Mask<'a> {
+    pads: &'a [E4],
+    prefix: E4,
+    rounds: usize,
+    claim: E4,
+    leaf: bool,
+    r: Vec<E4>,
+}
+impl Mask<'_> {
+    fn send(&mut self, tr: &mut Transcript, sink: &mut E4Sink, mut grid: Grid) -> Option<E4> {
+        let i = self.r.len();
+        let d = range::degree(i, self.leaf);
+        let remain = self.rounds - i - 1;
+        let (pads, tail) = self.pads.split_at_checked(d)?;
+        let eval = |x| {
+            range::basis(x, d, 0)
+                .zip(pads)
+                .fold(self.prefix, |s, (b, &p)| s.add(b.mul(p)))
         };
-        return [
-            E4::from_scalar(signed60(n.into())),
-            pole.add(E4::from_scalar(signed60(v.into()))),
-        ];
-    }
-    let a = node(data, start, counts, pole, i, h - 1);
-    let b = node(data, start, counts, pole, i + (1 << (h - 1)), h - 1);
-    if h == 1 && i.wrapping_sub(start) >= counts.len() {
-        [a[1].add(b[1]), a[1].mul(b[1])]
-    } else {
-        join(a, b)
-    }
-}
-
-/// Balanced digits of a multiplicity, one per plane.
-pub(crate) fn count_digits(shape: &Shape, count: u64) -> Option<Vec<i32>> {
-    let half = 1u64 << (shape.bits - 1);
-    let offset = (0..shape.planes).fold(0, |x, p| x + (half << (shape.bits * p)));
-    let shifted = count.checked_add(offset)?;
-    (shifted >> (shape.bits * shape.planes) == 0).then(|| {
-        (0..shape.planes)
-            .map(|p| ((shifted >> (shape.bits * p)) & (2 * half - 1)) as i32 - half as i32)
-            .collect()
-    })
-}
-
-/// Count every digit the check covers, including the zeros of the padding
-/// and of the higher multiplicity planes, and return the plane rings.
-/// A digit outside the table is an error: no multiplicities would cancel it.
-/// `lenient` leaves such digits uncounted instead, for tests that continue
-/// from a vector the check must refuse.
-pub(crate) fn multiplicities(
-    shape: &Shape,
-    rings: usize,
-    get: &RingReader<'_>,
-    lenient: bool,
-) -> Result<Vec<[i32; PM60_D]>, ProveError> {
-    let size = 1usize << shape.bits;
-    let half = size as i32 / 2;
-    let table = Shape::table_rings(shape.bits);
-    let hist = shape.hist..shape.hist + shape.hist_rings();
-    let chunk = rings.div_ceil(rayon::current_num_threads().clamp(1, 32)).max(1);
-    let mut counts = (0..rings.div_ceil(chunk))
-        .into_par_iter()
-        .map(|part| {
-            let mut bins = vec![0u64; size];
-            for r in (part * chunk..rings.min((part + 1) * chunk)).filter(|r| !hist.contains(r)) {
-                for v in get(r) {
-                    let bin = v
-                        .checked_add(half)
-                        .and_then(|i| bins.get_mut(usize::try_from(i).ok()?));
-                    match bin {
-                        Some(bin) => *bin += 1,
-                        None if lenient => {}
-                        None => return Err(ProveError::Layout),
-                    }
-                }
+        for (t, y) in grid[..=d].iter_mut().enumerate() {
+            *y = y.add(eval(E4::from_scalar(t as u64)).scale(1 << remain));
+            if t != 1 {
+                sink.push_e4(*y);
             }
-            Ok(bins)
+        }
+        if grid[0].add(grid[1]) != self.claim {
+            return None;
+        }
+        let (x, c) = range::bind(tr, self.claim, &mut grid[..=d])?;
+        self.prefix = eval(x);
+        self.pads = tail;
+        self.claim = c;
+        self.r.push(x);
+        Some(x)
+    }
+}
+
+fn table(r: &[E4]) -> Vec<E4> {
+    let w = eq_e4(r);
+    (0..1usize << (2 * w.len()))
+        .map(|code| {
+            w.iter().enumerate().fold(E4::ZERO, |s, (i, &v)| {
+                s.add(v.scale(signed60(((code >> (2 * i)) & 3) as i128 - 2)))
+            })
         })
-        .try_reduce(
-            || vec![0u64; size],
-            |mut a, b| {
-                for (x, y) in a.iter_mut().zip(b) {
-                    *x += y;
-                }
-                Ok(a)
-            },
-        )?;
-    let live = (rings - hist.len()) * PM60_D;
-    counts[half as usize] += (1u64 << shape.log) - size as u64 - live as u64;
-    let mut out = vec![[0i32; PM60_D]; shape.hist_rings()];
-    for (t, &count) in counts.iter().enumerate() {
-        let digits = count_digits(shape, count).ok_or(ProveError::Layout)?;
-        for (p, d) in digits.into_iter().enumerate() {
-            out[p * table + t / PM60_D][t % PM60_D] = d;
+        .collect()
+}
+
+#[derive(Clone, Copy, Default)]
+struct Item {
+    l: E4,
+    w: E4,
+    eq: E4,
+}
+impl Item {
+    fn fold(self, b: Self, x: E4) -> Self {
+        Self {
+            l: lerp(self.l, b.l, x),
+            w: lerp(self.w, b.w, x),
+            eq: lerp(self.eq, b.eq, x),
         }
     }
-    Ok(out)
 }
 
-/// Prove that every coefficient of the `rings` committed rings outside the
-/// multiplicity segment is a table digit. `get` reads the committed vector,
-/// including the multiplicity planes written by [multiplicities]. With
-/// `strict` unset the prover keeps going when its own level check fails.
-pub(crate) fn prove(
-    device: Option<&dyn FusedTableEngine>,
-    shape: &Shape,
-    rings: usize,
-    get: &RingReader<'_>,
-    tr: &mut Transcript,
-    sink: &mut E4Sink,
-    strict: bool,
-) -> Result<Claim, ProveError> {
-    let pole = tr.draw_e4(b"range/pole");
-    let size = 1usize << shape.bits;
-    let table = Shape::table_rings(shape.bits);
-    let start = shape.hist * PM60_D;
-    let hist = shape.hist..shape.hist + shape.hist_rings();
-    if rings > 1 << (shape.log - 6) || hist.end > rings {
-        return Err(ProveError::Layout);
-    }
-    let mut data = vec![0i16; 1 << shape.log];
-    data[..rings * PM60_D]
-        .par_chunks_mut(PM60_D)
+fn code(v: &[i8]) -> usize {
+    v.iter()
         .enumerate()
-        .filter(|(r, _)| !hist.contains(r))
-        .try_for_each(|(r, dst)| {
-            for (d, v) in dst.iter_mut().zip(get(r)) {
-                *d = i16::try_from(v).map_err(|_| ProveError::Layout)?;
+        .fold(0, |s, (i, &d)| s | (((d + 2) as usize) << (2 * i)))
+}
+
+fn factors(v: &Vanish, r: &[E4]) -> (E4, E4, E4) {
+    let l = spliff_verify::folded::pow_eq_e4(E4::from_scalar(4), r);
+    let eq = v.beta.mul(range::eq_points(&v.tau[..3], r));
+    (l, eq, v.sign.mul(r[0]).mul(r[1]).mul(r[2]))
+}
+
+/// In round zero, the binary subset of the signed pair table has
+/// codes 10, 11, 14, 15. Both off-diagonal pairs contribute t(t-1).
+fn binary_xor(group: &[[E4; 2]]) -> E4 {
+    group[code(&[0, 1])][1].add(group[code(&[1, 0])][1])
+}
+
+fn prefix(
+    digits: &[i8],
+    items: &[Item],
+    v: &Vanish,
+    r: &[E4],
+    shift: E4,
+    q: E4,
+    degree: usize,
+) -> Grid {
+    let n = 2 << r.len();
+    let count = 1 << (2 * n);
+    let groups = 8 / n;
+    let buckets = items
+        .par_chunks(8192)
+        .enumerate()
+        .map(|(block, rows)| {
+            let mut sums = vec![[E4::ZERO; 2]; groups * count];
+            for (i, row) in rows.iter().enumerate() {
+                let off = (block * 8192 + i) * 8;
+                let digits = digits.get(off..off + 8).unwrap_or(&[0; 8]);
+                for (j, chunk) in digits.chunks_exact(n).enumerate() {
+                    let b = &mut sums[j * count + code(chunk)];
+                    b[0] = b[0].add(row.l);
+                    b[1] = b[1].add(row.eq);
+                }
             }
-            Ok(())
-        })?;
-    let counts: Vec<i64> = (0..table)
-        .flat_map(|j| {
-            let planes: Vec<_> = (0..shape.planes)
-                .map(|p| get(shape.hist + p * table + j))
-                .collect();
-            (0..PM60_D).map(move |c| {
-                planes
-                    .iter()
-                    .enumerate()
-                    .fold(0i64, |x, (p, ring)| x + (i64::from(ring[c]) << (shape.bits * p)))
-            })
+            sums
         })
-        .collect();
-    const FRONTIER: usize = 20;
-    let squared = pole.mul(pole);
-    let top = (shape.log - 1).min(FRONTIER);
-    // Aligned blocks of leaves are either inside the table or disjoint from it.
-    let outside = |first: usize, len: usize| first + len <= start || first >= start + size;
-    let read = |depth: usize, i: usize, at: &[E4]| -> Pair {
-        let height = shape.log - depth - 1;
-        if height == 0 && outside(i * 2 * at.len(), 2 * at.len()) {
-            // The numerator is one. Collapse the scalar digits directly.
-            let mut sums = [[0i128; 4]; 2];
-            for (x, ab) in at.iter().zip(data[i * 2 * at.len()..].chunks_exact(2)) {
-                for k in 0..2 {
-                    for l in 0..4 {
-                        sums[k][l] += i128::from(ab[k]) * i128::from(x.0[l]);
-                    }
-                }
+        .reduce_with(|mut a, b| {
+            for (x, y) in a.iter_mut().zip(b) {
+                x[0] = x[0].add(y[0]);
+                x[1] = x[1].add(y[1]);
             }
-            return sums.map(|s| [E4::ONE, pole.add(E4(s.map(signed60)))]);
-        }
-        if height == 1 && outside(i * 4 * at.len(), 4 * at.len()) {
-            // (r+a)(r+b) = r² + (a+b)r + ab. Fold the small signed
-            // coefficients first.
-            let mut sums = [[[0i128; 4]; 2]; 2];
-            for (w, ab) in at.iter().zip(data[i * 4 * at.len()..].chunks_exact(4)) {
-                for k in 0..2 {
-                    let a = i128::from(ab[k * 2]);
-                    let b = i128::from(ab[k * 2 + 1]);
-                    for l in 0..4 {
-                        sums[k][0][l] += (a + b) * i128::from(w.0[l]);
-                        sums[k][1][l] += (a * b) * i128::from(w.0[l]);
-                    }
-                }
-            }
-            return sums.map(|coeff| {
-                let [sum, prod] = coeff.map(|x| E4(x.map(signed60)));
-                [pole.add(pole).add(sum), squared.add(pole.mul(sum)).add(prod)]
-            });
-        }
-        let mut acc = [[E4::ZERO; 2]; 2];
-        for (j, &w) in at.iter().enumerate() {
-            let offset = (i * at.len() + j) << (height + 1);
-            for (k, dst) in acc.iter_mut().enumerate() {
-                let a = node(&data, start, &counts, pole, offset + (k << height), height);
-                if at.len() == 1 {
-                    *dst = a;
+            a
+        })
+        .unwrap();
+    let values = table(r);
+    let mut grid = [E4::ZERO; 10];
+    for (t, y) in grid[..=degree].iter_mut().enumerate() {
+        let x = E4::from_scalar(t as u64);
+        let delta = shift.add(q.mul(p2(x)));
+        // The tuple table depends only on the public challenges and
+        // the committed shift. Reuse it for all high digit indices.
+        let patterns: Vec<_> = (0..count)
+            .map(|k| {
+                let u = lerp(values[k % values.len()], values[k / values.len()], x);
+                let w = u.add(delta);
+                let binary = r.is_empty() && (k & 0b1010) == 0b1010;
+                // For binary pairs the unshifted term is accounted for
+                // once by binary_xor. Keep the correction P2(u+d)-P2(u).
+                let sign = if binary {
+                    delta.mul(u.add(w).sub(E4::ONE))
                 } else {
-                    for l in 0..2 {
-                        dst[l] = dst[l].add(w.mul(a[l]));
-                    }
+                    p2(w)
+                };
+                (w, p4(w), sign)
+            })
+            .collect();
+        for (j, group) in buckets.chunks_exact(count).enumerate() {
+            let mut pt = [E4::ZERO; 3];
+            pt[..r.len()].copy_from_slice(r);
+            pt[r.len()] = x;
+            for (k, p) in pt[r.len() + 1..].iter_mut().enumerate() {
+                *p = E4::from_scalar((j as u64 >> k) & 1);
+            }
+            let (l, a, b) = factors(v, &pt);
+            let mut lin = E4::ZERO;
+            let mut four = E4::ZERO;
+            let mut two = if r.is_empty() {
+                binary_xor(group).mul(p2(x))
+            } else {
+                E4::ZERO
+            };
+            for (&[lw, eq], &(w, vanish, sign)) in group.iter().zip(&patterns) {
+                lin = lin.add(lw.mul(w));
+                four = four.add(eq.mul(vanish));
+                two = two.add(eq.mul(sign));
+            }
+            *y = y.add(lin.mul(l)).add(four.mul(a)).add(two.mul(b));
+        }
+    }
+    grid
+}
+
+/// Round two binds the last digit bit. Remaining variables are all
+/// multilinear, including the equality basis on the high coordinates.
+fn tail_grid(items: &[Item], a: E4, b: E4) -> Grid {
+    items
+        .par_chunks(4096)
+        .map(|rows| {
+            let mut grid = [E4::ZERO; 10];
+            for pair in rows.chunks_exact(2) {
+                let (mut t, y) = (pair[0], pair[1]);
+                let step = Item {
+                    l: y.l.sub(t.l),
+                    w: y.w.sub(t.w),
+                    eq: y.eq.sub(t.eq),
+                };
+                for z in &mut grid[..=5] {
+                    let p = p2(t.w);
+                    let poly = p.mul(
+                        a.mul(t.w.add(E4::ONE))
+                            .mul(t.w.add(E4::from_scalar(2)))
+                            .add(b),
+                    );
+                    *z = z.add(t.eq.mul(poly)).add(t.l.mul(t.w));
+                    t = Item {
+                        l: t.l.add(step.l),
+                        w: t.w.add(step.w),
+                        eq: t.eq.add(step.eq),
+                    };
                 }
             }
-        }
-        acc
+            grid
+        })
+        .reduce(|| [E4::ZERO; 10], plus)
+}
+
+pub(crate) fn prove(
+    tr: &mut Transcript,
+    sink: &mut E4Sink,
+    linear: &Linear<'_>,
+    v: &Vanish,
+    digits: &[i8],
+    pads: &[E4],
+    partial_pads: &[[E4; 64]],
+) -> Option<(Vec<E4>, E4, E4)> {
+    let shape = linear.shape;
+    let leaf = shape.leaf();
+    let mut mask = Mask {
+        pads,
+        prefix: E4::ZERO,
+        rounds: shape.rounds(),
+        claim: linear.target,
+        leaf,
+        r: Vec::new(),
     };
-    let mut device = match device.map(|engine| engine.b4_range_tree(&data, start, &counts, pole)) {
-        Some(Ok(tree)) => Some(tree),
-        Some(Err(ProveError::Unsupported)) | None => None,
-        Some(Err(e)) => return Err(e),
-    };
-    if std::env::var_os("SPLIFF_FOLDED_TIMINGS").is_some() {
-        eprintln!("range device={} digits={}", device.is_some(), data.len());
-    }
-    let mut levels = if device.is_some() {
-        Vec::new()
+    let q = if leaf {
+        E4::ZERO
     } else {
-        vec![(0..1usize << top)
-            .into_par_iter()
-            .map(|i| read(top, i, &[E4::ONE]))
-            .collect::<Vec<Pair>>()]
+        pads[shape.masks() - 1]
     };
-    while levels.last().is_some_and(|v| v.len() > 1) {
-        let next = levels
-            .last()
-            .unwrap()
-            .par_chunks_exact(2)
-            .map(|ab| core::array::from_fn(|i| join(ab[i][0], ab[i][1])))
-            .collect();
-        levels.push(next);
-    }
-    let mut point = Vec::new();
-    let mut val = [E4::ZERO; 2];
-    for depth in 0..shape.log {
-        let m = if depth == 0 {
+    let high = eq_e4(&linear.point[6..]);
+    let low = eq_e4(&linear.point[..6]);
+    let tau_lo = eq_e4(&v.tau[3..9]);
+    let tau_hi = eq_e4(&v.tau[9..]);
+    let mut items = vec![Item::default(); tau_hi.len() * 64];
+    items.par_chunks_mut(64).enumerate().for_each(|(i, chunk)| {
+        let s = if i < shape.data {
+            high[i].mul(linear.scale)
+        } else {
             E4::ZERO
-        } else {
-            tr.draw_e4(b"range/mix")
         };
-        let mut claim = mix(val, m);
-        let mut next = Vec::with_capacity(depth + 1);
-        next.push(E4::ZERO);
-        let mut n = 1 << depth;
-        let mut current = if let Some(tree) = &mut device {
-            tree.layer(depth)?;
-            while n > 512 {
-                let x = round(
-                    Round::Device(&mut **tree),
-                    &point[next.len() - 1..],
-                    m,
-                    &mut claim,
-                    tr,
-                    sink,
-                )?;
-                tree.bind(x)?;
-                next.push(x);
-                n /= 2;
-            }
-            let tail = tree.pairs()?;
-            if tail.len() != n {
-                return Err(ProveError::Layout);
-            }
-            tail
-        } else if let Some(level) = levels.pop() {
-            level
-        } else {
-            let mut at = vec![E4::ONE];
-            while n > 1 << FRONTIER {
-                let x = round(
-                    Round::Host(&|i| read(depth, i, &at)),
-                    &point[next.len() - 1..],
-                    m,
-                    &mut claim,
-                    tr,
-                    sink,
-                )?;
-                next.push(x);
-                at = eq_e4(&next[1..]);
-                n /= 2;
-            }
-            (0..n)
-                .into_par_iter()
-                .map(|i| read(depth, i, &at))
-                .collect()
-        };
-        let mut tmp = Vec::new();
-        while n > 1 {
-            let x = round(
-                Round::Host(&|i| current[i]),
-                &point[next.len() - 1..],
-                m,
-                &mut claim,
-                tr,
-                sink,
-            )?;
-            next.push(x);
-            current
-                .par_chunks_exact(2)
-                .with_min_len(256)
-                .map(|a| fold(a[0], a[1], x))
-                .collect_into_vec(&mut tmp);
-            std::mem::swap(&mut current, &mut tmp);
-            n /= 2;
+        for (k, row) in chunk.iter_mut().enumerate() {
+            row.eq = tau_hi[i].mul(tau_lo[k]);
+            row.l = if i < shape.data {
+                s.mul(low[k])
+            } else {
+                linear.pads.get(i - shape.data).map_or(E4::ZERO, |a| a[k])
+            };
         }
-        let [left, right] = current[0];
-        if strict && mix(join(left, right), m) != claim {
-            return Err(ProveError::Sumcheck);
+    });
+    let grid = prefix(digits, &items, v, &[], E4::ZERO, q, range::degree(0, leaf));
+    let first = mask.send(tr, sink, grid)?;
+    let shift = q.mul(p2(first));
+    let grid = prefix(digits, &items, v, &mask.r, shift, E4::ZERO, 5);
+    mask.send(tr, sink, grid)?;
+    let halves = table(&mask.r);
+    let pairs = |i: usize| {
+        let d = digits.get(8 * i..8 * i + 8).unwrap_or(&[0; 8]);
+        [
+            halves[code(&d[..4])].add(shift),
+            halves[code(&d[4..])].add(shift),
+        ]
+    };
+    let factors_at = |x| factors(v, &[first, mask.r[1], x]);
+    let fs: [_; 6] = core::array::from_fn(|i| factors_at(E4::from_scalar(i as u64)));
+    let grid = items
+        .par_chunks(4096)
+        .enumerate()
+        .map(|(j, rows)| {
+            let mut grid = [E4::ZERO; 10];
+            for (i, row) in rows.iter().enumerate() {
+                let [mut w, y] = pairs(j * 4096 + i);
+                let step = y.sub(w);
+                for (dst, (l, a, b)) in grid.iter_mut().zip(fs) {
+                    *dst = dst
+                        .add(row.l.mul(l).mul(w))
+                        .add(row.eq.mul(a.mul(p4(w)).add(b.mul(p2(w)))));
+                    w = w.add(step);
+                }
+            }
+            grid
+        })
+        .reduce(|| [E4::ZERO; 10], plus);
+    let x = mask.send(tr, sink, grid)?;
+    let (l, a, b) = factors(v, &mask.r);
+    items.par_iter_mut().enumerate().for_each(|(i, item)| {
+        let [u, v] = pairs(i);
+        item.w = lerp(u, v, x);
+        item.l = item.l.mul(l);
+    });
+    while items.len() > 1 {
+        let grid = tail_grid(&items, a, b);
+        let x = mask.send(tr, sink, grid)?;
+        let half = items.len() / 2;
+        for i in 0..half {
+            items[i] = items[2 * i].fold(items[2 * i + 1], x);
         }
-        for y in left.into_iter().chain(right) {
-            sink.push_e4(y);
-            tr.absorb_e4(&y);
-        }
-        next[0] = tr.draw_e4(b"range/child");
-        val = interpolate(left, right, next[0]);
-        point = next;
+        items.truncate(half);
     }
-    Ok(shape.finish(tr, point, val, pole))
+    let Item { w, l, .. } = items[0];
+    if leaf {
+        let coeff = eq_e4(&mask.r[..6]);
+        let cols = eq_e4(&mask.r[12..]);
+        let pad = partial_pads
+            .iter()
+            .zip(cols)
+            .fold(E4::ZERO, |s, (z, e)| s.add(e.mul(e4_dot(z, &coeff))));
+        let mut grid = [E4::ZERO; 10];
+        for (i, dst) in grid[..=5].iter_mut().enumerate() {
+            let x = E4::from_scalar(i as u64);
+            *dst = E4::ONE.sub(x).mul(v.at(&mask.r, l, w.add(x.mul(pad))));
+        }
+        mask.send(tr, sink, grid)?;
+    } else {
+        sink.push_e4(w);
+    }
+    Some((mask.r, mask.claim, w))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use spliff_verify::pcs::E4Cursor;
-
-    fn vector(shape: &Shape, rings: usize, seed: u8) -> Vec<[i32; PM60_D]> {
-        let mut tr = Transcript::new(&[seed; 32], &[9; 32]);
-        let size = 1u64 << shape.bits;
-        let mut w: Vec<[i32; PM60_D]> = (0..rings)
-            .map(|r| {
-                core::array::from_fn(|_| {
-                    if r % 5 == 0 {
-                        -(size as i32) / 2
-                    } else {
-                        (tr.draw_u64_p60(b"digit") % size) as i32 - size as i32 / 2
-                    }
-                })
+    #[test]
+    fn xor_and_quaternary_buckets_match_dense_with_endpoint_pad() {
+        let digits: Vec<i8> = (-2..=1)
+            .flat_map(|a| (-2..=1).flat_map(move |b| [a, b, a, b, a, b, a, b]))
+            .collect();
+        let items: Vec<_> = (0..16)
+            .map(|i| Item {
+                l: E4([i + 1, 2, 3, 4]),
+                eq: E4([7, 1, i, 9]),
+                w: E4::ZERO,
             })
             .collect();
-        let planes = multiplicities(shape, rings, &|i| w[i], false).unwrap();
-        w[shape.hist..shape.hist + planes.len()].copy_from_slice(&planes);
-        w
-    }
-
-    fn check(shape: &Shape, w: &[[i32; PM60_D]]) -> Result<bool, ProveError> {
-        let mut tr = Transcript::new(&[1; 32], &[2; 32]);
-        let mut sink = E4Sink::default();
-        let claim = prove(None, shape, w.len(), &|i| w[i], &mut tr.clone(), &mut sink, true)?;
-        let packed = sink.finish();
-        let mut cursor = E4Cursor::new(&packed);
-        let Some(got) = shape.verify(&mut tr, &mut cursor) else {
-            return Ok(false);
+        let v = Vanish {
+            tau: vec![E4([4, 5, 6, 1]); 3],
+            beta: E4([2, 0, 5, 3]),
+            sign: E4([3, 7, 13, 17]),
         };
-        assert!(cursor.finish().is_some());
-        assert_eq!(got.point, claim.point);
-        assert_eq!(got.target, claim.target);
-        // The reduced claim is the inner product with the ring weights.
-        let (weights, basis) = got.ring_weights(shape);
-        let sum = w.iter().zip(&weights).fold(E4::ZERO, |sum, (ring, &weight)| {
-            let inner = ring.iter().zip(&basis).fold(E4::ZERO, |x, (&v, b)| {
-                x.add(b.scale(signed60(v.into())))
-            });
-            sum.add(weight.mul(inner))
-        });
-        // The verifier's formula is the multilinear extension of exactly
-        // these weights, zero on the padding.
-        let x: Vec<E4> = (0..shape.log).map(|_| tr.draw_e4(b"x")).collect();
-        let rows = eq_e4(&x[6..]);
-        let inner = spliff_verify::pcs::e4_dot(&basis, &eq_e4(&x[..6]));
-        let extension = spliff_verify::pcs::e4_dot(&weights, &rows[..weights.len()]).mul(inner);
-        assert_eq!(got.eval(shape, &x), extension, "{shape:?}");
-        Ok(sum == got.target)
-    }
-
-    #[test]
-    fn range_prover_matches_verifier_across_the_frontier() {
-        for (bits, planes, hist, rings) in [
-            (6, 2, 0, 16),
-            (8, 2, 4, 12),
-            (12, 2, 64, 200),
-            (12, 2, 128, 1500),
-            (15, 2, 2048, 3100),
-            (12, 3, 0, 70_000),
-        ] {
-            let shape = Shape::new(bits, planes, hist, rings).unwrap();
-            let w = vector(&shape, rings, bits as u8);
-            assert!(matches!(check(&shape, &w), Ok(true)), "{shape:?}");
+        for q in [E4::ZERO, E4([7, 5, 3, 1])] {
+            let grid = prefix(&digits, &items, &v, &[], E4::ZERO, q, 9);
+            for (t, &value) in grid.iter().enumerate() {
+                let x = E4::from_scalar(t as u64);
+                let mut dense = E4::ZERO;
+                for (row, d) in items.iter().zip(digits.chunks_exact(8)) {
+                    for (j, pair) in d.chunks_exact(2).enumerate() {
+                        let (l, a, b) = factors(
+                            &v,
+                            &[
+                                x,
+                                E4::from_scalar((j & 1) as u64),
+                                E4::from_scalar((j >> 1) as u64),
+                            ],
+                        );
+                        let z = i128::from(pair[0]) + t as i128 * i128::from(pair[1] - pair[0]);
+                        let w = E4::from_scalar(signed60(z)).add(q.mul(p2(x)));
+                        dense = dense
+                            .add(row.l.mul(l).mul(w))
+                            .add(row.eq.mul(a.mul(p4(w)).add(b.mul(p2(w)))));
+                    }
+                }
+                assert_eq!(value, dense);
+            }
         }
-    }
-
-    #[test]
-    fn range_prover_cannot_cover_a_digit_outside_the_table() {
-        let shape = Shape::new(12, 2, 64, 200).unwrap();
-        let mut w = vector(&shape, 200, 3);
-        w[7][11] = 2048;
-        assert!(multiplicities(&shape, 200, &|i| w[i], false).is_err());
-        assert!(multiplicities(&shape, 200, &|i| w[i], true).is_ok());
-        assert!(matches!(check(&shape, &w), Err(ProveError::Sumcheck)));
-        w[7][11] = -2049;
-        assert!(matches!(check(&shape, &w), Err(ProveError::Sumcheck)));
     }
 }

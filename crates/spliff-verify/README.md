@@ -19,9 +19,9 @@ the first verification. Prefer `verify_with_profile` when the caller
 requires a particular [terminal profile](TERMINAL.md). The shorter
 `verify(statement, receipt)` accepts every supported profile.
 
-The v0.3.0 PM60 fold uses only `folded/v3` or its `/k1024` domain for
+The PM60 fold uses `folded/hiding/v4` or its `/k1024` domain for
 wide linked panels. Each table must carry the same computed stage-one
-digest. The standalone B4 family uses its own domain. Regenerate older
+digest. The B4 family uses `folded/b4/hiding/v2`. Regenerate older
 folded receipts. Mode byte 1 is reserved and rejected. The total active
 row count is capped at 2^30 before deriving folded layouts.
 
@@ -48,26 +48,24 @@ transcript has been established.
 
 ## Which receipts hide the witness
 
-The terminal profile describes the last opening only. Whether the rest of
-the transcript is masked depends on the format, and
-`VerifierKey::masks_transcript` reports it from the header:
+The terminal profile selects the final opening and the folded root
+blinding distribution. `VerifierKey::masks_transcript` classifies headers
+for the current transcript domains.
 
 * Direct receipts are masked, with or without a link protocol. The root is
   blinded, each sumcheck round carries a committed pad, the two final
   evaluations are padded, and the link messages of a linked relation are
   sent under pads committed by the same root.
-* Folded receipts are not. Their tree roots are deterministic commitments
-  to the witness images, and the Gram, linear and PCS sumcheck values are
-  exact linear combinations of the witness. Anyone holding such a receipt
-  can test a candidate witness against it by recomputing the first root.
-  For a linked relation they also carry the link transcript in the clear.
+* Folded receipts (columns 3 and 5) blind each tree root. Committed pads
+  mask the Gram and link messages, the linear and digit sumchecks, and
+  the partial evaluations used for the last fold. A single terminal
+  column holds the folded data, mask bank and low root coefficients.
 * Replay receipts carry a hash of unblinded witness images.
 
-`VerifierKey::verify_hiding` accepts only a valid masked receipt under the
-caller's profile. On the proving side `spliff_prover::try_prove_hiding`
-returns `ProveError::NotHiding` instead of falling back to a folded
-receipt. Relations above the direct limit therefore have no hiding receipt
-in this version.
+`spliff_prover::try_prove_hiding` can select any of the standalone routes.
+Use `VerifierKey::verify_hiding` to check the entire receipt and the
+caller's profile. Older folded receipts share the header tags and fail
+verification in the new transcript domains.
 
 ## Statement and matrix
 

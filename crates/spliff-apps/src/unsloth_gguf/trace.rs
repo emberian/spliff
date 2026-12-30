@@ -4,7 +4,7 @@ use super::{
     *,
 };
 use rayon::prelude::*;
-use std::io::Read;
+use std::{io::Read, sync::Arc};
 
 pub(super) struct Capture<'a> {
     pub root: &'a Path,
@@ -12,14 +12,13 @@ pub(super) struct Capture<'a> {
     pub layer: usize,
 }
 
-#[derive(Clone)]
-pub(super) struct Route {
-    pub ids: [u8; ACTIVE],
-    pub scores: [u32; EXPERTS],
-}
+pub(super) use crate::zkml_and_contracts::Decision as Route;
 
 pub(super) fn tokens(root: &Path) -> Result<Vec<u32>> {
-    let data = fs::read(root.join("trace/0-tokens"))?;
+    let mut data = Vec::with_capacity(513);
+    File::open(root.join("trace/0-tokens"))?
+        .take(513)
+        .read_to_end(&mut data)?;
     if data.is_empty() || data.len() > 512 || data.len() % 4 != 0 {
         return Err("invalid token list".into());
     }
@@ -40,7 +39,7 @@ impl Capture<'_> {
         let path = self
             .root
             .join(format!("trace/{}-{name}-{}", self.pos, self.layer));
-        let mut data = vec![];
+        let mut data = Vec::with_capacity(n + 1);
         File::open(path)?
             .take(n as u64 + 1)
             .read_to_end(&mut data)?;
@@ -65,41 +64,51 @@ impl Capture<'_> {
     }
 
     pub fn route(&self) -> Result<Route> {
-        let p = self.floats("ffn_moe_probs", EXPERTS)?;
-        if p.iter().any(|&x| x.to_bits() > 1f32.to_bits()) {
-            return Err("router probability range".into());
+        let raw = self.file("ffn_moe_topk", 4 * ACTIVE)?;
+        let mut ids = [0; ACTIVE];
+        for (dst, &word) in ids.iter_mut().zip(raw.as_chunks::<4>().0) {
+            *dst = u8::try_from(u32::from_le_bytes(word))?;
         }
-        let mut ids: [u8; EXPERTS] = std::array::from_fn(|i| i as u8);
-        ids.sort_by_key(|&i| std::cmp::Reverse(p[i as usize].to_bits()));
-        let ids: [u8; 8] = ids[..8].try_into()?;
-        if self.file("ffn_moe_topk", 32)? != ids.map(|i| u32::from(i).to_le_bytes()).as_flattened()
-        {
-            return Err("incorrect top eight".into());
-        }
-        Ok(Route {
-            ids,
-            scores: std::array::from_fn(|i| p[i].to_bits()),
-        })
+        Route::parse(&self.file("ffn_moe_probs", 4 * EXPERTS)?, &ids)
     }
 
-    pub fn inputs(&self, slot: usize, down: bool) -> Result<Vec<Activation>> {
-        let shared = slot == ACTIVE;
-        let (name, len, part) = match (shared, down) {
-            (false, false) => ("xk", 292 * 8, 292),
-            (true, false) => ("x8", 34 * 64, 34),
-            (false, true) => ("downk", 292 * 2 * 8, 292),
-            (true, true) => ("down8", 34 * 16, 34),
+    pub fn inputs(&self) -> Result<Inputs> {
+        let parse = |raw: &[u8], shared| -> Result<Arc<[Activation]>> {
+            Ok(raw
+                .chunks_exact(if shared { 34 } else { 292 })
+                .map(|b| Activation::parse(b, shared))
+                .collect::<Result<Vec<_>>>()?
+                .into())
         };
-        let data = self.file(name, len)?;
-        let bytes = if down && !shared {
-            &data[slot * 584..][..584]
+        let mut down = self
+            .file("downk", 584 * ACTIVE)?
+            .chunks_exact(584)
+            .map(|raw| parse(raw, false))
+            .collect::<Result<Vec<_>>>()?;
+        down.push(parse(&self.file("down8", 34 * 16)?, true)?);
+        Ok(Inputs {
+            routed: parse(&self.file("xk", 292 * 8)?, false)?,
+            shared: parse(&self.file("x8", 34 * 64)?, true)?,
+            down,
+        })
+    }
+}
+
+pub(super) struct Inputs {
+    routed: Arc<[Activation]>,
+    shared: Arc<[Activation]>,
+    down: Vec<Arc<[Activation]>>,
+}
+
+impl Inputs {
+    pub fn get(&self, slot: usize, down: bool) -> &Arc<[Activation]> {
+        if down {
+            &self.down[slot]
+        } else if slot == ACTIVE {
+            &self.shared
         } else {
-            &data
-        };
-        bytes
-            .chunks_exact(part)
-            .map(|b| Activation::parse(b, shared))
-            .collect()
+            &self.routed
+        }
     }
 }
 
@@ -140,7 +149,8 @@ fn check_activation(blocks: &[Activation], input: &[f32], shared: bool) -> Resul
         } else {
             1. / inv
         };
-        if scale != block.d
+        if !inv.is_finite()
+            || scale != block.d
             || block
                 .x
                 .iter()
@@ -155,10 +165,16 @@ fn check_activation(blocks: &[Activation], input: &[f32], shared: bool) -> Resul
 
 // The router and the scalar shared gate are plain F32 matrices in this
 // file. Check those logits, the softmax and renormalization in the audit.
-fn check_router(c: &Capture<'_>, model: &Model, r: &Route, weights: &[f32]) -> Result<()> {
+fn check_router(
+    c: &Capture<'_>,
+    model: &Model,
+    r: &Route,
+    weights: &[f32],
+    x: &Inputs,
+) -> Result<f32> {
     let input = c.floats("ffn_input", 2048)?;
-    check_activation(&c.inputs(0, false)?, &input, false)?;
-    check_activation(&c.inputs(ACTIVE, false)?, &input, true)?;
+    check_activation(&x.routed, &input, false)?;
+    check_activation(&x.shared, &input, true)?;
     let logits = c.floats("ffn_moe_logits", EXPERTS)?;
     let gate = c.floats("shared_expert_gate", 1)?;
     for (tensor, expected) in [
@@ -195,7 +211,7 @@ fn check_router(c: &Capture<'_>, model: &Model, r: &Route, weights: &[f32]) -> R
     for (p, &weight) in selected.iter().zip(weights) {
         difference(p / total, weight)?;
     }
-    Ok(())
+    Ok(gate[0])
 }
 
 fn check(c: &Capture<'_>, model: &Model, catalog: &Catalog) -> Result<f32> {
@@ -203,22 +219,31 @@ fn check(c: &Capture<'_>, model: &Model, catalog: &Catalog) -> Result<f32> {
     let mut err = 0f32;
     let mut combined = vec![0f32; 2048];
     let weights = c.floats("ffn_moe_weights_norm", 8)?;
-    check_router(c, model, &r, &weights)?;
+    let inputs = c.inputs()?;
+    let gate = check_router(c, model, &r, &weights, &inputs)?;
+    let routed = [
+        c.floats("ffn_moe_gate", 512 * ACTIVE)?,
+        c.floats("ffn_moe_up", 512 * ACTIVE)?,
+        c.floats("ffn_moe_down", 2048 * ACTIVE)?,
+    ];
+    let shared_values = [
+        c.floats("ffn_gate", 512)?,
+        c.floats("ffn_up", 512)?,
+        c.floats("ffn_shexp", 2048)?,
+    ];
+    let sw = c.floats("ffn_moe_swiglu", 512 * ACTIVE)?;
+    let shared_sw = c.floats("ffn_swiglu", 512)?;
     for slot in 0..=ACTIVE {
         let shared = slot == ACTIVE;
         let id = if shared { SHARED } else { r.ids[slot] as usize };
-        let mut values = vec![];
+        let mut values: [&[f32]; 3] = [&[]; 3];
         for proj in 0..3 {
             let (kind, raw) = catalog.read(model, c.layer, id, proj)?;
-            let x = c.inputs(slot, proj == 2)?;
+            let x = inputs.get(slot, proj == 2);
             let width = x.len() * kind.layout().1;
             let n = if proj == 2 { 2048 } else { 512 };
-            let name = match (shared, proj) {
-                (true, 2) => "ffn_shexp".to_owned(),
-                (true, _) => format!("ffn_{}", PROJECTIONS[proj]),
-                _ => format!("ffn_moe_{}", PROJECTIONS[proj]),
-            };
-            let expected = c.floats(&name, if shared { n } else { n * ACTIVE })?;
+            let name = PROJECTIONS[proj];
+            let expected = if shared { &shared_values[proj] } else { &routed[proj] };
             let first = if shared { 0 } else { slot * n };
             if raw.len() != width * n {
                 return Err("activation width".into());
@@ -226,7 +251,7 @@ fn check(c: &Capture<'_>, model: &Model, catalog: &Catalog) -> Result<f32> {
             for (i, row) in raw.chunks_exact(width).enumerate() {
                 let y: f32 = row
                     .chunks_exact(kind.layout().1)
-                    .zip(&x)
+                    .zip(x.iter())
                     .map(|(b, a)| Block::decode(kind, b).scaled(a))
                     .sum();
                 err = err.max(
@@ -234,20 +259,18 @@ fn check(c: &Capture<'_>, model: &Model, catalog: &Catalog) -> Result<f32> {
                         .map_err(|e| format!("{} {id} {name}[{i}]: {e}", c.layer))?,
                 );
             }
-            values.push(expected[first..first + n].to_vec());
+            values[proj] = &expected[first..first + n];
         }
         let (sw, weight) = if shared {
-            let g = c.floats("shared_expert_gate", 1)?[0];
-            (c.floats("ffn_swiglu", 512)?, 1. / (1. + (-g).exp()))
+            (shared_sw.as_slice(), 1. / (1. + (-gate).exp()))
         } else {
-            let sw = c.floats("ffn_moe_swiglu", 512 * ACTIVE)?;
-            (sw[slot * 512..][..512].to_vec(), weights[slot])
+            (&sw[slot * 512..][..512], weights[slot])
         };
-        check_activation(&c.inputs(slot, true)?, &sw, shared)?;
-        for ((&g, &u), s) in values[0].iter().zip(&values[1]).zip(sw) {
+        check_activation(inputs.get(slot, true), sw, shared)?;
+        for ((&g, &u), &s) in values[0].iter().zip(values[1]).zip(sw) {
             difference(g / (1. + (-g).exp()) * u, s)?;
         }
-        for (a, &v) in combined.iter_mut().zip(&values[2]) {
+        for (a, &v) in combined.iter_mut().zip(values[2]) {
             *a += weight * v;
         }
     }

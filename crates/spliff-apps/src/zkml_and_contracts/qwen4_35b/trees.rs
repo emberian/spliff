@@ -22,6 +22,8 @@ const ROOT: u32 = 8;
 #[derive(Default)]
 pub(super) struct Trees {
     blocks: Vec<Block>,
+    // Key reconstruction needs the row numbers and pins only.
+    shape_rows: Option<u32>,
     pub links: Vec<WireLink>,
 }
 
@@ -74,8 +76,19 @@ impl Span {
 }
 
 impl Trees {
+    pub fn new(key_only: bool) -> Self {
+        Self {
+            shape_rows: key_only.then_some(0),
+            ..Self::default()
+        }
+    }
+
+    fn next_row(&self) -> u32 {
+        self.shape_rows.unwrap_or_else(|| u32::try_from(self.blocks.len()).expect("tree rows"))
+    }
+
     fn push(&mut self, b: Block, previous: Option<u32>) -> u32 {
-        let r = self.blocks.len() as u32;
+        let r = self.next_row();
         if let Some(prev) = previous {
             self.links.push(Copy(P(0, prev, OUT), P(0, r, CV), 256));
         } else {
@@ -92,7 +105,11 @@ impl Trees {
             self.links
                 .push(Pin(P(0, r, MSG + i * 8), (64 - i).min(8) as u8 * 8, 0));
         }
-        self.blocks.push(b);
+        if let Some(count) = &mut self.shape_rows {
+            *count = count.checked_add(1).expect("tree rows");
+        } else {
+            self.blocks.push(b);
+        }
         r
     }
 
@@ -108,8 +125,8 @@ impl Trees {
 
     fn tree(&mut self, bytes: &[u8], iv: [u32; 8], mode: u32) -> Span {
         assert!(!bytes.is_empty());
-        let first = self.blocks.len() as u32;
-        let mut level = Vec::new();
+        let first = self.next_row();
+        let mut level = Vec::with_capacity(bytes.len().div_ceil(1024));
         for (counter, chunk) in bytes.chunks(1024).enumerate() {
             let mut cv = iv;
             let mut previous = None;
@@ -126,7 +143,9 @@ impl Trees {
                 }
                 let mut b = Block::new(cv, part, flags);
                 b.counter = counter as u64;
-                cv = b.blake();
+                if self.shape_rows.is_none() {
+                    cv = b.blake();
+                }
                 previous = Some(self.push(b, previous));
             }
             level.push((previous.unwrap(), cv));
@@ -147,7 +166,7 @@ impl Trees {
                     self.links
                         .push(Copy(P(0, child, OUT), P(0, r, MSG + j as u32 * 256), 256));
                 }
-                next.push((r, b.blake()));
+                next.push((r, if self.shape_rows.is_none() { b.blake() } else { iv }));
             }
             level = next;
         }
@@ -161,7 +180,15 @@ impl Trees {
     pub fn install(&mut self, w: &mut Witness) -> Result<()> {
         assert!(w.srel.tables.is_empty());
         // Every workload includes a multi-chunk tree, hence the counter ABI.
-        hashes::compressions(w, Hash::Blake3, std::mem::take(&mut self.blocks))?;
+        if let Some(rows) = self.shape_rows {
+            // Preserve the application row-count trailer. This temporary
+            // stream is discarded when extracting the public key.
+            w.table(hashes::blake3_tree_spec(), rows as usize, |_, _| {
+                unreachable!("key reconstruction has no compression witness")
+            });
+        } else {
+            hashes::compressions(w, Hash::Blake3, std::mem::take(&mut self.blocks))?;
+        }
         assert_eq!(w.srel.tables[0].num_hints, 896);
         Ok(())
     }
@@ -204,6 +231,12 @@ mod tests {
                 got(trees.blocks[span.root.1 as usize]),
                 blake3::derive_key("Q4/expert/v1", &data)
             );
+            let mut shape = Trees::new(true);
+            shape.hash(&data);
+            let other = shape.derived(&data, b"Q4/expert/v1");
+            assert_eq!(span.root, other.root);
+            assert_eq!(trees.links, shape.links);
+            assert_eq!(trees.next_row(), shape.next_row());
         }
     }
 }

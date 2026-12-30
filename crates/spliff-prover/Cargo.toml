@@ -10,6 +10,7 @@ spliff-verify = { workspace = true, features = ["std"] }
 rayon = { workspace = true }
 blake3 = { workspace = true, features = ["std"] }
 getrandom = "0.3"
+zeroize = "1"
 
 [dev-dependencies]
 spliff-cpu = {workspace = true}

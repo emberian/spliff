@@ -44,51 +44,36 @@ pub(super) fn run(state: &mut State<'_>, z: &[FoldRow]) -> Proof<Vec<[B4Ring; 2]
     let base = gpu.d.alloc(bytes).map_err(|_| ProveError::Unsupported)?;
     let freq = base + key_bytes as u64;
     let input = freq + spec_bytes as u64;
-    let compute = |gpu: &mut Session| -> Result<Vec<u32>> {
+    let compute = |gpu: &mut Session| -> Result<Vec<[B4Ring; 2]>> {
         let key = gpu.d.function(c"quotient_key")?;
         let transform = gpu.d.function(c"quotient_z")?;
         let dot = gpu.d.function(c"quotient_dot")?;
         gpu.begin()?;
         gpu.setup_copy(gpu.program, &twiddles())?;
-        let h = gpu.queues[0].host;
-        for (i, chunk) in z.as_flattened().chunks(INPUT_WORDS * 2).enumerate() {
-            // SAFETY: FoldRow has 18 i16 values. Every chunk is a whole
-            // number of u32 words, and the queue is idle before reuse.
-            unsafe {
-                h.cast::<i16>()
-                    .copy_from_nonoverlapping(chunk.as_ptr(), chunk.len());
-                gpu.d.upload(
-                    gpu.compute,
-                    input + (i * INPUT_WORDS * 4) as u64,
-                    h,
-                    chunk.len() / 2,
-                )?;
-            }
-            gpu.d.sync(gpu.compute)?;
-        }
-        gpu.times.upload_bytes += (4096 + std::mem::size_of_val(z)) as u64;
+        gpu.upload_digits(input, z.as_flattened())?;
+        gpu.times.upload_bytes += 4096;
         let blocks = blocks as u32;
         let batch = batch as u32;
         launch!(gpu,@key,[blocks,2*B4_RANK as u32,1],128,gpu.key,gpu.program,base,blocks,u32::from(gpu.imma.is_some()));
         launch!(gpu,@transform,[blocks,batch,2],128,input,gpu.program,freq,width as u32,np as u32,pack as u32,blocks);
         launch!(gpu,@dot,[8*B4_RANK as u32,batch,1],256,base,freq,gpu.ring,blocks);
-        let result = gpu.read(gpu.ring, words)?;
+        let result = gpu
+            .read(gpu.ring, words)?
+            .chunks_exact(1024)
+            .map(|chunk| {
+                std::array::from_fn(|d| {
+                    let plane = &chunk[d * 512..][..512];
+                    B4Ring {
+                        p1: plane[..256].try_into().unwrap(),
+                        p2: plane[256..].try_into().unwrap(),
+                    }
+                })
+            })
+            .collect();
         gpu.complete();
         Ok(result)
     };
     let result = compute(gpu);
-    crate::driver::retire(gpu, &[base]).map_err(failure)?;
-    Ok(result
-        .map_err(failure)?
-        .chunks_exact(1024)
-        .map(|chunk| {
-            std::array::from_fn(|d| {
-                let plane = &chunk[d * 512..][..512];
-                B4Ring {
-                    p1: plane[..256].try_into().unwrap(),
-                    p2: plane[256..].try_into().unwrap(),
-                }
-            })
-        })
-        .collect())
+    gpu.retire_buffers(&[base]).map_err(failure)?;
+    result.map_err(failure)
 }

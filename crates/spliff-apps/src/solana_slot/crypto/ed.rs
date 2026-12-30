@@ -82,15 +82,15 @@ fn joint_windows(p: &Nat, d: &Nat, bs: &[Vec<Point>], neg: &[Vec<Point>]) -> Vec
         acc = &acc * den % p;
     }
     let mut inv = acc.modinv(p).unwrap();
-    let mut invs = vec![Nat::from(0u8); dens.len()];
     for idx in (0..dens.len()).rev() {
-        invs[idx] = &inv * &prefix[idx] % p;
+        prefix[idx] = &inv * &prefix[idx] % p;
         inv = &inv * &dens[idx] % p;
     }
-    nums.into_iter()
-        .enumerate()
-        .map(|(idx, (nx, ny))| (nx * &invs[2 * idx] % p, ny * &invs[2 * idx + 1] % p))
-        .collect()
+    for ((nx, ny), pair) in nums.iter_mut().zip(prefix.chunks_exact(2)) {
+        *nx = &*nx * &pair[0] % p;
+        *ny = &*ny * &pair[1] % p;
+    }
+    nums
 }
 
 fn straus_ptr() -> Vec<OneHotChunkSpec> {
@@ -105,12 +105,10 @@ fn straus_ptr() -> Vec<OneHotChunkSpec> {
 fn rom_cols(joint: &[Point]) -> Vec<Vec<i64>> {
     let mut cols = vec![vec![0i64; 1 << 14]; 16];
     for (addr, (x, y)) in joint.iter().enumerate() {
-        let xb = le(x, 32);
-        let yb = le(y, 32);
-        for c in 0..8 {
-            cols[c][addr] = u32::from_le_bytes(xb[4 * c..4 * c + 4].try_into().unwrap()) as i64;
-            cols[8 + c][addr] =
-                u32::from_le_bytes(yb[4 * c..4 * c + 4].try_into().unwrap()) as i64;
+        for (base, value) in [(0, x), (8, y)] {
+            for (c, digit) in value.iter_u32_digits().enumerate() {
+                cols[base + c][addr] = i64::from(digit);
+            }
         }
     }
     cols
@@ -122,19 +120,7 @@ fn rom_cols(joint: &[Point]) -> Vec<Vec<i64>> {
 fn lookup() -> TableSpec {
     let mut t = table("", 512 + 14 + 28);
     let ptr = pointer(&mut t, 528, 14);
-    let mut pos = 514;
-    for ch in &ptr {
-        for bit in 0..ch.log_width {
-            linear(
-                &mut t,
-                (0..1u32 << ch.log_width)
-                    .filter(|v| v >> bit & 1 == 1)
-                    .map(|v| (ch.base_wire + v, 1))
-                    .chain([(pos, -1)]),
-            );
-            pos += 1;
-        }
-    }
+    decode_pointer(&mut t, &ptr, 514);
     t
 }
 
@@ -227,8 +213,12 @@ pub(super) fn prove(c: &Circuit, slot: u64, leaders: &[Leader]) -> Result<u16> {
                 data: &mut words,
                 pos: 0,
             };
-            writer.bytes(&le(x_val, 32));
-            writer.bytes(&le(y_val, 32));
+            for v in [x_val, y_val] {
+                let mut digits = v.iter_u64_digits();
+                for _ in 0..4 {
+                    writer.put(digits.next().unwrap_or(0), 64);
+                }
+            }
             writer.put(u64::from(j), 4);
             writer.put(u64::from(k), 4);
             writer.put(i as u64, 6);

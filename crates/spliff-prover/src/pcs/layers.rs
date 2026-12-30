@@ -1,825 +1,536 @@
-//! Prover for the range-checked recursive opening in
-//! `spliff_verify::pcs::layers`.
-
-use super::{
-    block_partial, commit_block, negacyclic_mul_i32_i32, prove_layer_ops_sumcheck, push_tree_lhs,
-    ring_to_slots, witness_slots, E4Sink, LayerAdjoint, LayerOp, RingReader,
-};
+//! Hiding radix-four commitments. The only public block evaluations
+//! are the padded partials of the final column fold.
+use super::*;
 use crate::{range, ProveError};
-use rayon::prelude::*;
-use spliff_core::{field::*, PrivacyMode, Ring60, Transcript, E4};
+use spliff_core::TerminalProfile;
 use spliff_verify::{
-    pcs::{
-        layers::{
-            block_width, column_rings, commitment_rings, fold_challenges, leaf_bits, leaf_claim,
-            ones_dot, sum_challenges, Layer, Leaf, TreeCheck, BITS, COLUMN, DIGITS, HALF,
-            LEAF_DROP, LEAF_LOW_RINGS, LEAF_MAX, LOW_BITS, LOW_DIGITS, LOW_POWERS, LOW_RINGS,
-            LOW_SHIFTS, OFFSET, PLANES, POWERS, TOP_MAX, Z_PLANES,
-        },
-        AlignedSeg, PcsKey, DIGIT_SHIFT, PCS_DIGITS, PCS_GAMMA, PCS_RANK,
-    },
-    tensor_bin1::eq_e4,
+    hiding::masks::{Masker, PadCodec},
+    pcs::layers::*,
+    range::Vanish,
 };
+use zeroize::Zeroizing;
 
-pub(crate) type Ring = [i32; PM60_D];
+type Ring = [i32; PM60_D];
+type Result<T> = std::result::Result<T, ProveError>;
 
-/// Balanced 12-bit digits of a canonical residue.
-#[inline]
-pub fn digits(v: u64) -> [i32; DIGITS] {
-    core::array::from_fn(|d| ((v >> (BITS * d)) & 4095) as i32 - HALF as i32)
+/// The masked claim follows the wire, the caller keeps the true claim
+/// for checking its products. Only the former enters the next reduction.
+pub(crate) struct LinearMask<'a> {
+    pads: &'a [E4],
+    masker: Masker,
+    pub claim: &'a mut E4,
+}
+impl<'a> LinearMask<'a> {
+    pub fn new(pads: &'a [E4], claim: &'a mut E4) -> Self {
+        Self {
+            pads,
+            masker: Masker::default(),
+            claim,
+        }
+    }
+    pub fn round(
+        &mut self,
+        tr: &mut Transcript,
+        sink: &mut E4Sink,
+        tag: &[u8],
+        truth: &mut E4,
+        zero: E4,
+        two: E4,
+    ) -> Option<E4> {
+        let (&[a, b], tail) = self.pads.split_at_checked(2)? else {
+            return None;
+        };
+        self.pads = tail;
+        let [z, t] = self.masker.send(zero, two, a, b);
+        for v in [z, t] {
+            tr.absorb_e4(&v);
+            sink.push_e4(v);
+        }
+        let x = tr.draw_e4(tag);
+        *self.claim = e4_sc_next(*self.claim, z, t, x);
+        *truth = e4_sc_next(*truth, zero, two, x);
+        self.masker.bind(x, a, b);
+        Some(x)
+    }
 }
 
-/// The rounded index of a tree root coefficient and its three low digits.
-#[inline]
-pub fn low_digits(v: u64) -> (u64, [i32; LOW_DIGITS]) {
-    let low = v & ((1 << LOW_BITS) - 1);
-    let parts = [low & 255, (low >> 8) & 255, low >> 16];
-    (
-        v >> LOW_BITS,
-        core::array::from_fn(|d| parts[d] as i32 - LOW_SHIFTS[d] as i32),
-    )
+pub(crate) fn pads(n: usize) -> Result<(Zeroizing<Vec<Ring>>, Zeroizing<Vec<E4>>)> {
+    let mut data = Zeroizing::new(vec![[0; 64]; PadCodec::WIDE.rings(n)]);
+    PadCodec::WIDE
+        .draw(&mut data, &mut |buf| getrandom::fill(buf).ok())
+        .ok_or(ProveError::Entropy)?;
+    let values = Zeroizing::new(PadCodec::WIDE.values(&data));
+    Ok((data, values))
 }
 
-/// Digit planes of one fold coefficient, or `None` beyond the layer's bound.
-#[inline]
-pub fn fold_digits(lay: &Layer, x: i64) -> Option<[i32; 3]> {
-    let e = lay.fold_exp;
-    let top = (x + (1 << (e - 1))) >> e;
-    if !(-HALF..HALF).contains(&top) {
+/// Fresh OS entropy for every blind coefficient, including statistical
+/// profiles. The terminal bank packs consecutive two-bit digits into
+/// bounded coefficients to fit both openings under one terminal root.
+fn blind(out: &mut [Ring], profile: TerminalProfile, capacity: usize) -> Result<()> {
+    let n = blind_rings(profile);
+    let pack = n.div_ceil(out.len());
+    if pack > capacity {
+        return Err(ProveError::Layout);
+    }
+    let mut bytes = Zeroizing::new(vec![0u8; n * 16]);
+    getrandom::fill(&mut bytes).map_err(|_| ProveError::Entropy)?;
+    for (j, chunk) in bytes.chunks(16 * pack).enumerate() {
+        for k in 0..64 {
+            let mut v = 0;
+            for ring in chunk.chunks_exact(16) {
+                v = 4 * v + i32::from((ring[k / 4] >> (2 * (k % 4))) & 3);
+            }
+            out[j][k] = v - (1 << (2 * (chunk.len() / 16) - 1));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn hide_tree(
+    tree: &mut PcsTree,
+    key: &PcsKey,
+    bank: &[Ring],
+    profile: TerminalProfile,
+    privacy: PrivacyMode,
+) -> Result<()> {
+    let top = tree.levels.last_mut().ok_or(ProveError::Layout)?;
+    top.extend_from_slice(bank);
+    let start = top.len();
+    if start + BLIND > PCS_BLOCK {
+        return Err(ProveError::Layout);
+    }
+    top.resize(start + BLIND, [0; 64]);
+    blind(&mut top[start..], profile, 1)?;
+    let full = BlockScratch::default().commit(key, top.iter().copied(), privacy);
+    for (k, ring) in full.iter().enumerate() {
+        for (i, &v) in ring.iter().enumerate() {
+            let (hi, [a, b]) = decomp_ulo(v);
+            tree.root[k][i] = hi;
+            tree.root_lo[2 * k][i] = a;
+            tree.root_lo[2 * k + 1][i] = b;
+        }
+    }
+    Ok(())
+}
+
+fn digits(x: i32, narrow: bool) -> Option<[i8; 8]> {
+    let bias = if narrow { 16384 } else { 32768 };
+    if !(-bias..bias).contains(&x) {
         return None;
     }
-    let rest = x - (top << e);
-    Some(if lay.w_planes == 2 {
-        [rest as i32, top as i32, 0]
-    } else {
-        let mid = rest >> (e - BITS);
-        [(rest - (mid << (e - BITS))) as i32, mid as i32, top as i32]
-    })
-}
-
-/// A tree commitment. `levels[0]` is the committed vector, left empty when
-/// the caller reads it from elsewhere. `levels[d + 1]` holds the 60 digit
-/// planes of the block images of level `d`, plane `DIGITS * k + d` first.
-pub struct Tree {
-    pub root: [Ring60; PCS_RANK],
-    pub low: Vec<Ring>,
-    pub levels: Vec<Vec<Ring>>,
-}
-
-fn image_planes(images: &[[Ring60; PCS_RANK]], stride: usize) -> Vec<Ring> {
-    let mut out = vec![[0i32; PM60_D]; PLANES * stride];
-    for (j, image) in images.iter().enumerate() {
-        for (k, ring) in image.iter().enumerate() {
-            for (c, &v) in ring.iter().enumerate() {
-                for (d, digit) in digits(v).into_iter().enumerate() {
-                    out[(DIGITS * k + d) * stride + j][c] = digit;
-                }
-            }
+    Some(core::array::from_fn(|i| {
+        let d = (((x + bias) >> (2 * i)) & 3) as i8;
+        if i == 7 && narrow {
+            d
+        } else {
+            d - 2
         }
-    }
-    out
+    }))
 }
 
-fn block_images(
+struct Columns {
+    data: Zeroizing<Vec<Ring>>,
+    partials: Zeroizing<Vec<[E4; 64]>>,
+    masks: Zeroizing<Vec<Ring>>,
+    low: Zeroizing<Vec<Ring>>,
+}
+
+fn image(
     key: &PcsKey,
-    len: usize,
-    get: &RingReader<'_>,
-    width: usize,
+    rows: &[Ring],
+    offset: usize,
     privacy: PrivacyMode,
-) -> Vec<[Ring60; PCS_RANK]> {
-    (0..len.div_ceil(width))
-        .into_par_iter()
-        .map(|j| {
-            let slots: Vec<Ring60> = (j * width..len.min((j + 1) * width))
-                .map(|i| witness_slots(&get(i), privacy))
-                .collect();
-            commit_block(key, &slots, privacy)
-        })
-        .collect()
-}
-
-impl Tree {
-    pub fn commit(key: &PcsKey, data: Vec<Ring>, privacy: PrivacyMode) -> Self {
-        Self::finish(key, vec![data], privacy)
-    }
-
-    /// Commit a vector of `len > TOP_MAX` rings, taking the images of whole
-    /// aligned blocks from stage trees already committed under the same key.
-    /// Those trees store each image as 15-bit digits, plane `4 k + d` first.
-    /// A partial block at a source boundary is never reused: its neighbor
-    /// may contribute nonzero rings.
-    pub(crate) fn commit_reusing(
-        key: &PcsKey,
-        len: usize,
-        get: &RingReader<'_>,
-        segments: &[(AlignedSeg, &super::PcsTree)],
-        privacy: PrivacyMode,
-    ) -> Self {
-        let width = block_width(len);
-        let cached = |j: usize| {
-            segments.iter().find_map(|&(seg, tree)| {
-                let usable = seg.offset % width == 0
-                    && seg.len >= width
-                    && tree.levels.len() > 1
-                    && super::block_width_for_tree(seg.len) == width;
-                let first = seg.offset / width;
-                (usable && (first..first + seg.len / width).contains(&j))
-                    .then(|| (j - first, tree.levels[1].as_slice()))
-            })
-        };
-        let images: Vec<[Ring60; PCS_RANK]> = (0..len.div_ceil(width))
-            .into_par_iter()
-            .map(|j| match cached(j) {
-                Some((at, planes)) => {
-                    let stride = planes.len() / PCS_GAMMA;
-                    core::array::from_fn(|k| {
-                        core::array::from_fn(|c| {
-                            (0..PCS_DIGITS).fold(0u64, |v, d| {
-                                let digit = planes[(PCS_DIGITS * k + d) * stride + at][c];
-                                v | (((i64::from(digit) + DIGIT_SHIFT) as u64) << (15 * d))
-                            })
-                        })
-                    })
-                }
-                None => {
-                    let slots: Vec<Ring60> = (j * width..len.min((j + 1) * width))
-                        .map(|i| witness_slots(&get(i), privacy))
-                        .collect();
-                    commit_block(key, &slots, privacy)
-                }
-            })
-            .collect();
-        Self::over_images(key, &images, privacy)
-    }
-
-    /// Commit a vector given the images of its blocks of `block_width` rings.
-    pub(crate) fn over_images(
-        key: &PcsKey,
-        images: &[[Ring60; PCS_RANK]],
-        privacy: PrivacyMode,
-    ) -> Self {
-        let first = image_planes(images, images.len().next_power_of_two());
-        Self::finish(key, vec![Vec::new(), first], privacy)
-    }
-
-    fn finish(key: &PcsKey, mut levels: Vec<Vec<Ring>>, privacy: PrivacyMode) -> Self {
-        loop {
-            let cur = levels.last().unwrap();
-            if cur.len() <= TOP_MAX {
-                break;
-            }
-            let width = block_width(cur.len());
-            let images = block_images(key, cur.len(), &|i| cur[i], width, privacy);
-            let next = image_planes(&images, images.len().next_power_of_two());
-            levels.push(next);
-        }
-        let top: Vec<Ring60> = levels
-            .last()
-            .unwrap()
-            .iter()
-            .map(|r| witness_slots(r, privacy))
-            .collect();
-        let full = commit_block(key, &top, privacy);
-        let mut root = [[0u64; PM60_D]; PCS_RANK];
-        let mut low = vec![[0i32; PM60_D]; LOW_RINGS];
-        for k in 0..PCS_RANK {
-            for c in 0..PM60_D {
-                let (hi, parts) = low_digits(full[k][c]);
-                root[k][c] = hi;
-                for (d, part) in parts.into_iter().enumerate() {
-                    low[LOW_DIGITS * k + d][c] = part;
-                }
-            }
-        }
-        Self { root, low, levels }
-    }
-}
-
-/// A leaf commitment: the serialized images of all columns and the centered
-/// remainder that each image drops.
-pub struct Columns {
-    pub data: Vec<Ring>,
-    pub images: Vec<Ring60>,
-    pub low: Vec<[Ring; LEAF_LOW_RINGS]>,
+) -> ([Ring60; IMAGE], [Ring; PCS_RANK]) {
+    let input = std::iter::repeat_n([0; 64], offset).chain(rows.iter().copied());
+    let full = BlockScratch::default().commit(key, input, privacy);
+    let words = core::array::from_fn(|k| {
+        full[k % PCS_RANK].map(|v| (v >> (DROP + 32 * (k / PCS_RANK) as u32)) & 0xffff_ffff)
+    });
+    let low = full.map(|r| r.map(|v| (v & ((1 << DROP) - 1)) as i32 - (1 << (DROP - 1))));
+    (words, low)
 }
 
 impl Columns {
-    pub fn commit(key: &PcsKey, data: Vec<Ring>, privacy: PrivacyMode) -> Self {
-        let mut images = Vec::with_capacity(commitment_rings(data.len()));
-        let mut low = Vec::with_capacity(data.len().div_ceil(COLUMN));
-        for column in data.chunks(COLUMN) {
-            let slots: Vec<Ring60> = column.iter().map(|r| witness_slots(r, privacy)).collect();
-            let full = commit_block(key, &slots, privacy);
-            images.extend(column_rings(&full.map(|ring| ring.map(|v| v >> LEAF_DROP))));
-            low.push(full.map(|ring| {
-                ring.map(|v| (v & ((1 << LEAF_DROP) - 1)) as i32 - (1 << (LEAF_DROP - 1)))
-            }));
-        }
-        Self { data, images, low }
+    fn commit(
+        key: &PcsKey,
+        digits: &[i8],
+        bank: &[Ring],
+        profile: TerminalProfile,
+        privacy: PrivacyMode,
+    ) -> Result<(Self, Vec<Ring60>)> {
+        let n = digits.len().div_ceil(COLUMN * 64);
+        let mut data = Zeroizing::new(vec![[0; 64]; n * MASK_START]);
+        let mut partials = Zeroizing::new(vec![[E4::ZERO; 64]; n]);
+        let mut low = Zeroizing::new(vec![[0; 64]; (n + 1) * PCS_RANK]);
+        let mut images = vec![[0; 64]; (n + 1) * IMAGE];
+        data.par_chunks_mut(MASK_START)
+            .zip(partials.par_iter_mut())
+            .zip(low.par_chunks_mut(PCS_RANK))
+            .zip(images.par_chunks_mut(IMAGE))
+            .enumerate()
+            .try_for_each(|(j, (((rows, q), lo), words))| {
+                for (dst, &d) in rows[..COLUMN]
+                    .as_flattened_mut()
+                    .iter_mut()
+                    .zip(&digits[j * COLUMN * 64..])
+                {
+                    *dst = i32::from(d);
+                }
+                // Six balanced base-1024 digits for each limb, laid out
+                // coefficient-wise so reading q commutes with the fold.
+                let (_, values) = pads(64)?;
+                for i in 0..64 {
+                    q[i] = E4::ZERO;
+                    for k in 0..PARTIAL_RINGS {
+                        let shift = 10 * (k % 6);
+                        let digit = ((values[i].0[k / 6] >> shift) & 1023) as i32 - 512;
+                        rows[COLUMN + k][i] = digit;
+                        q[i] =
+                            q[i].add(BASIS[k / 6].scale(mul60(signed60(digit.into()), 1 << shift)));
+                    }
+                }
+                blind(&mut rows[BLIND_START..], profile, 3)?;
+                let (w, r) = image(key, rows, 0, privacy);
+                words.copy_from_slice(&w);
+                lo.copy_from_slice(&r);
+                Ok::<_, ProveError>(())
+            })?;
+        let mut masks = Zeroizing::new(vec![[0; 64]; LEAF_WIDTH - BLIND_START]);
+        let (blind_rows, pads) = masks.split_at_mut(MASK_START - BLIND_START);
+        pads[..bank.len()].copy_from_slice(bank);
+        blind(blind_rows, profile, 3)?;
+        let (words, lo) = image(key, &masks, BLIND_START, privacy);
+        images[n * IMAGE..].copy_from_slice(&words);
+        low[n * PCS_RANK..].copy_from_slice(&lo);
+        Ok((
+            Self {
+                data,
+                partials,
+                masks,
+                low,
+            },
+            images,
+        ))
     }
 }
 
-pub enum Committed {
-    Tree(Tree),
-    Columns(Columns),
+pub(crate) struct Committed {
+    shape: Shape,
+    digits: Zeroizing<Vec<i8>>,
+    pub linear: Zeroizing<Vec<E4>>,
+    masks: Zeroizing<Vec<E4>>,
+    tree: Option<PcsTree>,
+    columns: Option<Columns>,
+    pub roots: Vec<Ring60>,
 }
 
 impl Committed {
-    pub fn commit(key: &PcsKey, data: Vec<Ring>, privacy: PrivacyMode) -> Self {
-        if data.len() > LEAF_MAX {
-            Self::Tree(Tree::commit(key, data, privacy))
+    pub fn new(
+        key: &PcsKey,
+        shape: Shape,
+        read: &RingReader<'_>,
+        profile: TerminalProfile,
+        privacy: PrivacyMode,
+    ) -> Result<Self> {
+        let (bank, linear) = pads(2 * vars(shape.data))?;
+        let (mask_bank, masks) = pads(shape.masks())?;
+        let mut data = Zeroizing::new(vec![0i8; shape.size * 64]);
+        data.par_chunks_mut(64 * PLANES)
+            .enumerate()
+            .try_for_each(|(i, chunk)| {
+                let row = if i < shape.data {
+                    read(i)
+                } else {
+                    bank.get(i - shape.data).copied().unwrap_or([0; 64])
+                };
+                for (dst, x) in chunk.chunks_exact_mut(PLANES).zip(row) {
+                    dst.copy_from_slice(&digits(x, shape.narrow).ok_or(ProveError::InvalidRow)?);
+                }
+                Ok::<_, ProveError>(())
+            })?;
+        let (tree, columns, roots) = if shape.leaf() {
+            let (cols, roots) = Columns::commit(key, &data, &mask_bank, profile, privacy)?;
+            (None, Some(cols), roots)
         } else {
-            Self::Columns(Columns::commit(key, data, privacy))
-        }
+            let mut tree =
+                PcsTree::commit_source(key, shape.size, &|i| Self::ring(&data, i), None, privacy)?;
+            hide_tree(&mut tree, key, &mask_bank, profile, privacy)?;
+            let roots = tree.root.to_vec();
+            (Some(tree), None, roots)
+        };
+        Ok(Self {
+            shape,
+            digits: data,
+            linear,
+            masks,
+            tree,
+            columns,
+            roots,
+        })
     }
-
-    /// The rings the verifier binds for this commitment.
-    pub fn rings(&self) -> &[Ring60] {
-        match self {
-            Self::Tree(tree) => &tree.root,
-            Self::Columns(columns) => &columns.images,
-        }
+    fn ring(digits: &[i8], i: usize) -> Ring {
+        core::array::from_fn(|k| i32::from(digits[64 * i + k]))
     }
 }
 
-/// The terminal witness and the public claim it must satisfy.
-pub struct Opening {
-    pub x: Vec<Ring>,
-    pub low: Vec<Ring>,
+pub(crate) struct Opening {
+    pub data: Zeroizing<Vec<Ring>>,
     pub leaf: Leaf,
 }
 
-/// A change applied to the next vector of one layer before it is committed,
-/// for tests that let a prover continue from a vector the checks must refuse.
-pub struct Tamper<'a> {
-    pub layer: usize,
-    pub edit: &'a (dyn Fn(&Layer, &mut [Ring]) + Sync),
-}
-
-fn plane_entries(
-    seg: AlignedSeg,
-    stride: usize,
-    blocks: &[E4],
-    rows: &[E4],
-    scale: E4,
-) -> Vec<(usize, E4)> {
-    let mut entries = Vec::with_capacity(rows.len() * DIGITS * blocks.len());
-    for (k, &row) in rows.iter().enumerate() {
-        for (d, &power) in POWERS.iter().enumerate() {
-            let w = scale.mul(row).scale(power);
-            let plane = seg.offset + (DIGITS * k + d) * stride;
-            entries.extend(blocks.iter().enumerate().map(|(j, &b)| (plane + j, w.mul(b))));
-        }
-    }
-    entries
-}
-
-fn fold_columns(
-    coins: &[[i8; PM60_D]],
-    width: usize,
-    rings: impl Fn(usize, usize) -> Option<Ring>,
-) -> Option<Vec<Ring>> {
-    let mut out = vec![[0i64; PM60_D]; width];
-    for (j, c) in coins.iter().enumerate() {
-        let c = c.map(i32::from);
-        for (rho, acc) in out.iter_mut().enumerate() {
-            let Some(x) = rings(j, rho) else { continue };
-            for (a, t) in acc.iter_mut().zip(negacyclic_mul_i32_i32(&c, &x)) {
-                *a += t;
-            }
-        }
-    }
-    out.into_iter()
-        .map(|ring| {
-            let mut narrow = [0i32; PM60_D];
-            for (dst, v) in narrow.iter_mut().zip(ring) {
-                *dst = i32::try_from(v).ok()?;
-            }
-            Some(narrow)
-        })
-        .collect()
-}
-
-fn open_leaf(
+fn open_columns(
+    cols: Columns,
+    roots: &[Ring60],
     tr: &mut Transcript,
     sink: &mut E4Sink,
-    columns: &Columns,
-    point: &[E4],
-    value: E4,
+    linear: &Linear<'_>,
+    v: &Vanish,
+    r: &[E4],
+    claim: E4,
     privacy: PrivacyMode,
-) -> Result<Opening, ProveError> {
-    let s = columns.data.len();
-    let (ring_bits, _) = leaf_bits(s);
-    let eq = eq_e4(&point[6..6 + ring_bits]);
-    let partials: Vec<[E4; PM60_D]> = columns
+) -> Result<Opening> {
+    let x = *r.last().ok_or(ProveError::Layout)?;
+    let weights = eq_e4(&r[6..12]);
+    let z: Vec<_> = cols
         .data
-        .chunks(COLUMN)
-        .map(|column| block_partial(&eq, column.iter().copied(), privacy))
+        .par_chunks_exact(MASK_START)
+        .zip(cols.partials.par_iter())
+        .map(|(rows, q)| {
+            let z = block_partial(&weights, rows[..COLUMN].iter().copied(), privacy);
+            core::array::from_fn(|k| z[k].add(x.mul(q[k])))
+        })
         .collect();
-    for v in partials.iter().flatten() {
-        sink.push_e4(*v);
-        tr.absorb_e4(v);
+    for &y in z.iter().flatten() {
+        sink.push_e4(y)
     }
-    let leaf = leaf_claim(tr, &columns.images, s, &partials, point, value)
-        .ok_or(ProveError::Sumcheck)?;
-    // The sampler checks the exact norm of the folded witness again.
-    let x = fold_columns(&leaf.coins, leaf.width, |j, rho| {
-        columns.data.get(j * COLUMN + rho).copied()
-    })
-    .ok_or(ProveError::Layout)?;
-    let low = fold_columns(&leaf.coins, LEAF_LOW_RINGS, |j, k| Some(columns.low[j][k]))
-        .ok_or(ProveError::Layout)?;
-    Ok(Opening { x, low, leaf })
+    let (leaf, coins) =
+        finish_leaf(tr, roots, r, claim, &z, linear, v).ok_or(ProveError::Sumcheck)?;
+    let coins: Vec<_> = coins.iter().map(|c| c.map(i32::from)).collect();
+    let folded = fold_blocks(
+        &coins,
+        MASK_START,
+        cols.data.len(),
+        &|i| cols.data[i],
+        privacy,
+    );
+    let lo = fold_blocks(
+        &coins,
+        PCS_RANK,
+        coins.len() * PCS_RANK,
+        &|i| cols.low[i],
+        privacy,
+    );
+    let mut data = Zeroizing::new(Vec::with_capacity(256));
+    data.extend(folded.iter().map(|r| r.map(|v| v as i32)));
+    data.resize(LEAF_WIDTH, [0; 64]);
+    for (dst, &x) in data[BLIND_START..]
+        .as_flattened_mut()
+        .iter_mut()
+        .zip(cols.masks.as_flattened())
+    {
+        *dst += x;
+    }
+    for (k, row) in lo.iter().enumerate() {
+        data.push(core::array::from_fn(|i| {
+            row[i] as i32 + cols.low[coins.len() * PCS_RANK + k][i]
+        }));
+    }
+    Ok(Opening { data, leaf })
 }
 
-/// Open a committed vector at `r_cur`. `source` reads the vector when the
-/// tree leaves its bottom level empty, and `extra` is as in `Layer::new`.
-/// Later commitments go to `roots_out` and messages to `sink`.
-pub fn prove(
-    key: &PcsKey,
-    tr: &mut Transcript,
-    roots_out: &mut Vec<Ring60>,
-    sink: &mut E4Sink,
-    first: Committed,
-    source: Option<(usize, &RingReader<'_>)>,
-    extra: usize,
-    r_cur: Vec<E4>,
-    val_cur: E4,
-    privacy: PrivacyMode,
-) -> Result<Opening, ProveError> {
-    prove_with(key, tr, roots_out, sink, first, source, extra, r_cur, val_cur, privacy, None)
+fn operators(key: &PcsKey, lay: &Layer, c: &[Ring], end: &Endpoint, ch: &Checks) -> Vec<LayerOp> {
+    let adj = LayerAdjoint::new(&ch.u);
+    let mut ops = vec![LayerOp {
+        blocks: vec![(lay.w.offset, E4::ONE)],
+        base: adj.key_columns(key, PCS_BLOCK, &ch.eta),
+    }];
+    let g = ch.gamma;
+    let g2 = g.mul(g);
+    let row = eq_e4(&end.r[6..17]);
+    ops.push(LayerOp::sparse(
+        row.into_iter()
+            .enumerate()
+            .map(|(i, w)| (lay.w.offset + i, w.mul(g)))
+            .collect(),
+        ch.u,
+    ));
+    let mut blocks = Vec::new();
+    let mut entries = Vec::new();
+    let cols = eq_e4(&end.r[17..]);
+    for (seg, basis, scale) in [
+        (lay.t[0].0, &ch.eta[..], E4::ONE),
+        (lay.z[0].0, &BASIS[..], g),
+    ] {
+        for (k, &b) in basis.iter().enumerate() {
+            for (d, power) in DIGIT_POWERS.into_iter().enumerate() {
+                let start = seg.offset + (k * PCS_DIGITS + d) * lay.mp;
+                blocks.push((start, E4::ZERO.sub(scale.mul(b).scale(power))));
+                if seg.offset == lay.z[0].0.offset {
+                    let w = g2.mul(b).scale(power);
+                    entries.extend(
+                        cols[..lay.m]
+                            .iter()
+                            .enumerate()
+                            .map(|(j, &e)| (start + j, e.mul(w))),
+                    );
+                }
+            }
+        }
+    }
+    let base = c
+        .par_iter()
+        .map(|poly| adj.apply(&[ring_to_slots(poly)]))
+        .collect();
+    ops.push(LayerOp { base, blocks });
+    ops.push(LayerOp::sparse(
+        entries,
+        eq_e4(&end.r[..6]).try_into().unwrap(),
+    ));
+    ops.push(LayerOp {
+        base: PadCodec::WIDE.weight_rings(&end.terms, PadCodec::WIDE.rings(end.terms.len())),
+        blocks: vec![(lay.pads, g2)],
+    });
+    let mut power = g2;
+    for (i, levels) in [&lay.t, &lay.z].into_iter().enumerate() {
+        for (j, p) in ch.trees[i].iter().enumerate() {
+            power = power.mul(g);
+            let (seg, len, b, mp) = levels[j];
+            let next = levels.get(j + 1).map(|v| v.0);
+            let rb = eq_e4(&p.r_b);
+            push_tree_lhs(
+                &mut ops,
+                key,
+                seg,
+                len,
+                b,
+                next.is_some(),
+                p.m_cur,
+                &rb,
+                &p.eta,
+                &adj,
+                power,
+            );
+            if let Some(next) = next {
+                push_tree_rhs(&mut ops, next, p.m_cur, mp, &rb, &p.eta, &ch.u, power);
+            } else {
+                push_tree_ulo(
+                    &mut ops,
+                    RootDigits {
+                        offset: lay.low[i].offset,
+                        stride: 1,
+                    },
+                    &p.eta,
+                    &ch.u,
+                    power,
+                );
+            }
+        }
+    }
+    ops
 }
 
-pub(crate) fn prove_with(
+pub(crate) fn prove(
     key: &PcsKey,
     tr: &mut Transcript,
-    roots_out: &mut Vec<Ring60>,
+    roots: &mut Vec<Ring60>,
     sink: &mut E4Sink,
     mut current: Committed,
-    mut source: Option<(usize, &RingReader<'_>)>,
-    mut extra: usize,
-    mut r_cur: Vec<E4>,
-    mut val_cur: E4,
+    mut point: Vec<E4>,
+    mut scale: E4,
+    mut claim: E4,
+    profile: TerminalProfile,
     privacy: PrivacyMode,
-    tamper: Option<&Tamper<'_>>,
-) -> Result<Opening, ProveError> {
-    for index in 0.. {
-        let tree = match current {
-            Committed::Columns(columns) => {
-                return open_leaf(tr, sink, &columns, &r_cur, val_cur, privacy)
-            }
-            Committed::Tree(tree) => tree,
-        };
-        let bottom = source.take();
-        let s_cur = bottom.map_or(tree.levels[0].len(), |(len, _)| len);
-        let read = |i: usize| match bottom {
-            Some((_, get)) => get(i),
-            None => tree.levels[0][i],
-        };
-        let lay = Layer::new(s_cur, extra).ok_or(ProveError::Layout)?;
-        extra = 0;
-        let log_r = lay.r_blk.ilog2() as usize;
-        if r_cur.len() != 6 + log_r + lay.m_pad.ilog2() as usize {
-            return Err(ProveError::Layout);
-        }
-        let r_coeff: [E4; 6] = r_cur[..6].try_into().unwrap();
-        let eq_row = eq_e4(&r_cur[6..6 + log_r]);
-        let eq_col = eq_e4(&r_cur[6 + log_r..]);
-
-        // Partial evaluation of every block over its ring variables.
-        let z_vals: Vec<[E4; PM60_D]> = (0..lay.m)
-            .into_par_iter()
-            .map(|j| {
-                let end = s_cur.min((j + 1) * lay.r_blk);
-                block_partial(&eq_row, (j * lay.r_blk..end).map(read), privacy)
-            })
-            .collect();
-        let mut z_rings = vec![[0i32; PM60_D]; Z_PLANES * lay.m_pad];
-        for (j, zj) in z_vals.iter().enumerate() {
-            for (k, value) in zj.iter().enumerate() {
-                for (limb, &v) in value.0.iter().enumerate() {
-                    for (d, digit) in digits(v).into_iter().enumerate() {
-                        z_rings[(DIGITS * limb + d) * lay.m_pad + j][k] = digit;
-                    }
-                }
-            }
-        }
-        let z_tree = Tree::commit(key, z_rings, privacy);
-        roots_out.extend_from_slice(&z_tree.root);
-        tr.absorb_rings(b"layer/u-z", &z_tree.root);
-
-        let c = fold_challenges(tr, b"layer/fold", lay.m);
-        let c_polys: Vec<Ring> = c.iter().map(|v| v.map(i32::from)).collect();
-        // Visit adjacent rings together so each challenge stays hot.
-        let mut folded = vec![[0i64; PM60_D]; lay.r_blk];
-        folded.par_chunks_mut(16).enumerate().for_each(|(tile, out)| {
-            for (j, c) in c_polys.iter().enumerate() {
-                let start = j * lay.r_blk + tile * 16;
-                if start >= s_cur {
-                    break;
-                }
-                for (rho, acc) in out.iter_mut().take(s_cur - start).enumerate() {
-                    let x = read(start + rho);
-                    if super::skips_zero_rings(privacy) && x == [0; PM60_D] {
-                        continue;
-                    }
-                    for (a, t) in acc.iter_mut().zip(negacyclic_mul_i32_i32(c, &x)) {
-                        *a += t;
-                    }
-                }
-            }
-        });
-
-        let mut w_next = vec![[0i32; PM60_D]; lay.total];
-        for (rho, ring) in folded.iter().enumerate() {
-            for (k, &v) in ring.iter().enumerate() {
-                let planes = fold_digits(&lay, v).ok_or(ProveError::Layout)?;
-                for p in 0..lay.w_planes {
-                    w_next[lay.w.offset + p * lay.r_blk + rho][k] = planes[p];
-                }
-            }
-        }
-        if tree.levels.len() != lay.t.len() + 1 || z_tree.levels.len() != lay.z.len() {
-            return Err(ProveError::Layout);
-        }
-        for (level, rings) in lay
-            .t
-            .iter()
-            .zip(&tree.levels[1..])
-            .chain(lay.z.iter().zip(&z_tree.levels))
-        {
-            if rings.len() != level.1 {
-                return Err(ProveError::Layout);
-            }
-            w_next[level.0.offset..][..rings.len()].copy_from_slice(rings);
-        }
-        w_next[lay.t_low.offset..][..LOW_RINGS].copy_from_slice(&tree.low);
-        w_next[lay.z_low.offset..][..LOW_RINGS].copy_from_slice(&z_tree.low);
-        let edit = tamper.filter(|t| t.layer == index);
-        if let Some(t) = edit {
-            (t.edit)(&lay, &mut w_next);
-        }
-        let counts = range::multiplicities(&lay.range, lay.total, &|i| w_next[i], edit.is_some())?;
-        w_next[lay.hist.offset..][..counts.len()].copy_from_slice(&counts);
-
-        // Bind the next vector before every other challenge of the layer.
-        let next = Committed::commit(key, w_next, privacy);
-        roots_out.extend_from_slice(next.rings());
-        tr.absorb_rings(b"layer/next", next.rings());
-        let w_next: &[Ring] = match &next {
-            Committed::Tree(next) => &next.levels[0],
-            Committed::Columns(next) => &next.data,
-        };
-        let lookup = range::prove(
-            None,
-            &lay.range,
-            lay.total,
-            &|i| w_next[i],
+) -> Result<Opening> {
+    loop {
+        let shape = current.shape;
+        let linear = Linear::new(shape, &point, scale, claim);
+        let v = Vanish::draw(tr, vars(shape.size), shape.narrow);
+        let partials = current
+            .columns
+            .as_ref()
+            .map_or(&[][..], |c| c.partials.as_slice());
+        let (r, last, w) = range::prove(
             tr,
             sink,
-            edit.is_none(),
-        )?;
-
-        let r_fold: [E4; 6] = core::array::from_fn(|_| tr.draw_e4(b"layer/fold-coeff"));
-        let eta_cm: [E4; PCS_RANK] = core::array::from_fn(|_| tr.draw_e4(b"layer/eta"));
-        let gamma = tr.draw_e4(b"layer/batch");
-        let u_fold: [E4; PM60_D] = eq_e4(&r_fold).try_into().unwrap();
-        let t_checks = TreeCheck::draw_all(tr, &lay.t);
-        let z_checks = TreeCheck::draw_all(tr, &lay.z);
-
-        let adj = LayerAdjoint::new(&u_fold);
-        let shift = ones_dot(&sum_challenges(&c), &u_fold);
-        let offset = E4([OFFSET; 4]);
-        let eq_coeff: [E4; PM60_D] = eq_e4(&r_coeff).try_into().unwrap();
-        let limbs = [0, 1, 2, 3].map(|i| E4(core::array::from_fn(|l| u64::from(l == i))));
-        let weights = lay.fold_weights();
-        let (t0, z0) = (lay.t[0].0, lay.z[0].0);
-        let mut ops: Vec<LayerOp> = Vec::new();
-        let mut target = E4::ZERO;
-        let mut g_pow = E4::ONE;
-        #[cfg(test)]
-        let mut marks: Vec<(usize, E4)> = vec![(0, E4::ZERO)];
-
-        // Commit: A w - sum_j c_j T_j = 0.
-        ops.push(LayerOp {
-            blocks: (0..lay.w_planes)
-                .map(|p| (lay.w.offset + p * lay.r_blk, g_pow.scale(weights[p])))
-                .collect(),
-            base: adj.key_columns(key, lay.r_blk, &eta_cm),
-        });
-        let c_adj: Vec<[E4; PM60_D]> = c_polys
-            .par_iter()
-            .map(|c| adj.apply(&[ring_to_slots(c)]))
-            .collect();
-        let mut challenge_blocks = Vec::with_capacity(PLANES + Z_PLANES);
-        for (k, &eta) in eta_cm.iter().enumerate() {
-            for (d, &power) in POWERS.iter().enumerate() {
-                let plane = t0.offset + (DIGITS * k + d) * lay.m_pad;
-                challenge_blocks.push((plane, E4::ZERO.sub(g_pow.mul(eta)).scale(power)));
-            }
+            &linear,
+            &v,
+            &current.digits,
+            &current.masks,
+            partials,
+        )
+        .ok_or(ProveError::Sumcheck)?;
+        if let Some(cols) = current.columns {
+            return open_columns(
+                cols,
+                &current.roots,
+                tr,
+                sink,
+                &linear,
+                &v,
+                &r,
+                last,
+                privacy,
+            );
         }
-        target = target.add(g_pow.mul(shift.mul(spliff_verify::pcs::e4_sum(&eta_cm)).scale(OFFSET)));
-        g_pow = g_pow.mul(gamma);
-        #[cfg(test)]
-        marks.push((usize::MAX, target));
-
-        // Fold: the partial evaluation of w is sum_j c_j Z_j.
-        let mut fold_entries = Vec::with_capacity(lay.w_planes * lay.r_blk);
-        for p in 0..lay.w_planes {
-            let scale = g_pow.scale(weights[p]);
-            let plane = lay.w.offset + p * lay.r_blk;
-            fold_entries.extend(eq_row.iter().enumerate().map(|(rho, &e)| (plane + rho, scale.mul(e))));
-        }
-        ops.push(LayerOp::sparse(fold_entries, u_fold));
-        for (limb, &basis) in limbs.iter().enumerate() {
-            for (d, &power) in POWERS.iter().enumerate() {
-                let plane = z0.offset + (DIGITS * limb + d) * lay.m_pad;
-                challenge_blocks.push((plane, E4::ZERO.sub(g_pow.mul(basis)).scale(power)));
-            }
-        }
-        ops.push(LayerOp {
-            blocks: challenge_blocks,
-            base: c_adj,
-        });
-        target = target.add(g_pow.mul(shift.mul(offset)));
-        g_pow = g_pow.mul(gamma);
-        #[cfg(test)]
-        marks.push((ops.len(), target));
-
-        // Eval: the Z_j give the claimed value.
-        ops.push(LayerOp::sparse(
-            plane_entries(z0, lay.m_pad, &eq_col[..lay.m], &limbs, g_pow),
-            eq_coeff,
-        ));
-        let eval_shift = spliff_verify::pcs::e4_sum(&eq_col[..lay.m])
-            .mul(spliff_verify::pcs::e4_sum(&eq_coeff))
-            .mul(offset);
-        target = target.add(g_pow.mul(val_cur.sub(eval_shift)));
-        g_pow = g_pow.mul(gamma);
-        #[cfg(test)]
-        marks.push((ops.len(), target));
-
-        for (checks, levels, low, root) in [
-            (&t_checks, &lay.t, lay.t_low, &tree.root),
-            (&z_checks, &lay.z, lay.z_low, &z_tree.root),
-        ] {
-            for (d, check) in checks.iter().enumerate() {
-                let (seg, len, r_blk, m_pad) = levels[d];
-                let next = levels.get(d + 1).map(|level| level.0);
-                let eq_rb = eq_e4(&check.r_b);
-                push_tree_lhs(
-                    &mut ops,
-                    key,
-                    seg,
-                    len,
-                    r_blk,
-                    next.is_some(),
-                    check.m_cur,
-                    &eq_rb,
-                    &check.eta,
-                    &adj,
-                    g_pow,
-                );
-                let minus = E4::ZERO.sub(g_pow);
-                let entries = match next {
-                    Some(next) => plane_entries(next, m_pad, &eq_rb[..check.m_cur], &check.eta, minus),
-                    None => {
-                        let mut entries = Vec::with_capacity(LOW_RINGS);
-                        for (k, &eta) in check.eta.iter().enumerate() {
-                            for (d, &power) in LOW_POWERS.iter().enumerate() {
-                                entries.push((low.offset + LOW_DIGITS * k + d, minus.mul(eta).scale(power)));
-                            }
-                        }
-                        entries
+        let at = v.at(&r, linear.eval(&r), w);
+        let end = Endpoint::new(tr, r, last, w, at);
+        let tree = current.tree.ok_or(ProveError::Layout)?;
+        let lay = Layer::new(shape).ok_or(ProveError::Layout)?;
+        let row = eq_e4(&end.r[6..17]);
+        let read = |i| Committed::ring(&current.digits, i);
+        let mut z = vec![[0; 64]; PCS_Z_RINGS * lay.mp];
+        for j in 0..lay.m {
+            let start = j * PCS_BLOCK;
+            let vals = block_partial(
+                &row,
+                (start..shape.size.min(start + PCS_BLOCK)).map(read),
+                privacy,
+            );
+            for (k, value) in vals.iter().enumerate() {
+                for (l, &limb) in value.0.iter().enumerate() {
+                    for (d, digit) in decomp_u60(limb).into_iter().enumerate() {
+                        z[(4 * l + d) * lay.mp + j][k] = digit;
                     }
-                };
-                ops.push(LayerOp::sparse(entries, u_fold));
-                target = target.add(g_pow.mul(check.target(&u_fold, next.is_none().then_some(root))));
-                g_pow = g_pow.mul(gamma);
-                #[cfg(test)]
-                marks.push((ops.len(), target));
+                }
             }
         }
-
-        let (ring_weights, basis) = lookup.ring_weights(&lay.range);
-        ops.push(LayerOp::sparse(
-            ring_weights
-                .into_iter()
-                .enumerate()
-                .map(|(i, w)| (i, g_pow.mul(w)))
-                .collect(),
-            basis,
-        ));
-        target = target.add(g_pow.mul(lookup.target));
-        #[cfg(test)]
-        if edit.is_none() {
-            marks.push((ops.len(), target));
-            // Commit and Fold share the challenge operator, so they are checked together.
-            let values: Vec<E4> = ops.iter().map(|op| tests::op_value(op, w_next)).collect();
-            let mut sum = E4::ZERO;
-            let mut done = 0;
-            for (i, &(end, want)) in marks.iter().enumerate().skip(1) {
-                if end == usize::MAX {
-                    continue;
-                }
-                for v in &values[done..end] {
-                    sum = sum.add(*v);
-                }
-                done = end;
-                assert!(sum == want, "layer {index}: equation group ending at mark {i} of {}", marks.len());
+        let mut z = PcsTree::commit_with(key, z, privacy);
+        hide_tree(&mut z, key, &[], profile, privacy)?;
+        roots.extend_from_slice(&z.root);
+        tr.absorb_rings(b"layer/u-z", &z.root);
+        let c = fold_challenges(tr, b"layer/fold", lay.m);
+        let coins: Vec<_> = c.iter().map(|a| a.map(i32::from)).collect();
+        let folded = fold_blocks(&coins, PCS_BLOCK, shape.size, &read, privacy);
+        let mut data = Zeroizing::new(vec![[0; 64]; lay.next.data]);
+        for (i, x) in folded.iter().enumerate() {
+            for (a, &b) in data[lay.w.offset + i].iter_mut().zip(x) {
+                *a = i16::try_from(b).map_err(|_| ProveError::Response)? as i32;
             }
         }
-
-        let (r_next, val_next) = prove_layer_ops_sumcheck(ops, w_next, tr, sink, target)
+        for (i, (spec, levels, lo)) in [
+            (&lay.t, &tree.levels[1..], &tree.root_lo),
+            (&lay.z, &z.levels[..], &z.root_lo),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if spec.len() != levels.len() {
+                return Err(ProveError::Layout);
+            }
+            for (&(seg, len, _, _), level) in spec.iter().zip(levels) {
+                data[seg.offset..][..len].copy_from_slice(level);
+            }
+            data[lay.low[i].offset..][..PCS_ULO_RINGS].copy_from_slice(lo);
+        }
+        let next = Committed::new(key, lay.next, &|i| data[i], profile, privacy)?;
+        roots.extend_from_slice(&next.roots);
+        tr.absorb_rings(b"layer/next", &next.roots);
+        let checks = Checks::new(tr, &lay, &c, &end, [&tree.root, &z.root]);
+        let ops = operators(key, &lay, &coins, &end, &checks);
+        claim = checks.target;
+        let mask = LinearMask::new(&next.linear, &mut claim);
+        (point, scale) = layer_sumcheck(ops, &data, tr, sink, checks.target, Some(mask))
             .ok_or(ProveError::Sumcheck)?;
         current = next;
-        r_cur = r_next;
-        val_cur = val_next;
-    }
-    unreachable!()
-}
-
-/// The multilinear extension of `data` at `point`.
-pub fn evaluate(data: &[Ring], point: &[E4]) -> E4 {
-    super::eval_rings_e4(data, point)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use spliff_verify::pcs::{layers, E4Cursor};
-
-    /// The inner product of one operator with the vector.
-    pub(super) fn op_value(op: &LayerOp, w: &[Ring]) -> E4 {
-        op.witnesses(w)
-            .iter()
-            .zip(&op.base)
-            .fold(E4::ZERO, |sum, (a, b)| sum.add(spliff_verify::pcs::e4_dot(a, b)))
-    }
-
-    fn rings(n: usize, seed: u8) -> Vec<Ring> {
-        let mut tr = Transcript::new(&[seed; 32], &[1; 32]);
-        (0..n)
-            .map(|r| {
-                core::array::from_fn(|_| {
-                    if r % 7 == 3 {
-                        0
-                    } else {
-                        (tr.draw_u64_p60(b"digit") % 4096) as i32 - 2048
-                    }
-                })
-            })
-            .collect()
-    }
-
-    struct Run {
-        s: usize,
-        first: Vec<Ring60>,
-        roots: Vec<Ring60>,
-        messages: Vec<(spliff_core::Slot8, spliff_core::Slot8)>,
-        point: Vec<E4>,
-        value: E4,
-        opening: Result<Opening, ProveError>,
-    }
-
-    fn run(key: &PcsKey, data: Vec<Ring>, tamper: Option<&Tamper<'_>>) -> Run {
-        let s = data.len();
-        let mode = PrivacyMode::ZkConstantTime;
-        let mut tr = Transcript::new(&[1; 32], &[42; 32]);
-        let committed = Committed::commit(key, data.clone(), mode);
-        let first = committed.rings().to_vec();
-        tr.absorb_rings(b"first", &first);
-        let vars = 6 + s.next_power_of_two().ilog2() as usize;
-        let point: Vec<E4> = (0..vars).map(|_| tr.draw_e4(b"q")).collect();
-        let value = evaluate(&data, &point);
-        let mut roots = Vec::new();
-        let mut sink = E4Sink::default();
-        let opening = prove_with(
-            key, &mut tr, &mut roots, &mut sink, committed, None, 0, point.clone(), value, mode,
-            tamper,
-        );
-        Run {
-            s,
-            first,
-            roots,
-            messages: sink.finish(),
-            point,
-            value,
-            opening,
-        }
-    }
-
-    fn check(key: &PcsKey, run: &Run) -> Option<Leaf> {
-        let mut tr = Transcript::new(&[1; 32], &[42; 32]);
-        tr.absorb_rings(b"first", &run.first);
-        let point: Vec<E4> = (0..run.point.len()).map(|_| tr.draw_e4(b"q")).collect();
-        assert_eq!(point, run.point);
-        let mut roots = run.roots.as_slice();
-        let mut cursor = E4Cursor::new(&run.messages);
-        let leaf = layers::verify(
-            key, &mut tr, &mut roots, &mut cursor, run.s, 0, &run.first, point, run.value,
-        )?;
-        (roots.is_empty() && cursor.finish().is_some()).then_some(leaf)
-    }
-
-    /// The terminal relation: `A X - L = root` and `X(point) = value`.
-    fn leaf_holds(key: &PcsKey, leaf: &Leaf, opening: &Opening) -> bool {
-        let slots: Vec<Ring60> = opening.x.iter().map(ring_to_slots).collect();
-        let image = key.commit_block_coeff(&slots);
-        let image_ok = (0..PCS_RANK).all(|k| {
-            (0..PM60_D).all(|i| {
-                sub60(image[k][i], signed60(opening.low[k][i].into())) == leaf.root[k][i]
-            })
-        });
-        image_ok && opening.x.len() == leaf.width && evaluate(&opening.x, &leaf.point) == leaf.value
-    }
-
-    #[test]
-    fn layers_open_and_verify_from_one_column_to_several_layers() {
-        let key = PcsKey::expand(&[42; 32]);
-        for s in [1usize, 40, 64, 128, 129, 300, 2048, 2049, 2500, 4097, 9000, 40_000] {
-            let run = run(&key, rings(s, s as u8), None);
-            let opening = run.opening.as_ref().unwrap_or_else(|e| panic!("prove {s}: {e:?}"));
-            let leaf = check(&key, &run).unwrap_or_else(|| panic!("verify {s}"));
-            assert_eq!(leaf.root, opening.leaf.root);
-            assert_eq!(leaf.point, opening.leaf.point);
-            assert_eq!(leaf.value, opening.leaf.value);
-            assert!(leaf_holds(&key, &leaf, opening), "leaf relation at {s}");
-            let norm: f64 = opening.x.iter().chain(&opening.low).flatten().map(|&v| f64::from(v).powi(2)).sum();
-            assert!(norm.sqrt() < f64::from(1 << 24), "terminal witness norm at {s}");
-        }
-    }
-
-    #[test]
-    fn every_changed_root_or_message_is_rejected() {
-        let key = PcsKey::expand(&[42; 32]);
-        let run = run(&key, rings(2500, 9), None);
-        assert!(check(&key, &run).is_some());
-        for i in (0..run.roots.len()).step_by(5) {
-            let mut bad = clone(&run);
-            bad.roots[i][7] ^= 1;
-            assert!(check(&key, &bad).is_none(), "root {i}");
-        }
-        for i in (0..run.messages.len()).step_by(11) {
-            let mut bad = clone(&run);
-            bad.messages[i].0 .0[0] ^= 1;
-            assert!(check(&key, &bad).is_none(), "message {i}");
-        }
-        let mut bad = clone(&run);
-        bad.value = bad.value.add(E4::ONE);
-        assert!(check(&key, &bad).is_none());
-    }
-
-    fn clone(run: &Run) -> Run {
-        Run {
-            s: run.s,
-            first: run.first.clone(),
-            roots: run.roots.clone(),
-            messages: run.messages.clone(),
-            point: run.point.clone(),
-            value: run.value,
-            opening: Err(ProveError::Layout),
-        }
-    }
-
-    /// Audit test A: move a multiple of the top weight between two fold
-    /// planes. The recomposed fold, and with it every linear check, is
-    /// unchanged; one digit leaves the table.
-    #[test]
-    fn out_of_table_fold_digit_with_the_same_recomposition_is_rejected() {
-        let key = PcsKey::expand(&[42; 32]);
-        for (s, layer) in [(2500usize, 0usize), (40_000, 0), (40_000, 1)] {
-            let honest = run(&key, rings(s, 5), None);
-            assert!(check(&key, &honest).is_some());
-            let edit = |lay: &Layer, w: &mut [Ring]| {
-                assert_eq!(lay.w_planes, 2);
-                let weight = lay.fold_weights()[1] as i32;
-                let (low, top) = (lay.w.offset + 3, lay.w.offset + lay.r_blk + 3);
-                w[top][17] += 8192 / weight;
-                w[low][17] -= 8192;
-            };
-            let tampered = run(&key, rings(s, 5), Some(&Tamper { layer, edit: &edit }));
-            assert!(tampered.opening.is_ok(), "the prover finishes from the changed vector");
-            assert!(check(&key, &tampered).is_none(), "s = {s}, layer {layer}");
-        }
-    }
-
-    /// The same change inside the table is a different valid digit pair of
-    /// the same fold, so the checks that remain are the linear ones.
-    #[test]
-    fn in_table_redistribution_of_a_fold_coefficient_still_verifies() {
-        let key = PcsKey::expand(&[42; 32]);
-        let edit = |lay: &Layer, w: &mut [Ring]| {
-            let weight = lay.fold_weights()[1] as i32;
-            let (low, top) = (lay.w.offset + 3, lay.w.offset + lay.r_blk + 3);
-            let step = if w[top][17] < 0 { 1 } else { -1 };
-            if (w[low][17] - step * weight).abs() < 2048 {
-                w[top][17] += step;
-                w[low][17] -= step * weight;
-            }
-        };
-        let run = run(&key, rings(2500, 5), Some(&Tamper { layer: 0, edit: &edit }));
-        assert!(run.opening.is_ok());
-        assert!(check(&key, &run).is_some());
     }
 }

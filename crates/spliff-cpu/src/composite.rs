@@ -3,12 +3,12 @@
 mod transcript;
 use crate::{
     panel::{self, Panel, Products, Reduction, Session},
-    CpuEngine,
+    CpuEngine, Scratch,
 };
 use rayon::prelude::*;
 use spliff_core::{field::B4_RANK, B4Ring, PrivacyMode, SrelBundle, TableSpec};
 use spliff_prover::{
-    stage1::{FoldedLayout, RangeTree, ResidentFold},
+    stage1::{FoldedLayout, ResidentFold},
     FoldedTableState, FusedTableEngine, ProveError, TableInputStream,
 };
 use std::{
@@ -22,6 +22,7 @@ use std::{
     time::{Duration, Instant},
 };
 pub use transcript::{Fragment, PanelChain};
+use zeroize::Zeroize;
 
 /// Backends keep their own per-table allocations, feed one or several
 /// contiguous panels at a time, and never reseed a subrange as a new table.
@@ -47,15 +48,36 @@ pub struct Batch {
     pub trace_ms: f64,
 }
 
+impl Zeroize for Batch {
+    fn zeroize(&mut self) {
+        self.fragments.zeroize();
+        crate::wipe(&mut self.z);
+        crate::wipe(&mut self.cm);
+    }
+}
+
 impl Batch {
     pub fn append(&mut self, next: Self) {
-        self.fragments.extend(next.fragments);
+        self.append_with_privacy(next, PrivacyMode::default());
+    }
+
+    pub fn append_with_privacy(&mut self, next: Self, privacy: PrivacyMode) {
+        self.merge(&mut Scratch(next, privacy));
+    }
+
+    fn merge(&mut self, next: &mut Self) {
+        self.fragments.append(&mut next.fragments);
         panel::add_fold(&mut self.z, &mut self.cm, &next.z, &next.cm);
         self.trace_ms += next.trace_ms;
     }
     pub fn single(s: &Session, p: Panel, mut products: Products) -> Self {
         let mut batch = Self::buffer(0);
         batch.set_single(s, &p, &mut products);
+        if s.privacy == PrivacyMode::ZkConstantTime {
+            crate::wipe(&mut products.cm);
+            crate::wipe(&mut products.gram);
+            crate::wipe(&mut products.bin1);
+        }
         batch
     }
 
@@ -80,7 +102,7 @@ impl Batch {
         self.z.truncate(s.pack * s.spec.num_wires as usize);
         if beta < 0 {
             for v in &mut self.z {
-                *v = -*v;
+                *v = v.checked_neg().expect("fold too wide");
             }
         }
     }
@@ -123,7 +145,7 @@ impl Queue {
             if start == self.count || self.cancel.load(Acquire) {
                 return None;
             }
-            let end = self.count.min(self.reduced.load(Acquire) + self.window);
+            let end = self.count.min(self.reduced.load(Acquire).saturating_add(self.window));
             let fastest = self.micros.iter().map(|x| x.load(Relaxed)).min().unwrap();
             let own = self.micros[id].load(Relaxed);
             let slow_threshold = fastest.saturating_mul(2);
@@ -186,7 +208,9 @@ impl Queue {
 pub struct Lane<'a> {
     queue: &'a Queue,
     id: usize,
-    tx: mpsc::Sender<(Range<usize>, Batch)>,
+    tx: mpsc::Sender<(Range<usize>, Scratch<Batch>)>,
+    z_len: usize,
+    privacy: PrivacyMode,
     panels: usize,
     estimate: u64,
 }
@@ -199,8 +223,11 @@ impl Lane<'_> {
         assert!(max_batch > 0);
         while let Some(range) = self.queue.claim(self.id, max_batch) {
             let start = Instant::now();
-            let batch = execute(range.clone())?;
-            if batch.fragments.len() != range.len() {
+            let batch = Scratch(execute(range.clone())?, self.privacy);
+            if batch.fragments.len() != range.len()
+                || batch.z.len() != self.z_len
+                || batch.cm.len() != B4_RANK
+            {
                 return Err("incomplete panel batch".into());
             }
             let sample = (start.elapsed().as_micros() / range.len() as u128).max(1) as u64;
@@ -240,6 +267,7 @@ struct History {
 
 pub struct CompositeEngine {
     workers: Vec<Worker>,
+    cpu_threads: usize,
     history: Mutex<History>,
 }
 impl CompositeEngine {
@@ -250,6 +278,7 @@ impl CompositeEngine {
         crate::pin_rayon_pool();
         let mut e = Self {
             workers: vec![],
+            cpu_threads,
             history: Mutex::default(),
         };
         for _ in 0..cpu_threads {
@@ -288,7 +317,20 @@ impl CompositeEngine {
             return Err("no panel workers".into());
         }
         let begin = Instant::now();
-        let s = Session::new(spec, input.total_rows(), seed, mode);
+        let rows = input.total_rows();
+        let (pack, _) = spliff_core::b4::layout(spec.num_wires as usize)
+            .ok_or("unsupported table width")?;
+        if rows.div_ceil(pack as u64) > i32::MAX as u64 / 127 {
+            return Err("table exceeds signed fold capacity".into());
+        }
+        if !spec.check_schedule() {
+            return Err("invalid table schedule".into());
+        }
+        let s = if self.cpu_threads == self.workers.len() {
+            Session::for_cpu_replay(spec, rows, seed, mode)
+        } else {
+            Session::new(spec, rows, seed, mode)
+        };
         let mut reduction = Reduction::new(&s, idx, self.name());
         let shape = (
             spec.num_wires,
@@ -323,7 +365,6 @@ impl CompositeEngine {
             cancel: AtomicBool::new(false),
             micros,
         };
-        let mut digest = PanelChain::new(*seed);
         let mut spawn_order: Vec<usize> = (0..self.workers.len()).collect();
         spawn_order.sort_by_key(|&id| q.micros[id].load(Relaxed));
         let stats = thread::scope(|scope| -> Result<Vec<_>, String> {
@@ -344,6 +385,8 @@ impl CompositeEngine {
                     queue: &q,
                     id,
                     tx: tx.clone(),
+                    z_len: s.pack * spec.num_wires as usize,
+                    privacy: s.privacy,
                     panels: 0,
                     estimate: q.micros[id].load(Relaxed),
                 };
@@ -365,19 +408,20 @@ impl CompositeEngine {
                             return Err("panel worker exited before queue drained".into());
                         }
                         let ms_per_panel = lane.estimate as f64 / 1e3;
-                        std::mem::forget(cancel);
-                        Ok(WorkerStats {
+                        let stats = WorkerStats {
                             device: w.backend.label(),
                             panels: lane.panels,
                             ms_per_panel,
-                        })
+                        };
+                        std::mem::forget(cancel);
+                        Ok(stats)
                     }),
                 ));
             }
             drop(tx);
-            let mut waiting: BTreeMap<usize, (Range<usize>, Batch)> = BTreeMap::new();
+            let mut waiting: BTreeMap<usize, (Range<usize>, Scratch<Batch>)> = BTreeMap::new();
             let mut next = 0;
-            for (range, batch) in rx {
+            for (range, mut batch) in rx {
                 // Adjacent ranges can share a single integer and B4
                 // accumulator even while a gap delays their transcripts.
                 if let Some((prev, part)) = waiting
@@ -387,22 +431,25 @@ impl CompositeEngine {
                     .filter(|(r, _)| r.end == range.start)
                 {
                     prev.end = range.end;
-                    part.append(batch);
+                    part.merge(&mut batch);
                 } else {
                     assert!(waiting.insert(range.start, (range, batch)).is_none());
                 }
                 while let Some((indices, part)) = waiting.remove(&next) {
-                    for root in part.fragments {
-                        digest.push(root);
-                    }
                     next = indices.end;
-                    reduction.merge(&s, indices, &part.z, &part.cm, part.trace_ms);
+                    reduction.push_batch(&s, indices, &part);
                     q.reduced.store(next, Release);
                 }
             }
-            let mut ordered: Vec<(usize, WorkerStats)> = handles
+            // Join all handles before propagating errors. Otherwise a second
+            // panic on a dropped handle escapes the fallible scope.
+            let joined: Vec<_> = handles
                 .into_iter()
-                .map(|(id, h)| Ok((id, h.join().map_err(|_| "panel worker panicked")??)))
+                .map(|(id, h)| (id, h.join()))
+                .collect();
+            let mut ordered: Vec<(usize, WorkerStats)> = joined
+                .into_iter()
+                .map(|(id, result)| Ok((id, result.map_err(|_| "panel worker panicked")??)))
                 .collect::<Result<Vec<_>, String>>()?;
             ordered.sort_by_key(|(id, _)| *id);
             let stats = ordered.into_iter().map(|(_, st)| st).collect();
@@ -412,8 +459,7 @@ impl CompositeEngine {
             Ok(stats)
         })?;
         *history = History { shape, stats };
-        let hash = digest.finish();
-        Ok(reduction.finish_digest(&s, begin.elapsed().as_secs_f64() * 1e3, hash))
+        Ok(reduction.finish(&s, begin.elapsed().as_secs_f64() * 1e3))
     }
 }
 // Shared-column work is split *before* the commitment. Workers may
@@ -428,7 +474,7 @@ impl TableInputStream for Window<'_> {
         self.rows
     }
     fn fill_batch(&self, start: u64, n: usize, p: &mut [u32], h: &mut [u32]) {
-        assert!(start + n as u64 <= self.rows);
+        assert!(start <= self.rows && n as u64 <= self.rows - start);
         self.input.fill_batch(self.start + start, n, p, h)
     }
 }
@@ -437,7 +483,16 @@ impl CompositeEngine {
         let mut engines: Vec<_> = self
             .workers
             .iter()
-            .filter_map(|w| Some((w.backend.shared_engine()?, w.initial_us)))
+            .enumerate()
+            .filter_map(|(i, w)| {
+                // CPU replay workers each own one thread. For shared work
+                // a single CpuEngine already schedules the whole Rayon pool.
+                if i != 0 && i < self.cpu_threads {
+                    return None;
+                }
+                let lanes = if i == 0 { self.cpu_threads.max(1) } else { 1 };
+                Some((w.backend.shared_engine()?, w.initial_us.div_ceil(lanes as u64)))
+            })
             .collect();
         engines.sort_by_key(|x| x.1);
         engines
@@ -543,15 +598,6 @@ impl FusedTableEngine for CompositeEngine {
         self.try_shared(|e| e.packed_b4(layout, words, privacy))
     }
 
-    fn b4_range_tree(
-        &self,
-        digits: &[i16],
-        start: usize,
-        counts: &[i64],
-        pole: spliff_core::E4,
-    ) -> Result<Box<dyn RangeTree + '_>, ProveError> {
-        self.try_shared(|e| e.b4_range_tree(digits, start, counts, pole))
-    }
 
     fn trace_table(
         &self,
@@ -562,34 +608,61 @@ impl FusedTableEngine for CompositeEngine {
     ) -> Result<(), ProveError> {
         let (pack, k) =
             spliff_core::b4::layout(spec.num_wires as usize).ok_or(ProveError::Unsupported)?;
-        let height = pack * k;
-        let rows = input.total_rows() as usize;
-        let shares = self.shares(rows.div_ceil(height));
+        let height = (pack * k) as u64;
+        let rows = input.total_rows();
+        let panels = u32::try_from(rows.div_ceil(height)).map_err(|_| ProveError::Size)? as usize;
+        // Bound the extra ordered copies regardless of table size. Native
+        // engines can still combine consecutive panels in one submission.
+        let stride = (spec.num_wires as usize * pack).div_ceil(256) * 8;
+        let window = ((32 << 20) / (k * stride * 4)).clamp(1, 128);
+        let shares = self.shares(panels.min(window).max(1));
         if shares.is_empty() {
             return Err(ProveError::Unsupported);
         }
         if shares.len() == 1 {
             return shares[0].0.trace_table(spec, input, privacy, sink);
         }
-        let parts = shares
-            .into_par_iter()
-            .map(|(engine, range)| {
-                let start = range.start * height;
-                let view = Window {
-                    input,
-                    start: start as u64,
-                    rows: (rows.min(range.end * height) - start) as u64,
-                };
-                let mut blocks = vec![];
-                engine.trace_table(spec, &view, privacy, &mut |n, pack, w| {
-                    blocks.push((n, pack, w.to_vec()));
-                    Ok(())
-                })?;
-                Ok(blocks)
-            })
-            .collect::<Result<Vec<_>, ProveError>>()?;
-        for (n, pack, w) in parts.into_iter().flatten() {
-            sink(n, pack, &w)?;
+        for first in (0..panels).step_by(window) {
+            let tail;
+            let ranges = if panels - first >= window || first == 0 {
+                &shares
+            } else {
+                tail = self.shares(panels - first);
+                &tail
+            };
+            let parts = ranges
+                .par_iter()
+                .map(|(engine, range)| {
+                    let start = (first + range.start) as u64 * height;
+                    let view = Window {
+                        input,
+                        start,
+                        rows: (rows - start).min(range.len() as u64 * height),
+                    };
+                    let mut remaining = view.rows as usize;
+                    let mut blocks = vec![];
+                    engine.trace_table(spec, &view, privacy, &mut |n, packing, w| {
+                        if n == 0
+                            || n > remaining
+                            || packing != pack
+                            || (n < remaining && !n.is_multiple_of(pack))
+                            || w.len() != n.div_ceil(pack) * stride
+                        {
+                            return Err(ProveError::Layout);
+                        }
+                        remaining -= n;
+                        blocks.push((n, Scratch(w.to_vec(), privacy)));
+                        Ok(())
+                    })?;
+                    if remaining != 0 {
+                        return Err(ProveError::Layout);
+                    }
+                    Ok(blocks)
+                })
+                .collect::<Result<Vec<_>, ProveError>>()?;
+            for (n, w) in parts.into_iter().flatten() {
+                sink(n, pack, &w)?;
+            }
         }
         Ok(())
     }
@@ -601,20 +674,27 @@ impl FusedTableEngine for CompositeEngine {
         chunks: &[spliff_core::OneHotChunkSpec],
         privacy: PrivacyMode,
     ) -> Result<Vec<u32>, ProveError> {
+        if !(1..=128).contains(&columns.len()) || width == 0 {
+            return Err(ProveError::Layout);
+        }
         let shares = self.shares(columns.len().div_ceil(16));
         if shares.is_empty() {
             return Err(ProveError::Unsupported);
         }
+        let commit = |(engine, r): (&dyn FusedTableEngine, Range<usize>)| {
+            let part = &columns[r.start * 16..columns.len().min(r.end * 16)];
+            let images = engine.commit_binary_packed(part, width, chunks, privacy)?;
+            if images.len() != part.len() * spliff_core::b4::IMAGE {
+                return Err(ProveError::Layout);
+            }
+            Ok(images)
+        };
+        if shares.len() == 1 {
+            return commit(shares.into_iter().next().unwrap());
+        }
         let parts = shares
             .into_par_iter()
-            .map(|(engine, r)| {
-                engine.commit_binary_packed(
-                    &columns[r.start * 16..columns.len().min(r.end * 16)],
-                    width,
-                    chunks,
-                    privacy,
-                )
-            })
+            .map(commit)
             .collect::<Result<Vec<_>, ProveError>>()?;
         Ok(parts.into_iter().flatten().collect())
     }

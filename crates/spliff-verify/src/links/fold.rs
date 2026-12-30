@@ -43,6 +43,11 @@ impl Layout {
         self.count_cone_rows(s, true)
     }
 
+    /// Number of bits emitted by `visit_v` across all explicit panels.
+    pub fn explicit_gram_rows(&self, s: &SrelBundle) -> Option<u64> {
+        self.count_cone_rows(s, false)
+    }
+
     fn count_cone_rows(&self, s: &SrelBundle, folded: bool) -> Option<u64> {
         if self.k == 0 || self.n.len() != s.tables.len() {
             return None;
@@ -66,7 +71,7 @@ impl Layout {
     /// SPLL60 keeps its four-byte entries for every previously representable
     /// cone. The public shape unambiguously selects eight bytes above that.
     pub fn gram_entry_bytes(&self, s: &SrelBundle) -> Option<usize> {
-        let rows = self.count_cone_rows(s, false)?;
+        let rows = self.explicit_gram_rows(s)?;
         (rows < spliff_core::field::P60 / 2).then_some(if rows > u64::from(u32::MAX) {
             8
         } else {
@@ -318,17 +323,38 @@ impl Layout {
 pub fn alpha(tr: &mut Transcript, k: usize) -> Vec<Row> {
     let mut rng = blake3::Hasher::new_keyed(&tr.squeeze_digest(b"shared-alpha")).finalize_xof();
     let mut a = vec![[0; TAU]; k];
+    let mut bytes = [0; 1024];
+    let mut pos = bytes.len();
     for x in a.iter_mut().flatten() {
         loop {
-            let mut b = [0];
-            rng.fill(&mut b);
-            if b[0] != 255 {
-                *x = i16::from(b[0]) - 127;
+            if pos == bytes.len() {
+                rng.fill(&mut bytes);
+                pos = 0;
+            }
+            let b = bytes[pos];
+            pos += 1;
+            if b != 255 {
+                *x = i16::from(b) - 127;
                 break;
             }
         }
     }
     a
+}
+
+#[cfg(test)]
+#[test]
+fn buffered_alpha_preserves_rejection_order() {
+    let mut tr = Transcript::cascade();
+    let got = alpha(&mut tr.clone(), 128);
+    let mut rng = blake3::Hasher::new_keyed(&tr.squeeze_digest(b"shared-alpha")).finalize_xof();
+    for &x in got.iter().flatten() {
+        let mut b = [255];
+        while b[0] == 255 {
+            rng.fill(&mut b);
+        }
+        assert_eq!(x, i16::from(b[0]) - 127);
+    }
 }
 
 /// Return the canonical frequency-domain image, in [rank, prime, slot] order.
@@ -365,7 +391,7 @@ pub fn visit_v(
         // Mixed last panel: active - bit is Boolean iff no bit
         // is set in a padded column. Wire one is the active mask.
         if partial {
-            emit(at(1) - at(i));
+            emit(at(1).checked_sub(at(i))?);
         }
     }
     for g in &spec.constraints {
@@ -386,7 +412,7 @@ pub fn visit_v(
         }
         emit(f);
         if let Some((a, b)) = g.mul_pair {
-            emit((at(a as usize) + at(b as usize)).checked_sub(f.checked_mul(2)?)?);
+            emit(at(a as usize).checked_add(at(b as usize))?.checked_sub(f.checked_mul(2)?)?);
         }
     }
     Some(())
@@ -467,14 +493,16 @@ pub fn check_fold(
         public += l.n[t] * pt;
     }
     for a in 0..l.k {
+        let mut ga = [0i128; TAU];
+        for (&entry, coin) in g[a * l.k..][..l.k].iter().zip(alpha) {
+            for (dst, &weight) in ga.iter_mut().zip(coin) {
+                *dst += i128::from(entry) * i128::from(weight);
+            }
+        }
         for j in 0..TAU {
             sums[j] -= i128::from(g[a * l.k + a]) * i128::from(alpha[a][j]);
-            let mut ga = 0i128;
-            for b in 0..l.k {
-                ga += i128::from(g[a * l.k + b]) * i128::from(alpha[b][j]);
-            }
             for i in 0..=j {
-                gram[j][i] = gram[j][i].checked_sub(ga * i128::from(alpha[a][i]))?;
+                gram[j][i] = gram[j][i].checked_sub(ga[j] * i128::from(alpha[a][i]))?;
             }
         }
     }

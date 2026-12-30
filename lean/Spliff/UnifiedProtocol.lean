@@ -1,8 +1,11 @@
 import Spliff.SingleRingZeroBridge
-import Spliff.ZeroKnowledge
+import Spliff.ZeroKnowledge.Base
 
 /-! Integer rows, off-diagonal Gram calculus, 3-ring projection soundness,
-    Hotwire cycle coverage, and composed SPLF60 v0.3 protocol soundness.
+    Hotwire cycle coverage, and composed SPLF60 v0.3.0 equations.
+    The standalone B4 branch uses two split-key residuals. The linked
+    pre-fold theorems below are conditional on their single-residue
+    hypotheses. The two-column hop at the end is historical.
     Coordinates follow `Spliff.mle` (least significant bit first). -/
 namespace Spliff.UnifiedProtocol
 open Spliff.SingleRingZeroBridge Lean.Grind PositiveConeGram.Gates
@@ -344,8 +347,9 @@ private theorem quotientBound {M : Nat} (A Z : Fin M → Int) (C p : Int)
 /-- One shared key, with a prime per image coordinate. Negacyclic rows may
     negate canonical coefficients. The quotient vector exists, and any
     bounded vector passing the PM60 test agrees with it coordinatewise.
-    Parameterized over `imgDim` so rank 4 (`2048`), rank 5 (`2560`),
-    rank 6 (`3072`), and rank 8 (`4096`) share one theorem. -/
+    The v0.3.0 image has 3072 coordinates (two primes, six rows, degree 256).
+    The single-residue pre-fold is a restricted model. For the standalone
+    split-key check use `b4_split_to_pm60_nowrap_sound`. -/
 theorem shared_b4_cross_table_prefold_sound {imgDim L M : Nat} (hm : M ≤ 65536)
     (p : Fin imgDim → Int) (hp : ∀ j, p j = 2013265921 ∨ p j = 2130706433)
     (A : Fin imgDim → Fin M → Int) (ha : ∀ j m, (A j m).natAbs < p j)
@@ -2342,12 +2346,12 @@ structure Splf60V03Instance where
   -- Hotwire cycle trace
   cycles : List Nat
   -- Shared-`B4` cross-table pre-fold & `PM60` bridge quotient
-  p : Fin 4096 → Int
-  A_b4 : Fin 4096 → Fin M → Int
+  p : Fin V03.b4Image → Int
+  A_b4 : Fin V03.b4Image → Fin M → Int
   Z_b4 : Fin L → Fin M → Int
-  C_b4 : Fin L → Fin 4096 → Int
+  C_b4 : Fin L → Fin V03.b4Image → Int
   γ : Fin L → Int
-  qClaim : Fin 4096 → Int
+  qClaim : Fin V03.b4Image → Int
   -- Two-fork Whiteout Mod-4 terminal in `R_60`
   A_term : Fin rank → Fin width → R60
   T_term : Fin rank → R60
@@ -2362,7 +2366,7 @@ structure Splf60V03Instance where
   tieMask : Fin 3 → Spliff.ZK.LinearTail
   rhs : Fin 3 → F
 
-/-- All concrete verifier checks across every layer of `SPLF60` v0.3. -/
+/-- Hypotheses of the single-residue algebraic model, including two accepting forks. -/
 structure Splf60V03Verified (inst : Splf60V03Instance) : Prop where
   -- (1) Global cross-table positive-cone Gram diagonal check
   gramDiag : (inst.blocks.map sqNorm).sum = (inst.blocks.map List.sum).sum
@@ -2407,14 +2411,15 @@ structure Splf60V03Verified (inst : Splf60V03Instance) : Prop where
     Spliff.ZK.maskedTie (mulRq P60 64 (adjointRq (pad64 (inst.mix t))) inst.x_tie)
       (inst.tieMask t) 0 = inst.rhs t
 
-/-- **End-to-End Composed `SPLF60` v0.3 Knowledge-Soundness & Zero-Knowledge Theorem**:
-Composes every active layer of the unified `SPLF60` v0.3 verifier into one theorem:
+/-- **Composed algebraic checks for SPLF60 v0.3.0.**
+The hiding conclusion is limited to the tie tails. The standalone B4
+verifier checks two split residuals as in `b4_split_to_pm60_nowrap_sound`.
 1. Global cross-table positive-cone Gram bitness (`shared_gram_diagonal_iff`),
 2. `(V8)` strict `ℤ` one-hotness (`z_onehot_linear_iff`) and exact `d = 1` linear
    `Shout` lookup (`shout_one_chunk_linear`),
 3. Exact 8-byte virtual carry chain (`virtual_byte_carry_add64_iff`),
 4. Exact non-power-of-two `Hotwire` cycle permutation (`hotwire_cycle_permutation_iff`),
-5. Exact no-wrap `B4 -> PM60` integer quotient & residue agreement across all 4,096
+5. Exact no-wrap `B4 -> PM60` integer quotient & residue agreement across all 3,072
    image coordinates (`shared_b4_cross_table_prefold_sound`),
 6. Constructive Whiteout Mod-4 two-fork extraction in `R_60` (`mod4_lift_unit_diff`):
    extracts `x_ext` satisfying `A_term · x_ext = T_term` over `R_60`,
@@ -2442,7 +2447,7 @@ theorem spliff_v03_unified_composed_soundness (inst : Splf60V03Instance)
     -- (4) Exact non-power-of-two Hotwire cycle permutation
     inst.cycles.Perm (List.range inst.T_cyc) ∧
     -- (5) Exact zero-wrap `B4 -> PM60` integer quotient & residue equality
-    (∀ j : Fin 4096,
+    (∀ j : Fin V03.b4Image,
       (dFold j - cFold j).natAbs < P60 / 2 ∧
       dFold j - cFold j = inst.p j * inst.qClaim j ∧
       dFold j % inst.p j = cFold j) ∧
@@ -2489,7 +2494,7 @@ theorem spliff_v03_unified_composed_soundness (inst : Splf60V03Instance)
   -- (5) Shared-B4 pre-fold & no-wrap PM60 quotient
   obtain ⟨_, Q, hQ⟩ := shared_b4_cross_table_prefold_sound hv.mBound inst.p hv.primes
     inst.A_b4 hv.aBound inst.Z_b4 hv.zBound inst.C_b4 hv.b4Commit inst.γ hv.gammaBound
-  have hb4 : ∀ j : Fin 4096,
+  have hb4 : ∀ j : Fin V03.b4Image,
       (dFold j - cFold j).natAbs < P60 / 2 ∧
       dFold j - cFold j = inst.p j * inst.qClaim j ∧
       dFold j % inst.p j = cFold j := by
@@ -2523,11 +2528,8 @@ theorem spliff_v03_unified_composed_soundness (inst : Splf60V03Instance)
     rw [hct, negacyclic_adjoint_constant_term] at htie
     exact htie
 
-/-! ## Lean-to-Rust Alignment Upgrades (Cold-Eyes Audit Lens 4)
-
-Four formal-to-Rust theorems closing the remaining model gaps between Lean 4.37.1
-and the live `spliff-verify` / `spliff-core` crates:
-1. `spliff_v03_linked_end_to_end_soundness`: True cross-layer linked `SPLF60` v0.3
+/-! ## Linked equations, auxiliary projection models and historical hop
+1. `spliff_v03_linked_end_to_end_soundness`: Cross-layer linked `SPLF60` v0.3
    theorem tying Stage-1 `W` -> `blocks` -> `Z_b4 = W · Alpha` -> `B4 -> PM60` quotient
    -> SHUTTLE `CompressT` (`T = 2^{18} T_1 + T_0`, `|T_0| ≤ 2^{17}`) + `use_hint`
    2-fork extraction `(xExt, eExt)` -> 3-ring masked constant-term ties directly on `xExt`.
@@ -2538,7 +2540,7 @@ and the live `spliff-verify` / `spliff-core` crates:
 3. `kronecker_bin1_fractional_clearing`: Exact 2-level Kronecker `Bin1^{(2)}`
    (`J_2 (I_blocks ⊗ J_1)`, matching `spliff-verify/src/links/bin1.rs`) fractional
    clearing bound `≤ 2^{-R_1} + 2^{-R_2}` (`2^{-255}` at `R_1 = R_2 = 256`, zero CLT).
-4. `two_column_hop_three_fork_sound`: 2-column `hop::fold` (`spliff-verify/src/hop.rs`)
+4. `two_column_hop_three_fork_sound`: retired two-column `hop::fold`,
    3-fork Vandermonde quadratic extraction recovering `D = L_0 x_0 + L_1 x_1`,
    `E_0 = L_1 x_0`, `E_2 = L_0 x_1`, plus 2-fork commitment extraction `A x_0 = T_0 ∧ A x_1 = T_1`. -/
 
@@ -2846,7 +2848,7 @@ private theorem vecSq64_bound_const {n : Nat} (v : Fin n → Fin 64 → Int) (B 
 
 /-- **Cross-Layer Linked `SPLF60` v0.3 Instance** tying Stage-1 witness matrix `W` directly to
 the extracted terminal witness `xExt`, global Gram blocks, folded `Z_b4 = W · Alpha`,
-parameterized `B4` rank (`b4Rank = 5` / `6` / `8`, `2 * b4Rank * 256` coordinates),
+the rank-six `B4` image (`2 * 6 * 256 = 3072` coordinates),
 SHUTTLE `CompressT` (`T_true = 2^{18} T_1 + T_0`, `|T_0| ≤ 2^{17}`), explicit `use_hint`
 nonce-drop (`riceK + 2`) reconstruction of `z2Int_1, z2Int_2`, verifier response norm gates
 (`|z_1| ≤ 12 · 2^k` and `l2Sq z_1 z_2 ≤ 2 (width + rank) · 64 · 2^{2k}`), and 3-ring masked
@@ -2858,7 +2860,6 @@ structure Splf60V03LinkedInstance where
   N_lut : Nat
   W_cyc : Nat
   T_cyc : Nat
-  b4Rank : Nat
   rank : Nat
   width : Nat
   riceK : Nat
@@ -2879,12 +2880,12 @@ structure Splf60V03LinkedInstance where
   cOut : Int
   -- Hotwire cycle trace
   cycles : List Nat
-  -- Shared-`B4` commitment (`2 * b4Rank * 256` image coordinates) & `PM60` bridge quotient
-  p : Fin (2 * b4Rank * 256) → Int
-  A_b4 : Fin (2 * b4Rank * 256) → Fin M → Int
-  C_b4 : Fin L → Fin (2 * b4Rank * 256) → Int
+  -- Shared-`B4` commitment (`2 * 6 * 256` image coordinates) & `PM60` bridge quotient
+  p : Fin V03.b4Image → Int
+  A_b4 : Fin V03.b4Image → Fin M → Int
+  C_b4 : Fin L → Fin V03.b4Image → Int
   γ : Fin L → Int
-  qClaim : Fin (2 * b4Rank * 256) → Int
+  qClaim : Fin V03.b4Image → Int
   -- SHUTTLE `CompressT` (`T_true = 2^{18} T_1 + T_0`, `|T_0| ≤ 2^{17}`) + integer responses + `use_hint` carries
   A_term : Fin rank → Fin width → R60
   T1_term : Fin rank → R60
@@ -2949,7 +2950,7 @@ def Splf60V03LinkedInstance.xExt (inst : Splf60V03LinkedInstance) (col : Fin ins
   let uInv := invRq P60 3 ZETA16 fDiff
   mulRq P60 64 uInv (fun k => inst.z1_1 col k - inst.z1_2 col k)
 
-/-- Verifier L2 acceptance bound `2 * (width + rank) * 64 * 2^{2 * riceK}` (`terminal.rs:469`). -/
+/-- Verifier L2 acceptance bound `2 * (width + rank) * 64 * 2^{2 * riceK}` (`terminal.rs::verify_direct`). -/
 def Splf60V03LinkedInstance.termNormBoundSq (inst : Splf60V03LinkedInstance) : Nat :=
   2 * (inst.width + inst.rank) * 64 * 2 ^ (2 * inst.riceK)
 
@@ -2959,7 +2960,7 @@ def Splf60V03LinkedInstance.B_relaxed (inst : Splf60V03LinkedInstance) : Nat :=
 
 /-- Exact infinity-norm relaxed opening bound `B_inf_relaxed` (`2 * B_inf_relaxed < P60`). -/
 def Splf60V03LinkedInstance.B_inf_relaxed (inst : Splf60V03LinkedInstance) : Nat :=
-  460 * 2 ^ inst.riceK + 64 * (62 * 2 ^ 17)
+  786 * 2 ^ inst.riceK + 64 * (62 * 2 ^ 17)
 
 /-- Global Gram column blocks derived directly from `W`. -/
 def Splf60V03LinkedInstance.blocks (inst : Splf60V03LinkedInstance) : List (List Int) :=
@@ -3014,13 +3015,13 @@ structure Splf60V03LinkedVerified (inst : Splf60V03LinkedInstance) : Prop where
     (inst.p j * inst.qClaim j) % (P60 : Int)
   -- (6) SHUTTLE `CompressT` + `use_hint` (`riceK + 2`) 2-fork Whiteout Mod-4 + real norm bounds
   riceKBound : inst.riceK ≤ 30
-  dimBound : inst.width + inst.rank ≤ 410
+  dimBound : inst.width + inst.rank ≤ V03.terminalWidth + 26
   t0Bound : ∀ r k, (inst.T0_int r k).natAbs ≤ 2 ^ 17
   c1Bound : ∀ i, (inst.c₁ i).natAbs ≤ 31
   c2Bound : ∀ i, (inst.c₂ i).natAbs ≤ 31
   mod4Distinct : ∃ i, inst.c₁ i % 4 ≠ inst.c₂ i % 4
-  hintDeltaBound1 : ∀ r k, (inst.hintDelta_1 r k).natAbs ≤ 16
-  hintDeltaBound2 : ∀ r k, (inst.hintDelta_2 r k).natAbs ≤ 16
+  hintDeltaBound1 : ∀ r k, -16 ≤ inst.hintDelta_1 r k ∧ inst.hintDelta_1 r k < 16
+  hintDeltaBound2 : ∀ r k, -16 ≤ inst.hintDelta_2 r k ∧ inst.hintDelta_2 r k < 16
   sameHigh : ∀ r k, inst.wHigh_1 r k = inst.wHigh_2 r k
   z1InfBound1 : ∀ col k, (inst.z1Int_1 col k).natAbs ≤ 12 * 2 ^ inst.riceK
   z1InfBound2 : ∀ col k, (inst.z1Int_2 col k).natAbs ≤ 12 * 2 ^ inst.riceK
@@ -3047,7 +3048,7 @@ direct binding between the extracted terminal witness `xExt` and the Stage-1 tab
    directly from `xExt`!),
 2. Strict `(V8)` one-hotness and `d = 1` Shout lookup on `e` sliced from `W`,
 3. Exact 8-byte carry chain and Hotwire cycle permutation,
-4. Exact zero-wrap `B4 -> PM60` integer quotient across all `2 * b4Rank * 256` coordinates,
+4. Exact zero-wrap `B4 -> PM60` integer quotient across all `2 * 6 * 256` coordinates,
 5. Explicit `use_hint` (`riceK + 2`) 2-fork equation derivation + non-vacuous relaxed short
    opening `(Δz1Int, Δz2TrueInt)` of `T_true = 2^{18} T_1 + T_0` satisfying:
    - `l2Sq Δz1Int Δz2TrueInt ≤ inst.B_relaxed`,
@@ -3086,7 +3087,7 @@ theorem spliff_v03_linked_end_to_end_soundness (inst : Splf60V03LinkedInstance)
      inst.cycles.Perm (List.range inst.T_cyc)) ∧
     -- (4) Exact zero-wrap `B4 -> PM60` integer quotient on linked `Z_b4 = W · Alpha`
     ((∀ l m, (inst.Z_b4 l m).natAbs ≤ 255) ∧
-     ∀ j : Fin (2 * inst.b4Rank * 256),
+     ∀ j : Fin V03.b4Image,
        (dFold j - cFold j).natAbs < P60 / 2 ∧
        dFold j - cFold j = inst.p j * inst.qClaim j ∧
        dFold j % inst.p j = cFold j) ∧
@@ -3173,7 +3174,7 @@ theorem spliff_v03_linked_end_to_end_soundness (inst : Splf60V03LinkedInstance)
     omega
   obtain ⟨_, Q, hQ⟩ := shared_b4_cross_table_prefold_sound hv.mBound inst.p hv.primes
     inst.A_b4 hv.aBound inst.Z_b4 hzBound inst.C_b4 hv.b4Commit inst.γ hv.gammaBound
-  have hb4 : ∀ j : Fin (2 * inst.b4Rank * 256),
+  have hb4 : ∀ j : Fin V03.b4Image,
       (dFold j - cFold j).natAbs < P60 / 2 ∧
       dFold j - cFold j = inst.p j * inst.qClaim j ∧
       dFold j % inst.p j = cFold j := by
@@ -3203,7 +3204,7 @@ theorem spliff_v03_linked_end_to_end_soundness (inst : Splf60V03LinkedInstance)
     unfold l2Sq at hb1 hb2
     unfold l2Sq Splf60V03LinkedInstance.B_relaxed
     omega
-  -- Exact `< P60` non-wrap infinity bounds from `riceK ≤ 30` and `width + rank ≤ 410`
+  -- Exact `< P60` non-wrap infinity bounds from `riceK ≤ 30` and `width + rank ≤ 1202`
   have hpowK : 2 ^ inst.riceK ≤ 2 ^ 30 := Nat.pow_le_pow_right (by decide) hv.riceKBound
   have hBinfNoWrap : 2 * inst.B_inf_relaxed < P60 := by
     unfold Splf60V03LinkedInstance.B_inf_relaxed P60
@@ -3230,29 +3231,29 @@ theorem spliff_v03_linked_end_to_end_soundness (inst : Splf60V03LinkedInstance)
     exact ⟨hle, hlt, hintHomSub (inst.z1Int_1 col) (inst.z1Int_2 col) k⟩
   have hz2CoordLe (z1 : Fin inst.width → Fin 64 → Int) (z2 : Fin inst.rank → Fin 64 → Int)
       (hl2 : l2Sq z1 z2 ≤ inst.termNormBoundSq) (r : Fin inst.rank) (k : Fin 64) :
-      (z2 r k).natAbs ≤ 230 * 2 ^ inst.riceK := by
+      (z2 r k).natAbs ≤ 393 * 2 ^ inst.riceK := by
     have hcsq : (z2 r k).natAbs * (z2 r k).natAbs ≤ vecSq64 z2 := coord_sq_le_vecSq64 z2 r k
     have hleTot : vecSq64 z2 ≤ inst.termNormBoundSq := by
       unfold l2Sq at hl2; omega
-    have hdim := hv.dimBound
-    have htermLe : inst.termNormBoundSq ≤ 52480 * (2 ^ inst.riceK * 2 ^ inst.riceK) := by
+    have hdim : inst.width + inst.rank ≤ 1202 := hv.dimBound
+    have htermLe : inst.termNormBoundSq ≤ 153856 * (2 ^ inst.riceK * 2 ^ inst.riceK) := by
       unfold Splf60V03LinkedInstance.termNormBoundSq
       rw [Nat.two_mul inst.riceK, Nat.pow_add]
-      have h1 : 2 * (inst.width + inst.rank) * 64 ≤ 52480 := by omega
+      have h1 : 2 * (inst.width + inst.rank) * 64 ≤ 153856 := by omega
       exact Nat.mul_le_mul_right _ h1
     have hsqLt : (z2 r k).natAbs * (z2 r k).natAbs <
-        (230 * 2 ^ inst.riceK + 1) * (230 * 2 ^ inst.riceK + 1) := by
-      have h529 : 52480 * (2 ^ inst.riceK * 2 ^ inst.riceK) <
-          (230 * 2 ^ inst.riceK + 1) * (230 * 2 ^ inst.riceK + 1) := by
+        (393 * 2 ^ inst.riceK + 1) * (393 * 2 ^ inst.riceK + 1) := by
+      have hSquare : 153856 * (2 ^ inst.riceK * 2 ^ inst.riceK) <
+          (393 * 2 ^ inst.riceK + 1) * (393 * 2 ^ inst.riceK + 1) := by
         have hpos : 0 < 2 ^ inst.riceK := Nat.pow_pos (by decide)
-        have hexp : (230 * 2 ^ inst.riceK + 1) * (230 * 2 ^ inst.riceK + 1) =
-            52900 * (2 ^ inst.riceK * 2 ^ inst.riceK) + 460 * 2 ^ inst.riceK + 1 := by
+        have hexp : (393 * 2 ^ inst.riceK + 1) * (393 * 2 ^ inst.riceK + 1) =
+            154449 * (2 ^ inst.riceK * 2 ^ inst.riceK) + 786 * 2 ^ inst.riceK + 1 := by
           grind only
         rw [hexp]; omega
-      exact Nat.lt_of_le_of_lt (Nat.le_trans hcsq (Nat.le_trans hleTot htermLe)) h529
+      exact Nat.lt_of_le_of_lt (Nat.le_trans hcsq (Nat.le_trans hleTot htermLe)) hSquare
     apply Classical.byContradiction
     intro hgt
-    have hge : 230 * 2 ^ inst.riceK + 1 ≤ (z2 r k).natAbs := by omega
+    have hge : 393 * 2 ^ inst.riceK + 1 ≤ (z2 r k).natAbs := by omega
     have := Nat.mul_le_mul hge hge
     omega
   have hΔz2Props : ∀ r k, (Δz2TrueInt r k).natAbs ≤ inst.B_inf_relaxed ∧
@@ -3383,7 +3384,7 @@ theorem spliff_v03_bounded_aok_soundness (inst : Splf60V03LinkedInstance)
     ((∃ c, CarryChain 8 inst.aByte inst.bByte inst.sByte c ∧ c 8 = inst.cOut) ∧
      inst.cycles.Perm (List.range inst.T_cyc)) ∧
     ((∀ l m, (inst.Z_b4 l m).natAbs ≤ 255) ∧
-     ∀ j : Fin (2 * inst.b4Rank * 256),
+     ∀ j : Fin V03.b4Image,
        (dFold j - cFold j).natAbs < P60 / 2 ∧
        dFold j - cFold j = inst.p j * inst.qClaim j ∧
        dFold j % inst.p j = cFold j) ∧
@@ -4175,7 +4176,9 @@ theorem kronecker_bin1_fractional_clearing
         rw [Nat.pow_add, Nat.add_mul, Nat.one_mul, Nat.one_mul]
         congr 1 <;> ac_rfl
 
-/-! ### 4. Two-Column `hop::fold` 3-Fork Quadratic Vandermonde Extraction (`spliff-verify/src/hop.rs`) -/
+/-! ### 4. Historical two-column `hop::fold` Vandermonde extraction
+Decoded columns 2, 4 and 6 are retired. Every v0.3.0 direct or folded receipt
+opens one terminal column. The wire stores the decoded column tag plus one. -/
 
 private theorem hop_fold_expand {width : Nat} (L₀ L₁ x₀ x₁ : Fin width → R60) (c : R60) :
     dotR60 (fun col k => L₁ col k + mulRq P60 64 c (L₀ col) k)
@@ -4189,7 +4192,7 @@ private theorem hop_fold_expand {width : Nat} (L₀ L₁ x₀ x₁ : Fin width �
   funext k
   grind only
 
-/-- **2-Column `hop::fold` 3-Fork Quadratic Extraction (`spliff-verify/src/hop.rs`)**:
+/-- **Retired two-column `hop::fold` three-fork extraction**
 1. **General 3-fork Vandermonde extraction over `R_60`**: From any 3 challenges
    `c₀, c₁, c₂ : R_60` whose pairwise differences `c₁ - c₀`, `c₂ - c₀`, `c₂ - c₁` have
    inverses in `R_60`, if the folded tie identity
@@ -4198,7 +4201,7 @@ private theorem hop_fold_expand {width : Nat} (L₀ L₁ x₀ x₁ : Fin width �
    - `D = L₀ · x₀ + L₁ · x₁` (diagonal tie),
    - `E₀ = L₁ · x₀` and `E₂ = L₀ · x₁` (both cross terms).
 2. **Concrete quinary instantiation**: Any 3 distinct quinary challenges `q₀, q₁, q₂ : PM.Poly`
-   (as sampled by `hop::fold` via `Transcript::draw_quinary_unit`) automatically supply all
+   (as in the earlier hop construction) automatically supply all
    three pairwise inverses via `PM.challenge_units`!
 3. **Companion 2-fork commitment extraction (`T_fold = T₀ + c T₁`)**: From any 2 distinct
    quinary challenges `q₀, q₁` where `A · (x₀ + c_m x₁) = T₀ + c_m T₁`, both unmixed
@@ -4387,3 +4390,10 @@ theorem two_column_hop_three_fork_sound {width : Nat}
     grind only
 
 end Spliff.UnifiedProtocol
+
+open PositiveConeGram.AxiomAudit in
+#assert_std_axioms
+  Spliff.UnifiedProtocol.gram_four_digits
+  Spliff.UnifiedProtocol.b4_split_to_pm60_nowrap_sound
+  Spliff.UnifiedProtocol.spliff_v03_unified_composed_soundness
+  Spliff.UnifiedProtocol.spliff_v03_linked_end_to_end_soundness

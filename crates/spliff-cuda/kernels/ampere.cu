@@ -51,12 +51,12 @@ D void write_plane(U *w,U *cache,U id,U x) {
 }
 
 // One independent slab per CTA. Each lane evaluates a whole 32-way gate.
-// A layer can contain thousands of gates. The compiler allocates shared
+// A layer can contain thousands of gates. The host allocates shared
 // slots only for values read by later layers.
 extern "C" __global__ void trace_bitslice_32_csa(
     const U *hints, const U *plan, U *W, U *V, L *live,
     U rows, U pack, U wires, U words, U vwords, U groups,
-    U pairs, U pair_offset, U hint_stride, U *invalid) {
+    U pairs, U pair_offset, U hint_stride, U *invalid, const U *checks, U check_count) {
     U tid=threadIdx.x, slab=blockIdx.x, sub=blockIdx.y;
     U *w=W+slab*words*32+sub*wires;
     U *v=V+slab*vwords*32+sub*pairs;
@@ -106,6 +106,26 @@ extern "C" __global__ void trace_bitslice_32_csa(
         __syncthreads();
         op+=1+10*n;
     }
+    // Check 32 rows together before the bit planes are transposed. Every
+    // live row must select exactly one bit, all within the allowed window.
+    for (U i=tid/32;i<check_count;i+=blockDim.x/32) {
+        const U *desc=checks+3*i;
+        U lane=tid&31,seen=0,bad=0;
+        for (U j=lane;j<desc[1];j+=32) {
+            U x=w[desc[0]+j];
+            bad|=x&(j<desc[2] ? seen:FULL);
+            seen|=x;
+        }
+        // Merge disjoint parts of the interval. A row present in both
+        // halves has selected at least two bits, even across ring boundaries.
+#pragma unroll
+        for (U delta=16;delta;delta>>=1) {
+            U other=__shfl_down_sync(FULL,seen,delta);
+            bad|=__shfl_down_sync(FULL,bad,delta)|(seen&other);
+            seen|=other;
+        }
+        if (!lane) atomicOr(invalid,bad|(seen^mask));
+    }
     count=sub+1==pack ? vwords*32-sub*pairs : pairs;
     for (U i=tid;i<count;i+=blockDim.x) {
         U x=0;
@@ -130,10 +150,10 @@ extern "C" __global__ void trace_bitslice_32_csa(
     }
 }
 
-// In-place permutation of 128-bit chunks. All 32 warps have independent
-// chunks and read their entire tile before any lane overwrites it.
+// Each warp reads its entire tile before any lane overwrites it. For
+// host traces, write directly to the column-major readback buffer.
 extern "C" __global__ __launch_bounds__(1024)
-void pack_columns(U *planes,U tiles) {
+void pack_columns(U *planes,U tiles,uint4 *linear,U words) {
     U tile=(blockIdx.x*blockDim.x+threadIdx.x)/32, lane=threadIdx.x&31;
     if (tile>=tiles) return;
     U *w=planes+128*tile;
@@ -142,8 +162,13 @@ void pack_columns(U *planes,U tiles) {
     t.y=transpose32(w[lane+32]);
     t.z=transpose32(w[lane+64]);
     t.w=transpose32(w[lane+96]);
-    __syncwarp();
-    reinterpret_cast<uint4 *>(w)[lane]=t;
+    if (linear) {
+        U pitch=words/4, col=(tile/pitch)*32+lane;
+        linear[col*pitch+tile%pitch]=t;
+    } else {
+        __syncwarp();
+        reinterpret_cast<uint4 *>(w)[lane]=t;
+    }
 }
 
 D void bmma(int *c, U a, U b) {
@@ -216,8 +241,8 @@ extern "C" __global__ void bmma_gram_and_bin1(
 
 // One warp owns 32 Z coordinates. Alpha is supplied in signed byte planes.
 // Transpose in registers, then dot with eight popcounts per 32 columns.
-extern "C" __global__ void fold_int8_imma(const U *W, const U *alpha, int *Z,
-                                           U words, U columns, int beta) {
+extern "C" __global__ void fold_int8_popc(const U *W, const U *alpha, int *Z,
+                                         U words, U columns, int beta) {
     U lane = threadIdx.x & 31;
     U w = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
     if (w >= words) return;
@@ -463,32 +488,28 @@ extern "C" __global__ void b4_commit_imma(const uint4 *__restrict__ bytes,
 // signed fold. The metadata and all addresses are public. The low bit
 // of every wire is packed in the same panel order as the dense NTT.
 extern "C" __global__ void b4_hot_prepare(const U *W,const U *plan,U *dense,
-        unsigned short *indices,U *invalid,U words,U cols,U count) {
+        unsigned short *indices,U words,U cols,U count) {
     U i=blockIdx.x*blockDim.x+threadIdx.x;
     U padded=(cols+31)&~31u;
     if (i<words*padded) {
         U word=((i%(words*32))/128)*4+(i&3);
         dense[i]=W[i]&~plan[word];
     }
-    bool multi=false;
     if (i<cols*count) {
         U chunk=i/cols,col=i%cols;
         const U *desc=plan+words+2*chunk;
         U base=desc[0],n=desc[1],shift=base&31;
-        U idx=0,pop=0;
+        U idx=0,seen=0;
         for (U j=0;j<n;j+=32) {
             U a=base/32+j/32;
             U x=W[index32(col,a,words)]>>shift;
             if (shift && a+1<words) x|=W[index32(col,a+1,words)]<<(32-shift);
             x&=FULL>>(32-min(n-j,32u));
             idx|=x ? j+__ffs(x)-1:0;
-            pop+=__popc(x);
+            seen|=x;
         }
-        indices[i]=pop ? idx:8192;
-        multi=pop>1;
+        indices[i]=seen ? idx:8192;
     }
-    U bad=__ballot_sync(FULL,multi);
-    if (!(threadIdx.x&31)) atomicOr(invalid,bad);
 }
 
 // Read one public key candidate in the layout chosen at load_key.
@@ -571,9 +592,8 @@ extern "C" __global__ void fold_commitments(const U *cm, U *acc, const signed ch
 constexpr L MOD=(1ull<<60)-399;
 D L add60(L x, L y) { L z=x+y; return z>=MOD ? z-MOD : z; }
 
-// Keyed BLAKE3 over the canonical little-endian panel stream. One thread
-// owns one independent chunk or one parent. Chunk boundaries may cross
-// panels. Only the 32-byte root has to cross the host bus.
+// Keyed BLAKE3 over one canonical little-endian panel. One thread owns
+// one independent chunk or one parent. The panel roots are chained later.
 D U ror(U a, U n) { return __funnelshift_r(a,a,n); }
 D void mix(U &a,U &b,U &c,U &d,U x,U y) {
     a+=b+x; d=ror(d^a,16); c+=d; b=ror(b^c,12);
@@ -619,10 +639,8 @@ D void stage_blocks(const U *input,U words,U k,uint4 tile[32][5]) {
     asm volatile("cp.async.commit_group;" ::: "memory");
 }
 
-// One warp per block gives even a full K=128 panel 71 blocks. Each
-// thread compresses its own chunk while the warp fetches the next
-// block. A nonfinal panel's length preserves uint4 suffix alignment.
-extern "C" __global__ void panel_chunks(const U *key,const U *input,U *out,L first,U words) {
+// Each thread compresses its own chunk while the warp fetches the next block.
+extern "C" __global__ void panel_chunks(const U *key,const U *input,U *out,U words) {
     U lane=threadIdx.x, j=blockIdx.x*32+lane;
     __shared__ uint4 tile[32][5];
     stage_blocks(input,words,0,tile);
@@ -642,17 +660,15 @@ extern "C" __global__ void panel_chunks(const U *key,const U *input,U *out,L fir
         __syncwarp();
         if (k<240) stage_blocks(input,words,k+16,tile);
         if (k<n)
-            compress(cv,m,first+j,min(16u,n-k)*4,16 | (k==0 ? 1:0) | (k+16>=n ? 2:0));
+            compress(cv,m,j,min(16u,n-k)*4,16 | (k==0 ? 1:0) | (k+16>=n ? 2:0));
     }
     if (!n) return;
 #pragma unroll
     for (U i=0;i<8;++i) out[8*j+i]=cv[i];
 }
 // A large level uses one thread per parent. Once the remaining level
-// fits in one block, finish it here. Leave two children for the panel
-// XOF, or emit one chaining value (the root only on the final tree).
-extern "C" __global__ void panel_parents(const U *key,const U *input,U *out,
-                                          U nodes,U stop,U root) {
+// fits in one block, finish it here. Leave two children for the panel XOF.
+extern "C" __global__ void panel_parents(const U *key,const U *input,U *out,U nodes) {
     U j=blockIdx.x*blockDim.x+threadIdx.x;
     __shared__ U buf[128][8];
     bool initial=true;
@@ -668,14 +684,14 @@ extern "C" __global__ void panel_parents(const U *key,const U *input,U *out,
                     m[i+8]=initial ? input[16*j+8+i] : buf[2*j+1][i];
                     cv[i]=key[i];
                 }
-                compress(cv,m,0,64,16 | 4 | (nodes==2 ? root:0));
+                compress(cv,m,0,64,16 | 4);
             } else {
 #pragma unroll
                 for (U i=0;i<8;++i) cv[i]=left[i];
             }
         }
         nodes=(nodes+1)/2;
-        if (gridDim.x>1 || nodes==stop) {
+        if (gridDim.x>1 || nodes==2) {
             if (j<nodes) {
 #pragma unroll
                 for (U i=0;i<8;++i) out[8*j+i]=cv[i];
@@ -827,12 +843,30 @@ D L splf_reduce(L x) {
     return t>=MOD ? t-MOD : t;
 }
 
-// 16 rows x 64 output coefficients, two coefficients per lane. Each
-// shared entry is the negacyclic product of a key ring by a nibble.
-// Eight additions between reductions leave headroom for the carry.
+// One warp holds both halves of the key in registers. Rotating by b+32
+// sends (l,h) to (-h,l) in X^64+1. Witness bits only mask summands.
+D void dense_product(const L *q,L bits,U lane,L &lo,L &hi) {
+    L a=q[lane],b=q[lane+32];
+#pragma unroll 4
+    for (U j=0;j<32;++j) {
+        U src=(lane-j)&31;
+        L x=__shfl_sync(FULL,a,src),y=__shfl_sync(FULL,b,src);
+        L l=lane<j ? MOD-y:x, h=lane<j ? x:y;
+        L m=0ull-((bits>>j)&1), n=0ull-((bits>>(32+j))&1);
+        lo+=(l&m)+((MOD-h)&n);
+        hi+=(h&m)+(l&n);
+        // At most eight terms plus a reduced residue, below 9*2^60.
+        if ((j&3)==3) { lo=splf_reduce(lo); hi=splf_reduce(hi); }
+    }
+}
+
+// 16 rows x 64 output coefficients, two coefficients per lane. Only
+// structural mode uses a shared table indexed by witness nibbles.
 extern "C" __global__ __launch_bounds__(512)
-void splf_commit(const L *w,const L *key,L *out,U wr,U k,U np,U pack,U first,U count,U sb,U rank) {
+void splf_commit(const L *w,const L *key,L *out,U wr,U k,U np,U pack,U first,U count,U sb,U rank,U dense) {
     __shared__ L tab[16][64];
+    rank+=blockIdx.y;
+    out+=blockIdx.y*count*64;
     U tid=threadIdx.x, lane=tid%32, row=16*blockIdx.x+tid/32;
     U u=first+row, base=(u/k)*pack, a=u%k;
     L lo=0,hi=0;
@@ -842,6 +876,13 @@ void splf_commit(const L *w,const L *key,L *out,U wr,U k,U np,U pack,U first,U c
         L bits=0;
         if (row<count && p<np) bits=w[(p*k+a)*wr+global%wr];
         const L *q=key+(rank*512+c)*64;
+        if (dense) {
+            dense_product(q,bits,lane,lo,hi);
+            continue;
+        }
+        // All 16 warps share tab. This vote also fences the previous
+        // column's readers before any lane overwrites their entries.
+        if (__syncthreads_and(bits == 0)) continue;
         U i=tid%64, m=tid/64;
         L x=0;
 #pragma unroll
@@ -852,17 +893,19 @@ void splf_commit(const L *w,const L *key,L *out,U wr,U k,U np,U pack,U first,U c
         }
         L top=q[(i-3)&63];
         if (i<3) top=MOD-top;
-        __syncthreads();
         tab[m][i]=splf_reduce(x);
         tab[m+8][i]=splf_reduce(x+top);
         __syncthreads();
+        // A single zero row can omit the arithmetic but must rejoin the vote.
+        if (bits != 0) {
 #pragma unroll
-        for (U g=0;g<16;++g) {
-            U nib=U(bits>>(4*g))&15;
-            L l=tab[nib][(lane-4*g)&63], h=tab[nib][(lane+32-4*g)&63];
-            lo+=lane<4*g ? MOD-l:l;
-            hi+=lane+32<4*g ? MOD-h:h;
-            if (g%8==7) { lo=splf_reduce(lo); hi=splf_reduce(hi); }
+            for (U g=0;g<16;++g) {
+                U nib=U(bits>>(4*g))&15;
+                L l=tab[nib][(lane-4*g)&63], h=tab[nib][(lane+32-4*g)&63];
+                lo+=lane<4*g ? MOD-l:l;
+                hi+=lane+32<4*g ? MOD-h:h;
+                if (g%8==7) { lo=splf_reduce(lo); hi=splf_reduce(hi); }
+            }
         }
     }
     if (row<count) { out[row*64+lane]=lo; out[row*64+lane+32]=hi; }
@@ -929,12 +972,12 @@ extern "C" __global__ void splf_tree_dot(const L *freq,const L *key,L *out) {
         L v=lo+6384*hi, carry=__umul64hi(hi,6384ull)+(v<lo);
         total=add60(total,splf_reduce((v&((1ull<<60)-1))+((v>>60)+(carry<<4))*399));
     }
-    out[(block*12+rank)*128+point]=total;
+    out[(block*gridDim.y+rank)*128+point]=total;
 }
 
 // x is a global *word* index. The two high axes can cross panel and
-// table boundaries, so do the addressing in 64 bits. Each CTA writes
-// a separate partial and the host checks the summed i64 before narrowing.
+// table boundaries, so do the addressing in 64 bits. Successive tables
+// accumulate on one stream, and the host checks the i64 before narrowing.
 extern "C" __global__ void splf_project(const L *w,const signed char *s1,
     const signed char *s2,const L *masks,long long *out,
     U wr,U k,U np,L table,U pitch,U l1,U l2,U l3) {
@@ -993,5 +1036,5 @@ extern "C" __global__ void splf_z(const U *w,const U *alpha,short *out,
 }
 
 #include "quotient.cuh"
-#include "range.cuh"
+
 #include "compact.cuh"

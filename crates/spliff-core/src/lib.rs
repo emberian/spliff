@@ -2,14 +2,15 @@
 //! Core algebra, `.srel` relation IR, Fiat-Shamir transcript, Rice/CDT codec,
 //! and SPLF60 receipt encoding.
 //!
-//! Zero C++, `#![no_std]` + `alloc` clean for native + `wasm32-unknown-unknown` (`+simd128`).
+//! Disable default features for `no_std` with `alloc`. Wasm SIMD kernels
+//! are selected when the target enables `simd128`.
 
 extern crate alloc;
 
 pub mod b4;
 pub mod codec;
-pub mod q100;
 pub mod field;
+pub mod q100;
 pub mod srel;
 pub mod transcript;
 pub mod wire;
@@ -20,7 +21,7 @@ pub use field::{
     Slot8, B4_N, B4_P1, B4_P2, B4_RANK, E4, P60, PM60_D, PM60_RANK, PM60_SLOTS, ZETA16,
 };
 pub use srel::{
-    BitSliceOp, HotwireLinkSpec, OneHotChunkSpec, PrivacyMode, ShoutRomSpec,
+    BitSliceOp, HotwireLinkSpec, OneHotChunkSpec, PrivacyMode, RowEvaluator, ShoutRomSpec,
     SrelBundle, TableSpec, TwistMemSpec, VirtualOperandSpec, SREL_MAGIC,
 };
 pub use transcript::Transcript;

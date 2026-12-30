@@ -1,5 +1,6 @@
 use super::*;
 use alloy_primitives::U256;
+use rayon::prelude::*;
 
 pub(super) use crate::public_table;
 
@@ -15,8 +16,9 @@ pub struct Transfer {
     pub amount: U256,
 }
 
-/// Independent debit and credit records for distinct accounts. All five
-/// balance words are public, the two byte-carry vectors are private. An
+/// Independent debit and credit balances. The caller identifies the accounts
+/// and checks that they are distinct. All five balance words are public,
+/// and the two byte-carry vectors are private. An
 /// overflow cannot be certified as conservation, even for a wrapping ERC20.
 pub fn transfers(asset: Asset, rows: Vec<Transfer>) -> Result<Witness> {
     if rows.is_empty() {
@@ -48,7 +50,8 @@ fn transfer_table(w: &mut Witness, asset: Asset, rows: Vec<Transfer>) -> Result<
         n,
         false,
     );
-    let mut public = Vec::with_capacity(rows.len() * 5 * n as usize);
+    let bits = rows.len().checked_mul(5 * width as usize).ok_or("transfer batch size")?;
+    let mut public = Vec::with_capacity(bits / 8);
     for record in &rows {
         let Transfer {
             debit,
@@ -271,20 +274,28 @@ pub fn threshold_delegation(instances: usize, threshold: Threshold) -> Result<Wi
         aux += AUX as u32;
     }
     debug_assert_eq!(aux, spec.num_wires);
-    let fields = move |idx: usize| {
+    // Every nonconstant coefficient is (29 + 17*line + idx) + 11*a.
+    // Evaluate the two common polynomials once per roster position.
+    let factors: Vec<_> = (1..=n)
+        .map(|k| {
+            let k = k as u64;
+            let (mut sum, mut weighted) = (0, 0);
+            for a in (1..t).rev() {
+                sum = mul60(add60(sum, 1), k);
+                weighted = mul60(add60(weighted, 11 * a as u64), k);
+            }
+            (sum, weighted)
+        })
+        .collect();
+    let fields = move |idx: usize, words: &mut [u64]| {
         let (i, hop) = ((idx / 16) as u64, (idx % 16) as u64);
         let x = i + hop * (i + 1) + 13 * hop * (hop.saturating_sub(1)) / 2;
         let y = i + 1 + 13 * hop;
-        let mut words = vec![0; initial];
         for (line, constant) in [(0, x), (1, y), (3, idx as u64 + 41)] {
             words[word(line, 0)] = constant;
-            for k in 1..=n {
-                let mut v = 0;
-                for a in (1..t).rev() {
-                    let coeff = 29 + 17 * line as u64 + idx as u64 + 11 * a as u64;
-                    v = add60(mul60(v, k as u64), coeff);
-                }
-                words[word(line, k)] = add60(mul60(v, k as u64), constant);
+            let base = 29 + 17 * line as u64 + idx as u64;
+            for (j, &(sum, weighted)) in factors.iter().enumerate() {
+                words[word(line, j + 1)] = add60(add60(mul60(sum, base), weighted), constant);
             }
         }
         for k in 0..=n {
@@ -296,28 +307,30 @@ pub fn threshold_delegation(instances: usize, threshold: Threshold) -> Result<Wi
                 words[c + 1] = sub60(words[x], words[y]);
             }
         }
-        words
     };
-    let mut domain = vec![];
+    let mut domain = Vec::with_capacity(24 + 32 * instances);
     for x in [instances, t, n] {
         domain.extend((x as u64).to_le_bytes());
     }
     let stride = ties.div_ceil(32) as usize * 4;
+    (instances * 16).checked_mul(ties as usize).ok_or("delegation public bit count")?;
     let bytes = (instances * 16)
         .checked_mul(stride)
         .ok_or("delegation batch size overflow")?;
     let mut rows = Vec::new();
     rows.try_reserve_exact(bytes)?;
     rows.resize(bytes, 0u8);
-    for (i, chain) in rows.chunks_exact_mut(16 * stride).enumerate() {
+    let chain_root = |words: &mut Vec<u64>, (i, chain): (usize, &mut [u8])| {
         let mut root = blake3::derive_key("spliff/delegation/pm60/v3", &(i as u64).to_le_bytes());
         for (hop, row) in chain.chunks_exact_mut(stride).enumerate() {
-            for (j, &v) in fields(16 * i + hop)[..public].iter().enumerate() {
-                for b in 0..FIELD_BITS {
-                    let k = j * FIELD_BITS + b;
-                    row[k / 8] |= ((v >> b) as u8 & 1) << (k % 8);
-                }
+            fields(16 * i + hop, words);
+            // Two 60-bit words occupy 15 bytes. The public count is odd.
+            let (pairs, tail) = words[..public].as_chunks::<2>();
+            for (dst, &[a, b]) in row.chunks_exact_mut(15).zip(pairs) {
+                let both = u128::from(a) | (u128::from(b) << FIELD_BITS);
+                dst.copy_from_slice(&both.to_le_bytes()[..15]);
             }
+            row[pairs.len() * 15..][..8].copy_from_slice(&tail[0].to_le_bytes());
             root = *blake3::Hasher::new()
                 .update(&root)
                 .update(&(hop as u32).to_le_bytes())
@@ -325,26 +338,37 @@ pub fn threshold_delegation(instances: usize, threshold: Threshold) -> Result<Wi
                 .finalize()
                 .as_bytes();
         }
-        domain.extend(root);
-    }
+        root
+    };
+    let roots: Vec<_> = rows.par_chunks_exact_mut(16 * stride)
+        .enumerate()
+        .map_init(|| vec![0; initial], chain_root)
+        .collect();
+    domain.extend_from_slice(roots.as_flattened());
     let mut w = Witness::new("homomorphic-delegation", &domain);
     w.output_table(spec, instances * 16, Some(rows), 1, move |idx, r| {
-        let mut words = fields(idx);
+        let mut stack = [0; 128];
+        let mut heap;
+        let words = if count <= stack.len() {
+            &mut stack[..count]
+        } else {
+            heap = vec![0; count];
+            &mut heap[..]
+        };
+        fields(idx, words);
         for eq in &equations {
-            if eq.output.is_some_and(|i| i >= initial) {
-                debug_assert_eq!(eq.output, Some(words.len()));
-                words.push(signed60(eq.sum(&words)));
+            if let Some(i) = eq.output.filter(|&i| i >= initial) {
+                words[i] = signed60(eq.sum(&words[..i]));
             }
         }
-        debug_assert_eq!(words.len(), count);
         for &v in &words[public..] {
             r.put(v, FIELD_BITS);
         }
-        for &v in &words {
+        for &v in words.iter() {
             r.put(slack(v), SLACK);
         }
         for eq in &equations {
-            eq.write(&words, r);
+            eq.write(words, r);
         }
     });
     Ok(w)

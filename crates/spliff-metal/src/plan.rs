@@ -1,7 +1,8 @@
 //! Compile a sequence of scratch-wire updates into bounded SRAM windows.
 //! A window imports only wires read before their first local definition.
 //! Preserve RAW, WAR and WAW edges, including aliasing SkipAdd operands.
-use spliff_core::{BitSliceOp, TableSpec};
+use crate::runtime::Buffer;
+use spliff_core::{b4, B4Ring, BitSliceOp, TableSpec, B4_RANK};
 
 const SLOTS: usize = 8192;
 
@@ -23,17 +24,23 @@ fn instruction(op: &BitSliceOp) -> ([u32; 10], usize, usize) {
 }
 
 pub fn windows(t: &TableSpec) -> Vec<u32> {
-    let mut data = Vec::new();
     use spliff_core::srel::{POPCOUNT_SCRATCH, POPCOUNT_WINDOW};
-    let mut slots = vec![usize::MAX; t.num_wires as usize + POPCOUNT_SCRATCH];
     let schedule = t.lower_popcounts().expect("validated trace");
+    if schedule.is_empty() {
+        return Vec::new();
+    }
+    assert!(schedule.len() <= u32::MAX as usize / 10, "Metal program too large");
+    let mut data = Vec::with_capacity(10 * schedule.len());
+    let mut slots = vec![usize::MAX; t.num_wires as usize + POPCOUNT_SCRATCH];
+    let mut wires = Vec::new();
+    let mut loads = Vec::new();
+    let mut levels = Vec::<usize>::new();
+    let mut instructions = Vec::new();
+    let mut written = vec![0; SLOTS];
+    let mut read = vec![0; SLOTS];
     let mut ops = schedule.iter().peekable();
     while ops.peek().is_some() {
-        let mut wires = Vec::new();
-        let mut loads = Vec::new();
-        let mut levels: Vec<Vec<[u32; 10]>> = Vec::new();
-        let mut written = vec![0; SLOTS];
-        let mut read = vec![0; SLOTS];
+        levels.clear();
         while let Some(op) = ops.peek() {
             let (mut code, outputs, inputs) = instruction(op);
             let end = 1 + outputs + inputs;
@@ -69,24 +76,36 @@ pub fn windows(t: &TableSpec) -> Vec<u32> {
                 written[i as usize] = depth + 1;
             }
             if levels.len() == depth {
-                levels.push(Vec::new());
+                levels.push(0);
             }
-            levels[depth].push(code);
+            levels[depth] += 1;
+            instructions.push((depth, code));
         }
-        let stores = wires
-            .iter()
-            .enumerate()
-            .filter(|(i, w)| written[*i] != 0 && **w < t.num_wires)
-            .map(|(i, &w)| [i as u32, w])
-            .collect::<Vec<_>>();
-        data.extend([loads.len() as u32, levels.len() as u32, stores.len() as u32]);
-        data.extend(loads.into_iter().flatten());
-        for level in levels {
-            data.push(level.len() as u32);
-            data.extend(level.into_iter().flatten());
+        let header = data.len();
+        data.extend([loads.len() as u32, levels.len() as u32, 0]);
+        data.extend(loads.drain(..).flatten());
+        // Turn the counts into write cursors. Even a serial chain needs
+        // only one flat instruction allocation across all its levels.
+        let mut cursor = data.len();
+        data.resize(cursor + levels.len() + 10 * instructions.len(), 0);
+        for count in &mut levels {
+            data[cursor] = *count as u32;
+            let next = cursor + 1 + *count * 10;
+            *count = cursor + 1;
+            cursor = next;
         }
-        data.extend(stores.into_iter().flatten());
-        for w in wires {
+        for (depth, code) in instructions.drain(..) {
+            let start = levels[depth];
+            data[start..start + 10].copy_from_slice(&code);
+            levels[depth] += 10;
+        }
+        for (i, w) in wires.drain(..).enumerate() {
+            if written[i] != 0 && w < t.num_wires {
+                data.extend([i as u32, w]);
+                data[header + 2] += 1;
+            }
+            written[i] = 0;
+            read[i] = 0;
             slots[w as usize] = usize::MAX;
         }
     }
@@ -96,24 +115,51 @@ pub fn windows(t: &TableSpec) -> Vec<u32> {
 
 // After five lane exchanges the register number supplies frequency bits
 // 0, 1 and 7. Reorder the key once, and undo the permutation at reduction.
-pub fn key(key: &[[u32; 2]]) -> Vec<u32> {
+fn key_row(out: &mut Buffer, offset: usize, pair: impl Fn(usize) -> [u32; 2]) {
     // Reversing the frequency cancels the reversal of the low five
     // lane bits. The remaining three bits select a block of 32 pairs.
     const BLOCKS: [usize; 8] = [0, 128, 64, 192, 1, 129, 65, 193];
-    let mut packed = Vec::with_capacity(key.len() * 2);
-    for row in key.chunks_exact(256) {
-        for base in BLOCKS {
-            for lane in 0..32 {
-                packed.extend(row[base + 2 * lane]);
-            }
+    let mut packed = [[0; 2]; 256];
+    for (block, base) in packed.chunks_exact_mut(32).zip(BLOCKS) {
+        for (lane, dst) in block.iter_mut().enumerate() {
+            *dst = pair(base + 2 * lane);
         }
     }
-    packed
+    out.write_at(offset, packed.as_flattened());
+}
+
+/// Reuse the CPU session's bit-reversed Shoup pairs for replay panels.
+pub fn prepared_key(out: &mut Buffer, key: &[[u32; 2]]) {
+    assert_eq!(key.len() * 2, out.len());
+    assert!(key.len().is_multiple_of(256));
+    for (i, row) in key.chunks_exact(256).enumerate() {
+        key_row(out, i * 512, |f| row[f]);
+    }
+}
+
+/// Stream natural-order key tiles directly to the same device layout.
+pub fn native_key(out: &mut Buffer, first: usize, key: &[B4Ring]) {
+    assert!(key.len().is_multiple_of(B4_RANK));
+    for (i, ring) in key.chunks_exact(B4_RANK).enumerate() {
+        let start = (first + i) * 2 * b4::IMAGE;
+        for (rank, k) in ring.iter().enumerate() {
+            let offset = start + rank * 512;
+            key_row(out, offset, |f| {
+                b4::shoup(k.p1[(f as u8).reverse_bits() as usize], b4::PRIMES[0])
+            });
+            key_row(out, offset + b4::IMAGE, |f| {
+                b4::shoup(k.p2[(f as u8).reverse_bits() as usize], b4::PRIMES[1])
+            });
+        }
+    }
 }
 
 /// Pin the entire canonical descriptor. Alternate schedules, changed
 /// public ties or changed product ordering must use the generic evaluator.
 pub fn compiled(t: &TableSpec) -> u32 {
+    if t.public_ties != 256 || t.num_hints != 768 {
+        return 0;
+    }
     let (name, kind, expected) = match t.num_wires {
         64260 => (
             "sha256",

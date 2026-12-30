@@ -168,6 +168,17 @@ impl Chain {
         child: &Child,
         input: Digest,
     ) -> Result<Extension> {
+        self.advance_with_privacy(engine, child, input, PrivacyMode::default())
+    }
+
+    /// Use the same local privacy policy for both proofs of this extension.
+    pub fn advance_with_privacy(
+        &mut self,
+        engine: &dyn FusedTableEngine,
+        child: &Child,
+        input: Digest,
+        privacy: PrivacyMode,
+    ) -> Result<Extension> {
         let state = wire::combine(self.head.state, input);
         let ([step, matrix], link) = extend(self.profile, &self.head, Some((child, input)), state)?;
         let (expected, next) = wire::extension(
@@ -181,8 +192,8 @@ impl Chain {
             return Err("extension statement differs from its derivation".into());
         }
         let extension = Extension {
-            step_proof: prove_one(engine, step, self.profile)?,
-            matrix_proof: prove_one(engine, matrix, self.profile)?,
+            step_proof: prove_one(engine, step, self.profile, privacy)?,
+            matrix_proof: prove_one(engine, matrix, self.profile, privacy)?,
             link,
             state,
         };

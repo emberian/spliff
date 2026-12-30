@@ -19,8 +19,8 @@ pub(super) const UNBOUND_REPLAY_TAG: &[u8] = b"UNBOUND-ARITHMETIC-REPLAY\x01";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RouterPrivacy {
-    /// The public statement carries the digest of randomized B4 images.
-    /// Opening checks require private replay with the same blinding seed.
+    /// Keep IDs in the private one-hot hints. Unbound replay salts each
+    /// table's transcript and needs the same private seed for replay.
     PrivateMlweOneHot,
     /// Bind eight raw ID bytes per layer and token as public wires.
     PublicSchedule,
@@ -38,9 +38,24 @@ fn one_hot(t: &mut TableSpec, base_wire: u32) {
     });
 }
 
-fn write_hot(r: &mut Row, v: u8) {
-    for i in 0..4 {
-        r.put(u64::from(i == v / 64) << (v % 64), 64);
+fn write_hot(r: &mut Row, v: u8) -> [u64; 4] {
+    let words = std::array::from_fn(|i| u64::from(i == usize::from(v / 64)) << (v % 64));
+    for word in words {
+        r.put(word, 64);
+    }
+    words
+}
+
+fn write_member(r: &mut Row, ids: &[u8], mut after: impl FnMut(&mut Row, u8)) {
+    let mut member = [0u64; 4];
+    for &id in ids {
+        for (dst, word) in member.iter_mut().zip(write_hot(r, id)) {
+            *dst |= word;
+        }
+        after(r, id);
+    }
+    for word in member {
+        r.put(word, 64);
     }
 }
 
@@ -103,15 +118,20 @@ pub(super) fn layer_table(
     let spec = layer_spec(layer, privacy);
     let public = (privacy == RouterPrivacy::PublicSchedule).then(|| ids.as_ref().clone());
     w.output_table(spec, ids.len() / SLOTS, public, 1, move |i, r| {
-        let mut member = [0u64; 4];
-        for &id in &ids[i * SLOTS..(i + 1) * SLOTS] {
-            write_hot(r, id);
-            r.bytes(leaf(layer, id));
-            member[id as usize / 64] |= 1 << (id % 64);
-        }
-        for word in member {
-            r.put(word, 64);
-        }
+        write_member(r, &ids[i * SLOTS..(i + 1) * SLOTS], |r, id| {
+            if privacy == RouterPrivacy::PublicSchedule {
+                r.bytes(leaf(layer, id));
+                return;
+            }
+            let mut selected = [0; LEAF_BYTES];
+            for v in 0..=255u8 {
+                let mask = 0u8.wrapping_sub(u8::from(v == id));
+                for (dst, &byte) in selected.iter_mut().zip(leaf(layer, v)) {
+                    *dst |= byte & mask;
+                }
+            }
+            r.bytes(&selected);
+        });
     });
 }
 
@@ -129,12 +149,27 @@ const GAP: u32 = RANK + 8 * KEY_BITS;
 const MARGIN: u32 = GAP + 7 * KEY_BITS;
 
 #[derive(Clone)]
-pub(super) struct Decision {
+pub(crate) struct Decision {
     pub scores: [u32; EXPERTS],
     pub ids: [u8; SLOTS],
 }
 
 impl Decision {
+    fn key(&self, id: u8) -> u64 {
+        (u64::from(self.scores[id as usize]) << 8) | u64::from(!id)
+    }
+
+    fn ranked_keys(&self) -> [u64; SLOTS] {
+        let mut keys = [0; SLOTS];
+        for v in 0..=255u8 {
+            let key = self.key(v);
+            for (dst, id) in keys.iter_mut().zip(self.ids) {
+                *dst |= key & 0u64.wrapping_sub(u64::from(v == id));
+            }
+        }
+        keys
+    }
+
     pub fn parse(raw: &[u8], ids: &[u8]) -> Result<Self> {
         if raw.len() != 4 * EXPERTS {
             return Err("router probability row size".into());
@@ -144,15 +179,15 @@ impl Decision {
         if scores.iter().any(|&x| x > ONE) {
             return Err("invalid router probability".into());
         }
-        let mut order: [u8; EXPERTS] = std::array::from_fn(|i| i as u8);
-        order.sort_by_key(|&i| std::cmp::Reverse(scores[i as usize]));
-        if &order[..SLOTS] != ids {
+        let row = Self { scores, ids: ids.try_into()? };
+        let ranks = row.ranked_keys();
+        // The index suffix makes every key unique. Exactly seven keys
+        // must outrank the pivot, in the claimed strict order.
+        let above = (0..=255u8).filter(|&i| row.key(i) > ranks[SLOTS - 1]).count();
+        if above != SLOTS - 1 || ranks.windows(2).any(|p| p[0] <= p[1]) {
             return Err("router ranks disagree with stable top eight".into());
         }
-        Ok(Self {
-            scores,
-            ids: ids.try_into()?,
-        })
+        Ok(row)
     }
 
     fn write(&self, r: &mut Row) {
@@ -160,17 +195,11 @@ impl Decision {
             r.put(score.into(), 32);
         }
         r.bytes(&self.ids);
-        for id in self.ids {
-            write_hot(r, id);
-        }
-        for v in 0..EXPERTS {
-            r.put(self.ids.contains(&(v as u8)) as u64, 1);
-        }
+        write_member(r, &self.ids, |_, _| {});
         for score in self.scores {
             r.put((ONE - score).into(), 30);
         }
-        let key = |i: u8| (u64::from(self.scores[i as usize]) << 8) + u64::from(!i);
-        let ranks = self.ids.map(key);
+        let ranks = self.ranked_keys();
         for k in ranks {
             r.put(k, KEY_BITS as usize);
         }
@@ -178,7 +207,7 @@ impl Decision {
             r.put(pair[0] - pair[1] - 1, KEY_BITS as usize);
         }
         for v in 0..EXPERTS {
-            let gap = key(v as u8).wrapping_sub(ranks[SLOTS - 1]);
+            let gap = self.key(v as u8).wrapping_sub(ranks[SLOTS - 1]);
             r.put(gap & ((1 << KEY_BITS) - 1), KEY_BITS as usize);
         }
     }
@@ -367,7 +396,7 @@ struct Salted {
     source: Box<dyn TableInputStream>,
     planes: usize,
     width: usize,
-    salt: [u8; 32],
+    salt: Zeroizing<[u8; 32]>,
 }
 impl TableInputStream for Salted {
     fn total_rows(&self) -> u64 {
@@ -399,8 +428,8 @@ pub(super) fn salt_transcripts(w: &mut Witness, seed: &[u8; 32]) {
         .finalize_xof();
     for (t, source) in w.srel.tables.iter_mut().zip(std::mem::take(&mut w.streams)) {
         let planes = 256usize.div_ceil(source.total_rows() as usize);
-        let mut salt = [0; 32];
-        prf.fill(&mut salt);
+        let mut salt = Zeroizing::new([0; 32]);
+        prf.fill(&mut salt[..]);
         let width = t.num_hints as usize;
         for _ in 0..planes {
             t.forward_schedule.push(BitSliceOp::Hint {

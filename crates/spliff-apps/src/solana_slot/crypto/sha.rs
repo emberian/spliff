@@ -125,6 +125,7 @@ pub(super) fn sha_byte(t: u16, row: usize, base: u32, i: usize) -> Port {
 const DST: &[u8] = b"BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_";
 pub(super) struct Xmd {
     start: usize,
+    b0: Digest,
     pub bytes: [u8; 256],
     blocks: Vec<Block>,
 }
@@ -142,6 +143,7 @@ impl Xmd {
         }
         Self {
             start,
+            b0,
             bytes,
             blocks: rows[start..].to_vec(),
         }
@@ -152,7 +154,7 @@ impl Xmd {
         let b0 = self.start + 2;
         for i in 0..9 {
             let n = if i == 0 { 3 } else { 2 };
-            c.pin(Port(t, off as u32, 258), &IV.map(u32::to_le_bytes).concat());
+            c.pin(Port(t, off as u32, 258), IV.map(u32::to_le_bytes).as_flattened());
             for j in 1..n {
                 c.copy(
                     Port(t, (off + j - 1) as u32, 2),
@@ -175,8 +177,15 @@ impl Xmd {
                 if i == 1 {
                     c.copy(Port(t, b0 as u32, 2), Port(t, off as u32, 514), 256);
                 } else {
-                    let a = self.blocks[b0 - self.start].sha();
-                    let b = self.blocks[off - self.start - 1].sha();
+                    let prev = (i - 2) * 32;
+                    // The stored digests are big-endian within each SHA word.
+                    let data: [u8; 64] = from_fn(|j| {
+                        if j < 32 {
+                            self.b0[j ^ 3]
+                        } else {
+                            self.bytes[prev + ((j - 32) ^ 3)]
+                        }
+                    });
                     let p = c.row(
                         "votor_xmd_xor",
                         || {
@@ -196,11 +205,7 @@ impl Xmd {
                             }
                             t
                         },
-                        &[
-                            a.map(u32::to_le_bytes).concat(),
-                            b.map(u32::to_le_bytes).concat(),
-                        ]
-                        .concat(),
+                        &data,
                     );
                     c.copy(Port(t, b0 as u32, 2), p, 256);
                     c.copy(Port(t, (off - 1) as u32, 2), at(p, 256), 256);

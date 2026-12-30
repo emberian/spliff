@@ -188,7 +188,6 @@ fn substituted(name: &str, code: &[u8], n: usize, result: u64) -> Result<Witness
     let d = rom[*t.pc.last().unwrap() as usize];
     assert_ne!(d.rd, 0);
     let last = t.operands.last_mut().unwrap();
-    *t.delta.last_mut().unwrap() = result.wrapping_sub(last[2]);
     last[3] = result;
     m.regs[d.rd] = result;
     witness(name, code, m, t, rom)

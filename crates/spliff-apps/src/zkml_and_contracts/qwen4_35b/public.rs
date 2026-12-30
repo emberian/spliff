@@ -62,12 +62,7 @@ pub fn verify_components(model: &[u8], request: &[u8], set: &Components<'_>) -> 
             position: 47 + i,
             scope: Scope::Moe,
         };
-        let key_and_stmt = if is_legacy_statement(r.statement, 43, MOE_LEGACY_NAME) {
-            projection.verifier_unsalted(model, request, r.digests(43)?)?
-        } else {
-            projection.verifier(model, request, r.digests(43)?)?
-        };
-        r.check(key_and_stmt)?;
+        r.check(projection.verifier_for_statement(model, request, r.statement)?)?;
     }
     Ok(())
 }

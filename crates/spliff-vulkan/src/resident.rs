@@ -3,7 +3,7 @@
 use crate::{
     device::{self, Gpu, Lease, Storage, ARENA_WORDS},
     panel::{self, Plan, IMAGE},
-    trace::Program,
+    trace::{Inputs, Program},
     VulkanRdnaEngine,
 };
 use rayon::prelude::*;
@@ -20,7 +20,7 @@ use spliff_prover::{
 pub type Proof<T> = Result<T, ProveError>;
 
 pub fn failure(msg: String) -> ProveError {
-    eprintln!("Vulkan standalone failed: {msg}");
+    eprintln!("Vulkan execution failed: {msg}");
     Layout
 }
 
@@ -68,7 +68,7 @@ pub fn trace<'a>(
     fl: &'a FoldedLayout,
     streams: &[&dyn TableInputStream],
     statement: &[u8],
-    _privacy: PrivacyMode,
+    privacy: PrivacyMode,
     b4: bool,
 ) -> Proof<Box<dyn ResidentFold + 'a>> {
     let k = fl.k;
@@ -91,11 +91,11 @@ pub fn trace<'a>(
         return Err(Layout);
     }
     if fl.log_j > 37
-        || fl.w_bits_max < 6
+        || !(6..=fl.log_j).contains(&fl.w_bits_max)
         || fl.p_bits > fl.log_j
         || fl.t_bits > fl.log_j
         || fl.log_j != fl.t_bits + fl.p_bits + fl.w_bits_max
-        || nt > 1 << fl.t_bits
+        || nt as u64 > 1u64 << fl.t_bits
     {
         return Err(Unsupported);
     }
@@ -112,6 +112,9 @@ pub fn trace<'a>(
     let gram_words = k * (k + 1);
     let mut len = gram_words;
     for (t, spec) in s.tables.iter().enumerate() {
+        if !(2..=panel::MAX_WIDTH).contains(&spec.num_wires) {
+            return Err(Unsupported);
+        }
         if !spec.check_schedule() {
             return Err(InvalidRow);
         }
@@ -125,8 +128,8 @@ pub fn trace<'a>(
             || wr != fl.w_rings[t]
             || np != n.div_ceil(k)
             || fl.has_partial[t] != (n % k != 0)
-            || np > 1 << fl.p_bits
-            || 64 * wr > 1 << fl.w_bits_max
+            || np as u64 > 1u64 << fl.p_bits
+            || (64 * wr) as u64 > 1u64 << fl.w_bits_max
             || fl.sb_cnt[t] != wr.div_ceil(S1_BLOCK)
             || fl.c_pack[t] == 0
             || (!b4 && fl.c_pack[t] > (S1_BLOCK / wr).max(1))
@@ -139,8 +142,9 @@ pub fn trace<'a>(
             pitch,
             width,
         });
-        len = len
-            .checked_add(np * k * pitch as usize)
+        len = np
+            .checked_mul(k * pitch as usize)
+            .and_then(|words| len.checked_add(words))
             .filter(|&n| n <= u32::MAX as usize / 4)
             .ok_or(Unsupported)?;
         let program = Program::new(spec).map_err(|_| Unsupported)?;
@@ -149,12 +153,12 @@ pub fn trace<'a>(
     if b4 {
         shape(fl)?;
     }
-    let gpu = Lease::new(&engine.gpu).map_err(failure)?;
+    let gpu = Lease::new(&engine.gpu, privacy).map_err(failure)?;
     if !gpu.int64 && !b4 {
         return Err(Unsupported);
     }
     let storage = gpu.alloc(len).map_err(|_| Unsupported)?;
-    let state = State {
+    let mut state = State {
         gpu,
         trace: Some(storage),
         fl,
@@ -173,82 +177,27 @@ pub fn trace<'a>(
     for (t, plan) in plans.iter_mut().enumerate() {
         let spec = &s.tables[t];
         let ties = spec.public_ties as usize;
-        let end = public_base
-            .checked_add(fl.n[t] * ties)
+        let end = fl.n[t]
+            .checked_mul(ties)
+            .and_then(|bits| public_base.checked_add(bits))
             .filter(|&x| x.div_ceil(8) <= statement.len())
             .ok_or(InvalidRow)?;
-        let pitch = ties.div_ceil(32);
-        let stride = k / 32;
-        let words = (ties + spec.num_hints as usize) * stride;
         for first in (0..fl.p_cnt[t]).step_by(plan.batch_size) {
             let count = (fl.p_cnt[t] - first).min(plan.batch_size);
             let rows = (fl.n[t] - first * k).min(count * k);
-            let mut input = vec![0; count * words.max(1)];
-            let fill = input
-                .par_chunks_mut(words.max(1))
-                .enumerate()
-                .try_for_each(|(i, dst)| {
-                    let start = (first + i) * k;
-                    let n = (fl.n[t] - start).min(k);
-                    let mut public = vec![0; pitch * n];
-                    let hints =
-                        &mut dst[ties * stride..][..spec.num_hints as usize * n.div_ceil(32)];
-                    streams[t].fill_batch(start as u64, n, &mut public, hints);
-                    let live = n.div_ceil(32);
-                    if live != stride {
-                        for j in (0..spec.num_hints as usize).rev() {
-                            let from = ties * stride + j * live;
-                            let to = (ties + j) * stride;
-                            dst.copy_within(from..from + live, to);
-                            dst[to + live..to + stride].fill(0);
-                        }
-                    }
-                    if plan.public_words != 0 {
-                        // The descriptor pins aligned 256-bit public rows.
-                        // Keep these words intact. An earlier table may end
-                        // off a byte boundary in the statement.
-                        let base = public_base + start * ties;
-                        for (j, &word) in public.iter().enumerate() {
-                            let pos = base + 32 * j;
-                            let bytes = &statement[pos / 8..];
-                            let mut expected = u32::from_le_bytes(bytes[..4].try_into().unwrap());
-                            if pos % 8 != 0 {
-                                expected = (expected >> (pos % 8))
-                                    | (u32::from(bytes[4]) << (32 - pos % 8));
-                            }
-                            if word != expected {
-                                return Err(InvalidRow);
-                            }
-                        }
-                        dst[..public.len()].copy_from_slice(&public);
-                        return Ok(());
-                    }
-                    for row in 0..n {
-                        for j in 0..ties {
-                            let bit = public[row * pitch + j / 32] >> (j % 32) & 1;
-                            let pos = public_base + (start + row) * ties + j;
-                            if bit as u8 != statement[pos / 8] >> (pos % 8) & 1 {
-                                return Err(InvalidRow);
-                            }
-                            dst[j * stride + row / 32] |= bit << (row % 32);
-                        }
-                    }
-                    Ok(())
-                });
-            if let Err(err) = fill {
-                device::wipe_host(&mut input);
-                return Err(err);
-            }
+            plan.prepare(
+                &mut state.gpu,
+                Inputs {
+                    spec,
+                    stream: streams[t],
+                    start: (first * k) as u64,
+                    rows,
+                    statement: Some((statement, public_base)),
+                },
+                true,
+            )?;
             let offset = state.tables[t].offset + (first * k) as u32 * state.tables[t].pitch;
-            let ok = plan.keep(
-                &state.gpu,
-                storage,
-                offset,
-                &input[..count * words],
-                rows as u32,
-            );
-            device::wipe_host(&mut input);
-            if !ok.map_err(failure)? {
+            if !plan.keep(&mut state.gpu, storage, offset, rows as u32).map_err(failure)? {
                 return Err(InvalidRow);
             }
         }
@@ -273,35 +222,35 @@ fn shape(fl: &FoldedLayout) -> Proof<(u32, u32, u32)> {
     Ok((*wr as u32, *pack as u32, *np as u32))
 }
 
-pub fn packed(engine: &VulkanRdnaEngine, fl: &FoldedLayout, words: &[u64]) -> Proof<Vec<u32>> {
+pub fn packed(
+    engine: &VulkanRdnaEngine,
+    fl: &FoldedLayout,
+    words: &[u64],
+    privacy: PrivacyMode,
+) -> Proof<Vec<u32>> {
     let (wr, _, np) = shape(fl)?;
     if words.len() != np as usize * fl.k * wr as usize {
         return Err(Layout);
     }
-    let gpu = Lease::new(&engine.gpu).map_err(failure)?;
+    let mut gpu = Lease::new(&engine.gpu, privacy).map_err(failure)?;
     let storage = gpu.alloc(words.len() * 2).map_err(|_| Unsupported)?;
     let result = (|| {
         gpu.bind(1, Some(&storage));
         for (i, chunk) in words.chunks(1 << 21).enumerate() {
-            let mut raw = encode(chunk.iter().copied());
-            let n = raw.len() as u32;
-            gpu.upload(0, &raw);
-            device::wipe_host(&mut raw);
+            let n = gpu.upload_u64(chunk);
             gpu.begin(0..n, 0..0).map_err(failure)?;
             gpu.stamp(1);
             gpu.store(&storage, (i as u32) << 22, 0..n);
             gpu.finish(0..0).map_err(failure)?;
         }
-        stacked(&gpu, fl, 0, 2 * wr)
+        stacked(&mut gpu, fl, 0, 2 * wr)
     })();
     gpu.bind(1, None);
-    let released = gpu.release(storage);
-    let out = result?;
-    released.map_err(failure)?;
-    Ok(out)
+    gpu.release(storage).map_err(failure)?;
+    result
 }
 
-fn stacked(gpu: &Gpu, fl: &FoldedLayout, offset: u32, pitch: u32) -> Proof<Vec<u32>> {
+fn stacked(gpu: &mut Gpu, fl: &FoldedLayout, offset: u32, pitch: u32) -> Proof<Vec<u32>> {
     let (wr, pack, np) = shape(fl)?;
     let k = fl.k as u32;
     let rings = wr.div_ceil(4) * pack;
@@ -318,7 +267,7 @@ fn stacked(gpu: &Gpu, fl: &FoldedLayout, offset: u32, pitch: u32) -> Proof<Vec<u
         return Err(Layout);
     }
     gpu.upload(0, &init);
-    let mut result = Vec::new();
+    let mut result = Vec::with_capacity((np.div_ceil(pack) * k * IMAGE) as usize);
     for group in 0..np.div_ceil(pack) {
         gpu.begin(0..if group == 0 { images } else { 0 }, 0..0)
             .map_err(failure)?;
@@ -371,7 +320,7 @@ impl ResidentFold for State<'_> {
         key: Option<&[[u64; 128]]>,
         digits: &[[i16; 64]],
     ) -> Proof<Vec<[[u64; 128]; S1_RANK]>> {
-        self.cache.batch(&self.gpu, key, digits)
+        self.cache.batch(&mut self.gpu, key, digits)
     }
 
     fn retain_w0(&mut self, source: W0Source) {
@@ -386,18 +335,17 @@ impl ResidentFold for State<'_> {
     where
         Self: 'a,
     {
-        self.cache.detach(self.engine)
+        self.cache.detach(self.engine, self.gpu.privacy)
     }
 
     fn b4_images(&mut self) -> Proof<Vec<u32>> {
-        // B4 skips the generic retention hint because lookup re-enters
-        // the queue. The detached cache owns only allocations, no lease.
+        // B4 manages retention here. The detached cache owns only the allocations.
         self.retain_w0(W0Source::C);
         self.cache.invalidate();
         let [t] = self.tables.as_slice() else {
             return Err(Layout);
         };
-        stacked(&self.gpu, self.fl, t.offset, t.pitch)
+        stacked(&mut self.gpu, self.fl, t.offset, t.pitch)
     }
     fn link_words(&mut self, t: usize, indices: &[u32]) -> Proof<Vec<u64>> {
         self.cache.invalidate();
@@ -408,7 +356,7 @@ impl ResidentFold for State<'_> {
         }
         let selected = indices.len() as u32;
         let n = self.fl.p_cnt[t] * self.fl.k * indices.len();
-        let gpu = &self.gpu;
+        let gpu = &mut self.gpu;
         let mut out = Vec::with_capacity(n);
         gpu.upload(0, indices);
         for first in (0..n).step_by(1 << 22) {
@@ -436,15 +384,14 @@ impl ResidentFold for State<'_> {
         {
             return Err(Layout);
         }
-        let mut init = Vec::new();
-        let bytes = |v: &[i8]| {
-            v.chunks_exact(4)
-                .map(|b| u32::from_le_bytes(std::array::from_fn(|i| b[i] as u8)))
-                .collect::<Vec<_>>()
-        };
-        init.extend(bytes(&j.s1));
+        fn append_bytes(out: &mut Vec<u32>, v: &[i8]) {
+            out.extend(v.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(b.map(|x| x as u8))));
+        }
+        let tail = if j.l3 >= 5 { j.b3.len() / 16 } else { j.b3.len() / 4 };
+        let mut init = Vec::with_capacity((j.s1.len() + j.s2.len()) / 4 + tail);
+        append_bytes(&mut init, &j.s1);
         let s2 = init.len() as u32;
-        init.extend(bytes(&j.s2));
+        append_bytes(&mut init, &j.s2);
         let b3 = init.len() as u32;
         if j.l3 >= 5 {
             for v in j.b3.chunks_exact(32) {
@@ -457,9 +404,9 @@ impl ResidentFold for State<'_> {
                 init.extend(masks);
             }
         } else {
-            init.extend(bytes(&j.b3));
+            append_bytes(&mut init, &j.b3);
         }
-        let gpu = &self.gpu;
+        let gpu = &mut self.gpu;
         let k = self.fl.k as u32;
         let rows = BIN1_R as u32;
         let y = init.len() as u32;
@@ -539,12 +486,12 @@ impl ResidentFold for State<'_> {
         if self.b4 {
             self.retain_w0(W0Source::Z);
         }
-        let gpu = &self.gpu;
+        let gpu = &mut self.gpu;
         let k = self.fl.k as u32;
         if alpha.len() != k as usize || alpha.iter().flatten().any(|v| !(-127..=127).contains(v)) {
             return Err(Layout);
         }
-        let mut init = Vec::new();
+        let mut init = Vec::with_capacity(9 * alpha.len() / 2);
         for pair in 0..9 {
             for chunk in alpha.chunks_exact(4) {
                 for j in 0..2 {
@@ -557,7 +504,7 @@ impl ResidentFold for State<'_> {
         let invalid = init.len() as u32;
         let planes = invalid + 1;
         gpu.upload(0, &init);
-        let mut result = Vec::new();
+        let mut result = Vec::with_capacity(self.tables.len());
         for (t, table) in self.tables.iter().enumerate() {
             let width = table.width;
             let z = planes + width * (k / 32);
@@ -603,11 +550,18 @@ impl ResidentFold for State<'_> {
                 if gpu.read(invalid..planes)[0] != 0 {
                     return Err(InvalidRow);
                 }
-                rows.extend(
-                    gpu.read(range)
-                        .chunks_exact(9)
-                        .map(|v| std::array::from_fn(|j| (v[j / 2] >> (16 * (j % 2))) as i16)),
-                );
+                let base = rows.len();
+                rows.resize(base + (count * width) as usize, [0i16; 18]);
+                rows[base..]
+                    .par_iter_mut()
+                    .with_min_len(2048)
+                    .zip(gpu.read(range).par_chunks_exact(9))
+                    .for_each(|(dst, src)| {
+                        for (pair, &word) in dst.chunks_exact_mut(2).zip(src) {
+                            pair[0] = word as i16;
+                            pair[1] = (word >> 16) as i16;
+                        }
+                    });
             }
             result.push(rows);
         }
@@ -631,7 +585,9 @@ impl ResidentFold for State<'_> {
             })
             .collect();
         let key_words = key_freqs.len() as u32;
-        let gpu = &self.gpu;
+        let gpu = &mut self.gpu;
+        // PM60 mode bit 0 selects the pass, bit 1 permits zero skips.
+        let mode = u32::from(gpu.privacy == PrivacyMode::ZkStructuralZeroSkip) << 1;
         gpu.upload(0, &key_freqs);
         let mut uploaded_key = false;
         let mut result = Vec::with_capacity(self.tables.len());
@@ -673,7 +629,7 @@ impl ResidentFold for State<'_> {
                             cols,
                             spec_base,
                             out_base,
-                            0,
+                            mode,
                         ],
                         cols,
                         n,
@@ -693,7 +649,7 @@ impl ResidentFold for State<'_> {
                             cols,
                             spec_base,
                             out_base,
-                            1,
+                            mode | 1,
                         ],
                         n,
                         S1_RANK as u32,

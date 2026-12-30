@@ -28,7 +28,14 @@ impl Channel for crate::pcs::E4Cursor<'_> {
         Some(())
     }
     fn round(&mut self, d: usize) -> Option<Vec<F>> {
-        (0..=d).map(|_| self.next_e4()).collect()
+        self.round_reusing(d, Vec::new())
+    }
+    fn round_reusing(&mut self, d: usize, mut grid: Vec<F>) -> Option<Vec<F>> {
+        grid.clear();
+        for _ in 0..=d {
+            grid.push(self.next_e4()?);
+        }
+        Some(grid)
     }
     fn bind(&mut self, _: F) {}
 }
@@ -59,7 +66,14 @@ impl Channel for Reader<'_> {
         Some(())
     }
     fn round(&mut self, d: usize) -> Option<Vec<F>> {
-        (0..=d).map(|_| self.value(Query::At(0, 0))).collect()
+        self.round_reusing(d, Vec::new())
+    }
+    fn round_reusing(&mut self, d: usize, mut grid: Vec<F>) -> Option<Vec<F>> {
+        grid.clear();
+        for _ in 0..=d {
+            grid.push(self.value(Query::At(0, 0))?);
+        }
+        Some(grid)
     }
     fn bind(&mut self, _: F) {}
 }
@@ -150,8 +164,11 @@ pub(crate) fn verify(vk: &crate::VerifierKey, statement: &[u8], proof: &[u8]) ->
         op.tie(&l, &alpha, &z)?;
         protocol::projection(&mut input, &mut tr, &j, &y, &alpha, &z)?;
     } else {
+        let mut column = Vec::with_capacity(z.len());
         for h in 0..TAU {
-            let projected = j.apply(&z.iter().map(|row| row[h]).collect::<Vec<_>>());
+            column.clear();
+            column.extend(z.iter().map(|row| row[h]));
+            let projected = j.apply(&column);
             for (i, &v) in projected.iter().enumerate() {
                 if v != alpha
                     .iter()
@@ -167,25 +184,19 @@ pub(crate) fn verify(vk: &crate::VerifierKey, statement: &[u8], proof: &[u8]) ->
     if !input.0.is_empty() {
         return None;
     }
-    // Fuse all `TAU = 18` column image checks into ONE pass over `key` (Fable P7, 10x less memory traffic!).
-    let key = b4::key(l.m.div_ceil(B4_N));
-    let [p, q] = b4::PRIMES;
+    // Read each key block once for all folded columns.
+    const TILE: usize = 64;
     let mut sums = vec![vec![[0u128; 2 * B4_N]; spliff_core::field::B4_RANK]; TAU];
-    for (blk, keys) in key.chunks_exact(spliff_core::field::B4_RANK).enumerate() {
-        let base = blk * B4_N;
-        let len = l.m.saturating_sub(base).min(B4_N);
-        for h in 0..TAU {
-            let mut a = spliff_core::B4Ring::default();
-            for i in 0..len {
-                let v = i64::from(z[base + i][h]);
-                a.p1[i] = v.rem_euclid(i64::from(p)) as u32;
-                a.p2[i] = v.rem_euclid(i64::from(q)) as u32;
-            }
-            b4::transform(&mut a, false);
-            for (sum, k) in sums[h].iter_mut().zip(keys) {
-                for i in 0..B4_N {
-                    sum[i] += u128::from(a.p1[i]) * u128::from(k.p1[i]);
-                    sum[i + B4_N] += u128::from(a.p2[i]) * u128::from(k.p2[i]);
+    let tiles = b4::key_tiles(l.m.div_ceil(B4_N), TILE);
+    for (key, rows) in tiles.zip(z.chunks(TILE * B4_N)) {
+        for (keys, block) in key.chunks_exact(spliff_core::B4_RANK).zip(rows.chunks(B4_N)) {
+            for h in 0..TAU {
+                let a = b4::spectrum(block.iter().map(|row| i32::from(row[h])));
+                for (sum, k) in sums[h].iter_mut().zip(keys) {
+                    for i in 0..B4_N {
+                        sum[i] += u128::from(a.p1[i]) * u128::from(k.p1[i]);
+                        sum[i + B4_N] += u128::from(a.p2[i]) * u128::from(k.p2[i]);
+                    }
                 }
             }
         }

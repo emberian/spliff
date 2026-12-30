@@ -15,6 +15,7 @@ use spliff_verify::links::{
 mod fold;
 pub(crate) mod partials;
 mod poly;
+mod trace;
 pub(crate) mod twist;
 use poly::Product;
 use twist::Twist;
@@ -50,7 +51,7 @@ fn bit(col: &[u64], index: usize) -> u8 {
 
 /// Read 1..=64 little-endian bits, including unaligned table boundaries.
 #[inline]
-fn word_slice(col: &[u64], index: usize, bits: usize) -> u64 {
+pub(crate) fn word_slice(col: &[u64], index: usize, bits: usize) -> u64 {
     debug_assert!((1..=64).contains(&bits));
     let (i, shift) = (index / 64, index % 64);
     let mut word = col[i] >> shift;
@@ -79,6 +80,13 @@ struct Matrix<'a> {
     // K columns of M bits. Only the end of the whole column has padding.
     w: Vec<Vec<u64>>,
 }
+
+impl Drop for Matrix<'_> {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.w);
+    }
+}
+
 impl<'a> Matrix<'a> {
     fn new(s: &'a SrelBundle, l: &'a Layout) -> Self {
         Self {
@@ -117,19 +125,21 @@ impl<'a> Matrix<'a> {
         }
         Some(addr)
     }
-    fn check(&self) -> Option<()> {
-        for t in 0..self.l.n.len() {
-            for u in 0..self.l.n[t] {
-                for c in &self.l.chunks[t] {
-                    self.digit(t, u, c)?;
-                }
-                for &(_, c, limit) in self.l.windows.iter().filter(|x| x.0 == t) {
-                    if self.digit(t, u, &c)? >= limit {
-                        return None;
-                    }
+    fn check_digits(&self, t: usize) -> Option<()> {
+        for u in 0..self.l.n[t] {
+            for c in &self.l.chunks[t] {
+                self.digit(t, u, c)?;
+            }
+            for &(_, c, limit) in self.l.windows.iter().filter(|x| x.0 == t) {
+                if self.digit(t, u, &c)? >= limit {
+                    return None;
                 }
             }
         }
+        Some(())
+    }
+
+    fn check_hotwire(&self) -> Option<()> {
         if let Some(hw) = &self.s.hotwire {
             let mut order = vec![None; self.l.total];
             for (i, (id, ptr, _, _)) in hw.regions.iter().enumerate() {
@@ -169,38 +179,13 @@ impl<'a> Matrix<'a> {
                 return Err(ProveError::Layout);
             }
             if let Some(engine) = backend {
-                let width = spec.num_wires as usize;
-                let mut row = vec![false; width];
-                let mut next = 0;
+                let mut next = 0usize;
                 let result =
                     engine.trace_table(spec, *stream, privacy, &mut |rows, pack, words| {
-                        if rows == 0 || rows > self.l.n[t] - next || !(1..=64).contains(&pack) {
-                            return Err(ProveError::Layout);
-                        }
-                        let stride = (width * pack).div_ceil(256) * 8;
-                        if words.len() != rows.div_ceil(pack) * stride {
-                            return Err(ProveError::Layout);
-                        }
-                        for r in 0..rows {
-                            let u = next + r;
-                            let dst = self.index(t, u);
-                            let src = (r / pack) * stride * 32 + (r % pack) * width;
-                            for (i, x) in row.iter_mut().enumerate() {
-                                let b = src + i;
-                                *x = words[b / 32] >> (b % 32) & 1 != 0;
-                            }
-                            if !spec.check_assignment(&row) {
-                                return Err(ProveError::InvalidRow);
-                            }
-                            write_row(&mut self.w[u % self.l.k], dst, &row);
-                            for &bit in &row[2..2 + spec.public_ties as usize] {
-                                if bit != (statement[public / 8] >> (public % 8) & 1 != 0) {
-                                    return Err(ProveError::InvalidRow);
-                                }
-                                public += 1;
-                            }
-                        }
-                        next += rows;
+                        let end = next.checked_add(rows).ok_or(ProveError::Layout)?;
+                        self.import_trace(t, next..end, pack, words, statement, public)?;
+                        public += rows * spec.public_ties as usize;
+                        next = end;
                         Ok(())
                     });
                 match result {
@@ -210,35 +195,20 @@ impl<'a> Matrix<'a> {
                     Err(e) => return Err(e),
                 }
             }
-            let pw = spec.public_ties.div_ceil(32) as usize;
-            let mut p = vec![false; spec.public_ties as usize];
-            let mut a = vec![false; spec.num_hints as usize];
-            let batch = (1_048_576 / (a.len() + p.len()).max(1)).clamp(32, 4096);
-            for start in (0..self.l.n[t]).step_by(batch) {
-                let n = batch.min(self.l.n[t] - start);
-                let pitch = n.div_ceil(32);
-                let mut words = vec![0; n * pw];
-                let mut hints = vec![0; a.len() * pitch];
-                stream.fill_batch(start as u64, n, &mut words, &mut hints);
-                for r in 0..n {
-                    for (i, v) in p.iter_mut().enumerate() {
-                        *v = words[r * pw + i / 32] >> (i % 32) & 1 != 0;
-                        if *v != (statement[public / 8] >> (public % 8) & 1 != 0) {
-                            return Err(ProveError::InvalidRow);
-                        }
-                        public += 1;
+            crate::stage1::checked_rows(spec, *stream, self.l.n[t], |u, bits| {
+                for &bit in &bits[2..2 + spec.public_ties as usize] {
+                    if bit != (statement[public / 8] >> (public % 8) & 1 != 0) {
+                        return Err(ProveError::InvalidRow);
                     }
-                    for (i, v) in a.iter_mut().enumerate() {
-                        *v = hints[i * pitch + r / 32] >> (r % 32) & 1 != 0;
-                    }
-                    let bits = spec.checked_row(&p, &a).ok_or(ProveError::InvalidRow)?;
-                    let u = start + r;
-                    let b = self.index(t, u);
-                    write_row(&mut self.w[u % self.l.k], b, &bits);
+                    public += 1;
                 }
-            }
+                let b = self.index(t, u);
+                write_row(&mut self.w[u % self.l.k], b, bits);
+                Ok(())
+            })?;
+            self.check_digits(t).ok_or(ProveError::InvalidRow)?;
         }
-        self.check().ok_or(ProveError::InvalidRow)
+        self.check_hotwire().ok_or(ProveError::InvalidRow)
     }
 }
 
@@ -381,7 +351,7 @@ pub fn prove(
         s,
         statement,
         streams,
-        PrivacyMode::ZkConstantTime,
+        PrivacyMode::default(),
         false,
     )
     .map(|v| v.0)
@@ -456,7 +426,7 @@ fn execute(
     };
     let coins = alpha(&mut tr, l.k);
     let z = m
-        .fold(&coins, &mut tr, &mut out, fold_only)
+        .fold(&coins, privacy, &mut tr, &mut out, fold_only)
         .ok_or(ProveError::InvalidRow)?;
     if let Some(op) = op {
         op.tie(&l, &coins, &z).ok_or(ProveError::Sumcheck)?;
@@ -485,15 +455,15 @@ pub(crate) fn draw_pads(x: &mut Vec<i64>, count: usize) -> Result<(), ProveError
     use spliff_core::field::P60;
     use spliff_verify::sumcheck::LIMBS;
     const MASK: u64 = (1 << 60) - 1;
-    let mut bytes = vec![0u8; 8 * 4 * count];
+    let mut bytes = zeroize::Zeroizing::new(vec![0u8; 8 * 4 * count]);
     getrandom::fill(&mut bytes).map_err(|_| ProveError::Entropy)?;
     x.reserve(4 * LIMBS * count);
     for chunk in bytes.chunks_exact(8) {
         let mut v = u64::from_le_bytes(chunk.try_into().unwrap()) & MASK;
         while v >= P60 {
-            let mut retry = [0u8; 8];
-            getrandom::fill(&mut retry).map_err(|_| ProveError::Entropy)?;
-            v = u64::from_le_bytes(retry) & MASK;
+            let mut retry = zeroize::Zeroizing::new([0u8; 8]);
+            getrandom::fill(&mut retry[..]).map_err(|_| ProveError::Entropy)?;
+            v = u64::from_le_bytes(*retry) & MASK;
         }
         x.extend((0..LIMBS).map(|j| ((v >> (15 * j)) & 32767) as i64 - 16384));
     }
@@ -542,7 +512,10 @@ pub(crate) fn direct(
             *word |= (value as u64) << i;
         }
     }
-    m.check()?;
+    for t in 0..l.n.len() {
+        m.check_digits(t)?;
+    }
+    m.check_hotwire()?;
     let end = l.m + pads * spliff_verify::small_links::PAD_COORDS;
     let pads = pad_values(x.get(l.m..end)?);
     let mut io = Sender::new(&m);

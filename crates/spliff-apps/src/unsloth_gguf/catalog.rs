@@ -6,6 +6,7 @@ use spliff_core::{transform_ring60, Ring60};
 const MAGIC: &[u8; 8] = b"UDPM60V1";
 const RECORD: usize = 65;
 const HEADER: usize = 8 + 40 + 2 * 64;
+const SIZE: usize = HEADER + LAYERS * (EXPERTS + 1) * 3 * RECORD;
 const ROOT: &str = "27519b97340198798ee90b05e67e065f96475b0c95066cca81ec1851af85b7cc";
 
 pub(super) struct Catalog(Vec<u8>);
@@ -76,6 +77,7 @@ pub fn setup(root: &Path) -> Result<()> {
             Ok(())
         })?;
     let mut bytes = header();
+    bytes.reserve_exact(SIZE - HEADER);
     for layer in 0..LAYERS {
         let records: Vec<_> = (0..(EXPERTS + 1) * 3)
             .into_par_iter()
@@ -102,8 +104,11 @@ pub fn setup(root: &Path) -> Result<()> {
 
 impl Catalog {
     pub(super) fn load(root: &Path) -> Result<Self> {
-        let data = fs::read(root.join("ud-q4km.pub"))?;
-        if data.len() != HEADER + LAYERS * (EXPERTS + 1) * 3 * RECORD
+        let mut data = Vec::with_capacity(SIZE + 1);
+        File::open(root.join("ud-q4km.pub"))?
+            .take(SIZE as u64 + 1)
+            .read_to_end(&mut data)?;
+        if data.len() != SIZE
             || !data.starts_with(&header())
             || blake3::hash(&data).to_hex().as_str() != ROOT
         {

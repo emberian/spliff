@@ -47,25 +47,32 @@ pub(super) fn spec(table_id: u16, links: &mut Vec<WireLink>, bits: u32) -> Table
 }
 
 pub(super) fn write(r: &mut Row, packed: &[u8], x: &[u8], before: i32, after: i32) {
+    debug_assert_eq!(x.len(), WIDTH);
+    debug_assert!(packed.len() == WIDTH || packed.len() == WIDTH / 2);
     r.bytes(packed);
     r.bytes(x);
     r.put(before as u32 as u64, 32);
     r.put(after as u32 as u64, 32);
-    if packed.len() == WIDTH {
-        for &b in packed {
-            r.put((b ^ 128).into(), 8);
-        }
-        for (&a, &b) in packed.iter().zip(x) {
-            r.put(u64::from(a ^ 128) * u64::from(b), 16);
-        }
-        return;
+    let dense = packed.len() == WIDTH;
+    let bias = u64::from_le_bytes([if dense { 0x80 } else { 0x88 }; 8]);
+    for &word in packed.as_chunks::<8>().0 {
+        r.put(u64::from_le_bytes(word) ^ bias, 64);
     }
-    for &b in packed {
-        r.put((b ^ 0x88).into(), 8);
-    }
-    for (i, &b) in x.iter().enumerate() {
-        let a = ((packed[i / 2] >> (4 * (i % 2))) & 15) ^ 8;
-        r.put(u64::from(a) * u64::from(b), 12);
+    if dense {
+        for (a, b) in packed.as_chunks::<4>().0.iter().zip(x.as_chunks::<4>().0) {
+            let mut products = 0;
+            for j in 0..4 {
+                products |= (u64::from(a[j] ^ 128) * u64::from(b[j])) << (16 * j);
+            }
+            r.put(products, 64);
+        }
+    } else {
+        for (&w, &[lo, hi]) in packed.iter().zip(x.as_chunks::<2>().0) {
+            let a = w ^ 0x88;
+            let low = u64::from(a & 15) * u64::from(lo);
+            let high = u64::from(a >> 4) * u64::from(hi);
+            r.put(low | (high << 12), 24);
+        }
     }
 }
 
@@ -149,7 +156,7 @@ mod tests {
             &w.srel,
             &w.statement,
             &w.streams(),
-            PrivacyMode::ZkConstantTime,
+            PrivacyMode::default(),
             TerminalProfile::CompactZk,
         )
         .unwrap();

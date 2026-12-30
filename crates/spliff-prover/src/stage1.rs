@@ -2,10 +2,116 @@
 //! cannot be unpacked into the columns used by the link sumchecks.
 use crate::ProveError;
 use spliff_verify::links::fold::Row;
+use zeroize::Zeroizing;
+
+/// Stream checked scalar rows for direct proofs and the host link matrix.
+/// Input buffers start at zero because streams may only set the live bits.
+pub(crate) fn checked_rows(
+    spec: &spliff_core::TableSpec,
+    stream: &dyn crate::TableInputStream,
+    rows: usize,
+    mut emit: impl FnMut(usize, &[bool]) -> Result<(), ProveError>,
+) -> Result<(), ProveError> {
+    let mut evaluator = spec.row_evaluator().ok_or(ProveError::InvalidRow)?;
+    let pw = spec.public_ties.div_ceil(32) as usize;
+    let planes = spec.num_hints as usize;
+    let bits = planes.saturating_add(spec.public_ties as usize).max(1);
+    let batch = (1_048_576 / bits).clamp(32, 4096).min(rows.max(1));
+    let mut words = vec![0; batch * pw];
+    let mut hints = Zeroizing::new(vec![0; planes * batch.div_ceil(32)]);
+    for start in (0..rows).step_by(batch) {
+        let n = batch.min(rows - start);
+        let pitch = n.div_ceil(32);
+        let words = &mut words[..n * pw];
+        let hints = &mut hints[..planes * pitch];
+        if start != 0 {
+            words.fill(0);
+            hints.fill(0);
+        }
+        stream.fill_batch(start as u64, n, words, hints);
+        for r in 0..n {
+            let row = evaluator
+                .evaluate_packed(words, hints, n, r)
+                .ok_or(ProveError::InvalidRow)?;
+            emit(start + r, row)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn packed_row_batches_clear_reused_words_and_tail_planes() {
+    struct Stream;
+    impl crate::TableInputStream for Stream {
+        fn total_rows(&self) -> u64 {
+            4129
+        }
+        fn fill_batch(&self, start: u64, count: usize, public: &mut [u32], hints: &mut [u32]) {
+            let pitch = count.div_ceil(32);
+            assert_eq!(hints.len(), 2 * pitch);
+            if start == 0 {
+                public.fill(1);
+                hints.fill(u32::MAX);
+            } else {
+                hints[pitch + 1] |= 1;
+            }
+        }
+    }
+    let spec = spliff_core::TableSpec {
+        name: "batch".into(),
+        num_wires: 6,
+        public_ties: 1,
+        num_hints: 2,
+        onehot_chunks: vec![],
+        constraints: vec![],
+        forward_schedule: vec![
+            spliff_core::BitSliceOp::Hint { dst: 3, hint_idx: 0 },
+            spliff_core::BitSliceOp::Hint { dst: 4, hint_idx: 1 },
+        ],
+    };
+    let mut seen = 0;
+    checked_rows(&spec, &Stream, 4129, |i, row| {
+        assert_eq!(i, seen);
+        let first = i < 4096;
+        assert_eq!(row, &[false, true, first, first, first || i == 4128, false]);
+        seen += 1;
+        Ok(())
+    }).unwrap();
+    assert_eq!(seen, 4129);
+}
 
 /// One call per panel, in logical row order. Each column holds `pack`
 /// contiguous rows, then zero padding to the next 256-bit boundary.
 pub type TraceSink<'a> = dyn FnMut(usize, usize, &[u32]) -> Result<(), ProveError> + 'a;
+
+/// Check the padded group size and all bit offsets used to import a panel.
+pub(crate) fn trace_stride(
+    width: usize,
+    rows: usize,
+    pack: usize,
+    words: &[u32],
+) -> Result<usize, ProveError> {
+    if rows == 0 || !(1..=64).contains(&pack) {
+        return Err(ProveError::Layout);
+    }
+    let stride = width.checked_mul(pack).ok_or(ProveError::Layout)?.div_ceil(256) * 8;
+    if rows.div_ceil(pack).checked_mul(stride) != Some(words.len())
+        || words.len().checked_mul(32).is_none()
+    {
+        return Err(ProveError::Layout);
+    }
+    Ok(stride)
+}
+
+/// Read 1 to 64 bits from the layout's validated public input range.
+#[inline]
+pub(crate) fn statement_word(statement: &[u8], bit: usize, len: usize) -> u64 {
+    let mut raw = [0; 16];
+    let bytes = &statement[bit / 8..(bit + len).div_ceil(8)];
+    raw[..bytes.len()].copy_from_slice(bytes);
+    ((u128::from_le_bytes(raw) >> (bit % 8)) as u64) & (u64::MAX >> (64 - len))
+}
 
 /// Adapter for callers of the original one-byte-per-bit commitment API.
 pub fn pack_binary(columns: &[Vec<u8>]) -> Result<(Vec<Vec<u64>>, usize), ProveError> {
@@ -130,22 +236,4 @@ pub trait ResidentFold {
     fn project(&mut self, j: &TensorBin1) -> Result<(Vec<i32>, Vec<u64>), ProveError>;
     /// Per table, [live panel, wire, challenge].
     fn fold(&mut self, alpha: &[Row]) -> Result<Vec<Vec<Row>>, ProveError>;
-}
-
-/// Each layer holds adjacent (numerator, denominator) pairs.
-/// The host owns every transcript operation and challenge.
-pub trait RangeTree {
-    fn layer(&mut self, depth: usize) -> Result<(), ProveError>;
-    /// Weighted endpoint and leading coefficient before the prefix factor.
-    /// The weight at i is low[i % low.len()] times high[i / low.len()].
-    fn quadratic(
-        &mut self,
-        low: &[spliff_core::E4],
-        high: &[spliff_core::E4],
-        mix: spliff_core::E4,
-        swap: bool,
-    ) -> Result<[spliff_core::E4; 2], ProveError>;
-    fn bind(&mut self, x: spliff_core::E4) -> Result<(), ProveError>;
-    /// Finish a small layer on the host to avoid round-trip overhead.
-    fn pairs(&mut self) -> Result<Vec<[[spliff_core::E4; 2]; 2]>, ProveError>;
 }

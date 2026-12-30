@@ -46,8 +46,9 @@ impl Cone {
             if i >= width {
                 return Err("affine wire");
             }
+            let magnitude = i32::try_from(k.unsigned_abs()).map_err(|_| "affine sum exceeds i32")?;
             norm = norm
-                .checked_add(k.abs() as i32)
+                .checked_add(magnitude)
                 .ok_or("affine sum exceeds i32")?;
             // -2 times a signed byte can be +256. Split it into exact
             // signed bytes for all backends sharing this descriptor.

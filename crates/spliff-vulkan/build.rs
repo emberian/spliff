@@ -1,6 +1,6 @@
 use std::{env, fs, io, path::PathBuf, process::Command};
 
-const KERNELS: [&str; 17] = [
+const KERNELS: [&str; 14] = [
     "trace_bitslice",
     "trace_window",
     "trace_sha256",
@@ -13,9 +13,6 @@ const KERNELS: [&str; 17] = [
     "tensor",
     "gather",
     "pm60",
-    "parents",
-    "quadratic",
-    "bind_range",
     "spectrum",
     "tree_dot",
 ];
@@ -35,8 +32,9 @@ fn main() {
     assert_eq!(spliff_core::B4_RANK % 2, 0);
     let mut kernels = String::new();
     let mut compile_error: Option<String> = None;
-    if env::var_os("SPLIFF_DISABLE_VULKAN").is_none() {
-        for (var, program, flags) in [
+    let disabled = env::var_os("SPLIFF_DISABLE_VULKAN").is_some();
+    if !disabled {
+        'compiler: for (var, program, flags) in [
             (
                 "GLSLC",
                 "glslc",
@@ -61,7 +59,7 @@ fn main() {
                     .arg(&spv)
                     .output();
                 match result {
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue 'compiler,
                     Err(e) => panic!("cannot run {exe:?}: {e}"),
                     Ok(r) if !r.status.success() => {
                         let mut diag = String::new();
@@ -80,7 +78,7 @@ fn main() {
                         compile_error = Some(format!(
                             "{program} failed on shaders/{kernel}.comp:\n{diag}"
                         ));
-                        break;
+                        continue 'compiler;
                     }
                     Ok(_) => {}
                 }
@@ -92,13 +90,11 @@ fn main() {
                 );
                 compiled.push_str(&format!("include_bytes!(\"{kernel}.spv\"),"));
             }
-            if compiled.matches("include_bytes!").count() == KERNELS.len() {
-                kernels = compiled;
-                break;
-            }
+            kernels = compiled;
+            break;
         }
     }
-    if kernels.is_empty() {
+    if kernels.is_empty() && !disabled {
         if let Some(err) = compile_error {
             panic!("Vulkan shader compilation failed:\n{err}");
         }

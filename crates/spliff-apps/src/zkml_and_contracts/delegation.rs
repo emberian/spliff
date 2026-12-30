@@ -2,6 +2,7 @@
 //! authenticated roster positions. Never accept W_i or M_i from the party
 //! whose response is being adjudicated as the reference opening.
 use super::{masks::MaskRing, Result};
+use zeroize::{Zeroize, Zeroizing};
 use spliff_core::{
     field::{add60, inner60, mul60, pow60, sub60},
     transform_ring60, Ring60, P60, PM60_D, PM60_RANK,
@@ -58,6 +59,13 @@ impl Threshold {
 pub struct CustodianShare {
     pub witness: Ring60,
     pub mask: Vec<Ring60>,
+}
+
+impl Zeroize for CustodianShare {
+    fn zeroize(&mut self) {
+        self.witness.zeroize();
+        self.mask.zeroize();
+    }
 }
 
 /// Coefficient representation of the complete module image.
@@ -149,9 +157,9 @@ fn sample_ring(ternary: bool) -> Result<Ring60> {
     let mut used = 0;
     while used < PM60_D {
         if ternary {
-            let mut buf = [0u8; PM60_D];
-            getrandom::fill(&mut buf).map_err(|_| "mask entropy")?;
-            for b in buf {
+            let mut buf = Zeroizing::new([0u8; PM60_D]);
+            getrandom::fill(&mut buf[..]).map_err(|_| "mask entropy")?;
+            for &b in buf.iter() {
                 if b == 255 {
                     continue;
                 }
@@ -162,8 +170,8 @@ fn sample_ring(ternary: bool) -> Result<Ring60> {
                 }
             }
         } else {
-            let mut buf = [0u8; PM60_D * 8];
-            getrandom::fill(&mut buf).map_err(|_| "share entropy")?;
+            let mut buf = Zeroizing::new([0u8; PM60_D * 8]);
+            getrandom::fill(&mut buf[..]).map_err(|_| "share entropy")?;
             for bytes in buf.chunks_exact(8) {
                 let v = u64::from_le_bytes(bytes.try_into()?) >> 4;
                 if v >= P60 {
@@ -270,11 +278,9 @@ impl DelegationKey {
 
     pub fn image(&self, share: &CustodianShare) -> Result<ShareImage> {
         self.validate(share)?;
-        let x: Vec<_> = std::iter::once(&share.witness)
-            .chain(&share.mask)
-            .copied()
-            .map(slots)
-            .collect();
+        let mut x = Zeroizing::new(Vec::with_capacity(1 + share.mask.len()));
+        x.push(slots(share.witness));
+        x.extend(share.mask.iter().copied().map(slots));
         Ok(ShareImage {
             commitment: std::array::from_fn(|i| coeffs(inner60(&self.rows[i], &x))),
             projection: coeffs(inner60(std::slice::from_ref(&self.j), &x[..1])),
@@ -316,7 +322,8 @@ impl DelegationKey {
         Ok(opening)
     }
 
-    /// Verify the published total against the complete ordered roster.
+    /// Check the sum over the full roster. The caller authenticates the
+    /// individual commitments and roster membership. Addition ignores order.
     /// Each coordinate has magnitude at most N and the Euclidean norm is at
     /// most B_SIS/2. Two distinct openings of the same sum would therefore
     /// give a nonzero kernel vector of norm at most B_SIS. A failure alone
@@ -355,15 +362,18 @@ impl DelegationKey {
     /// All N evaluations belong to the same dealer-issued roster.
     pub fn deal(&self, threshold: Threshold, secret: &CustodianShare) -> Result<Custody<'_>> {
         self.validate(secret)?;
-        let mut assigned = vec![secret.clone(); threshold.n];
-        let mut powers = vec![1; threshold.n];
+        let mut assigned = Zeroizing::new(Vec::<CustodianShare>::new());
+        assigned.try_reserve_exact(threshold.n)?;
+        let mut powers = Vec::new();
+        powers.try_reserve_exact(threshold.n)?;
+        powers.resize(threshold.n, 1);
+        assigned.resize_with(threshold.n, || secret.clone());
+        let mut coefficient = Zeroizing::new(CustodianShare::zero(self.mask_width()));
         for _ in 1..threshold.t {
-            let coefficient = CustodianShare {
-                witness: sample_ring(false)?,
-                mask: (0..self.mask_width())
-                    .map(|_| sample_ring(false))
-                    .collect::<Result<_>>()?,
-            };
+            coefficient.witness = sample_ring(false)?;
+            for ring in &mut coefficient.mask {
+                *ring = sample_ring(false)?;
+            }
             for (i, (share, power)) in assigned.iter_mut().zip(&mut powers).enumerate() {
                 *power = mul60(*power, i as u64 + 1);
                 share.add(&coefficient, *power);
@@ -380,7 +390,7 @@ impl DelegationKey {
 pub struct Custody<'a> {
     key: &'a DelegationKey,
     threshold: Threshold,
-    assigned: Vec<CustodianShare>,
+    assigned: Zeroizing<Vec<CustodianShare>>,
 }
 impl Custody<'_> {
     pub fn share(&self, i: usize) -> Result<&CustodianShare> {
@@ -418,7 +428,7 @@ impl Custody<'_> {
     pub fn audit(&self, responses: &[(usize, ShareImage)]) -> Result<Audit> {
         let indices: Vec<_> = responses.iter().map(|(i, _)| *i).collect();
         let weights = self.threshold.interpolation(&indices)?;
-        let mut opening = CustodianShare::zero(self.key.mask_width());
+        let mut opening = Zeroizing::new(CustodianShare::zero(self.key.mask_width()));
         let mut sum = ShareImage {
             commitment: [[0; PM60_D]; PM60_RANK],
             projection: [0; PM60_D],

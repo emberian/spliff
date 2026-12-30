@@ -32,6 +32,7 @@
 use crate::{Result, Witness};
 use spliff_core::{field::*, TableSpec};
 use std::array;
+use zeroize::{Zeroize, Zeroizing};
 
 /// A full 68-round SIMON128/128 permutation with a public output.
 /// The CLI evaluates its shared trace and returns it privately to the
@@ -81,6 +82,14 @@ impl ChannelStats {
         packets
     }
 
+    // The sender keeps its component for the next round.
+    fn exchange_refs<'a>(&mut self, packets: &'a Three<Vec<u8>>) -> Three<&'a [u8]> {
+        self.send(packets, false);
+        let mut received = packets.each_ref().map(Vec::as_slice);
+        received.rotate_left(1);
+        received
+    }
+
     fn broadcast(&mut self, packets: Three<Vec<u8>>) -> Three<Vec<u8>> {
         self.send(&packets, true);
         packets
@@ -107,13 +116,13 @@ struct PartyState {
 
 impl PartyState {
     fn setup(channel: &mut ChannelStats) -> Result<Three<Self>> {
-        let mut keys = [[0; 32]; 3];
+        let mut keys = Zeroizing::new([[0; 32]; 3]);
         entropy(keys.as_flattened_mut())?;
-        let received = channel.exchange(keys.map(|k| k.to_vec()));
+        let received = Zeroizing::new(channel.exchange(keys.each_ref().map(|k| k.to_vec())));
         Ok(array::from_fn(|id| Self {
             id,
-            coins: [keys[id], received[id].as_slice().try_into().unwrap()].map(|key| {
-                blake3::Hasher::new_keyed(&key)
+            coins: [&keys[id], received[id].as_slice().try_into().unwrap()].map(|key| {
+                blake3::Hasher::new_keyed(key)
                     .update(b"spliff/rep3/session/v1")
                     .finalize_xof()
             }),
@@ -131,31 +140,26 @@ impl PartyState {
     /// `n` canonical field elements from each edge stream. The two
     /// holders of a stream read the same block and then the same
     /// replacements for its noncanonical words, in order.
-    fn uniform(&mut self, n: usize) -> Pair<Vec<u64>> {
-        let blocks = self.random(n * 8);
-        let mut coins = self.coins.iter_mut();
-        blocks.map(|block| {
-            let rng = coins.next().unwrap();
+    fn uniform(&mut self, n: usize) -> Pair<Vec<u8>> {
+        self.coins.each_mut().map(|rng| {
+            let mut block = vec![0; n * 8];
+            rng.fill(&mut block);
+            for word in block.as_chunks_mut::<8>().0 {
+                while u64::from_le_bytes(*word) >> 4 >= P60 {
+                    rng.fill(word);
+                }
+                *word = (u64::from_le_bytes(*word) >> 4).to_le_bytes();
+            }
             block
-                .as_chunks::<8>()
-                .0
-                .iter()
-                .map(|&(mut word)| {
-                    while u64::from_le_bytes(word) >> 4 >= P60 {
-                        rng.fill(&mut word);
-                    }
-                    u64::from_le_bytes(word) >> 4
-                })
-                .collect()
         })
     }
 
     fn masked(&mut self, values: impl ExactSizeIterator<Item = u64>) -> Vec<u8> {
-        let [a, b] = self.uniform(values.len());
-        let mut bytes = Vec::with_capacity(8 * a.len());
-        for ((v, left), right) in values.zip(a).zip(b) {
-            bytes.extend(add60(v, sub60(left, right)).to_le_bytes());
+        let [mut bytes, mut b] = self.uniform(values.len());
+        for ((v, left), right) in values.zip(bytes.as_chunks_mut::<8>().0).zip(fields(&b)) {
+            *left = add60(v, sub60(u64::from_le_bytes(*left), right)).to_le_bytes();
         }
+        b.zeroize();
         bytes
     }
 }
@@ -191,6 +195,12 @@ impl HintShare {
     }
 }
 
+impl Drop for HintShare {
+    fn drop(&mut self) {
+        self.bits.zeroize();
+    }
+}
+
 pub fn share_hints(w: &Witness) -> Result<Three<HintShare>> {
     let streams = w.streams();
     let [s] = streams.as_slice() else {
@@ -202,19 +212,22 @@ pub fn share_hints(w: &Witness) -> Result<Three<HintShare>> {
     let rows = usize::try_from(s.total_rows())?;
     let pitch = rows.div_ceil(32);
     let nh = t.num_hints as usize;
-    let mut public = vec![0; rows * t.public_ties.div_ceil(32) as usize];
-    let mut planes = vec![0; nh * pitch];
+    let n = rows.checked_mul(nh).ok_or("hint size")?.div_ceil(8);
+    let words = rows
+        .checked_mul(t.public_ties.div_ceil(32) as usize)
+        .ok_or("public size")?;
+    std::alloc::Layout::array::<u32>(words)?;
+    std::alloc::Layout::array::<u32>(nh * pitch)?;
+    let mut public = vec![0; words];
+    let mut planes = Zeroizing::new(vec![0; nh * pitch]);
     s.fill_batch(0, rows, &mut public, &mut planes);
-    let n = (rows * nh).div_ceil(8);
-    let mut bits = vec![0; 3 * n];
+    let mut bits = Zeroizing::new(vec![0; 3 * n]);
     entropy(&mut bits[..2 * n])?;
-    for i in 0..rows * nh {
-        let r = i / nh;
-        let b = (planes[i % nh * pitch + r / 32] >> (r % 32)) as u8 & 1;
-        bits[2 * n + i / 8] |= b << (i % 8);
-    }
-    for i in 0..n {
-        bits[2 * n + i] ^= bits[i] ^ bits[n + i];
+    trace::pack_rows(&mut bits[2 * n..], rows, nh, |i, k| planes[i * pitch + k]);
+    let (masks, last) = bits.split_at_mut(2 * n);
+    let (left, right) = masks.split_at(n);
+    for ((dst, a), b) in last.iter_mut().zip(left).zip(right) {
+        *dst ^= a ^ b;
     }
     Ok(array::from_fn(|p| {
         HintShare::new(

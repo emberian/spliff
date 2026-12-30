@@ -29,11 +29,15 @@ use spliff_verify::VerifierKey;
 
 /// Dense public bits at the head of a statement: every row of every table.
 pub fn public_bits(srel: &SrelBundle, streams: &[&dyn TableInputStream]) -> usize {
+    assert_eq!(srel.tables.len(), streams.len());
     srel.tables
         .iter()
         .zip(streams)
-        .map(|(t, s)| t.public_ties as usize * s.total_rows() as usize)
-        .sum()
+        .try_fold(0usize, |total, (t, s)| {
+            let rows = usize::try_from(s.total_rows()).ok()?;
+            total.checked_add(rows.checked_mul(t.public_ties as usize)?)
+        })
+        .expect("public bit count overflow")
 }
 
 fn digests_agree(vk: &VerifierKey, statement: &[u8], proof: &[u8]) {
@@ -122,6 +126,7 @@ impl TableInputStream for Prefix<'_> {
         self.1
     }
     fn fill_batch(&self, start: u64, n: usize, public: &mut [u32], hints: &mut [u32]) {
+        assert!(start <= self.1 && n as u64 <= self.1 - start);
         self.0.fill_batch(start, n, public, hints);
     }
 }
@@ -135,17 +140,25 @@ pub fn prefix_statement(
     keep: &[u64],
 ) -> Vec<u8> {
     let full = public_bits(srel, streams);
-    let mut bits = Vec::new();
+    assert_eq!(keep.len(), streams.len());
+    let mut out = Vec::new();
+    let mut written = 0usize;
     let mut offset = 0;
     for ((t, s), &k) in srel.tables.iter().zip(streams).zip(keep) {
         let width = t.public_ties as usize;
         assert!(k >= 1 && k <= s.total_rows());
-        bits.extend((offset..offset + width * k as usize).map(|i| statement[i / 8] >> (i % 8) & 1));
+        let len = width * k as usize;
+        if (offset | written | len) % 8 == 0 {
+            out.extend_from_slice(&statement[offset / 8..(offset + len) / 8]);
+        } else {
+            out.resize((written + len).div_ceil(8), 0);
+            for j in 0..len {
+                let bit = statement[(offset + j) / 8] >> ((offset + j) % 8) & 1;
+                out[(written + j) / 8] |= bit << ((written + j) % 8);
+            }
+        }
+        written += len;
         offset += width * s.total_rows() as usize;
-    }
-    let mut out = vec![0u8; bits.len().div_ceil(8)];
-    for (i, bit) in bits.into_iter().enumerate() {
-        out[i / 8] |= bit << (i % 8);
     }
     let trailer = &statement[full.div_ceil(8)..];
     out.extend_from_slice(&trailer[..trailer.len() - 8 * keep.len()]);

@@ -227,16 +227,18 @@ pub(super) fn nonce(
         k.residue(e);
     });
     let cs = c.concat();
+    let challenge: [i64; 64] = from_fn(|j| i64::from((g.value(&c[j]) as i8) << 2 >> 2));
     for r in 0..roots.len() / 64 {
         let root = &roots[64 * r..64 * r + 64];
-        let mut args = cs.clone();
-        args.extend(root.concat());
+        let coeffs: [i64; 64] = from_fn(|i| g.value(&root[i]) as i64);
+        let mut args = Vec::with_capacity(64 * (6 + 42 + 54));
+        args.extend_from_slice(&cs);
+        args.extend(root.iter().flatten().copied());
         for i in 0..64 {
             let mut prod = 0i64;
-            for (j, b) in c.iter().enumerate() {
-                let a = (g.value(b) as i8) << 2 >> 2;
-                let t = g.value(&root[(64 + i - j) % 64]) as i64;
-                prod += i64::from(a) * if j <= i { t } else { -t };
+            for (j, &a) in challenge.iter().enumerate() {
+                let t = coeffs[(64 + i - j) % 64];
+                prod += a * if j <= i { t } else { -t };
             }
             let y = g.bits(prod as u64, 54);
             args.extend(&y);

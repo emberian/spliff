@@ -41,11 +41,8 @@ fn every_emitted_bundle_is_canonical() {
         for table in &bundle.tables {
             let w = table.num_wires;
             assert!((2..=524288).contains(&w) && table.public_ties <= w - 2);
-            assert!(table
-                .constraints
-                .iter()
-                .all(|r| r.coefficients().all(|(i, _)| i < w)
-                    && r.mul_pair.is_none_or(|(a, b)| a < w && b < w)));
+            assert!(table.check_schedule(), "invalid schedule in {}", table.name);
+            assert!(table.constraints.iter().all(|r| r.wires_in_range(w)));
         }
         if bundle.name == "osaka_evm" {
             assert_eq!(bundle.tables.len(), 19);

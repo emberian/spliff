@@ -83,6 +83,162 @@ pub(super) fn isas() -> Vec<Isa> {
 }
 
 #[test]
+fn worker_releases_trace_and_products_on_unwind() {
+    let result = std::panic::catch_unwind(|| {
+        with_scratch(PrivacyMode::ZkConstantTime, |scratch, panel, products| {
+            scratch.trace.w_buf.resize(64, u32::MAX);
+            panel.alpha.push(42);
+            panel.root = Some([1; 32]);
+            products.z.push(-3);
+            panic!("interrupted panel");
+        });
+    });
+    assert!(result.is_err());
+    with_scratch(PrivacyMode::ZkConstantTime, |scratch, panel, products| {
+        assert!(scratch.trace.w_buf.is_empty());
+        assert!(scratch.trace.w_buf.capacity() >= 64);
+        assert!(panel.alpha.is_empty());
+        assert!(panel.root.is_none());
+        assert!(products.z.is_empty());
+    });
+}
+
+#[test]
+fn structural_scratch_is_reusable_until_a_constant_time_lease_ends() {
+    with_scratch(PrivacyMode::default(), |scratch, _, products| {
+        scratch.trace.w_buf = vec![17; 64];
+        products.z = vec![-3];
+    });
+    with_scratch(PrivacyMode::ZkConstantTime, |scratch, _, products| {
+        assert_eq!(scratch.trace.w_buf, [17; 64]);
+        assert_eq!(products.z, [-3]);
+    });
+    with_scratch(PrivacyMode::default(), |scratch, _, products| {
+        assert!(scratch.trace.w_buf.is_empty());
+        assert!(products.z.is_empty());
+    });
+}
+
+#[test]
+fn public_planes_overwrite_dirty_words_and_pad_tails() {
+    for rows in [1usize, 4, 31, 32, 33, 127] {
+        for bits in [1usize, 4, 5, 31, 32, 33, 99] {
+            let pitch = bits.div_ceil(32);
+            let stride = rows.div_ceil(32);
+            let input: Vec<_> = (0..rows * pitch)
+                .map(|i| (i as u32).wrapping_mul(0x9e3779b9))
+                .collect();
+            let mut out = vec![u32::MAX; stride * bits];
+            panel::pack_public_planes(&input, rows, bits, &mut out);
+            for b in 0..bits {
+                for r in 0..stride * 32 {
+                    let expected = if r < rows {
+                        (input[r * pitch + b / 32] >> (b % 32)) & 1
+                    } else {
+                        0
+                    };
+                    assert_eq!((out[b * stride + r / 32] >> (r % 32)) & 1, expected);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn selector_checks_span_descriptors_and_tiles() {
+    use spliff_core::OneHotChunkSpec;
+    let mut t = spec();
+    t.num_wires = 16385;
+    t.onehot_chunks = vec![OneHotChunkSpec { base_wire: 1, log_width: 14 }];
+    let stride = 65 * 8;
+    let mut w = vec![0u32; 2 * stride];
+    let check = |w: &[u32]| b4::check_selectors(&t, w, stride, 1, Some(1));
+    assert!(std::panic::catch_unwind(|| check(&w)).is_err());
+    w[0] = 2;
+    check(&w);
+    w[512] = 1;
+    assert!(std::panic::catch_unwind(|| check(&w)).is_err());
+    w[512] = 0;
+    w[stride] = 2;
+    assert!(std::panic::catch_unwind(|| check(&w)).is_err());
+
+    let mut column = vec![0u64; 1025];
+    column[1023] = 1 << 63;
+    column[1024] = 1;
+    let chunks = [OneHotChunkSpec { base_wire: 65535, log_width: 1 }];
+    let result = global::commit_packed(&[column], 65537, &chunks, |_| panic!("invalid tile"));
+    assert!(matches!(result, Err(spliff_prover::ProveError::InvalidRow)));
+}
+
+#[test]
+fn stacked_columns_match_dense_across_key_tiles() {
+    use spliff_prover::stage1::FoldedLayout;
+    let bundle = spliff_core::SrelBundle {
+        name: "stacked".into(),
+        tables: vec![spec()],
+        shout_roms: vec![],
+        twist_memories: vec![],
+        hotwire: None,
+    };
+    let (layout, shape) = spliff_verify::b4_folded::layout(&bundle, 17, &[0; 3]).unwrap();
+    let mut fl = FoldedLayout::for_schedule(&bundle, &layout, Some(&shape)).unwrap();
+    // Force a tile boundary inside a row and a missing final panel,
+    // with a small number of columns for the independent dense reference.
+    fl.k = 2;
+    fl.w_rings[0] = 257;
+    fl.p_cnt[0] = 3;
+    fl.c_pack[0] = 4;
+    let words: Vec<_> = (0..3 * 2 * 257)
+        .map(|i| (i as u64).wrapping_mul(0x9e3779b97f4a7c15))
+        .collect();
+    let mut columns = vec![vec![0; 4 * 260]; 2];
+    for (r, row) in words.chunks_exact(257).enumerate() {
+        let start = r / 2 * 260;
+        columns[r % 2][start..start + 257].copy_from_slice(row);
+    }
+    let mode = PrivacyMode::ZkConstantTime;
+    let expected = CpuEngine::scalar()
+        .commit_binary_packed(&columns, 4 * 260 * 64, &[], mode)
+        .unwrap();
+    let engine = CpuEngine::new();
+    assert_eq!(engine.packed_b4(&fl, &words, mode).unwrap(), expected);
+    fl.p_cnt[0] = usize::MAX / 2 + 1;
+    assert!(engine.packed_b4(&fl, &[], mode).is_err());
+}
+
+#[test]
+fn trace_rejects_invalid_schedules_before_reading() {
+    let mut t = spec();
+    t.forward_schedule.push(Not { dst: 2, a: 1 });
+    let input = Inputs(1, AtomicUsize::new(0));
+    let result = CpuEngine::new().trace_table(
+        &t,
+        &input,
+        PrivacyMode::ZkConstantTime,
+        &mut |_, _, _| panic!("unexpected trace"),
+    );
+    assert!(matches!(result, Err(spliff_prover::ProveError::InvalidRow)));
+    assert_eq!(input.1.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn composite_sink_error_stops_before_the_next_window() {
+    let mut fleet = composite::CompositeEngine::new(0);
+    for _ in 0..2 {
+        fleet.add(CpuEngine::new(), std::time::Duration::from_millis(1));
+    }
+    let input = Inputs(129 * 8192, AtomicUsize::new(0));
+    let result = fleet.trace_table(
+        &spec(),
+        &input,
+        PrivacyMode::ZkConstantTime,
+        &mut |_, _, _| Err(spliff_prover::ProveError::InvalidRow),
+    );
+    assert!(matches!(result, Err(spliff_prover::ProveError::InvalidRow)));
+    assert!(input.1.load(Ordering::Relaxed) < input.0);
+}
+
+#[test]
 fn popcount_simd_all_weights_and_tail() {
     struct Counts;
     impl TableInputStream for Counts {
@@ -182,6 +338,24 @@ fn b4_all_quarter_patterns_and_lane_tails() {
         for n in [3, 7, 8, 17] {
             let got = plan.commit(isa, &w[..n * 24], 24, &[2, 0]);
             assert!(got == reference[..n * B4_RANK], "{isa:?} columns={n}");
+        }
+    }
+}
+
+#[test]
+fn sparse_b4_reuses_accumulators_across_modes() {
+    let plan = b4::Plan::new(&panel::key(3));
+    let mut w = vec![0; 17 * 24];
+    // An empty middle ring, a mixed SIMD group, and a partial final group.
+    w[3] = 1;
+    w[16 * 24 + 23] = 1 << 31;
+    let dense = PrivacyMode::ZkConstantTime;
+    let skip = PrivacyMode::ZkStructuralZeroSkip;
+    let expected = plan.commit_with_privacy(Isa::Scalar, &w, 24, &[0, 1, 2], dense);
+    for isa in isas() {
+        for mode in [skip, skip, dense, skip] {
+            let got = plan.commit_with_privacy(isa, &w, 24, &[0, 1, 2], mode);
+            assert!(got == expected, "{isa:?} {mode:?}");
         }
     }
 }

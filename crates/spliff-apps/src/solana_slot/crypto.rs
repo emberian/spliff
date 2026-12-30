@@ -35,7 +35,7 @@ struct Circuit {
     batches: RefCell<Vec<Batch>>,
     roms: RefCell<Vec<spliff_core::ShoutRomSpec>>,
     edges: RefCell<Vec<WireLink>>,
-    inconsistent: std::cell::Cell<bool>,
+    error: std::cell::Cell<Option<&'static str>>,
 }
 impl Circuit {
     fn new(w: &Witness) -> Self {
@@ -46,7 +46,7 @@ impl Circuit {
             batches: RefCell::default(),
             roms: RefCell::default(),
             edges: RefCell::default(),
-            inconsistent: std::cell::Cell::new(false),
+            error: std::cell::Cell::new(None),
         }
     }
     fn rom(&self, mut spec: spliff_core::ShoutRomSpec) -> u16 {
@@ -58,20 +58,21 @@ impl Circuit {
     }
     fn row(&self, name: &str, build: impl FnOnce() -> TableSpec, data: &[u8]) -> Port {
         let mut batches = self.batches.borrow_mut();
-        let id = *self
-            .index
-            .borrow_mut()
-            .entry(name.into())
-            .or_insert_with(|| {
-                let mut spec = build();
-                spec.name = name.into();
-                batches.push(Batch {
-                    spec,
-                    rows: vec![],
-                    public: vec![],
-                });
-                batches.len() - 1
+        let mut index = self.index.borrow_mut();
+        let id = if let Some(&id) = index.get(name) {
+            id
+        } else {
+            let mut spec = build();
+            spec.name = name.into();
+            let id = batches.len();
+            batches.push(Batch {
+                spec,
+                rows: vec![],
+                public: vec![],
             });
+            index.insert(name.into(), id);
+            id
+        };
         let b = &mut batches[id];
         let n = b.spec.public_ties as usize;
         let m = b.spec.num_hints as usize;
@@ -87,7 +88,11 @@ impl Circuit {
             b.public.resize(b.public.len().next_multiple_of(4), 0);
         }
         b.rows.extend(&data[n / 8..]);
-        Port(self.first + id as u16, row as u32, 2)
+        Port(
+            u16::try_from(usize::from(self.first) + id).expect("too many circuit tables"),
+            u32::try_from(row).expect("too many circuit rows"),
+            2,
+        )
     }
     fn table_id(&self, name: &str) -> u16 {
         self.first + self.index.borrow()[name] as u16
@@ -98,10 +103,11 @@ impl Circuit {
             .push(WireLink::Copy(a, b, bits.try_into().unwrap()));
     }
     fn pin(&self, p: Port, bytes: &[u8]) {
+        let mut edges = self.edges.borrow_mut();
         for (i, chunk) in bytes.chunks(8).enumerate() {
             let mut v = [0; 8];
             v[..chunk.len()].copy_from_slice(chunk);
-            self.edges.borrow_mut().push(WireLink::Pin(
+            edges.push(WireLink::Pin(
                 at(p, i * 64),
                 (8 * chunk.len()) as u8,
                 u64::from_le_bytes(v),
@@ -111,9 +117,14 @@ impl Circuit {
     fn bit(&self, p: Port, v: bool) {
         self.edges.borrow_mut().push(WireLink::Pin(p, 1, v as u64));
     }
+    fn fail(&self, message: &'static str) {
+        if self.error.get().is_none() {
+            self.error.set(Some(message));
+        }
+    }
     fn finish(self, w: &mut Witness) -> Result<()> {
-        if self.inconsistent.get() {
-            return Err("arithmetic constraint mismatch".into());
+        if let Some(message) = self.error.get() {
+            return Err(message.into());
         }
         assert_eq!(self.first as usize, w.srel.tables.len());
         assert_eq!(self.first_rom as usize, w.srel.shout_roms.len());
@@ -148,10 +159,7 @@ impl Circuit {
 }
 
 fn public_table(n: usize) -> TableSpec {
-    let mut t = table("", 0);
-    t.num_wires += n as u32;
-    t.public_ties = n as u32;
-    t
+    crate::public_table("", u32::try_from(n).expect("public row width"), 0)
 }
 
 fn full(t: &mut TableSpec, a: u32, b: u32, c: u32) -> (u32, u32) {
@@ -239,9 +247,6 @@ pub(super) fn signatures(
         Port(c.table_id("solana_block"), 0, 66),
         256,
     );
-    if c.inconsistent.get() {
-        return Err("signature equation mismatch".into());
-    }
     c.finish(w)
 }
 

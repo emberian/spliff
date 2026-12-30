@@ -38,8 +38,25 @@ fn limit(doc: &DocumentMut, name: &str) -> Result<f64> {
     validate(name, value)
 }
 
+// Only remove a whole direction token. Hardware names such as m2max
+// must survive the conversion from a bound to a measurement key.
+fn direction(name: &str) -> Result<(bool, usize)> {
+    let mut found = None;
+    let mut offset = 0;
+    for token in name.split_inclusive('_') {
+        if matches!(token, "max_" | "min_") {
+            if found.is_some() || offset + token.len() == name.len() {
+                return Err(format!("ambiguous bound direction: {name}").into());
+            }
+            found = Some((token == "min_", offset));
+        }
+        offset += token.len();
+    }
+    found.ok_or_else(|| format!("bound has no direction: {name}").into())
+}
+
 fn check(name: &str, measured: f64, bound: f64) -> Result<()> {
-    let floor = name.contains("_min_");
+    let (floor, _) = direction(name)?;
     if (floor && measured < bound) || (!floor && measured > bound) {
         let op = if floor { "<" } else { ">" };
         return Err(format!("{name} regression: {measured} {op} {bound}").into());
@@ -59,7 +76,7 @@ fn check_previous(current: &DocumentMut, previous: &str) -> Result<()> {
 // rebuilding the binary. Only revisions touching this file need to be read.
 fn history(root: &Path, current: &DocumentMut) -> Result<()> {
     check_previous(current, BUILT_IN)?;
-    if !root.join(".git").exists() {
+    if !root.join(".git").try_exists()? {
         return Ok(()); // exported source tree
     }
     let git = |args: &[&str]| -> Result<String> {
@@ -135,18 +152,25 @@ fn measurements(doc: &DocumentMut, json: &str) -> Result<BTreeMap<String, f64>> 
             return Err(format!("expected {key} = {expected}").into());
         }
     }
-    let mut aliases = BTreeMap::new();
+    let mut aliases = BTreeMap::from([
+        ("proof_bytes".to_owned(), "single_table_max_bytes"),
+        ("wasm_bytes".to_owned(), "wasm_binary_max_bytes"),
+        ("median_ms".to_owned(), "wasm_simd128_single_table_max_ms"),
+    ]);
     for (name, _) in doc.iter() {
         limit(doc, name)?;
-        if !(name.starts_with("max_") || name.contains("_max_") || name.contains("_min_")) {
-            return Err(format!("bound has no direction: {name}").into());
+        let (_, offset) = direction(name)?;
+        let mut short = name.to_owned();
+        short.replace_range(offset..offset + 4, "");
+        for alias in [name.to_owned(), short] {
+            if matches!(alias.as_str(), "clean" | "wasm_imports" | "false_accepts" | "trials"
+                | "tamper_rejections" | "prepare_ms" | "p95_ms")
+                || aliases.insert(alias, name).is_some_and(|previous| previous != name)
+            {
+                return Err(format!("ambiguous metric alias for {name}").into());
+            }
         }
-        aliases.insert(name.to_owned(), name);
-        aliases.insert(name.replace("max_", "").replace("min_", ""), name);
     }
-    aliases.insert("proof_bytes".into(), "single_table_max_bytes");
-    aliases.insert("wasm_bytes".into(), "wasm_binary_max_bytes");
-    aliases.insert("median_ms".into(), "wasm_simd128_single_table_max_ms");
 
     let mut values = BTreeMap::new();
     for (key, value) in fields {
@@ -188,7 +212,9 @@ fn replace(path: &Path, original: &str, updated: &str) -> Result<()> {
         Ok(())
     })();
     if result.is_err() {
-        let _ = fs::remove_file(tmp);
+        if let Err(e) = fs::remove_file(&tmp) {
+            eprintln!("cannot remove {}: {e}", tmp.display());
+        }
     }
     result
 }
@@ -242,4 +268,24 @@ pub fn run() -> Result<()> {
         .find(|p| p.join(FILE).is_file())
         .ok_or_else(|| format!("cannot find {FILE} in this checkout"))?;
     apply(root, &fs::read_to_string(file)?, update)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aliases_preserve_device_names_and_reject_collisions() {
+        let doc = BUILT_IN.parse::<DocumentMut>().unwrap();
+        let json = r#"{"clean":true,"wasm_imports":0,"false_accepts":0,"trials":200,
+            "tamper_rejections":25,"m2max_metal_amx_sha256_64k_ms":38}"#;
+        assert_eq!(measurements(&doc, json).unwrap()["m2max_metal_amx_sha256_64k_max_ms"], 38.0);
+        let duplicate = json.replace(":38}", r#":38,"m2max_metal_amx_sha256_64k_max_ms":39}"#);
+        assert!(measurements(&doc, &duplicate).is_err());
+        let mut doc = doc;
+        doc["m2max_metal_amx_sha256_64k_min_ms"] = toml_edit::value(1);
+        assert!(measurements(&doc, json).is_err());
+        assert!(check("min_speed", 1.0, 2.0).is_err());
+        assert!(direction("a_min_max_ms").is_err());
+    }
 }

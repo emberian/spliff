@@ -23,19 +23,6 @@ template<U P,bool Inverse> D void transform(U *v,const U *tw) {
     __syncthreads();
 }
 
-D U key_at(const U *key,U r,U poly,U f,U imma) {
-    U rank=poly/2, prime=poly%2;
-    if (imma) {
-        U offset=(r/256)*1048576+(((prime*256+f)*64+(r%256)/4)*8+rank)*4;
-        U x=0;
-#pragma unroll
-        for (int j=0;j<4;++j)
-            x|=((key[offset+j]>>(8*(r%4)))&255)<<(8*j);
-        return x;
-    }
-    U slot=(f&128)+((f&3)<<5)+(__brev((f>>2)&31)>>27);
-    return key[(r/4)*4*B4_IMAGE+rank*2048+prime*1024+4*slot+r%4];
-}
 template<U P> D void inverse(U *v,const U *tw) {
     transform<P,true>(v,tw);
 #pragma unroll
@@ -50,8 +37,9 @@ template<U P> D void forward(U *v,const U *tw,U *out) {
 extern "C" __global__ void quotient_key(const U *key,const U *tw,U *out,U blocks,U imma) {
     U r=blockIdx.x, poly=blockIdx.y, t=threadIdx.x;
     __shared__ U v[256], a[256];
-    v[t]=key_at(key,r,poly,rev(t),imma);
-    v[t+128]=key_at(key,r,poly,rev(t+128),imma);
+    U plane=(poly%2)*256;
+    v[t]=column_key(key,r,poly/2,plane+rev(t),imma);
+    v[t+128]=column_key(key,r,poly/2,plane+rev(t+128),imma);
     if (poly%2) inverse<P2>(v,tw+768); else inverse<P1>(v,tw+512);
     for (int d=0;d<2;++d) {
         U x=d ? v[t]>>15:v[t]&32767;

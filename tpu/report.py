@@ -51,7 +51,8 @@ def normalize(d, peak, bandwidth):
                  fold_z_ms=x["standalone_z_ms"], packed_mib=n*w/8/2**20)
         tile = min(16384, max(64, 1 << (w-1).bit_length()))
         padded = (w+tile-1)//tile*tile
-        ops = 2*p*k*(k*v + 1024*padded + 18*w)
+        # Archived v2 records always used 1024 rows.
+        ops = 2*p*k*(k*v + x.get("tensor_rows", 1024)*padded + 18*w)
         if x["path"] == "b4":
             pack = min(p, 32)
             assert p % pack == 0

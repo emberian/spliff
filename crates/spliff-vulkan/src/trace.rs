@@ -1,7 +1,119 @@
 //! Trace selection and compilation. Public schedule() stays in the shared
 //! ten-word format. Only this backend's window bytecode uses local indices.
 use crate::device;
+use rayon::prelude::*;
 use spliff_core::{SrelBundle, TableSpec};
+use spliff_prover::{ProveError, TableInputStream};
+
+pub(crate) struct Inputs<'a> {
+    pub spec: &'a TableSpec,
+    pub stream: &'a dyn TableInputStream,
+    pub start: u64,
+    pub rows: usize,
+    /// Public statement and the bit offset of row zero of this table.
+    pub statement: Option<(&'a [u8], usize)>,
+}
+
+impl Inputs<'_> {
+    /// Fill zeroed staging panels. The stream supplies compact hint planes
+    /// and row-major public words, even when only the last panel is short.
+    pub fn fill(
+        &self,
+        dst: &mut [u32],
+        height: usize,
+        compiled: bool,
+        parallel: bool,
+    ) -> Result<(), ProveError> {
+        let ties = self.spec.public_ties as usize;
+        let hints = self.spec.num_hints as usize;
+        let pitch = ties.div_ceil(32);
+        let stride = height / 32;
+        let words = (ties + hints) * stride;
+        if words == 0 {
+            for offset in (0..self.rows).step_by(height) {
+                self.stream.fill_batch(
+                    self.start + offset as u64,
+                    height.min(self.rows - offset),
+                    &mut [],
+                    &mut [],
+                );
+            }
+            return Ok(());
+        }
+        let fill = |scratch: &mut Vec<u32>, (i, panel): (usize, &mut [u32])| {
+            let start = self.start + (i * height) as u64;
+            let n = height.min(self.rows - i * height);
+            let live = n.div_ceil(32);
+            let (planes, advice) = panel.split_at_mut(ties * stride);
+            let public = if compiled {
+                // The pinned descriptors have whole 32-bit public words.
+                &mut planes[..pitch * n]
+            } else {
+                scratch.clear();
+                scratch.resize(pitch * n, 0);
+                scratch.as_mut_slice()
+            };
+            self.stream
+                .fill_batch(start, n, public, &mut advice[..hints * live]);
+            if let Some((statement, base)) = self.statement {
+                check_public(public, ties, statement, base + start as usize * ties)?;
+            }
+            let pad = |data: &mut [u32], count: usize| {
+                if live != stride {
+                    // Expand in reverse so no compact source is overwritten early.
+                    for j in (0..count).rev() {
+                        data.copy_within(j * live..(j + 1) * live, j * stride);
+                        data[j * stride + live..(j + 1) * stride].fill(0);
+                    }
+                }
+            };
+            if !compiled && ties != 0 {
+                spliff_cpu::panel::pack_public_planes(scratch, n, ties, &mut planes[..ties * live]);
+                pad(planes, ties);
+            }
+            pad(advice, hints);
+            Ok(())
+        };
+        if parallel && dst.len() > words {
+            dst.par_chunks_exact_mut(words)
+                .enumerate()
+                .try_for_each_init(Vec::new, fill)
+        } else {
+            let mut scratch = Vec::new();
+            dst.chunks_exact_mut(words)
+                .enumerate()
+                .try_for_each(|part| fill(&mut scratch, part))
+        }
+    }
+}
+
+fn check_public(
+    public: &[u32],
+    ties: usize,
+    statement: &[u8],
+    mut bit: usize,
+) -> Result<(), ProveError> {
+    if ties == 0 {
+        return Ok(());
+    }
+    let mut diff = 0;
+    for row in public.chunks_exact(ties.div_ceil(32)) {
+        for (j, &word) in row.iter().enumerate() {
+            let width = (ties - 32 * j).min(32);
+            let shift = bit % 8;
+            let bytes = (shift + width).div_ceil(8);
+            let mut raw = [0; 8];
+            raw[..bytes].copy_from_slice(&statement[bit / 8..][..bytes]);
+            let expected = (u64::from_le_bytes(raw) >> shift) as u32;
+            diff |= (word ^ expected) & (u32::MAX >> (32 - width));
+            bit += width;
+        }
+    }
+    if diff != 0 {
+        return Err(ProveError::InvalidRow);
+    }
+    Ok(())
+}
 
 pub(crate) struct Program<'a> {
     pub spec: &'a TableSpec,
@@ -10,8 +122,14 @@ pub(crate) struct Program<'a> {
 }
 
 impl<'a> Program<'a> {
-    // Validate before creating a CPU session, which assumes a valid schedule.
     pub fn new(spec: &'a TableSpec) -> Result<Self, String> {
+        if spec
+            .constraints
+            .iter()
+            .any(|row| !row.wires_in_range(spec.num_wires))
+        {
+            return Err("constraint wire out of range".into());
+        }
         if let Some(kernel) = compiled(spec) {
             return Ok(Self {
                 spec,

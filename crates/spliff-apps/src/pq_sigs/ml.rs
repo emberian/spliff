@@ -100,7 +100,9 @@ fn unpack(bytes: &[u8], i: usize, bits: usize) -> i64 {
     (val >> (start % 8)) & ((1 << bits) - 1)
 }
 
+#[derive(zeroize::ZeroizeOnDrop)]
 struct Record {
+    #[zeroize(skip)]
     key: Arc<ntt::Key>,
     states: Vec<State>,
     sample: sample::Sample,
@@ -129,22 +131,23 @@ impl Parameters {
 }
 
 fn prepare(public: &[u8]) -> Vec<Parameters> {
+    let expand = |pk: &[u8]| {
+        let mut framed = [0; 98];
+        Shake256::default()
+            .chain(pk)
+            .finalize_xof()
+            .read(&mut framed[..64]);
+        (Arc::new(ntt::Key::new(pk)), framed)
+    };
     let shared = public
         .chunks_exact(PUBLIC)
         .all(|r| r[..1312] == public[..1312])
-        .then(|| Arc::new(ntt::Key::new(&public[..1312])));
+        .then(|| expand(&public[..1312]));
     public
         .par_chunks_exact(PUBLIC)
         .map(|pair| {
             let (pk, msg) = pair.split_at(1312);
-            let key = shared
-                .clone()
-                .unwrap_or_else(|| Arc::new(ntt::Key::new(pk)));
-            let mut framed = [0; 98];
-            Shake256::default()
-                .chain(pk)
-                .finalize_xof()
-                .read(&mut framed[..64]);
+            let (key, mut framed) = shared.clone().unwrap_or_else(|| expand(pk));
             framed[66..].copy_from_slice(msg);
             let mut mu = [0; 64];
             Shake256::default()
@@ -177,7 +180,8 @@ fn record(sig: &[u8], params: &Parameters) -> Result<Record> {
         polys.push(z.map(|x| x.rem_euclid(Q)));
     }
     polys.push(sample.polynomial());
-    let mut hat: Vec<_> = polys.iter().copied().map(ntt::forward).collect();
+    let mut hat = Vec::with_capacity(9);
+    hat.extend(polys.iter().copied().map(ntt::forward));
     let h = &sig[2336..];
     let mut hints = [false; 1024];
     let mut pos = 0;
@@ -192,13 +196,14 @@ fn record(sig: &[u8], params: &Parameters) -> Result<Record> {
         pos = end;
         let product = from_fn(|k| key.product(&hat, 256 * i + k));
         let w = ntt::inverse(product);
-        for (j, &v) in w.iter().enumerate() {
-            let index = 256 * i + j;
-            let hi = coeff::high(v, hints[index]);
-            let bit = 512 + index * 6;
-            for k in 0..6 {
-                preimage[(bit + k) / 8] |= (((hi >> k) & 1) as u8) << ((bit + k) % 8);
-            }
+        // Four little-endian six-bit coefficients occupy exactly three bytes.
+        let packed = &mut preimage[64 + i * 192..][..192];
+        for (j, dst) in packed.chunks_exact_mut(3).enumerate() {
+            let word = (0..4).fold(0u32, |word, k| {
+                let p = 4 * j + k;
+                word | ((coeff::high(w[p], hints[256 * i + p]) as u32) << (6 * k))
+            });
+            dst.copy_from_slice(&word.to_le_bytes()[..3]);
         }
         polys.push(w);
         hat.push(product);
@@ -253,14 +258,7 @@ fn challenge(
 ) -> (u16, Vec<OneHotChunkSpec>) {
     let n = public.len() / PUBLIC;
     let bits = n.next_power_of_two().ilog2() as u8;
-    let mut t = table("challenge", SLACK + 7 - SEED + 2 * bits as u32);
-    t.public_ties = SEED - 2;
-    t.num_wires += t.public_ties;
-    for op in &mut t.forward_schedule {
-        if let BitSliceOp::Hint { dst, .. } = op {
-            *dst += t.public_ties;
-        }
-    }
+    let mut t = public_table("challenge", SEED - 2, SLACK + 7 - SEED + 2 * bits as u32);
     let clock = pointer(&mut t, SLACK + 7, bits);
     for i in 0..256 {
         linear(&mut t, [(SEED + i, 1), (DIGEST + i, -1)]);
@@ -344,12 +342,19 @@ fn assemble(public: &[u8], mut params: Vec<Parameters>, records: Vec<Record>) ->
     count.checked_mul(136).ok_or("too many sample trials")?;
     let records = Arc::new(records);
     let mut w = Witness::new("ml-dsa-44", &[]);
-    let states: Vec<_> = records
-        .iter()
-        .flat_map(|r| r.states.iter().copied())
-        .collect();
+    let uniform = params.iter().all(|p| p.blocks == params[0].blocks);
+    let stride = (params[0].blocks + 7) as usize;
+    let starts: Vec<_> = params.iter().map(|p| p.first as usize).collect();
+    let r = records.clone();
     w.packed(hashes::keccak(false), count as usize, move |out| {
-        out.generated(|i| states[i])
+        out.generated(|i| {
+            let index = if uniform {
+                i / stride
+            } else {
+                starts.partition_point(|&start| start <= i) - 1
+            };
+            r[index].states[i - starts[index]]
+        })
     });
     let r = records.clone();
     let coeff = w.table(coeff::spec(), 1024 * n, move |i, row| {
@@ -368,8 +373,9 @@ fn assemble(public: &[u8], mut params: Vec<Parameters>, records: Vec<Record>) ->
     let absorption = w.table(absorb(), 7 * n, move |i, row| {
         let rec = &r[i / 7];
         let j = i % 7;
-        let last = padded(&rec.preimage[816..]);
+        let last;
         let bytes = if j == 6 {
+            last = padded(&rec.preimage[816..]);
             last.as_slice()
         } else {
             &rec.preimage[j * 136..][..136]
@@ -385,7 +391,7 @@ fn assemble(public: &[u8], mut params: Vec<Parameters>, records: Vec<Record>) ->
     sample::attach(&mut w, &records, &params, ntt, &mut links);
     // Keep the message, mu and mixed public keys record-specific. A
     // variable number of squeezes also changes the Keccak row pitch.
-    let uniform = n > 1 && params.iter().all(|p| p.blocks == params[0].blocks);
+    let uniform = n > 1 && uniform;
     let shared_key = params.iter().all(|p| Arc::ptr_eq(&p.key, &params[0].key));
     let prefix = if shared_key { PUBLIC - 32 } else { 0 };
     for (i, (rec, bytes)) in params.iter().zip(public.chunks_exact(PUBLIC)).enumerate() {
@@ -504,17 +510,17 @@ pub(super) fn batch(input: Option<&Path>, n: usize) -> Result<Witness> {
     if !(1..=1024).contains(&n) {
         return Err("ML-DSA batch must have 1..=1024 records".into());
     }
-    let mut data = vec![];
-    if let Some(p) = input {
-        data = std::fs::read(p)?;
+    let data = if let Some(p) = input {
+        let data = read_batch(p, n * PITCH)?;
         if data.len() != PITCH * n {
             return Err("bad ML-DSA batch length".into());
         }
+        data
     } else {
         // Reproducible benchmark keys only.
         let sk = SigningKey::<MlDsa44>::from_seed(&[42; 32].into());
         let pk = sk.verifying_key().encode();
-        data.resize(n * PITCH, 0);
+        let mut data = Zeroizing::new(vec![0; n * PITCH]);
         data.par_chunks_exact_mut(PITCH)
             .enumerate()
             .for_each(|(i, rec)| {
@@ -524,6 +530,7 @@ pub(super) fn batch(input: Option<&Path>, n: usize) -> Result<Witness> {
                 rec[1312..1344].copy_from_slice(msg.as_bytes());
                 rec[1344..].copy_from_slice(&sig.encode());
             });
-    }
+        data
+    };
     linked(&data)
 }

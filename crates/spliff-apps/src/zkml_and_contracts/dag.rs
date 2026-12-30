@@ -188,8 +188,8 @@ fn lower(id: usize) -> Result<Node> {
 
 impl Node {
     // Compute private edges for 64 independent executions at a time.
-    fn evaluate(&mut self, input: &[u64], lanes: usize) -> Vec<u64> {
-        let mut bits = vec![0u64; self.spec.num_wires as usize];
+    fn evaluate(&mut self, input: &[u64], lanes: usize, bits: &mut [u64], output: &mut Vec<u64>) {
+        bits[..self.spec.num_wires as usize].fill(0);
         bits[1] = !0;
         bits[2..2 + self.primary].copy_from_slice(&input[..self.primary]);
         let private = &input[self.primary..];
@@ -214,7 +214,8 @@ impl Node {
                 _ => unreachable!(),
             }
         }
-        let output: Vec<_> = self.outputs.iter().map(|&k| bits[k as usize]).collect();
+        output.clear();
+        output.extend(self.outputs.iter().map(|&k| bits[k as usize]));
         let stride = self.spec.public_ties.div_ceil(32) as usize * 4;
         let start = self.public.len();
         self.public.resize(start + lanes * stride, 0);
@@ -223,12 +224,19 @@ impl Node {
         } else {
             &input[..self.primary]
         };
-        for (j, &plane) in public.iter().enumerate() {
-            for i in 0..lanes {
-                self.public[start + i * stride + j / 8] |= (((plane >> i) & 1) as u8) << (j % 8);
+        for (word, planes) in public.chunks(32).enumerate() {
+            for first in (0..lanes).step_by(32) {
+                let mut tile = [0; 32];
+                for (dst, &plane) in tile.iter_mut().zip(planes) {
+                    *dst = (plane >> first) as u32;
+                }
+                crate::planes::transpose(&mut tile);
+                for (i, value) in tile.into_iter().take(lanes - first).enumerate() {
+                    let at = start + (first + i) * stride + 4 * word;
+                    self.public[at..at + 4].copy_from_slice(&value.to_le_bytes());
+                }
             }
         }
-        output
     }
 }
 
@@ -308,14 +316,21 @@ pub(super) fn build(w: &mut Witness, n: usize) -> Result<()> {
     let mut const4 = draw_bits(nodes[4].inputs - nodes[4].routed);
     const4[380 - nodes[4].routed..].fill(false);
 
+    let mut output = vec![Vec::<u64>::new(); nodes.len()];
+    let mut bits = vec![0; nodes.iter().map(|n| n.spec.num_wires as usize).max().unwrap()];
+    let mut input = vec![0; nodes.iter().map(|n| n.inputs).max().unwrap()];
+    for node in &mut nodes {
+        node.private.reserve_exact(n.div_ceil(64) * (node.inputs - node.primary));
+        node.public.reserve_exact(n * node.spec.public_ties.div_ceil(32) as usize * 4);
+    }
     for start in (0..n).step_by(64) {
-        let mut output: Vec<Vec<u64>> = vec![];
         for (k, node) in nodes.iter_mut().enumerate() {
-            let mut input = vec![0u64; node.inputs];
+            let input = &mut input[..node.inputs];
+            input.fill(0);
             if k == 0 {
-                for x in &mut input[..128] {
-                    let mut b = [0; 8];
-                    seed.fill(&mut b);
+                let mut bytes = [[0; 8]; 128];
+                seed.fill(bytes.as_flattened_mut());
+                for (x, b) in input.iter_mut().zip(bytes) {
                     *x = u64::from_le_bytes(b);
                 }
             }
@@ -325,7 +340,6 @@ pub(super) fn build(w: &mut Witness, n: usize) -> Result<()> {
                 }
             }
             match k {
-                0 => input[128..].fill(0),
                 1 => {
                     for (dst, &bit) in input[64..].iter_mut().zip(&const1) {
                         *dst = if bit { !0 } else { 0 };
@@ -351,7 +365,7 @@ pub(super) fn build(w: &mut Witness, n: usize) -> Result<()> {
                 }
                 _ => {}
             }
-            output.push(node.evaluate(&input, (n - start).min(64)));
+            node.evaluate(input, (n - start).min(64), &mut bits, &mut output[k]);
         }
     }
     // Hotwire requires a cycle region. Index the source by the batch row,
@@ -412,16 +426,15 @@ pub(super) fn build(w: &mut Witness, n: usize) -> Result<()> {
     for (id, node) in nodes.into_iter().enumerate() {
         let width = node.inputs - node.primary;
         let data = (node.spec.public_ties != 0).then_some(node.public);
-        let private = node.private;
-        w.output_table(node.spec, n, data, 1, move |i, r| {
-            let start = i / 64 * width;
-            for x in &private[start..start + width] {
-                r.put((x >> (i % 64)) & 1, 1);
-            }
+        let private = Zeroizing::new(node.private);
+        let source = Packed::new(n, &node.spec, move |out| {
             if id == 0 {
-                r.pointer(i as u64, bits);
+                out.pointer(bits, |i| i as u64);
+            } else {
+                out.copy_groups(width, &private);
             }
         });
+        w.with_outputs(node.spec, source, data, 1);
     }
     Ok(())
 }
@@ -495,7 +508,7 @@ mod tests {
                 &w.srel,
                 &w.statement,
                 streams,
-                PrivacyMode::ZkConstantTime,
+                PrivacyMode::default(),
             )
         };
         let streams = w.streams();

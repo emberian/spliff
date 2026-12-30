@@ -23,17 +23,11 @@ fn words(data: &[u8]) -> impl Iterator<Item = u32> + '_ {
     data.chunks_exact(4)
         .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
 }
-fn digest(data: &[u32]) -> Digest {
-    *blake3::hash(
-        &data
-            .iter()
-            .flat_map(|v| v.to_le_bytes())
-            .collect::<Vec<_>>(),
-    )
-    .as_bytes()
+fn digest<const N: usize>(data: &[u32; N]) -> Digest {
+    *blake3::hash(data.map(u32::to_le_bytes).as_flattened()).as_bytes()
 }
 fn pair(a: Digest, b: Digest) -> Digest {
-    *blake3::hash(&[a, b].concat()).as_bytes()
+    *blake3::hash([a, b].as_flattened()).as_bytes()
 }
 fn leaf(id: u32, value: u32) -> Digest {
     digest(&[0x4641454c, id, value])
@@ -89,7 +83,7 @@ fn run_block(
     tx: [u32; 2],
     height: u32,
 ) -> Result<Block> {
-    let mut input = [0; 21];
+    let mut input = zeroize::Zeroizing::new([0u32; 21]);
     for (dst, v) in input.iter_mut().zip(
         words(&prev)
             .chain(words(&sibling))
@@ -99,20 +93,19 @@ fn run_block(
     ) {
         *dst = v;
     }
-    let (machine, trace, _) = run_with_input(CODE, pcs.len(), &input)?;
-    let pc = (machine.pc - START) as usize;
-    if trace.pc != pcs
-        || CODE.get(pc..pc + 4) != Some(&0x73u32.to_le_bytes())
+    let (machine, _, _) = interpret(CODE, pcs.len(), &input[..], Some(pcs))?;
+    let pc = usize::try_from(machine.pc.checked_sub(START).ok_or("bad exit PC")?)?;
+    if CODE.get(pc..).and_then(|tail| tail.get(..4)) != Some(&0x73u32.to_le_bytes())
         || machine.regs[10] != 0
     {
         return Err(format!("rollup guest rejected block {height}").into());
     }
-    let mut out = Vec::new();
-    for i in 0..14 {
-        out.extend_from_slice(
+    let mut out = zeroize::Zeroizing::new([0u8; 112]);
+    for (i, chunk) in out.chunks_exact_mut(8).enumerate() {
+        chunk.copy_from_slice(
             &machine
                 .ram
-                .get(&(OUTPUT + i * 8))
+                .get(&(OUTPUT + i as u64 * 8))
                 .ok_or("guest omitted output")?
                 .to_le_bytes(),
         );
@@ -224,7 +217,7 @@ pub fn execute(chain: Chain) -> Result<Execution> {
     let mut balances = chain.balances;
     let mut prev = root(balances, chain.sibling);
     let mut public = Vec::with_capacity(n * PUBLIC_BYTES);
-    let mut private = Vec::with_capacity(n);
+    let mut private = zeroize::Zeroizing::new(Vec::with_capacity(n));
     for (height, tx) in chain.transfers.into_iter().enumerate() {
         let block = run_block(&image.pcs, prev, chain.sibling, balances, tx, height as u32)?;
         public.extend(block.public);
@@ -241,8 +234,8 @@ pub fn execute(chain: Chain) -> Result<Execution> {
         out.words(12, |i, j| private[i][j]);
         out.bits(CAP_BITS as usize, |i| caps[i % 4] as u64);
     });
-    witness.with_outputs(t, stream, Some(public.clone()), 1);
-    witness.statement = public;
+    witness.with_outputs(t, stream, Some(public), 1);
+    witness.statement.truncate(n * PUBLIC_BYTES);
     Ok(Execution {
         witness,
         retirements,
@@ -353,7 +346,7 @@ mod tests {
                 &w.srel,
                 statement,
                 &[stream],
-                spliff_core::PrivacyMode::ZkConstantTime,
+                spliff_core::PrivacyMode::default(),
             )
         };
         let proof = prove(&w.statement, w.streams()[0]).unwrap();

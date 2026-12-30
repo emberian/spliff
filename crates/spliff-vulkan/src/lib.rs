@@ -4,7 +4,6 @@
 mod device;
 mod digest;
 mod panel;
-mod range;
 mod resident;
 #[cfg(test)]
 mod tests;
@@ -15,11 +14,10 @@ use device::Gpu;
 pub use device::VulkanDeviceInfo;
 pub use panel::schedule;
 use panel::{Binding, Plan};
-use rayon::prelude::*;
-use spliff_core::{PrivacyMode, TableSpec};
+use spliff_core::{b4, PrivacyMode, TableSpec};
 use spliff_cpu::{
     composite::{Batch, Lane, PanelWorker},
-    panel::{key, Panel, Session},
+    panel::{key, panel_beta, replay_masks, Session},
 };
 use spliff_prover::{EngineTelemetry, FoldedTableState, FusedTableEngine, TableInputStream};
 use std::{sync::Mutex, time::Instant};
@@ -64,60 +62,47 @@ impl VulkanRdnaEngine {
     ) -> Result<FoldedTableState, String> {
         let start = Instant::now();
         let rows = stream.total_rows();
-        if rows == 0 || !(2..=panel::MAX_WIDTH).contains(&spec.num_wires) {
-            return Err("unsupported Vulkan table shape".into());
-        }
-        let pack = (65536 / spec.num_wires).clamp(1, 64);
-        if rows.div_ceil(u64::from(pack)) > i32::MAX as u64 / 127 {
-            return Err("table exceeds signed fold capacity".into());
-        }
-        if spec.constraints.iter().any(|r| {
-            r.mul_pair
-                .is_some_and(|(u, v)| u >= spec.num_wires || v >= spec.num_wires)
-        }) {
-            return Err("invalid nonlinear indices".into());
+        let width = spec.num_wires as usize;
+        let (pack, k) = b4::layout(width).ok_or("unsupported Vulkan table shape")?;
+        if rows == 0 || rows.div_ceil(pack as u64) > i32::MAX as u64 / 127 {
+            return Err("invalid row count for signed fold".into());
         }
         let program = Program::new(spec)?;
-        let s = Session::new(spec, rows, seed, privacy);
-        let mut plan = make_plan(&s, program)?;
+        let m = pack * width;
+        let stride = m.div_ceil(256) * 8;
+        let count = rows.div_ceil((pack * k) as u64) as usize;
+        // The device always visits all rings. No CPU transform plan or
+        // schedule occupancy analysis is needed for either privacy mode.
+        let mut plan = make_plan(program, k, pack, &replay_masks(seed, stride))?;
         let mut digest = digest::Digest::new(*seed);
         let mut telemetry = EngineTelemetry {
             device_name: self.name(),
             total_witness_bits: rows * spec.num_wires as u64,
             ..Default::default()
         };
-        let m = s.pack * spec.num_wires as usize;
         let mut folded = None;
-        let gpu = device::Lease::new(&self.gpu)?;
+        let mut gpu = device::Lease::new(&self.gpu, privacy)?;
 
-        for first in (0..s.count).step_by(plan.batch_size) {
-            let end = (first + plan.batch_size).min(s.count);
-            let panels: Vec<_> = (first..end).map(|i| s.panel(i)).collect();
-            let (_, mut hints) = prepare(&s, stream, &panels, true);
-            let jobs: Vec<_> = panels
-                .iter()
-                .map(|p| (p.rows as u32, s.beta(p.index)))
-                .collect();
-            let run = plan.run(
-                &gpu,
-                &hints,
+        for first in (0..count).step_by(plan.batch_size) {
+            let end = (first + plan.batch_size).min(count);
+            let (batch, jobs) = replay_batch(spec, stream, rows, seed, pack * k, first..end);
+            plan.prepare(&mut gpu, batch, true)
+                .map_err(|e| format!("{e:?}"))?;
+            let (ms, out) = plan.run(
+                &mut gpu,
                 &jobs,
                 first == 0,
-                Binding::Transcript(&mut digest, end == s.count),
-            );
-            device::wipe_host(&mut hints);
-            let (ms, out) = run?;
-            if end == s.count {
-                folded = Some(panel::unpack(&out, m));
+                Binding::Transcript(&mut digest, end == count),
+            )?;
+            if end == count {
+                folded = Some(panel::unpack(out, m));
             }
             telemetry.trace_ms += ms[0];
-            for p in &panels {
+            for &(n, _) in &jobs {
                 // Model cold ingress and one write/read of the packed W ring.
-                // This witness metric excludes intermediate NTT, key,
-                // and cone traffic. It is not a DRAM counter.
                 let ingress =
-                    (spec.num_hints + spec.public_ties) as u64 * p.rows.div_ceil(32) as u64 * 4;
-                let ring_bytes = p.cols as u64 * s.stride as u64 * 4;
+                    u64::from(spec.num_hints + spec.public_ties) * u64::from(n.div_ceil(32)) * 4;
+                let ring_bytes = (n as usize).div_ceil(pack) as u64 * stride as u64 * 4;
                 telemetry.estimated_dram_bytes_moved += ingress + 2 * ring_bytes;
             }
         }
@@ -127,8 +112,8 @@ impl VulkanRdnaEngine {
         Ok(FoldedTableState {
             table_idx,
             active_rows: rows,
-            pack_rows: s.pack as u16,
-            num_panels: s.count as u32,
+            pack_rows: pack as u16,
+            num_panels: count as u32,
             folded_z,
             folded_b4_cm,
             panel_commitments_digest: digest.finish(),
@@ -147,23 +132,14 @@ impl FusedTableEngine for VulkanRdnaEngine {
         "spliff-vulkan-rdna"
     }
 
-    fn b4_range_tree(
-        &self,
-        digits: &[i16],
-        start: usize,
-        counts: &[i64],
-        pole: spliff_core::E4,
-    ) -> resident::Proof<Box<dyn spliff_prover::stage1::RangeTree + '_>> {
-        range::build(self, digits, start, counts, pole)
-    }
 
     fn packed_b4(
         &self,
         fl: &spliff_prover::stage1::FoldedLayout,
         words: &[u64],
-        _: PrivacyMode,
+        privacy: PrivacyMode,
     ) -> resident::Proof<Vec<u32>> {
-        resident::packed(self, fl, words)
+        resident::packed(self, fl, words, privacy)
     }
 
     fn resident_b4_fold<'a>(
@@ -196,38 +172,58 @@ impl FusedTableEngine for VulkanRdnaEngine {
         sink: &mut spliff_prover::stage1::TraceSink<'_>,
     ) -> Result<(), spliff_prover::ProveError> {
         use spliff_prover::ProveError;
+        let width = spec.num_wires as usize;
+        let (pack, k) = b4::layout(width).ok_or(ProveError::Unsupported)?;
+        let height = pack * k;
+        let stride = (pack * width).div_ceil(256) * 8;
+        let total = input.total_rows();
+        let count = u32::try_from(total.div_ceil(height as u64)).map_err(|_| ProveError::Layout)?;
         let program = Program::new(spec).map_err(|_| ProveError::Unsupported)?;
-        let s = Session::for_trace(spec, input.total_rows(), privacy);
-        let mut plan = Plan::new(program, s.capacity as u32, s.pack as u32, &[], &[], &[])
+        let mut plan = Plan::new(program, k as u32, pack as u32, &[], &[], &[])
             .map_err(|_| ProveError::Unsupported)?;
-        let gpu = device::Lease::new(&self.gpu).map_err(|_| ProveError::Layout)?;
-        for first in (0..s.count).step_by(plan.batch_size) {
-            let panels: Vec<_> = (first..s.count.min(first + plan.batch_size))
-                .map(|i| s.panel(i))
-                .collect();
-            let (n, mut hints) = prepare(&s, input, &panels, true);
-            let w = plan.trace_only(&gpu, &hints, n);
-            device::wipe_host(&mut hints);
-            let w = w.map_err(|_| ProveError::Layout)?;
-            sink(
-                n as usize,
-                s.pack,
-                &w[..(n as usize).div_ceil(s.pack) * s.stride],
-            )?;
+        let mut gpu = device::Lease::new(&self.gpu, privacy).map_err(resident::failure)?;
+        for first in (0..count as usize).step_by(plan.batch_size) {
+            let start = first as u64 * height as u64;
+            let rows = (total - start).min((height * plan.batch_size) as u64) as usize;
+            let batch = trace::Inputs {
+                spec,
+                stream: input,
+                start,
+                rows,
+                statement: None,
+            };
+            plan.prepare(&mut gpu, batch, true)?;
+            let w = plan
+                .trace_only(&mut gpu, rows as u32)
+                .map_err(resident::failure)?;
+            for (i, panel) in w.chunks_exact(k * stride).enumerate() {
+                let n = height.min(rows - i * height);
+                sink(n, pack, &panel[..n.div_ceil(pack) * stride])?;
+            }
         }
         Ok(())
+    }
+    fn commit_binary(
+        &self,
+        columns: &[Vec<u8>],
+        chunks: &[spliff_core::OneHotChunkSpec],
+        privacy: PrivacyMode,
+    ) -> resident::Proof<Vec<u32>> {
+        let mut gpu = device::Lease::new(&self.gpu, privacy).map_err(resident::failure)?;
+        spliff_cpu::global::commit_with_privacy(columns, chunks, privacy, |t| {
+            panel::binary_tile(&mut gpu, t).map_err(resident::failure)
+        })
     }
     fn commit_binary_packed(
         &self,
         columns: &[Vec<u64>],
         width: usize,
         chunks: &[spliff_core::OneHotChunkSpec],
-        _: PrivacyMode,
+        privacy: PrivacyMode,
     ) -> Result<Vec<u32>, spliff_prover::ProveError> {
-        use spliff_prover::ProveError;
-        let gpu = device::Lease::new(&self.gpu).map_err(|_| ProveError::Layout)?;
-        spliff_cpu::global::commit_packed(columns, width, chunks, |t| {
-            panel::binary_tile(&gpu, t).map_err(|_| ProveError::Layout)
+        let mut gpu = device::Lease::new(&self.gpu, privacy).map_err(resident::failure)?;
+        spliff_cpu::global::commit_packed_with_privacy(columns, width, chunks, privacy, |t| {
+            panel::binary_tile(&mut gpu, t).map_err(resident::failure)
         })
     }
     fn prove_table_fused(
@@ -243,46 +239,34 @@ impl FusedTableEngine for VulkanRdnaEngine {
     }
 }
 
-fn make_plan(s: &Session, program: Program<'_>) -> Result<Plan, String> {
-    let (positive, negative) = s.j.split_at(s.j.len() / 2);
-    Plan::new(
-        program,
-        s.capacity as u32,
-        s.pack as u32,
-        &key(s.stride / 8),
-        positive,
-        negative,
-    )
+fn make_plan(program: Program<'_>, k: usize, pack: usize, masks: &[u32]) -> Result<Plan, String> {
+    let (positive, negative) = masks.split_at(masks.len() / 2);
+    let rings = (pack * program.spec.num_wires as usize).div_ceil(256);
+    Plan::new(program, k as u32, pack as u32, &key(rings), positive, negative)
 }
-fn prepare(
-    s: &Session,
-    stream: &dyn TableInputStream,
-    panels: &[Panel],
-    parallel: bool,
-) -> (u32, Vec<u32>) {
-    let stride = s.capacity * s.pack / 32;
-    let words = stride * (s.spec.num_hints + s.spec.public_ties) as usize;
-    let rows = panels.iter().map(|p| p.rows as u32).sum();
-    let mut hints = vec![0; words * panels.len()];
-    let fill = |(dst, p): (&mut [u32], &Panel)| {
-        let src = s.read_batch(stream, p.start, p.rows);
-        for (x, y) in src
-            .chunks_exact(p.rows.div_ceil(32))
-            .zip(dst.chunks_exact_mut(stride))
-        {
-            y[..x.len()].copy_from_slice(x);
-        }
+
+fn replay_batch<'a>(
+    spec: &'a TableSpec,
+    stream: &'a dyn TableInputStream,
+    total: u64,
+    seed: &[u8; 32],
+    height: usize,
+    range: std::ops::Range<usize>,
+) -> (trace::Inputs<'a>, Vec<(u32, i32)>) {
+    let start = range.start as u64 * height as u64;
+    let rows = (total - start).min((range.len() * height) as u64) as usize;
+    let jobs = range
+        .enumerate()
+        .map(|(i, index)| (height.min(rows - i * height) as u32, panel_beta(seed, index)))
+        .collect();
+    let inputs = trace::Inputs {
+        spec,
+        stream,
+        start,
+        rows,
+        statement: None,
     };
-    if words == 0 {
-        for p in panels {
-            fill((&mut [], p));
-        }
-    } else if parallel {
-        hints.par_chunks_mut(words).zip(panels).for_each(fill);
-    } else {
-        hints.chunks_mut(words).zip(panels).for_each(fill);
-    }
-    (rows, hints)
+    (inputs, jobs)
 }
 
 impl PanelWorker for VulkanRdnaEngine {
@@ -298,27 +282,23 @@ impl PanelWorker for VulkanRdnaEngine {
         input: &dyn TableInputStream,
         lane: &mut Lane<'_>,
     ) -> Result<(), String> {
-        let mut plan = make_plan(s, Program::new(s.spec)?)?;
-        let gpu = device::Lease::new(&self.gpu)?;
+        let mut plan = make_plan(Program::new(s.spec)?, s.capacity, s.pack, &s.j)?;
+        let mut gpu = device::Lease::new(&self.gpu, s.privacy)?;
         lane.process(plan.batch_size, |r| {
-            let panels: Vec<_> = r.clone().map(|i| s.panel(i)).collect();
             let mut digest = digest::Digest::range(s.seed, r.start)?;
-            let (_, mut hints) = prepare(s, input, &panels, false);
-            let jobs: Vec<_> = panels
-                .iter()
-                .map(|p| (p.rows as u32, s.beta(p.index)))
-                .collect();
-            let run = plan.run(
-                &gpu,
-                &hints,
+            let (batch, jobs) = replay_batch(s.spec, input, s.rows, &s.seed, s.capacity * s.pack, r);
+            let rows = batch.rows;
+            plan.prepare(&mut gpu, batch, false)
+                .map_err(|e| format!("{e:?}"))?;
+            s.record_batch(rows);
+            let (ms, result) = plan.run(
+                &mut gpu,
                 &jobs,
                 true,
                 Binding::Transcript(&mut digest, true),
-            );
-            device::wipe_host(&mut hints);
-            let (ms, result) = run?;
+            )?;
             let trace_ms = ms[0];
-            let (z, cm) = panel::unpack(&result, s.pack * s.spec.num_wires as usize);
+            let (z, cm) = panel::unpack(result, s.pack * s.spec.num_wires as usize);
             Ok(Batch {
                 fragments: digest.into_fragments(),
                 z,

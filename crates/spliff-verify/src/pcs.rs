@@ -41,12 +41,76 @@ pub const W_POWERS: [u64; 3] = [1, 1 << 15, 1 << 30];
 /// relation digest still seeds both transcripts and the terminal key.
 pub const PCS_UNIVERSAL_SEED: [u8; 32] = *b"spliff/pm60/universal-pcs/v3....";
 
+/// Row-major slot storage. Mutable access through a key invalidates its spectra.
+#[cfg(all(feature = "std", not(target_family = "wasm")))]
+pub struct PcsMatrix {
+    pub inner: Vec<Ring60>,
+}
+
 /// Single fixed `PCS_RANK × PCS_BLOCK` unstructured `PM60` key in slot order.
 pub struct PcsKey {
-    /// `[row * PCS_BLOCK + col]` in slot order.
+    #[cfg(not(all(feature = "std", not(target_family = "wasm"))))]
     pub inner: Vec<Ring60>,
     #[cfg(all(feature = "std", not(target_family = "wasm")))]
+    matrix: PcsMatrix,
+    #[cfg(all(feature = "std", not(target_family = "wasm")))]
     freq_cell: std::sync::OnceLock<Vec<ntt16::Spectrum>>,
+}
+
+#[cfg(all(feature = "std", not(target_family = "wasm")))]
+impl core::ops::Deref for PcsKey {
+    type Target = PcsMatrix;
+
+    fn deref(&self) -> &PcsMatrix {
+        &self.matrix
+    }
+}
+
+#[cfg(all(feature = "std", not(target_family = "wasm")))]
+impl core::ops::DerefMut for PcsKey {
+    fn deref_mut(&mut self) -> &mut PcsMatrix {
+        self.freq_cell.take();
+        &mut self.matrix
+    }
+}
+
+// Combine row contractions before the four inverse transforms. Keeping
+// partial sums on workers avoids a heap buffer of twelve full rows.
+fn finish_contraction(
+    work: usize,
+    threshold: usize,
+    eval_row: impl Fn(usize) -> [Ring60; 4] + Sync + Send,
+    kernel: &[E4; PM60_D],
+) -> E4 {
+    let merge = |mut a: [Ring60; 4], b: [Ring60; 4]| {
+        for (x, y) in a.as_flattened_mut().iter_mut().zip(b.as_flattened()) {
+            *x = add60(*x, *y);
+        }
+        a
+    };
+    let serial = || (0..PCS_RANK).map(&eval_row).reduce(merge).unwrap();
+    #[cfg(all(feature = "std", not(target_family = "wasm")))]
+    let mut slots = if work >= threshold && rayon::current_num_threads() > 1 {
+        use rayon::prelude::*;
+        (0..PCS_RANK)
+            .into_par_iter()
+            .map(&eval_row)
+            .reduce_with(merge)
+            .unwrap()
+    } else {
+        serial()
+    };
+    #[cfg(not(all(feature = "std", not(target_family = "wasm"))))]
+    let mut slots = {
+        let _ = (work, threshold);
+        serial()
+    };
+    for ring in &mut slots {
+        transform_ring60(ring, true);
+    }
+    E4::sum_products(kernel.iter().enumerate().map(|(i, &w)| {
+        (E4(core::array::from_fn(|k| slots[k][i])), w)
+    }))
 }
 
 impl PcsKey {
@@ -55,42 +119,23 @@ impl PcsKey {
     #[cfg(feature = "std")]
     pub fn universal() -> &'static Self {
         static KEY: std::sync::OnceLock<PcsKey> = std::sync::OnceLock::new();
-        KEY.get_or_init(|| {
-            let key = Self::expand(&PCS_UNIVERSAL_SEED);
-            #[cfg(not(target_family = "wasm"))]
-            key.prepared_freqs();
-            key
-        })
+        // Verifiers use the slots directly. Only commitment callers need
+        // the additional spectra, initialized by prepared_freqs.
+        KEY.get_or_init(|| Self::expand(&PCS_UNIVERSAL_SEED))
     }
 
     pub fn expand(seed: &[u8; 32]) -> Self {
-        let mut reader = blake3::Hasher::new_keyed(seed)
-            .update(b"spliff/pm60/pcs-inner/v2")
-            .finalize_xof();
-        let mut buf = [0u8; 8192];
-        let mut pos = buf.len();
-        let mut inner = vec![[0u64; PM60_D]; PCS_RANK * PCS_BLOCK];
-        for c in 0..PCS_BLOCK {
-            for r in 0..PCS_RANK {
-                for x in &mut inner[r * PCS_BLOCK + c] {
-                    loop {
-                        if pos == buf.len() {
-                            reader.fill(&mut buf);
-                            pos = 0;
-                        }
-                        let v = u64::from_le_bytes(buf[pos..pos + 8].try_into().unwrap())
-                            & ((1u64 << 60) - 1);
-                        pos += 8;
-                        if v < P60 {
-                            *x = v;
-                            break;
-                        }
-                    }
-                }
-            }
-        }
+        let inner = crate::terminal::expand_matrix(
+            seed,
+            b"spliff/pm60/pcs-inner/v2",
+            PCS_RANK,
+            PCS_BLOCK,
+        );
         Self {
+            #[cfg(not(all(feature = "std", not(target_family = "wasm"))))]
             inner,
+            #[cfg(all(feature = "std", not(target_family = "wasm")))]
+            matrix: PcsMatrix { inner },
             #[cfg(all(feature = "std", not(target_family = "wasm")))]
             freq_cell: std::sync::OnceLock::new(),
         }
@@ -144,7 +189,7 @@ impl PcsKey {
             };
             // Keep key offsets even when an entire slab is padding. Reuse
             // the same live spectra across all rank rows.
-            let mut spectra = Vec::with_capacity(cols);
+            let mut spectra = zeroize::Zeroizing::new(Vec::<ntt16::Spectrum>::with_capacity(cols));
             let mut blocks = Vec::with_capacity(cols.div_ceil(SLAB));
             for (i, chunk) in data_slots.chunks(SLAB).enumerate() {
                 let (first, last) = if trim {
@@ -205,9 +250,7 @@ impl PcsKey {
         })
     }
 
-    /// Batched contraction of `A_inner` across ALL tree checks + `Eq-Commit` sharing one `u`,
-    /// given precomputed `w_ker = negacyclic_kernel(eq_coeff, u)`.
-    /// Fused 4-component inner loop + native Rayon parallelism across `PCS_RANK` rows (`8x` faster!).
+    /// Contract all rows against the same precomputed negacyclic kernel.
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub fn eval_batched_with_kernel(
         &self,
@@ -221,56 +264,10 @@ impl PcsKey {
             contract_e4(row, wrow)
         };
 
-        let mut acc_slots = [[0u64; PM60_D]; 4];
-        #[cfg(all(feature = "std", not(target_family = "wasm")))]
-        let par_done = {
-            use rayon::prelude::*;
-            if cols >= 256 && rayon::current_num_threads() > 1 {
-                let partials: Vec<[[u64; PM60_D]; 4]> =
-                    (0..PCS_RANK).into_par_iter().map(eval_row).collect();
-                for part in partials {
-                    for comp in 0..4 {
-                        for i in 0..PM60_D {
-                            acc_slots[comp][i] = add60(acc_slots[comp][i], part[comp][i]);
-                        }
-                    }
-                }
-                true
-            } else {
-                false
-            }
-        };
-        #[cfg(not(all(feature = "std", not(target_family = "wasm"))))]
-        let par_done = false;
-        if !par_done {
-            for k in 0..PCS_RANK {
-                let part = eval_row(k);
-                for comp in 0..4 {
-                    for i in 0..PM60_D {
-                        acc_slots[comp][i] = add60(acc_slots[comp][i], part[comp][i]);
-                    }
-                }
-            }
-        }
-        for comp in 0..4 {
-            transform_ring60(&mut acc_slots[comp], true);
-        }
-        let mut total = E4::ZERO;
-        for i in 0..PM60_D {
-            let a_i = E4([
-                acc_slots[0][i],
-                acc_slots[1][i],
-                acc_slots[2][i],
-                acc_slots[3][i],
-            ]);
-            total = total.add(a_i.mul(w_ker[i]));
-        }
-        total
+        finish_contraction(cols, 256, eval_row, w_ker)
     }
 
-    /// Batched contraction of `A_inner` across ALL tree checks + `Eq-Commit` sharing one `u`:
-    /// computes `sum_{k<12, rho<cols} weights[k * cols + rho] * <M(A_{k,rho})^T u, eq_coeff>`
-    /// in **ONE single pass** over `A_inner` + **4 `transform_ring60` calls total**!
+    /// Contract row-major extension weights with the inner matrix.
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub fn eval_batched(
         &self,
@@ -304,9 +301,7 @@ impl PcsKey {
     }
 }
 
-/// Rank-1 bucketed accumulator for batched `A_inner` contractions (`eval_prefix_batched`).
-/// Replaces dense `12 * 2048` `E4` weight matrices (`768 KiB` + `24,576` `E4::mul`s/term)
-/// with `12` `E4::mul`s/term and ONE single parallel scan over `A_inner`!
+/// Group contractions with the same column count before reading the key.
 pub struct PrefixBatch {
     buckets: Vec<(usize, [E4; PCS_RANK])>,
     extras: Vec<(usize, [E4; PCS_RANK], Vec<E4>)>,
@@ -340,6 +335,38 @@ impl PrefixBatch {
         }
     }
 
+    // Full blocks and the final short block have different key prefixes.
+    // Missing high column bits on the latter must all be zero.
+    fn add_tree(
+        &mut self,
+        scale: E4,
+        eta: &[E4; PCS_RANK],
+        point: &[E4],
+        r_b: &[E4],
+        blocks: usize,
+        columns: usize,
+        len: usize,
+    ) {
+        if scale == E4::ZERO {
+            return;
+        }
+        let log = columns.next_power_of_two().ilog2() as usize;
+        let r_j = &point[log..log + r_b.len()];
+        let tail = len - (blocks - 1) * columns;
+        let full = blocks - usize::from(tail < columns);
+        if full > 0 {
+            let weight = crate::range::eq_prefix(r_b, r_j, full);
+            self.add_prefix(columns, scale.mul(weight), eta);
+        }
+        if tail < columns {
+            let log_tail = tail.next_power_of_two().ilog2() as usize;
+            let weight = eq_bits_e4(r_b, full)
+                .mul(eq_bits_e4(r_j, full))
+                .mul(eq_bits_e4(&point[log_tail..log], 0));
+            self.add_prefix(tail, scale.mul(weight), eta);
+        }
+    }
+
     pub fn add_extra(&mut self, cols: usize, eta: [E4; PCS_RANK], weights: Vec<E4>) {
         if cols == 0 {
             return;
@@ -349,9 +376,7 @@ impl PrefixBatch {
 }
 
 impl PcsKey {
-    /// Rank-1 segmented single-pass contraction over `A_inner`:
-    /// exact algebraic match to `eval_batched_with_kernel`, with `0` `a_weights` allocation
-    /// and `64` `E4::mul`s per segment instead of `2,048` per term!
+    /// Contract disjoint prefix segments and any separately weighted rows.
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub fn eval_prefix_batched(
         &self,
@@ -406,9 +431,6 @@ impl PcsKey {
         }
 
         let add_scaled_slots = |dst: &mut [[u64; PM60_D]; 4], src: &[[u64; PM60_D]; 4], sc: E4| {
-            if sc == E4::ZERO {
-                return;
-            }
             for i in 0..PM60_D {
                 let v = E4([src[0][i], src[1][i], src[2][i], src[3][i]]).mul(sc);
                 for comp in 0..4 {
@@ -439,60 +461,12 @@ impl PcsKey {
             out
         };
 
-        let mut acc_slots = [[0u64; PM60_D]; 4];
-        #[cfg(all(feature = "std", not(target_family = "wasm")))]
-        let par_done = {
-            use rayon::prelude::*;
-            let max_work = bounds
-                .last()
-                .copied()
-                .unwrap_or(0)
-                .max(batch.extras.iter().map(|x| x.0).max().unwrap_or(0));
-            if max_work >= 64 && rayon::current_num_threads() > 1 {
-                let partials: Vec<[[u64; PM60_D]; 4]> =
-                    (0..PCS_RANK).into_par_iter().map(eval_row).collect();
-                for part in partials {
-                    for comp in 0..4 {
-                        for i in 0..PM60_D {
-                            acc_slots[comp][i] = add60(acc_slots[comp][i], part[comp][i]);
-                        }
-                    }
-                }
-                true
-            } else {
-                false
-            }
-        };
-        #[cfg(not(all(feature = "std", not(target_family = "wasm"))))]
-        let par_done = false;
-        if !par_done {
-            for k in 0..PCS_RANK {
-                let part = eval_row(k);
-                for comp in 0..4 {
-                    for i in 0..PM60_D {
-                        acc_slots[comp][i] = add60(acc_slots[comp][i], part[comp][i]);
-                    }
-                }
-            }
-        }
-        for comp in 0..4 {
-            transform_ring60(&mut acc_slots[comp], true);
-        }
-        let mut total = E4::ZERO;
-        for i in 0..PM60_D {
-            let a_i = E4([
-                acc_slots[0][i],
-                acc_slots[1][i],
-                acc_slots[2][i],
-                acc_slots[3][i],
-            ]);
-            total = total.add(a_i.mul(w_ker[i]));
-        }
-        total
+        let max_work = lo.max(batch.extras.iter().map(|x| x.0).max().unwrap_or(0));
+        finish_contraction(max_work, 64, eval_row, w_ker)
     }
 }
 
-/// Fast negacyclic product `a * b` in `E4[Y]/(Y^64 + 1)` via `transform_ring60` (`11x` faster than `O(64^2)`!).
+/// Negacyclic product in `E4[Y]/(Y^64 + 1)` using slot transforms.
 #[cfg_attr(target_arch = "wasm32", inline(never))]
 pub fn negacyclic_mul_e4(a: &[E4; PM60_D], b: &[E4; PM60_D]) -> [E4; PM60_D] {
     let to_slots = |v: &[E4; PM60_D]| -> [Ring60; 4] {
@@ -537,8 +511,7 @@ pub fn negacyclic_mul_e4(a: &[E4; PM60_D], b: &[E4; PM60_D]) -> [E4; PM60_D] {
     core::array::from_fn(|i| E4([sc[0][i], sc[1][i], sc[2][i], sc[3][i]]))
 }
 
-/// Precompute `w[i] = sum_j x[j] * (if i+j<64 { u[i+j] } else { -u[i+j-64] })` via exact identity
-/// `negacyclic_kernel(x, u) == negacyclic_mul_e4(u, adj(x))` (`11x` faster than `O(64^2)`!).
+/// Compute the negacyclic product of `u` and the adjoint of `x`.
 #[cfg_attr(target_arch = "wasm32", inline(never))]
 pub fn negacyclic_kernel(x: &[E4; PM60_D], u: &[E4; PM60_D]) -> [E4; PM60_D] {
     let mut x_adj = [E4::ZERO; PM60_D];
@@ -753,34 +726,12 @@ impl TensorChallenges {
     }
 }
 
-/// Evaluate the multilinear extension of the indicator `[off <= x < off + len]` weighted by
-/// a function over `0..len` (using `eq(r)` on ring index `r_ring` and coeff index `r_coeff`).
-///
-/// Specifically, for a ring range `[ring_off, ring_off + ring_len)` inside a padded array of
-/// `1 << r_ring.len()` rings, compute `eq_shifted(r_ring, ring_off, ring_len)` — returning a
-/// vector of length `ring_len` (ONLY used when `ring_len <= 1024`) OR evaluating at `eq(r_ring)`.
-///
-/// Wait: for general aligned/unaligned ranges in `W_next` (`S_next <= 2^24`), we align every
-/// segment of `W_next`? Even cleaner: compute the `E4` multilinear weight of a segment
-/// `[off, off + len)` where `off` is arbitrary!
-/// Wait: if a segment `[off, off + len)` is NOT power-of-two aligned, `eq(r_ring, off + i)` is
-/// NOT a simple `eq(r_low, i)` — IT WOULD REQUIRE `O(len)` TO EVALUATE!
-///
-/// **CRITICAL PERFORMANCE INSIGHT (O(log S) VERIFIER!):**
-/// Pad EVERY segment's offset in `W_next` to the NEXT POWER OF TWO of its length (or align all
-/// segments inside `LayerLayout` to `len.next_power_of_two()`)?
-/// Even simpler: put segments in **DESCENDING ORDER OF `len.next_power_of_two()`**!
-/// If you sort segments by descending power-of-two size `P_0 >= P_1 >= P_2 >= ...`, then EVERY
-/// single segment's start offset `off_k = sum_{j<k} P_j` is **AUTOMATICALLY AN EXACT MULTIPLE
-/// OF `P_k`**!!
-/// Therefore `off_k + i == off_k | i` (bitwise OR, zero carry!), so:
-///   `eq(r_ring, off_k + i) == eq_prefix(r_ring[log P_k..], off_k >> log P_k) * eq(r_ring[..log P_k], i)`!
-/// **EXACT `O(log S)` FACTORIZATION WITH ZERO WASTED PADDING!!**
+/// Evaluate the equality polynomial at the low bits of `idx`, least significant first.
 #[inline]
 pub fn eq_bits_e4(r: &[E4], idx: usize) -> E4 {
     let mut acc = E4::ONE;
     for (bit, &x) in r.iter().enumerate() {
-        acc = acc.mul(if (idx >> bit) & 1 != 0 {
+        acc = acc.mul(if bit < usize::BITS as usize && (idx >> bit) & 1 != 0 {
             x
         } else {
             E4::ONE.sub(x)
@@ -799,11 +750,7 @@ pub fn e4_sc_next(claim: E4, zero: E4, two: E4, x: E4) -> E4 {
 
 #[cfg_attr(target_arch = "wasm32", inline(never))]
 pub fn e4_dot(a: &[E4], b: &[E4]) -> E4 {
-    let mut acc = E4::ZERO;
-    for (&x, &y) in a.iter().zip(b) {
-        acc = acc.add(x.mul(y));
-    }
-    acc
+    E4::sum_products(a.iter().copied().zip(b.iter().copied()))
 }
 
 #[cfg_attr(target_arch = "wasm32", inline(never))]
@@ -1004,26 +951,7 @@ pub fn pack_aligned(lens: &[usize]) -> (Vec<AlignedSeg>, usize) {
     (segs, cursor)
 }
 
-/// Evaluate `<eq(r_low), [DIGIT_POWERS[0..4]]>` (4 digits at low 2 bits) or `<eq(r_d), [1, 2^15]>`.
-/// Wait: we lay out digit planes as **outer** (`d` in high bits) or **inner** (`d` in low bits):
-/// Using **digit in low bits of the ring index**:
-/// - `T_0`: block `j ∈ 0..m`, row `k ∈ 0..12`, digit `d ∈ 0..4` -> pad `12` rows to `16` (`2^4`)?
-///   Wait: `16 * 4 = 64` rings per block (vs `48`), which is an EXACT POWER OF TWO (`2^6 = 64`)!
-///   Let's check! If `T_0` uses `12` rows × `4` digits = `48` rings (packed tightly, NO padding):
-///   `k ∈ 0..12` is NOT a power of two, so `eq(r, 48*j + 4*k + d)` doesn't factor into `eq(r_j) * eq(r_k)`!
-///   **WHEREAS** if we lay out `T_0` in **plane-major (`[k * 4 + d][j]`)** — i.e., **`48` separate
-///   power-of-two aligned planes of length `m_pad` rings (OR `64 * m_pad` with `4` zero rows)**:
-///   - **`[k * 4 + d][j]` (plane-major!)**: `j ∈ 0..m_pad` IS THE LOW `log_2(m_pad)` BITS, and
-///     `(k, d) ∈ 0..48` IS THE HIGH `6` BITS (`64` padded, ONLY `48 * m_pad` actual rings if `k*4+d` is outer,
-///     and `eq(r_ring)` FACTORS **100% EXACTLY** AS `eq(r_high, 4*k + d) * eq(r_low, j)` WITH **ZERO** EXTRA RINGS!!)!
-///   **BRILLIANT!!** Check that!!
-///   With `T_0[4 * k + d][j]` (so `ring_idx = (4 * k + d) * m_pad + j`, `0 <= 4*k+d < 48`, `0 <= j < m_pad`):
-///   - Total rings = `48 * m_pad` (**ZERO** wasted rings for `12 -> 16`!).
-///   - `eq(r_ring, (4*k + d) * m_pad + j) == eq(r_high, 4*k + d) * eq(r_low, j)` **EXACTLY**!!
-///   - Same for `Z_0[4 * c + d][j]` (`0 <= 4*c+d < 16`, `0 <= j < m_pad`): total rings = `16 * m_pad`,
-///     `eq(r_ring, (4*c + d) * m_pad + j) == eq(r_high, 4*c + d) * eq(r_low, j)` **EXACTLY**!!
-///   - Same for `w[d][rho]` (`0 <= d < w_digits`, `0 <= rho < r_blk`): total rings = `w_digits * r_blk`,
-///     `eq(r_ring, d * r_blk + rho) == eq(r_d, d) * eq(r_rho, rho)` **EXACTLY**!!
+/// The low bits select the block within a plane of power-of-two stride.
 pub fn plane_major_index(plane: usize, idx: usize, stride_pow2: usize) -> usize {
     plane * stride_pow2 + idx
 }
@@ -1197,6 +1125,26 @@ mod layout_tests {
     use super::*;
 
     #[test]
+    fn partial_tree_blocks_match_dense_contraction() {
+        let mut tr = Transcript::cascade();
+        let key = PcsKey::expand(&[5; 32]);
+        let eq: [E4; PM60_D] = core::array::from_fn(|_| tr.draw_e4(b"coeff"));
+        let point = draw_e4_vec(&mut tr, b"ring", 12);
+        let cols = 256;
+        for len in [513usize, 600, 767, 768, 1024] {
+            let params = TreeCheckParams::draw(&mut tr, 4, len.div_ceil(cols));
+            let (segs, _) = pack_aligned(&[len, 4 * PCS_GAMMA]);
+            let mut dense = vec![E4::ZERO; PCS_RANK * cols];
+            let rhs = params.accumulate_batched(
+                &mut dense, cols, E4::ONE, &eq, &point, segs[0], len, cols, 4, Some(segs[1]), None,
+            );
+            let expected = key.eval_batched(cols, &dense, &params.u, &eq).sub(rhs);
+            let got = params.eval_at(&key, &eq, &point, segs[0], len, cols, 4, Some(segs[1]));
+            assert_eq!(got, expected, "length {len}");
+        }
+    }
+
+    #[test]
     fn pcs_blocks_include_zero_bit_and_one_bit_points() {
         let mut tr = Transcript::new(&[3; 32], &[7; 32]);
         for m in [1usize, 2] {
@@ -1284,83 +1232,50 @@ pub fn eval_tree_check(
     let eq_coeff_vec = eq_e4(r_coeff);
     let eq_coeff: [E4; PM60_D] = eq_coeff_vec.try_into().unwrap();
 
-    // LHS weight on `seg_cur`: `sum_{j<m_cur} eq(r_b, j) * sum_{k<12} eta[k] * <M(A_{k,rho})^T u, W_cur[j, rho]>`.
-    let p_cur = seg_cur.prefix_weight(r_ring);
-    let log_r = r_blk.next_power_of_two().ilog2() as usize;
-    let lhs = if p_cur == E4::ZERO {
-        E4::ZERO
+    // This entry point draws u after the row mixer. Preserve that order
+    // when sharing the evaluation with a pre-drawn tree check.
+    let check = TreeCheckParams { r_b, m_cur, m_pad_cur, eta, u: u_arr };
+    let weight = check.eval_at(
+        key, &eq_coeff, r_ring, seg_cur, seg_cur.len, r_blk, m_pad_cur, seg_next,
+    );
+    let target = if seg_next.is_some() {
+        check.rhs_const(None)
     } else {
-        // Inside `seg_cur`: low `log_r` bits select `rho`, next `log_m` bits select block `j`.
-        let eq_rho = eq_e4(&r_ring[..log_r]);
-        let block_eq = if log_m == 0 {
-            E4::ONE
-        } else {
-            let eq_rb = eq_e4(&r_b);
-            let eq_rj = eq_e4(&r_ring[log_r..log_r + log_m]);
-            let mut acc = E4::ZERO;
-            for j in 0..m_cur {
-                acc = acc.add(eq_rb[j].mul(eq_rj[j]));
-            }
-            acc
-        };
-        let a_eval = key.eval_contracted(r_blk, &eta, &eq_rho[..r_blk], &u_arr, &eq_coeff);
-        p_cur.mul(block_eq).mul(a_eval)
+        u_root.map_or(E4::ZERO, |root| eval_root_dot(root, &eta, &u_arr))
     };
+    (weight, target)
+}
 
-    // RHS: either `-recompose(seg_next)` (on `seg_next`) OR constant `<eta, u_root>`!
-    let mut rhs_const = E4::ZERO;
-    let mut rhs_weight = E4::ZERO;
-    if let Some(sn) = seg_next {
-        // `seg_next` is plane-major `[4*k + d][j]` with stride `m_pad_cur`!
-        let p_next = sn.prefix_weight(r_ring);
-        // Constant shift: for every block `j < m_cur`, row `k < 12`, coeff `c < 64`:
-        // `recompose(d) = sum d_p 2^{15p} + DIGIT_OFFSET`.
-        let sum_u = u_arr.iter().fold(E4::ZERO, |a, &b| a.add(b));
-        let sum_eta = eta.iter().fold(E4::ZERO, |a, &b| a.add(b));
-        let eq_rb = eq_e4(&r_b);
-        let sum_rb = eq_rb[..m_cur].iter().fold(E4::ZERO, |a, &b| a.add(b));
-        rhs_const = sum_rb.mul(sum_eta).mul(sum_u).scale(DIGIT_OFFSET);
+/// Reuse one input buffer for every row and extension limb of a leaf.
+struct LeafProduct {
+    coins: Vec<Ring60>,
+    scratch: Vec<Ring60>,
+}
 
-        if p_next != E4::ZERO {
-            let eq_rj = eq_e4(&r_ring[..log_m]);
-            let mut j_dot = E4::ZERO;
-            for j in 0..m_cur {
-                j_dot = j_dot.add(eq_rb[j].mul(eq_rj[j]));
-            }
-            // Plane index `4*k + d` occupies bits `log_m .. log_m + 6` of `r_ring`.
-            let eq_plane = eq_e4(&r_ring[log_m..log_m + 6]);
-            let mut plane_dot = E4::ZERO;
-            for k in 0..PCS_RANK {
-                for d in 0..PCS_DIGITS {
-                    plane_dot =
-                        plane_dot.add(eq_plane[4 * k + d].mul(eta[k]).scale(DIGIT_POWERS[d]));
-                }
-            }
-            // Coeff dot `<u_arr, eq_coeff>`:
-            let mut c_dot = E4::ZERO;
-            for i in 0..PM60_D {
-                c_dot = c_dot.add(u_arr[i].mul(eq_coeff[i]));
-            }
-            rhs_weight = p_next.mul(j_dot).mul(plane_dot).mul(c_dot);
+impl LeafProduct {
+    fn new(coins: &[[i8; PM60_D]]) -> Self {
+        Self {
+            coins: coins.iter().map(|v| slots60(&v.map(i64::from))).collect(),
+            scratch: Vec::with_capacity(coins.len()),
         }
-    } else if let Some(root) = u_root {
-        // Top level (`m_cur == 1`): RHS is constant `sum_{k<12} eta[k] * <u_arr, root[k]>`.
-        let mut acc = E4::ZERO;
-        for k in 0..PCS_RANK {
-            let mut inner = E4::ZERO;
-            for i in 0..PM60_D {
-                inner = inner.add(u_arr[i].scale(root[k][i]));
-            }
-            acc = acc.add(eta[k].mul(inner));
-        }
-        rhs_const = acc;
     }
-    // Linear functional is `lhs - rhs_weight` with target `rhs_const` (since `lhs(W) - rhs_weight(W) = rhs_const`)!
-    // Wait: check sign of `DIGIT_OFFSET`:
-    //   `A * W_cur = sum d_p * 2^{15p} + DIGIT_OFFSET`
-    //   => `A * W_cur - sum d_p * 2^{15p} = DIGIT_OFFSET`!
-    //   Matches `lhs - rhs_weight == rhs_const`!
-    (lhs.sub(rhs_weight), rhs_const)
+
+    fn product(&mut self, input: impl Iterator<Item = Ring60>) -> Ring60 {
+        self.scratch.clear();
+        self.scratch.extend(input.map(|mut ring| {
+            transform_ring60(&mut ring, false);
+            ring
+        }));
+        let mut y = inner60(&self.coins, &self.scratch);
+        transform_ring60(&mut y, true);
+        y
+    }
+
+    fn partials(&mut self, z: &[[E4; PM60_D]]) -> [E4; PM60_D] {
+        let limbs: [Ring60; 4] =
+            core::array::from_fn(|k| self.product(z.iter().map(|v| v.map(|x| x.0[k]))));
+        core::array::from_fn(|i| E4(core::array::from_fn(|k| limbs[k][i])))
+    }
 }
 
 /// A final multi-column opening commits to each column before the parent
@@ -1398,30 +1313,17 @@ pub fn short_claim(
         return None;
     }
     let coins = TensorChallenges::draw(tr, m);
-    let c: Vec<_> = coins
-        .c_lo
-        .iter()
-        .map(|v| slots60(&v.map(i64::from)))
-        .collect();
-    let product = |mut f: Vec<Ring60>| {
-        for x in &mut f {
-            transform_ring60(x, false);
-        }
-        let mut y = inner60(&c, &f);
-        transform_ring60(&mut y, true);
-        y
-    };
+    let mut fold = LeafProduct::new(&coins.c_lo);
     // A sum c_j x_j - sum_d B^d sum c_j lo_jd
     //     = sum c_j (2^28 hi_j + offset).
     // The offset is a constant vector in coefficient order, not a scalar.
     const INV: u64 = pow60(1 << PCS_ULO_BITS, P60 - 2);
     const BIAS: u64 = mul60(PCS_ULO_OFFSET, INV);
     let root = core::array::from_fn(|k| {
-        product(
+        fold.product(
             roots
                 .chunks_exact(PCS_RANK)
-                .map(|chunk| chunk[k].map(|v| add60(v, BIAS)))
-                .collect(),
+                .map(|chunk| chunk[k].map(|v| add60(v, BIAS))),
         )
         .map(|v| sub60(v, BIAS))
     });
@@ -1430,9 +1332,7 @@ pub fn short_claim(
         *x = tr.draw_e4(b"pcs/short-coeff");
     }
     let eq = eq_e4(&next[..6]);
-    let z: [Ring60; 4] =
-        core::array::from_fn(|k| product(partials.iter().map(|z| z.map(|x| x.0[k])).collect()));
-    let folded = core::array::from_fn::<_, PM60_D, _>(|i| E4(core::array::from_fn(|k| z[k][i])));
+    let folded = fold.partials(partials);
     Some((coins, root, next, e4_dot(&eq, &folded)))
 }
 
@@ -1557,8 +1457,7 @@ pub fn verify_layers_for_schedule(
         let eta_cm: [E4; PCS_RANK] = core::array::from_fn(|_| tr.draw_e4(b"pcs/eta-cm"));
         let gamma = tr.draw_e4(b"pcs/eq-batch");
 
-        // Draw shared `u` and tree-check parameters for ALL `A_inner` checks in this layer so
-        // verifier evaluates `A_inner` ONLY ONCE per layer (`6x` faster!).
+        // Share the coefficient point across the layer's inner matrix checks.
         let u_fold_vec = eq_e4(&r_fold_coeff);
         let u_fold: [E4; PM60_D] = u_fold_vec.try_into().unwrap();
         let t_params: Vec<TreeCheckParams> = lay
@@ -1654,10 +1553,8 @@ pub fn verify_layers_for_schedule(
             g_pow = g_pow.mul(gamma);
 
             // Eq 2 (Eq-Eval): `sum_{j<m} eq(r_col, j) * <eq(r_coeff), Z_j> = val_cur`
-            let eq_col = eq_e4(r_col);
-            let sum_eq_col = e4_sum(&eq_col[..lay.m]);
-            let sum_eq_coeff = e4_sum(&eq_e4(&r_coeff));
-            let rhs_eval = val_cur.sub(sum_eq_col.mul(sum_eq_coeff).mul(off_e4));
+            let sum_eq_col = crate::folded::lt_prefix_e4(lay.m, r_col);
+            let rhs_eval = val_cur.sub(sum_eq_col.mul(off_e4));
             target = target.add(g_pow.mul(rhs_eval));
             g_pow = g_pow.mul(gamma);
         }
@@ -1686,7 +1583,7 @@ pub fn verify_layers_for_schedule(
         let r_nr = &r_next[6..];
         let eq_nc_vec = eq_e4(&r_nc);
         let eq_nc: [E4; PM60_D] = eq_nc_vec.try_into().unwrap();
-        let eq_row_in = eq_e4(r_row);
+
 
         let mut l_eval = E4::ZERO;
         let mut g_pow = E4::ONE;
@@ -1706,13 +1603,7 @@ pub fn verify_layers_for_schedule(
                     .add(eq_d[2].scale(W_POWERS[2]))
             }
         };
-        let eq_w_rho = if p_w != E4::ZERO {
-            eq_e4(&r_nr[..log_r])
-        } else {
-            Vec::new()
-        };
-
-        // Accumulate ALL `A_inner` LHS terms (Eq-Commit + T-tree + Z-tree) into ONE rank-1 `PrefixBatch`!
+        // Batch all key prefixes before contracting with the common kernel.
         let mut batch = PrefixBatch::new();
 
         // Precompute `w_ker_eq_u = negacyclic_kernel(&eq_nc, &u_fold)` and `c_ev` ONCE per layer!
@@ -1753,7 +1644,7 @@ pub fn verify_layers_for_schedule(
         // Eq 1 (Eq-Fold):
         {
             if p_w != E4::ZERO {
-                let rho_dot = e4_dot(&eq_row_in[..lay.r_blk], &eq_w_rho[..lay.r_blk]);
+                let rho_dot = crate::range::eq_points(r_row, &r_nr[..log_r]);
                 let c_dot = e4_dot(&u_fold, &eq_nc);
                 l_eval = l_eval.add(g_pow.mul(p_w).mul(w_digit_weight).mul(rho_dot).mul(c_dot));
             }
@@ -1767,9 +1658,7 @@ pub fn verify_layers_for_schedule(
         // Eq 2 (Eq-Eval, only when `!explicit_z`):
         if !lay.explicit_z {
             if p_z0 != E4::ZERO {
-                let eq_col = eq_e4(r_col);
-                let eq_rj = eq_e4(&r_nr[..log_m]);
-                let j_dot = e4_dot(&eq_col[..lay.m], &eq_rj[..lay.m]);
+                let j_dot = crate::range::eq_prefix(r_col, &r_nr[..log_m], lay.m);
                 let plane_dot = digit_plane_dot(&eq_e4(&r_nr[log_m..log_m + 4]), &E4_BASIS);
                 let c_dot = e4_dot(&eq_e4(&r_coeff), &eq_nc);
                 l_eval = l_eval.add(g_pow.mul(p_z0).mul(j_dot).mul(plane_dot).mul(c_dot));
@@ -1867,7 +1756,7 @@ impl TreeCheckParams {
         }
     }
 
-    /// Rank-1 bucketed version of `accumulate_batched`: records only `12` `E4::mul`s per tree check!
+    /// Add the key prefixes and return the weight of the digit side.
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub fn accumulate_prefix(
         &self,
@@ -1883,52 +1772,21 @@ impl TreeCheckParams {
         ulo_seg: Option<AlignedSeg>,
     ) -> E4 {
         let log_m = self.r_b.len();
-        let eq_rb = eq_e4(&self.r_b);
-
-        let p_cur = seg_cur.prefix_weight(r_nr);
-        if p_cur != E4::ZERO {
-            let cols = if seg_next.is_none() { len_cur } else { r_blk };
-            let log_r = cols.next_power_of_two().ilog2() as usize;
-            let cols_tail = if seg_next.is_some() {
-                len_cur - (self.m_cur - 1) * r_blk
-            } else {
-                cols
-            };
-            if cols_tail < cols {
-                let eq_rj = if log_m == 0 {
-                    alloc::vec![E4::ONE]
-                } else {
-                    eq_e4(&r_nr[log_r..log_r + log_m])
-                };
-                if self.m_cur > 1 {
-                    let full_eq = e4_dot(&eq_rb[..self.m_cur - 1], &eq_rj[..self.m_cur - 1]);
-                    batch.add_prefix(cols, g_pow.mul(p_cur).mul(full_eq), &self.eta);
-                }
-                let last = self.m_cur - 1;
-                let log_tail = cols_tail.next_power_of_two().ilog2() as usize;
-                let mut suffix = E4::ONE;
-                for &rv in &r_nr[log_tail..log_r] {
-                    suffix = suffix.mul(E4::ONE.sub(rv));
-                }
-                let tail_eq = eq_rb[last].mul(eq_rj[last]).mul(suffix);
-                batch.add_prefix(cols_tail, g_pow.mul(p_cur).mul(tail_eq), &self.eta);
-            } else {
-                let block_eq = if log_m == 0 {
-                    E4::ONE
-                } else {
-                    let eq_rj = eq_e4(&r_nr[log_r..log_r + log_m]);
-                    e4_dot(&eq_rb[..self.m_cur], &eq_rj[..self.m_cur])
-                };
-                batch.add_prefix(cols, g_pow.mul(p_cur).mul(block_eq), &self.eta);
-            }
-        }
+        batch.add_tree(
+            g_pow.mul(seg_cur.prefix_weight(r_nr)),
+            &self.eta,
+            r_nr,
+            &self.r_b,
+            self.m_cur,
+            if seg_next.is_none() { len_cur } else { r_blk },
+            len_cur,
+        );
 
         if let Some(sn) = seg_next {
             let p_next = sn.prefix_weight(r_nr);
             if p_next != E4::ZERO {
-                let eq_rj = eq_e4(&r_nr[..log_m]);
-                let j_dot = e4_dot(&eq_rb[..self.m_cur], &eq_rj[..self.m_cur]);
-                let plane_dot = digit_plane_dot(&eq_e4(&r_nr[log_m..log_m + 6]), &self.eta);
+                let j_dot = crate::range::eq_prefix(&self.r_b, &r_nr[..log_m], self.m_cur);
+                let plane_dot = digit_plane_dot(&eq_e4(&r_nr[log_m..sn.log_align]), &self.eta);
                 let c_dot = e4_dot(&self.u, eq_nc);
                 return p_next.mul(j_dot).mul(plane_dot).mul(c_dot);
             }
@@ -2010,7 +1868,7 @@ impl TreeCheckParams {
             if p_next != E4::ZERO {
                 let eq_rj = eq_e4(&r_nr[..log_m]);
                 let j_dot = e4_dot(&eq_rb[..self.m_cur], &eq_rj[..self.m_cur]);
-                let plane_dot = digit_plane_dot(&eq_e4(&r_nr[log_m..log_m + 6]), &self.eta);
+                let plane_dot = digit_plane_dot(&eq_e4(&r_nr[log_m..sn.log_align]), &self.eta);
                 let c_dot = e4_dot(&self.u, eq_nc);
                 return p_next.mul(j_dot).mul(plane_dot).mul(c_dot);
             }
@@ -2032,8 +1890,7 @@ impl TreeCheckParams {
         } else {
             let sum_u = e4_sum(&self.u);
             let sum_eta = e4_sum(&self.eta);
-            let eq_rb = eq_e4(&self.r_b);
-            let sum_rb = e4_sum(&eq_rb[..self.m_cur]);
+            let sum_rb = crate::folded::lt_prefix_e4(self.m_cur, &self.r_b);
             sum_rb.mul(sum_eta).mul(sum_u).scale(DIGIT_OFFSET)
         }
     }
@@ -2050,53 +1907,13 @@ impl TreeCheckParams {
         _m_pad_cur: usize,
         seg_next: Option<AlignedSeg>,
     ) -> E4 {
-        let log_m = self.r_b.len();
-        let eq_rb = eq_e4(&self.r_b);
-        let mut out = E4::ZERO;
-
-        let p_cur = seg_cur.prefix_weight(r_nr);
-        if p_cur != E4::ZERO {
-            let cols = if seg_next.is_none() { len_cur } else { r_blk };
-            let log_r = cols.next_power_of_two().ilog2() as usize;
-            let eq_rho = eq_e4(&r_nr[..log_r]);
-            let block_eq = if log_m == 0 {
-                E4::ONE
-            } else {
-                let eq_rj = eq_e4(&r_nr[log_r..log_r + log_m]);
-                let mut acc = E4::ZERO;
-                for j in 0..self.m_cur {
-                    acc = acc.add(eq_rb[j].mul(eq_rj[j]));
-                }
-                acc
-            };
-            let a_ev = key.eval_contracted(cols, &self.eta, &eq_rho[..cols], &self.u, eq_nc);
-            out = out.add(p_cur.mul(block_eq).mul(a_ev));
-        }
-
-        if let Some(sn) = seg_next {
-            let p_next = sn.prefix_weight(r_nr);
-            if p_next != E4::ZERO {
-                let eq_rj = eq_e4(&r_nr[..log_m]);
-                let mut j_dot = E4::ZERO;
-                for j in 0..self.m_cur {
-                    j_dot = j_dot.add(eq_rb[j].mul(eq_rj[j]));
-                }
-                let eq_plane = eq_e4(&r_nr[log_m..log_m + 6]);
-                let mut plane_dot = E4::ZERO;
-                for k in 0..PCS_RANK {
-                    for d in 0..PCS_DIGITS {
-                        plane_dot = plane_dot
-                            .add(eq_plane[4 * k + d].mul(self.eta[k]).scale(DIGIT_POWERS[d]));
-                    }
-                }
-                let mut c_dot = E4::ZERO;
-                for i in 0..PM60_D {
-                    c_dot = c_dot.add(self.u[i].mul(eq_nc[i]));
-                }
-                out = out.sub(p_next.mul(j_dot).mul(plane_dot).mul(c_dot));
-            }
-        }
-        out
+        let mut batch = PrefixBatch::new();
+        let rhs = self.accumulate_prefix(
+            &mut batch, E4::ONE, eq_nc, r_nr, seg_cur, len_cur, r_blk,
+            _m_pad_cur, seg_next, None,
+        );
+        let kernel = negacyclic_kernel(eq_nc, &self.u);
+        key.eval_prefix_batched(&batch, r_nr, &kernel).sub(rhs)
     }
 }
 
@@ -2118,7 +1935,8 @@ fn negacyclic_mul_i64(a: &[i64; PM60_D], b: &[i64; PM60_D]) -> [i64; PM60_D] {
     out
 }
 
-/// Evaluate `sum_{j=0}^{m-1} c_j` in `E4[Y]/(Y^64+1)` in `O(sqrt(m))` using integer convolution (`500x` faster!).
+/// Sum the first `m` challenges by convolving the two factor sums and
+/// adding the final partial row, if any.
 pub fn sum_challenges(ch: &TensorChallenges, m: usize) -> [E4; PM60_D] {
     let mut sum_lo = [0i64; PM60_D];
     for c in &ch.c_lo {
@@ -2183,7 +2001,7 @@ pub fn challenge_at(ch: &TensorChallenges, j: usize) -> [E4; PM60_D] {
 #[cfg(all(test, feature = "std", not(target_family = "wasm")))]
 #[test]
 fn pcs_spectra_match_device_order_and_slot_products() {
-    let key = PcsKey::expand(&[17; 32]);
+    let mut key = PcsKey::expand(&[17; 32]);
     let mut data = vec![[0; PM60_D]; PCS_BLOCK];
     assert_eq!(key.commit_block_coeff(&data), [[0; PM60_D]; PCS_RANK]);
     assert!(key.freq_cell.get().is_none());
@@ -2214,6 +2032,9 @@ fn pcs_spectra_match_device_order_and_slot_products() {
             assert_eq!(*dst, expected, "columns {n}");
         }
     }
+    key.inner[1][0] = add60(key.inner[1][0], 1);
+    assert!(key.freq_cell.get().is_none());
+    assert_eq!(key.prepared_freqs()[1], ntt16::forward(&key.inner[1]));
 }
 
 #[cfg(all(test, feature = "std", not(target_family = "wasm")))]

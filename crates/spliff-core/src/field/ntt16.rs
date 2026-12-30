@@ -75,16 +75,63 @@ fn normalize<const N: usize>(values: &mut [u64; N]) {
     }
 }
 
+#[inline(always)]
+fn forward_slot(x: &mut [u64; 16]) {
+    // The first butterfly with eight implicit zeros just duplicates a.
+    x.copy_within(..8, 8);
+    stage::<4, false>(x);
+    stage::<2, false>(x);
+    stage::<1, false>(x);
+}
+
+/// Transform 64 binary coefficients straight into the pointwise dot format.
+/// All loads and loop bounds are independent of the coefficient bits.
+#[cfg(not(target_family = "wasm"))]
+pub fn forward_binary(word: u64) -> Spectrum {
+    // Split at X^16 = v, -v, w, -w. Here v² = u, w = uv, w² = -u and w³ = v.
+    // Masking these constants fuses the first two negacyclic stages.
+    let (u, v, w) = (FWD[1].0, FWD[2].0, FWD[3].0);
+    let mut out = [0; 2 * PM60_D];
+    for i in 0..16 {
+        let bits = word >> i;
+        let a = bits & 1;
+        let b = ((bits >> 16) & 1).wrapping_neg();
+        let c = ((bits >> 32) & 1).wrapping_neg();
+        let d = ((bits >> 48) & 1).wrapping_neg();
+        let even = a + (u & c);
+        let odd = (v & b) + (w & d);
+        out[i] = even + odd;
+        out[32 + i] = even + 2 * P60 - odd;
+        let even = a + ((P60 - u) & c);
+        let odd = (w & b) + (v & d);
+        out[64 + i] = even + odd;
+        out[96 + i] = even + 2 * P60 - odd;
+    }
+    // Each half is below 4P. Finish the split into degree-seven slots
+    // in place and immediately consume both in the cyclic butterflies.
+    for (pair, root) in out.as_chunks_mut::<32>().0.iter_mut().zip(&FWD[4..]) {
+        let [lo, hi] = pair.as_chunks_mut::<16>().0 else {
+            unreachable!()
+        };
+        for i in 0..8 {
+            let a = lo[i];
+            let t = root.mul_lazy(lo[i + 8]);
+            lo[i] = super::reduce_lazy(a + t);
+            hi[i] = super::reduce_lazy(a + 2 * P60 - t);
+        }
+        forward_slot(lo);
+        forward_slot(hi);
+    }
+    normalize(&mut out);
+    out
+}
+
 /// Evaluate each canonical degree-seven slot at the sixteen cyclic roots.
 pub fn forward(a: &Ring60) -> Spectrum {
     let mut out = [0; 2 * PM60_D];
     for (slot, x) in a.chunks_exact(8).zip(out.as_chunks_mut::<16>().0) {
-        // The first butterfly with eight implicit zeros just duplicates a.
         x[..8].copy_from_slice(slot);
-        x[8..].copy_from_slice(slot);
-        stage::<4, false>(x);
-        stage::<2, false>(x);
-        stage::<1, false>(x);
+        forward_slot(x);
     }
     normalize(&mut out);
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
@@ -141,15 +188,20 @@ pub fn dot<'a>(blocks: impl Iterator<Item = (&'a [Spectrum], &'a [Spectrum])>) -
     let mut acc = Pointwise::new();
     let mut n = 0;
     let mut carry = None;
-    for (row, input) in blocks {
-        assert!(row.len() == input.len() && row.len() <= MAX_COLUMNS);
-        if n + row.len() > MAX_COLUMNS {
-            carry = Some(merge(acc.reduce(), carry));
-            acc = Pointwise::new();
-            n = 0;
+    for (mut row, mut input) in blocks {
+        assert_eq!(row.len(), input.len());
+        while !row.is_empty() {
+            if n == MAX_COLUMNS {
+                carry = Some(merge(acc.reduce(), carry));
+                acc = Pointwise::new();
+                n = 0;
+            }
+            let take = row.len().min(MAX_COLUMNS - n);
+            acc.add(&row[..take], &input[..take]);
+            n += take;
+            row = &row[take..];
+            input = &input[take..];
         }
-        acc.add(row, input);
-        n += row.len();
     }
     inverse(merge(acc.reduce(), carry))
 }
@@ -178,18 +230,20 @@ impl Pointwise {
     }
 
     fn scalar(&mut self, row: &[Spectrum], input: &[Spectrum]) {
-        // On AArch64 this is an eight-way MUL/UMULH + ADDS/ADC loop.
-        // Keep eight independent sums in registers throughout each block.
-        for (i, group) in self.0.as_chunks_mut::<8>().0.iter_mut().enumerate() {
-            let mut acc = *group;
-            for (a, b) in row.iter().zip(input) {
-                let a = &a.as_chunks::<8>().0[i];
-                let b = &b.as_chunks::<8>().0[i];
-                for k in 0..8 {
-                    acc[k] += super::wide_mul(a[k], b[k]);
+        // Finish a 32 KiB pair of blocks before advancing. This bounds
+        // the stride-1024 walks without reducing the sums early.
+        for (xs, ys) in row.chunks(16).zip(input.chunks(16)) {
+            for (i, group) in self.0.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+                let mut acc = *group;
+                for (a, b) in xs.iter().zip(ys) {
+                    let a = &a.as_chunks::<8>().0[i];
+                    let b = &b.as_chunks::<8>().0[i];
+                    for k in 0..8 {
+                        acc[k] += super::wide_mul(a[k], b[k]);
+                    }
                 }
+                *group = acc;
             }
-            *group = acc;
         }
     }
 
@@ -214,6 +268,26 @@ mod x86;
 mod tests {
     use super::*;
     use alloc::vec;
+
+    #[test]
+    fn binary_spectrum_matches_slot_transform() {
+        let mut word = 0x7a73_aa59_d825_2de7u64;
+        let random = (0..128).map(|_| {
+            word ^= word << 13;
+            word ^= word >> 7;
+            word ^= word << 17;
+            word
+        });
+        for x in [0, u64::MAX]
+            .into_iter()
+            .chain((0..64).map(|i| 1u64 << i))
+            .chain(random)
+        {
+            let mut slots = core::array::from_fn(|i| (x >> i) & 1);
+            super::super::transform_ring60(&mut slots, false);
+            assert_eq!(forward_binary(x), forward(&slots));
+        }
+    }
 
     #[test]
     fn pointwise_1000_full_blocks() {

@@ -53,9 +53,12 @@ fn run_gram(k: usize) -> Result<Sample> {
     }
     let input = share_matrix(&bits)?;
     let start = Instant::now();
-    let fold = prove_rep3_gram_fold(n, k, input)?;
+    let mut fold = prove_rep3_gram_fold(n, k, input)?;
     std::hint::black_box(&fold.shares);
     let elapsed = start.elapsed();
+    fold.shares.zeroize();
+    fold.nonces.zeroize();
+    let gram = Zeroizing::new(fold.gram_shares);
     // The fold opens nothing about the Gram matrix. Outside timing this
     // harness adds the three private shares, which no party does, and
     // checks every entry against independent binary popcounts.
@@ -69,7 +72,10 @@ fn run_gram(k: usize) -> Result<Sample> {
             })
         })
         .collect();
-    let [g0, g1, g2] = &fold.gram_shares;
+    if gram.iter().any(|g| g.len() != k * (k + 1) / 2) {
+        return Err("invalid Gram triangle length".into());
+    }
+    let [g0, g1, g2] = &*gram;
     let mut g = g0
         .iter()
         .zip(g1)
@@ -94,10 +100,9 @@ fn run_gram(k: usize) -> Result<Sample> {
     })
 }
 
-// Wide PCS proofs are finalized by the original input owner. Each party
-// returns one component over a private channel. Only the owner combines
-// them and supplies the resulting checked trace to the folded prover.
-struct OwnerTrace(Vec<u32>);
+// The simulation combines one component from each party in the owner's
+// process. The folded prover receives the reconstructed, checked row.
+struct OwnerTrace(Zeroizing<Vec<u32>>);
 
 impl FusedTableEngine for OwnerTrace {
     fn name(&self) -> &'static str {
@@ -124,37 +129,55 @@ impl FusedTableEngine for OwnerTrace {
     }
 }
 
-fn run_relation(w: &Witness, vk: Option<&VerifierKey>) -> Result<Sample> {
+fn run_relation(w: &Witness, vk: Option<&VerifierKey>, privacy: PrivacyMode) -> Result<Sample> {
     let hints = share_hints(w)?;
     let start = Instant::now();
     if let Some(vk) = vk {
         let t = &w.srel.tables[0];
         let n = t.num_wires as usize;
         if n > spliff_verify::hop::SINGLE {
-            if w.streams()[0].total_rows() != 1 {
+            let streams = w.streams();
+            if streams[0].total_rows() != 1 {
                 return Err("owner finalization expects a single trace row".into());
             }
             let (shares, mut traffic) = trace_rep3(t, &w.statement, hints)?;
-            let mut packed = vec![0u32; n.div_ceil(256) * 8];
+            let shares = Zeroizing::new(shares);
+            let mut packed = Zeroizing::new(vec![0u32; n.div_ceil(256) * 8]);
             traffic.proof.rounds = 1;
             traffic.proof.bytes_per_party = n.div_ceil(8);
-            for [component, _] in shares {
-                for (i, byte) in component.into_iter().enumerate() {
-                    packed[i / 4] ^= u32::from(byte) << (8 * (i % 4));
+            for [component, _] in shares.iter() {
+                if component.len() != n.div_ceil(8) {
+                    return Err("invalid returned REP3 share length".into());
+                }
+                let (words, tail) = component.as_chunks::<4>();
+                for (dst, &bytes) in packed.iter_mut().zip(words) {
+                    *dst ^= u32::from_le_bytes(bytes);
+                }
+                for (i, &byte) in tail.iter().enumerate() {
+                    packed[words.len()] ^= u32::from(byte) << (8 * i);
                 }
             }
-            let row: Vec<_> = (0..n)
-                .map(|i| packed[i / 32] >> (i % 32) & 1 != 0)
-                .collect();
-            if !t.check_assignment(&row) {
+            drop(shares);
+            let row = Zeroizing::new(
+                (0..n)
+                    .map(|i| packed[i / 32] >> (i % 32) & 1 != 0)
+                    .collect::<Vec<_>>(),
+            );
+            let ties = t.public_ties as usize;
+            if !t.check_assignment(&row)
+                || ties > n.saturating_sub(2)
+                || w.statement.len() < ties.div_ceil(8)
+                || (0..ties).any(|i| row[i + 2] != (w.statement[i / 8] >> (i % 8) & 1 != 0))
+            {
                 return Err("invalid returned REP3 trace".into());
             }
+            drop(row);
             let proof = spliff_prover::folded::prove_folded_standalone_with_engine(
                 Some(&OwnerTrace(packed)),
                 vk,
                 &w.statement,
-                &w.streams(),
-                PrivacyMode::ZkConstantTime,
+                &streams,
+                privacy,
                 TerminalProfile::StatisticalLhlZk72,
             )
             .map_err(|e| format!("owner PCS proof failed ({e:?})"))?;
@@ -181,9 +204,10 @@ fn run_relation(w: &Witness, vk: Option<&VerifierKey>) -> Result<Sample> {
         })
     } else {
         let t = &w.srel.tables[0];
-        let (trace, traffic) = trace_rep3(t, &w.statement, hints)?;
+        let (mut trace, traffic) = trace_rep3(t, &w.statement, hints)?;
         std::hint::black_box(&trace);
         let elapsed = start.elapsed();
+        trace.zeroize();
         Ok(Sample {
             scope: "trace_only",
             n: t.num_wires as usize,
@@ -196,7 +220,7 @@ fn run_relation(w: &Witness, vk: Option<&VerifierKey>) -> Result<Sample> {
     }
 }
 
-fn measure(name: &str, csv: bool, files: Files) -> Result<()> {
+fn measure(name: &str, csv: bool, files: Files, privacy: PrivacyMode) -> Result<()> {
     let witness = match name {
         "spl" => Some(zkml_and_contracts::contract("spl", 1)?),
         "shielded" => Some(zkml_and_contracts::contract("shielded-transfer", 1)?),
@@ -209,17 +233,9 @@ fn measure(name: &str, csv: bool, files: Files) -> Result<()> {
         .as_ref()
         .filter(|_| matches!(name, "spl" | "shielded" | "simon128"))
         .map(|w| VerifierKey::from_srel(w.srel.clone()));
-    let (srel_file, stmt_file, out_file) = if vk.is_some() {
-        (
-            open_output(files.srel)?,
-            open_output(files.statement)?,
-            open_output(files.out)?,
-        )
-    } else {
-        (None, None, None)
-    };
+    let mut outputs = Outputs::open(files.srel, files.statement, files.out)?;
     let sample = || match &witness {
-        Some(w) => run_relation(w, vk.as_ref()),
+        Some(w) => run_relation(w, vk.as_ref(), privacy),
         None => run_gram(if name == "gram128" { 128 } else { 1024 }),
     };
     let trials = if csv { 5 } else { 1 };
@@ -244,7 +260,9 @@ fn measure(name: &str, csv: bool, files: Files) -> Result<()> {
             TerminalProfile::StatisticalLhlZk72
         };
         let verify = |statement: &[u8]| key.verify_with_profile(statement, &s.proof, profile);
-        if !verify(&w.statement) || verify(&other) {
+        if !verify(&w.statement) || verify(&other)
+            || runs.iter().any(|r| !key.verify_with_profile(&w.statement, &r.proof, profile))
+        {
             return Err("independent verifier mismatch".into());
         }
         let mut samples = [Duration::ZERO; 21];
@@ -258,9 +276,8 @@ fn measure(name: &str, csv: bool, files: Files) -> Result<()> {
         samples.sort_unstable();
         verify_us = format!("{:.3}", samples[10].as_secs_f64() * 1e6);
         proof_bytes = s.proof.len().to_string();
-        write_output(srel_file, &encoded)?;
-        write_output(stmt_file, &w.statement)?;
-        write_output(out_file, &s.proof)?;
+        outputs.prepare(&w.statement, || Ok(encoded))?;
+        outputs.publish(&s.proof)?;
     }
     let t = s.traffic;
     let on = t.online();
@@ -302,7 +319,7 @@ fn measure(name: &str, csv: bool, files: Files) -> Result<()> {
                 s.n, s.k
             );
         } else if s.scope == "rep3_trace_owner_pcs" {
-            println!("  REP3 trace returned privately to input owner · owner-generated PCS receipt · {proof_bytes} bytes · warm verify {verify_us} µs");
+            println!("  Owner-generated PCS receipt · {proof_bytes} bytes · warm verify {verify_us} µs");
         } else if !s.proof.is_empty() {
             println!("  {} row rounds · SPLF60 v2 tag 5 · {proof_bytes} bytes · warm verify {verify_us} µs ✓",s.rows);
         }
@@ -314,10 +331,18 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     let case = args.next().ok_or(HELP)?;
     let mut files = Files::default();
     let mut csv = false;
+    let mut privacy = PrivacyMode::default();
+    let mut seen = std::collections::HashSet::new();
     while let Some(flag) = args.next() {
-        let mut path = || args.next().map(PathBuf::from).ok_or("missing output path");
+        if !seen.insert(flag.clone()) {
+            return Err(format!("repeated option {flag}").into());
+        }
+        let mut path = || option_value(&mut args, &flag).map(PathBuf::from);
         match flag.as_str() {
             "--csv" => csv = true,
+            "--privacy" if matches!(case.as_str(), "all" | "shielded" | "simon128") => {
+                privacy = parse_privacy(&option_value(&mut args, &flag)?)?;
+            }
             "--out" | "--statement" | "--srel"
                 if !matches!(case.as_str(), "spl" | "shielded" | "simon128") =>
             {
@@ -335,10 +360,10 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     }
     if case == "all" {
         for name in CASES {
-            measure(name, csv, Files::default())?;
+            measure(name, csv, Files::default(), privacy)?;
         }
         Ok(())
     } else {
-        measure(&case, csv, files)
+        measure(&case, csv, files, privacy)
     }
 }

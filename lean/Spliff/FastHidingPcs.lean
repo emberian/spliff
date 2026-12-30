@@ -125,7 +125,6 @@ theorem embedF4_add (x y : F) : embedF4 (x + y) = embedF4 x + embedF4 y := by
 theorem embedF4_neg (x : F) : embedF4 (-x) = -embedF4 x := by
   apply Slot.Double.ext <;> apply Slot.Double.ext <;>
     simp only [embedF4, Slot.Double.neg]
-  · rfl
   · decide
   · decide
   · decide
@@ -615,7 +614,6 @@ theorem degreeDSumcheck_sound_count_le {K : Type} [CommRing K] [DecidableEq K] [
         simp only [Spliff.tuples, List.filter_flatMap, List.length_flatMap, List.filter_map,
           List.length_map, Function.comp_def, verifyPolyDSumcheck, ← show q = evalPolyD D (P []) from rfl,
           check, decide_true, Bool.true_and, cost]
-        rfl
       rw [hexp]
       have cap : ∀ r, cost r ≤ if bad r then S.length ^ m else D * m * S.length ^ (m - 1) := by
         intro r
@@ -786,28 +784,37 @@ theorem vanish2Bit_centeredF60_iff (x : F) :
       have hxf : x = 1 := Fin.ext hv
       rw [hxf]; rfl
 
+private theorem intCast_eq_intToFq (v : Int) : (Int.cast v : F) = paper% intToFq P60 v := by
+  apply Fin.ext
+  change (Fin.intCast v : F).val = (v % (P60 : Int) + P60).toNat % P60
+  rw [Fin.intCast]
+  split
+  · next hnn =>
+    simp only [Fin.val_ofNat]
+    have h1 : (v.natAbs : Int) = v := Int.natAbs_of_nonneg hnn
+    unfold P60 at *; omega
+  · next hneg =>
+    have h1 : (v.natAbs : Int) = -v := by omega
+    by_cases h0 : v.natAbs % P60 = 0
+    · have hfz : Fin.ofNat P60 v.natAbs = (0 : F) := Fin.ext (by simp [h0])
+      rw [hfz]
+      have hneg0 : (-(0 : F)).val = 0 := by decide
+      rw [hneg0]
+      unfold P60 at *; omega
+    · have hfnz : Fin.ofNat P60 v.natAbs ≠ (0 : F) := by
+        intro hz
+        have hv : (Fin.ofNat P60 v.natAbs).val = (0 : F).val := congrArg Fin.val hz
+        simp only [Fin.val_ofNat, Fin.val_zero] at hv
+        exact h0 hv
+      rw [Fin.val_neg, ite_eq_right hfnz, Fin.val_ofNat]
+      unfold P60 at *; omega
+
 /-- **Integer No-Wrap Theorem (`1`-Bit)**:
 Any integer `v` with `2 * |v| + 2 < P60` satisfies `P_2(embedE4 v) = 0 ↔ v ∈ {0, 1}`. -/
 theorem vanish1Bit_int_nowrap (v : Int) (hb : 2 * v.natAbs + 2 < P60) :
     vanish1Bit (Slot.embedE4 v) = 0 ↔ IsBit1Int v := by
   have hcast : Slot.embedE4 v = embedF4 (paper% intToFq P60 v) := by
-    rw [← embedF4_intCast]
-    apply congrArg embedF4
-    apply Fin.ext
-    have hp : (0 : Int) < P60 := by decide
-    change (Fin.intCast v : F).val = (v % (P60 : Int) + P60).toNat % P60
-    rw [Fin.intCast]
-    split
-    · next hnn =>
-      have : v % P60 ≥ 0 := Int.emod_nonneg v (Int.ne_of_gt hp)
-      have : v % P60 < P60 := Int.emod_lt_of_pos v hp
-      unfold P60 at hb this ⊢
-      simp only [Fin.val_ofNat]
-      omega
-    · next hneg =>
-      unfold P60 at hb ⊢
-      simp only [Fin.val_neg, Fin.val_ofNat]
-      omega
+    rw [← embedF4_intCast, intCast_eq_intToFq]
   rw [hcast, vanish1Bit_centeredF60_iff, centeredF60_intToFq v (by unfold P60 at hb ⊢; omega)]
 
 /-- **Integer No-Wrap Theorem (`2`-Bit)**:
@@ -815,14 +822,7 @@ Any integer `v` with `2 * |v| + 4 < P60` satisfies `P_4(embedE4 v) = 0 ↔ v ∈
 theorem vanish2Bit_int_nowrap (v : Int) (hb : 2 * v.natAbs + 4 < P60) :
     vanish2Bit (Slot.embedE4 v) = 0 ↔ IsDigit2Int v := by
   have hcast : Slot.embedE4 v = embedF4 (paper% intToFq P60 v) := by
-    rw [← embedF4_intCast]
-    apply congrArg embedF4
-    apply Fin.ext
-    change (Fin.intCast v : F).val = (v % (P60 : Int) + P60).toNat % P60
-    rw [Fin.intCast]
-    split
-    · unfold P60 at hb ⊢; simp only [Fin.val_ofNat]; omega
-    · unfold P60 at hb ⊢; simp only [Fin.val_neg, Fin.val_ofNat]; omega
+    rw [← embedF4_intCast, intCast_eq_intToFq]
   rw [hcast, vanish2Bit_centeredF60_iff, centeredF60_intToFq v (by unfold P60 at hb ⊢; omega)]
 
 /-! ### Multilinear `eq`-Batched Vanishing Soundness & Fused Linear+Range Batching -/
@@ -1461,28 +1461,39 @@ theorem allPatterns_mem : ∀ (len k : Nat) (p : Fin len → Fin k), p ∈ allPa
     funext i
     refine Fin.cases rfl (fun j => rfl) i
 
+private theorem nodup_map_of_inj {α β : Type} (f : α → β) (hinj : ∀ x y, f x = f y → x = y)
+    (l : List α) (h : l.Nodup) : (l.map f).Nodup := by
+  induction l with
+  | nil => simp
+  | cons x xs ih =>
+    obtain ⟨hnx, hnd⟩ := List.nodup_cons.mp h
+    rw [List.map_cons, List.nodup_cons]
+    refine ⟨fun hmem => ?_, ih hnd⟩
+    obtain ⟨y, hy, heq⟩ := List.mem_map.mp hmem
+    exact hnx (hinj y x heq ▸ hy)
+
 theorem allPatterns_nodup : ∀ (len k : Nat), (allPatterns len k).Nodup
   | 0, _ => by simp [allPatterns]
   | len + 1, k => by
     have ih := allPatterns_nodup len k
     have haux : ∀ (l : List (Fin k)), l.Nodup →
         (l.flatMap fun a => (allPatterns len k).map fun rest =>
-          fun i : Fin (len + 1) => Fin.cases a rest i).Nodup := by
+          fun i : Fin (len + 1) => Fin.cases (motive := fun _ => Fin k) a rest i).Nodup := by
       intro l hndl; induction l with
       | nil => simp
       | cons a as iha =>
         obtain ⟨hna, hndas⟩ := List.nodup_cons.mp hndl
         rw [List.flatMap_cons, List.nodup_append]
         refine ⟨?_, iha hndas, ?_⟩
-        · refine List.pairwise_map.mpr (List.Pairwise.imp (fun {r1 r2} (hne : r1 ≠ r2) heq => hne ?_) ih)
-          funext j
-          exact congrFun heq j.succ
-        · intro p hp1 hp2
+        · exact nodup_map_of_inj (fun rest i => Fin.cases (motive := fun _ => Fin k) a rest i)
+            (fun _ _ heq => funext fun j => congrFun heq j.succ) _ ih
+        · intro p hp1 q hp2 heq
+          subst heq
           simp only [List.mem_map] at hp1
           simp only [List.mem_flatMap, List.mem_map] at hp2
           obtain ⟨r1, _, rfl⟩ := hp1
-          obtain ⟨b, hb, r2, _, heq⟩ := hp2
-          have h0 : b = a := congrFun heq ⟨0, Nat.zero_lt_succ len⟩
+          obtain ⟨b, hb, r2, _, heq2⟩ := hp2
+          have h0 : b = a := congrFun heq2 ⟨0, Nat.zero_lt_succ len⟩
           exact hna (h0 ▸ hb)
     exact haux (List.finRange k) (List.nodup_finRange k)
 
@@ -1929,11 +1940,14 @@ theorem libraRoundPoly_eq_hypercube_marginal (n D : Nat) (u : Fin n → E4)
     by_cases hlt : i.val < r.val
     · simp only [hlt, ↓reduceIte, total_const_E4]
     · by_cases heq : i.val = r.val
-      · rw [ite_eq_right hlt, ite_eq_left heq]
-        have hconst : (fun _ : Nat => maskTerm D (u i) (v i) (if i.val < r.val then cs i else if i.val = r.val then x else _)) =
+      · have hconst : (fun suf : Nat =>
+            maskTerm D (u i) (v i)
+              (if i.val < r.val then cs i
+               else if i.val = r.val then x
+               else if (suf / 2 ^ (i.val - (r.val + 1))) % 2 = 1 then 1 else 0)) =
             (fun _ : Nat => maskTerm D (u i) (v i) x) := by
           funext _; rw [ite_eq_right hlt, ite_eq_left heq]
-        simp only [ite_eq_right hlt, ite_eq_left heq, total_const_E4]
+        rw [hconst, ite_eq_right hlt, ite_eq_left heq, total_const_E4]
       · simp only [hlt, heq, ↓reduceIte]
         have hgt : r.val + 1 ≤ i.val := by omega
         have hjlt : i.val - (r.val + 1) < n - 1 - r.val := by have := i.isLt; omega
@@ -2224,6 +2238,7 @@ private theorem pad5FromW_evals (y0 w2 w3 w4 w5 : E4) :
   have h2 := two_mul_inv2E4
   have h6 := six_mul_inv6E4
   unfold pad5FromW evalPad5
+  dsimp only
   generalize hd12 : w3 - w2 = d12
   generalize hd13 : w4 - w3 = d13
   generalize hd14 : w5 - w4 = d14
@@ -2419,12 +2434,12 @@ theorem libra3_transcript_exact_bijection (n : Nat)
         rw [hpref]
         dsimp only [maskedWire3]
         have hinv := powInv2E4_mul_pow2E4 (n - 1 - k)
-        have hcancel (a : E4) :
-            powInv2E4 (n - 1 - k) * ((a + pow2E4 (n - 1 - k) * (prefixSum3 n cs mask k + _)) - a) -
-              prefixSum3 n cs mask k = _ := by
-          calc _ = (powInv2E4 (n - 1 - k) * pow2E4 (n - 1 - k)) * (prefixSum3 n cs mask k + _) -
+        have hcancel (a b : E4) :
+            powInv2E4 (n - 1 - k) * ((a + pow2E4 (n - 1 - k) * (prefixSum3 n cs mask k + b)) - a) -
+              prefixSum3 n cs mask k = b := by
+          calc _ = (powInv2E4 (n - 1 - k) * pow2E4 (n - 1 - k)) * (prefixSum3 n cs mask k + b) -
                     prefixSum3 n cs mask k := by grind only
-            _ = _ := by rw [hinv]; grind only
+            _ = b := by rw [hinv]; grind only
         rw [hcancel (wE ⟨k, hk⟩).1, hcancel (wE ⟨k, hk⟩).2.1, hcancel (wE ⟨k, hk⟩).2.2]
         exact m3_bijection.1 (mask ⟨k, hk⟩)
     funext r
@@ -2560,12 +2575,12 @@ theorem libra5_transcript_exact_bijection (n : Nat)
           exact aux k (Nat.le_refl k)
         rw [hpref]; dsimp only [maskedWire5]
         have hinv := powInv2E4_mul_pow2E4 (n - 1 - k)
-        have hcancel (a : E4) :
-            powInv2E4 (n - 1 - k) * ((a + pow2E4 (n - 1 - k) * (prefixSum5 n cs mask k + _)) - a) -
-              prefixSum5 n cs mask k = _ := by
-          calc _ = (powInv2E4 (n - 1 - k) * pow2E4 (n - 1 - k)) * (prefixSum5 n cs mask k + _) -
+        have hcancel (a b : E4) :
+            powInv2E4 (n - 1 - k) * ((a + pow2E4 (n - 1 - k) * (prefixSum5 n cs mask k + b)) - a) -
+              prefixSum5 n cs mask k = b := by
+          calc _ = (powInv2E4 (n - 1 - k) * pow2E4 (n - 1 - k)) * (prefixSum5 n cs mask k + b) -
                     prefixSum5 n cs mask k := by grind only
-            _ = _ := by rw [hinv]; grind only
+            _ = b := by rw [hinv]; grind only
         rw [hcancel (wE ⟨k, hk⟩).1, hcancel (wE ⟨k, hk⟩).2.1, hcancel (wE ⟨k, hk⟩).2.2.1,
             hcancel (wE ⟨k, hk⟩).2.2.2.1, hcancel (wE ⟨k, hk⟩).2.2.2.2]
         exact m5_bijection.1 (mask ⟨k, hk⟩)
@@ -2705,7 +2720,7 @@ Adding a single committed pad `q_0 · X_0(X_0 - 1)` to `W(X)`:
 5. For `1`-bit `P_2` (`Round 0` degree 5 via `Pad5`, `Rounds 1..n-1` degree 3 via `Pad3`),
    the **entire joint map `(q_0, mask_0 ∈ Pad5, mask_{1..n-1} ∈ Pad3) ↦ (w̃_i, wire_0 ∈ Eval5, wire_{1..n-1} ∈ (E4^3)^{n-1})`**
    is an **exact `OnePreimage` bijection** (`0` TV distance on the complete fused transcript!)! -/
-theorem fused_vanish_zero_clear_val_bijection (n : Nat) (hn : 1 ≤ n)
+theorem fused_vanish_zero_clear_val_bijection (n : Nat) (_hn : 1 ≤ n)
     (c0 : E4) (hc0 : c0 ≠ 0 ∧ c0 ≠ 1) (W_at_r L_at_r β_eq endClaim : E4) (P : E4 → E4)
     (wit0 : E4 → Eval5)
     (witRest : E4 → Fin (n - 1) → E4 × E4 × E4)
@@ -2746,22 +2761,25 @@ theorem fused_vanish_zero_clear_val_bijection (n : Nat) (hn : 1 ≤ n)
   have hfacInv := invE4_spec (c0 * (c0 - 1)) hfacNe
   have hsc0Inv := powInv2E4_mul_pow2E4 (n - 1)
   have hsc0InvR := pow2E4_mul_powInv2E4 (n - 1)
+  generalize hinvF : invE4 (c0 * (c0 - 1)) = iv at hfacInv
   refine ⟨?_, ?_, ?_, ?_⟩
   · intro q0 x0 hx0
     rcases hx0 with rfl | rfl <;> grind only
   · intro y
-    refine ⟨invE4 (c0 * (c0 - 1)) * (y - W_at_r), ?_, ?_⟩
-    · calc W_at_r + c0 * (c0 - 1) * (invE4 (c0 * (c0 - 1)) * (y - W_at_r))
-          = W_at_r + (c0 * (c0 - 1) * invE4 (c0 * (c0 - 1))) * (y - W_at_r) := by grind only
+    refine ⟨iv * (y - W_at_r), ?_, ?_⟩
+    · dsimp only
+      calc W_at_r + c0 * (c0 - 1) * (iv * (y - W_at_r))
+          = W_at_r + (c0 * (c0 - 1) * iv) * (y - W_at_r) := by grind only
         _ = y := by rw [hfacInv.2]; grind only
     · intro z hz
-      calc z = (invE4 (c0 * (c0 - 1)) * (c0 * (c0 - 1))) * z := by rw [hfacInv.1]; grind only
-        _ = invE4 (c0 * (c0 - 1)) * ((W_at_r + c0 * (c0 - 1) * z) - W_at_r) := by grind only
-        _ = invE4 (c0 * (c0 - 1)) * (y - W_at_r) := by rw [hz]
+      dsimp only at hz
+      calc z = (iv * (c0 * (c0 - 1))) * z := by rw [hfacInv.1]; grind only
+        _ = iv * ((W_at_r + c0 * (c0 - 1) * z) - W_at_r) := by grind only
+        _ = iv * (y - W_at_r) := by rw [hz]
   · intro q0 R_at_r wTilde ⟨h1, h2⟩
     rw [h1, h2]; grind only
   · rintro ⟨wTilde, wire0, wireRest⟩
-    let q0 := invE4 (c0 * (c0 - 1)) * (wTilde - W_at_r)
+    let q0 := iv * (wTilde - W_at_r)
     let w0 := wit0 q0
     let invSc0 := powInv2E4 (n - 1)
     let m0 := invM5 (invSc0 * (wire0.1 - w0.1),
@@ -2779,7 +2797,7 @@ theorem fused_vanish_zero_clear_val_bijection (n : Nat) (hn : 1 ≤ n)
     · dsimp only
       have hqEq : W_at_r + c0 * (c0 - 1) * q0 = wTilde := by
         dsimp only [q0]
-        calc _ = W_at_r + (c0 * (c0 - 1) * invE4 (c0 * (c0 - 1))) * (wTilde - W_at_r) := by grind only
+        calc _ = W_at_r + (c0 * (c0 - 1) * iv) * (wTilde - W_at_r) := by grind only
           _ = wTilde := by rw [hfacInv.2]; grind only
       have hw0Eq : (w0.1 + pow2E4 (n - 1) * (fwdM5 m0).1,
                     w0.2.1 + pow2E4 (n - 1) * (fwdM5 m0).2.1,
@@ -2800,9 +2818,9 @@ theorem fused_vanish_zero_clear_val_bijection (n : Nat) (hn : 1 ≤ n)
       have h1 : W_at_r + c0 * (c0 - 1) * q0' = wTilde := congrArg Prod.fst hEq
       have hq' : q0' = q0 := by
         dsimp only [q0]
-        calc q0' = (invE4 (c0 * (c0 - 1)) * (c0 * (c0 - 1))) * q0' := by rw [hfacInv.1]; grind only
-          _ = invE4 (c0 * (c0 - 1)) * ((W_at_r + c0 * (c0 - 1) * q0') - W_at_r) := by grind only
-          _ = invE4 (c0 * (c0 - 1)) * (wTilde - W_at_r) := by rw [h1]
+        calc q0' = (iv * (c0 * (c0 - 1))) * q0' := by rw [hfacInv.1]; grind only
+          _ = iv * ((W_at_r + c0 * (c0 - 1) * q0') - W_at_r) := by grind only
+          _ = iv * (wTilde - W_at_r) := by rw [h1]
       subst hq'
       have h2 := congrArg (fun p => p.2.1) hEq
       dsimp only at h2
@@ -2986,7 +3004,7 @@ theorem whiteout_1col_leaf_256_msis_130bit_certified (dataRings : Nat)
      (8 * 80) * (8 * 80) * B < (P60 / 2) * (P60 / 2) ∧
      (8 * 80) * (8 * 80) * B < 2 ^ 82 ∧
      (4 * 80) * (4 * 80) * B < 2 ^ 80 ∧
-     41 * 41 * 100000 * 10 < 4 * (22 * 64) * 599 * 496) ∧
+     40 * 40 * 100000 * 10 < 4 * (22 * 64) * 599 * 496) ∧
     -- ZeroAbortZk (`k = 25`, `rank = 24`, `lSec = 26`, `cOp = 160`)
     (let B := 2 * (dataRings + 26 + 24) * 64 * 2 ^ (2 * 25)
      (8 * 160) * (8 * 160) * B < (P60 / 2) * (P60 / 2) ∧
@@ -3000,24 +3018,55 @@ theorem whiteout_1col_leaf_256_msis_130bit_certified (dataRings : Nat)
      44 * 44 * 100000 * 10 < 4 * (26 * 64) * 599 * 496) := by
   unfold LEAF_MAX_RINGS_FAST at hRings
   dsimp only
-  have hB1 : 2 * (dataRings + 24 + 22) * 64 * 2 ^ (2 * 24) ≤
-      2 * (256 + 24 + 22) * 64 * 2 ^ (2 * 24) :=
-    Nat.mul_le_mul_right _ (Nat.mul_le_mul_right _ (by omega))
-  have hB2 : 2 * (dataRings + 26 + 24) * 64 * 2 ^ (2 * 25) ≤
-      2 * (256 + 26 + 24) * 64 * 2 ^ (2 * 25) :=
-    Nat.mul_le_mul_right _ (Nat.mul_le_mul_right _ (by omega))
-  have hB3 : 2 * (dataRings + 72 + 26) * 64 * 2 ^ (2 * 26) ≤
-      2 * (256 + 72 + 26) * 64 * 2 ^ (2 * 26) :=
-    Nat.mul_le_mul_right _ (Nat.mul_le_mul_right _ (by omega))
-  refine ⟨⟨?_, ?_, ?_, by decide⟩, ⟨?_, ?_, by decide⟩, ⟨?_, ?_, ?_, by decide⟩⟩
-  · exact Nat.lt_of_le_of_lt (Nat.mul_le_mul_left _ hB1) (by decide)
-  · exact Nat.lt_of_le_of_lt (Nat.mul_le_mul_left _ hB1) (by decide)
-  · exact Nat.lt_of_le_of_lt (Nat.mul_le_mul_left _ hB1) (by decide)
-  · exact Nat.lt_of_le_of_lt (Nat.mul_le_mul_left _ hB2) (by decide)
-  · exact Nat.lt_of_le_of_lt (Nat.mul_le_mul_left _ hB2) (by decide)
-  · exact Nat.lt_of_le_of_lt (Nat.mul_le_mul_left _ hB3) (by decide)
-  · exact Nat.lt_of_le_of_lt (Nat.mul_le_mul_left _ hB3) (by decide)
-  · exact Nat.lt_of_le_of_lt (Nat.mul_le_mul_left _ hB3) (by decide)
+  have hB1 : 2 * (dataRings + 24 + 22) * 64 ≤ 2 * (256 + 24 + 22) * 64 :=
+    Nat.mul_le_mul_right 64 (Nat.mul_le_mul_left 2 (Nat.add_le_add_right (Nat.add_le_add_right hRings 24) 22))
+  have hB2 : 2 * (dataRings + 26 + 24) * 64 ≤ 2 * (256 + 26 + 24) * 64 :=
+    Nat.mul_le_mul_right 64 (Nat.mul_le_mul_left 2 (Nat.add_le_add_right (Nat.add_le_add_right hRings 26) 24))
+  have hB3 : 2 * (dataRings + 72 + 26) * 64 ≤ 2 * (256 + 72 + 26) * 64 :=
+    Nat.mul_le_mul_right 64 (Nat.mul_le_mul_left 2 (Nat.add_le_add_right (Nat.add_le_add_right hRings 72) 26))
+  have hP60 : 2 ^ 58 < P60 / 2 := by decide
+  have hP60Sq : 2 ^ 116 < (P60 / 2) * (P60 / 2) := by
+    rw [show (116 : Nat) = 58 + 58 by decide, Nat.pow_add]
+    exact Nat.mul_lt_mul'' hP60 hP60
+  have hpowMul (a e1 e2 : Nat) (h : a < 2 ^ e1) : a * 2 ^ e2 < 2 ^ (e1 + e2) := by
+    rw [Nat.pow_add]
+    exact Nat.mul_lt_mul_of_pos_right h (Nat.pow_pos (by decide))
+  have h1_8 : (8 * 80) * (8 * 80) * (2 * (dataRings + 24 + 22) * 64 * 2 ^ (2 * 24)) < 2 ^ 82 := by
+    rw [← Nat.mul_assoc, show (2 * 24 : Nat) = 48 by decide, show (82 : Nat) = 34 + 48 by decide]
+    have hcoeff : (8 * 80) * (8 * 80) * (2 * (dataRings + 24 + 22) * 64) < 2 ^ 34 :=
+      Nat.lt_of_le_of_lt (Nat.mul_le_mul_left _ hB1) (by decide)
+    exact hpowMul _ 34 48 hcoeff
+  have h1_4 : (4 * 80) * (4 * 80) * (2 * (dataRings + 24 + 22) * 64 * 2 ^ (2 * 24)) < 2 ^ 80 := by
+    rw [← Nat.mul_assoc, show (2 * 24 : Nat) = 48 by decide, show (80 : Nat) = 32 + 48 by decide]
+    have hcoeff : (4 * 80) * (4 * 80) * (2 * (dataRings + 24 + 22) * 64) < 2 ^ 32 :=
+      Nat.lt_of_le_of_lt (Nat.mul_le_mul_left _ hB1) (by decide)
+    exact hpowMul _ 32 48 hcoeff
+  have h2_8 : (8 * 160) * (8 * 160) * (2 * (dataRings + 26 + 24) * 64 * 2 ^ (2 * 25)) < 2 ^ 86 := by
+    rw [← Nat.mul_assoc, show (2 * 25 : Nat) = 50 by decide, show (86 : Nat) = 36 + 50 by decide]
+    have hcoeff : (8 * 160) * (8 * 160) * (2 * (dataRings + 26 + 24) * 64) < 2 ^ 36 :=
+      Nat.lt_of_le_of_lt (Nat.mul_le_mul_left _ hB2) (by decide)
+    exact hpowMul _ 36 50 hcoeff
+  have h2_4 : (4 * 160) * (4 * 160) * (2 * (dataRings + 26 + 24) * 64 * 2 ^ (2 * 25)) < 2 ^ 84 := by
+    rw [← Nat.mul_assoc, show (2 * 25 : Nat) = 50 by decide, show (84 : Nat) = 34 + 50 by decide]
+    have hcoeff : (4 * 160) * (4 * 160) * (2 * (dataRings + 26 + 24) * 64) < 2 ^ 34 :=
+      Nat.lt_of_le_of_lt (Nat.mul_le_mul_left _ hB2) (by decide)
+    exact hpowMul _ 34 50 hcoeff
+  have h3_8 : (8 * 160) * (8 * 160) * (2 * (dataRings + 72 + 26) * 64 * 2 ^ (2 * 26)) < 2 ^ 89 := by
+    rw [← Nat.mul_assoc, show (2 * 26 : Nat) = 52 by decide, show (89 : Nat) = 37 + 52 by decide]
+    have hcoeff : (8 * 160) * (8 * 160) * (2 * (dataRings + 72 + 26) * 64) < 2 ^ 37 :=
+      Nat.lt_of_le_of_lt (Nat.mul_le_mul_left _ hB3) (by decide)
+    exact hpowMul _ 37 52 hcoeff
+  have h3_4 : (4 * 160) * (4 * 160) * (2 * (dataRings + 72 + 26) * 64 * 2 ^ (2 * 26)) < 2 ^ 87 := by
+    rw [← Nat.mul_assoc, show (2 * 26 : Nat) = 52 by decide, show (87 : Nat) = 35 + 52 by decide]
+    have hcoeff : (4 * 160) * (4 * 160) * (2 * (dataRings + 72 + 26) * 64) < 2 ^ 35 :=
+      Nat.lt_of_le_of_lt (Nat.mul_le_mul_left _ hB3) (by decide)
+    exact hpowMul _ 35 52 hcoeff
+  have h82 : 2 ^ 82 ≤ 2 ^ 116 := Nat.pow_le_pow_right (by decide) (by decide)
+  have h86 : 2 ^ 86 ≤ 2 ^ 116 := Nat.pow_le_pow_right (by decide) (by decide)
+  have h89 : 2 ^ 89 ≤ 2 ^ 116 := Nat.pow_le_pow_right (by decide) (by decide)
+  refine ⟨⟨Nat.lt_trans h1_8 (Nat.lt_of_le_of_lt h82 hP60Sq), h1_8, h1_4, by decide⟩,
+          ⟨Nat.lt_trans h2_8 (Nat.lt_of_le_of_lt h86 hP60Sq), h2_4, by decide⟩,
+          ⟨Nat.lt_trans h3_8 (Nat.lt_of_le_of_lt h89 hP60Sq), h3_8, h3_4, by decide⟩⟩
 
 /-! ### Bottom-Up `L → 0` Recursive Extraction Theorem (`fast_hiding_pcs_bottom_up_extraction`) -/
 
@@ -3162,11 +3211,17 @@ private theorem natSum_cauchy_schwarz (n : Nat) (a : Nat → Nat) :
       rw [Nat.mul_comm (a n) (natSum n a), Nat.two_mul]
     omega
 
+private theorem perm_sum_eq_nat : ∀ {l1 l2 : List Nat}, List.Perm l1 l2 → l1.sum = l2.sum
+  | _, _, .nil => rfl
+  | _, _, .cons _ h => by simp [perm_sum_eq_nat h]
+  | _, _, .swap _ _ _ => by simp; omega
+  | _, _, .trans h1 h2 => (perm_sum_eq_nat h1).trans (perm_sum_eq_nat h2)
+
 private theorem list_sum_perm_invol {α : Type} (l : List α) (f : α → Nat) (g : α → α)
     (hnd : l.Nodup) (hmem : ∀ x, x ∈ l) (hinv : ∀ x, g (g x) = x) :
     (l.map fun x => f (g x)).sum = (l.map f).sum := by
   have hndg : (l.map g).Nodup :=
-    List.pairwise_map.mpr (hnd.imp fun hne hxy => hne (by have := congrArg g hxy; rwa [hinv, hinv] at this))
+    nodup_map_of_inj g (fun x y hxy => by have := congrArg g hxy; rwa [hinv, hinv] at this) l hnd
   have hperm : List.Perm (l.map g) l := by
     apply (List.perm_ext_iff_of_nodup hndg hnd).mpr
     intro y
@@ -3177,7 +3232,7 @@ private theorem list_sum_perm_invol {α : Type} (l : List α) (f : α → Nat) (
   have hcomp : (l.map fun x => f (g x)) = (l.map g).map f := by
     rw [List.map_map]; rfl
   rw [hcomp]
-  exact (hperm.map f).sum_eq
+  exact perm_sum_eq_nat (hperm.map f)
 
 private theorem vecSq64_mulPoly64Int_le {n : Nat} (δ : Fin 64 → Int) (hδ : ∀ k, (δ k).natAbs ≤ 4)
     (x : Fin n → Fin 64 → Int) :

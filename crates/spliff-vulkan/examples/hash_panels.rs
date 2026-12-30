@@ -15,7 +15,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let w = batch(hash, n, false)?;
         let t = &w.srel.tables[0];
         let input = w.streams()[0];
-        let privacy = PrivacyMode::ZkConstantTime;
+        let privacy = PrivacyMode::default();
         let seed = w.srel.vk_digest();
         println!(
             "{hash:?} table={} wires={} ops={} nonlinear={}",

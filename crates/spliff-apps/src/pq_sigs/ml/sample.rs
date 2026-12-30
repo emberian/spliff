@@ -12,7 +12,7 @@ const AFTER: u32 = BEFORE + STATE;
 const BYTE: u32 = AFTER + STATE;
 const DELTA: u32 = BYTE + 8;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, zeroize::Zeroize)]
 struct Prefix {
     n: usize,
     bytes: [u8; TAU],
@@ -33,11 +33,13 @@ impl Prefix {
         (self, delta)
     }
 }
+#[derive(zeroize::Zeroize)]
 struct Draw {
     before: Prefix,
     byte: u8,
 }
 
+#[derive(zeroize::Zeroize)]
 pub(super) struct Sample {
     draws: Vec<Draw>,
     choices: [u8; TAU],
@@ -210,13 +212,18 @@ pub(super) fn attach(
     ntt: u16,
     links: &mut Vec<WireLink>,
 ) {
+    let uniform = params.iter().all(|rec| rec.blocks == params[0].blocks);
     let mut offsets = vec![0usize];
     for rec in params.iter() {
         offsets.push(offsets.last().unwrap() + rec.trials() as usize);
     }
     let r = records.clone();
     let trial = w.table(draw_spec(), *offsets.last().unwrap(), move |i, row| {
-        let index = offsets.partition_point(|&start| start <= i) - 1;
+        let index = if uniform {
+            i / offsets[1]
+        } else {
+            offsets.partition_point(|&start| start <= i) - 1
+        };
         let draw = &r[index].sample.draws[i - offsets[index]];
         let (after, delta) = draw.before.step(draw.byte);
         draw.before.write(row);
@@ -228,7 +235,6 @@ pub(super) fn attach(
     let shuffle = w.table(shuffle_spec(), params.len(), move |i, row| {
         write_shuffle(row, &r[i].sample, &r[i].polys[4])
     });
-    let uniform = params.iter().all(|rec| rec.blocks == params[0].blocks);
     let first_link = links.len();
     let mut start = 0u32;
     for (i, rec) in params.iter().enumerate() {

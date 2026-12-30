@@ -11,7 +11,7 @@ pub mod hiding;
 pub mod hop;
 pub mod links;
 pub mod pcs;
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(feature = "std", not(target_family = "wasm")))]
 mod prepared;
 pub mod range;
 pub mod relation;
@@ -62,7 +62,7 @@ pub struct VerifierKey {
     #[cfg(not(feature = "std"))]
     pcs_key_cell: LazyKey<pcs::PcsKey>,
     #[cfg(feature = "std")]
-    pub(crate) b4_coefficients: std::sync::RwLock<alloc::vec::Vec<spliff_core::B4Ring>>,
+    pub(crate) b4_coefficients: std::sync::RwLock<std::sync::Arc<alloc::vec::Vec<spliff_core::B4Ring>>>,
     #[cfg(not(feature = "std"))]
     pub(crate) b4_coefficients: core::cell::RefCell<alloc::vec::Vec<spliff_core::B4Ring>>,
     binding: Option<cascade::FoldBinding>,
@@ -86,7 +86,7 @@ impl VerifierKey {
             #[cfg(not(feature = "std"))]
             pcs_key_cell: LazyKey::new(),
             #[cfg(feature = "std")]
-            b4_coefficients: std::sync::RwLock::new(alloc::vec::Vec::new()),
+            b4_coefficients: Default::default(),
             #[cfg(not(feature = "std"))]
             b4_coefficients: core::cell::RefCell::new(alloc::vec::Vec::new()),
             binding: None,
@@ -189,26 +189,18 @@ impl VerifierKey {
         check().is_some()
     }
 
-    /// Whether this receipt's format masks every prover message outside the
-    /// terminal opening with committed randomness. The terminal profile tag
-    /// describes only the last opening and says nothing about this.
+    /// Classifies the header of a current-format receipt. Direct and folded
+    /// receipts (columns 1, 3 and 5) use committed masks, including links.
+    /// Replay receipts expose a digest of unblinded witness images.
     ///
-    /// True for direct receipts (`columns = 1`), with or without a link
-    /// protocol: the link transcript of a direct receipt is sent under pads
-    /// committed by the same root (`small_links`). False for the rest:
-    /// * folded receipts (`columns = 3, 5`) carry deterministic tree
-    ///   commitments to the witness images and unmasked sumcheck values,
-    ///   and for a linked relation the clear link transcript,
-    /// * replay receipts carry a hash of unblinded witness images.
-    ///
-    /// A candidate witness can be checked against any receipt for which this
-    /// is false. This reads the header only and does not verify the receipt.
+    /// Historical folded receipts used the same tags. Use [Self::verify_hiding]
+    /// to check the transcript domain, proof and terminal profile.
     pub fn masks_transcript(&self, proof: &[u8]) -> bool {
         let tag = proof
             .strip_prefix(spliff_core::PROOF_MAGIC)
             .and_then(|body| body.get(65));
         // The header stores `columns + 1` for every non-replay format.
-        matches!(tag, Some(2))
+        matches!(tag, Some(2 | 4 | 6))
     }
 
     /// Accept only a valid receipt whose format masks its transcript, under
@@ -218,8 +210,8 @@ impl VerifierKey {
         self.masks_transcript(proof) && self.verify_with_profile(statement, proof, profile)
     }
 
-    /// Verify a receipt with any supported terminal profile. For a fixed
-    /// application policy use [Self::verify_with_profile].
+    /// Verify a receipt with any ordinary terminal profile. Three-party
+    /// receipts require [Self::verify_co_spliff] or [Self::verify_with_profile].
     pub fn verify(&self, statement_bytes: &[u8], proof_bytes: &[u8]) -> bool {
         if let Some(binding) = &self.binding {
             return self.verify_folded(statement_bytes, proof_bytes, binding);
@@ -228,9 +220,12 @@ impl VerifierKey {
             .is_some()
     }
 
-    /// Single-table unlinked verification entry point (for `< 48 KiB` single-table Wasm builds;
-    /// shares 100% of direct + folded logic while dead-code-eliminating multi-table link sumchecks).
+    /// Single-table verification without a replay binding or link sumchecks.
+    /// This specialization lets Wasm builds omit the link protocol.
     pub fn verify_single_table(&self, statement_bytes: &[u8], proof_bytes: &[u8]) -> bool {
+        if self.binding.is_some() || self.srel.tables.len() != 1 {
+            return false;
+        }
         self.check_inner::<false, false>(statement_bytes, proof_bytes, None)
             .is_some()
     }
@@ -305,7 +300,7 @@ impl VerifierKey {
             return if WITH_LINKS {
                 folded::verify_inner::<true>(self, statement, &p, summary)
             } else {
-                folded::verify_single_table(self, statement, &p)
+                folded::verify_inner::<false>(self, statement, &p, summary)
             };
         }
         if self.srel.has_uniform_columns() {

@@ -32,8 +32,8 @@ fn image(domain: &str, block: &[u8; 64]) -> [u8; 32] {
 }
 
 impl Note {
-    fn block(&self) -> [u8; 64] {
-        let mut block = [0; 64];
+    fn block(&self) -> Zeroizing<[u8; 64]> {
+        let mut block = Zeroizing::new([0; 64]);
         block[..32].copy_from_slice(&self.blinding);
         block[32..40].copy_from_slice(&self.value.to_le_bytes());
         block
@@ -49,8 +49,17 @@ impl Note {
 }
 
 impl ShieldedTransfer {
-    fn notes(&self) -> [Note; 3] {
-        [self.spent, self.payment, self.change]
+    fn notes(&self) -> [&Note; 3] {
+        [&self.spent, &self.payment, &self.change]
+    }
+}
+
+impl Drop for ShieldedTransfer {
+    fn drop(&mut self) {
+        for note in [&mut self.spent, &mut self.payment, &mut self.change] {
+            note.blinding.zeroize();
+            note.value.zeroize();
+        }
     }
 }
 
@@ -135,9 +144,11 @@ pub fn shielded_transfers_with_paths<const D: usize>(
         return Err("expected 1..=65536 shielded transfers and depth 0..=8".into());
     }
     let mut public = Vec::with_capacity(rows.len() * 128);
-    let mut seen = std::collections::HashSet::new();
-    let mut openings = Vec::with_capacity(rows.len());
-    for (transfer, path) in rows {
+    let mut seen = std::collections::HashSet::with_capacity(rows.len());
+    let width = (3 * WIDTH + 1 + D as u32 * LEVEL) as usize;
+    let words = width.div_ceil(64);
+    let mut openings = Zeroizing::new(vec![0; rows.len() * words]);
+    for ((transfer, path), data) in rows.iter().zip(openings.chunks_exact_mut(words)) {
         if transfer.payment.value.checked_add(transfer.change.value) != Some(transfer.spent.value) {
             return Err("expected a balanced u64 note split".into());
         }
@@ -146,41 +157,39 @@ pub fn shielded_transfers_with_paths<const D: usize>(
             return Err("repeated spent-note nullifier".into());
         }
         let mut anchor = transfer.spent.commitment();
-        let blocks = path.map(|(sibling, right)| {
-            let pair = if right {
-                [sibling, anchor]
-            } else {
-                [anchor, sibling]
-            };
+        let mut r = Row { data, pos: 0 };
+        for note in transfer.notes() {
+            r.bytes(&note.blinding);
+            r.put(note.value, 64);
+        }
+        r.put(u64::from((transfer.spent.value as u32) < transfer.payment.value as u32), 1);
+        for &(sibling, right) in path {
+            let mut pair = Zeroizing::new([anchor, sibling]);
+            let mask = 0u8.wrapping_sub(u8::from(right));
+            for i in 0..32 {
+                let diff = (anchor[i] ^ sibling[i]) & mask;
+                pair[0][i] ^= diff;
+                pair[1][i] ^= diff;
+            }
+            r.bytes(pair.as_flattened());
+            r.put(u64::from(right), 1);
             anchor = image(NODE, pair.as_flattened().try_into().unwrap());
-            (pair, right)
-        });
+        }
+        assert_eq!(r.pos, width);
         public.extend(anchor);
         public.extend(transfer.payment.commitment());
         public.extend(transfer.change.commitment());
         public.extend(nf);
-        openings.push((transfer, blocks));
     }
     let mut w = Witness::new("shielded-transfer", &[]);
     w.output_table(
         relation(D as u32),
-        openings.len(),
+        rows.len(),
         Some(public),
         1,
         move |i, r| {
-            let (transfer, blocks) = &openings[i];
-            for note in transfer.notes() {
-                r.bytes(&note.blinding);
-                r.put(note.value, 64);
-            }
-            r.put(
-                u64::from((transfer.spent.value as u32) < transfer.payment.value as u32),
-                1,
-            );
-            for (pair, right) in blocks {
-                r.bytes(pair.as_flattened());
-                r.put(u64::from(*right), 1);
-            }
+            r.data.copy_from_slice(&openings[i * words..][..words]);
+            r.pos = width;
         },
     );
     Ok(w)

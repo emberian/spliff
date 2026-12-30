@@ -1,5 +1,5 @@
 use super::*;
-use spliff_core::{field::signed60, srel::SparseRow, BitSliceOp::*, P60};
+use spliff_core::{srel::SparseRow, BitSliceOp::*};
 
 struct Rows(u64);
 impl TableInputStream for Rows {
@@ -81,6 +81,63 @@ fn plan_checks_addresses_and_only_skips_public_zeros() {
     assert_eq!(p.data[..8], [u32::MAX; 8]);
     spec.forward_schedule.push(Not { dst: 65536, a: 0 });
     assert!(Plan::new(&spec, 1, 128, ZkConstantTime).is_err());
+    spec.forward_schedule.pop();
+    for op in [Not { dst: 2, a: 0 }, Not { dst: 13, a: 14 }] {
+        spec.forward_schedule.push(op);
+        assert!(Plan::new(&spec, 1, 128, ZkConstantTime).is_err());
+        spec.forward_schedule.pop();
+    }
+}
+
+#[test]
+fn selector_checks_cover_whole_rows_in_both_modes() {
+    use PrivacyMode::*;
+    let mut spec = relation(9000);
+    let chunk = spliff_core::OneHotChunkSpec {
+        base_wire: 255,
+        log_width: 13,
+    };
+    spec.onehot_chunks.push(chunk);
+    let dense = Plan::new(&spec, 2, 128, ZkConstantTime).unwrap();
+    let sparse = Plan::new(&spec, 2, 128, ZkStructuralZeroSkip).unwrap();
+    assert_eq!(dense.active_rings, dense.words / 8);
+    assert_eq!(dense.hot_count, 0);
+    assert!(sparse.hot_count > 2);
+    for plan in [&dense, &sparse] {
+        assert_eq!(plan.checks, 1);
+        assert_eq!(&plan.data[plan.data.len() - 3..], &[255, 8192, 8192]);
+    }
+    let mut resident = Plan::build(&spec, 1, 128, Work::Resident).unwrap();
+    resident
+        .check_selectors(&[chunk], &[(0, chunk, 8000), (0, chunk, 8100)], 0)
+        .unwrap();
+    assert_eq!(&resident.data[resident.data.len() - 3..], &[255, 8192, 8000]);
+    let trace = Plan::build(&spec, 2, 128, Work::Trace).unwrap();
+    assert_eq!((trace.hot_count, trace.pairs, trace.vwords), (0, 0, 0));
+    assert_eq!(trace.data.len(), trace.pair_offset as usize);
+    spec.onehot_chunks[0].log_width = 32;
+    assert!(Plan::new(&spec, 1, 128, ZkConstantTime).is_err());
+}
+
+#[test]
+fn public_planes_overwrite_padding_and_partial_words() {
+    for (n, bits) in [(0usize, 33usize), (1, 1), (31, 65), (32, 32), (67, 127)] {
+        let pitch = bits.div_ceil(32);
+        let stride = n.div_ceil(32);
+        let rows: Vec<_> = (0..n * pitch)
+            .map(|i| (i as u32).wrapping_mul(0x9e3779b9))
+            .collect();
+        let mut actual = vec![u32::MAX; bits * stride];
+        spliff_cpu::panel::pack_public_planes(&rows, n, bits, &mut actual);
+        let mut expected = vec![0; bits * stride];
+        for r in 0..n {
+            for b in 0..bits {
+                let bit = (rows[r * pitch + b / 32] >> (b % 32)) & 1;
+                expected[b * stride + r / 32] |= bit << (r % 32);
+            }
+        }
+        assert_eq!(actual, expected);
+    }
 }
 
 #[test]
@@ -465,12 +522,7 @@ fn composite_resident_sessions() {
         .resident_fold(s, &fl, &inputs, &w.statement, mode)
         .unwrap();
     drop(pm60);
-    let pole = spliff_core::E4([3, 7, 11, 13]);
-    let mut tree = fleet
-        .b4_range_tree(&vec![0; 65536], 32768, &vec![1; 32768], pole)
-        .unwrap();
-    tree.layer(0).unwrap();
-    assert_eq!(tree.pairs().unwrap().len(), 1);
+
 }
 
 #[cfg(feature = "spliff-apps")]
@@ -481,7 +533,7 @@ fn standalone_b4_parity() {
     use spliff_core::{SpliffProof, TerminalProfile};
     use spliff_verify::VerifierKey;
     // Nine panels exercise nonzero row padding, seven absent panels,
-    // 256-bit per-row alignment and the full 1024 x 1024 projection.
+    // 256-bit per-row alignment and the full 1024-column projection.
     let w = batch(Hash::Sha256, 8193, false).unwrap();
     let vk = VerifierKey::from_srel(w.srel.clone());
     let run = |engine: &dyn FusedTableEngine| {
@@ -506,7 +558,7 @@ fn standalone_b4_parity() {
     assert_eq!(actual.sumcheck_rounds, expected.sumcheck_rounds);
     assert_eq!(actual.columns, expected.columns);
     // A resident session returns both 64-bit Y and all the B4 images.
-    let bytes = 1024 * (1024 * 8 + spliff_core::b4::IMAGE * 4);
+    let bytes = 1024 * (spliff_prover::stage1::BIN1_R * 8 + spliff_core::b4::IMAGE * 4);
     assert!(gpu.last_times().download_bytes >= bytes as u64);
     let (l, shape) = spliff_verify::b4_folded::layout(&vk.srel, 8193, &w.statement).unwrap();
     let fl = spliff_prover::stage1::FoldedLayout::for_schedule(&vk.srel, &l, Some(&shape))
@@ -629,6 +681,29 @@ fn pointer_gather_parity() {
         assert!(got.folded_b4_cm == want.folded_b4_cm);
         assert!(got.folded_z == want.folded_z);
         assert_eq!(got.panel_commitments_digest, want.panel_commitments_digest);
+    }
+}
+
+#[test]
+#[ignore = "requires a CUDA sm_86 driver and compiled PTX"]
+fn replay_rejects_empty_and_split_multi_hot_rows() {
+    let engine = CudaAmpereEngine::try_new().unwrap();
+    let mut spec = relation(9000);
+    spec.onehot_chunks.push(spliff_core::OneHotChunkSpec {
+        base_wire: 255,
+        log_width: 13,
+    });
+    for len in 0..=2 {
+        for mode in [PrivacyMode::ZkConstantTime, PrivacyMode::ZkStructuralZeroSkip] {
+            let result = engine.try_prove_table(0, &spec, &Rows(33), &[9; 32], mode);
+            assert_eq!(result.is_ok(), len == 1);
+        }
+        if len < 2 {
+            spec.forward_schedule.push(Not {
+                dst: [255, 8446][len],
+                a: 0,
+            });
+        }
     }
 }
 
@@ -788,83 +863,3 @@ fn resident_parity() {
     assert_eq!(engine.last_times().download_bytes, expected + 2 * 128 * 8);
 }
 
-#[test]
-#[ignore = "requires sm_86 CUDA and freshly compiled PTX"]
-fn range_tree_parity() {
-    use spliff_core::E4;
-    use spliff_verify::b4_folded::{interpolate, join, mix};
-    use spliff_verify::tensor_bin1::eq_e4;
-    let gpu = CudaAmpereEngine::try_new().unwrap();
-    let start = 32768;
-    let digits: Vec<_> = (0..2 * start)
-        .map(|i| ((i * 11 % start) as i32 - 16384) as i16)
-        .collect();
-    let counts = vec![1; start];
-    let pole = E4([P60 - 1, 987655433, P60 - 9, 245322422334]);
-    let m = E4([P60 - 3, 7, 454321678, 987654321]);
-    let mut tree = gpu.b4_range_tree(&digits, start, &counts, pole).unwrap();
-    let leaves: Vec<_> = digits
-        .iter()
-        .enumerate()
-        .map(|(i, &v)| {
-            let (num, d) = if i < start {
-                (1, v as i128)
-            } else {
-                (-1, (i - start) as i128 - 16384)
-            };
-            [
-                E4::from_scalar(signed60(num)),
-                pole.add(E4::from_scalar(signed60(d))),
-            ]
-        })
-        .collect();
-    let mut levels = vec![leaves];
-    while levels.last().unwrap().len() > 2 {
-        let parents = levels
-            .last()
-            .unwrap()
-            .chunks_exact(2)
-            .map(|b| join(b[0], b[1]))
-            .collect();
-        levels.push(parents);
-    }
-    for (depth, mut layer) in levels.into_iter().rev().enumerate() {
-        tree.layer(depth).unwrap();
-        let mut round = 0;
-        while layer.len() > 1024 {
-            let n = layer.len() / 4;
-            let bits = n.ilog2() as usize;
-            let lo = eq_e4(&vec![pole; bits / 2]);
-            let hi = eq_e4(&vec![m; bits - bits / 2]);
-            for swap in [false, true] {
-                let mut expected = [E4::ZERO; 2];
-                for (i, a) in layer.chunks_exact(4).enumerate() {
-                    let w = lo[i % lo.len()].mul(hi[i / lo.len()]);
-                    let dx =
-                        |idx: usize| [a[idx + 2][0].sub(a[idx][0]), a[idx + 2][1].sub(a[idx][1])];
-                    let j = 2 * usize::from(swap);
-                    let terms = [join(a[j], a[j + 1]), join(dx(0), dx(1))];
-                    for k in 0..2 {
-                        expected[k] = expected[k].add(w.mul(mix(terms[k], m)));
-                    }
-                }
-                assert_eq!(
-                    tree.quadratic(&lo, &hi, m, swap).unwrap(),
-                    expected,
-                    "depth {depth} round {round} swap {swap}"
-                );
-            }
-            let x = m.add(E4::from_scalar(round));
-            tree.bind(x).unwrap();
-            layer = layer
-                .chunks_exact(4)
-                .flat_map(|p| [interpolate(p[0], p[2], x), interpolate(p[1], p[3], x)])
-                .collect();
-            round += 1;
-        }
-        let tail = tree.pairs().unwrap();
-        for (i, (a, b)) in tail.as_flattened().iter().zip(&layer).enumerate() {
-            assert_eq!(a, b, "depth {depth} tail {i}");
-        }
-    }
-}

@@ -56,6 +56,13 @@ impl Data {
     fn at(&self, i: usize) -> Decoded {
         self.rom[self.trace.pc[i] as usize]
     }
+    fn writeback(&self, i: usize) -> u64 {
+        if self.at(i).rd == 0 {
+            0
+        } else {
+            self.trace.operands[i][3]
+        }
+    }
     fn next(&self, i: usize) -> u64 {
         self.trace
             .pc
@@ -225,7 +232,7 @@ impl Layout {
         out.bits(self.pc_bits.into(), |i| rows.next(i));
         out.bits(self.time.into(), |i| i as u64);
         out.bits(6, |i| 1 + 2 * rows.at(i).rd as u64);
-        out.bits(64, |i| tr.operands[i][2].wrapping_add(tr.delta[i]));
+        out.bits(64, |i| rows.writeback(i));
     }
 
     pub fn install(
@@ -258,7 +265,7 @@ impl Layout {
         let bytes = kernel::byte_ops(w, &data, self.time);
         // The route carries only indices. The address equation enforces
         // the subword lane, and every opcode must match the fetched tag.
-        let mut groups = BTreeMap::<(u32, u8), Vec<(u32, usize)>>::new();
+        let mut groups = BTreeMap::<(u32, u8), Vec<(u32, u32)>>::new();
         let mut mem = 0;
         let mut pair = 0;
         for i in 0..n {
@@ -283,7 +290,7 @@ impl Layout {
             groups
                 .entry((tag, offset))
                 .or_default()
-                .push((i as u32, aux));
+                .push((i as u32, aux as u32));
         }
         assert_eq!((mem, pair), (data.trace.mem.len(), data.trace.pairs.len()));
         for ((tag, offset), rows) in groups {
@@ -291,9 +298,7 @@ impl Layout {
         }
 
         let id = w.srel.tables.len() as u16;
-        let mut exit = table("exit", 0);
-        exit.public_ties = 328 * 8;
-        exit.num_wires += exit.public_ties;
+        let mut exit = public_table("exit", 328 * 8, 0);
         for (i, chunk) in blake3::hash(code).as_bytes().chunks_exact(8).enumerate() {
             equal(
                 &mut exit,

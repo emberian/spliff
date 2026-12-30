@@ -3,6 +3,30 @@ use super::*;
 
 const COLS: usize = 8;
 
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+use crate::binary::projection_counts_neon as counts;
+
+#[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+#[inline(always)]
+fn counts(row: &[u64; COLS], live: u64, neg: u64) -> [i32; COLS] {
+    row.map(|word| ((word ^ neg) & live).count_ones() as i32)
+}
+
+#[inline(always)]
+fn totals(
+    words: &[[u64; COLS]],
+    masks: &[[u64; 2]],
+    count: impl Fn(&[u64; COLS], u64, u64) -> [i32; COLS],
+) -> [i32; COLS] {
+    let mut dots = [0; COLS];
+    for (&[live, neg], row) in masks.iter().zip(words) {
+        for (dot, v) in dots.iter_mut().zip(count(row, live, neg)) {
+            *dot += v;
+        }
+    }
+    dots
+}
+
 struct Masks {
     // [nonzero, negative] for each word, in tensor row order.
     words: Vec<[u64; 2]>,
@@ -12,6 +36,24 @@ struct Masks {
 
 impl Masks {
     fn new(j: &TensorBin1) -> Self {
+        if j.l3 < 6 {
+            let words =
+                j.b3.chunks_exact(1 << j.l3)
+                    .map(|row| {
+                        let mut live = 0u64;
+                        let mut neg = 0u64;
+                        for (i, &v) in row.iter().enumerate() {
+                            live |= u64::from(v != 0) << i;
+                            neg |= u64::from(v < 0) << i;
+                        }
+                        [live, neg]
+                    })
+                    .collect();
+            return Self {
+                words,
+                negatives: Vec::new(),
+            };
+        }
         let mut words = bin1_masks(j);
         let mut negatives = Vec::with_capacity(words.len() + 1);
         let mut count = 0;
@@ -24,6 +66,39 @@ impl Masks {
         Self { words, negatives }
     }
 
+    // A word spans several outer signs. Assemble the public masks once
+    // for all eight columns, including columns whose word is zero.
+    #[inline(always)]
+    fn short_span(
+        &self,
+        j: &TensorBin1,
+        base: u64,
+        row: &[u64; COLS],
+        sums: &mut [[i64; COLS]],
+        count: impl Fn(&[[u64; COLS]], &[[u64; 2]]) -> [i32; COLS],
+    ) {
+        for (r, (sum, &[active, minus])) in sums.iter_mut().zip(&self.words).enumerate() {
+            let mut live = 0u64;
+            let mut neg = 0u64;
+            for shift in (0..64).step_by(1 << j.l3) {
+                let x = base as usize + shift;
+                let hi = x >> (j.l2 + j.l3);
+                let mid = (x >> j.l3) & ((1 << j.l2) - 1);
+                let sign = j.s1[(r << j.l1) + hi] * j.s2[(r << j.l2) + mid];
+                if sign != 0 {
+                    live |= active << shift;
+                    let negative = if sign < 0 { active ^ minus } else { minus };
+                    neg |= negative << shift;
+                }
+            }
+            let bias = neg.count_ones() as i32;
+            let dots = count(core::slice::from_ref(row), &[[live, neg]]);
+            for (dst, v) in sum.iter_mut().zip(dots) {
+                *dst += i64::from(v - bias);
+            }
+        }
+    }
+
     // One b3 interval, transposed to make the eight popcounts independent.
     #[inline(always)]
     fn accumulate(
@@ -32,7 +107,11 @@ impl Masks {
         base: u64,
         words: &[[u64; COLS]],
         sums: &mut [[i64; COLS]],
+        count: impl Fn(&[[u64; COLS]], &[[u64; 2]]) -> [i32; COLS],
     ) {
+        if j.l3 < 6 {
+            return self.short_span(j, base, &words[0], sums, count);
+        }
         let i1 = (base >> (j.l2 + j.l3)) as usize;
         let i2 = (base >> j.l3) as usize & ((1 << j.l2) - 1);
         let i3 = base as usize & ((1 << j.l3) - 1);
@@ -43,16 +122,27 @@ impl Masks {
             }
             let start = ((r << j.l3) + i3) / 64;
             let end = start + words.len();
-            let mut dots = [self.negatives[start] - self.negatives[end]; COLS];
-            for (&[live, neg], row) in self.words[start..end].iter().zip(words) {
-                for a in 0..COLS {
-                    dots[a] += ((row[a] ^ neg) & live).count_ones() as i32;
-                }
-            }
+            let bias = self.negatives[end] - self.negatives[start];
+            let dots = count(words, &self.words[start..end]);
             for (dst, d) in sum.iter_mut().zip(dots) {
-                *dst += i64::from(sign) * i64::from(d);
+                *dst += i64::from(sign) * i64::from(d - bias);
             }
         }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn avx2(
+        &self,
+        j: &TensorBin1,
+        base: u64,
+        words: &[[u64; COLS]],
+        sums: &mut [[i64; COLS]],
+    ) {
+        self.accumulate(j, base, words, sums, |rows, masks| {
+            // SAFETY: this kernel requires AVX2.
+            unsafe { crate::binary::projection_counts_avx2(rows, masks) }
+        });
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -64,7 +154,11 @@ impl Masks {
         words: &[[u64; COLS]],
         sums: &mut [[i64; COLS]],
     ) {
-        self.accumulate(j, base, words, sums);
+        self.accumulate(j, base, words, sums, |rows, masks| {
+            totals(rows, masks, |row, live, neg| {
+                row.map(|word| std::arch::x86_64::_popcnt64(((word ^ neg) & live) as i64))
+            })
+        });
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -76,7 +170,12 @@ impl Masks {
         words: &[[u64; COLS]],
         sums: &mut [[i64; COLS]],
     ) {
-        self.accumulate(j, base, words, sums);
+        self.accumulate(j, base, words, sums, |rows, masks| {
+            totals(rows, masks, |row, live, neg| {
+                // SAFETY: this kernel requires the same two CPU features.
+                unsafe { crate::binary::projection_counts(row, live, neg) }
+            })
+        });
     }
 
     fn span(&self, j: &TensorBin1, base: u64, words: &[[u64; COLS]], sums: &mut [[i64; COLS]]) {
@@ -88,11 +187,16 @@ impl Masks {
             {
                 return self.vector(j, base, words, sums);
             }
+            if std::is_x86_feature_detected!("avx2") {
+                return self.avx2(j, base, words, sums);
+            }
             if std::is_x86_feature_detected!("popcnt") {
                 return self.popcnt(j, base, words, sums);
             }
         }
-        self.accumulate(j, base, words, sums);
+        self.accumulate(j, base, words, sums, |rows, masks| {
+            totals(rows, masks, counts)
+        });
     }
 }
 
@@ -106,7 +210,7 @@ impl PackedWitness<'_> {
             .try_for_each(|(tile, dst)| {
                 let cols = dst.len() / BIN1_R;
                 let mut sums = vec![[0i64; COLS]; BIN1_R];
-                let mut words = vec![[0; COLS]; (n3 / 64).max(1)];
+                let mut words = Zeroizing::new(vec![[0; COLS]; (n3 / 64).max(1)]);
                 for t in 0..self.tables.len() {
                     let wr = self.fl.w_rings[t];
                     for p in 0..self.fl.p_cnt[t] {
@@ -122,21 +226,7 @@ impl PackedWitness<'_> {
                                     row[a] = word;
                                 }
                             }
-                            if n3 < 64 {
-                                // A single physical word crosses several outer signs.
-                                for (a, &word) in rows[0][..cols].iter().enumerate() {
-                                    let mut bits = word;
-                                    while bits != 0 {
-                                        let x = base + u64::from(bits.trailing_zeros());
-                                        for (r, sum) in sums.iter_mut().enumerate() {
-                                            sum[a] += i64::from(j_entry(j, r, x));
-                                        }
-                                        bits &= bits - 1;
-                                    }
-                                }
-                            } else {
-                                masks.span(j, base, rows, &mut sums);
-                            }
+                            masks.span(j, base, rows, &mut sums);
                             base += (span * 64) as u64;
                             first += span;
                         }

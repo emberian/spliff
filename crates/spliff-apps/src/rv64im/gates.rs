@@ -36,20 +36,6 @@ pub(super) fn equal(t: &mut TableSpec, x: &[u32], y: &[u32]) {
         }
     }
 }
-pub(super) fn decode_pointer(t: &mut TableSpec, chunks: &[OneHotChunkSpec], mut base: u32) {
-    for c in chunks {
-        for bit in 0..c.log_width {
-            linear(
-                t,
-                (0..1u32 << c.log_width)
-                    .filter(|v| (v >> bit) & 1 == 1)
-                    .map(|v| (c.base_wire + v, 1))
-                    .chain([(base, -1)]),
-            );
-            base += 1;
-        }
-    }
-}
 pub(super) fn and(t: &mut TableSpec, a: u32, b: u32) -> u32 {
     match (a, b) {
         (0, _) | (_, 0) => 0,

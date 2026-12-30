@@ -1,25 +1,16 @@
-//! Which receipt formats mask their transcript, and what `try_prove_hiding` refuses.
-//!
-//! `VerifierKey::masks_transcript` is the one predicate for "this format hides the
-//! witness". These tests pin each of its answers to an observation on real receipts.
-//! A change that randomizes another format changes the predicate, the gate in
-//! `try_prove_hiding` and the matching test here together.
+//! Transcript freshness and candidate-witness regressions for each receipt family.
 use spliff_core::{
     srel::{SparseRow, WireLink},
-    wire::TIES,
     BitSliceOp::*,
     HotwireLinkSpec, OneHotChunkSpec, PrivacyMode, ShoutRomSpec, SpliffProof, SrelBundle,
     TableSpec, TerminalProfile, E4,
 };
 use spliff_cpu::CpuEngine;
 use spliff_prover::{
-    folded::prove_folded_standalone, try_prove_hiding, try_prove_relation_with_profile,
-    ProveError, TableInputStream,
+    folded::prove_folded_standalone, prove_b4_standalone_with_engine, try_prove_hiding,
+    TableInputStream,
 };
-use spliff_verify::{
-    pcs::{E4Cursor, PCS_RANK},
-    VerifierKey,
-};
+use spliff_verify::{pcs::E4Cursor, VerifierKey};
 
 /// Wire 2 is the public bit `row & 1`, wire 3 a private bit of `secret`, wire 4 their AND.
 struct Witness {
@@ -109,110 +100,99 @@ fn direct_receipt_is_masked_and_fresh_for_the_same_witness() {
     }
 }
 
-#[test]
-fn hiding_refuses_the_folded_fallback() {
-    let s = and_relation();
-    let vk = VerifierKey::from_srel(s.clone());
+// A fresh proof of either candidate, including the correct one, must
+// miss every root and field message. This regression checks freshness.
+fn folded_candidates(columns: u8, profile: TerminalProfile) {
+    let vk = VerifierKey::from_srel(and_relation());
     let engine = CpuEngine::new();
-    let profile = TerminalProfile::default();
-    // 2,000 rows of 5 wires exceed the direct limit of 8,192 coordinates.
-    let n = 2000u64;
-    let stmt = vec![0xaa; n as usize / 8];
-    let stream = Witness {
-        rows: n,
-        secret: SECRET,
-    };
-    let refused = try_prove_hiding(
-        &engine,
-        &s,
-        &stmt,
-        &[&stream],
-        PrivacyMode::ZkConstantTime,
-        profile,
-    );
-    assert!(matches!(refused, Err(ProveError::NotHiding)));
-
-    let folded = try_prove_relation_with_profile(
-        &engine,
-        &s,
-        &stmt,
-        &[&stream],
-        PrivacyMode::ZkConstantTime,
-        profile,
-    )
-    .unwrap();
-    assert!(SpliffProof::from_bytes(&folded).unwrap().columns >= 3);
-    assert!(vk.verify(&stmt, &folded));
-    assert!(!vk.masks_transcript(&folded));
-    assert!(!vk.verify_hiding(&stmt, &folded, profile));
-}
-
-/// What `masks_transcript == false` means for a folded receipt: its first tree
-/// root is a public function of the witness, so whoever holds the receipt can
-/// test candidate witnesses against it with the prover's own code.
-#[test]
-fn folded_receipt_identifies_its_witness_among_candidates() {
-    let vk = VerifierKey::from_srel(and_relation());
-    let profile = TerminalProfile::ZeroAbortZk;
-    let n = 2000u64;
-    let stmt = vec![0xaa; n as usize / 8];
+    let stmt = [0b10];
     let prove = |secret| {
-        prove_folded_standalone(&vk, &stmt, &[&Witness { rows: n, secret }], profile).unwrap()
-    };
-    let first_root = |receipt: &[u8]| {
-        let p = SpliffProof::from_bytes(receipt).unwrap();
-        // A second terminal column, where the format has one, precedes the tree roots.
-        let start = if p.columns % 2 == 0 {
-            p.profile.rank() + 2 * TIES
+        let w = Witness { rows: 2, secret };
+        let receipt = if columns == 3 {
+            prove_folded_standalone(&vk, &stmt, &[&w], profile)
         } else {
-            0
-        };
-        p.cascade_commitments[start..start + PCS_RANK].to_vec()
+            prove_b4_standalone_with_engine(
+                &engine,
+                &vk,
+                &stmt,
+                &[&w],
+                PrivacyMode::ZkConstantTime,
+                profile,
+            )
+        }
+        .unwrap();
+        assert!(vk.verify_hiding(&stmt, &receipt, profile));
+        let p = SpliffProof::from_bytes(&receipt).unwrap();
+        assert_eq!(p.columns, columns);
+        p
     };
-    // Two witnesses for the same statement, differing in one private bit of one row in 64.
-    let candidates = [SECRET, SECRET ^ (1 << 17)];
-    let receipt = prove(candidates[1]);
-    assert!(vk.verify(&stmt, &receipt));
-    assert!(!vk.masks_transcript(&receipt));
-    let target = first_root(&receipt);
-    let matches: Vec<bool> = candidates
-        .iter()
-        .map(|&c| first_root(&prove(c)) == target)
-        .collect();
-    assert_eq!(matches, [false, true]);
+    let target = prove(SECRET);
+    assert!(!target.cascade_commitments.is_empty());
+    let messages = |p: &SpliffProof| {
+        let mut cursor = E4Cursor::new(&p.sumcheck_rounds);
+        let mut v: Vec<_> = (0..p.sumcheck_rounds.len() * 4)
+            .map(|_| cursor.next_e4().unwrap())
+            .collect();
+        while v.last() == Some(&E4::ZERO) {
+            v.pop();
+        }
+        v
+    };
+    let m = messages(&target);
+    assert!(!m.is_empty());
+    for candidate in [SECRET ^ 2, SECRET] {
+        let p = prove(candidate);
+        assert_ne!(p.root_commitment, target.root_commitment);
+        assert_eq!(
+            p.cascade_commitments.len(),
+            target.cascade_commitments.len()
+        );
+        for (i, (x, y)) in p
+            .cascade_commitments
+            .iter()
+            .zip(&target.cascade_commitments)
+            .enumerate()
+        {
+            assert_ne!(x, y, "root ring {i}");
+        }
+        let v = messages(&p);
+        assert_eq!(m.len(), v.len());
+        for (i, (x, y)) in v.iter().zip(&m).enumerate() {
+            assert_ne!(x, y, "field message {i}");
+        }
+    }
+    let mut bad = target;
+    let last = &mut bad.sumcheck_rounds.last_mut().unwrap().0 .0[0];
+    *last = spliff_core::field::add60(*last, 1);
+    assert!(!vk.verify_hiding(&stmt, &bad.to_bytes(), profile));
 }
 
-/// The root is not the only such value. Outside the terminal opening a
-/// folded receipt is a function of the witness: two receipts for one
-/// witness carry the same commitments and the same field messages (Gram
-/// sum, every round, every evaluation, the leaf partials), each of which
-/// can be recomputed for a candidate. Randomizing the roots alone would
-/// leave the messages recomputable at the receipt's own challenges. A
-/// hiding folded format turns both equalities below into inequalities of
-/// every root and every message.
 #[test]
-fn folded_transcript_is_a_function_of_the_witness() {
-    let vk = VerifierKey::from_srel(and_relation());
+fn folded_pm60_candidates() {
+    folded_candidates(3, TerminalProfile::ZeroAbortZk);
+}
+
+#[test]
+fn folded_b4_candidates() {
+    folded_candidates(5, TerminalProfile::StatisticalLhlZk);
+}
+
+#[test]
+fn folded_link_pads() {
+    let vk = VerifierKey::from_srel(lookup_relation());
     let profile = TerminalProfile::ZeroAbortZk;
-    let n = 2000u64;
-    let stmt = vec![0xaa; n as usize / 8];
-    let prove = |secret| {
-        let receipt =
-            prove_folded_standalone(&vk, &stmt, &[&Witness { rows: n, secret }], profile).unwrap();
-        assert!(vk.verify(&stmt, &receipt));
-        assert!(!vk.masks_transcript(&receipt));
-        SpliffProof::from_bytes(&receipt).unwrap()
+    let prove = || {
+        let bytes = prove_folded_standalone(&vk, &[], &[&Lookup(6)], profile).unwrap();
+        assert!(vk.verify_hiding(&[], &bytes, profile));
+        let p = SpliffProof::from_bytes(&bytes).unwrap();
+        assert_eq!(p.columns, 3);
+        p
     };
-    let (a, b) = (prove(SECRET), prove(SECRET));
-    assert!(a.columns >= 3 && !a.cascade_commitments.is_empty() && !a.sumcheck_rounds.is_empty());
-    assert_eq!(a.cascade_commitments, b.cascade_commitments);
-    assert_eq!(a.sumcheck_rounds, b.sumcheck_rounds);
-    // Only the terminal opening is fresh.
-    assert_ne!(a.root_commitment, b.root_commitment);
-    assert_ne!(a.rice_response, b.rice_response);
-    let other = prove(SECRET ^ (1 << 17));
-    assert_ne!(a.cascade_commitments, other.cascade_commitments);
-    assert_ne!(a.sumcheck_rounds[0], other.sumcheck_rounds[0]);
+    let mut a = prove();
+    let b = prove();
+    assert_ne!(a.sumcheck_rounds[0], b.sumcheck_rounds[0]);
+    a.sumcheck_rounds[0] = b.sumcheck_rounds[0];
+    assert!(!vk.verify_hiding(&[], &a.to_bytes(), profile));
 }
 
 /// One row reads a 16-entry ROM at a private two-digit address and
@@ -395,5 +375,6 @@ fn every_link_message_of_a_direct_receipt_is_bound() {
     let mut folded_header = spliff_core::PROOF_MAGIC.to_vec();
     folded_header.extend([0; 64]);
     folded_header.extend([TerminalProfile::default() as u8, 4]);
-    assert!(!vk.masks_transcript(&folded_header));
+    assert!(vk.masks_transcript(&folded_header));
+    assert!(!vk.verify_hiding(&[], &folded_header, TerminalProfile::default()));
 }

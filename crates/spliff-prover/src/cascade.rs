@@ -6,6 +6,7 @@ use crate::{
     terminal, FoldedTableState, ProveError,
 };
 use rayon::prelude::*;
+use zeroize::Zeroizing;
 use spliff_core::{b4, field::*, SpliffProof, TableFoldSummary};
 use spliff_verify::{
     cascade::{FoldBinding, COORDS, LEAF},
@@ -24,7 +25,7 @@ fn split(x: &mut Vec<i64>, values: impl Iterator<Item = i32>) {
 
 fn column_image(key: &[Ring60], x: &[i64]) -> Vec<Ring60> {
     let stride = key.len() / PM60_RANK;
-    let data: Vec<_> = x.chunks_exact(PM60_D).map(slots60).collect();
+    let data = Zeroizing::new(x.chunks_exact(PM60_D).map(slots60).collect::<Vec<_>>());
     key.chunks_exact(stride)
         .map(|row| inner60(&row[..LEAF], &data))
         .collect()
@@ -55,13 +56,13 @@ fn hop(key: &[Ring60], prefix: &mut blake3::Hasher, path: &mut Ring60, x: &[i64]
     prefix.update(digest.as_bytes());
     // One ring fold keeps the leaf inside the terminal width budget.
     let mut out = vec![0; COORDS];
-    let mut scratch = vec![0; COORDS];
+    let mut scratch = Zeroizing::new(vec![0; COORDS]);
     for src in x.chunks_exact(COORDS) {
         let mut seed = [0; 32];
         draws.fill(&mut seed);
         let unit = spliff_core::Transcript::draw_quinary_unit(&seed);
         terminal::shift(&mut scratch, src, &unit);
-        for (d, v) in out.iter_mut().zip(&scratch) {
+        for (d, v) in out.iter_mut().zip(scratch.iter()) {
             *d += v;
         }
     }
@@ -106,7 +107,7 @@ fn contract(
     vk: &VerifierKey,
     statement: &[u8],
     states: &[FoldedTableState],
-) -> Result<(FoldBinding, Vec<i64>), ProveError> {
+) -> Result<(FoldBinding, Zeroizing<Vec<i64>>), ProveError> {
     if states.len() != vk.srel.tables.len() || states.is_empty() || states.len() > u16::MAX as usize
     {
         return Err(ProveError::Layout);
@@ -118,11 +119,12 @@ fn contract(
         .update(&statement_digest)
         .update(&(states.len() as u64).to_le_bytes());
     let mut tables = Vec::new();
-    let mut x = Vec::new();
+    let mut x = Zeroizing::new(Vec::new());
     for (i, (t, st)) in vk.srel.tables.iter().zip(states).enumerate() {
         let w = t.num_wires as usize;
         let (pack, k) = b4::layout(w).ok_or(ProveError::Layout)?;
-        if st.table_idx as usize != i
+        if w < 2
+            || st.table_idx as usize != i
             || st.active_rows == 0
             || st.pack_rows as usize != pack
             || st.num_panels as u64 != st.active_rows.div_ceil((pack * k) as u64)
@@ -162,10 +164,11 @@ fn contract(
             split(&mut x, bridge.image.into_iter().map(|c| c as i32));
         }
     }
-    x.resize(x.len().next_multiple_of(COORDS), 0);
+    let padded = x.len().next_multiple_of(COORDS);
+    x.resize(padded, 0);
     let mut path = [0; PM60_D];
     if x.len() > COORDS {
-        x = hop(&vk.terminal_key_slots, &mut prefix, &mut path, &x);
+        x = Zeroizing::new(hop(&vk.terminal_key_slots, &mut prefix, &mut path, &x));
     }
     let image = column_image(&vk.terminal_key_slots, &x);
     Ok((
@@ -212,8 +215,7 @@ pub fn prove_folded_with_profile(
     let (binding, mut x) = contract(vk, statement, states)?;
     let mut rng = crate::entropy()?;
     let key = &vk.terminal_key_slots;
-    let commitment = terminal::commit(key, &mut x, profile, 0, &mut rng)
-        .ok_or(ProveError::Response)?;
+    let commitment = terminal::commit(key, &mut x, profile, 0, &mut rng)?;
     let mut p = SpliffProof {
         vk_digest: vk.vk_digest,
         statement_digest: binding.statement_digest,

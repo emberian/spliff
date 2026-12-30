@@ -270,30 +270,38 @@ fn schema(flow: bool) -> (TableSpec, Vec<Vec<Word>>) {
 }
 pub(super) fn batch(w: &mut Witness, n: usize, flow: bool) -> Result<()> {
     let (spec, eqs) = schema(flow);
-    let mut public = vec![];
-    let mut rows = vec![];
+    use rayon::prelude::*;
     let count = if flow { 32 } else { 64 };
-    for i in 0..n {
+    let stride = 6 * count + 4;
+    let width = spec.num_hints as usize;
+    let words = width.div_ceil(64);
+    let mut public = vec![0u8; n * stride];
+    let mut rows = Zeroizing::new(vec![0u64; n * words]);
+    let fill = |values: &mut Vec<i32>,
+                (i, (public, data)): (usize, (&mut [u8], &mut [u64]))|
+     -> Result<()> {
         let s = Instance::solve(i, flow)?;
-        let mut values = vec![0; spec.num_wires as usize];
         for e in 0..count {
             for (j, v) in [s.cap[e], s.cost[e], s.fill[e]].into_iter().enumerate() {
-                public.extend((v as u16).to_le_bytes());
+                let pos = 6 * e + 2 * j;
+                public[pos..pos + 2].copy_from_slice(&u16::try_from(v)?.to_le_bytes());
                 values[2 + 48 * e + 16 * j] = v;
             }
         }
-        public.extend(&(s.target as u32).to_le_bytes()[..if flow { 4 } else { 2 }]);
-        if !flow {
-            public.extend([0; 2]);
-        }
+        let target = if flow {
+            u32::try_from(s.target)?
+        } else {
+            u32::from(u16::try_from(s.target)?)
+        };
+        public[6 * count..].copy_from_slice(&target.to_le_bytes());
         values[2 + 48 * count] = s.target;
-        let mut hints = Vec::new();
+        let mut hints = Row { data, pos: 0 };
         let mut base = spec.public_ties as usize + 2;
         if flow {
             for p in s.pi {
                 values[base] = p;
                 base += 20;
-                hints.push((p, 20));
+                hints.put(p as u64, 20);
             }
         }
         for e in 0..count {
@@ -314,7 +322,7 @@ pub(super) fn batch(w: &mut Witness, n: usize, flow: bool) -> Result<()> {
             ] {
                 values[base] = v;
                 base += bits;
-                hints.push((v, bits));
+                hints.put(v as u64, bits);
             }
         }
         for eq in &eqs {
@@ -334,19 +342,26 @@ pub(super) fn batch(w: &mut Witness, n: usize, flow: bool) -> Result<()> {
                 }
                 c /= 256;
                 if j + 1 < bytes {
-                    hints.push((c & 255, 8));
+                    hints.put(u64::from(i8::try_from(c)? as u8), 8);
                 }
             }
             if c != 0 {
                 return Err("unbalanced certificate".into());
             }
         }
-        rows.push(hints);
-    }
+        assert_eq!(hints.pos, width);
+        Ok(())
+    };
+    // All base words referenced by the equations are overwritten on every row.
+    public
+        .par_chunks_exact_mut(stride)
+        .zip_eq(rows.par_chunks_exact_mut(words))
+        .enumerate()
+        .with_min_len(16)
+        .try_for_each_init(|| vec![0; spec.num_wires as usize], fill)?;
     w.output_table(spec, n, Some(public), 1, move |i, r| {
-        for &(v, b) in &rows[i] {
-            r.put(v as u64, b)
-        }
+        r.data.copy_from_slice(&rows[i * words..][..words]);
+        r.pos = width;
     });
     Ok(())
 }

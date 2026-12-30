@@ -1,21 +1,22 @@
-//! Buffers belong to the caller for the duration of each call. No Rust-owned
-//! pointers or Vec layouts cross the ABI. Lengths are in bytes unless specified.
+//! Caller buffers are borrowed for the duration of each call. Jobs are opaque
+//! handles. Callback buffers are borrowed only during that callback.
 use super::*;
 use rayon::prelude::*;
 use std::{ptr, slice};
+use zeroize::Zeroize;
 
-unsafe fn bytes<'a>(p: *const u8, n: usize) -> Option<&'a [u8]> {
+unsafe fn input_slice<'a, T>(p: *const T, n: usize) -> Option<&'a [T]> {
     if n == 0 {
         return Some(&[]);
     }
-    if p.is_null() || n > isize::MAX as usize {
+    if p.is_null() || !p.is_aligned() || n > isize::MAX as usize / size_of::<T>() {
         return None;
     }
     Some(slice::from_raw_parts(p, n))
 }
 
 unsafe fn bundle(p: *const u8, n: usize) -> Option<SrelBundle> {
-    let b = SrelBundle::decode(bytes(p, n)?)?;
+    let b = SrelBundle::decode(input_slice(p, n)?)?;
     if b.tables.len() != 1
         || !b.shout_roms.is_empty()
         || !b.twist_memories.is_empty()
@@ -28,6 +29,9 @@ unsafe fn bundle(p: *const u8, n: usize) -> Option<SrelBundle> {
 
 unsafe fn write<T: Copy>(data: &[T], out: *mut T, cap: usize) -> usize {
     if !out.is_null() && cap >= data.len() {
+        if !out.is_aligned() {
+            return 0;
+        }
         ptr::copy_nonoverlapping(data.as_ptr(), out, data.len());
     }
     data.len()
@@ -58,19 +62,39 @@ pub unsafe extern "C" fn spliff_tpu_schedule_v2(
     let Ok(cone) = spliff_cpu::cone::Cone::new(t) else {
         return 0;
     };
-    let mut data = vec![
+    let (Ok(ops), Ok(rows)) = (u32::try_from(code.len() / 10), u32::try_from(cone.rows.len()))
+    else {
+        return 0;
+    };
+    let header = [
         t.num_wires,
         t.num_hints,
         t.public_ties,
-        code.len() as u32 / 10,
-        cone.rows.len() as u32,
+        ops,
+        rows,
     ];
-    data.extend(code);
-    data.extend(cone.encode());
-    write(&data, out, cap)
+    let parts = [header.as_slice(), &code, cone.rows.as_flattened(), &cone.terms];
+    let Some(size) = parts.iter().try_fold(0usize, |n, part| n.checked_add(part.len())) else {
+        return 0;
+    };
+    if size > isize::MAX as usize / size_of::<u32>() {
+        return 0;
+    }
+    if out.is_null() || cap < size {
+        return size;
+    }
+    if !out.is_aligned() {
+        return 0;
+    }
+    let mut offset = 0;
+    for part in parts {
+        ptr::copy_nonoverlapping(part.as_ptr(), out.add(offset), part.len());
+        offset += part.len();
+    }
+    size
 }
 
-/// Verify a receipt with the shared Rust verification key.
+/// Verify a standalone receipt. Replay-bound receipts need a separate binding.
 ///
 /// # Safety
 /// Inputs must be readable for their indicated byte lengths.
@@ -85,22 +109,22 @@ pub unsafe extern "C" fn spliff_tpu_verify_v1(
 ) -> bool {
     let (Some(b), Some(stmt), Some(proof)) = (
         bundle(srel, len),
-        bytes(statement, stmt_len),
-        bytes(receipt, size),
+        input_slice(statement, stmt_len),
+        input_slice(receipt, size),
     ) else {
         return false;
     };
-    valid(&b, stmt, proof)
+    proof.starts_with(PROOF_MAGIC) && VerifierKey::from_srel(b).verify(stmt, proof)
 }
 
 use spliff_core::field::B4_RANK;
 use spliff_cpu::panel::{Session, MAX_WIDTH, PROJECTIONS};
-const IMAGE_WORDS: usize = B4_RANK * B4_N * 2;
-const PRIVACY: PrivacyMode = PrivacyMode::ZkConstantTime;
+const IMAGE_WORDS: usize = spliff_core::b4::IMAGE;
+const PRIVACY: PrivacyMode = PrivacyMode::ZkStructuralZeroSkip;
 
 /// Opaque handle. Holds public metadata and an incremental transcript only.
 pub struct TpuJob {
-    relation: SrelBundle,
+    vk: VerifierKey,
     stmt: Vec<u8>,
     rows: usize,
     pack: usize,
@@ -108,7 +132,6 @@ pub struct TpuJob {
     seed: [u8; 32],
     next: usize,
     digest: spliff_cpu::composite::PanelChain,
-    params: Vec<u32>,
     expected_image: Vec<u32>,
     global: Option<Transcript>,
 }
@@ -125,41 +148,36 @@ pub unsafe extern "C" fn spliff_tpu_begin_v1(
     stmt_len: usize,
     rows: usize,
 ) -> *mut TpuJob {
-    let (Some(relation), Some(stmt)) = (bundle(srel, len), bytes(statement, stmt_len)) else {
+    let (Some(relation), Some(stmt)) = (bundle(srel, len), input_slice(statement, stmt_len)) else {
         return ptr::null_mut();
     };
     let t = &relation.tables[0];
-    if t.num_wires as usize > MAX_WIDTH
-        || rows == 0
-        || rows > i32::MAX as usize / 127
+    let Some(public_bits) = rows.checked_mul(t.public_ties as usize) else {
+        return ptr::null_mut();
+    };
+    let width = t.num_wires as usize;
+    let Some((pack, capacity)) = spliff_core::b4::layout(width) else {
+        return ptr::null_mut();
+    };
+    if rows == 0
+        || rows.div_ceil(pack) > i32::MAX as usize / 127
+        || relation::check_app_statement(&relation, &[rows], public_bits, stmt).is_none()
+        || t.onehot_chunks.iter().any(|c| {
+            1u32.checked_shl(c.log_width.into())
+                .and_then(|len| c.base_wire.checked_add(len))
+                .is_none_or(|end| end > t.num_wires)
+        })
         || spliff_vulkan::schedule(t).is_err()
         || t.constraints.iter().any(|r| !r.wires_in_range(t.num_wires))
+        || !spliff_cpu::cone::Cone::new(t)
+            .is_ok_and(|cone| cone.rows.len() <= i32::MAX as usize / pack)
     {
         return ptr::null_mut();
     }
-    let mut h = blake3::Hasher::new_keyed(&relation.vk_digest());
-    h.update(blake3::hash(stmt).as_bytes())
-        .update(&0u32.to_le_bytes());
-    let seed = *h.finalize().as_bytes();
-    let s = Session::new(t, rows as u64, &seed, PRIVACY);
-    let pack = s.pack;
-    let capacity = s.capacity;
-    let mut params = vec![
-        pack as u32,
-        capacity as u32,
-        s.stride as u32,
-        PROJECTIONS as u32,
-        s.count as u32,
-    ];
-    for ring in spliff_cpu::panel::key(s.stride / 8) {
-        for (a, b) in ring.p1.into_iter().zip(ring.p2) {
-            params.extend([a, b]);
-        }
-    }
-    params.extend_from_slice(&s.j);
-    params.extend((0..s.count).map(|i| s.beta(i) as u32));
+    let vk = VerifierKey::from_srel(relation);
+    let seed = replay_seed(&vk.vk_digest, blake3::hash(stmt).as_bytes(), 0);
     Box::into_raw(Box::new(TpuJob {
-        relation,
+        vk,
         stmt: stmt.to_vec(),
         rows,
         pack,
@@ -167,14 +185,14 @@ pub unsafe extern "C" fn spliff_tpu_begin_v1(
         seed,
         next: 0,
         digest: spliff_cpu::composite::PanelChain::new(seed),
-        params,
         expected_image: vec![0; IMAGE_WORDS],
         global: None,
     }))
 }
 
-/// Increase replay panel capacity before the first absorption. The
-/// standalone proof uses its own verifier-selected column layout.
+/// Increase panel capacity for device comparisons before absorption.
+/// Replay receipts require the canonical panel boundaries. Standalone
+/// proofs use their own verifier-selected column layout.
 /// # Safety
 /// Job must be live and exclusive.
 #[no_mangle]
@@ -183,13 +201,25 @@ pub unsafe extern "C" fn spliff_tpu_capacity_v1(job: *mut TpuJob, k: usize) -> b
     if j.next != 0 || !matches!(k, 256 | 1024) || k < j.capacity {
         return false;
     }
-    let count = j.rows.div_ceil(j.pack * k);
-    let old = j.params[4] as usize;
-    j.params.truncate(j.params.len() - old + count);
-    j.params[1] = k as u32;
-    j.params[4] = count as u32;
     j.capacity = k;
     true
+}
+
+// Caller reserves rings * IMAGE_WORDS words. The byte ABI accepts
+// unaligned output and specifies little-endian words.
+unsafe fn write_key<const BYTE_ABI: bool>(mut out: *mut u32, rings: usize) {
+    for poly in spliff_core::b4::key_tiles(rings, 128).flatten() {
+        for (x, y) in poly.p1.into_iter().zip(poly.p2) {
+            if BYTE_ABI {
+                out.write_unaligned(x.to_le());
+                out.add(1).write_unaligned(y.to_le());
+            } else {
+                out.write(x);
+                out.add(1).write(y);
+            }
+            out = out.add(2);
+        }
+    }
 }
 
 /// Copy public layout, NTT key, J bit planes and panel weights. Return word count.
@@ -201,11 +231,39 @@ pub unsafe extern "C" fn spliff_tpu_params_v1(
     out: *mut u32,
     cap: usize,
 ) -> usize {
-    job.as_ref().map_or(0, |j| write(&j.params, out, cap))
+    let Some(j) = job.as_ref() else { return 0 };
+    let width = j.vk.srel.tables[0].num_wires as usize;
+    let rings = (j.pack * width).div_ceil(B4_N);
+    let stride = rings * (B4_N / 32);
+    let count = j.rows.div_ceil(j.pack * j.capacity);
+    let header = [
+        j.pack as u32,
+        j.capacity as u32,
+        stride as u32,
+        PROJECTIONS as u32,
+        count as u32,
+    ];
+    let masks = header.len() + rings * IMAGE_WORDS;
+    let weights = masks + 2 * PROJECTIONS * stride;
+    let size = weights + count;
+    if out.is_null() || cap < size {
+        return size;
+    }
+    if !out.is_aligned() {
+        return 0;
+    }
+    write(&header, out, cap);
+    write_key::<false>(out.add(header.len()), rings);
+    let planes = spliff_cpu::panel::replay_masks(&j.seed, stride);
+    write(&planes, out.add(masks), weights - masks);
+    for i in 0..count {
+        out.add(weights + i).write(spliff_cpu::panel::panel_beta(&j.seed, i) as u32);
+    }
+    size
 }
 
 /// Absorb column images [column,rank,prime,frequency], Gram, then Bin1, all
-/// contiguous little-endian u32. No witness crosses this interface.
+/// contiguous little-endian u32. These values depend on the witness.
 /// # Safety
 /// job must be live and exclusive, panel readable for len bytes, and alpha
 /// independently writable for cols signed bytes.
@@ -218,7 +276,7 @@ pub unsafe extern "C" fn spliff_tpu_absorb_v1(
     alpha: *mut i8,
     capacity: usize,
 ) -> bool {
-    let (Some(j), Some(data)) = (job.as_mut(), bytes(panel, len)) else {
+    let (Some(j), Some(data)) = (job.as_mut(), input_slice(panel, len)) else {
         return false;
     };
     if index != j.next || index >= j.rows.div_ceil(j.pack * j.capacity) {
@@ -229,26 +287,31 @@ pub unsafe extern "C" fn spliff_tpu_absorb_v1(
     if alpha.is_null() || capacity < cols || len != 4 * cols * (IMAGE_WORDS + cols + PROJECTIONS) {
         return false;
     }
-    let weights = slice::from_raw_parts_mut(alpha, cols);
-    let Some(result) = bind_panel(j, index, data, weights) else {
+    let mut weights = [0; 1024];
+    let Some(result) = bind_panel(j, index, data, &mut weights[..cols]) else {
         return false;
     };
     push_panel(j, result);
+    write(&weights[..cols], alpha, capacity);
     true
 }
 
 type BoundPanel = ([u8; 32], Vec<i64>);
+
+fn canonical_images(images: &[u8]) -> bool {
+    images.chunks_exact(B4_N * 4).enumerate().all(|(i, plane)| {
+        let prime = spliff_core::b4::PRIMES[i % 2];
+        plane.as_chunks::<4>().0.iter().all(|&b| u32::from_le_bytes(b) < prime)
+    })
+}
 
 fn bind_panel(j: &TpuJob, index: usize, data: &[u8], weights: &mut [i8]) -> Option<BoundPanel> {
     let cols = weights.len();
     let n = (j.rows - index * j.pack * j.capacity).min(j.pack * j.capacity);
     // Reject non-canonical images before advancing the transcript.
     let images = &data[..cols * IMAGE_WORDS * 4];
-    let word = |b: &[u8]| u32::from_le_bytes(b.try_into().unwrap());
-    for (i, b) in images.chunks_exact(4).enumerate() {
-        if word(b) >= spliff_core::b4::PRIMES[i / B4_N % 2] {
-            return None;
-        }
+    if !canonical_images(images) {
+        return None;
     }
     let mut panel_hash = blake3::Hasher::new_keyed(&j.seed);
     panel_hash
@@ -256,27 +319,14 @@ fn bind_panel(j: &TpuJob, index: usize, data: &[u8], weights: &mut [i8]) -> Opti
         .update(&(n as u64).to_le_bytes())
         .update(data);
 
-    let mut reader = panel_hash.finalize_xof();
-
-    for x in weights.iter_mut() {
-        loop {
-            let mut b = [0];
-            reader.fill(&mut b);
-            if b[0] != 255 {
-                *x = b[0].wrapping_sub(127) as i8;
-                break;
-            }
-        }
-    }
-    // Independently fold the public images and require the device's A*Z
-    // to agree, even when the differential CPU witness test is disabled.
-    let panels = j.rows.div_ceil(j.pack * j.capacity);
-    let beta = j.params[j.params.len() - panels + index] as i32;
+    spliff_cpu::panel::sample_alpha(&panel_hash, weights);
+    // Fold the public images for comparison with the device's final image.
+    let beta = spliff_cpu::panel::panel_beta(&j.seed, index);
     let mut sums = vec![0i64; IMAGE_WORDS];
     for (col, &a) in images.chunks_exact(IMAGE_WORDS * 4).zip(weights.iter()) {
         let scale = i64::from(a) * i64::from(beta);
-        for (s, b) in sums.iter_mut().zip(col.chunks_exact(4)) {
-            *s += scale * i64::from(word(b));
+        for (s, &b) in sums.iter_mut().zip(col.as_chunks::<4>().0) {
+            *s += scale * i64::from(u32::from_le_bytes(b));
         }
     }
     Some((*panel_hash.finalize().as_bytes(), sums))
@@ -294,7 +344,7 @@ fn push_panel(j: &mut TpuJob, (hash, sums): BoundPanel) {
 }
 
 /// Bind a contiguous run of full panels in order. Hashes and image checks
-/// are independent, only the final digest chain is sequential.
+/// are parallel. The digest and folded image are accumulated in panel order.
 /// # Safety
 /// Same buffer contract as spliff_tpu_absorb_v1. Capacity is in i8s.
 #[no_mangle]
@@ -305,7 +355,7 @@ pub unsafe extern "C" fn spliff_tpu_batch_v1(
     alpha: *mut i8,
     capacity: usize,
 ) -> bool {
-    let (Some(j), Some(buf)) = (job.as_mut(), bytes(data, len)) else {
+    let (Some(j), Some(buf)) = (job.as_mut(), input_slice(data, len)) else {
         return false;
     };
     let k = j.capacity;
@@ -319,7 +369,8 @@ pub unsafe extern "C" fn spliff_tpu_batch_v1(
     {
         return false;
     }
-    let out = slice::from_raw_parts_mut(alpha, count * k);
+    // Keep caller storage untouched until every panel has been validated.
+    let mut out = vec![0; count * k];
     let results: Option<Vec<_>> = buf
         .par_chunks_exact(stride)
         .zip(out.par_chunks_exact_mut(k))
@@ -330,25 +381,24 @@ pub unsafe extern "C" fn spliff_tpu_batch_v1(
     for value in results {
         push_panel(j, value);
     }
+    write(&out, alpha, capacity);
     true
 }
 
 impl TpuJob {
     fn folded(&self, words: &[u32]) -> Option<FoldedTableState> {
-        let m = self.relation.tables[0].num_wires as usize * self.pack;
+        let m = self.vk.srel.tables[0].num_wires as usize * self.pack;
         if self.next != self.rows.div_ceil(self.pack * self.capacity)
             || words.len() != m + IMAGE_WORDS
             || words[m..] != self.expected_image
         {
             return None;
         }
-        let folded_z: Vec<i32> = words[..m].iter().map(|&x| x as i32).collect();
-        if folded_z
-            .iter()
-            .any(|v| v.unsigned_abs() as usize > 127 * self.rows.div_ceil(self.pack))
-        {
+        let limit = 127 * self.rows.div_ceil(self.pack);
+        if words[..m].iter().any(|&v| (v as i32).unsigned_abs() as usize > limit) {
             return None;
         }
+        let folded_z = words[..m].iter().map(|&x| x as i32).collect();
         let mut folded_b4_cm = Vec::with_capacity(B4_RANK);
         for c in words[m..].chunks_exact(B4_N * 2) {
             let ring = B4Ring {
@@ -357,7 +407,7 @@ impl TpuJob {
             };
             folded_b4_cm.push(ring);
         }
-        let bits = self.rows as u64 * self.relation.tables[0].num_wires as u64;
+        let bits = self.rows as u64 * self.vk.srel.tables[0].num_wires as u64;
         Some(FoldedTableState {
             table_idx: 0,
             active_rows: self.rows as u64,
@@ -378,7 +428,8 @@ impl TpuJob {
 
 /// Pass Z followed by [rank,frequency,prime] residues to build a replay-bound
 /// receipt directly from the device's folded state, verified against the
-/// independent CPU replay binding of the compact inputs.
+/// independent CPU replay binding of the compact inputs. The caller must
+/// supply trusted inputs. Replay checks the contraction of those inputs.
 /// Return the receipt length or zero on failure.
 /// # Safety
 /// job must be live. state and planes must be readable for n and count
@@ -397,38 +448,31 @@ pub unsafe extern "C" fn spliff_tpu_finish_v1(
     if state.is_null() || !state.is_aligned() || n > MAX_WIDTH + IMAGE_WORDS {
         return 0;
     }
-    let Some(st) = j.folded(slice::from_raw_parts(state, n)) else {
-        return 0;
-    };
     let Some(inputs) = j.planes(planes, count) else {
         return 0;
     };
-    let vk = VerifierKey::from_srel(j.relation.clone());
-    let Ok(wire) =
-        cascade::prove_folded_with_profile(&vk, &j.stmt, &[st], TerminalProfile::default())
-    else {
+    if !inputs.matches_public(&j.stmt) {
+        return 0;
+    }
+    let Some(mut st) = j.folded(slice::from_raw_parts(state, n)) else {
         return 0;
     };
+    let wire = cascade::prove_folded(&j.vk, &j.stmt, std::slice::from_ref(&st));
+    st.folded_z.zeroize();
+    let Ok(wire) = wire else { return 0 };
     let Ok(binding) = replay_relation(
         &spliff_cpu::CpuEngine::new(),
-        &vk,
+        &j.vk,
         &j.stmt,
         &[&inputs],
         PRIVACY,
     ) else {
         return 0;
     };
-    if !vk.with_fold_binding(binding).verify(&j.stmt, &wire) {
+    if !j.vk.verify_folded(&j.stmt, &wire, &binding) {
         return 0;
     }
     write(&wire, out, cap)
-}
-
-fn valid(b: &SrelBundle, stmt: &[u8], wire: &[u8]) -> bool {
-    if wire.len() <= PROOF_MAGIC.len() + 64 || !wire.starts_with(PROOF_MAGIC) {
-        return false;
-    }
-    VerifierKey::from_srel(b.clone()).verify(stmt, wire)
 }
 
 /// Release the opaque handle.
@@ -443,15 +487,13 @@ pub unsafe extern "C" fn spliff_tpu_free_v1(job: *mut TpuJob) {
 
 impl TpuJob {
     unsafe fn planes<'a>(&self, planes: *const u32, count: usize) -> Option<Planes<'a>> {
-        let t = &self.relation.tables[0];
-        if planes.is_null()
-            || !planes.is_aligned()
-            || count != (t.public_ties + t.num_hints) as usize * self.rows.div_ceil(32)
-        {
+        let t = &self.vk.srel.tables[0];
+        let width = (t.public_ties as usize).checked_add(t.num_hints as usize)?;
+        if count != width.checked_mul(self.rows.div_ceil(32))? {
             return None;
         }
         Some(Planes {
-            data: slice::from_raw_parts(planes, count),
+            data: input_slice(planes, count)?,
             rows: self.rows,
             public: t.public_ties as usize,
         })
@@ -462,20 +504,97 @@ struct Planes<'a> {
     rows: usize,
     public: usize,
 }
+
+impl Planes<'_> {
+    // Replay binds the statement digest and the panel digest separately.
+    // Check the public prefix against the actual input lanes before proving.
+    fn matches_public(&self, statement: &[u8]) -> bool {
+        if self.public == 0 {
+            return true;
+        }
+        let Some(bits) = self.rows.checked_mul(self.public) else { return false };
+        if bits.div_ceil(8) > statement.len() {
+            return false;
+        }
+        let stride = self.rows.div_ceil(32);
+        for (field, src) in self.data[..self.public * stride].chunks(32 * stride).enumerate() {
+            let width = src.len() / stride;
+            for block in 0..stride {
+                let mut tile = [0; 32];
+                for (x, plane) in tile.iter_mut().zip(src.chunks_exact(stride)) {
+                    *x = plane[block];
+                }
+                spliff_core::srel::transpose32(&mut tile);
+                let live = (self.rows - block * 32).min(32);
+                for (lane, &word) in tile[..live].iter().enumerate() {
+                    let bit = (block * 32 + lane) * self.public + field * 32;
+                    if width == 32 && bit.is_multiple_of(8) {
+                        if statement[bit / 8..bit / 8 + 4] != word.to_le_bytes() {
+                            return false;
+                        }
+                    } else {
+                        for i in 0..width {
+                            let expected = statement[(bit + i) / 8] >> ((bit + i) % 8) & 1;
+                            if (word >> i) & 1 != u32::from(expected) {
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+}
+
 impl TableInputStream for Planes<'_> {
     fn total_rows(&self) -> u64 {
         self.rows as u64
     }
     fn fill_batch(&self, start: u64, n: usize, public: &mut [u32], hints: &mut [u32]) {
+        assert!(start <= self.total_rows() && n as u64 <= self.total_rows() - start);
+        if n == 0 {
+            return;
+        }
         let stride = self.rows.div_ceil(32);
-        for (plane, source) in self.data.chunks_exact(stride).enumerate() {
-            for i in 0..n {
-                let t = start as usize + i;
-                let bit = (source[t / 32] >> (t % 32)) & 1;
-                if plane < self.public {
-                    public[i * self.public.div_ceil(32) + plane / 32] |= bit << (plane % 32);
-                } else {
-                    hints[(plane - self.public) * n.div_ceil(32) + i / 32] |= bit << (i % 32);
+        let first = start as usize / 32;
+        let shift = start as usize % 32;
+        let pitch = n.div_ceil(32);
+        let mask = u32::MAX >> ((32 - n % 32) % 32);
+        let (ties, advice) = self.data.split_at(self.public * stride);
+        let load = |plane: &[u32], i: usize| {
+            let lo = plane[first + i] >> shift;
+            if shift == 0 {
+                lo
+            } else {
+                lo | (plane.get(first + i + 1).copied().unwrap_or(0) << (32 - shift))
+            }
+        };
+        // Hints already have the requested bit order. Avoid unpacking and
+        // repacking every bit, even for batches starting between words.
+        for (src, dst) in advice.chunks_exact(stride).zip(hints.chunks_exact_mut(pitch)) {
+            if shift == 0 {
+                dst.copy_from_slice(&src[first..first + pitch]);
+            } else {
+                for (i, word) in dst.iter_mut().enumerate() {
+                    *word = load(src, i);
+                }
+            }
+            dst[pitch - 1] &= mask;
+        }
+        if self.public == 0 {
+            return;
+        }
+        let words = self.public.div_ceil(32);
+        for (block, rows) in public[..n * words].chunks_mut(32 * words).enumerate() {
+            for (field, planes) in ties.chunks(32 * stride).enumerate() {
+                let mut tile = [0; 32];
+                for (x, src) in tile.iter_mut().zip(planes.chunks_exact(stride)) {
+                    *x = load(src, block);
+                }
+                spliff_core::srel::transpose32(&mut tile);
+                for (row, word) in rows.chunks_exact_mut(words).zip(tile) {
+                    row[field] = word;
                 }
             }
         }
@@ -496,14 +615,14 @@ pub unsafe extern "C" fn spliff_tpu_matches_cpu_v1(
     let Some(j) = job.as_ref() else {
         return false;
     };
-    let spec = &j.relation.tables[0];
+    let spec = &j.vk.srel.tables[0];
     if state.is_null() || !state.is_aligned() || n > MAX_WIDTH + IMAGE_WORDS {
         return false;
     }
-    let Some(got) = j.folded(slice::from_raw_parts(state, n)) else {
+    let Some(inputs) = j.planes(planes, count) else {
         return false;
     };
-    let Some(inputs) = j.planes(planes, count) else {
+    let Some(mut got) = j.folded(slice::from_raw_parts(state, n)) else {
         return false;
     };
     let engine = spliff_cpu::CpuEngine::new();
@@ -520,9 +639,13 @@ pub unsafe extern "C" fn spliff_tpu_matches_cpu_v1(
             reduction.push(&s, &p, values);
         }
     }
-    let cpu = reduction.finish(&s, 0.0);
-    got.folded_z == cpu.folded_z
-        && got.folded_b4_cm == cpu.folded_b4_cm
+    let mut cpu = reduction.finish(&s, 0.0);
+    let same_len = got.folded_z.len() == cpu.folded_z.len();
+    let mismatch = got.folded_z.iter().zip(&cpu.folded_z)
+        .fold(0, |diff, (a, b)| diff | (a ^ b));
+    got.folded_z.zeroize();
+    cpu.folded_z.zeroize();
+    same_len && mismatch == 0 && got.folded_b4_cm == cpu.folded_b4_cm
         && got.panel_commitments_digest == cpu.panel_commitments_digest
 }
 
@@ -551,17 +674,17 @@ pub unsafe extern "C" fn spliff_tpu_global_v2(
     let Some(j) = job.as_mut() else {
         return 0;
     };
-    let Some(data) = bytes(input, len) else {
+    let Some(data) = input_slice(input, len) else {
         return 0;
     };
-    let Some(l) = Layout::new(&j.relation, vec![j.rows], &j.stmt) else {
+    let Some(l) = Layout::new(&j.vk.srel, vec![j.rows], &j.stmt) else {
         return 0;
     };
     // J2 has R * blocks signed inputs per row. Every original bit
     // contributes at most R to a response in the worst case.
     if l.m > i32::MAX as usize / R
         || matches!(
-            j.relation.name.as_str(),
+            j.vk.srel.name.as_str(),
             "qwen4-35b-a3b/routed-private"
                 | "qwen4-35b-a3b/routed-public"
                 | "qwen4-35b-a3b/unbound-replay-private"
@@ -572,41 +695,38 @@ pub unsafe extern "C" fn spliff_tpu_global_v2(
     }
     let images = 4 * l.k * IMAGE_WORDS;
     let y_bytes = 4 * R * l.k;
-    let Some(entry) = l.gram_entry_bytes(&j.relation) else { return 0 };
+    let Some(entry) = l.gram_entry_bytes(&j.vk.srel) else { return 0 };
     let g_bytes = entry * l.k * (l.k + 1) / 2;
     let mut result = Vec::new();
     match phase {
-        0 => {
+        0 if len == 0 => {
             let rings = l.m.div_ceil(B4_N);
             let size = 12 + 4 * rings * IMAGE_WORDS;
             if out.is_null() || cap < size {
                 return size;
             }
-            result.extend((l.k as u32).to_le_bytes());
-            result.extend((l.m as u32).to_le_bytes());
-            result.extend((entry as u32).to_le_bytes());
-            for r in spliff_core::b4::key(rings) {
-                for (x, y) in r.p1.into_iter().zip(r.p2) {
-                    result.extend(x.to_le_bytes());
-                    result.extend(y.to_le_bytes());
-                }
-            }
+            let header = [l.k as u32, l.m as u32, entry as u32].map(u32::to_le_bytes);
+            write(header.as_flattened(), out, cap);
+            write_key::<true>(out.add(12).cast(), rings);
+            return size;
         }
         1 if len == images => {
-            if data.chunks_exact(4).enumerate().any(|(i, b)| {
-                u32::from_le_bytes(b.try_into().unwrap()) >= spliff_core::b4::PRIMES[i / B4_N % 2]
-            }) {
+            if !canonical_images(data) {
                 return 0;
             }
-            let mut tr = l.begin(&j.relation.vk_digest(), &j.stmt);
+            let Some((inner, outer)) = Bin1::factor_lengths(bits(l.m)) else {
+                return 0;
+            };
+            let size = 8 + inner + outer;
+            if out.is_null() || cap < size {
+                return size;
+            }
+            let mut tr = l.begin(&j.vk.vk_digest, &j.stmt);
             tr.absorb_bytes(b"b4", data);
             let Some(bin) = Bin1::new(&mut tr, bits(l.m)) else {
                 return 0;
             };
-            let size = 8 + bin.inner.len() + bin.outer.len();
-            if out.is_null() || cap < size {
-                return size;
-            }
+            result.reserve_exact(size);
             result.extend((bin.low as u32).to_le_bytes());
             result.extend((bin.blocks as u32).to_le_bytes());
             result.extend(bin.inner.into_iter().chain(bin.outer).map(|x| x as u8));
@@ -617,9 +737,6 @@ pub unsafe extern "C" fn spliff_tpu_global_v2(
             if out.is_null() || cap < size {
                 return size;
             }
-            let Some(mut tr) = j.global.take() else {
-                return 0;
-            };
             let (y, g) = data.split_at(y_bytes);
             let values: Vec<_> = y
                 .chunks_exact(4)
@@ -628,6 +745,9 @@ pub unsafe extern "C" fn spliff_tpu_global_v2(
             if l.check_y(&values).is_none() {
                 return 0;
             }
+            let Some(mut tr) = j.global.take() else {
+                return 0;
+            };
             tr.absorb_bytes(b"y", y);
             tr.absorb_bytes(b"gram", g);
             result.extend(alpha(&mut tr, l.k).into_iter().flatten().map(|v| v as u8));
@@ -637,21 +757,19 @@ pub unsafe extern "C" fn spliff_tpu_global_v2(
             if out.is_null() || cap < size {
                 return size;
             }
-            if !input.cast::<u32>().is_aligned() {
-                return 0;
-            }
             let Some(stream) = j.planes(input.cast(), len / 4) else {
                 return 0;
             };
-            let Ok(reference) = spliff_prover::links::stage1(
+            let Ok(mut reference) = spliff_prover::links::stage1(
                 &spliff_cpu::CpuEngine::new(),
-                &j.relation,
+                &j.vk.srel,
                 &j.stmt,
                 &[&stream],
                 PRIVACY,
             ) else {
                 return 0;
             };
+            result.reserve_exact(size);
             for x in reference.images {
                 result.extend(x.to_le_bytes());
             }
@@ -662,9 +780,13 @@ pub unsafe extern "C" fn spliff_tpu_global_v2(
                 result.extend_from_slice(&g.to_le_bytes()[..entry]);
             }
             result.extend(reference.alpha.into_iter().flatten().map(|x| x as u8));
-            for z in reference.z.into_iter().flatten() {
+            for z in reference.z.iter().flatten() {
                 result.extend(z.to_le_bytes());
             }
+            reference.z.zeroize();
+            let written = write(&result, out, cap);
+            result.zeroize();
+            return written;
         }
         _ => return 0,
     }
@@ -682,7 +804,7 @@ pub unsafe extern "C" fn spliff_tpu_b4_key_v1(
     cap: usize,
 ) -> usize {
     let Some(j) = job.as_ref() else { return 0 };
-    let Some((layout, shape)) = spliff_verify::b4_folded::layout(&j.relation, j.rows, &j.stmt)
+    let Some((layout, shape)) = spliff_verify::b4_folded::layout(&j.vk.srel, j.rows, &j.stmt)
     else {
         return 0;
     };
@@ -691,19 +813,19 @@ pub unsafe extern "C" fn spliff_tpu_b4_key_v1(
     if out.is_null() || cap < size {
         return size;
     }
-    let mut words = Vec::with_capacity(size);
-    words.extend([layout.k as u32, shape.pack as u32, shape.groups as u32]);
-    for poly in spliff_core::b4::key(rings) {
-        for (x, y) in poly.p1.into_iter().zip(poly.p2) {
-            words.extend([x, y]);
-        }
+    if !out.is_aligned() {
+        return 0;
     }
-    write(&words, out, cap)
+    let header = [layout.k as u32, shape.pack as u32, shape.groups as u32];
+    write(&header, out, cap);
+    write_key::<false>(out.add(header.len()), rings);
+    size
 }
 
 // Callbacks borrow Rust-owned challenge and output arrays for one round.
-// Lengths for the three signed factors are per row, each has BIN1_R rows.
+// Pass the shared row count first, followed by each factor and its row width.
 type Project = unsafe extern "C" fn(
+    usize,
     *const i8,
     usize,
     *const i8,
@@ -725,9 +847,10 @@ impl stage1::ColumnRounds for Rounds {
     fn project(&self, j: &stage1::TensorBin1) -> Result<(Vec<i32>, Vec<u64>), ProveError> {
         let mut y = vec![0; self.k * stage1::BIN1_R];
         let mut gram = vec![0; self.k * (self.k + 1) / 2];
-        // SAFETY: callback contract from spliff_tpu_rounds_v2.
+        // SAFETY: callback contract from spliff_tpu_rounds_v3.
         let ok = unsafe {
             (self.project)(
+                stage1::BIN1_R,
                 j.s1.as_ptr(),
                 1 << j.l1,
                 j.s2.as_ptr(),
@@ -738,16 +861,25 @@ impl stage1::ColumnRounds for Rounds {
                 gram.as_mut_ptr(),
             )
         };
-        ok.then_some((y, gram)).ok_or(ProveError::InvalidRow)
+        if !ok {
+            y.zeroize();
+            gram.zeroize();
+            return Err(ProveError::InvalidRow);
+        }
+        Ok((y, gram))
     }
     fn fold(&self, alpha: &[stage1::FoldRow]) -> Result<Vec<Vec<stage1::FoldRow>>, ProveError> {
         if alpha.len() != self.k {
             return Err(ProveError::Layout);
         }
         let mut z = vec![[0; spliff_verify::links::fold::TAU]; self.height];
-        // SAFETY: callback contract from spliff_tpu_rounds_v2.
+        // SAFETY: callback contract from spliff_tpu_rounds_v3.
         let ok = unsafe { (self.fold)(alpha.as_ptr().cast(), z.as_mut_ptr().cast()) };
-        ok.then_some(vec![z]).ok_or(ProveError::InvalidRow)
+        if !ok {
+            z.zeroize();
+            return Err(ProveError::InvalidRow);
+        }
+        Ok(vec![z])
     }
 }
 
@@ -841,6 +973,32 @@ impl FusedTableEngine for DeviceColumns<'_> {
     }
 }
 
+impl TpuJob {
+    unsafe fn finish_columns(
+        &self,
+        device: DeviceColumns<'_>,
+        b4: bool,
+        out: *mut u8,
+        cap: usize,
+    ) -> usize {
+        let profile = TerminalProfile::default();
+        let result = if b4 {
+            prove_b4_standalone_with_engine(
+                &device, &self.vk, &self.stmt, &[&device], PRIVACY, profile,
+            )
+        } else {
+            folded::prove_folded_standalone_with_engine(
+                Some(&device), &self.vk, &self.stmt, &[&device], PRIVACY, profile,
+            )
+        };
+        let Ok(receipt) = result else { return 0 };
+        if !self.vk.verify_with_profile(&self.stmt, &receipt, profile) {
+            return 0;
+        }
+        write(&receipt, out, cap)
+    }
+}
+
 /// Consume packed 256-bit-aligned rows and [group, column, rank, prime,
 /// frequency] images. Rust owns all challenge sampling and quotient checks.
 /// # Safety
@@ -857,40 +1015,21 @@ pub unsafe extern "C" fn spliff_tpu_b4_finish_v1(
     cap: usize,
 ) -> usize {
     let Some(j) = job.as_ref() else { return 0 };
-    let Some((layout, shape)) = spliff_verify::b4_folded::layout(&j.relation, j.rows, &j.stmt)
+    let Some((layout, shape)) = spliff_verify::b4_folded::layout(&j.vk.srel, j.rows, &j.stmt)
     else {
         return 0;
     };
-    let compact_len = shape.groups * layout.k * shape.image_words();
-    let full_len = shape.groups * layout.k * IMAGE_WORDS;
-    if packed.is_null()
-        || images.is_null()
-        || !packed.is_aligned()
-        || !images.is_aligned()
-        || n != j.rows * (shape.stride() / 32)
-        || (m != compact_len && m != full_len)
+    if n != j.rows * (shape.stride() / 32)
+        || m != shape.groups * layout.k * shape.image_words()
         || out.is_null()
     {
         return 0;
     }
-    let device = DeviceColumns {
-        rounds: None,
-        rows: j.rows,
-        packed: slice::from_raw_parts(packed, n),
-        images: slice::from_raw_parts(images, m),
-    };
-    let vk = VerifierKey::from_srel(j.relation.clone());
-    let Ok(receipt) = prove_b4_standalone_with_engine(
-        &device,
-        &vk,
-        &j.stmt,
-        &[&device],
-        PRIVACY,
-        TerminalProfile::default(),
-    ) else {
+    let (Some(packed), Some(images)) = (input_slice(packed, n), input_slice(images, m)) else {
         return 0;
     };
-    write(&receipt, out, cap)
+    let device = DeviceColumns { rounds: None, rows: j.rows, packed, images };
+    j.finish_columns(device, true, out, cap)
 }
 
 /// Prove using the device trace, optional B4 images and two synchronous
@@ -898,101 +1037,134 @@ pub unsafe extern "C" fn spliff_tpu_b4_finish_v1(
 /// # Safety
 /// As for spliff_tpu_b4_finish_v1. Pass no packed rows for B4 and no
 /// images for the PM60 opening. Callbacks must remain live for the
-/// entire call and must not unwind or keep pointers. Project reads three
-/// BIN1_R-row matrices and fills K*BIN1_R i32s and K*(K+1)/2 u64s. Fold reads
+/// entire call and must not unwind or keep pointers. Project receives R,
+/// reads three R-row matrices and fills K*R i32s and K*(K+1)/2 u64s. Fold reads
 /// K*TAU i16s and fills ceil(rows/K)*width*TAU i16s.
 #[no_mangle]
-pub unsafe extern "C" fn spliff_tpu_rounds_v2(
+pub unsafe extern "C" fn spliff_tpu_rounds_v3(
     job: *const TpuJob,
     k: usize,
     packed: *const u32,
     n: usize,
     images: *const u32,
     m: usize,
-    project: Project,
-    fold: Fold,
+    project: Option<Project>,
+    fold: Option<Fold>,
     out: *mut u8,
     cap: usize,
 ) -> usize {
-    let Some(j) = job.as_ref() else { return 0 };
-    let width = j.relation.tables[0].num_wires as usize;
-    let b4 = spliff_verify::b4_folded::layout(&j.relation, j.rows, &j.stmt);
-    let (compact_image_len, full_image_len) = if let Some((l, shape)) = &b4 {
-        if l.k != k {
-            return 0;
-        }
-        (
-            shape.groups * k * shape.image_words(),
-            shape.groups * k * IMAGE_WORDS,
-        )
+    let (Some(j), Some(project), Some(fold)) = (job.as_ref(), project, fold) else {
+        return 0;
+    };
+    let width = j.vk.srel.tables[0].num_wires as usize;
+    let b4 = spliff_verify::b4_folded::layout(&j.vk.srel, j.rows, &j.stmt);
+    let (columns, height, packed_len, image_len) = if let Some((l, shape)) = &b4 {
+        (l.k, l.m, 0, shape.groups * l.k * shape.image_words())
     } else {
         let Some(l) = spliff_verify::links::fold::Layout::for_folded(
-            &j.relation,
+            &j.vk.srel,
             vec![j.rows],
             &j.stmt,
             false,
         ) else {
             return 0;
         };
-        if l.k != k {
+        let Some(words) = j.rows.checked_mul(width.div_ceil(256) * 8) else {
             return 0;
-        }
-        (0, 0)
+        };
+        (l.k, l.m, words, 0)
     };
-    let packed_len = if b4.is_some() {
-        0
-    } else {
-        j.rows * width.div_ceil(256) * 8
-    };
-    if n != packed_len
-        || (n > 0 && (packed.is_null() || !packed.is_aligned()))
-        || (m != compact_image_len && m != full_image_len)
-        || (m > 0 && (images.is_null() || !images.is_aligned()))
+    if k != columns
+        || n != packed_len
+        || m != image_len
+        || height > isize::MAX as usize / size_of::<stage1::FoldRow>()
         || out.is_null()
     {
         return 0;
     }
+    let (Some(packed), Some(images)) = (input_slice(packed, n), input_slice(images, m)) else {
+        return 0;
+    };
     let device = DeviceColumns {
         rows: j.rows,
-        packed: if n == 0 {
-            &[]
-        } else {
-            slice::from_raw_parts(packed, n)
-        },
-        images: if m == 0 {
-            &[]
-        } else {
-            slice::from_raw_parts(images, m)
-        },
+        packed,
+        images,
         rounds: Some(Rounds {
             project,
             fold,
             k,
-            height: j.rows.div_ceil(k) * width,
+            height,
         }),
     };
-    let vk = VerifierKey::from_srel(j.relation.clone());
-    let result = if b4.is_some() {
-        prove_b4_standalone_with_engine(
-            &device,
-            &vk,
-            &j.stmt,
-            &[&device],
-            PRIVACY,
-            TerminalProfile::default(),
-        )
-    } else {
-        folded::prove_folded_standalone_with_engine(
-            Some(&device),
-            &vk,
-            &j.stmt,
-            &[&device],
-            PRIVACY,
-            TerminalProfile::default(),
-        )
-    };
-    match result {
-        Ok(receipt) => write(&receipt, out, cap),
-        Err(_) => 0,
+    j.finish_columns(device, b4.is_some(), out, cap)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn key_serialization_matches_native_and_unaligned_byte_layouts() {
+        let expected: Vec<_> = spliff_core::b4::key(2)
+            .into_iter()
+            .flat_map(|r| r.p1.into_iter().zip(r.p2).flat_map(|(a, b)| [a, b]))
+            .collect();
+        let mut words = vec![0; 2 * IMAGE_WORDS];
+        let mut bytes = vec![0xffu8; 2 + 4 * words.len()];
+        // SAFETY: both buffers have room for the two complete images.
+        unsafe {
+            write_key::<false>(words.as_mut_ptr(), 2);
+            write_key::<true>(bytes.as_mut_ptr().add(1).cast(), 2);
+        }
+        assert_eq!(words, expected);
+        assert_eq!(bytes[0], 0xff);
+        assert_eq!(bytes.last(), Some(&0xff));
+        for (b, x) in bytes[1..].chunks_exact(4).zip(expected) {
+            assert_eq!(b, x.to_le_bytes());
+        }
+    }
+
+    #[test]
+    fn plane_windows_match_scalar_bits_and_repack_without_padding() {
+        let rows = 103usize;
+        let stride = rows.div_ceil(32);
+        for (ties, advice) in [(0usize, 9usize), (1, 0), (33, 37), (64, 3)] {
+            let data: Vec<_> = (0..(ties + advice) * stride)
+                .map(|i| (i as u32 + 1).wrapping_mul(0x9e37_79b9))
+                .collect();
+            let stream = Planes { data: &data, rows, public: ties };
+            let mut statement = vec![0u8; (rows * ties).div_ceil(8)];
+            for i in 0..rows * ties {
+                let r = i / ties;
+                let bit = data[i % ties * stride + r / 32] >> (r % 32) & 1;
+                statement[i / 8] |= (bit as u8) << (i % 8);
+            }
+            assert!(stream.matches_public(&statement));
+            if ties != 0 {
+                statement[0] ^= 1;
+                assert!(!stream.matches_public(&statement));
+            }
+            let spec = TableSpec {
+                name: "planes".into(),
+                num_wires: ties as u32 + 2,
+                public_ties: ties as u32,
+                num_hints: advice as u32,
+                constraints: vec![],
+                onehot_chunks: vec![],
+                forward_schedule: vec![],
+            };
+            for (start, n) in [(0, 103usize), (32, 32), (3, 63), (31, 65), (64, 39), (102, 1)] {
+                let mut expected = vec![0; (ties + advice) * n.div_ceil(32)];
+                for plane in 0..ties + advice {
+                    for r in 0..n {
+                        let i = start + r;
+                        let bit = data[plane * stride + i / 32] >> (i % 32) & 1;
+                        expected[plane * n.div_ceil(32) + r / 32] |= bit << (r % 32);
+                    }
+                }
+                let packed = spliff_cpu::panel::inputs(&spec, &stream, start as u64, n);
+                assert_eq!(packed, expected, "{ties} ties, rows {start} + {n}");
+            }
+        }
     }
 }

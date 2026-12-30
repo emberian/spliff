@@ -9,16 +9,19 @@ use spliff_ffi::fleet::Fleet;
 use spliff_prover::{try_prove_relation_with_profile, FusedTableEngine};
 use spliff_verify::VerifierKey;
 use std::{
+    fs::{self, File},
     io::Write,
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
+use zeroize::{Zeroize, Zeroizing};
 
 pub const HELP: &str = r#"Quick start
   spliff demo [all|shielded|pq|rv64im|recursion]
   spliff cospliff spl|shielded|simon128 [--srel FILE --statement FILE --out FILE]
   spliff cospliff gram128|gram1024|blake3|sha256|all [--csv]
-             REP3 on public fixtures. The input owner finalizes wide traces.
+             Local REP3 simulation. The input owner finalizes wide traces.
+             Append --profile co-spliff when verifying direct three-party receipts.
              Hash traces and Gram experiments omit receipts.
   spliff contract shielded-transfer --srel note.srel --statement note.pub --out note.proof
   spliff verify note.srel note.pub note.proof
@@ -72,7 +75,10 @@ Options
              Other workloads default to zero-abort.
   --engine auto (default) tries CUDA, Metal, Vulkan, then CPU
   --engine cpu|metal|cuda|vulkan|xdna2|composite or a list such as cpu+vulkan+xdna2
-  --privacy constant|structural (default constant)
+  --privacy structural|constant-time (default structural, constant is an alias)
+             For identical inputs and coins both modes produce the same receipt.
+             Structural mode allows witness-dependent timing and cache accesses.
+             Constant-time pads selected operations and scrubs engine scratch.
   --stage1   reduce tables and print panel counts without producing a receipt
   --sample   inspect local equations, including every signature root
   --trace    consume all input batches without proving
@@ -80,58 +86,181 @@ Options
   --statement FILE   save the public statement
   --out FILE    save a verified receipt
   --replay FILE   check a saved receipt against the same workload on CPU
-spliff verify RELATION.srel STATEMENT RECEIPT"#;
+spliff verify RELATION.srel STATEMENT RECEIPT [--profile PROFILE]
+             Pin compact, zero-abort, stat-lhl, stat-lhl-72 or co-spliff.
+             Direct three-party receipts require explicit co-spliff selection."#;
 
-fn open_output(path: Option<PathBuf>) -> Result<Option<std::fs::File>> {
-    Ok(match path {
-        Some(path) => Some(std::fs::File::create(path)?),
-        None => None,
-    })
+fn option_value(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<String> {
+    args.next()
+        .filter(|v| !v.is_empty() && !v.starts_with("--"))
+        .ok_or_else(|| format!("missing value after {flag}").into())
 }
 
-fn write_output(file: Option<std::fs::File>, bytes: &[u8]) -> Result<()> {
-    if let Some(mut file) = file {
-        file.write_all(bytes)?;
+// Keep the previous file intact until the operation succeeds. Exclusive
+// sibling files also catch duplicate destinations before proving starts.
+struct Output {
+    file: File,
+    tmp: PathBuf,
+    path: PathBuf,
+}
+
+impl Output {
+    fn open(path: PathBuf) -> Result<Self> {
+        let path = match fs::metadata(&path) {
+            Ok(meta) if meta.is_file() => path.canonicalize()?,
+            Ok(_) => return Err(format!("expected a file at {}", path.display()).into()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => path,
+            Err(e) => return Err(e.into()),
+        };
+        let mut name = path.file_name().ok_or("invalid output path")?.to_owned();
+        name.push(format!(".spliff-{}.tmp", std::process::id()));
+        let tmp = path.with_file_name(name);
+        let mut options = File::options();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let file = options.open(&tmp)
+            .map_err(|e| format!("cannot stage output {}: {e}", path.display()))?;
+        Ok(Self { file, tmp, path })
     }
-    Ok(())
+
+    fn publish(mut self) -> Result<()> {
+        self.file.flush()?;
+        fs::rename(&self.tmp, &self.path)?;
+        self.tmp.clear();
+        Ok(())
+    }
+}
+
+impl Drop for Output {
+    fn drop(&mut self) {
+        if !self.tmp.as_os_str().is_empty() {
+            if let Err(e) = fs::remove_file(&self.tmp) {
+                eprintln!("cannot remove {}: {e}", self.tmp.display());
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct Outputs {
+    srel: Option<Output>,
+    statement: Option<Output>,
+    out: Option<Output>,
+}
+
+impl Outputs {
+    fn open(
+        srel: Option<PathBuf>,
+        statement: Option<PathBuf>,
+        out: Option<PathBuf>,
+    ) -> Result<Self> {
+        Ok(Self {
+            srel: srel.map(Output::open).transpose()?,
+            statement: statement.map(Output::open).transpose()?,
+            out: out.map(Output::open).transpose()?,
+        })
+    }
+
+    fn protect_inputs(&self, inputs: &[Option<&Path>]) -> Result<()> {
+        let outputs = [&self.srel, &self.statement, &self.out];
+        if outputs.iter().all(|f| f.is_none()) {
+            return Ok(());
+        }
+        for path in inputs.iter().flatten() {
+            let input = path.canonicalize()?;
+            if outputs.into_iter().flatten().any(|f| f.path == input) {
+                return Err(format!("output would overwrite input {}", path.display()).into());
+            }
+        }
+        Ok(())
+    }
+
+    fn prepare(&mut self, statement: &[u8], encode: impl FnOnce() -> Result<Vec<u8>>) -> Result<()> {
+        if let Some(file) = &mut self.statement {
+            file.file.write_all(statement)?;
+        }
+        if let Some(file) = &mut self.srel {
+            file.file.write_all(&encode()?)?;
+        }
+        Ok(())
+    }
+
+    fn publish(mut self, proof: &[u8]) -> Result<()> {
+        if let Some(file) = &mut self.out {
+            file.file.write_all(proof)?;
+        }
+        for file in [self.srel, self.statement, self.out].into_iter().flatten() {
+            file.publish()?;
+        }
+        Ok(())
+    }
 }
 
 fn inspect(w: &Witness, all: bool) -> Result<()> {
-    for (t, s) in w.srel.tables.iter().zip(w.streams()) {
+    let streams = w.streams();
+    if streams.len() != w.srel.tables.len() || streams.is_empty() {
+        return Err("expected one stream per table".into());
+    }
+    for (t, s) in w.srel.tables.iter().zip(streams) {
         let n = s.total_rows();
         if n == 0 {
             return Err(format!("empty table {}", t.name).into());
         }
         let width = t.num_hints as usize;
         let pw = (t.public_ties as usize).div_ceil(32);
-        let rows: Vec<u64> = if matches!(
+        let every = matches!(
             t.name.as_str(),
             "tree_root" | "challenge" | "votor_bls_agg" | "ed25519_leader"
-        ) {
-            (0..n).collect()
+        );
+        let mut samples = vec![0, n / 2, n - 1];
+        samples.dedup();
+        let batch = if all || every {
+            let bits = width.saturating_add(pw.saturating_mul(32)).max(1);
+            let capacity = (16_777_216 / bits).clamp(32, 8192) / 32 * 32;
+            n.min(capacity as u64) as usize
         } else {
-            vec![0, n / 2, n - 1]
+            1
         };
-        for i in rows {
-            let mut a = vec![0; pw];
-            let mut b = vec![0; width];
-            s.fill_batch(i, 1, &mut a, &mut b);
-            let public: Vec<_> = (0..t.public_ties as usize)
-                .map(|j| a[j / 32] >> (j % 32) & 1 != 0)
-                .collect();
-            let hints: Vec<_> = b.into_iter().map(|x| x != 0).collect();
-            if !t.check_forward_satisfies_matrix(&public, &hints) {
-                return Err(format!("{} row {i} failed local constraints", t.name).into());
+        let mut words = vec![0; pw * batch];
+        let mut planes = Zeroizing::new(vec![0; width * batch.div_ceil(32)]);
+        let mut evaluator = t.row_evaluator()
+            .ok_or_else(|| format!("invalid schedule for {}", t.name))?;
+        let mut visit = |start: u64| -> Result<()> {
+            let k = (n - start).min(batch as u64) as usize;
+            let pitch = k.div_ceil(32);
+            let a = &mut words[..k * pw];
+            let b = &mut planes[..width * pitch];
+            // Some streams only OR live bits into their destination.
+            if start != 0 {
+                a.fill(0);
+                b.fill(0);
             }
-        }
-        if all {
-            let batch = (16_777_216 / (width + pw * 32).max(1)).clamp(32, 8192) / 32 * 32;
-            let mut a = vec![0; pw * batch];
-            let mut b = vec![0; width * (batch / 32)];
+            s.fill_batch(start, k, a, b);
+            if all {
+                std::hint::black_box((&*a, &*b));
+            }
+            let mut check = |i: u64| -> Result<()> {
+                evaluator.evaluate_packed(a, b, k, (i - start) as usize)
+                    .map(|_| ())
+                    .ok_or_else(|| format!("{} row {i} failed local constraints", t.name).into())
+            };
+            let end = start + k as u64;
+            if every {
+                (start..end).try_for_each(check)
+            } else {
+                samples.iter().copied()
+                    .filter(|i| (start..end).contains(i))
+                    .try_for_each(&mut check)
+            }
+        };
+        if all || every {
             for start in (0..n).step_by(batch) {
-                let k = (n - start).min(batch as u64) as usize;
-                s.fill_batch(start, k, &mut a[..k * pw], &mut b[..width * k.div_ceil(32)]);
-                std::hint::black_box((&a, &b));
+                visit(start)?;
+            }
+        } else {
+            for &start in &samples {
+                visit(start)?;
             }
         }
     }
@@ -145,6 +274,14 @@ fn profile_name(profile: TerminalProfile) -> &'static str {
         TerminalProfile::StatisticalLhlZk => "stat-lhl",
         TerminalProfile::StatisticalLhlZk72 => "stat-lhl-72",
         TerminalProfile::CoSpliffZk => "co-spliff",
+    }
+}
+
+fn parse_privacy(value: &str) -> Result<PrivacyMode> {
+    match value {
+        "structural" => Ok(PrivacyMode::ZkStructuralZeroSkip),
+        "constant-time" | "constant" => Ok(PrivacyMode::ZkConstantTime),
+        _ => Err("expected --privacy structural|constant-time".into()),
     }
 }
 
@@ -162,16 +299,23 @@ fn verify(
     statement: &[u8],
     proof: &[u8],
     prove_time: Option<Duration>,
+    required: Option<TerminalProfile>,
 ) -> Result<()> {
-    let parsed = SpliffProof::from_bytes(proof).ok_or("malformed SPLF60 receipt")?;
+    let parsed = if required == Some(TerminalProfile::CoSpliffZk) {
+        SpliffProof::from_bytes_co_spliff(proof)
+    } else {
+        SpliffProof::from_bytes(proof)
+    }
+    .ok_or("malformed SPLF60 receipt or unexpected profile")?;
+    let profile = required.unwrap_or(parsed.profile);
+    if profile != parsed.profile {
+        return Err("receipt has the wrong terminal profile".into());
+    }
     if matches!(parsed.columns, 3 | 5) {
         vk.warm_folded();
-        if parsed.columns == 5 && !vk.verify(statement, proof) {
-            return Err("receipt rejected".into());
-        }
     }
     let start = Instant::now();
-    if !vk.verify(statement, proof) {
+    if !vk.verify_with_profile(statement, proof, profile) {
         return Err("receipt rejected".into());
     }
     let us = start.elapsed().as_secs_f64() * 1e6;
@@ -183,7 +327,7 @@ fn verify(
     if prove_time.is_some() {
         let mut changed = statement.to_vec();
         changed.push(0);
-        if vk.verify(&changed, proof) {
+        if vk.verify_with_profile(&changed, proof, profile) {
             return Err("verifier accepted a changed statement".into());
         }
     }
@@ -202,6 +346,9 @@ fn verify(
         proof.len() as f64 / 1024.0,
         blake3::Hash::from(vk.vk_digest)
     );
+    if !vk.masks_transcript(proof) {
+        eprintln!("  This receipt has an unmasked transcript. A candidate witness can be checked against it.");
+    }
     Ok(())
 }
 
@@ -210,7 +357,7 @@ fn prove(
     backend: &dyn FusedTableEngine,
     privacy: PrivacyMode,
     profile: TerminalProfile,
-    out: Option<std::fs::File>,
+    outputs: Outputs,
     prepared: Option<Duration>,
 ) -> Result<()> {
     let streams = w.streams();
@@ -219,9 +366,6 @@ fn prove(
         try_prove_relation_with_profile(backend, &w.srel, &w.statement, &streams, privacy, profile)
             .map_err(|e| format!("{} could not prove {} ({e:?})", backend.name(), w.srel.name))?;
     let elapsed = start.elapsed();
-    if SpliffProof::profile_from_bytes(&proof) != Some(profile) {
-        return Err("prover returned the wrong terminal profile".into());
-    }
     if let Some(prepared) = prepared {
         println!(
             "  Total including child generation and circuit preparation {:.3} ms",
@@ -229,9 +373,8 @@ fn prove(
         );
     }
     let vk = VerifierKey::from_srel(w.srel);
-    verify(&vk, &w.statement, &proof, Some(elapsed))?;
-    write_output(out, &proof)?;
-    Ok(())
+    verify(&vk, &w.statement, &proof, Some(elapsed), Some(profile))?;
+    outputs.publish(&proof)
 }
 
 fn recursive_witness(
@@ -239,15 +382,16 @@ fn recursive_witness(
     children: usize,
     profile: TerminalProfile,
     product: recursion::SlotProduct,
+    privacy: PrivacyMode,
 ) -> Result<Witness> {
-    let receipts = recursion::batch(backend, children, profile)?;
+    let receipts = recursion::batch_with_privacy(backend, children, profile, privacy)?;
     let w = recursion::aggregate_proofs(&receipts, profile, product)?;
-    let wires: u64 = w
+    let wires: u128 = w
         .srel
         .tables
         .iter()
         .zip(w.streams())
-        .map(|(t, s)| u64::from(t.num_wires) * s.total_rows())
+        .map(|(t, s)| u128::from(t.num_wires) * u128::from(s.total_rows()))
         .sum();
     println!(
         "{children} verified children · {wires} wires · {:.1} per child · {} public bytes",
@@ -261,6 +405,7 @@ fn demo(
     which: &str,
     backend: &dyn FusedTableEngine,
     profile: TerminalProfile,
+    privacy: PrivacyMode,
     start: Instant,
 ) -> Result<()> {
     const DEMOS: [&str; 4] = ["shielded", "pq", "rv64im", "recursion"];
@@ -298,7 +443,7 @@ fn demo(
             ),
             "recursion" => (
                 "SPLF60 · direct product receipt verified inside a folded proof",
-                recursive_witness(backend, 1, profile, recursion::SlotProduct::default())?,
+                recursive_witness(backend, 1, profile, recursion::SlotProduct::default(), privacy)?,
             ),
             "rv64im" => (
                 "Fibonacci recurrence · circuit specialized to one RV64IM loop · 34 retirements",
@@ -307,7 +452,7 @@ fn demo(
             _ => unreachable!(),
         };
         println!("\n{label}");
-        prove(w, backend, PrivacyMode::ZkConstantTime, profile, None, None)?;
+        prove(w, backend, privacy, profile, Outputs::default(), None)?;
     }
     println!(
         "\nAll selected proofs verified in {:.1} ms",
@@ -323,14 +468,23 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
         return co_spliff::run(args);
     }
     if suite == "verify" {
-        let bytes = std::fs::read(args.next().ok_or(HELP)?)?;
-        let statement = std::fs::read(args.next().ok_or(HELP)?)?;
-        let proof = std::fs::read(args.next().ok_or(HELP)?)?;
+        let srel = args.next().ok_or(HELP)?;
+        let statement = args.next().ok_or(HELP)?;
+        let receipt = args.next().ok_or(HELP)?;
+        let profile = match args.next().as_deref() {
+            None => None,
+            Some("--profile") => Some(match option_value(&mut args, "--profile")?.as_str() {
+                "co-spliff" => TerminalProfile::CoSpliffZk,
+                "stat-lhl-72" => TerminalProfile::StatisticalLhlZk72,
+                name => parse_profile(name)?,
+            }),
+            _ => return Err(HELP.into()),
+        };
         if args.next().is_some() {
             return Err(HELP.into());
         }
-        let key = recursion::key::decode(&bytes).ok_or("invalid .srel")?;
-        return verify(&key, &statement, &proof, None);
+        let key = recursion::key::decode(&fs::read(srel)?).ok_or("invalid .srel")?;
+        return verify(&key, &fs::read(statement)?, &fs::read(receipt)?, None, profile);
     }
     let mut args = args.peekable();
     let name = if suite == "solana-vm" && args.peek().is_none_or(|s| s.starts_with('-')) {
@@ -351,7 +505,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
             return Err(HELP.into());
         }
         let vk = rv64im::rollup::verifier(n, &public, &proof)?;
-        return verify(&vk, &public, &proof, None);
+        return verify(&vk, &public, &proof, None, None);
     }
     let rollup = suite == "rv64im"
         && matches!(
@@ -374,12 +528,13 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     let mut privacy = None;
     let (mut sample, mut trace, mut fast) = (false, false, false);
     let (mut rows, mut input, mut out, mut srel) = (None, None, None, None);
+    let mut seen = std::collections::HashSet::new();
     while let Some(k) = args.next() {
-        let mut val = || {
-            args.next()
-                .ok_or_else(|| format!("missing value after {k}"))
-        };
-        if suite == "demo" && !matches!(k.as_str(), "--engine" | "--profile") {
+        if !seen.insert(k.clone()) {
+            return Err(format!("repeated option {k}").into());
+        }
+        let mut val = || option_value(&mut args, &k);
+        if suite == "demo" && !matches!(k.as_str(), "--engine" | "--profile" | "--privacy") {
             return Err(format!("unexpected demo option {k}").into());
         }
         match k.as_str() {
@@ -395,13 +550,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
             "--levels" if suite == "recursion" => levels = val()?.parse()?,
             "--profile" => profile = Some(parse_profile(&val()?)?),
             "--engine" => engine = val()?,
-            "--privacy" => {
-                privacy = Some(match val()?.as_str() {
-                    "constant" => PrivacyMode::ZkConstantTime,
-                    "structural" => PrivacyMode::ZkStructuralZeroSkip,
-                    _ => return Err("unknown privacy mode".into()),
-                })
-            }
+            "--privacy" => privacy = Some(parse_privacy(&val()?)?),
             "--stage1" => stage1 = true,
             "--replay" => replay = Some(PathBuf::from(val()?)),
             "--sample" => sample = true,
@@ -427,11 +576,13 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
             _ => return Err(format!("unknown argument {k}").into()),
         }
     }
+    let privacy = privacy.unwrap_or(PrivacyMode::ZkStructuralZeroSkip);
     if suite == "demo" {
         return demo(
             &name,
             Fleet::open(&engine)?.backend(),
             profile.unwrap_or(TerminalProfile::CompactZk),
+            privacy,
             total,
         );
     }
@@ -442,9 +593,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
         if input.is_some() || fast || trace || sample || stage1 || replay.is_some() {
             return Err("recursion generates fresh child proofs. Use --srel, --statement and --out to save the outer receipt".into());
         }
-        let stmt_file = open_output(statement)?;
-        let srel_file = open_output(srel)?;
-        let out_file = open_output(out)?;
+        let mut outputs = Outputs::open(srel, statement, out)?;
         let fleet = Fleet::open(&engine)?;
         let backend = fleet.backend();
         let profile = profile.unwrap_or(TerminalProfile::CompactZk);
@@ -455,26 +604,13 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
             backend.name(),
             count
         );
-        let w = recursive_witness(backend, count, profile, product)?;
+        let w = recursive_witness(backend, count, profile, product, privacy)?;
         let prepared = start.elapsed();
-        write_output(stmt_file, &w.statement)?;
-        if let Some(file) = srel_file {
-            let program = recursion::key::Program::Direct(product);
-            write_output(
-                Some(file),
-                &program.encode(count, profile, w.srel.vk_digest())?,
-            )?;
-        }
-        return prove(
-            w,
-            backend,
-            privacy.unwrap_or(PrivacyMode::ZkConstantTime),
-            profile,
-            out_file,
-            Some(prepared),
-        );
+        outputs.prepare(&w.statement, || {
+            recursion::key::Program::Direct(product).encode(count, profile, w.srel.vk_digest())
+        })?;
+        return prove(w, backend, privacy, profile, outputs, Some(prepared));
     }
-    let privacy = privacy.unwrap_or(PrivacyMode::ZkConstantTime);
     let shielded = suite == "contract" && name == "shielded-transfer";
     if (trace || sample || stage1 || replay.is_some()) && profile.is_some() {
         return Err("--profile applies to proof generation only".into());
@@ -518,16 +654,14 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
             || sample
             || trace
             || replay.is_some()
-            || !matches!(privacy, PrivacyMode::ZkConstantTime)
         {
-            return Err("--fold-k 1024 requires CPU proof generation with constant privacy".into());
+            return Err("--fold-k 1024 requires CPU proof generation".into());
         }
         engine = "cpu".into();
     }
     Fleet::validate(&engine)?;
-    let stmt_file = open_output(statement)?;
-    let srel_file = open_output(srel)?;
-    let out_file = open_output(out)?;
+    let mut outputs = Outputs::open(srel, statement, out)?;
+    outputs.protect_inputs(&[input.as_deref(), full_trace.as_deref(), replay.as_deref()])?;
     let fleet = if sample || trace {
         None
     } else {
@@ -658,11 +792,14 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     if shielded {
         println!("Shielded transfer · u64 amounts · 256-bit BLAKE3 commitments and nullifiers");
     }
+    let prepared = start.elapsed();
+    let encoded = w.srel.try_encode().ok_or("invalid relation encoding")?;
+    let digest = blake3::hash(&encoded);
     println!(
         "{}  prepared in {:.3} ms  vk={}",
         w.srel.name,
-        start.elapsed().as_secs_f64() * 1e3,
-        blake3::Hash::from(w.srel.vk_digest())
+        prepared.as_secs_f64() * 1e3,
+        digest
     );
     for (t, s) in w.srel.tables.iter().zip(w.streams()) {
         println!(
@@ -675,10 +812,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
             t.onehot_chunks.len()
         );
     }
-    write_output(stmt_file, &w.statement)?;
-    if let Some(file) = srel_file {
-        write_output(Some(file), &w.srel.encode())?;
-    }
+    outputs.prepare(&w.statement, || Ok(encoded))?;
     if sample || trace {
         inspect(&w, trace)?;
         println!(
@@ -690,33 +824,25 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
             },
             start.elapsed().as_secs_f64() * 1e3
         );
-        return Ok(());
+        return outputs.publish(&[]);
     }
     let fleet = fleet.unwrap();
     let backend = fleet.backend();
-    for (t, input) in w.srel.tables.iter().zip(w.streams()) {
-        let (pack, _) =
-            spliff_core::b4::layout(t.num_wires as usize).ok_or("unsupported table width")?;
-        if input.total_rows().div_ceil(pack as u64) > i32::MAX as u64 / 127 {
-            return Err(format!("{} exceeds signed fold capacity", t.name).into());
-        }
-    }
     if stage1 {
-        let vk = w.srel.vk_digest();
         let statement = blake3::hash(&w.statement);
         for (i, (spec, input)) in w.srel.tables.iter().zip(w.streams()).enumerate() {
-            let mut h = blake3::Hasher::new_keyed(&vk);
-            h.update(statement.as_bytes())
-                .update(&(i as u32).to_le_bytes());
+            let (pack, _) = spliff_core::b4::layout(spec.num_wires as usize)
+                .ok_or("unsupported table width")?;
+            let rows = input.total_rows();
+            if rows == 0 || rows.div_ceil(pack as u64) > i32::MAX as u64 / 127 {
+                return Err(format!("{} has an invalid signed fold size", spec.name).into());
+            }
+            let index = u16::try_from(i)?;
+            let seed = spliff_prover::replay_seed(digest.as_bytes(), statement.as_bytes(), index);
             let begin = Instant::now();
-            let state = backend.prove_table_fused(
-                i.try_into()?,
-                spec,
-                input,
-                h.finalize().as_bytes(),
-                privacy,
-            );
+            let mut state = backend.prove_table_fused(index, spec, input, &seed, privacy);
             let ms = begin.elapsed().as_secs_f64() * 1e3;
+            state.folded_z.zeroize();
             state.telemetry.assert_no_reread_regression();
             println!(
                 "{} stage1_ms={ms:.3} panels={} digest={} workers={:?}",
@@ -726,11 +852,11 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
                 fleet.counts()
             );
         }
-        return Ok(());
+        return outputs.publish(&[]);
     }
     if let Some(path) = replay {
         let proof = std::fs::read(path)?;
-        let mut vk = VerifierKey::from_srel(w.srel.clone());
+        let mut vk = VerifierKey::from_srel_with_digest(w.srel.clone(), *digest.as_bytes());
         if SpliffProof::from_bytes(&proof)
             .ok_or("malformed SPLF60 receipt")?
             .needs_replay()
@@ -745,7 +871,8 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
                 replay_start.elapsed().as_secs_f64() * 1e3
             );
         }
-        return verify(&vk, &w.statement, &proof, None);
+        verify(&vk, &w.statement, &proof, None, None)?;
+        return outputs.publish(&[]);
     }
     println!("  Selected engine  {}", backend.name());
     let profile = profile.unwrap_or(if shielded {
@@ -759,15 +886,15 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
         }
         println!("  Fold K=1024");
         let start = Instant::now();
-        let vk = VerifierKey::from_srel(w.srel.clone());
-        let proof =
-            spliff_prover::folded::prove_folded_1024(&vk, &w.statement, &w.streams(), profile)
-                .map_err(|e| format!("K=1024 fold failed ({e:?})"))?;
-        verify(&vk, &w.statement, &proof, Some(start.elapsed()))?;
-        write_output(out_file, &proof)?;
-        return Ok(());
+        let vk = VerifierKey::from_srel_with_digest(w.srel.clone(), *digest.as_bytes());
+        let proof = spliff_prover::folded::prove_folded_1024_with_privacy(
+            &vk, &w.statement, &w.streams(), privacy, profile,
+        )
+        .map_err(|e| format!("K=1024 fold failed ({e:?})"))?;
+        verify(&vk, &w.statement, &proof, Some(start.elapsed()), Some(profile))?;
+        return outputs.publish(&proof);
     }
-    prove(w, backend, privacy, profile, out_file, None)
+    prove(w, backend, privacy, profile, outputs, None)
 }
 
 #[cfg(test)]
@@ -776,6 +903,43 @@ mod tests {
 
     fn invoke(args: &[&str]) -> Result<()> {
         run(args.iter().map(|s| (*s).to_owned()))
+    }
+
+    #[test]
+    fn wide_folds_accept_both_privacy_modes() -> Result<()> {
+        assert_eq!(PrivacyMode::default(), PrivacyMode::ZkStructuralZeroSkip);
+        assert_eq!(parse_privacy("structural")?, PrivacyMode::default());
+        for name in ["constant-time", "constant"] {
+            assert_eq!(parse_privacy(name)?, PrivacyMode::ZkConstantTime);
+        }
+        assert!(parse_privacy("other").is_err());
+        for mode in [None, Some("structural"), Some("constant-time"), Some("constant")] {
+            let mut args = vec!["rv64im", "fibonacci", "--rows", "34", "--fold-k", "1024"];
+            if let Some(mode) = mode {
+                args.extend(["--privacy", mode]);
+            }
+            // Both policies must reach the same public row-count check.
+            assert_eq!(
+                invoke(&args).unwrap_err().to_string(),
+                "--fold-k 1024 needs a table with at least 513 rows"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn failed_exports_preserve_existing_files() -> Result<()> {
+        let path = std::env::temp_dir().join(format!("spliff-export-{}", std::process::id()));
+        File::create_new(&path)?.write_all(b"original")?;
+        let output = || Some(path.clone());
+        assert!(Outputs::open(output(), output(), None).is_err());
+        let mut files = Outputs::open(output(), None, None)?;
+        assert!(files.protect_inputs(&[Some(&path)]).is_err());
+        files.prepare(&[], || Ok(b"replacement".to_vec()))?;
+        drop(files);
+        assert_eq!(fs::read(&path)?, b"original");
+        fs::remove_file(path)?;
+        Ok(())
     }
 
     #[test]
@@ -812,12 +976,18 @@ mod tests {
             &["recursion", "aggregate", "--rows", "65", "--engine", "cpu"],
             &["recursion", "aggregate", "--input", "."],
             &["recursion", "chain", "--steps", "0"],
+            &["recursion", "chain", "--steps", "4294967296"],
+            &["recursion", "chain", "--steps", "1", "--steps", "2"],
             &["recursion", "chain", "--steps"],
             &["recursion", "chain", "--rows", "2"],
             &["recursion", "chain", "--profile", "stat-lhl"],
             &["recursion", "chain", "--replay", ".", "--tip", "x"],
             &["recursion", "chain", "--replay", ".", "--engine", "metal"],
             &["hashes", "blake3", "--levels", "1"],
+            &["hashes", "blake3", "--out", "--sample"],
+            &["hashes", "blake3", "--privacy", "constant", "--privacy", "structural"],
+            &["cospliff", "spl", "--out", "--csv"],
+            &["cospliff", "spl", "--csv", "--csv"],
             &["contract", "shielded-transfer", "--profile", "bad"],
             &["contract", "spl", "--rows", "1", "--engine", "auto+cpu"],
             &["contract", "spl", "--rows", "1", "--engine", "cpu", "--input", "."],

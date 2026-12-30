@@ -239,7 +239,12 @@ fn xof(input: &[u8], rows: &mut Vec<Block>) -> [u16; 1024] {
     out
 }
 
-fn side(p: &mut &[u8], key: &Digest, rows: &mut Vec<Block>) -> Result<[u16; 1024]> {
+fn side(
+    p: &mut &[u8],
+    key: &Digest,
+    rows: Option<&mut Vec<Block>>,
+    input: &mut Vec<u8>,
+) -> Result<[u16; 1024]> {
     match get::<1>(p)?[0] {
         0 => return Ok([0; 1024]),
         1 => (),
@@ -248,13 +253,33 @@ fn side(p: &mut &[u8], key: &Digest, rows: &mut Vec<Block>) -> Result<[u16; 1024
     let lamports = num(p)?;
     let owner = take(p, 32)?;
     let exec = take(p, 1)?;
+    if exec[0] > 1 {
+        return Err("invalid SBNK executable flag".into());
+    }
     let n = usize::try_from(num(p)?)?;
     let data = take(p, n)?;
     if lamports == 0 {
         return Ok([0; 1024]);
     }
-    let input = [lamports.to_le_bytes().as_slice(), data, exec, owner, key].concat();
-    Ok(xof(&input, rows))
+    let balance = lamports.to_le_bytes();
+    let parts = [balance.as_slice(), data, exec, owner, key];
+    if let Some(rows) = rows {
+        input.clear();
+        input.reserve(n + 73);
+        for part in parts {
+            input.extend_from_slice(part);
+        }
+        return Ok(xof(input, rows));
+    }
+    // The VM emits its own trace for the selected pair. Other callers
+    // replaying just a transfer also need only the lattice contribution.
+    let mut hash = blake3::Hasher::new();
+    for part in parts {
+        hash.update(part);
+    }
+    let mut bytes = [[0; 2]; 1024];
+    hash.finalize_xof().fill(bytes.as_flattened_mut());
+    Ok(bytes.map(u16::from_le_bytes))
 }
 
 fn bank(
@@ -285,20 +310,20 @@ fn bank(
     trace.start(parent, poh, sigs, state)?;
     let mut changes = w.as_ref().map(|w| journal::Journal::new(w, state));
     let mut blake = Vec::new();
+    let mut input = Vec::new();
     for index in 0..n {
         let key = get(&mut p)?;
         let sides = p;
         let start = blake.len();
-        let neg = side(&mut p, &key, &mut blake)?;
+        let journal = changes.as_mut().filter(|_| !trace.indices.contains(&index));
+        let neg = side(&mut p, &key, journal.is_some().then_some(&mut blake), &mut input)?;
         let mid = blake.len();
-        let pos = side(&mut p, &key, &mut blake)?;
+        let pos = side(&mut p, &key, journal.is_some().then_some(&mut blake), &mut input)?;
         trace.record(index, key, &sides[..sides.len() - p.len()], &neg, &pos)?;
         // LtHash is additive. Apply the two VM records last, exactly once,
         // using the account images read from and written to guest RAM.
-        if let Some(j) = changes.as_mut().filter(|_| !trace.indices.contains(&index)) {
-            j.record(&blake, start..mid, mid..blake.len(), &key, neg, pos)?;
-        } else {
-            blake.truncate(start);
+        if let Some(j) = journal {
+            j.record(&blake, start..mid, mid..blake.len(), &key, &neg, &pos)?;
         }
         for j in 0..1024 {
             state[j] = state[j].wrapping_sub(neg[j]).wrapping_add(pos[j]);
@@ -335,14 +360,19 @@ fn registry() -> Vec<(u64, &'static [u8])> {
 // Use the epoch registry as constants. Propagate 5 * selected stake =
 // 4 * total stake + unsigned slack. The outgoing carry for 644
 // weighted voter bits is in [-2, 5 * 644], fitting signed 13 bits.
-fn quorum(w: &mut Witness, selected: &[bool; 644], voters: &[(u64, &[u8])]) {
-    let total = 4 * voters.iter().map(|(stake, _)| stake).sum::<u64>();
-    let signed = 5 * voters
-        .iter()
-        .zip(selected)
-        .filter(|(_, s)| **s)
-        .map(|((v, _), _)| v)
-        .sum::<u64>();
+fn quorum(w: &mut Witness, selected: &[bool; 644], voters: &[(u64, &[u8])]) -> Result<()> {
+    if voters.len() != selected.len() {
+        return Err("unexpected registry size".into());
+    }
+    let mut total = 0u128;
+    let mut signed = 0u128;
+    for (&(stake, _), &voted) in voters.iter().zip(selected) {
+        total += 4 * u128::from(stake);
+        signed += 5 * u128::from(stake) * u128::from(voted);
+    }
+    let total = u64::try_from(total)?;
+    let signed = u64::try_from(signed)?;
+    // Below quorum the final carry cannot vanish, so the row is unsatisfied.
     let slack = signed.wrapping_sub(total);
     let mut mask = vec![0u8; 84];
     for (i, &bit) in selected.iter().enumerate() {
@@ -391,16 +421,18 @@ fn quorum(w: &mut Witness, selected: &[bool; 644], voters: &[(u64, &[u8])]) {
             r.put(c, 13);
         }
     });
+    Ok(())
 }
 
 /// Compute the SHA-256 digest authenticating a starting LtHash lattice.
 pub fn pre_lattice_digest(pre: &[u16; 1024]) -> [u8; 32] {
-    let bytes: Vec<u8> = pre.iter().copied().flat_map(u16::to_le_bytes).collect();
-    sha_chain(&mut vec![], IV, 0, &[&bytes])
+    use sha2::{Digest as _, Sha256};
+    Sha256::digest(pre.map(u16::to_le_bytes).as_flattened()).into()
 }
 
-/// Build a verifier key after checking that the public statement commits to
-/// the caller's expected starting LtHash lattice digest.
+/// Check a capture statement against the expected starting lattice digest.
+/// The caller supplies a trusted relation and must verify the proof against
+/// this same statement. The returned key alone does not fix the digest.
 pub fn capture_verifier(
     srel: SrelBundle,
     statement: &[u8],
@@ -413,39 +445,40 @@ pub fn capture_verifier(
     if statement.len() < count_bytes {
         return Err("truncated capture statement".into());
     }
-    let pre_idx = srel
-        .tables
-        .iter()
-        .position(|t| t.name == "bank_pre_lattice")
-        .ok_or("relation missing bank_pre_lattice table")?;
-    if srel.tables[pre_idx].public_ties != 256 {
-        return Err("unexpected bank_pre_lattice width".into());
-    }
-    let counts = &statement[statement.len() - count_bytes..];
-    let rows = |i: usize| -> Result<usize> {
-        let raw = u64::from_le_bytes(counts[8 * i..8 * i + 8].try_into()?);
-        Ok(usize::try_from(raw)?)
-    };
-    if rows(pre_idx)? != 1 {
-        return Err("unexpected bank_pre_lattice row count".into());
-    }
-    let mut bit_offset = 0usize;
-    for i in 0..pre_idx {
-        bit_offset = bit_offset
-            .checked_add(
-                rows(i)?
-                    .checked_mul(srel.tables[i].public_ties as usize)
-                    .ok_or("statement bit offset overflow")?,
-            )
+    let (mut prefix, mut counts) = statement.split_at(statement.len() - count_bytes);
+    let mut offset = None;
+    let mut bits = 0usize;
+    for table in &srel.tables {
+        let rows = usize::try_from(num(&mut counts)?)?;
+        if table.name == "bank_pre_lattice" {
+            if table.public_ties != 256 || rows != 1 || offset.is_some() {
+                return Err("unexpected bank_pre_lattice layout".into());
+            }
+            offset = Some(bits);
+        }
+        bits = rows
+            .checked_mul(table.public_ties as usize)
+            .and_then(|n| bits.checked_add(n))
             .ok_or("statement bit offset overflow")?;
     }
-    if (bit_offset + 256).div_ceil(8) > statement.len() - count_bytes {
-        return Err("short public prefix for bank_pre_lattice".into());
+    let bit_offset = offset.ok_or("relation missing bank_pre_lattice table")?;
+    let public = take(&mut prefix, bits.div_ceil(8))?;
+    if bits % 8 != 0 && public[bits / 8] >> (bits % 8) != 0 {
+        return Err("nonzero public padding".into());
+    }
+    if take(&mut prefix, APP_DOMAIN.len())? != APP_DOMAIN {
+        return Err("wrong capture statement domain".into());
+    }
+    let name_len = u32::from_le_bytes(get(&mut prefix)?) as usize;
+    if take(&mut prefix, name_len)? != srel.name.as_bytes()
+        || num(&mut prefix)? != prefix.len() as u64
+    {
+        return Err("invalid capture statement trailer".into());
     }
     let mut got = [0u8; 32];
     for bit in 0..256 {
         let pos = bit_offset + bit;
-        if (statement[pos / 8] >> (pos % 8)) & 1 != 0 {
+        if (public[pos / 8] >> (pos % 8)) & 1 != 0 {
             got[bit / 8] |= 1 << (bit % 8);
         }
     }
@@ -517,7 +550,7 @@ pub fn capture_with_trace(root: &Path, slot: u64, sidecar: Option<&Path>) -> Res
         &public,
     );
     let voters = registry();
-    quorum(&mut w, &certificate.selected, &voters);
+    quorum(&mut w, &certificate.selected, &voters)?;
     bank(&journal, slot, bank_hash, Some(&mut w), &mut trace)?;
     w = trace.attach(w, bank_hash)?;
     crypto::signatures(&mut w, &claim, &leaders, &certificate, &voters, sha)?;
@@ -541,10 +574,29 @@ fn account_tree() {
 }
 
 #[test]
+fn capture_statement_framing() -> Result<()> {
+    let mut w = Witness::new("capture", &[42; 32]);
+    quorum(&mut w, &[true; 644], &registry())?;
+    let digest = pre_lattice_digest(&[0x1234; 1024]);
+    let mut t = public_table("bank_pre_lattice", 256, 0);
+    linear(&mut t, [(2, 1), (1, -((digest[0] & 1) as i8))]);
+    w.output_table(t, 1, Some(digest.to_vec()), 1, |_, _| {});
+    capture_verifier(w.srel.clone(), &w.statement, digest)?;
+    let mut bad = w.statement.clone();
+    bad[900usize.div_ceil(8)] ^= 1;
+    assert!(capture_verifier(w.srel.clone(), &bad, digest).is_err());
+    let counts = bad.len() - 16;
+    bad.copy_from_slice(&w.statement);
+    bad[counts..counts + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+    assert!(capture_verifier(w.srel, &bad, digest).is_err());
+    Ok(())
+}
+
+#[test]
 fn quorum_boundary() {
     for (vote, expected) in [(true, true), (false, false)] {
         let mut w = Witness::new("test", &[]);
-        quorum(&mut w, &[vote; 644], &registry());
+        quorum(&mut w, &[vote; 644], &registry()).unwrap();
         let mut metadata = Witness::new("test", &[]).statement;
         metadata.extend(1u64.to_le_bytes());
         assert_eq!(w.statement[644usize.div_ceil(8)..], metadata);

@@ -513,7 +513,7 @@ fn fast_final_receipt() -> Result<()> {
     let mut w = Witness::new("fast-final", blake3::hash(REGISTRY).as_bytes());
     let cert = fixture_cert();
     let voters = registry();
-    quorum(&mut w, &cert.selected, &voters);
+    quorum(&mut w, &cert.selected, &voters)?;
     let mut sha = vec![];
     let msg = cert.message();
     let xmd = sha::Xmd::new(&mut sha, &msg);

@@ -1,6 +1,5 @@
 //! Pads stored as digits of a committed vector, and the sumcheck rounds
-//! sent under them. No receipt format uses this module yet: folded
-//! receipts still send clear rounds and evaluations.
+//! sent under them by the folded protocol.
 //!
 //! Every vector of the folded format holds short digits. A value that
 //! hides a field element must be uniform over the field, so one digit
@@ -19,7 +18,8 @@
 //! (one key block, bound by the root check alone) are therefore fixed
 //! before the sumcheck over the vector starts and readable under chosen
 //! weights one layer later. The same rings hold [`PadCodec::blind_rings`]
-//! rings of uniform digits that make the root itself uniform.
+//! rings of blinding digits. The codec controls the digit distribution
+//! and the entropy budget, without checking the commitment key.
 //!
 //! A sumcheck of a public claim over `n` variables then runs as follows.
 //! Round `i` has pads `a_i, b_i` and sends
@@ -32,11 +32,13 @@
 //! last running claim minus a public combination of the pads, and the
 //! check `L(r) W(r) = that` is one linear equation on the next vector.
 use super::Aff;
+use crate::pcs::eq_bits_e4 as eq_index;
 use alloc::{vec, vec::Vec};
 use spliff_core::{
-    field::{add60, mul60, signed60, P60, PM60_D},
+    field::{add60, mul60, signed60, P60, PM60_D, PM60_SLOTS},
     E4,
 };
+use zeroize::{Zeroize, Zeroizing};
 
 /// How pads and blinding digits are laid out in rings of balanced digits
 /// in `[-2^(bits-1), 2^(bits-1))`.
@@ -72,11 +74,18 @@ impl PadCodec {
         pads.div_ceil(self.per_ring())
     }
 
-    /// Uniform digit rings whose image under `rank` key rows is within
-    /// `2^-128` of uniform by the leftover hash bound: their entropy
-    /// exceeds the `rank * 64 * 60` bits of the image by 256 bits.
+    /// Size a bank of blinding digits independently of the pad packing.
+    /// For each nonempty CRT support, cover its image plus 256 bits and
+    /// 8 bits for the union over 255 supports. Both image and digit bits
+    /// scale with the number of slots, so one slot sets the maximum.
+    pub(crate) const fn blind_rings_for_bits(rank: usize, bits: u32) -> usize {
+        let degree = PM60_D / PM60_SLOTS;
+        (rank * degree * 60 + 264).div_ceil(degree * bits as usize)
+    }
+
+    /// Blinding rings with the same digit width as the pads.
     pub const fn blind_rings(&self, rank: usize) -> usize {
-        (rank * PM60_D * 60 + 256).div_ceil(PM60_D * self.bits as usize)
+        Self::blind_rings_for_bits(rank, self.bits)
     }
 
     const fn half(&self) -> i64 {
@@ -117,9 +126,15 @@ impl PadCodec {
         rings: &mut [[i32; PM60_D]],
         fill: &mut dyn FnMut(&mut [u8]) -> Option<()>,
     ) -> Option<()> {
-        let mut bytes = [0u8; 2 * PM60_D];
-        for ring in rings {
-            fill(&mut bytes)?;
+        if !(1..=16).contains(&self.bits) {
+            return None;
+        }
+        let mut bytes = Zeroizing::new([0u8; 2 * PM60_D]);
+        for ring in rings.iter_mut() {
+            if fill(&mut bytes[..]).is_none() {
+                rings.as_flattened_mut().zeroize();
+                return None;
+            }
             for (dst, pair) in ring.iter_mut().zip(bytes.chunks_exact(2)) {
                 let word = i64::from(u16::from_le_bytes([pair[0], pair[1]]));
                 *dst = ((word & ((1 << self.bits) - 1)) - self.half()) as i32;
@@ -137,15 +152,22 @@ impl PadCodec {
         rings: &mut [[i32; PM60_D]],
         fill: &mut dyn FnMut(&mut [u8]) -> Option<()>,
     ) -> Option<()> {
-        debug_assert!(self.bits as usize * self.digits >= 60);
+        if !(1..=16).contains(&self.bits) || !(1..=PM60_D / 4).contains(&self.digits)
+            || self.digits != 60usize.div_ceil(self.bits as usize)
+        {
+            return None;
+        }
         let mask = (1i64 << self.bits) - 1;
-        for ring in rings {
+        let mut word = Zeroizing::new([0u8; 8]);
+        for ring in rings.iter_mut() {
             *ring = [0; PM60_D];
             for limb in ring[..self.per_ring() * self.coords()].chunks_exact_mut(self.digits) {
                 let v = loop {
-                    let mut word = [0u8; 8];
-                    fill(&mut word)?;
-                    let v = u64::from_le_bytes(word) & ((1 << 60) - 1);
+                    if fill(&mut word[..]).is_none() {
+                        rings.as_flattened_mut().zeroize();
+                        return None;
+                    }
+                    let v = u64::from_le_bytes(*word) & ((1 << 60) - 1);
                     if v < P60 {
                         break v as i64;
                     }
@@ -212,12 +234,6 @@ impl PadCodec {
     }
 }
 
-fn eq_index(r: &[E4], idx: usize) -> E4 {
-    r.iter().enumerate().fold(E4::ONE, |acc, (bit, &x)| {
-        acc.mul(if (idx >> bit) & 1 != 0 { x } else { E4::ONE.sub(x) })
-    })
-}
-
 /// Pads of a masked degree-two sumcheck of a public claim.
 pub const fn sumcheck_pads(vars: usize) -> usize {
     2 * vars
@@ -230,7 +246,8 @@ pub fn mask_terms(r: &[E4], public: E4, first: u32) -> Aff {
     let mut terms = vec![(0, E4::ZERO); 2 * r.len()];
     let mut weight = E4::ONE;
     for (j, &x) in r.iter().enumerate().rev() {
-        let at = first + 2 * j as u32;
+        let at = u32::try_from(2 * j).ok().and_then(|i| first.checked_add(i))
+            .filter(|&i| i < u32::MAX).expect("pad index overflow");
         terms[2 * j] = (at, E4::ZERO.sub(weight.mul(linear(x))));
         terms[2 * j + 1] = (at + 1, E4::ZERO.sub(weight.mul(quadratic(x))));
         weight = weight.scale(P60.div_ceil(2));
@@ -292,10 +309,10 @@ impl Cofactor {
     pub fn new(claim: &Aff) -> Self {
         Self {
             public: claim.c,
-            shift: Aff::default().sub(&Aff {
+            shift: Aff {
                 c: E4::ZERO,
-                terms: claim.terms.clone(),
-            }),
+                terms: claim.terms.iter().map(|&(i, k)| (i, E4::ZERO.sub(k))).collect(),
+            },
         }
     }
 
@@ -304,8 +321,7 @@ impl Cofactor {
     /// are the indices of the round's pads.
     pub fn round(&mut self, p: E4, p_inv: E4, zero: E4, two: E4, x: E4, a: u32, b: u32) {
         let one = self.public.sub(E4::ONE.sub(p).mul(zero)).mul(p_inv);
-        let second = two.sub(one).sub(one).add(zero).scale(P60.div_ceil(2));
-        self.public = zero.add(x.mul(one.sub(zero).add(x.sub(E4::ONE).mul(second))));
+        self.public = crate::pcs::e4_sc_next(zero.add(one), zero, two, x);
         self.shift.terms.push((a, x.sub(p)));
         self.shift.terms.push((b, quadratic(x)));
     }
@@ -352,17 +368,59 @@ mod tests {
     }
 
     #[test]
-    fn blinding_exceeds_the_image_by_256_bits_and_no_more_than_a_ring() {
-        for (codec, want) in [(PadCodec::WIDE, 49), (PadCodec::TABLE, 61)] {
-            let rings = codec.blind_rings(12);
+    fn entropy_failure_clears_partial_output() {
+        for codec in [PadCodec::TABLE, PadCodec::WIDE] {
+            let mut data = [[1; PM60_D]; 3];
+            let mut remaining = 17;
+            assert!(codec.draw(&mut data, &mut |bytes| {
+                remaining -= 1;
+                bytes.fill(1);
+                (remaining > 0).then_some(())
+            }).is_none());
+            assert_eq!(data, [[0; PM60_D]; 3]);
+            data.fill([1; PM60_D]);
+            let mut remaining = 2;
+            assert!(codec.blind(&mut data, &mut |bytes| {
+                remaining -= 1;
+                bytes.fill(1);
+                (remaining > 0).then_some(())
+            }).is_none());
+            assert_eq!(data, [[0; PM60_D]; 3]);
+        }
+    }
+
+    #[test]
+    fn blinding_is_minimal_over_all_nonempty_crt_supports() {
+        use crate::pcs::PCS_RANK;
+
+        // These are entropy budgets. The byte sampler supports up to 16 bits.
+        for (bits, want) in [(1, 753), (2, 377), (12, 63), (15, 51), (18, 42)] {
+            let rings = PadCodec::blind_rings_for_bits(PCS_RANK, bits);
             assert_eq!(rings, want);
-            let ring_bits = PM60_D * codec.bits as usize;
-            let image = 12 * PM60_D * 60;
-            assert!(rings * ring_bits >= image + 256);
-            assert!((rings - 1) * ring_bits < image + 256);
+            for support in 1..=u8::MAX {
+                let coords = 8 * support.count_ones() as usize;
+                assert!(rings * coords * bits as usize >= coords * PCS_RANK * 60 + 264);
+            }
+            assert!((rings - 1) * 8 * (bits as usize) < 8 * PCS_RANK * 60 + 264);
+        }
+        for (codec, want) in [(PadCodec::WIDE, 51), (PadCodec::TABLE, 63)] {
+            assert_eq!(codec.blind_rings(PCS_RANK), want);
             assert_eq!(codec.per_ring() * codec.coords() + PM60_D % codec.coords(), PM60_D);
         }
         assert_eq!((PadCodec::WIDE.per_ring(), PadCodec::TABLE.per_ring()), (4, 3));
+    }
+
+    #[test]
+    fn folded_tree_uses_the_profile_blinding_budget() {
+        use crate::pcs::layers::blind_rings;
+        use spliff_core::TerminalProfile::*;
+
+        for profile in [CompactZk, ZeroAbortZk] {
+            assert_eq!(blind_rings(profile), 64);
+        }
+        for profile in [StatisticalLhlZk, StatisticalLhlZk72] {
+            assert_eq!(blind_rings(profile), 377);
+        }
     }
 
     #[test]

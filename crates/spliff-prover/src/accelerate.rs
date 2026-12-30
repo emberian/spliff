@@ -1,6 +1,9 @@
 //! Expand at most one witness stripe to f32 per Bin1 multiply. Accelerate
 //! selects the execution units. A single signed fold on ARM consumes
 //! packed words directly, after the transcript has supplied its weights.
+use rayon::prelude::*;
+use zeroize::Zeroizing;
+
 #[link(name = "Accelerate", kind = "framework")]
 extern "C" {
     fn cblas_sgemm(
@@ -92,29 +95,41 @@ pub struct Projection {
 
 impl Projection {
     pub fn new(stride: usize, masks: &[u32]) -> Self {
+        Self::build(stride, masks, true)
+    }
+
+    /// Expand on this thread when a caller holds a shared initialization
+    /// lock or is serving a Rayon worker from a scoped device thread.
+    pub fn new_serial(stride: usize, masks: &[u32]) -> Self {
+        Self::build(stride, masks, false)
+    }
+
+    fn build(stride: usize, masks: &[u32], parallel: bool) -> Self {
         assert!((1..=MAX_WIDTH / 32).contains(&stride));
         let rows = masks.len() / (2 * stride);
         assert!(rows <= 4096 && masks.len() == 2 * stride * rows);
         let mut j = vec![0.; rows * stride * 32];
         let (pos, neg) = masks.split_at(rows * stride);
-        #[cfg(target_arch = "aarch64")]
-        if std::arch::is_aarch64_feature_detected!("neon") {
-            // SAFETY: both mask halves contain exactly j.len()/32 words.
-            unsafe {
-                unpack_signed(pos, neg, &mut j);
+        let expand = |dst: &mut [f32], pos: &[u32], neg: &[u32]| {
+            #[cfg(target_arch = "aarch64")]
+            if std::arch::is_aarch64_feature_detected!("neon") {
+                // SAFETY: each mask word has exactly 32 output lanes.
+                return unsafe { unpack_signed(pos, neg, dst) };
             }
-            return Self { stride, rows, j };
-        }
-        unpack(pos, &mut j);
-        let mut tmp = vec![0.; stride * 32];
-        for (src, dst) in neg
-            .chunks_exact(stride)
-            .zip(j.chunks_exact_mut(stride * 32))
-        {
-            unpack(src, &mut tmp);
-            for (v, x) in dst.iter_mut().zip(&tmp) {
-                *v -= x;
+            for ((&a, &b), lanes) in pos.iter().zip(neg).zip(dst.chunks_exact_mut(32)) {
+                for (i, x) in lanes.iter_mut().enumerate() {
+                    *x = ((a >> i) & 1) as f32 - ((b >> i) & 1) as f32;
+                }
             }
+        };
+        const WORDS: usize = 4096;
+        if parallel && pos.len() >= 2 * WORDS {
+            j.par_chunks_mut(WORDS * 32)
+                .zip(pos.par_chunks(WORDS))
+                .zip(neg.par_chunks(WORDS))
+                .for_each(|((dst, a), b)| expand(dst, a, b));
+        } else {
+            expand(&mut j, pos, neg);
         }
         Self { stride, rows, j }
     }
@@ -174,6 +189,22 @@ pub struct ProjectionScratch {
     stripe: Vec<f32>,
 }
 
+impl zeroize::Zeroize for ProjectionScratch {
+    fn zeroize(&mut self) {
+        for buf in [&mut self.y, &mut self.stripe] {
+            if !buf.is_empty() {
+                zeroize::Zeroize::zeroize(buf);
+            }
+        }
+    }
+}
+
+impl Drop for ProjectionScratch {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(self);
+    }
+}
+
 fn stripes(w: &[u32], stride: usize, wf: &mut Vec<f32>, mut run: impl FnMut(usize, usize, &[f32])) {
     let n = w.len() / stride;
     let words = stride.min(8192 / n);
@@ -202,10 +233,11 @@ pub fn fold(w: &[u32], stride: usize, alpha: &[i8]) -> Vec<i32> {
         return z;
     }
     let alpha: Vec<_> = alpha.iter().map(|&x| x as f32).collect();
-    let mut z = vec![0f32; stride * 32];
+    let mut z = Zeroizing::new(vec![0f32; stride * 32]);
+    let mut scratch = Zeroizing::new(Vec::new());
     // SAFETY: alpha[1,n] W[n,k], output Z[start..start+k].
     // Signed byte weights bound all partial sums by 1024*128 < 2^24.
-    stripes(w, stride, &mut Vec::new(), |start, k, wf| unsafe {
+    stripes(w, stride, &mut scratch, |start, k, wf| unsafe {
         cblas_sgemm(
             ROW_MAJOR,
             NO_TRANS,
@@ -223,7 +255,7 @@ pub fn fold(w: &[u32], stride: usize, alpha: &[i8]) -> Vec<i32> {
             k as i32,
         );
     });
-    z.into_iter().map(|x| x as i32).collect()
+    z.iter().map(|&x| x as i32).collect()
 }
 
 // SGEMM has only one output row here. Accumulate a word in registers
@@ -269,8 +301,9 @@ pub(crate) fn tensor(
     };
     assert!(n3 >= 64 && n3 <= MAX_WIDTH && low.j.len() == R * n3);
     let mut scratch = ProjectionScratch::default();
-    let mut words = Vec::new();
-    let mut sums = vec![0i64; R * k];
+    let max_span = fl.w_rings.iter().copied().max()?.min(n3 / 64);
+    let mut words = Zeroizing::new(vec![0u32; 2 * max_span * k]);
+    let mut sums = Zeroizing::new(vec![0i64; R * k]);
     for (t, table) in tables.iter().enumerate() {
         let wr = fl.w_rings[t];
         for (p, panel) in table.chunks_exact(k * wr).enumerate() {
@@ -279,13 +312,13 @@ pub(crate) fn tensor(
                 let base = fl.j_base(t, p) + (first * 64) as u64;
                 let i3 = base as usize & (n3 - 1);
                 let span = (wr - first).min((n3 - i3) / 64);
-                words.clear();
-                for col in panel.chunks_exact(wr) {
-                    for &word in &col[first..first + span] {
-                        words.extend([word as u32, (word >> 32) as u32]);
+                let words = &mut words[..2 * span * k];
+                for (dst, col) in words.chunks_exact_mut(2 * span).zip(panel.chunks_exact(wr)) {
+                    for (pair, &word) in dst.as_chunks_mut::<2>().0.iter_mut().zip(&col[first..]) {
+                        *pair = [word as u32, (word >> 32) as u32];
                     }
                 }
-                low.multiply(i3 / 32, 2 * span, &words, &mut scratch);
+                low.multiply(i3 / 32, 2 * span, words, &mut scratch);
                 let i1 = (base >> (j.l2 + j.l3)) as usize;
                 let i2 = (base >> j.l3) as usize & ((1 << j.l2) - 1);
                 for (r, (dst, dots)) in sums.chunks_mut(k).zip(scratch.y.chunks(k)).enumerate() {

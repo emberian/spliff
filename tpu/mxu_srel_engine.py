@@ -576,7 +576,7 @@ def _library(path):
         "free": (None, [ptr]),
     }
     for name, (ret, args) in signatures.items():
-        version = 2 if name in ("schedule", "rounds", "global") else 1
+        version = {"schedule": 2, "rounds": 3, "global": 2}.get(name, 1)
         fn = getattr(lib, f"spliff_tpu_{name}_v{version}")
         fn.restype, fn.argtypes = ret, args
         setattr(lib, name, fn)
@@ -816,17 +816,17 @@ def _rounds(lib, job, k, device, program, *, observe=None):
     images = np.empty(0, np.uint32) if images is None else np.ascontiguousarray(images, dtype="<u4")
     out = np.empty(1 << 20, np.uint8)
     factors = (c.POINTER(c.c_int8), c.c_size_t)*3
-    project_type = c.CFUNCTYPE(c.c_bool, *factors, c.POINTER(c.c_int32), c.POINTER(c.c_uint64))
+    project_type = c.CFUNCTYPE(c.c_bool, c.c_size_t, *factors, c.POINTER(c.c_int32), c.POINTER(c.c_uint64))
     fold_type = c.CFUNCTYPE(c.c_bool, c.POINTER(c.c_int16), c.POINTER(c.c_int16))
     errors = []
     view = np.ctypeslib.as_array
 
     @project_type
-    def project(a, n1, b, n2, d, n3, y, g):
+    def project(r, a, n1, b, n2, d, n3, y, g):
         try:
-            js = tuple(jnp.asarray(view(p, (1024, n))) for p, n in ((a, n1), (b, n2), (d, n3)))
+            js = tuple(jnp.asarray(view(p, (r, n))) for p, n in ((a, n1), (b, n2), (d, n3)))
             values = program(packed, js)
-            view(y, (k, 1024))[:] = np.asarray(values)
+            view(y, (k, r))[:] = np.asarray(values)
             view(g, (k*(k+1)//2,))[:] = _gram_triangle(gram, k)
             if observe:
                 observe("tensor", program, (packed, js))

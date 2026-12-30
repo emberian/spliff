@@ -6,7 +6,7 @@
 use crate::{
     folded::{self, FoldedLayout},
     links::fold::{Layout, TAU},
-    pcs::{e4_dot, pack_aligned, AlignedSeg, E4Cursor},
+    pcs::{e4_dot, pack_aligned, AlignedSeg},
     tensor_bin1::eq_e4,
     terminal, VerifierKey,
 };
@@ -17,7 +17,7 @@ use spliff_core::{
     SpliffProof, SrelBundle, Transcript,
 };
 
-pub const DOMAIN: &[u8] = b"folded/b4/split/v1";
+pub const DOMAIN: &[u8] = b"folded/b4/hiding/v2";
 pub const B: i64 = 32768;
 pub const C_BASE: i64 = 2048;
 pub const T_BASE: i64 = 4096;
@@ -26,7 +26,6 @@ pub const C_DIGITS: usize = 3;
 pub const AUX: usize = 6;
 pub const RINGS: usize = b4::IMAGE / PM60_D;
 pub const CHUNKS: usize = B4_N / PM60_D;
-pub const HIST: usize = B as usize / PM60_D;
 const MAX_WIDTH: usize = 32768;
 const MAX_PACK: usize = 32;
 const MAX_K: usize = 1024;
@@ -85,41 +84,7 @@ pub fn layout(s: &SrelBundle, n: usize, stmt: &[u8]) -> Option<(Layout, Shape)> 
     let c_len = groups * l.k * rings * C_DIGITS;
     let z_len = pp * width.div_ceil(PM60_D).next_power_of_two() * TAU;
     let aux_len = groups * TAU.next_power_of_two() * rings * AUX;
-    let (segs, total) = pack_aligned(&[z_len, aux_len, 2 * HIST]);
-    // The committed Z tensor needs power-of-two wire and panel strides.
-    // The lookup only needs aligned *intervals* of that tensor. When
-    // whole-segment alignment costs a round, split the three sources into
-    // descending powers of two. Both ends of each copy are then aligned.
-    let lengths = [c_len, z_len, aux_len];
-    let (whole, size) = pack_aligned(&[c_len, z_len, aux_len, HIST]);
-    let live = c_len + z_len + aux_len + HIST;
-    let split = live.next_power_of_two() < size.next_power_of_two();
-    let (lookup, table) = if split {
-        let mut pieces = Vec::new();
-        for (src, &len) in lengths.iter().enumerate() {
-            let mut start = 0;
-            while start < len {
-                let n = 1usize << (len - start).ilog2();
-                pieces.push((src, start, n));
-                start += n;
-            }
-        }
-        let mut sizes: Vec<_> = pieces.iter().map(|x| x.2).collect();
-        sizes.push(HIST);
-        let (mut slots, used) = pack_aligned(&sizes);
-        debug_assert_eq!(used, live);
-        let table = slots.pop()?;
-        (
-            pieces
-                .into_iter()
-                .zip(slots)
-                .map(|((src, start, _), seg)| (src, start, seg))
-                .collect(),
-            table,
-        )
-    } else {
-        ((0..3).map(|i| (i, 0, whole[i])).collect(), whole[3])
-    };
+    let (segs, total) = pack_aligned(&[z_len, aux_len]);
     Some((
         l,
         Shape {
@@ -130,11 +95,7 @@ pub fn layout(s: &SrelBundle, n: usize, stmt: &[u8]) -> Option<(Layout, Shape)> 
             c_len,
             z: segs[0],
             aux: segs[1],
-            hist: segs[2],
             total,
-            lookup,
-            table,
-            log: (live.next_power_of_two() * PM60_D).ilog2() as usize,
         },
     ))
 }
@@ -148,12 +109,7 @@ pub struct Shape {
     pub c_len: usize,
     pub z: AlignedSeg,
     pub aux: AlignedSeg,
-    pub hist: AlignedSeg,
     pub total: usize,
-    // (source index, offset within source, destination in lookup)
-    lookup: Vec<(usize, usize, AlignedSeg)>,
-    pub table: AlignedSeg,
-    pub log: usize,
 }
 impl Shape {
     /// All arities use the complete backend image.
@@ -169,26 +125,12 @@ impl Shape {
     pub fn stride(&self) -> usize {
         self.width.div_ceil(B4_N) * B4_N
     }
-    pub fn lookup_pole(&self, tr: &mut Transcript) -> E4 {
-        tr.draw_e4(if self.lookup.len() == 3 {
-            b"b4/lookup-pole"
-        } else {
-            b"b4/lookup-pole/split"
-        })
-    }
-    pub fn copies(&self, fl: &FoldedLayout) -> impl Iterator<Item = (usize, AlignedSeg)> + '_ {
-        let offsets = self.segments(fl);
-        self.lookup
-            .iter()
-            .map(move |&(src, start, seg)| (offsets[src] + start, seg))
-    }
-    pub fn segments(&self, fl: &FoldedLayout) -> [usize; 4] {
+    pub fn segments(&self, fl: &FoldedLayout) -> [usize; 3] {
         let z = fl.w0_z_levels[0].0.offset;
         [
             fl.w0_c_levels[0].0.offset,
             z + self.z.offset,
             z + self.aux.offset,
-            z + self.hist.offset,
         ]
     }
 }
@@ -248,6 +190,14 @@ impl Weights {
 /// prepared verifier. A different panel count can use a shorter prefix.
 pub fn coefficients(rings: usize) -> Vec<B4Ring> {
     let mut key = b4::key(rings);
+    #[cfg(all(feature = "std", not(target_family = "wasm")))]
+    if key.len() >= 128 && rayon::current_num_threads() > 1 {
+        use rayon::prelude::*;
+        key.par_iter_mut()
+            .with_min_len(16)
+            .for_each(|k| b4::transform(k, true));
+        return key;
+    }
     for k in &mut key {
         b4::transform(k, true);
     }
@@ -267,10 +217,9 @@ fn key_eval(
     // Carrying into the next chunk also changes the sign at X^256.
     let mut kernel = [[E4::ZERO; PM60_D]; 2];
     for d in 0..PM60_D {
-        for i in 0..PM60_D {
-            let v = &mut kernel[(d + i) / PM60_D][d];
-            *v = v.add(x[i].mul(u[(d + i) % PM60_D]));
-        }
+        let split = PM60_D - d;
+        kernel[0][d] = e4_dot(&x[..split], &u[d..]);
+        kernel[1][d] = e4_dot(&x[split..], &u[..d]);
     }
     // Each row weight factors into a 64-coefficient chunk weight and a
     // polynomial weight. Fold the chunk and carry sums into the public
@@ -304,35 +253,47 @@ fn key_eval(
         }
     }
     let stride = shape.stride() / B4_N;
-    let mut sum = E4::ZERO;
-    for (j, &panel) in lane.iter().enumerate() {
-        let start = j * stride * B4_RANK;
-        for (polys, &row) in key[start..].chunks_exact(B4_RANK).take(stride).zip(&rows) {
-            // Each prime contributes two digits below 2^16. Even the low
-            // half sums at most 4 * B4_RANK * B4_N products below 2^48.
-            let mut lo = [0u64; 4];
-            let mut hi = [0u64; 4];
-            let mut blocks = factors.chunks_exact(B4_N);
-            for poly in &polys[..shape.rank] {
-                for plane in [&poly.p1, &poly.p2] {
-                    for (&v, pair) in plane.iter().zip(blocks.next().unwrap()) {
-                        for (digit, e) in [v & 32767, v >> 15].into_iter().zip(pair) {
-                            for limb in 0..4 {
-                                let w = e.0[limb];
-                                lo[limb] += u64::from(w as u32) * u64::from(digit);
-                                hi[limb] += (w >> 32) * u64::from(digit);
-                            }
+    let key = &key[..lane.len() * stride * B4_RANK];
+    let evaluate = |(index, polys): (usize, &[B4Ring])| {
+        let panel = lane[index / stride];
+        let row = rows[index % stride];
+        // Each prime contributes two digits below 2^16. Even the low
+        // half sums at most 4 * B4_RANK * B4_N products below 2^48.
+        let mut lo = [0u64; 4];
+        let mut hi = [0u64; 4];
+        let mut blocks = factors.chunks_exact(B4_N);
+        for poly in &polys[..shape.rank] {
+            for plane in [&poly.p1, &poly.p2] {
+                for (&v, pair) in plane.iter().zip(blocks.next().unwrap()) {
+                    for (digit, e) in [v & 32767, v >> 15].into_iter().zip(pair) {
+                        for limb in 0..4 {
+                            let w = e.0[limb];
+                            lo[limb] += u64::from(w as u32) * u64::from(digit);
+                            hi[limb] += (w >> 32) * u64::from(digit);
                         }
                     }
                 }
             }
-            let dot = E4(core::array::from_fn(|i| {
-                red128_p60(u128::from(lo[i]) + (u128::from(hi[i]) << 32))
-            }));
-            sum = sum.add(panel.mul(row).mul(dot));
         }
+        let dot = E4(core::array::from_fn(|i| {
+            red128_p60(u128::from(lo[i]) + (u128::from(hi[i]) << 32))
+        }));
+        panel.mul(row).mul(dot)
+    };
+    #[cfg(all(feature = "std", not(target_family = "wasm")))]
+    if key.len() >= 16 * B4_RANK && rayon::current_num_threads() > 1 {
+        use rayon::prelude::*;
+        return key
+            .par_chunks_exact(B4_RANK)
+            .enumerate()
+            .with_min_len(4)
+            .map(evaluate)
+            .reduce(|| E4::ZERO, E4::add);
     }
-    sum
+    key.chunks_exact(B4_RANK)
+        .enumerate()
+        .map(evaluate)
+        .fold(E4::ZERO, E4::add)
 }
 
 impl Weights {
@@ -390,26 +351,25 @@ impl Weights {
         let need = rings * B4_RANK;
         #[cfg(feature = "std")]
         let az = {
-            let guard = {
-                let r = vk.b4_coefficients.read().unwrap_or_else(|e| e.into_inner());
-                if r.len() >= need {
-                    r
-                } else {
-                    drop(r);
-                    let grown = coefficients(rings);
-                    {
-                        let mut w = vk
-                            .b4_coefficients
-                            .write()
-                            .unwrap_or_else(|e| e.into_inner());
-                        if w.len() < need {
-                            *w = grown;
-                        }
-                    }
-                    vk.b4_coefficients.read().unwrap_or_else(|e| e.into_inner())
+            // Drop the lock before entering Rayon. A worker can also
+            // serve another verification that needs a wider key.
+            let mut key = vk
+                .b4_coefficients
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if key.len() < need {
+                let grown = coefficients(rings);
+                let mut cache = vk
+                    .b4_coefficients
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                if cache.len() < need {
+                    *cache = std::sync::Arc::new(grown);
                 }
-            };
-            key_eval(&guard, self, u, x, &z[..wr], &lane, shape)
+                key = cache.clone();
+            }
+            key_eval(&key, self, u, x, &z[..wr], &lane, shape)
         };
         #[cfg(not(feature = "std"))]
         let az = {
@@ -423,153 +383,7 @@ impl Weights {
     }
 }
 
-// Logarithmic derivative lookup. A committed multiplicity for each of the
-// 32768 possible signed digits enters the same rational sum with a minus
-// sign. A digit outside this interval would contribute an uncancelled pole.
-// The number of entries is strictly smaller than the characteristic.
-pub type Fraction = [E4; 2];
-pub fn join(a: Fraction, b: Fraction) -> Fraction {
-    [a[0].mul(b[1]).add(a[1].mul(b[0])), a[1].mul(b[1])]
-}
-pub fn mix(a: Fraction, m: E4) -> E4 {
-    a[0].add(m.mul(a[1]))
-}
-pub fn interpolate(a: Fraction, b: Fraction, x: E4) -> Fraction {
-    core::array::from_fn(|i| a[i].add(x.mul(b[i].sub(a[i]))))
-}
-pub fn cubic([a, b, c, d]: [E4; 4], x: E4) -> E4 {
-    let v = b.sub(a);
-    let w = c.sub(b).sub(v);
-    let t = d.sub(c).sub(c.sub(b)).sub(w);
-    let x1 = x.sub(E4::ONE);
-    let x2 = x1.sub(E4::ONE);
-    // P60 = 1 mod 6
-    let third = t.scale((2 * P60 + 1) / 3);
-    a.add(x.mul(v.add(x1.mul(w.add(x2.mul(third)).scale((P60 + 1) / 2)))))
-}
-
-pub struct Lookup {
-    pub point: Vec<E4>,
-    pub scale: E4,
-    pub target: E4,
-}
-pub fn eq_dot(a: &[E4], b: &[E4], len: usize) -> E4 {
-    let mut prod = E4::ONE;
-    let mut prefix = E4::ZERO;
-    for (i, (&u, &v)) in a.iter().zip(b).enumerate() {
-        let left = E4::ONE.sub(u).mul(E4::ONE.sub(v));
-        let right = u.mul(v);
-        prefix = if len >> i & 1 == 0 {
-            prefix.mul(left)
-        } else {
-            prod.mul(left).add(prefix.mul(right))
-        };
-        prod = prod.mul(left.add(right));
-    }
-    if len == 1 << a.len() {
-        prod
-    } else {
-        prefix
-    }
-}
-impl Lookup {
-    pub fn finish(
-        shape: &Shape,
-        tr: &mut Transcript,
-        point: Vec<E4>,
-        v: Fraction,
-        challenge: E4,
-    ) -> Self {
-        let scale = tr.draw_e4(b"b4/lookup-mix");
-        let table = shape.table;
-        let mask = table.prefix_weight(&point[6..]);
-        let index = point[..15]
-            .iter()
-            .enumerate()
-            .fold(E4::ZERO, |x, (i, &b)| x.add(b.scale(1 << i)));
-        let fixed = index
-            .sub(E4::from_scalar(B as u64 / 2))
-            .mul(mask)
-            .add(challenge);
-        let target = v[0].sub(E4::ONE.sub(mask)).add(scale.mul(v[1].sub(fixed)));
-        Self {
-            point,
-            scale,
-            target,
-        }
-    }
-    pub fn segments<'a>(
-        &self,
-        shape: &'a Shape,
-        fl: &FoldedLayout,
-    ) -> impl Iterator<Item = (usize, AlignedSeg, E4)> + 'a {
-        let h = shape.segments(fl)[3];
-        let scale = self.scale;
-        shape
-            .copies(fl)
-            .map(move |(src, seg)| (src, seg, scale))
-            .chain([
-                (h, shape.table, E4::ZERO.sub(E4::ONE)),
-                (h + HIST, shape.table, E4::from_scalar(P60 - B as u64)),
-            ])
-    }
-    pub fn eval(&self, shape: &Shape, fl: &FoldedLayout, r: &[E4]) -> E4 {
-        self.segments(shape, fl)
-            .fold(E4::ZERO, |sum, (offset, seg, w)| {
-                let bits = 6 + seg.log_align;
-                let to = AlignedSeg { offset, ..seg };
-                let h = seg
-                    .prefix_weight(&self.point[6..])
-                    .mul(to.prefix_weight(&r[6..]));
-                sum.add(
-                    w.mul(h)
-                        .mul(eq_dot(&self.point[..bits], &r[..bits], seg.len * PM60_D)),
-                )
-            })
-    }
-    pub(crate) fn verify(
-        shape: &Shape,
-        tr: &mut Transcript,
-        cursor: &mut E4Cursor<'_>,
-    ) -> Option<Self> {
-        let challenge = shape.lookup_pole(tr);
-        let mut point = Vec::new();
-        let mut v = [E4::ZERO; 2];
-        for depth in 0..shape.log {
-            let m = if depth == 0 {
-                E4::ZERO
-            } else {
-                tr.draw_e4(b"b4/lookup-mix")
-            };
-            let mut claim = mix(v, m);
-            let mut next = Vec::with_capacity(depth + 1);
-            for _ in 0..depth {
-                let a = cursor.next_e4()?;
-                let c = cursor.next_e4()?;
-                let d = cursor.next_e4()?;
-                for y in [a, c, d] {
-                    tr.absorb_e4(&y);
-                }
-                let x = tr.draw_e4(b"b4/lookup-sc");
-                claim = cubic([a, claim.sub(a), c, d], x);
-                next.push(x);
-            }
-            let left = [cursor.next_e4()?, cursor.next_e4()?];
-            let right = [cursor.next_e4()?, cursor.next_e4()?];
-            if eq_dot(&point, &next, 1 << depth).mul(mix(join(left, right), m)) != claim {
-                return None;
-            }
-            for y in left.into_iter().chain(right) {
-                tr.absorb_e4(&y);
-            }
-            let x = tr.draw_e4(b"b4/lookup-child");
-            v = interpolate(left, right, x);
-            next.insert(0, x);
-            point = next;
-        }
-        Some(Self::finish(shape, tr, point, v, challenge))
-    }
-}
+pub use crate::range::eq_prefix as eq_dot;
 
 #[cfg(test)]
 mod tests {
@@ -578,10 +392,6 @@ mod tests {
     fn b4_folded_no_wrap() {
         let (lo, hi) = residual_bounds();
         assert!(lo.max(hi) < i128::from(P60 / 2));
-        for i in 0..4 {
-            let grid = [2, 9, 28, 81].map(E4::from_scalar);
-            assert_eq!(cubic(grid, E4::from_scalar(i)), grid[i as usize]);
-        }
     }
 
     fn rank_relation() -> SrelBundle {
@@ -665,25 +475,9 @@ mod tests {
         large.tables[0].num_wires = 20562;
         let (l, shape) = layout(&large, 65536, &[]).unwrap();
         let fl = FoldedLayout::for_schedule(&large, &l, Some(&shape)).unwrap();
-        assert_eq!(shape.log, 26);
-        let mut used = vec![false; 1 << (shape.log - 6)];
-        let mut next = shape.segments(&fl);
-        let starts = next;
-        for (&(src, _, _), (from, seg)) in shape.lookup.iter().zip(shape.copies(&fl)) {
-            assert_eq!(next[src], from);
-            assert_eq!(from % seg.align, 0);
-            next[src] += seg.len;
-            for live in &mut used[seg.offset..][..seg.len] {
-                assert!(!core::mem::replace(live, true));
-            }
-        }
-        for (i, len) in [shape.c_len, shape.z.len, shape.aux.len]
-            .into_iter()
-            .enumerate()
-        {
-            assert_eq!(next[i] - starts[i], len);
-        }
-        assert!(used[shape.table.offset..][..HIST].iter().all(|&x| !x));
+        let [c, z, q] = shape.segments(&fl);
+        assert!(c + shape.c_len <= fl.w0_total);
+        assert!(z + shape.z.len <= q || q + shape.aux.len <= z);
         for n in [32, 64, 128, 256, 512, 1024] {
             let (l, shape) = layout(&s, n, &[]).unwrap();
             assert_eq!(l.k, n);

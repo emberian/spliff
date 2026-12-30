@@ -55,6 +55,15 @@ pub(super) fn try_run<T: Send, E>(
         return Ok(());
     }
     let workers = rayon::current_num_threads().min(count);
+    if workers == 1 {
+        crate::pin_current_rayon_worker();
+        let mut slot = init();
+        for index in 0..count {
+            produce(index, &mut slot);
+            consume(index, &slot)?;
+        }
+        return Ok(());
+    }
     let slots: Vec<_> = (0..count.min(2 * workers))
         .map(|_| Slot {
             ready: AtomicBool::new(false),
@@ -111,6 +120,12 @@ pub(super) fn try_run<T: Send, E>(
             // Never reserve a panel outside the window, even when several
             // workers race for the last free slot.
             if i == count || i >= reduced.load(Acquire).saturating_add(slots.len()) {
+                // A stream or the ordered sink may be awaiting Rayon work
+                // (including a broadcast) on this very worker.
+                if matches!(rayon::yield_now(), Some(rayon::Yield::Executed)) {
+                    spins = 0;
+                    continue;
+                }
                 if spins < 16 {
                     spins += 1;
                     std::thread::yield_now();
@@ -148,6 +163,28 @@ pub(super) fn try_run<T: Send, E>(
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn serial_sink_error_stops_input_immediately() {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let produced = AtomicUsize::new(0);
+        let result = pool.install(|| {
+            try_run(
+                10,
+                || 0,
+                |i, slot| {
+                    produced.fetch_add(1, Relaxed);
+                    *slot = i;
+                },
+                |i, slot| {
+                    assert_eq!(i, *slot);
+                    if i == 2 { Err(i) } else { Ok(()) }
+                },
+            )
+        });
+        assert_eq!(result, Err(2));
+        assert_eq!(produced.load(Relaxed), 3);
+    }
 
     #[test]
     fn delayed_head_allows_next_wave_but_bounds_ring() {

@@ -84,7 +84,7 @@ fn main() -> Result<()> {
             .map(|t| t.num_wires)
             .collect::<Vec<_>>()
     );
-    let privacy = PrivacyMode::ZkConstantTime;
+    let privacy = PrivacyMode::default();
     let profile = TerminalProfile::ZeroAbortZk;
     let start = Instant::now();
     let proof = match scheme.as_str() {

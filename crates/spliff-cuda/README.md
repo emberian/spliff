@@ -40,14 +40,8 @@ session falls back to packed host contractions. The host owns the transcript.
   and returns four field limbs (32 bytes) per unpadded ring. Smaller
   trees, missing kernels and allocation failures use the packed host
   digits independently for C and Z.
-* The [range kernels](kernels/range.cuh) keep the signed leaves and
-  internal numerator/denominator pairs on the GPU. Each sumcheck round
-  returns two E4 coefficients. The host derives the missing endpoint,
-  absorbs the messages and supplies the next challenge. Layers finish
-  on the CPU once 512 pairs remain. For N digits the device uses 98N
-  bytes plus the 128 KiB multiplicity table, reusing earlier levels as
-  scratch. If this allocation fails, the host streams the original tree.
-  The CPU drives the Gram and linear sumchecks and the terminal opening.
+* The host checks signed digit ranges with a masked vanishing-polynomial
+  sumcheck and drives the Gram, linear and terminal openings.
 
 Set `SPLIFF_FOLDED_TIMINGS=1` for elapsed times, tensor dimensions and
 host witness bytes. The trace interval includes the CUDA Gram computation.

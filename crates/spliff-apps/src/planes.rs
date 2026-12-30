@@ -27,7 +27,8 @@ impl<F: Fn(&mut Planes) + Send + Sync> TableInputStream for Packed<F> {
     fn fill_batch(&self, start: u64, n: usize, public: &mut [u32], hints: &mut [u32]) {
         assert!(start <= self.total_rows() && n as u64 <= self.total_rows() - start);
         public.fill(0);
-        let (dst, extra) = hints.split_at_mut(self.width * n.div_ceil(32));
+        let words = self.width.checked_mul(n.div_ceil(32)).expect("packed batch size");
+        let (dst, extra) = hints.split_at_mut(words);
         extra.fill(0);
         if n != 0 {
             let mut out = Planes::new(start as usize, n, dst);
@@ -43,27 +44,7 @@ pub(super) struct Planes<'a> {
     remaining: &'a mut [u32],
 }
 
-// Exchange off-diagonal submatrices of successively smaller squares.
-// Input word i, bit j becomes output plane j, lane i (both LSB first).
-#[inline]
-pub(super) fn transpose(x: &mut [u32; 32]) {
-    #[inline(always)]
-    fn swap<const D: usize>(x: &mut [u32; 32], mask: u32) {
-        for pair in x.chunks_exact_mut(2 * D) {
-            let (a, b) = pair.split_at_mut(D);
-            for (l, r) in a.iter_mut().zip(b) {
-                let bits = ((*l >> D) ^ *r) & mask;
-                *l ^= bits << D;
-                *r ^= bits;
-            }
-        }
-    }
-    swap::<16>(x, 0x0000_ffff);
-    swap::<8>(x, 0x00ff_00ff);
-    swap::<4>(x, 0x0f0f_0f0f);
-    swap::<2>(x, 0x3333_3333);
-    swap::<1>(x, 0x5555_5555);
-}
+pub(super) use spliff_core::srel::transpose32 as transpose;
 
 impl<'a> Planes<'a> {
     pub fn new(start: usize, n: usize, remaining: &'a mut [u32]) -> Self {
@@ -75,10 +56,30 @@ impl<'a> Planes<'a> {
     }
 
     fn take(&mut self, bits: usize) -> &'a mut [u32] {
-        let (field, rest) =
-            std::mem::take(&mut self.remaining).split_at_mut(bits * self.n.div_ceil(32));
+        let words = bits.checked_mul(self.n.div_ceil(32)).expect("packed field size");
+        let (field, rest) = std::mem::take(&mut self.remaining).split_at_mut(words);
         self.remaining = rest;
         field
+    }
+
+    /// Copy already bit-sliced fields stored in groups of 64 rows.
+    pub fn copy_groups(&mut self, width: usize, groups: &[u64]) {
+        let pitch = self.n.div_ceil(32);
+        let field = self.take(width);
+        for k in 0..pitch {
+            let row = self.start + 32 * k;
+            let shift = row % 64;
+            let live = (self.n - 32 * k).min(32);
+            let mask = u32::MAX >> (32 - live);
+            let src = &groups[row / 64 * width..];
+            for (j, dst) in field.chunks_exact_mut(pitch).enumerate() {
+                let mut bits = src[j] >> shift;
+                if shift + live > 64 {
+                    bits |= src[width + j] << (64 - shift);
+                }
+                dst[k] = bits as u32 & mask;
+            }
+        }
     }
 
     /// Give each task contiguous ownership of whole fields. This is
@@ -104,7 +105,7 @@ impl<'a> Planes<'a> {
     pub fn words(&mut self, count: usize, load: impl Fn(usize, usize) -> u32 + Sync) {
         let (start, n) = (self.start, self.n);
         let pitch = n.div_ceil(32);
-        let dst = self.take(32 * count);
+        let dst = self.take(32usize.checked_mul(count).expect("packed word width"));
         let write = |(j, field): (usize, &mut [u32])| {
             for k in 0..pitch {
                 let offset = k * 32;
@@ -119,7 +120,7 @@ impl<'a> Planes<'a> {
                 }
             }
         };
-        if n * count >= 16384 && count > 1 {
+        if n.saturating_mul(count) >= 16384 && count > 1 {
             dst.par_chunks_exact_mut(32 * pitch)
                 .enumerate()
                 .for_each(write);
@@ -140,12 +141,39 @@ impl<'a> Planes<'a> {
             for (i, row) in tile[..live].iter_mut().enumerate() {
                 *row = next(self.start + offset + i);
             }
-            for (j, dst) in field.chunks_exact_mut(32 * pitch).enumerate() {
-                let mut x = std::array::from_fn(|i| (tile[i][j / 2] >> (32 * (j % 2))) as u32);
-                transpose(&mut x);
-                for (plane, v) in dst.chunks_exact_mut(pitch).zip(x) {
-                    plane[k] = v;
-                }
+            Self::store_tile(field, pitch, k, &tile);
+        }
+    }
+
+    // Generate both sides of a transition once, with selector planes
+    // between them. Keep the producer state live across tile boundaries.
+    pub fn transitions<const N: usize>(
+        &mut self,
+        selectors: impl FnOnce(&mut Self),
+        mut next: impl FnMut(usize) -> ([u64; N], [u64; N]),
+    ) {
+        let pitch = self.n.div_ceil(32);
+        let before = self.take(64 * N);
+        selectors(self);
+        let after = self.take(64 * N);
+        for k in 0..pitch {
+            let offset = k * 32;
+            let mut inputs = [[0; N]; 32];
+            let mut outputs = [[0; N]; 32];
+            for lane in 0..(self.n - offset).min(32) {
+                (inputs[lane], outputs[lane]) = next(self.start + offset + lane);
+            }
+            Self::store_tile(before, pitch, k, &inputs);
+            Self::store_tile(after, pitch, k, &outputs);
+        }
+    }
+
+    fn store_tile<const N: usize>(field: &mut [u32], pitch: usize, k: usize, tile: &[[u64; N]; 32]) {
+        for (j, dst) in field.chunks_exact_mut(32 * pitch).enumerate() {
+            let mut x = std::array::from_fn(|i| (tile[i][j / 2] >> (32 * (j % 2))) as u32);
+            transpose(&mut x);
+            for (plane, v) in dst.chunks_exact_mut(pitch).zip(x) {
+                plane[k] = v;
             }
         }
     }
@@ -213,6 +241,25 @@ impl<'a> Planes<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unaligned_groups_and_zero_padding() {
+        let groups = [!0u64, 0x55, 1, !0, 0xa5, !0];
+        for start in 0..64 {
+            for n in [1usize, 32, 33, 64, 65] {
+                let pitch = n.div_ceil(32);
+                let mut words = vec![!0; 2 * pitch];
+                Planes::new(start, n, &mut words).copy_groups(2, &groups);
+                for j in 0..2 {
+                    for i in 0..32 * pitch {
+                        let row = i + start;
+                        let expected = i < n && (groups[row / 64 * 2 + j] >> (row % 64)) & 1 == 1;
+                        assert_eq!(words[j * pitch + i / 32] >> (i % 32) & 1, u32::from(expected));
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn tiles_match_scalar_on_unaligned_ranges() {

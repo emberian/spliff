@@ -202,17 +202,41 @@ fn mixed() -> TableSpec {
     reduce(&mut t, terms, 2 + 5 * 23, DIV, 12);
     t
 }
+// All products on diagonal x + y = d have the same reduced weight.
+// Reversing one operand aligns every such pair for one population count.
+fn mixed_sum(v: u64, k: u64) -> i64 {
+    let reversed = k.reverse_bits();
+    (0..45)
+        .map(|d| {
+            let pairs = (v & (reversed >> (63 - d))).count_ones();
+            i64::from(pairs) * ((1i64 << d) % Q)
+        })
+        .sum()
+}
+
+#[test]
+fn mixed_sum_matches_bit_products() {
+    let values = [0, 1, 2, 1 << 22, 0x555555, 0x2aaaaa, Q as u64 - 1];
+    for v in values {
+        for k in values {
+            let mut expected = 0;
+            for x in 0..23 {
+                for y in 0..23 {
+                    expected += ((1i64 << (x + y)) % Q) * ((v >> x) & (k >> y) & 1) as i64;
+                }
+            }
+            assert_eq!(mixed_sum(v, k), expected);
+        }
+    }
+}
+
 fn write_mixed(row: &mut Row, rec: &Record, i: usize) {
     let factors = rec.key.factors(i);
     let mut sum = 0i64;
     for (j, k) in factors.into_iter().enumerate() {
         let v = rec.hat[j][i % 256];
         row.put(v as u64, 23);
-        for x in 0..23 {
-            for y in 0..23 {
-                sum += ((1i64 << (x + y)) % Q) * ((k >> y) & (v >> x) & 1);
-            }
-        }
+        sum += mixed_sum(v as u64, k as u64);
     }
     row.put(rec.hat[5 + i / 256][i % 256] as u64, 23);
     for k in factors {

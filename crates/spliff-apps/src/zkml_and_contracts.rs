@@ -1,6 +1,6 @@
 //! Routed Q4TEXT02 integer projections and small contract witnesses.
 use super::*;
-use spliff_core::{field::signed60, HotwireLinkSpec, PrivacyMode, Slot8, P60};
+use spliff_core::{field::signed60, HotwireLinkSpec, PrivacyMode, P60};
 use std::sync::Arc;
 use std::{
     fs::File,
@@ -8,6 +8,7 @@ use std::{
     path::Path,
     sync::Mutex,
 };
+use zeroize::{Zeroize, Zeroizing};
 
 mod contracts;
 mod dag;
@@ -21,6 +22,7 @@ pub use contracts::{contract, threshold_delegation, transfers, Asset, Transfer};
 pub use delegation::{CustodianShare, Custody, DelegationKey, ShareImage, Threshold};
 pub use masks::{m_mask, MaskRing, MaskWidth};
 pub use router::RouterPrivacy;
+pub(crate) use router::Decision;
 use router::{EXPERTS, LAYERS, SLOTS};
 pub use shielded::{shielded_transfers, shielded_transfers_with_paths, Note, ShieldedTransfer};
 pub const QWEN_PRIVACY: PrivacyMode = PrivacyMode::ZkStructuralZeroSkip;
@@ -50,8 +52,7 @@ impl Port {
     }
 
     fn encode(&mut self, wire: u32, mut weight: i64) {
-        // The largest term is a quotient bit with weight 2^38. SREL
-        // permits shifts through 34 and an additional signed byte.
+        // Keep the original shift cap for byte-compatible relation keys.
         assert!(weight.unsigned_abs() <= 1 << 38);
         while weight != 0 {
             let shift = weight.trailing_zeros().min(34);
@@ -110,27 +111,15 @@ fn finish_dot(t: &mut TableSpec, mut sum: Port, end: u32) {
     sum.check(t);
 }
 
-// Eight stripes of signed W4A8 products, summed in Slot8. The width is
-// at most 2048, so centered lifting agrees with the i32 dot product.
+// Low nibble first. Even 2048 products of magnitude 8 * 128 fit in i32.
 fn dot(weights: &[u8], x: &[u8]) -> i32 {
-    let mut sums = Slot8::ZERO;
-    for (bytes, packed) in x.chunks(64).zip(weights.chunks(32)) {
-        let mut lanes = [0i32; 8];
-        for (i, &a) in bytes.iter().enumerate() {
-            let b = packed[i / 2] >> (4 * (i % 2));
-            let k = (b << 4) as i8 >> 4;
-            lanes[i % 8] += i32::from(k) * (i32::from(a) - 128);
-        }
-        sums = sums.add(Slot8(lanes.map(|s| signed60(s.into()))));
-    }
-    sums.0
-        .into_iter()
-        .map(|v| {
-            if v > P60 / 2 {
-                (v as i64 - P60 as i64) as i32
-            } else {
-                v as i32
-            }
+    let (pairs, tail) = x.as_chunks::<2>();
+    assert!(tail.is_empty() && weights.len() >= pairs.len());
+    weights.iter().zip(pairs)
+        .map(|(&w, &[lo, hi])| {
+            let a = i32::from((w << 4) as i8 >> 4);
+            let b = i32::from(w as i8 >> 4);
+            a * (i32::from(lo) - 128) + b * (i32::from(hi) - 128)
         })
         .sum()
 }
@@ -138,8 +127,9 @@ fn dot(weights: &[u8], x: &[u8]) -> i32 {
 fn put_dot(r: &mut Row, weights: &[u8], x: &[u8], before: i32, after: i32) {
     // Contiguous packed weights allow a single link per hash block.
     r.bytes(weights);
-    for &value in x {
-        r.put((value ^ 128).into(), 8);
+    debug_assert_eq!(x.len(), WIDTH);
+    for &word in x.as_chunks::<8>().0 {
+        r.put(u64::from_le_bytes(word) ^ 0x8080_8080_8080_8080, 64);
     }
     r.put(before as u32 as u64, 32);
     r.put(after as u32 as u64, 32);
@@ -217,16 +207,33 @@ struct Window {
     weights: Vec<u8>,
     kernel: Option<ExpertKernel>,
     prefixes: Vec<i32>,
+    previous: Option<(usize, i32)>,
+}
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        self.weights.zeroize();
+        self.x.zeroize();
+        self.out.zeroize();
+        self.prefixes.zeroize();
+        if let Some((_, sum)) = &mut self.previous {
+            sum.zeroize();
+        }
+    }
 }
 impl Window {
     fn rank(&mut self, m: &Matrix, j: usize, k: usize) -> Result<()> {
         if self.rank != Some((j, k)) {
-            self.x = read(&mut self.file, m.input + (k * m.width) as u64, m.width)?;
-            self.out = read(
-                &mut self.file,
-                m.product + (4 * k * m.rows) as u64,
-                4 * m.rows,
-            )?;
+            self.rank = None;
+            self.previous = None;
+            self.x.zeroize();
+            self.out.zeroize();
+            self.x.resize(m.width, 0);
+            self.out.resize(4 * m.rows, 0);
+            self.file.seek(SeekFrom::Start(m.input + (k * m.width) as u64))?;
+            self.file.read_exact(&mut self.x)?;
+            self.file.seek(SeekFrom::Start(m.product + (4 * k * m.rows) as u64))?;
+            self.file.read_exact(&mut self.out)?;
             let squares = self
                 .x
                 .iter()
@@ -252,13 +259,17 @@ impl Window {
         let start = (expert as usize * m.rows + row) * m.width / 2;
         let page = start / PAGE;
         if self.page != Some((j, page)) {
-            let data = read(&m.weights, (page * PAGE) as u64, PAGE)?;
+            self.page = None;
+            self.previous = None;
+            self.weights.resize(PAGE, 0);
+            let mut file = &m.weights;
+            file.seek(SeekFrom::Start((page * PAGE) as u64))?;
+            file.read_exact(&mut self.weights)?;
             if let Some(pages) = &m.authenticated_pages {
-                if pages[page] != Some(blake3::hash(&data)) {
+                if pages[page] != Some(blake3::hash(&self.weights)) {
                     return Err("expert page changed during replay".into());
                 }
             }
-            self.weights = data;
             self.prefixes.clear();
             self.page = Some((j, page));
         }
@@ -267,7 +278,7 @@ impl Window {
         // intermediate sums, even though the final value is recorded.
         if let Some(kernel) = &self.kernel {
             if self.prefixes.is_empty() {
-                let products = kernel(&self.weights, &self.x, WIDTH)?;
+                let products = Zeroizing::new(kernel(&self.weights, &self.x, WIDTH)?);
                 let blocks = PAGE * 2 / WIDTH;
                 if products.len() != blocks * parts {
                     return Err("invalid expert result length".into());
@@ -288,29 +299,24 @@ impl Window {
         let x = &self.x[offset..offset + WIDTH];
         let weights = &data[offset / 2..offset / 2 + WIDTH / 2];
         let block = (start % PAGE * 2 + offset) / WIDTH;
-        let before = if self.kernel.is_none() {
-            dot(data, &self.x[..offset])
-        } else if offset == 0 {
+        let before = if offset == 0 {
             0
-        } else {
-            self.prefixes[block - 1]
-        };
-        let after = if offset + WIDTH == m.width {
-            let captured = i32::from_le_bytes(self.out[row * 4..row * 4 + 4].try_into()?);
-            let computed = if self.kernel.is_some() {
-                self.prefixes[block]
-            } else {
-                before + dot(weights, x)
-            };
-            if computed != captured {
-                return Err("expert product disagrees with Q4ROWS01".into());
-            }
-            captured
         } else if self.kernel.is_some() {
+            self.prefixes[block - 1]
+        } else if let Some((_, sum)) = self.previous.filter(|(prev, _)| *prev + 1 == index) {
+            sum
+        } else {
+            dot(data, &self.x[..offset])
+        };
+        let after = if self.kernel.is_some() {
             self.prefixes[block]
         } else {
             before + dot(weights, x)
         };
+        if offset + WIDTH == m.width && after.to_le_bytes() != self.out[row * 4..row * 4 + 4] {
+            return Err("expert product disagrees with Q4ROWS01".into());
+        }
+        self.previous = Some((index, after));
         put_dot(r, weights, x, before, after);
         // Reset at each output channel. Only intermediate accumulators
         // cross a row boundary. The channel result stays in the matrix.
@@ -521,16 +527,15 @@ fn qwen_replay(
         }
     };
     let seed = if privacy == RouterPrivacy::PrivateMlweOneHot {
-        Some(match optional("router.seed")? {
-            Some(bytes) => bytes
-                .try_into()
-                .map_err(|_| "expected 32-byte router seed")?,
+        let mut key = Zeroizing::new([0u8; 32]);
+        match optional("router.seed")?.map(Zeroizing::new) {
+            Some(bytes) if bytes.len() == 32 => key.copy_from_slice(&bytes),
+            Some(_) => return Err("expected 32-byte router seed".into()),
             None => {
-                let mut fresh = [0; 32];
-                getrandom::fill(&mut fresh).map_err(|_| "router entropy")?;
-                fresh
+                getrandom::fill(&mut key[..]).map_err(|_| "router entropy")?;
             }
-        })
+        }
+        Some(key)
     } else {
         None
     };
@@ -597,6 +602,7 @@ fn qwen_replay(
         weights: vec![],
         kernel,
         prefixes: vec![],
+        previous: None,
     }));
     contractions(&mut w, matrices.clone(), window.clone(), end);
     lookups(&mut w, matrices, window, tokens * SLOTS);
@@ -696,6 +702,7 @@ mod tests {
                     .collect())
             })),
             prefixes: vec![],
+            previous: None,
         };
         let mut w = Witness::new("paged-test", &[]);
         contractions(&mut w, matrices, Arc::new(Mutex::new(buf)), 512);

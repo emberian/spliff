@@ -212,18 +212,16 @@ impl State {
                 None if old.is_none() => Trie::default(),
                 None => return Err(format!("unrecorded nonempty account {addr}").into()),
             };
-            for s in d.storage.keys() {
+            for (s, &v) in &d.storage {
+                let slot = key(s.to_be_bytes::<32>());
                 if !self.loaded.contains(&(addr, *s))
-                    && storage.get::<U256>(key(s.to_be_bytes::<32>()))?.is_some()
+                    && storage.get::<U256>(slot)?.is_some()
                 {
                     return Err(format!("unrecorded nonzero storage at {addr} slot {s}").into());
                 }
+                storage.update(slot, (!v.is_zero()).then_some(v));
             }
             let new = if let Some(a) = d.info().filter(|a| !a.is_empty()) {
-                for (s, &v) in &d.storage {
-                    let slot = key(s.to_be_bytes::<32>());
-                    storage.update(slot, (!v.is_zero()).then_some(v));
-                }
                 Some(TrieAccount::new(
                     a.nonce,
                     a.balance,
@@ -233,10 +231,10 @@ impl State {
             } else {
                 None
             };
-            if new != self.post.get::<TrieAccount>(k)? {
+            let expected = self.post.get::<TrieAccount>(k)?;
+            if new != expected {
                 return Err(format!(
-                    "post-state mismatch at {addr} old {old:?} computed {new:?} expected {:?}",
-                    self.post.get::<TrieAccount>(k)?
+                    "post-state mismatch at {addr} old {old:?} computed {new:?} expected {expected:?}"
                 )
                 .into());
             }

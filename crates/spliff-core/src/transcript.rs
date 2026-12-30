@@ -26,10 +26,17 @@ impl Transcript {
     // All lengths are byte counts, independent of the target word size.
     #[inline]
     fn frame(&mut self, kind: u8, label: &[u8], n: usize) {
-        self.hasher.update(&[kind]);
-        self.hasher.update(&(label.len() as u64).to_le_bytes());
-        self.hasher.update(label);
-        self.hasher.update(&(n as u64).to_le_bytes());
+        let mut header = [0; 17];
+        header[0] = kind;
+        header[1..9].copy_from_slice(&(label.len() as u64).to_le_bytes());
+        header[9..].copy_from_slice(&(n as u64).to_le_bytes());
+        if label.is_empty() {
+            self.hasher.update(&header);
+        } else {
+            self.hasher.update(&header[..9]);
+            self.hasher.update(label);
+            self.hasher.update(&header[9..]);
+        }
     }
 
     #[inline]
@@ -46,18 +53,12 @@ impl Transcript {
 
     #[inline]
     pub fn absorb_slot8(&mut self, s: &Slot8) {
-        self.frame(3, &[], 64);
-        for &w in &s.0 {
-            self.hasher.update(&w.to_le_bytes());
-        }
+        self.absorb_words(3, &[], &s.0);
     }
 
     #[inline]
     pub fn absorb_e4(&mut self, e: &E4) {
-        self.frame(7, &[], 32);
-        for &w in &e.0 {
-            self.hasher.update(&w.to_le_bytes());
-        }
+        self.absorb_words(7, &[], &e.0);
     }
 
     pub fn draw_e4(&mut self, tag: &[u8]) -> E4 {
@@ -73,16 +74,7 @@ impl Transcript {
     }
 
     pub fn draw_u64_p60(&mut self, tag: &[u8]) -> u64 {
-        let seed = self.squeeze_digest(tag);
-        let mut xof = blake3::Hasher::new_keyed(&seed).finalize_xof();
-        loop {
-            let mut buf = [0u8; 8];
-            xof.fill(&mut buf);
-            let w = u64::from_le_bytes(buf) & ((1u64 << 60) - 1);
-            if w < P60 {
-                return w;
-            }
-        }
+        self.draw_limbs::<1>(tag)[0]
     }
 
     pub fn draw_slot8(&mut self, tag: &[u8]) -> Slot8 {
@@ -142,31 +134,25 @@ impl Transcript {
             }
         }
     }
-}
 
-impl Transcript {
     pub fn absorb_rings(&mut self, label: &[u8], rings: &[crate::Ring60]) {
-        self.frame(4, label, core::mem::size_of_val(rings));
+        self.absorb_words(4, label, rings.as_flattened());
+    }
+
+    #[inline]
+    fn absorb_words(&mut self, kind: u8, label: &[u8], words: &[u64]) {
+        let n = core::mem::size_of_val(words);
+        self.frame(kind, label, n);
         #[cfg(target_endian = "little")]
         {
-            // SAFETY: arrays of u64 have no padding. The byte slice shares the
-            // input's lifetime and never outlives this call.
-            let bytes = unsafe {
-                core::slice::from_raw_parts(
-                    rings.as_ptr().cast::<u8>(),
-                    core::mem::size_of_val(rings),
-                )
-            };
+            // SAFETY: u64s have no padding and this view borrows exactly
+            // the initialized bytes of words for the duration of update.
+            let bytes = unsafe { core::slice::from_raw_parts(words.as_ptr().cast::<u8>(), n) };
             self.hasher.update(bytes);
         }
         #[cfg(target_endian = "big")]
-        {
-            let bytes: alloc::vec::Vec<_> = rings
-                .iter()
-                .flatten()
-                .flat_map(|v| v.to_le_bytes())
-                .collect();
-            self.hasher.update(&bytes);
+        for w in words {
+            self.hasher.update(&w.to_le_bytes());
         }
     }
 }
@@ -175,9 +161,36 @@ impl Transcript {
 mod tests {
     use super::*;
     #[test]
+    fn packed_frames_match_little_endian_stream() {
+        let mut tr = Transcript::cascade();
+        let mut reference = tr.clone();
+        let slot = Slot8(core::array::from_fn(|j| P60 - 1 - j as u64));
+        let e = E4([1, 2, 3, 4]);
+        let rings = [[P60 - 2; 64]; 2];
+        tr.absorb_slot8(&slot);
+        tr.absorb_e4(&e);
+        tr.absorb_rings(b"r", &rings);
+        for (kind, label, words) in [
+            (3, &b""[..], &slot.0[..]),
+            (7, &b""[..], &e.0[..]),
+            (4, &b"r"[..], rings.as_flattened()),
+        ] {
+            reference.hasher.update(&[kind]);
+            reference.hasher.update(&(label.len() as u64).to_le_bytes());
+            reference.hasher.update(label);
+            reference.hasher.update(&(8 * words.len() as u64).to_le_bytes());
+            for x in words {
+                reference.hasher.update(&x.to_le_bytes());
+            }
+        }
+        assert_eq!(tr.hasher.finalize(), reference.hasher.finalize());
+    }
+
+    #[test]
     fn extension_draws_follow_the_scalar_xof_stream() {
         let mut tr = Transcript::new(&BEGIN_DOMAIN, &[42; 32]);
         for _ in 0..16 {
+            let mut one = tr.clone();
             let mut four = tr.clone();
             let mut eight = tr.clone();
             let seed = tr.squeeze_digest(b"point");
@@ -190,9 +203,11 @@ mod tests {
                     break w;
                 }
             });
+            assert_eq!(one.draw_u64_p60(b"point"), words[0]);
             assert_eq!(four.draw_e4(b"point").0, words[..4]);
             assert_eq!(eight.draw_slot8(b"point").0, words);
             let next = tr.squeeze_digest(b"next");
+            assert_eq!(one.squeeze_digest(b"next"), next);
             assert_eq!(four.squeeze_digest(b"next"), next);
             assert_eq!(eight.squeeze_digest(b"next"), next);
         }

@@ -8,7 +8,7 @@ mod session;
 mod tests;
 
 use driver::Result;
-use plan::{Plan, CAP, PROJECTIONS};
+use plan::{Plan, Work, CAP, PROJECTIONS};
 pub use session::KernelTimes;
 use session::Session;
 use spliff_core::b4;
@@ -63,37 +63,23 @@ impl<'a> Scrub<'a> {
         })
     }
 
-    fn begin(&mut self) -> Result<()> {
+    fn begin(&mut self, privacy: PrivacyMode) -> Result<()> {
         self.gpu.begin()?;
-        self.dirty = true;
+        self.mark_dirty(privacy);
         Ok(())
     }
 
-    fn mark_dirty(&mut self) {
+    fn mark_dirty(&mut self, privacy: PrivacyMode) {
+        self.gpu.touch(privacy);
         self.dirty = true;
     }
 
     fn finish(mut self) -> Result<KernelTimes> {
-        self.dirty = false;
-        let times = self.gpu.times;
-        if let Err(msg) = self.gpu.scrub() {
-            self.gpu.retire_session();
-            return Err(msg);
+        if std::mem::take(&mut self.dirty) {
+            self.gpu.complete();
+            self.gpu.scrub()?;
         }
-        self.gpu.complete();
-        Ok(times)
-    }
-
-    fn scrub_finish(mut self) -> Result<KernelTimes> {
-        let dirty = std::mem::replace(&mut self.dirty, false);
-        let times = self.gpu.times;
-        if dirty {
-            if let Err(msg) = self.gpu.scrub() {
-                self.gpu.retire_session();
-                return Err(msg);
-            }
-        }
-        Ok(times)
+        Ok(self.gpu.times)
     }
 }
 
@@ -101,7 +87,6 @@ impl Drop for Scrub<'_> {
     fn drop(&mut self) {
         if self.dirty {
             if let Err(msg) = self.gpu.scrub() {
-                self.gpu.retire_session();
                 eprintln!("CUDA session scrub failed: {msg}");
             }
         }
@@ -111,7 +96,8 @@ impl Drop for Scrub<'_> {
 impl CudaAmpereEngine {
     pub fn try_new() -> Result<Self> {
         let mut session = Session::new()?;
-        session.load_key(&b4::key(CAP / 256), b4::ROOTS)?;
+        session.load_key(&b4::key(CAP / 256))?;
+        session.complete();
         Ok(Self {
             session: Mutex::new(session),
         })
@@ -189,7 +175,10 @@ impl CudaAmpereEngine {
         draw(seed, b"spliff/bin1", 0).fill(bytes);
         let mut public = vec![0; public_words * pack * k * plan.batch];
 
-        s.begin()?;
+        let Work::Replay(privacy) = plan.work else {
+            return Err("expected CUDA replay plan".into());
+        };
+        s.begin(privacy)?;
         s.gpu.start(&plan, &j, seed)?;
         for idx in (0..count as usize).step_by(plan.batch) {
             let batch = plan.batch.min(count as usize - idx);
@@ -204,7 +193,6 @@ impl CudaAmpereEngine {
                 idx,
                 batch,
                 &mut public,
-                false,
                 None,
             )?;
         }
@@ -264,23 +252,11 @@ impl FusedTableEngine for CudaAmpereEngine {
         &self,
         fl: &spliff_prover::stage1::FoldedLayout,
         words: &[u64],
-        _: PrivacyMode,
+        privacy: PrivacyMode,
     ) -> std::result::Result<Vec<u32>, spliff_prover::ProveError> {
-        session::resident::packed(self, fl, words)
+        session::resident::packed(self, fl, words, privacy)
     }
 
-    fn b4_range_tree(
-        &self,
-        digits: &[i16],
-        start: usize,
-        counts: &[i64],
-        pole: spliff_core::E4,
-    ) -> std::result::Result<
-        Box<dyn spliff_prover::stage1::RangeTree + '_>,
-        spliff_prover::ProveError,
-    > {
-        session::range::build(self, digits, start, counts, pole)
-    }
 
     fn resident_fold<'a>(
         &'a self,
@@ -323,22 +299,23 @@ impl FusedTableEngine for CudaAmpereEngine {
             ProveError::Layout
         };
         let (pack, k) = b4::layout(spec.num_wires as usize).ok_or(ProveError::Unsupported)?;
-        let mut plan = Plan::new(spec, pack, k, privacy).map_err(|_| ProveError::Unsupported)?;
         // The shared fold checks the exact integer cone after placement
         // into global columns. Only W must leave this trace pass.
-        plan.vwords = 0;
-        plan.pairs = 0;
+        let plan = Plan::build(spec, pack, k, Work::Trace).map_err(|_| {
+            if spec.check_schedule() {
+                ProveError::Unsupported
+            } else {
+                ProveError::InvalidRow
+            }
+        })?;
+        let rows = usize::try_from(input.total_rows()).map_err(|_| ProveError::Layout)?;
+        if rows.div_ceil(pack * k) > u32::MAX as usize {
+            return Err(ProveError::Size);
+        }
         let mut s = Scrub::lock(self).map_err(fail)?;
-        s.begin().map_err(fail)?;
-        s.gpu
-            .start(
-                &plan,
-                &vec![0; plan.words as usize * PROJECTIONS * 2],
-                &[0; 32],
-            )
-            .map_err(fail)?;
+        s.begin(privacy).map_err(fail)?;
+        s.gpu.start_trace(&plan).map_err(fail)?;
         let height = pack * k;
-        let rows = input.total_rows() as usize;
         let mut public = vec![0; spec.public_ties.div_ceil(32) as usize * height * plan.batch];
         for start in (0..rows).step_by(height * plan.batch) {
             let n = (rows - start).min(height * plan.batch);
@@ -352,12 +329,11 @@ impl FusedTableEngine for CudaAmpereEngine {
                     start / height,
                     n.div_ceil(height),
                     &mut public,
-                    true,
                     None,
                 )
                 .map_err(fail)?;
             let w = s.gpu.packed(&plan, n as u32).map_err(fail)?;
-            if let Err(e) = sink(n, pack, &w) {
+            if let Err(e) = sink(n, pack, w) {
                 s.gpu.complete();
                 return Err(e);
             }
@@ -370,7 +346,7 @@ impl FusedTableEngine for CudaAmpereEngine {
         columns: &[Vec<u64>],
         width: usize,
         chunks: &[spliff_core::OneHotChunkSpec],
-        _: PrivacyMode,
+        privacy: PrivacyMode,
     ) -> std::result::Result<Vec<u32>, spliff_prover::ProveError> {
         use spliff_prover::ProveError;
         let fail = |msg: String| {
@@ -379,13 +355,14 @@ impl FusedTableEngine for CudaAmpereEngine {
         };
         let mut s = Scrub::lock(self).map_err(fail)?;
         let mut tile_index = 0usize;
-        let images = spliff_cpu::global::commit_packed(columns, width, chunks, |t| {
-            let idx = tile_index;
-            tile_index += 1;
-            s.mark_dirty();
-            s.gpu.binary_tile(idx, t).map_err(fail)
-        })?;
-        s.scrub_finish().map_err(fail)?;
+        let images =
+            spliff_cpu::global::commit_packed_with_privacy(columns, width, chunks, privacy, |t| {
+                let idx = tile_index;
+                tile_index += 1;
+                s.mark_dirty(privacy);
+                s.gpu.binary_tile(idx, t, privacy).map_err(fail)
+            })?;
+        s.finish().map_err(fail)?;
         Ok(images)
     }
     fn prove_table_fused(
@@ -418,7 +395,7 @@ impl spliff_cpu::composite::PanelWorker for CudaAmpereEngine {
         let mut guard = Scrub::lock(self)?;
         let height = s.capacity * s.pack;
         let mut public = vec![0; s.spec.public_ties.div_ceil(32) as usize * height * plan.batch];
-        guard.begin()?;
+        guard.begin(s.privacy)?;
         guard.gpu.start(&plan, &s.j, &s.seed)?;
         // Keep the two pinned queues fed. A range can span several
         // witness-ring refills before its single sync and compact readback.
@@ -438,7 +415,6 @@ impl spliff_cpu::composite::PanelWorker for CudaAmpereEngine {
                     idx,
                     batch,
                     &mut public,
-                    false,
                     Some(idx - r.start),
                 )?;
                 s.record_batch(rows as usize);

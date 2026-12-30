@@ -19,7 +19,8 @@ impl<'a> Builder<'a> {
         assert!(inputs.iter().all(|&i| i < dst));
         t.num_wires = dst.checked_add(width as u32).expect("wire limit");
         let outputs = dst..t.num_wires;
-        let mut terms: Vec<_> = inputs.iter().map(|&w| (w, 1i8)).collect();
+        let mut terms = Vec::with_capacity(inputs.len() + outputs.len());
+        terms.extend(inputs.iter().map(|&w| (w, 1i8)));
         terms.extend(outputs.clone().enumerate().map(|(j, w)| (w, -(1i8 << j))));
         t.constraints.push(SparseRow::linear(terms));
         t.forward_schedule.push(BitSliceOp::PopCount {

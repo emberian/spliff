@@ -1,6 +1,8 @@
 //! Rice bitstream codec with a bounded unary quotient.
 
 use alloc::vec::Vec;
+#[cfg(feature = "std")]
+use zeroize::Zeroizing;
 
 use crate::field::{transform_ring60, Ring60, P60, PM60_D, PM60_RANK};
 
@@ -71,9 +73,10 @@ impl TerminalProfile {
 
 pub const DROP_T: u32 = 18;
 
-/// Round in coefficient order, with the last interval wrapping to zero.
+/// Round a canonical coefficient, dropping 1 to 60 low bits.
 /// Since q = 2^60 - 399, the wrapped residual is still at most half a step.
 pub fn high_bits(x: u64, drop: u32) -> u64 {
+    assert!((1..=60).contains(&drop));
     ((x + (1 << (drop - 1))) >> drop) & ((1 << (60 - drop)) - 1)
 }
 
@@ -94,7 +97,7 @@ pub fn centered(x: u64) -> i64 {
     x as i64 - (x > P60 / 2) as i64 * P60 as i64
 }
 
-/// Each of the 128 bits is used once, in little-endian order.
+/// Use the first 128 digest bits in little-endian order.
 pub fn mod4_label(digest: &[u8; 32]) -> [i8; PM60_D] {
     core::array::from_fn(|i| ((digest[i / 4] >> (2 * (i % 4))) & 3) as i8)
 }
@@ -135,21 +138,21 @@ pub fn unpack_lift<'a>(
 /// bin and its runner-up. A sorted list of exceptional carries handles
 /// larger Gaussian errors without silently clipping or restarting.
 fn adjacent(x: u64, high: u64, drop: u32) -> i64 {
-    if centered(crate::field::sub60(x, high << drop)) >= 0 {
-        1
-    } else {
-        -1
-    }
+    1 | (centered(crate::field::sub60(x, high << drop)) >> 63)
+}
+
+fn hint_delta(w: u64, h: u64, bins: i64) -> i64 {
+    ((w as i64 - h as i64 + bins / 2) & (bins - 1)) - bins / 2
 }
 
 const _: () = assert!(PM60_RANK * PM60_D <= 1 << 11); // 11-bit exception index
 
 pub fn pack_hint(base: &[Ring60], target: &[Ring60], drop: u32) -> Option<Vec<u8>> {
-    if base.len() != target.len() || base.len() > PM60_RANK {
+    if !(1..=60).contains(&drop) || base.len() != target.len() || base.len() > PM60_RANK {
         return None;
     }
     let count = base.len() * 8;
-    let mut hint = alloc::vec![0; count+2];
+    let mut hint = alloc::vec![0; count + 2];
     let bins = 1i64 << (60 - drop);
     for (i, (&x, &w)) in base
         .iter()
@@ -157,8 +160,11 @@ pub fn pack_hint(base: &[Ring60], target: &[Ring60], drop: u32) -> Option<Vec<u8
         .zip(target.iter().flatten())
         .enumerate()
     {
+        if x >= P60 || w >= bins as u64 {
+            return None;
+        }
         let h = high_bits(x, drop);
-        let d = ((w as i64 - h as i64 + bins / 2) & (bins - 1)) - bins / 2;
+        let d = hint_delta(w, h, bins);
         if d == 0 {
             continue;
         }
@@ -193,7 +199,7 @@ pub fn split_hint(bytes: &[u8], rank: usize) -> Option<(&[u8], &[u8])> {
 /// ||round(w) - (A z1 - c 2^18 T1)||² with a centered reduction modulo q.
 /// Reducing this difference modulo the bin width would erase the carries.
 pub fn use_hint(base: &mut [Ring60], hint: &[u8], drop: u32) -> Option<u128> {
-    if !split_hint(hint, base.len())?.1.is_empty() {
+    if !(1..=60).contains(&drop) || !split_hint(hint, base.len())?.1.is_empty() {
         return None;
     }
     let mut exceptions = hint[base.len() * 8 + 2..]
@@ -203,6 +209,9 @@ pub fn use_hint(base: &mut [Ring60], hint: &[u8], drop: u32) -> Option<u128> {
     let mut norm = 0u128;
     let mask = (1u64 << (60 - drop)) - 1;
     for (i, x) in base.iter_mut().flatten().enumerate() {
+        if *x >= P60 {
+            return None;
+        }
         let h = high_bits(*x, drop);
         let bit = (hint[i / 8] >> (i % 8)) & 1;
         let d = if exceptions
@@ -218,8 +227,13 @@ pub fn use_hint(base: &mut [Ring60], hint: &[u8], drop: u32) -> Option<u128> {
             i64::from(bit) * adjacent(*x, h, drop)
         };
         let w = (h as i64 + d) as u64 & mask;
-        let z = centered(crate::field::sub60(w << drop, *x));
-        norm += crate::field::wide_mul(z.unsigned_abs(), z.unsigned_abs());
+        // With fewer than 32 bins, distinct signed five-bit deltas can
+        // encode the same target. Accept only the encoder's representative.
+        if mask < 31 && hint_delta(w, h, (mask + 1) as i64) != d {
+            return None;
+        }
+        let z = centered(crate::field::sub60(crate::field::canon60(w << drop), *x));
+        norm = norm.checked_add(crate::field::wide_mul(z.unsigned_abs(), z.unsigned_abs()))?;
         *x = w;
     }
     exceptions.next().is_none().then_some(norm)
@@ -243,26 +257,18 @@ pub fn rice_pack(coords: &[i64], k: u32) -> Option<Vec<u8>> {
         if q > u64::from(MAX_UNARY_Q) {
             return None;
         }
-        acc |= (lo as u128) << bits;
-        bits += k;
-        while bits >= 8 {
-            out.push(acc as u8);
-            acc >>= 8;
-            bits -= 8;
-        }
-        // `q` ones followed by one zero bit
-        let unary: u128 = if q == 0 { 0 } else { (1u128 << q) - 1 };
-        acc |= unary << bits;
-        bits += q as u32 + 1;
-        while bits >= 8 {
-            out.push(acc as u8);
-            acc >>= 8;
-            bits -= 8;
+        // At most 31 pending bits plus 63 remainder bits, 24 ones and
+        // a zero terminator. Append the entire code before flushing.
+        let code = u128::from(lo) | (((1u128 << q) - 1) << k);
+        acc |= code << bits;
+        bits += k + q as u32 + 1;
+        while bits >= 32 {
+            out.extend_from_slice(&(acc as u32).to_le_bytes());
+            acc >>= 32;
+            bits -= 32;
         }
     }
-    if bits > 0 {
-        out.push(acc as u8);
-    }
+    out.extend_from_slice(&(acc as u32).to_le_bytes()[..bits.div_ceil(8) as usize]);
     Some(out)
 }
 
@@ -288,7 +294,8 @@ pub fn rice_unpack_with_norm(
     if k >= 64 || max_abs < 0 || count.checked_mul(k as usize + 1)?.div_ceil(8) > bytes.len() {
         return None;
     }
-    let mut out = Vec::with_capacity(count);
+    let mut out = Vec::new();
+    out.try_reserve_exact(count).ok()?;
     let mut skip = 0u32;
     let low_mask = (1u64 << k) - 1;
     let mut norm_sq = 0u128;
@@ -356,13 +363,7 @@ pub(crate) mod fixed {
     /// floor(a b / 2^128).
     #[inline(always)]
     pub const fn mulhi(a: u128, b: u128) -> u128 {
-        let (a1, a0) = (a >> 64, a & 0xffff_ffff_ffff_ffff);
-        let (b1, b0) = (b >> 64, b & 0xffff_ffff_ffff_ffff);
-        let (m1, m2) = (a1 * b0, a0 * b1);
-        let carry = ((a0 * b0) >> 64)
-            + (m1 & 0xffff_ffff_ffff_ffff)
-            + (m2 & 0xffff_ffff_ffff_ffff);
-        a1 * b1 + (m1 >> 64) + (m2 >> 64) + (carry >> 64)
+        crate::q100::wide(a, b).0
     }
 
     /// Precomputed `ceil(2^128 / i)` for divisors `2..=22` (entries 0 and 1 unused).
@@ -376,7 +377,7 @@ pub(crate) mod fixed {
         table
     };
 
-    /// Exact constant-time quotient `v / i` for `2 <= i <= 22` and `v < 2^127`.
+    /// Exact quotient without division for `2 <= i <= 22` and `v < 2^127`.
     #[inline(always)]
     const fn div_small(v: u128, i: usize) -> u128 {
         let q = mulhi(v, RECIP[i]);
@@ -398,16 +399,15 @@ pub(crate) mod fixed {
     }
 }
 
-/// Bucketed cumulative distribution table with a within-bucket rejection
-/// correction. This sampler is variable time. Use a fresh secret XOF stream
-/// for every proof, independent of the public transcript.
+/// Use a fresh secret XOF stream for every proof, independent of the
+/// public transcript. The reader and buffered entropy are wiped on drop.
+/// Only the fixed-work methods avoid rejection sampling.
 #[cfg(feature = "std")]
 pub struct DiscreteGaussian {
-    cdf: [f64; 192],
     sigma: f64,
     bucket: u64,
-    stream: blake3::OutputReader,
-    entropy: [u8; 4096],
+    stream: Zeroizing<blake3::OutputReader>,
+    entropy: Zeroizing<[u8; 4096]>,
     pos: usize,
 }
 
@@ -415,29 +415,21 @@ pub struct DiscreteGaussian {
 impl DiscreteGaussian {
     /// A power-of-two sigma, with 16 buckets per standard deviation.
     pub fn new(log_sigma: u32, stream: blake3::OutputReader) -> Option<Self> {
+        let stream = Zeroizing::new(stream);
         if !(4..=52).contains(&log_sigma) {
             return None;
         }
-        let mut total = 0.0;
-        let mut cdf = core::array::from_fn(|i| {
-            total += (-0.5 * (i * i) as f64 / 256.0).exp();
-            total
-        });
-        for p in &mut cdf {
-            *p /= total;
-        }
         Some(Self {
-            cdf,
             sigma: (1u64 << log_sigma) as f64,
             bucket: 1 << (log_sigma - 4),
             stream,
-            entropy: [0; 4096],
+            entropy: Zeroizing::new([0; 4096]),
             pos: 4096,
         })
     }
     fn word(&mut self) -> u64 {
         if self.pos == self.entropy.len() {
-            self.stream.fill(&mut self.entropy);
+            self.stream.fill(&mut self.entropy[..]);
             self.pos = 0;
         }
         self.pos += 8;
@@ -446,10 +438,21 @@ impl DiscreteGaussian {
     pub fn unit(&mut self) -> f64 {
         (self.word() >> 11) as f64 / (1u64 << 53) as f64
     }
+    /// Variable-time bucket selection and within-bucket rejection.
     pub fn sample(&mut self) -> i64 {
+        // All sigmas use the same 16 buckets per standard deviation.
+        static CDF: std::sync::OnceLock<[f64; 192]> = std::sync::OnceLock::new();
+        let cdf = CDF.get_or_init(|| {
+            let mut total = 0.0;
+            let sums: [f64; 192] = core::array::from_fn(|i| {
+                total += (-0.5 * (i * i) as f64 / 256.0).exp();
+                total
+            });
+            sums.map(|p| p / total)
+        });
         loop {
             let u = self.unit();
-            let j = self.cdf.partition_point(|&p| p <= u);
+            let j = cdf.partition_point(|&p| p <= u);
             let bits = self.word();
             let x = j as u64 * self.bucket + (bits & (self.bucket - 1));
             let t = x as f64 / self.sigma;
@@ -472,7 +475,7 @@ impl DiscreteGaussian {
     /// residue modulo sigma/4, then draw along that progression. Its mass
     /// is 4 sqrt(2 pi) up to Poisson terms starting at exp(-32 pi^2).
     /// Weights are Q127, the threshold has 128 random bits, and each
-    /// direction scans `FIXED_STEPS` intervals. Rounding, the 128-bit grid
+    /// direction scans `STEPS` intervals. Rounding, the 128-bit grid
     /// and the truncated tail (below 2^-112 of the mass) leave each draw
     /// within 2^-110 of the exact law in total variation.
     /// There are no secret-indexed table lookups or rejection loops.
@@ -542,6 +545,34 @@ impl DiscreteGaussian {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rice_bytes_match_bit_order_at_flush_boundaries() {
+        for k in 0..64 {
+            let mut expected = Vec::new();
+            let mut coords = Vec::new();
+            let mut bit = 0usize;
+            for i in 0u64..40 {
+                let q = (i % 25).min(u64::MAX >> k);
+                let lo = i.wrapping_mul(0x9e37_79b9_7f4a_7c15) & ((1u64 << k) - 1);
+                let zz = lo | (q << k);
+                coords.push(((zz >> 1) as i64) ^ -((zz & 1) as i64));
+                for j in 0..k + q as u32 + 1 {
+                    if bit % 8 == 0 {
+                        expected.push(0u8);
+                    }
+                    let one = if j < k {
+                        lo >> j & 1 != 0
+                    } else {
+                        j - k < q as u32
+                    };
+                    expected[bit / 8] |= u8::from(one) << (bit % 8);
+                    bit += 1;
+                }
+                assert_eq!(rice_pack(&coords, k).unwrap(), expected);
+            }
+        }
+    }
+
     #[test]
     fn rice_tail_crosses_word_boundary() {
         for k in 0..64 {
@@ -697,6 +728,30 @@ mod opening_tests {
     use super::*;
     use crate::field::{sub60, transform_ring60};
     use TerminalProfile::*;
+    #[test]
+    fn reject_invalid_hint_inputs_and_norm_overflow() {
+        let mut base = [[0; PM60_D]];
+        let mut hint = [0u8; 10];
+        for drop in [0, 61, u32::MAX] {
+            assert!(pack_hint(&base, &base, drop).is_none());
+            assert!(use_hint(&mut base, &hint, drop).is_none());
+        }
+        let mut bad = base;
+        bad[0][0] = 1 << (60 - DROP_T);
+        assert!(pack_hint(&base, &bad, DROP_T).is_none());
+        bad[0][0] = P60;
+        assert!(pack_hint(&bad, &base, DROP_T).is_none());
+        assert!(use_hint(&mut bad, &hint, DROP_T).is_none());
+        hint[0] = 1;
+        assert!(use_hint(&mut base, &hint, 60).is_none());
+
+        // Each coefficient contributes nearly 2^118 at half a turn.
+        let mut large = [[0; PM60_D]; PM60_RANK];
+        let target = [[1; PM60_D]; PM60_RANK];
+        let hint = pack_hint(&large, &target, 59).unwrap();
+        assert!(use_hint(&mut large, &hint, 59).is_none());
+    }
+
     #[test]
     fn signed_lifts_and_malformed_minimum() {
         for profile in [CompactZk, ZeroAbortZk, StatisticalLhlZk, StatisticalLhlZk72] {

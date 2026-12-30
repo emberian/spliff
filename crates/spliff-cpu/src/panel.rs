@@ -1,4 +1,4 @@
-//! Panel layout shared by CPU and Metal. Logical row t lives at offset
+//! Panel layout shared by CPU and accelerator backends. Logical row t lives at offset
 //! (t % pack) * num_wires in column t / pack, with no gaps between rows.
 use crate::b4::{Plan, P};
 use spliff_core::{field::B4_RANK as R, B4Ring, BitSliceOp, PrivacyMode, TableSpec};
@@ -73,7 +73,7 @@ fn possible(spec: &TableSpec) -> Vec<bool> {
     for op in &spec.forward_schedule {
         use BitSliceOp::*;
         let set = |w: &mut Vec<bool>, dst: u32, v| {
-            assert!(dst >= 2);
+            assert!(dst >= 2 + spec.public_ties);
             w[dst as usize] = v;
         };
         let bit = |i: u32| w[i as usize];
@@ -139,6 +139,48 @@ pub fn key(rings: usize) -> Vec<B4Ring> {
     }
 }
 
+/// Replay masks in positive-then-negative order, with a stride in u32 words.
+pub fn replay_masks(seed: &[u8; 32], stride: usize) -> Vec<u32> {
+    assert!(stride <= MAX_WIDTH / 32);
+    let mut j = vec![0; 2 * PROJECTIONS * stride];
+    let mut reader = xof(seed, b"spliff/bin1", 0);
+    let mut buf = [0; 4096];
+    for dst in j.chunks_mut(1024) {
+        reader.fill(&mut buf);
+        for (v, b) in dst.iter_mut().zip(buf.chunks_exact(4)) {
+            *v = u32::from_le_bytes(b.try_into().unwrap());
+        }
+    }
+    j
+}
+
+pub fn panel_beta(seed: &[u8; 32], index: usize) -> i32 {
+    let mut coin = [0];
+    xof(seed, b"spliff/beta", index).fill(&mut coin);
+    if index == 0 || coin[0] & 1 == 0 {
+        1
+    } else {
+        -1
+    }
+}
+
+/// Expand the bound panel in byte order, rejecting 255 before centering.
+pub fn sample_alpha(hash: &blake3::Hasher, out: &mut [i8]) {
+    sample_alpha_xof(hash.finalize_xof(), out);
+}
+
+pub fn sample_alpha_xof(mut reader: blake3::OutputReader, out: &mut [i8]) {
+    let mut dst = out.iter_mut();
+    while dst.len() != 0 {
+        let mut block = [0u8; 128];
+        reader.fill(&mut block);
+        for x in block.into_iter().filter(|&x| x != 255) {
+            let Some(v) = dst.next() else { return };
+            *v = x.wrapping_sub(127) as i8;
+        }
+    }
+}
+
 fn absorb(h: &mut blake3::Hasher, p: &Panel, cm: &[B4Ring], gram: &[i32], bin1: &[i32]) {
     encode(
         |bytes| {
@@ -194,13 +236,32 @@ pub(crate) fn encode(
 
 impl<'a> Session<'a> {
     pub fn new(spec: &'a TableSpec, rows: u64, seed: &[u8; 32], privacy: PrivacyMode) -> Self {
-        Self::build(spec, rows, Some(seed), privacy)
+        let mut session = Self::for_cpu_replay(spec, rows, seed, privacy);
+        session.hot = spliff_core::b4::OneHotPlan::new(spec, session.pack);
+        session
+    }
+
+    // Dense CPU commitments validate selectors directly. Only device
+    // sessions need the split descriptors, mask and powers for gathering.
+    pub(crate) fn for_cpu_replay(
+        spec: &'a TableSpec,
+        rows: u64,
+        seed: &[u8; 32],
+        privacy: PrivacyMode,
+    ) -> Self {
+        Self::build(spec, rows, Some(seed), privacy, true)
     }
 
     /// Render-only sessions have no replay projection or commitment key.
     /// Global commitment tiles and post-commitment J are supplied later.
     pub fn for_trace(spec: &'a TableSpec, rows: u64, privacy: PrivacyMode) -> Self {
-        Self::build(spec, rows, None, privacy)
+        Self::build(spec, rows, None, privacy, true)
+    }
+
+    // The CPU trace sink only consumes W. Device sessions can also need
+    // cone descriptors and active rings when compiling their trace programs.
+    pub(crate) fn for_cpu_trace(spec: &'a TableSpec, rows: u64, privacy: PrivacyMode) -> Self {
+        Self::build(spec, rows, None, privacy, false)
     }
 
     fn build(
@@ -208,6 +269,7 @@ impl<'a> Session<'a> {
         rows: u64,
         seed: Option<&[u8; 32]>,
         privacy: PrivacyMode,
+        include_cone: bool,
     ) -> Self {
         let width = spec.num_wires as usize;
         let (pack, capacity) = spliff_core::b4::layout(width).expect("unsupported table width");
@@ -218,13 +280,24 @@ impl<'a> Session<'a> {
         );
         let rings = (pack * width).div_ceil(256);
         let stride = rings * 8;
-        let cone = crate::cone::Cone::new(spec).expect("invalid cone");
-        let vstride = (pack * cone.rows.len()).div_ceil(32);
-        let mut occupancy = vec![0u64; rings.div_ceil(64)];
-        let w = possible(spec);
-        for i in 0..pack * width {
-            if w[i % width] {
-                occupancy[i / 16384] |= 1 << (i / 256 % 64);
+        let cone = if include_cone {
+            crate::cone::Cone::new(spec).expect("invalid cone")
+        } else {
+            Default::default()
+        };
+        let vbits = pack.checked_mul(cone.rows.len()).expect("cone too wide");
+        assert!(vbits <= i32::MAX as usize, "Gram entry exceeds i32");
+        let vstride = vbits.div_ceil(32);
+        let mut occupancy = Vec::new();
+        if include_cone {
+            let w = possible(spec);
+            if privacy == PrivacyMode::ZkStructuralZeroSkip {
+                occupancy.resize(rings.div_ceil(64), 0u64);
+                for (i, &live) in w.iter().cycle().take(pack * width).enumerate() {
+                    if live {
+                        occupancy[i / 16384] |= 1 << (i / 256 % 64);
+                    }
+                }
             }
         }
         let count = usize::try_from(rows.div_ceil((pack * capacity) as u64)).unwrap();
@@ -240,18 +313,7 @@ impl<'a> Session<'a> {
             // key indefinitely for every possible circuit width.
             Arc::new(Plan::new(&key(rings)))
         };
-        let mut j = Vec::new();
-        if let Some(seed) = seed {
-            j.resize(2 * PROJECTIONS * stride, 0);
-            let mut reader = xof(seed, b"spliff/bin1", 0);
-            let mut buf = [0; 4096];
-            for dst in j.chunks_mut(1024) {
-                reader.fill(&mut buf);
-                for (v, b) in dst.iter_mut().zip(buf.chunks_exact(4)) {
-                    *v = u32::from_le_bytes(b.try_into().unwrap());
-                }
-            }
-        }
+        let j = seed.map_or_else(Vec::new, |seed| replay_masks(seed, stride));
         Self {
             #[cfg(target_os = "macos")]
             projection: OnceLock::new(),
@@ -261,11 +323,7 @@ impl<'a> Session<'a> {
             pack,
             stride,
             cone,
-            hot: if seed.is_some() {
-                spliff_core::b4::OneHotPlan::new(spec, pack)
-            } else {
-                Default::default()
-            },
+            hot: Default::default(),
             vstride,
             plan,
             capacity,
@@ -305,13 +363,7 @@ impl<'a> Session<'a> {
     }
 
     pub fn beta(&self, index: usize) -> i32 {
-        let mut coin = [0];
-        xof(&self.seed, b"spliff/beta", index).fill(&mut coin);
-        if index == 0 || coin[0] & 1 == 0 {
-            1
-        } else {
-            -1
-        }
+        panel_beta(&self.seed, index)
     }
 
     pub fn panel(&self, index: usize) -> Panel {
@@ -333,14 +385,18 @@ impl<'a> Session<'a> {
         panel.root = None;
         panel.alpha.clear();
         panel.active.clear();
-        panel.active.extend(
-            (0..self.stride / 8)
-                .filter(|&r| {
-                    self.privacy == PrivacyMode::ZkConstantTime
-                        || (r < live && self.occupancy[r / 64] >> (r % 64) & 1 != 0)
-                })
-                .map(|x| x as u32),
-        );
+        if self.cone.rows.is_empty() {
+            return;
+        }
+        if self.privacy == PrivacyMode::ZkConstantTime || self.occupancy.is_empty() {
+            panel.active.extend(0..(self.stride / 8) as u32);
+        } else {
+            panel.active.extend(
+                (0..live)
+                    .filter(|&r| self.occupancy[r / 64] >> (r % 64) & 1 != 0)
+                    .map(|r| r as u32),
+            );
+        }
     }
 
     /// Fiat-Shamir input is exactly this panel's canonical unpadded
@@ -349,31 +405,28 @@ impl<'a> Session<'a> {
         let mut h = blake3::Hasher::new_keyed(&self.seed);
         absorb(&mut h, p, cm, gram, bin1);
         p.root = Some(*h.finalize().as_bytes());
-        let mut reader = h.finalize_xof();
-        p.alpha.clear();
-        while p.alpha.len() < p.cols {
-            let mut block = [0u8; 128];
-            reader.fill(&mut block);
-            p.alpha.extend(
-                block
-                    .into_iter()
-                    .filter(|&x| x != 255)
-                    .take(p.cols - p.alpha.len())
-                    .map(|x| x.wrapping_sub(127) as i8),
-            );
-        }
+        p.alpha.resize(p.cols, 0);
+        sample_alpha(&h, &mut p.alpha);
     }
 
     #[cfg(target_os = "macos")]
     pub fn projection(&self) -> &crate::accelerate::Projection {
+        // A composite feeder may be serving the only available Rayon
+        // worker. Never submit nested work while holding the OnceLock.
         self.projection
-            .get_or_init(|| crate::accelerate::Projection::new(self.stride, &self.j))
+            .get_or_init(|| crate::accelerate::Projection::new_serial(self.stride, &self.j))
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) fn prepare_projection(&self) {
+        let projection = crate::accelerate::Projection::new(self.stride, &self.j);
+        assert!(self.projection.set(projection).is_ok());
     }
 
     /// Single-popcount signed projection masks: for `D = J+ ^ J-`,
     /// `popcount((W ^ J-) & D) - popcount(J- & D)` equals
     /// `popcount(W & J+) - popcount(W & J-)`, including overlapping masks.
-    pub(crate) fn signed_j(&self) -> (&[u32], &[u32], &[i32]) {
+    pub fn signed_j(&self) -> (&[u32], &[u32], &[i32]) {
         let m = self.j.len() / (2 * self.stride);
         let neg = &self.j[m * self.stride..];
         let signed = self.signed_j.get_or_init(|| {
@@ -418,14 +471,51 @@ fn inputs_into(
     let public = spec.public_ties as usize;
     // A stream may OR live bits into either output and leave padding untouched.
     p.clear();
-    p.resize(public.div_ceil(32) * n, 0);
+    let public_len = public.div_ceil(32).checked_mul(n).expect("public input size");
+    p.resize(public_len, 0);
     data.clear();
-    data.resize((public + spec.num_hints as usize) * words, 0);
+    let len = public
+        .checked_add(spec.num_hints as usize)
+        .and_then(|planes| planes.checked_mul(words))
+        .expect("input plane size");
+    data.resize(len, 0);
+    if n == 0 {
+        return;
+    }
     stream.fill_batch(start, n, p, &mut data[public * words..]);
-    for row in 0..n {
-        for i in 0..public {
-            let bit = p[row * public.div_ceil(32) + i / 32] >> (i % 32) & 1;
-            data[i * words + row / 32] |= bit << (row % 32);
+    pack_public_planes(p, n, public, &mut data[..public * words]);
+}
+
+/// Transpose row-major public words into complete 32-row planes. The
+/// caller chooses where to place the planes relative to the hints.
+pub fn pack_public_planes(p: &[u32], n: usize, public: usize, dst: &mut [u32]) {
+    let words = n.div_ceil(32);
+    let pitch = public.div_ceil(32);
+    assert_eq!(Some(p.len()), pitch.checked_mul(n));
+    assert_eq!(Some(dst.len()), public.checked_mul(words));
+    if public == 0 || n == 0 {
+        return;
+    }
+    if public <= 4 || n <= 4 {
+        for (block, rows) in p.chunks(32 * pitch).enumerate() {
+            for (bit, plane) in dst.chunks_exact_mut(words).enumerate() {
+                plane[block] = rows.chunks_exact(pitch).enumerate().fold(0, |word, (i, row)| {
+                    word | ((row[bit / 32] >> (bit % 32) & 1) << i)
+                });
+            }
+        }
+        return;
+    }
+    for (block, rows) in p.chunks(32 * pitch).enumerate() {
+        for (field, dst) in dst.chunks_mut(32 * words).enumerate() {
+            let mut tile = [0; 32];
+            for (x, row) in tile.iter_mut().zip(rows.chunks_exact(pitch)) {
+                *x = row[field];
+            }
+            spliff_core::srel::transpose32(&mut tile);
+            for (plane, word) in dst.chunks_exact_mut(words).zip(tile) {
+                plane[block] = word;
+            }
         }
     }
 }
@@ -462,27 +552,42 @@ impl Reduction {
         }
     }
 
-    pub fn push(&mut self, s: &Session, p: &Panel, products: Products) {
-        let Products {
-            cm,
-            gram,
-            bin1,
-            z,
-            trace_ms,
-        } = products;
+    pub fn push(&mut self, s: &Session, p: &Panel, mut products: Products) {
+        assert_eq!(products.gram.len(), p.cols * p.cols);
+        assert_eq!(products.bin1.len(), PROJECTIONS * p.cols);
+        if s.privacy == PrivacyMode::ZkConstantTime {
+            crate::wipe(&mut products.gram);
+            crate::wipe(&mut products.bin1);
+        }
+        self.push_bound(s, p, products.cm, products.z, products.trace_ms);
+    }
+
+    /// Reduce a bound panel whose Gram and projection were borrowed by
+    /// `Session::bind` and can remain in device storage.
+    pub fn push_bound(
+        &mut self,
+        s: &Session,
+        p: &Panel,
+        mut cm: Vec<B4Ring>,
+        mut z: Vec<i32>,
+        trace_ms: f64,
+    ) {
         assert_eq!(self.next, p.index);
         assert_eq!(cm.len(), R * p.cols);
-        assert_eq!(gram.len(), p.cols * p.cols);
-        assert_eq!(bin1.len(), PROJECTIONS * p.cols);
         assert_eq!(z.len(), s.stride * 32);
         self.next += 1;
         let beta = s.beta(p.index);
         assert_eq!(p.alpha.len(), p.cols);
         self.digest.push(p.root.expect("unbound panel"));
-        for (a, v) in self.state.folded_z.iter_mut().zip(z) {
-            *a = a.checked_add(v * beta).expect("fold too wide");
+        for (a, &v) in self.state.folded_z.iter_mut().zip(&z) {
+            *a = if beta < 0 { a.checked_sub(v) } else { a.checked_add(v) }
+                .expect("fold too wide");
         }
         fold_images(&mut self.state.folded_b4_cm, p, &cm, beta);
+        if s.privacy == PrivacyMode::ZkConstantTime {
+            crate::wipe(&mut z);
+            crate::wipe(&mut cm);
+        }
         self.state.telemetry.trace_ms += trace_ms;
         // Charge one logical streaming read per reduced live panel.
         // On-chip reuse, public key data and reductions are outside the
@@ -497,50 +602,41 @@ impl Reduction {
         batch: &crate::composite::Batch,
     ) {
         assert_eq!(batch.fragments.len(), 1);
-        self.digest.push(batch.fragments[0]);
-        self.merge(s, index..index + 1, &batch.z, &batch.cm, batch.trace_ms);
+        self.push_batch(s, index..index + 1, batch);
     }
 
-    pub(crate) fn merge(
+    pub(crate) fn push_batch(
         &mut self,
         s: &Session,
         indices: std::ops::Range<usize>,
-        z: &[i32],
-        cm: &[B4Ring],
-        trace_ms: f64,
+        batch: &crate::composite::Batch,
     ) {
         assert_eq!(indices.start, self.next);
-        assert_eq!(z.len(), self.state.folded_z.len());
-        assert_eq!(cm.len(), R);
+        assert_eq!(indices.len(), batch.fragments.len());
+        assert!(indices.end <= s.count);
+        for &root in &batch.fragments {
+            self.digest.push(root);
+        }
         let height = (s.capacity * s.pack) as u64;
         let rows = s.rows.min(indices.end as u64 * height) - indices.start as u64 * height;
         self.next = indices.end;
         add_fold(
             &mut self.state.folded_z,
             &mut self.state.folded_b4_cm,
-            z,
-            cm,
+            &batch.z,
+            &batch.cm,
         );
-        self.state.telemetry.trace_ms += trace_ms;
+        self.state.telemetry.trace_ms += batch.trace_ms;
         self.state.telemetry.estimated_dram_bytes_moved +=
             (rows * s.spec.num_wires as u64).div_ceil(8);
     }
-    pub fn finish(self, s: &Session, wall_ms: f64) -> FoldedTableState {
-        let digest = self.digest.finish();
-        self.finish_digest(s, wall_ms, digest)
-    }
-    pub(crate) fn finish_digest(
-        mut self,
-        s: &Session,
-        wall_ms: f64,
-        digest: [u8; 32],
-    ) -> FoldedTableState {
+    pub fn finish(mut self, s: &Session, wall_ms: f64) -> FoldedTableState {
         assert_eq!(self.next, self.state.num_panels as usize);
         let traced = s.traced_rows.load(Ordering::Relaxed);
-        self.state.telemetry.estimated_dram_bytes_moved +=
-            (traced * s.spec.num_wires as u64).div_ceil(8);
         assert_eq!(traced, s.rows, "input stream replay or missing rows");
-        self.state.panel_commitments_digest = digest;
+        self.state.telemetry.estimated_dram_bytes_moved +=
+            self.state.telemetry.total_witness_bits.div_ceil(8);
+        self.state.panel_commitments_digest = self.digest.finish();
         self.state.telemetry.stage1_fused_ms = wall_ms;
         self.state.telemetry.assert_no_reread_regression();
         self.state
@@ -548,6 +644,9 @@ impl Reduction {
 }
 
 pub(crate) fn fold_images(out: &mut [B4Ring], p: &Panel, cm: &[B4Ring], beta: i32) {
+    assert!((1..=K).contains(&p.cols));
+    assert_eq!(cm.len(), p.cols * R);
+    assert_eq!(out.len(), R);
     assert_eq!(p.alpha.len(), p.cols);
     // Each accumulator is bounded by 128 * 127 * 2^31 plus one residue.
     // Reduce once per frequency, not once per column.
@@ -577,7 +676,7 @@ pub(crate) fn add_fold(values: &mut [i32], images: &mut [B4Ring], z: &[i32], cm:
         for (acc, values, prime) in [(&mut d.p1, &c.p1, P[0]), (&mut d.p2, &c.p2, P[1])] {
             for (a, v) in acc.iter_mut().zip(values) {
                 let t = *a + v;
-                *a = if t >= prime { t - prime } else { t };
+                *a = t.min(t.wrapping_sub(prime));
             }
         }
     }

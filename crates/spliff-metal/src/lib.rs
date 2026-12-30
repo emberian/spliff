@@ -73,9 +73,9 @@ impl FusedTableEngine for MetalAmxEngine {
         &self,
         fl: &spliff_prover::stage1::FoldedLayout,
         words: &[u64],
-        _privacy: PrivacyMode,
+        privacy: PrivacyMode,
     ) -> Result<Vec<u32>, spliff_prover::ProveError> {
-        standalone::packed(&self.device, fl, words)
+        standalone::packed(&self.device.job(privacy), fl, words)
     }
 
     #[cfg(target_os = "macos")]
@@ -85,9 +85,9 @@ impl FusedTableEngine for MetalAmxEngine {
         fl: &'a spliff_prover::stage1::FoldedLayout,
         streams: &[&dyn TableInputStream],
         statement: &[u8],
-        _privacy: PrivacyMode,
+        privacy: PrivacyMode,
     ) -> Result<Box<dyn spliff_prover::stage1::ResidentFold + 'a>, spliff_prover::ProveError> {
-        standalone::trace(&self.device, s, fl, streams, statement)
+        standalone::trace(self.device.job(privacy), s, fl, streams, statement)
     }
 
     fn name(&self) -> &'static str {
@@ -120,10 +120,7 @@ impl FusedTableEngine for MetalAmxEngine {
         privacy: PrivacyMode,
     ) -> Result<Vec<u32>, spliff_prover::ProveError> {
         #[cfg(target_os = "macos")]
-        {
-            let _ = privacy;
-            self.commit_binary_tiles(columns, width, chunks)
-        }
+        return self.commit_binary_tiles(columns, width, chunks, privacy);
         #[cfg(not(target_os = "macos"))]
         self.fallback.commit_binary_packed(columns, width, chunks, privacy)
     }
@@ -149,7 +146,76 @@ impl FusedTableEngine for MetalAmxEngine {
 #[cfg(all(test, target_os = "macos"))]
 #[test]
 fn compile_pipelines() {
-    MetalAmxEngine::try_new().unwrap();
+    let engine = MetalAmxEngine::try_new().unwrap();
+    let _pool = runtime::Pool::new();
+    let key = spliff_core::b4::key(3);
+    let prepared = spliff_cpu::b4::Plan::new(&key);
+    let words = prepared.key.len() * 2;
+    let job = engine.device.job(PrivacyMode::default());
+    let mut replay = job.buffer(words);
+    let mut tiled = job.buffer(words);
+    plan::prepared_key(&mut replay, &prepared.key);
+    let (first, rest) = key.split_at(spliff_core::B4_RANK);
+    plan::native_key(&mut tiled, 0, first);
+    plan::native_key(&mut tiled, 1, rest);
+    // SAFETY: both buffers were initialized on the host and never submitted.
+    assert!(unsafe { replay.read(words) == tiled.read(words) });
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn partial_public_words_and_popcount_at_window_boundary() {
+    use spliff_core::BitSliceOp::*;
+    struct Rows;
+    impl TableInputStream for Rows {
+        fn total_rows(&self) -> u64 {
+            35
+        }
+        fn fill_batch(&self, start: u64, n: usize, p: &mut [u32], h: &mut [u32]) {
+            for i in 0..n {
+                let x = (start as u32 + i as u32 + 1).wrapping_mul(0x9e3779b9);
+                p[2 * i] |= x;
+                p[2 * i + 1] |= x.rotate_left(7) | !31;
+                h[i / 32] |= (x & 1) << (i % 32);
+            }
+        }
+    }
+    let mut ops = vec![Hint {
+        dst: 39,
+        hint_idx: 0,
+    }];
+    ops.extend((40..8160).map(|dst| Xor {
+        dst,
+        a: 39,
+        b: 2 + dst % 37,
+    }));
+    ops.push(PopCount {
+        dst: 8160,
+        inputs: (8129..8160).collect(),
+    });
+    let spec = TableSpec {
+        name: "window".into(),
+        num_wires: 8165,
+        public_ties: 37,
+        num_hints: 1,
+        constraints: vec![],
+        onehot_chunks: vec![],
+        forward_schedule: ops,
+    };
+    let trace = |engine: &dyn FusedTableEngine| {
+        let mut words = Vec::new();
+        engine
+            .trace_table(&spec, &Rows, PrivacyMode::ZkConstantTime, &mut |_, _, w| {
+                words.extend_from_slice(w);
+                Ok(())
+            })
+            .unwrap();
+        words
+    };
+    assert_eq!(
+        trace(&MetalAmxEngine::new()),
+        trace(&spliff_cpu::CpuEngine::scalar())
+    );
 }
 
 #[cfg(all(test, target_os = "macos"))]
@@ -388,6 +454,28 @@ fn global_columns_match_reference() {
         spliff_prover::links::prove_with_engine(&metal, &s, &[], &[&Pointer], mode).unwrap();
     assert!(proof == spliff_prover::links::prove(&s, &[], &[&Pointer]).unwrap());
     let cpu = spliff_cpu::CpuEngine::new();
+    // A misaligned 8192-bit chunk spans two device descriptors.
+    let chunks = [OneHotChunkSpec {
+        base_wire: 2,
+        log_width: 13,
+    }];
+    let mut columns = vec![vec![0u64; 129]; 3];
+    columns[0][0] = 4;
+    columns[1][128] = 2;
+    let expected = cpu
+        .commit_binary_packed(&columns, 8194, &chunks, mode)
+        .unwrap();
+    for privacy in [mode, PrivacyMode::ZkStructuralZeroSkip] {
+        let got = metal
+            .commit_binary_packed(&columns, 8194, &chunks, privacy)
+            .unwrap();
+        assert!(got == expected);
+    }
+    columns[0][128] = 2;
+    assert!(matches!(
+        metal.commit_binary_packed(&columns, 8194, &chunks, mode),
+        Err(spliff_prover::ProveError::InvalidRow)
+    ));
     let run =
         |e: &dyn FusedTableEngine| e.prove_table_fused(0, &s.tables[0], &Pointer, &[9; 32], mode);
     assert_eq!(

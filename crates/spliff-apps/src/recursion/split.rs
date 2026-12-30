@@ -36,12 +36,9 @@ fn digest(g: &Graph, bits: &[u32]) -> Digest {
 // copy. Contents are private, lengths and directions are fixed in the key.
 fn transfer(from: &Graph, to: &mut Graph, src: &mut Bits, dst: &mut Bits, bits: &[u32]) -> Bits {
     src.extend_from_slice(bits);
-    let start = to.values.len() as u32;
-    to.values
-        .extend(bits.iter().map(|&x| from.values[x as usize]));
-    let ids = start..to.values.len() as u32;
-    dst.extend(ids.clone());
-    ids.collect()
+    let ids = to.append(bits.iter().map(|&x| from.values[x as usize]));
+    dst.extend_from_slice(&ids);
+    ids
 }
 
 impl Framed {
@@ -192,7 +189,7 @@ struct Component {
     stages: Vec<Stage>,
     iv: Bits,
     out: Bits,
-    rows: Vec<Vec<u8>>,
+    rows: Vec<Zeroizing<Vec<u8>>>,
 }
 
 impl Component {
@@ -244,7 +241,7 @@ impl Setup {
         child: Option<&Child>,
     ) -> Result<(SpliffProof, [u8; 1])> {
         let Some(child) = child else {
-            return Ok((empty_child(profile)?.1, [1]));
+            return Ok((empty_child(profile)?, [1]));
         };
         let p = SpliffProof::from_bytes(&child.proof).ok_or("malformed child")?;
         if !shape(&p, child, profile, &self.vk.vk_digest)
@@ -362,13 +359,14 @@ fn prove_one(
     engine: &dyn FusedTableEngine,
     w: Witness,
     profile: TerminalProfile,
+    privacy: PrivacyMode,
 ) -> Result<Vec<u8>> {
     try_prove_relation_with_profile(
         engine,
         &w.srel,
         &w.statement,
         &w.streams(),
-        PrivacyMode::ZkConstantTime,
+        privacy,
         profile,
     )
     .map_err(|e| format!("split proof failed ({e:?})").into())
@@ -380,9 +378,10 @@ pub fn prove_batch(
     profile: TerminalProfile,
 ) -> Result<BatchReceipt> {
     let ([step, matrix], links) = steps(profile, children.len(), Some(children))?;
+    let privacy = PrivacyMode::default();
     Ok(BatchReceipt {
-        step_proof: prove_one(engine, step, profile)?,
-        acc_proof: prove_one(engine, matrix, profile)?,
+        step_proof: prove_one(engine, step, profile, privacy)?,
+        acc_proof: prove_one(engine, matrix, profile, privacy)?,
         links: links.iter().map(|l| l.joint).collect(),
     })
 }

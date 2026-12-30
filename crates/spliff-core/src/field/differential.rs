@@ -26,6 +26,10 @@ fn check(a: &[Ring60], b: &[Ring60]) {
     let x: Vec<_> = a.iter().map(ntt16::forward).collect();
     let y: Vec<_> = b.iter().map(ntt16::forward).collect();
     assert_eq!(ntt16::dot(x.chunks(64).zip(y.chunks(64))), expected);
+    if x.len() > ntt16::MAX_COLUMNS {
+        assert_eq!(ntt16::dot(core::iter::once((&x[..], &y[..]))), expected);
+        assert_eq!(ntt16::dot(x.chunks(97).zip(y.chunks(97))), expected);
+    }
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     assert_eq!(neon::inner(a, b), expected);
     #[cfg(target_arch = "x86_64")]
@@ -70,6 +74,22 @@ fn check_transform(x: Ring60) {
     }
     transform_ring60(&mut y, true);
     assert_eq!(y, x);
+}
+
+#[test]
+#[should_panic]
+fn inner60_rejects_unpaired_rings() {
+    inner60(&[[0; PM60_D]], &[]);
+}
+
+#[test]
+fn slots_reduce_all_signed_digits() {
+    let p = P60 as i64;
+    let edges = [i64::MIN, -p - 1, -p, -1, 0, p, p + 1, i64::MAX];
+    let x: [i64; PM60_D] = core::array::from_fn(|i| edges[i % edges.len()]);
+    let mut y = slots60(&x);
+    transform_ring60(&mut y, true);
+    assert_eq!(y, x.map(|v| v.rem_euclid(p) as u64));
 }
 
 #[test]

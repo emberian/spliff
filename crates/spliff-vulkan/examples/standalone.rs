@@ -20,7 +20,7 @@ fn main() -> spliff_apps::Result<()> {
             &w.srel,
             &w.statement,
             &streams,
-            PrivacyMode::ZkConstantTime,
+            PrivacyMode::default(),
             TerminalProfile::ZeroAbortZk,
         )
         .map_err(|e| format!("prover failed {e:?}"))?;

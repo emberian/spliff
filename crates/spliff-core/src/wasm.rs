@@ -11,6 +11,7 @@ fn eval(a: &[u64; 16]) -> [v128; 27] {
     let p = a.as_ptr().cast::<v128>();
     let mut s = [i64x2_splat(0); 8];
     for i in 0..4 {
+        // SAFETY: the two slots each contain four unaligned 16-byte pairs.
         let (x, y) = unsafe { (v128_load(p.add(i)), v128_load(p.add(i + 4))) };
         s[i * 2] = i64x2_shuffle::<0, 2>(x, y);
         s[i * 2 + 1] = i64x2_shuffle::<1, 3>(x, y);
@@ -18,7 +19,7 @@ fn eval(a: &[u64; 16]) -> [v128; 27] {
     eval8(s, |a, b| i64x2_add(a, b))
 }
 
-#[inline(never)]
+#[inline(always)]
 fn mac(acc: &mut [v128; 3], x: v128, y: v128) {
     let a = i32x4_shuffle::<0, 2, 1, 3>(x, x);
     let b = i32x4_shuffle::<0, 2, 1, 3>(y, y);
@@ -99,13 +100,14 @@ fn finish(acc: &[[v128; 3]; 27], lane: usize, t: u64) -> [u64; 8] {
 
 #[inline(never)]
 pub fn inner60(a: &[Ring60], b: &[Ring60]) -> Ring60 {
+    assert_eq!(a.len(), b.len());
     let mut out = [0; PM60_D];
     for (xs, ys) in a.chunks(INNER_TILE).zip(b.chunks(INNER_TILE)) {
         for i in (0..8).step_by(2) {
             let mut acc = [[i64x2_splat(0); 3]; 27];
             for (x, y) in xs.iter().zip(ys) {
-                let u = eval(x[8 * i..8 * i + 16].try_into().unwrap());
-                let v = eval(y[8 * i..8 * i + 16].try_into().unwrap());
+                let u = eval(&x.as_chunks::<16>().0[i / 2]);
+                let v = eval(&y.as_chunks::<16>().0[i / 2]);
                 for k in 0..27 {
                     mac(&mut acc[k], u[k], v[k]);
                 }

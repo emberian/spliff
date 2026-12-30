@@ -20,15 +20,9 @@ pub fn at(r: &[F], i: usize) -> F {
     if r.len() < usize::BITS as usize && i >= 1 << r.len() {
         return F::ZERO;
     }
-    r.iter().enumerate().fold(F::ONE, |a, (j, &x)| {
-        a.mul(if i >> j & 1 != 0 { x } else { F::ONE.sub(x) })
-    })
+    crate::pcs::eq_bits_e4(r, i)
 }
-pub fn eq(x: &[F], y: &[F]) -> F {
-    x.iter().zip(y).fold(F::ONE, |p, (&a, &b)| {
-        p.mul(a.mul(b).add(F::ONE.sub(a).mul(F::ONE.sub(b))))
-    })
-}
+pub use crate::range::eq_points as eq;
 /// Sum eq(x,j) eq(y,j+1), dropping the overflow at the high bit.
 pub fn shifted(x: &[F], y: &[F]) -> F {
     let (mut complete, mut carry) = (F::ZERO, F::ONE);
@@ -146,7 +140,7 @@ pub trait Channel {
 }
 mod mask;
 pub use crate::hiding::{Aff, Ledger};
-pub use mask::Session;
+pub use mask::{Reduced, Session};
 /// Lagrange interpolation at `0..=d` with precomputed factorial inverses (`0` `pow60` calls for `d <= 12`).
 const fn inv_factorials() -> [u64; 13] {
     let mut fact = [1u64; 13];
@@ -166,7 +160,7 @@ const fn inv_factorials() -> [u64; 13] {
 }
 const INV_FACT: [u64; 13] = inv_factorials();
 
-fn interpolate(y: &[F], x: F) -> F {
+pub(crate) fn interpolate(y: &[F], x: F) -> F {
     // Newton's quadratic needs no prefix scratch in the Twist address loop.
     if let &[a, b, c] = y {
         let slope = b.sub(a);
@@ -175,7 +169,14 @@ fn interpolate(y: &[F], x: F) -> F {
     }
     let n = y.len();
     let d = n - 1;
-    let mut pref = vec![F::ONE; n];
+    let mut local = [F::ONE; INV_FACT.len()];
+    let mut large;
+    let pref = if n <= local.len() {
+        &mut local[..n]
+    } else {
+        large = vec![F::ONE; n];
+        large.as_mut_slice()
+    };
     for i in 1..n {
         pref[i] = pref[i - 1].mul(x.sub(F::from_scalar((i - 1) as u64)));
     }
@@ -549,24 +550,25 @@ fn twist(
         // Offsets share all upper chunks. Group equal row weights by
         // combining their low forms before making the product.
         let mut groups: Vec<(Vec<F>, Linear)> = vec![];
+        let (_, ptr) = pointer(&mem.addr_chunks, &x, 0);
+        let Factor::W(low) = &ptr[0] else {
+            return None;
+        };
         for read in reads {
-            let (_, mut factors) = pointer(&mem.addr_chunks, &x, read.offset);
-            let Factor::W(mut low) = factors.remove(0) else {
-                return None;
-            };
-            for (_, c) in &mut low {
-                *c = c.mul(read.coeff);
-            }
+            // Only the weights move with the offset. The first destination
+            // is still the low chunk's base wire.
+            let shifted = low.iter().zip(low.iter().skip(read.offset))
+                .map(|(&(i, _), &(_, c))| (i, c.mul(read.coeff)));
             if let Some((_, form)) = groups.iter_mut().find(|(pt, _)| *pt == read.pt) {
-                form.extend(low)
+                form.extend(shifted);
             } else {
-                groups.push((read.pt, low))
+                groups.push((read.pt, shifted.collect()));
             }
         }
-        let (_, ptr) = pointer(&mem.addr_chunks, &x, 0);
         for (pt, low) in groups {
-            let mut factors = ptr.clone();
-            factors[0] = Factor::W(low);
+            let mut factors = Vec::with_capacity(ptr.len() + 1);
+            factors.push(Factor::W(low));
+            factors.extend_from_slice(&ptr[1..]);
             factors.push(Factor::Pair(time.clone(), pt));
             rows.push(Term {
                 t,
@@ -772,8 +774,8 @@ fn limb(form: &mut Limbs, base: u32, bits: u32, weight: F) {
 pub struct Opening {
     pub r: Vec<F>,
     pub weights: Vec<Vec<F>>,
-    /// Column partials as sent. In the hiding transcript partial `a` is
-    /// `z[a]` minus pad `z_pad + a`.
+    /// Sent partials. Subtract pad `z_pad + a` from `z[a]` to recover
+    /// the underlying partial in the hiding transcript.
     pub z: Vec<F>,
     pub z_pad: usize,
 }
@@ -931,9 +933,10 @@ fn run(
         }
         let x = sess.extra(tr, &mut st, degree + 1, |pads| {
             let mut grid = Vec::with_capacity(degree + 2);
+            let mut terms = Vec::with_capacity(scales.len());
             for t in 0..degree as u64 + 2 {
                 let keep = sub60(1, t);
-                let mut terms = scales.clone();
+                terms.clone_from(&scales);
                 for (&(i, _), &(v, k)) in opened.iter().zip(&values) {
                     let pad = pads.get(k as usize)?.scale(t);
                     terms[i] = terms[i].mul(v.scale(keep).add(pad));

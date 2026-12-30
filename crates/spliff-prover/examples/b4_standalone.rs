@@ -8,12 +8,19 @@ use std::{fs, path::Path, time::Instant};
 
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if !matches!(
+        (args.first().map(String::as_str), args.len()),
+        (Some("verify"), 2) | (Some("auto" | "pm60" | "b4"), 4)
+    ) {
+        eprintln!("Usage: b4_standalone verify DIR | b4_standalone (auto|pm60|b4) DIR HASH ROWS");
+        std::process::exit(2);
+    }
     let dir = Path::new(&args[1]);
     if args[0] == "verify" {
         assert_eq!(rayon::current_num_threads(), 1);
         let read = |f| fs::read(dir.join(f)).unwrap();
         let mut proof = read("proof.bin");
-        let mut stmt = read("statement.bin");
+        let stmt = read("statement.bin");
         let vk = VerifierKey::from_srel(SrelBundle::decode(&read("relation.srel")).unwrap());
         assert!(vk.verify(&stmt, &proof));
         for i in 0..25 {
@@ -22,9 +29,13 @@ fn main() {
             assert!(!vk.verify(&stmt, &proof));
             proof[at] ^= 1 << (i % 8);
         }
-        stmt[0] ^= 1;
-        assert!(!vk.verify(&stmt, &proof));
-        stmt[0] ^= 1;
+        let mut changed = stmt.clone();
+        if let Some(first) = changed.first_mut() {
+            *first ^= 1;
+        } else {
+            changed.push(1);
+        }
+        assert!(!vk.verify(&changed, &proof));
         let mut times = [0.; 9];
         for t in &mut times {
             let start = Instant::now();
@@ -45,7 +56,7 @@ fn main() {
     let bytes = w.srel.encode();
     let vk = VerifierKey::from_srel(SrelBundle::decode(&bytes).unwrap());
     let streams = w.streams();
-    let privacy = PrivacyMode::ZkConstantTime;
+    let privacy = PrivacyMode::default();
     let profile = TerminalProfile::ZeroAbortZk;
     let start = Instant::now();
     let proof = match args[0].as_str() {
@@ -73,7 +84,7 @@ fn main() {
             privacy,
             profile,
         ),
-        _ => panic!("expected auto, pm60, b4 or verify"),
+        _ => unreachable!(),
     }
     .unwrap();
     let ms = start.elapsed().as_secs_f64() * 1000.;

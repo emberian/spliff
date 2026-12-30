@@ -50,6 +50,24 @@ fn verify_two_packed_columns() {
     let vk = VerifierKey::from_srel(relation.clone());
     let statement = b"packed AND";
     let check = |engine: &dyn FusedTableEngine| {
+        // Exercise the engine even when the prover selects the direct route.
+        let mut seen = 0;
+        engine
+            .trace_table(
+                &relation.tables[0],
+                &AndRows,
+                PrivacyMode::ZkConstantTime,
+                &mut |rows, pack, words| {
+                    assert_eq!((rows, pack), (65, 64));
+                    assert_eq!(words.len(), 2 * 16);
+                    assert_eq!(words[16], 2);
+                    assert!(words[17..].iter().all(|&x| x == 0));
+                    seen += rows;
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(seen, 65);
         let mut receipt = try_prove_relation(
             engine,
             &relation,

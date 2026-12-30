@@ -90,7 +90,9 @@ impl Plan {
 
     pub(super) fn adder(&mut self, a: usize, b: usize, c: usize) -> (usize, usize) {
         let ab = self.xor(a, b);
-        (self.xor(ab, c), self.majority(a, b, c))
+        let ac = self.xor(a, c);
+        let carry = self.and(ab, ac);
+        (self.xor(ab, c), self.xor(a, carry))
     }
 
     fn compile(t: &TableSpec) -> Result<Self> {
@@ -149,16 +151,106 @@ pub(super) fn bit(bytes: &[u8], i: usize) -> u8 {
 }
 
 fn word(bytes: &[u8], offset: usize, len: usize) -> u64 {
-    (0..len).fold(0, |a, i| a | (u64::from(bit(bytes, offset + i)) << i))
+    if len == 1 {
+        return u64::from(bit(bytes, offset));
+    }
+    let shift = offset % 8;
+    let src = &bytes[offset / 8..];
+    let mut buf = [0; 8];
+    let n = src.len().min(8);
+    buf[..n].copy_from_slice(&src[..n]);
+    let mut value = u64::from_le_bytes(buf) >> shift;
+    if shift + len > 64 {
+        value |= u64::from(src[8]) << (64 - shift);
+    }
+    value & (u64::MAX >> (64 - len))
 }
 
+// Tiles may arrive out of row order. Preserve both boundary bytes.
 fn put(bytes: &mut [u8], offset: usize, len: usize, value: u64) {
-    for i in 0..len {
-        bytes[(offset + i) / 8] |= ((value >> i) as u8 & 1) << ((offset + i) % 8);
+    let shift = offset % 8;
+    let dst = &mut bytes[offset / 8..];
+    if len == 1 {
+        dst[0] |= (value as u8 & 1) << shift;
+        return;
+    }
+    let value = value & (u64::MAX >> (64 - len));
+    let buf = (value << shift).to_le_bytes();
+    let n = (shift + len).div_ceil(8).min(8);
+    dst[0] |= buf[0];
+    if n > 1 {
+        dst[1..n - 1].copy_from_slice(&buf[1..n - 1]);
+        dst[n - 1] |= buf[n - 1];
+    }
+    if shift + len > 64 {
+        dst[8] |= (value >> (64 - shift)) as u8;
     }
 }
 
 pub(super) type Plane = Pair<u64>;
+
+#[cfg(test)]
+#[test]
+fn packed_tiles_match_dense_bits() {
+    for width in 1usize..=71 {
+        for rows in [1usize, 31, 32, 33, 65] {
+            let mut planes = vec![[0; 2]; width * rows.div_ceil(64)];
+            let mut src = vec![0; (rows * width).div_ceil(8)];
+            for (i, byte) in src.iter_mut().enumerate() {
+                *byte = (i * 37 + 111) as u8;
+            }
+            unpack_rows(&src, rows, width, &mut planes, 1);
+            let mut out = vec![0; src.len()];
+            pack_rows(&mut out, rows, width, |i, k| {
+                (planes[i * rows.div_ceil(64) + k / 2][1] >> (32 * (k % 2))) as u32
+            });
+            for i in 0..rows * width {
+                assert_eq!(bit(&src, i), bit(&out, i));
+            }
+        }
+    }
+}
+
+// Each 32-row tile starts on a byte boundary even for odd row widths.
+pub(super) fn pack_rows(
+    out: &mut [u8],
+    rows: usize,
+    width: usize,
+    load: impl Fn(usize, usize) -> u32,
+) {
+    for (k, r) in (0..rows).step_by(32).enumerate() {
+        let live = (rows - r).min(32);
+        for j in (0..width).step_by(32) {
+            let bits = (width - j).min(32);
+            let mut tile = [0; 32];
+            for (i, dst) in tile[..bits].iter_mut().enumerate() {
+                *dst = load(j + i, k);
+            }
+            crate::planes::transpose(&mut tile);
+            for (i, &v) in tile[..live].iter().enumerate() {
+                put(out, (r + i) * width + j, bits, u64::from(v));
+            }
+        }
+    }
+}
+
+pub(super) fn unpack_rows(src: &[u8], rows: usize, width: usize, dst: &mut [Plane], h: usize) {
+    let pitch = rows.div_ceil(64);
+    for r in (0..rows).step_by(32) {
+        let live = (rows - r).min(32);
+        for j in (0..width).step_by(32) {
+            let bits = (width - j).min(32);
+            let mut tile = [0; 32];
+            for (i, v) in tile[..live].iter_mut().enumerate() {
+                *v = word(src, (r + i) * width + j, bits) as u32;
+            }
+            crate::planes::transpose(&mut tile);
+            for (i, &v) in tile[..bits].iter().enumerate() {
+                dst[(j + i) * pitch + r / 64][h] |= u64::from(v) << (r % 64);
+            }
+        }
+    }
+}
 
 struct Circuit<'a> {
     state: &'a mut PartyState,
@@ -168,7 +260,8 @@ struct Circuit<'a> {
 impl Circuit<'_> {
     fn products(&mut self, layer: &Layer, rows: usize) -> Vec<u8> {
         let n = (rows * layer.products.len()).div_ceil(8);
-        let [left, right] = self.state.random(n);
+        let masks = Zeroizing::new(self.state.random(n));
+        let [left, right] = &*masks;
         let mut packet = vec![0; n];
         let pitch = rows.div_ceil(64);
         for (i, &[dst, a, b]) in layer.products.iter().enumerate() {
@@ -177,7 +270,7 @@ impl Circuit<'_> {
                 let [y, v] = self.nodes[b * pitch + j];
                 let start = i * rows + 64 * j;
                 let len = (rows - 64 * j).min(64);
-                let mask = word(&left, start, len) ^ word(&right, start, len);
+                let mask = word(left, start, len) ^ word(right, start, len);
                 let share = (x & y) ^ (x & v) ^ (u & y) ^ mask;
                 self.nodes[dst * pitch + j][0] = share;
                 put(&mut packet, start, len, share);
@@ -227,8 +320,9 @@ pub(super) fn run(
         } else {
             channel.exchange(parties.each_mut().map(|p| p.products(layer, rows)))
         };
-        for (p, msg) in parties.iter_mut().zip(messages) {
+        for (p, mut msg) in parties.iter_mut().zip(messages) {
             p.finish_layer(layer, rows, &msg);
+            msg.zeroize();
         }
     }
     parties.map(|p| p.nodes)
@@ -260,46 +354,34 @@ pub(super) fn evaluate(
     }
     let pitch = rows.div_ceil(64);
     let inputs = 2 + pt + nh;
-    inputs.checked_mul(pitch).ok_or("trace size")?;
-    plan.depth.len().checked_mul(pitch).ok_or("trace size")?;
+    let width = plan.outputs.len();
+    let output_bytes = width.checked_mul(rows).ok_or("output size")?.div_ceil(8);
+    plan.nodes().checked_mul(rows).ok_or("trace size")?;
+    std::alloc::Layout::array::<Plane>(plan.nodes() * pitch)?;
     traffic.owner_bytes = 6 * len;
     let mut states = PartyState::setup(&mut traffic.setup)?;
     let loaded = array::from_fn(|id| {
         let mut nodes = vec![[0; 2]; inputs * pitch];
         for (h, component) in hints[id].bits.iter().enumerate() {
-            for r in 0..rows {
-                let mut load =
-                    |i: usize, b: u8| nodes[i * pitch + r / 64][h] |= u64::from(b) << (r % 64);
-                if (id + h).is_multiple_of(3) {
-                    load(ONE, 1);
-                    for j in 0..pt {
-                        load(2 + j, bit(statement, r * pt + j));
-                    }
+            if (id + h).is_multiple_of(3) {
+                for (k, node) in nodes[pitch..2 * pitch].iter_mut().enumerate() {
+                    node[h] = u64::MAX >> (64 - (rows - 64 * k).min(64));
                 }
-                for j in 0..nh {
-                    load(2 + pt + j, bit(component, r * nh + j));
-                }
+                unpack_rows(statement, rows, pt, &mut nodes[2 * pitch..], h);
             }
+            unpack_rows(component, rows, nh, &mut nodes[(2 + pt) * pitch..], h);
         }
         nodes
     });
     let nodes = run(&plan, states.each_mut(), loaded, rows, &mut traffic.gates);
     let mut nodes = nodes.into_iter();
     Ok(states.map(|state| {
-        let nodes = nodes.next().unwrap();
-        let width = plan.outputs.len();
+        let nodes = Zeroizing::new(nodes.next().unwrap());
         let shares = array::from_fn(|h| {
-            let mut out = vec![0; (width * rows).div_ceil(8)];
-            for r in 0..rows {
-                for (i, &src) in plan.outputs.iter().enumerate() {
-                    put(
-                        &mut out,
-                        r * width + i,
-                        1,
-                        nodes[src * pitch + r / 64][h] >> (r % 64),
-                    );
-                }
-            }
+            let mut out = vec![0; output_bytes];
+            pack_rows(&mut out, rows, width, |i, k| {
+                (nodes[plan.outputs[i] * pitch + k / 2][h] >> (32 * (k % 2))) as u32
+            });
             out
         });
         Binary { state, shares }
@@ -329,7 +411,7 @@ pub(super) struct Arithmetic {
 /// components p and p+1 of each sharing.
 pub(super) struct DaBits {
     pub bits: Pair<Vec<u8>>,
-    pub field: Pair<Vec<u64>>,
+    pub field: Zeroizing<Pair<Vec<u64>>>,
 }
 
 // Each edge contributes a random Boolean component. Convert r0 XOR r1,
@@ -348,12 +430,13 @@ pub(super) fn dabits(
         let [a, b] = &r[id];
         s.masked((0..n).map(|i| u64::from((bit(a, i) ^ bit(b, i)) * u8::from(id == 0))))
     });
-    let incoming = channel.exchange(first.clone());
+    let first = Zeroizing::new(first);
+    let incoming = channel.exchange_refs(&first);
     let second = states.each_mut().map(|s| {
         let id = s.id;
         s.masked(
             fields(&first[id])
-                .zip(fields(&incoming[id]))
+                .zip(fields(incoming[id]))
                 .enumerate()
                 .map(|(i, (a, b))| {
                     // Party 1 holds a1,a2 and r2. Party 2 holds a2,a0 and r2.
@@ -370,11 +453,13 @@ pub(super) fn dabits(
                 }),
         )
     });
-    let replicas = channel.exchange(second.clone());
+    drop(first);
+    let second = Zeroizing::new(second);
+    let replicas = channel.exchange_refs(&second);
     let mut r = r.into_iter();
     array::from_fn(|id| DaBits {
         bits: r.next().unwrap(),
-        field: [fields(&second[id]).collect(), fields(&replicas[id]).collect()],
+        field: Zeroizing::new([fields(&second[id]).collect(), fields(replicas[id]).collect()]),
     })
 }
 
@@ -400,21 +485,19 @@ pub(super) fn convert(
     let mut received = received.into_iter();
     parties.map(|p| {
         let id = p.state.id;
-        let (d, received) = (d.next().unwrap(), received.next().unwrap());
+        let (mut d, received) = (d.next().unwrap(), received.next().unwrap());
         let clear: Vec<_> = (0..len)
             .map(|i| received[i] ^ p.shares[0][i] ^ d.bits[0][i] ^ p.shares[1][i] ^ d.bits[1][i])
             .collect();
+        d.bits.zeroize();
         let x = array::from_fn(|h| {
             d.field[h]
                 .iter()
                 .enumerate()
                 .map(|(i, &v)| {
                     let complement = sub60(u64::from((id + h) % 3 == 0), v);
-                    if bit(&clear, i) == 0 {
-                        v as i64
-                    } else {
-                        complement as i64
-                    }
+                    let mask = 0u64.wrapping_sub(u64::from(bit(&clear, i)));
+                    (v ^ ((v ^ complement) & mask)) as i64
                 })
                 .collect()
         });

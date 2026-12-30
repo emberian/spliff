@@ -10,6 +10,7 @@ use spliff_core::{
     HotwireLinkSpec, ShoutRomSpec,
 };
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 const STACK: u64 = 2 << 32;
 const HEAP: u64 = 3 << 32;
@@ -230,12 +231,14 @@ impl Ram {
             let len = (n - i).min(8 - lo);
             let mask = u64::MAX >> (64 - 8 * len);
             let base = a & !7;
-            let old = self.words.get(&base).copied().unwrap_or_default();
+            let cell = self.words.entry(base).or_default();
+            let old = *cell;
             result |= ((old >> (8 * lo)) & mask) << (8 * i);
             let new = write.map_or(old, |x| {
                 (old & !(mask << (8 * lo))) | (((x >> (8 * i)) & mask) << (8 * lo))
             });
-            self.record(base, new);
+            *cell = new;
+            self.accesses.push(Access { addr: base / 8, old, new });
             i += len;
         }
         Ok(result)
@@ -292,7 +295,8 @@ fn run(rom: &[Option<Insn>], version: Version, ram: &mut Ram, limit: usize) -> R
         return Err("invalid sBPF step bound".into());
     }
     let mut r = [0u64; 12];
-    let mut regs = Vec::new();
+    let capacity = rom.len().min(limit);
+    let mut regs = Vec::with_capacity(2 + 3 * capacity);
     r[1] = INPUT;
     r[10] = STACK
         + if version == Version::V2 {
@@ -307,7 +311,7 @@ fn run(rom: &[Option<Insn>], version: Version, ram: &mut Ram, limit: usize) -> R
             new: r[i],
         });
     }
-    let mut steps = vec![];
+    let mut steps = Vec::with_capacity(capacity);
     for _ in 0..limit {
         let pc = r[PC] as usize;
         let d = rom.get(pc).copied().flatten().ok_or("invalid sBPF PC")?;
@@ -424,16 +428,31 @@ struct Circuit {
     t: TableSpec,
     fields: Vec<(u64, u8)>,
     products: Vec<(u32, u32, u32, u8, u8)>,
+    // After the first row of an instruction shape, only collect field values.
+    replay: bool,
 }
+
+fn carry_mask(a: u64, b: u64, sum: u64) -> u64 {
+    // A bit generates a carry when both inputs are set, or when one is
+    // set and the sum bit is clear. Gather the high bit of each byte.
+    let carries = (a & b) | ((a | b) & !sum);
+    ((carries >> 7) & 0x0101_0101_0101_0101).wrapping_mul(0x0102_0408_1020_4080) >> 56
+}
+
 impl Circuit {
     fn new(name: &str) -> Self {
         Self {
             t: table(name, 0),
             fields: vec![],
             products: vec![],
+            replay: false,
         }
     }
     fn bits(&mut self, v: u64, n: u8) -> Word {
+        self.fields.push((v, n));
+        if self.replay {
+            return Word { w: 0, v };
+        }
         let w = self.t.num_wires;
         for _ in 0..n {
             self.t.forward_schedule.push(BitSliceOp::Hint {
@@ -443,18 +462,23 @@ impl Circuit {
             self.t.num_wires += 1;
             self.t.num_hints += 1;
         }
-        self.fields.push((v, n));
         Word { w, v }
     }
     fn word(&mut self, v: u64) -> Word {
         self.bits(v, 64)
     }
     fn equal(&mut self, a: u32, b: u32, n: u32) {
+        if self.replay {
+            return;
+        }
         for j in 0..n {
             linear(&mut self.t, [(a + j, 1), (b + j, -1)]);
         }
     }
     fn fixed(&mut self, a: u32, v: u64, n: u32) {
+        if self.replay {
+            return;
+        }
         for j in 0..n {
             linear(&mut self.t, [(a + j, 1), ((v >> j & 1) as u32, -1)]);
         }
@@ -484,14 +508,10 @@ impl Circuit {
     // a + b = c (mod 2^64). For subtraction use b + (a-b) = a,
     // in which case the terminal carry is exactly [a < b].
     fn add(&mut self, a: Word, b: Word, c: Word) -> u32 {
-        let mut carries = 0;
-        let mut k = 0;
-        for i in 0..8 {
-            k = ((a.v >> (8 * i) & 255) + (b.v >> (8 * i) & 255) + k) >> 8;
-            carries |= k << i;
+        let base = self.bits(carry_mask(a.v, b.v, a.v.wrapping_add(b.v)), 8).w;
+        if !self.replay {
+            byte_add(&mut self.t, [a.w, b.w, c.w], base, 8, true);
         }
-        let base = self.bits(carries, 8).w;
-        byte_add(&mut self.t, [a.w, b.w, c.w], base, 8, true);
         base
     }
     fn lt(&mut self, a: Word, b: Word, narrow: bool) -> u32 {
@@ -505,9 +525,14 @@ impl Circuit {
         }
         let reverse = matches!(test, 2 | 6 | 11 | 13);
         let (x, y) = if reverse { (b, a) } else { (a, b) };
-        let mut cmp = vec![(self.lt(x, y, narrow), 1)];
-        if matches!(test, 1 | 5) {
-            cmp.push((self.lt(y, x, narrow), 1));
+        let lt = self.lt(x, y, narrow);
+        let gt = matches!(test, 1 | 5).then(|| self.lt(y, x, narrow));
+        if self.replay {
+            return;
+        }
+        let mut cmp = vec![(lt, 1)];
+        if let Some(gt) = gt {
+            cmp.push((gt, 1));
         } else if matches!(test, 6 | 7 | 12 | 13) {
             let sign = if narrow { 31 } else { 63 };
             cmp.extend([(x.w + sign, 1), (y.w + sign, -1)]);
@@ -522,12 +547,14 @@ impl Circuit {
     // Conditionally negate by complementing all bits and adding the sign.
     fn magnitude(&mut self, x: Word, sign: u32, negative: bool) -> Word {
         let flipped = self.word(if negative { !x.v } else { x.v });
-        for i in 0..64 {
-            let p = self.and(x.w + i, sign);
-            linear(
-                &mut self.t,
-                [(x.w + i, 1), (sign, 1), (p, -2), (flipped.w + i, -1)],
-            );
+        if !self.replay {
+            for i in 0..64 {
+                let p = self.and(x.w + i, sign);
+                linear(
+                    &mut self.t,
+                    [(x.w + i, 1), (sign, 1), (p, -2), (flipped.w + i, -1)],
+                );
+            }
         }
         let bit = self.word(negative as u64);
         self.equal(bit.w, sign, 1);
@@ -541,8 +568,8 @@ impl Circuit {
     fn product(&mut self, a: Word, b: Word, rem: Option<Word>, out: Word) -> Result<()> {
         const LIMBS: [(u32, u8); 3] = [(0, 22), (22, 22), (44, 20)];
         let cols = if rem.is_some() { 8 } else { 4 };
-        let mut col_terms: Vec<Vec<(u32, i8, u8)>> = vec![vec![]; cols];
-        let mut col_sums = vec![0u64; cols];
+        let mut col_terms: [Vec<(u32, i8, u8)>; 8] = std::array::from_fn(|_| Vec::new());
+        let mut col_sums = [0u64; 8];
         for (oa, ba) in LIMBS {
             let va = (a.v >> oa) & ((1u64 << ba) - 1);
             for (ob, bb) in LIMBS {
@@ -553,6 +580,13 @@ impl Circuit {
                 let vb = (b.v >> ob) & ((1u64 << bb) - 1);
                 let width = ba + bb;
                 let prod = self.bits(va * vb, width);
+                let shifted = u128::from(prod.v) << shift;
+                for (k, sum) in col_sums[..cols].iter_mut().enumerate().skip(shift / 16) {
+                    *sum += (shifted >> (16 * k)) as u16 as u64;
+                }
+                if self.replay {
+                    continue;
+                }
                 self.products.push((a.w + oa, b.w + ob, prod.w, ba, bb));
                 for bit in 0..usize::from(width) {
                     let pos = shift + bit;
@@ -560,9 +594,6 @@ impl Circuit {
                     if col < cols {
                         let s = (pos % 16) as u8;
                         col_terms[col].push((prod.w + bit as u32, 1, s));
-                        if (prod.v >> bit) & 1 != 0 {
-                            col_sums[col] += 1u64 << s;
-                        }
                     }
                 }
             }
@@ -573,14 +604,20 @@ impl Circuit {
             let mut acc = col_sums[k];
             if let Some(c) = carry {
                 acc += c.v;
-                eq.extend((0..4).map(|i| (c.w + i, 1, i as u8)));
+                if !self.replay {
+                    eq.extend((0..4).map(|i| (c.w + i, 1, i as u8)));
+                }
             }
             let out_k = if k < 4 {
                 if let Some(r) = rem {
                     acc += (r.v >> (16 * k)) & 0xffff;
-                    eq.extend((0..16).map(|i| (r.w + 16 * k as u32 + i, 1, i as u8)));
+                    if !self.replay {
+                        eq.extend((0..16).map(|i| (r.w + 16 * k as u32 + i, 1, i as u8)));
+                    }
                 }
-                eq.extend((0..16).map(|i| (out.w + 16 * k as u32 + i, -1, i as u8)));
+                if !self.replay {
+                    eq.extend((0..16).map(|i| (out.w + 16 * k as u32 + i, -1, i as u8)));
+                }
                 (out.v >> (16 * k)) & 0xffff
             } else {
                 0
@@ -594,12 +631,16 @@ impl Circuit {
                     return Err("sBPF product carry out of range".into());
                 }
                 let c = self.bits(next_carry, 4);
-                eq.extend((0..4).map(|i| (c.w + i, -1, (16 + i) as u8)));
+                if !self.replay {
+                    eq.extend((0..4).map(|i| (c.w + i, -1, (16 + i) as u8)));
+                }
                 carry = Some(c);
             } else if next_carry != 0 {
                 return Err("sBPF division product overflow".into());
             }
-            self.t.constraints.push(SparseRow::weighted(eq));
+            if !self.replay {
+                self.t.constraints.push(SparseRow::weighted(eq));
+            }
         }
         Ok(())
     }
@@ -620,11 +661,16 @@ impl Circuit {
         let lt = self.lt(r, b, false);
         self.fixed(lt, 1, 1);
         let v = if signed {
-            let sq = self.xor_bit(x.w + 63, y.w + 63);
-            // A positive quotient of 2^63 is a trap, also for SREM.
-            self.t
-                .constraints
-                .push(SparseRow::product(vec![(q.w + 63, 1)], q.w + 63, sq));
+            let sq = if self.replay {
+                0
+            } else {
+                let sq = self.xor_bit(x.w + 63, y.w + 63);
+                // A positive quotient of 2^63 is a trap, also for SREM.
+                self.t
+                    .constraints
+                    .push(SparseRow::product(vec![(q.w + 63, 1)], q.w + 63, sq));
+                sq
+            };
             if rem {
                 self.magnitude(r, x.w + 63, sx)
             } else {
@@ -659,28 +705,13 @@ fn tie(w: &mut Witness, a: Port, b: Port, n: u16) {
 fn log(n: usize) -> u8 {
     n.next_power_of_two().ilog2().max(1) as u8
 }
-fn decode_pointer(t: &mut TableSpec, ptr: &[OneHotChunkSpec], base: u32) {
-    let mut pos = base;
-    for c in ptr {
-        for i in 0..c.log_width {
-            linear(
-                t,
-                (0..1u32 << c.log_width)
-                    .filter(|v| v >> i & 1 == 1)
-                    .map(|v| (c.base_wire + v, 1))
-                    .chain([(pos, -1)]),
-            );
-            pos += 1;
-        }
-    }
-}
 
 const OLD: u32 = 2;
 const NEW: u32 = 66;
 const DELTA: u32 = 130;
 const CARRY: u32 = 194;
 const ADDRESS: u32 = 202;
-fn memory(w: &mut Witness, registers: bool, events: Vec<Access>) -> u16 {
+fn memory(w: &mut Witness, registers: bool, events: Arc<Vec<Access>>) -> u16 {
     let bits = if registers { 4 } else { 32 };
     let name = if registers {
         "sbpf_registers"
@@ -701,18 +732,25 @@ fn memory(w: &mut Witness, registers: bool, events: Vec<Access>) -> u16 {
     };
     decode_pointer(&mut t, &ptr, ADDRESS);
     byte_add(&mut t, [OLD, DELTA, NEW], CARRY, 8, true);
-    let id = w.table(t, events.len(), move |i, r| {
-        let Access { addr, old, new } = events[i];
-        let delta = new.wrapping_sub(old);
-        r.put(old, 64);
-        r.put(new, 64);
-        r.put(delta, 64);
-        byte_carries(r, &old.to_le_bytes(), &delta.to_le_bytes());
-        r.put(addr, bits as usize);
+    let id = w.packed(t, events.len(), move |out| {
+        out.words(6, |i, j| {
+            let Access { old, new, .. } = events[i];
+            let word = match j / 2 {
+                0 => old,
+                1 => new,
+                _ => new.wrapping_sub(old),
+            };
+            (word >> (32 * (j % 2))) as u32
+        });
+        out.bits(8, |i| {
+            let Access { old, new, .. } = events[i];
+            carry_mask(old, new.wrapping_sub(old), new)
+        });
+        out.bits(bits as usize, |i| events[i].addr);
         if registers {
-            r.select(addr as usize, 16);
+            out.bits(16, |i| 1 << events[i].addr);
         } else {
-            r.pointer(addr, 32);
+            out.pointer(32, |i| events[i].addr);
         }
     });
     for limb in 0..2 {
@@ -780,12 +818,17 @@ fn fetch(w: &mut Witness, rom: &[Option<Insn>], steps: &[Step]) -> u16 {
             )
         })
         .collect::<Vec<_>>();
-    let id = w.table(t, rows.len(), move |i, r| {
-        let (pc, raw, hi) = rows[i];
-        r.put(pc, 32);
-        r.put(raw, 64);
-        r.put(hi, 32);
-        r.pointer(pc, bits);
+    let id = w.packed(t, rows.len(), move |out| {
+        out.words(4, |i, j| {
+            let (pc, raw, hi) = rows[i];
+            match j {
+                0 => pc as u32,
+                1 => raw as u32,
+                2 => (raw >> 32) as u32,
+                _ => hi as u32,
+            }
+        });
+        out.pointer(bits, |i| rows[i].0);
     });
     let index = w.srel.shout_roms.len() as u16;
     w.srel.shout_roms.push(ShoutRomSpec {
@@ -821,16 +864,9 @@ const TAKEN: u32 = 258;
 const EFFECTIVE: u32 = 259;
 const FIRST: u32 = 323;
 
-fn kernel(
-    step: &Step,
-    time: u8,
-    cycle: usize,
-    version: Version,
-    events: &[Access],
-) -> Result<(Circuit, Vec<OneHotChunkSpec>)> {
+fn kernel_name(op: Op) -> &'static str {
     use Op::*;
-    let d = step.insn;
-    let name = match d.op {
+    match op {
         Add => "sbpf_add64",
         Sub | ReverseSub => "sbpf_sub64",
         Branch(..) => "sbpf_branch",
@@ -839,34 +875,47 @@ fn kernel(
         Mul | Div(_) | Rem(_) => "sbpf_muldiv",
         Exit => "sbpf_exit",
         _ => "sbpf_alu",
-    };
-    let mut c = Circuit::new(name);
+    }
+}
+
+fn kernel(
+    c: &mut Circuit,
+    step: &Step,
+    time: u8,
+    cycle: usize,
+    version: Version,
+    events: &[Access],
+) -> Result<()> {
+    use Op::*;
+    let d = step.insn;
     c.bits(step.pc as u64, 32);
     c.bits(step.next as u64, 32);
     let x = c.word(step.x);
     let y = c.word(step.y);
     let z = c.word(step.z);
     c.bits(step.taken as u64, 1);
-    if !d.reg && d.op != Wide {
-        let zero = version == Version::V2 && matches!(d.op, Div(false) | Rem(false));
-        for j in 32..64 {
-            c.equal(Y + j, if zero { 0 } else { Y + 31 }, 1);
-        }
-    }
-    let mut pc = vec![(1, if d.op == Wide { 2 } else { 1 }, 0)];
-    for j in 0..32 {
-        pc.extend([(IP + j, 1, j as u8), (NEXT + j, -1, j as u8)]);
-    }
-    if matches!(d.op, Branch(..)) {
-        for i in 0..16 {
-            if (d.off >> i) & 1 != 0 {
-                pc.push((TAKEN, if i == 15 { -1 } else { 1 }, i));
+    if !c.replay {
+        if !d.reg && d.op != Wide {
+            let zero = version == Version::V2 && matches!(d.op, Div(false) | Rem(false));
+            for j in 32..64 {
+                c.equal(Y + j, if zero { 0 } else { Y + 31 }, 1);
             }
         }
-    } else {
-        c.fixed(TAKEN, 0, 1);
+        let mut pc = vec![(1, if d.op == Wide { 2 } else { 1 }, 0)];
+        for j in 0..32 {
+            pc.extend([(IP + j, 1, j as u8), (NEXT + j, -1, j as u8)]);
+        }
+        if matches!(d.op, Branch(..)) {
+            for i in 0..16 {
+                if (d.off >> i) & 1 != 0 {
+                    pc.push((TAKEN, if i == 15 { -1 } else { 1 }, i));
+                }
+            }
+        } else {
+            c.fixed(TAKEN, 0, 1);
+        }
+        c.t.constraints.push(SparseRow::weighted(pc));
     }
-    c.t.constraints.push(SparseRow::weighted(pc));
     match d.op {
         Mov | Wide => c.equal(Z, Y, 64),
         Add => {
@@ -886,6 +935,8 @@ fn kernel(
             c.equal(X, Z, 64);
             c.branch(x, y, test, narrow, TAKEN);
         }
+        // The remaining ALU operations have no extra hint fields.
+        Exit | Endian(..) | Hor | Left | Right | Arsh | And | Or | Xor if c.replay => {}
         Exit => c.equal(X, Z, 64),
         Endian(be, n) => {
             let n = u32::from(n);
@@ -986,13 +1037,11 @@ fn kernel(
             c.add(if store { x } else { y }, off, address);
         }
     }
-    let base = c.t.num_wires;
     for i in (0..time).step_by(2) {
         let width = 1u8 << (time - i).min(2);
         c.bits(1 << ((cycle >> i) & (width as usize - 1)), width);
     }
-    let ptr = pointer(&mut c.t, base, time);
-    Ok((c, ptr))
+    Ok(())
 }
 
 fn instructions(
@@ -1028,7 +1077,7 @@ fn instructions(
     if groups.len() > 1024 {
         return Err("too many distinct sBPF instruction shapes".into());
     }
-    let reg_id = memory(w, true, regs);
+    let reg_id = memory(w, true, Arc::new(regs));
     let ram_id = w.srel.tables.len() as u16;
     for (i, v) in [
         (1, INPUT),
@@ -1048,20 +1097,49 @@ fn instructions(
         pin(w, Port(reg_id, i as u32, ADDRESS), 4, v.0);
         pin(w, Port(reg_id, i as u32, NEW), 64, v.1);
     }
-    let has_ram = !ram.accesses.is_empty();
+    let events = Arc::new(ram.accesses);
     // Reserve the RAM table before assigning any instruction table indices.
-    if has_ram {
-        memory(w, false, ram.accesses.clone());
+    if !events.is_empty() {
+        memory(w, false, Arc::clone(&events));
     }
     let mut exit = None;
-    for (_, cycles) in groups {
-        let id = w.srel.tables.len() as u16;
-        let mut spec = None;
-        let mut group_products = vec![];
-        let mut inputs = vec![];
+    // The opcode, branch displacement, shift and byte alignment above
+    // determine all static wiring. Synthesize once and pack each row into
+    // the same word layout, checking field widths as we go.
+    for ((_, op, _, _), cycles) in groups {
+        let id = u16::try_from(w.srel.tables.len())?;
+        let mut c = Circuit::new(kernel_name(op));
+        let first = cycles[0];
+        kernel(&mut c, &steps[first], time, first, version, &events)?;
+        let base = c.t.num_wires - 2 * u32::from(time);
+        let ptr = pointer(&mut c.t, base, time);
+        w.srel.hotwire.as_mut().unwrap().regions.push((
+            id,
+            ptr.clone(),
+            (IP..IP + 32).collect(),
+            (NEXT..NEXT + 32).collect(),
+        ));
+        let widths: Vec<_> = c.fields.iter().map(|&(_, n)| n).collect();
+        let bits = c.t.num_hints as usize;
+        let stride = bits.div_ceil(64);
+        let rows = cycles.len();
+        let mut inputs = zeroize::Zeroizing::new(vec![0u64; stride * rows]);
+        c.replay = true;
         for (row, cycle) in cycles.into_iter().enumerate() {
             let s = &steps[cycle];
-            let (c, ptr) = kernel(s, time, cycle, version, &ram.accesses)?;
+            if row != 0 {
+                c.fields.clear();
+                kernel(&mut c, s, time, cycle, version, &events)?;
+                if c.fields.iter().map(|&(_, n)| n).ne(widths.iter().copied()) {
+                    return Err("inconsistent sBPF instruction fields".into());
+                }
+            }
+            let mut writer = Row {
+                data: &mut inputs[row * stride..(row + 1) * stride],
+                pos: 0,
+            };
+            write_fields(&mut writer, &c.fields);
+            debug_assert_eq!(writer.pos, bits);
             let at = |wire| Port(id, row as u32, wire);
             for (j, ch) in ptr.iter().enumerate() {
                 let size = 1u8 << ch.log_width;
@@ -1073,12 +1151,6 @@ fn instructions(
                 );
             }
             if row == 0 {
-                w.srel.hotwire.as_mut().unwrap().regions.push((
-                    id,
-                    ptr,
-                    (IP..IP + 32).collect(),
-                    (NEXT..NEXT + 32).collect(),
-                ));
                 for &(a, b, out, a_bits, b_bits) in &c.products {
                     connect(
                         w,
@@ -1092,12 +1164,7 @@ fn instructions(
                         },
                     );
                 }
-                group_products = c.products;
-                spec = Some(c.t);
-            } else if spec.as_ref() != Some(&c.t) || group_products != c.products {
-                return Err("inconsistent sBPF instruction table group".into());
             }
-            inputs.push(c.fields);
             let d = s.insn;
             let read = |wire| Port(code, cycle as u32, wire);
             let reg = |j, wire| Port(reg_id, 2 + 3 * cycle as u32 + j, wire);
@@ -1142,8 +1209,9 @@ fn instructions(
                 _ => {}
             }
         }
-        w.table(spec.unwrap(), inputs.len(), move |i, r| {
-            write_fields(r, &inputs[i])
+        w.table(c.t, rows, move |i, r| {
+            r.data.copy_from_slice(&inputs[i * stride..(i + 1) * stride]);
+            r.pos = bits;
         });
     }
     let mut out = Circuit::new("sbpf_return");
@@ -1566,14 +1634,8 @@ fn account_xof(
         }
     }
     if !blocks.is_empty() {
-        w.table(hashes::xof_block(), blocks.len(), move |i, r| {
-            let b = &blocks[i];
-            for &x in b.cv.iter().chain(&b.words) {
-                r.put(x.into(), 32);
-            }
-            r.put(b.len.into(), 32);
-            r.put(b.flags.into(), 32);
-            r.put(b.counter, 64);
+        w.packed(hashes::xof_block(), blocks.len(), move |out| {
+            out.words(28, |i, j| blocks[i].field(j));
         });
     }
     (roots, values, id)
@@ -1591,7 +1653,7 @@ fn bank_transition(
 ) -> Result<Digest> {
     let (roots, values, xof_id) = account_xof(w, accounts, ports);
     let mut state = bank.lattice;
-    let mut transitions = Vec::new();
+    let mut transitions = Vec::with_capacity(2048);
     for [removed, added] in values.as_chunks::<2>().0 {
         for i in 0..1024 {
             let old = state[i];
@@ -1601,10 +1663,13 @@ fn bank_transition(
     }
     // Both transfers share the intermediate state. Constrain the public
     // endpoints in the same row as the four 512-bit XOF outputs.
-    let mut public = Vec::new();
+    let mut public = Vec::with_capacity(4096);
     for i in 0..32 {
-        public.extend(lattice_bytes(&bank.lattice[32 * i..32 * i + 32]));
-        public.extend(lattice_bytes(&state[32 * i..32 * i + 32]));
+        for values in [&bank.lattice, &state] {
+            for value in &values[32 * i..32 * i + 32] {
+                public.extend_from_slice(&value.to_le_bytes());
+            }
+        }
     }
     let mut t = public_table("sbpf_bank_lattice", 1024, 5 * 512 + 128);
     journal::delta(&mut t, [2, 1026, 1538, 3074], 3586);

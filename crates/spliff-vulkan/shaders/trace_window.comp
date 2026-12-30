@@ -11,6 +11,31 @@ uint hint(uint i,uint word,uint row,uint stride) {
     uint off=p.hints+gl_WorkGroupID.y*p.hintWords+i*stride*p.pack;
     if(p.pack==1) return a[off+word];
     uint bits=0;
+    // Each word contains 32/pack useful bits for a power-of-two pack.
+    // Compact the regularly spaced bits before joining consecutive words.
+    if(p.pack<=16 && (p.pack&(p.pack-1))==0) {
+        for(uint j=0;j<p.pack;j++) {
+            uint v=a[off+row/32+j]>>(row&31);
+            if(p.pack==2) {
+                v&=0x55555555u;
+                v=(v|(v>>1))&0x33333333u;
+                v=(v|(v>>2))&0x0f0f0f0fu;
+                v=(v|(v>>4))&0x00ff00ffu;
+                v=(v|(v>>8))&0xffffu;
+            } else if(p.pack==4) {
+                v&=0x11111111u;
+                v=(v|(v>>3))&0x03030303u;
+                v=(v|(v>>6))&0x000f000fu;
+                v=(v|(v>>12))&0xffu;
+            } else if(p.pack==8) {
+                v=((v&0x01010101u)*0x01020408u)>>24;
+            } else {
+                v=(v&1u)|((v>>15)&2u);
+            }
+            bits|=v<<(j*(32/p.pack));
+        }
+        return bits;
+    }
     for(uint j=0;j<32;j++) {
         uint t=row+j*p.pack;
         bits|=((a[off+t/32]>>(t%32))&1)<<j;

@@ -12,6 +12,16 @@ struct Shape {
 
 inline uint maj(uint a, uint b, uint c) { return (a & b) ^ ((a ^ b) & c); }
 
+// Exchange lane and bit indices in a 32 by 32 bit matrix, LSB first.
+inline uint transpose32(uint x, uint lane) {
+    #pragma unroll
+    for(uint j=1;j<32;j*=2) {
+        uint v=simd_shuffle_xor(x,ushort(j)), m=0xffffffffu/((1u<<j)+1u);
+        x=(lane&j) ? ((v>>j)&m)|(x&~m):(x&m)|((v<<j)&~m);
+    }
+    return x;
+}
+
 // One group evaluates 32 rows. Only window boundaries access the global
 // plane store. All gates within a level have independent reads/writes.
 kernel void bitslice_trace_32(constant Shape& s [[buffer(0)]],
@@ -22,8 +32,16 @@ kernel void bitslice_trace_32(constant Shape& s [[buffer(0)]],
     uint pitch=(s.rows+31)/32;
     uint live=0xffffffffu >> (32-min(32u,s.rows-batch*32));
     device uint* dst=planes+batch*s.width;
-    for (uint i=lane;i<s.width;i+=32)
-        dst[i]=i==1 ? live : (i>=2 && i<s.pubs+2 ? inputs[(i-2)*pitch+batch]&live : 0);
+    // The stream writes row-major public words followed by hint planes.
+    uint pw=(s.pubs+31)/32, row=batch*32+lane;
+    device const uint* hints=inputs+s.rows*pw;
+    if (lane<2) dst[lane]=lane ? live:0;
+    for (uint i=0;i<pw;++i) {
+        uint x=row<s.rows ? inputs[row*pw+i]:0;
+        uint plane=transpose32(x,lane);
+        if (32*i+lane<s.pubs) dst[2+32*i+lane]=plane;
+    }
+    for (uint i=2+s.pubs+lane;i<s.width;i+=32) dst[i]=0;
     simdgroup_barrier(mem_flags::mem_device);
     device const uint* pc=program;
     while (pc<program+s.steps) {
@@ -38,7 +56,7 @@ kernel void bitslice_trace_32(constant Shape& s [[buffer(0)]],
                 device const uint* op=pc+10*i;
                 uint value;
                 switch(op[0]) {
-                case 0: value=inputs[(s.pubs+op[2])*pitch+batch]&live; break;
+                case 0: value=hints[op[2]*pitch+batch]&live; break;
                 case 1: value=w[op[2]] & w[op[3]]; break;
                 case 2: value=w[op[2]] ^ w[op[3]]; break;
                 case 3: value=live ^ w[op[2]]; break;
@@ -86,12 +104,12 @@ kernel void pack_cone(constant Shape& s [[buffer(0)]], device const uint* w [[bu
     uint i=pos.x*32+lane, bit=0;
     if(i<s.nonlinear*s.pack) {
         uint r=i%s.nonlinear, base=(i/s.nonlinear)*s.width;
-        uint x=desc[2*r], y=desc[2*r+1];
+        uint x=desc[2ul*r], y=desc[2ul*r+1];
         device const uint* line=w+pos.y*s.stride;
         if(x>>31) {
             int sum=0;
             for(uint j=0;j<y;j++) {
-                uint term=desc[2*s.nonlinear+(x&0x7fffffffu)+j];
+                uint term=desc[2ul*s.nonlinear+(x&0x7fffffffu)+j];
                 sum+=(int(term)>>24)*int(wire_bit(line,base+(term&0xffffff)));
             }
             if(uint(sum)>1) atomic_store_explicit(invalid,1u,memory_order_relaxed);
@@ -358,16 +376,17 @@ kernel void hot_indices(constant Shape& s [[buffer(0)]],device const uint* w [[b
     uint2 info=chunks[pos.y];
     uint shift=info.x&31, off=info.x>>5;
     device const uint* line=w+pos.x*s.stride;
-    uint idx=0,count=0;
+    // The host validates the full selector, including any other segments.
+    // A segment containing no bits contributes zero to the gather.
+    uint idx=8192;
     for(uint j=0;j<info.y;j+=32) {
         uint a=off+j/32;
         uint x=line[a]>>shift;
         if (shift && a+1<s.stride) x|=line[a+1]<<(32-shift);
         x&=0xffffffffu>>(32-min(info.y-j,32u));
-        idx|=x ? j+ctz(x):0;
-        count+=popcount(x);
+        idx=x ? j+ctz(x):idx;
     }
-    indices[pos.y*s.cols+pos.x]=count==1 ? idx : (count==0 ? 8192:8193);
+    indices[pos.y*s.cols+pos.x]=idx;
 }
 
 // Each SIMD group computes 32 packed columns of one output coordinate.
@@ -459,11 +478,7 @@ kernel void fold_packed(constant Shape& s [[buffer(0)]],device const uint* w [[b
     int sum=0;
     for(uint col=0;col<n;col+=32) {
         uint x=col+lane<n ? w[(first+col+lane)*s.stride+word]:0;
-        #pragma unroll
-        for(uint j=1;j<32;j*=2) {
-            uint v=simd_shuffle_xor(x,ushort(j)), m=0xffffffffu/((1u<<j)+1u);
-            x=(lane&j) ? ((v>>j)&m)|(x&~m):(x&m)|((v<<j)&~m);
-        }
+        x=transpose32(x,lane);
         #pragma unroll
         for(uint j=0;j<8;++j)
             sum+=int(popcount(x&alpha[pos.y*32+col/4+j]))*(j==7 ? -128:int(1u<<j));
@@ -477,7 +492,7 @@ kernel void standalone_project(constant uint* dims [[buffer(0)]],
         device const uint* w [[buffer(1)]], device const int* s1 [[buffer(2)]],
         device const int* s2 [[buffer(3)]], device const uint2* masks [[buffer(4)]],
         device int* y [[buffer(5)]], uint2 pos [[threadgroup_position_in_grid]],
-        uint lane [[thread_index_in_simdgroup]]) {
+        uint2 groups [[threadgroups_per_grid]], uint lane [[thread_index_in_simdgroup]]) {
     uint k=dims[0], pitch=dims[1], panels=dims[2], pad=dims[3];
     uint n1=dims[4], n2=dims[5], n3=dims[6], r=pos.y;
     int sum=0;
@@ -491,7 +506,7 @@ kernel void standalone_project(constant uint* dims [[buffer(0)]],
         }
     }
     int total=simd_sum(sum);
-    if(!lane) y[pos.x*1024+r]=total;
+    if(!lane) y[pos.x*groups.y+r]=total;
 }
 
 // Transpose once per 32 columns and reuse the word across all challenges.
@@ -503,19 +518,17 @@ kernel void standalone_fold(constant uint* dims [[buffer(0)]],
     int sums[18]={};
     for(uint a=0;a<k;a+=32) {
         uint x=a+lane<k ? w[(pos.y*k+a+lane)*stride+pos.x]:0;
-        #pragma unroll
-        for(uint j=1;j<32;j*=2) {
-            uint v=simd_shuffle_xor(x,ushort(j)), m=0xffffffffu/((1u<<j)+1u);
-            x=(lane&j) ? ((v>>j)&m)|(x&~m):(x&m)|((v<<j)&~m);
-        }
+        x=transpose32(x,lane);
         for(uint t=0;t<18;++t) {
             #pragma unroll
             for(uint b=0;b<8;++b)
                 sums[t]+=int(popcount(x&alpha[(a/32*18+t)*8+b]))*(b==7 ? -128:int(1u<<b));
         }
     }
+    uint overflow=0;
     if (wire<width) for(uint t=0;t<18;++t) {
-        if (sums[t]<-32768 || sums[t]>32767) atomic_store_explicit(bad,1u,memory_order_relaxed);
+        overflow|=uint(uint(sums[t]+32768)>65535u);
         z[(pos.y*width+wire)*18+t]=short(sums[t]);
     }
+    if (simd_any(overflow!=0) && !lane) atomic_store_explicit(bad,1u,memory_order_relaxed);
 }

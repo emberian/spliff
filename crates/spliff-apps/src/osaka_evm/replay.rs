@@ -35,7 +35,8 @@ pub(super) fn run(height: u64, dir: &Path) -> Result<Fixture> {
     let child = dir.join(height.to_string());
     let dir = if child.is_dir() { &child } else { dir };
     let first = height.checked_sub(256).ok_or("missing ancestor history")?;
-    let j: Value = serde_json::from_reader(fs::File::open(dir.join("block.json"))?)?;
+    let file = fs::File::open(dir.join("block.json"))?;
+    let j: Value = serde_json::from_reader(std::io::BufReader::new(file))?;
     if j["format"] != "ethcap-1"
         || j["chainId"] != 1
         || j["fork"] != "bpo2"
@@ -45,7 +46,7 @@ pub(super) fn run(height: u64, dir: &Path) -> Result<Fixture> {
         return Err("invalid ethcap envelope".into());
     }
     let mut db = InMemoryDB::default();
-    let mut headers = vec![];
+    let mut headers = Vec::with_capacity(257);
     for (i, raw) in array(&j["headers"])?.iter().enumerate() {
         let data = bytes(raw)?;
         let h: Header = alloy_rlp::decode_exact(&data)?;
@@ -61,6 +62,9 @@ pub(super) fn run(height: u64, dir: &Path) -> Result<Fixture> {
         headers.push(h);
     }
     let h = &headers[256];
+    if h.gas_used > h.gas_limit {
+        return Err("block gas used exceeds limit".into());
+    }
     let hash = h.hash_slow();
     if bytes(&j["hash"])? != hash.0 || db.cache.block_hashes.get(&U256::from(height)) != Some(&hash)
     {
@@ -125,7 +129,7 @@ pub(super) fn run(height: u64, dir: &Path) -> Result<Fixture> {
     let mut evm = ctx.build_mainnet_with_inspector(Replay);
     let mut gas = 0u64;
     let mut bloom = [0u8; 256];
-    let mut envelopes = vec![];
+    let mut envelopes = Vec::with_capacity(txs.len());
     for (address, input) in [
         (
             BEACON_ROOTS_ADDRESS,
@@ -140,6 +144,9 @@ pub(super) fn run(height: u64, dir: &Path) -> Result<Fixture> {
         evm.ctx.db_mut().commit(r.state);
     }
     for (i, tx) in txs.iter().enumerate() {
+        if tx.gas_limit() > h.gas_limit.saturating_sub(gas) {
+            return Err(format!("transaction #{i} exceeds remaining block gas").into());
+        }
         let caller = tx.recover_signer()?;
         for auth in tx.authorization_list().unwrap_or_default() {
             auth.recover_authority()?;
@@ -222,7 +229,10 @@ pub(super) fn run(height: u64, dir: &Path) -> Result<Fixture> {
     for wd in withdrawals {
         let db = evm.ctx.db_mut();
         let mut info = db.load_account(wd.address)?.info().unwrap_or_default();
-        info.balance += wd.amount_wei();
+        info.balance = info
+            .balance
+            .checked_add(wd.amount_wei())
+            .ok_or("withdrawal overflow")?;
         db.insert_account_info(wd.address, info);
     }
     state.finish(evm.ctx.db_mut(), &f)?;

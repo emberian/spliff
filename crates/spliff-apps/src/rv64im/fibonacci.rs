@@ -15,7 +15,7 @@
 use super::*;
 use spliff_core::srel::{Port, WireLink};
 
-pub(super) fn witness(code: &[u8], n: usize, trace: Trace, public: Vec<u8>) -> Result<Witness> {
+pub(super) fn witness(code: &[u8], n: usize) -> Result<Witness> {
     // Match all operands, immediates and the exact back edge. Recompiling
     // the binary cannot silently change the meaning of this specialization.
     let program = [
@@ -73,31 +73,33 @@ pub(super) fn witness(code: &[u8], n: usize, trace: Trace, public: Vec<u8>) -> R
             bindings.push(WireLink::Pin(Port(0, r, c.base_wire + digit), 1, 1));
         }
     }
-    // Reconstruct consecutive input pairs from the interpreter's actual
-    // writes to t1. No second copy of either operand or of Z is streamed.
+    // The checked image executes one wrapping ADD per row, including
+    // the last partial iteration. Store each consecutive value once.
     let mut values = Vec::with_capacity(rows + 2);
     values.extend([0u64, 1]);
-    let mut t1 = 0u64;
-    for &delta in trace.delta[4..].iter().step_by(5) {
-        t1 = t1.wrapping_add(delta);
-        values.push(t1);
+    for i in 0..rows {
+        values.push(values[i].wrapping_add(values[i + 1]));
     }
+    let (x, y, sum) = (values[rows - 1], values[rows], values[rows + 1]);
     w.packed(t, rows, move |out| {
         out.generated::<2>(|i| [values[i], values[i + 1]]);
         out.pointer(time, |i| i as u64);
     });
     // Public image digest, PC, 32 registers and four RAM words.
-    let mut exit = table("exit", 0);
-    exit.public_ties = 328 * 8;
-    exit.num_wires += exit.public_ties;
+    let mut exit = public_table("exit", 328 * 8, 0);
     let steps = (n - 5) % 5 + 1;
     let pc = START + 4 * (4 + steps % 5) as u64;
     let counter = 4_000_000 - (n - 4 + 1) / 5;
-    let mut expected = vec![0u8; 328];
-    expected[..32].copy_from_slice(blake3::hash(code).as_bytes());
-    expected[32..40].copy_from_slice(&pc.to_le_bytes());
-    expected[80..88].copy_from_slice(&(counter as u64).to_le_bytes());
-    for (i, byte) in expected.into_iter().enumerate() {
+    let mut public = vec![0u8; 328];
+    public[..32].copy_from_slice(blake3::hash(code).as_bytes());
+    public[32..40].copy_from_slice(&pc.to_le_bytes());
+    public[80..88].copy_from_slice(&(counter as u64).to_le_bytes());
+    public[88..96].copy_from_slice(&sum.to_le_bytes());
+    let a0 = if steps >= 2 { y } else { x };
+    let a1 = if steps >= 3 { sum } else { y };
+    public[120..128].copy_from_slice(&a0.to_le_bytes());
+    public[128..136].copy_from_slice(&a1.to_le_bytes());
+    for (i, &byte) in public.iter().enumerate() {
         let register = i / 8;
         let output = 2 + 8 * i as u32;
         let src = match register {
@@ -140,4 +142,20 @@ pub(super) fn witness(code: &[u8], n: usize, trace: Trace, public: Vec<u8>) -> R
         virtual_reads: vec![],
     });
     Ok(w)
+}
+
+#[test]
+fn exit_matches_interpreter_including_partial_iterations() -> Result<()> {
+    let code = image("fibonacci")?;
+    for n in (5..=14).chain(499..=503) {
+        let w = witness(code, n)?;
+        let (state, _, _) = run(code, n)?;
+        assert_eq!(w.statement[32..40], state.pc.to_le_bytes());
+        for (bytes, reg) in w.statement[40..296].chunks_exact(8).zip(state.regs) {
+            assert_eq!(bytes, reg.to_le_bytes(), "retirements {n}");
+        }
+        crate::tests::check_row(&w, 0, w.streams[0].total_rows() - 1);
+        crate::tests::check_row(&w, 1, 0);
+    }
+    Ok(())
 }

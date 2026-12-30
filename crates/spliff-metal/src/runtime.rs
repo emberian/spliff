@@ -76,39 +76,40 @@ unsafe fn string(s: &str) -> Id {
     msg!(objc_getClass(c"NSString".as_ptr()),"stringWithUTF8String:"=>Id,text.as_ptr()=>*const c_char)
 }
 
-// Generate the host dispatch index and library entry point together.
+// Register each entry point with the fixed group size its indexing assumes.
 macro_rules! kernels {
-    ($($name:ident),+ $(,)?) => {
+    ($($name:ident => $threads:literal),+ $(,)?) => {
         #[allow(non_camel_case_types)]
         #[derive(Clone,Copy,Debug)]
         pub(super) enum Kernel { $($name),+ }
-        const NAMES: &[&str] = &[$(stringify!($name)),+];
+        const KERNELS: &[(&str, usize)] = &[$((stringify!($name), $threads)),+];
     }
 }
 kernels! {
-    bitslice_trace_32,
-    pack_columns,
-    pack_cone,
-    b4_ntt_commit_1pass,
-    gram_popcount_simd,
-    b4_reduce,
-    b4_ntt_stripe,
-    b4_rank_stripe,
-    b4_finish_stripe,
-    compact_trace_metal,
-    hot_indices,
-    hot_gather,
-    compiled_table,
-    bin1_packed,
-    fold_packed,
-    standalone_project,
-    standalone_fold,
+    bitslice_trace_32 => 32,
+    pack_columns => 32,
+    pack_cone => 32,
+    b4_ntt_commit_1pass => 512,
+    gram_popcount_simd => 32,
+    b4_reduce => 256,
+    b4_ntt_stripe => 512,
+    b4_rank_stripe => 256,
+    b4_finish_stripe => 256,
+    compact_trace_metal => 32,
+    hot_indices => 32,
+    hot_gather => 32,
+    unpack_hints => 32,
+    compiled_table => 32,
+    bin1_packed => 32,
+    fold_packed => 32,
+    standalone_project => 32,
+    standalone_fold => 32,
 }
 
 pub(super) struct Device {
     device: Object,
     queue: Object,
-    pipelines: Vec<(Object, usize)>,
+    pipelines: Vec<Object>,
 }
 // MTLDevice, MTLCommandQueue and immutable pipeline states support concurrent
 // use. Encoders, buffers and autorelease pools are local to each invocation.
@@ -137,19 +138,24 @@ impl Device {
                 "kernel library",
                 e,
             )?;
-            let mut pipelines = Vec::new();
-            for &name in NAMES {
+            let mut pipelines = Vec::with_capacity(KERNELS.len());
+            for &(name, threads) in KERNELS {
                 let f = Object::new(
                     msg!(lib.id(),"newFunctionWithName:"=>Id,string(name)=>Id),
                     name,
                     null_mut(),
                 )?;
+                let mut e = null_mut();
                 let state = msg!(d,"newComputePipelineStateWithFunction:error:"=>Id,f.id()=>Id,&mut e=>*mut Id);
                 let pipeline = Object::new(state, name, e)?;
                 if msg!(state,"threadExecutionWidth"=>usize) != 32 {
                     return Err(format!("{name} requires 32-lane SIMD groups"));
                 }
-                pipelines.push((pipeline, msg!(state,"maxTotalThreadsPerThreadgroup"=>usize)));
+                let max = msg!(state,"maxTotalThreadsPerThreadgroup"=>usize);
+                if threads > max {
+                    return Err(format!("{name} requires {threads} threads per group, device supports {max}"));
+                }
+                pipelines.push(pipeline);
             }
             Ok(Self {
                 device,
@@ -159,10 +165,26 @@ impl Device {
         }
     }
 
+    pub fn job(&self, privacy: spliff_core::PrivacyMode) -> Job<'_> {
+        Job {
+            runtime: self,
+            needs_scrub: privacy == spliff_core::PrivacyMode::ZkConstantTime,
+        }
+    }
+}
+
+// A device may serve concurrent proofs. Copy the policy into each owned
+// allocation so its cleanup never depends on another proof's mode.
+pub(super) struct Job<'a> {
+    runtime: &'a Device,
+    pub needs_scrub: bool,
+}
+
+impl Job<'_> {
     pub fn buffer(&self, words: usize) -> Buffer {
         let bytes = words.max(1).checked_mul(4).unwrap();
         let raw = unsafe {
-            msg!(self.device.id(),"newBufferWithLength:options:"=>Id,bytes=>usize,0=>usize)
+            msg!(self.runtime.device.id(),"newBufferWithLength:options:"=>Id,bytes=>usize,0=>usize)
         };
         let obj = Object::new(raw, "shared buffer", null_mut()).unwrap();
         let ptr = unsafe { msg!(obj.id(),"contents"=>*mut u32) };
@@ -171,6 +193,7 @@ impl Device {
             ptr: NonNull::new(ptr).unwrap(),
             words,
             owned: true,
+            needs_scrub: self.needs_scrub,
         }
     }
     pub fn upload(&self, data: &[u32]) -> Buffer {
@@ -187,24 +210,25 @@ impl Device {
         if bytes == 0 || (ptr as usize | bytes) % 16384 != 0 {
             return None;
         }
-        let raw = msg!(self.device.id(),"newBufferWithBytesNoCopy:length:options:deallocator:"=>Id,
+        let raw = msg!(self.runtime.device.id(),"newBufferWithBytesNoCopy:length:options:deallocator:"=>Id,
             ptr=>*mut u32,bytes=>usize,0=>usize,null_mut()=>Id);
         Some(Buffer {
             _obj: Object(NonNull::new(raw)?),
             ptr: NonNull::new(ptr)?,
             words,
             owned: false,
+            needs_scrub: false,
         })
     }
 
     pub fn commands<'a>(&'a self, _pool: &'a Pool) -> Commands<'a> {
         unsafe {
-            let cmd = msg!(self.queue.id(),"commandBuffer"=>Id);
+            let cmd = msg!(self.runtime.queue.id(),"commandBuffer"=>Id);
             assert!(!cmd.is_null());
             let enc = msg!(cmd,"computeCommandEncoder"=>Id);
             assert!(!enc.is_null());
             Commands {
-                device: self,
+                device: self.runtime,
                 cmd,
                 enc,
                 ended: false,
@@ -218,18 +242,33 @@ pub(super) struct Buffer {
     ptr: NonNull<u32>,
     words: usize,
     owned: bool,
+    needs_scrub: bool,
 }
 impl Buffer {
     pub fn len(&self) -> usize {
         self.words
     }
     pub fn write(&mut self, data: &[u32]) {
-        assert!(data.len() <= self.words);
+        self.write_at(0, data);
+    }
+    pub fn write_at(&mut self, offset: usize, data: &[u32]) {
+        assert!(self.owned && offset <= self.words && data.len() <= self.words - offset);
         unsafe {
             self.ptr
                 .as_ptr()
+                .add(offset)
                 .copy_from_nonoverlapping(data.as_ptr(), data.len())
         };
+    }
+    /// Initialize a prefix for streams that only set the live one bits.
+    pub fn cleared(&mut self, n: usize) -> &mut [u32] {
+        assert!(self.owned && n <= self.words);
+        // SAFETY: exclusive access to owned storage, initialized before borrowing.
+        unsafe {
+            let ptr = self.ptr.as_ptr();
+            ptr.write_bytes(0, n);
+            std::slice::from_raw_parts_mut(ptr, n)
+        }
     }
     /// Caller must have waited for the last GPU writer. Concurrent GPU
     /// readers are OK on unified shared storage.
@@ -237,22 +276,34 @@ impl Buffer {
         assert!(n <= self.words);
         std::slice::from_raw_parts(self.ptr.as_ptr(), n)
     }
-    /// Zero-fill owned shared storage before release. Borrowed no-copy
-    /// buffers belong to the caller and are left untouched.
-    pub fn scrub(&mut self) {
-        if self.owned && self.words != 0 {
-            // SAFETY: owned shared buffer of `self.words` u32s with no live GPU writers.
-            unsafe {
-                std::ptr::write_bytes(self.ptr.as_ptr(), 0, self.words);
-            }
-            std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
-            std::hint::black_box(self.ptr.as_ptr());
-        }
+    /// Same synchronization requirement as read. Signed and unsigned
+    /// 32-bit integers have identical alignment and accept all bit patterns.
+    pub unsafe fn read_signed(&self, n: usize) -> &[i32] {
+        assert!(n <= self.words);
+        std::slice::from_raw_parts(self.ptr.as_ptr().cast(), n)
     }
 }
+
+/// The range must be writable, exclusively held and valid when zeroed.
+/// Use volatile blocks so even a final wipe immediately before free survives.
+pub(super) unsafe fn wipe(mut ptr: *mut u8, bytes: usize) {
+    for _ in 0..bytes / 256 {
+        ptr.cast::<[u8; 256]>().write_volatile([0; 256]);
+        ptr = ptr.add(256);
+    }
+    for i in 0..bytes % 256 {
+        ptr.add(i).write_volatile(0);
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
 impl Drop for Buffer {
     fn drop(&mut self) {
-        self.scrub();
+        if self.needs_scrub {
+            // SAFETY: pending commands finish before their buffers are released.
+            // Borrowed no-copy allocations remain under the caller's control.
+            unsafe { wipe(self.ptr.as_ptr().cast(), self.words * 4) };
+        }
     }
 }
 
@@ -270,13 +321,9 @@ impl<'a> Commands<'a> {
         kernel: Kernel,
         buffers: &[&'a Buffer],
         groups: [usize; 3],
-        threads: usize,
     ) {
-        let (state, max) = &self.device.pipelines[kernel as usize];
-        assert!(
-            threads <= *max,
-            "Metal pipeline {kernel:?} supports only {max} threads"
-        );
+        let state = &self.device.pipelines[kernel as usize];
+        let threads = KERNELS[kernel as usize].1;
         msg!(self.enc,"setComputePipelineState:"=>(),state.id()=>Id);
         for (i, b) in buffers.iter().enumerate() {
             msg!(self.enc,"setBuffer:offset:atIndex:"=>(),b._obj.id()=>Id,0=>usize,i=>usize);

@@ -1,15 +1,12 @@
 //! Standalone B4 uses one logical row per column, up to 1024 columns,
 //! and a single global Gram. Keep W in shared storage across challenges.
 use crate::{
+    gpu::{fill_inputs, input_words, TracePlan},
     plan,
-    runtime::{Buffer, Device, Kernel, Pool},
+    runtime::{wipe, Buffer, Job, Kernel, Pool},
 };
 use spliff_core::{b4, Ring60, SrelBundle, B4_RANK};
-use spliff_cpu::{
-    b4::Plan,
-    cone::{Cone, XOR},
-    panel::inputs,
-};
+use spliff_cpu::cone::{Cone, XOR};
 use spliff_prover::{
     stage1::{FoldRow, FoldedLayout, ResidentFold, TensorBin1, BIN1_R},
     ProveError, TableInputStream,
@@ -18,27 +15,64 @@ use spliff_prover::{
 type Proof<T> = Result<T, ProveError>;
 const STANDALONE: u32 = u32::MAX;
 
+// A no-copy output can already contain witness data when a command fails.
+// Keep it guarded until all checks pass and the caller takes ownership.
+struct Output<T: Copy> {
+    data: Vec<T>,
+    needs_scrub: bool,
+}
+
+impl<T: Copy> Output<T> {
+    fn take(&mut self) -> Vec<T> {
+        std::mem::take(&mut self.data)
+    }
+}
+
+impl<T: Copy> Drop for Output<T> {
+    fn drop(&mut self) {
+        if self.needs_scrub && self.data.capacity() != 0 {
+            let bytes = self.data.capacity() * std::mem::size_of::<T>();
+            self.data.clear();
+            // SAFETY: exclusive storage, including page padding, with no live T.
+            unsafe { wipe(self.data.as_mut_ptr().cast(), bytes) };
+        }
+    }
+}
+
 // SAFETY: T is a packed array of integers without padding, all bit
 // patterns valid. The closure waits for all writes before returning.
 // Large page-aligned Vec allocations are shared directly. For a small or
 // unaligned allocation the runtime provides its own shared buffer.
-unsafe fn output<T: Copy + Default>(d: &Device, len: usize, write: impl FnOnce(&Buffer)) -> Vec<T> {
+unsafe fn output<T: Copy + Default>(
+    d: &Job<'_>,
+    len: usize,
+    write: impl FnOnce(&Buffer, &Pool),
+) -> Output<T> {
     let bytes = std::mem::size_of::<T>();
-    assert!(bytes.is_multiple_of(4));
-    let n = len.next_multiple_of(16384 / (1usize << bytes.trailing_zeros().min(14)));
-    let mut data = vec![T::default(); n];
-    let ptr = data.as_mut_ptr().cast::<u32>();
+    assert!(bytes != 0 && bytes.is_multiple_of(4));
+    let n = if len < 16384 / bytes {
+        len
+    } else {
+        len.checked_next_multiple_of(16384 / (1usize << bytes.trailing_zeros().min(14)))
+            .expect("bounded output size")
+    };
+    let mut out = Output {
+        data: vec![T::default(); n],
+        needs_scrub: d.needs_scrub,
+    };
+    let ptr = out.data.as_mut_ptr().cast::<u32>();
+    // Drain the command's autorelease pool before releasing the no-copy buffer.
     if let Some(buf) = d.shared(ptr, n * bytes / 4) {
-        write(&buf);
+        write(&buf, &Pool::new());
     } else {
         let words = len * bytes / 4;
         let buf = d.buffer(words);
-        write(&buf);
+        write(&buf, &Pool::new());
         ptr.cast::<u8>()
             .copy_from_nonoverlapping(buf.read(words).as_ptr().cast(), words * 4);
     }
-    data.truncate(len);
-    data
+    out.data.truncate(len);
+    out
 }
 
 fn geometry(fl: &FoldedLayout) -> Proof<(usize, usize, usize)> {
@@ -61,7 +95,7 @@ fn geometry(fl: &FoldedLayout) -> Proof<(usize, usize, usize)> {
     Ok((wr, pack, panels))
 }
 
-pub(super) fn packed(d: &Device, fl: &FoldedLayout, words: &[u64]) -> Proof<Vec<u32>> {
+pub(super) fn packed(d: &Job<'_>, fl: &FoldedLayout, words: &[u64]) -> Proof<Vec<u32>> {
     let (wr, _, np) = geometry(fl)?;
     if words.len() != np * fl.k * wr {
         return Err(ProveError::Layout);
@@ -75,7 +109,7 @@ pub(super) fn packed(d: &Device, fl: &FoldedLayout, words: &[u64]) -> Proof<Vec<
     images(d, fl, &w)
 }
 
-fn images(d: &Device, fl: &FoldedLayout, w: &Buffer) -> Proof<Vec<u32>> {
+fn images(d: &Job<'_>, fl: &FoldedLayout, w: &Buffer) -> Proof<Vec<u32>> {
     let (wr, pack, np) = geometry(fl)?;
     let blocks = wr.div_ceil(4) * pack;
     let cols = np.div_ceil(pack) * fl.k;
@@ -99,42 +133,67 @@ fn images(d: &Device, fl: &FoldedLayout, w: &Buffer) -> Proof<Vec<u32>> {
     ]);
     let active = d.upload(&(0..blocks as u32).collect::<Vec<_>>());
     let tw = d.upload(&b4::simd_twiddles(b4::ROOTS));
-    let key = d.upload(&plan::key(&Plan::new(&b4::key(blocks)).key));
+    let mut key = d.buffer(blocks * 2 * b4::IMAGE);
+    const TILE: usize = 128;
+    for (i, tile) in b4::key_tiles(blocks, TILE).enumerate() {
+        plan::native_key(&mut key, i * TILE, &tile);
+    }
     let partial = d.buffer(splits * cols * b4::IMAGE);
     let empty = d.buffer(0);
     // SAFETY: all column, key and partial bounds follow from geometry.
     // No hot selectors or masks are referenced for the dense B4 stack.
     Ok(unsafe {
-        output(d, cols * b4::IMAGE, |cm| {
-            let pool = Pool::new();
-            let mut cmd = d.commands(&pool);
+        output(d, cols * b4::IMAGE, |cm, pool| {
+            let mut cmd = d.commands(pool);
             cmd.dispatch(
                 Kernel::b4_ntt_commit_1pass,
                 &[&shape, w, &active, &tw, &key, &partial, &empty],
                 [cols.div_ceil(16), 2, splits],
-                512,
             );
             cmd.dispatch(
                 Kernel::b4_reduce,
                 &[&shape, &partial, cm],
                 [cols * B4_RANK, 1, 1],
-                256,
             );
             cmd.commit().wait();
         })
+        .take()
     })
 }
 
 struct State<'a> {
-    d: &'a Device,
+    d: Job<'a>,
     fl: &'a FoldedLayout,
     w: Buffer,
-    gram: Vec<u64>,
+    gram: Output<u64>,
     width: usize,
 }
 
+fn check_public(words: &[u32], ties: usize, statement: &[u8]) -> Proof<()> {
+    if ties == 0 {
+        return Ok(());
+    }
+    // The stream pads each row to a word. The statement has no row padding.
+    let mut mismatch = 0;
+    for (row, data) in words.chunks_exact(ties.div_ceil(32)).enumerate() {
+        for (j, &word) in data.iter().enumerate() {
+            let bit = row * ties + j * 32;
+            let n = (ties - j * 32).min(32);
+            let bytes = (bit % 8 + n).div_ceil(8);
+            let mut buf = [0; 8];
+            buf[..bytes].copy_from_slice(&statement[bit / 8..][..bytes]);
+            let expected = (u64::from_le_bytes(buf) >> (bit % 8)) as u32;
+            mismatch |= (word ^ expected) & (u32::MAX >> (32 - n));
+        }
+    }
+    if mismatch != 0 {
+        return Err(ProveError::InvalidRow);
+    }
+    Ok(())
+}
+
 pub(super) fn trace<'a>(
-    d: &'a Device,
+    d: Job<'a>,
     s: &SrelBundle,
     fl: &'a FoldedLayout,
     streams: &[&dyn TableInputStream],
@@ -152,7 +211,7 @@ pub(super) fn trace<'a>(
     }
     let (wr, _, np) = geometry(fl)?;
     let k = fl.k;
-    let n = stream.total_rows() as usize;
+    let n = usize::try_from(stream.total_rows()).map_err(|_| ProveError::Size)?;
     let width = t.num_wires as usize;
     let ties = t.public_ties as usize;
     if !(2..=32768).contains(&width)
@@ -178,42 +237,25 @@ pub(super) fn trace<'a>(
     let cols = k * np;
     let stride = 2 * wr;
     let vs = vc.div_ceil(128) * 4;
-    if vc * np > u32::MAX as usize
-        || vs * cols > 1 << 27
-        || (ties + t.num_hints as usize) * n.div_ceil(32) > 1 << 27
-    {
+    let size = input_words(t, n);
+    if vc > u32::MAX as usize / np || vs * cols > 1 << 27 || size > 1 << 27 {
         return Err(ProveError::Unsupported);
     }
     let _pool = Pool::new();
-    let kind = plan::compiled(t);
-    let prog = if kind == 0 {
-        plan::windows(t)
-    } else {
-        Vec::new()
-    };
-    let data = inputs(t, *stream, 0, n);
+    let trace = TracePlan::new(&d, t);
+    let mut packed = d.buffer(size);
+    let public = fill_inputs(&mut packed, t, *stream, 0, n);
     // check_schedule forbids overwriting public wires.
-    for row in 0..n {
-        for j in 0..ties {
-            let pos = row * ties + j;
-            if (data[j * n.div_ceil(32) + row / 32] >> (row % 32)) & 1
-                != u32::from(statement[pos / 8] >> (pos % 8)) & 1
-            {
-                return Err(ProveError::InvalidRow);
-            }
-        }
-    }
-    let packed = d.upload(&data);
-    let program = d.upload(&prog);
+    check_public(public, ties, statement)?;
     let desc = d.upload(&cone.encode());
     let w = d.buffer(cols * stride);
     let v = d.buffer(cols * vs);
-    let planes = d.buffer(if kind == 0 { n.div_ceil(32) * width } else { 0 });
+    let planes = trace.scratch(&d, t, n);
     let bad = d.upload(&[0]);
     let mut dims = [
         width as u32,
         t.public_ties,
-        prog.len() as u32,
+        trace.program.len() as u32,
         n as u32,
         1,
         stride as u32,
@@ -222,7 +264,7 @@ pub(super) fn trace<'a>(
         vs as u32,
         0,
         0,
-        kind,
+        trace.kind,
         0,
         k as u32,
     ];
@@ -235,41 +277,18 @@ pub(super) fn trace<'a>(
     // SAFETY: the trace emits exactly cols padded rows, the transposed
     // cone has k columns of np*vs words. Counts fit u32 by the vc bound.
     let gram = unsafe {
-        output(d, k * (k + 1) / 2, |gram| {
-            let pool = Pool::new();
-            let mut cmd = d.commands(&pool);
-            if kind == 0 {
-                cmd.dispatch(
-                    Kernel::bitslice_trace_32,
-                    &[&shape, &program, &packed, &planes],
-                    [n.div_ceil(32), 1, 1],
-                    32,
-                );
-                cmd.dispatch(
-                    Kernel::pack_columns,
-                    &[&shape, &planes, &w],
-                    [stride, cols, 1],
-                    32,
-                );
-            } else {
-                cmd.dispatch(
-                    Kernel::compiled_table,
-                    &[&shape, &packed, &w],
-                    [cols.div_ceil(32), 1, 1],
-                    32,
-                );
-            }
+        output(&d, k * (k + 1) / 2, |gram, pool| {
+            let mut cmd = d.commands(pool);
+            trace.encode(&mut cmd, [&shape, &packed, &planes, &w], [n, cols, stride]);
             cmd.dispatch(
                 Kernel::pack_cone,
                 &[&pack, &w, &desc, &v, &bad],
                 [vs, cols, 1],
-                32,
             );
             cmd.dispatch(
                 Kernel::gram_popcount_simd,
                 &[&global, &v, gram],
                 [k.div_ceil(4), k.div_ceil(4), 1],
-                32,
             );
             cmd.commit().wait();
         })
@@ -289,7 +308,7 @@ pub(super) fn trace<'a>(
 
 impl ResidentFold for State<'_> {
     fn b4_images(&mut self) -> Proof<Vec<u32>> {
-        images(self.d, self.fl, &self.w)
+        images(&self.d, self.fl, &self.w)
     }
     fn images(&mut self, _: &[Ring60]) -> Proof<Vec<Vec<Ring60>>> {
         Err(ProveError::Unsupported)
@@ -299,48 +318,50 @@ impl ResidentFold for State<'_> {
     }
     fn project(&mut self, j: &TensorBin1) -> Proof<(Vec<i32>, Vec<u64>)> {
         let fl = self.fl;
-        if TensorBin1::dimensions(fl.log_j) != Some((j.l1, j.l2, j.l3))
+        // A projection consumes the resident Gram exactly once.
+        if self.gram.data.is_empty()
+            || TensorBin1::dimensions(fl.log_j) != Some((j.l1, j.l2, j.l3))
             || j.s1.len() != BIN1_R << j.l1
             || j.s2.len() != BIN1_R << j.l2
             || j.b3.len() != BIN1_R << j.l3
+            || j.s1
+                .iter()
+                .chain(&j.s2)
+                .chain(&j.b3)
+                .any(|&x| !(-1..=1).contains(&x))
         {
             return Err(ProveError::Layout);
         }
-        let pool = Pool::new();
-        let d = self.d;
-        // Small tensors can straddle signs inside one word. Expand only
-        // the public masks in that case (log_j < 15).
-        let dense = j.l3 < 5;
-        let (l1, l2, l3) = if dense {
-            (0, 0, fl.log_j)
-        } else {
-            (j.l1, j.l2, j.l3)
-        };
-        let signs = |s: &[i8]| {
-            if dense {
+        let _pool = Pool::new();
+        let d = &self.d;
+        // Fuse only the trailing axes needed to form complete 32-bit masks.
+        // The outer sign stays factored whenever one inner slice fills a word.
+        let l1 = if j.l2 + j.l3 < 5 { 0 } else { j.l1 };
+        let l2 = if j.l3 < 5 { 0 } else { j.l2 };
+        let l3 = fl.log_j - l1 - l2;
+        let signs = |s: &[i8], bits: usize| {
+            if bits == 0 {
                 d.upload(&vec![1; BIN1_R])
             } else {
                 d.upload(&s.iter().map(|&v| v as u32).collect::<Vec<_>>())
             }
         };
-        let a = signs(&j.s1);
-        let b = signs(&j.s2);
+        let a = signs(&j.s1, l1);
+        let b = signs(&j.s2, l2);
         let mut masks = vec![[0u32; 2]; BIN1_R << (l3 - 5)];
         for (i, m) in masks.iter_mut().enumerate() {
+            let r = i >> (l3 - 5);
             for bit in 0..32 {
                 let x = i * 32 + bit;
-                let mut s = j.b3[if dense {
-                    (x >> l3 << j.l3) | (x % (1 << j.l3))
-                } else {
-                    x
-                }];
-                if dense {
-                    s *= j.s1[x >> (j.l2 + j.l3)]
-                        * j.s2[((x >> l3) << j.l2) | ((x >> j.l3) % (1 << j.l2))];
+                let mut s = j.b3[(r << j.l3) | (x % (1 << j.l3))];
+                if l2 == 0 {
+                    s *= j.s2[(r << j.l2) | ((x >> j.l3) % (1 << j.l2))];
                 }
-                if s != 0 {
-                    m[usize::from(s < 0)] |= 1 << bit;
+                if l1 == 0 {
+                    s *= j.s1[x >> (j.l2 + j.l3)];
                 }
+                m[0] |= u32::from(s > 0) << bit;
+                m[1] |= u32::from(s < 0) << bit;
             }
         }
         let masks = d.upload(masks.as_flattened());
@@ -354,19 +375,18 @@ impl ResidentFold for State<'_> {
             1 << (l3 - 5),
         ]);
         // SAFETY: validated dimensions bound the three tensor indices.
-        let y = unsafe {
-            output(d, fl.k * BIN1_R, |out| {
-                let mut cmd = d.commands(&pool);
+        let mut y = unsafe {
+            output(d, fl.k * BIN1_R, |out, pool| {
+                let mut cmd = d.commands(pool);
                 cmd.dispatch(
                     Kernel::standalone_project,
                     &[&dims, &self.w, &a, &b, &masks, out],
                     [fl.k, BIN1_R, 1],
-                    32,
                 );
                 cmd.commit().wait();
             })
         };
-        Ok((y, std::mem::take(&mut self.gram)))
+        Ok((y.take(), self.gram.take()))
     }
     fn fold(&mut self, alpha: &[FoldRow]) -> Proof<Vec<Vec<FoldRow>>> {
         let fl = self.fl;
@@ -378,8 +398,8 @@ impl ResidentFold for State<'_> {
         {
             return Err(ProveError::Layout);
         }
-        let pool = Pool::new();
-        let d = self.d;
+        let _pool = Pool::new();
+        let d = &self.d;
         let mut bits = vec![0u32; fl.k.div_ceil(32) * 18 * 8];
         for (i, row) in alpha.iter().enumerate() {
             for (j, &x) in row.iter().enumerate() {
@@ -393,14 +413,13 @@ impl ResidentFold for State<'_> {
         let bad = d.upload(&[0]);
         // SAFETY: each SIMD group writes at most 32 disjoint 18-short
         // rows. The kernel checks i32 sums before narrowing to i16.
-        let z = unsafe {
-            output(d, self.width * fl.p_cnt[0], |out| {
-                let mut cmd = d.commands(&pool);
+        let mut z = unsafe {
+            output(d, self.width * fl.p_cnt[0], |out, pool| {
+                let mut cmd = d.commands(pool);
                 cmd.dispatch(
                     Kernel::standalone_fold,
                     &[&dims, &self.w, &masks, out, &bad],
                     [self.width.div_ceil(32), fl.p_cnt[0], 1],
-                    32,
                 );
                 cmd.commit().wait();
             })
@@ -409,8 +428,22 @@ impl ResidentFold for State<'_> {
         if unsafe { bad.read(1) }[0] != 0 {
             return Err(ProveError::InvalidRow);
         }
-        Ok(vec![z])
+        Ok(vec![z.take()])
     }
+}
+
+#[cfg(test)]
+#[test]
+fn public_words_ignore_padding_and_cross_byte_boundaries() {
+    let words = [0x01234567, !0, 0x89abcdef, !3, 0x13579bdf, !4];
+    let mut statement = [0u8; 14];
+    for i in 0..3 * 37 {
+        let bit = (words[2 * (i / 37) + i % 37 / 32] >> (i % 37 % 32)) & 1;
+        statement[i / 8] |= (bit as u8) << (i % 8);
+    }
+    check_public(&words, 37, &statement).unwrap();
+    statement[13] ^= 1 << 6;
+    assert!(matches!(check_public(&words, 37, &statement), Err(ProveError::InvalidRow)));
 }
 
 #[cfg(test)]
@@ -501,8 +534,12 @@ fn standalone_shared_rounds() {
             .commit_binary(&cols, &[], mode)
             .unwrap();
         assert!(cm[..expected.len()] == expected);
-        let j = TensorBin1::new(&mut Transcript::new(&[7; 32], &[9; 32]), fl.log_j).unwrap();
+        let mut j = TensorBin1::new(&mut Transcript::new(&[7; 32], &[9; 32]), fl.log_j).unwrap();
+        let saved = std::mem::replace(&mut j.s1[0], i8::MIN);
+        assert!(matches!(state.project(&j), Err(ProveError::Layout)));
+        j.s1[0] = saved;
         let (y, g) = state.project(&j).unwrap();
+        assert!(matches!(state.project(&j), Err(ProveError::Layout)));
         for a in [0, 1, 2, 3, k - 1] {
             for r in 0..BIN1_R {
                 let mut sum = 0;

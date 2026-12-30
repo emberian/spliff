@@ -17,7 +17,18 @@ pub const INPUT_WORDS: usize = (1 << 22) + MAX_K / 2;
 pub const PROJECTIONS: usize = 256;
 pub use spliff_core::b4::{simd_twiddles as twiddles, TWIDDLE_WORDS};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Work {
+    Replay(PrivacyMode),
+    Binary(PrivacyMode),
+    Trace,
+    Resident,
+}
+
 pub struct Plan {
+    pub work: Work,
+    pub active_rings: u32,
+    pub checks: u32,
     pub physical: u32,
     pub hot_offset: u32,
     pub hot_count: u32,
@@ -42,11 +53,16 @@ impl Plan {
         let pack = (CAP / width).min(64);
         let words = (pack * width).div_ceil(256) * 8;
         let vwords = (pack * pairs).div_ceil(128) * 4;
-        let batch = (RING_BYTES / ((words + vwords) * columns * 4)).min(64);
+        let batch = (RING_BYTES / ((words + vwords) * columns * 4))
+            .min(INPUT_WORDS / (hash.input_words() * pack * columns))
+            .min(64);
         if batch == 0 {
             return Err("compact panel too large".into());
         }
         Ok(Self {
+            work: Work::Replay(PrivacyMode::default()),
+            active_rings: (words / 8) as u32,
+            checks: 0,
             physical: 0,
             hot_offset: 0,
             hot_count: 0,
@@ -64,6 +80,12 @@ impl Plan {
     }
 
     pub fn new(spec: &TableSpec, pack: usize, columns: usize, mode: PrivacyMode) -> Result<Self> {
+        let mut p = Self::build(spec, pack, columns, Work::Replay(mode))?;
+        p.check_selectors(&spec.onehot_chunks, &[], 0)?;
+        Ok(p)
+    }
+
+    pub fn build(spec: &TableSpec, pack: usize, columns: usize, work: Work) -> Result<Self> {
         let width = spec.num_wires as usize;
         if !(2..=MAX_WIDTH).contains(&width)
             || !(1..=(CAP / width).clamp(1, 64)).contains(&pack)
@@ -74,27 +96,47 @@ impl Plan {
         {
             return Err("unsupported CUDA panel shape".into());
         }
+        let per = (spec.num_hints + spec.public_ties) as usize * (pack * columns / 32);
+        if per > INPUT_WORDS {
+            return Err("input planes exceed pinned staging capacity".into());
+        }
+        let max_ops = (PLAN_WORDS - 64) / 10 - spec.public_ties as usize;
+        if spec.forward_schedule.len() > max_ops {
+            return Err("schedule exceeds CUDA plan capacity".into());
+        }
         let words = (pack * width).div_ceil(256) * 8;
         let mut data = vec![0u32; 64];
         let mut levels: Vec<Vec<[u32; 10]>> = Vec::new();
         let schedule = spec.lower_popcounts().ok_or("invalid PopCount schedule")?;
-        let scratch = if schedule.len() == spec.forward_schedule.len() {
-            0
-        } else {
-            spliff_core::srel::POPCOUNT_SCRATCH
+        if schedule.len() > max_ops {
+            return Err("lowered schedule exceeds CUDA plan capacity".into());
+        }
+        let scratch = match &schedule {
+            std::borrow::Cow::Owned(_) => spliff_core::srel::POPCOUNT_SCRATCH,
+            std::borrow::Cow::Borrowed(_) => {
+                if !spec.check_schedule() {
+                    return Err("invalid forward schedule".into());
+                }
+                0
+            }
         };
-        let planes = width + scratch;
+        let sparse = work == Work::Replay(PrivacyMode::ZkStructuralZeroSkip);
+        // Global tiles have no instructions or public wires, and all
+        // their rings are potentially live regardless of the schedule.
+        let planes = if schedule.is_empty() && spec.public_ties == 0 && !sparse {
+            2
+        } else {
+            width + scratch
+        };
         let mut last_read = vec![0usize; planes];
         let mut last_write = vec![0usize; planes];
-        let mut active = vec![false; planes];
-        active[1] = true;
+        let mut active = Vec::new();
+        if sparse {
+            active.resize(planes, false);
+            active[1] = true;
+        }
         // Schedule by dependency depth. Include anti-dependencies and
         // overwritten destinations. Instructions within a level are independent.
-        for op in &spec.forward_schedule {
-            if matches!(op,BitSliceOp::Hint{hint_idx,..} if *hint_idx>=spec.num_hints) {
-                return Err("hint index out of bounds".into());
-            }
-        }
         let public = (0..spec.public_ties).map(|i| BitSliceOp::Hint {
             dst: 2 + i,
             hint_idx: spec.num_hints + i,
@@ -164,6 +206,9 @@ impl Plan {
                 levels.push(Vec::new());
             }
             levels[level].push(code);
+            if !sparse {
+                continue;
+            }
             let live = |j: usize| active[code[j] as usize];
             let possible = match code[0] {
                 1 => live(2) && live(3),
@@ -193,7 +238,7 @@ impl Plan {
         // Private CSA planes never spill into committed W. Reserve the
         // top shared slots across all tree levels and scratch reuses.
         let end = 8192 - scratch as u32;
-        for (i, slot) in slots[width..].iter_mut().enumerate() {
+        for (i, slot) in slots.iter_mut().skip(width).enumerate() {
             *slot = end + i as u32;
         }
         let mut free: Vec<_> = (2..end).rev().collect();
@@ -235,34 +280,44 @@ impl Plan {
                 data.extend_from_slice(&code);
             }
         }
-        for i in 0..pack * width {
-            if active[i % width] || mode == PrivacyMode::ZkConstantTime {
-                let r = i / 256;
-                data[r / 32] |= 1 << (r % 32);
+        let rings = words / 8;
+        if sparse {
+            for i in 0..pack * width {
+                if active[i % width] {
+                    let r = i / 256;
+                    data[r / 32] |= 1 << (r % 32);
+                }
+            }
+        } else {
+            data[..rings / 32].fill(u32::MAX);
+            if rings % 32 != 0 {
+                data[rings / 32] = (1u32 << (rings % 32)) - 1;
             }
         }
         let pair_offset = data.len();
         // BMMA reads physical bits directly from W, so the 16 MiB
         // arena stores only the remaining virtual rows in V.
-        let cone = spliff_cpu::cone::Cone::new(spec)?;
-        let pairs = cone.rows.len() - width;
-        if data.len() + 2 * pairs + cone.terms.len() > PLAN_WORDS {
-            return Err("oversized cone".into());
+        let mut pairs = 0;
+        if work != Work::Trace && !spec.constraints.is_empty() {
+            let cone = spliff_cpu::cone::Cone::new(spec)?;
+            pairs = cone.rows.len() - width;
+            if data.len() + 2 * pairs + cone.terms.len() > PLAN_WORDS {
+                return Err("oversized cone".into());
+            }
+            data.extend_from_slice(cone.rows[width..].as_flattened());
+            data.extend(cone.terms);
         }
-        data.extend_from_slice(cone.rows[width..].as_flattened());
-        data.extend(cone.terms);
         let vwords = (pack * pairs).div_ceil(128) * 4;
-        if (words + vwords) * columns * 4 > RING_BYTES {
+        if words + vwords > RING_BYTES / (columns * 4) {
             return Err("W + V exceed 16 MiB panel arena".into());
-        }
-        if (spec.num_hints + spec.public_ties) as usize * (pack * columns).div_ceil(32)
-            > INPUT_WORDS - MAX_K / 2
-        {
-            return Err("input planes exceed pinned staging capacity".into());
         }
         // Append [dense exclusion mask, (base,length) pairs, Shoup powers].
         // The instruction and nonlinear-pair offsets remain unchanged.
-        let hot = spliff_core::b4::OneHotPlan::new(spec, pack);
+        let hot = if sparse || work == Work::Binary(PrivacyMode::ZkStructuralZeroSkip) {
+            spliff_core::b4::OneHotPlan::new(spec, pack)
+        } else {
+            Default::default()
+        };
         let mut hot_count = 0;
         let hot_offset = data.len().next_multiple_of(2);
         let end = hot_offset + hot.mask.len() + 2 * hot.chunks.len() + hot.powers.len();
@@ -281,11 +336,17 @@ impl Plan {
             data.extend(hot.chunks.into_iter().flatten());
             data.extend(hot.powers);
         }
-        let per = (spec.num_hints + spec.public_ties) as usize * (pack * columns / 32);
+        let active_rings = data[..rings.div_ceil(32)]
+            .iter()
+            .map(|x| x.count_ones())
+            .sum();
         let batch = (RING_BYTES / ((words + vwords) * columns * 4))
             .min(INPUT_WORDS / per.max(1))
             .min(64);
         Ok(Self {
+            work,
+            active_rings,
+            checks: 0,
             batch,
             physical: 1,
             hot_offset: hot_offset as u32,
@@ -300,5 +361,35 @@ impl Plan {
             pack: pack as u32,
             columns: columns as u32,
         })
+    }
+
+    // Check whole logical selectors, even if the gather path splits one
+    // across multiple descriptors or a dense commitment omits the gather.
+    pub fn check_selectors(
+        &mut self,
+        chunks: &[spliff_core::OneHotChunkSpec],
+        windows: &[(usize, spliff_core::OneHotChunkSpec, usize)],
+        t: usize,
+    ) -> Result<()> {
+        if chunks.len() > (PLAN_WORDS - self.data.len()) / 3 {
+            return Err("oversized CUDA selector plan".into());
+        }
+        for &chunk in chunks {
+            let len = 1u32
+                .checked_shl(chunk.log_width.into())
+                .ok_or("selector width")?;
+            if len > self.wires || chunk.base_wire > self.wires - len {
+                return Err("selector outside row".into());
+            }
+            let limit = windows
+                .iter()
+                .filter(|&&(table, c, _)| table == t && c == chunk)
+                .map(|&(_, _, limit)| limit as u32)
+                .min()
+                .unwrap_or(len);
+            self.data.extend([chunk.base_wire, len, limit]);
+        }
+        self.checks += chunks.len() as u32;
+        Ok(())
     }
 }

@@ -36,12 +36,10 @@ impl Isa {
         is_x86_feature_detected!("avx2")
             && is_x86_feature_detected!("avx512f")
             && is_x86_feature_detected!("avx512bw")
-            && is_x86_feature_detected!("avx512vl")
             && is_x86_feature_detected!("avx512vnni")
             && is_x86_feature_detected!("avx512ifma")
             && is_x86_feature_detected!("avx512vpopcntdq")
             && is_x86_feature_detected!("gfni")
-            && is_x86_feature_detected!("vaes")
     }
     #[cfg(target_arch = "x86_64")]
     pub fn avx2() -> bool {
@@ -49,10 +47,7 @@ impl Isa {
     }
     #[cfg(target_arch = "x86_64")]
     pub fn alder() -> bool {
-        Self::avx2()
-            && is_x86_feature_detected!("avxvnni")
-            && is_x86_feature_detected!("gfni")
-            && is_x86_feature_detected!("bmi2")
+        Self::avx2() && is_x86_feature_detected!("avxvnni") && is_x86_feature_detected!("gfni")
     }
     #[cfg(target_arch = "aarch64")]
     pub fn dotprod() -> bool {

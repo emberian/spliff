@@ -28,10 +28,11 @@ pub struct Bridge {
     pub quotient: Vec<i32>,
 }
 
-const P: i128 = B4_P1 as i128;
-const Q: i128 = B4_P2 as i128;
-const MODULUS: i128 = P * Q;
-const INV: i128 = {
+const P: i64 = B4_P1 as i64;
+const Q: i64 = B4_P2 as i64;
+const _: () = assert!(P < Q && Q < 1 << 31);
+const MODULUS: i64 = P * Q;
+const INV: i64 = {
     let (mut v, mut e, mut a) = (1, Q - 2, P);
     while e > 0 {
         if e & 1 == 1 {
@@ -43,9 +44,12 @@ const INV: i128 = {
     v
 };
 
-fn reconstruct(a: u32, b: u32) -> i128 {
-    let a = i128::from(a);
-    let t = ((i128::from(b) - a) * INV).rem_euclid(Q);
+/// Center the CRT lift of two canonical residues of one polynomial.
+/// Both products fit in 62 bits because the primes are below 2^31.
+#[inline]
+pub(crate) fn centered(a: u32, b: u32) -> i64 {
+    let a = i64::from(a);
+    let t = ((i64::from(b) - a) * INV).rem_euclid(Q);
     let x = a + P * t;
     if x > MODULUS / 2 {
         x - MODULUS
@@ -99,8 +103,8 @@ impl Bridge {
             return Err(BridgeError::Shape);
         }
         // A priori l1 bound ensures uniqueness before centered reconstruction.
-        let bound = z.iter().map(|v| i128::from(v.unsigned_abs())).sum::<i128>() * (Q - 1);
-        if bound >= MODULUS / 2 {
+        let bound = z.iter().map(|v| i128::from(v.unsigned_abs())).sum::<i128>() * i128::from(Q - 1);
+        if bound >= i128::from(MODULUS / 2) {
             return Err(BridgeError::Wrap);
         }
         let freq: Vec<_> = z
@@ -119,18 +123,18 @@ impl Bridge {
                         let i = prime * N + j;
                         let index = rank * 2 * N + i;
                         let az = if prime == 0 {
-                            reconstruct(native.p1[j], cross.p2[j])
+                            centered(native.p1[j], cross.p2[j])
                         } else {
-                            reconstruct(cross.p1[j], native.p2[j])
+                            centered(cross.p1[j], native.p2[j])
                         };
-                        let diff = az - i128::from(image[index]);
-                        if az.abs() >= i128::from(P60 / 2) || diff.abs() >= i128::from(P60 / 2) {
+                        let diff = az - i64::from(image[index]);
+                        if az.unsigned_abs() >= P60 / 2 || diff.unsigned_abs() >= P60 / 2 {
                             return Err(BridgeError::Wrap);
                         }
-                        if diff % i128::from(p) != 0 {
+                        if diff % i64::from(p) != 0 {
                             return Err(BridgeError::Residue { index });
                         }
-                        let v = diff / i128::from(p);
+                        let v = diff / i64::from(p);
                         q[i] = i32::try_from(v).map_err(|_| BridgeError::Quotient { index })?;
                     }
                 }

@@ -163,23 +163,12 @@ impl Projections {
                     m.products + row * (4 * channels) as u64,
                     4 * channels,
                 )?;
-                for (packed, out) in weights.chunks_exact(width / 2).zip(y.chunks_exact(4)) {
-                    if dot(packed, &x).to_le_bytes() != out {
-                        return Err("captured product disagrees with checkpoint".into());
-                    }
-                }
-                dots.push(Mat {
-                    weights,
-                    x,
-                    y,
-                    x_salt: fresh_salt()?,
-                    y_salt: fresh_salt()?,
-                });
+                dots.push(Mat::checked(weights, x, y, 2)?);
             }
             records.push(record);
         }
         let dense = Dense::load(self, Some((root, &mut f, &catalog)))?;
-        self.build(route, records, dots, dense, true)
+        self.build(route, records, dots, dense, true, false)
     }
 
     /// Reconstruct the key and statement from public parameters alone for
@@ -209,6 +198,36 @@ impl Projections {
         self.verifier_with_mode(model, request, digests, false)
     }
 
+    fn digest_count(self) -> Result<usize> {
+        let routed = self.ranks()?.len() * self.matrices().len();
+        let dense = if matches!(self.scope, Scope::Moe) { 5 } else { 0 };
+        Ok(1 + 2 * (routed + dense))
+    }
+
+    /// Read claimed endpoint digests from an existing statement. Accept both
+    /// legacy and salted names, and reconstruct the expected metadata.
+    /// Callers with independent expected digests should use `verifier`.
+    pub fn verifier_for_statement(
+        self,
+        model: &[u8],
+        request: &[u8],
+        statement: &[u8],
+    ) -> Result<(VerifierKey, Vec<u8>)> {
+        let count = self.digest_count()?;
+        let legacy = if matches!(self.scope, Scope::Moe) {
+            MOE_LEGACY_NAME
+        } else {
+            ROUTED_LEGACY_NAME
+        };
+        let digests = statement
+            .get(..count * 32)
+            .ok_or("short digest list")?
+            .as_chunks::<32>()
+            .0;
+        let salted = !is_legacy_statement(statement, count, legacy);
+        self.verifier_with_mode(model, request, digests, salted)
+    }
+
     fn verifier_with_mode(
         self,
         model: &[u8],
@@ -217,16 +236,7 @@ impl Projections {
         salted: bool,
     ) -> Result<(VerifierKey, Vec<u8>)> {
         let ranks = self.ranks()?;
-        if model != router::KEY
-            || request != REQUEST
-            || digests.len()
-                != 1 + 2 * ranks.len() * self.matrices().len()
-                    + if matches!(self.scope, Scope::Moe) {
-                        10
-                    } else {
-                        0
-                    }
-        {
+        if model != router::KEY || request != REQUEST || digests.len() != self.digest_count()? {
             return Err("unexpected checkpoint, request or digest count".into());
         }
         // Only dimensions (and salt prefix length) determine tree topology and copy addresses.
@@ -234,13 +244,7 @@ impl Projections {
         for _ in ranks.clone() {
             for which in self.matrices() {
                 let (width, channels) = [(2048, 1024), (512, 2048)][which];
-                dots.push(Mat {
-                    weights: vec![0; width * channels / 2],
-                    x: vec![128; width],
-                    y: vec![0; channels * 4],
-                    x_salt: [0; 32],
-                    y_salt: [0; 32],
-                });
+                dots.push(Mat::shape(width, channels, 2));
             }
         }
         let mut shape = self.build(
@@ -252,6 +256,7 @@ impl Projections {
             dots,
             Dense::load(self, None)?,
             salted,
+            true,
         )?;
         shape.statement[..32 * digests.len()].copy_from_slice(digests.as_flattened());
         Ok((VerifierKey::from_srel(shape.srel), shape.statement))
@@ -264,6 +269,7 @@ impl Projections {
         dots: Vec<Mat>,
         dense: Option<Dense>,
         salted: bool,
+        key_only: bool,
     ) -> Result<Witness> {
         const DOT: u16 = 1;
         const RANK: u16 = 2;
@@ -284,7 +290,7 @@ impl Projections {
             (false, false) => ROUTED_LEGACY_NAME,
         };
         let mut w = Witness::new(name, &public);
-        let mut trees = Trees::default();
+        let mut trees = Trees::new(key_only);
         let scores = route.scores.map(u32::to_le_bytes);
         let probs = trees.hash(scores.as_flattened());
         probs.bind(&mut trees.links, 0, P(RANK, 0, router::SCORES), 1024);
@@ -371,9 +377,66 @@ struct Mat {
     y: Vec<u8>,
     x_salt: [u8; 32],
     y_salt: [u8; 32],
+    prefixes: Vec<i32>,
+}
+
+impl Drop for Mat {
+    fn drop(&mut self) {
+        self.weights.zeroize();
+        self.x.zeroize();
+        self.y.zeroize();
+        self.x_salt.zeroize();
+        self.y_salt.zeroize();
+        self.prefixes.zeroize();
+    }
 }
 
 impl Mat {
+    fn shape(width: usize, channels: usize, pack: usize) -> Self {
+        Self {
+            weights: vec![0; width * channels / pack],
+            x: vec![128; width],
+            y: vec![0; channels * 4],
+            x_salt: [0; 32],
+            y_salt: [0; 32],
+            prefixes: vec![],
+        }
+    }
+
+    // Keep each 512-wide prefix while checking the recorded endpoint.
+    // Random access to a witness row then requires no preceding dots.
+    fn checked(weights: Vec<u8>, x: Vec<u8>, y: Vec<u8>, pack: usize) -> Result<Self> {
+        let width = x.len();
+        let mut m = Self {
+            weights,
+            x,
+            y,
+            x_salt: fresh_salt()?,
+            y_salt: fresh_salt()?,
+            prefixes: Vec::new(),
+        };
+        if !matches!(pack, 1 | 2)
+            || !matches!(width, WIDTH | 2048)
+            || m.y.len() % 4 != 0
+            || m.weights.len() != width / pack * (m.y.len() / 4)
+        {
+            return Err("invalid projection dimensions".into());
+        }
+        let product = if pack == 1 { dense::dot8 } else { dot };
+        m.prefixes.reserve_exact(m.weights.len() / (WIDTH / pack));
+        for (row, out) in m.weights.chunks_exact(width / pack).zip(m.y.chunks_exact(4)) {
+            let mut sum = 0i32;
+            for (part, input) in row.chunks_exact(WIDTH / pack).zip(m.x.chunks_exact(WIDTH)) {
+                sum += product(part, input);
+                m.prefixes.push(sum);
+            }
+            if sum.to_le_bytes() != out {
+                return Err("captured product disagrees with checkpoint".into());
+            }
+        }
+        Ok(m)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn bind(
         &self,
@@ -389,19 +452,15 @@ impl Mat {
         let bits = if table == dense::TABLE { 8 } else { 4 };
         let end = products::end(bits);
         let stride = bits as usize * WIDTH / 8;
-        let input: Vec<_> = self
-            .x
-            .iter()
-            .map(|b| if direct { b ^ 128 } else { *b })
-            .collect();
         let salt_off = if salted { 32 } else { 0 };
-        let mut x_pre = Vec::with_capacity(salt_off + input.len());
-        let mut y_pre = Vec::with_capacity(salt_off + self.y.len());
+        let mut x_pre = Zeroizing::new(Vec::with_capacity(salt_off + self.x.len()));
+        let mut y_pre = Zeroizing::new(Vec::with_capacity(salt_off + self.y.len()));
         if salted {
             x_pre.extend_from_slice(&self.x_salt);
             y_pre.extend_from_slice(&self.y_salt);
         }
-        x_pre.extend_from_slice(&input);
+        let bias = if direct { 128u8 } else { 0 };
+        x_pre.extend(self.x.iter().map(|&b| b ^ bias));
         y_pre.extend_from_slice(&self.y);
         let x = trees.hash(&x_pre);
         let y = trees.hash(&y_pre);
@@ -459,21 +518,12 @@ impl Mat {
     fn write(&self, i: usize, r: &mut Row, direct: bool) {
         let start = i * WIDTH;
         let offset = start % self.x.len();
-        let row = start / self.x.len();
         let dense = self.weights.len() == self.x.len() * (self.y.len() / 4);
         let pack = if dense { 1 } else { 2 };
-        let product = if dense { dense::dot8 } else { dot };
         let packed = &self.weights[start / pack..][..WIDTH / pack];
         let x = &self.x[offset..][..WIDTH];
-        let before = product(
-            &self.weights[(start - offset) / pack..start / pack],
-            &self.x[..offset],
-        );
-        let after = if offset + WIDTH == self.x.len() {
-            i32::from_le_bytes(self.y[4 * row..][..4].try_into().unwrap())
-        } else {
-            before + product(packed, x)
-        };
+        let before = if offset == 0 { 0 } else { self.prefixes[i - 1] };
+        let after = self.prefixes[i];
         if direct {
             put_dot(r, packed, x, before, after);
         } else {
@@ -568,6 +618,7 @@ mod tests {
                 y: gate_y.to_vec(),
                 x_salt,
                 y_salt,
+                prefixes: vec![],
             };
             let mut trees = Trees::default();
             let matrix = trees.hash(&mat.weights);

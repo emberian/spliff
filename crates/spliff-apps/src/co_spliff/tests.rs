@@ -67,7 +67,10 @@ fn rep3_produces_valid_tag_5_receipt_and_rejects_other_tags_and_25_tampers() -> 
     let bank = bank_width(p.profile, r, false);
     assert_eq!(bank, MASK_RINGS + r + 1 + direct::FREE_RINGS);
     let (t, a) = (receipt.traffic, receipt.attempts);
+    // The rates of the three gates are checked over many receipts in
+    // `response::rep3_gates_reject_at_their_expected_rates`.
     assert!(a.masks >= a.local && a.local >= a.data && a.data >= a.opened && a.opened >= 1);
+    assert!(a.accepts.iter().all(|n| (a.data..=a.local).contains(n)));
     assert_eq!(t.gates, ChannelStats::default());
     // Key exchange, two resharing exchanges for the witness daBits, and
     // two more per attempt for the data mask bits.

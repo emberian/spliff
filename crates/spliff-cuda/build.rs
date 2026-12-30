@@ -20,8 +20,8 @@ fn kernel_source_hash() -> u128 {
         "kernels/ampere.cu",
         "kernels/compact.cuh",
         "kernels/quotient.cuh",
-        "kernels/range.cuh",
     ] {
+        println!("cargo:rerun-if-changed={path}");
         feed(path.as_bytes());
         feed(&[0]);
         let raw = fs::read(path).unwrap_or_else(|e| panic!("read {path}: {e}"));
@@ -39,11 +39,6 @@ fn kernel_source_hash() -> u128 {
 }
 
 fn main() {
-    println!("cargo:rerun-if-changed=src/limits.rs");
-    println!("cargo:rerun-if-changed=kernels/ampere.cu");
-    println!("cargo:rerun-if-changed=kernels/compact.cuh");
-    println!("cargo:rerun-if-changed=kernels/quotient.cuh");
-    println!("cargo:rerun-if-changed=kernels/range.cuh");
     println!("cargo:rerun-if-env-changed=NVCC");
     println!("cargo:rerun-if-env-changed=PATH");
     println!("cargo:rerun-if-env-changed=SPLIFF_CUDA_PTX");

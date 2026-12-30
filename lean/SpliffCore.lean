@@ -21,6 +21,8 @@ import Spliff.Recursion
 import Spliff.CoSpliff
 import Spliff.Srel
 import Spliff.SinterVerifier
+import Spliff.FastHidingPcs
+import Spliff.WholeSystemSecurity
 
 open PositiveConeGram.AxiomAudit
 open Lean Elab Command
@@ -287,6 +289,8 @@ open Lean Elab Command
   Spliff.ZK.LibraSlot.slot8_masked_sumcheck
   Spliff.ZK.LibraSlot.e4_masked_sumcheck
   Spliff.ZK.full_zk_mlwe_libra_rejection_reduction
+  Spliff.ZK.spliff_v03_zk_everywhere
+  Spliff.ConfidenceTheorems.spliff_v03_deployed_parameters
   Spliff.SingleRingZeroBridge.p60_prime
   Spliff.SingleRingZeroBridge.zeta16_order
   Spliff.SingleRingZeroBridge.p60_eight_slot_splitting
@@ -497,6 +501,96 @@ open Lean Elab Command
   Spliff.SinterVerifier.Splf60V2.useHintV2_sound
   Spliff.SinterVerifier.Splf60V2.verifySplf60V2_sound
   Spliff.SinterVerifier.sinterVerifySplf60V2_sound
+  Spliff.FastHidingPcs.invE4_spec
+  Spliff.FastHidingPcs.small_inverses_E4
+  Spliff.FastHidingPcs.mle_zero_count_le
+  Spliff.FastHidingPcs.degreeDSumcheck_sound_count_le
+  Spliff.FastHidingPcs.vanish1Bit_eq_zero_iff
+  Spliff.FastHidingPcs.vanish2Bit_eq_zero_iff
+  Spliff.FastHidingPcs.vanish1Bit_centeredF60_iff
+  Spliff.FastHidingPcs.vanish2Bit_centeredF60_iff
+  Spliff.FastHidingPcs.vanish1Bit_int_nowrap
+  Spliff.FastHidingPcs.vanish2Bit_int_nowrap
+  Spliff.FastHidingPcs.eqVanishSum_sound_count_le
+  Spliff.FastHidingPcs.eqVanish1Bit_bool_sound_count_le
+  Spliff.FastHidingPcs.eqVanish2Bit_bool_sound_count_le
+  Spliff.FastHidingPcs.eqVanish_soundness_lt_twoNeg233
+  Spliff.FastHidingPcs.fusedLinearVanish_beta_sound_count_le
+  Spliff.FastHidingPcs.fusedLinearVanish_joint_sound_count_le
+  Spliff.FastHidingPcs.degree_fused_1bit_round
+  Spliff.FastHidingPcs.degree_fused_2bit_round
+  Spliff.FastHidingPcs.recomposeUnsigned1Bit_bound
+  Spliff.FastHidingPcs.recomposeSigned1Bit_bound
+  Spliff.FastHidingPcs.recomposeUnsigned2Bit_bound
+  Spliff.FastHidingPcs.recomposeSigned2Bit_bound
+  Spliff.FastHidingPcs.recomposeCentered2Bit_bound
+  Spliff.FastHidingPcs.spliff_witness_recomposition_bounds
+  Spliff.FastHidingPcs.m4r_round0_bucket_identity
+  Spliff.FastHidingPcs.m4r_roundR_bucket_identity
+  Spliff.FastHidingPcs.m4r_roundR_shifted_bucket_identity
+  Spliff.FastHidingPcs.m4r_bucket_counts
+  Spliff.FastHidingPcs.vanish1Bit_interp_exact
+  Spliff.FastHidingPcs.vanish1Bit_round0_at_two
+  Spliff.FastHidingPcs.m4r_1bit_round0_single_xor_bucket
+  Spliff.FastHidingPcs.m4r_2bit_round0_t2_sparsity
+  Spliff.FastHidingPcs.maskTerm_sum01
+  Spliff.FastHidingPcs.maskTerm_degree
+  Spliff.FastHidingPcs.libraMaskR_boolean_sum_zero
+  Spliff.FastHidingPcs.libraRoundPoly_eq_hypercube_marginal
+  Spliff.FastHidingPcs.libraRoundPoly_round0_sum
+  Spliff.FastHidingPcs.libraRoundPoly_step_sum
+  Spliff.FastHidingPcs.libraRoundPoly_terminal
+  Spliff.FastHidingPcs.m3_det_nonzero
+  Spliff.FastHidingPcs.m3_bijection
+  Spliff.FastHidingPcs.m5_det_nonzero
+  Spliff.FastHidingPcs.m5_bijection
+  Spliff.FastHidingPcs.libra3_transcript_exact_bijection
+  Spliff.FastHidingPcs.libra5_transcript_exact_bijection
+  Spliff.FastHidingPcs.lagrangeDeg3_exact
+  Spliff.FastHidingPcs.lagrangeDeg5_exact
+  Spliff.FastHidingPcs.zero_sent_val_linear_endpoint
+  Spliff.FastHidingPcs.fused_vanish_zero_clear_val_bijection
+  Spliff.FastHidingPcs.blinding_rings_zero_functional_weight
+  Spliff.FastHidingPcs.mlwe_block_root_hiding_bijection
+  Spliff.FastHidingPcs.lhl_root_entropy_surplus_255_slots
+  Spliff.FastHidingPcs.dual_mlwe_blinding_dimension_certified
+  Spliff.FastHidingPcs.fast_pcs_rank12_8sigma_and_msis_200bit_certified
+  Spliff.FastHidingPcs.whiteout_1col_leaf_256_msis_130bit_certified
+  Spliff.FastHidingPcs.whiteout_1col_leaf_extract
+  Spliff.FastHidingPcs.recursive_layer_step_extract
+  Spliff.FastHidingPcs.fast_hiding_pcs_bottom_up_extraction
+  Spliff.WholeSystemSecurity.terminal_profile_parameters
+  Spliff.WholeSystemSecurity.key_dimensions
+  Spliff.WholeSystemSecurity.deployed_keys_no_wrap
+  Spliff.WholeSystemSecurity.fact_pos
+  Spliff.WholeSystemSecurity.fact_dvd_of_le
+  Spliff.WholeSystemSecurity.taylorScaledSum_eq_range_sum
+  Spliff.WholeSystemSecurity.euler_partial_sum_lt_2718282_div_1000000
+  Spliff.WholeSystemSecurity.prefix_truncation_statement_rejected
+  Spliff.WholeSystemSecurity.Direct.receipt_sound
+  Spliff.WholeSystemSecurity.Direct.clear_ties
+  Spliff.WholeSystemSecurity.Direct.receipt_fork_ties
+  Spliff.WholeSystemSecurity.Direct.forks_iff
+  Spliff.WholeSystemSecurity.Direct.unbatch
+  Spliff.WholeSystemSecurity.Direct.row_challenge_sound
+  Spliff.WholeSystemSecurity.Table.valid_satisfies
+  Spliff.WholeSystemSecurity.Direct.rows_sound
+  Spliff.WholeSystemSecurity.Direct.table_sound
+  Spliff.WholeSystemSecurity.Folded.cone_sound
+  Spliff.WholeSystemSecurity.Folded.basis_extraction
+  Spliff.WholeSystemSecurity.Folded.b4_opening
+  Spliff.WholeSystemSecurity.Folded.fold_consistency
+  Spliff.WholeSystemSecurity.Folded.opened_folds_sound
+  Spliff.WholeSystemSecurity.Radix.quartic
+  Spliff.WholeSystemSecurity.Radix.wide_offset
+  Spliff.WholeSystemSecurity.Radix.narrow_range
+  Spliff.WholeSystemSecurity.Radix.collision_budgets
+  Spliff.WholeSystemSecurity.Radix.extract_root
+  Spliff.WholeSystemSecurity.Radix.opened_root_sound
+  Spliff.WholeSystemSecurity.Honest.all_row_draws
+  Spliff.WholeSystemSecurity.Honest.direct
+  Spliff.WholeSystemSecurity.Honest.basis
+  Spliff.WholeSystemSecurity.whole_system_honest_prover_inhabited
 
 run_cmd do
   let env ← getEnv

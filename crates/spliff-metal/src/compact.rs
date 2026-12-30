@@ -1,4 +1,7 @@
 use super::*;
+#[path = "../examples/support/compact.rs"]
+mod support;
+use support::{input, verify_folded_b4};
 
 #[test]
 fn compact_hash_kats() {
@@ -49,6 +52,8 @@ fn compact_hash_kats() {
         spliff_prover::bridge::Bridge::checked(&key, &got).unwrap();
         assert!(got.folded_z[hash.dimensions().0..].iter().all(|&x| x == 0));
         assert!(engine.compact_stage1(hash, &row[1..], &[1; 32]).is_err());
+        assert!(engine.compact(hash, &[], &[1; 32], Some(&mut out)).is_err());
+        assert!(engine.compact(hash, &row, &[1; 32], Some(&mut [0; 51])).is_err());
     }
 }
 
@@ -120,37 +125,6 @@ fn emitted_tables_match_scalar() {
     }
 }
 
-fn verify_folded_b4(state: &FoldedTableState) {
-    use spliff_core::{
-        b4::{key, transform, PRIMES},
-        field::B4_RANK,
-        B4Ring,
-    };
-    assert_eq!(state.folded_b4_cm.len(), B4_RANK);
-    let mut check = [B4Ring::default(); B4_RANK];
-    let key = key(state.folded_z.len().div_ceil(256));
-    for (block, keys) in state.folded_z.chunks(256).zip(key.chunks_exact(B4_RANK)) {
-        let mut values = B4Ring::default();
-        for (i, &x) in block.iter().enumerate() {
-            values.p1[i] = i64::from(x).rem_euclid(i64::from(PRIMES[0])) as u32;
-            values.p2[i] = i64::from(x).rem_euclid(i64::from(PRIMES[1])) as u32;
-        }
-        transform(&mut values, false);
-        for (out, k) in check.iter_mut().zip(keys) {
-            for (dst, a, b, p) in [
-                (&mut out.p1, &values.p1, &k.p1, PRIMES[0]),
-                (&mut out.p2, &values.p2, &k.p2, PRIMES[1]),
-            ] {
-                for i in 0..256 {
-                    dst[i] = ((u64::from(dst[i]) + u64::from(a[i]) * u64::from(b[i]))
-                        % u64::from(p)) as u32;
-                }
-            }
-        }
-    }
-    assert!(state.folded_b4_cm == check);
-}
-
 // Rank-six vectors from the shared compact writer and CPU panel binding (K=128).
 // Each state's folded B4 commitment is independently verified against b4::key.
 #[test]
@@ -187,13 +161,7 @@ fn direct_transcripts_match_cpu_reference() {
             ],
         ),
     ] {
-        let input = (0..35 * hash.input_words())
-            .map(|i| {
-                (i as u32 + 1)
-                    .wrapping_mul(0x9e3779b9)
-                    .rotate_left((i % 31) as u32)
-            })
-            .collect::<Vec<_>>();
+        let input = input(hash, 35);
         let state = gpu.compact_stage1(hash, &input, &[7; 32]).unwrap();
         verify_folded_b4(&state);
         assert_eq!(state.panel_commitments_digest, digest, "{hash:?}");
@@ -203,13 +171,7 @@ fn direct_transcripts_match_cpu_reference() {
 // CPU reference across eight panels (3072 rows, 238 rings, 1024 columns).
 #[test]
 fn compact_sha_eight_panel_transcript() {
-    let input: Vec<_> = (0..3072 * CompactHash::Sha256.input_words())
-        .map(|i| {
-            (i as u32 + 1)
-                .wrapping_mul(0x9e3779b9)
-                .rotate_left((i % 31) as u32)
-        })
-        .collect();
+    let input = input(CompactHash::Sha256, 3072);
     let state = MetalAmxEngine::new()
         .compact_stage1(CompactHash::Sha256, &input, &[7; 32])
         .unwrap();

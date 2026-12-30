@@ -9,12 +9,14 @@ pub const IMAGE: usize = image_words(R);
 /// `u32` word count per B4 column image at Module-SIS `rank` (`<= B4_RANK`).
 #[inline(always)]
 pub const fn image_words(rank: usize) -> usize {
+    assert!(rank <= R);
     2 * rank * N
 }
 
 /// A reduced multiplier and its Shoup quotient floor(w * 2^32 / p).
 #[inline]
 pub const fn shoup(w: u32, p: u32) -> [u32; 2] {
+    assert!(w < p);
     [w, (((w as u64) << 32) / p as u64) as u32]
 }
 
@@ -43,8 +45,16 @@ pub fn key_tiles(rings: usize, tile: usize) -> impl Iterator<Item = Vec<B4Ring>>
         .finalize_xof();
     let mut bytes = [0; 4096];
     let mut pos = bytes.len();
-    (0..rings).step_by(tile).map(move |start| {
-        let mut key = vec![B4Ring::default(); (rings - start).min(tile) * R];
+    // Even nth() and skip() must advance the rejection stream through
+    // skipped tiles. A stateful map over tile indices can skip that work.
+    let mut remaining = rings;
+    core::iter::from_fn(move || {
+        let n = remaining.min(tile);
+        if n == 0 {
+            return None;
+        }
+        remaining -= n;
+        let mut key = vec![B4Ring::default(); n.checked_mul(R).expect("B4 tile size")];
         for ring in &mut key {
             for (p, values) in PRIMES.into_iter().zip([&mut ring.p1, &mut ring.p2]) {
                 for v in values {
@@ -64,12 +74,14 @@ pub fn key_tiles(rings: usize, tile: usize) -> impl Iterator<Item = Vec<B4Ring>>
                 }
             }
         }
-        key
+        Some(key)
     })
 }
 
-const fn powers(inverse: bool) -> [[u32; N]; 2] {
-    let mut out = [[1; N]; 2];
+type Powers = [[[u32; 2]; N]; 2];
+
+const fn powers(inverse: bool) -> Powers {
+    let mut out = [[[0; 2]; N]; 2];
     let mut i = 0;
     while i < 2 {
         let p = PRIMES[i] as u64;
@@ -77,12 +89,8 @@ const fn powers(inverse: bool) -> [[u32; N]; 2] {
         let mut w = 1;
         while j < N {
             w = w * (ROOTS[i] as u64) % p;
-            let e = (j as u8).reverse_bits() as usize;
-            if inverse {
-                out[i][((N - j) as u8).reverse_bits() as usize] = (p - w) as u32;
-            } else {
-                out[i][e] = w as u32;
-            }
+            let (e, v) = if inverse { (N - j, p - w) } else { (j, w) };
+            out[i][(e as u8).reverse_bits() as usize] = shoup(v as u32, PRIMES[i]);
             j += 1;
         }
         i += 1;
@@ -90,8 +98,21 @@ const fn powers(inverse: bool) -> [[u32; N]; 2] {
     out
 }
 
-const FORWARD: [[u32; N]; 2] = powers(false);
-const INVERSE: [[u32; N]; 2] = powers(true);
+static FORWARD: Powers = powers(false);
+static INVERSE: Powers = powers(true);
+
+#[inline(always)]
+fn reduce<const P: u32>(x: u32) -> u32 {
+    x.wrapping_sub(P & ((x >= P) as u32).wrapping_neg())
+}
+
+#[inline(always)]
+fn mul_root<const P: u32>(x: u32, [w, quotient]: [u32; 2]) -> u32 {
+    // Shoup's estimate is at most one low. The residual is below
+    // 2P < 2^32, so only the quotient estimate needs a wide product.
+    let q = ((u64::from(x) * u64::from(quotient)) >> 32) as u32;
+    reduce::<P>(x.wrapping_mul(w).wrapping_sub(q.wrapping_mul(P)))
+}
 
 fn bit_reverse(a: &mut [u32; N]) {
     for i in 0..N {
@@ -103,7 +124,11 @@ fn bit_reverse(a: &mut [u32; N]) {
 }
 
 fn ntt<const P: u32>(a: &mut [u32; N], prime: usize, inverse: bool) {
-    let mul = |x: u32, y: u32| (u64::from(x) * u64::from(y) % u64::from(P)) as u32;
+    let roots = if inverse {
+        &INVERSE[prime]
+    } else {
+        &FORWARD[prime]
+    };
     if inverse {
         bit_reverse(a);
     }
@@ -111,24 +136,20 @@ fn ntt<const P: u32>(a: &mut [u32; N], prime: usize, inverse: bool) {
         let n = if inverse { 128 >> step } else { 1 << step };
         let half = N / (2 * n);
         for (i, pair) in a.chunks_exact_mut(2 * half).enumerate() {
-            let w = if inverse {
-                INVERSE[prime][n + i]
-            } else {
-                FORWARD[prime][n + i]
-            };
+            let w = roots[n + i];
             let (lo, hi) = pair.split_at_mut(half);
             for (x, y) in lo.iter_mut().zip(hi) {
-                let b = if inverse { *y } else { mul(*y, w) };
-                let sum = *x + b;
-                let diff = if *x >= b { *x - b } else { *x + P - b };
-                *x = if sum >= P { sum - P } else { sum };
-                *y = if inverse { mul(diff, w) } else { diff };
+                let b = if inverse { *y } else { mul_root::<P>(*y, w) };
+                let diff = reduce::<P>(*x + P - b);
+                *x = reduce::<P>(*x + b);
+                *y = if inverse { mul_root::<P>(diff, w) } else { diff };
             }
         }
     }
     if inverse {
+        let scale = shoup(P - (P - 1) / N as u32, P);
         for v in a {
-            *v = mul(*v, P - (P - 1) / N as u32);
+            *v = mul_root::<P>(*v, scale);
         }
     } else {
         bit_reverse(a);
@@ -142,10 +163,16 @@ pub fn transform(r: &mut B4Ring, inverse: bool) {
 
 /// Transform up to one ring of signed coefficients, zero-padding a short tail.
 pub fn spectrum(coefficients: impl Iterator<Item = i32>) -> B4Ring {
+    // Every i32 magnitude is below twice either prime.
+    fn residue<const P: u32>(v: i32) -> u32 {
+        let mag = reduce::<P>(v.unsigned_abs());
+        let sign = (v >> 31) as u32;
+        (mag & !sign) | (reduce::<P>(P - mag) & sign)
+    }
     let mut ring = B4Ring::default();
     for (i, v) in coefficients.take(N).enumerate() {
-        ring.p1[i] = i64::from(v).rem_euclid(i64::from(B4_P1)) as u32;
-        ring.p2[i] = i64::from(v).rem_euclid(i64::from(B4_P2)) as u32;
+        ring.p1[i] = residue::<B4_P1>(v);
+        ring.p2[i] = residue::<B4_P2>(v);
     }
     transform(&mut ring, false);
     ring
@@ -189,7 +216,7 @@ impl BlockKey {
 
     /// Recover just one polynomial in coefficient order, on demand.
     pub fn poly(&self, col: usize, rank: usize, prime: usize) -> [u32; N] {
-        let a = &self.native[col * R + rank];
+        let a = &self.native.as_chunks::<R>().0[col][rank];
         match prime {
             0 => {
                 let mut coeff = a.p1;
@@ -305,8 +332,8 @@ pub struct OneHotPlan {
 impl OneHotPlan {
     /// The packed width must fit the public B4 layout.
     pub fn new(spec: &crate::TableSpec, pack: usize) -> Self {
-        let stride = (pack * spec.num_wires as usize).div_ceil(256) * 8;
-        assert!((1..=64).contains(&pack) && stride <= 16384);
+        assert!((1..=64).contains(&pack) && spec.num_wires as usize <= 524288 / pack);
+        let stride = (pack * spec.num_wires as usize).div_ceil(N) * 8;
         if spec.onehot_chunks.is_empty() {
             return Self::default();
         }
@@ -326,15 +353,20 @@ impl OneHotPlan {
                 while start < base + len {
                     let size = (base + len - start).min(8192 - (start % 256));
                     chunks.push([start, size]);
-                    for bit in start..start + size {
+                    let end = start + size;
+                    let mut bit = start;
+                    while bit < end {
+                        let offset = bit % 32;
+                        let n = (end - bit).min(32 - offset);
                         let w = &mut mask[bit as usize / 32];
-                        let b = 1 << (bit % 32);
+                        let b = (u32::MAX >> (32 - n)) << offset;
                         if *w & b != 0 {
                             return Self::default();
                         }
                         *w |= b;
+                        bit += n;
                     }
-                    start += size;
+                    start = end;
                 }
             }
         }
@@ -359,9 +391,51 @@ impl OneHotPlan {
 mod tests {
     use super::*;
     #[test]
+    fn unaligned_onehot_masks_span_words_and_tiles() {
+        let mut table = crate::TableSpec {
+            name: Default::default(),
+            num_wires: 8251,
+            public_ties: 0,
+            num_hints: 0,
+            onehot_chunks: vec![crate::OneHotChunkSpec {
+                base_wire: 31,
+                log_width: 13,
+            }],
+            constraints: Vec::new(),
+            forward_schedule: Vec::new(),
+        };
+        let plan = OneHotPlan::new(&table, 3);
+        let mut expected = vec![0u32; (3usize * 8251).div_ceil(256) * 8];
+        for base in [31usize, 31 + 8251, 31 + 2 * 8251] {
+            for i in base..base + 8192 {
+                expected[i / 32] |= 1 << (i % 32);
+            }
+        }
+        assert_eq!(plan.mask, expected);
+        assert_eq!(plan.chunks.len(), 6);
+        table.onehot_chunks.push(crate::OneHotChunkSpec {
+            base_wire: 30,
+            log_width: 1,
+        });
+        assert!(OneHotPlan::new(&table, 3).chunks.is_empty());
+    }
+
+    #[test]
     fn key_tile_boundaries() {
         assert!(key(0).is_empty());
         assert!(key_tiles(7, 3).flatten().collect::<Vec<_>>() == key(7));
+        assert_eq!(key_tiles(7, 3).nth(2).unwrap(), &key(7)[6 * R..]);
+    }
+    #[test]
+    fn signed_spectrum_roundtrip() {
+        let v = [i32::MIN, -(B4_P2 as i32), -1, 0, 1, B4_P1 as i32, i32::MAX];
+        let mut a = spectrum(v.into_iter().cycle());
+        transform(&mut a, true);
+        for (p, coeffs) in PRIMES.into_iter().zip([a.p1, a.p2]) {
+            for (x, y) in v.into_iter().cycle().zip(coeffs) {
+                assert_eq!(y, x.rem_euclid(p as i32) as u32);
+            }
+        }
     }
     #[test]
     fn odd_root_order() {

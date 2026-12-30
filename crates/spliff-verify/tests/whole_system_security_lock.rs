@@ -212,6 +212,17 @@ fn replay_requires_an_independent_binding() {
         [CpuEngine::scalar().prove_table_fused(0, &vk.srel.tables[0], &Rows, &[7; 32], PRIVACY)];
     let binding = replay_binding(&vk, STATEMENT, &states).unwrap();
     let pinned = VerifierKey::from_srel(relation()).with_fold_binding(binding);
+    let ordinary = try_prove_relation_with_profile(
+        &CpuEngine::scalar(), &vk.srel, STATEMENT, &[&Rows], PRIVACY, CompactZk,
+    )
+    .unwrap();
+    assert!(vk.verify_single_table(STATEMENT, &ordinary));
+    assert!(!pinned.verify_single_table(STATEMENT, &ordinary));
+    let standalone = prove_folded_standalone(&vk, STATEMENT, &[&Rows], CompactZk).unwrap();
+    let decoded = SpliffProof::from_bytes(&standalone).unwrap();
+    assert!(folded::verify(&vk, STATEMENT, &decoded).is_some());
+    assert!(folded::verify(&vk, b"other", &decoded).is_none());
+    assert!(folded::verify(&pinned, STATEMENT, &decoded).is_none());
     for p in PROFILES {
         let bytes = prove_folded_with_profile(&vk, STATEMENT, &states, p).unwrap();
         assert!(!vk.verify(STATEMENT, &bytes));

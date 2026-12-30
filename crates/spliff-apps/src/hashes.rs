@@ -48,7 +48,7 @@ pub enum Chaining {
     Free,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, zeroize::Zeroize)]
 pub(crate) struct Block {
     pub cv: [u32; 8],
     pub words: [u32; 16],
@@ -58,6 +58,18 @@ pub(crate) struct Block {
 }
 
 impl Block {
+    pub(crate) fn field(&self, j: usize) -> u32 {
+        match j {
+            0..8 => self.cv[j],
+            8..24 => self.words[j - 8],
+            24 => self.len,
+            25 => self.flags,
+            26 => self.counter as u32,
+            27 => (self.counter >> 32) as u32,
+            _ => unreachable!(),
+        }
+    }
+
     pub fn new(cv: [u32; 8], bytes: &[u8], flags: u32) -> Self {
         let mut buf = [0; 64];
         buf[..bytes.len()].copy_from_slice(bytes);
@@ -130,7 +142,11 @@ pub(crate) fn sha_chain(
     prefix: usize,
     parts: &[&[u8]],
 ) -> [u8; 32] {
-    let bits = (prefix + parts.iter().map(|p| p.len()).sum::<usize>()) as u64 * 8;
+    let bits = parts
+        .iter()
+        .try_fold(prefix as u64, |n, p| n.checked_add(p.len() as u64))
+        .and_then(|n| n.checked_mul(8))
+        .expect("SHA-256 message too long");
     let mut compress = |buf: &[u8; 64]| {
         let mut b = Block::new(cv, buf, 0);
         b.words = b.words.map(u32::swap_bytes);
@@ -230,56 +246,75 @@ fn batch_with(hash: Hash, n: usize, fast_bool: bool, chaining: Chaining) -> Resu
     if !(1..=65536).contains(&n) {
         return Err("hash rows must be in 1..=65536".into());
     }
-    let mut stmt = Vec::new();
+    use rayon::prelude::*;
+
     let mut seed = blake3::Hasher::new();
     seed.update(b"spliff/hash inputs/v1")
         .update(hash.name().as_bytes());
-    let mut inputs = seed.finalize_xof();
-    let mut blocks = Vec::with_capacity(n);
-    let mut states = Vec::new();
-    for _ in 0..n {
-        match hash {
-            Hash::Sha256 | Hash::Blake3 => {
-                let mut data = [0; 64];
-                inputs.fill(&mut data);
-                let mut b = Block::new(IV, &data, if hash == Hash::Blake3 { 11 } else { 0 });
-                if hash == Hash::Sha256 {
-                    b.words = b.words.map(u32::swap_bytes);
-                }
-                let out = if hash == Hash::Blake3 {
-                    b.blake()
-                } else {
-                    b.sha()
-                };
-                for x in out {
-                    stmt.extend_from_slice(&x.to_le_bytes());
-                }
-                blocks.push(b);
-            }
-            Hash::Simon128 | Hash::Keccak => {
-                let mut bytes = [0; 200];
-                let len = if hash == Hash::Keccak { 200 } else { 16 };
-                inputs.fill(&mut bytes[..len]);
-                let mut words: [u64; 25] =
-                    from_fn(|i| u64::from_le_bytes(bytes[8 * i..8 * i + 8].try_into().unwrap()));
-                states.push(words);
-                if hash == Hash::Keccak {
-                    keccak::f1600(&mut words)
-                } else {
-                    let out = simon([words[0], words[1]]);
-                    words[..2].copy_from_slice(&out);
-                }
-                for x in &words[..len / 8] {
-                    stmt.extend_from_slice(&x.to_le_bytes());
-                }
-            }
-        }
-    }
     let mut w = Witness::new(hash.name(), &[]);
-    if !blocks.is_empty() {
-        compression_table(&mut w, hash, blocks, fast_bool, Some(stmt), chaining)?;
-    } else {
-        permutation_table(&mut w, hash, states, fast_bool, Some(stmt))?;
+    // An absolute byte offset keeps the XOF independent of task order.
+    match hash {
+        Hash::Sha256 | Hash::Blake3 => {
+            let mut stmt = vec![0; n * 32];
+            let blocks = stmt
+                .par_chunks_exact_mut(32)
+                .with_min_len(128)
+                .enumerate()
+                .map_init(
+                    || seed.finalize_xof(),
+                    |inputs, (i, dst)| {
+                        let mut data = [0; 64];
+                        inputs.set_position((i * 64) as u64);
+                        inputs.fill(&mut data);
+                        let mut b = Block::new(IV, &data, if hash == Hash::Blake3 { 11 } else { 0 });
+                        if hash == Hash::Sha256 {
+                            b.words = b.words.map(u32::swap_bytes);
+                        }
+                        let out = if hash == Hash::Blake3 {
+                            b.blake()
+                        } else {
+                            b.sha()
+                        };
+                        for (bytes, x) in dst.chunks_exact_mut(4).zip(out) {
+                            bytes.copy_from_slice(&x.to_le_bytes());
+                        }
+                        b
+                    },
+                )
+                .collect();
+            compression_table(&mut w, hash, blocks, fast_bool, Some(stmt), chaining)?;
+        }
+        Hash::Simon128 | Hash::Keccak => {
+            let len = if hash == Hash::Keccak { 200 } else { 16 };
+            let mut stmt = vec![0; n * len];
+            let states = stmt
+                .par_chunks_exact_mut(len)
+                .with_min_len(128)
+                .enumerate()
+                .map_init(
+                    || seed.finalize_xof(),
+                    |inputs, (i, dst)| {
+                        let mut bytes = [0; 200];
+                        inputs.set_position((i * len) as u64);
+                        inputs.fill(&mut bytes[..len]);
+                        let mut words: [u64; 25] =
+                            from_fn(|i| u64::from_le_bytes(bytes[8 * i..8 * i + 8].try_into().unwrap()));
+                        let input = words;
+                        if hash == Hash::Keccak {
+                            keccak::f1600(&mut words)
+                        } else {
+                            let out = simon([words[0], words[1]]);
+                            words[..2].copy_from_slice(&out);
+                        }
+                        for (bytes, x) in dst.chunks_exact_mut(8).zip(words) {
+                            bytes.copy_from_slice(&x.to_le_bytes());
+                        }
+                        input
+                    },
+                )
+                .collect();
+            permutation_table(&mut w, hash, states, fast_bool, Some(stmt))?;
+        }
     }
     Ok(w)
 }
@@ -287,22 +322,26 @@ fn batch_with(hash: Hash, n: usize, fast_bool: bool, chaining: Chaining) -> Resu
 /// Generate independent one-time keys and sign each byte, LSB first.
 /// Each hash is tied to the message-selected public key in the same row.
 pub(crate) fn lamport(messages: &[u8]) -> Result<Witness> {
-    let n = messages.len() * 8;
-    let mut public = Vec::with_capacity(n * 68);
-    let mut signatures = Vec::with_capacity(n);
-    for &message in messages {
-        for bit in 0..8 {
-            let value = (message >> bit) & 1;
-            let mut pair = [[0u8; 32]; 2];
-            getrandom::fill(pair.as_flattened_mut()).map_err(|_| "Lamport key entropy")?;
-            let pk = pair.map(|secret| blake3::hash(&secret));
+    use zeroize::Zeroizing;
+
+    let n = messages.len().checked_mul(8).ok_or("too many Lamport bits")?;
+    let mut public = Vec::with_capacity(n.checked_mul(68).ok_or("Lamport output too large")?);
+    let mut signatures = Zeroizing::new(vec![[0u8; 64]; n]);
+    // Fill a batch of key pairs at once. Only the selected openings
+    // live as long as the witness stream.
+    let mut pairs = Zeroizing::new([[[0u8; 32]; 2]; 64]);
+    for (batch, openings) in signatures.chunks_mut(64).enumerate() {
+        let keys = &mut pairs[..openings.len()];
+        getrandom::fill(keys.as_flattened_mut().as_flattened_mut())
+            .map_err(|_| "Lamport key entropy")?;
+        for (bit, (opening, pair)) in openings.iter_mut().zip(keys).enumerate() {
+            let value = (messages[batch * 8 + bit / 8] >> (bit % 8)) & 1;
+            let pk = pair.each_ref().map(|secret| blake3::hash(secret));
             public.extend_from_slice(pk[0].as_bytes());
             public.extend_from_slice(pk[1].as_bytes());
             public.extend_from_slice(&u32::from(value).to_le_bytes());
-            let mut opening = [0; 64];
             opening[..32].copy_from_slice(&pair[value as usize]);
             opening[32..].copy_from_slice(pk[value as usize].as_bytes());
-            signatures.push(opening);
         }
     }
     let t = compact::lamport();
@@ -320,6 +359,11 @@ pub(crate) fn lamport(messages: &[u8]) -> Result<Witness> {
 /// chaining value, by links to another row or by pinning a constant.
 pub(crate) fn compressions(w: &mut Witness, hash: Hash, blocks: Vec<Block>) -> Result<()> {
     compression_table(w, hash, blocks, false, None, Chaining::Free)
+}
+
+/// Variable-length BLAKE3 relation with explicit 64-bit chunk counters.
+pub(crate) fn blake3_tree_spec() -> TableSpec {
+    compact::tree(true)
 }
 
 /// Eight weighted rows that equate the chaining value with `value`: row `i`
@@ -382,19 +426,9 @@ fn compression_table(
     if chaining == Chaining::PinnedIv {
         pin_chaining_value(&mut spec, IV)?;
     }
+    let blocks = zeroize::Zeroizing::new(blocks);
     let source = Packed::new(blocks.len(), &spec, move |out| {
-        out.words(fields as usize, |i, j| {
-            let b = &blocks[i];
-            match j {
-                0..8 => b.cv[j],
-                8..24 => b.words[j - 8],
-                24 => b.len,
-                25 => b.flags,
-                26 => b.counter as u32,
-                27 => (b.counter >> 32) as u32,
-                _ => unreachable!(),
-            }
-        });
+        out.words(fields as usize, |i, j| blocks[i].field(j));
     });
     w.with_outputs(spec, source, outputs, 1);
     Ok(())
@@ -460,34 +494,30 @@ fn round_table(
     include_output: bool,
 ) -> Result<()> {
     let (clock, index) = circuit::batch_clock(&mut spec, &mut links, states.len())?;
-    links.regions[0].0 = w.srel.tables.len() as u16;
+    links.regions[0].0 = u16::try_from(w.srel.tables.len())?;
     w.srel.hotwire = Some(links);
     let source = Packed::new(24 * states.len(), &spec, move |out| {
         // Only the leading partial permutation needs a prefix replay.
-        let emit = |out: &mut Planes, after: bool| {
-            let mut state = [0; 25];
-            let mut first = true;
-            out.generated(|i| {
-                if first || i % 24 == 0 {
-                    first = false;
-                    state = states[i / 24];
-                    for j in 0..i % 24 {
-                        circuit::round(&mut state, j);
-                    }
+        let mut state = [0; 25];
+        let mut first = true;
+        let mut next = |i: usize| {
+            if first || i % 24 == 0 {
+                first = false;
+                state = states[i / 24];
+                for j in 0..i % 24 {
+                    circuit::round(&mut state, j);
                 }
-                let input = state;
-                circuit::round(&mut state, i % 24);
-                if after {
-                    state
-                } else {
-                    input
-                }
-            });
+            }
+            let input = state;
+            circuit::round(&mut state, i % 24);
+            (input, state)
         };
-        emit(out, false);
-        out.bits(24, |i| 1 << (i % 24));
+        let selectors = |out: &mut Planes| out.bits(24, |i| 1 << (i % 24));
         if include_output {
-            emit(out, true);
+            out.transitions(selectors, next);
+        } else {
+            out.generated(|i| next(i).0);
+            selectors(out);
         }
         out.pointer(5, |i| i as u64 & 31);
         if index != 0 {
@@ -519,11 +549,11 @@ fn emitted(hash: Hash) -> Result<Option<SrelBundle>> {
 
 fn relation(hash: Hash, fast: bool, public: bool) -> Result<TableSpec> {
     if fast {
-        return Ok(circuit::build(hash, fast, false, public));
+        return Ok(circuit::build(hash, fast, public));
     }
     let mut t = match emitted(hash)? {
         Some(mut bundle) => bundle.tables.remove(0),
-        None if hash == Hash::Simon128 => return Ok(circuit::build(hash, false, false, public)),
+        None if hash == Hash::Simon128 => return Ok(circuit::build(hash, false, public)),
         None => compact::build(hash),
     };
     let (inputs, outputs) = match hash {
@@ -1037,7 +1067,7 @@ fn keccak_stage1_comparison() -> Result<()> {
         let s = w.streams[0].as_ref();
         let start = std::time::Instant::now();
         let state =
-            engine.prove_table_fused(0, t, s, &[0; 32], spliff_core::PrivacyMode::ZkConstantTime);
+            engine.prove_table_fused(0, t, s, &[0; 32], spliff_core::PrivacyMode::default());
         state.telemetry.assert_no_reread_regression();
         eprintln!(
             "{} rows={} wires={} panels={} stage1_ms={:.2}",

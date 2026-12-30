@@ -41,11 +41,16 @@ impl Rows {
             let count = run.grid.eq.len();
             let key = (r.len(), run.start, run.step, count);
             let value = cache.entry(key).or_insert_with(|| {
+                // A singleton has no stride bits. Its unused step can
+                // exceed the whole table, including a zero-bit table.
+                if count == 1 {
+                    return at(r, run.start);
+                }
                 if run.step.is_power_of_two() && run.start < run.step {
                     let lo = run.step.ilog2() as usize;
                     let hi = lo + run.grid.rho.len();
                     return at(&r[..lo], run.start)
-                        .mul(crate::b4_folded::eq_dot(&r[lo..hi], &run.grid.rho, count))
+                        .mul(crate::range::eq_prefix(&r[lo..hi], &run.grid.rho, count))
                         .mul(at(&r[hi..], 0));
                 }
                 F::sum_products(
@@ -65,6 +70,20 @@ pub(super) struct Builder {
     rho: Vec<F>,
     grids: BTreeMap<u16, Arc<Grid>>,
     columns: BTreeMap<(usize, u32, u32), Rows>,
+}
+
+#[cfg(test)]
+#[test]
+fn singleton_stride_uses_only_the_start_row() {
+    let rows = Rows(vec![Run {
+        start: 0,
+        step: 1024,
+        weight: F::ONE,
+        grid: Arc::new(Grid { rho: vec![], eq: vec![F::ONE], mass: F::ONE }),
+    }]);
+    assert_eq!(rows.eval(&[], &mut Cache::new()), F::ONE);
+    let r = point(&mut Transcript::cascade(), b"row", 3);
+    assert_eq!(rows.eval(&r, &mut Cache::new()), at(&r, 0));
 }
 impl Builder {
     pub fn new(links: &[WireLink], tr: &mut Transcript) -> Self {

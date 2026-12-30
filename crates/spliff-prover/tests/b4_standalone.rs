@@ -48,6 +48,46 @@ impl FusedTableEngine for Device {
 }
 
 #[test]
+fn folded_trace_failure_reaches_the_caller() {
+    struct FailingTrace;
+    impl FusedTableEngine for FailingTrace {
+        fn name(&self) -> &'static str {
+            "failing-trace"
+        }
+        fn trace_table(
+            &self,
+            _: &TableSpec,
+            _: &dyn TableInputStream,
+            _: PrivacyMode,
+            _: &mut spliff_prover::stage1::TraceSink<'_>,
+        ) -> Result<(), ProveError> {
+            Err(ProveError::Entropy)
+        }
+        fn prove_table_fused(
+            &self,
+            _: u16,
+            _: &TableSpec,
+            _: &dyn TableInputStream,
+            _: &[u8; 32],
+            _: PrivacyMode,
+        ) -> FoldedTableState {
+            unreachable!()
+        }
+    }
+    let w = batch(Hash::Simon128, 128, false).unwrap();
+    let vk = VerifierKey::from_srel(w.srel.clone());
+    let result = spliff_prover::folded::prove_folded_standalone_with_engine(
+        Some(&FailingTrace),
+        &vk,
+        &w.statement,
+        &w.streams(),
+        PrivacyMode::ZkConstantTime,
+        TerminalProfile::ZeroAbortZk,
+    );
+    assert!(matches!(result, Err(ProveError::Entropy)));
+}
+
+#[test]
 fn b4_standalone_ragged_and_device_dispatch() {
     let w = batch(Hash::Simon128, 1025, false).unwrap();
     let engine = Device {

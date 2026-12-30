@@ -17,9 +17,7 @@ selection off. Use the explicit folded prover to select PM60.
 For a standalone fold the composite asks shared engines in estimated
 cost order. The first engine accepting the layout keeps the trace through
 projection and folding. A Rayon worker can prepare the public PCS key
-during tracing. Only `Unsupported` permits trying another engine. The
-digit range tree has its own device selection after the trace session
-ends. The replay queue and host trace partitioning still apply to their
+during tracing. Only `Unsupported` permits trying another engine. The replay queue and host trace partitioning still apply to their
 respective workloads. See the [RTX 3080 measurements](../../benchmarks/e2e/rtx3080_resident.md).
 
 ## Shared-column openings

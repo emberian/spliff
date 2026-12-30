@@ -9,6 +9,19 @@ use spliff_core::{
     HotwireLinkSpec,
 };
 use std::{path::Path, sync::Arc};
+use zeroize::Zeroizing;
+
+fn read_batch(path: &Path, limit: usize) -> Result<Zeroizing<Vec<u8>>> {
+    use std::io::Read;
+
+    let file = std::fs::File::open(path)?;
+    let mut data = Zeroizing::new(Vec::with_capacity(limit + 1));
+    file.take(limit as u64 + 1).read_to_end(&mut data)?;
+    if data.len() > limit {
+        return Err("signature batch exceeds suite limit".into());
+    }
+    Ok(data)
+}
 
 #[derive(Default)]
 struct Auxiliary {
@@ -20,6 +33,23 @@ struct Auxiliary {
     steps: Vec<Step>,
 }
 
+impl Drop for Auxiliary {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+
+        self.root.zeroize();
+        for (a, b, select) in &mut self.choices {
+            a.zeroize();
+            b.zeroize();
+            select.zeroize();
+        }
+        self.digests.zeroize();
+        self.chains.zeroize();
+        self.steps.zeroize();
+    }
+}
+
+#[derive(zeroize::Zeroize)]
 struct Chain {
     digit: u8,
     start: Node,
@@ -27,6 +57,7 @@ struct Chain {
     clock: usize,
 }
 
+#[derive(zeroize::Zeroize)]
 struct Step {
     chain: u8,
     stage: u8,
@@ -68,10 +99,12 @@ fn node(bytes: &[u8]) -> Node {
 }
 fn pair(rows: &mut Trace, cur: Node, sibling: &[u8], right: bool) -> [u8; 32] {
     let mut b = [0; 32];
-    let (l, r) = b.split_at_mut(16);
-    let (mine, other) = if right { (r, l) } else { (l, r) };
-    mine.copy_from_slice(&cur);
-    other.copy_from_slice(sibling);
+    let mask = 0u8.wrapping_sub(right as u8);
+    for i in 0..16 {
+        let swap = (cur[i] ^ sibling[i]) & mask;
+        b[i] = cur[i] ^ swap;
+        b[16 + i] = sibling[i] ^ swap;
+    }
     rows.aux.choices.push((node(&b), node(&b[16..]), right));
     b
 }
@@ -148,9 +181,11 @@ fn slh(rows: &mut Trace, rec: &[u8]) -> Node {
             let mut a = node(path.next().unwrap());
             for step in 0..15 {
                 let b = hash(rows, layer, tree, 0, leaf, i as u32, step, &a);
-                rows.aux.choices.push((a, b, step >= digit as u32));
-                if step >= digit as u32 {
-                    a = b
+                let active = step >= digit as u32;
+                rows.aux.choices.push((a, b, active));
+                let mask = 0u8.wrapping_sub(active as u8);
+                for (x, y) in a.iter_mut().zip(b) {
+                    *x ^= (*x ^ y) & mask;
                 }
             }
             ends[i] = a;
@@ -964,28 +999,28 @@ pub fn batch(profile: &str, input: Option<&Path>, count: Option<usize>) -> Resul
     if profile == "ml-dsa-44" {
         return ml::batch(input, count.unwrap_or(1024));
     }
-    if !matches!(
-        profile,
-        "slh-dsa-64" | "leanxmss-sha256" | "leanxmss-blake3"
-    ) {
-        return Err("unknown signature suite".into());
-    }
+    let (stride, capacity, _, _) = tree_shape(profile)?;
     let path = input.ok_or("supply --input BATCH or --input DIRECTORY")?;
-    let data = std::fs::read(if path.is_dir() {
+    let path = if path.is_dir() {
         path.join(format!("{profile}.batch"))
     } else {
         path.to_owned()
-    })?;
+    };
+    let data = read_batch(&path, stride * capacity)?;
     tree_batch(profile, &data, count)
 }
 
-fn tree_batch(profile: &str, data: &[u8], count: Option<usize>) -> Result<Witness> {
-    let (stride, capacity, per, hash) = match profile {
+fn tree_shape(profile: &str) -> Result<(usize, usize, usize, Hash)> {
+    Ok(match profile {
         "slh-dsa-64" => (7920, 64, 4352, Hash::Sha256),
         "leanxmss-sha256" => (2468, 1408, 296, Hash::Sha256),
         "leanxmss-blake3" => (2468, 1408, 294, Hash::Blake3),
         _ => return Err("unknown signature suite".into()),
-    };
+    })
+}
+
+fn tree_batch(profile: &str, data: &[u8], count: Option<usize>) -> Result<Witness> {
+    let (stride, capacity, per, hash) = tree_shape(profile)?;
     let n = count.unwrap_or(capacity);
     if n == 0
         || n > capacity
@@ -1005,8 +1040,16 @@ fn tree_batch(profile: &str, data: &[u8], count: Option<usize>) -> Result<Witnes
     }
     let pad = Block::new(IV, &[0; 64], if hash == Hash::Blake3 { 11 } else { 0 });
     let mut rows = vec![pad; n * per];
-    let mut aux: Vec<_> = (0..n).map(|_| Auxiliary::default()).collect();
-    data.par_chunks_exact(stride)
+    let mut aux: Vec<_> = (0..n)
+        .map(|_| Auxiliary {
+            choices: Vec::with_capacity(if slh_profile { 14 * 12 + 7 * (35 * 15 + 9) } else { 32 }),
+            digests: Vec::with_capacity(if slh_profile { 7 } else { 2 }),
+            chains: Vec::with_capacity(if slh_profile { 0 } else { 2 * 58 }),
+            steps: Vec::with_capacity(if slh_profile { 0 } else { 2 * ACTIVE }),
+            ..Auxiliary::default()
+        })
+        .collect();
+    let result = data.par_chunks_exact(stride)
         .zip(rows.par_chunks_exact_mut(per))
         .zip(aux.par_iter_mut())
         .try_for_each(|((rec, rows), aux)| -> Result<()> {
@@ -1026,7 +1069,12 @@ fn tree_batch(profile: &str, data: &[u8], count: Option<usize>) -> Result<Witnes
                 return Err("signature root mismatch".into());
             }
             Ok(())
-        })?;
+        });
+    if let Err(error) = result {
+        use zeroize::Zeroize;
+        rows.zeroize();
+        return Err(error);
+    }
     let mut w = Witness::new(profile, &[]);
     hashes::compressions(&mut w, hash, rows)?;
     link_tree(&mut w, hash, public, aux, slh_profile);
@@ -1464,7 +1512,7 @@ mod tests {
 
     #[test]
     fn direct_mux_bindings() {
-        use spliff_core::{PrivacyMode::ZkConstantTime, SpliffProof};
+        use spliff_core::{PrivacyMode, SpliffProof};
         use spliff_prover::try_prove_relation;
         use spliff_verify::VerifierKey;
 
@@ -1500,7 +1548,7 @@ mod tests {
         let vk = VerifierKey::from_srel(w.srel.clone());
         let cpu = spliff_cpu::CpuEngine::new();
         let prove = |s: &[&dyn TableInputStream]| {
-            try_prove_relation(&cpu, &w.srel, &w.statement, s, ZkConstantTime)
+            try_prove_relation(&cpu, &w.srel, &w.statement, s, PrivacyMode::default())
         };
         let proof = prove(&w.streams()).unwrap();
         assert_eq!(SpliffProof::from_bytes(&proof).unwrap().columns, 1);
@@ -1554,7 +1602,7 @@ mod tests {
             .trace_table(
                 t,
                 stream,
-                spliff_core::PrivacyMode::ZkConstantTime,
+                spliff_core::PrivacyMode::default(),
                 &mut |n, pack, data| {
                     let stride = (width * pack).next_multiple_of(256);
                     for lane in 0..n {

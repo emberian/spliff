@@ -64,8 +64,8 @@ fn aggregate<'a>(
         let key = G1::fixed(f, pk);
         let sum = acc.add(key);
         let next = if selected[i] { sum } else { acc };
-        let mut data = vec![0; 289];
-        let mut writer = vec![0; 37];
+        let mut data = [0; 289];
+        let mut writer = [0; 37];
         let mut r = Row {
             data: &mut writer,
             pos: 0,

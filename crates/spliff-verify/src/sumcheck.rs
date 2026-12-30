@@ -137,7 +137,7 @@ fn transpose_product(mut m: Slot8, x: Slot8) -> Slot8 {
 /// Transpose the Libra evaluation into the *same* short opening as the
 /// witness. The prover cannot choose a correction after the last challenge.
 pub(crate) fn masked_row(
-    mut data: Vec<u64>,
+    data: Vec<u64>,
     point: &[Slot8],
     mix: Slot8,
     endpoints: [(Slot8, Slot8); 2],
@@ -146,54 +146,46 @@ pub(crate) fn masked_row(
 ) -> Option<Vec<Ring60>> {
     let two = p.columns == 2 || p.columns == 4;
     let columns = 1 + usize::from(two);
-    let width = data.len().div_ceil(columns * PM60_D) * PM60_D;
-    data.resize(columns * width, 0);
+    let width = data.len().div_ceil(columns * PM60_D);
     let bank_len = bank_width(p.profile, point.len(), two);
-    let stride = width / PM60_D + bank_len;
-    let mut row = Vec::with_capacity(stride * columns);
+    let stride = width + bank_len;
+    let mut row = vec![[0; PM60_D]; stride * columns];
+    for (ring, src) in data.chunks(PM60_D).enumerate() {
+        row[ring / width * stride + ring % width] = crate::terminal::adjoint_ring(src);
+    }
     for column in 0..columns {
-        let offset = column * width;
-        row.extend(crate::terminal::adjoint(&data[offset..offset + width]));
-        let bank = row.len();
-        row.resize(bank + bank_len, [0; PM60_D]);
-        // Constants are unchanged by the adjoint and occupy coefficient
-        // zero in each slot. Each diagonal and cross term has its own mask.
+        let bank = column * stride + width;
         let start = bank + column * MASK_RINGS + index * LIMBS;
-        let masks = row.get_mut(start..start + LIMBS)?;
-        for (ring, d) in masks.iter_mut().zip(DIGITS) {
+        for (ring, d) in row.get_mut(start..start + LIMBS)?.iter_mut().zip(DIGITS) {
             for a in ring.iter_mut().step_by(8) {
                 *a = d;
             }
         }
     }
-    // Pack only the occupied pad coefficients, in the same order as
-    // the two banks. Do not transform the unused suffix of either bank.
-    let start = columns * MASK_RINGS;
-    let capacity = pad_rings(point.len(), two) * PM60_D;
-    let mut pads = Vec::with_capacity((2 * point.len() + 2) * 8 * LIMBS);
-    let mut add_pad = |weight: Slot8, mix: Slot8| {
-        for k in transpose_product(mix, weight).0 {
-            pads.extend(DIGITS.map(|d| mul60(k, d)));
-        }
-    };
-    let mut scale = pow60(P60.div_ceil(2), point.len().saturating_sub(1) as u64);
-    for &x in point {
-        for w in basis(x) {
-            add_pad(w.scale(scale), mix);
-        }
-        scale = add60(scale, scale);
-    }
-    for (w, m) in endpoints {
-        add_pad(w, m);
-    }
-    if pads.len() > capacity * columns {
+
+    // Two Slot8 projections fill one ring. Transform each pair directly
+    // into the bank, including the last pair of endpoint projections.
+    const _: () = assert!(2 * 8 * LIMBS == PM60_D);
+    let capacity = pad_rings(point.len(), two);
+    if point.len() + 1 > capacity * columns {
         return None;
     }
-    for (column, part) in pads.chunks(capacity).enumerate() {
-        let offset = column * stride + width / PM60_D + start;
-        let rings = crate::terminal::adjoint(part);
-        row[offset..offset + rings.len()].copy_from_slice(&rings);
+    let mut assign = |i: usize, pair: [(Slot8, Slot8); 2]| {
+        let mut coeff = [0; PM60_D];
+        for (dst, (weight, mix)) in coeff.chunks_exact_mut(PM60_D / 2).zip(pair) {
+            for (limbs, k) in dst.chunks_exact_mut(LIMBS).zip(transpose_product(mix, weight).0) {
+                limbs.copy_from_slice(&DIGITS.map(|d| mul60(k, d)));
+            }
+        }
+        let offset = i / capacity * stride + width + columns * MASK_RINGS + i % capacity;
+        row[offset] = crate::terminal::adjoint_ring(&coeff);
+    };
+    let mut scale = pow60(P60.div_ceil(2), point.len().saturating_sub(1) as u64);
+    for (i, &x) in point.iter().enumerate() {
+        assign(i, basis(x).map(|w| (w.scale(scale), mix)));
+        scale = add60(scale, scale);
     }
+    assign(point.len(), endpoints);
     Some(row)
 }
 
@@ -232,7 +224,7 @@ fn project<'a>(
     // power = gamma^stride. Transpose the high factor onto each
     // projection once per block instead of multiplying two Slot8s per row.
     let mut weight = Slot8::ONE;
-    for &hi in top.iter().take((count + stride - 1) >> split) {
+    for &hi in top.iter().take(count.div_ceil(stride)) {
         let weighted_hi = hi.mul(weight);
         let projected = mixes.map(|[l, r, o]| {
             [

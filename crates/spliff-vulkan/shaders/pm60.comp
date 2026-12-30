@@ -8,83 +8,30 @@ layout(std430,binding=1) readonly buffer Trace { uint64_t w[]; };
 layout(push_constant) uniform Params {
     uint base,pitch,wr,k,np,pack,first,sb,cols,spec,dst,mode;
 } p;
-shared uint64_t sh[128];
+#include "forward.glsl"
 // Two-pass frequency-domain PM60 commitment shared across all 12 ranks:
-// mode 0 computes each witness word's 128-point spectrum once;
-// mode 1 accumulates the pointwise dot per rank and inverts to Ring60.
+// Bit 0 selects forward spectrum (0) or dot and inverse (1).
+// Bit 1 enables witness-dependent zero skips.
 void main() {
     uint tid=gl_LocalInvocationID.x;
-    if(p.mode==0u) {
+    bool skip=(p.mode&2u)!=0u;
+    if((p.mode&1u)==0u) {
         uint c=gl_WorkGroupID.x, r=gl_WorkGroupID.y;
         uint u=p.first+r;
-        if(tid<64u) {
-            uint j=512u*p.sb+c, panel=(u/p.k)*p.pack+j/p.wr;
-            uint64_t bits=panel<p.np
-                ? w[p.base/2u+(panel*p.k+u%p.k)*(p.pitch/2u)+j%p.wr]
-                : 0ul;
-            sh[tid]=(bits>>tid)&1ul;
+        // The entire group reads one word, so either every invocation
+        // executes the transform barriers or all write a fresh zero spectrum.
+        uint j=512u*p.sb+c, panel=(u/p.k)*p.pack+j/p.wr;
+        uint64_t bits=panel<p.np
+            ? w[p.base/2u+(panel*p.k+u%p.k)*(p.pitch/2u)+j%p.wr]
+            : 0ul;
+        uint dst=p.spec/2u+(r*p.cols+c)*128u+tid;
+        if(skip && bits==0ul) {
+            a[dst]=0ul;
+            return;
         }
-        barrier();
-        // Stage N = 32 on {0, 1} bits uses a branchless mask instead of mul60.
-        if(tid<32u) {
-            uint64_t x=sh[tid];
-            uint64_t t=FWD[1]&(0ul-sh[tid+32u]);
-            sh[tid]=add60(x,t);
-            sh[tid+32u]=sub60(x,t);
-        }
-        barrier();
-        // Stages N = 16 and N = 8 of the negacyclic ring split.
-        for(uint step=1u;step<3u;step++) {
-            uint n=32u>>step;
-            if(tid<32u) {
-                uint i=tid/n, j=tid&(n-1u);
-                uint base=i*(2u*n)+j;
-                uint64_t x=sh[base];
-                uint64_t t=mul60(sh[base+n],FWD[(1u<<step)+i]);
-                sh[base]=add60(x,t);
-                sh[base+n]=sub60(x,t);
-            }
-            barrier();
-        }
-        // Fused zero-padded duplicate (8 -> 16) and stage N = 4 of the 16-point NTT.
-        uint64_t lo_out=0ul, hi_out=0ul;
-        uint dst_base=0u;
-        if(tid<64u) {
-            uint slot=tid>>3, i=(tid>>2)&1u, j=tid&3u;
-            uint64_t x=sh[(slot<<3)+j];
-            uint64_t y=sh[(slot<<3)+j+4u];
-            uint64_t t=i==0u?y:mul60(y,FWD[1]);
-            lo_out=add60(x,t);
-            hi_out=sub60(x,t);
-            dst_base=(slot<<4)+(i<<3)+j;
-        }
-        barrier();
-        if(tid<64u) {
-            sh[dst_base]=lo_out;
-            sh[dst_base+4u]=hi_out;
-        }
-        barrier();
-        // Stage N = 2 of the 16-point NTT.
-        if(tid<64u) {
-            uint slot=tid>>3, i=(tid>>1)&3u, j=tid&1u;
-            uint base=(slot<<4)+(i<<2)+j;
-            uint64_t x=sh[base], y=sh[base+2u];
-            uint64_t t=i==0u?y:mul60(y,FWD[i]);
-            sh[base]=add60(x,t);
-            sh[base+2u]=sub60(x,t);
-        }
-        barrier();
-        // Stage N = 1 of the 16-point NTT.
-        if(tid<64u) {
-            uint slot=tid>>3, i=tid&7u;
-            uint base=(slot<<4)+(i<<1);
-            uint64_t x=sh[base], y=sh[base+1u];
-            uint64_t t=i==0u?y:mul60(y,FWD[i]);
-            sh[base]=add60(x,t);
-            sh[base+1u]=sub60(x,t);
-        }
-        barrier();
-        a[p.spec/2u+(r*p.cols+c)*128u+tid]=sh[tid];
+        if(tid<64u) sh[tid]=(bits>>tid)&1ul;
+        forwardSpectrum(tid,true);
+        a[dst]=sh[tid];
         sh[tid]=0ul;
         memoryBarrierShared();
         barrier();
@@ -99,7 +46,8 @@ void main() {
         Wide acc=Wide(0ul,0ul);
         uint end=min(chunk+64u,p.cols);
         for(uint c=chunk;c<end;c++) {
-            mac(acc,a[spec_row+c*128u],a[key_row+c*128u]);
+            uint64_t x=a[spec_row+c*128u];
+            if(!skip || x!=0ul) mac(acc,x,a[key_row+c*128u]);
         }
         sum=add60(sum,finish60(acc));
     }

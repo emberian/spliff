@@ -10,6 +10,7 @@ use super::{
     *,
 };
 use crate::{pointer, public_table, Row};
+use rayon::prelude::*;
 use spliff_core::{
     srel::{
         Port as P, SparseRow,
@@ -18,6 +19,7 @@ use spliff_core::{
     HotwireLinkSpec, TableSpec,
 };
 use spliff_verify::VerifierKey;
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug)]
 pub enum Scope {
@@ -28,18 +30,25 @@ pub enum Scope {
 }
 
 impl Scope {
-    fn positions(self, n: usize) -> Result<Vec<(usize, usize)>> {
+    /// Number of public schedule rows for this token count.
+    pub fn schedule_len(self, n: usize) -> Result<usize> {
         if !(1..=128).contains(&n) {
             return Err("invalid request length".into());
         }
+        match self {
+            Self::Routers => Ok(n * LAYERS),
+            Self::Layer { position, layer } if position < n && layer < LAYERS => Ok(1),
+            _ => Err("invalid position or layer".into()),
+        }
+    }
+
+    fn positions(self, n: usize) -> Result<Vec<(usize, usize)>> {
+        self.schedule_len(n)?;
         Ok(match self {
             Self::Routers => (0..n)
                 .flat_map(|p| (0..LAYERS).map(move |l| (p, l)))
                 .collect(),
-            Self::Layer { position, layer } if position < n && layer < LAYERS => {
-                vec![(position, layer)]
-            }
-            _ => return Err("invalid position or layer".into()),
+            Self::Layer { position, layer } => vec![(position, layer)],
         })
     }
 }
@@ -48,7 +57,7 @@ pub fn witness(root: &Path, scope: Scope) -> Result<Witness> {
     let tokens = trace::tokens(root)?;
     let routes = scope
         .positions(tokens.len())?
-        .into_iter()
+        .into_par_iter()
         .map(|(pos, layer)| Capture { root, pos, layer }.route())
         .collect::<Result<Vec<_>>>()?;
     build(root, scope, &tokens, &routes, true)
@@ -66,6 +75,9 @@ pub fn witness(root: &Path, scope: Scope) -> Result<Witness> {
 /// Callers must check that the requested schedule is used and supply the
 /// intended public endpoints to `VerifierKey::verify`.
 pub fn verifier(root: &Path, scope: Scope, tokens: &[u32], ids: &[[u8; 8]]) -> Result<VerifierKey> {
+    if ids.len() != scope.schedule_len(tokens.len())? {
+        return Err("route count".into());
+    }
     let routes: Vec<_> = ids
         .iter()
         .map(|&ids| Route {
@@ -90,15 +102,11 @@ fn pin(links: &mut Vec<WireLink>, p: P, bytes: &[u8]) {
     }
 }
 
-fn pin_bits(links: &mut Vec<WireLink>, p: P, words: &[u64], bits: usize) {
-    let full = bits / 64;
-    for (k, &value) in words[..full].iter().enumerate() {
-        links.push(Pin(P(p.0, p.1, p.2 + 64 * k as u32), 64, value));
-    }
-    let rem = bits % 64;
-    if rem != 0 {
-        let value = words[full] & ((1u64 << rem) - 1);
-        links.push(Pin(P(p.0, p.1, p.2 + 64 * full as u32), rem as u8, value));
+fn pin_bits(links: &mut [WireLink], p: P, words: &[u64], bits: usize) {
+    debug_assert_eq!(links.len(), bits.div_ceil(64));
+    for (k, (link, &value)) in links.iter_mut().zip(words).enumerate() {
+        let len = (bits - 64 * k).min(64);
+        *link = Pin(P(p.0, p.1, p.2 + 64 * k as u32), len as u8, value);
     }
 }
 
@@ -118,7 +126,7 @@ fn build(
     let request_hash = blake3::hash(&request);
     let mut w = Witness::new("unsloth/ud-q4km/v2", &request);
     let mut links = vec![];
-    let mut headers = vec![];
+    let mut headers = Vec::with_capacity(344 * routes.len());
     let multi = routes.len() >= 2;
     for (i, (&(p, l), route)) in positions.iter().zip(routes).enumerate() {
         let mut ids = route.ids;
@@ -126,23 +134,23 @@ fn build(
         if ids.windows(2).any(|pair| pair[0] == pair[1]) {
             return Err("duplicate expert".into());
         }
-        let mut header = Vec::with_capacity(344);
+        let start = headers.len();
         for x in [tokens[p], p as u32, l as u32, tokens.len() as u32] {
-            header.extend(x.to_le_bytes());
+            headers.extend(x.to_le_bytes());
         }
-        header.extend(route.ids);
-        header.extend(request_hash.as_bytes());
+        headers.extend(route.ids);
+        headers.extend(request_hash.as_bytes());
         for id in route.ids.map(usize::from).into_iter().chain([SHARED]) {
-            header.extend(key.leaf(l, id));
+            headers.extend(key.leaf(l, id));
         }
+        let header = &headers[start..];
         if multi {
             pin(&mut links, P(0, i as u32, 2), &header[..12]);
             pin(&mut links, P(0, i as u32, 2 + 16 * 8), &header[16..24]);
             pin(&mut links, P(0, i as u32, 2 + 56 * 8), &header[56..]);
         } else {
-            pin(&mut links, P(0, i as u32, 2), &header);
+            pin(&mut links, P(0, i as u32, 2), header);
         }
-        headers.extend(header);
     }
     if multi {
         let count = routes.len() as u16;
@@ -174,7 +182,7 @@ fn build(
     w.output_table(spec, routes.len(), Some(headers), 1, move |i, r| {
         r.pointer(i as u64, bits)
     });
-    router(&mut w, routes, &mut links);
+    router(&mut w, routes, &mut links, live);
     if let Scope::Layer { position, layer } = scope {
         let model = Model::open(root)?;
         let c = Capture {
@@ -182,6 +190,7 @@ fn build(
             pos: position,
             layer,
         };
+        let activations = live.then(|| c.inputs()).transpose()?;
         let mut by_kind: BTreeMap<Kind, Vec<Matrix>> = BTreeMap::new();
         for slot in 0..=ACTIVE {
             let id = if slot == ACTIVE {
@@ -192,14 +201,14 @@ fn build(
             for proj in 0..3 {
                 let (kind, raw) = key.read(&model, layer, id, proj)?;
                 let inputs = if proj == 2 { 512 } else { 2048 };
-                let x = if live {
-                    let blocks = c.inputs(slot, proj == 2)?;
+                let x = if let Some(activations) = &activations {
+                    let blocks = activations.get(slot, proj == 2);
                     if blocks.len() != inputs / kind.layout().0 {
                         return Err("activation block count disagrees with weight kind".into());
                     }
-                    blocks
+                    Arc::clone(blocks)
                 } else {
-                    vec![]
+                    Arc::default()
                 };
                 let source = if proj == 2 { slot + 1 } else { 0 };
                 by_kind.entry(kind).or_default().push(Matrix {
@@ -265,7 +274,7 @@ impl Equation {
     }
 }
 
-fn router(w: &mut Witness, routes: &[Route], links: &mut Vec<WireLink>) {
+fn router(w: &mut Witness, routes: &[Route], links: &mut Vec<WireLink>, live: bool) {
     // Public scores, stable index suffixes and strictness. Fixed copies
     // connect every comparator to the original 256 public score words.
     const N: usize = EXPERTS + ACTIVE - 1;
@@ -285,8 +294,9 @@ fn router(w: &mut Witness, routes: &[Route], links: &mut Vec<WireLink>) {
     gap.word(82, 1, -1, 0);
     gap.word(158, 38, -1, 0);
     gap.check(&mut spec);
-    let mut public = Vec::new();
-    let mut hints = Vec::new();
+    let rows = if live { routes.len() * N } else { 0 };
+    let mut public = Vec::with_capacity(12 * rows);
+    let mut hints = Vec::with_capacity(rows);
     for (n, r) in routes.iter().enumerate() {
         let pivot = r.ids[7];
         let source = |id: u8| {
@@ -312,7 +322,12 @@ fn router(w: &mut Witness, routes: &[Route], links: &mut Vec<WireLink>) {
                 if source(id) != dst {
                     links.push(Copy(source(id), dst, 32));
                 }
-                public.extend(r.scores[id as usize].to_le_bytes());
+                if live {
+                    public.extend(r.scores[id as usize].to_le_bytes());
+                }
+            }
+            if !live {
+                continue;
             }
             public.extend(suffix);
             let key = |i: u8| (u64::from(r.scores[i as usize]) << 8) + u64::from(!i);
@@ -324,6 +339,10 @@ fn router(w: &mut Witness, routes: &[Route], links: &mut Vec<WireLink>) {
             ));
         }
     }
+    if !live {
+        w.srel.tables.push(spec);
+        return;
+    }
     w.output_table(spec, hints.len(), Some(public), 1, move |i, r| {
         let (a, b, m) = hints[i];
         r.put(a.into(), 30);
@@ -334,7 +353,7 @@ fn router(w: &mut Witness, routes: &[Route], links: &mut Vec<WireLink>) {
 
 struct Matrix {
     raw: Vec<u8>,
-    x: Vec<Activation>,
+    x: Arc<[Activation]>,
     source: usize,
     inputs: usize,
 }
@@ -657,10 +676,10 @@ fn projections(
         .map(|m| m.raw.len() / size / group)
         .sum::<usize>();
     let row_words = width.div_ceil(64);
-    let mut values = Vec::with_capacity(if live { rows * public / 8 } else { 0 });
-    let mut data = Vec::with_capacity(if live { rows * row_words } else { 0 });
+    let mut values = vec![0; if live { rows * public / 8 } else { 0 }];
+    let mut data = vec![0; if live { rows * row_words } else { 0 }];
     let mut row = 0u32;
-    let mut blocks = Vec::with_capacity(group);
+    links.reserve(rows * total_coeff.div_ceil(64) + matrices.len() * 128);
     for matrix in matrices {
         let parts = matrix.inputs / n;
         let ch_outputs = matrix.raw.len() / size / parts;
@@ -713,101 +732,123 @@ fn projections(
                 ));
             }
         }
-        for first in (0..ch_outputs).step_by(group) {
-            for part in 0..parts {
-                blocks.clear();
-                for j in 0..group {
-                    let at = ((first + j) * parts + part) * size;
-                    blocks.push(Block::decode(kind, &matrix.raw[at..at + size]));
+        // Each task owns one consecutive row of pins and, for a live trace,
+        // its matching output and hint slices. Keep channel-major row order.
+        let count = groups * parts;
+        let pin_count = total_coeff.div_ceil(64);
+        let first_pin = links.len();
+        links.resize(first_pin + count * pin_count, Pin(P(table, 0, 0), 1, 0));
+        let pins = links[first_pin..].par_chunks_exact_mut(pin_count);
+        let encode = |blocks: &mut Vec<Block>,
+                      idx: usize,
+                      pins: &mut [WireLink],
+                      out: &mut [u8],
+                      hints: &mut [u64]| {
+            let first = idx / parts * group;
+            let part = idx % parts;
+            blocks.clear();
+            for j in 0..group {
+                let at = ((first + j) * parts + part) * size;
+                blocks.push(Block::decode(kind, &matrix.raw[at..at + size]));
+            }
+            let mut coeff_words = [0u64; 140];
+            debug_assert!(total_coeff.div_ceil(64) <= coeff_words.len());
+            let mut coeff_row = Row {
+                data: &mut coeff_words,
+                pos: 0,
+            };
+            for block in blocks.iter() {
+                for &q in &block.q[..n] {
+                    coeff_row.put(u64::from(q), shape.q_bits);
                 }
-                let mut coeff_words = [0u64; 140];
-                debug_assert!(total_coeff.div_ceil(64) <= coeff_words.len());
-                let mut coeff_row = Row {
-                    data: &mut coeff_words,
-                    pos: 0,
-                };
-                for block in &blocks {
-                    for &q in &block.q[..n] {
-                        coeff_row.put(u64::from(q), shape.q_bits);
+                for &sc in &block.scales[..shape.groups] {
+                    coeff_row.put(u64::from(sc), shape.scale_bits);
+                }
+                if shape.has_min {
+                    for &m in &block.min {
+                        coeff_row.put(u64::from(m), 6);
                     }
-                    for &sc in &block.scales[..shape.groups] {
-                        coeff_row.put(u64::from(sc), shape.scale_bits);
+                }
+                if shape.w_sum_bits > 0 {
+                    let w_sum: i32 = block.w[..n].iter().map(|&v| i32::from(v)).sum();
+                    coeff_row.put((w_sum + shape.w_sum_bias) as u64, shape.w_sum_bits);
+                }
+            }
+            debug_assert_eq!(coeff_row.pos, total_coeff);
+            pin_bits(
+                pins,
+                P(table, base_row + idx as u32, coeff_base),
+                &coeff_words,
+                total_coeff,
+            );
+            if let Some(a) = matrix.x.get(part) {
+                for (block, out) in blocks.iter().zip(out.chunks_exact_mut(outputs / 8)) {
+                    let [acc, min] = block.dot(a);
+                    out[..4].copy_from_slice(&acc.to_le_bytes());
+                    if shape.has_min {
+                        out[4..].copy_from_slice(&min.to_le_bytes());
+                    }
+                }
+                let mut r = Row { data: hints, pos: 0 };
+                for &bytes in a.x.as_chunks::<8>().0 {
+                    r.put(u64::from_le_bytes(bytes.map(|v| v as u8 ^ 128)), 64);
+                }
+                let start = x_hint_bits / 64;
+                r.data[start..start + pin_count].copy_from_slice(&coeff_words[..pin_count]);
+                r.pos += total_coeff;
+                for block in blocks.iter() {
+                    for (&q, &bx) in block.q[..n].iter().zip(&a.x) {
+                        r.put(u64::from(q) * u64::from(bx as u8 ^ 128), shape.q_bits + 8);
+                    }
+                    for g in 0..shape.groups {
+                        let sc = u64::from(block.scales[g]);
+                        let lo = g * shape.sub_len;
+                        let hi = lo + shape.sub_len;
+                        let u: u64 = block.q[lo..hi]
+                            .iter()
+                            .zip(&a.x[lo..hi])
+                            .map(|(&q, &bx)| u64::from(q) * u64::from(bx as u8 ^ 128))
+                            .sum();
+                        r.put(u, shape.u_bits);
+                        r.put(sc * u, shape.scale_bits + shape.u_bits);
+                        if shape.r_bits > 0 {
+                            let rb: u64 = a.x[lo..hi]
+                                .iter()
+                                .map(|&bx| u64::from(bx as u8 ^ 128))
+                                .sum();
+                            r.put(rb, shape.r_bits);
+                            r.put(sc * rb, shape.scale_bits + shape.r_bits);
+                        }
                     }
                     if shape.has_min {
-                        for &m in &block.min {
-                            coeff_row.put(u64::from(m), 6);
+                        for (&m, chunk) in block.min.iter().zip(a.x.chunks_exact(32)) {
+                            let s: u64 = chunk.iter().map(|&v| u64::from(v as u8 ^ 128)).sum();
+                            r.put(s, 13);
+                            r.put(s * u64::from(m), 19);
                         }
-                    }
-                    if shape.w_sum_bits > 0 {
-                        let w_sum: i32 = block.w[..n].iter().map(|&v| i32::from(v)).sum();
-                        coeff_row.put((w_sum + shape.w_sum_bias) as u64, shape.w_sum_bits);
                     }
                 }
-                debug_assert_eq!(coeff_row.pos, total_coeff);
-                pin_bits(links, P(table, row, coeff_base), &coeff_words, total_coeff);
-                if let Some(a) = matrix.x.get(part) {
-                    for block in &blocks {
-                        let [acc, min] = block.dot(a);
-                        values.extend(acc.to_le_bytes());
-                        if shape.has_min {
-                            values.extend(min.to_le_bytes());
-                        }
-                    }
-                    let start_word = data.len();
-                    data.resize(start_word + row_words, 0);
-                    let mut r = Row {
-                        data: &mut data[start_word..start_word + row_words],
-                        pos: 0,
-                    };
-                    for &v in &a.x {
-                        r.put(u64::from(v as u8 ^ 128), 8);
-                    }
-                    let full = total_coeff / 64;
-                    let rem = total_coeff % 64;
-                    for &word in &coeff_words[..full] {
-                        r.put(word, 64);
-                    }
-                    if rem != 0 {
-                        r.put(coeff_words[full] & ((1u64 << rem) - 1), rem);
-                    }
-                    debug_assert_eq!(r.pos, x_hint_bits + total_coeff);
-                    for block in &blocks {
-                        for (&q, &bx) in block.q[..n].iter().zip(&a.x) {
-                            r.put(u64::from(q) * u64::from(bx as u8 ^ 128), shape.q_bits + 8);
-                        }
-                        for g in 0..shape.groups {
-                            let sc = u64::from(block.scales[g]);
-                            let lo = g * shape.sub_len;
-                            let hi = lo + shape.sub_len;
-                            let u: u64 = block.q[lo..hi]
-                                .iter()
-                                .zip(&a.x[lo..hi])
-                                .map(|(&q, &bx)| u64::from(q) * u64::from(bx as u8 ^ 128))
-                                .sum();
-                            r.put(u, shape.u_bits);
-                            r.put(sc * u, shape.scale_bits + shape.u_bits);
-                            if shape.r_bits > 0 {
-                                let rb: u64 = a.x[lo..hi]
-                                    .iter()
-                                    .map(|&bx| u64::from(bx as u8 ^ 128))
-                                    .sum();
-                                r.put(rb, shape.r_bits);
-                                r.put(sc * rb, shape.scale_bits + shape.r_bits);
-                            }
-                        }
-                        if shape.has_min {
-                            for (&m, chunk) in block.min.iter().zip(a.x.chunks_exact(32)) {
-                                let s: u64 = chunk.iter().map(|&v| u64::from(v as u8 ^ 128)).sum();
-                                r.put(s, 13);
-                                r.put(s * u64::from(m), 19);
-                            }
-                        }
-                    }
-                    debug_assert_eq!(r.pos, width);
-                }
-                row += 1;
+                debug_assert_eq!(r.pos, width);
             }
+        };
+        let scratch = || Vec::with_capacity(group);
+        if live {
+            let start = row as usize;
+            let end = start + count;
+            let outputs = &mut values[start * (public / 8)..end * (public / 8)];
+            let hints = &mut data[start * row_words..end * row_words];
+            pins.zip_eq(outputs.par_chunks_exact_mut(public / 8))
+                .zip_eq(hints.par_chunks_exact_mut(row_words))
+                .enumerate()
+                .for_each_init(scratch, |blocks, (i, ((pins, out), hints))| {
+                    encode(blocks, i, pins, out, hints)
+                });
+        } else {
+            pins.enumerate().for_each_init(scratch, |blocks, (i, pins)| {
+                encode(blocks, i, pins, &mut [], &mut [])
+            });
         }
+        row += count as u32;
     }
     assert_eq!(row as usize, rows);
     if !live {
@@ -873,7 +914,7 @@ mod tests {
             };
             let m = Matrix {
                 raw,
-                x: vec![a],
+                x: Arc::from([a]),
                 source: 0,
                 inputs: n,
             };
@@ -951,7 +992,7 @@ mod tests {
                 };
                 mats.push(Matrix {
                     raw,
-                    x,
+                    x: x.into(),
                     source,
                     inputs: parts * n,
                 });
@@ -1041,6 +1082,7 @@ mod tests {
                 scores: [0; 256],
             }],
             &mut vec![],
+            true,
         );
         let t = &w.srel.tables[0];
         for i in 0..263 {

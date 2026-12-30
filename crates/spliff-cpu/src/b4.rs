@@ -1,7 +1,7 @@
 //! Radix-2 negacyclic transforms. The SIMD dimension is the column,
 //! so even the last stage has full vectors and needs no lane shuffles.
 use super::Isa;
-use spliff_core::{field::B4_RANK as R, B4Ring, B4_N as N};
+use spliff_core::{field::B4_RANK as R, B4Ring, PrivacyMode, B4_N as N};
 #[cfg(target_arch = "aarch64")]
 use std::arch::aarch64::*;
 #[cfg(target_arch = "x86_64")]
@@ -57,9 +57,21 @@ impl Plan {
             ranks,
         }
     }
+    #[cfg(test)]
     pub(super) fn commit(&self, isa: Isa, w: &[u32], stride: usize, active: &[u32]) -> Vec<B4Ring> {
+        self.commit_with_privacy(isa, w, stride, active, PrivacyMode::default())
+    }
+
+    pub(super) fn commit_with_privacy(
+        &self,
+        isa: Isa,
+        w: &[u32],
+        stride: usize,
+        active: &[u32],
+        privacy: PrivacyMode,
+    ) -> Vec<B4Ring> {
         let mut out = Vec::new();
-        self.commit_into(isa, w, stride, active, &mut out);
+        self.commit_into(isa, w, stride, active, &mut out, privacy);
         out
     }
 
@@ -70,6 +82,7 @@ impl Plan {
         stride: usize,
         active: &[u32],
         out: &mut Vec<B4Ring>,
+        privacy: PrivacyMode,
     ) {
         let slots = self.ranks * N;
         assert!(stride > 0 && stride.is_multiple_of(8) && w.len().is_multiple_of(stride));
@@ -78,15 +91,15 @@ impl Plan {
             .all(|&r| (r as usize) < stride / 8 && (r as usize) < self.key.len() / (2 * slots)));
         out.resize(w.len() / stride * self.ranks, B4Ring::default());
         match isa {
-            Isa::Scalar => scalar(self, w, stride, active, out),
+            Isa::Scalar => scalar(self, w, stride, active, out, privacy),
             #[cfg(target_arch = "aarch64")]
-            Isa::Neon => unsafe { neon(self, w, stride, active, out) },
+            Isa::Neon => unsafe { neon(self, w, stride, active, out, privacy) },
             #[cfg(target_arch = "x86_64")]
-            Isa::Zen => unsafe { zen(self, w, stride, active, out) },
+            Isa::Zen => unsafe { zen(self, w, stride, active, out, privacy) },
             #[cfg(target_arch = "x86_64")]
-            Isa::Avx2 => unsafe { avx2(self, w, stride, active, out) },
+            Isa::Avx2 => unsafe { avx2(self, w, stride, active, out, privacy) },
             #[cfg(target_arch = "x86_64")]
-            Isa::Alder => unsafe { alder(self, w, stride, active, out) },
+            Isa::Alder => unsafe { alder(self, w, stride, active, out, privacy) },
         }
     }
 }
@@ -105,7 +118,7 @@ macro_rules! by_word {
 }
 
 macro_rules! transform {
-    ($plan:ident,$w:ident,$stride:ident,$active:ident,$out:ident,
+    ($plan:ident,$w:ident,$stride:ident,$active:ident,$out:ident,$privacy:ident,
      $lanes:literal,$ty:ty,$empty:expr,$unpack:expr,$select:expr,
      $store:expr,$splat:expr,$add:expr,$sub:expr,$mul:expr $(, $mac:expr)?) => {{
         let unpack = $unpack;
@@ -132,7 +145,9 @@ macro_rules! transform {
         let mut masks = [$empty; N];
         let mut x: [$ty; N] = [zero; N];
         for first in (0..cols).step_by($lanes) {
-            acc.fill(zero);
+            if first != 0 {
+                acc.fill(zero);
+            }
             let count = (cols - first).min($lanes);
             for &ring in $active {
                 let r = ring as usize;
@@ -142,6 +157,11 @@ macro_rules! transform {
                     let start = (first + l.min(count - 1)) * $stride + r * 8;
                     $w[start..].first_chunk().unwrap()
                 });
+                if $privacy == PrivacyMode::ZkStructuralZeroSkip
+                    && columns.iter().all(|c| **c == [0; 8])
+                {
+                    continue;
+                }
                 unpack(columns, &mut masks);
                 for (prime, modulus) in P.into_iter().enumerate() {
                     let p = splat(modulus);
@@ -200,17 +220,31 @@ macro_rules! transform {
                 }
             }
         }
+        if $privacy == PrivacyMode::ZkConstantTime {
+            crate::wipe(&mut acc);
+        } else {
+            // resize must initialize the next batch even on a reused worker.
+            acc.clear();
+        }
         ACC.set(acc);
     }};
 }
 
-fn scalar(plan: &Plan, w: &[u32], stride: usize, active: &[u32], out: &mut [B4Ring]) {
+fn scalar(
+    plan: &Plan,
+    w: &[u32],
+    stride: usize,
+    active: &[u32],
+    out: &mut [B4Ring],
+    privacy: PrivacyMode,
+) {
     transform!(
         plan,
         w,
         stride,
         active,
         out,
+        privacy,
         1,
         u32,
         0u32,
@@ -236,7 +270,14 @@ fn scalar(plan: &Plan, w: &[u32], stride: usize, active: &[u32], out: &mut [B4Ri
 
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
-unsafe fn neon(plan: &Plan, w: &[u32], stride: usize, active: &[u32], out: &mut [B4Ring]) {
+unsafe fn neon(
+    plan: &Plan,
+    w: &[u32],
+    stride: usize,
+    active: &[u32],
+    out: &mut [B4Ring],
+    privacy: PrivacyMode,
+) {
     let red = |a, p| vminq_u32(a, vsubq_u32(a, p));
     transform!(
         plan,
@@ -244,6 +285,7 @@ unsafe fn neon(plan: &Plan, w: &[u32], stride: usize, active: &[u32], out: &mut 
         stride,
         active,
         out,
+        privacy,
         4,
         uint32x4_t,
         vdupq_n_u32(0),
@@ -276,7 +318,7 @@ unsafe fn neon(plan: &Plan, w: &[u32], stride: usize, active: &[u32], out: &mut 
 
 #[cfg(target_arch = "x86_64")]
 macro_rules! transform_256 {
-    ($plan:ident, $w:ident, $stride:ident, $active:ident, $out:ident, $unpack:expr) => {{
+    ($plan:ident, $w:ident, $stride:ident, $active:ident, $out:ident, $privacy:ident, $unpack:expr) => {{
         let red = |a, p| _mm256_min_epu32(a, _mm256_sub_epi32(a, p));
         transform!(
             $plan,
@@ -284,6 +326,7 @@ macro_rules! transform_256 {
             $stride,
             $active,
             $out,
+            $privacy,
             8,
             __m256i,
             _mm256_setzero_si256(),
@@ -307,13 +350,21 @@ macro_rules! transform_256 {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn avx2(plan: &Plan, w: &[u32], stride: usize, active: &[u32], out: &mut [B4Ring]) {
+unsafe fn avx2(
+    plan: &Plan,
+    w: &[u32],
+    stride: usize,
+    active: &[u32],
+    out: &mut [B4Ring],
+    privacy: PrivacyMode,
+) {
     transform_256!(
         plan,
         w,
         stride,
         active,
         out,
+        privacy,
         |words: [u32; 8], dst: &mut [__m256i; 32]| {
             let mut x = _mm256_loadu_si256(words.as_ptr().cast());
             for mask in dst.iter_mut().rev() {
@@ -325,8 +376,15 @@ unsafe fn avx2(plan: &Plan, w: &[u32], stride: usize, active: &[u32], out: &mut 
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,gfni,bmi2")]
-unsafe fn alder(plan: &Plan, w: &[u32], stride: usize, active: &[u32], out: &mut [B4Ring]) {
+#[target_feature(enable = "avx2,gfni")]
+unsafe fn alder(
+    plan: &Plan,
+    w: &[u32],
+    stride: usize,
+    active: &[u32],
+    out: &mut [B4Ring],
+    privacy: PrivacyMode,
+) {
     // Eight identical matrix rows broadcast one bit to all bits in a
     // byte. Each shuffle then expands one of the four masks per lane.
     let indices =
@@ -337,6 +395,7 @@ unsafe fn alder(plan: &Plan, w: &[u32], stride: usize, active: &[u32], out: &mut
         stride,
         active,
         out,
+        privacy,
         |words: [u32; 8], dst: &mut [__m256i; 32]| {
             let x = _mm256_loadu_si256(words.as_ptr().cast());
             let mut bit = _mm256_set1_epi8(1);
@@ -394,7 +453,15 @@ unsafe fn zen_masks(columns: [&[u32; 8]; 8], dst: &mut [__mmask8; N]) {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,avx512f,avx512ifma,gfni")]
-unsafe fn zen(plan: &Plan, w: &[u32], stride: usize, active: &[u32], out: &mut [B4Ring]) {
+unsafe fn zen(
+    plan: &Plan,
+    w: &[u32],
+    stride: usize,
+    active: &[u32],
+    out: &mut [B4Ring],
+    privacy: PrivacyMode,
+) {
+    assert!(active.len() <= crate::panel::MAX_WIDTH / N);
     let zero = _mm512_setzero_si512();
     let red = |a, p| _mm512_min_epu64(a, _mm512_sub_epi64(a, p));
     // high52(a * (shoup32 << 20)) = high32(a * shoup32).
@@ -412,14 +479,21 @@ unsafe fn zen(plan: &Plan, w: &[u32], stride: usize, active: &[u32], out: &mut [
         stride,
         active,
         out,
+        privacy,
         8,
         __m512i,
         0u8,
         zen_masks,
         |mask, t| _mm512_maskz_mov_epi64(mask, t),
         |a, modulus: u32| {
-            let x = std::mem::transmute::<__m512i, [u64; 8]>(a);
-            x.map(|v| ((v & ((1u64 << 52) - 1)) % modulus as u64) as u32)
+            // For x < 2^52, multiplying by floor(2^52 / p) gives a
+            // quotient at most one low. The product q*p fits in 52 bits.
+            let x = _mm512_and_si512(a, _mm512_set1_epi64((1 << 52) - 1));
+            let p = _mm512_set1_epi64(i64::from(modulus));
+            let reciprocal = _mm512_set1_epi64((1i64 << 52) / i64::from(modulus));
+            let q = _mm512_madd52hi_epu64(zero, x, reciprocal);
+            let r = _mm512_sub_epi64(x, _mm512_madd52lo_epu64(zero, q, p));
+            std::mem::transmute::<__m256i, [u32; 8]>(_mm512_cvtepi64_epi32(red(r, p)))
         },
         |x: u32| _mm512_set1_epi64(x as i64),
         |a, b, p| red(_mm512_add_epi64(a, b), p),
@@ -432,8 +506,65 @@ unsafe fn zen(plan: &Plan, w: &[u32], stride: usize, active: &[u32], out: &mut [
     );
 }
 
-/// Decode the bit stream once. A segment never crosses a key ring.
-/// Addresses depend only on the descriptor, including in the last column.
+// Count over the original selector interval, before any device splits it
+// into shorter descriptors. Padding may have weight zero.
+pub(super) fn selector_weight<const BITS: usize>(
+    start: usize,
+    len: usize,
+    word: impl Fn(usize) -> u64,
+) -> usize {
+    let end = start + len;
+    let mut count = 0;
+    for i in start / BITS..end.div_ceil(BITS) {
+        let lo = start.saturating_sub(i * BITS);
+        let hi = (end - i * BITS).min(BITS);
+        let mask = (u64::MAX << lo) & (u64::MAX >> (64 - hi));
+        count += (word(i) & mask).count_ones() as usize;
+    }
+    count
+}
+
+/// Check complete selectors in packed columns before binding a panel.
+/// With a live row count, require one bit per live row and zero in padding.
+/// Without one, a column may be padding and at most one bit may be set.
+pub fn check_selectors(
+    spec: &spliff_core::TableSpec,
+    w: &[u32],
+    stride: usize,
+    pack: usize,
+    live_rows: Option<usize>,
+) {
+    if spec.onehot_chunks.is_empty() {
+        return;
+    }
+    let width = spec.num_wires as usize;
+    assert!(pack > 0 && stride > 0 && w.len().is_multiple_of(stride));
+    assert!(width.checked_mul(pack).is_some_and(|n| n.div_ceil(32) <= stride));
+    if let Some(rows) = live_rows {
+        assert!(rows.div_ceil(pack) <= w.len() / stride);
+    }
+    for chunk in &spec.onehot_chunks {
+        let base = chunk.base_wire as usize;
+        let len = 1usize
+            .checked_shl(chunk.log_width.into())
+            .expect("selector width");
+        assert!(base < width && len <= width - base, "selector outside row");
+        let mut valid = true;
+        for (col, line) in w.chunks_exact(stride).enumerate() {
+            for row in 0..pack {
+                let n = selector_weight::<32>(row * width + base, len, |i| u64::from(line[i]));
+                valid &= match live_rows {
+                    Some(rows) => n == usize::from(col * pack + row < rows),
+                    None => n <= 1,
+                };
+            }
+        }
+        assert!(valid, "invalid one-hot selector");
+    }
+}
+
+/// Decode dense words and ring-local indices for sparse projection.
+/// Each plan segment may have at most one selected bit per column.
 #[derive(Default)]
 pub struct Selectors {
     pub dense: Vec<u32>,
@@ -445,41 +576,25 @@ impl Selectors {
         if hot.chunks.is_empty() {
             return None;
         }
-        let mut selectors = Self::default();
-        selectors.decode(w, hot, &mut Vec::new());
-        Some(selectors)
-    }
-
-    pub(super) fn decode(
-        &mut self,
-        w: &[u32],
-        hot: &spliff_core::b4::OneHotPlan,
-        counts: &mut Vec<u32>,
-    ) {
         let stride = hot.mask.len();
-        self.dense.clear();
-        self.dense.extend_from_slice(w);
-        for line in self.dense.chunks_exact_mut(stride) {
+        assert!(stride > 0 && w.len().is_multiple_of(stride));
+        let mut dense = w.to_vec();
+        for line in dense.chunks_exact_mut(stride) {
             for (x, m) in line.iter_mut().zip(&hot.mask) {
                 *x &= !m;
             }
         }
-        let mut segments = 0;
-        counts.resize(w.len() / stride, 0);
+        let mut indices = Vec::with_capacity(hot.chunks.len());
+        let mut counts = zeroize::Zeroizing::new(vec![0u32; w.len() / stride]);
         for &[start, len] in &hot.chunks {
-            let end = (start + len) as usize;
+            let end = start.checked_add(len).expect("selector range") as usize;
+            assert!(end.div_ceil(32) <= stride);
             let mut first = start as usize;
             counts.fill(0);
             while first < end {
                 let ring = first / 256;
                 let last = end.min(256 * (ring + 1));
-                if segments == self.indices.len() {
-                    self.indices.push((ring, Vec::new()));
-                }
-                let (id, pos) = &mut self.indices[segments];
-                *id = ring;
-                pos.resize(counts.len(), 0);
-                segments += 1;
+                let mut pos = vec![0u16; counts.len()];
                 for (c, line) in w.chunks_exact(stride).enumerate() {
                     let (mut n, mut bit) = (0, 0u16);
                     for j in first / 32..last.div_ceil(32) {
@@ -493,40 +608,31 @@ impl Selectors {
                     counts[c] += n;
                     pos[c] = bit | (u16::from(n == 0) << 8);
                 }
+                indices.push((ring, pos));
                 first = last;
             }
-            assert!(counts.iter().all(|&n| n <= 1), "multi-hot selector");
+            assert!(counts.iter().fold(0, |acc, &n| acc | n) <= 1, "multi-hot selector");
         }
-        self.indices.truncate(segments);
+        Some(Self { dense, indices })
     }
 
     /// J is stored as signed bit planes. Gather the selected sign with
     /// fixed word loads and register shifts, skipping fully covered words.
     pub fn project(&self, masks: &[u32], hot: &spliff_core::b4::OneHotPlan) -> Vec<i32> {
-        let mut y = Vec::new();
-        self.project_into(masks, hot, &mut Vec::new(), &mut y);
-        y
-    }
-
-    pub(super) fn project_into(
-        &self,
-        masks: &[u32],
-        hot: &spliff_core::b4::OneHotPlan,
-        live: &mut Vec<usize>,
-        y: &mut Vec<i32>,
-    ) {
         let stride = hot.mask.len();
+        assert!(stride > 0 && masks.len().is_multiple_of(2 * stride));
+        assert!(self.dense.len().is_multiple_of(stride));
         let cols = self.dense.len() / stride;
         let rows = masks.len() / (2 * stride);
-        y.clear();
-        y.resize(rows * cols, 0);
-        live.clear();
-        live.extend(
-            hot.mask
-                .iter()
-                .enumerate()
-                .filter_map(|(i, &m)| (m != u32::MAX).then_some(i)),
-        );
+        if cols == 0 {
+            return Vec::new();
+        }
+        let mut y = vec![0; rows.checked_mul(cols).expect("projection size")];
+        let live: Vec<_> = hot.mask
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &m)| (m != u32::MAX).then_some(i))
+            .collect();
         for (i, out) in y.chunks_exact_mut(cols).enumerate() {
             let pos = &masks[i * stride..];
             let neg = &masks[(i + rows) * stride..];
@@ -549,6 +655,7 @@ impl Selectors {
                 }
             }
         }
+        y
     }
 }
 
@@ -584,7 +691,7 @@ impl Plan {
                 .iter()
                 .any(|&m| m != u32::MAX)
         }));
-        self.commit_into(isa, &sel.dense, stride, rings, out);
+        self.commit_into(isa, &sel.dense, stride, rings, out, PrivacyMode::default());
         let slots = self.ranks * N;
         for (ring, ids) in &sel.indices {
             for (col, &b) in out.chunks_exact_mut(self.ranks).zip(ids) {

@@ -22,6 +22,7 @@ pub(super) struct Journal {
     initial: [u16; 1024],
     state: [u16; 1024],
     rows: Vec<[u16; 4]>,
+    stack: Vec<u32>,
 }
 
 fn fixed(links: &mut Vec<WireLink>, Port(t, r, w): Port, bytes: &[u8]) {
@@ -44,17 +45,19 @@ impl Journal {
             initial,
             state: [0; 1024],
             rows: vec![],
+            stack: Vec::new(),
         };
         // Twist starts at zero. The first pass loads the starting lattice,
         // authenticated via SHA-256 against the public bank_pre_lattice digest.
         for i in 0..32u32 {
             fixed(&mut j.links, Port(j.hash + 1, i, 514), &[0; 64]);
         }
-        j.apply([0; 1024], initial);
+        j.apply(&[0; 1024], &initial);
         j
     }
 
-    fn apply(&mut self, neg: [u16; 1024], pos: [u16; 1024]) {
+    fn apply(&mut self, neg: &[u16; 1024], pos: &[u16; 1024]) {
+        self.rows.reserve(1024);
         for i in 0..1024 {
             let old = self.state[i];
             let next = old.wrapping_sub(neg[i]).wrapping_add(pos[i]);
@@ -74,6 +77,7 @@ impl Journal {
         wire: u32,
     ) -> Result<()> {
         let first = u32::try_from(self.rows.len() / 32)?;
+        first.checked_add(31).ok_or("too many lattice rows")?;
         let dest = |i| Port(self.hash + 1, first + i, wire);
         if span.is_empty() {
             for i in 0..32 {
@@ -81,9 +85,13 @@ impl Journal {
             }
             return Ok(());
         }
-        let root = u32::try_from(span.end - 32)?;
+        if span.len() < 32 || span.end > blocks.len() {
+            return Err("invalid XOF block range".into());
+        }
+        let root = u32::try_from(span.end - 1)? - 31;
         let p = |r, w| Port(self.hash, r, w);
-        let mut stack = vec![];
+        let stack = &mut self.stack;
+        stack.clear();
         // The final 32 key bytes span at most two leaf blocks.
         let mut tail = [None; 2];
         for index in span {
@@ -131,7 +139,7 @@ impl Journal {
                 self.links.push(Copy(p(r, 2), dest(r - root), 512));
             }
         }
-        if stack != [root] {
+        if stack.as_slice() != [root] {
             return Err("malformed XOF tree".into());
         }
         let mut end = key.len();
@@ -156,8 +164,8 @@ impl Journal {
         before: Range<usize>,
         after: Range<usize>,
         key: &Digest,
-        neg: [u16; 1024],
-        pos: [u16; 1024],
+        neg: &[u16; 1024],
+        pos: &[u16; 1024],
     ) -> Result<()> {
         self.image(blocks, before, key, 514)?;
         self.image(blocks, after, key, 1026)?;
@@ -172,17 +180,7 @@ impl Journal {
         let mut xof = hashes::xof_block();
         xof.name = "bank_xof".into();
         w.packed(xof, blocks.len(), move |out| {
-            out.words(28, |i, j| {
-                let b = &blocks[i];
-                match j {
-                    0..8 => b.cv[j],
-                    8..24 => b.words[j - 8],
-                    24 => b.len,
-                    25 => b.flags,
-                    26 => b.counter as u32,
-                    _ => (b.counter >> 32) as u32,
-                }
-            })
+            out.words(28, |i, j| blocks[i].field(j))
         });
         let mut spec = table("lt_hash_delta", ADDR - 2 + 10);
         delta(&mut spec, [2, 514, 1026, 1538], 2050);
@@ -228,14 +226,9 @@ impl Journal {
         }
         // Bind the starting lattice in rows 0..32 of lt_hash_delta to its
         // public SHA-256 digest in bank_pre_lattice instead of pinning it in the key.
-        let pre_bytes: Vec<u8> = self
-            .initial
-            .iter()
-            .copied()
-            .flat_map(u16::to_le_bytes)
-            .collect();
-        let mut sha = Vec::new();
-        let digest = sha_chain(&mut sha, IV, 0, &[&pre_bytes]);
+        let pre_bytes = self.initial.map(u16::to_le_bytes);
+        let mut sha = Vec::with_capacity(33);
+        let digest = sha_chain(&mut sha, IV, 0, &[pre_bytes.as_flattened()]);
         let mut pre_spec = public_table("bank_pre_lattice", 256, 256);
         for i in 0..8u32 {
             let mut terms = Vec::with_capacity(64);

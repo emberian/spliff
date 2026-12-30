@@ -106,6 +106,7 @@ def standalone(e, stmt, x, rows, trials, proof_trials):
     stats = fn.lower(*args).compile().memory_analysis()
     columns_bytes = stats.temp_size_in_bytes + stats.argument_size_in_bytes + stats.output_size_in_bytes
     shared_k = len(stages["z"][1][1])
+    tensor_rows = len(stages["tensor"][1][1][0])
     scheme = "b4" if stages["columns"][1][1] is not None else "pm60"
     stages.clear()
     samples = []
@@ -120,7 +121,7 @@ def standalone(e, stmt, x, rows, trials, proof_trials):
         verify, columns = result.split()
         samples.append((ms, float(verify), len(wire)))
         print("Verified", rows, samples[-1], flush=True)
-    return dict(scheme=scheme, proof_k=shared_k, columns=int(columns),
+    return dict(scheme=scheme, proof_k=shared_k, tensor_rows=tensor_rows, columns=int(columns),
                 standalone_first_mib=mib(columns_bytes),
                 standalone_columns_ms=times["columns"], tensor_bin1_ms=times["tensor"],
                 standalone_z_ms=times["z"], prove_ms=median(s[0] for s in samples),

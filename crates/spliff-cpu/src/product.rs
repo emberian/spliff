@@ -46,7 +46,7 @@ pub(super) fn signed_counts_into(
     );
     let (m, n) = (diff.len() / stride, b.len() / stride);
     assert_eq!(bias.len(), m);
-    out.resize(m * n, 0);
+    out.resize(m.checked_mul(n).expect("projection size"), 0);
     if m == 0 || n == 0 {
         return;
     }
@@ -85,7 +85,7 @@ pub(super) fn signed_counts_into(
 pub(super) fn counts_into(isa: Isa, a: &[u32], b: &[u32], stride: usize, out: &mut Vec<i32>) {
     assert!(stride > 0 && a.len().is_multiple_of(stride) && b.len().is_multiple_of(stride));
     let (m, n) = (a.len() / stride, b.len() / stride);
-    out.resize(m * n, 0);
+    out.resize(m.checked_mul(n).expect("product size"), 0);
     match isa {
         #[cfg(target_arch = "x86_64")]
         Isa::Zen => unsafe { zen(a, b, stride, out) },
@@ -547,18 +547,19 @@ pub(super) fn fold(isa: Isa, w: &[u32], stride: usize, alpha: &[i8]) -> Vec<i32>
 }
 
 pub(super) fn fold_into(isa: Isa, w: &[u32], stride: usize, alpha: &[i8], z: &mut Vec<i32>) {
-    assert_eq!(w.len(), stride * alpha.len());
-    z.resize(stride * 32, 0);
+    assert!(stride != 0 && alpha.len() <= i32::MAX as usize / 128);
+    assert_eq!(Some(w.len()), stride.checked_mul(alpha.len()));
+    z.resize(stride.checked_mul(32).expect("fold size"), 0);
     // Wider accelerator panels still use the bounded SIMD weight scratch.
     if alpha.len() > crate::panel::K {
         z.fill(0);
-        let mut part = Vec::new();
+        let mut part = zeroize::Zeroizing::new(Vec::new());
         for (cols, weights) in w
             .chunks(stride * crate::panel::K)
             .zip(alpha.chunks(crate::panel::K))
         {
             fold_into(isa, cols, stride, weights, &mut part);
-            for (dst, &v) in z.iter_mut().zip(&part) {
+            for (dst, &v) in z.iter_mut().zip(part.iter()) {
                 *dst += v;
             }
         }
@@ -573,9 +574,9 @@ pub(super) fn fold_into(isa: Isa, w: &[u32], stride: usize, alpha: &[i8], z: &mu
         Isa::Alder => unsafe { fold_alder(w, stride, alpha, z) },
         #[cfg(target_arch = "aarch64")]
         Isa::Neon if Isa::dotprod() => unsafe { fold_neon_dotprod(w, stride, alpha, z) },
-        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-        Isa::Neon => unsafe { crate::accelerate::fold_neon(w, stride, alpha, z) },
-        _ => {
+        #[cfg(target_arch = "aarch64")]
+        Isa::Neon => unsafe { fold_neon_widen(w, stride, alpha, z) },
+        Isa::Scalar => {
             z.fill(0);
             for (x, &a) in w.chunks_exact(stride).zip(alpha) {
                 for (chunk, &bits) in z.chunks_exact_mut(32).zip(x) {
@@ -617,6 +618,18 @@ fn fold_groups<'a>(
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon,dotprod")]
 unsafe fn fold_neon_dotprod(w: &[u32], stride: usize, a: &[i8], z: &mut [i32]) {
+    fold_neon_grouped::<true>(w, stride, a, z);
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn fold_neon_widen(w: &[u32], stride: usize, a: &[i8], z: &mut [i32]) {
+    fold_neon_grouped::<false>(w, stride, a, z);
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn fold_neon_grouped<const DOT: bool>(w: &[u32], stride: usize, a: &[i8], z: &mut [i32]) {
     let mut storage = [([w.as_ptr(); 4], 0); crate::panel::K.div_ceil(4)];
     let groups = fold_groups(w, stride, a, &mut storage);
     let order = vld1q_u8([0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15].as_ptr());
@@ -624,14 +637,21 @@ unsafe fn fold_neon_dotprod(w: &[u32], stride: usize, a: &[i8], z: &mut [i32]) {
         let mut sums = [vdupq_n_s32(0); 8];
         for &(columns, weights) in groups {
             // One load per column. TBL groups corresponding bytes from
-            // four columns so each SDOT lane uses all four coefficients.
+            // four columns so each lane uses all four coefficients.
             let x = columns.map(|p| (*p.add(word)).to_le());
             let bytes = vqtbl1q_u8(vreinterpretq_u8_u32(vld1q_u32(x.as_ptr())), order);
             let coeff = vreinterpretq_s8_s32(vdupq_n_s32(weights));
             for (i, sum) in sums.iter_mut().enumerate() {
                 let plane = vshlq_u8(bytes, vdupq_n_s8(-(i as i8)));
                 let bits = vreinterpretq_s8_u8(vandq_u8(plane, vdupq_n_u8(1)));
-                *sum = vdotq_s32(*sum, bits, coeff);
+                *sum = if DOT {
+                    vdotq_s32(*sum, bits, coeff)
+                } else {
+                    let lo = vmull_s8(vget_low_s8(bits), vget_low_s8(coeff));
+                    let hi = vmull_high_s8(bits, coeff);
+                    let dots = vpaddq_s32(vpaddlq_s16(lo), vpaddlq_s16(hi));
+                    vaddq_s32(*sum, dots)
+                };
             }
         }
         // sums[i] contains bits i, i+8, i+16 and i+24.
@@ -773,6 +793,12 @@ fn packed_product_tiles_and_byte_overflow_boundary() {
             let (a, b) = data.split_at(7 * stride);
             let weights: Vec<_> = (0..33).map(|i| (128 + 121 * i) as i8).collect();
             let expected = fold(Isa::Scalar, b, stride, &weights);
+            #[cfg(target_arch = "aarch64")]
+            if variants.contains(&Isa::Neon) {
+                let mut plain = vec![0; expected.len()];
+                unsafe { fold_neon_widen(b, stride, &weights, &mut plain) };
+                assert_eq!(plain, expected);
+            }
             for &v in &variants {
                 assert!(
                     fold(v, b, stride, &weights) == expected,

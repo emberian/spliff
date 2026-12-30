@@ -7,7 +7,7 @@ use spliff_apps::{
 use spliff_core::{PrivacyMode, PROOF_MAGIC};
 use spliff_cpu::CpuEngine;
 use spliff_ffi::fleet::Fleet;
-use spliff_prover::{cascade, FusedTableEngine};
+use spliff_prover::{cascade, replay_seed, FusedTableEngine};
 use spliff_verify::VerifierKey;
 use std::time::Instant;
 
@@ -29,12 +29,9 @@ fn main() -> Result<()> {
         return Err("expected one compression table".into());
     };
     let spec = &w.srel.tables[0];
-    let mut h = blake3::Hasher::new_keyed(&vk.vk_digest);
-    h.update(blake3::hash(&w.statement).as_bytes())
-        .update(&0u32.to_le_bytes());
-    let seed = h.finalize();
+    let seed = replay_seed(&vk.vk_digest, blake3::hash(&w.statement).as_bytes(), 0);
     let run = |e: &dyn FusedTableEngine| {
-        e.prove_table_fused(0, spec, input, seed.as_bytes(), PrivacyMode::ZkConstantTime)
+        e.prove_table_fused(0, spec, input, &seed, PrivacyMode::default())
     };
     let reference = run(&CpuEngine::new());
     let digest = blake3::Hash::from(reference.panel_commitments_digest);
@@ -64,7 +61,10 @@ fn main() -> Result<()> {
             assert_eq!(state.folded_b4_cm, reference.folded_b4_cm);
             assert_eq!(state.folded_z, reference.folded_z);
             state.telemetry.assert_no_reread_regression();
-            assert!(proof.starts_with(PROOF_MAGIC) && proof.len() < 42000);
+            assert!(
+                proof.starts_with(PROOF_MAGIC)
+                    && proof.len() < spliff_core::wire::direct_size_limit(1)
+            );
             assert!(vk.verify_folded(&w.statement, &proof, &binding));
             assert!(!vk.verify_folded(&changed, &proof, &binding));
             let pos = proof.len() / 2;
@@ -82,20 +82,18 @@ fn main() -> Result<()> {
         }
     }
     fn median(t: &mut [f64]) -> f64 {
-        t.sort_by(f64::total_cmp);
+        t.sort_unstable_by(f64::total_cmp);
         (t[(t.len() - 1) / 2] + t[t.len() / 2]) * 0.5
     }
+    let totals = times.map(|mut t| median(&mut t));
     for i in 0..2 {
         println!(
             "median engine={} stage1_ms={:.3} total_ms={:.3}",
             names[i],
             median(&mut stages[i]),
-            median(&mut times[i])
+            totals[i]
         );
     }
-    println!(
-        "warm prover speedup={:.4}x",
-        median(&mut times[0]) / median(&mut times[1])
-    );
+    println!("warm prover speedup={:.4}x", totals[0] / totals[1]);
     Ok(())
 }

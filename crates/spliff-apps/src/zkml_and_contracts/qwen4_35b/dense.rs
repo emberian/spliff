@@ -58,7 +58,7 @@ impl Dense {
                 .ok_or("dense projection")?;
             let width = m.width as usize;
             let channels = m.rows as usize;
-            let (weights, x, y, x_salt, y_salt) = match &mut src {
+            let matrix = match &mut src {
                 Some((root, trace, _)) => {
                     let path = root.join("weights").join(&name);
                     if path.metadata()?.len() != (channels * width) as u64 {
@@ -78,31 +78,11 @@ impl Dense {
                         m.products + (4 * spec.position * channels) as u64,
                         4 * channels,
                     )?;
-                    for (row, out) in weights.chunks_exact(width).zip(y.chunks_exact(4)) {
-                        if dot8(row, &x).to_le_bytes() != out {
-                            return Err("dense product disagrees with checkpoint".into());
-                        }
-                    }
-                    (weights, x, y, fresh_salt()?, fresh_salt()?)
+                    Mat::checked(weights, x, y, 1)?
                 }
-                None => (
-                    vec![0; width * channels],
-                    vec![128; width],
-                    vec![0; channels * 4],
-                    [0; 32],
-                    [0; 32],
-                ),
+                None => Mat::shape(width, channels, 1),
             };
-            matrices.push((
-                offset,
-                Mat {
-                    weights,
-                    x,
-                    y,
-                    x_salt,
-                    y_salt,
-                },
-            ));
+            matrices.push((offset, matrix));
         }
         Ok(Some(Self {
             material,

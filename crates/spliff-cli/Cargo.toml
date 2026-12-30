@@ -24,6 +24,7 @@ blake3 = { workspace = true, features = ["std"] }
 serde = "1"
 serde_json = { version = "1", features = ["float_roundtrip"] }
 toml_edit = "0.22"
+zeroize = "1"
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 spliff-metal = { workspace = true }

@@ -1,4 +1,4 @@
-//! Shared deterministic input and measurement protocol for the two examples.
+//! Deterministic input and measurement protocol for fused table engines.
 use spliff_core::{srel::SparseRow, BitSliceOp::*, PrivacyMode, TableSpec};
 use spliff_prover::{FusedTableEngine, TableInputStream};
 use std::time::Instant;
@@ -10,6 +10,9 @@ impl TableInputStream for Counter {
         self.0
     }
     fn fill_batch(&self, start: u64, count: usize, _: &mut [u32], h: &mut [u32]) {
+        if count == 0 {
+            return;
+        }
         // [plane number, absolute block index] addresses are independent
         // of the host backend's vector length or request order.
         for (plane, dst) in h.chunks_exact_mut(count.div_ceil(32)).enumerate() {
@@ -23,13 +26,25 @@ impl TableInputStream for Counter {
                     for j in 0..4 {
                         dst[cursor / 32 + j] = (block >> (32 * j)) as u32;
                     }
-                } else {
-                    for j in 0..len {
-                        let i = cursor + j;
-                        dst[i / 32] |= (((block >> (offset + j)) & 1) as u32) << (i % 32);
-                    }
+                    cursor += 128;
+                    base += 1;
+                    continue;
                 }
-                cursor += len;
+                let mut bits = block >> offset;
+                let mut remaining = len;
+                while remaining != 0 {
+                    let shift = cursor % 32;
+                    let take = (32 - shift).min(remaining);
+                    let part = (bits as u32) & (u32::MAX >> (32 - take));
+                    if shift == 0 {
+                        dst[cursor / 32] = part;
+                    } else {
+                        dst[cursor / 32] |= part << shift;
+                    }
+                    bits >>= take;
+                    remaining -= take;
+                    cursor += take;
+                }
                 base += 1;
             }
         }
@@ -74,7 +89,7 @@ pub fn run(engine: &dyn FusedTableEngine) {
 
     let spec = table();
     let input = Counter(rows);
-    let run = || engine.prove_table_fused(0, &spec, &input, &[79; 32], PrivacyMode::ZkConstantTime);
+    let run = || engine.prove_table_fused(0, &spec, &input, &[79; 32], PrivacyMode::default());
     let expected = run();
     let t = expected.telemetry;
     assert!(t.estimated_dram_bytes_moved <= 2 * t.total_witness_bits.div_ceil(8));

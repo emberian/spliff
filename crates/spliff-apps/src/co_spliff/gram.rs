@@ -21,6 +21,7 @@
 //! that the committed shares open to counts in `[0, n]`, and no protection
 //! against a party that deviates from the protocol.
 use super::*;
+use rayon::prelude::*;
 use spliff_core::Transcript;
 use spliff_verify::links::fold::{alpha, Row, TAU};
 
@@ -39,6 +40,12 @@ impl GramShare {
     }
 }
 
+impl Drop for GramShare {
+    fn drop(&mut self) {
+        self.columns.zeroize();
+    }
+}
+
 /// Input owner only. Takes one byte per bit, sends two LE u32 arrays per
 /// recipient. The online fold itself never receives a clear matrix.
 pub fn share_matrix(bits: &[u8]) -> Result<Three<GramShare>> {
@@ -46,21 +53,16 @@ pub fn share_matrix(bits: &[u8]) -> Result<Three<GramShare>> {
         return Err("non-binary Gram input".into());
     }
     let n = bits.len();
-    let mut random = vec![0; 8 * n];
+    let count = n.checked_mul(3).ok_or("Gram size overflow")?;
+    std::alloc::Layout::array::<u32>(count)?;
+    let mut random = Zeroizing::new(vec![0; 8 * n]);
     entropy(&mut random)?;
-    let mut shares: Vec<_> = random
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .copied()
-        .map(u32::from_le_bytes)
-        .collect();
+    let mut shares = Zeroizing::new(Vec::<u32>::with_capacity(count));
+    shares.extend(words(&random));
+    drop(random);
     for (i, &v) in bits.iter().enumerate() {
-        shares.push(
-            u32::from(v)
-                .wrapping_sub(shares[i])
-                .wrapping_sub(shares[n + i]),
-        );
+        let other = shares[i].wrapping_add(shares[n + i]);
+        shares.push(u32::from(v).wrapping_sub(other));
     }
     Ok(array::from_fn(|p| {
         GramShare::new(array::from_fn(|h| {
@@ -72,12 +74,11 @@ pub fn share_matrix(bits: &[u8]) -> Result<Three<GramShare>> {
 
 fn product(a: &[u32], b: &[u32], c: &[u32], d: &[u32]) -> u32 {
     let mut sum = 0u32;
-    for j in 0..a.len() {
-        let own = a[j].wrapping_mul(c[j]);
-        let cross = a[j]
-            .wrapping_mul(d[j])
-            .wrapping_add(b[j].wrapping_mul(c[j]));
-        sum = sum.wrapping_add(own).wrapping_add(cross);
+    for ((&a, &b), (&c, &d)) in a.iter().zip(b).zip(c.iter().zip(d)) {
+        let term = a
+            .wrapping_mul(c.wrapping_add(d))
+            .wrapping_add(b.wrapping_mul(c));
+        sum = sum.wrapping_add(term);
     }
     sum
 }
@@ -98,16 +99,29 @@ impl GramShare {
     /// the diagonal: its local term plus the zero-sum edge mask.
     fn triangle(&self, n: usize, k: usize, [left, right]: &Pair<Vec<u8>>) -> Vec<u32> {
         let [a, b] = &self.columns;
-        let mut masks = words(left).zip(words(right));
-        let mut out = Vec::with_capacity(k * (k + 1) / 2);
+        let len = k * (k + 1) / 2;
+        let mut out = vec![0; len];
+        let mut rest = out.as_mut_slice();
+        let mut rows = Vec::with_capacity(k);
         for i in 0..k {
+            let (row, tail) = rest.split_at_mut(k - i);
+            rows.push(row);
+            rest = tail;
+        }
+        let fill = |(i, row): (usize, &mut [u32])| {
+            let offset = 4 * (len - row.len() * (row.len() + 1) / 2);
+            let masks = words(&left[offset..]).zip(words(&right[offset..]));
             let ai = &a[i * n..(i + 1) * n];
             let bi = &b[i * n..(i + 1) * n];
-            for j in i..k {
+            for (j, (dst, (m, r))) in (i..k).zip(row.iter_mut().zip(masks)) {
                 let v = product(ai, bi, &a[j * n..(j + 1) * n], &b[j * n..(j + 1) * n]);
-                let (m, r) = masks.next().unwrap();
-                out.push(v.wrapping_add(m).wrapping_sub(r));
+                *dst = v.wrapping_add(m).wrapping_sub(r);
             }
+        };
+        if n.saturating_mul(len) >= 65536 && k > 1 {
+            rows.into_par_iter().enumerate().for_each(fill);
+        } else {
+            rows.into_iter().enumerate().for_each(fill);
         }
         out
     }
@@ -149,7 +163,7 @@ fn difference(
     [left, right]: &Pair<Vec<u8>>,
 ) -> Vec<u8> {
     // M = G_p alpha from the symmetric extension of the triangle.
-    let mut m = vec![[0u32; TAU]; k];
+    let mut m = Zeroizing::new(vec![[0u32; TAU]; k]);
     let mut g = share.iter();
     for a in 0..k {
         for b in a..k {
@@ -167,7 +181,7 @@ fn difference(
     for s in 0..TAU {
         for t in s..TAU {
             let mut v = 0u32;
-            for (row, image) in coins.iter().zip(&m) {
+            for (row, image) in coins.iter().zip(m.iter()) {
                 v = v.wrapping_add((row[s] as u32).wrapping_mul(image[t]));
             }
             for (x, y) in own.iter().zip(next) {
@@ -224,14 +238,17 @@ fn fold_with(
         return Err("invalid Gram dimensions".into());
     }
     let mut traffic = Traffic {
-        owner_bytes: 24 * size,
+        owner_bytes: size.checked_mul(24).ok_or("Gram traffic overflow")?,
         ..Default::default()
     };
     let mut parties = PartyState::setup(&mut traffic.setup)?;
     let len = k * (k + 1) / 2;
     let mut gram_shares = parties
         .each_mut()
-        .map(|p| inputs[p.id].triangle(n, k, &p.random(4 * len)));
+        .map(|p| {
+            let masks = Zeroizing::new(p.random(4 * len));
+            inputs[p.id].triangle(n, k, &masks)
+        });
     let mut nonces = [[0; 32]; 3];
     entropy(nonces.as_flattened_mut())?;
     let commitments = array::from_fn(|p| commitment(p, n, k, &nonces[p], &gram_shares[p]));
@@ -244,7 +261,7 @@ fn fold_with(
     after_commit(&mut gram_shares);
     let shares = inputs.map(|p| p.fold(n, &alpha));
     let packets = parties.each_mut().map(|p| {
-        let masks = p.random(4 * CHECKS);
+        let masks = Zeroizing::new(p.random(4 * CHECKS));
         difference(k, &alpha, &gram_shares[p.id], &shares[p.id], &masks)
     });
     let [a, b, c] = traffic.proof.broadcast(packets);

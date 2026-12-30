@@ -56,7 +56,7 @@ impl LedgerHash<'_> {
     fn chain(&self, start: usize, n: usize) {
         self.c.pin(
             Port(self.t, start as u32, 258),
-            &IV.map(u32::to_le_bytes).concat(),
+            IV.map(u32::to_le_bytes).as_flattened(),
         );
         let blocks = (n + 9).div_ceil(64);
         for j in 1..blocks {
@@ -66,10 +66,11 @@ impl LedgerHash<'_> {
                 256,
             );
         }
-        let mut pad = vec![0; 64 * blocks - n - 8];
+        let mut pad = [0; 72];
+        let len = 64 * blocks - n;
         pad[0] = 128;
-        pad.extend((8 * n as u64).to_be_bytes());
-        self.pin(start, n, &pad);
+        pad[len - 8..len].copy_from_slice(&(8 * n as u64).to_be_bytes());
+        self.pin(start, n, &pad[..len]);
     }
     fn node(&self, row: usize, left: Option<usize>, right: Option<usize>) {
         self.chain(row, NODE.len() + 40);
@@ -84,24 +85,19 @@ impl LedgerHash<'_> {
         end + 1 - LEAF_BLOCKS - DEPTH * 2
     }
     fn slot(&self, slot: u64, leaders: &[Leader]) -> usize {
+        let mut header = [0; 21];
+        header[0] = 0x96;
+        header[1..9].copy_from_slice(&slot.to_le_bytes());
+        header[13..15].copy_from_slice(&50093u16.to_le_bytes());
+        header[19..].copy_from_slice(&1u16.to_le_bytes());
         for (k, leader) in leaders.iter().enumerate() {
+            header[15..19].copy_from_slice(&((32 * k) as u32).to_le_bytes());
             for (j, &end) in leader.sha_rows.iter().enumerate() {
                 let start = self.leaf(end);
                 self.chain(start, LEAF.len() + 1019);
                 self.pin(start, 0, LEAF);
-                self.pin(
-                    start,
-                    LEAF.len(),
-                    &[
-                        &[0x96][..],
-                        &slot.to_le_bytes(),
-                        &((32 * k + j) as u32).to_le_bytes(),
-                        &50093u16.to_le_bytes(),
-                        &((32 * k) as u32).to_le_bytes(),
-                        &1u16.to_le_bytes(),
-                    ]
-                    .concat(),
-                );
+                header[9..13].copy_from_slice(&((32 * k + j) as u32).to_le_bytes());
+                self.pin(start, LEAF.len(), &header);
                 if k != 0 {
                     self.copy_digest(
                         leaders[k - 1].sha_rows[0],

@@ -187,20 +187,10 @@ pub(super) struct Image {
 
 pub(super) fn image(blocks: usize) -> Result<Image> {
     let bits = blocks.next_power_of_two().ilog2().max(2) as u8;
-    let mut t = table("rv64im_block", 0);
-    t.public_ties = 25 * 32;
-    t.num_wires += t.public_ties;
-    let private = t.num_wires;
     // The last 12 hints are the dynamic LWU result. The Shout port
     // constrains the entire limb to the indexed word from this binary.
-    t.num_hints = 12 * 32 + CAP_BITS;
-    for hint_idx in 0..t.num_hints {
-        t.forward_schedule.push(BitSliceOp::Hint {
-            dst: t.num_wires,
-            hint_idx,
-        });
-        t.num_wires += 1;
-    }
+    let mut t = public_table("rv64im_block", 25 * 32, 12 * 32 + CAP_BITS);
+    let private = 2 + t.public_ties;
     let height = 2 + 24 * 32;
     // Public height supplies both the Shout address and Hotwire clock
     // without additional hints. Use two binary chunks for the low digit.
@@ -224,11 +214,10 @@ pub(super) fn image(blocks: usize) -> Result<Image> {
         (height + u32::from(bits)..height + 32).map(|i| (i, 1)),
     );
     let mut ram = HashMap::new();
-    for (i, chunk) in CODE.chunks_exact(8).enumerate() {
-        ram.insert(
-            START + 8 * i as u64,
-            constant(u64::from_le_bytes(chunk.try_into().unwrap())),
-        );
+    for (i, chunk) in CODE.chunks(8).enumerate() {
+        let mut cell = [0; 8];
+        cell[..chunk.len()].copy_from_slice(chunk);
+        ram.insert(START + 8 * i as u64, constant(u64::from_le_bytes(cell)));
     }
     for i in 0..21 {
         let base = match i {
@@ -251,19 +240,19 @@ pub(super) fn image(blocks: usize) -> Result<Image> {
         gates: vec![],
     };
     loop {
-        let i = pc.checked_sub(START).ok_or("bad instruction address")? as usize;
+        let i = usize::try_from(pc.checked_sub(START).ok_or("bad instruction address")?)?;
         if i % 4 != 0 || pcs.len() >= 100_000 {
             return Err("invalid guest control flow".into());
         }
         let inst = u32::from_le_bytes(
-            CODE.get(i..i + 4)
+            CODE.get(i..).and_then(|tail| tail.get(..4))
                 .ok_or("fetch outside image")?
                 .try_into()?,
         );
         if inst == 0x73 {
             break;
         }
-        pcs.push((i / 4) as u16);
+        pcs.push(u16::try_from(i / 4)?);
         let Decoded {
             op,
             rd,
@@ -328,11 +317,13 @@ pub(super) fn image(blocks: usize) -> Result<Image> {
                     }
                     base[2..4].fill(0);
                     let addr = literal(base).ok_or("dynamic ROM base")?;
-                    let offset = addr.checked_sub(START).ok_or("ROM outside image")? as usize;
+                    let offset = usize::try_from(addr.checked_sub(START).ok_or("ROM outside image")?)?;
                     if offset % 16 != 0 {
                         return Err("misaligned ROM".into());
                     }
-                    let data = CODE.get(offset..offset + 16).ok_or("ROM outside image")?;
+                    let data = CODE.get(offset..)
+                        .and_then(|tail| tail.get(..16))
+                        .ok_or("ROM outside image")?;
                     let col: Vec<_> = data
                         .chunks_exact(4)
                         .map(|b| u32::from_le_bytes(b.try_into().unwrap()) as i64)

@@ -1,5 +1,6 @@
-import sys; sys.path[:] = [p for p in sys.path if p not in ("", ".")]
-# Private child of Xdna2. Only slot numbers cross the pipes.
+import sys
+sys.path[:] = [p for p in sys.path if p not in ("", ".")]
+# Private child of Xdna2. Only control bytes cross the pipes.
 import mmap
 import os
 
@@ -10,7 +11,9 @@ import numpy as np
 from aie import iron
 try:
     from iron.operators.gemm import GEMM, Precision
-except ModuleNotFoundError:
+except ModuleNotFoundError as error:
+    if error.name not in ("iron", "iron.operators", "iron.operators.gemm"):
+        raise
     from aie.iron.operators.gemm import GEMM, Precision
 
 n, depth = map(int, sys.argv[2:])
@@ -42,6 +45,16 @@ if np.any(z.numpy()):
     raise RuntimeError("XDNA zero tile failed")
 os.write(ack, b"R")
 while token := os.read(0, 1):
+    if token == b"S":
+        # Both tile results have been consumed before this command.
+        for slot in slots:
+            for view in slot:
+                view.fill(0)
+        for tensor in (x, y, z):
+            with tensor.overwrite() as dst:
+                dst.fill(0)
+        os.write(ack, token)
+        continue
     a, b, c = slots[token[0]]
     with x.overwrite() as dst:
         np.copyto(dst, a)

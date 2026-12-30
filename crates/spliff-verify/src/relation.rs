@@ -53,9 +53,9 @@ impl Form {
     pub fn eval(&self, x: &[i64]) -> u64 {
         let mut v = self.constant;
         if let Some((i, k)) = self.first {
-            v = add60(v, mul60(k, x[i].rem_euclid(P60 as i64) as u64));
+            v = add60(v, mul60(k, signed60(x[i].into())));
             for &(j, kj) in &self.rest {
-                v = add60(v, mul60(kj, x[j].rem_euclid(P60 as i64) as u64));
+                v = add60(v, mul60(kj, signed60(x[j].into())));
             }
         }
         v
@@ -139,6 +139,9 @@ pub fn check_app_statement(
     public_bits: usize,
     stmt: &[u8],
 ) -> Option<()> {
+    if active_rows.len() != s.tables.len() {
+        return None;
+    }
     let pub_bytes = public_bits.div_ceil(8);
     let tail = stmt.get(pub_bytes..)?;
     if tail.is_empty() {
@@ -179,7 +182,7 @@ pub fn check_app_statement(
     let app = app[4..].strip_prefix(name)?;
     let len = usize::try_from(u64::from_le_bytes(app.get(..8)?.try_into().ok()?)).ok()?;
     let counts = app.get(8..)?.get(len..)?;
-    if counts.len() != active_rows.len() * 8
+    if counts.len() != active_rows.len().checked_mul(8)?
         || counts
             .chunks_exact(8)
             .zip(active_rows)
@@ -255,8 +258,8 @@ pub(crate) fn compile_inner<const WITH_LINKS: bool>(
         if sys.coords > limit {
             return None;
         }
-        sys.equations
-            .reserve(n * (width + pt + spec.constraints.len()));
+        let per_row = width.checked_add(pt)?.checked_add(spec.constraints.len())?;
+        sys.equations.try_reserve(n.checked_mul(per_row)?).ok()?;
         for row in 0..n {
             let base = off + width * row;
             sys.zero(Form::var(base));
@@ -570,6 +573,7 @@ mod tests {
         app0.extend(0u64.to_le_bytes());
         app0.extend(5u64.to_le_bytes());
         assert!(check_app_statement(&no_pub, &[5], 0, &app0).is_some());
+        assert!(check_app_statement(&no_pub, &[], 0, &app0[..app0.len() - 8]).is_none());
         assert!(check_app_statement(&no_pub, &[4], 0, &app0).is_none());
     }
 }

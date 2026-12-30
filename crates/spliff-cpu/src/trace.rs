@@ -82,9 +82,7 @@ pub(super) unsafe fn neon(ops: &[BitSliceOp], w: &mut [uint32x4_t], h: &[uint32x
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(
-    enable = "avx512f,avx512bw,avx512vl,avx512vnni,avx512ifma,avx512vpopcntdq,gfni,vaes"
-)]
+#[target_feature(enable = "avx512f")]
 pub(super) unsafe fn zen(ops: &[BitSliceOp], w: &mut [__m512i], h: &[__m512i]) {
     evaluate!(
         ops,
@@ -134,6 +132,9 @@ pub(super) unsafe fn transpose_zen(w: &[__m512i], out: &mut [u32], stride: usize
                 [0, 16, 32, 48].map(|i| _mm512_i32gather_epi32::<4>(offsets, base.add(i * 16)));
             for byte in 0..4 {
                 let start = word * 32 + byte * 8;
+                if start >= n {
+                    break;
+                }
                 let [a, b, c, d] = v.map(|x| _mm512_and_si512(x, _mm512_set1_epi32(255)));
                 let packed =
                     _mm512_packus_epi16(_mm512_packus_epi32(a, b), _mm512_packus_epi32(c, d));
@@ -198,8 +199,7 @@ unsafe fn transpose_256<const GFNI: bool>(w: &[__m256i], out: &mut [u32], stride
                         x = _mm256_add_epi8(x, x);
                     }
                 } else {
-                    // On Comet Lake consume the sign bits in reverse row
-                    // order. Skip high padding bits in the last byte.
+                    // Consume the sign bits in reverse row order, skipping padding.
                     let skip = (start + 8 - end) as i32;
                     x = _mm256_sll_epi16(x, _mm_cvtsi32_si128(skip));
                     for row in (start..end).rev() {
@@ -225,23 +225,44 @@ fn transpose_words(w: &[u32], lanes: usize, out: &mut [u32], stride: usize, n: u
     for base in (0..w.len() / lanes).step_by(32) {
         for j in 0..n.div_ceil(32) {
             let mut t: [u32; 32] = std::array::from_fn(|i| w[(base + i) * lanes + j]);
-            for (shift, mask) in [
-                (16, 0xffff),
-                (8, 0x00ff00ff),
-                (4, 0x0f0f0f0f),
-                (2, 0x33333333),
-                (1, 0x55555555),
-            ] {
-                for pair in t.chunks_exact_mut(2 * shift) {
-                    for i in 0..shift {
-                        let d = ((pair[i] >> shift) ^ pair[i + shift]) & mask;
-                        pair[i] ^= d << shift;
-                        pair[i + shift] ^= d;
-                    }
-                }
-            }
+            spliff_core::srel::transpose32(&mut t);
             for i in 0..32.min(n - 32 * j) {
                 out[(32 * j + i) * stride + base / 32] = t[i];
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn transpose_neon(w: &[uint32x4_t], out: &mut [u32], stride: usize, n: usize) {
+    // Each lane transposes a separate group of 32 rows from the same wires.
+    for (block, wires) in w.as_chunks::<32>().0.iter().enumerate() {
+        let mut t = *wires;
+        macro_rules! stage {
+            ($shift:literal, $mask:literal) => {
+                for pair in t.chunks_exact_mut(2 * $shift) {
+                    let (lo, hi) = pair.split_at_mut($shift);
+                    for (a, b) in lo.iter_mut().zip(hi) {
+                        let d = vandq_u32(
+                            veorq_u32(vshrq_n_u32::<$shift>(*a), *b),
+                            vdupq_n_u32($mask),
+                        );
+                        *a = veorq_u32(*a, vshlq_n_u32::<$shift>(d));
+                        *b = veorq_u32(*b, d);
+                    }
+                }
+            };
+        }
+        stage!(16, 0x0000ffff);
+        stage!(8, 0x00ff00ff);
+        stage!(4, 0x0f0f0f0f);
+        stage!(2, 0x33333333);
+        stage!(1, 0x55555555);
+        for (i, x) in t.into_iter().take(n).enumerate() {
+            let lanes = std::mem::transmute::<uint32x4_t, [u32; 4]>(x);
+            for (row, value) in (i..n).step_by(32).zip(lanes) {
+                out[row * stride + block] = value;
             }
         }
     }
@@ -329,25 +350,13 @@ fn put(w: &mut [u32], stride: usize, src: &[u32], width: usize, pack: usize, row
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,bmi2")]
-unsafe fn put_bmi2(
-    w: &mut [u32],
-    stride: usize,
-    src: &[u32],
-    width: usize,
-    pack: usize,
-    row: usize,
-) {
-    put(w, stride, src, width, pack, row)
-}
-
 // Each ISA needs its own vector alignment. Only the variants used on this
 // worker allocate storage, including the scalar fallback for very wide rows.
 type Planes<T> = (Vec<T>, Vec<T>, Vec<T>);
 
 #[derive(Default)]
 pub(super) struct TraceScratch {
+    needs_scrub: bool,
     pub(super) w_buf: Vec<u32>,
     v_buf: Vec<u32>,
     tmp: Vec<u32>,
@@ -363,18 +372,10 @@ pub(super) struct TraceScratch {
     zen: Planes<__m512i>,
 }
 
-impl Drop for TraceScratch {
-    fn drop(&mut self) {
-        fn clear<T>(buf: &mut Vec<T>) {
-            let cap = buf.capacity();
-            if cap != 0 {
-                // SAFETY: plain integer or SIMD vector storage; `cap` elements are
-                // allocated and writable, and zero bytes are valid for every lane type.
-                unsafe { std::ptr::write_bytes(buf.as_mut_ptr(), 0, cap) };
-                std::hint::black_box(buf.as_ptr());
-            }
-        }
-        fn clear_planes<T>((a, b, c): &mut Planes<T>) {
+impl TraceScratch {
+    pub(super) fn scrub(&mut self) {
+        use crate::wipe as clear;
+        fn clear_planes<T: Copy>((a, b, c): &mut Planes<T>) {
             clear(a);
             clear(b);
             clear(c);
@@ -392,7 +393,15 @@ impl Drop for TraceScratch {
         clear_planes(&mut self.avx2);
         #[cfg(target_arch = "x86_64")]
         clear_planes(&mut self.zen);
-        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        self.needs_scrub = false;
+    }
+}
+
+impl Drop for TraceScratch {
+    fn drop(&mut self) {
+        if self.needs_scrub {
+            self.scrub();
+        }
     }
 }
 
@@ -404,11 +413,8 @@ pub(super) fn render(
     stream: &dyn TableInputStream,
 ) -> (Vec<u32>, Vec<u32>) {
     let mut scratch = TraceScratch::default();
-    render_into(isa, s, p, stream, true, &mut scratch);
-    (
-        std::mem::take(&mut scratch.w_buf),
-        std::mem::take(&mut scratch.v_buf),
-    )
+    let (w, v) = render_into(isa, s, p, stream, true, &mut scratch);
+    (w.to_vec(), v.to_vec())
 }
 
 // put overwrites the first word of a column, then each overlapping
@@ -441,13 +447,21 @@ pub(super) fn render_into<'a>(
     include_cone: bool,
     buffers: &'a mut TraceScratch,
 ) -> (&'a [u32], &'a [u32]) {
+    buffers.needs_scrub |= s.privacy == spliff_core::PrivacyMode::ZkConstantTime;
     let spec = s.spec;
-    let rows = if include_cone { &s.cone.rows[..] } else { &[] };
     let m = spec.num_wires as usize;
+    // Without virtual wires, V is already present in W. Only the amount
+    // of whole-word padding at the end of a column can differ.
+    let physical_only = include_cone && s.cone.rows.len() == m;
+    let rows = if include_cone && !physical_only {
+        &s.cone.rows[..]
+    } else {
+        &[]
+    };
     let packed = &mut buffers.w_buf;
     let v = &mut buffers.v_buf;
     prepare_columns(packed, p, s.pack, m, s.stride);
-    if include_cone {
+    if !rows.is_empty() {
         prepare_columns(v, p, s.pack, rows.len(), s.vstride);
     } else {
         v.clear();
@@ -474,17 +488,6 @@ pub(super) fn render_into<'a>(
     // On exceptionally wide schedules use 32 instances per word. This
     // caps the plane store at 2 MiB, even for 524288 wires.
     let isa = if width > 65536 { Isa::Scalar } else { isa };
-    // BMI2 is optional on the generic AVX2 path. The two adjacent
-    // shifted streams vectorize, with SHLX/SHRX for the edges.
-    #[cfg(target_arch = "x86_64")]
-    let use_bmi2 = isa != Isa::Scalar && Isa::avx2() && is_x86_feature_detected!("bmi2");
-    let pack_row = |w: &mut [u32], stride, src: &[u32], width, row| {
-        #[cfg(target_arch = "x86_64")]
-        if use_bmi2 {
-            return unsafe { put_bmi2(w, stride, src, width, s.pack, row) };
-        }
-        put(w, stride, src, width, s.pack, row);
-    };
     macro_rules! tile {
         ($field:ident,$ty:ty,$words:literal,$eval:ident,$and:expr,$transpose:expr) => {{
             // All vector types here are plain integer lanes. Their native
@@ -536,7 +539,9 @@ pub(super) fn render_into<'a>(
                 let transpose = $transpose;
                 if vw != 0 {
                     use crate::cone::{AFFINE, XOR};
-                    for (dst, &[a, b]) in vp.iter_mut().zip(rows) {
+                    // The physical prefix of the cone is the identity.
+                    vp[..m].copy_from_slice(&w[..m]);
+                    for (dst, &[a, b]) in vp[m..].iter_mut().zip(&rows[m..]) {
                         if a & AFFINE != 0 {
                             let start = (a & !AFFINE) as usize;
                             let terms = &s.cone.terms[start..start + b as usize];
@@ -564,7 +569,7 @@ pub(super) fn render_into<'a>(
                     }
                     transpose(vp, tmp, vw / 32, n);
                     for (i, src) in tmp.chunks_exact(vw / 32).take(n).enumerate() {
-                        pack_row(v, s.vstride, src, rows.len(), first + i);
+                        put(v, s.vstride, src, rows.len(), s.pack, first + i);
                     }
                 }
                 if direct {
@@ -572,7 +577,7 @@ pub(super) fn render_into<'a>(
                 } else {
                     transpose(w, tmp, stride, n);
                     for (i, src) in tmp.chunks_exact(stride).take(n).enumerate() {
-                        pack_row(packed, s.stride, src, m, first + i);
+                        put(packed, s.stride, src, m, s.pack, first + i);
                     }
                 }
             }
@@ -606,9 +611,8 @@ pub(super) fn render_into<'a>(
             4,
             neon,
             vandq_u32,
-            |w: &[uint32x4_t], out: &mut [u32], stride, n| {
-                let words = unsafe { std::slice::from_raw_parts(w.as_ptr().cast(), w.len() * 4) };
-                transpose_words(words, 4, out, stride, n)
+            |w: &[uint32x4_t], out: &mut [u32], stride, n| unsafe {
+                transpose_neon(w, out, stride, n)
             }
         ),
         #[cfg(target_arch = "x86_64")]
@@ -642,6 +646,18 @@ pub(super) fn render_into<'a>(
                 transpose_alder(w, out, stride, n)
             }
         ),
+    }
+    if include_cone {
+        crate::b4::check_selectors(spec, packed, s.stride, s.pack, Some(p.rows));
+    }
+    if physical_only {
+        if s.stride == s.vstride {
+            return (packed, packed);
+        }
+        v.reserve(p.cols * s.vstride);
+        for col in packed.chunks_exact(s.stride) {
+            v.extend_from_slice(&col[..s.vstride]);
+        }
     }
     (packed, v)
 }

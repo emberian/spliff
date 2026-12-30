@@ -2,6 +2,37 @@ use super::*;
 use spliff_core::{srel::SparseRow, TableSpec};
 use spliff_verify::links::fold::visit_v;
 
+#[test]
+fn public_planes_match_unaligned_statement_and_ignore_word_padding() {
+    for (rows, ties) in [(1usize, 1usize), (33, 5), (64, 64), (47, 101), (63, 129)] {
+        let offset = 7;
+        let stride = ties.div_ceil(32);
+        let mut words = vec![u32::MAX; rows * stride];
+        let mut statement = vec![0u8; (offset + rows * ties).div_ceil(8)];
+        let mut expected = vec![0u64; ties];
+        for r in 0..rows {
+            for i in 0..ties {
+                let b = offset + r * ties + i;
+                if (b * 37 + r) % 11 < 5 {
+                    statement[b / 8] |= 1 << (b % 8);
+                    expected[i] |= 1 << r;
+                } else {
+                    words[r * stride + i / 32] &= !(1 << (i % 32));
+                }
+            }
+        }
+        let mut planes = vec![u64::MAX; ties];
+        public_planes(&mut planes, &words, &statement, offset).unwrap();
+        assert_eq!(planes, expected);
+        let last = offset + rows * ties - 1;
+        statement[last / 8] ^= 1 << (last % 8);
+        assert!(matches!(
+            public_planes(&mut planes, &words, &statement, offset),
+            Err(ProveError::InvalidRow)
+        ));
+    }
+}
+
 pub(super) fn sample(widths: &[u32], rows: &[usize], run: impl FnOnce(&mut PackedWitness<'_>)) {
     let s = SrelBundle {
         name: "packed".into(),
@@ -62,6 +93,21 @@ pub(super) fn sample(widths: &[u32], rows: &[usize], run: impl FnOnce(&mut Packe
         fl: &fl,
         tables,
         link_map: None,
+    });
+}
+
+#[test]
+fn folded_layout_separates_live_y_rows_and_z_digit_count() {
+    sample(&[65], &[129], |pw| {
+        assert_eq!(BIN1_R, 12 * PM60_D);
+        for (k, digits) in [(1, 1), (128, 1), (256, 2), (1024, 2)] {
+            let mut l = Layout::new(pw.s, pw.l.n.clone(), &[]).unwrap();
+            l.k = k;
+            let fl = FoldedLayout::new(pw.s, &l).unwrap();
+            assert_eq!(fl.y_stride_rings, 16 * k);
+            assert_eq!(fl.z_digits, digits);
+            assert_eq!(fl.z_total, digits * TAU * fl.p_pad[0] * fl.w_pad_rings[0]);
+        }
     });
 }
 
@@ -134,6 +180,8 @@ fn m4r_z_matches_reference() {
             let k = pw.fl.k;
             let alpha = draw_alpha(&mut tr, k);
             let z = pw.compute_z(&alpha);
+            assert_eq!(pw.compute_z_dense(&alpha).unwrap(), z);
+            assert_eq!(pw.compute_z_wide(&alpha).unwrap(), z);
             let tables = FoldTable::build(&alpha);
             for (t, spec) in pw.s.tables.iter().enumerate() {
                 let nw = spec.num_wires as usize;
@@ -352,10 +400,8 @@ fn parallel_link_histograms_match_row_order() {
             target: Target::Coverage,
             coeff,
         });
-        let mut sink = E4Sink::default();
         let lp = LinkProver {
             pw,
-            sink: &mut sink,
             sparse: None,
             polys: vec![],
             columns: vec![],

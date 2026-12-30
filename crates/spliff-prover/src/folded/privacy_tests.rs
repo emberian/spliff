@@ -35,7 +35,8 @@ fn dense_images_match_byte_tables() {
             let start = i / S1_RANK * S1_BLOCK;
             let cols = S1_BLOCK.min(stride - start);
             let a = &coeff[i % S1_RANK * S1_BLOCK..][..cols];
-            let want = m4r_commit_tile(a, &words, stride, start, cols, rows);
+            let mut want = vec![[0; PM60_D]; rows];
+            m4r_commit_tile(a, &words, stride, start, &mut want);
             assert_eq!(plane, want, "stride {stride}, plane {i}");
         }
     }

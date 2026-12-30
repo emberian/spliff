@@ -76,13 +76,15 @@ impl Ledger {
         if aff.is_public() {
             return (aff.c == E4::ZERO).then_some(());
         }
+        let len = usize::try_from(aff.terms.iter().map(|t| t.0).max()?).ok()?.checked_add(1)?;
+        if len > self.pads.len() {
+            self.pads.try_reserve(len - self.pads.len()).ok()?;
+            self.pads.resize(len, E4::ZERO);
+        }
         let beta = tr.draw_e4(b"oblige");
         self.rhs = self.rhs.sub(beta.mul(aff.c));
         for &(i, k) in &aff.terms {
             let i = i as usize;
-            if self.pads.len() <= i {
-                self.pads.resize(i + 1, E4::ZERO);
-            }
             self.pads[i] = self.pads[i].add(beta.mul(k));
         }
         Some(())

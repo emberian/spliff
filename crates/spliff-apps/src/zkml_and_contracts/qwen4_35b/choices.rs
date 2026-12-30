@@ -107,20 +107,28 @@ pub fn greedy(root: &Path, outputs: std::ops::Range<usize>) -> Result<Witness> {
         let raw = read(&mut f, g.trace.scores + (4 * i * VOCAB) as u64, VOCAB * 4)?;
         rows.push((scores(&raw, winner)?, winner));
     }
-    greedy_rows(outputs.start, rows)
+    greedy_rows(outputs.start, rows, false)
 }
 
-fn greedy_rows(start: usize, rows: Vec<(Vec<u32>, usize)>) -> Result<Witness> {
+fn greedy_rows(start: usize, rows: Vec<(Vec<u32>, usize)>, key_only: bool) -> Result<Witness> {
     let mut public = statement_data(start);
     public.push(rows.len() as u8);
     let mut w = Witness::new("qwen4-35b-a3b/greedy", &public);
-    let mut trees = Trees::default();
+    let mut trees = Trees::new(key_only);
     let mut roots = Vec::new();
     let mut spans = Vec::new();
+    let placeholder = key_only.then(|| vec![0; VOCAB * 4]);
     for (keys, _) in &rows {
-        let data: Vec<u8> = keys.iter().flat_map(|v| v.to_le_bytes()).collect();
-        roots.extend(blake3::hash(&data).as_bytes());
-        spans.push(trees.hash(&data));
+        if let Some(data) = &placeholder {
+            roots.extend([0; 32]);
+            spans.push(trees.hash(data));
+        } else {
+            let data = Zeroizing::new(
+                keys.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>(),
+            );
+            roots.extend(blake3::hash(&data).as_bytes());
+            spans.push(trees.hash(&data));
+        }
     }
     trees.install(&mut w)?;
     let id = w.srel.tables.len() as u16;
@@ -164,12 +172,12 @@ pub fn routers(root: &Path) -> Result<Witness> {
             rows.push(router::Decision::parse(probs, ids)?);
         }
     }
-    router_rows(rows)
+    router_rows(rows, false)
 }
 
-fn router_rows(rows: Vec<router::Decision>) -> Result<Witness> {
+fn router_rows(rows: Vec<router::Decision>, key_only: bool) -> Result<Witness> {
     let mut w = Witness::new("qwen4-35b-a3b/router-choices", &statement_data(0));
-    let mut trees = Trees::default();
+    let mut trees = Trees::new(key_only);
     let mut roots = Vec::new();
     let ids: Vec<_> = rows.iter().flat_map(|r| r.ids).collect();
     let ranks = trees.hash(&ids);
@@ -253,9 +261,9 @@ pub fn greedy_verifier(
     let ids = packet()?.generated;
     let rows = outputs
         .clone()
-        .map(|i| (vec![MIN; VOCAB], ids[i] as usize))
+        .map(|i| (Vec::new(), ids[i] as usize))
         .collect();
-    let mut w = greedy_rows(outputs.start, rows)?;
+    let mut w = greedy_rows(outputs.start, rows, true)?;
     w.statement[..digests.len() * 32].copy_from_slice(digests.as_flattened());
     Ok((VerifierKey::from_srel(w.srel), w.statement))
 }
@@ -274,7 +282,7 @@ pub fn routers_verifier(
         scores: [0; EXPERTS],
         ids: std::array::from_fn(|i| i as u8),
     };
-    let mut w = router_rows(vec![row; LAYERS * 64])?;
+    let mut w = router_rows(vec![row; LAYERS * 64], true)?;
     w.statement[..digests.len() * 32].copy_from_slice(digests.as_flattened());
     Ok((VerifierKey::from_srel(w.srel), w.statement))
 }
@@ -353,13 +361,13 @@ mod tests {
                 }
             })
             .collect();
-        let w = router_rows(rows)?;
+        let w = router_rows(rows, false)?;
         let proof = spliff_prover::try_prove_relation_with_profile(
             &spliff_cpu::CpuEngine::new(),
             &w.srel,
             &w.statement,
             &w.streams(),
-            PrivacyMode::ZkConstantTime,
+            PrivacyMode::default(),
             TerminalProfile::CompactZk,
         )
         .unwrap();

@@ -84,10 +84,10 @@ pub(super) fn constrain(
     }
 }
 
-fn carries(p: Product) -> u64 {
+fn carries(products: &[u64; 6]) -> u64 {
     let mut sums = [0u64; 3];
-    for tile in tiles() {
-        let partial = u128::from(tile.product(p)) << (tile.a + tile.b);
+    for (tile, &product) in tiles().zip(products) {
+        let partial = u128::from(product) << (tile.a + tile.b);
         for (j, sum) in sums.iter_mut().enumerate() {
             *sum += (partial >> (32 * j)) as u32 as u64;
         }
@@ -131,9 +131,13 @@ impl Product {
         let p = u128::from(self.a) * u128::from(self.b);
         put(p as u64, 64);
         put((p >> 64) as u64, 64);
-        put(carries(self), 9);
-        for tile in tiles() {
-            put(tile.product(self), tile.width() as usize);
+        let mut products = [0; 6];
+        for (product, tile) in products.iter_mut().zip(tiles()) {
+            *product = tile.product(self);
+        }
+        put(carries(&products), 9);
+        for (tile, product) in tiles().zip(products) {
+            put(product, tile.width() as usize);
         }
     }
 }

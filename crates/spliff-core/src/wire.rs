@@ -8,6 +8,19 @@ pub const TIES: usize = 3;
 pub type TieRings = [Ring60; TIES];
 
 pub const PROOF_MAGIC: &[u8; 8] = b"SPLF60\x02\x00";
+const TABLE_BYTES: usize = 48;
+const ROOT_BYTES: usize = 64 * 42 / 8;
+const ROUND_BYTES: usize = 16 * 60 / 8;
+const RING_BYTES: usize = 64 * 60 / 8;
+const TAIL_BYTES: usize = TIES * RING_BYTES + 32 + 4;
+
+fn cascade_bytes(columns: u8) -> usize {
+    if columns >= 3 {
+        64 * 4
+    } else {
+        RING_BYTES
+    }
+}
 
 /// Exclusive byte limit for direct and replay receipts (column tags 0 and 1).
 pub const fn direct_size_limit(tables: usize) -> usize {
@@ -80,6 +93,7 @@ impl Reader<'_> {
         Some(u64::from_le_bytes(self.array()?))
     }
     fn field<const N: usize>(&mut self) -> Option<[u64; N]> {
+        const { assert!(N % 2 == 0) };
         let mut a = [0; N];
         for pair in a.chunks_exact_mut(2) {
             let b = self.array::<15>()?;
@@ -90,14 +104,20 @@ impl Reader<'_> {
     }
 
     fn root(&mut self) -> Option<Ring60> {
+        const MASK: u64 = (1 << 42) - 1;
         let mut a = [0; 64];
-        for group in a.chunks_exact_mut(4) {
+        for group in a.as_chunks_mut::<4>().0 {
             let b = self.array::<21>()?;
-            for (j, v) in group.iter_mut().enumerate() {
-                let mut t = [0; 8];
-                t[..6].copy_from_slice(&b[5 * j..5 * j + 6]);
-                *v = (u64::from_le_bytes(t) >> (2 * j)) & ((1 << 42) - 1);
-            }
+            let lo = u64::from_le_bytes(b[..8].try_into().ok()?);
+            let mid = u64::from_le_bytes(b[8..16].try_into().ok()?);
+            // The last full word begins at bit 104. Limb 3 starts at bit 126.
+            let tail = u64::from_le_bytes(b[13..].try_into().ok()?);
+            *group = [
+                lo & MASK,
+                (lo >> 42 | mid << 22) & MASK,
+                (mid >> 20) & MASK,
+                tail >> 22,
+            ];
         }
         Some(a)
     }
@@ -118,25 +138,19 @@ fn root32(out: &mut Vec<u8>, high: &Ring60) {
 }
 
 fn root(out: &mut Vec<u8>, high: &Ring60) {
-    for group in high.chunks_exact(4) {
-        let mut bits = 0u64;
-        let mut n = 0;
-        for &v in group {
-            assert!(v < 1 << 42);
-            bits |= v << n;
-            n += 42;
-            while n >= 8 {
-                out.push(bits as u8);
-                bits >>= 8;
-                n -= 8;
-            }
-        }
+    for &[a, b, c, d] in high.as_chunks::<4>().0 {
+        assert!((a | b | c | d) < 1 << 42);
+        out.extend_from_slice(&(a | b << 42).to_le_bytes());
+        out.extend_from_slice(&(b >> 22 | c << 20 | d << 62).to_le_bytes());
+        out.extend_from_slice(&(d >> 2).to_le_bytes()[..5]);
     }
 }
 
-fn field(out: &mut Vec<u8>, values: &[u64]) {
-    for pair in values.chunks_exact(2) {
-        let both = u128::from(pair[0]) | (u128::from(pair[1]) << 60);
+fn field<const N: usize>(out: &mut Vec<u8>, values: &[u64; N]) {
+    const { assert!(N % 2 == 0) };
+    for &[x, y] in values.as_chunks::<2>().0 {
+        assert!(x < P60 && y < P60, "noncanonical PM60 coefficient");
+        let both = u128::from(x) | (u128::from(y) << 60);
         out.extend_from_slice(&both.to_le_bytes()[..15]);
     }
 }
@@ -150,16 +164,30 @@ impl SpliffProof {
         self.columns == 0 && !self.cascade_commitments.is_empty()
     }
     /// Lengths are little-endian. The rank fixes the root length. The
-    /// response is the last field and has its own byte count.
+    /// response is the last field and has its own byte count. Panics for
+    /// invalid column tags, noncanonical limbs or unrepresentable lengths.
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(12000 + self.rice_response.len());
+        assert!(matches!(self.columns, 0 | 1 | 3 | 5));
+        assert_eq!(self.root_commitment.len(), self.profile.rank());
+        let tables = u16::try_from(self.tables.len()).unwrap();
+        let rounds = u16::try_from(self.sumcheck_rounds.len()).unwrap();
+        let cascade = u16::try_from(self.cascade_commitments.len()).unwrap();
+        let response = u32::try_from(self.rice_response.len()).unwrap();
+        // Magic, two digests, two tags and three u16 counts.
+        let len = PROOF_MAGIC.len() + 64 + 2 + 6
+            + self.tables.len() * TABLE_BYTES
+            + self.profile.rank() * ROOT_BYTES
+            + self.sumcheck_rounds.len() * ROUND_BYTES
+            + self.cascade_commitments.len() * cascade_bytes(self.columns)
+            + TAIL_BYTES
+            + self.rice_response.len();
+        let mut out = Vec::with_capacity(len);
         out.extend(PROOF_MAGIC);
         out.extend(self.vk_digest);
         out.extend(self.statement_digest);
         out.push(self.profile as u8);
-        assert!(matches!(self.columns, 0 | 1 | 3 | 5));
         out.push(if self.columns == 0 { 0 } else { self.columns + 1 });
-        out.extend(u16::try_from(self.tables.len()).unwrap().to_le_bytes());
+        out.extend(tables.to_le_bytes());
         for t in &self.tables {
             out.extend(t.table_idx.to_le_bytes());
             out.extend(t.active_rows.to_le_bytes());
@@ -167,24 +195,15 @@ impl SpliffProof {
             out.extend(t.pack_rows.to_le_bytes());
             out.extend(t.stage1_digest);
         }
-        assert_eq!(self.root_commitment.len(), self.profile.rank());
         for x in &self.root_commitment {
             root(&mut out, x);
         }
-        out.extend(
-            u16::try_from(self.sumcheck_rounds.len())
-                .unwrap()
-                .to_le_bytes(),
-        );
+        out.extend(rounds.to_le_bytes());
         for (a, b) in &self.sumcheck_rounds {
             field(&mut out, &a.0);
             field(&mut out, &b.0);
         }
-        out.extend(
-            u16::try_from(self.cascade_commitments.len())
-                .unwrap()
-                .to_le_bytes(),
-        );
+        out.extend(cascade.to_le_bytes());
         for x in &self.cascade_commitments {
             if self.columns >= 3 {
                 root32(&mut out, x);
@@ -196,12 +215,9 @@ impl SpliffProof {
             field(&mut out, tie);
         }
         out.extend(self.schnorr_digest);
-        out.extend(
-            u32::try_from(self.rice_response.len())
-                .unwrap()
-                .to_le_bytes(),
-        );
+        out.extend(response.to_le_bytes());
         out.extend_from_slice(&self.rice_response);
+        debug_assert_eq!(out.len(), len);
         out
     }
 
@@ -215,7 +231,7 @@ impl SpliffProof {
         if bytes.len() >= CO_SPLIFF_SIZE_LIMIT {
             return None;
         }
-        Self::parse(bytes, TerminalProfile::from_co_spliff_tag).filter(|p| p.columns == 1)
+        Self::parse(bytes, TerminalProfile::from_co_spliff_tag)
     }
 
     fn parse(bytes: &[u8], tag: fn(u8) -> Option<TerminalProfile>) -> Option<Self> {
@@ -228,8 +244,11 @@ impl SpliffProof {
             mode @ (2 | 4 | 6) => mode - 1,
             _ => return None,
         };
+        if profile == TerminalProfile::CoSpliffZk && columns != 1 {
+            return None;
+        }
         let n = usize::from(r.u16()?);
-        if n == 0 || n > r.0.len() / 48 {
+        if n == 0 || n * TABLE_BYTES + profile.rank() * ROOT_BYTES + 4 + TAIL_BYTES > r.0.len() {
             return None;
         }
         let mut tables = Vec::with_capacity(n);
@@ -251,7 +270,7 @@ impl SpliffProof {
             root_commitment.push(r.root()?);
         }
         let n = usize::from(r.u16()?);
-        if n > r.0.len() / 120 {
+        if n * ROUND_BYTES + 2 + TAIL_BYTES > r.0.len() {
             return None;
         }
         let mut sumcheck_rounds = Vec::with_capacity(n);
@@ -259,7 +278,7 @@ impl SpliffProof {
             sumcheck_rounds.push((Slot8(r.field()?), Slot8(r.field()?)));
         }
         let n = usize::from(r.u16()?);
-        if n > r.0.len() / 256 {
+        if n * cascade_bytes(columns) + TAIL_BYTES > r.0.len() {
             return None;
         }
         let mut cascade_commitments = Vec::with_capacity(n);
@@ -288,5 +307,68 @@ impl SpliffProof {
             schnorr_digest,
             rice_response: r.0.to_vec(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+
+    #[test]
+    fn roots_match_bitwise_encoding() {
+        let mut high: Ring60 =
+            core::array::from_fn(|i| (i as u64 * 0x1234_5678_9abc) & ((1 << 42) - 1));
+        high[..4].copy_from_slice(&[0, (1 << 42) - 1, 1 << 41, 3]);
+        let mut reference = [0u8; 336];
+        for (i, x) in high.iter().enumerate() {
+            for j in 0..42 {
+                let bit = i * 42 + j;
+                reference[bit / 8] |= ((x >> j) as u8 & 1) << (bit % 8);
+            }
+        }
+        let mut bytes = Vec::new();
+        root(&mut bytes, &high);
+        assert_eq!(bytes, reference);
+        assert_eq!(Reader(&reference).root(), Some(high));
+        assert!(Reader(&reference[..335]).root().is_none());
+    }
+
+    #[test]
+    fn receipt_lengths_and_column_tags() {
+        let profile = TerminalProfile::StatisticalLhlZk;
+        let mut proof = SpliffProof {
+            vk_digest: [1; 32],
+            statement_digest: [2; 32],
+            columns: 0,
+            profile,
+            tables: vec![TableFoldSummary {
+                table_idx: 0,
+                active_rows: 7,
+                num_panels: 1,
+                pack_rows: 1,
+                stage1_digest: [3; 32],
+            }],
+            root_commitment: vec![[(1 << 42) - 1; 64]; profile.rank()],
+            sumcheck_rounds: vec![(Slot8([P60 - 1; 8]), Slot8::ONE)],
+            cascade_commitments: vec![[u32::MAX as u64; 64]],
+            linear_tie_rings: [[P60 - 1; 64]; TIES],
+            schnorr_digest: [4; 32],
+            rice_response: vec![5, 6],
+        };
+        for (columns, tag) in [(0, 0), (1, 2), (3, 4), (5, 6)] {
+            proof.columns = columns;
+            let mut bytes = proof.to_bytes();
+            assert_eq!(&bytes[..8], b"SPLF60\x02\x00");
+            assert_eq!(bytes[73], tag);
+            assert_eq!(SpliffProof::from_bytes(&bytes).as_ref(), Some(&proof));
+            assert!(SpliffProof::from_bytes(&bytes[..bytes.len() - 1]).is_none());
+            bytes.push(0);
+            assert!(SpliffProof::from_bytes(&bytes).is_none());
+            bytes.pop();
+            bytes[72] = TerminalProfile::CoSpliffZk as u8;
+            assert!(SpliffProof::from_bytes(&bytes).is_none());
+            assert_eq!(SpliffProof::from_bytes_co_spliff(&bytes).is_some(), columns == 1);
+        }
     }
 }

@@ -30,9 +30,12 @@ pub fn contract_e4(row: &[Ring60], weights: &[E4]) -> Output {
 #[cfg(any(test, not(all(target_arch = "wasm32", target_feature = "simd128"))))]
 fn scalar(row: &[Ring60], weights: &[E4]) -> Output {
     let mut out = [[0; PM60_D]; 4];
-    for (xs, ws) in row.chunks(TILE).zip(weights.chunks(TILE)) {
-        // Eight independent MUL/UMULH sums on AArch64. Keep both halves
-        // of each sum in registers across the inner loop.
+    // Each pair of coordinates revisits the same 512-byte-stride rows.
+    // Limit the working set to 16 KiB of rings and 1 KiB of weights.
+    const BLOCK: usize = 32;
+    const { assert!(BLOCK <= TILE) };
+    for (xs, ws) in row.chunks(BLOCK).zip(weights.chunks(BLOCK)) {
+        // Eight independent widening products per iteration.
         for i in (0..PM60_D).step_by(2) {
             let mut acc = [[0u128; 2]; 4];
             for (x, w) in xs.iter().zip(ws) {
@@ -231,9 +234,18 @@ mod tests {
                 if i % 2 == 0 { 0 } else { word() },
             ]);
         }
-        for n in [0, 1, 7, 8, 9, 63, 127, 128, 255, 256, 257, 1024, 2048] {
+        for n in [0, 1, 7, 8, 9, 31, 32, 33, 63, 127, 128, 255, 256, 257, 1024, 2048] {
             let (x, w) = (&xs[..n], &ws[..n]);
-            let want = scalar(x, w);
+            let mut want = [[0; PM60_D]; 4];
+            for (ring, weight) in x.iter().zip(w) {
+                for (plane, factor) in want.iter_mut().zip(weight.0) {
+                    for (v, &a) in plane.iter_mut().zip(ring) {
+                        let t = u128::from(*v) + u128::from(a) * u128::from(factor);
+                        *v = (t % u128::from(P60)) as u64;
+                    }
+                }
+            }
+            assert_eq!(scalar(x, w), want);
             assert_eq!(contract_e4(x, w), want);
             #[cfg(target_arch = "x86_64")]
             if super::super::x86::avx2() {

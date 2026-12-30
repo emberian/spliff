@@ -28,6 +28,7 @@ use spliff_core::{
 use spliff_prover::{try_prove_relation_with_profile, FusedTableEngine};
 use spliff_verify::{terminal, VerifierKey};
 use std::array::from_fn;
+use zeroize::Zeroizing;
 
 pub mod key;
 mod lattice;
@@ -44,7 +45,9 @@ fn constant(x: u64, n: usize) -> Bits {
     (0..n).map(|i| ((x >> i) & 1) as u32).collect()
 }
 fn bytes(b: &[u8]) -> Bits {
-    b.iter().flat_map(|&x| constant(x.into(), 8)).collect()
+    b.iter()
+        .flat_map(|&x| (0..8).map(move |i| u32::from((x >> i) & 1)))
+        .collect()
 }
 fn unsigned(e: &mut Form, v: &[u32], a: i128) {
     e.extend(v.iter().enumerate().map(|(j, &w)| (w, a << j)));
@@ -66,7 +69,7 @@ pub enum SlotProduct {
 
 struct Graph {
     product: SlotProduct,
-    values: Vec<u8>,
+    values: Zeroizing<Vec<u8>>,
     stages: Vec<Stage>,
     record: bool,
 }
@@ -74,18 +77,22 @@ impl Graph {
     fn new(record: bool, product: SlotProduct) -> Self {
         Self {
             product,
-            values: vec![0, 1],
+            values: Zeroizing::new(vec![0, 1]),
             stages: vec![],
             record,
         }
     }
     fn bits(&mut self, x: u64, n: usize) -> Bits {
-        let start = self.values.len() as u32;
-        self.values.extend((0..n).map(|j| ((x >> j) & 1) as u8));
-        (start..start + n as u32).collect()
+        self.append((0..n).map(|j| ((x >> j) & 1) as u8))
     }
     fn data(&mut self, v: &[u8]) -> Bits {
-        v.iter().flat_map(|&b| self.bits(b.into(), 8)).collect()
+        self.append(v.iter().flat_map(|&b| (0..8).map(move |j| (b >> j) & 1)))
+    }
+    fn append(&mut self, values: impl Iterator<Item = u8>) -> Bits {
+        let start = self.values.len();
+        self.values.extend(values);
+        let end = u32::try_from(self.values.len()).expect("too many logical wires");
+        (start as u32..end).collect()
     }
     fn value(&self, w: &[u32]) -> u64 {
         w.iter()
@@ -197,7 +204,8 @@ impl Kernel {
         w
     }
     fn and(&mut self, a: u32, b: u32) -> u32 {
-        let dst = self.allocate(1)[0];
+        let dst = self.spec.num_wires;
+        self.spec.num_wires += 1;
         self.eval.push(Eval::Product(dst, a, b));
         self.spec
             .forward_schedule
@@ -458,32 +466,57 @@ struct EmittedStage {
 
 struct Hints {
     rows: usize,
-    words: Vec<u32>,
+    words: Zeroizing<Vec<u32>>,
 }
 impl TableInputStream for Hints {
     fn total_rows(&self) -> u64 {
         self.rows as u64
     }
-    fn fill_batch(&self, start: u64, n: usize, _: &mut [u32], h: &mut [u32]) {
+    fn fill_batch(&self, start: u64, n: usize, public: &mut [u32], h: &mut [u32]) {
+        use rayon::prelude::*;
+
+        assert!(start <= self.total_rows() && n as u64 <= self.total_rows() - start);
+        public.fill(0);
         let p = self.rows.div_ceil(32);
         let off = start as usize;
         let shift = off % 32;
         let m = n.div_ceil(32);
-        h.fill(0);
         if m == 0 {
+            h.fill(0);
             return;
         }
-        for (src, dst) in self.words.chunks_exact(p).zip(h.chunks_exact_mut(m)) {
-            for (j, w) in dst.iter_mut().enumerate() {
-                let i = off / 32 + j;
-                *w = src[i] >> shift;
-                if shift != 0 && i + 1 < p {
-                    *w |= src[i + 1] << (32 - shift);
+        let (live, extra) = h.split_at_mut(self.words.len() / p * m);
+        extra.fill(0);
+        if n == self.rows {
+            live.copy_from_slice(&self.words);
+            return;
+        }
+        let copy = |(src, dst): (&[u32], &mut [u32])| {
+            let src = &src[off / 32..];
+            if shift == 0 {
+                dst.copy_from_slice(&src[..m]);
+            } else {
+                for (out, pair) in dst.iter_mut().zip(src.windows(2)) {
+                    *out = (pair[0] >> shift) | (pair[1] << (32 - shift));
+                }
+                if src.len() == m {
+                    dst[m - 1] = src[m - 1] >> shift;
                 }
             }
             if n % 32 != 0 {
                 dst[m - 1] &= (1 << (n % 32)) - 1;
             }
+        };
+        if live.len() >= 65536 {
+            self.words
+                .par_chunks_exact(p)
+                .zip(live.par_chunks_exact_mut(m))
+                .for_each(copy);
+        } else {
+            self.words
+                .chunks_exact(p)
+                .zip(live.chunks_exact_mut(m))
+                .for_each(copy);
         }
     }
 }
@@ -496,7 +529,7 @@ fn write_bits(dst: &mut [u8], start: u32, n: usize, x: i128) {
 
 enum Assignments {
     KeyOnly(usize),
-    Private(Vec<Vec<u8>>),
+    Private(Vec<Zeroizing<Vec<u8>>>),
 }
 
 impl Assignments {
@@ -561,18 +594,33 @@ impl Stage {
             Assignments::KeyOnly(_) => &[][..],
             Assignments::Private(values) => values.as_slice(),
         };
-        let rows = values.len() * count;
+        let rows = values.len().checked_mul(count).expect("stage row count");
         let pitch = rows.div_ceil(32);
-        let mut words = vec![0; self.k.spec.num_hints as usize * pitch];
-        let mut bits = vec![0u8; self.k.spec.num_wires as usize];
+        let len = pitch.checked_mul(self.k.spec.num_hints as usize).expect("stage hint size");
+        let mut words = Zeroizing::new(vec![0u32; len]);
+        let mut bits = Zeroizing::new(Vec::<u8>::new());
+        // A compression schedule can have thousands of non-hint operations.
+        // Only the mapping from hint slots to computed bits is needed here.
+        let mut sources = Vec::new();
+        if rows != 0 {
+            bits.resize(self.k.spec.num_wires as usize, 0u8);
+            sources.resize(self.k.spec.num_hints as usize, 0);
+            for op in &self.k.spec.forward_schedule {
+                if let BitSliceOp::Hint { dst, hint_idx } = *op {
+                    sources[hint_idx as usize] = dst;
+                }
+            }
+        }
         for r in 0..rows {
             let child = r / count;
             let j = r % count;
             bits.fill(0);
             bits[1] = 1;
-            for (i, &inp) in self.k.inputs.iter().enumerate() {
-                let ix = (j * self.lanes + i / arity).min(self.calls.len() - 1);
-                bits[inp as usize] = values[child][self.calls[ix][i % arity] as usize];
+            for (lane, inputs) in self.k.inputs.chunks_exact(arity.max(1)).enumerate() {
+                let ix = (j * self.lanes + lane).min(self.calls.len() - 1);
+                for (&inp, &src) in inputs.iter().zip(&self.calls[ix]) {
+                    bits[inp as usize] = values[child][src as usize];
+                }
             }
             for op in &self.k.eval {
                 match op {
@@ -616,11 +664,8 @@ impl Stage {
                     }
                 }
             }
-            for op in &self.k.spec.forward_schedule {
-                if let BitSliceOp::Hint { dst, hint_idx } = *op {
-                    words[hint_idx as usize * pitch + r / 32] |=
-                        (bits[dst as usize] as u32) << (r % 32);
-                }
+            for (plane, &src) in words.chunks_exact_mut(pitch).zip(&sources) {
+                plane[r / 32] |= u32::from(bits[src as usize]) << (r % 32);
             }
         }
         let inputs = self.k.inputs;
@@ -648,7 +693,7 @@ fn emit_pins(
     j: usize,
     count: usize,
     num_children: usize,
-    mut pins: Vec<(u32, u8)>,
+    pins: &mut [(u32, u8)],
 ) {
     pins.sort_unstable_by_key(|&(w, _)| w);
     let mut i = 0;
@@ -678,7 +723,7 @@ fn emit_copies(
     count_dst: usize,
     stage_counts: &[usize],
     num_children: usize,
-    mut copies: Vec<((u16, usize, u32), u32)>,
+    copies: &mut [((u16, usize, u32), u32)],
 ) {
     copies.sort_unstable_by_key(|&(_, w_dst)| w_dst);
     let mut i = 0;
@@ -817,9 +862,11 @@ fn lower(
                 b_bits: p.b_bits,
             });
         }
+        let mut pins = Vec::new();
+        let mut copies = Vec::new();
         for j in 0..s.count {
-            let mut pins = Vec::new();
-            let mut copies = Vec::new();
+            pins.clear();
+            copies.clear();
             for (i, &wire) in s.inputs.iter().enumerate() {
                 let ix = (j * s.lanes + i / s.arity).min(s.calls.len() - 1);
                 let id = s.calls[ix][i % s.arity];
@@ -833,7 +880,7 @@ fn lower(
                     canonical[id as usize] = Some((s.id, j, wire));
                 }
             }
-            emit_pins(&mut bindings, s.id, j, s.count, num_children, pins);
+            emit_pins(&mut bindings, s.id, j, s.count, num_children, &mut pins);
             emit_copies(
                 &mut bindings,
                 s.id,
@@ -841,7 +888,7 @@ fn lower(
                 s.count,
                 &stage_counts,
                 num_children,
-                copies,
+                &mut copies,
             );
         }
     }
@@ -2147,14 +2194,7 @@ pub struct Child {
 /// A minimal direct relation with one public bit, one private bit and
 /// one multiplication. The high seven statement bits are a context tag.
 pub fn child_relation() -> SrelBundle {
-    let mut t = table("product", 0);
-    t.public_ties = 1;
-    t.num_hints = 1;
-    t.num_wires = 4;
-    t.forward_schedule.push(BitSliceOp::Hint {
-        dst: 3,
-        hint_idx: 0,
-    });
+    let mut t = public_table("product", 1, 1);
     t.constraints.push(SparseRow::product(vec![(1, 1)], 2, 3));
     let mut s = Witness::new("product", &[]).srel;
     s.tables.push(t);
@@ -2167,6 +2207,16 @@ pub fn leaf(
     engine: &dyn FusedTableEngine,
     context: u8,
     profile: TerminalProfile,
+) -> Result<Child> {
+    leaf_with_privacy(engine, context, profile, PrivacyMode::default())
+}
+
+/// Generate a leaf using the caller's local privacy policy.
+pub fn leaf_with_privacy(
+    engine: &dyn FusedTableEngine,
+    context: u8,
+    profile: TerminalProfile,
+    privacy: PrivacyMode,
 ) -> Result<Child> {
     dimensions(1, profile)?;
     if context > 127 {
@@ -2189,7 +2239,7 @@ pub fn leaf(
         &child_relation(),
         &statement,
         &[&input],
-        PrivacyMode::ZkConstantTime,
+        privacy,
         profile,
     )
     .map_err(|e| format!("child {context} failed: {e:?}"))?;
@@ -2202,9 +2252,19 @@ pub fn batch(
     count: usize,
     profile: TerminalProfile,
 ) -> Result<Vec<Child>> {
+    batch_with_privacy(engine, count, profile, PrivacyMode::default())
+}
+
+/// Generate all child proofs with the same local privacy policy as the parent.
+pub fn batch_with_privacy(
+    engine: &dyn FusedTableEngine,
+    count: usize,
+    profile: TerminalProfile,
+    privacy: PrivacyMode,
+) -> Result<Vec<Child>> {
     dimensions(count, profile)?;
     (0..count)
-        .map(|i| leaf(engine, i as u8, profile))
+        .map(|i| leaf_with_privacy(engine, i as u8, profile, privacy))
         .collect()
 }
 
@@ -2330,11 +2390,7 @@ fn graph(
 /// Ordered chain H(previous || H(statement)), starting at 32 zero bytes.
 pub fn statements_digest(children: &[Child]) -> [u8; 32] {
     children.iter().fold([0; 32], |prev, c| {
-        *blake3::Hasher::new()
-            .update(&prev)
-            .update(blake3::hash(&c.statement).as_bytes())
-            .finalize()
-            .as_bytes()
+        wire::combine(prev, *blake3::hash(&c.statement).as_bytes())
     })
 }
 
@@ -2355,7 +2411,8 @@ fn dimensions(count: usize, profile: TerminalProfile) -> Result<()> {
 /// No proof generation, proof parsing or native acceptance is involved.
 pub fn relation(n: usize, profile: TerminalProfile, product: SlotProduct) -> Result<SrelBundle> {
     dimensions(n, profile)?;
-    let (key, shape) = empty_child(profile)?;
+    let shape = empty_child(profile)?;
+    let key = terminal::expand(&shape.vk_digest, columns(profile));
     let mut g = Graph::new(true, product);
     let (iv, out) = graph(&mut g, &shape, [1], &key, [0; 32], &hash_table()?, None)?;
     Ok(lower(
@@ -2370,10 +2427,9 @@ pub fn relation(n: usize, profile: TerminalProfile, product: SlotProduct) -> Res
     .srel)
 }
 
-fn empty_child(profile: TerminalProfile) -> Result<(Vec<Ring60>, SpliffProof)> {
+fn empty_child(profile: TerminalProfile) -> Result<SpliffProof> {
     let vk = child_relation().vk_digest();
     let width = columns(profile);
-    let key = terminal::expand(&vk, width);
     let mut rice_response = vec![0; 32 + profile.rank() * 8 + 2];
     rice_response
         .extend(codec::rice_pack(&vec![0; width * 64], profile.rice(1)).ok_or("response shape")?);
@@ -2390,7 +2446,7 @@ fn empty_child(profile: TerminalProfile) -> Result<(Vec<Ring60>, SpliffProof)> {
         schnorr_digest: [0; 32],
         rice_response,
     };
-    Ok((key, shape))
+    Ok(shape)
 }
 
 /// Verify every supplied leaf natively before constructing the private
@@ -2431,11 +2487,7 @@ fn compile(children: &[Child], profile: TerminalProfile, product: SlotProduct) -
             out = final_digest;
             stages = g.stages;
         }
-        prev = *blake3::Hasher::new()
-            .update(&prev)
-            .update(&p.statement_digest)
-            .finalize()
-            .as_bytes();
+        prev = wire::combine(prev, p.statement_digest);
         values.push(g.values);
     }
     lower(
@@ -2545,6 +2597,30 @@ mod tests {
             assert!(vk.verify_with_profile(&c.statement, &c.proof, profile));
         }
         Ok((vk, children))
+    }
+
+    #[test]
+    fn packed_hints_match_unaligned_slices_and_clear_padding() {
+        let input = Hints {
+            rows: 97,
+            words: Zeroizing::new(vec![0x13579bdf, 0x89abcdef, 0xfedcba98, 1, 2, 3, 4, 0]),
+        };
+        for (start, n) in [(0, 97usize), (0, 32), (3, 65), (31, 66), (65, 32), (97, 0)] {
+            let pitch = n.div_ceil(32);
+            let mut actual = vec![!0; 2 * pitch + 3];
+            let mut expected = vec![0; actual.len()];
+            let mut public = [!0; 2];
+            input.fill_batch(start as u64, n, &mut public, &mut actual);
+            for p in 0..2 {
+                for i in 0..n {
+                    let j = start + i;
+                    let bit = (input.words[4 * p + j / 32] >> (j % 32)) & 1;
+                    expected[p * pitch + i / 32] |= bit << (i % 32);
+                }
+            }
+            assert_eq!(actual, expected);
+            assert_eq!(public, [0; 2]);
+        }
     }
 
     #[test]
@@ -2893,7 +2969,7 @@ mod tests {
                 &w.srel,
                 &w.statement,
                 &w.streams(),
-                PrivacyMode::ZkConstantTime,
+                PrivacyMode::default(),
                 profile,
             );
             assert!(
@@ -2935,7 +3011,7 @@ mod tests {
             &w.srel,
             &w.statement,
             &w.streams(),
-            PrivacyMode::ZkConstantTime,
+            PrivacyMode::default(),
             profile,
         );
         assert!(
@@ -2957,7 +3033,7 @@ mod tests {
             &w.srel,
             &w.statement,
             &w.streams(),
-            PrivacyMode::ZkConstantTime,
+            PrivacyMode::default(),
             profile,
         )
         .map_err(|e| format!("{e:?}"))?;

@@ -82,7 +82,7 @@ pub(super) fn registers(w: &mut Witness, data: &Arc<Data>, base: u32, size: u32)
             ));
         }
         let d = data.at(i as usize);
-        regs[d.rd] = regs[d.rd].wrapping_add(data.trace.delta[i as usize]);
+        regs[d.rd] = data.writeback(i as usize);
     }
     for i in 0..32 {
         l.push(WireLink::Pin(
@@ -109,12 +109,8 @@ pub(super) fn registers(w: &mut Witness, data: &Arc<Data>, base: u32, size: u32)
                 return [regs[i - 3 * n]; 2];
             }
             let old = data.trace.operands[i / 3][i % 3];
-            let delta = if i % 3 == 2 {
-                data.trace.delta[i / 3]
-            } else {
-                0
-            };
-            [old.wrapping_add(delta), old]
+            let new = if i % 3 == 2 { data.writeback(i / 3) } else { old };
+            [new, old]
         });
         out.pointer(5, |i| index(i) as u64);
     });

@@ -42,6 +42,8 @@ fn instance(n: usize) -> (SrelBundle, Vec<u8>) {
         constraints: vec![
             SparseRow::product(vec![(4, 1)], 2, 3),
             SparseRow::bilinear_product(vec![(4, 1)], vec![(2, 1)], vec![(3, 1)]),
+            SparseRow::affine_bit(vec![(2, 1), (3, 1), (4, -2)]),
+            SparseRow::affine_bit(vec![(2, 1), (3, 1), (0, 1), (4, -2)]),
             SparseRow::affine_bit(vec![(1, 1), (64, -1), (3, 127), (3, -127)]),
         ],
         forward_schedule: vec![
@@ -170,6 +172,14 @@ fn resident_partial_columns() {
     stmt[0] ^= 1;
     s.tables[0]
         .constraints
+        .push(SparseRow::affine_bit(vec![(2, 1), (3, 1), (0, -2)]));
+    assert!(matches!(
+        engine.resident_b4_fold(&s, &fl, &[&Inputs(n)], &stmt, MODE),
+        Err(ProveError::InvalidRow)
+    ));
+    s.tables[0].constraints.pop();
+    s.tables[0]
+        .constraints
         .push(SparseRow::affine_bit(vec![(2, -128)]));
     assert!(matches!(
         engine.resident_b4_fold(&s, &fl, &[&Inputs(n)], &stmt, MODE),
@@ -202,6 +212,11 @@ fn resident_pm60_receipt() {
         assert_eq!(*r, want);
     }
     drop(state);
+    let mut sparse = engine
+        .resident_fold(&s, &fl, &[&Inputs(151)], &stmt, PrivacyMode::ZkStructuralZeroSkip)
+        .unwrap();
+    assert_eq!(sparse.images(&key).unwrap(), images);
+    drop(sparse);
     let vk = VerifierKey::from_srel(s);
     let proof = spliff_prover::folded::prove_folded_standalone_with_engine(
         Some(&engine),
@@ -223,79 +238,13 @@ fn elem(i: usize) -> E4 {
 
 #[test]
 #[ignore = "requires Vulkan hardware"]
-fn range_layers_and_swapped_quadratic() {
-    use spliff_verify::b4_folded::{interpolate, join, mix};
-    let engine = VulkanRdnaEngine::try_new().unwrap();
-    let pole = elem(41);
-    let digits: Vec<_> = (0..16384).map(|i| (i * 6197) as i16).collect();
-    let counts: Vec<_> = (0..4096).map(|i| i % 13).collect();
-    let start = 4096;
-    let mut tree = engine.b4_range_tree(&digits, start, &counts, pole).unwrap();
-    let mut layers = vec![digits
-        .iter()
-        .enumerate()
-        .map(|(i, &v)| {
-            let j = i.wrapping_sub(start);
-            let (n, d) = if j < counts.len() {
-                (-counts[j], j as i64 - 2048)
-            } else {
-                (1, i64::from(v))
-            };
-            [
-                E4::from_scalar(signed60(n.into())),
-                pole.add(E4::from_scalar(signed60(d.into()))),
-            ]
-        })
-        .collect::<Vec<_>>()];
-    while layers.last().unwrap().len() > 2 {
-        let next = layers
-            .last()
-            .unwrap()
-            .chunks_exact(2)
-            .map(|v| join(v[0], v[1]))
-            .collect();
-        layers.push(next);
-    }
-    for (depth, layer) in layers.into_iter().rev().enumerate() {
-        tree.layer(depth).unwrap();
-        let mut current: Vec<_> = layer.chunks_exact(2).map(|v| [v[0], v[1]]).collect();
-        while current.len() > 512 {
-            let n = current.len() / 2;
-            let low: Vec<_> = (0..64).map(elem).collect();
-            let high: Vec<_> = (0..n / 64).map(|i| elem(97 + i)).collect();
-            let m = elem(n);
-            for swap in [false, true] {
-                let mut expected = [E4::ZERO; 2];
-                for (i, pair) in current.chunks_exact(2).enumerate() {
-                    let w = low[i % 64].mul(high[i / 64]);
-                    let a = pair[usize::from(swap)];
-                    let b = pair[usize::from(!swap)];
-                    let delta: [[E4; 2]; 2] =
-                        std::array::from_fn(|k| std::array::from_fn(|l| b[k][l].sub(a[k][l])));
-                    for (dst, v) in expected.iter_mut().zip([a, delta]) {
-                        *dst = dst.add(w.mul(mix(join(v[0], v[1]), m)));
-                    }
-                }
-                assert_eq!(
-                    tree.quadratic(&low, &high, m, swap).unwrap(),
-                    expected,
-                    "depth {depth}, n {n}"
-                );
-            }
-            let x = elem(n + 1);
-            tree.bind(x).unwrap();
-            current = current
-                .chunks_exact(2)
-                .map(|v| std::array::from_fn(|k| interpolate(v[0][k], v[1][k], x)))
-                .collect();
-        }
-        assert!(current == tree.pairs().unwrap(), "depth {depth}");
+fn signed_pcs_stripes_and_detached_w0() {
+    for mode in [MODE, PrivacyMode::ZkStructuralZeroSkip] {
+        check_pcs_stripes(mode);
     }
 }
 
-#[test]
-#[ignore = "requires Vulkan hardware"]
-fn signed_pcs_stripes_and_detached_w0() {
+fn check_pcs_stripes(mode: PrivacyMode) {
     use spliff_prover::stage1::W0Source;
     use spliff_verify::pcs::PcsKey;
     let engine = VulkanRdnaEngine::try_new().unwrap();
@@ -308,10 +257,11 @@ fn signed_pcs_stripes_and_detached_w0() {
     let digit = |i: usize, j: usize| match i % 5 {
         0 => i16::MIN,
         1 => i16::MAX,
+        2 => 0,
         _ => (i * 37 + j * 1777) as i16,
     };
     {
-        let gpu = device::Lease::new(&engine.gpu).unwrap();
+        let mut gpu = device::Lease::new(&engine.gpu, mode).unwrap();
         for (source, len) in [(W0Source::C, STRIPE + 1), (W0Source::Z, 127)] {
             cache.select(source, len);
             for first in (0..len).step_by(STRIPE) {
@@ -320,7 +270,7 @@ fn signed_pcs_stripes_and_detached_w0() {
                     .map(|i| std::array::from_fn(|j| if i < len { digit(i, j) } else { 0 }))
                     .collect();
                 let got = cache
-                    .batch(&gpu, (first == 0).then(|| key.prepared_freqs()), &data)
+                    .batch(&mut gpu, (first == 0).then(|| key.prepared_freqs()), &data)
                     .unwrap();
                 let slots: Vec<_> = data
                     .iter()
@@ -346,13 +296,7 @@ fn signed_pcs_stripes_and_detached_w0() {
             }
         }
     }
-    let pending = cache.detach(&engine).unwrap();
-    // Force descriptor reuse between retention and the delayed challenge.
-    drop(
-        engine
-            .b4_range_tree(&[0; 16384], 0, &[0; 4096], elem(9))
-            .unwrap(),
-    );
+    let pending = cache.detach(&engine, mode).unwrap();
     let result = pending.contract(&weights).unwrap();
     for (out, len) in [(result.c, STRIPE + 1), (result.z, 127)] {
         assert_eq!(out.len(), len);

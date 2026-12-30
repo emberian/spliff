@@ -66,9 +66,15 @@ calls the shared prover and checks the resulting receipt. The default
 `--engine auto` tries CUDA, Metal 4, Vulkan and CPU in order. An explicit
 device request reports initialization errors. `--stage1` uses the selected
 device for table reduction. Folded proofs can use it to trace witness
-rows with `--privacy constant|structural`, with a host fallback. The
-small direct openings run on the host. Guest execution, filesystem
-access and domain preprocessing can depend on the inputs.
+rows with a host fallback. Small direct openings run on the host.
+
+The default `--privacy structural` skips zero words and rings. Timing and
+cache accesses can reveal witness patterns, and engine scratch may retain
+data until reuse. Use `--privacy constant-time` (also `constant`) to pad
+selected operations and scrub engine scratch. Both modes support
+`--fold-k 1024` on CPU and produce identical receipts for identical inputs
+and random coins. Guest execution, file access and preprocessing can still
+depend on the inputs.
 
 For a small direct opening, use fresh output filenames.
 
@@ -389,11 +395,10 @@ cargo test -p spliff-apps --lib private_router_receipt -- --ignored
 
 `--rows` counts independent instances of the following workloads.
 
-"Private" below describes the relation: which wires are hints and which are
-statement bits. It is not a property of the receipts. These workloads exceed
-the direct limit, so their receipts are folded, and a folded receipt lets its
-holder test candidate witnesses (`VerifierKey::masks_transcript` is false).
-Do not publish such a receipt for a secret with guessable content.
+"Private" describes which wires are hints and which are statement bits.
+These workloads use folded receipts. Check the complete transcript with
+`VerifierKey::verify_hiding` and the intended terminal profile. Older
+receipts with deterministic tree roots allow candidate-witness tests.
 
 * `shielded-transfer` proves a private split into payment and change.
   A bearer note holds a `u64` and a secret 32-byte blinding. Generate

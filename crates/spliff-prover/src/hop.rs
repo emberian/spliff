@@ -30,7 +30,8 @@ pub fn try_prove_pair(
     else {
         return Err(ProveError::Unsupported);
     };
-    let mut x = Vec::with_capacity(sys.coords);
+    let rounds = (sys.equations.len() + 2).next_power_of_two().ilog2() as usize;
+    let mut x = crate::terminal_buffer(profile, sys.coords.div_ceil(PM60_D), rounds);
     engine.trace_table(table, input, privacy, &mut |n, pack, words| {
         if n == 0 || n > (sys.coords - x.len()) / width || !(1..=64).contains(&pack) {
             return Err(ProveError::Layout);

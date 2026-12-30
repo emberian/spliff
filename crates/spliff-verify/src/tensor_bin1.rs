@@ -1,24 +1,18 @@
-//! Exact 3-way All-`Bin1` Tensor projection (`R = 1024` independent rows).
+//! Exact 3-way All-`Bin1` Tensor projection (`R = 768` independent rows).
 //!
 //! Row `k` is `J_k = s1_k ⊗ s2_k ⊗ b3_k` where `s1_k ∈ Bin1^{n1}`, `s2_k ∈ Bin1^{n2}`,
 //! and `b3_k ∈ Bin1^{n3}` (`n1 * n2 * n3 = 2^{log_m}`, each entry `bit0 - bit1 ∈ {-1, 0, +1}`
 //! with weights `1/4, 1/2, 1/4`).
 //!
-//! **Exact CLT-free discrete fractional clearing (`< 2^-197`, `ConfidenceTheorems.tensor_bin1_fractional_clearing`):**
-//! Unlike Rademacher `{-1, +1}` outer factors (which suffer the `mod 2` `2×2` blindspot of
-//! `DesignLaws.tooth13_rademacher_tensor_mod2_blindspot`), sampling every tensor factor from `Bin1`
-//! clears any reduced rational `x = u/nu` with `nu ∤ u_{i1,i2,i3}` with probability `>= 1/8` per row
-//! (`<= 7/8` pass rate per row). Across `R = 1024` (`16 * 64`, exact power-of-two `FoldedLayout` stride)
-//! independent rows, the exact CLT-free error is `(7/8)^1024 < 2^-197`.
-//!
-//! Evaluation visits `1024 * (n1 + n2 + n3)` signed entries (50% zeros per factor, 75% zero outer products).
-//! Each factor fits in `<= 8 MiB` even at `MAX_LOG_J = 38`.
+//! The three factors share one XOF stream in outer-to-inner order.
+//! Each signed entry is the difference of two consecutive bits.
 
 use alloc::{vec, vec::Vec};
 use spliff_core::{Transcript, E4};
 
-pub const R: usize = 1024;
-/// The largest factor occupies at most `1024 × 8192` signed bytes (`8 MiB`).
+/// Three-factor clearing at 768 rows is bounded in ConfidenceTheorems.lean.
+pub const R: usize = 768;
+/// The largest factor occupies at most `768 × 8192` signed bytes (`6 MiB`).
 /// The logical coordinate is a u64 even on 32-bit verifier targets.
 pub const MAX_LOG_J: usize = 38;
 
@@ -33,6 +27,43 @@ pub struct TensorBin1 {
     pub s2: Vec<i8>,
     /// `R` rows of `n3 = 1 << l3` `Bin1` values (`-1, 0, +1`, probs `1/4, 1/2, 1/4`).
     pub b3: Vec<i8>,
+}
+
+/// Decode complete groups of four in bounded scratch space. Each worker
+/// reads its own byte range, including when a previous axis ended mid-block.
+pub(crate) fn sample_bin1(xof: &mut blake3::OutputReader, len: usize) -> Option<Vec<i8>> {
+    const CHUNK: usize = 16 * 1024;
+    if len % 4 != 0 {
+        return None;
+    }
+    let mut out = Vec::new();
+    out.try_reserve_exact(len).ok()?;
+    out.resize(len, 0);
+    let decode = |reader: &mut blake3::OutputReader, dst: &mut [i8]| {
+        let mut bytes = [0u8; CHUNK / 4];
+        reader.fill(&mut bytes[..dst.len() / 4]);
+        for (group, &b) in dst.as_chunks_mut::<4>().0.iter_mut().zip(&bytes) {
+            *group = [0, 2, 4, 6]
+                .map(|i| ((b >> i) & 1) as i8 - ((b >> (i + 1)) & 1) as i8);
+        }
+    };
+    #[cfg(all(feature = "std", not(target_family = "wasm")))]
+    if len >= 8 * CHUNK && rayon::current_num_threads() > 1 {
+        use rayon::prelude::*;
+        let base = xof.position();
+        let end = base.checked_add((len / 4) as u64)?;
+        out.par_chunks_mut(CHUNK).enumerate().for_each(|(i, dst)| {
+            let mut reader = xof.clone();
+            reader.set_position(base + (i * (CHUNK / 4)) as u64);
+            decode(&mut reader, dst);
+        });
+        xof.set_position(end);
+        return Some(out);
+    }
+    for chunk in out.chunks_mut(CHUNK) {
+        decode(xof, chunk);
+    }
+    Some(out)
 }
 
 fn eq_e4_seq(r: &[E4]) -> Vec<E4> {
@@ -174,24 +205,11 @@ impl TensorBin1 {
         let (n1, n2, n3) = (1usize << l1, 1usize << l2, 1usize << l3);
 
         let mut xof =
-            blake3::Hasher::new_keyed(&tr.squeeze_digest(b"tensor-bin1/v2")).finalize_xof();
+            blake3::Hasher::new_keyed(&tr.squeeze_digest(b"tensor-bin1/v3")).finalize_xof();
 
-        let mut sample_bin1 = |len: usize| -> Vec<i8> {
-            // All three lengths are multiples of R. Decode four signed
-            // entries per XOF byte, preserving the original bit order.
-            let mut raw = vec![0u8; len / 4];
-            xof.fill(&mut raw);
-            let mut out = vec![0; len];
-            for (dst, &b) in out.as_chunks_mut::<4>().0.iter_mut().zip(&raw) {
-                *dst = [0, 2, 4, 6]
-                    .map(|shift| ((b >> shift) & 1) as i8 - ((b >> (shift + 1)) & 1) as i8);
-            }
-            out
-        };
-
-        let s1 = sample_bin1(R * n1);
-        let s2 = sample_bin1(R * n2);
-        let b3 = sample_bin1(R * n3);
+        let s1 = sample_bin1(&mut xof, R * n1)?;
+        let s2 = sample_bin1(&mut xof, R * n2)?;
+        let b3 = sample_bin1(&mut xof, R * n3)?;
         Some(Self {
             l1,
             l2,
@@ -212,11 +230,21 @@ impl TensorBin1 {
     pub fn apply_bits(&self, bits: &[u64], m: usize) -> [i32; R] {
         assert!(bits.len() >= m.div_ceil(64));
         let (n1, n2, n3) = (1usize << self.l1, 1usize << self.l2, 1usize << self.l3);
+        assert!(m as u64 <= 1u64 << (self.l1 + self.l2 + self.l3));
         let mut out = [0i32; R];
-        for k in 0..R {
+        let project = |(k, result): (usize, &mut i32)| {
             let s1 = &self.s1[k * n1..(k + 1) * n1];
             let s2 = &self.s2[k * n2..(k + 1) * n2];
             let b3 = &self.b3[k * n3..(k + 1) * n3];
+            // Every full inner axis starts on a word boundary. The signs
+            // are public and reused for all outer coordinates of this row.
+            let mut masks = [(0u64, 0u64); (1 << (MAX_LOG_J / 3)) / 64];
+            for (mask, signs) in masks.iter_mut().zip(b3.chunks_exact(64)) {
+                for (i, &sign) in signs.iter().enumerate() {
+                    mask.0 |= u64::from(sign == 1) << i;
+                    mask.1 |= u64::from(sign == -1) << i;
+                }
+            }
             let mut acc = 0i64;
             for i1 in 0..n1 {
                 if s1[i1] == 0 {
@@ -238,18 +266,30 @@ impl TensorBin1 {
                     };
                     let limit = n3.min(m - base2);
                     let mut acc2 = 0i64;
-                    for i3 in 0..limit {
+                    let words = limit / 64;
+                    for (i, &(pos, neg)) in masks[..words].iter().enumerate() {
+                        let word = bits[base2 / 64 + i];
+                        acc2 += i64::from((word & pos).count_ones())
+                            - i64::from((word & neg).count_ones());
+                    }
+                    for i3 in words * 64..limit {
                         let idx = base2 + i3;
-                        if (bits[idx / 64] >> (idx % 64)) & 1 != 0 {
-                            acc2 += i64::from(b3[i3]);
-                        }
+                        let bit = (bits[idx / 64] >> (idx % 64)) & 1;
+                        acc2 += i64::from(b3[i3]) * bit as i64;
                     }
                     acc1 += i64::from(s2[i2]) * acc2;
                 }
                 acc += i64::from(s1[i1]) * acc1;
             }
-            out[k] = i32::try_from(acc).expect("projection exceeds i32");
+            *result = i32::try_from(acc).expect("projection exceeds i32");
+        };
+        #[cfg(all(feature = "std", not(target_family = "wasm")))]
+        if m >= 512 && rayon::current_num_threads() > 1 {
+            use rayon::prelude::*;
+            out.par_iter_mut().enumerate().for_each(project);
+            return out;
         }
+        out.iter_mut().enumerate().for_each(project);
         out
     }
 
@@ -295,6 +335,37 @@ impl TensorBin1 {
 mod tests {
     use super::*;
     use spliff_core::field::signed60;
+
+    #[test]
+    fn bin1_chunks_preserve_the_stream_and_signed_bit_order() {
+        let mut reader = blake3::Hasher::new_keyed(&[13; 32]).finalize_xof();
+        let mut reference = reader.clone();
+        for n in [4, 16384, 16388, 131072, 131084, 16] {
+            let mut bytes = vec![0; n / 4];
+            reference.fill(&mut bytes);
+            let got = sample_bin1(&mut reader, n).unwrap();
+            for (i, &x) in got.iter().enumerate() {
+                let pair = bytes[i / 4] >> (2 * (i % 4));
+                assert_eq!(x, (pair & 1) as i8 - ((pair >> 1) & 1) as i8);
+            }
+        }
+    }
+
+    #[test]
+    fn packed_projection_handles_partial_words() {
+        let mut tr = Transcript::cascade();
+        let j = TensorBin1::new(&mut tr, 21).unwrap();
+        let bits = [0x3af1_8bb2_c04e_51bd_u64; 10];
+        let n = 597;
+        for (k, got) in j.apply_bits(&bits, n).into_iter().enumerate() {
+            let want: i32 = (0..n).map(|i| {
+                let bit = (bits[i / 64] >> (i % 64)) & 1;
+                let sign = j.s1[k * 128] * j.s2[k * 128 + i / 128] * j.b3[k * 128 + i % 128];
+                i32::from(sign) * bit as i32
+            }).sum();
+            assert_eq!(got, want);
+        }
+    }
 
     #[test]
     fn large_tensor_selects_high_coordinate() {

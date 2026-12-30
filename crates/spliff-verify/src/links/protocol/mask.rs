@@ -71,18 +71,17 @@ pub struct Reduced {
 
 /// `1 - 2X`, then `X (X - 1) X^k`: a basis of the zero-sum polynomials
 /// of degree at most `d`.
-fn zero_sum(d: usize, x: F) -> Vec<F> {
-    let mut out = Vec::with_capacity(d);
-    let mut p = x.mul(x.sub(F::ONE));
-    for k in 0..d {
-        if k == 0 {
-            out.push(F::ONE.sub(x.add(x)));
+fn zero_sum(d: usize, x: F) -> impl ExactSizeIterator<Item = F> {
+    let mut power = x.mul(x.sub(F::ONE));
+    (0..d).map(move |i| {
+        if i == 0 {
+            F::ONE.sub(x.add(x))
         } else {
-            out.push(p);
-            p = p.mul(x);
+            let term = power;
+            power = power.mul(x);
+            term
         }
-    }
-    out
+    })
 }
 
 impl<'a> Session<'a> {
@@ -124,8 +123,9 @@ impl<'a> Session<'a> {
         self.next as usize
     }
     pub fn alloc(&mut self) -> u32 {
-        self.next += 1;
-        self.next - 1
+        let index = self.next;
+        self.next = index.checked_add(1).expect("pad index overflow");
+        index
     }
     /// The prover's value of the running claim on `f`. Zero for every
     /// other party.
@@ -164,7 +164,7 @@ impl<'a> Session<'a> {
             _ => self.io.value(q)?,
         };
         tr.absorb_e4(&w);
-        Some(Aff::public(w).sub(&Aff::pad(k, F::ONE)))
+        Some(Aff::pad(k, F::ZERO.sub(F::ONE)).add_public(w))
     }
 
     /// Send `(1 - x) v + x pad_k` and return it with the hidden `v`.
@@ -187,7 +187,7 @@ impl<'a> Session<'a> {
             Mode::Clear => return None,
         };
         tr.absorb_e4(&w);
-        Some((w, Aff::public(w).sub(&Aff::pad(k, x)).scale(keep.inv()?)))
+        Some((w, Aff::pad(k, F::ZERO.sub(x)).add_public(w).scale(keep.inv()?)))
     }
 
     /// Require `aff == 0`.
@@ -254,20 +254,16 @@ impl<'a> Session<'a> {
             Work::Projection(..) => b"projection",
         };
         let mut st = self.begin(tr, tag, claim, n, d, extra);
-        let mut y = if matches!(work, Work::Address(..)) {
-            Vec::with_capacity(3)
-        } else {
-            Vec::new()
-        };
+        let mut y = Vec::new();
         if !self.dry() {
             self.io.start(work)?;
         }
         for _ in 0..n {
-            y = if self.dry() {
-                vec![F::ZERO; d + 1]
+            if self.dry() {
+                y.resize(d.checked_add(1)?, F::ZERO);
             } else {
-                self.io.round_reusing(d, y)?
-            };
+                y = self.io.round_reusing(d, y)?;
+            }
             let x = self.round(tr, &mut st, d, &mut y)?;
             if !self.dry() {
                 self.io.bind(x);
@@ -277,21 +273,21 @@ impl<'a> Session<'a> {
     }
 
     fn round(&mut self, tr: &mut Transcript, st: &mut Reduced, d: usize, y: &mut [F]) -> Option<F> {
-        if y.len() != d + 1 || d == 0 {
+        if y.len() != d.checked_add(1)? || d == 0 || st.r.len() >= st.total {
             return None;
         }
         let first = st.r.is_empty();
         let masked = self.masked();
-        let pads: Vec<u32> = if masked {
-            (0..d).map(|_| self.alloc()).collect()
-        } else {
-            Vec::new()
-        };
+        let start = self.next;
+        if masked {
+            self.next = start.checked_add(u32::try_from(d).ok()?)?;
+        }
+        let pads = start..self.next;
         if let Mode::Prove(secret) = self.mode {
             let shift = st.shift.eval(secret)?;
             for (t, v) in y.iter_mut().enumerate() {
                 let mut mask = shift;
-                for (&k, b) in pads.iter().zip(zero_sum(d, F::from_scalar(t as u64))) {
+                for (k, b) in pads.clone().zip(zero_sum(d, F::from_scalar(t as u64))) {
                     mask = mask.add(b.mul(*secret.get(k as usize)?));
                 }
                 *v = v.add(mask);
@@ -316,7 +312,7 @@ impl<'a> Session<'a> {
         st.public = interpolate(y, x);
         if masked {
             let mut next = core::mem::take(&mut st.shift);
-            next.terms.extend(pads.into_iter().zip(zero_sum(d, x)));
+            next.terms.extend(pads.zip(zero_sum(d, x)));
             st.shift = next.scale(F::from_scalar(P60.div_ceil(2)));
         }
         st.r.push(x);
@@ -382,19 +378,17 @@ mod tests {
     fn zero_sum_basis_spans_degree_d_with_zero_boolean_sum() {
         let mut tr = Transcript::new(&[5; 32], &[6; 32]);
         for d in 1..=9 {
-            let zero = zero_sum(d, F::ZERO);
-            let one = zero_sum(d, F::ONE);
-            for (a, b) in zero.iter().zip(&one) {
-                assert_eq!(a.add(*b), F::ZERO);
+            for (a, b) in zero_sum(d, F::ZERO).zip(zero_sum(d, F::ONE)) {
+                assert_eq!(a.add(b), F::ZERO);
             }
             // The d basis polynomials are independent: the leading one has
             // exact degree d, and each prefix is the basis for a lower d.
             let x = tr.draw_e4(b"x");
-            let at = zero_sum(d, x);
+            let at: Vec<_> = zero_sum(d, x).collect();
             assert_eq!(at.len(), d);
-            assert_eq!(at[..d - 1], zero_sum(d - 1, x)[..]);
+            assert!(at[..d - 1].iter().copied().eq(zero_sum(d - 1, x)));
             let grid: Vec<_> = (0..=d as u64)
-                .map(|t| zero_sum(d, F::from_scalar(t))[d - 1])
+                .map(|t| zero_sum(d, F::from_scalar(t)).last().unwrap())
                 .collect();
             assert_eq!(interpolate(&grid, x), at[d - 1]);
             if d > 1 {

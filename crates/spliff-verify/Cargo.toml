@@ -13,6 +13,7 @@ std = ["spliff-core/std", "dep:rayon"]
 [dependencies]
 blake3 = { workspace = true }
 spliff-core = { workspace = true, default-features = false }
+zeroize = { version = "1", default-features = false, features = ["alloc"] }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 rayon = { workspace = true, optional = true }

@@ -19,33 +19,39 @@ pub(super) struct Cache {
     active: Option<usize>,
 }
 
-// A W0 lookup may itself use the same CUDA engine. Hold only the
-// allocations across transcript barriers, never its mutex or context.
+// Hold only allocations across transcript barriers, never the mutex or context.
 struct Pending<'a> {
     engine: &'a CudaAmpereEngine,
+    privacy: PrivacyMode,
     cache: Cache,
 }
 
 impl W0Contraction for Pending<'_> {
-    fn contract(self: Box<Self>, weights: &[E4; 64]) -> Proof<W0Projection> {
+    fn contract(mut self: Box<Self>, weights: &[E4; 64]) -> Proof<W0Projection> {
         let mut gpu = self.engine.session.lock().map_err(|_| ProveError::Layout)?;
         let _ctx = gpu.d.bind().map_err(failure)?;
-        self.cache.contract(&mut gpu, weights).map_err(failure)
+        gpu.touch(self.privacy);
+        let result = self.cache.contract(&mut gpu, weights);
+        // Keep the lock through cleanup and surface a failed wipe to the caller.
+        let own = self.cache.release(&mut gpu);
+        let scratch = gpu.scrub();
+        own.and(scratch).map_err(failure)?;
+        result.map_err(failure)
     }
 }
 
 impl Drop for Pending<'_> {
-    // The contraction leaves its weights and results in the session
-    // scratch. Zero that and the retained digits independently.
+    // Also release retained digits if the proof stops before contraction.
     fn drop(&mut self) {
-        let cleared = match self.engine.session.lock() {
-            Ok(mut gpu) => gpu.d.bind().and_then(|_ctx| {
-                let own = self.cache.release(&mut gpu);
-                let scratch = gpu.scrub();
-                own.and(scratch)
-            }),
-            Err(_) => Err("CUDA session poisoned".into()),
-        };
+        if self.cache.sources.iter().all(Option::is_none) {
+            return;
+        }
+        let mut gpu = self.engine.session.lock().unwrap_or_else(|e| e.into_inner());
+        gpu.touch(self.privacy);
+        let cleared = gpu.d.bind().and_then(|_ctx| {
+            let own = self.cache.release(&mut gpu);
+            own.and(gpu.scrub())
+        });
         if let Err(msg) = cleared {
             eprintln!("CUDA W0 cache could not clear device memory: {msg}");
         }
@@ -56,12 +62,14 @@ impl Cache {
     pub fn detach<'a>(
         &mut self,
         engine: &'a CudaAmpereEngine,
+        privacy: PrivacyMode,
     ) -> Option<Box<dyn W0Contraction + 'a>> {
         if self.sources.iter().all(Option::is_none) {
             return None;
         }
         Some(Box::new(Pending {
             engine,
+            privacy,
             cache: std::mem::take(self),
         }))
     }
@@ -154,8 +162,7 @@ impl Cache {
         Ok(result)
     }
 
-    /// Zero the retained digits, then free them. See `retire` for what
-    /// happens to a buffer that could not be zeroed.
+    /// Release retained digits under the originating proof’s privacy policy.
     pub fn release(&mut self, gpu: &mut Session) -> Result<()> {
         self.active = None;
         let buffers: Vec<_> = self
@@ -164,7 +171,7 @@ impl Cache {
             .filter_map(Option::take)
             .map(|d| d.ptr)
             .collect();
-        crate::driver::retire(gpu, &buffers)
+        gpu.retire_buffers(&buffers)
     }
 }
 

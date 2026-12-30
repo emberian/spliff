@@ -9,6 +9,7 @@ pub struct Digest {
     index: u32,
     chain: spliff_cpu::composite::PanelChain,
     fragments: Option<Vec<Cv>>,
+    stack: Vec<(u32, Cv)>,
 }
 impl Digest {
     pub fn new(key: Cv) -> Self {
@@ -17,6 +18,7 @@ impl Digest {
             index: 0,
             chain: spliff_cpu::composite::PanelChain::new(key),
             fragments: None,
+            stack: Vec::new(),
         }
     }
     pub fn range(key: Cv, index: usize) -> Result<Self, String> {
@@ -46,21 +48,21 @@ impl Digest {
     ) -> u32 {
         let words = 4 + cols * (spliff_core::b4::IMAGE as u32 + cols + gram[7]);
         let count = words.div_ceil(256);
-        let mut params = vec![
+        let mut params = [0; 17];
+        params[..9].copy_from_slice(&[
             images, gram[4], gram[5], gram[6], cols, rows, self.index, words, dst,
-        ];
-        params.extend(
-            self.key
-                .chunks_exact(4)
-                .map(|b| u32::from_le_bytes(b.try_into().unwrap())),
-        );
+        ]);
+        for (word, bytes) in params[9..].iter_mut().zip(self.key.as_chunks::<4>().0) {
+            *word = u32::from_le_bytes(*bytes);
+        }
         gpu.dispatch(crate::device::PANEL_DIGEST, &params, count.div_ceil(64), 1);
         self.index += 1;
         count
     }
 
-    pub fn consume(&mut self, data: &[u32], count: u32, cols: usize) -> Vec<i8> {
-        let mut stack: Vec<(u32, Cv)> = Vec::new();
+    pub fn consume(&mut self, data: &[u32], count: u32, alpha: &mut [i8]) {
+        let stack = &mut self.stack;
+        stack.clear();
         let mut i = 0;
         let mode = Mode::KeyedHash(&self.key);
         while i < count {
@@ -95,18 +97,6 @@ impl Digest {
             self.chain.push(root)
         }
         xof.set_position(0);
-        let mut alpha = Vec::with_capacity(cols);
-        while alpha.len() < cols {
-            let mut block = [0; 128];
-            xof.fill(&mut block);
-            alpha.extend(
-                block
-                    .into_iter()
-                    .filter(|&b| b != 255)
-                    .take(cols - alpha.len())
-                    .map(|b| b.wrapping_sub(127) as i8),
-            );
-        }
-        alpha
+        spliff_cpu::panel::sample_alpha_xof(xof, alpha);
     }
 }

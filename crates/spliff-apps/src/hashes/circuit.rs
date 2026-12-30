@@ -149,18 +149,14 @@ impl Gates {
         }
         (0..8).flat_map(|i| self.sum(&[src[i], v[i]])).collect()
     }
-    fn blake(&mut self, src: &[Word], dynamic: bool) -> Vec<u32> {
+    fn blake(&mut self, src: &[Word]) -> Vec<u32> {
         let mut v = [[0; 32]; 16];
         v[..8].copy_from_slice(&src[..8]);
         for i in 0..4 {
             v[8 + i] = constant(IV[i]);
         }
-        if dynamic {
-            v[12] = src[26];
-            v[13] = src[27];
-        }
-        v[14] = if dynamic { src[24] } else { constant(64) };
-        v[15] = if dynamic { src[25] } else { constant(11) };
+        v[14] = constant(64);
+        v[15] = constant(11);
         let mut m: [Word; 16] = src[8..24].try_into().unwrap();
         for _ in 0..7 {
             for i in 0..8 {
@@ -347,26 +343,20 @@ impl Gates {
 fn constant(v: u32) -> Word {
     from_fn(|j| v >> j & 1)
 }
-pub(super) fn build(h: Hash, fast: bool, dynamic: bool, public: bool) -> TableSpec {
+pub(super) fn build(h: Hash, fast: bool, public: bool) -> TableSpec {
     let (input, output) = match h {
         Hash::Simon128 => (128, 128),
         Hash::Keccak => (1624, 1600),
-        _ => (if dynamic { 896 } else { 768 }, 256),
+        _ => (768, 256),
     };
     let mode = if fast { "fastbool" } else { "integer" };
     let ties = if public { output } else { 0 };
     let keep_output = !public || h == Hash::Keccak;
-    let mut t = table(
+    let t = public_table(
         &format!("{}-{mode}", h.name()),
+        ties,
         input + if keep_output { output } else { 0 },
     );
-    t.public_ties = ties;
-    t.num_wires += ties;
-    for op in &mut t.forward_schedule {
-        if let Hint { dst, .. } = op {
-            *dst += ties
-        }
-    }
     let mut g = Gates { t, fast };
     if h == Hash::Keccak {
         linear(
@@ -379,7 +369,7 @@ pub(super) fn build(h: Hash, fast: bool, dynamic: bool, public: bool) -> TableSp
         .collect();
     let out = match h {
         Hash::Sha256 => g.sha(&words),
-        Hash::Blake3 => g.blake(&words, dynamic),
+        Hash::Blake3 => g.blake(&words),
         Hash::Simon128 => g.simon(),
         Hash::Keccak => g.keccak(None),
     };
@@ -413,7 +403,7 @@ pub(super) fn chain_rounds(fast: bool, public: bool) -> (TableSpec, spliff_core:
         let outputs = g.keccak(Some(mask));
         (g.t, outputs)
     } else {
-        let t = build(Hash::Keccak, fast, false, public);
+        let t = build(Hash::Keccak, fast, public);
         let out = 2 + t.public_ties + 1624;
         (t, (out..out + 1600).collect())
     };

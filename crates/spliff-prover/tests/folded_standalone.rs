@@ -170,7 +170,7 @@ fn gram_and_v8_layout_boundaries() {
 
 #[test]
 fn folded_standalone_unlinked_and_sha256_and_rv64im() {
-    // 1. Unlinked table exceeding direct limit (2000 rows * 5 wires = 10,000 coords)
+    // Exercise the explicit folded route on a single unlinked table.
     let t = TableSpec {
         name: "and_pub".into(),
         num_wires: 5,
@@ -492,8 +492,8 @@ fn offdiag_gram_uniform_columns_zero_overhead_and_adversarial_tamper() {
     let p_uniform =
         prove_folded_standalone(&vk_uniform, &stmt, &[&honest], TerminalProfile::ZeroAbortZk)
             .expect("uniform prove failed");
-    // Zero extra proof bytes on the wire! (ZeroAbortZk uses deterministic seed or identical structure;
-    // verify both prove & verify cleanly and check Wasm single-table path.)
+    // Both randomized openings verify. Compare their fixed transcript sections below.
+    assert!(vk_plain.verify(&stmt, &p_plain));
     assert!(vk_uniform.verify(&stmt, &p_uniform));
     assert!(vk_wasm.verify_single_table(&stmt, &p_uniform));
     // Verify identical sumcheck round count (0 extra rounds!).

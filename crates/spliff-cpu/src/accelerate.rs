@@ -1,6 +1,6 @@
-//! Replay and standalone folds share the same striped Accelerate kernel.
+//! Striped Accelerate projections and the standalone packed fold.
 #[cfg(target_arch = "aarch64")]
-pub(super) use spliff_prover::accelerate::{fold_neon, ProjectionScratch};
+pub(super) use spliff_prover::accelerate::ProjectionScratch;
 pub use spliff_prover::accelerate::{fold, Projection};
 
 #[cfg(test)]

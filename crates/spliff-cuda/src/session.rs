@@ -1,4 +1,6 @@
-use crate::driver::{wipe_all, DevicePtr, Driver, Event, Function, Result, Retire, Stream};
+use crate::driver::{
+    free_all, retire, wipe_all, Cleanup, DevicePtr, Driver, Event, Function, Result, Stream,
+};
 use crate::plan::*;
 use crate::Source;
 use spliff_cpu::composite::Fragment;
@@ -15,7 +17,7 @@ pub struct KernelTimes {
     pub sumcheck_ms: f64,
     /// Packed W stores, including warp and ring padding.
     pub panel_store_bytes: u64,
-    /// Eight words per active ring read by the one-pass B4 kernel.
+    /// Logical B4 input, eight words per active ring and live column.
     pub commitment_read_bytes: u64,
     /// Logical W traffic of the later fold. Cache misses are unknown.
     pub fold_read_bytes: u64,
@@ -64,12 +66,14 @@ impl Queue {
 
 const TREE: usize = 65536;
 const PARENT_THREADS: u32 = 128;
-const SERIAL_WORDS: usize = 256 + 4 + MAX_K * (CM_WORDS + MAX_K + PROJECTIONS);
-/// `Session::serialized` points this many bytes into its allocation.
-const SERIAL_HEAD: u64 = 1024;
+const SERIAL_WORDS: usize = 4 + MAX_K * (CM_WORDS + MAX_K + PROJECTIONS);
 
 // Hold 16 columns of both prime transforms for the widest stacked key.
 const STRIPE_BYTES: usize = 16 * KEY_BITS / 256 * 512 * 4;
+const PROJECTION_BYTES: usize = PROJECTIONS * 2 * MAX_WIDTH / 8;
+const _: () = assert!(PROJECTION_BYTES >= RING_BYTES);
+const _: () = assert!(IMMA_KEY_WORDS + TWIDDLE_WORDS <= INPUT_WORDS);
+const _: () = assert!(KEY_WORDS + TWIDDLE_WORDS <= INPUT_WORDS);
 struct Imma {
     ntt: Function,
     gemm: Function,
@@ -81,12 +85,10 @@ struct Gather {
     gather: Function,
     dense: DevicePtr,
     indices: DevicePtr,
-    invalid: DevicePtr,
 }
 
 pub struct Session {
     hot: Option<Gather>,
-    check_hot: bool,
     pub d: Driver,
     compute: Stream,
     queues: [Queue; 2],
@@ -111,7 +113,6 @@ pub struct Session {
     fold: Function,
     key: DevicePtr,
     key_blocks: usize,
-    twiddles_loaded: bool,
     table: DevicePtr,
     program: DevicePtr,
     projection: DevicePtr,
@@ -146,20 +147,6 @@ macro_rules! launch {
     }}
 }
 
-impl Retire for Session {
-    fn wipe(&mut self, ptr: DevicePtr) -> Result<()> {
-        self.d.wipe(self.compute, ptr)
-    }
-    fn settle(&mut self) -> Result<()> {
-        self.d.sync(self.compute)
-    }
-    fn free(&mut self, ptr: DevicePtr) -> Result<()> {
-        self.d.free(ptr)
-    }
-}
-
-#[path = "range.rs"]
-pub(crate) mod range;
 #[path = "resident.rs"]
 pub(crate) mod resident;
 
@@ -186,7 +173,6 @@ impl Session {
         };
         let s = Self {
             hot: None,
-            check_hot: false,
             compute: d.stream()?,
             queues: [Queue::new(&mut d)?, Queue::new(&mut d)?],
             trace: d.function(c"trace_bitslice_32_csa")?,
@@ -206,8 +192,8 @@ impl Session {
             cv: d.alloc(TREE * 32)?,
             subtrees: d.alloc(TREE * 32)?,
             seed: d.alloc(32)?,
-            serialized: d.alloc(SERIAL_WORDS * 4)? + SERIAL_HEAD,
-            fold: d.function(c"fold_int8_imma")?,
+            serialized: d.alloc(SERIAL_WORDS * 4)?,
+            fold: d.function(c"fold_int8_popc")?,
             // Reserve one extra slot past the resident prefix for out-of-prefix global tiles.
             key: d.alloc(
                 (if imma.is_some() {
@@ -219,10 +205,9 @@ impl Session {
             )?,
             imma,
             key_blocks: 0,
-            twiddles_loaded: false,
             table: d.alloc(TWIDDLE_WORDS * 4)?,
             program: d.alloc(PLAN_WORDS * 4)?,
-            projection: d.alloc(PROJECTIONS * 2 * MAX_WIDTH / 8)?,
+            projection: d.alloc(PROJECTION_BYTES)?,
             ring: d.alloc(RING_BYTES)?,
             live: d.alloc(KEY_BITS / 256 / 8)?,
             gram: d.alloc(MAX_K * (MAX_K + 1) * 4)?,
@@ -240,6 +225,11 @@ impl Session {
         Ok(s)
     }
 
+    // A structural call cannot cancel an earlier failed cleanup.
+    pub fn touch(&mut self, privacy: spliff_core::PrivacyMode) {
+        self.d.needs_scrub |= privacy == spliff_core::PrivacyMode::ZkConstantTime;
+    }
+
     // A driver error can leave a DMA in flight. Once work is queued, an
     // incomplete call retires the session so pinned pages cannot be reused.
     pub fn begin(&mut self) -> Result<()> {
@@ -247,13 +237,16 @@ impl Session {
             return Err("previous CUDA operation failed; reinitialize the engine".into());
         }
         self.valid = false;
+        self.d.idle = false;
         Ok(())
     }
     pub fn complete(&mut self) {
         self.valid = true;
+        self.d.idle = true;
     }
     pub fn retire_session(&mut self) {
         self.valid = false;
+        self.d.idle = false;
     }
 
     /// Base addresses of the session buffers a proof writes. The B4 key
@@ -268,7 +261,7 @@ impl Session {
             self.cv,
             self.subtrees,
             self.seed,
-            self.serialized - SERIAL_HEAD,
+            self.serialized,
             self.program,
             self.projection,
             self.ring,
@@ -283,29 +276,66 @@ impl Session {
             buffers.push(imma.bytes);
         }
         if let Some(hot) = &self.hot {
-            buffers.extend([hot.dense, hot.indices, hot.invalid]);
+            buffers.extend([hot.dense, hot.indices]);
         }
         buffers
     }
 
-    /// Zero what a proof left in the session: the device buffers of
+    /// For constant-time jobs, clear the device buffers of
     /// `scratch` and the pinned staging pages. Every fill is attempted and
     /// the first error is returned. The context must be bound. Buffers a
     /// proof allocated for itself are zeroed by `retire` when it frees them.
     pub fn scrub(&mut self) -> Result<()> {
-        let buffers = self.scratch();
-        let mut status = wipe_all(self, &buffers);
-        for q in 0..self.queues.len() {
-            let synced = self.d.sync(self.queues[q].transfer);
+        if !self.d.needs_scrub {
+            return Ok(());
+        }
+        // An enqueue can fail between the upload and the compute stream's
+        // wait on ready. Drain both writers before clearing their inputs.
+        let mut status = Ok(());
+        for q in &self.queues {
+            let synced = self.d.sync(q.transfer);
             if status.is_ok() {
                 status = synced;
             }
         }
-        self.d.wipe_pinned();
+        let buffers = self.scratch();
+        let status = status.and(wipe_all(&mut Cleanup(&mut self.d, self.compute), &buffers));
+        // A failed wait can leave DMA using a page. On error confirm all
+        // streams are idle or defer the host wipe to driver teardown.
+        if status.is_ok() || self.d.drain().is_ok() {
+            self.d.wipe_pinned();
+        }
+        if status.is_err() {
+            self.retire_session();
+        } else if self.valid {
+            // All proof-local frees precede this wipe. On failure leave the
+            // flag set so Driver::drop also retries any retained allocation.
+            self.d.needs_scrub = false;
+        }
         status
     }
 
-    pub fn load_key(&mut self, key: &[B4Ring], roots: [u32; 2]) -> Result<()> {
+    fn retire_buffers(&mut self, buffers: &[DevicePtr]) -> Result<()> {
+        if buffers.is_empty() {
+            return Ok(());
+        }
+        let status = if self.d.needs_scrub {
+            retire(&mut Cleanup(&mut self.d, self.compute), buffers)
+        } else {
+            // The last readback normally settled all writers. A failed
+            // enqueue can still own a buffer, so drain on that path only.
+            if !self.valid {
+                self.d.drain()?;
+            }
+            free_all(&mut Cleanup(&mut self.d, self.compute), buffers)
+        };
+        if status.is_err() {
+            self.retire_session();
+        }
+        status
+    }
+
+    pub fn load_key(&mut self, key: &[B4Ring]) -> Result<()> {
         let _ctx = self.d.bind()?;
         if key.len() != B4_RANK * 256 || self.key_blocks >= KEY_BITS / CAP {
             return Err("expected a full B4 block key".into());
@@ -313,9 +343,8 @@ impl Session {
         let imma = self.imma.is_some();
         let key_words = if imma { IMMA_KEY_WORDS } else { KEY_WORDS };
         let h = self.queues[0].host;
-        let dst = unsafe { std::slice::from_raw_parts_mut(h, key_words + TWIDDLE_WORDS) };
-        pack_key(&mut dst[..key_words], key, imma);
-        dst[key_words..].copy_from_slice(&twiddles(roots));
+        let dst = unsafe { std::slice::from_raw_parts_mut(h, key_words) };
+        pack_key(dst, key, imma);
         unsafe {
             self.d.upload(
                 self.compute,
@@ -323,12 +352,15 @@ impl Session {
                 h,
                 key_words,
             )?;
-            self.d
-                .upload(self.compute, self.table, h.add(key_words), TWIDDLE_WORDS)?;
+            if self.key_blocks == 0 {
+                let table = twiddles(spliff_core::b4::ROOTS);
+                let src = h.add(key_words);
+                src.copy_from_nonoverlapping(table.as_ptr(), TWIDDLE_WORDS);
+                self.d.upload(self.compute, self.table, src, TWIDDLE_WORDS)?;
+            }
         }
         self.d.sync(self.compute)?;
         self.key_blocks += 1;
-        self.twiddles_loaded = true;
         Ok(())
     }
 
@@ -349,6 +381,48 @@ impl Session {
         Ok(())
     }
 
+    fn upload_u64s(&mut self, base: DevicePtr, words: &[u64]) -> Result<()> {
+        // SAFETY: the driver requires a little-endian host. u64 has
+        // sufficient alignment for u32 and contains no padding.
+        let raw = unsafe {
+            std::slice::from_raw_parts(words.as_ptr().cast::<u32>(), words.len() * 2)
+        };
+        self.setup_copy(base, raw)?;
+        self.times.upload_bytes += std::mem::size_of_val(words) as u64;
+        Ok(())
+    }
+
+    fn upload_digits(&mut self, base: DevicePtr, digits: &[i16]) -> Result<()> {
+        if !digits.len().is_multiple_of(2) {
+            return Err("unpaired CUDA digits".into());
+        }
+        let h = self.queues[0].host;
+        for (i, chunk) in digits.chunks(2 * INPUT_WORDS).enumerate() {
+            // SAFETY: each chunk fits in the pinned queue and contains
+            // whole u32s. Copy as i16 so the source need not be u32-aligned.
+            unsafe {
+                h.cast::<i16>()
+                    .copy_from_nonoverlapping(chunk.as_ptr(), chunk.len());
+                self.d.upload(
+                    self.compute,
+                    base + 4 * (i * INPUT_WORDS) as u64,
+                    h,
+                    chunk.len() / 2,
+                )?;
+            }
+            self.d.sync(self.compute)?;
+            self.times.upload_bytes += std::mem::size_of_val(chunk) as u64;
+        }
+        Ok(())
+    }
+
+    pub fn start_trace(&mut self, p: &Plan) -> Result<()> {
+        self.times = KernelTimes::default();
+        self.setup_copy(self.program, &p.data)?;
+        self.times.upload_bytes = 4 * p.data.len() as u64;
+        Ok(())
+    }
+
     pub fn start(&mut self, p: &Plan, j: &[u32], seed: &[u8; 32]) -> Result<()> {
         if j.len() != p.words as usize * 2 * PROJECTIONS {
             self.complete();
@@ -356,22 +430,21 @@ impl Session {
         }
         self.times = KernelTimes::default();
         self.d.clear(self.compute, self.invalid, 4)?;
-        self.check_hot = p.hot_count != 0;
-        if self.check_hot {
-            if self.hot.is_none() {
-                self.hot = Some(Gather {
-                    prepare: self.d.function(c"b4_hot_prepare")?,
-                    gather: self.d.function(c"b4_hot_gather")?,
-                    dense: self.d.alloc(RING_BYTES)?,
-                    indices: self.d.alloc(MAX_SELECTORS * 2)?,
-                    invalid: self.d.alloc(4)?,
-                });
-            }
-            self.d
-                .clear(self.compute, self.hot.as_ref().unwrap().invalid, 4)?;
-        }
+        self.prepare_hot(p)?;
         self.ensure_key(p.words as usize * 32)?;
         self.initialize_panel(p, j, seed)
+    }
+
+    fn prepare_hot(&mut self, p: &Plan) -> Result<()> {
+        if p.hot_count != 0 && self.hot.is_none() {
+            self.hot = Some(Gather {
+                prepare: self.d.function(c"b4_hot_prepare")?,
+                gather: self.d.function(c"b4_hot_gather")?,
+                dense: self.d.alloc(RING_BYTES)?,
+                indices: self.d.alloc(MAX_SELECTORS * 2)?,
+            });
+        }
+        Ok(())
     }
 
     fn ensure_key(&mut self, bits: usize) -> Result<()> {
@@ -382,10 +455,9 @@ impl Session {
             } else {
                 KEY_WORDS
             };
-            let key = spliff_core::b4::key(blocks * 256);
-            for block in key.chunks_exact(256 * B4_RANK).skip(self.key_blocks) {
-                self.load_key(block, spliff_core::b4::ROOTS)?;
-                self.times.upload_bytes += 4 * (key_words + TWIDDLE_WORDS) as u64;
+            for block in spliff_core::b4::key_tiles(blocks * 256, 256).skip(self.key_blocks) {
+                self.load_key(&block)?;
+                self.times.upload_bytes += 4 * key_words as u64;
             }
         }
         Ok(())
@@ -434,7 +506,6 @@ impl Session {
         idx: usize,
         batch: usize,
         public_words: &mut [u32],
-        trace_only: bool,
         fragment_base: Option<usize>,
     ) -> Result<()> {
         let id = (idx / p.batch) & 1;
@@ -448,20 +519,18 @@ impl Session {
                 let count = nh + (stride * public) as usize;
                 assert!(count <= INPUT_WORDS);
                 let planes = unsafe { std::slice::from_raw_parts_mut(q.host, count) };
-                planes.fill(0);
                 let (hint, pub_words) = planes.split_at_mut(nh);
+                hint.fill(0);
                 let public_stride = public.div_ceil(32) as usize;
                 let input = &mut public_words[..public_stride * rows as usize];
                 input.fill(0);
                 stream.fill_batch(start, rows as usize, input, hint);
-                if public > 0 {
-                    for (r, line) in input.chunks_exact(public_stride).enumerate() {
-                        for i in 0..public as usize {
-                            pub_words[i * stride as usize + r / 32] |=
-                                ((line[i / 32] >> (i % 32)) & 1) << (r % 32);
-                        }
-                    }
-                }
+                spliff_cpu::panel::pack_public_planes(
+                    input,
+                    rows as usize,
+                    public as usize,
+                    pub_words,
+                );
                 count
             }
             Source::Compact(hash, data) => {
@@ -475,8 +544,10 @@ impl Session {
                 count
             }
         };
-        unsafe {
-            self.d.upload(q.transfer, q.input, q.host, count)?;
+        if count != 0 {
+            unsafe {
+                self.d.upload(q.transfer, q.input, q.host, count)?;
+            }
         }
         self.times.upload_bytes += 4 * count as u64;
         self.d.record(q.ready, q.transfer)?;
@@ -485,7 +556,7 @@ impl Session {
         let input = q.input;
         // A resident trace consumes full logical panels, including the
         // zero rows at the end. Non-resident traces read only live slabs.
-        let columns = if trace_only && p.pack == 1 {
+        let columns = if p.work == Work::Resident {
             rows.next_multiple_of(p.columns)
         } else {
             rows.div_ceil(p.pack).next_multiple_of(32)
@@ -496,6 +567,7 @@ impl Session {
         self.d.record(begin, self.compute)?;
         if let Source::Compact(hash, _) = source {
             let kind = hash as u32;
+            let check = if cfg!(test) && idx == 0 { self.check } else { 0 };
             launch!(
                 self,
                 compact,
@@ -510,7 +582,7 @@ impl Session {
                 p.words,
                 p.vwords,
                 kind,
-                self.check
+                check
             );
         } else {
             launch!(
@@ -532,20 +604,33 @@ impl Session {
                 p.pairs,
                 p.pair_offset,
                 stride,
-                self.invalid
+                self.invalid,
+                self.program + 4 * (p.data.len() as u64 - 3 * u64::from(p.checks)),
+                p.checks
             );
+            // The projection buffer is idle during a host trace and can
+            // hold the entire arena in the sink's column-major layout.
+            let linear = if p.work == Work::Trace {
+                self.projection
+            } else {
+                0
+            };
             launch!(
                 self,
                 pack,
                 [tiles.div_ceil(32), 1, 1],
                 1024,
                 self.ring,
-                tiles
+                tiles,
+                linear,
+                p.words
             );
         }
         self.d.record(end, self.compute)?;
-        if trace_only {
-            return self.d.sync(self.compute);
+        if !matches!(p.work, Work::Replay(_)) {
+            self.d.sync(self.compute)?;
+            self.times.trace_ms += self.d.elapsed(begin, end)?;
+            return Ok(());
         }
         let full = (rows / (p.pack * p.columns)) as usize;
         let gram_elems = (p.columns * (p.columns + 1) / 2) as usize;
@@ -667,10 +752,7 @@ impl Session {
             self.d.record(b, self.compute)?;
         }
 
-        let active: u32 = (0..rings)
-            .map(|r| (p.data[r as usize / 32] >> (r % 32)) & 1)
-            .sum();
-        self.times.commitment_read_bytes += 32 * u64::from(active) * u64::from(cols);
+        self.times.commitment_read_bytes += 32 * u64::from(p.active_rings) * u64::from(cols);
         let commitments = self.serialized + 16;
         // At small K split the rings between two blocks per column tile.
         // The second half fits the idle 2 MiB panel hash scratch buffer.
@@ -772,7 +854,6 @@ impl Session {
                 meta,
                 hot.dense,
                 hot.indices,
-                hot.invalid,
                 p.words,
                 cols,
                 p.hot_count
@@ -896,17 +977,13 @@ impl Session {
         &mut self,
         tile_index: usize,
         t: &spliff_cpu::global::Tile<'_>,
+        privacy: spliff_core::PrivacyMode,
     ) -> Result<Vec<u32>> {
         let cols = t.w.len() / t.stride;
         let padded = cols.next_multiple_of(32);
-        let p = Plan::new(&t.spec, 1, padded, spliff_core::PrivacyMode::ZkConstantTime)?;
-        let mut packed = vec![0u32; padded * t.stride];
-        for (c, line) in t.w.chunks_exact(t.stride).enumerate() {
-            for (i, group) in line.chunks_exact(4).enumerate() {
-                let off = (c / 32) * t.stride * 32 + i * 128 + (c % 32) * 4;
-                packed[off..off + 4].copy_from_slice(group);
-            }
-        }
+        // global::commit_packed checks whole selectors before splitting
+        // them into tiles, including columns that may be entirely padding.
+        let p = Plan::build(&t.spec, 1, padded, Work::Binary(privacy))?;
         self.begin()?;
         if tile_index == 0 {
             self.times = KernelTimes::default();
@@ -925,98 +1002,46 @@ impl Session {
             (tile_slot, true, false)
         };
         let key_ptr = self.key + 4 * (slot * key_words) as u64;
-        let need_twiddles = !self.twiddles_loaded;
-        let plan_words: &[u32] = if p.hot_count != 0 {
-            &p.data
-        } else {
-            &p.data[..64]
-        };
-        let total_stage = (if upload_key { key_words } else { 0 })
-            + (if need_twiddles { TWIDDLE_WORDS } else { 0 })
-            + plan_words.len()
-            + packed.len();
-
+        // Global tiles contain at most 128 columns of 65536 bits. Even
+        // with a fresh key and one descriptor per bit they fit one queue.
+        let key_len = if upload_key { key_words } else { 0 };
+        let packed_len = padded * t.stride;
+        let total = key_len + p.data.len() + packed_len;
+        if total > INPUT_WORDS || packed_len > RING_BYTES / 4 {
+            self.complete();
+            return Err("oversized CUDA binary tile".into());
+        }
+        self.prepare_hot(&p)?;
         let h = self.queues[0].host;
-        if total_stage <= INPUT_WORDS {
-            let mut off = 0usize;
+        // SAFETY: the three staging regions are disjoint, bounded above
+        // and left untouched until the result download has synchronized.
+        unsafe {
             if upload_key {
-                let dst = unsafe { std::slice::from_raw_parts_mut(h.add(off), key_words) };
-                pack_key(dst, t.key, imma);
-                unsafe {
-                    self.d.upload(self.compute, key_ptr, h.add(off), key_words)?;
-                }
-                self.times.upload_bytes += 4 * key_words as u64;
-                off += key_words;
+                pack_key(std::slice::from_raw_parts_mut(h, key_len), t.key, imma);
+                self.d.upload(self.compute, key_ptr, h, key_len)?;
             }
-            if need_twiddles {
-                let dst = unsafe { std::slice::from_raw_parts_mut(h.add(off), TWIDDLE_WORDS) };
-                dst.copy_from_slice(&twiddles(spliff_core::b4::ROOTS));
-                unsafe {
-                    self.d
-                        .upload(self.compute, self.table, h.add(off), TWIDDLE_WORDS)?;
-                }
-                self.times.upload_bytes += 4 * TWIDDLE_WORDS as u64;
-                off += TWIDDLE_WORDS;
-            }
-            unsafe {
-                h.add(off)
-                    .copy_from_nonoverlapping(plan_words.as_ptr(), plan_words.len());
-                if p.hot_count != 0 {
-                    self.d
-                        .upload(self.compute, self.program, h.add(off), plan_words.len())?;
-                }
-                self.d.upload(self.compute, self.live, h.add(off), 64)?;
-            }
-            self.times.upload_bytes += 4 * plan_words.len() as u64;
-            off += plan_words.len();
-            unsafe {
-                h.add(off)
-                    .copy_from_nonoverlapping(packed.as_ptr(), packed.len());
-                self.d
-                    .upload(self.compute, self.ring, h.add(off), packed.len())?;
-            }
-            self.times.upload_bytes += 4 * packed.len() as u64;
-        } else {
-            if upload_key {
-                let dst = unsafe { std::slice::from_raw_parts_mut(h, key_words) };
-                pack_key(dst, t.key, imma);
-                unsafe {
-                    self.d.upload(self.compute, key_ptr, h, key_words)?;
-                }
-                self.times.upload_bytes += 4 * key_words as u64;
-                self.d.sync(self.compute)?;
-            }
-            if need_twiddles {
-                let dst = unsafe { std::slice::from_raw_parts_mut(h, TWIDDLE_WORDS) };
-                dst.copy_from_slice(&twiddles(spliff_core::b4::ROOTS));
-                unsafe {
-                    self.d.upload(self.compute, self.table, h, TWIDDLE_WORDS)?;
-                }
-                self.times.upload_bytes += 4 * TWIDDLE_WORDS as u64;
-                self.d.sync(self.compute)?;
-            }
+            let plan = h.add(key_len);
+            plan.copy_from_nonoverlapping(p.data.as_ptr(), p.data.len());
             if p.hot_count != 0 {
-                self.setup_copy(self.program, plan_words)?;
+                self.d.upload(self.compute, self.program, plan, p.data.len())?;
             }
-            self.setup_copy(self.live, &p.data[..64])?;
-            self.setup_copy(self.ring, &packed)?;
-            self.times.upload_bytes += 4 * (plan_words.len() + packed.len()) as u64;
-        }
-
-        self.check_hot = p.hot_count != 0;
-        if self.check_hot {
-            if self.hot.is_none() {
-                self.hot = Some(Gather {
-                    prepare: self.d.function(c"b4_hot_prepare")?,
-                    gather: self.d.function(c"b4_hot_gather")?,
-                    dense: self.d.alloc(RING_BYTES)?,
-                    indices: self.d.alloc(MAX_SELECTORS * 2)?,
-                    invalid: self.d.alloc(4)?,
-                });
+            self.d.upload(self.compute, self.live, plan, 64)?;
+            let packed = std::slice::from_raw_parts_mut(plan.add(p.data.len()), packed_len);
+            for (slab, src) in packed.chunks_exact_mut(32 * t.stride)
+                .zip(t.w.chunks(32 * t.stride))
+            {
+                let live = src.len() / t.stride;
+                for (i, tile) in slab.chunks_exact_mut(128).enumerate() {
+                    for (dst, line) in tile.chunks_exact_mut(4).zip(src.chunks_exact(t.stride)) {
+                        dst.copy_from_slice(&line[4 * i..4 * i + 4]);
+                    }
+                    tile[live * 4..].fill(0);
+                }
             }
-            self.d
-                .clear(self.compute, self.hot.as_ref().unwrap().invalid, 4)?;
+            self.d.upload(self.compute, self.ring, packed.as_ptr(), packed_len)?;
         }
+        let program_len = if p.hot_count != 0 { p.data.len() } else { 0 };
+        self.times.upload_bytes += 4 * (key_len + program_len + 64 + packed_len) as u64;
         self.commit_packed_with_key(
             &p,
             self.ring,
@@ -1028,34 +1053,12 @@ impl Session {
         )?;
         self.merge_hot_with_key(&p, self.serialized, cols as u32, key_ptr)?;
 
-        let out_words = cols * CM_WORDS;
-        assert!(out_words + 1 <= INPUT_WORDS);
-        let dst_host = self.queues[1].host;
-        unsafe {
-            self.d
-                .download(self.compute, dst_host, self.serialized, out_words)?;
-            if self.check_hot {
-                self.d.download(
-                    self.compute,
-                    dst_host.add(out_words),
-                    self.hot.as_ref().unwrap().invalid,
-                    1,
-                )?;
-            }
-        }
-        self.d.sync(self.compute)?;
+        let images = self.read(self.serialized, cols * CM_WORDS)?.to_vec();
         if cache_block {
             self.key_blocks += 1;
         }
-        if need_twiddles {
-            self.twiddles_loaded = true;
-        }
-        self.times.download_bytes += 4 * (out_words + usize::from(self.check_hot)) as u64;
         self.complete();
-        if self.check_hot && unsafe { *dst_host.add(out_words) } != 0 {
-            return Err("multi-hot selector".into());
-        }
-        Ok(unsafe { std::slice::from_raw_parts(dst_host, out_words) }.to_vec())
+        Ok(images)
     }
 
     fn bind_panel(
@@ -1067,7 +1070,6 @@ impl Session {
         dst: DevicePtr,
         chain: u32,
     ) -> Result<()> {
-        let first = 0u64;
         let n = words.div_ceil(256);
         launch!(
             self,
@@ -1077,7 +1079,6 @@ impl Session {
             self.seed,
             self.serialized,
             self.tile,
-            first,
             words
         );
         let mut src = self.tile;
@@ -1094,9 +1095,7 @@ impl Session {
                 self.seed,
                 src,
                 target,
-                n,
-                2u32,
-                0u32
+                n
             );
             n = if blocks == 1 { 2 } else { next };
             src = target;
@@ -1140,18 +1139,9 @@ impl Session {
             .collect())
     }
 
-    pub fn packed(&mut self, p: &Plan, rows: u32) -> Result<Vec<u32>> {
+    pub fn packed(&mut self, p: &Plan, rows: u32) -> Result<&[u32]> {
         let cols = rows.div_ceil(p.pack) as usize;
-        let stride = p.words as usize;
-        let src = self.read(self.ring, cols.next_multiple_of(32) * stride)?;
-        let mut dst = vec![0; cols * stride];
-        for (c, col) in dst.chunks_exact_mut(stride).enumerate() {
-            for (j, line) in col.chunks_exact_mut(4).enumerate() {
-                let off = (c / 32) * stride * 32 + j * 128 + (c % 32) * 4;
-                line.copy_from_slice(&src[off..off + 4]);
-            }
-        }
-        Ok(dst)
+        self.read(self.projection, cols * p.words as usize)
     }
     pub fn digest(&mut self) -> Result<[u8; 32]> {
         let mut digest = [0; 32];
@@ -1168,30 +1158,32 @@ impl Session {
         }
         if self.read(self.invalid, 1)?[0] != 0 {
             self.complete();
-            return Err("non-Boolean affine row".into());
-        }
-        if self.check_hot && self.read(self.hot.as_ref().unwrap().invalid, 1)?[0] != 0 {
-            self.complete();
-            return Err("multi-hot selector".into());
+            return Err("invalid affine row or selector".into());
         }
         Ok(())
     }
 
-    fn read(&mut self, ptr: DevicePtr, n: usize) -> Result<Vec<u32>> {
-        assert!(n <= INPUT_WORDS);
+    /// Borrow the synchronized staging page until the next session operation.
+    /// This avoids leaving a second copy of every stripe on the Rust heap.
+    fn read(&mut self, ptr: DevicePtr, n: usize) -> Result<&[u32]> {
+        if n > INPUT_WORDS {
+            return Err("CUDA readback exceeds pinned staging capacity".into());
+        }
         let h = self.queues[0].host;
         unsafe {
             self.d.download(self.compute, h, ptr, n)?;
         }
         self.d.sync(self.compute)?;
         self.times.download_bytes += 4 * n as u64;
-        Ok(unsafe { std::slice::from_raw_parts(h, n) }.to_vec())
+        // SAFETY: the transfer initialized n words and the exclusive
+        // session borrow prevents enqueuing another transfer on this page.
+        Ok(unsafe { std::slice::from_raw_parts(h, n) })
     }
 
     #[cfg(test)]
     pub fn capture_first_output(&mut self) -> Result<()> {
         let saved = self.times.download_bytes;
-        self.last_check = self.read(self.check, 50)?;
+        self.last_check = self.read(self.check, 50)?.to_vec();
         self.times.download_bytes = saved;
         Ok(())
     }
@@ -1217,8 +1209,8 @@ impl Session {
     pub fn folded(&mut self, p: &Plan) -> Result<Vec<i32>> {
         Ok(self
             .read(self.z, (p.pack * p.wires) as usize)?
-            .into_iter()
-            .map(|x| x as i32)
+            .iter()
+            .map(|&x| x as i32)
             .collect())
     }
 }

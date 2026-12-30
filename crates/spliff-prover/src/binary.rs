@@ -3,6 +3,150 @@ use rayon::prelude::*;
 use spliff_core::srel::SparseRow;
 use spliff_verify::links::fold::{Row, TAU};
 
+/// Eight independent signed projection counts before subtracting the
+/// common negative-mask bias. Each result is in 0..=64.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx512f,avx512vpopcntdq")]
+pub(crate) unsafe fn projection_counts(row: &[u64; 8], live: u64, neg: u64) -> [i32; 8] {
+    use std::arch::x86_64::*;
+    // SAFETY: the input holds one complete unaligned vector.
+    let words = unsafe { _mm512_loadu_si512(row.as_ptr().cast()) };
+    let bits = _mm512_xor_si512(words, _mm512_set1_epi64(neg as i64));
+    let counts = _mm512_popcnt_epi64(_mm512_and_si512(bits, _mm512_set1_epi64(live as i64)));
+    // SAFETY: the narrowed vector contains exactly eight i32 lanes.
+    unsafe { core::mem::transmute(_mm512_cvtepi64_epi32(counts)) }
+}
+
+/// Count both nibbles in registers, then sum eight bytes per column.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn projection_counts_avx2(rows: &[[u64; 8]], masks: &[[u64; 2]]) -> [i32; 8] {
+    use std::arch::x86_64::*;
+    let lut = _mm256_setr_epi8(
+        0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4, 0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3,
+        3, 4,
+    );
+    let nibble = _mm256_set1_epi8(15);
+    debug_assert_eq!(rows.len(), masks.len());
+    // SAFETY: each load covers a complete four-column half of a row.
+    unsafe {
+        let pop = |x| {
+            let lo = _mm256_shuffle_epi8(lut, _mm256_and_si256(x, nibble));
+            let hi = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16::<4>(x), nibble));
+            _mm256_sad_epu8(_mm256_add_epi8(hi, lo), _mm256_setzero_si256())
+        };
+        // A Harley-Seal carry-save adder leaves the low bit in a and
+        // returns the carry. All eight columns stay independent.
+        let csa = |a: &mut __m256i, b, c| {
+            let ab = _mm256_xor_si256(*a, b);
+            let high = _mm256_or_si256(_mm256_and_si256(*a, b), _mm256_and_si256(ab, c));
+            *a = _mm256_xor_si256(ab, c);
+            high
+        };
+        let count = |offset| {
+            let load = |row: &[u64; 8], [live, neg]: [u64; 2]| {
+                let x = _mm256_loadu_si256(row.as_ptr().add(offset).cast());
+                let x = _mm256_xor_si256(x, _mm256_set1_epi64x(neg as i64));
+                _mm256_and_si256(x, _mm256_set1_epi64x(live as i64))
+            };
+            let mut total = _mm256_setzero_si256();
+            let (blocks, tail) = rows.as_chunks::<8>();
+            let (groups, rest) = masks.as_chunks::<8>();
+            if !blocks.is_empty() {
+                let (mut ones, mut twos, mut fours) = (total, total, total);
+                for (block, group) in blocks.iter().zip(groups) {
+                    let at = |i: usize| load(&block[i], group[i]);
+                    let a = csa(&mut ones, at(0), at(1));
+                    let b = csa(&mut ones, at(2), at(3));
+                    let lo = csa(&mut twos, a, b);
+                    let a = csa(&mut ones, at(4), at(5));
+                    let b = csa(&mut ones, at(6), at(7));
+                    let hi = csa(&mut twos, a, b);
+                    let eights = csa(&mut fours, lo, hi);
+                    total = _mm256_add_epi64(total, pop(eights));
+                }
+                for bits in [fours, twos, ones] {
+                    total = _mm256_add_epi64(_mm256_slli_epi64::<1>(total), pop(bits));
+                }
+            }
+            for (row, &mask) in tail.iter().zip(rest) {
+                total = _mm256_add_epi64(total, pop(load(row, mask)));
+            }
+            total
+        };
+        // Discard the zero high halves, then restore column order.
+        let packed =
+            _mm256_shuffle_ps::<0x88>(_mm256_castsi256_ps(count(0)), _mm256_castsi256_ps(count(4)));
+        core::mem::transmute(_mm256_permute4x64_epi64::<0xd8>(_mm256_castps_si256(
+            packed,
+        )))
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[inline(always)]
+pub(crate) fn projection_counts_neon(row: &[u64; 8], live: u64, neg: u64) -> [i32; 8] {
+    use std::arch::aarch64::*;
+    let mut out = [0; 8];
+    // SAFETY: NEON is enabled and each pair contains two complete columns.
+    unsafe {
+        let live = vdupq_n_u64(live);
+        let neg = vdupq_n_u64(neg);
+        for (dst, src) in out
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .zip(row.as_chunks::<2>().0)
+        {
+            let x = vandq_u64(veorq_u64(vld1q_u64(src.as_ptr()), neg), live);
+            let bytes = vcntq_u8(vreinterpretq_u8_u64(x));
+            let totals = vpaddlq_u32(vpaddlq_u16(vpaddlq_u8(bytes)));
+            vst1_s32(dst.as_mut_ptr(), vreinterpret_s32_u32(vmovn_u64(totals)));
+        }
+    }
+    out
+}
+
+#[test]
+fn projection_lanes_match_independent_counts() {
+    let mut state = 0x63ca_7349_9e37_79b9u64;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let mut rows = Vec::new();
+    let mut masks = Vec::new();
+    let mut sums = [0; 8];
+    for _ in 0..65 {
+        let row: [u64; 8] = core::array::from_fn(|_| next());
+        let (live, neg) = (next(), next());
+        let want = row.map(|x| ((x ^ neg) & live).count_ones() as i32);
+        rows.push(row);
+        masks.push([live, neg]);
+        for i in 0..8 {
+            sums[i] += want[i];
+        }
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        assert_eq!(projection_counts_neon(&row, live, neg), want);
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: independently exercise each supported tier.
+        unsafe {
+            if std::is_x86_feature_detected!("avx2") {
+                assert_eq!(projection_counts_avx2(&rows, &masks), sums);
+            }
+            if std::is_x86_feature_detected!("avx512f")
+                && std::is_x86_feature_detected!("avx512vpopcntdq")
+            {
+                assert_eq!(projection_counts(&row, live, neg), want);
+            }
+        }
+    }
+}
+
 #[inline(always)]
 fn swap<const D: usize>(x: &mut [u64], mask: u64) {
     for pair in x.chunks_exact_mut(2 * D) {
@@ -24,9 +168,37 @@ pub(crate) fn transpose(x: &mut [u64; 64]) {
     swap::<1>(x, 0x5555_5555_5555_5555);
 }
 
+/// Fold up to 64 wires with fixed memory access for each live column.
+/// The public weights have magnitude at most 127. Even 1024 columns
+/// fit in i32, and only the final response needs to fit in i16.
+pub(crate) fn fold_word(
+    dst: &mut [Row],
+    alpha: &[Row],
+    word: impl Fn(usize) -> u64,
+) -> Option<()> {
+    let mut sums = [[0i32; TAU]; 64];
+    for (i, coin) in alpha.iter().enumerate() {
+        let bits = word(i);
+        let weights = coin.map(i32::from);
+        for (bit, row) in sums[..dst.len()].iter_mut().enumerate() {
+            let mask = -((bits >> bit) as i32 & 1);
+            for j in 0..TAU {
+                row[j] += weights[j] & mask;
+            }
+        }
+    }
+    for (row, sum) in dst.iter_mut().zip(sums) {
+        for j in 0..TAU {
+            row[j] = i16::try_from(sum[j]).ok()?;
+        }
+    }
+    Some(())
+}
+
 // 18 KiB of destinations plus one 9 KiB lookup table.
 pub(crate) const TILE: usize = 512;
 
+/// Witness-indexed acceleration for structural zero-skip mode.
 pub(crate) struct FoldTable([Row; 256]);
 
 impl FoldTable {

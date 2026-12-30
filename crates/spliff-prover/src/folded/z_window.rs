@@ -1,11 +1,25 @@
 //! Compress the Z digit and column axes while all 4096 positions in a
 //! chunk bind the same low bits. For basis b the left side is B_b(i),
-//! the right side is sum_j beta_b[j] (W[2j,i] + 181 W[2j+1,i]).
+//! the right side is sum_j beta_b[j] Z[j,i] in either digit layout.
 //! After the last local challenge, recover each plane before any higher
 //! variable can mix it with another chunk.
 
 use super::*;
 use crate::pcs::RING_CHUNK;
+use digits::Planes;
+
+#[inline]
+fn accumulate<T: Copy + Into<i32>>(
+    sums: &mut [[i64; 8]],
+    planes: &[[T; PM60_D]],
+    weights: &[Weight; PM60_D],
+) {
+    for (sum, plane) in sums.iter_mut().zip(planes) {
+        for (&e, &digit) in weights.iter().zip(plane) {
+            e.add(sum, digit.into());
+        }
+    }
+}
 
 pub(super) struct Basis {
     pub pack: usize,
@@ -47,20 +61,29 @@ impl ZTable<'_> {
             let Some(ring) = self.digits.ring(p, w) else {
                 continue;
             };
-            let z = if let Some(values) = self.projected {
-                let stride = j.len();
-                core::array::from_fn(|c| {
+            let stride = j.len();
+            let z: [E4; TAU] = match (ring, self.projected) {
+                (Planes::Single(_), Some(values)) => {
+                    core::array::from_fn(|c| values[c * stride + i])
+                }
+                (Planes::Split(_), Some(values)) => core::array::from_fn(|c| {
                     let lo = 2 * c * stride + i;
                     values[lo].add(values[lo + stride].scale(Z_BASE))
-                })
-            } else {
-                let mut acc = [[0; 8]; TAU];
-                for (a, [lo, hi]) in acc.iter_mut().zip(ring.as_chunks::<2>().0) {
-                    for (c, &e) in eq.iter().enumerate() {
-                        e.add(a, i32::from(lo[c]) + Z_BASE as i32 * i32::from(hi[c]));
-                    }
+                }),
+                (Planes::Single(v), None) => {
+                    let mut acc = [[0; 8]; TAU];
+                    accumulate(&mut acc, v, eq);
+                    acc.map(Weight::finish)
                 }
-                acc.map(Weight::finish)
+                (Planes::Split(v), None) => {
+                    let mut acc = [[0; 8]; TAU];
+                    for (a, [lo, hi]) in acc.iter_mut().zip(v.as_chunks::<2>().0) {
+                        for (c, &e) in eq.iter().enumerate() {
+                            e.add(a, i32::from(lo[c]) + Z_BASE as i32 * i32::from(hi[c]));
+                        }
+                    }
+                    acc.map(Weight::finish)
+                }
             };
             for (b, weights) in self.weights.iter().enumerate() {
                 rows[b * RING_CHUNK + r][1] =
@@ -76,38 +99,40 @@ impl ZTable<'_> {
         bound: &[[E4; 2]],
         eq_ring: &[E4],
         eq: &[[Weight; PM60_D]],
-    ) -> [[E4; 2]; 2 * TAU] {
-        let mut out = if let Some(values) = self.projected {
+        out: &mut [[E4; 2]],
+    ) {
+        let digits = out.len() / TAU;
+        if let Some(values) = self.projected {
             // The device already bound the six coefficient variables.
-            // Bind only the local ring variables to recover each plane.
-            let stride = values.len() / (2 * TAU);
-            core::array::from_fn(|d| {
-                let start = d * stride + first;
-                let value =
-                    E4::sum_products(eq_ring.iter().copied().zip(values[start..].iter().copied()));
-                [E4::ZERO, value]
-            })
+            let stride = values.len() / out.len();
+            for (dst, plane) in out.iter_mut().zip(values.chunks_exact(stride)) {
+                dst[1] =
+                    E4::sum_products(eq_ring.iter().copied().zip(plane[first..].iter().copied()));
+            }
         } else {
-            // Each digit has magnitude <= 90. At most 2^18 terms per limb.
+            // At most 2^18 products of a 30-bit limb and a digit with
+            // magnitude below 2^14. The signed sum fits in 62 bits.
+            const _: () = assert!(RING_CHUNK * PM60_D <= 1 << 18);
             let mut acc = [[0; 8]; 2 * TAU];
             for (r, weights) in eq.iter().enumerate() {
                 let i = first + r;
-                if let Some(ring) = self.digits.ring(i / self.wpr, i % self.wpr) {
-                    for (sum, plane) in acc.iter_mut().zip(ring) {
-                        for (&e, &digit) in weights.iter().zip(plane) {
-                            e.add(sum, i32::from(digit));
-                        }
-                    }
+                match self.digits.ring(i / self.wpr, i % self.wpr) {
+                    Some(Planes::Single(v)) => accumulate(&mut acc, v, weights),
+                    Some(Planes::Split(v)) => accumulate(&mut acc, v, weights),
+                    None => (),
                 }
             }
-            acc.map(|a| [E4::ZERO, Weight::finish(a)])
-        };
-        for (j, pair) in out.as_chunks_mut::<2>().0.iter_mut().enumerate() {
-            let v = E4::sum_products(self.weights.iter().zip(bound).map(|(w, b)| (w[j], b[0])));
-            pair[0][0] = v;
-            pair[1][0] = v.scale(Z_BASE);
+            for (dst, &sum) in out.iter_mut().zip(&acc) {
+                dst[1] = Weight::finish(sum);
+            }
         }
-        out
+        for (j, group) in out.chunks_exact_mut(digits).enumerate() {
+            let v = E4::sum_products(self.weights.iter().zip(bound).map(|(w, b)| (w[j], b[0])));
+            group[0][0] = v;
+            if digits == 2 {
+                group[1][0] = v.scale(Z_BASE);
+            }
+        }
     }
 }
 
@@ -117,12 +142,17 @@ mod tests {
 
     #[test]
     fn local_rounds_restore_all_digit_planes() {
+        check_restore(1);
+        check_restore(2);
+    }
+
+    fn check_restore(n: usize) {
         let mut tr = Transcript::new(&[81; 32], &[6; 32]);
         let nw = 129;
         let wpr = 4;
         let live = 11;
         let wires: Vec<Row> = (0..live * nw)
-            .map(|i| core::array::from_fn(|c| ((i * 781 + c * 53) % 32761) as i16 - 16380))
+            .map(|i| core::array::from_fn(|c| ((i * 781 + c * 53) % 32513) as i16 - 16256))
             .collect();
         let weights: [[E4; TAU]; 2] =
             core::array::from_fn(|_| core::array::from_fn(|_| tr.draw_e4(b"tau")));
@@ -143,7 +173,7 @@ mod tests {
                 term: 2 * wpr,
             },
         ];
-        let digits = digits::ZDigits::new(&wires, nw).unwrap();
+        let digits = digits::ZDigits::new(&wires, nw, n).unwrap();
         let table = ZTable {
             digits: &digits,
             projected: None,
@@ -153,7 +183,7 @@ mod tests {
         };
         let eq: [E4; PM60_D] = core::array::from_fn(|_| tr.draw_e4(b"eq"));
         let mut rows = table.pairs(0, &j, &left, &eq.map(Weight::new));
-        let mut direct = vec![[E4::ZERO; 2]; 2 * TAU * RING_CHUNK];
+        let mut direct = vec![[E4::ZERO; 2]; n * TAU * RING_CHUNK];
         for (d, plane) in direct.chunks_exact_mut(RING_CHUNK).enumerate() {
             for (i, pair) in plane.iter_mut().enumerate() {
                 let (p, w) = (i / wpr, i % wpr);
@@ -165,12 +195,16 @@ mod tests {
                         .mul(left[i % (2 * wpr)]),
                 );
                 pair[0] = j[i]
-                    .mul(weights[0][d / 2])
-                    .add(v.mul(weights[1][d / 2]))
-                    .scale(if d % 2 == 0 { 1 } else { Z_BASE });
+                    .mul(weights[0][d / n])
+                    .add(v.mul(weights[1][d / n]))
+                    .scale(if d % n == 0 { 1 } else { Z_BASE });
                 if p < live && w * PM60_D < nw {
                     for (&e, row) in eq.iter().zip(&wires[p * nw + w * PM60_D..(p + 1) * nw]) {
-                        let digit = decomp_z_181(row[d / 2]).unwrap()[d % 2];
+                        let digit = if n == 1 {
+                            i32::from(row[d])
+                        } else {
+                            decomp_z_181(row[d / n]).unwrap()[d % n]
+                        };
                         pair[1] = pair[1].add(e.scale(signed60(i128::from(digit))));
                     }
                 }
@@ -195,10 +229,11 @@ mod tests {
             .map(|x| eq.map(|v| Weight::new(x.mul(v))))
             .collect();
         let eq_ring = eq_e4(&point);
-        assert_eq!(
-            table.restore(0, &rows, &eq_ring, &eq_full).as_slice(),
-            direct
-        );
-        assert_eq!(device.restore(0, &rows, &eq_ring, &[]).as_slice(), direct);
+        let mut out = vec![[E4::ZERO; 2]; n * TAU];
+        table.restore(0, &rows, &eq_ring, &eq_full, &mut out);
+        assert_eq!(out, direct);
+        out.fill([E4::ZERO; 2]);
+        device.restore(0, &rows, &eq_ring, &[], &mut out);
+        assert_eq!(out, direct);
     }
 }

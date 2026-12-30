@@ -1,12 +1,12 @@
 use crate::{
     plan,
-    runtime::{Buffer, Device, Kernel, Pending, Pool},
+    runtime::{Buffer, Commands, Job, Kernel, Pending, Pool},
     CompactHash, MetalAmxEngine,
 };
 use rayon::prelude::*;
 use spliff_core::{field::B4_RANK, B4Ring, PrivacyMode, TableSpec};
 use spliff_cpu::{
-    b4::SLOTS,
+    b4::{check_selectors, SLOTS},
     panel::{Panel, Products, Reduction, Session},
 };
 use spliff_prover::{FoldedTableState, FusedTableEngine, TableInputStream};
@@ -35,18 +35,87 @@ impl Grid {
     }
 }
 
-fn batch_limit(s: &Session) -> usize {
-    // Cap any expanded plane, projection or selector array at 16 MiB
-    // per slot, unless even a single panel is larger.
-    let per_panel = (s.capacity * s.pack).div_ceil(32)
-        * (s.spec.num_hints as usize + s.spec.public_ties as usize);
-    let largest = per_panel
-        .max(s.capacity * s.vstride.max(s.hot.chunks.len()))
-        .max(1);
-    s.count
-        .min(MAX_PANELS)
-        .min((4 * 1024 * 1024 / largest).max(1))
-        .max(1)
+pub(super) fn input_words(t: &TableSpec, rows: usize) -> usize {
+    rows * t.public_ties.div_ceil(32) as usize + rows.div_ceil(32) * t.num_hints as usize
+}
+
+/// Keep the stream's native layout in shared memory. The returned prefix
+/// contains just the row-major public words for statement validation.
+pub(super) fn fill_inputs<'a>(
+    inputs: &'a mut Buffer,
+    t: &TableSpec,
+    stream: &dyn TableInputStream,
+    start: u64,
+    rows: usize,
+) -> &'a [u32] {
+    let (public, hints) = inputs
+        .cleared(input_words(t, rows))
+        .split_at_mut(rows * t.public_ties.div_ceil(32) as usize);
+    stream.fill_batch(start, rows, public, hints);
+    public
+}
+
+pub(super) struct TracePlan {
+    pub kind: u32,
+    pub program: Buffer,
+}
+
+impl TracePlan {
+    pub fn new(d: &Job<'_>, t: &TableSpec) -> Self {
+        let kind = plan::compiled(t);
+        let program = if kind == 0 {
+            d.upload(&plan::windows(t))
+        } else {
+            d.buffer(0)
+        };
+        Self { kind, program }
+    }
+
+    pub fn scratch(&self, d: &Job<'_>, t: &TableSpec, rows: usize) -> Buffer {
+        d.buffer(if self.kind == 0 {
+            rows.div_ceil(32) * t.num_wires as usize
+        } else {
+            rows * 24
+        })
+    }
+
+    // SAFETY: shape describes the same grid and pitch as the four buffers.
+    // The serial encoder orders the producer before its consumer.
+    pub unsafe fn encode<'a>(
+        &'a self,
+        cmd: &mut Commands<'a>,
+        [shape, inputs, scratch, w]: [&'a Buffer; 4],
+        [rows, cols, stride]: [usize; 3],
+    ) {
+        if self.kind == 0 {
+            cmd.dispatch(
+                Kernel::bitslice_trace_32,
+                &[shape, &self.program, inputs, scratch],
+                [rows.div_ceil(32), 1, 1],
+            );
+            cmd.dispatch(Kernel::pack_columns, &[shape, scratch, w], [stride, cols, 1]);
+        } else {
+            cmd.dispatch(
+                Kernel::unpack_hints,
+                &[shape, inputs, scratch],
+                [24, rows.div_ceil(32), 1],
+            );
+            cmd.dispatch(
+                Kernel::compiled_table,
+                &[shape, inputs, w, scratch],
+                [cols.div_ceil(32), 1, 1],
+            );
+        }
+    }
+}
+
+// Budget 16 MiB per input, cone or selector array, unless one panel is larger.
+fn batch_limit(largest: usize) -> usize {
+    (4 * 1024 * 1024 / largest.max(1)).clamp(1, MAX_PANELS)
+}
+
+fn max_cols(s: &Session, panels: usize) -> usize {
+    s.rows.div_ceil(s.pack as u64).min((s.capacity * panels) as u64) as usize
 }
 
 // More columns already supply independent groups. Recycle the same
@@ -66,12 +135,11 @@ enum Source<'a> {
 struct Static {
     j: Buffer,
     bias: Buffer,
-    compiled: u32,
+    trace: Option<TracePlan>,
+    nchunks: usize,
     chunks: Buffer,
     mask: Buffer,
     powers: Buffer,
-    program: Buffer,
-    steps: u32,
     indices: Buffer,
     tw: Buffer,
     key: Buffer,
@@ -105,68 +173,70 @@ struct Slot {
 }
 impl Slot {
     fn new(
-        d: &Device,
+        d: &Job<'_>,
         s: &Session,
         a: &Static,
         direct: Option<CompactHash>,
         panels: usize,
     ) -> Self {
-        let cols = s.capacity * panels;
-        let product_buffer = |words| d.buffer(if s.j.is_empty() { 0 } else { words });
-        let words = (cols * s.pack).div_ceil(32);
-        let in_words = direct.map_or(
-            words * (s.spec.num_hints as usize + s.spec.public_ties as usize),
-            |hash| cols * s.pack * hash.input_words(),
-        );
+        let cols = max_cols(s, panels);
+        let rows = s.rows.min((cols * s.pack) as u64) as usize;
+        let in_words = direct.map_or(input_words(s.spec, rows), |hash| rows * hash.input_words());
         assert!(in_words <= u32::MAX as usize && cols * s.vstride <= u32::MAX as usize);
         Self {
-            bin1: product_buffer(256 * cols),
-            z: product_buffer(panels * s.stride * 32),
+            bin1: d.buffer(256 * cols),
+            z: d.buffer(panels * s.stride * 32),
             shape: d.buffer(14),
             direct: direct.is_some(),
-            selectors: product_buffer(s.hot.chunks.len() * cols),
+            selectors: d.buffer(a.nchunks * cols),
             splits: splits(s, panels),
             check: d.buffer(50),
             active: d.buffer(s.stride / 8),
             inputs: d.buffer(in_words),
-            planes: d.buffer(if direct.is_none() && a.compiled == 0 {
-                words * s.spec.num_wires as usize
-            } else {
-                0
-            }),
+            planes: a
+                .trace
+                .as_ref()
+                .map_or_else(|| d.buffer(0), |t| t.scratch(d, s.spec, rows)),
             w: d.buffer(cols * s.stride),
-            v: product_buffer(cols * s.vstride),
-            cm: product_buffer(cols * SLOTS * 2),
-            gram: product_buffer(cols * s.capacity),
+            v: d.buffer(cols * s.vstride),
+            cm: d.buffer(cols * SLOTS * 2),
+            gram: d.buffer(cols * s.capacity),
         }
     }
     fn setup(&mut self, s: &Session, p: &Panel, grid: Grid, a: &Static, kind: u32) {
         let t = s.spec;
-        let mut active = p.active.clone();
-        if !s.hot.mask.is_empty() {
-            active.retain(|&r| {
+        let active = if a.nchunks == 0 {
+            self.active.write(&p.active);
+            p.active.len()
+        } else {
+            let dst = self.active.cleared(p.active.len());
+            let mut n = 0;
+            for &r in &p.active {
                 let start = r as usize * 8;
-                s.hot.mask[start..start + 8].iter().any(|&x| x != u32::MAX)
-            });
-        }
+                if s.hot.mask[start..start + 8].iter().any(|&x| x != u32::MAX) {
+                    dst[n] = r;
+                    n += 1;
+                }
+            }
+            n
+        };
         self.shape.write(&[
             t.num_wires,
             t.public_ties,
-            a.steps,
+            a.trace.as_ref().map_or(0, |t| t.program.len() as u32),
             grid.rows as u32,
             s.pack as u32,
             s.stride as u32,
             grid.cols as u32,
             s.cone.rows.len() as u32,
             s.vstride as u32,
-            active.len() as u32,
+            active as u32,
             self.splits as u32,
             kind,
-            s.hot.chunks.len() as u32,
+            a.nchunks as u32,
             s.capacity as u32,
         ]);
         self.check.write(&[0]);
-        self.active.write(&active);
     }
     fn fill(&mut self, s: &Session, panels: &[Panel], a: &Static, source: Source<'_>) -> Grid {
         let grid = Grid::new(panels);
@@ -175,8 +245,9 @@ impl Slot {
         let p = &panels[0];
         match source {
             Source::Table(stream) => {
-                self.setup(s, p, grid, a, a.compiled);
-                self.inputs.write(&s.read_batch(stream, p.start, grid.rows));
+                let trace = a.trace.as_ref().unwrap();
+                self.setup(s, p, grid, a, trace.kind);
+                fill_inputs(&mut self.inputs, s.spec, stream, p.start, grid.rows);
             }
             Source::Direct(hash, input) => {
                 self.setup(s, p, grid, a, hash as u32);
@@ -184,14 +255,14 @@ impl Slot {
                 let offset = p.start as usize * width;
                 self.inputs
                     .write(&input[offset..offset + grid.rows * width]);
-                s.record_batch(grid.rows);
             }
         }
+        s.record_batch(grid.rows);
         grid
     }
     fn trace<'a>(
         &'a self,
-        d: &'a Device,
+        d: &'a Job<'_>,
         pool: &'a Pool,
         a: &'a Static,
         s: &Session,
@@ -206,37 +277,20 @@ impl Slot {
                     Kernel::compact_trace_metal,
                     &[&self.shape, &self.inputs, &self.w, &self.v, &self.check],
                     [grid.cols.div_ceil(32), 1, 1],
-                    32,
                 );
                 return cmd.commit();
             }
-            if a.compiled != 0 {
-                cmd.dispatch(
-                    Kernel::compiled_table,
-                    &[&self.shape, &self.inputs, &self.w],
-                    [grid.cols.div_ceil(32), 1, 1],
-                    32,
-                );
-                return cmd.commit();
-            }
-            cmd.dispatch(
-                Kernel::bitslice_trace_32,
-                &[&self.shape, &a.program, &self.inputs, &self.planes],
-                [grid.rows.div_ceil(32), 1, 1],
-                32,
-            );
-            cmd.dispatch(
-                Kernel::pack_columns,
-                &[&self.shape, &self.planes, &self.w],
-                [s.stride, grid.cols, 1],
-                32,
+            a.trace.as_ref().unwrap().encode(
+                &mut cmd,
+                [&self.shape, &self.inputs, &self.planes, &self.w],
+                [grid.rows, grid.cols, s.stride],
             );
         }
         cmd.commit()
     }
     fn submit<'a>(
         &'a self,
-        d: &'a Device,
+        d: &'a Job<'_>,
         pool: &'a Pool,
         a: &'a Static,
         s: &Session,
@@ -252,7 +306,6 @@ impl Slot {
                     Kernel::pack_cone,
                     &[&self.shape, &self.w, &a.indices, &self.v, &self.check],
                     [s.vstride, grid.cols, 1],
-                    32,
                 );
             }
             if grid.cols == WIDE_COLS && !a.starts.is_empty() {
@@ -262,7 +315,7 @@ impl Slot {
                     &mut cmd,
                     grid.cols,
                     splits,
-                    s.hot.chunks.len(),
+                    a.nchunks,
                     [
                         &self.shape,
                         &self.w,
@@ -282,13 +335,11 @@ impl Slot {
                 Kernel::bin1_packed,
                 &[&self.shape, &self.w, &a.j, &self.bin1, &a.bias],
                 [grid.cols.div_ceil(8), 64, 1],
-                32,
             );
             cmd.dispatch(
                 Kernel::gram_popcount_simd,
                 &[&self.shape, &self.v, &self.gram],
                 [tiles, tiles, grid.panels],
-                32,
             );
         }
         cmd.commit()
@@ -301,7 +352,6 @@ impl Slot {
                 Kernel::b4_ntt_stripe,
                 &[&self.shape, &self.w, &self.active, &a.tw, &a.stripe, start],
                 [WIDE_COLS / 16, 2, STRIPE_RINGS],
-                512,
             );
             cmd.dispatch(
                 Kernel::b4_rank_stripe,
@@ -314,14 +364,12 @@ impl Slot {
                     start,
                 ],
                 [512, 1, 1],
-                256,
             );
         }
         cmd.dispatch(
             Kernel::b4_finish_stripe,
             &[&a.partial, &self.cm],
             [32, B4_RANK * 16, 1],
-            256,
         );
     }
 
@@ -341,12 +389,16 @@ impl Slot {
                 "non-Boolean affine row"
             );
         }
-        let selectors = unsafe { self.selectors.read(s.hot.chunks.len() * grid.cols) };
-        assert!(selectors.iter().all(|&x| x <= 8192), "multi-hot selector");
+        // Device descriptors may split one selector across several rings.
+        // Validate its original interval, including live vs padded rows.
+        if !s.spec.onehot_chunks.is_empty() {
+            let w = unsafe { self.w.read(grid.cols * s.stride) };
+            check_selectors(s.spec, w, s.stride, s.pack, Some(grid.rows));
+        }
         let images = unsafe { self.cm.read(grid.cols * SLOTS * 2) };
-        let gram = unsafe { self.gram.read(panels.iter().map(|p| p.cols * p.cols).sum()) };
-        let bin1 = unsafe { self.bin1.read(256 * grid.cols) };
-        let signed = |data: &[u32]| data.iter().map(|&x| x as i32).collect::<Vec<_>>();
+        let gram_words = panels.iter().map(|p| p.cols * p.cols).sum();
+        let gram = unsafe { self.gram.read_signed(gram_words) };
+        let bin1 = unsafe { self.bin1.read_signed(256 * grid.cols) };
         // Only the completed shared slices cross threads. Panel XOFs
         // are independent, and indexed collection restores their order.
         let bind = |(i, mut p): (usize, Panel)| {
@@ -361,19 +413,17 @@ impl Slot {
                 })
                 .collect();
             let offset = base * s.capacity;
-            let gram = signed(&gram[offset..offset + p.cols * p.cols]);
-            let bin1 = signed(&bin1[base * 256..(base + p.cols) * 256]);
-            s.bind(&mut p, &cm, &gram, &bin1);
+            let gram = &gram[offset..offset + p.cols * p.cols];
+            let bin1 = &bin1[base * 256..(base + p.cols) * 256];
+            s.bind(&mut p, &cm, gram, bin1);
             // The trace timer covers the batch once.
             let trace_ms = if i == 0 { trace_ms } else { 0. };
             (
                 p,
                 Products {
                     cm,
-                    gram,
-                    bin1,
-                    z: Vec::new(),
                     trace_ms,
+                    ..Products::default()
                 },
             )
         };
@@ -409,7 +459,7 @@ impl Slot {
 
     fn fold<'a>(
         &'a self,
-        d: &'a Device,
+        d: &'a Job<'_>,
         pool: &'a Pool,
         s: &Session,
         batch: &[(Panel, Products)],
@@ -431,7 +481,6 @@ impl Slot {
                 Kernel::fold_packed,
                 &[&self.shape, &self.w, alpha, &self.z],
                 [s.stride, batch.len(), 1],
-                32,
             );
         }
         cmd.commit()
@@ -440,7 +489,7 @@ impl Slot {
 
 // One slot per in-flight grid. Bind one grid while the GPU produces the next.
 struct Pipeline<'a> {
-    d: &'a Device,
+    d: &'a Job<'a>,
     source: Source<'a>,
     plan: Static,
     slots: Vec<Slot>,
@@ -448,13 +497,22 @@ struct Pipeline<'a> {
     limit: usize,
 }
 impl<'a> Pipeline<'a> {
-    fn new(d: &'a Device, s: &Session, source: Source<'a>) -> Self {
-        let plan = Static::new(d, s);
+    fn new(d: &'a Job<'_>, s: &Session, source: Source<'a>) -> Self {
         let direct = match source {
             Source::Direct(h, _) => Some(h),
             Source::Table(_) => None,
         };
-        let limit = batch_limit(s);
+        // Constant-time panels use the full dense ring list, including
+        // rings entirely covered by one-hot chunks.
+        let dense = OneHotPlan::default();
+        let hot = match s.privacy {
+            PrivacyMode::ZkConstantTime => &dense,
+            PrivacyMode::ZkStructuralZeroSkip => &s.hot,
+        };
+        let largest = input_words(s.spec, s.capacity * s.pack)
+            .max(s.capacity * s.vstride.max(hot.chunks.len()));
+        let limit = batch_limit(largest).min(s.count);
+        let plan = Static::new(d, s, limit, direct.is_some(), hot);
         let n = s.count.div_ceil(limit).min(2);
         Self {
             d,
@@ -505,9 +563,9 @@ impl<'a> Pipeline<'a> {
         for (slot, mut batch, fold) in folds {
             fold.wait();
             // SAFETY: the fold wrote all 32 signed coordinates per word.
-            let z = unsafe { slot.z.read(batch.len() * s.stride * 32) };
+            let z = unsafe { slot.z.read_signed(batch.len() * s.stride * 32) };
             for ((_, products), row) in batch.iter_mut().zip(z.chunks_exact(s.stride * 32)) {
-                products.z = row.iter().map(|&x| x as i32).collect();
+                products.z = row.to_vec();
             }
             results.extend(batch);
         }
@@ -540,20 +598,24 @@ impl MetalAmxEngine {
         let _pool = Pool::new();
         let mut result = Reduction::new(s, idx, self.name());
         if s.count != 0 {
-            let mut pipeline = Pipeline::new(&self.device, s, source);
+            let job = self.device.job(s.privacy);
+            let mut pipeline = Pipeline::new(&job, s, source);
+            let n = pipeline.slots.len() * pipeline.limit;
+            let mut reduce = |batch: Vec<(Panel, Products)>| {
+                for (p, products) in batch {
+                    result.push_bound(s, &p, products.cm, products.z, products.trace_ms);
+                }
+            };
+            if s.count <= n {
+                reduce(pipeline.batch(s, 0..s.count, Binding::Standalone, output));
+                return result.finish(s, start.elapsed().as_secs_f64() * 1e3);
+            }
             // One ordered consumer overlaps the table digest and signed
             // image reduction with the next batch. No Metal objects leave
             // the producer thread. cpu+metal schedules separate CPU panels.
             std::thread::scope(|scope| {
                 let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<(Panel, Products)>>(0);
-                scope.spawn(|| {
-                    for batch in rx {
-                        for (p, products) in batch {
-                            result.push(s, &p, products);
-                        }
-                    }
-                });
-                let n = pipeline.slots.len() * pipeline.limit;
+                scope.spawn(move || rx.into_iter().for_each(reduce));
                 for first in (0..s.count).step_by(n) {
                     tx.send(pipeline.batch(
                         s,
@@ -570,37 +632,20 @@ impl MetalAmxEngine {
 }
 
 impl Static {
-    fn new(d: &Device, s: &Session) -> Self {
+    fn new(d: &Job<'_>, s: &Session, limit: usize, direct: bool, hot: &OneHotPlan) -> Self {
         let spec = s.spec;
         assert!(
             spec.forward_schedule.len() <= u32::MAX as usize / 10
                 && s.cone.rows.len() <= u32::MAX as usize / s.pack
         );
-        let hot = &s.hot;
-        let compiled = plan::compiled(spec);
-        let program = if compiled == 0 {
-            plan::windows(spec)
-        } else {
-            Vec::new()
-        };
-        // Each signed mask pair becomes one XOR, one AND and one
-        // popcount per word. Subtract the public row bias once.
-        let mut masks = s.j.clone();
-        let (diff, neg) = masks.split_at_mut(s.j.len() / 2);
-        let mut bias = [0u32; 256];
-        for ((x, y), b) in diff
-            .chunks_exact_mut(s.stride)
-            .zip(neg.chunks_exact(s.stride))
-            .zip(&mut bias)
-        {
-            for (a, &n) in x.iter_mut().zip(y) {
-                *a ^= n;
-                *b += (*a & n).count_ones();
-            }
-        }
-        let limit = batch_limit(s);
-        let wide = !s.j.is_empty()
-            && hot.chunks.is_empty()
+        let trace = (!direct).then(|| TracePlan::new(d, spec));
+        let (diff, neg, bias) = s.signed_j();
+        let mut j = d.buffer(diff.len() + neg.len());
+        j.write(diff);
+        j.write_at(diff.len(), neg);
+        let mut key = d.buffer(s.stride / 8 * SLOTS * 4);
+        plan::prepared_key(&mut key, &s.plan.key[..s.stride / 8 * SLOTS * 2]);
+        let wide = hot.chunks.is_empty()
             && s.capacity * limit == WIDE_COLS
             && s.rows.div_ceil(s.pack as u64) >= WIDE_COLS as u64;
         let starts = if wide {
@@ -613,35 +658,26 @@ impl Static {
         };
         Self {
             starts,
-            partial: d.buffer(if s.j.is_empty() {
-                0
-            } else {
-                splits(s, limit) * s.capacity * limit * SLOTS * 2
-            }),
+            partial: d.buffer(splits(s, limit) * max_cols(s, limit) * SLOTS * 2),
             stripe: d.buffer(if wide {
                 STRIPE_RINGS * WIDE_COLS * 512
             } else {
                 0
             }),
-            j: d.upload(&masks),
-            bias: d.upload(&bias),
-            compiled,
+            j,
+            bias: d.upload(&bias.iter().map(|&x| x as u32).collect::<Vec<_>>()),
+            trace,
+            nchunks: hot.chunks.len(),
             mask: d.upload(&hot.mask),
             powers: d.upload(&hot.powers),
             chunks: d.upload(hot.chunks.as_flattened()),
-            steps: program.len() as u32,
-            program: d.upload(&program),
-            indices: if s.j.is_empty() {
+            indices: if direct {
                 d.buffer(0)
             } else {
                 d.upload(&s.cone.encode())
             },
             tw: d.upload(&simd_twiddles(ROOTS)),
-            key: if s.j.is_empty() {
-                d.buffer(0)
-            } else {
-                d.upload(&plan::key(&s.plan.key[..s.stride / 8 * SLOTS * 2]))
-            },
+            key,
         }
     }
 }
@@ -663,7 +699,8 @@ impl spliff_cpu::composite::PanelWorker for MetalAmxEngine {
             return Ok(());
         }
         let _pool = Pool::new();
-        let mut pipeline = Pipeline::new(&self.device, s, Source::Table(stream));
+        let job = self.device.job(s.privacy);
+        let mut pipeline = Pipeline::new(&job, s, Source::Table(stream));
         lane.process(pipeline.limit * pipeline.slots.len(), |indices| {
             let mut parts = pipeline
                 .batch(s, indices, Binding::Composite, None)
@@ -671,7 +708,7 @@ impl spliff_cpu::composite::PanelWorker for MetalAmxEngine {
                 .map(|(p, products)| Batch::single(s, p, products));
             let mut batch = parts.next().expect("empty panel range");
             for part in parts {
-                batch.append(part);
+                batch.append_with_privacy(part, s.privacy);
             }
             Ok(batch)
         })
@@ -703,6 +740,16 @@ impl MetalAmxEngine {
             return Err("partial compact input".into());
         }
         let rows = (input.len() / width) as u64;
+        if let Some(out) = &first_output {
+            let available = match hash {
+                CompactHash::Sha256 | CompactHash::Blake3 => 8,
+                CompactHash::Simon128 => 4,
+                CompactHash::Keccak => 50,
+            };
+            if rows == 0 || out.len() > available {
+                return Err("invalid compact output length".into());
+            }
+        }
         let (wires, pairs) = hash.dimensions();
         let (pack, _) = spliff_core::b4::layout(wires).unwrap();
         if rows.div_ceil(pack as u64) > i32::MAX as u64 / 127 {
@@ -719,7 +766,7 @@ impl MetalAmxEngine {
             constraints: vec![],
             forward_schedule: vec![],
         };
-        let mut s = Session::new(&layout, rows, seed, PrivacyMode::ZkConstantTime);
+        let mut s = Session::new(&layout, rows, seed, PrivacyMode::default());
         s.vstride = (pairs * s.pack).div_ceil(128) * 4;
         Ok(self.execute(0, &s, Source::Direct(hash, input), first_output, start))
     }
@@ -737,26 +784,22 @@ unsafe fn encode_b4<'a>(
         Kernel::b4_ntt_commit_1pass,
         &[shape, w, active, tw, key, partial, mask],
         [cols.div_ceil(16), 2, splits],
-        512,
     );
     cmd.dispatch(
         Kernel::b4_reduce,
         &[shape, partial, cm],
         [cols * B4_RANK, 1, 1],
-        256,
     );
     if nchunks != 0 {
         cmd.dispatch(
             Kernel::hot_indices,
             &[shape, w, chunks, selectors],
             [cols.div_ceil(32), nchunks, 1],
-            32,
         );
         cmd.dispatch(
             Kernel::hot_gather,
             &[shape, chunks, selectors, powers, key, cm],
             [SLOTS, cols.div_ceil(32), 1],
-            32,
         );
     }
 }
@@ -769,24 +812,64 @@ impl MetalAmxEngine {
         privacy: PrivacyMode,
         sink: &mut spliff_prover::stage1::TraceSink<'_>,
     ) -> Result<(), spliff_prover::ProveError> {
-        spliff_core::b4::layout(spec.num_wires as usize)
-            .ok_or(spliff_prover::ProveError::Unsupported)?;
-        let s = Session::for_trace(spec, input.total_rows(), privacy);
-        let pool = Pool::new();
-        let d = &self.device;
-        let plan = Static::new(d, &s);
-        let limit = batch_limit(&s);
-        let mut slot = Slot::new(d, &s, &plan, None, limit);
-        for first in (0..s.count).step_by(limit) {
-            let panels: Vec<_> = (first..s.count.min(first + limit))
-                .map(|i| s.panel(i))
-                .collect();
-            let grid = slot.fill(&s, &panels, &plan, Source::Table(input));
-            slot.trace(d, &pool, &plan, &s, grid).wait();
+        use spliff_prover::ProveError;
+        let width = spec.num_wires as usize;
+        let (pack, capacity) = spliff_core::b4::layout(width).ok_or(ProveError::Unsupported)?;
+        if !spec.check_schedule() {
+            return Err(ProveError::Layout);
+        }
+        let total = usize::try_from(input.total_rows()).map_err(|_| ProveError::Size)?;
+        if total == 0 {
+            return Ok(());
+        }
+        // Trace-only callers need no cone, key, selector plan or panel products.
+        let panel_rows = pack * capacity;
+        let limit = batch_limit(input_words(spec, panel_rows));
+        let max_rows = total.min(limit * panel_rows);
+        let size = input_words(spec, max_rows);
+        if size > u32::MAX as usize {
+            return Err(ProveError::Unsupported);
+        }
+        let stride = (width * pack).div_ceil(256) * 8;
+        let _pool = Pool::new();
+        let d = &self.device.job(privacy);
+        let plan = TracePlan::new(d, spec);
+        let mut shape = d.buffer(14);
+        let mut inputs = d.buffer(size);
+        let scratch = plan.scratch(d, spec, max_rows);
+        let w = d.buffer(max_rows.div_ceil(pack) * stride);
+        for start in (0..total).step_by(max_rows) {
+            let rows = max_rows.min(total - start);
+            let cols = rows.div_ceil(pack);
+            fill_inputs(&mut inputs, spec, input, start as u64, rows);
+            shape.write(&[
+                spec.num_wires,
+                spec.public_ties,
+                plan.program.len() as u32,
+                rows as u32,
+                pack as u32,
+                stride as u32,
+                cols as u32,
+                0,
+                0,
+                0,
+                0,
+                plan.kind,
+                0,
+                capacity as u32,
+            ]);
+            // Bound autoreleased encoders and command buffers to this grid.
+            let pool = Pool::new();
+            let mut cmd = d.commands(&pool);
+            // SAFETY: rows <= max_rows, with identical strides for all grids.
+            unsafe {
+                plan.encode(&mut cmd, [&shape, &inputs, &scratch, &w], [rows, cols, stride]);
+            }
+            cmd.commit().wait();
             // SAFETY: trace completed, and each callback finishes before reuse.
-            let words = unsafe { slot.w.read(grid.cols * s.stride) };
-            for (panel, w) in panels.iter().zip(words.chunks(s.capacity * s.stride)) {
-                sink(panel.rows, s.pack, w)?;
+            let words = unsafe { w.read(cols * stride) };
+            for (i, panel) in words.chunks(capacity * stride).enumerate() {
+                sink(panel_rows.min(rows - i * panel_rows), pack, panel)?;
             }
         }
         Ok(())
@@ -808,14 +891,14 @@ struct BinaryTileScratch {
 }
 
 impl BinaryTileScratch {
-    fn buffer<'a>(slot: &'a mut Option<Buffer>, d: &Device, words: usize) -> &'a mut Buffer {
+    fn buffer<'a>(slot: &'a mut Option<Buffer>, d: &Job<'_>, words: usize) -> &'a mut Buffer {
         if slot.as_ref().is_none_or(|b| b.len() < words) {
             *slot = Some(d.buffer(words));
         }
         slot.as_mut().unwrap()
     }
 
-    fn upload<'a>(slot: &'a mut Option<Buffer>, d: &Device, data: &[u32]) -> &'a mut Buffer {
+    fn upload<'a>(slot: &'a mut Option<Buffer>, d: &Job<'_>, data: &[u32]) -> &'a mut Buffer {
         let buf = Self::buffer(slot, d, data.len());
         buf.write(data);
         buf
@@ -828,12 +911,13 @@ impl MetalAmxEngine {
         columns: &[Vec<u64>],
         width: usize,
         chunks: &[spliff_core::OneHotChunkSpec],
+        privacy: PrivacyMode,
     ) -> Result<Vec<u32>, spliff_prover::ProveError> {
         let _pool = Pool::new();
-        let tw = self.device.upload(&simd_twiddles(ROOTS));
+        let tw = self.device.job(privacy).upload(&simd_twiddles(ROOTS));
         let mut scratch = BinaryTileScratch::default();
-        spliff_cpu::global::commit_packed(columns, width, chunks, |t| {
-            self.binary_tile(t, &tw, &mut scratch)
+        spliff_cpu::global::commit_packed_with_privacy(columns, width, chunks, privacy, |t| {
+            self.binary_tile(t, &tw, &mut scratch, privacy)
         })
     }
 
@@ -842,11 +926,16 @@ impl MetalAmxEngine {
         t: &spliff_cpu::global::Tile<'_>,
         tw: &Buffer,
         scratch: &mut BinaryTileScratch,
+        privacy: PrivacyMode,
     ) -> Result<Vec<u32>, spliff_prover::ProveError> {
         let pool = Pool::new();
-        let d = &self.device;
+        let d = &self.device.job(privacy);
         let cols = t.w.len() / t.stride;
-        let hot = OneHotPlan::new(&t.spec, 1);
+        // commit_packed checks the complete selector intervals across tiles.
+        let hot = match privacy {
+            PrivacyMode::ZkConstantTime => OneHotPlan::default(),
+            PrivacyMode::ZkStructuralZeroSkip => OneHotPlan::new(&t.spec, 1),
+        };
         let active: Vec<_> = (0..t.stride / 8)
             .filter(|&i| {
                 hot.mask.is_empty() || hot.mask[i * 8..][..8].iter().any(|&m| m != u32::MAX)
@@ -876,11 +965,8 @@ impl MetalAmxEngine {
         );
         let w = BinaryTileScratch::upload(&mut scratch.w, d, &t.w);
         let rings = BinaryTileScratch::upload(&mut scratch.rings, d, &active);
-        let key = BinaryTileScratch::upload(
-            &mut scratch.key,
-            d,
-            &plan::key(&spliff_cpu::b4::Plan::new(t.key).key),
-        );
+        let key = BinaryTileScratch::buffer(&mut scratch.key, d, t.stride / 8 * SLOTS * 4);
+        plan::native_key(key, 0, t.key);
         let partial = BinaryTileScratch::buffer(&mut scratch.partial, d, splits * cols * SLOTS * 2);
         let mask = BinaryTileScratch::upload(&mut scratch.mask, d, &hot.mask);
         let cm = BinaryTileScratch::buffer(&mut scratch.cm, d, cols * SLOTS * 2);
@@ -912,13 +998,7 @@ impl MetalAmxEngine {
             );
         }
         cmd.commit().wait();
-        // SAFETY: encoder has finished filling both buffers.
-        if unsafe { selectors.read(cols * hot.chunks.len()) }
-            .iter()
-            .any(|&x| x > 8192)
-        {
-            return Err(spliff_prover::ProveError::InvalidRow);
-        }
+        // SAFETY: the encoder has finished writing every image.
         let data = unsafe { cm.read(cols * SLOTS * 2) };
         Ok(data.to_vec())
     }

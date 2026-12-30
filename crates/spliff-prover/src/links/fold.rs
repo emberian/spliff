@@ -10,11 +10,16 @@ impl Matrix<'_> {
     /// internal to the bit string, so each popcount accumulates globally.
     fn gram(&self) -> Option<Vec<u64>> {
         let l = self.l;
-        let cols: Vec<_> = self
-            .w
-            .par_iter()
-            .map(|w| {
-                let mut bits = vec![];
+        let rows = l.explicit_gram_rows(self.s)?;
+        if rows >= spliff_core::field::P60 / 2 {
+            return None;
+        }
+        let count = usize::try_from(rows).ok()?;
+        let mut cols = zeroize::Zeroizing::new(vec![Vec::new(); self.w.len()]);
+        cols.par_iter_mut()
+            .zip(&self.w)
+            .try_for_each(|(bits, w)| {
+                bits.try_reserve_exact(count.div_ceil(64)).ok()?;
                 let mut len = 0usize;
                 let mut valid = true;
                 for (t, spec) in self.s.tables.iter().enumerate() {
@@ -35,37 +40,34 @@ impl Matrix<'_> {
                         )?;
                     }
                 }
-                (valid && (len as u64) < spliff_core::field::P60 / 2).then_some(bits)
-            })
-            .collect::<Option<_>>()?;
+                (valid && len == count).then_some(())
+            })?;
         Some(crate::binary::gram(&cols))
     }
     /// Two masks per Bin1 row. Popcount the positive and negative
     /// intersections before applying the second small integer matrix.
     fn project(&self, j: &Bin1) -> Option<Vec<i32>> {
-        let n = 1 << j.low;
-        let masks: Vec<Vec<(u64, u64)>> = j
+        let n = 1usize << j.low;
+        let pitch = n.div_ceil(64);
+        // The row length is a power of two, so no chunk spans two rows.
+        let masks: Vec<(u64, u64)> = j
             .inner
-            .chunks_exact(n)
-            .map(|row| {
-                row.chunks(64)
-                    .map(|part| {
-                        part.iter().rev().fold((0, 0), |(p, q), &v| {
-                            (2 * p + u64::from(v == 1), 2 * q + u64::from(v == -1))
-                        })
-                    })
-                    .collect()
+            .par_chunks_exact(n.min(64))
+            .map(|part| {
+                part.iter().rev().fold((0, 0), |(p, q), &v| {
+                    (2 * p + u64::from(v == 1), 2 * q + u64::from(v == -1))
+                })
             })
             .collect();
-        let cols: Vec<Vec<i32>> = self
-            .w
-            .par_iter()
-            .map(|w| {
-                let mut mid = vec![0i32; j.blocks * R];
-                // Multi-block inner products always start at a word boundary.
-                // Short single-block inputs have a zero-filled last word.
-                for (packed, dst) in w.chunks(n.div_ceil(64)).zip(mid.chunks_exact_mut(R)) {
-                    for (v, row) in dst.iter_mut().zip(&masks) {
+        let mut out = vec![0i32; self.w.len() * R];
+        let outer_stride = j.blocks * R;
+        out.par_chunks_exact_mut(R).zip(&self.w).try_for_each_init(
+            || zeroize::Zeroizing::new(Vec::<i32>::new()),
+            |mid, (col, w)| {
+                // Skip whole padding blocks in the outer product.
+                mid.resize(w.len().div_ceil(pitch) * R, 0);
+                for (packed, dst) in w.chunks(pitch).zip(mid.chunks_exact_mut(R)) {
+                    for (v, row) in dst.iter_mut().zip(masks.chunks_exact(pitch)) {
                         *v = packed
                             .iter()
                             .zip(row)
@@ -75,20 +77,18 @@ impl Matrix<'_> {
                             .sum();
                     }
                 }
-                j.outer
-                    .chunks_exact(mid.len())
-                    .map(|row| {
-                        let y = row
-                            .iter()
-                            .zip(&mid)
-                            .map(|(&x, &v)| i64::from(x) * i64::from(v))
-                            .sum::<i64>();
-                        i32::try_from(y).ok()
-                    })
-                    .collect::<Option<Vec<_>>>()
-            })
-            .collect::<Option<_>>()?;
-        Some(cols.into_iter().flatten().collect())
+                for (dst, row) in col.iter_mut().zip(j.outer.chunks_exact(outer_stride)) {
+                    let y = row
+                        .iter()
+                        .zip(mid.iter())
+                        .map(|(&x, &v)| i64::from(x) * i64::from(v))
+                        .sum::<i64>();
+                    *dst = i32::try_from(y).ok()?;
+                }
+                Some(())
+            },
+        )?;
+        Some(out)
     }
     pub(super) fn commit(
         &self,
@@ -99,7 +99,8 @@ impl Matrix<'_> {
     ) -> Result<(Bin1, Vec<i32>, Vec<u64>, Vec<u32>), ProveError> {
         let l = self.l;
         let start = out.len();
-        let accelerated = if let Some(engine) = backend {
+        // Device chunk addresses are u32. Wider columns use the tiled host path.
+        let accelerated = if let Some(engine) = backend.filter(|_| u32::try_from(l.m).is_ok()) {
             let mut chunks = Vec::new();
             for (t, spec) in self.s.tables.iter().enumerate() {
                 for p in 0..l.n[t].div_ceil(l.k) {
@@ -162,19 +163,26 @@ impl Matrix<'_> {
     pub(super) fn fold(
         &self,
         alpha: &[Row],
+        privacy: PrivacyMode,
         tr: &mut Transcript,
         out: &mut Vec<u8>,
         fold_only: bool,
     ) -> Option<Vec<Row>> {
         let l = self.l;
         let mut z = vec![[0i16; TAU]; l.m];
-        use crate::binary::{FoldTable, TILE};
-        let tables = FoldTable::build(alpha);
-        z.par_chunks_mut(TILE).enumerate().for_each(|(i, rows)| {
-            for (table, cols) in tables.iter().zip(self.w.chunks(8)) {
-                table.columns(rows, cols, i * TILE);
-            }
-        });
+        if privacy == PrivacyMode::ZkConstantTime {
+            z.par_chunks_mut(64).enumerate().try_for_each(|(i, rows)| {
+                crate::binary::fold_word(rows, alpha, |a| self.w[a][i])
+            })?;
+        } else {
+            use crate::binary::{FoldTable, TILE};
+            let tables = FoldTable::build(alpha);
+            z.par_chunks_mut(TILE).enumerate().for_each(|(i, rows)| {
+                for (table, cols) in tables.iter().zip(self.w.chunks(8)) {
+                    table.columns(rows, cols, i * TILE);
+                }
+            });
+        }
         let start = out.len();
         l.check_z(&z)?;
         if fold_only {

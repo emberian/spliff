@@ -4,14 +4,17 @@
 #include "field.glsl"
 layout(local_size_x=128) in;
 layout(std430,binding=0) buffer Arena { uint64_t a[]; };
-layout(push_constant) uniform Params { uint src,dst,ranks; } p;
+layout(push_constant) uniform Params { uint src,dst,ranks,mode; } p;
 void main() {
     uint block=gl_WorkGroupID.x, rank=gl_WorkGroupID.y, point=gl_LocalInvocationID.x;
     uint src=p.src/2+block*2048*128+point, key=rank*2048*128+point;
     uint64_t sum=0;
     for(uint i=0;i<2048;i+=64) {
         Wide acc=Wide(0ul,0ul);
-        for(uint j=0;j<64;j++) mac(acc,a[src+(i+j)*128],a[key+(i+j)*128]);
+        for(uint j=0;j<64;j++) {
+            uint64_t x=a[src+(i+j)*128];
+            if(p.mode==0u || x!=0ul) mac(acc,x,a[key+(i+j)*128]);
+        }
         sum=add60(sum,finish60(acc));
     }
     a[p.dst/2+(block*p.ranks+rank)*128+point]=sum;

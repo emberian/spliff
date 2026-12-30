@@ -1,12 +1,13 @@
 
-// Compiled .srel writers. They take the same bit planes as the general
-// evaluator, including the supplied output bits (even for a false claim).
-inline uint input_word(device const uint* in, uint pitch, uint row, uint word) {
-    uint x=0;
-    #pragma unroll
-    for (uint i=0;i<32;++i)
-        x|=((in[(word*32+i)*pitch+row/32]>>(row&31))&1)<<i;
-    return x;
+// Compiled tables have eight public words and 24 words of hint planes.
+// Transpose each plane block once, keeping adjacent rows together.
+kernel void unpack_hints(constant Shape& s [[buffer(0)]],
+        device const uint* inputs [[buffer(1)]], device uint* words [[buffer(2)]],
+        uint2 pos [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    uint pitch=(s.rows+31)/32, row=32*pos.y+lane;
+    uint x=inputs[8*s.rows+(32*pos.x+lane)*pitch+pos.y];
+    uint word=transpose32(x,lane);
+    if (row<s.rows) words[pos.x*s.rows+row]=word;
 }
 
 inline uint pair_add(thread Writer& w,uint a,uint b) {
@@ -132,18 +133,20 @@ inline void table_blake(thread Writer& w,thread uint* in) {
 
 kernel void compiled_table(constant Shape& s [[buffer(0)]],
         device const uint* inputs [[buffer(1)]],device uint* W [[buffer(2)]],
+        device const uint* words [[buffer(3)]],
         uint col [[thread_position_in_grid]]) {
     if(col>=s.cols) return;
     Writer w={W,col,s.stride};
     for(uint j=0;j<s.pack;++j) {
-        uint row=col*s.pack+j, pitch=(s.rows+31)/32;
+        uint row=col*s.pack+j;
         if (row>=s.rows) break;
         w.bits(2,2);
-        for(uint i=0;i<8;++i) w.bits(input_word(inputs,pitch,row,i));
+        // Preserve the supplied public output even for a false claim.
+        for(uint i=0;i<8;++i) w.bits(inputs[8*row+i]);
         uint in[24];
         #pragma unroll
         for(uint i=0;i<24;++i) {
-            in[i]=input_word(inputs,pitch,row,i+8);
+            in[i]=words[i*s.rows+row];
             w.bits(in[i]);
         }
         if(s.kind==1) table_sha<false>(w,in);

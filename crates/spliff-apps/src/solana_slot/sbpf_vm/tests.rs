@@ -242,6 +242,54 @@ fn sbpf_vm_signed_division() -> Result<()> {
     Ok(())
 }
 #[test]
+fn repeated_instructions_match_fresh_synthesis() -> Result<()> {
+    for (version, text) in [
+        (Version::V2, assemble(&[
+            (0xb7, 0, 0, 0, -513),
+            (0xd6, 0, 0, 0, -3),
+            (0xd6, 0, 0, 0, 2),
+            (0xf6, 0, 0, 0, -7),
+            (0xf6, 0, 0, 0, 3),
+            (0x95, 0, 0, 0, 0),
+        ])),
+        (Version::V3, assemble(&[
+            (0xb7, 0, 0, 0, -1),
+            (0x07, 0, 0, 0, 1),
+            (0x07, 0, 0, 0, -3),
+            (0x27, 0, 0, 0, 23),
+            (0x27, 0, 0, 0, -19),
+            (0x7b, 10, 0, -9, 0),
+            (0x7b, 10, 0, -17, 0),
+            (0x79, 0, 10, -9, 0),
+            (0x79, 0, 10, -17, 0),
+            (0x15, 0, 0, 0, 0),
+            (0x15, 0, 0, 0, 1311),
+            (0x95, 0, 0, 0, 0),
+        ])),
+    ] {
+        let rom = decode(&text, version)?;
+        let mut ram = Ram::default();
+        let run = run(&rom, version, &mut ram, rom.len())?;
+        let time = log(run.steps.len());
+        let mut prior = BTreeMap::new();
+        for (i, step) in run.steps.iter().enumerate() {
+            let op = step.insn.op;
+            let mut fresh = Circuit::new(kernel_name(op));
+            kernel(&mut fresh, step, time, i, version, &ram.accesses)?;
+            let cached = prior.entry(op).or_insert_with(|| Circuit::new(kernel_name(op)));
+            cached.fields.clear();
+            kernel(cached, step, time, i, version, &ram.accesses)?;
+            assert_eq!(cached.fields, fresh.fields);
+            assert_eq!(cached.products, fresh.products);
+            assert_eq!(cached.t, fresh.t);
+            cached.replay = true;
+        }
+        check(&execute(&text, version, rom.len())?);
+    }
+    Ok(())
+}
+
+#[test]
 fn sbpf_vm_byte_carry_comparisons() -> Result<()> {
     for (x, y) in [
         (0, 0),

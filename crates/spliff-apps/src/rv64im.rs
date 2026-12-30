@@ -116,35 +116,32 @@ fn muldiv(a: u64, b: u64, op: u32, word: bool) -> (u64, u64) {
 #[derive(Default)]
 struct Trace {
     pc: Vec<u16>,
-    delta: Vec<u64>,
     mem: Vec<(u32, u64, u64, u64)>,
     operands: Vec<[u64; 4]>,
     pairs: Vec<(u32, u64, u64)>,
 }
 
 fn run(code: &[u8], n: usize) -> Result<(Machine, Trace, Vec<Decoded>)> {
-    interpret(code, n, &[], true)
-}
-
-fn run_with_input(code: &[u8], n: usize, input: &[u32]) -> Result<(Machine, Trace, Vec<Decoded>)> {
-    interpret(code, n, input, false)
+    interpret(code, n, &[], None)
 }
 
 fn interpret(
     code: &[u8],
     n: usize,
     input: &[u32],
-    record: bool,
+    expected_pcs: Option<&[u16]>,
 ) -> Result<(Machine, Trace, Vec<Decoded>)> {
     if code.len() > 4 * (1 << 16) || code.len() % 4 != 0 {
         return Err("invalid RV64IM image length".into());
     }
+    let cycles = u32::try_from(n)?;
     let rom: Vec<_> = code
         .chunks_exact(4)
         .map(|b| decode(u32::from_le_bytes(b.try_into().unwrap())))
         .collect();
     let mut state = Machine {
         pc: START,
+        ram: HashMap::with_capacity(code.len().div_ceil(8) + input.len().div_ceil(2)),
         ..Default::default()
     };
     for (i, chunk) in code.chunks(8).enumerate() {
@@ -161,18 +158,26 @@ fn interpret(
             .or_default();
         *cell |= (x as u64) << (32 * (i % 2));
     }
+    // Statically compiled blocks check their schedule as they run and
+    // need only the resulting machine state.
+    let record = expected_pcs.is_none();
+    let capacity = if record { n } else { 0 };
     let mut t = Trace {
-        operands: Vec::with_capacity(if record { n } else { 0 }),
-        pc: Vec::with_capacity(n),
-        delta: Vec::with_capacity(n),
+        operands: Vec::with_capacity(capacity),
+        pc: Vec::with_capacity(capacity),
         ..Default::default()
     };
-    for cycle in 0..n as u32 {
+    for cycle in 0..cycles {
         let pc = state.pc;
         if pc < START || pc % 4 != 0 {
             return Err(format!("invalid PC {pc:x}").into());
         }
-        let idx = ((pc - START) / 4) as usize;
+        let idx = usize::try_from((pc - START) / 4).map_err(|_| "PC outside image")?;
+        if let Some(pcs) = expected_pcs {
+            if pcs.get(cycle as usize).copied().map(usize::from) != Some(idx) {
+                return Err("guest departed from compiled schedule".into());
+            }
+        }
         let &Decoded {
             op,
             rd,
@@ -236,7 +241,9 @@ fn interpret(
                 if op == 0x23 {
                     *cell = (old & !(mask << shift)) | ((y & mask) << shift)
                 }
-                t.mem.push((cycle, base >> 3, cell.wrapping_sub(old), old));
+                if record {
+                    t.mem.push((cycle, base >> 3, cell.wrapping_sub(old), old));
+                }
                 if f >= 4 {
                     read
                 } else {
@@ -251,7 +258,7 @@ fn interpret(
                 if reg && high == 1 {
                     muldiv(x, y, f, word).0
                 } else {
-                    if reg && matches!(f, 1 | 5) {
+                    if record && reg && matches!(f, 1 | 5) {
                         t.pairs
                             .push((cycle, x, 0x0101_0101_0101_0101 * (shift & 7)));
                     }
@@ -291,12 +298,11 @@ fn interpret(
         }
         if record {
             t.operands.push([x, y, state.regs[rd], val]);
+            t.pc.push(idx as u16);
         }
         if rd == 0 {
             val = 0
         }
-        t.pc.push(idx as u16);
-        t.delta.push(val.wrapping_sub(state.regs[rd]));
         state.regs[rd] = val;
         state.pc = next;
     }
@@ -349,18 +355,17 @@ pub fn execute(guest: &str, n: usize) -> Result<Witness> {
 }
 
 fn build(guest: &str, code: &[u8], n: usize) -> Result<Witness> {
-    let fused = guest == "fibonacci" && n >= 5;
-    let (state, trace, rom) = if fused {
-        interpret(code, n, &[], false)?
-    } else {
-        run(code, n)?
-    };
+    if guest == "fibonacci" && n >= 5 {
+        return fibonacci::witness(code, n);
+    }
+    let (state, trace, rom) = run(code, n)?;
     witness(guest, code, state, trace, rom)
 }
 
 /// Derive the verification key for the first `n` retirements of a built-in
-/// guest by executing it again, and check the claimed statement and the
-/// receipt's row counts against that execution.
+/// guest and check the claimed statement and the receipt's row counts.
+/// The specialized Fibonacci path regenerates the recurrence and exit
+/// state directly from the checked image and retirement count.
 ///
 /// The key of the general retirement relation is not a function of the
 /// image alone. It also fixes, from the execution:
@@ -377,7 +382,7 @@ fn build(guest: &str, code: &[u8], n: usize) -> Result<Witness> {
 /// The relation derives them from the image, and a key built from a
 /// different path through the program has no satisfying witness.
 ///
-/// A verifier therefore pays for one interpretation of the guest, linear in
+/// For the general relation, a verifier pays for one interpretation, linear in
 /// `n`, or must trust whoever handed it an `.srel` file. The built-in guests
 /// read no private input, so the image and `n` determine the run and the
 /// key reveals nothing beyond them. For the same reason the whole statement
@@ -419,7 +424,8 @@ fn witness(
     rom: Vec<Decoded>,
 ) -> Result<Witness> {
     let n = trace.pc.len();
-    let mut public = blake3::hash(code).as_bytes().to_vec();
+    let mut public = Vec::with_capacity(328);
+    public.extend_from_slice(blake3::hash(code).as_bytes());
     public.extend_from_slice(&state.pc.to_le_bytes());
     for r in state.regs {
         public.extend_from_slice(&r.to_le_bytes());
@@ -427,9 +433,6 @@ fn witness(
     for i in 0..4 {
         let value = state.ram.get(&(0x300000 + 8 * i)).copied().unwrap_or(0);
         public.extend_from_slice(&value.to_le_bytes());
-    }
-    if guest == "fibonacci" && n >= 5 {
-        return fibonacci::witness(code, n, trace, public);
     }
     let mut w = Witness::new(&format!("rv64im/{guest}"), &[]);
     let pc_bits = rom.len().next_power_of_two().ilog2().max(3) as u8;
@@ -717,7 +720,7 @@ mod tests {
             &w.srel,
             &w.statement,
             &w.streams(),
-            spliff_core::PrivacyMode::ZkConstantTime,
+            spliff_core::PrivacyMode::default(),
         )
         .unwrap();
         let vk = verifier("mul_chain50", 128, &w.statement, &proof)?;
@@ -786,7 +789,7 @@ fn linked_guest_uses_shared_columns() {
             &w.srel,
             &w.statement,
             &w.streams(),
-            spliff_core::PrivacyMode::ZkConstantTime,
+            spliff_core::PrivacyMode::default(),
         )
         .unwrap();
         let vk = verifier(guest, 128, &w.statement, &proof).unwrap();
