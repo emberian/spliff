@@ -461,8 +461,17 @@ def callFrameRowProgram : ZBuild Unit := do
 
 /-! ## 5. Single-Source Positive-Cone Unified `RwTable` Row Circuit (`ZBuild`) -/
 
+/-- With the predicted equality bit as carry-in, a subtraction without
+    borrow is strict unless the prediction is set. In that case we also
+    require the difference to vanish. -/
+theorem rw_predicted_order_iff (prev curr gap same : Int)
+    (hs : same = 0 ∨ same = 1) (hgap : curr - prev = gap + 1 - same) :
+    (0 ≤ gap ∧ (same = 1 → gap = 0)) ↔
+      (prev ≤ curr ∧ (same = 1 ↔ prev = curr)) := by
+  omega
+
 /-- Unified `RwTable` row circuit enforcing:
-    - Strict lexicographic `(tag, ctxOrAddr, key, scopeTxId, clk)` ordering via `zAssertMonoLeWhen`
+    - Strict lexicographic `(tag, ctxOrAddr, key, scopeTxId, clk)` ordering
     - Read/write continuity `sameScopedKey → (clkPrev < clk ∧ valPrev == prevValCurr)`
     - Non-write invariance `isWrite == 0 → valCurr == valPrev`
     - Ephemeral zero-initialization `¬sameScopedKey ∧ ¬isPersistent → valPrev == 0`
@@ -532,21 +541,15 @@ def rwTableRowProgram : ZBuild Unit := do
   zEmitBusPort BusChannel.rwTableSeq.toNat true enNext
     (tag ++ ctx ++ key ++ scopeTx ++ clk ++ txId ++ valCurr ++ txOrigVal ++ #[nextSameScopedKey])
 
-  -- 3. Lexicographic `MemCheck` monotonicity `(prevTag, prevCtx, prevKey, prevScopeTx, prevClk) <_lex (tag, ctx, key, scopeTx, clk)`!
-  let sameTag ← zAssertMonoLeWhen enPrev prevTag tag
-  let enCtx   ← zAnd enPrev sameTag
-  let sameCtx ← zAssertMonoLeWhen enCtx prevCtx ctx
-  let enKey   ← zAnd enCtx sameCtx
-  let sameKey ← zAssertMonoLeWhen enKey prevKey key
-  let enScp   ← zAnd enKey sameKey
-  let sameScp ← zAssertMonoLeWhen enScp prevScopeTx scopeTx
-
-  let sameScopedKey ← zAnd notFirst (← zAnd sameTag (← zAnd sameCtx (← zAnd sameKey sameScp)))
-  -- Verify `prevPredSame == sameScopedKey` so the previous row's `nextSameScopedKey` flag is 100% sound!
-  zAssertEqWhen enPrev prevPredSame sameScopedKey
-
-  -- When `sameScopedKey = 1`, `clk` MUST strictly increase (`prevClk < clk`)!
-  let enSameClk ← zAnd isActive sameScopedKey
+  -- 3. The most significant field is the tag. Subtract the whole key
+  -- in little-endian order, consuming the previous row's prediction.
+  let prior := prevScopeTx ++ prevKey ++ prevCtx ++ prevTag
+  let current := scopeTx ++ key ++ ctx ++ tag
+  let (noBorrow, gap) ← zAddWord current (← zNotWord prior) prevPredSame
+  zAssertZeroWhen enPrev (← zNot noBorrow)
+  -- On the first active row prevPredSame was pinned to zero above.
+  let enSameClk ← zAnd isActive prevPredSame
+  zAssertEqWordWhen enSameClk gap (zConstWord gap.size 0)
   zAssertZeroWhen enSameClk (← zNot (← zLtWord prevClk clk))
 
   -- 4. Value continuity & first-touch initialization!
@@ -554,8 +557,7 @@ def rwTableRowProgram : ZBuild Unit := do
   zAssertEqWordWhen enSameClk valPrev prevValCurr
 
   -- New scoped key (`¬sameScopedKey`):
-  let isNewKey ← zNot sameScopedKey
-  let enNewKey ← zAnd isActive isNewKey
+  let enNewKey ← zEmitOp [(isActive,1), (enSameClk,-1)]
   -- Ephemeral domains (`¬isPersistent`: Stack, ByteRam, TransientSlot, WarmAddress, WarmSlot, RefundCounter):
   -- `valPrev == 0`!
   let notPers ← zNot isPersistent
@@ -580,9 +582,10 @@ def rwTableRowProgram : ZBuild Unit := do
   zAssertZeroWhen enRead isUndoRow
 
   -- 6. EIP-2200/3529 `txOrigVal` snapshot across transactions!
-  let sameTxAsPrev ← zAnd sameScopedKey (← zEqWord txId prevTxId)
-  let expOrigVal ← zMuxWord sameTxAsPrev prevOrigVal valPrev
-  zAssertEqWordWhen isActive txOrigVal expOrigVal
+  let enKeep ← zAnd enSameClk (← zEqWord txId prevTxId)
+  let enReset ← zEmitOp [(isActive,1), (enKeep,-1)]
+  zAssertEqWordWhen enKeep txOrigVal prevOrigVal
+  zAssertEqWordWhen enReset txOrigVal valPrev
 
   -- 7. EIP-2929 `isCold` bit (`1 - valPrev[0]` on `WarmAddress`/`WarmSlot` tags `8, 9`;
   --    for `StorageSlot` tag `6` at `clk > 0`, consumes a companion `WarmSlot` `tag = 9` transition

@@ -524,6 +524,28 @@ def opcodeLutConeProgram : ZBuild Unit := do
 
 /-! ## 5. Full Single-Source Osaka `OpcodeStep` Machine Cone (`ZBuild`) -/
 
+/-- The selected bit is already zero when no instruction matches.
+    A single Boolean row checks the stack bit on a match. -/
+theorem selected_stack_bit_iff (en actual selected : Int)
+    (he : en = 0 ∨ en = 1) (ha : actual = 0 ∨ actual = 1)
+    (hz : en = 0 → selected = 0) :
+    boolDefect (actual + en - 2 * selected) = 0 ↔ (en = 1 → actual = selected) := by
+  rw [boolDefect_eq_zero_iff]
+  omega
+
+/-- Each branch tests a distinct opcode. Zero extend each payload to the
+    stack width, sharing the comparison across all the branches. -/
+private def assertStackResult (out : BitWord) (branches : Array (SymWire × BitWord)) :
+    ZBuild Unit := do
+  let en ← zDisjointSum (branches.map Prod.fst)
+  -- Check the shared indicator once. Each subsequent row then uses
+  -- at most 1 + 1 + 2 * 7 units of weight, including the selected bits.
+  zAddConeRow en
+  for i in [:out.size] do
+    let terms ← branches.mapM fun (guard, word) => zAnd guard (word.getD i .constFalse)
+    let selected ← zDisjointSum terms
+    zAddConeRow (← zEmitOp [(out[i]!,1), (en,1), (selected,-2)])
+
 /-- Complete Osaka `OpcodeStep` Positive-Cone circuit:
     - Fetches `(codeHash, pc) -> (op, isValidJumpdest, window256)` on `bytecodeRomFetch`
     - Looks up `(op, metaBits)` on `opcodeMetaLut`
@@ -580,11 +602,14 @@ def opcodeStepProgram : ZBuild Unit := do
   -- 3. Stack bounds & exceptional-halt checks!
   let popCount12 := popCount ++ zConstWord 7 0
   let pushCount12 := pushCount ++ zConstWord 7 0
-  let (noUnderflow, spAfterPop) ← zSubWord sp popCount12
+  let (noUnderflow, spAfterPop) ← zAddWord sp (← zNotWord popCount12) .constTrue (direct := true)
   let stackUnderflow ← zNot noUnderflow
   let (_, candNextSp) ← zAddWord spAfterPop pushCount12
-  let spOk ← zLtWord candNextSp (zConstWord 12 1025)
-  let stackOverflow ← zAnd noUnderflow (← zNot spOk)
+  -- The only legal value with bit 10 set is 1024 itself.
+  let lowZero ← zIsZeroWord (candNextSp.extract 0 10)
+  let pastLimit ← zAnd candNextSp[10]! (← zNot lowZero)
+  let stackOverflow := (← zDirectAdder .constTrue candNextSp[11]! pastLimit).1
+  let stackFault := (← zDirectAdder .constTrue stackUnderflow stackOverflow).1
 
   -- Static context write violation (`forbidsStatic` OR `CALL` with `callValue != 0`)
   let callValNonZero  ← zHintBit
@@ -609,8 +634,9 @@ def opcodeStepProgram : ZBuild Unit := do
   --    `nextMemWords = max(memWords, reqMemWords)`
   --    `oldMemSq = 512 * oldQ + oldR` (`oldR < 512`), `newMemSq = 512 * newQ + newR` (`newR < 512`)!
   let reqGtCur ← zLtWord memWords reqMemWords
-  let expNextMem ← zMuxWord reqGtCur reqMemWords memWords
-  zAssertEqWordWhen isActive nextMemWords expNextMem
+  let enExpand ← zAnd isActive reqGtCur
+  zAssertEqWordWhen enExpand nextMemWords reqMemWords
+  zAssertEqWordWhen (← zEmitOp [(isActive,1), (enExpand,-1)]) nextMemWords memWords
 
   -- Verify 9-bit remainders `oldR, newR` (`< 512` by 9-bit width!) and monotonic `memGasDelta`!
   let oldQ ← zHintWord 32
@@ -646,8 +672,8 @@ def opcodeStepProgram : ZBuild Unit := do
   let retDataOob ← zHintBit
 
   let invalidOp ← zNot opIsValid
-  let anyHalt ← zOr invalidOp (← zOr stackUnderflow (← zOr stackOverflow
-                  (← zOr staticViolation (← zOr invalidJump (← zOr outOfGas retDataOob)))))
+  let anyHalt ← zOr invalidOp (← zOr stackFault
+                  (← zOr staticViolation (← zOr invalidJump (← zOr outOfGas retDataOob))))
 
   -- On non-halting step (`¬anyHalt ∧ ¬isHalting`):
   -- - `nextSp == candNextSp`
@@ -719,15 +745,7 @@ def opcodeStepProgram : ZBuild Unit := do
   let isMsize ← zEqWord op (zConstWord 8 0x59)
   let isGas ← zEqWord op (zConstWord 8 0x5a)
   let isPush0 ← zEqWord op (zConstWord 8 0x5f)
-  let enSmall ← zAnd enCont (← zDisjointSum #[isPc,isMsize,isGas,isPush0])
   let msize := zConstWord 5 0 ++ nextMemWords
-  let mut smallResult := Array.mkEmpty 32
-  for i in [:32] do
-    let p ← zAnd isPc (pc.getD i .constFalse)
-    let m ← zAnd isMsize (msize.getD i .constFalse)
-    let g ← zAnd isGas nextGasLeft[i]!
-    smallResult := smallResult.push (← zDisjointSum #[p,m,g])
-  zAssertEqWordWhen enSmall stVal2 (smallResult ++ zConstWord 224 0)
 
   -- 8. Frame Context Lookup on `callFramePort` (`Closes S5 CALLER/ADDRESS/CALLVALUE & S10 EIP-150 Child Gas!`)
   let enCtxLookup   ← zHintBit
@@ -760,14 +778,11 @@ def opcodeStepProgram : ZBuild Unit := do
   let isOpAddr   ← zEqWord op (zConstWord 8 0x30)
   let isOpCaller ← zEqWord op (zConstWord 8 0x33)
   let isOpVal    ← zEqWord op (zConstWord 8 0x34)
-  let isEnvCtxOp ← zOr isOpAddr (← zOr isOpCaller isOpVal)
+  let isEnvCtxOp ← zDisjointSum #[isOpAddr, isOpCaller, isOpVal]
   let enEnvBind  ← zAnd enCont isEnvCtxOp
   zAssertZeroWhen enEnvBind (← zNot enCtxLookup)
   zAssertEqWordWhen enEnvBind ctxLookupId frameId
   zAssertEqWordWhen enEnvBind #[ctxStatic] #[isStatic]
-  zAssertEqWordWhen (← zAnd enCont isOpAddr)   stVal2 (ctxRecip  ++ zConstWord 96 0)
-  zAssertEqWordWhen (← zAnd enCont isOpCaller) stVal2 (ctxCaller ++ zConstWord 96 0)
-  zAssertEqWordWhen (← zAnd enCont isOpVal)    stVal2 ctxCallVal
 
   -- When spawning a child `CALL`/`STATICCALL`/`DELEGATECALL`/`CALLCODE`/`CREATE`/`CREATE2` (`enChildSpawn = 1`):
   -- Enforce EIP-150 child gas cap `ctxGasAvail ≤ eip150MaxChildGas + (callValNonZero ? 2300 : 0)` (`S10`)!
@@ -840,7 +855,11 @@ def opcodeStepProgram : ZBuild Unit := do
   for bIdx in [:32] do
     let lo := 8 * (31 - bIdx)
     kecAsU256 := kecAsU256 ++ kecDigest.extract lo (lo + 8)
-  zAssertEqWordWhen enOp20NonEmp kecAsU256 stVal2
+  assertStackResult stVal2 #[
+    (← zAnd enCont isPc, pc), (← zAnd enCont isMsize, msize),
+    (← zAnd enCont isGas, nextGasLeft), (← zAnd enCont isPush0, #[]),
+    (← zAnd enCont isOpAddr, ctxRecip), (← zAnd enCont isOpCaller, ctxCaller),
+    (← zAnd enCont isOpVal, ctxCallVal), (enOp20NonEmp, kecAsU256)]
   zEmitBusPort BusChannel.keccakSpongePort.toNat false (← zAnd isActive enKeccakOp)
     (kecSpongeId ++ #[kecStreamBit] ++ kecByteLen ++ kecDigest)
 

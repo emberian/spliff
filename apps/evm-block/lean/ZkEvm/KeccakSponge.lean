@@ -202,9 +202,69 @@ theorem chi_parity (x y z : Bool) :
     (x ^^ ((!y) && z)) = (x ^^ z ^^ (y && z)) := by
   cases x <;> cases y <;> cases z <;> decide
 
-/-- One third of Keccak-f. Each round uses 320 two-carry column counters,
-    1600 θ adders and 1600 χ products with parity. The stage-dependent ι
-    bits share the χ parity row. -/
+/-- Store the ρ/π row as (a, !b, c, !d, e). Columns 0 and 2 now use
+    plain AND. These are the three remaining χ identities. The last
+    result stays complemented until θ or the output port. -/
+theorem chi_complemented_lanes (a b c d e : Bool) :
+    (b ^^ ((!c) && d)) = ((!b) ^^ (c || !d)) ∧
+    (d ^^ ((!e) && a)) = ((!d) ^^ (e || !a)) ∧
+    (e ^^ ((!a) && b)) = ! (e ^^ (a || !b)) := by
+  decide +revert
+
+private def chiTerm (x : Nat) (next after : SymWire) : ZBuild SymWire := do
+  if x == 0 || x == 2 then return ← zAnd next after
+  let rhs ← if x == 3 then zNot after else pure after
+  return (← zDirectAdder .constTrue next rhs).1
+
+/-- A flipped column 4 changes the parity of five bits in column 4.
+    Consequently θ changes at x=4 itself and at both neighbors. π sends
+    y to the new x, so the two odd y lanes need the opposite polarity. -/
+private def invertTheta (split : Bool) (x y : Nat) : Bool :=
+  (y % 2 == 1) ^^ (split && (x == 0 || x == 3 || x == 4))
+
+theorem theta_lane_flip (x : Nat) (hx : x < 5) (y : Nat) (split : Bool) :
+    ((split && x == 4) ^^ (split && (x+4)%5 == 4) ^^ (split && (x+1)%5 == 4) ^^
+      invertTheta split x y) = (y % 2 == 1) := by
+  have h : x = 0 ∨ x = 1 ∨ x = 2 ∨ x = 3 ∨ x = 4 := by omega
+  rcases h with rfl | rfl | rfl | rfl | rfl <;> cases split <;> simp [invertTheta]
+
+/-- In the split representation a state bit is `a xor p`. Reduce seven of
+    the ten bits of a column, leaving the pair at y=0 and p at y=4. -/
+private def column7 (a p : Array BitWord) (x j : Nat) : ZBuild SymWire := do
+  let (_, _, u) ← zSkip7 a[x+5]![j]! p[x+5]![j]! a[x+10]![j]! p[x+10]![j]!
+    a[x+15]![j]! p[x+15]![j]! a[x+20]![j]!
+  return u
+
+theorem column7_parity (a b c d e p q r s t : Bool) :
+    ((a ^^ p) ^^ (b ^^ q) ^^ (c ^^ r) ^^ (d ^^ s) ^^ (e ^^ t)) =
+      ((b ^^ q ^^ c ^^ r ^^ d ^^ s ^^ e) ^^ a ^^ p ^^ t) := by
+  simp only [Bool.xor_comm, Bool.xor_left_comm]
+
+/-- θ joins columns at j and j-1 (mod 64). Exactly one index is odd.
+    On the odd side the y=0 pair was combined by χ, leaving just three
+    terms. Thus the two columns fit in one counter, shared by all five y. -/
+private def thetaD (a p u : Array BitWord) (x j : Nat) : ZBuild SymWire := do
+  let l := (x + 4) % 5
+  let r := (x + 1) % 5
+  let k := (j + 63) % 64
+  let extra := if j % 2 == 0 then p[l]![j]! else p[r]![k]!
+  let (_, _, parity) ← zSkip7 u[l]![j]! a[l]![j]! p[l+20]![j]!
+    u[r]![k]! a[r]![k]! p[r+20]![k]! extra
+  return parity
+
+theorem thetaD_parity (j : Nat) (u a t v b s p q : Bool)
+    (hp : j % 2 = 1 → p = false) (hq : ((j + 63) % 64) % 2 = 1 → q = false) :
+    ((u ^^ a ^^ p ^^ t) ^^ (v ^^ b ^^ q ^^ s)) =
+      (u ^^ a ^^ t ^^ v ^^ b ^^ s ^^ (if j % 2 == 0 then p else q)) := by
+  by_cases h : j % 2 = 0
+  · rw [ite_eq_left (by simp [h]), hq (by omega), Bool.xor_false]
+    simp only [Bool.xor_comm, Bool.xor_left_comm]
+  · rw [ite_eq_right (by simp [h]), hp (by omega), Bool.xor_false]
+    simp only [Bool.xor_comm, Bool.xor_left_comm]
+
+/-- One third of Keccak-f. The first θ reads ordinary lanes. At internal
+    boundaries χ leaves most XORs for the next θ. Only the last χ must
+    return every bit to the single-wire permutation port representation. -/
 def keccakRound8Program : ZBuild Unit := do
   let isActive ← zHintBit
   let stage ← zHintWord 2 -- 0 -> rounds 0..7, 1 -> rounds 8..15, 2 -> rounds 16..23
@@ -222,61 +282,73 @@ def keccakRound8Program : ZBuild Unit := do
     a := a.push (← zHintWord 64)
   let inBits : Array SymWire := a.foldl (· ++ ·) #[]
 
+  let mut p : Array BitWord := Array.replicate 25 (zConstWord 64 0)
   for rOff in [:8] do
-    -- Round constant for `rOff`, `8 + rOff`, `16 + rOff` selected by `(isStage0, isStage1, isStage2)`!
     let rc0 := keccakRC[rOff]!
     let rc1 := keccakRC[8 + rOff]!
     let rc2 := keccakRC[16 + rOff]!
 
-    -- 1. θ column parities `c[0..4]`
     let mut c : Array BitWord := Array.mkEmpty 5
     for x in [:5] do
       let mut col := Array.mkEmpty 64
       for j in [:64] do
-        col := col.push (← zXor5 a[x]![j]! a[x + 5]![j]! a[x + 10]![j]! a[x + 15]![j]! a[x + 20]![j]!)
+        let parity ← if rOff == 0 then
+            zXor5 a[x]![j]! a[x+5]![j]! a[x+10]![j]! a[x+15]![j]! a[x+20]![j]!
+          else column7 a p x j
+        col := col.push parity
       c := c.push col
 
-    -- 2. θ + ρ + π fused into `b[0..24]`
-    let mut b : Array BitWord := Array.replicate 25 (Array.replicate 64 .constFalse)
+    -- θ, ρ and π. At entry both C bits fit in the adder with A.
+    -- In subsequent rounds the adder takes the two χ terms and D.
+    let mut b : Array BitWord := Array.replicate 25 #[]
     for x in [:5] do
+      let mut d := Array.mkEmpty 64
+      if rOff != 0 then
+        for j in [:64] do d := d.push (← thetaD a p c x j)
       for y in [:5] do
         let i := x + 5 * y
         let dst := y + 5 * ((2 * x + 3 * y) % 5)
         let rot := keccakRot[i]!
         let mut lane := Array.replicate 64 .constFalse
         for j in [:64] do
-          let thetaBit ← zXor3 a[i]![j]! c[(x + 4) % 5]![j]! c[(x + 1) % 5]![(j + 63) % 64]!
-          lane := lane.set! ((j + rot) % 64) thetaBit
+          let (left, right) := if rOff == 0 then
+              (c[(x + 4) % 5]![j]!, c[(x + 1) % 5]![(j + 63) % 64]!)
+            else (p[i]![j]!, d[j]!)
+          -- Inverting the shared input costs one affine op per column.
+          let rhs ← if invertTheta (rOff != 0) x y then zNot right else pure right
+          let (_, bit) ← zDirectAdder a[i]![j]! left rhs
+          lane := lane.set! ((j + rot) % 64) bit
         b := b.set! dst lane
 
-    -- 3. χ + ι
-    let mut aNext : Array BitWord := Array.mkEmpty 25
+    -- χ and ι. Fixed ι bits only change the sign of the first term.
+    -- A stage-dependent ι uses the third adder input, even at j = 0.
+    a := #[]
+    p := #[]
     for y in [:5] do
       let base := 5 * y
       for x in [:5] do
         let i := base + x
         let mut lane := Array.mkEmpty 64
+        let mut products := Array.mkEmpty 64
         for j in [:64] do
-          let x0 := b[i]![j]!
-          let x1 := b[base + (x + 1) % 5]![j]!
-          let x2 := b[base + (x + 2) % 5]![j]!
-          let product ← zAnd x1 x2
-          -- For a fixed round bit, χ is parity of x0, x2 and x1*x2.
-          -- For a varying bit, use x2 - x1*x2 to free a parity input for ι.
+          let product ← chiTerm x b[base + (x + 1) % 5]![j]! b[base + (x + 2) % 5]![j]!
           let k0 := i == 0 && rc0.toNat.testBit j
           let k1 := i == 0 && rc1.toNat.testBit j
           let k2 := i == 0 && rc2.toNat.testBit j
-          if k0 == k1 && k1 == k2 then
-            let chi ← zXor3 x0 x2 product
-            if k0 then lane := lane.push (← zNot chi)
-            else lane := lane.push chi
+          let varies := k0 != k1 || k1 != k2
+          let flip := (k0 && !varies) || (rOff == 7 && x == 4)
+          let bit ← if flip then zNot b[i]![j]! else pure b[i]![j]!
+          if rOff == 7 || (y == 0 && j % 2 == 1) || varies then
+            let rc ← if varies then zDisjointSum #[if k0 then isStage0 else .constFalse,
+                if k1 then isStage1 else .constFalse, if k2 then isStage2 else .constFalse]
+              else pure .constFalse
+            lane := lane.push (← zXor3 bit product rc)
+            products := products.push .constFalse
           else
-            let rcBit ← zDisjointSum #[if k0 then isStage0 else .constFalse,
-              if k1 then isStage1 else .constFalse, if k2 then isStage2 else .constFalse]
-            let t ← zEmitOp [(x2,1), (product,-1)]
-            lane := lane.push (← zXor3 x0 t rcBit)
-        aNext := aNext.push lane
-    a := aNext
+            lane := lane.push bit
+            products := products.push product
+        a := a.push lane
+        p := p.push products
 
   let outBits : Array SymWire := a.foldl (· ++ ·) #[]
   -- Stage 0 consumes initial state from `keccakPermPort` (subtag 0) and sends mid1 (subtag 1);

@@ -692,6 +692,12 @@ private def binaryGate (wantXor : Bool) (a b : SymWire) : ZBuild SymWire := do
 
 def zAnd (a b : SymWire) : ZBuild SymWire := binaryGate false a b
 
+/-- Keep the carry in the witness even for a constant one input. This
+    makes OR available directly as maj(1,x,y) and stops long chains of
+    affine carries in subtractions with a zero-extended subtrahend. -/
+def zDirectAdder (a b c : SymWire) : ZBuild (SymWire × SymWire) :=
+  cachedAdder (adderKey a b c)
+
 def zXor (a b : SymWire) : ZBuild SymWire := binaryGate true a b
 
 def zOr (a b : SymWire) : ZBuild SymWire := do
@@ -984,7 +990,8 @@ def zMuxWord (sel : SymWire) (t f : BitWord) : ZBuild BitWord := do
     out := out.push (← zMux sel t[i]! f[i]!)
   return out
 
-def zAddWord (x y : BitWord) (cin : SymWire := .constFalse) : ZBuild (SymWire × BitWord) := do
+def zAddWord (x y : BitWord) (cin : SymWire := .constFalse) (direct : Bool := false) :
+    ZBuild (SymWire × BitWord) := do
   let n := Nat.min x.size y.size
   if n == 0 then return (cin, #[])
   if x == y then return (x[n-1]!, #[cin] ++ x.extract 0 (n-1))
@@ -994,7 +1001,7 @@ def zAddWord (x y : BitWord) (cin : SymWire := .constFalse) : ZBuild (SymWire ×
   let mut carry := cin
   let mut out := Array.mkEmpty n
   for i in [:n] do
-    let (c, s) ← zFullAdder x[i]! y[i]! carry
+    let (c, s) ← if direct then zDirectAdder x[i]! y[i]! carry else zFullAdder x[i]! y[i]! carry
     carry := c
     out := out.push s
   return (carry, out)

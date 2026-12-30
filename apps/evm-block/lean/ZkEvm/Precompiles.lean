@@ -25,9 +25,8 @@ Closes **Exploits A5, A7, S11–S13**:
    - Proves `s · R - z · G = r · Q` (`Q ≠ ∞`), `Keccak256(Q.x || Q.y)[12..31] == addr160`, and
      returns `0`-byte output (`validBit = 0`) without halting on invalid `ecrecover` inputs!
 3. **`0x02` `SHA-256` Multi-Block Merkle–Damgård Cone**:
-   - Wraps `Spliff.Circuits`'s verified 64-round SHA-256 compression (`27,648` witness bits/block)
-     in `ZBuild` with exact `0x80 ... 64-bit big-endian bit-length` padding and `callBufferByte`
-     streaming, serving `0x02`, `0x0a` KZG versioned hash, and EIP-7685 `requestsHash`!
+   - Computes 64 rounds on the supplied IV and 512-bit block, serving `0x02`,
+     `0x0a` KZG versioned hash, and EIP-7685 `requestsHash` via `sha256BlockPort`.
 4. **`0x04` `identity` Byte-Copy Cone**:
    - Exact `15 + 3 * ⌈len / 32⌉` gas and byte-for-byte `callBufferByte` input -> output stream!
 5. **`0x0a` `KZG point_evaluation` (`Closes Exploit A7 / S13`)**:
@@ -133,22 +132,37 @@ private def zPlus2_32 (a b : BitWord) : ZBuild BitWord := do
   let (_, s) ← zAddWord a b
   return s
 
-private def zPlus5_32 (a b c d : BitWord) (kConst : Nat) : ZBuild BitWord := do
-  let mut lo : SymWire := .constFalse
+/-- The first two columns have spare carry inputs of weight 1 and 2.
+    The high carry of column i is consumed at i+2. -/
+private def zPlus5_32 (a b c d e : BitWord) (cin : Fin 4 := 0) : ZBuild BitWord := do
+  let mut lo := zConst (cin.val.testBit 0)
   let mut hi : SymWire := .constFalse
-  let mut prev : SymWire := .constFalse
+  let mut prev := zConst (cin.val.testBit 1)
   let mut y : BitWord := Array.mkEmpty 32
   for i in [:32] do
-    let (l, h, u) ← zSkip7 a[i]! b[i]! c[i]! d[i]! (zConst (kConst.testBit i)) lo hi
+    let (l, h, u) ← zSkip7 a[i]! b[i]! c[i]! d[i]! e[i]! lo hi
     lo := l
     hi := prev
     prev := h
     y := y.push u
   return y
 
+/-- Add the low part of D early, then subtract it by one's complement
+    and carry-in in the A branch. Both sums are modulo 2^32. -/
+theorem sha_split_round (t dLo dHi s m : Nat) (h : dLo < 2^32) :
+    let p := (t + dLo) % 2^32
+    (p + dHi) % 2^32 = (t + (dLo + dHi)) % 2^32 ∧
+    (p + s + m + (2^32 - 1 - dLo) + 1) % 2^32 = (t + s + m) % 2^32 := by
+  dsimp
+  omega
+
+theorem sha_choose_affine (e f g : Int) (he : e = 0 ∨ e = 1) :
+    g + e*f - e*g = if e = 1 then f else g := by
+  rcases he with rfl | rfl <;> simp <;> omega
+
 /-- Single-source 64-round `SHA-256` compression cone (`sha256BlockConeProgram`) with `0` public
     trace bits, serving `(sha256BlockPort, shaId, blockIdx, iv256, block512, out256)` on
-    `CommittedBus`! Uses `zSkip7` (`2` cone rows per 5-operand add bit), matching `Spliff.Circuits.shaProgram`! -/
+    `CommittedBus`. Each sigma uses a single adder per bit. -/
 def sha256BlockConeProgram : ZBuild Unit := do
   let isActive ← zHintBit
   let shaId    ← zHintWord 32
@@ -166,7 +180,7 @@ def sha256BlockConeProgram : ZBuild Unit := do
   for i in [16:64] do
     let s0 ← zSigma32 w[i - 15]! 7 18 3 true
     let s1 ← zSigma32 w[i - 2]! 17 19 10 true
-    w := w.push (← zPlus5_32 w[i - 16]! s0 w[i - 7]! s1 0)
+    w := w.push (← zPlus5_32 w[i - 16]! s0 w[i - 7]! s1 (zConstWord 32 0))
 
   let mut v := ivWords
   for i in [:64] do
@@ -177,15 +191,25 @@ def sha256BlockConeProgram : ZBuild Unit := do
     let bigS1 ← zSigma32 e 6 11 25
     let mut ch : BitWord := Array.mkEmpty 32
     for j in [:32] do
-      ch := ch.push (← zMux e[j]! v[5]![j]! v[6]![j]!)
-    let t1 ← zPlus5_32 v[7]! bigS1 ch w[i]! rc[i]!
+      let g := v[6]![j]!
+      let ef ← zAnd e[j]! v[5]![j]!
+      let eg ← zAnd e[j]! g
+      ch := ch.push (← zEmitOp [(g,1), (ef,1), (eg,-1)])
+    -- Supply the bottom two bits of K in the vacant carry slots. Up to
+    -- the first remaining set bit, the fifth input can now carry D.
+    let k := rc[i]!
+    let split := ((List.range 32).find? (fun j => j ≥ 2 && k.testBit j)).getD 32
+    let low := v[3]!.extract 0 split
+    let dLo := low ++ zConstWord (32 - split) 0
+    let dHi := zConstWord split 0 ++ v[3]!.extract split 32
+    let fifth := low ++ (zConstWord 32 k).extract split 32
+    let shared ← zPlus5_32 v[7]! bigS1 ch w[i]! fifth ⟨k % 4, by omega⟩
     let bigS0 ← zSigma32 a 2 13 22
     let mut maj : BitWord := Array.mkEmpty 32
     for j in [:32] do
       maj := maj.push (← zFullAdder a[j]! b[j]! c[j]!).1
-    let t2 ← zPlus2_32 bigS0 maj
-    let en ← zPlus2_32 v[3]! t1
-    let an ← zPlus2_32 t1 t2
+    let en ← zPlus2_32 dHi shared
+    let an ← zPlus5_32 shared bigS0 maj (← zNotWord dLo) (zConstWord 32 0) 1
     v := #[an, a, b, c, en, e, v[5]!, v[6]!]
 
   let mut outWords : Array BitWord := Array.mkEmpty 8
