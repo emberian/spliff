@@ -470,15 +470,25 @@ fn push_tree_ulo(
     ops.push(LayerOp::sparse(entries, *u));
 }
 
+/// Sum a product of two linear polynomials at 0, 1 and 2. The
+/// quadratic coefficient is the product of the two first differences.
+pub(crate) fn pair_grid(pairs: impl Iterator<Item = [[E4; 2]; 2]> + Clone) -> [E4; 3] {
+    let zero = E4::sum_products(pairs.clone().map(|[[a, b], _]| (a, b)));
+    let one = E4::sum_products(pairs.clone().map(|[_, [a, b]]| (a, b)));
+    let delta = E4::sum_products(pairs.map(|[[a, b], [c, d]]| (c.sub(a), d.sub(b))));
+    let half = one.add(delta);
+    [zero, one, half.add(half).sub(zero)]
+}
+
 fn product_grid(l: &[E4], w: &[E4]) -> [E4; 3] {
     debug_assert_eq!(l.len(), w.len());
-    let mut grid = [E4::ZERO; 3];
-    for (&[l0, l1], &[w0, w1]) in l.as_chunks::<2>().0.iter().zip(w.as_chunks::<2>().0) {
-        grid[0] = grid[0].add(l0.mul(w0));
-        grid[1] = grid[1].add(l1.mul(w1));
-        grid[2] = grid[2].add(l1.add(l1).sub(l0).mul(w1.add(w1).sub(w0)));
-    }
-    grid
+    pair_grid(
+        l.as_chunks::<2>()
+            .0
+            .iter()
+            .zip(w.as_chunks::<2>().0)
+            .map(|(&[a, c], &[b, d])| [[a, b], [c, d]]),
+    )
 }
 
 fn add_grids(a: [E4; 3], b: [E4; 3]) -> [E4; 3] {
@@ -507,6 +517,43 @@ fn bind_pairs(v: &mut [E4], x: E4) {
     for i in 0..v.len() / 2 {
         let a = v[2 * i];
         v[i] = a.add(x.mul(v[2 * i + 1].sub(a)));
+    }
+}
+
+pub(crate) const RING_CHUNK: usize = 4096;
+
+/// Split blocks at chunk boundaries in insertion order. Each worker owns
+/// its output slice, including all contributions to overlapping rings.
+pub(crate) struct RingBlocks {
+    len: usize,
+    chunks: Vec<Vec<(usize, usize, usize, E4)>>,
+}
+
+impl RingBlocks {
+    pub(crate) fn new(len: usize) -> Self {
+        Self {
+            len,
+            chunks: vec![Vec::new(); len.div_ceil(RING_CHUNK)],
+        }
+    }
+
+    pub(crate) fn push(&mut self, start: usize, width: usize, base: usize, weight: E4) {
+        let end = start.saturating_add(width).min(self.len);
+        let mut i = start;
+        while i < end {
+            let offset = i % RING_CHUNK;
+            let n = (RING_CHUNK - offset).min(end - i);
+            self.chunks[i / RING_CHUNK].push((offset, n, base + (i - start), weight));
+            i += n;
+        }
+    }
+
+    pub(crate) fn scatter(&self, chunk: usize, base: &[E4], mut add: impl FnMut(usize, E4)) {
+        for &(offset, n, first, weight) in &self.chunks[chunk] {
+            for (i, &v) in base[first..first + n].iter().enumerate() {
+                add(offset + i, weight.mul(v));
+            }
+        }
     }
 }
 
@@ -545,18 +592,22 @@ fn prove_layer_ops_sumcheck(
     // Only the bases need the last fold. Ring rounds use the original
     // witness evaluated at r, since they mix different bases.
     let mut l_ring = vec![E4::ZERO; s_pad];
+    let mut blocks = RingBlocks::new(w_rings.len());
+    let mut base = Vec::new();
     for op in ops {
-        let base: Vec<_> = op
-            .base
-            .iter()
-            .map(|b| b[0].add(r[5].mul(b[1].sub(b[0]))))
-            .collect();
+        let first = base.len();
+        base.extend(op.base.iter().map(|b| b[0].add(r[5].mul(b[1].sub(b[0])))));
         for (start, weight) in op.blocks {
-            for (dst, &b) in l_ring[..w_rings.len()].iter_mut().skip(start).zip(&base) {
-                *dst = dst.add(weight.mul(b));
-            }
+            blocks.push(start, op.base.len(), first, weight);
         }
     }
+    l_ring[..w_rings.len()]
+        .par_chunks_mut(RING_CHUNK)
+        .enumerate()
+        .for_each(|(ci, chunk)| {
+            blocks.scatter(ci, &base, |i, v| chunk[i] = chunk[i].add(v));
+        });
+    drop((blocks, base));
     let eq = eq_e4(&r);
     let mut w_ring = vec![E4::ZERO; s_pad];
     w_ring.par_iter_mut().zip(w_rings).for_each(|(dst, poly)| {
@@ -1250,14 +1301,16 @@ mod tests {
     #[test]
     fn layer_sumcheck_matches_dense_transcript() {
         let mut tr = Transcript::new(&[7; 32], &[33; 32]);
-        let n = 273usize;
+        let n = RING_CHUNK + 9;
         let data: Vec<_> = (0..n)
             .map(|i| core::array::from_fn(|j| ((37 * i + 11 * j) % 257) as i32 - 128))
             .collect();
         // Overlapping blocks, a short final block, repeated sparse entries and padding.
         let ops = vec![
             LayerOp {
-                blocks: [1, 9, 264].map(|i| (i, tr.draw_e4(b"weight"))).to_vec(),
+                blocks: [1, 9, RING_CHUNK - 8, RING_CHUNK - 3, n - 1]
+                    .map(|i| (i, tr.draw_e4(b"weight")))
+                    .to_vec(),
                 base: (0..17)
                     .map(|_| core::array::from_fn(|_| tr.draw_e4(b"base")))
                     .collect(),
