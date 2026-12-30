@@ -333,7 +333,7 @@ pub(super) fn parity5(t: &mut TableSpec, [a, b, c, d, e]: [u32; 5]) -> u32 {
 
 // One full permutation, in lane order x+5y and little-endian bit order.
 // Keep the output at 2..1602 for both public ties and private sponge links.
-pub(super) fn keccak(public_output: bool) -> TableSpec {
+pub(crate) fn keccak(public_output: bool) -> TableSpec {
     let mut g = Builder::new(
         "keccak-f1600",
         1600,

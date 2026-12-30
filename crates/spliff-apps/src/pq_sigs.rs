@@ -1,5 +1,5 @@
 //! Native batch records use the byte order of apps/pq-signatures/cuda/fixture.cpp.
-//! The verification key is built from the suite and batch size alone. In
+//! Tree verification keys are built from the suite and batch size alone. In
 //! particular neither a Merkle direction nor a private digit selects a link.
 use super::*;
 use hashes::{sha_chain, Block, Hash, IV};
@@ -879,6 +879,7 @@ fn tree_batch(profile: &str, data: &[u8], count: Option<usize>) -> Result<Witnes
 }
 
 mod ml;
+pub use ml::ml_dsa44_relation;
 
 #[cfg(test)]
 mod tests {

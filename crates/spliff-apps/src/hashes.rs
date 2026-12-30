@@ -301,12 +301,8 @@ fn compression_table(
     Ok(())
 }
 
-pub(crate) fn permutations(
-    w: &mut Witness,
-    hash: Hash,
-    states: Vec<[u64; 25]>,
-    fast: bool,
-) -> Result<()> {
+#[cfg(test)]
+fn permutations(w: &mut Witness, hash: Hash, states: Vec<[u64; 25]>, fast: bool) -> Result<()> {
     permutation_table(w, hash, states, fast, None)
 }
 fn permutation_table(
@@ -461,7 +457,7 @@ fn relation(hash: Hash, fast: bool, public: bool) -> Result<TableSpec> {
 mod circuit;
 mod compact;
 pub(crate) use circuit::round as keccak_round;
-pub(crate) use compact::xof_block;
+pub(crate) use compact::{keccak, xof_block};
 
 #[cfg(test)]
 mod tests {

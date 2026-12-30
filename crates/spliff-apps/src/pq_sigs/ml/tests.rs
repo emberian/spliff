@@ -46,6 +46,9 @@ fn assignments(w: &Witness) -> Rows {
 fn signature_record() -> Result<()> {
     let w = batch(None, 1)?;
     assert_eq!(w.streams()[0].total_rows(), 8);
+    let (key, statement) = ml_dsa44_relation(&w.statement[..PUBLIC], &[1])?;
+    assert_eq!(statement, w.statement);
+    assert!(key == w.srel);
     let rows = assignments(&w);
     let decoded = SrelBundle::decode(&w.srel.encode()).unwrap();
     assert!(decoded == w.srel);
@@ -69,7 +72,7 @@ fn field(bits: &[bool], base: u32, n: usize) -> i64 {
         .map(|(j, &b)| (b as i64) << j)
         .sum()
 }
-fn rebuild(t: &TableSpec, write: impl FnOnce(&mut Row)) -> Vec<bool> {
+pub(super) fn rebuild(t: &TableSpec, write: impl FnOnce(&mut Row)) -> Vec<bool> {
     let n = t.num_hints as usize;
     let mut data = vec![0; n.div_ceil(64)];
     let mut row = Row {
@@ -255,6 +258,9 @@ fn mixed_keys_and_non_power_of_two_batches() -> Result<()> {
         data.extend_from_slice(&sk.sign(&msg).encode());
     }
     let w = linked(&data)?;
+    let (key, statement) = ml_dsa44_relation(&w.statement[..3 * PUBLIC], &[1; 3])?;
+    assert_eq!(statement, w.statement);
+    assert!(key == w.srel);
     let mut rows = assignments(&w);
     let product = w
         .srel
@@ -289,6 +295,85 @@ fn full_batch() -> Result<()> {
             check_row(&w, id, i);
         }
         check_stage1(&w, id);
+    }
+    Ok(())
+}
+
+#[test]
+fn verifier_shape_and_extra_squeeze() -> Result<()> {
+    let public = [0; PUBLIC];
+    assert!(ml_dsa44_relation(&public, &[0]).is_err());
+    assert!(ml_dsa44_relation(&public[..PUBLIC - 1], &[1]).is_err());
+    let (s, statement) = ml_dsa44_relation(&public, &[2])?;
+    let counts = vec![9, 1024, 1, 7, 9, 1, 264, 1];
+    Layout::new(&s, counts, &statement).unwrap();
+    let links = &s.hotwire.as_ref().unwrap().bindings;
+    assert!(links.contains(&Copy(Port(0, 0, OUT), Port(0, 1, INPUT), 1600)));
+    assert!(links.contains(&Copy(Port(0, 8, OUT), Port(2, 0, DIGEST), 256)));
+    let trial = s
+        .tables
+        .iter()
+        .position(|t| t.name == "sample_rejection")
+        .unwrap() as u16;
+    assert!(links
+        .iter()
+        .any(|e| matches!(e,Copy(Port(0,1,OUT),Port(t,128,_),8) if *t==trial)));
+    Ok(())
+}
+
+#[test]
+#[ignore = "standalone CPU proof and public-only verification"]
+fn standalone_receipt() -> Result<()> {
+    use spliff_core::{PrivacyMode, TerminalProfile};
+    use spliff_cpu::CpuEngine;
+    use spliff_verify::VerifierKey;
+    let w = batch(None, 1)?;
+    let profile = TerminalProfile::CompactZk;
+    let engine = CpuEngine::new();
+    let prove = |w: &Witness| {
+        spliff_prover::try_prove_relation_with_profile(
+            &engine,
+            &w.srel,
+            &w.statement,
+            &w.streams(),
+            PrivacyMode::ZkConstantTime,
+            profile,
+        )
+    };
+    let proof = prove(&w).map_err(|e| format!("ML-DSA proof failed {e:?}"))?;
+    let (s, mut statement) = ml_dsa44_relation(&w.statement[..PUBLIC], &[1])?;
+    let vk = VerifierKey::from_srel(s);
+    assert!(vk.verify_with_profile(&statement, &proof, profile));
+    statement[1312] ^= 1;
+    assert!(!vk.verify(&statement, &proof));
+
+    // Both copies of c_tilde still agree in the modified challenge row.
+    // The link protocol must refuse this locally valid table substitution.
+    struct Changed(Box<dyn TableInputStream>);
+    impl TableInputStream for Changed {
+        fn total_rows(&self) -> u64 {
+            1
+        }
+        fn fill_batch(&self, start: u64, n: usize, p: &mut [u32], h: &mut [u32]) {
+            self.0.fill_batch(start, n, p, h);
+            if n > 0 {
+                h[0] ^= 1;
+                h[256] ^= 1;
+            }
+        }
+    }
+    let mut w = w;
+    let ch = w
+        .srel
+        .tables
+        .iter()
+        .position(|t| t.name == "challenge")
+        .unwrap();
+    let original = w.streams.remove(ch);
+    w.streams.insert(ch, Box::new(Changed(original)));
+    check_row(&w, ch, 0);
+    if let Ok(invalid) = prove(&w) {
+        assert!(!vk.verify(&w.statement, &invalid));
     }
     Ok(())
 }

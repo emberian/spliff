@@ -102,7 +102,6 @@ fn unpack(bytes: &[u8], i: usize, bits: usize) -> i64 {
 
 struct Record {
     key: Arc<ntt::Key>,
-    first: u32,
     states: Vec<State>,
     sample: sample::Sample,
     // Four z, one c, four w in coefficient and NTT order.
@@ -114,23 +113,58 @@ struct Record {
     seed: [u8; 32],
 }
 
-fn record(rec: &[u8], shared: Option<&Arc<ntt::Key>>) -> Result<Record> {
-    let (pk, rest) = rec.split_at(1312);
-    let (msg, sig) = rest.split_at(32);
-    let key = shared
-        .cloned()
-        .unwrap_or_else(|| Arc::new(ntt::Key::new(pk)));
-    let mut framed = [0; 98];
-    Shake256::default()
-        .chain(pk)
-        .finalize_xof()
-        .read(&mut framed[..64]);
-    framed[66..].copy_from_slice(msg);
+// The verifier uses these same public parameters to rebuild the exact
+// relation without parsing or supplying a signature.
+struct Parameters {
+    key: Arc<ntt::Key>,
+    mu: [u8; 64],
+    first: u32,
+    blocks: u32,
+}
+
+impl Parameters {
+    fn trials(&self) -> u32 {
+        136 * self.blocks - 8
+    }
+}
+
+fn prepare(public: &[u8]) -> Vec<Parameters> {
+    let shared = public
+        .chunks_exact(PUBLIC)
+        .all(|r| r[..1312] == public[..1312])
+        .then(|| Arc::new(ntt::Key::new(&public[..1312])));
+    public
+        .par_chunks_exact(PUBLIC)
+        .map(|pair| {
+            let (pk, msg) = pair.split_at(1312);
+            let key = shared
+                .clone()
+                .unwrap_or_else(|| Arc::new(ntt::Key::new(pk)));
+            let mut framed = [0; 98];
+            Shake256::default()
+                .chain(pk)
+                .finalize_xof()
+                .read(&mut framed[..64]);
+            framed[66..].copy_from_slice(msg);
+            let mut mu = [0; 64];
+            Shake256::default()
+                .chain(&framed)
+                .finalize_xof()
+                .read(&mut mu);
+            Parameters {
+                key,
+                mu,
+                first: 0,
+                blocks: 1,
+            }
+        })
+        .collect()
+}
+
+fn record(sig: &[u8], params: &Parameters) -> Result<Record> {
+    let key = params.key.clone();
     let mut preimage = [0; 832];
-    Shake256::default()
-        .chain(&framed)
-        .finalize_xof()
-        .read(&mut preimage[..64]);
+    preimage[..64].copy_from_slice(&params.mu);
     let mut states = Vec::with_capacity(8);
     let seed = sig[..32].try_into()?;
     let sample = sample::Sample::new(&mut states, &sig[..32]);
@@ -179,7 +213,6 @@ fn record(rec: &[u8], shared: Option<&Arc<ntt::Key>>) -> Result<Record> {
     }
     Ok(Record {
         key,
-        first: 0,
         states,
         sample,
         polys,
@@ -218,7 +251,8 @@ fn challenge(
     records: &Arc<Vec<Record>>,
     public: Vec<u8>,
 ) -> (u16, Vec<OneHotChunkSpec>) {
-    let bits = records.len().next_power_of_two().ilog2() as u8;
+    let n = public.len() / PUBLIC;
+    let bits = n.next_power_of_two().ilog2() as u8;
     let mut t = table("challenge", SLACK + 7 - SEED + 2 * bits as u32);
     t.public_ties = SEED - 2;
     t.num_wires += t.public_ties;
@@ -236,7 +270,7 @@ fn challenge(
     terms.extend((0..1024).map(|j| (HINTS + j, 1, 1)));
     equation(&mut t, &terms, -80);
     let r = records.clone();
-    let id = w.output_table(t, records.len(), Some(public), 1, move |i, row| {
+    let id = w.output_table(t, n, Some(public), 1, move |i, row| {
         let rec = &r[i];
         row.bytes(&rec.seed);
         row.bytes(&rec.digest);
@@ -250,23 +284,64 @@ fn challenge(
 }
 
 fn linked(data: &[u8]) -> Result<Witness> {
-    let n = data.len() / PITCH;
-    let shared = data
+    let public: Vec<u8> = data
         .chunks_exact(PITCH)
-        .all(|r| r[..1312] == data[..1312])
-        .then(|| Arc::new(ntt::Key::new(&data[..1312])));
-    let mut records = data
+        .flat_map(|rec| rec[..PUBLIC].iter().copied())
+        .collect();
+    let mut params = prepare(&public);
+    let records = data
         .par_chunks_exact(PITCH)
-        .map(|r| record(r, shared.as_ref()))
+        .zip(params.par_iter_mut())
+        .map(|(r, p)| {
+            let rec = record(&r[PUBLIC..], p)?;
+            p.blocks = u32::try_from(rec.states.len() - 7)?;
+            Ok(rec)
+        })
         .collect::<Result<Vec<_>>>()?;
-    let mut states = Vec::with_capacity(8 * n);
-    for rec in &mut records {
-        rec.first = states.len() as u32;
-        states.extend_from_slice(&rec.states);
+    assemble(&public, params, records)
+}
+
+/// Derive the verification relation and statement for concatenated
+/// 1312-byte public keys and 32-byte messages. Supply one SampleInBall
+/// block count per record (normally 1). These are public shape parameters.
+/// The returned key material is independent of private signature data.
+pub fn ml_dsa44_relation(public: &[u8], sample_blocks: &[u8]) -> Result<(SrelBundle, Vec<u8>)> {
+    if !(1..=1024).contains(&sample_blocks.len())
+        || sample_blocks.contains(&0)
+        || public.len() != PUBLIC * sample_blocks.len()
+    {
+        return Err("invalid ML-DSA-44 public batch shape".into());
     }
+    let mut params = prepare(public);
+    for (p, &blocks) in params.iter_mut().zip(sample_blocks) {
+        p.blocks = blocks.into();
+    }
+    // Only the prover fills streams. All table sizes and edges below are
+    // derived from the public data, including the rare extra squeezes.
+    let w = assemble(public, params, vec![])?;
+    Ok((w.srel, w.statement))
+}
+
+fn assemble(public: &[u8], mut params: Vec<Parameters>, records: Vec<Record>) -> Result<Witness> {
+    let n = params.len();
+    let mut count = 0u32;
+    for p in &mut params {
+        p.first = count;
+        count = count
+            .checked_add(p.blocks)
+            .and_then(|x| x.checked_add(7))
+            .ok_or("too many permutations")?;
+    }
+    count.checked_mul(136).ok_or("too many sample trials")?;
     let records = Arc::new(records);
     let mut w = Witness::new("ml-dsa-44", &[]);
-    hashes::permutations(&mut w, Hash::Keccak, states, false)?;
+    let states: Vec<_> = records
+        .iter()
+        .flat_map(|r| r.states.iter().copied())
+        .collect();
+    w.packed(hashes::keccak(false), count as usize, move |out| {
+        out.generated(|i| states[i])
+    });
     let r = records.clone();
     let coeff = w.table(coeff::spec(), 1024 * n, move |i, row| {
         let rec = &r[i / 1024];
@@ -279,11 +354,7 @@ fn linked(data: &[u8]) -> Result<Witness> {
             rec.hints[i % 1024],
         );
     });
-    let public = data
-        .chunks_exact(PITCH)
-        .flat_map(|rec| rec[..PUBLIC].iter().copied())
-        .collect();
-    let (challenge, clock) = challenge(&mut w, &records, public);
+    let (challenge, clock) = challenge(&mut w, &records, public.to_vec());
     let r = records.clone();
     let absorption = w.table(absorb(), 7 * n, move |i, row| {
         let rec = &r[i / 7];
@@ -301,12 +372,12 @@ fn linked(data: &[u8]) -> Result<Witness> {
         row.bytes(bytes);
     });
     let mut links = vec![];
-    let ntt = ntt::attach(&mut w, &records, shared.is_some(), &mut links);
-    sample::attach(&mut w, &records, ntt, &mut links);
-    for (i, (rec, bytes)) in records.iter().zip(data.chunks_exact(PITCH)).enumerate() {
+    let ntt = ntt::attach(&mut w, &records, &params, &mut links);
+    sample::attach(&mut w, &records, &params, ntt, &mut links);
+    for (i, (rec, bytes)) in params.iter().zip(public.chunks_exact(PUBLIC)).enumerate() {
         let i = i as u32;
         let first = rec.first;
-        let hash = first + rec.states.len() as u32 - 7;
+        let hash = first + rec.blocks;
         pin(&mut links, Port(challenge, i, 2), &bytes[..PUBLIC]);
         links.push(Copy(
             Port(challenge, i, SEED),
@@ -329,11 +400,7 @@ fn linked(data: &[u8]) -> Result<Witness> {
         ));
         let start = i * 7;
         pin(&mut links, Port(absorption, start, 2), &[0; 136]);
-        pin(
-            &mut links,
-            Port(absorption, start, BLOCK),
-            &rec.preimage[..64],
-        );
+        pin(&mut links, Port(absorption, start, BLOCK), &rec.mu);
         pin(
             &mut links,
             Port(absorption, start + 6, BLOCK + 128),

@@ -206,12 +206,13 @@ fn write_shuffle(row: &mut Row, sample: &Sample, c: &Poly) {
 pub(super) fn attach(
     w: &mut Witness,
     records: &Arc<Vec<Record>>,
+    params: &[Parameters],
     ntt: u16,
     links: &mut Vec<WireLink>,
 ) {
     let mut offsets = vec![0usize];
-    for rec in records.iter() {
-        offsets.push(offsets.last().unwrap() + rec.sample.draws.len());
+    for rec in params.iter() {
+        offsets.push(offsets.last().unwrap() + rec.trials() as usize);
     }
     let r = records.clone();
     let trial = w.table(draw_spec(), *offsets.last().unwrap(), move |i, row| {
@@ -224,13 +225,13 @@ pub(super) fn attach(
         row.put(delta as u64, 9);
     });
     let r = records.clone();
-    let shuffle = w.table(shuffle_spec(), r.len(), move |i, row| {
+    let shuffle = w.table(shuffle_spec(), params.len(), move |i, row| {
         write_shuffle(row, &r[i].sample, &r[i].polys[4])
     });
     let mut start = 0u32;
-    for (i, rec) in records.iter().enumerate() {
+    for (i, rec) in params.iter().enumerate() {
         let index = i as u32;
-        let end = start + rec.sample.draws.len() as u32;
+        let end = start + rec.trials();
         // Initial one-hot count 0 and an empty buffer.
         links.push(Pin(Port(trial, start, BEFORE), COUNT as u8, 1));
         pin(links, Port(trial, start, BEFORE + COUNT), &[0; TAU]);
@@ -266,5 +267,55 @@ pub(super) fn attach(
             256 * 23,
         ));
         start = end;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::rebuild;
+    use super::*;
+
+    #[test]
+    fn inclusive_threshold_rejections_and_done() {
+        let t = draw_spec();
+        for n in 0..=TAU {
+            let before = Prefix { n, bytes: [0; TAU] };
+            for byte in [0, 217, 218, 254, 255] {
+                let (after, delta) = before.step(byte);
+                let accepted = n < TAU && byte as usize <= FIRST + n;
+                assert_eq!(after.n, n + usize::from(accepted));
+                let mut row = rebuild(&t, |row| {
+                    before.write(row);
+                    after.write(row);
+                    row.put(byte.into(), 8);
+                    row.put(delta as u64, 9);
+                });
+                row[(DELTA + 8) as usize] ^= true;
+                assert!(!t.check_assignment(&row));
+            }
+        }
+    }
+
+    #[test]
+    fn shuffle_repeated_positions_and_self_moves() {
+        let t = shuffle_spec();
+        let mut sample = Sample {
+            draws: vec![],
+            signs: 0x5555555555,
+            choices: [0; TAU],
+        };
+        for self_moves in [false, true] {
+            if self_moves {
+                sample.choices = from_fn(|j| (FIRST + j) as u8);
+            }
+            let c = sample.polynomial();
+            assert_eq!(c.iter().filter(|&&x| x != 0).count(), TAU);
+            let mut row = rebuild(&t, |row| write_shuffle(row, &sample, &c));
+            for j in [SIGNS, INDICES, POLY, START, START + 218, t.num_wires - 1] {
+                row[j as usize] ^= true;
+                assert!(!t.check_assignment(&row));
+                row[j as usize] ^= true;
+            }
+        }
     }
 }

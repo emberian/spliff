@@ -97,10 +97,9 @@ const OUTPUT: u32 = 2 + POLY + 3 * STAGE;
 // and no term needs a shift wider than the .srel format permits.
 fn dot<const N: usize>(inputs: [(i64, i64); N]) -> i64 {
     let mut sum = 0;
-    for (mut value, k) in inputs {
-        while value != 0 {
-            sum += (k << value.trailing_zeros()) % Q;
-            value &= value - 1;
+    for (value, k) in inputs {
+        for j in 0..23 {
+            sum += ((k << j) % Q) * ((value >> j) & 1);
         }
     }
     sum
@@ -210,13 +209,8 @@ fn write_mixed(row: &mut Row, rec: &Record, i: usize) {
         let v = rec.hat[j][i % 256];
         row.put(v as u64, 23);
         for x in 0..23 {
-            if v >> x & 1 == 0 {
-                continue;
-            }
             for y in 0..23 {
-                if k >> y & 1 != 0 {
-                    sum += (1i64 << (x + y)) % Q;
-                }
+                sum += ((1i64 << (x + y)) % Q) * ((k >> y) & (v >> x) & 1);
             }
         }
     }
@@ -230,17 +224,17 @@ fn write_mixed(row: &mut Row, rec: &Record, i: usize) {
 pub(super) fn attach(
     w: &mut Witness,
     records: &Arc<Vec<Record>>,
-    shared: bool,
+    params: &[Parameters],
     links: &mut Vec<WireLink>,
 ) -> u16 {
-    let n = records.len();
+    let n = params.len();
     let r = records.clone();
     let ntt = w.table(transform(), n * 9, move |i, row| {
         write_transform(row, r[i / 9].polys[i % 9])
     });
     let r = records.clone();
-    if shared {
-        let product = w.table(fixed(&records[0].key), n, move |i, row| {
+    if params.iter().all(|p| Arc::ptr_eq(&p.key, &params[0].key)) {
+        let product = w.table(fixed(&params[0].key), n, move |i, row| {
             let rec = &r[i];
             for p in &rec.hat {
                 for &x in p {
@@ -266,7 +260,7 @@ pub(super) fn attach(
         let product = w.table(mixed(), 1024 * n, move |i, row| {
             write_mixed(row, &r[i / 1024], i % 1024)
         });
-        for (i, rec) in records.iter().enumerate() {
+        for (i, rec) in params.iter().enumerate() {
             for j in 0..1024 {
                 let p = (1024 * i + j) as u32;
                 for (l, k) in rec.key.factors(j).into_iter().enumerate() {

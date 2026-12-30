@@ -99,14 +99,18 @@ cargo test --release -p spliff-apps --lib -- --ignored tree_batches full_batch m
 
 ## Inputs and scope
 
-* Hashes use deterministic inputs. The default loads the repository's
-  `srel/` files when present. Set `SPLIFF_SREL_DIR` to require a specific
-  set. Weighted SHA-256 and BLAKE3 use 20,562 and 16,090 wires per row,
-  respectively, packing three and four rows per column. The Rust builder
-  also supports variable BLAKE3 lengths, counters and flags. A
-  Keccak-f permutation occupies 24 rows. The public digest occurs on the
-  last round. In a batch the Hotwire clock equals 24 times the permutation
-  number plus the round. The same statement is used for FastBool.
+* Hashes use deterministic inputs. SHA-256, BLAKE3 and SIMON load the
+  repository's `srel/` files when present. Weighted SHA-256 and BLAKE3
+  use 20,562 and 16,090 wires per row, respectively, packing three and
+  four rows per column. The Rust builder also supports variable BLAKE3
+  lengths, counters and flags.
+* The default Keccak-f[1600] table handles all 24 rounds in one row of
+  139,847 wires with 1,600 input hints. Each permutation has its own
+  1,600-bit output. Standalone permutations need no Hotwire links.
+  `--fastbool` retains the linked round reference. Set `SPLIFF_SREL_DIR`
+  to require specific hash fixtures, including the linked Lean Keccak
+  fixture. Row counts and public statement layouts differ between the
+  round and full-permutation schedules.
 * `lamport-blake3` generates fresh one-time keys for two byte messages
   by default. Each row has two public 256-bit hashes and one public
   message bit. The matrix requires the BLAKE3 digest of a private 32-byte
@@ -125,13 +129,21 @@ cargo test --release -p spliff-apps --lib -- --ignored tree_batches full_batch m
 * ML-DSA-44 accepts a concatenation of 1,312-byte public keys, 32-byte
   messages and 2,420-byte signatures, interleaved per record. Without a file
   it signs deterministic benchmark messages using a public test seed.
-  Public key and message preprocessing are outside the SHAKE256 traces.
-  SampleInBall normally consumes one permutation and can request more.
-  The challenge hash takes seven. The 1,024-signature benchmark uses
-  12,956 wires per round, packing five rows per column. Each 167-wire
-  coefficient row checks a two-limb integer reduction, canonical residue
-  and the strict z interval. The frontend checks the challenge. Cross-table
-  bindings to all hash inputs and products remain incomplete.
+  Each relation specializes to the public keys and messages. Public
+  preprocessing derives the matrix, transformed public-key polynomials
+  and `mu` for the empty context. To verify without the signatures, call
+  `pq_sigs::ml_dsa44_relation(public, sample_blocks)` with concatenated
+  `pk || message` pairs and one SampleInBall block count per record
+  (normally 1). Use the returned bundle and statement with
+  `VerifierKey::from_srel(bundle).verify(&statement, &receipt)`.
+  The relation checks the strict z bound, canonical residues and 1,024
+  pointwise NTT equations. Repeated keys use fixed coefficients. Mixed
+  keys use pinned factors in a shared multiplication table. Each UseHint
+  result contributes six bits to the seven SHAKE256 absorption blocks.
+  The first 256 output bits are the SampleInBall seed. The sampler checks byte
+  rejection, signs and the shuffle, normally using one permutation. Each
+  extra squeeze adds one permutation and 136 byte trials. The verification
+  key fixes the number of squeezes per record.
 * The [six RV64IM guests](guest/README.md) link at 0x10000. The compiled
   rollup authenticates two accounts and executes two payments per block.
   One proof covers all blocks, including root and balance continuity.
