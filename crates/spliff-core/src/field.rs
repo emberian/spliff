@@ -246,11 +246,46 @@ impl E4 {
     #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub fn mul(self, rhs: Self) -> Self {
-        // Two Karatsuba levels give nine variable products. Each leaf
-        // sums at most four residues (< 2^62) before the wide multiply.
+        Self::from_products(self.products(rhs))
+    }
+
+    /// Sum products of canonical E4 values, sharing the Karatsuba
+    /// interpolation and modular reductions across each batch.
+    #[inline]
+    pub fn sum_products(pairs: impl Iterator<Item = (Self, Self)>) -> Self {
+        let mut sum = Self::ZERO;
+        let mut leaves = [W(0u128); 9];
+        let mut n = 0;
+        for (a, b) in pairs {
+            for (dst, v) in leaves.iter_mut().zip(a.products(b)) {
+                *dst += v;
+            }
+            n += 1;
+            // Interpolation is linear modulo 2^128. A recovered coefficient
+            // has at most 4 * 64 products < 2^120. Only the middle one
+            // reaches that count and it has no twist term to add.
+            if n == 64 {
+                sum = sum.add(Self::from_products(leaves));
+                leaves = [W(0); 9];
+                n = 0;
+            }
+        }
+        if n != 0 {
+            sum = sum.add(Self::from_products(leaves));
+        }
+        sum
+    }
+
+    #[inline(always)]
+    fn products(self, rhs: Self) -> [W<u128>; 9] {
+        // Each leaf sums at most four residues (< 2^62) before multiplication.
         let a = eval4(self.0, core::ops::Add::add);
         let b = eval4(rhs.0, core::ops::Add::add);
-        let leaves: [_; 9] = core::array::from_fn(|i| W(wide_mul(a[i], b[i])));
+        core::array::from_fn(|i| W(wide_mul(a[i], b[i])))
+    }
+
+    #[inline(always)]
+    fn from_products(leaves: [W<u128>; 9]) -> Self {
         let p = interpolate4(&leaves).map(|v| v.0);
         Self([
             red128_p60(p[0] + wide_mul(red128_p60(p[4]), ZETA16)),
@@ -651,6 +686,26 @@ fn inner_scalar(a: &[Ring60], b: &[Ring60]) -> Ring60 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn e4_sum_products_at_batch_boundaries() {
+        for n in [0, 1, 63, 64, 65, 128, 139] {
+            let max = E4([P60 - 1; 4]);
+            let pairs = (0..n).map(|i| {
+                let a = E4(core::array::from_fn(|j| pow60(17, i + j as u64)));
+                (a, max.sub(a))
+            });
+            for v in [
+                pairs.collect::<alloc::vec::Vec<_>>(),
+                alloc::vec![(max, max); n as usize],
+            ] {
+                assert_eq!(
+                    E4::sum_products(v.iter().copied()),
+                    v.iter().fold(E4::ZERO, |s, &(a, b)| s.add(a.mul(b)))
+                );
+            }
+        }
+    }
+
     #[test]
     fn high_limb_carries() {
         let edges = [0, 1, u32::MAX as u64, 1 << 32, P60 - 1, 1 << 63, u64::MAX];
