@@ -64,6 +64,16 @@ def stage(dst):
                                   '#include "rounds.cuh"\n#include "slot_gpu.cuh"\n')
 
     cap = (amp/'compact36.cuh').read_text()
+    # The slot cap always uploads a contiguous key. Keep the launch
+    # signature stable with either version of the shared pitched kernel.
+    for name, args in [('capMac', 'int n, int rank, int chunks'), ('capProject', 'int n, int rank')]:
+        start = cap.index('ENTRY ' + name + '(')
+        end = cap.index('\n}', start)
+        kernel = cap[start:end]
+        if args + ', int pitch)' in kernel:
+            kernel = replace(kernel, args + ', int pitch)', args + ')')
+            kernel = replace(kernel, 'k * pitch', 'k * n')
+        cap = cap[:start] + kernel + cap[end:]
     # v7 absorbs both endpoints. Accumulate the second explicitly, keeping
     # the same independent endpoint check in K0RoundDriver::send.
     cap = replace(cap, 'Acc x{}, y{}, a{}, b{};', 'Acc x{}, y{}, a{}, b{}, x1{}, y1{};')
@@ -144,6 +154,7 @@ template<class Fn> inline void par_for(int n, Fn fn) {
         s = (paired/(name+'.hpp')).read_text()
         s = s.replace('../libspliff/include/spliff/', 'spliff/')
         if name == 'ring':
+            s = replace(s, 'Matrix(projections, n, gpu)', 'Matrix(projections, n, false)')
             s = replace(s, '#include "engines_paired.hpp"', '#include "paired.hpp"\n#include "driver.hpp"')
             s = replace(s, 'namespace paired {', 'namespace paired {\nconstexpr bool gpu=true;')
             s = cut(s, '            CCCryptorRef aes', '            u64 ctr', '''
@@ -162,6 +173,18 @@ template<class Fn> inline void par_for(int n, Fn fn) {
             s = replace(s, 'CCCryptorRelease(aes);', 'BCryptDestroyKey(aes);')
             s = replace(s, '            Ring single[8];', '            lut[b*256]={};\n            Ring single[8];')
             s = cut(s, '// A dispatch computes NTT', 'inline void randomDigits', '#include "matrix.hpp"\n')
+        if name == 'opening':
+            # The first CUDA sumcheck stores the image-prefix coefficients
+            # as two factored rows. All other sections use absolute offsets.
+            s = replace(s, '    Weights q;','''    ImageTerms images;
+    Weights q;
+    F *dense(int off) {
+        require(off >= images.skip && size_t(off - images.skip) < q.size(), "dense coefficient offset");
+        return q.data() + (off - images.skip);
+    }''')
+            s = replace(s, 'Point *p = nullptr)\n        : point(p), q(p ? 0 : n)',
+                        'Point *p = nullptr, int skip = 0, int rows = 0)\n        : point(p), images(n, skip, rows), q(p ? 0 : n - skip - rows)')
+            s = replace(s, 'int k = s.ix(j);', 'int k = s.ix(j) - images.skip; SPLIFF_CHECK(k >= 0 && size_t(k + (s.d - 1) * D) < q.size());')
         if name == 'split':
             s = cut(s, 'inline F linearRounds', '// q is the public', '#include "rounds.hpp"\n#endif\n')
             s = s.split('using Equations =')[0] + 'using Equations = std::function<void(System &)>;\n}\n'
@@ -175,12 +198,28 @@ template<class Fn> inline void par_for(int n, Fn fn) {
                  'execution_adjoint','block36','lookup','product_sum','byte_pair','layer']:
         s = (slot/(name+'.hpp')).read_text().replace('../../prover/apple-metal/', '')
         s = s.replace('SPLIFF_ENABLE_METAL','SLOT_CUDA').replace('@autoreleasepool','')
-        if name == 'slot_outer':
-            s = cut(s, '    // Keep partial sums separate', '    lap("projection");',
-                    '    auto raw = project(*w, projection);\n')
-            s = cut(s, '    SharedBuf<array<u64, 4>> planes', '    c.lift(',
-                    '    reset_bits(*w, beta, z, x);\n')
+        if name == 'tucked':
+            s = replace(s, 'eq.q[start + D * i + j]', '*eq.dense(start + D * i + j)')
+        if name == 'layer':
+            s = replace(s, '        par_for(count, [&](int i) {', '''        if (s.images.skip && !input.off) {
+            s.images.row = row;
+            s.images.page_scale = b;
+        }
+        par_for(count, [&](int i) {
+            if (input.off + i * page < s.images.skip) {
+                for (int j = 0; j < rank * D; ++j)
+                    s.add(images, i * rank * D + j, F{} - b[i] * y[j]);
+                return;
+            }''')
+            s = replace(s, 's.q.data() + input.off + i * page', 's.dense(input.off + i * page)')
         if name == 'block36':
+            s = cut(s, '            par_for(blocks, [&](int b) {', '        for (int i = 0; i < blocks * rank * D; ++i) {\n            int j = (i / D % rank)', '''
+            s.images.blocks(row, weights);
+            require(images.off == 0 && images.len() == s.images.skip, "image prefix");
+            s.images.right = std::move(right);
+            s.images.block_scale = weights;
+        }
+''')
             # Store the same Shoup quotients in input-major order for
             # coalesced loads across 64 frequencies and all 20 ranks.
             s = replace(s, '(h * rank * width + i) * D + j',
@@ -188,26 +227,14 @@ template<class Fn> inline void par_for(int n, Fn fn) {
             s = cut(s, '        // Both NTT primes', '    // Independent coefficient-space',
                     '        image36(key, w, n, blocks, x.p + images.off);\n    }\n')
         if name == 'packed_commit':
-            s = cut(s, '    int parts =', 'inline void evaluate_bits', '''
-    digits(x, dest.off, bit_matrix(key, tile, offset));
+            s = cut(s, 'inline void packed_commit', 'inline void evaluate_bits')
+            s = cut(s, '    int n = row.size()', '} // namespace slot', '''
+    digits(x, dest.off, bit_matrix(row, tile, offset));
 }
 ''')
         if name == 'slot_cascade':
             s = cut(s, '    if (round == 0) {', '#endif\n    auto residual',
                     '    reset_digits(x, c, z, next);\n')
-            s = replace(s, 'round ? linearRounds(prior, x, sc) : tiled_rounds(prior, x, sc)',
-                        'linearRounds(prior, x, sc)')
-        if name == 'lookup':
-            s = cut(s, '            for (int m = size / 2;', '            require(nodes[1].x',
-                    '            fraction_tree(nodes, size);\n')
-            s = cut(s, '                    auto chunks = ceildiv(n, 256);', '                // g(X)',
-                    '''                    auto msg = fraction_round(v, rest, rho);
-                    slope = msg.x;
-                    quadratic = msg.y;
-                }
-''')
-            s = cut(s, '                if (gpu)\n                    for (int i = 0; i < 2 * n;',
-                    '            auto a = gpu ? v[0]', '                if (gpu) fraction_fold(v, n, r);\n            }\n')
         (dst/(name+'.hpp')).write_text(s)
     s = (slot/'mul384.hpp').read_text()
     (dst/'mul384.hpp').write_text(s[s.index('namespace radix384'):s.index('inline Coeff polynomial')]+'}\n')

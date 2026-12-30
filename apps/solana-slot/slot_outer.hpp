@@ -11,6 +11,9 @@
 #include "execution_adjoint.hpp"
 #include "memory_adjoint.hpp"
 #include "edwards_adjoint.hpp"
+#ifndef SPLIFF_ENABLE_METAL
+#include <future>
+#endif
 
 // The R36 block images cover the B4 witness, its folded equations
 // and the additional ledger and arithmetic rows. The full local transcript remains private.
@@ -334,11 +337,17 @@ inline void prove_or_verify(const Claim &claim, RowWire &wire, int rows, Digest 
     LibraMaskFp3 mask;
     Messages sc(tr, mask, gpu);
 #ifdef SPLIFF_ENABLE_METAL
+#ifdef SLOT_CUDA
+    SlotBuffers buffers(x, c.images.len(), *w);
+#endif
     Projection projection(rows / D);
     c.send(key, *w, x);
     lap("R36 block commitments");
     if (self_check) {
         blocks::check_separation(key);
+#ifdef SLOT_CUDA
+        dev::read(x.p, buffers.images, buffers.length);
+#endif
         c.check(key, *w, x);
     }
     Hash h("solcap/disjoint/v2");
@@ -366,6 +375,10 @@ inline void prove_or_verify(const Claim &claim, RowWire &wire, int rows, Digest 
     lap("lookup arguments");
 #ifdef SPLIFF_ENABLE_METAL
     projection.expand(seed);
+#ifdef SLOT_CUDA
+    auto raw = project(*w, projection);
+    buffers.release();
+#else
     // Keep partial sums separate until the dispatch has completed. This
     // also bounds the signed SIMD reductions for the expanded bit planes.
     constexpr int chunk = 32768, batch = 2;
@@ -390,6 +403,7 @@ inline void prove_or_verify(const Claim &claim, RowWire &wire, int rows, Digest 
             v = fp61_canonical(v + partial[i]);
         }
     }
+#endif
     lap("projection");
     digits(x, y.off, raw, 2);
     compute_gram(*v, rows, s.K, *gram, false);
@@ -425,12 +439,23 @@ inline void prove_or_verify(const Claim &claim, RowWire &wire, int rows, Digest 
     tr.h.put(end);
     lap("sumcheck");
     links.init(claim, boundary, tr);
+    auto affine = tr.draw("solcap/affine/v3");
+#ifndef SPLIFF_ENABLE_METAL
+    // All inputs to the affine row are fixed at this point. Overlap its
+    // construction with the native check without sharing the transcript.
+    auto linear = std::async(std::launch::async, [&, affine] {
+        return std::make_unique<Linear>(claim, l, fee, ed, cones, exec, blake, rows,
+                                        span(sc.r).first(s.bits), col, leaf, SampleFp3(affine));
+    });
+#else
     Linear tie(claim, l, fee, ed, cones, exec, blake, rows, span(sc.r).first(s.bits), col, leaf,
-               SampleFp3(tr.draw("solcap/affine/v3")));
-#ifdef SPLIFF_ENABLE_METAL
+               SampleFp3(affine));
     lap("linear");
     if (self_check)
         tie.memory_rows->check(*w, *v, rows, tie.row, tie.memory_hi, tie.lo);
+#ifdef SLOT_CUDA
+    buffers.load();
+#endif
     evaluate_bits(*w, x, e, tie.row);
     accounts.publish(*w, x);
     bytes.publish(*w, x);
@@ -443,6 +468,10 @@ inline void prove_or_verify(const Claim &claim, RowWire &wire, int rows, Digest 
     third.send(phases, x, wire, tr);
     Fold beta(s.K, tr.draw("spliff/paired/witness-fold/v2"));
 #ifdef SPLIFF_ENABLE_METAL
+#ifdef SLOT_CUDA
+    reset_bits(*w, beta, z, x);
+    buffers.release();
+#else
     SharedBuf<array<u64, 4>> planes(s.K, true);
     for (int i = 0; i < s.K; i++) {
         planes[i] = {};
@@ -453,6 +482,7 @@ inline void prove_or_verify(const Claim &claim, RowWire &wire, int rows, Digest 
         }
     }
     run("slot_reset", rows / 128, 1, {w->mtl, planes.mtl, x.mtl}, {u32(rows), u32(s.K), u32(z.off)});
+#endif
     c.lift(key, beta, z, x);
 #endif
     // Commit T and Libra coefficients before sampling the
@@ -488,8 +518,6 @@ inline void prove_or_verify(const Claim &claim, RowWire &wire, int rows, Digest 
             eq.ext(maskData, 3 + 2 * i, half + final * r);
             eq.ext(maskData, 4 + 2 * i, half + final * r * r);
         }
-        eq.rhs = eq.rhs + initial * sc.initial + final * (sc.claim - end.prod()) +
-                 u * (end.x - low * tie.pub.x) + v * (end.y - low * (tie.pub.y - mix.gamma));
         auto sym = eq.random(s.K), other = eq.random(s.K);
         if (eq.point)
             eq.point->gram(gr, col, sym, other, initial, mix.gamma);
@@ -505,16 +533,23 @@ inline void prove_or_verify(const Claim &claim, RowWire &wire, int rows, Digest 
         for (int j = 0; j < s.K; j++)
             weights[j] = low * (u * col[j].x + v * col[j].y);
         EvalTie eval(eq, e, beta, weights);
-#ifdef SPLIFF_ENABLE_METAL
+#ifdef SLOT_CUDA
+        eq.images.adjoint(z.off, tie.row, eval.eta);
+        eq.images.project(projection, proj.f);
+#elif defined(SPLIFF_ENABLE_METAL)
         eval.folded(eq, z, tie.row, projection, proj);
 #else
         lap("prior");
         auto &point = static_cast<tucked::NativePoint &>(*eq.point);
         point.project_stream(seed, z, proj.f);
         lap("ternary transpose");
+        auto pending = linear.get();
+        const Linear &tie = *pending;
         tie.contract(point, z, eval.eta);
         lap("row transpose");
 #endif
+        eq.rhs = eq.rhs + initial * sc.initial + final * (sc.claim - end.prod()) +
+                 u * (end.x - low * tie.pub.x) + v * (end.y - low * (tie.pub.y - mix.gamma));
     });
     lap("cascade");
     require(wire.pos == wire.buf.size(), "trailing proof bytes");

@@ -125,6 +125,9 @@ struct Read {
         z.n = int(length);
         if (eq.point)
             return contract(*eq.point, z, tie.eta);
+#ifdef SLOT_CUDA
+        eq.images.adjoint(z.off, row, tie.eta);
+#else
         par_for(z.n / D, [&](int i) {
             auto a = spectra(row.data() + i * D);
             FR r{};
@@ -135,6 +138,7 @@ struct Read {
             for (int j = 0; j < D; ++j)
                 eq.add(z, D * i + j, b[j]);
         });
+#endif
     }
 };
 
@@ -294,6 +298,30 @@ struct Argument {
         for (auto &a : account)
             a = coins.field();
         F byte_key = coins.field(), byte_value = coins.field();
+#ifdef SLOT_CUDA
+        static_assert(memory::width == 384 && H == 65536);
+        FractionTree tree(size);
+        {
+            Frame temp;
+            int count = 1 << account_bits;
+            auto bits = SlotBuffers::columns(*w);
+            auto packed = [&](int offset) { return bits + offset / 8; };
+            launch("interval_leaves", {2 * mem.groups}, 128, packed(mem.offset),
+                   tree.leaves(), upload(coeff.data(), 4), beta, stride, mem.active);
+            launch("account_leaves", {2 * H / 128}, 128, packed(l.ports),
+                   tree.leaves(account_start), upload(account.data(), 10), account_beta, account_mix,
+                   l.ports_n, count, stride, 0);
+            vector<u64> table(H);
+            for (int i = 0; i < H; ++i)
+                table[i] = byte_pair(i);
+            launch("byte_leaves", {H / 128}, 128, packed(l.bytes), tree.leaves(byte_start),
+                   upload(table.data(), H), byte_beta, byte_key, byte_value, byte_mix, stride);
+        }
+        auto root = tree.root();
+        require(root.x == F{}, "LogUp root numerator");
+        Value num, den = send(root.y);
+        Value inv = send(inverse(root.y));
+#else
         vector<Pair> nodes;
         if (gpu) {
             nodes.resize(2 * size);
@@ -341,21 +369,31 @@ struct Argument {
         }
         Value num, den = send(gpu ? nodes[1].y : F{});
         Value inv = send(gpu ? inverse(nodes[1].y) : F{});
+#endif
         gates.push_back({{F::one(), {}}, den, inv, {}, {}, F::one()});
         Weights point;
         for (int m = 1; m < size; m *= 2) {
             F rho = challenge();
             Value target = num;
             target.add(den, rho);
+#ifdef SLOT_CUDA
+            tree.begin(m);
+#else
             vector<Pair> v;
             if (gpu)
                 v.assign(nodes.begin() + 2 * m, nodes.begin() + 4 * m);
+#endif
             F eq = F::one();
             Weights next;
             for (int n = m / 2; n; n /= 2) {
                 F z = point[next.size()];
                 F slope{}, quadratic{};
                 if (gpu) {
+#ifdef SLOT_CUDA
+                    auto msg = tree.round(n, span(point).subspan(next.size() + 1), rho);
+                    slope = msg.x;
+                    quadratic = msg.y;
+#else
                     auto rest = build_eq_fp3(span(point).subspan(next.size() + 1));
                     auto chunks = ceildiv(n, 256);
                     vector<Pair> part(chunks);
@@ -378,6 +416,7 @@ struct Argument {
                         slope = slope + a.x;
                         quadratic = quadratic + a.y;
                     }
+#endif
                 }
                 // g(X) = eq(z,X) [target + (X-z)d + X(X-1)q].
                 // This fixes g(0)+g(1) and encodes the full cubic in two fields.
@@ -390,12 +429,19 @@ struct Argument {
                     term.second = term.second * f;
                 eq = eq * f;
                 next.push_back(r);
+#ifdef SLOT_CUDA
+                tree.fold(n, r);
+#else
                 if (gpu)
                     for (int i = 0; i < 2 * n; ++i) {
                         auto a = v[4 * (i / 2) + i % 2], b = v[4 * (i / 2) + i % 2 + 2];
                         v[i] = a + (b - a) * r;
                     }
+#endif
             }
+#ifdef SLOT_CUDA
+            auto v = tree.children();
+#endif
             auto a = gpu ? v[0] : Pair{}, b = gpu ? v[1] : Pair{};
             Value x = send(a.x), y = send(a.y), u = send(b.x), v1 = send(b.y);
             Value t = u;

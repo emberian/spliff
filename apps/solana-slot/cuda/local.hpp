@@ -1,6 +1,31 @@
 #pragma once
 #include "mul384.hpp"
 
+// Only the chunk digests cross PCIe. The CPU absorbs the same byte count
+// and ordered list as bind_blob, and can check the full hash in debug runs.
+inline void bind_device(Hash &h, Ptr data, size_t bytes) {
+    constexpr char domain[] = PC_WIRE_PREFIX "/blob/v2";
+    static_assert(sizeof(domain) == 15);
+    Cfg label{};
+    memcpy(&label, domain, sizeof(domain));
+    require(bytes && bytes % 65536 == 0, "blob alignment");
+    Frame scratch;
+    int n = int(bytes / 65536);
+    auto out = alloc<Digest>(n);
+    launch("bind_chunks", {n}, 64, data, out, label);
+    vector<Digest> chunks(n);
+    read(chunks.data(), out, n);
+    Hash reference = h;
+    h.put(u64(bytes));
+    h.bytes(chunks.data(), n * sizeof(Digest));
+    if (getenv("SLOT_SELF_CHECK")) {
+        vector<u8> buf(bytes);
+        read(buf.data(), data, bytes);
+        bind_blob(reference, buf.data(), bytes);
+        require(reference.digest() == h.digest(), "BLAKE3 chunk parity");
+    }
+}
+
 struct PackedLeaf {
     static constexpr int K = 256, T = 18;
     const slot::Claim &claim;
@@ -12,28 +37,65 @@ struct PackedLeaf {
     slot::bridge::Lift lift{key};
     SharedBlockBin1 bin;
     Int8Folder fold;
-    vector<i8> noise;
-    vector<u32> c;
-    vector<i32> folded;
+    vector<Shoup31> cross, inverses;
+    vector<u32> table = vector<u32>(2 * 16 * 512), packed_key = vector<u32>(2 * 256 * 8 * 4 * 32 * 2);
+    int image_count, fold_count;
     Weights weights = Weights(3 * rows / 32), eval = Weights(3 * K);
-    Ptr bits{}, masks{}, images{}, tw{}, alpha{}, z{};
+    Ptr bits{}, masks{}, images{}, tw{}, alpha{}, z{}, cross_key{}, inverse_key{}, division{};
+    std::optional<dev::HostBuffer<u32>> bridge_columns;
+    void prepare_bridge() {
+        bridge_columns.emplace(K * slot::bridge::extra / 32);
+        cross_key = upload(cross.data(), cross.size());
+        inverse_key = upload(inverses.data(), inverses.size());
+        division = upload(lift.divide, 2);
+    }
     explicit PackedLeaf(const slot::Claim &claim, size_t p, size_t q)
         : claim(claim), l(claim.count), rows(l.height), n(rows / H), products(p), quorum(q),
-          w(size_t(K) * rows / 32), v(w.n), fold(K, T, rows), noise(K * n * 5376), c(K * n * 3584),
-          folded(rows * T) {}
+          w(size_t(K) * rows / 32), v(w.n), fold(K, T, rows), cross(lift.cross.size()), inverses(512),
+          image_count(K * n * 3584), fold_count(rows * T) {
+        for (int h = 0; h < 2; h++) {
+            auto &ntt = key.ntt[h];
+            for (int g = 0; g < 16; g++) {
+                u32 y = mod_pow31(ntt.root, 16 + 2 * __builtin_bitreverse8(u8(g)), ntt.p), a = 1;
+                for (int j = 0; j < 16; j++) {
+                    auto p = table.data() + (h * 16 + g) * 512 + j / 8 * 256;
+                    for (int b = 0; b < 256; b++)
+                        if (b & (1 << (j % 8)))
+                            p[b] = (p[b] + a) % ntt.p;
+                    a = u64(a) * y % ntt.p;
+                }
+            }
+            for (int r = 0; r < 256; r++)
+                for (int k = 0; k < 7; k++)
+                    for (int f = 0; f < 256; f++) {
+                        u32 v = key.freq[((h * 256 + r) * 7 + k) * 256 + f];
+                        int lane = k * 4 + r / 4 % 4;
+                        for (int j = 0; j < 4; j++, v >>= 8)
+                            packed_key[((((h * 256 + f) * 8 + r / 32) * 4 + j) * 32 + lane) * 2 + r / 16 % 2] |=
+                                (v & 255) << (8 * (r % 4));
+                    }
+            auto &inv = lift.inv[h];
+            for (int i = 0; i < 256; ++i)
+                inverses[256 * h + i] = make_shoup31(i ? inv.tw[i] : inv.inv, inv.p);
+        }
+        for (size_t i = 0; i < cross.size(); ++i)
+            cross[i] = make_shoup31(lift.cross[i], P_B4[1 - i / (270 * 1792)]);
+    }
 
     void commit_b4() {
         constexpr u128 cuts[] = {
 #include "cdt.inc"
         };
         auto seed = os_urandom_32();
-        masks = alloc<i8>(noise.size());
-        images = alloc<u32>(c.size());
+        int samples = K * n * 5376;
+        masks = alloc<i8>(samples);
+        images = alloc<u32>(image_count);
         tw = upload(key.tw.p, 512);
         Frame frame;
-        launch("slot_noise", {int(noise.size() / 384)}, 128, upload(seed.data(), 32),
-               upload(cuts, std::size(cuts)), masks, int(std::size(cuts)), int(noise.size()));
-        read(noise.data(), masks, noise.size());
+        launch("slot_noise", {samples / 384}, 128, upload(seed.data(), 32),
+               upload(cuts, std::size(cuts)), masks, int(std::size(cuts)), samples);
+        i8 noise[3];
+        read(noise, masks, 3);
         // Independent BLAKE3 XOF and CDT check, including sign bits.
         blake3_hasher h;
         blake3_hasher_init(&h);
@@ -53,7 +115,21 @@ struct PackedLeaf {
         check(cuModuleGetGlobal(&constants, &bytes, dev::device().module, "tw"));
         require(bytes == key.tw.byte_size(), "B4 twiddles");
         dev::write(constants, key.tw.p, key.tw.n);
-        launch("b4Image", {K * n / 4}, 256, bits, upload(key.compressed.p, key.compressed.n), images);
+        {
+            Frame temp;
+            auto packed = alloc<u32>(w.n);
+            launch("b4Pack", {K * n * 4}, 256, bits, packed);
+            launch("b4Product", {K * n / 16, 16, 2}, 512, packed, upload(packed_key.data(), packed_key.size()),
+                   upload(table.data(), table.size()), images);
+            if (getenv("SLOT_SELF_CHECK")) {
+                auto ref = alloc<u32>(image_count);
+                launch("b4Image", {K * n / 4}, 256, bits, upload(key.compressed.p, key.compressed.n), ref);
+                vector<u32> a(image_count), b(image_count);
+                read(a.data(), ref, a.size());
+                read(b.data(), images, b.size());
+                require(a == b, "B4 tensor parity");
+            }
+        }
         vector<Shoup31> blind(key.blind_freq.size());
         for (size_t i = 0; i < blind.size(); i++)
             blind[i] = make_shoup31(key.blind_freq[i], P_B4[i / (14 * 1792)]);
@@ -63,7 +139,6 @@ struct PackedLeaf {
             launch("mask_ntt", {K * n * 21}, 256, masks, tw, scratch, h);
             launch("mask_image", {K * n * 7}, 256, scratch, a, images, h);
         }
-        read(c.data(), images, c.size());
     }
     void check_products(Hash h) {
         h.put(products);
@@ -113,41 +188,32 @@ struct PackedLeaf {
     static Pair gate_pair(Pair a, Pair b) { return {a.x * b.y + b.x * a.y, a.y * b.y}; }
     // Private account and byte fractional trees use four coefficients
     // per round. The public joint argument has its own two-field codec.
-    static std::pair<Weights, Pair> gkr(Hash &tr, vector<Pair> &tree, int size) {
-        fraction_tree(tree, size);
-        Pair claim = tree[1];
+    static std::pair<Weights, Pair> gkr(Hash &tr, FractionTree &device_tree) {
+        int size = device_tree.size;
+        Pair claim = device_tree.root();
         require(claim.x == F{} && claim.y != F{}, "private LogUp root");
         tr.put(claim);
         Weights point;
         for (int m = 1; m < size; m *= 2) {
             auto rho = SampleFp3(tr).field();
             F target = claim.x + rho * claim.y;
-            auto eq = build_eq_fp3(point);
-            vector<Pair> v(tree.begin() + 2 * m, tree.begin() + 4 * m);
+            Frame layer;
+            device_tree.begin(m);
+            device_tree.eq = FractionTree::equality(point);
+            device_tree.next_eq = alloc<F>(m / 2);
             F equality = F::one();
             Weights next;
             for (int n = m / 2; n; n /= 2) {
-                Frame frame;
-                using Cubic = array<F, 4>;
-                vector<Cubic> parts(ceildiv(n, 128) * 4);
-                auto p = alloc<Cubic>(parts.size());
-                launch("fraction_cubic", {ceildiv(n, 128)}, 128, upload(v.data(), 4 * n),
-                       upload(eq.data(), 2 * n), p, rho, n);
-                read(parts.data(), p, parts.size());
-                Cubic a{};
-                for (auto &part : parts)
-                    for (int k = 0; k < 4; k++)
-                        a[k] = a[k] + part[k];
+                auto a = device_tree.cubic(n, rho);
                 require(a[0] + a[0] + a[1] + a[2] + a[3] == target, "GKR endpoints");
                 tr.put(a);
                 F r = SampleFp3(tr).field(), z = point[next.size()];
                 next.push_back(r);
                 target = a[0] + r * (a[1] + r * (a[2] + r * a[3]));
                 equality = equality * (F::one() - z - r + (z * r).times(2));
-                fraction_fold(v, n, r);
-                for (int i = 0; i < n; i++)
-                    eq[i] = eq[2 * i] + r * (eq[2 * i + 1] - eq[2 * i]);
+                device_tree.fold_private(n, r);
             }
+            auto v = device_tree.children();
             Pair p = gate_pair(v[0], v[1]);
             require(target == equality * (p.x + rho * p.y), "GKR terminal");
             tr.put(v[0]);
@@ -180,18 +246,10 @@ struct PackedLeaf {
         array<F, 10> a;
         for (auto &v : a)
             v = coins.field();
-        vector<Pair> tree(2 * m);
-        par_for(m, [&](int i) {
-            auto p = w.p + (i / 2 % K) * (rows / 32) + l.ports / 32 + 20 * (i / 512) + 10 * (i % 2);
-            Pair t{F{}, F::one()};
-            if (i < l.ports_n) {
-                t = {F::from(i % 2 ? -1 : 1), beta};
-                for (int k = 0; k < 10; k++)
-                    t.y = t.y + a[k].times(p[k]);
-            }
-            tree[m + i] = t;
-        });
-        auto [point, q] = gkr(tr, tree, m);
+        FractionTree ports(m);
+        launch("account_leaves", {m / 128}, 128, bits + l.ports / 8, ports.leaves(),
+               upload(a.data(), 10), beta, F::one(), l.ports_n, m, rows / 32, 1);
+        auto [point, q] = gkr(tr, ports);
         auto eq = build_eq_fp3(point);
         F num{}, bias{};
         for (int i = 0; i < m; i++) {
@@ -206,14 +264,13 @@ struct PackedLeaf {
         SampleFp3 sample(tr);
         beta = sample.field();
         F key = sample.field(), value = sample.field();
-        tree.resize(4 * H);
-        par_for(H, [&](int i) {
-            auto p = w.p + (i % K) * (rows / 32) + l.bytes / 32 + 3 * (i / K);
-            auto den = beta + key.times(i) + value.times(byte_pair(i));
-            tree[2 * H + 2 * i] = {F::from(i64(p[0]) + p[1]), den};
-            tree[2 * H + 2 * i + 1] = {F::from(-i64(p[2])), den};
-        });
-        auto [pt, frac] = gkr(tr, tree, 2 * H);
+        FractionTree bytes(2 * H);
+        vector<u64> pairs(H);
+        for (int i = 0; i < H; ++i)
+            pairs[i] = byte_pair(i);
+        launch("byte_leaves", {H / 128}, 128, bits + l.bytes / 8, bytes.leaves(), upload(pairs.data(), H),
+               beta, key, value, F::one(), rows / 32);
+        auto [pt, frac] = gkr(tr, bytes);
         auto tail = span(pt).subspan(1);
         eq = build_eq_fp3(tail);
         DotFp3 ix, table;
@@ -255,7 +312,6 @@ struct PackedLeaf {
         require(!scalar<u32>(bad), "B4 fold");
     }
     Digest run() {
-        Frame frame;
         std::fill(weights.begin(), weights.end(), F{});
         Hash tr("solcap/private-leaf/v3");
         auto cone = [&](const char *name) {
@@ -275,8 +331,9 @@ struct PackedLeaf {
         bits = upload(w.p, w.n);
         lap("upload");
         commit_b4();
+        Frame scratch;
         lap("B4");
-        bind_blob(tr, c.data(), c.size() * 4);
+        bind_device(tr, images, image_count * 4);
         tr.put(tr.digest());
         check_products(tr);
         lap("Mul384");
@@ -285,8 +342,6 @@ struct PackedLeaf {
         bin.expand(tr);
         auto y = alloc<int>(K * n * 256);
         launch("tensorBin", {K * n / 128, 4}, 128, bits, upload(bin.raw.p, bin.raw.n), y);
-        vector<i32> j(K * n * 256);
-        read(j.data(), y, j.size());
         compute_gram(v, rows, K, g, false);
         lap("Bin1 Gram");
         tr.put(u8(1));
@@ -296,7 +351,7 @@ struct PackedLeaf {
         evaluate(0);
         int dim = lg(rows);
         LibraMaskFp3 mask(dim, os_urandom_32());
-        bind_blob(tr, j.data(), j.size() * 4);
+        bind_device(tr, y, K * n * 256 * 4);
         bind_blob(tr, g.p, g.byte_size());
         bind_blob(tr, eval.data(), K * sizeof(F));
         bind_blob(tr, mask.coeffs.data(), mask.coeffs.size() * sizeof(mask.coeffs[0]));
@@ -307,15 +362,14 @@ struct PackedLeaf {
             for (int t = 0; t < T; t++)
                 packed[i / 4 * 24 + t] |= u32(u8(fold.alpha[i * T + t])) << (8 * (i % 4));
         alpha = upload(fold.alpha.p, fold.alpha.n);
-        z = alloc<i32>(folded.size());
+        z = alloc<i32>(fold_count);
         auto a = upload(packed.data(), packed.size());
         auto do_fold = [&](Ptr src, Hash &h) {
             launch("foldBits", {rows / 1024}, 256, src, a, z, rows / 32);
             Frame temp;
-            auto dst = alloc<i32>(folded.size());
+            auto dst = alloc<i32>(fold_count);
             launch("interleave_folds", {rows / 256}, 256, z, dst, rows);
-            read(folded.data(), dst, folded.size());
-            bind_blob(h, folded.data(), folded.size() * 4);
+            bind_device(h, dst, size_t(fold_count) * 4);
         };
         lap("eval");
         do_fold(bits, tr);
@@ -365,12 +419,41 @@ struct PackedLeaf {
     }
     void bridge(const Digest &leaf, SharedBuf<u32> &W, SharedBuf<u32> &V) {
         auto signs = slot::bridge::signs(leaf, n);
+        using namespace slot::bridge;
+        static_assert(residue / 32 == 2688 && quotient / 32 == 6272 && extra / 32 == 10240);
+        require(n < 256 && W.n == V.n, "B4 bridge dimensions");
+        Frame scratch;
+        auto sign = upload(signs.data(), n);
+        auto out = alloc<u32>(K * extra / 32), bad = alloc<u32>(1);
+        auto folded_bits = alloc<i16>(K * H), freq = alloc<u32>(2 * K * inputs * 256);
+        check(cuMemsetD32(out, 0, K * extra / 32));
+        check(cuMemsetD32(bad, 0, 1));
+        launch("bridge_bits", {8, K}, 256, bits, sign, folded_bits, n,
+               int(std::count(signs.begin(), signs.end(), -1)));
+        launch("bridge_noise", {21, K}, 256, masks, sign, out, n);
+        launch("bridge_ntt", {K * inputs, 2}, 256, folded_bits, out, tw, freq);
+        launch("bridge_finish", {K * rank, 2}, 256, images, sign, freq, cross_key, inverse_key,
+               division, out, bad, n);
+        auto cols = bridge_columns->p;
+        check(cuMemcpyDtoHAsync(cols, out, K * extra / 8, nullptr));
+        require(!scalar<u32>(bad), "B4 quotient range");
+        if (getenv("SLOT_SELF_CHECK")) {
+            vector<i8> noise(K * n * slot::bridge::noise);
+            read(noise.data(), masks, noise.size());
+            vector<u32> c(image_count);
+            read(c.data(), images, c.size());
+            par_for(K, [&](int i) {
+                vector<u32> ref(extra / 32);
+                require(lift.column(key, signs, w.p + i * (rows / 32), noise.data() + i * n * 5376,
+                                    c.data() + i * n * 3584, ref.data()) &&
+                            std::equal(ref.begin(), ref.end(), cols + i * (extra / 32)),
+                        "B4 bridge parity");
+            });
+        }
         par_for(K, [&](int i) {
-            auto from = w.p + i * (rows / 32);
-            auto to = W.p + i * (W.n / K) + rows / 32;
-            SPLIFF_CHECK(
-                lift.column(key, signs, from, noise.data() + i * n * 5376, c.data() + i * n * 3584, to));
-            std::copy_n(to, slot::bridge::extra / 32, V.p + i * (V.n / K) + rows / 32);
+            auto src = cols + i * (extra / 32);
+            std::copy_n(src, extra / 32, W.p + i * (W.n / K) + rows / 32);
+            std::copy_n(src, extra / 32, V.p + i * (V.n / K) + rows / 32);
         });
     }
 };

@@ -15,10 +15,13 @@ struct Adjoint {
         auto lo = build_eq_fp3(point.first(bits));
         auto hi = build_eq_fp3(point.subspan(bits));
         Weights out(n);
-        for (int i = 0; i < n; ++i) {
-            int j = start + i;
-            out[i] = lo[j & (lo.size() - 1)] * hi[j >> bits];
-        }
+        constexpr int chunk = 4096;
+        par_for(ceildiv(n, chunk), [&](int k) {
+            for (int i = k * chunk; i < std::min(n, (k + 1) * chunk); ++i) {
+                int j = start + i;
+                out[i] = lo[j & (lo.size() - 1)] * hi[j >> bits];
+            }
+        });
         return out;
     }
     struct Part {

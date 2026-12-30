@@ -1,5 +1,6 @@
 #pragma once
 #include "shared_b4.cuh"
+#include "b4_tile.cuh"
 
 // Add A_blind r + e in the same NTT order as b4Image. The input mask
 // holds 14 secret rings followed by seven error rings for each block.
@@ -101,4 +102,88 @@ ENTRY digits36(const W *src, int *dst, W scale) {
     int lo = int((x + 131072) & 262143) - 131072;
     dst[j] = lo;
     dst[j + 16384] = (x - lo) / 262144;
+}
+
+// Each lane accumulates four independent bit counts in the bytes of a word.
+// Complementing the negatively weighted blocks avoids signed-byte overflow.
+// Subtract their count after extraction. Both captures have fewer than 256 blocks.
+ENTRY bridge_bits(const W *bits, const int *sign, short *fold, int blocks, int negatives) {
+    int col = blockIdx.y, word = IDX;
+    W counts[8]{};
+    for (int b = 0; b < blocks; b++) {
+        W v = bits[(col * blocks + b) * 2048 + word] ^ W(sign[b] >> 31);
+#pragma unroll
+        for (int i = 0; i < 8; i++)
+            counts[i] += (v >> i) & 0x01010101u;
+    }
+    auto dst = fold + col * 65536 + word * 32;
+#pragma unroll
+    for (int j = 0; j < 4; j++) {
+        short4 a[2];
+#pragma unroll
+        for (int i = 0; i < 2; i++) {
+            auto get = [&](int k) { return short(int((counts[4 * i + k] >> (8 * j)) & 255) - negatives); };
+            a[i] = make_short4(get(0), get(1), get(2), get(3));
+        }
+        reinterpret_cast<short4 *>(dst)[2 * j] = a[0];
+        reinterpret_cast<short4 *>(dst)[2 * j + 1] = a[1];
+    }
+}
+ENTRY bridge_noise(const signed char *masks, const int *sign, W *out, int blocks) {
+    int col = blockIdx.y, v = 0;
+    for (int b = 0; b < blocks; b++)
+        v += sign[b] * masks[(col * blocks + b) * 5376 + IDX];
+    reinterpret_cast<short *>(out + col * 10240)[IDX] = short(v);
+}
+ENTRY bridge_ntt(const short *bits, const W *out, const uint2 *roots, W *freq) {
+    int col = blockIdx.x / 270, j = (blockIdx.x % 270) * 256 + threadIdx.x;
+    int x = j < 65536 ? bits[col * 65536 + j] : reinterpret_cast<const short *>(out + col * 10240)[j - 65536];
+    int h = 1 - blockIdx.y;
+    W p = prime(h);
+    freq[blockIdx.y * K * 270 * 256 + IDX] = forward31(x < 0 ? p + x : x, roots + 256 * h, p);
+}
+FN W bridge_inverse(W v, const uint2 *inv, W p) {
+    int f = threadIdx.x;
+    __shared__ W tmp[256];
+#pragma unroll
+    for (int d = 1; d < 256; d *= 2) {
+        W u;
+        if (d < 32)
+            u = __shfl_xor_sync(~0u, v, d);
+        else {
+            tmp[f] = v;
+            __syncthreads();
+            u = tmp[f ^ d];
+            __syncthreads();
+        }
+        v = (f & d) ? multiply31(u + p - v, inv[(256 + f) / (2 * d)], p) : red(v + u, p);
+    }
+    return multiply31(v, inv[0], p);
+}
+
+// Fold the actual blinded residues modulo p. Evaluate the same integer
+// convolution modulo the other prime q, then divide the difference by p
+// there. The quotient bound in bridge.hpp makes the centered lift unique.
+ENTRY bridge_finish(const W *images, const int *sign, const W *freq, const Shoup *cross,
+                    const uint2 *inv, const W *division, W *out, W *bad, int blocks) {
+    int col = blockIdx.x / 7, f = threadIdx.x, j = blockIdx.x % 7 * 256 + f, h = blockIdx.y;
+    W p = prime(h), q = prime(1 - h);
+    S acc = 0;
+    for (int b = 0; b < blocks; b++)
+        acc += S(images[(col * blocks + b) * 3584 + h * 1792 + j]) * sign[b];
+    W y = bridge_inverse(W((acc % S(p) + p) % p), inv + h * 256, p);
+    W sum = 0;
+    for (int i = 0; i < 270; i++)
+        sum = red(sum + shoup(freq[((h * K + col) * 270 + i) * 256 + f],
+                             cross[(h * 270 + i) * 1792 + j], q), q);
+    auto dst = out + col * 10240;
+    S diff = S(bridge_inverse(sum, inv + (1 - h) * 256, q)) +
+             reinterpret_cast<short *>(dst)[3584 + j] - y;
+    S a = U((diff % S(q) + q) % q) * division[h] % q;
+    if (a > q / 2)
+        a -= q;
+    if (a < -(1 << 29) || a >= (1 << 29))
+        atomicOr(bad, 1u);
+    dst[2688 + h * 1792 + j] = y;
+    dst[6272 + h * 1792 + j] = W(a) & ((1u << 30) - 1);
 }

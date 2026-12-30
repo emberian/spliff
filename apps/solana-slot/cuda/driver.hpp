@@ -21,6 +21,7 @@ struct Timer {
 using Ptr = CUdeviceptr;
 struct Device {
     CUmodule module;
+    void *message;
     Ptr pool;
     size_t capacity, pos = 0, peak = 0, used = 0;
     std::vector<Timer> timers;
@@ -35,8 +36,9 @@ struct Device {
         check(cuModuleLoad(&module, "slot.cubin"));
         size_t free, total;
         check(cuMemGetInfo(&free, &total));
-        capacity = std::min<size_t>(size_t(7552) << 20, free * 4 / 5);
+        capacity = std::min<size_t>(size_t(9216) << 20, free * 15 / 16);
         check(cuMemAlloc(&pool, capacity));
+        check(cuMemAllocHost(&message, 256));
     }
     double elapsed() {
         check(cuCtxSynchronize());
@@ -84,10 +86,22 @@ template <class T> Ptr upload(const T *src, size_t n) {
     return p;
 }
 template <class T> T scalar(Ptr p) {
+    // The transcript consumes one message at a time on the default stream.
+    static_assert(sizeof(T) <= 256 && std::is_trivially_copyable_v<T>);
+    auto buf = device().message;
+    check(cuMemcpyDtoHAsync(buf, p, sizeof(T), nullptr));
+    check(cuStreamSynchronize(nullptr));
     T v;
-    read(&v, p, 1);
+    memcpy(&v, buf, sizeof(T));
     return v;
 }
+template <class T> struct HostBuffer {
+    T *p;
+    explicit HostBuffer(size_t n) { check(cuMemAllocHost(reinterpret_cast<void **>(&p), n * sizeof(T))); }
+    HostBuffer(const HostBuffer &) = delete;
+    HostBuffer &operator=(const HostBuffer &) = delete;
+    ~HostBuffer() { cuMemFreeHost(p); }
+};
 struct Grid {
     int x, y = 1, z = 1;
 };

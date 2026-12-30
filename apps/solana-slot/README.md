@@ -67,9 +67,11 @@ call run.cmd 482658242 7 trials\482658242 > trials\482658242.csv
 call run.cmd 482653434 7 trials\482653434 > trials\482653434.csv
 ```
 
-The check compares three public matrix expansions to ARM reference digests, checks the rank-22 CUDA commitment against scalar arithmetic, and tests separation of a full block from a one-ring tail. The [AES-NI path](cuda/platform.hpp) loads the eleven XOF-derived round keys with unaligned reads. An initial XOR, nine full rounds and a final round without MixColumns reproduce the ARM key order.
+The backend check compares three public matrix expansions with ARM reference digests and checks the rank-22 CUDA commitment against scalar arithmetic. It tests separation of a full R36 block from a one-ring tail, then compares all 256 columns of a dense input and a 19-ring tail with the scalar CUDA product. The [AES-NI path](cuda/platform.hpp) reproduces the ARM key order with an initial XOR, nine full rounds and a final round without MixColumns. Set `SLOT_SELF_CHECK=1` for separate checks of B4 images, bridge columns and chunk hashes against the original implementations. Leave it unset for timing.
 
-The [Ampere tiles](../../prover/cuda-tensorcore/ampere/binary_tiles.cuh) use 1-bit BMMA `.and.popc` for Bin1, Gram products and the quinary reset. The [IMMA fold](../../prover/cuda-tensorcore/ampere/leaf.cuh) uses signed INT8 Tensor Cores for all 18 folds of both local tables. [B4 and block commitments](cuda/blocks.cuh) use two 31-bit NTT primes. The R36 kernel shares a key load across four columns, reconstructs the signed convolution by CRT and writes both 18-bit planes. The host handles the transcript, B4 bridge, adjoints and parts of the opening. [CUDA sumchecks](cuda/rounds.hpp) keep the outer leaf on the device and stream the part of the first linear table that exceeds the device workspace.
+The [Ampere tiles](../../prover/cuda-tensorcore/ampere/binary_tiles.cuh) use 1-bit BMMA `.and.popc` for Bin1, Gram products and the quinary reset. The [IMMA fold](../../prover/cuda-tensorcore/ampere/leaf.cuh) uses signed INT8 Tensor Cores for all 18 folds of both local tables. [B4](cuda/b4_tile.cuh) and [R36](cuda/image_tile.cuh) use unsigned byte products and two 31-bit NTT primes. Warps skip the transform of an empty 32-ring strip. The [bridge kernels](cuda/blocks.cuh) compute inverse transforms, quotients and packed residues on the GPU. The host copies the packed bridge from a pinned buffer into both outer tables. [Chunk hashing](cuda/blob.cuh) transfers one BLAKE3 digest per 64 KiB of folded data.
+
+[CUDA sumchecks](cuda/rounds.hpp) keep the fractional trees, equality tables and Boolean fold on device. The host derives Fiat–Shamir challenges from reduced messages in a reusable pinned buffer. The prover keeps ordered R36 images on the GPU across the opening. It releases the packed witness during the Boolean fold to fit the larger slot in 10 GiB, then reloads the witness for p61 evaluation and reset. [CUDA adjoints](cuda/adjoint.cuh) write the witness coefficients directly into the first linear sumcheck. Public row construction, transcript handling, parts of the cascade and transfers still contribute to wall time.
 
 Copy the `trials` directory back to `$work/trials` on the Mac. The [report script](cuda/report.py) starts a fresh verifier in an empty directory for every pair, removes `SOLCAP_DIR` from its environment, checks the slot and verification scope, and compares `os.path.getsize` with the prover's byte count. It rejects duplicate proofs. The output includes the seven resident trials per slot.
 
@@ -210,6 +212,10 @@ This encoding enforces `g(0) + g(1) = t`. The two coefficients and the child eva
 
 The prover tucks both signed 18-bit planes of each image into the first native witness. [Layer](layer.hpp) commits that witness in pages, storing each page image separately in the next level until the blinded top image fits one page. The top root binds the ordered array before the projection, lookup and fold challenges. The verifier uses independent page weights when checking those intermediate commitments. It expands the public R36 key over one block and contracts its transpose with the opening point. No matrix has one key column per ring of the entire slot.
 
+The v7 shared key has 2,048 degree-64 rings per rank, or 131,072 coefficients. Its 20 × 2,048 × 64 decoded 64-bit entries occupy 20 MiB for either slot. The historical 1,020 and 1,470 MiB figures predate v7. Counting just the 97 or 142 local blocks and five B4 blocks omits the additional [execution rows](#execution-rows-in-the-standalone-opening).
+
+The [CUDA page fold](cuda/page_fold.cuh) uses the factorization of the first linear sumcheck. Each R36 image occupies five pages. At offset `i` in page `k` of block `b`, the coefficient is `page_weight[5b+k] × row[i] − block_weight[b] × right[k,i]`. The GPU first sums the image digits over blocks with each set of weights. It folds the resulting ten products alongside the dense tail for 17 rounds, then evaluates every original page at the sampled point and restores page order for the remaining rounds. This avoids materializing 24 bytes per image digit on the CPU. It preserves the v7 root, transcript, terminal response and verifier equations.
+
 For the quinary column fold `z`, let `L` and `H` be the low and high coefficient-plane differences between `A z` and the same fold of C. With `B = 2^18`, each block supplies a quotient d and carry h for the two integer equations
 
 ```text
@@ -217,7 +223,7 @@ L + 303 d - B h = 0
 H + h - B d = 0
 ```
 
-Together they enforce `L + B H = Q d`. A fresh projection over blocks, ranks, coefficients and planes checks these equations in p61. The first native reset uses a wide accumulator and three signed planes. The following three use the standard two-plane reset. [slot_linear.hpp](slot_linear.hpp) folds the first native coefficient vector in place in 16,384-entry tiles. The verifier keeps separate page and within-page factors, skips the dense leading image array and contracts the two carry masks once per rank. It generates the ternary projection 256 rings at a time and accumulates the byte contributions before each field reduction. [slot_cascade.hpp](slot_cascade.hpp) joins the resulting native equations to the R36 cascade with three radix-4 carry chains and five projections.
+Together they enforce `L + B H = Q d`. A fresh projection over blocks, ranks, coefficients and planes checks these equations in p61. The first native reset uses a wide accumulator and three signed planes. The following three use the standard two-plane reset. On Metal, [slot_linear.hpp](slot_linear.hpp) folds the first native coefficient vector in place in 16,384-entry tiles. The verifier keeps separate page and within-page factors, skips the dense leading image array and contracts the two carry masks once per rank. It generates the ternary projection 256 rings at a time and accumulates the byte contributions before each field reduction. [slot_cascade.hpp](slot_cascade.hpp) joins the resulting native equations to the R36 cascade with three radix-4 carry chains and five projections.
 
 [tucked.hpp](tucked.hpp) derives the shared Libra bank from the actual round counts. The p61 masks enter the exact bridge directly. The bank retains independent blinders, lift pads and carries. The default uses K0 widths 10, 7 and 6. The two-column profile adds a width-5 step. Its blinded `u_pre` binds the five rank-20 images before the step challenges, and `u_post` binds the evaluations before the fold. Each terminal uses rank 20, 36 blinding rings per column, two cancellation rings and CDT level 11. The verifier enforces canonical encodings, response bounds and exact end of input.
 
@@ -256,37 +262,56 @@ Cold time is setup plus the first reported total. Total time includes the privat
 
 ### RTX 3080 measurements
 
-**Both slots missed the 400 ms GPU target.** All 14 measured pairs and both warm-ups passed standalone verification on an Apple M2 Max with `SOLCAP_DIR` unset. Each slot used the five-column terminal profile. The verifier reported `signed_ledger_bls_and_packed_rows` and `execution_proven = false` throughout. Only 482658242 had same-slot finality.
+All 14 measured proofs and both warm-ups passed standalone verification on an Apple M2 Max with `SOLCAP_DIR` unset. Both slots used the five-column SLDGR v7 terminal. Each result reported `signed_ledger_bls_and_packed_rows` and `execution_proven = false`. Only 482658242 had same-slot finality. Both slots missed the 400 ms proving, 20 ms verification and 105–112 KB proof targets.
 
 The Windows machine had one GeForce RTX 3080 (10 GiB, WDDM driver 610.88) and an Intel Core i7-10700KF with eight OpenMP threads. The build used CUDA 13.1.115 and Clang 22.1.8. [Reproduction commands](#rtx-3080-cuda-prover) and [per-trial CSV with proof SHA-256 hashes](rtx3080.csv) are included.
 
 Each process loaded a single Mac export and proved the same packed columns eight times with fresh randomness. Trial 0 warmed up the prover and is excluded from the table. The Mac replay, packing, export, network copy, initial file reads and device setup are outside these timings. The CUDA prover computes new local commitments, bridge columns and outer openings on every iteration.
 
-| Slot | Median GPU (ms) | Median prove (ms) | Median verify (ms) | Proof size range (bytes) |
-|---|---:|---:|---:|---:|
-| 482658242 | 1800.439890 | 15325.489900 | 188.177958 | 172,492–172,567 |
-| 482653434 | 3262.910163 | 32079.243500 | 227.674000 | 170,631–170,670 |
+The table gives independent medians in milliseconds. The baseline is the seven-trial wall time at `157ff73`. Speedup divides baseline by the new prove median. The Mac was shared with other CPU workloads during verification.
 
-In separate profiling runs before the final changes to fold layout and linear sumcheck buffering, the R36 block product alone took 621.216 ms and 1,099.555 ms for the two slots in table order. Packed p61 evaluation took another 512.625 ms and 961.791 ms. Both operations already exceeded the target individually. Set `SLOT_PROFILE=1` to print per-kernel totals to stderr.
+| Slot | Baseline prove | Local | Bridge | Opening | Prove | GPU | Verify | Speedup | Proof bytes |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 482658242 | 15325.489900 | 227.144800 | 4.835200 | 4324.086200 | 4547.904900 | 1361.820730 | 237.875417 | 3.37× | 172,507–172,545 |
+| 482653434 | 32079.243500 | 305.185800 | 5.212700 | 7753.508100 | 8063.142300 | 2485.225315 | 276.7065 | 3.98× | 170,621–170,669 |
+
+Adding local and bridge time within each trial gives a median of 232.035800 ms for 482658242 (223.818700–251.546200 ms) and 310.375800 ms for 482653434 (298.459700–376.965400 ms). All seven smaller-slot trials and four of seven larger-slot trials finished these two phases under 350 ms.
+
+The verify medians exceed the historical 188.178 and 227.674 ms. To compare the builds under similar load, a separate run alternated verifier order on successive trials, using the same 14 new proofs and a fresh process each time. The verifier at `157ff73` and the updated verifier both accepted every proof. Median verification went from 352.672 to 273.973 ms for 482658242 and from 404.841 to 347.734 ms for 482653434. These additional runs are excluded from the trial table and CSV.
+
+The file-backed Rust regression passed on all seven pairs of measured trials and on a separate pair of fresh Metal outputs. The repository tamper script rejected all 518 proof, framing and public-input mutations (37 per measured CUDA proof). The CUDA backend test and separate `SLOT_SELF_CHECK=1` runs passed for both slots.
+
+**Where time went.** The previous run used host bridge arithmetic, copied folded data back to hash it, moved fractional tree layers across PCIe and expanded the first linear coefficients on the CPU. The v7 image prefix alone has 270,008,320 or 508,559,360 digits. A dense three-field coefficient per digit would require 6.48 or 12.21 GB. The page fold removes this expansion while retaining all 412 or 776 ordered images. The proof still includes 45,227 or 47,803 native bytes, 50,064 R36 bytes, a 357-ring response and the ledger prefix. See [the wire breakdown](#version-7-measurements).
+
+Separate single-proof runs with `SLOT_PROFILE=1` gave the following CUDA event times in milliseconds. The page kernels measure the image contribution to the first linear sumcheck. The whole opening also includes the dense tail, remaining sumchecks, public equations, transfers and the terminal proof. The packed p61 product alone exceeds 400 ms on both slots.
+
+| CUDA operation | 482658242 | 482653434 |
+|---|---:|---:|
+| B4 product | 15.096 | 22.421 |
+| Bridge kernels combined | 2.937 | 3.370 |
+| R36 block product | 275.246 | 520.769 |
+| Weighted image fold | 2.307 | 4.337 |
+| Page evaluation | 1.725 | 3.251 |
+| Packed p61 product | 453.943 | 826.244 |
 
 All times below are in milliseconds. **GPU** sums CUDA event intervals bracketing individual kernels on the default stream. **Prove** measures wall time through device synchronization, including CPU work and transfers. It equals local checks plus the bridge plus the opening. GPU time overlaps those phases. **With writes** extends that timer through closing both files. **Verify** comes from the verifier's internal timer and includes reading both files. **Bytes** measures the complete `.spliff` file with its ledger prefix. Each separate `.header` was 193 bytes. Attempts count terminal rejection-sampling draws.
 
 | Slot | Trial | Local | Bridge | Opening | GPU | Prove | With writes | Attempts | Bytes | Verify |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 482658242 | 1 | 531.847500 | 651.300900 | 14142.341500 | 1798.239322 | 15325.489900 | 15326.319500 | 3 | 172562 | 184.583209 |
-| 482658242 | 2 | 646.926300 | 612.010500 | 14223.556300 | 1800.439890 | 15482.493100 | 15483.472700 | 3 | 172537 | 188.379166 |
-| 482658242 | 3 | 517.246400 | 637.889800 | 13998.071800 | 1798.093823 | 15153.208000 | 15154.122000 | 1 | 172534 | 185.526333 |
-| 482658242 | 4 | 513.814400 | 648.873000 | 14149.705200 | 1803.793711 | 15312.392600 | 15314.250300 | 2 | 172510 | 188.879083 |
-| 482658242 | 5 | 672.624200 | 591.913800 | 14236.841400 | 1800.756670 | 15501.379400 | 15502.293900 | 2 | 172524 | 188.17795800000002 |
-| 482658242 | 6 | 512.595600 | 633.011000 | 14053.204200 | 1798.637515 | 15198.810800 | 15200.524700 | 6 | 172492 | 184.924833 |
-| 482658242 | 7 | 544.571900 | 625.613800 | 14176.983000 | 1801.435700 | 15347.168700 | 15348.114500 | 2 | 172567 | 191.298292 |
-| 482653434 | 1 | 741.905100 | 944.478300 | 30313.311800 | 3271.818839 | 31999.695200 | 32000.864600 | 2 | 170666 | 227.757917 |
-| 482653434 | 2 | 867.819200 | 914.061200 | 30217.144500 | 3269.215660 | 31999.024900 | 32044.924200 | 2 | 170668 | 227.295458 |
-| 482653434 | 3 | 1010.335000 | 889.660500 | 30420.853900 | 3271.226526 | 32320.849400 | 32322.121300 | 1 | 170670 | 228.013875 |
-| 482653434 | 4 | 959.782600 | 875.652200 | 30496.073500 | 3262.910163 | 32331.508300 | 32336.185600 | 7 | 170647 | 227.67399999999998 |
-| 482653434 | 5 | 861.372000 | 881.886600 | 30455.865000 | 3257.601432 | 32199.123600 | 32201.201400 | 1 | 170633 | 235.09650000000002 |
-| 482653434 | 6 | 743.124500 | 897.013400 | 30439.105600 | 3262.726171 | 32079.243500 | 32081.052800 | 1 | 170631 | 226.54583300000002 |
-| 482653434 | 7 | 757.576700 | 1033.174600 | 30203.873500 | 3259.376328 | 31994.624800 | 31996.527900 | 1 | 170668 | 225.495875 |
+| 482658242 | 1 | 228.385800 | 4.835200 | 4279.002000 | 1358.965399 | 4512.223000 | 4513.166100 | 1 | 172539 | 273.08349999999996 |
+| 482658242 | 2 | 227.144800 | 4.891000 | 4451.300900 | 1362.848552 | 4683.336700 | 4685.108600 | 1 | 172537 | 239.67554099999998 |
+| 482658242 | 3 | 225.898000 | 4.838000 | 4535.008200 | 1360.576360 | 4765.744200 | 4766.597900 | 9 | 172533 | 222.612417 |
+| 482658242 | 4 | 246.675700 | 4.870500 | 4354.439900 | 1361.820730 | 4605.986100 | 4607.916700 | 6 | 172515 | 237.875417 |
+| 482658242 | 5 | 219.198200 | 4.811700 | 4258.925300 | 1360.967551 | 4482.935200 | 4534.491500 | 3 | 172544 | 257.577125 |
+| 482658242 | 6 | 241.929100 | 4.799400 | 4293.660900 | 1363.261175 | 4540.389400 | 4541.287900 | 1 | 172507 | 225.328375 |
+| 482658242 | 7 | 219.029300 | 4.789400 | 4324.086200 | 1362.301055 | 4547.904900 | 4549.775600 | 2 | 172545 | 228.342291 |
+| 482653434 | 1 | 356.651400 | 5.272600 | 7646.803500 | 2480.005696 | 8008.727500 | 8009.683400 | 1 | 170646 | 257.30525 |
+| 482653434 | 2 | 304.428000 | 5.206200 | 7753.508100 | 2485.225315 | 8063.142300 | 8064.048200 | 4 | 170662 | 277.035459 |
+| 482653434 | 3 | 371.705600 | 5.259800 | 7922.047400 | 2491.825719 | 8299.012800 | 8300.580100 | 7 | 170669 | 304.330458 |
+| 482653434 | 4 | 305.185800 | 5.190000 | 7831.166600 | 2493.706876 | 8141.542400 | 8143.472100 | 2 | 170640 | 276.7065 |
+| 482653434 | 5 | 298.679600 | 5.210000 | 7608.986100 | 2484.618134 | 7912.875700 | 7914.461100 | 1 | 170661 | 257.34325 |
+| 482653434 | 6 | 293.247000 | 5.212700 | 7617.085000 | 2484.345773 | 7915.544700 | 7916.707900 | 1 | 170656 | 255.24058399999998 |
+| 482653434 | 7 | 366.100800 | 5.287000 | 7858.199000 | 2496.855065 | 8229.586800 | 8231.033900 | 3 | 170621 | 278.032167 |
 
 ### Version 7 measurements
 

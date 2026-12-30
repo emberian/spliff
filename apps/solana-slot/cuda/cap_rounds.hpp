@@ -10,14 +10,10 @@ inline void k0_table_rounds(auto &p, auto &q, size_t len, int first, int vars, K
     for (int i = first; i < vars; i++) {
         int groups = std::min(256, int((len + 63) / 64));
         dev::launch("capRound", {groups}, 256, a, b, sums, int(len));
-        vector<RoundK0_36> parts(groups);
-        dev::read(parts.data(), sums, groups);
-        RoundK0_36 r{};
-        for (auto &s : parts) {
-            r.at0 = r.at0 + s.at0;
-            r.at1 = r.at1 + s.at1;
-            r.leading = r.leading + s.leading;
-        }
+        static_assert(sizeof(RoundK0_36) == 24 * sizeof(u64));
+        if (groups > 1)
+            dev::launch("cap_total", {1}, 32, sums, groups);
+        auto r = dev::scalar<RoundK0_36>(sums);
         auto challenge = driver.send(i, r);
         dev::launch("capInterpolate", {int((len + 63) / 64)}, 256, a, b, x, y, challenge, int(len));
         len /= 2;

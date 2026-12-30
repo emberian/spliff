@@ -22,15 +22,18 @@ FN W forward31(W x, const uint2 *tw, W p) {
     return x;
 }
 #include "blocks.cuh"
-__constant__ unsigned char schedule[7][16] = {
-    {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15},
-    {2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8},
-    {3, 4, 10, 12, 13, 2, 7, 14, 6, 5, 9, 0, 11, 15, 8, 1},
-    {10, 7, 12, 9, 14, 3, 13, 15, 4, 0, 11, 2, 5, 8, 1, 6},
-    {12, 13, 9, 11, 15, 10, 14, 8, 7, 2, 5, 3, 0, 1, 6, 4},
-    {9, 14, 11, 5, 8, 12, 15, 1, 13, 3, 0, 10, 2, 6, 4, 7},
-    {11, 15, 5, 0, 1, 9, 8, 6, 14, 10, 2, 12, 3, 4, 7, 13},
-};
+FN int message_word(int r, int i) {
+    constexpr unsigned char schedule[7][16] = {
+        {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15},
+        {2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8},
+        {3, 4, 10, 12, 13, 2, 7, 14, 6, 5, 9, 0, 11, 15, 8, 1},
+        {10, 7, 12, 9, 14, 3, 13, 15, 4, 0, 11, 2, 5, 8, 1, 6},
+        {12, 13, 9, 11, 15, 10, 14, 8, 7, 2, 5, 3, 0, 1, 6, 4},
+        {9, 14, 11, 5, 8, 12, 15, 1, 13, 3, 0, 10, 2, 6, 4, 7},
+        {11, 15, 5, 0, 1, 9, 8, 6, 14, 10, 2, 12, 3, 4, 7, 13},
+    };
+    return schedule[r][i];
+}
 
 FN W ror32(W x, int n) { return __funnelshift_r(x, x, n); }
 FN void mix32(W &a, W &b, W &c, W &d, W x, W y) {
@@ -43,6 +46,7 @@ FN void mix32(W &a, W &b, W &c, W &d, W x, W y) {
     c += d;
     b = ror32(b ^ c, 7);
 }
+#include "blob.cuh"
 ENTRY slot_noise(const W *seed, const ulonglong2 *cdf, signed char *out, int cuts, int count) {
     int i = IDX;
     if (3 * i >= count)
@@ -60,12 +64,13 @@ ENTRY slot_noise(const W *seed, const ulonglong2 *cdf, signed char *out, int cut
     s[13] = 0;
     s[14] = 32;
     s[15] = 11;
+#pragma unroll
     for (int r = 0; r < 7; r++)
 #pragma unroll
         for (int h = 0; h < 8; h++) {
             int j = h % 4, v = h / 4;
             mix32(s[j], s[4 + (j + v) % 4], s[8 + (j + 2 * v) % 4], s[12 + (j + 3 * v) % 4],
-                  m[schedule[r][2 * h]], m[schedule[r][2 * h + 1]]);
+                  m[message_word(r, 2 * h)], m[message_word(r, 2 * h + 1)]);
         }
     for (int j = 0; j < 8; j++) {
         s[j] ^= s[j + 8];
@@ -194,6 +199,19 @@ ENTRY fold_pairs(const Pair *v, Pair *out, F r, int n) {
     }
 }
 
+// Accumulate at most 32 complex products before folding modulo 2^61-1.
+// Each component is a sum of 64 products of two values bounded by P,
+// so even an all-ones input fits below 2^128.
+struct PackedSum {
+    U lo, hi;
+    FN void mac(U a, U b) {
+        U x = a * b;
+        lo += x;
+        hi += __umul64hi(a, b) + U(lo < x);
+    }
+    FN U value() const { return norm((lo & P) + (lo >> 61) + ((hi << 3) & P) + (hi >> 58)); }
+};
+
 // Reuse one FFT across a slice of up to ten public matrix rows.
 template <int R, bool bits>
 __device__ void matmul(const int *x, const Z *key, const Z *tw, const Z *lut, Z *out, int n, int pitch,
@@ -202,25 +220,42 @@ __device__ void matmul(const int *x, const Z *key, const Z *tw, const Z *lut, Z 
     Z a[R] = {};
     // Neighboring blocks work on the same contiguous key range.
     // Keep its three spectra hot across all 256 packed columns.
-    int step = bits ? 4 : 4 * gridDim.y;
-    int first = bits ? n * part / gridDim.y : 4 * part;
-    int last = bits ? n * (part + 1) / gridDim.y : n;
-    for (int i = first + t / 32; i < last; i += step) {
-        Z v;
-        if (bits) {
-            U w = reinterpret_cast<const U *>(x)[col * pitch + start + i];
-            if (!w)
-                continue;
-            v = unpack(w, lut, lane);
-        } else {
-            auto p = x + (col * n + i) * 64 + lane;
-            v = fft<false>({residue(p[0]), residue(p[32])}, tw, lane);
-        }
+    if constexpr (bits) {
+        static_assert(R == 3);
+        int start_i = n * part / gridDim.y, end_i = n * (part + 1) / gridDim.y;
+        auto src = reinterpret_cast<const U *>(x) + col * pitch + start;
+        for (int first = start_i + t / 32; first < end_i; first += 128) {
+            PackedSum sx[R]{}, sy[R]{};
+            int last = min(first + 128, end_i);
+#pragma unroll 1
+            for (int i = first; i < last; i += 4) {
+                U w = src[i];
+                if (!w)
+                    continue;
+                Z v = unpack(w, lut, lane);
 #pragma unroll
-        for (int k = 0; k < R; k++) {
-            int j = blockIdx.z * R + k;
-            if (j < h)
-                a[k] = add(a[k], times(v, key[(j * n + i) * 32 + lane]));
+                for (int k = 0; k < R; k++) {
+                    auto u = key[(k * n + i) * 32 + lane];
+                    sx[k].mac(v.x, u.x);
+                    sx[k].mac(P - v.y, u.y);
+                    sy[k].mac(v.x, u.y);
+                    sy[k].mac(v.y, u.x);
+                }
+            }
+#pragma unroll
+            for (int k = 0; k < R; k++)
+                a[k] = add(a[k], {sx[k].value(), sy[k].value()});
+        }
+    } else {
+        for (int i = 4 * part + t / 32; i < n; i += 4 * gridDim.y) {
+            auto p = x + (col * n + i) * 64 + lane;
+            auto v = fft<false>({residue(p[0]), residue(p[32])}, tw, lane);
+#pragma unroll
+            for (int k = 0; k < R; k++) {
+                int j = blockIdx.z * R + k;
+                if (j < h)
+                    a[k] = add(a[k], times(v, key[(j * n + i) * 32 + lane]));
+            }
         }
     }
     __shared__ Z tmp[R * 128];
@@ -340,3 +375,82 @@ ENTRY interleave_folds(const int *src, int *dst, int n) {
         dst[blockIdx.x * 256 * T + j] = x[j / T][j % T];
     }
 }
+
+// The large interval subcube is already packed in 12 words per group.
+// Only two small subcubes at the end come from separate column ranges.
+ENTRY interval_leaves(const W *words, Pair *out, const F *coeff, F beta, int pitch, int active) {
+    int j = IDX, g = j / 256;
+    auto m = words + j % 256 * pitch + g * 12;
+    U key = (m[0] | (U(m[1]) << 32)) & ((1ull << 52) - 1);
+    F base = beta + coeff[0] * key;
+    out[2 * j] = {{1, 0, 0},
+                  base + coeff[1] * U(m[6] & 0xffffff) + coeff[2] * U(m[2]) + coeff[3] * U(m[3])};
+    out[2 * j + 1] = {{P - 1, 0, 0},
+                      base + coeff[1] * U(g < active ? j + 1 : 0) + coeff[2] * U(m[4]) +
+                          coeff[3] * U(m[5])};
+}
+ENTRY account_leaves(const W *words, Pair *out, const F *coeff, F beta, F mix, int live, int count,
+                     int pitch, int unit_padding) {
+    int i = IDX, j = i / 2;
+    if (i >= count || (unit_padding && i >= live)) {
+        out[i] = {{}, {1, 0, 0}};
+        return;
+    }
+    auto m = words + j % 256 * pitch + j / 256 * 20 + (i % 2) * 10;
+    F den = beta;
+    for (int k = 0; k < 10; k++)
+        den = den + coeff[k] * U(m[k]);
+    out[i] = {i >= live ? F{} : i % 2 ? F{} - mix : mix, den};
+}
+ENTRY byte_leaves(const W *words, Pair *out, const U *table, F beta, F key, F value, F mix, int pitch) {
+    int i = IDX;
+    auto m = words + i % 256 * pitch + i / 256 * 3;
+    F den = beta + key * U(i) + value * table[i];
+    out[2 * i] = {mix * (U(m[0]) + m[1]), den};
+    out[2 * i + 1] = {F{} - mix * U(m[2]), den};
+}
+// Each lane sums one coefficient across at most 256 K0 messages.
+ENTRY cap_total(U *sums, int groups) {
+    int k = threadIdx.x;
+    if (k < 24) {
+        U total = 0;
+        for (int i = 0; i < groups; i++)
+            total += sums[24 * i + k];
+        sums[k] = total % Q;
+    }
+}
+
+struct EqualityPoint {
+    F r[30];
+};
+ENTRY equality_factors(F *out, EqualityPoint point, int bits, int split) {
+    int i = IDX, low = 1 << split;
+    bool upper = i >= low;
+    int first = upper ? split : 0, last = upper ? bits : split;
+    int word = upper ? i - low : i;
+    if ((upper && split == bits) || word >= (1 << (last - first)))
+        return;
+    F value{1, 0, 0};
+    for (int j = first; j < last; j++, word >>= 1) {
+        F t = value * point.r[j];
+        value = (word & 1) ? t : value - t;
+    }
+    out[i] = value;
+}
+
+ENTRY fraction_sum(const F *src, F *out, int count, int fields) {
+    int j = blockIdx.y;
+    F v{};
+    for (int i = IDX; i < count; i += gridDim.x * 128)
+        v = v + src[fields * i + j];
+    v = warpSum(v);
+    __shared__ F part[4];
+    if (!(threadIdx.x % 32))
+        part[threadIdx.x / 32] = v;
+    __syncthreads();
+    if (!threadIdx.x)
+        out[blockIdx.x * fields + j] = part[0] + part[1] + part[2] + part[3];
+}
+#include "page_fold.cuh"
+#include "adjoint.cuh"
+#include "image_tile.cuh"

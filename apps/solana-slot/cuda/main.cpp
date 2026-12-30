@@ -48,7 +48,15 @@ void check_backend() {
         key->commit_cols_fast_slots(w, w.size(), 2, 9, 22, gpu);
         require(cpu == gpu, "K0 cap parity");
     }
-    slot::blocks::check_separation(slot::blocks::Key{});
+    slot::blocks::Key key;
+    slot::blocks::check_separation(key);
+    paired::Layout layout;
+    slot::blocks::Commitments c((2048 + 19) * 64, layout);
+    SharedBuf<u32> w(size_t(c.n) * 256 * 2, true);
+    Hash("slot/test/block").get(w.p, w.byte_size(), 0);
+    Data x(layout.size, true);
+    c.send(key, w, x);
+    c.check(key, w, x);
     fprintf(stderr, "Matrix, cap and block checks passed.\n");
 }
 
@@ -121,13 +129,19 @@ void prove(const string &base, int warm, const string &dest) {
         std::copy_n(w.p + k * (rows / 32), leaf.rows / 32, leaf.w.p + k * (leaf.rows / 32));
     lap("read");
     auto &gpu = dev::device();
+    Frame job;
+    leaf.prepare_bridge();
     for (int i = 0; i <= warm; i++) {
         lap("begin");
-        double start = now_ms();
-        auto digest = leaf.run();
-        lap("stage 1");
-        double local = now_ms();
-        leaf.bridge(digest, w, v);
+        double start = now_ms(), local;
+        auto digest = [&] {
+            Frame local_buffers;
+            auto digest = leaf.run();
+            lap("stage 1");
+            local = now_ms();
+            leaf.bridge(digest, w, v);
+            return digest;
+        }();
         lap("lift");
         double bridge = now_ms();
         slot::RowWire wire;

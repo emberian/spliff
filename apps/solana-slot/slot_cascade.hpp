@@ -237,12 +237,24 @@ inline void reduce(Keys &keys, RowWire &wire, Transcript &tr, Phases &ph, int ro
         pre->send(ph, next, wire, tr);
     ph.start();
 #ifdef SPLIFF_ENABLE_METAL
-    System prior(n, tr);
-    equations(prior);
-    sc.initial = sc.claim = prior.rhs;
-    wire.field(sc.initial);
-    tr.h.put(sc.initial);
-    F qr = round ? linearRounds(prior, x, sc) : tiled_rounds(prior, x, sc);
+    F qr = [&] {
+#ifdef SLOT_CUDA
+        Frame frame;
+        auto &buffers = *SlotBuffers::active;
+        System prior(n, tr, nullptr, round ? 0 : buffers.length, round ? 0 : buffers.w.n / 8);
+#else
+        System prior(n, tr);
+#endif
+        equations(prior);
+        sc.initial = sc.claim = prior.rhs;
+        wire.field(sc.initial);
+        tr.h.put(sc.initial);
+#ifdef SLOT_CUDA
+        return linearRounds(prior, x, sc);
+#else
+        return round ? linearRounds(prior, x, sc) : tiled_rounds(prior, x, sc);
+#endif
+    }();
     wire.rounds(sc, dim);
 #else
     Transcript before = tr;
@@ -272,9 +284,17 @@ inline void reduce(Keys &keys, RowWire &wire, Transcript &tr, Phases &ph, int ro
     F qr = point.value;
 #endif
     require(int(sc.r.size()) == dim, "linear round count");
-    auto row = build_eq_fp3(span(sc.r).first(lg(l)));
     auto col = build_eq_fp3(span(sc.r).subspan(lg(l)));
-#ifdef SPLIFF_ENABLE_METAL
+#ifndef SPLIFF_ENABLE_METAL
+    // The verifier already has the low and within-page factors.
+    Weights row(l);
+    auto high = build_eq_fp3(span(sc.r).subspan(6, lg(l) - 6));
+    par_for(l / D, [&](int i) {
+        for (int j = 0; j < D; ++j)
+            row[i * D + j] = high[i] * point.lo[j];
+    });
+#else
+    auto row = build_eq_fp3(span(sc.r).first(lg(l)));
     // All rotations share one evaluation matrix. Its columns cover
     // the 64-coefficient rings within one page.
     {

@@ -29,64 +29,97 @@ template <class Submit> Pair finish_rounds(Ptr a, int n, Round sum, Submit &send
     return scalar<Pair>(a);
 }
 
+inline Round pair_sum(Ptr data, int n, Ptr parts) {
+    int blocks = ceildiv(n, 1024);
+    launch("leaf_reduce", {blocks}, 128, data, parts, Cfg{u32(n / 2)});
+    return aggregate(parts, blocks);
+}
+
+// Take the sum over the image index before folding the low coordinates.
+// The two weighted sums use the independently sampled page and block
+// challenges, including the final partial block's image. At round 17 the
+// original pages rejoin the dense tail in their original order.
+inline F image_rounds(System &sys, const Data &x, Messages &sc) {
+    Frame frame;
+    auto &f = sys.images;
+    f.validate();
+    constexpr int page = ImageTerms::page, width = ImageTerms::terms * page;
+    int n = int(sys.q.size()) + f.rows, m = width;
+    require(n % 4 == 0 && x.n >= size_t(n + f.skip), "native tail extent");
+    auto page_weights = upload(f.page_scale.data(), f.count());
+    auto block_weights = upload(f.block_scale.data(), f.block_scale.size());
+    auto images = SlotBuffers::digits(x, 0, f.skip);
+    auto u = alloc<Pair>(m), v = alloc<Pair>(m / 2);
+    auto parts = alloc<Round>(ceildiv(std::max(n, m), 256));
+    {
+        Frame temp;
+        launch("fold_images", {int(f.right.size() / 256)}, 256, images, page_weights, block_weights,
+               upload(f.row.data(), page), upload(f.right.data(), f.right.size()), u, f.count() / 5);
+    }
+    // After the first interpolation the dense buffer holds n/2 Pairs.
+    // The two residual tables and all images fit in the 10 GiB device.
+    auto a = f.coefficients;
+    dev::write(a, sys.q.data(), sys.q.size());
+    Weights().swap(sys.q);
+    auto b = alloc<Pair>(n / 4);
+    auto next = [&](Ptr &src, Ptr &dst, int &len, F r) {
+        int count = ceildiv(len, 512);
+        launch("rv_next", {count}, 128, src, dst, r, parts, Cfg{u32(len)});
+        len = ceildiv(len, 2);
+        std::swap(src, dst);
+        return aggregate(parts, count);
+    };
+    Round sum;
+    {
+        Frame temp;
+        auto tail = upload(x.p + f.skip, n);
+        int count = ceildiv(n, 256);
+        launch("linear_first", {count}, 128, a, tail, parts, n);
+        sum = aggregate(parts, count);
+        auto r = sc.submit(add(sum, pair_sum(u, m, parts)));
+        count = ceildiv(n, 512);
+        launch("linear_second", {count}, 128, a, tail, r, parts, n);
+        n /= 2;
+        sum = aggregate(parts, count);
+        sum = add(sum, next(u, v, m, r));
+    }
+    while (m > ImageTerms::terms) {
+        F r = sc.submit(sum);
+        sum = next(a, b, n, r);
+        sum = add(sum, next(u, v, m, r));
+    }
+    // The last within-page interpolation changes the position of the
+    // boundary. Recompute its round polynomial after restoring the pages.
+    auto within = build_eq_fp3(sc.r);
+    require(within.size() == page, "image fold dimension");
+    auto table = alloc<Pair>(f.count() + n + 1);
+    launch("evaluate_pages", {f.count()}, 256, images, upload(within.data(), page),
+           page_weights, block_weights, u, table);
+    check(cuMemcpyDtoD(table + f.count() * sizeof(Pair), a, n * sizeof(Pair)));
+    n += f.count();
+    if (n & 1) {
+        check(cuMemsetD8(table + n * sizeof(Pair), 0, sizeof(Pair)));
+        ++n;
+    }
+    auto send = [&](Round p) { return sc.submit(p); };
+    return finish_rounds(table, n, pair_sum(table, n, parts), send).x;
+}
+
 inline F linearRounds(System &sys, const Data &x, Messages &sc) {
+    if (sys.images.skip)
+        return image_rounds(sys, x, sc);
     auto &q = sys.q;
     int n = int(q.size());
     require(n % 2 == 0 && n >= 4 && x.n >= size_t(n), "linear length");
-    auto send = [&](Round p) { return sc.submit(p); };
-    // Keep the first 3 GiB resident through every round. Stream the
-    // remaining tiles via the vacated host coefficients. Each first fold
-    // consumes exactly two F values and writes one Pair at the same address.
     Frame frame;
-    constexpr int resident = 1 << 26, tile = 1 << 25;
-    int keep = std::min(2 * resident, n);
-    auto a = upload(q.data(), keep);
-    Round sum{};
-    F r{};
-    {
-        Frame temp;
-        auto b = upload(x.p, keep);
-        for (int pass = 0; pass < 2; pass++) {
-            for (int i = 0; i < n; i += tile) {
-                Frame chunk;
-                int s = std::min(tile, n - i), m = ceildiv(s, pass ? 512 : 256);
-                auto p = alloc<Round>(m);
-                auto u = i < keep ? a + i * sizeof(F) : upload(q.data() + i, s);
-                auto v = i < keep ? b + i * sizeof(i32) : upload(x.p + i, s);
-                if (pass) {
-                    launch("linear_second", {m}, 128, u, v, r, p, s);
-                    if (i >= keep)
-                        read(q.data() + i, u, s);
-                } else
-                    launch("linear_first", {m}, 128, u, v, p, s);
-                sum = add(sum, aggregate(p, m));
-            }
-            if (!pass) {
-                r = send(sum);
-                sum = {};
-            }
-        }
-    }
-    n /= 2;
-    while (n > resident) {
-        r = send(sum);
-        sum = {};
-        for (int i = 0; i < n; i += tile) {
-            Frame chunk;
-            int s = std::min(tile, n - i), m = ceildiv(s, 512);
-            auto p = alloc<Round>(m), out = alloc<Pair>(ceildiv(s, 2));
-            auto input = i < resident ? a + i * sizeof(Pair) : upload(q.data() + 2 * i, 2 * s);
-            launch("rv_next", {m}, 128, input, out, r, p, Cfg{u32(s)});
-            sum = add(sum, aggregate(p, m));
-            if (i / 2 < resident)
-                check(cuMemcpyDtoD(a + i / 2 * sizeof(Pair), out, ceildiv(s, 2) * sizeof(Pair)));
-            else
-                read(q.data() + i, out, 2 * ceildiv(s, 2));
-        }
-        n = ceildiv(n, 2);
-    }
+    auto a = upload(q.data(), n), b = upload(x.p, n);
     Weights().swap(q);
-    return finish_rounds(a, n, sum, send).x;
+    auto parts = alloc<Round>(ceildiv(n, 256));
+    launch("linear_first", {ceildiv(n, 256)}, 128, a, b, parts, n);
+    auto r = sc.submit(aggregate(parts, ceildiv(n, 256)));
+    launch("linear_second", {ceildiv(n, 512)}, 128, a, b, r, parts, n);
+    auto send = [&](Round p) { return sc.submit(p); };
+    return finish_rounds(a, n / 2, aggregate(parts, ceildiv(n, 512)), send).x;
 }
 struct Leaf {
     vector<Pair> lut;
@@ -100,11 +133,10 @@ struct Leaf {
     Pair sumcheck(const Shape &s, SharedBuf<u32> &v, Messages &sc, F gamma, bool) {
         int n = 1 << s.bits;
         auto send = [&](Round p) { return sc.submit(p); };
-        // Keep both passes on the card. At 2^27 rows the pair table
-        // uses 6 GiB. Reuse the last GiB for the packed input tile,
-        // then for the first folded tile. Padding is (0,-gamma).
+        // At 2^27 rows the pair table uses 6 GiB. Keep packed tiles
+        // small enough to coexist with the R36 images. Padding is (0,-gamma).
         Frame frame;
-        int tile = std::min(1 << 25, n);
+        int tile = std::min(1 << 23, n);
         auto a = alloc<Pair>(n), table = upload(lut.data(), lut.size());
         auto parts = alloc<Round>(tile / 512);
         Round sum{};
@@ -155,45 +187,97 @@ inline void reset_bits(const SharedBuf<u32> &w, const Fold &beta, Section z, Dat
                     planes[((std::abs(v) - 1) * 128 + 2 * k + (v < 0)) * 256 + i] |= 1ULL << j;
             }
     auto rows = alloc<u32>(w.n);
-    {
-        Frame temp;
-        launch("transpose_bits", {n / 32, 8}, 256, upload(w.p, w.n), rows, n);
-    }
-    auto dots = alloc<int>(size_t(n) * 128), p = alloc<int>(z.n);
+    // The column-major copy is dead after transposition. Reuse it
+    // for the dot products and the combined reset coefficients.
+    auto dots = SlotBuffers::columns(w);
+    launch("transpose_bits", {n / 32, 8}, 256, dots, rows, n);
+    auto p = dots + size_t(n) * 128 * sizeof(int);
     launch("reset_bin", {n / 128, 2}, 128, rows, upload(planes.data(), planes.size()), dots);
     launch("reset_combine", {z.n / 256}, 256, dots, p);
     read(x.p + z.off, p, z.n);
 }
 inline void reset_digits(const Data &x, const Fold &c, Section z, Data &out) {
     Frame frame;
-    auto a = upload(x.p, x.n), b = upload(c.c.p, c.c.n), p = alloc<int>(z.len());
+    auto a = SlotBuffers::digits(x, 0, x.n), b = upload(c.c.p, c.c.n), p = alloc<int>(z.len());
     for (int i = 0; i < z.n; i += 16384)
         launch("reset_x", {std::min(16384, z.n - i) / 128}, 128, a, b, p, z.n, int(c.f.size()), z.d, i);
     read(out.p + z.off, p, z.len());
 }
 
-inline void fraction_tree(vector<Pair> &tree, int size) {
+// Keep each layer and both interpolation buffers resident. The parent
+// table is never overwritten while its children are being opened.
+struct FractionTree {
     Frame frame;
-    auto a = upload(tree.data(), tree.size());
-    for (int m = size / 2; m; m /= 2)
-        launch("rv_fraction", {ceildiv(m, 128)}, 128, a, Cfg{u32(m)});
-    read(tree.data(), a, size);
-}
-inline Pair fraction_round(const vector<Pair> &v, const Weights &weights, F rho) {
-    int n = int(weights.size());
-    Frame frame;
-    Pair sum{};
-    vector<Pair> tmp(ceildiv(n, 128) * 4);
-    auto a = alloc<Pair>(tmp.size());
-    launch("slope", {ceildiv(n, 128)}, 128, upload(v.data(), 4 * n), upload(weights.data(), n), a, rho, n);
-    read(tmp.data(), a, tmp.size());
-    for (auto p : tmp)
-        sum = sum + p;
-    return sum;
-}
-inline void fraction_fold(vector<Pair> &v, int n, F r) {
-    Frame frame;
-    auto b = alloc<Pair>(2 * n);
-    launch("fold_pairs", {ceildiv(2 * n, 128)}, 128, upload(v.data(), 4 * n), b, r, n);
-    read(v.data(), b, 2 * n);
-}
+    int size;
+    Ptr nodes, src, dst, work, eq, next_eq;
+    // Once a layer of 2m children is active, the preceding 2m nodes
+    // will never be read again. Use that space for the first fold.
+    explicit FractionTree(int size) : size(size), nodes(alloc<Pair>(2 * size)), work(nodes) {}
+    Ptr leaves(int offset = 0) const { return nodes + (size + offset) * sizeof(Pair); }
+    Pair root() const {
+        for (int m = size / 2; m; m /= 2)
+            launch("rv_fraction", {ceildiv(m, 128)}, 128, nodes, Cfg{u32(m)});
+        return scalar<Pair>(nodes + sizeof(Pair));
+    }
+    void begin(int m) {
+        src = nodes + 2 * m * sizeof(Pair);
+        dst = work;
+    }
+    array<Pair, 2> children() const { return scalar<array<Pair, 2>>(src); }
+
+    // Pass only the sampled point as kernel parameters. Build the low and
+    // high equality factors on device, then take their tensor product.
+    static Ptr equality(span<const F> point) {
+        array<F, 30> coords{};
+        require(point.size() <= coords.size(), "equality dimension");
+        std::copy(point.begin(), point.end(), coords.begin());
+        int bits = int(point.size()), n = 1 << bits;
+        auto out = alloc<F>(n);
+        if (bits <= 8) {
+            launch("equality_factors", {1}, 256, out, coords, bits, bits);
+        } else {
+            int split = bits / 2, low = 1 << split, high = n / low;
+            auto factors = alloc<F>(low + high);
+            launch("equality_factors", {ceildiv(low + high, 128)}, 128, factors, coords, bits, split);
+            launch("rv_equal", {ceildiv(n, 128)}, 128, factors, factors + low * sizeof(F), out,
+                   Cfg{u32(n), u32(low)});
+        }
+        return out;
+    }
+    template <class Message>
+    static Message sum(Ptr p, int count) {
+        constexpr int fields = sizeof(Message) / sizeof(F);
+        while (count > 1) {
+            int m = std::min(256, ceildiv(count, 128));
+            auto out = alloc<Message>(m);
+            launch("fraction_sum", {m, fields}, 128, p, out, count, fields);
+            count = m;
+            p = out;
+        }
+        return scalar<Message>(p);
+    }
+    Pair round(int n, span<const F> point, F rho) const {
+        Frame temp;
+        int groups = ceildiv(n, 128);
+        auto parts = alloc<Pair>(groups * 4);
+        launch("slope", {groups}, 128, src, equality(point), parts, rho, n);
+        return sum<Pair>(parts, groups * 4);
+    }
+    void fold(int n, F r) {
+        launch("fold_pairs", {ceildiv(2 * n, 128)}, 128, src, dst, r, n);
+        std::swap(src, dst);
+    }
+    using Cubic = array<F, 4>;
+    Cubic cubic(int n, F rho) const {
+        Frame temp;
+        int groups = ceildiv(n, 128);
+        auto parts = alloc<Cubic>(groups * 4);
+        launch("fraction_cubic", {groups}, 128, src, eq, parts, rho, n);
+        return sum<Cubic>(parts, groups * 4);
+    }
+    void fold_private(int n, F r) {
+        launch("rv_gkr_fold", {ceildiv(n, 128)}, 128, src, eq, dst, next_eq, r, Cfg{u32(n)});
+        std::swap(src, dst);
+        std::swap(eq, next_eq);
+    }
+};

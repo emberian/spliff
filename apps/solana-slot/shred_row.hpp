@@ -21,6 +21,7 @@ inline void bind(const Claim &c, const Cones &cones, SampleFp3 &coins, F *row, W
         F weight;
     };
     vector<Pin> pins;
+    pins.reserve(32768 * stripes(c.count));
     for (int g = 0; g < stripes(c.count); ++g) {
         int base = g * stride;
         auto pin = [&](int pos, F weight) { pins.push_back({base + pos, weight}); };
