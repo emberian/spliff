@@ -11,7 +11,14 @@ router probabilities and nonlinear transitions to the fold is incomplete.
 Do not use these receipts as evidence that a model generated a response or as
 a zero-knowledge privacy guarantee. The two modes have different statements.
 
-## What was measured
+## Full-checkpoint run
+
+The [40-layer CPU run](../README.md#full-checkpoint-pm60-folded-vector-opening)
+uses the quantized tensor directory and the complete saved Q4ROWS01 projection
+stream. Its public files include a fresh model key and a masked opening.
+The public statement has the limits above.
+
+## Earlier layer 31 measurements
 
 The [packet](../results/qwen4_35b_packet/qwen4_35b_64tok.req) has 48 prompt
 tokens and 16 continuation tokens. The recorded continuation is
@@ -19,7 +26,7 @@ tokens and 16 continuation tokens. The recorded continuation is
 The existing Q4TEXT02 images use a different layout and key. A native model
 must be set up from the checkpoint.
 
-The full checkpoint and private trace were unavailable for the run. The
+The full checkpoint and private trace were unavailable for the earlier slice run. The
 **layer31** measurements use the complete layer 31 router, both W4 matrices
 and scales for all 256 experts from revision
 `c93e56b88723044caa5fb44d752795e41f7a0cc8`. Inputs are the 64 actual
@@ -120,8 +127,7 @@ Online reads need a seekable source. The full trace argument accepts either
 a Q4ROWS01 file or stdin. With the parent CPU dependencies installed
 (PyTorch, NumPy and Tokenizers), the following pipeline streams the forward
 pass without saving a trace or writing a quantized layout. The raw forward
-path also needs the pinned config and index. These full commands have not
-been exercised on a complete checkpoint.
+path also needs the pinned config and index. The direct raw-shard pipeline remains untested on a complete checkpoint.
 
 ```bash
 set -euo pipefail

@@ -63,7 +63,7 @@ impl Opening {
     }
 }
 
-struct OrderedRoot {
+pub(crate) struct OrderedRoot {
     key: Key,
     seed: [u8; 32],
     remaining: usize,
@@ -74,7 +74,11 @@ struct OrderedRoot {
 
 impl OrderedRoot {
     fn new(label: &str, blocks: usize) -> Self {
-        let n = blocks * 4 * C + BLIND;
+        Self::with_len(label, blocks * 4 * C + BLIND)
+    }
+
+    pub(crate) fn with_len(label: &str, n: usize) -> Self {
+        assert!(n >= BLIND && n.is_multiple_of(4 * crate::ntt::D));
         let mut hash = blake3::Hasher::new_derive_key("sparkprove/root-blocks/v3");
         hash.update(label.as_bytes());
         hash.update(&(n as u64).to_le_bytes());
@@ -88,7 +92,7 @@ impl OrderedRoot {
         }
     }
 
-    fn push(&mut self, mut digits: &[i64]) -> Result<()> {
+    pub(crate) fn push(&mut self, mut digits: &[i64]) -> Result<()> {
         self.remaining = self
             .remaining
             .checked_sub(digits.len())
@@ -142,7 +146,7 @@ impl OrderedRoot {
         self.pending.clear();
     }
 
-    fn finish(mut self) -> Result<Image> {
+    pub(crate) fn finish(mut self) -> Result<Image> {
         if self.remaining != 0 {
             return Err("short root preimage".into());
         }

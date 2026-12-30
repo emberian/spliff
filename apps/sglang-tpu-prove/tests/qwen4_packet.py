@@ -55,6 +55,22 @@ def generate(root):
     return weights
 
 
+def mutations(model, request, proof):
+    """The same 25 input changes as the Wasm packet test, in the same order."""
+    raw = proof.read_bytes()
+    for bad in (b"", raw[:-1], raw[:len(raw)//2], raw + b"\x00", raw + b"\xff"):
+        yield 2, bad
+    for i in range(16):
+        changed = bytearray(raw)
+        changed[(len(raw) - 1) * i // 15] ^= 1 << (i % 8)
+        yield 2, changed
+    for slot, source in [(1, request), (0, model)]:
+        for offset in ([12, 268] if slot else [68, 8]):
+            changed = bytearray(source.read_bytes())
+            changed[offset] ^= 1
+            yield slot, changed
+
+
 def exercise(binary, root):
     key = root / "opening"
     public = root / "packet"
@@ -83,14 +99,20 @@ def exercise(binary, root):
     # A valid packet for the reduced shape cannot prove the checkpoint.
     full = APP / "results/qwen4_35b_packet"
     run(binary, "verify-qwen4", full / MODEL, full / REQUEST, proof, accept=False)
+    # A masked Q4FOLD01 vector opening also cannot prove inference.
+    run(binary, "verify-qwen4", full / MODEL, full / REQUEST,
+        full / "pm60-fold/masked.spliff", accept=False)
     bad = root / "bad"
-    for i, (source, offset) in enumerate([(model, 68), (req, 12), (req, 268), (proof, -1)]):
-        raw = bytearray(source.read_bytes())
-        raw[offset] ^= 1
-        bad.write_bytes(raw)
+    count = 0
+    for slot, changed in mutations(model, req, proof):
+        bad.write_bytes(changed)
         triple = [model, req, proof]
-        triple[(0, 1, 1, 2)[i]] = bad
+        triple[slot] = bad
         run(binary, "verify-qwen4", *triple, accept=False)
+        count += 1
+    if count != 25:
+        raise AssertionError("incomplete native rejection probes")
+    stats["native"] = dict(probes=count, false_accepts=0)
     wrong = bytearray(req.read_bytes())
     wrong[-4] ^= 1
     bad.write_bytes(wrong)

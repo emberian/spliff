@@ -24,6 +24,7 @@ struct Fold {
     rng: Coins,
     count: usize,
     gpu: bool,
+    evaluations: Option<crate::qwen4_full::evaluations::Evaluations>,
 }
 
 impl Fold {
@@ -38,6 +39,7 @@ impl Fold {
             rng,
             count: 0,
             gpu,
+            evaluations: None,
         })
     }
 
@@ -47,6 +49,9 @@ impl Fold {
             return Err("wrong fold geometry".into());
         }
         let coins = Challenge::batch(&mut self.rng, n);
+        if let Some(e) = &mut self.evaluations {
+            e.batch(bits, &coins)?;
+        }
         for (image, coin) in images.iter().zip(&coins) {
             for (j, (a, &x)) in self.image.iter_mut().zip(image).enumerate() {
                 *a = red(*a + mul(coin.freq[j % D], x));
@@ -74,6 +79,9 @@ impl Fold {
         if self.gpu {
             self.data = backend::column_end(BLOCK_BITS, 48 * blocks as i64)?;
         }
+        if let Some(e) = self.evaluations {
+            e.finish(&self.data)?;
+        }
         self.data.append(&mut self.blind);
         let key = Key::new(KEY_LABEL, BLOCK_BITS + BLIND);
         if key.commit(&self.data) != self.image {
@@ -91,7 +99,16 @@ fn checked_root(key: &Path, file: &str, prefix: &[u8]) -> Result<Vec<u8>> {
     Ok(root)
 }
 
-pub fn audit(src: &Path, key: &Path, trace: &Path, request: &Path, joint: bool) -> Result<()> {
+#[derive(Clone, Copy, PartialEq)]
+pub enum Audit {
+    Fold,
+    Joint,
+    Bridge,
+}
+
+pub fn audit(src: &Path, key: &Path, trace: &Path, request: &Path, mode: Audit) -> Result<()> {
+    let joint = mode != Audit::Fold;
+    let bridge = mode == Audit::Bridge;
     let start = Instant::now();
     let parts = validate(src)?;
     let weights = checked_root(key, "qwen4_35b.model", &header(&parts))?;
@@ -102,8 +119,11 @@ pub fn audit(src: &Path, key: &Path, trace: &Path, request: &Path, joint: bool) 
     let g = prepare_verifier(&weights).ok_or("invalid model")?.geometry;
     let ids = parse_request(&request).ok_or("invalid request")?;
     super::choices::check_trace(trace, &g.trace, &ids)?;
+    crate::qwen4_full::replay::scores(src, trace, &g.trace)?;
     let mut tr = Tape::new(None, &weights, &request);
-    tr.seed(if joint {
+    tr.seed(if bridge {
+        "qwen4/text/private bitness evaluation fold/v1"
+    } else if joint {
         "qwen4/text/private joint reduction/v2"
     } else {
         "qwen4/text/private block fold/v2"
@@ -116,7 +136,21 @@ pub fn audit(src: &Path, key: &Path, trace: &Path, request: &Path, joint: bool) 
     } else {
         (None, "null".to_owned())
     };
+    let evaluations = if bridge {
+        let check = replay.as_ref().ok_or("missing bitness endpoints")?;
+        Some(crate::qwen4_full::evaluations::Evaluations::commit(
+            &mut tr,
+            &streams,
+            H / 8,
+            &check.sr,
+            &check.point,
+            check.remaining,
+        )?)
+    } else {
+        None
+    };
     let mut fold = Fold::new(tr.coins("sparse ring fold"), backend::bitness_enabled())?;
+    fold.evaluations = evaluations;
     for ((dir, files), (label, private, root)) in streams.into_iter().zip([
         (ROOT_LABEL, key, weights),
         (TRACE_LABEL, trace_key.as_path(), activations),
@@ -148,7 +182,7 @@ pub fn audit(src: &Path, key: &Path, trace: &Path, request: &Path, joint: bool) 
     }
     let blocks = (g.weight_columns() + g.trace_columns()) * BLOCKS_PER_COLUMN;
     fold.finish(blocks as usize)?;
-    println!("{{\"bitness\":{report},\"endpoints_replayed\":{joint},\"weight_columns\":{},\"trace_columns\":{},\"blocks\":{blocks},\"folded_data_rings\":{},\"blind_rings\":{},\"choices_replayed\":true,\"roots_checked\":2,\"image_matched\":true,\"ms\":{:.3}}}", g.weight_columns(), g.trace_columns(), BLOCK_BITS / D, BLIND / D, millis(start));
+    println!("{{\"bitness\":{report},\"endpoints_replayed\":{joint},\"weight_columns\":{},\"trace_columns\":{},\"blocks\":{blocks},\"folded_data_rings\":{},\"blind_rings\":{},\"choices_replayed\":true,\"roots_checked\":2,\"evaluation_root_replayed\":{bridge},\"image_matched\":true,\"ms\":{:.3}}}", g.weight_columns(), g.trace_columns(), BLOCK_BITS / D, BLIND / D, millis(start));
     Ok(())
 }
 

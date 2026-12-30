@@ -10,7 +10,36 @@ use crate::{
 
 type Row = [Wire; 2];
 
+// A layer contributes nine aligned rows per token. The matrix and
+// projection endpoints repeat across positions even though their gate
+// weights, recurrent inputs and the public winner may differ.
+pub const TILE: usize = 16;
+pub struct RightRows {
+    pub rows: Vec<[u32; TILE]>,
+    pub indices: Vec<usize>,
+}
+impl RightRows {
+    fn compile(c: &Cone) -> Self {
+        let mut index = std::collections::BTreeMap::new();
+        let mut rows = vec![];
+        assert_eq!(c.products.len() % TILE, 0);
+        let indices = c
+            .products
+            .chunks_exact(TILE)
+            .map(|chunk| {
+                let row = std::array::from_fn(|j| chunk[j].1);
+                *index.entry(row).or_insert_with(|| {
+                    rows.push(row);
+                    rows.len() - 1
+                })
+            })
+            .collect();
+        Self { rows, indices }
+    }
+}
+
 pub struct Circuit {
+    pub right: RightRows,
     pub cone: Cone,
     embeddings: [Row; V],
     inputs: Vec<usize>,
@@ -159,6 +188,7 @@ impl Circuit {
             c.winner(&scores, Some(winner), 17);
         }
         Ok(Self {
+            right: RightRows::compile(&c),
             cone: c,
             embeddings,
             inputs,
@@ -194,6 +224,15 @@ fn rebinding_moves_both_logits_and_preserves_slack_slots() {
         c.bind(&ids).unwrap();
         let direct = Circuit::build(&ids, None).unwrap();
         assert_eq!(c.cone.linear, direct.cone.linear);
+        assert!(c.right.rows.len() * 2 < c.right.indices.len());
+        for (src, &i) in direct
+            .cone
+            .products
+            .chunks_exact(TILE)
+            .zip(&c.right.indices)
+        {
+            assert_eq!(c.right.rows[i], std::array::from_fn(|j| src[j].1));
+        }
         for (a, b) in c.cone.gates.iter().zip(direct.cone.gates) {
             assert_eq!(a.constant, b.constant);
         }

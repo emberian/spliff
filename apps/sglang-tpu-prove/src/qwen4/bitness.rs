@@ -275,9 +275,11 @@ pub fn audit(src: &Path, model: &Path, request: &Path) -> Result<()> {
 // high equality factors and the two remaining dot products. All private
 // checks happen before discarding the trace and the root preimages.
 pub(super) struct Replay {
+    pub(super) sr: Vec<F>,
+    pub(super) point: Vec<F>,
     high: Factors,
     cpu: Option<Fold>,
-    remaining: Pair,
+    pub(super) remaining: Pair,
     offset: usize,
     bytes: usize,
 }
@@ -363,6 +365,8 @@ pub(super) fn check(tr: &mut Tape, streams: &[(&Path, &[Part])]) -> Result<(Repl
     }
     let fold = Fold::new(&sr, &low, gpu)?;
     let replay = Replay {
+        sr,
+        point: end.r,
         cpu: (!gpu).then_some(fold),
         high,
         remaining,
@@ -441,6 +445,8 @@ mod tests {
             let high = Factors::new(&expected.r[16..]);
             let last = high.at(n / WINDOW);
             let mut check = Replay {
+                sr: sr.clone(),
+                point: expected.r.clone(),
                 cpu: None,
                 high,
                 remaining: [

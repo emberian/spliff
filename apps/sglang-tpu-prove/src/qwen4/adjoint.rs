@@ -109,24 +109,52 @@ fn rows(p: &[F], start: u64, bits: usize, inner: &[F], outer: &[F], count: u32) 
     total
 }
 
-// One 16-bit indicator starts on either byte of a halfword.
-fn selector_weights(p: &[F], digit: &[F]) -> [[F; 2]; 2] {
-    let a = eq(&p[..4]);
-    let b = eq(digit);
-    std::array::from_fn(|byte| {
-        let mut v = [ZERO; 2];
-        for i in 0..16 {
-            let j = 8 * byte + i;
-            v[j / 16] += a[j % 16] * b[i];
+// The eight pairs of selectors occupy exactly 256 consecutive bits.
+// Contract their three rank coordinates and both four-bit expert axes
+// once for each possible starting byte, keeping the carry to the next
+// 256-bit word. The 64 token weights are shared by all 40 layers.
+fn selector_weights(p: &[F], point: &Points, base: u64) -> [[F; 2]; 40] {
+    let lo = eq(&p[..8]);
+    let hi = crate::freivalds_zk::Eq::new(&p[8..]);
+    let expert = [eq(&point.product[17..21]), eq(&point.product[13..17])];
+    let rank = eq(&point.factors[..3]);
+    let item = eq(&point.item[..3]);
+    let select = eq(&point.selection[..3]);
+    let mut table = [[[ZERO; 2]; 2]; 32];
+    for (r, &w) in rank.iter().enumerate() {
+        let weights = [w * item[r] * select[r], w];
+        for side in 0..2 {
+            for (j, &digit) in expert[side].iter().enumerate() {
+                let weight = weights[side] * digit;
+                for (shift, dst) in table.iter_mut().enumerate() {
+                    let pos = 8 * shift + 32 * r + 16 * side + j;
+                    dst[side][pos / 256] += lo[pos % 256] * weight;
+                }
+            }
         }
-        v
+    }
+    let tokens = eq(&point.factors[3..9]);
+    let item = eq(&point.item[3..9]);
+    let select = eq(&point.selection[3..9]);
+    let left: [F; 64] = std::array::from_fn(|j| tokens[j] * item[j] * select[j]);
+    std::array::from_fn(|layer| {
+        let mut sum = [ZERO; 2];
+        for j in 0..64 {
+            let byte = base + (64 * layer + j) as u64 * ROUTER_BYTES;
+            let start = (byte >> 5) as usize;
+            let (a, b) = (hi.at(start), hi.at(start + 1));
+            let [[x, y], [u, v]] = table[byte as usize % 32];
+            sum[0] += left[j] * (a * x + b * y);
+            sum[1] += tokens[j] * (a * u + b * v);
+        }
+        sum
     })
 }
 
 impl Points {
     pub fn contract(&self, g: &Geometry, p: &[F; 38]) -> ProjectionForms {
         let online = g.weight_columns() * COLUMN_BYTES * 8;
-        let choices = online + g.projection_bytes * 8;
+        let selectors = selector_weights(p, self, online / 8 + g.projection_bytes);
         let mut out = ProjectionForms {
             weights: ZERO,
             dense_inputs: ZERO,
@@ -141,16 +169,7 @@ impl Points {
         let groups = eq(&self.product[21..]);
         let routed = eq(&self.selection[9..]);
         let expert = &self.product[13..21];
-        let factors = eq(&self.factors[..9]);
         let factor_groups = eq(&self.factors[9..]);
-        let rows_sel = selector_weights(p, &expert[4..]);
-        let cols_sel = selector_weights(p, &expert[..4]);
-        // Halfword addresses are 34 bits. Split before narrowing on Wasm.
-        let mid = eq(&p[4..8]);
-        let upper = crate::freivalds_zk::Eq::new(&p[8..]);
-        let half = |k: u64| mid[(k & 15) as usize] * upper.at((k >> 4) as usize);
-        let t = eq(&self.item);
-        let rt = eq(&self.selection[..9]);
         let mut router = 0;
         for (i, m) in g.trace.projections.iter().enumerate() {
             let l = m.width.ilog2() as usize;
@@ -172,18 +191,9 @@ impl Points {
                 out.routed_inputs +=
                     routed[i] * input_scale * span(p, x, 8, false, &[width, &self.selection[..9]]);
                 out.routed_bias -= (routed[i] * input_scale).scale(128);
-                let start = choices + 8 * g.trace.routers[router / 2].choices;
-                let a = groups[i] * mix[i] * routed[i];
-                for j in 0..512 {
-                    let addr = start + (j / 8) as u64 * 8 * ROUTER_BYTES + (j % 8) as u64 * 32;
-                    let shift = (addr as usize % 16) / 8;
-                    let k = addr >> 4;
-                    let [u, v] = rows_sel[shift];
-                    let [x, y] = cols_sel[shift];
-                    let scale = factors[j] * factor_groups[i];
-                    out.rank_row += scale * a * t[j] * rt[j] * (u * half(k) + v * half(k + 1));
-                    out.rank_col += scale * (x * half(k + 1) + y * half(k + 2));
-                }
+                let [row, col] = selectors[router / 2];
+                out.rank_row += factor_groups[i] * groups[i] * mix[i] * routed[i] * row;
+                out.rank_col += factor_groups[i] * col;
                 router += 1;
             }
             let item_bits = if m.experts == 1 { 6 } else { 9 };

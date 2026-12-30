@@ -2,7 +2,7 @@
 //! SPINT4-3 verifier does not implement this graph. Keep the wire domains
 //! disjoint, including for weights with equal padded column counts.
 pub mod bitness;
-mod blocks;
+pub(crate) mod blocks;
 pub mod choice_reduction;
 pub mod choices;
 pub mod folding;
@@ -49,7 +49,7 @@ fn validate(src: &Path) -> Result<Vec<Part>> {
     Ok(parts)
 }
 
-fn scan(
+pub(crate) fn scan(
     src: &Path,
     parts: &[Part],
     column: usize,
@@ -84,7 +84,6 @@ fn scan(
 }
 
 pub fn setup(src: &Path, dest: &Path) -> Result<()> {
-    backend::require_gpu_commit()?;
     let parts = validate(src)?;
     let prefix = header(&parts);
     seal(src, dest, &parts, ROOT_LABEL, prefix)
@@ -119,19 +118,35 @@ fn trace_parts(src: &Path) -> Result<(Vec<Part>, Vec<u8>)> {
         });
     }
     let mut input = File::open(src.join("projections"))?;
-    for (at, expected) in expected.trace.headers {
-        input.seek(SeekFrom::Start(at))?;
+    for (at, expected) in &expected.trace.headers {
+        input.seek(SeekFrom::Start(*at))?;
         let mut got = vec![0; expected.len()];
         input.read_exact(&mut got)?;
-        if got != expected {
+        if got != *expected {
             return Err("projection record layout mismatch".into());
         }
     }
+    crate::qwen4_full::replay::inputs(&mut input, &expected.trace)?;
     Ok((parts, header))
 }
 
+pub fn check_wiring(src: &Path, trace: &Path, request: &Path) -> Result<()> {
+    let g = geometry(&validate(src)?);
+    let ids = qwen4_wasm_verify::parse_request(&fs::read(request)?).ok_or("request")?;
+    trace_parts(trace)?;
+    choices::check_trace(trace, &g.trace, &ids)?;
+    crate::qwen4_full::replay::scores(src, trace, &g.trace)?;
+    let edges = crate::qwen4_full::wiring::copies(&g.trace);
+    let inputs: usize = edges
+        .iter()
+        .map(|e| e.source.width as usize * 64 * e.ranks)
+        .sum();
+    println!("{{\"input_bytes_checked\":{inputs},\"scale_copies_checked\":{},\"scores_checked\":{},\"proof\":null}}",
+        edges.len() * 64, 16 * crate::q4_choice_template::VOCAB);
+    Ok(())
+}
+
 pub fn commit_trace(src: &Path, dest: &Path) -> Result<()> {
-    backend::require_gpu_commit()?;
     let (parts, prefix) = trace_parts(src)?;
     seal(src, dest, &parts, TRACE_LABEL, prefix)
 }

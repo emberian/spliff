@@ -105,7 +105,7 @@ pub fn prove(dir: &Path, key: &Path, req: &str, dest: &Path) -> Result<()> {
     };
     let mut tr = Tape::new(None, &model, &request);
     let _order = PlaneOrder::enter();
-    q4_proof::run(&mut tr, &circuit.cone, image, Some(witness))?;
+    q4_proof::run(&mut tr, &circuit, image, Some(witness))?;
     let prove_ms = millis(start);
     verify(&model, &request, tr.bytes.clone())?;
     let n = save(dest, &tr.bytes)?;
@@ -120,6 +120,6 @@ pub fn verify(model: &[u8], request: &[u8], proof: Vec<u8>) -> Result<()> {
     circuit.bind(&ids)?;
     let mut tr = Tape::new(Some(proof), model, request);
     let _order = PlaneOrder::enter();
-    q4_proof::run(&mut tr, &circuit.cone, image, None)?;
+    q4_proof::run(&mut tr, &circuit, image, None)?;
     Ok(())
 }

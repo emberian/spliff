@@ -38,6 +38,7 @@ mod routed;
 mod verifier;
 mod backend;
 mod qwen4;
+mod qwen4_full;
 #[path = "qwen4/circuit.rs"]
 mod q4_circuit;
 #[path = "qwen4/proof.rs"]
@@ -237,15 +238,17 @@ fn cli() -> Result<()> {
         "SHAPE is small, matched, or layers,d,heads,groups,experts,top_k,vocab\n",
         "sglang_tpu_prove [--constant-time-zk] setup SHAPE {random|INT4_FILE} NEW_DIR\n",
         "sglang_tpu_prove qwen4-check-choices [PRIVATE_WITNESS] < PRIVATE_SCORES\n",
-        "sglang_tpu_prove qwen4-commit-trace PRIVATE_TRACE NEW_KEY_DIR\n",
+        "sglang_tpu_prove qwen4-commit-trace [--cpu] PRIVATE_TRACE NEW_KEY_DIR\n",
+        "sglang_tpu_prove qwen4-check-bridge PRIVATE_TENSORS KEY_DIR PRIVATE_TRACE REQUEST\n",
         "sglang_tpu_prove qwen4-check-reduction PRIVATE_TENSORS KEY_DIR PRIVATE_TRACE REQUEST\n",
         "sglang_tpu_prove qwen4-check-choice-reduction MODEL PRIVATE_TRACE REQUEST\n",
         "sglang_tpu_prove qwen4-check-products PRIVATE_TENSORS KEY_DIR PRIVATE_TRACE REQUEST\n",
+        "sglang_tpu_prove qwen4-check-wiring PRIVATE_TENSORS PRIVATE_TRACE REQUEST\n",
         "sglang_tpu_prove qwen4-check-fold PRIVATE_TENSORS KEY_DIR PRIVATE_TRACE REQUEST\n",
         "sglang_tpu_prove qwen4-check-bitness PRIVATE_TENSORS MODEL REQUEST\n",
         "sglang_tpu_prove qwen4-layout [--trace]\n",
-        "sglang_tpu_prove qwen4-components MODEL REQUEST\n",
-        "sglang_tpu_prove qwen4-commit PRIVATE_TENSORS NEW_KEY_DIR\n",
+        "sglang_tpu_prove qwen4-components MODEL REQUEST [--wiring]\n",
+        "sglang_tpu_prove qwen4-commit [--cpu] PRIVATE_TENSORS NEW_KEY_DIR\n",
         "sglang_tpu_prove qwen4-check-opening PRIVATE_TENSORS KEY_DIR\n",
         "sglang_tpu_prove [--constant-time-zk] prove KEY_DIR PROMPT_CSV STEPS NEW_DIR\n",
         "sglang_tpu_prove verify MODEL REQUEST PROOF\n",
@@ -257,8 +260,27 @@ fn cli() -> Result<()> {
         Some("qwen4-check-choices") if args.len() == 1 || args.len() == 2 => {
             qwen4::choices::audit(std::io::stdin().lock(), args.get(1).map(Path::new))?
         }
-        Some("qwen4-commit-trace") if args.len() == 3 && !constant_time_zk => {
-            qwen4::commit_trace(Path::new(&args[1]), Path::new(&args[2]))?
+        Some("qwen4-check-wiring") if args.len() == 4 && !constant_time_zk => {
+            qwen4::check_wiring(Path::new(&args[1]), Path::new(&args[2]), Path::new(&args[3]))?
+        }
+        Some("qwen4-commit-trace" | "qwen4-commit")
+            if !constant_time_zk && (args.len() == 3 || args.len() == 4 && args[1] == "--cpu") =>
+        {
+            let offset = args.len() - 2;
+            if offset == 2 {
+                if std::env::var_os("SPLIFF_KERNEL_SERVICE").is_some() {
+                    return Err("--cpu requires SPLIFF_KERNEL_SERVICE to be unset".into());
+                }
+            } else {
+                backend::require_gpu_commit()?;
+            }
+            let src = Path::new(&args[offset]);
+            let dest = Path::new(&args[offset + 1]);
+            if args[0] == "qwen4-commit-trace" {
+                qwen4::commit_trace(src, dest)?
+            } else {
+                qwen4::setup(src, dest)?
+            }
         }
         Some("qwen4-check-choice-reduction") if args.len() == 4 && !constant_time_zk => {
             qwen4::choice_reduction::audit(
@@ -275,7 +297,7 @@ fn cli() -> Result<()> {
                 Path::new(&args[4]),
             )?
         }
-        Some("qwen4-check-fold" | "qwen4-check-reduction")
+        Some("qwen4-check-fold" | "qwen4-check-reduction" | "qwen4-check-bridge")
             if args.len() == 5 && !constant_time_zk =>
         {
             qwen4::folding::audit(
@@ -283,7 +305,11 @@ fn cli() -> Result<()> {
                 Path::new(&args[2]),
                 Path::new(&args[3]),
                 Path::new(&args[4]),
-                args[0] == "qwen4-check-reduction",
+                match args[0].as_str() {
+                    "qwen4-check-fold" => qwen4::folding::Audit::Fold,
+                    "qwen4-check-bridge" => qwen4::folding::Audit::Bridge,
+                    _ => qwen4::folding::Audit::Joint,
+                },
             )?
         }
         Some("qwen4-check-bitness") if args.len() == 4 && !constant_time_zk => {
@@ -293,12 +319,34 @@ fn cli() -> Result<()> {
                 Path::new(&args[3]),
             )?
         }
-        Some("qwen4-components") if args.len() == 3 => {
+        Some("qwen4-components")
+            if args.len() == 3 || args.len() == 4 && args[3] == "--wiring" =>
+        {
             let prepared = qwen4_wasm_verify::prepare_verifier(&read_file(&args[1], 14404)?)
                 .filter(|m| m.shared)
                 .ok_or("invalid Q4TEXT02 model")?;
-            let ids = qwen4_wasm_verify::parse_request(&read_file(&args[2], 272)?)
-                .ok_or("invalid request")?;
+            let request = read_file(&args[2], 272)?;
+            let ids = qwen4_wasm_verify::parse_request(&request).ok_or("invalid request")?;
+            if args.len() == 4 {
+                let run = || qwen4_full::wiring::component(&prepared.geometry, &request);
+                let expected = run();
+                let mut times = Vec::new();
+                for i in 0..41 {
+                    let start = Instant::now();
+                    let got = std::hint::black_box(run());
+                    let elapsed = millis(start);
+                    if got != expected {
+                        return Err("inconsistent input transpose".into());
+                    }
+                    if i >= 10 {
+                        times.push(elapsed);
+                    }
+                }
+                times.sort_by(f64::total_cmp);
+                println!("{{\"digest\":\"{}\",\"wiring_median_ms\":{:.4},\"samples\":31}}",
+                    blake3::Hash::from(expected), times[15]);
+                return Ok(());
+            }
             let router = q4_choice_template::template();
             let digest = q4_adjoint::component_digest(&prepared.geometry, &router, &ids);
             println!("{}", blake3::Hash::from(digest));
@@ -324,9 +372,6 @@ fn cli() -> Result<()> {
             qwen4::packet::verify(&model, &request, proof)?;
             println!("ACCEPT layers=2 cpu_wall_ms={:.3}", millis(start));
             return Ok(());
-        }
-        Some("qwen4-commit") if args.len() == 3 && !constant_time_zk => {
-            qwen4::setup(Path::new(&args[1]), Path::new(&args[2]))?
         }
         Some("qwen4-check-opening") if args.len() == 3 && !constant_time_zk => {
             qwen4::check_opening(Path::new(&args[1]), Path::new(&args[2]))?

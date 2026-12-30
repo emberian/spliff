@@ -10,6 +10,7 @@ use crate::{
     outer::{self, cm_digits, digits, Batch, Form, GramBin1Extra, LinearMask, Root, RADIX},
     positive_cone::Cone,
     protocol::{self, Blinds, Mix},
+    q4_circuit::{Circuit, TILE},
     sumcheck::{self as sc, Rounds},
     terminal,
     transcript::{Check, Coins, Tape},
@@ -72,8 +73,11 @@ pub fn prepare(c: &Cone) -> Check<()> {
         }
         let (key, label, h, k) = outer::hop_shape(len, hop);
         folded = h + BLIND;
-        Key::verifier(key, folded);
+        let fold_key = Key::verifier(key, folded);
         len = root(label, mask(4 * C * k, h * k)) + root(EVALUATIONS, k * 12 * D) + 2 * folded;
+        if hop == 4 || (hop == 3 && !outer::extra_folds(len)) {
+            fold_key.a.columns();
+        }
         count += 2;
     }
     crate::cap::prepare(count, len, folded)
@@ -136,8 +140,18 @@ fn quadratic(
 
 // A cell is an unsigned little-endian span minus its public bias. Gather
 // all uses before expanding (prover) or contracting (verifier) that span.
-fn circuit_form(form: &mut Form, c: &Cone, gates: &[F], r: &[F], mix: &Mix, linear: F) {
+fn circuit_form(
+    form: &mut Form,
+    circuit: &Circuit,
+    gates: &[F],
+    point: &[F],
+    mix: &Mix,
+    linear: F,
+) {
+    let c = &circuit.cone;
     let mut cells = vec![ZERO; c.cells.len()];
+    let lo = eq(&point[..log(TILE)]);
+    let hi = eq(&point[log(TILE)..]);
     let (mut i, mut j) = (0, 0);
     for (gate, &weight) in c.gates.iter().zip(gates) {
         let w = linear * weight;
@@ -146,25 +160,59 @@ fn circuit_form(form: &mut Form, c: &Cone, gates: &[F], r: &[F], mix: &Mix, line
             cells[x as usize] += w.times(k.into());
         }
         i = gate.linear as usize;
+        let end = gate.products as usize;
+        if j == end {
+            continue;
+        }
         let a = mix.a * weight;
-        while j < gate.products as usize {
-            let (x, y, k) = c.products[j];
-            cells[x as usize] += (a * r[j]).times(k.into());
-            cells[y as usize] += mix.b * r[j];
-            j += 1;
+        while j < end {
+            let factor = a * hi[j / TILE];
+            let stop = end.min((j / TILE + 1) * TILE);
+            for &(x, _, k) in &c.products[j..stop] {
+                cells[x as usize] += (factor * lo[j % TILE]).times(k.into());
+                j += 1;
+            }
         }
     }
+    // Contract the high coordinates across positions before touching the
+    // repeated right endpoints. Rebinding changes only the linear equations.
+    let mut factors = vec![ZERO; circuit.right.rows.len()];
+    for (&id, &h) in circuit.right.indices.iter().zip(&hi) {
+        factors[id] += h;
+    }
+    for (row, h) in circuit.right.rows.iter().zip(factors) {
+        let b = mix.b * h;
+        for (&y, &l) in row.iter().zip(&lo) {
+            cells[y as usize] += b * l;
+        }
+    }
+    let mut column = 0;
+    let mut sum = ZERO;
     for (cell, mut a) in c.cells.iter().zip(cells) {
         form.v += a.times(cell.bias.into());
         let (start, len) = (cell.start as usize, cell.bits as usize);
         if let Some(p) = form.point.as_mut() {
-            p.total += a * p.span(start, len);
+            let col = start / protocol::BIN1_BLOCK;
+            let row = start % protocol::BIN1_BLOCK;
+            if col != column {
+                p.total += sum * p.cols[column];
+                column = col;
+                sum = ZERO;
+            }
+            if row + len <= protocol::BIN1_BLOCK {
+                sum += a * p.window(row, len);
+            } else {
+                p.total += a * p.span(start, len);
+            }
         } else {
             for dst in &mut form.t[start..start + len] {
                 *dst += a;
                 a += a;
             }
         }
+    }
+    if let Some(p) = form.point.as_mut() {
+        p.total += sum * p.cols[column];
     }
 }
 
@@ -190,7 +238,7 @@ fn bit_forms(
         use crate::verifier::bin1_verifier_dot;
         p.total += gb.linear
             * blocks
-            * sc::dot(&gb.jc, &p.cols[..s.k])
+            * sc::dot(&gb.jc, &eq(&p.r[log(H)..])[..s.k])
             * bin1_verifier_dot(seed, J, &gb.jy, &rows);
     } else {
         let a = eq(br);
@@ -211,7 +259,14 @@ fn bit_forms(
 
 fn gram_form(form: &mut Form, extra: &mut Form, s: &Shape, r: &[F], mix: &Mix, gb: &GramBin1Extra) {
     let height = s.n / 64;
-    let values = &r[s.products - 2 - height..s.products - 2];
+    let start = s.products - 2 - height;
+    // Only this suffix belongs to Gram. Do not materialize the product
+    // equality polynomial over the padded domain.
+    let low = eq(&r[..8]);
+    let high = eq(&r[8..]);
+    let values: Vec<_> = (start..start + height)
+        .map(|i| low[i % 256] * high[i / 256])
+        .collect();
     let projected = form.point.as_ref().map(|p| {
         let low = eq(&p.r[..10]);
         let row: Vec<_> = values
@@ -232,7 +287,7 @@ fn gram_form(form: &mut Form, extra: &mut Form, s: &Shape, r: &[F], mix: &Mix, g
                 p.total += high[at + k] * (a * row[k] + b);
             }
         } else {
-            for (dst, &x) in form.t[i * height..(i + 1) * height].iter_mut().zip(values) {
+            for (dst, &x) in form.t[i * height..(i + 1) * height].iter_mut().zip(&values) {
                 *dst += a * x + b;
             }
             for j in 0..64 {
@@ -253,7 +308,13 @@ pub struct Witness {
     pub root_digits: Vec<i64>,
 }
 
-pub fn run(tr: &mut Tape, c: &Cone, image: Vec<u64>, witness: Option<Witness>) -> Check<()> {
+pub fn run(
+    tr: &mut Tape,
+    circuit: &Circuit,
+    image: Vec<u64>,
+    witness: Option<Witness>,
+) -> Check<()> {
+    let c = &circuit.cone;
     tr.seed("qwen4/text/two-layer-integer/v2");
     let s = Shape::new(c);
     let mut weights = Root::public(ROOT_LABEL, 4 * C, image);
@@ -329,12 +390,11 @@ pub fn run(tr: &mut Tape, c: &Cone, image: Vec<u64>, witness: Option<Witness>) -
     extra.v -= linear * claim;
     let mut form = Form::empty(if tr.is_proving() { s.n } else { 0 });
     if !tr.is_proving() {
-        form.point = Some(Point::read(tr, s.n, H, 1)?);
+        form.point = Some(Point::read(tr, s.n, protocol::BIN1_BLOCK, 1)?);
     }
-    let r = eq(&end.r);
-    circuit_form(&mut form, c, &gates, &r, &mix, linear);
+    circuit_form(&mut form, circuit, &gates, &end.r, &mix, linear);
     bit_forms(&mut form, &s, &sr, &bit_end.r, &bit, &seed, &j, &gb);
-    gram_form(&mut form, &mut extra, &s, &r, &mix, &gb);
+    gram_form(&mut form, &mut extra, &s, &end.r, &mix, &gb);
     extra.gram_bin1 = Some(gb);
     let batch = Batch {
         key,

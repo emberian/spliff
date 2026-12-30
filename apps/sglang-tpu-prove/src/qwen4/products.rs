@@ -229,6 +229,7 @@ pub fn audit(src: &Path, key: &Path, trace: &Path, request: &Path) -> Result<()>
     let q = fs::read(request)?;
     let ids = parse_request(&q).ok_or("request")?;
     super::choices::check_trace(trace, &g.trace, &ids)?;
+    crate::qwen4_full::replay::scores(src, trace, &g.trace)?;
     let mut tr = Tape::new(None, &public, &q);
     tr.seed("qwen4/text/private product reductions/v3");
     tr.raw(&mut root)?;

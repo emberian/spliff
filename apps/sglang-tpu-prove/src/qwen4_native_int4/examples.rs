@@ -26,3 +26,28 @@ fn public_examples_are_scoped_to_their_key_and_request() {
     assert!(!other.check(REQ, Some(SCHEDULE), PUBLIC));
     assert!(!other.check(REQ, None, MASKED));
 }
+
+#[test]
+fn masked_full_trace_fold_is_scoped_to_its_model_and_request() {
+    const KEY: &[u8] = include_bytes!("../../results/qwen4_35b_packet/pm60-fold/model.pub");
+    const OPENING: &[u8] = include_bytes!("../../results/qwen4_35b_packet/pm60-fold/masked.spliff");
+    let v = Verifier::new(Model::parse(KEY).unwrap());
+    assert_eq!(v.model.scope.layers(), 40);
+    assert_eq!(&OPENING[..8], b"Q4FOLD01");
+    assert!(v.check(REQ, None, OPENING));
+    assert!(!v.check(REQ, None, MASKED));
+    assert!(!Verifier::new(Model::parse(MODEL).unwrap()).check(REQ, None, OPENING));
+    let mut changed = OPENING.to_vec();
+    for byte in crate::terminal::PROBES {
+        changed[byte] ^= 1;
+        assert!(!v.check(REQ, None, &changed));
+        changed[byte] ^= 1;
+    }
+    assert!(!v.check(REQ, None, &OPENING[..OPENING.len() - 1]));
+    let mut req = REQ.to_vec();
+    req[12] ^= 1;
+    assert!(!v.check(&req, None, OPENING));
+    req[12] ^= 1;
+    req[268] ^= 1;
+    assert!(!v.check(&req, None, OPENING));
+}

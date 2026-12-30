@@ -1,4 +1,4 @@
-"""Prepare the pinned text checkpoint on a Linux CUDA machine, in bounded ranges."""
+"""Prepare the pinned text checkpoint on Linux, in bounded ranges."""
 
 import argparse
 from collections import deque
@@ -90,6 +90,14 @@ def inventory(config, index):
 
 def read_range(shard, start, stop):
     gpu()
+    return text_range(shard, start, stop)
+
+
+def text_range(shard, start, stop):
+    if sys.platform != "linux":
+        raise RuntimeError("text shard preparation requires Linux")
+    if not re.fullmatch(r"model-[0-9]{5}-of-00033\.safetensors", shard):
+        raise ValueError("invalid checkpoint shard")
     if not 0 <= start < stop <= start + WINDOW:
         raise ValueError("range outside window")
     last = stop - 1
@@ -152,7 +160,7 @@ def quantize(rows, bits):
     return q, scale
 
 
-def store(root, key, info, data, first, manifest):
+def store(root, key, info, data, first, manifest, cpu=False):
     import torch
     name = key.removeprefix(BASE)
     dtype = {"BF16": torch.bfloat16, "F16": torch.float16, "F32": torch.float32,
@@ -165,7 +173,7 @@ def store(root, key, info, data, first, manifest):
         bits = 0
         values = rows.long() if not rows.is_floating_point() else rows.float()
     else:
-        values, scale = quantize(rows.cuda().float(), bits)
+        values, scale = quantize((rows if cpu else rows.cuda()).float(), bits)
         with (root / (name + ".scale")).open(mode) as f:
             scale.cpu().numpy().tofile(f)
     with (root / name).open(mode) as f:
@@ -173,17 +181,18 @@ def store(root, key, info, data, first, manifest):
     manifest[name] = dict(shape=shape, bits=bits, dtype=info["dtype"])
 
 
-def fetch_shard(root, file, names, pool):
+def fetch_shard(root, file, names, pool, cpu=False):
+    read = text_range if cpu else read_range
     manifest = {}
-    size, = struct.unpack("<Q", read_range(file, 0, 8))
-    header = json.loads(read_range(file, 8, size + 8))
+    size, = struct.unpack("<Q", read(file, 0, 8))
+    header = json.loads(read(file, 8, size + 8))
     chunks = iter(plan(header, names))
     pending = deque()
     fetched = 0
     while True:
         while len(pending) < 6 and (batch := next(chunks, None)):
             start, end = batch[0][0], batch[-1][1]
-            pending.append((batch, pool.submit(read_range, file, size + 8 + start, size + 8 + end)))
+            pending.append((batch, pool.submit(read, file, size + 8 + start, size + 8 + end)))
         if not pending:
             break
         batch, future = pending.popleft()
@@ -192,16 +201,23 @@ def fetch_shard(root, file, names, pool):
         for start, stop, key in batch:
             info = header[key]
             with DEVICE_SLOTS:
-                store(root, key, info, view[start-base:stop-base], start == info["data_offsets"][0], manifest)
+                store(root, key, info, view[start-base:stop-base], start == info["data_offsets"][0], manifest, cpu)
             fetched += stop - start
         del view, future
     return fetched, manifest
 
 
-def prepare(root):
-    chip = gpu()
+def prepare(root, cpu=False):
+    if cpu:
+        import torch
+        if sys.platform != "linux":
+            raise RuntimeError("CPU preparation requires Linux")
+        torch.set_num_threads(1)  # shard parallelism already supplies the workers
+        chip = "cpu"
+    else:
+        chip = gpu()
     started = time.monotonic()
-    root.mkdir(parents=True, exist_ok=True)
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
     (root / "manifest.json").unlink(missing_ok=True)
     files = inventory(json.loads(metadata(CONFIG)), json.loads(metadata(INDEX)))
     metadata(REFERENCE)  # Require the reviewed source revision on the accelerator host too.
@@ -212,7 +228,7 @@ def prepare(root):
     # order while other shards continue independently. At most 72 windows
     # (4.5 GiB of response bodies) are queued across all shard workers.
     with ThreadPoolExecutor(max_workers=RANGE_WORKERS) as pool, ThreadPoolExecutor(max_workers=SHARD_WORKERS) as workers:
-        pending = {workers.submit(fetch_shard, root, file, names, pool): file
+        pending = {workers.submit(fetch_shard, root, file, names, pool, cpu): file
                    for file, names in sorted(files.items(), reverse=True)}
         for future in as_completed(pending):
             file = pending[future]
@@ -234,4 +250,6 @@ def prepare(root):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("private_dir", type=Path)
-    prepare(parser.parse_args().private_dir)
+    parser.add_argument("--cpu", action="store_true", help="quantize on the Linux host")
+    args = parser.parse_args()
+    prepare(args.private_dir, args.cpu)

@@ -27,3 +27,8 @@ rayon = "1.12"
 crypto-bigint = "0.5.5"
 num-bigint = "0.4"
 subtle = "2.6"
+
+# Use the Linux host ABI with Spark's unmodified public transcript.
+[[example]]
+name = "spark_verify"
+path = "../sparkprove-zkml/src/verify_linux.rs"

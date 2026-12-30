@@ -73,7 +73,7 @@ if (option !== '--components') {
     }
     samples.sort((a,b) => a-b);
     console.log(JSON.stringify({layers, proof_bytes:proof.length, prepare_ms:prepare,
-                                median_ms:samples[15], samples:samples.length}));
+                                median_ms:samples[15], min_ms:samples[0], max_ms:samples.at(-1), samples:samples.length}));
   }
   process.exit(0);
 }

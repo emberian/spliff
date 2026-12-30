@@ -26,7 +26,7 @@ fn order(x: f32) -> Result<u32> {
 }
 
 // Evaluate the actual equations locally. This does not construct a transcript.
-fn check(c: &Cone) -> Result<()> {
+pub(crate) fn check(c: &Cone) -> Result<()> {
     let read = |i: u32| i64::from(c.values[i as usize]);
     let (mut linear, mut products) = (0, 0);
     for (cell, &x) in c.cells.iter().zip(&c.values) {

@@ -39,10 +39,18 @@ class Checkpoint:
     trace = None
     challenge_key = None
 
-    def __init__(self, root):
-        gpu()
-        from qwen4_experts import grouped_mm
-        self.grouped_mm = grouped_mm
+    def __init__(self, root, cpu=False):
+        self.cpu = cpu
+        if cpu:
+            if sys.platform != "linux":
+                raise RuntimeError("CPU replay requires Linux")
+            self.grouped_mm = grouped_cpu
+            device = "cpu"
+        else:
+            gpu()
+            from qwen4_experts import grouped_mm
+            self.grouped_mm = grouped_mm
+            device = "cuda"
         self.meta = json.loads((root / "manifest.json").read_text())
         tensors = self.meta["tensors"]
         if (self.meta["repo"], self.meta["revision"], self.meta["transformers"], len(tensors)) != (
@@ -58,17 +66,17 @@ class Checkpoint:
         # Reserve space for the dense weights, two independent audits and
         # scratch buffers. Stream any remaining expert matrices on demand.
         self.expert_cache_bytes = 0
-        cache_limit = max(0, torch.cuda.mem_get_info()[0] - (8 << 30))
+        cache_limit = 0 if cpu else max(0, torch.cuda.mem_get_info()[0] - (8 << 30))
         for name, desc in tensors.items():
             shape, bits = desc["shape"], desc["bits"]
             if bits == 0:
                 dtype = torch.long if desc["dtype"].startswith("I") else torch.float32
-                self.weights[name] = mapped(root / name, shape, dtype).cuda()
+                self.weights[name] = mapped(root / name, shape, dtype).to(device)
                 continue
             packed = (*shape[:-1], shape[-1] // (2 if bits == 4 else 1))
             weight = mapped(root / name, packed, torch.int8)
             scale = mapped(root / (name + ".scale"), shape[:-1], torch.float32)
-            if name.startswith(SHARD):
+            if cpu or name.startswith(SHARD):
                 self.weights[name], self.scales[name] = weight, scale
                 continue
             if bits == 4:
@@ -87,7 +95,7 @@ class Checkpoint:
     def get(self, name):
         self.used.add(name)
         weight, scale = self.weights[name], self.scales.get(name)
-        if weight.device.type == "cpu" and ".mlp.experts." in name:
+        if not self.cpu and weight.device.type == "cpu" and ".mlp.experts." in name:
             return weight.cuda(), scale.cuda()
         return weight, scale
 
@@ -131,11 +139,27 @@ class Checkpoint:
                 local = indices[use] - self.boundaries[i]
                 data = q[local]
                 values[use] = unpack(data).float() * s[local, None]
-        return values.view(len(ids), 2048).cuda()
+        return values.view(len(ids), 2048).to(ids.device)
 
 
 def unpack(data):
     return torch.stack(((data << 4) >> 4, data >> 4), -1).flatten(-2)
+
+
+def grouped_cpu(x, packed, offsets, tokens):
+    """Run only the occupied intervals. Unpack one expert at a time."""
+    n, rows, half = packed.shape
+    edges = offsets.tolist()
+    if (len(edges) != n + 1 or edges[0] != 0 or edges[-1] != len(x)
+            or x.shape[1] != 2 * half or x.dtype != torch.int8 or packed.dtype != torch.int8):
+        raise ValueError("invalid grouped product")
+    out = torch.empty((len(x), rows), dtype=torch.int32)
+    for e, (a, b) in enumerate(zip(edges, edges[1:])):
+        if not 0 <= b - a <= tokens:
+            raise ValueError("invalid expert interval")
+        if b != a:
+            out[a:b] = torch._int_mm(x[a:b].contiguous(), unpack(packed[e]).T)
+    return out
 
 
 def dense_input_rings(q):

@@ -64,10 +64,10 @@ fn cached_matrix(
     seed: [u8; 32],
     n: usize,
     expand: fn(&[u8; 32], usize) -> Vec<u64>,
-) -> std::sync::Arc<Vec<u64>> {
+) -> std::sync::Arc<simd::Matrix> {
     use std::{cell::RefCell, collections::BTreeMap, sync::Arc};
     thread_local! {
-        static CACHE: RefCell<BTreeMap<[u8;32], Arc<Vec<u64>>>> = RefCell::default();
+        static CACHE: RefCell<BTreeMap<[u8;32], Arc<simd::Matrix>>> = RefCell::default();
     }
     CACHE.with_borrow_mut(|cache| {
         cache
@@ -257,7 +257,7 @@ mod abi {
                 return false;
             }
             let mut tr = transcript::Tape::new(Some(proof.to_vec()), &self.model, q);
-            q4_proof::run(&mut tr, &self.circuit.cone, self.image.clone(), None).is_ok()
+            q4_proof::run(&mut tr, &self.circuit, self.image.clone(), None).is_ok()
         }
     }
     const _: () = assert!(q4_proof::MAX_PROOF + REQUEST <= MASKS + COEFFS * 8);
@@ -320,17 +320,29 @@ mod abi {
     }
     #[no_mangle]
     pub extern "C" fn transpose_component(n: usize) -> bool {
+        component(n, false)
+    }
+    #[no_mangle]
+    pub extern "C" fn wiring_component(n: usize) -> bool {
+        component(n, true)
+    }
+    fn component(n: usize, wiring: bool) -> bool {
         if n != REQUEST {
             return false;
         }
-        let Some(ids) = parse_request(&bytes(n)) else {
+        let request = bytes(n);
+        let Some(ids) = parse_request(&request) else {
             return false;
         };
         MODEL_ROOT.with_borrow(|m| {
             let Some(m) = m.as_ref().filter(|m| m.shared) else {
                 return false;
             };
-            let digest = q4_adjoint::component_digest(&m.geometry, &m.router, &ids);
+            let digest = if wiring {
+                qwen4_full::wiring::component(&m.geometry, &request)
+            } else {
+                q4_adjoint::component_digest(&m.geometry, &m.router, &ids)
+            };
             DATA.with_borrow_mut(|data| {
                 for (word, bytes) in data.iter_mut().zip(digest.chunks_exact(8)) {
                     *word = u64::from_le_bytes(bytes.try_into().unwrap());
@@ -442,3 +454,6 @@ mod q4_choice_template;
 #[cfg(target_arch = "wasm32")]
 #[path = "qwen4/choice_adjoint.rs"]
 mod q4_choice_adjoint;
+
+#[cfg(target_arch = "wasm32")]
+mod qwen4_full;
