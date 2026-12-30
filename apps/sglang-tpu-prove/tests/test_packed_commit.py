@@ -16,7 +16,7 @@ def twiddles():
     return np.array([pow(w, int(f"{i:08b}"[::-1], 2), P) for i in range(256)], np.uint64)
 
 
-def reference(bits, key, tw):
+def transform(bits, tw):
     coeffs = np.unpackbits(bits.view(np.uint8), axis=-1, bitorder="little").astype(object)
     for k in range(8):
         width = 128 >> k
@@ -25,10 +25,35 @@ def reference(bits, key, tw):
         b = pairs[..., 1, :] * tw[1 << k:2 << k, None].astype(object)
         pairs[..., 0, :] = (a + b) % P
         pairs[..., 1, :] = (a - b) % P
+    return coeffs
+
+
+def reference(bits, key, tw):
+    coeffs = transform(bits, tw)
     return ((coeffs[:, :, None] * key.astype(object)).sum(1) % P).astype(np.uint64)
 
 
 class Packed(unittest.TestCase):
+    def test_split_column_fold(self):
+        try:
+            from sgl_jax_prove.packed_commit import ColumnFold
+        except ModuleNotFoundError as error:
+            if error.name != "cupy":
+                raise
+            self.skipTest("requires CuPy and a CUDA device")
+        rng = np.random.default_rng(183)
+        bits = rng.integers(0, 1 << 32, (7, 19, 8), dtype=np.uint32)
+        bits[0] = 0
+        bits[1] = 0xffffffff
+        freq = rng.integers(0, P, (7, 256), dtype=np.uint64)
+        freq[0, :3] = [0, 1, P - 1]
+        tw = twiddles()
+        op = ColumnFold(19, tw)
+        op.update(bits[:3], freq[:3])
+        op.update(bits[3:], freq[3:])
+        expected = ((transform(bits, tw) * freq[:, None].astype(object)).sum(0) % P).astype(np.uint64)
+        self.assertEqual(op.finish(), expected.tobytes())
+
     def test_dense_and_sparse_columns(self):
         try:
             from sgl_jax_prove.packed_commit import PackedCommit

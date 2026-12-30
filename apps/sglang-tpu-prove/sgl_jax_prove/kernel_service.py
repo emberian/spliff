@@ -23,9 +23,13 @@ import numpy as np
 from . import stage1_kernels as k1
 
 OP_INFO, OP_PUT_KEY, OP_COMMIT, OP_GRAM, OP_BIN1, OP_OUTER, OP_FOLD, OP_PACKED_KEY, OP_PACKED = range(9)
+OP_BITNESS_INIT, OP_BITNESS_BATCH = 9, 10
+OP_COLUMN_INIT, OP_COLUMN_BATCH, OP_COLUMN_END = 11, 12, 13
 NAMES = {OP_INFO: "info", OP_PUT_KEY: "put_key", OP_COMMIT: "commit", OP_GRAM: "gram",
          OP_BIN1: "bin1", OP_OUTER: "outer", OP_FOLD: "fold",
-         OP_PACKED_KEY: "packed_key", OP_PACKED: "packed"}
+         OP_PACKED_KEY: "packed_key", OP_PACKED: "packed",
+         OP_BITNESS_INIT: "bitness_init", OP_BITNESS_BATCH: "bitness_batch",
+         OP_COLUMN_INIT: "column_init", OP_COLUMN_BATCH: "column_batch", OP_COLUMN_END: "column_end"}
 
 
 def read_exact(conn, n):
@@ -88,6 +92,29 @@ class Service:
     def handle(self, op, args, bufs):
         if op == OP_INFO:
             return [json.dumps(self.info()).encode()]
+        if op == OP_COLUMN_INIT:
+            from .packed_commit import ColumnFold
+            rings, = args
+            self.keys["columns"] = ColumnFold(rings, np.frombuffer(bufs[0], "<u8"))
+            return []
+        if op == OP_COLUMN_BATCH:
+            columns, = args
+            packed = np.frombuffer(bufs[0], "<u4").reshape(columns, -1, 8)
+            freq = np.frombuffer(bufs[1], "<u8").reshape(columns, 256)
+            self.keys["columns"].update(packed, freq)
+            return []
+        if op == OP_COLUMN_END:
+            return [self.keys.pop("columns").finish()]
+        if op == OP_BITNESS_INIT:
+            from .packed_commit import PackedBitness
+            s, = args
+            lo, hi, table = [np.frombuffer(buf, "<u8") for buf in bufs]
+            self.keys["bitness"] = PackedBitness(s, lo.reshape(-1, 3), hi.reshape(-1, 3),
+                                                 table.reshape(-1, 2, 3))
+            return []
+        if op == OP_BITNESS_BATCH:
+            offset, count = args
+            return [self.keys["bitness"](offset, count, np.frombuffer(bufs[0], np.uint8))]
         if op == OP_PACKED_KEY:
             from .packed_commit import PackedCommit
             rings, = args

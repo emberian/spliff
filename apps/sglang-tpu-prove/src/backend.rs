@@ -86,6 +86,11 @@ const OP_OUTER: u32 = 5;
 const OP_FOLD: u32 = 6;
 const OP_PACKED_KEY: u32 = 7;
 const OP_PACKED: u32 = 8;
+const OP_BITNESS_INIT: u32 = 9;
+const OP_BITNESS_BATCH: u32 = 10;
+const OP_COLUMN_INIT: u32 = 11;
+const OP_COLUMN_BATCH: u32 = 12;
+const OP_COLUMN_END: u32 = 13;
 
 struct Remote {
     stream: UnixStream,
@@ -191,6 +196,92 @@ fn remote() -> Option<&'static Mutex<Remote>> {
         Some(Mutex::new(r))
     })
     .as_ref()
+}
+
+pub fn column_init(height: usize) -> crate::Result<()> {
+    let mut service = remote().ok_or("missing fold service")?.lock().unwrap();
+    service.call(OP_COLUMN_INIT, &[(height / D) as u64], &[bytes(twiddles())]);
+    Ok(())
+}
+
+pub fn column_batch(packed: &[u8], coins: &[crate::ntt::Challenge]) -> crate::Result<()> {
+    let mut service = remote().ok_or("missing fold service")?.lock().unwrap();
+    let freq: Vec<_> = coins.iter().map(|c| c.freq).collect();
+    service.call(
+        OP_COLUMN_BATCH,
+        &[coins.len() as u64],
+        &[packed, bytes(&freq)],
+    );
+    Ok(())
+}
+
+pub fn column_end(height: usize, limit: i64) -> crate::Result<Vec<i64>> {
+    let mut service = remote().ok_or("missing fold service")?.lock().unwrap();
+    let out = service.call(OP_COLUMN_END, &[], &[]);
+    if out.len() != 1 || out[0].len() != height * 8 {
+        return Err("invalid folded column size".into());
+    }
+    let mut z = vec![0; height];
+    let valid = z
+        .par_chunks_exact_mut(D)
+        .zip(out[0].par_chunks_exact(D * 8))
+        .all(|(a, b)| {
+            let raw: [u64; D] = std::array::from_fn(|j| {
+                u64::from_le_bytes(b[8 * j..8 * j + 8].try_into().unwrap())
+            });
+            if raw.iter().any(|&x| x >= P) {
+                return false;
+            }
+            for (dst, x) in a.iter_mut().zip(intt(&raw)) {
+                *dst = if x > P / 2 {
+                    x as i64 - P as i64
+                } else {
+                    x as i64
+                };
+            }
+            a.iter().all(|x| x.abs() <= limit)
+        });
+    if !valid {
+        return Err("invalid folded coefficient".into());
+    }
+    Ok(z)
+}
+
+pub fn bitness_enabled() -> bool {
+    remote().is_some()
+}
+
+pub fn bitness_init(s: usize, lo: &[F], hi: &[F], table: &[Pair]) -> crate::Result<()> {
+    let mut service = remote().ok_or("missing bitness service")?.lock().unwrap();
+    let out = service.call(
+        OP_BITNESS_INIT,
+        &[s as u64],
+        &[bytes(lo), bytes(hi), bytes(table)],
+    );
+    if !out.is_empty() {
+        return Err("unexpected bitness initialization data".into());
+    }
+    Ok(())
+}
+
+pub fn bitness_batch(offset: usize, packed: &[u8], count: usize) -> crate::Result<Vec<F>> {
+    let mut service = remote().ok_or("missing bitness service")?.lock().unwrap();
+    let out = service.call(OP_BITNESS_BATCH, &[offset as u64, count as u64], &[packed]);
+    if out.len() != 1 || out[0].len() != count * 24 {
+        return Err("invalid bitness reply length".into());
+    }
+    let values: Vec<_> = out[0]
+        .chunks_exact(24)
+        .map(|b| {
+            F(std::array::from_fn(|j| {
+                u64::from_le_bytes(b[8 * j..8 * j + 8].try_into().unwrap())
+            }))
+        })
+        .collect();
+    if values.iter().any(|x| x.0.iter().any(|&y| y >= P)) {
+        return Err("noncanonical bitness reply".into());
+    }
+    Ok(values)
 }
 
 pub fn require_gpu_commit() -> crate::Result<()> {

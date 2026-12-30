@@ -1,6 +1,6 @@
 {
   "date": "2026-12-29",
-  "status": "inference_and_offline_commitment_only",
+  "status": "inference_commitments_and_private_reductions",
   "repo": "Qwen/Qwen4-35B-A3B",
   "revision": "c93e56b88723044caa5fb44d752795e41f7a0cc8",
   "transformers": "312d00aad03056da5ae56c1302b5db594b92e711",
@@ -259,7 +259,7 @@
       "skip_percent": 92.58889540728363
     }
   },
-  "proof_status": "missing_online_circuit_and_proof",
+  "proof_status": "missing_public_inference_relation_and_opening",
   "measured_total_proof_activation_skip_percent": null,
   "online_prove_ms": null,
   "proof_bytes": null,
@@ -283,5 +283,99 @@
     "bin1_shared_mask_bytes": 65536,
     "bin1_base_field_matches_bigint": true,
     "full_inference_verified": false
+  },
+  "weight_bitness_check": {
+    "padded_bits": 239612198912,
+    "passes": 8,
+    "rounds": 38,
+    "table_bytes": 175497264,
+    "cuda": true,
+    "endpoint_checked": true,
+    "ms": 362310.02,
+    "transcript_model_sha256": "ea92981e5abc19a6c71bb71e73d89e380d86ffd255145c7ff9305b8560d71de9",
+    "checked_model_opening": false
+  },
+  "private_reduction_run": {
+    "base_commit": "157ff73",
+    "gpu": "Tesla T4",
+    "torch": "2.14.1+cu130",
+    "jax": "0.11.1",
+    "model_file": "qwen4_35b_rerun.model",
+    "fresh_blinders": true,
+    "request_identical": true,
+    "same_revision_and_layout": true,
+    "timing_note": "The weight-only diagnostic overlapped setup, inference and part of the standalone fold. The joint reduction ran separately.",
+    "model_sha256": "bf55f63d2ab31821382f436e08b531cf9a49c699bcc1d0ece23fcc70e5c04a0e",
+    "request_sha256": "76513b1397840c6093110e75590cedfbf8b61af395c0d2b450ff1f0369f2b3e4",
+    "prepare_s": 283.01969669400006,
+    "prepare_peak_rss_bytes": 5806272512,
+    "forward_peak_rss_bytes": 11406848000,
+    "peak_device_allocated_bytes": 10814736896,
+    "decode_16_ms": 72018.00895600002,
+    "native_64_token_forward_ms": 4575.025045000075,
+    "gated_with_checks_ms": 29113.792426000033,
+    "modes_equal": true,
+    "arithmetic_checks": {
+      "rows": 18,
+      "matrices": 21125,
+      "tied_to_commitment": false
+    },
+    "private_choice_checks": {
+      "router_rows": 2560,
+      "greedy_rows": 16,
+      "vocab": 248320,
+      "equations": 5998064,
+      "witness_bits": 324627968
+    },
+    "offline_ms": 165551.257,
+    "private_activation_commitment": {
+      "trace_bytes": 1003880249,
+      "columns": 479,
+      "commit_ms": 8908.936,
+      "gated_trace_matched": true,
+      "projection_bytes": 963301753,
+      "choice_bytes": 40578496,
+      "projection_challenges_after_commitment": true,
+      "logical_inactive_rows_omitted": true
+    },
+    "standalone_column_fold": {
+      "weight_columns": 14282,
+      "trace_columns": 479,
+      "folded_data_rings": 65536,
+      "blind_rings": 20,
+      "roots_checked": 2,
+      "image_matched": true,
+      "ms": 78405.095,
+      "max_child_rss_bytes": 1160716288
+    },
+    "joint_reduction": {
+      "bitness": {
+        "padded_bits": 247648485376,
+        "passes": 8,
+        "rounds": 38,
+        "table_bytes": 181383216,
+        "cuda": true,
+        "endpoint_checked": true,
+        "ms": 269872.701
+      },
+      "endpoints_replayed": true,
+      "weight_columns": 14282,
+      "trace_columns": 479,
+      "folded_data_rings": 65536,
+      "blind_rings": 20,
+      "roots_checked": 2,
+      "image_matched": true,
+      "ms": 372792.858,
+      "max_child_rss_bytes": 1182875648,
+      "sampled_process_tree_peak_rss_bytes": 2206068736,
+      "rss_sampling_interval_ms": 50
+    },
+    "public_inference_verified": false,
+    "parameters_verified": false,
+    "proof": null
+  },
+  "wasm_full_packet": {
+    "exit_code": 2,
+    "reason": "No public inference proof or verifier for Q4TEXT01."
   }
 }

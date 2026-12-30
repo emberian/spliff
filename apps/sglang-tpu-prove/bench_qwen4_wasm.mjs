@@ -29,7 +29,9 @@ function copy(bytes) {
   return bytes.length;
 }
 assert.equal(w.request_well_formed(copy(req)), 0);
+assert.equal(w.padded_bits(), 0n);
 assert.equal(w.prepare_verifier(copy(model)), 1);
+assert.equal(w.padded_bits(), (14282n + 479n) << 24n);
 assert.equal(w.request_well_formed(copy(req)), 1);
 for (const [i, id] of [...report.prompt_ids, ...report.generated_ids].entries()) {
   assert.equal(req.readUInt32LE(12 + i * 4 + (i >= 48 ? 4 : 0)), id);
@@ -44,6 +46,7 @@ const prime = (1n << 61n) - 49663n;
 const bad = Buffer.from(model);
 bad.writeBigUInt64LE(prime, 68);
 assert.equal(w.prepare_verifier(copy(bad)), 0);
+assert.equal(w.padded_bits(), 0n);
 assert.equal(w.request_well_formed(copy(req)), 0);
 assert.equal(w.prepare_verifier(copy(model) + 1), 0);
 assert.equal(w.prepare_verifier(copy(model)), 1);

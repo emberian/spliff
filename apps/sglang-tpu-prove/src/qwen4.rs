@@ -1,14 +1,16 @@
 //! Offline commitment to the pinned Qwen4 text checkpoint. The ordinary
 //! SPINT4-3 verifier does not implement this graph. Keep the wire domains
 //! disjoint, including for weights with equal padded column counts.
+pub mod bitness;
 pub mod choices;
+pub mod folding;
 use crate::{
     backend, metal, millis,
     ntt::{hide, Key, RootKey, BLIND, C},
     outer::{cm_digits, Root},
     save, Result,
 };
-use qwen4_wasm_verify::descriptor::{header, layout, Part};
+use qwen4_wasm_verify::descriptor::{geometry, header, layout, Part, COLUMN_BYTES};
 use std::{
     fs::{self, File},
     io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write},
@@ -17,9 +19,11 @@ use std::{
     time::Instant,
 };
 
-const H: usize = 1 << 24; // bits per column
+const H: usize = COLUMN_BYTES as usize * 8; // bits per column
 const BATCH: usize = 32;
+const COLUMN_LABEL: &str = "qwen4/text/bit columns/v1";
 const ROOT_LABEL: &str = "qwen4/text/weights/v1";
+const TRACE_LABEL: &str = "qwen4/text/projection trace/v1";
 
 pub fn describe() {
     for part in layout() {
@@ -61,12 +65,10 @@ fn stream(
     mut fill: impl FnMut(&mut Vec<i64>) -> Result<()>,
     mut consume: impl FnMut(&[i64]) -> Result<()>,
 ) -> Result<(usize, usize)> {
-    let key = Key::new("qwen4/text/bit columns/v1", H + BLIND);
+    let key = Key::new(COLUMN_LABEL, H + BLIND);
     let bytes: usize = parts.iter().map(|p| p.bytes).sum();
     let columns = bytes.div_ceil(H / 8);
 
-    let mut buf = vec![0u8; BATCH * H / 8];
-    let mut used = 0;
     let mut commit = |buf: &[u8]| -> Result<()> {
         let words: Vec<u32> = buf
             .chunks_exact(4)
@@ -79,6 +81,19 @@ fn stream(
         consume(&cm_digits(&metal::commit(&key, &words, &blinds, None)))?;
         Ok(())
     };
+    scan(src, parts, H / 8, BATCH, &mut commit)?;
+    Ok((columns, bytes))
+}
+
+fn scan(
+    src: &Path,
+    parts: &[Part],
+    column: usize,
+    batch: usize,
+    mut visit: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<()> {
+    let mut buf = vec![0u8; batch * column];
+    let mut used = 0;
     for p in parts {
         let mut input = File::open(src.join(&p.name))?;
         let mut left = p.bytes;
@@ -88,7 +103,7 @@ fn stream(
             used += count;
             left -= count;
             if used == buf.len() {
-                commit(&buf)?;
+                visit(&buf)?;
                 used = 0;
             }
         }
@@ -97,16 +112,56 @@ fn stream(
         }
     }
     if used != 0 {
-        let end = used.next_multiple_of(H / 8);
+        let end = used.next_multiple_of(column);
         buf[used..end].fill(0);
-        commit(&buf[..end])?;
+        visit(&buf[..end])?;
     }
-    Ok((columns, bytes))
+    Ok(())
 }
 
 pub fn setup(src: &Path, dest: &Path) -> Result<()> {
     backend::require_gpu_commit()?;
     let parts = validate(src)?;
+    let prefix = header(&parts);
+    seal(src, dest, &parts, ROOT_LABEL, prefix)
+}
+
+// Projection rows and choice witnesses are private, including the row order.
+// Bind both lengths so a zero-padded tail cannot change their boundaries.
+fn trace_parts(src: &Path) -> Result<(Vec<Part>, Vec<u8>)> {
+    let mut header = b"Q4TRACE1".to_vec();
+    let mut parts = Vec::new();
+    let expected = geometry(&layout());
+    for (name, bytes) in [
+        ("projections", expected.projection_bytes),
+        ("choices", expected.choice_bytes),
+    ] {
+        let meta = fs::symlink_metadata(src.join(name))?;
+        if !meta.is_file() || meta.len() != bytes {
+            return Err("invalid private trace file".into());
+        }
+        header.extend(meta.len().to_le_bytes());
+        parts.push(Part {
+            name: name.to_owned(),
+            bytes: meta.len() as usize,
+        });
+    }
+    Ok((parts, header))
+}
+
+pub fn commit_trace(src: &Path, dest: &Path) -> Result<()> {
+    backend::require_gpu_commit()?;
+    let (parts, prefix) = trace_parts(src)?;
+    seal(src, dest, &parts, TRACE_LABEL, prefix)
+}
+
+fn seal(
+    src: &Path,
+    dest: &Path,
+    parts: &[Part],
+    label: &'static str,
+    mut public: Vec<u8>,
+) -> Result<()> {
     fs::DirBuilder::new().mode(0o700).create(dest)?;
     let file = fs::OpenOptions::new()
         .mode(0o600)
@@ -114,14 +169,13 @@ pub fn setup(src: &Path, dest: &Path) -> Result<()> {
         .write(true)
         .open(dest.join("private"))?;
     let mut writer = BufWriter::new(file);
-    let mut public = header(&parts);
     let start = Instant::now();
     let mut digits = Vec::with_capacity(
         parts.iter().map(|p| p.bytes).sum::<usize>().div_ceil(H / 8) * 4 * C + BLIND,
     );
     let (columns, bytes) = stream(
         src,
-        &parts,
+        parts,
         |blind| {
             hide(blind);
             private_words(&mut writer, blind)
@@ -132,13 +186,18 @@ pub fn setup(src: &Path, dest: &Path) -> Result<()> {
         },
     )?;
     assert_eq!(digits.len(), columns * 4 * C);
-    let root = Root::seal(ROOT_LABEL, digits, true);
+    let root = Root::seal(label, digits, true);
     let offline_ms = millis(start);
     private_words(&mut writer, &root.data)?;
     writer.flush()?;
     writer.get_ref().sync_all()?;
     for word in root.image {
         public.extend(word.to_le_bytes());
+    }
+    if label == TRACE_LABEL {
+        save(&dest.join("trace.root"), &public)?;
+        println!("{{\"commit_ms\":{offline_ms:.3},\"trace_bytes\":{bytes},\"columns\":{columns},\"kernels\":{}}}", backend::report());
+        return Ok(());
     }
     let size = save(&dest.join("qwen4_35b.model"), &public)?;
     println!("{{\"offline_ms\":{offline_ms:.3},\"model_bytes\":{size},\"weight_stream_bytes\":{bytes},\"columns\":{columns},\"kernels\":{}}}", backend::report());

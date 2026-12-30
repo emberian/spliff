@@ -5,7 +5,9 @@ use crate::{
     positive_cone::{Cone, Mode, Wire},
     Result,
 };
-use std::io::Read;
+use std::io::{BufWriter, Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
 
 const VOCAB: usize = 248_320;
 const EXPERTS: usize = 256;
@@ -180,7 +182,35 @@ fn read_scores(src: &mut impl Read, n: usize) -> Result<Vec<u32>> {
         .collect()
 }
 
-pub fn audit(mut src: impl Read) -> Result<()> {
+fn pack(c: &Cone, dst: &mut impl Write) -> Result<()> {
+    let mut word = 0u64;
+    let mut used = 0;
+    for (cell, &value) in c.cells.iter().zip(&c.values) {
+        word |= ((i64::from(value) + i64::from(cell.bias)) as u64) << used;
+        used += cell.bits;
+        while used >= 8 {
+            dst.write_all(&[word as u8])?;
+            word >>= 8;
+            used -= 8;
+        }
+    }
+    if used != 0 {
+        dst.write_all(&[word as u8])?;
+    }
+    Ok(())
+}
+
+pub fn audit(mut src: impl Read, path: Option<&Path>) -> Result<()> {
+    let mut output = path
+        .map(|p| {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(p)
+        })
+        .transpose()?
+        .map(BufWriter::new);
     let mut header = [0; 8];
     src.read_exact(&mut header)?;
     if &header != b"Q4CHOICE" {
@@ -191,7 +221,11 @@ pub fn audit(mut src: impl Read) -> Result<()> {
     let mut inspect = |c: Cone| {
         bits += c.bits;
         equations += c.gates.len();
-        check(&c)
+        check(&c)?;
+        if let Some(dst) = output.as_mut() {
+            pack(&c, dst)?;
+        }
+        Ok::<_, Box<dyn std::error::Error>>(())
     };
     for _ in 0..40 * 64 {
         let scores = read_scores(&mut src, EXPERTS)?;
@@ -207,6 +241,9 @@ pub fn audit(mut src: impl Read) -> Result<()> {
     }
     if src.read(&mut [0])? != 0 {
         return Err("trailing choice bytes".into());
+    }
+    if let Some(mut dst) = output {
+        dst.flush()?;
     }
     println!("{{\"router_rows\":2560,\"greedy_rows\":16,\"vocab\":{VOCAB},\"equations\":{equations},\"witness_bits\":{bits}}}");
     Ok(())
@@ -227,6 +264,29 @@ mod tests {
         assert!(check(&greedy(&scores[..4], 3).unwrap()).is_err());
         assert!(check(&greedy(&scores, 0).unwrap()).is_err());
         assert!(greedy(&scores, 6).is_err());
+    }
+
+    #[test]
+    fn packed_witness_matches_every_cell() {
+        let scores = [0; EXPERTS];
+        for c in [
+            router(&scores, &[0, 1, 2, 3, 4, 5, 6, 7]).unwrap(),
+            greedy(&[u32::MAX, 0, 0x8070_3020], 0).unwrap(),
+        ] {
+            check(&c).unwrap();
+            let mut buf = Vec::new();
+            pack(&c, &mut buf).unwrap();
+            assert_eq!(buf.len(), c.bits.div_ceil(8));
+            for (cell, value) in c.cells.iter().zip(&c.values) {
+                for j in 0..cell.bits {
+                    let b = (cell.start + j) as usize;
+                    assert_eq!(
+                        (buf[b / 8] >> (b % 8)) & 1,
+                        ((value + cell.bias) >> j) as u8 & 1
+                    );
+                }
+            }
+        }
     }
 
     #[test]

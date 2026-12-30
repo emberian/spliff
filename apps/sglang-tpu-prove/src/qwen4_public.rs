@@ -11,17 +11,25 @@ const MASKS: usize = WIDTH * ROWS / 4;
 
 pub struct Prepared {
     pub image: Box<[u64]>,
+    pub geometry: descriptor::Geometry,
 }
 
 pub fn prepare_verifier(bytes: &[u8]) -> Option<Prepared> {
-    if bytes.len() != MODEL || !bytes.starts_with(&descriptor::header(&descriptor::layout())) {
+    if bytes.len() != MODEL {
+        return None;
+    }
+    let parts = descriptor::layout();
+    if !bytes.starts_with(&descriptor::header(&parts)) {
         return None;
     }
     let image: Box<[_]> = bytes[68..]
         .chunks_exact(8)
         .map(|w| u64::from_le_bytes(w.try_into().unwrap()))
         .collect();
-    image.iter().all(|&x| x < P).then_some(Prepared { image })
+    image.iter().all(|&x| x < P).then(|| Prepared {
+        image,
+        geometry: descriptor::geometry(&parts),
+    })
 }
 
 pub fn parse_request(bytes: &[u8]) -> Option<[u32; 64]> {
@@ -156,6 +164,10 @@ mod abi {
         MODEL_ROOT.with_borrow(|m| m.is_some())
     }
     #[no_mangle]
+    pub extern "C" fn padded_bits() -> u64 {
+        MODEL_ROOT.with_borrow(|m| m.as_ref().map_or(0, |v| v.geometry.padded_bits()))
+    }
+    #[no_mangle]
     pub extern "C" fn request_well_formed(n: usize) -> bool {
         n == REQUEST
             && MODEL_ROOT.with_borrow(|m| m.is_some())
@@ -180,7 +192,15 @@ mod tests {
     fn real_public_encodings() {
         let m = include_bytes!("../results/qwen4_35b_packet/qwen4_35b.model");
         let q = include_bytes!("../results/qwen4_35b_packet/qwen4_35b_64tok.req");
-        assert_eq!(prepare_verifier(m).unwrap().image.len(), 1792);
+        let v = prepare_verifier(m).unwrap();
+        assert_eq!(v.image.len(), 1792);
+        assert_eq!(v.geometry.weight_bytes, 29_950_207_672);
+        assert_eq!(v.geometry.projection_bytes, 963_301_753);
+        assert_eq!(v.geometry.choice_bytes, 40_578_496);
+        assert_eq!(v.geometry.matrices, 21_125);
+        assert_eq!(v.geometry.weight_columns(), 14_282);
+        assert_eq!(v.geometry.trace_columns(), 479);
+        assert_eq!(v.geometry.padded_bits(), 14_761 * (1_u64 << 24));
         assert!(parse_request(q).is_some());
         let mut bad = *m;
         bad[68..76].copy_from_slice(&P.to_le_bytes());

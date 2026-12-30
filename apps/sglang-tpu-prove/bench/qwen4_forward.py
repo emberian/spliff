@@ -18,6 +18,7 @@ import torch
 import torch.nn.functional as F
 from tokenizers import Tokenizer
 
+from qwen4_trace import Trace, seed as projection_seed, challenges
 from qwen4_checkpoint import PLE, REPO, REVISION, SHARD, SOURCE, gpu, quantize
 
 PROMPT = (
@@ -35,6 +36,9 @@ def mapped(path, shape, dtype):
 
 
 class Checkpoint:
+    trace = None
+    challenge_key = None
+
     def __init__(self, root):
         gpu()
         from qwen4_experts import grouped_mm
@@ -103,9 +107,11 @@ class Checkpoint:
         padded = F.pad(q, (0, 0, 0, -len(x) % 16))
         product = torch._int_mm(padded.contiguous(), weight.T)[:len(x), :n]
         if self.check_products:
-            check_projection(q, weight[:n], product)
+            check_projection(q, weight[:n], product, self.challenge_key, name)
             self.checked += 1
             self.dense_rings.append(dense_input_rings(q))
+        if self.trace is not None:
+            self.trace.projection(name, q, s, product)
         return product.float() * scale * s
 
     def embed(self, ids):
@@ -141,7 +147,7 @@ def dense_input_rings(q):
     return 2 * q.shape[1], zero
 
 
-def check_projection(x, weight, product):
+def check_projection(x, weight, product, key, name):
     """Independent arithmetic check of y R^T = x (R W)^T, outside the proof.
 
     Split the vocabulary into chunks to avoid INT32 overflow in R W.
@@ -156,7 +162,7 @@ def check_projection(x, weight, product):
         w = weight[start:start+16384]
         cols = len(w)
         padding = -cols % 16
-        r = torch.randint(-128, 128, (32, cols + padding), dtype=torch.int8, device=x.device)
+        r = challenges(key, name, start, (32, cols + padding), x.device)
         block = F.pad(w, (0, 0, 0, padding)) if padding else w
         rw += torch._int_mm(r, block)[:18].double()
         lhs += product[:, start:start+cols].double() @ r[:18, :cols].double().T
@@ -164,14 +170,14 @@ def check_projection(x, weight, product):
         raise ValueError("dense projection check failed")
 
 
-def check_experts(model, x, packed, product):
+def check_experts(model, x, packed, product, name):
     """Check every gated expert, independently unpacking its signed nibbles."""
     inputs = x.view(256, -1, x.shape[-1])
     outputs = product.view(256, -1, product.shape[-1])
     for start in range(0, 256, 8):
         batch = slice(start, start + 8)
         weights = unpack(packed[batch])
-        r = torch.randint(-128, 128, (8, 32, weights.shape[1]), dtype=torch.int8, device=x.device)
+        r = challenges(model.challenge_key, name, start, (8, 32, weights.shape[1]), x.device)
         rw = torch.stack([torch._int_mm(a, b)[:18] for a, b in zip(r, weights)])
         lhs = torch.bmm(outputs[batch].double(), r[:, :18].double().transpose(1, 2))
         rhs = torch.bmm(inputs[batch].double(), rw.double().transpose(1, 2))
@@ -334,13 +340,18 @@ def moe(model, x, prefix, gated, audit):
     w, s = model.get(prefix + "experts.gate_up_proj")
     gate_up = model.grouped_mm(routed, w, offsets, len(x))
     if gated and model.check_products:
-        check_experts(model, routed, w, gate_up)
+        check_experts(model, routed, w, gate_up, prefix + "experts.gate_up_proj")
+    if model.trace is not None:
+        model.trace.record(prefix + "router", probs, ids.to(torch.uint8))
+        model.trace.projection(prefix + "experts.gate_up_proj", routed[selected], scale, gate_up[selected])
     gate, up = (gate_up.float() * s[expert] * scale[order]).chunk(2, -1)
     down_in, down_scale = quantize(F.silu(gate) * up, 8)
     w, s = model.get(prefix + "experts.down_proj")
     down = model.grouped_mm(down_in, w, offsets, len(x))
     if gated and model.check_products:
-        check_experts(model, down_in, w, down)
+        check_experts(model, down_in, w, down, prefix + "experts.down_proj")
+    if model.trace is not None:
+        model.trace.projection(prefix + "experts.down_proj", down_in[selected], down_scale[selected], down[selected])
     selected_values = down[selected].float() * s[ids] * down_scale[selected]
     if audit is not None:
         audit["ids"] = ids
@@ -385,11 +396,16 @@ def forward(model, ids, gated=False, audit=None):
         record = {} if audit is not None else None
         y = moe(model, x, prefix + "mlp.", gated, record)
         streams = streams + y[:, None] * injection
+        if model.trace is not None:
+            model.trace.record(prefix + "streams", streams)
         if record is not None:
             record["streams"] = streams
             audit.append(record)
     final = mix(model, streams, "hyper_connection_mixer.", final=True)
-    return model.project(final, "lm_head")
+    logits = model.project(final, "lm_head")
+    if model.trace is not None:
+        model.trace.record("scores", logits[47:63])
+    return logits
 
 
 def check_modes(active, gated, logits, other):
@@ -429,7 +445,7 @@ def prompt_tokens(tok):
     return text, ids
 
 
-def check_choices(binary, audit, logits, generated):
+def check_choices(binary, audit, logits, generated, witness=None):
     """Send the actual private decision rows to the local Rust process only."""
     data = bytearray(b"Q4CHOICE")
     for row in audit:
@@ -441,11 +457,18 @@ def check_choices(binary, audit, logits, generated):
     for scores, winner in zip(logits[47:63].cpu().numpy(), generated, strict=True):
         data.extend(scores.astype("<f4", copy=False).tobytes())
         data.extend(struct.pack("<I", winner))
-    return json.loads(subprocess.check_output([binary, "qwen4-check-choices"], input=data))
+    cmd = [binary, "qwen4-check-choices"]
+    if witness is not None:
+        cmd.append(witness)
+    return json.loads(subprocess.check_output(cmd, input=data))
+
+
+def request_bytes(prompt, generated):
+    return struct.pack("<8sI48II16I", b"SPREQ001", 48, *prompt, 16, *generated)
 
 
 @torch.inference_mode()
-def benchmark(root, binary=None):
+def benchmark(root, binary=None, trace_dir=None, public_model=None):
     chip = gpu()
     torch.backends.cuda.matmul.allow_tf32 = False
     model = Checkpoint(root)
@@ -469,12 +492,33 @@ def benchmark(root, binary=None):
     if not torch.equal(logits[47:63].argmax(-1), ids[48:]):
         raise ValueError("greedy transcript and causal packet disagree")
     active, gated = [], []
-    a = forward(model, ids, audit=active)
+    generated = ids[48:].tolist()
+    commitment = None
+    if trace_dir is None:
+        a = forward(model, ids, audit=active)
+    else:
+        from qwen4_run import commit
+        trace_dir.mkdir(mode=0o700)
+        with (trace_dir / "projections").open("xb") as f:
+            model.trace = Trace(f)
+            a = forward(model, ids, audit=active)
+            digest = model.trace.state.digest()
+        check_choices(binary, active, a, generated, trace_dir / "choices")
+        torch.cuda.empty_cache()
+        dest = trace_dir / "key"
+        commitment = commit(binary, trace_dir, dest, packed=True, trace=True)
+        model.challenge_key = projection_seed(public_model.read_bytes(), request_bytes(seed, generated),
+                                              (dest / "trace.root").read_bytes())
+        model.trace = Trace()
     if not torch.equal(logits.view(torch.int32), a.view(torch.int32)):
         raise ValueError("audit differs from timed inference")
     model.check_products = True
     b, gated_ms = timed(lambda: forward(model, ids, gated=True, audit=gated))
     counts = check_modes(active, gated, a, b)
+    if commitment is not None:
+        if digest != model.trace.state.digest():
+            raise ValueError("committed projection trace differs from gated execution")
+        commitment["gated_trace_matched"] = True
     dense = sum(n for n, _ in model.dense_rings)
     zeros = torch.stack([z for _, z in model.dense_rings]).sum().item()
     total = dense + counts["group_rings"]
@@ -483,10 +527,9 @@ def benchmark(root, binary=None):
                              zero_rings=skipped, skip_percent=100 * skipped / total)
     if model.used != set(model.weights):
         raise ValueError("unused tensor")
-    generated = ids[48:].tolist()
     choices = check_choices(binary, gated, b, generated) if binary else None
     peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024
-    if peak >= 25_000_000_000:
+    if peak >= 20_000_000_000:
         raise MemoryError("host RSS exceeded budget")
     return dict(repo=REPO, revision=REVISION, transformers=SOURCE, gpu=chip, torch=str(torch.__version__),
                 layers=40, prompt=prompt, prompt_ids=seed, generated_ids=generated,
@@ -499,7 +542,7 @@ def benchmark(root, binary=None):
                 peak_rss_bytes=max(peak, model.meta["prepare_peak_rss_bytes"]),
                 peak_device_allocated_bytes=torch.cuda.max_memory_allocated(),
                 arithmetic_checks=dict(rows=18, matrices=model.checked, tied_to_commitment=False),
-                private_choice_checks=choices, proof=None)
+                private_choice_checks=choices, private_activation_commitment=commitment, proof=None)
 
 
 if __name__ == "__main__":
@@ -507,11 +550,13 @@ if __name__ == "__main__":
     parser.add_argument("private_dir", type=Path)
     parser.add_argument("summary", type=Path)
     parser.add_argument("--bin", type=Path, help="also evaluate the private choice equations")
+    parser.add_argument("--trace-dir", type=Path)
+    parser.add_argument("--model", type=Path)
     args = parser.parse_args()
-    summary = benchmark(args.private_dir, args.bin)
+    if args.trace_dir is not None and (not args.bin or not args.model):
+        parser.error("--trace-dir needs --bin and --model")
+    summary = benchmark(args.private_dir, args.bin, args.trace_dir, args.model)
     with (args.summary.parent / "qwen4_35b_64tok.req").open("xb") as request:
-        request.write(b"SPREQ001")
-        for ids in (summary["prompt_ids"], summary["generated_ids"]):
-            request.write(struct.pack(f"<I{len(ids)}I", len(ids), *ids))
+        request.write(request_bytes(summary["prompt_ids"], summary["generated_ids"]))
     args.summary.write_text(json.dumps(summary, indent=2) + "\n")
     print(json.dumps(summary))

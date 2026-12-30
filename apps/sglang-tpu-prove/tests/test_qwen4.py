@@ -1,6 +1,8 @@
 """Weight-free checks for Qwen4 range planning, arithmetic and routing."""
 
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import io
 import json
 from pathlib import Path
 import struct
@@ -14,6 +16,8 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bench"))
 import qwen4_checkpoint as ckpt
 import qwen4_forward as fw
+import qwen4_run as run
+import qwen4_trace as trace
 
 
 class Checkpoint(unittest.TestCase):
@@ -82,6 +86,56 @@ class Checkpoint(unittest.TestCase):
             for j in range(16):
                 self.assertEqual(actual[i, j], (pair if j < 8 else triple) % sizes[j] + offsets[j])
             prev, older = (eos, eos) if token == eos else (token, prev)
+
+
+class PrivateTrace(unittest.TestCase):
+    def test_measured_reduction_geometry(self):
+        root = Path(__file__).resolve().parents[1] / "results"
+        report = json.loads((root / "qwen4_35b_full.json").read_text())
+        trial = report["private_reduction_run"]
+        packet = root / "qwen4_35b_packet"
+        for row, file in [(report, "qwen4_35b.model"), (trial, trial["model_file"])]:
+            model = (packet / file).read_bytes()
+            self.assertEqual(hashlib.sha256(model).hexdigest(), row["model_sha256"])
+        req = (packet / "qwen4_35b_64tok.req").read_bytes()
+        self.assertEqual(req, fw.request_bytes(report["prompt_ids"], report["generated_ids"]))
+        self.assertEqual(hashlib.sha256(req).hexdigest(), trial["request_sha256"])
+        result = trial["joint_reduction"]
+        with patch.object(run, "service_call", return_value=result):
+            self.assertEqual(run.joint_reduction("binary", root), result)
+            result["bitness"]["padded_bits"] &= 0xffffffff
+            with self.assertRaises(ValueError):
+                run.joint_reduction("binary", root)
+
+    def test_selected_rows_and_transcript(self):
+        ids = torch.tensor([[255, 2], [0, 255], [25, 0]])
+        x = torch.tensor([[-128, 0, 127], [0, 1, -2], [-1, 0, 1]], dtype=torch.int8)
+        scales = torch.ones(3, 1)
+        recorded = io.BytesIO()
+        active, gated = trace.Trace(recorded), trace.Trace()
+        for journal, full in [(active, False), (gated, True)]:
+            expert, order, enabled, _, selected = fw.routes(ids, full)
+            q = x[order] * enabled[:, None]
+            products = q.int() * expert[:, None].int()
+            journal.record("router", ids.to(torch.uint8))
+            journal.projection("gate_up", q[selected], scales, products[selected])
+        self.assertEqual(active.state.digest(), gated.state.digest())
+        self.assertIn(bytes([0, 128, 255]), recorded.getvalue())
+        changed = trace.Trace()
+        changed.record("router", ids.to(torch.uint8))
+        products[selected[0, 0], 1] += 1
+        changed.projection("gate_up", q[selected], scales, products[selected])
+        self.assertNotEqual(changed.state.digest(), active.state.digest())
+
+    def test_challenge_domains(self):
+        def sample(m=b"model", r=b"req", a=b"root", name="layers.0", start=0):
+            return trace.challenges(trace.seed(m, r, a), name, start, (18, 257), "cpu")
+        first = sample()
+        self.assertEqual(first.dtype, torch.int8)
+        self.assertTrue(torch.equal(first, sample()))
+        for second in [sample(m=b"x"), sample(r=b"x"), sample(a=b"x"), sample(name="layers.1"),
+                       sample(start=256), sample(m=b"modelr", r=b"eq")]:
+            self.assertFalse(torch.equal(first, second))
 
 
 class Graph(unittest.TestCase):

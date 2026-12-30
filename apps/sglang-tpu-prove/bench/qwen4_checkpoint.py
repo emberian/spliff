@@ -223,7 +223,7 @@ def prepare(root):
     if set(tensors) != {k.removeprefix(BASE) for names in files.values() for k in names}:
         raise ValueError("missing text tensors")
     peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024
-    if peak >= 25_000_000_000:
+    if peak >= 20_000_000_000:
         raise MemoryError("host RSS exceeded budget")
     manifest = dict(repo=REPO, revision=REVISION, transformers=SOURCE, gpu=chip, tensors=tensors,
                     shard_workers=SHARD_WORKERS, range_workers=RANGE_WORKERS,

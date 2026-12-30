@@ -220,7 +220,11 @@ fn cli() -> Result<()> {
     const USAGE: &str = concat!(
         "SHAPE is small, matched, or layers,d,heads,groups,experts,top_k,vocab\n",
         "sglang_tpu_prove [--constant-time-zk] setup SHAPE {random|INT4_FILE} NEW_DIR\n",
-        "sglang_tpu_prove qwen4-check-choices < PRIVATE_SCORES\n",
+        "sglang_tpu_prove qwen4-check-choices [PRIVATE_WITNESS] < PRIVATE_SCORES\n",
+        "sglang_tpu_prove qwen4-commit-trace PRIVATE_TRACE NEW_KEY_DIR\n",
+        "sglang_tpu_prove qwen4-check-reduction PRIVATE_TENSORS KEY_DIR PRIVATE_TRACE REQUEST\n",
+        "sglang_tpu_prove qwen4-check-fold PRIVATE_TENSORS KEY_DIR PRIVATE_TRACE REQUEST\n",
+        "sglang_tpu_prove qwen4-check-bitness PRIVATE_TENSORS MODEL REQUEST\n",
         "sglang_tpu_prove qwen4-layout\n",
         "sglang_tpu_prove qwen4-commit PRIVATE_TENSORS NEW_KEY_DIR\n",
         "sglang_tpu_prove qwen4-check-opening PRIVATE_TENSORS KEY_DIR\n",
@@ -231,8 +235,29 @@ fn cli() -> Result<()> {
     );
     let stats = std::env::var_os("SPLIFF_KERNEL_STATS").is_some();
     match args.first().map(String::as_str) {
-        Some("qwen4-check-choices") if args.len() == 1 => {
-            qwen4::choices::audit(std::io::stdin().lock())?
+        Some("qwen4-check-choices") if args.len() == 1 || args.len() == 2 => {
+            qwen4::choices::audit(std::io::stdin().lock(), args.get(1).map(Path::new))?
+        }
+        Some("qwen4-commit-trace") if args.len() == 3 && !constant_time_zk => {
+            qwen4::commit_trace(Path::new(&args[1]), Path::new(&args[2]))?
+        }
+        Some("qwen4-check-fold" | "qwen4-check-reduction")
+            if args.len() == 5 && !constant_time_zk =>
+        {
+            qwen4::folding::audit(
+                Path::new(&args[1]),
+                Path::new(&args[2]),
+                Path::new(&args[3]),
+                Path::new(&args[4]),
+                args[0] == "qwen4-check-reduction",
+            )?
+        }
+        Some("qwen4-check-bitness") if args.len() == 4 && !constant_time_zk => {
+            qwen4::bitness::audit(
+                Path::new(&args[1]),
+                Path::new(&args[2]),
+                Path::new(&args[3]),
+            )?
         }
         Some("qwen4-layout") if args.len() == 1 => qwen4::describe(),
         Some("qwen4-commit") if args.len() == 3 && !constant_time_zk => {

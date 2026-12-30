@@ -6,7 +6,7 @@ The Rust prover executes an integer transformer and proves its greedy output IDs
 
 ## Qwen4-35B-A3B full text checkpoint
 
-**The Tesla T4 completed inference and the offline commitment. The online proof is missing.** The [public files](results/qwen4_35b_packet/) are a 14,404-byte model commitment and a 272-byte request. The [measurement record](results/qwen4_35b_full.json) includes their SHA-256 hashes, the two decoding runs and the private checks. There is no inference proof, proof size, end-to-end CPU or Wasm verification time, or proof mutation result for this checkpoint.
+**The 40-layer run has private arithmetic and commitment checks. A public inference proof is still missing.** The [public packet](results/qwen4_35b_packet/) contains the original 14,404-byte model commitment and 272-byte request. The [measurement record](results/qwen4_35b_full.json) separates that run from a fresh setup with new blinders. Both executions produced identical request bytes. No inference proof size, public verifier latency, mutation result or security level has been established for this checkpoint.
 
 ### English generation
 
@@ -58,7 +58,21 @@ Gate and up count separately. Dense rings use four bit planes across 64 token la
 * The gated run checked 21,125 matrices with 18 signed INT8 projection rows each. `qwen4-check-choices` evaluated 5,998,064 positive-cone equations on the 2,560 router rows and 16 greedy rows. It uses ordered keys for finite FP32 scores, strict rank ordering, one-hot selections, nonnegative margins and lower-ID tie breaking. These checks use local values and have no public transcript tying the scores or products to the root.
 * The public CPU and Wasm components check the model header, canonical residues and request encoding. They also implement the base-field contraction for a 64 KiB repeated Bin1 matrix. The Node component test compares it with a direct BigInt implementation. Its timer measures **one contraction only**.
 
-The shared prover's bitness table uses one 48-byte pair per 16 bits. The weights alone would need at least 718,804,984,128 bytes for that table, before activations or padding. A full proof still needs a streamed reduction and constraints linking the quantized weight layout, row scaling, recurrent and indexed attention, PLE, hyper-connections, MoE and final scores. The generic circuit's width limit is 512. It cannot verify the `Q4TEXT01` graph. The 100–108 KB proof, sub-8 ms verification and security targets remain unestablished.
+### Streamed private reductions
+
+The new setup used the same 33 shards and a [fresh randomized model root](results/qwen4_35b_packet/qwen4_35b_rerun.model). The original root's private opening is absent from the public packet. The follow-up run used the new root for the activation checks and the joint fold. The weight-only diagnostic overlapped setup, inference and part of the standalone fold. The joint reduction ran separately.
+
+* The active forward pass records INT8 inputs, activation scales and INT32 products. It also records router probabilities and selected IDs, four-stream layer outputs and the final 16 score rows. Routed rows use token and rank order. Only the selected rows are stored, with byte offset 128. The gated pass checks that every omitted input and product is zero.
+* The Rust choice checker packs the range-constrained witnesses in cell order. The 963,301,753 projection-trace bytes and 40,578,496 choice bytes fill 479 blinded columns. After the trace commitment, SHAKE256 generates signed projection rows from the model, request and trace root, separated by matrix name and row group. The gated execution recomputes the trace digest. The two executions agreed and the checks covered all 21,125 matrices.
+* The [streamed bitness sumcheck](src/qwen4/bitness.rs) uses a weighted histogram over 16-bit words for the first four rounds. Six further scans each contract two variables with a four-by-four table of cross products. The eighth scan builds one pair of cubic-field values per 65,536 bits. Fiat–Shamir challenges depend on preceding messages. The off-diagonal products, additive masks and two extra rows matter even though binary inputs satisfy the initial zero claim. On a two-layer packed fixture, the transcript bytes and endpoints agree with the dense implementation.
+* The weight-only diagnostic used the original public files as transcript inputs. It completed 38 rounds in 362.310 s. The main pair table occupied 175,497,264 bytes including the guard row. The previous dense layout would have required 718,804,984,128 bytes before padding. Table size excludes the process, CUDA service, input buffers, equality factors and scratch space. The diagnostic by itself does not check an opening of the original root.
+* The [column fold](src/qwen4/folding.rs) uses weight-48 signed negacyclic challenges. CUDA accumulates the NTT images across batches, while Rust folds the private blinders and reconstructs both outer roots from their balanced digits. The standalone fold took 78.405 s. Recommitting the folded data and blinders matched the challenge-weighted sum of all 14,761 column images.
+
+The joint run combined the two separately padded streams in one transcript. It checked 247,648,485,376 bits in 38 rounds, then replayed both endpoint evaluations while folding the same bytes. Both endpoints and both roots matched. The sumcheck took 269.873 s and used a 181,383,216-byte pair table. The joint check took 372.793 s including the fold. Sampling the reduction process tree every 50 ms gave a peak combined RSS of 2,206,068,736 bytes. The separate inference process peaked at 11,406,848,000 bytes. No public proof was generated or verified. These private checks rely on the local execution and kernel service.
+
+The weight key has **65,536 distinct data rings** per column, plus 20 blinding rings. Each data ring has 256 coefficients. Only the outer digit commitment uses a 256-ring block key with separate block multipliers. Replacing the inner key by a repeated 256-ring key changes the offline statement. The current fold therefore ends at one full column.
+
+These are private consistency checks. A public verifier would still need the linear opening of the sumcheck endpoints, a circuit linking packed weights, scales, rounding, recurrent state, attention, PLE, hyper-connections and MoE to the scores, and the remaining folds and terminal opening. The generic integer circuit has a width limit of 512 and different arithmetic. The Node runner rejects full-packet mode while these steps are missing.
 
 ### Reproduce the available checks
 
@@ -75,9 +89,11 @@ Build the native executable as described below. The metadata check can run witho
 
 ```sh
 python -B bench/qwen4_run.py --bin "$bin" --metadata-only
-python -B bench/qwen4_run.py --bin "$bin" --private-run-dir "$work/qwen4" --packed
+python -B bench/qwen4_run.py --bin "$bin" --private-run-dir "$work/qwen4" --packed --reductions
 python -B tests/test_packed_commit.py
 ```
+
+The optional `--reductions` run keeps the private trace, both root openings and the quantized tensors on the accelerator host. It returns a summary with `proof` set to `null`. The private checks require these files and the CUDA kernel service. The public Wasm module computes the separately padded column counts in 64-bit arithmetic and validates the public encodings.
 
 ## Synthetic Tesla T4 proof measurements
 

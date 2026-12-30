@@ -123,3 +123,95 @@ pub fn header(parts: &[Part]) -> Vec<u8> {
     bytes.extend(hash.finalize().as_bytes());
     bytes
 }
+
+// The full stream overflows usize on the Wasm target. Keep dimensions of
+// individual files separate from global byte and bit offsets.
+pub const COLUMN_BYTES: u64 = 1 << 21;
+
+pub struct Geometry {
+    pub weight_bytes: u64,
+    pub projection_bytes: u64,
+    pub choice_bytes: u64,
+    pub matrices: u64,
+}
+
+impl Geometry {
+    pub fn weight_columns(&self) -> u64 {
+        self.weight_bytes.div_ceil(COLUMN_BYTES)
+    }
+
+    pub fn trace_columns(&self) -> u64 {
+        (self.projection_bytes + self.choice_bytes).div_ceil(COLUMN_BYTES)
+    }
+
+    pub fn padded_bits(&self) -> u64 {
+        (self.weight_columns() + self.trace_columns()) * COLUMN_BYTES * 8
+    }
+}
+
+// Q4ROWS01 uses a length and arity, the ASCII name, then for each
+// tensor a three-byte dtype, one-byte rank and little-endian u32 axes.
+pub fn geometry(parts: &[Part]) -> Geometry {
+    const T: u64 = 64;
+    const K: u64 = 8;
+    const E: u64 = 256;
+    const V: u64 = 248_320;
+    const L: u64 = 40;
+    let mut bytes = 8;
+    let mut matrices = 0;
+    let mut record = |name: &str, tensors: &[(u64, u64)]| {
+        bytes += 4 + name.len() as u64;
+        for &(rank, payload) in tensors {
+            bytes += 4 + 4 * rank + payload;
+        }
+    };
+    for weights in parts.windows(2) {
+        let (w, scale) = (&weights[0], &weights[1]);
+        let name = &w.name;
+        if !scale.name.ends_with(".scale")
+            || name == "embed_tokens.weight"
+            || name.contains("ngram_embedding.")
+        {
+            continue;
+        }
+        let rows = scale.bytes as u64 / 4;
+        let width = w.bytes as u64 / rows;
+        if name.contains(".experts.") {
+            matrices += E;
+            let scale = if name.ends_with("gate_up_proj") {
+                (2, T * 4)
+            } else {
+                (3, T * K * 4)
+            };
+            record(
+                name,
+                &[(3, T * K * width * 2), scale, (3, T * K * (rows / E) * 4)],
+            );
+        } else {
+            matrices += 1;
+            record(
+                name.trim_end_matches(".weight"),
+                &[(2, T * width), (2, T * 4), (2, T * rows * 4)],
+            );
+        }
+    }
+    for i in 0..L {
+        record(
+            &format!("layers.{i}.mlp.router"),
+            &[(2, T * E * 4), (2, T * K)],
+        );
+        record(&format!("layers.{i}.streams"), &[(3, T * 4 * 2048 * 4)]);
+    }
+    record("scores", &[(2, 16 * V * 4)]);
+    // Router keys and low limbs, one-hot ranks and membership, selected
+    // values, adjacent gaps and one margin for each expert. Greedy uses
+    // one key per logit and one margin per non-winner.
+    let router = E * (56 + K + 1) + 40 * (K + K - 1 + E);
+    let greedy = 32 * (2 * V - 1);
+    Geometry {
+        weight_bytes: parts.iter().map(|p| p.bytes as u64).sum(),
+        projection_bytes: bytes,
+        choice_bytes: L * T * router.div_ceil(8) + 16 * greedy.div_ceil(8),
+        matrices,
+    }
+}
