@@ -371,6 +371,9 @@ open Lean Elab Command
   Spliff.Circuits.blake3Compact_certified
   Spliff.Circuits.blake3Compact_size
   Spliff.Circuits.blake3Compact_kat
+  Spliff.Srel.chi_theta_iff
+  Spliff.Srel.theta_column
+  Spliff.Srel.checkRow_bilinear_iff
   Spliff.Srel.checkedEncode_roundtrip
   Spliff.Srel.skip_correct
   Spliff.Srel.checkForwardSatisfiesMatrix_iff

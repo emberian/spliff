@@ -63,13 +63,10 @@ pub unsafe extern "C" fn spliff_tpu_schedule_v1(
     ];
     data.extend(code);
     for r in &t.constraints {
-        if r.coefficients().any(|(w, _)| w >= t.num_wires) {
+        if r.bilinear().is_some() || !r.wires_in_range(t.num_wires) {
             return 0;
         }
         if let Some((u, v)) = r.mul_pair {
-            if u >= t.num_wires || v >= t.num_wires {
-                return 0;
-            }
             data[4] += 1;
             data.extend([u, v]);
         }
@@ -174,11 +171,7 @@ pub unsafe extern "C" fn spliff_tpu_begin_v1(
         || rows == 0
         || rows > i32::MAX as usize / 127
         || spliff_vulkan::schedule(t).is_err()
-        || t.constraints.iter().any(|r| {
-            r.mul_pair
-                .is_some_and(|(u, v)| u >= t.num_wires || v >= t.num_wires)
-                || r.coefficients().any(|(w, _)| w >= t.num_wires)
-        })
+        || t.constraints.iter().any(|r| !r.wires_in_range(t.num_wires))
     {
         return ptr::null_mut();
     }

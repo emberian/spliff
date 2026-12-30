@@ -24,27 +24,47 @@ impl Cone {
                     return Err("product wire");
                 }
                 v.rows.extend([[a, b], [XOR | a, b]]);
+            } else if let Some(gate) = row.bilinear() {
+                for form in gate.cone_forms() {
+                    v.affine(spec.num_wires, form)?;
+                }
             } else if row.is_affine_bit() {
-                let start = v.terms.len();
-                let mut norm = 0i32;
-                for (i, k) in row.coefficients() {
-                    if i >= spec.num_wires {
-                        return Err("affine wire");
-                    }
-                    norm = norm
-                        .checked_add(k.abs() as i32)
-                        .ok_or("affine sum exceeds i32")?;
-                    v.terms.push(i | ((k as u32) << 24));
-                }
-                if v.terms.len() >= AFFINE as usize {
-                    return Err("affine plan too large");
-                }
-                v.rows
-                    .push([AFFINE | start as u32, (v.terms.len() - start) as u32]);
+                v.affine(spec.num_wires, row.coefficients())?;
             }
         }
         Ok(v)
     }
+
+    fn affine(
+        &mut self,
+        width: u32,
+        terms: impl Iterator<Item = (u32, i64)>,
+    ) -> Result<(), &'static str> {
+        let start = self.terms.len();
+        let mut norm = 0i32;
+        for (i, mut k) in terms {
+            if i >= width {
+                return Err("affine wire");
+            }
+            norm = norm
+                .checked_add(k.abs() as i32)
+                .ok_or("affine sum exceeds i32")?;
+            // -2 times a signed byte can be +256. Split it into exact
+            // signed bytes for all backends sharing this descriptor.
+            while k != 0 {
+                let part = k.clamp(-128, 127);
+                self.terms.push(i | ((part as u32) << 24));
+                k -= part;
+            }
+        }
+        if self.terms.len() >= AFFINE as usize {
+            return Err("affine plan too large");
+        }
+        self.rows
+            .push([AFFINE | start as u32, (self.terms.len() - start) as u32]);
+        Ok(())
+    }
+
     pub fn encode(&self) -> Vec<u32> {
         let mut data = self.rows.as_flattened().to_vec();
         data.extend_from_slice(&self.terms);

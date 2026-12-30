@@ -241,8 +241,12 @@ impl Gates {
         {
             let c: [[u32; 64]; 5] = from_fn(|x| {
                 from_fn(|j| {
-                    if compact {
-                        return super::compact::parity5(&mut self.t, from_fn(|y| s[x + y * 5][j]));
+                    if let Some(tmp) = scratch {
+                        return super::compact::parity5(
+                            &mut self.t,
+                            tmp,
+                            from_fn(|y| s[x + y * 5][j]),
+                        );
                     }
                     let p = self.full(s[x][j], s[x + 5][j], s[x + 10][j]).0;
                     self.full(p, s[x + 15][j], s[x + 20][j]).0
@@ -254,8 +258,7 @@ impl Gates {
                     let d = parity(self, c[(x + 4) % 5][j], c[(x + 1) % 5][(j + 63) % 64]);
                     for y in 0..5 {
                         let p = x + 5 * y;
-                        b[y + 5 * ((2 * x + 3 * y) % 5)][(j + rot[p]) % 64] =
-                            parity(self, s[p][j], d);
+                        b[pi(x, y)][(j + rot[p]) % 64] = parity(self, s[p][j], d);
                     }
                 }
             }
@@ -509,6 +512,11 @@ pub(super) fn batch_clock(
 pub(super) const ROT: [usize; 25] = [
     0, 1, 62, 28, 27, 36, 44, 6, 55, 20, 3, 10, 43, 25, 39, 41, 45, 15, 21, 8, 18, 2, 61, 56, 14,
 ];
+/// Destination lane of π, with lanes numbered x + 5y.
+pub(super) fn pi(x: usize, y: usize) -> usize {
+    y + 5 * ((2 * x + 3 * y) % 5)
+}
+
 pub(crate) fn round(s: &mut [u64; 25], i: usize) {
     let c: [u64; 5] = from_fn(|x| (0..5).fold(0, |z, y| z ^ s[x + 5 * y]));
     let mut b = [0; 25];
@@ -516,7 +524,7 @@ pub(crate) fn round(s: &mut [u64; 25], i: usize) {
         let d = c[(x + 4) % 5] ^ c[(x + 1) % 5].rotate_left(1);
         for y in 0..5 {
             let p = x + 5 * y;
-            b[y + 5 * ((2 * x + 3 * y) % 5)] = (s[p] ^ d).rotate_left(ROT[p] as u32);
+            b[pi(x, y)] = (s[p] ^ d).rotate_left(ROT[p] as u32);
         }
     }
     for p in 0..25 {

@@ -173,17 +173,21 @@ fn boolean_form(g: &SparseRow, planes: &[u64]) -> Option<u64> {
         }
     }
 
+    signed_bits(g.coefficients(), planes)
+}
+
+fn signed_bits(terms: impl Iterator<Item = (u32, i64)> + Clone, planes: &[u64]) -> Option<u64> {
     // Work modulo a power of two strictly greater than norm+1. No
     // negative value in the possible range can alias either 0 or 1.
-    let norm = g.coefficients().map(|(_, c)| c.unsigned_abs()).sum::<u64>();
+    let norm = terms.clone().map(|(_, c)| c.unsigned_abs()).sum::<u64>();
     let bits = (norm + 1).ilog2() as usize + 1;
     let mut sum = [0u64; 64];
-    for (i, c) in g.coefficients() {
+    for (i, c) in terms {
         let mut magnitude = c.unsigned_abs();
         while magnitude != 0 {
             let shift = magnitude.trailing_zeros() as usize;
             magnitude &= magnitude - 1;
-            let mut carry = at(i);
+            let mut carry = planes[i as usize];
             for digit in &mut sum[shift..bits] {
                 let old = *digit;
                 *digit ^= carry;
@@ -194,15 +198,22 @@ fn boolean_form(g: &SparseRow, planes: &[u64]) -> Option<u64> {
     sum[1..bits].iter().all(|&v| v == 0).then_some(sum[0])
 }
 
-/// For Boolean inputs, f and a+b-2f are both Boolean iff f=a*b.
-/// Then a+b-2f is exactly a XOR b.
-pub(crate) fn virtual_bits(g: &SparseRow, planes: &[u64]) -> Option<(u64, Option<u64>)> {
-    let f = boolean_form(g, planes)?;
-    if let Some((a, b)) = g.mul_pair {
-        let (x, y) = (planes[a as usize], planes[b as usize]);
-        return (x & y == f).then_some((f, Some(x ^ y)));
+/// Check the exact signed forms before emitting any plane to Gram.
+pub(crate) fn virtual_bits(g: &SparseRow, planes: &[u64], mut emit: impl FnMut(u64)) -> Option<()> {
+    if let Some(product) = g.bilinear() {
+        for form in product.cone_forms() {
+            emit(signed_bits(form, planes)?);
+        }
+    } else {
+        let f = boolean_form(g, planes)?;
+        emit(f);
+        if let Some((a, b)) = g.mul_pair {
+            let (x, y) = (planes[a as usize], planes[b as usize]);
+            (x & y == f).then_some(())?;
+            emit(x ^ y);
+        }
     }
-    Some((f, None))
+    Some(())
 }
 
 // Four columns from each side stay live across all sixteen products.

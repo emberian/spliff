@@ -229,7 +229,7 @@ pub(crate) fn compile_inner<const WITH_LINKS: bool>(
                 }
             }
             for r in &spec.constraints {
-                sys.equations.push(compile_gate(r, width, base)?);
+                compile_gate(&mut sys.equations, r, width, base)?;
             }
         }
     }
@@ -240,17 +240,39 @@ pub(crate) fn compile_inner<const WITH_LINKS: bool>(
     Some((sys, links))
 }
 
-fn compile_gate(r: &spliff_core::srel::SparseRow, width: usize, base: usize) -> Option<Equation> {
+fn compile_gate(
+    gates: &mut Vec<Equation>,
+    r: &spliff_core::srel::SparseRow,
+    width: usize,
+    base: usize,
+) -> Option<()> {
     let var = |w: u32| ((w as usize) < width).then(|| base + w as usize);
     let mut f = Form::default();
     for (i, k) in r.coefficients() {
         f.term(var(i)?, k);
     }
-    Some(match r.kind() {
+    let equation = match r.kind() {
+        RowKind::BilinearProduct => {
+            let gate = r.bilinear()?;
+            let mut factor = |terms: &[(u32, i8)]| {
+                let mut x = Form::default();
+                for &(i, k) in terms {
+                    x.term(var(i)?, i64::from(k));
+                }
+                // Equality alone allows non-Boolean factors, e.g. 2 * 0.
+                if !spliff_core::srel::BilinearProduct::is_literal(terms) {
+                    gates.push(Equation(x.clone(), x.clone(), x.clone()));
+                }
+                Some(x)
+            };
+            Equation(factor(gate.lhs)?, factor(gate.rhs)?, f)
+        }
         RowKind::Product(a, b) => Equation(Form::var(var(a)?), Form::var(var(b)?), f),
         RowKind::AffineBit => Equation(f.clone(), f.clone(), f),
         RowKind::Linear | RowKind::Weighted => Equation(f, Form::one(), Form::default()),
-    })
+    };
+    gates.push(equation);
+    Some(())
 }
 
 /// Relation owned by a verifier key. As with the terminal matrix, a
@@ -317,11 +339,10 @@ impl PreparedRelation {
             if width < 2 || public > width - 2 {
                 return None;
             }
-            let gates = t
-                .constraints
-                .iter()
-                .map(|r| compile_gate(r, width, 0))
-                .collect::<Option<Vec<_>>>()?;
+            let mut gates = Vec::with_capacity(t.constraints.len());
+            for r in &t.constraints {
+                compile_gate(&mut gates, r, width, 0)?;
+            }
             templates.push(Template {
                 width,
                 public,

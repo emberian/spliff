@@ -570,7 +570,7 @@ impl<'a> PackedWitness<'a> {
                         // constraints also allow wide, shifted coefficients.
                         for g in &spec.constraints {
                             if !g.is_linear() {
-                                crate::binary::virtual_bits(g, &wp)
+                                crate::binary::virtual_bits(g, &wp, |_| {})
                                     .ok_or(ProveError::InvalidRow)?;
                                 continue;
                             }
@@ -830,9 +830,7 @@ impl<'a> PackedWitness<'a> {
                         }
                         forms.clear();
                         for g in spec.constraints.iter().filter(|g| !g.is_linear()) {
-                            let (f, d) = virtual_bits(g, &planes)?;
-                            forms.push(f);
-                            forms.extend(d);
+                            virtual_bits(g, &planes, |x| forms.push(x))?;
                         }
                         for src in forms.chunks(64) {
                             let mut tile = [0; 64];
@@ -2390,6 +2388,18 @@ pub(crate) fn prove_with_width(
             }
         }
         for g in spec.constraints.iter().filter(|g| !g.is_linear()) {
+            if let Some(product) = g.bilinear() {
+                for form in product.cone_forms() {
+                    let mut f = [0i64; TAU];
+                    for (ix, coeff) in form {
+                        for (x, &y) in f.iter_mut().zip(&z[ix as usize]) {
+                            *x += coeff * i64::from(y);
+                        }
+                    }
+                    push(f);
+                }
+                continue;
+            }
             let mut f = [0i64; TAU];
             for (ix, coeff) in g.coefficients() {
                 for (x, &y) in f.iter_mut().zip(&z[ix as usize]) {

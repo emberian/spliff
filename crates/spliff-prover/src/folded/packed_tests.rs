@@ -18,6 +18,16 @@ fn sample(widths: &[u32], rows: &[usize], run: impl FnOnce(&mut PackedWitness<'_
                     SparseRow::linear(vec![(0, 1)]),
                     SparseRow::affine_bit(vec![(1, 1), (2, -1)]),
                     SparseRow::product(vec![(4, 1)], 2, 3),
+                    SparseRow::bilinear_product(
+                        vec![(2, 1), (4, -1)],
+                        vec![(1, 1), (3, -1)],
+                        vec![(2, 1)],
+                    ),
+                    SparseRow::bilinear_product(
+                        vec![(4, 2), (4, -1)],
+                        vec![(2, 2), (2, -1)],
+                        vec![(3, 2), (3, -1)],
+                    ),
                 ],
             })
             .collect(),
@@ -136,7 +146,11 @@ fn fast_gram_matches_reference() {
 
 #[test]
 fn virtual_planes_match_signed_forms_and_reject_bad_carries() {
-    use crate::binary::virtual_bits;
+    fn virtual_bits(row: &SparseRow, planes: &[u64]) -> Option<Vec<u64>> {
+        let mut out = vec![];
+        crate::binary::virtual_bits(row, planes, |x| out.push(x))?;
+        Some(out)
+    }
     let (a, b, c) = (
         0xaaaa_aaaa_aaaa_aaaau64,
         0xcccc_cccc_cccc_cccc,
@@ -145,17 +159,23 @@ fn virtual_planes_match_signed_forms_and_reject_bad_carries() {
     let mut planes = [a, b, c, a & b, (a & b) ^ ((a ^ b) & c)];
     let half = SparseRow::affine_bit(vec![(0, 1), (1, 1), (3, -2)]);
     let full = SparseRow::affine_bit(vec![(0, 1), (1, 1), (2, 1), (4, -2)]);
-    assert_eq!(virtual_bits(&half, &planes), Some((a ^ b, None)));
-    assert_eq!(virtual_bits(&full, &planes), Some((a ^ b ^ c, None)));
+    assert_eq!(virtual_bits(&half, &planes), Some(vec![a ^ b]));
+    assert_eq!(virtual_bits(&full, &planes), Some(vec![a ^ b ^ c]));
     let wide = SparseRow::product(vec![(0, -128), (3, 1), (0, 127), (0, 1)], 0, 1);
-    assert_eq!(virtual_bits(&wide, &planes), Some((a & b, Some(a ^ b))));
+    assert_eq!(virtual_bits(&wide, &planes), Some(vec![a & b, a ^ b]));
     for k in [-128, -7, -1, 2, 127] {
         let invalid = SparseRow::affine_bit(vec![(0, k)]);
         assert!(virtual_bits(&invalid, &planes).is_none());
     }
+    let product = SparseRow::bilinear_product(
+        vec![(3, 1), (0, -128), (0, 127), (0, 1)],
+        vec![(0, 2), (0, -1)],
+        vec![(1, 2), (1, -1)],
+    );
+    assert_eq!(virtual_bits(&product, &planes), Some(vec![a, b, a & b, a ^ b]));
     planes[3] ^= 1 << 63;
     planes[4] ^= 1 << 63;
-    for row in [&half, &full, &wide] {
+    for row in [&half, &full, &wide, &product] {
         assert!(virtual_bits(row, &planes).is_none());
     }
 }

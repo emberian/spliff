@@ -64,6 +64,48 @@ pub enum RowKind {
     AffineBit,
     /// L(w) = 0 with power-of-two weights.
     Weighted,
+    /// L(w) = A(w) * B(w), with both factors constrained to be bits.
+    BilinearProduct,
+}
+
+type Terms<'a> = &'a [(u32, i8)];
+
+/// Borrow the three unshifted forms of a tag-4 gate.
+#[derive(Clone, Copy)]
+pub struct BilinearProduct<'a> {
+    pub out: Terms<'a>,
+    pub lhs: Terms<'a>,
+    pub rhs: Terms<'a>,
+}
+
+impl<'a> BilinearProduct<'a> {
+    /// These forms are Boolean by the constant and physical wire checks.
+    pub fn is_literal(terms: Terms<'_>) -> bool {
+        matches!(terms, [] | [(_, 1)] | [(1, 1), (_, -1)])
+    }
+
+    /// Canonical order shared by the Gram matrix, sumcheck and transpose.
+    /// Physical bits and their complements already have Booleanity checks.
+    /// For a literal factor, use the parity-pruned cone (the other
+    /// factor's bit check and parity already force the integer product).
+    pub fn cone_forms(self) -> impl Iterator<Item = impl Iterator<Item = (u32, i64)> + Clone + 'a> {
+        let Self { out, lhs, rhs } = self;
+        let (a, b) = (Self::is_literal(lhs), Self::is_literal(rhs));
+        let single = |t| [(t, 1), (&[][..], 0), (&[][..], 0)];
+        [
+            (!a).then(|| single(lhs)),
+            (!b).then(|| single(rhs)),
+            (!a && !b && !Self::is_literal(out)).then(|| single(out)),
+            Some([(lhs, 1), (rhs, 1), (out, -2)]),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|parts| {
+            parts
+                .into_iter()
+                .flat_map(|(ts, scale)| ts.iter().map(move |&(w, k)| (w, i64::from(k) * scale)))
+        })
+    }
 }
 
 /// One sparse integer constraint. Use the constructors, [`Self::kind`] and
@@ -83,6 +125,7 @@ impl SparseRow {
     // for every tag, even when the coefficient is zero.
     const BIT: (u32, i8) = (u32::MAX, 0);
     const WEIGHTED: (u32, i8) = (u32::MAX, 1);
+    const BILINEAR: (u32, i8) = (u32::MAX, 2);
     const WIRE_BITS: u32 = 24;
     const WIRE_MASK: u32 = (1 << Self::WIRE_BITS) - 1;
     const MAX_SHIFT: u32 = 34;
@@ -102,6 +145,36 @@ impl SparseRow {
             mul_pair: Some((a, b)),
             ..Self::linear(terms)
         }
+    }
+
+    /// Require both inputs to be bits and the output to equal their product.
+    /// Store the three forms contiguously without enlarging ordinary rows.
+    pub fn bilinear_product(out: Vec<(u32, i8)>, lhs: Vec<(u32, i8)>, rhs: Vec<(u32, i8)>) -> Self {
+        let mut terms = Vec::with_capacity(3 + out.len() + lhs.len() + rhs.len());
+        terms.extend([
+            Self::BILINEAR,
+            (out.len().try_into().unwrap(), 0),
+            (lhs.len().try_into().unwrap(), 0),
+        ]);
+        terms.extend(out);
+        terms.extend(lhs);
+        terms.extend(rhs);
+        assert!(terms[3..].iter().all(|&(i, _)| i != u32::MAX));
+        Self {
+            terms,
+            mul_pair: None,
+        }
+    }
+
+    pub fn bilinear(&self) -> Option<BilinearProduct<'_>> {
+        let (None, [Self::BILINEAR, (n, 0), (m, 0), terms @ ..]) =
+            (self.mul_pair, self.terms.as_slice())
+        else {
+            return None;
+        };
+        let (out, rest) = terms.split_at_checked(*n as usize)?;
+        let (lhs, rhs) = rest.split_at_checked(*m as usize)?;
+        Some(BilinearProduct { out, lhs, rhs })
     }
 
     /// Require L(w) to be 0 or 1 without allocating a physical product wire.
@@ -131,6 +204,11 @@ impl SparseRow {
             (Some((a, b)), terms) => (RowKind::Product(a, b), terms),
             (None, [Self::BIT, terms @ ..]) => (RowKind::AffineBit, terms),
             (None, [Self::WEIGHTED, terms @ ..]) => (RowKind::Weighted, terms),
+            (None, terms @ [Self::BILINEAR, ..]) => {
+                self.bilinear().map_or((RowKind::Linear, terms), |g| {
+                    (RowKind::BilinearProduct, g.out)
+                })
+            }
             (None, terms) => (RowKind::Linear, terms),
         }
     }
@@ -168,7 +246,11 @@ impl SparseRow {
             );
         }
         let mut row = self.clone();
-        let start = row.terms.len() - terms.len();
+        let start = if kind == RowKind::BilinearProduct {
+            3
+        } else {
+            row.terms.len() - terms.len()
+        };
         for (w, _) in &mut row.terms[start..] {
             *w = map(*w);
             assert_ne!(*w, u32::MAX);
@@ -186,7 +268,7 @@ impl SparseRow {
     }
 
     /// Visit logical wire indices and signed, fully shifted coefficients.
-    pub fn coefficients(&self) -> impl ExactSizeIterator<Item = (u32, i64)> + '_ {
+    pub fn coefficients(&self) -> impl ExactSizeIterator<Item = (u32, i64)> + Clone + '_ {
         let (kind, terms) = self.parts();
         terms.iter().map(move |&(w, k)| {
             if kind == RowKind::Weighted {
@@ -201,6 +283,9 @@ impl SparseRow {
     pub fn wires_in_range(&self, width: u32) -> bool {
         self.mul_pair.is_none_or(|(a, b)| a < width && b < width)
             && self.coefficients().all(|(i, _)| i < width)
+            && self
+                .bilinear()
+                .is_none_or(|g| g.lhs.iter().chain(g.rhs).all(|&(i, _)| i < width))
     }
 
     fn valid_word(kind: RowKind, w: u32) -> bool {
@@ -217,28 +302,42 @@ impl SparseRow {
             1 => RowKind::Product(r.u32()?, r.u32()?),
             2 => RowKind::AffineBit,
             3 => RowKind::Weighted,
+            4 => RowKind::BilinearProduct,
             _ => return None,
         };
         let (marker, mul_pair) = match kind {
-            RowKind::Linear => (None, None),
+            RowKind::Linear | RowKind::BilinearProduct => (None, None),
             RowKind::Product(a, b) => (None, Some((a, b))),
             RowKind::AffineBit => (Some(Self::BIT), None),
             RowKind::Weighted => (Some(Self::WEIGHTED), None),
         };
         let mut terms = Vec::with_capacity(count + usize::from(marker.is_some()));
         terms.extend(marker);
-        for _ in 0..count {
-            let w = payload.u32()?;
-            if !Self::valid_word(kind, w) {
-                return None;
+        // Tag 4 appends two more length-prefixed forms to the output.
+        let mut append = |bytes: &mut Reader<'_>, n: usize| {
+            for _ in 0..n {
+                let w = bytes.u32()?;
+                if !Self::valid_word(kind, w) {
+                    return None;
+                }
+                terms.push((w, bytes.u8()? as i8));
             }
-            terms.push((w, payload.u8()? as i8));
+            Some(())
+        };
+        append(&mut payload, count)?;
+        if kind == RowKind::BilinearProduct {
+            let n = usize::from(r.u16()?);
+            let mut lhs = Reader(r.take(n * 5)?);
+            let m = usize::from(r.u16()?);
+            let mut rhs = Reader(r.take(m * 5)?);
+            append(&mut lhs, n)?;
+            append(&mut rhs, m)?;
+            terms.splice(..0, [Self::BILINEAR, (count as u32, 0), (n as u32, 0)]);
         }
         Some(Self { terms, mul_pair })
     }
 
-    fn encode(&self, out: &mut Vec<u8>) -> Option<()> {
-        let (kind, terms) = self.parts();
+    fn encode_terms(out: &mut Vec<u8>, kind: RowKind, terms: Terms<'_>) -> Option<()> {
         out.extend_from_slice(&u16::try_from(terms.len()).ok()?.to_le_bytes());
         for &(w, k) in terms {
             if !Self::valid_word(kind, w) {
@@ -247,6 +346,12 @@ impl SparseRow {
             out.extend_from_slice(&w.to_le_bytes());
             out.push(k as u8);
         }
+        Some(())
+    }
+
+    fn encode(&self, out: &mut Vec<u8>) -> Option<()> {
+        let (kind, terms) = self.parts();
+        Self::encode_terms(out, kind, terms)?;
         match kind {
             RowKind::Linear => out.push(0),
             RowKind::Product(u, v) => {
@@ -256,6 +361,12 @@ impl SparseRow {
             }
             RowKind::AffineBit => out.push(2),
             RowKind::Weighted => out.push(3),
+            RowKind::BilinearProduct => {
+                let g = self.bilinear()?;
+                out.push(4);
+                Self::encode_terms(out, kind, g.lhs)?;
+                Self::encode_terms(out, kind, g.rhs)?;
+            }
         }
         Some(())
     }
@@ -1079,6 +1190,16 @@ impl TableSpec {
             let valid = match row.kind() {
                 RowKind::Linear | RowKind::Weighted => lhs == 0,
                 RowKind::AffineBit => (0..=1).contains(&lhs),
+                RowKind::BilinearProduct => {
+                    let g = row.bilinear()?;
+                    let bit = |terms: Terms<'_>| {
+                        let n = terms.iter().try_fold(0i64, |acc, &(i, k)| {
+                            acc.checked_add(i64::from(k) * i64::from(*w.get(i as usize)?))
+                        })?;
+                        (0..=1).contains(&n).then_some(n)
+                    };
+                    lhs == bit(g.lhs)? * bit(g.rhs)?
+                }
                 RowKind::Product(u, v) => {
                     lhs == i64::from(*w.get(u as usize)? & *w.get(v as usize)?)
                 }
@@ -1215,6 +1336,11 @@ mod tests {
             SparseRow::product(alloc::vec![(4, 1)], 2, 3),
             SparseRow::affine_bit(alloc::vec![(2, -2)]),
             SparseRow::weighted([(0xffffff, -3, 34)]),
+            SparseRow::bilinear_product(
+                alloc::vec![(4, 1)],
+                alloc::vec![(2, -1)],
+                alloc::vec![(5, 1)]
+            ),
         ];
         assert!(rows[0].coefficients().eq([(0x21000001, -1)]));
         assert_eq!(rows[1].product_output(), Some(4));
@@ -1235,6 +1361,17 @@ mod tests {
         assert_eq!(mapped[1], SparseRow::product(alloc::vec![(3, 1)], 1, 2));
         assert_eq!(mapped[2], SparseRow::affine_bit(alloc::vec![(1, -2)]));
         assert_eq!(mapped[3], SparseRow::weighted([(0xfffffe, -3, 34)]));
+        assert_eq!(
+            mapped[4],
+            SparseRow::bilinear_product(
+                alloc::vec![(3, 1)],
+                alloc::vec![(1, -1)],
+                alloc::vec![(4, 1)]
+            )
+        );
+        assert!(rows[4].coefficients().eq([(4, 1)]));
+        assert!(!rows[4].wires_in_range(5));
+        assert!(rows[4].wires_in_range(6));
         let bundle = SrelBundle {
             name: String::new(),
             tables: alloc::vec![TableSpec {
@@ -1257,6 +1394,9 @@ mod tests {
             1, 0, 4, 0, 0, 0, 1, 1, 2, 0, 0, 0, 3, 0, 0, 0, // product
             1, 0, 2, 0, 0, 0, 254, 2, // affine bit
             1, 0, 255, 255, 255, 34, 253, 3, // weighted, maximum shift
+            1, 0, 4, 0, 0, 0, 1, 4, // product output and tag
+            1, 0, 2, 0, 0, 0, 255, // left
+            1, 0, 5, 0, 0, 0, 1, // right
         ];
         let start = 40;
         assert_eq!(&bytes[start..start + rows.len()], rows);
@@ -1265,13 +1405,64 @@ mod tests {
         assert_eq!(decoded, bundle);
         assert_eq!(digest, bundle.vk_digest());
         // Reserved wire, excessive shift and unknown tag.
-        for (offset, replacement) in [(2, &u32::MAX.to_le_bytes()[..]), (37, &[35]), (39, &[4])] {
+        for (offset, replacement) in [
+            (2, &u32::MAX.to_le_bytes()[..]),
+            (37, &[35]),
+            (39, &[5]),
+            (48, &[255, 255]),
+            (50, &u32::MAX.to_le_bytes()[..]),
+            (55, &[255, 255]),
+            (57, &u32::MAX.to_le_bytes()[..]),
+        ] {
             let range = start + offset..start + offset + replacement.len();
             bytes[range.clone()].copy_from_slice(replacement);
             assert!(SrelBundle::decode(&bytes).is_none());
             assert!(SrelBundle::decode_single_table_for_verify(&bytes).is_none());
             bytes[range].copy_from_slice(&rows[offset..offset + replacement.len()]);
         }
+    }
+
+    #[test]
+    fn bilinear_checks_each_signed_input_even_when_the_other_is_zero() {
+        let mut table = TableSpec {
+            name: String::new(),
+            num_wires: 5,
+            num_hints: 0,
+            public_ties: 3,
+            constraints: Vec::new(),
+            onehot_chunks: Vec::new(),
+            forward_schedule: Vec::new(),
+        };
+        for u in -2..=3 {
+            for v in -2..=3 {
+                for z in -2..=3 {
+                    let row = SparseRow::bilinear_product(
+                        alloc::vec![(4, z)],
+                        alloc::vec![(2, u)],
+                        alloc::vec![(3, v)],
+                    );
+                    let expected = matches!(u, 0 | 1) && matches!(v, 0 | 1) && z == u * v;
+                    assert_eq!(
+                        row.bilinear()
+                            .unwrap()
+                            .cone_forms()
+                            .all(|form| { matches!(form.map(|(_, k)| k).sum::<i64>(), 0 | 1) }),
+                        expected
+                    );
+                    table.constraints = alloc::vec![row];
+                    assert_eq!(
+                        table.check_forward_satisfies_matrix(&[true; 3], &[]),
+                        expected
+                    );
+                }
+            }
+        }
+        table.constraints = alloc::vec![SparseRow::bilinear_product(
+            Vec::new(),
+            Vec::new(),
+            alloc::vec![(5, 0)]
+        )];
+        assert!(!table.check_assignment(&[false, true, false, false, false]));
     }
 
     #[test]

@@ -124,6 +124,12 @@ open PositiveConeGram.GameExtractor
   and_cone3_nonneg
   topological_and_one_row_iff
   and_cone3_eq_zero_iff
+  bilinear_product_cone_nonneg
+  bilinear_product_cone_iff
+  bilinear_product_cone_left
+  bilinear_product_cone_right
+  bilinear_product_cone_bits
+  bilinear_product_cone_forms_iff
   topological_full_adder_one_row_iff
   full_adder_cone4_eq_zero_iff
   multi_operand_carry_cone_nonneg

@@ -105,8 +105,10 @@ cargo test --release -p spliff-apps --lib -- --ignored tree_batches full_batch m
   four rows per column. The Rust builder also supports variable BLAKE3
   lengths, counters and flags.
 * The default Keccak-f[1600] table handles all 24 rounds in one row of
-  139,847 wires with 1,600 input hints. Each permutation has its own
-  1,600-bit output. Standalone permutations need no Hotwire links.
+  103,047 wires with 1,600 input hints and a 1,600-bit output. Each
+  internal boundary combines χ and the next θ in one adder per bit.
+  The column quotient recovers the fifth θ bit. Standalone permutations
+  need no Hotwire links.
   `--fastbool` retains the linked round reference. Set `SPLIFF_SREL_DIR`
   to require specific hash fixtures, including the linked Lean Keccak
   fixture. Row counts and public statement layouts differ between the

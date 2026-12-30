@@ -69,7 +69,7 @@ fn add_scaled_i64(dst: &mut E4, val: E4, k: i64) {
 }
 
 /// Virtual cone row count for one panel of `spec` (physical wires + optional `active - wire`
-/// on partial panels + `affine_bit` rows + `2` rows per `mul_pair`).
+/// on partial panels + the surviving bit checks for each nonlinear row).
 pub fn table_v_count(spec: &TableSpec, has_partial: bool) -> usize {
     let mut n = spec.num_wires as usize;
     if has_partial {
@@ -80,6 +80,8 @@ pub fn table_v_count(spec: &TableSpec, has_partial: bool) -> usize {
             n += 1;
         } else if g.mul_pair.is_some() {
             n += 2;
+        } else if let Some(product) = g.bilinear() {
+            n += product.cone_forms().count();
         }
     }
     n
@@ -372,6 +374,15 @@ pub fn transpose_v_spec(spec: &TableSpec, has_partial: bool, eq_v: &[E4]) -> Vec
     }
     for g in &spec.constraints {
         if g.is_linear() {
+            continue;
+        }
+        if let Some(product) = g.bilinear() {
+            for form in product.cone_forms() {
+                for (ix, k) in form {
+                    add_scaled_i64(&mut w[ix as usize], eq_v[pos], k);
+                }
+                pos += 1;
+            }
             continue;
         }
         let ef = eq_v[pos];

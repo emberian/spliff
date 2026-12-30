@@ -1,3 +1,4 @@
+import PositiveConeGram.Gates
 import Spliff.Srel.Weighted
 import Spliff.Srel.Vm
 import Spliff.Rv64
@@ -9,6 +10,34 @@ the core library, so run its own Lake package after the core emitters.
 -/
 namespace Spliff.Srel
 set_option autoImplicit false
+
+open PositiveConeGram.Gates in
+/-- The executable tag-4 check on three in-range forms is precisely
+    vanishing of the integer cone on their signed evaluations. -/
+theorem checkRow_bilinear_iff (w : Array Bool) (a b out : Array (Wire × Int8)) (u v z : Int)
+    (ha : evalTerms w a = some u) (hb : evalTerms w b = some v)
+    (hz : evalTerms w out = some z) :
+    checkRow w ⟨out,.bilinearProduct a b⟩ = true ↔
+      boolDefect u + boolDefect v + boolDefect z + boolDefect (u + v - 2*z) = 0 := by
+  rw [bilinear_product_cone_iff]
+  have tag : (RowKind.bilinearProduct a b == RowKind.weighted) = false := rfl
+  simp [checkRow, tag, ha, hb, hz, and_assoc]
+
+/-- A compact permutation boundary checks the previous χ product on
+    the output side of a three-input adder. Here x already includes ι. -/
+theorem chi_theta_iff (x y z d w m : Int)
+    (hw : w = 0 ∨ w = 1) :
+    w + 2*m - x - d = (1-y)*z ↔
+      w = (x + (1-y)*z + d) % 2 ∧ m = (x + (1-y)*z + d) / 2 := by
+  omega
+
+/-- A single column quotient recovers the fifth θ bit and certifies
+    pre-θ column parity. Adding 1 + (1-d) to the count cancels d
+    in the fifth product equation. -/
+theorem theta_column (s c d q : Int) (hc : c = 0 ∨ c = 1) :
+    let w := c + 2*q - s - 2 + d
+    (s + w + 5*d) % 2 = c ∧ w - d = c + 2*q - s - 2 := by
+  omega
 
 /-! ## Lowering the certified builder's ordinary affine program -/
 
@@ -422,6 +451,15 @@ private def selfTest : IO Unit := do
     name := "test", numWires := 5, publicTies := 1
     forwardSchedule := #[.not 4 2, .and 3 4 1],
     onehotChunks := #[⟨2,1⟩], constraints := #[⟨#[(3,1)],.product 4 1⟩] }
+  let gate : SparseRow := ⟨#[(3,1)],.bilinearProduct #[(1,1),(2,-1)] #[(1,1)]⟩
+  let productTable := {t with constraints := #[gate]}
+  require (checkForwardSatisfiesMatrix productTable #[true] #[] &&
+    checkForwardSatisfiesMatrix productTable #[false] #[] &&
+    (checkedEncode {name := "product", tables := #[productTable]}).isSome)
+    "bilinear product"
+  require (!checkRow #[false,true] ⟨#[],.bilinearProduct #[(1,2)] #[]⟩ &&
+    !checkRow #[false,true] ⟨#[],.bilinearProduct #[] #[(2,0)]⟩)
+    "invalid factor"
   let valid := fun (ops : Array BitSliceOp) => checkSchedule {t with forwardSchedule := ops}
   require (checkForwardSatisfiesMatrix t #[true] #[]) "out-of-order wire numbers"
   require (!valid #[.not 4 2, .not 4 2, .not 3 2] && !valid #[.not 3 4, .not 4 2] &&

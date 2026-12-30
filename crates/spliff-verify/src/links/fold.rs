@@ -309,6 +309,14 @@ pub fn visit_v(
         if g.is_linear() {
             continue;
         }
+        if let Some(product) = g.bilinear() {
+            for mut form in product.cone_forms() {
+                emit(form.try_fold(0i64, |sum, (i, c)| {
+                    sum.checked_add(c.checked_mul(at(i as usize))?)
+                })?);
+            }
+            continue;
+        }
         let mut f = 0i64;
         for (i, c) in g.coefficients() {
             f = f.checked_add(c.checked_mul(at(i as usize))?)?;

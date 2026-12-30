@@ -681,13 +681,21 @@ fn compact_keccak_known_answers_and_links() -> Result<()> {
         assert_eq!(w.streams[0].total_rows(), states.len() as u64);
         assert!(w.srel.hotwire.is_none());
         assert!(t.check_schedule());
-        assert_eq!((t.num_wires, t.num_hints), (139847, 1600));
+        assert_eq!((t.num_wires, t.num_hints), (103_047, 1600));
+        assert_eq!(spliff_verify::folded::table_v_count(t, false), 157_767);
+        assert_eq!(
+            t.constraints
+                .iter()
+                .filter(|row| row.bilinear().is_some())
+                .count(),
+            23 * 1280
+        );
         let layout =
             spliff_verify::links::fold::Layout::new(&w.srel, vec![states.len()], &w.statement)
                 .unwrap();
         let fl = spliff_verify::folded::FoldedLayout::new(&w.srel, &layout).unwrap();
         assert!(!fl.non_linear);
-        assert_eq!(fl.sb_cnt, [5]);
+        assert_eq!(fl.sb_cnt, [4]);
         for (i, s) in states.iter().enumerate() {
             let out = bits(&outputs[i]);
             assert!(t.check_forward_satisfies_matrix(if public { &out } else { &[] }, &bits(s)));

@@ -35,6 +35,7 @@ inductive RowKind where
   | product (a b : Wire)
   | affineBit
   | weighted
+  | bilinearProduct (lhs rhs : Array (Wire × Int8))
   deriving DecidableEq, BEq
 
 structure SparseRow where
@@ -146,17 +147,21 @@ def chunks := vec fun (c : OneHotChunkSpec) => do
   u32 c.baseWire
   byte c.logWidth
 
-def row (r : SparseRow) : Put := do
-  u16 r.terms.size
-  for (w,k) in r.terms do
-    guard (w < 2^32-1 && (r.kind != .weighted || (w >>> 24) ≤ 34))
+def terms (xs : Array (Wire × Int8)) (weighted := false) : Put := do
+  u16 xs.size
+  for (w,k) in xs do
+    guard (w < 2^32-1 && (!weighted || (w >>> 24) ≤ 34))
     u32 w
     byte k.toUInt8
+
+def row (r : SparseRow) : Put := do
+  terms r.terms (r.kind == .weighted)
   match r.kind with
   | .linear => byte 0
   | .product a b => do byte 1; u32 a; u32 b
   | .affineBit => byte 2
   | .weighted => byte 3
+  | .bilinearProduct a b => do byte 4; terms a; terms b
 
 def op : BitSliceOp → Put
   | .hint d i => do byte 0; u32 d; u32 i
@@ -280,9 +285,13 @@ def opt {α : Type} (elem : Get α) : Get (Option α) := do
 
 def chunks : Get (Array OneHotChunkSpec) := vec do return ⟨← u32, ← byte⟩
 
-def row : Get SparseRow := do
+def readTerms : Get (Array (Wire × Int8)) := do
   let terms ← many (← u16) do return (← u32, (← byte).toInt8)
   guard (terms.all fun t => t.1 < 2^32-1)
+  return terms
+
+def row : Get SparseRow := do
+  let terms ← readTerms
   match ← byte with
   | 0 => return ⟨terms,.linear⟩
   | 1 => return ⟨terms,.product (← u32) (← u32)⟩
@@ -290,6 +299,7 @@ def row : Get SparseRow := do
   | 3 =>
     guard (terms.all fun t => (t.1 >>> 24) ≤ 34)
     return ⟨terms,.weighted⟩
+  | 4 => return ⟨terms,.bilinearProduct (← readTerms) (← readTerms)⟩
   | _ => failure
 
 def op : Get BitSliceOp := do
@@ -443,20 +453,29 @@ def checkChunk (w : Array Bool) (c : OneHotChunkSpec) : Bool := Id.run do
   return count == 1
 
 /-- Reject missing references even for terms with a zero coefficient. -/
-def checkRow (w : Array Bool) (r : SparseRow) : Bool := Id.run do
-  let mut lhs : Int := 0
-  for (id,k) in r.terms do
-    let (i,shift) := if r.kind == .weighted then (id % 2^24,id >>> 24) else (id,0)
-    if shift > 34 then return false
-    let some b := w[i]? | return false
-    if b then lhs := lhs + k.toInt * 2^shift
-  match r.kind with
-  | .linear | .weighted => return lhs == 0
-  | .affineBit => return lhs == 0 || lhs == 1
-  | .product a b =>
-    let some x := w[a]? | return false
-    let some y := w[b]? | return false
-    return lhs == (x && y).toNat
+def evalTerms (w : Array Bool) (xs : Array (Wire × Int8)) (weighted := false) : Option Int := do
+  let mut value : Int := 0
+  for (id,k) in xs do
+    let (i,shift) := if weighted then (id % 2^24,id >>> 24) else (id,0)
+    guard (shift ≤ 34)
+    if ← w[i]? then value := value + k.toInt * 2^shift
+  return value
+
+def checkRow (w : Array Bool) (r : SparseRow) : Bool :=
+  match evalTerms w r.terms (r.kind == .weighted) with
+  | none => false
+  | some z =>
+    match r.kind with
+    | .linear | .weighted => z == 0
+    | .affineBit => z == 0 || z == 1
+    | .product a b =>
+      match w[a]?, w[b]? with
+      | some x, some y => z == (x && y).toNat
+      | _, _ => false
+    | .bilinearProduct a b =>
+      match evalTerms w a, evalTerms w b with
+      | some u, some v => (u == 0 || u == 1) && (v == 0 || v == 1) && z == u * v
+      | _, _ => false
 
 def checkForwardSatisfiesMatrix (t : TableSpec) (pub hints : Array Bool) : Bool :=
   match runForward t pub hints with

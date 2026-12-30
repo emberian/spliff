@@ -174,6 +174,66 @@ theorem and_cone3_eq_zero_iff (x y z : Int) :
     have hu0 := (topological_and_one_row_iff x y z hx hy).mpr ⟨hz, hz_bit, hxor⟩
     omega
 
+/-- Tag 4 checks two integer forms and their product. No sign or
+    range assumptions on any of the three evaluations are needed. -/
+theorem bilinear_product_cone_nonneg (u v z : Int) :
+    0 ≤ boolDefect u + boolDefect v + boolDefect z + boolDefect (u + v - 2*z) := by
+  have := and_cone3_nonneg u v z
+  have := boolDefect_nonneg z
+  omega
+
+theorem bilinear_product_cone_iff (u v z : Int) :
+    boolDefect u + boolDefect v + boolDefect z + boolDefect (u + v - 2*z) = 0 ↔
+      (u = 0 ∨ u = 1) ∧ (v = 0 ∨ v = 1) ∧ z = u * v := by
+  constructor
+  · intro h
+    have := boolDefect_nonneg z
+    have := and_cone3_nonneg u v z
+    obtain ⟨hu,hv,hz,_⟩ := (and_cone3_eq_zero_iff u v z).mp (by omega)
+    exact ⟨hu,hv,hz⟩
+  · rintro ⟨hu,hv,rfl⟩
+    rcases hu with rfl | rfl <;> rcases hv with rfl | rfl <;> decide
+
+theorem bilinear_product_cone_left (u v z : Int) (hu : u = 0 ∨ u = 1) :
+    boolDefect v + boolDefect z + boolDefect (u + v - 2*z) = 0 ↔
+      (v = 0 ∨ v = 1) ∧ z = u * v := by
+  simpa only [(boolDefect_eq_zero_iff u).mpr hu, Int.zero_add, hu, true_and]
+    using bilinear_product_cone_iff u v z
+
+theorem bilinear_product_cone_right (u v z : Int) (hv : v = 0 ∨ v = 1) :
+    boolDefect u + boolDefect z + boolDefect (u + v - 2*z) = 0 ↔
+      (u = 0 ∨ u = 1) ∧ z = u * v := by
+  simpa only [(boolDefect_eq_zero_iff v).mpr hv, Int.add_zero, hv, true_and]
+    using bilinear_product_cone_iff u v z
+
+theorem bilinear_product_cone_bits (u v z : Int)
+    (hu : u = 0 ∨ u = 1) (hv : v = 0 ∨ v = 1) :
+    boolDefect z + boolDefect (u + v - 2*z) = 0 ↔ z = u * v := by
+  simpa only [(boolDefect_eq_zero_iff v).mpr hv, Int.zero_add, hv, true_and]
+    using bilinear_product_cone_left u v z hu
+
+/-- Tag 4 omits a literal input's defect. If either input is a
+    literal or the output is already a bit, it also omits the output
+    defect. This is the order and pruning used by cone_forms. -/
+theorem bilinear_product_cone_forms_iff (u v z : Int) (a b c : Bool)
+    (ha : a → u = 0 ∨ u = 1) (hb : b → v = 0 ∨ v = 1) (_hc : c → z = 0 ∨ z = 1) :
+    (if a then 0 else boolDefect u) + (if b then 0 else boolDefect v) +
+        (if a || b || c then 0 else boolDefect z) + boolDefect (u + v - 2*z) = 0 ↔
+      (u = 0 ∨ u = 1) ∧ (v = 0 ∨ v = 1) ∧ z = u * v := by
+  have drop (x : Int) (p : Bool) (h : p → x = 0 ∨ x = 1) :
+      (if p then 0 else boolDefect x) = boolDefect x := by
+    split
+    · exact ((boolDefect_eq_zero_iff x).mpr (h ‹_›)).symm
+    · rfl
+  rw [drop u a ha, drop v b hb]
+  split
+  · rw [Int.add_zero, and_cone3_eq_zero_iff]
+    constructor
+    · exact fun ⟨hu,hv,hz,_⟩ => ⟨hu,hv,hz⟩
+    · rintro ⟨hu,hv,rfl⟩
+      exact ⟨hu,hv,rfl,by rcases hu with rfl | rfl <;> rcases hv with rfl | rfl <;> decide⟩
+  · exact bilinear_product_cone_iff u v z
+
 /-! ## 3. 1-Row Topological Inductive Full-Adder (`3`-Way `XOR` + `Maj`) -/
 
 /-- **1-Row Topological Inductive Full-Adder Theorem**:

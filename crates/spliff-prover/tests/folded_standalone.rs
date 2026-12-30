@@ -19,6 +19,74 @@ impl TableInputStream for AndStream {
 }
 
 #[test]
+fn bilinear_direct_and_folded() {
+    use spliff_core::PrivacyMode;
+    use spliff_cpu::CpuEngine;
+    use spliff_prover::try_prove_relation;
+    let t = TableSpec {
+        name: "affine factors".into(),
+        num_wires: 5,
+        public_ties: 1,
+        num_hints: 1,
+        onehot_chunks: vec![],
+        constraints: vec![
+            // b - ab = (a XOR b)*b. The -128 term also exercises the
+            // wide positive coefficient in the CPU parity descriptor.
+            SparseRow::bilinear_product(
+                vec![(3, 1), (4, -1), (2, -128), (2, 127), (2, 1)],
+                vec![(2, 1), (3, 1), (4, -2)],
+                vec![(3, 1), (0, -1)],
+            ),
+        ],
+        forward_schedule: vec![
+            Hint {
+                dst: 3,
+                hint_idx: 0,
+            },
+            And { dst: 4, a: 2, b: 3 },
+        ],
+    };
+    // Compare the signed CPU descriptors on a folded (nonbinary)
+    // column. Truncating -2 * -128 would change the last coordinate.
+    let cone = spliff_cpu::cone::Cone::new(&t).unwrap();
+    assert_eq!(cone.rows.len(), 9);
+    let w = [0i64, 7, -3, 2, 1];
+    let mut actual = vec![];
+    for &[offset, len] in &cone.rows[5..] {
+        let start = (offset ^ spliff_cpu::cone::AFFINE) as usize;
+        let dot: i64 = cone.terms[start..start + len as usize]
+            .iter()
+            .map(|&term| w[(term & 0xff_ffff) as usize] * i64::from((term as i32) >> 24))
+            .sum();
+        actual.push(dot);
+    }
+    assert_eq!(actual, [-3, 2, 1, -3]);
+    let s = SrelBundle {
+        name: "bilinear".into(),
+        tables: vec![t],
+        shout_roms: vec![],
+        twist_memories: vec![],
+        hotwire: None,
+    };
+    let vk = VerifierKey::from_srel(SrelBundle::decode(&s.encode()).unwrap());
+    let profile = TerminalProfile::ZeroAbortZk;
+    let engine = CpuEngine::new();
+    for n in [32, 2008] {
+        let mut stmt = vec![0xaa; n / 8];
+        let stream = AndStream(n as u64);
+        let proof = if n == 32 {
+            try_prove_relation(&engine, &s, &stmt, &[&stream], PrivacyMode::ZkConstantTime)
+        } else {
+            prove_folded_standalone(&vk, &stmt, &[&stream], profile)
+        }
+        .unwrap();
+        assert!(vk.verify(&stmt, &proof));
+        stmt[0] ^= 1;
+        assert!(!vk.verify(&stmt, &proof));
+    }
+}
+
+#[test]
 fn folded_standalone_unlinked_and_sha256_and_rv64im() {
     // 1. Unlinked table exceeding direct limit (2000 rows * 5 wires = 10,000 coords)
     let t = TableSpec {

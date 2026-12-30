@@ -296,7 +296,7 @@ impl Builder {
 }
 
 // The five-input population fits exactly in (parity, lo, hi).
-pub(super) fn parity5(t: &mut TableSpec, [a, b, c, d, e]: [u32; 5]) -> u32 {
+pub(super) fn parity5(t: &mut TableSpec, scratch: u32, [a, b, c, d, e]: [u32; 5]) -> u32 {
     let parity = t.num_wires;
     let lo = parity + 1;
     let hi = parity + 2;
@@ -307,14 +307,19 @@ pub(super) fn parity5(t: &mut TableSpec, [a, b, c, d, e]: [u32; 5]) -> u32 {
         inputs: [a, b, c, d, e, 0, 0],
     });
     let mut v = a;
-    for bit in [b, c, d, e] {
+    for bit in [b, c, d] {
         t.forward_schedule.push(Xor {
-            dst: parity,
+            dst: scratch,
             a: v,
             b: bit,
         });
-        v = parity;
+        v = scratch;
     }
+    t.forward_schedule.push(Xor {
+        dst: parity,
+        a: scratch,
+        b: e,
+    });
     linear(
         t,
         [
@@ -331,8 +336,110 @@ pub(super) fn parity5(t: &mut TableSpec, [a, b, c, d, e]: [u32; 5]) -> u32 {
     parity
 }
 
-// One full permutation, in lane order x+5y and little-endian bit order.
-// Keep the output at 2..1602 for both public ties and private sponge links.
+type Form = Vec<(u32, i8)>;
+
+fn complement(bit: &[(u32, i8)]) -> Form {
+    let mut out = vec![(1, 1)];
+    out.extend(bit.iter().map(|&(i, c)| (i, -c)));
+    out
+}
+
+impl Builder {
+    // A virtual bit is its own reduction modulo two. Recompute its plane
+    // from just the odd coefficients, keeping the signed form for the proof.
+    fn plane(&mut self, form: &[(u32, i8)], dst: u32) -> u32 {
+        let mut terms = form.iter().filter(|(_, k)| k & 1 != 0).map(|&(w, _)| w);
+        let mut a = terms.next().unwrap_or(0);
+        for b in terms {
+            self.emit(Xor { dst, a, b });
+            a = dst;
+        }
+        a
+    }
+
+    // The next column parity is needed before any carries from that
+    // column can be written. Compute it on scratch, then replay χ when
+    // writing the fused adder. Only the column parity survives this pass.
+    fn chi(&mut self, b: &[Form], i: usize, rc: u64) -> (u32, u32) {
+        let [x, y, z] = neighbors(i);
+        let mut a = self.plane(&b[x], self.tmp(0));
+        if i < 64 && rc >> i & 1 != 0 {
+            self.emit(Not {
+                dst: self.tmp(0),
+                a,
+            });
+            a = self.tmp(0);
+        }
+        let p = self.tmp(1);
+        let y = self.plane(&b[y], p);
+        let z = self.plane(&b[z], self.tmp(2));
+        self.emit(Not { dst: p, a: y });
+        self.emit(And { dst: p, a: p, b: z });
+        (a, p)
+    }
+
+    fn chi_column(&mut self, b: &[Form], x: usize, j: usize, rc: u64) -> u32 {
+        let mut sum = 0;
+        for y in 0..5 {
+            let (a, p) = self.chi(b, 64 * (x + 5 * y) + j, rc);
+            if y != 0 {
+                self.emit(Xor {
+                    dst: self.tmp(4),
+                    a: sum,
+                    b: a,
+                });
+                sum = self.tmp(4);
+            } else {
+                sum = a;
+            }
+            let dst = if y == 4 { self.wire() } else { self.tmp(4) };
+            self.emit(Xor { dst, a: sum, b: p });
+            sum = dst;
+        }
+        sum
+    }
+
+    // w = x XOR ((!y) AND z) XOR d. Complementing x absorbs ι.
+    // The tag-4 output is the product itself, recovered from w and the
+    // one carry m. No product plane is committed.
+    fn bind_chi(&mut self, b: &[Form], i: usize, rc: u64, mut out: Form, m: u32) {
+        let [x, y, z] = neighbors(i);
+        out.push((m, 2));
+        if i < 64 && rc >> i & 1 != 0 {
+            out.push((1, -1));
+            out.extend_from_slice(&b[x]);
+        } else {
+            out.extend(b[x].iter().map(|&(w, k)| (w, -k)));
+        }
+        let mut lhs = complement(&b[y]);
+        if b[z].len() == 1 {
+            self.t
+                .constraints
+                .push(SparseRow::bilinear_product(out, lhs, b[z].clone()));
+        } else {
+            // Every B bit appears once as y. Check it there, so the
+            // neighboring gate need not repeat the same check on z.
+            if b[y].len() != 1 {
+                self.t.constraints.push(SparseRow::affine_bit(b[y].clone()));
+            }
+            lhs.extend_from_slice(&b[z]);
+            lhs.extend(out.into_iter().map(|(w, k)| (w, -2 * k)));
+            self.t.constraints.push(SparseRow::affine_bit(lhs));
+        }
+    }
+}
+
+fn neighbors(i: usize) -> [usize; 3] {
+    let base = i / 320 * 320;
+    from_fn(|k| base + (i + 64 * k) % 320)
+}
+
+fn rho_pi(x: usize, y: usize, j: usize) -> usize {
+    64 * circuit::pi(x, y) + (j + circuit::ROT[x + 5 * y]) % 64
+}
+
+// Keep output at 2..1602 for both public ties and private sponge links.
+// State between iterations is the input to χ, in ρ/π order.
 pub(crate) fn keccak(public_output: bool) -> TableSpec {
     let mut g = Builder::new(
         "keccak-f1600",
@@ -341,94 +448,94 @@ pub(crate) fn keccak(public_output: bool) -> TableSpec {
         if public_output { 1600 } else { 0 },
         5,
     );
-    let mut state = 1602;
-    // Visit the five inputs of each chi together. Inverting rho/pi here
-    // keeps just five theta parity planes live in the evaluator.
-    let mut source = [0; 25];
-    for i in 0..25 {
-        let (x, y) = (i % 5, i / 5);
-        source[y + 5 * ((2 * x + 3 * y) % 5)] = i;
-    }
-    for (round, rc) in circuit::RC.into_iter().enumerate() {
-        let last = round + 1 == circuit::RC.len();
-        let out = if last {
-            2
-        } else {
-            let base = g.t.num_wires;
-            g.t.num_wires += 1600;
-            base
-        };
-        let columns: [[u32; 64]; 5] = from_fn(|x| {
-            from_fn(|j| {
-                let bits = from_fn(|y| state + (64 * (x + 5 * y) + j) as u32);
-                parity5(&mut g.t, bits)
-            })
-        });
-        for base in (0..25).step_by(5) {
-            for j in 0..64 {
-                let b: [Bit; 5] = from_fn(|i| {
-                    let lane = source[base + i];
-                    let k = (64 + j - circuit::ROT[lane]) % 64;
-                    let a = state + (64 * lane + k) as u32;
-                    let l = columns[(lane + 4) % 5][k];
-                    let r = columns[(lane + 1) % 5][(k + 63) % 64];
-                    let m = g.wire();
-                    let plane = g.tmp(i);
-                    g.full(plane, m, a, l, r);
-                    let terms = vec![(a, 1), (l, 1), (r, 1), (m, -2)];
-                    g.t.constraints.push(SparseRow::affine_bit(terms.clone()));
-                    Bit { plane, terms }
+    let input = |x: usize, y: usize, j: usize| 1602 + (64 * (x + 5 * y) + j) as u32;
+    let adjacent =
+        |c: &[[u32; 64]; 5], x: usize, j: usize| (c[(x + 4) % 5][j], c[(x + 1) % 5][(j + 63) % 64]);
+    let c = from_fn(|x| from_fn(|j| parity5(&mut g.t, g.scratch, from_fn(|y| input(x, y, j)))));
+    let mut b = vec![Form::new(); 1600];
+    for x in 0..5 {
+        for j in 0..64 {
+            let (l, r) = adjacent(&c, x, j);
+            for y in 0..5 {
+                let a = input(x, y, j);
+                let m = g.wire();
+                g.emit(Maj3 {
+                    dst: m,
+                    a,
+                    b: l,
+                    c: r,
                 });
-                for i in 0..5 {
-                    let (x, y, z) = (&b[i], &b[(i + 1) % 5], &b[(i + 2) % 5]);
-                    let dst = out + (64 * (base + i) + j) as u32;
-                    let invert = base + i == 0 && rc >> j & 1 != 0;
-                    let carry = g.wire();
-                    g.emit(Not {
-                        dst: carry,
-                        a: y.plane,
-                    });
-                    g.emit(And {
-                        dst: carry,
-                        a: carry,
-                        b: z.plane,
-                    });
-                    if !(last && public_output) {
-                        g.emit(Xor {
-                            dst,
-                            a: x.plane,
-                            b: carry,
-                        });
-                        if invert {
-                            g.emit(Not { dst, a: dst });
-                        }
-                    }
-                    g.emit(And {
-                        dst: carry,
-                        a: x.plane,
-                        b: carry,
-                    });
-                    // Let u undo iota on dst. For integer p = u - x + 2*carry,
-                    // y - z + 2*p is a bit iff p = (!y & z). This forces
-                    // u = (x + p) mod 2 and the carry, even for public dst.
-                    let mut terms = Vec::with_capacity(15);
-                    for (bit, scale) in [(x, -2), (y, 1), (z, -1)] {
-                        terms.extend(bit.terms.iter().map(|&(w, k)| (w, scale * k)));
-                    }
-                    terms.push((carry, 4));
-                    if invert {
-                        terms.extend([(1, 2), (dst, -2)]);
+                // The first χ checks each virtual θ bit once.
+                b[rho_pi(x, y, j)] = vec![(a, 1), (l, 1), (r, 1), (m, -2)];
+            }
+        }
+    }
+
+    let (&last, rounds) = circuit::RC.split_last().unwrap();
+    for &rc in rounds {
+        let c = from_fn(|x| from_fn(|j| g.chi_column(&b, x, j, rc)));
+        let mut next = vec![Form::new(); 1600];
+        for x in 0..5 {
+            for j in 0..64 {
+                let (l, r) = adjacent(&c, x, j);
+                let dc = g.wire();
+                let d = g.tmp(3);
+                g.full(d, dc, l, r, 0);
+                let delta = [(l, 1), (r, 1), (dc, -2)];
+                g.t.constraints.push(SparseRow::affine_bit(delta.to_vec()));
+                let mut w = [0; 5];
+                for y in 0..5 {
+                    let i = 64 * (x + 5 * y) + j;
+                    let (a, p) = g.chi(&b, i, rc);
+                    let m = g.wire();
+                    let dst = if y == 4 { g.tmp(4) } else { g.wire() };
+                    g.full(dst, m, a, p, d);
+                    w[y] = dst;
+                    let pos = rho_pi(x, y, j);
+                    let out = if y != 4 {
+                        next[pos] = vec![(dst, 1)];
+                        let mut f = vec![(dst, 1)];
+                        f.extend(delta.map(|(id, k)| (id, -k)));
+                        f
                     } else {
-                        terms.push((dst, 2));
-                    }
-                    g.t.constraints.push(SparseRow::affine_bit(terms));
+                        // Five θ outputs have parity C XOR D. Count
+                        // sum(w) + (1-D) + 1 = C + 2q0 + 4q1 in [0,7].
+                        // Solve for w4-D. Its Booleanity after adding
+                        // D is checked by the *next* χ factors.
+                        let lo = g.wire();
+                        let hi = g.wire();
+                        g.emit(Not { dst: d, a: d });
+                        g.emit(SkipAdd {
+                            dst_lo: lo,
+                            dst_hi: hi,
+                            inputs: [w[0], w[1], w[2], w[3], w[4], d, 1],
+                        });
+                        let mut f = vec![(c[x][j], 1), (lo, 2), (hi, 4), (1, -2)];
+                        f.extend(w[..4].iter().map(|&id| (id, -1)));
+                        next[pos] = f.clone();
+                        next[pos].extend(delta);
+                        f
+                    };
+                    g.bind_chi(&b, i, rc, out, m);
                 }
             }
         }
-        state = out;
+        b = next;
+    }
+    for i in 0..1600 {
+        let (a, p) = g.chi(&b, i, last);
+        let dst = 2 + i as u32;
+        let m = g.wire();
+        if public_output {
+            g.emit(And { dst: m, a, b: p });
+        } else {
+            g.full(dst, m, a, p, 0);
+        }
+        g.bind_chi(&b, i, last, vec![(dst, 1)], m);
     }
     g.finish()
 }
+
 pub(super) fn build(hash: Hash) -> TableSpec {
     schedule(hash, 768)
 }
