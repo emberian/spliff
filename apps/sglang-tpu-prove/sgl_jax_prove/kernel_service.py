@@ -25,11 +25,13 @@ from . import stage1_kernels as k1
 OP_INFO, OP_PUT_KEY, OP_COMMIT, OP_GRAM, OP_BIN1, OP_OUTER, OP_FOLD, OP_PACKED_KEY, OP_PACKED = range(9)
 OP_BITNESS_INIT, OP_BITNESS_BATCH = 9, 10
 OP_COLUMN_INIT, OP_COLUMN_BATCH, OP_COLUMN_END = 11, 12, 13
+OP_DIGIT_KEY, OP_DIGIT = 14, 15
 NAMES = {OP_INFO: "info", OP_PUT_KEY: "put_key", OP_COMMIT: "commit", OP_GRAM: "gram",
          OP_BIN1: "bin1", OP_OUTER: "outer", OP_FOLD: "fold",
          OP_PACKED_KEY: "packed_key", OP_PACKED: "packed",
          OP_BITNESS_INIT: "bitness_init", OP_BITNESS_BATCH: "bitness_batch",
-         OP_COLUMN_INIT: "column_init", OP_COLUMN_BATCH: "column_batch", OP_COLUMN_END: "column_end"}
+         OP_COLUMN_INIT: "column_init", OP_COLUMN_BATCH: "column_batch", OP_COLUMN_END: "column_end",
+         OP_DIGIT_KEY: "digit_key", OP_DIGIT: "digit"}
 
 
 def read_exact(conn, n):
@@ -115,17 +117,21 @@ class Service:
         if op == OP_BITNESS_BATCH:
             offset, count = args
             return [self.keys["bitness"](offset, count, np.frombuffer(bufs[0], np.uint8))]
-        if op == OP_PACKED_KEY:
+        if op in (OP_PACKED_KEY, OP_DIGIT_KEY):
             from .packed_commit import PackedCommit
             rings, = args
             key = np.frombuffer(bufs[0], "<u8").reshape(rings, 7, 256)
             twiddles = np.frombuffer(bufs[1], "<u8")
-            self.keys["packed"] = PackedCommit(key, twiddles)
+            self.keys[NAMES[op]] = PackedCommit(key, twiddles)
             return []
         if op == OP_PACKED:
             columns, rings = args
             packed = np.frombuffer(bufs[0], "<u4").reshape(columns, rings, 8)
-            return [self.keys["packed"](packed).tobytes()]
+            return [self.keys[NAMES[OP_PACKED_KEY]](packed).tobytes()]
+        if op == OP_DIGIT:
+            columns, rings = args
+            values = np.frombuffer(bufs[0], "<i2").reshape(columns, rings, 256)
+            return [self.keys[NAMES[OP_DIGIT_KEY]](values).tobytes()]
         if op == OP_PUT_KEY:
             key_id, rings, rank, limbs, degree = args
             if (rank, limbs, degree) != (k1.RANK, k1.LIMBS, k1.D):

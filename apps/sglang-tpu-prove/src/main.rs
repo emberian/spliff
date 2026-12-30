@@ -8,8 +8,9 @@
 mod aligned;
 #[path = "../../sparkprove-zkml/src/field.rs"]
 mod field;
-#[path = "../../sparkprove-zkml/src/gaussian.rs"]
-mod gaussian;
+include!(concat!(env!("OUT_DIR"), "/masks.rs"));
+#[path = "../../sparkprove-zkml/src/lift.rs"]
+mod lift;
 #[path = "../../sparkprove-zkml/src/metal.rs"]
 mod metal;
 #[path = "../../sparkprove-zkml/src/storage.rs"]
@@ -37,6 +38,17 @@ mod routed;
 mod verifier;
 mod backend;
 mod qwen4;
+#[path = "qwen4/circuit.rs"]
+mod q4_circuit;
+#[path = "qwen4/proof.rs"]
+mod q4_proof;
+#[path = "qwen4/adjoint.rs"]
+mod q4_adjoint;
+#[path = "qwen4/choice_template.rs"]
+mod q4_choice_template;
+#[path = "qwen4/choice_adjoint.rs"]
+mod q4_choice_adjoint;
+use qwen4_wasm_verify::descriptor;
 #[path = "kernels_portable.rs"]
 mod kernels;
 
@@ -217,15 +229,22 @@ fn cli() -> Result<()> {
         constant_time_zk,
         report_skips: std::env::var_os("SPLIFF_REPORT_SKIPS").is_some(),
     };
+    const Q4_PROVE: &str = concat!("qwen4", "-prove");
     const USAGE: &str = concat!(
+        "sglang_tpu_prove qwen4-commit --fixture PRIVATE_TENSORS NEW_KEY_DIR\n",
+        "sglang_tpu_prove qwen4", "-prove PRIVATE_TENSORS KEY_DIR REQUEST PROOF\n",
+        "sglang_tpu_prove verify-qwen4 MODEL REQUEST PROOF\n",
         "SHAPE is small, matched, or layers,d,heads,groups,experts,top_k,vocab\n",
         "sglang_tpu_prove [--constant-time-zk] setup SHAPE {random|INT4_FILE} NEW_DIR\n",
         "sglang_tpu_prove qwen4-check-choices [PRIVATE_WITNESS] < PRIVATE_SCORES\n",
         "sglang_tpu_prove qwen4-commit-trace PRIVATE_TRACE NEW_KEY_DIR\n",
         "sglang_tpu_prove qwen4-check-reduction PRIVATE_TENSORS KEY_DIR PRIVATE_TRACE REQUEST\n",
+        "sglang_tpu_prove qwen4-check-choice-reduction MODEL PRIVATE_TRACE REQUEST\n",
+        "sglang_tpu_prove qwen4-check-products PRIVATE_TENSORS KEY_DIR PRIVATE_TRACE REQUEST\n",
         "sglang_tpu_prove qwen4-check-fold PRIVATE_TENSORS KEY_DIR PRIVATE_TRACE REQUEST\n",
         "sglang_tpu_prove qwen4-check-bitness PRIVATE_TENSORS MODEL REQUEST\n",
-        "sglang_tpu_prove qwen4-layout\n",
+        "sglang_tpu_prove qwen4-layout [--trace]\n",
+        "sglang_tpu_prove qwen4-components MODEL REQUEST\n",
         "sglang_tpu_prove qwen4-commit PRIVATE_TENSORS NEW_KEY_DIR\n",
         "sglang_tpu_prove qwen4-check-opening PRIVATE_TENSORS KEY_DIR\n",
         "sglang_tpu_prove [--constant-time-zk] prove KEY_DIR PROMPT_CSV STEPS NEW_DIR\n",
@@ -240,6 +259,21 @@ fn cli() -> Result<()> {
         }
         Some("qwen4-commit-trace") if args.len() == 3 && !constant_time_zk => {
             qwen4::commit_trace(Path::new(&args[1]), Path::new(&args[2]))?
+        }
+        Some("qwen4-check-choice-reduction") if args.len() == 4 && !constant_time_zk => {
+            qwen4::choice_reduction::audit(
+                Path::new(&args[1]),
+                Path::new(&args[2]),
+                Path::new(&args[3]),
+            )?
+        }
+        Some("qwen4-check-products") if args.len() == 5 && !constant_time_zk => {
+            qwen4::products::audit(
+                Path::new(&args[1]),
+                Path::new(&args[2]),
+                Path::new(&args[3]),
+                Path::new(&args[4]),
+            )?
         }
         Some("qwen4-check-fold" | "qwen4-check-reduction")
             if args.len() == 5 && !constant_time_zk =>
@@ -259,7 +293,38 @@ fn cli() -> Result<()> {
                 Path::new(&args[3]),
             )?
         }
+        Some("qwen4-components") if args.len() == 3 => {
+            let prepared = qwen4_wasm_verify::prepare_verifier(&read_file(&args[1], 14404)?)
+                .filter(|m| m.shared)
+                .ok_or("invalid Q4TEXT02 model")?;
+            let ids = qwen4_wasm_verify::parse_request(&read_file(&args[2], 272)?)
+                .ok_or("invalid request")?;
+            let router = q4_choice_template::template();
+            let digest = q4_adjoint::component_digest(&prepared.geometry, &router, &ids);
+            println!("{}", blake3::Hash::from(digest));
+        }
+        Some("qwen4-layout") if args.len() == 2 && args[1] == "--trace" => qwen4::describe_trace(),
         Some("qwen4-layout") if args.len() == 1 => qwen4::describe(),
+        Some("qwen4-commit") if args.len() == 4 && args[1] == "--fixture" && !constant_time_zk => {
+            qwen4::packet::setup(Path::new(&args[2]), Path::new(&args[3]))?
+        }
+        Some(Q4_PROVE) if args.len() == 5 && !constant_time_zk => {
+            qwen4::packet::prove(
+                Path::new(&args[1]),
+                Path::new(&args[2]),
+                &args[3],
+                Path::new(&args[4]),
+            )?
+        }
+        Some("verify-qwen4") if args.len() == 4 => {
+            let start = Instant::now();
+            let model = read_file(&args[1], 14404)?;
+            let request = read_file(&args[2], 272)?;
+            let proof = read_file(&args[3], q4_proof::MAX_PROOF)?;
+            qwen4::packet::verify(&model, &request, proof)?;
+            println!("ACCEPT layers=2 cpu_wall_ms={:.3}", millis(start));
+            return Ok(());
+        }
         Some("qwen4-commit") if args.len() == 3 && !constant_time_zk => {
             qwen4::setup(Path::new(&args[1]), Path::new(&args[2]))?
         }

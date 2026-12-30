@@ -22,14 +22,16 @@ class PackedCommit:
         self.combine = mod.get_function("combine_commit")
 
     def __call__(self, bits):
-        if (bits.dtype != np.uint32 or bits.ndim != 3 or bits.shape[1:] != (self.rings, 8)
+        digits = bits.dtype == np.int16
+        width = 256 if digits else 8
+        if (bits.dtype not in (np.uint32, np.int16) or bits.ndim != 3 or bits.shape[1:] != (self.rings, width)
                 or not 1 <= len(bits) <= 128):
             raise ValueError("packed column geometry")
         columns, tiles = len(bits), self.rings // 64
         partial = cp.empty((columns, tiles, 7, 256), dtype=cp.uint64)
         out = cp.empty((columns, 7, 256), dtype=cp.uint64)
         packed = cp.ascontiguousarray(cp.asarray(bits))
-        self.partial((columns, tiles), (128,), (packed, self.key, self.twiddles, partial))
+        self.partial((columns, tiles), (128,), (packed, self.key, self.twiddles, np.int32(digits), partial))
         self.combine((7, columns), (256,), (partial, np.int32(tiles), out))
         return cp.asnumpy(out)
 
@@ -97,7 +99,7 @@ class ColumnFold:
 
     def update(self, packed, challenges):
         columns, rings, _ = packed.shape
-        if not (1 <= columns <= 32 and rings == len(self.out) and challenges.shape == (columns, 256)):
+        if not (1 <= columns <= 256 and columns * rings <= 32 * 65536 and rings == len(self.out) and challenges.shape == (columns, 256)):
             raise ValueError("invalid fold batch")
         self.fold((rings,), (128,), (cp.asarray(packed), cp.asarray(challenges),
                                       self.twiddles, np.int32(columns), self.out))

@@ -18,10 +18,8 @@ __device__ __forceinline__ Word mul(Word a, Word b) {
     return reduce((v & mask) + (v >> 61) * c);
 }
 
-__device__ void transform_bits(const unsigned *w, const Word *twiddles, Word *a) {
+__device__ void transform(const Word *twiddles, Word *a) {
     const int t = threadIdx.x;
-    a[t] = (w[t / 32] >> (t % 32)) & 1;
-    a[t + 128] = (w[t / 32 + 4] >> (t % 32)) & 1;
     __syncthreads();
     #pragma unroll
     for (int k = 0; k < 8; k++) {
@@ -31,6 +29,13 @@ __device__ void transform_bits(const unsigned *w, const Word *twiddles, Word *a)
         a[i + d] = reduce(u + p - v);
         __syncthreads();
     }
+}
+
+__device__ void transform_bits(const unsigned *w, const Word *twiddles, Word *a) {
+    const int t = threadIdx.x;
+    a[t] = (w[t / 32] >> (t % 32)) & 1;
+    a[t + 128] = (w[t / 32 + 4] >> (t % 32)) & 1;
+    transform(twiddles, a);
 }
 
 // Accumulate the same sparse ring fold as the host, in the NTT basis.
@@ -49,16 +54,23 @@ extern "C" __global__ void fold_columns(const unsigned *bits, const Word *challe
     out[256 * r + t + 128] = y;
 }
 
+// The outer commitment uses the same transform on balanced signed digits.
 extern "C" __global__ void partial_commit(const unsigned *bits, const Word *key,
-                                          const Word *twiddles, Word *partial) {
+                                          const Word *twiddles, int digits, Word *partial) {
     __shared__ Word a[256];
     const int t = threadIdx.x;
     const int col = blockIdx.x;
     const int rings = gridDim.y * 64;
     Word sum[2][7] = {};
     for (int r = blockIdx.y * 64; r < (blockIdx.y + 1) * 64; r++) {
-        const unsigned *w = bits + (col * rings + r) * 8;
-        transform_bits(w, twiddles, a);
+        if (digits) {
+            const short *w = reinterpret_cast<const short *>(bits) + (col * rings + r) * 256;
+            a[t] = reduce(p + w[t]);
+            a[t + 128] = reduce(p + w[t + 128]);
+            transform(twiddles, a);
+        } else {
+            transform_bits(bits + (col * rings + r) * 8, twiddles, a);
+        }
         #pragma unroll
         for (int half = 0; half < 2; half++) {
             const int i = t + half * 128;

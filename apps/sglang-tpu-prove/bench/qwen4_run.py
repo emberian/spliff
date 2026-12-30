@@ -1,7 +1,7 @@
 """Drive Qwen4 checkpoint preparation, offline commitment and inference.
 
-Only --metadata-only may run without Linux and an NVIDIA GPU. There is no
-online Qwen4 prover yet. The private directory contains model material.
+Only --metadata-only may run without Linux and an NVIDIA GPU. The checkpoint
+run checks private reductions only. The private directory contains model material.
 """
 
 import argparse
@@ -83,14 +83,33 @@ def joint_reduction(binary, root):
     trace = root / "trace"
     command = [binary, "qwen4-check-reduction", root / "weights", root / "key", trace,
                root / "qwen4_35b_64tok.req"]
-    result = service_call(command, [])
+    result = service_call(command, ["commit", "packed", "outer"])
     bitness = result["bitness"]
     bits = (result["weight_columns"] + result["trace_columns"]) * (1 << 24)
     if not (result["roots_checked"] == 2 and result["image_matched"] and result["endpoints_replayed"]
+            and result.get("choices_replayed")
             and bitness["endpoint_checked"] and bitness["cuda"] and bitness["padded_bits"] == bits
-            and bitness["rounds"] == (bits + 1).bit_length()):
+            and bitness["rounds"] == (bits + 1).bit_length()
+            and result["folded_data_rings"] == 256 and result["blocks"] == bits // 65536):
         raise ValueError("incomplete private reduction")
     return result
+
+
+def arithmetic_reductions(binary, root):
+    """Replay two matrix and two choice sumchecks over the private files."""
+    weights, key, trace = root / "weights", root / "key", root / "trace"
+    req = root / "qwen4_35b_64tok.req"
+    products = json.loads(subprocess.check_output(
+        [binary, "qwen4-check-products", weights, key, trace, req], text=True))
+    choices = json.loads(subprocess.check_output(
+        [binary, "qwen4-check-choice-reduction", key / "qwen4_35b.model", trace, req], text=True))
+    if (products["matrices"] != 21125 or products["projection_rounds"] != 31
+            or products["selection_rounds"] != 19 or choices["router_rows"] != 2560
+            or choices["greedy_rows"] != 16 or choices["router_rounds"] != 25
+            or choices["score_rounds"] != 22 or not products["endpoints_checked"]
+            or not choices["endpoints_checked"]):
+        raise ValueError("incomplete private arithmetic reduction")
+    return dict(products=products, choices=choices)
 
 
 def run(binary, root, layout, packed=False, reductions=False):
@@ -114,22 +133,32 @@ def run(binary, root, layout, packed=False, reductions=False):
     subprocess.run(command, check=True)
     report = json.loads(forward.read_text())
     raw = struct.pack("<8sI48II16I", b"SPREQ001", 48, *report["prompt_ids"], 16, *report["generated_ids"])
-    if request.read_bytes() != raw or os.path.getsize(model) != 14404:
+    public = model.read_bytes()
+    if request.read_bytes() != raw or len(public) != 14404 or not public.startswith(b"Q4TEXT02"):
         raise ValueError("unexpected public file format")
-    replay = commit(binary, private, key, packed, replay=True)
-    if replay["columns"] != offline["columns"]:
-        raise ValueError("private opening geometry")
-    report.update(private_replay=replay, status="inference_and_offline_commitment_only", offline=offline,
-                  request_bytes=os.path.getsize(request), model_bytes=os.path.getsize(model))
-    report.update(model_sha256=hashlib.sha256(model.read_bytes()).hexdigest(),
+    if offline["columns"] != 14282 or offline["blocks"] != 256 * offline["columns"]:
+        raise ValueError("weight block geometry")
+    report.update(format="Q4TEXT02", public_inference_verified=False,
+                  status="inference_and_offline_commitment_only", offline=offline,
+                  request_bytes=len(raw), model_bytes=len(public))
+    report.update(model_sha256=hashlib.sha256(public).hexdigest(),
                   request_sha256=hashlib.sha256(raw).hexdigest())
     if reductions:
         joint = joint_reduction(binary, root)
         trace = report["private_activation_commitment"]
         if (joint["weight_columns"] != offline["columns"] or joint["trace_columns"] != trace["columns"]
+                or trace["columns"] != 479 or trace["blocks"] != trace["columns"] * 256
                 or not trace["gated_trace_matched"] or report["arithmetic_checks"]["matrices"] != 21125):
             raise ValueError("inconsistent reduction geometry")
-        report.update(private_reduction=joint, status="private_reductions_only")
+        arithmetic = arithmetic_reductions(binary, root)
+        report.update(private_reduction=joint, private_arithmetic_reductions=arithmetic,
+                      status="private_reductions_only")
+    else:
+        # The joint reduction already reconstructs the two openings.
+        replay = commit(binary, private, key, packed, replay=True)
+        if (replay["columns"], replay["blocks"]) != (offline["columns"], offline["blocks"]):
+            raise ValueError("private opening geometry")
+        report.update(private_replay=replay)
     (root / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
 
 
@@ -138,7 +167,7 @@ if __name__ == "__main__":
     parser.add_argument("--bin", type=Path, required=True)
     parser.add_argument("--packed", action="store_true", help="use CUDA and CuPy for packed bit columns")
     parser.add_argument("--reductions", action="store_true",
-                        help="commit the private trace and check masked bitness and the two-root column fold")
+                        help="commit the private trace and replay the sumchecks and two-root block fold")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--metadata-only", action="store_true")
     mode.add_argument("--private-run-dir", type=Path)

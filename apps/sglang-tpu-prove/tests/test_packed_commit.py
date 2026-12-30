@@ -17,7 +17,8 @@ def twiddles():
 
 
 def transform(bits, tw):
-    coeffs = np.unpackbits(bits.view(np.uint8), axis=-1, bitorder="little").astype(object)
+    coeffs = (bits.astype(object) if bits.dtype == np.int16 else
+              np.unpackbits(bits.view(np.uint8), axis=-1, bitorder="little").astype(object))
     for k in range(8):
         width = 128 >> k
         pairs = coeffs.reshape(*bits.shape[:2], -1, 2, width)
@@ -73,6 +74,10 @@ class Packed(unittest.TestCase):
         bits[2, -1, -1] = 1 << 31
         np.testing.assert_array_equal(op(bits), reference(bits, key, tw))
         np.testing.assert_array_equal(op(bits[-1:]), reference(bits[-1:], key, tw))
+        digits = rng.integers(-32768, 32768, (3, 128, 256), dtype=np.int16)
+        digits[0] = 0
+        digits[1, 0, :4] = [-32768, 32767, 1, -1]
+        np.testing.assert_array_equal(op(digits), reference(digits, key, tw))
 
 
 if __name__ == "__main__":

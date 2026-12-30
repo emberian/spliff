@@ -13,12 +13,12 @@ fn run(mut c: Command) {
 }
 
 fn main() {
-    // The portable public-input library uses no host or sibling sources.
+    let out = PathBuf::from(env::var("OUT_DIR").unwrap());
+    adapt_protocol(&out);
+    // The portable verifier uses only Rust modules.
     if env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("wasm32") {
         return;
     }
-    let out = PathBuf::from(env::var("OUT_DIR").unwrap());
-    adapt_protocol(&out);
     let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
     let os = env::var("CARGO_CFG_TARGET_OS").unwrap();
     let apple = os == "macos";
@@ -31,6 +31,7 @@ fn main() {
     let b3 = "../../third_party/blake3";
     for path in [
         format!("{app}/csrc/cap.cpp"),
+        format!("{app}/csrc/plane_lift.hpp"),
         format!("{headers}/spliff"),
         "../../prover/wire_domains.h".into(),
         b3.into(),
@@ -55,6 +56,7 @@ fn main() {
 
     let mut sources = vec![
         (format!("{app}/csrc/cap.cpp"), true),
+        (format!("{app}/csrc/cap.cpp"), true),
         (format!("{b3}/blake3.c"), false),
         (format!("{b3}/blake3_dispatch.c"), false),
         (format!("{b3}/blake3_portable.c"), false),
@@ -68,6 +70,16 @@ fn main() {
         let obj = out.join(format!("unit{i}.o"));
         let mut c = Command::new(if *is_cxx { &cxx } else { &cc });
         if *is_cxx {
+            // Keep the original terminal for previously issued integer packets.
+            let prefix = if i == 0 {
+                "legacy"
+            } else {
+                c.arg("-DSPARK_PLANE_LIFT");
+                "plane"
+            };
+            for name in ["bind", "open", "plane_lift"] {
+                c.arg(format!("-Dspark_{name}={prefix}_{name}"));
+            }
             c.args(["-std=c++20", "-I", headers, "-Wall", "-Wextra"]);
             c.args(["-Wno-unused-parameter", "-include", "unordered_map"]);
             if !arm {
@@ -114,8 +126,9 @@ fn adapt_protocol(out: &std::path::Path) {
     for name in modules {
         declarations.push_str(&format!("mod {name};\n"));
     }
+    std::fs::write(out.join("masks.rs"), "mod gaussian;\n").unwrap();
     std::fs::write(out.join("modules.rs"), declarations).unwrap();
-    for name in modules {
+    for name in modules.into_iter().chain(["gaussian", "cdt"]) {
         let src = source.join(format!("{name}.rs"));
         println!("cargo:rerun-if-changed={}", src.display());
         std::fs::copy(&src, out.join(src.file_name().unwrap())).unwrap();

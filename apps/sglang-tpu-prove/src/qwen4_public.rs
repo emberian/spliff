@@ -1,5 +1,82 @@
-//! Public-input parsing and the base-field part of the repeated Bin1
-//! contraction. No proof acceptance API until the full relation is wired.
+//! Q4TEXT model preparation, request parsing and standalone verification.
+#![cfg_attr(target_arch = "wasm32", allow(dead_code))]
+
+#[cfg(target_arch = "wasm32")]
+#[path = "../../sparkprove-zkml/src/wasm/cap.rs"]
+mod cap;
+#[cfg(target_arch = "wasm32")]
+#[path = "../../sparkprove-zkml/src/contract.rs"]
+mod contract;
+#[cfg(target_arch = "wasm32")]
+#[path = "../../sparkprove-zkml/src/field.rs"]
+mod field;
+#[cfg(target_arch = "wasm32")]
+#[path = "../../sparkprove-zkml/src/freivalds_zk.rs"]
+mod freivalds_zk;
+#[cfg(target_arch = "wasm32")]
+#[path = "kernels_portable.rs"]
+mod kernels;
+#[cfg(target_arch = "wasm32")]
+#[path = "../../sparkprove-zkml/src/lift.rs"]
+mod lift;
+#[cfg(target_arch = "wasm32")]
+#[path = "../../sparkprove-zkml/src/wasm/limbs.rs"]
+mod limbs;
+#[cfg(target_arch = "wasm32")]
+#[path = "../../sparkprove-zkml/src/metal.rs"]
+mod metal;
+#[cfg(target_arch = "wasm32")]
+#[path = "../../sparkprove-zkml/src/moe_transformer.rs"]
+mod moe_transformer;
+#[cfg(target_arch = "wasm32")]
+#[path = "../../sparkprove-zkml/src/wasm/poly.rs"]
+mod poly;
+#[cfg(target_arch = "wasm32")]
+#[path = "../../sparkprove-zkml/src/positive_cone.rs"]
+mod positive_cone;
+#[cfg(target_arch = "wasm32")]
+#[path = "../../sparkprove-zkml/src/wasm/q36.rs"]
+mod q36;
+#[cfg(target_arch = "wasm32")]
+#[path = "../../sparkprove-zkml/src/wasm/simd.rs"]
+mod simd;
+#[cfg(target_arch = "wasm32")]
+#[path = "../../sparkprove-zkml/src/wasm/stream.rs"]
+mod stream;
+#[cfg(target_arch = "wasm32")]
+#[path = "../../sparkprove-zkml/src/sumcheck.rs"]
+mod sumcheck;
+#[cfg(target_arch = "wasm32")]
+#[path = "../../sparkprove-zkml/src/terminal.rs"]
+mod terminal;
+#[cfg(target_arch = "wasm32")]
+#[path = "../../sparkprove-zkml/src/wasm/xof.rs"]
+mod xof;
+#[cfg(target_arch = "wasm32")]
+include!(concat!(env!("OUT_DIR"), "/modules.rs"));
+#[cfg(target_arch = "wasm32")]
+mod verifier;
+#[cfg(target_arch = "wasm32")]
+fn profile(_: &str) {}
+
+#[cfg(target_arch = "wasm32")]
+fn cached_matrix(
+    seed: [u8; 32],
+    n: usize,
+    expand: fn(&[u8; 32], usize) -> Vec<u64>,
+) -> std::sync::Arc<Vec<u64>> {
+    use std::{cell::RefCell, collections::BTreeMap, sync::Arc};
+    thread_local! {
+        static CACHE: RefCell<BTreeMap<[u8;32], Arc<Vec<u64>>>> = RefCell::default();
+    }
+    CACHE.with_borrow_mut(|cache| {
+        cache
+            .entry(seed)
+            .or_insert_with(|| Arc::new(simd::pack(expand(&seed, n))))
+            .clone()
+    })
+}
+
 #[path = "qwen4/descriptor.rs"]
 pub mod descriptor;
 const P: u64 = (1 << 61) - 49663;
@@ -10,8 +87,11 @@ const ROWS: usize = 256;
 const MASKS: usize = WIDTH * ROWS / 4;
 
 pub struct Prepared {
+    pub shared: bool,
     pub image: Box<[u64]>,
     pub geometry: descriptor::Geometry,
+    #[cfg(target_arch = "wasm32")]
+    router: positive_cone::Cone,
 }
 
 pub fn prepare_verifier(bytes: &[u8]) -> Option<Prepared> {
@@ -19,7 +99,8 @@ pub fn prepare_verifier(bytes: &[u8]) -> Option<Prepared> {
         return None;
     }
     let parts = descriptor::layout();
-    if !bytes.starts_with(&descriptor::header(&parts)) {
+    let shared = bytes.starts_with(&descriptor::header(&parts));
+    if !shared && !bytes.starts_with(&descriptor::legacy_header(&parts)) {
         return None;
     }
     let image: Box<[_]> = bytes[68..]
@@ -27,9 +108,25 @@ pub fn prepare_verifier(bytes: &[u8]) -> Option<Prepared> {
         .map(|w| u64::from_le_bytes(w.try_into().unwrap()))
         .collect();
     image.iter().all(|&x| x < P).then(|| Prepared {
+        shared,
         image,
         geometry: descriptor::geometry(&parts),
+        #[cfg(target_arch = "wasm32")]
+        router: q4_choice_template::template(),
     })
+}
+
+pub fn small_image(model: &[u8]) -> Option<Vec<u64>> {
+    if model.len() != MODEL || !model.starts_with(&descriptor::small_header()) {
+        return None;
+    }
+    model[68..]
+        .chunks_exact(8)
+        .map(|w| {
+            let x = u64::from_le_bytes(w.try_into().unwrap());
+            (x < P).then_some(x)
+        })
+        .collect()
 }
 
 pub fn parse_request(bytes: &[u8]) -> Option<[u32; 64]> {
@@ -135,7 +232,37 @@ mod abi {
     use std::cell::RefCell;
     const BLOCKS: usize = (1 << 24) / WIDTH;
     const COEFFS: usize = WIDTH + ROWS + 2 * BLOCKS;
+    struct Packet {
+        model: Vec<u8>,
+        image: Vec<u64>,
+        circuit: q4_circuit::Circuit,
+    }
+    impl Packet {
+        fn new(model: Vec<u8>) -> Option<Self> {
+            let image = small_image(&model)?;
+            let circuit = q4_circuit::Circuit::build(&[0; 64], None).ok()?;
+            q4_proof::prepare(&circuit.cone).ok()?;
+            Some(Self {
+                model,
+                image,
+                circuit,
+            })
+        }
+        fn verify(&mut self, data: &[u8]) -> bool {
+            let (q, proof) = data.split_at(REQUEST);
+            let Some(ids) = parse_request(q) else {
+                return false;
+            };
+            if self.circuit.bind(&ids).is_err() {
+                return false;
+            }
+            let mut tr = transcript::Tape::new(Some(proof.to_vec()), &self.model, q);
+            q4_proof::run(&mut tr, &self.circuit.cone, self.image.clone(), None).is_ok()
+        }
+    }
+    const _: () = assert!(q4_proof::MAX_PROOF + REQUEST <= MASKS + COEFFS * 8);
     thread_local! {
+        static PACKET: RefCell<Option<Packet>> = const { RefCell::new(None) };
         static MODEL_ROOT: RefCell<Option<Prepared>> = const { RefCell::new(None) };
         static DATA: RefCell<Vec<u64>> = RefCell::new(vec![0; MASKS/8 + COEFFS]);
     }
@@ -155,6 +282,7 @@ mod abi {
     }
     #[no_mangle]
     pub extern "C" fn prepare_verifier(n: usize) -> bool {
+        PACKET.replace(None);
         let model = if n == MODEL {
             super::prepare_verifier(&bytes(n))
         } else {
@@ -162,6 +290,23 @@ mod abi {
         };
         MODEL_ROOT.replace(model); // Clear stale state on failure too.
         MODEL_ROOT.with_borrow(|m| m.is_some())
+    }
+    #[no_mangle]
+    pub extern "C" fn prepare_qwen4_verifier(n: usize) -> bool {
+        MODEL_ROOT.replace(None);
+        PACKET.replace(None);
+        if n != MODEL {
+            return false;
+        }
+        PACKET.replace(Packet::new(bytes(n)));
+        PACKET.with_borrow(|x| x.is_some())
+    }
+    #[no_mangle]
+    pub extern "C" fn verify_qwen4_packet(q: usize, proof: usize) -> bool {
+        if q != REQUEST || proof == 0 || proof > q4_proof::MAX_PROOF {
+            return false;
+        }
+        PACKET.with_borrow_mut(|p| p.as_mut().is_some_and(|v| v.verify(&bytes(q + proof))))
     }
     #[no_mangle]
     pub extern "C" fn padded_bits() -> u64 {
@@ -172,6 +317,27 @@ mod abi {
         n == REQUEST
             && MODEL_ROOT.with_borrow(|m| m.is_some())
             && parse_request(&bytes(n)).is_some()
+    }
+    #[no_mangle]
+    pub extern "C" fn transpose_component(n: usize) -> bool {
+        if n != REQUEST {
+            return false;
+        }
+        let Some(ids) = parse_request(&bytes(n)) else {
+            return false;
+        };
+        MODEL_ROOT.with_borrow(|m| {
+            let Some(m) = m.as_ref().filter(|m| m.shared) else {
+                return false;
+            };
+            let digest = q4_adjoint::component_digest(&m.geometry, &m.router, &ids);
+            DATA.with_borrow_mut(|data| {
+                for (word, bytes) in data.iter_mut().zip(digest.chunks_exact(8)) {
+                    *word = u64::from_le_bytes(bytes.try_into().unwrap());
+                }
+            });
+            true
+        })
     }
     #[no_mangle]
     pub extern "C" fn bin1_column() -> u64 {
@@ -200,6 +366,18 @@ mod tests {
         assert_eq!(v.geometry.matrices, 21_125);
         assert_eq!(v.geometry.weight_columns(), 14_282);
         assert_eq!(v.geometry.trace_columns(), 479);
+        assert_eq!(v.geometry.weight_blocks(), 3_656_192);
+        assert_eq!(v.geometry.trace_blocks(), 122_624);
+        assert!(small_image(m).is_none());
+        let mut short = descriptor::small_header();
+        short.extend_from_slice(&m[68..]);
+        assert!(prepare_verifier(&short).is_none());
+        assert!(small_image(&short).is_some());
+        let mut shared = *m;
+        shared[..8].copy_from_slice(descriptor::MAGIC);
+        assert!(prepare_verifier(&shared).unwrap().shared);
+        shared[8] = 2;
+        assert!(prepare_verifier(&shared).is_none());
         assert_eq!(v.geometry.padded_bits(), 14_761 * (1_u64 << 24));
         assert!(parse_request(q).is_some());
         let mut bad = *m;
@@ -244,3 +422,23 @@ mod tests {
         );
     }
 }
+
+#[cfg(target_arch = "wasm32")]
+#[path = "qwen4/circuit.rs"]
+mod q4_circuit;
+
+#[cfg(target_arch = "wasm32")]
+#[path = "qwen4/proof.rs"]
+mod q4_proof;
+
+#[cfg(target_arch = "wasm32")]
+#[path = "qwen4/adjoint.rs"]
+mod q4_adjoint;
+
+#[cfg(target_arch = "wasm32")]
+#[path = "qwen4/choice_template.rs"]
+mod q4_choice_template;
+
+#[cfg(target_arch = "wasm32")]
+#[path = "qwen4/choice_adjoint.rs"]
+mod q4_choice_adjoint;

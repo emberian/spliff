@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import struct
 import sys
@@ -14,10 +15,24 @@ from unittest.mock import patch
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bench"))
+import qwen4_packet
 import qwen4_checkpoint as ckpt
 import qwen4_forward as fw
 import qwen4_run as run
 import qwen4_trace as trace
+
+
+class PublicPacket(unittest.TestCase):
+    def test_two_layer_standalone(self):
+        target = Path(os.environ.get("CARGO_TARGET_DIR", "target"))
+        binary = target / "release/sglang_tpu_prove"
+        wasm = target / "wasm32-unknown-unknown/release/qwen4_wasm_verify.wasm"
+        if not binary.exists() or not wasm.exists():
+            self.skipTest("build both release targets for the packet test")
+        with tempfile.TemporaryDirectory() as d:
+            stats, report = qwen4_packet.exercise(binary.resolve(), Path(d))
+        self.assertEqual(stats["layers"], 2)
+        self.assertEqual(json.loads(report), dict(layers=2, probes=25, false_accepts=0))
 
 
 class Checkpoint(unittest.TestCase):
@@ -100,8 +115,34 @@ class PrivateTrace(unittest.TestCase):
         req = (packet / "qwen4_35b_64tok.req").read_bytes()
         self.assertEqual(req, fw.request_bytes(report["prompt_ids"], report["generated_ids"]))
         self.assertEqual(hashlib.sha256(req).hexdigest(), trial["request_sha256"])
+        self.assertEqual((packet / "qwen4_35b.model").read_bytes()[:8], b"Q4TEXT02")
+        self.assertEqual(report["offline"]["blocks"], 14282 * 256)
+        trace_info = report["private_activation_commitment"]
+        self.assertEqual(trace_info["blocks"], 479 * 256)
+        self.assertTrue(trace_info["gated_trace_matched"] and trace_info["packed_choices_matched"])
+        self.assertEqual(report["request_sha256"], hashlib.sha256(req).hexdigest())
+        self.assertEqual(report["format"], "Q4TEXT02")
+        if "private_reduction" in report:
+            current = report["private_reduction"]
+            self.assertEqual(current["bitness"]["rounds"], 38)
+            self.assertTrue(current["choices_replayed"] and current["endpoints_replayed"])
+            self.assertEqual(current["folded_data_rings"], 256)
+            self.assertEqual(current["blocks"], (14282 + 479) * 256)
+            with patch.object(run, "service_call", return_value=current):
+                self.assertEqual(run.joint_reduction("binary", root), current)
+        if "private_arithmetic_reductions" in report:
+            reductions = report["private_arithmetic_reductions"]
+            raw = [json.dumps(reductions[k]) for k in ["products", "choices"]]
+            with patch("subprocess.check_output", side_effect=raw):
+                self.assertEqual(run.arithmetic_reductions("binary", root), reductions)
         result = trial["joint_reduction"]
+        self.assertEqual(result["folded_data_rings"], 65536)
+        # Historical results used whole-column folds. Require the new
+        # block count and short fold on all subsequent runs.
         with patch.object(run, "service_call", return_value=result):
+            with self.assertRaises(ValueError):
+                run.joint_reduction("binary", root)
+            result.update(folded_data_rings=256, blocks=(14282 + 479) * 256, choices_replayed=True)
             self.assertEqual(run.joint_reduction("binary", root), result)
             result["bitness"]["padded_bits"] &= 0xffffffff
             with self.assertRaises(ValueError):

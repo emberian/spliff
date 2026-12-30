@@ -1,5 +1,3 @@
-// Only the public-input and Bin1 components are available for Q4TEXT01.
-// Do not return a successful verification status for an unsupported proof.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
@@ -7,26 +5,82 @@ import { join } from 'node:path';
 import { performance } from 'node:perf_hooks';
 
 const [dir = 'results/qwen4_35b_packet', option] = process.argv.slice(2);
-if (option !== '--components' || existsSync(join(dir, 'qwen4_35b_64tok.bin'))) {
-  console.error('Full Qwen4 proof verification is unavailable. Use --components for public-input and Bin1 tests only.');
-  process.exit(2);
-}
+if (option && !['--components', '--test'].includes(option)) throw new Error('Unknown option');
 const target = process.env.CARGO_TARGET_DIR ?? 'target';
 const path = join(target, 'wasm32-unknown-unknown', 'release', 'qwen4_wasm_verify.wasm');
 const module = new WebAssembly.Module(readFileSync(path));
 assert.deepEqual(WebAssembly.Module.imports(module), []);
 const { exports: w } = new WebAssembly.Instance(module);
 assert.equal(w.memory.buffer instanceof SharedArrayBuffer, false);
-const report = JSON.parse(readFileSync(new URL('./results/qwen4_35b_full.json', import.meta.url)));
 const model = readFileSync(join(dir, 'qwen4_35b.model'));
 const req = readFileSync(join(dir, 'qwen4_35b_64tok.req'));
-for (const [data, expected] of [[model, report.model_sha256], [req, report.request_sha256]]) {
-  assert.equal(createHash('sha256').update(data).digest('hex'), expected);
-}
 const ptr = w.input_buffer();
 function copy(bytes) {
   new Uint8Array(w.memory.buffer, ptr, bytes.length).set(bytes);
   return bytes.length;
+}
+if (option !== '--components') {
+  const file = join(dir, 'qwen4_35b_64tok.bin');
+  if (!existsSync(file)) {
+    console.error('Missing Q4TEXT inference proof.');
+    process.exit(2);
+  }
+  const proof = readFileSync(file);
+  assert.equal(model.length, 14404);
+  assert.equal(req.length, 272);
+  assert.ok(proof.length > 0 && proof.length <= 300 * 1024);
+  const verify = (q, b) => {
+    copy(Buffer.concat([q, b]));
+    return w.verify_qwen4_packet(q.length, b.length);
+  };
+  assert.equal(verify(req, proof), 0);
+  const start = performance.now();
+  assert.equal(w.prepare_qwen4_verifier(copy(model)), 1, 'Invalid or unsupported model');
+  const prepare = performance.now() - start;
+  assert.equal(verify(req, proof), 1, 'Proof rejected');
+  const layers = model.readUInt32LE(8);
+  if (option === '--test') {
+    const flip = (b, i, bit) => {
+      const changed = Buffer.from(b);
+      changed[i] ^= 1 << bit;
+      return changed;
+    };
+    for (const bad of [Buffer.alloc(0), proof.subarray(0,-1), proof.subarray(0,proof.length>>>1),
+                       Buffer.concat([proof,Buffer.of(0)]), Buffer.concat([proof,Buffer.of(255)])]) {
+      assert.equal(verify(req,bad),0);
+    }
+    for (let i = 0; i < 16; i++) {
+      assert.equal(verify(req,flip(proof, Math.floor((proof.length-1)*i/15), i%8)),0);
+    }
+    for (const i of [12,268]) assert.equal(verify(flip(req,i,0),proof),0);
+    assert.equal(w.prepare_qwen4_verifier(copy(flip(model,68,0))),1);
+    assert.equal(verify(req,proof),0);
+    assert.equal(w.prepare_qwen4_verifier(copy(flip(model,8,0))),0);
+    assert.equal(verify(req,proof),0);
+    assert.equal(w.prepare_qwen4_verifier(copy(model)),1);
+    assert.equal(verify(req,proof),1);
+    console.log(JSON.stringify({layers, probes:25, false_accepts:0}));
+  } else {
+    const samples = [];
+    const input = Buffer.concat([req,proof]);
+    for (let i = -10; i < 31; i++) {
+      const begin = performance.now();
+      copy(input);
+      const result = w.verify_qwen4_packet(req.length,proof.length);
+      const elapsed = performance.now() - begin;
+      assert.equal(result,1);
+      if (i >= 0) samples.push(elapsed);
+    }
+    samples.sort((a,b) => a-b);
+    console.log(JSON.stringify({layers, proof_bytes:proof.length, prepare_ms:prepare,
+                                median_ms:samples[15], samples:samples.length}));
+  }
+  process.exit(0);
+}
+
+const report = JSON.parse(readFileSync(new URL('./results/qwen4_35b_full.json', import.meta.url)));
+for (const [data, expected] of [[model, report.model_sha256], [req, report.request_sha256]]) {
+  assert.equal(createHash('sha256').update(data).digest('hex'), expected);
 }
 assert.equal(w.request_well_formed(copy(req)), 0);
 assert.equal(w.padded_bits(), 0n);
@@ -51,6 +105,21 @@ assert.equal(w.request_well_formed(copy(req)), 0);
 assert.equal(w.prepare_verifier(copy(model) + 1), 0);
 assert.equal(w.prepare_verifier(copy(model)), 1);
 console.log('Public files match the recorded hashes, request IDs and wire formats.');
+
+if (model.subarray(0, 8).toString() === 'Q4TEXT02') {
+  assert.equal(w.transpose_component(copy(req) - 1), 0);
+  const digest = q => {
+    assert.equal(w.transpose_component(copy(q)), 1);
+    return Buffer.from(w.memory.buffer, ptr, 32).toString('hex');
+  };
+  assert.equal(digest(req), report.wasm_components.transpose_digest);
+  const changed = Buffer.from(req);
+  changed[268] ^= 1;
+  assert.notEqual(digest(changed), report.wasm_components.transpose_digest);
+  assert.equal(w.prepare_qwen4_verifier(copy(model)), 0);
+  assert.equal(w.transpose_component(copy(req)), 0);
+  console.log('Projection and choice transposes match the native test vector.');
+}
 
 // Deterministic test vector. Derive no proof challenges from these data.
 const width = 1024, rows = 256, blocks = (1 << 24) / width;

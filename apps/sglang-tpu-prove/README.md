@@ -6,7 +6,30 @@ The Rust prover executes an integer transformer and proves its greedy output IDs
 
 ## Qwen4-35B-A3B full text checkpoint
 
-**The 40-layer run has private arithmetic and commitment checks. A public inference proof is still missing.** The [public packet](results/qwen4_35b_packet/) contains the original 14,404-byte model commitment and 272-byte request. The [measurement record](results/qwen4_35b_full.json) separates that run from a fresh setup with new blinders. Both executions produced identical request bytes. No inference proof size, public verifier latency, mutation result or security level has been established for this checkpoint.
+**There is no standalone inference proof for the 40-layer checkpoint.** The [public files](results/qwen4_35b_packet/) include a 14,404-byte model commitment and a 272-byte request. The [measurements](results/qwen4_35b_full.json) distinguish the shared-block setup from earlier whole-column experiments. The two-layer proof below uses a separately identified integer circuit. Neither verifier accepts it for the pretrained checkpoint.
+
+### Shared-block commitments
+
+`Q4TEXT02` uses one rank-seven matrix for every 65,536-bit data block. Each 2 MiB logical column contains 256 such blocks. The 14,282 weight columns yield 3,656,192 images. The 479 online columns yield another 122,624. Each image has 256 data rings and 20 private blinding rings in its preimage. The two streams have separate final-column padding and distinct outer root labels.
+
+[Setup](src/qwen4/blocks.rs) derives each block's Gaussian blinders from a fresh private opening seed and the block index. It sends balanced digits of the images in order to a buffered outer commitment with counter-indexed multipliers. The last blinding vector belongs to the root. [Folding](src/qwen4/folding.rs) replays the private seeds and both roots, draws a separate signed weight-48 challenge for every block, and checks the folded image by recommitting 65,536 data coefficients plus the 5,120 folded blinders. The old `Q4TEXT01` files have different inner keys. Changing the header cannot convert an opening.
+
+The [public layout](src/qwen4/descriptor.rs) tracks byte offsets in 64 bits, including on Wasm. The [projection transpose](src/qwen4/adjoint.rs) contracts weights, input bytes, selected ranks and INT32 products for 21,125 matrices. The [choice transpose](src/qwen4/choice_adjoint.rs) reuses one top-eight router template and derives greedy tie breaks from the 16 public winners. Its score conversion assumes finite values and canonical zero. The native and Wasm component checks use the same fixed test points. These calculations do not authenticate an execution.
+
+The 40-layer circuit still needs constraints for embeddings, row scaling, rounding, normalization, recurrent updates, attention, PLE, stream mixing and the nonlinear MoE operations. The trace records selected projections and layer outputs but omits intermediate states needed to check these transitions. A full opening also requires streaming the digit commitments and evaluation vectors. At 3,778,816 blocks, just the four digits per image coefficient and twelve digits per evaluation coefficient occupy 38,695,075,840 entries before masks and padding. The dense implementation stores each as an eight-byte integer.
+
+### Two-layer standalone proof
+
+[The fixture](tests/qwen4_packet.py) generates signed INT8 weights and packed INT4 expert matrices with a seeded generator. It computes the 48 prompt and 16 generated IDs independently. [Its circuit](src/qwen4/circuit.rs) uses two channels, one half-step recurrent update, one causal prefix mean, top-eight routing over 16 experts, and greedy selection over 16 tokens. The public layout digest and shape separate the fixture from the checkpoint. The [proof](src/qwen4/proof.rs) includes masked bitness, quadratic and linear reductions, digit folds and the Gaussian terminal opening. Native and SIMD128 Wasm verification take only the model, request and proof. The test checks malformed inputs, changed public files, proof mutations and a changed private opening.
+
+The standalone Rust and Wasm verifiers accepted both fixture proofs. In each run, each verifier rejected all 25 probes. The fixture timer covers generation, offline setup, proving, standalone verification, the Wasm probe set and the local negative tests. The separate native 25-probe suite and the Node timing loop are outside that timer. Node used a single core, ten warmups and 31 timed trials.
+
+| Local run | Proof bytes | Fixture test | Median Wasm verification |
+|---|---:|---:|---:|
+| First | 98,053 | 6.81 s | 153.82 ms |
+| Repeat | 98,026 | 4.65 s | 87.82 ms |
+
+Host contention varied. The repeat met the 5 s fixture target. Both missed the 15 ms Wasm target.
 
 ### English generation
 
@@ -27,7 +50,28 @@ generated_ids = [561, 2919, 36405, 1179, 10263, 1142, 1083, 13280, 14058, 6756, 
 
 All 64 positions passed through all 40 layers, including the last output as input. All 16 prefix choices agreed with the 248,320-way argmax at positions 47 through 62 of the full sequence. The first run used the original prompt truncated inside “droplets”. The second prompt ends at a sentence boundary and supplies the saved request.
 
-### Tesla T4 measurements for this request
+### Shared-block Tesla T4 run
+
+| Stage | Elapsed |
+|---|---:|
+| Prepare 33 text shards | 270.581 s |
+| Commit the weights | 1,236.624 s |
+| Generate 16 tokens | 66.133 s |
+| Warm forward over 64 positions | 4,198.003 ms |
+| Commit projections and choices | 74.622 s |
+| Replay the gated graph after both commitments | 24.547 s |
+| Matrix and selection sumchecks | 100.386 s |
+| Router and score sumchecks | 3.484 s |
+| Joint private bitness, replay and shared-block fold | 1,412.026 s |
+| Bitness portion of the joint check | 282.672 s |
+
+Weight setup overlapped inference, trace commitment and a build. The private reductions also ran concurrently. Times cannot be added to estimate end-to-end latency. The replay derived signed projection rows from the two commitments and the request. It matched the active trace digest, packed choices and the requested winners. It checked 21,125 matrices and confirmed zero inputs and products for unselected experts. Only public files and measurements left the GPU host.
+
+The [matrix diagnostic](src/qwen4/products.rs) reads the quantized tensors and recorded INT8 inputs and INT32 products. It keeps only the actual input width of each matrix for the first 13 variables. The 31-round sumcheck contracts over input, expert and projection group. Another 19 rounds check the selected inputs over token, rank and group. The [choice diagnostic](src/qwen4/choice_reduction.rs) rebuilds the choice records, checks the public winners, and runs 25 rounds for the router products and 22 for the signs and magnitudes of the scores. Both diagnostics replay the sumcheck messages and check the final equations using private values. They have separate transcripts. Neither yields an opening of the endpoints.
+
+The joint check covered 247,648,485,376 padded bits in 38 rounds. Its eight passes used a final pair table of 181,383,216 bytes. The private replay reproduced both endpoint evaluations, all packed choices and both ordered roots. Recommitting the 256 folded data rings and 20 blinding rings matched the weighted sum of all 3,778,816 images. These checks required the weights, the trace and both private seeds.
+
+### Earlier Tesla T4 measurements with Q4TEXT01
 
 | Stage | Elapsed | What the timer covers |
 |---|---:|---|
@@ -58,9 +102,9 @@ Gate and up count separately. Dense rings use four bit planes across 64 token la
 * The gated run checked 21,125 matrices with 18 signed INT8 projection rows each. `qwen4-check-choices` evaluated 5,998,064 positive-cone equations on the 2,560 router rows and 16 greedy rows. It uses ordered keys for finite FP32 scores, strict rank ordering, one-hot selections, nonnegative margins and lower-ID tie breaking. These checks use local values and have no public transcript tying the scores or products to the root.
 * The public CPU and Wasm components check the model header, canonical residues and request encoding. They also implement the base-field contraction for a 64 KiB repeated Bin1 matrix. The Node component test compares it with a direct BigInt implementation. Its timer measures **one contraction only**.
 
-### Streamed private reductions
+### Earlier streamed private reductions with Q4TEXT01
 
-The new setup used the same 33 shards and a [fresh randomized model root](results/qwen4_35b_packet/qwen4_35b_rerun.model). The original root's private opening is absent from the public packet. The follow-up run used the new root for the activation checks and the joint fold. The weight-only diagnostic overlapped setup, inference and part of the standalone fold. The joint reduction ran separately.
+A second whole-column setup used the same 33 shards and a [fresh randomized model root](results/qwen4_35b_packet/qwen4_35b_rerun.model). The original root's private opening is absent from the public packet. The follow-up run used the new root for the activation checks and the joint fold. The weight-only diagnostic overlapped setup, inference and part of the standalone fold. The joint reduction ran separately.
 
 * The active forward pass records INT8 inputs, activation scales and INT32 products. It also records router probabilities and selected IDs, four-stream layer outputs and the final 16 score rows. Routed rows use token and rank order. Only the selected rows are stored, with byte offset 128. The gated pass checks that every omitted input and product is zero.
 * The Rust choice checker packs the range-constrained witnesses in cell order. The 963,301,753 projection-trace bytes and 40,578,496 choice bytes fill 479 blinded columns. After the trace commitment, SHAKE256 generates signed projection rows from the model, request and trace root, separated by matrix name and row group. The gated execution recomputes the trace digest. The two executions agreed and the checks covered all 21,125 matrices.
@@ -70,9 +114,7 @@ The new setup used the same 33 shards and a [fresh randomized model root](result
 
 The joint run combined the two separately padded streams in one transcript. It checked 247,648,485,376 bits in 38 rounds, then replayed both endpoint evaluations while folding the same bytes. Both endpoints and both roots matched. The sumcheck took 269.873 s and used a 181,383,216-byte pair table. The joint check took 372.793 s including the fold. Sampling the reduction process tree every 50 ms gave a peak combined RSS of 2,206,068,736 bytes. The separate inference process peaked at 11,406,848,000 bytes. No public proof was generated or verified. These private checks rely on the local execution and kernel service.
 
-The weight key has **65,536 distinct data rings** per column, plus 20 blinding rings. Each data ring has 256 coefficients. Only the outer digit commitment uses a 256-ring block key with separate block multipliers. Replacing the inner key by a repeated 256-ring key changes the offline statement. The current fold therefore ends at one full column.
-
-These are private consistency checks. A public verifier would still need the linear opening of the sumcheck endpoints, a circuit linking packed weights, scales, rounding, recurrent state, attention, PLE, hyper-connections and MoE to the scores, and the remaining folds and terminal opening. The generic integer circuit has a width limit of 512 and different arithmetic. The Node runner rejects full-packet mode while these steps are missing.
+Those earlier runs used 65,536 distinct data rings per column. Only the outer key used 256-ring blocks. Their fold measurements apply to that historical layout.
 
 ### Reproduce the available checks
 
@@ -82,10 +124,13 @@ Run the following from this directory. Keep the build directory outside the chec
 export CARGO_TARGET_DIR="$(mktemp -d)"
 cargo test --release --locked
 RUSTFLAGS="-C target-feature=+simd128" cargo build --release --locked --lib --target wasm32-unknown-unknown
+cargo build --release
+python3 -B tests/qwen4_packet.py --packet "$CARGO_TARGET_DIR/fixture"
+node bench_qwen4_wasm.mjs "$CARGO_TARGET_DIR/fixture"
 node bench_qwen4_wasm.mjs results/qwen4_35b_packet --components
 ```
 
-Build the native executable as described below. The metadata check can run without a GPU. The private run requires Linux, CUDA PyTorch, CuPy, Triton, NumPy, Tokenizers and GPU JAX. Keep the private directory on the accelerator host.
+Set `bin="$CARGO_TARGET_DIR/release/sglang_tpu_prove"`. The metadata check can run without a GPU. The private run requires Linux, CUDA PyTorch, CuPy, Triton, NumPy, Tokenizers and GPU JAX. Keep the private directory on the accelerator host.
 
 ```sh
 python -B bench/qwen4_run.py --bin "$bin" --metadata-only
@@ -93,7 +138,7 @@ python -B bench/qwen4_run.py --bin "$bin" --private-run-dir "$work/qwen4" --pack
 python -B tests/test_packed_commit.py
 ```
 
-The optional `--reductions` run keeps the private trace, both root openings and the quantized tensors on the accelerator host. It returns a summary with `proof` set to `null`. The private checks require these files and the CUDA kernel service. The public Wasm module computes the separately padded column counts in 64-bit arithmetic and validates the public encodings.
+The optional `--reductions` run keeps the private trace, both root openings and the quantized tensors on the accelerator host. It returns a summary with `proof` set to `null`. The private checks require these files and the CUDA kernel service. The public Wasm module computes the separately padded column counts in 64-bit arithmetic and validates the public encodings. Its component test compares the bitness, projection and choice coefficients against the output of `qwen4-components MODEL REQUEST` and checks the repeated Bin1 contraction against direct BigInt arithmetic.
 
 ## Synthetic Tesla T4 proof measurements
 

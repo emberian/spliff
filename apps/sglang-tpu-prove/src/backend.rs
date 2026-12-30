@@ -91,6 +91,8 @@ const OP_BITNESS_BATCH: u32 = 10;
 const OP_COLUMN_INIT: u32 = 11;
 const OP_COLUMN_BATCH: u32 = 12;
 const OP_COLUMN_END: u32 = 13;
+const OP_DIGIT_KEY: u32 = 14;
+const OP_DIGIT: u32 = 15;
 
 struct Remote {
     stream: UnixStream,
@@ -99,6 +101,7 @@ struct Remote {
     commit: bool,
     packed: bool,
     packed_key: Option<(usize, usize)>,
+    digit_key: Option<(usize, usize)>,
     gram: bool,
     bin1: bool,
     outer: bool,
@@ -183,6 +186,7 @@ fn remote() -> Option<&'static Mutex<Remote>> {
             commit: has("commit"),
             packed: has("packed"),
             packed_key: None,
+            digit_key: None,
             gram: has("gram"),
             bin1: has("bin1"),
             outer: has("outer"),
@@ -416,7 +420,7 @@ fn commit_remote(
     live: &[u8],
 ) {
     let cols = out.len() / (tile * C);
-    if r.packed && !ct && rings == 65536 {
+    if r.packed && !ct && matches!(rings, 256 | 65536) {
         // The Qwen4 offline key is held by Key::new for this process's
         // lifetime. Check a full column on the CPU at each key change.
         let identity = (key.as_ptr() as usize, key.len());
@@ -1056,5 +1060,61 @@ pub fn root(key: &[u64], mix: &[u64], x: &[i64], block: usize, sparse: bool) -> 
             out[j] = red(out[j] + mul(image[j], k[j]));
         }
     }
+    Some(out)
+}
+
+// The Q4TEXT outer stream is already in balanced radix-65536. Retain this
+// representation across the socket and reduce the signed NTT images on GPU.
+pub fn packed_root(key: &crate::ntt::Key, mix: &[u64], digits: &[i64]) -> Option<Vec<u64>> {
+    let mut r = remote()?.lock().unwrap();
+    if !r.outer || !r.packed || key.n != crate::ntt::BLOCK {
+        return None;
+    }
+    let rings = key.n / D;
+    let columns = digits.len() / key.n;
+    assert_eq!(digits.len(), columns * key.n);
+    assert_eq!(mix.len(), columns * C);
+    let identity = (key.a.as_ptr() as usize, key.n);
+    let first = r.digit_key != Some(identity);
+    if first {
+        r.call(
+            OP_DIGIT_KEY,
+            &[rings as u64],
+            &[bytes(&key.a), bytes(twiddles())],
+        );
+        r.digit_key = Some(identity);
+    }
+    let mut out = vec![0; C];
+    timed(8, || {
+        let raw: Vec<_> = digits
+            .iter()
+            .map(|&d| i16::try_from(d).expect("balanced digit"))
+            .collect();
+        let reply = r.call(OP_DIGIT, &[columns as u64, rings as u64], &[bytes(&raw)]);
+        REMOTE_CALLS[8].fetch_add(1, Relaxed);
+        assert_eq!(reply.len(), 1);
+        assert_eq!(reply[0].len(), columns * C * 8);
+        for (i, (row, factors)) in reply[0]
+            .chunks_exact(C * 8)
+            .zip(mix.chunks_exact(C))
+            .enumerate()
+        {
+            let image: Vec<_> = row
+                .chunks_exact(8)
+                .map(|w| u64::from_le_bytes(w.try_into().unwrap()))
+                .collect();
+            if r.check || (first && i == 0) {
+                assert_eq!(
+                    image,
+                    key.commit(&digits[i * key.n..(i + 1) * key.n]),
+                    "packed root differs from host"
+                );
+            }
+            for ((dst, &x), &m) in out.iter_mut().zip(&image).zip(factors) {
+                assert!(x < P, "noncanonical packed root");
+                *dst = red(*dst + mul(x, m));
+            }
+        }
+    });
     Some(out)
 }

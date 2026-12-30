@@ -1,188 +1,218 @@
-//! Private consistency check of a streamed sparse-ring opening. The inner
-//! key covers a whole column. Only the outer digit roots use 256-ring blocks.
-use super::{
-    bitness, read_words, scan, trace_parts, validate, Part, BATCH, H, ROOT_LABEL, TRACE_LABEL,
-};
+//! Recompute separate blinded block images while folding both input streams.
+//! Sparse challenges are drawn in stream order, independently of I/O batching.
+use super::{bitness, blocks, trace_parts, validate, Part, H};
 use crate::{
     backend,
-    field::{mul, red, P},
-    millis,
-    ntt::{fold, Challenge, Key, RootKey, BLIND, C, D},
-    transcript::Tape,
+    field::{mul, red},
+    metal, millis,
+    ntt::{fold, Challenge, Key, BLIND, C, D},
+    transcript::{Coins, Tape},
     Result,
 };
-use qwen4_wasm_verify::{descriptor::header, parse_request, prepare_verifier};
-use std::{
-    fs::{self, File},
-    io::{BufReader, Read, Seek, SeekFrom},
-    path::Path,
-    time::Instant,
+use qwen4_wasm_verify::{
+    descriptor::{
+        header, BLOCKS_PER_COLUMN, BLOCK_BITS, BLOCK_BYTES, KEY_LABEL, ROOT_LABEL, TRACE_LABEL,
+    },
+    parse_request, prepare_verifier,
 };
+use std::{fs, path::Path, time::Instant};
 
-struct Opening<'a> {
-    dir: &'a Path,
-    parts: Vec<Part>,
-    private: BufReader<File>,
-    root: Vec<u8>,
-    columns: usize,
+struct Fold {
+    image: Vec<u64>,
+    blind: Vec<i64>,
+    data: Vec<i64>,
+    rng: Coins,
+    count: usize,
+    gpu: bool,
 }
 
-impl<'a> Opening<'a> {
-    fn new(dir: &'a Path, parts: Vec<Part>, key: &Path, file: &str, prefix: &[u8]) -> Result<Self> {
-        let columns = parts.iter().map(|p| p.bytes).sum::<usize>().div_ceil(H / 8);
-        let root = fs::read(key.join(file))?;
-        if !root.starts_with(prefix) || root.len() != prefix.len() + C * 8 {
-            return Err("invalid opening header".into());
+impl Fold {
+    fn new(rng: Coins, gpu: bool) -> Result<Self> {
+        if gpu {
+            backend::column_init(BLOCK_BITS)?;
         }
-        let private = BufReader::new(File::open(key.join("private"))?);
         Ok(Self {
-            dir,
-            parts,
-            private,
-            root,
-            columns,
+            image: vec![0; C],
+            blind: vec![0; BLIND],
+            data: vec![0; BLOCK_BITS],
+            rng,
+            count: 0,
+            gpu,
         })
     }
 
-    // The offline root stores balanced radix-65536 digits of NTT images,
-    // followed by its own blinding rings. Check that preimage separately.
-    fn accumulate(
-        &mut self,
-        label: &str,
-        coins: &[Challenge],
-        image: &mut [u64],
-        blind: &mut [i64],
-        replay: &mut Option<bitness::Replay>,
-    ) -> Result<()> {
-        if self.columns != coins.len() {
+    fn batch(&mut self, bits: &[u8], blinds: &[Vec<i64>], images: &[Vec<u64>]) -> Result<()> {
+        let n = blinds.len();
+        if n == 0 || bits.len() != n * BLOCK_BYTES || images.len() != n {
             return Err("wrong fold geometry".into());
         }
-        self.private
-            .seek(SeekFrom::Start((self.columns * BLIND * 2) as u64))?;
-        let digits = read_words(&mut self.private, self.columns * 4 * C + BLIND)?;
-        if self.private.read(&mut [0])? != 0 {
-            return Err("trailing private opening data".into());
-        }
-        let expected = &self.root[self.root.len() - C * 8..];
-        let root = RootKey::new(label, digits.len()).commit(&digits, true);
-        if !root
-            .iter()
-            .flat_map(|u| u.to_le_bytes())
-            .eq(expected.iter().copied())
-        {
-            return Err("fold root mismatch".into());
-        }
-        for (col, coin) in digits.chunks_exact(4 * C).zip(coins) {
-            accumulate_image(image, col, coin)?;
-        }
-        drop(digits);
-        self.private.rewind()?;
-        let mut start = 0;
-        scan(self.dir, &self.parts, H / 8, BATCH, |bits| {
-            let count = bits.len() / (H / 8);
-            let challenges = &coins[start..start + count];
-            let blinds: Vec<_> = (0..count)
-                .map(|_| read_words(&mut self.private, BLIND))
-                .collect::<Result<_>>()?;
-            if let Some(check) = replay {
-                check.batch(bits)?;
+        let coins = Challenge::batch(&mut self.rng, n);
+        for (image, coin) in images.iter().zip(&coins) {
+            for (j, (a, &x)) in self.image.iter_mut().zip(image).enumerate() {
+                *a = red(*a + mul(coin.freq[j % D], x));
             }
-            backend::column_batch(bits, challenges)?;
-            for (a, b) in blind.iter_mut().zip(fold(&blinds, challenges, false)) {
-                *a += b;
-            }
-            start += count;
-            Ok(())
-        })?;
-        if start != self.columns {
-            return Err("incomplete column fold".into());
         }
+        if self.gpu {
+            backend::column_batch(bits, &coins)?;
+        } else {
+            let partial = metal::fold_bits(&blocks::words(bits), BLOCK_BITS, &coins, None);
+            for (x, y) in self.data.iter_mut().zip(partial) {
+                *x += y;
+            }
+        }
+        for (x, y) in self.blind.iter_mut().zip(fold(blinds, &coins, false)) {
+            *x += y;
+        }
+        self.count += n;
         Ok(())
+    }
+
+    fn finish(mut self, blocks: usize) -> Result<Vec<i64>> {
+        if self.count != blocks {
+            return Err("incomplete block fold".into());
+        }
+        if self.gpu {
+            self.data = backend::column_end(BLOCK_BITS, 48 * blocks as i64)?;
+        }
+        self.data.append(&mut self.blind);
+        let key = Key::new(KEY_LABEL, BLOCK_BITS + BLIND);
+        if key.commit(&self.data) != self.image {
+            return Err("folded opening mismatch".into());
+        }
+        Ok(self.data)
     }
 }
 
-fn accumulate_image(out: &mut [u64], col: &[i64], coin: &Challenge) -> Result<()> {
-    for (j, (a, digits)) in out.iter_mut().zip(col.chunks_exact(4)).enumerate() {
-        let x = digits
-            .iter()
-            .rev()
-            .fold(0i128, |v, &d| (v << 16) + i128::from(d));
-        if !(0..i128::from(P)).contains(&x) {
-            return Err("noncanonical column image".into());
-        }
-        *a = red(*a + mul(coin.freq[j % D], x as u64));
+fn checked_root(key: &Path, file: &str, prefix: &[u8]) -> Result<Vec<u8>> {
+    let root = fs::read(key.join(file))?;
+    if !root.starts_with(prefix) || root.len() != prefix.len() + C * 8 {
+        return Err("invalid opening header".into());
     }
-    Ok(())
+    Ok(root)
 }
 
 pub fn audit(src: &Path, key: &Path, trace: &Path, request: &Path, joint: bool) -> Result<()> {
     let start = Instant::now();
     let parts = validate(src)?;
-    let prefix = header(&parts);
-    let mut weights = Opening::new(src, parts, key, "qwen4_35b.model", &prefix)?;
-    let (parts, prefix) = trace_parts(trace)?;
-    let mut activations = Opening::new(trace, parts, &trace.join("key"), "trace.root", &prefix)?;
+    let weights = checked_root(key, "qwen4_35b.model", &header(&parts))?;
+    let (online, prefix) = trace_parts(trace)?;
+    let trace_key = trace.join("key");
+    let mut activations = checked_root(&trace_key, "trace.root", &prefix)?;
     let request = fs::read(request)?;
-    prepare_verifier(&weights.root).ok_or("invalid model")?;
-    parse_request(&request).ok_or("invalid request")?;
-    let mut tr = Tape::new(None, &weights.root, &request);
+    let g = prepare_verifier(&weights).ok_or("invalid model")?.geometry;
+    let ids = parse_request(&request).ok_or("invalid request")?;
+    super::choices::check_trace(trace, &g.trace, &ids)?;
+    let mut tr = Tape::new(None, &weights, &request);
     tr.seed(if joint {
-        "qwen4/text/private joint reduction/v1"
+        "qwen4/text/private joint reduction/v2"
     } else {
-        "qwen4/text/private column fold/v1"
+        "qwen4/text/private block fold/v2"
     });
-    tr.raw(&mut activations.root)?;
+    tr.raw(&mut activations)?;
+    let streams: [(&Path, &[Part]); 2] = [(src, &parts), (trace, &online)];
     let (mut replay, report) = if joint {
-        let (check, info) = bitness::check(
-            &mut tr,
-            &[(src, &weights.parts), (trace, &activations.parts)],
-        )?;
+        let (check, info) = bitness::check(&mut tr, &streams)?;
         (Some(check), info)
     } else {
         (None, "null".to_owned())
     };
-    let columns = weights.columns + activations.columns;
-    let coins = Challenge::batch(&mut tr.coins("sparse ring fold"), columns);
-    let (left, right) = coins.split_at(weights.columns);
-    let mut image = vec![0; C];
-    let mut blind = vec![0; BLIND];
-    backend::column_init(H)?;
-    weights.accumulate(ROOT_LABEL, left, &mut image, &mut blind, &mut replay)?;
-    activations.accumulate(TRACE_LABEL, right, &mut image, &mut blind, &mut replay)?;
+    let mut fold = Fold::new(tr.coins("sparse ring fold"), backend::bitness_enabled())?;
+    for ((dir, files), (label, private, root)) in streams.into_iter().zip([
+        (ROOT_LABEL, key, weights),
+        (TRACE_LABEL, trace_key.as_path(), activations),
+    ]) {
+        let opening = blocks::Opening::read(private)?;
+        let image = blocks::commit(
+            dir,
+            files,
+            H / 8,
+            label,
+            &opening,
+            |bytes, blinds, images| {
+                if let Some(check) = &mut replay {
+                    check.batch(bytes)?;
+                }
+                fold.batch(bytes, blinds, images)
+            },
+        )?;
+        if !image
+            .iter()
+            .flat_map(|u| u.to_le_bytes())
+            .eq(root[root.len() - 8 * C..].iter().copied())
+        {
+            return Err("fold root mismatch".into());
+        }
+    }
     if let Some(check) = replay {
         check.finish()?;
     }
-    let mut z = backend::column_end(H, 48 * columns as i64)?;
-    z.append(&mut blind);
-    let key = Key::new(super::COLUMN_LABEL, H + BLIND);
-    if key.commit(&z) != image {
-        return Err("folded opening mismatch".into());
-    }
-    println!("{{\"bitness\":{report},\"endpoints_replayed\":{joint},\"weight_columns\":{},\"trace_columns\":{},\"folded_data_rings\":{},\"blind_rings\":{},\"roots_checked\":2,\"image_matched\":true,\"ms\":{:.3}}}", weights.columns, activations.columns, H / D, BLIND / D, millis(start));
+    let blocks = (g.weight_columns() + g.trace_columns()) * BLOCKS_PER_COLUMN;
+    fold.finish(blocks as usize)?;
+    println!("{{\"bitness\":{report},\"endpoints_replayed\":{joint},\"weight_columns\":{},\"trace_columns\":{},\"blocks\":{blocks},\"folded_data_rings\":{},\"blind_rings\":{},\"choices_replayed\":true,\"roots_checked\":2,\"image_matched\":true,\"ms\":{:.3}}}", g.weight_columns(), g.trace_columns(), BLOCK_BITS / D, BLIND / D, millis(start));
     Ok(())
 }
 
 #[test]
 fn folded_image_matches_full_preimage() -> Result<()> {
-    use crate::{outer::cm_digits, transcript::Coins};
+    use crate::outer::cm_digits;
+    use std::path::PathBuf;
+    let dir: PathBuf = std::env::temp_dir().join(format!("q4-fold-{}", std::process::id()));
+    fs::create_dir(&dir)?;
     let mut rng = Coins::new(&[5; 32]);
-    let key = Key::new(super::COLUMN_LABEL, 2 * D + BLIND);
-    let mut cols = Vec::new();
-    let coins = Challenge::batch(&mut rng, 5);
-    let mut expected = vec![0; C];
-    for coin in &coins {
-        let mut v: Vec<_> = (0..2 * D).map(|_| (rng.word() & 1) as i64).collect();
-        crate::ntt::hide(&mut v);
-        let digits = cm_digits(&[key.commit(&v)]);
-        accumulate_image(&mut expected, &digits, coin)?;
-        cols.push(v);
-    }
-    let mut z = fold(&cols, &coins, false);
-    assert_eq!(key.commit(&z), expected);
-    z[255] += 1;
-    assert_ne!(key.commit(&z), expected);
-    z[255] -= 1;
-    z[2 * D] += 1;
-    assert_ne!(key.commit(&z), expected);
+    let mut bytes: Vec<_> = (0..(2 * BLOCK_BYTES + 7))
+        .map(|_| rng.word() as u8)
+        .collect();
+    bytes.copy_within(..BLOCK_BYTES, BLOCK_BYTES);
+    let parts = [
+        Part {
+            name: "a".into(),
+            bytes: 13,
+        },
+        Part {
+            name: "b".into(),
+            bytes: bytes.len() - 13,
+        },
+    ];
+    fs::write(dir.join("a"), &bytes[..13])?;
+    fs::write(dir.join("b"), &bytes[13..])?;
+    let opening = blocks::Opening::fresh();
+    opening.save(&dir)?;
+    let mut f = Fold::new(Coins::new(&[8; 32]), false)?;
+    let mut all = vec![];
+    let image = blocks::commit(
+        &dir,
+        &parts,
+        2 * BLOCK_BYTES,
+        ROOT_LABEL,
+        &blocks::Opening::read(&dir)?,
+        |data, blind, images| {
+            all.extend(images.iter().cloned());
+            f.batch(data, blind, images)
+        },
+    )?;
+    assert_ne!(all[0], all[1]);
+    let mut digits = cm_digits(&all);
+    digits.extend(opening.blind(4));
+    assert_eq!(
+        image,
+        crate::ntt::RootKey::new(ROOT_LABEL, digits.len()).commit(&digits, false)
+    );
+    let folded = f.finish(4)?;
+    bytes.resize(4 * BLOCK_BYTES, 0);
+    let cols: Vec<_> = bytes
+        .chunks_exact(BLOCK_BYTES)
+        .enumerate()
+        .map(|(i, b)| {
+            let mut col: Vec<_> = b
+                .iter()
+                .flat_map(|x| (0..8).map(move |j| i64::from((x >> j) & 1)))
+                .collect();
+            col.extend(opening.blind(i));
+            col
+        })
+        .collect();
+    let coins = Challenge::batch(&mut Coins::new(&[8; 32]), 4);
+    assert_eq!(folded, fold(&cols, &coins, false));
+    fs::remove_dir_all(dir)?;
     Ok(())
 }

@@ -1,9 +1,10 @@
 --- a/ntt.rs
 +++ b/ntt.rs
-@@ -409,6 +409,9 @@
+@@ -409,6 +409,10 @@
          }
      }
      pub fn commit(&self, x: &[i64], sparse: bool) -> Image {
++        #[cfg(not(target_arch = "wasm32"))]
 +        if let Some(image) = crate::backend::root(&self.base.a, &self.mix, x, BLOCK, sparse) {
 +            return image;
 +        }
@@ -12,37 +13,116 @@
              .map(|(block, mix)| {
 --- a/outer.rs
 +++ b/outer.rs
-@@ -95,6 +95,9 @@
+@@ -95,6 +95,10 @@
      if cols.is_empty() {
          return vec![];
      }
++    #[cfg(not(target_arch = "wasm32"))]
 +    if let Some(images) = crate::backend::outer(&key.a, cols, sparse) {
 +        return cm_digits(&images);
 +    }
      let a: Vec<_> = cols
          .par_iter()
          .map(|c| key.commit_digits(c, sparse))
+@@ -466,7 +470,7 @@
+                     true,
+                 );
+             }
+-            if root.label != "weights" {
++            if !matches!(root.label, "weights" | crate::descriptor::ROOT_LABEL) {
+                 fresh.push((w, f.v - before));
+             }
+         }
+@@ -558,7 +562,7 @@
+                 f.v += u.scale(v);
+             }
+             p.total += RootKey::verifier(root.label, root.n).at(&w, r, off, root.n);
+-            if root.label != "weights" {
++            if !matches!(root.label, "weights" | crate::descriptor::ROOT_LABEL) {
+                 fresh.push((w, f.v - before));
+             }
+         }
 --- a/protocol.rs
 +++ b/protocol.rs
-@@ -265,6 +265,7 @@
+@@ -130,14 +130,14 @@
+         })
+         .collect()
+ }
+-struct Blinds {
+-    u: F,
+-    v: F,
+-    delta: F,
+-    mask: Vec<Pair>,
++pub(crate) struct Blinds {
++    pub(crate) u: F,
++    pub(crate) v: F,
++    pub(crate) delta: F,
++    pub(crate) mask: Vec<Pair>,
+ }
+ impl Blinds {
+-    fn new(t: &Tape, n: usize, data: &mut Vec<i64>, zero: bool) -> Self {
++    pub(crate) fn new(t: &Tape, n: usize, data: &mut Vec<i64>, zero: bool) -> Self {
+         if !t.is_proving() {
+             return Self {
+                 u: ZERO,
+@@ -159,15 +159,15 @@
+         encode_mask(data, &s.mask);
+         s
+     }
+-    fn size(n: usize) -> usize {
++    pub(crate) fn size(n: usize) -> usize {
+         36 + 24 * log(n)
+     }
+ }
+-struct Mix {
+-    a: F,
+-    b: F,
+-}
+-fn tie(
++pub(crate) struct Mix {
++    pub(crate) a: F,
++    pub(crate) b: F,
++}
++pub(crate) fn tie(
+     tr: &mut Tape,
+     end: &sc::End,
+     n: usize,
+@@ -199,8 +199,6 @@
+     extra.v += a * x + b * y + d * (end.value - x * y);
+     Ok(Mix { a, b })
+ }
+-#[cfg(target_arch = "wasm32")]
+-use crate::simd::bin1_verifier_dot;
+ #[cfg(not(target_arch = "wasm32"))]
+ fn bin1_verifier_dot(seed: &[u8; 32], h: usize, jy: &[F], rows: &[F]) -> F {
+     const STRIPE: usize = 1024;
+@@ -244,4 +242,4 @@
+-fn pull_projection(j: &[u32], h: usize, b: &[F]) -> Vec<F> {
++pub(crate) fn pull_projection(j: &[u32], h: usize, b: &[F]) -> Vec<F> {
+     // Transpose eight Bin1 rows at a time. Each byte indexes all
+     // subset sums of eight coefficients, one lookup per sign plane.
+     fn transpose(mut x: u64) -> u64 {
+@@ -297,6 +297,8 @@
      };
      println!("activation_rings={rings} skipped_rings={zero} skip_pct={:.3} skipped_words={words} word_skip_pct={:.3}",
          100. * zero as f64/rings as f64,100. * words as f64/packed.len() as f64);
++    #[cfg(not(target_arch = "wasm32"))]
 +    crate::routed::report(c, packed, live);
      if c.report_routed(packed, live) {
          return;
      }
-@@ -315,8 +316,7 @@
+@@ -377,8 +379,8 @@
          let start = model_bits.len();
          bits.resize(n / 32, 0);
          bits[..start].copy_from_slice(model_bits);
 -        metal::activations_into(&c, &mut bits[start..start + c.bits * d / 32]);
 -        c.pack_routed(&mut bits[start..]);
++        #[cfg(not(target_arch = "wasm32"))]
 +        crate::routed::pack(&c, &mut bits[start..start + c.bits * d / 32], schedule.is_some());
          let mut act = blinds(k - m.k);
          let live = schedule.as_deref().map(|v| &v[start / 8..]);
          if tr.options.report_skips {
-@@ -432,7 +432,7 @@
+@@ -504,7 +506,7 @@
          }
          p.total += bit.a * bx * by + bit.b * bit_rows * sc::dot(&ey[..k], &p.cols[..k]);
          p.total +=
@@ -51,7 +131,7 @@
          let blocks = k / 64;
          let scale = sc::dot(&p.low, &low);
          let r = eq(&p.r[ed..log(h)]);
-@@ -649,7 +649,7 @@
+@@ -721,7 +723,7 @@
      let y: Vec<_> = (0..256).map(|_| r.f()).collect();
      let rows: Vec<_> = (0..h).map(|_| r.f()).collect();
      let pulled = pull_projection(&key, h, &y);
@@ -71,3 +151,47 @@
          for x in [model, request] {
              h.update(&(x.len() as u64).to_le_bytes());
              h.update(x);
+--- a/gaussian.rs
++++ b/gaussian.rs
+@@ -56,7 +56,7 @@
+     pub fn new() -> Self {
+         Self::with_seed(&entropy())
+     }
+-    fn with_seed(seed: &[u8; 32]) -> Self {
++    pub(crate) fn with_seed(seed: &[u8; 32]) -> Self {
+         let mut h = blake3::Hasher::new_keyed(seed);
+         h.update(b"sparkprove/masks/v3");
+         Self {
+@@ -95,4 +95,32 @@
+         (mag ^ sign) - sign
+     }
++    // Read a complete group of signs before its 64 independent draws.
++    // Compare the same two limbs against every threshold for every lane.
++    pub(crate) fn fill_base_groups(&mut self, out: &mut [i64]) {
++        assert_eq!(self.remaining, 0);
++        assert_eq!(out.len() % 64, 0);
++        for group in out.chunks_exact_mut(64) {
++            let signs = self.word() as u64;
++            let mut hi = [0u64; 64];
++            let mut lo = [0u64; 64];
++            let mut mag = [0u64; 64];
++            for i in 0..64 {
++                let x = self.word();
++                hi[i] = (x >> 64) as u64;
++                lo[i] = x as u64;
++            }
++            for &(cut, live) in &CUTS {
++                let high = (cut >> 64) as u64;
++                for i in 0..64 {
++                    let ge = (hi[i] > high) | ((hi[i] == high) & (lo[i] >= cut as u64));
++                    mag[i] += u64::from(ge) & live;
++                }
++            }
++            for i in 0..64 {
++                let sign = -(((signs >> i) & 1) as i64);
++                group[i] = (mag[i] as i64 ^ sign) - sign;
++            }
++        }
++    }
+     pub fn fill_discrete_gaussian(&mut self, out: &mut [i64], width: Width) {
+         // Convolve independent digits. At radix three the smallest conditional

@@ -1,6 +1,4 @@
 {
-  "date": "2026-12-29",
-  "status": "inference_commitments_and_private_reductions",
   "repo": "Qwen/Qwen4-35B-A3B",
   "revision": "c93e56b88723044caa5fb44d752795e41f7a0cc8",
   "transformers": "312d00aad03056da5ae56c1302b5db594b92e711",
@@ -78,8 +76,8 @@
   ],
   "generated": " The water vapor then turns back into tiny liquid droplets, forming clouds. When",
   "modes_equal": true,
-  "decode_16_ms": 58350.15286399994,
-  "native_64_token_forward_ms": 3652.5399720001133,
+  "decode_16_ms": 66133.08794199997,
+  "native_64_token_forward_ms": 4198.003315000051,
   "routing": {
     "blocks": 655360,
     "unselected": 634880,
@@ -91,7 +89,7 @@
     "rank_rings": 754974720,
     "rank_skip_percent": 99.609375
   },
-  "gated_with_checks_ms": 16773.688885999945,
+  "gated_with_checks_ms": 18064.77400799997,
   "projection_inputs": {
     "dense_rings": 4370944,
     "dense_zero_rings": 2079,
@@ -100,12 +98,12 @@
     "skip_percent": 92.58884071974313
   },
   "text_bytes": 111036131864,
-  "prepare_s": 294.533908255,
-  "prepare_peak_rss_bytes": 2588729344,
-  "forward_peak_rss_bytes": 10983829504,
+  "prepare_s": 270.58123977699995,
+  "prepare_peak_rss_bytes": 5685342208,
+  "forward_peak_rss_bytes": 10981105664,
   "expert_cache_bytes": 6898581504,
-  "peak_rss_bytes": 10983829504,
-  "peak_device_allocated_bytes": 11081863680,
+  "peak_rss_bytes": 10981105664,
+  "peak_device_allocated_bytes": 11178818048,
   "arithmetic_checks": {
     "rows": 18,
     "matrices": 21125,
@@ -118,163 +116,215 @@
     "equations": 5998064,
     "witness_bits": 324627968
   },
+  "private_activation_commitment": {
+    "commit_ms": 74621.875,
+    "trace_bytes": 1003880249,
+    "columns": 479,
+    "blocks": 122624,
+    "kernels": {
+      "commit": {
+        "calls": 958,
+        "remote_calls": 958,
+        "ms": 10213.227
+      },
+      "gram": {
+        "calls": 0,
+        "remote_calls": 0,
+        "ms": 0.0
+      },
+      "bin1": {
+        "calls": 0,
+        "remote_calls": 0,
+        "ms": 0.0
+      },
+      "bit_planes": {
+        "calls": 0,
+        "remote_calls": 0,
+        "ms": 0.0
+      },
+      "weight_planes": {
+        "calls": 0,
+        "remote_calls": 0,
+        "ms": 0.0
+      },
+      "round": {
+        "calls": 0,
+        "remote_calls": 0,
+        "ms": 0.0
+      },
+      "fold_bits": {
+        "calls": 0,
+        "remote_calls": 0,
+        "ms": 0.0
+      },
+      "key_upload": {
+        "calls": 1,
+        "remote_calls": 1,
+        "ms": 157.649
+      },
+      "outer": {
+        "calls": 210,
+        "remote_calls": 210,
+        "ms": 3484.764
+      },
+      "commit_rings": 31391744,
+      "commit_rings_skipped": 20486,
+      "service": true
+    },
+    "checks": {
+      "router_rows": 2560,
+      "greedy_rows": 16,
+      "vocab": 248320,
+      "equations": 5998064,
+      "witness_bits": 324627968
+    },
+    "projection_bytes": 963301753,
+    "choice_bytes": 40578496,
+    "gated_ms": 24546.986507999918,
+    "matrices": 21125,
+    "projection_rows": 18,
+    "request_matched": true,
+    "gated_trace_matched": true,
+    "packed_choices_matched": true,
+    "unselected_zero": true,
+    "challenge_inputs": [
+      "model",
+      "request",
+      "activation_root"
+    ]
+  },
   "proof": null,
+  "date": "2026-12-29",
+  "format": "Q4TEXT02",
+  "status": "private_reductions_only",
+  "offline": {
+    "offline_ms": 1236624.116,
+    "model_bytes": 14404,
+    "weight_stream_bytes": 29950207672,
+    "columns": 14282,
+    "blocks": 3656192,
+    "kernels": {
+      "commit": {
+        "calls": 28564,
+        "remote_calls": 28564,
+        "ms": 223284.775
+      },
+      "gram": {
+        "calls": 0,
+        "remote_calls": 0,
+        "ms": 0.0
+      },
+      "bin1": {
+        "calls": 0,
+        "remote_calls": 0,
+        "ms": 0.0
+      },
+      "bit_planes": {
+        "calls": 0,
+        "remote_calls": 0,
+        "ms": 0.0
+      },
+      "weight_planes": {
+        "calls": 0,
+        "remote_calls": 0,
+        "ms": 0.0
+      },
+      "round": {
+        "calls": 0,
+        "remote_calls": 0,
+        "ms": 0.0
+      },
+      "fold_bits": {
+        "calls": 0,
+        "remote_calls": 0,
+        "ms": 0.0
+      },
+      "key_upload": {
+        "calls": 1,
+        "remote_calls": 1,
+        "ms": 1013.659
+      },
+      "outer": {
+        "calls": 6249,
+        "remote_calls": 6249,
+        "ms": 86501.822
+      },
+      "commit_rings": 935985152,
+      "commit_rings_skipped": 74193,
+      "service": true
+    }
+  },
+  "offline_ms": 1236624.116,
+  "block_bits": 65536,
+  "data_rings_per_block": 256,
+  "blind_rings_per_block": 20,
+  "rank": 7,
+  "model_bytes": 14404,
+  "request_bytes": 272,
+  "model_sha256": "f0113215748082f23f5b48a07c86e857b59b59fbc9c6046d4836eb6daa5a4de1",
+  "request_sha256": "76513b1397840c6093110e75590cedfbf8b61af395c0d2b450ff1f0369f2b3e4",
+  "public_inference_verified": false,
+  "parameters_verified": false,
+  "proof_bytes": null,
+  "online_prove_ms": null,
+  "cpu_verify_ms": null,
+  "wasm_verify_ms": null,
+  "tampering": null,
+  "proof_status": "No full inference proof. The 40-layer arithmetic constraints and streaming opening are incomplete.",
+  "timing_note": "The offline commitment overlapped inference, the trace commitment and a build. The gated replay followed both commitments. The private reductions overlapped each other and builds.",
+  "weight_bytes_downloaded_locally": 0,
+  "private_arithmetic_reductions": {
+    "products": {
+      "matrices": 21125,
+      "projection_rounds": 31,
+      "selection_rounds": 19,
+      "projection_ms": 98825.302,
+      "ms": 100386.041,
+      "endpoints_checked": true,
+      "opened": false
+    },
+    "choices": {
+      "router_rows": 2560,
+      "router_rounds": 25,
+      "greedy_rows": 16,
+      "score_rounds": 22,
+      "ms": 3484.142,
+      "endpoints_checked": true,
+      "opened": false
+    }
+  },
+  "private_reduction": {
+    "bitness": {
+      "padded_bits": 247648485376,
+      "passes": 8,
+      "rounds": 38,
+      "table_bytes": 181383216,
+      "cuda": true,
+      "endpoint_checked": true,
+      "ms": 282671.738
+    },
+    "endpoints_replayed": true,
+    "weight_columns": 14282,
+    "trace_columns": 479,
+    "blocks": 3778816,
+    "folded_data_rings": 256,
+    "blind_rings": 20,
+    "choices_replayed": true,
+    "roots_checked": 2,
+    "image_matched": true,
+    "ms": 1412026.08
+  },
   "tokenizer": "tokenizer-compat/tokenizer.json",
   "tokenizer_sha256": "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e",
   "text_tensors": 1102,
   "shards_with_text": 33,
   "private_layout_files": 1956,
-  "weight_bytes_downloaded_locally": 0,
-  "prepare_shard_workers": 6,
-  "prepare_range_workers": 24,
   "greedy_positions": [
     47,
     62
   ],
   "greedy_full_vocab_match": true,
   "activation_skip_scope": "INT8 projection input rings only, with gate and up counted separately. No full proof trace.",
-  "offline_ms": 152280.962,
-  "model_bytes": 14404,
-  "request_bytes": 272,
-  "model_sha256": "ea92981e5abc19a6c71bb71e73d89e380d86ffd255145c7ff9305b8560d71de9",
-  "request_sha256": "76513b1397840c6093110e75590cedfbf8b61af395c0d2b450ff1f0369f2b3e4",
-  "offline": {
-    "jax": "0.11.1",
-    "columns": 14282,
-    "weight_stream_bytes": 29950207672,
-    "packed_cuda": {
-      "calls": 447,
-      "remote_calls": 447,
-      "ms": 79596.005
-    },
-    "outer_jax": {
-      "calls": 13,
-      "remote_calls": 13,
-      "ms": 7429.835
-    },
-    "max_child_rss_bytes": 2824044544
-  },
-  "private_replay": {
-    "columns": 14282,
-    "ms": 139349.552,
-    "packed_cuda": {
-      "calls": 447,
-      "remote_calls": 447,
-      "ms": 82224.424
-    },
-    "outer_device": "cpu",
-    "root_matched": true,
-    "max_child_rss_bytes": 2797137920
-  },
-  "initial_prompt_run": {
-    "prompt": "Please finish the last sentence of this short science lesson in plain English. Every day, sunlight warms the oceans and turns some of the water into vapor. As this warm air rises, it cools. The water vapor then forms tiny dro",
-    "prompt_ids": [
-      5328,
-      6052,
-      279,
-      1483,
-      11316,
-      314,
-      411,
-      2716,
-      7785,
-      17225,
-      303,
-      13983,
-      6163,
-      13,
-      6983,
-      1834,
-      11,
-      37728,
-      3980,
-      977,
-      279,
-      51393,
-      321,
-      10263,
-      1010,
-      314,
-      279,
-      2919,
-      1083,
-      36405,
-      13,
-      1577,
-      411,
-      7948,
-      3594,
-      35937,
-      11,
-      424,
-      1027,
-      2971,
-      13,
-      561,
-      2919,
-      36405,
-      1179,
-      7346,
-      13280,
-      6756
-    ],
-    "generated": "plets, which come together to make clouds. When the clouds become heavy with water",
-    "generated_ids": [
-      86412,
-      11,
-      864,
-      2445,
-      3658,
-      310,
-      1236,
-      28552,
-      13,
-      3095,
-      279,
-      28552,
-      3512,
-      8545,
-      440,
-      2919
-    ],
-    "native_64_token_forward_ms": 3696.4391960000285,
-    "decode_16_ms": 58589.21453100004,
-    "modes_equal": true,
-    "routing": {
-      "blocks": 655360,
-      "unselected": 634880,
-      "unselected_percent": 96.875,
-      "active": 20480,
-      "live_rings": 2949120,
-      "group_rings": 94371840,
-      "group_skip_percent": 96.875,
-      "rank_rings": 754974720,
-      "rank_skip_percent": 99.609375
-    },
-    "projection_inputs": {
-      "dense_rings": 4370944,
-      "dense_zero_rings": 2133,
-      "rings": 98742784,
-      "zero_rings": 91424853,
-      "skip_percent": 92.58889540728363
-    }
-  },
-  "proof_status": "missing_public_inference_relation_and_opening",
-  "measured_total_proof_activation_skip_percent": null,
-  "online_prove_ms": null,
-  "proof_bytes": null,
-  "cpu_verify_ms": null,
-  "wasm_verify_ms": null,
-  "tampering": null,
-  "repeat_preparation": {
-    "shard_workers": 12,
-    "range_workers": 56,
-    "text_bytes": 111036131864,
-    "prepare_s": 279.0507580200001,
-    "prepare_peak_rss_bytes": 5542752256,
-    "identical_layout_files": 1956,
-    "identical_tokenizer": true
-  },
   "wasm_components": {
     "node": "26.13.0",
     "target": "wasm32-unknown-unknown",
@@ -282,20 +332,15 @@
     "public_input_checks": true,
     "bin1_shared_mask_bytes": 65536,
     "bin1_base_field_matches_bigint": true,
+    "transpose_digest": "644f7d01365da1d857a93b92de137360592dcda55191edd974436290a2e88cf9",
     "full_inference_verified": false
   },
-  "weight_bitness_check": {
-    "padded_bits": 239612198912,
-    "passes": 8,
-    "rounds": 38,
-    "table_bytes": 175497264,
-    "cuda": true,
-    "endpoint_checked": true,
-    "ms": 362310.02,
-    "transcript_model_sha256": "ea92981e5abc19a6c71bb71e73d89e380d86ffd255145c7ff9305b8560d71de9",
-    "checked_model_opening": false
+  "wasm_full_packet": {
+    "exit_code": 2,
+    "reason": "No 40-layer packet proof."
   },
   "private_reduction_run": {
+    "format": "Q4TEXT01",
     "base_commit": "157ff73",
     "gpu": "Tesla T4",
     "torch": "2.14.1+cu130",
@@ -374,8 +419,360 @@
     "parameters_verified": false,
     "proof": null
   },
-  "wasm_full_packet": {
-    "exit_code": 2,
-    "reason": "No public inference proof or verifier for Q4TEXT01."
+  "original_run": {
+    "format": "Q4TEXT01",
+    "date": "2026-12-29",
+    "status": "inference_commitments_and_private_reductions",
+    "repo": "Qwen/Qwen4-35B-A3B",
+    "revision": "c93e56b88723044caa5fb44d752795e41f7a0cc8",
+    "transformers": "312d00aad03056da5ae56c1302b5db594b92e711",
+    "gpu": "Tesla T4",
+    "torch": "2.14.1+cu130",
+    "layers": 40,
+    "prompt": "The topic is the water cycle. Please finish the last sentence of this short science lesson in plain English. Every day, sunlight warms the oceans and turns some of the water into vapor. As this warm air rises, it cools.",
+    "prompt_ids": [
+      760,
+      8282,
+      369,
+      279,
+      2919,
+      10458,
+      13,
+      5044,
+      6052,
+      279,
+      1483,
+      11316,
+      314,
+      411,
+      2716,
+      7785,
+      17225,
+      303,
+      13983,
+      6163,
+      13,
+      6983,
+      1834,
+      11,
+      37728,
+      3980,
+      977,
+      279,
+      51393,
+      321,
+      10263,
+      1010,
+      314,
+      279,
+      2919,
+      1083,
+      36405,
+      13,
+      1577,
+      411,
+      7948,
+      3594,
+      35937,
+      11,
+      424,
+      1027,
+      2971,
+      13
+    ],
+    "generated_ids": [
+      561,
+      2919,
+      36405,
+      1179,
+      10263,
+      1142,
+      1083,
+      13280,
+      14058,
+      6756,
+      86412,
+      11,
+      28115,
+      28552,
+      13,
+      3095
+    ],
+    "generated": " The water vapor then turns back into tiny liquid droplets, forming clouds. When",
+    "modes_equal": true,
+    "decode_16_ms": 58350.15286399994,
+    "native_64_token_forward_ms": 3652.5399720001133,
+    "routing": {
+      "blocks": 655360,
+      "unselected": 634880,
+      "unselected_percent": 96.875,
+      "active": 20480,
+      "live_rings": 2949120,
+      "group_rings": 94371840,
+      "group_skip_percent": 96.875,
+      "rank_rings": 754974720,
+      "rank_skip_percent": 99.609375
+    },
+    "gated_with_checks_ms": 16773.688885999945,
+    "projection_inputs": {
+      "dense_rings": 4370944,
+      "dense_zero_rings": 2079,
+      "rings": 98742784,
+      "zero_rings": 91424799,
+      "skip_percent": 92.58884071974313
+    },
+    "text_bytes": 111036131864,
+    "prepare_s": 294.533908255,
+    "prepare_peak_rss_bytes": 2588729344,
+    "forward_peak_rss_bytes": 10983829504,
+    "expert_cache_bytes": 6898581504,
+    "peak_rss_bytes": 10983829504,
+    "peak_device_allocated_bytes": 11081863680,
+    "arithmetic_checks": {
+      "rows": 18,
+      "matrices": 21125,
+      "tied_to_commitment": false
+    },
+    "private_choice_checks": {
+      "router_rows": 2560,
+      "greedy_rows": 16,
+      "vocab": 248320,
+      "equations": 5998064,
+      "witness_bits": 324627968
+    },
+    "proof": null,
+    "tokenizer": "tokenizer-compat/tokenizer.json",
+    "tokenizer_sha256": "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e",
+    "text_tensors": 1102,
+    "shards_with_text": 33,
+    "private_layout_files": 1956,
+    "weight_bytes_downloaded_locally": 0,
+    "prepare_shard_workers": 6,
+    "prepare_range_workers": 24,
+    "greedy_positions": [
+      47,
+      62
+    ],
+    "greedy_full_vocab_match": true,
+    "activation_skip_scope": "INT8 projection input rings only, with gate and up counted separately. No full proof trace.",
+    "offline_ms": 152280.962,
+    "model_bytes": 14404,
+    "request_bytes": 272,
+    "model_sha256": "ea92981e5abc19a6c71bb71e73d89e380d86ffd255145c7ff9305b8560d71de9",
+    "request_sha256": "76513b1397840c6093110e75590cedfbf8b61af395c0d2b450ff1f0369f2b3e4",
+    "offline": {
+      "jax": "0.11.1",
+      "columns": 14282,
+      "weight_stream_bytes": 29950207672,
+      "packed_cuda": {
+        "calls": 447,
+        "remote_calls": 447,
+        "ms": 79596.005
+      },
+      "outer_jax": {
+        "calls": 13,
+        "remote_calls": 13,
+        "ms": 7429.835
+      },
+      "max_child_rss_bytes": 2824044544
+    },
+    "private_replay": {
+      "columns": 14282,
+      "ms": 139349.552,
+      "packed_cuda": {
+        "calls": 447,
+        "remote_calls": 447,
+        "ms": 82224.424
+      },
+      "outer_device": "cpu",
+      "root_matched": true,
+      "max_child_rss_bytes": 2797137920
+    },
+    "initial_prompt_run": {
+      "prompt": "Please finish the last sentence of this short science lesson in plain English. Every day, sunlight warms the oceans and turns some of the water into vapor. As this warm air rises, it cools. The water vapor then forms tiny dro",
+      "prompt_ids": [
+        5328,
+        6052,
+        279,
+        1483,
+        11316,
+        314,
+        411,
+        2716,
+        7785,
+        17225,
+        303,
+        13983,
+        6163,
+        13,
+        6983,
+        1834,
+        11,
+        37728,
+        3980,
+        977,
+        279,
+        51393,
+        321,
+        10263,
+        1010,
+        314,
+        279,
+        2919,
+        1083,
+        36405,
+        13,
+        1577,
+        411,
+        7948,
+        3594,
+        35937,
+        11,
+        424,
+        1027,
+        2971,
+        13,
+        561,
+        2919,
+        36405,
+        1179,
+        7346,
+        13280,
+        6756
+      ],
+      "generated": "plets, which come together to make clouds. When the clouds become heavy with water",
+      "generated_ids": [
+        86412,
+        11,
+        864,
+        2445,
+        3658,
+        310,
+        1236,
+        28552,
+        13,
+        3095,
+        279,
+        28552,
+        3512,
+        8545,
+        440,
+        2919
+      ],
+      "native_64_token_forward_ms": 3696.4391960000285,
+      "decode_16_ms": 58589.21453100004,
+      "modes_equal": true,
+      "routing": {
+        "blocks": 655360,
+        "unselected": 634880,
+        "unselected_percent": 96.875,
+        "active": 20480,
+        "live_rings": 2949120,
+        "group_rings": 94371840,
+        "group_skip_percent": 96.875,
+        "rank_rings": 754974720,
+        "rank_skip_percent": 99.609375
+      },
+      "projection_inputs": {
+        "dense_rings": 4370944,
+        "dense_zero_rings": 2133,
+        "rings": 98742784,
+        "zero_rings": 91424853,
+        "skip_percent": 92.58889540728363
+      }
+    },
+    "proof_status": "missing_public_inference_relation_and_opening",
+    "measured_total_proof_activation_skip_percent": null,
+    "online_prove_ms": null,
+    "proof_bytes": null,
+    "cpu_verify_ms": null,
+    "wasm_verify_ms": null,
+    "tampering": null,
+    "repeat_preparation": {
+      "shard_workers": 12,
+      "range_workers": 56,
+      "text_bytes": 111036131864,
+      "prepare_s": 279.0507580200001,
+      "prepare_peak_rss_bytes": 5542752256,
+      "identical_layout_files": 1956,
+      "identical_tokenizer": true
+    },
+    "wasm_components": {
+      "node": "26.13.0",
+      "target": "wasm32-unknown-unknown",
+      "simd128": true,
+      "public_input_checks": true,
+      "bin1_shared_mask_bytes": 65536,
+      "bin1_base_field_matches_bigint": true,
+      "full_inference_verified": false
+    },
+    "weight_bitness_check": {
+      "padded_bits": 239612198912,
+      "passes": 8,
+      "rounds": 38,
+      "table_bytes": 175497264,
+      "cuda": true,
+      "endpoint_checked": true,
+      "ms": 362310.02,
+      "transcript_model_sha256": "ea92981e5abc19a6c71bb71e73d89e380d86ffd255145c7ff9305b8560d71de9",
+      "checked_model_opening": false
+    },
+    "wasm_full_packet": {
+      "exit_code": 2,
+      "reason": "No public inference proof or verifier for Q4TEXT01."
+    }
+  },
+  "two_layer_fixture": {
+    "layers": 2,
+    "proof_bytes": 98053,
+    "prove_ms": 733.624,
+    "gates": 14849,
+    "products": 37376,
+    "bits": 261640,
+    "wasm_tamper": {
+      "layers": 2,
+      "probes": 25,
+      "false_accepts": 0
+    },
+    "elapsed_ms": 6807.388666900806,
+    "standalone_verified": true,
+    "scope": "Synthetic two-channel, 16-expert, 16-token vocabulary integer circuit with a distinct layout digest.",
+    "native_tamper": {
+      "probes": 25,
+      "false_accepts": 0
+    },
+    "wasm_single_core": {
+      "layers": 2,
+      "proof_bytes": 98053,
+      "prepare_ms": 992.452583,
+      "median_ms": 153.816417,
+      "samples": 31
+    },
+    "repeat": {
+      "layers": 2,
+      "proof_bytes": 98026,
+      "prove_ms": 712.237,
+      "gates": 14849,
+      "products": 37376,
+      "bits": 261640,
+      "wasm_tamper": {
+        "layers": 2,
+        "probes": 25,
+        "false_accepts": 0
+      },
+      "elapsed_ms": 4649.408541969024,
+      "standalone_verified": true,
+      "native_tamper": {
+        "probes": 25,
+        "false_accepts": 0
+      },
+      "wasm_single_core": {
+        "layers": 2,
+        "proof_bytes": 98026,
+        "prepare_ms": 405.63079200000004,
+        "median_ms": 87.82283299999995,
+        "samples": 31
+      }
+    }
   }
 }

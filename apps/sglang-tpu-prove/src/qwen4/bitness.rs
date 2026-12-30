@@ -1,4 +1,4 @@
-//! Masked bitness sumcheck over a rewindable, packed Q4TEXT01 layout.
+//! Masked bitness sumcheck over a rewindable, packed Q4TEXT02 layout.
 //! The endpoints still need a linear opening against the committed columns.
 use super::{scan, validate, Part, H};
 use crate::{
@@ -276,6 +276,7 @@ pub fn audit(src: &Path, model: &Path, request: &Path) -> Result<()> {
 // checks happen before discarding the trace and the root preimages.
 pub(super) struct Replay {
     high: Factors,
+    cpu: Option<Fold>,
     remaining: Pair,
     offset: usize,
     bytes: usize,
@@ -285,7 +286,16 @@ impl Replay {
     pub(super) fn batch(&mut self, packed: &[u8]) -> Result<()> {
         for chunk in packed.chunks(BATCH_BYTES) {
             let rows = chunk.len() / (WINDOW / 8);
-            let data = backend::bitness_batch(self.offset, chunk, 2 * rows)?;
+            let data = if let Some(fold) = &self.cpu {
+                let start = self.offset / fold.width;
+                chunk
+                    .chunks_exact(fold.width)
+                    .enumerate()
+                    .flat_map(|(i, b)| fold.row(start + i, b))
+                    .collect()
+            } else {
+                backend::bitness_batch(self.offset, chunk, 2 * rows)?
+            };
             self.consume(&data)?;
         }
         Ok(())
@@ -351,10 +361,9 @@ pub(super) fn check(tr: &mut Tape, streams: &[(&Path, &[Part])]) -> Result<(Repl
         tr.send(end.last[i])?;
         remaining[i] -= last * low[i] * guards[i];
     }
-    if gpu {
-        Fold::new(&sr, &low, true)?;
-    }
+    let fold = Fold::new(&sr, &low, gpu)?;
     let replay = Replay {
+        cpu: (!gpu).then_some(fold),
         high,
         remaining,
         offset: 0,
@@ -432,6 +441,7 @@ mod tests {
             let high = Factors::new(&expected.r[16..]);
             let last = high.at(n / WINDOW);
             let mut check = Replay {
+                cpu: None,
                 high,
                 remaining: [
                     expected.last[0] - last * u * low[0],
