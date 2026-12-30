@@ -110,12 +110,18 @@ pub(crate) fn verify(vk: &crate::VerifierKey, statement: &[u8], proof: &[u8]) ->
     l.check_y(&y)?;
     tr.absorb_bytes(b"y", raw);
     // Encode the lower triangle only. Symmetry holds by construction.
-    let raw = input.take(2 * l.k * (l.k + 1))?;
+    let bytes = l.gram_entry_bytes(s)?;
+    let raw = input.take(bytes * l.k * (l.k + 1) / 2)?;
     let mut g = vec![0; l.k * l.k];
-    let mut entries = raw.chunks_exact(4);
+    let mut entries = raw.chunks_exact(bytes);
     for a in 0..l.k {
         for b in 0..=a {
-            let x = u32::from_le_bytes(entries.next()?.try_into().ok()?);
+            let mut entry = [0u8; 8];
+            entry[..bytes].copy_from_slice(entries.next()?);
+            let x = u64::from_le_bytes(entry);
+            if x >= spliff_core::P60 / 2 {
+                return None;
+            }
             g[a * l.k + b] = x;
             g[b * l.k + a] = x;
         }

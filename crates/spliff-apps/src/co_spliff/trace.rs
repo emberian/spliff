@@ -71,6 +71,13 @@ impl Plan {
                 Not { dst, a } => w[dst as usize] = plan.xor(1, get(a)),
                 And { dst, a, b } => w[dst as usize] = plan.gate(get(a), get(b), true),
                 Maj3 { dst, a, b, c } => w[dst as usize] = plan.majority(get(a), get(b), get(c)),
+                PopCount { dst, ref inputs } => {
+                    let bits = spliff_core::srel::popcount_planes(
+                        inputs, 0, get, |a, b, c| plan.adder(a, b, c),
+                    );
+                    let n = spliff_core::srel::popcount_width(inputs.len()).unwrap();
+                    w[dst as usize..][..n].copy_from_slice(&bits[..n]);
+                }
                 SkipAdd {
                     dst_lo,
                     dst_hi,

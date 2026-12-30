@@ -580,7 +580,7 @@ pub unsafe extern "C" fn spliff_tpu_matches_cpu_v1(
 /// job must be live and exclusive. The two independent buffers must be
 /// readable for len and writable for cap bytes respectively, or null at zero.
 #[no_mangle]
-pub unsafe extern "C" fn spliff_tpu_global_v1(
+pub unsafe extern "C" fn spliff_tpu_global_v2(
     job: *mut TpuJob,
     phase: u32,
     input: *const u8,
@@ -613,17 +613,19 @@ pub unsafe extern "C" fn spliff_tpu_global_v1(
     }
     let images = 4 * l.k * IMAGE_WORDS;
     let y_bytes = 4 * R * l.k;
-    let g_bytes = 2 * l.k * (l.k + 1);
+    let Some(entry) = l.gram_entry_bytes(&j.relation) else { return 0 };
+    let g_bytes = entry * l.k * (l.k + 1) / 2;
     let mut result = Vec::new();
     match phase {
         0 => {
             let rings = l.m.div_ceil(B4_N);
-            let size = 8 + 4 * rings * IMAGE_WORDS;
+            let size = 12 + 4 * rings * IMAGE_WORDS;
             if out.is_null() || cap < size {
                 return size;
             }
             result.extend((l.k as u32).to_le_bytes());
             result.extend((l.m as u32).to_le_bytes());
+            result.extend((entry as u32).to_le_bytes());
             for r in spliff_core::b4::key(rings) {
                 for (x, y) in r.p1.into_iter().zip(r.p2) {
                     result.extend(x.to_le_bytes());
@@ -698,7 +700,7 @@ pub unsafe extern "C" fn spliff_tpu_global_v1(
                 result.extend(y.to_le_bytes());
             }
             for g in reference.gram {
-                result.extend(g.to_le_bytes());
+                result.extend_from_slice(&g.to_le_bytes()[..entry]);
             }
             result.extend(reference.alpha.into_iter().flatten().map(|x| x as u8));
             for z in reference.z.into_iter().flatten() {
@@ -750,7 +752,7 @@ type Project = unsafe extern "C" fn(
     *const i8,
     usize,
     *mut i32,
-    *mut u32,
+    *mut u64,
 ) -> bool;
 type Fold = unsafe extern "C" fn(*const i16, *mut i16) -> bool;
 
@@ -761,10 +763,10 @@ struct Rounds {
     height: usize,
 }
 impl stage1::ColumnRounds for Rounds {
-    fn project(&self, j: &stage1::TensorBin1) -> Result<(Vec<i32>, Vec<u32>), ProveError> {
+    fn project(&self, j: &stage1::TensorBin1) -> Result<(Vec<i32>, Vec<u64>), ProveError> {
         let mut y = vec![0; self.k * stage1::BIN1_R];
         let mut gram = vec![0; self.k * (self.k + 1) / 2];
-        // SAFETY: callback contract from spliff_tpu_rounds_v1.
+        // SAFETY: callback contract from spliff_tpu_rounds_v2.
         let ok = unsafe {
             (self.project)(
                 j.s1.as_ptr(),
@@ -784,7 +786,7 @@ impl stage1::ColumnRounds for Rounds {
             return Err(ProveError::Layout);
         }
         let mut z = vec![[0; spliff_verify::links::fold::TAU]; self.height];
-        // SAFETY: callback contract from spliff_tpu_rounds_v1.
+        // SAFETY: callback contract from spliff_tpu_rounds_v2.
         let ok = unsafe { (self.fold)(alpha.as_ptr().cast(), z.as_mut_ptr().cast()) };
         ok.then_some(vec![z]).ok_or(ProveError::InvalidRow)
     }
@@ -813,7 +815,7 @@ impl stage1::ResidentFold for ResidentColumns<'_> {
     fn link_words(&mut self, _: usize, _: &[u32]) -> Result<Vec<u64>, ProveError> {
         Err(ProveError::Unsupported)
     }
-    fn project(&mut self, j: &stage1::TensorBin1) -> Result<(Vec<i32>, Vec<u32>), ProveError> {
+    fn project(&mut self, j: &stage1::TensorBin1) -> Result<(Vec<i32>, Vec<u64>), ProveError> {
         stage1::ColumnRounds::project(self.rounds, j)
     }
     fn fold(&mut self, a: &[stage1::FoldRow]) -> Result<Vec<Vec<stage1::FoldRow>>, ProveError> {
@@ -936,10 +938,10 @@ pub unsafe extern "C" fn spliff_tpu_b4_finish_v1(
 /// As for spliff_tpu_b4_finish_v1. Pass no packed rows for B4 and no
 /// images for the PM60 opening. Callbacks must remain live for the
 /// entire call and must not unwind or keep pointers. Project reads three
-/// BIN1_R-row matrices and fills K*BIN1_R and K*(K+1)/2 words. Fold reads
+/// BIN1_R-row matrices and fills K*BIN1_R i32s and K*(K+1)/2 u64s. Fold reads
 /// K*TAU i16s and fills ceil(rows/K)*width*TAU i16s.
 #[no_mangle]
-pub unsafe extern "C" fn spliff_tpu_rounds_v1(
+pub unsafe extern "C" fn spliff_tpu_rounds_v2(
     job: *const TpuJob,
     k: usize,
     packed: *const u32,

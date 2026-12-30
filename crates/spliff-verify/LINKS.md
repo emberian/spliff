@@ -124,11 +124,19 @@ active counts. The explicit prover then proceeds in four steps.
 All integers in the explicit receipt are little-endian. In order, the
 fields are the eight-byte `SPLL60\x02\x00` magic, two 32-byte digests
 (key and statement), one u64 count per table, K B4 images of 2560 u32
-residues, 256 signed i32 projections per column, K(K+1)/2 u32 Gram entries,
+residues, 256 signed i32 projections per column, K(K+1)/2 Gram entries,
 link messages, 18 signed i16 responses per physical coordinate and
 any projection messages. Each E4 is four
 canonical u64 residues (32 bytes). Message dimensions come from the relation and
 counts. The reader rejects truncation, excess data and out-of-range entries.
+
+An explicit Gram entry is four bytes when the public cone row count fits
+in a u32 and eight bytes otherwise. The count includes a complement for
+each physical wire in the last panel of each partial table. Standalone
+folded proofs instead commit four centered base-32768 planes per Gram
+entry in `X_YGZ`. They include complements in all panels of a partial
+table. The folded count must stay below `P60 / 2`. Limits on active rows,
+projection coordinates and PCS layer sizes apply independently.
 
 ## Link equations
 

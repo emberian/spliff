@@ -24,6 +24,19 @@ Each verification key below is BLAKE3 of the complete file. Wire counts include 
 
 ## Relation layouts
 
+Forward opcode `6` is `PopCount`. It encodes a one-byte arity, a little-endian
+`u32` first destination and one little-endian `u32` per input. The outputs
+are consecutive, least significant bit first. Arities 1 through 15 write four
+bits and 16 through 31 write five. Inputs may repeat. `Builder::popcount`
+adds one ordinary linear row with input coefficients +1 and output
+coefficients −1, −2, −4, −8 and, for five outputs, −16. Its carry-save
+temporaries stay outside the relation and the commitment.
+
+Weighted rows allow shifts through 45. Folded verification checks each
+linear row at the actual column count K and requires
+`sum(abs(coefficient)) * K * 127 < P60 / 2` after applying shifts.
+
+
 SHA-256 and BLAKE3 use 768 input hints and 256 public output bits. The compact Lean cones have 20,272 and 15,472 witness slots. The SREL lowering follows the Rust weighted schedule, including 104 and 264 reusable scratch planes respectively. Row tag 2 checks that an integer affine expression is a bit. Tag 3 checks an integer zero equation with a power-of-two shift in the high byte of each wire index. Rotated XORs can therefore feed additions without committing every intermediate parity. The emitter checks the schedules against the word models. The Rust tests check independent known answers and mutate outputs, carries and overflow digits.
 
 Row tag 4 requires two Boolean integer forms and checks that their product equals the output form. Encode the output terms first, then byte 4, then the left and right terms. Each list starts with a little-endian `u16` count followed by pairs of a little-endian `u32` wire and a signed byte coefficient. Unlike tag 3, every index is unshifted. The cone checks the two factors, the output and the parity of the factors after subtracting twice the output. Literal wires and their complements already have bit checks. With a literal factor the remaining input check and the parity check suffice.

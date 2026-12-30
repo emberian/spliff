@@ -244,8 +244,8 @@ impl State<'_> {
         let k = fl.k as u32;
         gpu.begin()?;
         let rows_fn = gpu.d.function(c"splf_rows")?;
-        let gram_fn = gpu.d.function(c"splf_gram")?;
-        gpu.d.clear(gpu.compute, gpu.gram, fl.k * (fl.k + 1) * 2)?;
+        let gram_fn = gpu.d.function(c"splf_gram_u64")?;
+        gpu.d.clear(gpu.compute, gpu.gram, fl.k * (fl.k + 1) * 4)?;
         gpu.d.clear(gpu.compute, gpu.invalid, 4)?;
         gpu.times = KernelTimes::default();
         let mut public_base = 0;
@@ -451,7 +451,7 @@ impl State<'_> {
             .collect())
     }
 
-    fn yg(&mut self, j: &TensorBin1) -> Result<(Vec<i32>, Vec<u32>)> {
+    fn yg(&mut self, j: &TensorBin1) -> Result<(Vec<i32>, Vec<u64>)> {
         let gpu = &mut *self.gpu;
         let fl = self.layout;
         let k = fl.k as u32;
@@ -489,7 +489,11 @@ impl State<'_> {
                     w,gpu.program,s2,mask,gpu.bin,wr,k,np,table,pitch,l1,l2,l3);
         }
         let y = gpu.read(gpu.bin, fl.k * BIN1_R * 2)?;
-        let g = gpu.read(gpu.gram, fl.k * (fl.k + 1) / 2)?;
+        let g = gpu
+            .read(gpu.gram, fl.k * (fl.k + 1))?
+            .chunks_exact(2)
+            .map(|x| u64::from(x[0]) | (u64::from(x[1]) << 32))
+            .collect();
         gpu.complete();
         let y = y
             .chunks_exact(2)
@@ -609,7 +613,7 @@ impl ResidentFold for State<'_> {
     fn link_words(&mut self, t: usize, indices: &[u32]) -> Proof<Vec<u64>> {
         self.gather(t, indices).map_err(failure)
     }
-    fn project(&mut self, j: &TensorBin1) -> Proof<(Vec<i32>, Vec<u32>)> {
+    fn project(&mut self, j: &TensorBin1) -> Proof<(Vec<i32>, Vec<u64>)> {
         self.yg(j).map_err(failure)
     }
     fn fold(&mut self, alpha: &[FoldRow]) -> Proof<Vec<Vec<FoldRow>>> {

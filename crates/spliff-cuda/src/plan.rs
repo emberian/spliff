@@ -77,9 +77,16 @@ impl Plan {
         let words = (pack * width).div_ceil(256) * 8;
         let mut data = vec![0u32; 64];
         let mut levels: Vec<Vec<[u32; 10]>> = Vec::new();
-        let mut last_read = vec![0usize; width];
-        let mut last_write = vec![0usize; width];
-        let mut active = vec![false; width];
+        let schedule = spec.lower_popcounts().ok_or("invalid PopCount schedule")?;
+        let scratch = if schedule.len() == spec.forward_schedule.len() {
+            0
+        } else {
+            spliff_core::srel::POPCOUNT_SCRATCH
+        };
+        let planes = width + scratch;
+        let mut last_read = vec![0usize; planes];
+        let mut last_write = vec![0usize; planes];
+        let mut active = vec![false; planes];
         active[1] = true;
         // Schedule by dependency depth. Include anti-dependencies and
         // overwritten destinations. Instructions within a level are independent.
@@ -92,7 +99,7 @@ impl Plan {
             dst: 2 + i,
             hint_idx: spec.num_hints + i,
         });
-        for op in public.chain(spec.forward_schedule.iter().cloned()) {
+        for op in public.chain(schedule.iter().cloned()) {
             use BitSliceOp::*;
             let mut code = [0; 10];
             let (outputs, inputs) = match op {
@@ -119,6 +126,7 @@ impl Plan {
                     code[..5].copy_from_slice(&[4, dst, a, b, c]);
                     (1, 3)
                 }
+                PopCount { .. } => unreachable!("lowered above"),
                 SkipAdd {
                     dst_lo,
                     dst_hi,
@@ -134,8 +142,8 @@ impl Plan {
             };
             let dst = &code[1..1 + outputs];
             let src = &code[1 + outputs..1 + outputs + inputs];
-            if dst.iter().any(|&i| i < 2 || i >= spec.num_wires)
-                || src.iter().any(|&i| i >= spec.num_wires)
+            if dst.iter().any(|&i| i < 2 || i as usize >= planes)
+                || src.iter().any(|&i| i as usize >= planes)
             {
                 return Err("schedule wire out of bounds".into());
             }
@@ -180,9 +188,15 @@ impl Plan {
         // fit still has its own place there. Never reuse a slot in the
         // same level as its last read.
         let groups = levels.len() as u32;
-        let mut slots = vec![0u32; width];
+        let mut slots = vec![0u32; planes];
         slots[1] = 1;
-        let mut free: Vec<_> = (2..8192u32).rev().collect();
+        // Private CSA planes never spill into committed W. Reserve the
+        // top shared slots across all tree levels and scratch reuses.
+        let end = 8192 - scratch as u32;
+        for (i, slot) in slots[width..].iter_mut().enumerate() {
+            *slot = end + i as u32;
+        }
+        let mut free: Vec<_> = (2..end).rev().collect();
         let mut expire = vec![Vec::new(); levels.len() + 1];
         for (depth, level) in levels.into_iter().enumerate() {
             free.append(&mut expire[depth]);
@@ -204,6 +218,10 @@ impl Plan {
                 }
                 for dst in &mut code[1..=out] {
                     let i = *dst as usize;
+                    if i >= width {
+                        *dst = slots[i] << 19; // zero physical id means cache-only
+                        continue;
+                    }
                     if slots[i] == 0 && last_read[i] > depth + 1 {
                         if let Some(slot) = free.pop() {
                             slots[i] = slot;

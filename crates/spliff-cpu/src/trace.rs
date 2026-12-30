@@ -23,6 +23,16 @@ macro_rules! evaluate {
                 Maj3 { dst, a, b, c } => {
                     $w[dst as usize] = maj($w[a as usize], $w[b as usize], $w[c as usize])
                 }
+                PopCount { dst, ref inputs } => {
+                    let bits = spliff_core::srel::popcount_planes(
+                        inputs,
+                        $w[0],
+                        |i| $w[i as usize],
+                        |a, b, c| (xor3(a, b, c), maj(a, b, c)),
+                    );
+                    let n = spliff_core::srel::popcount_width(inputs.len()).unwrap();
+                    $w[dst as usize..][..n].copy_from_slice(&bits[..n]);
+                }
                 SkipAdd {
                     dst_lo,
                     dst_hi,

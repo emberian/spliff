@@ -717,7 +717,7 @@ fn resident_parity() {
     // The layout may group several narrow panels per C image.
     // Trace validity and checked narrowing of the fold each return one flag.
     let expected =
-        8 + 128 * spliff_prover::stage1::BIN1_R as u64 * 8 + 128 * 129 * 2 + (32773 + 2 * 65) * 36;
+        8 + 128 * spliff_prover::stage1::BIN1_R as u64 * 8 + 128 * 129 * 4 + (32773 + 2 * 65) * 36;
     // Only large trees use 2048-ring stripes. Also count their first
     // level output, 128 frequency values per rank per live block.
     let layout =

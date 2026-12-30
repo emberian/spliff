@@ -27,7 +27,13 @@ pub fn schedule(t: &TableSpec) -> Result<Vec<u32>, String> {
     {
         return Err("invalid Vulkan table shape".into());
     }
-    let mut assigned = vec![false; t.num_wires as usize];
+    // CSA temporaries occupy private slots above the physical wire range.
+    let schedule = t.lower_popcounts().ok_or("invalid PopCount schedule")?;
+    let mut planes = t.num_wires as usize;
+    if schedule.len() != t.forward_schedule.len() {
+        planes += spliff_core::srel::POPCOUNT_SCRATCH;
+    }
+    let mut assigned = vec![false; planes];
     assigned[..2].fill(true);
     let mut code = Vec::new();
     let mut input = assigned.clone();
@@ -36,7 +42,7 @@ pub fn schedule(t: &TableSpec) -> Result<Vec<u32>, String> {
         input[2 + j as usize] = true;
         code.extend([0, 2 + j, j, 0, 0, 0, 0, 0, 0, 0]);
     }
-    for op in &t.forward_schedule {
+    for op in schedule.iter() {
         let args = match *op {
             Hint { dst, hint_idx } if hint_idx < t.num_hints => {
                 [0, dst, t.public_ties + hint_idx, 0, 0, 0, 0, 0, 0, 0]
@@ -46,6 +52,7 @@ pub fn schedule(t: &TableSpec) -> Result<Vec<u32>, String> {
             Xor { dst, a, b } => [2, dst, a, b, 0, 0, 0, 0, 0, 0],
             Not { dst, a } => [3, dst, a, 0, 0, 0, 0, 0, 0, 0],
             Maj3 { dst, a, b, c } => [4, dst, a, b, c, 0, 0, 0, 0, 0],
+            PopCount { .. } => unreachable!("lowered above"),
             SkipAdd {
                 dst_lo,
                 dst_hi,
@@ -66,7 +73,9 @@ pub fn schedule(t: &TableSpec) -> Result<Vec<u32>, String> {
             .into_iter()
             .take(1 + usize::from(args[0] == 5))
         {
-            if dst >= t.num_wires || input[dst as usize] || (args[0] == 0 && assigned[dst as usize])
+            if dst as usize >= planes
+                || input[dst as usize]
+                || (args[0] == 0 && assigned[dst as usize])
             {
                 return Err("invalid destination".into());
             }
@@ -76,7 +85,7 @@ pub fn schedule(t: &TableSpec) -> Result<Vec<u32>, String> {
         code.extend(args);
     }
     // Unwritten structural padding is a zero wire.
-    for (dst, defined) in assigned.iter().enumerate() {
+    for (dst, defined) in assigned[..t.num_wires as usize].iter().enumerate() {
         if !defined {
             code.extend([2, dst as u32, 0, 0, 0, 0, 0, 0, 0, 0]);
         }

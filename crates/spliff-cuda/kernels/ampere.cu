@@ -37,14 +37,15 @@ D U source(const U *w,const U *cache,U id) {
     return id<8192 ? cache[id] : w[id-8192];
 }
 D void write_plane(U *w,U *cache,U id,U x) {
-    w[id&524287]=x;
+    // Wire zero is immutable. Its id marks a shared-only CSA temporary.
+    if (id&524287) w[id&524287]=x;
     if (id>>19) cache[id>>19]=x;
 }
 
 // One independent slab per CTA. Each lane evaluates a whole 32-way gate.
 // A layer can contain thousands of gates. The compiler allocates shared
 // slots only for values read by later layers.
-extern "C" __global__ void trace_bitslice_32(
+extern "C" __global__ void trace_bitslice_32_csa(
     const U *hints, const U *plan, U *W, U *V, L *live,
     U rows, U pack, U wires, U words, U vwords, U groups,
     U pairs, U pair_offset, U hint_stride, U *invalid) {
@@ -799,7 +800,7 @@ extern "C" __global__ void splf_links(const L *src,const U *indices,L *dst,
 // Use the trace's virtual (AND, XOR, affine) coordinates. On a partial
 // table every panel also contributes the complements of physical bits.
 // Permuting the same V coordinates in every column preserves the Gram.
-extern "C" __global__ void splf_gram(const U *w,const U *v,U *g,
+extern "C" __global__ void splf_gram_u64(const U *w,const U *v,L *g,
     U k,U stride,U vs,U wires,U partial) {
     // One warp owns a full 16 x 16 tile. Reuse each load in two
     // 8 x 8 products and accumulate the full dot before the panel add.
@@ -841,7 +842,7 @@ extern "C" __global__ void splf_gram(const U *w,const U *v,U *g,
 #pragma unroll
             for (U d=0;d<2;++d) {
                 U r=a+8*i+lane/4, c=b+8*q+2*sub+d;
-                if (c<=r) atomicAdd(g+r*(r+1)/2+c,U(sum[i][q][d]));
+                if (c<=r) atomicAdd(g+r*(r+1)/2+c,L(sum[i][q][d]));
             }
 }
 

@@ -83,6 +83,63 @@ pub(super) fn isas() -> Vec<Isa> {
 }
 
 #[test]
+fn popcount_simd_all_weights_and_tail() {
+    struct Counts;
+    impl TableInputStream for Counts {
+        fn total_rows(&self) -> u64 {
+            517
+        }
+        fn fill_batch(&self, start: u64, n: usize, _: &mut [u32], h: &mut [u32]) {
+            for r in 0..n {
+                for i in 0..((start as usize + r) % 32) {
+                    h[i * n.div_ceil(32) + r / 32] |= 1 << (r % 32);
+                }
+            }
+        }
+    }
+    let mut t = TableSpec {
+        name: "counts".into(),
+        num_wires: 42,
+        num_hints: 31,
+        public_ties: 0,
+        onehot_chunks: vec![],
+        constraints: vec![],
+        forward_schedule: (0..31)
+            .map(|i| Hint {
+                dst: 2 + i,
+                hint_idx: i,
+            })
+            .collect(),
+    };
+    t.forward_schedule.extend([
+        PopCount {
+            dst: 33,
+            inputs: (2..17).collect(),
+        },
+        PopCount {
+            dst: 37,
+            inputs: (2..33).collect(),
+        },
+    ]);
+    let s = Session::for_trace(&t, Counts.total_rows(), PrivacyMode::ZkConstantTime);
+    let p = s.panel(0);
+    let expected = trace::render(Isa::Scalar, &s, &p, &Counts);
+    for isa in isas() {
+        let (w, _) = trace::render(isa, &s, &p, &Counts);
+        assert_eq!(w, expected.0, "{isa:?}");
+        for r in 0..517 {
+            let start = r / s.pack * s.stride * 32 + (r % s.pack) * 42 + 33;
+            let got = (0..9).fold(0, |n, j| {
+                let b = start + j;
+                n | (((w[b / 32] >> (b % 32)) & 1) << j)
+            });
+            let count = (r % 32) as u32;
+            assert_eq!(got, count.min(15) | (count << 4), "{isa:?} row {r}");
+        }
+    }
+}
+
+#[test]
 fn trace_word_and_batch_tails() {
     for (width, rows) in [(31, 7), (32, 15), (33, 31), (65, 253), (1031, 517)] {
         let mut t = spec();

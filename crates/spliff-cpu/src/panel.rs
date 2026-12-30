@@ -86,6 +86,14 @@ fn possible(spec: &TableSpec) -> Vec<bool> {
                 let [x, y, z] = [a, b, c].map(bit);
                 (dst, (x & y) | (y & z) | (z & x))
             }
+            PopCount { dst, ref inputs } => {
+                let n = spliff_core::srel::popcount_width(inputs.len()).unwrap();
+                let possible = inputs.iter().filter(|&&i| bit(i)).count();
+                for j in 0..n {
+                    set(&mut w, dst + j as u32, possible >= 1 << j);
+                }
+                continue;
+            }
             SkipAdd {
                 dst_lo,
                 dst_hi,

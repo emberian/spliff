@@ -111,7 +111,8 @@ impl Level {
 // packs a 19-bit global wire and a 12-bit local slot in a single word.
 fn windows(width: u32, code: &[u32]) -> Vec<u32> {
     let mut data = vec![];
-    let mut slots = vec![usize::MAX; width as usize];
+    use spliff_core::srel::{POPCOUNT_SCRATCH, POPCOUNT_WINDOW};
+    let mut slots = vec![usize::MAX; width as usize + POPCOUNT_SCRATCH];
     slots[0] = 0;
     slots[1] = 1;
     let mut ops = code.chunks_exact(10).peekable();
@@ -125,7 +126,9 @@ fn windows(width: u32, code: &[u32]) -> Vec<u32> {
             let mut op: [u32; 10] = raw.try_into().unwrap();
             let inputs = [0, 2, 2, 1, 3, 7][op[0] as usize];
             let outputs = 1 + usize::from(op[0] == 5);
-            if wires.len() + inputs + outputs > SLOTS {
+            if wires.len() + inputs + outputs > SLOTS
+                || (op[1] == width && wires.len() + POPCOUNT_WINDOW > SLOTS)
+            {
                 break;
             }
             ops.next();
@@ -172,7 +175,7 @@ fn windows(width: u32, code: &[u32]) -> Vec<u32> {
         }
         let begin = data.len();
         for (slot, wire) in wires.into_iter().enumerate().skip(2) {
-            if written[slot] != 0 {
+            if wire < width && written[slot] != 0 {
                 data.push((wire << 12) | slot as u32);
             }
             slots[wire as usize] = usize::MAX;

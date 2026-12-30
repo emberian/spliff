@@ -342,6 +342,24 @@ private def stmt (target : Target) (op : BitSliceOp) : String :=
   | .xor d a b => put d s!"{w a} ^ {w b}"
   | .not d a => put d s!"live ^ {w a}"
   | .maj3 d a b c => put d (maj (w a) (w b) (w c))
+  | .popCount d v => Id.run do
+    -- Keep all intermediate planes local until every source has been read.
+    let decl := if target == .rust then "let " else "uint "
+    let n := popcountWidth v.size
+    let mut bits := Array.replicate n (w 0)
+    let mut body := "  {\n"
+    for i in [:v.size] do
+      let mut carry := w v[i]!
+      for j in [:n] do
+        let x := bits[j]!
+        let sum := s!"s{i}_{j}"
+        let next := s!"c{i}_{j}"
+        body := body ++ s!"    {decl}{sum} = {x} ^ {carry};\n"
+        if j+1 < n then body := body ++ s!"    {decl}{next} = {x} & {carry};\n"
+        carry := next
+        bits := bits.set! j sum
+    for j in [:n] do body := body ++ put (d+j) bits[j]!
+    return body ++ "  }\n"
   | .skipAdd lo hi v =>
     let (x,y) := if v[0] == v[1] && v[2] == v[3] && v[4] == v[5] && v[6] == 0 then
         (xor3 (w v[0]) (w v[2]) (w v[4]), maj (w v[0]) (w v[2]) (w v[4]))

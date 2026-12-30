@@ -190,12 +190,8 @@ fn decomp_y_1024(v: i32) -> Option<[i32; 2]> {
 }
 
 #[inline]
-fn decomp_g_u32(v: u32) -> [i32; G_DIGITS] {
-    [
-        ((v & 0x7fff) as i32) - 16384,
-        (((v >> 15) & 0x7fff) as i32) - 16384,
-        (((v >> 30) & 0x7fff) as i32) - 16384,
-    ]
+fn decomp_g_u64(v: u64) -> Option<[i32; G_DIGITS]> {
+    (v < P60 / 2).then(|| decomp_u60(v))
 }
 
 /// Two disjoint masks per 64 consecutive Bin1 entries.
@@ -527,6 +523,17 @@ impl<'a> PackedWitness<'a> {
                                         (wp[a as usize], wp[b as usize], wp[c as usize]);
                                     wp[dst as usize] = (wa & wb) ^ ((wa ^ wb) & wc);
                                 }
+                                BitSliceOp::PopCount { dst, ref inputs } => {
+                                    let bits = spliff_core::srel::popcount_planes(
+                                        inputs,
+                                        0,
+                                        |i| wp[i as usize],
+                                        |a, b, c| (a ^ b ^ c, (a & b) ^ ((a ^ b) & c)),
+                                    );
+                                    let n =
+                                        spliff_core::srel::popcount_width(inputs.len()).unwrap();
+                                    wp[dst as usize..][..n].copy_from_slice(&bits[..n]);
+                                }
                                 BitSliceOp::SkipAdd {
                                     dst_lo,
                                     dst_hi,
@@ -713,16 +720,21 @@ impl<'a> PackedWitness<'a> {
             .collect()
     }
 
-    /// Global positive-cone `u64`-popcount Gram `G = V^T V` (lower triangle `K*(K+1)/2` `u32`s)!
-    fn compute_gram(&self) -> Option<Vec<u32>> {
-        self.gram_range(0, usize::MAX)
+    /// Global positive-cone `u64`-popcount Gram `G = V^T V` (lower triangle `K*(K+1)/2` `u64`s)!
+    fn compute_gram(&self) -> Option<Vec<u64>> {
+        // Bound the auxiliary packed cone for both PM60 and B4. Count
+        // the widest panel across all tables, including partial rows.
+        let per_panel = self
+            .fl
+            .v_cnt
+            .iter()
+            .try_fold(0usize, |n, v| n.checked_add(*v))?;
+        let band = (32 * 1024 * 1024 * 8 / self.fl.k / per_panel).max(1);
+        self.gram_bands(band)
     }
 
-    // Cone rows in disjoint panels have additive Gram matrices. The
-    // wide B4 fold only needs one small band resident beside the trace.
-    fn gram_bands(&self) -> Option<Vec<u32>> {
-        let panels = self.fl.p_cnt[0];
-        let band = (32 * 1024 * 1024 * 8 / (self.fl.k * self.fl.v_cnt[0])).max(1);
+    fn gram_bands(&self, band: usize) -> Option<Vec<u64>> {
+        let panels = *self.fl.p_cnt.iter().max()?;
         let mut sums = self.gram_range(0, band)?;
         for p in (band..panels).step_by(band) {
             let values = self.gram_range(p, p + band)?;
@@ -733,7 +745,7 @@ impl<'a> PackedWitness<'a> {
         Some(sums)
     }
 
-    fn gram_range(&self, start: usize, end: usize) -> Option<Vec<u32>> {
+    fn gram_range(&self, start: usize, end: usize) -> Option<Vec<u64>> {
         use crate::binary::{gram, transpose, virtual_bits, GramColumn};
         let k = self.fl.k;
         let count = self
@@ -741,8 +753,9 @@ impl<'a> PackedWitness<'a> {
             .v_cnt
             .iter()
             .zip(&self.fl.p_cnt)
-            .map(|(v, &p)| v * (p.min(end) - p.min(start)))
-            .sum();
+            .try_fold(0usize, |n, (&v, &p)| {
+                n.checked_add(v.checked_mul(p.min(end) - p.min(start))?)
+            })?;
         let mut cols: Vec<_> = (0..k).map(|_| GramColumn::new(count)).collect();
         for (t, spec) in self.s.tables.iter().enumerate() {
             let nw = spec.num_wires as usize;
@@ -1948,13 +1961,7 @@ pub(crate) fn prove_with_width(
                         pw.compute_y(&j_mat)
                     }
                 },
-                || {
-                    if use_b4 {
-                        pw.gram_bands()
-                    } else {
-                        pw.compute_gram()
-                    }
-                },
+                || pw.compute_gram(),
             );
             (
                 y.ok_or(ProveError::InvalidRow)?,
@@ -1979,7 +1986,7 @@ pub(crate) fn prove_with_width(
     }
     // Pack `G`: `[d * g_stride_rings + idx/64][idx%64]`
     for (idx, &gv) in g_vals.iter().enumerate() {
-        let ds = decomp_g_u32(gv);
+        let ds = decomp_g_u64(gv).ok_or(ProveError::InvalidRow)?;
         let r_idx = idx / PM60_D;
         let c_idx = idx % PM60_D;
         for d in 0..G_DIGITS {
@@ -2158,7 +2165,7 @@ pub(crate) fn prove_with_width(
             };
             g_weights.push(w_ab);
             g_w_sum = g_w_sum.add(w_ab);
-            v_gram_start = v_gram_start.add(w_ab.scale(u64::from(g_vals[g_idx])));
+            v_gram_start = v_gram_start.add(w_ab.scale(g_vals[g_idx]));
             g_idx += 1;
         }
     }
@@ -3289,6 +3296,31 @@ mod tests {
                 assert_eq!(y, want);
             }
         }
+    }
+
+    #[test]
+    fn gram_u64_roundtrip() {
+        for v in [
+            0,
+            u32::MAX as u64,
+            1 << 32,
+            5_000_000_000,
+            1 << 45,
+            P60 / 2 - 1,
+        ] {
+            let digits = decomp_g_u64(v).unwrap();
+            let radix = G_POWERS[1];
+            assert_eq!(radix.pow(digits.len() as u32), 1 << 60);
+            let half = (radix / 2) as i32;
+            let mut sum = i128::from(G_OFFSET);
+            for (d, power) in digits.into_iter().zip(G_POWERS) {
+                assert!((-half..half).contains(&d));
+                sum += i128::from(d) * i128::from(power);
+            }
+            assert_eq!(sum, i128::from(v));
+        }
+        assert!(decomp_g_u64(P60 / 2).is_none());
+        assert!(decomp_g_u64(u64::MAX).is_none());
     }
 
     #[test]

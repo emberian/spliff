@@ -267,7 +267,16 @@ fn challenge(
     }
     // A bitmap of weight <=80 has a unique canonical HintBitPack.
     let mut terms = vec![(SLACK, 7, 1)];
-    terms.extend((0..1024).map(|j| (HINTS + j, 1, 1)));
+    // Compress 32 full groups and two 15-bit groups. The two remaining
+    // bits enter the final equality directly, alongside the seven slack bits.
+    let mut builder = crate::Builder::new(&mut t);
+    let mut first = HINTS;
+    for size in [31; 32].into_iter().chain([15, 15]) {
+        let count = builder.popcount(&(first..first + size).collect::<Vec<_>>());
+        terms.push((count.start, count.len() as u32, 1));
+        first += size;
+    }
+    terms.extend((first..SLACK).map(|i| (i, 1, 1)));
     equation(&mut t, &terms, -80);
     let r = records.clone();
     let id = w.output_table(t, n, Some(public), 1, move |i, row| {

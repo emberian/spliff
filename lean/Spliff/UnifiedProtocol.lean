@@ -11,6 +11,18 @@ set_option autoImplicit false
 set_option maxRecDepth 8192
 set_option maxHeartbeats 800000
 
+/-- The four centered digit planes used for X_YGZ reconstruct the exact
+integer Gram entry after restoring the common offset. -/
+theorem gram_four_digits (g : Int) (hg : 0 ≤ g ∧ g < 2^60) :
+    let d0 := g % 32768 - 16384
+    let d1 := (g / 32768) % 32768 - 16384
+    let d2 := (g / 1073741824) % 32768 - 16384
+    let d3 := (g / 35184372088832) % 32768 - 16384
+    g = d0 + 32768*d1 + 1073741824*d2 + 35184372088832*d3 +
+      16384*(1 + 32768 + 1073741824 + 35184372088832) := by
+  dsimp only
+  omega
+
 private theorem supportSize {α : Type} (e : α → Int)
     (bit : ∀ i, e i = 0 ∨ e i = 1) (l : List α) :
     (l.map e).sum = ((l.filter fun i => e i == 1).length : Int) := by

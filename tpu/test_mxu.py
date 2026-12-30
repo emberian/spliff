@@ -12,6 +12,28 @@ from mxu_srel_engine import (
 
 
 class MxuTest(unittest.TestCase):
+    def test_gram_carries_and_private_planes(self):
+        from mxu_srel_engine import _add_gram, _gram_triangle
+        zero = jnp.zeros((2, 2), jnp.uint32)
+        tile = jnp.full((2, 2), 1_000_000_000, jnp.int32)
+        pair = (zero, zero)
+        for _ in range(5):
+            pair = _add_gram(pair, tile)
+        np.testing.assert_array_equal(_gram_triangle(pair, 2), [5_000_000_000] * 3)
+
+        # Doubled triples are the device lowering of the population counter.
+        # Wires 6 and 7 are temporary and must never appear in physical W.
+        code = np.array([
+            [0, 2, 0, 0, 0, 0, 0, 0, 0, 0],
+            [0, 3, 1, 0, 0, 0, 0, 0, 0, 0],
+            [5, 6, 2, 2, 3, 3, 0, 0, 0, 7],
+            [2, 4, 6, 0, 0, 0, 0, 0, 0, 0],
+            [2, 5, 7, 0, 0, 0, 0, 0, 0, 0],
+        ], np.int32)
+        x, y = np.array([[0x55, 0xff], [0x33, 0xff]], np.uint32)
+        got = trace_program(code, 6)(jnp.asarray([x, y]))
+        np.testing.assert_array_equal(got[2:], [x, y, x ^ y, x & y])
+
     def test_products(self):
         rng = np.random.default_rng(11)
         w = rng.integers(0, 2, (269, 139), dtype=np.int8)

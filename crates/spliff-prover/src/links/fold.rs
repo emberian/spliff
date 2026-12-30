@@ -8,7 +8,7 @@ use spliff_verify::links::{
 impl Matrix<'_> {
     /// Bit-pack each V column once. All panel/table boundaries are
     /// internal to the bit string, so each popcount accumulates globally.
-    fn gram(&self) -> Option<Vec<u32>> {
+    fn gram(&self) -> Option<Vec<u64>> {
         let l = self.l;
         let cols: Vec<_> = self
             .w
@@ -35,7 +35,7 @@ impl Matrix<'_> {
                         )?;
                     }
                 }
-                (valid && len <= u32::MAX as usize).then_some(bits)
+                (valid && (len as u64) < spliff_core::field::P60 / 2).then_some(bits)
             })
             .collect::<Option<_>>()?;
         Some(crate::binary::gram(&cols))
@@ -98,7 +98,7 @@ impl Matrix<'_> {
         privacy: PrivacyMode,
         tr: &mut Transcript,
         out: &mut Vec<u8>,
-    ) -> Result<(Bin1, Vec<i32>, Vec<u32>, Vec<u32>), ProveError> {
+    ) -> Result<(Bin1, Vec<i32>, Vec<u64>, Vec<u32>), ProveError> {
         let l = self.l;
         let start = out.len();
         let accelerated = if let Some(engine) = backend {
@@ -143,8 +143,9 @@ impl Matrix<'_> {
         tr.absorb_bytes(b"y", &out[start..]);
         let start = out.len();
         let gram = g.ok_or(ProveError::InvalidRow)?;
+        let bytes = l.gram_entry_bytes(self.s).ok_or(ProveError::Layout)?;
         for v in &gram {
-            out.extend(v.to_le_bytes());
+            out.extend_from_slice(&v.to_le_bytes()[..bytes]);
         }
         tr.absorb_bytes(b"gram", &out[start..]);
         Ok((j, y, gram, images))

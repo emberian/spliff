@@ -31,7 +31,47 @@ pub fn width(chunks: &[Chunk]) -> usize {
 }
 impl Layout {
     pub fn new(s: &SrelBundle, n: Vec<usize>, stmt: &[u8]) -> Option<Self> {
-        Self::for_folded(s, n, stmt, false)
+        let layout = Self::for_folded(s, n, stmt, false)?;
+        // Only the explicit B4 image ABI addresses a full column by u32.
+        (layout.m <= u32::MAX as usize).then_some(layout)
+    }
+
+    /// Count real cone coordinates, including padding complements. Tensor
+    /// alignment gaps contribute no bits. A partial table doubles physical
+    /// wires in every panel, including the preceding complete ones.
+    pub fn gram_rows(&self, s: &SrelBundle) -> Option<u64> {
+        self.count_cone_rows(s, true)
+    }
+
+    fn count_cone_rows(&self, s: &SrelBundle, folded: bool) -> Option<u64> {
+        if self.k == 0 || self.n.len() != s.tables.len() {
+            return None;
+        }
+        self.n
+            .iter()
+            .zip(&s.tables)
+            .try_fold(0u64, |total, (&n, spec)| {
+                let v = crate::folded::table_v_count(spec, false);
+                let panels = n.div_ceil(self.k) as u64;
+                let mut rows = panels.checked_mul(v as u64)?;
+                if n % self.k != 0 {
+                    // Explicit visit_v adds the complements only on the last panel.
+                    let copies = if folded { panels } else { 1 };
+                    rows = rows.checked_add(copies.checked_mul(u64::from(spec.num_wires))?)?;
+                }
+                total.checked_add(rows)
+            })
+    }
+
+    /// SPLL60 keeps its four-byte entries for every previously representable
+    /// cone. The public shape unambiguously selects eight bytes above that.
+    pub fn gram_entry_bytes(&self, s: &SrelBundle) -> Option<usize> {
+        let rows = self.count_cone_rows(s, false)?;
+        (rows < spliff_core::field::P60 / 2).then_some(if rows > u64::from(u32::MAX) {
+            8
+        } else {
+            4
+        })
     }
 
     /// Wider columns are opt-in for linked PM60 receipts. Keep the
@@ -79,7 +119,7 @@ impl Layout {
             m = m.checked_add(n[t].div_ceil(k).checked_mul(w)?)?;
             register(t, &spec.onehot_chunks)?;
             for g in &spec.constraints {
-                if !g.wires_in_range(spec.num_wires) {
+                if !g.wires_in_range(spec.num_wires) || !g.folded_headroom_ok(k) {
                     return None;
                 }
             }
@@ -358,7 +398,7 @@ pub fn check_fold(
     statement: &[u8],
     alpha: &[Row],
     z: &[Row],
-    g: &[u32],
+    g: &[u64],
 ) -> Option<()> {
     let mut public = 0;
     let mut sums = [0i128; TAU];

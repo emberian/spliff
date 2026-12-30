@@ -250,6 +250,9 @@ fn compile_gate(
     width: usize,
     base: usize,
 ) -> Option<()> {
+    if !r.weighted_headroom_ok(1) {
+        return None;
+    }
     let var = |w: u32| ((w as usize) < width).then(|| base + w as usize);
     let mut f = Form::default();
     for (i, k) in r.coefficients() {

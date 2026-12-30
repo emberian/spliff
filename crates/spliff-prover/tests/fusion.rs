@@ -647,7 +647,7 @@ fn engine_shared_fold_matches_reference() {
         .iter()
         .copied()
         .chain(fold.y.iter().map(|&x| x as u32))
-        .chain(fold.gram)
+        .chain(fold.gram.into_iter().map(|v| u32::try_from(v).unwrap()))
     {
         assert_eq!(v.to_le_bytes(), out[at..at + 4]);
         at += 4;

@@ -48,11 +48,15 @@ theorem full_sum (a b c : Bool) :
     (2*n / 2 % 2) + 2 * (2*n / 4) = n := by
   decide +revert +kernel
 
+/-- High-byte shift limit, shared with the SREL encoder and Rust SparseRow. -/
+abbrev MAX_SHIFT : Nat := 45
+
 def packTerm (i : Wire) (k : Int8) (j : Nat) : Wire × Int8 := (i + 2^24*j,k)
 
-theorem packTerm_spec (i j : Nat) (k : Int8) (hi : i < 2^24) (hj : j ≤ 34) :
+theorem packTerm_spec (i j : Nat) (k : Int8) (hi : i < 2^24) (hj : j ≤ MAX_SHIFT) :
     let id := (packTerm i k j).1
     id < 2^32-1 ∧ id % 2^24 = i ∧ id / 2^24 = j := by
+  unfold MAX_SHIFT at hj
   change i + 16777216*j < 4294967295 ∧
     (i + 16777216*j) % 16777216 = i ∧ (i + 16777216*j) / 16777216 = j
   omega

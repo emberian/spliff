@@ -67,6 +67,13 @@ pub fn layout(s: &SrelBundle, n: usize, stmt: &[u8]) -> Option<(Layout, Shape)> 
     }
     let mut l = folded::single_table_layout(s, vec![n], stmt)?;
     l.k = n.next_power_of_two().min(MAX_K);
+    if s.tables[0]
+        .constraints
+        .iter()
+        .any(|row| !row.folded_headroom_ok(l.k))
+    {
+        return None;
+    }
     let width = s.tables[0].num_wires as usize;
     let panels = n.div_ceil(l.k);
     l.m = panels * width;

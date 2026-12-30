@@ -87,6 +87,88 @@ fn bilinear_direct_and_folded() {
 }
 
 #[test]
+fn popcount_folded_standalone() {
+    let mut t = TableSpec {
+        name: "counts".into(),
+        num_wires: 4,
+        public_ties: 1,
+        num_hints: 1,
+        onehot_chunks: vec![],
+        constraints: vec![],
+        forward_schedule: vec![Hint {
+            dst: 3,
+            hint_idx: 0,
+        }],
+    };
+    let mut builder = spliff_apps::Builder::new(&mut t);
+    let low = builder.popcount(&[2, 3].into_iter().cycle().take(15).collect::<Vec<_>>());
+    builder.popcount(&low.chain([2, 3]).cycle().take(31).collect::<Vec<_>>());
+    assert_eq!(t.num_wires, 13);
+    assert_eq!(t.constraints.len(), 2);
+    assert!(t.constraints.iter().all(SparseRow::is_linear));
+    let s = SrelBundle {
+        name: "counts".into(),
+        tables: vec![t],
+        shout_roms: vec![],
+        twist_memories: vec![],
+        hotwire: None,
+    };
+    let vk = VerifierKey::from_srel(SrelBundle::decode(&s.encode()).unwrap());
+    let stmt = vec![0xaa; 129];
+    let mut proof = prove_folded_standalone(
+        &vk,
+        &stmt,
+        &[&AndStream(1032)],
+        TerminalProfile::ZeroAbortZk,
+    )
+    .unwrap();
+    assert!(vk.verify(&stmt, &proof));
+    *proof.last_mut().unwrap() ^= 1;
+    assert!(!vk.verify(&stmt, &proof));
+}
+
+#[test]
+fn gram_and_v8_layout_boundaries() {
+    use spliff_verify::{folded::FoldedLayout, links::fold::Layout};
+    let mut s = SrelBundle {
+        name: "wide".into(),
+        tables: vec![TableSpec {
+            name: "bits".into(),
+            num_wires: 4,
+            public_ties: 0,
+            num_hints: 0,
+            onehot_chunks: vec![],
+            forward_schedule: vec![],
+            constraints: vec![SparseRow::weighted([(2, 1, 45), (3, -1, 45)])],
+        }],
+        shout_roms: vec![],
+        twist_memories: vec![],
+        hotwire: None,
+    };
+    let ok = Layout::for_folded(&s, vec![64], &[], false).unwrap();
+    assert!(FoldedLayout::new(&s, &ok).is_some());
+    // Each sign separately fits at K=128, but their sum exceeds the V8 bound.
+    assert!(Layout::for_folded(&s, vec![128], &[], false).is_none());
+    assert!(spliff_verify::b4_folded::layout(&s, 128, &[]).is_none());
+    s.tables[0].constraints.clear();
+    let wider = Layout::for_folded(&s, vec![128], &[], false).unwrap();
+    s.tables[0]
+        .constraints
+        .push(SparseRow::weighted([(2, 1, 45), (3, -1, 45)]));
+    assert!(FoldedLayout::new(&s, &wider).is_none());
+    s.tables[0].constraints.clear();
+    if usize::BITS >= 64 {
+        // A large cone can share a small physical column. This keeps the
+        // independent PCS layer-size limit well below its maximum.
+        s.tables[0].constraints = vec![SparseRow::product(vec![(2, 1)], 3, 3); 32766];
+        let l = Layout::for_folded(&s, vec![65537 * 128], &[], false).unwrap();
+        assert_eq!(l.gram_rows(&s), Some(65537u64 * 65536));
+        assert_eq!(l.gram_entry_bytes(&s), Some(8));
+        assert!(FoldedLayout::new(&s, &l).is_some());
+    }
+}
+
+#[test]
 fn folded_standalone_unlinked_and_sha256_and_rv64im() {
     // 1. Unlinked table exceeding direct limit (2000 rows * 5 wires = 10,000 coords)
     let t = TableSpec {

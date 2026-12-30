@@ -13,6 +13,7 @@ fn instruction(op: &BitSliceOp) -> ([u32; 10], usize, usize) {
         Xor { dst, a, b } => ([2, dst, a, b, 0, 0, 0, 0, 0, 0], 1, 2),
         Not { dst, a } => ([3, dst, a, 0, 0, 0, 0, 0, 0, 0], 1, 1),
         Maj3 { dst, a, b, c } => ([4, dst, a, b, c, 0, 0, 0, 0, 0], 1, 3),
+        PopCount { .. } => unreachable!("lowered before scheduling"),
         SkipAdd {
             dst_lo,
             dst_hi,
@@ -23,8 +24,10 @@ fn instruction(op: &BitSliceOp) -> ([u32; 10], usize, usize) {
 
 pub fn windows(t: &TableSpec) -> Vec<u32> {
     let mut data = Vec::new();
-    let mut slots = vec![usize::MAX; t.num_wires as usize];
-    let mut ops = t.forward_schedule.iter().peekable();
+    use spliff_core::srel::{POPCOUNT_SCRATCH, POPCOUNT_WINDOW};
+    let mut slots = vec![usize::MAX; t.num_wires as usize + POPCOUNT_SCRATCH];
+    let schedule = t.lower_popcounts().expect("validated trace");
+    let mut ops = schedule.iter().peekable();
     while ops.peek().is_some() {
         let mut wires = Vec::new();
         let mut loads = Vec::new();
@@ -34,7 +37,9 @@ pub fn windows(t: &TableSpec) -> Vec<u32> {
         while let Some(op) = ops.peek() {
             let (mut code, outputs, inputs) = instruction(op);
             let end = 1 + outputs + inputs;
-            if wires.len() + end - 1 > SLOTS {
+            if wires.len() + end - 1 > SLOTS
+                || (code[1] == t.num_wires && wires.len() + POPCOUNT_WINDOW > SLOTS)
+            {
                 break;
             }
             ops.next();
@@ -71,7 +76,7 @@ pub fn windows(t: &TableSpec) -> Vec<u32> {
         let stores = wires
             .iter()
             .enumerate()
-            .filter(|(i, _)| written[*i] != 0)
+            .filter(|(i, w)| written[*i] != 0 && **w < t.num_wires)
             .map(|(i, &w)| [i as u32, w])
             .collect::<Vec<_>>();
         data.extend([loads.len() as u32, levels.len() as u32, stores.len() as u32]);

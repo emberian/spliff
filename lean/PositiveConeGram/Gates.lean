@@ -360,6 +360,24 @@ theorem five_input_skip_adder_two_row_complete (s : Int) (hs : 0 ≤ s ∧ s ≤
   apply (five_input_skip_adder_two_row_iff s ((s / 2) % 2) (s / 4) hs).mpr
   omega
 
+/-- Four certified physical bits are uniquely fixed by one integer linear row.
+The upstream sum S may include repeated bit forms. No product rows occur. -/
+theorem popcount15_zero_and_iff (S c0 c1 c2 c3 : Int) (hs : 0 ≤ S ∧ S ≤ 15) :
+    ((0 ≤ c0 ∧ c0 ≤ 1) ∧ (0 ≤ c1 ∧ c1 ≤ 1) ∧
+     (0 ≤ c2 ∧ c2 ≤ 1) ∧ (0 ≤ c3 ∧ c3 ≤ 1) ∧
+     S - c0 - 2*c1 - 4*c2 - 8*c3 = 0) ↔
+    (c0 = S % 2 ∧ c1 = (S / 2) % 2 ∧ c2 = (S / 4) % 2 ∧ c3 = S / 8) := by
+  omega
+
+/-- The same single-row characterization at five physical bits. -/
+theorem popcount31_zero_and_iff (S c0 c1 c2 c3 c4 : Int) (hs : 0 ≤ S ∧ S ≤ 31) :
+    ((0 ≤ c0 ∧ c0 ≤ 1) ∧ (0 ≤ c1 ∧ c1 ≤ 1) ∧
+     (0 ≤ c2 ∧ c2 ≤ 1) ∧ (0 ≤ c3 ∧ c3 ≤ 1) ∧ (0 ≤ c4 ∧ c4 ≤ 1) ∧
+     S - c0 - 2*c1 - 4*c2 - 8*c3 - 16*c4 = 0) ↔
+    (c0 = S % 2 ∧ c1 = (S / 2) % 2 ∧ c2 = (S / 4) % 2 ∧
+     c3 = (S / 8) % 2 ∧ c4 = S / 16) := by
+  omega
+
 /-! ## 5. 2D `√N_lut` Positive-Cone Lookup (`Williams–Xi` Lemma 3.3) -/
 
 /-- Sum of positive-cone boolean defects `∑ x_i (x_i - 1)`. -/

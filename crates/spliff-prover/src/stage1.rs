@@ -14,7 +14,7 @@ pub struct GlobalFold {
     /// [K, rank, prime, frequency]
     pub images: Vec<u32>,
     /// Packed symmetric G, indexed by max(i,j)*(max(i,j)+1)/2 + min(i,j).
-    pub gram: Vec<u32>,
+    pub gram: Vec<u64>,
     /// Column-major Bin1 responses, BIN1_R signed integers per column.
     pub y: Vec<i32>,
     pub alpha: Vec<Row>,
@@ -31,7 +31,7 @@ pub use spliff_verify::{
 /// The host still owns the packed trace for link and sumcheck operations.
 /// The device keeps its copy through both transcript barriers.
 pub trait ColumnRounds {
-    fn project(&self, j: &TensorBin1) -> Result<(Vec<i32>, Vec<u32>), ProveError>;
+    fn project(&self, j: &TensorBin1) -> Result<(Vec<i32>, Vec<u64>), ProveError>;
     fn fold(&self, alpha: &[Row]) -> Result<Vec<Vec<Row>>, ProveError>;
 }
 
@@ -95,7 +95,7 @@ pub trait ResidentFold {
     /// Gather only the requested 64-wire words per row for link sumchecks.
     fn link_words(&mut self, table: usize, indices: &[u32]) -> Result<Vec<u64>, ProveError>;
     /// Column-major Y and the lower triangle of the global Gram matrix.
-    fn project(&mut self, j: &TensorBin1) -> Result<(Vec<i32>, Vec<u32>), ProveError>;
+    fn project(&mut self, j: &TensorBin1) -> Result<(Vec<i32>, Vec<u64>), ProveError>;
     /// Per table, [live panel, wire, challenge].
     fn fold(&mut self, alpha: &[Row]) -> Result<Vec<Vec<Row>>, ProveError>;
 }

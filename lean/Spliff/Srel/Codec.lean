@@ -21,6 +21,7 @@ inductive BitSliceOp where
   | not (dst a : Wire)
   | maj3 (dst a b c : Wire)
   | skipAdd (lo hi : Wire) (inputs : Vector Wire 7)
+  | popCount (dst : Wire) (inputs : Array Wire)
   deriving DecidableEq
 
 structure OneHotChunkSpec where
@@ -29,7 +30,7 @@ structure OneHotChunkSpec where
   deriving DecidableEq
 
 /-- Canonical row tags. Weighted terms pack the shift in the high byte
-    of the index. Both encoders reject shifts beyond a seven-word sum. -/
+    of the index. Both encoders reject shifts above 45. -/
 inductive RowKind where
   | linear
   | product (a b : Wire)
@@ -151,7 +152,7 @@ def chunks := vec fun (c : OneHotChunkSpec) => do
 def terms (xs : Array (Wire × Int8)) (weighted := false) : Put := do
   u16 xs.size
   for (w,k) in xs do
-    guard (w < 2^32-1 && (!weighted || (w >>> 24) ≤ 34))
+    guard (w < 2^32-1 && (!weighted || (w >>> 24) ≤ 45))
     u32 w
     byte k.toUInt8
 
@@ -175,6 +176,12 @@ def op : BitSliceOp → Put
     u32 lo
     u32 hi
     for x in xs.toArray do u32 x
+  | .popCount dst xs => do
+    guard (0 < xs.size && xs.size ≤ 31)
+    byte 6
+    byte xs.size.toUInt8
+    u32 dst
+    for x in xs do u32 x
 
 def table (t : TableSpec) : Put := do
   str t.name
@@ -299,7 +306,7 @@ def row : Get SparseRow := do
   | 1 => return ⟨terms,.product (← u32) (← u32)⟩
   | 2 => return ⟨terms,.affineBit⟩
   | 3 =>
-    guard (terms.all fun t => (t.1 >>> 24) ≤ 34)
+    guard (terms.all fun t => (t.1 >>> 24) ≤ 45)
     return ⟨terms,.weighted⟩
   | 4 => return ⟨terms,.bilinearProduct (← readTerms) (← readTerms)⟩
   | _ => failure
@@ -312,6 +319,10 @@ def op : Get BitSliceOp := do
   | 3 => return .not (← u32) (← u32)
   | 4 => return .maj3 (← u32) (← u32) (← u32) (← u32)
   | 5 => return .skipAdd (← u32) (← u32) #v[← u32, ← u32, ← u32, ← u32, ← u32, ← u32, ← u32]
+  | 6 =>
+    let n := (← byte).toNat
+    guard (0 < n && n ≤ 31)
+    return .popCount (← u32) (← many n u32)
   | _ => failure
 
 def table : Get TableSpec := do
@@ -393,16 +404,63 @@ theorem skip_correct (a b c d e f g : Bool) :
       (n / 2 % 2 == 1, n / 4 == 1) := by
   decide +revert +kernel
 
+def popcountWidth (n : Nat) := if n ≤ 15 then 4 else 5
+
+def countBits : Nat → Nat → List Bool
+  | 0, _ => []
+  | k+1, n => (n % 2 == 1) :: countBits k (n / 2)
+
+def popcountForward (xs : List Bool) : List Bool :=
+  countBits (popcountWidth xs.length) (xs.map Bool.toNat).sum
+
+/-- Value of the physical output terms of the linear row, LSB first. -/
+def countValue : List Bool → Nat
+  | [] => 0
+  | x :: xs => x.toNat + 2 * countValue xs
+
+private theorem countBits_iff (ys : List Bool) (n : Nat) (h : n < 2^ys.length) :
+    ys = countBits ys.length n ↔ n = countValue ys := by
+  induction ys generalizing n with
+  | nil => simp at h; simp [countBits, countValue, h]
+  | cons y ys ih =>
+    rw [List.length_cons, Nat.pow_succ] at h
+    have step := ih (n / 2) (by omega)
+    simp only [List.length_cons, countBits, List.cons.injEq, step, countValue]
+    cases y <;> simp <;> omega
+
+private theorem popcount_le_length (xs : List Bool) :
+    (xs.map Bool.toNat).sum ≤ xs.length := by
+  induction xs with
+  | nil => simp
+  | cons b bs ih => cases b <;> simp <;> omega
+
+/-- The actual schedule outputs are the unique assignment satisfying the
+single integer row. The width is fixed by the encoded arity. -/
+theorem popcount_forward_iff_matrix (xs ys : List Bool)
+    (arity : 1 ≤ xs.length ∧ xs.length ≤ 31)
+    (width : ys.length = popcountWidth xs.length) :
+    ys = popcountForward xs ↔
+    ((xs.map Bool.toNat).sum : Int) - (countValue ys : Int) = 0 := by
+  have h : (xs.map Bool.toNat).sum < 2^ys.length := by
+    have := popcount_le_length xs
+    rw [width, popcountWidth]
+    split <;> omega
+  unfold popcountForward
+  rw [← width, countBits_iff ys _ h]
+  omega
+
 private def BitSliceOp.inputs : BitSliceOp → List Wire
   | .hint .. => []
   | .and _ a b | .xor _ a b => [a,b]
   | .not _ a => [a]
   | .maj3 _ a b c => [a,b,c]
   | .skipAdd _ _ v => v.toArray.toList
+  | .popCount _ v => v.toList
 
 private def BitSliceOp.outputs : BitSliceOp → List Wire
   | .hint d _ | .and d .. | .xor d .. | .not d _ | .maj3 d .. => [d]
   | .skipAdd lo hi _ => [lo,hi]
+  | .popCount d v => (List.range (popcountWidth v.size)).map (d + ·)
 
 /-- A reused plane must have a final XOR-zero and a matching linear
     zero pin. All other wires are single-assignment. The two outputs
@@ -421,6 +479,8 @@ def checkSchedule (t : TableSpec) : Bool := Id.run do
   for op in t.forwardSchedule do
     if let .hint _ i := op then
       if i ≥ t.numHints then return false
+    if let .popCount _ v := op then
+      if v.isEmpty || v.size > 31 then return false
     for i in op.inputs do
       if ready[i]? != some true then return false
     if let .skipAdd lo hi _ := op then
@@ -442,6 +502,9 @@ def runForward (t : TableSpec) (pub hints : Array Bool) : Option (Array Bool) :=
     | .xor d a b => w := w.set! d (w[a]! ^^ w[b]!)
     | .not d a => w := w.set! d (!w[a]!)
     | .maj3 d a b c => w := w.set! d (majority w[a]! w[b]! w[c]!)
+    | .popCount d v =>
+      let bits := popcountForward (v.toList.map fun i => w[i]!)
+      for (b,j) in bits.zipIdx do w := w.set! (d+j) b
     | .skipAdd lo hi v =>
       let (x,y) := skip majority (fun a b c => a ^^ b ^^ c) (v.map fun i => w[i]!)
       w := (w.set! lo x).set! hi y
@@ -460,7 +523,7 @@ def evalTerms (w : Array Bool) (xs : Array (Wire × Int8)) (weighted := false) :
   let mut value : Int := 0
   for (id,k) in xs do
     let (i,shift) := if weighted then (id % 2^24,id >>> 24) else (id,0)
-    guard (shift ≤ 34)
+    guard (shift ≤ 45)
     if ← w[i]? then value := value + k.toInt * 2^shift
   return value
 

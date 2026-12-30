@@ -174,7 +174,7 @@ fn fast_gram_matches_reference() {
                                 spec,
                                 pw.fl.has_partial[t],
                                 |i| i64::from(pw.wire_bit(t, p * k + a, i)),
-                                |v| col.push(v as u32),
+                                |v| col.push(v as u64),
                             )
                             .unwrap();
                         }
@@ -183,10 +183,11 @@ fn fast_gram_matches_reference() {
                 let mut want = Vec::new();
                 for (i, a) in cols.iter().enumerate() {
                     for b in &cols[..=i] {
-                        want.push(a.iter().zip(b).map(|(x, y)| x * y).sum::<u32>());
+                        want.push(a.iter().zip(b).map(|(x, y)| x * y).sum::<u64>());
                     }
                 }
                 assert_eq!(pw.compute_gram().unwrap(), want);
+                assert_eq!(pw.gram_bands(1).unwrap(), want);
                 if k > 1 {
                     pw.tables[3][1] = 1 << 33; // inactive - wire is negative
                     assert!(pw.compute_gram().is_none());
@@ -246,8 +247,8 @@ fn gram_tile_reduces_before_lane_overflow() {
             want.push(
                 a.iter()
                     .zip(b)
-                    .map(|(x, y)| (x & y).count_ones())
-                    .sum::<u32>(),
+                    .map(|(x, y)| u64::from((x & y).count_ones()))
+                    .sum::<u64>(),
             );
         }
     }

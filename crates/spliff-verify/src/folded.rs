@@ -52,10 +52,15 @@ pub const Z_BASE: u64 = 181;
 pub const Z_HALF: i64 = 90;
 pub const Y_BASE: u64 = 1024;
 pub const Y_HALF: i64 = 512;
-pub const G_DIGITS: usize = 3;
-pub const G_POWERS: [u64; G_DIGITS] = [1, 1 << 15, 1 << 30];
-pub const G_OFFSET: u64 =
-    ((16384u128 * (1u128 + (1u128 << 15) + (1u128 << 30))) % (P60 as u128)) as u64;
+/// Gram entries share the PCS digit range and offset. Four centered
+/// radix-2^15 planes cover the full 60-bit integer range.
+pub const G_DIGITS: usize = PCS_DIGITS;
+pub const G_POWERS: [u64; G_DIGITS] = crate::pcs::DIGIT_POWERS;
+pub const G_OFFSET: u64 = DIGIT_OFFSET;
+
+fn eval_g_planes(point: &[E4]) -> E4 {
+    digit_plane_dot(&eq_e4(point), &[E4::ONE])
+}
 
 #[inline(always)]
 fn add_scaled_i64(dst: &mut E4, val: E4, k: i64) {
@@ -73,15 +78,15 @@ fn add_scaled_i64(dst: &mut E4, val: E4, k: i64) {
 pub fn table_v_count(spec: &TableSpec, has_partial: bool) -> usize {
     let mut n = spec.num_wires as usize;
     if has_partial {
-        n *= 2;
+        n = n.saturating_mul(2);
     }
     for g in &spec.constraints {
         if g.is_affine_bit() {
-            n += 1;
+            n = n.saturating_add(1);
         } else if g.mul_pair.is_some() {
-            n += 2;
+            n = n.saturating_add(2);
         } else if let Some(product) = g.bilinear() {
-            n += product.cone_forms().count();
+            n = n.saturating_add(product.cone_forms().count());
         }
     }
     n
@@ -191,6 +196,9 @@ impl FoldedLayout {
         let mut max_w_pad = 64usize;
 
         for (t, spec) in s.tables.iter().enumerate() {
+            if spec.constraints.iter().any(|g| !g.folded_headroom_ok(k)) {
+                return None;
+            }
             let nt = l.n[t];
             let pc = nt.div_ceil(k);
             let pp = pc.next_power_of_two();
@@ -218,12 +226,9 @@ impl FoldedLayout {
         let v_bits = max_v_pad.ilog2() as usize;
         let w_bits_max = max_w_pad.ilog2() as usize;
         let log_j = t_bits + p_bits + w_bits_max;
-        // Tensor coordinates are virtual. Bound the actual Gram counters
-        // separately, before any backend starts accumulating u32 counts.
-        let gram_rows = p_cnt.iter().zip(&v_cnt).try_fold(0u64, |n, (&p, &v)| {
-            n.checked_add((p as u64).checked_mul(v as u64)?)
-        })?;
-        if log_j > crate::tensor_bin1::MAX_LOG_J || gram_rows > u64::from(u32::MAX) {
+        // Each Boolean coordinate contributes at most one to an entry.
+        let gram_rows = l.gram_rows(s)?;
+        if log_j > crate::tensor_bin1::MAX_LOG_J || gram_rows >= P60 / 2 {
             return None;
         }
 
@@ -872,8 +877,7 @@ pub(crate) fn single_table_layout(s: &SrelBundle, active_rows: Vec<usize>, stmt:
     let k = 1usize << row_bits.min(7);
     let m = n0.div_ceil(k).checked_mul(w)?;
     let public = n0.checked_mul(pt)?;
-    if m > u32::MAX as usize
-        || m.checked_next_power_of_two().is_none()
+    if m.checked_next_power_of_two().is_none()
         || public.div_ceil(8) > stmt.len()
     {
         return None;
@@ -889,7 +893,7 @@ pub(crate) fn single_table_layout(s: &SrelBundle, active_rows: Vec<usize>, stmt:
         }
     }
     for g in &spec.constraints {
-        if !g.wires_in_range(spec.num_wires) {
+        if !g.wires_in_range(spec.num_wires) || !g.folded_headroom_ok(k) {
             return None;
         }
     }
@@ -1290,10 +1294,8 @@ pub(crate) fn verify_schedule<const WITH_LINKS: bool>(
                 let lg = fl.g_stride_rings.ilog2() as usize;
                 let rg = &r_y0[..fl.g_seg.log_align];
                 let eq_gr = eq_e4(&rg[..lg]);
-                let eq_gd = eq_e4(&rg[lg..lg + 2]);
-                let digit_w = eq_gd[0]
-                    .add(eq_gd[1].scale(G_POWERS[1]))
-                    .add(eq_gd[2].scale(G_POWERS[2]));
+                let plane_bits = G_DIGITS.next_power_of_two().ilog2() as usize;
+                let digit_w = eval_g_planes(&rg[lg..lg + plane_bits]);
                 let g_dot = ring_dot(&g_weights, &eq_gr, &eq0_c);
                 l0_eval = l0_eval.add(g_pow.mul(pg).mul(digit_w).mul(g_dot));
             }

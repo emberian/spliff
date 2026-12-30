@@ -43,7 +43,55 @@ pub enum BitSliceOp {
         dst_hi: u32,
         inputs: [u32; 7],
     },
+    /// Count 1..=31 inputs into consecutive physical bits at `dst`, LSB first.
+    /// The arity determines the width, so outputs cannot alias one another.
+    PopCount { dst: u32, inputs: Vec<u32> },
 }
+
+pub fn popcount_width(n: usize) -> Option<usize> {
+    match n {
+        1..=15 => Some(4),
+        16..=31 => Some(5),
+        _ => None,
+    }
+}
+
+/// Balanced 3:2 reduction. In a column of 2^b-1 operands, consume triples
+/// from the front, queue their sums at the back, and keep carries in the
+/// vacated prefix for the next column. The largest queue uses 31+15 slots.
+/// Inputs are captured before the caller writes any output.
+#[inline(always)]
+pub fn popcount_planes<T: Copy>(
+    inputs: &[u32],
+    zero: T,
+    read: impl Fn(u32) -> T,
+    mut adder: impl FnMut(T, T, T) -> (T, T),
+) -> [T; 5] {
+    let width = popcount_width(inputs.len()).expect("invalid population count");
+    let mut queue = [zero; 46];
+    for (v, &i) in queue.iter_mut().zip(inputs) {
+        *v = read(i);
+    }
+    let mut out = [zero; 5];
+    let mut n = (1 << width) - 1;
+    for bit in &mut out[..width] {
+        for i in 0..n / 2 {
+            let (sum, carry) = adder(queue[3 * i], queue[3 * i + 1], queue[3 * i + 2]);
+            queue[n + i] = sum;
+            queue[i] = carry;
+        }
+        *bit = queue[3 * (n / 2)];
+        n /= 2;
+    }
+    out
+}
+
+/// The 31-input tree uses 15+7+3+1 full adders. Scratch planes are local
+/// to the evaluator and never increase the matrix or the committed trace.
+pub const POPCOUNT_SCRATCH: usize = 2 * (15 + 7 + 3 + 1);
+/// Space for every source, scratch plane, output and a full instruction
+/// at a window boundary. A tree is never split between GPU windows.
+pub const POPCOUNT_WINDOW: usize = 31 + POPCOUNT_SCRATCH + 5 + 9;
 
 /// Zero-gate `Z`-one-hot chunk (`∑_{v=0}^{2^width - 1} wire[base_wire + v] = 1` over `Z`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -127,7 +175,7 @@ impl SparseRow {
     const BILINEAR: (u32, i8) = (u32::MAX, 2);
     const WIRE_BITS: u32 = 24;
     const WIRE_MASK: u32 = (1 << Self::WIRE_BITS) - 1;
-    const MAX_SHIFT: u32 = 34;
+    pub const MAX_SHIFT: u32 = 45;
 
     /// Require L(w) = 0.
     pub fn linear(terms: Vec<(u32, i8)>) -> Self {
@@ -285,6 +333,33 @@ impl SparseRow {
             && self
                 .bilinear()
                 .is_none_or(|g| g.lhs.iter().chain(g.rhs).all(|&(i, _)| i < width))
+    }
+
+    /// Direct openings use binary wires. Folded V8 uses the full row L1
+    /// norm because the folded wires are signed.
+    pub fn weighted_headroom_ok(&self, k: usize) -> bool {
+        if k != 1 {
+            return self.folded_headroom_ok(k);
+        }
+        if self.kind() != RowKind::Weighted {
+            return true;
+        }
+        let mut sides = [0u128; 2];
+        for (_, c) in self.coefficients() {
+            sides[usize::from(c < 0)] += u128::from(c.unsigned_abs());
+        }
+        sides.into_iter().max().unwrap() < u128::from(crate::field::P60 / 2)
+    }
+
+    /// Apply the folded bound even for a one-column fold. Ordinary linear
+    /// rows have small coefficients, but obey exactly the same V8 rule.
+    pub fn folded_headroom_ok(&self, k: usize) -> bool {
+        if !self.is_linear() {
+            return true;
+        }
+        let l1: u128 = self.coefficients().map(|(_, c)| u128::from(c.unsigned_abs())).sum();
+        k != 0 && l1.checked_mul(127 * k as u128)
+            .is_some_and(|v| v < u128::from(crate::field::P60 / 2))
     }
 
     fn valid_word(kind: RowKind, w: u32) -> bool {
@@ -668,6 +743,14 @@ impl SrelBundle {
                         out.extend_from_slice(&b.to_le_bytes());
                         out.extend_from_slice(&c.to_le_bytes());
                     }
+                    BitSliceOp::PopCount { dst, ref inputs } => {
+                        popcount_width(inputs.len())?;
+                        out.extend([6, inputs.len() as u8]);
+                        out.extend_from_slice(&dst.to_le_bytes());
+                        for x in inputs {
+                            out.extend_from_slice(&x.to_le_bytes());
+                        }
+                    }
                     BitSliceOp::SkipAdd {
                         dst_lo,
                         dst_hi,
@@ -808,6 +891,13 @@ impl SrelBundle {
                             dst_hi,
                             inputs,
                         }
+                    }
+                    6 => {
+                        let n = r.u8()? as usize;
+                        popcount_width(n)?;
+                        let dst = r.u32()?;
+                        let inputs = (0..n).map(|_| r.u32()).collect::<Option<_>>()?;
+                        BitSliceOp::PopCount { dst, inputs }
                     }
                     _ => return None,
                 };
@@ -974,6 +1064,11 @@ impl SrelBundle {
                 1 | 2 => 12,
                 4 => 16,
                 5 => 36,
+                6 => {
+                    let n = r.u8()? as usize;
+                    popcount_width(n)?;
+                    4 * (1 + n)
+                }
                 _ => return None,
             };
             r.take(skip)?;
@@ -1003,6 +1098,43 @@ impl SrelBundle {
 }
 
 impl TableSpec {
+    /// Translate into the existing ten-word GPU/TPU instruction set.
+    /// Doubling a triple makes SkipAdd return the sum and carry. Scratch
+    /// ids start at num_wires and are reused only after all outputs copy.
+    pub fn lower_popcounts(&self) -> Option<alloc::borrow::Cow<'_, [BitSliceOp]>> {
+        use alloc::borrow::Cow;
+        use BitSliceOp::*;
+        if !self.forward_schedule.iter().any(|op| matches!(op, PopCount { .. })) {
+            return Some(Cow::Borrowed(&self.forward_schedule));
+        }
+        self.num_wires.checked_add(POPCOUNT_SCRATCH as u32)?;
+        if !self.check_schedule() {
+            return None;
+        }
+        let mut ops = Vec::with_capacity(self.forward_schedule.len());
+        for op in &self.forward_schedule {
+            if let PopCount { dst, inputs } = op {
+                let mut next = self.num_wires;
+                let bits = popcount_planes(inputs, 0, |i| i, |a, b, c| {
+                    let lo = next;
+                    next += 2;
+                    ops.push(SkipAdd {
+                        dst_lo: lo,
+                        dst_hi: lo + 1,
+                        inputs: [a, a, b, b, c, c, 0],
+                    });
+                    (lo, lo + 1)
+                });
+                for (j, &a) in bits[..popcount_width(inputs.len())?].iter().enumerate() {
+                    ops.push(Xor { dst: *dst + j as u32, a, b: 0 });
+                }
+            } else {
+                ops.push(op.clone());
+            }
+        }
+        Some(Cow::Owned(ops))
+    }
+
     /// Validate that `forward_schedule` satisfies SSA read-before-write (`written[src]`),
     /// never clobbers const wires `0`, `1`, or any `public_ties` wire (`2..2 + public_ties`),
     /// keeps all wire/hint indices in range, and never aliases `SkipAdd` destinations.
@@ -1059,6 +1191,16 @@ impl TableSpec {
                         return false;
                     }
                     written[d] = true;
+                }
+                BitSliceOp::PopCount { dst, ref inputs } => {
+                    let Some(width) = popcount_width(inputs.len()) else { return false };
+                    let d = dst as usize;
+                    if d < min_dst || d > nw.saturating_sub(width)
+                        || inputs.iter().any(|&i| written.get(i as usize) != Some(&true))
+                    {
+                        return false;
+                    }
+                    written[d..d + width].fill(true);
                 }
                 BitSliceOp::SkipAdd {
                     dst_lo,
@@ -1139,6 +1281,20 @@ impl TableSpec {
                         return None;
                     }
                     w[d] = (w[ia] && w[ib]) ^ ((w[ia] ^ w[ib]) && w[ic]);
+                }
+                BitSliceOp::PopCount { dst, ref inputs } => {
+                    let width = popcount_width(inputs.len())?;
+                    let d = dst as usize;
+                    if d < min_dst || d > nw.saturating_sub(width) {
+                        return None;
+                    }
+                    let mut count = 0u32;
+                    for &i in inputs {
+                        count += u32::from(*w.get(i as usize)?);
+                    }
+                    for j in 0..width {
+                        w[d + j] = count & (1 << j) != 0;
+                    }
                 }
                 BitSliceOp::SkipAdd {
                     dst_lo,
@@ -1349,7 +1505,7 @@ mod tests {
             SparseRow::linear(alloc::vec![(0x21000001, -1)]),
             SparseRow::product(alloc::vec![(4, 1)], 2, 3),
             SparseRow::affine_bit(alloc::vec![(2, -2)]),
-            SparseRow::weighted([(0xffffff, -3, 34)]),
+            SparseRow::weighted([(0xffffff, -3, 45)]),
             SparseRow::bilinear_product(
                 alloc::vec![(4, 1)],
                 alloc::vec![(2, -1)],
@@ -1363,9 +1519,16 @@ mod tests {
         assert!(rows[2].linear_terms().is_none());
         assert!(rows[3].is_linear());
         assert!(rows[3].linear_terms().is_none());
-        assert!(rows[3].coefficients().eq([(0xffffff, -3i64 << 34)]));
+        assert!(rows[3].coefficients().eq([(0xffffff, -3i64 << 45)]));
         assert!(rows[3].wires_in_range(1 << 24));
         assert!(!rows[3].wires_in_range(0xffffff));
+        assert!(rows[3].weighted_headroom_ok(1));
+        assert!(!rows[3].weighted_headroom_ok(1024));
+        let unit45 = SparseRow::weighted([(2, 1, 45), (3, -1, 45)]);
+        assert!(unit45.weighted_headroom_ok(1));
+        assert!(unit45.weighted_headroom_ok(64));
+        assert!(!unit45.weighted_headroom_ok(128));
+        assert!(!unit45.weighted_headroom_ok(1024));
         let mapped: Vec<_> = rows.iter().map(|r| r.map_wires(|w| w - 1)).collect();
         assert_eq!(mapped[0].linear_terms(), Some(&[(0x21000000, -1)][..]));
         assert_eq!(
@@ -1374,7 +1537,7 @@ mod tests {
         );
         assert_eq!(mapped[1], SparseRow::product(alloc::vec![(3, 1)], 1, 2));
         assert_eq!(mapped[2], SparseRow::affine_bit(alloc::vec![(1, -2)]));
-        assert_eq!(mapped[3], SparseRow::weighted([(0xfffffe, -3, 34)]));
+        assert_eq!(mapped[3], SparseRow::weighted([(0xfffffe, -3, 45)]));
         assert_eq!(
             mapped[4],
             SparseRow::bilinear_product(
@@ -1407,7 +1570,7 @@ mod tests {
             1, 0, 1, 0, 0, 33, 255, 0, // linear, full 32-bit wire
             1, 0, 4, 0, 0, 0, 1, 1, 2, 0, 0, 0, 3, 0, 0, 0, // product
             1, 0, 2, 0, 0, 0, 254, 2, // affine bit
-            1, 0, 255, 255, 255, 34, 253, 3, // weighted, maximum shift
+            1, 0, 255, 255, 255, 45, 253, 3, // weighted, maximum shift
             1, 0, 4, 0, 0, 0, 1, 4, // product output and tag
             1, 0, 2, 0, 0, 0, 255, // left
             1, 0, 5, 0, 0, 0, 1, // right
@@ -1421,7 +1584,7 @@ mod tests {
         // Reserved wire, excessive shift and unknown tag.
         for (offset, replacement) in [
             (2, &u32::MAX.to_le_bytes()[..]),
-            (37, &[35]),
+            (37, &[46]),
             (39, &[5]),
             (48, &[255, 255]),
             (50, &u32::MAX.to_le_bytes()[..]),

@@ -83,7 +83,8 @@ def trace_program(code, wires):
     """Rename temporaries, then batch each depth by opcode and operand count."""
     hints = code[code[:, 0] == 0]
     first = 2 + (int(hints[:, 2].max()) + 1 if len(hints) else 0)
-    current = [0] * wires
+    # SkipAdd scratch slots above the trace width are private to CSA trees.
+    current = [0] * max(wires, int(code[:, [1, 9]].max(initial=0)) + 1)
     current[1] = 1
     for _, dst, src, *_ in hints.tolist():
         current[dst] = src + 2
@@ -109,6 +110,7 @@ def trace_program(code, wires):
             current[other] = index + 1
             depth.append(level + 1)
 
+    current = current[:wires]
     if not levels:
         return lambda x: _initial(x, first)[np.asarray(current)]
 
@@ -574,7 +576,7 @@ def _library(path):
         "free": (None, [ptr]),
     }
     for name, (ret, args) in signatures.items():
-        version = 2 if name == "schedule" else 1
+        version = 2 if name in ("schedule", "rounds", "global") else 1
         fn = getattr(lib, f"spliff_tpu_{name}_v{version}")
         fn.restype, fn.argtypes = ret, args
         setattr(lib, name, fn)
@@ -708,6 +710,18 @@ def _bind(lib, job, data, rows, pack, k):
     return alpha
 
 
+def _add_gram(g, tile):
+    # JAX/TPU may disable 64-bit dtypes. Keep two unsigned words on device.
+    lo, hi = g
+    total = lo + tile.astype(jnp.uint32)
+    return total, hi + (total < lo).astype(jnp.uint32)
+
+
+def _gram_triangle(g, k):
+    lo, hi = (np.asarray(x, dtype="<u8")[np.tril_indices(k)] for x in g)
+    return lo | (hi << 32)
+
+
 def _shared_gram(engine, packed, k, partial):
     def step(state, bits):
         g, ok = state
@@ -715,9 +729,10 @@ def _shared_gram(engine, packed, k, partial):
         v, valid = engine.cone(bits)
         if partial:
             v = jnp.concatenate((v, bits[1] ^ bits))
-        return (g + engine.gram(unpack(v, k)), ok & valid), None
+        return (_add_gram(g, engine.gram(unpack(v, k))), ok & valid), None
 
-    return lax.scan(step, (jnp.zeros((k, k), jnp.int32), jnp.bool_(True)), packed)[0]
+    zero = jnp.zeros((k, k), jnp.uint32)
+    return lax.scan(step, ((zero, zero), jnp.bool_(True)), packed)[0]
 
 
 def _tensor_y(packed, factors, k):
@@ -801,7 +816,7 @@ def _rounds(lib, job, k, device, program, *, observe=None):
     images = np.empty(0, np.uint32) if images is None else np.ascontiguousarray(images, dtype="<u4")
     out = np.empty(1 << 20, np.uint8)
     factors = (c.POINTER(c.c_int8), c.c_size_t)*3
-    project_type = c.CFUNCTYPE(c.c_bool, *factors, c.POINTER(c.c_int32), c.POINTER(c.c_uint32))
+    project_type = c.CFUNCTYPE(c.c_bool, *factors, c.POINTER(c.c_int32), c.POINTER(c.c_uint64))
     fold_type = c.CFUNCTYPE(c.c_bool, c.POINTER(c.c_int16), c.POINTER(c.c_int16))
     errors = []
     view = np.ctypeslib.as_array
@@ -812,7 +827,7 @@ def _rounds(lib, job, k, device, program, *, observe=None):
             js = tuple(jnp.asarray(view(p, (1024, n))) for p, n in ((a, n1), (b, n2), (d, n3)))
             values = program(packed, js)
             view(y, (k, 1024))[:] = np.asarray(values)
-            view(g, (k*(k+1)//2,))[:] = np.asarray(gram)[np.tril_indices(k)]
+            view(g, (k*(k+1)//2,))[:] = _gram_triangle(gram, k)
             if observe:
                 observe("tensor", program, (packed, js))
             return True
@@ -965,7 +980,7 @@ class Engine:
         gram, ok = _shared_gram(self, packed, k, False)
         if rows % k:
             last = packed[-1].T
-            gram += self.gram(unpack(last[1] ^ last, k))
+            gram = _add_gram(gram, self.gram(unpack(last[1] ^ last, k)))
         images = _stream_images(packed.transpose(0, 2, 1).reshape(-1, packed.shape[1]), key, k)
         return packed, images.transpose(0, 1, 3, 2), gram, ok
 
@@ -988,8 +1003,8 @@ class Engine:
 
         try:
             params = exchange(0).view("<u4")
-            k, m = map(int, params[:2])
-            packed, cm, g, ok = self._global(planes, self._prepare(params[2:]), rows, k)
+            k, m, entry = map(int, params[:3])
+            packed, cm, g, ok = self._global(planes, self._prepare(params[3:]), rows, k)
             if not bool(ok):
                 raise ValueError("non-Boolean affine row")
             images = np.ascontiguousarray(cm, dtype="<u4")
@@ -999,8 +1014,8 @@ class Engine:
             inner = jnp.asarray(factors[8:8+256*n].view(np.int8).reshape(256, n))
             outer = jnp.asarray(factors[8+256*n:].view(np.int8).reshape(256, -1))
             y = np.ascontiguousarray(self._y(packed.transpose(0, 2, 1).reshape(m, -1), inner, outer, k, blocks), dtype="<i4")
-            gram = np.asarray(g, dtype="<u4")[np.tril_indices(k)]
-            data = np.concatenate((y.ravel().view("<u4"), gram))
+            gram = _gram_triangle(g, k).astype(f"<u{entry}")
+            data = np.concatenate((y.ravel().view("<u4"), gram.view("<u4")))
             alpha = exchange(2, data).view(np.int8).reshape(k, 18)
             z, ok = _shared_z(packed, jnp.asarray(alpha))
             if not bool(ok):

@@ -53,6 +53,14 @@ during that opening.
 
 ## Shared columns
 
+Rebuild the Rust library and Python client together. The `spliff_tpu_rounds_v2`
+projection callback returns a u64 Gram triangle. JAX accumulates low and high
+u32 words with carry, including on devices without 64-bit array support.
+The separate `spliff_tpu_global_v2` phase 0 returns three u32 values before
+the key, giving K, the column height and the number of bytes per Gram entry.
+This last value is four or eight, as determined by the explicit layout.
+
+
 `Engine.prove_b4` uses the verifier's standalone layout. For eligible
 B4 tables the trace remains on the device. The host commits C, supplies
 the three TensorBin1 factors, commits the 1,024-row Y and the Gram

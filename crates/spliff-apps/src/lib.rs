@@ -5,6 +5,8 @@
 use spliff_core::{srel::SparseRow, BitSliceOp, OneHotChunkSpec, SrelBundle, TableSpec};
 use spliff_prover::TableInputStream;
 mod planes;
+mod popcount;
+pub use popcount::Builder;
 use planes::{Packed, Planes};
 
 pub mod co_spliff;
