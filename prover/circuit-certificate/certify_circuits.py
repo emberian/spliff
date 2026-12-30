@@ -445,6 +445,10 @@ class Proof:
     def sha256(self):
         d = self.d
         require((d.n, d.inputs, d.outputs, d.ties) == (27648, 768, 256, 768), "SHA layout/ties")
+        return self.sha_body()
+
+    def sha_body(self):
+        d = self.d
         ins = []
         for j in range(d.inputs):
             x = d.wbase + j
@@ -466,21 +470,36 @@ class Proof:
             a, b, c, d0, e, f, g, h = state
             s1 = self.sigma("Sigma1", e, 6, 11, 25)
             ch = [self.choose(*args) for args in zip(e, f, g, strict=True)]
-            t1 = self.add("T1", h, s1, ch, w[t], bits([k], 32))
-            s0 = self.sigma("Sigma0", a, 2, 13, 22)
-            maj = [self.gate("Maj", *args)[0] for args in zip(a, b, c, strict=True)]
-            t2 = self.add("T2", s0, maj)
-            new_e = self.add("d+T1", d0, t1)
-            new_a = self.add("T1+T2", t1, t2)
+            new_a, new_e = self.sha_update(a, b, c, d0, h, s1, ch, w[t], bits([k], 32))
             state = [new_a, a, b, c, new_e, e, f, g]
         self.where = "feed-forward"
         return [x for v, init in zip(state, iv, strict=True)
                 for x in self.add("feed_forward", v, init)]
 
+    def sha_update(self, a, b, c, d, h, s1, ch, w, k):
+        t1 = self.add("T1", h, s1, ch, w, k)
+        s0 = self.sigma("Sigma0", a, 2, 13, 22)
+        maj = [self.gate("Maj", *args)[0] for args in zip(a, b, c, strict=True)]
+        t2 = self.add("T2", s0, maj)
+        new_e = self.add("d+T1", d, t1)
+        return self.add("T1+T2", t1, t2), new_e
+
     def blake3(self):
         """One full 64-byte BLAKE3 root block, counter 0, flags START|END|ROOT."""
         d = self.d
         require((d.n, d.inputs, d.outputs, d.ties) == (18944, 768, 256, 768), "BLAKE3 layout/ties")
+        return self.blake_body()
+
+    def blake_add(self, a, b, m):
+        ab = self.add("a+b", a, b)
+        return self.add("a+b+m", ab, m)
+
+    def xor_rotate(self, a, b, rotation):
+        return ror([self.gate("BLAKE3.XOR", x, y)[1]
+                    for x, y in zip(a, b, strict=True)], rotation)
+
+    def blake_body(self):
+        d = self.d
         words = []
         for j in range(d.inputs):
             x = d.wbase + j
@@ -494,24 +513,19 @@ class Proof:
         msg = words[8:]
         perm = (2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8)
 
-        def xor_rotate(a, b, rotation):
-            return ror([self.gate("BLAKE3.XOR", x, y)[1]
-                        for x, y in zip(a, b, strict=True)], rotation)
-
         for rnd in range(7):
             for i, (a, b, c, h) in enumerate((
                     (0, 4, 8, 12), (1, 5, 9, 13), (2, 6, 10, 14), (3, 7, 11, 15),
                     (0, 5, 10, 15), (1, 6, 11, 12), (2, 7, 8, 13), (3, 4, 9, 14))):
                 self.where = f"BLAKE3 round {rnd} G[{i}]"
                 for j, (r1, r2) in enumerate(((16, 12), (8, 7))):
-                    ab = self.add("a+b", state[a], state[b])
-                    state[a] = self.add("a+b+m", ab, msg[2*i + j])
-                    state[h] = xor_rotate(state[h], state[a], r1)
+                    state[a] = self.blake_add(state[a], state[b], msg[2*i + j])
+                    state[h] = self.xor_rotate(state[h], state[a], r1)
                     state[c] = self.add("c+d", state[c], state[h])
-                    state[b] = xor_rotate(state[b], state[c], r2)
+                    state[b] = self.xor_rotate(state[b], state[c], r2)
             msg = [msg[j] for j in perm]
         self.where = "BLAKE3 feed-forward"
-        return [x for i in range(8) for x in xor_rotate(state[i], state[8+i], 0)]
+        return [x for i in range(8) for x in self.xor_rotate(state[i], state[8+i], 0)]
 
     def simon(self):
         d = self.d
@@ -860,6 +874,90 @@ class Reference(Proof):
         pass  # Proof.check_add consumes the native DAG at issuance.
 
 
+class WeightedReference(Reference):
+    """Independently lower the optional Lean descriptors.
+
+    A group of n rows encodes an (n+1)-bit total. Only its exported bits
+    have planes. The signed affine temporaries inside the group do not.
+    """
+
+    def __init__(self, d, planes):
+        super().__init__(d)
+        self.planes = {0: 0, 1: (1 << 64) - 1}
+        self.planes.update(enumerate(planes, d.wbase))
+
+    def weighted(self, words, n):
+        z = self.d.wbase + self.row
+        y = 0
+        for i in reversed(range(n)):
+            terms = ([(y, 2)] if y else []) + [(z + i, -2)]
+            terms.extend((word[i], 1) for word in words if i < len(word) and word[i])
+            require(len(terms) <= 9, "weighted arity")
+            self.body.append(len(terms))
+            for term in terms:
+                self.body.extend(pack("<Ib", *term))
+            y = self.d.base + self.op
+            self.op += 1
+        ids = [y, *range(z, z + n)]
+        self.d.rows.extend(ids[1:-1] + [y])
+        self.row += n
+
+        # Use ordinary ripple addition on 64 lanes as an independent
+        # computation of the unique exported bits of this weighted group.
+        total = [0] * (n + 1)
+        for word in words:
+            carry = 0
+            for i, a in enumerate(total):
+                b = self.planes[word[i]] if i < len(word) else 0
+                total[i] = a ^ b ^ carry
+                carry = (a & b) | ((a ^ b) & carry)
+            require(not carry, "weighted overflow")
+        self.planes.update(zip(ids, total, strict=True))
+        return ids
+
+    def gate(self, label, a, b, c=0):
+        unit, high = self.weighted(([a], [b], [c]), 1)
+        return high, unit, None
+
+    def add(self, label, *words):
+        n = 31 + (len(words) - 1).bit_length()
+        return self.weighted(words, n)[:32]
+
+    def choose(self, e, f, g):
+        eq = self.gate("XNOR", e, f, 1)[1]
+        return self.gate("Maj", f, g, eq)[0]
+
+    def sha_update(self, a, b, c, d, h, s1, ch, w, k):
+        s0 = self.sigma("Sigma0", a, 2, 13, 22)
+        maj = [self.gate("Maj", *args)[0] for args in zip(a, b, c, strict=True)]
+        common = (h, s1, ch, k, w)
+        return self.add("new_a", *common, s0, maj), self.add("new_e", d, *common)
+
+    def blake_add(self, a, b, m):
+        return self.add("a+b+m", a, b, m)
+
+    def xor_rotate(self, a, b, rotation):
+        return [self.gate("BLAKE3.XOR", x, y)[1]
+                for x, y in zip(ror(a, rotation), ror(b, rotation), strict=True)]
+
+
+def check_compact(directory):
+    """Check separate compact files against equations and the issued output planes."""
+    for name, n in (("sha256", 20272), ("blake3", 15472)):
+        native = (HERE.parent / "cones" / DESCRIPTORS[name]).read_bytes()
+        raw, trace_bytes = packed_trace(name, native)
+        d = Program(n, 768, 256, 770, 770 + n, 768, [], [], [])
+        ref = WeightedReference(d, unpack_from("<768Q", raw))
+        d.out = ref.sha_body() if name == "sha256" else ref.blake_body()
+        require(ref.row == len(d.rows) == n and len(d.out) == d.outputs, "weighted dimensions")
+        key = name + "-compact"
+        data = (directory / (key + ".cone")).read_bytes()
+        require(cone_header(key, d, ref.op) + ref.body == data, f"{key} differs from equations")
+        outputs = pack("<256Q", *(ref.planes[i] for i in d.out))
+        require(outputs == trace_bytes[-len(outputs):], f"{key} output mismatch")
+        print(f"PASS  {key} ordered descriptor, {n:,} rows and 64 output lanes")
+
+
 def reference_cone(name):
     n, p, q, ties = {"sha256": (27648, 768, 256, 768), "simon": (8704, 128, 128, 0),
                      "rv64im": (4416, 192, 64, 192), "blake3": (18944, 768, 256, 768)}[name]
@@ -933,10 +1031,14 @@ def main():
                         help="replace manifest.json after all checks pass")
     parser.add_argument("--export", action="store_true",
                         help="also save compact DAGs and CW1 operators in a new directory (~2.6 GB)")
+    parser.add_argument("--compact-dir", type=Path, metavar="DIR",
+                        help="also check separate descriptors from emit-cone --compact")
     args = parser.parse_args()
     full = args.export or args.write_manifest or args.full
     if args.live and (args.native or full):
         parser.error("--live is for fast replay only")
+    if args.compact_dir:
+        check_compact(args.compact_dir)
     if not (args.native or full):
         replay(json.loads(MANIFEST.read_text()), args.live)
         return

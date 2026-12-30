@@ -43,14 +43,71 @@ def emit {s : Shape} (dir : System.FilePath) (name key : String) (run : Word × 
   require (decodeCone bytes == some (ConeDesc.ofMachine key run.2)) "CONE1 round trip"
   IO.FS.writeBinFile (dir / (name ++ ".cone")) bytes
   IO.println s!"{name} KAT OK, {run.2.m} bits, {run.2.code.rows.size} rows, {bytes.size} bytes"
+
+/-- Solve each weighted sum with its new slots initially zero. Once the
+last row gives the total, fill bits 1 through n and replay the group.
+Horner temporaries may be signed, so check Booleanity at the rows. -/
+def checkCompact (d : ConeDesc) (p : Compact.Public) (expected : Array Nat) : IO Unit := do
+  let rows := d.rows.toArray
+  let ops := d.ops.toArray
+  require (d.inputs == 768 && d.ties == d.inputs && d.n == rows.size &&
+    d.ties + ops.size == d.n && d.outputs.length == 256 && expected.size == 8) "compact dimensions"
+  let mut mem : Array Int := #[0,1]
+  for i in [:d.inputs] do mem := mem.push (boolToInt (p i))
+  let wb := mem.size
+  for i in [:d.n] do mem := mem.push (if i < d.ties then mem[2+i]! else 0)
+  let base := mem.size
+  let mut start := 0
+  for i in [:ops.size] do
+    let op := ops[i]!
+    require (!op.isEmpty && op.length ≤ 9) "compact arity"
+    for (r,k) in op do
+      require (0 < r && r < mem.size && k != 0 && k.toInt8.toInt == k) "compact affine term"
+    let total := evalOpTerm (fun r => mem[r]!) op
+    mem := mem.push total
+    if rows[d.ties+i]! == base+i then
+      require (0 ≤ total && total.toNat < 2^(i-start+2)) "compact sum overflow"
+      for j in [start:i+1] do
+        mem := mem.set! (wb+d.ties+j) (boolToInt (total.toNat.testBit (j-start+1)))
+      for j in [start:i+1] do
+        let v := evalOpTerm (fun r => mem[r]!) ops[j]!
+        mem := mem.set! (base+j) v
+      start := i+1
+    else
+      require (rows[d.ties+i]! == wb+d.ties+i) "compact slot order"
+  require (start == ops.size) "unfinished compact sum"
+  for i in [:d.ties] do
+    require (rows[i]! == wb+i && mem[wb+i]! == mem[2+i]!) "compact input tie"
+  for r in rows do
+    require (r < mem.size && (mem[r]! == 0 || mem[r]! == 1)) "compact row"
+  for r in d.outputs, j in [:256] do
+    require (r < mem.size && mem[r]! == boolToInt (unpack expected 32 j)) s!"compact output bit {j}"
+
+def emitCompact (dir : System.FilePath) (d : ConeDesc)
+    (tests : List (Compact.Public × Array Nat)) : IO Unit := do
+  let bytes := encodeCone d
+  require (decodeCone bytes == some d) "compact CONE1 round trip"
+  for (p,expected) in tests do checkCompact d p expected
+  IO.FS.writeBinFile (dir / (d.key ++ ".cone")) bytes
+  IO.println s!"{d.key} KAT OK, {d.n} bits, {d.rows.length} rows, {bytes.size} bytes"
 end Emit
 
 def main (args : List String) : IO Unit := do
+  let compact := args.head? == some "--compact"
+  let args := if compact then args.drop 1 else args
   let dir : System.FilePath ← match args with
     | [] => pure "emitted"
     | ["--out-dir",d] => pure d
-    | _ => throw (IO.userError "usage: emit-cone [--out-dir PATH]")
+    | _ => throw (IO.userError "usage: emit-cone [--compact] [--out-dir PATH]")
   IO.FS.createDirAll dir
+  if compact then
+    let ones := fun _ : Nat => true
+    let zero := fun _ : Nat => false
+    Emit.emitCompact dir sha256CompactCone [((shaShape "abc").sample,abc),
+      ((shaShape "").sample,evalSha256Pure ""), (ones,sha256CompactReference ones)]
+    Emit.emitCompact dir blake3CompactCone [(blake3KatInput,blake3KatHash),
+      (zero,blake3Reference zero), (ones,blake3Reference ones)]
+    return
   let sha := shaRun "abc"
   Emit.emit dir "sha256" "sha256" sha (evalSha256Pure "abc") 32
   let empty := shaRun ""

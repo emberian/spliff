@@ -269,9 +269,23 @@ the emitted `CONE1` affine wire program `Machine.code` and `TopLevel.compileDag 
 canonical `CONE1` binary serialization (`encodeConeBytes` / `decodeConeBytes`) with exact
 round-trip and trailing-byte rejection theorems. -/
 
-def evalOpTerm (mem : Nat → Int) : Op → Int
+/-- The structural equations allow rewriting at a single term. As for
+Nat.fold, the compiled evaluator uses a proved tail-recursive fold. -/
+noncomputable def evalOpTerm (mem : Nat → Int) : Op → Int
   | [] => 0
   | (src, k) :: rest => k * mem src + evalOpTerm mem rest
+
+private def evalTerms (mem : Nat → Int) (op : Op) : Int :=
+  op.foldl (fun acc t => acc + t.2 * mem t.1) 0
+
+@[csimp] private theorem evalOpTerm_eq_evalTerms : evalOpTerm = evalTerms := by
+  funext mem op
+  have sum (xs : Op) (acc : Int) :
+      xs.foldl (fun a t => a + t.2 * mem t.1) acc = acc + evalOpTerm mem xs := by
+    induction xs generalizing acc with
+    | nil => simp [evalOpTerm]
+    | cons t xs ih => simp [evalOpTerm,ih,Int.add_assoc]
+  simp [evalTerms,sum]
 
 theorem evalOpTerm_congr {m1 m2 : Nat → Int} :
     ∀ (op : Op), (∀ t ∈ op, m1 t.1 = m2 t.1) → evalOpTerm m1 op = evalOpTerm m2 op
@@ -771,7 +785,7 @@ theorem codeInvariant_choose (i j k : Ref) {a : Machine s} (ha : CodeInvariant a
       (fun l h => a.fresh l (by omega)) (by intro env l h; simp [witnessOfDag, h])
       ⟨andOutWire e.w f.w, s.wire a.m, e.v && f.v, wireSoundFor_andOutWire _ _ _,
         by simp only [andOutWire, e.eq, f.eq]⟩ rfl code1r
-  have hb : CodeInvariant b := by
+  have hb : CodeInvariant b := by as_aux_lemma =>
     dsimp only [b, Machine.next]
     apply codeInvariant_save
     · apply codeInvariant_step ha
@@ -854,7 +868,7 @@ theorem codeInvariant_choose (i j k : Ref) {a : Machine s} (ha : CodeInvariant a
       ⟨andOutWire (e.w.weaken 1).vnot (g.w.weaken 1), s.wire (a.m + 1), (!e.v) && g.v,
         wireSoundFor_andOutWire _ _ _,
         by simp only [andOutWire, BoolWire.vnot, BoolWire.weaken, e.eq, g.eq]⟩ rfl code3r
-  have hc : CodeInvariant c := by
+  have hc : CodeInvariant c := by as_aux_lemma =>
     dsimp only [c, Machine.next]
     apply codeInvariant_save
     · apply codeInvariant_step hb
@@ -943,6 +957,51 @@ theorem codeInvariant_output (i : Ref) {a : Machine s} (ha : CodeInvariant a) :
 private theorem boolToInt_inj_eq {b1 b2 : Bool} (h : boolToInt b1 = boolToInt b2) : b1 = b2 := by
   cases b1 <;> cases b2 <;> first | rfl | cases h
 
+private theorem wire_sem_eq {inputs m : Nat} {d : ConeDag inputs m}
+    {p q : Nat → Bool} {x : BoolWire m inputs}
+    (eq : witnessOfDag d p = witnessOfDag d q) (h : WireSoundFor d x) : x.sem p = x.sem q := by
+  apply boolToInt_inj_eq
+  rw [← h p (witnessOfDag d p) (fun _ _ => rfl),eq,h q _ (fun _ _ => rfl)]
+
+/-- Environments agreeing at the input nodes give identical witnesses and
+assertion results, including the unused zero tail of the witness. -/
+private theorem dag_congr {inputs m : Nat} {p q : Nat → Bool} (d : ConeDag inputs m)
+    (wf : WfDag d) (agree : ∀ i, FreshInputs d i = false → p i = q i) :
+    witnessOfDag d p = witnessOfDag d q ∧ evalDag d p = evalDag d q := by
+  induction d with
+  | empty => exact ⟨rfl,rfl⟩
+  | inputBit prev i ih =>
+    have hp := ih wf (fun k hk => agree k (by unfold FreshInputs; by_cases h : k = i <;> simp [h,hk]))
+    exact ⟨by simp only [witnessOfDag,hp.1,agree i (by simp [FreshInputs])],hp.2⟩
+  | virtualNot prev _ ih => exact ih wf.1 agree
+  | virtualAffine prev _ ih => exact ih wf agree
+  | andGate prev _ _ ih =>
+    obtain ⟨wf,h1,h2⟩ := wf
+    have hp := ih wf agree
+    exact ⟨by simp only [witnessOfDag,hp.1,wire_sem_eq hp.1 h1,wire_sem_eq hp.1 h2],hp.2⟩
+  | fullAdder prev _ _ _ ih =>
+    obtain ⟨wf,h1,h2,h3⟩ := wf
+    have hp := ih wf agree
+    exact ⟨by simp only [witnessOfDag,hp.1,wire_sem_eq hp.1 h1,wire_sem_eq hp.1 h2,
+      wire_sem_eq hp.1 h3],hp.2⟩
+  | skipAdder5 prev _ _ _ _ _ ih =>
+    obtain ⟨wf,h1,h2,h3,h4,h5⟩ := wf
+    have hp := ih wf agree
+    exact ⟨by simp only [witnessOfDag,hp.1,wire_sem_eq hp.1 h1,wire_sem_eq hp.1 h2,
+      wire_sem_eq hp.1 h3,wire_sem_eq hp.1 h4,wire_sem_eq hp.1 h5],hp.2⟩
+  | skipAdder7 prev _ _ _ _ _ _ _ ih =>
+    obtain ⟨wf,h1,h2,h3,h4,h5,h6,h7⟩ := wf
+    have hp := ih wf agree
+    exact ⟨by simp only [witnessOfDag,hp.1,wire_sem_eq hp.1 h1,wire_sem_eq hp.1 h2,
+      wire_sem_eq hp.1 h3,wire_sem_eq hp.1 h4,wire_sem_eq hp.1 h5,
+      wire_sem_eq hp.1 h6,wire_sem_eq hp.1 h7],hp.2⟩
+  | publicAssertEq prev _ _ ih =>
+    have hp := ih wf agree
+    exact ⟨hp.1,by simp only [evalDag,hp.1,hp.2]⟩
+  | publicPinBit prev _ _ ih =>
+    have hp := ih wf.1 agree
+    exact ⟨hp.1,by simp only [evalDag,hp.2,wire_sem_eq hp.1 wf.2]⟩
+
 /-- **Main Bridge Theorem (`machine_code_compileDag_sound_over_Z`)**:
     For ANY `Machine s` satisfying `CodeInvariant a` (and `∀ k, FreshInputs a.dag k = false → k < s.ties`)
     and ANY integer vector `w : Vec` (`ℤ^M`, including arbitrary negative cheating integers!):
@@ -983,152 +1042,10 @@ theorem machine_code_compileDag_sound_over_Z {a : Machine s} (ha : CodeInvariant
     rw [hEnvK w, hInputTies k hkt]
     cases s.sample k <;> rfl
   -- 4. Transfer `witnessOfDag` and `evalDag` from `envOfInputSlots a.dag w` to `s.sample`:
-  have hWitSample : ∀ i, i < a.m → w i = witnessOfDag a.dag s.sample i := by
-    intro i hi
-    rw [hWitEnv i hi]
-    -- Use `WireSoundFor` of `LinExpr.var` or direct induction on `a.dag` under `hEnvAgree`:
-    have hCongr : ∀ {M : Nat} (d : ConeDag s.inputs M), WfDag d →
-        (∀ k, FreshInputs d k = false → envOfInputSlots a.dag w k = s.sample k) →
-        (∀ idx, idx < M → witnessOfDag d (envOfInputSlots a.dag w) idx = witnessOfDag d s.sample idx) ∧
-        evalDag d (envOfInputSlots a.dag w) = evalDag d s.sample := by
-      intro M d hWf hAg
-      induction d with
-      | empty => exact ⟨fun _ h => by omega, rfl⟩
-      | @inputBit M0 prev inIdx ih =>
-        have hp := ih hWf (fun k hk => hAg k (by unfold FreshInputs; by_cases h : k = inIdx <;> simp [h, hk]))
-        have hin : envOfInputSlots a.dag w inIdx = s.sample inIdx := hAg inIdx (by simp [FreshInputs])
-        refine ⟨fun idx hidx => ?_, hp.2⟩
-        unfold witnessOfDag
-        by_cases hlt : idx < M0
-        · simp [hlt, hp.1 idx hlt]
-        · have heq : idx = M0 := by omega
-          subst heq; simp [hin]
-      | virtualNot prev _ ih => exact ih hWf.1 hAg
-      | virtualAffine prev _ ih => exact ih hWf hAg
-      | @andGate M0 prev e1 e2 ih =>
-        obtain ⟨hwf, h1, h2⟩ := hWf
-        have hp := ih hwf hAg
-        have s1 : boolToInt (e1.sem (envOfInputSlots a.dag w)) = boolToInt (e1.sem s.sample) := by
-          rw [← h1 _ (witnessOfDag prev (envOfInputSlots a.dag w)) (fun _ _ => rfl),
-              ← h1 _ (witnessOfDag prev (envOfInputSlots a.dag w)) hp.1]
-        have s2 : boolToInt (e2.sem (envOfInputSlots a.dag w)) = boolToInt (e2.sem s.sample) := by
-          rw [← h2 _ (witnessOfDag prev (envOfInputSlots a.dag w)) (fun _ _ => rfl),
-              ← h2 _ (witnessOfDag prev (envOfInputSlots a.dag w)) hp.1]
-        have b1 : e1.sem (envOfInputSlots a.dag w) = e1.sem s.sample := boolToInt_inj_eq s1
-        have b2 : e2.sem (envOfInputSlots a.dag w) = e2.sem s.sample := boolToInt_inj_eq s2
-        refine ⟨fun idx hidx => ?_, hp.2⟩
-        unfold witnessOfDag
-        by_cases hlt : idx < M0
-        · simp [hlt, hp.1 idx hlt]
-        · have heq : idx = M0 := by omega
-          subst heq; simp [b1, b2]
-      | @fullAdder M0 prev e1 e2 e3 ih =>
-        obtain ⟨hwf, h1, h2, h3⟩ := hWf
-        have hp := ih hwf hAg
-        have b_eq : ∀ (bw : BoolWire M0 s.inputs), WireSoundFor prev bw →
-            bw.sem (envOfInputSlots a.dag w) = bw.sem s.sample := by
-          intro bw hbw
-          apply boolToInt_inj_eq
-          rw [← hbw _ (witnessOfDag prev (envOfInputSlots a.dag w)) (fun _ _ => rfl),
-              ← hbw _ (witnessOfDag prev (envOfInputSlots a.dag w)) hp.1]
-        refine ⟨fun idx hidx => ?_, hp.2⟩
-        unfold witnessOfDag
-        by_cases hlt : idx < M0
-        · simp [hlt, hp.1 idx hlt]
-        · have heq : idx = M0 := by omega
-          subst heq; simp [b_eq e1 h1, b_eq e2 h2, b_eq e3 h3]
-      | @skipAdder5 M0 prev e1 e2 e3 e4 e5 ih =>
-        obtain ⟨hwf, h1, h2, h3, h4, h5⟩ := hWf
-        have hp := ih hwf hAg
-        have b_eq : ∀ (bw : BoolWire M0 s.inputs), WireSoundFor prev bw →
-            bw.sem (envOfInputSlots a.dag w) = bw.sem s.sample := by
-          intro bw hbw
-          apply boolToInt_inj_eq
-          rw [← hbw _ (witnessOfDag prev (envOfInputSlots a.dag w)) (fun _ _ => rfl),
-              ← hbw _ (witnessOfDag prev (envOfInputSlots a.dag w)) hp.1]
-        refine ⟨fun idx hidx => ?_, hp.2⟩
-        unfold witnessOfDag
-        by_cases hlt : idx < M0
-        · simp [hlt, hp.1 idx hlt]
-        · by_cases heq0 : idx = M0
-          · subst heq0; simp [b_eq e1 h1, b_eq e2 h2, b_eq e3 h3, b_eq e4 h4, b_eq e5 h5]
-          · have heq1 : idx = M0 + 1 := by omega
-            subst heq1
-            have hnl : ¬ (M0 + 1 < M0) := by omega
-            simp [hnl, b_eq e1 h1, b_eq e2 h2, b_eq e3 h3, b_eq e4 h4, b_eq e5 h5]
-      | @skipAdder7 M0 prev e1 e2 e3 e4 e5 e6 e7 ih =>
-        obtain ⟨hwf, h1, h2, h3, h4, h5, h6, h7⟩ := hWf
-        have hp := ih hwf hAg
-        have b_eq : ∀ (bw : BoolWire M0 s.inputs), WireSoundFor prev bw →
-            bw.sem (envOfInputSlots a.dag w) = bw.sem s.sample := by
-          intro bw hbw
-          apply boolToInt_inj_eq
-          rw [← hbw _ (witnessOfDag prev (envOfInputSlots a.dag w)) (fun _ _ => rfl),
-              ← hbw _ (witnessOfDag prev (envOfInputSlots a.dag w)) hp.1]
-        refine ⟨fun idx hidx => ?_, hp.2⟩
-        unfold witnessOfDag
-        by_cases hlt : idx < M0
-        · simp [hlt, hp.1 idx hlt]
-        · by_cases heq0 : idx = M0
-          · subst heq0; simp [b_eq e1 h1, b_eq e2 h2, b_eq e3 h3, b_eq e4 h4, b_eq e5 h5, b_eq e6 h6, b_eq e7 h7]
-          · have heq1 : idx = M0 + 1 := by omega
-            subst heq1
-            have hnl : ¬ (M0 + 1 < M0) := by omega
-            simp [hnl, b_eq e1 h1, b_eq e2 h2, b_eq e3 h3, b_eq e4 h4, b_eq e5 h5, b_eq e6 h6, b_eq e7 h7]
-      | @publicAssertEq M0 prev e1 e2 ih =>
-        have hp := ih hWf hAg
-        refine ⟨hp.1, ?_⟩
-        unfold evalDag
-        have hle : ∀ (le : LinExpr M0), le.eval (witnessOfDag prev (envOfInputSlots a.dag w)) =
-            le.eval (witnessOfDag prev s.sample) := by
-          intro le; unfold LinExpr.eval ip; congr 1
-          exact PositiveConeGram.Extraction.sumR_congr_ext _ _ _ (fun idx hidx => by rw [hp.1 idx hidx])
-        rw [hp.2, hle e1, hle e2]
-      | publicPinBit prev e target ih =>
-        have hp := ih hWf.1 hAg
-        have hs : boolToInt (e.sem (envOfInputSlots a.dag w)) = boolToInt (e.sem s.sample) := by
-          rw [← hWf.2 _ (witnessOfDag prev (envOfInputSlots a.dag w)) (fun _ _ => rfl),
-              ← hWf.2 _ (witnessOfDag prev (envOfInputSlots a.dag w)) hp.1]
-        have he : e.sem (envOfInputSlots a.dag w) = e.sem s.sample := boolToInt_inj_eq hs
-        refine ⟨hp.1, ?_⟩
-        unfold evalDag; rw [hp.2, he]
-    exact (hCongr a.dag a.wf hEnvAgree).1 i hi
-  -- 5. Deduce `evalDag` and `a.read ref`:
-  have hEvalSample : evalDag a.dag s.sample = true := by
-    have hCongrEval : ∀ {M : Nat} (d : ConeDag s.inputs M), WfDag d →
-        (∀ idx, idx < M → witnessOfDag d (envOfInputSlots a.dag w) idx = witnessOfDag d s.sample idx) →
-        evalDag d (envOfInputSlots a.dag w) = evalDag d s.sample := by
-      intro M d hWf hW; induction d with
-      | empty => rfl
-      | @inputBit M0 prev _ ih => exact ih hWf (fun idx hidx => by
-          have := hW idx (by omega); simp [witnessOfDag, hidx] at this; exact this)
-      | virtualNot prev _ ih => exact ih hWf.1 hW
-      | virtualAffine prev _ ih => exact ih hWf hW
-      | @andGate M0 prev _ _ ih => exact ih hWf.1 (fun idx hidx => by
-          have := hW idx (by omega); simp [witnessOfDag, hidx] at this; exact this)
-      | @fullAdder M0 prev _ _ _ ih => exact ih hWf.1 (fun idx hidx => by
-          have := hW idx (by omega); simp [witnessOfDag, hidx] at this; exact this)
-      | @skipAdder5 M0 prev _ _ _ _ _ ih => exact ih hWf.1 (fun idx hidx => by
-          have := hW idx (by omega); simp [witnessOfDag, hidx] at this; exact this)
-      | @skipAdder7 M0 prev _ _ _ _ _ _ _ ih => exact ih hWf.1 (fun idx hidx => by
-          have := hW idx (by omega); simp [witnessOfDag, hidx] at this; exact this)
-      | @publicAssertEq M0 prev e1 e2 ih =>
-        have hW' : ∀ idx, idx < M0 →
-            witnessOfDag prev (envOfInputSlots a.dag w) idx = witnessOfDag prev s.sample idx := hW
-        unfold evalDag; rw [ih hWf hW']
-        have hle : ∀ (le : LinExpr M0), le.eval (witnessOfDag prev (envOfInputSlots a.dag w)) =
-            le.eval (witnessOfDag prev s.sample) := by
-          intro le; unfold LinExpr.eval ip; congr 1
-          exact PositiveConeGram.Extraction.sumR_congr_ext _ _ _ (fun idx hidx => by rw [hW' idx hidx])
-        rw [hle e1, hle e2]
-      | publicPinBit prev e target ih =>
-        unfold evalDag; rw [ih hWf.1 hW]
-        have hs : boolToInt (e.sem (envOfInputSlots a.dag w)) = boolToInt (e.sem s.sample) := by
-          rw [← hWf.2 _ (witnessOfDag prev (envOfInputSlots a.dag w)) (fun _ _ => rfl),
-              ← hWf.2 _ (witnessOfDag prev (envOfInputSlots a.dag w)) hW]
-        rw [boolToInt_inj_eq hs]
-    rw [← hCongrEval a.dag a.wf (fun i hi => by rw [← hWitEnv i hi, hWitSample i hi])]
-    exact hEvalEnv
+  obtain ⟨sameWitness,sameEval⟩ := dag_congr a.dag a.wf hEnvAgree
+  have hWitSample : ∀ i, i < a.m → w i = witnessOfDag a.dag s.sample i :=
+    fun i hi => (hWitEnv i hi).trans (congrFun sameWitness i)
+  have hEvalSample := sameEval.symm.trans hEvalEnv
   refine ⟨hBits, hWitSample, hEvalSample, fun ref => ?_⟩
   rw [(read_code_sound ha ref).2 w, (a.read ref).ok s.sample w hWitSample, (a.read ref).eq]
 
@@ -1288,25 +1205,35 @@ theorem decodeU32LE_encodeU32LE (n : Nat) (hn : n < 2^32) (rest : List UInt8) :
 def encodeU32List (xs : List Nat) : List UInt8 :=
   xs.flatMap encodeU32LE
 
-def decodeU32List : Nat → List UInt8 → Option (List Nat × List UInt8)
-  | 0, bs => some ([], bs)
-  | k + 1, bs =>
-      match decodeU32LE bs with
-      | none => none
-      | some (x, bs1) =>
-          match decodeU32List k bs1 with
-          | none => none
-          | some (xs, bs2) => some (x :: xs, bs2)
+/-- Decode a counted vector without retaining a stack frame per row. -/
+private def readMany {α : Type} (read : List UInt8 → Option (α × List UInt8)) :
+    Nat → List UInt8 → List α → Option (List α × List UInt8)
+  | 0, bs, acc => some (acc.reverse,bs)
+  | n+1, bs, acc =>
+    match read bs with
+    | none => none
+    | some (x,rest) => readMany read n rest (x :: acc)
 
-theorem decodeU32List_encodeU32List : ∀ (xs : List Nat),
-    (∀ x ∈ xs, x < 2^32) → ∀ (rest : List UInt8),
-    decodeU32List xs.length (encodeU32List xs ++ rest) = some (xs, rest)
-  | [], _, rest => rfl
-  | x :: xs, hxs, rest => by
-    rw [encodeU32List, List.flatMap_cons, ← encodeU32List]
-    simp only [List.length_cons, List.append_assoc, decodeU32List,
-      decodeU32LE_encodeU32LE x (hxs x (.head _)),
-      decodeU32List_encodeU32List xs (fun y hy => hxs y (.tail _ hy)) rest]
+private theorem readMany_encode {α : Type} {ok : α → Prop}
+    {read : List UInt8 → Option (α × List UInt8)} {emit : α → List UInt8}
+    (item : ∀ x, ok x → ∀ rest, read (emit x ++ rest) = some (x,rest))
+    (xs : List α) (h : ∀ x ∈ xs, ok x) (rest : List UInt8) (acc : List α) :
+    readMany read xs.length (xs.flatMap emit ++ rest) acc = some (acc.reverse ++ xs,rest) := by
+  induction xs generalizing acc with
+  | nil => simp [readMany]
+  | cons x xs ih =>
+    simp only [List.length_cons,List.flatMap_cons,List.append_assoc,readMany,
+      item x (h x (.head _))]
+    rw [ih (fun y hy => h y (.tail _ hy))]
+    simp
+
+def decodeU32List (n : Nat) (bs : List UInt8) := readMany decodeU32LE n bs []
+
+theorem decodeU32List_encodeU32List (xs : List Nat)
+    (h : ∀ x ∈ xs, x < 2^32) (rest : List UInt8) :
+    decodeU32List xs.length (encodeU32List xs ++ rest) = some (xs, rest) :=
+  readMany_encode (ok := fun x => x < 2^32) (emit := encodeU32LE)
+    decodeU32LE_encodeU32LE xs h rest []
 
 def encodeI8 (k : Int) : UInt8 :=
   UInt8.ofNat (if k < 0 then (k + 256).toNat else k.toNat)
@@ -1329,39 +1256,30 @@ theorem decodeI8_encodeI8 (k : Int) (hlo : -128 ≤ k) (hhi : k ≤ 127) :
     have h2 : k.toNat < 128 := by omega
     rw [h1]; simp only [h2, ↓reduceIte]; omega
 
-def encodeOpTerms : Op → List UInt8
-  | [] => []
-  | (src, k) :: ts => encodeU32LE src ++ [encodeI8 k] ++ encodeOpTerms ts
+private def encodeTerm (t : Nat × Int) := encodeU32LE t.1 ++ [encodeI8 t.2]
 
-def decodeOpTerms : Nat → List UInt8 → Option (Op × List UInt8)
-  | 0, bs => some ([], bs)
-  | m + 1, bs =>
-      match decodeU32LE bs with
-      | none => none
-      | some (_, []) => none
-      | some (src, b :: bs1) =>
-          let k := decodeI8 b
-          if src = 0 ∨ k = 0 then none
-          else
-            match decodeOpTerms m bs1 with
-            | none => none
-            | some (ts, bs2) => some ((src, k) :: ts, bs2)
+def encodeOpTerms (op : Op) := op.flatMap encodeTerm
+
+private def decodeTerm (bs : List UInt8) : Option ((Nat × Int) × List UInt8) :=
+  match decodeU32LE bs with
+  | some (src,b :: rest) =>
+    let k := decodeI8 b
+    if src = 0 ∨ k = 0 then none else some ((src,k),rest)
+  | _ => none
+
+def decodeOpTerms (n : Nat) (bs : List UInt8) := readMany decodeTerm n bs []
 
 def WfOpTerm (t : Nat × Int) : Prop :=
   0 < t.1 ∧ t.1 < 2^32 ∧ -128 ≤ t.2 ∧ t.2 ≤ 127 ∧ t.2 ≠ 0
 
-theorem decodeOpTerms_encodeOpTerms : ∀ (op : Op),
-    (∀ t ∈ op, WfOpTerm t) → ∀ (rest : List UInt8),
-    decodeOpTerms op.length (encodeOpTerms op ++ rest) = some (op, rest)
-  | [], _, rest => rfl
-  | (src, k) :: ts, hwf, rest => by
-    obtain ⟨hsrc0, hsrcHi, hkLo, hkHi, hkNz⟩ := hwf (src, k) (.head _)
-    simp only [List.length_cons, encodeOpTerms, List.append_assoc, List.cons_append,
-      List.nil_append, decodeOpTerms, decodeU32LE_encodeU32LE src hsrcHi]
-    rw [decodeI8_encodeI8 k hkLo hkHi]
-    have hcond : ¬ (src = 0 ∨ k = 0) := by omega
-    simp only [hcond, ↓reduceIte,
-      decodeOpTerms_encodeOpTerms ts (fun t ht => hwf t (.tail _ ht)) rest]
+theorem decodeOpTerms_encodeOpTerms (op : Op)
+    (h : ∀ t ∈ op, WfOpTerm t) (rest : List UInt8) :
+    decodeOpTerms op.length (encodeOpTerms op ++ rest) = some (op, rest) := by
+  refine readMany_encode (emit := encodeTerm) (read := decodeTerm) ?_ op h rest []
+  rintro ⟨src,k⟩ ⟨pos,bound,lo,hi,nz⟩ bs
+  simp only [encodeTerm,List.append_assoc,decodeTerm,decodeU32LE_encodeU32LE src bound,
+    List.cons_append,List.nil_append,decodeI8_encodeI8 k lo hi]
+  simp [Nat.ne_of_gt pos,nz]
 
 def encodeOp (op : Op) : List UInt8 :=
   UInt8.ofNat op.length :: encodeOpTerms op
@@ -1369,56 +1287,44 @@ def encodeOp (op : Op) : List UInt8 :=
 def encodeOps (ops : List Op) : List UInt8 :=
   ops.flatMap encodeOp
 
-def decodeOps : Nat → List UInt8 → Option (List Op × List UInt8)
-  | 0, bs => some ([], bs)
-  | _ + 1, [] => none
-  | c + 1, lenByte :: bs =>
-      let len := lenByte.toNat
-      if len = 0 ∨ 9 < len then none
-      else
-        match decodeOpTerms len bs with
-        | none => none
-        | some (op, bs1) =>
-            match decodeOps c bs1 with
-            | none => none
-            | some (ops, bs2) => some (op :: ops, bs2)
+private def decodeOp : List UInt8 → Option (Op × List UInt8)
+  | [] => none
+  | lenByte :: bs =>
+    let n := lenByte.toNat
+    if n = 0 ∨ 9 < n then none else decodeOpTerms n bs
+
+def decodeOps (n : Nat) (bs : List UInt8) := readMany decodeOp n bs []
 
 def WfOp (op : Op) : Prop :=
   1 ≤ op.length ∧ op.length ≤ 9 ∧ ∀ t ∈ op, WfOpTerm t
 
-theorem decodeOps_encodeOps : ∀ (ops : List Op),
-    (∀ op ∈ ops, WfOp op) → ∀ (rest : List UInt8),
-    decodeOps ops.length (encodeOps ops ++ rest) = some (ops, rest)
-  | [], _, rest => rfl
-  | op :: ops, hwf, rest => by
-    obtain ⟨hlen1, hlen9, hterms⟩ := hwf op (.head _)
-    rw [encodeOps, List.flatMap_cons, ← encodeOps]
-    simp only [List.length_cons, encodeOp, List.cons_append, List.append_assoc, decodeOps]
-    rw [uint8_ofNat_toNat]
-    have hmod : op.length % 256 = op.length := Nat.mod_eq_of_lt (by omega)
-    rw [hmod]
-    have hcond : ¬ (op.length = 0 ∨ 9 < op.length) := by omega
-    simp only [hcond, ↓reduceIte, decodeOpTerms_encodeOpTerms op hterms,
-      decodeOps_encodeOps ops (fun o ho => hwf o (.tail _ ho)) rest]
+theorem decodeOps_encodeOps (ops : List Op)
+    (h : ∀ op ∈ ops, WfOp op) (rest : List UInt8) :
+    decodeOps ops.length (encodeOps ops ++ rest) = some (ops, rest) := by
+  refine readMany_encode (emit := encodeOp) (read := decodeOp) ?_ ops h rest []
+  rintro op ⟨lo,hi,terms⟩ bs
+  have lt : op.length < 256 := by omega
+  simp [encodeOp,decodeOp,Nat.mod_eq_of_lt lt,
+    Nat.ne_of_gt lo,Nat.not_lt.mpr hi,decodeOpTerms_encodeOpTerms op terms]
 
-def takeUntilNewline : List UInt8 → Option (List UInt8 × List UInt8)
-  | [] => none
-  | b :: bs =>
-      if b = 10 then some ([], bs)
-      else if b = 13 then none
-      else
-        match takeUntilNewline bs with
-        | none => none
-        | some (ks, rest) => some (b :: ks, rest)
+private def readHeader : List UInt8 → List UInt8 → Option (List UInt8 × List UInt8)
+  | [], _ => none
+  | b :: bs, acc =>
+    if b = 10 then some (acc.reverse,bs)
+    else if b = 13 then none else readHeader bs (b :: acc)
 
-theorem takeUntilNewline_append : ∀ (ks : List UInt8),
-    (∀ b ∈ ks, b ≠ 10 ∧ b ≠ 13) → ∀ (rest : List UInt8),
-    takeUntilNewline (ks ++ 10 :: rest) = some (ks, rest)
-  | [], _, _ => by simp [takeUntilNewline]
-  | b :: ks, hno, rest => by
-    obtain ⟨hne10, hne13⟩ := hno b (.head _)
-    simp only [List.cons_append, takeUntilNewline, hne10, hne13, ↓reduceIte,
-      takeUntilNewline_append ks (fun x hx => hno x (.tail _ hx)) rest]
+def takeUntilNewline (bs : List UInt8) := readHeader bs []
+
+theorem takeUntilNewline_append (ks : List UInt8)
+    (hno : ∀ b ∈ ks, b ≠ 10 ∧ b ≠ 13) (rest : List UInt8) :
+    takeUntilNewline (ks ++ 10 :: rest) = some (ks, rest) := by
+  suffices ∀ acc, readHeader (ks ++ 10 :: rest) acc = some (acc.reverse ++ ks,rest) from this []
+  induction ks with
+  | nil => simp [readHeader]
+  | cons b bs ih =>
+    obtain ⟨hne10,hne13⟩ := hno b (.head _)
+    intro acc
+    simp [readHeader,hne10,hne13,ih (fun x hx => hno x (.tail _ hx))]
 
 def decodeConeHeader : List UInt8 → Option (String × List UInt8)
   | 67 :: 79 :: 78 :: 69 :: 49 :: 32 :: rest =>
@@ -1555,3 +1461,569 @@ theorem decodeConeBytes_rejects_trailing (d : ConeDesc) (hwf : WfConeCodec d)
   | cons _ _ => rfl
 
 end Spliff.Circuits
+
+namespace Spliff.Circuits.Compact
+
+/-! A weighted column sum of value x < 2^(n+1) needs n slots. The rows check
+the first n-1 slots directly and the remaining affine bit x - 2 * packed.
+Integrality forces the last slot, including at the most significant column.
+The intermediate affine wires are signed integers. Only rows and the wires
+exported by the gate are Boolean. -/
+
+abbrev Public := Nat → Bool
+def IsBit (x : Int) := x = 0 ∨ x = 1
+
+def weight (n : Nat) (f : Nat → Int) : Int :=
+  (List.range n).foldr (fun i s => f i + 2*s) 0
+
+theorem weight_succ (n : Nat) (f : Nat → Int) :
+    weight (n+1) f = f 0 + 2 * weight n (fun i => f (i+1)) := by
+  simp only [weight, List.range_succ_eq_map, List.foldr_cons, List.foldr_map]
+
+theorem weight_add (n : Nat) (f g : Nat → Int) :
+    weight n (fun i => f i + g i) = weight n f + weight n g := by
+  induction n generalizing f g with
+  | zero => rfl
+  | succ n ih =>
+    rw [weight_succ, weight_succ n f, weight_succ n g,
+      ih (fun i => f (i+1)) (fun i => g (i+1))]
+    omega
+
+theorem weight_bits (n x : Nat) (lt : x < 2^n) :
+    weight n (fun i => boolToInt (x.testBit i)) = x := by
+  induction n generalizing x with
+  | zero =>
+    have : x = 0 := by omega
+    subst x
+    rfl
+  | succ n ih =>
+    rw [Nat.pow_succ] at lt
+    rw [weight_succ]
+    simp only [Nat.testBit_succ, ih (x/2) (by omega)]
+    simp only [Nat.testBit_zero, boolToInt,
+      decide_eq_true_eq]
+    split <;> omega
+
+private theorem low_bit (x : Nat) (y : Int) :
+    IsBit (x - 2*y) ↔ y = ↑(x/2) := by
+  unfold IsBit
+  omega
+
+/-- The reverse direction constructs a satisfying block. The forward direction
+also rules out non-Boolean values in the unchecked top slot. -/
+theorem weighted_gate_iff (n x : Nat) (lt : x < 2^(n+1)) (v : Nat → Int) :
+    ((∀ i, i+1 < n → IsBit (v i)) ∧ IsBit (x - 2 * weight n v)) ↔
+      ∀ i, i < n → v i = boolToInt (x.testBit (i+1)) := by
+  induction n generalizing x v with
+  | zero =>
+    change ((∀ i, i+1 < 0 → IsBit (v i)) ∧ IsBit (x - 2 * 0)) ↔ _
+    simp [IsBit]
+    omega
+  | succ n ih =>
+    rw [low_bit, weight_succ]
+    have next := ih (x/2) (by rw [Nat.pow_succ] at lt; omega) (fun i => v (i+1))
+    have bit0 : boolToInt (x.testBit 1) = ↑(x/2 % 2) := by
+      simp only [Nat.testBit_succ, Nat.testBit_zero, boolToInt, decide_eq_true_eq]
+      split <;> omega
+    constructor
+    · rintro ⟨bits,eq⟩
+      have b : IsBit (v 0) := by
+        cases n with
+        | zero =>
+          change v 0 + 2 * 0 = _ at eq
+          unfold IsBit
+          omega
+        | succ n => exact bits 0 (by omega)
+      have tail := next.mp ⟨fun i hi => bits (i+1) (by omega), by
+        rwa [show (↑(x/2) : Int) - 2 * weight n (fun i => v (i+1)) = v 0 by omega]⟩
+      rintro (_|i) hi
+      · rw [bit0]
+        unfold IsBit at b
+        omega
+      · rw [Nat.testBit_succ]
+        exact tail i (by omega)
+    · intro h
+      have tail := next.mpr (fun i hi => by
+        rw [← Nat.testBit_succ]
+        exact h (i+1) (by omega))
+      have b := h 0 (by omega)
+      rw [bit0] at b
+      refine ⟨fun i hi => ?_, ?_⟩
+      · rw [h i (by omega)]
+        cases x.testBit (i+1) <;> simp [IsBit, boolToInt]
+      · have low := (low_bit _ _).mp tail.2
+        omega
+
+private def layout (cap : Nat) : Shape := ⟨768,cap,768,fun _ => false⟩
+def limit (cap : Nat) (a : Code) := (layout cap).temp a
+def slot (i : Nat) := 770 + i
+abbrev mem (cap : Nat) (a : Code) (p : Public) (w : Vec) :=
+  evalCodeWire 768 cap a p w
+
+private theorem slot_value {cap i : Nat} (a : Code) (p : Public) (w : Vec) (h : i < cap) :
+    mem cap a p w (slot i) = w i := evalCodeWire_slot 768 cap a p w i h
+
+private theorem slot_lt {cap i : Nat} (a : Code) (h : i < cap) : slot i < limit cap a := by
+  simp only [slot, limit, Shape.temp, Shape.wire, layout]
+  omega
+
+def Sat (cap : Nat) (a : Code) (p : Public) (w : Vec) :=
+  (∀ i, i < 768 → w i = boolToInt (p i)) ∧
+  ∀ r ∈ a.rows.toList, IsBit (mem cap a p w r)
+
+structure Good (cap : Nat) (p : Public) (a : Code) : Prop where
+  valid : ∀ r ∈ a.rows.toList, r < limit cap a
+  exactTrace : ∃ t : Vec, (∀ i, i < a.rows.size → IsBit (t i)) ∧
+    ∀ w, Sat cap a p w ↔ ∀ i, i < a.rows.size → w i = t i
+
+def Known (cap : Nat) (p : Public) (a : Code) (r : Ref) (x : Int) :=
+  r < limit cap a ∧ ∀ w, Sat cap a p w → mem cap a p w r = x
+
+def Preserves (cap : Nat) (p : Public) (a b : Code) :=
+  ∀ r x, Known cap p a r x → Known cap p b r x
+
+variable {cap n : Nat} {a b : Code} {p : Public}
+
+private def horner (cap n : Nat) (cols : Nat → Op) (a : Code) : Ref × Code :=
+  (List.range n).foldr (fun i z =>
+    (limit cap z.2, z.2.emit ((z.1,2) :: (slot (a.rows.size+i),-2) :: cols i))) (0,a)
+
+private theorem horner_spec (cols : Nat → Op) (w : Vec)
+    (bound : a.rows.size + n ≤ cap)
+    (top : ∀ i, i < n → ∀ t ∈ cols i, t.1 < limit cap a) :
+    let z := horner cap n cols a
+    z.2.rows = a.rows ∧ limit cap a ≤ limit cap z.2 ∧ z.1 < limit cap z.2 ∧
+    (∀ i, i < limit cap a → mem cap z.2 p w i = mem cap a p w i) ∧
+    mem cap z.2 p w z.1 =
+      weight n (fun i => evalOpTerm (mem cap a p w) (cols i)) -
+      2 * weight n (fun i => w (a.rows.size+i)) := by
+  suffices aux : ∀ (l : List Nat), (∀ i ∈ l, i < n) →
+      let z := l.foldr (fun i (z : Ref × Code) =>
+        (limit cap z.2, z.2.emit ((z.1,2) :: (slot (a.rows.size+i),-2) :: cols i))) (0,a)
+      z.2.rows = a.rows ∧ limit cap a ≤ limit cap z.2 ∧ z.1 < limit cap z.2 ∧
+      (∀ i, i < limit cap a → mem cap z.2 p w i = mem cap a p w i) ∧
+      mem cap z.2 p w z.1 =
+        l.foldr (fun i s => evalOpTerm (mem cap a p w) (cols i) + 2*s) 0 -
+        2 * l.foldr (fun i s => w (a.rows.size+i) + 2*s) 0 from
+    aux (List.range n) (fun _ hi => List.mem_range.mp hi)
+  intro l
+  induction l with
+  | nil =>
+    intro _
+    refine ⟨rfl, Nat.le_refl _, ?_, fun _ _ => rfl, evalCodeWire_zero 768 cap a p w⟩
+    change 0 < 770 + cap + a.ops.size
+    omega
+  | cons i l ih =>
+    intro h
+    have hi := h i (.head _)
+    let z := l.foldr (fun j (z : Ref × Code) =>
+      (limit cap z.2, z.2.emit ((z.1,2) :: (slot (a.rows.size+j),-2) :: cols j))) (0,a)
+    obtain ⟨rows,le,_,keep,eq⟩ := ih (fun j hj => h j (.tail _ hj))
+    let op : Op := (z.1,2) :: (slot (a.rows.size+i),-2) :: cols i
+    have inc : limit cap z.2 < limit cap (z.2.emit op) := by
+      simp [limit, Shape.temp, Code.emit]
+    refine ⟨rows, Nat.le_trans le (Nat.le_of_lt inc), inc, fun j hj => ?_, ?_⟩
+    · exact (evalCodeWire_emit_lt (layout cap) z.2 op p w j
+        (Nat.lt_of_lt_of_le hj le)).trans (keep j hj)
+    · rw [List.foldr_cons, List.foldr_cons, List.foldr_cons]
+      have ev : mem cap (z.2.emit op) p w (limit cap z.2) =
+          evalOpTerm (mem cap z.2 p w) op := evalCodeWire_emit_self (layout cap) z.2 op p w
+      rw [ev]
+      simp only [op,evalOpTerm,slot_value z.2 p w (show a.rows.size+i < cap by omega)]
+      rw [evalOpTerm_congr (m2 := mem cap a p w) (cols i)
+          (fun t ht => keep t.1 (top i hi t ht))]
+      change mem cap z.2 p w z.1 = _ at eq
+      omega
+
+/-- Low bit first. The last slot is determined by the final row's divisibility
+condition. Keeping the rows in slot order also makes witness generation local. -/
+def gate (cap n : Nat) (cols : Nat → Op) (a : Code) : (Nat → Ref) × Code :=
+  let z := horner cap n cols a
+  let slots := fun i => slot (a.rows.size+i)
+  let rows := (a.rows ++ ((List.range (n-1)).map slots).toArray).push z.1
+  (fun i => if i = 0 then z.1 else slots (i-1), {z.2 with rows})
+
+private theorem bit_int (b : Bool) : IsBit (boolToInt b) := by
+  cases b <;> simp [IsBit,boolToInt]
+
+private theorem extend_trace (x : Nat) (ha : Good cap p a)
+    (size : b.rows.size = a.rows.size + n)
+    (sat : ∀ w, Sat cap b p w ↔ Sat cap a p w ∧
+      ∀ i, i < n → w (a.rows.size+i) = boolToInt (x.testBit (i+1))) :
+    ∃ t : Vec, (∀ i, i < b.rows.size → IsBit (t i)) ∧
+      ∀ w, Sat cap b p w ↔ ∀ i, i < b.rows.size → w i = t i := by
+  obtain ⟨t,bits,exactly⟩ := ha.exactTrace
+  refine ⟨fun i => if i < a.rows.size then t i else
+    boolToInt (x.testBit (i-a.rows.size+1)), fun i hi => ?_, fun w => ?_⟩
+  · dsimp only
+    split
+    · exact bits i ‹_›
+    · exact bit_int _
+  · rw [sat, exactly, size]
+    constructor
+    · rintro ⟨old,new⟩ i hi
+      dsimp only
+      split
+      · exact old i ‹_›
+      · simpa only [Nat.add_sub_of_le (show a.rows.size ≤ i by omega)] using
+          new (i-a.rows.size) (by omega)
+    · intro h
+      exact ⟨fun i hi => by simpa [hi] using h i (by omega),
+        fun i hi => by simpa [show ¬ a.rows.size+i < a.rows.size by omega] using h (a.rows.size+i) (by omega)⟩
+
+structure Columns (cap : Nat) (p : Public) (a : Code) (n : Nat) (cols : Nat → Op)
+    (x : Nat) : Prop where
+  top : ∀ i, i < n → ∀ t ∈ cols i, t.1 < limit cap a
+  value : ∀ w, Sat cap a p w →
+    weight n (fun i => evalOpTerm (mem cap a p w) (cols i)) = x
+
+theorem gate_spec {cols : Nat → Op} {x : Nat}
+    (ha : Good cap p a) (bound : a.rows.size + n ≤ cap)
+    (pos : 0 < n) (fit : x < 2^(n+1)) (h : Columns cap p a n cols x) :
+    let z := gate cap n cols a
+    Good cap p z.2 ∧ z.2.rows.size = a.rows.size + n ∧ Preserves cap p a z.2 ∧
+      ∀ i, i ≤ n → Known cap p z.2 (z.1 i) (boolToInt (x.testBit i)) := by
+  let z := horner cap n cols a
+  let b := (gate cap n cols a).2
+  have spec (w : Vec) := horner_spec (p := p) cols w bound h.top
+  have size : b.rows.size = a.rows.size + n := by
+    simp [b,gate]
+    omega
+  have rows (r : Nat) : r ∈ b.rows.toList ↔
+      (r ∈ a.rows.toList ∨ ∃ i, i+1 < n ∧ slot (a.rows.size+i) = r) ∨ r = z.1 := by
+    simp only [b,gate,Array.toList_push,Array.toList_append,
+      List.mem_append,List.mem_singleton,List.mem_map,List.mem_range,z]
+    simp only [show ∀ i, i < n-1 ↔ i+1 < n from fun i => by omega]
+  have le : limit cap a ≤ limit cap b := (spec (fun _ => 0)).2.1
+  have lt : z.1 < limit cap b := (spec (fun _ => 0)).2.2.1
+  have keep (w : Vec) (r : Nat) (hr : r < limit cap a) :
+      mem cap b p w r = mem cap a p w r := (spec w).2.2.2.1 r hr
+  have old (w : Vec) (sat : Sat cap b p w) : Sat cap a p w :=
+    ⟨sat.1, fun r hr => by rw [← keep w r (ha.valid r hr)]; exact sat.2 r ((rows r).2 (.inl (.inl hr)))⟩
+  have residual (w : Vec) (hw : Sat cap a p w) :
+      mem cap b p w z.1 = x - 2 * weight n (fun i => w (a.rows.size+i)) := by
+    exact (spec w).2.2.2.2.trans (by rw [h.value w hw])
+  have sat (w : Vec) : Sat cap b p w ↔ Sat cap a p w ∧
+      ∀ i, i < n → w (a.rows.size+i) = boolToInt (x.testBit (i+1)) := by
+    rw [← weighted_gate_iff n x fit (fun i => w (a.rows.size+i))]
+    constructor
+    · intro hw
+      refine ⟨old w hw, fun i hi => ?_, ?_⟩
+      · rw [← slot_value b p w (show a.rows.size+i < cap by omega)]
+        exact hw.2 _ ((rows _).2 (.inl (.inr ⟨i,hi,rfl⟩)))
+      · rw [← residual w (old w hw)]
+        exact hw.2 _ ((rows _).2 (.inr rfl))
+    · rintro ⟨hw,bits,unit⟩
+      refine ⟨hw.1, fun r hr => ?_⟩
+      rcases (rows r).1 hr with (hr|⟨i,hi,rfl⟩)|rfl
+      · rw [keep w r (ha.valid r hr)]
+        exact hw.2 r hr
+      · rw [slot_value b p w (show a.rows.size+i < cap by omega)]
+        exact bits i hi
+      · rwa [residual w hw]
+  refine ⟨⟨?_,extend_trace x ha size sat⟩,size,?_,?_⟩
+  · intro r hr
+    rcases (rows r).1 hr with (hr|⟨i,hi,rfl⟩)|rfl
+    · exact Nat.lt_of_lt_of_le (ha.valid r hr) le
+    · exact slot_lt b (by omega)
+    · exact lt
+  · intro r v hv
+    exact ⟨Nat.lt_of_lt_of_le hv.1 le,fun w hw =>
+      (keep w r hv.1).trans (hv.2 w (old w hw))⟩
+  · rintro (_|i) hi
+    · refine ⟨lt,fun w hw => ?_⟩
+      change mem cap b p w z.1 = _
+      have bit := hw.2 _ ((rows _).2 (.inr rfl))
+      rw [residual w (old w hw)] at bit ⊢
+      unfold IsBit at bit
+      simp only [boolToInt, Nat.testBit_zero, decide_eq_true_eq]
+      split <;> omega
+    · exact ⟨slot_lt b (show a.rows.size+i < cap by omega), fun w hw =>
+        (slot_value b p w (show a.rows.size+i < cap by omega)).trans
+          (((sat w).mp hw).2 i hi)⟩
+
+/-- A port relates the generated references to a pure value for every public
+input. It can only use wires proved correct on the current row prefix. -/
+structure Port where
+  R : Type
+  V : Type
+  rel : (Ref → Int → Prop) → R → V → Prop
+  mono : ∀ {f g : Ref → Int → Prop} {x y}, (∀ r v, f r v → g r v) → rel f x y → rel g x y
+
+abbrev pair (X Y : Port) : Port where
+  R := X.R × Y.R
+  V := X.V × Y.V
+  rel f x y := X.rel f x.1 y.1 ∧ Y.rel f x.2 y.2
+  mono h v := ⟨X.mono h v.1,Y.mono h v.2⟩
+
+abbrev bit : Port where
+  R := Ref
+  V := Bool
+  rel f r x := f r (boolToInt x)
+  mono h v := h _ _ v
+
+abbrev W := BitVec 32
+abbrev word : Port where
+  R := Nat → Ref
+  V := W
+  rel f r x := ∀ i, i < 32 → f (r i) (boolToInt (x.toNat.testBit i))
+  mono h v i hi := h _ _ (v i hi)
+
+abbrev many (X : Port) : Port where
+  R := Array X.R
+  V := Array X.V
+  rel f x y := x.size = y.size ∧ ∀ i (hi : i < x.size) (hj : i < y.size), X.rel f x[i] y[i]
+  mono h v := ⟨v.1,fun i hi hj => X.mono h (v.2 i hi hj)⟩
+
+abbrev regs := many word
+variable {X Y Z : Port} {m : Nat}
+
+structure Route (X Y : Port) where
+  refs : X.R → Y.R
+  vals : X.V → Y.V
+  ok : ∀ {cap p a x y}, X.rel (Known cap p a) x y →
+    Y.rel (Known cap p a) (refs x) (vals y)
+
+def here : Route X X := ⟨id,id,fun v => v⟩
+
+namespace Route
+
+def fst (r : Route X (pair Y Z)) : Route X Y :=
+  ⟨fun x => (r.refs x).1,fun y => (r.vals y).1,fun v => (r.ok v).1⟩
+def snd (r : Route X (pair Y Z)) : Route X Z :=
+  ⟨fun x => (r.refs x).2,fun y => (r.vals y).2,fun v => (r.ok v).2⟩
+def both (r : Route X Y) (s : Route X Z) : Route X (pair Y Z) :=
+  ⟨fun x => (r.refs x,s.refs x),fun y => (r.vals y,s.vals y),fun v => ⟨r.ok v,s.ok v⟩⟩
+
+def lit (b : Bool) : Route X bit where
+  refs _ := b.toNat
+  vals _ := b
+  ok := by
+    intro cap p a x y _
+    refine ⟨?_,fun w _ => ?_⟩
+    · change b.toNat < 770 + cap + a.ops.size
+      have := b.toNat_le
+      omega
+    · cases b
+      · exact evalCodeWire_zero 768 cap a p w
+      · exact evalCodeWire_one 768 cap a p w
+
+def atBit (r : Route X word) (i : Nat) : Route X bit :=
+  if hi : i < 32 then
+    ⟨fun x => r.refs x i, fun y => (r.vals y).toNat.testBit i,fun v => r.ok v i hi⟩
+  else lit false
+
+def constant (k : W) : Route X word :=
+  ⟨fun _ i => (k.toNat.testBit i).toNat,fun _ => k,
+    fun v i _ => (lit (X := X) (k.toNat.testBit i)).ok v⟩
+
+def nil : Route X (many Y) := ⟨fun _ => #[],fun _ => #[],fun _ => ⟨rfl,by simp⟩⟩
+
+def reg (r : Route X regs) (i : Nat) : Route X word where
+  refs x := (r.refs x)[i]?.getD (fun _ => 0)
+  vals y := (r.vals y)[i]?.getD 0
+  ok := by
+    intro cap p a x y v
+    obtain ⟨sz,h⟩ := r.ok v
+    by_cases hi : i < (r.refs x).size
+    · have hj := sz ▸ hi
+      rw [Array.getElem?_eq_getElem hi, Array.getElem?_eq_getElem hj]
+      exact h _ hi hj
+    · rw [Array.getElem?_eq_none (Nat.le_of_not_lt hi),
+        Array.getElem?_eq_none (show (r.vals y).size ≤ i by omega)]
+      intro j _
+      change Known cap p a 0 (boolToInt ((0 : Nat).testBit j))
+      rw [Nat.zero_testBit]
+      exact (lit (X := X) false).ok v
+
+def push (r : Route X (many Y)) (s : Route X Y) : Route X (many Y) where
+  refs x := (r.refs x).push (s.refs x)
+  vals y := (r.vals y).push (s.vals y)
+  ok := by
+    intro cap p a x y v
+    obtain ⟨sz,h⟩ := r.ok v
+    refine ⟨by simp [sz],fun i hi hj => ?_⟩
+    rw [Array.getElem_push,Array.getElem_push]
+    split <;> split
+    · exact h i _ _
+    · omega
+    · omega
+    · exact s.ok v
+
+end Route
+
+structure Block (n : Nat) (X Y : Port) where
+  run : Nat → X.R → Code → Y.R × Code
+  model : X.V → Y.V
+  sound : ∀ {cap p a x y}, Good cap p a → a.rows.size + n ≤ cap →
+    X.rel (Known cap p a) x y →
+    let z := run cap x a
+    Good cap p z.2 ∧ z.2.rows.size = a.rows.size + n ∧ Preserves cap p a z.2 ∧
+      Y.rel (Known cap p z.2) z.1 (model y)
+
+def Route.pure (r : Route X Y) : Block 0 X Y :=
+  ⟨fun _ x a => (r.refs x,a),r.vals,fun h _ v => ⟨h,rfl,fun _ _ hv => hv,r.ok v⟩⟩
+
+namespace Block
+def feed (f : Block n Y Z) (r : Route X Y) : Block n X Z :=
+  ⟨fun cap x => f.run cap (r.refs x),fun y => f.model (r.vals y),
+   fun h l v => f.sound h l (r.ok v)⟩
+
+def seq (f : Block n X Y) (g : Block m Y Z) : Block (n+m) X Z where
+  run cap x a := let z := f.run cap x a; g.run cap z.1 z.2
+  model y := g.model (f.model y)
+  sound := by
+    intro cap p a x y h l v
+    obtain ⟨b,sz,e,w⟩ := f.sound h (by omega) v
+    obtain ⟨c,sz',e',u⟩ := g.sound b (by omega) w
+    exact ⟨c,sz'.trans (by rw [sz,Nat.add_assoc]),fun i t k => e' i t (e i t k),u⟩
+
+def fork (f : Block n X Y) (g : Block m X Z) : Block (n+m) X (pair Y Z) where
+  run cap x a :=
+    let b := f.run cap x a
+    let c := g.run cap x b.2
+    ((b.1,c.1),c.2)
+  model y := (f.model y,g.model y)
+  sound := by
+    intro cap p a x y h l v
+    obtain ⟨b,sz,e,w⟩ := f.sound h (by omega) v
+    obtain ⟨c,sz',e',u⟩ := g.sound b (by omega) (X.mono e v)
+    exact ⟨c,sz'.trans (by rw [sz,Nat.add_assoc]),fun i t k => e' i t (e i t k),Y.mono e' w,u⟩
+
+def keep (f : Block n X Y) : Block n X (pair X Y) where
+  run cap x a := let z := f.run cap x a; ((x,z.1),z.2)
+  model y := (y,f.model y)
+  sound := by
+    intro cap p a x y h l v
+    obtain ⟨b,sz,e,w⟩ := f.sound h l v
+    exact ⟨b,sz,e,X.mono e v,w⟩
+
+def map (f : Block n X Y) (r : Route Y Z) : Block n X Z := f.seq r.pure
+
+def withModel (f : Block n X Y) (g : X.V → Y.V) (eq : ∀ y, f.model y = g y) :
+    Block n X Y where
+  run := f.run
+  model := g
+  sound := by
+    intro cap p a x y h l v
+    rw [← eq y]
+    exact f.sound h l v
+
+end Block
+
+private theorem eval_append (f : Nat → Int) (u v : Op) :
+    evalOpTerm f (u ++ v) = evalOpTerm f u + evalOpTerm f v := by
+  induction u with
+  | nil => simp [evalOpTerm]
+  | cons h t ih => simp [evalOpTerm, ih, Int.add_assoc]
+
+theorem Columns.add {u v : Nat → Op} {x y : Nat}
+    (hu : Columns cap p a n u x) (hv : Columns cap p a n v y) :
+    Columns cap p a n (fun i => u i ++ v i) (x+y) := by
+  constructor
+  · intro i hi t ht
+    rcases List.mem_append.mp ht with h|h
+    · exact hu.top i hi t h
+    · exact hv.top i hi t h
+  · intro w hw
+    simp only [eval_append, weight_add, hu.value w hw, hv.value w hw, Int.natCast_add]
+
+private theorem single {i : Ref} {x : Bool} (v : Known cap p a i (boolToInt x)) :
+    Columns cap p a 1 (fun _ => [(i,1)]) x.toNat := by
+  constructor
+  · intro j hj t ht
+    obtain rfl := List.mem_singleton.mp ht
+    exact v.1
+  · intro w hw
+    rw [weight_succ]
+    simp only [evalOpTerm,v.2 w hw]
+    cases x <;> rfl
+
+abbrev triple := pair bit (pair bit bit)
+def Route.three (x y z : Route X bit) : Route X triple := x.both (y.both z)
+
+def adder : Block 1 triple (pair bit bit) where
+  run cap x a :=
+    let z := gate cap 1 (fun _ => [(x.1,1),(x.2.1,1),(x.2.2,1)]) a
+    ((z.1 1,z.1 0),z.2)
+  model x := ((x.1 && x.2.1) || (x.1 && x.2.2) || (x.2.1 && x.2.2),
+    xor (xor x.1 x.2.1) x.2.2)
+  sound := by
+    rintro cap p a x ⟨u,v,w⟩ h l ⟨hu,hv,hw⟩
+    have eq (u v w : Bool) :
+        ((u && v) || (u && w) || (v && w), xor (xor u v) w) =
+        ((u.toNat+v.toNat+w.toNat).testBit 1,(u.toNat+v.toNat+w.toNat).testBit 0) := by
+      cases u <;> cases v <;> cases w <;> rfl
+    have lt : u.toNat+v.toNat+w.toNat < 2^(1+1) := by
+      have := u.toNat_le
+      have := v.toNat_le
+      have := w.toNat_le
+      omega
+    obtain ⟨g,sz,e,out⟩ := gate_spec h l (by decide) lt
+      (((single hu).add (single hv)).add (single hw))
+    rw [eq u v w]
+    exact ⟨g,sz,e,out 1 (by decide),out 0 (by decide)⟩
+
+/-- Build column operands independently of the number of carry bits. -/
+structure Terms (X : Port) (k : Nat) where
+  cols : X.R → Nat → Op
+  value : X.V → Nat
+  bound : ∀ y, value y < k * 2^32
+  ok : ∀ {cap p a x y n}, 32 ≤ n → X.rel (Known cap p a) x y →
+    Columns cap p a n (cols x) (value y)
+
+def Route.term (r : Route X word) : Terms X 1 where
+  cols x i := [((r.atBit i).refs x,1)]
+  value y := (r.vals y).toNat
+  bound y := (r.vals y).isLt
+  ok := by
+    intro cap p a x y n hn v
+    constructor
+    · intro i hi t ht
+      obtain rfl := List.mem_singleton.mp ht
+      exact ((r.atBit i).ok v).1
+    · intro w hw
+      have at_i (i : Nat) : evalOpTerm (mem cap a p w) [((r.atBit i).refs x,1)] =
+          boolToInt ((r.vals y).toNat.testBit i) := by
+        rw [evalOpTerm, ((r.atBit i).ok v).2 w hw, evalOpTerm, Int.one_mul, Int.add_zero]
+        unfold atBit
+        split
+        · rfl
+        · next h =>
+          rw [BitVec.testBit_toNat, BitVec.getLsbD_of_ge _ _ (Nat.le_of_not_lt h)]
+          rfl
+      simp only [at_i]
+      exact weight_bits _ _ (Nat.lt_of_lt_of_le (r.vals y).isLt (Nat.pow_le_pow_right (by decide) hn))
+
+def Terms.add (u : Terms X n) (v : Terms X m) : Terms X (n+m) where
+  cols x i := u.cols x i ++ v.cols x i
+  value y := u.value y + v.value y
+  bound y := by rw [Nat.add_mul]; exact Nat.add_lt_add (u.bound y) (v.bound y)
+  ok hn h := (u.ok hn h).add (v.ok hn h)
+
+def Terms.sum {k : Nat} (u : Terms X k) (n : Nat) (lo : 32 ≤ n)
+    (hi : k * 2^32 ≤ 2^(n+1)) : Block n X word where
+  run cap x a := gate cap n (u.cols x) a
+  model y := BitVec.ofNat 32 (u.value y)
+  sound := by
+    intro cap p a x y h l v
+    obtain ⟨g,sz,e,out⟩ := gate_spec h l (by omega) (Nat.lt_of_lt_of_le (u.bound y) hi) (u.ok lo v)
+    refine ⟨g,sz,e,fun i hi => ?_⟩
+    rw [BitVec.toNat_ofNat,Nat.testBit_mod_two_pow,decide_eq_true hi,Bool.true_and]
+    exact out i (by omega)
+
+def plus2 (x y : Route X word) : Block 32 X word :=
+  ((x.term.add y.term).sum 32 (by decide) (by decide)).withModel
+    (fun v => x.vals v + y.vals v) (by
+      intro v
+      simp only [Terms.sum,Terms.add,Route.term,BitVec.ofNat_add,BitVec.ofNat_toNat,
+        BitVec.setWidth_eq])
+
+def plus3 (x y z : Route X word) : Block 33 X word :=
+  (((x.term.add y.term).add z.term).sum 33 (by decide) (by decide)).withModel
+    (fun v => x.vals v + y.vals v + z.vals v) (by
+      intro v
+      simp only [Terms.sum,Terms.add,Route.term,BitVec.ofNat_add,BitVec.ofNat_toNat,
+        BitVec.setWidth_eq])
+
+end Spliff.Circuits.Compact

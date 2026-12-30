@@ -182,7 +182,7 @@ def xorWord : Fragment 32 two w32 :=
       | succ i ih =>
         change ((tabulate f i).model (x,y)).push (xor (xor (x.toNat.testBit i)
           (y.toNat.testBit i)) false) = _
-        rw [ih, pack, BitVec.toNat_xor, Nat.testBit_xor, Bool.xor_false]
+        rw [ih, pack_succ, BitVec.toNat_xor, Nat.testBit_xor, Bool.xor_false]
     exact (eq 32).trans (pack_word _))
 
 def xorRot (k : Nat) := xorWord.map (rotate k)
@@ -291,7 +291,7 @@ theorem feedForward_model (v : Array W) : feedForward.model v =
       Array.ofFn fun i : Fin k => read v i ^^^ read v (8+i.val) := by
     induction k with
     | zero => exact Array.ofFn_zero.symm
-    | succ k ih => rw [iterate, ih, Array.ofFn_succ (n := k)]; rfl
+    | succ k ih => rw [iterate_succ, ih, Array.ofFn_succ (n := k)]; rfl
   exact eq 8
 
 def compression : Fragment 18176 regs regs :=
@@ -415,7 +415,7 @@ private theorem same_load (p q : Nat → Bool) (n : Nat) :
 
 private theorem Same.publish (h : Same a b) (r : Word) :
     Same (publish a r) (publish b r) :=
-  ⟨h.count, by simp only [Circuits.publish,h.read,h.code], h.ids⟩
+  ⟨h.count, by simp only [Circuits.publish,Machine.withOutputs,h.read,h.code], h.ids⟩
 
 variable {n m : Nat} {X Y Z : Port}
 
@@ -458,6 +458,7 @@ private theorem stable_loop {f : Nat → Fragment n X X} (k : Nat) (h : ∀ i, S
   | zero => exact fun h _ => ⟨rfl,h⟩
   | succ k ih =>
     intro p q a b hab x
+    rw [loop_run_succ,loop_run_succ]
     exact stable_seq ih (h k) hab x
 
 private theorem stable_scan (init : Route X Y) {step : Nat → Fragment n (pair X Y) Y}
@@ -603,5 +604,162 @@ theorem blake3_descriptor_kat :
       (witnessOfDag a.dag blake3KatInput) = true := by
   rw [← blake3_reference_kat]
   exact blake3_complete blake3KatInput
+
+end Spliff.Circuits
+
+namespace Spliff.Circuits.Compact
+open Fragment (iterate iterate_succ)
+
+def Route.write {X : Port} (v : Route X regs) (i : Nat) (w : Route X word) : Route X regs where
+  refs x := (v.refs x).setIfInBounds i (w.refs x)
+  vals y := (v.vals y).setIfInBounds i (w.vals y)
+  ok := by
+    intro cap p a x y z
+    obtain ⟨sz,h⟩ := v.ok z
+    refine ⟨by simp only [Array.size_setIfInBounds,sz],fun j hj hk => ?_⟩
+    simp only [Array.size_setIfInBounds] at hj hk
+    rw [Array.getElem_setIfInBounds hj,Array.getElem_setIfInBounds hk]
+    split
+    · exact w.ok z
+    · exact h j hj hk
+
+namespace Blake
+
+abbrev two := pair word word
+abbrev quad := pair two two
+abbrev halfIn := pair quad word
+abbrev state := pair regs regs
+
+def xorRot (k : Nat) : Block 32 two word :=
+  let x := here (X := two)
+  lanes (fun i =>
+    let j := (i+k)%32
+    (adder.feed ((x.fst.atBit j).three (x.snd.atBit j) (Route.lit false))).map here.snd)
+    (fun p => (p.1 ^^^ p.2).rotateRight k) (by
+      intro y i hi
+      simp only [Block.map,Block.seq,Route.pure,Route.snd,Block.feed,adder,Route.three,
+        Route.both,Route.lit,Route.atBit_val,Route.fst,x,here,id,Bool.xor_false,
+        BitVec.testBit_toNat,rotated _ _ _ hi,BitVec.getLsbD_xor])
+
+/-- Each half of G spends 33 slots on the three-word sum and 32 each on
+the two XORs and the other addition. -/
+def half (r t : Nat) : Block 129 halfIn quad :=
+  let p := here (X := halfIn)
+  let a := plus3 p.fst.fst.fst p.fst.fst.snd p.snd
+  let d := (xorRot r).feed (here.fst.fst.snd.snd.both here.snd : Route (pair halfIn word) two)
+  let ad := a.keep.seq d.keep
+  let z := here (X := pair (pair halfIn word) word)
+  let c := plus2 z.fst.fst.fst.snd.fst z.snd
+  let adc := ad.seq c.keep
+  let y := here (X := pair (pair (pair halfIn word) word) word)
+  let b := (xorRot t).feed (y.fst.fst.fst.fst.fst.snd.both y.snd)
+  (adc.seq b.keep).map ((here.fst.fst.fst.snd.both here.snd).both
+    (here.fst.snd.both here.fst.fst.snd))
+
+def g : Block 258 (pair quad two) quad :=
+  let first := (half 16 12).feed (here.fst.both here.snd.fst : Route (pair quad two) halfIn)
+  first.keep.seq ((half 8 7).feed (here.snd.both here.fst.snd.snd))
+
+theorem g_model (a b c d x y : W) :
+    g.model (((a,b),(c,d)), (x,y)) = Blake3.g a b c d x y := rfl
+
+def mix (i : Nat) : Block 258 state state :=
+  let (a,b,c,d) := Blake3.lanes i
+  let v := (here (X := state)).fst.reg
+  let m := (here (X := state)).snd.reg
+  let args := ((v a).both (v b)).both ((v c).both (v d))
+  let f := g.feed (args.both ((m (2*i)).both (m (2*i+1))))
+  let z := here (X := pair state quad)
+  let ab := (z.fst.fst.write a z.snd.fst.fst).write b z.snd.fst.snd
+  let cd := (ab.write c z.snd.snd.fst).write d z.snd.snd.snd
+  f.keep.map (cd.both z.fst.snd)
+
+theorem mix_model (i : Nat) (s : Blake3.State) : (mix i).model s = Blake3.mix i s := by
+  dsimp only [mix,Block.keep,Block.map,Block.feed,Block.seq,Route.pure,
+    here,Route.fst,Route.snd,Route.both,Route.reg,Route.write,id]
+  rw [g_model]
+  rfl
+
+def round : Block 2064 state state :=
+  (Block.loop mix 8).keep.map
+    (here.snd.fst.both (Route.collect 16 fun i => here.fst.snd.reg (Blake3.perm i)))
+
+theorem round_model (s : Blake3.State) : round.model s = Blake3.round s := by
+  have h : (fun i => (mix i).model) = Blake3.mix := funext fun i => funext (mix_model i)
+  dsimp only [round,Block.loop,Block.keep,Block.map,Block.seq,Route.pure,
+    here,Route.fst,Route.snd,Route.both,id]
+  rw [h]
+  rfl
+
+def init : Route regs state :=
+  let v := Route.collect 16 fun i => if i < 8 then (here (X := regs)).reg i
+    else Route.constant (Blake3.read Blake3.params (i-8))
+  v.both (Route.collect 16 fun i => here.reg (8+i))
+
+theorem init_model (x : Array W) : init.vals x = Blake3.initial x := by
+  unfold init Blake3.initial
+  simp only [Route.both,Route.collect]
+  refine congrArg (fun a => (Array.ofFn a,_)) ?_
+  funext i
+  split <;> rfl
+
+def finish : Block 256 regs regs :=
+  let step (i : Nat) : Block 32 state state :=
+    let v := (here (X := state)).fst.reg
+    ((xorRot 0).feed ((v i).both (v (8+i)))).keep.map
+      (here.fst.fst.both (here.fst.snd.push here.snd))
+  ((Block.loop step 8).feed (here.both Route.nil)).map here.snd
+
+theorem finish_model (v : Array W) : finish.model v =
+    Array.ofFn fun i : Fin 8 => Blake3.read v i ^^^ Blake3.read v (8+i.val) := by
+  let f (i : Nat) (s : Blake3.State) :=
+    (s.1,s.2.push (Blake3.read s.1 i ^^^ Blake3.read s.1 (8+i)))
+  have eq (k : Nat) : iterate f (v,#[]) k =
+      (v,Array.ofFn fun i : Fin k => Blake3.read v i ^^^ Blake3.read v (8+i.val)) := by
+    induction k with
+    | zero => rw [Array.ofFn_zero]; rfl
+    | succ k ih => rw [iterate_succ,ih,Array.ofFn_succ (n := k)]; rfl
+  have xor_eq (x : two.V) : (xorRot 0).model x = x.1 ^^^ x.2 := by
+    change (x.1 ^^^ x.2).rotateRight 0 = _
+    apply BitVec.eq_of_getLsbD_eq
+    intro i hi
+    rw [rotated _ _ _ hi,Nat.add_zero,Nat.mod_eq_of_lt hi]
+  dsimp only [finish,Block.map,Block.seq,Block.keep,Block.feed,Block.loop,Route.pure,
+    Route.both,Route.fst,Route.snd,Route.push,Route.nil,here,id,Route.reg]
+  simp only [xor_eq]
+  exact congrArg Prod.snd (eq 8)
+
+def body : Block 14704 regs regs :=
+  ((Block.loop (fun _ => round) 7).feed init).map here.fst |>.seq finish
+
+theorem body_model (words : Array W) : body.model words = Blake3.compress words := by
+  have h : round.model = Blake3.round := funext round_model
+  dsimp only [body,Block.loop,Block.feed,Block.map,Block.seq,Route.pure,Route.fst,here,id]
+  rw [h,init_model,finish_model]
+  rfl
+
+end Blake
+end Spliff.Circuits.Compact
+
+namespace Spliff.Circuits
+
+def blake3CompactBody : Compact.Block 14704 Compact.regs Compact.regs :=
+  Compact.Blake.body.withModel Blake3.compress Compact.Blake.body_model
+
+def blake3CompactCone := Compact.descriptor "blake3-compact" blake3CompactBody
+
+theorem blake3Compact_certified (p : Compact.Public) :
+    Compact.Certified blake3CompactCone p (blake3Reference p) := by
+  apply Compact.certified "blake3-compact" blake3CompactBody
+  exact Array.size_ofFn
+
+theorem blake3Compact_size : blake3CompactCone.n = 15472 ∧
+    blake3CompactCone.rows.length = 15472 :=
+  ⟨rfl,(blake3Compact_certified (fun _ => false)).1⟩
+
+theorem blake3Compact_kat :
+    Compact.Certified blake3CompactCone blake3KatInput blake3KatHash := by
+  rw [← blake3_reference_kat]
+  exact blake3Compact_certified _
 
 end Spliff.Circuits

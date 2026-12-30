@@ -304,13 +304,19 @@ def map (f : Fragment n X Y) (r : Route Y Z) : Fragment n X Z := f.seq r.pure
 def keep (f : Fragment n X Y) : Fragment n X (pair X Y) := f.fork here.pure |>.map
   (here.snd.both here.fst)
 
-private def loopAux (f : Nat → Fragment n X X) : (k : Nat) → Fragment (n*k) X X
-  | 0 => here.pure
-  | k+1 => (loopAux f k).seq (f k)
+private def loopAux (f : Nat → Fragment n X X) (k : Nat) : Fragment (n*k) X X :=
+  Nat.dfold k (α := fun i _ => Fragment (n*i) X X) (fun i _ acc => acc.seq (f i)) here.pure
 
-def iterate {α : Type} (step : Nat → α → α) (x : α) : Nat → α
-  | 0 => x
-  | i+1 => step i (iterate step x i)
+private theorem loopAux_succ (f : Nat → Fragment n X X) (k : Nat) :
+    loopAux f (k+1) = (loopAux f k).seq (f k) := by
+  unfold loopAux
+  rw [Nat.dfold_succ]
+
+def iterate {α : Type} (step : Nat → α → α) (x : α) (n : Nat) : α :=
+  n.fold (fun i _ => step i) x
+
+theorem iterate_succ {α : Type} (step : Nat → α → α) (x : α) (i : Nat) :
+    iterate step x (i+1) = step i (iterate step x i) := rfl
 
 def loop (f : Nat → Fragment n X X) (k : Nat) : Fragment (n*k) X X :=
   { loopAux f k with
@@ -322,10 +328,17 @@ def loop (f : Nat → Fragment n X X) (k : Nat) : Fragment (n*k) X X :=
         clear l
         induction k with
         | zero => rfl
-        | succ i ih => rw [iterate,ih]; rfl
+        | succ i ih => rw [iterate_succ,ih,loopAux_succ]; rfl
       dsimp only
       rw [eq]
       exact (loopAux f k).sound a x y ⟨h,l⟩ v }
+
+theorem loop_run_succ (f : Nat → Fragment n X X) (k : Nat) (x : X.R) (a : Machine s) :
+    (loop f (k+1)).run x a = ((loop f k).seq (f k)).run x a := by
+  change (loopAux f (k+1)).run x a = _
+  rw [loopAux_succ]
+  rfl
+
 end Fragment
 
 private theorem grows {a b : Machine s}
@@ -553,9 +566,10 @@ def simonRound (i : Nat) : Fragment 128 twoWords twoWords :=
 def simonBody : Fragment 8704 bank wordP :=
   ((loop simonRound 68).feed ((here.word 0).both (here.word 1))).map (here.fst.append here.snd)
 
-def pack (f : Nat → Bool) : Nat → Bits
-  | 0 => ⟨0,0⟩
-  | n+1 => (pack f n).push (f n)
+def pack (f : Nat → Bool) (n : Nat) : Bits :=
+  iterate (fun i b => b.push (f i)) ⟨0,0⟩ n
+
+theorem pack_succ (f : Nat → Bool) (n : Nat) : pack f (n+1) = (pack f n).push (f n) := rfl
 
 def inputBank (s : Shape) (width count : Nat) : Array Bits :=
   Array.ofFn fun i : Fin count => pack (fun j => s.sample (width*i.val+j)) width
@@ -569,7 +583,7 @@ theorem pack_spec (f : Nat → Bool) (n : Nat) :
   induction n with
   | zero => exact ⟨rfl,fun i _ => Nat.zero_testBit i,by simp⟩
   | succ n ih =>
-    rw [pack]
+    rw [pack_succ]
     refine ⟨by simp [Bits.push,ih.1],ih.2.1.push _,?_⟩
     intro i hi
     by_cases lt : i < n
@@ -580,9 +594,9 @@ theorem pack_spec (f : Nat → Bool) (n : Nat) :
 
 /-- Physical refs 0 and 1 are reserved for the two literals. The public
 input path saves cells without allocating slots. -/
-def loadFrom (init : Machine s) (tied : Bool) : Nat → Machine s
-  | 0 => (literal true (literal false init).2).2
-  | i+1 => ((if tied then input else publicBit i) (loadFrom init tied i)).2
+def loadFrom (init : Machine s) (tied : Bool) (n : Nat) : Machine s :=
+  iterate (fun i a => ((if tied then input else publicBit i) a).2)
+    (literal true (literal false init).2).2 n
 
 abbrev loadInputs (s : Shape) := loadFrom (start s)
 
@@ -672,14 +686,18 @@ private theorem inputBank_rel (a : Machine s) (width count : Nat)
   rw [Nat.mul_succ] at le
   omega
 
+/-- Collect the IDs while reading the old machine, then update it once. -/
+@[noinline] def Machine.withOutputs (a : Machine s) (ids : Array Nat) : Machine s :=
+  {a with code := {a.code with outputs := ids}}
+
 def publish (a : Machine s) (out : Word) : Machine s :=
-  {a with code := {a.code with outputs := out.map fun r => (a.read r).id}}
+  a.withOutputs (out.map fun r => (a.read r).id)
 
 private theorem publish_inv {a : Machine s} (h : CodeInvariant a) (out : Word) :
     CodeInvariant (publish a out) := by
   refine ⟨h.1,h.2.1,h.2.2.1,?_,h.2.2.2.2⟩
   intro o ho
-  simp only [publish,Array.toList_map,List.mem_map] at ho
+  simp only [publish,Machine.withOutputs,Array.toList_map,List.mem_map] at ho
   obtain ⟨r,_,rfl⟩ := ho
   exact (read_code_sound h r).1
 
@@ -1031,5 +1049,369 @@ theorem simon128_plain_iff (w : Vec) (out : Nat → Bool) :
     Pinned (simonRun plain) w out (unpack cipher 64) 128 :=
   kat_iff_pinned (simonProgram_certified plain) (Nat.zero_le _) "simon"
     simon128_kat_true w out
+
+end Spliff.Circuits
+
+namespace Spliff.Circuits.Compact
+open PositiveConeGram.TopLevel PositiveConeGram.SchwartzZippel
+open Fragment (iterate iterate_succ)
+variable {n : Nat} {X : Port}
+
+def Block.loop (f : Nat → Block n X X) (k : Nat) : Block (n*k) X X where
+  run cap x a := (List.range k).foldl (fun z i => (f i).run cap z.1 z.2) (x,a)
+  model x := iterate (fun i => (f i).model) x k
+  sound := by
+    intro cap p a x y h l v
+    induction k with
+    | zero => exact ⟨h,rfl,fun _ _ hv => hv,v⟩
+    | succ k ih =>
+      rw [Nat.mul_succ] at l
+      obtain ⟨b,sz,e,w⟩ := ih (by omega)
+      obtain ⟨c,sz',e',u⟩ := (f k).sound b (by omega) w
+      simp only [List.range_succ, List.foldl_append, List.foldl_cons,List.foldl_nil,iterate_succ]
+      exact ⟨c,sz'.trans (by rw [sz,Nat.mul_succ,Nat.add_assoc]),fun i t d => e' i t (e i t d),u⟩
+
+private def packLanes (body : Block n X (many bit)) (op : X.V → W)
+    (eq : ∀ y, body.model y = Array.ofFn fun i : Fin 32 => (op y).toNat.testBit i) :
+    Block n X word where
+  run cap x a :=
+    let z := body.run cap x a
+    let bits := z.1
+    (fun i => bits[i]?.getD 0,z.2)
+  model := op
+  sound := by
+    intro cap p a x y h l v
+    obtain ⟨g,sz,e,len,out⟩ := body.sound h l v
+    refine ⟨g,sz,e,fun i hi => ?_⟩
+    rw [eq y] at len out
+    rw [Array.size_ofFn] at len
+    have hx : i < (body.run cap x a).1.size := by omega
+    have bit := out i hx (by rwa [Array.size_ofFn])
+    rw [Array.getElem_ofFn] at bit
+    dsimp only
+    rw [Array.getElem?_eq_getElem hx]
+    exact bit
+
+/-- Form a word from independent bit lanes. Rotations can be folded into the
+lane indices, with no materialized permutation. -/
+def lanes (f : Nat → Block n X bit) (op : X.V → W)
+    (agree : ∀ y i, i < 32 → (f i).model y = (op y).toNat.testBit i) :
+    Block (n*32) X word :=
+  let step (i : Nat) : Block n (pair X (many bit)) (pair X (many bit)) :=
+    ((f i).feed here.fst).keep.map (here.fst.fst.both (here.fst.snd.push here.snd))
+  let body := ((Block.loop step 32).feed (here.both Route.nil)).map here.snd
+  packLanes body op (by
+      intro y
+      have eq (k : Nat) : iterate (fun i => (step i).model) (y,#[]) k =
+          (y,Array.ofFn fun i : Fin k => (f i).model y) := by
+        induction k with
+        | zero => rw [Array.ofFn_zero]; rfl
+        | succ k ih => rw [iterate_succ,ih,Array.ofFn_succ (n := k)]; rfl
+      dsimp only [body,Block.map,Block.seq,Route.pure,Route.snd,Block.feed,Block.loop,
+        Route.both,here,Route.nil,id]
+      rw [eq]
+      exact congrArg Array.ofFn (funext fun i => agree y i i.isLt))
+
+def Route.collect (k : Nat) (f : Nat → Route X word) : Route X regs where
+  refs x := Array.ofFn fun i : Fin k => (f i).refs x
+  vals y := Array.ofFn fun i : Fin k => (f i).vals y
+  ok := by
+    intro cap p a x y v
+    refine ⟨by simp,fun i hi hj => ?_⟩
+    simp only [Array.getElem_ofFn]
+    exact (f i).ok v
+
+def inputs : Array word.R :=
+  Array.ofFn fun i : Fin 24 => fun j => slot (32*i.val+j)
+
+def decode (p : Public) : Array W :=
+  Array.ofFn fun i : Fin 24 => BitVec.ofNat 32 (pack (fun j => p (32*i.val+j)) 32).data
+
+def startCode : Code := {rows := Array.ofFn fun i : Fin 768 => slot i}
+
+theorem initial_good (p : Public) {cap : Nat} (h : 768 ≤ cap) : Good cap p startCode := by
+  have row (r : Nat) (hr : r ∈ startCode.rows.toList) : ∃ i, i < 768 ∧ slot i = r := by
+    simp only [startCode,Array.toList_ofFn,List.mem_ofFn] at hr
+    obtain ⟨i,hi⟩ := hr
+    exact ⟨i,i.isLt,hi⟩
+  constructor
+  · intro r hr
+    obtain ⟨i,hi,rfl⟩ := row _ hr
+    change 770+i < 770+cap+0
+    omega
+  · refine ⟨fun i => boolToInt (p i),fun i _ => ?_,fun w => ?_⟩
+    · cases p i <;> simp [IsBit,boolToInt]
+    · rw [show startCode.rows.size = 768 by simp [startCode]]
+      refine ⟨fun hw => hw.1,fun hw => ⟨hw,?_⟩⟩
+      intro r hr
+      obtain ⟨i,hi,rfl⟩ := row _ hr
+      rw [show mem cap startCode p w (slot i) = w i from
+        evalCodeWire_slot 768 cap startCode p w i (by omega),hw _ hi]
+      cases p i <;> simp [IsBit,boolToInt]
+
+theorem initial_inputs (p : Public) {cap : Nat} (h : 768 ≤ cap) :
+    regs.rel (Known cap p startCode) inputs (decode p) := by
+  refine ⟨by simp [inputs,decode],fun i hi hj j hj' => ?_⟩
+  unfold inputs at hi ⊢
+  have left := Array.getElem_ofFn (α := word.R)
+    (f := fun k : Fin 24 => fun j => slot (32*k.val+j)) (i := i) hi
+  rw [left]
+  simp only [decode,Array.getElem_ofFn,BitVec.toNat_ofNat,
+    Nat.testBit_mod_two_pow,decide_eq_true hj',Bool.true_and]
+  simp only [Array.size_ofFn] at hi
+  have lt : 32*i+j < 768 := by omega
+  rw [(pack_spec _ 32).2.2 _ hj']
+  refine ⟨?_,fun w hw => ?_⟩
+  · change 770+(32*i+j) < 770+cap+0
+    omega
+  · exact (evalCodeWire_slot 768 cap startCode p w _ (show 32*i+j < cap by omega)).trans (hw.1 _ lt)
+
+def descriptor (key : String) (f : Block n regs regs) : ConeDesc :=
+  let z := f.run (768+n) inputs startCode
+  let out := Array.ofFn fun i : Fin 256 => (z.1[i.val/32]?.getD (fun _ => 0)) (i.val%32)
+  ⟨key,768+n,768,768,z.2.rows.toList,out.toList,z.2.ops.toList⟩
+
+/-- For every public input the same descriptor has exactly one acceptable
+trace on the committed prefix. Its 256 outputs agree with the word model. -/
+def Certified (d : ConeDesc) (p : Public) (expected : Array Nat) : Prop :=
+  d.rows.length = d.n ∧ d.outputs.length = 256 ∧
+  ∃ trace : Vec, (∀ i, i < d.n → IsBit (trace i)) ∧
+    ∀ out w, evalCone d p out w = true ↔
+      (∀ i, i < d.n → w i = trace i) ∧ ∀ j, j < 256 → out j = unpack expected 32 j
+
+private theorem output_get (key : String) (f : Block n regs regs) (j : Nat) (hj : j < 256) :
+    (descriptor key f).outputs.getD j 0 =
+      ((f.run (768+n) inputs startCode).1[j/32]?.getD (fun _ => 0)) (j%32) := by
+  simp only [descriptor,List.getD_eq_getElem?_getD,Array.getElem?_toList,
+    Array.getElem?_ofFn,hj,↓reduceDIte,Option.getD_some]
+
+theorem certified (key : String) (f : Block n regs regs) (p : Public)
+    (len : (f.model (decode p)).size = 8) :
+    Certified (descriptor key f) p ((f.model (decode p)).map BitVec.toNat) := by
+  let cap := 768+n
+  let z := f.run cap inputs startCode
+  let d := descriptor key f
+  have bound : 768 ≤ cap := by unfold cap; omega
+  obtain ⟨g,sz,_,size,live⟩ := f.sound (initial_good p bound)
+    (by simp [startCode,cap]) (initial_inputs p bound)
+  have rows : z.2.rows.size = cap := sz.trans (by simp [startCode,cap])
+  have count : d.rows.length = d.n := Array.length_toList.trans rows
+  have width : d.outputs.length = 256 := by simp only [d,descriptor,Array.length_toList, Array.size_ofFn]
+  obtain ⟨t,bits,sat⟩ := g.exactTrace
+  rw [rows] at sat bits
+  refine ⟨count,width,t,bits,fun out w => ?_⟩
+  change evalCone d p out w = true ↔ (∀ i, i < cap → w i = t i) ∧ _
+  rw [← sat w]
+  have output (hw : Sat cap z.2 p w) (j : Nat) (hj : j < 256) :
+      d.evalWire p w (d.outputs.getD j 0) =
+        boolToInt (unpack ((f.model (decode p)).map BitVec.toNat) 32 j) := by
+    have hy : j/32 < (f.model (decode p)).size := by omega
+    have hx : j/32 < z.1.size := by rw [size]; exact hy
+    have eq := (live _ hx hy (j%32) (by omega)).2 w hw
+    have wire : d.outputs.getD j 0 = (z.1[j/32]?.getD (fun _ => 0)) (j%32) :=
+      output_get key f j hj
+    rw [wire,Array.getElem?_eq_getElem hx]
+    simp only [Option.getD_some,unpack,Array.getElem?_map,Array.getElem?_eq_getElem hy,Option.map_some]
+    exact eq
+  simp only [evalCone,Bool.and_eq_true,decide_eq_true_eq,List.all_eq_true,
+    List.mem_range,count,width]
+  constructor
+  · rintro ⟨⟨⟨_,hr⟩,ht⟩,ho⟩
+    have hw : Sat cap z.2 p w := ⟨ht,hr⟩
+    refine ⟨hw,fun j hj => ?_⟩
+    have eq := (ho j hj).symm.trans (output hw j hj)
+    exact (show ∀ a b, boolToInt a = boolToInt b → a = b by
+      intro a b; cases a <;> cases b <;> decide) _ _ eq
+  · rintro ⟨hw,ho⟩
+    exact ⟨⟨⟨trivial,hw.2⟩,hw.1⟩,fun j hj => (output hw j hj).trans (by rw [ho j hj])⟩
+
+theorem Route.atBit_val (r : Route X word) (y : X.V) (i : Nat) :
+    (r.atBit i).vals y = (r.vals y).toNat.testBit i := by
+  unfold atBit
+  split
+  · rfl
+  · next h =>
+    rw [BitVec.testBit_toNat,BitVec.getLsbD_of_ge _ _ (Nat.le_of_not_lt h)]
+    rfl
+
+theorem rotated (x : W) (k i : Nat) (hi : i < 32) :
+    (x.rotateRight k).getLsbD i = x.getLsbD ((i+k)%32) := by
+  rw [BitVec.getLsbD_rotateRight]
+  split
+  · congr 1; omega
+  · rw [decide_eq_true hi,Bool.true_and]
+    congr 1; omega
+
+namespace Sha
+
+def sigma (u v r : Nat) (shift : Bool) (x : W) : W :=
+  x.rotateRight u ^^^ x.rotateRight v ^^^ (if shift then x >>> r else x.rotateRight r)
+
+def ch (e f g : W) := (e &&& f) ^^^ ((~~~e) &&& g)
+def maj (a b c : W) := (a &&& b) ||| (a &&& c) ||| (b &&& c)
+def read (v : Array W) (i : Nat) := v[i]?.getD 0
+
+def expand (i : Nat) (w : Array W) : Array W :=
+  w.push (read w (i+8) + sigma 7 18 3 true (read w (i+9)) +
+    read w (i+17) + sigma 17 19 10 true (read w (i+22)))
+
+def round (i : Nat) (s : Array W × Array W) : Array W × Array W :=
+  let v := read s.2
+  let t := v 7 + sigma 6 11 25 false (v 4) + ch (v 4) (v 5) (v 6) +
+    BitVec.ofNat 32 (rc[i]?.getD 0) + read s.1 (i+8)
+  let u := sigma 2 13 22 false (v 0) + maj (v 0) (v 1) (v 2)
+  (s.1, #[t+u,v 0,v 1,v 2,v 3+t,v 4,v 5,v 6])
+
+def compress (input : Array W) : Array W :=
+  let w := iterate expand input 48
+  let v := (iterate round (w,input) 64).2
+  Array.ofFn fun i : Fin 8 => read v i + read input i
+
+def sigmaBlock (u v r : Nat) (shift : Bool) (x : Route X word) : Block 32 X word :=
+  lanes (fun i =>
+    let z := x.atBit (if shift then r+i else (i+r)%32)
+    (adder.feed ((x.atBit ((i+u)%32)).three (x.atBit ((i+v)%32)) z)).map here.snd)
+    (fun y => sigma u v r shift (x.vals y)) (by
+      intro y i hi
+      dsimp only [Block.map,Block.seq,Route.pure,Route.snd,here,Block.feed,adder,
+        Route.three,Route.both,id]
+      cases shift <;> simp only [sigma,Route.atBit_val,BitVec.testBit_toNat,
+        BitVec.getLsbD_xor,rotated _ _ _ hi,BitVec.getLsbD_ushiftRight,↓reduceIte,Bool.false_eq_true])
+
+def majority (a b c : Route X word) : Block 32 X word :=
+  lanes (fun i => (adder.feed ((a.atBit i).three (b.atBit i) (c.atBit i))).map here.fst)
+    (fun y => maj (a.vals y) (b.vals y) (c.vals y)) (by
+      intro y i _
+      simp only [Block.map,Block.seq,Route.pure,Route.fst,here,Block.feed,adder,
+        Route.three,Route.both,id,maj,Route.atBit_val,BitVec.testBit_toNat,
+        BitVec.getLsbD_or,BitVec.getLsbD_and])
+
+private theorem choice_vote (e f g : Bool) :
+    let vote := xor (xor e f) true
+    ((f && g) || (f && vote) || (g && vote)) = xor (e && f) (!e && g) := by
+  cases e <;> cases f <;> cases g <;> rfl
+
+/-- Equal alternatives determine the majority. When they differ, the third
+vote is XNOR(e,f), which selects f if e is set and g otherwise. -/
+def choice (e f g : Route X word) : Block 64 X word :=
+  lanes (fun i =>
+    let eq := (adder.feed ((e.atBit i).three (f.atBit i) (Route.lit true))).map here.snd
+    let fg := ((f.atBit i).both (g.atBit i)).pure
+    ((fg.fork eq).seq (adder.feed (here.fst.fst.three here.fst.snd here.snd))).map here.fst)
+    (fun y => ch (e.vals y) (f.vals y) (g.vals y)) (by
+      intro y i hi
+      dsimp only [Block.map,Block.seq,Block.fork,Route.pure,Route.fst,Route.snd,here,
+        Block.feed,adder,Route.three,Route.both,Route.lit,id]
+      simp only [ch,Route.atBit_val,BitVec.testBit_toNat,
+        BitVec.getLsbD_xor,BitVec.getLsbD_and,BitVec.getLsbD_not,decide_eq_true hi,Bool.true_and]
+      exact choice_vote _ _ _)
+
+def schedule (i : Nat) : Block 97 regs regs :=
+  let w := (here (X := regs)).reg
+  let s := sigmaBlock 7 18 3 true (w (i+9))
+  let t := sigmaBlock 17 19 10 true (w (i+22))
+  let z := here (X := pair regs (pair word word))
+  let terms := ((((z.fst.reg (i+8)).term.add z.snd.fst.term).add
+    (z.fst.reg (i+17)).term).add z.snd.snd.term)
+  let next := (s.fork t).keep.seq (terms.sum 33 (by decide) (by decide))
+  next.keep.map (here.fst.push here.snd)
+
+theorem schedule_model (i : Nat) (w : Array W) : (schedule i).model w = expand i w := by
+  simp only [schedule,expand,read,Block.map,Block.keep,Block.seq,Block.fork,Route.pure,
+    Route.push,Route.fst,Route.snd,here,Route.reg,id,Terms.sum,Terms.add,Route.term,
+    BitVec.ofNat_add,BitVec.ofNat_toNat,BitVec.setWidth_eq]
+  rfl
+
+abbrev state := pair regs regs
+abbrev pairW := pair word word
+
+/-- Share the five terms of T1 across two sums. T1 need never be
+decomposed on its own. Each branch fits in 35 bits including overflow. -/
+def step (i : Nat) : Block 228 state state :=
+  let v := (here (X := state)).snd.reg
+  let s := (sigmaBlock 6 11 25 false (v 4)).fork (choice (v 4) (v 5) (v 6))
+  let t := (sigmaBlock 2 13 22 false (v 0)).fork (majority (v 0) (v 1) (v 2))
+  let z := here (X := pair state (pair pairW pairW))
+  let k := Route.constant (X := pair state (pair pairW pairW)) (BitVec.ofNat 32 (rc[i]?.getD 0))
+  let common := (((((z.fst.snd.reg 7).term.add z.snd.fst.fst.term).add
+    z.snd.fst.snd.term).add k.term).add (z.fst.fst.reg (i+8)).term)
+  let a := (common.add (z.snd.snd.fst.term.add z.snd.snd.snd.term)).sum 34 (by decide) (by decide)
+  let e := ((z.fst.snd.reg 3).term.add common).sum 34 (by decide) (by decide)
+  let next := (s.fork t).keep.seq (a.fork e)
+  let y := here (X := pair state pairW)
+  let r := y.fst.snd.reg
+  let front := (((Route.nil.push y.snd.fst).push (r 0)).push (r 1)).push (r 2)
+  let out := (((front.push y.snd.snd).push (r 4)).push (r 5)).push (r 6)
+  next.keep.map (y.fst.fst.both out)
+
+theorem step_model (i : Nat) (s : Array W × Array W) : (step i).model s = round i s := by
+  simp only [step,round,read,Block.map,Block.keep,Block.seq,Block.fork,Route.pure,Route.both,
+    Route.nil,Route.push,Route.fst,Route.snd,here,Route.reg,Route.constant,id,
+    Terms.sum,Terms.add,Route.term,BitVec.ofNat_add,BitVec.ofNat_toNat,BitVec.setWidth_eq]
+  rfl
+
+def finish : Block 256 state regs :=
+  let step (i : Nat) : Block 32 (pair state regs) (pair state regs) :=
+    let z := here (X := pair state regs)
+    (plus2 (z.fst.snd.reg i) (z.fst.fst.reg i)).keep.map
+      (here.fst.fst.both (here.fst.snd.push here.snd))
+  ((Block.loop step 8).feed (here.both Route.nil)).map here.snd
+
+theorem finish_model (s : Array W × Array W) :
+    finish.model s = Array.ofFn fun i : Fin 8 => read s.2 i + read s.1 i := by
+  let f (i : Nat) (v : (Array W × Array W) × Array W) :=
+    (v.1,v.2.push (read v.1.2 i + read v.1.1 i))
+  have eq (k : Nat) : iterate f (s,#[]) k =
+      (s,Array.ofFn fun i : Fin k => read s.2 i + read s.1 i) := by
+    induction k with
+    | zero => rw [Array.ofFn_zero]; rfl
+    | succ k ih => rw [iterate_succ,ih,Array.ofFn_succ (n := k)]; rfl
+  dsimp only [finish,Block.map,Block.seq,Block.keep,Block.feed,Block.loop,Route.pure,
+    Route.both,Route.fst,Route.snd,Route.push,Route.nil,here,id,plus2,Block.withModel,Route.reg]
+  exact congrArg Prod.snd (eq 8)
+
+def body : Block 19504 regs regs :=
+  let init := (Block.loop schedule 48).keep.map (here.snd.both here.fst)
+  (init.seq (Block.loop step 64)).keep.seq (finish.feed (here.fst.both here.snd.snd))
+
+theorem body_model (v : Array W) : body.model v = compress v := by
+  have sc : (fun i => (schedule i).model) = expand := funext fun i => funext (schedule_model i)
+  have st : (fun i => (step i).model) = round := funext fun i => funext (step_model i)
+  dsimp only [body,Block.map,Block.keep,Block.seq,Block.feed,Block.loop,Route.pure,Route.both,Route.fst,
+    Route.snd,here,id]
+  rw [sc,st,finish_model]
+  rfl
+
+end Sha
+end Spliff.Circuits.Compact
+
+namespace Spliff.Circuits
+
+def sha256CompactBody : Compact.Block 19504 Compact.regs Compact.regs :=
+  Compact.Sha.body.withModel Compact.Sha.compress Compact.Sha.body_model
+
+def sha256CompactCone := Compact.descriptor "sha256-compact" sha256CompactBody
+
+/-- One compression, with the same arbitrary eight chaining words and
+sixteen message words as the native descriptor. -/
+def sha256CompactReference (p : Compact.Public) :=
+  (Compact.Sha.compress (Compact.decode p)).map BitVec.toNat
+
+theorem sha256Compact_certified (p : Compact.Public) :
+    Compact.Certified sha256CompactCone p (sha256CompactReference p) := by
+  apply Compact.certified "sha256-compact" sha256CompactBody
+  exact Array.size_ofFn
+
+theorem sha256Compact_size : sha256CompactCone.n = 20272 ∧
+    sha256CompactCone.rows.length = 20272 :=
+  ⟨rfl,(sha256Compact_certified (fun _ => false)).1⟩
+
+set_option maxRecDepth 10000 in
+set_option maxHeartbeats 2000000 in
+theorem sha256Compact_abc :
+    Compact.Certified sha256CompactCone (shaShape "abc").sample abc := by
+  have eq : sha256CompactReference (shaShape "abc").sample = abc := by decide +kernel
+  rw [← eq]
+  exact sha256Compact_certified _
 
 end Spliff.Circuits
