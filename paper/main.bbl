@@ -293,6 +293,12 @@ Leonardo de~Moura and Sebastian Ullrich.
   architecture, 2024.
 \newblock \url{https://docs.riscv.org/reference/isa/unpriv/}.
 
+\bibitem{sinter}
+Ember Arlynx.
+\newblock Sinter.
+\newblock \url{https://github.com/emberian/sinter}, 2026.
+\newblock Revision \texttt{31d5fe9}.
+
 \bibitem{slh}
 {National Institute of Standards and Technology}.
 \newblock Stateless hash-based digital signature standard.

@@ -1,9 +1,9 @@
 \section{Formal results and their mechanization}\label{sec:lean}
 
-\Cref{tab:gap} distinguishes the experiments by their inputs and conclusions. \Cref{tab:lean} indexes the kernel declarations at \href{https://github.com/emberian/spliff/tree/05ab8b2/lean}{revision \texttt{05ab8b2}}. The two libraries use Lean~4.37.1~\cite{lean} and its bundled facilities. \textsf{PositiveConeGram} has nine modules and a root, 22,009 lines. \textsf{Spliff} has nineteen modules and a root, 31,940 lines.
+\Cref{tab:gap} distinguishes the experiments by their inputs and conclusions. \Cref{tab:lean} indexes the kernel declarations at \href{https://github.com/emberian/spliff/tree/05ab8b2/lean}{revision \texttt{05ab8b2}}. The two libraries use Lean~4.37.1~\cite{lean} and its bundled facilities. \textsf{PositiveConeGram} has nine modules and a root, 22,009 lines. \textsf{Spliff} has nineteen modules and a root, 31,940 lines. Two supplementary modules are checked on top of this revision: \textsf{SingleRingZeroBridge} at \texttt{a84755e} and \textsf{SinterVerifier} at \texttt{6cbf6c3}.
 
 \begin{table*}[p]
-\caption{What the results establish. The shared-block and single-ring results use the supplement at \texttt{a84755e}. Rows summarize Lean declarations, including implications whose premises a compact protocol would still have to supply.}\label{tab:gap}
+\caption{What the results establish. The shared-block and single-ring results use the supplement at \texttt{a84755e} and the reader row the one at \texttt{6cbf6c3}. Rows summarize Lean declarations, including implications whose premises a compact protocol would still have to supply.}\label{tab:gap}
 \fontsize{8.4}{10.5}\selectfont\setlength{\tabcolsep}{4pt}\renewcommand{\arraystretch}{1.13}
 \begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{.129\linewidth} >{\raggedright\arraybackslash}p{.343\linewidth} Y Y@{}}
 \toprule
@@ -15,6 +15,7 @@ Affine (2) & Short openings with binary virtual rows and ports or the stated exc
 Interactive (3) & $\Pr[\mathrm{extract}]\ge\eps-\eps_{\rm int}$, at most $K+1$ expected calls. Matching descriptors yield executions. & Fixed tape, nonempty key list, full $Z$, strict margins, fresh coins. & Machine runtime, Fiat--Shamir, compact files.\\
 Shared ($3'$) & Block radii, $BK2^{-R}$, joint uniqueness loss $\sqrt{\Au}$ (\cref{sec:lattice}). & Per-block (V1), (V3)--(V5), common row forks. & Hidden block responses.\\
 PM60 & Witness or one of two collisions. Hiding gap for accepted draws. & Accepting tree with coordinate forks, box and capacity bounds. & Tree probability and pinned reader.\\
+Reader & Acceptance implies format, pin equality, leaf recurrence, canonical target, response bounds, unit challenge and digest equation (\cref{sec:audit}). & Executable Lean definitions and a trusted 32-byte pin. & (V1)--(V8), the circuit claim, any witness, and the compiled bytes.\\
 Cone count & Zero-energy openings of $C,Y$ or collision above the homogeneous threshold. & Fixed symmetric quadratic form with nonnegative energy. & Affine offsets, ports and time.\\
 Projection & Failure below $2^{-1249}$ at $K=R=256$. Byte shortage below $2^{-128}$ for 4,608 draws. & Fixed binary columns, threshold of \cref{sec:lattice}, 4,768 iid bytes. & Retry cost of compact prover.\\
 Profiles & Strict predicate for all 15 rows of \cref{tab:strict}. & Each listed rank, modulus and shape. & Work estimates and PM60.\\
@@ -33,8 +34,8 @@ Prover & Zero-operand elision, limb arithmetic, conditional epoch reset and loca
 \end{table*}
 
 \begin{table*}[p]
-\caption{Declaration index. A file name locates the source. The identifier includes its namespace below \textsf{PositiveConeGram} (first nine rows) or \textsf{Spliff}. The final four links open the \textsf{SingleRingZeroBridge} supplement at \texttt{a84755e} and omit this common namespace.}\label{tab:lean}
-\fontsize{8.5}{10.4}\selectfont\setlength{\tabcolsep}{3pt}\renewcommand{\arraystretch}{1.01}
+\caption{Declaration index. A file name locates the source. The identifier includes its namespace below \textsf{PositiveConeGram} (first nine rows) or \textsf{Spliff}. The last two groups open the \textsf{SingleRingZeroBridge} supplement at \texttt{a84755e} and the \textsf{SinterVerifier} supplement at \texttt{6cbf6c3}, and omit the module namespace.}\label{tab:lean}
+\fontsize{8.2}{9.85}\selectfont\setlength{\tabcolsep}{3pt}\renewcommand{\arraystretch}{1.0}
 \begin{tabularx}{\textwidth}{@{}lY@{}}
 \toprule
 Source file & Namespace and declaration\\\midrule
@@ -91,7 +92,12 @@ Source file & Namespace and declaration\\\midrule
 \pmdecl{shared_block_theorem3_prime_knowledge_soundness}{817}\\
 \pmdecl{Shared.cone_knowledge}{2690}\\
 \pmdecl{pm60_zero_bridge_succinct_composed_soundness}{1628}\\
-\pmdecl{PM.HV.accepted_hvzk_and_completeness}{2848}\\
+\pmdecl{PM.HV.accepted_hvzk_and_completeness}{2848}\\\midrule
+\sinterdecl{mul_spec}{610}\\
+\sinterdecl{PublicPath.check_iff}{745}\\
+\sinterdecl{Leaf.sound}{1137}\\
+\sinterdecl{Leaf.transform_spec}{1300}\\
+\sinterdecl{sinterVerifyPm60_sound}{1580}\\
 \bottomrule
 \end{tabularx}
 \end{table*}
@@ -131,7 +137,7 @@ The accumulator bound 11,007,360 uses at most 64 terms, 36-bit unsigned coeffici
 Seven named counterexamples illustrate the need for integrality, integer equality, the linear tie, unit differences, enough blind directions, fresh retry masks and a compatible projection threshold, respectively. They include algebraic identities and distribution counts as well as transcript examples.
 
 \subsection{Trusted base and the link to the provers}\label{sec:audit}
-The source checker rebuilds the four roots at the cited theory revision. Each gate audits package declarations in the imported environment and rejects package axioms and opaque declarations. The proofs use no admissions or native decision procedure. The permitted dependencies are \code{propext}, \code{Classical.choice} and \code{Quot.sound}. There are 301 named declarations in the first gate's explicit list. The environment counts 2,811 theorem constants in \textsf{PositiveConeGram} and 4,784 theorem constants across the nineteen \textsf{Spliff} modules. The \textsf{SolanaSlot} and \textsf{ZkEvm} gates check 310 and 692 theorem constants, bringing the total across the four developments to 8,597. These totals include private and generated declarations. The checker rebuilds the additional module separately and checks the four cited statements against the same axiom list. The census excludes that module. The checker resubmits all 15 profiles with their own ranks and moduli, using both adjacent integers at irrational projection thresholds. Five controls pass and seven changed statements fail in the kernel.
+The source checker rebuilds the four roots at the cited theory revision. Each gate audits package declarations in the imported environment and rejects package axioms and opaque declarations. The proofs use no admissions or native decision procedure. The permitted dependencies are \code{propext}, \code{Classical.choice} and \code{Quot.sound}. There are 301 named declarations in the first gate's explicit list. The environment counts 2,811 theorem constants in \textsf{PositiveConeGram} and 4,784 theorem constants across the nineteen \textsf{Spliff} modules. The \textsf{SolanaSlot} and \textsf{ZkEvm} gates check 310 and 692 theorem constants, bringing the total across the four developments to 8,597. These totals include private and generated declarations. The checker rebuilds the two supplementary modules separately and checks their four and five cited statements against the same axiom list. The census excludes both modules. The checker resubmits all 15 profiles with their own ranks and moduli, using both adjacent integers at irrational projection thresholds. Five controls pass and seven changed statements fail in the kernel.
 
 \lead{What binds the model to the code.}
 Three artifacts connect the Lean definitions to the executed provers and verifiers, and nothing else does.
@@ -141,3 +147,8 @@ Three artifacts connect the Lean definitions to the executed provers and verifie
 \item \emph{A byte-level verifier.} \code{kat_byte_verifier_suite} decides, in the kernel, that an executable verifier accepts a 279-byte honest transcript and rejects mutations of $C$, $Y$, one off-diagonal Gram entry, $Z$ and a trailing byte.
 \end{enumerate}
 The C++, Metal, Vulkan and CUDA implementations are otherwise outside the model.
+
+\lead{A reader compiled from its Lean definition.}
+\module{SinterVerifier} defines an executable reader for \code{PM60V01} receipts (\cref{sec:closure}): arithmetic modulo $P_{60}$ on 64-bit words through 30-bit limbs, the three-stage transform into eight slots, a BLAKE3 tree and output stream, Rice decoding and the terminal check. Its theorem states what acceptance implies: the format checks, equality with the supplied pin, the masked degree-two recurrence and terminal product of the leaf, a canonical target, 4,096 decoded response coefficients within the coordinate and squared-norm bounds, a short unit challenge and the digest equation on the reconstructed commitment. Sinter~\cite{sinter} compiles the checked module object to a static x86-64 executable, an ARM64 library and a WebAssembly module of \factSinterElfBytes, \factSinterDylibBytes{} and \factSinterWasmBytes{} bytes. None links a C runtime, and the WebAssembly reader checks a receipt in \factSinterWasmLo{} to \factSinterWasmHi\,ms on one Zen~5 core (\cref{sec:tables}).
+
+The guarantee stops at the Lean definitions: nothing here proves the emitted bytes, and the hash and terminal map are not related to an external specification. A receipt carries digests in place of block observations, Gram matrices and folded openings. The binaries therefore check neither (V1)--(V8) nor the circuit claim, and with a prover-supplied pin acceptance means transcript consistency only.

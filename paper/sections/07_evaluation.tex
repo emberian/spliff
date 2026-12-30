@@ -10,7 +10,7 @@ Standalone CPU readers take a proof and a public file. They evaluate the public 
 Both provers commit the witness with the dual-CRT block commitment of \cref{sec:blocks}, of degree 256 and of rank~7 at $K=256$ or rank~8 at $K=1{,}024$, applied block by block as $I_B\otimes A_{\rm blk}$. Four $\Ro$ layers of degree 64 and rank 20 follow, and each of their images holds 1,280 residues.
 
 \lead{Openings.}
-Each of thirteen CUDA prefixes receives a blinded rank-6 root of 1,728 bytes with 23 blinding rings before its next challenge. A radix-64 lift ties three $\F_p$ components to the $\Ro$ equations. Rank-5 column keys reduce the width through \factRtxWidths. Three rank-27 leaves share a Gaussian response. Linux uses twelve prefix roots. Revision~7 reduces $32,12,6,4,2$ to two rank-20 leaves. Revision~8 uses the schedule in \cref{sec:cascade}. \Cref{tab:backends} identifies the revision of each record. The parameter checks do not certify extraction, hiding or 135-bit post-quantum security for these compositions.
+Each of thirteen CUDA prefixes receives a blinded rank-6 root of 1,728 bytes with 23 blinding rings before its next challenge. A radix-64 lift ties three $\F_p$ components to the $\Ro$ equations. Rank-5 column keys reduce the width through \factRtxWidths. Three rank-27 leaves share a Gaussian response. Linux uses twelve prefix roots. Its revision~8 follows the schedule of \cref{sec:closure}, with widths $16,8,6,5$ and three terminal columns, and Rice-codes the terminal response. \Cref{tab:backends} identifies the revision of each record. The parameter checks do not certify extraction, hiding or 135-bit post-quantum security for these compositions.
 
 \lead{The library.}
 The single-source C++ library uses shared-block commitments of rank~7 at $K=256$ and rank~8 at $K=1{,}024$, and an $\Ro$ cascade of six balanced base-85 digits with hop ranks $22,20,19,18,18,18$ and six terminal columns under a rank-20 key. For the circuit fixtures it consumes the Lean-emitted descriptors of \cref{sec:lean}, runs on Metal~4 or on the CPU with byte-identical proofs under a fixed seed, and is the engine behind most of the applications of \cref{sec:apps}.
@@ -31,7 +31,7 @@ M2~Max & Metal~4 & Archived pair & See retained sizes & 4 / 4 & \cref{tab:metal}
 \end{table*}
 
 \lead{Kernels.}
-The four device records use fixed circuit layouts. Their timers include mask generation and rejection retries. The reports do not certify constant-time execution or record a per-trial skip policy. We draw no timing-privacy conclusion. On Ampere the prover uses binary tensor instructions for the Gram matrix and projection of the bit-sliced trace. It uses INT8 Tensor Cores for the dual-prime commitment and the largest rank-20 product. The main workspace occupies up to \factRtxDevice{} bytes. Explicit device allocations peak at \factRtxPeak{} bytes, excluding the CUDA context and driver. Under Vulkan the passes are compute shaders with 32-lane waves, packed four-byte integer dot products for the binary fold and 18-bit partial products for $\Ro$. On Zen~5 the prover uses AVX-512 IFMA for partial products, VNNI for the short folds and GFNI for the projection transposes. The final $\Ro$ opening of the Linux prover runs on the host under both back ends.
+The four device records use fixed circuit layouts. Their timers include mask generation and rejection retries. The reports do not certify constant-time execution or record a per-trial skip policy. We draw no timing-privacy conclusion. On Ampere the prover uses binary tensor instructions for the Gram matrix and projection of the bit-sliced trace. It uses INT8 Tensor Cores for the dual-prime commitment and the largest rank-20 product. The main workspace occupies up to \factRtxDevice{} bytes. Explicit device allocations peak at \factRtxPeak{} bytes, excluding the CUDA context and driver. Under Vulkan the passes are compute shaders with 32-lane waves. The block commitment uses packed four-byte integer dot products, and each $\Ro$ cross term comes from three products of split operands. On Zen~5 the block commitment keeps the witness binary and feeds byte transposes to AVX-512 VNNI, and the $\Ro$ products use AVX-512 IFMA. The final $\Ro$ opening of the Linux prover runs on the host under both back ends.
 
 \subsection{End-to-end succinct zero-replay proofs}\label{sec:outer}
 
@@ -83,6 +83,14 @@ For bridge and outer combined, baseline time divided by SPLIFF time ranges from 
 
 \lead{Rejection tests.}
 The repository's mutation suite applies single-bit, multiple-bit, framing and public-file changes to retained proofs of both arms at both arities. The Linux readers rejected all \factMutations{} sampled mutations of \factMutatedProofs{} retained proofs. Independent \factRtxReader{} readers accepted the \factRtxTimed{} timed CUDA proofs and the deterministic warm-ups. They rejected all \factRtxMutations{} mutations of those \factRtxChecked{} files.
+
+\subsection{Lean-emitted descriptors on Ampere}\label{sec:leancones}
+
+The records above use circuits written natively for each device. A second sweep runs the Ampere prover on descriptors emitted by Lean, whose emitter writes each descriptor and a bit-sliced kernel for its trace from one source (\cref{tab:leancones}). It uses a later opening with column widths $32,12,8,6$ and $3$, so its times are comparable within that table only.
+
+The weighted additions of \cref{sec:circuit} make the same statement cheaper to prove. At $K=1{,}024$, 65,536 SHA-256 compressions take \factLeanShaWideMs\,ms with the weighted descriptor against \factLeanShaBase\,ms with the standard one, a saving of \factLeanShaSaving\%, as each column shrinks from 27 to 20 blocks. BLAKE3 falls from \factLeanBlakeBase{} to \factLeanBlakeWideMs\,ms (\factLeanBlakeSaving\%). The best rates are \factLeanShaRate{} SHA-256 compressions per second at arity \factLeanShaRateK{} and \factLeanBlakeRate{} BLAKE3 compressions per second at arity \factLeanBlakeRateK.
+
+The sweep has \factLeanPairs{} pairs, including the eight native workloads under the same opening. SPLIFF has the lower median in \factLeanWins{} of them. The baseline is faster for the native and the weighted 16,384-instance SHA-256 batches at arity 1,024. Trial ranges overlap in \factLeanOverlap{} pairs. These pairs are not part of the \factComparisons{} comparisons counted above.
 
 \subsection{Front-end crossover and arity scaling}\label{sec:fair}
 

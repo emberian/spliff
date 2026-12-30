@@ -6,8 +6,9 @@ This also refreshes both deposit descriptions from the abstract and measured fac
 Three kinds of fragment live in `data/`:
 
 * computed (`strict`, `work`): derived here from the parameter formulas alone;
-* recorded (`ranges`, `cuda`, `vulkan`, `cpu`, `stagesrtx`, `stagesrx`, `metal`, `rv`, `slot`, `facts`):
-  regenerated from CSV files, README tables and result files elsewhere in the repository;
+* recorded (`ranges`, `cuda`, `vulkan`, `cpu`, `stagesrtx`, `stagesrx`, `metal`, `lean`, `rv`, `sigcuda`,
+  `slot`, `slotpm`, `facts`): regenerated from CSV files, README tables and result files elsewhere in
+  the repository;
 * archived (`fair`, `sweep`, `bars`): front-end measurements whose harness has
   been retired from the tree. They are kept verbatim and every byte count in
   them is recomputed from the wire formula by `archived()`.
@@ -22,7 +23,8 @@ import re
 here = Path(__file__).resolve().parent
 root = here.parent
 
-GENERATED = ("strict", "work", "ranges", "cuda", "vulkan", "cpu", "stagesrtx", "stagesrx", "metal", "rv", "slot", "facts")
+GENERATED = ("strict", "work", "ranges", "cuda", "vulkan", "cpu", "stagesrtx", "stagesrx", "metal", "lean", "rv",
+             "sigcuda", "slot", "slotpm", "facts")
 ARCHIVED = ("fair", "sweep", "bars")
 WORKS = [
     ("sha16", "SHA-256 16K"),
@@ -42,14 +44,35 @@ LINUX_RECORDS = ("Rx", "Igpu", "Cpu")
 PAIRED = "prover/ablation/results/paired.md"
 RV = "apps/rv64im-zkvm/measurements.csv"
 RV_NOTES = "apps/rv64im-zkvm/README.md"
-RV_GUESTS = (("fibonacci", "Fibonacci"), ("ram_pointer_chase", "RAM pointer chase"), ("chain50", "M50"),
-             ("sha256_guest", "SHA-256"))
+# Guests in the order of the application's report, with the macro tag of each.
+RV_GUESTS = (("fibonacci", "Fibonacci", "Fib"), ("sha256_guest", "SHA-256", "Sha"), ("chain50", "M50", "Mul"),
+             ("ram_pointer_chase", "RAM", "Ram"))
+RV_LENGTHS = ((1048576, "1M"), (8388608, "8M"), (16777216, "16M"))
+# The same Ampere prover on descriptors emitted by Lean: standard and weighted-addition (compact)
+# hashes, fixed-schedule SIMON-128 and the RV64IM block. Key, label, descriptor kind.
+LEAN_CSV = "prover/cuda-tensorcore/rtx3080_compact.csv"
+LEAN_WORKS = (("sha16l", "SHA-256 16K", "standard"), ("sha16c", "SHA-256 16K", "weighted"),
+              ("sha64l", "SHA-256 64K", "standard"), ("sha64c", "SHA-256 64K", "weighted"),
+              ("blake16l", "BLAKE3 16K", "standard"), ("blake16c", "BLAKE3 16K", "weighted"),
+              ("blake64l", "BLAKE3 64K", "standard"), ("blake64c", "BLAKE3 64K", "weighted"),
+              ("simon128", "SIMON-128 64K", "standard"), ("rv64im", "RV64IM 64K", "standard"))
+NATIVE_WORKS = tuple(key for key, _ in WORKS)
 SLOT = "apps/solana-slot/README.md"
 SLOT_CSV = "apps/solana-slot/rtx3080.csv"
+SLOT_PM = "apps/solana-slot/pm60-fast/"
 OSAKA = "apps/evm-block/"
+# A sibling job edits the two inference applications while the release is prepared, so their
+# records are read as committed at this revision and never from the working tree.
+INFERENCE_REV = "4279706"
 QWEN = "apps/sglang-tpu-prove/results/qwen4_35b_full.json"
+NATIVE = "apps/sglang-tpu-prove/native-int4-pm60/"
 STREAM = "prover/streaming-low-ram/results/sha-262144-spliff.json"
 SPARK = "apps/sparkprove-zkml/README.md"
+SIG_CUDA = "apps/pq-signatures/cuda/"
+SIG_BATCHES = (("slh-dsa-64", "SLH-DSA", "Slh"), ("leanxmss-blake3", "leanXMSS, BLAKE3", "Blake"),
+               ("leanxmss-sha256", "leanXMSS, SHA-256", "Sha"))
+SINTER = "prover/sinter-verifier/README.md"
+SPLICE = "prover/sinter-splice/"
 SIGNATURES = "apps/pq-signatures/results/{}-spliff.json"
 SIGNATURE_LAYOUTS = (
     ("SlhSmall", "slh-dsa-8"),
@@ -383,32 +406,16 @@ def facts():
           "archived Metal verification must favour neither arm consistently")
     out["MetalVerifyLo"], out["MetalVerifyHi"] = span((x for pair in metal_checks for x in pair), 1)
 
-    rv = [l.rstrip("\\").split(" & ") for l in rv_guests()["rv"].splitlines()]
-
-    def cells(*cols):
-        return [number(x) for r in rv for c in cols for x in r[c].split("--") if x]
-
-    out["RvBitsLo"], out["RvBitsHi"] = (exact(f(cells(1))) for f in (min, max))
-    out["RvWallLo"], out["RvWallHi"] = span(cells(2), 2)
-    out["RvMhzLo"], out["RvMhzHi"] = span(cells(3), 2)
-    out["RvBytesLo"], out["RvBytesHi"] = (exact(f(cells(7))) for f in (min, max))
-    verified = [number(r[9].split(" / ")[0]) for r in rv if r[9] != "---"]
-    has_mac = [" / " in r[9] for r in rv]
-    check(all(has_mac) or not any(has_mac), "uniform verifier platform coverage")
-    out["RvHasMac"] = str(int(all(has_mac)))
-    out["RvTimed"] = str(len(verified))
-    out["RvVerifyLo"], out["RvVerifyHi"] = span(verified, 2) if verified else ("---", "---")
-
     slot_rows, slot_facts = slot_captures()
-    out.update(slot_facts)
-    out.update(osaka())
-    out.update(qwen())
-    out.update(streaming())
-    out.update(rv_controls())
-    out.update(spark())
-    out.update(signatures())
+    aggregate_rows, aggregate_facts = slot_aggregate((slot_facts["SlotA"], slot_facts["SlotB"]))
+    batch_rows, batch_facts = signature_batches()
+    for part in (slot_facts, aggregate_facts, batch_facts, rv_facts(), lean_facts(), osaka(), qwen(), native_opening(),
+                 sinter(), streaming(), spark(), signatures()):
+        check(not set(part) & set(out), ("macro defined twice", sorted(set(part) & set(out))))
+        out.update(part)
     check(all(re.fullmatch(r"[A-Za-z]+", name) for name in out), "macro names")
-    return {"slot": slot_rows, "facts": "".join(f"\\newcommand{{\\fact{name}}}{{{value}}}\n" for name, value in sorted(out.items()))}
+    return {"slot": slot_rows, "slotpm": aggregate_rows, **batch_rows,
+            "facts": "".join(f"\\newcommand{{\\fact{name}}}{{{value}}}\n" for name, value in sorted(out.items()))}
 
 
 def gpu_facts():
@@ -513,48 +520,215 @@ def median(values):
     return values[half] if len(values) % 2 else (values[half - 1] + values[half]) / 2
 
 
+def rv_records():
+    """The CUDA sweep of the RV64IM prover: one summary row per guest and trace length."""
+    records = list(csv.DictReader(source(RV).splitlines()))
+    table = {(r["guest"], int(r["retired"])): r for r in records}
+    check(len(records) == len(table) == len(RV_GUESTS) * len(RV_LENGTHS)
+          and set(table) == {(key, n) for key, _, _ in RV_GUESTS for n, _ in RV_LENGTHS}, "RV64IM sweep grid")
+    for (guest, retired), r in table.items():
+        check((r["job"], r["protocol"], r["samples"], r["verification_samples_per_cpu"], r["probes_per_cpu"])
+              == ("cuda-warm", "v11-p61-r36", "3", "9", "25"), ("RV64IM sweep shape", guest, retired))
+        check(0 < float(r["wall_min_ms"]) <= float(r["wall_median_ms"]) <= float(r["wall_max_ms"])
+              and int(r["bytes_min"]) <= int(r["bytes_median"]) <= int(r["bytes_max"])
+              and 1 <= int(r["attempts_min"]) <= int(r["attempts_max"]), ("RV64IM ranges", guest, retired))
+        check(abs(retired / (1000 * float(r["wall_median_ms"])) - float(r["MHz_median"])) < 5e-4
+              and float(r["bits_per_cycle"]) * retired == int(r["committed_bits"]), ("RV64IM rates", guest, retired))
+        check(0 < float(r["verify_median_ms"]) and 0 < float(r["i9_verify_median_ms"]), ("RV64IM checks", guest, retired))
+    return table
+
+
+def rv_stage(r):
+    """The prover stage with the largest median in one row of the sweep."""
+    stages = ("execute", "setup", "pack", "commit", "projection_gram", "logup", "leaf", "transpose", "opening", "finish")
+    return max(stages, key=lambda stage: float(r[stage + "_median_ms"]))
+
+
 def rv_guests():
-    """Million-instruction RV64IM receipts of the CUDA prover: the warm proofs of each guest."""
-    samples = [r for r in csv.DictReader(source(RV).splitlines()) if r["job"] == "cuda-warm"]
-    check({r["guest"] for r in samples} == {key for key, _ in RV_GUESTS}, "RV64IM guests")
-    stages = ("execute_ms", "setup_ms", "pack_ms", "commit_ms", "projection_gram_ms", "logup_ms",
-              "leaf_ms", "transpose_ms", "opening_ms", "finish_ms")
+    """RV64IM receipts of the CUDA prover at three trace lengths, in the order of the application's report."""
+    table = rv_records()
+    report = {(r[0].strip("`"), r[1]): r[2:] for r in markdown_tables(source(RV_NOTES), "## CUDA results with the v11 opening")[0]}
+    names = {"fibonacci": "Fibonacci", "sha256_guest": "SHA-256", "chain50": "chain50", "ram_pointer_chase": "RAM"}
+
+    def spread(r, key, form):
+        return f"{form(r[key + '_median' + ('_ms' if key != 'bytes' and key != 'MHz' else '')])} " \
+               f"({form(r[key + '_min' + ('_ms' if key != 'bytes' and key != 'MHz' else '')])}–" \
+               f"{form(r[key + '_max' + ('_ms' if key != 'bytes' and key != 'MHz' else '')])})"
+
     out = []
-    for key, label in RV_GUESTS:
-        warm = [r for r in samples if r["guest"] == key]
-        check(len(warm) == 7 and {r["retired"] for r in warm} == {"1048576"}, ("seven warm proofs of 1,048,576 instructions", key))
-        (checks,) = {int(r["verification_samples"]) for r in warm}
-        check({int(r["sample"]) for r in warm} == set(range(1, 8))
-              and (checks > 0 or (all(not r["verify_median_ms"] for r in warm) and "verification timings empty" in source(RV_NOTES))), (key, "RV sample indices and checks"))
-        (bits,) = {r["bits_per_cycle"] for r in warm}
-        wall = median(float(r["wall_ms"]) for r in warm)
-        sizes = [int(r["bytes"]) for r in warm]
-        middle = {s: median(float(r[s]) for r in warm) for s in stages}
-        check(middle["opening_ms"] == max(middle.values()), ("the opening is the largest stage", key))
-        if label == "M50":
-            check(round(100 * int(warm[0]["m"]) / 1048576) == 50, "M50 instruction mix")
-        verify = short(median(float(r["verify_median_ms"]) for r in warm)) if checks else "---"
-        if "mac_verify_ms" in warm[0]:
-            check(checks == 5, "Windows checks per file")
-            verify += " / " + short(median(float(r["mac_verify_ms"]) for r in warm))
-        out.append([label, f"{float(bits):g}", short(wall), short(1048576 / (1000 * wall)),
-                    short(min(float(r["wall_ms"]) for r in warm)), short(middle["opening_ms"]),
-                    exact(median(sizes)), f"{exact(min(sizes))}--{exact(max(sizes))}",
-                    sum(int(r["attempts"]) for r in warm),
-                    verify])
+    for retired, length in RV_LENGTHS:
+        for key, label, _ in RV_GUESTS:
+            r = table[key, retired]
+            # The application's own table must state the same medians and ranges as its CSV.
+            check(report[names[key], length] == [spread(r, "MHz", short), spread(r, "wall", short), spread(r, "bytes", exact),
+                                                 spread(r, "verify", short), spread(r, "i9_verify", short)],
+                  ("RV64IM report and CSV", key, length))
+            check(rv_stage(r) == ("commit" if length == "16M" else "opening"), ("largest RV64IM stage", key, length))
+            if label == "M50":
+                check(round(100 * int(r["m"]) / retired) == 50 and 4 * int(r["div"]) == int(r["m"]), "M50 instruction mix")
+            out.append([(r"\addlinespace[2pt]" if out and key == RV_GUESTS[0][0] else "") + label, length,
+                        f"{float(r['bits_per_cycle']):g}", short(r["wall_median_ms"]),
+                        f"{short(r['wall_min_ms'])}--{short(r['wall_max_ms'])}", short(r["MHz_median"]),
+                        ms(r["commit_median_ms"]), ms(r["opening_median_ms"]), exact(r["bytes_median"]),
+                        f"{exact(r['bytes_min'])}--{exact(r['bytes_max'])}", r["attempts_max"],
+                        f"{short(r['verify_median_ms'])} / {ms(r['i9_verify_median_ms'])}"])
     return {"rv": rows(out)}
 
 
-def rv_controls():
-    """Receipts accepted and mutations rejected in the RV64IM sweep, as its notes count them."""
+def rv_facts():
+    """Headline numbers of the RV64IM sweep and the controls its notes count."""
+    table = rv_records()
+    out = {}
+    every = list(table.values())
+    out["RvBitsLo"], out["RvBitsHi"] = (f"{f(float(r['bits_per_cycle']) for r in every):g}" for f in (min, max))
+    out["RvBytesLo"] = exact(min(int(r["bytes_min"]) for r in every))
+    out["RvBytesHi"] = exact(max(int(r["bytes_max"]) for r in every))
+    out["RvVerifyLo"], out["RvVerifyHi"] = span((float(r["verify_median_ms"]) for r in every), 2)
+    out["RvIntelLo"], out["RvIntelHi"] = span((float(r["i9_verify_median_ms"]) for r in every), 1)
+    first, last = RV_LENGTHS[0][0], RV_LENGTHS[-1][0]
+    out["RvLong"] = exact(last)
+    short_rows = [table[key, first] for key, _, _ in RV_GUESTS]
+    out["RvShortWallLo"], out["RvShortWallHi"] = span((float(r["wall_median_ms"]) for r in short_rows), 2)
+    out["RvShortMhzLo"], out["RvShortMhzHi"] = span((float(r["MHz_median"]) for r in short_rows), 2)
+    for key, _, tag in RV_GUESTS:
+        r = table[key, last]
+        out["Rv" + tag + "Mhz"], out["Rv" + tag + "Wall"] = short(r["MHz_median"]), short(r["wall_median_ms"])
+    # The rate must grow with the trace for every guest, as the prose says it does.
+    check(all(float(table[key, a]["MHz_median"]) < float(table[key, b]["MHz_median"])
+              for key, _, _ in RV_GUESTS for (a, _), (b, _) in zip(RV_LENGTHS, RV_LENGTHS[1:])), "RV64IM rate grows with length")
+    mul = table["chain50", last]
+    out.update(RvMulCount=exact(mul["m"]), RvDivCount=exact(mul["div"]))
     text = " ".join(source(RV_NOTES).split())
-    found = re.search(r"accepted all (\d+) CUDA receipts with matching transcripts.*?"
-                      r"rejected all ([\d,]+) changes", text)
-    check(found, "RV64IM: receipts accepted and mutations rejected")
-    samples = [r for r in csv.DictReader(source(RV).splitlines())]
-    check(int(found[1]) == len(samples) == len({r["transcript"] for r in samples}) == 32
-          and number(found[2]) == 25 * len(samples), "RV64IM: accepted receipts and mutations")
-    return {"RvReceipts": found[1], "RvMutations": found[2]}
+    found = re.search(r"checks all (\d+) CUDA files on both CPUs, including cold controls.*?"
+                      r"That gives (\d+) rejected mutations and (\d+) rejected image substitutions per CPU", text)
+    check(found and int(found[1]) == len(table) * (1 + int(every[0]["samples"]))
+          and int(found[2]) == 25 * len(table) and int(found[3]) == len(table), "RV64IM: files checked and mutations rejected")
+    out.update(RvReceipts=found[1], RvMutations=found[2], RvSwaps=found[3])
+    return out
+
+
+def lean_records():
+    """The Ampere comparison on Lean-emitted descriptors: 28 pairs, eight of them the native circuits."""
+    records = list(csv.DictReader(source(LEAN_CSV).splitlines()))
+    table = {(r["work"], int(r["K"]), r["arm"]): r for r in records}
+    works = NATIVE_WORKS + tuple(key for key, _, _ in LEAN_WORKS)
+    check(len(records) == len(table) == 4 * len(works)
+          and set(table) == {(w, k, arm) for w in works for k in (256, 1024) for arm in ("spliff", "fastbool")},
+          "Lean descriptor grid")
+    check(all((r["trials"], r["verify_n"]) == ("7", "7") and int(r["min_bytes"]) <= int(r["bytes"]) <= int(r["max_bytes"])
+              and 0 < float(r["total_min"]) <= float(r["total"]) <= float(r["total_max"]) for r in records),
+          "Lean descriptor trials")
+    return table
+
+
+def lean_pairs(table, works):
+    for k in (256, 1024):
+        for key in works:
+            yield key, k, table[key, k, "spliff"], table[key, k, "fastbool"]
+
+
+def lean_slots():
+    """Witness slots per instance of each workload key, as the prover's notes list them."""
+    slots = {}
+    for keys, count, *_ in markdown_tables(source("prover/cuda-tensorcore/README.md"), "### Statements")[0]:
+        for key in re.findall(r"`(\w+)`", keys):
+            slots[key] = int(number(count))
+    return slots
+
+
+def lean_compact():
+    """Lean-emitted descriptors on the RTX 3080, SPLIFF / baseline."""
+    table, slots = lean_records(), lean_slots()
+    labels = {key: (label, kind) for key, label, kind in LEAN_WORKS}
+    out = []
+    for key, k, c, b in lean_pairs(table, [key for key, _, _ in LEAN_WORKS]):
+        label, kind = labels[key]
+        first = k == 1024 and key == LEAN_WORKS[0][0]
+        out.append([(r"\addlinespace[2pt]" if first else "") + label, kind, exact(slots[key]), exact(k), proof_bytes(c, b),
+                    both(c, b, "total", short), both(c, b, "gpu_total", short), both(c, b, "verify", short)])
+    return {"lean": rows(out)}
+
+
+def lean_facts():
+    table, slots = lean_records(), lean_slots()
+    works = NATIVE_WORKS + tuple(key for key, _, _ in LEAN_WORKS)
+    pairs_ = list(lean_pairs(table, works))
+    wins = sum(float(c["total"]) < float(b["total"]) for _, _, c, b in pairs_)
+    ties = sum(float(c["total"]) == float(b["total"]) for _, _, c, b in pairs_)
+    overlap = sum(max(float(x["total_min"]) for x in (c, b)) <= min(float(x["total_max"]) for x in (c, b))
+                  for _, _, c, b in pairs_)
+    check(ties == 0, "Lean descriptor ties")
+    out = {"LeanPairs": str(len(pairs_)), "LeanWins": str(wins), "LeanOverlap": str(overlap)}
+    lost = [(key, k) for key, k, c, b in pairs_ if float(c["total"]) >= float(b["total"])]
+    # The prose names where the baseline is faster: the two 16,384-instance SHA-256 batches at arity 1,024.
+    check(lost == [("sha16", 1024), ("sha16c", 1024)], ("Lean descriptor losses", lost))
+    out["LeanBytesLo"] = exact(min(int(r["min_bytes"]) for r in table.values()))
+    out["LeanBytesHi"] = exact(max(int(r["max_bytes"]) for r in table.values()))
+    out["LeanVerifyLo"], out["LeanVerifyHi"] = span((float(r["verify"]) for r in table.values()), 2)
+    check(slots["sha64c"] == 20272 and slots["sha64l"] == 27648 and slots["blake64c"] == 15472
+          and slots["blake64l"] == 18944 and slots["simon128"] == 8704, "descriptor sizes")
+    out["LeanShaCut"] = f"{100 * (1 - slots['sha64c'] / slots['sha64l']):.2f}"
+    out["LeanBlakeCut"] = f"{100 * (1 - slots['blake64c'] / slots['blake64l']):.2f}"
+
+    def wall(key, k):
+        return float(table[key, k, "spliff"]["total"])
+
+    for tag, compact, standard in (("Sha", "sha64c", "sha64l"), ("Blake", "blake64c", "blake64l")):
+        out["Lean" + tag + "Ms"], out["Lean" + tag + "WideMs"] = short(wall(compact, 256)), short(wall(compact, 1024))
+        out["Lean" + tag + "Base"] = short(wall(standard, 1024))
+        out["Lean" + tag + "Saving"] = f"{100 * (1 - wall(compact, 1024) / wall(standard, 1024)):.1f}"
+        check(all(wall(compact, k) < wall(standard, k) for k in (256, 1024)), tag + ": weighted descriptor is faster")
+        best = max((table[compact, k, "spliff"] for k in (256, 1024)), key=lambda r: float(r["records_per_s"]))
+        # Round halves up, as the prover's notes do.
+        out["Lean" + tag + "Rate"], out["Lean" + tag + "RateK"] = exact(int(float(best["records_per_s"]) + 0.5)), exact(best["K"])
+    out["LeanSimonMs"], out["LeanRvMs"] = short(wall("simon128", 1024)), short(wall("rv64im", 256))
+    check(wall("simon128", 1024) < wall("simon128", 256) and wall("rv64im", 256) < wall("rv64im", 1024), "fastest fixed circuits")
+    notes = " ".join(source("prover/cuda-tensorcore/README.md").split())
+    counts = re.search(r"Standalone Linux verification succeeded for (\d+) fresh proofs and (\d+) warm-ups.*?"
+                       r"\*\*0 false accepts in ([\d,]+) probes\*\*", notes)
+    check(counts and int(counts[1]) == 7 * len(table) and int(counts[2]) == len(table)
+          and number(counts[3]) == 25 * len(table), "Lean descriptor controls")
+    out.update(LeanProofs=counts[1], LeanProbes=counts[3], LeanConfigs=str(len(table)))
+    return out
+
+
+def signature_batches():
+    """All-GPU signature batches of the CUDA prover on the RTX 3080."""
+    records = {r["profile"]: r for r in csv.DictReader(source(SIG_CUDA + "rtx3080.csv").splitlines())}
+    check(set(records) == {key for key, _, _ in SIG_BATCHES} and len(records) == 3, "CUDA signature batches")
+    report = {r[0].strip("`"): r[1:] for r in markdown_tables(source(SIG_CUDA + "README.md"), "## Measurements")[0]}
+    tenth = lambda x: f"{float(x):,.1f}"
+    out, facts = [], {}
+    for key, label, tag in SIG_BATCHES:
+        r = records[key]
+        check((r["warm_trials"], r["verify_zen5_n"], r["verify_i9_12900_n"]) == ("5", "9", "9")
+              and int(r["public_bytes"]) == 68 * int(r["signatures"]) and int(r["proof_max_bytes"]) < 115000
+              and float(r["prove_wall_min_ms"]) <= float(r["prove_wall_ms"]) <= float(r["prove_wall_max_ms"])
+              and float(r["prove_gpu_ms"]) < float(r["prove_wall_ms"]) < 2 * float(r["outer_ms"]),
+              ("signature batch shape; the outer opening exceeds half the wall time", key))
+        check(report[key] == [exact(r["signatures"]), exact(r["compressions"]),
+                              f"{tenth(r['prove_wall_ms'])} ({tenth(r['prove_wall_min_ms'])} to {tenth(r['prove_wall_max_ms'])})",
+                              tenth(r["prove_gpu_ms"]),
+                              f"{exact(r['proof_bytes'])} ({exact(r['proof_min_bytes'])} to {exact(r['proof_max_bytes'])})",
+                              tenth(r["verify_i9_12900_ms"]), tenth(r["verify_zen5_ms"])],
+              ("signature report and CSV", key))
+        out.append([label, exact(r["signatures"]), exact(r["arity"]), exact(r["compressions"]), tenth(r["prove_wall_ms"]),
+                    f"{tenth(r['prove_wall_min_ms'])}--{tenth(r['prove_wall_max_ms'])}", tenth(r["prove_gpu_ms"]),
+                    exact(r["proof_bytes"]), exact(r["public_bytes"]), r["attempts_max"],
+                    f"{tenth(r['verify_zen5_ms'])} / {tenth(r['verify_i9_12900_ms'])}"])
+        facts["SigGpu" + tag + "Wall"] = tenth(r["prove_wall_ms"])
+    every = list(records.values())
+    facts["SigGpuBytesLo"] = exact(min(int(r["proof_min_bytes"]) for r in every))
+    facts["SigGpuBytesHi"] = exact(max(int(r["proof_max_bytes"]) for r in every))
+    facts["SigGpuVerifyLo"], facts["SigGpuVerifyHi"] = span((float(r["verify_zen5_ms"]) for r in every), 1)
+    facts["SigGpuDevice"] = f"{max(int(r['device_bytes']) for r in every) / 2**30:.2f}"
+    notes = " ".join(source(SIG_CUDA + "README.md").split())
+    controls = re.search(r"accepted all (\d+) proofs of the sweep.*?Each rejected (\d+) cases per leanXMSS workload and "
+                         r"(\d+) for SLH-DSA, (\d+) in total", notes)
+    check(controls and int(controls[1]) == 6 * len(every) and 2 * int(controls[2]) + int(controls[3]) == int(controls[4]),
+          "signature controls")
+    facts.update(SigGpuProofs=controls[1], SigGpuRejected=controls[4])
+    return {"sigcuda": rows(out)}, facts
 
 
 def slot_report():
@@ -609,6 +783,70 @@ def slot_captures():
     return rows(out), facts
 
 
+def slot_aggregate(order):
+    """The compact replay export and its PM60 aggregate opening, in the capture order of the slot table.
+
+    This receipt has a narrower statement than SLDGR: its reader reports no private row constraints.
+    """
+    trials = list(csv.DictReader(source(SLOT_PM + "rtx3080.csv").splitlines()))
+    check({r["slot"] for r in trials} == set(order) and len(trials) == 10
+          and len({r["sha256"] for r in trials}) == 10, "two five-trial aggregate runs")
+    notes = source(SLOT_PM + "README.md")
+    report = {r[0]: r[1:] for r in markdown_tables(notes, "### Single-host replay and CUDA")[0]}
+    check("`execution_proven=false`, `row_constraints_proven=false`" in notes
+          and "The [v10 reader](../README.md) still verifies more private row relations" in notes, "aggregate scope")
+    out, facts, checks = [], {}, []
+    for i, slot in enumerate(order):
+        run = [r for r in trials if r["slot"] == slot]
+        check(sorted(int(r["trial"]) for r in run) == list(range(1, 6)), ("aggregate trial numbers", slot))
+        check(all(r["verified"] == "signed_ledger_bls_and_pm60_aggregates" and r["execution_proven"] == "false"
+                  and r["row_constraints_proven"] == "false" and r["same_slot_finality"] == str(i == 1).lower()
+                  for r in run), ("aggregate verification scope", slot))
+        check(all(float(r["resident_through_write_ms"]) < float(r["replay_pack_ms"]) < float(r["end_to_end_ms"])
+                  and max(float(r["zen5_wall_ms"]), float(r["i9_wall_ms"])) < 15 for r in run),
+              ("replay exceeds the resident opening, and launch-inclusive checks stay under 15 ms", slot))
+
+        def middle(key):
+            return f"{median(float(r[key]) for r in run):,.3f}"
+
+        (compact,) = {int(r["compact_bytes"]) for r in run}
+        row = [slot, exact(compact), middle("replay_pack_ms"), middle("handoff_ms"), middle("resident_through_write_ms"),
+               middle("end_to_end_ms"), exact(median(int(r["bytes"]) for r in run)), middle("zen5_ms"), middle("i9_ms")]
+        check(report[slot] == row[1:], ("aggregate CSV and report", slot))
+        out.append(row)
+        tag = "AB"[i]
+        facts["SlotPmMega" + tag] = f"{compact / 1e6:.1f}"
+        facts["SlotPmResident" + tag] = row[4]
+        facts["SlotPmBytes" + tag] = row[6]
+        checks += [number(row[7]), number(row[8])]
+    facts["SlotPmVerifyLo"], facts["SlotPmVerifyHi"] = span(checks, 2)
+    return rows(out), facts
+
+
+def osaka_runs(text):
+    """End-to-end CUDA proving and single-core reading of the two Osaka blocks, as the report tabulates them."""
+    proving = markdown_tables(text, "#### CUDA proving")[0]
+    reading = markdown_tables(text, "#### Single-core standalone verification")[0]
+    (blocks,) = markdown_tables(text, "## Recorded blocks")
+    check("Direct proving creates no witness scratch files" in text and "three fresh processes per capture" in text
+          and "Five fresh CPU-only processes per block and machine" in text and "pinned to logical CPU 8" in text,
+          "Osaka timing boundary")
+    out = {}
+    for tag, prove, read, block in zip("AB", proving, reading, blocks, strict=True):
+        check(prove[0] == read[0] == block[0], "Osaka block order")
+        wall = re.fullmatch(r"([\d,.]+) \(([\d,.]+)–([\d,.]+)\)", prove[1])
+        pure = re.fullmatch(r"([\d,.]+) \(([\d,.]+)–([\d,.]+)\)", read[2])
+        check(wall and pure and number(wall[2]) <= number(wall[1]) <= number(wall[3])
+              and number(pure[2]) <= number(pure[1]) <= number(pure[3]), ("Osaka ranges", prove[0]))
+        out["EvmProve" + tag] = f"{number(wall[1]) / 1000:.1f}"
+        out["EvmProveMin" + tag] = f"{number(wall[2]) / 1000:.1f}"
+        out["EvmVerify" + tag] = f"{number(pure[1]) / 1000:.2f}"
+        out["EvmRss" + tag] = f"{number(read[3]) / 1024:.1f}"
+        out["EvmHost" + tag] = f"{number(prove[3]) / 2**30:.1f}"
+        out["EvmGas" + tag] = f"{number(block[1]) / 1e6:.2f}"
+    return out
+
+
 def osaka():
     """Check the lengths of the distributed files against both block reports."""
     text = source(OSAKA + "README.md")
@@ -627,6 +865,7 @@ def osaka():
         for name, value in (("Block", exact(block)), ("Tx", record[2]), ("Blocks", blocks),
                             ("Bytes", size)):
             out["Evm" + name + tag] = value
+    out.update(osaka_runs(text))
     return out
 
 
@@ -648,7 +887,7 @@ def spark():
 
 def qwen():
     """Keep private checkpoint checks separate from the public two-layer fixture."""
-    r = data(QWEN)
+    r = json.loads(archived_source(QWEN, INFERENCE_REV))
     fold, routing = r["private_reduction"], r["routing"]
     check(r["repo"] == "Qwen/Qwen4-35B-A3B" and r["layers"] == 40 and r["format"] == "Q4TEXT02"
           and r["status"] == "private_reductions_only" and not r["public_inference_verified"]
@@ -665,6 +904,82 @@ def qwen():
           and packet[key]["probes"] == 25 for key in ("native_tamper", "wasm_tamper")), "two-layer fixture")
     return {"QwenBlocks": exact(fold["blocks"]), "QwenSkip": str(routing["unselected_percent"]),
             "QwenBytes": exact(packet["proof_bytes"]), "QwenWasm": short(wasm["median_ms"])}
+
+
+def native_opening():
+    """The native INT4 model commitment over PM60 and its folded-vector opening of one expert layer."""
+    notes = archived_source(NATIVE + "README.md", INFERENCE_REV)
+    bench = json.loads(archived_source(NATIVE + "benchmarks.json", INFERENCE_REV))
+    wasm = json.loads(archived_source(NATIVE + "wasm-bench.json", INFERENCE_REV))
+    layout = bench["full_layout"]
+    check(bench["scope"] == wasm["scope"] == "layer31" and bench["full_inference_proof"] is False
+          and bench["gpu"] is False and bench["full_measurements"] is None
+          and "**A successful public check does not establish 40-layer Qwen inference.**" in notes, "native opening scope")
+    check(layout["native_blocks"] == layout["int4_blocks"] + layout["byte_blocks"]
+          and layout["weight_bitness_rounds"] == 0, "native block layout")
+    out = {"NativeBlocks": exact(layout["native_blocks"]), "NativeBlocksOld": exact(layout["legacy_blocks"]),
+           "NativeRatio": f"{layout['legacy_blocks'] / layout['native_blocks']:.2f}"}
+    cells = [(host, web, mode) for host, web in zip(bench["results"], wasm["results"], strict=True)
+             for mode in ("public", "masked")]
+    check(len(cells) == 4 and all(host["cpu"] == web["cpu"] for host, web, _ in cells), "native opening hosts")
+    for host, web, mode in cells:
+        run, native, node = host["modes"][mode], host["modes"][mode]["native"], web["modes"][mode]
+        (experts,) = {x["distinct_experts"] for x in run["samples"]}
+        check(len(run["samples"]) == 3 and run["replay_passed"] and experts == 119
+              and native["trials"] == node["trials"] == 200 and native["rejected"] == node["rejected"] == 25
+              and native["receipt_bytes"] == node["receipt_bytes"]
+              and run["median_open_s"] == median(x["total_open_s"] for x in run["samples"]),
+              ("native opening samples", host["cpu"], mode))
+    ryzen = bench["results"][0]["modes"]
+    check("Ryzen" in bench["results"][0]["cpu"], "native opening host order")
+    out["NativeOpenPublic"] = f"{1000 * ryzen['public']['median_open_s']:.1f}"
+    out["NativeOpenMasked"] = f"{1000 * ryzen['masked']['median_open_s']:.1f}"
+    sizes = [host["modes"][mode]["native"]["receipt_bytes"] for host, _, mode in cells]
+    out["NativeBytesLo"], out["NativeBytesHi"] = exact(min(sizes)), exact(max(sizes))
+    out["NativeVerifyLo"], out["NativeVerifyHi"] = span((host["modes"][mode]["native"]["median_ms"] for host, _, mode in cells), 2)
+    out["NativeWasmLo"], out["NativeWasmHi"] = span((web["modes"][mode]["median_ms"] for _, web, mode in cells), 2)
+    return out
+
+
+def sinter():
+    """Artifact sizes and receipt checks of the Lean verifier compiled by Sinter, and the two splice records."""
+    notes = source(SINTER)
+    (artifacts,) = markdown_tables(notes, "## Artifacts")
+    (timings,) = markdown_tables(notes, "## Measurements")
+    size = {r[0].strip("`"): r[1] for r in artifacts}
+    flat = " ".join(notes.split())
+    check("Static x86-64 ELF64, no interpreter or dynamic section" in flat and "zero LC_LOAD_DYLIB commands" in flat
+          and "zero imports" in flat and "There are zero DT_NEEDED entries and no libc or libleanshared dependency" in flat,
+          "Sinter artifact inspection")
+    out = {"SinterElfBytes": size["checker"], "SinterDylibBytes": size["libpm60.dylib"], "SinterWasmBytes": size["pm60.wasm"]}
+    check([r[0] for r in timings] == ["simon128", "sha256", "blake3", "rv64im"], "Sinter fixtures")
+    lengths = [int(number(r[1])) for r in timings]
+    out["SinterProofLo"], out["SinterProofHi"] = exact(min(lengths)), exact(max(lengths))
+    out["SinterElfLo"], out["SinterElfHi"] = span((float(r[2]) for r in timings), 1)
+    out["SinterWasmLo"], out["SinterWasmHi"] = span((float(r[3]) for r in timings), 1)
+    out["SinterIntelLo"], out["SinterIntelHi"] = span((float(x) for r in timings for x in r[4:6]), 1)
+    # Proof-carrying splices: compute units of the settlement in both runtimes, and the native vector addition.
+    splice = source(SPLICE + "README.md")
+    runs = {name: {r["case"]: r for r in csv.DictReader(source(SPLICE + "bytes/" + name).splitlines())}
+            for name in ("agave.csv", "trjitt.csv")}
+    cost = {name: {case: (r["status"], r[[k for k in r if k.endswith("cu")][0]]) for case, r in table.items()}
+            for name, table in runs.items()}
+    check(cost["agave.csv"] == cost["trjitt.csv"] and len(cost["agave.csv"]) == 17
+          and cost["agave.csv"]["settle"][0] == "0", "both runtimes agree on all 17 cases")
+    units = int(cost["agave.csv"]["settle"][1])
+    check(f"consumed **{units:,} CU**" in splice and 66521 + 1401 == units, "settlement compute units")
+    out["SpliceUnits"] = exact(units)
+    out["SpliceShare"] = f"{100 * units / 1400000:.2f}"
+    proofs = sum(len(re.findall(r"^\s*(?:private |protected |@\[[^\]]*\] )*theorem ", (root / SPLICE / f.name).read_text(), re.M))
+                 for f in sorted((root / SPLICE).glob("*.lean")))
+    check(f"There are {proofs} named theorems including local lemmas" in splice, "splice theorem count")
+    out["SpliceTheorems"] = str(proofs)
+    (hosts,) = markdown_tables(splice, "## Native polynomial accumulation")[1:]
+    for tag, name, row in zip(("Intel", "Zen", "Arm"), ("x64-i9.csv", "x64-zen5.csv", "arm64.csv"), hosts, strict=True):
+        trials = [float(r["ns_per_vector"]) for r in csv.DictReader(source(SPLICE + name).splitlines())]
+        check(len(trials) == 11 and f"{median(trials):.6f}" == row[2], ("native splice median", name))
+        out["Splice" + tag + "Ns"] = f"{median(trials):.3f}"
+    return out
 
 
 def full_proof(r, name):
@@ -740,19 +1055,33 @@ def repo_records():
 
 def render():
     result = archived()
-    for part in (lattice, spread_table, cuda_compact, vulkan_compact, cpu_compact, stage_tables, metal_paired, rv_guests,
-                 facts):
+    for part in (lattice, spread_table, cuda_compact, vulkan_compact, cpu_compact, stage_tables, metal_paired,
+                 lean_compact, rv_guests, facts):
         result.update(part())
     repo_records()
     check(set(result) == set(GENERATED) | set(ARCHIVED), sorted(result))
     return result
 
 
+# Every formula of the abstract, with the plain text the deposits print for it.
+ABSTRACT_NOTATION = (
+    (r"$z(z-1)\ge0$", "z(z-1)>=0"),
+    (r"$\Ro$", "R_36"),
+    (r"$p=2^{60}-399$", "p=2^60-399"),
+    (r"$K\le1{,}024$", "K<=1,024"),
+    (r"$\log_2K$", "log2(K)"),
+    ("$K+1$", "K+1"),
+    ("$K$", "K"),
+    ("$z$", "z"),
+)
+
+
 def plain_abstract(main, facts):
     """The deposit uses the exact abstract with the paper's notation rendered as text."""
     body = main.split(r"\textbf{\color{sea}Abstract}\enspace", 1)[1].split(r"\end{list}", 1)[0].strip()
     body = re.sub(r"\\fact([A-Za-z]+)(?:\{\})?", lambda m: facts[m[1]], body)
-    body = body.replace(r"$\Ro$", "R_36").replace("$K$", "K").replace("$K+1$", "K+1")
+    for tex, plain in ABSTRACT_NOTATION:
+        body = body.replace(tex, plain)
     body = body.replace(r"\%", "%").replace("~", " ").replace(r"\,", " ")
     check(not re.search(r"[\\{}$]|\n\s*\n", body), "untranslated TeX or multiple paragraphs in deposit abstract")
     return " ".join(body.split())
@@ -761,15 +1090,20 @@ def plain_abstract(main, facts):
 def description(abstract, values):
     from html import escape
     return (
-        "<p><strong>SPLIFF v0.2.0, 29 December 2026</strong></p>"
+        "<p><strong>SPLIFF v0.2.0, 30 December 2026</strong></p>"
         f"<p>{escape(abstract)}</p>"
         "<p>The four Lean roots at 05ab8b2 contain 8,597 kernel-checked theorem constants, including "
         "generated and private declarations. Table 6 lists the scope of each result. "
-        "A separate supplement at a84755e checks shared-block extraction and a public-coin PM60 model. We describe both the dual-CRT cascade "
-        "and the single-ring SPLIFF-PM60 design.</p>"
-        f"<p>Recorded Osaka proofs occupy {values['EvmBytesA']} and {values['EvmBytesB']} bytes. "
+        "A separate supplement at a84755e checks shared-block extraction and a public-coin PM60 model, and a second "
+        "at 6cbf6c3 checks the pinned PM60 receipt reader that Sinter compiles to a static ELF, an ARM64 library and "
+        "WebAssembly. We describe both the dual-CRT cascade and the single-ring SPLIFF-PM60 design.</p>"
+        f"<p>An RV64IM guest sweep reaches {values['RvFibMhz']} million instructions per second at "
+        f"{values['RvLong']} retired instructions. All-GPU batches of 64 SLH-DSA and 1,408 leanXMSS signatures prove in "
+        f"{values['SigGpuSlhWall']} to {values['SigGpuShaWall']} ms. "
+        f"Recorded Osaka proofs occupy {values['EvmBytesA']} and {values['EvmBytesB']} bytes. "
         f"The shorter SparkProve example has a WebAssembly verification median of {values['SparkShortWasm']} ms. "
-        f"The Qwen4 replay covers {values['QwenBlocks']} blocks in a {values['QwenBytes']}-byte proof.</p>"
+        f"The Qwen4 replay covers {values['QwenBlocks']} blocks in a {values['QwenBytes']}-byte proof. "
+        "None of these application receipts proves complete execution or inference; the paper states the relation each one checks.</p>"
         "<p>Predominantly AI-generated work directed by Ember Arlynx. "
         "Code and data are available at <code>https://github.com/emberian/spliff</code>.</p>"
     )

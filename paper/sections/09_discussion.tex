@@ -13,7 +13,7 @@ SPLIFF & Zen~5, \factCpuThreads{} threads & Module, FS & Open & \factCpuRate & \
 SPLIFF & RTX~3080, GPU & Module, FS & Open & \factBestRate & \factBestBytes{} B\\
 \bottomrule
 \end{tabularx}
-\src{Flock reports the best of three warm runs. Peak batches are $2^{14}/2^{16}$ for Flock and $2^{12}/2^{13}$ for Binius64. ZK support does not establish that hiding was enabled. FastBool times Booleanity over a 64-bit prime without the commitment and opening. SPLIFF uses medians on native private-input circuits at $K=256$ on Zen~5 and arity \factBestK on CUDA. Module and FS denote experimental module commitments and Fiat--Shamir. No matched security level or hardware normalization is implied.}
+\src{Flock reports the best of three warm runs. Peak batches are $2^{14}/2^{16}$ for Flock and $2^{12}/2^{13}$ for Binius64. ZK support does not establish that hiding was enabled. FastBool times Booleanity over a 64-bit prime without the commitment and opening. SPLIFF uses medians on native private-input circuits at $K=256$ on Zen~5 and arity \factBestK{} on CUDA. Module and FS denote experimental module commitments and Fiat--Shamir. No matched security level or hardware normalization is implied.}
 \end{table*}
 
 \lead{Integer arithmetization.}
@@ -34,4 +34,4 @@ Greyhound~\cite{greyhound} gives sublinear verification for lattice polynomial e
 We specialize the bad-state analysis of round-by-round and state-restoration soundness~\cite{rbr,bcs}. The conditional quantum bounds separate finite search from the comparisons needed to apply quantum-oracle transformations~\cite{cms,dfms,dfm}. \Cref{tab:gap} states what the Lean checks require.
 
 \subsection{Conclusion}
-SPLIFF reduces integer bitness to a packed Gram calculation and a short fold. Counting the cross terms saves one response at arity 256 and none at 1,024. The interactive extraction theorem reads each response. Extending extraction to hidden digits and proving simulation for the full compact view remain open. At arity 256 the raw baseline is faster. Across the compact experiments SPLIFF has the lower median in \factWins{} of \factComparisons{} pairs, with overlapping trial ranges in \factOverlap.
+SPLIFF reduces integer bitness to a packed Gram calculation and a short fold. Counting the cross terms saves one response at arity 256 and none at 1,024. The interactive extraction theorem reads each response. Extending extraction to hidden digits and proving simulation for the full compact view remain open. At arity 256 the raw baseline is faster. Across the compact experiments SPLIFF has the lower median in \factWins{} of \factComparisons{} pairs, with overlapping trial ranges in \factOverlap, and in \factLeanWins{} of \factLeanPairs{} further pairs on Lean-emitted descriptors. Every application receipt proves a narrower relation than the computation it accompanies.

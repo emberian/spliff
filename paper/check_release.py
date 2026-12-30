@@ -21,7 +21,7 @@ base = Path(__file__).resolve().parent
 root = base.parent
 SECTIONS = "intro prelim arith fold closure lean hardware apps discussion".split()
 APPENDICES = "proofs tables".split()
-TABLES, FIGURES, THEOREMS, CITATIONS = 22, 3, 3, 56
+TABLES, FIGURES, THEOREMS, CITATIONS = 25, 3, 3, 57
 
 
 def require(ok, why):

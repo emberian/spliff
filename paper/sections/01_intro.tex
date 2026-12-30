@@ -23,8 +23,25 @@
 \caption{The explicit-response fold ends at the fourth box. Here $c_a$ absorbs the public contribution for column $a$. The last two boxes replace transmission of the full response in an experimental compact format. One full-height quadratic sumcheck can require several reads of the trace.}\label{fig:pipeline}
 \end{figure*}
 
+\noindent\textbf{For every integer $z$, the product $z(z-1)$ is nonnegative, and it vanishes exactly at $0$ and $1$.} A sum of these defects over an integer trace is therefore zero exactly when every entry is a bit. SPLIFF proves batches of Boolean and bounded-arithmetic circuit evaluations from this one positive-cone test, in three steps.
+
+\lead{Gates are affine rows.}
+Each Boolean gate becomes an affine integer expression that must itself be a bit. An AND gate stores one integer and needs no multiplication constraint (\cref{sec:arith}).
+
+\lead{Bitness is a Gram matrix.}
+For $K$ columns $V$ of such expressions, the diagonal of $G=V\tp V$ must equal the column sums. The prover computes $G$ over $\Z$ from $K(K+1)/2$ population counts of wordwise ANDs. An Ampere GPU evaluates them as 1-bit tensor-core products.
+
+\lead{An integer fold comes first.}
+At most 19 signed-byte combinations fold $K\le1{,}024$ columns into short integer responses. The quadratic sumcheck that replaces the verifier's full-height product then runs over rows alone. For 16,384 SHA-256 instances a flat Booleanity sumcheck over rows and columns has 29 rounds. At $K=256$ ours has 21, and packed integer arithmetic replaces the eight column rounds (\cref{sec:fold,sec:fair}).
+
+\lead{Two compact openings.}
+A dual-CRT block commitment followed by a cascade over $\Ro$ produces the paired measurements of \cref{sec:hardware}. SPLIFF-PM60 keeps every layer in one ring modulo $2^{60}-399$ and so needs no cross-field bridge (\cref{sec:closure}).
+
+\lead{Scope.}
+The knowledge-soundness theorem and its Lean check concern a verifier that reads the folded response. Both compact formats are experimental. Their extraction and hiding are open, and each application receipt in \cref{sec:apps} proves a stated relation that is narrower than complete execution or inference (\cref{tab:gap,tab:apps}).
+
 \subsection{Boolean gates as integer rows}
-One 64-bit instruction computes 64 Boolean products at once. We want to retain this parallelism while proving that a batch of circuits computed the claimed outputs. We start with one AND gate and ask which of its constraints require multiplication.
+One 64-bit instruction computes 64 Boolean products at once. We want to keep this parallelism while proving that a batch of circuits computed the claimed outputs. We start with one AND gate and ask which of its constraints require multiplication.
 
 \lead{A running example.}
 An AND gate with inputs $b_1,b_2$ stores one new integer $z$ and has the wires $v=(b_1,\,b_2,\,b_1+b_2-2z)$. If the first two are bits, the third is a bit exactly when $z=b_1b_2$, and it then equals $b_1\oplus b_2$. This product form of the NAND construction of Williams and Xi~\cite[Lemma~3.2]{wx} needs one affine bit test and no separate multiplication constraint. Two executions, on inputs $(1,1)$ and $(1,0)$, give the wire columns $v_1=(1,1,0)$ and $v_2=(1,0,1)$, with Gram matrix
@@ -33,7 +50,7 @@ An AND gate with inputs $b_1,b_2$ stores one new integer $z$ and has the wires $
 \]
 Its diagonal gives the two column sums. Its off-diagonal counts the one position where both columns have a one.
 
-The binary-vector test of Lyubashevsky, Nguyen and Plan\c con~\cite[Proving that a vector is binary]{lnp} explains the diagonal. For every integer $z$, $z(z-1)$ is nonnegative and vanishes exactly at zero and one. Thus
+The binary-vector test of Lyubashevsky, Nguyen and Plan\c con~\cite[Proving that a vector is binary]{lnp} explains the diagonal. Since $z(z-1)\ge0$ on $\Z$,
 \[
  v\in\B^N\iff\langle v,v\rangle=\langle\one,v\rangle
  \qquad(v\in\Z^N).
@@ -53,9 +70,9 @@ The \emph{explicit-response fold} sends the entire integer response $Z$. The \em
 
 \subsection{Contributions}
 \begin{enumerate}[label=\textcolor{sea}{\bfseries\arabic*.}]
-\item We give a compiler invariant and a row schedule for integer bit tests, including weighted additions and bounded arithmetic (\cref{sec:arith}).
+\item We give a compiler invariant and a row schedule for integer bit tests, including weighted additions and bounded arithmetic (\cref{sec:arith}). Lean emits the fixture descriptors and, for the Ampere prover, their bit-sliced trace kernels (\cref{sec:leancones}).
 \item We count all Gram cross terms together and derive interactive affine extraction (\cref{thm:gram,thm:lift,thm:knowledge}). The measured width saves one column at $K=256$ and none at $1{,}024$ relative to the diagonal bound. Theorem~$3'$ gives the shared-block variant.
 \item We specify a masked opening over two CRT primes and $\Ro$, and describe a single-ring alternative. We prove component lemmas and identify the remaining composition problem (\cref{sec:closure}).
-\item Lean checks the finite extraction law, a compiled-circuit corollary, conditional cascade results, simulation of an abstract masked view and bounds for specified oracle games (\cref{tab:gap}).
-\item We measure compact implementations against our own FastBool-style baseline (\cref{sec:hardware,sec:apps}). Their end-to-end soundness and hiding are open. The raw front end favours the baseline at $K=256$ (\cref{tab:fair}).
+\item Lean checks the finite extraction law, a compiled-circuit corollary, conditional cascade results, simulation of an abstract masked view, bounds for specified oracle games and a pinned PM60 receipt reader that compiles to freestanding binaries (\cref{tab:gap}).
+\item We measure compact implementations against our own FastBool-style baseline on four devices, and report application experiments up to \factRvLong{} RV64IM instructions per receipt (\cref{sec:hardware,sec:apps}). Their end-to-end soundness and hiding are open. The raw front end favours the baseline at $K=256$ (\cref{tab:fair}).
 \end{enumerate}
