@@ -44,7 +44,8 @@ spliff SUITE WORKLOAD [--rows N] [--input PATH] [--fastbool]
              --fold-k 1024   experimental CPU fold (at least 513 active rows)
              verify-rollup N STATEMENT RECEIPT   derive the key from the guest
   solana     482653434 | 482658242    --input SOLCAP_DIR [--full-trace FILE]
-             Select one transfer by SBNK record index in a JSON sidecar.
+             Prove the signed ledger, certificate, bank and one sBPF transfer.
+             --full-trace replaces the bundled transfer selection.
   solana-vm  spl-transfer (default) | system-transfer | arithmetic
              text-v3 | text-v2   --input RAW_TEXT [--rows STEP_LIMIT]
              SLOT --input SOLCAP_DIR --full-trace FILE

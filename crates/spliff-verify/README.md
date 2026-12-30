@@ -108,6 +108,8 @@ The library builds use `no_std` and `alloc`. Both export `alloc_buf(len)`,
 `init_vk(ptr, len)` and `verify_receipt(statement_ptr, statement_len,
 proof_ptr, proof_len)`. Pass pointers into the current buffer and reload
 views after calls that may grow memory. Failed initialization clears the key.
+The input buffer accepts up to 128 MiB. After initializing the key,
+reuse the buffer for the statement and receipt.
 
 * The `wasm` feature takes canonical `.srel` bytes and uses ordinary
   `vk.verify` for all four standalone tags.

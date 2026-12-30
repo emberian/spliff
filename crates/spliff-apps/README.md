@@ -126,8 +126,8 @@ cargo test --release -p spliff-apps --lib -- --ignored tree_batches full_batch m
   checks every root and the leanXMSS codeword before returning a witness.
   Private compression schedules compute the output directly. The leanXMSS
   BLAKE3 schedule reuses 128 output planes for temporary lanes, leaving
-  room for variable lengths and flags at 16,090 wires. The Solana variant
-  uses 16,218 wires including a variable 64-bit counter.
+  room for variable lengths and flags at 16,090 wires. Solana uses both
+  halves of the 512-bit XOF output and a variable 64-bit counter.
 * ML-DSA-44 accepts a concatenation of 1,312-byte public keys, 32-byte
   messages and 2,420-byte signatures, interleaved per record. Without a file
   it signs deterministic benchmark messages using a public test seed.
@@ -169,7 +169,8 @@ cargo test --release -p spliff-apps --lib -- --ignored tree_batches full_batch m
   Slot 482653434 carries 445 votes for 482653432. Slot 482658242 uses
   its successor's 426 votes for the opened block id. These relations
   assume the supplied epoch registry, leader schedule and marker layouts.
-  They cover the two captures and do not establish full sBPF replay.
+  Both slots include one sBPFv3 transfer and the entire journal's LtHash
+  update. The earlier certificate does not finalize slot 482653434.
   To check every linked signature row and the mutation cases, run
   `cargo test --release -p spliff-apps --lib solana_slot::crypto -- --include-ignored`
   with `SOLCAP_DIR` set.
@@ -213,7 +214,25 @@ lamports followed by data, executable byte, owner and key. A zero balance
 removes the image. The receipt binds RAM to both halves of every BLAKE3
 XOF block, all 1,024 modular differences and the final two SHA-256 hashes.
 
-To prove a selected net change from a capture, use zero-based SBNK
+For a combined proof, `spliff solana` uses the bundled transfer selection
+for the requested slot. The key fixes the starting lattice, account keys
+and BLAKE3 tree layouts. Each non-guest change subtracts a preimage hash
+and adds a postimage hash modulo 65,536. Thirty-two Twist lanes share
+each block address. Because the updates commute, the two guest records
+can run last. Their public starting lattice must equal the journal's
+last write at every coordinate. The final SHA-256 digest must match the
+bank hash inside the signed footer.
+
+```sh
+spliff solana 482658242 --input "$SOLCAP_DIR" --srel slot.srel --statement slot.pub --out slot.proof
+spliff verify slot.srel slot.pub slot.proof
+```
+
+Use the expected verification key and statement. Other journal entries
+are account changes supplied to the proof. Their transaction execution
+and authorization remain outside the guest.
+
+To override the selection, use zero-based SBNK
 record indices. The JSON file supplies `source`, `destination`, `amount`
 and optionally `program` as an array of v3 instruction bytes.
 
@@ -251,7 +270,7 @@ CAPTURES="$ETHCAP_DIR" cargo test -p spliff-apps --release osaka_evm::tests::mai
 The Rust frontend replays Osaka transactions and system calls with REVM,
 checks logs, receipts, withdrawals and gas, then rebuilds the post-state
 root using unchanged trie siblings and the resulting account and slot writes.
-Its 19 streams include static opcode and byte-pair Shout ports, eight
+Its 17 streams on the pinned blocks include opcode and byte-pair Shout ports, eight
 signed 33-bit Twist increments per 256-bit block, and an exact Hotwire
 schedule. Weighted equations check gas and 32-bit ALU limbs. Each
 multiplication digit uses nine five-bit carries between 30-bit limbs.
@@ -260,9 +279,12 @@ absorption interleaves with three eight-round Keccak rows.
 The old emitted descriptors enter the configuration digest. No sorted
 read/write table or LogUp bus is generated.
 
-Replay checks more than the local matrices. In particular the public trie
-records, the opcode gas equations, the virtual operand register and the
-KZG decompression product leave execution and pairing checks in the host.
+The operand window checks each signed increment against the old Twist
+value and the next unsigned word. Replay still checks trie paths and
+account updates on the host. The receipt omits the node and leaf dumps.
+Regenerate Osaka keys and statements before verifying new receipts.
+Opcode gas equations and KZG decompression leave execution and pairing
+checks in the host.
 Some arithmetic inputs still appear as local hints. A successful sample
 does not establish the whole block transition cryptographically.
 
