@@ -14,6 +14,16 @@ these records. It receives no signatures, private trace or prover scratch.
 | leanxmss-blake3 | 1,408 | 2 | 256 | 11 | 461 |
 | leanxmss-sha256 | 1,408 | 2 | 256 | 11 | 707 |
 
+## CUDA batches
+
+The [CUDA prover](cuda/README.md) is a separate application of the Ampere
+compact protocol to the three full batches, with its own wire, public file
+and standalone CPU verifier. On an RTX 3080 its warm median proving times
+were 1.58 s for `leanxmss-blake3`, 2.17 s for `leanxmss-sha256` and 1.41 s
+for `slh-dsa-64`, with proofs of about 112 KB. Its
+[measurements](cuda/rtx3080.csv), negative controls and limits are described
+there. The rest of this page concerns the Metal driver.
+
 ## Short checks
 
 Run from this directory on Apple silicon with Xcode C++20 and Python 3.
