@@ -105,6 +105,15 @@ fn pm60_random_and_maximal_tiles() {
     }
 
     for x in [[0; 64], [1; 64], [P60 - 1; 64]] {
+        // SIMD inner60 has its own paired-slot path. Exercise the scalar
+        // Karatsuba leaves at their maximum directly on that target too.
+        let slot = Slot8([x[0]; 8]);
+        for twist in TWISTS {
+            assert_eq!(
+                slot.mul_twisted(slot, twist).0,
+                schoolbook(&slot.0, &slot.0, twist)
+            );
+        }
         for inverse in [false, true] {
             let mut z = x;
             transform_ring60(&mut z, inverse);

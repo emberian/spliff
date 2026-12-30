@@ -11,55 +11,32 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 
-function maybeWasmOpt(rawBytes, optFlag = '-O3') {
-  const tmp = mkdtempSync(join(tmpdir(), 'spliff-wasm-opt-'));
-  const inPath = join(tmp, 'in.wasm');
-  const outPath = join(tmp, 'out.wasm');
+function build(folded) {
+  const target = folded ? 'spliff_verify' : 'wasm_verify';
+  // Avoid LLVM's level-3 unrolling in the standalone verifier. The
+  // replay adapter has its own size-optimized build and ABI.
+  const level = folded ? 'z' : '2';
+  const env = {
+    ...process.env,
+    CARGO_PROFILE_RELEASE_LTO: 'fat',
+    RUSTFLAGS: `-C target-feature=+simd128 -C opt-level=${level} -C lto=fat -C codegen-units=1 -C embed-bitcode=yes -C strip=symbols`,
+  };
+  delete env.CARGO_ENCODED_RUSTFLAGS;
+  const messages = execFileSync('cargo', [
+    'rustc', '--locked', '-p', 'spliff-verify', '--no-default-features', '--release',
+    '--target', 'wasm32-unknown-unknown', '--message-format=json-render-diagnostics',
+    ...(folded ? ['--features', 'wasm-folded', '--lib', '--crate-type=cdylib'] : ['--example', target]),
+  ], { cwd: root, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] });
+  const artifact = messages.trim().split('\n').map(line => JSON.parse(line))
+    .find(m => m.reason === 'compiler-artifact' && m.target.name === target);
+  const file = artifact?.filenames.find(name => name.endsWith('.wasm'));
+  assert.ok(file, `missing ${target} Wasm artifact`);
   try {
-    execFileSync('wasm-opt', ['--version'], { stdio: 'ignore' });
-    execFileSync('node', ['-e', `require('fs').writeFileSync(${JSON.stringify(inPath)}, Buffer.from(${JSON.stringify(rawBytes.toString('base64'))}, 'base64'))`]);
-    execFileSync('wasm-opt', [optFlag, '--all-features', inPath, '-o', outPath], { stdio: 'ignore' });
-    return readFileSync(outPath);
-  } catch {
-    return rawBytes;
-  } finally {
-    rmSync(tmp, { recursive: true, force: true });
+    return execFileSync('wasm-opt', [folded ? '-Oz' : '-O3', '--all-features', file, '-o', '-']);
+  } catch (error) {
+    if (error.code !== 'ENOENT' || folded) throw error;
+    return readFileSync(file);
   }
-}
-
-function buildLeaf() {
-  const env = {
-    ...process.env,
-    CARGO_PROFILE_RELEASE_LTO: 'fat',
-    RUSTFLAGS: '-C target-feature=+simd128 -C opt-level=z -C lto=fat -C codegen-units=1 -C embed-bitcode=yes -C strip=symbols',
-  };
-  delete env.CARGO_ENCODED_RUSTFLAGS;
-  const messages = execFileSync('cargo', [
-    'build', '-p', 'spliff-verify', '--no-default-features', '--features', 'wasm-folded',
-    '--release', '--target', 'wasm32-unknown-unknown', '--lib',
-    '--message-format=json-render-diagnostics',
-  ], { cwd: root, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] });
-  const artifact = messages.trim().split('\n').map(line => JSON.parse(line))
-    .find(m => m.reason === 'compiler-artifact' && m.target.name === 'spliff_verify');
-  const wasmFile = artifact?.filenames?.find(name => name.endsWith('.wasm'));
-  return wasmFile ? maybeWasmOpt(readFileSync(wasmFile), '-Oz') : null;
-}
-
-function build() {
-  const env = {
-    ...process.env,
-    CARGO_PROFILE_RELEASE_LTO: 'fat',
-    RUSTFLAGS: '-C target-feature=+simd128 -C opt-level=3 -C lto=fat -C codegen-units=1 -C embed-bitcode=yes -C strip=symbols',
-  };
-  delete env.CARGO_ENCODED_RUSTFLAGS;
-  const messages = execFileSync('cargo', [
-    'build', '-p', 'spliff-verify', '--no-default-features', '--release',
-    '--target', 'wasm32-unknown-unknown', '--example', 'wasm_verify',
-    '--message-format=json-render-diagnostics',
-  ], { cwd: root, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] });
-  const artifact = messages.trim().split('\n').map(line => JSON.parse(line))
-    .find(m => m.reason === 'compiler-artifact' && m.target.name === 'wasm_verify');
-  return maybeWasmOpt(readFileSync(artifact.filenames.find(name => name.endsWith('.wasm'))), '-O3');
 }
 
 export function instantiate(wasmBytes, maxBytes = 290000) {
@@ -143,9 +120,16 @@ export function benchmark(w, relation, statement, proof) {
 }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
-  assert.ok(process.argv.length <= 3, 'usage: bench_wasm_verify.mjs [fixture-directory]');
-  const bytes = build();
-  const w = instantiate(bytes);
-  const result = benchmark(w, ...(process.argv[2] ? fixture(process.argv[2]) : generate()));
-  console.log(JSON.stringify({ ...result, wasm_bytes: bytes.length, wasm_imports: 0, clean: true }));
+  assert.ok(process.argv.length <= 3, 'usage: bench_wasm_verify.mjs [fixture-directory | --check-folded-size]');
+  const folded = process.argv[2] === '--check-folded-size';
+  const bytes = build(folded);
+  if (folded) {
+    const w = instantiate(bytes, 48 * 1024 - 1);
+    for (const name of ['alloc_buf', 'init_vk', 'verify_receipt']) assert.equal(typeof w[name], 'function');
+    console.log(JSON.stringify({ feature: 'wasm-folded', wasm_bytes: bytes.length, wasm_imports: 0 }));
+  } else {
+    const w = instantiate(bytes);
+    const result = benchmark(w, ...(process.argv[2] ? fixture(process.argv[2]) : generate()));
+    console.log(JSON.stringify({ ...result, wasm_bytes: bytes.length, wasm_imports: 0, clean: true }));
+  }
 }

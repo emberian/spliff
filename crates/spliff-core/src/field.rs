@@ -167,28 +167,15 @@ impl Slot8 {
         Self(out)
     }
 
-    /// Multiply in F_P60[X]/(X^8 - twist) (27 wide products on native; compact schoolbook on wasm32).
+    /// Multiply in F_P60[X]/(X^8 - twist). Three Karatsuba levels use
+    /// 27 wide products before the twist reduction on every target.
     #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub fn mul_twisted(self, rhs: Self, twist: u64) -> Self {
-        #[cfg(target_arch = "wasm32")]
-        {
-            let mut p = [0u128; 15];
-            for i in 0..8 {
-                let ai = self.0[i];
-                for j in 0..8 {
-                    p[i + j] += wide_mul(ai, rhs.0[j]);
-                }
-            }
-            Self(fold8(p, twist))
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let a = eval8(self.0, core::ops::Add::add);
-            let b = eval8(rhs.0, core::ops::Add::add);
-            let p = core::array::from_fn(|i| W(wide_mul(a[i], b[i])));
-            Self(fold8(interpolate(p), twist))
-        }
+        let a = eval8(self.0, core::ops::Add::add);
+        let b = eval8(rhs.0, core::ops::Add::add);
+        let p = core::array::from_fn(|i| W(wide_mul(a[i], b[i])));
+        Self(fold8(interpolate(p), twist))
     }
 
     #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
@@ -550,7 +537,8 @@ pub(crate) fn eval8<T: Copy>(v: [T; 8], add: impl Fn(T, T) -> T) -> [T; 27] {
     leaves
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+#[cfg_attr(target_arch = "wasm32", inline(never))]
 fn interpolate4(p: &[W<u128>]) -> [W<u128>; 7] {
     let lo = [p[0], p[2] - p[0] - p[1], p[1]];
     let hi = [p[3], p[5] - p[3] - p[4], p[4]];
@@ -651,7 +639,7 @@ fn inner_scalar(a: &[Ring60], b: &[Ring60]) -> Ring60 {
                 let u = eval8(x[8 * i..8 * i + 8].try_into().unwrap(), core::ops::Add::add);
                 let v = eval8(y[8 * i..8 * i + 8].try_into().unwrap(), core::ops::Add::add);
                 for k in 0..27 {
-                    acc[k] += W(u[k] as u128 * v[k] as u128);
+                    acc[k] += W(wide_mul(u[k], v[k]));
                 }
             }
             accumulate(&mut out, i, acc);

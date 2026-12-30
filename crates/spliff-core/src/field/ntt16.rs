@@ -186,7 +186,7 @@ impl Pointwise {
                 let a = &a.as_chunks::<8>().0[i];
                 let b = &b.as_chunks::<8>().0[i];
                 for k in 0..8 {
-                    acc[k] += a[k] as u128 * b[k] as u128;
+                    acc[k] += super::wide_mul(a[k], b[k]);
                 }
             }
             *group = acc;

@@ -114,6 +114,12 @@ views after calls that may grow memory. Failed initialization clears the key.
 * The `wasm-folded` feature is the legacy replay adapter. It takes the output
   of `FoldBinding::to_bytes` from a trusted replay.
 
+Run `node scripts/bench_wasm_verify.mjs --check-folded-size` with Binaryen's
+`wasm-opt` installed to check the replay adapter's exports, zero imports and
+size below 48 KiB. The standalone single-table example includes the relation
+decoder and standalone PCS checks. `make wasm` benchmarks that larger module
+and reports its size separately.
+
 With the `wasm32-unknown-unknown` target and Node installed, run both ABI
 tests. They check zero host imports, valid receipts, modified proofs and
 statements, and invalid key initialization.
