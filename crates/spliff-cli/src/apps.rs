@@ -664,12 +664,13 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     );
     for (t, s) in w.srel.tables.iter().zip(w.streams()) {
         println!(
-            "  {}  rows={} wires={} hints={} equations={}",
+            "  {}  rows={} wires={} hints={} equations={} onehot_chunks={}",
             t.name,
             s.total_rows(),
             t.num_wires,
             t.num_hints,
-            t.constraints.len()
+            t.constraints.len(),
+            t.onehot_chunks.len()
         );
     }
     if let Some(path) = statement {
