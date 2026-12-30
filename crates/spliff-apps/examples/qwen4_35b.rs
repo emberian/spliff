@@ -10,9 +10,19 @@ use std::{fs, io::Write, path::Path, time::Instant};
 
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    let (inputs, emit) = match args.as_slice() {
+    let (args, range) = match args.as_slice() {
+        [inputs @ .., flag, first, last] if flag == "--tamper" => {
+            let range = first.parse::<usize>()?..last.parse::<usize>()?;
+            if range.is_empty() || range.end > 25 {
+                return Err("bad tamper range".into());
+            }
+            (inputs, Some(range))
+        }
+        all => (all, None),
+    };
+    let (inputs, emit) = match args {
         [inputs @ .., flag, file] if flag == "--emit-srel" => (inputs, Some(file)),
-        _ => (args.as_slice(), None),
+        _ => (args, None),
     };
     let [case, model, request, dir] = inputs else {
         return Err("usage: qwen4_35b CASE MODEL REQUEST DIRECTORY [--emit-srel NEW_FILE]".into());
@@ -69,6 +79,16 @@ fn main() -> Result<()> {
         return Ok(());
     }
     assert_eq!(std::env::var("RAYON_NUM_THREADS")?, "1");
+    if let Some(range) = range {
+        for i in range {
+            let at = i * (proof.len() - 1) / 24;
+            proof[at] ^= 1 << (i % 8);
+            assert!(!vk.verify(&stmt, &proof));
+            proof[at] ^= 1 << (i % 8);
+            println!("{i}");
+        }
+        return Ok(());
+    }
     let mut ns = [0u64; 5];
     for n in &mut ns {
         let start = Instant::now();
@@ -76,16 +96,10 @@ fn main() -> Result<()> {
         *n = start.elapsed().as_nanos() as u64;
     }
     ns.sort_unstable();
-    for i in 0..25 {
-        let at = i * (proof.len() - 1) / 24;
-        proof[at] ^= 1 << (i % 8);
-        assert!(!vk.verify(&stmt, &proof));
-        proof[at] ^= 1 << (i % 8);
-    }
     stmt[0] ^= 1;
     assert!(!vk.verify(&stmt, &proof));
     println!(
-        "{case},{:?},{},{},{:.3},25,0",
+        "{case},{:?},{},{},{:.3}",
         p.profile,
         p.columns,
         proof.len(),

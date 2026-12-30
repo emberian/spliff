@@ -1,6 +1,7 @@
 """Measure one SPLF60 subclaim or check digest agreement with Q4ROWS01."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -72,6 +73,8 @@ def audit(root, receipt=None, case=None):
             at = 41 + 32 * (256 * layer + int(entry))
             leaves.append(catalog[at:at+32])
     tok = Tokenizer.from_file(str(root / "weights/tokenizer.json"))
+    if hasattr(tok, "compile"):
+        tok = tok.compile()
     print(json.dumps(dict(generated=tok.decode(list(generated)), ids=generated,
                           distinct_layer_experts=distinct, selected=20480, skipped=634880)))
     if receipt is None:
@@ -110,17 +113,38 @@ def measure(args):
         (dest / "prove.log").write_text(log)
         print(log, flush=True)
         audit(root, dest, case)
-    elif args.action == "native":
-        text = subprocess.check_output([*pin, release / "examples/qwen4_35b", case,
-                                        PUBLIC / "model.pub", req, dest], env=one, text=True)
-        (dest / "native.csv").write_text(text)
-        print(text)
-    elif args.action == "wasm":
-        wasm = release.parent / "wasm32-unknown-unknown/release/spliff_verify.wasm"
-        text = subprocess.check_output([*pin, "node", "--single-threaded",
-                                        HERE / "qwen4_35b_real.mjs", wasm, dest], env=one, text=True)
-        (dest / "wasm.json").write_text(text)
-        print(text)
+    elif args.action in ("native", "wasm"):
+        if args.action == "native":
+            command = [release / "examples/qwen4_35b", case, PUBLIC / "model.pub", req, dest]
+        else:
+            wasm = release.parent / "wasm32-unknown-unknown/release/spliff_verify.wasm"
+            command = ["node", "--single-threaded", HERE / "qwen4_35b_real.mjs", wasm, dest]
+        # Only one reader runs during timing. Mutation trials are independent
+        # single-core processes, each accepting the valid receipt first.
+        text = subprocess.check_output([*pin, *command], env=one, text=True).strip()
+        print(text, flush=True)
+        cpus = sorted(os.sched_getaffinity(0))
+        jobs = min(args.jobs, len(cpus), 25)
+        if jobs < 1:
+            raise ValueError("expected a positive trial worker count")
+
+        def check(j):
+            cpu = cpus[(cpus.index(args.cpu) + j) % len(cpus)]
+            limits = [str(25 * k // jobs) for k in (j, j + 1)]
+            out = subprocess.check_output(["taskset", "-c", str(cpu), *command,
+                                           "--tamper", *limits], env=one, text=True)
+            return list(map(int, out.splitlines()))
+
+        with ThreadPoolExecutor(jobs) as pool:
+            rejected = [i for group in pool.map(check, range(jobs)) for i in group]
+        if rejected != list(range(25)):
+            raise ValueError("incomplete tamper sweep")
+        if args.action == "native":
+            (dest / "native.csv").write_text(f"{text},{len(rejected)},0\n")
+        else:
+            result = dict(json.loads(text), tamper_rejections=len(rejected), false_accepts=0)
+            (dest / "wasm.json").write_text(json.dumps(result) + "\n")
+        print("rejected all 25 mutations", flush=True)
     else:
         native = (dest / "native.csv").read_text().strip().split(",")
         wasm = json.loads((dest / "wasm.json").read_text())
@@ -141,6 +165,7 @@ if __name__ == "__main__":
     parser.add_argument("case", nargs="?", choices=CASES)
     parser.add_argument("dest", type=Path, nargs="?")
     parser.add_argument("--cpu", type=int, default=2)
+    parser.add_argument("--jobs", type=int, default=5, help="workers for untimed mutations")
     args = parser.parse_args()
     if args.action == "audit":
         audit(args.root, args.dest, args.case)
