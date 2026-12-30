@@ -159,6 +159,10 @@ impl Default for CpuEngine {
 }
 
 impl FusedTableEngine for CpuEngine {
+    fn accelerated_b4(&self) -> bool {
+        self.isa != Isa::Scalar
+    }
+
     fn packed_b4(
         &self,
         layout: &spliff_prover::stage1::FoldedLayout,

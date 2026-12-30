@@ -455,6 +455,48 @@ fn composite_range_parity() {
 #[cfg(feature = "spliff-apps")]
 #[test]
 #[ignore = "requires sm_86 CUDA and freshly compiled PTX"]
+fn composite_resident_sessions() {
+    use spliff_apps::hashes::{batch, Hash};
+    use spliff_cpu::composite::CompositeEngine;
+    use spliff_prover::stage1::FoldedLayout;
+    use spliff_verify::links::fold::Layout;
+
+    // The CPU is deliberately first in cost order. It can produce packed
+    // images, but must decline each of the three device sessions.
+    let mut fleet = CompositeEngine::new(1);
+    fleet.add(
+        CudaAmpereEngine::try_new().unwrap(),
+        std::time::Duration::from_millis(50),
+    );
+    let n = 8193;
+    let w = batch(Hash::Sha256, n, false).unwrap();
+    let s = &w.srel;
+    let inputs = w.streams();
+    let mode = PrivacyMode::ZkConstantTime;
+    let (l, shape) = spliff_verify::b4_folded::layout(s, n, &w.statement).unwrap();
+    let fl = FoldedLayout::for_schedule(s, &l, Some(&shape)).unwrap();
+    let mut b4 = fleet
+        .resident_b4_fold(s, &fl, &inputs, &w.statement, mode)
+        .unwrap();
+    assert!(!b4.b4_images().unwrap().is_empty());
+    drop(b4);
+    let l = Layout::for_folded(s, vec![n], &w.statement, false).unwrap();
+    let fl = FoldedLayout::new(s, &l).unwrap();
+    let pm60 = fleet
+        .resident_fold(s, &fl, &inputs, &w.statement, mode)
+        .unwrap();
+    drop(pm60);
+    let pole = spliff_core::E4([3, 7, 11, 13]);
+    let mut tree = fleet
+        .b4_range_tree(&vec![0; 65536], 32768, &vec![1; 32768], pole)
+        .unwrap();
+    tree.layer(0).unwrap();
+    assert_eq!(tree.pairs().unwrap().len(), 1);
+}
+
+#[cfg(feature = "spliff-apps")]
+#[test]
+#[ignore = "requires sm_86 CUDA and freshly compiled PTX"]
 fn standalone_b4_parity() {
     use spliff_apps::hashes::{batch, Hash};
     use spliff_core::{SpliffProof, TerminalProfile};

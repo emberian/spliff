@@ -49,6 +49,14 @@ fn main() {
     let profile = TerminalProfile::ZeroAbortZk;
     let start = Instant::now();
     let proof = match args[0].as_str() {
+        "auto" => spliff_prover::try_prove_relation_with_profile(
+            &engine,
+            &w.srel,
+            &w.statement,
+            &streams,
+            privacy,
+            profile,
+        ),
         "b4" => spliff_prover::prove_b4_standalone_with_engine(
             &engine,
             &vk,
@@ -65,20 +73,21 @@ fn main() {
             privacy,
             profile,
         ),
-        _ => panic!("expected pm60, b4 or verify"),
+        _ => panic!("expected auto, pm60, b4 or verify"),
     }
     .unwrap();
     let ms = start.elapsed().as_secs_f64() * 1000.;
-    let status = fs::read_to_string("/proc/self/status").unwrap();
-    let kib: u64 = status
-        .lines()
-        .find(|s| s.starts_with("VmHWM:"))
-        .unwrap()
-        .split_whitespace()
-        .nth(1)
-        .unwrap()
-        .parse()
-        .unwrap();
+    let peak_mib = fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|line| line.starts_with("VmHWM:"))?
+                .split_whitespace()
+                .nth(1)?
+                .parse::<f64>()
+                .ok()
+        })
+        .map_or(f64::NAN, |kib| kib / 1024.);
     let receipt = SpliffProof::from_bytes(&proof).unwrap();
     assert!(!receipt.needs_replay());
     assert!(vk.verify(&w.statement, &proof));
@@ -88,7 +97,7 @@ fn main() {
         args[3],
         args[0],
         receipt.columns,
-        kib as f64 / 1024.,
+        peak_mib,
         proof.len()
     );
     fs::create_dir_all(dir).unwrap();

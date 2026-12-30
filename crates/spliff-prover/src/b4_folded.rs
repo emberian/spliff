@@ -361,6 +361,8 @@ impl Responses {
     }
 }
 
+mod host;
+
 type Pair = [Fraction; 2];
 
 fn fold(a: Pair, b: Pair, x: E4) -> Pair {
@@ -505,40 +507,22 @@ pub(crate) fn lookup(
     // frontier bind the first coordinates on demand instead of keeping
     // one pair of extension fractions per input pair.
     const FRONTIER: usize = 20;
-    let squared = challenge.mul(challenge);
+    let squared = challenge.square();
     let top = (shape.log - 1).min(FRONTIER);
     let read = |depth: usize, i: usize, at: &[E4]| -> Pair {
         let height = shape.log - depth - 1;
         if height == 0 && (i * 2 * at.len()).wrapping_sub(start) >= counts.len() {
             // The numerator is identically one outside the aligned
             // multiplicity table. Collapse the scalar digits directly.
-            let mut sums = [[0i128; 4]; 2];
             let offset = i * 2 * at.len();
-            for (x, ab) in at.iter().zip(data[offset..].chunks_exact(2)) {
-                for k in 0..2 {
-                    for l in 0..4 {
-                        sums[k][l] += i128::from(ab[k]) * i128::from(x.0[l]);
-                    }
-                }
-            }
-            return sums.map(|s| [E4::ONE, challenge.add(E4(s.map(signed60)))]);
+            return host::weighted::<2>(&data[offset..], at)
+                .map(|sum| [E4::ONE, challenge.add(sum)]);
         }
         if height == 1 && (i * 4 * at.len()).wrapping_sub(start) >= counts.len() {
-            // (r+a)(r+b) = r² + (a+b)r + ab. Fold the small signed
-            // coefficients first. At most 32 products per accumulator.
-            let mut sums = [[[0i128; 4]; 2]; 2];
-            for (w, ab) in at.iter().zip(data[i * 4 * at.len()..].chunks_exact(4)) {
-                for k in 0..2 {
-                    let a = i128::from(ab[k * 2]);
-                    let b = i128::from(ab[k * 2 + 1]);
-                    for l in 0..4 {
-                        sums[k][0][l] += (a + b) * i128::from(w.0[l]);
-                        sums[k][1][l] += (a * b) * i128::from(w.0[l]);
-                    }
-                }
-            }
-            return sums.map(|coeff| {
-                let [sum, prod] = coeff.map(|x| E4(x.map(signed60)));
+            // (r+a)(r+b) = r² + (a+b)r + ab.
+            let offset = i * 4 * at.len();
+            let [a, b, c, d] = host::weighted::<4>(&data[offset..], at);
+            return [(a, b), (c, d)].map(|(sum, prod)| {
                 [
                     challenge.add(challenge).add(sum),
                     squared.add(challenge.mul(sum)).add(prod),
@@ -820,14 +804,7 @@ pub(crate) fn project(
     let mut y = vec![0i32; R * k];
     let n3 = 1usize << (j.l3 - 6);
     let mut x = vec![0u64; wr * k];
-    let update = update_row as fn(&mut [i32], &[u64], u64, u64);
-    #[cfg(target_arch = "x86_64")]
-    let update: fn(&mut [i32], &[u64], u64, u64) = if std::is_x86_feature_detected!("popcnt") {
-        // SAFETY: POPCNT was detected once before entering the panel loop.
-        |dst, src, p, n| unsafe { update_popcnt(dst, src, p, n) }
-    } else {
-        update
-    };
+    let update = host::select_update();
     for p in 0..fl.p_cnt[0] {
         let rows = &words[p * k * wr..][..k * wr];
         x.par_chunks_mut(k).enumerate().for_each(|(w, dst)| {
@@ -837,6 +814,7 @@ pub(crate) fn project(
         });
         let base = fl.j_base(0, p) as usize / 64;
         y.par_chunks_mut(k).enumerate().for_each(|(r, row)| {
+            let mut bias = 0;
             for (w, col) in x.chunks_exact(k).enumerate() {
                 let i = base + w;
                 let mid = i / n3;
@@ -844,12 +822,13 @@ pub(crate) fn project(
                     * j.s2[(r << j.l2) + (mid & ((1 << j.l2) - 1))];
                 if sign != 0 {
                     let [a, b] = masks[r * n3 + i % n3];
-                    if sign == 1 {
-                        update(row, col, a, b)
-                    } else {
-                        update(row, col, b, a)
-                    }
+                    let neg = if sign == 1 { b } else { a };
+                    bias += neg.count_ones() as i32;
+                    update(row, col, a | b, neg);
                 }
+            }
+            for v in row {
+                *v -= bias;
             }
         });
     }
@@ -860,16 +839,4 @@ pub(crate) fn project(
         }
     });
     Some(out)
-}
-
-#[inline(always)]
-fn update_row(dst: &mut [i32], src: &[u64], pos: u64, neg: u64) {
-    for (y, &x) in dst.iter_mut().zip(src) {
-        *y += (x & pos).count_ones() as i32 - (x & neg).count_ones() as i32;
-    }
-}
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "popcnt")]
-unsafe fn update_popcnt(dst: &mut [i32], src: &[u64], pos: u64, neg: u64) {
-    update_row(dst, src, pos, neg)
 }

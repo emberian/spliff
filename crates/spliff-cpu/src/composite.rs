@@ -6,8 +6,11 @@ use crate::{
     CpuEngine,
 };
 use rayon::prelude::*;
-use spliff_core::{field::B4_RANK, B4Ring, PrivacyMode, TableSpec};
-use spliff_prover::{FoldedTableState, FusedTableEngine, ProveError, TableInputStream};
+use spliff_core::{field::B4_RANK, B4Ring, PrivacyMode, SrelBundle, TableSpec};
+use spliff_prover::{
+    stage1::{FoldedLayout, RangeTree, ResidentFold},
+    FoldedTableState, FusedTableEngine, ProveError, TableInputStream,
+};
 use std::{
     collections::BTreeMap,
     ops::Range,
@@ -422,13 +425,51 @@ impl TableInputStream for Window<'_> {
     }
 }
 impl CompositeEngine {
-    fn shares(&self, n: usize) -> Vec<(&dyn FusedTableEngine, Range<usize>)> {
+    fn shared(&self) -> Vec<(&dyn FusedTableEngine, u64)> {
         let mut engines: Vec<_> = self
             .workers
             .iter()
             .filter_map(|w| Some((w.backend.shared_engine()?, w.initial_us)))
             .collect();
         engines.sort_by_key(|x| x.1);
+        engines
+    }
+
+    // A session owns one device across transcript barriers. Only a shape
+    // declined before use permits retrying another device or the host.
+    fn try_shared<'a, T>(
+        &'a self,
+        mut start: impl FnMut(&'a dyn FusedTableEngine) -> Result<T, ProveError>,
+    ) -> Result<T, ProveError> {
+        for (engine, _) in self.shared() {
+            match start(engine) {
+                Err(ProveError::Unsupported) => continue,
+                result => return result,
+            }
+        }
+        Err(ProveError::Unsupported)
+    }
+
+    fn start_fold<'a>(
+        &'a self,
+        start: impl FnMut(&'a dyn FusedTableEngine) -> Result<Box<dyn ResidentFold + 'a>, ProveError>,
+    ) -> Result<Box<dyn ResidentFold + 'a>, ProveError> {
+        // Keep the context and its non-Send session on the calling thread.
+        // A worker builds the universal PCS key and spectra during the trace.
+        // Inside Rayon, avoid stealing other work while holding a device lock.
+        if rayon::current_thread_index().is_some() {
+            return self.try_shared(start);
+        }
+        rayon::in_place_scope(|scope| {
+            scope.spawn(|_| {
+                spliff_verify::pcs::PcsKey::universal();
+            });
+            self.try_shared(start)
+        })
+    }
+
+    fn shares(&self, n: usize) -> Vec<(&dyn FusedTableEngine, Range<usize>)> {
+        let engines = self.shared();
         if engines.is_empty() {
             return vec![];
         }
@@ -453,27 +494,45 @@ impl CompositeEngine {
 }
 impl FusedTableEngine for CompositeEngine {
     fn accelerated_b4(&self) -> bool {
-        true
+        self.workers
+            .iter()
+            .filter_map(|w| w.backend.shared_engine())
+            .any(|e| e.accelerated_b4())
     }
 
     fn name(&self) -> &'static str {
         "spliff-composite"
     }
 
+    fn resident_b4_fold<'a>(
+        &'a self,
+        s: &'a SrelBundle,
+        layout: &'a FoldedLayout,
+        streams: &[&dyn TableInputStream],
+        statement: &[u8],
+        privacy: PrivacyMode,
+    ) -> Result<Box<dyn ResidentFold + 'a>, ProveError> {
+        self.start_fold(|e| e.resident_b4_fold(s, layout, streams, statement, privacy))
+    }
+
+    fn resident_fold<'a>(
+        &'a self,
+        s: &'a SrelBundle,
+        layout: &'a FoldedLayout,
+        streams: &[&dyn TableInputStream],
+        statement: &[u8],
+        privacy: PrivacyMode,
+    ) -> Result<Box<dyn ResidentFold + 'a>, ProveError> {
+        self.start_fold(|e| e.resident_fold(s, layout, streams, statement, privacy))
+    }
+
     fn packed_b4(
         &self,
-        layout: &spliff_prover::stage1::FoldedLayout,
+        layout: &FoldedLayout,
         words: &[u64],
         privacy: PrivacyMode,
     ) -> Result<Vec<u32>, ProveError> {
-        // Keep the complete key prefix on one device. The packed trace
-        // above the commitment is already partitioned by worker rate.
-        let (engine, _) = self
-            .shares(1)
-            .into_iter()
-            .next()
-            .ok_or(ProveError::Unsupported)?;
-        engine.packed_b4(layout, words, privacy)
+        self.try_shared(|e| e.packed_b4(layout, words, privacy))
     }
 
     fn b4_range_tree(
@@ -482,14 +541,8 @@ impl FusedTableEngine for CompositeEngine {
         start: usize,
         counts: &[i64],
         pole: spliff_core::E4,
-    ) -> Result<Box<dyn spliff_prover::stage1::RangeTree + '_>, ProveError> {
-        // One device owns the tree across all Fiat-Shamir rounds.
-        let (engine, _) = self
-            .shares(1)
-            .into_iter()
-            .next()
-            .ok_or(ProveError::Unsupported)?;
-        engine.b4_range_tree(digits, start, counts, pole)
+    ) -> Result<Box<dyn RangeTree + '_>, ProveError> {
+        self.try_shared(|e| e.b4_range_tree(digits, start, counts, pole))
     }
 
     fn trace_table(
@@ -573,6 +626,43 @@ impl FusedTableEngine for CompositeEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scalar_and_simd_dispatch() {
+        let mut fleet = CompositeEngine::new(0);
+        assert!(!fleet.accelerated_b4());
+        fleet.add(CpuEngine::scalar(), Duration::from_millis(1));
+        assert!(!fleet.accelerated_b4());
+        let native = CpuEngine::new();
+        let simd = native.isa != crate::Isa::Scalar;
+        assert_eq!(native.accelerated_b4(), simd);
+        fleet.add(native, Duration::from_millis(2));
+        assert_eq!(fleet.accelerated_b4(), simd);
+    }
+
+    #[test]
+    fn shared_sessions_retry_only_unsupported_in_speed_order() {
+        let mut fleet = CompositeEngine::new(0);
+        fleet.add(CpuEngine::scalar(), Duration::from_millis(3));
+        fleet.add(CpuEngine::scalar(), Duration::from_millis(1));
+        fleet.add(CpuEngine::scalar(), Duration::from_millis(2));
+        let mut seen = Vec::new();
+        let result = fleet.try_shared(|e| {
+            let index = fleet
+                .workers
+                .iter()
+                .position(|w| std::ptr::addr_eq(w.backend.shared_engine().unwrap(), e))
+                .unwrap();
+            seen.push(index);
+            match index {
+                1 => Err(ProveError::Unsupported),
+                2 => Err(ProveError::InvalidRow),
+                _ => Ok(()),
+            }
+        });
+        assert!(matches!(result, Err(ProveError::InvalidRow)));
+        assert_eq!(seen, [1, 2]);
+    }
 
     #[test]
     fn slow_workers_share_one_tail_budget() {

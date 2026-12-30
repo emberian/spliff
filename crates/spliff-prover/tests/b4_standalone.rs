@@ -65,17 +65,24 @@ fn b4_standalone_ragged_and_device_dispatch() {
     )
     .unwrap();
     assert!(engine.calls.load(Ordering::Relaxed) >= 8);
-    let packed = prove_b4_standalone_with_engine(
-        &CpuEngine::new(),
-        &VerifierKey::from_srel(w.srel.clone()),
-        &w.statement,
-        &w.streams(),
-        PrivacyMode::ZkConstantTime,
-        profile,
-    )
+    let cpu = CpuEngine::new();
+    let privacy = PrivacyMode::ZkConstantTime;
+    let packed = if cpu.accelerated_b4() {
+        try_prove_relation_with_profile(&cpu, &w.srel, &w.statement, &w.streams(), privacy, profile)
+    } else {
+        prove_b4_standalone_with_engine(
+            &cpu,
+            &VerifierKey::from_srel(w.srel.clone()),
+            &w.statement,
+            &w.streams(),
+            privacy,
+            profile,
+        )
+    }
     .unwrap();
     let mut p = SpliffProof::from_bytes(&proof).unwrap();
     let q = SpliffProof::from_bytes(&packed).unwrap();
+    assert_eq!(p.columns, q.columns);
     assert_eq!(p.tables, q.tables);
     assert_eq!(p.sumcheck_rounds, q.sumcheck_rounds);
     assert_eq!(p.tables[0].num_panels, 2);
