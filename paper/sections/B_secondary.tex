@@ -39,10 +39,10 @@ Profile tag & Rank & 1-col & 2-col & $k_0$ & Op cut\\\midrule
 
 The explicit \code{SPLL60} checker caps the projection norm at $256\sqrt{M}$, or $65{,}536$ at $M=65{,}536$. The smaller model bound below applies to its stated parameters only.
 
-\Cref{tab:b4rank} records the proved Stage-1 B4 conditional radius calculation ($M=65{,}536,B_\alpha=127,\Bj=9{,}216,Q_{B4}=p_1p_2$) alongside candidate ranks; concrete lattice rank selection is outside the Lean proof, and \code{spliff-core/src/field.rs} uses \code{B4_RANK = 8} (4.0 MiB unexpanded block key).
+\Cref{tab:b4rank} records the proved Stage-1 B4 conditional radius calculation ($M=65{,}536,B_\alpha=127,\Bj=9{,}216,Q_{B4}=p_1p_2$) alongside candidate ranks. The proof leaves rank selection open. The Rust implementation sets the image width with \code{B4_RANK} in \code{spliff-core/src/field.rs}.
 
 \begin{table}[tb]
-\caption{[Proved margins / Candidate ranks] Stage-1 B4 conditional consistency radius ($37\bc<\bu=1{,}016\bc<Q_{B4}/2$) and key sizes ($0.5\kappa$ MiB/block). Implementation retains $\kappa=8$.}\label{tab:b4rank}
+\caption{[Proved margins / Candidate ranks] Stage-1 B4 conditional consistency radius ($37\bc<\bu=1{,}016\bc<Q_{B4}/2$) and key sizes ($0.5\kappa$ MiB/block).}\label{tab:b4rank}
 \centering\fontsize{7.5}{9.2}\selectfont\setlength{\tabcolsep}{2pt}
 \begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}rrrrrr@{}}
 \toprule
