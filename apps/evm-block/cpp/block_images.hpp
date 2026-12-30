@@ -18,6 +18,102 @@ struct BlockImage {
           output(K_COLS * B4_CW, gpu), blinds(K_COLS * blindSize),
           digits(size_t(Layout::U1_RINGS) * 64) {}
 
+    static Digest columnSeed(const Digest &secret, int global, int col) {
+        spliff::Hash hm("osaka/s1_cdt7_mlwe/v4");
+        hm.bytes(secret.data(),secret.size());
+        hm.put(global);
+        hm.put(col);
+        return hm.digest();
+    }
+
+    void hideTail(int global, const Digest &secret) {
+        Hash hide("osaka/u1/block_blind/v4");
+        hide.put(secret);
+        hide.put(global);
+        Sample(hide).sampleSmallMatrix(digits.data()+Layout::U1_DATA*64,
+                                      (Layout::U1_RINGS-Layout::U1_DATA)*64,42);
+    }
+
+    static const vector<spliff::Shoup31> &blindMatrix(const spliff::SharedBlockB4Key &key) {
+        static const auto matrix = [&] {
+            vector<spliff::Shoup31> data(key.blind_freq.size());
+            for (size_t i = 0; i < data.size(); ++i)
+                data[i] = spliff::make_shoup31(key.blind_freq[i],spliff::P_B4[2*i/data.size()]);
+            return data;
+        }();
+        return matrix;
+    }
+
+    void buildAndTag(const spliff::SharedBlockB4Key &key, const u32 *bits, int blocks,
+                     int b, int global, const Digest &secret, bool gpu,
+                     const StreamKey36 &outer, vector<u64> &tag) {
+#ifdef OSAKA_CUDA
+        (void)gpu;
+        static_assert(K_COLS == 256 && B4_RANK == 7 && Layout::U1_RANK == 8 &&
+                      Layout::U1_RINGS == 71688 && blindSize == B4_CW);
+        // The two matrices are public, fixed for the entire proof.
+        static const auto poly = [&] {
+            vector<i64> a(size_t(Layout::U1_RINGS)*8*64);
+            par(Layout::U1_RINGS,[&](int r) {
+                for (int k = 0; k < 8; ++k) {
+                    u64 raw[64], p[64];
+                    outer.expand_poly(k,r,raw);
+                    array<K0_36,8> slots;
+                    for (int s = 0; s < 8; ++s)
+                        std::copy_n(raw+s*8,8,slots[s].c.data());
+                    ring36().k0_slots_to_poly(slots,p);
+                    for (int i = 0; i < 64; ++i)
+                        a[(r*8+k)*64+i] = i64(p[i])-(p[i] > Q36/2 ? i64(Q36) : 0);
+                }
+            });
+            return a;
+        }();
+        static constexpr auto cuts = [] {
+            array<u128,std::size(spliff::CDT_CUTS)> a{};
+            for (size_t i = 0; i < a.size(); ++i) a[i] = spliff::CDT_CUTS[i].cut;
+            return a;
+        }();
+        static constexpr auto first = [] {
+            array<u8,4096> a{};
+            size_t j = 0;
+            for (size_t i = 0; i < a.size(); ++i) {
+                while (j < cuts.size() && cuts[j] <= u128(i)<<116) ++j;
+                a[i] = u8(j);
+            }
+            return a;
+        }();
+        hideTail(global,secret);
+        array<array<u8,64>,K_COLS> messages{};
+        constexpr size_t len = sizeof("libspliff/cdt_gaussian/v2")+32;
+        static_assert(len <= 64 && cuts.size() < 256);
+        parChecked(K_COLS,[&](int col) {
+            constexpr int words = H_BLK/32;
+            std::copy_n(bits+(size_t(col)*blocks+b)*words,words,input.p+col*words);
+            spliff::CdtGaussianSampler sampler(columnSeed(secret,global,col));
+            const auto &chunk = sampler.xof.h.chunk;
+            require(!chunk.blocks_compressed && chunk.buf_len == len,"CDT XOF message");
+            std::copy_n(chunk.buf,len,messages[col].data());
+        });
+        // A null host destination keeps the IMMA output in device memory.
+        spliff::SharedBuf<u32> deviceOnly;
+        key.commit_blocks(input,K_COLS,deviceOnly,false,scratch);
+        i64 coeff[512];
+        spliff::cudaCheck(osakaImage(messages.data(),len,cuts.data(),int(cuts.size()),first.data(),
+            blindMatrix(key).data(),poly.data(),blinds.data(),digits.data(),coeff));
+        tag.resize(512);
+        for (int k = 0; k < 8; ++k) {
+            u64 p[64];
+            for (int i = 0; i < 64; ++i) p[i] = q36_from_i64(coeff[64*k+i]);
+            auto sl = ring36().poly_to_slots_k0(p);
+            for (int s = 0; s < 8; ++s)
+                std::copy_n(sl[s].c.data(),8,tag.data()+k*64+s*8);
+        }
+#else
+        build(key,bits,blocks,b,global,secret,gpu);
+        outer.commit_cols_fast_slots(digits.data(),digits.size(),1,Layout::U1_RINGS,Layout::U1_RANK,tag);
+#endif
+    }
+
     void build(const spliff::SharedBlockB4Key &key, const u32 *bits, int blocks,
                int b, int global, const Digest &secret, bool gpu) {
         constexpr size_t words = H_BLK/32;
@@ -32,28 +128,33 @@ struct BlockImage {
         else
             key.commit_blocks(input, K_COLS, output, !gpu, scratch);
 
-        Hash hide("osaka/u1/block_blind/v4");
-        hide.put(secret);
-        hide.put(global);
-        Sample(hide).sampleSmallMatrix(digits.data() + Layout::U1_DATA*64,
-                                      (Layout::U1_RINGS - Layout::U1_DATA)*64, 42);
+        hideTail(global,secret);
         parChecked(K_COLS, [&](int col) {
-            spliff::Hash hm("osaka/s1_cdt7_mlwe/v4");
-            hm.bytes(secret.data(), secret.size());
-            hm.put(global);
-            hm.put(col);
-            spliff::CdtGaussianSampler sampler(hm.digest());
+            spliff::CdtGaussianSampler sampler(columnSeed(secret,global,col));
             i64 tmp[blindSize];
             sampler.fill_gaussian(tmp, blindSize, 7);
             i32 *blind = blinds.data() + col*blindSize;
             std::copy_n(tmp, blindSize, blind);
-            u32 *c = output.p + col * B4_CW;
-            key.add_mlwe_blinding(blind, c);
-            for (int i = 0; i < B4_CW; i += 64) {
-                i64 vals[64];
-                std::copy_n(c + i, 64, vals);
-                pack_ring_planar_i64(vals, 5, digits.data() + (col * B4_CW + i) * 5);
-            }
+#if !defined(__AVX512F__) || defined(OSAKA_CUDA)
+            key.add_mlwe_blinding(blind,output.p+col*B4_CW);
+#endif
+        });
+#if defined(__AVX512F__) && !defined(OSAKA_CUDA)
+        spliff::blindColumns(key,blindMatrix(key).data(),blinds.data(),K_COLS,output.p);
+#endif
+        // The nonnegative CRT representatives fit in five balanced base-85
+        // digits. Adding 42 before division centers the remainder exactly.
+        static_assert((85ull*85*85*85*85-1)/2 >= INT32_MAX);
+        par(K_COLS,[&](int col) {
+            for (int i = col*B4_CW; i < (col+1)*B4_CW; i += 64)
+                for (int j = 0; j < 64; ++j) {
+                    u32 x = output.p[i+j];
+                    for (int l = 0; l < 5; ++l) {
+                        u32 q = (x+42)/85;
+                        digits[i*5+l*64+j] = i8(i32(x)-i32(q*85));
+                        x = q;
+                    }
+                }
         });
     }
 };

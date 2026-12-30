@@ -137,11 +137,11 @@ inline void proveStreamedSlots(const i8 *digits, int cols, int rows, Read read,
     constexpr int width = 8;
     const size_t groups = (rows+width-1)/width;
     require(rows > width/2,"row prefix shape");
-    array<TileStore<Pair>,tasks> panels;
+    vector<Pair> panels(size_t(cols)*groups*width);
     parChecked(tasks,[&](int task) {
         SlotDot36 dot[width][width]{};
-        vector<Pair> column(groups*width);
         for (int c = cols*task/tasks; c < cols*(task+1)/tasks; ++c) {
+            std::span<Pair> column(panels.data()+size_t(c)*groups*width,groups*width);
             for (int i = 0; i < rows; ++i) {
                 size_t r = size_t(c)*rows+i;
                 auto p = transform(r), q = read(r);
@@ -156,7 +156,6 @@ inline void proveStreamedSlots(const i8 *digits, int cols, int rows, Read read,
                 for (int i = 0; i < width; ++i)
                     for (int j = 0; j < width; ++j)
                         dot[i][j].add(column[r+i].p,column[r+j].q.c.data());
-            panels[task].write(size_t(c-cols*task/tasks)*column.size(),column);
         }
         for (int i = 0; i < width; ++i)
             for (int j = 0; j < width; ++j) partial[task][i][j] = dot[i][j].finish();
@@ -165,9 +164,8 @@ inline void proveStreamedSlots(const i8 *digits, int cols, int rows, Read read,
     auto eqGroup = buildEqK0_36({point.data()+3,3});
     vector<Pair> data(size_t(cols)*groups);
     parChecked(tasks,[&](int task) {
-        vector<Pair> column(groups*width);
         for (int c = cols*task/tasks; c < cols*(task+1)/tasks; ++c) {
-            panels[task].read(size_t(c-cols*task/tasks)*column.size(),column);
+            std::span<Pair> column(panels.data()+size_t(c)*groups*width,groups*width);
             for (size_t g = 0; g < groups; ++g) {
                 SlotDot36 a,b;
                 for (int i = 0; i < width; ++i) {
@@ -178,8 +176,9 @@ inline void proveStreamedSlots(const i8 *digits, int cols, int rows, Read read,
                 data[c*groups+g] = {a.finish(),b.finish()};
             }
         }
-        panels[task].file.reset();
     });
+
+    vector<Pair>().swap(panels);
 
     // Odd widths have a virtual zero on the right. Each worker compacts
     // its own columns in place, then the column dimension folds serially.

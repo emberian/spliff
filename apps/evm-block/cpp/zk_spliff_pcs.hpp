@@ -453,7 +453,7 @@ struct AesCtr128 {
         b2 = veorq_u8(vaeseq_u8(b2, rk[9]), rk[10]);
         b3 = veorq_u8(vaeseq_u8(b3, rk[9]), rk[10]);
     }
-#elif defined(_WIN32)
+#elif !defined(__VAES__) || !defined(__AVX512F__)
     __m128i rk[11];
     explicit AesCtr128(const Digest &seed) {
         Hash h("osaka/aes128_key_schedule/v2");
@@ -540,7 +540,7 @@ struct StreamKey36 {
                     for (int i = 0; i < 2 && filled < 64; ++i)
                         if (pair[i] < Q36) out64[filled++] = pair[i];
             }
-#elif defined(_WIN32)
+#elif !defined(__VAES__) || !defined(__AVX512F__)
             for (int i = 0; i < 4; ++i) {
                 u64 candidates[2];
                 _mm_storeu_si128((__m128i *)candidates,aes.block(ctr+i,dom));

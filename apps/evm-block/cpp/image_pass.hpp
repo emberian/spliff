@@ -50,9 +50,7 @@ inline void prepareBlockImages(const OsakaVk &vk, const PublicStatement96 &pub,
                                       lanes,64*pack,pitch,w.data(),v.data());
                     });
                 for (int b = 0; b < blocks; ++b,++global) {
-                    image.build(key,w.data(),blocks,b,global,secret,gpu);
-                    pk.col_u1.commit_cols_fast_slots(image.digits.data(),image.digits.size(),1,
-                        BlockImage::Layout::U1_RINGS,BlockImage::Layout::U1_RANK,tag);
+                    image.buildAndTag(key,w.data(),blocks,b,global,secret,gpu,pk.col_u1,tag);
                     write(tag.data(),tag.size()*sizeof(u64));
                     write(image.digits.data(),image.digits.size());
                     write(image.blinds.data(),image.blinds.size()*sizeof(i32));

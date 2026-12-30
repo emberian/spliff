@@ -83,7 +83,7 @@ inline void require(bool ok, const string &msg) {
 inline void checkBenchLock(const char *lockRelPath = "../../.benchmark.lock") {
     const char *s = getenv("BENCH_LOCK_FD");
     if (!s)
-        return; // Allow explicit unlocked dev smoke tests when BENCH_LOCK_FD is unset; harness sets BENCH_LOCK_FD!
+        return; // The benchmark harness supplies the descriptor when it owns the lock.
     int fd = atoi(s);
     const char *envPath = getenv("BENCH_LOCK_PATH");
     const char *targetPath = envPath ? envPath : lockRelPath;

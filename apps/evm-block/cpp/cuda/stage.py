@@ -18,3 +18,15 @@ for name in ["leaf.cuh", "binary_tiles.cuh", "shared_b4.cuh"]:
 shutil.copy(root / "apps/solana-slot/cuda/b4_tile.cuh", dst)
 for name in ["osaka.cu", "bench.cpp", "build.cmd", "run.ps1"]:
     shutil.copy(here / name, dst)
+
+# Reuse the vendored BLAKE3 compression rounds for the one-block CDT XOF.
+# Each device thread evaluates one output counter, with the same message,
+# flags and order as blake3_hasher_finalize_seek.
+blake = root / "third_party/blake3"
+impl = (blake / "blake3_impl.h").read_text()
+portable = (blake / "blake3_portable.c").read_text()
+constants = impl[impl.index("static const uint32_t IV"):impl.index("/* Find index")]
+rounds = portable[portable.index("INLINE uint32_t rotr32"):portable.index("INLINE void compress_pre")]
+(dst / "xof.cuh").write_text(constants.replace("static const", "__device__ __constant__ const") +
+                             rounds.replace("INLINE ", "FN "))
+shutil.copy(here / "image.cuh", dst)

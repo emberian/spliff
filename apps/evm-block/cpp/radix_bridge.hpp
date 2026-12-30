@@ -140,7 +140,7 @@ struct Radix64 {
         }
     };
 
-#elif defined(_WIN32)
+#elif !defined(__AVX512IFMA__)
     struct PackedCoins {
         Coins rows{};
         void init(const Coins &coins) { rows = coins; }
@@ -522,7 +522,7 @@ struct BridgeBasis {
         }
         return result;
     }
-#elif defined(_WIN32)
+#elif !defined(__AVX512IFMA__)
     array<array<K0_36,64>,5> basis;
     explicit BridgeBasis(const array<array<K0_36,64>,5> &w) : basis(w) {}
     K0_36 dot(const RadixAccumulator::Ring &ring) const {

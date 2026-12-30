@@ -2320,6 +2320,7 @@ inline vector<u8> proveOsakaTables(const OsakaVk &vk, const PublicStatement96 &p
     };
     array<EvalTableData, OsakaVk::NUM_TABLES> tData;
 
+    size_t cacheLeft = proverCacheBytes();
     for (int t = 0; t < OsakaVk::NUM_TABLES; t++) {
         const auto &tbl = vk.tables[t];
         auto &td = tData[t];
@@ -2329,23 +2330,44 @@ inline vector<u8> proveOsakaTables(const OsakaVk &vk, const PublicStatement96 &p
         td.mRows = int(tbl.n) * td.lanes;
         td.nBlks = h0.nBlks[t];
         td.mPadded = td.nBlks * H_BLK;
-        const size_t pitch = size_t(td.mPadded)/32;
-        // Scatter a bounded number of complete columns per pass. A pack
-        // always belongs to exactly one panel, even for one-lane tables.
         const size_t packs = size_t(K_COLS)*td.lanes/64;
-        const int cols = std::max(64/td.lanes,
-            int(std::bit_floor(unsigned(std::max(1,16384/td.nBlks)))));
-        for (int first = 0; first < K_COLS; first += cols) {
-            int n = std::min(cols,K_COLS-first);
-            vector<u32> w(pitch*n), v(w.size());
-            visitConePacks(vk,pub,t,rowBufs[t],packs,false,
-                [&](size_t pack,const auto &,const auto &wires,const auto &values) {
-                    scatterPack64(wires,values,td.lanes,pack*64-size_t(first)*td.lanes,
-                                  pitch,w.data(),v.data());
-                },size_t(first)*td.lanes/64,size_t(n)*td.lanes/64);
-            td.wBits.append(first,n,td.nBlks,w.data());
-            td.vBits.append(first,n,td.nBlks,v.data());
+        const size_t bytes = size_t(td.mPadded)*K_COLS/8*2;
+        if (bytes > cacheLeft) {
+            for (auto *plane : {&td.wBits,&td.vBits}) {
+                plane->blocks = td.nBlks;
+                plane->rebuild = [&,t,packs,isW=plane==&td.wBits](int b,int n,u32 *dst) {
+                    int lanes = tData[t].lanes;
+                    size_t first = b*(H_BLK/lanes), pitch = n*(H_BLK/32);
+                    size_t len = std::min<size_t>(vk.tables[t].n-first,n*(H_BLK/lanes));
+                    vector<u32> other(K_COLS*pitch);
+                    visitConePacks(vk,pub,t,rowBufs[t],packs,false,
+                        [&](size_t pack,const auto &,const auto &w,const auto &v) {
+                            scatterPack64({w.data()+first,len},{v.data()+first,len},lanes,
+                                pack*64,pitch,isW ? dst : other.data(),isW ? other.data() : dst);
+                        });
+                };
+            }
+            continue;
         }
+        cacheLeft -= bytes;
+        td.wBits.allocate(td.nBlks,useMetal && !useBlas);
+        td.vBits.allocate(td.nBlks,useMetal);
+        // A pack owns all the words it touches. Only sub-word lanes and
+        // the last partial block need pre-zeroing.
+        const size_t wires = GramEpoch::ROWS/td.lanes;
+        for (auto *plane : {&td.wBits,&td.vBits})
+            for (auto &buf : plane->tiles)
+                if (td.lanes < 64 || (&buf == &plane->tiles.back() && td.mRows != td.mPadded))
+                    std::fill_n(buf.p,buf.n,0u);
+        visitConePacks(vk,pub,t,rowBufs[t],packs,false,
+            [&](size_t pack,const auto &,const auto &w,const auto &v) {
+                for (size_t first = 0; first < tbl.n; first += wires) {
+                    size_t e = first/wires, len = std::min(wires,tbl.n-first);
+                    auto &wb = td.wBits.tiles[e];
+                    scatterPack64({w.data()+first,len},{v.data()+first,len},td.lanes,
+                                  pack*64,wb.n/K_COLS,wb.p,td.vBits.tiles[e].p);
+                }
+            });
     }
     lap("traceEval",tm.traceEvalMs);
 
@@ -2368,6 +2390,12 @@ inline vector<u8> proveOsakaTables(const OsakaVk &vk, const PublicStatement96 &p
     };
     vector<i8> imgDigits(size_t(h0.imgCols)*s0.r_col*64), u1RootIn;
     ImageReader prepared(imagePath,pub,h0.totalBlocks);
+    // Keep exactly the original digits and blinds through the late opening.
+    // Uncached images are deterministic given the per-proof seed and index.
+    struct SavedImage { vector<i8> digits; vector<i32> blinds; };
+    vector<SavedImage> saved(prepared.in.is_open() ? 0 :
+        std::min<size_t>(h0.totalBlocks,cacheLeft/ImageReader::stride));
+    fprintf(stderr,"CACHED_IMAGES %zu/%d\n",saved.size(),h0.totalBlocks);
     {
         BlockImage image(useMetal);
         vector<u64> tag;
@@ -2378,8 +2406,9 @@ inline vector<u8> proveOsakaTables(const OsakaVk &vk, const PublicStatement96 &p
                     int global = h0.blkOff[t]+start+b;
                     if (!bits) prepared.readTag(global,tag);
                     else {
-                        image.build(b4Key,bits,count,b,global,zkSeed,useMetal);
-                        commitDigits(pk.col_u1,image.digits.data(),1,h0.U1_RINGS,h0.U1_RANK,tag);
+                        image.buildAndTag(b4Key,bits,count,b,global,zkSeed,useMetal,pk.col_u1,tag);
+                        if (size_t(global) < saved.size())
+                            saved[global] = {image.digits,image.blinds};
                     }
                     for (int k = 0; k < h0.U1_RANK; ++k) {
                         int r = h0.u1Tag(global,k);
@@ -2447,7 +2476,7 @@ inline vector<u8> proveOsakaTables(const OsakaVk &vk, const PublicStatement96 &p
 
     // Evaluate bounded instance panels directly from the bit-sliced cone.
     struct PortMleSet {
-        FieldPlane h, tup, mult;
+        vector<Fp3> h, tup, mult;
     };
     struct PolyMleSet {
         vector<Fp3> a, b, lin;
@@ -2464,6 +2493,11 @@ inline vector<u8> proveOsakaTables(const OsakaVk &vk, const PublicStatement96 &p
         portMles[t].resize(tbl.busPorts.size());
         polyMles[t].resize(tbl.polyPorts.size());
 
+        for (auto &pm : portMles[t]) {
+            pm.h.resize(nInst);
+            pm.tup.resize(nInst);
+            pm.mult.resize(nInst);
+        }
         for (auto &poly : polyMles[t]) {
             poly.a.resize(nInst);
             poly.b.resize(nInst);
@@ -2473,7 +2507,7 @@ inline vector<u8> proveOsakaTables(const OsakaVk &vk, const PublicStatement96 &p
         constexpr size_t panel = 32768;
         for (size_t off = 0; off < nInst; off += panel) {
             size_t n = std::min(nInst-off,panel);
-            vector<Fp3> ports(weights.bus.size()*3*n);
+
             visitConePacks(vk,pub,t,rowBufs[t],nPacks64,false,
                 [&](size_t pack,const auto &pub64,const auto &w,const auto &) {
                     auto read = [&](u32 id) -> u64 {
@@ -2482,8 +2516,8 @@ inline vector<u8> proveOsakaTables(const OsakaVk &vk, const PublicStatement96 &p
                     };
                     size_t base = pack*64;
                     for (size_t p = 0; p < weights.bus.size(); ++p) {
-                        Fp3 *out = ports.data()+3*p*n+(base-off);
-                        weights.evalBus(p,read,zetaBus,out+n,out+2*n,out);
+                        auto &pm = portMles[t][p];
+                        weights.evalBus(p,read,zetaBus,&pm.tup[base],&pm.mult[base],&pm.h[base]);
                     }
                     for (size_t q = 0; q < weights.poly.size(); ++q) {
                         auto &pm = polyMles[t][q];
@@ -2492,15 +2526,12 @@ inline vector<u8> proveOsakaTables(const OsakaVk &vk, const PublicStatement96 &p
                 },off/64,n/64);
             for (size_t p = 0; p < weights.bus.size(); ++p) {
                 auto &pm = portMles[t][p];
-                Fp3 *src = ports.data()+3*p*n;
+                Fp3 *src = pm.h.data()+off;
                 auto &sum = channelSums[tbl.busPorts[p].busTag];
                 for (size_t i = 0; i < n; ++i) sum = sum+src[i];
-                pm.h.append(off,{src,n},nInst);
-                pm.tup.append(off,{src+n,n},nInst);
-                pm.mult.append(off,{src+2*n,n},nInst);
             }
         }
-        if (consumeRows) rowBufs[t] = {};
+        if (consumeRows && !td.wBits.rebuild) rowBufs[t] = {};
     }
 
     if (checkHonestCone) {
@@ -2567,12 +2598,11 @@ inline vector<u8> proveOsakaTables(const OsakaVk &vk, const PublicStatement96 &p
                 vector<CubicRound> parts(nt);
                 for (size_t p = 0; p < vk.tables[t].busPorts.size(); ++p) {
                     auto &pm = portMles[t][p];
-                    for (auto *plane : {&pm.h,&pm.tup,&pm.mult}) plane->load();
 #ifdef OSAKA_CUDA
                     if (halfT >= 32768) {
                         vector<CubicRound> partial(1024);
-                        spliff::cudaCheck(osakaBus(pm.h.values.data(),pm.tup.values.data(),
-                            pm.mult.values.data(),eqTauTable.data(),int(halfT),&zetaBus,
+                        spliff::cudaCheck(osakaBus(pm.h.data(),pm.tup.data(),
+                            pm.mult.data(),eqTauTable.data(),int(halfT),&zetaBus,
                             &alphaCh[vk.tables[t].busPorts[p].busTag],&etaPort[t][p],partial.data()));
                         for (auto &s : partial) {
                             parts[0].c0 = parts[0].c0+s.c0;
@@ -2601,7 +2631,6 @@ inline vector<u8> proveOsakaTables(const OsakaVk &vk, const PublicStatement96 &p
                             addQuadProd(loc, e0, dE, m0, dM, -wEta);
                         }
                     });
-                    for (auto *plane : {&pm.h,&pm.tup,&pm.mult}) plane->release();
                 }
                 par(nt,[&](int tid) {
                     size_t b0 = halfT*tid/nt, b1 = halfT*(tid+1)/nt;
@@ -2676,9 +2705,7 @@ inline vector<u8> proveOsakaTables(const OsakaVk &vk, const PublicStatement96 &p
             if (tLen > 1) {
                 for (auto &pm : portMles[t]) {
                     for (auto *plane : {&pm.h,&pm.tup,&pm.mult}) {
-                        plane->load();
-                        foldVec(plane->values);
-                        plane->save();
+                        foldVec(*plane);
                     }
                 }
                 for (auto &qm : polyMles[t]) {
@@ -3002,7 +3029,7 @@ inline vector<u8> proveOsakaTables(const OsakaVk &vk, const PublicStatement96 &p
     proof.leafMaskedClaim = trueGramSum + lambdaLeaf * libra2.hypercubeSum();
     tr.put(proof.leafMaskedClaim);
 
-    TableArray<FieldPlane> leafU, leafW;
+    TableArray<vector<Fp3>> leafU, leafW;
     GramPrefix prefix;
     int prefixBits = GramPrefix::BITS;
     for (const auto &td : tData)
@@ -3014,8 +3041,8 @@ inline vector<u8> proveOsakaTables(const OsakaVk &vk, const PublicStatement96 &p
             auto &td = tData[t];
             size_t activeBox = size_t(1) << (td.bL+std::max(1,int(std::bit_width(vk.tables[t].n-1))));
             if (!moments) {
-                leafU[t].values.resize(activeBox/groupSize);
-                leafW[t].values.assign(activeBox/groupSize,-gammaLin[t]);
+                leafU[t].resize(activeBox/groupSize);
+                leafW[t].assign(activeBox/groupSize,-gammaLin[t]);
             }
             int tile = std::min(GramEpoch::ROWS,td.mPadded);
             spliff::SharedBuf<i32> z(size_t(tile)*T_FOLD,useMetal && !useBlas);
@@ -3071,8 +3098,6 @@ inline vector<u8> proveOsakaTables(const OsakaVk &vk, const PublicStatement96 &p
             },useMetal && !useBlas);
             if (!moments) {
                 td.vBits = {};
-                leafU[t].save();
-                leafW[t].save();
             }
         }
     };
@@ -3094,11 +3119,7 @@ inline vector<u8> proveOsakaTables(const OsakaVk &vk, const PublicStatement96 &p
             msg.c1 = msg.c1+p.at1-p.at0-p.quad;
             msg.c2 = msg.c2+p.quad;
         } else for (int t = 0; t < OsakaVk::NUM_TABLES; ++t) {
-            leafU[t].load();
-            leafW[t].load();
-            auto p = gramLeafRound(leafU[t].values,leafW[t].values,selectors[t],k);
-            leafU[t].release();
-            leafW[t].release();
+            auto p = gramLeafRound(leafU[t],leafW[t],selectors[t],k);
             msg.c0 = msg.c0 + p.c0;
             msg.c1 = msg.c1 + p.c1;
             msg.c2 = msg.c2 + p.c2;
@@ -3127,9 +3148,7 @@ inline vector<u8> proveOsakaTables(const OsakaVk &vk, const PublicStatement96 &p
                 leafW[t][0] = leafW[t][0] * scale;
             } else {
                 for (auto *plane : {&leafU[t],&leafW[t]}) {
-                    plane->load();
-                    foldPairs(plane->values,rk,foldScratch);
-                    plane->save();
+                    foldPairs(*plane,rk,foldScratch);
                 }
             }
         }
@@ -3266,11 +3285,16 @@ inline vector<u8> proveOsakaTables(const OsakaVk &vk, const PublicStatement96 &p
                 fold.absorbColumns(z.data(),{opening.beta.data()+global,size_t(blocks)});
                 for (int b = 0; b < blocks; ++b) {
                     if (prepared.in.is_open()) prepared.readImage(global+b,image);
-                    else image.build(b4Key,bits.p,blocks,b,global+b,zkSeed,useMetal);
+                    else if (size_t(global+b) < saved.size()) {
+                        auto &entry = saved[global+b];
+                        image.digits = std::move(entry.digits);
+                        image.blinds = std::move(entry.blinds);
+                    } else image.build(b4Key,bits.p,blocks,b,global+b,zkSeed,useMetal);
                     images.absorb(image,opening,global+b);
                 }
             });
             td.wBits = {};
+            if (consumeRows) rowBufs[t] = {};
         }
         parChecked(T_FOLD,[&](int j) {
             i8 packed[9*64];

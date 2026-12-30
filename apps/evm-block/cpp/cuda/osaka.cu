@@ -53,8 +53,11 @@ API osakaB4(const void *w, int cols, void *out, const void *roots,
     b4Pack<<<cols*4,256>>>(input.as<uint4>(),aux.as<uint2>());
     b4tile::b4Product<<<dim3(cols/16,16,2),512>>>(aux.as<uint2>(),key.as<uint2>(),
                                                  table.as<W>(),result.as<W>());
+    if (!out) return int(cudaGetLastError()); // osakaImage consumes result
     return download(out,len);
 }
+
+#include "image.cuh"
 
 // The prover stores packed epochs in ordinary, pageable memory. Two
 // staging buffers let the CPU fill one strip while the other stream runs

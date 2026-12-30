@@ -2,6 +2,8 @@
 // The CUDA DLL is built separately so nvcc need not parse Go or GMP headers.
 extern "C" {
 int osakaB4(const void *, int, void *, const void *, const void *, const void *);
+int osakaImage(const void *, int, const void *, int, const void *, const void *, const void *,
+               void *, void *, void *);
 int osakaBin(const void *, int, const void *, void *);
 int osakaGram(const void *, int, void *);
 int osakaFold(const void *, int, int, const void *, void *);

@@ -374,6 +374,14 @@ static void checkBackends(bool gpu) {
     commitSparseB4(key, w.p, cols, sparse.data());
     key.commit_blocks(w, cols, c, !gpu, tmp);
     require(std::equal(sparse.begin(), sparse.end(), c.p), "B4 mismatch");
+#if defined(__AVX512F__) && !defined(OSAKA_CUDA)
+    vector<i32> noise(cols*BlockImage::blindSize);
+    for (size_t i = 0; i < noise.size(); ++i) noise[i] = int((i*31771)%655361)-327680;
+    spliff::blindColumns(key,BlockImage::blindMatrix(key).data(),noise.data(),cols,c.p);
+    for (int i = 0; i < cols; ++i)
+        key.add_mlwe_blinding(noise.data()+i*BlockImage::blindSize,sparse.data()+i*B4_CW);
+    require(std::equal(sparse.begin(),sparse.end(),c.p),"AVX-512 MLWE blind mismatch");
+#endif
 
     spliff::SharedBlockBin1 bin(gpu);
     bin.expand(spliff::Hash("osaka/test/bin1"));
@@ -395,6 +403,23 @@ static void checkBackends(bool gpu) {
     foldBlas(fw.p, fold.alpha.p, rows, blas.data());
     require(std::equal(blas.begin(), blas.end(), z.p), "INT8 fold mismatch");
 #ifdef OSAKA_CUDA
+    // Cross-check all XOF signs and CDT draws, both blinded NTT images,
+    // the balanced decomposition and the entire polynomial-basis tag.
+    {
+        BlockImage a(false), ref(false);
+        OuterPublicKeys pk(1);
+        vector<u32> data(size_t(K_COLS)*words*2);
+        for (size_t i = 0; i < data.size(); ++i) data[i] = u32(i)*0x733167abu;
+        auto secret = Hash("osaka/test/blinding").digest();
+        vector<u64> tag, expected;
+        a.buildAndTag(key,data.data(),2,1,37,secret,false,pk.col_u1,tag);
+        ref.build(key,data.data(),2,1,37,secret,false);
+        require(a.blinds == ref.blinds,"CUDA CDT-7 mismatch");
+        require(a.digits == ref.digits,"CUDA image digits mismatch");
+        pk.col_u1.commit_cols_fast_slots(ref.digits.data(),ref.digits.size(),1,
+            BlockImage::Layout::U1_RINGS,BlockImage::Layout::U1_RANK,expected);
+        require(tag == expected,"CUDA image tag mismatch");
+    }
     // Independently evaluate the LogUp polynomial at four points.
     Sample rng{Hash("osaka/test/cuda_logup")};
     constexpr int n = 32768;
@@ -534,7 +559,12 @@ static void checkBlockTranspose() {
                 hits.push_back({t,b,c,i});
             }
         }
-        data[t].wBits.append(0,K_COLS,h.nBlks[t],bits.p);
+        data[t].wBits.allocate(h.nBlks[t],false);
+        data[t].wBits.visit([&](int start,int n,auto &tile) {
+            for (int c = 0; c < K_COLS; ++c)
+                std::copy_n(bits.p+(c*h.nBlks[t]+start)*(H_BLK/32),n*(H_BLK/32),
+                            tile.p+c*n*(H_BLK/32));
+        });
     }
     spliff::SharedBlockBin1 key(false);
     key.expand(spliff::Hash("osaka/test/block_bin"));

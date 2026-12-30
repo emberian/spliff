@@ -1,142 +1,82 @@
 #pragma once
 #include "zk_spliff_pcs.hpp"
+#include <functional>
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#endif
 
 #ifdef PROVER
 namespace zkevm {
 
-// An unlinked stream owns private scratch for the lifetime of one pass.
-// Positioned I/O keeps completed tiles outside the process address space.
-template<class T>
-struct TileStore {
-    static_assert(std::is_trivially_copyable_v<T>);
-    struct Close { void operator()(FILE *f) const { fclose(f); } };
-    std::unique_ptr<FILE,Close> file;
-
-#ifdef _WIN32
-    static int transfer(int fd, void *data, size_t bytes, u64 offset, bool write) {
-        OVERLAPPED op{};
-        op.Offset = DWORD(offset);
-        op.OffsetHigh = DWORD(offset>>32);
-        auto handle = reinterpret_cast<HANDLE>(_get_osfhandle(fd));
-        DWORD n = 0, amount = DWORD(std::min<size_t>(bytes,1u<<28));
-        bool ok = write ? WriteFile(handle,data,amount,&n,&op) : ReadFile(handle,data,amount,&n,&op);
-        require(ok,"positioned prover scratch I/O");
-        return int(n);
-    }
-    static int pwrite(int fd, const char *data, size_t bytes, u64 offset) {
-        return transfer(fd,const_cast<char *>(data),bytes,offset,true);
-    }
-    static int pread(int fd, char *data, size_t bytes, u64 offset) {
-        return transfer(fd,data,bytes,offset,false);
-    }
-#endif
-    void write(size_t offset, std::span<const T> src) {
-        if (!file) {
-#ifdef _WIN32
-            // Keep scratch in the launch directory. Delete on last close.
-            auto seed = osUrandom32();
-            u64 id;
-            memcpy(&id,seed.data(),sizeof(id));
-            string name = "osaka-" + std::to_string(id) + ".tmp";
-            int fd = _open(name.c_str(),_O_CREAT | _O_EXCL | _O_BINARY | _O_RDWR |
-                           _O_TEMPORARY | _O_NOINHERIT,_S_IREAD | _S_IWRITE);
-            require(fd >= 0,"creating private prover scratch");
-            file.reset(_fdopen(fd,"w+b"));
-            if (!file) _close(fd);
-#else
-            file.reset(tmpfile());
-#endif
-            require(bool(file),"creating private prover scratch");
-        }
-        size_t done = 0;
-        while (done < src.size_bytes()) {
-            auto n = pwrite(fileno(file.get()),reinterpret_cast<const char *>(src.data())+done,
-                            src.size_bytes()-done,offset*sizeof(T)+done);
-            if (n < 0 && errno == EINTR) continue;
-            require(n > 0,"writing private prover scratch");
-            done += n;
-        }
-    }
-    void read(size_t offset, std::span<T> dst) const {
-        require(bool(file),"missing prover tile");
-        size_t done = 0;
-        while (done < dst.size_bytes()) {
-            auto n = pread(fileno(file.get()),reinterpret_cast<char *>(dst.data())+done,
-                           dst.size_bytes()-done,offset*sizeof(T)+done);
-            if (n < 0 && errno == EINTR) continue;
-            require(n > 0,"reading private prover scratch");
-            done += n;
-        }
-    }
-};
-
-// The storage order is (epoch, column, block, packed word). The last
-// epoch has its own pitch, rounded up to a whole block.
+// A resident tile is the actual kernel input, including the shorter pitch
+// of the last epoch. With a small cache, rebuild one epoch per visit from
+// the compact hint rows. Neither path writes witness bits to the filesystem.
 struct PackedEpochs {
-    TileStore<u32> data;
+    using Buffer = spliff::SharedBuf<u32>;
+    static constexpr int words = H_BLK/32;
+    static constexpr int width = GramEpoch::BLOCKS;
     int blocks = 0;
+    mutable vector<Buffer> tiles;
+    std::function<void(int,int,u32 *)> rebuild;
 
-    void append(int firstCol, int cols, int totalBlocks, const u32 *src) {
-        blocks = totalBlocks;
-        constexpr int words = H_BLK/32;
-        for (int b = 0; b < blocks; b += GramEpoch::BLOCKS) {
-            int n = std::min(GramEpoch::BLOCKS,blocks-b);
-            size_t offset = (size_t(b)*K_COLS + firstCol*n)*words;
-            for (int c = 0; c < cols; ++c) {
-                data.write(offset,{src+(size_t(c)*blocks+b)*words,size_t(n)*words});
-                offset += n*words;
-            }
-        }
+    void allocate(int count, bool metal) {
+        blocks = count;
+        tiles.resize((blocks+width-1)/width);
+        for (int b = 0; b < blocks; b += width)
+            tiles[b/width].alloc(size_t(std::min(width,blocks-b))*K_COLS*words,metal);
     }
 
     template<class Fn>
-    void visit(Fn fn, bool gpu = false) const {
-        spliff::SharedBuf<u32> buf;
-        for (int b = 0; b < blocks; b += GramEpoch::BLOCKS) {
-            int n = std::min(GramEpoch::BLOCKS,blocks-b);
-            size_t count = size_t(n)*K_COLS*(H_BLK/32);
-            if (buf.n != count) buf.alloc(count,gpu);
-            data.read(size_t(b)*K_COLS*(H_BLK/32),{buf.p,count});
-            fn(b,n,buf);
+    void visit(Fn fn, bool metal = false) const {
+        Buffer tmp;
+        for (int b = 0; b < blocks; b += width) {
+            int n = std::min(width,blocks-b);
+            if (!rebuild) {
+                fn(b,n,tiles[b/width]);
+                continue;
+            }
+            size_t count = size_t(n)*K_COLS*words;
+            if (tmp.n != count) tmp.alloc(count,metal);
+            std::fill_n(tmp.p,count,0u);
+            rebuild(b,n,tmp.p);
+            fn(b,n,tmp);
         }
     }
 };
 
-// Only large vectors go to disk. At the end of each sumcheck round,
-// store the live prefix and release any large allocation.
-struct FieldPlane {
-    static constexpr size_t resident = 1<<14;
-    TileStore<Fp3> store;
-    vector<Fp3> values;
-    size_t length = 0;
-
-    void append(size_t offset, std::span<const Fp3> chunk, size_t total) {
-        length = total;
-        if (total > resident) store.write(offset,chunk);
-        else {
-            values.resize(total);
-            std::copy(chunk.begin(),chunk.end(),values.begin()+offset);
+// Only complete tables and complete block images are cached. Reserve space
+// for replay, compact hints, sumcheck vectors and the outer commitment.
+inline size_t proverCacheBytes() {
+    constexpr size_t MiB = 1ull<<20;
+    if (const char *s = std::getenv("OSAKA_CACHE_MIB")) {
+        char *end = nullptr;
+        auto n = std::strtoull(s,&end,10);
+        require(*s >= '0' && *s <= '9' && !*end && n <= SIZE_MAX/MiB,"invalid OSAKA_CACHE_MIB");
+        return n*MiB;
+    }
+    size_t available = 0;
+#ifdef _WIN32
+    MEMORYSTATUSEX mem{};
+    mem.dwLength = sizeof(mem);
+    if (GlobalMemoryStatusEx(&mem)) available = mem.ullAvailPhys;
+#elif defined(__APPLE__)
+    u64 physical = 0;
+    size_t len = sizeof(physical);
+    if (sysctlbyname("hw.memsize",&physical,&len,nullptr,0)==0) available = physical/2;
+#else
+    std::ifstream info("/proc/meminfo");
+    string name;
+    while (info >> name) {
+        if (name == "MemAvailable:") {
+            size_t kb;
+            if (info >> kb) available = kb*1024;
+            break;
         }
+        std::getline(info,name);
     }
-    void load() {
-        if (!values.empty()) return;
-        values.resize(length);
-        store.read(0,values);
-    }
-    void release() {
-        if (length > resident) vector<Fp3>().swap(values);
-    }
-    void save() {
-        length = values.size();
-        if (length > resident) {
-            store.write(0,values);
-            release();
-        } else store.file.reset();
-    }
-    const Fp3 &operator[](size_t i) const { return values[i]; }
-    Fp3 &operator[](size_t i) { return values[i]; }
-    size_t size() const { return length; }
-};
+#endif
+    return std::min<size_t>(48ull<<30,available*2/3);
+}
 
 } // namespace zkevm
 #endif
