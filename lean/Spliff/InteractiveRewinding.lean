@@ -1,5 +1,6 @@
 import Spliff.PaperProofs
 import Spliff.AdaptiveQrom
+import Spliff.SystemTheorems
 
 /-!
 # Strict affine extraction and interactive knowledge soundness
@@ -1847,7 +1848,7 @@ theorem fracBound (s : Strict p) (hs : ChallengeAlphabet p S)
 
 private theorem gramBound (hs : ChallengeAlphabet p S) (ht : 1 ≤ p.tau)
     (g : InteractiveResamplingGame p) (x : Nat → RefPair) (G : Mat) :
-    val ((challenges p S).prob (gramTest g x G)) ≤ val (epsGram S.length p.tau) := by
+    val ((challenges p S).prob (gramTest g x G)) ≤ val (epsGramExact S.length p.tau) := by
   apply testBound (chalLaw p hs)
   rintro ⟨M,h⟩
   obtain ⟨sym,nz,_⟩ := ((gram_iff ..).mp h).2
@@ -1855,7 +1856,7 @@ private theorem gramBound (hs : ChallengeAlphabet p S) (ht : 1 ≤ p.tau)
   refine ⟨gramZeroBool p.K p.tau D,fun _ e => (Bool.and_eq_true_iff.mp e).2,?_⟩
   have len := hs.2.1
   rw [challenges,matProb _ _ _ (by omega)]
-  exact valLE.mp (gram_zero_prob_theorem_2_1 S hs.1 len p.K p.tau ht D sym nz).2
+  exact valLE.mp (gram_zero_prob_theorem_2_1 S hs.1 len p.K p.tau ht D sym nz).1
 
 private theorem portBound (hs : ChallengeAlphabet p S) (g : InteractiveResamplingGame p)
     (x : Nat → RefPair) :
@@ -2091,7 +2092,7 @@ theorem theorem3_complete_interactive_rewinding_knowledge_soundness
     let epsExt := keyAvg keys (fun A => (runExtractor S g A).prob Option.isSome)
     let advCons := keyAvg keys (fun A => (runBcons S g A).prob (won p A (betaConsUncond p)))
     let advUniq := keyAvg keys (fun A => (runBuniq S g A).prob (won p A (betaUniq p)))
-    let err := Frac.ofDiv (p.K + 1) (S.length ^ p.tau) + epsGram S.length p.tau +
+    let err := Frac.ofDiv (p.K + 1) (S.length ^ p.tau) + epsGramExact S.length p.tau +
       Frac.ofDiv p.K (2 ^ p.nProj) + advCons
     (∀ A, (runExtractor S g A).calls ≤ ((p.K + 1 : Nat) : Frac) ∧
       (runBcons S g A).calls ≤ ((p.K + 1 : Nat) : Frac) ∧
@@ -2110,6 +2111,123 @@ theorem theorem3_complete_interactive_rewinding_knowledge_soundness
   have le := vSubLe _ _ _ (by rw [← vAdd]; exact valLE.mp cover)
   exact Frac.le_trans (Frac.mul_le_mul le le) second
 
+open Spliff.Circuits Spliff.System
+
+/-- A descriptor emitted by the builder, together with its public output bits.
+The shape fixes the public input supplied to the interpreter. -/
+structure CompiledInstance where
+  shape : Shape
+  machine : Machine shape
+  key : String
+  refs : Word
+  out : Nat → Bool
+
+def CompiledInstance.desc (c : CompiledInstance) := ConeDesc.ofMachine c.key c.machine
+
+/-- Match only the active rows and ports. Zero coefficients on the padded
+tail let the game commit more slots than the descriptor reads. -/
+structure CompiledInstance.Matches (c : CompiledInstance) (g : InteractiveResamplingGame p)
+    (a : Nat) : Prop where
+  code : CodeInvariant c.machine
+  slots : c.machine.m = c.shape.slots
+  cover : ∀ k, FreshInputs c.machine.dag k = false → k < c.shape.ties
+  outputs : c.machine.code.outputs.toList = c.refs.toList.map (fun r => (c.machine.read r).id)
+  rows : c.desc.rows.length = c.desc.n
+  ties : c.desc.ties ≤ c.desc.n
+  width : c.desc.n ≤ p.M
+  height : c.desc.n ≤ g.N
+  ports : c.desc.ties + c.desc.outputs.length ≤ g.nPub
+  linear : ∀ r, r < c.desc.n → ∀ i, i < p.M →
+    g.L r i = paddedConeLinearOp c.desc c.shape.sample r i
+  offset : ∀ r, r < c.desc.n → g.c_col a r = coneConstVec c.desc c.shape.sample r
+  port : ∀ r, r < c.desc.ties + c.desc.outputs.length → ∀ i, i < p.M →
+    g.O r i = paddedConePubMatrix c.desc c.shape.sample r i
+  target : ∀ r, r < c.desc.ties + c.desc.outputs.length →
+    g.U a r = conePubTarget c.desc c.shape.sample (fun _ => c.shape.sample) (fun _ => c.out) a r
+
+/-- Instantiate the game's public relation for one compiled descriptor
+and a vector of requested outputs. Keep the prover's message functions. -/
+def compiledGame (g : InteractiveResamplingGame p) (d : ConeDesc)
+    (input : Nat → Bool) (outputs : Nat → Nat → Bool) : InteractiveResamplingGame p :=
+  { g with
+    N := d.n
+    nPub := d.ties + d.outputs.length
+    L := paddedConeLinearOp d input
+    c_col := fun _ => coneConstVec d input
+    O := paddedConePubMatrix d input
+    U := conePubTarget d input (fun _ => input) outputs }
+
+theorem compiledGame_matches (g : InteractiveResamplingGame p) (c : CompiledInstance)
+    (outputs : Nat → Nat → Bool)
+    (code : CodeInvariant c.machine) (slots : c.machine.m = c.shape.slots)
+    (cover : ∀ k, FreshInputs c.machine.dag k = false → k < c.shape.ties)
+    (refs : c.machine.code.outputs.toList = c.refs.toList.map (fun r => (c.machine.read r).id))
+    (rows : c.desc.rows.length = c.desc.n) (ties : c.desc.ties ≤ c.desc.n)
+    (width : c.desc.n ≤ p.M) (a : Nat) :
+    ({ c with out := outputs a } : CompiledInstance).Matches
+      (compiledGame g c.desc c.shape.sample outputs) a :=
+  ⟨code, slots, cover, refs, rows, ties, width, Nat.le_refl _, Nat.le_refl _,
+    fun _ _ _ _ => rfl, fun _ _ => rfl, fun _ _ _ _ => rfl, fun _ _ => rfl⟩
+
+/-- Booleanity and equality with the DAG witness concern the actual slots.
+The full padded column remains bound to the commitment by `Witness`. -/
+def CompiledInstance.Executes (c : CompiledInstance) (w : Vec) :=
+  evalCone c.desc c.shape.sample c.out w = true ∧
+  (∀ i, i < c.machine.m → w i = 0 ∨ w i = 1) ∧
+  (∀ i, i < c.machine.m → w i = witnessOfDag c.machine.dag c.shape.sample i) ∧
+  evalDag c.machine.dag c.shape.sample = true ∧
+  ∀ j (hj : j < c.refs.size), c.out j = (c.machine.read c.refs[j]).v
+
+theorem Witness.compiled_column {W : Mat} (hw : Witness g A W)
+    (a : Nat) (ha : a < p.K) (c : CompiledInstance) (hc : c.Matches g a) :
+    c.Executes (W a) := by
+  obtain ⟨_,_,bits,ports⟩ := hw a ha
+  have sat : evalCone c.desc c.shape.sample c.out (W a) = true := by
+    refine (evalCone_padded_per_col_of_ports c.desc p.M c.shape.sample
+      (fun _ => c.shape.sample) (fun _ => c.out) a (W a)
+      hc.width hc.rows hc.ties ?_ ?_).2.1 (fun _ _ => rfl)
+    · intro r hr
+      by_cases live : r < c.desc.n
+      · have eq : ip p.M (g.L r) (W a) =
+            ip p.M (paddedConeLinearOp c.desc c.shape.sample r) (W a) :=
+          sumR_congr_ext _ _ _ (fun i hi => congrArg (· * W a i) (hc.linear r live i hi))
+        have h := bits r (Nat.lt_of_lt_of_le live hc.height)
+        unfold wires perColAffineWire at h
+        rw [eq, hc.offset r live] at h
+        exact h
+      · left
+        have off : ¬ r < c.desc.rows.length := by rwa [hc.rows]
+        have zero : ∀ n, sumR n (fun _ => 0) = 0 := by
+          intro n
+          induction n <;> simp_all only [sumR, Int.add_zero]
+        simp [perColAffineWire, ip, paddedConeLinearOp, coneLinearOp, coneConstVec, off, zero]
+    · intro r hr
+      rw [← hc.target r hr, ← ports r (Nat.lt_of_lt_of_le hr hc.ports)]
+      exact sumR_congr_ext _ _ _ (fun i hi => congrArg (· * W a i) (hc.port r hr i hi).symm)
+  exact ⟨sat, evalCone_sound_over_Z c.key hc.code hc.slots hc.cover c.refs hc.outputs c.out (W a) sat⟩
+
+/-- The same fixed-tape experiment and key average as Theorem 3. Each
+successful extractor output supplies executions for all K compiled columns. -/
+theorem theorem3_compiled_circuit_knowledge_soundness
+    (p : GramParams) (S : List Int) (g : InteractiveResamplingGame p)
+    (keys : List Mat) (hk : 0 < keys.length)
+    (s : Strict p) (hs : ChallengeAlphabet p S) (ht : 1 ≤ p.tau)
+    (C : Nat → CompiledInstance) (hc : ∀ a, a < p.K → (C a).Matches g a) :
+    let eps := keyAvg keys (acceptance S g)
+    let epsExt := keyAvg keys (fun A => (runExtractor S g A).prob Option.isSome)
+    let advCons := keyAvg keys (fun A => (runBcons S g A).prob (won p A (betaConsUncond p)))
+    let advUniq := keyAvg keys (fun A => (runBuniq S g A).prob (won p A (betaUniq p)))
+    let err := Frac.ofDiv (p.K + 1) (S.length ^ p.tau) + epsGramExact S.length p.tau +
+      Frac.ofDiv p.K (2 ^ p.nProj) + advCons
+    (∀ A W, some W ∈ (runExtractor S g A).support →
+      Witness g A W ∧ ∀ a, a < p.K → (C a).Executes (W a)) ∧
+    Frac.sub eps (epsExt + err) * Frac.sub eps (epsExt + err) ≤
+      ((p.K * p.K : Nat) : Frac) * advUniq := by
+  obtain ⟨_,sound,bound⟩ :=
+    theorem3_complete_interactive_rewinding_knowledge_soundness p S g keys hk s hs ht
+  exact ⟨fun A W hw => ⟨sound A W hw, fun a ha =>
+    (sound A W hw).compiled_column a ha (C a) (hc a ha)⟩, bound⟩
+
 end Spliff.InteractiveRewinding
 
 open PositiveConeGram.AxiomAudit in
@@ -2117,3 +2235,4 @@ open PositiveConeGram.AxiomAudit in
   Spliff.InteractiveRewinding.theorem2_strict_deterministic_affine_extraction
   Spliff.InteractiveRewinding.concreteKeyAccount_valid
   Spliff.InteractiveRewinding.theorem3_complete_interactive_rewinding_knowledge_soundness
+  Spliff.InteractiveRewinding.theorem3_compiled_circuit_knowledge_soundness

@@ -300,11 +300,15 @@ def Hop.Z (s : Hop) (r : List F) (c : Vec) : Mat := fun _ => s.response r c
 def Hop.Committed (s : Hop) (W : Mat) (b : Nat) :=
   Split.Short s.height s.cols b W ∧ s.T = s.layer.observe W
 
-def Hop.Accept (s : Hop) (b : Nat) (r t : List F) (c : Vec) :=
+/-- Public checks before discharging the response evaluation. -/
+def Hop.Check (s : Hop) (b : Nat) (r t : List F) (c : Vec) :=
   s.cols = 2^t.length ∧ s.height ≤ 2^r.length ∧
   verifyQuadSumcheck s.claim s.rounds (mle (s.post (r++t)) t) (mle s.q (r++t)) (r++t) = true ∧
   Split.ValidAlpha s.cols 1 (weights c) ∧
-  s.layer.Open s.T (weights c) (s.Z (r++t) c) (Split.bound s.cols b) ∧
+  s.layer.Open s.T (weights c) (s.Z (r++t) c) (Split.bound s.cols b)
+
+def Hop.Accept (s : Hop) (b : Nat) (r t : List F) (c : Vec) :=
+  s.Check b r t c ∧
   evalAt s.height (s.response (r++t) c) r = mix s.cols c (s.post (r++t))
 
 def Hop.ErrorVector (s : Hop) (W : Mat) (r : List F) (c : Vec) : Vec :=
@@ -315,18 +319,26 @@ def Hop.MSIS (s : Hop) (b : Nat) (W : Mat) (r : List F) (c : Vec) :=
 
 variable {s : Hop} {W : Mat} {b : Nat} {r t : List F}
 
+/-- Bind the whole response, including coordinates invisible at the evaluation point. -/
+theorem response_eq_fold_or_msis (pre : s.Committed W b)
+    (safe : 2 * Split.bound s.cols b < Q36) {c : Vec} (acc : s.Check b r t c) :
+    (∀ i, i < s.height → s.response (r++t) c i = Split.fold s.cols W (weights c) 0 i) ∨
+    s.MSIS b W (r++t) c := by
+  obtain ⟨_,_,_,ha,op⟩ := acc
+  have good : s.layer.Open s.T (weights c) (Split.fold s.cols W (weights c)) (Split.bound s.cols b) := by
+    refine ⟨Split.short_fold pre.1 ha,fun j _ i _ => ?_⟩
+    rw [pre.2]
+    exact s.layer.hom W (weights c) j i
+  exact Split.Layer.unique_or_msis safe op good 0 (show 0 < 1 by decide)
+
 /-- A single mixing challenge authenticates exactly its linear combination.
 This reduction has no assumption of injectivity of the commitment. -/
 theorem commit_before_sumcheck_step_sound (pre : s.Committed W b)
     (safe : 2 * Split.bound s.cols b < Q36) {c : Vec} (acc : s.Accept b r t c) :
     mix s.cols c (s.post (r++t)) = mix s.cols c (fun j => evalAt s.height (W j) r) ∨
     s.MSIS b W (r++t) c := by
-  obtain ⟨_,_,_,ha,op,tie⟩ := acc
-  have good : s.layer.Open s.T (weights c) (Split.fold s.cols W (weights c)) (Split.bound s.cols b) := by
-    refine ⟨Split.short_fold pre.1 ha,fun j _ i _ => ?_⟩
-    rw [pre.2]
-    exact s.layer.hom W (weights c) j i
-  rcases Split.Layer.unique_or_msis safe op good 0 (show 0 < 1 by decide) with same|bad
+  obtain ⟨check,tie⟩ := acc
+  rcases response_eq_fold_or_msis pre safe check with same|bad
   · left
     have eq : padded s.height (s.response (r++t) c) =
         padded s.height (Split.fold s.cols W (weights c) 0) := by
@@ -415,7 +427,7 @@ theorem sumcheck_reduction (pre : s.Committed W b) (safe : 2 * Split.bound s.col
       (fun e => bad ⟨j,hj,e⟩)
     rw [mix_unit _ _ _ hj,mix_unit _ _ _ hj] at eq
     exact eq
-  obtain ⟨sz,_,ok,_⟩ := forks 0 nonempty
+  obtain ⟨sz,_,ok,_⟩ := (forks 0 nonempty).1
   refine .inl ⟨same,?_⟩
   unfold passes
   rw [mle_table,← mle_ext t (s.post (r++t)) _ (fun j hj => same j (by rwa [sz]))]
@@ -447,7 +459,7 @@ theorem step_accepts (a : Vec) : (step a).Accept 1 point [] (unitWeight 0) := by
     have : i = 0 := by omega
     subst i
     exact show 1 ≤ 127 by decide
-  refine ⟨rfl,show 64 ≤ 2^6 by decide,?_,weightsOK,⟨Split.short_fold (committed a).1 weightsOK,?_⟩,?_⟩
+  refine ⟨⟨rfl,show 64 ≤ 2^6 by decide,?_,weightsOK,⟨Split.short_fold (committed a).1 weightsOK,?_⟩⟩,?_⟩
   · change verifyQuadSumcheck (1:F) (fun _ => ⟨1,-1,0⟩) 1 (mle selector point) point = true
     decide +kernel
   · intro j hj r _
@@ -745,7 +757,7 @@ theorem lyubashevsky_seiler_single_col_sound
         have hjeq : j = 0 := by omega
         subst hjeq
         exact h0
-      · obtain ⟨sz, _, ok, _⟩ := acc0
+      · obtain ⟨sz, _, ok, _⟩ := acc0.1
         unfold passes
         have hEqPost : mle (s.post (r ++ t)) t = mle (fun j => evalAt s.height (W j) r) t := by
           apply mle_ext
@@ -801,7 +813,7 @@ theorem general_delta_sumcheck_reduction
           _ = evalAt s.height (W j) r * (embed (cFork j j - cBase j) *
                 embed (modInv (cFork j j - cBase j) Q36)) := by grind only
           _ = evalAt s.height (W j) r := by rw [hInv]; grind only
-      obtain ⟨sz, _, ok, _⟩ := accBase
+      obtain ⟨sz, _, ok, _⟩ := accBase.1
       apply HopGeneralOutcome.verified hSame
       unfold passes
       rw [mle_table, ← mle_ext t (s.post (r ++ t)) _ (fun j hj => hSame j (by rwa [sz]))]
@@ -822,18 +834,66 @@ theorem CascadeHopData.fields_spec (nd : CascadeHopData) :
     CascadeHopData.mk nd.hop nd.W nd.b nd.r nd.t nd.cBase nd.cFork = nd := by
   cases nd; rfl
 
-/-- Per-hop acceptance and `0 < |δ| ≤ 2 B_c` fork predicate (`2 B_c ≤ 254` ensures automatic
-    coprimality to `Q36` via `q36_gcd_eq_one_of_le_254`!). -/
-def ValidCascadeHop (B_c : Nat) (nd : CascadeHopData) : Prop :=
+namespace CascadeHopData
+
+def response (nd : CascadeHopData) := nd.hop.response (nd.r ++ nd.t) nd.cBase
+def folded (nd : CascadeHopData) := Split.fold nd.hop.cols nd.W (weights nd.cBase) 0
+def Tie (nd : CascadeHopData) :=
+  evalAt nd.hop.height nd.response nd.r = mix nd.hop.cols nd.cBase (nd.hop.post (nd.r ++ nd.t))
+
+/-- The forks open their own responses directly. The base evaluation may be
+delegated to the next table. None of these tests reads the extracted W. -/
+def PublicChecks (nd : CascadeHopData) (B_c : Nat) : Prop :=
   2 * B_c ≤ 254 ∧
-  nd.hop.Committed nd.W nd.b ∧
   2 * Split.bound nd.hop.cols nd.b < Q36 ∧
-  nd.hop.Accept nd.b nd.r nd.t nd.cBase ∧
+  nd.hop.Check nd.b nd.r nd.t nd.cBase ∧
   ∀ j, j < nd.hop.cols →
     nd.hop.Accept nd.b nd.r nd.t (nd.cFork j) ∧
     (∀ k, k < nd.hop.cols → k ≠ j → nd.cFork j k = nd.cBase k) ∧
     0 < (nd.cFork j j - nd.cBase j).natAbs ∧
     (nd.cFork j j - nd.cBase j).natAbs ≤ 2 * B_c
+
+def Authenticated (nd : CascadeHopData) :=
+  (∀ i, i < nd.hop.height → nd.response i = nd.folded i) ∧
+  (∀ j, j < nd.hop.cols → nd.hop.post (nd.r ++ nd.t) j = evalAt nd.hop.height (nd.W j) nd.r) ∧
+  passes nd.hop.claim nd.hop.rounds (table nd.hop.height nd.r.length nd.W)
+    nd.hop.q (nd.r ++ nd.t) = true
+
+def CollisionAtHop (nd : CascadeHopData) :=
+  nd.hop.MSIS nd.b nd.W (nd.r ++ nd.t) nd.cBase ∨
+  ∃ j, j < nd.hop.cols ∧ nd.hop.MSIS nd.b nd.W (nd.r ++ nd.t) (nd.cFork j)
+
+theorem authenticate {nd : CascadeHopData} {B_c : Nat} (checks : nd.PublicChecks B_c)
+    (pre : nd.hop.Committed nd.W nd.b) (tie : nd.Tie) :
+    nd.Authenticated ∨ nd.CollisionAtHop := by
+  obtain ⟨cap,safe,base,forks⟩ := checks
+  rcases response_eq_fold_or_msis pre safe base with heq | col
+  · have units := fun j hj =>
+      let f := forks j hj
+      And.intro f.1 (And.intro f.2.1
+        (q36_gcd_eq_one_of_le_254 _ f.2.2.1 (Nat.le_trans f.2.2.2 cap)))
+    cases general_delta_sumcheck_reduction pre safe nd.cBase nd.cFork ⟨base,tie⟩ units with
+    | msisBase h => exact .inr (.inl h)
+    | msisFork j hj h => exact .inr (.inr ⟨j,hj,h⟩)
+    | verified ev pass => exact .inl ⟨heq,ev,pass⟩
+  · exact .inr (.inl col)
+
+theorem true_mix {nd : CascadeHopData} (auth : nd.Authenticated) (tie : nd.Tie) :
+    mix nd.hop.cols nd.cBase (nd.hop.post (nd.r ++ nd.t)) =
+      evalAt nd.hop.height nd.folded nd.r := by
+  rw [← tie]
+  have eq : padded nd.hop.height nd.response = padded nd.hop.height nd.folded := by
+    funext i
+    unfold padded
+    split
+    · next hi => exact congrArg embed (auth.1 i hi)
+    · rfl
+  exact congrArg (fun f => mle f nd.r) eq
+
+end CascadeHopData
+
+def ValidCascadeHop (B_c : Nat) (nd : CascadeHopData) :=
+  nd.PublicChecks B_c ∧ nd.hop.Committed nd.W nd.b ∧ nd.Tie
 
 /-- Inter-hop claim chaining: hop `h + 1`'s sumcheck claim authenticates the `cBase`-folded
     evaluation of hop `h` at `nd_h.r`. -/
@@ -853,76 +913,544 @@ def VerifiedCascadeTranscriptChain : List CascadeHopData → Prop
     nxt.hop.claim = mix nd.hop.cols nd.cBase (nd.hop.post (nd.r ++ nd.t)) ∧
     VerifiedCascadeTranscriptChain (nxt :: rest)
 
-/-- **Multi-Hop Inductive Outer Cascade Composition Theorem
-    (`cascade_multi_hop_composed_soundness`)**:
-    Chains `H` general-`δ` (`0 < |δ| ≤ 2 B_c ≤ 254`) commit-before-sumcheck hops end-to-end:
-    EITHER:
-    1. **Every** hop `nd ∈ hops` has its post-sumcheck evaluation table `nd.hop.post` authenticated
-       equal to the true committed witness evaluations `evalAt nd.hop.height (nd.W j) nd.r`,
-       satisfies `passes nd.hop.claim nd.hop.rounds (table nd.hop.height nd.r.length nd.W) nd.hop.q (nd.r ++ nd.t) = true`,
-       AND chains `nxt.hop.claim = mix nd.hop.cols nd.cBase (nd.hop.post (nd.r ++ nd.t))` across
-       every adjacent pair of hops,
-    OR:
-    2. An **explicit hop `nd ∈ hops` and explicit named `ErrorVector`** (either on `nd.cBase` or
-       `nd.cFork j`) yields a short Module-SIS collision of norm `≤ 2 * Split.bound nd.hop.cols nd.b < Q36`
-       under `nd.hop.A.key`! -/
+/-- With direct response checks, the public mixed claims imply the semantic
+chain of committed folds or an explicit base/fork collision. Truth of the
+incoming claims and delegated digit checks are treated below. -/
 theorem cascade_multi_hop_composed_soundness (B_c : Nat) (hops : List CascadeHopData)
     (hValid : ∀ nd ∈ hops, ValidCascadeHop B_c nd)
-    (hChain : ValidCascadeChain hops) :
-    ((∀ nd ∈ hops,
-        (∀ j, j < nd.hop.cols → nd.hop.post (nd.r ++ nd.t) j = evalAt nd.hop.height (nd.W j) nd.r) ∧
-        passes nd.hop.claim nd.hop.rounds (table nd.hop.height nd.r.length nd.W) nd.hop.q (nd.r ++ nd.t) = true) ∧
-      VerifiedCascadeTranscriptChain hops) ∨
-    (∃ nd ∈ hops,
-      Collision nd.hop.A.key nd.hop.height (2 * Split.bound nd.hop.cols nd.b)
-        (nd.hop.ErrorVector nd.W (nd.r ++ nd.t) nd.cBase) ∨
-      ∃ j, j < nd.hop.cols ∧
-        Collision nd.hop.A.key nd.hop.height (2 * Split.bound nd.hop.cols nd.b)
-          (nd.hop.ErrorVector nd.W (nd.r ++ nd.t) (nd.cFork j))) := by
+    (hChain : VerifiedCascadeTranscriptChain hops) :
+    ((∀ nd ∈ hops, nd.Authenticated) ∧ ValidCascadeChain hops) ∨
+      (∃ nd ∈ hops, nd.CollisionAtHop) := by
+  by_cases bad : ∃ nd ∈ hops, nd.CollisionAtHop
+  · exact .inr bad
+  have auth : ∀ nd ∈ hops, nd.Authenticated := by
+    intro nd hn
+    obtain ⟨checks,pre,tie⟩ := hValid nd hn
+    exact (CascadeHopData.authenticate checks pre tie).resolve_right (fun h => bad ⟨nd,hn,h⟩)
+  refine .inl ⟨auth,?_⟩
+  clear bad
   induction hops with
-  | nil =>
-    exact .inl ⟨fun _ h => by simp at h, trivial⟩
+  | nil => trivial
   | cons nd rest ih =>
-    obtain ⟨hBc, hCom, hSafe, hAccBase, hForks0⟩ := hValid nd (.head _)
-    have hForks : ∀ j, j < nd.hop.cols →
-        nd.hop.Accept nd.b nd.r nd.t (nd.cFork j) ∧
-        (∀ k, k < nd.hop.cols → k ≠ j → nd.cFork j k = nd.cBase k) ∧
-        Int.gcd (nd.cFork j j - nd.cBase j) (Q36 : Int) = 1 := by
-      intro j hj
-      obtain ⟨hA, hO, hP, hL⟩ := hForks0 j hj
-      exact ⟨hA, hO, q36_gcd_eq_one_of_le_254 _ hP (Nat.le_trans hL hBc)⟩
-    cases general_delta_sumcheck_reduction hCom hSafe nd.cBase nd.cFork hAccBase hForks with
-    | msisBase hCol =>
-      exact .inr ⟨nd, .head _, .inl hCol⟩
-    | msisFork j hj hCol =>
-      exact .inr ⟨nd, .head _, .inr ⟨j, hj, hCol⟩⟩
-    | verified hEval hPass =>
-      cases rest with
-      | nil =>
-        refine .inl ⟨?_, trivial⟩
-        intro x hx
-        rcases List.mem_cons.mp hx with rfl | hnil
-        · exact ⟨hEval, hPass⟩
-        · simp at hnil
-      | cons nxt tail =>
-        obtain ⟨hLinkEq, hTailChain⟩ := hChain
-        rcases ih (fun x hx => hValid x (.tail _ hx)) hTailChain with ⟨⟨hRestOk, hRestTr⟩⟩ | ⟨badNd, hMem, hCol⟩
-        · refine .inl ⟨?_, ?_⟩
-          · intro x hx
-            rcases List.mem_cons.mp hx with rfl | htail
-            · exact ⟨hEval, hPass⟩
-            · exact hRestOk x htail
-          · refine ⟨?_, hRestTr⟩
-            rw [hLinkEq, eval_fold]
-            have hMixEq : ∀ m, m ≤ nd.hop.cols →
-                mix m nd.cBase (fun j => evalAt nd.hop.height (nd.W j) nd.r) =
-                mix m nd.cBase (nd.hop.post (nd.r ++ nd.t)) := by
-              intro m hm; induction m with
-              | zero => rfl
-              | succ m0 ihm0 =>
-                unfold mix at *
-                rw [total, total, ihm0 (by omega), hEval m0 (by omega)]
-            exact hMixEq nd.hop.cols (Nat.le_refl _)
-        · exact .inr ⟨badNd, .tail _ hMem, hCol⟩
+    cases rest with
+    | nil => trivial
+    | cons nxt tail =>
+      obtain ⟨link,links⟩ := hChain
+      exact ⟨link.trans (CascadeHopData.true_mix (auth nd (.head _)) (hValid nd (.head _)).2.2),
+        ih (fun x hx => hValid x (.tail _ hx)) links (fun x hx => auth x (.tail _ hx))⟩
+
+
+/-! ## Delegated base evaluations and balanced digit commitments -/
+
+/-- The bad round is located on the actual verifier path. Its polynomial
+is fixed by the strategy prefix and the restricted committed tables. -/
+def BadRound (P : Strategy F) (f g : Nat → F) : List F → Prop
+  | [] => False
+  | x :: xs =>
+    let diff := fun u => (P []).eval u - roundTrue xs.length f g u
+    (Degree 2 diff ∧ (∃ u, diff u ≠ 0) ∧ diff x = 0) ∨
+    BadRound (afterRound P x) (restrictBit x f) (restrictBit x g) xs
+
+theorem claim_or_bad_round {c : F} {P : Strategy F} {f g : Nat → F} {rs : List F}
+    (ok : passes c P f g rs = true) :
+    c = inner rs.length f g ∨ BadRound P f g rs := by
+  induction rs generalizing c P f g with
+  | nil =>
+    left
+    have e : c = f 0 * g 0 := of_decide_eq_true ok
+    simp [inner, total, e]
+  | cons x xs ih =>
+    simp only [passes, verifyQuadSumcheck, Bool.and_eq_true, decide_eq_true_eq, mle] at ok
+    rcases ih (c := (P []).eval x) (P := afterRound P x)
+        (f := restrictBit x f) (g := restrictBit x g) ok.2 with hit | later
+    · by_cases good : c = inner (xs.length + 1) f g
+      · exact .inl good
+      refine .inr (.inl ⟨degree_sub (P []).degree (degree_round _ _ _),?_,?_⟩)
+      · apply Classical.byContradiction
+        intro none
+        have eq (u : F) : (P []).eval u - roundTrue xs.length f g u = 0 :=
+          Classical.byContradiction (fun h => none ⟨u,h⟩)
+        apply good
+        rw [← ok.1, ← round_sum]
+        have := eq 0
+        have := eq 1
+        grind only
+      · change (P []).eval x - inner xs.length (restrictBit x f) (restrictBit x g) = 0
+        rw [hit]
+        grind only
+    · exact .inr (.inr later)
+
+private def evalWeightAcc : List F → Nat → F → F
+  | [], _, acc => acc
+  | x :: xs, i, acc => evalWeightAcc xs (i/2) ((if i%2 = 0 then 1-x else x) * acc)
+
+/-- Equality weights for a multilinear evaluation, low bit first. -/
+def evalWeight (xs : List F) (i : Nat) := evalWeightAcc xs i 1
+
+private theorem evalWeight_cons (x : F) (xs : List F) (i : Nat) :
+    evalWeight (x :: xs) i = evalWeight xs (i/2) * (if i%2 = 0 then 1-x else x) := by
+  have mul (ys : List F) (k : Nat) (a b : F) :
+      evalWeightAcc ys k (a*b) = evalWeightAcc ys k a * b := by
+    induction ys generalizing k a with
+    | nil => rfl
+    | cons y ys ih => rw [evalWeightAcc,evalWeightAcc,← Semiring.mul_assoc,ih]
+  unfold evalWeight
+  rw [evalWeightAcc,← mul,Semiring.one_mul,Semiring.mul_one]
+
+theorem inner_evalWeight (f : Nat → F) (xs : List F) :
+    inner xs.length f (evalWeight xs) = mle f xs := by
+  induction xs generalizing f with
+  | nil => simp only [inner,mle,List.length_nil,Nat.pow_zero,total,evalWeight,evalWeightAcc]; grind only
+  | cons x xs ih =>
+    rw [mle, ← ih, inner, inner, List.length_cons, Nat.pow_succ, Nat.mul_comm _ 2]
+    generalize 2^xs.length = n
+    induction n with
+    | zero => rfl
+    | succ n hn =>
+      simp only [Nat.mul_succ,total]
+      rw [hn,evalWeight_cons,evalWeight_cons]
+      simp only [show 2*n/2=n by omega,show (2*n+1)/2=n by omega,show 2*n%2=0 by omega,
+        show (2*n+1)%2=1 by omega,Nat.one_ne_zero,↓reduceIte,restrictBit]
+      grind only
+
+/-- Six balanced planes, followed by two zero planes to fill a binary index.
+The next table may split each plane across multiple shorter columns. -/
+def plane (h : Nat) (z : Vec) (j i : Nat) : Int :=
+  if i < h then (digits 6 (z i)).getD j 0 else 0
+
+def digitTable (h m stride : Nat) (z : Vec) : Mat :=
+  fun a i => plane h z ((stride*a+i) / 2^m) ((stride*a+i) % 2^m)
+
+def radixQuery (r : List F) (k : Nat) : F :=
+  embed (85 ^ (k / 2^r.length)) * evalWeight r (k % 2^r.length)
+
+private theorem plane_small (h : Nat) (z : Vec) (j i : Nat) : (plane h z j i).natAbs ≤ 42 := by
+  unfold plane
+  split
+  · rw [List.getD_eq_getElem?_getD]
+    by_cases hj : j < (digits 6 (z i)).length
+    · rw [List.getElem?_eq_getElem hj, Option.getD_some]
+      have := (digits_spec 6 (z i)).2.1 _ (List.getElem_mem hj)
+      omega
+    · rw [List.getElem?_eq_none (Nat.le_of_not_lt hj)]
+      decide
+  · decide
+
+private theorem total_congr (n : Nat) (f g : Nat → F)
+    (h : ∀ i, i < n → f i = g i) : total n f = total n g := by
+  induction n with
+  | zero => rfl
+  | succ n ih => rw [total, total, ih (fun i hi => h i (by omega)), h n (by omega)]
+
+private theorem total_blocks (rows cols : Nat) (f : Nat → F) :
+    total (rows * cols) f = total rows (fun i => total cols (fun j => f (rows*j+i))) := by
+  have add (n l : Nat) : total (n+l) f = total n f + total l (fun i => f (n+i)) := by
+    induction l with
+    | zero => simp [total, Semiring.add_zero]
+    | succ l ih => rw [Nat.add_succ,total,ih,total,Semiring.add_assoc]
+  induction cols with
+  | zero =>
+    simp only [Nat.mul_zero,total]
+    induction rows with
+    | zero => rfl
+    | succ n ih => rw [total,Semiring.add_zero]; exact ih
+  | succ j ih =>
+    rw [Nat.mul_succ, add, ih]
+    suffices aux : ∀ l, total l (fun i => total j (fun k => f (rows*k+i))) +
+        total l (fun i => f (rows*j+i)) = total l (fun i => total (j+1) (fun k => f (rows*k+i))) from aux rows
+    intro l
+    induction l with
+    | zero => simp [total,Semiring.add_zero]
+    | succ l ih =>
+      simp only [total] at ih ⊢
+      grind only
+
+private theorem plane_value (x : Int) (small : 2*x.natAbs ≤ Q36) :
+    sumR 8 (fun j => (digits 6 x).getD j 0 * 85^j) = x := by
+  have v := (centered_six_planes x small).2
+  simp only [digits,value] at v
+  simp [sumR, digits, List.getD_eq_getElem?_getD]
+  omega
+
+private theorem recompose_row (h : Nat) (z : Vec) (i : Nat) (w : F)
+    (small : ∀ k, k < h → 2*(z k).natAbs ≤ Q36) :
+    total 8 (fun j => embed (plane h z j i) * (embed (85^j) * w)) = padded h z i * w := by
+  have cast (l : Nat) :
+      total l (fun j => embed (plane h z j i) * (embed (85^j) * w)) =
+        embed (sumR l (fun j => plane h z j i * 85^j)) * w := by
+    induction l with
+    | zero => simp [total, sumR, embed, Ring.intCast_zero, Semiring.zero_mul]
+    | succ l ih =>
+      rw [total, ih, sumR]
+      unfold embed
+      rw [Ring.intCast_add, Ring.intCast_mul]
+      grind only
+  rw [cast]
+  by_cases hi : i < h
+  · simp only [plane, padded, hi, ↓reduceIte, plane_value (z i) (small i hi)]
+  · simp [plane, padded, hi, sumR, embed, Ring.intCast_zero]
+
+
+/-- The next sumcheck's public query computes the radix recomposition at
+the previous point. A shortened column uses a full binary stride. With no
+split the previous height can instead be padded up to that stride. -/
+theorem digit_evaluation (h h' m n : Nat) (rs : List F) (z : Vec) (W : Mat)
+    (small : ∀ i, i < h → 2*(z i).natAbs ≤ Q36)
+    (shorter : m ≤ rs.length) (size : m+n = rs.length+3)
+    (layout : h' = 2^m ∨ h ≤ h')
+    (planes : ∀ a, a < 2^n → ∀ i, i < h' → W a i = digitTable h rs.length (2^m) z a i) :
+    inner (m+n) (table h' m W) (radixQuery rs) = evalAt h z rs := by
+  have pos : 0 < 2^m := Nat.pow_pos (by decide)
+  have entry (k : Nat) (hk : k < 2^(m+n)) :
+      table h' m W k = embed (plane h z (k / 2^rs.length) (k % 2^rs.length)) := by
+    unfold table padded
+    split
+    · next hi =>
+      have ha : k / 2^m < 2^n := Nat.div_lt_of_lt_mul (by rwa [← Nat.pow_add])
+      rw [planes _ ha _ hi, digitTable, Nat.div_add_mod]
+    · next hi =>
+      have off : ¬ k % 2^rs.length < h := by
+        intro live
+        apply hi
+        rcases layout with eq | le
+        · rw [eq]; exact Nat.mod_lt k pos
+        · rw [← Nat.mod_mod_of_dvd k (Nat.pow_dvd_pow 2 shorter)]
+          exact Nat.lt_of_le_of_lt (Nat.mod_le _ _) (Nat.lt_of_lt_of_le live le)
+      simp [plane,off,embed,Ring.intCast_zero]
+  rw [evalAt, ← inner_evalWeight, inner, inner]
+  refine Eq.trans (b := total (2^(m+n)) (fun k => embed (plane h z (k / 2^rs.length) (k % 2^rs.length)) *
+    radixQuery rs k)) ?_ ?_
+  · exact total_congr _ _ _ (fun k hk => congrArg (· * radixQuery rs k) (entry k hk))
+  rw [size, Nat.pow_add, total_blocks]
+  apply total_congr
+  intro i hi
+  have big : 0 < 2^rs.length := Nat.pow_pos (by decide)
+  simp only [radixQuery, Nat.mul_add_div big, Nat.div_eq_of_lt hi, Nat.add_zero,
+    Nat.mul_add_mod, Nat.mod_eq_of_lt hi]
+  exact recompose_row h z i _ small
+
+/-- The pair of roots for a hop and the auxiliary public payload used by
+the second root. The verifier uses the same keys and roots for both checks. -/
+structure RootTranscript where
+  keys : Split.Roots
+  u : Vec
+  v : Vec
+  aux : Vec
+
+namespace CascadeHopData
+
+def digitColumns (nd nxt : CascadeHopData) :=
+  digitTable nd.hop.height nd.r.length (2^nxt.r.length) nd.response
+
+def RootCheck (nd : CascadeHopData) (rt : RootTranscript) :=
+  131070 < rt.keys.B₁.q ∧ 131070 < rt.keys.B₂.q ∧
+  Split.checkRoots rt.keys nd.hop.layer rt.u rt.v nd.hop.T rt.aux = true
+
+/-- The response and the next public commitment must open the same roots.
+The next sumcheck uses the radix query instead of directly evaluating the
+previous response. All dimensions and both padding planes are public. -/
+structure DigitCheck (nd nxt : CascadeHopData) (rt : RootTranscript) : Prop where
+  width : nxt.b = 42
+  shorter : nxt.r.length ≤ nd.r.length
+  size : nxt.r.length + nxt.t.length = nd.r.length + 3
+  layout : nxt.hop.height = 2^nxt.r.length ∨ nd.hop.height ≤ nxt.hop.height
+  query : ∀ k, k < 2^(nxt.r ++ nxt.t).length → nxt.hop.q k = radixQuery nd.r k
+  recommit : Split.checkRoots rt.keys nxt.hop.layer rt.u rt.v
+    (nxt.hop.layer.observe (nd.digitColumns nxt)) rt.aux = true
+
+/-- Finite inter-hop check on the public data. Query coefficients outside
+the next binary domain cannot affect either sumcheck or recomposition. -/
+def checkDigits (nd nxt : CascadeHopData) (rt : RootTranscript) : Bool :=
+  decide (nxt.b = 42 ∧ nxt.r.length ≤ nd.r.length ∧
+    nxt.r.length + nxt.t.length = nd.r.length + 3 ∧
+    (nxt.hop.height = 2^nxt.r.length ∨ nd.hop.height ≤ nxt.hop.height)) &&
+  allBelow (2^(nxt.r ++ nxt.t).length) (fun k => decide (nxt.hop.q k = radixQuery nd.r k)) &&
+  Split.checkRoots rt.keys nxt.hop.layer rt.u rt.v
+    (nxt.hop.layer.observe (nd.digitColumns nxt)) rt.aux
+
+theorem checkDigits_iff (nd nxt : CascadeHopData) (rt : RootTranscript) :
+    nd.checkDigits nxt rt = true ↔ nd.DigitCheck nxt rt := by
+  simp only [checkDigits, Bool.and_eq_true, decide_eq_true_eq, allBelow_iff]
+  constructor
+  · rintro ⟨⟨⟨w,s,n,l⟩,q⟩,c⟩
+    exact ⟨w,s,n,l,q,c⟩
+  · intro h
+    exact ⟨⟨⟨h.width,h.shorter,h.size,h.layout⟩,h.query⟩,h.recommit⟩
+
+def DigitCollision (nd nxt : CascadeHopData) (rt : RootTranscript) :=
+  Split.RootCollision rt.keys nxt.hop.layer nxt.hop.T
+    (nxt.hop.layer.observe (nd.digitColumns nxt)) rt.aux rt.aux ∨
+  ∃ a, a < nxt.hop.cols ∧ Collision nxt.hop.A.key nxt.hop.height (2*42)
+    (fun i => nxt.W a i - nd.digitColumns nxt a i)
+
+def DigitOpening (nd nxt : CascadeHopData) :=
+  ∀ a, a < nxt.hop.cols → ∀ i, i < nxt.hop.height →
+    nxt.W a i = nd.digitColumns nxt a i
+
+theorem bind_digits {nd nxt : CascadeHopData} {rt : RootTranscript}
+    (roots : nxt.RootCheck rt) (link : nd.DigitCheck nxt rt)
+    (pre : nxt.hop.Committed nxt.W nxt.b) :
+    nd.DigitOpening nxt ∨ nd.DigitCollision nxt rt := by
+  have extracted : Split.Extracted nxt.hop.layer nxt.hop.T nxt.W := by
+    intro a _ r _
+    rw [pre.2]
+    unfold Split.Layer.observe Split.Layer.reduce
+    split
+    · exact (Int.emod_emod ..).symm
+    · rfl
+  have short : Split.Short nxt.hop.height nxt.hop.cols 42 nxt.W := link.width ▸ pre.1
+  exact Split.extracted_or_msis roots.1 roots.2.1 (show 2*42 < Q36 by decide)
+    roots.2.2 link.recommit extracted short (fun _ _ _ _ => plane_small ..)
+
+def Incoming (nd : CascadeHopData) :=
+  nd.hop.claim = inner (nd.r ++ nd.t).length (table nd.hop.height nd.r.length nd.W) nd.hop.q
+
+def BadChallenge (nd : CascadeHopData) :=
+  BadRound nd.hop.rounds (table nd.hop.height nd.r.length nd.W) nd.hop.q (nd.r ++ nd.t)
+
+theorem delegated_tie {nd nxt : CascadeHopData} {rt : RootTranscript} {B_c : Nat}
+    (first : nd.PublicChecks B_c) (second : nxt.PublicChecks B_c)
+    (eq : nxt.hop.claim = mix nd.hop.cols nd.cBase (nd.hop.post (nd.r ++ nd.t)))
+    (link : nd.DigitCheck nxt rt) (digitsOK : nd.DigitOpening nxt) (truth : nxt.Incoming) :
+    nd.Tie := by
+  obtain ⟨_,safe,⟨_,_,_,_,short,_⟩,_⟩ := first
+  have small (i : Nat) (hi : i < nd.hop.height) : 2*(nd.response i).natAbs ≤ Q36 :=
+    Nat.le_trans (Nat.mul_le_mul_left 2 (short 0 Nat.zero_lt_one i hi)) (Nat.le_of_lt safe)
+  unfold Tie
+  have query : inner (nxt.r ++ nxt.t).length (table nxt.hop.height nxt.r.length nxt.W) nxt.hop.q =
+      inner (nxt.r ++ nxt.t).length (table nxt.hop.height nxt.r.length nxt.W) (radixQuery nd.r) :=
+    total_congr _ _ _ (fun k hk => congrArg (table nxt.hop.height nxt.r.length nxt.W k * ·)
+      (link.query k hk))
+  rw [← eq, truth, query, List.length_append]
+  exact (digit_evaluation _ _ _ _ _ _ _ small link.shorter link.size link.layout
+    (fun a ha => digitsOK a (by rw [second.2.2.1.1]; exact ha))).symm
+
+end CascadeHopData
+
+
+abbrev CascadeRoots := Hop → RootTranscript
+
+/-- Only the last base response has a direct evaluation test. -/
+def DelegatedChecks (roots : CascadeRoots) : List CascadeHopData → Prop
+  | [] => True
+  | [nd] => nd.Tie
+  | nd :: nxt :: rest =>
+    nd.checkDigits nxt (roots nxt.hop) = true ∧ DelegatedChecks roots (nxt :: rest)
+
+/-- Public transcript acceptance, independent of every extracted opening. -/
+def CascadeVerifierAccepts (B_c : Nat) (roots : CascadeRoots) (hops : List CascadeHopData) :=
+  (∀ nd ∈ hops, nd.PublicChecks B_c ∧ nd.RootCheck (roots nd.hop)) ∧
+  VerifiedCascadeTranscriptChain hops ∧ DelegatedChecks roots hops
+
+/-- The next committed columns are exactly the balanced planes of the
+actual fold, including the zero columns after plane five. -/
+def ValidDigitChain : List CascadeHopData → Prop
+  | [] => True
+  | [_] => True
+  | nd :: nxt :: rest =>
+    (∀ a, a < nxt.hop.cols → ∀ i, i < nxt.hop.height →
+      nxt.W a i = digitTable nd.hop.height nd.r.length (2^nxt.r.length) nd.folded a i) ∧
+    ValidDigitChain (nxt :: rest)
+
+/-- A bad opening identifies the hop and its base or fork. A failed
+recommitment identifies the adjacent pair and the precise differing
+root payload or column. A bad sumcheck identifies a nonzero polynomial
+vanishing at a challenge on this transcript. -/
+def CascadeFailure (roots : CascadeRoots) (hops : List CascadeHopData) :=
+  (∃ nd ∈ hops, nd.CollisionAtHop ∨ nd.BadChallenge) ∨
+  ∃ before nd nxt after, hops = before ++ nd :: nxt :: after ∧
+    nd.DigitCollision nxt (roots nxt.hop)
+
+private theorem CascadeFailure.cons {roots : CascadeRoots} {rest : List CascadeHopData}
+    (h : CascadeFailure roots rest) (nd : CascadeHopData) : CascadeFailure roots (nd :: rest) := by
+  rcases h with ⟨x,hx,bad⟩ | ⟨l,x,y,r,eq,bad⟩
+  · exact .inl ⟨x,.tail _ hx,bad⟩
+  · exact .inr ⟨nd::l,x,y,r,congrArg (nd :: ·) eq,bad⟩
+
+/-- Work from the terminal response back to the initial claim. At each
+step the authenticated incoming claim of the successor discharges the
+missing base evaluation of its predecessor. -/
+theorem cascade_verifier_soundness (B_c : Nat) (roots : CascadeRoots) (hops : List CascadeHopData)
+    (accepted : CascadeVerifierAccepts B_c roots hops)
+    (openings : ∀ nd ∈ hops, nd.hop.Committed nd.W nd.b) :
+    ((∀ nd ∈ hops, nd.Authenticated ∧ nd.Incoming) ∧
+      ValidCascadeChain hops ∧ ValidDigitChain hops) ∨ CascadeFailure roots hops := by
+  by_cases bad : CascadeFailure roots hops
+  · exact .inr bad
+  left
+  induction hops with
+  | nil => exact ⟨fun _ h => (by cases h), trivial, trivial⟩
+  | cons nd rest ih =>
+    obtain ⟨checks,links,delegated⟩ := accepted
+    have current (tie : nd.Tie) : nd.Authenticated ∧ nd.Incoming := by
+      have auth := (CascadeHopData.authenticate (checks nd (.head _)).1
+        (openings nd (.head _)) tie).resolve_right
+        (fun col => bad (.inl ⟨nd,.head _,.inl col⟩))
+      exact ⟨auth, (claim_or_bad_round auth.2.2).resolve_right
+        (fun hit => bad (.inl ⟨nd,.head _,.inr hit⟩))⟩
+    cases rest with
+    | nil =>
+      refine ⟨?_,trivial,trivial⟩
+      intro x hx
+      have : x = nd := List.mem_singleton.mp hx
+      subst x
+      exact current delegated
+    | cons nxt tail =>
+      obtain ⟨eq,links'⟩ := links
+      obtain ⟨digitTest,delegated'⟩ := delegated
+      have link := (nd.checkDigits_iff nxt _).mp digitTest
+      obtain ⟨verified,semantic,planes⟩ := ih
+        ⟨fun x hx => checks x (.tail _ hx),links',delegated'⟩
+        (fun x hx => openings x (.tail _ hx)) (fun h => bad (h.cons nd))
+      have nextChecks := checks nxt (.tail _ (.head _))
+      have digitsOK := (CascadeHopData.bind_digits nextChecks.2 link
+        (openings nxt (.tail _ (.head _)))).resolve_right
+        (fun col => bad (.inr ⟨[],nd,nxt,tail,rfl,col⟩))
+      have tie := CascadeHopData.delegated_tie (checks nd (.head _)).1 nextChecks.1
+        eq link digitsOK (verified nxt (.head _)).2
+      have now := current tie
+      refine ⟨?_, ⟨eq.trans (CascadeHopData.true_mix now.1 tie),semantic⟩, ⟨?_,planes⟩⟩
+      · intro x hx
+        rcases List.mem_cons.mp hx with rfl | later
+        · exact now
+        · exact verified x later
+      · intro a ha i hi
+        rw [digitsOK a ha i hi]
+        unfold CascadeHopData.digitColumns digitTable plane
+        split
+        · next live => rw [now.1.1 _ live]
+        · rfl
+
+/-- Forward extraction for a nonempty cascade starting with a public MLE
+query. The initial point can differ from the sumcheck coins. No semantic
+claim equality or digit equality is supplied by the extractor. -/
+theorem cascade_verifier_extracts_valid_chain_or_msis_collision
+    (B_c : Nat) (roots : CascadeRoots) (first : CascadeHopData) (rest : List CascadeHopData)
+    (point : List F) (dim : point.length = (first.r ++ first.t).length)
+    (query : first.hop.q = evalWeight point)
+    (accepted : CascadeVerifierAccepts B_c roots (first :: rest))
+    (openings : ∀ nd ∈ first :: rest, nd.hop.Committed nd.W nd.b) :
+    (first.hop.claim = mle (table first.hop.height first.r.length first.W) point ∧
+      (∀ nd ∈ first :: rest, nd.Authenticated ∧ nd.Incoming) ∧
+      ValidCascadeChain (first :: rest) ∧ ValidDigitChain (first :: rest)) ∨
+    CascadeFailure roots (first :: rest) := by
+  rcases cascade_verifier_soundness B_c roots _ accepted openings with good | failed
+  · refine .inl ⟨?_,good⟩
+    rw [(good.1 first (.head _)).2, query, ← dim, inner_evalWeight]
+  · exact .inr failed
+
+namespace Example.TwoHop
+
+def key : ModuleKey := ⟨1,1,fun _ _ j => if j = 0 then 1 else 0⟩
+def fork (j : Nat) : Vec := fun i => unitWeight 0 i + if i = j then 1 else 0
+def roots : CascadeRoots := fun s =>
+  let keys : Split.Roots := ⟨key.key,key.key,0⟩
+  ⟨keys, Split.preJ keys s.layer s.T, Split.postJ keys s.layer s.T (fun _ => 0), fun _ => 0⟩
+def build (W : Mat) (b : Nat) (t : List F) (q : Nat → F) (P : Strategy F) : CascadeHopData :=
+  let n := 2^t.length
+  let s : Hop := ⟨key,n,86,q,(key.layer n).observe W,P,
+    fun _ j => evalAt 64 (W j) Example.point, fun _ c => Split.fold n W (weights c) 0⟩
+  ⟨s,W,b,Example.point,t,unitWeight 0,fork⟩
+
+def first := build (fun _ _ => 86) 86 [] (evalWeight Example.point) (fun _ => ⟨86,-86,0⟩)
+def last := build (digitTable 64 6 64 first.response) 42 [0,0,0] (radixQuery Example.point)
+    (fun xs => if xs.isEmpty then ⟨1,84,0⟩ else ⟨1,-1,0⟩)
+def SC (d : CascadeHopData) := verifyQuadSumcheck d.hop.claim d.hop.rounds
+    (mle (d.hop.post (d.r++d.t)) d.t) (mle d.hop.q (d.r++d.t)) (d.r++d.t) = true
+private theorem zero (n : Nat) (f : Nat → F) : mle f (List.replicate n 0) = f 0 := by
+  induction n generalizing f with
+  | zero => rfl
+  | succ n ih =>
+    rw [List.replicate_succ,mle,ih]
+    unfold restrictBit
+    simp [Semiring.zero_mul,Semiring.add_zero]
+private theorem scFirst : SC first := by
+  simp only [SC, first, build, Example.point, evalAt, List.append_nil, zero, mle]
+  decide +kernel
+private theorem scLast : SC last := by
+  change verifyQuadSumcheck (86:F) (fun xs => if xs.isEmpty then ⟨1,84,0⟩ else ⟨1,-1,0⟩)
+    (mle (fun j => evalAt 64 (last.W j) Example.point) (List.replicate 3 0))
+    (mle (radixQuery Example.point) (List.replicate 9 0)) (List.replicate 9 0) = true
+  rw [zero,zero]
+  unfold evalAt Example.point
+  rw [zero]
+  decide +kernel
+
+private theorem checks (W : Mat) (b : Nat) (t : List F) (q : Nat → F) (P : Strategy F)
+    (short : Split.Short 64 (2^t.length) b W) (safe : 2 * Split.bound (2^t.length) b < Q36)
+    (sc : SC (build W b t q P)) :
+    let d := build W b t q P
+    (d.PublicChecks 1 ∧ d.RootCheck (roots d.hop)) ∧ d.hop.Committed d.W d.b ∧ d.Tie := by
+  intro d
+  have acc (c : Vec) (a : Split.ValidAlpha (2^t.length) 1 (weights c)) :
+      d.hop.Accept d.b d.r d.t c := by
+    refine ⟨⟨rfl, show 64 ≤ 2^6 by decide,sc,a,Split.short_fold short a,?_⟩,eval_fold ..⟩
+    intro j hj i _
+    have j0 : j = 0 := Nat.eq_zero_of_le_zero (Nat.le_of_lt_succ hj)
+    subst j
+    exact d.hop.layer.hom W (weights c) 0 i
+  have base := acc (unitWeight 0) (by
+    intro i _ j _
+    simp [weights,unitWeight]
+    split <;> decide)
+  refine ⟨⟨⟨by decide,safe,base.1,?_⟩,?_,?_,?_⟩,⟨short,rfl⟩,base.2⟩
+  · intro j hj
+    refine ⟨acc (fork j) ?_,?_,?_,?_⟩
+    · intro i _ l _
+      simp only [weights, fork, unitWeight]
+      split <;> split <;> decide
+    · intro i _ h
+      simp [d,build,fork,h]
+    · simp [d,build,fork] <;> omega
+    · simp [d,build,fork] <;> omega
+  · exact show 131070 < Q36 by decide
+  · exact show 131070 < Q36 by decide
+  · apply Split.roots_complete
+    · intro i _
+      change (Split.tWords (key.layer (2^t.length)) ((key.layer (2^t.length)).observe W) i).natAbs ≤ 2^63
+      have hr : i % (key.layer (2^t.length)).key.rows < (key.layer (2^t.length)).key.rows :=
+        Nat.mod_lt i (show 0 < 64 by decide)
+      simp only [Split.tWords,Split.Layer.observe,Split.Layer.reduce,hr,↓reduceIte]
+      change (_ % (Q36 : Int)).natAbs ≤ 2^63
+      unfold Q36
+      omega
+    · intro i hi
+      change i < 2^t.length * 0 + 0 at hi
+      omega
+
+private theorem lastShort : Split.Short 64 8 42 last.W :=
+  fun _ _ _ _ => plane_small ..
+
+/-- An accepted two-hop transcript with short openings and a nonzero
+carry. The first coordinate of 86 has balanced digits 1 and 1. -/
+theorem two_hop_accepts :
+    CascadeVerifierAccepts 1 roots [first,last] ∧
+      (∀ nd ∈ [first,last], nd.hop.Committed nd.W nd.b) ∧
+      first.hop.claim = mle (table 64 6 first.W) Example.point := by
+  have f := checks (fun _ _ => 86) 86 [] _ _ (fun _ _ _ _ => Nat.le_refl 86) (by decide) scFirst
+  have l := checks _ 42 [0,0,0] _ _ lastShort (by decide) scLast
+  refine ⟨⟨?_, ⟨?_,trivial⟩, ?_,l.2.2⟩,?_,?_⟩
+  · intro nd hn
+    simp at hn
+    rcases hn with rfl | rfl
+    · exact f.1
+    · exact l.1
+  · change (86:F) = mix 1 (unitWeight 0) (fun _ => evalAt 64 (fun _ => 86) Example.point)
+    rw [mix_unit _ 0 _ (show 0 < 1 by decide)]
+    change (86:F) = evalAt 64 (fun _ => 86) (List.replicate 6 0)
+    rw [evalAt,zero]
+    decide +kernel
+  · apply (first.checkDigits_iff last _).mpr
+    exact ⟨rfl,Nat.le_refl _,rfl,.inl rfl,fun _ _ => rfl,l.1.2.2.2⟩
+  · intro nd hn
+    simp at hn
+    rcases hn with rfl | rfl
+    · exact f.2.1
+    · exact l.2.1
+  · unfold Example.point
+    rw [zero]
+    decide +kernel
+
+end Example.TwoHop
 
 end Spliff.OuterCascade

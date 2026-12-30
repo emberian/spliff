@@ -31,11 +31,8 @@ grief-repellent accountable `(t, N)` blind delegation (`0 sorry`, `0` custom axi
    the `Bin_1` projection threshold, with unconditional `> 40/41` single-salt pass rate and
    `< (1/41)^T` geometric retry decay (`< 2^{-128}` at `T = 24`).
 3. **`spliff_zero_knowledge_simulator_hiding`**:
-   Explicit witness-free simulator `Sim_ZK`: proves `0` statistical distance (explicit `OnePreimage`
-   bijection) on the `d`-round Libra-masked `Fp3` sumcheck transcript AND terminal masked evaluations,
-   exact witness-independent conditional uniformity on rejection-accepted `Z_tail` (`σ ≥ 12 bShift`),
-   and tight computational Module-LWE reduction (`Adv_ZK(D) ≤ Adv_MLWE(D_mlwe)`) under certified
-   surjective blinding rank (`nRows < M_blind`).
+   Libra and terminal bijections, homomorphic commitment folding, a box abort bound
+   and a hybrid advantage bound under the supplied equality of transcript counts.
 4. **`spliff_logup_eval_rows_state_machine_soundness`**:
    Multi-table VM transition soundness composing `Gates.memCheck_cone_no_teleport_iff` sorted
    address-monotonic scans, `Bus.evalRowFold_col_sound` `Fp3` Evaluation-Row authentication, and
@@ -574,6 +571,14 @@ theorem Stage12PerColOutcome.elim_sound
   | validWitness J0 M0 fam0 hJ0 hSat =>
     exact .inr (.inr ⟨J0, M0, fam0, hJ0, hSat⟩)
 
+/-- Per-query isolation and Gram error with the finite sum from Theorem 2.1. -/
+def romPerQueryGramErrorExact (K m tau : Nat) : Frac :=
+  Frac.ofDiv K (m ^ tau) + epsGramExact m tau
+
+theorem romPerQueryGramErrorExact_le (K m tau : Nat) (hm : 2 ≤ m) :
+    romPerQueryGramErrorExact K m tau ≤ romPerQueryGramError K m tau :=
+  Frac.add_le_add (Frac.le_refl _) (epsGramExact_le_epsGram m tau hm)
+
 theorem stage12_per_col_bin1_extraction
     (p : GramParams) (N nPub : Nat) (L : Mat) (c_col : Nat → Vec)
     (L_pub : Mat) (pubT : Nat → Vec) (S : List Int)
@@ -586,14 +591,14 @@ theorem stage12_per_col_bin1_extraction
       let accCount := sumBin1MatNat p.M p.nProj (fun J =>
         countPerColPublicIoAdversaryAccept p N nPub L c_col L_pub pubT S
           A J C (P_round2 J).1 (P_round2 J).2 (P_round3 J))
-      Frac.ofDiv p.K (2 ^ p.nProj) + romPerQueryGramError p.K S.length p.tau <
+      Frac.ofDiv p.K (2 ^ p.nProj) + romPerQueryGramErrorExact p.K S.length p.tau <
         Frac.ofDiv accCount ((4 ^ (p.nProj * p.M)) * (S.length ^ (p.K * p.tau)))) :
     Stage12PerColOutcome p N nPub L c_col L_pub pubT S A C P_round2 P_round3 := by
     let cone : ConeDesc := { key := "", n := N, inputs := 0, ties := 0, rows := [], outputs := [], ops := [] }
     let accCount := sumBin1MatNat p.M p.nProj (fun J =>
       countPerColPublicIoAdversaryAccept p cone.n nPub L c_col L_pub pubT S
         A J C (P_round2 J).1 (P_round2 J).2 (P_round3 J))
-    change Frac.ofDiv p.K (2 ^ p.nProj) + romPerQueryGramError p.K S.length p.tau <
+    change Frac.ofDiv p.K (2 ^ p.nProj) + romPerQueryGramErrorExact p.K S.length p.tau <
       Frac.ofDiv accCount ((4 ^ (p.nProj * p.M)) * (S.length ^ (p.K * p.tau))) at hHeavy
     obtain ⟨hq3, hOdd, hM1, _, hTau1, hBa0, hb0, hbP0, hDm, _, _, _, _, _, hMargin, hUniqQ, hConsQ, _⟩ := hStrict
     have hbP : 0 ≤ p.bProj := by omega
@@ -606,7 +611,7 @@ theorem stage12_per_col_bin1_extraction
       Nat.mul_pos h4Pos hSPos
     -- Check whether ANY two `Bin_1` stage-1 transcripts produce a uniqueness collision on `A`:
     let stageHeavyBool : Mat → Bool := fun J =>
-      decide (romPerQueryGramError p.K S.length p.tau <
+      decide (romPerQueryGramErrorExact p.K S.length p.tau <
         Frac.ofDiv (countPerColPublicIoAdversaryAccept p cone.n nPub L c_col L_pub pubT S
           A J C (P_round2 J).1 (P_round2 J).2 (P_round3 J)) (S.length ^ (p.K * p.tau)))
     -- Every `stageHeavyBool J = true` has a non-isolated accepting `M_J`:
@@ -616,7 +621,7 @@ theorem stage12_per_col_bin1_extraction
             (fun M => checkPerColPublicIoGramBool p cone.n nPub L c_col L_pub pubT
               A J C (P_round2 J).1 (P_round2 J).2 (matOfCols M) (P_round3 J (matOfCols M))) M_J = true := by
       intro J hJ_heavy
-      have hLt : romPerQueryGramError p.K S.length p.tau <
+      have hLt : romPerQueryGramErrorExact p.K S.length p.tau <
           Frac.ofDiv (countPerColPublicIoAdversaryAccept p cone.n nPub L c_col L_pub pubT S
             A J C (P_round2 J).1 (P_round2 J).2 (P_round3 J)) (S.length ^ (p.K * p.tau)) :=
         of_decide_eq_true hJ_heavy
@@ -639,11 +644,11 @@ theorem stage12_per_col_bin1_extraction
             simp only [Frac.ofDiv, hSPos, ↓reduceDIte, Frac.le_def]
             exact Nat.mul_le_mul_right _ hle
           have h2 := Frac.le_trans h1 hIso.2
-          have h3 : Frac.ofDiv p.K (S.length ^ p.tau) ≤ romPerQueryGramError p.K S.length p.tau := by
-            unfold romPerQueryGramError
+          have h3 : Frac.ofDiv p.K (S.length ^ p.tau) ≤ romPerQueryGramErrorExact p.K S.length p.tau := by
+            unfold romPerQueryGramErrorExact
             rw [Frac.le_def]
             let A0 := Frac.ofDiv p.K (S.length ^ p.tau)
-            let B0 := epsGram S.length p.tau
+            let B0 := epsGramExact S.length p.tau
             change A0.num * (A0.den * B0.den) ≤ (A0.num * B0.den + B0.num * A0.den) * A0.den
             rw [Nat.add_mul]
             have : A0.num * (A0.den * B0.den) = A0.num * B0.den * A0.den := by ac_rfl
@@ -722,7 +727,7 @@ theorem stage12_per_col_bin1_extraction
           delta_coprime := fam.delta_coprime
           forks_accept := fun a ha => toBase16 J _ _ (fam.forks_accept a ha) }
     -- Show at least one `Bin_1` matrix `J_ref` has `stageHeavyBool J_ref = true`!
-    -- Indeed, if `stageHeavyBool J = false` for all `Bin_1` `J`, then `accCount / (4^{RM} |S|^{Kτ}) ≤ romPerQueryGramError`!
+    -- Indeed, if `stageHeavyBool J = false` for all `Bin_1` `J`, then `accCount / (4^{RM} |S|^{Kτ}) ≤ romPerQueryGramErrorExact`!
     have hex_Jref : ∃ J_ref, IsBin1Mat p.M p.nProj J_ref ∧ stageHeavyBool J_ref = true := by
       by_cases hex : ∃ J_ref, IsBin1Mat p.M p.nProj J_ref ∧ stageHeavyBool J_ref = true
       · exact hex
@@ -730,8 +735,8 @@ theorem stage12_per_col_bin1_extraction
         have hall_le : ∀ J, IsBin1Mat p.M p.nProj J →
             countPerColPublicIoAdversaryAccept p cone.n nPub L c_col L_pub pubT S
               A J C (P_round2 J).1 (P_round2 J).2 (P_round3 J) *
-              (romPerQueryGramError p.K S.length p.tau).den ≤
-            (romPerQueryGramError p.K S.length p.tau).num * (S.length ^ (p.K * p.tau)) := by
+              (romPerQueryGramErrorExact p.K S.length p.tau).den ≤
+            (romPerQueryGramErrorExact p.K S.length p.tau).num * (S.length ^ (p.K * p.tau)) := by
           intro J hJ
           have hfalse : stageHeavyBool J = false := by
             cases hs : stageHeavyBool J
@@ -797,24 +802,24 @@ theorem stage12_per_col_bin1_extraction
         have hCap := hsum_bin1 p.nProj
           (fun J => countPerColPublicIoAdversaryAccept p cone.n nPub L c_col L_pub pubT S
             A J C (P_round2 J).1 (P_round2 J).2 (P_round3 J) *
-            (romPerQueryGramError p.K S.length p.tau).den)
-          ((romPerQueryGramError p.K S.length p.tau).num * (S.length ^ (p.K * p.tau)))
+            (romPerQueryGramErrorExact p.K S.length p.tau).den)
+          ((romPerQueryGramErrorExact p.K S.length p.tau).num * (S.length ^ (p.K * p.tau)))
           (fun J hJ => hall_le J hJ)
         rw [hmul_sum] at hCap
         have hLeRom : Frac.ofDiv accCount ((4 ^ (p.nProj * p.M)) * (S.length ^ (p.K * p.tau))) ≤
-            romPerQueryGramError p.K S.length p.tau := by
+            romPerQueryGramErrorExact p.K S.length p.tau := by
           simp only [Frac.ofDiv, hJointPos, ↓reduceDIte, Frac.le_def]
-          calc accCount * (romPerQueryGramError p.K S.length p.tau).den
+          calc accCount * (romPerQueryGramErrorExact p.K S.length p.tau).den
               ≤ (4 ^ (p.nProj * p.M)) *
-                  ((romPerQueryGramError p.K S.length p.tau).num * (S.length ^ (p.K * p.tau))) := hCap
-            _ = (romPerQueryGramError p.K S.length p.tau).num *
+                  ((romPerQueryGramErrorExact p.K S.length p.tau).num * (S.length ^ (p.K * p.tau))) := hCap
+            _ = (romPerQueryGramErrorExact p.K S.length p.tau).num *
                   ((4 ^ (p.nProj * p.M)) * (S.length ^ (p.K * p.tau))) := by ac_rfl
-        have hRomLeSum : romPerQueryGramError p.K S.length p.tau ≤
-            Frac.ofDiv p.K (2 ^ p.nProj) + romPerQueryGramError p.K S.length p.tau := by
+        have hRomLeSum : romPerQueryGramErrorExact p.K S.length p.tau ≤
+            Frac.ofDiv p.K (2 ^ p.nProj) + romPerQueryGramErrorExact p.K S.length p.tau := by
           -- `B ≤ A + B` in `Frac`:
           rw [Frac.le_def]
           let A0 := Frac.ofDiv p.K (2 ^ p.nProj)
-          let B0 := romPerQueryGramError p.K S.length p.tau
+          let B0 := romPerQueryGramErrorExact p.K S.length p.tau
           change B0.num * (A0.den * B0.den) ≤ (A0.num * B0.den + B0.num * A0.den) * B0.den
           rw [Nat.add_mul]
           have : B0.num * (A0.den * B0.den) = B0.num * A0.den * B0.den := by ac_rfl
@@ -886,13 +891,13 @@ theorem stage12_per_col_bin1_extraction
           decide (sq p.nProj (fun r => ctrMod p.q (ip p.M (J r) (wModRef a))) ≤ p.bProj * p.bProj))
       have hex_goodJ : ∃ J0, IsBin1Mat p.M p.nProj J0 ∧ stageHeavyBool J0 = true ∧ badAny J0 = false := by
         -- Count over `Bin_1` matrices: on `badAny J = true`, Stage-2 accept ≤ `|S|^{K τ}`;
-        -- on `stageHeavyBool J = false`, Stage-2 accept ≤ `romPerQueryGramError * |S|^{K τ}`!
+        -- on `stageHeavyBool J = false`, Stage-2 accept ≤ `romPerQueryGramErrorExact * |S|^{K τ}`!
         -- So if `stageHeavyBool J && !badAny J` were false for ALL `Bin_1` `J`,
-        -- `accCount / (4^{RM} |S|^{Kτ}) ≤ K / 2^R + romPerQueryGramError`, contradicting `hHeavy`!
+        -- `accCount / (4^{RM} |S|^{Kτ}) ≤ K / 2^R + romPerQueryGramErrorExact`, contradicting `hHeavy`!
         by_cases hgood : ∃ J0, IsBin1Mat p.M p.nProj J0 ∧ stageHeavyBool J0 = true ∧ badAny J0 = false
         · exact hgood
         · exfalso
-          let rom := romPerQueryGramError p.K S.length p.tau
+          let rom := romPerQueryGramErrorExact p.K S.length p.tau
           have hpt_cap : ∀ J, IsBin1Mat p.M p.nProj J →
               countPerColPublicIoAdversaryAccept p cone.n nPub L c_col L_pub pubT S
                 A J C (P_round2 J).1 (P_round2 J).2 (P_round3 J) * rom.den ≤
@@ -1086,7 +1091,7 @@ theorem stage12_per_col_bin1_extraction
       -- Wait: if `K = 1, bAlpha = 1, deltaMax = 254`, `deltaMax` could exceed `K * bAlpha` unless `deltaMax ≤ 2 * bAlpha` (which is IN `ValidChallengeAlphabet`!!).
       -- LOOK AT `ValidChallengeAlphabet` (`hAlph.2.2.2.1`): `p.deltaMax ≤ 2 * p.bAlpha`? Let's check `hAlph`!
       -- Even without that, we have `d_a = 1` directly from `hJ0NoBad`! Let's prove `d_a = 1` and run Stage-2 on `J0` in 40 lines!
-      have hJ0Lt : romPerQueryGramError p.K S.length p.tau <
+      have hJ0Lt : romPerQueryGramErrorExact p.K S.length p.tau <
           Frac.ofDiv (countPerColPublicIoAdversaryAccept p cone.n nPub L c_col L_pub pubT S
             A J0 C (P_round2 J0).1 (P_round2 J0).2 (P_round3 J0)) (S.length ^ (p.K * p.tau)) :=
         of_decide_eq_true hJ0Heavy
@@ -1400,11 +1405,11 @@ theorem stage12_per_col_bin1_extraction
         by_cases hDnz : IsNonzeroMat p.K D0
         · have hIso := countAnyIsolatedRow_le S hm_pos p.K p.tau acc0
           have hPart := acceptCount_le_nonIsolated_add_isolated S p.K p.tau acc0
-          have hGramBnd := (gram_zero_prob_theorem_2_1 S hAlph.1 hAlph.2.1 p.K p.tau hTau1 D0 hD0_symm hDnz).2
+          have hGramBnd := (gram_zero_prob_theorem_2_1 S hAlph.1 hAlph.2.1 p.K p.tau hTau1 D0 hD0_symm hDnz).1
           have hSumFracLe :
               Frac.ofDiv (countAnyIsolatedRow S p.K p.tau acc0 + countGramZero S p.K p.tau D0)
-                (S.length ^ (p.K * p.tau)) ≤ romPerQueryGramError p.K S.length p.tau := by
-            unfold romPerQueryGramError
+                (S.length ^ (p.K * p.tau)) ≤ romPerQueryGramErrorExact p.K S.length p.tau := by
+            unfold romPerQueryGramErrorExact
             have hAddDiv : ∀ a0 b0 : Nat,
                 Frac.ofDiv (a0 + b0) (S.length ^ (p.K * p.tau)) ≤
                 Frac.ofDiv a0 (S.length ^ (p.K * p.tau)) + Frac.ofDiv b0 (S.length ^ (p.K * p.tau)) := by
@@ -1760,7 +1765,7 @@ theorem spliff_succinct_end_to_end_knowledge_soundness
        let accCount := sumBin1MatNat p.M p.nProj (fun J =>
          countPerColPublicIoAdversaryAccept p cone.n nPub L c_col L_pub pubT S
            A J C (P_round2 J).1 (P_round2 J).2 (P_round3 J))
-       Frac.ofDiv p.K (2 ^ p.nProj) + romPerQueryGramError p.K S.length p.tau <
+       Frac.ofDiv p.K (2 ^ p.nProj) + romPerQueryGramErrorExact p.K S.length p.tau <
          Frac.ofDiv accCount ((4 ^ (p.nProj * p.M)) * (S.length ^ (p.K * p.tau))) →
        SystemSoundnessOutcome p coneBytes pubShared pubInTie pubOut S A C P_round2 P_round3) := by
   refine ⟨?_, ?_, ?_⟩
@@ -2000,22 +2005,12 @@ def runSimZK {q : Int} (nRows d : Nat)
     termEvalR := maskTerminalEval 0 etaR
     zTail := simulateZ R_box }
 
-/-- **THEOREM 3 — Whole-System Zero-Knowledge Simulator Hiding (`spliff_zero_knowledge_simulator_hiding`)**:
-    Under certified surjective blinding rank (`nRows < M_blind`) and certified Lyubashevsky
-    rejection regime (`12 * bShift ≤ sigma`, `bShift ≤ bMask`):
-    1. **Libra Sumcheck + Terminal Bijection (`0` Statistical Distance)**:
-       For ANY valid `d`-round witness sumcheck transcript `wit` and terminal evaluations
-       `(termL, termR)`, `shiftLibraMask` and `shiftTerminalNonce` form exact 1-to-1 bijections
-       (`OnePreimage`) mapping the real prover's coins to `runSimZK`'s witness-free sumcheck and
-       terminal evaluations — leaking **zero** Hamming-weight or Gram-overlap `G_{a,b}` bits!
-    2. **Rejection-Accepted Tail Response Uniformity**:
-       Conditioned on interior acceptance `Z_acc ∈ [-(bMask - bShift), bMask - bShift]^{M × τ}`,
-       both real witnesses `W_0, W_1` and `runSimZK` hit `Z_acc` with unique preimage in
-       `[-bMask, bMask]^{M × τ}`, with abort fraction bounded by `hvzk_box_mask_tv_bound`.
-    3. **Homomorphic `INT8` Commitment Blinding & Tight Module-LWE Reduction**:
-       `blindedCom` commutes with `INT8` folding mod `q`, and any distinguisher `D`'s advantage
-       between the real ZK transcript and `runSimZK` is bounded tightly by its computational
-       Module-LWE advantage `distAdv coins realTranscript hybMlweTranscript D`! -/
+/-- The simulator combines Libra and terminal bijections with a box-masked
+    response. The shift bound is coordinatewise. The width and scalar checks
+    provide neither a matrix rank proof nor a Gaussian tail estimate.
+    For arbitrary transcript functions the advantage comparison requires
+    equality of the hybrid and simulator counts. See
+    `ZK.concrete_zk_simulator_mlwe_reduction` for the concrete box view. -/
 theorem spliff_zero_knowledge_simulator_hiding
     {q : Int} (hq : 0 < q) (nRows M M_blind d : Nat)
     (hRank : CertifiedSurjectiveBlindingRank nRows M_blind) (hd : 0 < d)
@@ -2037,7 +2032,7 @@ theorem spliff_zero_knowledge_simulator_hiding
     let phiLibra := shiftLibraMask d wit (zeroWitnessTranscript d)
     let phiTermL := shiftTerminalNonce termL 0
     let phiTermR := shiftTerminalNonce termR 0
-    -- (1) Surjective blinding rank + homomorphic `INT8` commitment folding:
+    -- (1) Blinding dimensions + homomorphic `INT8` commitment folding:
     (nRows < M_blind ∧
      ∀ j row,
        sumR K (fun a => blindedCom q.toNat M M_blind A A_blind (W_mat a) (R_blind a) row * α_mat a j) %
@@ -2750,7 +2745,7 @@ theorem profileB4_kap8_K1024_succinct_system_soundness
         countPerColPublicIoAdversaryAccept p cone.n nPub L c_col L_pub pubT int8ChallengeAlphabet
           A J C (P_round2 J).1 (P_round2 J).2 (P_round3 J))
       Frac.ofDiv p.K (2 ^ p.nProj) +
-        romPerQueryGramError p.K int8ChallengeAlphabet.length p.tau <
+        romPerQueryGramErrorExact p.K int8ChallengeAlphabet.length p.tau <
       Frac.ofDiv accCount ((4 ^ (p.nProj * p.M)) * (int8ChallengeAlphabet.length ^ (p.K * p.tau)))) :
     SystemSoundnessOutcome profileB4_strict_kap8_K1024 coneBytes pubShared pubInTie pubOut
       int8ChallengeAlphabet A C P_round2 P_round3 := by
@@ -3345,7 +3340,7 @@ private theorem frac_add_reassoc_lt {a b c d x : Frac}
     3. **Single Composed Probabilistic Inequality**: whenever ANY interactive prover strategy
        `(P_round2, P_outerCom, P_leafSc, P_postL, P_outerOpen)` achieves joint acceptance fraction
        over `(J, α, lam, mu, rs, c_outer)` strictly exceeding
-       `K / 2^R + romPerQueryGramError K |S| τ + (2 / |S_mix| + 2m / |S_sc|) + τ / 2^{κ_out}`,
+       `K / 2^R + romPerQueryGramErrorExact K |S| τ + (2 / |S_mix| + 2m / |S_sc|) + τ / 2^{κ_out}`,
        computable black-box extraction yields `ComposedSystemOutcome`:
        **either** an explicit Boolean witness matrix `W*` opening `C` and satisfying
        `evalCone cone (pubInTie a) (pubOut a) (W* a) = true` + `pubInTie` agreement for all `a < K`,
@@ -3376,7 +3371,7 @@ theorem spliff_true_composed_succinct_knowledge_soundness
         ((4 ^ (p.nProj * p.M)) * (S.length ^ (p.K * p.tau))) *
         (((S_mix.length ^ (2 * p.tau)) * (S_sc.length ^ m)) * (2 ^ (p.tau * kappaOut)))
       Frac.ofDiv p.K (2 ^ p.nProj) +
-        romPerQueryGramError p.K S.length p.tau +
+        romPerQueryGramErrorExact p.K S.length p.tau +
         (Frac.ofDiv 2 S_mix.length + Frac.ofDiv (2 * m) S_sc.length) +
         Frac.ofDiv p.tau (2 ^ kappaOut) <
       Frac.ofDiv jointAcc totalSpace) :
@@ -3488,7 +3483,7 @@ theorem spliff_true_composed_succinct_knowledge_soundness
     let P_ext3 := extractStage2FromSuccinctProver p m kappaOut bG bV bOuter A_out coneBytes
       pubShared pubInTie pubOut S_mix S_sc A C
       P_round2 P_outerCom P_leafSc P_postL P_outerOpen
-    let eps12 := Frac.ofDiv p.K (2 ^ p.nProj) + romPerQueryGramError p.K S.length p.tau
+    let eps12 := Frac.ofDiv p.K (2 ^ p.nProj) + romPerQueryGramErrorExact p.K S.length p.tau
     let epsLeaf := Frac.ofDiv 2 S_mix.length + Frac.ofDiv (2 * m) S_sc.length
     let epsOut := Frac.ofDiv p.tau (2 ^ kappaOut)
     let triples := allLeafChallengeTriples S_mix S_sc p.tau m
@@ -4453,7 +4448,7 @@ theorem spliff_true_composed_succinct_knowledge_soundness
             sumR_congr_ext p.M _ _ (fun i hi => by rw [hPextEqRef j hj i hi])
           rw [hip]; exact hV8Ref p_idx hp j hj
       -- Step 2: Apply Level-1 `frac_heavy_count_of_sum_gt` over `(J, M_alpha)` to lower-bound
-      -- Stage-1/2 acceptance of `P_ext3` above `eps12 = K / 2^R + romPerQueryGramError K |S| τ`!
+      -- Stage-1/2 acceptance of `P_ext3` above `eps12 = K / 2^R + romPerQueryGramErrorExact K |S| τ`!
       let epsLO := epsLeaf + epsOut
       have hSubJALe : ∀ J M_alpha,
           subCountJA J M_alpha ≤ ((S_mix.length ^ (2 * p.tau)) * (S_sc.length ^ m)) * (2 ^ (p.tau * kappaOut)) := by

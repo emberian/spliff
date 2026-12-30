@@ -463,6 +463,9 @@ structure Anchor where
   den : Nat → Nat
   L : Mat
   offset : Mat
+  nPub : Nat
+  L_pub : Mat
+  pubTarget : Mat
 
 namespace Anchor
 
@@ -500,7 +503,7 @@ def clears (a : Anchor) : Nat → Mat → Bool
 def js (a : Anchor) := matrices bin a.gp.M a.gp.nProj
 def alphas (a : Anchor) := matrices (box a.B) a.gp.K a.gp.tau
 def binRate (a : Anchor) : Frac := ⟨a.gp.K, 2^a.gp.nProj, Nat.pow_pos (by decide)⟩
-def gramRate (a : Anchor) := epsGram (2*a.B+1) a.gp.tau
+def gramRate (a : Anchor) := epsGramExact (2*a.B+1) a.gp.tau
 
 private theorem col_bound (a : Anchor) (pin : a.Pinned) (i : Nat) (hi : i < a.gp.K) :
     (a.js.filter (a.pass i)).length * 2^a.gp.nProj ≤ a.js.length := by
@@ -601,21 +604,16 @@ def linearOK (a : Anchor) (G A : Mat) :=
   allRangeBool a.gp.tau fun j => decide (ip a.gp.K (A j) (a.linear G) = 0)
 
 private theorem linear_rate (n t : Nat) (hn : 2 ≤ n) :
-    Frac.ofDiv 1 (n^t) ≤ epsGram n t := by
+    Frac.ofDiv 1 (n^t) ≤ epsGramExact n t := by
   have ht : 0 < n^t := Nat.pow_pos (by omega)
-  have hd := Nat.mul_pos (show 0 < n-1 by omega) ht
-  have step : Frac.ofDiv 1 (n^t) ≤ Frac.ofDiv (2*n) ((n-1)*n^t) := by
-    simp only [Frac.ofDiv, ht, hd, ↓reduceDIte, Frac.le_def, Nat.one_mul]
-    exact Nat.mul_le_mul_right _ (by omega)
-  apply Frac.le_trans step
-  unfold epsGram
-  -- The second term is nonnegative.
-  exact add_right _ _
-where
-  add_right (x y : Frac) : x ≤ x + y := by
-    show x.num * (x.den*y.den) ≤ (x.num*y.den+y.num*x.den)*x.den
-    rw [Nat.mul_comm x.den y.den, ← Nat.mul_assoc]
-    exact Nat.mul_le_mul_right _ (Nat.le_add_right _ _)
+  have hd : 0 < (n-1) * n^(2*t) := Nat.mul_pos (by omega) (Nat.pow_pos (by omega))
+  simp only [epsGramExact, Frac.ofDiv, ht, hd, ↓reduceDIte, Frac.le_def, Nat.one_mul]
+  rw [Nat.two_mul t, Nat.pow_add, ← Nat.mul_assoc]
+  apply Nat.mul_le_mul_right
+  calc
+    (n-1) * n^t = (n-1) + (n-1) * (n^t-1) := by
+      rw [Nat.mul_sub, Nat.mul_one, Nat.add_sub_of_le (Nat.le_mul_of_pos_right _ ht)]
+    _ ≤ _ := Nat.add_le_add_left (Nat.mul_le_mul_right _ (by omega)) _
 
 theorem gram_bound (a : Anchor) (hB : 0 < a.B) (ht : 1 ≤ a.gp.tau)
     (G : Mat) (sym : IsSymm a.gp.K G) (bad : a.Invalid G) :
@@ -625,14 +623,14 @@ theorem gram_bound (a : Anchor) (hB : 0 < a.B) (ht : 1 ≤ a.gp.tau)
   have size : S.length = 2*a.B+1 := by simp [S,box]
   have hn : 2 ≤ S.length := by omega
   have pos : 0 < S.length^(a.gp.K*a.gp.tau) := Nat.pow_pos (by omega)
-  have rate : a.gramRate = epsGram S.length a.gp.tau := by rw [size]; rfl
+  have rate : a.gramRate = epsGramExact S.length a.gp.tau := by rw [size]; rfl
   rw [rate, alphas, matrix_size]
   rcases a.discrepancy G bad with nz | nz
   · have sd : IsSymm a.gp.K (a.D G) := by
       intro i j hi hj
       unfold D
       rw [Leaf.Instance.ip_swap _ (a.V i), sym i j hi hj]
-    have bound := (gram_zero_prob_theorem_2_1 S (box_nd _) hn _ _ ht _ sd nz).2
+    have bound := (gram_zero_prob_theorem_2_1 S (box_nd _) hn _ _ ht _ sd nz).1
     simp only [Frac.ofDiv, pos, ↓reduceDIte, Frac.le_def] at bound
     refine Nat.le_trans (Nat.mul_le_mul_right _ (filter_mono _ (g :=
       gramZeroBool a.gp.K a.gp.tau (a.D G)) (fun _ h => (Bool.and_eq_true_iff.mp h).2))) ?_
@@ -782,18 +780,18 @@ def rate (a : Anchor) : Stage → Frac
 def foldedField (a : Anchor) (G A : Mat) : FM :=
   fun j k => Leaf.embed (quadForm a.gp.K (a.D G) (A j) (A k))
 
-/-- The leaf obtained from the pinned columns. In the Gram leg the port
-checks are separate, so the leaf here has no additional public rows. -/
+/-- The pinned columns share the public linear forms. Targets may vary
+by column. The same challenge folds the wires and all public ports. -/
 def leaf (a : Anchor) (G A : Mat) : Leaf.PerColInstance where
   M := a.gp.M
   K := a.gp.K
   τ := a.gp.tau
   m := a.m
-  nPub := 0
+  nPub := a.nPub
   L := a.L
   c_col := a.offset
-  L_pub := fun _ _ => 0
-  pubTarget := fun _ _ => 0
+  L_pub := a.L_pub
+  pubTarget := a.pubTarget
   α := fun i j => A j i
   Z := fun j => Leaf.mix a.gp.K a.z (A j)
   G := G
@@ -856,13 +854,68 @@ theorem lift_fold (a : Anchor) (G A : Mat) (safe : a.NoWrap G A)
   exact decide_eq_true ((a.leaf_residual G A j k).symm.trans
     (Leaf.mod_p_lift _ (safe j hj k hk) eq))
 
+theorem v6_linear (a : Anchor) (G A : Mat) (h : (a.leaf G A).checkV6AndPorts) :
+    a.linearOK G A := by
+  have v6 := allBelow_iff.mp (Bool.and_eq_true_iff.mp h).1
+  apply all_true
+  intro j hj
+  have eq : sumR (2^a.m) ((a.leaf G A).V j) = sumR a.gp.K (fun i => G i i * A j i) :=
+    of_decide_eq_true (v6 j hj)
+  have mix := Leaf.mix_ip (2^a.m) a.gp.K (fun _ => 1) a.V (A j)
+  simp only [ip,Int.one_mul] at mix
+  rw [a.leaf_wires,mix] at eq
+  apply decide_eq_true
+  rw [Leaf.Instance.ip_swap]
+  simp only [ip,linear,Int.sub_mul,sumR_sub_ext,eq,Int.sub_self]
+
+def portError (a : Anchor) (r : Nat) : Vec :=
+  fun i => ip a.gp.M (a.L_pub r) (a.z i) - a.pubTarget i r
+
+def BadPorts (a : Anchor) := ∃ r, r < a.nPub ∧ IsNonzeroVec a.gp.K (a.portError r)
+
+theorem v8_linear (a : Anchor) (G A : Mat) (h : (a.leaf G A).checkV6AndPorts)
+    (r : Nat) (hr : r < a.nPub) :
+    allRangeBool a.gp.tau fun j => decide (ip a.gp.K (A j) (a.portError r) = 0) := by
+  have ports := allBelow_iff.mp (Bool.and_eq_true_iff.mp h).2
+  apply all_true
+  intro j hj
+  have eq : ip a.gp.M (a.L_pub r) (Leaf.mix a.gp.K a.z (A j)) =
+      sumR a.gp.K (fun i => a.pubTarget i r * A j i) :=
+    of_decide_eq_true (allBelow_iff.mp (ports r hr) j hj)
+  rw [Leaf.mix_ip] at eq
+  apply decide_eq_true
+  rw [Leaf.Instance.ip_swap]
+  simp only [ip, portError, Int.sub_mul, sumR_sub_ext, Int.sub_eq_zero]
+  exact eq
+
+/-- Select one bad row before drawing A. All columns must annihilate that
+row, so the rate is independent of the number of public ports. -/
+theorem port_bound (a : Anchor) (hB : 0 < a.B) (G : Mat) (bad : a.BadPorts) :
+    (a.alphas.filter fun A => (a.leaf G A).checkV6AndPorts).length *
+      a.gramRate.den ≤ a.gramRate.num * a.alphas.length := by
+  obtain ⟨r,hr,nz⟩ := bad
+  let S := box a.B
+  have size : S.length = 2*a.B+1 := by simp [S,box]
+  have hn : 2 ≤ S.length := by omega
+  have pos : 0 < S.length^(a.gp.K*a.gp.tau) := Nat.pow_pos (by omega)
+  have rate : a.gramRate = epsGramExact S.length a.gp.tau := by rw [size]; rfl
+  have bound := Frac.le_trans (countMatLinearZero_le S (box_nd _) (by omega)
+      a.gp.K a.gp.tau _ nz).2 (linear_rate _ _ hn)
+  simp only [Frac.ofDiv, pos, ↓reduceDIte, Frac.le_def] at bound
+  rw [rate, alphas, matrix_size]
+  refine Nat.le_trans (Nat.mul_le_mul_right _ (filter_mono _ (g := fun A =>
+    allRangeBool a.gp.tau fun j => decide (ip a.gp.K (A j) (a.portError r) = 0))
+    (fun A h => a.v8_linear G A h r hr))) ?_
+  rw [matrix_count]
+  exact bound
+
 open Classical in
 /-- This check restricts the experiment to the no-wrap and opening
 consistency event. In the short schedule the mixer must also preserve
 nonzero residuals. In the long schedule the mixer is priced separately. -/
 noncomputable def foldStep (a : Anchor) (fresh : Bool) (m : Message) (A : Mat) : Residual :=
   let E := a.foldedField m.G A
-  if a.integral ∧ IsSymm a.gp.K m.G ∧ a.linearOK m.G A ∧ a.NoWrap m.G A then
+  if a.integral ∧ IsSymm a.gp.K m.G ∧ (a.leaf m.G A).checkV6AndPorts ∧ a.NoWrap m.G A then
     if fresh then .folded E
     else
       let δ := contract a.gp.tau E m.mix
@@ -883,17 +936,17 @@ noncomputable def step (a : Anchor) (fresh : Bool) :
 
 
 def FalseOpening (a : Anchor) : Prop :=
-  a.integral → ∃ i, i < a.gp.K ∧ ∃ r, r < 2^a.m ∧ ¬ (a.V i r = 0 ∨ a.V i r = 1)
+  a.integral → (∃ i, i < a.gp.K ∧ ∃ r, r < 2^a.m ∧ ¬ (a.V i r = 0 ∨ a.V i r = 1)) ∨ a.BadPorts
 
 private theorem fold_escape (a : Anchor) (fresh : Bool) (m : Message) (A : Mat)
     (h : (a.foldStep fresh m A).doom a.gp.tau = false) :
-    IsSymm a.gp.K m.G ∧
+    (a.leaf m.G A).checkV6AndPorts ∧
     (a.linearOK m.G A && gramZeroBool a.gp.K a.gp.tau (a.D m.G) A) = true := by
   classical
   simp only [foldStep] at h
   split at h
   next hv =>
-    refine ⟨hv.2.1, Bool.and_eq_true_iff.mpr ⟨hv.2.2.1,?_⟩⟩
+    refine ⟨hv.2.2.1, Bool.and_eq_true_iff.mpr ⟨a.v6_linear _ _ hv.2.2.1,?_⟩⟩
     apply a.lift_fold _ _ hv.2.2.2
     split at h
     · simpa [Residual.doom] using h
@@ -959,11 +1012,17 @@ private theorem sparse (a : Anchor) (pin : a.Pinned) (hB : 0 < a.B)
     | gap v =>
       by_cases hi : a.integral
       · by_cases sym : IsSymm a.gp.K m.G
-        · refine Nat.le_trans (Nat.mul_le_mul_right _ (filter_mono _ ?_))
-            (a.gram_bound hB ht m.G sym (.inl (bad hi)))
-          intro A h
-          rw [step, ite_eq_left hi, Bool.not_eq_true'] at h
-          exact (a.fold_escape fresh m A h).2
+        · rcases bad hi with wires | ports
+          · refine Nat.le_trans (Nat.mul_le_mul_right _ (filter_mono _ ?_))
+              (a.gram_bound hB ht m.G sym (.inl wires))
+            intro A h
+            rw [step, ite_eq_left hi, Bool.not_eq_true'] at h
+            exact (a.fold_escape fresh m A h).2
+          · refine Nat.le_trans (Nat.mul_le_mul_right _ (filter_mono _ ?_))
+              (a.port_bound hB m.G ports)
+            intro A h
+            rw [step, ite_eq_left hi, Bool.not_eq_true'] at h
+            exact (a.fold_escape fresh m A h).1
         · apply Nat.le_trans (Nat.mul_le_mul_right _ (Nat.le_of_eq (no_hits _ _ ?_)))
           · simp
           intro A
@@ -992,20 +1051,6 @@ private theorem sparse (a : Anchor) (pin : a.Pinned) (hB : 0 < a.B)
       simp
   · rw [fieldCoins_spec.2]
     exact Nat.mul_le_mul_right _ (a.check_count fresh u m hd fieldCoins m.poly.roots)
-
-theorem v6_linear (a : Anchor) (G A : Mat) (h : (a.leaf G A).checkV6AndPorts) :
-    a.linearOK G A := by
-  have v6 := allBelow_iff.mp (Bool.and_eq_true_iff.mp h).1
-  apply all_true
-  intro j hj
-  have eq : sumR (2^a.m) ((a.leaf G A).V j) = sumR a.gp.K (fun i => G i i * A j i) :=
-    of_decide_eq_true (v6 j hj)
-  have mix := Leaf.mix_ip (2^a.m) a.gp.K (fun _ => 1) a.V (A j)
-  simp only [ip,Int.one_mul] at mix
-  rw [a.leaf_wires,mix] at eq
-  apply decide_eq_true
-  rw [Leaf.Instance.ip_swap]
-  simp only [ip,linear,Int.sub_mul,sumR_sub_ext,eq,Int.sub_self]
 
 theorem challenge_support (a : Anchor) (s : Stage) (c : Coin) (h : c ∈ a.coins s) :
     match c with
@@ -1106,9 +1151,8 @@ theorem leaf_path (a : Anchor) (J A : Mat) (msg : Message) (b : Mix)
     exact sc
   have head : a.state true tr = .gap
       (d.claimFp3 lam mu - inner rs.length (d.tableFp3 lam) (d.tableFp3 mu)) := by
-    have linear := a.v6_linear msg.G A v6
     have folded : a.foldStep true msg A = .folded (a.foldedField msg.G A) := by
-      simp only [foldStep,integers,sym,linear,nw,and_self,↓reduceIte]
+      simp only [foldStep,integers,sym,v6,nw,and_self,↓reduceIte]
     have initial : a.state true [(msg,Coin.mat J)] = .gap 1 := by
       rw [state]; exact ite_eq_left integers
     have second : a.state true [(msg,Coin.mat A),(msg,Coin.mat J)] =

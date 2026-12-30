@@ -19,9 +19,9 @@ in stdlib-only Lean 4.37.1 (`0` axioms beyond Lean's standard three, `0` opaque 
    - `central_binom_conv_eq_pow4`
    - `bin1_row_even_moment_le`
    - `bin1_subgaussian_mgf_tail_lt_two_neg_1249`
-3. **Discrete-Gaussian Lyubashevsky Rejection-Sampling Distribution, Exact Non-Clamping
-   Independence & `< 2^{-100}` Tail (`05_closure.tex`)**:
+3. **Rejection-sampling joint mass off the clamp and finite-law tail (`05_closure.tex`)**:
    - `lyubashevsky_rejection_hvzk_and_tail_lt_two_neg_100`
+   - `unshifted_clamp_mass_lt_two_neg_100`
 4. **Lyubashevsky–Seiler Partially-Splitting Single-Column Leaf Unit Invertibility (`05_closure.tex`)**:
    - `lyubashevsky_seiler_q36_and_pls_ternary_units`
    - `babybear_complete_split_zero_divisor`
@@ -858,8 +858,8 @@ def ValidKeyResamplingAccount (K s tau R : Nat) (acc : KeyResamplingAccount K) :
   acc.repeatKey ≤ Frac.ofDiv K (s ^ tau) ∧
   -- (2) Pre-`J` modal fractional survival bound `≤ K / 2^R`:
   acc.fracSurvKey ≤ Frac.ofDiv K (2 ^ R) ∧
-  -- (3) Unconditioned `Alpha` Gram test bound `≤ epsGram s τ` & port test bound `≤ 1 / s^τ`:
-  acc.badGramKey ≤ epsGram s tau ∧
+  -- (3) Unconditioned `Alpha` Gram test bound `≤ epsGramExact s τ` & port test bound `≤ 1 / s^τ`:
+  acc.badGramKey ≤ epsGramExact s tau ∧
   acc.badPortKey ≤ Frac.ofDiv 1 (s ^ tau) ∧
   -- (4) Two-attempt uniqueness reduction `B_uniq(A)` succeeds whenever two complete attempts disagree on row `a`:
   (∀ a, a < K →
@@ -881,7 +881,7 @@ alphabet size `2 ≤ s`, width `1 ≤ tau`, projection dimension `R`, expected-c
    `B_uniq` makes at most `2 * (K + 1)` expected calls.
 2. **Exact Theorem 3 (`eq:err`) Cauchy–Schwarz Inequality**:
    With key-averaged quantities `eps`, `epsExt`, `advCons`, `advUniq` and
-   `errBase := Frac.ofDiv (K + 1) (s ^ tau) + epsGram s tau + Frac.ofDiv K (2 ^ R) + advCons`,
+   `errBase := Frac.ofDiv (K + 1) (s ^ tau) + epsGramExact s tau + Frac.ofDiv K (2 ^ R) + advCons`,
    there exists an explicit off-mode fraction `offMode : Frac` such that
    `eps ≤ epsExt + errBase + offMode` AND `offMode * offMode ≤ (K * K : Frac) * advUniq`
    (so whenever `epsExt + errBase ≤ eps`, `(eps - (epsExt + errBase))^2 ≤ K^2 * advUniq`). -/
@@ -897,7 +897,7 @@ theorem theorem3_interactive_knowledge_soundness_cauchy_schwarz
     let epsExt := avg (fun i => (acct i).epsExtKey)
     let advCons := avg (fun i => (acct i).advConsKey)
     let advUniq := avg (fun i => (acct i).advUniqKey)
-    let errBase := Frac.ofDiv (K + 1) (s ^ tau) + epsGram s tau + Frac.ofDiv K (2 ^ R) + advCons
+    let errBase := Frac.ofDiv (K + 1) (s ^ tau) + epsGramExact s tau + Frac.ofDiv K (2 ^ R) + advCons
     -- (1) Expected calls `≤ K + 1` (extractor & `B_cons`) and `≤ 2 * (K + 1)` (`B_uniq`) on every key:
     (∀ i, i < nKeys →
       (1 : Frac) + sumFrac K (fun a => fiberRowExpectedCalls (kRow i a) (s ^ tau)) ≤ ((K + 1 : Nat) : Frac) ∧
@@ -1095,14 +1095,14 @@ theorem theorem3_interactive_knowledge_soundness_cauchy_schwarz
                    (fun i => rowOffModeMass (acct i) m)) |>.1
         exact Frac.le_trans h1 (Frac.add_le_add ihm (Frac.le_refl _))
     exact haux K
-  let errBase := Frac.ofDiv (K + 1) (s ^ tau) + epsGram s tau + Frac.ofDiv K (2 ^ R) +
+  let errBase := Frac.ofDiv (K + 1) (s ^ tau) + epsGramExact s tau + Frac.ofDiv K (2 ^ R) +
     avg (fun i => (acct i).advConsKey)
   have hEpsBound : avg (fun i => (acct i).epsKey) ≤
       avg (fun i => (acct i).epsExtKey) + errBase + offMode := by
     have hPerKey : ∀ i, i < nKeys →
         (acct i).epsKey ≤
           (acct i).epsExtKey +
-          ((Frac.ofDiv (K + 1) (s ^ tau) + epsGram s tau + Frac.ofDiv K (2 ^ R)) +
+          ((Frac.ofDiv (K + 1) (s ^ tau) + epsGramExact s tau + Frac.ofDiv K (2 ^ R)) +
            (acct i).advConsKey) +
           sumFrac K (fun a => rowOffModeMass (acct i) a) := by
       intro i hi
@@ -1114,7 +1114,7 @@ theorem theorem3_interactive_knowledge_soundness_cauchy_schwarz
       have hSumMid : (acct i).epsExtKey + (acct i).repeatKey + (acct i).fracSurvKey +
           (acct i).badGramKey + (acct i).badPortKey + (acct i).advConsKey ≤
           (acct i).epsExtKey +
-          ((Frac.ofDiv (K + 1) (s ^ tau) + epsGram s tau + Frac.ofDiv K (2 ^ R)) +
+          ((Frac.ofDiv (K + 1) (s ^ tau) + epsGramExact s tau + Frac.ofDiv K (2 ^ R)) +
            (acct i).advConsKey) := by
         have hComm : Frac.eqv
             ((acct i).epsExtKey + (acct i).repeatKey + (acct i).fracSurvKey +
@@ -1142,7 +1142,7 @@ theorem theorem3_interactive_knowledge_soundness_cauchy_schwarz
             (Frac.le_refl (acct i).advConsKey))
         exact Frac.le_trans hStep hBnd
       exact Frac.le_trans hPart (Frac.add_le_add hSumMid (Frac.le_refl _))
-    let Cstat := Frac.ofDiv (K + 1) (s ^ tau) + epsGram s tau + Frac.ofDiv K (2 ^ R)
+    let Cstat := Frac.ofDiv (K + 1) (s ^ tau) + epsGramExact s tau + Frac.ofDiv K (2 ^ R)
     have h1 : avg (fun i => (acct i).epsKey) ≤
         avg (fun i =>
           ((acct i).epsExtKey + (Cstat + (acct i).advConsKey)) +
@@ -3216,20 +3216,16 @@ private theorem fast_E120_mul_2pow100_lt_C120 :
       _ < R * F := Nat.mul_lt_mul_of_pos_right hRaw hF_pos
   exact Nat.lt_of_lt_of_le hLtF hC_ge
 
-/-- **Theorem 3 (`lyubashevsky_rejection_hvzk_and_tail_lt_two_neg_100`) — Discrete-Gaussian Lyubashevsky Rejection HVZK & `< 2^{-100}` Tail**:
-1. **Exact Non-Clamping `v`-Independence**: On the non-clamping set `{z : rho(z) ≤ M_rej * rho(z - v)}`
-   (whenever `0 < rho(z - v)`, `0 < M_rej`, `0 < Z_sigma`), the joint draw-and-accept probability
-   `lyubashevskyJointAcceptProb rho zSigma mRej z v` equals `rho(z) / (M_rej * Z_sigma)` — strictly
-   independent of the secret shift `v`!
-2. **Exact Clamping Threshold (`σ ≥ 12 ‖v‖_2`, `ln M_rej ≥ 1 + 1/288`)**:
-   Whenever `0 < sq n v`, `144 * sq n v ≤ (sigma : Int) * (sigma : Int)`, and the log-acceptance
-   ratio clamps (`578 * (sigma^2) < 288 * (2 * ⟨z, v⟩ - ‖v‖_2^2)`), BOTH the shifted response `z`
-   AND the unshifted Gaussian draw `y = z - v` satisfy `|⟨z, v⟩| > 12 σ ‖v‖_2` and `|⟨y, v⟩| > 12 σ ‖v‖_2`!
-3. **Certified `< 2^{-100}` Clamping Tail**: For every finite `σ`-sub-Gaussian response distribution
-   `supp` (`IsSubGaussianDotLaw supp n v sigma`, `0 < sigma`, `0 < sqNatVec n v`), the probability
-   of `|⟨y, v⟩| > 12 σ ‖v‖_2` is **strictly `< 1 / 2^100`**!
-4. **Stale-Mask Restart Falsifier (`tooth6`)**: Reusing the first mask across retries skews `Pr[z = 0]`
-   from `1/3` to `3/8` (`Frac.ofDiv 3 8 ≠ Frac.ofDiv 1 3`). -/
+/-- Rejection sampling, with separate assumptions for each implication.
+
+1. Off the clamp, the **joint** mass of drawing and accepting `z` is
+   `rho(z) / (M_rej * Z_sigma)`. Conditioning on acceptance would also require normalization.
+2. For `rho(z)/(M_rej * rho(z-v))` the Gaussian log ratio is
+   `(‖v‖² - 2 ⟨z,v⟩)/(2 σ²) - log M_rej`. With `log M_rej = 1 + 1/288`,
+   the clamp threshold and `σ ≥ 12 ‖v‖₂` force both dot products into the negative tail.
+3. For a finite law satisfying the stated even-moment bounds, the two-sided
+   dot-product tail has mass below `2^(-100)`. The law is supplied separately from `rho`.
+4. The rational weight proxy is positive and the two retry probabilities differ. -/
 theorem lyubashevsky_rejection_hvzk_and_tail_lt_two_neg_100
     (n sigma : Nat) (rho : Vec → Frac) (zSigma mRej : Frac)
     (z v v2 : Vec) (supp : List (Vec × Nat)) :
@@ -3246,7 +3242,7 @@ theorem lyubashevsky_rejection_hvzk_and_tail_lt_two_neg_100
     -- (2) Under `σ ≥ 12 ‖v‖_2` and `ln M_rej ≥ 1 + 1/288`, clamping forces `|⟨z, v⟩| > 12 σ ‖v‖_2` AND `|⟨z - v, v⟩| > 12 σ ‖v‖_2`:
     ((0 < sq n v →
       144 * sq n v ≤ (sigma : Int) * (sigma : Int) →
-      578 * ((sigma : Int) * (sigma : Int)) < 288 * (2 * ip n z v - sq n v) →
+      578 * ((sigma : Int) * (sigma : Int)) < 288 * (sq n v - 2 * ip n z v) →
       (12 * (sigma : Int)) * (12 * (sigma : Int)) * sq n v < ip n z v * ip n z v ∧
       (12 * (sigma : Int)) * (12 * (sigma : Int)) * sq n v <
         ip n (subVec z v) v * ip n (subVec z v) v)) ∧
@@ -3304,7 +3300,7 @@ theorem lyubashevsky_rejection_hvzk_and_tail_lt_two_neg_100
   refine ⟨⟨hNonClamp v, ?_⟩, ?_, ?_, ⟨concreteDiscreteGaussianRho_pos n (sigma + 1) 7 z, by decide⟩⟩
   · intro hm hz hr1 hr2 hle1 hle2
     exact Frac.eqv_trans (hNonClamp v hm hz hr1 hle1) (Frac.eqv_symm (hNonClamp v2 hm hz hr2 hle2))
-  · -- (2) Clamping threshold under `144 * sq n v ≤ sigma^2` and `578 * sigma^2 < 288 * (2 * ip n z v - sq n v)`:
+  · -- (2) Clamping threshold under `144 * sq n v ≤ sigma^2` and `578 * sigma^2 < 288 * (sq n v - 2 * ip n z v)`:
     intro hSqPos hWidth hClamp
     let S2 := (sigma : Int) * (sigma : Int)
     let V2 := sq n v
@@ -3316,14 +3312,9 @@ theorem lyubashevsky_rejection_hvzk_and_tail_lt_two_neg_100
       rw [← sumR_sub_ext]
       apply sumR_congr_ext; intro i _
       exact Int.sub_mul (z i) (v i) (v i)
-    -- Look! `288 * (2 * ip n (subVec z v) v) = 288 * (2 * ip n z v - V2) - 288 * V2 > 578 * S2 - 2 * S2 = 576 * S2 = 288 * (2 * S2)`!
-    have hY_gt_S2 : S2 < ip n (subVec z v) v := by
-      rw [hIpSub]
-      dsimp only [S2, V2] at *
-      omega
-    have hZ_gt_S2 : S2 < ip n z v := by
-      dsimp only [S2, V2] at *
-      omega
+    -- The width absorbs the norm term, and subtracting v decreases the dot product.
+    have hZ : S2 < -(ip n z v) := by dsimp only [S2]; omega
+    have hY : S2 < -(ip n (subVec z v) v) := by rw [hIpSub]; unfold V2; omega
     have hSqCmp : ∀ X : Int, S2 < X → (12 * (sigma : Int)) * (12 * (sigma : Int)) * V2 < X * X := by
       intro X hX
       have h144 : (12 * (sigma : Int)) * (12 * (sigma : Int)) * V2 = S2 * (144 * V2) := by
@@ -3336,7 +3327,7 @@ theorem lyubashevsky_rejection_hvzk_and_tail_lt_two_neg_100
         have a2 : S2 * X < X * X := Int.mul_lt_mul_of_pos_right hX (by omega)
         omega
       omega
-    exact ⟨hSqCmp (ip n z v) hZ_gt_S2, hSqCmp (ip n (subVec z v) v) hY_gt_S2⟩
+    simpa only [Int.neg_mul_neg] using And.intro (hSqCmp _ hZ) (hSqCmp _ hY)
   · -- (3) `< 2^{-100}` sub-Gaussian MGF clamping tail at degree `K = 120` (`coshPoly 120 144` vs `expPoly 120 72`)!
     intro hSigPos hVPos ⟨hZPos, hMom⟩
     let Z := listSumNat (supp.map Prod.snd)
@@ -3507,6 +3498,53 @@ theorem lyubashevsky_rejection_hvzk_and_tail_lt_two_neg_100
             = Z * (E120 * (2 ^ 100)) := by ac_rfl
           _ < Z * C120 := Nat.mul_lt_mul_of_pos_left hCert120 hZPos
       omega
+
+/-- The numerator of the Gaussian log ratio in the rejection test. -/
+theorem rejection_sq_difference (n : Nat) (z v : Vec) :
+    sq n (subVec z v) - sq n z = sq n v - 2 * ip n z v := by
+  induction n with
+  | zero => rfl
+  | succ n ih =>
+    simp only [sq, ip, sumR, subVec] at ih ⊢
+    grind only
+
+private theorem sqNatVec_cast (n : Nat) (v : Vec) : (sqNatVec n v : Int) = sq n v := by
+  unfold sqNatVec sq
+  induction n with
+  | zero => rfl
+  | succ n ih =>
+    rw [sumNat, Int.natCast_add, ih, Nat.pow_two, Int.natAbs_mul_self, sumR]
+
+/-- Bound the clamp event itself under the unshifted finite law of z.
+The even-moment assumption concerns precisely the weights used in the ratio of sums. -/
+theorem unshifted_clamp_mass_lt_two_neg_100 (n sigma : Nat) (v : Vec)
+    (supp : List (Vec × Nat)) (hs : 0 < sigma) (hv : 0 < sq n v)
+    (hw : 144 * sq n v ≤ (sigma : Int) * sigma)
+    (law : IsSubGaussianDotLaw supp n v sigma) :
+    Frac.ofDiv (listSumNat (supp.map fun zw =>
+      if 578 * ((sigma : Int) * sigma) < 288 * (sq n v - 2 * ip n zw.1 v)
+      then zw.2 else 0)) (listSumNat (supp.map Prod.snd)) < Frac.twoNeg 100 := by
+  have facts (z : Vec) := (lyubashevsky_rejection_hvzk_and_tail_lt_two_neg_100
+    n sigma (fun _ => 1) 1 1 z v v supp).2
+  have pos : 0 < sqNatVec n v := by have := sqNatVec_cast n v; omega
+  have hit (z : Vec) (h : 578 * ((sigma : Int) * sigma) < 288 * (sq n v - 2 * ip n z v)) :
+      (12 * sigma) * (12 * sigma) * sqNatVec n v < (ip n z v).natAbs ^ 2 := by
+    apply Int.ofNat_lt.mp
+    rw [Nat.pow_two, Int.natAbs_mul_self, Int.natCast_mul, sqNatVec_cast,
+      Int.natCast_mul, Int.natCast_mul]
+    exact ((facts z).1 hv hw h).1
+  refine Frac.lt_of_le_of_lt ?_ ((facts v).2.1 hs pos law)
+  simp only [Frac.ofDiv, law.1, ↓reduceDIte, Frac.le_def]
+  apply Nat.mul_le_mul_right
+  clear facts law
+  induction supp with
+  | nil => exact Nat.le_refl _
+  | cons zw xs ih =>
+    simp only [List.map_cons, listSumNat]
+    apply Nat.add_le_add _ ih
+    split
+    · next h => simp [hit zw.1 h]
+    · exact Nat.zero_le _
 
 /-! ## 4. Lyubashevsky–Seiler Partially-Splitting Single-Column Leaf Unit Invertibility (`05_closure.tex`) -/
 

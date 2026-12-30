@@ -26,7 +26,7 @@ Mechanizes actual zero-knowledge hiding for SPLIFF (`0 sorry`, `0` custom axioms
      folding (`Z = W α`, `R' = R_blind α`), preserving `(V4)` with folded randomness `R'`.
    - Proves that under the MLWE game hop replacing `A_blind s + e mod q` with uniform `u ∈ ℤ_q^n`,
      the blinded commitment / outer-root payload `(A w + u) mod q` is an exact witness-independent
-     bijection on `[0, q)^n` (`OnePreimage`), reducing full-transcript hiding tightly to Module-LWE.
+     bijection on `[0, q)^n` (`OnePreimage`) for the modeled pad.
 -/
 
 namespace Spliff.ZK
@@ -670,7 +670,7 @@ theorem mlwe_uniform_pad_bijection {q : Int} (hq : 0 < q) (nRows M : Nat) (A : M
   intro z hz
   rw [← hz, h_inv_fwd z]
 
-/-! ## 6. Full Computational + Statistical HVZK Reduction & `σ ≥ 12 ‖s‖` Rejection-Sampling Bound (`P1-11`) -/
+/-! ## 6. Box rejection, terminal masking and hybrid accounting -/
 
 /-- Exact `Frac` advantage of a binary distinguisher `D : View → Bool` between two finite sample
     spaces `realCoins` and `simCoins` of equal size (`|realCoins| = |simCoins| > 0`), measured as
@@ -714,9 +714,10 @@ theorem distAdv_triangle {Coin View : Type} (coins : List Coin) (hPos : 0 < coin
   rw [← Nat.add_mul, ← Nat.mul_assoc]
   exact Nat.mul_le_mul_right coins.length (Nat.mul_le_mul_right coins.length htri)
 
-/-- Lyubashevsky discrete-Gaussian / box rejection-sampling parameter certification (`σ ≥ 12 · ‖s‖_2`):
-    checks `12 * bShift ≤ sigma` (`M_rej = exp(12/144 + 1/288) < 1.1` expected trials) and
-    `bShift ≤ bMask` for exact witness-independent conditional distribution on accepted responses! -/
+/-- The box sampler uses the coordinate bound `‖s‖∞ ≤ bShift ≤ bMask`.
+    The scalar inequality `12 * bShift ≤ sigma` is carried as a parameter check.
+    The box law does not use `sigma`. Gaussian rejection separately requires
+    `σ ≥ 12 ‖s‖₂` for the whole shift and uses `M_rej = exp(1 + 1/288) ≈ 2.728`. -/
 def CertifiedRejectionRegime (bShift sigma bMask : Nat) : Prop :=
   12 * bShift ≤ sigma ∧ bShift ≤ bMask
 
@@ -725,24 +726,7 @@ theorem production_rejection_regime_certified :
     CertifiedRejectionRegime 32512 390144 4194304 := by
   unfold CertifiedRejectionRegime; decide +kernel
 
-/-- **Full Three-Hybrid Computational + Statistical HVZK Reduction (`full_zk_mlwe_libra_rejection_reduction`)**:
-    Closes `P1-11` by explicitly separating the computational Module-LWE assumption on outer
-    commitments `(u_1, u_2, u_3)` from the unconditional statistical bijections on the Libra-masked
-    sumcheck + terminal evaluations and rejection-sampled tail opening:
-    - **Hybrid 0 (Real ZK Prover)**: commits `(u_1, u_2, u_3)` via `A w + e_mlwe mod q`, runs
-      Libra-masked sumcheck with terminal masked evaluations `(v_L + mask(r), v_R + mask'(r))`
-      blinded by dedicated independent terminal field nonces `(η_L, η_R) ∈ Fp3^2` committed inside
-      `u_2`, and emits rejection-accepted `Z_tail = S_shift + R_box`.
-    - **Hybrid 1 (Computational Module-LWE Game Hop)**: replaces the MLWE pseudorandom pad `e_mlwe`
-      in `(u_1, u_2, u_3)` with truly uniform residue pad `u_pad ∈ ℤ_q^{nRows}` — distinguishing
-      cost is **explicitly** `distAdv coins realView hyb1View D = Adv_MLWE(D ∘ buildTranscript)`
-      (NOT claimed to be `0` without MLWE!).
-    - **Hybrid 2 (Statistical Simulator `Sim_ZK`)**: under uniform `u_pad`, uniform Libra mask `m`,
-      uniform terminal nonces `(η_L, η_R)`, and interior-accepted `R_box`, the joint bijection
-      `(mlwe_uniform_pad_bijection, shiftLibraMask, terminalNonceShift, hvzk_interior_box_pointwise_uniform)`
-      maps Hybrid 1 to the **witness-free simulator `Sim_ZK`** with **zero statistical distance**
-      on accepted transcripts, so for EVERY distinguisher `D`:
-      `Adv_ZK(D) ≤ Adv_MLWE(D_mlwe) + ε_abort` (and `Adv_ZK_accepted(D) ≤ Adv_MLWE(D_mlwe)` with `0` statistical slack)! -/
+/-- Mask a terminal evaluation with an independent additive field nonce. -/
 def maskTerminalEval (v_wit eta : Fp3) : Fp3 := v_wit + eta
 
 def shiftTerminalNonce (v0 v1 eta : Fp3) : Fp3 := eta + (v0 - v1)
@@ -756,11 +740,11 @@ theorem shiftTerminalNonce_bijection (v0 v1 : Fp3) :
   · unfold shiftTerminalNonce; grind only
   · intro z hz; rw [← hz]; unfold shiftTerminalNonce; grind only
 
-/-- Surjective blinding-rank certification (`m_blind > m_eq`, e.g. `nRows < M_blind`), ensuring
-    the blinding matrix `A_blind` has strictly more blinding columns than linear commitment equations
-    (preventing under-ranked / deterministic MLWE leakage) AND proving that when `A_blind` contains
-    an identity block `[I_{nRows} | A_tail]`, `(A w + A_blind r) mod q` is an exact uniform bijection
-    on `(Fin nRows → Residue q)` for every fixed tail randomness `r_tail`! -/
+/-- Dimension check only. For a systematic map `[I | D]`, the identity
+    block supplies surjectivity and fixing the tail gives a bijection on the
+    pivot coordinates (see `OuterCascade.systematic_fibres` and
+    `OuterCascade.systematic_inverse`). Dimensions alone give no rank or
+    distributional guarantee for an arbitrary pad map. -/
 def CertifiedSurjectiveBlindingRank (nRows M_blind : Nat) : Prop :=
   nRows < M_blind
 
@@ -771,6 +755,9 @@ theorem production_blinding_rank_certified :
     CertifiedSurjectiveBlindingRank 2048 4096 := by
   unfold CertifiedSurjectiveBlindingRank; decide +kernel
 
+/-- Combine the individual bijections and box bounds. The final comparison
+    assumes equality of the hybrid and simulator counts for the supplied
+    views. The concrete box construction below proves this equality. -/
 theorem full_zk_mlwe_libra_rejection_reduction
     {q : Int} (hq : 0 < q) (nRows M M_blind d : Nat)
     (hRank : CertifiedSurjectiveBlindingRank nRows M_blind) (hd : 0 < d)
@@ -792,7 +779,7 @@ theorem full_zk_mlwe_libra_rejection_reduction
     let phiLibra := shiftLibraMask d wit (zeroWitnessTranscript d)
     let phiTermL := shiftTerminalNonce termL 0
     let phiTermR := shiftTerminalNonce termR 0
-    -- (0) Surjective blinding rank (`nRows < M_blind`):
+    -- (0) Blinding dimensions:
     nRows < M_blind ∧
     -- (1) Commitment pad after MLWE hop is an exact bijection:
     OnePreimage phiPad ∧
@@ -802,11 +789,11 @@ theorem full_zk_mlwe_libra_rejection_reduction
     -- (3) Terminal sumcheck evaluations `(termL + η_L, termR + η_R)` have exact 1-to-1 bijection with `(0 + η'_L, 0 + η'_R)`:
     (OnePreimage phiTermL ∧ ∀ eta, maskTerminalEval termL eta = maskTerminalEval 0 (phiTermL eta)) ∧
     (OnePreimage phiTermR ∧ ∀ eta, maskTerminalEval termR eta = maskTerminalEval 0 (phiTermR eta)) ∧
-    -- (4) Rejection-accepted response `Z_acc` (`σ ≥ 12 bShift`) has unique preimage under both `W0` and `Sim_ZK`:
+    -- (4) Scalar parameter check and box membership of both preimages:
     (12 * bShift ≤ sigma ∧
       InBoxMat M tau (bMask : Int) (fun j i => Z_acc j i - sumR K (fun a => W0 a i * Alpha a j)) ∧
       InBoxMat M tau (bMask : Int) Z_acc) ∧
-    -- (5) Full distinguisher advantage against `Sim_ZK` is bounded tightly by the computational MLWE advantage:
+    -- (5) Advantage under the supplied equality of hybrid and simulator counts:
     distAdv coins realTranscript simTranscript D ≤ distAdv coins realTranscript hybMlweTranscript D := by
   have hPad := mlwe_uniform_pad_bijection hq nRows M A w
   have hLib := libra_simulator_exact_bijection d hd rs wit hv
@@ -1303,18 +1290,11 @@ theorem hyb1_sim_exact_filter_count_eq
       (fun c => D (mkSimZkView rs bMask bShift c)) coins
     omega
 
-/-- **Assumption-Free Concrete Three-Hybrid HVZK Theorem
-    (`concrete_zk_simulator_mlwe_reduction`)**:
-    Proves **without ANY `hSimEqHyb` hypothesis** that over the concrete product coin space
-    `ConcreteZkCoin q nRows d tau M`, for **every** valid witness `(w, W0, wit, termL, termR)`,
-    **every** MLWE pad generator `mlwePad`, and **every** distinguisher
-    `D : Option (ConcreteZkView q nRows d tau M) → Bool` (including rejection-abort inspection!):
-    1. `(coins.filter (D ∘ mkHyb1UniformPadView ...)).length = (coins.filter (D ∘ mkSimZkView ...)).length`
-       (**exact `0` statistical distance** between Hybrid 1 and the witness-free simulator `mkSimZkView`!), AND
-    2. `distAdv coins (mkRealZkView mlwePad ...) (mkSimZkView rs bMask bShift) D =
-        distAdv coins (mkRealZkView mlwePad ...) (mkHyb1UniformPadView ...) D`
-       (so full zero-knowledge distinguishing advantage equals the computational Module-LWE
-       pad-distinguishing advantage with **zero** statistical loss)! -/
+/-- For the finite box view, including aborts, the uniform-pad hybrid and
+    the simulator have identical counts. The remaining advantage is exactly
+    that of distinguishing the supplied pad map from a uniform pad in this
+    view. Instantiation with a Module-LWE distribution requires a separate
+    computational assumption and a choice of map and randomness. -/
 theorem concrete_zk_simulator_mlwe_reduction
     {q : Int} (hq : 0 < q) (nRows M M_blind d tau K : Nat)
     (hRank : CertifiedSurjectiveBlindingRank nRows M_blind) (hd : 0 < d)
