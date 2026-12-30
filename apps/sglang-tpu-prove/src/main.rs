@@ -220,8 +220,10 @@ fn cli() -> Result<()> {
     const USAGE: &str = concat!(
         "SHAPE is small, matched, or layers,d,heads,groups,experts,top_k,vocab\n",
         "sglang_tpu_prove [--constant-time-zk] setup SHAPE {random|INT4_FILE} NEW_DIR\n",
+        "sglang_tpu_prove qwen4-check-choices < PRIVATE_SCORES\n",
         "sglang_tpu_prove qwen4-layout\n",
         "sglang_tpu_prove qwen4-commit PRIVATE_TENSORS NEW_KEY_DIR\n",
+        "sglang_tpu_prove qwen4-check-opening PRIVATE_TENSORS KEY_DIR\n",
         "sglang_tpu_prove [--constant-time-zk] prove KEY_DIR PROMPT_CSV STEPS NEW_DIR\n",
         "sglang_tpu_prove verify MODEL REQUEST PROOF\n",
         "sglang_tpu_prove infer SHAPE INT4_FILE PROMPT_CSV STEPS REPEATS\n",
@@ -229,9 +231,15 @@ fn cli() -> Result<()> {
     );
     let stats = std::env::var_os("SPLIFF_KERNEL_STATS").is_some();
     match args.first().map(String::as_str) {
+        Some("qwen4-check-choices") if args.len() == 1 => {
+            qwen4::choices::audit(std::io::stdin().lock())?
+        }
         Some("qwen4-layout") if args.len() == 1 => qwen4::describe(),
         Some("qwen4-commit") if args.len() == 3 && !constant_time_zk => {
             qwen4::setup(Path::new(&args[1]), Path::new(&args[2]))?
+        }
+        Some("qwen4-check-opening") if args.len() == 3 && !constant_time_zk => {
+            qwen4::check_opening(Path::new(&args[1]), Path::new(&args[2]))?
         }
         Some("setup") if args.len() == 4 => {
             storage::setup(&args[1], &args[2], Path::new(&args[3]), constant_time_zk)?

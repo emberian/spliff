@@ -1,6 +1,13 @@
 //! The synchronous Metal job borrows buffers from this process only.
 use super::*;
 use std::ffi::{c_char, CString};
+use std::os::fd::AsRawFd;
+
+pub enum Mode<'a> {
+    Prove,
+    Pack,
+    Export(&'a fs::File),
+}
 
 #[repr(C)]
 struct Job {
@@ -37,6 +44,8 @@ struct Job {
     capacity: usize,
     fault: *const c_char,
     self_check: bool,
+    pack_only: bool,
+    export_fd: i32,
 }
 #[repr(C)]
 #[derive(Default)]
@@ -64,6 +73,7 @@ pub fn check(
     packets: &[u8],
     claim: &wire::Claim,
     proof: &mut Vec<u8>,
+    mode: Mode<'_>,
     mutation: &str,
     self_check: bool,
 ) -> serde_json::Value {
@@ -95,6 +105,11 @@ pub fn check(
         1205 * if claim.count == 557 { 768 } else { 896 }
     );
     let job = Job {
+        pack_only: !matches!(mode, Mode::Prove),
+        export_fd: match mode {
+            Mode::Export(file) => file.as_raw_fd(),
+            _ => -1,
+        },
         packets: packets.as_ptr(),
         poh: records.poh_inputs.as_ptr(),
         poh_n: records.poh_inputs.len(),

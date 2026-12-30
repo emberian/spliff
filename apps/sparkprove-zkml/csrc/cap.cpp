@@ -365,31 +365,33 @@ constexpr i64 MaxAux = Top * 42 + (85LL * 85 * 85 * 85 - 1) / 2;
 static_assert(2000000LL * 42 * 63 + MaxAux * (63 + 65) + 63 < i64(Q36 / 2));
 constexpr u64 limb(u64 x, int i) { return (x >> (6 * i)) & 63; }
 struct Bridge {
-    int count, last_len, digits, rings;
+    int count, prefix, last_digits, digits, rings;
     const u64 *images, *raw_weights, *target;
     vector<array<u64, 3>> weights;
     Digits witness;
-    Bridge(const Wire &io, const i8 *x, const u64 *img, const u64 *w, const u64 *v, int cnt, int n)
-        : count(cnt), last_len(n), digits(cnt * (10 * C + 64 * Blind) + 3 * n + 64 * Blind),
+    Bridge(const Wire &io, const i8 *x, const u64 *img, const u64 *w, const u64 *v, int cnt, int n, int folded)
+        : count(cnt), prefix(n - 2 * folded), last_digits(3 * prefix + 5 * folded),
+          digits(cnt * (10 * C + 64 * Blind) + last_digits + 64 * Blind),
           rings(digits / 64 + Aux + Pad), images(img), raw_weights(w), target(v) {
-        require(digits % 64 == 0 && digits <= 2000000);
+        require(prefix >= 0 && folded > 0 && digits % 64 == 0 && digits <= 2000000);
         if (!io.prove)
             return;
         weights.resize(digits);
         par_for(count + 1, [&](int i) {
-            int l = i < count ? 10 : 3;
             auto *dst = &weights[i * (10 * C + 64 * Blind)];
-            for (int j = 0; j < (i < count ? C : n); j++) {
+            for (int j = 0; j < (i < count ? C : prefix + folded); j++) {
+                int l = i < count ? 10 : (j < prefix ? 3 : 5);
                 auto y = w + 3 * (i * C + j);
                 for (int c = 0; c < 3; c++) {
                     u64 a = y[c];
                     for (int k = 0; k < l; k++) {
-                        dst[j * l + k][c] = a;
+                        dst[k][c] = a;
                         u128 t = u128(a) * 85;
                         u64 s = (u64(t) & ((1ULL << 61) - 1)) + u64(t >> 61) * 49663;
                         a = s >= P ? s - P : s;
                     }
                 }
+                dst += l;
             }
         });
         witness.resize(rings * 64);
@@ -529,16 +531,18 @@ struct Bridge {
                 } else {
                     int blk = std::min(count, r / stride_r);
                     int in_blk_dig = (r - blk * stride_r) * 64;
-                    int active_lim = blk < count ? 10 * C : 3 * last_len;
+                    int active_lim = blk < count ? 10 * C : last_digits;
                     if (in_blk_dig >= active_lim)
                         return;
-                    int l = blk < count ? 10 : 3;
                     for (int rep = 0; rep < Reps; rep++)
                         v_rep[rep].fill(0);
                     for (int j = 0; j < 64 && in_blk_dig + j < active_lim; j++) {
                         int d_idx = in_blk_dig + j;
-                        int w_idx = d_idx / l;
-                        int p_idx = d_idx - w_idx * l;
+                        bool z = blk == count && d_idx >= 3 * prefix;
+                        int l = blk < count ? 10 : (z ? 5 : 3);
+                        int off = z ? d_idx - 3 * prefix : d_idx;
+                        int w_idx = (z ? prefix : 0) + off / l;
+                        int p_idx = off % l;
                         const u64 *src = raw_weights + 3 * (blk * C + w_idx);
                         u64 wc0 = p_idx ? mul_p61(src[0], pow85[p_idx]) : src[0];
                         u64 wc1 = p_idx ? mul_p61(src[1], pow85[p_idx]) : src[1];
@@ -1206,7 +1210,7 @@ struct Hop : Layout {
     }
 };
 void cascade(Wire &io, const Bridge &bridge) {
-    constexpr int cols[] = {32, 12, 6, 4, 3}, ranks[] = {5, 5, 5, 5, LeafRank}, planes[] = {3, 2, 2, 2, 0};
+    constexpr int cols[] = {32, 12, 8, 6, 3}, ranks[] = {5, 5, 5, 5, LeafRank}, planes[] = {3, 2, 2, 2, 0};
     std::unique_ptr<Hop> prev;
     // Base-85 data, quotient and carry digits, then the base-149 lift pad.
     vector<u64> limits(bridge.rings, Small2);
@@ -1245,10 +1249,10 @@ extern "C" bool spark_bind(size_t index, const int8_t *digits, size_t len, size_
 }
 extern "C" size_t spark_open(bool prove, bool constant_time_zk, const uint8_t *seed, const int8_t *data,
                              const uint64_t *images, const uint64_t *weights, const uint64_t *target,
-                             size_t count, size_t len, uint8_t *bytes, size_t size) noexcept {
+                             size_t count, size_t len, size_t folded, uint8_t *bytes, size_t size) noexcept {
     try {
         Wire io(prove, constant_time_zk, seed, bytes, size);
-        Bridge bridge(io, data, images, weights, target, int(count), int(len));
+        Bridge bridge(io, data, images, weights, target, int(count), int(len), int(folded));
         io.profile("prepare");
         cascade(io, bridge);
         if (!prove)

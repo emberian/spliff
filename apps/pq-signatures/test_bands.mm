@@ -42,7 +42,7 @@ int main() try {
         trace(false, 0, next);
         trace(true, last, next);
         trace.finish();
-        require(first == next && trace.generations == 1, "nonsequential block read");
+        require(first == next && trace.generations == 3, "nonsequential block read");
     }
     // The last live segment shares a register with inactive segments.
     test.batch.inst_pub_bits.back().back() ^= 1;

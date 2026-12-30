@@ -125,7 +125,7 @@ struct Forest {
                                  for (auto x : cols)
                                      term = term + x * constant;
                                  return term;
-                             });
+                             }, StreamedRelation::V8::SharedRows);
         // Output wires can themselves be affine. The factor of two
         // applies to both the circuit output and the witness copy.
         i128 outNorm = 2 * (cone.max_reduced_l1 + 1);
@@ -229,8 +229,8 @@ int main(int argc, char **argv) try {
 #ifdef CHECK_ONLY
         throw std::runtime_error("verify only");
 #else
-        // Bound per-worker wire buffers and opening tiles.
-        g_max_threads = 2;
+        // Limit concurrent reference heaps during the standalone checks.
+        if (check_trace) g_max_threads = 2;
         double start = now_ms();
         Trace trace(forest, broken);
         root = trace.digest;
@@ -242,15 +242,22 @@ int main(int argc, char **argv) try {
                    count, forest.k, forest.lanes, rel.shape.Rank, rel.shape.B_blks, rel.witness_digit_bytes(),
                    epochs, now_ms() - start);
         } else {
-            ProverWorkspace ws(rel);
-            ws.opening_tile_rings = 512;
-            ws.opening_rounds = 9;
-            StageTimings tm{};
-            auto proof = prove_streamed_zk(ws, std::cref(trace), &tm).serialize();
-            write_binary_file(argv[4], root);
-            write_binary_file(argv[5], proof);
-            printf("OK prove_ms=%.3f rank=%d l1=%lld trace_scratch_bytes=0\n", now_ms() - start,
-                   rel.shape.Rank, (long long)cone.max_reduced_l1);
+            @autoreleasepool {
+                const bool metal = count >= 1024 && !getenv("SPLIFF_CPU");
+                if (metal) metal_ctx().init(path.parent_path() / "../libspliff/kernels.metal");
+                ProverWorkspace ws(rel, metal);
+                ws.opening_tile_rings = 512;
+                StageTimings tm{};
+                auto proof = prove_streamed_zk(ws, std::ref(trace), &tm).serialize();
+                write_binary_file(argv[4], root);
+                write_binary_file(argv[5], proof);
+                printf("commit_ms=%.3f proj_ms=%.3f gram_ms=%.3f fold_ms=%.3f "
+                       "sumcheck_ms=%.3f tie_ms=%.3f outer_cap_ms=%.3f trace_ms=%.3f metal=%d\n",
+                       tm.commit_ms, tm.proj_ms, tm.gram_ms, tm.fold_ms, tm.sumcheck_ms,
+                       tm.tie_ms, tm.outer_cap_ms, trace.read_ms, metal);
+                printf("OK prove_ms=%.3f rank=%d l1=%lld trace_scratch_bytes=0\n", now_ms() - start,
+                       rel.shape.Rank, (long long)cone.max_reduced_l1);
+            }
         }
 #endif
     }

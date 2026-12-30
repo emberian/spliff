@@ -59,6 +59,9 @@ struct PlanarHop0Layout {
 
     int cw = 0;
     int blind_b4 = 0; // 2 * Rank
+    // A common row functional for both Stage 1 endpoints. Its three
+    // coordinates are decomposed before applying either column mixer.
+    bool shared_v8 = false;
 
     // Section 1 (`u_1`, pre-`J`):
     int r_u1_c = 0;
@@ -99,7 +102,8 @@ struct PlanarHop0Layout {
 
     int total_rings = 0;
 
-    PlanarHop0Layout(int rank, int k, int t, int b_blks, int r_bin1, int m_padded, int g_entries) {
+    PlanarHop0Layout(int rank, int k, int t, int b_blks, int r_bin1, int m_padded, int g_entries,
+                     bool share_v8 = false) : shared_v8(share_v8) {
         cw = 512 * rank;
         blind_b4 = 2 * rank;
         SPLIFF_CHECK(cw % 64 == 0 && r_bin1 % 64 == 0 && m_padded % 64 == 0);
@@ -128,7 +132,7 @@ struct PlanarHop0Layout {
         r_rfold_start = r_z_start + r_z;
         r_rfold = b_blks * t * ((blind_b4 * 256 / 64) * 6);
         r_dv8_start = r_rfold_start + r_rfold;
-        int n_dv8_ints = b_blks * t * 6 * 3 * 7; // 126 * B * T ints (9-bit limbs: <= 1.406e9 < (85^5-1)/2!)
+        int n_dv8_ints = b_blks * t * (shared_v8 ? 3 : 6) * 3 * 7;
         r_dv8 = ((n_dv8_ints + 63) / 64) * 5;
         r_p61_carries_start = r_dv8_start + r_dv8;
         r_u3_raw = r_z + r_rfold + r_dv8 + r_p61_carries;
@@ -210,6 +214,10 @@ inline OuterCascadeSpec make_planar_cascade_spec(const PlanarHop0Layout &h0, int
         sp.steps.clear();
         for (int m : ms) {
             int r = (rc_cur + m - 1) / m + 3;
+            // The verifier can factor out the low eight equality bits
+            // across all T columns, even when a column crosses a hop boundary.
+            if (h0.shared_v8 && sp.steps.empty())
+                r = ((r - 3 + 255) / 256) * 256 + 3;
             int dz = m >= 6 ? 3 : 2;
             int kb = dz == 3 ? 17 : 10;
             size_t i = sp.steps.size();
@@ -237,6 +245,29 @@ inline OuterCascadeSpec make_planar_cascade_spec(const PlanarHop0Layout &h0, int
     return sp;
 }
 
+// Dense callers can return a borrowed pointer. Packed callers decode a
+// ring into scratch supplied by the consumer, including parallel reads.
+inline const i8 *planar_ring(const auto &table, size_t r, i8 *scratch) {
+    if constexpr (requires { table.ring(r, scratch); })
+        return table.ring(r, scratch);
+    else
+        return &table[r * 64];
+}
+
+inline const i8 *planar_range(const auto &table, int first, int count, vector<i8> &scratch) {
+    if constexpr (requires { table.ring(first, scratch.data()); }) {
+        scratch.resize(size_t(count) * 64);
+        for (int i = 0; i < count; ++i) {
+            auto dst = scratch.data() + i * 64;
+            auto src = table.ring(first + i, dst);
+            if (src != dst) std::copy_n(src, 64, dst);
+        }
+        return scratch.data();
+    } else {
+        return &table[size_t(first) * 64];
+    }
+}
+
 // Each raw block produces its own image. Only the inner key is shared.
 inline void commit_two_tier_planar(
     const StreamMatrix36 &blk_key, const StreamMatrix36 &top_key,
@@ -257,13 +288,28 @@ inline void commit_two_tier_planar(
         int count = std::min(BATCH, n_blks - first);
         size_t rings = std::min(size_t(count) * R_BLK, size_t(r_raw_len) - size_t(first) * R_BLK);
         int rows = count == 1 ? int(rings) : R_BLK;
-        blk_key.commit_cols_fast_slots(w0_planar, rings * 64, count, rows, KB_BLK, mid,
-                                       (size_t(r_start_in_w0) + size_t(first) * R_BLK) * 64);
+        auto start = size_t(r_start_in_w0) + size_t(first) * R_BLK;
+        if constexpr (requires { w0_planar.ring(start, (i8 *)nullptr); }) {
+            blk_key.commit_rings([&](int c, int r, i8 *dst) {
+                size_t i = size_t(c) * rows + r;
+                if (i >= rings) {
+                    std::fill_n(dst, 64, i8{});
+                    return;
+                }
+                auto src = w0_planar.ring(start + i, dst);
+                if (src != dst) std::copy_n(src, 64, dst);
+            }, count, rows, KB_BLK, mid);
+        } else {
+            blk_key.commit_cols_fast_slots(w0_planar, rings * 64, count, rows, KB_BLK, mid, start * 64);
+        }
         par_for(count * KB_BLK, [&](int bk) {
             int dst_r = mid_ring0 + (first * KB_BLK + bk) * 6;
             pack_ring_planar_u36_slots(&mid[size_t(bk) * 64], &w0_planar[size_t(dst_r) * 64]);
         });
     }
+
+    if constexpr (requires { w0_planar.ring(0, (i8 *)nullptr); })
+        blk_key.release_pages();
 
     Hash hl(lhl_domain);
     hl.bytes(zk_seed.data(), 32);

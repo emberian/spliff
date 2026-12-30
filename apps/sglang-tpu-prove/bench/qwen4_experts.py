@@ -26,6 +26,23 @@ def _grouped_mm(x, w, offsets, out, N: tl.constexpr, K: tl.constexpr,
     tl.store(out + rows[:, None] * N + cols[None, :], acc, mask=rows[:, None] < stop)
 
 
+def _turing_mm(x, w, offsets, out):
+    """Use CUDA INT8 GEMM on Turing to avoid the Triton 3.8 dot lowering failure."""
+    boundaries = offsets.tolist()
+    # Read at most 31 padding rows beyond each group. GEMM rows are
+    # independent, and only rows in the current interval are retained.
+    padded = torch.nn.functional.pad(x, (0, 0, 0, 31))
+    for start, packed in enumerate(w.split(16)):
+        weights = torch.stack(((packed << 4) >> 4, packed >> 4), -1).flatten(-2)
+        for local, weight in enumerate(weights):
+            expert = 16 * start + local
+            a, b = boundaries[expert:expert+2]
+            if b > a:
+                rows = padded[a:b + (a-b) % 32]
+                out[a:b] = torch._int_mm(rows, weight.T)[:b-a]
+    return out
+
+
 def grouped_mm(x, w, offsets, tokens):
     experts, n, half_k = w.shape
     if (experts != 256 or n % 64 or half_k % 32 or x.shape[1] != half_k * 2
@@ -33,6 +50,8 @@ def grouped_mm(x, w, offsets, tokens):
             or offsets.shape != (experts + 1,) or not offsets.is_contiguous()):
         raise ValueError("invalid grouped product")
     out = torch.empty((x.shape[0], n), dtype=torch.int32, device=x.device)
+    if torch.cuda.get_device_capability(x.device) == (7, 5):
+        return _turing_mm(x, w, offsets, out)
     # Each token visits an expert at most once. Empty tiles exit before any dot.
     grid = (n // 64, experts, triton.cdiv(tokens, 16))
     _grouped_mm[grid](x.contiguous(), w, offsets, out, n, half_k * 2, 16, 64, 64)

@@ -2,7 +2,7 @@
 
 import argparse
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
 import json
 import math
@@ -11,6 +11,7 @@ import re
 import resource
 import struct
 import sys
+from threading import BoundedSemaphore
 import time
 import urllib.error
 import urllib.request
@@ -26,6 +27,7 @@ INDEX = "model.safetensors.index.json"
 TOKENIZER = "tokenizer-compat/tokenizer.json"
 DIGESTS = {
     CONFIG: "14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1ba",
+    TOKENIZER: "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e",
     INDEX: "0e83dee470bca51ebfd44394ac57cd7136e3ce497660af7c47c171348242e947",
     REFERENCE: "c2db686744c4bec884daf5b17e626788e94b61a2a4828b2ac4f13bb6071d9432",
 }
@@ -33,6 +35,9 @@ BASE = "model.language_model."
 PLE = "layers.1.ple.ple_embedding."
 SHARD = PLE + "ngram_embedding.shard_"
 WINDOW = 64 << 20
+SHARD_WORKERS = 12
+RANGE_WORKERS = 56
+DEVICE_SLOTS = BoundedSemaphore(4)
 WIDTH = {"BF16": 2, "F32": 4, "F16": 2, "I64": 8, "I32": 4}
 
 
@@ -46,12 +51,12 @@ def gpu():
 
 
 def metadata(name):
-    if name not in (*DIGESTS, TOKENIZER):
+    if name not in DIGESTS:
         raise ValueError("unexpected metadata file")
     url = name if name == REFERENCE else HUB + name
     with urllib.request.urlopen(url, timeout=90) as response:
         data = response.read(WINDOW + 1)
-    if len(data) > WINDOW or (name in DIGESTS and hashlib.sha256(data).hexdigest() != DIGESTS[name]):
+    if len(data) > WINDOW or hashlib.sha256(data).hexdigest() != DIGESTS[name]:
         raise ValueError(f"unexpected metadata at {url}")
     return data
 
@@ -96,9 +101,9 @@ def read_range(shard, start, stop):
                 cr = response.headers.get("Content-Range", "")
                 if response.status != 206 or not cr.startswith(f"bytes {start}-{last}/"):
                     raise ValueError(f"invalid range for {shard} at {start}")
-                data = response.read(stop - start + 1)
-                if len(data) != stop - start:
-                    raise OSError("incomplete response")
+                data = bytearray(stop - start)
+                if response.readinto(data) != len(data) or response.read(1):
+                    raise OSError("range length mismatch")
                 return data
         except OSError:
             if attempt == 4:
@@ -153,7 +158,7 @@ def store(root, key, info, data, first, manifest):
     dtype = {"BF16": torch.bfloat16, "F16": torch.float16, "F32": torch.float32,
              "I64": torch.int64, "I32": torch.int32}[info["dtype"]]
     shape = info["shape"]
-    rows = torch.frombuffer(bytearray(data), dtype=dtype).view(-1, shape[-1])
+    rows = torch.frombuffer(data, dtype=dtype).view(-1, shape[-1])
     bits = 4 if ".mlp.experts." in name or name.startswith(SHARD) else 8
     mode = "wb" if first else "ab"
     if len(shape) == 1 or "conv1d" in name:
@@ -168,14 +173,15 @@ def store(root, key, info, data, first, manifest):
     manifest[name] = dict(shape=shape, bits=bits, dtype=info["dtype"])
 
 
-def fetch_shard(root, file, names, pool, manifest):
+def fetch_shard(root, file, names, pool):
+    manifest = {}
     size, = struct.unpack("<Q", read_range(file, 0, 8))
     header = json.loads(read_range(file, 8, size + 8))
     chunks = iter(plan(header, names))
     pending = deque()
     fetched = 0
     while True:
-        while len(pending) < 8 and (batch := next(chunks, None)):
+        while len(pending) < 6 and (batch := next(chunks, None)):
             start, end = batch[0][0], batch[-1][1]
             pending.append((batch, pool.submit(read_range, file, size + 8 + start, size + 8 + end)))
         if not pending:
@@ -185,10 +191,11 @@ def fetch_shard(root, file, names, pool, manifest):
         base = batch[0][0]
         for start, stop, key in batch:
             info = header[key]
-            store(root, key, info, view[start-base:stop-base], start == info["data_offsets"][0], manifest)
+            with DEVICE_SLOTS:
+                store(root, key, info, view[start-base:stop-base], start == info["data_offsets"][0], manifest)
             fetched += stop - start
         del view, future
-    return fetched
+    return fetched, manifest
 
 
 def prepare(root):
@@ -201,9 +208,17 @@ def prepare(root):
     (root / "tokenizer.json").write_bytes(metadata(TOKENIZER))
     tensors = {}
     total = 0
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        for file, names in sorted(files.items(), reverse=True):
-            total += fetch_shard(root, file, names, pool, tensors)
+    # Each shard owns disjoint output files. Consume its windows in file
+    # order while other shards continue independently. At most 72 windows
+    # (4.5 GiB of response bodies) are queued across all shard workers.
+    with ThreadPoolExecutor(max_workers=RANGE_WORKERS) as pool, ThreadPoolExecutor(max_workers=SHARD_WORKERS) as workers:
+        pending = {workers.submit(fetch_shard, root, file, names, pool): file
+                   for file, names in sorted(files.items(), reverse=True)}
+        for future in as_completed(pending):
+            file = pending[future]
+            fetched, local = future.result()
+            tensors.update(local)
+            total += fetched
             print(file, "text_bytes", total, "elapsed_s", round(time.monotonic() - started), flush=True)
     if set(tensors) != {k.removeprefix(BASE) for names in files.values() for k in names}:
         raise ValueError("missing text tensors")
@@ -211,6 +226,7 @@ def prepare(root):
     if peak >= 25_000_000_000:
         raise MemoryError("host RSS exceeded budget")
     manifest = dict(repo=REPO, revision=REVISION, transformers=SOURCE, gpu=chip, tensors=tensors,
+                    shard_workers=SHARD_WORKERS, range_workers=RANGE_WORKERS,
                     text_bytes=total, prepare_s=time.monotonic() - started, prepare_peak_rss_bytes=peak)
     (root / "manifest.json").write_text(json.dumps(manifest))
 

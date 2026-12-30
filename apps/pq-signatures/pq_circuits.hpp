@@ -320,7 +320,7 @@ static inline void lxRunCompactedChainStep(
     for (int k = 0; k < 6; k++)
         move_bit[k].fill(ir.zero());
     array<X, 58> live = act;
-    vector<array<X, 6>> rem_d = d, cid(58);
+    vector<array<X, 6>> rem_d = std::move(d), cid(58);
     for (int i = 0; i < 58; i++)
         for (int b = 0; b < 6; b++)
             cid[i][b] = ir.bit(((u32(i) >> b) & 1u) != 0);
@@ -334,34 +334,31 @@ static inline void lxRunCompactedChainStep(
 
         array<X, 58> n_live;
         n_live.fill(ir.zero());
-        auto n_rem = rem_d, n_cid = cid;
-        auto n_val = val;
+        // Sources are p and p+S. In ascending order neither has been
+        // overwritten, so forward compaction needs no second buffer.
         for (int p = 0; p < 58; p++) {
             X stay = ir.band(live[p], ir.neg(move_bit[k][p]));
             if (p + S < 58) {
                 X tr = move_bit[k][p + S];
                 n_live[p] = ir.disjOr(tr, stay);
                 for (int b = k + 1; b < 6; b++)
-                    n_rem[p][b] = ir.mux(tr, rem_d[p + S][b], rem_d[p][b]);
+                    rem_d[p][b] = ir.mux(tr, rem_d[p + S][b], rem_d[p][b]);
                 for (int b = 0; b < 6; b++)
-                    n_cid[p][b] = ir.mux(tr, cid[p + S][b], cid[p][b]);
+                    cid[p][b] = ir.mux(tr, cid[p + S][b], cid[p][b]);
                 for (int b = 0; b < 128; b++)
-                    n_val[p][b] = ir.mux(tr, val[p + S][b], val[p][b]);
+                    val[p][b] = ir.mux(tr, val[p + S][b], val[p][b]);
             } else {
                 n_live[p] = stay;
             }
         }
         live = n_live;
-        rem_d = std::move(n_rem);
-        cid = std::move(n_cid);
-        val = std::move(n_val);
     }
 
     array<X, 23> zero23;
     zero23.fill(ir.zero());
     auto ad = lxMakeAddrBits(ir, 1, mu, layer_bit, zero23, e_bits);
-    vector<array<X, 128>> out_val(58);
-    for (int i = 0; i < 58; i++)
+    auto &out_val = val;
+    for (int i = max_active; i < 58; i++)
         out_val[i].fill(ir.zero());
     for (int s = 0; s < max_active; s++) {
         array<X, 256> m_in;
@@ -373,9 +370,9 @@ static inline void lxRunCompactedChainStep(
         out_val[s] = lxThCircuit256(ir, use_sha256, P_bits, sha_iv_p, ad, m_in);
     }
 
+    vector<array<X, 128>> prev_out(58);
     for (int k = 5; k >= 0; k--) {
         int S = 1 << k;
-        vector<array<X, 128>> prev_out(58);
         for (int q = 0; q < 58; q++) {
             if (q >= S) {
                 X mv = move_bit[k][q];
@@ -386,7 +383,7 @@ static inline void lxRunCompactedChainStep(
                 prev_out[q] = out_val[q];
             }
         }
-        out_val = std::move(prev_out);
+        out_val.swap(prev_out);
     }
 
     for (int i = 0; i < 58; i++)
@@ -508,7 +505,7 @@ static inline void runLeanXmssSegmentCircuit(B &ir, bool use_sha256) {
         ir.assertEq(sum_bits[b],
                     ir.bit(((u32(pq_native::LX_T) >> b) & 1u) != 0));
 
-    auto cur_chains = y_chains;
+    auto cur_chains = std::move(y_chains);
     array<X, 58> act0, act1, act2;
     for (int i = 0; i < 58; i++) {
         act0[i] = ir.band(ir.neg(d_sel[i][1]), ir.neg(d_sel[i][0]));

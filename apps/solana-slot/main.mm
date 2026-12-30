@@ -1,7 +1,9 @@
-// Private, in-process checks. No VM or certificate data is exported.
+// Private, in-process checks. Only --cuda-export writes private columns.
 #define SPLIFF_ENABLE_METAL
 #include <spliff/stage1.hpp>
 #include <future>
+#include <cerrno>
+#include <unistd.h>
 #include "arithmetic.hpp"
 #include "edwards.hpp"
 #include "mul384.hpp"
@@ -66,6 +68,8 @@ struct Job {
     size_t capacity;
     const char *fault;
     bool self_check;
+    bool pack_only;
+    int32_t export_fd;
 };
 struct Metrics {
     ArithmeticCounts counts;
@@ -802,9 +806,12 @@ extern "C" bool slot_check(const Job *job, Metrics *m) {
             if (!leaf || leaf->rows != rows)
                 leaf = std::make_unique<Leaf>(rows, engine);
             m->bits = u64(K) * rows;
-            m->rounds = leaf->run(j, device, extra);
+            if (j.pack_only)
+                leaf->pack(j, device, extra);
+            else
+                m->rounds = leaf->run(j, device, extra);
             m->stage_ms = now_ms() - start;
-            if (j.capacity) {
+            if (j.capacity || j.pack_only) {
                 start = now_ms();
                 const slot::Layout layout(j.claim->count);
                 int fee_bits = layout.counter;
@@ -816,8 +823,13 @@ extern "C" bool slot_check(const Job *job, Metrics *m) {
                 slot::memory::Shape mem(layout.tx, shape.end);
                 int total = shape.end + mem.rows();
                 SharedBuf<u32> W(K * (total / 32), true), V(W.n, true);
-                static const slot::bridge::Lift lift(engine.key);
-                auto signs = slot::bridge::signs(leaf->local_digest, rows / H);
+                const slot::bridge::Lift *lift = nullptr;
+                vector<int> signs;
+                if (!j.pack_only) {
+                    static const slot::bridge::Lift cached(engine.key);
+                    lift = &cached;
+                    signs = slot::bridge::signs(leaf->local_digest, rows / H);
+                }
                 std::atomic<bool> valid = true;
                 par_for(K, [&](int k) {
                     u32 *v = V.p + k * (total / 32);
@@ -825,9 +837,11 @@ extern "C" bool slot_check(const Job *job, Metrics *m) {
                     std::copy_n(leaf->V.p + k * (rows / 32), fee_bits / 32, v);
                     std::copy_n(leaf->W.p + k * (rows / 32), rows / 32, w);
                     int start = k * (rows / H);
-                    if (!lift.column(engine.key, signs, w,
-                                     leaf->noise_buf.p + start * slot::bridge::noise,
-                                     leaf->C.p + start * engine.key.cw, w + rows / 32))
+                    if (j.pack_only)
+                        std::fill(w + rows / 32, w + ledger / 32, 0);
+                    else if (!lift->column(engine.key, signs, w,
+                                           leaf->noise_buf.p + start * slot::bridge::noise,
+                                           leaf->C.p + start * engine.key.cw, w + rows / 32))
                         valid = false;
                     // Alter both W and its Boolean copy before any outer
                     // commitments. Only the integer bridge should fail.
@@ -868,6 +882,37 @@ extern "C" bool slot_check(const Job *job, Metrics *m) {
                 slot::shred::pack(*j.claim, j.packets, W.p+ledger/32, V.p+ledger/32, total/32,j.fault);
                 if (getenv("SLOT_PROFILE"))
                     fprintf(stderr, "bridge %.2f ms\n", now_ms() - start);
+                if (j.pack_only) {
+                    m->opening_ms = now_ms() - start;
+                    if (j.export_fd >= 0) {
+                        // No pointers or native structs on disk. The bridge is
+                        // filled only after the CUDA job draws fresh masks.
+                        // Rust owns the private file. Keep each write below
+                        // the Darwin limit even for multi-GiB columns.
+                        auto put = [&](const void *p, size_t n) {
+                            auto src = static_cast<const u8 *>(p);
+                            while (n) {
+                                auto done = ::write(j.export_fd, src, std::min(n, size_t(1) << 28));
+                                if (done < 0 && errno == EINTR)
+                                    continue;
+                                require(done > 0, "write CUDA witness");
+                                src += done;
+                                n -= done;
+                            }
+                        };
+                        const auto &c = *j.claim;
+                        u64 meta[] = {c.count, c.cu, c.sigs, c.slot, c.parent,
+                                      j.products, j.quorum_n, u64(total)};
+                        put("SLCUDA07", 8);
+                        put(meta, sizeof(meta));
+                        for (auto &hash : {c.binding, c.first_chain, c.poh_start, c.poh_end})
+                            put(hash.data(), hash.size());
+                        put(W.p, W.byte_size());
+                        put(V.p, V.byte_size());
+                        put(leaf->V.p, leaf->V.byte_size());
+                    }
+                    return true;
+                }
                 m->proof_bytes = slot::open(*j.claim, leaf->local_digest, total, W, V, leaf->gram,
                                             j.proof, j.capacity, j.self_check);
                 m->opening_ms = now_ms() - start;

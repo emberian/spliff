@@ -28,9 +28,10 @@ struct ProverWorkspace {
     // within about 1 GiB.
     int opening_tile_rings = 4096;
     int opening_rounds = 0;
+    bool compact_digits = true;
     explicit ProverWorkspace(const StreamedRelation &rel, bool metal = false)
         : cone(rel.descriptor), shape(rel.shape), use_metal(metal),
-          b4_key(shape.Rank, metal), bin1_key(metal),
+          b4_key(shape.Rank, metal, metal && shape.K == 64), bin1_key(metal),
           spec_spliff(rel.spec()), pk_spliff(spec_spliff.steps.size(), metal), pk_fastbool(0), relation(&rel) {}
 
     ProverWorkspace(const ConeDesc &c, int arity_k, int total_instances, bool metal)
@@ -154,7 +155,7 @@ inline SuccinctProofWire prove_cone_zk(
     const int tile = rel && cpu ? std::min(tot_blocks, 64) : tot_blocks;
     SPLIFF_CHECK(tot_blocks % tile == 0);
     SharedBuf<u32> c_blocks(size_t(tile) * cw, ws.use_metal);
-    SharedBuf<u32> wt_scratch(size_t(256 * 8) * tile, ws.use_metal);
+    SharedBuf<u32> wt_scratch(ws.b4_key.column_kernel ? 0 : size_t(256 * 8) * tile, ws.use_metal);
 #ifdef SPLIFF_ENABLE_METAL
     // Co-Shard 1: Launch 38-Core Metal 4 GPU `B4 commit` asynchronously while CPU/AMX computes `u_libra` + CDT-7 `r_mlwe`!
     id<MTLCommandBuffer> cb_b4_pre = nil;
@@ -195,7 +196,7 @@ inline SuccinctProofWire prove_cone_zk(
     split_fp3_6limbs(mask_Q, &u1_masks_64[12]);
 
     // 3. Shared-block B4 commitment `C` + Rectangular `Rank x (2*Rank)` CDT-7 MLWE blinding -> 2-tier `u_1`!
-    vector<i8> w0_planar(size_t(h0.total_rings) * 64);
+    StreamedDigits w0_planar(h0, K, h0.shared_v8 && ws.compact_digits);
     vector<i32> r_mlwe(size_t(tot_blocks) * blind_rings * 256);
     auto coins = [&](int batch) {
         Hash hm(PC_WIRE_PREFIX "/s1_mlwe_seed/v3");
@@ -204,6 +205,10 @@ inline SuccinctProofWire prove_cone_zk(
         auto seed = hm.digest();
         if (rel && published && rel->prefix_coins && size_t(batch) * tot_blocks * cw < published->images.size())
             seed = rel->prefix_coins(batch, {w_bits.p, w_bits.n});
+        if (h0.shared_v8) {
+            streamed_b4_coins(seed, r_mlwe);
+            return;
+        }
         CdtGaussianSampler cdt_s1(seed);
         array<i64, 4096> tmp_g;
         for (size_t off = 0; off < r_mlwe.size(); off += tmp_g.size()) {
@@ -215,6 +220,11 @@ inline SuccinctProofWire prove_cone_zk(
     {
         for (int batch = 0; batch < batches; ++batch) {
             if (rel) read(false, batch, {w_bits.p, w_bits.n});
+#ifdef SPLIFF_ENABLE_METAL
+            // This batch has its own immutable W until both consumers finish.
+            if (rel && !cpu)
+                cb_b4_pre = ws.b4_key.commit_blocks_async(w_bits, tile, c_blocks, wt_scratch);
+#endif
             coins(batch);
             for (int first = 0; first < tot_blocks; first += tile) {
 #ifdef SPLIFF_ENABLE_METAL
@@ -236,10 +246,8 @@ inline SuccinctProofWire prove_cone_zk(
                     u32 *src = &c_blocks[size_t(local) * cw];
                     ws.b4_key.add_mlwe_blinding(&r_mlwe[size_t(ab) * blind_rings * 256], src);
                     for (int cg = 0; cg < cw / 64; ++cg) {
-                        i64 vals[64];
-                        std::copy_n(src + cg * 64, 64, vals);
                         size_t dst = ((size_t(b) * K + a) * (cw / 64) + cg) * 5;
-                        pack_ring_planar_i64(vals, 5, &w0_planar[dst * 64]);
+                        w0_planar.put_image(dst, src + cg * 64);
                     }
                 });
                 size_t offset = (size_t(batch) * tot_blocks + first) * cw;
@@ -250,7 +258,10 @@ inline SuccinctProofWire prove_cone_zk(
             }
         }
     }
-    if (rel) c_blocks = {};
+    if (rel) {
+        c_blocks = {};
+        wt_scratch = {};
+    }
     pack_ring_planar_i64(u1_masks_64, 5, &w0_planar[size_t(h0.r_u1_c) * 64]);
     commit_two_tier_planar(pk.root_u1_blk, pk.root_u1, 0, h0.r_u1_raw, h0.n_u1_blks,
                            h0.r_u1_mid, h0.r_u1_top_tot, PC_WIRE_PREFIX "/u1_lhl/v3",
@@ -328,14 +339,14 @@ inline SuccinctProofWire prove_cone_zk(
     Int8Folder folder(K, T, sh.m_padded, ws.use_metal);
     SharedBuf<i32> z_folded(size_t(batch_rows) * T, ws.use_metal);
     auto pack_fold = [&](int batch) {
-        if (rel) coins(batch);
+
         par_for(T, [&](int t) {
             for (int rb = 0; rb < batch_rows / 64; ++rb) {
                 i64 vals[64];
                 for (int e = 0; e < 64; ++e)
                     vals[e] = z_folded[size_t(rb * 64 + e) * T + t];
                 int base = h0.r_z_start + (t * (sh.m_padded / 64) + batch * (batch_rows / 64) + rb) * 3;
-                pack_ring_planar_i64(vals, 3, &w0_planar[size_t(base) * 64]);
+                w0_planar.put_fold(base, vals);
             }
         });
         par_for(stride * T, [&](int bt) {
@@ -388,7 +399,8 @@ inline SuccinctProofWire prove_cone_zk(
                 folder.fold_bits(v_bits, v_folded, batch_rows, cpu);
             }
         }
-        lap(tm.fold_ms);
+        if (rel) t0 = now_ms();
+        else lap(tm.fold_ms);
 
         tr.sample_stage1_mixers(T, mix_a, mix_d, gamma_v6, gamma_out, gamma_tie);
 
@@ -520,33 +532,60 @@ inline SuccinctProofWire prove_cone_zk(
             const int pitch = int(std::bit_ceil(unsigned(sh.lanes)));
             const int tiled = std::min(6, sh.bits - sh.bits % 3);
             bool fold_w = true;
+#ifdef SPLIFF_ENABLE_METAL
+            std::optional<PackedLeaf> packed_leaf;
+            if (!cpu) packed_leaf.emplace(A_ma, A_md, gamma_v6);
+#endif
+            SharedBuf<PairFp3> rows(batch_rows, !cpu);
             // sweep(shift, body): body(first_gate, rows, chunks, gates) for runs of whole chunks
             // of `gates` gates, each a whole number of `1 << shift` slot groups.
             auto sweep = [&](int shift, auto &&body) {
                 int gates = std::max(1, (1 << shift) / pitch);
                 size_t per = size_t(gates) * sh.lanes, first_gate = 0;
-                vector<PairFp3> held, rows(batch_rows);
+                vector<PairFp3> held;
                 for (int batch = 0; batch < batches; ++batch) {
                     if (fold_w) {
                         read(false, batch, {w_bits.p, w_bits.n});
-                        folder.fold_bits(w_bits, z_folded, batch_rows, cpu);
+                        double fold_start = now_ms();
+#ifdef SPLIFF_ENABLE_METAL
+                        if (!cpu) {
+                            auto cmd = folder.fold_bits_async(w_bits, z_folded, batch_rows);
+                            coins(batch);
+                            [cmd waitUntilCompleted];
+                            SPLIFF_CHECK(cmd.status == MTLCommandBufferStatusCompleted);
+                        } else
+#endif
+                        {
+                            folder.fold_bits(w_bits, z_folded, batch_rows, cpu);
+                            coins(batch);
+                        }
                         pack_fold(batch);
+                        tm.fold_ms += now_ms() - fold_start;
                     }
                     read(true, batch, {v_bits.p, v_bits.n});
-                    folder.fold_bits(v_bits, v_folded, batch_rows, cpu);
+                    double v_start = now_ms();
                     int live = std::max(0, std::min(batch_rows, sh.m - batch * batch_rows));
-                    par_for((live + 4095) / 4096, [&](int blk) {
-                        for (int j = blk * 4096; j < std::min(live, (blk + 1) * 4096); ++j) {
-                            const i32 *vf = &v_folded[size_t(j) * T];
-                            DotFp3 da, dd;
-                            for (int t = 0; t < T; ++t) {
-                                da.add(mix_a[t], vf[t]);
-                                dd.add(mix_d[t], vf[t]);
+#ifdef SPLIFF_ENABLE_METAL
+                    if (packed_leaf) {
+                        @autoreleasepool { packed_leaf->contract(v_bits, rows); }
+                    } else
+#endif
+                    {
+                        folder.fold_bits(v_bits, v_folded, batch_rows, cpu);
+                        par_for((live + 4095) / 4096, [&](int blk) {
+                            for (int j = blk * 4096; j < std::min(live, (blk + 1) * 4096); ++j) {
+                                const i32 *vf = &v_folded[size_t(j) * T];
+                                DotFp3 da, dd;
+                                for (int t = 0; t < T; ++t) {
+                                    da.add(mix_a[t], vf[t]);
+                                    dd.add(mix_d[t], vf[t]);
+                                }
+                                rows[j] = {da.sum(), dd.sum() - gamma_v6};
                             }
-                            rows[j] = {da.sum(), dd.sum() - gamma_v6};
-                        }
-                    });
-                    held.insert(held.end(), rows.begin(), rows.begin() + live);
+                        });
+                    }
+                    tm.fold_ms += now_ms() - v_start;
+                    held.insert(held.end(), rows.p, rows.p + live);
                     if (batch + 1 == batches)
                         held.resize(((held.size() + per - 1) / per) * per); // absent rows are zero
                     size_t chunks = held.size() / per;
@@ -771,6 +810,7 @@ inline SuccinctProofWire prove_cone_zk(
         SPLIFF_CHECK(proof.stage1_end.prod() + libra_s1.eval_at_point(r_s1) == running_s1);
         tr.h.put(proof.stage1_end);
         lap(tm.sumcheck_ms);
+        if (rel) tm.sumcheck_ms -= tm.fold_ms;
     } else {
         // [P1-3 FIX]: `ZK-FastBool` Degree-3 ZeroCheck (`sum_x eq(tau, x) * V(x) * (V(x) - 1) == 0`)!
         //   - Prevents `V = -1` / `V = 2` cancellation (`2 * 1 + (-1) * (-2) = 4 != 0` under random `eq(tau, x)`!)!
@@ -1189,6 +1229,7 @@ inline SuccinctProofWire prove_cone_zk(
     // themselves to the rings a buffer holds. The link and prefix weights
     // are sparse: they are listed once and replayed into each buffer.
     std::optional<SingleProverBridge> single;
+    ColumnBus::RowWeights bus_rows;
     vector<ProverHop0BridgeBuf::Entry> sparse;
     array<u64, 5> sparse_rhs{};
     Hop0Tiling tiling;
@@ -1198,8 +1239,15 @@ inline SuccinctProofWire prove_cone_zk(
         const auto &s0 = spec.steps[0];
         int vars = 3 + int(std::bit_width(unsigned(s0.r_col - 1))) + int(std::bit_width(unsigned(s0.m_cols - 1)));
         tiling.tile_rings = ws.opening_tile_rings;
+        tiling.repeat_c = h0.shared_v8 && !published && !make_prefix;
         tiling.rounds = ws.opening_rounds ? ws.opening_rounds : 3 * std::max(1, (vars - 23 + 2) / 3);
-        tiling.release = [&] { vector<i8>().swap(w0_planar); };
+        tiling.release = [&] {
+            w0_planar.release();
+            single.reset();
+            bus_rows = {};
+            vector<ProverHop0BridgeBuf::Entry>().swap(sparse);
+            kw.adj_w.clear();
+        };
     }
     prove_hop0_and_cascade_zk(
         h0, B, T, K, spec, pk,
@@ -1211,13 +1259,16 @@ inline SuccinctProofWire prove_cone_zk(
                 ProverHop0BridgeBuf list(h0, 0, 0);
                 list.record = &sparse;
                 if (rel) rel->bus.equations(h0, folder, j_seed, sb_chal, list.rhs,
-                    [&](int rep, int ring, int elem, u64 wt) { list.add_single(rep, ring, elem, wt); });
+                    [&](int rep, int ring, int elem, int planes, u64 wt) {
+                        list.add_planar(rep, ring, elem, planes, wt, SingleProverBridge::p85_6);
+                    }, false, ws.opening_tile_rings ? &bus_rows : nullptr);
                 if (published) published->add_rhs(sb_chal, list.rhs, &list);
                 if (make_prefix) prefix.add_rhs(sb_chal, list.rhs, &list);
                 sparse_rhs = list.rhs;
                 ProverHop0BridgeBuf::sort(sparse);
             }
             single->fill(bridge_out);
+            bus_rows.fill(h0, bridge_out);
             bridge_out.replay(sparse);
             for (int rep = 0; rep < 5; ++rep)
                 bridge_out.rhs[rep] = q36_add(bridge_out.rhs[rep], sparse_rhs[rep]);
@@ -1406,12 +1457,8 @@ inline const char *verify_cone_zk(
                                                    coeff_mp, coeff_mq, r_fastbool_col, fb_y_shift,
                                                    proof, sb_chal, s0_r_col, eq_c, eq_r, eq_c64);
             if (prefix) result = result + prefix->contract(sb_chal, s0_r_col, eq_c, eq_r, eq_c64);
-            array<u64, 5> unused{};
-            if (rel) rel->bus.equations(h0, folder, j_seed, sb_chal, unused,
-                [&](int rep, int ring, int elem, u64 wt) {
-                    auto [c, r] = map_active_ring(ring, s0_r_col);
-                    result = result + eq_c[c] * eq_r[r] * eq_c64[rep][elem].scale(wt);
-                });
+            if (rel) result = result + rel->bus.contract(h0, folder, j_seed, sb_chal, s0_r_col,
+                                                        eq_c, eq_r, eq_c64);
             return result;
         },
         r_s1, s1_deg, expected_lib_s1, tr.h, proof);

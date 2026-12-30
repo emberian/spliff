@@ -6,25 +6,80 @@ The Rust prover executes an integer transformer and proves its greedy output IDs
 
 ## Qwen4-35B-A3B full text checkpoint
 
-**Blocked before weight transfer.** The [attempt record](results/qwen4_35b_full.json) contains no inference or proof measurements. The NVIDIA H100 request was rejected. Both NVIDIA A100 options and NVIDIA L4 returned HTTP 503. No session remained active. No checkpoint weight bytes reached the local machine.
+**The Tesla T4 completed inference and the offline commitment. The online proof is missing.** The [public files](results/qwen4_35b_packet/) are a 14,404-byte model commitment and a 272-byte request. The [measurement record](results/qwen4_35b_full.json) includes their SHA-256 hashes, the two decoding runs and the private checks. There is no inference proof, proof size, end-to-end CPU or Wasm verification time, or proof mutation result for this checkpoint.
 
-The metadata check compared all 1,102 text and output tensor names in the [pinned index](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/c93e56b88723044caa5fb44d752795e41f7a0cc8/model.safetensors.index.json) with the Rust layout. It also checked the [configuration](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/c93e56b88723044caa5fb44d752795e41f7a0cc8/config.json) and [Transformers source](https://github.com/huggingface/transformers/blob/312d00aad03056da5ae56c1302b5db594b92e711/src/transformers/models/qwen4_moe/modeling_qwen4_moe.py) by SHA-256. The 29,950,207,672-byte private layout is calculated from dimensions. The CUDA path, tensor shapes inside the shards, memory peaks and generated text remain unverified.
+### English generation
 
-The new driver covers preparation, offline commitment and inference. After building as described below, the first command reads public metadata and Python source only. The second requires a Linux NVIDIA host with CUDA PyTorch, Triton, Tokenizers, NumPy, GPU JAX and space for the private checkpoint. Keep the entire run directory on that host.
+The [pinned text model](https://huggingface.co/Qwen/Qwen4-35B-A3B/tree/c93e56b88723044caa5fb44d752795e41f7a0cc8) used `tokenizer-compat/tokenizer.json` without special tokens. The 48-token prompt was
+
+> The topic is the water cycle. Please finish the last sentence of this short science lesson in plain English. Every day, sunlight warms the oceans and turns some of the water into vapor. As this warm air rises, it cools.
+
+The 16 greedy tokens decode to the following string, including its leading space. The generation limit cuts the next sentence after its first word.
+
+```text
+ The water vapor then turns back into tiny liquid droplets, forming clouds. When
+```
+
+```text
+prompt_ids = [760, 8282, 369, 279, 2919, 10458, 13, 5044, 6052, 279, 1483, 11316, 314, 411, 2716, 7785, 17225, 303, 13983, 6163, 13, 6983, 1834, 11, 37728, 3980, 977, 279, 51393, 321, 10263, 1010, 314, 279, 2919, 1083, 36405, 13, 1577, 411, 7948, 3594, 35937, 11, 424, 1027, 2971, 13]
+generated_ids = [561, 2919, 36405, 1179, 10263, 1142, 1083, 13280, 14058, 6756, 86412, 11, 28115, 28552, 13, 3095]
+```
+
+All 64 positions passed through all 40 layers, including the last output as input. All 16 prefix choices agreed with the 248,320-way argmax at positions 47 through 62 of the full sequence. The first run used the original prompt truncated inside “droplets”. The second prompt ends at a sentence boundary and supplies the saved request.
+
+### Tesla T4 measurements for this request
+
+| Stage | Elapsed | What the timer covers |
+|---|---:|---|
+| Checkpoint preparation | 294.534 s | Six shard workers and 24 parallel range workers, CUDA quantization and file writes |
+| Repeat preparation | 279.051 s | Twelve shard workers and 56 range workers, the current defaults |
+| Offline commitment | 152.281 s | Packed CUDA bit commitments and JAX INT8 outer root, excluding final serialization |
+| Greedy decode | 58.350 s | Sixteen prefix recomputations |
+| Warm 64-position forward | 3,652.540 ms | One active-only call, including streamed experts |
+| Gated forward with checks | 16,773.689 ms | All 256 experts, projection checks and audit counters |
+| Private opening replay | 139.350 s | Recompute the columns on CUDA and the outer root on CPU |
+
+Each preparation read 111,036,131,864 text bytes from 33 shards. Both exceeded the three-minute target. The second run peaked at 5,542,752,256 bytes of process RSS. Its tokenizer and all 1,956 layout files matched the first run byte for byte. The [index](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/c93e56b88723044caa5fb44d752795e41f7a0cc8/model.safetensors.index.json), configuration, tokenizer and [reference source](https://github.com/huggingface/transformers/blob/312d00aad03056da5ae56c1302b5db594b92e711/src/transformers/models/qwen4_moe/modeling_qwen4_moe.py) have pinned digests. All 1,102 tensor names and file sizes matched the layout. The routed matrices and n-gram tables use signed INT4. Other quantized weights use INT8. Row scales, convolution, norms, nonlinearities, attention and recurrent state use FP32. The T4 path keeps the n-gram tables on the host and transfers uncached routed matrices as needed. It uses CUDA INT8 products with INT32 sums. Peak process RSS was 2,588,729,344 bytes during the original preparation and 10,983,829,504 bytes during inference. Peak allocated tensor memory on CUDA was 11,081,863,680 bytes.
+
+The active and gated runs agreed bit for bit on router probabilities and IDs, selected inputs and products, layer stream states and every logit. All unselected inputs and products were zero. Each active token selects eight distinct experts. Counts are over the 64 real positions.
+
+| Quantity | Skipped | Total | Skipped fraction |
+|---|---:|---:|---:|
+| Expert blocks | 634,880 | 655,360 | 96.875% |
+| Routed input rings grouped by expert | 91,422,720 | 94,371,840 | 96.875% |
+| Routed input rings with separate ranks | 752,025,600 | 754,974,720 | 99.609375% |
+| Grouped routed and dense INT8 projection inputs | 91,424,799 | 98,742,784 | 92.58884072% |
+
+Gate and up count separately. Dense rings use four bit planes across 64 token lanes. The last row includes 2,079 zero rings among 4,370,944 dense rings. A total skip fraction for the proof trace would require the remaining nonlinear and auxiliary planes.
+
+### What was checked
+
+* `qwen4-commit` streamed the full 29,950,207,672-byte private layout through 14,282 blinded bit columns and an outer root. `qwen4-check-opening` compared every recomputed column to its saved private opening and reproduced the root with the host kernel. This check requires the weights and private blinders.
+* The gated run checked 21,125 matrices with 18 signed INT8 projection rows each. `qwen4-check-choices` evaluated 5,998,064 positive-cone equations on the 2,560 router rows and 16 greedy rows. It uses ordered keys for finite FP32 scores, strict rank ordering, one-hot selections, nonnegative margins and lower-ID tie breaking. These checks use local values and have no public transcript tying the scores or products to the root.
+* The public CPU and Wasm components check the model header, canonical residues and request encoding. They also implement the base-field contraction for a 64 KiB repeated Bin1 matrix. The Node component test compares it with a direct BigInt implementation. Its timer measures **one contraction only**.
+
+The shared prover's bitness table uses one 48-byte pair per 16 bits. The weights alone would need at least 718,804,984,128 bytes for that table, before activations or padding. A full proof still needs a streamed reduction and constraints linking the quantized weight layout, row scaling, recurrent and indexed attention, PLE, hyper-connections, MoE and final scores. The generic circuit's width limit is 512. It cannot verify the `Q4TEXT01` graph. The 100–108 KB proof, sub-8 ms verification and security targets remain unestablished.
+
+### Reproduce the available checks
+
+Run the following from this directory. Keep the build directory outside the checkout.
+
+```sh
+export CARGO_TARGET_DIR="$(mktemp -d)"
+cargo test --release --locked
+RUSTFLAGS="-C target-feature=+simd128" cargo build --release --locked --lib --target wasm32-unknown-unknown
+node bench_qwen4_wasm.mjs results/qwen4_35b_packet --components
+```
+
+Build the native executable as described below. The metadata check can run without a GPU. The private run requires Linux, CUDA PyTorch, CuPy, Triton, NumPy, Tokenizers and GPU JAX. Keep the private directory on the accelerator host.
 
 ```sh
 python -B bench/qwen4_run.py --bin "$bin" --metadata-only
-python -B bench/qwen4_run.py --bin "$bin" --private-run-dir "$work/qwen4"
+python -B bench/qwen4_run.py --bin "$bin" --private-run-dir "$work/qwen4" --packed
+python -B tests/test_packed_commit.py
 ```
 
-* `bench/qwen4_checkpoint.py` checks for Linux and CUDA before shard access. It reads headers and contiguous text ranges in windows up to 64 MiB. It excludes vision and multi-token prediction weights. Routed matrices and the 128 n-gram shards use signed INT4, other projection weights and token embeddings use INT8. Each output row retains its FP32 scale.
-* `qwen4-commit` streams these files, scales, normalization vectors, convolution filters and lookup constants through the rank-seven bit commitment and outer root. The model header `Q4TEXT01` includes a digest of the revision and ordered file layout. The private file contains the column blinds and root opening. The offline command requires both commitment kernels on a GPU.
-* `bench/qwen4_forward.py` takes the first 48 tokens of the science prompt in `PROMPT` using `tokenizer-compat/tokenizer.json`. It requests 16 greedy outputs, checks each against the 248,320-way argmax and evaluates the final token as input too. The forward timer covers one warm 64-position call. Decoding by recomputing prefixes has a separate timer. The graph uses four streams, the n-gram module in the second layer, 30 recurrent and 10 indexed attention blocks, 40 routed and shared expert blocks, and the final normalized mixer. Weight projections use signed INT8 inputs and INT32 sums. Scales, nonlinearities, depthwise convolution, attention and recurrent state use FP32.
-* The driver compares selected expert products, routing IDs, stream states and logits bit for bit. It checks deselected products and counts zero rings in the gated inputs. The 655,360 possible blocks and 634,880 unselected blocks (96.875%) follow from the shape. Measured skip rates require a successful run. The independent 18-row projection checks do not bind the computations to the offline root.
-
-**Proof gap.** The shared online circuit lacks these operators and scaled arithmetic. Its current model width limit is 512. The Wasm verifier accepts only its two built-in shapes and requires fewer than 2³¹ packed bits. The routed weights alone occupy 128,849,018,880 bits at INT4. The current verifiers reject the new model header. The driver does not emit a proof. No CPU or Wasm acceptance, tampering result, latency target or security level has been established for this checkpoint.
-
-## Tesla T4 measurements
+## Synthetic Tesla T4 proof measurements
 
 The host had two Intel Xeon vCPUs at 2.00 GHz and 12 GiB RAM. JAX 0.11.1 used one Tesla T4 with 15 GiB VRAM. Each case used seeded synthetic INT4 weights, a 61-token prompt and four greedy outputs. The checkpoint names identify routing shapes. The [pretrained layer measurements](#pretrained-layers) use actual checkpoint tensors separately.
 
@@ -120,7 +175,7 @@ To use the service outside the driver, start `python -B -m sgl_jax_prove.kernel_
 
 These runs range-read one public layer per checkpoint on the GPU host. Each layer includes the router, shared gate/up/down and stacked routed gate/up/down tensors. Quantization maps the largest absolute value per output row to 7. The inputs are seeded random INT8, and the two integer execution modes agreed exactly. The commitment sample uses random key limbs and checks a subset against schoolbook convolution.
 
-The full Qwen checkpoints use different attention, routing and normalization graphs and larger hidden widths than this circuit supports. These timings measure real-weight kernels only. No checkpoint token generation or full checkpoint proof is claimed. The Maverick repository required authorization and returned HTTP 401.
+The full Qwen checkpoints use different attention, routing and normalization graphs and larger hidden widths than this circuit supports. These layer timings measure real-weight kernels only. The [40-layer run](#qwen4-35b-a3b-full-text-checkpoint) reports token generation separately. The Maverick repository required authorization and returned HTTP 401.
 
 ```sh
 # Run on the accelerator host

@@ -67,7 +67,7 @@ static void checkTrace(const Fixture &fixture) {
         sweep_ms[sweep] = ms() - start;
     }
     trace.finish();
-    require(trace.generations == 1, "trace generations");
+    require(trace.generations == 5, "trace sweeps");
     printf("PASS trace %s rows=%d blocks=%d trace_generations=%d trace_ms=%.3f "
            "sweep_ms=%.0f,%.0f,%.0f,%.0f trace_scratch_bytes=0 peak_MiB=%.3f\n",
            wb.name.c_str(), fixture.dag.n, rel.shape.B_blks, trace.generations, trace.generation_ms,
@@ -108,9 +108,8 @@ static void checkShapes() {
     }
 }
 
-// The prover holds the digits of the first opening table in memory for the
-// whole proof. Refuse a profile that needs more than the limit, which
-// PQ_RAM_LIMIT_GIB changes.
+// This limit covers the resident first opening witness, including compact
+// C and Z. The trace and the sumcheck workspaces are budgeted separately.
 static void requireMemoryBudget(const spliff::StreamedRelation &rel) {
     const char *text = getenv("PQ_RAM_LIMIT_GIB");
     double limit = text ? atof(text) : 8.0;
@@ -128,7 +127,7 @@ static void prove(const WorkloadBatch &batch, const CompiledDag &dag, const stri
     bool metal = !batch.hash_test && !getenv("SPLIFF_CPU");
     if (metal)
         spliff::metal_ctx().init("../../prover/libspliff/kernels.metal");
-    bands::Reader trace(batch, dag, metal);
+    bands::Reader trace(batch, dag);
     // The public transpose starts after the last Stage 1 sweep. Drop
     // both banks before allocating the reverse tape and opening tables.
     auto transpose = std::move(rel.transpose);
@@ -140,7 +139,7 @@ static void prove(const WorkloadBatch &batch, const CompiledDag &dag, const stri
     spliff::StageTimings tm{};
     auto proof = spliff::prove_streamed_zk(ws, std::ref(trace), &tm).serialize();
     trace.finish();
-    require(trace.generations == 1, "trace generations");
+    require(trace.generations == 7, "trace sweeps");
     printf("trace_ms=%.3f packed_bytes=%zu trace_scratch_bytes=0 commit_ms=%.3f proj_ms=%.3f "
            "gram_ms=%.3f fold_ms=%.3f sumcheck_ms=%.3f tie_ms=%.3f outer_cap_ms=%.3f\n",
            trace.generation_ms, trace.bytes(batch), tm.commit_ms, tm.proj_ms, tm.gram_ms,

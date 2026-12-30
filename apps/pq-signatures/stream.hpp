@@ -91,30 +91,36 @@ inline void packInputs(const vector<vector<u8>> &src, int first, int count, vect
             dst[j][i / 32] |= u32(src[first + i][j]) << (i % 32);
 }
 
-// The library samples J after the last commitment, and alpha after Y
-// and G. Preserve both packed sides across those transcript barriers.
-// Alternate banks let Stage 1 consume completed blocks while the workers
-// fill the next ones. No callback can restart a circuit.
+// The challenges after C and after (Y,G) force revisits. A side has
+// two slots, independent of trace height. A producer may already have
+// written the start of block b+1 when it publishes b (eleven lanes).
+// It cannot touch b+2 until the consumer has copied b.
 class Reader {
     const WorkloadBatch &batch;
     const CompiledDag &dag;
     const int blocks, tasks;
     const size_t blockWords;
-    Shared<u32> banks[2][2];
-    vector<int> ready;
-    std::thread driver;
-    std::mutex mutex;
-    std::condition_variable wake;
-    std::exception_ptr error;
-    bool done = false;
+    struct Pass {
+        vector<u32> storage;
+        vector<std::thread> workers;
+        std::mutex mutex;
+        std::condition_variable ready, released;
+        std::exception_ptr error;
+        int current = 0, published = 0;
+        bool drain = false;
+    } pass[2];
+    bool closed = false;
 
     u32 *block(bool v, int b) {
-        return banks[v][b & 1].p + size_t(b / 2) * blockWords;
+        return pass[v].storage.data() + (b & 1) * blockWords;
     }
     void publish(bool v, int b) {
-        std::lock_guard lock(mutex);
-        if (++ready[2 * b + v] == tasks)
-            wake.notify_one();
+        auto &p = pass[v];
+        std::unique_lock lock(p.mutex);
+        if (p.drain) return;
+        CHECK(p.current == b);
+        if (++p.published == tasks) p.ready.notify_one();
+        p.released.wait(lock, [&] { return p.drain || p.current > b; });
     }
 
     struct Rows {
@@ -178,20 +184,19 @@ class Reader {
             }
         }
     };
-    struct Sink {
-        Rows w, v;
+    template <bool V> struct Sink {
+        Rows rows;
         const Slice *pub_in, *priv_in;
         int pub_idx = 0, priv_idx = 0;
         Slice bad_mask{};
         Sink(Reader &r, int first, int count, const Slice *pub, const Slice *priv)
-            : w{r, first, count, r.batch.lanes_per_col, false, 0, {}},
-              v{r, first, count, r.batch.lanes_per_col, true, 0, {}},
+            : rows{r, first, count, r.batch.lanes_per_col, V, 0, {}},
               pub_in(pub), priv_in(priv) {}
-        void pushV(Slice x) { v.push(x); }
-        void pushWV(Slice x, Slice y) { w.push(x); v.push(y); }
+        void pushV(Slice x) { if constexpr (V) rows.push(x); }
+        void pushWV(Slice x, Slice y) { rows.push(V ? y : x); }
     };
 
-    void produce(int task) {
+    template <bool V> void produce(int task) {
         const int L = batch.lanes_per_col, cols = 128 / L;
         int first = task * cols, count = std::min(cols, batch.cfg.K - first);
         vector<Slice> pub(dag.pub_bits), priv(dag.priv_bits);
@@ -216,70 +221,91 @@ class Reader {
                 priv[j] = vreinterpretq_u32_u64(x);
             }
         }
-        BitSliced<Sink> runner(*this, first, count, pub.data(), priv.data());
+        BitSliced<Sink<V>> runner(*this, first, count, pub.data(), priv.data());
         runSegment(runner, batch);
-        runner.w.finish(dag.nw);
-        runner.v.finish(dag.n);
+        runner.rows.finish(V ? dag.n : dag.nw);
         require(!vmaxvq_u32(runner.bad_mask & active), "unsatisfied signature constraints");
     }
-    void run() {
-        double start = ms();
-        par(tasks, [&](int task) {
-            try {
-                produce(task);
-            } catch (...) {
-                std::lock_guard lock(mutex);
-                error = std::current_exception();
-                wake.notify_all();
-            }
-        });
-        std::lock_guard lock(mutex);
-        generation_ms = ms() - start;
-        done = true;
-        wake.notify_all();
+    void join(Pass &p) {
+        {
+            std::lock_guard lock(p.mutex);
+            p.drain = true;
+            p.released.notify_all();
+        }
+        for (auto &thread : p.workers) thread.join();
+        p.workers.clear();
+    }
+    void start(bool v) {
+        auto &p = pass[v];
+        p.storage.resize(2 * blockWords);
+        p.current = p.published = 0;
+        p.drain = false;
+        ++generations;
+        // Every vector must reach publish before the consumer can advance.
+        // A bounded dispatch pool could block with jobs still queued.
+        for (int task = 0; task < tasks; ++task)
+            p.workers.emplace_back([this, v, task, &p] {
+                try {
+                    if (v) produce<true>(task);
+                    else produce<false>(task);
+                } catch (...) {
+                    std::lock_guard lock(p.mutex);
+                    p.error = std::current_exception();
+                    p.ready.notify_one();
+                }
+            });
+    }
+    void take(bool v, int b, u32 *dst) {
+        auto &p = pass[v];
+        std::unique_lock lock(p.mutex);
+        p.ready.wait(lock, [&] { return p.error || p.published == tasks; });
+        if (p.error) std::rethrow_exception(p.error);
+        CHECK(p.current == b);
+        if (dst) memcpy(dst, block(v, b), blockWords * sizeof(u32));
+        p.published = 0;
+        ++p.current;
+        p.released.notify_all();
     }
 
   public:
     int generations = 0;
+    // Time the consumer spends servicing reads, excluding overlapped work.
     double generation_ms = 0;
-    static size_t bytes(const WorkloadBatch &b) { return size_t(b.cfg.K) * b.m / 4; }
-    Reader(const WorkloadBatch &b, const CompiledDag &d, bool metal = false)
+    static size_t bytes(const WorkloadBatch &b) { return size_t(4) * b.cfg.K * words * sizeof(u32); }
+    Reader(const WorkloadBatch &b, const CompiledDag &d)
         : batch(b), dag(d), blocks(b.m / BLOCK_BITS), tasks((b.cfg.K - 1) / (128 / b.lanes_per_col) + 1),
-          blockWords(size_t(b.cfg.K) * words), ready(2 * blocks) {
-        for (auto &side : banks)
-            for (int i = 0; i < 2; ++i)
-                side[i].alloc(size_t((blocks + 1 - i) / 2) * blockWords, metal);
-        // Start early so public key setup and digit allocation overlap generation.
-        driver = std::thread(&Reader::run, this);
-        ++generations;
-    }
+          blockWords(size_t(b.cfg.K) * words) {}
     Reader(const Reader &) = delete;
-    ~Reader() {
-        if (driver.joinable())
-            driver.join();
-    }
+    ~Reader() { for (auto &p : pass) join(p); }
     void finish() {
-        if (driver.joinable())
-            driver.join();
-        if (error)
-            std::rethrow_exception(error);
+        if (!generations) start(false);
+        for (auto &p : pass) {
+            join(p);
+            if (p.error) std::rethrow_exception(p.error);
+        }
+        closed = true;
     }
     void release() {
         finish();
-        for (auto &side : banks)
-            for (auto &bank : side)
-                bank = {};
+        for (auto &p : pass) vector<u32>().swap(p.storage);
     }
     void operator()(bool v, int b, std::span<u32> dst) {
         CHECK(b >= 0 && b < blocks && dst.size() == blockWords);
-        std::unique_lock lock(mutex);
-        require(banks[v][b & 1].p != nullptr, "trace read after the adjoint");
-        wake.wait(lock, [&] { return ready[2 * b + v] == tasks || error || done; });
-        if (error)
-            std::rethrow_exception(error);
-        require(ready[2 * b + v] == tasks, "incomplete trace");
-        lock.unlock();
-        memcpy(dst.data(), block(v, b), dst.size_bytes());
+        require(!closed, "trace read after the adjoint");
+        double start_ms = ms();
+        auto &p = pass[v];
+        if (!p.workers.empty() && b < p.current) {
+            join(p);
+            if (p.error) std::rethrow_exception(p.error);
+        }
+        if (p.workers.empty()) start(v);
+        while (p.current < b) take(v, p.current, nullptr);
+        take(v, b, dst.data());
+        if (b + 1 == blocks) {
+            join(p);
+            if (p.error) std::rethrow_exception(p.error);
+        }
+        generation_ms += ms() - start_ms;
     }
 };
 } // namespace bands

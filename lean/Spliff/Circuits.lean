@@ -972,7 +972,7 @@ def Pinned (run : Word × Machine s) (w : Vec) (out expected : Nat → Bool) (si
   (∀ i, i < s.slots → w i = witnessOfDag run.2.dag s.sample i) ∧
   (∀ j, j < size → out j = expected j)
 
-private theorem kat_iff_pinned {expected : Array Nat} {width : Nat}
+theorem kat_iff_pinned {expected : Array Nat} {width : Nat}
     (cert : Certificate run bits) (bound : s.ties ≤ s.slots) (key : String) (ok : Agrees run s.sample expected width)
     (w : Vec) (out : Nat → Bool) :
     evalCone (ConeDesc.ofMachine key run.2) s.sample out w = true ↔

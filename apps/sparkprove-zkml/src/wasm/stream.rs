@@ -89,7 +89,7 @@ pub fn expand(id: usize, rank: usize, first: usize, end: usize, mut emit: impl F
             while j < 64 {
                 for v in aes.block(ctr, k as u32) {
                     let x = v & ((1 << 36) - 1);
-                    if x < super::cap::Q {
+                    if x < super::q36::Q {
                         slot[j % 8] = x;
                         j += 1;
                         if j % 8 == 0 {

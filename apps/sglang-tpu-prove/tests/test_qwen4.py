@@ -1,7 +1,11 @@
 """Weight-free checks for Qwen4 range planning, arithmetic and routing."""
 
+from concurrent.futures import ThreadPoolExecutor
+import json
 from pathlib import Path
+import struct
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -32,6 +36,26 @@ class Checkpoint(unittest.TestCase):
         header["one"]["data_offsets"] = [0, 5]
         with self.assertRaises(ValueError):
             list(ckpt.plan(header, ["one"]))
+
+    def test_shard_windows_in_file_order(self):
+        tensor = ckpt.BASE + "norm.weight"
+        info = dict(shape=[5, 1, 2], dtype="F32", data_offsets=[0, 40])
+        header = json.dumps({tensor: info}).encode()
+        inputs = struct.pack("<Q", len(header)) + header + struct.pack("<10f", *range(10))
+
+        def fetch(_, start, end):
+            return bytearray(inputs[start:end])
+
+        with tempfile.TemporaryDirectory() as temp, ThreadPoolExecutor(3) as pool:
+            root = Path(temp)
+            with patch.object(ckpt, "WINDOW", 16), patch.object(ckpt, "read_range", fetch), \
+                    patch.object(torch.Tensor, "cuda", lambda x: x):
+                length, manifest = ckpt.fetch_shard(root, "fixture", [tensor], pool)
+            self.assertEqual(length, 40)
+            self.assertEqual(manifest["norm.weight"]["bits"], 8)
+            q, scale = ckpt.quantize(torch.arange(10).view(-1, 2).float(), 8)
+            self.assertEqual((root / "norm.weight").read_bytes(), q.numpy().tobytes())
+            self.assertEqual((root / "norm.weight.scale").read_bytes(), scale.numpy().tobytes())
 
     def test_signed_nibbles(self):
         data = torch.arange(-128, 128).to(torch.int8)
@@ -86,6 +110,27 @@ class Graph(unittest.TestCase):
         prefix = [z[:48] for z in (q, k, v, rates, 1 - rates)]
         self.assertTrue(torch.equal(out[:48], fw.delta_rule(*prefix)))
         self.assertTrue(torch.isfinite(out).all())
+
+    def test_dense_input_planes(self):
+        q = torch.full((64, 4), -128, dtype=torch.int8)
+        self.assertEqual(fw.dense_input_rings(q), (8, 8))
+        q[-1] = torch.tensor([-127, -112, -111, 0], dtype=torch.int8)
+        self.assertEqual(fw.dense_input_rings(q), (8, 3))
+        with self.assertRaises(ValueError):
+            fw.dense_input_rings(q[:32])
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_group_padding(self):
+        from qwen4_experts import _turing_mm
+        sizes = [0, 1, 16, 17, 31, 32, 33, 63, 64, 0, 2, 3, 4, 5, 6, 7, 1]
+        offsets = torch.tensor([0] + sizes).cumsum(0)
+        x = torch.randint(-128, 128, (sum(sizes), 64), dtype=torch.int8)
+        weights = torch.randint(-128, 128, (len(sizes), 64, 32), dtype=torch.int8)
+        out = torch.empty((len(x), 64), dtype=torch.int32, device="cuda")
+        actual = _turing_mm(x.cuda(), weights.cuda(), offsets.cuda(), out)
+        expected = torch.cat([a.int() @ fw.unpack(w).int().T
+                              for a, w in zip(x.split(sizes), weights)])
+        self.assertTrue(torch.equal(actual.cpu(), expected))
 
     def test_selector_layout(self):
         tokens = torch.arange(64)

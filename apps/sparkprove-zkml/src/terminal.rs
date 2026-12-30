@@ -29,6 +29,7 @@ extern "C" {
         target: *const F,
         count: usize,
         len: usize,
+        folded: usize,
         bytes: *mut u8,
         size: usize,
     ) -> usize;
@@ -117,10 +118,17 @@ impl Deferred {
 }
 pub fn open(tr: &mut Tape, carry: Carry) -> Check<()> {
     let n = carry.len;
+    let folded = carry.folded_len();
+    let prefix = n - 2 * folded;
+    let digits = 3 * prefix + 5 * folded;
     bind_ranked(tr, FINAL_IMAGE / 64, |out| {
-        out.reserve(n * 3 + BLIND);
-        for &x in &carry.raw {
+        out.reserve(digits + BLIND);
+        let (roots, z) = carry.raw.split_at(prefix);
+        for &x in roots {
             put::<3>(out, x);
+        }
+        for x in z.chunks_exact(2) {
+            put::<5>(out, x[0] + (x[1] << 16));
         }
     })?;
     let form = carry.equations(tr, n);
@@ -129,23 +137,33 @@ pub fn open(tr: &mut Tape, carry: Carry) -> Check<()> {
         form.check(&carry.raw);
     }
     tr.profile("bridge");
-    let seed = tr.seed("R36 split fold and opening v3");
+    let seed = tr.seed("R36 split fold and opening v4");
     let mut state = std::mem::take(&mut tr.deferred);
     assert_eq!((state.images.len() - FINAL_IMAGE) % IMAGE, 0);
     let count = (state.images.len() - FINAL_IMAGE) / IMAGE;
     #[cfg(not(target_arch = "wasm32"))]
     if std::env::var_os("CONE_PROFILE").is_some() {
-        eprintln!("bridge_roots={count} final_digits={n}");
+        eprintln!("bridge_roots={count} final_digits={n} folded_coeffs={folded}");
     }
     assert_eq!(state.weights.len(), count * C);
     assert_eq!(form.t.len(), n);
     if tr.is_proving() {
-        assert_eq!(state.digits.len(), count * (10 * C + BLIND) + 3 * n + BLIND);
+        assert_eq!(
+            state.digits.len(),
+            count * (10 * C + BLIND) + digits + BLIND
+        );
     }
     for x in &mut state.weights {
         *x = -*x;
     }
-    state.weights.extend(form.t);
+    // The two weights for z are (w, 65536*w). Its five base-85
+    // digits use the first weight and reconstruct exactly the same term.
+    let (roots, z) = form.t.split_at(prefix);
+    state.weights.extend_from_slice(roots);
+    state.weights.extend(z.chunks_exact(2).map(|x| {
+        debug_assert_eq!(x[1], x[0].scale(crate::outer::RADIX));
+        x[0]
+    }));
     let target = form.v - state.known;
     let start = tr.offset();
     if tr.is_proving() {
@@ -153,7 +171,16 @@ pub fn open(tr: &mut Tape, carry: Carry) -> Check<()> {
     }
     let tail = &mut tr.bytes[start..];
     #[cfg(target_arch = "wasm32")]
-    let used = crate::cap::verify(&seed, &state.images, &state.weights, target, count, n, tail)?;
+    let used = crate::cap::verify(
+        &seed,
+        &state.images,
+        &state.weights,
+        target,
+        count,
+        n,
+        folded,
+        tail,
+    )?;
     #[cfg(not(target_arch = "wasm32"))]
     let used = unsafe {
         spark_open(
@@ -166,6 +193,7 @@ pub fn open(tr: &mut Tape, carry: Carry) -> Check<()> {
             &target,
             count,
             n,
+            folded,
             tail.as_mut_ptr(),
             tail.len(),
         )
@@ -183,6 +211,19 @@ fn balanced_planes() {
         put::<3>(&mut x, v);
         assert!(x.iter().all(|i| i.abs() <= 42));
         assert_eq!(x.iter().rev().fold(0, |a, &d| a * 85 + d as i64), v);
+    }
+}
+
+#[test]
+fn compact_folded_planes() {
+    for lo in [-32768i64, -1, 0, 32767] {
+        for hi in [-32768i64, -1, 0, 32767] {
+            let v = lo + (hi << 16);
+            let mut x = vec![];
+            put::<5>(&mut x, v);
+            assert!(x.iter().all(|i| i.abs() <= 42));
+            assert_eq!(x.iter().rev().fold(0, |a, &d| a * 85 + d as i64), v);
+        }
     }
 }
 

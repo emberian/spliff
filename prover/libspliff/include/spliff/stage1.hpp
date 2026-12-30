@@ -154,14 +154,17 @@ struct SharedBlockB4Key {
     NTT256 ntt[2] = {NTT256(P_B4[0]), NTT256(P_B4[1])};
     vector<u32> freq;          // [2 * RINGS_BLK * row_elems] (data key A_blk)
     vector<u32> blind_freq;    // [2 * blind_rings * row_elems] (rectangular `rank x (2*rank)` MLWE key A_blind!)
+    // Streamed rank-seven Metal batches use contiguous frequency rows.
+    // The other clients (including legacy GPU dispatch) use octants.
+    bool column_kernel;
     SharedBuf<Shoup31> tw;     // [512]
     SharedBuf<u32> compressed; // [2 * RINGS_BLK * row_elems]
     SharedBuf<u32> lut;        // [2 * 32 * 1024]
 
-    SharedBlockB4Key(int module_rank, bool use_metal = false)
+    SharedBlockB4Key(int module_rank, bool use_metal = false, bool columns = false)
         : rank(module_rank), blind_rings(2 * module_rank), row_elems(256 * module_rank), cw(512 * module_rank),
           freq(size_t(2 * RINGS_BLK) * row_elems), blind_freq(size_t(2 * 2 * module_rank) * row_elems),
-          tw(512, use_metal), compressed(size_t(2 * RINGS_BLK) * row_elems, use_metal),
+          column_kernel(columns), tw(512, use_metal), compressed(size_t(2 * RINGS_BLK) * row_elems, use_metal),
           lut(2 * 32 * 1024, use_metal) {
         SPLIFF_CHECK(rank == 7 || rank == 8);
         for (int i = 0; i < 2; ++i) {
@@ -202,6 +205,7 @@ struct SharedBlockB4Key {
                 for (int f = 0; f < 256; ++f) {
                     size_t ix = ((size_t(i * 32 + f / 8) * RINGS_BLK + r) * (8 * rank)) +
                                 (f % 8) * rank + j;
+                    if (column_kernel) ix = size_t(k) * row_elems + j * 256 + f;
                     compressed[ix] = make_shoup31(x[f], p).s;
                 }
             }
@@ -240,6 +244,21 @@ struct SharedBlockB4Key {
         id<MTLCommandBuffer> cb = [ctx.queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         uint32_t cfg[4] = {RINGS_BLK, u32(tot_cols), u32(rank), 0};
+
+        if (column_kernel) {
+            [enc setComputePipelineState:ctx.pipeline("b4_column")];
+            [enc setBuffer:w_bits.mtl offset:0 atIndex:0];
+            [enc setBuffer:compressed.mtl offset:0 atIndex:1];
+            [enc setBuffer:lut.mtl offset:0 atIndex:2];
+            [enc setBuffer:tw.mtl offset:0 atIndex:3];
+            [enc setBuffer:c_out.mtl offset:0 atIndex:4];
+            [enc setBytes:cfg length:sizeof(cfg) atIndex:10];
+            [enc dispatchThreadgroups:MTLSizeMake(tot_cols, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc endEncoding];
+            [cb commit];
+            return cb;
+        }
 
         auto p_swz = ctx.pipeline("swizzle_blk");
         [enc setComputePipelineState:p_swz];
@@ -333,8 +352,10 @@ struct SharedBlockB4Key {
                 Shoup31 a[8][8];
                 for (int j = 0; j < 8; ++j)
                     for (int h = 0; h < rank; ++h) {
-                        u32 s = compressed[((size_t(i * 32 + f) * RINGS_BLK + b) * (8 * rank)) +
-                                           rank * j + h];
+                        size_t ix = column_kernel
+                            ? ((size_t(i) * RINGS_BLK + b) * rank + h) * 256 + f * 8 + j
+                            : ((size_t(i * 32 + f) * RINGS_BLK + b) * (8 * rank)) + rank * j + h;
+                        u32 s = compressed[ix];
                         a[j][h] = {u32((u64(s) * mod) >> 32) + u32(s != 0), s};
                     }
                 V v[8];
@@ -608,14 +629,14 @@ inline id<MTLCommandBuffer> compute_gram_async(SharedBuf<u32> &v_bits, int m_pad
     auto &ctx = metal_ctx();
     id<MTLCommandBuffer> cb = [ctx.queue commandBuffer];
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-    uint32_t cfg[4] = {u32(m_padded / 128), 12u, u32(K), 0};
+    uint32_t cfg[4] = {u32(m_padded / 128), u32(std::clamp(m_padded / 16384, 1, 12)), u32(K), 0};
     auto p_gram = ctx.pipeline("gram_popcnt");
     [enc setComputePipelineState:p_gram];
     [enc setBuffer:v_bits.mtl offset:0 atIndex:0];
     [enc setBuffer:g_out.mtl offset:0 atIndex:1];
     [enc setBytes:cfg length:16 atIndex:10];
     int tiles = (K / 8) * (K / 8 + 1) / 2;
-    [enc dispatchThreadgroups:MTLSizeMake(tiles, 12, 1)
+    [enc dispatchThreadgroups:MTLSizeMake(tiles, cfg[1], 1)
         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     [enc endEncoding];
     [cb commit];
@@ -657,6 +678,47 @@ inline void compute_gram(SharedBuf<u32> &v_bits, int m_padded, int K, SharedBuf<
     });
     finalize_gram_symmetric(K, g_out);
 }
+
+#ifdef SPLIFF_ENABLE_METAL
+// A_ma and A_md already mix each row of alpha with the two leaf
+// challenges. Tabulate their subset sums once for each eight columns
+// so that a V sweep never has to store or reread T integers per row.
+struct PackedLeaf {
+    int groups;
+    SharedBuf<PairFp3> table;
+
+    PackedLeaf(std::span<const Fp3> a, std::span<const Fp3> d, Fp3 gamma)
+        : groups(int(a.size() / 8)), table(size_t(groups) * 256, true) {
+        SPLIFF_CHECK(a.size() == d.size() && groups > 0 && a.size() == size_t(groups) * 8);
+        for (int g = 0; g < groups; ++g) {
+            auto lut = table.p + g * 256;
+            lut[0] = {Fp3::zero(), g == 0 ? Fp3::zero() - gamma : Fp3::zero()};
+            for (unsigned k = 1; k < 256; ++k) {
+                int i = 8 * g + std::countr_zero(k);
+                lut[k] = lut[k & (k - 1)] + PairFp3{a[i], d[i]};
+            }
+        }
+    }
+
+    void contract(SharedBuf<u32> &v, SharedBuf<PairFp3> &out) const {
+        SPLIFF_CHECK(out.n % 256 == 0 && v.n == out.n / 32 * groups * 8);
+        auto &ctx = metal_ctx();
+        id<MTLCommandBuffer> cb = [ctx.queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        u32 cfg[4] = {u32(out.n / 32), u32(groups), 0, 0};
+        [enc setComputePipelineState:ctx.pipeline("leaf_from_bits")];
+        [enc setBuffer:v.mtl offset:0 atIndex:0];
+        [enc setBuffer:table.mtl offset:0 atIndex:1];
+        [enc setBuffer:out.mtl offset:0 atIndex:2];
+        [enc setBytes:cfg length:16 atIndex:10];
+        [enc dispatchThreadgroups:MTLSizeMake(out.n / 256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        SPLIFF_CHECK(cb.status == MTLCommandBufferStatusCompleted);
+    }
+};
+#endif
 
 struct Int8Folder {
     int K = 256, T = 18, m_padded = 0;

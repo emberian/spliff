@@ -204,7 +204,7 @@ inline spliff::StreamedRelation relation(const WorkloadBatch &wb, const Compiled
                                          pub = pub + cols[a] * sum;
                                      }
                                      return pub;
-                                 });
+                                 }, spliff::StreamedRelation::V8::SharedRows);
     rel.descriptor.row_l1_squared_sum = norms.sum_squares;
     int first = 0;
     for (auto links : {&wb.active_even_links, &wb.active_odd_links}) {

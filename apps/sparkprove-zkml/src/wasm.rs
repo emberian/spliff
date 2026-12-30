@@ -10,12 +10,18 @@ mod field;
 mod freivalds_zk;
 #[path = "../../sglang-tpu-prove/src/kernels_portable.rs"]
 mod kernels;
+#[path = "wasm/limbs.rs"]
+mod limbs;
 mod metal;
 mod moe_transformer;
 mod ntt;
 mod outer;
+#[path = "wasm/poly.rs"]
+mod poly;
 mod positive_cone;
 mod protocol;
+#[path = "wasm/q36.rs"]
+mod q36;
 #[path = "wasm/simd.rs"]
 mod simd;
 #[path = "wasm/stream.rs"]
@@ -38,7 +44,7 @@ thread_local! {
 fn cached_matrix(seed: [u8; 32], len: usize, expand: fn(&[u8; 32], usize) -> Vec<u64>) -> Matrix {
     MATRICES.with_borrow_mut(|m| {
         m.entry(seed)
-            .or_insert_with(|| Arc::new(expand(&seed, len)))
+            .or_insert_with(|| Arc::new(simd::pack(expand(&seed, len))))
             .clone()
     })
 }
@@ -104,18 +110,20 @@ impl Verifier {
             + root("column evaluations", k * D * 12)
             + 2 * (h + BLIND);
         let mut count = 3;
-        for hop in 2..=5 {
+        let mut folded = h + BLIND;
+        for hop in 2..=4 {
             if hop == 4 && !outer::extra_folds(len) {
                 break;
             }
             count += 2;
             let (key, label, h, k) = outer::hop_shape(len, hop);
-            Key::verifier(key, h + BLIND);
+            folded = h + BLIND;
+            Key::verifier(key, folded);
             len = root(label, linear(4 * C * k, k * h))
                 + root("column evaluations", k * D * 12)
                 + 2 * (h + BLIND);
         }
-        cap::prepare(count, len)?;
+        cap::prepare(count, len, folded)?;
         self.graphs.retain(|&t, _| matches!(t, 8 | 64));
         self.graphs.insert(n, c);
         Ok(())

@@ -1,5 +1,6 @@
 #pragma once
 #include "libspliff.hpp"
+#include <optional>
 
 namespace spliff {
 
@@ -270,18 +271,20 @@ inline void pack_v4_full_carries_prover(
     SPLIFF_CHECK(K % 64 == 0);
     par_for(B * K / 64, [&](int tile) {
         i64 dc[N_EQS][5 * 64];
+        vector<i8> c_buf;
         for (int i = 0; i < 64; ++i) {
             int c_blk_ring0 = (tile * 64 + i) * cw64 * 5;
+            auto image = planar_range(w0_planar, c_blk_ring0, cw64 * 5, c_buf);
             for (int eq = 0; eq < N_EQS; ++eq) {
                 int pi = eq & 1;
                 int cg0 = (pi * row_elems) / 64;
                 const auto *cw_w = v4_rlc.cw_w[eq].data();
                 i64 s_l[5] = {};
                 for (int cg = 0; cg < n_cg; ++cg) {
-                    int r0 = c_blk_ring0 + (cg0 + cg) * 5;
+                    int r0 = (cg0 + cg) * 5;
                     const auto *w64 = cw_w + cg * 64;
                     for (int l = 0; l < 5; ++l) {
-                        const i8 *cp = &w0_planar[size_t(r0 + l) * 64];
+                        const i8 *cp = image + size_t(r0 + l) * 64;
                         i64 acc = 0;
                         for (int e = 0; e < 64; ++e)
                             acc += i64(w64[e]) * i64(cp[e]);
@@ -305,14 +308,16 @@ inline void pack_v4_full_carries_prover(
     par_for(B * T, [&](int bt) {
         int b = bt / T, t = bt % T;
         int z_base = h0.r_z_start + (t * rings_per_col + b * 1024) * 3;
+        vector<i8> z_buf;
+        auto digits = planar_range(w0_planar, z_base, 3 * 1024, z_buf);
         int rf_base = h0.r_rfold_start + bt * rf_rings_per_bt;
         for (int eq = 0; eq < N_EQS; ++eq) {
             const u32 *aa = v4_adj.a_adj[eq].data();
             i64 sz[3][4] = {};
             for (int rb = 0; rb < 1024; ++rb) {
-                const i8 *z0 = &w0_planar[size_t(z_base + rb * 3 + 0) * 64];
-                const i8 *z1 = &w0_planar[size_t(z_base + rb * 3 + 1) * 64];
-                const i8 *z2 = &w0_planar[size_t(z_base + rb * 3 + 2) * 64];
+                const i8 *z0 = digits + rb * 3 * 64;
+                const i8 *z1 = z0 + 64;
+                const i8 *z2 = z1 + 64;
                 const u32 *a64 = aa + rb * 64;
                 for (int e = 0; e < 64; ++e) {
                     u32 v = a64[e];
@@ -387,9 +392,115 @@ inline void pack_v4_full_carries_prover(
     });
 }
 
-// ============================================================================
-// Single-Circuit Exact `D_Z_v8` Block Sums + `p61` Carry Packer (`u_3`, pre-`v4_rlc`!)
-// ============================================================================
+// For streamed V8 let u_i = (1-r_top) eq_lane[i] adj_w[i]. Store
+//   D[c,b,t,l,m] = sum_{i in b} digit_512(u_i[c],m) digit_85(Z_it,l).
+// One D is bounded by 65536*511*42 = 1,406,533,632. Reconstruct in Fp3
+// with the two weights mix[t] X^c 85^l 512^m. Each coordinate is reduced
+// modulo p61 BEFORE multiplying by the five base-85 planes of D, so the
+// radix-4 LUT inputs fit in 87 bits. This changes the integer carries.
+// Both endpoints still use the original independent mixers.
+struct SharedV8 {
+    using Coeff = array<u64, 6>;
+    using Weights = array<array<u64, 5>, 5>; // [D plane][repetition]
+    int width;
+    vector<Coeff> coeff;
+    vector<Weights> weights;
+
+    SharedV8(std::span<const Fp3> a, std::span<const Fp3> d)
+        : width(int(a.size()) * 21), coeff(3 * width) {
+        SPLIFF_CHECK(a.size() == d.size());
+        for (int c = 0; c < 3; ++c)
+            for (int t = 0; t < int(a.size()); ++t)
+                for (int lm = 0; lm < 21; ++lm) {
+                    static constexpr i64 powers[] = {1, 85, 7225};
+                    u64 basis[3]{};
+                    basis[c] = fp61_reduce(u128(powers[lm / 7]) << (9 * (lm % 7)));
+                    Fp3 f{basis[0], basis[1], basis[2]};
+                    auto x = a[t] * f, y = d[t] * f;
+                    coeff[c * width + t * 21 + lm] = {x.a, x.b, x.c, y.a, y.b, y.c};
+                }
+    }
+
+    // The public weights repeat for every block within each coordinate.
+    void prepare(const auto &luts) {
+        weights.resize(coeff.size());
+        for (int i = 0; i < int(coeff.size()); ++i) {
+            u64 pow = 1;
+            for (int l = 0; l < 5; ++l, pow *= 85)
+                for (int rep = 0; rep < 5; ++rep) {
+                    u64 w = 0;
+                    for (int j = 0; j < 6; ++j)
+                        w += luts[j][rep].eval12(u128(coeff[i][j]) * pow);
+                    weights[i][l][rep] = q36_reduce(w);
+                }
+        }
+    }
+    const Weights &at(int i, int blocks) const {
+        return weights[(i / (blocks * width)) * width + i % width];
+    }
+
+    void pack(const WorkloadShape &sh, const PlanarHop0Layout &h0, const KroneckerAdjointWeights &kw,
+              Fp3 scale, const auto &w0, vector<i64> &out) const {
+        vector<Fp3> lane(sh.lanes);
+        for (int k = 0; k < sh.lanes; ++k) lane[k] = scale * kw.eq_lane[k];
+        // Traverse all columns together. Each task owns an entire block
+        // of D and decomposes each active row once, including partial lanes.
+        par_for(sh.B_blks, [&](int b) {
+            vector<i32> sums(3 * width);
+            vector<i8> digits(size_t(sh.T) * 3 * 64);
+            int base = b * sh.H_blk, end = std::min(sh.m, base + sh.H_blk);
+            int gate = base / sh.lanes, k = base % sh.lanes;
+            for (int i = base; i < end; ++i) {
+                if (i % 64 == 0) {
+                    for (int t = 0; t < sh.T; ++t) {
+                        int start = h0.r_z_start + (t * (sh.m_padded / 64) + i / 64) * 3;
+                        for (int l = 0; l < 3; ++l) {
+                            auto dst = digits.data() + (3 * t + l) * 64;
+                            auto src = planar_ring(w0, start + l, dst);
+                            if (src != dst) std::copy_n(src, 64, dst);
+                        }
+                    }
+                }
+                auto u = kw.adj_w[gate] * lane[k];
+                if (++k == sh.lanes) { k = 0; ++gate; }
+                if (u == Fp3{}) continue;
+                u64 coords[] = {u.a, u.b, u.c};
+                i32 limbs[3][7];
+                for (int c = 0; c < 3; ++c)
+                    for (int m = 0; m < 7; ++m)
+                        limbs[c][m] = (coords[c] >> (m * 9)) & 511;
+                for (int t = 0; t < sh.T; ++t)
+                    for (int l = 0; l < 3; ++l) {
+                        int z = digits[(3 * t + l) * 64 + i % 64];
+                        for (int c = 0; c < 3; ++c)
+                            for (int m = 0; m < 7; ++m)
+                                sums[c * width + t * 21 + l * 7 + m] += z * limbs[c][m];
+                    }
+            }
+            for (int c = 0; c < 3; ++c)
+                std::copy_n(sums.data() + c * width, width, out.data() + (c * sh.B_blks + b) * width);
+        });
+    }
+
+    void accumulate(int blocks, int base, const auto &w0, auto &x, auto &y) const {
+        // Sum each *plane* across blocks. Summing reconstructed D's before
+        // radix decomposition would change the individual carry equations.
+        for (int i = 0; i < 3 * width; ++i) {
+            i64 digits[5]{};
+            for (int b = 0; b < blocks; ++b) {
+                int j = ((i / width) * blocks + b) * width + i % width;
+                for (int p = 0; p < 5; ++p)
+                    digits[p] += w0[size_t(base + (j / 64) * 5 + p) * 64 + j % 64];
+            }
+            u64 pow = 1;
+            for (int p = 0; p < 5; ++p, pow *= 85)
+                for (int c = 0; c < 6; ++c)
+                    accumulate_radix4_limbs((c < 3 ? x[c] : y[c-3]).data(), u128(coeff[i][c]) * pow, digits[p]);
+        }
+    }
+};
+
+// Single-circuit prime61 carries, committed in u3 before the V4 draw.
 inline void pack_single_p61_carries_prover(
     const WorkloadShape &sh, u8 arm_mode, const PlanarHop0Layout &h0,
     const Int8Folder &folder, const KroneckerAdjointWeights &kw,
@@ -419,7 +530,10 @@ inline void pack_single_p61_carries_prover(
                 p_kd[k * T + t] = scale_data * kw.eq_lane[k] * mix_d[t];
         }
 
-    par_for(B * T, [&](int bt) {
+    if (h0.shared_v8) {
+        SPLIFF_CHECK(arm_mode == 0);
+        SharedV8(mix_a, mix_d).pack(sh, h0, kw, scale_data, w0_planar, dv8_flat);
+    } else par_for(B * T, [&](int bt) {
         int b = bt / T, t = bt % T;
         int row_start = b * 65536, row_end = std::min(sh.m, (b + 1) * 65536);
         if (row_start >= row_end)
@@ -461,7 +575,9 @@ inline void pack_single_p61_carries_prover(
     // 2. Pack `60`-limb radix-4 carries over `D_Z_v8` (`O(B * T)` instead of `O(m * T)`!):
     if (arm_mode == 0) {
         array<array<i128, 60>, 3> lx = {}, ly = {};
-        for (int bt = 0; bt < B * T; ++bt)
+        if (h0.shared_v8)
+            SharedV8(mix_a, mix_d).accumulate(B, h0.r_dv8_start, w0_planar, lx, ly);
+        else for (int bt = 0; bt < B * T; ++bt)
             for (int l = 0; l < 3; ++l)
                 for (int m = 0; m < 7; ++m) {
                     i128 coeff = p85_s[l] * (i128(1) << (9 * m));
@@ -650,7 +766,8 @@ template<class RingWeight>
 inline K0_36 contract_dc_verifier(int blocks, const PlanarHop0Layout &h0,
                                   const V4FullRlcChallenges &v4_rlc,
                                   const auto &pw_dc,
-                                  const array<array<K0_36, 64>, 5> &eq_c64, RingWeight ring_wt) {
+                                  const array<array<K0_36, 64>, 5> &eq_c64, RingWeight ring_wt,
+                                  const RepeatedRingWeights *repeated = nullptr) {
     constexpr int N_EQS = V4FullRlcChallenges::N_EQS;
     const int cw64 = h0.cw / 64, row_elems = h0.cw / 2, n_cg = row_elems / 64;
     K0_36 total{};
@@ -684,6 +801,20 @@ inline K0_36 contract_dc_verifier(int blocks, const PlanarHop0Layout &h0,
     }
 
     // Accumulate `sum_{bk < B*K} (g_dc^5)^bk * sum_{l < 5} g_dc^l * ring_wt(r0 + l)` per `(rep, pi, cg)`:
+    if (repeated) {
+        array<K0_36, 5> partial{};
+        par_for(5, [&](int rep) {
+            auto w = repeated->fold([&](int bk) { return pw_dc[rep][5 * bk]; });
+            for (int cg = 0; cg < cw64; ++cg) {
+                K0_36 f{};
+                for (int l = 0; l < 5; ++l)
+                    f = f + w[5 * cg + l].scale(pw_dc[rep][l]);
+                partial[rep] = partial[rep] + f * Kc_cg[rep][cg / n_cg][cg % n_cg];
+            }
+        });
+        for (auto x : partial) total = total + x;
+        return total;
+    }
     for (int pi = 0; pi < 2; ++pi) {
         int cg0 = (pi * row_elems) / 64;
         vector<array<K0_36, 5>> sum_cg_rep(n_cg);
@@ -747,6 +878,7 @@ struct SingleProverBridge {
     array<array<array<u64, 60>, 5>, 12> p61_lw;
     u64 p61_rhs_vals[12] = {};
     array<BlockPowers36, 5> pw_dc, pw_dz4, pw_dr4, pw_dv8;
+    std::optional<SharedV8> shared;
     array<vector<u64>, 5> A_star, B_star;
     vector<Fp3> p_ka, p_kd, A_ma, A_md, A_mg, eq_col_fb, neg_am;
     array<u64, 5> rhs = {};
@@ -761,7 +893,7 @@ struct SingleProverBridge {
         const SuccinctProofWire &proof, const ScalarBridgeChallenges &chal)
         : sh(shape), arm_mode(arm), h0(layout), v4_rlc(rlc), folder(fold), kw(weights), sc(chal),
           coeff_mp(mp), coeff_mq(mq), scale_data(Fp3::one() - r_top_zk),
-          n_p61_eqs(arm == 0 ? 9 : 12), n_v8_coords(arm == 0 ? 6 : 3), v8_eq_base(arm == 0 ? 0 : 6),
+          n_p61_eqs(arm == 0 ? 9 : 12), n_v8_coords(arm == 0 && !layout.shared_v8 ? 6 : 3), v8_eq_base(arm == 0 ? 0 : 6),
           adj(v4_adj_in), v4_luts(N_EQS), p61_luts(12) {
         const int K = sh.K, T = sh.T, B = sh.B_blks, blind_rings = 2 * sh.Rank;
         adj.init_bin1_adjoints(bin1_key, sc);
@@ -808,12 +940,17 @@ struct SingleProverBridge {
             fill_pow_table_q36(sc.g_dv8[rep], n_v8_coords * B * T * 21, pw_dv8[rep]);
         }
 
+        if (h0.shared_v8) {
+            shared.emplace(mix_a, mix_d);
+            shared->prepare(p61_luts);
+        }
         p_ka.resize(size_t(sh.lanes) * T);
         p_kd.resize(size_t(sh.lanes) * T);
         for (int k = 0; k < sh.lanes; ++k)
             for (int t = 0; t < T; ++t) {
-                p_ka[k * T + t] = (arm_mode == 0 ? scale_data : Fp3::one()) * kw.eq_lane[k] * mix_a[t];
-                if (arm_mode == 0)
+                p_ka[k * T + t] = (arm_mode == 0 ? scale_data : Fp3::one()) * kw.eq_lane[k];
+                if (!shared) p_ka[k * T + t] = p_ka[k * T + t] * mix_a[t];
+                if (n_v8_coords == 6)
                     p_kd[k * T + t] = scale_data * kw.eq_lane[k] * mix_d[t];
             }
 
@@ -944,6 +1081,13 @@ struct SingleProverBridge {
         {
             auto [i0, i1] = span(h0.r_dv8_start, i64(n_v8_coords) * B * T * 21, 5);
             for (i64 idx = i0; idx < i1; ++idx) {
+                if (shared) {
+                    const auto &w = shared->at(int(idx), B);
+                    for (int l = 0; l < 5; ++l)
+                        for (int rep = 0; rep < 5; ++rep)
+                            add_s(rep, h0.r_dv8_start + int(idx / 64) * 5 + l, int(idx % 64), w[l][rep]);
+                    continue;
+                }
                 int c = int(idx / (B * T * 21)), lm = int(idx % 21);
                 emit_signed_5planes_radix4(h0.r_dv8_start, int(idx),
                                            p85_s[lm / 7] * (i128(1) << (9 * (lm % 7))),
@@ -1017,7 +1161,7 @@ struct SingleProverBridge {
                         continue;
                     Fp3 fa = aw * p_ka[k * T + t];
                     u64 f6[6] = {fa.a, fa.b, fa.c, 0, 0, 0};
-                    if (arm_mode == 0) {
+                    if (n_v8_coords == 6) {
                         Fp3 fd = aw * p_kd[k * T + t];
                         f6[3] = fd.a; f6[4] = fd.b; f6[5] = fd.c;
                     }
@@ -1292,9 +1436,14 @@ inline K0_36 contract_single_verifier_bridge(
                                        lw5, p85_6, dummy_rhs, add_s_ver);
     }
 
-    int n_v8_coords = (arm_mode == 0) ? 6 : 3;
+    int n_v8_coords = arm_mode == 0 && !h0.shared_v8 ? 6 : 3;
     int v8_eq_base = (arm_mode == 0) ? 0 : 6;
     {
+        std::optional<SharedV8> shared;
+        if (h0.shared_v8) {
+            shared.emplace(mix_a, mix_d);
+            shared->prepare(p61_luts);
+        }
         const u128 p85[5] = {1ULL, 85ULL, 7225ULL, 614125ULL, 52200625ULL};
         int n_ints = n_v8_coords * B * T * 21;
         int n_grps = (n_ints + 63) / 64;
@@ -1311,7 +1460,7 @@ inline K0_36 contract_single_verifier_bridge(
                 for (int pl = 0; pl < 5; ++pl) {
                     u128 cp = c_abs * p85[pl];
                     for (int rep = 0; rep < 5; ++rep) {
-                        u64 w = luts5[rep].eval12(cp);
+                        u64 w = shared ? shared->at(idx, B)[pl][rep] : luts5[rep].eval12(cp);
                         const u64 *ec = eq_c64[rep][e].c.data();
                         for (int d = 0; d < 8; ++d) acc_l[pl][d] += u128(ec[d]) * w;
                     }
@@ -1357,7 +1506,12 @@ inline K0_36 contract_single_verifier_bridge(
     sub_d_array(h0.r_dr4_start, N_EQS * B * T * 24, pw_dr4);
     sub_d_array(h0.r_dv8_start, n_v8_coords * B * T * 21, pw_dv8);
 
-    total = total + contract_dc_verifier(B * K, h0, v4_rlc, pw_dc, eq_c64, ring_wt);
+    {
+        std::optional<RepeatedRingWeights> c;
+        if (h0.shared_v8)
+            c.emplace(0, h0.r_u1_c, h0.cw / 64 * 5, s0_r_col, eq_c, eq_r);
+        total = total + contract_dc_verifier(B * K, h0, v4_rlc, pw_dc, eq_c64, ring_wt, c ? &*c : nullptr);
+    }
 
     // Z uses one shared 1,024-ring template per block. Contract the
     // block weights for V4 and V5 first, including partial hop columns.
@@ -1445,17 +1599,41 @@ inline K0_36 contract_single_verifier_bridge(
         });
     }
 
-    // The reverse DAG is already evaluated once in kw.adj_w. Factor the
-    // lane weights and all block powers outside the active-row contraction.
-    // The radix digits of an Fp3 product must be taken *after* reduction.
-    // Moving digit extraction through either product changes the equation.
+    // Shared V8 uses one vector of row digits across all T columns. A
+    // 256-ring aligned data width makes eq_c * eq_r separable into the
+    // same low eight bits and a column-dependent high weight. Fold the
+    // latter with g^(21*t) before visiting any rows. No field inversions.
     {
-        vector<PairFp3> lane(size_t(T) * sh.lanes);
-        for (int t = 0; t < T; ++t)
+        const int visits = h0.shared_v8 ? 1 : T;
+        vector<PairFp3> lane(size_t(visits) * sh.lanes);
+        for (int t = 0; t < visits; ++t)
             for (int k = 0; k < sh.lanes; ++k) {
                 Fp3 a = (arm_mode == 0 ? scale_data : Fp3::one()) * kw.eq_lane[k];
-                lane[t * sh.lanes + k] = {a * mix_a[t], arm_mode == 0 ? a * mix_d[t] : Fp3{}};
+                lane[t * sh.lanes + k] = h0.shared_v8 ? PairFp3{a, {}} :
+                    PairFp3{a * mix_a[t], arm_mode == 0 ? a * mix_d[t] : Fp3{}};
             }
+        constexpr int period = 256;
+        array<K0_36, period> low{};
+        vector<array<K0_36, 5>> folded;
+        const int first = h0.r_z_start / period;
+        if (h0.shared_v8) {
+            SPLIFF_CHECK((s0_r_col - 3) % period == 0 && rings_per_col % period == 0);
+            vector<K0_36> high(eq_r.size() / period);
+            for (int i = 0; i < int(eq_r.size()); ++i) {
+                low[i % period] = low[i % period] + eq_r[i];
+                high[i / period] = high[i / period] + eq_r[i];
+            }
+            int stride = 3 * rings_per_col / period;
+            folded.resize(stride + (h0.r_z_start % period != 0));
+            par_for(int(folded.size()), [&](int i) {
+                for (int t = 0; t < T; ++t) {
+                    auto [c, r] = map_active_ring((first + i + stride * t) * period, s0_r_col);
+                    auto w = eq_c[c] * high[r / period];
+                    for (int rep = 0; rep < 5; ++rep)
+                        folded[i][rep] = folded[i][rep] + w.scale(pw_dv8[rep][21 * t]);
+                }
+            });
+        }
         u64 factors[6][7][5]{};
         for (int c = 0; c < n_v8_coords; ++c)
             for (int m = 0; m < 7; ++m)
@@ -1467,8 +1645,8 @@ inline K0_36 contract_single_verifier_bridge(
         constexpr int tile = 32;
         int groups = (sh.m + 63) / 64;
         int tiles = (groups + tile - 1) / tile;
-        total = total + par_sum_k0(tiles * T, [&](int task, K0_36 &sum) {
-            int t = task % T, start = (task / T) * tile;
+        total = total + par_sum_k0(tiles * visits, [&](int task, K0_36 &sum) {
+            int t = task % visits, start = (task / visits) * tile;
             int bt = (start / 1024) * T + t;
             const auto *p = lane.data() + t * sh.lanes;
             u64 g[5], g7[5], g14[5];
@@ -1487,7 +1665,7 @@ inline K0_36 contract_single_verifier_bridge(
                     if (++k == sh.lanes) { k = 0; ++gate; }
                     if (aw == Fp3{}) continue;
                     active = true;
-                    Fp3 a = aw * p[l].x, d = arm_mode == 0 ? aw * p[l].y : Fp3{};
+                    Fp3 a = aw * p[l].x, d = n_v8_coords == 6 ? aw * p[l].y : Fp3{};
                     const u64 coords[6] = {a.a, a.b, a.c, d.a, d.b, d.c};
                     // Each sum is bounded by 42 * 511 * Q36 < 2^51.
                     u64 ws[5]{};
@@ -1503,11 +1681,18 @@ inline K0_36 contract_single_verifier_bridge(
                 }
                 if (!active) continue;
                 int r = h0.r_z_start + (t * rings_per_col + rb) * 3;
-                auto x = ring_wt(r), y = ring_wt(r + 1), z = ring_wt(r + 2);
+                auto x = h0.shared_v8 ? low[r % period] : ring_wt(r);
+                auto y = h0.shared_v8 ? low[(r + 1) % period] : ring_wt(r + 1);
+                auto z = h0.shared_v8 ? low[(r + 2) % period] : ring_wt(r + 2);
                 for (int rep = 0; rep < 5; ++rep) {
                     K0_36 a;
                     for (int i = 0; i < 8; ++i) a.c[i] = q36_reduce(acc[rep][i]);
-                    auto rw = x + y.scale(g7[rep]) + z.scale(g14[rep]);
+                    auto wy = y.scale(g7[rep]), wz = z.scale(g14[rep]);
+                    auto rw = x + wy + wz;
+                    if (h0.shared_v8) {
+                        auto f = [&](int i) { return folded[i / period - first][rep]; };
+                        rw = r % period <= period - 3 ? rw * f(r) : x * f(r) + wy * f(r+1) + wz * f(r+2);
+                    }
                     sum = sum + rw.scale(g[rep]) * a;
                 }
             }

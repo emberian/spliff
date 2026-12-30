@@ -52,14 +52,17 @@ int main(int argc, char **argv) try {
     auto seed = draw();
     vector<u8> first;
     const int settings[3][2] = {{0, 0}, {4096, 0}, {64, 9}};
-    for (auto [tile, rounds] : settings) {
+    for (auto [tile, rounds] : settings) @autoreleasepool {
+        bool metal = tile == 64 && !getenv("SPLIFF_CPU");
+        if (metal) spliff::metal_ctx().init("../../prover/libspliff/kernels.metal");
         bands::Reader trace(batch, dag);
-        spliff::ProverWorkspace ws(rel);
+        spliff::ProverWorkspace ws(rel, metal);
+        ws.compact_digits = tile != 0;
         ws.opening_tile_rings = tile;
         ws.opening_rounds = rounds;
         auto proof = spliff::prove_streamed_zk(ws, std::ref(trace), nullptr, nullptr, seed).serialize();
         trace.finish();
-        require(trace.generations == 1, "trace generations");
+        require(trace.generations == 7, "trace generations");
         spliff::VerifierWorkspace checker(rel);
         if (auto err = spliff::verify_streamed_zk(checker, proof))
             throw std::runtime_error(err);

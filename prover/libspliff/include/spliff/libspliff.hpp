@@ -373,6 +373,9 @@ struct Hop0Tiling {
     int tile_rings = 0;
     int rounds = 0;
     std::function<void()> release;
+    // Only the standard DC equations touch C. An external prefix has
+    // additional C weights and must leave this off.
+    bool repeat_c = false;
 };
 
 // ============================================================================
@@ -546,13 +549,13 @@ inline void prove_hop0_and_cascade_zk(
     }
     static const i8 zero_ring[64] = {};
     vector<i8> w_cur; // later hops and the leaf: [m_cols][r_col][64]
-    auto ring_at = [&](size_t step, int col, int r) -> const i8 * {
+    auto ring_at = [&](size_t step, int col, int r, i8 *scratch) -> const i8 * {
         if (step)
             return &w_cur[(size_t(col) * spec.steps[step].r_col + r) * 64];
         if (r >= dpc0)
             return &lhl0[(size_t(col) * 3 + (r - dpc0)) * 64];
         size_t fr = size_t(col) * dpc0 + r;
-        return fr < size_t(h0.total_rings) ? &w0_planar[fr * 64] : zero_ring;
+        return fr < size_t(h0.total_rings) ? planar_ring(w0_planar, fr, scratch) : zero_ring;
     };
     auto ring_slots = [&](const i8 *digits) {
         u64 p64[64];
@@ -572,15 +575,19 @@ inline void prove_hop0_and_cascade_zk(
     for (size_t step = 0; step < spec.steps.size(); ++step) {
         const auto &sp = spec.steps[step];
         PlanarStepInputLayout nxt_lay(sp.m_cols, sp.r_col, sp.kb, sp.dz);
-        auto rings = [&](int col, int r) { return ring_at(step, col, r); };
+        auto rings = [&](int col, int r, i8 *scratch) { return ring_at(step, col, r, scratch); };
 
         // [P0-1 FIX]: Commit the columns -> `t_s` -> `hops[step].u_pre` AND absorb `u_pre` into `tr`
         // STRICTLY BEFORE sampling challenges or running the sumcheck!!
         vector<u64> t_s;
         if (step == 0)
-            pk.hop_keys[0].commit_rings(rings, sp.m_cols, sp.r_col, sp.kb, t_s);
+            pk.hop_keys[0].commit_rings([&](int c, int r, i8 *dst) {
+                auto src = rings(c, r, dst);
+                if (src != dst) std::copy_n(src, 64, dst);
+            }, sp.m_cols, sp.r_col, sp.kb, t_s);
         else
             pk.hop_keys[step].commit_cols_fast_slots(w_cur, w_cur.size(), sp.m_cols, sp.r_col, sp.kb, t_s);
+        if (tiling.tile_rings) pk.hop_keys[step].release_pages();
         vector<i8> u_pre_planar(size_t(nxt_lay.u_pre_rings) * 64, 0);
         for (int i = 0; i < sp.m_cols * sp.kb; ++i)
             pack_ring_planar_u36_slots(&t_s[size_t(i) * 64], &u_pre_planar[size_t(i * 6) * 64]);
@@ -622,10 +629,37 @@ inline void prove_hop0_and_cascade_zk(
             // the call yields only the right-hand sides.
             ProverHop0BridgeBuf whole(h0, 0, tiled ? 0 : n_rings);
             build_bridge_cb(sb_chal, whole);
+            // C[b,a] has the same codeword weights as C[0,0] times
+            // g_dc^(5*(b*K+a)). The dual map and multiplication by mu
+            // are linear over Q36. Perform both once per template.
+            using Slots = array<K0_36, 8>;
+            const int repeat_end = tiled && tiling.repeat_c ? h0.r_u1_c : 0;
+            const int stride = h0.cw / 64 * 5;
+            vector<array<Slots, 5>> dc;
+            vector<array<u64, 5>> powers;
+            if (repeat_end) {
+                SPLIFF_CHECK(repeat_end % stride == 0);
+                ProverHop0BridgeBuf base(h0, 0, stride);
+                build_bridge_cb(sb_chal, base);
+                dc.resize(stride);
+                powers.resize(repeat_end / stride);
+                for (int rep = 0; rep < 5; ++rep) {
+                    for (int r = 0; r < stride; ++r)
+                        dc[r][rep] = ring.vec64_to_k0_dual(base.weights(rep, r));
+                    u64 g = sb_chal.g_dc[rep], g2 = q36_mul(g, g);
+                    u64 step = q36_mul(q36_mul(g2, g2), g), x = 1;
+                    for (auto &p : powers) {
+                        p[rep] = x;
+                        x = q36_mul(x, step);
+                    }
+                }
+            }
             auto with_weights = [&](int lo, int hi, auto &&body) {
                 if (!tiled)
                     return body(whole);
-                ProverHop0BridgeBuf part(h0, lo, hi);
+                if (hi <= repeat_end)
+                    return body(whole);
+                ProverHop0BridgeBuf part(h0, std::max(lo, repeat_end), hi);
                 build_bridge_cb(sb_chal, part);
                 body(part);
             };
@@ -635,6 +669,12 @@ inline void prove_hop0_and_cascade_zk(
             // Slot weights of one equation on one flat ring, with its OTP lift blinding.
             auto rep_slots = [&](const ProverHop0BridgeBuf &b, int fr, int rep) {
                 array<K0_36, 8> slots{};
+                if (fr < repeat_end) {
+                    u64 w = powers[fr / stride][rep];
+                    const auto &v = dc[fr % stride][rep];
+                    for (int s = 0; s < 8; ++s) slots[s] = v[s].scale(w);
+                    return slots;
+                }
                 if (const u64 *w = b.weights(rep, fr))
                     slots = ring.vec64_to_k0_dual(w);
                 if (is_otp(fr)) {
@@ -658,9 +698,10 @@ inline void prove_hop0_and_cascade_zk(
                         int lo = t * tile, hi = std::min(n_rings, lo + tile);
                         with_weights(lo, hi, [&](const ProverHop0BridgeBuf &b) {
                             for (int fr = lo; fr < hi; ++fr) {
-                                if (!b.weights(0, fr) && !is_otp(fr))
+                                if (fr >= repeat_end && !b.weights(0, fr) && !is_otp(fr))
                                     continue;
-                                auto w_sl = ring_slots(&w0_planar[size_t(fr) * 64]);
+                                i8 tmp[64];
+                                auto w_sl = ring_slots(planar_ring(w0_planar, fr, tmp));
                                 for (int rep = 0; rep < 5; ++rep) {
                                     auto q_sl = rep_slots(b, fr, rep);
                                     for (int s = 0; s < 8; ++s)
@@ -708,6 +749,9 @@ inline void prove_hop0_and_cascade_zk(
             array<K0_36, 5> mu_rep;
             for (int rep = 0; rep < 5; ++rep)
                 mu_rep[rep] = sample_k0_36(tr, "h0_mu", u64(rep));
+            for (auto &group : dc)
+                for (int rep = 0; rep < 5; ++rep)
+                    for (auto &x : group[rep]) x = x * mu_rep[rep];
 
 
             // Only block keys use block-local indices. Top keys use absolute
@@ -772,7 +816,8 @@ inline void prove_hop0_and_cascade_zk(
             // Slot values of the witness and of every equation's weights on rings [r0, r1) of a column.
             auto eval = [&](int col, int r0, int r1, K0_36 *p, K0_36 *q) {
                 for (int r = r0; r < r1; ++r) {
-                    const i8 *digits = rings(col, r);
+                    i8 tmp[64];
+                    const i8 *digits = rings(col, r, tmp);
                     if (digits != zero_ring) {
                         auto slots = ring_slots(digits);
                         std::copy_n(slots.data(), 8, p + size_t(r - r0) * 8);
@@ -785,8 +830,21 @@ inline void prove_hop0_and_cascade_zk(
                     for (int fr = int(lo); fr < int(hi); ++fr) {
                         K0_36 *qr = q + size_t(fr - lo) * 8;
                         opening(fr, qr);
+                        if (fr < repeat_end) {
+                            const auto &v = dc[fr % stride];
+                            const auto &w = powers[fr / stride];
+                            for (int s = 0; s < 8; ++s)
+                                for (int i = 0; i < 8; ++i) {
+                                    u128 x = qr[s].c[i];
+                                    for (int rep = 0; rep < 5; ++rep)
+                                        x += u128(w[rep]) * v[rep][s].c[i];
+                                    qr[s].c[i] = q36_reduce(x);
+                                }
+                            continue;
+                        }
                         if (!b.weights(0, fr) && !is_otp(fr))
                             continue;
+                        array<K0Dot, 8> mix{};
                         for (int rep = 0; rep < 5; ++rep) {
                             array<K0_36, 8> slots;
                             if (tiled)
@@ -794,8 +852,10 @@ inline void prove_hop0_and_cascade_zk(
                             else
                                 std::memcpy(slots.data(), b.weights(rep, fr), sizeof(slots));
                             for (int s = 0; s < 8; ++s)
-                                qr[s] = qr[s] + mu_rep[rep] * slots[s];
+                                mix[s].add(mu_rep[rep], slots[s]);
                         }
+                        for (int s = 0; s < 8; ++s)
+                            qr[s] = qr[s] + mix[s].sum();
                     }
                 });
             };
@@ -807,17 +867,18 @@ inline void prove_hop0_and_cascade_zk(
             auto eq_r = build_eq_k0_36(std::span<const K0_36>(r_sc_cur.data() + 3, bits_r0));
             z_ev_s.assign(size_t(sp.m_cols) * 64, 0ULL);
             par_for(sp.m_cols, [&](int col) {
-                array<K0_36, 8> acc{};
+                array<K0Dot, 8> acc{};
                 for (int r = 0; r < sp.r_col; ++r) {
-                    const i8 *digits = rings(col, r);
+                    i8 tmp[64];
+                    const i8 *digits = rings(col, r, tmp);
                     if (digits == zero_ring)
                         continue;
                     auto slots = ring_slots(digits);
                     for (int s = 0; s < 8; ++s)
-                        acc[s] = acc[s] + eq_r[r] * slots[s];
+                        acc[s].add(eq_r[r], slots[s]);
                 }
                 for (int s = 0; s < 8; ++s)
-                    std::copy_n(acc[s].c.data(), 8, &z_ev_s[size_t(col) * 64 + s * 8]);
+                    std::copy_n(acc[s].sum().c.data(), 8, &z_ev_s[size_t(col) * 64 + s * 8]);
             });
         } else {
             const auto &prev_sp = spec.steps[step - 1];
@@ -880,7 +941,8 @@ inline void prove_hop0_and_cascade_zk(
             for (int col = 0; col < sp.m_cols; ++col)
                 for (int r = 0; r < n; ++r) {
                     i64 d64[64];
-                    std::copy_n(rings(col, r0 + r), 64, d64);
+                    i8 tmp[64];
+                    std::copy_n(rings(col, r0 + r, tmp), 64, d64);
                     negacyclic_mul64_i64(c_prev[col].data(), d64, acc[r]);
                 }
             for (int r = 0; r < n; ++r)

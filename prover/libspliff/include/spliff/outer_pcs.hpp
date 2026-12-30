@@ -189,6 +189,13 @@ struct StreamMatrix36 {
     std::shared_ptr<Cache> cache = std::make_shared<Cache>();
     bool use_metal = false;
 
+    // Shared pages are immutable after construction. A consumer already
+    // holding a page keeps it alive until its CPU or Metal work is done.
+    void release_pages() const {
+        std::lock_guard guard(cache->lock);
+        cache->pages.clear();
+    }
+
     std::shared_ptr<Page> page(int first, int rows, int kb) const {
         SPLIFF_CHECK(first >= 0 && first % PAGE == 0 && rows > 0 && rows <= PAGE);
         // Keep at most one block's worth of pages and cap the number of

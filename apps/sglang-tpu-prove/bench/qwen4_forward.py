@@ -10,6 +10,8 @@ import math
 from pathlib import Path
 import resource
 import struct
+import subprocess
+import sys
 import time
 
 import torch
@@ -19,10 +21,9 @@ from tokenizers import Tokenizer
 from qwen4_checkpoint import PLE, REPO, REVISION, SHARD, SOURCE, gpu, quantize
 
 PROMPT = (
-    "Please finish the last sentence of this short science lesson in plain English. "
-    "Every day, sunlight warms the oceans and turns some of the water into vapor. "
-    "As this warm air rises, it cools. The water vapor then forms tiny droplets that "
-    "gather together in the sky. When the droplets grow heavy enough, they"
+    "The topic is the water cycle. Please finish the last sentence of this short science lesson "
+    "in plain English. Every day, sunlight warms the oceans and turns some of the water into "
+    "vapor. As this warm air rises, it cools."
 )
 
 
@@ -49,6 +50,11 @@ class Checkpoint:
         self.check_products = False
         self.checked = 0
         self.tables = []
+        self.dense_rings = []
+        # Reserve space for the dense weights, two independent audits and
+        # scratch buffers. Stream any remaining expert matrices on demand.
+        self.expert_cache_bytes = 0
+        cache_limit = max(0, torch.cuda.mem_get_info()[0] - (8 << 30))
         for name, desc in tensors.items():
             shape, bits = desc["shape"], desc["bits"]
             if bits == 0:
@@ -60,8 +66,14 @@ class Checkpoint:
             scale = mapped(root / (name + ".scale"), shape[:-1], torch.float32)
             if name.startswith(SHARD):
                 self.weights[name], self.scales[name] = weight, scale
-            else:
-                self.weights[name], self.scales[name] = weight.cuda(), scale.cuda()
+                continue
+            if bits == 4:
+                size = weight.nbytes + scale.nbytes
+                if self.expert_cache_bytes + size > cache_limit:
+                    self.weights[name], self.scales[name] = weight, scale
+                    continue
+                self.expert_cache_bytes += size
+            self.weights[name], self.scales[name] = weight.cuda(), scale.cuda()
         for i in range(128):
             self.tables.append(self.get(SHARD + f"{i}.weight"))
         self.boundaries = [0]
@@ -70,7 +82,10 @@ class Checkpoint:
 
     def get(self, name):
         self.used.add(name)
-        return self.weights[name], self.scales.get(name)
+        weight, scale = self.weights[name], self.scales.get(name)
+        if weight.device.type == "cpu" and ".mlp.experts." in name:
+            return weight.cuda(), scale.cuda()
+        return weight, scale
 
     def param(self, name):
         value, scale = self.get(name)
@@ -90,6 +105,7 @@ class Checkpoint:
         if self.check_products:
             check_projection(q, weight[:n], product)
             self.checked += 1
+            self.dense_rings.append(dense_input_rings(q))
         return product.float() * scale * s
 
     def embed(self, ids):
@@ -114,6 +130,15 @@ class Checkpoint:
 
 def unpack(data):
     return torch.stack(((data << 4) >> 4, data >> 4), -1).flatten(-2)
+
+
+def dense_input_rings(q):
+    """64 token lanes per plane, four adjacent planes per 256-bit ring."""
+    if q.dtype != torch.int8 or q.ndim != 2 or len(q) != 64:
+        raise ValueError("expected 64 signed-byte activation rows")
+    biased = q.to(torch.uint8) + 128
+    zero = ((biased & 15) == 0).all(0).sum() + ((biased >> 4) == 0).all(0).sum()
+    return 2 * q.shape[1], zero
 
 
 def check_projection(x, weight, product):
@@ -319,6 +344,8 @@ def moe(model, x, prefix, gated, audit):
     selected_values = down[selected].float() * s[ids] * down_scale[selected]
     if audit is not None:
         audit["ids"] = ids
+        audit["probs"] = probs
+        audit["gate_up_input"] = routed[selected]
         audit["gate_up"] = gate_up[selected]
         audit["down"] = down[selected]
         audit["down_input"] = down_in[selected]
@@ -371,7 +398,7 @@ def check_modes(active, gated, logits, other):
     if not logits.isfinite().all() or not torch.equal(logits.view(torch.int32), other.view(torch.int32)):
         raise ValueError("invalid or different logits")
     for i, (left, right) in enumerate(zip(active, gated)):
-        for name in ("ids", "gate_up", "down", "down_input", "streams"):
+        for name in ("ids", "probs", "gate_up_input", "gate_up", "down", "down_input", "streams"):
             if not torch.equal(left[name].view(torch.uint8), right[name].view(torch.uint8)):
                 raise ValueError(f"mode mismatch in layer {i} {name}")
         if right["inactive_nonzero"].any():
@@ -395,21 +422,37 @@ def timed(fn):
 
 
 def prompt_tokens(tok):
-    ids = tok.encode(PROMPT, add_special_tokens=False).ids[:48]
+    ids = tok.encode(PROMPT, add_special_tokens=False).ids
     text = tok.decode(ids, skip_special_tokens=False)
     if len(ids) != 48 or tok.encode(text, add_special_tokens=False).ids != ids:
         raise ValueError("tokenizer did not round-trip the 48-token prompt")
     return text, ids
 
 
+def check_choices(binary, audit, logits, generated):
+    """Send the actual private decision rows to the local Rust process only."""
+    data = bytearray(b"Q4CHOICE")
+    for row in audit:
+        probs = row["probs"].cpu().numpy().astype("<f4", copy=False)
+        ranks = row["ids"].to(torch.uint8).cpu().numpy()
+        for p, rank in zip(probs, ranks, strict=True):
+            data.extend(p.tobytes())
+            data.extend(rank.tobytes())
+    for scores, winner in zip(logits[47:63].cpu().numpy(), generated, strict=True):
+        data.extend(scores.astype("<f4", copy=False).tobytes())
+        data.extend(struct.pack("<I", winner))
+    return json.loads(subprocess.check_output([binary, "qwen4-check-choices"], input=data))
+
+
 @torch.inference_mode()
-def benchmark(root):
+def benchmark(root, binary=None):
     chip = gpu()
     torch.backends.cuda.matmul.allow_tf32 = False
     model = Checkpoint(root)
     tok = Tokenizer.from_file(str(root / "tokenizer.json"))
     prompt, seed = prompt_tokens(tok)
     tokens = torch.tensor(seed, device="cuda")
+    print("Loaded checkpoint", flush=True, file=sys.stderr)
     forward(model, tokens)  # Warm dense and active kernels before timing.
 
     def decode():
@@ -420,6 +463,7 @@ def benchmark(root):
         return prefix
 
     ids, decode_ms = timed(decode)
+    print("Decoded", repr(tok.decode(ids.tolist(), skip_special_tokens=False)), flush=True, file=sys.stderr)
     # The last generated token is also evaluated, for exactly 64 layer inputs.
     logits, forward_ms = timed(lambda: forward(model, ids))
     if not torch.equal(logits[47:63].argmax(-1), ids[48:]):
@@ -429,31 +473,42 @@ def benchmark(root):
     if not torch.equal(logits.view(torch.int32), a.view(torch.int32)):
         raise ValueError("audit differs from timed inference")
     model.check_products = True
-    b = forward(model, ids, gated=True, audit=gated)
+    b, gated_ms = timed(lambda: forward(model, ids, gated=True, audit=gated))
     counts = check_modes(active, gated, a, b)
+    dense = sum(n for n, _ in model.dense_rings)
+    zeros = torch.stack([z for _, z in model.dense_rings]).sum().item()
+    total = dense + counts["group_rings"]
+    skipped = zeros + counts["group_rings"] - counts["live_rings"]
+    projection_inputs = dict(dense_rings=dense, dense_zero_rings=zeros, rings=total,
+                             zero_rings=skipped, skip_percent=100 * skipped / total)
     if model.used != set(model.weights):
         raise ValueError("unused tensor")
+    generated = ids[48:].tolist()
+    choices = check_choices(binary, gated, b, generated) if binary else None
     peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024
     if peak >= 25_000_000_000:
         raise MemoryError("host RSS exceeded budget")
-    generated = ids[48:].tolist()
     return dict(repo=REPO, revision=REVISION, transformers=SOURCE, gpu=chip, torch=str(torch.__version__),
                 layers=40, prompt=prompt, prompt_ids=seed, generated_ids=generated,
                 generated=tok.decode(generated, skip_special_tokens=False), modes_equal=True,
                 decode_16_ms=decode_ms, native_64_token_forward_ms=forward_ms, routing=counts,
+                gated_with_checks_ms=gated_ms, projection_inputs=projection_inputs,
                 text_bytes=model.meta["text_bytes"], prepare_s=model.meta["prepare_s"],
+                prepare_peak_rss_bytes=model.meta["prepare_peak_rss_bytes"],
+                forward_peak_rss_bytes=peak, expert_cache_bytes=model.expert_cache_bytes,
                 peak_rss_bytes=max(peak, model.meta["prepare_peak_rss_bytes"]),
                 peak_device_allocated_bytes=torch.cuda.max_memory_allocated(),
                 arithmetic_checks=dict(rows=18, matrices=model.checked, tied_to_commitment=False),
-                proof=None)
+                private_choice_checks=choices, proof=None)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("private_dir", type=Path)
     parser.add_argument("summary", type=Path)
+    parser.add_argument("--bin", type=Path, help="also evaluate the private choice equations")
     args = parser.parse_args()
-    summary = benchmark(args.private_dir)
+    summary = benchmark(args.private_dir, args.bin)
     with (args.summary.parent / "qwen4_35b_64tok.req").open("xb") as request:
         request.write(b"SPREQ001")
         for ids in (summary["prompt_ids"], summary["generated_ids"]):

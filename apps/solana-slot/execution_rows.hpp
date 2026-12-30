@@ -64,11 +64,14 @@ struct Step : Circuit {
     Step() : Circuit(89) {
         int reserved = matches(42, 21, 0x1fffff);
         pins.push_back({{reserved, 1}});
-        int special = either(matches(op, 8, 0x85), matches(op, 8, 0x8d));
+        // matches appends gates. Fix their v7 order across calling conventions.
+        int call = matches(op, 8, 0x85);
+        int special = either(call, matches(op, 8, 0x8d));
         special = either(special, matches(op, 8, 0x95));
         int active = both(~63, ~special);
         int wide = matches(op, 8, 0x18);
-        int jump = either(matches(op, 3, 5), matches(op, 3, 6));
+        int jmp = matches(op, 3, 5);
+        int jump = either(jmp, matches(op, 3, 6));
         pins.push_back({{both(taken, ~both(active, jump)), 1}});
         pins.push_back({{both(both(active, matches(op, 8, 5)), ~taken), 1}});
         Pin delta{{active, -1}, {both(active, wide), -1}};

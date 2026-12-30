@@ -84,12 +84,16 @@ const OP_GRAM: u32 = 3;
 const OP_BIN1: u32 = 4;
 const OP_OUTER: u32 = 5;
 const OP_FOLD: u32 = 6;
+const OP_PACKED_KEY: u32 = 7;
+const OP_PACKED: u32 = 8;
 
 struct Remote {
     stream: UnixStream,
     // (address, length, three sampled words) of each uploaded key.
     keys: Vec<(usize, usize, [u64; 3])>,
     commit: bool,
+    packed: bool,
+    packed_key: Option<(usize, usize)>,
     gram: bool,
     bin1: bool,
     outer: bool,
@@ -172,6 +176,8 @@ fn remote() -> Option<&'static Mutex<Remote>> {
             stream,
             keys: vec![],
             commit: has("commit"),
+            packed: has("packed"),
+            packed_key: None,
             gram: has("gram"),
             bin1: has("bin1"),
             outer: has("outer"),
@@ -319,6 +325,34 @@ fn commit_remote(
     live: &[u8],
 ) {
     let cols = out.len() / (tile * C);
+    if r.packed && !ct && rings == 65536 {
+        // The Qwen4 offline key is held by Key::new for this process's
+        // lifetime. Check a full column on the CPU at each key change.
+        let identity = (key.as_ptr() as usize, key.len());
+        let first = r.packed_key != Some(identity);
+        if first {
+            timed(7, || {
+                r.call(OP_PACKED_KEY, &[rings as u64], &[bytes(key), bytes(twiddles())]);
+            });
+            REMOTE_CALLS[7].fetch_add(1, Relaxed);
+            r.packed_key = Some(identity);
+        }
+        let reply = r.call(OP_PACKED, &[cols as u64, rings as u64], &[bytes(bits)]);
+        assert_eq!(reply[0].len(), cols * C * 8, "packed reply size");
+        for (dst, src) in out.chunks_mut(tile * C).zip(reply[0].chunks_exact(C * 8)) {
+            dst.fill(0);
+            for (v, word) in dst.iter_mut().zip(src.chunks_exact(8)) {
+                *v = u64::from_le_bytes(word.try_into().unwrap());
+                assert!(*v < P, "noncanonical column");
+            }
+        }
+        if first && !r.check {
+            let mut reference = vec![0; C];
+            commit_host(&bits[..rings * 8], key, &mut reference, rings, 1, false, &[]);
+            assert_eq!(reference, &out[..C], "packed commitment differs from host");
+        }
+        return;
+    }
     let id = r.key_id(key);
     // Only live rings travel: (column, ring) and the eight packed words.
     let pairs: Vec<u32> = (0..cols * rings)

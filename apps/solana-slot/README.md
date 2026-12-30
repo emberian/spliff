@@ -18,7 +18,7 @@ env -u SOLCAP_DIR target/release/verify_slot build/output/482653434.header build
 env -u SOLCAP_DIR target/release/verify_slot build/output/482658242.header build/output/482658242.spliff
 ```
 
-Run `prove_slot` from this directory. Use `--self-check` or `SLOT_SELF_CHECK=1` to enable CPU parity checks. Both default to off. `SLOT_ACCELERATE=1` moves a share of the Bin1 projection to Accelerate, as described [below](#committed-layout-and-checks). `SLOT_PROFILE=1` prints phase timings on stderr. Omitting `--out` runs the private checks only. Each successful output iteration replaces that slot's pair of files. `verify_slot` accepts exactly two paths and can run from an empty directory. `make clean` removes all of `build/` and `target/`, including benchmark output and Cargo binaries. Save any files you want to keep outside those trees first.
+Run `prove_slot` from this directory. Use `--self-check` or `SLOT_SELF_CHECK=1` to enable CPU parity checks. Both default to off. `SLOT_ACCELERATE=1` moves a share of the Bin1 projection to Accelerate, as described [below](#committed-layout-and-checks). `SLOT_PROFILE=1` prints phase timings on stderr. With neither `--out` nor `--cuda-export`, the prover runs the private checks only. Each successful output iteration replaces that slot's pair of files. `verify_slot` accepts exactly two paths and can run from an empty directory. `make clean` removes all of `build/` and `target/`, including benchmark output and Cargo binaries. Save any files you want to keep outside those trees first.
 
 The default terminal has five data columns. Set `SLOT_LEAF_COLUMNS=2` on the **prover** to commit the last five images in one blinded pre-challenge root and perform one more fold. The verifier reads the profile from the proof. The extra fold increases the total file size on both captures because the two-column response is longer.
 
@@ -42,6 +42,40 @@ blocks/shreds-N.bin
 The SBNK journal supplies account preimages, postimages and lattice checkpoints. A successor shred file in `blocks/` is checked automatically when present. No account data, ELF binaries or shred files are bundled. The public epoch table and one FastFinal test vector are included. This is a two-capture harness with pinned leader keys, epoch registry and [execution evidence](evidence.tsv). It accepts the observed chained 0x96 data-shred layout and counts FEC sets from the input length.
 
 [stage.py](stage.py) verifies SHA-256 digests of pinned crate archives, preferring the local Cargo cache. It instruments scratch copies of LiteSVM, solana-sbpf, solana-program-runtime, solana-address and the portable BLAKE3 implementation. It also stages blst headers. Cargo resolves the remaining packages with the lockfile. All scratch sources and binaries go under `build/` and `target/`. Run `make` before invoking Cargo directly. The [Lean sources and generation instructions](lean/README.md) are maintained separately. The prover checks descriptor digests from the compiled manifest at startup.
+
+### RTX 3080 CUDA prover
+
+The Mac replays the slot, checks the capture and packs the private columns. The Windows prover reads those columns once, generates new masks for each trial, and writes a standard SLDGR v7 pair for the Mac verifier. See [the seven-trial results](#rtx-3080-measurements).
+
+**Keep the staging directory private.** A `.witness` file contains unmasked execution data. Only the resulting `.header` and `.spliff` files go to the verifier. On the Mac, after `make` and setting `SOLCAP_DIR` as above, create a new directory outside the repository.
+
+```sh
+work=$(mktemp -d)
+python3 cuda/stage.py "$work/slot"
+for slot in 482658242 482653434; do
+    target/release/prove_slot --slot "$slot" --cuda-export "$work/slot"
+done
+```
+
+[The staging script](cuda/stage.py) builds the Win64 source tree from the shared protocol, paired opening and CUDA kernels. Copy the contents of `$work/slot` to a private directory on the GPU host. From that directory run these commands in `cmd.exe`. The build uses Visual Studio 2022 Community with C++ tools, LLVM with OpenMP, and the CUDA toolkit at `CUDA_PATH`. It targets `sm_86`.
+
+```bat
+call build.cmd
+call run.cmd --check
+mkdir trials
+call run.cmd 482658242 7 trials\482658242 > trials\482658242.csv
+call run.cmd 482653434 7 trials\482653434 > trials\482653434.csv
+```
+
+The check compares three public matrix expansions to ARM reference digests, checks the rank-22 CUDA commitment against scalar arithmetic, and tests separation of a full block from a one-ring tail. The [AES-NI path](cuda/platform.hpp) loads the eleven XOF-derived round keys with unaligned reads. An initial XOR, nine full rounds and a final round without MixColumns reproduce the ARM key order.
+
+The [Ampere tiles](../../prover/cuda-tensorcore/ampere/binary_tiles.cuh) use 1-bit BMMA `.and.popc` for Bin1, Gram products and the quinary reset. The [IMMA fold](../../prover/cuda-tensorcore/ampere/leaf.cuh) uses signed INT8 Tensor Cores for all 18 folds of both local tables. [B4 and block commitments](cuda/blocks.cuh) use two 31-bit NTT primes. The R36 kernel shares a key load across four columns, reconstructs the signed convolution by CRT and writes both 18-bit planes. The host handles the transcript, B4 bridge, adjoints and parts of the opening. [CUDA sumchecks](cuda/rounds.hpp) keep the outer leaf on the device and stream the part of the first linear table that exceeds the device workspace.
+
+Copy the `trials` directory back to `$work/trials` on the Mac. The [report script](cuda/report.py) starts a fresh verifier in an empty directory for every pair, removes `SOLCAP_DIR` from its environment, checks the slot and verification scope, and compares `os.path.getsize` with the prover's byte count. It rejects duplicate proofs. The output includes the seven resident trials per slot.
+
+```sh
+python3 cuda/report.py "$work/trials" target/release/verify_slot > "$work/rtx3080.csv"
+```
 
 ## Observed execution
 
@@ -214,9 +248,45 @@ The extended controls include an invalid debit after a successful transaction an
 
 ## Timing methodology
 
+The following timings describe the Mac prover. The [RTX 3080 measurements](#rtx-3080-measurements) use a separate timing boundary.
+
 `--warm N` runs an initial iteration and N resident iterations in one process per capture. Initial accounts, the execution plan, relocated programs, decoded instructions, pipelines, scratch buffers and public opening matrices can be reused. Each iteration reopens the ledger, checks PoH and signatures, executes the transactions, and checks the bank, certificates and private rows. Normal iterations recompute the sorted Agave SHA-256 digest. In self-check mode the prover also compares the decoded transactions, execution records and final accounts with the initial run and reuses its digest only after the comparison.
 
 Cold time is setup plus the first reported total. Total time includes the private opening and file writes with `--out`. The `witness_ms` timer includes opening generation and ends before writing. The `native.opening_ms` timer includes the B4 bridge, the standalone fractional sumchecks and the native and R36 opening stages. Execution includes trace capture and account checks. Device checks include Edwards preparation, byte tables and dispatch. The Metal stage includes host packing, the local commitments, GKR, folds and local checks. The verifier times argument parsing, both reads and verification. The second verifier measurement also includes launching and exiting the process. Each trial runs from an empty working directory. Signature verification overlaps the CPU opening.
+
+### RTX 3080 measurements
+
+**Both slots missed the 400 ms GPU target.** All 14 measured pairs and both warm-ups passed standalone verification on an Apple M2 Max with `SOLCAP_DIR` unset. Each slot used the five-column terminal profile. The verifier reported `signed_ledger_bls_and_packed_rows` and `execution_proven = false` throughout. Only 482658242 had same-slot finality.
+
+The Windows machine had one GeForce RTX 3080 (10 GiB, WDDM driver 610.88) and an Intel Core i7-10700KF with eight OpenMP threads. The build used CUDA 13.1.115 and Clang 22.1.8. [Reproduction commands](#rtx-3080-cuda-prover) and [per-trial CSV with proof SHA-256 hashes](rtx3080.csv) are included.
+
+Each process loaded a single Mac export and proved the same packed columns eight times with fresh randomness. Trial 0 warmed up the prover and is excluded from the table. The Mac replay, packing, export, network copy, initial file reads and device setup are outside these timings. The CUDA prover computes new local commitments, bridge columns and outer openings on every iteration.
+
+| Slot | Median GPU (ms) | Median prove (ms) | Median verify (ms) | Proof size range (bytes) |
+|---|---:|---:|---:|---:|
+| 482658242 | 1800.439890 | 15325.489900 | 188.177958 | 172,492–172,567 |
+| 482653434 | 3262.910163 | 32079.243500 | 227.674000 | 170,631–170,670 |
+
+In separate profiling runs before the final changes to fold layout and linear sumcheck buffering, the R36 block product alone took 621.216 ms and 1,099.555 ms for the two slots in table order. Packed p61 evaluation took another 512.625 ms and 961.791 ms. Both operations already exceeded the target individually. Set `SLOT_PROFILE=1` to print per-kernel totals to stderr.
+
+All times below are in milliseconds. **GPU** sums CUDA event intervals bracketing individual kernels on the default stream. **Prove** measures wall time through device synchronization, including CPU work and transfers. It equals local checks plus the bridge plus the opening. GPU time overlaps those phases. **With writes** extends that timer through closing both files. **Verify** comes from the verifier's internal timer and includes reading both files. **Bytes** measures the complete `.spliff` file with its ledger prefix. Each separate `.header` was 193 bytes. Attempts count terminal rejection-sampling draws.
+
+| Slot | Trial | Local | Bridge | Opening | GPU | Prove | With writes | Attempts | Bytes | Verify |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 482658242 | 1 | 531.847500 | 651.300900 | 14142.341500 | 1798.239322 | 15325.489900 | 15326.319500 | 3 | 172562 | 184.583209 |
+| 482658242 | 2 | 646.926300 | 612.010500 | 14223.556300 | 1800.439890 | 15482.493100 | 15483.472700 | 3 | 172537 | 188.379166 |
+| 482658242 | 3 | 517.246400 | 637.889800 | 13998.071800 | 1798.093823 | 15153.208000 | 15154.122000 | 1 | 172534 | 185.526333 |
+| 482658242 | 4 | 513.814400 | 648.873000 | 14149.705200 | 1803.793711 | 15312.392600 | 15314.250300 | 2 | 172510 | 188.879083 |
+| 482658242 | 5 | 672.624200 | 591.913800 | 14236.841400 | 1800.756670 | 15501.379400 | 15502.293900 | 2 | 172524 | 188.17795800000002 |
+| 482658242 | 6 | 512.595600 | 633.011000 | 14053.204200 | 1798.637515 | 15198.810800 | 15200.524700 | 6 | 172492 | 184.924833 |
+| 482658242 | 7 | 544.571900 | 625.613800 | 14176.983000 | 1801.435700 | 15347.168700 | 15348.114500 | 2 | 172567 | 191.298292 |
+| 482653434 | 1 | 741.905100 | 944.478300 | 30313.311800 | 3271.818839 | 31999.695200 | 32000.864600 | 2 | 170666 | 227.757917 |
+| 482653434 | 2 | 867.819200 | 914.061200 | 30217.144500 | 3269.215660 | 31999.024900 | 32044.924200 | 2 | 170668 | 227.295458 |
+| 482653434 | 3 | 1010.335000 | 889.660500 | 30420.853900 | 3271.226526 | 32320.849400 | 32322.121300 | 1 | 170670 | 228.013875 |
+| 482653434 | 4 | 959.782600 | 875.652200 | 30496.073500 | 3262.910163 | 32331.508300 | 32336.185600 | 7 | 170647 | 227.67399999999998 |
+| 482653434 | 5 | 861.372000 | 881.886600 | 30455.865000 | 3257.601432 | 32199.123600 | 32201.201400 | 1 | 170633 | 235.09650000000002 |
+| 482653434 | 6 | 743.124500 | 897.013400 | 30439.105600 | 3262.726171 | 32079.243500 | 32081.052800 | 1 | 170631 | 226.54583300000002 |
+| 482653434 | 7 | 757.576700 | 1033.174600 | 30203.873500 | 3259.376328 | 31994.624800 | 31996.527900 | 1 | 170668 | 225.495875 |
 
 ### Version 7 measurements
 

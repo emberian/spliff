@@ -443,9 +443,10 @@ inline void tiled_k0_slot_sumcheck(
     for (int level = 0; level < tiled_rounds; level += 3) {
         // Below `level` every ring is already one value: its slots folded by
         // the first three challenges, weighted by its place in the partial fold.
-        auto eq_slot = build_eq_k0_36(std::span<const K0_36>(r_chal_out.data(), level ? 3 : 0));
-        auto eq_ring = build_eq_k0_36(std::span<const K0_36>(r_chal_out.data() + 3, level ? level - 3 : 0));
-        int part = level ? 1 << (level - 3) : 1, group = 8 * part;
+        // The low three bits select the slot. Combine slot and ring
+        // weights once per sweep and reduce just once per folded cell.
+        auto eq = build_eq_k0_36(std::span<const K0_36>(r_chal_out.data(), level));
+        int group = int(eq.size());
         vector<Products> sums(n_chunks);
         sweep([&](int chunk, int, int, const K0_36 *p, const K0_36 *q) {
             Products &m = sums[chunk];
@@ -462,17 +463,16 @@ inline void tiled_k0_slot_sumcheck(
             }
             for (int g = 0; g < tile; g += group) {
                 array<K0_36, 8> pf{}, qf{};
-                for (int i = 0; i < 8; ++i)
-                    for (int u = 0; u < part; ++u) {
-                        const K0_36 *pr = p + size_t(g + i * part + u) * 8, *qr = q + size_t(g + i * part + u) * 8;
-                        K0_36 ps{}, qs{};
-                        for (int s = 0; s < 8; ++s) {
-                            ps = ps + eq_slot[s] * pr[s];
-                            qs = qs + eq_slot[s] * qr[s];
-                        }
-                        pf[i] = pf[i] + eq_ring[u] * ps;
-                        qf[i] = qf[i] + eq_ring[u] * qs;
+                for (int i = 0; i < 8; ++i) {
+                    K0Dot ps{}, qs{};
+                    size_t first = size_t(g) * 8 + i * group;
+                    for (int u = 0; u < group; ++u) {
+                        ps.add(eq[u], p[first + u]);
+                        qs.add(eq[u], q[first + u]);
                     }
+                    pf[i] = ps.sum();
+                    qf[i] = qs.sum();
+                }
                 for (int i = 0; i < 8; ++i)
                     for (int j = 0; j < 8; ++j)
                         m[i][j] = m[i][j] + pf[i] * qf[j];
@@ -503,10 +503,8 @@ inline void tiled_k0_slot_sumcheck(
     size_t len = size_t(1) << (n_vars - tiled_rounds);
     vector<K0_36> p_table(len), q_table(len);
     {
-        auto eq_slot = build_eq_k0_36(std::span<const K0_36>(r_chal_out.data(), tiled_rounds ? 3 : 0));
-        auto eq_ring =
-            build_eq_k0_36(std::span<const K0_36>(r_chal_out.data() + 3, tiled_rounds ? tiled_rounds - 3 : 0));
-        int part = int(eq_ring.size());
+        auto eq = build_eq_k0_36(std::span<const K0_36>(r_chal_out.data(), tiled_rounds));
+        int part = tiled_rounds ? int(eq.size() / 8) : 1;
         sweep([&](int, int col, int r0, const K0_36 *p, const K0_36 *q) {
             size_t base = (size_t(col) << bits_r) + size_t(r0);
             if (!tiled_rounds) {
@@ -515,19 +513,14 @@ inline void tiled_k0_slot_sumcheck(
                 return;
             }
             for (int g = 0; g < tile; g += part) {
-                K0_36 pf{}, qf{};
-                for (int u = 0; u < part; ++u) {
-                    K0_36 ps{}, qs{};
-                    for (int s = 0; s < 8; ++s) {
-                        ps = ps + eq_slot[s] * p[size_t(g + u) * 8 + s];
-                        qs = qs + eq_slot[s] * q[size_t(g + u) * 8 + s];
-                    }
-                    pf = pf + eq_ring[u] * ps;
-                    qf = qf + eq_ring[u] * qs;
+                K0Dot pf{}, qf{};
+                for (size_t u = 0; u < eq.size(); ++u) {
+                    pf.add(eq[u], p[size_t(g) * 8 + u]);
+                    qf.add(eq[u], q[size_t(g) * 8 + u]);
                 }
                 size_t cell = (base + size_t(g)) / size_t(part);
-                p_table[cell] = pf;
-                q_table[cell] = qf;
+                p_table[cell] = pf.sum();
+                q_table[cell] = qf.sum();
             }
         });
     }

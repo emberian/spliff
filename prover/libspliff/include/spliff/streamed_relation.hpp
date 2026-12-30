@@ -11,6 +11,170 @@ namespace spliff {
 // W (false) or V (true) on each visit, including after Fiat-Shamir draws.
 using ReadTraceBlock = std::function<void(bool, int, std::span<u32>)>;
 
+// Find the number of cuts below the entire high-byte bucket. Check
+// the remaining cuts at full precision, including the far tail.
+inline i32 streamed_magnitude(u128 x) {
+    static constexpr auto lower = [] {
+        array<u8, 256> first{};
+        u8 n = 0;
+        for (int i = 0; i < 256; ++i) {
+            while (n < std::size(CDT_CUTS) && (CDT_CUTS[n].cut >> 120) < u128(i)) ++n;
+            first[i] = n;
+        }
+        return first;
+    }();
+    unsigned mag = lower[x >> 120];
+    while (mag < std::size(CDT_CUTS) && x >= CDT_CUTS[mag].cut) ++mag;
+    return i32(mag);
+}
+
+#ifdef SPLIFF_B4_NEON
+extern "C" void spliff_b4_xof_neon(const blake3_chunk_state *, u64, u8 *, size_t);
+#endif
+
+// An exact slice of the level-7 CDT stream. Each coefficient consumes
+// eight magnitudes, with one additional 128-bit sign draw per 64 of
+// those magnitudes. A chunk ends at a sign boundary and an XOF page
+// boundary. Seeking preserves the scalar sequence on both proof passes.
+inline void streamed_b4_coins(const array<u8, 32> &seed, std::span<i32> out) {
+    constexpr size_t chunk = 4096;
+    constexpr size_t magnitudes = 8 * chunk;
+    constexpr size_t stride = (magnitudes + magnitudes / 64) * sizeof(u128);
+    static_assert(magnitudes % 64 == 0 && stride % sizeof(CdtGaussianSampler::buf) == 0);
+    par_for(int((out.size() + chunk - 1) / chunk), [&](int i) {
+        CdtGaussianSampler cdt(seed);
+        cdt.seek_off = size_t(i) * stride;
+        auto draw = [&]() -> u128 {
+#ifdef SPLIFF_B4_NEON
+            // Only this short domain and seed form the root block.
+            // Preserve the general sampler for any longer input.
+            const auto &h = cdt.xof.h;
+            static_assert(sizeof(cdt.buf) % 256 == 0);
+            if (cdt.pos == sizeof(cdt.buf) && h.cv_stack_len == 0 && !h.chunk.blocks_compressed &&
+                !h.chunk.chunk_counter) {
+                spliff_b4_xof_neon(&h.chunk, cdt.seek_off / 64, cdt.buf, sizeof(cdt.buf) / 256);
+                cdt.seek_off += sizeof(cdt.buf);
+                cdt.pos = 0;
+            }
+#endif
+            return cdt.next_u128();
+        };
+        size_t start = size_t(i) * chunk, n = std::min(chunk, out.size() - start);
+        for (size_t j = 0; j < n; ++j) {
+            if (j % 8 == 0) cdt.signs = u64(draw());
+            i32 x = 0;
+            for (int digit = 0; digit < 8; ++digit) {
+                i32 mag = streamed_magnitude(draw());
+                x = 3 * x + (cdt.signs & 1 ? -mag : mag);
+                cdt.signs >>= 1;
+            }
+            out[start + j] = x;
+        }
+    });
+}
+
+// Preserve the logical ring coordinates used by all three commitments
+// and by the cascade. Keep the two large sections in their native widths
+// until a consumer requests a ring. No digit table or temporary file for
+// C or Z. Only the remaining sections can be addressed by byte offset.
+class StreamedDigits {
+    const PlanarHop0Layout &h;
+    vector<u32> images;
+    vector<u16> folded;
+    vector<u8> high;
+    vector<i8> other;
+
+    // For odd radix 85, the quotient before taking digit j is the
+    // nearest integer to x/85^j. C is nonnegative and less than 2^31.
+    template <unsigned Div>
+    static void image_plane(const u32 *src, i8 *out) {
+        for (int i = 0; i < 64; ++i)
+            out[i] = int(((src[i] + Div / 2) / Div + 42) % 85) - 42;
+    }
+    size_t offset(size_t pos) const {
+        if (images.empty()) return pos;
+        size_t r = pos / 64;
+        SPLIFF_CHECK(r >= size_t(h.r_u1_c) && (r < size_t(h.r_z_start) || r >= size_t(h.r_rfold_start)));
+        return pos - 64 * (size_t(h.r_u1_c) + (r < size_t(h.r_z_start) ? 0 : h.r_z));
+    }
+
+  public:
+    static size_t bytes(const PlanarHop0Layout &h, int k) {
+        size_t n = size_t(h.total_rings) * 64;
+        if (!h.shared_v8) return n;
+        return n - size_t(h.r_u1_c / 5) * 64 - size_t(h.r_z / 3) * (k == 1024 ? 48 : 64);
+    }
+    StreamedDigits(const PlanarHop0Layout &layout, int k, bool compact) : h(layout) {
+        if (compact) {
+            images.resize(size_t(h.r_u1_c / 5) * 64);
+            folded.resize(size_t(h.r_z / 3) * 64);
+            if (k == 1024) high.resize(folded.size() / 4);
+        }
+        other.resize(size_t(h.total_rings - (compact ? h.r_u1_c + h.r_z : 0)) * 64);
+    }
+    void release() {
+        vector<u32>().swap(images);
+        vector<u16>().swap(folded);
+        vector<u8>().swap(high);
+        vector<i8>().swap(other);
+    }
+    i8 &operator[](size_t i) { return other[offset(i)]; }
+    const i8 &operator[](size_t i) const { return other[offset(i)]; }
+
+    void put_image(size_t ring, const u32 *src) {
+        if (!images.empty()) {
+            std::copy_n(src, 64, images.data() + ring / 5 * 64);
+        } else {
+            i64 x[64];
+            std::copy_n(src, 64, x);
+            pack_ring_planar_i64(x, 5, other.data() + ring * 64);
+        }
+    }
+    void put_fold(int ring, const i64 *x) {
+        if (folded.empty()) {
+            pack_ring_planar_i64(x, 3, other.data() + size_t(ring) * 64);
+            return;
+        }
+        size_t base = size_t((ring - h.r_z_start) / 3) * 64;
+        const int bias = high.empty() ? 32768 : 131072;
+        for (int j = 0; j < 64; j += 4) {
+            u8 bits = 0;
+            for (int i = 0; i < 4; ++i) {
+                auto v = x[j + i] + bias;
+                SPLIFF_CHECK(v >= 0 && v < 2 * bias);
+                folded[base + j + i] = u16(v);
+                bits |= u8((v >> 16) << (2 * i));
+            }
+            if (!high.empty()) high[(base + j) / 4] = bits;
+        }
+    }
+    const i8 *ring(size_t r, i8 *scratch) const {
+        if (!images.empty() && r < size_t(h.r_u1_c)) {
+            const auto *src = images.data() + r / 5 * 64;
+            switch (r % 5) {
+            case 0: image_plane<1>(src, scratch); break;
+            case 1: image_plane<85>(src, scratch); break;
+            case 2: image_plane<7225>(src, scratch); break;
+            case 3: image_plane<614125>(src, scratch); break;
+            default: image_plane<52200625>(src, scratch);
+            }
+            return scratch;
+        }
+        if (!folded.empty() && r >= size_t(h.r_z_start) && r < size_t(h.r_rfold_start)) {
+            size_t z = r - h.r_z_start, base = z / 3 * 64;
+            // The balanced three-digit bias is (85^3-1)/2.
+            const int bias = high.empty() ? 32768 : 131072;
+            for (int j = 0; j < 64; ++j) {
+                int hi = high.empty() ? 0 : (high[(base + j) / 4] >> (2 * (j % 4))) & 3;
+                int v = folded[base + j] + (hi << 16) - bias + 307062;
+                scratch[j] = (z % 3 == 0 ? v : z % 3 == 1 ? v / 85 : v / 7225) % 85 - 42;
+            }
+            return scratch;
+        }
+        return &(*this)[r * 64];
+    }
+};
+
 // Scratch for producers whose natural traversal is by column or by band.
 // tmpfile unlinks the file on open. Holes represent zero padding.
 class PackedTrace {
@@ -163,15 +327,60 @@ struct ColumnBus {
                     throw std::runtime_error("inconsistent trace link");
     }
 
+    // A large forest selects hundreds of thousands of rows. Expanding
+    // each into T * 5 * 3 entries before sorting takes over a GiB. Keep
+    // one index per row and regenerate only the weights of the live tile.
+    struct RowWeights {
+        struct Selected { int row, port, index; };
+        vector<Selected> selected;
+        vector<u64> coeff;
+        vector<array<array<u64, reps>, reps>> mix;
+        int t = 0;
+
+        void prepare(const ColumnBus &bus, int folds, vector<u64> weights) {
+            t = folds;
+            coeff = std::move(weights);
+            mix.resize(t * bus.rows.size());
+            for (int p = 0; p < int(bus.rows.size()); ++p)
+                for (int i = 0; i < int(bus.rows[p].size()); ++i)
+                    selected.push_back({bus.rows[p][i], p, i});
+            std::sort(selected.begin(), selected.end(), [](auto x, auto y) { return x.row < y.row; });
+        }
+        void fill(const PlanarHop0Layout &h, ProverHop0BridgeBuf &out) const {
+            if (selected.empty() || out.lo >= h.r_rfold_start || out.hi <= h.r_z_start) return;
+            static constexpr u64 powers[] = {1, 85, 7225};
+            int stride = h.r_z / t;
+            for (int f = 0; f < t; ++f) {
+                int base = h.r_z_start + f * stride;
+                if (out.lo >= base + stride || out.hi <= base) continue;
+                int first = std::max(0, out.lo - base) / 3 * 64;
+                auto it = std::lower_bound(selected.begin(), selected.end(), first,
+                                           [](auto x, int r) { return x.row < r; });
+                for (; it != selected.end(); ++it) {
+                    int ring = base + 3 * (it->row / 64);
+                    if (ring >= out.hi) break;
+                    const auto &m = mix[it->port * t + f];
+                    for (int rep = 0; rep < reps; ++rep) {
+                        u128 sum = 0;
+                        for (int j = 0; j < reps; ++j)
+                            sum += u128(m[rep][j]) * coeff[it->index * reps + j];
+                        out.add_planar(rep, ring, it->row % 64, 3, q36_reduce(sum), powers);
+                    }
+                }
+            }
+        }
+    };
+
     template <class Emit>
     void equations(const PlanarHop0Layout &h, const Int8Folder &folder, const Hash &seed,
                    const ScalarBridgeChallenges &sc, array<u64, 5> &rhs, Emit emit,
-                   bool rhs_only = false) const {
+                   bool rhs_only = false, RowWeights *tiles = nullptr) const {
         if (rows.empty())
             return;
         int k = folder.K, t = folder.T;
         auto coeff = weights(seed, width() * reps);
         auto pins = pin_values(coeff);
+        if (tiles) tiles->prepare(*this, t, std::move(coeff));
         for (int rep = 0; rep < reps; ++rep) {
             Hash batch(PC_WIRE_PREFIX "/column_bus/rlc/v1");
             batch.put(sc.g_node_w[rep]);
@@ -195,15 +404,20 @@ struct ColumnBus {
             if (rhs_only)
                 continue;
             auto planar = [&](int base, int planes, int elem, u64 wt) {
-                for (int n = 0; n < planes; ++n, wt = q36_mul(wt, 85))
-                    emit(rep, base + n, elem, wt);
+                if constexpr (std::is_invocable_v<Emit, int, int, int, int, u64>)
+                    emit(rep, base, elem, planes, wt);
+                else
+                    for (int n = 0; n < planes; ++n, wt = q36_mul(wt, 85))
+                        emit(rep, base + n, elem, wt);
             };
             for (int p = 0; p < int(rows.size()); ++p) {
                 for (int f = 0; f < t; ++f) {
                     for (int a = 0; a < k; ++a)
                         for (int j = 0; j < reps; ++j)
                             add(p, a, j, q36_mul(mix[off + j], q36_from_signed(-folder.alpha[a * t + f])));
-                    for (size_t i = 0; i < rows[p].size(); ++i) {
+                    if (tiles) {
+                        std::copy_n(mix.data() + off, reps, tiles->mix[p * t + f][rep].begin());
+                    } else for (size_t i = 0; i < rows[p].size(); ++i) {
                         u128 acc = 0;
                         for (int j = 0; j < reps; ++j)
                             acc += u128(mix[off + j]) * coeff[i * reps + j];
@@ -221,22 +435,83 @@ struct ColumnBus {
                 }
         }
     }
+
+    // Evaluate the same equations as fill(), collecting all selected
+    // coefficients of a ring before applying its three plane weights.
+    // The forest has many adjacent rows with identical ring coordinates.
+    K0_36 contract(const PlanarHop0Layout &h, const Int8Folder &folder, const Hash &seed,
+                   const ScalarBridgeChallenges &sc, int r_col, const vector<K0_36> &eq_c,
+                   const vector<K0_36> &eq_r, const array<array<K0_36, 64>, reps> &eq_elem) const {
+        auto weight = [&](int ring, int planes) {
+            K0_36 w{};
+            for (int j = planes - 1; j >= 0; --j) {
+                auto [c, r] = map_active_ring(ring + j, r_col);
+                w = w.scale(85) + eq_c[c] * eq_r[r];
+            }
+            return w;
+        };
+        RowWeights selected;
+        array<u64, reps> rhs{};
+        K0_36 projected{}, dot{}, previous{};
+        int last = -1;
+        // G entries are emitted in increasing order within a repetition.
+        equations(h, folder, seed, sc, rhs, [&](int rep, int ring, int elem, int planes, u64 w) {
+            if (last != ring) {
+                projected = projected + previous * dot;
+                previous = weight(ring, planes);
+                last = ring;
+                dot = {};
+            }
+            dot = dot + eq_elem[rep][elem].scale(w);
+        }, false, &selected);
+        projected = projected + previous * dot;
+        if (selected.selected.empty()) return projected;
+        vector<int> starts{0};
+        for (int i = 1; i < int(selected.selected.size()); ++i)
+            if (selected.selected[i].row / 64 != selected.selected[i - 1].row / 64)
+                starts.push_back(i);
+        int groups = int(starts.size());
+        starts.push_back(int(selected.selected.size()));
+        return projected + par_sum_k0(groups * folder.T, [&](int idx, K0_36 &total) {
+            int f = idx / groups, group = idx % groups;
+            int rb = selected.selected[starts[group]].row / 64;
+            u128 sum[8]{};
+            for (int i = starts[group]; i < starts[group + 1]; ++i) {
+                auto [row, port, offset] = selected.selected[i];
+                const auto &mix = selected.mix[port * folder.T + f];
+                for (int rep = 0; rep < reps; ++rep) {
+                    u128 acc = 0;
+                    for (int j = 0; j < reps; ++j)
+                        acc += u128(mix[rep][j]) * selected.coeff[offset * reps + j];
+                    u64 w = q36_reduce(acc);
+                    const auto &e = eq_elem[rep][row % 64];
+                    for (int d = 0; d < 8; ++d) sum[d] += u128(w) * e.c[d];
+                }
+            }
+            K0_36 inner{};
+            for (int d = 0; d < 8; ++d) inner.c[d] = q36_reduce(sum[d]);
+            total = total + weight(h.r_z_start + f * (h.r_z / folder.T) + 3 * rb, 3) * inner;
+        });
+    }
 };
 
 // Public, verifier-reconstructed linear map. The callback writes L^T eq
 // and returns the two public terms. Lanes need not fill a power of two.
 struct StreamedRelation {
+    enum class V8 { PerEndpoint, SharedRows };
     using Adjoint = std::function<PairFp3(std::span<const Fp3>, std::span<const Fp3>, const vector<PairFp3> &,
                                           const Hash &, ScratchTable<Fp3> &)>;
     WorkloadShape shape;
     ConeDesc descriptor;
     ColumnBus bus;
     Adjoint transpose;
+    V8 v8;
     // Optional reproducible coins for an externally opened prefix. The
     // callback is prover-only. All other masks use the fresh proof seed.
     std::function<array<u8, 32>(int, std::span<const u32>)> prefix_coins;
-    StreamedRelation(int k, int lanes, int rows, i64 max_l1, const array<u8, 32> &statement, Adjoint adj)
-        : transpose(std::move(adj)) {
+    StreamedRelation(int k, int lanes, int rows, i64 max_l1, const array<u8, 32> &statement, Adjoint adj,
+                     V8 mode = V8::PerEndpoint)
+        : transpose(std::move(adj)), v8(mode) {
         SPLIFF_CHECK(k == 64 || k == 256 || k == 1024);
         SPLIFF_CHECK(lanes > 0 && rows > 0 && i64(lanes) * rows <= (1 << 30) && max_l1 > 0);
         auto &s = shape;
@@ -255,7 +530,8 @@ struct StreamedRelation {
         s.z_max = k * 127;
         descriptor.max_reduced_l1 = max_l1;
         descriptor.row_l1_squared_sum = i128(rows) * max_l1 * max_l1;
-        Hash h(PC_WIRE_PREFIX "/streamed_relation/r20/v1");
+        Hash h(v8 == V8::SharedRows ? PC_WIRE_PREFIX "/streamed_relation/shared_v8/v1"
+                                    : PC_WIRE_PREFIX "/streamed_relation/r20/v1");
         h.put(statement);
         h.put(max_l1);
         descriptor.cone_sha256 = h.digest();
@@ -281,14 +557,14 @@ struct StreamedRelation {
         i128 gram = i128(shape.m) * shape.z_max * shape.z_max;
         return 2 * (sum * bound * bound + gram) < i128(PRIME61);
     }
-    // What the prover holds for the whole proof: the base-85 digits of
-    // every commitment, projection and folded row.
-    size_t witness_digit_bytes() const { return size_t(layout().total_rings) * 64; }
+    // Resident representation of the first opening, excluding scratch.
+    size_t witness_digit_bytes() const { return StreamedDigits::bytes(layout(), shape.K); }
     // The prover writes no scratch files. Callers that printed the old lower bound still build.
     size_t min_scratch_bytes() const { return 0; }
     PlanarHop0Layout layout() const {
         auto &s = shape;
-        return {s.Rank, s.K, s.T, s.B_blks, s.R, s.m_padded, s.K * s.K + bus.entries(s.K)};
+        return {s.Rank, s.K, s.T, s.B_blks, s.R, s.m_padded, s.K * s.K + bus.entries(s.K),
+                v8 == V8::SharedRows};
     }
     OuterCascadeSpec spec() const {
         auto sp = make_planar_cascade_spec(layout(), shape.K, shape.bits + 1, 2);

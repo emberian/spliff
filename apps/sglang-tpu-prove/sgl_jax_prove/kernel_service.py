@@ -22,9 +22,10 @@ import numpy as np
 
 from . import stage1_kernels as k1
 
-OP_INFO, OP_PUT_KEY, OP_COMMIT, OP_GRAM, OP_BIN1, OP_OUTER, OP_FOLD = range(7)
+OP_INFO, OP_PUT_KEY, OP_COMMIT, OP_GRAM, OP_BIN1, OP_OUTER, OP_FOLD, OP_PACKED_KEY, OP_PACKED = range(9)
 NAMES = {OP_INFO: "info", OP_PUT_KEY: "put_key", OP_COMMIT: "commit", OP_GRAM: "gram",
-         OP_BIN1: "bin1", OP_OUTER: "outer", OP_FOLD: "fold"}
+         OP_BIN1: "bin1", OP_OUTER: "outer", OP_FOLD: "fold",
+         OP_PACKED_KEY: "packed_key", OP_PACKED: "packed"}
 
 
 def read_exact(conn, n):
@@ -87,6 +88,17 @@ class Service:
     def handle(self, op, args, bufs):
         if op == OP_INFO:
             return [json.dumps(self.info()).encode()]
+        if op == OP_PACKED_KEY:
+            from .packed_commit import PackedCommit
+            rings, = args
+            key = np.frombuffer(bufs[0], "<u8").reshape(rings, 7, 256)
+            twiddles = np.frombuffer(bufs[1], "<u8")
+            self.keys["packed"] = PackedCommit(key, twiddles)
+            return []
+        if op == OP_PACKED:
+            columns, rings = args
+            packed = np.frombuffer(bufs[0], "<u4").reshape(columns, rings, 8)
+            return [self.keys["packed"](packed).tobytes()]
         if op == OP_PUT_KEY:
             key_id, rings, rank, limbs, degree = args
             if (rank, limbs, degree) != (k1.RANK, k1.LIMBS, k1.D):

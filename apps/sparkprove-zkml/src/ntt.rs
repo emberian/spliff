@@ -209,7 +209,7 @@ impl Key {
     }
     #[cfg(target_arch = "wasm32")]
     pub fn contract(&self, weights: &[F]) -> Vec<F> {
-        crate::simd::contract(&self.a, weights)
+        crate::simd::contract(&self.a, 0, weights)
     }
     pub fn commit(&self, x: &[i64]) -> Image {
         self.commit_digits(x, false)
@@ -235,6 +235,13 @@ impl Key {
     }
     // Transpose the actual commitment, including the short blind, into a
     // single random linear constraint. No secret data is read here.
+    #[cfg(target_arch = "wasm32")]
+    pub fn adjoint(&self, w: &[F]) -> Vec<F> {
+        let mut out = vec![ZERO; self.n];
+        crate::simd::adjoint(&self.a, w, &mut out);
+        out
+    }
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn adjoint(&self, w: &[F]) -> Vec<F> {
         let generated;
         let a: &[u64] = if self.a.is_empty() {
@@ -503,6 +510,18 @@ impl RootKey {
                 },
             )
     }
+    #[cfg(target_arch = "wasm32")]
+    pub fn adjoint(&self, w: &[F], dest: &mut [F], _parallel: bool) {
+        let mut v = vec![ZERO; C];
+        for (i, block) in dest.chunks_mut(BLOCK).enumerate() {
+            let mix = crate::simd::row(&self.mix, i);
+            for ((dst, &x), &a) in v.iter_mut().zip(w).zip(&mix) {
+                *dst = x.scale(a);
+            }
+            crate::simd::adjoint(&self.base.a, &v, block);
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn adjoint(&self, w: &[F], dest: &mut [F], parallel: bool) {
         let generated;
         let base_a: &[u64] = if self.base.a.is_empty() {
@@ -572,9 +591,10 @@ impl RootKey {
             let first = start / B + side;
             if complete > 0 {
                 let scales = &upper[first..][..complete];
+                #[cfg(not(target_arch = "wasm32"))]
                 let matrix = &self.mix[..complete * C];
                 #[cfg(target_arch = "wasm32")]
-                side_weights[side].copy_from_slice(&crate::simd::contract(matrix, scales));
+                side_weights[side].copy_from_slice(&crate::simd::contract(&self.mix, 0, scales));
                 #[cfg(not(target_arch = "wasm32"))]
                 for (mix, &scale) in matrix.chunks_exact(C).zip(scales) {
                     for (x, &v) in side_weights[side].iter_mut().zip(mix) {
@@ -584,7 +604,11 @@ impl RootKey {
             }
             if range.start < short && short < range.end {
                 let scale = upper[first + complete];
-                for (x, &v) in side_tail[side].iter_mut().zip(&self.mix[complete * C..]) {
+                #[cfg(target_arch = "wasm32")]
+                let tail = crate::simd::row(&self.mix, complete);
+                #[cfg(not(target_arch = "wasm32"))]
+                let tail = &self.mix[complete * C..];
+                for (x, &v) in side_tail[side].iter_mut().zip(tail.iter()) {
                     *x = scale.scale(v);
                 }
             }
@@ -603,7 +627,7 @@ impl RootKey {
                     .min(if bucket & 1 == 0 { short } else { B })
                     .min(block_rings);
                 let l = l.min(h);
-                crate::simd::contract(&self.base.a[l * C..h * C], &mid[l..h])
+                crate::simd::contract(&self.base.a, l, &mid[l..h])
             })
         };
         #[cfg(not(target_arch = "wasm32"))]

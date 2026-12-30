@@ -32,6 +32,66 @@ kernel void swizzle_blk(device const uint *w [[buffer(0)]], device uint *wt [[bu
 inline uint red31(uint x, uint p) { return min(x, x - p); }
 inline uint mulp31(uint x, uint2 a, uint p) { return red31(x * a.x - mulhi(x, a.y) * p, p); }
 
+// A threadgroup owns one column. Each thread reads a single binary ring,
+// transposes it into eight sets of 32 coefficients, and publishes it once.
+// Both primes consume the same tile. Each lane then owns a frequency for
+// all rank rows. The radix-32 lookup covers the first five NTT stages and
+// the remaining three butterflies stay within one SIMD group.
+kernel void b4_column(device const uint4 *w [[buffer(0)]], device const uint *key [[buffer(1)]],
+                      device const uint *table [[buffer(2)]], constant uint2 *tw [[buffer(3)]],
+                      device uint *out [[buffer(4)]], PARAM, IDS) {
+    threadgroup uint packed[256][8];
+    threadgroup uint live[256];
+    uint col = g.x, rank = cfg.z;
+    uint4 a = w[(col * 256 + t) * 2], b = w[(col * 256 + t) * 2 + 1];
+    uint4 bits = a | b;
+    live[t] = bits.x | bits.y | bits.z | bits.w;
+    if (live[t]) {
+        uint v[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+#pragma unroll
+        for (uint d = 4; d; d >>= 1) {
+            uint mask = 0xffffffffu / ((1u << d) + 1);
+#pragma unroll
+            for (uint i = 0; i < 8; i++) {
+                if (i & d) continue;
+                uint diff = ((v[i] >> d) ^ v[i + d]) & mask;
+                v[i] ^= diff << d;
+                v[i + d] ^= diff;
+            }
+        }
+#pragma unroll
+        for (uint i = 0; i < 8; ++i) packed[t][i] = v[i];
+    }
+    // A zero ring skips all arithmetic. All threads must reach the barrier.
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint prime = 0; prime < 2; ++prime) {
+        uint p = prime ? 2147478017u : 2147483137u;
+        device const uint *lut = table + (prime * 32 + t / 8) * 1024;
+        uint acc[8] = {};
+        for (uint r = 0; r < 256; ++r) {
+            if (!live[r]) continue;
+            uint ix = packed[r][t & 7];
+            uint x = red31(lut[ix & 255] + lut[256 + ((ix >> 8) & 255)], p) +
+                     red31(lut[512 + ((ix >> 16) & 255)] + lut[768 + (ix >> 24)], p);
+#pragma unroll
+            for (uint d = 4; d; d >>= 1) {
+                uint y = simd_shuffle_xor(x, ushort(d));
+                uint2 z = tw[prime * 256 + (256 + t) / (2 * d)];
+                uint lo = red31(t & d ? y : x, p), hi = mulp31(t & d ? x : y, z, p);
+                x = lo + (t & d ? p - hi : hi);
+            }
+#pragma unroll
+            for (uint h = 0; h < 8; ++h) {
+                if (h >= rank) break;
+                uint s = key[((prime * 256 + r) * rank + h) * 256 + t];
+                acc[h] = red31(acc[h] + mulp31(x, uint2(mulhi(s, p) + uint(s != 0), s), p), p);
+            }
+        }
+        for (uint h = 0; h < rank; ++h)
+            out[((col * 2 + prime) * rank + h) * 256 + t] = acc[h];
+    }
+}
+
 // One threadgroup per [prime in 0..1, freq_subtree f in 0..31, col_tile].
 // Because `rings_blk = 256`, ONE single pass covers all 256 rings in registers with ZERO atomic/tile combine!
 kernel void compact8_blk(device const uint *wt [[buffer(0)]], device const uint *key [[buffer(1)]],
@@ -246,6 +306,26 @@ inline ulong plus61(ulong x, ulong y) { return min(x + y, x + y - Q61); }
 inline ulong sub61(ulong x, ulong y) { return min(x - y, x + Q61 - y); }
 inline Ext61 addf(Ext61 x, Ext61 y) { return {plus61(x.a, y.a), plus61(x.b, y.b), plus61(x.c, y.c)}; }
 inline Ext61 subf(Ext61 x, Ext61 y) { return {sub61(x.a, y.a), sub61(x.b, y.b), sub61(x.c, y.c)}; }
+
+// One SIMD group reads one word per input column. The first byte's
+// subset table includes the constant -gamma exactly once.
+kernel void leaf_from_bits(device const uint *v [[buffer(0)]],
+                           device const Dual61 *lut [[buffer(1)]],
+                           device Dual61 *out [[buffer(2)]], PARAM,
+                           uint row [[thread_position_in_grid]]) {
+    uint stride = cfg.x, word = row / 32, bit = row % 32;
+    Dual61 sum = {};
+    for (uint g = 0; g < cfg.y; ++g) {
+        uint ix = 0;
+        for (uint i = 0; i < 8; ++i)
+            ix |= ((v[(8 * g + i) * stride + word] >> bit) & 1u) << i;
+        Dual61 pair = lut[g * 256 + ix];
+        sum.x = addf(sum.x, pair.x);
+        sum.y = addf(sum.y, pair.y);
+    }
+    out[row] = sum;
+}
+
 inline Ext61 mulf(Ext61 x, Ext61 y) {
     ulong a = prod61(x.a, y.a) + 5ul * plus61(prod61(x.b, y.c), prod61(x.c, y.b));
     ulong b = prod61(x.a, y.b) + prod61(x.b, y.a) + 5ul * prod61(x.c, y.c);

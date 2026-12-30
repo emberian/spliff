@@ -599,8 +599,6 @@ pub(crate) fn combined(
     if extra_folds(last.len) {
         last = digit_hop(tr, last, 4)?;
         tr.profile("digit-fold-4");
-        last = digit_hop(tr, last, 5)?;
-        tr.profile("digit-fold-5");
     }
     terminal::open(tr, last)
 }

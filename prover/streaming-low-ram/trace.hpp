@@ -1,4 +1,5 @@
 #pragma once
+#include <spliff/epoch_fold.hpp>
 namespace forest {
 // Included in the prover only. A column is a complete heap plus one
 // tail input. The secret seed and the tail are fixed across proof reads.
@@ -7,23 +8,16 @@ struct Trace {
     Digest seed = os_urandom_32();
     vector<Input> last;
     Digest digest;
+    double read_ms = 0;
+    // One block of lookahead per side. Consecutive requests can share
+    // a heap, transpose and backwards slice, including a partial tail.
+    struct Next {
+        int block = -1;
+        vector<u32> data;
+    } next[2];
 
     explicit Trace(const Forest &f, bool broken)
         : forest(f), digest(f.prepare(seed, last, broken)) {}
-
-    // Transpose 32 32-bit words per NEON lane. Bit zero of each
-    // output wire is the first node in the group.
-    template <int D = 16> static void transpose(uint32x4_t *x) {
-        for (int i = 0; i < 32; i += 2 * D)
-            for (int j = i; j < i + D; ++j) {
-                auto &a = x[j], &b = x[j + D];
-                auto swap = (vshrq_n_u32(a, D) ^ b) & vdupq_n_u32(~0u / ((1u << D) + 1));
-                a ^= vshlq_n_u32(swap, D);
-                b ^= swap;
-            }
-        if constexpr (D > 1)
-            transpose<D / 2>(x);
-    }
 
     vector<Input> inputs(int col) const {
         State root;
@@ -37,7 +31,7 @@ struct Trace {
             uint32x4_t tile[32]{};
             for (size_t i = 0; i < nodes.size(); ++i)
                 tile[i % 32][i / 32] = nodes[i][k];
-            transpose(tile);
+            transpose_bit_planes(tile);
             memcpy(in + k * 32, tile, sizeof(tile));
         }
     }
@@ -52,14 +46,14 @@ struct Trace {
         vector<Gate> gates;
         vector<u16> outputs;
 
-        Plan(const Forest &f, bool side, int block) {
+        Plan(const Forest &f, bool side, int block, bool pair) {
             auto &d = f.cone;
             SPLIFF_CHECK(d.total_wires() <= 65536 && d.inputs == 768 && d.outputs == 256);
             int height = 65536 / f.lanes;
             u32 first = block * height;
             SPLIFF_CHECK(first < d.n + d.outputs);
             vector<u8> needed(d.total_wires());
-            for (u32 r = first; r < std::min(first + height, d.n + d.outputs); ++r) {
+            for (u32 r = first; r < std::min(first + height * (pair ? 2 : 1), d.n + d.outputs); ++r) {
                 u32 id = side ? (r < d.n ? d.v_rows[r] : 0)
                               : (r < d.n ? d.wbase + r : d.out_wires[r - d.n]);
                 outputs.push_back(u16(id));
@@ -108,40 +102,57 @@ struct Trace {
             }
         }
 
-        void fill(const Trace &trace, int col, uint32x4_t *x, u32 *dst) const {
+        void fill(const Trace &trace, int col, uint32x4_t *x, u32 *dst, u32 *lookahead) const {
             auto nodes = trace.inputs(col);
             auto &f = trace.forest;
             x[0] = {};
             x[1] = vdupq_n_u32(~0u);
             if (outputs.size() * f.lanes < 65536 || f.lanes < 32)
                 std::fill_n(dst, 2048, 0);
+            if (lookahead && (outputs.size() * f.lanes < 131072 || f.lanes < 32))
+                std::fill_n(lookahead, 2048, 0);
             for (int base = 0; base < f.lanes; base += 128) {
                 slice(std::span(nodes).subspan(base, std::min(128, f.lanes - base)), x + 2);
                 std::copy_n(x + 2, 768, x + f.cone.wbase);
                 run(x);
                 for (size_t j = 0; j < outputs.size(); ++j) {
                     int bit = j * f.lanes + base;
+                    auto out = bit < 65536 ? dst : lookahead;
+                    bit %= 65536;
                     auto y = x[outputs[j]];
                     if (f.lanes >= 128)
-                        vst1q_u32(dst + bit / 32, y);
+                        vst1q_u32(out + bit / 32, y);
                     else if (f.lanes >= 32)
-                        memcpy(dst + bit / 32, &y, f.lanes / 8);
+                        memcpy(out + bit / 32, &y, f.lanes / 8);
                     else
-                        dst[bit / 32] |= (y[0] & ((1u << f.lanes) - 1)) << (bit % 32);
+                        out[bit / 32] |= (y[0] & ((1u << f.lanes) - 1)) << (bit % 32);
                 }
             }
         }
     };
 
-    void operator()(bool side, int block, std::span<u32> dst) const {
+    void operator()(bool side, int block, std::span<u32> dst) {
+        double start = now_ms();
         SPLIFF_CHECK(block >= 0 && dst.size() == size_t(forest.k) * 2048);
-        Plan plan(forest, side, block);
+        auto &cache = next[side];
+        if (block == cache.block) {
+            std::copy_n(cache.data.data(), dst.size(), dst.data());
+            cache.block = -1;
+            read_ms += now_ms() - start;
+            return;
+        }
+        bool pair = (block + 1) * (65536 / forest.lanes) < int(forest.cone.n + forest.cone.outputs);
+        cache.block = pair ? block + 1 : -1;
+        if (pair) cache.data.resize(dst.size());
+        Plan plan(forest, side, block, pair);
         int workers = std::min(g_max_threads, forest.k);
         par_for(workers, [&](int t) {
             vector<uint32x4_t> wires(forest.cone.total_wires());
             for (int c = t; c < forest.k; c += workers)
-                plan.fill(*this, c, wires.data(), dst.data() + 2048 * c);
+                plan.fill(*this, c, wires.data(), dst.data() + 2048 * c,
+                          pair ? cache.data.data() + 2048 * c : nullptr);
         });
+        read_ms += now_ms() - start;
     }
 
     // Independent full-column reference. The library solves every
@@ -193,7 +204,7 @@ struct Trace {
 
     // The reference emits columns, whereas the prover requests blocks.
     // Compare the entire padded streams with one digest per column.
-    void compare(const vector<array<Digest, 2>> &expected, int blocks) const {
+    void compare(const vector<array<Digest, 2>> &expected, int blocks) {
         vector<u32> block(size_t(forest.k) * 2048);
         for (bool side : {false, true}) {
             vector<Hash> columns(forest.k, Hash("spliff/forest/check-column/v1"));
@@ -205,69 +216,13 @@ struct Trace {
             for (int c = 0; c < forest.k; ++c)
                 if (columns[c].digest() != expected[c][side])
                     throw std::runtime_error("streamed trace differs from the SHA reference");
+            next[side] = {};
         }
     }
 
-    // Standalone exercise of the signed bit-plane reset. Each epoch
-    // has room for 1024 SHA witnesses, or 342 carry planes and 682
-    // fresh witnesses. This is a local check, never a proof message.
-    struct Epochs {
-        static constexpr int K = 1024, T = 19, width = 18;
-        static constexpr int shift = 1 << (width - 1);
-        static_assert(K * 127 < shift && width * T < K);
-        const int rows, words;
-        Int8Folder folder;
-        vector<u32> packed;
-        vector<i32> folded;
-        int used = 0, number = 0;
-
-        explicit Epochs(int n)
-            : rows(n), words(n / 32), folder(K, T, n), packed(K * words), folded(T * rows) {
-            SPLIFF_CHECK(n % 32 == 0);
-        }
-
-        void reset() {
-            std::fill(packed.begin() + used * words, packed.end(), 0);
-            Hash h("spliff/forest/check-reset/v1");
-            h.put(number);
-            h.bytes(packed.data(), packed.size() * sizeof(u32));
-            folder.sample(h);
-            folder.fold_cpu_raw(packed.data(), folded.data(), rows);
-            // Check a different row of the AMX product against an exact dot product.
-            int sample = (number * 7919) % rows;
-            for (int t = 0; t < T; ++t) {
-                int sum = 0;
-                for (int c = 0; c < used; ++c)
-                    if ((packed[c * words + sample / 32] >> (sample % 32)) & 1)
-                        sum += folder.alpha[c * T + t];
-                SPLIFF_CHECK(folded[sample * T + t] == sum);
-            }
-
-            // Transpose four coordinates at once. Store only 18 planes,
-            // then recompose from those stored words and check all rows.
-            for (int t = 0; t < T; t += 4)
-                for (int w = 0; w < words; ++w) {
-                    uint32x4_t tile[32]{};
-                    int live = std::min(4, T - t);
-                    for (int j = 0; j < 32; ++j)
-                        for (int k = 0; k < live; ++k)
-                            tile[j][k] = folded[(32 * w + j) * T + t + k] + shift;
-                    transpose(tile);
-                    for (int b = 0; b < width; ++b)
-                        for (int k = 0; k < live; ++k)
-                            packed[((t + k) * width + b) * words + w] = tile[b][k];
-                    std::fill_n(tile, 32, uint32x4_t{});
-                    for (int b = 0; b < width; ++b)
-                        for (int k = 0; k < live; ++k)
-                            tile[b][k] = packed[((t + k) * width + b) * words + w];
-                    transpose(tile);
-                    for (int j = 0; j < 32; ++j)
-                        for (int k = 0; k < live; ++k)
-                            SPLIFF_CHECK(int(tile[j][k]) - shift == folded[(32 * w + j) * T + t + k]);
-                }
-            ++number;
-            used = T * width;
-        }
+    struct Epochs : CheckedEpochFold<1024, 19, 18> {
+        static_assert(K * 127 < shift);
+        explicit Epochs(int n) : CheckedEpochFold(n, "spliff/forest/check-reset/v1") {}
 
         void append(std::span<const u32> w, int lanes) {
             // Reorient [row][lane] into [lane][row]. An epoch may
@@ -285,7 +240,7 @@ struct Trace {
                         else
                             tile[j][0] = w[bit / 32] >> (bit % 32);
                     }
-                    transpose(tile);
+                    transpose_bit_planes(tile);
                     for (int j = 0; j < n; ++j) {
                         int lane = (base % 128) + j;
                         packed[(used + j) * words + r / 32] = tile[lane % 32][lane / 32];
@@ -301,7 +256,7 @@ struct Trace {
 
     // Visit each reference column once. Only digests survive the column,
     // including for links whose other endpoint is in a later heap.
-    int check(const StreamedRelation &rel, bool reset) const {
+    int check(const StreamedRelation &rel, bool reset) {
         std::optional<Epochs> epochs;
         if (reset)
             epochs.emplace(rel.shape.n);
@@ -347,8 +302,11 @@ struct Trace {
                 throw std::runtime_error("inconsistent trace link");
         if (!epochs)
             compare(expected, rel.shape.B_blks);
-        if (epochs && (!epochs->number || epochs->used > Epochs::T * Epochs::width))
-            epochs->reset();
+        if (epochs) {
+            if (epochs->used > Epochs::T * Epochs::width) epochs->reset();
+            constexpr int fresh = Epochs::K - Epochs::T * Epochs::width;
+            SPLIFF_CHECK(epochs->number == (forest.k * forest.lanes + fresh - 1) / fresh);
+        }
         return epochs ? epochs->number : 0;
     }
 };

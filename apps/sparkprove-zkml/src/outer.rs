@@ -440,6 +440,12 @@ impl Batch {
     }
 }
 impl Carry {
+    // In the last opening the folded column can be committed directly.
+    // Earlier hops still need two radix-65536 digits per coefficient.
+    pub fn folded_len(&self) -> usize {
+        self.key.n
+    }
+
     // Only call after committing raw, especially the folded coefficients z.
     pub fn equations(&self, tr: &mut Tape, n: usize) -> Form {
         let mut rng = tr.coins("committed fold equations");
@@ -639,25 +645,33 @@ impl Carry {
             rot[q][i] += u;
         }
         correlations(&mut rot, &y);
+        let rotations = cm.chunks_exact(D).chain(rot.iter().map(|v| &v[..]));
+        #[cfg(target_arch = "wasm32")]
+        let rotation_dot = {
+            let rows: Vec<_> = rotations.map(crate::simd::signed_table).collect();
+            move |j: usize, c: &Challenge| crate::simd::signed_sum(&rows[j], &c.terms)
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let rotation_dot = {
+            let rows: Vec<_> = rotations.collect();
+            move |j: usize, c: &Challenge| {
+                c.terms
+                    .iter()
+                    .fold(ZERO, |v, &(k, sign)| v + rows[j][k].times(sign))
+            }
+        };
         p.total += self
             .challenges
             .par_iter()
             .enumerate()
             .map(|(i, c)| {
                 let mut sum = ZERO;
-                for (j, row) in cm.chunks_exact(D).enumerate() {
-                    let mut v = ZERO;
-                    for &(k, sign) in &c.terms {
-                        v += row[k].times(sign);
-                    }
-                    sum -= hi.at(self.cm[i] / (4 * D) + j) * v;
+                for j in 0..RANK {
+                    sum -= hi.at(self.cm[i] / (4 * D) + j) * rotation_dot(j, c);
                 }
                 let scale = b * self.coeff * ec[i];
                 for q in 0..3 {
-                    let mut v = scale * ev[q];
-                    for &(k, s) in &c.terms {
-                        v -= rot[q][k].times(s);
-                    }
+                    let v = scale * ev[q] - rotation_dot(RANK + q, c);
                     sum += hi.at(self.eval / (4 * D) + 3 * i + q) * v;
                 }
                 sum
@@ -697,7 +711,7 @@ impl Carry {
         Ok(cols)
     }
 }
-// For short columns the two extra pairs of deferred roots can cost
+// For short columns an extra pair of deferred roots can cost
 // more bridge rings than the folds remove.
 pub(crate) fn extra_folds(len: usize) -> bool {
     len > 200_000
@@ -707,13 +721,21 @@ pub(crate) fn hop_shape(len: usize, hop: usize) -> (&'static str, &'static str, 
         2 => ("digit hop 2", "digit commitments 2"),
         3 => ("digit hop 3", "digit commitments 3"),
         4 => ("digit hop 4", "digit commitments 4"),
-        5 => ("digit hop 5", "digit commitments 5"),
         _ => unreachable!(),
     };
-    // Minimize 2*(h+BLIND) folded digits plus k*(4*C+12*D) image digits.
+    // Earlier steps use two radix-65536 digits for each folded
+    // coefficient. The last uses five base-85 digits and three per
+    // image digit. Blinds and the padded sumcheck mask are fixed costs.
     let h = (12..=20)
         .map(|i| 1usize << i)
-        .min_by_key(|&h| 2 * h + len.div_ceil(h) * (4 * C + 12 * D))
+        .min_by_key(|&h| {
+            let images = len.div_ceil(h) * (4 * C + 12 * D);
+            if hop == 4 {
+                5 * h + 3 * images
+            } else {
+                2 * h + images
+            }
+        })
         .unwrap();
     (key_label, root_label, h, len.div_ceil(h))
 }

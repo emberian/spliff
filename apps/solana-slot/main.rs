@@ -1,3 +1,4 @@
+#![recursion_limit = "256"]
 mod bank;
 mod finality;
 mod ledger;
@@ -13,6 +14,7 @@ use solana_transaction::versioned::VersionedTransaction;
 use std::{
     collections::{HashMap, HashSet},
     env, fs,
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     time::Instant,
 };
 
@@ -84,9 +86,11 @@ fn main() {
     let mut strict = false;
     let mut self_check = env::var("SLOT_SELF_CHECK").as_deref() == Ok("1");
     let mut output = None;
+    let mut export = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--self-check" => self_check = true,
+            "--cuda-export" => export = Some(args.next().expect("private staging directory")),
             "--out" => output = Some(args.next().expect("output directory")),
             "--solcap-dir" => root = args.next(),
             "--slot" => slot = args.next().unwrap().parse().unwrap(),
@@ -100,6 +104,17 @@ fn main() {
         mutation.is_empty() || warm == 0,
         "mutations must run separately"
     );
+    if let Some(dir) = &export {
+        assert!(
+            output.is_none() && mutation.is_empty(),
+            "CUDA export is a separate mode"
+        );
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .expect("create private staging directory");
+    }
     rayon::ThreadPoolBuilder::new()
         .num_threads(12)
         .build_global()
@@ -334,6 +349,24 @@ fn main() {
                 0
             }
         ];
+        let intake_ms = ms(t);
+        // Rebuild the entire slab on warm trials. Serialize just the final one.
+        let staging = export.as_ref().filter(|_| iteration == warm).map(|dir| {
+            let dir = Path::new(dir);
+            let path = dir.join(format!(".{slot}.{}.witness", std::process::id()));
+            let file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)
+                .expect("create private witness");
+            (dir, path, file)
+        });
+        let mode = match &staging {
+            Some((_, _, file)) => native::Mode::Export(file),
+            None if export.is_some() => native::Mode::Pack,
+            None => native::Mode::Prove,
+        };
         let native = native::check(
             &stats,
             &wide,
@@ -341,10 +374,18 @@ fn main() {
             &opened.packets,
             &claim,
             &mut proof,
+            mode,
             &mutation,
             self_check,
         );
         let witness_ms = ms(t);
+        if let Some((dir, path, file)) = staging {
+            drop(file);
+            fs::rename(path, dir.join(format!("{slot}.witness")))
+                .expect("publish complete witness");
+            fs::write(dir.join(format!("{slot}.header")), &header).unwrap();
+            fs::write(dir.join(format!("{slot}.prefix")), &body).unwrap();
+        }
         let proof_bytes = output
             .as_ref()
             .filter(|_| produce)
@@ -357,7 +398,7 @@ fn main() {
         "agave_sha256":stats.digest,"bank_changes":stats.changed,"tx_changes":stats.tx_changes,
         "program_accounts":plan.loaded,"invoked_texts":stats.texts.len(),"waves":stats.waves,"vm_calls":stats.counts,"steps":stats.steps,
         "memory":stats.memory,"arithmetic":stats.arithmetic,"pda":stats.pda.len(),
-        "setup_ms":setup,"ledger_ms":ledger_ms,"exec_parts_ms":stats.breakdown,"execution_ms":exec_ms,"witness_ms":witness_ms,"ledger_proof_bytes":proof_bytes,"header_bytes":header.len(),"total_ms":ms(t)});
+        "cuda_export":export.is_some(),"intake_ms":intake_ms,"setup_ms":setup,"ledger_ms":ledger_ms,"exec_parts_ms":stats.breakdown,"execution_ms":exec_ms,"witness_ms":witness_ms,"ledger_proof_bytes":proof_bytes,"header_bytes":header.len(),"total_ms":ms(t)});
         if !mutation.is_empty() {
             eprintln!("mutation escaped rejection: {mutation}");
             std::process::exit(2);

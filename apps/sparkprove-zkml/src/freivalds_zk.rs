@@ -61,6 +61,9 @@ impl Coeff {
                 let mut r =
                     Coins::new(blake3::keyed_hash(&seed, &(i as u64).to_le_bytes()).as_bytes());
                 let mut v = vec![ZERO; m.mats[g.matrices[0]].rows];
+                #[cfg(target_arch = "wasm32")]
+                crate::simd::freivalds(&mut r, &mut v);
+                #[cfg(not(target_arch = "wasm32"))]
                 for _ in 0..18 {
                     let a = r.f();
                     // Every signed byte is a sum of two nibble multiples.
@@ -634,7 +637,7 @@ pub fn adjoint(c: &Cone, m: &Model, a: Coeff, mut s: Adjoint) {
     // The verifier needs only an inner product. Evaluate bit spans once
     // and bypass the three dense per-cell gradient arrays entirely.
     let verifying = s.f.point.is_some();
-    let mut spans: Vec<F> = if let Some(p) = s.f.point.as_ref() {
+    let spans: Vec<F> = if let Some(p) = s.f.point.as_ref() {
         let mut out = vec![ZERO; c.cells.len()];
         out.par_chunks_mut(4096)
             .enumerate()
@@ -642,19 +645,31 @@ pub fn adjoint(c: &Cone, m: &Model, a: Coeff, mut s: Adjoint) {
                 let start = block * 4096;
                 let mut i = start;
                 let mut lookup = c.lookups.partition_point(|l| l.col as usize + 16 <= start);
+                // Selector and routed ranges are contracted separately.
+                // Both lists follow cell allocation order.
+                let mut bank = c
+                    .routed_banks
+                    .partition_point(|b| b.first + b.width <= start);
                 while i < start + dst.len() {
-                    let stop = c
+                    let selectors = c
                         .lookups
                         .get(lookup)
                         .map_or(c.cells.len(), |l| l.row as usize);
+                    let routed = c.routed_banks.get(bank);
+                    let stop = selectors.min(routed.map_or(c.cells.len(), |b| b.first));
                     let end = stop.min(start + dst.len());
                     while i < end {
                         let cell = c.cells[i];
                         dst[i - start] = p.span(base + cell.start as usize, cell.bits as usize);
                         i += 1;
                     }
-                    i = stop + 32;
-                    lookup += 1;
+                    if stop == selectors {
+                        i = stop + 32;
+                        lookup += 1;
+                    } else {
+                        i = stop + routed.unwrap().width;
+                        bank += 1;
+                    }
                 }
             });
         out
@@ -703,9 +718,6 @@ pub fn adjoint(c: &Cone, m: &Model, a: Coeff, mut s: Adjoint) {
                     val * routed - sum * spans[col.selector] * ordinary
                 })
                 .reduce(|| ZERO, |x, y| x + y);
-            for col in &c.routed_banks {
-                spans[col.first..][..col.width].fill(ZERO);
-            }
         }
     }
     let mut grad = if verifying {

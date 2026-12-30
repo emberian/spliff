@@ -13,8 +13,7 @@ use std::{
     ops::{Add, Mul, Sub},
 };
 
-pub const Q: u64 = (1 << 36) - 303;
-const OMEGA: u64 = 56092626265;
+use crate::q36::{mul, red, reduce, MASK, OMEGA, Q};
 const BLIND: usize = 23;
 const STRIDE: usize = 10 * C / 64 + BLIND;
 const BASE: u64 = 149;
@@ -23,26 +22,6 @@ const AUX: usize = 3;
 const REPS: usize = 5;
 const CHECKS: usize = 33;
 const EXP: [usize; 8] = [1, 9, 5, 13, 3, 11, 7, 15];
-const MASK: u64 = (1 << 36) - 1;
-#[inline(always)]
-fn red(x: u64) -> u64 {
-    if x >= Q {
-        x - Q
-    } else {
-        x
-    }
-}
-#[inline(always)]
-fn reduce(x: u64) -> u64 {
-    let x = (x & MASK) + 303 * (x >> 36);
-    red((x & MASK) + 303 * (x >> 36))
-}
-#[inline(always)]
-fn mul(a: u64, b: u64) -> u64 {
-    let x = (a & 0x3ffff) * b;
-    let y = (a >> 18) * b;
-    reduce(x + ((y & 0x3ffff) << 18) + 303 * (y >> 18))
-}
 fn signed(v: i64) -> u64 {
     if v < 0 {
         (v + Q as i64) as u64
@@ -305,16 +284,25 @@ impl Wire<'_> {
 }
 
 #[derive(Default)]
-struct Keys(BTreeMap<(usize, usize), Vec<Slots>>);
+struct Keys {
+    slots: BTreeMap<(usize, usize), Vec<Slots>>,
+    matrices: BTreeMap<(usize, usize), crate::poly::Matrix>,
+}
 thread_local! {
     static KEYS: RefCell<Keys> = RefCell::default();
 }
 pub fn clear() {
-    KEYS.with_borrow_mut(|k| k.0.clear())
+    KEYS.with_borrow_mut(|k| *k = Keys::default())
 }
 impl Keys {
+    fn ensure_evaluated(&mut self, id: usize, n: usize, rank: usize) {
+        self.matrices
+            .entry((id, rank))
+            .or_default()
+            .ensure(id, n, rank);
+    }
     fn ensure(&mut self, id: usize, n: usize, rank: usize) {
-        let v = self.0.entry((id, rank)).or_default();
+        let v = self.slots.entry((id, rank)).or_default();
         if v.len() >= n * rank {
             return;
         }
@@ -331,7 +319,7 @@ impl Keys {
         });
     }
     fn matrix(&self, id: usize, n: usize, rank: usize) -> &[Slots] {
-        &self.0[&(id, rank)][..n * rank]
+        &self.slots[&(id, rank)][..n * rank]
     }
     fn project(&self, id: usize, alpha: &[K], dst: &mut [Slots]) {
         let rank = alpha.len() / 8;
@@ -394,8 +382,8 @@ impl Hop {
         let (m, rank, dz, row_op) = [
             (32, 5, 3, 3210),
             (12, 5, 2, 1378),
+            (8, 5, 2, 992),
             (6, 5, 2, 790),
-            (4, 5, 2, 580),
             (3, 27, 0, 472),
         ][step];
         let h = rings.div_ceil(m);
@@ -425,8 +413,8 @@ impl Hop {
         }
     }
 }
-fn layout(count: usize, len: usize) -> Check<(usize, [Hop; 5])> {
-    let digits = count * STRIDE * 64 + 3 * len + 64 * BLIND;
+fn layout(count: usize, len: usize, folded: usize) -> Check<(usize, [Hop; 5])> {
+    let digits = count * STRIDE * 64 + 3 * len - folded + 64 * BLIND;
     if digits % 64 != 0 || digits > 2_000_000 {
         return Err("bridge size");
     }
@@ -441,16 +429,18 @@ fn layout(count: usize, len: usize) -> Check<(usize, [Hop; 5])> {
         }),
     ))
 }
-pub fn prepare(count: usize, len: usize) -> Check<()> {
-    let (rings, hops) = layout(count, len)?;
+pub fn prepare(count: usize, len: usize, folded: usize) -> Check<()> {
+    let (rings, hops) = layout(count, len, folded)?;
     KEYS.with_borrow_mut(|k| {
         for i in 0..count {
-            k.ensure(i, STRIDE, 6)
+            k.ensure_evaluated(i, STRIDE, 6)
         }
-        k.ensure(count, rings - AUX - PLANES - count * STRIDE, 7);
+        k.ensure_evaluated(count, rings - AUX - PLANES - count * STRIDE, 7);
         for h in hops {
-            k.ensure(h.id, h.n, h.rank);
-            if h.dz != 0 {
+            if h.dz == 0 {
+                k.ensure_evaluated(h.id, h.n, h.rank);
+            } else {
+                k.ensure(h.id, h.n, h.rank);
                 k.ensure(h.id + 1, h.cm, 6);
                 k.ensure(h.id + 2, h.ev, 6)
             }
@@ -460,26 +450,25 @@ pub fn prepare(count: usize, len: usize) -> Check<()> {
 }
 // Inverse lift of the 61-bit equation. Each digit of a radix-85
 // preimage is checked in all five independent limb combinations.
-fn bridge(
-    keys: &Keys,
-    t: &mut Wire,
-    rings: usize,
-    count: usize,
-    img: &[u64],
-    target: F,
-) -> Check<(Form, Lift)> {
+fn bridge(t: &mut Wire, rings: usize, count: usize, img: &[u64], target: F) -> Check<(Form, Lift)> {
     let data = rings - AUX - PLANES;
-    let mut f = Form::new(rings);
+    // The first sumcheck point is known before the verifier needs the
+    // coefficient. Keep the matrix projections factored until then.
+    let mut f = Form::new(PLANES);
+    let mut alphas = Vec::with_capacity(count + 1);
     for i in 0..=count {
-        let n = if i < count { STRIDE } else { data - i * STRIDE };
         let rank = if i < count { 6 } else { 7 };
         let image: Vec<_> = img[i * 6 * 64..][..rank * 64]
             .chunks_exact(8)
             .map(|v| K(v.try_into().unwrap()))
             .collect();
-        f.bind(keys, t, i, i * STRIDE, n, &image);
+        let a = t.alpha(i, rank);
+        for (&x, &y) in a.iter().zip(&image) {
+            f.target = f.target + x * y;
+        }
+        alphas.push(a);
     }
-    profile("cap matrices");
+
     let mut beta = [[0; REPS]; CHECKS];
     let mut extras = [[0; AUX * 64]; REPS];
     let mut lift = [ZERO; REPS];
@@ -513,12 +502,13 @@ fn bridge(
     }
     let mu: [K; REPS] = from_fn(|i| t.coin("combine lifts", i));
     for i in 0..REPS {
-        f.plane(data + AUX, i, mu[i].scale(pad[i]), PLANES);
+        f.plane(0, i, mu[i].scale(pad[i]), PLANES);
         f.target = f.target + mu[i] * lift[i];
     }
     Ok((
         f,
         Lift {
+            alphas,
             beta,
             mu,
             extras,
@@ -527,21 +517,46 @@ fn bridge(
     ))
 }
 struct Lift {
+    alphas: Vec<Vec<K>>,
     beta: [[u64; REPS]; CHECKS],
     mu: [K; REPS],
     extras: [[u64; AUX * 64]; REPS],
     data: usize,
 }
 impl Lift {
+    // Use associativity in K to contract the ring index before the
+    // rank and slot indices. The same row weights apply to every slot.
+    fn matrices(&self, keys: &Keys, h: usize, end: &End) -> K {
+        let mut total = ZERO;
+        for (i, a) in self.alphas.iter().enumerate() {
+            let start = i * STRIDE;
+            let n = if i + 1 == self.alphas.len() {
+                self.data - start
+            } else {
+                STRIDE
+            };
+            let m = &keys.matrices[&(i, a.len() / 8)];
+            let v = m.apply(n, true, |r, _| {
+                let j = start + r;
+                (end.er[j % h] * end.ec[j / h]).0
+            });
+            for (j, (&u, x)) in a.iter().zip(v).enumerate() {
+                total = total + u * K(x) * end.es[j % 8];
+            }
+        }
+        total
+    }
+
     // The dual slot map is linear over Q. Contract rings at the checked
     // sumcheck point first, then apply the map only to the 64 remaining
     // coordinates of each projection.
-    fn at(self, w: &[F], count: usize, h: usize, end: &End) -> K {
+    fn at(self, w: &[F], count: usize, z_len: usize, h: usize, end: &End) -> K {
         let Self {
             beta,
             mu,
             extras,
             data,
+            ..
         } = self;
         // One 32-byte lookup supplies all five limb projections. A sum
         // of 33 residues fits in 42 bits. Each of the first three lanes
@@ -592,7 +607,13 @@ impl Lift {
         let mut pos = 0;
         for (i, &weight) in w.iter().enumerate() {
             let mut v = weight;
-            let digits = if i < count * C { 10 } else { 3 };
+            let digits = if i < count * C {
+                10
+            } else if i < w.len() - z_len {
+                3
+            } else {
+                5
+            };
             for digit in 0..digits {
                 use core::arch::wasm32::*;
                 let mut sums = [[u64x2_splat(0); 2]; 3];
@@ -655,28 +676,52 @@ impl Lift {
     }
 }
 
-type Gram = [i128; 64];
+type Gram = [i64; 64];
+// For each column ||c||_1 = 50 bounds |g(zeta)| by 2500. Row tests
+// sum at most 32 accepted columns, so |g(zeta)| <= 32*289 < 2^14.
+// Each coefficient of g^k is bounded by the largest |g(zeta)|^k.
+// Squaring up to g^4 therefore fits in i64 even in partial sums
+// (64 * (32*289)^4 < 2^63). Only the last square needs wide products.
 fn below(mut g: Gram, limit: u64) -> bool {
-    // The Gram and all its powers are invariant under X -> 1/X.
-    // Compute only coefficients 0..31 and recover the other half.
-    for _ in 0..3 {
+    // g is invariant under X -> 1/X. Terms i and k-i in a
+    // coefficient of its square coincide, including the wrap sign.
+    macro_rules! square {
+        ($k:expr, $t:ty) => {{
+            let k = $k;
+            let mut v: $t = 0;
+            for i in 0..(k + 1) / 2 {
+                v += g[i] as $t * g[k - i] as $t;
+            }
+            for i in k + 1..(64 + k + 1) / 2 {
+                v -= g[i] as $t * g[64 + k - i] as $t;
+            }
+            v *= 2;
+            if k % 2 == 0 {
+                v += (g[k / 2] as $t).pow(2) - (g[32 + k / 2] as $t).pow(2);
+            }
+            v
+        }};
+    }
+    for _ in 0..2 {
         let mut sq = [0; 64];
         for k in 0..32 {
-            let mut v = 0;
-            for i in 0..=k {
-                v += g[i] * g[k - i];
-            }
-            for i in k + 1..64 {
-                v -= g[i] * g[64 + k - i];
-            }
-            sq[k] = v;
+            sq[k] = square!(k, i64);
             if k > 0 {
-                sq[64 - k] = -v;
+                sq[64 - k] = -sq[k];
             }
         }
         g = sq;
     }
-    g.iter().map(|v| v.unsigned_abs()).sum::<u128>() <= (limit as u128).pow(8)
+    let bound = (limit as u128).pow(8);
+    let mut sum = 0;
+    for k in 0..32 {
+        let v = square!(k, i128).unsigned_abs();
+        sum += if k == 0 { v } else { 2 * v };
+        if sum > bound {
+            return false;
+        }
+    }
+    true
 }
 fn draw(tr: &blake3::Hasher, hop: Hop) -> Check<Vec<Slots>> {
     let mut base = blake3::Hasher::new();
@@ -723,7 +768,7 @@ fn draw(tr: &blake3::Hasher, hop: Hop) -> Check<Vec<Slots>> {
                     for i in 0..k {
                         v -= a[i] * a[i + 64 - k]
                     }
-                    g[k] = v as i128;
+                    g[k] = v;
                     if k > 0 {
                         g[64 - k] = -g[k];
                     }
@@ -755,7 +800,7 @@ struct End {
     claim: K,
 }
 impl Hop {
-    fn reduce(self, t: &mut Wire, f: Form) -> Check<End> {
+    fn reduce(self, t: &mut Wire, f: Form, offset: usize) -> Check<End> {
         let mut claim = f.target;
         let mut r = vec![];
         let mut mask = vec![];
@@ -777,16 +822,26 @@ impl Hop {
         let es = eq(&r[self.rows..self.rows + 3]);
         let ec = eq(&r[self.rows + 3..]);
         let mut coeff = ZERO;
-        for (col, &u) in f.q.chunks(self.h).zip(&ec) {
-            let mut v = ZERO;
-            for s in 0..8 {
-                let mut d = Dot::default();
-                for (q, x) in col.iter().zip(&er) {
-                    d.add(x, &q[s])
+        if offset != 0 {
+            for (i, row) in f.q.iter().enumerate() {
+                let j = i + offset;
+                let w = er[j % self.h] * ec[j / self.h];
+                for s in 0..8 {
+                    coeff = coeff + row[s] * es[s] * w;
                 }
-                v = v + d.value() * es[s];
             }
-            coeff = coeff + v * u;
+        } else {
+            for (col, &u) in f.q.chunks(self.h).zip(&ec) {
+                let mut v = ZERO;
+                for s in 0..8 {
+                    let mut d = Dot::default();
+                    for (q, x) in col.iter().zip(&er) {
+                        d.add(x, &q[s])
+                    }
+                    v = v + d.value() * es[s];
+                }
+                coeff = coeff + v * u;
+            }
         }
         Ok(End {
             er,
@@ -990,17 +1045,11 @@ fn finish(keys: &Keys, t: &mut Wire, h: Hop, e: End, images: &[K], var: u64) -> 
             }
         }
     }
-    let matrix = keys.matrix(h.id, h.n, h.rank);
-    let mut c = vec![ZERO; h.rank * 8];
-    for k in 0..h.rank {
-        for s in 0..8 {
-            let mut dot = Dot::default();
-            for (row, v) in matrix.chunks_exact(h.rank).zip(&z) {
-                dot.add(&row[k][s], &v[s])
-            }
-            c[8 * k + s] = dot.value();
-        }
-    }
+    let mut c: Vec<_> = keys.matrices[&(h.id, h.rank)]
+        .apply(h.n, false, |r, s| z[r][s].0)
+        .into_iter()
+        .map(K)
+        .collect();
     let a = draw(t.tr.clone().update(&digest), h)?;
     for (j, freq) in a.iter().enumerate() {
         for s in 0..8 {
@@ -1028,9 +1077,10 @@ pub fn verify(
     target: F,
     count: usize,
     len: usize,
+    folded: usize,
     buf: &[u8],
 ) -> Check<usize> {
-    let (rings, hops) = layout(count, len)?;
+    let (rings, hops) = layout(count, len, folded)?;
     let mut tr = blake3::Hasher::new();
     tr.update(b"sparkprove/r36/cascade/v4\0").update(seed);
     let mut t = Wire { tr, buf };
@@ -1040,14 +1090,16 @@ pub fn verify(
             let image = t.image(if h.dz == 0 { h.m * h.rank } else { 6 })?;
             let end = if let Some((p, cm, ev, end, a)) = prev.take() {
                 let f = p.equations(keys, &t, &cm, &ev, end, a);
-                let end = h.reduce(&mut t, f)?;
+                let end = h.reduce(&mut t, f, 0)?;
                 profile("cap fold");
                 end
             } else {
-                let (f, lift) = bridge(keys, &mut t, rings, count, img, target)?;
-                let mut e = h.reduce(&mut t, f)?;
+                let (f, lift) = bridge(&mut t, rings, count, img, target)?;
+                let mut e = h.reduce(&mut t, f, rings - PLANES)?;
                 profile("cap first sumcheck");
-                e.coeff = e.coeff + lift.at(w, count, h.h, &e);
+                e.coeff = e.coeff + lift.matrices(keys, h.h, &e);
+                profile("cap matrices");
+                e.coeff = e.coeff + lift.at(w, count, folded, h.h, &e);
                 profile("cap lift");
                 e
             };

@@ -35,10 +35,14 @@ def preflight(binary):
     return layout
 
 
-def commit(binary, private, dest):
+def commit(binary, private, dest, packed=False, replay=False):
+    action = "qwen4-check-opening" if replay else "qwen4-commit"
+    operations = ["commit"] if replay else ["commit", "outer"]
+    if packed:
+        operations.append("packed")
     with tempfile.TemporaryDirectory() as d:
         socket = Path(d) / "gpu.sock"
-        env = dict(os.environ, SPLIFF_KERNEL_SERVICE=str(socket), SPLIFF_KERNEL_OPS="commit,outer",
+        env = dict(os.environ, SPLIFF_KERNEL_SERVICE=str(socket), SPLIFF_KERNEL_OPS=",".join(operations),
                    XLA_PYTHON_CLIENT_PREALLOCATE="false")
         cmd = [sys.executable, "-B", "-m", "sgl_jax_prove.kernel_service", str(socket), "--once"]
         with subprocess.Popen(cmd, cwd=APP, env=env, stdout=sys.stderr) as service:
@@ -48,21 +52,25 @@ def commit(binary, private, dest):
                     if service.poll() is not None or time.monotonic() > deadline:
                         raise RuntimeError("kernel service unavailable")
                     time.sleep(0.1)
-                out = subprocess.check_output([binary, "qwen4-commit", private, dest], env=env, text=True)
+                out = subprocess.check_output([binary, action, private, dest], env=env, text=True)
                 if service.wait(timeout=60):
                     raise RuntimeError("kernel service failed")
             finally:
                 if service.poll() is None:
                     service.terminate()
     info = json.loads(out)
-    for name in ("commit", "outer"):
+    if replay and info["kernels"]["outer"]["remote_calls"]:
+        raise ValueError("expected CPU root reconstruction")
+    for name in operations:
+        if name == "packed":
+            continue
         kernel = info["kernels"][name]
         if not kernel["remote_calls"] or kernel["remote_calls"] != kernel["calls"]:
             raise ValueError(f"expected device kernel {name}")
     return info
 
 
-def run(binary, root, layout):
+def run(binary, root, layout, packed=False):
     ckpt.gpu()
     root.mkdir(parents=True, mode=0o700)
     private, key = root / "weights", root / "key"
@@ -72,17 +80,20 @@ def run(binary, root, layout):
     for name, size in layout.items():
         if (private / name).stat().st_size != size:
             raise ValueError(f"unexpected size for {name}")
-    offline = commit(binary, private, key)
+    offline = commit(binary, private, key, packed)
     (root / "offline.json").write_text(json.dumps(offline, indent=2) + "\n")
     forward = root / "forward.json"
-    subprocess.run([*runner, APP / "bench/qwen4_forward.py", private, forward], check=True)
+    subprocess.run([*runner, APP / "bench/qwen4_forward.py", private, forward, "--bin", binary], check=True)
     report = json.loads(forward.read_text())
     request = root / "qwen4_35b_64tok.req"
     model = key / "qwen4_35b.model"
     raw = struct.pack("<8sI48II16I", b"SPREQ001", 48, *report["prompt_ids"], 16, *report["generated_ids"])
     if request.read_bytes() != raw or os.path.getsize(model) != 14404:
         raise ValueError("unexpected public file format")
-    report.update(status="inference_and_offline_commitment_only", offline=offline,
+    replay = commit(binary, private, key, packed, replay=True)
+    if replay["columns"] != offline["columns"]:
+        raise ValueError("private opening geometry")
+    report.update(private_replay=replay, status="inference_and_offline_commitment_only", offline=offline,
                   request_bytes=os.path.getsize(request), model_bytes=os.path.getsize(model))
     (root / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
 
@@ -90,6 +101,7 @@ def run(binary, root, layout):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin", type=Path, required=True)
+    parser.add_argument("--packed", action="store_true", help="use CUDA and CuPy for packed bit columns")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--metadata-only", action="store_true")
     mode.add_argument("--private-run-dir", type=Path)
@@ -97,4 +109,4 @@ if __name__ == "__main__":
     binary = args.bin.resolve()
     layout = preflight(binary)
     if not args.metadata_only:
-        run(binary, args.private_run_dir.resolve(), layout)
+        run(binary, args.private_run_dir.resolve(), layout, args.packed)
