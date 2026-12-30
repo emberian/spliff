@@ -83,6 +83,7 @@ struct SharedImageFold {
     }
     void flush() {
         constexpr int tile = 8192;
+#ifdef __APPLE__
         par(12,[&](int task) {
             vector<float> input(panel*tile), out(T_FOLD*tile);
             for (int off = task*tile; off < block; off += tile*12) {
@@ -100,6 +101,47 @@ struct SharedImageFold {
                 else accumulate(wide);
             }
         });
+#elif defined(_WIN32)
+        par((block+tile-1)/tile,[&](int task) {
+            for (int j = 0; j < T_FOLD; ++j) {
+                int first = task*tile, end = std::min(block,first+tile);
+                for (int b = 0; b < pending; ++b) {
+                    auto src = digits.data()+b*block;
+                    i32 w = i32(beta[j*panel+b]);
+                    auto add = [&](auto *dst) {
+                        for (int i = first; i < end; ++i) dst[i] += w*src[i];
+                    };
+                    if (wide.empty()) add(sums.data()+j*block);
+                    else add(wide.data()+j*block);
+                }
+            }
+        });
+#else
+        par((block+tile-1)/tile,[&](int task) {
+            int first = task*tile, end = std::min(block,first+tile);
+            for (int i = first; i < end; i += 16) {
+                __m512i acc[T_FOLD]{};
+                for (int b = 0; b < pending; ++b) {
+                    auto d = _mm512_cvtepi8_epi32(_mm_loadu_si128(
+                        (const __m128i *)(digits.data()+b*block+i)));
+                    for (int j = 0; j < T_FOLD; ++j)
+                        acc[j] = _mm512_add_epi32(acc[j],_mm512_mullo_epi32(
+                            d,_mm512_set1_epi32(i32(beta[j*panel+b]))));
+                }
+                for (int j = 0; j < T_FOLD; ++j) {
+                    size_t offset = size_t(j)*block+i;
+                    if (wide.empty()) {
+                        auto dst = sums.data()+offset;
+                        _mm512_storeu_si512(dst,_mm512_add_epi32(acc[j],_mm512_loadu_si512(dst)));
+                    } else {
+                        alignas(64) i32 v[16];
+                        _mm512_store_si512(v,acc[j]);
+                        for (int k = 0; k < 16; ++k) wide[offset+k] += v[k];
+                    }
+                }
+            }
+        });
+#endif
         pending = 0;
     }
 };

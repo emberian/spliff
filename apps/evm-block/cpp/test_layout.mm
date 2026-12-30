@@ -3,6 +3,44 @@
 
 using namespace zkevm;
 
+// Encode at every admissible parameter independently of the production
+// writer. This covers both tie directions and the quotient cutoff.
+static void checkRice() {
+    auto test = [](const vector<i64> &v) {
+        const int best = computeOptimalGolombK(v.data(),v.size());
+        for (int k = 0; k <= 44; ++k) {
+            BitWriter w;
+            w.putByte(u8(k));
+            bool fits = true;
+            for (auto x : v) {
+                u64 z = x < 0 ? u64(-x)*2-1 : u64(x)*2;
+                if ((z>>k) > 4096) { fits = false; break; }
+                for (u64 i = z>>k; i; --i) w.putBits(1,1);
+                w.putBits(0,1);
+                if (k) w.putBits(z&((1ULL<<k)-1),k);
+            }
+            if (!fits) continue;
+            w.flushBits();
+            vector<i64> decoded(v.size());
+            BitReader r(w.buf.data(),w.buf.size());
+            bool ok = r.getGolombRice(decoded.data(),v.size()) && r.atExactEnd();
+            require(ok == (k == best) && (!ok || decoded == v),"Rice first minimum");
+        }
+    };
+    for (int x = -24; x <= 24; ++x) test({x,0,-1,1,x/3});
+    test({0}); test({-1}); test({-2}); test({i64(1)<<55});
+    vector<i64> sparse(5000);
+    sparse.back() = 2048;
+    test(sparse);
+    sparse.back() = -2049;
+    test(sparse);
+    for (vector<u8> data : {vector<u8>{0,2}, {45,0}, {0,0,0}, {0,255}}) {
+        i64 out;
+        BitReader r(data.data(),data.size());
+        require(!r.getGolombRice(&out,1) || !r.atExactEnd(),"noncanonical Rice stream");
+    }
+}
+
 static void checkRadixBridge() {
     // Compare the fused three-equation mix to unreduced integer sums,
     // including a full low limb and the highest possible input bit.
@@ -34,6 +72,27 @@ static void checkRadixBridge() {
         }
         require(Radix64::reduce(combined)==mix.finish(),"radix field and B4 mix");
     }
+#if defined(__AVX512IFMA__) && !defined(_WIN32)
+    {
+        Radix64::FourMix mix;
+        Radix64::Weights expected[4]{}, actual[4];
+        for (int q = 0; q < 11; ++q) {
+            auto coins = Radix64::sample({},q,7);
+            Radix64::PackedCoins packed;
+            packed.init(coins);
+            u64 v[] = {UINT64_MAX, PRIME_P-q, u64(q)*85400127, 0};
+            if (q < 8) mix.add<6>(packed,v);
+            else mix.add(packed,v);
+            for (int e = 0; e < 4; ++e) {
+                if (q < 8) Radix64::accumulate<6>(expected[e],coins,v[e]);
+                else Radix64::accumulate(expected[e],coins,v[e]);
+            }
+        }
+        mix.finish(actual);
+        for (int i = 0; i < 4; ++i)
+            require(actual[i] == Radix64::reduce(expected[i]),"batched radix mixing");
+    }
+#endif
     // Compare dense bridge contraction against direct u128 products,
     // with all coefficients near the modulus and with random inputs.
     Hash seed("osaka/test/bridge_dot");
@@ -302,7 +361,7 @@ static void checkFold() {
 }
 
 static void checkBackends(bool gpu) {
-    constexpr int cols = 8, words = H_BLK / 32;
+    constexpr int cols = 128, words = H_BLK / 32;
     spliff::SharedBuf<u32> w(cols * words, gpu), c(cols * B4_CW, gpu), tmp(cols * words, gpu);
     std::fill_n(w.p, w.n, 0u);
     for (int col = 1; col < cols; ++col)
@@ -335,6 +394,25 @@ static void checkBackends(bool gpu) {
     blas.resize(z.n);
     foldBlas(fw.p, fold.alpha.p, rows, blas.data());
     require(std::equal(blas.begin(), blas.end(), z.p), "INT8 fold mismatch");
+#ifdef OSAKA_CUDA
+    // Independently evaluate the LogUp polynomial at four points.
+    Sample rng{Hash("osaka/test/cuda_logup")};
+    constexpr int n = 32768;
+    vector<Fp3> h(2*n), t(2*n), m(2*n), e(2*n);
+    for (auto v : {&h,&t,&m,&e}) for (auto &x : *v) x = rng.field();
+    Fp3 channel = rng.field(), eta = rng.field(), zeta = rng.field();
+    vector<CubicRound> partial(1024);
+    spliff::cudaCheck(osakaBus(h.data(),t.data(),m.data(),e.data(),n,&zeta,&channel,&eta,partial.data()));
+    for (int k = 0; k < 4; ++k) {
+        Fp3 x = Fp3::fromU64(k), ref{}, result{};
+        for (auto &s : partial) result = result+s.eval(x);
+        for (int i = 0; i < 2*n; i += 2) {
+            auto value = [&](auto &p) { return p[i]+x*(p[i+1]-p[i]); };
+            ref = ref+channel*value(h)+eta*value(e)*(value(h)*(zeta-value(t))-value(m));
+        }
+        require(result == ref,"CUDA LogUp polynomial");
+    }
+#endif
 }
 
 // A non-power-of-two outer table exercises the padded K0 sumcheck and
@@ -519,6 +597,12 @@ static void checkContraction() {
         ref = ref+x*x;
     }
     require(dot.finish()==ref,"delayed slot reduction");
+    auto product = x*x;
+    for (int i = 0; i < 65537; ++i) {
+        dot.add(x,x.c.data());
+        ref = ref+product;
+    }
+    require(dot.finish()==ref,"long streamed slot reduction");
     const int r = 272, kb = 19;
     Hash h("osaka/test/slot_dot");
     StreamKey36 key("osaka/test/slot_matrix",1);
@@ -547,12 +631,37 @@ static void checkOuter() {
         w[i] = i < r*64 ? 42 : (i < 2*r*64 ? -42 : i8(int((i*2797) % 85) - 42));
     vector<u64> ref, blas;
     key.commit_cols_fast_slots(w.data(), w.size(), m, r, k, ref);
+#ifdef __APPLE__
     commitBlas36(key, w.data(), m, r, k, blas);
+#else
+    // Direct degree-eight products, independent of the IFMA accumulators.
+    blas.resize(ref.size());
+    for (int col = 0; col < m; ++col) {
+        array<K0_36,k*8> sums{};
+        for (int row = 0; row < r; ++row) {
+            u64 raw[64];
+            for (int i = 0; i < 64; ++i)
+                raw[i] = q36_from_i64(w[(col*r+row)*64+i]);
+            auto slots = ring36().poly_to_slots_k0(raw);
+            for (int j = 0; j < k; ++j) {
+                key.expand_poly(j,row,raw);
+                for (int i = 0; i < 8; ++i) {
+                    K0_36 a;
+                    std::copy_n(raw+8*i,8,a.c.begin());
+                    sums[j*8+i] = sums[j*8+i] + a*slots[i];
+                }
+            }
+        }
+        for (int i = 0; i < k*8; ++i)
+            std::copy_n(sums[i].c.data(),8,blas.data()+(col*k*8+i)*8);
+    }
+#endif
     require(ref == blas, "R36 mismatch");
 }
 
 int main(int argc, char **argv) {
     try {
+        checkRice();
         checkRadixBridge();
         checkPacks();
         checkGramSelector();
@@ -567,13 +676,24 @@ int main(int argc, char **argv) {
         checkSumcheck();
         checkBlockTranspose();
         checkBackends(false);
+#ifdef SPLIFF_ENABLE_METAL
         if (argc == 2) {
             spliff::metal_ctx().init(argv[1]);
             checkGramEpochs(true);
             checkBackends(true);
         }
+        const char *backend = argc == 2 ? "CPU + Accelerate + Metal" : "CPU + Accelerate";
+#else
+        (void)argc;
+        (void)argv;
+#ifdef OSAKA_CUDA
+        const char *backend = "CUDA + CPU";
+#else
+        const char *backend = "CPU + AVX512";
+#endif
+#endif
         printf("PASS segmented radix-64 bridge, Gram epochs, block images, sparse packs, scatter, hints, exact lift, parallel fold, block transpose, sumcheck, R36, B4, Bin1, INT8 (%s)\n",
-               argc == 2 ? "CPU + Accelerate + Metal" : "CPU + Accelerate");
+               backend);
     } catch (const std::exception &e) {
         fprintf(stderr, "FAIL %s\n", e.what());
         return 1;

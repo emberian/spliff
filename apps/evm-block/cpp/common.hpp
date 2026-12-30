@@ -1,10 +1,18 @@
 #pragma once
-#ifdef PROVER
+#if defined(PROVER) && defined(__APPLE__)
 #import <Metal/Metal.h>
 #import <Foundation/Foundation.h>
 #endif
 #include <algorithm>
+#include <cmath>
+#include <atomic>
+#ifdef __APPLE__
 #include <arm_neon.h>
+#include <dispatch/dispatch.h>
+#else
+#include <immintrin.h>
+#include <omp.h>
+#endif
 #include <array>
 #include <bit>
 #include <chrono>
@@ -12,7 +20,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <dispatch/dispatch.h>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -20,8 +27,19 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#undef PLANES
+#include <bcrypt.h>
+#include <io.h>
+#else
 #include <sys/file.h>
 #include <sys/resource.h>
+#endif
 #include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
@@ -83,8 +101,20 @@ template <class Fn> inline void par(int n, Fn fn) {
         fn(0);
         return;
     }
+#ifdef __APPLE__
     dispatch_apply_f(n, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), &fn,
                      [](void *p, size_t i) { (*static_cast<Fn *>(p))(int(i)); });
+#else
+    // Nested work shares the caller's team. Do not start a second team.
+    if (omp_in_parallel()) {
+        for (int i = 0; i < n; ++i) fn(i);
+        return;
+    }
+    int workers = std::min(n,omp_get_max_threads());
+    int chunk = std::max(1, n / (8 * workers));
+#pragma omp parallel for schedule(dynamic,chunk) num_threads(workers)
+    for (int i = 0; i < n; ++i) fn(i);
+#endif
 }
 
 // Keep exceptions on the submitting thread across a dispatch boundary.
@@ -327,7 +357,13 @@ struct ReceiptIo {
     template <class U> void val(U &v) { bytes(&v, sizeof(U)); }
     void finish() {
         if (writing) {
-            require(fflush(f) == 0 && fsync(fileno(f)) == 0, "proof fsync failed");
+            require(fflush(f) == 0 &&
+#ifdef _WIN32
+                    _commit(fileno(f)) == 0,
+#else
+                    fsync(fileno(f)) == 0,
+#endif
+                    "proof fsync failed");
         } else {
             require(fgetc(f) == EOF && !ferror(f), "proof trailing bytes rejected");
         }

@@ -10,7 +10,11 @@ inline void prepareBlockImages(const OsakaVk &vk, const PublicStatement96 &pub,
                                const array<TableRowBuffer,OsakaVk::NUM_TABLES> &rows,
                                const string &path, bool gpu) {
     if (gpu) initOsakaMetal(vk);
-    const int fd = open(path.c_str(),O_CREAT | O_EXCL | O_WRONLY,0600);
+    int flags = O_CREAT | O_EXCL | O_WRONLY;
+#ifdef _WIN32
+    flags |= O_BINARY;
+#endif
+    const int fd = open(path.c_str(),flags,0600);
     require(fd >= 0, "cannot create private block image file");
     FILE *stream = fdopen(fd,"wb");
     if (!stream) {
@@ -23,7 +27,7 @@ inline void prepareBlockImages(const OsakaVk &vk, const PublicStatement96 &pub,
             require(fwrite(p,1,n,stream)==n, "writing block images");
         };
         auto secret = osUrandom32();
-        spliff::SharedBlockB4Key key(B4_RANK,gpu);
+        const auto &key = publicB4Key(gpu);
         OuterPublicKeys pk(1);
         BlockImage image(gpu);
         vector<u64> tag;

@@ -9,11 +9,43 @@ namespace zkevm {
 template<class T>
 struct TileStore {
     static_assert(std::is_trivially_copyable_v<T>);
-    std::unique_ptr<FILE,decltype(&fclose)> file{nullptr,fclose};
+    struct Close { void operator()(FILE *f) const { fclose(f); } };
+    std::unique_ptr<FILE,Close> file;
 
+#ifdef _WIN32
+    static int transfer(int fd, void *data, size_t bytes, u64 offset, bool write) {
+        OVERLAPPED op{};
+        op.Offset = DWORD(offset);
+        op.OffsetHigh = DWORD(offset>>32);
+        auto handle = reinterpret_cast<HANDLE>(_get_osfhandle(fd));
+        DWORD n = 0, amount = DWORD(std::min<size_t>(bytes,1u<<28));
+        bool ok = write ? WriteFile(handle,data,amount,&n,&op) : ReadFile(handle,data,amount,&n,&op);
+        require(ok,"positioned prover scratch I/O");
+        return int(n);
+    }
+    static int pwrite(int fd, const char *data, size_t bytes, u64 offset) {
+        return transfer(fd,const_cast<char *>(data),bytes,offset,true);
+    }
+    static int pread(int fd, char *data, size_t bytes, u64 offset) {
+        return transfer(fd,data,bytes,offset,false);
+    }
+#endif
     void write(size_t offset, std::span<const T> src) {
         if (!file) {
+#ifdef _WIN32
+            // Keep scratch in the launch directory. Delete on last close.
+            auto seed = osUrandom32();
+            u64 id;
+            memcpy(&id,seed.data(),sizeof(id));
+            string name = "osaka-" + std::to_string(id) + ".tmp";
+            int fd = _open(name.c_str(),_O_CREAT | _O_EXCL | _O_BINARY | _O_RDWR |
+                           _O_TEMPORARY | _O_NOINHERIT,_S_IREAD | _S_IWRITE);
+            require(fd >= 0,"creating private prover scratch");
+            file.reset(_fdopen(fd,"w+b"));
+            if (!file) _close(fd);
+#else
             file.reset(tmpfile());
+#endif
             require(bool(file),"creating private prover scratch");
         }
         size_t done = 0;

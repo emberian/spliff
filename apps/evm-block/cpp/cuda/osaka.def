@@ -1,0 +1,8 @@
+LIBRARY osaka.dll
+EXPORTS
+    osakaB4
+    osakaBin
+    osakaGram
+    osakaFold
+    osakaPairs
+    osakaBus

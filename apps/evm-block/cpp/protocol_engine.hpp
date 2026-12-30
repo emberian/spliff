@@ -15,6 +15,17 @@
 
 namespace zkevm {
 
+// Only the fixed public B4 matrix is shared across invocations. The Bin1
+// matrix, opening weights, blinds and image buffers all belong to one proof.
+inline const spliff::SharedBlockB4Key &publicB4Key(bool metal) {
+    if (metal) {
+        static const spliff::SharedBlockB4Key key(B4_RANK,true);
+        return key;
+    }
+    static const spliff::SharedBlockB4Key key(B4_RANK,false);
+    return key;
+}
+
 // ============================================================================
 // Single-Source Osaka zkEVM — Shared Prover & Zero-Trace Header-Only Verifier
 // Protocol Engine
@@ -241,6 +252,15 @@ inline void foldPairs(vector<F> &v, const F &x, vector<F> &scratch) {
         return;
     }
     scratch.resize(n);
+#if defined(OSAKA_CUDA) && defined(PROVER)
+    if constexpr (std::is_same_v<F,Fp3>) {
+        if (n >= 32768) {
+            spliff::cudaCheck(osakaPairs(v.data(),int(n),&x,scratch.data()));
+            v.swap(scratch);
+            return;
+        }
+    }
+#endif
     par(int((n + 4095) / 4096), [&](int chunk) {
         size_t begin = size_t(chunk) * 4096;
         for (size_t j = begin; j < std::min(n, begin + 4096); ++j)
@@ -1159,34 +1179,57 @@ inline void build_osaka_hop0_equations(
         for (int r = 0; r+h0.u1Planes <= dpc; ++r)
             for (int l = 0; l < h0.u1Planes; ++l)
                 planeRows[r] = planeRows[r]+eqR[r+l].scale(p85[l]);
-        par(16, [&](int task) {
-            for (int r = h0.U1_RINGS*task/16; r < h0.U1_RINGS*(task+1)/16; ++r)
+        // Each projection crosses only a few dozen column boundaries.
+        // Fold the column factors once per run and contract all 18 rows
+        // before reducing. The general case also handles split planes.
+        int span = (h0.U1_RINGS*h0.u1Planes+dpc-1)/dpc+1;
+        vector<K0_36> factors(T_FOLD*span);
+        for (int t = 0; t < T_FOLD; ++t) {
+            int first = h0.u1Ring(t,0,0)/dpc;
+            int last = (h0.u1Ring(t+1,0,0)-1)/dpc;
+            for (int c = first; c <= last; ++c)
+                factors[t*span+c-first] = colW1[t]*eqC[c];
+        }
+        par(16,[&](int task) {
+            for (int r = h0.U1_RINGS*task/16; r < h0.U1_RINGS*(task+1)/16; ++r) {
+                SlotDot36 dot;
                 for (int t = 0; t < T_FOLD; ++t) {
                     int start = h0.u1Ring(t,r,0);
-                    K0_36 wt{};
-                    if (start%dpc+h0.u1Planes <= dpc) {
-                        wt = eqC[start/dpc]*planeRows[start%dpc];
-                    } else {
+                    int base = t*span-h0.u1Ring(t,0,0)/dpc;
+                    if (start%dpc+h0.u1Planes <= dpc)
+                        dot.add(factors[base+start/dpc],planeRows[start%dpc].c.data());
+                    else
                         for (int l = 0; l < h0.u1Planes; ++l) {
                             int i = start+l;
-                            wt = wt + (eqC[i/dpc] * eqR[i%dpc]).scale(p85[l]);
+                            dot.add(factors[base+i/dpc],eqR[i%dpc].scale(p85[l]).c.data());
                         }
-                    }
-                    u1Rows[r] = u1Rows[r] + colW1[t] * wt;
                 }
+                u1Rows[r] = dot.finish();
+            }
         });
         qEv = qEv + pk.col_u1.contract_verifier_fast_slots(h0.U1_RINGS, h0.U1_RANK,
                                                            u1Rows.data(), eqSlot.data(), alphaColU1);
+        // Six-plane tags never cross a column. All eight tags in
+        // a block share that column and reuse the same row offset
+        // every dpc/48 blocks.
+        constexpr int tagsPerCol = PlanarOsakaHop0Layout::H0_DPC/(6*PlanarOsakaHop0Layout::U1_RANK);
+        static_assert(tagsPerCol*6*PlanarOsakaHop0Layout::U1_RANK == PlanarOsakaHop0Layout::H0_DPC);
+        array<K0_36,tagsPerCol> tagRows{};
         for (int k = 0; k < h0.U1_RANK; ++k) {
             K0_36 slot{};
             for (int s = 0; s < 8; ++s) slot = slot + eqSlot[s] * alphaColU1[k][s];
-            for (int b = 0; b < h0.totalBlocks; ++b) {
+            for (int b = 0; b < tagsPerCol; ++b) {
                 int base = h0.u1Tag(b,k);
                 K0_36 digit{};
-                for (int l = 0; l < 6; ++l) digit = digit + eqR[base%dpc+l].scale(p85[l]);
-                digit = digit*eqC[h0.imgBegin+base/dpc];
-                qEv = qEv + tagWeights[b]*digit*slot;
+                for (int l = 0; l < 6; ++l) digit = digit+eqR[base+l].scale(p85[l]);
+                tagRows[b] = tagRows[b]+digit*slot;
             }
+        }
+        for (int c = 0; c < h0.imgCols; ++c) {
+            SlotDot36 dot;
+            for (int b = 0; b < tagsPerCol && c*tagsPerCol+b < h0.totalBlocks; ++b)
+                dot.add(tagRows[b],tagWeights[c*tagsPerCol+b].c.data());
+            qEv = qEv+dot.finish()*eqC[h0.imgBegin+c];
         }
 
         // Contract the shared column key once across all metadata columns.
@@ -1282,7 +1325,7 @@ inline bool verifyOsakaProof(const OsakaVk &vk, const PublicStatement96 &pub,
         leafDepth > PlanarOsakaLibraLayout::MAX_LF_VARS)
         return fail("sumcheck depth exceeded Libra bank allocation");
 
-    static const spliff::SharedBlockB4Key b4Key(B4_RANK, false);
+    const auto &b4Key = publicB4Key(false);
     spliff::SharedBlockBin1 bin1Key(false);
     OuterPublicKeys pk(spec.steps.size());
     BlockCombineWeights blkW;
@@ -2082,6 +2125,7 @@ struct ProverStageTimings {
 };
 
 inline void initOsakaMetal(const OsakaVk &vk) {
+#ifdef SPLIFF_ENABLE_METAL
     string shaderPath;
     if (const char *envP = std::getenv("SPLIFF_METAL_SHADER"); envP && std::filesystem::exists(envP)) {
         shaderPath = envP;
@@ -2101,6 +2145,10 @@ inline void initOsakaMetal(const OsakaVk &vk) {
     }
     require(!shaderPath.empty(), "cannot locate prover/libspliff/kernels.metal");
     spliff::metal_ctx().init(shaderPath.c_str());
+#else
+    (void)vk;
+    throw std::runtime_error("Metal unavailable");
+#endif
 }
 
 inline vector<u8> proveOsakaTables(const OsakaVk &vk, const PublicStatement96 &pub,
@@ -2133,6 +2181,11 @@ inline vector<u8> proveOsakaTables(const OsakaVk &vk, const PublicStatement96 &p
 
     if (useMetal) initOsakaMetal(vk);
     const bool cpuMode = !useMetal;
+#ifdef __APPLE__
+    constexpr bool nativeFold = false;
+#else
+    constexpr bool nativeFold = true;
+#endif
     auto commitDigits = [&](const StreamKey36 &key, const i8 *w, int m, int r, int k,
                             vector<u64> &out) {
         if (useBlas && m >= 32)
@@ -2165,16 +2218,7 @@ inline vector<u8> proveOsakaTables(const OsakaVk &vk, const PublicStatement96 &p
     OuterPublicKeys pk(spec.steps.size());
     BlockCombineWeights blkW;
 
-    // A CPU call can precede Metal initialization in this process. Construct
-    // only the requested key so the Metal key always owns device buffers.
-    const auto &b4Key = [](bool gpu) -> const spliff::SharedBlockB4Key & {
-        if (gpu) {
-            static const spliff::SharedBlockB4Key key(B4_RANK, true);
-            return key;
-        }
-        static const spliff::SharedBlockB4Key key(B4_RANK, false);
-        return key;
-    }(useMetal);
+    const auto &b4Key = publicB4Key(useMetal);
     spliff::SharedBlockBin1 bin1Key(useMetal);
 
     Digest zkSeed = osUrandom32();
@@ -2524,6 +2568,20 @@ inline vector<u8> proveOsakaTables(const OsakaVk &vk, const PublicStatement96 &p
                 for (size_t p = 0; p < vk.tables[t].busPorts.size(); ++p) {
                     auto &pm = portMles[t][p];
                     for (auto *plane : {&pm.h,&pm.tup,&pm.mult}) plane->load();
+#ifdef OSAKA_CUDA
+                    if (halfT >= 32768) {
+                        vector<CubicRound> partial(1024);
+                        spliff::cudaCheck(osakaBus(pm.h.values.data(),pm.tup.values.data(),
+                            pm.mult.values.data(),eqTauTable.data(),int(halfT),&zetaBus,
+                            &alphaCh[vk.tables[t].busPorts[p].busTag],&etaPort[t][p],partial.data()));
+                        for (auto &s : partial) {
+                            parts[0].c0 = parts[0].c0+s.c0;
+                            parts[0].c1 = parts[0].c1+s.c1;
+                            parts[0].c2 = parts[0].c2+s.c2;
+                            parts[0].c3 = parts[0].c3+s.c3;
+                        }
+                    } else
+#endif
                     par(nt,[&](int tid) {
                         size_t b0 = halfT*tid/nt, b1 = halfT*(tid+1)/nt;
                         auto &loc = parts[tid];
@@ -2963,7 +3021,7 @@ inline vector<u8> proveOsakaTables(const OsakaVk &vk, const PublicStatement96 &p
             spliff::SharedBuf<i32> z(size_t(tile)*T_FOLD,useMetal && !useBlas);
             td.vBits.visit([&](int first,int blocks,auto &bits) {
                 int start = first*H_BLK, count = blocks*H_BLK;
-                if (useBlas) {
+                if (useBlas || nativeFold) {
                     foldBlas(bits.p,alphaFold[t].data(),count,z.p);
                 } else {
                     spliff::Int8Folder folder(K_COLS,T_FOLD,count,useMetal);

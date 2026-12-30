@@ -98,6 +98,7 @@ struct Radix64 {
     // of each coin separately. Even the joint B4/field mix is bounded by
     // 81 * 63 * 255 per lane. The final byte of the fifth coin uses only
     // one lane of the seventh vector.
+#ifdef __APPLE__
     struct PackedCoins {
         uint8x16_t rows[3][7]{};
         void init(const Coins &coins) {
@@ -138,6 +139,59 @@ struct Radix64 {
             return reduce(w);
         }
     };
+
+#elif defined(_WIN32)
+    struct PackedCoins {
+        Coins rows{};
+        void init(const Coins &coins) { rows = coins; }
+    };
+    struct JointMix {
+        Weights sums{};
+        template<int N = LIMBS>
+        void add(const PackedCoins &c, u64 x) { accumulate<N>(sums,c.rows,x); }
+        Weights finish() const { return reduce(sums); }
+    };
+#else
+    struct PackedCoins {
+        alignas(64) u64 rows[LIMBS][8]{};
+        void init(const Coins &coins) {
+            for (int i = 0; i < LIMBS; ++i) std::copy_n(coins[i].data(),5,rows[i]);
+        }
+    };
+    struct JointMix {
+        __m512i sums = _mm512_setzero_si512();
+        template<int N = LIMBS>
+        void add(const PackedCoins &c, u64 x) {
+            for (int i = 0; i < N; ++i)
+                sums = _mm512_madd52lo_epu64(sums,_mm512_load_si512(c.rows[i]),
+                                               _mm512_set1_epi64(limb(x,i)));
+        }
+        Weights finish() const {
+            Weights w;
+            _mm512_mask_storeu_epi64(w.data(),31,sums);
+            return reduce(w);
+        }
+    };
+
+    // Independent chains for four adjacent field elements. A packed
+    // row of coins is loaded once and the four multiply-adds can issue
+    // independently, including for the 81-limb joint equation.
+    struct FourMix {
+        __m512i sums[4]{};
+        template<int N = LIMBS>
+        void add(const PackedCoins &c, const u64 (&values)[4]) {
+            for (int i = 0; i < N; ++i) {
+                auto row = _mm512_load_si512(c.rows[i]);
+                for (int j = 0; j < 4; ++j)
+                    sums[j] = _mm512_madd52lo_epu64(sums[j],row,_mm512_set1_epi64(limb(values[j],i)));
+            }
+        }
+        void finish(Weights *out) const {
+            for (int j = 0; j < 4; ++j)
+                out[j] = JointMix{sums[j]}.finish();
+        }
+    };
+#endif
 
     // For an internal boundary the very same signed residue digit occurs
     // negatively here and positively in the next segment.
@@ -327,6 +381,31 @@ struct RadixAccumulator {
         Ring out;
         out.lo = 0;
         out.hi = 64;
+#if defined(__AVX512IFMA__) && !defined(_WIN32)
+        for (int i = 0; i < 64; i += 4) {
+            Radix64::FourMix mix;
+            if constexpr (samples) {
+                for (int k = 0; k < samples; ++k) {
+                    u64 v[4];
+                    for (int e = 0; e < 4; ++e) v[e] = prime(k,i+e);
+                    mix.add<6>(chain[k].packed,v);
+                }
+            }
+            if constexpr (fields) {
+                u64 a[4],b[4],c[4];
+                for (int e = 0; e < 4; ++e) {
+                    auto x = field(i+e);
+                    a[e] = x.a;
+                    b[e] = x.b;
+                    c[e] = x.c;
+                }
+                mix.add(chain[q].packed,a);
+                mix.add(chain[q+1].packed,b);
+                mix.add(chain[q+2].packed,c);
+            }
+            mix.finish(out.w.data()+i);
+        }
+#else
         for (int i = 0; i < 64; ++i) {
             Radix64::JointMix mix;
             if constexpr (samples)
@@ -339,6 +418,7 @@ struct RadixAccumulator {
             }
             out.w[i] = mix.finish();
         }
+#endif
         sink(worker,ring,out);
     }
 
@@ -396,6 +476,7 @@ struct RadixAccumulator {
 // h=2^18, xy = lo + h*(sum-lo-hi) + h^2*hi. All three component
 // sums fit below 2^47 before the final reconstruction.
 struct BridgeBasis {
+#ifdef __APPLE__
     struct Half { uint32x4_t low,high,both; };
     struct Entry { Half part[2]; };
     array<array<Entry,5>,64> basis;
@@ -441,6 +522,42 @@ struct BridgeBasis {
         }
         return result;
     }
+#elif defined(_WIN32)
+    array<array<K0_36,64>,5> basis;
+    explicit BridgeBasis(const array<array<K0_36,64>,5> &w) : basis(w) {}
+    K0_36 dot(const RadixAccumulator::Ring &ring) const {
+        u128 acc[8]{};
+        for (int i = ring.lo; i < ring.hi; ++i)
+            for (int k = 0; k < 5; ++k)
+                for (int j = 0; j < 8; ++j)
+                    acc[j] += u128(basis[k][i].c[j])*ring[i][k];
+        K0_36 r;
+        for (int j = 0; j < 8; ++j) r.c[j] = q36_reduce(acc[j]);
+        return r;
+    }
+#else
+    // All 320 products are below 2^72. Accumulating both halves
+    // independently keeps the low sum below 2^61 and the high below 2^29.
+    alignas(64) K0_36 basis[64][5];
+    explicit BridgeBasis(const array<array<K0_36,64>,5> &weights) {
+        for (int i = 0; i < 64; ++i)
+            for (int k = 0; k < 5; ++k) basis[i][k] = weights[k][i];
+    }
+    K0_36 dot(const RadixAccumulator::Ring &ring) const {
+        __m512i low{}, high{};
+        for (int i = ring.lo; i < ring.hi; ++i)
+            for (int k = 0; k < 5; ++k) {
+                auto x = _mm512_set1_epi64(ring[i][k]);
+                auto w = _mm512_load_si512(basis[i][k].c.data());
+                low = _mm512_madd52lo_epu64(low,w,x);
+                high = _mm512_madd52hi_epu64(high,w,x);
+            }
+        K0_36 result;
+        for (int i = 0; i < 8; ++i)
+            result.c[i] = q36_reduce(u128(low[i])+(u128(high[i])<<52));
+        return result;
+    }
+#endif
 };
 
 } // namespace zkevm

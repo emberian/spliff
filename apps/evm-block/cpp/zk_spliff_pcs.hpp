@@ -1,10 +1,14 @@
 #pragma once
+#ifdef __APPLE__
 #ifdef PROVER
 #ifndef SPLIFF_ENABLE_METAL
 #define SPLIFF_ENABLE_METAL
 #endif
 #endif
 #include "../../../prover/libspliff/include/spliff/stage1.hpp"
+#else
+#include "stage1_x86.hpp"
+#endif
 #include "cone_ir.hpp"
 #include <fcntl.h>
 
@@ -119,6 +123,47 @@ struct K0_36 {
 // contraction. Delay reduction until the whole row is accumulated.
 // Each coefficient is below 19 * 8 * 8 * Q36^2 < 2^83.
 struct SlotDot36 {
+#ifdef __AVX512IFMA__
+    // Each lane adds up to eight 52-bit low halves per input. Carry
+    // every 256 inputs, well before a 64-bit lane can overflow.
+    unsigned pending = 0;
+    __m512i low{}, high{}, wrapLow{}, wrapHigh{};
+    template<int I> void lane(const K0_36 &x, __m512i y) {
+        auto v = _mm512_set1_epi64(x.c[I]);
+        auto a = I == 0 ? y : _mm512_alignr_epi64(y,_mm512_setzero_si512(),8-I);
+        low = _mm512_madd52lo_epu64(low,v,a);
+        high = _mm512_madd52hi_epu64(high,v,a);
+        if constexpr (I > 0) {
+            auto b = _mm512_alignr_epi64(_mm512_setzero_si512(),y,8-I);
+            wrapLow = _mm512_madd52lo_epu64(wrapLow,v,b);
+            wrapHigh = _mm512_madd52hi_epu64(wrapHigh,v,b);
+        }
+    }
+    void add(const K0_36 &x, const u64 *y) {
+        if (++pending == 256) {
+            carry();
+            pending = 0;
+        }
+        auto v = _mm512_loadu_si512(y);
+        lane<0>(x,v); lane<1>(x,v); lane<2>(x,v); lane<3>(x,v);
+        lane<4>(x,v); lane<5>(x,v); lane<6>(x,v); lane<7>(x,v);
+    }
+    void carry() {
+        high += _mm512_srli_epi64(low,52);
+        wrapHigh += _mm512_srli_epi64(wrapLow,52);
+        low &= _mm512_set1_epi64((1ULL<<52)-1);
+        wrapLow &= _mm512_set1_epi64((1ULL<<52)-1);
+    }
+    K0_36 finish() const {
+        K0_36 r;
+        for (int i = 0; i < 8; ++i) {
+            u128 a = u64(low[i])+(u128(high[i])<<52);
+            u128 b = u64(wrapLow[i])+(u128(wrapHigh[i])<<52);
+            r.c[i] = q36_reduce(a+u128(OMEGA36)*q36_reduce(b));
+        }
+        return r;
+    }
+#else
     u128 coeff[15]{};
     void add(const K0_36 &x, const u64 *y) {
         for (int i = 0; i < 8; ++i)
@@ -132,6 +177,7 @@ struct SlotDot36 {
         r.c[7] = q36_reduce(coeff[7]);
         return r;
     }
+#endif
 };
 
 struct RoundK0_36 {
@@ -374,10 +420,11 @@ inline void pack_ring_planar_u36_slots(const u64 *slotsU36 /* [64] = 8 K0_36 ele
 }
 
 // ============================================================================
-// 2. ARMv8 Hardware AES-CTR Streamed R_36 Matrix Key (`StreamKey36`)
+// 2. Hardware AES-CTR Streamed R_36 Matrix Key (`StreamKey36`)
 //    Slot-space commitment with pre-expanded shared `a_slots` + lazy u128!
 // ============================================================================
 struct AesCtr128 {
+#ifdef __APPLE__
     uint8x16_t rk[11];
     explicit AesCtr128(const Digest &seed) {
         Hash h("osaka/aes128_key_schedule/v2");
@@ -406,6 +453,35 @@ struct AesCtr128 {
         b2 = veorq_u8(vaeseq_u8(b2, rk[9]), rk[10]);
         b3 = veorq_u8(vaeseq_u8(b3, rk[9]), rk[10]);
     }
+#elif defined(_WIN32)
+    __m128i rk[11];
+    explicit AesCtr128(const Digest &seed) {
+        Hash h("osaka/aes128_key_schedule/v2");
+        h.bytes(seed.data(),32);
+        h.get(rk,sizeof(rk));
+    }
+    __m128i block(u64 ctr, u64 dom) const {
+        auto v = _mm_xor_si128(_mm_set_epi64x(dom,ctr),rk[0]);
+        for (int i = 1; i < 10; ++i) v = _mm_aesenc_si128(v,rk[i]);
+        return _mm_aesenclast_si128(v,rk[10]);
+    }
+#else
+    __m512i rk[11];
+    explicit AesCtr128(const Digest &seed) {
+        Hash h("osaka/aes128_key_schedule/v2");
+        h.bytes(seed.data(), 32);
+        u8 raw[176];
+        h.get(raw, sizeof(raw));
+        for (int i = 0; i < 11; ++i)
+            rk[i] = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i *)(raw+16*i)));
+    }
+    __m512i blocks4(u64 ctr, u64 dom) const {
+        auto v = _mm512_set_epi64(dom,ctr+3,dom,ctr+2,dom,ctr+1,dom,ctr);
+        v = _mm512_xor_si512(v,rk[0]);
+        for (int i = 1; i < 10; ++i) v = _mm512_aesenc_epi128(v,rk[i]);
+        return _mm512_aesenclast_epi128(v,rk[10]);
+    }
+#endif
 };
 
 struct StreamKey36 {
@@ -440,6 +516,7 @@ struct StreamKey36 {
         u64 dom = (u64(row) << 32) | 0x4f534b36ULL;
         int filled = 0;
         for (u64 ctr = u64(r % CHUNK) << 32; filled < 64; ctr += 4) {
+#ifdef __APPLE__
             uint8x16_t b0, b1, b2, b3;
             aes.blocks4(ctr, dom, b0, b1, b2, b3);
             // The common case accepts all eight outputs. Keep the
@@ -463,6 +540,28 @@ struct StreamKey36 {
                     for (int i = 0; i < 2 && filled < 64; ++i)
                         if (pair[i] < Q36) out64[filled++] = pair[i];
             }
+#elif defined(_WIN32)
+            for (int i = 0; i < 4; ++i) {
+                u64 candidates[2];
+                _mm_storeu_si128((__m128i *)candidates,aes.block(ctr+i,dom));
+                for (auto x : candidates) {
+                    x &= (1ULL<<36)-1;
+                    if (x < Q36 && filled < 64) out64[filled++] = x;
+                }
+            }
+#else
+            auto v = _mm512_and_si512(aes.blocks4(ctr,dom),_mm512_set1_epi64((1ULL<<36)-1));
+            unsigned keep = _mm512_cmplt_epi64_mask(v,_mm512_set1_epi64(Q36));
+            if (keep == 255 && filled <= 56) {
+                _mm512_storeu_si512(out64+filled,v);
+                filled += 8;
+            } else {
+                alignas(64) u64 tmp[8];
+                _mm512_store_si512(tmp,v);
+                for (; keep && filled < 64; keep &= keep-1)
+                    out64[filled++] = tmp[std::countr_zero(keep)];
+            }
+#endif
         }
     }
 
@@ -474,6 +573,47 @@ struct StreamKey36 {
         const auto &ring = ring36();
         tOut.assign(size_t(mCols) * kb * 64, 0ULL);
 
+#ifdef __AVX512IFMA__
+        // Partition the ring axis for narrow commitments. Wide ones
+        // partition the columns and reuse the shared matrix.
+        const int tiles = mCols >= 12 ? 1 : std::clamp(rCol/64,1,omp_get_max_threads());
+        vector<u64> sums(size_t(tiles)*tOut.size());
+        vector<u64> matrix;
+        if (mCols >= 12) {
+            matrix.resize(size_t(rCol)*kb*64);
+            par(rCol,[&](int r) {
+                for (int k = 0; k < kb; ++k)
+                    expand_poly(k,r,matrix.data()+(size_t(r)*kb+k)*64);
+            });
+        }
+        par(tiles*mCols,[&](int task) {
+            int col = task%mCols, tile = task/mCols;
+            vector<SlotDot36> acc(kb*8);
+            u64 raw[64];
+            int begin = rCol*tile/tiles, end = rCol*(tile+1)/tiles;
+            for (int r = begin; r < end; ++r) {
+                size_t offset = (size_t(col)*rCol+r)*64;
+                bool live = false;
+                for (int i = 0; i < 64; ++i) {
+                    i64 v = offset+i < wLen ? w[offset+i] : 0;
+                    live |= v != 0;
+                    raw[i] = q36_from_i64(v);
+                }
+                if (!live) continue;
+                auto sl = ring.poly_to_slots_k0(raw);
+                for (int k = 0; k < kb; ++k) {
+                    if (matrix.empty()) expand_poly(k,r,raw);
+                    auto a = matrix.empty() ? raw : matrix.data()+(size_t(r)*kb+k)*64;
+                    for (int s = 0; s < 8; ++s)
+                        acc[k*8+s].add(sl[s],a+s*8);
+                }
+            }
+            for (int i = 0; i < kb*8; ++i)
+                std::copy_n(acc[i].finish().c.data(),8,sums.data()+(size_t(task)*kb*8+i)*8);
+        });
+        for (size_t i = 0; i < sums.size(); ++i)
+            tOut[i%tOut.size()] = q36_add(tOut[i%tOut.size()],sums[i]);
+#else
         if (mCols >= 12) {
             vector<K0_36> aSlots(size_t(rCol) * kb * 8);
             par(std::min(12, std::max(1, rCol / 32)), [&](int tid) {
@@ -585,6 +725,7 @@ struct StreamKey36 {
                 for (size_t i = 0; i < tOut.size(); i++)
                     tOut[i] = q36_add(tOut[i], parts[tid][i]);
         }
+#endif
     }
 
     void build_slot_functional(int rCol, int kb, const vector<array<K0_36, 8>> &alphaKs,
@@ -647,11 +788,15 @@ struct StreamKey36 {
 // ============================================================================
 inline Digest osUrandom32() {
     Digest out{};
+#ifdef _WIN32
+    require(BCryptGenRandom(nullptr,out.data(),32,BCRYPT_USE_SYSTEM_PREFERRED_RNG)==0,"system RNG");
+#else
     int fd = open("/dev/urandom", O_RDONLY);
     require(fd >= 0, "open /dev/urandom failed");
     ssize_t n = read(fd, out.data(), 32);
     close(fd);
     require(n == 32, "read /dev/urandom failed");
+#endif
     return out;
 }
 
@@ -901,6 +1046,11 @@ struct BitReader {
         if (!getByte(kU8) || kU8 > 44)
             return (ok = false);
         int k = int(kU8);
+        // Cost(k) - cost(k+1) = sum ceil(q/2) - n, nonincreasing
+        // in k. Feasible k form a suffix because the quotient is bounded.
+        // The first minimum wins ties. Only the two neighbors matter.
+        u64 left = 0, right = 0;
+        bool leftFeasible = k > 0;
         for (size_t i = 0; i < n; i++) {
             u64 q = 0;
             for (;;) {
@@ -915,12 +1065,18 @@ struct BitReader {
             u64 r = 0;
             if (k > 0 && !getBits(r, k))
                 return false;
+            right += (q+1)/2;
+            if (k) {
+                u64 prev = 2*q + (r >> (k-1));
+                leftFeasible &= prev <= 4096;
+                left += prev-q;
+            }
             u64 zz = (q << k) | r;
             out[i] = (zz & 1ULL) ? -i64(zz >> 1) - 1 : i64(zz >> 1);
         }
         if (!alignByteCanonical())
             return false;
-        if (k != computeOptimalGolombK(out, n))
+        if ((leftFeasible && left <= n) || (k < 44 && right > n))
             return (ok = false);
         return true;
     }

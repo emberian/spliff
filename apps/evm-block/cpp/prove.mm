@@ -1,6 +1,7 @@
 #include "fold_diagnostic.hpp"
 #include "image_pass.hpp"
 #include "witness_gen.hpp"
+#include <future>
 
 using namespace zkevm;
 
@@ -75,15 +76,26 @@ int main(int argc, char **argv) {
         const string outPubPath = argv[3];
         const string outProofPath = checkOnly ? "" : argv[4];
 
+#ifdef SPLIFF_ENABLE_METAL
         bool useMetal = true, useBlas = false;
+#else
+        bool useMetal = false, useBlas = false;
+#endif
         int warmIters = 0;
         string faultMode, images;
         for (int i = 5; i < argc; i++) {
             string arg = argv[i];
+#ifdef OSAKA_CUDA
+            require(arg != "--cpu" && arg != "--accelerate", "CUDA build requires the CUDA backend");
+#endif
             if (arg == "--cpu") {
                 useMetal = false;
             } else if (arg == "--accelerate") {
+#ifdef __APPLE__
                 useBlas = true;
+#else
+                throw std::runtime_error("--accelerate requires Apple Accelerate");
+#endif
             } else if (arg == "--warm" && i + 1 < argc) {
                 warmIters = std::stoi(argv[++i]);
             } else if (arg == "--images" && i + 1 < argc) {
@@ -99,6 +111,12 @@ int main(int argc, char **argv) {
         OsakaVk vk;
         vk.loadAll(vkDir);
         double tVk = nowMs();
+
+        // Precompute the host key during replay. Device-backed Metal buffers
+        // still require the context initialized in the proving entry point.
+        std::future<void> setup;
+        if (!checkOnly && !useMetal)
+            setup = std::async(std::launch::async, [] { (void)publicB4Key(false); });
 
         string blockJsonStr;
         vector<u8> bundle = packEthcapBundle(ethcapDir, blockJsonStr);
@@ -118,6 +136,7 @@ int main(int argc, char **argv) {
         }
         for (auto &sec : gGoSections)
             vector<u8>().swap(sec);
+        if (setup.valid()) setup.get();
         double tWit1 = nowMs();
 
         size_t totalRows = 0;
@@ -170,8 +189,15 @@ int main(int argc, char **argv) {
 
         if (faultMode.empty()) {
             printf("PROVED_AND_VERIFIED proof_bytes=%zu total_table_rows=%zu backend=%s%s\n",
-                   proofBytes.size(), totalRows, useMetal ? "Metal4+NEON" : "CPU-NEON",
+                   proofBytes.size(), totalRows,
+#ifdef SPLIFF_ENABLE_METAL
+                   useMetal ? "Metal4+NEON" : "CPU-NEON",
                    useBlas ? "+Accelerate" : "");
+#elif defined(OSAKA_CUDA)
+                   "CUDA-sm86", "");
+#else
+                   "CPU-AVX512", "");
+#endif
             printf("PUBLIC cfg=%s parent=%s block=%s\n", hexDigest(pub.cfgDigest).c_str(),
                    hexDigest(pub.parentHash).c_str(), hexDigest(pub.blockHash).c_str());
             printf("TIMINGS_MS vk_load=%.2f go_replay=%.2f witness_build=%.2f cold_prove=%.2f "

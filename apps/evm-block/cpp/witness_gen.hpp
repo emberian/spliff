@@ -3514,7 +3514,7 @@ struct OsakaWitnessBuilder {
                 Mpz burnWei = debAmt - credSum;
                 if (faultMode == "S3_unbacked_balance_mint" && !injectedS3 && ar.hasSecondBal) {
                     // Dishonest prover tries to mint +1 ETH to recipient without matching debit!
-                    ar.currB = mpzToDigest(digestToMpz(ar.currB) + Mpz(1000000000000000000UL));
+                    ar.currB = mpzToDigest(digestToMpz(ar.currB) + Mpz("1000000000000000000",10));
                     injectedS3 = true;
                 }
                 ar.callValue = mpzToDigest(burnWei);

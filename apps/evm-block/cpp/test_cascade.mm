@@ -32,7 +32,7 @@ int main() {
             });
         }
         string err;
-        auto data = proveOsakaTables(vk,pub,rows,{},false,nullptr,true);
+        auto data = proveOsakaTables(vk,pub,rows,{},false);
         bool ok = verifyOsakaProof(vk,pub,data.data(),data.size(),&err);
         require(ok, "synthetic cascade verification failed: " + err);
         OsakaZkProof proof;
@@ -69,8 +69,18 @@ int main() {
         ++proof.z_terminal[0];
         reject("changed Gaussian response accepted");
         --proof.z_terminal[0];
+        auto original = proof.z_terminal;
+        auto rejectNorm = [&](const char *reason) {
+            reject("terminal norm violation accepted");
+            require(err.find(reason) != string::npos,"wrong terminal norm failure");
+        };
+        proof.z_terminal[0] = -spec.leaf_linf_bound-1;
+        rejectNorm("L_infinity");
+        std::fill(proof.z_terminal.begin(),proof.z_terminal.end(),spec.leaf_linf_bound);
+        rejectNorm("L_2");
+        proof.z_terminal = std::move(original);
         require(data==proof.serialize(),"cascade mutations restored");
-        printf("PASS synthetic two-block cascade round trip and ten targeted mutations\n");
+        printf("PASS synthetic two-block cascade round trip and twelve targeted mutations\n");
     } catch (const std::exception &e) {
         fprintf(stderr, "FAIL %s\n",e.what());
         return 1;

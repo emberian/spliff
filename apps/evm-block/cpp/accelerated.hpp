@@ -1,15 +1,22 @@
 #pragma once
 #include "zk_spliff_pcs.hpp"
 #ifdef PROVER
+#ifdef __APPLE__
 #define ACCELERATE_NEW_LAPACK
 #include <Accelerate/Accelerate.h>
+#endif
 
 namespace zkevm {
 
 // A block column stores 256 rings of 256 bits each. Ring indices refer to
 // the original column even when the list of nonzero rings is compacted.
 inline bool zeroRing256(const u32 *w) {
+#ifdef __APPLE__
     return vmaxvq_u32(vorrq_u32(vld1q_u32(w), vld1q_u32(w + 4))) == 0;
+#else
+    auto v = _mm256_loadu_si256((const __m256i *)w);
+    return _mm256_testz_si256(v,v);
+#endif
 }
 
 // For sparse blocks accumulate only nonzero input rings in the key's NTT
@@ -38,6 +45,7 @@ inline void commitSparseB4(const spliff::SharedBlockB4Key &key, const u32 *bits,
     });
 }
 
+#ifdef __APPLE__
 inline void unpackRing256(const u32 *src, float *dst) {
     for (int i = 0; i < 256; ++i)
         dst[i] = float((src[i / 32] >> (i % 32)) & 1);
@@ -167,6 +175,59 @@ inline void commitBlas36(const StreamKey36 &key, const i8 *w, int columns, int r
         }
     });
 }
+
+#else
+// Independent reference for the projection test on non-Apple builds.
+inline void projectBlas(const spliff::SharedBlockBin1 &key, const u32 *bits,
+                        int columns, i32 *out) {
+    constexpr int stride = H_BLK/32;
+    par(columns,[&](int c) {
+        for (int r = 0; r < BIN1_ROWS; ++r) {
+            auto a = key.raw.p + 2*r*stride;
+            int sum = 0;
+            for (int k = 0; k < stride; ++k) {
+                auto v = bits[c*stride+k];
+                sum += std::popcount(v&a[k])-std::popcount(v&a[k+stride]);
+            }
+            out[c*BIN1_ROWS+r] = sum;
+        }
+    });
+}
+
+// Each packed word is a mask for 32 simultaneous signed 16-bit sums.
+// The largest possible magnitude is 256 * 127, including intermediate sums.
+inline void foldBlas(const u32 *bits, const i8 *alpha, int rows, i32 *out, int pitch = 0) {
+#ifdef OSAKA_CUDA
+    spliff::foldPacked(bits,alpha,rows,out,pitch ? pitch : rows/32);
+#else
+    static_assert(K_COLS*127 <= INT16_MAX);
+    if (!pitch) pitch = rows/32;
+    require(rows%256 == 0 && pitch >= rows/32,"fold alignment");
+    par(rows/256,[&](int task) {
+        for (int w = task*8; w < task*8+8; ++w) {
+            __m512i sums[T_FOLD]{};
+            for (int c = 0; c < K_COLS; ++c) {
+                u32 mask = bits[size_t(c)*pitch+w];
+                if (!mask) continue;
+                for (int j = 0; j < T_FOLD; ++j)
+                    sums[j] = _mm512_mask_add_epi16(sums[j],mask,sums[j],
+                        _mm512_set1_epi16(alpha[c*T_FOLD+j]));
+            }
+            alignas(64) i16 partial[T_FOLD][32];
+            for (int j = 0; j < T_FOLD; ++j) _mm512_store_si512(partial[j],sums[j]);
+            for (int b = 0; b < 32; ++b)
+                for (int j = 0; j < T_FOLD; ++j)
+                    out[(32*w+b)*T_FOLD+j] = partial[j][b];
+        }
+    });
+#endif
+}
+
+inline void commitBlas36(const StreamKey36 &key, const i8 *w, int m, int r,
+                         int k, vector<u64> &out) {
+    key.commit_cols_fast_slots(w,size_t(m)*r*64,m,r,k,out);
+}
+#endif
 
 } // namespace zkevm
 #endif

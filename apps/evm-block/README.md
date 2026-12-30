@@ -1,34 +1,26 @@
 # Osaka EVM block prover
 
-**Mainnet status on 2026-12-29.** Both Osaka captures replayed to their recorded post-state roots. Both `OSKZKEV2` version 6 proofs verified with the standalone C++ verifier. The larger proof is 110,971 bytes. Peak RSS was at most 1.97 GiB for proving and 2.29 GiB for image preparation. Both blocks met the 115,000-byte and 3 GiB targets. **Standalone verification missed the 50 ms goal and the 60 ms validation limit.** Median total time was 624.345 ms for block 26651203 and 757.376 ms for block 26652316.
+Both Osaka captures replay to their recorded post-state roots. The two checked-in `OSKZKEV2` version 6 proofs use the original emitted key. The standalone verifier accepts both. It reads zero bytes of raw trace.
 
 ## Standalone proofs
 
-The files in [proofs](proofs/) pair a 96-byte public statement with a proof. From this directory, verification needs only the C++ verifier, `emitted/` and each pair. The following commands run without Go or a capture directory.
+Each pair in [proofs](proofs/) contains a 96-byte statement and a proof. The standalone verifier needs only the emitted key and this pair. Run from this directory.
 
 ```sh
 build=$(mktemp -d)
 make BUILD_DIR="$build" verifier
 for number in 26651203 26652316
 do
-    stat -f%z "proofs/$number.spliff"
-done
-for run in 1 2 3 4 5
-do
-    for number in 26651203 26652316
-    do
-        env -i "$build/bin/verify_evm_block" emitted \
-            "proofs/$number.pub" "proofs/$number.spliff"
-    done
+    "$build/bin/verify_evm_block" emitted "proofs/$number.pub" "proofs/$number.spliff"
 done
 ```
 
-The measurements used a separate directory containing only the verifier, `emitted/` and the two file pairs. Each invocation started a fresh process with an empty environment. Each row shows the run with the median total time out of five, alternating blocks. Pure verification measures `verifyOsakaProof`. Total time includes key loading and input reads. Times are wall-clock milliseconds.
+| Block | Blocks of 65,536 rows | Row + block rounds | Proof bytes |
+| --- | ---: | ---: | ---: |
+| 26651203 | 2,631 | 16 + 12 | 110,859 |
+| 26652316 | 4,561 | 16 + 13 | 110,971 |
 
-| Block | Blocks of 65,536 rows | Row + block rounds | Proof bytes | Pure verify | Key load | Total | Result |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| 26651203 | 2,631 | 16 + 12 | 110,859 | 613.661 | 10.569 | 624.345 | ACCEPT |
-| 26652316 | 4,561 | 16 + 13 | 110,971 | 746.347 | 10.939 | 757.376 | ACCEPT |
+Fresh AVX-512 proofs measured 110,877 and 110,994 bytes, respectively. Both reproduced the pinned statements byte for byte. Each passed self-verification and standalone verification. The blinded proofs vary in size between runs.
 
 ### Where the bytes and time go
 
@@ -39,6 +31,10 @@ The measurements used a separate directory containing only the verifier, `emitte
 
 The terminal vector fell from 56,256 to 14,976 coordinates. Both encodings use Rice parameter 21. Four terminal columns carry rank-19 tags and a 4 × 4 cross matrix. The 32-byte terminal seed is included in other bytes. The verifier reconstructs the Gaussian tag and its cross column from the response, checks the full transcript digest and enforces both norm bounds.
 
+The final balanced decomposition already uses two planes. For these blocks the last step has 208 rings per column. With `d` planes the next input has `424 + 208d` active rings. The terminal response has `64 × (ceil((424 + 208d) / m_leaf) + 24)` coordinates. Setting `d = 3` and `m_leaf = 1` gives 68,608 coordinates. At Rice parameter 16 the response alone would need at least 145,792 bytes plus the parameter byte. The CDT level determines the response noise independently of this packing choice.
+
+The decoder checks the canonical Rice parameter while reading each quotient and remainder. The bit cost is discrete convex in the parameter. The smaller parameter wins a tie, so the left neighbor must be infeasible or strictly more expensive, and the right neighbor must cost at least as much. The two running differences take constant space. The verifier also checks the quotient cap, zero padding, exact end of input, the infinity norm and the squared Euclidean norm with integer arithmetic.
+
 The largest part of Hop 0 is the 18 folded B4 digit vectors. They occupy 841 columns of 7,680 data rings plus one hiding ring each. Bin1 already aggregates projections by table. The three metadata sections share a column key and have separate ordered roots. Their contents still enter the Hop 0 equations.
 
 | Block | B4 digits | Image tags | Bin1, Gram and bus | Block evaluations | Folded witness | Auxiliary | Carries |
@@ -46,36 +42,20 @@ The largest part of Hop 0 is the 18 folded B4 digit vectors. They occupy 841 col
 | 26651203 | 841 | 17 | 39 | 42 | 15 | 2 | 2 |
 | 26652316 | 841 | 29 | 55 | 72 | 15 | 3 | 2 |
 
-The verifier contracts the shared metadata key once. It still computes table adjoints, expands the other commitment keys and evaluates the radix-64 bridge over the Gram, projection, evaluation and folded witness digits. The bridge dominated the verifier profile. The terminal vector accounts for only a small part of verification time.
+The verifier contracts the shared metadata key once. It precomputes the column factors for each contiguous run of B4 planes and reuses tag row contractions every 160 blocks. The radix-64 bridge still checks the integer equations. It samples eight B4 coordinates and also handles dense Gram, projection, evaluation and folded witness digits. A reduction modulo the 61-bit prime would discard quotients needed by the 36-bit ring and the two B4 primes. Each opening has its own block and column weights. Binding the first root before sampling a single field mixer would leave those cross-modulus equations unresolved.
 
-### Proving measurements
+### Remote measurements
 
-These runs used a shared 12-core Apple M2 Max with 96 GiB of memory. Each proof used two processes. Both replayed the block and built the witness. Preparation measures the offline B4 pass. Cold proving starts after the second witness build and ends before self-verification. Wall time and maximum resident set size come from `/usr/bin/time -l` for each entire invocation. The two blocks ran concurrently. No warm iterations were requested.
-
-| Block | Pass | Go replay (ms) | Witness (ms) | Preparation or cold proving (ms) | Self-verify (ms) | Wall (s) | Peak RSS (bytes) |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 26651203 | Prepare | 2123.348 | 1271.580 | 391177.596 | — | 394.69 | 2,048,589,824 |
-| 26651203 | Prove | 2224.719 | 1452.533 | 165013.37 | 1787.919 | 170.52 | 1,696,890,880 |
-| 26652316 | Prepare | 2200.823 | 1652.172 | 564613.650 | — | 568.62 | 2,449,768,448 |
-| 26652316 | Prove | 2327.025 | 2469.881 | 227076.78 | 1164.501 | 233.11 | 2,106,785,792 |
-
-The proving processes used `MallocLargeCache=0 MallocSpaceEfficient=1` to limit allocator retention. The stages below are included in cold proving, in milliseconds. The timed proofs preceded the final vectorization of key expansion and radix weights and the combined B4 blind traversal. The final standalone build verified both files.
-
-| Block | Cone evaluation | First root | LogUp and polynomial | Projections and Gram | Leaf sumcheck | Block sumcheck | Shared fold | Outer cascade |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 26651203 | 9057.435 | 529.972 | 20611.685 | 36848.010 | 18443.769 | 12472.175 | 32191.119 | 34859.181 |
-| 26652316 | 16497.127 | 1640.122 | 27635.362 | 55355.391 | 31345.243 | 34268.720 | 41601.547 | 18733.239 |
+The RTX 3080 test covers one full Bin1 and Gram epoch of 2,097,152 rows per column. It uses deterministic synthetic packed bits, includes both host-to-device transfers and both output transfers, and checks 256 entries of each result against scalar popcounts after every iteration. After one warm-up the median was **19.674 ms** over five iterations, with a range of **19.480–20.329 ms**. At launch uptime was 7 h 7 min 44 s, CPU load was 0% and GPU load was 0%. The measurement excludes the rest of the prover. The Linux proving runs were correctness checks on a shared host. Background work prevented a quiet standalone verifier batch. Neither the 28 ms verification target nor the 5–10 s proving target was demonstrated.
 
 ## Recorded blocks
 
 Each capture under `$CAPTURES/<number>` must supply `block.json`, `codes.bin`, `pre.nodes` and `post.nodes`. The files `inputs/26651203` and `inputs/26652316` contain the parent **state root**, block hash, computed post-state root and gas used. The public statement is a different record of 96 bytes, consisting of the configuration digest, parent **block hash** and block hash in that order.
 
-The earlier measurements below are individual `--check-witness` runs on a shared 12-core Apple M2 Max with 96 GiB of memory running macOS 27.2.1. Times are wall-clock milliseconds. RSS is the process high-water mark in bytes reported by `/usr/bin/time -l`. Host load varied between runs.
-
-| Block | Gas used | Transactions | Witness rows | Go replay | Witness build | Witness check | Peak RSS |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 26651203 | 59,943,811 | 281 | 6,731,224 | 3577.788 | 2258.807 | 7456.012 | 1,845,428,224 |
-| 26652316 | 38,590,421 | 373 | 8,711,307 | 3182.567 | 2802.387 | 10149.483 | 2,341,666,816 |
+| Block | Gas used | Transactions | Witness rows |
+| --- | ---: | ---: | ---: |
+| 26651203 | 59,943,811 | 281 | 6,731,224 |
+| 26652316 | 38,590,421 | 373 | 8,711,307 |
 
 The checker evaluates 64 instances at a time, including the last partially occupied pack. It checks all three polynomial port types and sums signed LogUp fractions for each channel. It evaluates repeated all-padding packs once and includes their multiplicity. Diagnostic field points come from the public statement. These checks exercise the emitted relations. They do not establish equivalence between those relations and the Osaka specification.
 
@@ -91,12 +71,12 @@ The Lean theorem `ZkEvm.osaka_table_height_iff` proves a maximum of 4,244,037 ro
 
 Each table splits at 2²¹ rows per column, or 32 blocks of 65,536 rows. The Lean theorems `osaka_gram_epoch_no_wrap` and `osaka_gram_epoch_digit_no_wrap` show that doubling the residual bounds still satisfies the inequality, including for the full balanced-digit ranges. The last epoch is rounded to a complete block with zero padding. The prover commits the upper triangle of each symmetric 256 × 256 Gram matrix in four base-85 planes. Binary inputs make the diagonal equal to the column sums. Independent Fp3 weights sampled after the second commitment select the epochs in a masked cubic leaf sumcheck. The selector depends only on row bits 21 and above. The verifier evaluates it at the same endpoint.
 
-The separate `--check-fold` diagnostic evaluates the real cone data in tiles of at most two epochs, computes the Gram matrices on Metal and compares nine bilinear forms and their diagonals against direct Accelerate INT8 products in every epoch. It folds all witness blocks across all tables into **one 65,536 × 18 signed integer buffer** using public test weights. For every output column, one B4 coordinate and one Bin1 row are evaluated independently before and after folding. Both must agree exactly. The times below exclude replay and witness construction. RSS covers the whole process.
+The separate `--check-fold` diagnostic evaluates the real cone data in tiles of at most two epochs and compares nine Gram bilinear forms and their diagonals against direct INT8 products in every epoch. It folds all witness blocks across all tables into **one 65,536 × 18 signed integer buffer** using public test weights. For every output column, one B4 coordinate and one Bin1 row are evaluated independently before and after folding. Both must agree exactly.
 
-| Block | Keccak rows per column | Keccak epochs | Total epochs | Blocks | Fold check (ms) | Peak RSS (bytes) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 26651203 | 46,313,472 | 23 | 95 | 2,631 | 47242.717 | 2,206,793,728 |
-| 26652316 | 92,626,944 | 45 | 155 | 4,561 | 94364.286 | 2,671,181,824 |
+| Block | Keccak rows per column | Keccak epochs | Total epochs | Blocks |
+| --- | ---: | ---: | ---: | ---: |
+| 26651203 | 46,313,472 | 23 | 95 | 2,631 |
+| 26652316 | 92,626,944 | 45 | 155 | 4,561 |
 
 ## Block opening in OSKZKEV2 version 6
 
@@ -148,46 +128,38 @@ Hop 0 transforms 64-byte rings directly from balanced base-85 digits. The first 
 
 ## Tests and reproduction
 
-Run from this directory with Apple Clang, the macOS SDK, GMP, Go 1.24.1 or compatible, Python 3 and the Lean toolchain selected by `lean/lean-toolchain`. Use an absolute build directory for the Go overlay and binaries.
+Use an absolute build directory, Python 3, GMP with its C++ headers and Go 1.24.1. Linux x86-64 uses GCC, OpenMP, AES-NI, AVX-512 BW, IFMA and VPOPCNTDQ. The native macOS build uses Apple Clang, Accelerate and Metal. The Linux and Windows builds extract the shared key, NTT and sampler definitions into the build directory with `cpp/stage.py`.
 
 ```sh
 build=$(mktemp -d)
-make BUILD_DIR="$build" all test-layout
-make BUILD_DIR="$build" test
-make BUILD_DIR="$build" test-cascade
-make BUILD_DIR="$build" test-mainnet
+export GOTOOLCHAIN=go1.24.1
+make BUILD_DIR="$build" all test-layout test test-cascade test-mainnet
 for number in 26651203 26652316
 do
-    /usr/bin/time -l "$build/bin/prove_evm_block" emitted "$CAPTURES/$number" --check-witness
-    /usr/bin/time -l "$build/bin/prove_evm_block" emitted "$CAPTURES/$number" --check-fold
+    "$build/bin/prove_evm_block" emitted "$CAPTURES/$number" --check-witness
+    "$build/bin/prove_evm_block" emitted "$CAPTURES/$number" --check-fold
 done
 ```
 
-The layout test compares CPU, Metal and Accelerate results. It checks the field reduction against a direct sparse inner product for heterogeneous lane counts and unaligned block offsets, verifies the transcript replay and checks that changing a block round changes the projection. It also covers a partial Gram epoch, ordered image tags, the segmented carry boundary, GMP integer references and the rank-19 key contraction. The cascade test uses a synthetic key with one two-block table and performs an in-memory prove, serialize, deserialize and verify round trip. It tests ten separate changes across the row, block and port rounds, evaluation root, late masks and terminal opening.
+On an idle Linux benchmarking host, run `python3 cpp/bench_verify.py "$build/bin/verify_evm_block"`. It alternates the two pinned proofs for five invocations each, with a fresh verifier process per invocation. It reports the median, minimum and maximum for pure verification and the total including key and input reads. The entire batch is discarded if background CPU use exceeds half a core before or during a sample.
 
-`test-mainnet` compares the public block hashes against `inputs/`, verifies both files and runs the 25-probe tampering suite for each. It requires Python 3 and the standalone verifier. The five forgery cases run separately under `make test`.
+Both pinned proofs passed on Linux and Windows. The Linux verifier rejected all five forgery cases, both swapped statements and 25 of 25 fast tamper probes on each pinned and fresh proof. Both x86 builds passed the layout and cascade tests.
 
-The layout and cascade tests passed. The verifier rejected all five forgery cases, all ten targeted cascade mutations and both mainnet proofs paired with the other block's statement. Both unmodified mainnet proofs passed the tampering script's positive control.
+The layout test compares the selected kernels to reference products. It covers partial epochs, segmented carries, unaligned offsets, GMP integer references, rank-19 key contraction and canonical Rice encoding. The cascade test proves and verifies in memory, then checks twelve mutations including individual failures of the two terminal norms. `test-mainnet` checks the public block hashes, verifies the files and runs 25 fast tamper probes per proof. `make test` runs the five forgery cases separately.
 
-| Block | Pure verify in `test-mainnet` (ms) | Tampered proofs rejected | False accepts |
-| --- | ---: | ---: | ---: |
-| 26651203 | 526.435 | 25 / 25 | 0 |
-| 26652316 | 751.211 | 25 / 25 | 0 |
-
-The prover can regenerate block images from its private seed in a single invocation. To avoid repeating the B4 and blinding work, the measured runs used an offline pass. Its output holds **private witness data and blinds**. Create it in a private directory for one proof and remove it after use. Each block takes 8,262,144 bytes plus a shared 96-byte header. Allow additional disk space for the unlinked packed tables, field arrays and slot scratch in either proving mode. The measured image files were 21,737,700,960 and 37,683,638,880 bytes respectively.
+The prover can regenerate block images from its private seed in a single invocation. To avoid repeating the B4 and blinding work, use an offline pass. Its output holds **private witness data and blinds**. Create it in a private directory for one proof and remove it after use. Each block takes 8,262,144 bytes plus a shared 96-byte header. Allow additional disk space for the unlinked packed tables, field arrays and slot scratch in either proving mode. The image file sizes are 21,737,700,960 and 37,683,638,880 bytes respectively.
 
 ```sh
 set -e
 for number in 26651203 26652316
 do
     base="$build/$number"
-    /usr/bin/time -l "$build/bin/prove_evm_block" emitted "$CAPTURES/$number" \
+    "$build/bin/prove_evm_block" emitted "$CAPTURES/$number" \
         --prepare-images "$base.images"
-    MallocLargeCache=0 MallocSpaceEfficient=1 \
-        /usr/bin/time -l "$build/bin/prove_evm_block" emitted "$CAPTURES/$number" \
-        "$base.pub" "$base.spliff" --accelerate --images "$base.images"
+    "$build/bin/prove_evm_block" emitted "$CAPTURES/$number" \
+        "$base.pub" "$base.spliff" --images "$base.images"
     rm "$base.images"
-    stat -f%z "$base.spliff"
+    wc -c < "$base.spliff"
     env -i "$build/bin/verify_evm_block" emitted "$base.pub" "$base.spliff"
     python3 -B ../../scripts/test_proof_tampering.py --public "$base.pub" \
         --proof "$base.spliff" --timeout 180 -- "$build/bin/verify_evm_block" emitted
@@ -196,7 +168,31 @@ done
 
 Omit the preparation command, the `--images` argument and the removal command to run directly from the capture. The standalone verifier reads only the emitted key, the 96-byte statement and the proof. Go replay, trie processing and RLP processing belong to the prover.
 
-Metal is the default for dense B4, Bin1 and Gram kernels. `--cpu` disables Metal. The shared block fold uses Accelerate. `--accelerate` also selects Accelerate SGEMM for Bin1, the Gram leaf fold and larger outer digit commitments. The outer path splits the key into three signed 12-bit limbs and limits each floating-point dot to two rings before integer recombination. The block image fold accumulates exact integer products in panels of at most 64 blocks.
+On macOS, Metal is the default for dense B4, Bin1 and Gram kernels. `--cpu` disables Metal. The shared block fold uses Accelerate. `--accelerate` also selects Accelerate SGEMM for Bin1, the Gram leaf fold and larger outer digit commitments. The outer path splits the key into three signed 12-bit limbs and limits each floating-point dot to two rings before integer recombination. The block image fold accumulates exact integer products in panels of at most 64 blocks.
+
+On x86 the host builds the fixed public B4 key during replay and reuses it for self-verification. Every proof gets fresh blinds. On Linux the packed Gram and Bin1 products use VPOPCNTDQ, the signed fold uses masked 16-bit additions and the outer ring and bridge use IFMA. The Windows CUDA path uses IMMA for B4 and the signed fold, BMMA for Bin1 and Gram, and field kernels for large Fp3 folds and LogUp cubic reductions. Bin1 uses two streams with pinned host buffers. The CPU still runs replay, witness construction, blinding and parts of the sumchecks and outer proof.
+
+### Windows CUDA build
+
+Cross-compile the C++ and Go host with a POSIX-thread MinGW-w64 toolchain and a static Windows GMP installation at `$GMP`. The device library builds separately on Windows with Visual Studio 2022 and CUDA 13.1 for SM 8.6.
+
+```sh
+build=$(mktemp -d)
+export GOOS=windows GOARCH=amd64 CGO_ENABLED=1 GOTOOLCHAIN=go1.24.1
+export CC=x86_64-w64-mingw32-gcc-posix CXX=x86_64-w64-mingw32-g++-posix
+make BUILD_DIR="$build" CUDA_WIN64=1 GMP="$GMP" all \
+    "$build/bin/test_layout" "$build/bin/test_cascade"
+python3 cpp/cuda/stage.py "$build/device"
+```
+
+Put the contents of `device` and the host executables together in one dedicated directory directly under the shared Windows pool. Run these commands there. The wrapper exclusively creates `gpu_bench.lock` in the parent directory, checks CPU and GPU utilization and releases its lock even on failure. The build and test scripts keep temporary files in the launch directory.
+
+```bat
+build.cmd
+powershell -NoProfile -NonInteractive -File run.ps1 test_layout.exe
+powershell -NoProfile -NonInteractive -File run.ps1 test_cascade.exe
+powershell -NoProfile -NonInteractive -File run.ps1 bench.exe
+```
 
 ## Lean and emitted files
 
@@ -206,7 +202,7 @@ lake build
 lake env "$LEAN_AUDIT" --modules-from "$PWD/.lake/build/lib/lean=$PWD"
 out=$(mktemp -d)
 .lake/build/bin/emit-zkevm-cones --out-dir "$out"
-diff -qr ../emitted "$out"
+diff -qr ../emitted "$out"  # Expect differences when testing a new configuration.
 ```
 
-Set `LEAN_AUDIT` to the matching lean-audit-kit executable. The two new epoch theorems passed direct Lean checking of `ZkEvm/ZeroTraceVerifier.lean` against the built dependencies. The existing emitter reproduced all 41 files byte for byte. The previous full audit predates the new theorems and reported 621 theorems, 0 P0, 131 P1, 116 P2 and 0 errors.
+Set `LEAN_AUDIT` to the matching lean-audit-kit executable. The two new epoch theorems passed direct Lean checking of `ZkEvm/ZeroTraceVerifier.lean` against the built dependencies. A separate experimental emission with 198,411 witness bits across the 19 templates passed both capture witness checks. Holding lane counts fixed gives 2,162 and 3,753 blocks respectively. It changes the configuration digest, so matching new statements and proofs are required before replacing the pinned key. The previous full audit predates the new theorems and reported 621 theorems, 0 P0, 131 P1, 116 P2 and 0 errors.

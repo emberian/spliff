@@ -64,7 +64,9 @@ inline void checkGramFold(const u32 *upper, const i8 *alpha, const i32 *z, int r
 // for a transpose weight that varies across blocks.
 inline void checkSharedFold(const OsakaVk &vk, const PublicStatement96 &pub,
                             array<TableRowBuffer,OsakaVk::NUM_TABLES> &tables) {
+#ifdef SPLIFF_ENABLE_METAL
     initOsakaMetal(vk);
+#endif
     Hash seed("osaka/check-fold/v4");
     seed.bytes(&pub,sizeof(pub));
     Sample rnd(seed);
