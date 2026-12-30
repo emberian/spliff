@@ -15,11 +15,14 @@ import subprocess
 import sys
 import tempfile
 
+sys.dont_write_bytecode = True
+import measurements
+
 base = Path(__file__).resolve().parent
 root = base.parent
 SECTIONS = "intro prelim arith fold closure lean hardware apps discussion".split()
 APPENDICES = "proofs tables".split()
-TABLES, FIGURES, THEOREMS, CITATIONS = 19, 3, 3, 30
+TABLES, FIGURES, THEOREMS, CITATIONS = 20, 3, 3, 30
 
 
 def require(ok, why):
@@ -177,7 +180,7 @@ with tempfile.TemporaryDirectory() as tmp1:
     # Headings are matched in reading order, where a heading that wraps inside its column stays contiguous.
     flow = run("pdftotext", "main.pdf", "-", cwd=build_dir)
     for heading in ("Abstract", "1 Introduction", "9 Related work and conclusion",
-                    "A Deferred proofs and derivations", "B Extended per-workload and hardware tables"):
+                    "A Derivations of the mechanized results", "B Extended per-workload and hardware tables"):
         require(re.search(re.escape(heading).replace(r"\ ", r"\s+"), flow), ("heading", heading))
 
     # 2. Verify Hexagon metadata and the standalone bundle rebuild using main.bbl (without running BibTeX):
@@ -212,14 +215,16 @@ with tempfile.TemporaryDirectory() as tmp1:
     # text with the current measured values, and the page count of this build.
     deposit = json.loads((base / "deposit" / "hexagon.json").read_text())
     require(deposit["title"] == meta_json["title"], "deposit title")
-    facts = dict(re.findall(r"\\newcommand\{\\(fact\w+)\}\{([^}]*)\}", (base / "data/facts.tex").read_text()))
-    abstract = main_tex.split(r"\textbf{\color{sea}Abstract}\enspace", 1)[1].split(r"\end{list}", 1)[0]
-    for name in re.findall(r"\\(fact[A-Za-z]+)", abstract):
-        require(facts[name] in deposit["abstract"], ("deposit abstract lacks the current value of", name))
-    prose = re.split(r"\$[^$]*\$|\\fact[A-Za-z]+(?:\{\})?", abstract.replace("~", " ").replace("\\,", " "))
-    for part in (x.strip(" ,.;:\n") for x in prose):
-        require(len(part) < 12 or part in deposit["abstract"], ("deposit abstract differs from the paper", part))
+    facts = dict(re.findall(r"\\newcommand\{\\fact(\w+)\}\{([^}]*)\}", (base / "data/facts.tex").read_text()))
+    require(deposit["abstract"] == measurements.plain_abstract(main_tex, facts), "deposit abstract differs from main.tex")
+    require(150 <= len(deposit["abstract"].split()) <= 200, "deposit abstract length")
+    zenodo = json.loads((base / "deposit" / "meta.json").read_text())["metadata"]
+    require(zenodo["title"] == deposit["title"] and "<code>https://github.com/emberian/spliff</code>" in zenodo["description"]
+            and not re.search(r"<a\b", zenodo["description"], re.I), "Zenodo title and repository markup")
+    for name in ("BestRate", "KiB", "Comparisons", "EvmBytesA", "EvmBytesB", "SparkShortWasm", "QwenBlocks", "QwenBytes"):
+        require(facts[name] in zenodo["description"], ("Zenodo measurement", name))
     require(f"{n} pages" in deposit["comments"], ("deposit page count", n))
+    require(f"Table {where['tab:gap']}" in deposit["comments"], "deposit formal results table")
 
     # Install the verified main.pdf and main.bbl only now that both builds agree.
     shutil.copy2(build_dir / "main.pdf", base / "main.pdf")

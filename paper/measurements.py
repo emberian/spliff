@@ -43,6 +43,10 @@ RV_NOTES = "apps/rv64im-zkvm/README.md"
 RV_GUESTS = (("fibonacci", "Fibonacci"), ("ram_pointer_chase", "RAM pointer chase"), ("chain50", "M50"),
              ("sha256_guest", "SHA-256"))
 SLOT = "apps/solana-slot/README.md"
+SLOT_CSV = "apps/solana-slot/rtx3080.csv"
+OSAKA = "apps/evm-block/"
+QWEN = "apps/sglang-tpu-prove/results/qwen4_35b_full.json"
+STREAM = "prover/streaming-low-ram/results/sha-262144-spliff.json"
 SPARK = "apps/sparkprove-zkml/README.md"
 SIGNATURES = "apps/pq-signatures/results/{}-spliff.json"
 SIGNATURE_LAYOUTS = (
@@ -51,9 +55,6 @@ SIGNATURE_LAYOUTS = (
     ("LeanBlake", "leanxmss-blake3"),
     ("LeanSha", "leanxmss-sha256"),
 )
-# The layouts for which the text reports a full-batch proof. A record that appears or
-# disappears changes what Section 8.1 may say, so `signatures()` fails until both agree.
-SIGNATURES_PROVED = ("slh-dsa-8", "slh-dsa-64")
 
 
 def source(path):
@@ -191,7 +192,9 @@ def lattice():
 
 
 def gpu_csv(path):
-    table = {(r["work"], int(r["K"]), r["arm"]): r for r in csv.DictReader(source(path).splitlines())}
+    records = list(csv.DictReader(source(path).splitlines()))
+    check(len(records) == 16, (path, "one row per configuration"))
+    table = {(r["work"], int(r["K"]), r["arm"]): r for r in records}
     check(len(table) == 16, (path, len(table)))
     return table
 
@@ -243,7 +246,9 @@ def facts():
     for name, t in table.items():
         won = [float(c["total"]) < float(b["total"]) for _, _, c, b in pairs(t)]
         check(all(won) and len(won) == 8, name + ": SPLIFF must have the lower median in all eight pairs")
-        out[name + "WallLo"], out[name + "WallHi"] = span((float(c["total"]) for _, _, c, _ in pairs(t)), 0)
+        out[name + "WallLo"], out[name + "WallHi"] = span(
+            (float(c["total"]) for _, _, c, _ in pairs(t)), 2 if name == "Rtx" else 1
+        )
         out[name + "LowerLo"], out[name + "LowerHi"] = span(
             100 * (1 - float(c["total"]) / float(b["total"])) for _, _, c, b in pairs(t)
         )
@@ -262,9 +267,11 @@ def facts():
         (checks,) = {r["verify_n"] for r in t.values()}
         out[name + "Trials"] = trials
         out[name + "VerifyN"] = checks
-        sizes = [int(r["bytes"]) for r in t.values()]
-        out[name + "BytesLo"], out[name + "BytesHi"] = exact(min(sizes)), exact(max(sizes))
-        out[name + "VerifyLo"], out[name + "VerifyHi"] = span((float(r["verify"]) for r in t.values()), 1)
+        lo, hi = ("min_bytes", "max_bytes") if name == "Rtx" else ("bytes_min", "bytes_max")
+        check(all(int(r[lo]) <= int(r["bytes"]) <= int(r[hi]) for r in t.values()), (name, "proof length"))
+        out[name + "BytesLo"] = exact(min(int(r[lo]) for r in t.values()))
+        out[name + "BytesHi"] = exact(max(int(r[hi]) for r in t.values()))
+        out[name + "VerifyLo"], out[name + "VerifyHi"] = span((float(r["verify"]) for r in t.values()), 2)
     # The gap at the first outer hop exists in every pair; the text counts where it is wider at the higher arity.
     cases = len(WORKS) * len(table)
     out["HopWider"], out["HopCases"] = str(wider), str(cases)
@@ -275,13 +282,23 @@ def facts():
     check(all((r["b4_rank"], r["q36_rank"], r["q36_degree"], r["q36_modulus"], r["leaf_rank"])
               == ({256: "7", 1024: "8"}[k], "20", "64", str(2**36 - 303), "27") for (_, k, _), r in rtx.items()),
           "RTX 3080: block rank 7 or 8, four rank-20 layers over the 36-bit prime, rank-27 leaves")
-    out["KiB"] = f"{math.ceil(max(int(r['max_bytes']) for r in rtx.values()) / 1024 * 10) / 10:.1f}"
+    # A strict upper bound, including when the maximum falls on a tenth of a KiB.
+    out["KiB"] = f"{(max(int(r['max_bytes']) for r in rtx.values()) * 10 // 1024 + 1) / 10:.1f}"
+    out["RtxPeak"] = exact(max(int(r["device_bytes"]) for r in rtx.values()))
+    timed = sum(int(r["trials"]) for r in rtx.values())
+    notes = " ".join(source("prover/cuda-tensorcore/README.md").split())
+    controls = re.search(r"accepted all (\d+) fresh proofs and all (\d+) deterministic warm-ups.*?"
+                         r"rejected all ([\d,]+) changes across those (\d+) files", notes)
+    check(controls and int(controls[1]) == timed and int(controls[2]) == len(rtx)
+          and int(controls[4]) == timed + len(rtx) and number(controls[3]) == int(controls[4]) * 25,
+          "CUDA verification and mutation counts")
+    out.update(RtxTimed=controls[1], RtxChecked=controls[4], RtxMutations=controls[3])
     out["RtxDevice"] = exact(max(int(r["base_device_bytes"]) for r in rtx.values()))
     best = max((r for (work, _, arm), r in rtx.items() if work.startswith("sha") and arm == "spliff"),
                key=lambda r: float(r["records_per_s"]))
     check(best["work"] == "sha64", "the text names the 65,536-instance batch as the fastest SHA-256 case")
-    check(abs(65536 / float(best["total"]) * 1000 - float(best["records_per_s"])) < 2000, "throughput")
-    out["BestMs"] = f"{float(best['total']):.1f}"
+    check(abs(65536 / float(best["total"]) * 1000 - float(best["records_per_s"])) < 0.2, "throughput")
+    out["BestMs"] = short(best["total"])
     out["BestK"] = exact(best["K"])
     out["BestRate"] = exact(round(float(best["records_per_s"])))
 
@@ -321,20 +338,18 @@ def facts():
     out["RvWallLo"], out["RvWallHi"] = span(cells(2), 2)
     out["RvMhzLo"], out["RvMhzHi"] = span(cells(3), 2)
     out["RvBytesLo"], out["RvBytesHi"] = (exact(f(cells(7))) for f in (min, max))
-    out["RvVerifyLo"], out["RvVerifyHi"] = span(cells(8, 9), 1)
+    out["RvVerifyLo"], out["RvVerifyHi"] = span(cells(8, 9), 2)
 
-    slot = [l.rstrip("\\").split(" & ") for l in slot_captures()["slot"].splitlines()]
-    for tag, row in zip("AB", slot):
-        fields = ("Slot", "SlotTx", "SlotInstr", "SlotBytes", "SlotProve", "SlotOpen", None, "SlotVerify")
-        for field, value in zip(fields, row):
-            if field:
-                out[field + tag] = value
-    out.update(slot_controls())
+    slot_rows, slot_facts = slot_captures()
+    out.update(slot_facts)
+    out.update(osaka())
+    out.update(qwen())
+    out.update(streaming())
     out.update(rv_controls())
     out.update(spark())
     out.update(signatures())
     check(all(re.fullmatch(r"[A-Za-z]+", name) for name in out), "macro names")
-    return {"facts": "".join(f"\\newcommand{{\\fact{name}}}{{{value}}}\n" for name, value in sorted(out.items()))}
+    return {"slot": slot_rows, "facts": "".join(f"\\newcommand{{\\fact{name}}}{{{value}}}\n" for name, value in sorted(out.items()))}
 
 
 def gpu_facts():
@@ -350,8 +365,8 @@ def cuda_compact():
     """The CUDA record of the RTX 3080."""
     out = []
     for label, k, c, b in pairs(gpu_csv(RTX)):
-        out.append([label, exact(k), proof_bytes(c, b), both(c, b, "total"), both(c, b, "gpu_bridge_outer"),
-                    both(c, b, "bridge_outer"), both(c, b, "verify", short)])
+        out.append([label, exact(k), proof_bytes(c, b), both(c, b, "total", short), both(c, b, "gpu_bridge_outer", short),
+                    both(c, b, "bridge_outer", short), both(c, b, "verify", short)])
     return {"cuda": rows(out)}
 
 
@@ -443,11 +458,14 @@ def rv_guests():
     """Million-instruction RV64IM receipts of the CUDA prover: the warm proofs of each guest."""
     samples = [r for r in csv.DictReader(source(RV).splitlines()) if r["job"] == "cuda-warm"]
     check({r["guest"] for r in samples} == {key for key, _ in RV_GUESTS}, "RV64IM guests")
-    stages = ("execute_ms", "setup_ms", "pack_ms", "commit_ms", "projection_gram_ms", "logup_ms", "opening_ms")
+    stages = ("execute_ms", "setup_ms", "pack_ms", "commit_ms", "projection_gram_ms", "logup_ms",
+              "leaf_ms", "transpose_ms", "opening_ms", "finish_ms")
     out = []
     for key, label in RV_GUESTS:
         warm = [r for r in samples if r["guest"] == key]
         check(len(warm) == 7 and {r["retired"] for r in warm} == {"1048576"}, ("seven warm proofs of 1,048,576 instructions", key))
+        check({int(r["sample"]) for r in warm} == set(range(1, 8))
+              and all(int(r["verification_samples"]) == 5 for r in warm), (key, "RV sample indices and checks"))
         (bits,) = {r["bits_per_cycle"] for r in warm}
         wall = median(float(r["wall_ms"]) for r in warm)
         sizes = [int(r["bytes"]) for r in warm]
@@ -458,8 +476,8 @@ def rv_guests():
         out.append([label, f"{float(bits):g}", short(wall), short(1048576 / (1000 * wall)),
                     short(min(float(r["wall_ms"]) for r in warm)), short(middle["opening_ms"]),
                     exact(median(sizes)), f"{exact(min(sizes))}--{exact(max(sizes))}",
-                    f"{median(float(r['verify_median_ms']) for r in warm):.1f}",
-                    f"{median(float(r['mac_verify_ms']) for r in warm):.1f}"])
+                    short(median(float(r["verify_median_ms"]) for r in warm)),
+                    short(median(float(r["mac_verify_ms"]) for r in warm))])
     return {"rv": rows(out)}
 
 
@@ -470,129 +488,135 @@ def rv_controls():
                       r"rejected all ([\d,]+) changes across those receipts", text)
     check(found, "RV64IM: receipts accepted and mutations rejected")
     samples = [r for r in csv.DictReader(source(RV).splitlines())]
-    check(int(found[1]) == len(samples), "RV64IM: one accepted receipt per recorded proof")
+    check(int(found[1]) == len(samples) == len({r["transcript"] for r in samples}) == 32
+          and number(found[2]) == 25 * len(samples), "RV64IM: accepted receipts and mutations")
     return {"RvReceipts": found[1], "RvMutations": found[2]}
 
 
-def slot_tables():
-    text = source(SLOT)
-    (observed,) = markdown_tables(text, "## Observed execution")[:1]
-    # The measured version of the wire is the newest one whose section records sizes with
-    # rejection controls and timings; a newer section with sizes alone gives the current sizes.
-    wire = re.search(r"^\*\*SLDGR v(\d+) ", text, re.M)
-    headings = list(re.finditer(r"^#{3,4} (?:Historical v|V)ersion (\d+) measurements$", text, re.M))
-    full = [(h, markdown_tables(text, h[0])) for h in headings]
-    heading, (sizes, times) = next((h, t) for h, t in full if len(t) == 2)
-    check(wire and int(heading[1]) <= int(wire[1]), "Solana: measured and current wire versions")
-    versions = {"SlotMeasured": heading[1], "SlotWire": wire[1]}
-    newer = [t[0] for h, t in full if int(h[1]) > int(heading[1]) and len(t) == 1]
-    check(len(newer) <= 1, "Solana: one size-only section at most")
-    if newer:
-        # Rows are per slot and terminal-column count; the default profile is listed first.
-        first = newer[0][:2]
-        check([r[0] for r in first] == [r[0] for r in sizes], "Solana: slots of the newer size table")
-        versions.update({"SlotWireBytesA": first[0][-1], "SlotWireBytesB": first[1][-1]})
-    return {r[0]: r[1:] for r in observed}, sizes, times, versions
-
-
 def slot_captures():
-    seen, sizes, times, _ = slot_tables()
+    """Use capture order, since the CUDA sweep ran the two slots in reverse."""
+    text = source(SLOT)
+    header = re.search(r"^\| Metric \| (\d+) \| (\d+) \|", text, re.M)
+    wire = re.search(r"^\*\*SLDGR v(\d+) ", text, re.M)
+    check(header and wire and wire[1] == "8", "SLDGR v8 capture labels")
+    observed = {r[0]: r[1:] for r in markdown_tables(text, "## Observed execution")[0]}
+    report = markdown_tables(text, "### RTX 3080 measurements")
+    summary = {r[0]: r[2:] for r in report[0]}
+    stages = {r[0]: r[4] for r in report[1]}
+    trials = list(csv.DictReader(source(SLOT_CSV).splitlines()))
+    check({r["slot"] for r in trials} == set(header.groups()) and len(trials) == 14
+          and len({r["proof_sha256"] for r in trials}) == 14, "two independent seven-proof slot runs")
+    facts = {"SlotWire": wire[1]}
     out = []
-    for i, (size, time) in enumerate(zip(sizes, times)):
-        check(size[0] == time[0], (size[0], time[0]))
-        check(number(time[1]) / 2 < number(time[2]) < number(time[1]), ("the opening is the larger part of proving", size[0]))
-        out.append(
-            [
-                size[0],
-                seen["Transactions"][i],
-                seen["Fetched instructions"][i],
-                size[1],
-                short(number(time[1])),
-                short(number(time[2])),
-                f"{number(time[3]):,.0f}",
-                f"{number(time[4]):,.0f}",
-            ]
-        )
-    check(len(out) == 2, len(out))
-    return {"slot": rows(out)}
+    for i, slot in enumerate(header.groups()):
+        run = [r for r in trials if r["slot"] == slot]
+        check(sorted(int(r["trial"]) for r in run) == list(range(1, 8)), ("slot trial numbers", slot))
+        check(all(r["verified"] == "signed_ledger_bls_and_packed_rows" and r["header_bytes"] == "193"
+                  and r["same_slot_finality"] == str(i == 1) for r in run), ("slot verification", slot))
+        check(all(0 < float(r["prove_ms"]) / 2 < float(r["opening_ms"]) < float(r["prove_ms"])
+                  <= float(r["with_write_ms"]) for r in run), ("opening exceeds half of proving", slot))
+
+        def middle(key):
+            return f"{median(float(r[key]) for r in run):,.3f}"
+
+        sizes = [int(r["proof_bytes"]) for r in run]
+        prove, write, verify, opening = map(middle, ("prove_ms", "with_write_ms", "verify_ms", "opening_ms"))
+        size = exact(median(sizes))
+        check(summary[slot] == [prove, write, verify, size, f"{exact(min(sizes))}–{exact(max(sizes))}"]
+              and stages[slot] == opening, ("slot CSV and report", slot))
+        row = [slot, observed["Transactions"][i], observed["Fetched instructions"][i], size, prove, opening, write, verify]
+        out.append(row)
+        for name, value in zip(("Slot", "SlotTx", "SlotInstr", "SlotBytes", "SlotProve"), row):
+            facts[name + "AB"[i]] = value
+    return rows(out), facts
 
 
-def slot_controls():
-    """Rejection controls of the two slot proofs: every control rejected, no malformed file accepted."""
-    _, sizes, _, versions = slot_tables()
-    counts = set()
-    for _, _, first, second, malformed in sizes:
-        (a, b), (c, d), (e, f) = (map(int, x.split("/")) for x in (first, second, malformed))
-        check(a == b and c == d and e == 0, ("slot controls", first, second, malformed))
-        counts.add((b + d, f))
-    ((controls, files),) = counts
-    return {"SlotControls": str(controls), "SlotMalformed": str(files), **versions}
+def osaka():
+    """Check the lengths of the distributed files against both block reports."""
+    text = source(OSAKA + "README.md")
+    (proofs,) = markdown_tables(text, "## Standalone proofs")
+    (records,) = markdown_tables(text, "## Recorded blocks")
+    runs = markdown_tables(text, "### Proving measurements")[0]
+    wall = {(r[0], r[1]): r[6] for r in runs}
+    check(len(wall) == len(runs) == 4, "Osaka prepare and prove processes")
+    out = {}
+    check(len(proofs) == len(records) == 2, "two Osaka blocks")
+    for tag, proof, record in zip("AB", proofs, records):
+        block, blocks, rounds, size, _, _, total, result = proof
+        check(record[0] == block and result == "ACCEPT", ("Osaka verifier", block))
+        check(rounds == f"16 + {(int(number(blocks)) - 1).bit_length()}", ("block rounds", block))
+        stem = root / OSAKA / "proofs" / block
+        check(stem.with_suffix(".pub").stat().st_size == 96
+              and stem.with_suffix(".spliff").stat().st_size == number(size), ("Osaka files", block))
+        for name, value in (("Block", exact(block)), ("Tx", record[2]), ("Blocks", blocks),
+                            ("Bytes", size), ("Verify", f"{float(total):,.3f}"),
+                            ("Prepare", wall[block, "Prepare"]), ("Prove", wall[block, "Prove"])):
+            out["Evm" + name + tag] = value
+    return out
 
 
 def spark():
-    """SparkProve: the matched 61-token, four-step case and the range over both benchmark suites."""
+    """Match native and single-thread Wasm checks on the same two packets."""
     text = source(SPARK)
-    (bench,) = markdown_tables(text, "### Matched benchmark (`bench` & `accepted-proof`)")
-    (scaling,) = markdown_tables(text, "### Top-one MoE scaling (`moe-scaling`)")
-    (row,) = [r for r in bench if r[0].startswith("`61/4`")]
-    skipped, rings, percent = re.fullmatch(r"`([\d,]+) / ([\d,]+)` \(`([\d.]+)%`\)", row[3]).groups()
-    share = 100 * number(skipped) / number(rings)
-    check(abs(share - float(percent)) < 0.001, "SparkProve skipped share")
-    sizes = [int(number(r[-1])) for r in bench + scaling]
-    check(len(sizes) == 7, "SparkProve: seven recorded runs")
-    routed = [float(re.search(r"\(\*{0,2}`([\d.]+)%`\*{0,2}\)", r[4]).group(1)) for r in scaling]
-    check([r[0] for r in scaling] == ["4", "8", "16"] and routed == sorted(routed), "SparkProve expert scaling")
-    seven = re.search(r"Seven fresh standalone `verify` launches on the `([\d,]+)`-byte `61/4` proof accepted with a "
-                      r"median internal `cpu_wall_ms` of \*\*([\d.]+) ms\*\* and a range of \*\*([\d.]+)\u2013([\d.]+) ms\*\*", text)
-    public = re.search(r"public-schedule run skipped `([\d,]+) / ([\d,]+)` online activation rings \(`([\d.]+)%`\)", text)
-    later = re.search(r"an accepted \*\*([\d,]+)-byte\*\* proof in \*\*([\d,.]+) ms\*\* \(`([\d.]+) ms` standalone CPU verification\)", text)
-    check(seven and public and later, "SparkProve prose records")
-    check(seven[1] == row[-1].strip("*") and public[2] == rings, "SparkProve records describe one case")
-    check(number(public[1]) < number(skipped), "the public schedule must skip fewer rings than the data-dependent one")
-    return {
-        "SparkBytes": exact(number(row[-1])),
-        "SparkBytesLo": exact(min(sizes)),
-        "SparkBytesHi": exact(max(sizes)),
-        "SparkSkipped": skipped,
-        "SparkRings": rings,
-        "SparkShare": f"{share:.1f}",
-        "SparkRoutedLo": f"{min(routed):g}",
-        "SparkRoutedHi": f"{max(routed):g}",
-        "SparkProve": f"{number(row[5]):,.0f}",
-        "SparkVerify": f"{float(seven[2]):.1f}",
-        "SparkVerifyLo": f"{float(seven[3]):.1f}",
-        "SparkVerifyHi": f"{float(seven[4]):.1f}",
-        "SparkPublicSkipped": public[1],
-        "SparkPublicShare": f"{float(public[3]):.1f}",
-        "SparkPublicBytes": later[1],
-        "SparkPublicProve": f"{number(later[2]):,.0f}",
-    }
+    (native,) = markdown_tables(text, "### Native results")
+    (wasm,) = markdown_tables(text, "### Single-threaded WebAssembly verifier")
+    check([r[0] for r in native] == [r[0] for r in wasm] == ["`61-4`", "`8-1`"], "SparkProve packets")
+    counts = re.search(r"skipped ([\d,]+) of ([\d,]+) activation rings on `61-4` and ([\d,]+) of ([\d,]+) on `8-1`", text)
+    check(counts and all(0 < number(counts[i]) < number(counts[i+1]) for i in (1, 3)), "activation skips")
+    out = dict(zip(("SparkLongSkipped", "SparkLongRings", "SparkShortSkipped", "SparkShortRings"), counts.groups()))
+    for tag, cpu, web in zip(("Long", "Short"), native, wasm):
+        check(cpu[-1] == web[1] and 8 < float(web[3]) < 100, ("SparkProve bytes and wall median", tag))
+        for name, value in (("Bytes", cpu[-1]), ("Prove", cpu[3]), ("Verify", cpu[4]), ("Wasm", web[3])):
+            out["Spark" + tag + name] = value
+    return out
+
+
+def qwen():
+    """Keep private checkpoint checks separate from the public two-layer fixture."""
+    r = data(QWEN)
+    fold, routing = r["private_reduction"], r["routing"]
+    check(r["repo"] == "Qwen/Qwen4-35B-A3B" and r["layers"] == 40 and r["format"] == "Q4TEXT02"
+          and r["status"] == "private_reductions_only" and not r["public_inference_verified"]
+          and r["proof"] is None and r["proof_bytes"] is None, "checkpoint scope")
+    check(r["modes_equal"] and r["private_activation_commitment"]["unselected_zero"]
+          and routing["unselected_percent"] == 100 * routing["unselected"] / routing["blocks"], "expert routing")
+    check(fold["blocks"] == r["offline"]["blocks"] + r["private_activation_commitment"]["blocks"]
+          and fold["bitness"]["padded_bits"] == 65536 * fold["blocks"] and fold["image_matched"]
+          and fold["roots_checked"] == 2 and fold["endpoints_replayed"], "shared-block private fold")
+    packet = r["two_layer_fixture"]["repeat"]
+    wasm = packet["wasm_single_core"]
+    check(packet["standalone_verified"] and packet["layers"] == wasm["layers"] == 2 and wasm["samples"] == 31
+          and packet["proof_bytes"] == wasm["proof_bytes"] and all(packet[key]["false_accepts"] == 0
+          and packet[key]["probes"] == 25 for key in ("native_tamper", "wasm_tamper")), "two-layer fixture")
+    return {"QwenBlocks": exact(fold["blocks"]), "QwenSkip": str(routing["unselected_percent"]),
+            "QwenBytes": exact(packet["proof_bytes"]), "QwenWasm": short(wasm["median_ms"])}
+
+
+def full_proof(r, name):
+    """One Metal trial. Proving includes process startup, verification uses the checker timer."""
+    check(r["format"] == "SPLF" and r["trace_scratch_bytes"] == r["public_replay"] == 0,
+          ("diskless, zero-replay proof", name))
+    check(r["false_accepts"] == 0 and r["tampers_rejected"] == r["tampers_tried"] == 25, ("probes", name))
+    check(r["prove_wall_ms"] >= r["prove_ms"] >= r["outer_cap_ms"] > r["prove_wall_ms"] / 2,
+          ("outer opening takes over half the wall time", name))
+    return {"Bytes": exact(r["disk_bytes"]), "Prove": f"{r['prove_wall_ms'] / 1000:,.3f}",
+            "Verify": f"{r['verify_ms']:,.1f}", "Rss": f"{r['prove_peak_rss_bytes'] / 2**20:,.1f}"}
+
+
+def streaming():
+    r = data(STREAM)
+    check(r["leaves"] == 262144 and r["public_bytes"] == 32 and r["metal"], "SHA forest")
+    out = full_proof(r, STREAM)
+    out["Outer"] = f"{r['outer_cap_ms'] / 1000:.3f}"
+    return {"Stream" + key: value for key, value in out.items()}
 
 
 def signatures():
-    """Full-batch signature proofs: one file-to-file trial per layout, with its mutation probes."""
-    out, loads, probes, proved = {}, [], set(), []
+    out = {}
     for tag, name in SIGNATURE_LAYOUTS:
-        path = root / SIGNATURES.format(name)
-        if not path.is_file():
-            continue
-        r = json.loads(path.read_text())
-        proved.append(name)
-        check(r["format"] == "SPLF" and r["workload"] == name, ("signature record", name))
-        check(r["trace_scratch_bytes"] == 0 and r["public_replay"] == 0 and r["trace_generations"] == 1,
-              ("one trace generation, no scratch file and no replay", name))
-        check(r["false_accepts"] == 0 and r["tampers_rejected"] == r["tampers_tried"] > 0, ("probes", name))
-        out["Sig" + tag + "Bytes"] = exact(r["disk_bytes"])
-        out["Sig" + tag + "Prove"] = f"{r['prove_ms'] / 1000:,.0f}"
-        out["Sig" + tag + "Verify"] = f"{r['verify_ms'] / 1000:.2f}"
-        out["Sig" + tag + "Rss"] = f"{r['prove_peak_rss_bytes'] / 2**30:.2f}"
-        loads.append(r["load_average_at_start"])
-        probes.add(r["tampers_tried"])
-    check(tuple(proved) == SIGNATURES_PROVED,
-          ("full-batch signature records differ from the layouts Section 8.1 reports", proved))
-    (tried,) = probes
-    out["SigProbes"] = str(tried)
-    out["SigLoad"] = str(math.floor(min(loads)))
+        r = data(SIGNATURES.format(name))
+        check(r["workload"] == name and r["trace_generations"] == 7, ("seven single-side traversals", name))
+        out.update({"Sig" + tag + key: value for key, value in full_proof(r, name).items()})
     return out
 
 
@@ -635,17 +659,27 @@ def archived():
 def repo_records():
     """Verify immutable repository operator and hardware manifests."""
     cert = data("prover/circuit-certificate/manifest.json")
-    check("sha256" in cert and "simon" in cert, "circuit-certificate/manifest.json")
+    check({"sha256", "simon", "blake3", "rv64im"} <= cert.keys(), "circuit-certificate/manifest.json")
 
 
 def render():
     result = archived()
     for part in (lattice, cuda_compact, vulkan_compact, cpu_compact, stage_tables, metal_paired, rv_guests,
-                 slot_captures, facts):
+                 facts):
         result.update(part())
     repo_records()
     check(set(result) == set(GENERATED) | set(ARCHIVED), sorted(result))
     return result
+
+
+def plain_abstract(main, facts):
+    """The deposit uses the exact abstract with the paper's notation rendered as text."""
+    body = main.split(r"\textbf{\color{sea}Abstract}\enspace", 1)[1].split(r"\end{list}", 1)[0].strip()
+    body = re.sub(r"\\fact([A-Za-z]+)(?:\{\})?", lambda m: facts[m[1]], body)
+    body = body.replace(r"$\Ro$", "R_36").replace("$K$", "K").replace("$K+1$", "K+1")
+    body = body.replace("~", " ").replace(r"\,", " ")
+    check(not re.search(r"[\\{}$]|\n\s*\n", body), "untranslated TeX or multiple paragraphs in deposit abstract")
+    return " ".join(body.split())
 
 
 if __name__ == "__main__":
@@ -653,19 +687,11 @@ if __name__ == "__main__":
     (here / "data").mkdir(exist_ok=True)
     for name in GENERATED:
         (here / "data" / (name + ".tex")).write_text(result[name])
-    # The deposit abstract quotes three measured values of main.tex; keep them current.
     values = dict(re.findall(r"\\newcommand\{\\fact(\w+)\}\{([^}]*)\}", result["facts"]))
     deposit = here / "deposit" / "hexagon.json"
-    text, count = re.subn(
-        r"it proves [\d,]+ SHA-256 compressions per second in proofs under [\d.]+ KiB, and on four devices it is "
-        r"faster at the median than a FastBool-style sumcheck in all \d+ configurations\.",
-        f"it proves {values['BestRate']} SHA-256 compressions per second in proofs under {values['KiB']} KiB, and on "
-        f"four devices it is faster at the median than a FastBool-style sumcheck in all {values['Comparisons']} "
-        "configurations.",
-        deposit.read_text(),
-    )
-    check(count == 1, "the deposit abstract no longer ends with the measured sentence of main.tex")
-    deposit.write_text(text)
+    metadata = json.loads(deposit.read_text())
+    metadata["abstract"] = plain_abstract((here / "main.tex").read_text(), values)
+    deposit.write_text(json.dumps(metadata, ensure_ascii=False, indent=2) + "\n")
     stale = {p.stem for p in (here / "data").glob("*.tex")} - set(result)
     check(not stale, ("unreferenced fragments in data/", sorted(stale)))
     print(f"{len(GENERATED)} fragments regenerated, {len(ARCHIVED)} archived fragments recomputed.")

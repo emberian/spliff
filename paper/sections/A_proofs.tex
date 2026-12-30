@@ -1,6 +1,8 @@
-\section{Deferred proofs and derivations}\label{sec:proofs}
+\section{Derivations of the mechanized results}\label{sec:proofs}
 
-\subsection{Proof of the symmetric Gram test}
+The following derivations explain the Lean proofs indexed in \cref{tab:lean}. In particular, \module{InteractiveRewinding} separates the deterministic implication of \cref{thm:lift} from the random experiment that supplies its inputs in \cref{thm:knowledge}.
+
+\subsection{The symmetric Gram test}
 
 \begin{proof}[Proof of \cref{thm:gram}]
 A nonzero linear form in a uniform column $\alpha$ vanishes with probability at most $1/s$: condition on all but a coordinate with nonzero coefficient, and at most one choice remains.
@@ -34,7 +36,7 @@ For each response column, (V4) implies that $z_j-W^0\Alpha_{:,j}$ commits to zer
 Outside (iii) and (iv), the Gram diagonal and the extracted linear equations place every integral virtual column on \eqref{eq:sphere}, with the prescribed ports. The compiler induction of \cref{sec:compiler} identifies every stored coordinate and recovers the accepting assignments.
 \end{proof}
 
-\subsection{Proof of interactive knowledge soundness}
+\subsection{Interactive knowledge soundness}
 
 \begin{proof}[Proof of \cref{thm:knowledge}]
 Sample $A$ and run $\mathcal P^*$ up to $C$; if $\mathcal P^*$ is randomized, the linear bound \eqref{eq:err} holds after averaging over its random tape. Save its commitment state. Draw $J$, obtain $Y,G$, save the second state, and sample the anchor challenge and response. If verification fails, stop. Otherwise, for each row independently restore the second state, replace just that row by fresh uniform entries, and repeat until the resulting transcript verifies. If any accepted row repeats the anchor row, report failure. Select the first changed component in each other row. Compute all rational candidates of \cref{thm:lift}, check integrality, the commitments and the circuit, and output the recovered assignments when valid.
@@ -43,7 +45,7 @@ Sample $A$ and run $\mathcal P^*$ up to $C$; if $\mathcal P^*$ is randomized, th
 Fix the state through $G$ and all anchor rows except one. Let $k_{\rm acc}$ of the $s^\tau$ possible choices of that row accept. A nonempty fibre is entered with probability $k_{\rm acc}/s^\tau$ and costs $s^\tau/k_{\rm acc}$ further calls in expectation, so the product is one, and an empty fibre contributes zero. The accepted draw is uniform on its fibre, hence the joint mass of accepting and repeating the anchor is $(k_{\rm acc}/s^\tau)/k_{\rm acc}=s^{-\tau}$ for $k_{\rm acc}>0$. Summing expectations and taking a union bound proves the time claim and the first term. These are unconditional quantities.
 
 \lead{A reference before projection.}
-Call an attempt complete if the anchor accepts and all rows have distinct alternatives. Fix the state immediately after $C$, which determines $A$, the statement and $C$. For row $a$ let $\pi_x$ be the mass of complete attempts producing rational column $x$, and $\pi=\sum_x\pi_x$. Choose the most frequent $x$ as reference with deterministic tie breaking, using a realizing pair. The support is finite by the response and difference bounds. If $\pi=0$ there is no loss to charge. The extractor need never find this mode.
+Call an attempt complete if the anchor accepts and all rows have distinct alternatives. Fix the state immediately after $C$, which determines $A$, the statement and $C$. For row $a$ let $\pi_x$ be the mass of complete attempts producing rational column $x$, and $\pi=\sum_x\pi_x$. Choose the most frequent $x$ as reference with deterministic tie breaking, using a realizing pair. The support is finite by the response and difference bounds. If $\pi=0$ there is no loss to charge. The extractor never needs to compute this mode. The distribution of the two attempts and the choice of reference enter the proof of \code{concreteKeyAccount_valid} in \module{InteractiveRewinding}.
 
 The reduction $\mathcal B_{\rm uniq}^{\mathcal P^*}(A)$ runs $\mathcal P^*$ to $C$ and executes two independent attempts from that commitment state with fresh projections, $2(K+1)$ expected calls in all, outputting the cross difference $e=\delta_a^{(1)}\bar w_a^{(2)}-\delta_a^{(2)}\bar w_a^{(1)}$ of the first row $a$ whose rational candidates disagree. Conditioned on the post-$C$ state, two complete attempts disagree at row $a$ with probability
 \[
