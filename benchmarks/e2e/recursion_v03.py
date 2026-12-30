@@ -1,6 +1,7 @@
 """Summarize independently checked recursive receipt fixtures."""
 import csv
 import json
+import re
 from pathlib import Path
 import sys
 
@@ -57,5 +58,37 @@ def report(root):
             ))
 
 
+def stages(root, profile):
+    """Retain the two historical layouts and replace the current split counts."""
+    with Path(__file__).with_name("recursion_v03_stages.csv").open() as f:
+        history = [row for row in csv.reader(f) if row[0] != "v03"]
+    fixture = json.loads((root / "out16/prefix1/record.json").read_text())
+    summary = re.compile(r"total (\d+) wires, (\d+) ANDs, (\d+) links, (\d+) bytes \((\d+) framing\)")
+    output = []
+    lines = iter(profile.read_text().splitlines())
+    for i, component in enumerate(("step", "matrix")):
+        next(line for line in lines if line.startswith("stage,calls,lanes,"))
+        rows = []
+        for line in lines:
+            totals = summary.fullmatch(line)
+            if totals:
+                break
+            row = line.split(",")
+            assert len(row) == 12
+            assert int(row[3]) * int(row[4]) == int(row[5])
+            output.append(["v03", component, len(rows), *row])
+            rows.append(row)
+        wires, products, links, size, framing = map(int, totals.groups())
+        assert wires == fixture["wires"][i] == sum(int(r[5]) for r in rows)
+        assert products == sum(int(r[6]) for r in rows)
+        assert links == sum(int(r[7]) for r in rows)
+        assert size == fixture["expanded"][i] == framing + sum(int(r[8]) for r in rows)
+        output.append(["v03", component, "", "framing", *([""] * 7), framing, "", "", ""])
+    csv.writer(sys.stdout, lineterminator="\n").writerows(history + output)
+
+
 if __name__ == "__main__":
-    report(Path(sys.argv[1]))
+    if len(sys.argv) == 3:
+        stages(Path(sys.argv[1]), Path(sys.argv[2]))
+    else:
+        report(Path(sys.argv[1]))
