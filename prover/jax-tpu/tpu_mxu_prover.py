@@ -1,41 +1,13 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-or-later
+"""PM60 positive-cone Gram folding and FastBool, with a standalone CPU verifier.
+
+Both arms authenticate the individual bit columns. Folding uses the same
+commitments by linearity, including the secret and error coordinates.
+The row sumchecks end at two independently padded evaluations per column.
 """
-End-to-end succinct SPLIFF / FastBool prover for TPU-class hardware, with a standalone
-CPU verifier.
-
-Every O(witness) step is an int8 x int8 -> int32 `lax.dot_general` (the TPU MXU path):
-the shared-block commitment, the Bin1 projection, the K x K Gram, the INT8 fold and the
-contractions that feed the outer argument. Bit-sliced trace generation and limb
-recombination are elementwise (VPU) work. Fiat-Shamir, the reverse pass through the
-gates, weight tables and the Gaussian opening run on the host. Sumcheck tables over the
-cubic extension are compiled kernels on the host CPU, or on the accelerator when they
-are long and it reproduces NumPy bit for bit; the verifier uses NumPy with optional compiled CPU contractions.
-
-Pipeline (prover and verifier walk the same `protocol` function):
-  trace -> block images of W -> [challenge J] -> Y = J W, Gram G -> [challenge alpha]
-  -> Z = W alpha, V' = V alpha -> quadratic leaf sumcheck over F_p^3 -> reverse pass
-  through the gates -> first opening -> two balanced-digit hops -> Gaussian terminal.
-The FastBool arm has no alpha and no committed Gram: it runs the cone sum as a
-sumcheck over the K columns and then the rows, and opens W with K field weights.
-
-Scope, stated once:
-  * The commitment is the native-field image used by the compact GPU provers: four
-    degree-32 negacyclic polynomials over p = 2^61 - 1 per 65,536-row block, one key for
-    every block, evaluated as a schoolbook multi-limb INT8 GEMM against the
-    rotation-expanded key (no Karatsuba). The dual-CRT B4 transform is not in the proof.
-  * The proof is not zero-knowledge. Sumcheck messages and committed evaluations carry
-    no Libra masks; only the terminal opening is Gaussian-masked, by a sampler whose
-    table is built in double precision.
-  * The verifier checks field identities, the terminal norm bounds and the transcript.
-    It never regenerates a trace. It does not establish hidden digit ranges, integer
-    lifts, the Bin1 norm bound or witness bitness on its own, and the parameters carry
-    no security estimate. Research prototype; use test data.
-  * The wire is specific to this file. It is not the compact v4 wire.
-"""
-
+from discrete_gaussian import GaussCDT, get_cdt, norm_sq, wide, accept, VAR
 import hashlib
-import math
 import os
 import struct
 import subprocess
@@ -46,12 +18,15 @@ import numpy as np
 from functools import lru_cache
 from mxu_cpu import cpu
 
-P = (1 << 61) - 1          # Mersenne prime of the native image and the sumcheck field
-NONCUBE = 5                # F = F_p[X] / (X^3 - 5)
-D = 32                     # ring degree: R = Z[X] / (X^32 + 1)
-RK = 4                     # image rank: four ring elements, 128 coefficients
-IMG = RK * D
-CH_MAX = 8                 # ring challenge coefficients are uniform in [-8, 8]
+
+P60 = P = (1 << 60) - 399
+LOW = (1 << 60) - 1
+NONCUBE = 3
+D, RK = 64, 20
+IMG = D * RK
+CH_MAX = 8
+ZETA16 = 155081206635847819
+assert pow(ZETA16, 8, P) == P-1 and pow(NONCUBE, (P-1)//3, P) != 1
 
 
 # ---------------------------------------------------------------------------
@@ -60,7 +35,7 @@ CH_MAX = 8                 # ring challenge coefficients are uniform in [-8, 8]
 # ---------------------------------------------------------------------------
 def fp_red(x, xp=np):
     """Reduce any uint64 value to [0, p)."""
-    s = (x & P) + (x >> 61)
+    s = (x & LOW) + 399*(x >> 60)
     return xp.where(s >= P, s - P, s)
 
 
@@ -75,24 +50,19 @@ def fp_sub(a, b, xp=np):
 
 
 def fp_mul(a, b, xp=np):
-    """a * b mod p for canonical residues, using only 64-bit products."""
-    m31 = (1 << 31) - 1
-    a0, a1 = a & m31, a >> 31
-    b0, b1 = b & m31, b >> 31
-    p00 = a0 * b0                              # < 2^62
-    mid = a0 * b1 + a1 * b0                    # < 2^62
-    p11 = a1 * b1                              # < 2^60
-    s = (p00 & P) + (p00 >> 61) + (p11 << 1) + ((mid & ((1 << 30) - 1)) << 31) + (mid >> 30)
-    s = (s & P) + (s >> 61)
-    return xp.where(s >= P, s - P, s)
+    """Multiply canonical residues. Split the high part before multiplying by 399."""
+    mask = (1 << 30) - 1
+    a0, a1 = a & mask, a >> 30
+    b0, b1 = b & mask, b >> 30
+    mid = a0*b1 + a1*b0
+    high = a1*b1 + (mid >> 30)
+    top = 399*(high >> 30)
+    return fp_red(a0*b0 + ((mid & mask) << 30) + 399*(high & mask) +
+                  ((top & mask) << 30) + 399*(top >> 30), xp)
 
 
 def fp_pow2(x, e, xp=np):
-    """x * 2^e mod p for a canonical residue; a rotation of 61 bits."""
-    e %= 61
-    if e == 0:
-        return x
-    return ((x << e) & P) | (x >> (61 - e))
+    return fp_mul(x, xp.uint64(pow(2, e, P)), xp)
 
 
 def fp_from_int(x, xp=np):
@@ -119,19 +89,14 @@ def f_neg(a, xp=np):
     return xp.where(a == 0, a, P - a)
 
 
-# Prover-side placement of extension-field work. "dev" holds long sumcheck tables, "cpu"
-# is the host XLA device used for large products; both stay None for the verifier.
-FIELD = {"dev": None, "cpu": None, "min": 1 << 15, "tiny": 64, "mul_min": 1 << 12}
-
-
 def f_mul(a, b, xp=np):
-    if xp is np and FIELD["cpu"] is not None:
-        n = 1
-        for d in np.broadcast_shapes(a.shape, b.shape):
-            n *= d
-        if n >= 3 * FIELD["mul_min"]:
-            dev = FIELD["cpu"]
-            return np.asarray(_f_mul_j(jax.device_put(a, dev), jax.device_put(b, dev)))
+    if xp is np and cpu and max(a.size, b.size) >= 768:
+        shape = np.broadcast_shapes(a.shape, b.shape)
+        out = np.empty(shape, np.uint64)
+        def expand(x):
+            return np.ascontiguousarray(x if x.size == 3 else np.broadcast_to(x, shape))
+        cpu.lib.pm60_mul(out.size//3, int(a.size != 3), int(b.size != 3), expand(a), expand(b), out)
+        return out
     a0, a1, a2 = a[..., 0], a[..., 1], a[..., 2]
     b0, b1, b2 = b[..., 0], b[..., 1], b[..., 2]
     m = lambda u, v: fp_mul(u, v, xp)
@@ -233,9 +198,6 @@ def eq_table(point):
             hi = [s_mul(v, r) for v in t]
             t = [s_sub(v, h) for v, h in zip(t, hi)] + hi
         return np.array(t, dtype=np.uint64)
-    if FIELD["cpu"] is not None:
-        pts = np.array(point, dtype=np.uint64).reshape(len(point), 3)
-        return np.asarray(_eq_j(jax.device_put(pts, FIELD["cpu"])))
     t = f_const(ONE, (1,))
     for r in point:
         hi = f_mul(t, s_arr(r)[None, :])
@@ -284,7 +246,7 @@ def int_dot_f(m, v):
     """Integer array [..., n] times F values [n, ..., 3] over the shared axis, exactly.
 
     The CPU helper uses 128-bit partials. NumPy splits both operands into 21-bit limbs so
-    that every partial sum stays below 2^53 in float64 BLAS.
+    that every partial sum stays below 2^53 in integer matrix products.
     """
     m = np.asarray(m, dtype=np.int64)
     n = m.shape[-1]
@@ -302,14 +264,14 @@ def int_dot_f(m, v):
     tail = v.shape[1:]
     v2 = v.reshape(n, -1)
     out = np.zeros(m.shape[:-1] + (v2.shape[1],), dtype=np.uint64)
-    limbs = [((v2 >> np.uint64(21 * j)) & np.uint64((1 << 21) - 1)).astype(np.float64) for j in range(3)]
+    limbs = [((v2 >> np.uint64(21 * j)) & np.uint64((1 << 21) - 1)).astype(np.int64) for j in range(3)]
     rest, k = m, 0
     while True:
         chunk = ((rest + (1 << 20)) & ((1 << 21) - 1)) - (1 << 20)
         rest = (rest - chunk) >> 21
-        cf = chunk.astype(np.float64)
+        cf = chunk.astype(np.int64)
         for j in range(3):
-            part = fp_from_int(np.rint(cf @ limbs[j]).astype(np.int64))
+            part = fp_from_int(cf @ limbs[j])
             out = fp_add(out, fp_pow2(part, 21 * (j + k)))
         k += 1
         if not rest.any():
@@ -387,14 +349,14 @@ def require(cond, what):
 
 
 class Tape:
-    LIMIT = 95000
+    LIMIT = 1 << 31
 
     def __init__(self, proof=None, limit=None):
         self.limit = self.LIMIT if limit is None else limit
         self.prove = proof is None
         self.buf = bytearray() if self.prove else bytes(proof)
         self.pos = 0
-        self.h = hashlib.blake2b(b"spliff/jax-mxu/v1\0", digest_size=32)
+        self.h = hashlib.blake2b(b"spliff/pm60/mxu/v2\0", digest_size=32)
         self.count = 0
 
     def absorb(self, tag, data):
@@ -434,24 +396,34 @@ class Tape:
 
     def chal(self, tag, n=1):
         """n field challenges as an [n, 3] array."""
-        raw = np.frombuffer(self.xof(tag, 24 * n), dtype="<u8") & np.uint64(P)
-        raw = np.where(raw == P, np.uint64(0), raw).astype(np.uint64)
-        return raw.reshape(n, 3)
+        return uniform(self.xof(tag, 24*n), 3*n, lambda: self.xof(tag+b".more", 256)).reshape(n, 3)
 
     def chal1(self, tag):
-        x, y, z = struct.unpack("<3Q", self.xof(tag, 24))
-        return ((x & P) % P, (y & P) % P, (z & P) % P)
+        return a_s(self.chal(tag)[0])
 
     def end(self):
         require(self.pos == len(self.buf), "trailing bytes")
-        require(len(self.buf) < self.limit, "proof size")
+        require(len(self.buf) <= self.limit, "proof size")
+
+
+def uniform(buf, n, refill):
+    a = np.frombuffer(buf, "<u8") & np.uint64(LOW)
+    a = a[a < P]
+    while len(a) < n:
+        v = np.frombuffer(refill(), "<u8") & np.uint64(LOW)
+        a = np.concatenate([a, v[v < P]])
+    return a[:n]
 
 
 def xof_fp(label, n):
-    tag = b"spliff/jax-mxu/key\0" + label
-    raw = np.frombuffer(cpu.xof(tag, 8 * n) if cpu else hashlib.shake_256(tag).digest(8 * n), dtype="<u8")
-    raw = raw & np.uint64(P)
-    return np.where(raw == P, np.uint64(0), raw).astype(np.uint64)
+    tag = b"spliff/pm60/mxu/key/v2\0" + label
+    stream = hashlib.shake_256(tag)
+    count = 8*n
+    def refill():
+        nonlocal count
+        count += 256
+        return stream.digest(count)[-256:]
+    return uniform(cpu.xof(tag, 8*n) if cpu else stream.digest(count), n, refill)
 
 
 def ring_challenges(raw, n):
@@ -460,10 +432,6 @@ def ring_challenges(raw, n):
     b = b[b < 255][: n * D]
     require(b.size == n * D, "challenge stream")
     return (b.astype(np.int64) % (2 * CH_MAX + 1) - CH_MAX).reshape(n, D)
-
-
-def draw_ring(tape, tag, n):
-    return ring_challenges(tape.xof(tag, 2 * n * D + 64), n)
 
 
 def ring_matrix(c):
@@ -876,19 +844,6 @@ def dev_matvec(a, x):
     return recombine(parts, jnp)
 
 
-def dev_ringfold(x, crot):
-    """x [n, 32 J, nlx] limbs times rotation limbs crot [nlc, 32 J, 32] -> int64 [n, 32]."""
-    n, m, nlx = x.shape
-    nlc = crot.shape[0]
-    xl = jnp.transpose(x, (2, 0, 1)).reshape(nlx * n, m)
-    acc = jnp.zeros((n, D), dtype=jnp.int64)
-    for lc in range(nlc):
-        p = dev_gemm(xl, crot[lc]).reshape(nlx, n, D).astype(jnp.int64)
-        for lx in range(nlx):
-            acc = acc + (p[lx] << (8 * (lx + lc)))
-    return acc
-
-
 def kjit(fn=None, static=()):
     """jax.jit when JAX is present; the identity otherwise."""
     if jax is None:
@@ -899,15 +854,17 @@ def kjit(fn=None, static=()):
 
 
 @kjit
-def k_commit(wp, a):
-    """Shared-block native image of every packed block: [Bp, H, K/32] -> residues [Bp, 128, K]."""
-    return lax.map(lambda w: dev_matvec(a, dev_unpack(w)[:, :, None]), wp)
-
-
-@kjit
 def k_bin1(wp, j):
     """Bin1 projection of every block: j int8 [256, H] in {-1, 0, 1} -> int32 [Bp, 256, K]."""
-    return lax.map(lambda w: dev_gemm(j, dev_unpack(w)), wp)
+    tile = min(4096, wp.shape[1])
+    def one(w):
+        def add_panel(acc, pair):
+            a, b = pair
+            return acc + dev_gemm(a, dev_unpack(b)), None
+        panels = j.reshape(256, -1, tile).swapaxes(0, 1)
+        return lax.scan(add_panel, jnp.zeros((256, 32*w.shape[1]), jnp.int32),
+                        (panels, w.reshape(-1, tile, w.shape[-1])))[0]
+    return lax.map(one, wp)
 
 
 @kjit
@@ -915,127 +872,26 @@ def k_gram(vp):
     """K x K Gram of the packed cone rows, accumulated tile by tile."""
     def body(acc, v):
         b = dev_unpack(v)
-        return acc + dev_gemm(b.T, b).astype(jnp.int64), None
+        return acc + dev_gemm(b.T, b), None
     k = vp.shape[-1] * 32
-    acc, _ = lax.scan(body, jnp.zeros((k, k), dtype=jnp.int64), vp)
+    vp = vp.reshape(-1, min(4096, vp.shape[1]), k//32)
+    acc, _ = lax.scan(body, jnp.zeros((k, k), dtype=jnp.int32), vp)
     return acc
 
 
 @kjit
 def k_fold(wp, alpha):
     """INT8 fold of every tile: bits [.., n, K] times alpha [K, T] -> int32 [.., n, T]."""
-    return lax.map(lambda w: dev_gemm(dev_unpack(w), alpha), wp)
-
-
-@kjit(static=("nlx",))
-def k_matvec_cols(a, x, nlx):
-    """Image of integer columns x [n, C] under key limbs a [8, R, n]."""
-    return dev_matvec(a, limbs_of(x, nlx, jnp))
-
-
-def k_block_limbs(xb, nlx):
-    """One block as int8 limbs [H, J, nlx]: packed bits when nlx == 0, else int32 values."""
-    if nlx == 0:
-        return dev_unpack(xb)[:, :, None]
-    return limbs_of(xb, nlx, jnp)
-
-
-def make_engine(lanes, nlx):
-    """Contractions of the opened table X[block, row, column] against F vectors."""
-    @jax.jit
-    def gate_contract(xs, f):
-        # f [Bp, 8, 3, H/lanes] over the gates of each block -> residues [3, lanes * J]
-        def body(acc, pair):
-            xb, fb = pair
-            x = k_block_limbs(xb, nlx)
-            h, j, nl = x.shape
-            return fp_add(acc, dev_matvec(fb, x.reshape(h // lanes, lanes * j, nl)), jnp), None
-        j = xs.shape[-1] * (32 if nlx == 0 else 1)
-        acc, _ = lax.scan(body, jnp.zeros((3, lanes * j), dtype=jnp.uint64), (xs, f))
-        return acc
-
-    @jax.jit
-    def lane_col_contract(xs, g):
-        # g [8, 3, lanes * J] over (lane, column) -> residues [Bp, 3, H/lanes] over gates
-        def one(xb):
-            x = k_block_limbs(xb, nlx)
-            h, j, nl = x.shape
-            return dev_matvec(g, jnp.transpose(x.reshape(h // lanes, lanes * j, nl), (1, 0, 2)))
-        return lax.map(one, xs)
-
-    @jax.jit
-    def ring_evals(xs, e):
-        # e [Bp, 8, 3, H/32] over the ring rows of each block -> residues [3, 32 * J]
-        def body(acc, pair):
-            xb, eb = pair
-            x = k_block_limbs(xb, nlx)
-            h, j, nl = x.shape
-            return fp_add(acc, dev_matvec(eb, x.reshape(h // D, D * j, nl)), jnp), None
-        j = xs.shape[-1] * (32 if nlx == 0 else 1)
-        acc, _ = lax.scan(body, jnp.zeros((3, D * j), dtype=jnp.uint64), (xs, e))
-        return acc
-
-    @jax.jit
-    def ring_fold(xs, crot):
-        # crot [1, 32 J, 32] int8 -> int64 [Bp, H]
-        def one(xb):
-            x = k_block_limbs(xb, nlx)
-            h, j, nl = x.shape
-            return dev_ringfold(x.reshape(h // D, D * j, nl), crot).reshape(h)
-        return lax.map(one, xs)
-
-    @jax.jit
-    def col_block_contract(xs, g):
-        # g [Bp, 8, 3, J] over (block, column) -> residues [3, H] over the rows of a block
-        def body(acc, pair):
-            xb, gb = pair
-            x = k_block_limbs(xb, nlx)
-            return fp_add(acc, dev_matvec(gb, jnp.transpose(x, (1, 0, 2))), jnp), None
-        acc, _ = lax.scan(body, jnp.zeros((3, xs.shape[1]), dtype=jnp.uint64), (xs, g))
-        return acc
-
-    @jax.jit
-    def row_contract(xs, f):
-        # f [8, 3, H] over the rows of a block -> residues [Bp, 3, J]
-        return lax.map(lambda xb: dev_matvec(f, k_block_limbs(xb, nlx)), xs)
-
-    return gate_contract, lane_col_contract, ring_evals, ring_fold, col_block_contract, row_contract
-
-
-@kjit(static=("nlx",))
-def k_ringfold_ints(x, crot, nlx):
-    """x int [n, 32 J] with |x| < 2^(8 nlx - 2) times crot limbs [nlc, 32 J, 32]."""
-    return dev_ringfold(limbs_of(x, nlx, jnp), crot)
-
-
-@kjit(static=("nl",))
-def k_cross_gram(v, nl):
-    """Gram of v int32 [tiles, rows, C] over rows as exact int64 [C, C], plus column sums."""
-    def body(acc, t):
-        x = limbs_of(t, nl, jnp)
-        r, c, _ = x.shape
-        g = dev_gemm(jnp.transpose(x, (1, 2, 0)).reshape(c * nl, r), x.reshape(r, c * nl))
-        g = g.reshape(c, nl, c, nl).astype(jnp.int64)
-        tot = jnp.zeros((c, c), dtype=jnp.int64)
-        for la in range(nl):
-            for lb in range(nl):
-                tot = tot + (g[:, la, :, lb] << (8 * (la + lb)))
-        return (acc[0] + tot, acc[1] + jnp.sum(t.astype(jnp.int64), axis=0)), None
-    c = v.shape[-1]
-    (g, s), _ = lax.scan(body, (jnp.zeros((c, c), dtype=jnp.int64), jnp.zeros((c,), dtype=jnp.int64)), v)
-    return g, s
-
-
-@kjit(static=("nl",))
-def k_rows_dot(v, f, nl):
-    """v int32 [tiles, rows, C] times f limbs [8, R, C] -> residues [tiles, R, rows]."""
-    return lax.map(lambda t: dev_matvec(f, jnp.transpose(limbs_of(t, nl, jnp), (1, 0, 2))), v)
+    panels = wp.reshape(-1, min(4096, wp.shape[1]), wp.shape[-1])
+    return lax.map(lambda w: dev_gemm(dev_unpack(w), alpha), panels).reshape(*wp.shape[:-1], -1)
 
 
 @kjit
 def k_bits_dot(vp, f):
     """Packed rows [tiles, rows, K/32] times f limbs [8, R, K] -> residues [tiles, R, rows]."""
-    return lax.map(lambda t: dev_matvec(f, dev_unpack(t).T[:, :, None]), vp)
+    panels = vp.reshape(-1, min(4096, vp.shape[1]), vp.shape[-1])
+    a = lax.map(lambda t: dev_matvec(f, dev_unpack(t).T[:, :, None]), panels)
+    return a.swapaxes(1, 2).reshape(*vp.shape[:-1], -1).swapaxes(1, 2)
 
 
 # ---------------------------------------------------------------------------
@@ -1084,17 +940,7 @@ def bin1_matrix(seed, h):
 
 
 def small_dot_f(m, v):
-    """int8 matrix [r, n] times an F vector [n, 3], in float64 chunks that stay exact."""
-    limbs = [((v >> np.uint64(21 * j)) & np.uint64((1 << 21) - 1)).astype(np.float64) for j in range(3)]
-    acc = [np.zeros((m.shape[0], 3), dtype=np.int64) for _ in range(3)]
-    for s in range(0, m.shape[1], 8192):
-        cf = m[:, s:s + 8192].astype(np.float64)
-        for j in range(3):
-            acc[j] += np.rint(cf @ limbs[j][s:s + 8192]).astype(np.int64)
-    out = fp_from_int(acc[0])
-    for j in (1, 2):
-        out = fp_add(out, fp_pow2(fp_from_int(acc[j]), 21 * j))
-    return out
+    return int_dot_f(m, v)
 
 
 def planes_to_bits(planes):
@@ -1124,465 +970,12 @@ def pow2ceil(n):
     return 1 << max(0, (n - 1).bit_length())
 
 
-class WVec:
-    def __init__(self, arr):
-        self.arr = np.asarray(arr, dtype=np.uint64)
-        self.bits = log2i(self.arr.shape[0])
-
-    def table(self):
-        return self.arr
-
-    def mle(self, pt):
-        return mle(self.arr, pt)
-
-
-class WEq:
-    """eq(point, .) as a weight; its extension at another point is a closed form."""
-    def __init__(self, point):
-        self.point = list(point)
-        self.bits = len(self.point)
-
-    def table(self):
-        return eq_table(self.point)
-
-    def mle(self, pt):
-        return eq_scalar(self.point, pt)
-
-
-class WOuter:
-    """Tensor product; parts[0] indexes the lowest bits."""
-    def __init__(self, parts):
-        self.parts = parts
-        self.bits = sum(p.bits for p in parts)
-
-    def table(self):
-        t = self.parts[0].table()
-        for p in self.parts[1:]:
-            t = f_mul(p.table()[:, None, :], t[None, :, :]).reshape(-1, 3)
-        return t
-
-    def mle(self, pt):
-        acc, o = ONE, 0
-        for p in self.parts:
-            acc = s_mul(acc, p.mle(pt[o:o + p.bits]))
-            o += p.bits
-        return acc
-
-
-class WSum:
-    def __init__(self, terms):
-        self.terms = [(c, w) for c, w in terms]
-        self.bits = self.terms[0][1].bits
-        assert all(w.bits == self.bits for _, w in self.terms)
-
-    def table(self):
-        acc = None
-        for c, w in self.terms:
-            t = f_mul(w.table(), s_arr(c)[None, :])
-            acc = t if acc is None else f_add(acc, t)
-        return acc
-
-    def mle(self, pt):
-        acc = ZERO
-        for c, w in self.terms:
-            acc = s_add(acc, s_mul(c, w.mle(pt)))
-        return acc
-
-
-class WRing:
-    """Weights on x[j, r, k] for sum_{r, k'} v[r, k'] (c_j * x_{j, r})[k'].
-
-    c: integer ring elements [n, D]; v: [R, D, 3]. Index = (j * R + r) * D + k.
-    """
-    def __init__(self, c, v, n_pad=None):
-        self.c = np.asarray(c, dtype=np.int64)
-        self.v = np.asarray(v, dtype=np.uint64).reshape(-1, D, 3)
-        self.n = self.c.shape[0]
-        self.n_pad = pow2ceil(self.n) if n_pad is None else n_pad
-        self.r = self.v.shape[0]
-        self.bits = 5 + log2i(self.r) + log2i(self.n_pad)
-
-    def table(self):
-        t = np.zeros((self.n_pad, self.r, D, 3), dtype=np.uint64)
-        t[:self.n] = int_dot_f(ring_matrix(self.c), self.v.swapaxes(0, 1)).swapaxes(1, 2)
-        return t.reshape(-1, 3)
-
-    def mle(self, pt):
-        lr = log2i(self.r)
-        if cpu and D == 32 and len(pt) == self.bits and self.n_pad >= self.n:
-            return cpu.scalar("ring", self.n, lr, self.bits-5-lr, np.ascontiguousarray(self.c.T),
-                              np.asarray(pt, np.uint64), np.ascontiguousarray(self.v))
-        ek, er = eq_table(pt[:5]), eq_table(pt[5:5 + lr])
-        ej = eq_table(pt[5 + lr:])[:self.n]
-        cbar = int_dot_f(self.c.T, ej)                                   # [D, 3]
-        k = np.arange(D)
-        diff = k[None, :] - k[:, None]                                   # k' - k
-        m = cbar[diff % D]
-        m = np.where((diff < 0)[:, :, None], f_neg(m), m)                # [k, k', 3]
-        t = f_sum(f_mul(m, ek[:, None, :]), 0)                           # [k', 3]
-        acc = ZERO
-        for r in range(self.r):
-            acc = s_add(acc, s_mul(a_s(er[r]), a_s(f_dot(t, self.v[r]))))
-        return acc
-
-
-class WKey:
-    """Weights on x[pos, k] for sum_{r, k'} w[r, k'] (A x)[r, k']: the key transpose."""
-    def __init__(self, key, w, limbs=None):
-        self.key = key                                                   # residues [RK, npos, D]
-        self.w = np.asarray(w, dtype=np.uint64).reshape(RK, D, 3)
-        self.bits = 5 + log2i(key.shape[1])
-        self.limbs = limbs                                               # device key limbs (prover)
-
-    def table(self):
-        if self.limbs is not None:
-            wl = np.ascontiguousarray(np.transpose(f_limbs(self.w.reshape(IMG, 3)), (1, 0, 2)))
-            return np.asarray(_key_table_j(jnp.asarray(wl), self.limbs)).T
-        kk = np.arange(D)
-        idx = (kk[:, None] + kk[None, :])                                # [i, kappa] -> kappa + i
-        acc = None
-        cen = fp_centered(self.key)
-        for r in range(RK):
-            wm = self.w[r][idx % D]
-            wm = np.where((idx >= D)[:, :, None], f_neg(wm), wm)         # [i, kappa, 3]
-            t = int_dot_f(cen[r], wm)                                    # [npos, kappa, 3]
-            acc = t if acc is None else f_add(acc, t)
-        return acc.reshape(-1, 3)
-
-    def mle(self, pt):
-        if cpu and len(pt) == self.bits and self.key.shape == (4, 1 << (self.bits-5), 32):
-            return cpu.scalar("key_eval", self.bits-5, self.key, np.asarray(pt, np.uint64), self.w)
-        ek, ep = eq_table(pt[:5]), eq_table(pt[5:])
-        acc = ZERO
-        kk = np.arange(D)
-        diff = kk[None, :] - kk[:, None]                                 # [kappa, k] -> k - kappa
-        cen = fp_centered(self.key)
-        for r in range(RK):
-            abar = int_dot_f(cen[r].T, ep)                               # [D, 3]
-            m = abar[diff % D]
-            m = np.where((diff < 0)[:, :, None], f_neg(m), m)            # [kappa, k, 3]
-            t = f_sum(f_mul(m, ek[:, None, :]), 0)                       # [k, 3]
-            acc = s_add(acc, a_s(f_dot(t, self.w[r])))
-        return acc
-
-
-def dig_vec(count, bits):
-    """Digit weights 2^(bits * d) as F elements."""
-    return f_lift(np.array([pow(2, bits * d, P) for d in range(count)], dtype=np.uint64))
-
-
-def coord_dig_vec(count, bits):
-    """Weights X^coord * 2^(bits * d) for the digits of an F element; index = coord * count + d."""
-    t = np.zeros((4, count, 3), dtype=np.uint64)
-    for c in range(3):
-        t[c, :, c] = [pow(2, bits * d, P) for d in range(count)]
-    return t.reshape(-1, 3)
-
-
-def f_digits(v, count, bits):
-    """Digits of F elements [n, 3] laid out as [n, 4 coords, count]; the fourth coord is zero."""
-    out = np.zeros((v.shape[0], 4, count), dtype=np.int32)
-    out[:, :3, :] = digits_of(v, count, bits)
-    return out.reshape(-1)
-
-
-# ---------------------------------------------------------------------------
-# Sumcheck over a committed layer. Each segment owns an aligned sub-cube.
-# ---------------------------------------------------------------------------
-def _pair_msg(x, q, xp):
-    x0, x1, q0, q1 = x[0::2], x[1::2], q[0::2], q[1::2]
-    return (f_sum(f_mul(x0, q0, xp), 0, xp),
-            f_sum(f_mul(f_sub(x1, x0, xp), f_sub(q1, q0, xp), xp), 0, xp))
-
-
 def _pair_bind(x, q, r, xp):
     x0, x1, q0, q1 = x[0::2], x[1::2], q[0::2], q[1::2]
     return (f_add(x0, f_mul(f_sub(x1, x0, xp), r[None, :], xp), xp),
             f_add(q0, f_mul(f_sub(q1, q0, xp), r[None, :], xp), xp))
 
 
-def _pair_step(x, q, r):
-    """Bind one variable and form the next round's message in the same kernel."""
-    x, q = _pair_bind(x, q, r, jnp)
-    a, l = _pair_msg(x, q, jnp)
-    return x, q, a, l
-
-
-def _eq_build(point):
-    t = jnp.zeros((1, 3), dtype=jnp.uint64).at[0, 0].set(1)
-    for k in range(point.shape[0]):
-        hi = f_mul(t, point[k][None, :], jnp)
-        t = jnp.concatenate([f_sub(t, hi, jnp), hi], axis=0)
-    return t
-
-
-_f_mul_j = kjit(lambda a, b: f_mul(a, b, jnp))
-_eq_j = kjit(_eq_build)
-_pair_msg_j = kjit(lambda x, q: _pair_msg(x, q, jnp))
-_pair_step_j = kjit(_pair_step)
-_key_table_j = kjit(lambda wl, kl: dev_matvec(wl, jnp.transpose(kl, (1, 2, 0))))
-# digits [rest, nd] as residues against F vectors: sum over rest, and sum over digits
-_digit_contract_j = kjit(lambda xf, base: f_sum(fp_mul(xf[:, :, None], base[:, None, :], jnp), 0, jnp))
-_digit_expand_j = kjit(lambda xf, e: f_sum(fp_mul(xf[:, :, None], e[None, :, :], jnp), 1, jnp))
-
-
-def field_target(n):
-    """Where a table of n entries lives: Python integers, the accelerator, the host XLA device, or NumPy."""
-    if n <= FIELD["tiny"]:
-        return "py"
-    if FIELD["dev"] is not None and n >= FIELD["min"]:
-        return FIELD["dev"]
-    return FIELD["cpu"]
-
-
-class PairTable:
-    """Tables of a product sumcheck.
-
-    Short tables are lists of Python integers, long ones are compiled kernels on a JAX
-    device when one has been enabled, and NumPy covers the rest.
-    """
-    def __init__(self, x, q):
-        self.x, self.q, self.next, self.dev = x, q, None, None
-        self.place()
-
-    def place(self):
-        dev = field_target(len(self.x))
-        if dev == "py":
-            if self.dev != "py":
-                self.x = [a_s(v) for v in np.asarray(self.x)]
-                self.q = [a_s(v) for v in np.asarray(self.q)]
-        elif dev is None:
-            self.x, self.q = np.asarray(self.x), np.asarray(self.q)
-        else:
-            self.x, self.q = jax.device_put(self.x, dev), jax.device_put(self.q, dev)
-        self.dev = dev
-
-    def msg(self):
-        if self.dev == "py":
-            at0, lead = ZERO, ZERO
-            for j in range(0, len(self.x), 2):
-                x0, q0 = self.x[j], self.q[j]
-                at0 = s_add(at0, s_mul(x0, q0))
-                lead = s_add(lead, s_mul(s_sub(self.x[j + 1], x0), s_sub(self.q[j + 1], q0)))
-            return at0, lead
-        if self.next is None:
-            self.next = _pair_msg(self.x, self.q, np) if self.dev is None else _pair_msg_j(self.x, self.q)
-        return a_s(np.asarray(self.next[0])), a_s(np.asarray(self.next[1]))
-
-    def bind(self, r):
-        self.next = None
-        if self.dev == "py":
-            x, q = self.x, self.q
-            self.x = [s_add(x[j], s_mul(r, s_sub(x[j + 1], x[j]))) for j in range(0, len(x), 2)]
-            self.q = [s_add(q[j], s_mul(r, s_sub(q[j + 1], q[j]))) for j in range(0, len(q), 2)]
-            return
-        if self.dev is None:
-            self.x, self.q = _pair_bind(self.x, self.q, s_arr(r), np)
-        else:
-            self.x, self.q, a, l = _pair_step_j(self.x, self.q, s_arr(r))
-            self.next = (a, l)
-        if field_target(len(self.x)) is not self.dev:
-            self.next = None
-            self.place()
-
-    def q0(self):
-        return s_arr(self.q[0]) if self.dev == "py" else np.asarray(self.q[0])
-
-    def final(self):
-        if self.dev == "py":
-            return self.x[0], self.q[0]
-        return a_s(np.asarray(self.x[0])), a_s(np.asarray(self.q[0]))
-
-
-def choose_field_device(log=print):
-    """Enable compiled field kernels where they reproduce NumPy bit for bit.
-
-    The host XLA device takes mid-size tables. The accelerator takes the long ones only
-    if it is also exact and faster than the host on a 2^17-entry table.
-    """
-    rng = np.random.default_rng(0)
-    n = 1 << 17
-    x = rng.integers(0, P, size=(n, 3), dtype=np.uint64)
-    q = rng.integers(0, P, size=(n, 3), dtype=np.uint64)
-    r = a_s(rng.integers(0, P, size=3, dtype=np.uint64))
-
-    def run():
-        t = PairTable(x, q)
-        t0 = time.perf_counter()
-        out = []
-        for _ in range(3):
-            out.append(t.msg())
-            t.bind(r)
-        return out, time.perf_counter() - t0
-
-    FIELD["dev"] = FIELD["cpu"] = None
-    ref, t_np = run()
-    times = {}
-    for name, dev in (("host", jax.devices("cpu")[0]), ("accelerator", jax.devices()[0])):
-        if name == "accelerator" and dev.platform == "cpu":
-            continue
-        FIELD["dev"], FIELD["cpu"] = None, None
-        FIELD["cpu" if name == "host" else "dev"] = dev
-        try:
-            run()
-            got, t = run()
-        except Exception as exc:                      # an unsupported 64-bit op on this backend
-            log(f"field kernels on {name} {dev}: unavailable ({type(exc).__name__})")
-            continue
-        ok = got == ref
-        log(f"field kernels on {name} {dev}: {t * 1e3:.1f} ms vs NumPy {t_np * 1e3:.1f} ms, exact={ok}")
-        if ok:
-            times[name] = (t, dev)
-    FIELD["cpu"] = times["host"][1] if "host" in times else None
-    FIELD["dev"] = None
-    if "accelerator" in times and ("host" not in times or times["accelerator"][0] < times["host"][0]):
-        FIELD["dev"] = times["accelerator"][1]
-    return f"mid-size on {FIELD['cpu']}, long on {FIELD['dev'] or FIELD['cpu']}"
-
-
-class DigitSeg:
-    """Integer digits x[rest, nd] against weights dig[d] * base[rest]; digit bits come first."""
-    def __init__(self, offset, x, dig, base):
-        self.offset = offset
-        self.xi = np.asarray(x).reshape(base.shape[0], dig.shape[0])
-        self.base = base
-        self.nd_bits = log2i(dig.shape[0])
-        self.bits = self.nd_bits + log2i(base.shape[0])
-        self.done = 0
-        self.point = []
-        self.xf = None
-        if FIELD["cpu"] is not None and base.shape[0] >= 256:
-            self.xf = jax.device_put(fp_from_int(self.xi), FIELD["cpu"])
-        if self.nd_bits == 0:
-            self.tab = PairTable(f_int(self.xi[:, 0]), f_mul(base, dig[0][None, :]))
-        elif self.bits == self.nd_bits:
-            self.tab = PairTable(f_int(self.xi[0]), f_mul(dig, base[0][None, :]))
-        elif self.xf is not None:
-            self.tab = PairTable(_digit_contract_j(self.xf, jax.device_put(base, FIELD["cpu"])), dig.copy())
-        else:
-            self.tab = PairTable(int_dot_f(self.xi.T, base), dig.copy())
-
-    def msg(self):
-        return self.tab.msg()
-
-    def bind(self, r):
-        self.tab.bind(r)
-        self.done += 1
-        self.point.append(r)
-        if self.done == self.nd_bits and self.bits > self.nd_bits:
-            scale = self.tab.q0()
-            eqd = eq_table(self.point)
-            if self.xf is not None:
-                x = _digit_expand_j(self.xf, jax.device_put(eqd, FIELD["cpu"]))
-            else:
-                x = int_dot_f(self.xi, eqd)
-            self.tab = PairTable(x, f_mul(self.base, scale[None, :]))
-
-    def final(self):
-        return self.tab.final()
-
-
-class GramSeg:
-    """Gram digits g[d, i, j] against sum_t coef_t fi_t[i] fj_t[j] 65536^d; j bits first."""
-    def __init__(self, offset, g, terms):
-        k = g.shape[0]
-        self.offset, self.k = offset, k
-        self.lk = log2i(k)
-        self.bits = 2 * self.lk + 1
-        self.dg = np.moveaxis(digits_of(fp_from_int(g), 2, 16), -1, 0).astype(np.int64)   # [2, i, j]
-        self.g = self.dg[0] + 65536 * self.dg[1]
-        self.terms = terms
-        self.tabs = [PairTable(int_dot_f(self.g.T, fi), f_mul(fj, s_arr(c)[None, :])) for c, fi, fj in terms]
-        self.point = []
-
-    def table(self):
-        return self.dg.reshape(-1)
-
-    def msg(self):
-        at0, lead = ZERO, ZERO
-        for t in self.tabs:
-            a, l = t.msg()
-            at0, lead = s_add(at0, a), s_add(lead, l)
-        return at0, lead
-
-    def bind(self, r):
-        for t in self.tabs:
-            t.bind(r)
-        self.point.append(r)
-        n = len(self.point)
-        if n == self.lk:
-            ej = eq_table(self.point)
-            q = None
-            for (c, fi, fj), t in zip(self.terms, self.tabs):
-                part = f_mul(fi, t.q0()[None, :])
-                q = part if q is None else f_add(q, part)
-            self.ej = ej
-            self.tabs = [PairTable(int_dot_f(self.g, ej), q)]
-        elif n == 2 * self.lk:
-            ei = eq_table(self.point[self.lk:])
-            x = np.stack([f_dot(int_dot_f(self.dg[d], self.ej), ei) for d in range(2)])
-            q = f_mul(dig_vec(2, 16), self.tabs[0].q0()[None, :])
-            self.tabs = [PairTable(x, q)]
-
-    def final(self):
-        return self.tabs[0].final()
-
-
-def gram_weight_mle(terms, pt, lk):
-    """Extension of the GramSeg weight at a point (j bits, i bits, digit bit)."""
-    acc = ZERO
-    for c, fi, fj in terms:
-        acc = s_add(acc, s_mul(c, s_mul(mle(fj, pt[:lk]), mle(fi, pt[lk:2 * lk]))))
-    td = pt[2 * lk]
-    return s_mul(acc, s_add(s_sub(ONE, td), s_mul(s_int(65536), td)))
-
-
-def sumcheck(tape, tag, nbits, claim, segs):
-    """Product sumcheck over nbits variables. Returns (point, final claim, final pair)."""
-    point, done = [], {}
-    for i in range(nbits):
-        at0 = lead = None
-        if tape.prove:
-            for s in segs:
-                if s.bits == i:
-                    done[s.offset >> i] = s.final()
-            at0, lead = ZERO, ZERO
-            for s in segs:
-                if s.bits > i:
-                    a, l = s.msg()
-                    at0, lead = s_add(at0, a), s_add(lead, l)
-            pairs = {}
-            for e in sorted({k & ~1 for k in done}):
-                x0, q0 = done.get(e, (ZERO, ZERO))
-                x1, q1 = done.get(e | 1, (ZERO, ZERO))
-                pairs[e] = (x0, q0, s_sub(x1, x0), s_sub(q1, q0))
-                at0 = s_add(at0, s_mul(x0, q0))
-                lead = s_add(lead, s_mul(pairs[e][2], pairs[e][3]))
-        at0 = tape.field(tag, at0)
-        lead = tape.field(tag, lead)
-        r = tape.chal1(tag)
-        at1 = s_sub(claim, at0)
-        claim = s_add(at0, s_mul(r, s_add(s_sub(at1, at0), s_mul(s_sub(r, ONE), lead))))
-        point.append(r)
-        if tape.prove:
-            for s in segs:
-                if s.bits > i:
-                    s.bind(r)
-            done = {e >> 1: (s_add(x0, s_mul(r, dx)), s_add(q0, s_mul(r, dq)))
-                    for e, (x0, q0, dx, dq) in pairs.items()}
-    final = None
-    if tape.prove:
-        for s in segs:
-            if s.bits == nbits:
-                done[0] = s.final()
-        final = done.get(0, (ZERO, ZERO))
-        assert s_mul(*final) == claim, "sumcheck terminal"
-    return point, claim, final
-
-
-# ---------------------------------------------------------------------------
-# Keys, the static layout of the committed layers, and the tail cascade.
-# ---------------------------------------------------------------------------
 @lru_cache(maxsize=32)
 def make_key(label, height):
     """Shared ring key: residues [RK, height / D, D]."""
@@ -1595,328 +988,16 @@ def make_key(label, height):
     return key
 
 
-def key_limbs(key):
-    """Rotation-expanded balanced limbs [8, 128, height] for the MXU image map."""
-    kk = np.arange(D)
-    diff = kk[:, None] - kk[None, :]                         # [k, kappa] -> k - kappa
-    rot = fp_centered(key)[:, :, diff % D]                   # [RK, npos, k, kappa]
-    rot = np.where(diff < 0, -rot, rot)
-    rot = np.transpose(rot, (0, 2, 1, 3)).reshape(IMG, -1)   # [(r, k), (pos, kappa)]
-    return np.ascontiguousarray(np.moveaxis(limbs_of(rot, 8), -1, 0))
-
-
 def host_image(key, x):
     """Image of one integer column on the host: residues [IMG]."""
     xr = np.asarray(x, dtype=np.int64).reshape(-1, D)
-    if cpu and key.shape == (4, len(xr), 32) and xr.min() >= -(2**31) and xr.max() < 2**31:
+    if cpu and key.shape == (RK, len(xr), D) and np.abs(xr).max() < 1 << 44:
         out = np.empty(IMG, np.uint64)
         cpu.lib.image(len(xr), key, np.ascontiguousarray(xr), out)
         return out
     return np.concatenate([ring_mul_f(xr, f_lift(key[r]))[:, 0] for r in range(RK)])
 
 
-def planes_needed(bound, bits):
-    return pow2ceil(-(-(int(bound).bit_length() + 2) // bits))
-
-
-def int_digits(z, count, bits):
-    """Balanced digits of signed integers: int32 [..., count]."""
-    lim = limbs_of(np.asarray(z), count * bits // 8).astype(np.int32)
-    return lim if bits == 8 else lim[..., 0::2] + 256 * lim[..., 1::2]
-
-
-DIG_MAX = {16: 32896, 8: 128}
-
-
-class Plan:
-    """Where every segment of every committed layer sits, fixed by the parameters alone."""
-    def __init__(self, heights, bits):
-        self.h, self.bits, self.n = list(heights), list(bits), len(heights)
-        self.groups = [[] for _ in heights]
-        self.meta = [dict() for _ in heights]
-
-    def nd(self, layer):
-        return 64 // self.bits[layer]
-
-    def add(self, layer, gname, segs):
-        """segs: [(name, size, kind, digits)] with kind in dig / cd / gram."""
-        self.groups[layer].append((gname, [(s, size) for s, size, _, _ in segs]))
-        for s, size, kind, nd in segs:
-            self.meta[layer][s] = (kind, nd)
-
-    def finish(self):
-        self.seg = [dict() for _ in self.h]
-        self.cols = [dict() for _ in self.h]
-        self.ncols, self.nbits, self.nz = [], [], []
-        for l in range(self.n):
-            h = self.h[l]
-            every = [(s, size) for _, segs in self.groups[l] for s, size in segs]
-            off = 0
-            for s, size in sorted([x for x in every if x[1] >= h], key=lambda x: -x[1]):
-                self.seg[l][s] = (off, size)
-                off += size
-            for _, segs in self.groups[l]:
-                small = sorted([x for x in segs if x[1] < h], key=lambda x: -x[1])
-                if small:
-                    off = -(-off // h) * h
-                    for s, size in small:
-                        self.seg[l][s] = (off, size)
-                        off += size
-            ncols = -(-off // h)
-            for gname, segs in self.groups[l]:
-                cols = set()
-                for s, _ in segs:
-                    o, size = self.seg[l][s]
-                    cols.update(range(o // h, (o + size - 1) // h + 1))
-                self.cols[l][gname] = sorted(cols)
-            self.ncols.append(ncols)
-            self.nbits.append(log2i(pow2ceil(ncols) * h))
-            if l + 1 < self.n:
-                nd, b = self.nd(l + 1), self.bits[l + 1]
-                for gname, _ in list(self.groups[l]):
-                    n = pow2ceil(len(self.cols[l][gname]))
-                    self.add(l + 1, f"I{l}.{gname}", [(f"I{l}.{gname}", n * IMG * nd, "dig", nd)])
-                nz = planes_needed(DIG_MAX[self.bits[l]] * D * CH_MAX * ncols, b)
-                self.nz.append(nz)
-                self.add(l + 1, f"EV{l}", [(f"EV{l}", pow2ceil(ncols) * D * 4 * nd, "cd", nd)])
-                self.add(l + 1, f"ZH{l}", [(f"ZH{l}", h * nz, "dig", nz)])
-        return self
-
-    def dig(self, layer, name):
-        kind, nd = self.meta[layer][name]
-        b = self.bits[layer]
-        return coord_dig_vec(nd, b) if kind == "cd" else dig_vec(nd, b)
-
-
-class GaussCDT:
-    """Cumulative table of the discrete Gaussian of width 16384, 64-bit thresholds.
-
-    Thresholds come from double-precision weights, so the sampler's statistical quality
-    is bounded by float64. It is a prototype sampler with no constant-time property.
-    """
-    S0, TAIL = 16384, 14
-
-    def __init__(self):
-        m = np.arange(self.S0 * self.TAIL + 1, dtype=np.float64)
-        w = np.exp(-m * m / (2.0 * self.S0 * self.S0))
-        w[1:] *= 2.0
-        c = np.cumsum(w)
-        self.cut = np.minimum(c / c[-1] * 18446744073709551616.0, 18446744073709549568.0).astype(np.uint64)
-
-    def draw(self, n, rnd):
-        u = np.frombuffer(rnd(8 * n), dtype="<u8")
-        mag = np.searchsorted(self.cut, u, side="right").astype(np.int64)
-        sign = np.frombuffer(rnd(n), dtype=np.uint8) & 1
-        return np.where(sign == 1, -mag, mag)
-
-
-GAUSS_SHIFT = 10                                    # y = 2^10 a + b with a, b of width 16384
-GAUSS_VAR = GaussCDT.S0 ** 2 * ((1 << (2 * GAUSS_SHIFT)) + 1)
-
-
-def norm_sq(v):
-    # Sum 32 squares at a time. Even the largest permitted terminal
-    # response fits in a signed 64-bit partial sum.
-    if v.min() >= -(1 << 28) and v.max() <= 1 << 28:
-        return sum(map(int, np.sum(v.reshape(-1, 32)**2, axis=1)))
-    return int((v.astype(object)**2).sum())
-
-
-class Tail:
-    """The committed layers after the first opening: binds, hops and the terminal."""
-    def __init__(self, tape, plan, keys, commit=None, rnd=None, limbs=None, image=None):
-        self.tape, self.plan, self.keys = tape, plan, keys
-        self.commit, self.rnd, self.image = commit, rnd, image
-        self.limbs = limbs if limbs is not None else [None] * len(keys)
-        self.flat = [np.zeros(1 << nb, dtype=np.int32) for nb in plan.nbits] if tape.prove else None
-        self.images = np.empty((plan.ncols[-1], IMG), np.uint64)
-        self.gram = None
-        self.tries = 0
-        self.clock = {}
-
-    def bind(self, l, gname, data=None):
-        """Commit the columns of one group; image digits go to the next layer, the last to the wire."""
-        plan, tape, h = self.plan, self.tape, self.plan.h[l]
-        cols = plan.cols[l][gname]
-        img = None
-        if tape.prove:
-            for name, arr in data.items():
-                off, size = plan.seg[l][name]
-                arr = np.asarray(arr).reshape(-1)
-                assert arr.size == size, (name, arr.size, size)
-                self.flat[l][off:off + size] = arr
-            x = self.flat[l].reshape(-1, h)[cols]
-            img = self.commit(l, x)                                      # residues [len(cols), IMG]
-        if l == plan.n - 1:
-            raw = tape.msg(b"img", None if img is None else to_bytes(img), 8 * IMG * len(cols))
-            img = np.frombuffer(raw, dtype="<u8").reshape(len(cols), IMG).astype(np.uint64)
-            require(bool((img < P).all()), "noncanonical image")
-            self.images[cols] = img
-            return
-        name = f"I{l}.{gname}"
-        d = None
-        if tape.prove:
-            nd = plan.nd(l + 1)
-            dg = np.zeros((pow2ceil(len(cols)), IMG, nd), dtype=np.int32)
-            dg[:len(cols)] = digits_of(img, nd, plan.bits[l + 1])
-            d = {name: dg}
-        self.bind(l + 1, name, d)
-
-    def open_layer(self, l, claims, target, tag):
-        """Sumcheck the batched linear claim on layer l down to one evaluation."""
-        plan, tape = self.plan, self.tape
-        segs = None
-        if tape.prove:
-            segs = []
-            for name, terms in claims.items():
-                off, size = plan.seg[l][name]
-                if plan.meta[l][name][0] == "gram":
-                    segs.append(GramSeg(off, self.gram, terms))
-                else:
-                    segs.append(DigitSeg(off, self.flat[l][off:off + size], plan.dig(l, name), WSum(terms).table()))
-        point, claim, final = sumcheck(tape, tag, plan.nbits[l], target, segs)
-        vpt = tape.field(tag + b".v", final[0] if tape.prove else None)
-        q = ZERO
-        for name, terms in claims.items():
-            off, size = plan.seg[l][name]
-            sb = log2i(size)
-            if plan.meta[l][name][0] == "gram":
-                val = gram_weight_mle(terms, point[:sb], (sb - 1) // 2)
-            else:
-                dig = plan.dig(l, name)
-                nb = log2i(dig.shape[0])
-                val = s_mul(mle(dig, point[:nb]), WSum(terms).mle(point[nb:sb]))
-            q = s_add(q, s_mul(eq_bits(point[sb:], off >> sb), val))
-        if tape.prove:
-            assert q == final[1], "weight extension"
-        require(claim == s_mul(vpt, q), "layer evaluation")
-        return point, vpt
-
-    def col_evals(self, l, point):
-        """Per-column ring evaluations of layer l at the ring-row part of the point."""
-        h, ncols = self.plan.h[l], self.plan.ncols[l]
-        lt = log2i(h // D)
-        et = eq_table(point[5:5 + lt])
-        ev = None
-        if self.tape.prove:
-            x = self.flat[l].reshape(-1, h // D, D)[:ncols]
-            ev = int_dot_f(np.transpose(x, (0, 2, 1)), et)               # [ncols, D, 3]
-        return et, ev
-
-    def hop(self, l, claims, target):
-        """Fold all columns of layer l into one; return the claims this leaves on layer l + 1."""
-        plan, tape = self.plan, self.tape
-        h, ncols, nxt = plan.h[l], plan.ncols[l], l + 1
-        tag = b"hop%d" % l
-        t0 = time.perf_counter()
-        point, vpt = self.open_layer(l, claims, target, tag)
-        lt = log2i(h // D)
-        pk, pj = point[:5], point[5 + lt:]
-        ncp = pow2ceil(ncols)
-        et, ev = self.col_evals(l, point)
-        nd, b = plan.nd(nxt), plan.bits[nxt]
-        d = None
-        if tape.prove:
-            full = np.zeros((ncp * D, 3), dtype=np.uint64)
-            full[:ncols * D] = ev.reshape(-1, 3)
-            d = {f"EV{l}": f_digits(full, nd, b)}
-        self.bind(nxt, f"EV{l}", d)
-        c = draw_ring(tape, tag + b".c", ncols)
-        if tape.prove:
-            x = self.flat[l].reshape(-1, h // D, D)[:ncols]
-            xf = np.transpose(x, (1, 0, 2)).reshape(h // D, ncols * D).astype(np.float64)
-            z = np.rint(xf @ ring_matrix(c).reshape(ncols * D, D).astype(np.float64)).astype(np.int64)
-            d = {f"ZH{l}": int_digits(z.reshape(-1), plan.nz[l], b)}
-        self.bind(nxt, f"ZH{l}", d)
-        w = tape.chal(tag + b".w", IMG).reshape(RK, D, 3)
-        y = tape.chal(tag + b".y", D)
-        mu = [a_s(m) for m in tape.chal(tag + b".mu", 2)]
-        out = {}
-        add_claim(out, f"EV{l}", ONE, WOuter([WEq(pk), WEq(pj)]))
-        add_claim(out, f"EV{l}", s_sub(ZERO, mu[0]), WRing(c, y[None], ncp))
-        add_claim(out, f"ZH{l}", mu[0], WOuter([WVec(y), WVec(et)]))
-        add_claim(out, f"ZH{l}", mu[1], WKey(self.keys[l], w, self.limbs[l]))
-        for gname, cols in plan.cols[l].items():
-            add_claim(out, f"I{l}.{gname}", s_sub(ZERO, mu[1]), WRing(c[cols], w))
-        self.clock[tag.decode()] = time.perf_counter() - t0
-        return out, vpt
-
-    def finish(self, claims, target, cdt):
-        """Terminal layer: open every column with one Gaussian-masked response."""
-        plan, tape = self.plan, self.tape
-        l = plan.n - 1
-        h, ncols, key = plan.h[l], plan.ncols[l], self.keys[l]
-        t0 = time.perf_counter()
-        point, vpt = self.open_layer(l, claims, target, b"term")
-        lt = log2i(h // D)
-        pk, pj = point[:5], point[5 + lt:]
-        et, ev = self.col_evals(l, point)
-        ev = tape.fields(b"term.ev", None if ev is None else ev.reshape(-1, 3), ncols * D).reshape(ncols, D, 3)
-        ek, ej = eq_table(pk), eq_table(pj)[:ncols]
-        got = a_s(f_dot(f_sum(f_mul(ev, ek[None, :, :]), 1), ej))
-        require(got == vpt, "terminal evaluations")
-        u = self.images.reshape(ncols, RK, D)
-        base = tape.h.copy()
-        base.update(struct.pack("<QQ", GAUSS_VAR, h))
-
-        def nonce_seed(img, evy):
-            hh = base.copy()
-            hh.update(to_bytes(img) + to_bytes(evy))
-            return hh.digest()
-
-        def challenges(seed):
-            return ring_challenges(hashlib.shake_256(b"spliff/jax-mxu/terminal\0" + seed).digest(2 * ncols * D + 64), ncols)
-
-        def ring_eval(v):
-            return int_dot_f(np.asarray(v, dtype=np.int64).reshape(h // D, D).T, et)        # [D, 3]
-
-        seed = z = None
-        if tape.prove:
-            x = self.flat[l].reshape(-1, h)[:ncols].reshape(ncols, h // D, D)
-            xf = np.transpose(x, (1, 0, 2)).reshape(h // D, ncols * D).astype(np.float64)
-            while True:
-                self.tries += 1
-                require(self.tries <= 256, "Gaussian retry limit")
-                y = (cdt.draw(h, self.rnd) << GAUSS_SHIFT) + cdt.draw(h, self.rnd)
-                img = self.image(y) if self.image is not None else host_image(key, y)
-                seed = nonce_seed(img, ring_eval(y))
-                c = challenges(seed)
-                shift = np.rint(xf @ ring_matrix(c).reshape(ncols * D, D).astype(np.float64)).astype(np.int64).reshape(-1)
-                norm = norm_sq(shift)
-                if 144 * norm > GAUSS_VAR:
-                    continue
-                z = y + shift
-                delta = norm_sq(z) - norm_sq(y)
-                expo = 2 * GAUSS_VAR + delta
-                coin = int.from_bytes(self.rnd(8), "little") / 18446744073709551616.0
-                if expo <= 0 or coin < math.exp(-expo / (2.0 * GAUSS_VAR)):
-                    break
-        seed = tape.msg(b"term.seed", seed, 32)
-        raw = tape.msg(b"term.z", None if z is None else np.asarray(z, dtype="<i4").tobytes(), 4 * h)
-        tape.end()
-        z = np.frombuffer(raw, dtype="<i4").astype(np.int64)
-        require(int(np.abs(z).max()) ** 2 <= 196 * GAUSS_VAR, "response bound")
-        require(3 * norm_sq(z) <= 4 * GAUSS_VAR * h, "response norm")
-        c = challenges(seed)
-        img = host_image(key, z).reshape(RK, D)
-        # One batched ring contraction for all image ranks and the evaluation.
-        data = np.concatenate((f_lift(u.swapaxes(1, 2)), ev[:, :, None]), axis=2)
-        rot = ring_matrix(c).reshape(-1, D).T
-        folded = int_dot_f(rot, data.reshape(-1, RK + 1, 3))
-        img = fp_sub(img, folded[:, :RK, 0].T)
-        evy = f_sub(ring_eval(z), folded[:, RK])
-        require(nonce_seed(img.reshape(-1), evy) == seed, "terminal response")
-        self.clock["term"] = time.perf_counter() - t0
-
-
-def add_claim(claims, name, coef, weight):
-    claims.setdefault(name, []).append((coef, weight))
-
-
-# ---------------------------------------------------------------------------
-# Parameters of one statement.
-# ---------------------------------------------------------------------------
-FOLD_COLUMNS = {32: 6, 64: 8, 256: 18, 1024: 19}
 WORKLOADS = {"sha16": ("sha", 16384), "sha64": ("sha", 65536), "simon": ("simon", 65536),
              "blake3": ("blake3", 65536)}
 TAPES = {}
@@ -1928,175 +1009,12 @@ def circuit_tape(circ):
     return TAPES[circ]
 
 
-class Cfg:
-    def __init__(self, work, arm, k, instances=None, hb=16, heights=(65536, 16384, 8192), limit=None, relation=None, program=None):
-        self.work, self.arm, self.k, self.limit = work, arm, k, limit
-        self.relation = relation
-        if relation is None:
-            self.circ, n = WORKLOADS[work]
-        else:
-            require(arm == "fastbool" and instances == k, "relation requires direct column opening")
-            self.circ, n = work, k
-        self.instances = n if instances is None else instances
-        self.fast = arm == "fastbool"
-        require(arm in ("spliff", "fastbool"), "arm")
-        self.lanes = self.instances // k
-        require(self.lanes >= 1 and self.lanes * k == self.instances and self.lanes & (self.lanes - 1) == 0,
-                "instances per column")
-        self.tape = program or relation or circuit_tape(self.circ)
-        self.hb, self.h = hb, 1 << hb
-        require(self.h % self.lanes == 0 and self.h >= 1024, "block height")
-        self.b = -(-self.tape.m0 * self.lanes // self.h)
-        self.bp = pow2ceil(self.b)
-        self.nb = log2i(self.bp)
-        self.r = hb + self.nb                               # row bits of one column
-        self.ll = log2i(self.lanes)
-        self.gn = self.bp * self.h // self.lanes            # gate slots per column
-        self.nrows = self.tape.n0 * self.lanes
-        self.nleaf = (self.nrows - 1).bit_length()
-        self.t = FOLD_COLUMNS[k]
-        self.j = k if self.fast else self.t
-        self.jp = pow2ceil(self.j)
-        self.h1 = self.bp * RK * 4 * D                      # one image-digit record per column
-        self.h1y = self.bp * 256                            # one projection record per column
-        require(self.h1 <= 65536, "record height")
-        self.heights = tuple(heights)
-        p = Plan(self.heights, (16, 16, 8))
-        p.add(0, "W", [("OD", k * IMG * 4, "dig", 4)])
-        p.add(0, "Y", [("OY", k * IMG * 4, "dig", 4)] + ([] if self.fast else [("G", 2 * k * k, "gram", 2)]))
-        p.add(0, "E", [("E", self.jp * D * 16, "cd", 4)])
-        p.add(0, "Z0", [("RZ", self.bp * IMG * 4, "dig", 4), ("EZ", self.bp * D * 16, "cd", 4)])
-        p.add(0, "ED", [("ED", self.jp * D * 16, "cd", 4), ("EY", self.jp * D * 16, "cd", 4)])
-        p.add(0, "ZZ", [("ZD", self.h1 * 4, "dig", 4), ("ZY", self.h1y * 4, "dig", 4), ("Z1", self.h * 4, "dig", 4)])
-        self.plan = p.finish()
-
-    def describe(self):
-        return (f"spliff-jax-mxu/1 work={self.work} arm={self.arm} K={self.k} n={self.instances} "
-                f"H={self.h} heights={self.heights} T={self.t} p={P} g={NONCUBE} D={D} rank={RK} "
-                f"ch={CH_MAX} var={GAUSS_VAR}")
-
-
-class Keys:
-    def __init__(self, cfg, device=False):
-        tag = f"{cfg.h}/{cfg.h1}/{cfg.heights}".encode()
-        self.a0 = make_key(b"block/" + tag, cfg.h)
-        self.a1 = make_key(b"record/" + tag, cfg.h1)
-        self.a1y = make_key(b"projection/" + tag, cfg.h1y)
-        self.tail = [make_key(b"tail%d/" % i + tag, h) for i, h in enumerate(cfg.heights)]
-        if device:
-            self.d0 = jnp.asarray(key_limbs(self.a0))
-            self.d1 = jnp.asarray(key_limbs(self.a1))
-            self.d1y = jnp.asarray(key_limbs(self.a1y))
-            self.dtail = [jnp.asarray(key_limbs(a)) for a in self.tail]
-
-
 def draw_alpha(tape, k, t):
     out = np.zeros(0, dtype=np.int64)
     while out.size < k * t:
         b = np.frombuffer(tape.xof(b"alpha", 2 * k * t), dtype=np.uint8)
         out = np.concatenate([out, b[b < 255].astype(np.int64) - 127])
     return out[:k * t].reshape(k, t)
-
-
-def f_small(a, n):
-    return f_scale(a, np.uint64(n % P))
-
-
-INV2, INV6 = s_int(pow(2, P - 2, P)), s_int(pow(6, P - 2, P))
-
-
-def lagrange4(g, r):
-    """Value at r of the cubic through (0, g[0]) .. (3, g[3])."""
-    i2, i6 = INV2, INV6
-    r1, r2, r3 = s_sub(r, ONE), s_sub(r, s_int(2)), s_sub(r, s_int(3))
-    l0 = s_sub(ZERO, s_mul(s_mul(s_mul(r1, r2), r3), i6))
-    l1 = s_mul(s_mul(s_mul(r, r2), r3), i2)
-    l2 = s_sub(ZERO, s_mul(s_mul(s_mul(r, r1), r3), i2))
-    l3 = s_mul(s_mul(s_mul(r, r1), r2), i6)
-    acc = ZERO
-    for c, v in zip((l0, l1, l2, l3), g):
-        acc = s_add(acc, s_mul(c, v))
-    return acc
-
-
-def diag_sumcheck(tape, k, claim, g, aa):
-    """Cubic sumcheck for sum_c aa[c] G[c, c]; ends with a claim on G at (point, point)."""
-    lk = log2i(k)
-    point, av = [], aa
-    for step in range(lk):
-        ev = [None, None, None]
-        if tape.prove:
-            e = eq_table(point)
-            n2, nblk = 1 << step, k >> (step + 1)
-            idx = np.arange(nblk)
-            gb = g.reshape(nblk, 2, n2, nblk, 2, n2)[idx, :, :, idx, :, :]
-            m = f_sum(f_mul(int_dot_f(gb, e), e[None, None, :, None, :]), 2)       # [nblk, 2, 2, 3]
-            a0, a1 = av[0::2], av[1::2]
-            m00, m11, mx = m[:, 0, 0], m[:, 1, 1], f_add(m[:, 0, 1], m[:, 1, 0])
-            t2 = f_add(f_sub(m00, f_small(mx, 2)), f_small(m11, 4))
-            t3 = f_add(f_sub(f_small(m00, 4), f_small(mx, 6)), f_small(m11, 9))
-            ev = [a_s(f_dot(m00, a0)),
-                  a_s(f_dot(t2, f_sub(f_small(a1, 2), a0))),
-                  a_s(f_dot(t3, f_sub(f_small(a1, 3), f_small(a0, 2))))]
-        g0 = tape.field(b"diag", ev[0])
-        g2 = tape.field(b"diag", ev[1])
-        g3 = tape.field(b"diag", ev[2])
-        r = tape.chal1(b"diag")
-        claim = lagrange4((g0, s_sub(claim, g0), g2, g3), r)
-        point.append(r)
-        if tape.prove:
-            av = f_add(a0, f_mul(f_sub(a1, a0), s_arr(r)[None, :]))
-    v = None
-    if tape.prove:
-        e = eq_table(point)
-        v = a_s(f_dot(int_dot_f(g, e), e))
-    v = tape.field(b"diag.v", v)
-    require(claim == s_mul(v, mle(aa, point)), "Gram diagonal")
-    return point, v
-
-
-def round_step(tape, tag, claim, msg):
-    """One quadratic sumcheck round on the wire; returns (challenge, next claim)."""
-    at0 = tape.field(tag, None if msg is None else msg[0])
-    lead = tape.field(tag, None if msg is None else msg[1])
-    r = tape.chal1(tag)
-    at1 = s_sub(claim, at0)
-    return r, s_add(at0, s_mul(r, s_add(s_sub(at1, at0), s_mul(s_sub(r, ONE), lead))))
-
-
-def block_forms(m, e, step):
-    """sum over aligned blocks of E^T M[block] E split by the bit being bound: [2, 2, 3]."""
-    n = m.shape[0]
-    n2, nblk = 1 << step, n >> (step + 1)
-    idx = np.arange(nblk)
-    if m.dtype == np.uint64:
-        blk = f_sum(m.reshape(nblk, 2 * n2, nblk, 2 * n2, 3)[idx, :, idx, :, :], 0).reshape(2, n2, 2, n2, 3)
-        t = f_sum(f_mul(blk, e[None, None, None, :, :]), 3)
-    else:
-        blk = m.reshape(nblk, 2 * n2, nblk, 2 * n2)[idx, :, idx, :].sum(0).reshape(2, n2, 2, n2)
-        t = int_dot_f(blk, e)
-    return f_sum(f_mul(t, e[None, :, None, :]), 1)
-
-
-def block_sums(v, e, step):
-    """sum over aligned blocks of E . v[block] split by the bit being bound: [2, 3]."""
-    n2 = 1 << step
-    if v.dtype == np.uint64:
-        return f_sum(f_mul(f_sum(v.reshape(-1, 2, n2, 3), 0), e[None, :, :]), 1)
-    return int_dot_f(v.reshape(-1, 2, n2).sum(0), e)
-
-
-def quad_msg(b, lin, gamma):
-    """Round message for sum x (y - gamma) from block forms b[2, 2] and linear parts lin[2]."""
-    at0 = s_sub(a_s(b[0, 0]), s_mul(gamma, a_s(lin[0])))
-    lead = s_sub(s_add(a_s(b[1, 1]), a_s(b[0, 0])), s_add(a_s(b[0, 1]), a_s(b[1, 0])))
-    return at0, lead
-
-
-# ---------------------------------------------------------------------------
-# Prover-side device state.
-# ---------------------------------------------------------------------------
-LEAF_K0 = 6                # leaf rounds answered from one cross-Gram before any table is built
 
 
 def _fits(bound, n):
@@ -2110,38 +1028,11 @@ def limbs_for(bound):
     return n
 
 
-dev_matvec_j = kjit(lambda a, j: dev_matvec(a, j[:, :, None]))
-
-
-KERNELS = {}
-
-
-def cached(key, make):
-    """Compiled kernels are shared between provers of the same shape."""
-    if key not in KERNELS:
-        KERNELS[key] = make()
-    return KERNELS[key]
-
-
-def per_block(f, bp):
-    """F vector over (block, slot) to per-block limbs [bp, 8, 3, slots]."""
-    lim = f_limbs(f)
-    return np.ascontiguousarray(np.transpose(lim.reshape(3, 8, bp, -1), (2, 1, 0, 3)))
-
-
-def flat_limbs(f):
-    """F vector to limbs [8, 3, n]."""
-    return np.ascontiguousarray(np.transpose(f_limbs(f), (1, 0, 2)))
-
-
 class Prover:
     def __init__(self, cfg, keys):
         self.cfg, self.keys = cfg, keys
         if cfg.relation is None:
-            self.trace_fn = cached(("trace", cfg.work, cfg.k, cfg.instances, cfg.hb), lambda: make_trace(cfg))
-        nlx = 0 if cfg.fast else limbs_for(127 * cfg.k)
-        self.eng = cached(("engine", cfg.lanes, nlx), lambda: make_engine(cfg.lanes, nlx))
-        self.clock = {}
+            self.trace_fn = make_trace(cfg)
 
     def lap(self, name, t0, *sync):
         for s in sync:
@@ -2153,110 +1044,8 @@ class Prover:
         self.wp, self.vp, words = self.trace_fn(key)
         return records_from_planes(self.cfg.tape, np.asarray(words))
 
-    def commit_tail(self, l, x):
-        nlx = 2 if self.cfg.plan.bits[l] == 16 else 1
-        return np.asarray(k_matvec_cols(self.keys.dtail[l], jnp.asarray(x.T), nlx)).T
 
-    def nonce_image(self, y):
-        """Image of the terminal Gaussian nonce (28-bit entries) under the last tail key."""
-        return np.asarray(k_matvec_cols(self.keys.dtail[-1], jnp.asarray(y)[:, None], 4))[:, 0]
-
-    def commit(self):
-        c = self.cfg
-        u = k_commit(self.wp, self.keys.d0)                                  # [bp, IMG, k]
-        dg = digits_of(u, 4, 16, jnp).reshape(c.bp, RK, D, c.k, 4)
-        self.rd = jnp.transpose(dg, (3, 0, 1, 4, 2)).reshape(c.k, c.h1)      # [k, (b, r, dd), kappa]
-        od = np.asarray(k_matvec_cols(self.keys.d1, self.rd.T, 2)).T         # [k, IMG]
-        return digits_of(od, 4, 16)
-
-    def bin1(self, seed):
-        """Project every block, keep Y as one record per column and commit those records."""
-        c = self.cfg
-        self.jm = jnp.asarray(bin1_matrix(seed, c.h))
-        y = k_bin1(self.wp, self.jm)                                         # [bp, 256, k]
-        ok = jnp.all(jnp.sum(y.astype(jnp.int64) ** 2, axis=1) <= 1296 * c.h)
-        self.ry = jnp.transpose(y, (2, 0, 1)).reshape(c.k, c.h1y)
-        oy = np.asarray(k_matvec_cols(self.keys.d1y, self.ry.T, 2)).T        # [k, IMG]
-        require(bool(ok), "projection norm")
-        return digits_of(oy, 4, 16)
-
-    def proj_weights(self, wj):
-        """s = J^T wj over the rows of a block: [h, 3]."""
-        return np.asarray(dev_matvec_j(jnp.asarray(flat_limbs(wj)), self.jm)).T
-
-    def col_block_contract(self, g):
-        out = self.eng[4](self.xs(), jnp.asarray(per_block(g.reshape(-1, 3), self.cfg.bp)))
-        return np.asarray(out).T
-
-    def row_contract(self, f):
-        out = self.eng[5](self.xs(), jnp.asarray(flat_limbs(f)))
-        return np.transpose(np.asarray(out), (0, 2, 1))                      # [bp, j, 3]
-
-    def gram(self):
-        return np.asarray(k_gram(self.vp))
-
-    def fold(self, alpha):
-        c = self.cfg
-        ad = jnp.asarray(alpha.astype(np.int8))
-        self.zb = k_fold(self.wp, ad)                                        # [bp, h, t]
-        self.vf = k_fold(self.vp, ad).reshape(1 << c.nleaf, c.t)
-        return self.zb, self.vf
-
-    def xs(self):
-        return self.wp if self.cfg.fast else self.zb
-
-    def gate_contract(self, f):
-        c = self.cfg
-        out = self.eng[0](self.xs(), jnp.asarray(per_block(f, c.bp)))
-        return np.transpose(np.asarray(out).reshape(3, c.lanes, c.j), (1, 2, 0))
-
-    def lane_col_contract(self, g):
-        out = self.eng[1](self.xs(), jnp.asarray(flat_limbs(g)))
-        return np.transpose(np.asarray(out), (0, 2, 1)).reshape(-1, 3)
-
-    def ring_evals(self, et, eb):
-        c = self.cfg
-        e = f_mul(eb[:, None, :], et[None, :, :]).reshape(-1, 3)             # (block, ring row)
-        out = self.eng[2](self.xs(), jnp.asarray(per_block(e, c.bp)))
-        return np.transpose(np.asarray(out).reshape(3, D, c.j), (2, 1, 0))   # [j, kappa, 3]
-
-    def fold0(self, ch, et):
-        """z0 = sum_j ch_j * X_j for every block; its block images and ring evaluations."""
-        c = self.cfg
-        crot = np.transpose(ring_matrix(ch), (1, 0, 2)).reshape(1, D * c.j, D).astype(np.int8)
-        self.z0 = self.eng[3](self.xs(), jnp.asarray(crot))                  # int64 [bp, h]
-        uz = np.asarray(k_matvec_cols(self.keys.d0, self.z0.T, 4)).T         # [bp, IMG]
-        zv = jnp.transpose(self.z0.reshape(c.bp, c.h // D, D), (1, 0, 2)).reshape(c.h // D, c.bp * D)
-        ez = np.asarray(k_matvec_cols(jnp.asarray(flat_limbs(et)), zv, 4)).T  # [(b, kappa), 3]
-        return digits_of(uz, 4, 16), ez
-
-    def rec_evals(self, rec, qpos, alpha):
-        """Ring evaluations sum_pos qpos[pos] record_j[pos, .] of every (folded) record."""
-        c = self.cfg
-        npos = rec.shape[1] // D
-        x = jnp.transpose(rec.reshape(c.k, npos, D), (1, 0, 2)).reshape(npos, c.k * D)
-        p = np.asarray(k_matvec_cols(jnp.asarray(flat_limbs(qpos)), x, 2)).T.reshape(c.k, D, 3)
-        return p if alpha is None else int_dot_f(alpha.T, p)
-
-    def fold1(self, ceff, cb):
-        """Folded records sum_c ceff_c * record_c for both families, and z1 = sum_b cb_b * z0_b."""
-        c = self.cfg
-        nlc = limbs_for(int(np.abs(ceff).max()))
-        crot = np.transpose(ring_matrix(ceff), (1, 0, 2)).reshape(D * c.k, D)
-        crot = jnp.asarray(np.moveaxis(limbs_of(crot, nlc), -1, 0))
-        zs = []
-        for rec in (self.rd, self.ry):
-            npos = rec.shape[1] // D
-            x = jnp.transpose(rec.reshape(c.k, npos, D), (1, 2, 0)).reshape(npos, D * c.k)
-            zs.append(np.asarray(k_ringfold_ints(x, crot, 2)).reshape(-1))
-        cbp = np.zeros((c.bp, D), dtype=np.int64)
-        cbp[:c.b] = cb
-        crot = np.transpose(ring_matrix(cbp), (1, 0, 2)).reshape(1, D * c.bp, D).astype(np.int8)
-        x = jnp.transpose(self.z0.reshape(c.bp, c.h // D, D), (1, 2, 0)).reshape(c.h // D, D * c.bp)
-        z1 = np.asarray(k_ringfold_ints(x, jnp.asarray(crot), 4)).reshape(-1)
-        return zs[0], zs[1], z1
-
-
+@lru_cache(maxsize=8)
 def make_trace(cfg):
     """Device trace: private planes from a PRNG key -> packed witness, packed cone rows, record words."""
     import accel_bench as ab
@@ -2288,153 +1077,6 @@ def make_trace(cfg):
         vp = jnp.pad(vp, ((0, (1 << c.nleaf) - c.nrows), (0, 0))).reshape(-1, tile, kw)
         return wp, vp, words
     return run
-
-
-class JointOpening:
-    """Sum two weight functions on the same committed table and open it once."""
-    def __init__(self, base, extra):
-        self.base, self.extra = base, extra
-        self.bits, self.offset, self.claim_y = base.bits, base.offset, base.claim_y
-
-    def msg(self):
-        a, l = self.base.msg()
-        b, m = self.extra.msg()
-        return s_add(a, b), s_add(l, m)
-
-    def bind(self, r):
-        self.base.bind(r)
-        self.extra.bind(r)
-
-    def final(self):
-        x, q = self.base.final()
-        y, t = self.extra.final()
-        require(x == y, "joint opening point")
-        return x, s_add(q, t)
-
-
-class OpenSeg:
-    """The first opening of the table X[column j, row].
-
-    Claim: sum_j colw[j] (<uw (x) el, X_j> + sum_b blk[b] <sp, X_{j, b}>), where sp already
-    carries the batching scalar. The gate term binds lane bits then gate bits, the
-    projection term binds the rows of a block then the block bits; both end in the
-    same column phase.
-    """
-    def __init__(self, cfg, pv, uw, el, colw, sp, blk):
-        self.c, self.pv, self.uw, self.colw, self.blk = cfg, pv, uw, colw, blk
-        self.offset, self.bits = 0, cfg.r + log2i(cfg.jp)
-        self.point = []
-        g = pv.gate_contract(uw)                                              # [lanes, j, 3]
-        self.t1 = PairTable(f_sum(f_mul(g, colw[None, :cfg.j, :]), 1), el.copy())
-        gb = f_mul(blk[:, None, :], colw[None, :cfg.j, :])                    # [bp, j, 3]
-        x2 = pv.col_block_contract(gb)
-        self.claim_y = a_s(f_dot(x2, sp))
-        self.t2 = PairTable(x2, sp)
-        self.advance()
-
-    def advance(self):
-        c, n = self.c, len(self.point)
-        if n == c.ll:
-            scale = self.t1.q0()
-            eql = eq_table(self.point[:c.ll])
-            joint = f_mul(eql[:, None, :], self.colw[None, :c.j, :]).reshape(-1, 3)
-            self.t1 = PairTable(self.pv.lane_col_contract(joint), f_mul(self.uw, scale[None, :]))
-        if n == c.hb:
-            scale = self.t2.q0()
-            rc = self.pv.row_contract(eq_table(self.point[:c.hb]))            # [bp, j, 3]
-            x = f_sum(f_mul(rc, self.colw[None, :c.j, :]), 1)
-            self.t2 = PairTable(x, f_mul(self.blk, scale[None, :]))
-        if n == c.r:
-            scale = fp_add(self.t1.q0(), self.t2.q0())
-            g = self.pv.gate_contract(eq_table(self.point[c.ll:c.r]))
-            x = np.zeros((c.jp, 3), dtype=np.uint64)
-            x[:c.j] = f_sum(f_mul(g, eq_table(self.point[:c.ll])[:, None, :]), 0)
-            self.t1, self.t2 = PairTable(x, f_mul(self.colw, scale[None, :])), None
-
-    def msg(self):
-        a, l = self.t1.msg()
-        if self.t2 is not None:
-            a2, l2 = self.t2.msg()
-            a, l = s_add(a, a2), s_add(l, l2)
-        return a, l
-
-    def bind(self, r):
-        self.t1.bind(r)
-        if self.t2 is not None:
-            self.t2.bind(r)
-        self.point.append(r)
-        self.advance()
-
-    def final(self):
-        return self.t1.final()
-
-
-def leaf_spliff(tape, cfg, pv, a, d, gamma, target):
-    """Quadratic sumcheck for sum_i (a . V'_i)(d . V'_i - gamma) over the folded cone rows."""
-    c, n = cfg, cfg.nleaf
-    k0 = max(0, min(LEAF_K0, n - 10))
-    s = 1 << k0
-    point, claim, tab = [], target, None
-    if tape.prove:
-        nl = limbs_for(127 * c.k)
-        rows = 1 << (n - k0)
-        tile = min(rows, 65536)
-        vr = pv.vf.reshape(rows // tile, tile, s * c.t)
-        gm, cs = k_cross_gram(vr, nl)
-        gm = np.asarray(gm).reshape(s, c.t, s, c.t)
-        ad = f_sum(f_mul(int_dot_f(gm, d), a[None, :, None, :]), 1)           # [s, s, 3]
-        al = int_dot_f(np.asarray(cs).reshape(s, c.t), a)                     # [s, 3]
-    for i in range(n):
-        msg = None
-        if tape.prove:
-            if i < k0:
-                e = eq_table(point)
-                msg = quad_msg(block_forms(ad, e, i), block_sums(al, e, i), gamma)
-            else:
-                if tab is None:
-                    e = eq_table(point)
-                    f = np.concatenate([flat_limbs(f_mul(e[:, None, :], v[None, :, :]).reshape(-1, 3))
-                                        for v in (a, d)], axis=1)
-                    res = k_rows_dot(vr, jnp.asarray(f), nl)                  # [tiles, 6, tile]
-                    res = jnp.transpose(res, (0, 2, 1)).reshape(rows, 6)
-                    y = f_sub(res[:, 3:], jnp.asarray(s_arr(gamma))[None, :], jnp)
-                    tab = PairTable(res[:, :3], y)
-                msg = tab.msg()
-        r, claim = round_step(tape, b"leaf", claim, msg)
-        point.append(r)
-        if tape.prove and tab is not None:
-            tab.bind(r)
-    fin = tab.final() if tape.prove else (None, None)
-    x_end = tape.field(b"leaf.x", fin[0])
-    y_end = tape.field(b"leaf.y", fin[1])
-    require(claim == s_mul(x_end, y_end), "leaf terminal")
-    return point, x_end, y_end
-
-
-def leaf_fast(tape, cfg, pv, g):
-    """Sumcheck for sum_{i, c} V (V - 1) = 0: column bits from the Gram, then row bits."""
-    c = cfg
-    lk = log2i(c.k)
-    point, claim, tab = [], ZERO, None
-    for i in range(lk + c.nleaf):
-        msg = None
-        if tape.prove:
-            if i < lk:
-                e = eq_table(point)
-                msg = quad_msg(block_forms(g, e, i), block_sums(np.diag(g).copy(), e, i), ONE)
-            else:
-                if tab is None:
-                    res = k_bits_dot(pv.vp, jnp.asarray(flat_limbs(eq_table(point))))
-                    x = jnp.transpose(res, (0, 2, 1)).reshape(1 << c.nleaf, 3)
-                    tab = PairTable(x, f_sub(x, jnp.asarray(s_arr(ONE))[None, :], jnp))
-                msg = tab.msg()
-        r, claim = round_step(tape, b"leaf", claim, msg)
-        point.append(r)
-        if tape.prove and tab is not None:
-            tab.bind(r)
-    x_end = tape.field(b"leaf.x", tab.final()[0] if tape.prove else None)
-    require(claim == s_mul(x_end, s_sub(x_end, ONE)), "leaf terminal")
-    return point[:lk], point[lk:], x_end
 
 
 def io_weights(cfg, tw, upub):
@@ -2471,253 +1113,772 @@ def io_eval(cfg, records, pw, el, orig):
 # ---------------------------------------------------------------------------
 # The protocol. Prover and verifier walk the same function; every prover-only
 # step sits behind `tape.prove`, so the two transcripts cannot drift apart.
-# ---------------------------------------------------------------------------
-def protocol(tape, cfg, keys, records, pv=None, cdt=None, rnd=os.urandom):
-    c, prove = cfg, tape.prove
-    k, t = c.k, c.t
-    lap = (lambda name, t0, *sync: pv.lap(name, t0, *sync)) if prove else (lambda name, t0, *sync: t0)
-    t0 = time.perf_counter()
+
+@kjit
+def image_panel(key, x):
+    """One panel. Expand one rank at a time, never the full rotation matrix."""
+    idx = jnp.arange(D)
+    delta = idx[:, None] - idx[None, :]
+    def rank(k):
+        rot = fp_centered(k, jnp)[:, delta % D]
+        rot = jnp.where(delta < 0, -rot, rot).transpose(1, 0, 2).reshape(D, -1)
+        a = jnp.moveaxis(limbs_of(rot, 8, jnp), -1, 0)
+        return dev_matvec(a, x.T[:, :, None])
+    return lax.map(rank, key).reshape(IMG, -1).T
+
+
+def images(key, x):
+    """[columns, rings*D] signed bytes -> [columns, IMG] canonical residues."""
+    require(x.dtype == np.int8 and x.shape[1] == key.shape[1]*D, "image shape")
+    out = np.zeros((len(x), IMG), np.uint64)
+    for i in range(0, x.shape[1], 4096):
+        k = jnp.asarray(key[:, i//D:(i+4096)//D])
+        for j in range(0, len(x), 256):
+            sub = x[j:j+256, i:i+4096]
+            panel = image_panel(k, jnp.asarray(sub))
+            out[j:j+len(sub)] = fp_add(out[j:j+len(sub)], np.asarray(panel))
+    return out
+
+
+def random_fields(rnd, shape):
+    n = 3*int(np.prod(shape))
+    return uniform(rnd(8*n), n, lambda: rnd(256)).reshape(*shape, 3)
+
+
+def ring_digits(values):
+    """Encode each F^D vector as 24 signed-byte rings, component then radix."""
+    lim = limbs_of(fp_centered(values), 8)
+    return lim.swapaxes(-3, -2).swapaxes(-2, -1).reshape(*values.shape[:-2], 24*D)
+
+
+def radix_weights(weights):
+    """Dual of ring_digits: F coefficient weights for a ring-linear evaluation."""
+    powers = f_int(1 << np.arange(0, 64, 8))
+    basis = np.eye(3, dtype=np.uint64)
+    w = f_mul(weights[..., None, :], basis)
+    return f_mul(w[..., None, :], powers).reshape(-1, 3)
+
+
+class Cfg:
+    """All dimensions are derived before reading any proof bytes."""
+    def __init__(self, work, arm, k, instances=None, hb=16, limit=None, relation=None, program=None):
+        require(arm in ("spliff", "fastbool") and k in (32, 64, 256, 1024), "profile")
+        require(10 <= hb <= 16, "height")
+        self.work, self.arm, self.k, self.limit = work, arm, k, limit
+        self.relation = relation
+        self.fast = arm == "fastbool"
+        if relation is None:
+            self.circ, n = WORKLOADS[work]
+        else:
+            require(instances == k, "one relation instance per column")
+            self.circ, n = work, k
+        self.instances = n if instances is None else instances
+        self.lanes = self.instances // k
+        require(self.lanes > 0 and self.lanes*k == self.instances and
+                self.lanes & (self.lanes-1) == 0, "lanes")
+        self.tape = program or relation or circuit_tape(self.circ)
+        self.hb, self.h, self.r = hb, 1 << hb, 1 << (hb-6)
+        self.rounds = hb-6+2
+        self.ll = log2i(self.lanes)
+        self.nrows = self.tape.n0 * self.lanes
+        self.b = -(-self.tape.m0*self.lanes // self.h)
+        self.bp = pow2ceil(self.b)
+        self.nleaf = max(hb, (self.nrows-1).bit_length())
+        self.vb = (1 << self.nleaf)//self.h
+        self.gn = self.bp*self.h//self.lanes
+        self.t = 0 if self.fast else 19
+        self.ybound = 1296*self.h
+        # Per block and folded column. The verifier also proves every W bit.
+        self.zbound = 16*k*127**2*self.h
+        self.ybits = 3
+        self.gbits = self.nleaf+1
+        self.ywidth = self.bp*k*max(1, 256//self.r)
+        self.ycols = -(-self.ywidth//D)
+        self.sizes = dict(W=self.bp*k, V=self.vb*k, Y=self.ybits*self.ycols)
+        self.sizes["G"] = 0 if self.fast else -(-(k*k*self.gbits)//self.h)
+        self.sizes["S"] = -(-(self.bp*(k*self.ybound.bit_length() +
+                                      self.t*self.zbound.bit_length()))//self.h)
+        self.cols = sum(self.sizes.values())
+        self.bits = self.cols - self.sizes['Y']
+        # Bound the residuals before mixing. Y = JW fixes the lift even if
+        # its signed decomposition is malicious. W,V,G and slack are bit tables.
+        require(2*(256*self.h**2 + 3*self.ybound) < P, "Y lift")
+        require(2*(self.h*(127*k)**2 + 3*self.zbound) < P, "Z lift")
+        require(2*((1 << self.nleaf) + (1 << self.gbits))*(127*k)**2 < P, "Gram lift")
+        require(IMG >= 1280 and D == 64 and P == P60, "PM60 commitment dimensions")
+        require(self.h <= 65536 and self.lanes <= self.h, "packed tile dimensions")
+        self.width = self.h + (48+RK)*D
+        self.lib_width = (5*self.rounds*24+RK)*D
+        require(self.proof_bytes <= (self.limit or Tape.LIMIT), "proof exceeds profile limit")
+
+    @property
+    def proof_bytes(self):
+        # All fields and images are fixed length, including both last responses.
+        return ((self.cols+1)*(IMG*8+2*D*24) + self.rounds*5*24 +
+                2*32 + 8*(self.width+self.lib_width+2*IMG))
+
+    def key_shapes(self):
+        return [(f"columns/{self.width}".encode(), self.width),
+                (f"libra/{self.lib_width}".encode(), self.lib_width)]
+
+    def describe(self):
+        return (f"SPLIFF-PM60/mxu/v2 {self.work} {self.arm} K={self.k} N={self.instances} "
+                f"H={self.h} T={self.t} q={P} D={D} rank={RK} g={NONCUBE} "
+                f"width={self.width} mask={self.lib_width} var={VAR} ch={CH_MAX}")
+
+
+class Keys:
+    def __init__(self, cfg, device=False):
+        self.data, self.libra = [make_key(label, height) for label, height in cfg.key_shapes()]
+        self.profile = cfg.describe()
+
+
+@kjit
+def response_tile(x, c):
+    """Negacyclic ring mix of a panel of signed-byte columns."""
+    return dev_gemm(x.reshape(len(x), -1, D).transpose(1, 0, 2).reshape(-1, len(x)*D), c)
+
+
+def shift_of(x, c):
+    out = np.zeros((x.shape[1]//D, D), np.int64)
+    panel = min(128, (4 << 20)//x.shape[1])
+    for j in range(0, len(x), panel):
+        rot = ring_matrix(c[j:j+panel]).astype(np.int8).reshape(-1, D)
+        out += np.asarray(response_tile(jnp.asarray(x[j:j+panel]), jnp.asarray(rot)))
+    return out.ravel()
+
+
+def ring_mix(c, values):
+    """Sum c_i values_i, over rank or over extension components."""
+    if cpu:
+        v = np.ascontiguousarray(values.swapaxes(-2, -1))
+        out = np.empty(v.shape[1:], np.uint64)
+        cpu.lib.pm60_fold(len(c), out.size//D, np.ascontiguousarray(c), v, out)
+        return out.swapaxes(-2, -1)
+    a = np.ascontiguousarray(values.transpose(0, 2, 1, 3)).reshape(len(c)*D, -1, 3)
+    out = np.zeros((D, a.shape[1], 3), np.uint64)
+    for i in range(0, len(c), 256):
+        rot = ring_matrix(c[i:i+256]).reshape(-1, D).T
+        out = f_add(out, int_dot_f(rot, a[i*D:i*D+len(rot.T)]))
+    return out.transpose(1, 0, 2)
+
+
+class Commitment:
+    """A[data, pads, s] + e. The error block is the identity, s has rank 20."""
+    def __init__(self, key, rnd):
+        self.key, self.rnd = key, rnd
+        self.x, self.u = [], []
+
+    def bind(self, tape, tag, count, data):
+        if not count:
+            return
+        val = None
+        if tape.prove:
+            # Short independent secret and error for every column, including auxiliary data.
+            noise = np.empty((count, 2*IMG), np.int8)
+            for i in range(0, count, 64):
+                block = noise[i:i+64]
+                sample = get_cdt(7).draw(block.size, self.rnd)
+                require(np.max(np.abs(sample)) <= 127, "blind overflow")
+                block[:] = sample.reshape(block.shape)
+            x = np.concatenate((data, noise.astype(np.int8)), 1)
+            self.x.append(x)
+            val = fp_add(images(self.key, x[:, :-IMG]), fp_from_int(x[:, -IMG:]))
+        raw = tape.msg(tag, to_bytes(val) if tape.prove else None, count*IMG*8)
+        u = np.frombuffer(raw, "<u8").reshape(count, RK, D)
+        require(bool((u < P).all()), "noncanonical image")
+        self.u.append(u)
+
+    def open(self, tape, tag, q, ev):
+        """Open all columns at the same ring-linear forms with one masked response.
+
+        All evaluations are bound before the short ring challenges. The two
+        maps (commitment and evaluation) are reconstructed from the response.
+        """
+        u = np.concatenate(self.u)
+        n, h = len(u), self.key.shape[1]*D + IMG
+        require(q.shape[1:] == ((h-2*IMG)//D, 3), "evaluation width")
+        e = tape.fields(tag+b".ev", ev, n*len(q)*D).reshape(n, len(q), D, 3)
+        base = tape.h.copy()
+
+        def maps(z):
+            image = fp_add(host_image(self.key, z[:-IMG]), fp_from_int(z[-IMG:]))
+            vals = int_dot_f(z[:-2*IMG].reshape(-1, D).T, q.transpose(1, 0, 2))
+            return image.reshape(RK, D), vals.swapaxes(0, 1)
+
+        def digest(image, vals):
+            hh = base.copy()
+            hh.update(tag + to_bytes(image) + to_bytes(vals))
+            return hh.digest()
+
+        def challenges(seed):
+            buf = hashlib.shake_256(b"SPLIFF-PM60/mxu/open/v2" + tag + seed)
+            return ring_challenges(buf.digest(2*n*D+128), n)
+
+        tries = 0
+        z = seed = None
+        if tape.prove:
+            x = np.concatenate(self.x)
+            for tries in range(1, 257):
+                y = wide(h, self.rnd)
+                seed = digest(*maps(y))
+                shift = shift_of(x, challenges(seed))
+                if accept(y, shift, self.rnd):
+                    z = y + shift
+                    break
+            require(z is not None, "Gaussian retry limit")
+        seed = tape.msg(tag+b".seed", seed, 32)
+        raw = tape.msg(tag+b".z", z.astype("<i8").tobytes() if tape.prove else None, 8*h)
+        z = np.frombuffer(raw, "<i8")
+        require(max(abs(int(z.min())), abs(int(z.max())))**2 <= 484*VAR, "response bound")
+        require(3*norm_sq(z) <= 4*h*VAR, "response norm")
+        if not tape.prove:
+            c = challenges(seed)
+            image, vals = maps(z)
+            images = u[..., None] if cpu else f_lift(u)
+            image = fp_sub(image, ring_mix(c, images)[..., 0])
+            vals = f_sub(vals, ring_mix(c, e))
+            require(digest(image, vals) == seed, "terminal opening")
+        return e, tries
+
+
+def dot(a, b):
+    return a_s(f_dot(a.reshape(-1, 3), b.reshape(-1, 3)))
+
+
+def add(*args):
+    return tuple(sum(v) % P for v in zip(*args))
+
+
+def times(a, b):
+    return f_mul(a, s_arr(b))
+
+
+def line(a, b, r):
+    return f_add(a, times(f_sub(b, a), r))
+
+
+def total(x):
+    return a_s(f_sum(x.reshape(-1, 3)))
+
+
+def mask_weights(point):
+    """Independent zero-sum bases (1-2X), X(X-1), X²(X-1).
+
+    Normalize each by the number of Boolean assignments remaining in
+    its round. Its free coefficients then add directly to the wire message.
+    """
+    coeffs = [[], []]
+    for i, r in enumerate(point):
+        c = s_mul(r, s_sub(r, ONE))
+        v = [s_sub(ONE, s_add(r, r)), c, s_mul(r, c)]
+        for j, part in enumerate(coeffs):
+            part.extend(s_mul(x, s_int(pow(2, i+1-len(point), P))) for x in v[:2+j])
+    a, b = map(len, coeffs)
+    return np.array([coeffs[0]+[ZERO]*b, [ZERO]*a+coeffs[1]], np.uint64)
+
+
+def eval_round(claim, msg, r):
+    # g(X) = g0 + (claim-2*g0) X + X(X-1)(u + v X)
+    g0, u = msg[:2]
+    if len(msg) == 3:
+        u = s_add(u, s_mul(msg[2], r))
+    return add(g0, s_mul(r, add(s_sub(claim, s_add(g0, g0)), s_mul(s_sub(r, ONE), u))))
+
+
+class Libra:
+    """The quadratic and cubic streams share a row point, never mask coins."""
+    def __init__(self, tape, cfg, keys, rnd):
+        self.tape = tape
+        self.bank = Commitment(keys.libra, rnd)
+        self.coef = None
+        if tape.prove:
+            self.coef = random_fields(rnd, (5*cfg.rounds, D))
+        self.bank.bind(tape, b"mask", 1, ring_digits(self.coef).reshape(1, -1) if tape.prove else None)
+        self.point = []
+        self.rounds = cfg.rounds
+        self.carry = [ZERO, ZERO]
+
+    def step(self, claims, messages):
+        i = len(self.point)
+        wire = []
+        for j in range(2):
+            msg = None
+            if self.tape.prove:
+                off = (2*self.rounds if j else 0) + i*(2+j)
+                mask = [a_s(x) for x in self.coef[off:off+2+j, 0]]
+                mask[0] = s_add(mask[0], s_mul(self.carry[j], HALF))
+                msg = np.array([s_add(x, y) for x, y in zip(messages[j], mask)], np.uint64)
+            wire.append(list(map(a_s, self.tape.fields(b"round", msg, 2+j))))
+        r = self.tape.chal1(b"row")
+        self.point.append(r)
+        for j in range(2):
+            value = eval_round(claims[j], wire[j], r)
+            if self.tape.prove:
+                actual = eval_round(s_sub(claims[j], self.carry[j]), messages[j], r)
+                self.carry[j] = s_sub(value, actual)
+            claims[j] = value
+        return r
+
+    def open(self):
+        weights = mask_weights(self.point)
+        q = np.stack([radix_weights(row) for row in weights])
+        ev = None
+        if self.tape.prove:
+            ev = np.stack([f_sum(f_mul(self.coef, row[:, None])) for row in weights])
+        fields, tries = self.bank.open(self.tape, b"libra", q, ev)
+        return [a_s(v) for v in fields[0, :, 0]], tries
+
+
+HALF = s_int((P+1)//2)
+
+def weighted(x, v):
+    """Sum over the penultimate axis of a product with broadcasting."""
+    if cpu:
+        shape = np.broadcast_shapes(x.shape, v.shape)
+        out = np.empty(shape[:-2]+(3,), np.uint64)
+        cpu.lib.pm60_mix(out.size//3, shape[-2], np.ascontiguousarray(np.broadcast_to(x, shape)),
+                         np.ascontiguousarray(np.broadcast_to(v, shape)), out)
+        return out
+    return f_sum(f_mul(x, v), -2)
+
+
+def row_project(x, e):
+    return weighted(np.moveaxis(x, 0, -2), e)
+
+
+def mxu_contract(x, weights):
+    """Short signed integer rows against full field weights. Tile both operands."""
+    x = np.asarray(x)
+    shape = x.shape[:-1]
+    m = x.reshape(-1, x.shape[-1])
+    w = np.asarray(weights).reshape(x.shape[-1], -1, 3)
+    # Split signed rows and all field coefficients before each dot.
+    nl = limbs_for(max(abs(int(m.min())), abs(int(m.max()))))
+    tile = min(len(m), 8192, (1 << 20)//(m.shape[1]*nl))
+    key = jnp.asarray(f_limbs(w.reshape(len(w), -1)).transpose(1, 0, 2))
+    parts = []
+    for j in range(0, len(m), tile):
+        data = jnp.asarray(m[j:j+tile])
+        parts.append(np.asarray(mxu_rows(data, key, nl)).T)
+    return np.concatenate(parts).reshape(shape+weights.shape[1:])
+
+
+@kjit(static=("nl",))
+def mxu_rows(x, key, nl):
+    return dev_matvec(key, limbs_of(x.T, nl, jnp))
+
+
+def bit_planes(x, n):
+    return ((x.reshape(-1, 1) >> np.arange(n)) & 1).astype(np.int8).ravel()
+
+
+def flat_columns(x, count, h):
+    a = np.zeros(count*h, dtype=x.dtype)
+    a[:len(x)] = x
+    return a.reshape(count, h)
+
+
+def packed_columns(w):
+    return planes_to_bits(np.asarray(w)).transpose(0, 2, 1).reshape(-1, w.shape[1]).view(np.int8)
+
+
+def y_table(c, y):
+    """Place projections down the ring-row axis so the norm weight is constant there."""
+    out = np.zeros((c.r, c.ycols*D), y.dtype)
+    out[:min(256, c.r), :c.ywidth] = y.reshape(c.ywidth, -1).T
+    return out
+
+
+def y_digits(c, y):
+    a = limbs_of(y_table(c, y), c.ybits)
+    return a.reshape(c.r, c.ycols, D, c.ybits).transpose(3, 1, 0, 2).reshape(-1, c.h)
+
+
+def no_wrap_slack(bound, norm):
+    require(np.all((norm >= 0) & (norm <= bound)), "norm bound")
+    return bit_planes(bound-norm, bound.bit_length())
+
+
+def slack_weights(bound, rho):
+    powers = 1 << np.arange(bound.bit_length())
+    return f_scale(rho[:, None], powers.astype(np.uint64)).reshape(-1, 3)
+
+
+class Products:
+    """Sum of row inner products. Keep column and coefficient indices local."""
+    def __init__(self, rows):
+        self.rows = rows
+        self.pairs = []
+
+    def append(self, a, b):
+        shape = np.broadcast_shapes(a.shape, b.shape)
+        self.pairs.append(tuple(np.ascontiguousarray(np.broadcast_to(v, shape)).reshape(self.rows, -1, 3)
+                                for v in (a, b)))
+
+    def msg(self):
+        q0 = lead = ZERO
+        for a, b in self.pairs:
+            q0 = s_add(q0, dot(a[::2], b[::2]))
+            lead = s_add(lead, dot(f_sub(a[1::2], a[::2]), f_sub(b[1::2], b[::2])))
+        return q0, lead
+
+    def bind(self, r):
+        self.pairs = [_pair_bind(a, b, s_arr(r), np) for a, b in self.pairs]
+        self.rows //= 2
+
+    def value(self):
+        return add(*(dot(a, b) for a, b in self.pairs))
+
+    def pad(self, extra):
+        def extend(x, p, left):
+            zero = np.zeros_like(x)
+            return np.stack([x[0], p[0] if left else zero[0], zero[0] if left else p[0], zero[0]])
+        self.pairs = [(extend(a, x, True), extend(b, y, False))
+                      for (a, b), (x, y) in zip(self.pairs, extra.pairs, strict=True)]
+        self.rows = 4
+
+
+class Equations:
+    """Build the same bilinear forms on the prover tables and on the CPU endpoints."""
+    def __init__(self, tape, c, records, seed, alpha):
+        self.c, self.alpha = c, alpha
+        self.seed = seed
+        k = c.k
+        self.chi = tape.chal(b"bit.rows", c.r)
+        self.rho = tape.chal(b"bit.columns", c.bits*D).reshape(c.bits, D, 3)
+        self.yw = tape.chal(b"Y.norm", c.bp*k)
+        self.zw = tape.chal(b"Z.norm", c.bp*c.t)
+        self.jw = tape.chal(b"Y.rows", max(256, c.r))
+        self.proj = tape.chal(b"Y.columns", k)
+        self.bw = tape.chal(b"Y.blocks", c.bp)
+        self.orig = tape.chal(b"cone.columns", k)
+        self.row = list(map(a_s, tape.chal(b"cone.rows", c.nleaf)))
+        self.linear = None
+        total_col = a_s(f_sum(self.orig))
+        if c.relation:
+            self.uw, target, self.linear = c.relation.prepare(tape, self.row, self.orig)
+        else:
+            tp = c.tape
+            tw = tape.chal(b"tie", len(tp.ties)*tp.width)
+            uw, const, up = tp.adjoint(eq_table(self.row[c.ll:])[:tp.n0], tw)
+            self.uw = np.zeros((c.gn, 3), np.uint64)
+            self.uw[:tp.m0] = uw
+            pw, fixed = io_weights(c, tw, up)
+            el = eq_table(self.row[:c.ll])
+            target = add(s_mul(total_col, s_sub(fixed, const)), io_eval(c, records, pw, el, self.orig))
+        self.sw = slack_weights(c.ybound, self.yw)
+        self.target = add(target, s_mul(s_int(c.ybound), total(self.yw)))
+        if not c.fast:
+            self.target = add(self.target, s_mul(s_int(c.zbound), total(self.zw)))
+            self.sw = np.concatenate((self.sw, slack_weights(c.zbound, self.zw)))
+            # V2 and V6 independently of V7. Mix both indices of the Gram
+            # identity, and draw a fresh vector for the linear column sums.
+            self.a, self.d, self.l = tape.chal(b"Gram.mix", 3*c.t).reshape(3, c.t, 3)
+            self.v6 = int_dot_f(alpha, self.l)
+            aa, dd = int_dot_f(alpha, self.a), int_dot_f(alpha, self.d)
+            skew = tape.chal(b"Gram.symmetry", k*k).reshape(k, k, 3)
+            gw = f_sub(f_sub(skew, skew.swapaxes(0, 1)), f_mul(aa[:, None], dd))
+            ix = np.diag_indices(k)
+            gw[ix] = f_sub(gw[ix], self.v6)
+            self.gw = gw.reshape(-1, 3)
+
+    def products(self, pv=None, left=None, right=None, e=None, unit=ONE):
+        c, k = self.c, self.c.k
+        real = pv is not None
+        n = c.r if real else 1
+        p = Products(n)
+        # The two high coordinates of the sumcheck isolate the pads. Every
+        # public weight vanishes off the real corner, including constants.
+        def public(q):
+            return q if real else times(row_project(q, e)[None], unit)
+
+        def view(a, blocks):
+            return a.reshape(blocks, k, D, 3).transpose(0, 2, 1, 3)[None]
+
+        def column(name, weight):
+            if real:
+                x = pv.wp if name == "W" else pv.vp
+                v = k_bits_dot(x, jnp.asarray(np.swapaxes(f_limbs(weight), 0, 1)))
+                return np.asarray(v).transpose(0, 2, 1).reshape(-1, c.r, D, 3).swapaxes(0, 1)
+            return weighted(view(left[name], c.bp if name == "W" else c.vb), weight)
+
+        def flat(name, weight):
+            cols = c.sizes[name]
+            q = np.zeros((cols*c.h, 3), np.uint64)
+            q[:len(weight)] = weight
+            q = q.reshape(cols, c.r, D, 3).swapaxes(0, 1)
+            v = (f_int(pv.blocks[name].reshape(cols, c.r, D).swapaxes(0, 1)) if real else left[name][None])
+            p.append(v, public(q))
+
+        # Affine cone and public ties. V includes every padded row.
+        gate = f_mul(self.uw[:, None], eq_table(self.row[:c.ll])).reshape(c.bp, c.r, D, 3)
+        p.append(column("W", self.orig), public(gate.swapaxes(0, 1)))
+        cone = f_neg(eq_table(self.row)).reshape(c.vb, c.r, D, 3)
+        p.append(column("V", self.orig), public(cone.swapaxes(0, 1)))
+        if self.linear is not None:
+            x = pv.blocks["W"] if real else left["W"]
+            a, b = self.linear.products(c, x, real)
+            p.append(a, public(b))
+
+        # V5. The full JW=Y tie also proves J(W alpha)=Y alpha.
+        jm = pv.jm if real else bin1_matrix(self.seed, c.h)
+        j = mxu_contract(jm.T, self.jw[:256]) if real else int_dot_f(jm.T, self.jw[:256])
+        p.append(column("W", self.proj), public(f_mul(j.reshape(c.r, 1, D, 3), self.bw[:, None])))
+        copies = max(1, 256//c.r)
+        ycol = f_mul(self.bw[:, None], self.proj).reshape(-1, 3)
+        yq = f_mul(ycol[:, None, None], self.jw.reshape(copies, -1, 3)).reshape(c.ywidth, c.r, 3)
+        if real:
+            ya = yb = f_int(pv.y[:, :c.ywidth])
+        else:
+            def decode(x):
+                a = x["Y"].reshape(c.ybits, -1, 3)
+                return int_dot_f(1 << (8*np.arange(c.ybits)), a)[None, :c.ywidth]
+            ya, yb = decode(left), decode(right)
+        p.append(ya, public(f_neg(yq.swapaxes(0, 1))))
+        # V1. Each 256-entry projection has its own norm and bit-decomposed slack.
+        p.append(ya, f_mul(yb, np.repeat(self.yw, copies, axis=0)))
+        flat("S", self.sw)
+        if not c.fast:
+            # V3 and V4. Z is a linear image of the authenticated W,
+            # including both MLWE blind blocks. No second source of Z exists.
+            def folded(name, side, blocks):
+                if real:
+                    z = pv.z if name == "W" else pv.vf
+                    return f_int(z.reshape(blocks, c.r, D, c.t).swapaxes(0, 1))
+                x = view(side[name], blocks)
+                return int_dot_f(self.alpha.T, np.moveaxis(x, -2, 0)).transpose(1, 2, 3, 0, 4)
+            za = folded("W", left, c.bp)
+            zb = za if real else folded("W", right, c.bp)
+            p.append(za, f_mul(zb, self.zw.reshape(c.bp, 1, c.t, 3)))
+            # V6 and V7 on the actual committed V. Gram entries are unsigned bits.
+            va = folded("V", left, c.vb)
+            vb = va if real else folded("V", right, c.vb)
+            p.append(weighted(va, self.l), s_arr(unit))
+            p.append(weighted(va, self.a), weighted(vb, self.d))
+            gw = f_scale(self.gw[:, None], (1 << np.arange(c.gbits)).astype(np.uint64))
+            flat("G", gw.reshape(-1, 3))
+        return p
+
+
+@kjit
+def prefix_tile(x, f):
+    """Bind low ring-row variables on the MXU, keeping the high rows separate."""
+    low = f.shape[-1]
+    a = x.reshape(len(x), -1, low, D).transpose(2, 0, 1, 3).reshape(low, -1)
+    y = dev_matvec(f, a[:, :, None])
+    return y.T.reshape(len(x), -1, D, 3)
+
+
+def projected(x, point):
+    f = jnp.asarray(f_limbs(eq_table(point)).swapaxes(0, 1))
+    # <= 32K live extension elements per panel, 24 partial products each.
+    step = min(256, max(1, (32768 << len(point))//x.shape[1]))
+    for j in range(0, len(x), step):
+        yield j, np.asarray(prefix_tile(jnp.asarray(x[j:j+step]), f))
+
+
+def bit_data(blocks):
+    return np.concatenate([a for name, a in blocks.items() if name != "Y"])
+
+
+def bit_msg(eq, bits, point, chi):
+    """Cubic zero check. Also include the direct FastBool cone sum in that arm."""
+    c = eq.c
+    lo = chi[::2]
+    diff = f_sub(chi[1::2], lo)
+    q0 = u = v = ZERO
+    for j, x in projected(bits, point):
+        n = len(x)
+        a, b = x[:, ::2], x[:, 1::2]
+        delta = f_sub(b, a)
+        rho = eq.rho[j:j+n, None]
+        # X(t)(X(t)-1) = L0(1-t) + L1 t + A t(t-1).
+        # Multiply by the affine row weight to obtain the third coefficient.
+        one = s_arr(ONE)
+        l0 = f_mul(a, f_sub(a, one))
+        l1 = f_mul(b, f_sub(b, one))
+        lead = f_mul(delta, delta)
+        def contract(z):
+            return f_sum(weighted(z, rho))
+        qa, qb, ql = contract(l0), contract(l1), contract(lead)
+        q0 = add(q0, dot(lo, qa))
+        u = add(u, dot(lo, ql), dot(diff, f_sub(qb, qa)))
+        v = add(v, dot(diff, ql))
+        if c.fast:
+            start, end = max(0, c.sizes["W"]-j), min(n, c.sizes["W"]+c.sizes["V"]-j)
+            if end > start:
+                q0 = add(q0, total(l0[start:end]))
+                u = add(u, total(lead[start:end]))
+    return q0, u, v
+
+
+def split(c, values):
+    groups = np.cumsum(list(c.sizes.values()))[:-1]
+    return dict(zip(c.sizes, np.split(values, groups), strict=True))
+
+
+def bit_end(eq, left, right, unit, chi):
+    a, b = bit_data(left), bit_data(right)
+    weights = times(eq.rho, chi)
+    if eq.c.fast:
+        start = len(left["W"])
+        sl = slice(start, start+len(left["V"]))
+        weights[sl] = f_add(weights[sl], s_arr(ONE))
+    return f_mul(a, weights), f_sub(b, s_arr(unit))
+
+
+def eval_weights(e, u, v):
+    # Real corner (0,0), left-only (1,0), right-only (0,1), zero (1,1).
+    unit = s_mul(s_sub(ONE, u), s_sub(ONE, v))
+    l = s_mul(u, s_sub(ONE, v))
+    r = s_mul(s_sub(ONE, u), v)
+    q = np.zeros((2, len(e)+48, 3), np.uint64)
+    q[:, :len(e)] = times(e, unit)
+    q[0, len(e):len(e)+24] = radix_weights(s_arr(l))
+    q[1, len(e)+24:] = radix_weights(s_arr(r))
+    return q, unit, l, r
+
+
+def sumchecks(tape, eq, bank, commitment, pv):
+    c = eq.c
+    claims = [eq.target, ZERO]
+    chi = eq.chi
+    if tape.prove:
+        bits = bit_data(pv.blocks)
+        p = eq.products(pv)
+        require(p.value() == eq.target, "cone, projection, Gram or norm residual")
+    for _ in range(c.rounds-2):
+        msg = (p.msg(), bit_msg(eq, bits, bank.point, chi)) if tape.prove else None
+        r = bank.step(claims, msg)
+        chi = line(chi[::2], chi[1::2], r)
+        if tape.prove:
+            p.bind(r)
+    e, chi = eq_table(bank.point), a_s(chi[0])
+    if tape.prove:
+        real = np.concatenate([a[:, 0] for _, a in projected(np.concatenate(list(pv.blocks.values())), bank.point)])
+        pads = np.concatenate(pv.pads)
+        ml, mr = split(c, pads[:, 0]), split(c, pads[:, 1])
+        p.pad(eq.products(left=ml, right=mr, e=e, unit=ZERO))
+        actual = split(c, real)
+        bit, extra = Products(1), Products(1)
+        bit.append(*bit_end(eq, actual, actual, ONE, chi))
+        extra.append(*bit_end(eq, ml, mr, ZERO, chi))
+        bit.pad(extra)
+    for _ in range(2):
+        msg = (p.msg(), (*bit.msg(), ZERO)) if tape.prove else None
+        r = bank.step(claims, msg)
+        if tape.prove:
+            p.bind(r)
+            bit.bind(r)
+    q, unit, l, r = eval_weights(e, *bank.point[-2:])
+    require(l != ZERO and r != ZERO, "degenerate pad point")
+    ev = None
+    if tape.prove:
+        ev = f_add(times(real[:, None], unit), f_mul(pads, np.array([l, r], np.uint64)[:, None]))
+    return claims, chi, e, q, unit, ev
+
+
+def protocol(tape, cfg, keys, records, pv=None, rnd=os.urandom):
+    c = cfg
+    require(c.describe() == keys.profile, "wrong key profile")
+    start = time.perf_counter()
     if c.relation is None:
         require(records.shape == (c.instances, 32), "public record length")
     else:
         tape.absorb(b"affine.cone", c.relation.cone)
+        require(bytes(records) == c.relation.data, "relation statement")
     tape.absorb(b"statement", c.describe().encode())
     tape.absorb(b"records", hashlib.blake2b(records, digest_size=32).digest())
-    tail = Tail(tape, c.plan, keys.tail, commit=pv.commit_tail if prove else None, rnd=rnd,
-                limbs=keys.dtail if prove else None, image=pv.nonce_image if prove else None)
-    dl = (lambda name: getattr(keys, name)) if prove else (lambda name: None)
+    data = Commitment(keys.data, rnd)
+    if tape.prove:
+        pv.blocks, pv.pads = {}, []
 
-    # Shared-block commitment, bound before the projection is drawn.
-    tail.bind(0, "W", {"OD": pv.commit()} if prove else None)
-    t0 = lap("commit", t0)
+    def bind(name, x=None):
+        n = c.sizes[name]
+        payload = None
+        if tape.prove:
+            require(x.shape == (n, c.h), name+" shape")
+            pv.blocks[name] = x
+            masks = random_fields(rnd, (n, 2, D))
+            pv.pads.append(masks)
+            payload = np.concatenate([x, ring_digits(masks).reshape(n, 48*D)], 1)
+        data.bind(tape, name.encode(), n, payload)
+
+    bind("W", packed_columns(pv.wp) if tape.prove else None)
+    bind("V", packed_columns(pv.vp) if tape.prove else None)
     seed = tape.xof(b"bin1", 32)
-    if cpu and not prove:
-        stream = cpu.pool.submit(cpu.xof, b"spliff/jax-mxu/bin1\0" + seed, 64 * c.h)
-    aux = None
-    if prove:
-        aux = {"OY": pv.bin1(seed)}
-        t0 = lap("bin1", t0)
-        g = pv.gram()
-        t0 = lap("gram", t0)
-
+    if tape.prove:
+        start = pv.lap("commit", start)
+        pv.jm = bin1_matrix(seed, c.h)
+        y = np.asarray(k_bin1(pv.wp, jnp.asarray(pv.jm))).swapaxes(1, 2).astype(np.int64)
+        pv.y = y_table(c, y)
+        slack = no_wrap_slack(c.ybound, np.sum(y*y, axis=-1))
+        start = pv.lap("bin1", start)
+        if not c.fast:
+            g = np.asarray(k_gram(pv.vp))
+            start = pv.lap("gram", start)
+    bind("Y", y_digits(c, y) if tape.prove else None)
     alpha = None
-    if c.fast:
-        tail.bind(0, "Y", aux)
-        t0 = lap("aux", t0)
-        pc, row, x_end = leaf_fast(tape, c, pv, g if prove else None)
-        colw = eq_table(pc)
-        orig, leafval = colw, x_end
-    else:
-        if prove:
-            tail.gram = g
-            aux["G"] = np.moveaxis(digits_of(fp_from_int(g), 2, 16), -1, 0)
-        tail.bind(0, "Y", aux)
-        alpha = draw_alpha(tape, k, t)
-        if prove:
-            t0 = lap("aux", t0)
-            t0 = lap("fold", t0, *pv.fold(alpha))
-        mix = tape.chal(b"mix", 2 * t + 1)
-        a, d, gamma = mix[:t], mix[t:2 * t], a_s(mix[2 * t])
-        aa, dd = int_dot_f(alpha, a), int_dot_f(alpha, d)
-        beta = tape.field(b"beta", a_s(f_dot(aa, int_dot_f(g, dd))) if prove else None)
-        delta = tape.field(b"delta", a_s(f_dot(aa, f_int(np.diag(g)))) if prove else None)
-        pd, vdiag = diag_sumcheck(tape, k, delta, g if prove else None, aa)
-        row, x_end, y_end = leaf_spliff(tape, c, pv, a, d, gamma, s_sub(beta, s_mul(gamma, delta)))
-        mm = tape.chal(b"open.mix", 2)
-        col = f_sum(f_mul(np.stack((a, d)), mm[:, None, :]))
-        colw = np.zeros((c.jp, 3), dtype=np.uint64)
-        colw[:t] = col
-        orig = int_dot_f(alpha, col)
-        leafval = s_add(s_mul(a_s(mm[0]), x_end), s_mul(a_s(mm[1]), s_add(y_end, gamma)))
-    t0 = lap("leaf", t0)
-
-    # Pull the leaf point back through the gates; no gate is evaluated forward.
-    tp = c.tape
-    el = eq_table(row[:c.ll])
-    extra = None
-    if c.relation is not None:
-        affine = c.relation.prepare(tape, row, orig)
-        rhs = leafval
-        if prove:
-            uw, bias, extra = affine(pv)
-            rhs = s_add(rhs, bias)
-    else:
-        tw = tape.chal(b"tie", len(tp.ties) * tp.width)
-        uw_, kconst, upub = tp.adjoint(eq_table(row[c.ll:])[:tp.n0], tw)
-        uw = np.zeros((c.gn, 3), dtype=np.uint64)
-        uw[:tp.m0] = uw_
-        pw, tieconst = io_weights(c, tw, upub)
-        total = a_s(f_sum(orig))
-        rhs = s_add(s_add(leafval, s_mul(total, s_sub(tieconst, kconst))), io_eval(c, records, pw, el, orig))
-
-    # The projection check Y = J W rides on the same opening: random weights over the
-    # 256 projection rows and over the blocks turn it into one more linear form on the rows.
-    xy = [a_s(x) for x in tape.chal(b"proj", 8 + c.nb)]
-    lam = tape.chal(b"proj.mix", 1)[0]
-    wj, blk = eq_table(xy[:8]), eq_table(xy[8:])
-    seg = None
-    if prove:
-        opening = OpenSeg(c, pv, uw, el, colw, f_mul(pv.proj_weights(wj), lam[None, :]), blk)
-        seg = [JointOpening(opening, extra) if extra is not None else opening]
-    vy = tape.field(b"proj.v", seg[0].claim_y if prove else None)
-
-    # First opening: one sumcheck over the rows and columns of the opened table.
-    lj = log2i(c.jp)
-    point, claim, final = sumcheck(tape, b"open", c.r + lj, s_add(rhs, vy), seg)
-    vpt = tape.field(b"open.v", final[0] if prove else None)
-    if prove:
-        require(claim == s_mul(vpt, final[1]), "opening evaluation")
-    else:
-        # This identity doesn't feed the transcript. Overlap its XOF with
-        # all subsequent checks, but always enforce it before accepting.
-        if cpu:
-            projection = cpu.pool.submit(cpu.project, stream, point[:c.hb], wj)
-        def check_opening():
-            expected = claim
-            if c.relation is not None:
-                weights, bias, linear = affine(None)
-                # Each quadratic round is affine in its incoming claim,
-                # with coefficient r. Postpone public-key expansion until
-                # every independent wire and terminal check has passed.
-                for r in point:
-                    bias = s_mul(bias, r)
-                expected = s_add(expected, bias)
-            else:
-                weights, linear = uw, None
-            gate = s_mul(mle(weights, point[c.ll:c.r]), eq_scalar(row[:c.ll], point[:c.ll]))
-            sy = (projection.result() if cpu else
-                  a_s(f_dot(small_dot_f(bin1_matrix(seed, c.h), eq_table(point[:c.hb])), wj)))
-            q = s_add(gate, s_mul(a_s(lam), s_mul(sy, eq_scalar(xy[8:], point[c.hb:c.r]))))
-            q = s_mul(q, mle(colw, point[c.r:]))
-            if linear is not None:
-                q = s_add(q, linear.mle(point))
-            require(expected == s_mul(vpt, q), "opening evaluation")
-    pk, pt_, pb, pj = point[:5], point[5:c.hb], point[c.hb:c.r], point[c.r:]
-    et, eb = eq_table(pt_), eq_table(pb)
-
-    def padded(x, n):
-        out = np.zeros((n,) + x.shape[1:], dtype=np.uint64)
-        out[:x.shape[0]] = x
-        return out.reshape(-1, 3)
-
-    tail.bind(0, "E", {"E": f_digits(padded(pv.ring_evals(et, eb), c.jp), 4, 16)} if prove else None)
-    ch = draw_ring(tape, b"c0", c.j)
-    d0 = None
-    if prove:
-        rz, ez = pv.fold0(ch, et)
-        d0 = {"RZ": rz, "EZ": f_digits(padded(ez.reshape(c.bp, D, 3), c.bp), 4, 16)}
-    tail.bind(0, "Z0", d0)
-    y0 = tape.chal(b"y0", D)
-    xi = [a_s(x) for x in tape.chal(b"xi", 7 + c.nb)]
-    xk, xr, xb = xi[:5], xi[5:7], xi[7:]
-    qpos = WOuter([WVec(dig_vec(4, 16)), WEq(xr), WEq(xb)])
-    qy = WOuter([WEq(xy[5:8]), WEq(xy[8:])])
-    d2 = None
-    if prove:
-        d2 = {"ED": f_digits(padded(pv.rec_evals(pv.rd, qpos.table(), alpha), c.jp), 4, 16),
-              "EY": f_digits(padded(pv.rec_evals(pv.ry, qy.table(), alpha), c.jp), 4, 16)}
-    tail.bind(0, "ED", d2)
-    c2 = draw_ring(tape, b"c2", c.j)
-    cb = draw_ring(tape, b"cb", c.b)
-    ceff = c2 if c.fast else alpha @ c2
-    d1 = None
-    if prove:
-        zd, zy, z1 = pv.fold1(ceff, cb)
-        d1 = {"ZD": int_digits(zd, 4, 16), "ZY": int_digits(zy, 4, 16), "Z1": int_digits(z1, 4, 16)}
-    tail.bind(0, "ZZ", d1)
-    t0 = lap("bridge", t0)
-
-    w1 = tape.chal(b"w1", IMG).reshape(RK, D, 3)
-    w2 = tape.chal(b"w2", IMG).reshape(RK, D, 3)
-    w3 = tape.chal(b"w3", IMG).reshape(RK, D, 3)
-    y1, y2, y3 = tape.chal(b"y1", D), tape.chal(b"y2", D), tape.chal(b"y3", D)
-    mu = [a_s(m) for m in tape.chal(b"mu", 12)]
-    neg = lambda x: s_sub(ZERO, x)
-    cl = {}
-    # value of the opened table at the point
-    add_claim(cl, "E", mu[0], WOuter([WEq(pk), WEq(pj)]))
-    # evaluations of z0 agree with the folded column evaluations
-    add_claim(cl, "EZ", mu[1], WOuter([WVec(y0), WEq(pb)]))
-    add_claim(cl, "E", neg(mu[1]), WRing(ch, y0[None], c.jp))
-    # block images of z0 agree with the folded block images
-    add_claim(cl, "RZ", mu[2], WOuter([WEq(xk), WEq(xr), WEq(xb)]))
-    add_claim(cl, "ED", neg(mu[2]), WRing(ch, eq_table(xk)[None], c.jp))
-    # the folded image-digit record: its image and its evaluations
-    add_claim(cl, "ZD", mu[3], WKey(keys.a1, w1, dl("d1")))
-    add_claim(cl, "OD", neg(mu[3]), WRing(ceff, w1))
-    add_claim(cl, "ZD", mu[4], WOuter([WVec(y1), qpos]))
-    add_claim(cl, "ED", neg(mu[4]), WRing(c2, y1[None], c.jp))
-    # the block fold of z0: its image and its evaluations
-    add_claim(cl, "Z1", mu[5], WKey(keys.a0, w3, dl("d0")))
-    add_claim(cl, "RZ", neg(mu[5]), WRing(cb, w3, c.bp))
-    add_claim(cl, "Z1", mu[6], WOuter([WVec(y3), WVec(et)]))
-    add_claim(cl, "EZ", neg(mu[6]), WRing(cb, y3[None], c.bp))
-    # the projection records: the claimed value, the folded record's image and evaluations
-    add_claim(cl, "EY", mu[9], WOuter([WEq(xy[:5]), WVec(colw)]))
-    add_claim(cl, "ZY", mu[10], WKey(keys.a1y, w2, dl("d1y")))
-    add_claim(cl, "OY", neg(mu[10]), WRing(ceff, w2))
-    add_claim(cl, "ZY", mu[11], WOuter([WVec(y2), qy]))
-    add_claim(cl, "EY", neg(mu[11]), WRing(c2, y2[None], c.jp))
-    target = s_add(s_mul(mu[0], vpt), s_mul(mu[9], s_mul(vy, s_inv(a_s(lam)))))
     if not c.fast:
-        ed = eq_table(pd)
-        cl["G"] = [(mu[7], aa, dd), (mu[8], ed, ed)]
-        target = s_add(target, s_add(s_mul(mu[7], beta), s_mul(mu[8], vdiag)))
-    for l in range(c.plan.n - 1):
-        cl, target = tail.hop(l, cl, target)
-    tail.finish(cl, target, cdt)
-    if not prove:
-        check_opening()
-    t0 = lap("outer", t0)
-    return tail
-
-
-CDT = None
-
-
-def get_cdt():
-    global CDT
-    if CDT is None:
-        CDT = GaussCDT()
-    return CDT
+        bind("G", flat_columns(bit_planes(g, c.gbits), c.sizes["G"], c.h) if tape.prove else None)
+        alpha = draw_alpha(tape, c.k, c.t)
+        if tape.prove:
+            start = pv.lap("aux", start)
+            a = jnp.asarray(alpha, jnp.int8)
+            pv.z = np.asarray(k_fold(pv.wp, a))
+            pv.vf = np.asarray(k_fold(pv.vp, a))
+            norm = np.sum(pv.z.astype(np.int64)**2, axis=1)
+            slack = np.concatenate((slack, no_wrap_slack(c.zbound, norm)))
+            start = pv.lap("fold", start)
+    elif tape.prove:
+        pv.blocks["G"] = np.empty((0, c.h), np.int8)
+        start = pv.lap("aux", start)
+    bind("S", flat_columns(slack, c.sizes["S"], c.h) if tape.prove else None)
+    bank = Libra(tape, c, keys, rnd)
+    eq = Equations(tape, c, records, seed, alpha)
+    if tape.prove:
+        start = pv.lap("bridge", start)
+    claims, chi, e, q, unit, ev = sumchecks(tape, eq, bank, data, pv)
+    if tape.prove:
+        start = pv.lap("leaf", start)
+    masks, m = bank.open()
+    fields, n = data.open(tape, b"columns", q, ev)
+    tape.end()
+    left, right = split(c, fields[:, 0]), split(c, fields[:, 1])
+    require(claims[1] == add(masks[1], dot(*bit_end(eq, left, right, unit, chi))), "Boolean endpoint")
+    products = eq.products(left=left, right=right, e=e, unit=unit)
+    require(claims[0] == add(masks[0], products.value()), "fold endpoint")
+    if tape.prove:
+        pv.lap("outer", start)
+    return m+n
 
 
 def prove(cfg, keys, pv, key, rnd=os.urandom):
-    """One proof for fresh private inputs drawn on the device from `key`.
-
-    Returns (proof bytes, public records, stage seconds, Gaussian attempts).
-    """
     pv.clock = {}
     start = time.perf_counter()
     records = pv.trace(key)
     pv.lap("trace", start, pv.wp, pv.vp)
     tape = Tape(limit=cfg.limit)
-    tail = protocol(tape, cfg, keys, records, pv, get_cdt(), rnd)
-    clock = dict(pv.clock)
-    clock.update({"tail." + n: v for n, v in tail.clock.items()})
-    clock["total"] = time.perf_counter() - start
-    return bytes(tape.buf), records, clock, tail.tries
+    tries = protocol(tape, cfg, keys, records, pv, rnd)
+    pv.clock["total"] = time.perf_counter()-start
+    require(len(tape.buf) == cfg.proof_bytes, "wire layout")
+    return bytes(tape.buf), records, dict(pv.clock), tries
 
 
 def verify(cfg, keys, records, proof):
-    """Standalone verifier: public records and proof bytes only. Raises Reject."""
-    saved = dict(FIELD)
-    FIELD["dev"] = FIELD["cpu"] = None                    # no JAX in verification
+    """No JAX device, private data or externally supplied transcript pin."""
+    require(len(proof) == cfg.proof_bytes, "proof length")
     try:
         records = np.frombuffer(bytes(records), dtype=np.uint8)
         if cfg.relation is None:
             records = records.reshape(-1, 32)
         protocol(Tape(proof, cfg.limit), cfg, keys, records)
     except (ValueError, IndexError, OverflowError, ZeroDivisionError, struct.error) as exc:
-        raise Reject(f"malformed proof: {exc}")
-    finally:
-        FIELD.update(saved)
+        raise Reject(f"malformed proof: {exc}") from exc
     return True
 
 
-# ---------------------------------------------------------------------------
-# Files, benchmark driver and command line.
-# ---------------------------------------------------------------------------
 SMALL = {}        # test-size overrides for `bench small=1`; empty for the real parameters
 
 
@@ -2749,7 +1910,7 @@ def verify_files(work, k, arm, public_path, proof_path):
     with open(public_path, "rb") as f:
         public = f.read(32 * cfg.instances + 1)
     with open(proof_path, "rb") as f:
-        proof = f.read((cfg.limit or Tape.LIMIT) + 1)
+        proof = f.read(cfg.proof_bytes + 1)
     require(len(public) == 32 * cfg.instances, "public record length")
     verify(cfg, keys, public, proof)
     return (time.perf_counter() - start) * 1e3
@@ -2791,7 +1952,7 @@ def corruption_check(work, k, arm, public_path, proof_path, flips=3):
 
 STAGES = ["trace", "commit", "bin1", "gram", "aux", "fold", "leaf", "bridge", "outer"]
 FIELDS = (["work", "K", "arm", "device", "proof_bytes", "trials", "verify_n", "verify_ms", "verify_max_ms",
-           "attempts"] + STAGES + ["total", "total_min", "total_max", "hop0", "hop1", "terminal",
+           "attempts"] + STAGES + ["total", "total_min", "total_max",
                                    "records_per_s", "live_gbit_s", "padded_gbit_s", "corruptions_rejected"])
 
 
@@ -2828,7 +1989,7 @@ def audited_size(work, k, arm, base):
     subprocess.run([sys.executable, "-B", script, "--public", base + ".public",
                     "--proof", proof_path, "--tamper-public", "--",
                     sys.executable, "-B", __file__, "verify", work, str(k), arm,
-                    "{public}", "{proof}"], check=True)
+                    "{public}", "{proof}"] + (["--small"] if SMALL else []), check=True)
     return os.path.getsize(proof_path)
 
 
@@ -2838,7 +1999,7 @@ def bench(out_csv, workdir, works, ks, arms, trials, verify_n, audit=False):
     rows = []
     for line in describe_host():
         print(line, flush=True)
-    print("field kernels:", choose_field_device(lambda m: print(" ", m, flush=True)), flush=True)
+    print("PM60 host kernels", "C++" if cpu else "NumPy", flush=True)
     for k in ks:
         for work in works:
             runs = {}
@@ -2887,8 +2048,6 @@ def bench(out_csv, workdir, works, ks, arms, trials, verify_n, audit=False):
                     row[s] = round(med([c.get(s, 0.0) for c in r["clocks"]]) * 1e3, 3)
                 row["total"] = round(med(tot) * 1e3, 3)
                 row["total_min"], row["total_max"] = round(min(tot) * 1e3, 3), round(max(tot) * 1e3, 3)
-                for name, key_ in (("hop0", "tail.hop0"), ("hop1", "tail.hop1"), ("terminal", "tail.term")):
-                    row[name] = round(med([c.get(key_, 0.0) for c in r["clocks"]]) * 1e3, 3)
                 row["records_per_s"] = round(cfg.instances / med(tot), 1)
                 row["live_gbit_s"] = round(cfg.tape.m0 * cfg.instances / med(tot) / 1e9, 4)
                 row["padded_gbit_s"] = round(cfg.bp * cfg.h * k / med(tot) / 1e9, 4)
@@ -2903,6 +2062,9 @@ def bench(out_csv, workdir, works, ks, arms, trials, verify_n, audit=False):
 
 
 def main(argv):
+    if argv and argv[0] == "verify" and argv[-1] == "--small":
+        SMALL.update(hb=12)
+        argv = argv[:-1]
     if len(argv) in (6, 7) and argv[0] == "verify":
         try:
             args = (argv[1], int(argv[2]), argv[3], argv[4], argv[5])
@@ -2920,10 +2082,8 @@ def main(argv):
         return 0
     if argv and argv[0] == "bench":
         opt = dict(a.split("=", 1) for a in argv[1:])
-        if opt.get("audit") == "1" and opt.get("small") == "1":
-            raise SystemExit("The standalone audit uses full configurations.")
         if opt.get("small") == "1":
-            SMALL.update(hb=12, heights=(4096, 1024, 512), limit=10 ** 7)
+            SMALL.update(hb=12)
         bench(opt.get("out", "tpu_results.csv"), opt.get("dir", "mxu-proofs"),
               opt.get("works", "sha16,sha64,simon,blake3").split(","),
               [int(x) for x in opt.get("k", "256,1024").split(",")],
@@ -2931,7 +2091,7 @@ def main(argv):
               int(opt.get("trials", "5")), int(opt.get("verify", "5")), opt.get("audit") == "1")
         return 0
     print("usage: tpu_mxu_prover.py bench [out=CSV] [dir=DIR] [works=..] [k=..] [arms=..] [trials=N] [verify=N] [small=1] [audit=1]\n"
-          "       tpu_mxu_prover.py verify WORK K ARM PUBLIC PROOF [REPEATS]", file=sys.stderr)
+          "       tpu_mxu_prover.py verify WORK K ARM PUBLIC PROOF [REPEATS] [--small]", file=sys.stderr)
     return 2
 
 

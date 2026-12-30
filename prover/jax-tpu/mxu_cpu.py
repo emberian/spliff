@@ -12,7 +12,7 @@ import numpy as np
 class Kernels:
     def __init__(self, path):
         self.lib = ct.CDLL(path)
-        if not hasattr(self.lib, "mle_eval"):
+        if not hasattr(self.lib, "pm60_mul"):
             raise RuntimeError("Rebuild the CPU kernels with make -B")
         word = np.ctypeslib.ndpointer(dtype=np.uint64, flags=("C_CONTIGUOUS", "ALIGNED"))
         signed = np.ctypeslib.ndpointer(dtype=np.int64, flags=("C_CONTIGUOUS", "ALIGNED"))
@@ -26,8 +26,9 @@ class Kernels:
             "idot": [n, n, n, signed, word, word],
             "pull": [n, edge, word],
             "io": [n, n, raw, word, word, word, word],
-            "ring": [n, n, n, signed, word, word, word],
-            "key_eval": [n, word, word, word, word],
+            "pm60_mul": [n, n, n, word, word, word],
+            "pm60_fold": [n, n, signed, word, word],
+            "pm60_mix": [n, n, word, word, word],
             "image": [n, word, signed, word],
             "shake": [n, ct.c_char_p, n, raw],
             "projection": [n, raw, word, word, word, word],
@@ -77,5 +78,5 @@ class Kernels:
         return self.scalar("projection", blocks, planes, self.eq(point[:6]), self.eq(point[6:]), weights)
 
 
-_path = os.environ.get("MXU_CPU", os.path.expanduser("~/.cache/spliff/mxu_cpu.so"))
+_path = os.environ.get("MXU_CPU", os.path.expanduser("~/.cache/spliff/mxu_pm60.so"))
 cpu = Kernels(_path) if _path and os.path.isfile(_path) else None

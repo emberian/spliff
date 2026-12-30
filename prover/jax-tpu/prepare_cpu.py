@@ -38,12 +38,9 @@ def prepare(path):
                     for i, (wires, io) in enumerate(zip(t.wires, t.io, strict=True)):
                         store(f"{name}/wire{i}", wires)
                         store(f"{name}/io{i}", io)
-                tag = f"{cfg.h}/{cfg.h1}/{cfg.heights}"
-                if "block/" + tag not in tables:
-                    keys = mx.Keys(cfg)
-                    for label, a in zip(("block", "record", "projection", "tail0", "tail1", "tail2"),
-                                        (keys.a0, keys.a1, keys.a1y, *keys.tail), strict=True):
-                        store(label + "/" + tag, a)
+                for label, height in cfg.key_shapes():
+                    if label.decode() not in tables:
+                        store(label.decode(), mx.make_key(label, height))
         header = json.dumps(tables).encode()
         assert len(header) + 4 <= 65536
         out.seek(0)

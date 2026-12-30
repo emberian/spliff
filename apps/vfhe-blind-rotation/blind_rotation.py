@@ -3,6 +3,8 @@
 import argparse
 import struct
 import sys
+import time
+from statistics import median
 from functools import cache
 from pathlib import Path
 
@@ -186,67 +188,57 @@ def adjoint_product(keys, powers):
     return out
 
 
+HB = 14
+R = (1 << HB)//mx.D
+
+
 class LinearClaim:
-    """A sum of seven tensor products on (step, component, coefficient) x bit."""
-    def __init__(self, basis, weights, witness):
+    """Keep all 64 original step columns in the public-key equations."""
+    def __init__(self, basis, weights):
         self.basis = basis
         self.weights = weights.reshape(-1, len(basis), 3)
-        if witness is not None:
-            self.x = witness.reshape(-1, WIDTH)
-            self.point = []
-            # First seven rounds are the sum of seven product sumchecks, each
-            # over a single word. Switch to the large axis only after binding it.
-            contracted = mx.int_dot_f(self.x.T, self.weights)
-            self.tabs = [mx.PairTable(contracted[:, i], mx.f_int(b)) for i, b in enumerate(basis)]
 
-    def msg(self):
-        a = l = mx.ZERO
-        for t in self.tabs:
-            u, v = t.msg()
-            a, l = mx.s_add(a, u), mx.s_add(l, v)
-        return a, l
-
-    def bind(self, r):
-        for t in self.tabs:
-            t.bind(r)
-        self.point.append(r)
-        if len(self.point) == 7:
-            x = mx.int_dot_f(self.x, mx.eq_table(self.point))
-            q = mx.f_sum(mx.f_mul(self.weights, np.stack([t.q0() for t in self.tabs])), 1)
-            self.tabs = [mx.PairTable(x, q)]
-
-    def final(self):
-        return self.tabs[0].final()
-
-    def mle(self, point):
-        bit = mx.int_dot_f(self.basis, mx.eq_table(point[:7]))
-        outer = mx.eq_table(point[7:])
-        coeff = np.stack([mx.f_dot(v, outer) for v in self.weights.swapaxes(0, 1)])
-        return mx.a_s(mx.f_dot(bit, coeff))
+    def products(self, c, x, real):
+        # Block order: component, coefficient panel, low/high half of
+        # the word. Rejoin the two halves before applying the seven bases.
+        rows = c.r if real else 1
+        shape = (-1, 2, K, rows, mx.D)
+        w = x.reshape(shape if real else shape + (3,))
+        words = w.swapaxes(0, 2)
+        # [K, half, panel, row, D] -> [row, K*panel, half*D]
+        words = np.moveaxis(words, (3, 1), (0, 3))
+        if real:
+            a = mx.mxu_contract(words.reshape(rows, -1, WIDTH), mx.f_int(self.basis.T))
+        else:
+            words = words.reshape(-1, WIDTH, 3)
+            a = mx.int_dot_f(self.basis, words.swapaxes(0, 1)).swapaxes(0, 1)[None]
+        return a, self.weights.reshape(-1, c.r, 7, 3).swapaxes(0, 1)
 
 
 class Rotation:
     def __init__(self, data):
+        self.data = data
         self.start, self.mask, self.keys, self.output = parse(data)
         self.n = self.start.shape[-1]
         self.cone, self.mat, self.bias = compile_cone(self.n)
         self.m0 = self.n0 = 2*self.n*WIDTH
 
-    def cfg(self):
-        return mx.Cfg("cmux64-v1", "fastbool", K, instances=K, hb=13, relation=self)
+    def cfg(self, arm="spliff"):
+        return mx.Cfg("cmux64-pm60", arm, K, instances=K, hb=HB, relation=self)
 
     def prepare(self, tape, row, orig):
         r = tape.chal1(b"cmux.coefficient")
         u, v = tape.chal(b"cmux.step", K*4).reshape(2, K, 2, 1, 3)
         output = tape.chal(b"cmux.output", 2)
-        return lambda pv: self.opening(row, orig, pv, r, u, v, output)
+        return self.opening(row, orig, r, u, v, output)
 
-    def opening(self, row, orig, pv, r, u, v, output):
+    def opening(self, row, orig, r, u, v, output):
         n = self.n
         # Pull the Boolean cone back once, then tensor with all coefficient slots.
-        lo = mx.eq_table(row[:7])
+        lo = mx.eq_table(row[:6] + [row[HB]])
         adj = mx.int_dot_f(self.mat.T, lo)
-        uw = mx.f_mul(mx.eq_table(row[7:])[:, None], adj).reshape(-1, 3)
+        hi = mx.eq_table(row[6:HB] + row[HB+1:])
+        uw = mx.f_mul(hi[:, None], adj).reshape(-1, R, 2, mx.D, 3).swapaxes(1, 2).reshape(-1, 3)
         constant = mx.s_mul(mx.a_s(mx.int_dot_f(self.bias, lo)), mx.a_s(mx.f_sum(orig)))
 
         # Batch independent step/component equations at one random polynomial point.
@@ -277,22 +269,23 @@ class Rotation:
         constant = mx.s_sub(constant, mx.a_s(mx.int_dot_f(self.output.ravel(), end.reshape(-1, 3))))
         totals = mx.f_sum(weights.reshape(-1, 7, 3))
         constant = mx.s_add(constant, mx.a_s(mx.int_dot_f(offsets, totals)))
-        return uw, mx.s_sub(mx.ZERO, constant), LinearClaim(basis, weights, pv.witness if pv else None)
+        return uw, mx.s_sub(mx.ZERO, constant), LinearClaim(basis, weights)
 
 
 class RotationProver(mx.Prover):
     def trace(self, inputs):
-        data, self.witness, rows = inputs
+        data, witness, rows = inputs
         def packed(x):
+            x = x.reshape(K, -1, R, 2, mx.D).swapaxes(2, 3)
             bits = np.packbits(x.reshape(K, -1).T, axis=1, bitorder="little")
             return mx.jnp.asarray(np.ascontiguousarray(bits).view("<u4").reshape(self.cfg.bp, self.cfg.h, K//32))
-        self.wp, self.vp = packed(self.witness), packed(rows)
+        self.wp, self.vp = packed(witness), packed(rows)
         return np.frombuffer(data, np.uint8)
 
 
-def verify(public, proof):
+def verify(public, proof, arm="spliff"):
     relation = Rotation(public)
-    cfg = relation.cfg()
+    cfg = relation.cfg(arm)
     return mx.verify(cfg, mx.Keys(cfg), public, proof)
 
 
@@ -320,23 +313,41 @@ def load_witness(raw, relation):
     return w, rows
 
 
-def prove(directory, n, seed):
+def prove(directory, n, seed, arm="spliff", trials=0):
     start, mask, keys = fixture(n, seed)
     output, w, rows = execute(start, mask, keys)
     data = serialize(start, mask, keys, output)
     relation = Rotation(data)
-    cfg = relation.cfg()
     directory.mkdir(parents=True, exist_ok=True)
     (directory/"rotation.cone").write_bytes(relation.cone)
     (directory/"rotation.witness").write_bytes(witness_bytes(w))
     w, checked = load_witness((directory/"rotation.witness").read_bytes(), relation)
     mx.require(np.array_equal(rows, checked), "circuit output")
     (directory/"rotation.public").write_bytes(data)
-    mx.choose_field_device()
-    pk = mx.Keys(cfg, device=True)
-    proof, _, _, _ = mx.prove(cfg, pk, RotationProver(cfg, pk), (data, w, checked))
-    (directory/"rotation.proof").write_bytes(proof)
-    verify((directory/"rotation.public").read_bytes(), (directory/"rotation.proof").read_bytes())
+    arms = ("spliff", "fastbool") if arm == "both" else (arm,)
+    jobs = {}
+    for name in arms:
+        cfg = relation.cfg(name)
+        pk = mx.Keys(cfg, device=True)
+        jobs[name] = cfg, pk, RotationProver(cfg, pk), [], []
+    for i in range(trials+1):
+        for name in (arms if i % 2 == 0 else arms[::-1]):
+            cfg, pk, pv, clocks, verification = jobs[name]
+            proof, _, clock, attempts = mx.prove(cfg, pk, pv, (data, w, checked))
+            path = directory/("rotation.proof" if name == "spliff" else "rotation.fastbool.proof")
+            path.write_bytes(proof)
+            start = time.perf_counter()
+            verify((directory/"rotation.public").read_bytes(), path.read_bytes(), name)
+            seconds = time.perf_counter()-start
+            if i:
+                clocks.append(clock)
+                verification.append(seconds)
+            print(f"N={n} arm={name} trial={i} attempts={attempts} prove={clock['total']:.3f} "
+                  f"verify={seconds:.3f} bytes={len(proof)}", flush=True)
+    if trials:
+        for name, (_, _, _, clocks, verification) in jobs.items():
+            stages = " ".join(f"{s}={median(t.get(s, 0) for t in clocks):.3f}" for s in mx.STAGES+["total"])
+            print(f"N={n} {name} median {stages} verify={median(verification):.3f}", flush=True)
 
 
 def main():
@@ -346,15 +357,19 @@ def main():
     create.add_argument("directory", type=Path)
     create.add_argument("--n", type=int, choices=(1024, 2048), default=1024)
     create.add_argument("--seed", type=int, default=42)
+    create.add_argument("--arm", choices=("spliff", "fastbool", "both"), default="spliff")
+    create.add_argument("--trials", type=int, default=0, help="additional paired warm runs")
     check = commands.add_parser("verify")
+    check.add_argument("--arm", choices=("spliff", "fastbool"), default="spliff")
     check.add_argument("public", type=Path)
     check.add_argument("proof", type=Path)
     args = parser.parse_args()
     try:
         if args.action == "prove":
-            prove(args.directory, args.n, args.seed)
+            mx.require(args.trials >= 0, 'negative trial count')
+            prove(args.directory, args.n, args.seed, args.arm, args.trials)
         else:
-            verify(args.public.read_bytes(), args.proof.read_bytes())
+            verify(args.public.read_bytes(), args.proof.read_bytes(), args.arm)
     except (mx.Reject, OSError) as error:
         print("REJECT", error, file=sys.stderr)
         return 1

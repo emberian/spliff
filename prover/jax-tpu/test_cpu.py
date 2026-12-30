@@ -1,4 +1,4 @@
-"""Compatibility of CPU kernels with the NumPy reference and the v1 wire."""
+"""Compatibility of CPU kernels with the NumPy reference and the PM60 wire."""
 import hashlib
 import unittest
 from unittest.mock import patch
@@ -11,7 +11,7 @@ import tpu_mxu_prover as mx
 class HostTest(unittest.TestCase):
     def test_balanced_pack(self):
         x = np.array([-(mx.P//2), -65537, -32768, -129, -128, -1, 0, 127, 128,
-                      32767, 65535, (1 << 60)-1], np.int64)
+                      32767, 65535, mx.P//2], np.int64)
         rest, reference = x.copy(), []
         for _ in range(8):
             d = (rest+128) % 256 - 128
@@ -48,14 +48,20 @@ class HostTest(unittest.TestCase):
                     for x, y in zip(cfg.tape.wires, live.wires, strict=True):
                         np.testing.assert_array_equal(x, y)
                     seen.add(cfg.circ)
-                tag = f"{cfg.h}/{cfg.h1}/{cfg.heights}".encode()
-                if tag not in seen:
-                    with patch.object(mx, "cpu", None):
-                        for label, a in zip((b"block/", b"record/", b"projection/",
-                                             b"tail0/", b"tail1/", b"tail2/"),
-                                            (keys.a0, keys.a1, keys.a1y, *keys.tail), strict=True):
-                            np.testing.assert_array_equal(a.ravel(), mx.xof_fp(label+tag, a.size))
-                    seen.add(tag)
+                for (label, _), a in zip(cfg.key_shapes(), (keys.data, keys.libra), strict=True):
+                    if label not in seen:
+                        with patch.object(mx, "cpu", None):
+                            np.testing.assert_array_equal(a.ravel(), mx.xof_fp(label, a.size))
+                        seen.add(label)
+
+    @unittest.skipUnless(mx.cpu, "build CPU contractions with make")
+    def test_fold(self):
+        rng = np.random.default_rng(11)
+        c = rng.integers(-8, 9, (10, mx.D))
+        v = rng.integers(mx.P, size=(10, 2, mx.D, 3), dtype=np.uint64)
+        got = mx.ring_mix(c, v)
+        with patch.object(mx, "cpu", None):
+            np.testing.assert_array_equal(got, mx.ring_mix(c, v))
 
     @unittest.skipUnless(mx.cpu, "build CPU contractions with make")
     def test_reference(self):

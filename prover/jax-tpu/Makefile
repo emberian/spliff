@@ -1,5 +1,5 @@
 # All generated files live outside the checkout.
-OUT ?= $(HOME)/.cache/spliff/mxu_cpu.so
+OUT ?= $(HOME)/.cache/spliff/mxu_pm60.so
 CXX ?= c++
 PYTHON ?= python3
 OPENSSL ?= $(shell pkg-config --variable=prefix openssl)

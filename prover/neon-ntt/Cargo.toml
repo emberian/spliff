@@ -1,9 +1,0 @@
-[package]
-name = "spliff-neon-ntt"
-version = "0.1.0"
-edition = "2021"
-publish = false
-
-[lib]
-path = "ffi.rs"
-crate-type = ["rlib", "staticlib"]

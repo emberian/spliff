@@ -21,10 +21,10 @@ class RotationTest(unittest.TestCase):
 
     def test_adjoint(self):
         rng = np.random.default_rng(1)
-        keys = rng.integers(br.Q, size=(4, 32))
+        keys = rng.integers(br.Q, size=(4, mx.D))
         r = mx.a_s(rng.integers(mx.P, size=3))
         powers = [mx.ONE]
-        for _ in range(32):
+        for _ in range(mx.D):
             powers.append(mx.s_mul(powers[-1], r))
         powers = np.asarray(powers, np.uint64)
         want = mx.ring_adj_f(keys, powers[:-1])
@@ -60,7 +60,7 @@ class RotationTest(unittest.TestCase):
         col = mx.eq_table([mx.ZERO]*6)
 
         def residual():
-            _, bias, linear = job.prepare(mx.Tape(), row, col)(None)
+            _, bias, linear = job.prepare(mx.Tape(), row, col)
             values = w.reshape(-1, br.WIDTH).astype(np.int64) @ linear.basis.T
             lhs = mx.int_dot_f(values.ravel(), linear.weights.reshape(-1, 3))
             return mx.s_sub(mx.a_s(lhs), bias)

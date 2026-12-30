@@ -16,18 +16,19 @@ using U = uint64_t;
 using I = int64_t;
 using Wide = __uint128_t;
 using Signed = __int128_t;
-constexpr U p = (U(1) << 61) - 1;
-constexpr int D = 32;
+constexpr U p = (U(1)<<60)-399, low = (U(1)<<60)-1;
+constexpr int D = 64, rank = 20;
 inline U reduce(U v) {
-    U r = (v & p) + (v >> 61);
-    return r >= p ? r-p : r;
+    U r=(v&low)+399*(v>>60);
+    return r>=p?r-p:r;
 }
 inline U red(Wide v) {
-    return reduce((U(v)&p) + (U(v>>61)&p) + U(v>>122));
+    v=(U(v)&low)+399*(v>>60);
+    return reduce((U(v)&low)+399*U(v>>60));
 }
 inline U signred(Signed v) {
-    // Arithmetic shifts retain the sign of the high limb.
-    return reduce((U(v)&p) + (U(v>>61)&p) + p + I(v>>122));
+    U r=red(v<0?-Wide(v):Wide(v));
+    return v<0 && r?p-r:r;
 }
 struct F {
     U x,y,z;
@@ -35,7 +36,7 @@ struct F {
     F operator-(F b) const { return {reduce(x+p-b.x),reduce(y+p-b.y),reduce(z+p-b.z)}; }
     F operator*(F b) const {
         Wide a=x,c=y,d=z;
-        return {red(a*b.x+5*(c*b.z+d*b.y)), red(a*b.y+c*b.x+5*d*b.z), red(a*b.z+c*b.y+d*b.x)};
+        return {red(a*b.x+3*(c*b.z+d*b.y)), red(a*b.y+c*b.x+3*d*b.z), red(a*b.z+c*b.y+d*b.x)};
     }
     F scale(I k) const {
         return {signred(Signed(k)*x),signred(Signed(k)*y),signred(Signed(k)*z)};
@@ -77,13 +78,13 @@ extern "C" void eq(int bits,const F* point,F* out) {
     }
 }
 // Four cubic products before reduction. The largest accumulator
-// is below 4 * 11 * p^2 < 2^128, including the non-residue factor.
+// is below 4 * 7 * p^2 < 2^128, including the non-residue factor.
 struct Products {
     Wide x=0,y=0,z=0;
     void add(F a,F b) {
         Wide u=a.x,v=a.y,w=a.z;
-        x+=u*b.x+5*(v*b.z+w*b.y);
-        y+=u*b.y+v*b.x+5*w*b.z;
+        x+=u*b.x+3*(v*b.z+w*b.y);
+        y+=u*b.y+v*b.x+3*w*b.z;
         z+=u*b.z+v*b.y+w*b.x;
     }
     F result() const {return {red(x),red(y),red(z)};}
@@ -166,57 +167,9 @@ extern "C" void io(int lanes,int k,const uint8_t* records,const F* pw,
     for(auto v:partial) sum=sum+v;
     *out=sum;
 }
-// Contract the position axis first, then one small negacyclic convolution.
-// For a key each rank has a different polynomial. For a ring challenge the
-// polynomial is shared, so first collapse the rank weights against er.
-static F convolution(const F* a,const F* b,const F* v) {
-    F sum{};
-    for(int j=0;j<D;j++) {
-        F t{};
-        for(int i=0;i<=j;i++) t=t+a[j-i]*b[i];
-        for(int i=j+1;i<D;i++) t=t-a[D+j-i]*b[i];
-        sum=sum+t*v[j];
-    }
-    return sum;
-}
-extern "C" void ring(int n,int rank_bits,int col_bits,const I* c,const F* point,
-                     const F* v,F* out) {
-    int rank=1<<rank_bits;
-    F a[D]{}, w[D]{}, ek[D];
-    std::vector<F> er(rank),ej(1<<col_bits);
-    eq(5,point,ek);
-    eq(rank_bits,point+5,er.data());
-    eq(col_bits,point+5+rank_bits,ej.data());
-    idot(D,n,1,c,ej.data(),a); // transposed challenges
-    for(int r=0;r<rank;r++) for(int i=0;i<D;i++) w[i]=w[i]+er[r]*v[r*D+i];
-    *out=convolution(a,ek,w);
-}
-extern "C" void key_eval(int bits,const U* key,const F* point,const F* w,F* out) {
-    int n=1<<bits;
-    std::vector<F> ep(n);
-    F total{},ek[D],a[4][D]{};
-    eq(5,point,ek);
-    eq(bits,point+5,ep.data());
-    // Tile the coefficient axis so each 128-bit partial stays in a
-    // register across position blocks. Each tile has one writer.
-    for(int r=0;r<4;r++) {
-        for(int k=0;k<D;k+=4) {
-            for(int j=0;j<n;j+=32) {
-                Acc s[4]{};
-                for(int l=j;l<std::min(j+32,n);l++) {
-                    const U* v=key+(r*n+l)*D+k;
-                    for(int i=0;i<4;i++) s[i].add(ep[l],v[i]);
-                }
-                for(int i=0;i<4;i++) a[r][k+i]=a[r][k+i]+s[i].result();
-            }
-        }
-        total=total+convolution(a[r],ek,w+r*D);
-    }
-    *out=total;
-}
-// Terminal z is int32, so even 8192 terms need at most 106 bits.
+// One product per coefficient with at most 65536 + 10000 terms.
 extern "C" void image(int n,const U* key,const I* z,U* out) {
-    for(int r=0;r<4;r++){
+    for(int r=0;r<rank;r++){
         Signed s[2*D]{};
         for(int l=0;l<n;l++) for(int i=0;i<D;i++) {
             Signed a=z[l*D+i];
@@ -271,6 +224,41 @@ extern "C" void geometric(int rows,int n,const I* a,const F* powers,F* out) {
                 out[j*n+i]=c;
                 c=r*c-wrap.scale(row[n-i-1]);
             }
+        }
+    });
+}
+
+// Contiguous and broadcast products used in the host sumcheck and adjoints.
+extern "C" void pm60_mul(int n, int sa, int sb, const F* a, const F* b, F* out) {
+    parallel(n>=32768?n:1,[&](int lo,int hi){
+        if(n<32768) hi=n;
+        for(int i=lo;i<hi;i++) out[i]=a[i*sa]*b[i*sb];
+    });
+}
+extern "C" void pm60_mix(int n, int width, const F* a, const F* b, F* out) {
+    parallel(n,[&](int lo,int hi){
+        for(int i=lo;i<hi;i++) out[i]=inner(width,a+i*width,b+i*width);
+    });
+}
+
+// Contract public images and masked evaluations with the terminal ring challenges.
+// 4096 signed-byte polynomials times canonical residues fit signed 128 bits.
+extern "C" void pm60_fold(int n,int count,const I* c,const U* src,U* out) {
+    parallel(count*D,[&](int lo,int hi) {
+        for(int i=lo;i<hi;i++){
+            const int r=i/D,k=i%D;
+            U sum=0;
+            for(int j=0;j<n;j+=4096) {
+                Signed acc=0;
+                for(int l=j;l<std::min(j+4096,n);l++) {
+                    const I* v=c+l*D;
+                    const U* x=src+(l*count+r)*D;
+                    for(int d=0;d<=k;d++) acc+=Signed(x[d])*v[k-d];
+                    for(int d=k+1;d<D;d++) acc-=Signed(x[d])*v[D+k-d];
+                }
+                sum=reduce(sum+signred(acc));
+            }
+            out[i]=sum;
         }
     });
 }

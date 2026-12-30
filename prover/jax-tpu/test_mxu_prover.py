@@ -1,6 +1,6 @@
 """Checks for tpu_mxu_prover.py.
 
-Field arithmetic, weight tables against their closed-form extensions, the three circuit
+Field arithmetic, PM60 slots, CDT boundaries, Libra masks, the three circuit
 tapes against the bit-sliced generators and reference vectors, and small end-to-end
 proofs of both arms with corruption rejection. Needs `jax`; runs on the CPU backend.
 """
@@ -65,57 +65,158 @@ class FieldTest(unittest.TestCase):
         assert lhs == rhs
 
 
-class WeightTest(unittest.TestCase):
-    def test_tables_match_extensions_and_layer_sumcheck(self):
-        rng = np.random.default_rng(2)
-        rnd = lambda *sh: rng.integers(0, mx.P, size=sh + (3,), dtype=np.uint64)
-        pts = lambda n: [mx.a_s(x) for x in rnd(n)]
-        key = rng.integers(0, mx.P, size=(mx.RK, 8, mx.D), dtype=np.uint64)
-        ws = [
-            mx.WOuter([mx.WVec(rnd(4)), mx.WEq(pts(3)), mx.WVec(rnd(8))]),
-            mx.WRing(rng.integers(-8, 9, size=(5, mx.D)), rnd(mx.RK, mx.D)),
-            mx.WRing(rng.integers(-9000, 9000, size=(3, mx.D)), rnd(1, mx.D), 4),
-            mx.WKey(key, rnd(mx.RK, mx.D)),
-        ]
-        ws.append(mx.WSum([(pts(1)[0], ws[0]), (pts(1)[0], mx.WVec(rnd(1 << ws[0].bits)))]))
-        for w in ws:
-            pt = pts(w.bits)
-            assert w.mle(pt) == mx.mle(w.table(), pt), type(w).__name__
-        # mx.WKey table against the image map
-        w = rnd(mx.RK, mx.D)
-        x = rng.integers(-30000, 30000, size=(8, mx.D))
-        img = np.stack([mx.ring_mul_f(x, mx.f_lift(key[r]))[:, 0] for r in range(mx.RK)])       # [mx.RK, mx.D]
-        lhs = mx.a_s(mx.f_sum(mx.f_sum(mx.f_scale(w, img), 0), 0))
-        rhs = mx.a_s(mx.f_sum(mx.f_mul(mx.WKey(key, w).table(), mx.f_int(x.reshape(-1))), 0))
-        assert lhs == rhs
-        # layer mx.sumcheck with digit and Gram segments at mixed alignments
+class PM60Test(unittest.TestCase):
+    def test_eight_slots(self):
+        self.assertEqual((mx.P, mx.D, mx.IMG), (2**60-399, 64, 1280))
+        self.assertEqual(next(i for i in range(1, 129) if pow(mx.P, i, 128) == 1), 8)
+        roots = [pow(mx.ZETA16, i, mx.P) for i in range(1, 16, 2)]
+        self.assertEqual(len(set(roots)), 8)
+        rng = np.random.default_rng(8)
+        a = rng.integers(-127, 128, (1, 64))
+        b = rng.integers(mx.P, size=(1, 64), dtype=np.uint64)
+        y = mx.ring_mul_f(a, mx.f_lift(b))[:, 0]
+        for root in roots:
+            def slot(v):
+                return [sum(int(x)*root**i for i, x in enumerate(v[j::8])) % mx.P for j in range(8)]
+            x, z = slot(a[0]), slot(b[0])
+            product = [0]*8
+            for j in range(8):
+                for k in range(8):
+                    product[(j+k)%8] += x[j]*z[k]*(root if j+k >= 8 else 1)
+            self.assertEqual(slot(y), [v % mx.P for v in product])
+
+    def test_projection_and_fold_panels(self):
+        # A partial last rank panel and two distinct heights.
+        rng = np.random.default_rng(32)
+        key = mx.make_key(b"test-tiles", 4352)
+        data = rng.integers(-128, 128, (3, 4352), dtype=np.int8)
+        result = mx.images(key, data)
+        for i in range(3):
+            np.testing.assert_array_equal(result[i], mx.host_image(key, data[i]))
+        wp = rng.integers(2**32, size=(2, 8192, 2), dtype=np.uint32)
+        a = rng.integers(-127, 128, (64, 19), dtype=np.int8)
+        j = mx.bin1_matrix(bytes(32), 8192)
+        x = mx.planes_to_bits(wp).astype(np.int32)
+        np.testing.assert_array_equal(mx.k_bin1(mx.jnp.asarray(wp), mx.jnp.asarray(j)), j @ x)
+        np.testing.assert_array_equal(mx.k_fold(mx.jnp.asarray(wp), mx.jnp.asarray(a)), x @ a)
+        np.testing.assert_array_equal(mx.k_gram(mx.jnp.asarray(wp)),
+                                      x.reshape(-1, 64).T @ x.reshape(-1, 64))
+
+    def test_cdt_integer_boundaries(self):
+        from bisect import bisect_right
+        for sigma in (7, 1024):
+            law = mx.get_cdt(sigma)
+            self.assertEqual(law.cut[-1], 1 << 256)
+            self.assertEqual(sorted(law.cut), law.cut)
+            coins = [0, 2**256-1]
+            for idx in (0, 1, sigma, 6*sigma, 16*sigma):
+                coins.extend((law.cut[idx]-1, law.cut[idx]))
+            raw = b"".join(x.to_bytes(32, "little") for x in coins)
+            values = law.draw(len(coins), lambda n: raw if n == len(raw) else bytes(n))
+            np.testing.assert_array_equal(values, [bisect_right(law.cut, c) for c in coins])
+        zeros = np.zeros(128, np.int64)
+        self.assertTrue(mx.accept(zeros, zeros, bytes))
+        self.assertFalse(mx.accept(zeros, zeros, lambda n: b'\xff'*n))
+        self.assertFalse(mx.accept(zeros, zeros+(1 << 31), bytes))
+
+    def test_linear_and_cubic_masks(self):
+        # Fix masked messages and compare the running carry with a direct
+        # evaluation of the committed separable masks, including the pads.
+        rng = np.random.default_rng(9)
+        cfg = mx.Cfg("simon", "spliff", 32, 32, hb=12)
+        pk = mx.Keys(cfg)
         tape = mx.Tape()
-        g = rng.integers(0, 5000, size=(8, 8))
-        g = g + g.T
-        terms = [(pts(1)[0], rnd(8), rnd(8)), (pts(1)[0], rnd(8), rnd(8))]
-        xs = [rng.integers(-32000, 32000, size=64), rng.integers(-32000, 32000, size=16),
-              rng.integers(-100, 100, size=4)]
-        bases = [rnd(16), rnd(4), rnd(1)]
-        digs = [mx.dig_vec(4, 16), mx.coord_dig_vec(1, 16), mx.dig_vec(4, 8)]
-        offs = [0, 256, 272]
-        gseg = mx.GramSeg(128, g, terms)
-        segs = [mx.DigitSeg(o, x, dg, b) for o, x, dg, b in zip(offs, xs, digs, bases)] + [gseg]
-        flat = np.zeros(512, dtype=np.int64)
-        qt = np.zeros((512, 3), dtype=np.uint64)
-        for o, x, dg, b in zip(offs, xs, digs, bases):
-            flat[o:o + x.size] = x
-            qt[o:o + x.size] = mx.WOuter([mx.WVec(dg), mx.WVec(b)]).table()
-        flat[128:256] = gseg.table()
-        for c, fi, fj in terms:
-            t = mx.WOuter([mx.WVec(fj), mx.WVec(fi), mx.WVec(mx.dig_vec(2, 16))]).table()
-            qt[128:256] = mx.f_add(qt[128:256], mx.f_mul(t, mx.s_arr(c)[None, :]))
-        claim = mx.a_s(mx.f_dot(mx.f_int(flat), qt))
-        point, final_claim, final = mx.sumcheck(tape, b"t", 9, claim, segs)
-        assert final[0] == mx.mle(mx.f_int(flat), point) and final[1] == mx.mle(qt, point)
-        assert mx.gram_weight_mle(terms, point[:7], 3) == mx.mle(qt[128:256], point[:7])
+        bank = mx.Libra(tape, cfg, pk, rng.bytes)
+        claims = [mx.ZERO]*2
+        for _ in range(cfg.rounds):
+            bank.step(claims, [[mx.ZERO]*2, [mx.ZERO]*3])
+        self.assertNotEqual(claims[0], mx.ZERO)
+        self.assertEqual(bank.open()[0], claims)
         vt = mx.Tape(bytes(tape.buf))
-        p2, c2, _ = mx.sumcheck(vt, b"t", 9, claim, None)
-        assert p2 == point and c2 == final_claim
+        bank = mx.Libra(vt, cfg, pk, None)
+        replay = [mx.ZERO]*2
+        for _ in range(cfg.rounds):
+            bank.step(replay, None)
+        self.assertEqual(bank.open()[0], replay)
+        vt.end()
+
+    def test_endpoint_pads(self):
+        rng = np.random.default_rng(84)
+        e = mx.eq_table([mx.a_s(r) for r in rng.integers(mx.P, size=(5, 3))])
+        q, s, l, r = mx.eval_weights(e, mx.s_int(2), mx.s_int(3))
+        x = rng.integers(0, 2, (len(e), mx.D))
+        a = mx.int_dot_f(x.T, e)
+        masks = mx.random_fields(rng.bytes, (2, mx.D))
+        rings = np.concatenate([x, mx.ring_digits(masks).reshape(-1, mx.D)])
+        got = mx.int_dot_f(rings.T, q.swapaxes(0, 1)).swapaxes(0, 1)
+        np.testing.assert_array_equal(got[0], mx.f_add(mx.times(a, s), mx.times(masks[0], l)))
+        np.testing.assert_array_equal(got[1], mx.f_add(mx.times(a, s), mx.times(masks[1], r)))
+
+
+class VerifierEquationsTest(unittest.TestCase):
+    """Evaluate the CPU verifier's polynomial on the cube with known columns."""
+    def test_residuals(self):
+        class Identity:
+            m0 = n0 = 1024
+            def prepare(self, tape, row, orig):
+                return mx.eq_table(row), mx.ZERO, None
+
+        c = mx.Cfg("identity", "spliff", 32, instances=32, hb=10, relation=Identity())
+        tape = mx.Tape()
+        alpha = mx.draw_alpha(tape, c.k, c.t)
+        seed = bytes(32)
+        eq = mx.Equations(tape, c, None, seed, alpha)
+        j = mx.bin1_matrix(seed, c.h)
+        def residual(wire=1, cone=1, gram=1, change=""):
+            w = np.zeros((c.k, c.h), np.int64)
+            w[0, 0] = wire
+            v = w.copy()
+            v[0, 0] = cone
+            g = np.zeros((c.k, c.k), np.int64)
+            g[0, 0] = gram
+            if change == "skew":
+                g[0, 1] = 1
+            if change == "offdiag":
+                g[0, 1] = g[1, 0] = 1
+            y = w @ j.T
+            if change == "projection":
+                y[1, 1] += 1
+            sy = mx.no_wrap_slack(c.ybound, (y*y).sum(1))
+            sz = mx.no_wrap_slack(c.zbound, ((w.T @ alpha)**2).sum(0))
+            if change == "Y slack":
+                sy[1] ^= 1
+            if change == "Z slack":
+                sz[1] ^= 1
+            x = dict(W=w, V=v, Y=mx.y_digits(c, y),
+                     G=mx.flat_columns(mx.bit_planes(g, c.gbits), c.sizes["G"], c.h),
+                     S=mx.flat_columns(np.r_[sy, sz], c.sizes["S"], c.h))
+            acc = mx.ZERO
+            for row in range(c.r):
+                at = {k: mx.f_int(z.reshape(-1, c.r, mx.D)[:, row]) for k, z in x.items()}
+                e = mx.f_int(np.arange(c.r) == row)
+                value = eq.products(left=at, right=at, e=e).value()
+                acc = mx.s_add(acc, value)
+            return mx.s_sub(acc, eq.target)
+
+        self.assertEqual(residual(), mx.ZERO)
+        for change in ("Y slack", "Z slack", "projection", "skew", "offdiag"):
+            self.assertNotEqual(residual(change=change), mx.ZERO, change)
+        self.assertNotEqual(residual(wire=0), mx.ZERO)  # affine tie
+        # V7 is exactly true for V=(2,0,...) and G00=4. The V6 term
+        # alone contributes (2-4)*alpha[0] dot l, independent of bitness.
+        self.assertEqual(residual(2, 2, 4), mx.s_mul(mx.s_int(-2), mx.a_s(eq.v6[0])))
+
+    def test_fold_includes_blinds(self):
+        rng = np.random.default_rng(72)
+        key = mx.make_key(b"blind-fold", 128+mx.IMG)
+        x = rng.integers(-16, 17, size=(3, 128+2*mx.IMG))
+        alpha = np.array([127, -112, 9])
+        def image(a):
+            return mx.fp_add(mx.host_image(key, a[:-mx.IMG]), mx.fp_from_int(a[-mx.IMG:]))
+        folded = mx.int_dot_f(alpha, mx.f_lift(np.stack([image(row) for row in x])))[:, 0]
+        np.testing.assert_array_equal(folded, image(alpha @ x))
+        x[1, -1] += 1
+        self.assertFalse(np.array_equal(folded, image(alpha @ x)))
 
 
 class CircuitTest(unittest.TestCase):
@@ -191,21 +292,20 @@ class CircuitTest(unittest.TestCase):
 
 
 class ProofTest(unittest.TestCase):
-    """Small parameters: K = 32 columns, blocks of 4,096 rows, short tail layers."""
-
-    @classmethod
-    def setUpClass(cls):
-        mx.choose_field_device(lambda line: None)       # compiled field tables, checked against NumPy
-
-    @classmethod
-    def tearDownClass(cls):
-        mx.FIELD["dev"] = mx.FIELD["cpu"] = None
+    """Small K and block height, full PM60 rank and response checks."""
 
     def run_case(self, work, arm, k, instances):
-        cfg = mx.Cfg(work, arm, k, instances, hb=12, heights=(4096, 1024, 512), limit=10 ** 7)
+        cfg = mx.Cfg(work, arm, k, instances, hb=12)
         keys = mx.Keys(cfg, device=True)
         proof, records, _, _ = mx.prove(cfg, keys, mx.Prover(cfg, keys), mx.jax.random.PRNGKey(5))
         public = records.tobytes()
+        self.assertEqual(cfg.proof_bytes, len(proof))
+        self.assertEqual(cfg.t, 19 if arm == "spliff" else 0)
+        if work == "simon":
+            second, same, _, _ = mx.prove(cfg, keys, mx.Prover(cfg, keys), mx.jax.random.PRNGKey(5))
+            self.assertEqual(public, same.tobytes())
+            self.assertNotEqual(second[:mx.IMG*8], proof[:mx.IMG*8])
+            self.assertTrue(mx.verify(cfg, keys, public, second))
         vkeys = mx.Keys(cfg)
         self.assertTrue(mx.verify(cfg, vkeys, public, proof))
         rng = np.random.default_rng(11)
@@ -218,11 +318,11 @@ class ProofTest(unittest.TestCase):
         bad[100] ^= 2
         with self.assertRaises(mx.Reject):
             mx.verify(cfg, vkeys, bytes(bad), proof)
-        for other in (proof[:-1], proof + b"\0"):
+        for other in (proof[:-1], proof + b"\0", mx.P.to_bytes(8, "little")+proof[8:],
+                      proof[:-8]+(1 << 63).to_bytes(8, "little")):
             with self.assertRaises(mx.Reject):
                 mx.verify(cfg, vkeys, public, other)
-        other = mx.Cfg(work, "fastbool" if arm == "spliff" else "spliff", k, instances, hb=12,
-                       heights=(4096, 1024, 512), limit=10 ** 7)
+        other = mx.Cfg(work, "fastbool" if arm == "spliff" else "spliff", k, instances, hb=12)
         with self.assertRaises(mx.Reject):
             mx.verify(other, mx.Keys(other), public, proof)
 

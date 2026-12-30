@@ -1,10 +1,23 @@
 # Proving a TFHE blind rotation
 
-[`blind_rotation.py`](blind_rotation.py) runs 64 chained CMUX steps on two-component GLWE ciphertexts at N = 1,024 or 2,048. It uses the [MXU prover](../../prover/jax-tpu/README.md) with the FastBool opening. The proof checks evaluation of a supplied public key. It makes no claim that a key encrypts well-formed control bits. The modulus, noise, reproducible fixtures and proof system are experimental. The proof provides no zero-knowledge guarantee.
+[`blind_rotation.py`](blind_rotation.py) proves 64 chained CMUX operations on
+two-component GLWE ciphertexts at N = 1,024 or 2,048. The default is
+**PM60 positive-cone Gram folding**. Use `--arm both` to run FastBool on
+the same public statement and witness. Each proof gets fresh independent
+commitment blinds, sumcheck masks, endpoint pads and Gaussian randomness.
+
+The statement concerns evaluation under the supplied public GGSW keys.
+It does not establish that those keys encrypt well-formed control bits.
+The fixtures are deterministic and the TFHE parameters are experimental.
+The [MXU prover](../../prover/jax-tpu/README.md) documents the masking
+mechanisms and arithmetic checks. This composition has no end-to-end
+HVZK or 135-bit post-quantum certificate.
 
 ## Reproduce
 
-Use Python with NumPy and JAX for proving. The verifier needs NumPy. The optional CPU build also needs C++17, OpenSSL and pkg-config. Run from the repository root. Keep generated witnesses and proofs in a separate output directory.
+Run from the repository root with Python, NumPy and JAX. Verification
+only needs NumPy. The optional host library uses C++17, OpenSSL and
+pkg-config. Keep the output directory private.
 
 ```sh
 make -C prover/jax-tpu
@@ -13,36 +26,90 @@ out=$(mktemp -d)
 python3 -B "$app/test_blind_rotation.py"
 for n in 1024 2048; do
     stem="$out/$n/rotation"
-    python3 -B "$app/blind_rotation.py" prove "$out/$n" --n "$n"
-    python3 -B "$app/blind_rotation.py" verify "$stem.public" "$stem.proof"
-    python3 -B scripts/test_proof_tampering.py --tamper-public \
-        --public "$stem.public" --proof "$stem.proof" -- \
-        python3 -B "$app/blind_rotation.py" verify '{public}' '{proof}'
+    python3 -B "$app/blind_rotation.py" prove "$out/$n" --n "$n" --arm both --trials 3
+    for arm in spliff fastbool; do
+        proof="$stem.proof"
+        if [ "$arm" = fastbool ]; then proof="$stem.fastbool.proof"; fi
+        python3 -B "$app/blind_rotation.py" verify --arm "$arm" "$stem.public" "$proof"
+        python3 -B scripts/test_proof_tampering.py --tamper-public \
+            --public "$stem.public" --proof "$proof" -- \
+            python3 -B "$app/blind_rotation.py" verify --arm "$arm" '{public}' '{proof}'
+    done
 done
 ```
 
-Each run writes four files. Only the public statement and proof are inputs to standalone verification.
+Omit `--trials` to generate just one proof per requested arm. The
+standalone command needs only the public file and the selected proof.
 
 | File | Contents |
 |---|---|
-| `rotation.cone` | A binary CONE1 program per coefficient index. Its 16,384 rows cover 64 steps and two components. Its 2,048 output bits encode the offset-binary gadget digits. |
-| `rotation.witness` | Private input and carry bits in CONE1 order per coefficient, packed low bit first. The prover reads them back and evaluates the rows. |
-| `rotation.public` | Magic `CMUX64v1`, N, initial GLWE, 64 masks, 64 GGSW keys and final GLWE. All numbers are little-endian unsigned 32-bit words. The keys have shape (64, 8, 2, N). Every coefficient and mask must be below Q. |
-| `rotation.proof` | The sumchecks, committed evaluations, terminal images and masked response. The verifier reconstructs the fixed circuit and binds its bytes and the complete public statement to the transcript. |
+| `rotation.cone` | CONE1 program per coefficient index, with 16,384 rows and 2,048 output bits. |
+| `rotation.witness` | Private inputs and carries in CONE1 order, packed low bit first. The prover reads them back and evaluates the rows. |
+| `rotation.public` | Magic `CMUX64v1`, N, initial GLWE, 64 masks, 64 GGSW keys of shape (64, 8, 2, N) and final GLWE. Integers are little-endian unsigned 32-bit words. Coefficients and masks must be below Q. |
+| `rotation.proof` | SPLIFF commitments, masked sumchecks and openings. |
+| `rotation.fastbool.proof` | Separate FastBool proof, generated for `--arm fastbool` or `--arm both`. |
 
 ## What the proof checks
 
-Set Q = 2²⁰ and round each public mask to a rotation exponent with step Q/(2N), ties upward. For each step the prover computes the following equations over the negacyclic ring.
+Set Q = 2²⁰ and round each public mask to a rotation exponent with step
+Q/(2N), ties upward. Each step uses the negacyclic ring.
 
-1. Decompose the signed rotation difference as `rot(x) − x = d + Q t`, with `0 ≤ d < Q` and `−2 ≤ t ≤ 1`.
-2. Add `0x88888` to d modulo Q. Carry2 gates on bits 3 through 19 implement the rounding and radix-16 centering. Discard the low nibble and subtract eight from each remaining nibble. This yields four signed digits per component.
-3. Check `y + Q h = x + M digits`. The external product sums eight negacyclic products for each output component. The 19-bit signed quotient covers the maximum magnitude at both degrees. The next step reads y as x. The last y must equal the public output.
+1. Decompose `rot(x) − x = d + Q t`, with `0 ≤ d < Q` and `−2 ≤ t ≤ 1`.
+2. Add `0x88888` to d modulo Q. Carry2 gates on bits 3 through 19 implement
+   rounding and radix-16 centering. Discard the low nibble and subtract
+   eight from each remaining nibble to get four signed digits per component.
+3. Require `y + Q h = x + M digits`. The external product sums eight
+   negacyclic products per output component. A signed 19-bit quotient
+   covers the maximum at both degrees. The next step reads y as x. The last
+   y must equal the public output.
 
-The coefficient-local Boolean rows live in CONE1. The public affine equations couple different coefficients and steps and live in `Rotation.opening`. Those equations are essential to the statement. The witness generator uses two exact NTTs and CRT reconstruction. The only sequential dependence across the 64 CMUX steps is the accumulator.
+The verifier binds the fixed CONE1 bytes and full public statement. It
+checks bitness of both the committed witness W and the virtual rows V.
+SPLIFF commits the Bin1 projections and symmetric Gram entries before
+drawing the 64 × 19 fold. The folded checks include the linear column-sum
+identity, the quadratic Gram identity and per-block norms.
 
-The verifier samples a polynomial point r and independent step and component weights after commitment. It pulls the public GGSW map back onto the digit wires. For one public polynomial a, the transpose starts at a(r) and advances by `c[j+1] = r c[j] − (1 + r^N) a[N−1−j]`. This costs linear work in the public key length. It needs no intermediate ciphertexts, decomposition or external products on the verifier. Seven factored weights batch the step equations into the same opening as the Boolean rows and Bin1 projection. The two sumcheck contributions share a single authenticated witness evaluation.
+The GGSW map changes at every step. A single folded witness cannot
+represent that dependence. `Rotation.opening` pulls each public map back
+onto its own step column at a random polynomial point r. For a polynomial
+a the transpose starts at a(r) and advances by
+`c[j+1] = r c[j] − (1 + r^N) a[N−1−j]`. Seven factored weights batch the
+step equations into the authenticated opening of the original W columns.
+The verifier works linearly in the public key length and needs no
+intermediate ciphertexts or forward CMUX execution.
 
-The implementation inherits the MXU prototype’s limits on extraction, integer lifting and hidden ranges. It does not prove a security level for TFHE or the combined system.
+## Paired CPU run
+
+The run used a Ryzen AI 9 HX PRO 370, Python 3.13.18, JAX 0.12.2 with the
+CPU backend, NumPy 2.6.0 and the compiled verifier. The process was pinned
+to two physical cores with one hardware thread per core. Each size had
+one warm-up per arm and three paired warm trials with alternating order.
+The benchmark includes packing the witness, proving and serializing in
+memory. Fixture construction, NTT evaluation, CONE1 reload and file output
+are outside the prover interval. Verification includes rereading both files
+and rebuilding the public relation in the same process.
+
+The table retains warm samples with idle sibling threads and less than
+1% additional busy time on the selected CPUs. Additional time was estimated
+from Linux CPU counters minus process CPU seconds, rounded down to zero
+when the counters disagreed. Other cores were shared. The CLI prints all
+trials, so its unfiltered median may differ. There are too few isolated
+samples to establish a speed winner.
+
+| N | Arm | Retained trials | Prove (s) | Verify (s) | Proof bytes |
+|---:|---|---|---|---|---:|
+| 1,024 | SPLIFF | 2, 3 | 25.820, 26.131 | 0.613, 0.656 | 28,834,032 |
+| 1,024 | FastBool | 1 | 24.871 | 0.616 | 28,754,160 |
+| 2,048 | SPLIFF | 1 | 49.338 | 1.221 | 56,762,608 |
+| 2,048 | FastBool | 1 | 48.075 | 1.094 | 56,682,736 |
+
+The paired processes reached about 1.6 and 2.7 GiB resident memory.
+These runs predate a change to int32 accumulation of the binary Gram
+matrix and the removal of a redundant modular reduction. The final
+standalone verifier accepts all four files. The tampering suite rejected
+33 mutations per file, including public data, framing and single- and
+multi-bit proof changes. The NumPy-only verifier also accepted the
+1,024-degree SPLIFF proof.
 
 ## Small reference model
 
@@ -58,7 +125,7 @@ PYTHONDONTWRITEBYTECODE=1 python3 costs.py
 ```
 
 - [`vfhe_cone_proto.py`](vfhe_cone_proto.py) runs 64 chained `CMUX` steps, the fold checks V1–V7, the step relations, and negative controls. The controls cover eleven verifier faults including blind range and blind opening, six witness faults, three re-proved body faults, and seven lookup faults. They also include all 16 lookup addresses, 864 local lookup flips, all 2^20 rounding inputs, 4,096 carry cases and C127 GEMM faults. `--sweep` injects a body fault at every step.
-- [`costs.py`](costs.py) extrapolates Gram cost for several schedules. The M2 column scales one isolated 3.26 ms Metal Gram measurement linearly ([paper §6](../../paper/sections/06_hardware.tex)). The H100 and v6e columns are roofline models with assumed efficiencies; no H100 or TPU run backs them. The T4 lines scale [`prover/jax-tpu/t4_jax_results.json`](../../prover/jax-tpu/t4_jax_results.json) linearly.
+- [`costs.py`](costs.py) extrapolates Gram cost for several schedules. The M2 column scales one isolated 3.26 ms Metal Gram measurement linearly ([paper §7](../../paper/sections/07_evaluation.tex)). The H100 and v6e columns are roofline models with assumed efficiencies; no H100 or TPU run backs them. The T4 lines scale [`prover/jax-tpu/t4_jax_results.json`](../../prover/jax-tpu/t4_jax_results.json) linearly.
 
 ### Reference commitments
 
