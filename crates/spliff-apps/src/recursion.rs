@@ -30,7 +30,10 @@ use spliff_verify::{terminal, VerifierKey};
 use std::array::from_fn;
 use std::collections::HashMap;
 
+mod lattice;
 pub mod split;
+mod wire;
+use lattice::lattice;
 
 // A bit number identifies a value in the logical verification circuit.
 // The lowering below assigns the physical .srel wires independently.
@@ -97,6 +100,17 @@ impl Graph {
         for _ in 0..lanes {
             build(&mut k);
         }
+        // Even at 1024 columns, L1 * K * 127 is strictly below P60/2.
+        // Check the actual emitted coefficients, including all carry bits.
+        const L1: u64 = 1 << 42;
+        const _: () = assert!(L1 * 1024 * 127 < P60 / 2);
+        assert!(
+            k.spec
+                .constraints
+                .iter()
+                .all(|r| { r.coefficients().map(|(_, c)| c.unsigned_abs()).sum::<u64>() <= L1 }),
+            "{name} exceeds the folded row bound"
+        );
         self.stages.push(Stage {
             k,
             lanes,
@@ -119,19 +133,23 @@ impl Graph {
     }
 }
 
+// Pairwise coprime moduli for the exact product and projection checks.
+const MODULI: [i128; 23] = [
+    512, 27, 25, 49, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83,
+];
+
 // Internal witnesses are derived by this plan. Only the accompanying
-// SparseRows and one-hot ports count as constraints.
+// SparseRows and the cross-table links constrain the assignment.
 enum Eval {
-    Square(u32, Bits),
-    Rem(u32, Form),
+    Rem(u32, usize, Form, i128),
     Product(u32, u32, u32),
+    Quotient(u32, usize, Vec<(Bits, Bits)>),
     Divide(u32, usize, Form, i128),
 }
 struct Kernel {
     spec: TableSpec,
     inputs: Bits,
     eval: Vec<Eval>,
-    squares: Vec<OneHotChunkSpec>,
 }
 impl Kernel {
     fn new(name: &str) -> Self {
@@ -139,7 +157,6 @@ impl Kernel {
             spec: table(name, 0),
             inputs: vec![],
             eval: vec![],
-            squares: vec![],
         }
     }
     fn allocate(&mut self, n: usize) -> Bits {
@@ -198,19 +215,40 @@ impl Kernel {
         self.zero(e);
         sum
     }
-    fn mul_karatsuba(&mut self, e: &mut Form, a: &[u32], b: &[u32], weight: i128) {
-        if a.len() <= 17 && b.len() <= 17 {
-            self.product(e, a, b, weight, false, false);
-            return;
+    // Prove sum(a_i b_i) = P60*q + y over Z, with at most 8 terms.
+    // Both sides are in [0,2^124), including arbitrary 60-bit inputs
+    // and a malicious 64-bit quotient. The coprime moduli below have
+    // product > 2^124. The two reductions and the dot product in each
+    // modulus need only small weighted equations, with no carry chain.
+    fn dot60(&mut self, a: &[Bits], b: &[Bits], y: &[u32]) {
+        assert!(matches!(a.len(), 1 | 8) && a.len() == b.len() && y.len() == 60);
+        assert!(a.iter().chain(b).all(|v| v.len() == 60));
+        let n = if a.len() == 1 { 61 } else { 64 };
+        let q = self.hint(n);
+        let terms: Vec<_> = a.iter().cloned().zip(b.iter().cloned()).collect();
+        self.eval.push(Eval::Quotient(q[0], n, terms));
+        for m in MODULI {
+            let mut e = vec![];
+            for (x, z) in a.iter().zip(b) {
+                if m == 512 {
+                    for (i, &bit) in x[..9].iter().enumerate() {
+                        for (j, &other) in z[..9 - i].iter().enumerate() {
+                            e.push((self.and(bit, other), 1 << (i + j)));
+                        }
+                    }
+                } else {
+                    let [u, v] = [x, z].map(|w| {
+                        let mut f = vec![];
+                        unsigned(&mut f, w, 1);
+                        self.small_value(f, m)
+                    });
+                    self.product(&mut e, &u, &v, 1, false, false);
+                }
+            }
+            unsigned(&mut e, &q, -(i128::from(P60) % m));
+            unsigned(&mut e, y, -1);
+            self.small_zero(e, m);
         }
-        let m = a.len().min(b.len()) / 2;
-        let (a_lo, a_hi) = a.split_at(m);
-        let (b_lo, b_hi) = b.split_at(m);
-        let sa = self.add_unsigned(a_lo, a_hi);
-        let sb = self.add_unsigned(b_lo, b_hi);
-        self.mul_karatsuba(e, a_lo, b_lo, weight - (weight << m));
-        self.mul_karatsuba(e, a_hi, b_hi, (weight << (2 * m)) - (weight << m));
-        self.mul_karatsuba(e, &sa, &sb, weight << m);
     }
     fn equal(&mut self, a: &[u32], b: &[u32]) {
         assert_eq!(a.len(), b.len());
@@ -218,22 +256,29 @@ impl Kernel {
             linear(&mut self.spec, [(x, 1), (y, -1)]);
         }
     }
-    fn residue(&mut self, e: Form) {
+    fn residue(&mut self, mut e: Form) {
+        // Center the weights *after* shifting by the bit position. In a
+        // fixed-key dot product this bounds the quotient by the number
+        // of terms, independent of the original integer product width.
+        for (_, c) in &mut e {
+            if c.unsigned_abs() > (P60 / 2) as u128 {
+                *c = i128::from(codec::centered(signed60(*c)));
+            }
+        }
         let magnitude = e.iter().map(|(_, k)| k.unsigned_abs()).sum::<u128>();
         assert!(magnitude <= i128::MAX as u128);
         let qbits = (magnitude / P60 as u128).max(1).ilog2() + 2;
         let q = self.divide(e.clone(), P60.into(), qbits as usize);
-        let mut e = e;
         signed(&mut e, &q, 399);
         signed(&mut e, &q, -(1 << 60));
         self.zero(e);
     }
 
-    // Split an exact integer equality in radix 2^15. The carry has
+    // Split an exact integer equality in radix 2^23. The carry has
     // enough signed bits for even an all-ones selection of either sign.
     // Byte digits keep every coefficient within the weighted-row format.
     fn zero(&mut self, e: Form) {
-        const B: usize = 15;
+        const B: usize = 23;
         let mut digits: Vec<Form> = vec![vec![]; 9];
         for (w, k) in e {
             let sign = k.signum();
@@ -257,13 +302,13 @@ impl Kernel {
             if f.len() > 60000 {
                 let mut parts = vec![];
                 for part in f.chunks(48000) {
-                    let sum = self.divide(part.to_vec(), 1, 33);
+                    let sum = self.divide(part.to_vec(), 1, 40);
                     let mut check = part.to_vec();
                     signed(&mut check, &sum, -1);
                     self.spec
                         .constraints
                         .push(SparseRow::weighted(check.into_iter().map(|(w, k)| {
-                            let j = k.trailing_zeros();
+                            let j = k.trailing_zeros().min(34);
                             (w, (k >> j).try_into().unwrap(), j as u8)
                         })));
                     signed(&mut parts, &sum, 1);
@@ -416,21 +461,20 @@ impl Stage {
             }
             for op in &self.k.eval {
                 match op {
-                    Eval::Square(w, v) => {
-                        let x = v
-                            .iter()
-                            .enumerate()
-                            .map(|(j, &x)| (bits[x as usize] as usize) << j)
-                            .sum::<usize>();
-                        let dst = &mut bits[*w as usize..*w as usize + 256];
-                        dst.fill(0);
-                        dst[x] = 1;
-                    }
-                    Eval::Rem(w, f) => {
+                    Eval::Rem(w, n, f, m) => {
                         let sum = f
                             .iter()
                             .fold(0i128, |s, &(v, k)| s + bits[v as usize] as i128 * k);
-                        write_bits(&mut bits, *w, 60, sum.rem_euclid(P60 as i128));
+                        write_bits(&mut bits, *w, *n, sum.rem_euclid(*m));
+                    }
+                    Eval::Quotient(w, n, operands) => {
+                        let word = |b: &Bits| {
+                            b.iter()
+                                .rev()
+                                .fold(0i128, |v, &i| 2 * v + i128::from(bits[i as usize]))
+                        };
+                        let total: i128 = operands.iter().map(|(a, b)| word(a) * word(b)).sum();
+                        write_bits(&mut bits, *w, *n, total / i128::from(P60));
                     }
                     Eval::Product(w, a, b) => {
                         bits[*w as usize] = bits[*a as usize] & bits[*b as usize]
@@ -451,7 +495,6 @@ impl Stage {
             }
         }
         let inputs = self.k.inputs;
-        let squares = self.k.squares;
         let id = if rows == 0 {
             let id = w.srel.tables.len() as u16;
             w.srel.tables.push(self.k.spec);
@@ -459,16 +502,6 @@ impl Stage {
         } else {
             w.push(self.k.spec, Hints { rows, words })
         };
-        for c in squares {
-            w.srel.shout_roms.push(spliff_core::ShoutRomSpec {
-                name: "square".into(),
-                log_entries: 8,
-                value_cols: vec![(0..256).map(|x| x * x).collect()],
-                reader_table: id,
-                addr_chunks: vec![c],
-                virtual_out_id: w.srel.shout_roms.len() as u16,
-            });
-        }
         EmittedStage {
             id,
             count,
@@ -683,6 +716,12 @@ fn lower(
         bindings,
     });
     w.statement = statement;
+    #[cfg(test)]
+    if matches!(assignments, Assignments::Private(_))
+        && std::env::var_os("SPLIFF_RECURSION_PROFILE").is_some()
+    {
+        tests::profile_stages(&w, &emitted);
+    }
     Ok(w)
 }
 
@@ -731,9 +770,11 @@ fn blake_kernel(k: &mut Kernel, t: &TableSpec, xof: bool) {
     k.spec
         .constraints
         .extend(t.constraints.iter().map(|r| r.map_wires(remap)));
-    let out = k.input(if xof { 512 } else { 256 });
-    k.equal(&out[..256], &(2..258).map(remap).collect::<Bits>());
+    // Export the compact schedule's feed-forward wires directly. Only
+    // the extra half of an XOF block needs a separate set of hints.
+    k.inputs.extend((2..258).map(remap));
     if xof {
+        let out = k.input(256);
         let end = t.constraints.len() - 136;
         for i in 0..256 {
             let row = &t.constraints[end - 512 + 2 * (i ^ 128) + 1];
@@ -748,7 +789,7 @@ fn blake_kernel(k: &mut Kernel, t: &TableSpec, xof: bool) {
                 .map(|&(x, c)| (remap(x), c))
                 .collect();
             let cv = remap(258 + i as u32);
-            let z = out[256 + i];
+            let z = out[i];
             // v[8+i] = cv XOR z
             let p = k.and(cv, z);
             f.extend([(cv, -1), (z, -1), (p, 2)]);
@@ -771,8 +812,8 @@ fn hash_table() -> Result<TableSpec> {
 impl Hashes {
     fn new(g: &mut Graph, t: &TableSpec) -> Self {
         Self {
-            full: g.stage("blake3", 16, |k| blake_kernel(k, t, false)),
-            xof: g.stage("blake3-xof", 2, |k| blake_kernel(k, t, true)),
+            full: g.stage("blake3", 1, |k| blake_kernel(k, t, false)),
+            xof: g.stage("blake3-xof", 1, |k| blake_kernel(k, t, true)),
         }
     }
     fn compress(
@@ -909,7 +950,7 @@ fn scalar(x: u64) -> Ext {
 impl Kernel {
     fn reduced(&mut self, mut e: Form) -> Bits {
         let x = self.hint(60);
-        self.eval.push(Eval::Rem(x[0], e.clone()));
+        self.eval.push(Eval::Rem(x[0], 60, e.clone(), P60.into()));
         unsigned(&mut e, &x, -1);
         self.residue(e);
         x
@@ -945,12 +986,12 @@ impl Kernel {
     // Evaluate zero-padded inputs at all 16 roots. The degree-14 product
     // must be interpolated *before* reduction by X^8 - twist. Evaluating
     // the already reduced y at the cyclic roots would lose the wrap term.
-    fn slot_mul_twisted(&mut self, twist: u64) {
+    fn spectrum(&mut self) {
         let a = self.ext();
         let b = self.ext();
-        let y = self.ext();
         let roots: [u64; 16] = from_fn(|j| pow60(ZETA16, j as u64));
-        let products: [Bits; 16] = from_fn(|k| {
+        let product: [Bits; 16] = from_fn(|_| self.input(60));
+        for (k, y) in product.iter().enumerate() {
             let [u, v] = [&a, &b].map(|input| {
                 let mut e = vec![];
                 for (j, x) in input.iter().enumerate() {
@@ -958,10 +999,14 @@ impl Kernel {
                 }
                 self.reduced(e)
             });
-            let mut e = vec![];
-            self.mul_karatsuba(&mut e, &u, &v, 1);
-            self.reduced(e)
-        });
+            self.dot60(&[u], &[v], y);
+        }
+    }
+
+    fn interpolate(&mut self, twist: u64) {
+        let products: [Bits; 16] = from_fn(|_| self.input(60));
+        let y = self.ext();
+        let roots: [u64; 16] = from_fn(|j| pow60(ZETA16, j as u64));
         // 16 y_j = sum_k zeta^(-kj) (1 + (-1)^k twist) P_k.
         // Centering each fixed weight bounds the sum by 16*2^119.
         for (j, output) in y.iter().enumerate() {
@@ -981,8 +1026,8 @@ impl Kernel {
     }
 }
 struct Arithmetic {
-    mul: usize,
-    mul_twisted: [usize; 8],
+    schoolbook: Option<usize>,
+    mul_twisted: SlotStages,
     dot: usize,
     add: usize,
     half: usize,
@@ -995,19 +1040,13 @@ impl Arithmetic {
             k.canonical(&w);
         });
         let mul_twisted = slot_mul_stages(g);
-        let mul = match g.product {
-            SlotProduct::Ntt16 => mul_twisted[0],
-            SlotProduct::Schoolbook => g.stage("slot8", 1, Kernel::slot_mul),
-        };
-        let dot = g.stage("projection", 4, |k| {
+        let schoolbook = matches!(g.product, SlotProduct::Schoolbook)
+            .then(|| g.stage("slot8", 1, Kernel::slot_mul));
+        let dot = g.stage("projection", 1, |k| {
             let a = k.ext();
             let b = k.ext();
-            let mut f = vec![];
-            for (x, y) in a.iter().zip(b) {
-                k.mul_karatsuba(&mut f, x, &y, 1);
-            }
-            unsigned(&mut f, &k.input(60), -1);
-            k.residue(f);
+            let y = k.input(60);
+            k.dot60(&a, &b, &y);
         });
         let add = g.stage("field-add", 32, |k| {
             let mut f = vec![];
@@ -1023,7 +1062,7 @@ impl Arithmetic {
             k.residue(f);
         });
         Self {
-            mul,
+            schoolbook,
             mul_twisted,
             dot,
             add,
@@ -1040,10 +1079,20 @@ impl Arithmetic {
         b
     }
     fn mul(&self, g: &mut Graph, a: &Ext, b: &Ext) -> Ext {
-        let v = Self::value(g, a).mul(Self::value(g, b));
-        let out = v.0.map(|x| g.bits(x, 60));
-        g.call(self.mul, [a.concat(), b.concat(), out.concat()].concat());
-        out
+        if a == &scalar(1) {
+            return b.clone();
+        }
+        if b == &scalar(1) {
+            return a.clone();
+        }
+        if let Some(stage) = self.schoolbook {
+            let v = Self::value(g, a).mul(Self::value(g, b));
+            let out = v.0.map(|x| g.bits(x, 60));
+            g.call(stage, [a.concat(), b.concat(), out.concat()].concat());
+            out
+        } else {
+            call_slot_mul(g, &self.mul_twisted, 0, a, b)
+        }
     }
     fn dot(&self, g: &mut Graph, a: &Ext, b: &Ext) -> Bits {
         let v = Self::value(g, a)
@@ -1215,42 +1264,36 @@ fn linear_rows(
 }
 
 impl Kernel {
-    fn square(&mut self, e: &mut Form, x: &[u32]) {
-        // The address indicators are the linear port. Use the same
-        // indicators directly in the norm, so no virtual read can be
-        // supplied independently of the byte.
-        for (i, b) in x.chunks_exact(8).enumerate() {
-            let addr = self.hint(256);
-            let c = OneHotChunkSpec {
-                base_wire: addr[0],
-                log_width: 8,
-            };
-            self.spec.onehot_chunks.push(c);
-            self.squares.push(c);
-            self.eval.push(Eval::Square(addr[0], b.to_vec()));
-            let mut f = vec![];
-            unsigned(&mut f, b, -1);
-            for (j, &w) in addr.iter().enumerate() {
-                let v = if i == 3 {
-                    i128::from(j as i8)
-                } else {
-                    j as i128
-                };
-                f.push((w, j as i128));
-                e.push((w, v * v << (16 * i)));
+    // Square a two's complement word. The diagonal is linear because
+    // bits are idempotent. Above eight bits use (l+h)^2-l^2-h^2 for
+    // the cross term, with a signed extra bit when h is signed.
+    fn square(&mut self, e: &mut Form, x: &[u32], weight: i128, twos: bool) {
+        if x.len() <= 9 {
+            for (j, &b) in x.iter().enumerate() {
+                e.push((b, weight << (2 * j)));
+                let sign = if twos && j + 1 == x.len() { -1 } else { 1 };
+                for (i, &a) in x[..j].iter().enumerate() {
+                    e.push((self.and(a, b), (weight * sign) << (1 + i + j)));
+                }
             }
-            self.zero(f);
-            for j in 0..i {
-                self.product(
-                    e,
-                    b,
-                    &x[j * 8..j * 8 + 8],
-                    2 << (8 * (i + j)),
-                    i == 3,
-                    false,
-                );
-            }
+            return;
         }
+        let m = x.len() / 2;
+        let (l, h) = x.split_at(m);
+        let sum = if twos {
+            let mut f = vec![];
+            unsigned(&mut f, l, 1);
+            signed(&mut f, h, 1);
+            let v = self.divide(f.clone(), 1, h.len() + 2);
+            signed(&mut f, &v, -1);
+            self.zero(f);
+            v
+        } else {
+            self.add_unsigned(l, h)
+        };
+        self.square(e, l, weight - (weight << m), false);
+        self.square(e, h, (weight << (2 * m)) - (weight << m), twos);
+        self.square(e, &sum, weight << m, twos);
     }
     fn range(&mut self, v: &[u32], limit: i128) {
         for s in [-1, 1] {
@@ -1263,20 +1306,27 @@ impl Kernel {
 // In addition to the Rice bound, restrict z2 to 14 bins. This
 // sufficient condition leaves room for rounding and wrap in pack_hint.
 fn norm(g: &mut Graph, z: &[Bits], err: &[Bits], k: u32) {
+    const BLOCK: usize = 16;
     let id = g.stage("norm", 1, |t| {
         let mut e = vec![];
         unsigned(&mut e, &t.input(72), 1);
-        for _ in 0..64 {
+        let bound = t.input(6);
+        for _ in 0..BLOCK {
             let x = t.input(32);
-            let bound = t.input(32);
-            let mut d = vec![];
-            unsigned(&mut d, &bound, 1);
-            for s in [-1, 1] {
-                let mut v = d.clone();
-                signed(&mut v, &x, s);
-                t.nonnegative(v, 32);
-            }
-            t.square(&mut e, &x);
+            // x = hi * 2^k + lo. Both bounds are multiples of 2^k.
+            // 32*hi + popcount(lo) <= 32*B enforces the inclusive
+            // upper endpoint since the low part has fewer than 32 bits.
+            let (lo, hi) = x.split_at(k as usize);
+            let mut lower = vec![];
+            unsigned(&mut lower, &bound, 1);
+            signed(&mut lower, hi, 1);
+            t.nonnegative(lower, 7);
+            let mut upper = vec![];
+            unsigned(&mut upper, &bound, 32);
+            signed(&mut upper, hi, -32);
+            upper.extend(lo.iter().map(|&w| (w, -1)));
+            t.nonnegative(upper, 12);
+            t.square(&mut e, &x, 1, true);
         }
         unsigned(&mut e, &t.input(72), -1);
         t.zero(e);
@@ -1284,14 +1334,14 @@ fn norm(g: &mut Graph, z: &[Bits], err: &[Bits], k: u32) {
     let cap = (2 * ((z.len() + err.len()) as u128)) << (2 * k);
     let mut sum = 0u128;
     let mut prev = vec![0; 72];
-    for (v, bound) in [(z, 12u64 << k), (err, 14u64 << (k + 2))] {
-        for block in v.chunks_exact(64) {
+    for (v, bound) in [(z, 12), (err, 56)] {
+        for block in v.chunks_exact(BLOCK) {
             let mut args = prev;
+            args.extend(constant(bound, 6));
             for x in block {
                 let v = g.value(x) as i32;
                 sum += i128::from(v).pow(2) as u128;
                 args.extend(x);
-                args.extend(constant(bound, 32));
             }
             prev = [g.bits(sum as u64, 64), g.bits((sum >> 64) as u64, 8)].concat();
             args.extend(&prev);
@@ -1341,7 +1391,7 @@ fn operator(g: &mut Graph, c: &[Bits], profile: TerminalProfile) {
         k.zero(bound);
         for r in (1..64).step_by(2) {
             let mut slack = vec![];
-            k.product(&mut slack, &limit, &limit, 1, false, false);
+            k.square(&mut slack, &limit, 1, false);
             for phase in [0, 32] {
                 let mut e = vec![];
                 for (i, x) in c.iter().enumerate() {
@@ -1350,7 +1400,7 @@ fn operator(g: &mut Graph, c: &[Bits], profile: TerminalProfile) {
                 let v = k.divide(e.clone(), 1, 43);
                 signed(&mut e, &v, -1);
                 k.zero(e);
-                k.product(&mut slack, &v, &v, -1, true, true);
+                k.square(&mut slack, &v, -1, true);
             }
             k.nonnegative(slack, 76);
         }
@@ -1377,8 +1427,14 @@ impl Kernel {
         v
     }
 }
-fn ring_transform_stage(g: &mut Graph, name: &'static str, bits: usize, is_signed: bool, shift: u32) -> usize {
-    g.stage(name, 8, |k| {
+fn ring_transform_stage(
+    g: &mut Graph,
+    name: &'static str,
+    bits: usize,
+    is_signed: bool,
+    shift: u32,
+) -> usize {
+    g.stage(name, 1, |k| {
         let a: [Bits; 8] = from_fn(|_| k.input(bits));
         let b = k.ext();
         let scale = 1u64 << shift;
@@ -1432,225 +1488,39 @@ fn call_ring_transform(
     w
 }
 
-fn slot_mul_stages(g: &mut Graph) -> [usize; 8] {
-    const NAMES: [&str; 8] = [
-        "slot8-mul-0",
-        "slot8-mul-1",
-        "slot8-mul-2",
-        "slot8-mul-3",
-        "slot8-mul-4",
-        "slot8-mul-5",
-        "slot8-mul-6",
-        "slot8-mul-7",
-    ];
-    from_fn(|s| g.stage(NAMES[s], 2, |k| k.slot_mul_twisted(TWISTS[s])))
+// Pointwise products are independent of the twist. Share one table
+// across all eight slots, then use a small linear interpolation per twist.
+struct SlotStages {
+    pointwise: usize,
+    fold: [usize; 8],
 }
 
-fn call_slot_mul(g: &mut Graph, stages: &[usize; 8], s: usize, a: &[Bits], b: &[Bits]) -> Ext {
+fn slot_mul_stages(g: &mut Graph) -> SlotStages {
+    SlotStages {
+        pointwise: g.stage("slot8-ntt16", 1, Kernel::spectrum),
+        fold: TWISTS.map(|t| g.stage("slot8-fold", 1, |k| k.interpolate(t))),
+    }
+}
+
+fn spectrum(a: Slot8, b: Slot8) -> [u64; 16] {
+    from_fn(|i| {
+        let t = pow60(ZETA16, i as u64);
+        let eval = |s: Slot8| s.0.into_iter().rev().fold(0, |v, x| add60(mul60(t, v), x));
+        mul60(eval(a), eval(b))
+    })
+}
+
+fn call_slot_mul(g: &mut Graph, stages: &SlotStages, s: usize, a: &[Bits], b: &[Bits]) -> Ext {
     let va = Slot8(from_fn(|i| g.value(&a[i])));
     let vb = Slot8(from_fn(|i| g.value(&b[i])));
     let out = va.mul_twisted(vb, TWISTS[s]).0.map(|x| g.bits(x, 60));
-    let mut args = Vec::with_capacity(24 * 60);
-    for x in a.iter().chain(b).chain(&out) {
-        args.extend(x);
-    }
-    g.call(stages[s], args);
+    let points = spectrum(va, vb).map(|x| g.bits(x, 60)).concat();
+    g.call(
+        stages.pointwise,
+        [a.concat(), b.concat(), points.clone()].concat(),
+    );
+    g.call(stages.fold[s], [points, out.concat()].concat());
     out
-}
-
-fn call_slot_mul_eq(g: &mut Graph, stages: &[usize; 8], s: usize, a: &[Bits], b: &[Bits], y: &[Bits]) {
-    let mut args = Vec::with_capacity(24 * 60);
-    for x in a.iter().chain(b).chain(y) {
-        args.extend(x);
-    }
-    g.call(stages[s], args);
-}
-
-// Both sides are in Slot8 NTT domain (R_60 ≅ ∏_{s<8} F_{P60}[X]/(X^8 - TWISTS[s])).
-// The split replaces either side by the *same* canonical image, bound with the complete response.
-enum Left<'a> {
-    Matrix(&'a [Ring60], &'a [Bits], &'a [Bits]),
-    Image(&'a [Bits]),
-}
-enum Right<'a> {
-    Nonce(&'a [Bits], &'a [Bits], &'a [Bits]),
-    Image(&'a [Bits]),
-}
-fn lattice(
-    g: &mut Graph,
-    profile: TerminalProfile,
-    lhs: Left,
-    rhs: Right,
-    mul_stages: Option<&[usize; 8]>,
-) -> Vec<Bits> {
-    let rank = profile.rank();
-    let drop = profile.rice(1) + 2;
-
-    // 1. Transform LHS to Slot8 domain: `lhs_slots[r]` (rank rings of 64 60-bit slots).
-    let lhs_slots: Vec<Vec<Bits>> = match lhs {
-        Left::Image(u) => {
-            let tr_u = ring_transform_stage(g, "ring-tr-u60", 60, false, 0);
-            (0..rank)
-                .map(|r| call_ring_transform(g, tr_u, &u[64 * r..64 * r + 64], false, 0))
-                .collect()
-        }
-        Left::Matrix(key, z, err) => {
-            let cols = z.len() / 64;
-            let tr_s32 = ring_transform_stage(g, "ring-tr-s32", 32, true, 0);
-            let z_slots: Vec<Vec<Bits>> = (0..cols)
-                .map(|j| call_ring_transform(g, tr_s32, &z[64 * j..64 * j + 64], true, 0))
-                .collect();
-            let err_slots: Vec<Vec<Bits>> = (0..rank)
-                .map(|r| call_ring_transform(g, tr_s32, &err[64 * r..64 * r + 64], true, 0))
-                .collect();
-            // Compute `lhs_slots[r][s] = sum_j key[r*cols+j][s] * z_slots[j][s] + err_slots[r][s]`
-            // purely linearly in Slot8 domain (0 AND gates!).
-            let mut out_slots: Vec<Vec<Bits>> = (0..rank)
-                .map(|r| {
-                    let mut acc = [0u64; 64];
-                    for j in 0..cols {
-                        let zs: Ring60 = from_fn(|i| g.value(&z_slots[j][i]));
-                        let prod = inner60(&[key[r * cols + j]], &[zs]);
-                        for i in 0..64 {
-                            acc[i] = add60(acc[i], prod[i]);
-                        }
-                    }
-                    for i in 0..64 {
-                        acc[i] = add60(acc[i], g.value(&err_slots[r][i]));
-                    }
-                    acc.into_iter().map(|x| g.bits(x, 60)).collect()
-                })
-                .collect();
-            // If RHS is `Right::Image(u)`, compare directly against `u_slots` without extra copy!
-            let rhs_u_slots = if let Right::Image(u) = rhs {
-                let tr_u = ring_transform_stage(g, "ring-tr-u60-rhs", 60, false, 0);
-                out_slots = (0..rank)
-                    .map(|r| call_ring_transform(g, tr_u, &u[64 * r..64 * r + 64], false, 0))
-                    .collect();
-                true
-            } else {
-                false
-            };
-            const MAT_NAMES: [&str; 8] = [
-                "slot8-mat-0",
-                "slot8-mat-1",
-                "slot8-mat-2",
-                "slot8-mat-3",
-                "slot8-mat-4",
-                "slot8-mat-5",
-                "slot8-mat-6",
-                "slot8-mat-7",
-            ];
-            for s in 0..8 {
-                let twist = TWISTS[s];
-                let stage = g.stage(MAT_NAMES[s], 1, |k| {
-                    let zs: Vec<Ext> = (0..cols).map(|_| k.ext()).collect();
-                    let errs: Vec<Ext> = (0..rank).map(|_| k.ext()).collect();
-                    let outs: Vec<Ext> = (0..rank).map(|_| k.ext()).collect();
-                    for r in 0..rank {
-                        for c in 0..8 {
-                            let mut final_e = vec![];
-                            for chunk_start in (0..cols).step_by(12) {
-                                let chunk_end = (chunk_start + 12).min(cols);
-                                let mut chunk_e = vec![];
-                                for j in chunk_start..chunk_end {
-                                    let a = &key[r * cols + j][8 * s..8 * s + 8];
-                                    for m in 0..8 {
-                                        let coeff = if m <= c {
-                                            a[c - m]
-                                        } else {
-                                            mul60(twist, a[8 + c - m])
-                                        };
-                                        unsigned(
-                                            &mut chunk_e,
-                                            &zs[j][m],
-                                            codec::centered(coeff).into(),
-                                        );
-                                    }
-                                }
-                                unsigned(&mut final_e, &k.reduced(chunk_e), 1);
-                            }
-                            unsigned(&mut final_e, &errs[r][c], 1);
-                            unsigned(&mut final_e, &outs[r][c], -1);
-                            k.residue(final_e);
-                        }
-                    }
-                });
-                let mut args = Vec::new();
-                for j in 0..cols {
-                    for c in 0..8 {
-                        args.extend(&z_slots[j][8 * s + c]);
-                    }
-                }
-                for r in 0..rank {
-                    for c in 0..8 {
-                        args.extend(&err_slots[r][8 * s + c]);
-                    }
-                }
-                for r in 0..rank {
-                    for c in 0..8 {
-                        args.extend(&out_slots[r][8 * s + c]);
-                    }
-                }
-                g.call(stage, args);
-            }
-            if rhs_u_slots {
-                return vec![];
-            }
-            out_slots
-        }
-    };
-
-    // 2. Compare LHS against `Right::Nonce(c, roots, high)` in Slot8 domain:
-    //    `lhs_slots[r] - high_slots[r] == c_slots * T_slots[r]` across all 8 twists!
-    let Right::Nonce(c, roots, high) = rhs else {
-        unreachable!("Right::Image already verified against Left::Matrix");
-    };
-    let tr_c = ring_transform_stage(g, "ring-tr-s6", 6, true, 0);
-    let tr_root = ring_transform_stage(g, "ring-tr-root", 42, false, DROP_T);
-    let tr_high = ring_transform_stage(g, "ring-tr-high", (60 - drop) as usize, false, drop);
-    let c_slots = call_ring_transform(g, tr_c, c, true, 0);
-    let sub_stage = g.stage("slot8-sub", 32, |k| {
-        let mut f = vec![];
-        unsigned(&mut f, &k.input(60), 1);
-        unsigned(&mut f, &k.input(60), -1);
-        unsigned(&mut f, &k.input(60), -1);
-        k.residue(f);
-    });
-    let owned_stages;
-    let mul_stages = match mul_stages {
-        Some(m) => m,
-        None => {
-            owned_stages = slot_mul_stages(g);
-            &owned_stages
-        }
-    };
-    for r in 0..rank {
-        let t_slots = call_ring_transform(g, tr_root, &roots[64 * r..64 * r + 64], false, DROP_T);
-        let h_slots = call_ring_transform(g, tr_high, &high[64 * r..64 * r + 64], false, drop);
-        let diff_slots: Vec<Bits> = (0..64)
-            .map(|i| {
-                let d = sub60(g.value(&lhs_slots[r][i]), g.value(&h_slots[i]));
-                let db = g.bits(d, 60);
-                g.call(
-                    sub_stage,
-                    [lhs_slots[r][i].clone(), h_slots[i].clone(), db.clone()].concat(),
-                );
-                db
-            })
-            .collect();
-        for s in 0..8 {
-            call_slot_mul_eq(
-                g,
-                mul_stages,
-                s,
-                &c_slots[8 * s..8 * s + 8],
-                &t_slots[8 * s..8 * s + 8],
-                &diff_slots[8 * s..8 * s + 8],
-            );
-        }
-    }
-    c_slots
 }
 
 fn tie_image(
@@ -1706,7 +1576,7 @@ fn tie_image(
         .map(|p| call_ring_transform(g, tr_u60, &combined[p * 64..(p + 1) * 64], false, 0))
         .collect();
     // Negated-index linear transforms for data_rev and pad_rev (0 ANDs!).
-    let mask_stage = g.stage("tie-mask-tr", 8, |k| {
+    let mask_stage = g.stage("tie-mask-tr", 1, |k| {
         let a: [[Bits; 8]; 4] = from_fn(|_| from_fn(|_| k.input(32)));
         let b = k.ext();
         for (v, &t) in b.iter().zip(&TWISTS) {
@@ -1722,7 +1592,7 @@ fn tie_image(
             k.residue(e);
         }
     });
-    let data_rev_stage = g.stage("tie-data-rev", 3, |k| {
+    let data_rev_stage = g.stage("tie-data-rev", 1, |k| {
         let a1 = k.input(60);
         let a2 = k.input(60);
         let a3 = k.input(60);
@@ -1738,7 +1608,7 @@ fn tie_image(
             }
         }
     });
-    let pad_rev_stage = g.stage("tie-pad-rev", 4, |k| {
+    let pad_rev_stage = g.stage("tie-pad-rev", 1, |k| {
         let a: [Bits; 16] = from_fn(|_| k.input(60));
         let out0 = k.ext();
         let out4 = k.ext();
@@ -2078,18 +1948,18 @@ fn graph(
         .collect();
     operator(g, &c, profile);
     norm(g, &z, &err, k);
-    let rhs = Right::Nonce(&c, &roots, &high);
-    let (batch, c_slots) = if let Some(link) = deferred {
+    let (image, batch) = if let Some(link) = deferred {
         let image = link.capture(g, &h, &f, p, &z, &err, &base, &cs, &roots_expanded);
-        let c_slots = lattice(g, profile, Left::Image(&image), rhs, Some(&f.mul_twisted));
         (
+            image,
             h.short_hash(g, &[batch, link.digest_bits.clone()].concat()),
-            c_slots,
         )
     } else {
-        let c_slots = lattice(g, profile, Left::Matrix(key, &z, &err), rhs, Some(&f.mul_twisted));
-        (batch, c_slots)
+        (lattice(g, profile, key, &z, &err, None), batch)
     };
+    lattice::nonce(g, &c, &roots, &high, &image, k + 2);
+    let tr_c = ring_transform_stage(g, "ring-tr-s6", 6, true, 0);
+    let c_slots = call_ring_transform(g, tr_c, &c, true, 0);
     let tie = tie_image(g, &f, &proj, &z, &c_slots, &ties);
     let mut nonce = Framed::new(&NONCE_DOMAIN, anchor);
     nonce.rings(b"schnorr-high", &high);
@@ -2224,7 +2094,82 @@ mod tests {
     use spliff_cpu::CpuEngine;
     use spliff_prover::ProveError;
 
-    // Each compiled key has hundreds of MB of sparse rows. Keep the peak
+    pub(super) fn profile_stages(w: &Witness, stages: &[EmittedStage]) {
+        let mut part = Witness::new("", &[]).srel;
+        let base = part.encode().len();
+        let bindings = &w.srel.hotwire.as_ref().unwrap().bindings;
+        let mut total = 0;
+        let mut ands = 0;
+        let mut size = 0;
+        eprintln!("stage,calls,lanes,rows,width,wires,products,links,bytes,max_l1,forward_ands,affine_bits");
+        for (i, (table, stream)) in w.srel.tables.iter().zip(w.streams()).enumerate() {
+            let (calls, lanes) = stages.get(i).map_or((1, 1), |s| (s.calls.len(), s.lanes));
+            let rows = stream.total_rows();
+            let wires = rows * u64::from(table.num_wires);
+            let gates = rows
+                * table
+                    .constraints
+                    .iter()
+                    .filter(|r| r.mul_pair.is_some())
+                    .count() as u64;
+            let executed = rows
+                * table
+                    .forward_schedule
+                    .iter()
+                    .filter(|op| matches!(op, BitSliceOp::And { .. }))
+                    .count() as u64;
+            let affine = rows
+                * table
+                    .constraints
+                    .iter()
+                    .filter(|r| r.is_affine_bit())
+                    .count() as u64;
+            let max = table
+                .constraints
+                .iter()
+                .map(|r| r.coefficients().map(|(_, k)| k.unsigned_abs()).sum::<u64>())
+                .max()
+                .unwrap_or(0);
+            let mut links = 0;
+            let mut bytes = 0;
+            for b in bindings {
+                let (dst, len) = match b {
+                    WireLink::Copy(_, p, _) => (p.0, 23),
+                    WireLink::Pin(p, _, _) => (p.0, 20),
+                    _ => unreachable!(),
+                };
+                if dst as usize == i {
+                    links += 1;
+                    bytes += len;
+                }
+            }
+            part.tables.push(table.clone());
+            part.shout_roms = w
+                .srel
+                .shout_roms
+                .iter()
+                .filter(|r| r.reader_table as usize == i)
+                .cloned()
+                .collect();
+            bytes += part.encode().len() - base;
+            part.tables.clear();
+            total += wires;
+            ands += gates;
+            size += bytes;
+            eprintln!(
+                "{},{calls},{lanes},{rows},{},{wires},{gates},{links},{bytes},{max},{executed},{affine}",
+                table.name, table.num_wires
+            );
+        }
+        let len = w.srel.encode().len();
+        eprintln!(
+            "total {total} wires, {ands} ANDs, {} links, {len} bytes ({} framing)",
+            bindings.len(),
+            len - size
+        );
+    }
+
+    // Compiled keys hold sparse rows and forward schedules. Keep the peak
     // independent of the test runner's parallelism.
     static MEMORY: std::sync::Mutex<()> = std::sync::Mutex::new(());
     pub(super) fn lock() -> std::sync::MutexGuard<'static, ()> {
@@ -2241,6 +2186,61 @@ mod tests {
     }
 
     #[test]
+    fn product_moduli_cover_the_dot_product() {
+        let mut product = 1i128;
+        for m in MODULI {
+            let (mut a, mut b) = (product, m);
+            while b != 0 {
+                (a, b) = (b, a % b);
+            }
+            assert_eq!(a, 1);
+            product = product.checked_mul(m).unwrap();
+        }
+        assert!(product > 1 << 124);
+    }
+
+    #[test]
+    fn scalar_crt_checks_both_edges_and_quotient() {
+        let mut g = Graph::new(true, SlotProduct::Ntt16);
+        let id = g.stage("scalar", 1, |k| {
+            let (x, y, z) = (k.input(60), k.input(60), k.input(60));
+            k.dot60(&[x], &[y], &z);
+        });
+        let spec = &g.stages[id].k.spec;
+        assert_eq!(spec.num_wires, 1671); // Includes 180 port bits and two constants.
+        assert_eq!(
+            spec.constraints
+                .iter()
+                .filter(|r| r.mul_pair.is_some())
+                .count(),
+            785
+        );
+        let max = (1 << 60) - 1;
+        for (x, y) in [(0, max), (P60 - 1, P60 - 1), (max, max), (P60, 1)] {
+            let z = (u128::from(x) * u128::from(y) % u128::from(P60)) as u64;
+            let args = [x, y, z].into_iter().flat_map(|w| g.bits(w, 60)).collect();
+            g.call(id, args);
+        }
+        let mut w = Witness::new("scalar", &[]);
+        g.stages
+            .pop()
+            .unwrap()
+            .emit(&mut w, &Assignments::Private(vec![g.values]));
+        let t = &w.srel.tables[0];
+        for r in 0..4 {
+            crate::tests::check_row(&w, 0, r);
+            let mut h = vec![0; t.num_hints as usize];
+            w.streams()[0].fill_batch(r, 1, &mut [], &mut h);
+            let mut b: Vec<_> = h.into_iter().map(|x| x == 1).collect();
+            for j in [120, 179, 180, 240] {
+                b[j] = !b[j];
+                assert!(t.checked_row(&[], &b).is_none());
+                b[j] = !b[j];
+            }
+        }
+    }
+
+    #[test]
     fn slot_ntt16_matches_all_twists() {
         let _lock = lock();
         let mut rng = blake3::Hasher::new_derive_key("spliff/slot-circuit/test").finalize_xof();
@@ -2253,7 +2253,14 @@ mod tests {
         };
         for twist in TWISTS {
             let mut g = Graph::new(true, SlotProduct::Ntt16);
-            let stage = g.stage("slot8-ntt16", 1, |k| k.slot_mul_twisted(twist));
+            let stage = g.stage("slot8-ntt16", 1, |k| {
+                k.spectrum();
+                let outputs = k.inputs[16 * 60..].to_vec();
+                let start = k.inputs.len();
+                k.interpolate(twist);
+                let inputs = k.inputs[start..start + 16 * 60].to_vec();
+                k.equal(&outputs, &inputs);
+            });
             let k = &g.stages[stage].k;
             assert_eq!(
                 k.spec
@@ -2261,7 +2268,7 @@ mod tests {
                     .iter()
                     .filter(|r| r.mul_pair.is_some())
                     .count(),
-                16 * 2182
+                16 * 785
             );
             let high = Slot8([0, 0, 0, 0, 0, 0, 0, P60 - 1]);
             for (i, (a, b)) in [
@@ -2278,11 +2285,15 @@ mod tests {
                 if i == 4 {
                     y.0[6] = add60(y.0[6], 1);
                 }
-                let args = [a, b, y]
-                    .into_iter()
-                    .flat_map(|x| x.0)
-                    .flat_map(|x| g.bits(x, 60))
-                    .collect();
+                let points = spectrum(a, b);
+                let args =
+                    a.0.into_iter()
+                        .chain(b.0)
+                        .chain(points)
+                        .chain(points)
+                        .chain(y.0)
+                        .flat_map(|x| g.bits(x, 60))
+                        .collect();
                 g.call(stage, args);
             }
             let mut w = Witness::new("test-slot", &[]);
@@ -2318,9 +2329,14 @@ mod tests {
         for &link in &hw.bindings {
             match link {
                 WireLink::Copy(Port(t1, r1, w1), Port(t2, r2, w2), n) => {
-                    let a = &all_rows[t1 as usize][r1 as usize][w1 as usize..w1 as usize + n as usize];
-                    let b = &all_rows[t2 as usize][r2 as usize][w2 as usize..w2 as usize + n as usize];
-                    assert_eq!(a, b, "WireLink::Copy mismatch ({t1},{r1},{w1}) -> ({t2},{r2},{w2}) len={n}");
+                    let a =
+                        &all_rows[t1 as usize][r1 as usize][w1 as usize..w1 as usize + n as usize];
+                    let b =
+                        &all_rows[t2 as usize][r2 as usize][w2 as usize..w2 as usize + n as usize];
+                    assert_eq!(
+                        a, b,
+                        "WireLink::Copy mismatch ({t1},{r1},{w1}) -> ({t2},{r2},{w2}) len={n}"
+                    );
                 }
                 WireLink::Pin(Port(t, r, w0), n, v) => {
                     let row = &all_rows[t as usize][r as usize];
@@ -2460,7 +2476,9 @@ mod tests {
                 _ => None,
             })
             .expect("expected WireLink::Copy bindings");
-        let flipped = u64::from(!crate::tests::check_row(&w, port.0 as usize, port.1 as u64)[port.2 as usize]);
+        let flipped = u64::from(
+            !crate::tests::check_row(&w, port.0 as usize, port.1 as u64)[port.2 as usize],
+        );
         w.srel.hotwire.as_mut().unwrap().bindings[idx] = WireLink::Pin(port, 1, flipped);
         let res = try_prove_relation_with_profile(
             &CpuEngine::new(),
@@ -2470,7 +2488,10 @@ mod tests {
             PrivacyMode::ZkConstantTime,
             profile,
         );
-        assert!(res.is_err(), "tampered WireLink binding unexpectedly proved");
+        assert!(
+            res.is_err(),
+            "tampered WireLink binding unexpectedly proved"
+        );
         Ok(())
     }
 
