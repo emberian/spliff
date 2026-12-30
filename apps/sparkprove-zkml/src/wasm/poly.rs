@@ -131,7 +131,7 @@ impl Matrix {
             if !shared || s == 0 {
                 for r in 0..n {
                     for (dst, v) in weights.chunks_exact_mut(n).zip(eval(weight(r, s))) {
-                        dst[r] = [v & 0x3ffff, v >> 18];
+                        dst[r] = [(v & 0x3ffff) as u32, (v >> 18) as u32];
                     }
                 }
             }
@@ -147,9 +147,17 @@ impl Matrix {
                     for (xs, ys) in a[..n].chunks(1024).zip(w.chunks(1024)) {
                         let mut lo = 0;
                         let mut hi = 0;
-                        for (&x, &[l, h]) in xs.iter().zip(ys) {
-                            lo += x * l;
-                            hi += x * h;
+                        let mut x = xs.chunks_exact(4);
+                        let mut y = ys.chunks_exact(4);
+                        for (a, b) in x.by_ref().zip(y.by_ref()) {
+                            for j in 0..4 {
+                                lo += a[j] * u64::from(b[j][0]);
+                                hi += a[j] * u64::from(b[j][1]);
+                            }
+                        }
+                        for (&x, &[l, h]) in x.remainder().iter().zip(y.remainder()) {
+                            lo += x * u64::from(l);
+                            hi += x * u64::from(h);
                         }
                         v = red(v + reduce(reduce(lo) + (reduce(hi) << 18)));
                     }

@@ -25,6 +25,7 @@ fn main() {
         .expect("Failed to invoke clang for csrc/metal_zkml.m");
     assert!(status.success(), "clang failed compiling csrc/metal_zkml.m");
 
+    println!("cargo:rerun-if-changed=csrc/plane_lift.hpp");
     let headers = "../../prover/libspliff/include";
     let b3 = "../../third_party/blake3";
     println!("cargo:rerun-if-changed=csrc/cap.cpp");
@@ -54,6 +55,7 @@ fn main() {
                 "-std=c++20",
                 "-I",
                 headers,
+                "-DSPARK_PLANE_LIFT",
                 "csrc/cap.cpp",
                 "-Wall",
                 "-Wextra",

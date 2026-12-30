@@ -4,6 +4,7 @@ mod field;
 mod freivalds_zk;
 mod gaussian;
 mod kernels;
+mod lift;
 mod metal;
 mod moe_transformer;
 mod ntt;

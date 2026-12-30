@@ -284,7 +284,11 @@ struct Wire {
     bool prove, sparse;
     BitReader in;
     BitWriter out;
+#ifdef SPARK_PLANE_LIFT
+    Hash tr{"sparkprove/r36/cascade/v5"};
+#else
     Hash tr{"sparkprove/r36/cascade/v4"};
+#endif
     double start = now_ms();
     Wire(bool p, bool ct, const u8 *seed, u8 *bytes, size_t n)
         : prove(p), sparse(p && !ct), in(bytes, n) {
@@ -353,6 +357,9 @@ struct Form {
     }
 };
 
+#ifdef SPARK_PLANE_LIFT
+#include "plane_lift.hpp"
+#else
 // Cross-field equality. For each of the three F_p components, split
 // canonical weights, the target and p into eleven radix-64 limbs.
 //    sum x_j w_{ji} - target_i - p_i quotient + carry_i = 64 carry_{i+1}
@@ -694,6 +701,8 @@ struct Bridge {
         return f;
     }
 };
+
+#endif
 
 struct Layout {
     int id, m, h, rank, dz, rows, slots, vars, nmask, maskrings, n, off, cm, ev, next;
@@ -1233,6 +1242,13 @@ void cascade(Wire &io, const Bridge &bridge) {
     }
 }
 } // namespace
+extern "C" bool spark_plane_lift() {
+#ifdef SPARK_PLANE_LIFT
+    return true;
+#else
+    return false;
+#endif
+}
 extern "C" bool spark_bind(size_t index, const int8_t *digits, size_t len, size_t rank, uint64_t *out,
                            bool constant_time_zk, bool amx) noexcept {
     try {

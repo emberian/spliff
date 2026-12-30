@@ -431,19 +431,22 @@ impl Point {
             sc::dot(a, &self.rows[pos..]) * self.row_blocks[at / w] + self.row_dot(at + a.len(), b)
         }
     }
-    pub fn span(&self, i: usize, b: usize) -> F {
+    pub fn window(&self, row: usize, bits: usize) -> F {
+        self.high[row] - Self::shift(self.high[row + bits], bits)
+    }
+    fn shift(v: F, b: usize) -> F {
         // Cell widths are at most 31. Fold the bits crossing bit 61
         // directly, without a general field multiply by 2^b.
-        let shift = |v: F, b: usize| {
-            debug_assert!(b <= 31);
-            F(v.0.map(|x| red(((x << b) & ((1 << 61) - 1)) + (x >> (61 - b)) * 49663)))
-        };
+        debug_assert!(b <= 31);
+        F(v.0.map(|x| red(((x << b) & ((1 << 61) - 1)) + (x >> (61 - b)) * 49663)))
+    }
+    pub fn span(&self, i: usize, b: usize) -> F {
         let h = self.high.len() - 1;
         let j = i % h;
         if j + b <= h {
-            (self.high[j] - shift(self.high[j + b], b)) * self.cols[i / h]
+            self.window(j, b) * self.cols[i / h]
         } else {
-            self.high[j] * self.cols[i / h] + shift(self.span(i + h - j, b - (h - j)), h - j)
+            self.high[j] * self.cols[i / h] + Self::shift(self.span(i + h - j, b - (h - j)), h - j)
         }
     }
 }

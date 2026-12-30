@@ -726,21 +726,46 @@ pub(crate) fn hop_shape(len: usize, hop: usize) -> (&'static str, &'static str, 
     // Earlier steps use two radix-65536 digits for each folded
     // coefficient. The last uses five base-85 digits and three per
     // image digit. Blinds and the padded sumcheck mask are fixed costs.
-    let h = (12..=20)
+    // Each extra ring of the second key costs seven full rows of
+    // products at the next evaluation. A shorter key can pay for
+    // additional images because their roots share a 256-ring block.
+    let price = if hop == 2 && crate::terminal::plane_lift() {
+        6
+    } else {
+        2
+    };
+    let mut h = (12..=20)
         .map(|i| 1usize << i)
         .min_by_key(|&h| {
             let images = len.div_ceil(h) * (4 * C + 12 * D);
             if hop == 4 {
                 5 * h + 3 * images
             } else {
-                2 * h + images
+                price * h + images
             }
         })
         .unwrap();
+    if hop == 3 && crate::terminal::plane_lift() && h > 65536 {
+        // Prefer the shorter table if the final height and column
+        // count stay fixed. Both roots use one 1024-digit mask block
+        // in addition to the four blind vectors.
+        let next = |h: usize| 2 * h + len.div_ceil(h) * (4 * C + 12 * D) + 4 * BLIND + 4 * D;
+        let last = |len| {
+            let (_, _, h, k) = hop_shape(len, 4);
+            (h, k)
+        };
+        if last(next(h / 2)) == last(next(h)) {
+            h /= 2;
+        }
+    }
     (key_label, root_label, h, len.div_ceil(h))
 }
 pub fn digit_hop(tr: &mut Tape, mut carry: Carry, hop: usize) -> Check<Carry> {
     let (key_label, root_label, h, k) = hop_shape(carry.len, hop);
+    #[cfg(not(target_arch = "wasm32"))]
+    if crate::terminal::plane_lift() && std::env::var_os("CONE_PROFILE").is_some() {
+        eprintln!("digit_hop={hop} input={} h={h} k={k}", carry.len);
+    }
     let cols = carry.split(tr, h)?;
     let key = if tr.is_proving() {
         Key::new(key_label, h + BLIND)

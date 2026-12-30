@@ -10,6 +10,7 @@ const BLIND: usize = 23 * 64;
 const MAX_CAP: usize = 256 * 1024;
 #[cfg(not(target_arch = "wasm32"))]
 extern "C" {
+    fn spark_plane_lift() -> bool;
     fn spark_bind(
         index: usize,
         digits: *const i8,
@@ -49,6 +50,37 @@ fn put<const N: usize>(out: &mut Vec<i8>, mut x: i64) {
         x = (x - v) / 85;
     }
     assert_eq!(x, 0);
+}
+pub(crate) fn plane_lift() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    return true;
+    #[cfg(not(target_arch = "wasm32"))]
+    unsafe {
+        spark_plane_lift()
+    }
+}
+
+// Each group of 64 consecutive weights contributes one ring per
+// digit plane. The shared native backend also supports the older order.
+fn planes<const N: usize>(out: &mut Vec<i8>, values: impl Iterator<Item = i64>) {
+    #[cfg(not(target_arch = "wasm32"))]
+    let start = out.len();
+    for v in values {
+        put::<N>(out, v);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if plane_lift() {
+        assert_eq!((out.len() - start) % (64 * N), 0);
+        for group in out[start..].chunks_exact_mut(64 * N) {
+            let mut rings = [[0; 64]; N];
+            for (i, digits) in group.chunks_exact(N).enumerate() {
+                for k in 0..N {
+                    rings[k][i] = digits[k];
+                }
+            }
+            group.copy_from_slice(rings.as_flattened());
+        }
+    }
 }
 fn bind_ranked(tr: &mut Tape, rank: usize, _append: impl FnOnce(&mut Vec<i8>)) -> Check<()> {
     let mut image = vec![0u64; rank * 64];
@@ -97,9 +129,7 @@ pub fn root(tr: &mut Tape, image: &[u64]) -> Check<()> {
     assert_eq!(image.len(), C);
     bind_ranked(tr, IMAGE / 64, |out| {
         out.reserve(C * 10 + BLIND);
-        for &x in image {
-            put::<10>(out, x as i64);
-        }
+        planes::<10>(out, image.iter().map(|&x| x as i64));
     })
 }
 impl Deferred {
@@ -124,12 +154,8 @@ pub fn open(tr: &mut Tape, carry: Carry) -> Check<()> {
     bind_ranked(tr, FINAL_IMAGE / 64, |out| {
         out.reserve(digits + BLIND);
         let (roots, z) = carry.raw.split_at(prefix);
-        for &x in roots {
-            put::<3>(out, x);
-        }
-        for x in z.chunks_exact(2) {
-            put::<5>(out, x[0] + (x[1] << 16));
-        }
+        planes::<3>(out, roots.iter().copied());
+        planes::<5>(out, z.chunks_exact(2).map(|x| x[0] + (x[1] << 16)));
     })?;
     let form = carry.equations(tr, n);
     #[cfg(test)]

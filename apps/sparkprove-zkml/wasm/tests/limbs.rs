@@ -54,3 +54,17 @@ fn split_contraction() {
         assert_eq!(limbs::product(a, b), (expected % P as u128) as u64);
     }
 }
+
+#[test]
+fn cubic_product_extremes() {
+    // The sum of the three products of half sums can wrap. Removing
+    // the diagonal terms must still recover the exact mixed product.
+    let edges = [0, 1, (1 << 31) - 1, 1 << 31, P - 1];
+    for x in edges {
+        for y in edges {
+            let v = x as u128 * y as u128;
+            assert_eq!(limbs::product([x], [y]), (v % P as u128) as u64);
+            assert_eq!(limbs::product([x; 3], [y; 3]), (3 * v % P as u128) as u64);
+        }
+    }
+}

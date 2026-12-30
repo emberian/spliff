@@ -195,7 +195,11 @@ def report(args):
     assert "const IMAGE: usize = 6 * 64;" in terminal and "const FINAL_IMAGE: usize = 7 * 64;" in terminal
     assert "const BLIND: usize = 23 * 64;" in terminal
     assert cap.Root == 6 and cap.FinalRoot == 7 and cap.Blind == 23
+    lift = (here / "csrc" / "plane_lift.hpp").read_text()
+    assert "static_assert(Aux == 6)" in lift
+    aux = 6
     rings, roots = args.rings, args.roots
+    folds = []
     if args.profile:
         shape = profile_lines(args.profile)
         assert shape, "no cap=shape lines"
@@ -207,7 +211,17 @@ def report(args):
         assert 0 < 2 * folded <= digits and (3 * digits - folded) % D == 0
         assert args.roots is None or args.roots == roots
         final = (3 * digits - folded) // D + cap.Blind
-        assert rings == roots * (10 * 7 * 256 // D + cap.Blind) + final + 3 + cap.Planes
+        assert rings == roots * (10 * 7 * 256 // D + cap.Blind) + final + aux + cap.Planes
+        folds = [tuple(map(int, row)) for row in re.findall(
+            r"^digit_hop=(\d+) input=(\d+) h=(\d+) k=(\d+)$", Path(args.profile).read_text(), re.M)]
+        assert 2 * len(folds) + 3 == roots
+        carry = None
+        for step, (hop, size, h, k) in enumerate(folds, 2):
+            assert hop == step and (carry is None or carry == size)
+            assert h == 1 << lg(h) and 4096 <= h <= 1 << 20 and k == -(-size // h)
+            mask = 24 * lg(k * h) + 12
+            carry = 2 * h + 10240 * k + 4 * 5120 + (-(-mask // 1024)) * 1024
+        assert carry == digits and folded == folds[-1][2] + 5120
     if roots is None:
         roots = 9
     hops = cap.run(rings, cap.Planes)
@@ -249,7 +263,7 @@ def report(args):
         sis_row(f"fold {hop['step']} column key, two honest columns", hop["rank"], log2(2 * sqrt(hop["column"])))
     digit = 2 * sqrt((10 * 7 * 256 // D + cap.Blind) * cap.small2)
     sis_row(f"{roots} deferred 61-bit root images, two honest preimages", cap.Root, log2(digit))
-    last = rings - 3 - cap.Planes - roots * (10 * 7 * 256 // D + cap.Blind)
+    last = rings - aux - cap.Planes - roots * (10 * 7 * 256 // D + cap.Blind)
     assert last > cap.Blind
     sis_row(f"final digit root ({last} rings), two honest preimages", cap.FinalRoot,
             log2(2 * sqrt(last * cap.small2)))
@@ -277,6 +291,8 @@ def report(args):
     ok &= QUANTUM * b >= TARGET
     lwe_row("61-bit column and root images, sigma = 8 secrets", blind - 7, 7, logp, 8.0, degree=256)
 
+    for hop, size, h, k in folds:
+        print(f"digit hop {hop} input={size} h={h} k={k}, covered by the 2^20 column bound")
     print(f"q = 2^36 - 303, D = {D}, bridge {rings} rings, alpha = {alpha:g}, "
           f"M = {pow(e, 12 / alpha + 1 / (2 * alpha * alpha)):.2f}")
     print(f"terminal: {leaf['m']} columns of {leaf['n']} rings, sigma = 2^{log2(sigma):.2f} "
@@ -296,6 +312,6 @@ def report(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--profile", help="stderr of a CONE_PROFILE=1 run")
-    parser.add_argument("--rings", type=int, default=12166, help="bridge rings when no profile is given")
+    parser.add_argument("--rings", type=int, default=12649, help="bridge rings when no profile is given")
     parser.add_argument("--roots", type=int, help="deferred 61-bit roots (default from layout)")
     sys.exit(0 if report(parser.parse_args()) else 1)

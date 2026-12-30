@@ -70,6 +70,8 @@ pub fn tagged(i: u32, j: usize) -> u32 {
     i | (((j + 1) as u32) << 24)
 }
 pub struct Cone {
+    #[cfg(target_arch = "wasm32")]
+    pub plan: crate::freivalds_zk::circuit::Plan,
     pub tokens: Vec<usize>,
     pub answers: Vec<usize>,
     pub slack: usize,
@@ -101,6 +103,8 @@ impl Cone {
     pub fn new(mode: Mode) -> Self {
         Self {
             mode,
+            #[cfg(target_arch = "wasm32")]
+            plan: Default::default(),
             tokens: vec![],
             answers: vec![],
             slack: 0,

@@ -2,8 +2,8 @@
 //! including the seven nonconstant coordinates of each masked lift.
 use crate::{
     field::{log, F, P},
-    ntt::C,
-    profile, stream,
+    lift::{Layout, AUX, BLIND, LIMBS, QUOTIENT, STRIDE, WIDTH},
+    profile,
     transcript::Check,
 };
 use std::{
@@ -14,13 +14,10 @@ use std::{
 };
 
 use crate::q36::{mul, red, reduce, MASK, OMEGA, Q};
-const BLIND: usize = 23;
-const STRIDE: usize = 10 * C / 64 + BLIND;
 const BASE: u64 = 149;
 const PLANES: usize = 5;
-const AUX: usize = 3;
 const REPS: usize = 5;
-const CHECKS: usize = 33;
+const CHECKS: usize = 3 * WIDTH;
 const EXP: [usize; 8] = [1, 9, 5, 13, 3, 11, 7, 15];
 fn signed(v: i64) -> u64 {
     if v < 0 {
@@ -108,46 +105,6 @@ impl Dot {
             reduce(self.lo[i] + ((self.cross[i] & 0x3ffff) << 18) + 303 * (self.cross[i] >> 18))
         };
         K(from_fn(|j| red(coeff(j) + mul(OMEGA, coeff(j + 8)))))
-    }
-}
-// For a matrix projection one operand is constant over all rows.
-// Pre-rotate it in K (X^8 = OMEGA). Splitting just that operand
-// gives two ordinary i64 sums, each below 7 * 8 * 2^54.
-struct Rotations {
-    lo: [u64; 16],
-    hi: [u64; 16],
-}
-impl Rotations {
-    fn new(k: K) -> Self {
-        let a: [u64; 16] = from_fn(|i| {
-            if i < 8 {
-                mul(k.0[i], OMEGA)
-            } else {
-                k.0[i - 8]
-            }
-        });
-        Self {
-            lo: a.map(|x| x & 0x3ffff),
-            hi: a.map(|x| x >> 18),
-        }
-    }
-    #[inline(always)]
-    fn dot(row: &[Slots], coeff: &[[Rotations; 8]], s: usize) -> K {
-        debug_assert!(row.len() <= 7);
-        let mut lo = [0; 8];
-        let mut hi = [0; 8];
-        for (slots, a) in row.iter().zip(coeff) {
-            let r = &a[s];
-            for (i, &x) in slots[s].0.iter().enumerate() {
-                for j in 0..8 {
-                    lo[j] += x * r.lo[8 + j - i];
-                    hi[j] += x * r.hi[8 + j - i];
-                }
-            }
-        }
-        K(from_fn(|j| {
-            reduce(lo[j] + ((hi[j] & 0x3ffff) << 18) + 303 * (hi[j] >> 18))
-        }))
     }
 }
 const POW: [u64; 16] = {
@@ -285,7 +242,7 @@ impl Wire<'_> {
 
 #[derive(Default)]
 struct Keys {
-    slots: BTreeMap<(usize, usize), Vec<Slots>>,
+    layouts: BTreeMap<(usize, usize, usize), Layout>,
     matrices: BTreeMap<(usize, usize), crate::poly::Matrix>,
 }
 thread_local! {
@@ -301,37 +258,14 @@ impl Keys {
             .or_default()
             .ensure(id, n, rank);
     }
-    fn ensure(&mut self, id: usize, n: usize, rank: usize) {
-        let v = self.slots.entry((id, rank)).or_default();
-        if v.len() >= n * rank {
-            return;
+    fn apply(&self, id: usize, alpha: &[K], weights: &[K], slots: &[K]) -> K {
+        let m = &self.matrices[&(id, alpha.len() / 8)];
+        let v = m.apply(weights.len(), true, |i, _| weights[i].0);
+        let mut d = Dot::default();
+        for (j, (&u, x)) in alpha.iter().zip(v).enumerate() {
+            d.add(&(u * slots[j % 8]), &K(x));
         }
-        v.reserve_exact(n * rank - v.len());
-        let mut slots = [ZERO; 8];
-        let mut i = 0;
-        stream::expand(id, rank, v.len() / rank, n, |x| {
-            slots[i] = K(x);
-            i += 1;
-            if i == 8 {
-                v.push(slots);
-                i = 0
-            }
-        });
-    }
-    fn matrix(&self, id: usize, n: usize, rank: usize) -> &[Slots] {
-        &self.slots[&(id, rank)][..n * rank]
-    }
-    fn project(&self, id: usize, alpha: &[K], dst: &mut [Slots]) {
-        let rank = alpha.len() / 8;
-        let coeff: Vec<_> = alpha
-            .chunks_exact(8)
-            .map(|v| from_fn(|i| Rotations::new(v[i])))
-            .collect();
-        for (row, out) in self.matrix(id, dst.len(), rank).chunks_exact(rank).zip(dst) {
-            for s in 0..8 {
-                out[s] = Rotations::dot(row, &coeff, s)
-            }
-        }
+        d.value()
     }
 }
 struct Form {
@@ -343,13 +277,6 @@ impl Form {
         Self {
             q: vec![[ZERO; 8]; n],
             target: ZERO,
-        }
-    }
-    fn bind(&mut self, keys: &Keys, t: &Wire, id: usize, at: usize, n: usize, img: &[K]) {
-        let a = t.alpha(id, img.len() / 8);
-        keys.project(id, &a, &mut self.q[at..at + n]);
-        for (&x, &y) in a.iter().zip(img) {
-            self.target = self.target + x * y;
         }
     }
     fn plane(&mut self, at: usize, s: usize, mut x: K, n: usize) {
@@ -432,17 +359,18 @@ fn layout(count: usize, len: usize, folded: usize) -> Check<(usize, [Hop; 5])> {
 pub fn prepare(count: usize, len: usize, folded: usize) -> Check<()> {
     let (rings, hops) = layout(count, len, folded)?;
     KEYS.with_borrow_mut(|k| {
+        k.layouts
+            .entry((count, len, folded))
+            .or_insert_with(|| Layout::new(count, len, folded));
         for i in 0..count {
             k.ensure_evaluated(i, STRIDE, 6)
         }
         k.ensure_evaluated(count, rings - AUX - PLANES - count * STRIDE, 7);
         for h in hops {
-            if h.dz == 0 {
-                k.ensure_evaluated(h.id, h.n, h.rank);
-            } else {
-                k.ensure(h.id, h.n, h.rank);
-                k.ensure(h.id + 1, h.cm, 6);
-                k.ensure(h.id + 2, h.ev, 6)
+            k.ensure_evaluated(h.id, h.n, h.rank);
+            if h.dz != 0 {
+                k.ensure_evaluated(h.id + 1, h.cm, 6);
+                k.ensure_evaluated(h.id + 2, h.ev, 6)
             }
         }
     });
@@ -474,25 +402,25 @@ fn bridge(t: &mut Wire, rings: usize, count: usize, img: &[u64], target: F) -> C
     let mut lift = [ZERO; REPS];
     let mut pad = [0; REPS];
     for rep in 0..REPS {
-        for j in 0..CHECKS {
-            let c = j / 11;
-            let i = j % 11;
-            let b = t.coin("limb equation", rep * CHECKS + j).0[0];
-            beta[j][rep] = b;
-            lift[rep].0[0] = red(lift[rep].0[0] + mul(b, (target.0[c] >> (6 * i)) & 63));
-            let mut add = |index: usize, scale: u64| {
-                let a = mul(b, scale);
-                for (k, p) in [1, 85, 7225, 614125, 4000000].into_iter().enumerate() {
-                    let x = &mut extras[rep][5 * index + k];
-                    *x = red(*x + mul(a, p));
+        for (j, row) in beta.iter_mut().enumerate() {
+            row[rep] = t.coin("limb equation", rep * CHECKS + j).0[0];
+        }
+        for c in 0..3 {
+            let b = |i: usize| beta[c * WIDTH + i][rep];
+            let v = &mut extras[rep][c * (QUOTIENT + (WIDTH - 1) * 5)..];
+            let modulus = digits(P);
+            let z = digits(target.0[c]);
+            for i in 0..LIMBS {
+                lift[rep].0[0] = red(lift[rep].0[0] + mul(b(i), z[i]));
+                for j in 0..QUOTIENT {
+                    v[j] = red(v[j] + Q - mul(b(i + j), modulus[i]));
                 }
-            };
-            add(11 * c, Q - ((P >> (6 * i)) & 63));
-            if i > 0 {
-                add(j, 1)
             }
-            if i < 10 {
-                add(j + 1, Q - 64)
+            for j in 0..WIDTH - 1 {
+                let x = red(b(j + 1) + Q - mul(b(j), 85));
+                for (k, p) in [1, 85, 7225, 614125, 4000000].into_iter().enumerate() {
+                    v[QUOTIENT + 5 * j + k] = mul(x, p);
+                }
             }
         }
         pad[rep] = t.coin("zero trace", rep).0[0];
@@ -526,7 +454,7 @@ struct Lift {
 impl Lift {
     // Use associativity in K to contract the ring index before the
     // rank and slot indices. The same row weights apply to every slot.
-    fn matrices(&self, keys: &Keys, h: usize, end: &End) -> K {
+    fn matrices(&self, keys: &Keys, layout: &Layout, h: usize, end: &End) -> K {
         let mut total = ZERO;
         for (i, a) in self.alphas.iter().enumerate() {
             let start = i * STRIDE;
@@ -537,7 +465,7 @@ impl Lift {
             };
             let m = &keys.matrices[&(i, a.len() / 8)];
             let v = m.apply(n, true, |r, _| {
-                let j = start + r;
+                let j = layout.order[start + r] as usize;
                 (end.er[j % h] * end.ec[j / h]).0
             });
             for (j, (&u, x)) in a.iter().zip(v).enumerate() {
@@ -547,133 +475,147 @@ impl Lift {
         total
     }
 
-    // The dual slot map is linear over Q. Contract rings at the checked
-    // sumcheck point first, then apply the map only to the 64 remaining
-    // coordinates of each projection.
-    fn at(self, w: &[F], count: usize, z_len: usize, h: usize, end: &End) -> K {
-        let Self {
-            beta,
-            mu,
-            extras,
-            data,
-            ..
-        } = self;
-        // One 32-byte lookup supplies all five limb projections. A sum
-        // of 33 residues fits in 42 bits. Each of the first three lanes
-        // also has room for a 12-bit piece of the fifth residue and all
-        // its carries. No carry from a low lane can reach bit 42.
-        const LOW: u64 = (1 << 42) - 1;
-        let table: Vec<[[u64; 4]; 64]> = beta
-            .iter()
-            .map(|b| {
-                from_fn(|x| {
-                    let [a, b, c, d, e] = b.map(|v| reduce(v * x as u64));
-                    [
-                        a | ((e & 4095) << 42),
-                        b | (((e >> 12) & 4095) << 42),
-                        c | ((e >> 24) << 42),
-                        d,
-                    ]
-                })
-            })
-            .collect();
-        let mut row = [[0u64; 64]; REPS];
-        let mut acc = [[[0u64; 16]; 64]; REPS];
-        let mut folded = [[ZERO; 64]; REPS];
-        let mut pending = 0;
-        let mut flush = |r: usize, row: &[[u64; 64]; REPS]| {
-            let scale = end.er[r % h] * end.ec[r / h];
-            let low = scale.0.map(|x| x & 0x3ffff);
-            let high = scale.0.map(|x| x >> 18);
-            for (dst, v) in acc.iter_mut().flatten().zip(row.iter().flatten()) {
-                for j in 0..8 {
-                    dst[j] += v * low[j];
-                    dst[j + 8] += v * high[j];
-                }
-            }
-            pending += 1;
-            // 1024 products of a 36-bit and an 18-bit value fit in u64.
-            if pending == 1024 || r + 1 == data + AUX {
-                for (dst, v) in folded.iter_mut().flatten().zip(acc.iter_mut().flatten()) {
-                    *dst = *dst
-                        + K(from_fn(|j| {
-                            red(reduce(v[j]) + mul(reduce(v[j + 8]), 1 << 18))
-                        }));
-                    *v = [0; 16];
-                }
-                pending = 0;
-            }
-        };
-        let mut pos = 0;
-        for (i, &weight) in w.iter().enumerate() {
-            let mut v = weight;
-            let digits = if i < count * C {
-                10
-            } else if i < w.len() - z_len {
-                3
-            } else {
-                5
-            };
-            for digit in 0..digits {
-                use core::arch::wasm32::*;
-                let mut sums = [[u64x2_splat(0); 2]; 3];
-                for ((&x, limbs), acc) in v.0.iter().zip(table.chunks_exact(11)).zip(&mut sums) {
-                    let limbs: &[[[u64; 4]; 64]; 11] = limbs.try_into().unwrap();
-                    for k in 0..11 {
-                        let add = &limbs[k][((x >> (6 * k)) & 63) as usize];
-                        // Both loads are within the four-word table entry.
-                        unsafe {
-                            acc[0] = u64x2_add(acc[0], v128_load(add.as_ptr().cast()));
-                            acc[1] = u64x2_add(acc[1], v128_load(add.as_ptr().add(2).cast()));
-                        }
-                    }
-                }
-                let sum = |i: usize| u64x2_add(sums[0][i], u64x2_add(sums[1][i], sums[2][i]));
-                let [a, b, c, d]: [u64; 4] = unsafe { std::mem::transmute([sum(0), sum(1)]) };
-                let e = (a >> 42) + ((b >> 42) << 12) + ((c >> 42) << 24);
-                for (dst, x) in row.iter_mut().zip([a & LOW, b & LOW, c & LOW, d, e]) {
-                    dst[pos % 64] = reduce(x);
-                }
-                pos += 1;
-                if pos % 64 == 0 {
-                    flush(pos / 64 - 1, &row);
-                }
-                if digit + 1 < digits {
-                    // 85 times a 61-bit value. The top four bits
-                    // contribute multiples of 2^57 * 85 before reduction.
-                    v = F(v.0.map(|x| {
-                        let lo = (x & ((1 << 57) - 1)) * 85;
-                        let hi = (x >> 57) * 85 + (lo >> 57);
-                        crate::field::red(
-                            (lo & ((1 << 57) - 1)) + ((hi & 15) << 57) + (hi >> 4) * 49663,
-                        )
-                    }))
-                }
-            }
-            if i < count * C && (i + 1) % C == 0 {
-                pos += BLIND * 64
-            }
-        }
-        assert_eq!(pos + 64 * BLIND, 64 * data);
-        for i in 0..AUX {
-            for j in 0..REPS {
-                row[j].copy_from_slice(&extras[j][i * 64..][..64]);
-            }
-            flush(data + i, &row);
-        }
-        let mut result = ZERO;
-        for i in 0..64 {
+    // All planes of a tile have the same sumcheck row weight. Apply it
+    // once to each limb of W. The column weight and the five projections
+    // depend only on the plane and limb, independent of the row.
+    fn at(self, w: &[F], layout: &Layout, h: usize, end: &End) -> K {
+        let dual: [K; 64] = from_fn(|i| {
             let mut basis = [0; 64];
             basis[i] = 1;
-            let z = slots::<true>(basis)
+            slots::<true>(basis)
                 .into_iter()
                 .zip(&end.es)
-                .fold(ZERO, |sum, (a, &b)| sum + a * b);
-            let value = folded.iter().zip(mu).fold(ZERO, |v, (a, b)| v + a[i] * b);
-            result = result + z * value;
+                .fold(ZERO, |v, (a, &b)| v + a * b)
+        });
+        let beta = self.beta.map(|row| {
+            row.into_iter()
+                .zip(self.mu)
+                .fold(ZERO, |v, (a, b)| v + b.scale(a))
+        });
+        let mut total = ZERO;
+        for tile in &layout.tiles {
+            let coeff: [[K; LIMBS]; 3] = from_fn(|c| {
+                from_fn(|j| {
+                    tile.columns.iter().enumerate().fold(ZERO, |v, (k, &col)| {
+                        v + end.ec[col] * beta[c * WIDTH + j + tile.plane + k]
+                    })
+                })
+            });
+            let rows = &end.er[tile.row..][..tile.rows];
+            let src = &w[tile.first..][..tile.rows * 64];
+            let packed = pack_rows(rows);
+            let mut scratch = vec![[0; LIMBS]; packed.len()];
+            for col in 0..64 {
+                let mut dot = Dot::default();
+                for c in 0..3 {
+                    let sums = contract_limbs(&packed, src, col, c, &mut scratch);
+                    for (s, a) in sums.into_iter().zip(&coeff[c]) {
+                        dot.add(&s, a);
+                    }
+                }
+                total = total + dual[col] * dot.value();
+            }
         }
-        result
+        for i in 0..AUX {
+            let r = self.data + i;
+            let mut dot = Dot::default();
+            for j in 0..64 {
+                let mut v = ZERO;
+                for k in 0..REPS {
+                    v = v + self.mu[k].scale(self.extras[k][64 * i + j]);
+                }
+                dot.add(&v, &dual[j]);
+            }
+            total = total + dot.value() * end.er[r % h] * end.ec[r / h];
+        }
+        total
     }
+}
+
+use core::arch::wasm32::*;
+
+// Pairs of rows occupy alternating lanes. The three 12-bit pieces of
+// each row weight fit signed i16. Even 1024 rows times 84 times 4095
+// fit in a signed i32 accumulator.
+type PackedRow = [v128; 6];
+fn pack_rows(rows: &[K]) -> Vec<PackedRow> {
+    assert!(rows.len() <= 1024);
+    rows.chunks(2)
+        .map(|pair| {
+            from_fn(|i| {
+                let v: [i16; 8] = from_fn(|j| {
+                    let k = (i / 3) * 4 + j / 2;
+                    ((pair.get(j % 2).unwrap_or(&ZERO).0[k] >> ((i % 3) * 12)) & 4095) as i16
+                });
+                unsafe { std::mem::transmute(v) }
+            })
+        })
+        .collect()
+}
+
+#[inline(never)]
+fn contract_limbs(
+    rows: &[PackedRow],
+    src: &[F],
+    col: usize,
+    c: usize,
+    packed: &mut [[u32; LIMBS]],
+) -> [K; LIMBS] {
+    // Split each pair once. Accumulate two limbs at a time to keep
+    // the twelve partial sums in registers during the row loop.
+    debug_assert_eq!(packed.len(), rows.len());
+    for (p, pair) in packed.iter_mut().zip(src.chunks(128)) {
+        let x = digits(pair[col].0[c]);
+        let y = digits(pair.get(col + 64).unwrap_or(&crate::field::ZERO).0[c]);
+        for j in 0..LIMBS {
+            p[j] = (x[j] | (y[j] << 16)) as u32;
+        }
+    }
+    let mut out = [ZERO; LIMBS];
+    for j in (0..LIMBS).step_by(2) {
+        let mut a = [i32x4_splat(0); 6];
+        let mut b = a;
+        for (row, pair) in rows.iter().zip(packed.iter()) {
+            let x = u32x4_splat(pair[j]);
+            let y = u32x4_splat(pair[j + 1]);
+            for k in 0..6 {
+                a[k] = i32x4_add(a[k], i32x4_dot_i16x8(row[k], x));
+                b[k] = i32x4_add(b[k], i32x4_dot_i16x8(row[k], y));
+            }
+        }
+        for (u, dst) in [a, b].into_iter().zip(&mut out[j..]) {
+            let a: [[u32; 4]; 6] = unsafe { std::mem::transmute(u) };
+            *dst = K(from_fn(|j| {
+                let v = |k: usize| a[j / 4 * 3 + k][j % 4] as u64;
+                reduce(v(0) + (v(1) << 12) + (v(2) << 24))
+            }));
+        }
+    }
+    out
+}
+
+#[inline(always)]
+fn digits(v: u64) -> [u64; LIMBS] {
+    // The radix-85 pair table fits in 15 KiB and avoids dividing
+    // each of the ten digits separately.
+    const RADIX: u32 = 85 * 85;
+    static PAIR: [[u8; 2]; RADIX as usize] = {
+        let mut t = [[0; 2]; RADIX as usize];
+        let mut i = 0;
+        while i < RADIX as usize {
+            t[i] = [(i % 85) as u8, (i / 85) as u8];
+            i += 1;
+        }
+        t
+    };
+    const B: u64 = (RADIX * RADIX) as u64;
+    let m = v / B;
+    let hi = m / B;
+    let four = |v: u32| [PAIR[(v % RADIX) as usize], PAIR[(v / RADIX) as usize]];
+    let [[a, b], [c, d]] = four((v - m * B) as u32);
+    let [[e, f], [g, h]] = four((m - hi * B) as u32);
+    let [i, j] = PAIR[hi as usize];
+    [a, b, c, d, e, f, g, h, i, j].map(u64::from)
 }
 
 type Gram = [i64; 64];
@@ -822,25 +764,11 @@ impl Hop {
         let es = eq(&r[self.rows..self.rows + 3]);
         let ec = eq(&r[self.rows + 3..]);
         let mut coeff = ZERO;
-        if offset != 0 {
-            for (i, row) in f.q.iter().enumerate() {
-                let j = i + offset;
-                let w = er[j % self.h] * ec[j / self.h];
-                for s in 0..8 {
-                    coeff = coeff + row[s] * es[s] * w;
-                }
-            }
-        } else {
-            for (col, &u) in f.q.chunks(self.h).zip(&ec) {
-                let mut v = ZERO;
-                for s in 0..8 {
-                    let mut d = Dot::default();
-                    for (q, x) in col.iter().zip(&er) {
-                        d.add(x, &q[s])
-                    }
-                    v = v + d.value() * es[s];
-                }
-                coeff = coeff + v * u;
+        for (i, row) in f.q.iter().enumerate() {
+            let j = i + offset;
+            let w = er[j % self.h] * ec[j / self.h];
+            for s in 0..8 {
+                coeff = coeff + row[s] * es[s] * w;
             }
         }
         Ok(End {
@@ -852,53 +780,83 @@ impl Hop {
             claim,
         })
     }
-    fn equations(self, keys: &Keys, t: &Wire, cm: &[K], ev: &[K], e: End, a: Vec<Slots>) -> Form {
-        let mut f = Form::new(self.next);
-        f.bind(keys, t, self.id + 1, self.off, self.cm, cm);
-        f.bind(keys, t, self.id + 2, self.off + self.cm, self.ev, ev);
+    // Draw the previous fold's coefficients before reading any new
+    // rounds. The claim only needs the images. Contract the three public
+    // matrices at the checked point instead of projecting every row.
+    fn equations(
+        self,
+        keys: &Keys,
+        t: &mut Wire,
+        cm: &[K],
+        ev: &[K],
+        e: End,
+        a: Vec<Slots>,
+        next: Hop,
+    ) -> Check<End> {
+        let ca = t.alpha(self.id + 1, 6);
+        let ea = t.alpha(self.id + 2, 6);
         let b = t.coin("sumcheck endpoint", 0);
-        f.target = f.target + b * e.claim;
-        for (i, &x) in e.mask.iter().enumerate() {
-            f.plane(
-                self.off + (self.m * self.rank + i / 8) * PLANES,
-                i % 8,
-                b * x,
-                PLANES,
-            );
-        }
         let alpha = t.alpha(self.id, self.rank);
-        let mut adj = vec![[ZERO; 8]; self.n];
-        keys.project(self.id, &alpha, &mut adj);
         let y = t.alpha(self.id + 3, 1);
-        for (i, row) in adj.iter().enumerate() {
-            for s in 0..8 {
-                f.plane(
-                    i * self.dz,
-                    s,
-                    row[s] + if i < self.h { y[s] * e.er[i] } else { ZERO },
-                    self.dz,
-                );
-            }
+        let mut f = Form::new(0);
+        f.target = b * e.claim;
+        for (&v, &w) in ca.iter().zip(cm).chain(ea.iter().zip(ev)) {
+            f.target = f.target + v * w;
         }
+        let mut end = next.reduce(t, f, 0)?;
+        let rings: Vec<_> = (0..self.next)
+            .map(|i| end.er[i % next.h] * end.ec[i / next.h])
+            .collect();
+        let (z, images) = rings.split_at(self.off);
+        let (cm, ev) = images.split_at(self.cm);
+        let plane = |chunk: &[K]| chunk.iter().rev().fold(ZERO, |v, &x| v.scale(BASE) + x);
+        let z: Vec<_> = z.chunks_exact(self.dz).map(plane).collect();
+        let es = &end.es;
+        let mut v = keys.apply(self.id, &alpha, &z, es)
+            + keys.apply(self.id + 1, &ca, cm, es)
+            + keys.apply(self.id + 2, &ea, ev, es);
+        let mut d = Dot::default();
+        for (x, r) in z[..self.h].iter().zip(&e.er) {
+            d.add(x, r);
+        }
+        let mut inner = Dot::default();
+        let mut cross = Dot::default();
+        for s in 0..8 {
+            inner.add(&y[s], &es[s]);
+            cross.add(&e.es[s], &es[s]);
+        }
+        v = v + d.value() * inner.value();
+        let eval = b * e.coeff * cross.value();
+        let m = self.m * self.rank * PLANES;
+        for (j, mask) in e.mask.chunks(8).enumerate() {
+            let mut dot = Dot::default();
+            for (x, y) in mask.iter().zip(es) {
+                dot.add(x, y);
+            }
+            v = v + b * dot.value() * plane(&cm[m + j * PLANES..][..PLANES]);
+        }
+        let alpha: Vec<_> = alpha
+            .iter()
+            .enumerate()
+            .map(|(i, &x)| x * es[i % 8])
+            .collect();
+        let y: Slots = from_fn(|s| y[s] * es[s]);
         for (j, freq) in a.iter().enumerate() {
-            for s in 0..8 {
-                for k in 0..self.rank {
-                    f.plane(
-                        self.off + (j * self.rank + k) * PLANES,
-                        s,
-                        ZERO - alpha[k * 8 + s] * freq[s],
-                        PLANES,
-                    );
+            for k in 0..self.rank {
+                let mut d = Dot::default();
+                for (x, y) in alpha[8 * k..].iter().zip(freq) {
+                    d.add(x, y);
                 }
-                f.plane(
-                    self.off + self.cm + j * PLANES,
-                    s,
-                    b * e.coeff * e.ec[j] * e.es[s] - y[s] * freq[s],
-                    PLANES,
-                );
+                v = v - d.value() * plane(&cm[(j * self.rank + k) * PLANES..][..PLANES]);
             }
+            let mut d = Dot::default();
+            for (x, y) in y.iter().zip(freq) {
+                d.add(x, y);
+            }
+            v = v + (eval * e.ec[j] - d.value()) * plane(&ev[j * PLANES..][..PLANES]);
         }
-        f
+        end.coeff = v;
+        Ok(end)
     }
 }
 
@@ -1082,24 +1040,24 @@ pub fn verify(
 ) -> Check<usize> {
     let (rings, hops) = layout(count, len, folded)?;
     let mut tr = blake3::Hasher::new();
-    tr.update(b"sparkprove/r36/cascade/v4\0").update(seed);
+    tr.update(b"sparkprove/r36/cascade/v5\0").update(seed);
     let mut t = Wire { tr, buf };
     KEYS.with_borrow(|keys| {
         let mut prev: Option<(Hop, Vec<K>, Vec<K>, End, Vec<Slots>)> = None;
         for h in hops {
             let image = t.image(if h.dz == 0 { h.m * h.rank } else { 6 })?;
             let end = if let Some((p, cm, ev, end, a)) = prev.take() {
-                let f = p.equations(keys, &t, &cm, &ev, end, a);
-                let end = h.reduce(&mut t, f, 0)?;
+                let end = p.equations(keys, &mut t, &cm, &ev, end, a, h)?;
                 profile("cap fold");
                 end
             } else {
                 let (f, lift) = bridge(&mut t, rings, count, img, target)?;
                 let mut e = h.reduce(&mut t, f, rings - PLANES)?;
                 profile("cap first sumcheck");
-                e.coeff = e.coeff + lift.matrices(keys, h.h, &e);
+                let layout = &keys.layouts[&(count, len, folded)];
+                e.coeff = e.coeff + lift.matrices(keys, layout, h.h, &e);
                 profile("cap matrices");
-                e.coeff = e.coeff + lift.at(w, count, folded, h.h, &e);
+                e.coeff = e.coeff + lift.at(w, layout, h.h, &e);
                 profile("cap lift");
                 e
             };

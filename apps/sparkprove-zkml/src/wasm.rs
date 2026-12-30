@@ -10,6 +10,7 @@ mod field;
 mod freivalds_zk;
 #[path = "../../sglang-tpu-prove/src/kernels_portable.rs"]
 mod kernels;
+mod lift;
 #[path = "wasm/limbs.rs"]
 mod limbs;
 mod metal;
@@ -29,6 +30,8 @@ mod stream;
 mod sumcheck;
 mod terminal;
 mod transcript;
+#[path = "wasm/xof.rs"]
+mod xof;
 
 use moe_transformer::{run, Model, Shape};
 use ntt::{Key, RootKey, BLIND, C, D};
@@ -73,7 +76,7 @@ impl Verifier {
         };
         // Warm the common attention lengths. Keep one more template
         // for other lengths, including when supplied by the host.
-        for n in [8, 64] {
+        for n in [64, 8] {
             v.prepare(n)?;
         }
         Ok(v)
@@ -86,7 +89,7 @@ impl Verifier {
             return Err("sequence length");
         }
         let m = &self.model;
-        let (_, c) = run(m, &vec![0; n], 1, Mode::Verify, Some(&[0]));
+        let (_, mut c) = run(m, &vec![0; n], 1, Mode::Verify, Some(&[0]));
         let h = m.h;
         let k = (m.k + (c.bits * c.lanes()).div_ceil(h)).next_multiple_of(64);
         let size = h
@@ -125,6 +128,9 @@ impl Verifier {
         }
         cap::prepare(count, len, folded)?;
         self.graphs.retain(|&t, _| matches!(t, 8 | 64));
+        c.plan = freivalds_zk::circuit::Plan::compile(&c, m);
+        // The verifier uses only the compiled linear rows.
+        c.linear = Vec::new();
         self.graphs.insert(n, c);
         Ok(())
     }

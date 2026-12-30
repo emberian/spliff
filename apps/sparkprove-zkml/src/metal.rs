@@ -2,7 +2,10 @@
 use crate::transcript::Coins;
 use crate::{field::*, ntt::*};
 use rayon::prelude::*;
-use std::ffi::{c_char, c_void};
+#[cfg(not(target_arch = "wasm32"))]
+use std::ffi::c_char;
+use std::ffi::c_void;
+#[cfg(not(target_arch = "wasm32"))]
 extern "C" {
     fn gpu_init(source: *const c_char) -> i32;
     fn gpu_run(
@@ -15,6 +18,13 @@ extern "C" {
         output: i32,
     ) -> i32;
 }
+// Only native provers can dispatch Metal kernels. Keep the verifier
+// free of GPU imports even when a caller retains a proving branch.
+#[cfg(target_arch = "wasm32")]
+pub fn init() {
+    unreachable!("prover only")
+}
+#[cfg(not(target_arch = "wasm32"))]
 pub fn init() {
     static START: std::sync::Once = std::sync::Once::new();
     START.call_once(|| {
@@ -30,6 +40,11 @@ type Buf = (*const c_void, usize);
 fn buf<T>(x: &[T]) -> Buf {
     (x.as_ptr().cast(), std::mem::size_of_val(x))
 }
+#[cfg(target_arch = "wasm32")]
+fn launch<T>(_: i32, _: usize, _: usize, _: &[Buf], _: usize, _: &mut [T]) {
+    unreachable!("prover only")
+}
+#[cfg(not(target_arch = "wasm32"))]
 fn launch<T>(op: i32, x: usize, y: usize, inputs: &[Buf], j: usize, out: &mut [T]) {
     let mut a = inputs.to_vec();
     a.insert(j, (out.as_mut_ptr().cast(), std::mem::size_of_val(out)));

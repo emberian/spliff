@@ -2,9 +2,9 @@
 
 This experimental prover takes a fixed INT4 model, public prompt IDs and a greedy decoding length. A separate CPU verifier reads the previously pinned model digest, expected token sequence and proof from three files. It has no weight file, activation trace, router choices or prover-generated constraint list.
 
-**The single-threaded Wasm verifier misses the 8 ms target.** The locked Node run measured **156.343 ms** for `61-4` and **149.838 ms** for `8-1`. Both original packets passed native and Wasm verification. The proofs were **104,719 bytes (102.26 KiB)** and **104,591 bytes (102.14 KiB)** respectively. See [measurements](#measurements-on-apple-silicon) for the breakdown.
+**The single-threaded Wasm verifier misses the 8 ms target.** The locked Node run measured wall medians of **98.987 ms** for `61-4` and **95.515 ms** for `8-1`. Both packets passed native and Wasm verification. The proofs were **104,798 bytes (102.34 KiB)** and **104,589 bytes (102.14 KiB)** respectively. See [measurements](#measurements-on-apple-silicon) for the thread CPU times and stage breakdown.
 
-The 14,404-byte `SPINT4-3` model file and offline root layout are unchanged. **Regenerate proofs with this revision.** The fourth fold, final digit encoding, R36 cascade widths and bridge transcript domain changed. Keep the prover and verifier on the same revision.
+The 14,404-byte `SPINT4-3` model file and offline root layout are unchanged. **Regenerate proofs with this revision.** The intermediate digit fold heights, base-85 plane order and cross-field check changed. The R36 cascade uses transcript domain v5. Keep the prover and verifier on the same revision.
 
 **Research use only.** While [`security.py`](security.py) evaluates core-SVP lattice estimates for every Module-SIS and Module-LWE parameter row, the full end-to-end interactive-to-Fiat–Shamir reduction and cross-field limb argument still require independent cryptographic review. Use synthetic or non-confidential data when evaluating experimental builds.
 
@@ -68,30 +68,37 @@ The public mask marks unused matrix rows, column padding, padded token rings in 
 
 This layout trades verifier work for a larger prover witness. The `61-4` instance has 1,792 columns including weights and padding, so it has 114,688 blocks and 29,360,128 projected digits. The prover keeps the three coefficient vectors factored until the opening needs their entries. A bound assuming at most 32,768 blocks does not describe this instance.
 
-The verifier uses one token template. [The adjoint](src/freivalds_zk.rs) groups aligned attention rows by head, combines lookup selector equations and saturation pairs, and shares work across repeated matrix spans. It uses suffix sums for causal KV references and keeps the prompt, generated IDs and argmax constraints explicit. The `61-4` request has 64 evaluated positions because the last output is never fed back. Gate and token weights still depend on the packet transcript.
+The Wasm verifier [compiles each token template](src/wasm/circuit.rs) during preparation. A flat span table references distinct bit windows within a column. The plan stores linear terms by row with their constant offsets, groups saturation pairs and splits products into tiles of 256 that share a high equality weight. [The adjoint](src/freivalds_zk.rs) also groups aligned attention rows by head, reuses selector weights within 512-bit windows and contracts complete routed feature blocks 32 features at a time. It uses suffix sums for causal KV references. Prompt and answer IDs, argmax constraints, transcript weights and the sumcheck points are still evaluated for each packet. The `61-4` request has 64 evaluated positions because the last output is never fed back.
 
 ### How the opening fits on the wire
 
 1. [The 61-bit opening](src/outer.rs) starts with the bit columns and two balanced radix-65,536 splits. If the third carry exceeds 200,000 digits, one further split runs. Each step binds the columns and masks before the linear reduction and the evaluations before the sparse ring challenges. The Gram diagonal has a separate random linear check.
 2. [The bridge](src/terminal.rs) replaces seven online 61-bit root images (nine with four folds) with rank-six commitments of 1,728 bytes each over `R₃₆ = (ℤ/qℤ)[X]/(X⁶⁴+1)`, where `q = 2³⁶ − 303`. The pinned offline root remains public. A rank-seven commitment of 2,016 bytes binds the final folded digits. Each preimage includes 23 uniform base-85 blinding rings. Each 2,048-ring block has a distinct key stream. Native builds use batched Accelerate SGEMM by default. Set `SPARK_R36_AMX=0` for integer slot products.
-3. [The cross-field check](csrc/cap.cpp) expands the root coordinates in ten balanced base-85 digits and each final root-preimage digit in three. It encodes each signed coefficient of the final folded column in five base-85 digits. For each component of the cubic field equation the prover encodes a quotient and ten internal carries. The first ring commitment of the cascade binds these and the lift masks. Eleven radix-64 limb equations per component express the integer equality with zero outside carries. Five random projections check the limbs, sending seven masked extension coordinates each while the verifier derives the constant coordinate from the public equation.
+3. [The cross-field check](csrc/plane_lift.hpp) represents root coordinates in ten balanced base-85 digits, final root-preimage digits in three and signed folded coefficients in five. Each group of 64 values contributes one ring per digit plane. For each cubic field component, the prover also commits to a 14-digit quotient and 22 internal carries, with zero exterior carries. The 23 coefficients of `∑ Wⱼ(X) Dⱼ(X) − p(X) Q(X) − T(X) = (85 − X) C(X)` express the integer equation at `X = 85`. Here `W` denotes the public weights, `D` the private digit polynomials, `Q` the quotient, `T` the public target and `C` the carries. Five random projections cover all 69 coefficients. Each sends seven masked extension coordinates. The verifier derives the constant coordinate from the public equation.
 4. The `R_36` cascade works with eight slots per ring over the degree-eight extension of the 36-bit field. Its four inner folds use `cols = {32, 12, 8, 6}`, `ranks = {5, 5, 5, 5}` and `planes = {3, 2, 2, 2}`, applying a three-plane balanced base-149 norm reset on hop 0 (`m = 32`) while packing centered commitment and evaluation images into five base-149 planes. Every fold challenge `c` satisfies `‖c‖₁ = 50` and `|c(ζ)|² ≤ 289` (`‖c‖_op ≤ 17`, leaving `> 2^{128}` accepted challenges per column), and each row of `m` challenges satisfies `∑_j |c_j(ζ)|² ≤ row_op(m)`.
 5. Three `LeafRank = 27` terminal columns (`m_leaf = 3`) each include mask planes and `51` base-85 blinding rings (`27 + 24`, providing `24` uniform base-85 MLWE secret rings = `141.4` PQ bits, and `137.8` PQ bits for the matched layout under relaxed-opening MSIS binding). The terminal discrete-Gaussian width is derived from the public worst-case `‖shift‖²` via mixed radix-three / radix-two CDT convolution (matched layout with `threes = 10, twos = 1`, `σ ≈ 2^{19.93}`) with `α = 3.5` (`Wide = 7/2`, `M ≈ 32.12`). Only this terminal opening retries. No layer has a rejection loop. The verifier checks the evaluation claim, `14σ` `L_∞` and `L_2` bounds, shortest canonical Golomb–Rice encoding and exact end of file.
 
 ### Fold sizes and parameter checks
 
-A digit fold with height `h` and `k` columns produces `2h + 10,240k + 21,504` radix-65,536 digits on the matched shapes. [BLIND](src/ntt.rs) is already `(7 + 13) × 256 = 5,120` coefficients. Two blinded roots and two digits per folded blind contribute `5,120 + 5,120 + 2 × 5,120 = 20,480` digits. Mask padding contributes another 1,024. The commitment and evaluation images cost 10,240 digits **per column**. Setting the last height to 2,048 for the `61-4` carry would require 219 columns and increase that term alone to 2,242,560 digits.
+A digit fold with height `h` and `k` columns produces `2h + 10,240k + 21,504` radix-65,536 digits on the matched shapes. [BLIND](src/ntt.rs) is already `(7 + 13) × 256 = 5,120` coefficients. Two blinded roots and two digits per folded blind contribute `5,120 + 5,120 + 2 × 5,120 = 20,480` digits. Mask padding contributes another 1,024. The commitment and evaluation images cost 10,240 digits **per column**. The fixed 21,504 digits already exceed 16,384. For the `61-4` input of 478,208 digits to fold 4, height 8,192 needs 59 columns and 604,160 image digits alone. Height 4,096 needs 117 columns and 1,198,080 image digits.
+
+The verifier reads the second fold's key again at the third fold. [The height selection](src/outer.rs) gives that key a higher cost when balancing it against extra images. It also halves the third height when doing so preserves the final height and column count. Each entry below gives the output digit count and the digit fold dimensions `h × k`.
 
 | Packet | Bit fold | Digit fold 2 | Fold 3 | Fold 4 |
 |---|---:|---:|---:|---:|
-| `61-4` | 48,276,480 | 2,022,400 | 447,488 | 224,256 |
-| `8-1` | 29,533,184 | 1,653,760 | 416,768 | 224,256 |
+| `61-4` | 48,276,480 | 2,440,192 (262,144 × 185) | 478,208 (131,072 × 19) | 234,496 (65,536 × 8) |
+| `8-1` | 29,533,184 | 1,702,912 (262,144 × 113) | 418,816 (65,536 × 26) | 224,256 (65,536 × 7) |
 
-Both final folds use `h = 65,536` and `k = 7`. The last 70,656 pairs of carry digits represent folded coefficients `lo + 65,536 × hi`. Their weights are `w` and `65,536 × w`. [The bridge](src/terminal.rs) opens each pair as a single coefficient with weight `w`. Five balanced base-85 digits cover the entire signed range. This saves 70,656 digits, or 1,104 rings, over encoding the two halves separately.
+The last 70,656 pairs of carry digits represent folded coefficients `lo + 65,536 × hi`. Their weights are `w` and `65,536 × w`. [The bridge](src/terminal.rs) opens each pair as a single coefficient with weight `w`. Five balanced base-85 digits cover the entire signed range. This saves 70,656 digits, or 1,104 rings, over encoding the two halves separately.
 
-The four-fold layout saves 4,344 bytes of outer messages on `61-4` compared with five folds. The tradeoff is a larger bridge, **12,166 rings** compared with 10,804 previously. Nine deferred roots contribute 303 rings each, the final digit root contributes 9,431 rings and the lift takes eight rings. The deferred roots alone exceed 1,500 rings. The R36 cascade reduces the count to 2,177, 792, 506 and 418 before the three 206-ring terminal columns.
+Nine deferred roots contribute 303 rings each. Six auxiliary rings and five mask rings cover the lift. Both cascades end with three 206-ring terminal columns.
 
-[`security.py`](security.py) checks the matched layout by default. With `--profile FILE` it checks the number of deferred roots, the compact digit count and every recorded cascade shape. Both matched profiles and the default run passed the 135-bit threshold on every Module-SIS and Module-LWE row. The lowest reported estimates were **137.8 PQ bits and 156.5 classical bits** for terminal binding. The final digit root hiding estimate was 138.8 PQ bits. These are parameter estimates only.
+| Packet | Final digit root (rings) | Bridge (rings) | R36 fold outputs (rings) |
+|---|---:|---:|---|
+| `61-4` | 9,911 | 12,649 | 2,222 → 800 → 508 → 418 |
+| `8-1` | 9,431 | 12,169 | 2,177 → 792 → 506 → 418 |
+
+[`security.py`](security.py) defaults to the larger matched layout. With `--profile FILE` it checks the digit count recurrence, each column height against the existing 2²⁰-digit bound, the number of deferred roots, the compact digit count and every recorded cascade shape. Both matched profiles and the default run passed the 135-bit threshold on every Module-SIS and Module-LWE row. The lowest reported estimates were **137.8 PQ bits and 156.5 classical bits** for terminal binding. The final digit root hiding estimate was 138.8 PQ bits. These are parameter estimates only.
 
 ## Measurements on Apple Silicon
 
@@ -120,27 +127,29 @@ The `bench` command also produces `8-4` and `64-1`. The `moe-scaling` command ru
 
 ### Native results
 
-The shared Apple M2 Max used 10 Rayon threads and one Accelerate thread. The offline commitment took 167.108 ms. Inference is a median. Proving and standalone verification are single wall-time measurements during packet generation. The verification column excludes process launch.
+The shared Apple M2 Max used 10 Rayon threads and one Accelerate thread. The offline commitment took 692.698 ms. Inference is a median. Proving and standalone verification are single wall-time measurements during packet generation. The verification column excludes process launch.
 
 | Packet | Greedy output IDs | Native inference (ms) | Prove (ms) | Standalone CPU verify (ms) | Proof bytes |
 |---|---|---:|---:|---:|---:|
-| `61-4` | 364, 397, 25, 416 | 44.659 | 3,229.422 | 91.695 | 104,719 |
-| `8-1` | 356 | 8.730 | 1,959.984 | 99.427 | 104,591 |
+| `61-4` | 364, 397, 25, 416 | 210.928 | 11,118.256 | 434.145 | 104,798 |
+| `8-1` | 356 | 14.174 | 7,832.315 | 582.203 | 104,589 |
 
 The prover skipped 605,497 of 1,310,720 activation rings on `61-4` and 229,324 of 589,824 on `8-1`. Both skipped 75% of routed input rings. Terminal randomness changes the encoded response length between runs.
 
 ### Single-threaded WebAssembly verifier
 
-[The benchmark](bench_wasm.mjs) checks both original proofs and ten mutations per case. It changes roots, sumchecks, the last digit fold, the start and middle of the cascade, the response, a prompt token and an output token. It also tests truncation and trailing data. It then runs five warmups and 21 timed calls per packet. Each timed call verifies the entire packet again. File I/O, upload, compilation, instantiation and model preparation are outside the timer. The process fails a correctness check immediately and exits 1 if either **wall median** is at least 8.0 ms. Node versions with `process.threadCpuUsage` also report the thread CPU median.
+[The benchmark](bench_wasm.mjs) checks both original proofs and ten mutations per case. It changes a root, a sumcheck, bytes at offsets 20,000 and 25,000, the middle of the cascade, the response, a prompt token and an output token. It also tests truncation and trailing data. It then runs five warmups and 21 timed calls per packet. Each timed call verifies the entire packet again. File I/O, upload, compilation, instantiation and model preparation are outside the timer. The process fails a correctness check immediately and exits 1 if either **wall median** is at least 8.0 ms. Node versions with `process.threadCpuUsage` also report the thread CPU median.
 
-The 591,213-byte release module uses SIMD128, unshared memory and no imports. The benchmark used one Node.js v26.13.0 thread (V8 14.6.202.34-node.40, arm64) with no workers. Preparation took 451.371 ms. Linear memory after model preparation grew from 243.56 MiB to 280.31 MiB.
+The 638,617-byte release module uses SIMD128, unshared memory and no imports. The benchmark used one Node.js v26.13.0 thread (V8 14.6.202.34-node.40, arm64) with no workers. Preparation took 486.910 ms. A separate run measured 281.75 MiB of linear memory after preparation and 297.13 MiB after both packets.
 
-Both proofs passed and all ten mutations per proof were rejected. **The locked run exited 1** because both medians exceeded the time limit. The previously published wall medians were 209.139 and 206.401 ms. A rerun of the unmodified baseline on this shared machine measured 245.556 and 227.600 ms.
+Both proofs passed and all ten mutations per proof were rejected. **The locked run exited 1** because both wall medians exceeded the time limit. At `157ff73` the published medians were 156.343 and 149.838 ms. Rerunning the previous 591,213-byte module with its own packets on this shared machine gave 162.614 and 159.818 ms. The new wall medians are 39% and 40% lower than that rerun. Load varied during testing, particularly during native proof generation.
 
 | Packet | Proof bytes | Thread CPU median (ms) | Wall median (ms) | Wall minimum (ms) |
 |---|---:|---:|---:|---:|
-| `61-4` | 104,719 | 156.352 | 156.343 | 154.501 |
-| `8-1` | 104,591 | 149.844 | 149.838 | 148.261 |
+| `61-4` | 104,798 | 98.954 | 98.987 | 96.701 |
+| `8-1` | 104,589 | 94.361 | 95.515 | 89.717 |
+
+An earlier run with the same release module size and packets measured 100.419 ms wall and 100.315 ms thread CPU for `61-4`, and 94.080 ms wall and 93.881 ms thread CPU for `8-1`.
 
 #### Stage diagnostics
 
@@ -149,24 +158,33 @@ CARGO_TARGET_DIR=target/profile ./build_wasm.sh --features profile
 node bench_wasm.mjs --profile target/accepted-proof target/profile/wasm32-unknown-unknown/release/spark_verifier.wasm
 ```
 
-This separate build imports a timing callback and reports the second verification per packet. These are single thread CPU samples in milliseconds, with totals summed from rounded stage values. The first R36 sumcheck and matrix work are grouped because their order changed.
+This separate build imports a timing callback and reports the second verification per packet. The entries are single thread CPU samples in milliseconds. Totals sum the rounded stage values. The samples are independent of the 21-trial release medians.
 
-| Stage | `61-4` before | `61-4` now | `8-1` before | `8-1` now |
-|---|---:|---:|---:|---:|
-| Commitments through Gram, including Bin1 | 15.123 | 14.471 | 14.492 | 13.535 |
-| Spans, GEMM, gates and remaining circuit | 39.328 | 38.442 | 35.923 | 34.451 |
-| Bit-column fold | 1.396 | 1.384 | 0.937 | 0.872 |
-| All digit folds | 49.347 | 28.434 | 44.886 | 25.065 |
-| Bridge | 14.918 | 14.334 | 14.693 | 14.331 |
-| R36 matrices and first sumcheck | 32.348 | 10.029 | 32.468 | 9.741 |
-| Cross-field lift | 37.261 | 42.976 | 37.211 | 43.137 |
-| Four R36 folds | 13.601 | 12.262 | 20.389 | 12.498 |
-| Terminal response | 5.150 | 1.286 | 5.461 | 1.511 |
-| **Total** | **208.472** | **163.618** | **206.460** | **155.141** |
+| Stage | `61-4` | `8-1` |
+|---|---:|---:|
+| Commitments, bitness, projection, Bin1 and Gram | 1.909 | 2.232 |
+| Quadratic | 6.995 | 7.263 |
+| Spans | 5.522 | 6.840 |
+| GEMM | 3.968 | 4.052 |
+| Gates | 12.226 | 11.359 |
+| Remaining circuit | 4.190 | 3.435 |
+| Bit-column fold | 1.385 | 0.889 |
+| Digit fold 2 | 13.699 | 11.644 |
+| Digit fold 3 | 6.225 | 6.691 |
+| Digit fold 4 | 4.416 | 3.745 |
+| Bridge | 12.759 | 12.913 |
+| R36 first sumcheck | 1.092 | 1.127 |
+| R36 matrices | 9.143 | 9.311 |
+| Cross-field lift | 12.474 | 14.767 |
+| Four R36 folds | 5.045 | 6.886 |
+| Terminal response | 1.390 | 1.845 |
+| **Total** | **102.438** | **104.999** |
 
-The largest remaining cost is [the lift](src/wasm/cap.rs). It checks all five projections of 33 limb equations across the larger bridge. The public coefficients and sumcheck weights depend on the transcript. The small signed witness digits are private, so their magnitude bound does not apply to the verifier's dot products.
+The quadratic and circuit stages together still use 32.901 and 32.949 ms. [SIMD challenge generation](src/wasm/xof.rs) produces four consecutive blocks of the keyed BLAKE3 stream at once, preserving the original reader for rejection and short tails. The circuit plan saves repeated graph traversal, but every packet still has fresh gate coefficients and evaluation points.
 
-The baseline already cached static keys and split scalar multiplications at 31 and 18 bits. [The new 61-bit layout](src/wasm/simd.rs) pairs adjacent coordinates and streams contiguous stripes with SIMD128 widening products. [The reduction](src/wasm/limbs.rs) handles up to 512 rows with `u64` partial sums. The final adjoint reads the same layout. For the bridge and terminal response, [prepared R36 matrices](src/wasm/poly.rs) store degree-seven polynomials evaluated at 15 points. A product has degree at most 14. The verifier sums products across rings at each point before interpolating and reducing modulo `X⁸ − ω`.
+[The 61-bit key layout](src/wasm/simd.rs) pairs source rings in contiguous stripes for each output coordinate. SIMD128 widening products use a table of split request weights. [The reduction](src/wasm/limbs.rs) handles up to 512 rows with `u64` partial sums. The final adjoint reads the same layout. Digit folds together take 24.340 and 22.080 ms.
+
+[The lift layout](src/lift.rs) permutes committed rings so the digit planes for a group of weights share a sumcheck row. [The verifier](src/wasm/cap.rs) contracts these rows with SIMD128 signed dot products on 12-bit pieces, then applies the column weights and five limb projections. The matrix stage already used pre-expanded public keys at `157ff73`. Its remaining cost comes from multiplying by packet-specific weights. [Prepared R36 matrices](src/wasm/poly.rs) store degree-seven polynomials evaluated at 15 points. The maximum product degree is 14. The verifier sums products across rings before interpolation and reduction modulo `X⁸ − ω`. All four folds now use these tables at the next sumcheck point.
 
 #### Model preparation and ABI
 
@@ -187,14 +205,14 @@ The `CONE_PROFILE=1` offsets for the accepted `61-4` proof give the following si
 | Circuit commitments and sumchecks | 6,216 | 6,216 |
 | Bit-column fold | 3,144 | 9,360 |
 | Digit fold 2 | 4,728 | 14,088 |
-| Digit fold 3 | 4,488 | 18,576 |
-| Digit fold 4 | 4,392 | 22,968 |
-| Final digit commitment | 2,016 | 24,984 |
-| Masked lifts and four R36 folds | 18,160 | 43,144 |
-| Three terminal commitments and sumcheck | 24,336 | 67,480 |
-| Three combined slot evaluations | 864 | 68,344 |
-| Challenge digest | 32 | 68,376 |
-| Canonical Golomb–Rice Gaussian response | 36,343 | **104,719** |
+| Digit fold 3 | 4,536 | 18,624 |
+| Digit fold 4 | 4,392 | 23,016 |
+| Final digit commitment | 2,016 | 25,032 |
+| Masked lifts and four R36 folds | 18,160 | 43,192 |
+| Three terminal commitments and sumcheck | 24,336 | 67,528 |
+| Three combined slot evaluations | 864 | 68,392 |
+| Challenge digest | 32 | 68,424 |
+| Canonical Golomb–Rice Gaussian response | 36,374 | **104,798** |
 
 ### Validation
 
@@ -203,6 +221,10 @@ python3 -B security.py
 cargo test --locked --release
 cargo test --locked --release -p spark_verifier --tests
 cargo build --locked --release --manifest-path ../sglang-tpu-prove/Cargo.toml --target-dir "$PWD/target/downstream-validation"
+RUSTFLAGS="-C target-feature=+simd128" cargo build --locked --release --manifest-path ../sglang-tpu-prove/Cargo.toml \
+  --target-dir "$PWD/target/downstream-validation" --target wasm32-unknown-unknown --lib
+CARGO_TARGET_DIR=target/downstream-validation node ../sglang-tpu-prove/bench_qwen4_wasm.mjs \
+  ../sglang-tpu-prove/results/qwen4_35b_packet --components
 for name in 61-4 8-1; do
   python3 -B ../../scripts/test_proof_tampering.py --samples 20 --multi 4 --tamper-public \
     --public "target/accepted-proof/$name.req" --proof "target/accepted-proof/$name.bin" -- \
@@ -210,4 +232,4 @@ for name in 61-4 8-1; do
 done
 ```
 
-All 34 native release tests and three verifier tests passed. The verifier tests compare the split reductions with full-width arithmetic, the evaluated matrices with direct polynomial multiplication and the AES stream with native samples. The native tests cover block order, the Gram contraction against a dense reference, grouped rounding against individual equations, disjoint attention rows, CPU and Metal agreement, the public zero-skipping schedule and malformed proofs. The standalone verifier accepted each original and rejected all 37 test mutations per packet. The downstream `sglang-tpu-prove` release build also passed. The repository hygiene audit reported zero violations on a clean source snapshot including the new files. Run `python3 -B scripts/hygiene_audit.py` from a clean checkout before building. The audit flags generated build directories, including ignored ones.
+All 35 native release tests and four verifier tests passed. The verifier tests compare the split reductions with full-width arithmetic, the evaluated matrices with direct polynomial multiplication and the AES stream with native samples. The native tests compare the compiled plan to the original sparse adjoint and check the lift permutation. They also cover block order, the Gram contraction against a dense reference, grouped rounding against individual equations, disjoint attention rows, CPU and Metal agreement, the public zero-skipping schedule and malformed proofs. The standalone verifier accepted each original and rejected all 37 test mutations per packet. A separate Wasm check verified the small `3-2` packet with an explicitly prepared length of four. The downstream `sglang-tpu-prove` native and Wasm libraries share source files with this application. The native release build, Wasm library build and Wasm component checks passed. The component test checks the public files and a Bin1 contraction. The full downstream inference proof was unavailable. The repository hygiene rules reported zero violations over tracked and unignored source files, including the new files. Run `python3 -B scripts/hygiene_audit.py` from a clean checkout before building. The audit flags generated build directories, including ignored ones.

@@ -6,6 +6,10 @@ use crate::{
     field::*, moe_transformer::*, outer::*, positive_cone::*, sumcheck::Pair, transcript::*,
 };
 
+#[cfg(any(test, target_arch = "wasm32"))]
+#[path = "wasm/circuit.rs"]
+pub mod circuit;
+
 pub struct Eq {
     lo: Vec<F>,
     hi: Vec<F>,
@@ -83,10 +87,15 @@ impl Coeff {
             let salt: [u8; 32] = std::array::from_fn(|_| r.word() as u8);
             let mut out = vec![ZERO; n];
             out.par_chunks_mut(4096).enumerate().for_each(|(i, chunk)| {
-                let mut r =
-                    Coins::new(blake3::keyed_hash(&salt, &(i as u64).to_le_bytes()).as_bytes());
-                for x in chunk {
-                    *x = r.f();
+                let key = blake3::keyed_hash(&salt, &(i as u64).to_le_bytes());
+                #[cfg(target_arch = "wasm32")]
+                crate::xof::fill(key.as_bytes(), chunk);
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let mut r = Coins::new(key.as_bytes());
+                    for x in chunk {
+                        *x = r.f();
+                    }
                 }
             });
             out
@@ -457,7 +466,8 @@ fn public_gates(
     offset: usize,
     lo: &[F],
     suffix: &[F],
-    high: &Eq,
+    #[cfg(not(target_arch = "wasm32"))] high: &Eq,
+    #[cfg(test)] model: &Model,
 ) {
     let p = s.f.point.as_mut().unwrap();
     let n = c.tokens.len();
@@ -533,6 +543,15 @@ fn public_gates(
     // Accumulate a product row before applying its gate coefficient.
     // The right endpoint depends only on the KV source, so the token
     // contraction for that endpoint can move outside the product loop.
+    #[cfg(target_arch = "wasm32")]
+    let total = {
+        let (lin, lhs, rhs, tagged) = c.plan.evaluate(c, &a.gate, spans, point, &causal);
+        [
+            linear_span * lin[0] + linear * tagged + left * lhs[0] + right * rhs[0],
+            linear_bias * lin[1] + left_bias * lhs[1] + right_bias * rhs[1],
+        ]
+    };
+    #[cfg(not(target_arch = "wasm32"))]
     let total = c
         .gates
         .par_chunks(4096)
@@ -623,6 +642,22 @@ fn public_gates(
             [sum, bias]
         })
         .reduce(|| [ZERO; 2], |a, b| [a[0] + b[0], a[1] + b[1]]);
+    #[cfg(test)]
+    {
+        // Check the Wasm schedule against the original sparse equations,
+        // including the fallback for a pair spanning two tiles.
+        let plan = circuit::Plan::compile(c, model);
+        let values = plan.spans(p, c.cells.len());
+        assert_eq!(values, spans);
+        let (lin, lhs, rhs, tagged) = plan.evaluate(c, &a.gate, &values, point, &causal);
+        assert_eq!(
+            total,
+            [
+                linear_span * lin[0] + linear * tagged + left * lhs[0] + right * rhs[0],
+                linear_bias * lin[1] + left_bias * lhs[1] + right_bias * rhs[1],
+            ]
+        );
+    }
     p.total += total[0];
     s.f.v += total[1];
 }
@@ -637,6 +672,9 @@ pub fn adjoint(c: &Cone, m: &Model, a: Coeff, mut s: Adjoint) {
     // The verifier needs only an inner product. Evaluate bit spans once
     // and bypass the three dense per-cell gradient arrays entirely.
     let verifying = s.f.point.is_some();
+    #[cfg(target_arch = "wasm32")]
+    let spans = c.plan.spans(s.f.point.as_ref().unwrap(), c.cells.len());
+    #[cfg(not(target_arch = "wasm32"))]
     let spans: Vec<F> = if let Some(p) = s.f.point.as_ref() {
         let mut out = vec![ZERO; c.cells.len()];
         out.par_chunks_mut(4096)
@@ -688,6 +726,8 @@ pub fn adjoint(c: &Cone, m: &Model, a: Coeff, mut s: Adjoint) {
             let routed = sc::dot(&a.token, &eq(&p.r[8..8 + ed]));
             let ordinary = sc::dot(&a.token, &p.low).scale(128);
             let high_r = Eq::new(&p.r[8 + ed..]);
+            let prod = Eq::new(&s.r[5..]);
+            let byte_dot = sc::dot(&byte, &eq(&s.r[..5]));
             let mut gpos = 0;
             let offsets: Vec<_> = c
                 .gemms
@@ -707,12 +747,23 @@ pub fn adjoint(c: &Cone, m: &Model, a: Coeff, mut s: Adjoint) {
                     let mut sum = ZERO;
                     let mut val = ZERO;
                     for j in (0..col.width).step_by(32) {
-                        let mut block = ZERO;
-                        for (k, &w) in byte.iter().take((col.width - j).min(32)).enumerate() {
-                            let q = s.b * all.at(at + j + k) - s.linear * a.gate[col.gate + j + k];
-                            sum += q;
-                            block += q * w;
-                        }
+                        let block = if (at + j) % 32 == 0 && j + 32 <= col.width {
+                            // A full feature block shares the high product
+                            // coordinates. Its low equality weights sum to one.
+                            let gates = &a.gate[col.gate + j..][..32];
+                            let x = s.b * prod.at((at + j) / 32);
+                            sum += x - s.linear * gates.iter().copied().fold(ZERO, |v, w| v + w);
+                            x * byte_dot - s.linear * sc::dot(&byte, gates)
+                        } else {
+                            let mut v = ZERO;
+                            for (k, &w) in byte.iter().take((col.width - j).min(32)).enumerate() {
+                                let q =
+                                    s.b * all.at(at + j + k) - s.linear * a.gate[col.gate + j + k];
+                                sum += q;
+                                v += q * w;
+                            }
+                            v
+                        };
                         val += block * high_r.at((base + col.start) / 256 + j / 32);
                     }
                     val * routed - sum * spans[col.selector] * ordinary
@@ -890,7 +941,19 @@ pub fn adjoint(c: &Cone, m: &Model, a: Coeff, mut s: Adjoint) {
         s.f.v += bias * a.token.iter().copied().fold(ZERO, |s, x| s + x);
         #[cfg(target_arch = "wasm32")]
         crate::profile("gemm");
-        public_gates(c, &a, &mut s, &spans, pos, &lo, &suffix, &high);
+        public_gates(
+            c,
+            &a,
+            &mut s,
+            &spans,
+            pos,
+            &lo,
+            &suffix,
+            #[cfg(not(target_arch = "wasm32"))]
+            &high,
+            #[cfg(test)]
+            m,
+        );
         #[cfg(target_arch = "wasm32")]
         crate::profile("gates");
         pos += c.product_slots;
@@ -983,6 +1046,29 @@ pub fn adjoint(c: &Cone, m: &Model, a: Coeff, mut s: Adjoint) {
         let index = windows(&std::array::from_fn::<_, 16, _>(|i| F::base(i as u64)));
         let rows = windows(&row);
         let columns = cols.map(|v| windows(&v));
+        // In a 512-bit window all 32 selector bits have a common
+        // high multiplier. Reuse the six inner products across layers.
+        const W: usize = 512;
+        let cut_hi = cut + log(W);
+        let low_blocks = eq(&p.r[cut + 4..cut_hi]);
+        let high_blocks = Eq::new(&p.r[cut_hi..]);
+        let cache: Vec<_> = (0..=W - 32)
+            .map(|i| {
+                let project = |t: &[[F; 2]; 16], k: usize| {
+                    let block = i / 16 + k;
+                    let [a, b] = t[i % 16];
+                    a * low_blocks[block] + b * low_blocks.get(block + 1).copied().unwrap_or(ZERO)
+                };
+                [
+                    project(&ones, 0),
+                    project(&ones, 1),
+                    project(&index, 0).scale(16) + project(&index, 1),
+                    left * project(&rows, 0),
+                    right * project(&columns[0], 1),
+                    right * project(&columns[1], 1),
+                ]
+            })
+            .collect();
         let sums = c
             .lookups
             .par_iter()
@@ -991,36 +1077,49 @@ pub fn adjoint(c: &Cone, m: &Model, a: Coeff, mut s: Adjoint) {
             .with_min_len(128)
             .map(|(j, (l, &w))| {
                 let start = base + c.cells[l.row as usize].start as usize;
-                let shift = start % 16;
-                let block = start / 16;
-                let h = [
-                    outside.at(block),
-                    outside.at(block + 1),
-                    if shift == 0 {
-                        ZERO
-                    } else {
-                        outside.at(block + 2)
-                    },
-                ];
-                let project =
-                    |t: &[[F; 2]; 16], i: usize| t[shift][0] * h[i] + t[shift][1] * h[i + 1];
-                let x = project(&rows, 0);
-                let y = project(&columns[l.silu as usize], 1);
                 let out = l.out as usize;
                 let input = l.input as usize;
                 let g = &a.gate[l.gate..][..3];
-                let selectors = g[0] * project(&ones, 0)
-                    + g[1] * project(&ones, 1)
-                    + g[2] * (project(&index, 0).scale(16) + project(&index, 1) - spans[input]);
-                let v = outer.at(pos / 16 + j) * (left * w * x + right * y)
-                    + linear * (selectors - w * spans[out]);
+                let (factor, [a, b, i, x, y]) = if let Some(t) = cache.get(start % W) {
+                    (
+                        high_blocks.at(start / W),
+                        [t[0], t[1], t[2], t[3], t[4 + l.silu as usize]],
+                    )
+                } else {
+                    let shift = start % 16;
+                    let block = start / 16;
+                    let h = [
+                        outside.at(block),
+                        outside.at(block + 1),
+                        if shift == 0 {
+                            ZERO
+                        } else {
+                            outside.at(block + 2)
+                        },
+                    ];
+                    let project =
+                        |t: &[[F; 2]; 16], i: usize| t[shift][0] * h[i] + t[shift][1] * h[i + 1];
+                    (
+                        ONE,
+                        [
+                            project(&ones, 0),
+                            project(&ones, 1),
+                            project(&index, 0).scale(16) + project(&index, 1),
+                            left * project(&rows, 0),
+                            right * project(&columns[l.silu as usize], 1),
+                        ],
+                    )
+                };
+                let selectors = g[0] * a + g[1] * b + g[2] * i;
+                let v = factor * (outer.at(pos / 16 + j) * (w * x + y) + linear * selectors)
+                    - linear * (g[2] * spans[input] + w * spans[out]);
                 let target = g[0] + g[1] + g[2].times(128 - i64::from(c.cells[input].bias))
                     - w.times(c.cells[out].bias.into());
-                [v, bias * target]
+                [v, target]
             })
             .reduce(|| [ZERO; 2], |x, y| [x[0] + y[0], x[1] + y[1]]);
         p.total += sums[0];
-        s.f.v += sums[1];
+        s.f.v += bias * sums[1];
         pos += c.lookups.len() * 16;
     } else {
         for (l, &w) in c.lookups.iter().zip(&a.lut) {

@@ -26,13 +26,22 @@ pub fn finish([a, b, c, d, e, f]: [u64; 6]) -> u64 {
 #[inline(always)]
 pub fn product<const N: usize>(x: [u64; N], y: [u64; N]) -> u64 {
     const M: u64 = (1 << 61) - 1;
-    let (mut lo, mut mid, mut hi) = (0, 0, 0);
+    let (mut lo, mut mid, mut hi) = (0, 0u64, 0);
     for i in 0..N {
         let (a, b) = (x[i] & 0x7fffffff, x[i] >> 31);
         let (c, d) = (y[i] & 0x7fffffff, y[i] >> 31);
         lo += a * c;
-        mid += a * d + b * c;
+        if N == 3 {
+            // In a cubic product the same splits occur in all three
+            // outputs. One mixed multiplication suffices per term.
+            mid = mid.wrapping_add((a + b) * (c + d));
+        } else {
+            mid += a * d + b * c;
+        }
         hi += b * d;
+    }
+    if N == 3 {
+        mid = mid.wrapping_sub(lo).wrapping_sub(hi);
     }
     let q = (lo >> 61) + (mid >> 30) + (hi << 1);
     let upper = (q >> 45) * 49663;
