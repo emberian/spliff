@@ -26,8 +26,8 @@ fn mac(acc: &mut [v128; 3], x: v128, y: v128) {
     mac_packed(acc, a, b, c);
 }
 
-#[inline(never)]
-fn mac_packed(acc: &mut [v128; 3], a: v128, b: v128, c: v128) {
+#[inline(always)]
+pub(crate) fn mac_packed(acc: &mut [v128; 3], a: v128, b: v128, c: v128) {
     let ll = i64x2_extmul_low_u32x4(a, b);
     let hh = i64x2_extmul_high_u32x4(a, b);
     let t = i64x2_add(i64x2_extmul_low_u32x4(a, c), i64x2_extmul_high_u32x4(a, c));
@@ -39,7 +39,7 @@ fn mac_packed(acc: &mut [v128; 3], a: v128, b: v128, c: v128) {
 }
 
 #[inline(always)]
-fn lane_sum(acc: [v128; 3], lane: usize) -> u128 {
+pub(crate) fn lane_sum(acc: [v128; 3], lane: usize) -> u128 {
     let [l, m, h] = acc.map(|x| {
         if lane == 0 {
             u64x2_extract_lane::<0>(x) as u128

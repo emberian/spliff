@@ -33,7 +33,7 @@ use spliff_verify::{
     },
     pcs::{
         e4_sc_next, AlignedSeg, TreeCheckParams, DIGIT_OFFSET, DIGIT_POWERS, PCS_BLOCK, PCS_DIGITS,
-        PCS_LEAF_MAX, PCS_RANK, PCS_ULO_RINGS, W_POWERS,
+        PCS_RANK, PCS_ULO_RINGS, W_POWERS,
     },
     sumcheck::bank_width,
     tensor_bin1::{eq_e4, TensorBin1, R as BIN1_R},
@@ -1976,22 +1976,11 @@ fn prove_with_width(
         .collect();
 
     // Determine leaf column count ahead of time (deterministic from `fl.w0_total`!)
-    let leaf_rings = {
-        let mut cur = fl.w0_total;
-        while cur > PCS_LEAF_MAX {
-            cur = spliff_verify::pcs::AlignedLayerLayout::new(cur).total_rings;
-        }
-        cur
-    };
-    let two = leaf_rings + PCS_ULO_RINGS > 128;
+    let (short, leaf_rings, two) = fl.terminal_layout();
     let columns = if two { 4u8 } else { 3u8 };
 
     let mut tr = Transcript::new(&spliff_core::transcript::BEGIN_DOMAIN, &vk.vk_digest);
-    let domain: &[u8] = if wide {
-        b"folded/v2/k1024"
-    } else {
-        b"folded/v2"
-    };
+    let domain = spliff_verify::folded::folded_domain(wide);
     tr.absorb_bytes(domain, &[profile as u8, columns]);
     tr.absorb_bytes(b"statement", &statement_digest);
     tr.absorb_u64(tables.len() as u64);
@@ -2004,10 +1993,11 @@ fn prove_with_width(
     let mut sink = E4Sink::default();
 
     // 1. Stage-1 `X_C` committed under `U_C` BEFORE `J`!
+    let pcs_key = vk.pcs_key();
     let key: Vec<Ring60> = (0..S1_RANK * S1_BLOCK)
         .into_par_iter()
         .map(|i| {
-            let mut a = vk.pcs_key().inner[i / S1_BLOCK * PCS_BLOCK + i % S1_BLOCK];
+            let mut a = pcs_key.inner[i / S1_BLOCK * PCS_BLOCK + i % S1_BLOCK];
             transform_ring60(&mut a, true);
             a
         })
@@ -2027,7 +2017,7 @@ fn prove_with_width(
     }
     mark("images");
     let get_c = |i| c_ring(&fl, &images, i);
-    let tree_c = PcsTree::commit_source(vk.pcs_key(), fl.c_total, &get_c, resident.as_deref_mut())?;
+    let tree_c = PcsTree::commit_source(pcs_key, fl.c_total, &get_c, resident.as_deref_mut())?;
     extra_roots.extend_from_slice(&tree_c.root);
     tr.absorb_rings(b"folded/u-c", &tree_c.root);
     let stage1 = tr.squeeze_digest(b"folded/stage1");
@@ -2115,7 +2105,7 @@ fn prove_with_width(
             x_ygz[fl.g_seg.offset + d * fl.g_stride_rings + r_idx][c_idx] = ds[d];
         }
     }
-    let tree_ygz = PcsTree::commit(vk.pcs_key(), x_ygz);
+    let tree_ygz = PcsTree::commit(pcs_key, x_ygz);
     extra_roots.extend_from_slice(&tree_ygz.root);
     tr.absorb_rings(b"folded/u-ygz", &tree_ygz.root);
 
@@ -2139,13 +2129,11 @@ fn prove_with_width(
         return Err(ProveError::InvalidRow);
     }
     let get_z = |i| z_ring(&fl, &z_tables, i);
-    let tree_z = PcsTree::commit_source(vk.pcs_key(), fl.z_total, &get_z, resident.as_deref_mut())?;
+    let tree_z = PcsTree::commit_source(pcs_key, fl.z_total, &get_z, resident.as_deref_mut())?;
     drop(resident);
-    extra_roots.extend_from_slice(&tree_z.root);
-    tr.absorb_rings(b"folded/u-z", &tree_z.root);
 
     mark("commit_z");
-    // 5. Pack `W_0 = [tree_c.levels, tree_ygz.levels, tree_z.levels, 3 * root_lo]` and commit under `u_0`!
+    // W0 binds the two earlier trees and the Z input before the Gram challenges.
     let get_w0 = |i: usize| {
         for (levels, tree, ulo) in [
             (&fl.w0_c_levels, &tree_c, fl.w0_c_ulo),
@@ -2172,7 +2160,7 @@ fn prove_with_width(
         [0; PM60_D]
     };
     let tree_0 = PcsTree::commit_reusing(
-        vk.pcs_key(),
+        pcs_key,
         fl.w0_total,
         &get_w0,
         &[
@@ -2432,7 +2420,6 @@ fn prove_with_width(
     };
     let c_tparams = draw_tree_params(&mut tr, &fl.w0_c_levels);
     let ygz_tparams = draw_tree_params(&mut tr, &fl.w0_ygz_levels);
-    let z_tparams = draw_tree_params(&mut tr, &fl.w0_z_levels);
     let gamma_0 = tr.draw_e4(b"folded/w0-batch");
 
     // Precompute linear port weights & RHS per table.
@@ -2554,7 +2541,7 @@ fn prove_with_width(
     let sum_alpha_bc = alpha_bc.iter().fold(E4::ZERO, |a, &b| a.add(b));
     // The stage-1 and tree checks share the same coefficient challenge.
     let adj = crate::pcs::LayerAdjoint::new(&u_c_vec);
-    let base_s1 = adj.key_columns(vk.pcs_key(), S1_BLOCK, &eta_c);
+    let base_s1 = adj.key_columns(pcs_key, S1_BLOCK, &eta_c);
     for t in 0..s.tables.len() {
         let eq_cp = eq_e4(&r_c_p[t]);
         let eq_csb = eq_e4(&r_c_sb[t]);
@@ -2803,14 +2790,13 @@ fn prove_with_width(
             &tree_ygz.root,
             fl.w0_ygz_ulo,
         ),
-        (&fl.w0_z_levels, &z_tparams, &tree_z.root, fl.w0_z_ulo),
     ] {
         for (d, tp) in params.iter().enumerate() {
             let (seg_cur, len, rb, mp) = lvls[d];
             let seg_next = lvls.get(d + 1).map(|x| x.0);
             let cols = if seg_next.is_none() { len } else { rb };
             let eq_rb = eq_e4(&tp.r_b);
-            let base = adj.key_columns(vk.pcs_key(), cols, &tp.eta);
+            let base = adj.key_columns(pcs_key, cols, &tp.eta);
             let stride = cols.next_power_of_two();
             let blocks: Vec<(usize, E4)> = (0..tp.m_cur)
                 .map(|j| (j * stride, g_pow.mul(eq_rb[j])))
@@ -3118,7 +3104,7 @@ fn prove_with_width(
     mark("linear_sumcheck");
     // 9. Run recursive PCS layers from `W_0` down to `W_leaf` (`<= PCS_LEAF_MAX` rings)!
     let (leaf_rings_data, u_leaf, u_leaf_lo, r_leaf, val_leaf) = prove_layers_from(
-        vk.pcs_key(),
+        pcs_key,
         &mut tr,
         &mut extra_roots,
         &mut sink,
@@ -3126,6 +3112,7 @@ fn prove_with_width(
         r_0,
         val_0,
         Some((fl.w0_total, &get_w0)),
+        short,
     )
     .ok_or(ProveError::Sumcheck)?;
     let s_leaf = leaf_rings_data.len();
@@ -3181,7 +3168,7 @@ fn prove_with_width(
         let mut term_tr = spliff_verify::terminal::begin(&proof);
         term_tr.absorb_bytes(b"folded-anchor", &folded_anchor);
         let (rows, rhs) = build_leaf_terminal_rows(
-            vk.pcs_key(),
+            pcs_key,
             &proof,
             &mut term_tr,
             s_leaf,
@@ -3243,7 +3230,7 @@ fn prove_with_width(
         let mut term_tr = spliff_verify::terminal::begin(&proof);
         term_tr.absorb_bytes(b"folded-anchor", &folded_anchor);
         let (rows, rhs) = build_leaf_terminal_rows(
-            vk.pcs_key(),
+            pcs_key,
             &proof,
             &mut term_tr,
             s_leaf,

@@ -28,9 +28,71 @@ The [standalone SHA and mainnet runs](l1_blocks_and_gpu_folded.csv)
 use the later resident CUDA implementation. Their [measurement notes](l1_blocks_and_gpu_folded.md)
 describe the one-core verifier and the scope of the application statements.
 
-## Compact PCS schedule
+## Universal PCS and a single terminal column
 
-[Paired CPU measurements](pcs_compact_leaf.csv) compare the original and
+[Paired measurements](pcs_compact_leaf.csv) use the same serialized
+relation and statement within each pair. For SHA-256 with 65,536 rows
+the new receipt is 147,854 bytes, down 14,743 bytes. The one-core native
+median went from 40.34 to 34.71 ms and SIMD128 Wasm from 132.13 to
+99.80 ms. Proving took 15.50 s versus 14.95 s in these single runs.
+Neither the 75 KiB nor the 3.5 ms target was reached.
+
+| SHA-256, 65,536 rows | Before, bytes | After, bytes |
+| --- | ---: | ---: |
+| Terminal response with lift and hints | 70,441 | 44,562 |
+| PCS roots | 52,224 | 67,584 |
+| Sumcheck messages including explicit partials | 19,320 | 26,040 |
+| Header, terminal roots, ties and remaining fields | 20,612 | 9,668 |
+| Total | 162,597 | 147,854 |
+
+The v3 transcript uses a fixed public inner matrix. Relation digests still
+bind the folded and terminal transcripts and determine the terminal key.
+On native builds with `std`, one process shares the matrix and its spectra.
+A four-relation run measured 28.92 ms on the first access including
+spectra and 50–210 ns on each subsequent access. Wasm caches the same
+matrix per prepared verifier. The verifier retains the earlier transcripts
+and their per-relation keys.
+
+The joint W0 commitment directly binds the stage-one Z input. No
+challenge separated those two commitments. In the recursive layers
+the partial evaluations must be bound before the quinary challenge,
+and the next witness depends on that challenge. Both bindings remain.
+At the 1,024-ring boundary, eight 128-ring column images replace the
+last two tree roots. This adds six roots there and saves one at W0.
+The column images precede the parent sumcheck. The prover then sends
+eight partial evaluations, which must reproduce the parent claim.
+Fresh quinary polynomials fold data, low digits, images and partials.
+The verifier derives the folded image, including the weighted rounding
+offset, and checks one terminal opening. This experimental extension
+has no separate multi-column extraction or hiding proof in this tree.
+
+For a coefficient bound of 16,384 the worst-case folded bound is
+`8 × 64 × 2 × 16,384 = 2^24`. The sampler checks the full squared
+secret norm including the bank and error. The verifier checks the
+response and reconstructed error against the profile bound. The
+ZeroAbortZk response encodes 128 data rings, 24 low-digit rings and
+26 bank rings. At k = 29, the Rice stream alone needs at least
+`178 × 64 × 30 / 8 = 42,720` bytes. The other profiles retain their
+own bank widths and sampler parameters.
+
+The workloads use the application snapshot at `2a90850`, including the
+deterministic single-record signature test fixtures and the SHA-256
+RV64IM guest. The earlier comparison below used different application
+revisions. Proving uses eight Rayon threads in a fresh process on a
+shared AMD EPYC Milan host with Rust 1.99.1 in release mode.
+The CSV reports one serialized proof per side and warm verification
+medians in milliseconds. Both verifiers run pinned to one logical CPU,
+with native Rayon limited to one worker and Node 26.13.0 in single-threaded
+mode. The two trial-count columns give the number of timed calls.
+The 31-call runs followed one valid verification. The shorter runs
+followed a valid verification and two warm-ups. Each new receipt
+rejected 25 evenly spaced single-bit mutations and a changed statement
+in both implementations. Load and random response sampling can change
+timings and exact byte counts.
+
+## Earlier compact PCS schedule
+
+[Paired CPU measurements](pcs_compact_leaf_v2.csv) compare the original and
 compact schedules in one v0.3.0 snapshot with 1,024 tensor projection rows,
 a rank-12 inner key and the same terminal parameters. The relation and
 statement bytes match within every pair. All 11 workloads use standalone

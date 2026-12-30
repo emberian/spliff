@@ -9,9 +9,18 @@ use spliff_verify::VerifierKey;
 
 #[test]
 fn standalone_compact_packets() -> Result<()> {
-    for (w, kib) in [
-        (qwen_workload(None, 64, None)?, 22),
-        (contract("shielded-transfer", 1)?, 20),
+    let notes = contract("shielded-transfer", 1)?;
+    // The public row identifies the note format. Four 64-bit demo
+    // images fit a direct opening. Four BLAKE3 digests require PCS.
+    let note_packet = match notes.srel.tables[0].public_ties {
+        256 => (notes, 1, 20),
+        1024 => (notes, 3, 128),
+        width => panic!("unexpected note statement width {width}"),
+    };
+    for (w, columns, kib) in [
+        (qwen_workload(None, 64, None)?, 1, 22),
+        (contract("spl", 1)?, 1, 20),
+        note_packet,
     ] {
         let bytes = w.srel.encode();
         let mut proof = try_prove_relation_with_profile(
@@ -28,6 +37,7 @@ fn standalone_compact_packets() -> Result<()> {
         let parsed = SpliffProof::from_bytes(&proof).unwrap();
         assert!(!parsed.needs_replay());
         assert_eq!(parsed.profile, TerminalProfile::CompactZk);
+        assert_eq!(parsed.columns, columns);
         assert!(proof.len() < kib * 1024, "{} bytes", proof.len());
 
         let vk = VerifierKey::from_srel(SrelBundle::decode(&bytes).unwrap());

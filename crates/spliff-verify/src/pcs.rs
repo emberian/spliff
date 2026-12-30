@@ -32,10 +32,13 @@ pub const PCS_ULO_OFFSET: u64 = 16384u64 + (4096u64 << 15);
 
 pub const DIGIT_SHIFT: i64 = 1 << 14;
 pub const DIGIT_POWERS: [u64; PCS_DIGITS] = [1, 1 << 15, 1 << 30, 1 << 45];
-pub const DIGIT_OFFSET: u64 = ((16384u128
-    * (1u128 + (1u128 << 15) + (1u128 << 30) + (1u128 << 45)))
-    % (P60 as u128)) as u64;
+pub const DIGIT_OFFSET: u64 =
+    ((16384u128 * (1u128 + (1u128 << 15) + (1u128 << 30) + (1u128 << 45))) % (P60 as u128)) as u64;
 pub const W_POWERS: [u64; 3] = [1, 1 << 15, 1 << 30];
+
+/// Public seed for the inner matrix of the v3 folded transcript. The
+/// relation digest still seeds both transcripts and the terminal key.
+pub const PCS_UNIVERSAL_SEED: [u8; 32] = *b"spliff/pm60/universal-pcs/v3....";
 
 /// Single fixed `PCS_RANK × PCS_BLOCK` unstructured `PM60` key in slot order.
 pub struct PcsKey {
@@ -46,8 +49,21 @@ pub struct PcsKey {
 }
 
 impl PcsKey {
-    pub fn expand(vk_digest: &[u8; 32]) -> Self {
-        let mut reader = blake3::Hasher::new_keyed(vk_digest)
+    /// Share the immutable slot matrix and its native commitment spectra
+    /// across all relations. Initialization never waits on a Rayon worker.
+    #[cfg(feature = "std")]
+    pub fn universal() -> &'static Self {
+        static KEY: std::sync::OnceLock<PcsKey> = std::sync::OnceLock::new();
+        KEY.get_or_init(|| {
+            let key = Self::expand(&PCS_UNIVERSAL_SEED);
+            #[cfg(not(target_family = "wasm"))]
+            key.prepared_freqs();
+            key
+        })
+    }
+
+    pub fn expand(seed: &[u8; 32]) -> Self {
+        let mut reader = blake3::Hasher::new_keyed(seed)
             .update(b"spliff/pm60/pcs-inner/v2")
             .finalize_xof();
         let mut buf = [0u8; 8192];
@@ -181,30 +197,7 @@ impl PcsKey {
         let eval_row = |k: usize| -> [[u64; PM60_D]; 4] {
             let row = &self.inner[k * PCS_BLOCK..k * PCS_BLOCK + cols];
             let wrow = &weights[k * cols..(k + 1) * cols];
-            let mut out = [[0u64; PM60_D]; 4];
-            for (pchunk, wchunk) in row.chunks(128).zip(wrow.chunks(128)) {
-                let mut acc = [[0u128; PM60_D]; 4];
-                for (poly, &w) in pchunk.iter().zip(wchunk) {
-                    let [w0, w1, w2, w3] = w.0;
-                    if (w0 | w1 | w2 | w3) == 0 {
-                        continue;
-                    }
-                    let [a0, a1, a2, a3] = &mut acc;
-                    for i in 0..PM60_D {
-                        let p = poly[i];
-                        a0[i] += wide_mul(p, w0);
-                        a1[i] += wide_mul(p, w1);
-                        a2[i] += wide_mul(p, w2);
-                        a3[i] += wide_mul(p, w3);
-                    }
-                }
-                for comp in 0..4 {
-                    for i in 0..PM60_D {
-                        out[comp][i] = add60(out[comp][i], red128_p60(acc[comp][i]));
-                    }
-                }
-            }
-            out
+            contract_e4(row, wrow)
         };
 
         let mut acc_slots = [[0u64; PM60_D]; 4];
@@ -391,32 +384,6 @@ impl PcsKey {
             lo = hi;
         }
 
-        let dot_range = |row_slice: &[Ring60], w_slice: &[E4]| -> [[u64; PM60_D]; 4] {
-            let mut out = [[0u64; PM60_D]; 4];
-            for (pchunk, wchunk) in row_slice.chunks(128).zip(w_slice.chunks(128)) {
-                let mut acc = [[0u128; PM60_D]; 4];
-                for (poly, &w) in pchunk.iter().zip(wchunk) {
-                    let [w0, w1, w2, w3] = w.0;
-                    if (w0 | w1 | w2 | w3) == 0 {
-                        continue;
-                    }
-                    let [a0, a1, a2, a3] = &mut acc;
-                    for i in 0..PM60_D {
-                        let p = poly[i];
-                        a0[i] += wide_mul(p, w0);
-                        a1[i] += wide_mul(p, w1);
-                        a2[i] += wide_mul(p, w2);
-                        a3[i] += wide_mul(p, w3);
-                    }
-                }
-                for comp in 0..4 {
-                    for i in 0..PM60_D {
-                        out[comp][i] = add60(out[comp][i], red128_p60(acc[comp][i]));
-                    }
-                }
-            }
-            out
-        };
         let add_scaled_slots = |dst: &mut [[u64; PM60_D]; 4], src: &[[u64; PM60_D]; 4], sc: E4| {
             if sc == E4::ZERO {
                 return;
@@ -437,7 +404,7 @@ impl PcsKey {
                 if sc == E4::ZERO {
                     continue;
                 }
-                let part = dot_range(&row[lo..hi], &eq_cache[eq_idx].1[lo..hi]);
+                let part = contract_e4(&row[lo..hi], &eq_cache[eq_idx].1[lo..hi]);
                 add_scaled_slots(&mut out, &part, sc);
             }
             for (cols, eta, ws) in &batch.extras {
@@ -445,7 +412,7 @@ impl PcsKey {
                 if sc == E4::ZERO {
                     continue;
                 }
-                let part = dot_range(&row[..*cols], &ws[..*cols]);
+                let part = contract_e4(&row[..*cols], &ws[..*cols]);
                 add_scaled_slots(&mut out, &part, sc);
             }
             out
@@ -526,7 +493,10 @@ pub fn negacyclic_mul_e4(a: &[E4; PM60_D], b: &[E4; PM60_D]) -> [E4; PM60_D] {
     let mut sc = [[0u64; PM60_D]; 4];
     for c1 in 0..4 {
         for c2 in 0..4 {
-            let prod = inner60(core::slice::from_ref(&sa[c1]), core::slice::from_ref(&sb[c2]));
+            let prod = inner60(
+                core::slice::from_ref(&sa[c1]),
+                core::slice::from_ref(&sb[c2]),
+            );
             if c1 + c2 < 4 {
                 let dst = &mut sc[c1 + c2];
                 for i in 0..PM60_D {
@@ -880,14 +850,15 @@ pub fn eval_root_dot(root: &[Ring60], eta: &[E4], u: &[E4; PM60_D]) -> E4 {
     acc
 }
 
-/// Evaluate `<eta, (u_hi << 28) + PCS_ULO_OFFSET>` against `u` for a 32-bit `Power2Round` root.
+/// Evaluate the high part and offset. Serialized indices are 32 bits.
+/// The linear combination in [short_claim] can use the entire field.
 #[cfg_attr(target_arch = "wasm32", inline(never))]
 pub fn eval_root_hi_dot(root_hi: &[Ring60], eta: &[E4], u: &[E4; PM60_D]) -> E4 {
     let mut acc = E4::ZERO;
     for (ring, &ek) in root_hi.iter().zip(eta) {
         let mut inner = E4::ZERO;
         for (ui, &v) in u.iter().zip(ring) {
-            inner = inner.add(ui.scale((v << PCS_ULO_BITS) % P60));
+            inner = inner.add(ui.scale(mul60(v, 1 << PCS_ULO_BITS)));
         }
         acc = acc.add(ek.mul(inner));
     }
@@ -1363,11 +1334,8 @@ pub fn eval_tree_check(
             let mut plane_dot = E4::ZERO;
             for k in 0..PCS_RANK {
                 for d in 0..PCS_DIGITS {
-                    plane_dot = plane_dot.add(
-                        eq_plane[4 * k + d]
-                            .mul(eta[k])
-                            .scale(DIGIT_POWERS[d]),
-                    );
+                    plane_dot =
+                        plane_dot.add(eq_plane[4 * k + d].mul(eta[k]).scale(DIGIT_POWERS[d]));
                 }
             }
             // Coeff dot `<u_arr, eq_coeff>`:
@@ -1397,6 +1365,88 @@ pub fn eval_tree_check(
     (lhs.sub(rhs_weight), rhs_const)
 }
 
+/// A final multi-column opening commits to each column before the parent
+/// sumcheck. At most eight independent quinary polynomials then combine
+/// both the data and the low digits into one terminal witness.
+pub const SHORT_WIDTH: usize = 128;
+pub const SHORT_MAX: usize = 8 * SHORT_WIDTH;
+
+/// Fold the public parts of the column openings after their partial
+/// evaluations have been absorbed. The new root is in field units of
+/// 2^28, with a single offset, so the terminal can use its usual rows.
+/// It is derived locally and is never serialized as a 32-bit root.
+pub fn short_claim(
+    tr: &mut Transcript,
+    roots: &[Ring60],
+    partials: &[[E4; PM60_D]],
+    point: &[E4],
+    value: E4,
+) -> Option<(TensorChallenges, [Ring60; PCS_RANK], Vec<E4>, E4)> {
+    let m = partials.len();
+    let bits = 6 + SHORT_WIDTH.ilog2() as usize;
+    if !(1..=SHORT_MAX / SHORT_WIDTH).contains(&m)
+        || roots.len() != m * PCS_RANK
+        || point.len() != bits + m.next_power_of_two().ilog2() as usize
+    {
+        return None;
+    }
+    let coeff = eq_e4(&point[..6]);
+    let cols = eq_e4(&point[bits..]);
+    let sum = partials
+        .iter()
+        .zip(cols)
+        .fold(E4::ZERO, |sum, (z, w)| sum.add(w.mul(e4_dot(&coeff, z))));
+    if sum != value {
+        return None;
+    }
+    let coins = TensorChallenges::draw(tr, m);
+    let c: Vec<_> = coins
+        .c_lo
+        .iter()
+        .map(|v| slots60(&v.map(i64::from)))
+        .collect();
+    let product = |mut f: Vec<Ring60>| {
+        for x in &mut f {
+            transform_ring60(x, false);
+        }
+        let mut y = inner60(&c, &f);
+        transform_ring60(&mut y, true);
+        y
+    };
+    // A sum c_j x_j - sum_d B^d sum c_j lo_jd
+    //     = sum c_j (2^28 hi_j + offset).
+    // The offset is a constant vector in coefficient order, not a scalar.
+    const INV: u64 = pow60(1 << PCS_ULO_BITS, P60 - 2);
+    const BIAS: u64 = mul60(PCS_ULO_OFFSET, INV);
+    let root = core::array::from_fn(|k| {
+        product(
+            roots
+                .chunks_exact(PCS_RANK)
+                .map(|chunk| chunk[k].map(|v| add60(v, BIAS)))
+                .collect(),
+        )
+        .map(|v| sub60(v, BIAS))
+    });
+    let mut next = point[..bits].to_vec();
+    for x in &mut next[..6] {
+        *x = tr.draw_e4(b"pcs/short-coeff");
+    }
+    let eq = eq_e4(&next[..6]);
+    let z: [Ring60; 4] =
+        core::array::from_fn(|k| product(partials.iter().map(|z| z.map(|x| x.0[k])).collect()));
+    let folded = core::array::from_fn::<_, PM60_D, _>(|i| E4(core::array::from_fn(|k| z[k][i])));
+    Some((coins, root, next, e4_dot(&eq, &folded)))
+}
+
+/// The first two schedules open a geometric leaf. The standalone v3
+/// schedule terminates at a vector of independently committed columns.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LayerSchedule {
+    Original,
+    Compact,
+    Short,
+}
+
 /// Verify all recursive PCS layers starting from `(s_0, u_0, r_0, val_0)` down to the leaf
 /// `(s_leaf <= PCS_LEAF_MAX, u_leaf, r_leaf, val_leaf)`!
 ///
@@ -1412,10 +1462,23 @@ pub fn verify_layers(
     r_cur: Vec<E4>,
     val_cur: E4,
 ) -> Option<(usize, [Ring60; PCS_RANK], Vec<E4>, E4)> {
-    verify_layers_for_schedule(key, tr, roots, cursor, s_cur, u_cur, r_cur, val_cur, true)
+    verify_layers_for_schedule(
+        key,
+        tr,
+        roots,
+        cursor,
+        s_cur,
+        u_cur,
+        r_cur,
+        val_cur,
+        LayerSchedule::Compact,
+    )
 }
 
-pub(crate) fn verify_layers_for_schedule(
+/// Verify the indicated schedule, consuming exactly its PCS prefix. The
+/// caller checks cursor exhaustion and opens the returned leaf. Short
+/// leaves use field-valued root indices derived by [short_claim].
+pub fn verify_layers_for_schedule(
     key: &PcsKey,
     tr: &mut Transcript,
     roots: &mut &[Ring60],
@@ -1424,8 +1487,10 @@ pub(crate) fn verify_layers_for_schedule(
     mut u_cur: [Ring60; PCS_RANK],
     mut r_cur: Vec<E4>,
     mut val_cur: E4,
-    compact: bool,
+    schedule: LayerSchedule,
 ) -> Option<(usize, [Ring60; PCS_RANK], Vec<E4>, E4)> {
+    let compact = schedule != LayerSchedule::Original;
+    let short_leaf = schedule == LayerSchedule::Short && s_cur > SHORT_MAX;
     while s_cur > PCS_LEAF_MAX {
         let lay = AlignedLayerLayout::for_schedule(s_cur, compact);
         let log_r = lay.r_blk.ilog2() as usize;
@@ -1468,10 +1533,22 @@ pub(crate) fn verify_layers_for_schedule(
 
         // 2. Draw rank-1 tensor fold challenges `c` and read next-layer commitment `u_next`.
         let challenges = TensorChallenges::draw(tr, lay.m);
-        let (un_slice, rest) = roots.split_at_checked(PCS_RANK)?;
+        let short = short_leaf && lay.total_rings <= SHORT_MAX;
+        let count = if short {
+            lay.total_rings.div_ceil(SHORT_WIDTH)
+        } else {
+            1
+        };
+        let (images, rest) = roots.split_at_checked(count * PCS_RANK)?;
         *roots = rest;
-        let u_next: [Ring60; PCS_RANK] = un_slice.try_into().ok()?;
-        tr.absorb_rings(b"pcs/u-next", &u_next);
+        tr.absorb_rings(
+            if short {
+                b"pcs/short-columns"
+            } else {
+                b"pcs/u-next"
+            },
+            images,
+        );
 
         // 3. Draw batching challenges for the linear equations on `W_next`.
         let r_fold_coeff: [E4; 6] = core::array::from_fn(|_| tr.draw_e4(b"pcs/fold-coeff"));
@@ -1737,8 +1814,17 @@ pub(crate) fn verify_layers_for_schedule(
         if l_eval.mul(val_next) != claim {
             return None;
         }
+        if short {
+            let mut z = vec![[E4::ZERO; PM60_D]; count];
+            for v in z.iter_mut().flatten() {
+                *v = cursor.next_e4()?;
+                tr.absorb_e4(v);
+            }
+            let (_, root, point, value) = short_claim(tr, images, &z, &r_next, val_next)?;
+            return Some((SHORT_WIDTH, root, point, value));
+        }
         s_cur = lay.total_rings;
-        u_cur = u_next;
+        u_cur = images.try_into().ok()?;
         r_cur = r_next;
         val_cur = val_next;
     }
@@ -1959,11 +2045,8 @@ impl TreeCheckParams {
                 let mut plane_dot = E4::ZERO;
                 for k in 0..PCS_RANK {
                     for d in 0..PCS_DIGITS {
-                        plane_dot = plane_dot.add(
-                            eq_plane[4 * k + d]
-                                .mul(self.eta[k])
-                                .scale(DIGIT_POWERS[d]),
-                        );
+                        plane_dot = plane_dot
+                            .add(eq_plane[4 * k + d].mul(self.eta[k]).scale(DIGIT_POWERS[d]));
                     }
                 }
                 let mut c_dot = E4::ZERO;

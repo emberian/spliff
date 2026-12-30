@@ -164,15 +164,53 @@ fn eight_ring_terminal_profiles() {
     }
 }
 
-/// A folded leaf uses two statistical banks without the direct Libra pads.
+/// The quinary fold precedes a single masked terminal commitment.
 #[test]
-fn statistical_folded_opening() {
+fn standalone_folded_profiles() {
     use spliff_prover::folded::prove_folded_standalone;
+    use spliff_verify::pcs::{PCS_RANK, PCS_ULO_RINGS, SHORT_WIDTH};
     let vk = VerifierKey::from_srel(relation());
-    let stmt = b"statistical folded opening";
-    let bytes = prove_folded_standalone(&vk, stmt, &[&Bits], StatisticalLhlZk).unwrap();
-    assert_eq!(SpliffProof::from_bytes(&bytes).unwrap().columns, 4);
-    assert!(vk.verify_with_profile(stmt, &bytes, StatisticalLhlZk));
+    let mut other = relation();
+    other.name.push_str("-other");
+    let other = VerifierKey::from_srel(other);
+    assert_ne!(vk.vk_digest, other.vk_digest);
+    assert!(std::ptr::eq(vk.pcs_key(), other.pcs_key()));
+    assert!(std::ptr::eq(
+        vk.pcs_key().prepared_freqs(),
+        other.pcs_key().prepared_freqs()
+    ));
+    let stmt = b"single terminal folded opening";
+    for profile in [CompactZk, ZeroAbortZk, StatisticalLhlZk, StatisticalLhlZk72] {
+        let bytes = prove_folded_standalone(&vk, stmt, &[&Bits], profile).unwrap();
+        let mut p = SpliffProof::from_bytes(&bytes).unwrap();
+        assert_eq!(p.columns, 3);
+        let opening = vk.verify_folded_opening(stmt, &bytes, profile).unwrap();
+        let n = (SHORT_WIDTH + PCS_ULO_RINGS + profile.secret_rings() + profile.rank()) * 64;
+        assert_eq!(opening.response.len(), n);
+        assert_eq!(opening.bound_sq, (2 * n as u128) << (2 * profile.rice(3)));
+        assert_eq!(
+            opening.norm_sq,
+            opening
+                .response
+                .iter()
+                .map(|&x| i128::from(x).pow(2) as u128)
+                .sum::<u128>()
+        );
+        assert!(opening.norm_sq <= opening.bound_sq);
+        assert!(!other.verify(stmt, &bytes));
+        assert!(!vk.verify(b"changed", &bytes));
+        assert_eq!(p.cascade_commitments.len() % PCS_RANK, 0);
+        for i in (0..p.cascade_commitments.len()).step_by(PCS_RANK) {
+            p.cascade_commitments[i][13] ^= 1;
+            assert!(!vk.verify(stmt, &p.to_bytes()));
+            p.cascade_commitments[i][13] ^= 1;
+        }
+        let mut damaged = p.clone();
+        damaged.sumcheck_rounds.last_mut().unwrap().0 .0[0] ^= 1;
+        assert!(!vk.verify(stmt, &damaged.to_bytes()));
+        p.cascade_commitments.pop();
+        assert!(!vk.verify(stmt, &p.to_bytes()));
+    }
 }
 
 /// Check the actual replay path including 19 table summaries. These are

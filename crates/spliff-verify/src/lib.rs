@@ -32,7 +32,9 @@ pub struct VerifierKey {
     pub vk_digest: [u8; 32],
     pub srel: relation::RelationKey,
     pub terminal_key_slots: terminal::TerminalKey,
+    #[cfg(not(feature = "std"))]
     pcs_key_cell: LazyKey<pcs::PcsKey>,
+    legacy_pcs: LazyKey<pcs::PcsKey>,
     binding: Option<cascade::FoldBinding>,
 }
 
@@ -53,13 +55,25 @@ impl VerifierKey {
             vk_digest,
             srel: srel.into(),
             terminal_key_slots: terminal_key_slots.into(),
+            #[cfg(not(feature = "std"))]
             pcs_key_cell: LazyKey::new(),
+            legacy_pcs: LazyKey::new(),
             binding: None,
         }
     }
 
+    /// The same public matrix on all platforms. Without std the cache
+    /// belongs to this verifier, avoiding a synchronized global allocator.
     pub fn pcs_key(&self) -> &pcs::PcsKey {
+        #[cfg(feature = "std")]
+        return pcs::PcsKey::universal();
+        #[cfg(not(feature = "std"))]
         self.pcs_key_cell
+            .get_or_init(|| pcs::PcsKey::expand(&pcs::PCS_UNIVERSAL_SEED))
+    }
+
+    fn legacy_pcs_key(&self) -> &pcs::PcsKey {
+        self.legacy_pcs
             .get_or_init(|| pcs::PcsKey::expand(&self.vk_digest))
     }
 

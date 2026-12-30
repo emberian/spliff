@@ -592,6 +592,8 @@ pub(crate) fn fold8(p: [u128; 15], twist: u64) -> [u64; 8] {
 
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 mod neon;
+mod contract;
+pub use contract::contract_e4;
 pub mod ntt16;
 #[cfg(target_arch = "x86_64")]
 mod x86;

@@ -4,10 +4,11 @@ use rayon::prelude::*;
 use spliff_core::{field::*, Ring60, Slot8, Transcript, E4};
 use spliff_verify::{
     pcs::{
-        block_width_for_tree, e4_sc_next, negacyclic_bilinear, AlignedLayerLayout, AlignedSeg,
-        PcsKey, RootDigits, TensorChallenges, TreeCheckParams, DIGIT_OFFSET, DIGIT_POWERS,
-        DIGIT_SHIFT, PCS_BLOCK, PCS_DIGITS, PCS_GAMMA, PCS_LEAF_MAX, PCS_RANK, PCS_ULO_BITS,
-        PCS_ULO_RINGS, PCS_ULO_SHIFT0, PCS_ULO_SHIFT1, PCS_Z_RINGS, W_POWERS,
+        block_width_for_tree, e4_sc_next, negacyclic_bilinear, short_claim, AlignedLayerLayout,
+        AlignedSeg, PcsKey, RootDigits, TensorChallenges, TreeCheckParams, DIGIT_OFFSET,
+        DIGIT_POWERS, DIGIT_SHIFT, PCS_BLOCK, PCS_DIGITS, PCS_GAMMA, PCS_LEAF_MAX, PCS_RANK,
+        PCS_ULO_BITS, PCS_ULO_RINGS, PCS_ULO_SHIFT0, PCS_ULO_SHIFT1, PCS_Z_RINGS, SHORT_MAX,
+        SHORT_WIDTH, W_POWERS,
     },
     tensor_bin1::eq_e4,
 };
@@ -688,6 +689,98 @@ pub fn prove_e4_inner_sumcheck(
     Some((r, w[0]))
 }
 
+// At most 2048 products of a signed i32 and a 60-bit limb fit
+// in i128. Reduce once per output limb, including for ragged blocks.
+fn block_partial(weights: &[E4], rings: impl Iterator<Item = [i32; PM60_D]>) -> [E4; PM60_D] {
+    let mut sums = [[0i128; 4]; PM60_D];
+    for (e, poly) in weights.iter().zip(rings) {
+        if poly == [0; PM60_D] {
+            continue;
+        }
+        for (acc, v) in sums.iter_mut().zip(poly) {
+            for i in 0..4 {
+                acc[i] += i128::from(v) * i128::from(e.0[i]);
+            }
+        }
+    }
+    sums.map(|acc| E4(acc.map(signed60)))
+}
+
+enum NextLayer {
+    Tree(PcsTree),
+    Columns {
+        data: Vec<[i32; PM60_D]>,
+        low: Vec<Vec<[i32; PM60_D]>>,
+    },
+}
+
+/// Bind the column images before the sumcheck fixes the query. The low
+/// digits remain private and will be folded with the same coins as W.
+fn short_columns(
+    key: &PcsKey,
+    data: &[[i32; PM60_D]],
+    tr: &mut Transcript,
+    roots: &mut Vec<Ring60>,
+) -> Vec<Vec<[i32; PM60_D]>> {
+    let start = roots.len();
+    let mut low = Vec::new();
+    for chunk in data.chunks(SHORT_WIDTH) {
+        let column = PcsTree::commit(key, chunk.to_vec());
+        roots.extend_from_slice(&column.root);
+        low.push(column.root_lo);
+    }
+    tr.absorb_rings(b"pcs/short-columns", &roots[start..]);
+    low
+}
+
+fn open_short_columns(
+    tr: &mut Transcript,
+    roots: &[Ring60],
+    sink: &mut E4Sink,
+    data: &[[i32; PM60_D]],
+    low: &[Vec<[i32; PM60_D]>],
+    point: &[E4],
+    value: E4,
+) -> Option<LayerOpening> {
+    let eq = eq_e4(&point[6..6 + SHORT_WIDTH.ilog2() as usize]);
+    let partials: Vec<_> = data
+        .chunks(SHORT_WIDTH)
+        .map(|chunk| block_partial(&eq, chunk.iter().copied()))
+        .collect();
+    for v in partials.iter().flatten() {
+        sink.push_e4(*v);
+        tr.absorb_e4(v);
+    }
+    let (coins, root, next, val) = short_claim(tr, roots, &partials, point, value)?;
+    // At most 8 * 64 * 2 * 16384 = 2^24 per coefficient. The terminal
+    // sampler separately checks the exact norm including salt and errors.
+    let mut fold = vec![[0i32; PM60_D]; SHORT_WIDTH + PCS_ULO_RINGS];
+    for ((chunk, lo), c) in data.chunks(SHORT_WIDTH).zip(low).zip(coins.c_lo) {
+        let c = c.map(i32::from);
+        let (w, digits) = fold.split_at_mut(SHORT_WIDTH);
+        for (dst, x) in w.iter_mut().zip(chunk).chain(digits.iter_mut().zip(lo)) {
+            if x.iter().any(|v| v.unsigned_abs() > 1 << 14) {
+                return None;
+            }
+            let term = negacyclic_mul_i32_i32(&c, x);
+            for (d, t) in dst.iter_mut().zip(term) {
+                *d += t as i32;
+            }
+        }
+    }
+    let digits = fold.split_off(SHORT_WIDTH);
+    Some((fold, root, digits, next, val))
+}
+
+/// Witness, high root indices, low root digits, point and evaluation.
+pub type LayerOpening = (
+    Vec<[i32; PM60_D]>,
+    [Ring60; PCS_RANK],
+    Vec<[i32; PM60_D]>,
+    Vec<E4>,
+    E4,
+);
+
 /// Fold a committed `PcsTree` from `s_0` rings down to a leaf `W_leaf` (`<= PCS_LEAF_MAX` rings),
 /// emitting intermediate 32-bit `Power2Round` roots into `roots_out` and `E4` messages into `sink`.
 /// Returns `(W_leaf_rings, u_leaf_hi, u_leaf_lo, r_leaf, val_leaf)`!
@@ -699,14 +792,8 @@ pub fn prove_layers(
     tree: PcsTree,
     r_cur: Vec<E4>,
     val_cur: E4,
-) -> Option<(
-    Vec<[i32; PM60_D]>,
-    [Ring60; PCS_RANK],
-    Vec<[i32; PM60_D]>,
-    Vec<E4>,
-    E4,
-)> {
-    prove_layers_from(key, tr, roots_out, sink, tree, r_cur, val_cur, None)
+) -> Option<LayerOpening> {
+    prove_layers_from(key, tr, roots_out, sink, tree, r_cur, val_cur, None, false)
 }
 
 pub(crate) fn prove_layers_from(
@@ -718,13 +805,8 @@ pub(crate) fn prove_layers_from(
     mut r_cur: Vec<E4>,
     mut val_cur: E4,
     mut bottom: Option<(usize, &RingReader<'_>)>,
-) -> Option<(
-    Vec<[i32; PM60_D]>,
-    [Ring60; PCS_RANK],
-    Vec<[i32; PM60_D]>,
-    Vec<E4>,
-    E4,
-)> {
+    short: bool,
+) -> Option<LayerOpening> {
     loop {
         let source = bottom.take();
         let s_cur = source.map_or(tree.levels[0].len(), |(len, _)| len);
@@ -756,22 +838,7 @@ pub(crate) fn prove_layers_from(
             .map(|j| {
                 let start = j * lay.r_blk;
                 let end = (start + lay.r_blk).min(s_cur);
-                // At most 2048 products of an i32 and a 60-bit limb.
-                // Reduce once per output limb, including for partial blocks.
-                let mut sums = [[0i128; 4]; PM60_D];
-                for rho in 0..end - start {
-                    let poly = read(start + rho);
-                    if poly == [0; PM60_D] {
-                        continue;
-                    }
-                    let e = eq_row[rho].0;
-                    for (acc, v) in sums.iter_mut().zip(poly) {
-                        for i in 0..4 {
-                            acc[i] += i128::from(v) * i128::from(e[i]);
-                        }
-                    }
-                }
-                sums.map(|acc| E4(acc.map(signed60)))
+                block_partial(&eq_row, (start..end).map(read))
             })
             .collect();
 
@@ -893,10 +960,18 @@ pub(crate) fn prove_layers_from(
             w_next[lay.t_ulo_seg.index(i)] = ring;
         }
 
-        // Commit `W_next`!
-        let next_tree = PcsTree::commit(key, w_next);
-        roots_out.extend_from_slice(&next_tree.root);
-        tr.absorb_rings(b"pcs/u-next", &next_tree.root);
+        // In the last round the column commitments replace the tree.
+        // Bind all of them before any sumcheck challenge.
+        let start = roots_out.len();
+        let next = if short && lay.total_rings <= SHORT_MAX {
+            let low = short_columns(key, &w_next, tr, roots_out);
+            NextLayer::Columns { data: w_next, low }
+        } else {
+            let next = PcsTree::commit(key, w_next);
+            roots_out.extend_from_slice(&next.root);
+            tr.absorb_rings(b"pcs/u-next", &next.root);
+            NextLayer::Tree(next)
+        };
 
         // 3. Draw batching challenges and tree-check parameters (exact same order as verifier!).
         let r_fold_coeff: [E4; 6] = core::array::from_fn(|_| tr.draw_e4(b"pcs/fold-coeff"));
@@ -1086,10 +1161,22 @@ pub(crate) fn prove_layers_from(
             }
         }
 
-        let (r_next, val_next) =
-            prove_layer_ops_sumcheck(ops, &next_tree.levels[0], tr, sink, target)?;
-
-        tree = next_tree;
+        tree = match next {
+            NextLayer::Tree(next) => next,
+            NextLayer::Columns { data, low } => {
+                let (point, value) = prove_layer_ops_sumcheck(ops, &data, tr, sink, target)?;
+                return open_short_columns(
+                    tr,
+                    &roots_out[start..],
+                    sink,
+                    &data,
+                    &low,
+                    &point,
+                    value,
+                );
+            }
+        };
+        let (r_next, val_next) = prove_layer_ops_sumcheck(ops, &tree.levels[0], tr, sink, target)?;
         r_cur = r_next;
         val_cur = val_next;
     }
@@ -1292,6 +1379,54 @@ mod tests {
     }
 
     #[test]
+    fn short_columns_recompose_exactly() {
+        use spliff_verify::pcs::PCS_ULO_OFFSET;
+        let key = PcsKey::universal();
+        let mut rng = blake3::Hasher::new_keyed(&[42; 32]).finalize_xof();
+        for n in [129, 384, 472, 504, 920, SHORT_MAX] {
+            let mut tr = Transcript::new(&[1; 32], &[2; 32]);
+            let mut roots = Vec::new();
+            let data: Vec<_> = (0..n)
+                .map(|_| {
+                    core::array::from_fn(|_| {
+                        let mut b = [0; 2];
+                        rng.fill(&mut b);
+                        i32::from(u16::from_le_bytes(b) >> 1) - 16384
+                    })
+                })
+                .collect();
+            let low = short_columns(key, &data, &mut tr, &mut roots);
+            let point: Vec<_> = (0..6 + n.next_power_of_two().ilog2())
+                .map(|_| tr.draw_e4(b"point"))
+                .collect();
+            let value = eval_rings_e4(&data, &point);
+            let mut sink = E4Sink::default();
+            let (w, hi, lo, r, v) =
+                open_short_columns(&mut tr, &roots, &mut sink, &data, &low, &point, value).unwrap();
+            assert_eq!(eval_rings_e4(&w, &r), v);
+            let image = key.commit_block_coeff(&w.iter().map(ring_to_slots).collect::<Vec<_>>());
+            for k in 0..PCS_RANK {
+                for i in 0..PM60_D {
+                    let lower = i128::from(lo[2 * k][i]) + (i128::from(lo[2 * k + 1][i]) << 15);
+                    let high = (i128::from(hi[k][i]) << PCS_ULO_BITS) + i128::from(PCS_ULO_OFFSET);
+                    assert_eq!(image[k][i], signed60(high + lower));
+                }
+            }
+            let coefficients = w.iter().chain(&lo).flatten();
+            let max = coefficients
+                .clone()
+                .map(|x| x.unsigned_abs())
+                .max()
+                .unwrap();
+            let sq: u128 = coefficients.map(|&x| i128::from(x).pow(2) as u128).sum();
+            assert!(max <= (1 << 21) * n.div_ceil(SHORT_WIDTH) as u32);
+            // Tightest normalized SHUTTLE profile, before adding the
+            // independent bank. respond checks the full secret again.
+            assert!(sq * 42 * 42 <= (25u128 << 58));
+        }
+    }
+
+    #[test]
     fn pcs_recursive_commit_open_verify_roundtrip() {
         let key = PcsKey::expand(&[42u8; 32]);
         for s_rings in [
@@ -1312,9 +1447,16 @@ mod tests {
 
             let mut roots_out = Vec::new();
             let mut sink = E4Sink::default();
-            let (leaf, u_leaf_hi, u_leaf_lo, r_leaf, v_leaf) =
-                prove_layers(&key, &mut tr_p, &mut roots_out, &mut sink, tree, r0.clone(), v0)
-                    .expect("pcs prove_layers failed");
+            let (leaf, u_leaf_hi, u_leaf_lo, r_leaf, v_leaf) = prove_layers(
+                &key,
+                &mut tr_p,
+                &mut roots_out,
+                &mut sink,
+                tree,
+                r0.clone(),
+                v0,
+            )
+            .expect("pcs prove_layers failed");
             assert!(leaf.len() <= PCS_LEAF_MAX);
             assert_eq!(eval_rings_e4(&leaf, &r_leaf), v_leaf);
             let leaf_slots: Vec<Ring60> = leaf.iter().map(ring_to_slots).collect();
@@ -1336,9 +1478,17 @@ mod tests {
             tr_v.absorb_e4(&v0);
             let mut r_slice = roots_out.as_slice();
             let mut cursor = E4Cursor::new(&packed);
-            let (s_l, u_l, r_l, v_l) =
-                verify_layers(&key, &mut tr_v, &mut r_slice, &mut cursor, s_rings, root, r0_v, v0)
-                    .expect("pcs verify_layers failed");
+            let (s_l, u_l, r_l, v_l) = verify_layers(
+                &key,
+                &mut tr_v,
+                &mut r_slice,
+                &mut cursor,
+                s_rings,
+                root,
+                r0_v,
+                v0,
+            )
+            .expect("pcs verify_layers failed");
             assert!(r_slice.is_empty());
             assert!(cursor.finish().is_some());
             assert_eq!(s_l, leaf.len());

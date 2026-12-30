@@ -9,7 +9,9 @@ use spliff_verify::{
 
 #[test]
 fn rep3_produces_valid_standard_splf60_receipt_and_rejects_25_tampers() -> Result<()> {
-    let w = crate::contract("shielded-transfer", 1)?;
+    // REP3 opens a direct row. Use the public transfer with private
+    // carries so this test is independent of the shielded note format.
+    let w = crate::contract("spl", 1)?;
     let vk = VerifierKey::from_srel(w.srel.clone());
     let receipt = prove_rep3(&vk, &w.statement, share_hints(&w)?)?;
     let mut bytes = receipt.proof;

@@ -71,34 +71,94 @@ pub fn eq_e4(r: &[E4]) -> Vec<E4> {
 
 #[inline]
 fn signed_dot(w: &[i8], eq: &[E4]) -> E4 {
-    const MASK60: u64 = (1u64 << 60) - 1;
-    let mut total = [0u64; 4];
-    for (wc, ec) in w.chunks(15).zip(eq.chunks(15)) {
-        let mut pos = [0u64; 4];
-        let mut neg = [0u64; 4];
+    use spliff_core::field::{add60, canon60, P60};
+    let mut total = [0; 4];
+    // Each term is in [0, P60]. Even sixteen copies of P60 fit in
+    // u64. Avoid branching on two independent bits per coefficient.
+    for (wc, ec) in w.chunks(16).zip(eq.chunks(16)) {
+        let mut sum = [0u64; 4];
         for (&c, e) in wc.iter().zip(ec) {
-            if c == 1 {
-                pos[0] += e.0[0];
-                pos[1] += e.0[1];
-                pos[2] += e.0[2];
-                pos[3] += e.0[3];
-            } else if c == -1 {
-                neg[0] += e.0[0];
-                neg[1] += e.0[1];
-                neg[2] += e.0[2];
-                neg[3] += e.0[3];
+            let pos = u64::from(c == 1).wrapping_neg();
+            let neg = u64::from(c == -1).wrapping_neg();
+            for (a, x) in sum.iter_mut().zip(e.0) {
+                *a += (x & pos) | ((P60 - x) & neg);
             }
         }
-        for i in 0..4 {
-            let p = spliff_core::field::canon60((pos[i] & MASK60) + (pos[i] >> 60) * 399);
-            let n = spliff_core::field::canon60((neg[i] & MASK60) + (neg[i] >> 60) * 399);
-            total[i] = spliff_core::field::add60(total[i], spliff_core::field::sub60(p, n));
+        for (dst, x) in total.iter_mut().zip(sum) {
+            *dst = add60(*dst, canon60((x & ((1 << 60) - 1)) + (x >> 60) * 399));
         }
     }
     E4(total)
 }
 
+/// Cache each axis only within one verified transcript. Tables often
+/// have identical wire coordinates and distinct Boolean table prefixes.
+pub(crate) struct Projections<'a> {
+    tensor: &'a TensorBin1,
+    axes: [Vec<(Vec<E4>, Vec<E4>)>; 3],
+}
+
+impl Projections<'_> {
+    fn axis<'a>(cache: &'a mut Vec<(Vec<E4>, Vec<E4>)>, matrix: &[i8], point: &[E4]) -> &'a [E4] {
+        if let Some(i) = cache.iter().position(|(p, _)| p == point) {
+            return &cache[i].1;
+        }
+        // High Boolean coordinates restrict the MLE to one contiguous
+        // slice. This also avoids scanning the padding of narrow tables.
+        let n = 1 << point.len();
+        let mut bits = point.len();
+        let mut offset = 0;
+        while bits != 0 {
+            match point[bits - 1] {
+                E4::ONE => offset |= 1 << (bits - 1),
+                E4::ZERO => (),
+                _ => break,
+            }
+            bits -= 1;
+        }
+        let eq = eq_e4(&point[..bits]);
+        let row = |x: &[i8]| signed_dot(&x[offset..offset + eq.len()], &eq);
+        let serial = || matrix.chunks_exact(n).map(row).collect::<Vec<_>>();
+        #[cfg(all(feature = "std", not(target_family = "wasm")))]
+        let values = if eq.len() >= 128 && rayon::current_num_threads() > 1 {
+            use rayon::prelude::*;
+            matrix.par_chunks_exact(n).map(row).collect()
+        } else {
+            serial()
+        };
+        #[cfg(not(all(feature = "std", not(target_family = "wasm"))))]
+        let values = serial();
+        // Bound retained memory independently of the table count.
+        if cache.len() == 8 {
+            cache.swap_remove(0);
+        }
+        cache.push((point.to_vec(), values));
+        &cache.last().unwrap().1
+    }
+
+    pub(crate) fn evaluate(&mut self, eta: &[E4], r: &[E4]) -> Option<E4> {
+        let t = self.tensor;
+        if eta.len() != R || r.len() != t.l1 + t.l2 + t.l3 {
+            return None;
+        }
+        let [a, b, c] = &mut self.axes;
+        let v1 = Self::axis(a, &t.s1, &r[t.l3 + t.l2..]);
+        let v2 = Self::axis(b, &t.s2, &r[t.l3..t.l3 + t.l2]);
+        let v3 = Self::axis(c, &t.b3, &r[..t.l3]);
+        Some((0..R).fold(E4::ZERO, |sum, k| {
+            sum.add(eta[k].mul(v1[k].mul(v2[k]).mul(v3[k])))
+        }))
+    }
+}
+
 impl TensorBin1 {
+    pub(crate) fn projections(&self) -> Projections<'_> {
+        Projections {
+            tensor: self,
+            axes: Default::default(),
+        }
+    }
+
     /// Axis widths in outer-to-inner order for a virtual coordinate.
     pub fn dimensions(log_m: usize) -> Option<(usize, usize, usize)> {
         if log_m > MAX_LOG_J {
@@ -113,20 +173,18 @@ impl TensorBin1 {
         let (l1, l2, l3) = Self::dimensions(log_m)?;
         let (n1, n2, n3) = (1usize << l1, 1usize << l2, 1usize << l3);
 
-        let mut xof = blake3::Hasher::new_keyed(&tr.squeeze_digest(b"tensor-bin1/v2")).finalize_xof();
+        let mut xof =
+            blake3::Hasher::new_keyed(&tr.squeeze_digest(b"tensor-bin1/v2")).finalize_xof();
 
         let mut sample_bin1 = |len: usize| -> Vec<i8> {
-            let mut raw = vec![0u8; len.div_ceil(4)];
+            // All three lengths are multiples of R. Decode four signed
+            // entries per XOF byte, preserving the original bit order.
+            let mut raw = vec![0u8; len / 4];
             xof.fill(&mut raw);
-            let mut out = Vec::with_capacity(len);
-            for b in raw {
-                for shift in [0, 2, 4, 6] {
-                    if out.len() == len {
-                        break;
-                    }
-                    let v = ((b >> shift) & 1) as i8 - ((b >> (shift + 1)) & 1) as i8;
-                    out.push(v);
-                }
+            let mut out = vec![0; len];
+            for (dst, &b) in out.as_chunks_mut::<4>().0.iter_mut().zip(&raw) {
+                *dst = [0, 2, 4, 6]
+                    .map(|shift| ((b >> shift) & 1) as i8 - ((b >> (shift + 1)) & 1) as i8);
             }
             out
         };
@@ -147,35 +205,7 @@ impl TensorBin1 {
     /// Evaluate `\sum_{k<R} eta[k] * \tilde{J_k}(r)` where `r` is ordered LSB-first:
     /// `r[0..l3]` selects `i3`, `r[l3..l3+l2]` selects `i2`, `r[l3+l2..]` selects `i1`.
     pub fn evaluate(&self, eta: &[E4], r: &[E4]) -> Option<E4> {
-        if eta.len() != R || r.len() != self.l1 + self.l2 + self.l3 {
-            return None;
-        }
-        let eq3 = eq_e4(&r[..self.l3]);
-        let eq2 = eq_e4(&r[self.l3..self.l3 + self.l2]);
-        let eq1 = eq_e4(&r[self.l3 + self.l2..]);
-        let (n1, n2, n3) = (eq1.len(), eq2.len(), eq3.len());
-        let eval_row = |k: usize| -> E4 {
-            let v1 = signed_dot(&self.s1[k * n1..(k + 1) * n1], &eq1);
-            let v2 = signed_dot(&self.s2[k * n2..(k + 1) * n2], &eq2);
-            let v3 = signed_dot(&self.b3[k * n3..(k + 1) * n3], &eq3);
-            eta[k].mul(v1.mul(v2).mul(v3))
-        };
-        #[cfg(all(feature = "std", not(target_family = "wasm")))]
-        {
-            use rayon::prelude::*;
-            if n1 + n2 + n3 >= 64 && rayon::current_num_threads() > 1 {
-                let sum = (0..R)
-                    .into_par_iter()
-                    .map(eval_row)
-                    .reduce(|| E4::ZERO, E4::add);
-                return Some(sum);
-            }
-        }
-        let mut sum = E4::ZERO;
-        for k in 0..R {
-            sum = sum.add(eval_row(k));
-        }
-        Some(sum)
+        self.projections().evaluate(eta, r)
     }
 
     /// Exact integer projection `J * x` for a binary column `x ∈ {0,1}^m` (packed LSB-first in `u64`s).
@@ -308,10 +338,9 @@ mod tests {
                 }
             }
             let y = j.apply_bits(&bits, m);
-            let lhs = eta
-                .iter()
-                .zip(y)
-                .fold(E4::ZERO, |acc, (&e, v)| acc.add(e.scale(signed60(v.into()))));
+            let lhs = eta.iter().zip(y).fold(E4::ZERO, |acc, (&e, v)| {
+                acc.add(e.scale(signed60(v.into())))
+            });
             let rhs = (0..m).fold(E4::ZERO, |acc, idx| {
                 if (bits[idx / 64] >> (idx % 64)) & 1 != 0 {
                     acc.add(dense[idx])

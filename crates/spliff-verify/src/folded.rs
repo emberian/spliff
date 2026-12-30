@@ -10,8 +10,8 @@
 //!    (`|Y| <= 524,800` enforced by 2 balanced base-1024 digits) + `z_partial` + Libra Gram mask `m_gram`,
 //!    committed under `U_YGZ` before drawing `Alpha ∈ [-127, 127]^{K × 18}`.
 //! 5. Folded witness `Z = W Alpha` (`|Z| <= 16,380` enforced by 2 balanced base-181 digits -> strict
-//!    zero-wrap integer lift `<< P60/2`), committed under `U_Z`.
-//! 6. Combined tree commitment `u_0` binding `W_0 = [Tree(X_C), Tree(X_YGZ), Tree(X_Z)]` before Stage-2
+//!    zero-wrap integer lift `<< P60/2`).
+//! 6. Joint tree commitment `u_0` binding the earlier trees and the Z input before the Stage-2
 //!    `E4` Gram sumcheck + batched `(V4), (V5), (V8), links`, and tree-consistency checks.
 //! 7. Recursive `PM60` PCS folding (`pcs::verify_layers`) down to `W_leaf` (`<= PCS_LEAF_MAX` rings) opened by
 //!    the shared 3-tie-ring (`P60^-3 = 2^-180`) Whiteout / SHUTTLE / StatLhlZk terminal.
@@ -24,10 +24,9 @@ use crate::{
     },
     pcs::{
         aligned_tree_levels, digit_plane_dot, draw_e4_vec, e4_dot, e4_sum, eval_root_hi_dot,
-        negacyclic_kernel, pack_aligned, run_e4_sumcheck, verify_layers_for_schedule,
-        AlignedSeg, E4Cursor,
-        PcsKey, PrefixBatch, TreeCheckParams, DIGIT_OFFSET, PCS_DIGITS, PCS_RANK, PCS_ULO_RINGS,
-        W_POWERS,
+        negacyclic_kernel, pack_aligned, run_e4_sumcheck, verify_layers_for_schedule, AlignedSeg,
+        E4Cursor, PcsKey, PrefixBatch, TreeCheckParams, DIGIT_OFFSET, PCS_DIGITS, PCS_RANK,
+        PCS_ULO_RINGS, W_POWERS,
     },
     sumcheck::{bank_width, Rows, Targets, DIGITS, LIMBS, MASK_RINGS},
     tensor_bin1::{eq_e4, TensorBin1, R as BIN1_R},
@@ -35,9 +34,7 @@ use crate::{
 };
 use alloc::{vec, vec::Vec};
 use spliff_core::{
-    field::*,
-    wire::TIES,
-    Ring60, Slot8, SpliffProof, SrelBundle, TableSpec, Transcript, E4,
+    field::*, wire::TIES, Ring60, Slot8, SpliffProof, SrelBundle, TableSpec, Transcript, E4,
 };
 
 /// Stage-1 block commitment rank (unified with `PcsKey` `A_inner`, `12` rings -> `155b+ PQ` MSIS).
@@ -131,6 +128,7 @@ pub struct FoldedLayout {
     pub w0_z_levels: Vec<(AlignedSeg, usize, usize, usize)>,
     pub w0_c_ulo: AlignedSeg,
     pub w0_ygz_ulo: AlignedSeg,
+    /// Empty when W0 commits to Z directly.
     pub w0_z_ulo: AlignedSeg,
     pub w0_total: usize,
 }
@@ -149,11 +147,26 @@ impl FoldedLayout {
         (((t as u64) << self.p_bits) | p as u64) << self.w_bits_max
     }
 
-    pub fn new(s: &SrelBundle, l: &Layout) -> Option<Self> {
-        Self::for_schedule(s, l, true)
+    /// Whether to stop at the short columns, the number of opened data
+    /// rings and whether the terminal uses two banks. A small W0 can
+    /// enter the old one-digit layer immediately and needs the old hop.
+    pub fn terminal_layout(&self) -> (bool, usize, bool) {
+        use crate::pcs::{AlignedLayerLayout, PCS_LEAF_MAX, SHORT_MAX, SHORT_WIDTH};
+        if self.w0_z_ulo.len == 0 && self.w0_total > SHORT_MAX {
+            return (true, SHORT_WIDTH, false);
+        }
+        let mut n = self.w0_total;
+        while n > PCS_LEAF_MAX {
+            n = AlignedLayerLayout::new(n).total_rings;
+        }
+        (false, n, n + PCS_ULO_RINGS > 128)
     }
 
-    fn for_schedule(s: &SrelBundle, l: &Layout, compact: bool) -> Option<Self> {
+    pub fn new(s: &SrelBundle, l: &Layout) -> Option<Self> {
+        Self::layout(s, l, true, true)
+    }
+
+    fn layout(s: &SrelBundle, l: &Layout, compact: bool, joint_z: bool) -> Option<Self> {
         let t_cnt = s.tables.len();
         let k = l.k;
         let log_k = k.ilog2() as usize;
@@ -270,12 +283,21 @@ impl FoldedLayout {
         // Pack `W_0`: all tree levels of `X_C`, `X_YGZ`, `X_Z` + 3 `u_lo` segments (`24` rings each).
         let c_lvls = aligned_tree_levels(c_total);
         let ygz_lvls = aligned_tree_levels(ygz_total);
-        let z_lvls = aligned_tree_levels(z_total);
+        // No challenge separates the Z and W0 commitments. W0 can bind
+        // the Z input directly, with no auxiliary tree or low digits.
+        let mut z_lvls = aligned_tree_levels(z_total);
+        if joint_z {
+            z_lvls.truncate(1);
+        }
         let mut w0_lens = Vec::with_capacity(c_lvls.len() + ygz_lvls.len() + z_lvls.len() + 3);
         for &(len, _, _, _) in c_lvls.iter().chain(&ygz_lvls).chain(&z_lvls) {
             w0_lens.push(len);
         }
-        w0_lens.extend_from_slice(&[PCS_ULO_RINGS; 3]);
+        w0_lens.extend_from_slice(&[
+            PCS_ULO_RINGS,
+            PCS_ULO_RINGS,
+            if joint_z { 0 } else { PCS_ULO_RINGS },
+        ]);
         let (w0_segs, w0_total) = checked_pack(&w0_lens)?;
         let mut off = 0;
         let mut take_lvls = |lvls: Vec<(usize, usize, usize, usize)>| {
@@ -791,11 +813,7 @@ pub fn build_leaf_terminal_rows(
 }
 
 /// Complete standalone zero-replay verification of a universal folded `SPLF60` proof (`columns = 3 | 4`).
-pub fn verify(
-    vk: &crate::VerifierKey,
-    statement: &[u8],
-    p: &SpliffProof,
-) -> Option<()> {
+pub fn verify(vk: &crate::VerifierKey, statement: &[u8], p: &SpliffProof) -> Option<()> {
     verify_inner::<true>(vk, statement, p, None)
 }
 
@@ -869,6 +887,15 @@ fn single_table_layout(s: &SrelBundle, active_rows: Vec<usize>, stmt: &[u8]) -> 
     })
 }
 
+/// Current standalone transcript. Both panel widths use the universal CRS.
+pub fn folded_domain(wide: bool) -> &'static [u8] {
+    if wide {
+        b"folded/v3/k1024"
+    } else {
+        b"folded/v3"
+    }
+}
+
 pub(crate) fn verify_inner<const WITH_LINKS: bool>(
     vk: &crate::VerifierKey,
     statement: &[u8],
@@ -902,50 +929,59 @@ pub(crate) fn verify_inner<const WITH_LINKS: bool>(
     // Original folded receipts left every stage-1 digest zero.
     // New ones bind the joint C commitment in every table summary.
     let compact = p.tables[0].stage1_digest != [0; 32];
-    let fl = FoldedLayout::for_schedule(s, &l, compact)?;
 
     let two = p.columns == 4;
     let rank = p.profile.rank();
     let extra_start = if two { rank + 2 * TIES } else { 0 };
-    if p.cascade_commitments.len() < extra_start + 4 * PCS_RANK {
+    if p.cascade_commitments.len() < extra_start + 3 * PCS_RANK {
         return None;
     }
     let mut roots = &p.cascade_commitments[extra_start..];
     let mut cursor = E4Cursor::new(&p.sumcheck_rounds);
 
-    // Begin transcript binding header + terminal root(s)!
-    // NOTE: To ensure Stage-1 commitments `U_C`, `U_YGZ`, `U_Z` are bound BEFORE challenges,
-    // we derive a fresh Stage-1 transcript from `(vk_digest, statement_digest, profile, tables)`
-    // for Stage-1 + PCS, and bind the final transcript digest into the terminal opening!
-    let mut tr = Transcript::new(&spliff_core::transcript::BEGIN_DOMAIN, &p.vk_digest);
-    let domain: &[u8] = if wide {
-        if !compact {
-            return None;
-        }
-        b"folded/v2/k1024"
-    } else if compact {
-        b"folded/v2"
-    } else {
-        b"folded/v1"
-    };
-    tr.absorb_bytes(domain, &[p.profile as u8, p.columns]);
-    tr.absorb_bytes(b"statement", &p.statement_digest);
-    tr.absorb_u64(p.tables.len() as u64);
-    for t in &p.tables {
-        tr.absorb_u64(t.table_idx as u64);
-        tr.absorb_u64(t.active_rows);
-    }
-
-    // 1. Read `U_C` (before `J`!).
+    // Bind the stage-one root before J. The stage digest selects one
+    // transcript and CRS before any matrix operation. Older receipts
+    // retain their relation-specific matrix, including the v1 schedule.
     let (uc_slice, rest) = roots.split_at_checked(PCS_RANK)?;
     roots = rest;
     let u_c: [Ring60; PCS_RANK] = uc_slice.try_into().ok()?;
-    tr.absorb_rings(b"folded/u-c", &u_c);
-    let stage1 = if compact {
-        tr.squeeze_digest(b"folded/stage1")
-    } else {
-        [0; 32]
+    let begin = |domain: &[u8]| {
+        let mut tr = Transcript::new(&spliff_core::transcript::BEGIN_DOMAIN, &p.vk_digest);
+        tr.absorb_bytes(domain, &[p.profile as u8, p.columns]);
+        tr.absorb_bytes(b"statement", &p.statement_digest);
+        tr.absorb_u64(p.tables.len() as u64);
+        for t in &p.tables {
+            tr.absorb_u64(t.table_idx as u64);
+            tr.absorb_u64(t.active_rows);
+        }
+        tr.absorb_rings(b"folded/u-c", &u_c);
+        let digest = if compact {
+            tr.squeeze_digest(b"folded/stage1")
+        } else {
+            [0; 32]
+        };
+        (tr, digest)
     };
+    if wide && !compact {
+        return None;
+    }
+    let (mut tr, mut stage1) = begin(folded_domain(wide));
+    let universal = compact && stage1 == p.tables[0].stage1_digest;
+    if !universal {
+        (tr, stage1) = begin(if wide {
+            b"folded/v2/k1024"
+        } else if compact {
+            b"folded/v2"
+        } else {
+            b"folded/v1"
+        });
+    }
+    let joint_z = universal;
+    let fl = FoldedLayout::layout(s, &l, compact, joint_z)?;
+    let (short, _, expected_two) = fl.terminal_layout();
+    if universal && two != expected_two {
+        return None;
+    }
     for (i, table) in p.tables.iter().enumerate() {
         if table.stage1_digest != stage1
             || table.pack_rows != 1
@@ -972,12 +1008,15 @@ pub(crate) fn verify_inner<const WITH_LINKS: bool>(
     let u_ygz: [Ring60; PCS_RANK] = uy_slice.try_into().ok()?;
     tr.absorb_rings(b"folded/u-ygz", &u_ygz);
 
-    // 4. Draw `Alpha ∈ [-127, 127]^{K × 18}` and read `U_Z`.
+    // 4. Only schedules with a separate Z commitment send its root here.
     let alpha = crate::links::fold::alpha(&mut tr, fl.k);
-    let (uz_slice, rest) = roots.split_at_checked(PCS_RANK)?;
-    roots = rest;
-    let u_z: [Ring60; PCS_RANK] = uz_slice.try_into().ok()?;
-    tr.absorb_rings(b"folded/u-z", &u_z);
+    let mut u_z = [[0; PM60_D]; PCS_RANK];
+    if !joint_z {
+        let (uz_slice, rest) = roots.split_at_checked(PCS_RANK)?;
+        roots = rest;
+        u_z.copy_from_slice(uz_slice);
+        tr.absorb_rings(b"folded/u-z", &u_z);
+    }
 
     // 5. Read `u_0` (commitment to combined `W_0`) BEFORE drawing Stage-2 challenges!
     let (u0_slice, rest) = roots.split_at_checked(PCS_RANK)?;
@@ -993,8 +1032,13 @@ pub(crate) fn verify_inner<const WITH_LINKS: bool>(
     tr.absorb_e4(&masked_gram_start);
 
     let gram_vars = fl.v_bits + fl.p_bits + fl.t_bits;
-    let (r_gram, g_claim) =
-        run_e4_sumcheck(&mut tr, &mut cursor, b"folded/gram-sc", gram_vars, masked_gram_start)?;
+    let (r_gram, g_claim) = run_e4_sumcheck(
+        &mut tr,
+        &mut cursor,
+        b"folded/gram-sc",
+        gram_vars,
+        masked_gram_start,
+    )?;
     let val_f = cursor.next_e4()?;
     let val_g = cursor.next_e4()?;
     tr.absorb_e4(&val_f);
@@ -1068,7 +1112,11 @@ pub(crate) fn verify_inner<const WITH_LINKS: bool>(
     };
     let c_tparams = draw_tree_params(&mut tr, &fl.w0_c_levels);
     let ygz_tparams = draw_tree_params(&mut tr, &fl.w0_ygz_levels);
-    let z_tparams = draw_tree_params(&mut tr, &fl.w0_z_levels);
+    let z_tparams = if joint_z {
+        Vec::new()
+    } else {
+        draw_tree_params(&mut tr, &fl.w0_z_levels)
+    };
 
     let gamma_0 = tr.draw_e4(b"folded/w0-batch");
 
@@ -1107,7 +1155,9 @@ pub(crate) fn verify_inner<const WITH_LINKS: bool>(
     for a in 0..fl.k {
         for b in 0..=a {
             let w_ab = if a == b {
-                alpha_lam[a].mul(alpha_mu[a]).sub(gamma_diag.mul(alpha_lam[a]))
+                alpha_lam[a]
+                    .mul(alpha_mu[a])
+                    .sub(gamma_diag.mul(alpha_lam[a]))
             } else {
                 alpha_lam[a]
                     .mul(alpha_mu[b])
@@ -1167,7 +1217,8 @@ pub(crate) fn verify_inner<const WITH_LINKS: bool>(
 
     // 8. Run degree-2 `E4` sumcheck `<L_0, W_0> == target_0` over `log_2(64 * w0_total)` vars!
     let w0_vars = 6 + fl.w0_total.next_power_of_two().ilog2() as usize;
-    let (r_0, w0_claim) = run_e4_sumcheck(&mut tr, &mut cursor, b"folded/w0-sc", w0_vars, target_0)?;
+    let (r_0, w0_claim) =
+        run_e4_sumcheck(&mut tr, &mut cursor, b"folded/w0-sc", w0_vars, target_0)?;
     let val_0 = cursor.next_e4()?;
     tr.absorb_e4(&val_0);
 
@@ -1344,6 +1395,7 @@ pub(crate) fn verify_inner<const WITH_LINKS: bool>(
     {
         let mut ev = E4::ZERO;
         if p_z0 != E4::ZERO {
+            let mut projections = j_mat.projections();
             for t in 0..s.tables.len() {
                 let zseg = fl.z_segs[t];
                 let pt = p_z0.mul(zseg.prefix_weight(r_z0));
@@ -1363,7 +1415,7 @@ pub(crate) fn verify_inner<const WITH_LINKS: bool>(
                         r_j[fl.w_bits_max + fl.p_bits + bit] = E4::ONE;
                     }
                 }
-                let j_ev = j_mat.evaluate(&eta_j, &r_j)?;
+                let j_ev = projections.evaluate(&eta_j, &r_j)?;
                 ev = ev.add(pt.mul(j_ev).mul(eval_z_planes(r_pl, &beta_j)));
             }
         }
@@ -1529,7 +1581,12 @@ pub(crate) fn verify_inner<const WITH_LINKS: bool>(
         }
     }
     let w0_ker = negacyclic_kernel(&eq0_c, &u_c_vec);
-    l0_eval = l0_eval.add(vk.pcs_key().eval_prefix_batched(&w0_batch, r0_r, &w0_ker));
+    let pcs_key = if universal {
+        vk.pcs_key()
+    } else {
+        vk.legacy_pcs_key()
+    };
+    l0_eval = l0_eval.add(pcs_key.eval_prefix_batched(&w0_batch, r0_r, &w0_ker));
 
     if l0_eval.mul(val_0) != w0_claim {
         return None;
@@ -1537,7 +1594,7 @@ pub(crate) fn verify_inner<const WITH_LINKS: bool>(
 
     // 10. Verify recursive PCS layers from `W_0` down to `W_leaf` (`<= PCS_LEAF_MAX` rings)!
     let (s_leaf, u_leaf, r_leaf, val_leaf) = verify_layers_for_schedule(
-        vk.pcs_key(),
+        pcs_key,
         &mut tr,
         &mut roots,
         &mut cursor,
@@ -1545,7 +1602,13 @@ pub(crate) fn verify_inner<const WITH_LINKS: bool>(
         u_0,
         r_0,
         val_0,
-        compact,
+        if short {
+            crate::pcs::LayerSchedule::Short
+        } else if compact {
+            crate::pcs::LayerSchedule::Compact
+        } else {
+            crate::pcs::LayerSchedule::Original
+        },
     )?;
     if !roots.is_empty() {
         return None;
@@ -1562,18 +1625,31 @@ pub(crate) fn verify_inner<const WITH_LINKS: bool>(
         let f = hop::fold(p, &mut term_tr, linear, rhs)?;
         let c_hop = slots60(&f.challenge.map(i64::from));
         let extra = terminal::LeafAExtra {
-            pcs_key: vk.pcs_key(),
+            pcs_key,
             adj_v,
             s_leaf,
             col_rings,
             c_hop: Some(c_hop),
         };
-        terminal::verify_and_summarize(vk, p, term_tr, &f.linear, &f.root, &f.tie, Some(&extra), summary)
+        terminal::verify_and_summarize(
+            vk,
+            p,
+            term_tr,
+            &f.linear,
+            &f.root,
+            &f.tie,
+            Some(&extra),
+            summary,
+        )
     } else {
         terminal::check_constants(&p.linear_tie_rings, rhs)?;
-        let root: Vec<_> = p.root_commitment.iter().map(spliff_core::codec::expand_root).collect();
+        let root: Vec<_> = p
+            .root_commitment
+            .iter()
+            .map(spliff_core::codec::expand_root)
+            .collect();
         let extra = terminal::LeafAExtra {
-            pcs_key: vk.pcs_key(),
+            pcs_key,
             adj_v,
             s_leaf,
             col_rings,
