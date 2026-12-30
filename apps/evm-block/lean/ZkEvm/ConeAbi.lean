@@ -1,6 +1,7 @@
 import PositiveConeGram.Gates
 import PositiveConeGram.TopLevel
 import Spliff.Builder
+import Std.Data.HashMap
 
 namespace ZkEvm
 
@@ -359,7 +360,7 @@ inductive SymWire where
   | pubIn  (idx : Nat)
   | witBit (idx : Nat)
   | opOut  (idx : Nat)
-  deriving Repr, DecidableEq, Inhabited
+  deriving Repr, DecidableEq, Inhabited, Hashable
 
 def SymWire.resolve (inputs n : Nat) : SymWire → Nat
   | .constFalse => 0
@@ -392,6 +393,20 @@ inductive SymGateStep where
   | skip7     (a b c d e f g : SymWire)
   deriving Repr, DecidableEq
 
+/-- Symbolic IDs stay fixed while the public and witness arrays grow. -/
+def SymWire.rank : SymWire → Nat
+  | .constFalse => 0
+  | .constTrue => 1
+  | .pubIn i => 3 * i + 2
+  | .witBit i => 3 * i + 3
+  | .opOut i => 3 * i + 4
+
+abbrev AdderKey := SymWire × SymWire × SymWire
+abbrev CountResult := SymWire × SymWire × SymWire
+abbrev CountCache := Std.HashMap (List SymWire) CountResult
+abbrev AdderCache := Std.HashMap AdderKey (SymWire × SymWire)
+abbrev AffineCache := Std.HashMap (List (SymWire × Int)) SymWire
+
 structure ZCircuit where
   inputs    : Nat := 0
   ties      : Nat := 0
@@ -403,6 +418,9 @@ structure ZCircuit where
   gates     : Array SymGateStep := #[]
   busPorts  : Array SymBusPort := #[]
   polyPorts : Array SymPolyPort := #[]
+  adders    : AdderCache := ∅
+  affine    : AffineCache := ∅
+  counts    : CountCache := ∅
   deriving Repr
 
 abbrev ZBuild := StateM ZCircuit
@@ -470,6 +488,34 @@ end ZCircuit
 
 def zConst (b : Bool) : SymWire := if b then .constTrue else .constFalse
 
+/-- Intern exact coefficient lists. The hash only indexes a bucket, equality checks every term. -/
+private def internAffine (terms : List (SymWire × Int)) : ZBuild SymWire := fun c =>
+  match c.affine[terms]? with
+  | some w => (w, c)
+  | none =>
+    let w := SymWire.opOut c.ops.size
+    (w, { c with ops := c.ops.push terms, affine := c.affine.insert terms w })
+
+def AffineCache.Valid (cache : AffineCache) (ops : Array (List (SymWire × Int))) : Prop :=
+  ∀ (ts : List (SymWire × Int)) (w : SymWire), cache[ts]? = some w → ∃ i, w = .opOut i ∧ ops[i]? = some ts
+
+theorem internAffine_valid (ts : List (SymWire × Int)) (c : ZCircuit)
+    (hc : AffineCache.Valid c.affine c.ops) :
+    let (w, d) := internAffine ts c
+    (∃ i, w = .opOut i ∧ d.ops[i]? = some ts) ∧ AffineCache.Valid d.affine d.ops := by
+  unfold internAffine
+  cases h : c.affine[ts]? with
+  | some w => exact ⟨hc _ _ h, hc⟩
+  | none =>
+    refine ⟨⟨c.ops.size, rfl, by simp⟩, ?_⟩
+    intro us v hv
+    simp only [Std.HashMap.getElem?_insert, beq_iff_eq] at hv
+    split at hv
+    · next h => exact ⟨c.ops.size, (Option.some.inj hv).symm, by simp [h]⟩
+    · obtain ⟨i, rfl, hi⟩ := hc _ _ hv
+      have hlt := (Array.getElem?_eq_some_iff.mp hi).choose
+      exact ⟨i, rfl, by rw [Array.getElem?_push, ite_eq_right (Nat.ne_of_lt hlt)]; exact hi⟩
+
 def zEmitOp (terms : List (SymWire × Int)) : ZBuild SymWire := fun c =>
   let merged : List (SymWire × Int) :=
     terms.foldl (fun acc (w, k) =>
@@ -482,9 +528,7 @@ def zEmitOp (terms : List (SymWire × Int)) : ZBuild SymWire := fun c =>
   match merged with
   | [] => (.constFalse, c)
   | [(w, 1)] => (w, c)
-  | _ =>
-    let idx := c.ops.size
-    (.opOut idx, { c with ops := c.ops.push merged })
+  | _ => internAffine merged c
 
 def zAddConeRow (w : SymWire) : ZBuild Unit := fun c =>
   ((), { c with rows := c.rows.push w })
@@ -515,43 +559,160 @@ def zTiedPublicBit : ZBuild SymWire := fun c =>
     rows := c.rows.push w
     gates := c.gates.push (.inputHint c.hintCount) })
 
-def zNot (a : SymWire) : ZBuild SymWire :=
+/-- Recognize exactly the affine expression emitted by `zNot`. -/
+private def negArg? (c : ZCircuit) : SymWire → Option SymWire
+  | .opOut i =>
+    match c.ops[i]? with
+    | some [(.constTrue, 1), (w, -1)] => some w
+    | _ => none
+  | _ => none
+
+def zNot (a : SymWire) : ZBuild SymWire := fun c =>
   match a with
-  | .constFalse => pure .constTrue
-  | .constTrue  => pure .constFalse
-  | _ => zEmitOp [(.constTrue, 1), (a, -1)]
+  | .constFalse => (.constTrue, c)
+  | .constTrue  => (.constFalse, c)
+  | _ =>
+    match negArg? c a with
+    | some w => (w, c)
+    | none => internAffine [(.constTrue, 1), (a, -1)] c
 
-/-- **1-Bit, 1-Row Unified `(AND, XOR, OR)` Cone Gadget**. -/
-def zAndXorOr (a b : SymWire) : ZBuild (SymWire × SymWire × SymWire) := do
-  if a == .constFalse then return (.constFalse, b, b)
-  if b == .constFalse then return (.constFalse, a, a)
+private def complements (a b : SymWire) : ZBuild Bool := fun c =>
+  (negArg? c a == some b || negArg? c b == some a, c)
+
+private def orderPair (a b : SymWire) : SymWire × SymWire :=
+  if a.rank ≤ b.rank then (a,b) else (b,a)
+
+private def adderKey (a b d : SymWire) : AdderKey :=
+  let (lo, hi) := orderPair a b
+  let (mid, last) := orderPair hi d
+  let (first, second) := orderPair lo mid
+  (first, second, last)
+
+theorem adderKey_sum (v : SymWire → Int) (a b d : SymWire) :
+    let (x,y,z) := adderKey a b d
+    v x + v y + v z = v a + v b + v d := by
+  have pair (x y : SymWire) :
+      v (orderPair x y).1 + v (orderPair x y).2 = v x + v y := by
+    unfold orderPair
+    split <;> simp [Int.add_comm]
+  simp only [adderKey]
+  rw [pair, Int.add_assoc, pair, ← Int.add_assoc, pair]
+
+/-- Both kinds of adder share the same carry and parity cache. A zero first input
+    denotes a half-adder. Each miss appends one gate, one virtual sum and one row. -/
+private def cachedAdder (k : AdderKey) : ZBuild (SymWire × SymWire) := fun c =>
+  match c.adders[k]? with
+  | some result => (result, c)
+  | none =>
+    let (a,b,d) := k
+    let carry := SymWire.witBit c.nWit
+    let sum := SymWire.opOut c.ops.size
+    let half := a == .constFalse
+    let gate := if half then SymGateStep.andGate b d else .fullAdder a b d
+    let terms : List (SymWire × Int) := [(b,1), (d,1), (carry,-2)]
+    let op := if half then terms else (a,1) :: terms
+    ((carry, sum), { c with
+      nWit := c.nWit + 1
+      gates := c.gates.push gate
+      ops := c.ops.push op
+      rows := c.rows.push sum
+      adders := c.adders.insert k (carry, sum) })
+
+def AdderCache.Valid (cache : AdderCache) (v : SymWire → Int) : Prop :=
+  ∀ (k : AdderKey) (r : SymWire × SymWire), cache[k]? = some r →
+    v r.1 = majInt (v k.1) (v k.2.1) (v k.2.2) ∧
+    v r.2 = xor3Int (v k.1) (v k.2.1) (v k.2.2)
+
+theorem empty_caches_valid (v : SymWire → Int) :
+    AdderCache.Valid ∅ v ∧ AffineCache.Valid ∅ #[] := by
+  simp [AdderCache.Valid, AffineCache.Valid]
+
+/-- For an assignment to the append-only wires, a hit reuses the original proof
+    of both outputs. On a miss the single new parity row establishes the invariant. -/
+theorem cachedAdder_sound (c : ZCircuit) (v : SymWire → Int) (k : AdderKey)
+    (hc : AdderCache.Valid c.adders v)
+    (ha : v k.1 = 0 ∨ v k.1 = 1) (hb : v k.2.1 = 0 ∨ v k.2.1 = 1)
+    (hd : v k.2.2 = 0 ∨ v k.2.2 = 1)
+    (fresh : c.adders[k]? = none →
+      v (.opOut c.ops.size) = v k.1 + v k.2.1 + v k.2.2 - 2 * v (.witBit c.nWit) ∧
+      boolDefect (v (.opOut c.ops.size)) = 0) :
+    let (r, next) := cachedAdder k c
+    (v r.1 = majInt (v k.1) (v k.2.1) (v k.2.2) ∧
+     v r.2 = xor3Int (v k.1) (v k.2.1) (v k.2.2)) ∧ AdderCache.Valid next.adders v := by
+  unfold cachedAdder
+  cases h : c.adders[k]? with
+  | some r => exact ⟨hc _ _ h, hc⟩
+  | none =>
+    obtain ⟨he, hr⟩ := fresh h
+    rw [he] at hr
+    obtain ⟨hcarry, _, hsum⟩ := (topological_full_adder_one_row_iff _ _ _ _ ha hb hd).mp hr
+    refine ⟨⟨hcarry, he.trans hsum⟩, ?_⟩
+    intro k' r hr'
+    simp only [Std.HashMap.getElem?_insert, beq_iff_eq] at hr'
+    split at hr'
+    · next heq => subst k'; cases Option.some.inj hr'; exact ⟨hcarry, he.trans hsum⟩
+    · exact hc _ _ hr'
+
+theorem adderKey_result (v : SymWire → Int) (a b d : SymWire) :
+    let (x,y,z) := adderKey a b d
+    (majInt (v x) (v y) (v z), xor3Int (v x) (v y) (v z)) =
+    (majInt (v a) (v b) (v d), xor3Int (v a) (v b) (v d)) := by
+  exact congrArg (fun n : Int => (n / 2, n % 2)) (adderKey_sum v a b d)
+
+theorem cachedAdder_hit (c : ZCircuit) (k : AdderKey) (r : SymWire × SymWire)
+    (h : c.adders[k]? = some r) : cachedAdder k c = (r, c) := by
+  simp [cachedAdder, h]
+
+/-- Strip input negations before interning the product. All four polarities
+    use the same nonlinear witness. Only materialize the requested affine output. -/
+private def binaryGate (wantXor : Bool) (a b : SymWire) : ZBuild SymWire := do
+  if a == .constFalse then return if wantXor then b else .constFalse
+  if b == .constFalse then return if wantXor then a else .constFalse
   if a == .constTrue then
-    let nb ← zNot b
-    return (b, nb, .constTrue)
+    if wantXor then return ← zNot b
+    return b
   if b == .constTrue then
-    let na ← zNot a
-    return (a, na, .constTrue)
-  if a == b then
-    return (a, .constFalse, a)
-  let z ← fun c =>
-    let w := SymWire.witBit c.nWit
-    (w, { c with nWit := c.nWit + 1, gates := c.gates.push (.andGate a b) })
-  let xr ← zEmitOp [(a, 1), (b, 1), (z, -2)]
-  zAddConeRow xr
-  let orW ← zEmitOp [(a, 1), (b, 1), (z, -1)]
-  return (z, xr, orW)
+    if wantXor then return ← zNot a
+    return a
+  if a == b then return if wantXor then .constFalse else a
+  let (na, nb) ← fun c => ((negArg? c a, negArg? c b), c)
+  let x := na.getD a
+  let y := nb.getD b
+  if x == y then return zConst wantXor
+  let (lo, hi) := orderPair x y
+  let (p, s) ← cachedAdder (.constFalse, lo, hi)
+  if wantXor then
+    if na.isSome == nb.isSome then return s
+    return ← zNot s
+  match na, nb with
+  | none, none => return p
+  | some _, none => zEmitOp [(y,1), (p,-1)]
+  | none, some _ => zEmitOp [(x,1), (p,-1)]
+  | some _, some _ => zEmitOp [(.constTrue,1), (lo,-1), (hi,-1), (p,1)]
 
-def zAnd (a b : SymWire) : ZBuild SymWire := do
-  let (z, _, _) ← zAndXorOr a b
-  return z
+def zAnd (a b : SymWire) : ZBuild SymWire := binaryGate false a b
 
-def zXor (a b : SymWire) : ZBuild SymWire := do
-  let (_, xr, _) ← zAndXorOr a b
-  return xr
+def zXor (a b : SymWire) : ZBuild SymWire := binaryGate true a b
 
 def zOr (a b : SymWire) : ZBuild SymWire := do
-  let (_, _, orW) ← zAndXorOr a b
-  return orW
+  if a == .constTrue || b == .constTrue then return .constTrue
+  if a == .constFalse || a == b then return b
+  if b == .constFalse then return a
+  if ← complements a b then return .constTrue
+  let (lo, hi) := orderPair a b
+  zEmitOp [(lo,1), (hi,1), (← zAnd lo hi,-1)]
+
+def zAndXorOr (a b : SymWire) : ZBuild (SymWire × SymWire × SymWire) := do
+  return (← zAnd a b, ← zXor a b, ← zOr a b)
+
+def zEqBit (a b : SymWire) : ZBuild SymWire := do
+  zNot (← zXor a b)
+
+theorem and_negated_inputs (x y : Int) (hx : x = 0 ∨ x = 1) (hy : y = 0 ∨ y = 1) :
+    (1 - x) * y = y - x * y ∧ x * (1 - y) = x - x * y ∧
+    (1 - x) * (1 - y) = 1 - x - y + x * y ∧
+    xorInt (1 - x) y = 1 - xorInt x y ∧ xorInt (1 - x) (1 - y) = xorInt x y := by
+  rcases hx with rfl | rfl <;> rcases hy with rfl | rfl <;> decide
 
 theorem and_xor_or_cone_iff (a b z : Int) (ha : a = 0 ∨ a = 1) (hb : b = 0 ∨ b = 1) :
     boolDefect (a + b - 2 * z) = 0 ↔
@@ -562,34 +723,93 @@ theorem and_xor_or_cone_iff (a b z : Int) (ha : a = 0 ∨ a = 1) (hb : b = 0 ∨
   rcases ha with rfl | rfl <;> rcases hb with rfl | rfl <;> omega
 
 def zFullAdder (a b cin : SymWire) : ZBuild (SymWire × SymWire) := do
-  if cin == .constFalse then
-    let (z, xr, _) ← zAndXorOr a b
-    return (z, xr)
-  let cout ← fun c =>
-    let w := SymWire.witBit c.nWit
-    (w, { c with nWit := c.nWit + 1, gates := c.gates.push (.fullAdder a b cin) })
-  let sum ← zEmitOp [(a, 1), (b, 1), (cin, 1), (cout, -2)]
-  zAddConeRow sum
-  return (cout, sum)
+  let (x,y,z) := adderKey a b cin
+  if x == .constFalse then return (← zAnd y z, ← zXor y z)
+  if x == .constTrue then return (← zOr y z, ← zEqBit y z)
+  if x == y then return (x,z)
+  if y == z then return (y,x)
+  if ← complements x y then return (z, ← zNot z)
+  if ← complements x z then return (y, ← zNot y)
+  if ← complements y z then return (x, ← zNot x)
+  cachedAdder (x,y,z)
 
-def zSkip7 (a b c d e f g : SymWire) : ZBuild (SymWire × SymWire × SymWire) := do
+theorem fullAdder_folds (x y : Int) (hx : x = 0 ∨ x = 1) (hy : y = 0 ∨ y = 1) :
+    (majInt 0 x y, xor3Int 0 x y) = (x*y, xorInt x y) ∧
+    (majInt 1 x y, xor3Int 1 x y) = (x+y-x*y, 1-xorInt x y) ∧
+    (majInt x x y, xor3Int x x y) = (x,y) ∧
+    (majInt x (1-x) y, xor3Int x (1-x) y) = (y,1-y) := by
+  rcases hx with rfl | rfl <;> rcases hy with rfl | rfl <;> decide
+
+/-- Each cached counter represents the three binary digits of its input sum. -/
+def CountCache.Valid (cache : CountCache) (v : SymWire → Int) : Prop :=
+  ∀ (xs : List SymWire) (r : CountResult), cache[xs]? = some r →
+    let n := (xs.map v).sum
+    v r.1 = n / 2 % 2 ∧ v r.2.1 = n / 4 ∧ v r.2.2 = n % 2
+
+theorem CountCache.valid_insert (cache : CountCache) (v : SymWire → Int)
+    (ok : CountCache.Valid cache v) (xs : List SymWire) (l h u : SymWire)
+    (hn : 0 ≤ (xs.map v).sum ∧ (xs.map v).sum ≤ 7)
+    (hu : v u = (xs.map v).sum - 2 * v l - 4 * v h)
+    (rows : boolDefect (v u) + boolDefect (v l) = 0) :
+    CountCache.Valid (cache.insert xs (l,h,u)) v := by
+  intro ys r hit
+  simp only [Std.HashMap.getElem?_insert, beq_iff_eq] at hit
+  split at hit
+  · next heq =>
+    subst ys
+    cases Option.some.inj hit
+    rw [hu] at rows
+    obtain ⟨_, _, _, _, parity, low, high⟩ :=
+      (five_input_skip_adder_two_row_iff _ _ _ hn).mp rows
+    exact ⟨low, high, hu.trans parity⟩
+  · exact ok _ _ hit
+
+private def count7 (a b c d e f g : SymWire) : ZBuild (SymWire × SymWire × SymWire) := do
   let (low, high) ← fun st =>
     let l := SymWire.witBit st.nWit
     let h := SymWire.witBit (st.nWit + 1)
     ((l, h), { st with nWit := st.nWit + 2, gates := st.gates.push (.skip7 a b c d e f g) })
   let unit ← zEmitOp [(a, 1), (b, 1), (c, 1), (d, 1), (e, 1), (f, 1), (g, 1), (low, -2), (high, -4)]
+  return (low, high, unit)
+
+def zSkip7 (a b c d e f g : SymWire) : ZBuild (SymWire × SymWire × SymWire) := do
+  let key := [a,b,c,d,e,f,g]
+  let live := key.filter (· != .constFalse)
+  if live.length ≤ 3 then
+    let (l,u) ← zFullAdder (live.getD 0 .constFalse) (live.getD 1 .constFalse)
+      (live.getD 2 .constFalse)
+    return (l, .constFalse, u)
+  if live.all (· == .constTrue) then
+    return (zConst (live.length.testBit 1), zConst (live.length.testBit 2), zConst (live.length.testBit 0))
+  if let some result := (← get).counts[key]? then return result
+  let (low, high, unit) ← count7 a b c d e f g
   zAddConeRow low
   zAddConeRow unit
-  return (low, high, unit)
+  let result := (low, high, unit)
+  modify fun st => { st with counts := st.counts.insert key result }
+  return result
 
 def zMux (sel t f : SymWire) : ZBuild SymWire := do
   if t == f then return t
   if sel == .constTrue then return t
   if sel == .constFalse then return f
+  if t == .constTrue && f == .constFalse then return sel
+  if t == .constFalse && f == .constTrue then return ← zNot sel
+  if f == .constFalse || f == sel then return ← zAnd sel t
+  if t == .constFalse || (← complements sel t) then return ← zAnd (← zNot sel) f
+  if t == .constTrue || t == sel then return ← zOr sel f
+  if f == .constTrue || (← complements sel f) then return ← zOr (← zNot sel) t
+  if ← complements t f then return ← zXor sel f
   let p ← zAnd sel t
-  let nsel ← zNot sel
-  let q ← zAnd nsel f
+  let q ← zAnd (← zNot sel) f
   zEmitOp [(p, 1), (q, 1)]
+
+theorem mux_folds (s x : Bool) :
+    (if s then true else false) = s ∧ (if s then false else true) = !s ∧
+    (if s then x else false) = (s && x) ∧ (if s then false else x) = (!s && x) ∧
+    (if s then true else x) = (s || x) ∧ (if s then x else true) = (!s || x) ∧
+    (if s then !x else x) = (s ^^ x) := by
+  cases s <;> cases x <;> decide
 
 theorem mux_cone_sound (sel t f p q : Int)
     (hs : sel = 0 ∨ sel = 1) (ht : t = 0 ∨ t = 1) (hf : f = 0 ∨ f = 1)
@@ -603,10 +823,11 @@ theorem mux_cone_sound (sel t f p q : Int)
 
 def zAssertEq (a b : SymWire) : ZBuild Unit := do
   if a == b then return ()
-  let r1 ← zEmitOp [(a, 2), (b, -2)]
-  let r2 ← zEmitOp [(a, -2), (b, 2)]
-  zAddConeRow r1
-  zAddConeRow r2
+  zAddConeRow (← zEmitOp [(a, 2), (b, -2)])
+
+theorem assertEq_one_row_iff (a b : Int) : boolDefect (2 * a - 2 * b) = 0 ↔ a = b := by
+  rw [boolDefect_eq_zero_iff]
+  omega
 
 theorem assertEq_two_row_iff (a b : Int) :
     (boolDefect (2 * a - 2 * b) = 0 ∧ boolDefect (-2 * a + 2 * b) = 0) ↔ a = b := by
@@ -620,8 +841,11 @@ theorem assertEq_two_row_iff (a b : Int) :
 
 def zAssertZeroWhen (en d : SymWire) : ZBuild Unit := do
   if en == .constFalse || d == .constFalse then return ()
+  if ← complements en d then return ()
   if en == .constTrue then
     zAssertEq d .constFalse
+  else if d == .constTrue || en == d then
+    zAssertEq en .constFalse
   else
     let sum ← zEmitOp [(en, 1), (d, 1)]
     zAddConeRow sum
@@ -633,8 +857,48 @@ theorem assertZeroWhen_cone_iff (en d : Int) (hen : en = 0 ∨ en = 1) (hd : d =
 
 def zAssertEqWhen (en a b : SymWire) : ZBuild Unit := do
   if en == .constFalse || a == b then return ()
+  if en == .constTrue then return ← zAssertEq a b
   let d ← zXor a b
   zAssertZeroWhen en d
+
+/-- Three shifted rows encode a guarded zero test on the population count.
+    With the guard set, all three digits must be nonpositive. Their weighted
+    sum is nonnegative, so each digit, and thus every input bit, is zero. -/
+theorem guarded_count7_iff (en n l h : Int) (hen : en = 0 ∨ en = 1)
+    (hn : 0 ≤ n ∧ n ≤ 7) :
+    (boolDefect (en + (n - 2*l - 4*h)) = 0 ∧ boolDefect (en + l) = 0 ∧
+     boolDefect (en + h) = 0) ↔
+    ((en = 1 → n = 0) ∧ l = n / 2 % 2 ∧ h = n / 4) := by
+  simp only [boolDefect_eq_zero_iff]
+  omega
+
+theorem guarded_count3_iff (en n l : Int) (hen : en = 0 ∨ en = 1)
+    (hn : 0 ≤ n ∧ n ≤ 3) :
+    (boolDefect (en + n - 2*l) = 0 ∧ boolDefect (en + l) = 0) ↔
+    ((en = 1 → n = 0) ∧ l = n / 2) := by
+  simp only [boolDefect_eq_zero_iff]
+  omega
+
+private def zAssertZerosWhen (en : SymWire) (xs : BitWord) : ZBuild Unit := do
+  if en == .constFalse then return ()
+  let ds := xs.filter (· != .constFalse)
+  if ds.contains .constTrue then return ← zAssertEq en .constFalse
+  for i in [:ds.size:7] do
+    if i + 3 < ds.size then
+      let (l,h,u) ← count7 ds[i]! ds[i+1]! ds[i+2]! ds[i+3]!
+        (ds.getD (i+4) .constFalse) (ds.getD (i+5) .constFalse) (ds.getD (i+6) .constFalse)
+      for digit in [u,l,h] do
+        zAddConeRow (← zEmitOp [(en,1), (digit,1)])
+    else if i + 3 == ds.size then
+      let a := ds[i]!
+      let b := ds[i+1]!
+      let d := ds[i+2]!
+      let l ← fun c =>
+        (SymWire.witBit c.nWit, { c with nWit := c.nWit + 1, gates := c.gates.push (.fullAdder a b d) })
+      zAddConeRow (← zEmitOp [(en,1), (a,1), (b,1), (d,1), (l,-2)])
+      zAddConeRow (← zEmitOp [(en,1), (l,1)])
+    else
+      for j in [i:ds.size] do zAssertZeroWhen en ds[j]!
 
 def zPinBit (a : SymWire) (target : Bool) : ZBuild Unit :=
   zAssertEq a (zConst target)
@@ -649,8 +913,7 @@ def zEmitBusLookupTablePort (busTag : Nat) (isActive : SymWire) (multWord : BitW
     (bits : Array SymWire) : ZBuild Unit := do
   -- Enforce `¬isActive → multWord == 0` so inactive padding rows contribute 0 multiplicity!
   let inactive ← zNot isActive
-  for b in multWord do
-    zAssertZeroWhen inactive b
+  zAssertZerosWhen inactive multWord
   fun c => ((), { c with busPorts := c.busPorts.push ⟨busTag, true, multWord, bits⟩ })
 
 def zEmitPolyPort (kind : PolyKind) (en : SymWire)
@@ -661,6 +924,32 @@ def zEmitPolyPort (kind : PolyKind) (en : SymWire)
 
 def zConstWord (width val : Nat) : BitWord :=
   (Array.range width).map (fun i => zConst (val.testBit i))
+
+/-- Sum mutually exclusive indicators with at most nine terms per affine op. -/
+def zDisjointSum (xs : BitWord) : ZBuild SymWire := do
+  let mut acc := SymWire.constFalse
+  for i in [:xs.size:8] do
+    let chunk := xs.extract i (i+8)
+    acc ← zEmitOp ((acc,1) :: chunk.toList.map (fun b => (b,1)))
+  return acc
+
+/-- Little-endian one-hot decoder. Each split costs one product, since the
+    two children partition their parent. -/
+def zDecode (xs : BitWord) : ZBuild BitWord := do
+  let mut hits : BitWord := #[.constTrue]
+  for b in xs do
+    let mut lo := Array.mkEmpty hits.size
+    let mut hi := Array.mkEmpty hits.size
+    for h in hits do
+      let p ← zAnd h b
+      hi := hi.push p
+      lo := lo.push (← zEmitOp [(h,1), (p,-1)])
+    hits := lo ++ hi
+  return hits
+
+theorem split_product_iff (a b : Int) (hb : b = 0 ∨ b = 1) :
+    (a - a*b, a*b) = if b = 1 then (0,a) else (a,0) := by
+  rcases hb with rfl | rfl <;> simp
 
 def zNotWord (x : BitWord) : ZBuild BitWord :=
   x.mapM zNot
@@ -688,6 +977,8 @@ def zOrWord (x y : BitWord) : ZBuild BitWord := do
 
 def zMuxWord (sel : SymWire) (t f : BitWord) : ZBuild BitWord := do
   let n := Nat.min t.size f.size
+  if sel == .constTrue || t == f then return t.extract 0 n
+  if sel == .constFalse then return f.extract 0 n
   let mut out := Array.mkEmpty n
   for i in [:n] do
     out := out.push (← zMux sel t[i]! f[i]!)
@@ -695,6 +986,11 @@ def zMuxWord (sel : SymWire) (t f : BitWord) : ZBuild BitWord := do
 
 def zAddWord (x y : BitWord) (cin : SymWire := .constFalse) : ZBuild (SymWire × BitWord) := do
   let n := Nat.min x.size y.size
+  if n == 0 then return (cin, #[])
+  if x == y then return (x[n-1]!, #[cin] ++ x.extract 0 (n-1))
+  if cin == .constFalse then
+    if y.all (· == .constFalse) then return (.constFalse, x.extract 0 n)
+    if x.all (· == .constFalse) then return (.constFalse, y.extract 0 n)
   let mut carry := cin
   let mut out := Array.mkEmpty n
   for i in [:n] do
@@ -704,21 +1000,61 @@ def zAddWord (x y : BitWord) (cin : SymWire := .constFalse) : ZBuild (SymWire ×
   return (carry, out)
 
 def zSubWord (x y : BitWord) : ZBuild (SymWire × BitWord) := do
+  if x == y then return (.constTrue, zConstWord x.size 0)
+  if y.all (· == .constFalse) then return (.constTrue, x.extract 0 (min x.size y.size))
   let ny ← zNotWord y
   zAddWord x ny .constTrue
 
-def zIsZeroWord (x : BitWord) : ZBuild SymWire := do
+private def zeroSmall (x : BitWord) : ZBuild SymWire := do
   let mut acc : SymWire := .constTrue
   for b in x do
-    let nb ← zNot b
-    acc ← zAnd acc nb
+    acc ← zAnd acc (← zNot b)
   return acc
 
+/-- For byte decoders, share both nibble comparisons. For wide words each
+    seven-input counter replaces seven bits by three with the same zero test. -/
+def zIsZeroWord (x : BitWord) : ZBuild SymWire := do
+  if x.contains .constTrue then return .constFalse
+  if x.size == 8 then
+    return ← zAnd (← zeroSmall (x.extract 0 4)) (← zeroSmall (x.extract 4 8))
+  let mut pending : BitWord := #[]
+  for b in x do
+    if b != .constFalse then
+      pending := pending.push b
+      if pending.size == 7 then
+        let (l,h,u) ← zSkip7 pending[0]! pending[1]! pending[2]! pending[3]!
+          pending[4]! pending[5]! pending[6]!
+        pending := #[l,h,u]
+  zeroSmall pending
+
 def zEqWord (x y : BitWord) : ZBuild SymWire := do
+  if x == y then return .constTrue
   let d ← zXorWord x y
   zIsZeroWord d
 
+/-- Across a run of constant zero bits, a borrow survives only when the
+    corresponding input slice is zero. Across ones, avoiding a borrow
+    requires the entire slice to be ones and no incoming borrow. -/
+private def ltConstant (x y : BitWord) : ZBuild SymWire := do
+  let n := min x.size y.size
+  let mut start := 0
+  let mut borrow := SymWire.constFalse
+  for i in [:n] do
+    if i + 1 == n || y[i]! != y[i+1]! then
+      let slice := x.extract start (i+1)
+      if y[i]! == .constFalse then
+        borrow ← zAnd borrow (← zIsZeroWord slice)
+      else
+        borrow ← zOr borrow (← zNot (← zIsZeroWord (← zNotWord slice)))
+      start := i+1
+  return borrow
+
 def zLtWord (x y : BitWord) : ZBuild SymWire := do
+  if x == y || y.all (· == .constFalse) then return .constFalse
+  if x.all (· == .constFalse) then
+    return ← zNot (← zIsZeroWord (y.extract 0 (min x.size y.size)))
+  if y.size > 16 && y.all (fun b => b == .constTrue || b == .constFalse) then
+    return ← ltConstant x y
   let (ge, _) ← zSubWord x y
   zNot ge
 
@@ -739,9 +1075,9 @@ def zAssertEqWord (x y : BitWord) : ZBuild Unit := do
     zAssertEq x[i]! y[i]!
 
 def zAssertEqWordWhen (en : SymWire) (x y : BitWord) : ZBuild Unit := do
-  let n := Nat.min x.size y.size
-  for i in [:n] do
-    zAssertEqWhen en x[i]! y[i]!
+  if en == .constFalse || x == y then return ()
+  if en == .constTrue then return ← zAssertEqWord x y
+  zAssertZerosWhen en (← zXorWord x y)
 
 def zAssertMonoLeWhen (en : SymWire) (prev curr : BitWord) : ZBuild SymWire := do
   let (ge, diff) ← zSubWord curr prev

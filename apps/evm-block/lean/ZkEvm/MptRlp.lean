@@ -392,7 +392,7 @@ def mptNodeConeProgram : ZBuild Unit := do
   -- 3. Branch 16 children: count non-empty children (`≥ 2` enforced for canonical branch `S19`!),
   --    and route each child to `mptChildBus` (`isOpened = 1`) or `mptTerminalBus` (`isOpened = 0 ∧ nonEmpty = 1`)!
   let (_, lenPlus1) ← zAddWord prefixLen (zConstWord 7 1)
-  let mut nonEmptyCount : BitWord := zConstWord 5 0
+  let mut children : BitWord := #[]
   let mut branchChildEmptyFlags : Array SymWire := Array.mkEmpty 16
   let isPre ← zNot side
   let enBranch ← zAnd nonEmptyNode isBranch
@@ -407,9 +407,7 @@ def mptNodeConeProgram : ZBuild Unit := do
     let openEmpty ← zAnd childOpened childEmpty
     zAssertZeroWhen enBranch openEmpty
 
-    let inc5 : BitWord := #[childNonEmpty] ++ zConstWord 4 0
-    let (_, nextCnt) ← zAddWord nonEmptyCount inc5
-    nonEmptyCount := nextCnt
+    children := children.push childNonEmpty
 
     let childPrefix ← zHintWord 256
     let enOpenChild ← zAnd enBranch childOpened
@@ -424,9 +422,17 @@ def mptNodeConeProgram : ZBuild Unit := do
     zEmitBusPort BusChannel.mptTerminalBus.toNat true  enStubPre  termPayload
     zEmitBusPort BusChannel.mptTerminalBus.toNat false enStubPost termPayload
 
-  -- Canonical branch (`S19`): `nonEmptyCount ≥ 2` whenever `nonEmptyNode ∧ isBranch`!
-  let (ge2Kids, _) ← zSubWord nonEmptyCount (zConstWord 5 2)
-  zAssertZeroWhen enBranch (← zNot ge2Kids)
+  -- At least two children iff either group has a carry, or the group
+  -- parities and two remaining bits have a carry among them.
+  let mut carries := #[]
+  let mut units := children.extract 14 16
+  for i in [0,7] do
+    let (l,h,u) ← zSkip7 children[i]! children[i+1]! children[i+2]! children[i+3]!
+      children[i+4]! children[i+5]! children[i+6]!
+    carries := carries.push l |>.push h
+    units := units.push u
+  let (l,h,_) ← zSkip7 units[0]! units[1]! units[2]! units[3]! .constFalse .constFalse .constFalse
+  zAssertZeroWhen enBranch (← zIsZeroWord ((carries.push l).push h))
 
   -- 4. Extension child (`isExt = 1`): either opened on `mptChildBus` or unopened branch stub on `mptTerminalBus`
   --    (handling `26652316`'s `OPAQUE_BRANCH` compaction directly in-cone!)
@@ -685,7 +691,7 @@ def txReceiptAndBloomProgram : ZBuild Unit := do
   -- Keccak output where byte `k` sits at `entryHash[8*k .. 8*k+8]`!) are set to `1` in `txBloom`!
   -- Specifically, `idx_m = ((byte[2*m] & 7) << 8) | byte[2*m + 1]`, and in big-endian 256-byte `logsBloom`
   -- (`bit 2047 - idx_m`, or canonical `idx_m` bit index `0..2047`), we select `txBloom[idx_m]` via an
-  -- 11-stage 2048->1 mux and assert `txBloom[idx_m] == 1`!
+  -- 32-by-64 selection and assert `txBloom[idx_m] == 1`.
   for m in [:3] do
     let hiByte := entryHash.extract (8 * (2 * m)) (8 * (2 * m) + 3) -- low 3 bits of `byte[2*m]`
     let loByte := entryHash.extract (8 * (2 * m + 1)) (8 * (2 * m + 1) + 8)
@@ -693,15 +699,15 @@ def txReceiptAndBloomProgram : ZBuild Unit := do
     -- Geth `types/bloom9.go`: `byteIdx = 255 - (idx11 >> 3)` (`NOT` of upper 8 bits), `bitInByte = idx11 & 7`!
     let invByteIdx8 ← zNotWord (idx11.extract 3 11)
     let rawBitPos11 : BitWord := (idx11.extract 0 3) ++ invByteIdx8
-    let mut cands : Array SymWire := txBloom
-    for st in [:11] do
-      let sel := rawBitPos11[st]!
-      let half := cands.size / 2
-      let mut nxt : Array SymWire := Array.mkEmpty half
-      for j in [:half] do
-        nxt := nxt.push (← zMux sel cands[2 * j + 1]! cands[2 * j]!)
-      cands := nxt
-    zAssertZeroWhen enLog (← zNot cands[0]!)
+    let rowHits ← zDecode (rawBitPos11.extract 5 11)
+    let colHits ← zDecode (rawBitPos11.extract 0 5)
+    let mut selected := Array.mkEmpty 32
+    for col in [:32] do
+      let mut terms := Array.mkEmpty 64
+      for row in [:64] do
+        terms := terms.push (← zAnd rowHits[row]! txBloom[32*row+col]!)
+      selected := selected.push (← zAnd colHits[col]! (← zDisjointSum terms))
+    zAssertZeroWhen enLog (← zNot (← zDisjointSum selected))
 
   let postBloom ← zOrWord prevBloom txBloom
   zAssertEqWordWhen (← zAnd enTx isFirstTx) prevBloom (zConstWord 2048 0)

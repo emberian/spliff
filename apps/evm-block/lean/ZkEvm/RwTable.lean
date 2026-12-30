@@ -547,8 +547,7 @@ def rwTableRowProgram : ZBuild Unit := do
 
   -- When `sameScopedKey = 1`, `clk` MUST strictly increase (`prevClk < clk`)!
   let enSameClk ← zAnd isActive sameScopedKey
-  let sameClk ← zAssertMonoLeWhen enSameClk prevClk clk
-  zAssertZeroWhen enSameClk sameClk
+  zAssertZeroWhen enSameClk (← zNot (← zLtWord prevClk clk))
 
   -- 4. Value continuity & first-touch initialization!
   -- Same scoped key -> `valPrev == prevValCurr`
@@ -630,9 +629,27 @@ def rwTableRowProgram : ZBuild Unit := do
 
 /-! ## 6. Unaligned 32-Byte RAM Barrel Shifter & Memory-to-Bus Streamer Cone (`Closes Exploits A5 & A6`) -/
 
-/-- Shifts a 64-byte (`512`-bit) big-endian two-word window `(hiWord32, loWord32)` by `subOff ∈ [0..31]`
-    bytes using a 5-stage (`16, 8, 4, 2, 1` bytes) in-cone barrel multiplexor to extract or splice
-    any unaligned 32-byte `MLOAD`/`MSTORE` window or 1-byte `MSTORE8` / `KECCAK256` / `CALL` byte! -/
+/-- Rotate 32 bytes in five stages. Each source contributes its masked
+    bits to one destination and the complementary part to its own slot. -/
+private def rotateBytes (right : Bool) (offset : BitWord) (bytes : Array BitWord) :
+    ZBuild (Array BitWord) := do
+  let mut cur := bytes
+  for stage in [:5] do
+    let step := 1 <<< stage
+    let dist := if right then 32-step else step
+    let moved ← cur.mapM (fun byte => byte.mapM (zAnd offset[stage]!))
+    let mut next := Array.mkEmpty 32
+    for j in [:32] do
+      let mut byte := Array.mkEmpty 8
+      for bit in [:8] do
+        byte := byte.push (← zEmitOp [(cur[j]![bit]!,1), (moved[j]![bit]!,-1),
+          (moved[(j+dist)%32]![bit]!,1)])
+      next := next.push byte
+    cur := next
+  return cur
+
+/-- Extract or splice an unaligned window with two 32-byte rotations.
+    The offset partitions each pair of corresponding bytes in adjacent words. -/
 def memoryUnalignedAndStreamProgram : ZBuild Unit := do
   let isActive   ← zHintBit
   let mode       ← zHintWord 2 -- 0 = MLOAD32, 1 = MSTORE32, 2 = MSTORE8, 3 = ByteStream (Keccak / CallBuf)
@@ -674,71 +691,39 @@ def memoryUnalignedAndStreamProgram : ZBuild Unit := do
     let loBit := 8 * (31 - bIdx)
     bufBytes := bufBytes.push (w1Prev.extract loBit (loBit + 8))
 
-  -- 5-stage byte barrel shift left by `subOff` (`16, 8, 4, 2, 1` bytes) so `shifted[0..31]` holds
-  -- exact EVM memory bytes `[byteAddr .. byteAddr + 31]` (and `shifted[0]` holds `mem[byteAddr]`)!
-  let mut cur := bufBytes
-  for stage in [:5] do
-    let step := 1 <<< stage
-    let sel := subOff[stage]!
-    let nextLen := cur.size - step
-    let mut nxt : Array BitWord := Array.mkEmpty nextLen
-    for j in [:nextLen] do
-      nxt := nxt.push (← zMuxWord sel cur[j + step]! cur[j]!)
-    cur := nxt
-
-  -- `cur` now has `64 - 31 = 33` bytes; `cur[0..31]` is the exact 32-byte big-endian read window!
-  let mut readWord256 : Array SymWire := Array.mkEmpty 256
-  for bIdx in [:32] do
-    let srcByte := cur[31 - bIdx]!
-    readWord256 := readWord256 ++ srcByte
-  let _readSingleByte := cur[0]!
-
-  -- Mode 0 (`MLOAD`): `wordVal == readWord256`
+  let starts ← zDecode subOff
+  let mut inFirst := SymWire.constFalse
+  let mut firstMask := Array.mkEmpty 32
+  let mut readBytes := Array.mkEmpty 32
+  let mut wordBytes := Array.mkEmpty 32
+  for i in [:32] do
+    -- In the first word use positions i ≥ subOff, in the second i < subOff.
+    inFirst ← zEmitOp [(inFirst,1), (starts[i]!,1)]
+    firstMask := firstMask.push inFirst
+    readBytes := readBytes.push (← zMuxWord inFirst bufBytes[i]! bufBytes[i+32]!)
+    wordBytes := wordBytes.push (wordVal.extract (8*(31-i)) (8*(32-i)))
+  let cur ← rotateBytes false subOff readBytes
+  let shiftedWv ← rotateBytes true subOff wordBytes
   let enMload ← zAnd isActive isMode0
-  zAssertEqWordWhen enMload wordVal readWord256
-
-  -- Compute updated `(w0Curr, w1Curr)` for `MSTORE`, `MSTORE8`, and `Buf->RAM` write (`mode=3 ∧ streamKind=1 ∧ streamDir=1`):
   let isStreamWrite ← zAnd isMode3 (← zAnd streamKind streamDir)
   let isSingleByteWrite ← zOr isMode2 isStreamWrite
   let isAnyWrite ← zOr isMode1 isSingleByteWrite
-
-  let mut w0CurrBytes : Array BitWord := Array.mkEmpty 32
-  let mut w1CurrBytes : Array BitWord := Array.mkEmpty 32
   let writeLowByte := wordVal.extract 0 8
-
-  -- 5-stage right byte barrel shift of `[wordValBytes (0..31), zeros (32..63)]` by `subOff` (`1, 2, 4, 8, 16` bytes)
-  -- so `shiftedWv[subOff .. subOff + 31]` holds `wordValBytes[0 .. 31]` in `O(64 log 32)` = 5,120 bits (instead of `64 × 32` unrolled muxes!)!
-  let mut shiftedWv : Array BitWord := Array.mkEmpty 64
-  for bIdx in [:32] do
-    let loBit := 8 * (31 - bIdx)
-    shiftedWv := shiftedWv.push (wordVal.extract loBit (loBit + 8))
-  for _ in [:32] do
-    shiftedWv := shiftedWv.push (zConstWord 8 0)
-
-  for st in [:5] do
-    let step := 1 <<< st
-    let sel := subOff[st]!
-    let mut nxt : Array BitWord := Array.mkEmpty 64
-    for j in [:64] do
-      let shiftedSrc : BitWord := if j ≥ step then shiftedWv[j - step]! else zConstWord 8 0
-      nxt := nxt.push (← zMuxWord sel shiftedSrc shiftedWv[j]!)
-    shiftedWv := nxt
-
-  let subOff6 := subOff.push .constFalse
-  let (_, subPlus32) ← zAddWord subOff6 (zConstWord 6 32)
-
-  for k in [:64] do
-    let kWord6 := zConstWord 6 k
-    let (geSub, _) ← zSubWord kWord6 subOff6
-    let ltEnd ← zLtWord kWord6 subPlus32
-    let inWindow32 ← zAnd geSub ltEnd
-    let eqSub ← zEqWord kWord6 subOff6
-
-    let mstoreByte := shiftedWv[k]!
-    let after32 ← zMuxWord (← zAnd isMode1 inWindow32) mstoreByte bufBytes[k]!
-    let finalByte ← zMuxWord (← zAnd isSingleByteWrite eqSub) writeLowByte after32
-    if k < 32 then w0CurrBytes := w0CurrBytes.push finalByte
-    else w1CurrBytes := w1CurrBytes.push finalByte
+  let mut w0CurrBytes := Array.mkEmpty 32
+  let mut w1CurrBytes := Array.mkEmpty 32
+  for i in [:32] do
+    let write0 ← zAnd isMode1 firstMask[i]!
+    let write1 ← zAnd isMode1 (← zNot firstMask[i]!)
+    let single ← zAnd isSingleByteWrite starts[i]!
+    let keep0 ← zEmitOp [(.constTrue,1), (write0,-1), (single,-1)]
+    let mut byte := Array.mkEmpty 8
+    for bit in [:8] do
+      let old ← zAnd keep0 bufBytes[i]![bit]!
+      let wide ← zAnd write0 shiftedWv[i]![bit]!
+      let narrow ← zAnd single writeLowByte[bit]!
+      byte := byte.push (← zEmitOp [(old,1), (wide,1), (narrow,1)])
+    w0CurrBytes := w0CurrBytes.push byte
+    w1CurrBytes := w1CurrBytes.push (← zMuxWord write1 shiftedWv[i]! bufBytes[32+i]!)
 
   let mut w0Curr : Array SymWire := Array.mkEmpty 256
   let mut w1Curr : Array SymWire := Array.mkEmpty 256
@@ -766,8 +751,7 @@ def memoryUnalignedAndStreamProgram : ZBuild Unit := do
   -- - `streamKind == 0`: `RAM -> keccakSpongeByte` (`readWord256` zero-masked past `validBytes`, up to 4 × 64-bit lanes!)
   -- - `streamKind == 1`: `callBufferByte` (`streamDir == 0` reads from RAM, `streamDir == 1` writes `wordVal` slice to RAM!)
   let streamLen6 ← zHintWord 6 -- `1 .. 32` valid bytes in this window!
-  -- For `isStreamWrite` (`Buf -> RAM`), splice `[subOff .. subOff + streamLen6)` of `wordVal` into `(w0, w1)`;
-  -- on read stream (`¬isStreamWrite`), `wordVal` equals `readWord256` zero-masked past `streamLen6`.
+  -- Check every MLOAD byte and only the live bytes of a read stream.
   let isReadStream ← zNot isStreamWrite
   let enReadStream ← zAnd isActive (← zAnd isMode3 isReadStream)
   -- Zero-mask bytes `b ≥ streamLen6` of `cur[0..31]` (`cur[0]` = byte 0 at `byteAddr`, ..., `cur[31]` = byte 31 at `byteAddr + 31`)!
@@ -777,11 +761,9 @@ def memoryUnalignedAndStreamProgram : ZBuild Unit := do
     for bOff in [:8] do
       let bPos := 8 * cIdx + bOff
       let inSlice ← zLtWord (zConstWord 6 bPos) streamLen6
-      let srcB := if streamDir == .constTrue then (wordVal.extract (8 * (31 - bPos)) (8 * (32 - bPos))) else cur[bPos]!
-      let rdMasked ← zMuxWord inSlice cur[bPos]! (zConstWord 8 0)
-      let wrMasked ← zMuxWord inSlice (wordVal.extract (8 * (31 - bPos)) (8 * (32 - bPos))) (zConstWord 8 0)
-      let _ := srcB
-      zAssertEqWordWhen enReadStream wrMasked rdMasked
+      let enRead ← zOr enMload (← zAnd enReadStream inSlice)
+      zAssertEqWordWhen enRead wordBytes[bPos]! cur[bPos]!
+      let wrMasked ← wordBytes[bPos]!.mapM (zAnd inSlice)
       lane := lane ++ wrMasked
     streamLanes64 := streamLanes64.push lane
 
@@ -794,9 +776,8 @@ def memoryUnalignedAndStreamProgram : ZBuild Unit := do
   for cIdx in [:4] do
     let startB := 8 * cIdx
     let hasLane ← zLtWord (zConstWord 6 startB) streamLen6
-    let (_, remB) ← zSubWord streamLen6 (zConstWord 6 startB)
-    let gt8 ← zLtWord (zConstWord 6 8) remB
-    let valid4 ← zMuxWord gt8 (zConstWord 4 8) (remB.extract 0 4)
+    let full ← zLtWord (zConstWord 6 (startB+7)) streamLen6
+    let valid4 ← zMuxWord full (zConstWord 4 8) ((streamLen6.extract 0 3).push .constFalse)
 
     let (_, kChunk) ← zAddWord baseChunk29 (zConstWord 29 cIdx)
     zEmitBusPort BusChannel.keccakSpongeByte.toNat true (← zAnd enKeccakStream hasLane)
@@ -845,8 +826,7 @@ def stackRwRowProgram : ZBuild Unit := do
   let sameCell  ← zAnd notFirst (← zAnd sameTx (← zAnd sameFrame sameSp))
 
   let enSameCell ← zAnd isActive sameCell
-  let sameClk    ← zAssertMonoLeWhen enSameCell prevClk clk
-  zAssertZeroWhen enSameCell sameClk
+  zAssertZeroWhen enSameCell (← zNot (← zLtWord prevClk clk))
   zAssertEqWordWhen enSameCell valPrev prevValCurr
 
   let enNewCell ← zAnd isActive (← zNot sameCell)

@@ -138,8 +138,8 @@ def bytecodeRomRowProgram : ZBuild Unit := do
   let enChunk ← zAnd isActive (← zAnd inBounds pcMod8Zero)
   let chunkIdx29 := (pc.extract 3 16) ++ zConstWord 16 0
   let (_, remCode) ← zSubWord codeLen pc
-  let gt8 ← zLtWord (zConstWord 16 8) remCode
-  let chunkValid4 ← zMuxWord gt8 (zConstWord 4 8) (remCode.extract 0 4)
+  let shortLane ← zIsZeroWord (remCode.extract 3 16)
+  let chunkValid4 ← zMuxWord shortLane ((remCode.extract 0 3).push .constFalse) (zConstWord 4 8)
   -- `byte` is `code[pc]`; `code[pc+1 + k]` (`k = 0..6`) sits at `window256[248 - 8*k .. 256 - 8*k]`!
   let mut romLane64 : Array SymWire := byte
   for k in [:7] do
@@ -178,7 +178,12 @@ def bytecodeRomRowProgram : ZBuild Unit := do
   let (_, pushWidth6) ← zAddWord low5As6 (zConstWord 6 1)
   let freshRem ← zMuxWord isPushOp pushWidth6 (zConstWord 6 0)
   let (_, decRem) ← zSubWord pushRem (zConstWord 6 1)
-  let nextPushRem ← zMuxWord remIsZero freshRem decRem
+  -- A fresh push implies remIsZero, so the two terms are disjoint.
+  let decEnabled ← zNot remIsZero
+  let mut nextPushRem := Array.mkEmpty 6
+  for i in [:6] do
+    let remaining ← zAnd decEnabled decRem[i]!
+    nextPushRem := nextPushRem.push (← zEmitOp [(freshRem[i]!,1), (remaining,1)])
 
   -- 4. `isValidJumpdest = inBounds ∧ (pushRem == 0) ∧ (byte == 0x5b)`
   let is5b ← zEqWord byte (zConstWord 8 0x5b)

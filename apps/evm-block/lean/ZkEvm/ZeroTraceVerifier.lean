@@ -391,6 +391,24 @@ theorem checkOpeningL2AndLinf_iff (n bInf : Nat) (bSq : Int) (z : Vec) :
       (Small n bInf z ∧ sq n z ≤ bSq) := by
   simp only [checkOpeningL2AndLinf, Bool.and_eq_true, allBelow_iff, decide_eq_true_eq, Small]
 
+/-- Decode the 86 lane lengths of a header once. The first incomplete
+    lane has index len / 8. Larger indices have zero multiplicity. The high
+    bits keep all 86 lanes full for lengths beyond the decoder's range. -/
+private def headerLanes (len : BitWord) : ZBuild (Array (SymWire × BitWord)) := do
+  let low := len.extract 0 3
+  let partialByte ← zNot (← zIsZeroWord low)
+  let inRange ← zIsZeroWord (len.extract 10 16)
+  let index ← zDecode (len.extract 3 10)
+  let mut full := SymWire.constTrue
+  let mut lanes := Array.mkEmpty 86
+  for i in [:86] do
+    let boundary ← zAnd inRange index[i]!
+    full ← zEmitOp [(full,1), (boundary,-1)]
+    let tailLen ← low.mapM (zAnd boundary)
+    let has ← zEmitOp [(full,1), (← zAnd boundary partialByte,1)]
+    lanes := lanes.push (has, tailLen.push full)
+  return lanes
+
 /-- **`blockAnchorProgram`** — The **ONLY** runtime table in the Osaka zkEVM with public input ties!
     Ties `768` public bits (`3 × 256` bits = `96` bytes: `cfg_digest || parent_hash || block_hash`)
     and **ZERO execution trace bits**:
@@ -441,21 +459,17 @@ def blockAnchorProgram : ZBuild Unit := do
 
   -- 1. Stream all active 8-byte lanes (`cIdx < 86`) of `parentHeader` and `blockHeader` into `keccakSpongeByte`,
   --    and authenticate `(parentSpongeId, streamed=1, parentRlpLen, parentHash)` and `(headerSpongeId, streamed=1, headerRlpLen, blockHash)`!
+  let parentLanes ← headerLanes parentRlpLen
+  let blockLanes ← headerLanes headerRlpLen
   for cIdx in [:86] do
     let startB := 8 * cIdx
-    let pHas ← zLtWord (zConstWord 16 startB) parentRlpLen
-    let (_, pRem) ← zSubWord parentRlpLen (zConstWord 16 startB)
-    let pGt8 ← zLtWord (zConstWord 16 8) pRem
-    let pVal4 ← zMuxWord pGt8 (zConstWord 4 8) (pRem.extract 0 4)
+    let (pHas,pVal4) := parentLanes[cIdx]!
     let mut pLane : Array SymWire := Array.mkEmpty 64
     for bOff in [:8] do pLane := pLane ++ pHdr[startB + bOff]!
     zEmitBusPort BusChannel.keccakSpongeByte.toNat true (← zAnd isAnchorActive pHas)
       (parentSpongeId ++ zConstWord 29 cIdx ++ pVal4 ++ pLane)
 
-    let bHas ← zLtWord (zConstWord 16 startB) headerRlpLen
-    let (_, bRem) ← zSubWord headerRlpLen (zConstWord 16 startB)
-    let bGt8 ← zLtWord (zConstWord 16 8) bRem
-    let bVal4 ← zMuxWord bGt8 (zConstWord 4 8) (bRem.extract 0 4)
+    let (bHas,bVal4) := blockLanes[cIdx]!
     let mut bLane : Array SymWire := Array.mkEmpty 64
     for bOff in [:8] do bLane := bLane ++ bHdr[startB + bOff]!
     zEmitBusPort BusChannel.keccakSpongeByte.toNat true (← zAnd isAnchorActive bHas)

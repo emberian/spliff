@@ -14,8 +14,8 @@ substitution):
 1. Pure executable Ethereum `keccakF1600` and `keccak256Bytes` specification in Lean 4, with
    kernel-checked `decide +kernel` verification of Ethereum's `EMPTY_CODE_HASH` (`keccak256([])`)
    and `EMPTY_TRIE_HASH` (`keccak256([0x80])`).
-2. Single-source `ZBuild` Positive-Cone circuit `keccakPermProgram` for all 24 rounds of
-   `Keccak-f[1600]` (`θ, ρ, π, χ, ι`) consuming `(keccakPermPort, stateIn1600, stateOut1600)`.
+2. Three eight-round `keccakRound8Program` stages implement all 24 rounds of
+   `Keccak-f[1600]` (`θ, ρ, π, χ, ι`) on `keccakPermPort`.
 3. Single-source `ZBuild` Positive-Cone circuit `keccakSpongeBlockProgram` for multi-block rate-136
    byte absorption and Ethereum `0x01 ... 0x80` padding (including the `validBytes = 135 ↦ 0x81`
    overlap case), zero-masking all bytes `j ≥ validBytes` and linking every byte `j < validBytes`
@@ -158,35 +158,53 @@ theorem keccak256_empty_trie_kat : keccak256Bytes [0x80] = emptyTrieHashBytes :=
 
 /-! ## Single-Source Positive-Cone `Keccak-f[1600]` Permutation Circuit -/
 
-/-- Helper: 5-way XOR using two 1-row `fullAdder`s (2 witness bits, 2 cone rows per bit!). -/
-def zXor5 (a b c d e : SymWire) : ZBuild SymWire := do
-  let (_, p1) ← zFullAdder a b c
-  let (_, p2) ← zFullAdder p1 d e
-  return p2
+/-- Place bit i in base-four digit i. Each digit has room for the
+    population count of three bits without carrying into the next digit. -/
+def keccakSpread (bits : Nat → Bool) : Nat → Nat
+  | 0 => 0
+  | n+1 => (bits 0).toNat + 4 * keccakSpread (fun i => bits (i+1)) n
 
-/-- Helper: 3-way XOR using one 1-row `fullAdder` (1 witness bit, 1 cone row per bit!). -/
+private theorem spread_three (n : Nat) (x y z : Nat → Bool) :
+    keccakSpread x n + keccakSpread y n + keccakSpread z n =
+      keccakSpread (fun i => x i ^^ y i ^^ z i) n +
+      2 * keccakSpread (fun i => (x i && y i) || (x i && z i) || (y i && z i)) n := by
+  induction n generalizing x y z with
+  | zero => rfl
+  | succ n ih =>
+    have low : (x 0).toNat + (y 0).toNat + (z 0).toNat = (x 0 ^^ y 0 ^^ z 0).toNat +
+        2 * ((x 0 && y 0) || (x 0 && z 0) || (y 0 && z 0)).toNat := by
+      cases x 0 <;> cases y 0 <;> cases z 0 <;> decide
+    have high := ih (fun i => x (i+1)) (fun i => y (i+1)) (fun i => z (i+1))
+    simp only [keccakSpread]
+    omega
+
+/-- The eight independent θ parity and majority outputs are the low and
+    high planes of one ordinary sum of three spread bytes. -/
+theorem keccak_byte_spread (a b c : UInt8) :
+    let x := a.toNat.testBit
+    let y := b.toNat.testBit
+    let z := c.toNat.testBit
+    keccakSpread x 8 + keccakSpread y 8 + keccakSpread z 8 =
+      keccakSpread (fun i => x i ^^ y i ^^ z i) 8 +
+      2 * keccakSpread (fun i => (x i && y i) || (x i && z i) || (y i && z i)) 8 :=
+  spread_three 8 _ _ _
+
+/-- Five-way parity uses the unit digit of one counter, with two carries. -/
+def zXor5 (a b c d e : SymWire) : ZBuild SymWire := do
+  let (_, _, parity) ← zSkip7 a b c d e .constFalse .constFalse
+  return parity
+
 def zXor3 (a b c : SymWire) : ZBuild SymWire := do
   let (_, s) ← zFullAdder a b c
   return s
 
-/-- Single-source 24-round `Keccak-f[1600]` Positive-Cone circuit!
-    All 1,600 input bits are private committed witness bits (`0` public trace leak!), and the
-    active instance consumes `(keccakPermPort, inState1600 ++ outState1600)` on `CommittedBus`!
-    Cost:
-    - `isActive`: 1 bit
-    - `inState`: 1,600 bits
-    - Per round (`24` rounds):
-      - `c[5][64]` 5-way XOR: `5 * 64 * 2 = 640` bits
-      - `a'[25][64]` 3-way XOR `(a[i][j] ⊕ c[(x+4)%5][j] ⊕ c[(x+1)%5][(j+63)%64])`: `25 * 64 * 1 = 1,600` bits
-      - `χ` (`(~b1 & b2) ⊕ b0`): `25 * 64 * 2 = 3,200` bits
-      - `ι`: virtual `zNot` on round-constant `1`-bits (**0 witness bits, 0 cone rows**!)
-      Total per round = `5,440` bits × `24` = `130,560` bits (`< 2^{18}`, or `< 65536` when split into
-      two 12-round half-permutations `keccakHalfPermProgram` of `66,881` / `3` 8-round thirds of
-      `45,121 < 65,536` bits so `n < 65536` in `CONE1`!).
-    Notice `CONE1` enforces `n < 65536` (`generic_cone_check.cpp:66`), so factoring `Keccak-f[1600]`
-    into **3 uniform 8-round `KeccakRound8` cone instances** (`8 × 5,440 + 1,600 = 45,129 < 65,536`
-    witness bits, chained by `(stage ∈ {0,1,2})` on `keccakPermPort`) satisfies `CONE1`'s strict
-    16-bit wire bound `2 + p + n < 65536` with 20,000 wires of headroom! -/
+theorem chi_parity (x y z : Bool) :
+    (x ^^ ((!y) && z)) = (x ^^ z ^^ (y && z)) := by
+  cases x <;> cases y <;> cases z <;> decide
+
+/-- One third of Keccak-f. Each round uses 320 two-carry column counters,
+    1600 θ adders and 1600 χ products with parity. The stage-dependent ι
+    bits share the χ parity row. -/
 def keccakRound8Program : ZBuild Unit := do
   let isActive ← zHintBit
   let stage ← zHintWord 2 -- 0 -> rounds 0..7, 1 -> rounds 8..15, 2 -> rounds 16..23
@@ -239,21 +257,24 @@ def keccakRound8Program : ZBuild Unit := do
         let i := base + x
         let mut lane := Array.mkEmpty 64
         for j in [:64] do
-          let nb1 ← zNot b[base + (x + 1) % 5]![j]!
-          let t ← zAnd nb1 b[base + (x + 2) % 5]![j]!
-          let mut chiBit ← zXor b[i]![j]! t
-          if i == 0 then
-            let b0 := rc0.toNat.testBit j
-            let b1 := rc1.toNat.testBit j
-            let b2 := rc2.toNat.testBit j
-            -- Build 1-bit `rcBit` for this round stage (`0` extra witness bits when `b0 == b1 == b2`!)
-            let rcBit ←
-              if b0 == b1 && b1 == b2 then pure (zConst b0)
-              else do
-                let m01 ← zMux isStage0 (zConst b0) (zConst b1)
-                zMux isStage2 (zConst b2) m01
-            chiBit ← zXor chiBit rcBit
-          lane := lane.push chiBit
+          let x0 := b[i]![j]!
+          let x1 := b[base + (x + 1) % 5]![j]!
+          let x2 := b[base + (x + 2) % 5]![j]!
+          let product ← zAnd x1 x2
+          -- For a fixed round bit, χ is parity of x0, x2 and x1*x2.
+          -- For a varying bit, use x2 - x1*x2 to free a parity input for ι.
+          let k0 := i == 0 && rc0.toNat.testBit j
+          let k1 := i == 0 && rc1.toNat.testBit j
+          let k2 := i == 0 && rc2.toNat.testBit j
+          if k0 == k1 && k1 == k2 then
+            let chi ← zXor3 x0 x2 product
+            if k0 then lane := lane.push (← zNot chi)
+            else lane := lane.push chi
+          else
+            let rcBit ← zDisjointSum #[if k0 then isStage0 else .constFalse,
+              if k1 then isStage1 else .constFalse, if k2 then isStage2 else .constFalse]
+            let t ← zEmitOp [(x2,1), (product,-1)]
+            lane := lane.push (← zXor3 x0 t rcBit)
         aNext := aNext.push lane
     a := aNext
 
@@ -316,41 +337,35 @@ def keccakSpongeBlockProgram : ZBuild Unit := do
   let enMid ← zAnd isActive notLast
   let enLast ← zAnd isActive isLast
   zAssertEqWordWhen enMid validBytes (zConstWord 8 136)
-  -- When `isLast = 1`, `validBytes < 136`
-  let lt136 ← zLtWord validBytes (zConstWord 8 136)
-  let notLt136 ← zNot lt136
-  zAssertZeroWhen enLast notLt136
-
-  -- 3. Mask & pad all 136 bytes (`0` when `j ≥ validBytes`!)
+  -- Decode the chunk and byte within the chunk once. After byte j the
+  -- remaining indicator is 1 - sum_{k ≤ j} [validBytes = k].
+  let atChunk ← zDecode (validBytes.extract 3 8)
+  let atByte ← zDecode (validBytes.extract 0 3)
+  let mut more := SymWire.constTrue
+  let mut live := Array.mkEmpty 136
   let mut maskedBytes : Array BitWord := Array.mkEmpty 136
-  let mut paddedBits : Array SymWire := Array.mkEmpty 1088
+  let mut paddedBits : BitWord := Array.mkEmpty 1088
   for j in [:136] do
-    let jWord8 := zConstWord 8 j
-    let ltValid ← zLtWord jWord8 validBytes
-    let eqValid ← zEqWord jWord8 validBytes
-    let masked ← zMuxWord ltValid msgBytes[j]! (zConstWord 8 0)
+    let boundary ← zAnd atChunk[j/8]! atByte[j%8]!
+    more ← zEmitOp [(more,1), (boundary,-1)]
+    live := live.push more
+    let masked ← msgBytes[j]!.mapM (zAnd more)
     maskedBytes := maskedBytes.push masked
-    -- `0x01` at `j == validBytes` when `isLast = 1`
-    let pad01En ← zAnd isLast eqValid
-    let mut b0 ← zXor masked[0]! pad01En
-    let mut b7 := masked[7]!
-    if j == 135 then
-      b7 ← zXor b7 isLast
-    paddedBits := paddedBits.push b0
-    for bit in [1:7] do
-      paddedBits := paddedBits.push masked[bit]!
-    paddedBits := paddedBits.push b7
+    -- The start marker and live data are disjoint. On a non-final
+    -- active block the boundary is 136, outside every rate byte.
+    let b0 ← zEmitOp [(masked[0]!,1), (boundary,1)]
+    paddedBits := paddedBits.push b0 ++ masked.extract 1 8
+  zAssertZeroWhen enLast more
 
-  -- Stream 17 × 64-bit (`8`-byte) zero-masked lanes from `keccakSpongeByte` when `streamedOnBus = 1`!
+  -- Each active chunk is either full or has validBytes % 8 live bytes.
   let enStream ← zAnd isActive streamedOnBus
-  let chunkBase := byteOffset.extract 3 32 -- `byteOffset / 8` (`29` bits!)
+  let chunkBase := byteOffset.extract 3 32
   for cIdx in [:17] do
     let startByte := 8 * cIdx
-    let hasChunk ← zLtWord (zConstWord 8 startByte) validBytes
-    let enChunk ← zAnd enStream hasChunk
-    let (_, remBytes) ← zSubWord validBytes (zConstWord 8 startByte)
-    let gt8 ← zLtWord (zConstWord 8 8) remBytes
-    let chunkValid4 ← zMuxWord gt8 (zConstWord 4 8) (remBytes.extract 0 4)
+    let enChunk ← zAnd enStream live[startByte]!
+    let full := live[startByte+7]!
+    let partialLen := (validBytes.extract 0 3).push .constFalse
+    let chunkValid4 ← zMuxWord full (zConstWord 4 8) partialLen
     let (_, absChunk) ← zAddWord chunkBase (zConstWord 29 cIdx)
     let mut lane64 : Array SymWire := Array.mkEmpty 64
     for bOff in [:8] do
@@ -361,7 +376,9 @@ def keccakSpongeBlockProgram : ZBuild Unit := do
   -- 4. XOR rate bits `0..1087` into `prevState[0..1087]` (capacity `1088..1599` unchanged!)
   let mut xorState : Array SymWire := Array.mkEmpty 1600
   for i in [:1088] do
-    xorState := xorState.push (← zXor prevState[i]! paddedBits[i]!)
+    -- Fuse the final 0x80 marker into the last absorption parity.
+    let endMarker := if i == 1087 then isLast else SymWire.constFalse
+    xorState := xorState.push (← zXor3 prevState[i]! paddedBits[i]! endMarker)
   for i in [1088:1600] do
     xorState := xorState.push prevState[i]!
 

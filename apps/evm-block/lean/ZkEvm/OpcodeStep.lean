@@ -254,90 +254,88 @@ theorem clzBigEndian_le_length : ∀ bs : List Bool, clzBigEndian bs ≤ bs.leng
 /-- In-cone 256-bit `CLZ` (`0x1e`, EIP-7939) priority encoder over little-endian `x : BitWord` (`size = 256`),
     returning a 256-bit `BitWord` holding `[0 .. 256]` (9 active low bits `0..8`, upper 247 bits `0`)! -/
 def zClz256 (x : BitWord) : ZBuild BitWord := do
-  -- Scan from MSB (`i = 255`) down to LSB (`i = 0`), maintaining `seenOne : SymWire` and `count9 : BitWord` (9 bits)!
-  let mut seenOne : SymWire := .constFalse
-  let mut count9 : BitWord := zConstWord 9 0
+  -- Exactly one transition from unseen to seen, or the all-zero sentinel.
+  let mut seen := SymWire.constFalse
+  let mut first : BitWord := Array.mkEmpty 256
   for step in [:256] do
-    let bitIdx := 255 - step
-    seenOne ← zOr seenOne x[bitIdx]!
-    let stillZero ← zNot seenOne
-    let inc9 : BitWord := #[stillZero] ++ zConstWord 8 0
-    let (_, nextCount) ← zAddWord count9 inc9
-    count9 := nextCount
-  return count9 ++ zConstWord 247 0
+    let next ← zOr seen x[255-step]!
+    first := first.push (← zEmitOp [(next,1), (seen,-1)])
+    seen := next
+  let mut count := Array.mkEmpty 9
+  for i in [:8] do
+    let mut hits := Array.mkEmpty 128
+    for step in [:256] do
+      if step.testBit i then hits := hits.push first[step]!
+    count := count.push (← zDisjointSum hits)
+  return (count.push (← zNot seen)) ++ zConstWord 247 0
 
-/-- In-cone 8-stage 256-bit barrel shifter for `SHL` (`mode = 0`), `SHR` (`mode = 1`), `SAR` (`mode = 2`)!
-    Notice EVM shift argument is `(shiftAmt256, val256)`: if `shiftAmt256 ≥ 256` (i.e. any bit in
-    `shiftAmt256[8..255]` is `1`), `SHL`/`SHR` return `0` and `SAR` returns `replicate 256 signBit`! -/
+/-- Each stage selects a right shift by a power of two. The masked source
+    bit is shared by its original position and its shifted destination.
+    Reversing both ends turns the same datapath into a left shifter. -/
 def zBarrelShift256 (isRight isArith : SymWire) (shiftAmt val : BitWord) : ZBuild BitWord := do
-  let signBit ← zAnd isArith val[255]!
-  let fillBit ← zMux isRight signBit .constFalse
+  let fill ← zAnd isRight (← zAnd isArith val[255]!)
   let highZero ← zIsZeroWord (shiftAmt.extract 8 256)
-  let overflowShift ← zNot highZero
-
-  let mut cur := val
+  let mut cur ← zMuxWord isRight val val.reverse
   for stage in [:8] do
     let dist := 1 <<< stage
     let sel := shiftAmt[stage]!
-    let mut nxt : BitWord := Array.mkEmpty 256
+    let moved ← cur.mapM (zAnd sel)
+    let pad ← zAnd sel fill
+    let mut next := Array.mkEmpty 256
     for i in [:256] do
-      let shlSrc : SymWire := if i ≥ dist then cur[i - dist]! else .constFalse
-      let shrSrc : SymWire := if i + dist < 256 then cur[i + dist]! else fillBit
-      let shiftedBit ← zMux isRight shrSrc shlSrc
-      nxt := nxt.push (← zMux sel shiftedBit cur[i]!)
-    cur := nxt
+      next := next.push (← zEmitOp [(cur[i]!,1), (moved[i]!,-1), (moved.getD (i+dist) pad,1)])
+    cur := next
+  let shifted ← zMuxWord isRight cur cur.reverse
+  zMuxWord highZero shifted (Array.replicate 256 fill)
 
-  let fillWord : BitWord := Array.replicate 256 fillBit
-  zMuxWord overflowShift fillWord cur
+theorem shift_stage_bit (sel x y : Int) (hs : sel = 0 ∨ sel = 1) :
+    x - sel*x + sel*y = if sel = 1 then y else x := by
+  rcases hs with rfl | rfl <;> simp
 
-/-- In-cone `BYTE` (`0x1a`): returns `(val >> (8 * (31 - idx))) & 0xff` when `idx < 32`, else `0`! -/
+/-- Select the indexed big-endian byte. The low five bits also decode
+    the sign byte for SIGNEXTEND. -/
 def zByte256 (idx val : BitWord) : ZBuild BitWord := do
   let highZero ← zIsZeroWord (idx.extract 5 256)
-  let mut bytes : Array BitWord := Array.mkEmpty 32
-  for bIdx in [:32] do
-    let lo := 8 * (31 - bIdx)
-    bytes := bytes.push (val.extract lo (lo + 8))
-  for stage in [:5] do
-    let step := 1 <<< stage
-    let sel := idx[stage]!
-    let nLen := bytes.size - step
-    let mut nxt : Array BitWord := Array.mkEmpty nLen
-    for j in [:nLen] do
-      nxt := nxt.push (← zMuxWord sel bytes[j + step]! bytes[j]!)
-    bytes := nxt
-  let chosen ← zMuxWord highZero bytes[0]! (zConstWord 8 0)
+  let hits ← zDecode (idx.extract 0 5)
+  let mut chosen := Array.mkEmpty 8
+  for bit in [:8] do
+    let mut terms := Array.mkEmpty 32
+    for j in [:32] do
+      terms := terms.push (← zAnd hits[j]! val[8*(31-j)+bit]!)
+    chosen := chosen.push (← zAnd highZero (← zDisjointSum terms))
   return chosen ++ zConstWord 248 0
 
-/-- In-cone `SIGNEXTEND` (`0x0b`): extends byte `b = idx` (`0 ≤ idx ≤ 30`) from bit `8*b + 7`! -/
+/-- Scan little-endian bytes. Once the selected byte passes, all later
+    bytes use its sign. Out-of-range indices never activate a replacement. -/
 def zSignExtend256 (idx val : BitWord) : ZBuild BitWord := do
   let inRange ← zIsZeroWord (idx.extract 5 256)
-  -- Select the sign bit `val[8 * idxLow5 + 7]` via 5-stage 32->1 mux
-  let mut signCands : Array SymWire := Array.mkEmpty 32
-  for b in [:32] do
-    signCands := signCands.push val[8 * b + 7]!
-  for stage in [:5] do
-    let step := 1 <<< stage
-    let sel := idx[stage]!
-    let nLen := signCands.size - step
-    let mut nxt : Array SymWire := Array.mkEmpty nLen
-    for j in [:nLen] do
-      nxt := nxt.push (← zMux sel signCands[j + step]! signCands[j]!)
-    signCands := nxt
-  let signBit := signCands[0]!
+  let hits ← zDecode (idx.extract 0 5)
+  let mut extend := SymWire.constFalse
+  let mut sign := SymWire.constFalse
+  let mut result := Array.mkEmpty 256
+  for j in [:32] do
+    let keep ← zNot extend
+    for bit in [:8] do
+      let kept ← zAnd keep val[8*j+bit]!
+      result := result.push (← zEmitOp [(kept,1), (sign,1)])
+    if j < 31 then
+      let hit ← zAnd inRange hits[j]!
+      extend ← zEmitOp [(extend,1), (hit,1)]
+      sign ← zEmitOp [(sign,1), (← zAnd hit val[8*j+7]!,1)]
+  return result
 
-  let idx5 := idx.extract 0 5
-  let mut outBytes : Array BitWord := Array.mkEmpty 32
-  let signByte : BitWord := Array.replicate 8 signBit
-  for b in [:32] do
-    -- Little-endian byte `b` (`0..31`) is replaced by `signByte` iff `inRange ∧ (idx5 < b)`!
-    let bWord5 := zConstWord 5 b
-    let idxLtB ← zLtWord idx5 bWord5
-    let doExt ← zAnd inRange idxLtB
-    let origByte := val.extract (8 * b) (8 * b + 8)
-    outBytes := outBytes.push (← zMuxWord doExt signByte origByte)
-  return outBytes.foldl (· ++ ·) #[]
+/-- Two's complement under a sign flag, with one XOR and at most one
+    carry per bit. The low bit is unchanged by negation. -/
+private def zNegateWhen (neg : SymWire) (x : BitWord) : ZBuild BitWord := do
+  let inverted ← x.mapM (zXor neg)
+  let (_, out) ← zAddWord inverted (zConstWord x.size 0) neg
+  return out
 
 /-! ## 4. Private-Operand `U256` ALU + `MulDivMod256` (with 257-Bit `ADDMOD` Fix!) Cone -/
+
+theorem addmod_high_iff (hi q m c carry : Nat) (hq : q ≤ 1) (hm : 0 < m) (hc : carry ≤ 1) :
+    hi + q*m + c = carry ↔ hi ≤ 1 ∧ (q = 1 → m = 1) ∧ hi%2 + q + c = carry := by
+  rcases (show q = 0 ∨ q = 1 by omega) with rfl | rfl <;> simp <;> omega
 
 /-- Dedicated `U256` ALU & `MulDivMod256` cone serving `aluMulDivMod` on `CommittedBus`:
     - All operands `(aluOp, a, b, m, out)` are **100% private committed witness bits**!
@@ -357,28 +355,28 @@ def alu256ConeProgram : ZBuild Unit := do
   let m        ← zHintWord 256
   let out      ← zHintWord 256
 
-  -- Compute word operations
+  -- SUB and all four comparisons share one carry chain. Different signs
+  -- reverse the unsigned order. Equality rules out both strict comparisons.
   let (addCarry, addRes) ← zAddWord a b
-  let (_, subRes)        ← zSubWord a b
-  let ltBit              ← zLtWord a b
-  let gtBit              ← zLtWord b a
-  let sltBit             ← zSltWord a b
-  let sgtBit             ← zSltWord b a
-  let eqBit              ← zEqWord a b
-  let iszBit             ← zIsZeroWord a
-  let andRes             ← zAndWord a b
-  let orRes              ← zOrWord a b
-  let xorRes             ← zXorWord a b
-  let notRes             ← zNotWord a
-  let signExtRes         ← zSignExtend256 a b
-  let byteRes            ← zByte256 a b
-
-  let isShr ← zOr (← zEqWord op (zConstWord 8 0x1c)) (← zEqWord op (zConstWord 8 0x1d))
+  let (ge, subRes) ← zSubWord a b
+  let eqBit ← zIsZeroWord subRes
+  let ltBit ← zNot ge
+  let gtBit ← zEmitOp [(ge,1), (eqBit,-1)]
+  let diffSigns ← zXor a[255]! b[255]!
+  let sltBit ← zXor ltBit diffSigns
+  let sgtBit ← zXor gtBit diffSigns
+  let andRes ← zAndWord a b
+  let orRes ← zOrWord a b
+  let xorRes ← zXorWord a b
+  let notRes ← zNotWord a
+  let signExtRes ← zSignExtend256 a b
+  let byteRes ← zByte256 a b
   let isSar ← zEqWord op (zConstWord 8 0x1d)
-  let shiftRes ← zBarrelShift256 isShr isSar a b
-  let clzRes   ← zClz256 a
-
-  let pad1 (bit : SymWire) : BitWord := #[bit] ++ zConstWord 255 0
+  let isRight ← zOr (← zEqWord op (zConstWord 8 0x1c)) isSar
+  let isShift ← zOr (← zEqWord op (zConstWord 8 0x1b)) isRight
+  let shiftRes ← zBarrelShift256 isRight isSar a b
+  let clzRes ← zClz256 a
+  let iszBit := clzRes[8]!
 
   -- Delegate `Mul256` (`MUL/DIV/SDIV/MOD/SMOD/ADDMOD/MULMOD/EXP-step`) to `mul256_poly` over `mul256Port`!
   let useMulPort ← zHintBit
@@ -389,115 +387,88 @@ def alu256ConeProgram : ZBuild Unit := do
   let enMul ← zAnd isActive useMulPort
   zEmitBusPort BusChannel.mul256Port.toNat false enMul (mulA ++ mulB ++ prodLo ++ prodHi)
 
-  -- Single multiplexed pure-word selector (`1 × 512` equality rows instead of `16 × 512 = 8,192` rows!)
-  let mut pureEn  : SymWire := .constFalse
-  let mut pureOut : BitWord := zConstWord 256 0
+  -- Opcode equality flags are disjoint. Mask only the live bits of each
+  -- result, then sum them with no intermediate 256-bit muxes.
+  let mut cases := #[(isShift, shiftRes)]
   for (code, res) in [
-    (0x01, addRes), (0x03, subRes), (0x10, pad1 ltBit), (0x11, pad1 gtBit),
-    (0x12, pad1 sltBit), (0x13, pad1 sgtBit), (0x14, pad1 eqBit), (0x15, pad1 iszBit),
+    (0x01, addRes), (0x03, subRes), (0x10, #[ltBit]), (0x11, #[gtBit]),
+    (0x12, #[sltBit]), (0x13, #[sgtBit]), (0x14, #[eqBit]), (0x15, #[iszBit]),
     (0x16, andRes), (0x17, orRes), (0x18, xorRes), (0x19, notRes),
-    (0x0b, signExtRes), (0x1a, byteRes), (0x1b, shiftRes), (0x1c, shiftRes),
-    (0x1d, shiftRes), (0x1e, clzRes)
+    (0x0b, signExtRes), (0x1a, byteRes.extract 0 8), (0x1e, clzRes.extract 0 9)
   ] do
-    let hit ← zEqWord op (zConstWord 8 code)
-    pureEn  ← zOr pureEn hit
-    pureOut ← zMuxWord hit res pureOut
+    cases := cases.push (← zEqWord op (zConstWord 8 code), res)
+  let pureEn ← zDisjointSum (cases.map Prod.fst)
+  let mut pureOut := Array.mkEmpty 256
+  for i in [:256] do
+    let mut terms := #[]
+    for (hit, res) in cases do
+      if i < res.size then terms := terms.push (← zAnd hit res[i]!)
+    pureOut := pureOut.push (← zDisjointSum terms)
   zAssertEqWordWhen (← zAnd isActive pureEn) out pureOut
 
-  -- `0x02 MUL`: `useMulPort = 1`, `mulA == a`, `mulB == b`, `out == prodLo`
-  let enOpMul ← zAnd isActive (← zEqWord op (zConstWord 8 0x02))
-  zAssertZeroWhen enOpMul (← zNot useMulPort)
-  zAssertEqWordWhen enOpMul mulA a
-  zAssertEqWordWhen enOpMul mulB b
-  zAssertEqWordWhen enOpMul out prodLo
-
-  -- `0x04 DIV` / `0x06 MOD`: if `b == 0` then `out == 0`; else `a == q * b + r` (`prodHi == 0`, `prodLo + r == a` with no overflow, `r < b`)!
-  let bIsZero ← zIsZeroWord b
-  let bNonZero ← zNot bIsZero
+  -- The first multiplication port either multiplies a by b, or the
+  -- quotient by the appropriate divisor. Preserve the private hint order.
   let quot ← zHintWord 256
-  let rem  ← zHintWord 256
-  let isDiv ← zEqWord op (zConstWord 8 0x04)
-  let isMod ← zEqWord op (zConstWord 8 0x06)
-  let isDivOrMod ← zOr isDiv isMod
-  let enDivZero ← zAnd isActive (← zAnd isDivOrMod bIsZero)
-  zAssertEqWordWhen enDivZero out (zConstWord 256 0)
-
-  let enDivNz ← zAnd isActive (← zAnd isDivOrMod bNonZero)
-  zAssertZeroWhen enDivNz (← zNot useMulPort)
-  zAssertEqWordWhen enDivNz mulA quot
-  zAssertEqWordWhen enDivNz mulB b
-  zAssertEqWordWhen enDivNz prodHi (zConstWord 256 0)
-  let (ovDivAdd, qTimesBPlusR) ← zAddWord prodLo rem
-  zAssertZeroWhen enDivNz ovDivAdd
-  zAssertEqWordWhen enDivNz qTimesBPlusR a
-  let remLtB ← zLtWord rem b
-  zAssertZeroWhen enDivNz (← zNot remLtB)
-  let divModOut ← zMuxWord isDiv quot rem
-  zAssertEqWordWhen enDivNz out divModOut
-
-  -- `0x05 SDIV` / `0x07 SMOD`: two's-complement magnitude reduction (`|a| == |q| * |b| + |r|`, `|r| < |b|`,
-  -- `b == 0 → out == 0`, and `SDIV(-2^255, -1) == -2^255`)!
-  let isSdiv ← zEqWord op (zConstWord 8 0x05)
-  let isSmod ← zEqWord op (zConstWord 8 0x07)
-  let isSdivOrSmod ← zOr isSdiv isSmod
-  zAssertEqWordWhen (← zAnd isActive (← zAnd isSdivOrSmod bIsZero)) out (zConstWord 256 0)
-  let (_, negA) ← zSubWord (zConstWord 256 0) a
-  let (_, negB) ← zSubWord (zConstWord 256 0) b
-  let absA ← zMuxWord a[255]! negA a
-  let absB ← zMuxWord b[255]! negB b
-  let enSdivNz ← zAnd isActive (← zAnd isSdivOrSmod bNonZero)
-  zAssertZeroWhen enSdivNz (← zNot useMulPort)
-  zAssertEqWordWhen enSdivNz mulA quot
-  zAssertEqWordWhen enSdivNz mulB absB
-  let (ovSdiv, qbPlusR) ← zAddWord prodLo rem
-  -- Note: for `a == -2^255, b == -1`, `absA == 2^255`, `quot == 2^255`, `prodLo == 2^255, prodHi == 0, rem == 0`!
-  zAssertZeroWhen enSdivNz ovSdiv
-  zAssertEqWordWhen enSdivNz prodHi (zConstWord 256 0)
-  zAssertEqWordWhen enSdivNz qbPlusR absA
-  zAssertZeroWhen enSdivNz (← zNot (← zLtWord rem absB))
-  let qSign ← zXor a[255]! b[255]!
-  let (_, negQuot) ← zSubWord (zConstWord 256 0) quot
-  let (_, negRem)  ← zSubWord (zConstWord 256 0) rem
-  let signedQ ← zMuxWord qSign negQuot quot
-  let signedR ← zMuxWord a[255]! negRem rem
-  let sdivModOut ← zMuxWord isSdiv signedQ signedR
-  zAssertEqWordWhen enSdivNz out sdivModOut
-
-  -- `0x08 ADDMOD` (257-bit `(addCarry :: addRes) == q257 * m + rem` with `rem < m` when `m != 0`, `0` when `m == 0`!)
-  let isAddMod ← zEqWord op (zConstWord 8 0x08)
-  let mIsZero  ← zIsZeroWord m
-  let enAmZero ← zAnd isActive (← zAnd isAddMod mIsZero)
-  zAssertEqWordWhen enAmZero out (zConstWord 256 0)
-
+  let rem ← zHintWord 256
   let q256Bit ← zHintBit
-  let enAmNz ← zAnd isActive (← zAnd isAddMod (← zNot mIsZero))
-  zAssertZeroWhen enAmNz (← zNot useMulPort)
-  zAssertEqWordWhen enAmNz mulA quot
+  let isMul ← zEqWord op (zConstWord 8 0x02)
+  let isDiv ← zEqWord op (zConstWord 8 0x04)
+  let isSdiv ← zEqWord op (zConstWord 8 0x05)
+  let isMod ← zEqWord op (zConstWord 8 0x06)
+  let isSmod ← zEqWord op (zConstWord 8 0x07)
+  let isAddMod ← zEqWord op (zConstWord 8 0x08)
+  let isMulMod ← zEqWord op (zConstWord 8 0x09)
+  let signed ← zOr isSdiv isSmod
+  let divide ← zOr isDiv isSdiv
+  let divFamily ← zDisjointSum #[isDiv,isMod,isSdiv,isSmod]
+  let bZero ← zIsZeroWord b
+  let mZero ← zIsZeroWord m
+  let zeroResult ← zOr (← zAnd divFamily bZero) (← zAnd (← zOr isAddMod isMulMod) mZero)
+  zAssertEqWordWhen (← zAnd isActive zeroResult) out (zConstWord 256 0)
+  let enOpMul ← zAnd isActive isMul
+  let enDivNz ← zAnd isActive (← zAnd divFamily (← zNot bZero))
+  let enAmNz ← zAnd isActive (← zAnd isAddMod (← zNot mZero))
+  let enMmNz ← zAnd isActive (← zAnd isMulMod (← zNot mZero))
+  let enProduct ← zOr enOpMul enMmNz
+  let enQuot ← zOr enDivNz enAmNz
+  zAssertZeroWhen (← zOr enProduct enQuot) (← zNot useMulPort)
+  zAssertEqWordWhen enProduct mulA a
+  zAssertEqWordWhen enProduct mulB b
+  zAssertEqWordWhen enOpMul out prodLo
+  zAssertEqWordWhen enQuot mulA quot
+  zAssertZeroWhen enQuot (← zNot (← zLtWord rem mulB))
+  let (cLo, sumLo) ← zAddWord prodLo rem
+
+  -- DIV, MOD, SDIV and SMOD share the magnitude equation and output sign
+  -- correction. Negation wraps naturally at the minimum signed value.
+  let absA ← zNegateWhen (← zAnd signed a[255]!) a
+  let absB ← zNegateWhen (← zAnd signed b[255]!) b
+  zAssertEqWordWhen enDivNz mulB absB
+  zAssertEqWordWhen enDivNz prodHi (zConstWord 256 0)
+  zAssertZeroWhen enDivNz cLo
+  zAssertEqWordWhen enDivNz sumLo absA
+  let magnitude ← zMuxWord divide quot rem
+  let negOut ← zAnd signed (← zMux divide diffSigns a[255]!)
+  zAssertEqWordWhen enDivNz out (← zNegateWhen negOut magnitude)
+
+  -- ADDMOD uses the full 257-bit dividend. The high equation
+  -- prodHi + q256*m + cLo = addCarry forces prodHi ≤ 1 and q256 → m = 1
+  -- because m is nonzero. Only the low bit of this sum needs an adder.
   zAssertEqWordWhen enAmNz mulB m
-  let (cLoAm, sumLoAm) ← zAddWord prodLo rem
-  let q256TimesM ← zMuxWord q256Bit m (zConstWord 256 0)
-  let (cHi1, sumHi1) ← zAddWord prodHi q256TimesM cLoAm
-  zAssertZeroWhen enAmNz cHi1
-  zAssertEqWordWhen enAmNz (sumHi1.extract 1 256) (zConstWord 255 0)
-  zAssertEqWhen enAmNz sumHi1[0]! addCarry
-  zAssertEqWordWhen enAmNz sumLoAm addRes
-  let remLtM ← zLtWord rem m
-  zAssertZeroWhen enAmNz (← zNot remLtM)
+  zAssertEqWordWhen enAmNz (prodHi.extract 1 256) (zConstWord 255 0)
+  zAssertEqWordWhen (← zAnd enAmNz q256Bit) m (zConstWord 256 1)
+  let (overflow, highBit) ← zFullAdder prodHi[0]! q256Bit cLo
+  zAssertZeroWhen enAmNz overflow
+  zAssertEqWhen enAmNz highBit addCarry
+  zAssertEqWordWhen enAmNz sumLo addRes
   zAssertEqWordWhen enAmNz out rem
 
-  -- `0x09 MULMOD`: `m == 0 → out == 0`; when `m != 0`, `a * b == q * m + out` with `out < m`
-  -- (verified via second `mul256Port` `(q_lo, m)` + `(q_hi, m)` or direct `mul256Port` + `rem < m`!)
-  let isMulMod ← zEqWord op (zConstWord 8 0x09)
-  zAssertEqWordWhen (← zAnd isActive (← zAnd isMulMod mIsZero)) out (zConstWord 256 0)
-  let enMmNz ← zAnd isActive (← zAnd isMulMod (← zNot mIsZero))
+  -- MULMOD uses the other two ports for the low and high quotient limbs.
   let qHi ← zHintWord 256
   let qmLoLo ← zHintWord 256
   let qmLoHi ← zHintWord 256
   let qmHiLo ← zHintWord 256
   let qmHiHi ← zHintWord 256
-  zAssertZeroWhen enMmNz (← zNot useMulPort)
-  zAssertEqWordWhen enMmNz mulA a
-  zAssertEqWordWhen enMmNz mulB b
   zEmitBusPort BusChannel.mul256Port.toNat false enMmNz (quot ++ m ++ qmLoLo ++ qmLoHi)
   zEmitBusPort BusChannel.mul256Port.toNat false enMmNz (qHi  ++ m ++ qmHiLo ++ qmHiHi)
   zAssertEqWordWhen enMmNz qmHiHi (zConstWord 256 0)
@@ -660,9 +631,8 @@ def opcodeStepProgram : ZBuild Unit := do
   let reconAvail := r64 ++ q64
   zAssertEqWordWhen isActive availBeforeCall reconAvail
   let (_, eip150MaxChildGas) ← zSubWord availBeforeCall (q64 ++ zConstWord 6 0)
-  let reqChildGas ← zHintWord 32
-  let reqLtCap ← zLtWord reqChildGas eip150MaxChildGas
-  let _forwardedChildGas ← zMuxWord reqLtCap reqChildGas eip150MaxChildGas
+  -- Keep the requested-gas hint slots. Only the cap feeds the child-frame check.
+  let _reqChildGas ← zHintWord 32
 
   -- 6. Out-of-gas & combined exceptional halt flag!
   let memOverflowOog ← zHintBit
@@ -689,8 +659,7 @@ def opcodeStepProgram : ZBuild Unit := do
   zAssertEqWordWhen enCont nextGasLeft gasRem
 
   let imm16 := pushImmBytes ++ zConstWord 10 0
-  let (_, pcPlus1) ← zAddWord pc (zConstWord 16 1)
-  let (_, fallthroughPc) ← zAddWord pcPlus1 imm16
+  let (_, fallthroughPc) ← zAddWord pc imm16 .constTrue
   let expNextPc ← zMuxWord jumpTaken jumpDest16 fallthroughPc
   zAssertEqWordWhen enCont nextPc expNextPc
 
@@ -703,7 +672,6 @@ def opcodeStepProgram : ZBuild Unit := do
   -- that does not advance `stepStateSeq` (`enMain = isActive ∧ ¬isExtraRow`).
   let isExtraRow ← zHintBit
   let enMain ← zAnd isActive (← zNot isExtraRow)
-  let enExtra ← zAnd isActive isExtraRow
 
   -- Note: above `bytecodeRomFetch` & `opcodeMetaLut` run on `isActive`, so on `isExtraRow = 1` we supply
   -- the same `(codeHash, pc, op)` (counted in `fetchMult`/`opcodeLut` mult) and gate `stepStateSeq` by `enMain`!
@@ -747,12 +715,19 @@ def opcodeStepProgram : ZBuild Unit := do
   -- - `MSIZE` (`0x59`): pushed value `stVal2 == (nextMemWords << 5)`!
   -- - `GAS` (`0x5a`): pushed value `stVal2 == nextGasLeft ++ 0^224`!
   -- - `PUSH0` (`0x5f`): pushed value `stVal2 == 0^256`!
-  zAssertEqWordWhen (← zAnd enCont (← zEqWord op (zConstWord 8 0x58))) stVal2 (pc ++ zConstWord 240 0)
-  zAssertEqWordWhen (← zAnd enCont (← zEqWord op (zConstWord 8 0x59))) stVal2
-    (zConstWord 5 0 ++ nextMemWords ++ zConstWord 231 0)
-  zAssertEqWordWhen (← zAnd enCont (← zEqWord op (zConstWord 8 0x5a))) stVal2 (nextGasLeft ++ zConstWord 224 0)
-  zAssertEqWordWhen (← zAnd enCont (← zEqWord op (zConstWord 8 0x5f))) stVal2 (zConstWord 256 0)
-  let _ := enExtra
+  let isPc ← zEqWord op (zConstWord 8 0x58)
+  let isMsize ← zEqWord op (zConstWord 8 0x59)
+  let isGas ← zEqWord op (zConstWord 8 0x5a)
+  let isPush0 ← zEqWord op (zConstWord 8 0x5f)
+  let enSmall ← zAnd enCont (← zDisjointSum #[isPc,isMsize,isGas,isPush0])
+  let msize := zConstWord 5 0 ++ nextMemWords
+  let mut smallResult := Array.mkEmpty 32
+  for i in [:32] do
+    let p ← zAnd isPc (pc.getD i .constFalse)
+    let m ← zAnd isMsize (msize.getD i .constFalse)
+    let g ← zAnd isGas nextGasLeft[i]!
+    smallResult := smallResult.push (← zDisjointSum #[p,m,g])
+  zAssertEqWordWhen enSmall stVal2 (smallResult ++ zConstWord 224 0)
 
   -- 8. Frame Context Lookup on `callFramePort` (`Closes S5 CALLER/ADDRESS/CALLVALUE & S10 EIP-150 Child Gas!`)
   let enCtxLookup   ← zHintBit
