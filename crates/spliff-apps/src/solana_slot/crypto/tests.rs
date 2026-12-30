@@ -44,6 +44,30 @@ fn slot_leaders_and_sha512() -> Result<()> {
     Ok(())
 }
 
+// The matrix constrains the digit sums and the carry chain. Product links
+// bind each individual hint to its operands on every row of the table.
+fn products_hold(row: &[bool], links: &[WireLink]) -> bool {
+    let read = |wire: u32, bits: u8| {
+        (0..bits).fold(0u64, |v, i| {
+            v | (u64::from(row[wire as usize + i as usize]) << i)
+        })
+    };
+    links.iter().all(|&link| {
+        let WireLink::Product {
+            a,
+            b,
+            out,
+            a_bits,
+            b_bits,
+            ..
+        } = link
+        else {
+            unreachable!()
+        };
+        read(a, a_bits) * read(b, b_bits) == read(out, a_bits + b_bits)
+    })
+}
+
 #[test]
 fn modular_products_reject_bad_carries() {
     let c = Circuit::new(&Witness::new("arithmetic", &[]));
@@ -54,20 +78,66 @@ fn modular_products_reject_bad_carries() {
         let x = f.var(&f.p - 1u8);
         let y = x.sq();
         assert_eq!(y.val(), Nat::from(1u8));
+        let z = x * f.k(1);
+        assert_eq!(z.val(), x.val());
+        assert_eq!(z.port.1, 1);
+        let links: Vec<_> = c
+            .edges
+            .borrow()
+            .iter()
+            .copied()
+            .filter(|e| matches!(e, WireLink::Product {table, ..} if *table == y.port.0))
+            .collect();
+        assert_eq!(links.len(), if n == 32 { 76 } else { 108 });
         let batches = c.batches.borrow();
         let batch = &batches[y.port.0 as usize];
         let t = &batch.spec;
-        let mut h: Vec<_> = batch
-            .rows
+        assert!(t.num_wires <= if n == 32 { 6600 } else { 10000 });
+        assert!(t
+            .forward_schedule
             .iter()
-            .flat_map(|v| (0..8).map(move |i| v >> i & 1 != 0))
-            .collect();
-        assert!(t.check_forward_satisfies_matrix(&[], &h));
-        for j in [0, 16 * n, 24 * n, 32 * n, h.len() - 1] {
+            .all(|op| matches!(op, BitSliceOp::Hint { .. })));
+        assert!(t
+            .constraints
+            .iter()
+            .all(|r| r.is_linear() && r.folded_headroom_ok(1024)));
+        let mut rows = batch
+            .rows
+            .chunks_exact(t.num_hints.div_ceil(8) as usize)
+            .map(|bytes| {
+                let hints: Vec<_> = (0..t.num_hints as usize)
+                    .map(|i| bytes[i / 8] >> (i % 8) & 1 != 0)
+                    .collect();
+                let row = t.checked_row(&[], &hints).unwrap();
+                assert!(products_hold(&row, &links));
+                row
+            });
+        let mut row = rows.next().unwrap();
+        let h = &mut row[2..];
+        let carries = h.len() - 24 * (n - 1);
+        for j in [0, 8 * n, 16 * n, 24 * n, 32 * n, carries, h.len() - 1] {
             h[j] ^= true;
             assert!(!t.check_forward_satisfies_matrix(&[], &h));
             h[j] ^= true;
         }
+
+        // Swapping a0*b1 with a1*b0 in a two-digit leaf leaves the entire
+        // column sum unchanged. Only the Product bindings reject this row.
+        let mut row = rows.next().unwrap();
+        let output = |i: usize| match links[i] {
+            WireLink::Product {
+                out,
+                a_bits: 24,
+                b_bits: 24,
+                ..
+            } => out as usize,
+            _ => unreachable!(),
+        };
+        for bit in 0..48 {
+            row.swap(output(1) + bit, output(2) + bit);
+        }
+        assert!(t.check_assignment(&row));
+        assert!(!products_hold(&row, &links));
     }
 }
 
@@ -109,6 +179,7 @@ fn check_crypto(w: &Witness, slot: u64) {
     assert_eq!(counts[agg], 644);
     let mut needed: Vec<Vec<usize>> = counts.iter().map(|&n| vec![0; n]).collect();
     let mut edges = vec![];
+    let mut products = vec![vec![]; counts.len()];
     for &edge in &w.srel.hotwire.as_ref().unwrap().bindings {
         let mut ours = false;
         edge.visit(&w.srel, |Port(t, _, _), _| {
@@ -117,6 +188,10 @@ fn check_crypto(w: &Witness, slot: u64) {
         })
         .unwrap();
         if !ours {
+            continue;
+        }
+        if let WireLink::Product { table, .. } = edge {
+            products[table as usize].push(edge);
             continue;
         }
         edge.visit(&w.srel, |Port(t, r, j), n| {
@@ -134,7 +209,7 @@ fn check_crypto(w: &Witness, slot: u64) {
         let pt = t.public_ties as usize;
         let pw = pt.div_ceil(32);
         let nh = t.num_hints as usize;
-        if needed[id].iter().all(|&v| v == 0) {
+        if products[id].is_empty() && needed[id].iter().all(|&v| v == 0) {
             rows.push(vec![]);
             public += n * pt;
             continue;
@@ -175,6 +250,7 @@ fn check_crypto(w: &Witness, slot: u64) {
                         let v = t
                             .checked_row(&pub_in, &hints)
                             .unwrap_or_else(|| panic!("{} row {row}", t.name));
+                        assert!(products_hold(&v, &products[id]), "{} row {row}", t.name);
                         v[..width].to_vec()
                     })
                     .collect::<Vec<_>>()

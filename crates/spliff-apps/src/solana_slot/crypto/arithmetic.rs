@@ -1,8 +1,11 @@
 //! Integer equations for a*b = q*p + r, a+b = q*p + r and
-//! digest = q*p + r. The only nonlinear operation here is bit AND.
+//! digest = q*p + r. Multiplication uses exact unsigned product links.
 //! Intermediate residues may be redundant. Canonical encodings are
 //! enforced at every boundary that observes bits or compares values.
 use super::*;
+
+mod products;
+use products::Products;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Op {
@@ -25,6 +28,7 @@ struct Equation {
     quotient: usize,
     columns: usize,
     carry: usize,
+    products: Products,
 }
 impl Equation {
     fn new(op: Op, modulus: &Nat, bytes: usize) -> Self {
@@ -42,7 +46,17 @@ impl Equation {
             quotient,
             columns,
             carry,
+            products: if op == Op::Mul {
+                Products::new(bytes)
+            } else {
+                Products::default()
+            },
         }
+    }
+    fn hints(&self) -> usize {
+        16 * (self.input + self.quotient + self.p.len())
+            + self.products.bits
+            + (self.columns - 1) * self.carry
     }
     fn data(&self, mut src: Vec<u8>, q: &Nat, r: &Nat) -> Vec<u8> {
         let n = self.p.len();
@@ -53,8 +67,20 @@ impl Equation {
         src.extend(&residue);
         let q = limbs(&quotient);
         let r = limbs(&residue);
+        let mut words = vec![0u64; self.hints().div_ceil(64)];
+        let mut hints = Row {
+            data: &mut words,
+            pos: 0,
+        };
+        hints.bytes(&src);
+        let mut columns = vec![0; self.columns];
+        if self.op == Op::Mul {
+            self.products.write(&src[..4 * n], &mut columns, &mut hints);
+            hints.pos = src.len() * 8 + self.products.bits;
+        }
         let mut c = 0i64;
-        for k in 0..self.columns {
+        for (k, column) in columns.into_iter().enumerate() {
+            c += column;
             if k < n {
                 c -= r[k];
             }
@@ -69,31 +95,34 @@ impl Equation {
                 if j < q.len() {
                     c -= self.p[i] * q[j];
                 }
-                if self.op == Op::Mul && j < n {
-                    c += x[i] * x[n + j];
-                }
             }
             debug_assert_eq!(c & 65535, 0);
             c >>= 16;
             if k + 1 < self.columns {
                 debug_assert!(c.abs() < 1 << (self.carry - 1));
-                src.extend(&c.to_le_bytes()[..self.carry / 8]);
+                hints.put(c as u64 & ((1 << self.carry) - 1), self.carry);
             }
         }
         debug_assert_eq!(c, 0);
-        src
+        debug_assert_eq!(hints.pos, self.hints());
+        words
+            .into_iter()
+            .flat_map(u64::to_le_bytes)
+            .take(self.hints().div_ceil(8))
+            .collect()
     }
     fn matrix(&self) -> TableSpec {
         let n = self.p.len();
         let q = 2 + self.input * 16;
         let r = q + self.quotient * 16;
-        let carries = r + n * 16;
-        let mut t = table("", (carries - 2 + (self.columns - 1) * self.carry) as u32);
-        // A column contains at most 24 products on either side. Its
-        // signed outgoing carry is smaller than 24*2^16 + 2. The last
-        // column has no outgoing wire, so telescoping gives equality in Z.
-        for k in 0..self.columns {
-            let mut terms = vec![];
+        let carries = r + n * 16 + self.products.bits;
+        let mut t = table("", self.hints() as u32);
+        let mut columns = vec![vec![]; self.columns];
+        self.products.constrain(&mut t, &mut columns);
+        // At most 24 modulus products and 108 * 8 signed 16-bit pieces
+        // per column keep |carry| below 24*2^16 + 1024. The last column
+        // has no outgoing wire, so telescoping gives equality in Z.
+        for (k, mut terms) in columns.into_iter().enumerate() {
             let mut digit = |base: usize, coeff| {
                 terms.extend((0..16).map(|j| ((base + j) as u32, coeff, j as u8)));
             };
@@ -120,18 +149,6 @@ impl Equation {
                         }
                     }
                 }
-                if self.op == Op::Mul && j < n {
-                    for a in 0..16 {
-                        for b in 0..16 {
-                            let xy = and(
-                                &mut t,
-                                (2 + 16 * i + a) as u32,
-                                (2 + 16 * (n + j) + b) as u32,
-                            );
-                            terms.push((xy, 1, (a + b) as u8));
-                        }
-                    }
-                }
             }
             for (idx, shift, sign) in [(k, 16, -1i8), (k.wrapping_sub(1), 0, 1)] {
                 if idx >= self.columns - 1 {
@@ -140,11 +157,7 @@ impl Equation {
                 for j in 0..self.carry {
                     let s = j + shift;
                     let weight = if j + 1 == self.carry { -sign } else { sign };
-                    terms.push((
-                        (carries + idx * self.carry + j) as u32,
-                        weight << s.saturating_sub(34),
-                        s.min(34) as u8,
-                    ));
+                    terms.push(((carries + idx * self.carry + j) as u32, weight, s as u8));
                 }
             }
             t.constraints.push(SparseRow::weighted(terms));
@@ -317,6 +330,10 @@ impl<'a> F<'a> {
         let data = eq.data([le(&a, f.n), le(&b, f.n)].concat(), &q, &r);
         let row =
             f.c.row(&format!("{}_{name}", f.prefix), || eq.matrix(), &data);
+        // A Product binding covers every physical row of this table.
+        if op == Op::Mul && row.1 == 0 {
+            eq.products.links(row.0, &mut f.c.edges.borrow_mut());
+        }
         let out = at(row, 16 * (f.n + eq.quotient));
         f.c.copy(self.port, if sub { out } else { row }, 8 * f.n);
         f.c.copy(b_port, at(row, 8 * f.n), 8 * f.n);

@@ -151,46 +151,79 @@ pub(super) unsafe fn inner_ifma(a: &[Ring60], b: &[Ring60]) -> Ring60 {
 // Keep target-feature transitions outside the butterfly loops.
 macro_rules! transform {
     ($x:ident, $inverse:ident, $lanes:literal, $vector:ty, $splat:ident, $add:ident, $sub:ident, $mul:ident) => {{
-        let sizes = if $inverse { [8, 16, 32] } else { [32, 16, 8] };
-        for n in sizes {
-            let roots = if $inverse { &INV } else { &FWD };
-            let bias = $splat((if $inverse { n as u64 / 8 } else { 2 }) as i64 * P60 as i64);
-            for (i, group) in $x.chunks_exact_mut(2 * n).enumerate() {
-                let w = roots[32 / n + i];
-                let (l, r) = group.split_at_mut(n);
-                for (x, y) in l
-                    .as_chunks_mut::<$lanes>()
-                    .0
-                    .iter_mut()
-                    .zip(r.as_chunks_mut::<$lanes>().0)
-                {
-                    // SAFETY: fixed-size arrays and their vectors have equal
-                    // sizes. Value conversions require no pointer alignment.
-                    unsafe {
-                        let a = core::mem::transmute::<[u64; $lanes], $vector>(*x);
-                        let b = core::mem::transmute::<[u64; $lanes], $vector>(*y);
-                        let (u, v) = if $inverse {
-                            ($add(a, b), $mul(w, $sub($add(a, bias), b)))
-                        } else {
-                            let t = $mul(w, b);
-                            ($add(a, t), $sub($add(a, bias), t))
-                        };
-                        *x = core::mem::transmute::<$vector, [u64; $lanes]>(u);
-                        *y = core::mem::transmute::<$vector, [u64; $lanes]>(v);
+        // The stage sizes and group counts are fixed. Give LLVM the
+        // offsets directly, without dynamic division or slice iterators
+        // that cross a target-feature boundary.
+        let (chunks, _) = $x.as_chunks_mut::<$lanes>();
+        macro_rules! stage {
+            ($n:literal, $inv:literal) => {{
+                let roots = if $inv { &INV } else { &FWD };
+                let bias = $splat((if $inv { $n / 8 } else { 2 }) as i64 * P60 as i64);
+                let half = $n / $lanes;
+                for i in 0..32 / $n {
+                    let w = roots[32 / $n + i];
+                    for j in 0..half {
+                        let left = 2 * i * half + j;
+                        let right = left + half;
+                        // SAFETY: fixed-size arrays and their vectors have equal
+                        // sizes. Value conversions require no pointer alignment.
+                        unsafe {
+                            let a = core::mem::transmute::<[u64; $lanes], $vector>(chunks[left]);
+                            let b = core::mem::transmute::<[u64; $lanes], $vector>(chunks[right]);
+                            let (u, v) = if $inv {
+                                ($add(a, b), $mul(w, $sub($add(a, bias), b)))
+                            } else {
+                                let t = $mul(w, b);
+                                ($add(a, t), $sub($add(a, bias), t))
+                            };
+                            chunks[left] = core::mem::transmute::<$vector, [u64; $lanes]>(u);
+                            chunks[right] = core::mem::transmute::<$vector, [u64; $lanes]>(v);
+                        }
                     }
                 }
-            }
+            }};
+        }
+        if $inverse {
+            stage!(8, true);
+            stage!(16, true);
+            stage!(32, true);
+        } else {
+            stage!(32, false);
+            stage!(16, false);
+            stage!(8, false);
         }
     }};
 }
 
+#[inline]
+#[target_feature(enable = "avx2")]
+fn mul_lazy_avx2(w: Twiddle60, x: __m256i) -> __m256i {
+    let hi = |v| _mm256_srli_epi64::<32>(v);
+    let lo = |v| _mm256_and_si256(v, _mm256_set1_epi64x(0xffff_ffff));
+    let y = _mm256_set1_epi32(w.1 as i32);
+    let yh = _mm256_set1_epi32((w.1 >> 32) as i32);
+    // High half of x * floor(2^64 w / P). Sum three 32-bit pieces
+    // before carrying. Summing full cross products could overflow,
+    // and LLVM turns the serial carry idiom in high64 into scalar MULs.
+    let m = _mm256_mul_epu32(hi(x), y);
+    let t = _mm256_mul_epu32(x, yh);
+    let middle = _mm256_add_epi64(hi(_mm256_mul_epu32(x, y)), _mm256_add_epi64(lo(m), lo(t)));
+    let q = _mm256_add_epi64(
+        _mm256_add_epi64(_mm256_mul_epu32(hi(x), yh), hi(middle)),
+        _mm256_add_epi64(hi(m), hi(t)),
+    );
+
+    // Only the low halves matter in the wrapping subtraction x*w - q*P.
+    let low_product = |v, k: u64| {
+        let k = _mm256_set1_epi64x(k as i64);
+        let cross = _mm256_add_epi64(_mm256_mul_epu32(hi(v), k), _mm256_mul_epu32(v, hi(k)));
+        _mm256_add_epi64(_mm256_mul_epu32(v, k), _mm256_slli_epi64::<32>(cross))
+    };
+    _mm256_sub_epi64(low_product(x, w.0), low_product(q, P60))
+}
+
 #[target_feature(enable = "avx2")]
 pub(super) unsafe fn transform_avx2(x: &mut Ring60, inverse: bool) {
-    // AVX2 lacks a 64-bit high multiply. Use scalar mul for each lane.
-    let mul = |w: Twiddle60, v: __m256i| unsafe {
-        let words: [u64; 4] = core::mem::transmute(v);
-        core::mem::transmute::<_, __m256i>(words.map(|z| w.mul_lazy(z)))
-    };
     transform!(
         x,
         inverse,
@@ -199,8 +232,27 @@ pub(super) unsafe fn transform_avx2(x: &mut Ring60, inverse: bool) {
         _mm256_set1_epi64x,
         _mm256_add_epi64,
         _mm256_sub_epi64,
-        mul
+        mul_lazy_avx2
     );
+}
+
+#[test]
+fn avx2_shoup_full_words() {
+    if !avx2() {
+        return;
+    }
+    for w in FWD.into_iter().chain(INV).chain([Twiddle60::new(P60 - 1)]) {
+        for x in [
+            [0, 1, P60 - 1, P60],
+            [u32::MAX as u64, 1 << 32, 8 * P60 - 1, u64::MAX],
+            [u64::MAX - 1, u64::MAX << 32, 1 << 63, (1 << 63) - 1],
+        ] {
+            // SAFETY: AVX2 is present and the vectors have four u64 lanes.
+            let got: [u64; 4] =
+                unsafe { core::mem::transmute(mul_lazy_avx2(w, core::mem::transmute(x))) };
+            assert_eq!(got, x.map(|z| w.mul_lazy(z)));
+        }
+    }
 }
 
 #[target_feature(enable = "avx512ifma,avx512dq")]
