@@ -203,26 +203,18 @@ order. The matrix digest absorbs the same link digests in the
 same order. Both keys are derived independently from the profile and
 child count.
 
-`prefix1` through `prefix3` are consecutive calls to
-[Chain::advance](../../crates/spliff-apps/src/recursion/split/chain.rs).
-The prover verifies the preceding tip, checks continuity of all existing
-opening commitments, and folds the new signed child response including
-the reconstructed error under the same child key. It decomposes the
-fold into balanced radix-2^22 digits, checks the two images recompose,
-then draws a second quinary coin after absorbing both images. It checks
-the refreshed opening and its norm. The maximum coordinate is bounded
-by 129 × 2^21 at every depth. The bound on the squared norm is
-3,264 × (129 × 2^21)^2.
+`prefix1` through `prefix3` were measured at revision `591c74f` with a
+chain that has since been removed. At depth `n` it verified all `n`
+children of the prefix again, with the relations of a batch of `n`, and
+it published the digest of a norm reset computed on the prover's host.
+No verifier checked that reset. Proving work and key grew with the
+length. The rows remain as measurements of the batch relations at one,
+two and three children.
 
-Both proofs bind the preceding tip identifier and refreshed image digest
-as context. The reset computation is private and checked on the host.
-For a standalone tip the circuits verify **all original direct children**
-in the prefix again. This requires linear proving work and a count-specific
-key. A caller holding the previous verified tip can additionally check
-the transition with `verify_extension`. A tip alone does not certify the
-host's reset computation or the provenance of the previous folded proof.
-These measurements do not establish constant-work IVC or recursive
-verification of the folded PCS format.
+The replacement is a [chain of one-child extensions](recursion_chain.md)
+with the previous chain values as public inputs. Its relations and
+measurements are separate from the tables here. Neither construction
+verifies the folded PCS format in a circuit.
 
 ## Measurement method
 
@@ -257,6 +249,11 @@ busy CPU equivalents. These are single observations without exclusive
 CPU reservations.
 
 ## Reproduce
+
+The benchmark fixtures and scripts in the current tree build
+`extension1` to `extension3` in place of the prefixes, and take the
+stage report from `recursion::split::chain::tests::extension_witness_satisfies_its_generated_relation`.
+The tables above have not been regenerated with them.
 
 Use revision `591c74f` for the measured Rust code, Rust 1.99.1 with
 `wasm32-unknown-unknown`, Node 26.13.0 and Python 3. The stage report

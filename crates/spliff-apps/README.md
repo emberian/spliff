@@ -26,12 +26,15 @@ The demo total includes device initialization. Use `--profile compact`,
 Demos and shielded transfers default to compact.
 Other workloads use the prover default, zero-abort.
 
-The [payment accumulator and private split experiments](../../benchmarks/e2e/pq_pickles.md)
-cover two distinct cases. `spliff payment-accumulator chain --steps 16` and
-`spliff payment-accumulator tree --leaves 16` prove payment reachability with
-two fresh PM60 columns and native checks of the supplied children.
 `recursion::split` verifies an ordered batch of private product proofs in
-two circuits. Neither path verifies a folded PCS proof recursively.
+two circuits. `spliff recursion chain --steps 3` extends a
+[hash chain of product receipts](../../benchmarks/e2e/recursion_chain.md):
+each extension is a pair of folded proofs for one child, with the previous
+chain values and a BLAKE3 state step as public inputs. Its prover work is
+constant per extension. `verify_extension` checks one step against the
+head before it, and `verify_history` checks every extension from the
+genesis head, which is linear work. No path verifies a folded PCS proof
+in a circuit.
 
 For `spliff recursion aggregate`, `--srel` writes a generated product key.
 `spliff verify` and `recursion::key::decode` reconstruct the tables from
@@ -110,6 +113,24 @@ cargo test --release -p spliff-apps --lib -- --ignored tree_batches full_batch m
   use 20,562 and 16,090 wires per row, respectively, packing three and
   four rows per column. The Rust builder also supports variable BLAKE3
   lengths, counters and flags.
+* What one hash row proves, with its output public and its input private:
+  * `sha256`: one SHA-256 compression of a raw 64-byte block, started from
+    the initial hash value. The relation fixes neither padding nor a
+    length, so the output is the SHA-256 state after the first block of a
+    message, not the digest of a message. Its eight words are stored
+    little-endian.
+  * `blake3`: the BLAKE3 hash of a 64-byte message.
+  * `simon128`: one SIMON128/128 block encryption under a fixed public key.
+  * `keccak`: one Keccak-f[1600] permutation of a private 1,600-bit state
+    with the whole output public. This is not SHA-3 or SHAKE of a message,
+    and every output has a preimage that anyone can compute.
+
+  The SHA-256 and BLAKE3 tables are those of `srel/sha256.srel` and
+  `srel/blake3.srel` followed by eight weighted rows that equate the
+  chaining value with the initial value. `hashes::compression_batch`
+  proves the emitted tables alone. Their chaining value is a free private
+  input, so a row then says only that its output lies in the image of the
+  compression function.
 * The default Keccak-f[1600] table handles all 24 rounds in one row of
   103,047 wires with 1,600 input hints and a 1,600-bit output. Each
   internal boundary combines χ and the next θ in one adder per bit.
@@ -157,11 +178,18 @@ cargo test --release -p spliff-apps --lib -- --ignored tree_batches full_batch m
   One proof covers all blocks, including root and balance continuity.
   Use `spliff rv64im rollup-chain --blocks 3 --statement chain.pub --out chain.receipt`
   and `spliff rv64im verify-rollup 3 chain.pub chain.receipt`.
-  Fibonacci fuses each five-instruction loop into a checked addition
-  and register links. The general retirement relation checks both source
-  reads, arithmetic, control flow, memory accesses and destination writes.
-  The public prefix binds the image digest, PC, registers and 32 output bytes.
-  Its verification key fixes the instruction routing for the requested prefix.
+  `fibonacci` is not an instance of the retirement relation. From five
+  retirements on it uses a circuit specialized to that one binary, which
+  proves the additions of the loop and takes the exit PC, the loop counter
+  and the remaining registers as constants the host computes from the
+  retirement count. The general retirement relation, used by the other
+  four trace guests, decodes each instruction from the image and checks
+  both source reads, arithmetic, control flow, memory accesses and
+  destination writes. The public prefix binds the image digest, PC,
+  registers and 32 output bytes. Its verification key is not a function
+  of the image alone: it fixes the kernel of every cycle, the low three
+  bits of every memory address and the order of memory operations.
+  `rv64im::verifier` derives it by executing the prefix again.
 * Solana reads `blocks/shreds-*.bin`, the epoch footer and the SBNK journal.
   Each public FEC signature and root is checked against the scheduled
   epoch-1117 identity. The relation links SHA-256 Merkle paths to the
@@ -274,9 +302,6 @@ a block transition.
 The `SPLIFF-APP` payload is bound by the statement digest. Applications
 must supply the expected context independently. In particular,
 
-* For a payment tip, `verify_children` compares the child IDs against
-  supplied receipts and `check_history` checks a private history opening
-  against the image digest. A tip alone does neither.
 * For a Solana slot, pin the registry digest and derive the expected
   relation from that registry. For sBPF text, pin the program digest and
   derive the program relation. For net changes, supply the expected bank
@@ -363,6 +388,12 @@ cargo test -p spliff-apps --lib private_router_receipt -- --ignored
 ## Contracts
 
 `--rows` counts independent instances of the following workloads.
+
+"Private" below describes the relation: which wires are hints and which are
+statement bits. It is not a property of the receipts. These workloads exceed
+the direct limit, so their receipts are folded, and a folded receipt lets its
+holder test candidate witnesses (`VerifierKey::masks_transcript` is false).
+Do not publish such a receipt for a secret with guessable content.
 
 * `shielded-transfer` proves a private split into payment and change.
   A bearer note holds a `u64` and a secret 32-byte blinding. Generate

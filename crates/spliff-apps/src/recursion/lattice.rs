@@ -100,7 +100,7 @@ pub(super) fn lattice(
         }
     }
     // Fuse digit recombination with the transform of u-e. Only the
-    // nonce check and the host reset need the coefficient order.
+    // nonce check needs the coefficient order.
     let combine = g.stage("matrix-image", 1, |k| {
         let u = k.ext();
         let e: [Bits; 8] = from_fn(|_| k.input(32));

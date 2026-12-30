@@ -8,17 +8,21 @@
 use super::wire::{self, Digest};
 use super::*;
 mod chain;
-pub use chain::{Chain, Tip};
+pub use chain::{Chain, ChainKey, Extension};
+pub use wire::Head;
 
 const DOMAIN: Digest = *b"spliff/pm60/private-split/v2....";
 const OPENING: Digest = *b"spliff/pm60/split-opening/v2....";
 
+// The digest that joins the two circuits of one child. Tests also keep
+// what it commits to.
 #[derive(Default)]
 struct Link {
-    z: Vec<u32>,
-    err: Vec<u32>,
-    image: Vec<u64>,
     joint: Digest,
+    #[cfg(test)]
+    z: Vec<u32>,
+    #[cfg(test)]
+    err: Vec<u32>,
     #[cfg(test)]
     boundary: Vec<u8>,
 }
@@ -87,6 +91,15 @@ impl Step {
         }
     }
 
+    // next = BLAKE3(state || input) by one compression of the 64-byte
+    // block. Returns the bits of both states.
+    fn transition(&mut self, state: Digest, input: Digest) -> [Bits; 2] {
+        let state = self.g.data(&state);
+        let input = self.g.data(&input);
+        let block = [state.clone(), input].concat();
+        [state, self.h.short_hash(&mut self.g, &block)]
+    }
+
     pub(super) fn project(
         &mut self,
         matrix: &mut Graph,
@@ -124,13 +137,15 @@ impl Step {
         p: &SpliffProof,
         z: &[Bits],
         err: &[Bits],
-        image: &[Bits],
     ) -> Bits {
-        self.link.z = z.iter().map(|x| g.value(x) as u32).collect();
-        self.link.err = err.iter().map(|x| g.value(x) as u32).collect();
-        self.link.image = image.iter().map(|x| g.value(x)).collect();
-        // Commit once to the exact signed opening for prefix continuity.
-        // Its image is determined by [A I] and is checked in this same graph.
+        #[cfg(test)]
+        {
+            self.link.z = z.iter().map(|x| g.value(x) as u32).collect();
+            self.link.err = err.iter().map(|x| g.value(x) as u32).collect();
+        }
+        // Commit once to the exact signed opening, so that the link
+        // identifies it. Its image is determined by [A I] and is checked
+        // in this same graph.
         let mut opening = Framed::new(&OPENING, bytes(&p.vk_digest));
         opening.add(1, b"profile", &bytes(&[p.profile as u8]));
         opening.add(1, b"z", &z.concat());
@@ -192,13 +207,54 @@ impl Component {
             self.rows.push(g.values);
         }
     }
-    fn lower(self, count: usize, vk: Digest) -> Result<Witness> {
+    fn lower(self, count: usize, vk: Digest, output: Output) -> Result<Witness> {
         let data = if self.rows.is_empty() {
             Assignments::KeyOnly(count)
         } else {
             Assignments::Private(self.rows)
         };
-        lower(self.stages, data, vk, self.iv, self.out, self.prev)
+        lower(self.stages, data, vk, self.iv, self.out, self.prev, output)
+    }
+}
+
+// The fixed child relation with its expanded terminal key and the
+// compression table every stage reuses.
+struct Setup {
+    vk: VerifierKey,
+    key: Vec<Ring60>,
+    t: TableSpec,
+}
+
+impl Setup {
+    fn new(profile: TerminalProfile) -> Result<Self> {
+        let vk = VerifierKey::from_srel(child_relation());
+        let key = terminal::expand(&vk.vk_digest, columns(profile));
+        Ok(Self {
+            vk,
+            key,
+            t: hash_table()?,
+        })
+    }
+
+    // Verify a supplied child natively. Without one, return the
+    // zero-filled shape that only determines allocation and wiring.
+    fn child(
+        &self,
+        profile: TerminalProfile,
+        child: Option<&Child>,
+    ) -> Result<(SpliffProof, [u8; 1])> {
+        let Some(child) = child else {
+            return Ok((empty_child(profile)?.1, [1]));
+        };
+        let p = SpliffProof::from_bytes(&child.proof).ok_or("malformed child")?;
+        if !shape(&p, child, profile, &self.vk.vk_digest)
+            || !self
+                .vk
+                .verify_with_profile(&child.statement, &child.proof, profile)
+        {
+            return Err("invalid direct product child".into());
+        }
+        Ok((p, child.statement))
     }
 }
 
@@ -208,35 +264,25 @@ fn steps(
     children: Option<&[Child]>,
 ) -> Result<([Witness; 2], Vec<Link>)> {
     dimensions(count, profile)?;
-    let vk = VerifierKey::from_srel(child_relation());
-    let key = terminal::expand(&vk.vk_digest, 1 + profile.secret_rings() + PADS);
-    let t = hash_table()?;
+    let setup = Setup::new(profile)?;
+    let Setup { vk, key, t } = &setup;
     let (mut step, mut matrix) = (Component::default(), Component::default());
     let mut links = vec![];
     for i in 0..if children.is_some() { count } else { 1 } {
-        let (p, statement) = if let Some(batch) = children {
-            let child = &batch[i];
-            let p = SpliffProof::from_bytes(&child.proof).ok_or("malformed child")?;
-            if !shape(&p, child, profile, &vk.vk_digest)
-                || !vk.verify_with_profile(&child.statement, &child.proof, profile)
-            {
-                return Err(format!("invalid direct product child {i}").into());
-            }
-            (p, child.statement)
-        } else {
-            (empty_child(profile)?.1, [1])
-        };
+        let (p, statement) = setup
+            .child(profile, children.map(|batch| &batch[i]))
+            .map_err(|e| format!("child {i}: {e}"))?;
         let mut g = Graph::new(i == 0, SlotProduct::Ntt16);
-        let mut s = Step::new(i == 0, &t, step.prev);
-        let (iv, out) = graph(&mut g, &p, statement, &key, matrix.prev, &t, Some(&mut s))?;
+        let mut s = Step::new(i == 0, t, step.prev);
+        let (iv, out) = graph(&mut g, &p, statement, key, matrix.prev, t, Some(&mut s))?;
         step.append(s.g, s.iv, s.out, children.is_some());
         matrix.append(g, iv, out, children.is_some());
         links.push(s.link);
     }
     Ok((
         [
-            step.lower(count, vk.vk_digest)?,
-            matrix.lower(count, vk.vk_digest)?,
+            step.lower(count, vk.vk_digest, Output::Batch)?,
+            matrix.lower(count, vk.vk_digest, Output::Batch)?,
         ],
         links,
     ))
@@ -283,13 +329,7 @@ impl SplitKey {
         })
     }
 
-    fn check(
-        &self,
-        tags: &[u8],
-        links: &[Digest],
-        history: Option<[Digest; 2]>,
-        proofs: [&[u8]; 2],
-    ) -> bool {
+    fn check(&self, tags: &[u8], links: &[Digest], proofs: [&[u8]; 2]) -> bool {
         tags.len() == self.count
             && wire::verify_split(
                 [&self.step, &self.matrix],
@@ -297,7 +337,6 @@ impl SplitKey {
                 child_relation().vk_digest(),
                 tags,
                 links,
-                history,
                 proofs,
             )
     }
@@ -306,7 +345,6 @@ impl SplitKey {
         self.check(
             &statement,
             &[receipt.link],
-            None,
             [&receipt.step_proof, &receipt.acc_proof],
         )
     }
@@ -315,38 +353,25 @@ impl SplitKey {
         self.check(
             tags,
             &receipt.links,
-            None,
             [&receipt.step_proof, &receipt.acc_proof],
         )
     }
 }
 
-fn prove_parts(
+fn prove_one(
     engine: &dyn FusedTableEngine,
-    [step, matrix]: [Witness; 2],
-    links: &[Link],
+    w: Witness,
     profile: TerminalProfile,
-    history: Option<[Digest; 2]>,
-) -> Result<BatchReceipt> {
-    let prove_one = |mut w: Witness| {
-        wire::bind(&mut w.statement, history);
-        try_prove_relation_with_profile(
-            engine,
-            &w.srel,
-            &w.statement,
-            &w.streams(),
-            PrivacyMode::ZkConstantTime,
-            profile,
-        )
-        .map_err(|e| format!("split proof failed ({e:?})"))
-    };
-    let step_proof = prove_one(step)?;
-    let acc_proof = prove_one(matrix)?;
-    Ok(BatchReceipt {
-        step_proof,
-        acc_proof,
-        links: links.iter().map(|l| l.joint).collect(),
-    })
+) -> Result<Vec<u8>> {
+    try_prove_relation_with_profile(
+        engine,
+        &w.srel,
+        &w.statement,
+        &w.streams(),
+        PrivacyMode::ZkConstantTime,
+        profile,
+    )
+    .map_err(|e| format!("split proof failed ({e:?})").into())
 }
 
 pub fn prove_batch(
@@ -354,8 +379,12 @@ pub fn prove_batch(
     children: &[Child],
     profile: TerminalProfile,
 ) -> Result<BatchReceipt> {
-    let (w, links) = steps(profile, children.len(), Some(children))?;
-    prove_parts(engine, w, &links, profile, None)
+    let ([step, matrix], links) = steps(profile, children.len(), Some(children))?;
+    Ok(BatchReceipt {
+        step_proof: prove_one(engine, step, profile)?,
+        acc_proof: prove_one(engine, matrix, profile)?,
+        links: links.iter().map(|l| l.joint).collect(),
+    })
 }
 
 pub fn prove(

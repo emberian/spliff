@@ -13,11 +13,10 @@ def report(root):
                   "prove_ms", "proof_bytes", "matrix_proof_in_total", "context_bytes",
                   "native_1core_ms", "wasm_1core_ms", "verify_trials", "native_rejected", "native_tested",
                   "wasm_rejected", "wasm_tested", "expanded_srel_bytes", "matrix_expanded_in_total",
-                  "native_first_ms", "wasm_first_ms",
-                  "reset_norm_sq", "reset_bound_sq", "reset_max_abs", "node"))
+                  "native_first_ms", "wasm_first_ms", "node"))
     shapes = {}
     for threads in (16, 48):
-        for name, n in (("direct", 2), ("split", 2), ("prefix1", 1), ("prefix2", 2), ("prefix3", 3)):
+        for name, n in (("direct", 2), ("split", 2), ("extension1", 1), ("extension2", 1), ("extension3", 1)):
             folder = root / f"out{threads}" / name
 
             def read(file):
@@ -37,11 +36,12 @@ def report(root):
                 assert r["srel"][i] == (folder / f"{i}.srel").stat().st_size
                 assert r["proof"][i] == (folder / f"{i}.bin").stat().st_size
             shape = r["wires"], r["srel"], r["expanded"]
-            assert shapes.setdefault(name, shape) == shape
-            if name.startswith("prefix"):
-                assert int(r["norm"]) <= int(r["bound"]) == 3264 * (129 << 21)**2
-                assert r["max"] <= 129 << 21
-                assert r["extra"] == 32*n + 64
+            # Every extension uses the same pair of relations.
+            kind = "extension" if name.startswith("extension") else name
+            assert shapes.setdefault(kind, shape) == shape
+            if kind == "extension":
+                # Link, state after and the three digests of the previous head.
+                assert r["extra"] == 160
             else:
                 assert r["extra"] == (0 if parts == 1 else 32*n)
 
@@ -53,8 +53,7 @@ def report(root):
                 f'{r["prove_ms"]:.3f}', *totals("proof"), r["extra"],
                 f'{native["ms"]:.3f}', f'{wasm["ms"]:.3f}', 3, native["rejected"], 25,
                 wasm_flips, 25, *totals("expanded"),
-                f'{native["first_ms"]:.3f}', f'{wasm["first_ms"]:.3f}',
-                r["norm"], r["bound"], r["max"], wasm["node"],
+                f'{native["first_ms"]:.3f}', f'{wasm["first_ms"]:.3f}', wasm["node"],
             ))
 
 
@@ -62,7 +61,7 @@ def stages(root, profile):
     """Retain the two historical layouts and replace the current split counts."""
     with Path(__file__).with_name("recursion_v03_stages.csv").open() as f:
         history = [row for row in csv.reader(f) if row[0] != "v03"]
-    fixture = json.loads((root / "out16/prefix1/record.json").read_text())
+    fixture = json.loads((root / "out16/extension1/record.json").read_text())
     summary = re.compile(r"total (\d+) wires, (\d+) ANDs, (\d+) links, (\d+) bytes \((\d+) framing\)")
     output = []
     lines = iter(profile.read_text().splitlines())

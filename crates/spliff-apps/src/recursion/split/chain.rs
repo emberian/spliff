@@ -1,280 +1,195 @@
-//! Incremental product receipts with a private norm reset. At depth n
-//! the two proofs recheck all n original direct children. This gives a
-//! standalone prefix check at the cost of linear work per extension.
-//! The previous folded proofs and the reset are checked on the host.
+//! A hash chain of product receipts, extended by one child at a time.
+//!
+//! One extension is the two-proof split verifier for exactly one direct
+//! product child. The previous value of each digest chain is a public
+//! input in place of the pinned zero of a batch. The step proof also
+//! computes one transition of a 32-byte application state,
+//! `next = BLAKE3(state || input)` with a private 32-byte input.
+//!
+//! An extension proof does not verify the proof of the extension before
+//! it. A verifier of one extension learns that its head follows from
+//! the head it was given. To learn that a head follows from the genesis
+//! head, a verifier checks every extension of the history, one after
+//! the other. Prover work per extension is constant. Verifier work for a
+//! history is linear in its length.
 use super::*;
-use crate::pq_pickles::{ResetNorm, RESET_INF};
-use spliff_core::Transcript;
-use spliff_verify::hop::add_product;
 
-/// The previous tip identifier and reset image digest are public context.
-/// The opening and the original children stay with the prover.
-pub struct Tip {
-    pub receipt: BatchReceipt,
-    pub previous: Digest,
-    pub reset: Digest,
+/// The two folded proofs of one extension with the two values that the
+/// verifier cannot derive from the previous head and the tag.
+#[derive(Clone)]
+pub struct Extension {
+    pub step_proof: Vec<u8>,
+    pub matrix_proof: Vec<u8>,
+    /// Commitment to the private boundary between the two circuits.
+    pub link: Digest,
+    /// The application state after this extension.
+    pub state: Digest,
 }
 
-impl Tip {
-    pub fn id(&self) -> Digest {
-        let mut h = blake3::Hasher::new_derive_key("spliff/product-prefix/v1");
-        h.update(&self.previous);
-        h.update(&self.reset);
-        h.update(self.receipt.links.as_flattened());
-        for proof in [&self.receipt.step_proof, &self.receipt.acc_proof] {
-            h.update(blake3::hash(proof).as_bytes());
+// Both witnesses of one extension of `head`. Without a child the
+// zero-filled shape gives the relations alone. The caller supplies the
+// published next state, which the step relation ties to its own hash.
+fn extend(
+    profile: TerminalProfile,
+    head: &Head,
+    private: Option<(&Child, Digest)>,
+    state: Digest,
+) -> Result<([Witness; 2], Digest)> {
+    dimensions(1, profile)?;
+    let setup = Setup::new(profile)?;
+    let (p, statement) = setup.child(profile, private.map(|x| x.0))?;
+    let mut g = Graph::new(true, SlotProduct::Ntt16);
+    let mut s = Step::new(true, &setup.t, head.step);
+    let (iv, out) = graph(
+        &mut g,
+        &p,
+        statement,
+        &setup.key,
+        head.matrix,
+        &setup.t,
+        Some(&mut s),
+    )?;
+    let input = private.map_or([0; 32], |x| x.1);
+    let [before, after] = s.transition(head.state, input);
+    let link = s.link.joint;
+    let (mut step, mut matrix) = (Component::default(), Component::default());
+    step.append(s.g, s.iv, s.out, private.is_some());
+    matrix.append(g, iv, out, private.is_some());
+    let vk = setup.vk.vk_digest;
+    let step = step.lower(
+        1,
+        vk,
+        Output::Extension {
+            name: "splf60-chain-step",
+            previous: head.step,
+            extra: vec![(before, head.state), (after, state)],
+        },
+    )?;
+    let matrix = matrix.lower(
+        1,
+        vk,
+        Output::Extension {
+            name: "splf60-chain-matrix",
+            previous: head.matrix,
+            extra: vec![],
+        },
+    )?;
+    Ok(([step, matrix], link))
+}
+
+/// Keys of the two extension relations. They depend on the profile and
+/// the fixed child relation, and on no chain length or child data.
+pub struct ChainKey {
+    step: VerifierKey,
+    matrix: VerifierKey,
+    profile: TerminalProfile,
+}
+
+impl ChainKey {
+    pub fn new(profile: TerminalProfile) -> Result<Self> {
+        let ([step, matrix], _) = extend(profile, &Head::GENESIS, None, [0; 32])?;
+        Ok(Self {
+            step: VerifierKey::from_srel(step.srel),
+            matrix: VerifierKey::from_srel(matrix.srel),
+            profile,
+        })
+    }
+
+    pub(in super::super) fn into_keys(self) -> [VerifierKey; 2] {
+        [self.step, self.matrix]
+    }
+
+    /// Check one extension: two proof verifications, whatever the length
+    /// of the chain. `Some(next)` means: if `previous` is the head of a
+    /// chain, then `next` is the head of that chain extended by a valid
+    /// child with this tag and by one state transition. It does not mean
+    /// that `previous` is the head of any chain.
+    pub fn verify_extension(
+        &self,
+        previous: &Head,
+        tag: u8,
+        extension: &Extension,
+    ) -> Option<Head> {
+        wire::verify_extension(
+            [&self.step, &self.matrix],
+            self.profile,
+            child_relation().vk_digest(),
+            previous,
+            tag,
+            extension.link,
+            extension.state,
+            [&extension.step_proof, &extension.matrix_proof],
+        )
+    }
+
+    /// Check a whole history from the genesis head. This verifies every
+    /// extension in order, so the work is linear in the length of the
+    /// history: two proof verifications per extension. Nothing shorter
+    /// establishes the returned head.
+    pub fn verify_history(&self, tags: &[u8], extensions: &[Extension]) -> Option<Head> {
+        if tags.len() != extensions.len() {
+            return None;
         }
-        *h.finalize().as_bytes()
-    }
-}
-
-impl SplitKey {
-    /// Verify the ordered prefix from its tags and tip. Checking a
-    /// specific transition additionally needs the preceding tip.
-    pub fn verify_tip(&self, tags: &[u8], tip: &Tip) -> bool {
-        let r = &tip.receipt;
-        (self.count != 1 || tip.previous == [0; 32])
-            && self.check(
-                tags,
-                &r.links,
-                Some([tip.previous, tip.reset]),
-                [&r.step_proof, &r.acc_proof],
-            )
-    }
-
-    /// From an already verified prefix, require continuity of both the
-    /// receipt identifier and all previous private opening commitments.
-    pub fn verify_extension(&self, tags: &[u8], previous: Option<&Tip>, next: &Tip) -> bool {
-        let follows = match previous {
-            None => self.count == 1,
-            Some(p) => {
-                p.receipt.links.len() + 1 == self.count
-                    && next.previous == p.id()
-                    && next.receipt.links.starts_with(&p.receipt.links)
-            }
-        };
-        follows && self.verify_tip(tags, next)
-    }
-}
-
-// Coefficients of both inputs are signed i32. The quinary coin has
-// l1 <= 128. Thus a centered lift recovers the integer convolution,
-// and balanced radix 2h gives two digits of magnitude at most h.
-const H: i64 = 1 << 21;
-const _: () = {
-    assert!(129 * (1i64 << 31) < P60 as i64 / 2);
-    assert!(129 * (1i64 << 31) <= 2 * H * H - H);
-    assert!(129 * H == RESET_INF as i64);
-};
-
-struct Reset {
-    z: Vec<Ring60>,
-    u: Vec<Ring60>,
-}
-
-fn coefficients(mut v: Ring60) -> [i64; 64] {
-    transform_ring60(&mut v, true);
-    v.map(codec::centered)
-}
-
-impl Reset {
-    fn decide(&self, vk: &VerifierKey, profile: TerminalProfile) -> Result<ResetNorm> {
-        if self.z.len() != 1 + profile.secret_rings() + PADS + profile.rank()
-            || vk.terminal_key_slots.map(&self.z, profile.rank()).as_ref() != Some(&self.u)
-        {
-            return Err("wrong product accumulator image".into());
-        }
-        let mut stats = ResetNorm {
-            max_abs: 0,
-            norm_sq: 0,
-            bound_sq: (64 * self.z.len()) as u128 * u128::from(RESET_INF).pow(2),
-        };
-        for x in self.z.iter().copied().flat_map(coefficients) {
-            if x.unsigned_abs() > RESET_INF {
-                return Err("product reset bound".into());
-            }
-            stats.max_abs = stats.max_abs.max(x.unsigned_abs());
-            stats.norm_sq += i128::from(x).pow(2) as u128;
-        }
-        Ok(stats)
-    }
-
-    fn digest(&self) -> Digest {
-        let mut h = blake3::Hasher::new_derive_key("spliff/product-reset-image/v1");
-        for ring in &self.u {
-            h.update(ring.map(u64::to_le_bytes).as_flattened());
-        }
-        *h.finalize().as_bytes()
-    }
-
-    fn append(
-        prior: Option<&Self>,
-        child: &Link,
-        previous: Digest,
-        profile: TerminalProfile,
-    ) -> Result<(Self, ResetNorm)> {
-        let vk = VerifierKey::from_srel(child_relation());
-        let rank = profile.rank();
-        let z: Vec<_> = child
-            .z
-            .chunks_exact(64)
-            .chain(child.err.chunks_exact(64))
-            .map(|v| slots60(&from_fn::<_, 64, _>(|i| i64::from(v[i] as i32))))
-            .collect();
-        let u: Vec<_> = child
-            .image
-            .as_chunks::<64>()
-            .0
-            .iter()
-            .copied()
-            .map(|mut v| {
-                transform_ring60(&mut v, false);
-                v
+        tags.iter()
+            .zip(extensions)
+            .try_fold(Head::GENESIS, |head, (&tag, e)| {
+                self.verify_extension(&head, tag, e)
             })
-            .collect();
-        let map = |v: &[Ring60]| {
-            vk.terminal_key_slots
-                .map(v, rank)
-                .ok_or("product reset width")
-        };
-        if map(&z)? != u {
-            return Err("child opening mismatch".into());
-        }
-        let zero;
-        let old = if let Some(p) = prior {
-            p.decide(&vk, profile)?;
-            p
-        } else {
-            zero = Self {
-                z: vec![[0; 64]; z.len()],
-                u: vec![[0; 64]; rank],
-            };
-            &zero
-        };
-        let mut tr = Transcript::new(b"spliff/pm60/product-reset/v1....", &vk.vk_digest);
-        tr.absorb_bytes(b"profile", &[profile as u8]);
-        tr.absorb_bytes(b"previous", &previous);
-        tr.absorb_bytes(b"child", &child.joint);
-        tr.absorb_rings(b"left", &old.u);
-        tr.absorb_rings(b"right", &u);
-        let coin = |seed| slots60(&Transcript::draw_quinary_unit(&seed).map(i64::from));
-        let q = coin(tr.squeeze_digest(b"fold"));
-        let mut lo = Vec::new();
-        let mut hi = Vec::new();
-        for (a, b) in old.z.iter().zip(&z) {
-            let v = coefficients(add_product(a, &q, b));
-            let d = v.map(|x| (x + H).div_euclid(2 * H));
-            hi.push(slots60(&d));
-            lo.push(slots60(&from_fn::<_, 64, _>(|i| v[i] - 2 * H * d[i])));
-        }
-        let (t0, t1) = (map(&lo)?, map(&hi)?);
-        for i in 0..rank {
-            let want = add_product(&old.u[i], &q, &u[i]);
-            if (0..64).any(|j| want[j] != add60(t0[i][j], mul60((2 * H) as u64, t1[i][j]))) {
-                return Err("product digit recomposition".into());
-            }
-        }
-        tr.absorb_rings(b"low", &t0);
-        tr.absorb_rings(b"high", &t1);
-        let r = coin(tr.squeeze_digest(b"reset"));
-        let join = |a: &[Ring60], b: &[Ring60]| {
-            a.iter()
-                .zip(b)
-                .map(|(x, y)| add_product(x, &r, y))
-                .collect()
-        };
-        let out = Self {
-            z: join(&lo, &hi),
-            u: join(&t0, &t1),
-        };
-        let norm = out.decide(&vk, profile)?;
-        Ok((out, norm))
     }
 }
 
+/// The prover's end of a chain. It keeps the head and nothing else:
+/// earlier children are not needed and are not proved again.
 pub struct Chain {
     profile: TerminalProfile,
-    children: Vec<Child>,
-    state: Option<(Tip, Reset)>,
+    head: Head,
 }
 
 impl Chain {
     pub fn new(profile: TerminalProfile) -> Result<Self> {
+        Self::resume(profile, Head::GENESIS)
+    }
+
+    /// Continue from a head that the caller has verified.
+    pub fn resume(profile: TerminalProfile, head: Head) -> Result<Self> {
         dimensions(1, profile)?;
-        Ok(Self {
-            profile,
-            children: vec![],
-            state: None,
-        })
+        Ok(Self { profile, head })
     }
 
-    pub fn tip(&self) -> Option<&Tip> {
-        self.state.as_ref().map(|(tip, _)| tip)
+    pub fn head(&self) -> &Head {
+        &self.head
     }
 
-    /// The old state is retained on any failure. Each extension verifies
-    /// the preceding pair and carries forward the same leaf commitments.
-    pub fn advance(&mut self, engine: &dyn FusedTableEngine, child: Child) -> Result<ResetNorm> {
-        let n = self.children.len() + 1;
-        dimensions(n, self.profile)?;
-        let (previous, prior) = if let Some((tip, state)) = &self.state {
-            let key = SplitKey::for_batch(n - 1, self.profile)?;
-            let tags: Vec<_> = self.children.iter().map(|c| c.statement[0]).collect();
-            if state.digest() != tip.reset || !key.verify_tip(&tags, tip) {
-                return Err("invalid product prefix".into());
-            }
-            (tip.id(), Some(state))
-        } else {
-            ([0; 32], None)
-        };
-        let mut children = self.children.clone();
-        children.push(child);
-        let (w, links) = steps(self.profile, n, Some(&children))?;
-        if let Some(tip) = self.tip() {
-            if !links[..n - 1]
-                .iter()
-                .map(|l| l.joint)
-                .eq(tip.receipt.links.iter().copied())
-            {
-                return Err("changed product prefix".into());
-            }
-        }
-        let (state, norm) = Reset::append(prior, &links[n - 1], previous, self.profile)?;
-        let reset = state.digest();
-        let receipt = prove_parts(engine, w, &links, self.profile, Some([previous, reset]))?;
-        self.state = Some((
-            Tip {
-                receipt,
-                previous,
-                reset,
-            },
+    /// Verify the child natively, then prove one extension of the head
+    /// with this child and state input. The head is retained on failure.
+    pub fn advance(
+        &mut self,
+        engine: &dyn FusedTableEngine,
+        child: &Child,
+        input: Digest,
+    ) -> Result<Extension> {
+        let state = wire::combine(self.head.state, input);
+        let ([step, matrix], link) = extend(self.profile, &self.head, Some((child, input)), state)?;
+        let (expected, next) = wire::extension(
+            child_relation().vk_digest(),
+            &self.head,
+            child.statement[0],
+            link,
             state,
-        ));
-        self.children = children;
-        Ok(norm)
+        );
+        if [&step.statement, &matrix.statement] != [&expected[0], &expected[1]] {
+            return Err("extension statement differs from its derivation".into());
+        }
+        let extension = Extension {
+            step_proof: prove_one(engine, step, self.profile)?,
+            matrix_proof: prove_one(engine, matrix, self.profile)?,
+            link,
+            state,
+        };
+        self.head = next;
+        Ok(extension)
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn reset_rejects_changed_image_and_private_opening() -> Result<()> {
-        let _guard = super::super::super::tests::lock();
-        let profile = TerminalProfile::CompactZk;
-        let cpu = spliff_cpu::CpuEngine::new();
-        let children = batch(&cpu, 1, profile)?;
-        let (_, mut links) = steps(profile, 1, Some(&children))?;
-        let mut child = links.pop().unwrap();
-        let (mut state, norm) = Reset::append(None, &child, [0; 32], profile)?;
-        assert!(norm.norm_sq <= norm.bound_sq);
-        let id = state.digest();
-        state.z[0][0] ^= 1;
-        assert!(Reset::append(Some(&state), &child, id, profile).is_err());
-        state.z[0][0] ^= 1;
-        child.image[0] ^= 1;
-        assert!(Reset::append(Some(&state), &child, id, profile).is_err());
-        Ok(())
-    }
-}
+mod tests;

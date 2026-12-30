@@ -73,4 +73,4 @@ function run(name) {
     console.log(base, name, rejected, 'Wasm mutations rejected');
   }
 }
-for (const name of only.length ? only : ['direct','split','prefix1','prefix2','prefix3']) run(name);
+for (const name of only.length ? only : ['direct','split','extension1','extension2','extension3']) run(name);

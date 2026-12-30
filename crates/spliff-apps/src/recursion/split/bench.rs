@@ -15,14 +15,14 @@ fn output() -> Result<PathBuf> {
     Ok(PathBuf::from(std::env::var("SPLIFF_RECURSION_DIR")?))
 }
 
-fn save(
-    name: &str,
-    tags: &[u8],
-    started: Instant,
-    proof: &[u8],
-    split: Option<(&BatchReceipt, Option<&Tip>)>,
-    norm: Option<crate::pq_pickles::ResetNorm>,
-) -> Result<()> {
+// The two proofs of a split case: an ordered batch, or one extension
+// with the head it extends.
+enum Pair<'a> {
+    Batch(&'a BatchReceipt),
+    Extension(&'a Head, &'a Extension),
+}
+
+fn save(name: &str, tags: &[u8], started: Instant, proof: &[u8], split: Option<Pair>) -> Result<()> {
     let ms = started.elapsed().as_secs_f64() * 1e3;
     let dir = output()?.join(name);
     fs::create_dir_all(&dir)?;
@@ -44,10 +44,12 @@ fn save(
             .zip(&p.tables)
             .map(|(t, row)| u64::from(t.num_wires) * row.active_rows)
             .sum::<u64>();
-        let program = match (split.is_some(), i) {
-            (false, _) => key::Program::Direct(SlotProduct::Ntt16),
-            (true, 0) => key::Program::Step,
-            _ => key::Program::Matrix,
+        let program = match (&split, i) {
+            (None, _) => key::Program::Direct(SlotProduct::Ntt16),
+            (Some(Pair::Batch(_)), 0) => key::Program::Step,
+            (Some(Pair::Batch(_)), _) => key::Program::Matrix,
+            (Some(Pair::Extension(..)), 0) => key::Program::ChainStep,
+            (Some(Pair::Extension(..)), _) => key::Program::ChainMatrix,
         };
         let data = program.encode(tags.len(), PROFILE, k.vk_digest)?;
         expanded.push(k.srel.encode().len());
@@ -58,32 +60,38 @@ fn save(
         fs::write(dir.join(format!("{i}.bin")), b)?;
         Ok(())
     };
-    let extra = if let Some((r, tip)) = split {
-        let key = SplitKey::for_batch(tags.len(), PROFILE)?;
-        let ok = match tip {
-            Some(t) => key.verify_tip(tags, t),
-            None => key.verify_batch(tags, r),
-        };
-        assert!(ok, "{name} did not verify");
-        let mut meta = r.links.as_flattened().to_vec();
-        if let Some(t) = tip {
-            meta.extend(t.previous);
-            meta.extend(t.reset);
+    let extra = match &split {
+        Some(Pair::Batch(r)) => {
+            let key = SplitKey::for_batch(tags.len(), PROFILE)?;
+            assert!(key.verify_batch(tags, r), "{name} did not verify");
+            let meta = r.links.as_flattened();
+            fs::write(dir.join("links"), meta)?;
+            emit(0, &key.step, proof)?;
+            emit(1, &key.matrix, &r.acc_proof)?;
+            meta.len()
         }
-        fs::write(dir.join("links"), &meta)?;
-        emit(0, &key.step, proof)?;
-        emit(1, &key.matrix, &r.acc_proof)?;
-        meta.len()
-    } else {
-        let key = VerifierKey::from_srel(relation(tags.len(), PROFILE, SlotProduct::Ntt16)?);
-        emit(0, &key, proof)?;
-        0
+        Some(Pair::Extension(head, e)) => {
+            let key = ChainKey::new(PROFILE)?;
+            assert!(
+                key.verify_extension(head, tags[0], e).is_some(),
+                "{name} did not verify"
+            );
+            let meta = [e.link, e.state, head.step, head.matrix, head.state].concat();
+            fs::write(dir.join("links"), &meta)?;
+            let [step, matrix] = key.into_keys();
+            emit(0, &step, proof)?;
+            emit(1, &matrix, &e.matrix_proof)?;
+            meta.len()
+        }
+        None => {
+            let key = VerifierKey::from_srel(relation(tags.len(), PROFILE, SlotProduct::Ntt16)?);
+            emit(0, &key, proof)?;
+            0
+        }
     };
     let record = json!({
         "name":name, "n":tags.len(), "threads":rayon::current_num_threads(), "prove_ms":ms,
-        "wires":wires, "srel":sizes, "expanded":expanded, "proof":lengths, "extra":extra,
-        "norm":norm.map(|x|x.norm_sq.to_string()), "bound":norm.map(|x|x.bound_sq.to_string()),
-        "max":norm.map(|x|x.max_abs)
+        "wires":wires, "srel":sizes, "expanded":expanded, "proof":lengths, "extra":extra
     });
     eprintln!("{record}");
     fs::write(dir.join("record.json"), record.to_string())?;
@@ -91,7 +99,7 @@ fn save(
 }
 
 #[test]
-#[ignore = "build real direct, split and incremental fixtures for the release benchmark"]
+#[ignore = "build real direct, split and chain extension fixtures for the release benchmark"]
 fn fixtures() -> Result<()> {
     let _guard = super::super::tests::lock();
     let cpu = CpuEngine::new();
@@ -109,33 +117,21 @@ fn fixtures() -> Result<()> {
     )
     .map_err(|e| format!("direct proof failed ({e:?})"))?;
     drop(w);
-    save("direct", &tags[..2], t, &proof, None, None)?;
+    save("direct", &tags[..2], t, &proof, None)?;
     let t = Instant::now();
     let r = prove_batch(&cpu, &children[..2], PROFILE)?;
-    save(
-        "split",
-        &tags[..2],
-        t,
-        &r.step_proof,
-        Some((&r, None)),
-        None,
-    )?;
+    save("split", &tags[..2], t, &r.step_proof, Some(Pair::Batch(&r)))?;
     let mut chain = Chain::new(PROFILE)?;
-    let mut prev = None;
-    for (i, c) in children.into_iter().enumerate() {
+    for (i, c) in children.iter().enumerate() {
+        let head = *chain.head();
         let t = Instant::now();
-        let norm = chain.advance(&cpu, c)?;
-        let tip = chain.tip().unwrap();
-        assert_eq!(tip.previous, prev.unwrap_or([0; 32]));
-        prev = Some(tip.id());
-        assert!(norm.norm_sq <= norm.bound_sq);
+        let e = chain.advance(&cpu, c, [i as u8 + 1; 32])?;
         save(
-            &format!("prefix{}", i + 1),
-            &tags[..=i],
+            &format!("extension{}", i + 1),
+            &tags[i..=i],
             t,
-            &tip.receipt.step_proof,
-            Some((&tip.receipt, Some(tip))),
-            Some(norm),
+            &e.step_proof,
+            Some(Pair::Extension(&head, &e)),
         )?;
     }
     Ok(())
@@ -169,17 +165,23 @@ fn verify_case(dir: &Path) -> Result<()> {
         } else {
             let (d, tail) = meta.as_chunks::<32>();
             assert!(tail.is_empty());
-            let (links, rest) = d.split_at(tags.len());
-            let history = (!rest.is_empty()).then(|| rest.try_into().unwrap());
-            wire::verify_split(
-                [&keys[0], &keys[1]],
-                PROFILE,
-                vk,
-                tags,
-                links,
-                history,
-                [&proofs[0], &proofs[1]],
-            )
+            let keys = [&keys[0], &keys[1]];
+            let proofs = [proofs[0].as_slice(), &proofs[1]];
+            if d.len() == tags.len() {
+                return wire::verify_split(keys, PROFILE, vk, tags, d, proofs);
+            }
+            // One extension: link, state after, then the head it extends.
+            let &[link, state, step, matrix, before] = d else {
+                return false;
+            };
+            let head = Head {
+                step,
+                matrix,
+                state: before,
+            };
+            tags.len() == 1
+                && wire::verify_extension(keys, PROFILE, vk, &head, tags[0], link, state, proofs)
+                    .is_some()
         }
     };
     assert!(verify(&tags, &proofs));
@@ -222,7 +224,7 @@ fn verify_case(dir: &Path) -> Result<()> {
 #[ignore = "run in one pinned CPU process against the saved release fixtures"]
 fn native() -> Result<()> {
     assert_eq!(rayon::current_num_threads(), 1);
-    for name in ["direct", "split", "prefix1", "prefix2", "prefix3"] {
+    for name in ["direct", "split", "extension1", "extension2", "extension3"] {
         verify_case(&output()?.join(name))?;
     }
     Ok(())

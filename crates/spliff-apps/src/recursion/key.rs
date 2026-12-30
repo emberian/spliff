@@ -11,6 +11,9 @@ pub enum Program {
     Direct(SlotProduct),
     Step,
     Matrix,
+    /// The two relations of one chain extension. Their count is one.
+    ChainStep,
+    ChainMatrix,
 }
 
 impl Program {
@@ -26,7 +29,12 @@ impl Program {
             Self::Direct(SlotProduct::Schoolbook) => 1,
             Self::Step => 2,
             Self::Matrix => 3,
+            Self::ChainStep => 4,
+            Self::ChainMatrix => 5,
         };
+        if tag >= 4 && count != 1 {
+            return Err("a chain extension has one child".into());
+        }
         Ok([
             MAGIC.as_slice(),
             &[tag, count as u8, profile as u8],
@@ -56,9 +64,9 @@ pub fn decode(bytes: &[u8]) -> Option<VerifierKey> {
             };
             VerifierKey::from_srel(relation(n, profile, product).ok()?)
         }
-        2 | 3 => {
-            let [step, matrix] = split::SplitKey::for_batch(n, profile).ok()?.into_keys();
-            if tag == 2 {
+        2..=5 => {
+            let [step, matrix] = split_keys(tag, n, profile)?;
+            if tag % 2 == 0 {
                 step
             } else {
                 matrix
@@ -67,6 +75,15 @@ pub fn decode(bytes: &[u8]) -> Option<VerifierKey> {
         _ => return None,
     };
     (&key.vk_digest == digest).then_some(key)
+}
+
+// Both keys of a batch (tags 2, 3) or of a chain extension (tags 4, 5).
+fn split_keys(tag: u8, count: usize, profile: TerminalProfile) -> Option<[VerifierKey; 2]> {
+    match tag {
+        2 | 3 => Some(split::SplitKey::for_batch(count, profile).ok()?.into_keys()),
+        4 | 5 if count == 1 => Some(split::ChainKey::new(profile).ok()?.into_keys()),
+        _ => None,
+    }
 }
 
 /// Load either the direct key or the ordered pair of generated keys.
@@ -78,10 +95,10 @@ pub fn decode_receipt_keys(bytes: &[u8]) -> Option<Vec<VerifierKey>> {
     let (a, b) = bytes.split_at(43);
     let profile = TerminalProfile::from_tag(a[10])?;
     let count = usize::from(a[9]);
-    if !b.starts_with(MAGIC) || a[8] != 2 || b[8] != 3 || a[9..11] != b[9..11] {
+    if !b.starts_with(MAGIC) || a[8] % 2 != 0 || b[8] != a[8] + 1 || a[9..11] != b[9..11] {
         return None;
     }
-    let keys = split::SplitKey::for_batch(count, profile).ok()?.into_keys();
+    let keys = split_keys(a[8], count, profile)?;
     if keys[0].vk_digest != a[11..] || keys[1].vk_digest != b[11..] {
         return None;
     }
@@ -106,6 +123,30 @@ mod tests {
             let old = std::mem::replace(&mut encoded[index], 255);
             assert!(decode(&encoded).is_none());
             encoded[index] = old;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn chain_keys_are_generated_for_one_child() -> Result<()> {
+        let _guard = super::super::tests::lock();
+        let profile = TerminalProfile::CompactZk;
+        let [step, matrix] = split::ChainKey::new(profile)?.into_keys();
+        let a = Program::ChainStep.encode(1, profile, step.vk_digest)?;
+        let b = Program::ChainMatrix.encode(1, profile, matrix.vk_digest)?;
+        assert!(Program::ChainStep.encode(2, profile, step.vk_digest).is_err());
+        assert_eq!(decode(&a).map(|k| k.vk_digest), Some(step.vk_digest));
+        let keys = decode_receipt_keys(&[a.as_slice(), &b].concat()).unwrap();
+        assert_eq!(
+            keys.iter().map(|k| k.vk_digest).collect::<Vec<_>>(),
+            [step.vk_digest, matrix.vk_digest]
+        );
+        assert!(decode_receipt_keys(&[b.as_slice(), &a].concat()).is_none());
+        // A batch program with the digest of a chain relation, and a count of two.
+        for (index, value) in [(8, 2), (9, 2)] {
+            let mut bad = a.clone();
+            bad[index] = value;
+            assert!(decode(&bad).is_none());
         }
         Ok(())
     }

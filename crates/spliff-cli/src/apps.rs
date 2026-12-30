@@ -1,6 +1,6 @@
 //! Application entry points share one engine selection and receipt path.
+mod chain;
 mod co_spliff;
-mod payment_accumulator;
 use spliff_apps::{
     hashes, pq_sigs, recursion, rv64im, solana_slot, zkml_and_contracts, Result, Witness,
 };
@@ -29,9 +29,11 @@ spliff SUITE WORKLOAD [--rows N] [--input PATH] [--fastbool]
              Verify fresh direct product receipts in one folded proof.
              --srel writes a generated product key for spliff verify.
              Large CPU workload even with one child. Defaults to compact.
-  payment-accumulator chain [--steps N] | tree [--leaves K] [--tip FILE]
-             Prove denomination counts and balances. The host verifies children.
-             Defaults to compact, CPU, 8 payments. Use --replay FILE to verify a tip.
+             chain [--steps N] [--profile compact|zero-abort] [--engine E] [--tip FILE]
+             Extend a hash chain by one fresh product receipt and one
+             BLAKE3 state step per extension, two folded proofs each.
+             Defaults to 3 steps on CPU. --tip saves every extension.
+             chain --replay FILE verifies a saved history, all of it.
   hashes     sha256 | blake3 | simon128 | keccak
   pq         slh-dsa-64 | leanxmss-sha256 | leanxmss-blake3 | ml-dsa-44 | lamport-blake3
              SLH-DSA and leanXMSS require --input BATCH.
@@ -287,7 +289,7 @@ fn demo(
                 recursive_witness(backend, 1, profile, recursion::SlotProduct::default())?,
             ),
             "rv64im" => (
-                "RV64IM · Fibonacci guest · 34 retirements",
+                "Fibonacci recurrence · circuit specialized to one RV64IM loop · 34 retirements",
                 rv64im::execute("fibonacci", 34)?,
             ),
             _ => unreachable!(),
@@ -326,8 +328,8 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     } else {
         args.next().ok_or(HELP)?
     };
-    if suite == "payment-accumulator" && matches!(name.as_str(), "chain" | "tree") {
-        return payment_accumulator::run(&name, args);
+    if suite == "recursion" && name == "chain" {
+        return chain::run(args);
     }
     if suite == "rv64im" && name == "verify-rollup" {
         let n = args.next().ok_or(HELP)?.parse()?;
@@ -797,11 +799,12 @@ mod tests {
             ],
             &["recursion", "aggregate", "--rows", "65", "--engine", "cpu"],
             &["recursion", "aggregate", "--input", "."],
-            &["payment-accumulator", "chain", "--steps", "0"],
-            &["payment-accumulator", "chain", "--leaves", "3"],
-            &["payment-accumulator", "tree", "--steps", "2"],
-            &["payment-accumulator", "tree", "--leaves", "0"],
-            &["payment-accumulator", "chain", "--profile", "stat-lhl"],
+            &["recursion", "chain", "--steps", "0"],
+            &["recursion", "chain", "--steps"],
+            &["recursion", "chain", "--rows", "2"],
+            &["recursion", "chain", "--profile", "stat-lhl"],
+            &["recursion", "chain", "--replay", ".", "--tip", "x"],
+            &["recursion", "chain", "--replay", ".", "--engine", "metal"],
             &["hashes", "blake3", "--levels", "1"],
             &["contract", "shielded-transfer", "--profile", "bad"],
             &["contract", "spl", "--rows", "1", "--engine", "auto+cpu"],

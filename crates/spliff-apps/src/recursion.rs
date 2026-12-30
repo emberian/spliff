@@ -581,6 +581,38 @@ fn emit_copies(
     }
 }
 
+// Maximal runs of consecutive wires in one physical row, as (offset, length).
+fn runs(ports: &[(u16, usize, u32)], max: usize) -> Vec<(usize, usize)> {
+    let mut out = vec![];
+    let mut i = 0;
+    while i < ports.len() {
+        let (t0, j0, w0) = ports[i];
+        let mut len = 1;
+        while i + len < ports.len() && len < max && ports[i + len] == (t0, j0, w0 + len as u32) {
+            len += 1;
+        }
+        out.push((i, len));
+        i += len;
+    }
+    out
+}
+
+/// The public row of a lowered relation. Every statement byte is one of
+/// these public wires. Nothing follows them.
+enum Output {
+    /// `[child key, out]`. The chaining value of the first child is pinned
+    /// to zero and each later child continues from its predecessor.
+    Batch,
+    /// `[child key, previous, out, extra..]` for exactly one child, whose
+    /// chaining value is copied from the `previous` public wires. Each
+    /// extra entry publishes 256 logical bits of the circuit.
+    Extension {
+        name: &'static str,
+        previous: [u8; 32],
+        extra: Vec<(Bits, [u8; 32])>,
+    },
+}
+
 fn lower(
     stages: Vec<Stage>,
     assignments: Assignments,
@@ -588,9 +620,26 @@ fn lower(
     iv: Bits,
     out: Bits,
     digest: [u8; 32],
+    output: Output,
 ) -> Result<Witness> {
     let num_children = assignments.count();
-    let mut w = Witness::new("splf60-direct-batch", &[]);
+    let (name, table_name, statement) = match &output {
+        Output::Batch => ("splf60-direct-batch", "batch-output", [vk, digest].concat()),
+        Output::Extension {
+            name,
+            previous,
+            extra,
+        } => {
+            assert_eq!(num_children, 1, "an extension verifies one child");
+            let mut s = [vk, *previous, digest].concat();
+            for (bits, value) in extra {
+                assert_eq!(bits.len(), 256);
+                s.extend(value);
+            }
+            (*name, "chain-output", s)
+        }
+    };
+    let mut w = Witness::new(name, &[]);
     // Preserve table order and numbering even when workers finish out of order.
     let stages: Vec<_> = stages.into_iter().filter(|s| !s.calls.is_empty()).collect();
     let build = |(i, stage): (usize, Stage)| stage.build(i as u16, &assignments);
@@ -610,13 +659,12 @@ fn lower(
         emitted.push(stage);
     }
     let stage_counts: Vec<usize> = emitted.iter().map(|s| s.count).collect();
-    let mut t = table("batch-output", 0);
-    t.public_ties = 512;
-    t.num_wires += 512;
+    let mut t = table(table_name, 0);
+    t.public_ties = 8 * statement.len() as u32;
+    t.num_wires += t.public_ties;
     for (j, v) in bytes(&vk).into_iter().enumerate() {
         linear(&mut t, [(2 + j as u32, 1), (v, -1)]);
     }
-    let statement = [vk, digest].concat();
     let out_id = w.output_table(t, 1, Some(statement.clone()), 1, |_, _| {});
 
     let mut bindings = Vec::new();
@@ -663,31 +711,23 @@ fn lower(
         }
     }
 
-    // Pin initial child IV = 0.
-    let iv_ports: Vec<(u16, usize, u32)> = iv
-        .iter()
-        .map(|&id| canonical[id as usize].unwrap())
-        .collect();
-    let out_ports: Vec<(u16, usize, u32)> = out
-        .iter()
-        .map(|&id| canonical[id as usize].unwrap())
-        .collect();
-    {
-        let mut i = 0;
-        while i < iv_ports.len() {
-            let (t0, j0, w0) = iv_ports[i];
-            let mut len = 1usize;
-            while i + len < iv_ports.len() && len < 64 {
-                let (tn, jn, wn) = iv_ports[i + len];
-                if tn == t0 && jn == j0 && wn == w0 + len as u32 {
-                    len += 1;
-                } else {
-                    break;
-                }
+    let port = |id: &u32| canonical[*id as usize].expect("a public value is used by no stage");
+    let iv_ports: Vec<(u16, usize, u32)> = iv.iter().map(port).collect();
+    let out_ports: Vec<(u16, usize, u32)> = out.iter().map(port).collect();
+    // The 256 public wires that follow the child key and `n` earlier digests.
+    let public = |n: usize, i: usize| Port(out_id, 0, (258 + 256 * n + i) as u32);
+    // Values copied to public wires: (physical bits, digest index, child).
+    let mut ties = vec![];
+    match &output {
+        Output::Batch => {
+            // Pin initial child IV = 0.
+            for (i, len) in runs(&iv_ports, 64) {
+                let (t0, j0, w0) = iv_ports[i];
+                bindings.push(WireLink::Pin(Port(t0, j0 as u32, w0), len as u8, 0));
             }
-            bindings.push(WireLink::Pin(Port(t0, j0 as u32, w0), len as u8, 0));
-            i += len;
         }
+        // The chaining value of the only child is the `previous` public input.
+        Output::Extension { .. } => ties.push((iv_ports.clone(), 0, 0)),
     }
     // Chain out[child c] -> iv[child c + 1].
     for c in 0..num_children.saturating_sub(1) {
@@ -719,27 +759,22 @@ fn lower(
             i += len;
         }
     }
-    // Tie final child output digest to batch-output public wires 258..514.
-    {
-        let last = num_children - 1;
-        let mut i = 0;
-        while i < out_ports.len() {
-            let (to, jo, wo) = out_ports[i];
-            let mut len = 1usize;
-            while i + len < out_ports.len() && len < usize::from(u16::MAX) {
-                let (ton, jon, won) = out_ports[i + len];
-                if ton == to && jon == jo && won == wo + len as u32 {
-                    len += 1;
-                } else {
-                    break;
-                }
-            }
+    // The final child output digest follows the child key (batch) or
+    // the previous value (extension).
+    ties.push((out_ports, ties.len(), num_children - 1));
+    if let Output::Extension { extra, .. } = &output {
+        for (n, (bits, _)) in extra.iter().enumerate() {
+            ties.push((bits.iter().map(port).collect(), 2 + n, 0));
+        }
+    }
+    for (ports, n, child) in ties {
+        for (i, len) in runs(&ports, usize::from(u16::MAX)) {
+            let (t0, j0, w0) = ports[i];
             bindings.push(WireLink::Copy(
-                Port(to, (last * stage_counts[to as usize] + jo) as u32, wo),
-                Port(out_id, 0, 258 + i as u32),
+                Port(t0, (child * stage_counts[t0 as usize] + j0) as u32, w0),
+                public(n, i),
                 len as u16,
             ));
-            i += len;
         }
     }
 
@@ -1180,6 +1215,12 @@ impl Arithmetic {
 const ROUNDS: usize = 3;
 const PADS: usize = ROUNDS + 1;
 const MASKS: usize = 12;
+// Response rings of a direct child: the witness ring, then the bank of
+// tie masks, sumcheck pads and Gaussian rings. `tie_image` and
+// `linear_rows` index the bank through MASKS and PADS.
+fn columns(profile: TerminalProfile) -> usize {
+    1 + spliff_verify::sumcheck::bank_width(profile, ROUNDS, false)
+}
 struct Projection {
     data: Vec<Bits>,
     pads: Vec<Bits>,
@@ -1942,14 +1983,17 @@ pub fn child_relation() -> SrelBundle {
     s
 }
 
-/// Generate independently randomized SPLF60 leaf receipts in tag order.
-pub fn batch(
+/// One freshly randomized SPLF60 leaf receipt. Its statement byte is
+/// `2 * context + 1` for a seven-bit context.
+pub fn leaf(
     engine: &dyn FusedTableEngine,
-    count: usize,
+    context: u8,
     profile: TerminalProfile,
-) -> Result<Vec<Child>> {
-    dimensions(count, profile)?;
-    let s = child_relation();
+) -> Result<Child> {
+    dimensions(1, profile)?;
+    if context > 127 {
+        return Err("a leaf context has seven bits".into());
+    }
     let source = Inputs {
         rows: 1,
         width: 1,
@@ -1961,20 +2005,28 @@ pub fn batch(
         period: 1,
         width: 1,
     };
+    let statement = [2 * context + 1];
+    let proof = try_prove_relation_with_profile(
+        engine,
+        &child_relation(),
+        &statement,
+        &[&input],
+        PrivacyMode::ZkConstantTime,
+        profile,
+    )
+    .map_err(|e| format!("child {context} failed: {e:?}"))?;
+    Ok(Child { statement, proof })
+}
+
+/// Generate independently randomized SPLF60 leaf receipts in tag order.
+pub fn batch(
+    engine: &dyn FusedTableEngine,
+    count: usize,
+    profile: TerminalProfile,
+) -> Result<Vec<Child>> {
+    dimensions(count, profile)?;
     (0..count)
-        .map(|i| {
-            let statement = [(2 * i + 1) as u8];
-            let proof = try_prove_relation_with_profile(
-                engine,
-                &s,
-                &statement,
-                &[&input],
-                PrivacyMode::ZkConstantTime,
-                profile,
-            )
-            .map_err(|e| format!("child {i} failed: {e:?}"))?;
-            Ok(Child { statement, proof })
-        })
+        .map(|i| leaf(engine, i as u8, profile))
         .collect()
 }
 
@@ -2004,7 +2056,7 @@ fn graph(
 ) -> Result<(Bits, Bits)> {
     let profile = p.profile;
     let rank = profile.rank();
-    let cols = profile.secret_rings() + PADS + 1;
+    let cols = columns(profile);
     let k = profile.rice(1);
     let h = Hashes::new(g, t);
     let f = Arithmetic::new(g);
@@ -2075,7 +2127,7 @@ fn graph(
     let image = lattice(g, profile, key, &z, &err);
     let batch = match step {
         Some(s) => {
-            let joint = s.finish(g, &h, p, &z, &err, &image);
+            let joint = s.finish(g, &h, p, &z, &err);
             h.short_hash(g, &[initial.clone(), joint].concat())
         }
         None => h.short_hash(g, &[initial.clone(), statement].concat()),
@@ -2135,13 +2187,14 @@ pub fn relation(n: usize, profile: TerminalProfile, product: SlotProduct) -> Res
         iv,
         out,
         [0; 32],
+        Output::Batch,
     )?
     .srel)
 }
 
 fn empty_child(profile: TerminalProfile) -> Result<(Vec<Ring60>, SpliffProof)> {
     let vk = child_relation().vk_digest();
-    let width = 1 + profile.secret_rings() + PADS;
+    let width = columns(profile);
     let key = terminal::expand(&vk, width);
     let mut rice_response = vec![0; 32 + profile.rank() * 8 + 2];
     rice_response
@@ -2181,7 +2234,7 @@ pub fn aggregate_proofs(
 
 fn compile(children: &[Child], profile: TerminalProfile, product: SlotProduct) -> Result<Witness> {
     let vk = child_relation().vk_digest();
-    let key = terminal::expand(&vk, 1 + profile.secret_rings() + PADS);
+    let key = terminal::expand(&vk, columns(profile));
     let t = hash_table()?;
     let mut stages = vec![];
     let mut iv = vec![];
@@ -2207,7 +2260,15 @@ fn compile(children: &[Child], profile: TerminalProfile, product: SlotProduct) -
             .as_bytes();
         values.push(g.values);
     }
-    lower(stages, Assignments::Private(values), vk, iv, out, prev)
+    lower(
+        stages,
+        Assignments::Private(values),
+        vk,
+        iv,
+        out,
+        prev,
+        Output::Batch,
+    )
 }
 
 #[cfg(test)]
@@ -2562,7 +2623,7 @@ mod tests {
         let p = SpliffProof::from_bytes(&children[0].proof).unwrap();
         let k = profile.rice(1);
         let (hint, rice) = codec::split_hint(&p.rice_response[32..], profile.rank()).unwrap();
-        let count = (1 + PADS + profile.secret_rings()) * 64;
+        let count = columns(profile) * 64;
         let z = codec::rice_unpack(rice, count, k, 12 << k, u128::MAX).unwrap();
         for change in [
             "digest", "label", "root", "tie", "response", "norm", "infinity", "lift", "operator",

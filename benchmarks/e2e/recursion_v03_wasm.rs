@@ -5,7 +5,7 @@ mod wire;
 use spliff_apps::recursion::key;
 use spliff_verify::{TerminalProfile, VerifierKey};
 use std::cell::RefCell;
-use wire::Digest;
+use wire::Head;
 
 thread_local! {
     static INPUT:RefCell<Vec<u8>>=const {RefCell::new(Vec::new())};
@@ -51,24 +51,21 @@ fn check(keys: &[VerifierKey], b: &[u8], n: usize, extra: usize, first: usize) -
             if !tail.is_empty() {
                 return None;
             }
-            let (links, ctx) = digests.split_at_checked(n)?;
-            let history: Option<[Digest; 2]> = if ctx.is_empty() {
-                None
-            } else {
-                Some(ctx.try_into().ok()?)
-            };
-            if n == 1 && history.is_some_and(|h| h[0] != [0; 32]) {
-                return None;
+            if digests.len() == n {
+                let proofs = [step, matrix];
+                return Some(wire::verify_split([a, c], profile, *vk, tags, digests, proofs));
             }
-            Some(wire::verify_split(
-                [a, c],
-                profile,
-                *vk,
-                tags,
-                links,
-                history,
-                [step, matrix],
-            ))
+            // One extension: link, state after, then the head it extends.
+            let (&[link, state, step_chain, matrix_chain, before], &[tag]) = (digests, tags) else {
+                return None;
+            };
+            let head = Head {
+                step: step_chain,
+                matrix: matrix_chain,
+                state: before,
+            };
+            let proofs = [step, matrix];
+            Some(wire::verify_extension([a, c], profile, *vk, &head, tag, link, state, proofs).is_some())
         }
         _ => None,
     }
