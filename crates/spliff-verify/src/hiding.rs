@@ -7,6 +7,8 @@
 use alloc::vec::Vec;
 use spliff_core::{Transcript, E4};
 
+pub mod masks;
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Aff {
     pub c: E4,
