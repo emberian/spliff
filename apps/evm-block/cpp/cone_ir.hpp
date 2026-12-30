@@ -268,6 +268,16 @@ struct ConeTable {
         u32 nextOp = 0;
         auto ensureWire = [&](u32 id) {
             while (base + nextOp <= id && nextOp < ops.size()) {
+                // The timed path consumes only parity. Signed affine
+                // combinations reduce to XOR on the low bit.
+                if (!checkCone) {
+                    u64 mask = 0;
+                    for (const auto &term : ops[nextOp])
+                        if (term.scale & 1) mask ^= b0[term.src];
+                    b0[base + nextOp] = mask;
+                    ++nextOp;
+                    continue;
+                }
                 u64 s0 = 0, s1 = 0, s2 = 0, s3 = 0;
                 for (const auto &t : ops[nextOp]) {
                     u32 src = t.src;
@@ -576,11 +586,17 @@ struct TableRowBuffer {
     u32 hintWords64 = 0;
     vector<u64> rows;
     size_t numRows = 0;
+    // Sparse tables keep a 64-row write buffer. Each completed pack stores
+    // one mask per 64 words and the nonzero words in their original order.
+    vector<vector<u64>> packedRows;
+    bool sparse = false;
 
     void init(u32 hCnt) {
         hintCount = hCnt;
         hintWords64 = (hCnt + 63) / 64;
         rows.clear();
+        packedRows.clear();
+        sparse = false;
         numRows = 0;
     }
     // Allocate once and give each chunk disjoint complete rows. Report
@@ -590,20 +606,68 @@ struct TableRowBuffer {
         rows.assign(count * hintWords64, 0);
         constexpr size_t chunk = 512;
         const int tasks = int((count + chunk - 1) / chunk);
-        vector<std::exception_ptr> errors(tasks);
-        par(tasks, [&](int tid) {
-            try {
-                const size_t start = size_t(tid) * chunk;
-                for (size_t i = start; i < std::min(count, start + chunk); ++i)
-                    fn(i, rows.data() + i * hintWords64);
-            } catch (...) {
-                errors[tid] = std::current_exception();
+        parChecked(tasks, [&](int tid) {
+            const size_t start = size_t(tid) * chunk;
+            for (size_t i = start; i < std::min(count, start + chunk); ++i)
+                fn(i, rows.data() + i * hintWords64);
+        });
+    }
+    void useSparsePacks(size_t expectedRows) {
+        require(numRows == 0, "sparse table must start empty");
+        sparse = true;
+        packedRows.reserve((expectedRows + 63)/64);
+        rows.reserve(64 * hintWords64);
+    }
+
+    static vector<u64> compressPack(const vector<u64> &src) {
+        size_t words = src.size(), live = 0;
+        for (u64 x : src) live += x != 0;
+        vector<u64> dst(words/64 + live);
+        size_t next = words/64;
+        for (size_t i = 0; i < words; ++i)
+            if (src[i]) {
+                dst[i/64] |= u64(1) << (i%64);
+                dst[next++] = src[i];
+            }
+        return dst;
+    }
+
+    template<class Fn> void fillSparseRows(size_t count, Fn fn) {
+        useSparsePacks(count);
+        numRows = count;
+        packedRows.resize(count/64);
+        parChecked(int((count+511)/512), [&](int tid) {
+            vector<u64> pack;
+            size_t first = size_t(tid)*512;
+            for (size_t base = first; base < std::min(count,first+512); base += 64) {
+                size_t n = std::min(size_t(64), count-base);
+                pack.assign(n*hintWords64, 0);
+                for (size_t i = 0; i < n; ++i)
+                    fn(base+i, pack.data()+i*hintWords64);
+                if (n == 64) packedRows[base/64] = compressPack(pack);
+                else rows = std::move(pack);
             }
         });
-        for (const auto &err : errors)
-            if (err) std::rethrow_exception(err);
     }
+
+    // Return up to 64 complete rows, including a possibly partial last pack.
+    const u64 *readPack(size_t pack, vector<u64> &scratch) const {
+        if (!sparse) return rows.data() + pack * 64 * hintWords64;
+        if (pack == packedRows.size()) return rows.data();
+        const auto &src = packedRows.at(pack);
+        scratch.assign(size_t(hintWords64)*64, 0);
+        size_t next = hintWords64;
+        for (u32 group = 0; group < hintWords64; ++group)
+            for (u64 m = src[group]; m; m &= m-1)
+                scratch[64*group + std::countr_zero(m)] = src[next++];
+        return scratch.data();
+    }
+
     u64 *appendRow() {
+        if (sparse && rows.size() == 64 * hintWords64) {
+            packedRows.push_back(compressPack(rows));
+            rows.clear();
+        }
         size_t old = rows.size();
         rows.resize(old + hintWords64, 0ULL);
         numRows++;

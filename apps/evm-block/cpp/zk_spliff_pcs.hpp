@@ -20,10 +20,10 @@ namespace zkevm {
 static_assert(spliff::P_B4[0] == 2147483137u && spliff::P_B4[1] == 2147478017u);
 
 constexpr u64 PROOF_MAGIC = 0x3256454b5a4b534fULL; // "OSKZKEV2"
-constexpr u8 PROOF_VERSION = 3;
+constexpr u8 PROOF_VERSION = 4;
 // Fiat-Shamir domain of the main transcript. The prover, the verifier and the
 // forgery shells must agree on it, so each of them names this constant.
-constexpr const char *TRANSCRIPT_DOMAIN = "osaka/zk_spliff_protocol/v3";
+constexpr const char *TRANSCRIPT_DOMAIN = "osaka/zk_spliff_protocol/v4";
 
 // Cubic univariate round polynomial g(X) = c0 + c1*X + c2*X^2 + c3*X^3 over Fp3.
 // Wire elides c1 (reconstructed via c1 = claim - 2*c0 - c2 - c3 since g(0) + g(1) == claim).
@@ -393,11 +393,29 @@ struct StreamKey36 {
         seed = h.digest();
     }
 
+    static constexpr int CHUNK = 2048;
+
+    // Independent key for each chunk. Within a chunk, local ring, matrix
+    // row and rejection-sampling counter occupy disjoint counter bits.
     inline void expand_poly(int row, int r, u64 *out64) const {
-        AesCtr128 aes(seed);
+        struct Cache {
+            Digest base{};
+            int chunk = -1;
+            AesCtr128 aes{base};
+        };
+        thread_local Cache cache;
+        if (cache.chunk != r / CHUNK || cache.base != seed) {
+            cache.base = seed;
+            cache.chunk = r / CHUNK;
+            Hash h("osaka/r36/chunk/v4");
+            h.put(seed);
+            h.put(u64(cache.chunk));
+            cache.aes = AesCtr128(h.digest());
+        }
+        const auto &aes = cache.aes;
         u64 dom = (u64(row) << 32) | 0x4f534b36ULL;
         int filled = 0;
-        for (u64 ctr = u64(r) * 28ULL; filled < 64; ctr += 4) {
+        for (u64 ctr = u64(r % CHUNK) << 32; filled < 64; ctr += 4) {
             uint8x16_t b0, b1, b2, b3;
             aes.blocks4(ctr, dom, b0, b1, b2, b3);
             alignas(16) u64 w[8];
@@ -413,32 +431,29 @@ struct StreamKey36 {
         }
     }
 
-    // Commits `mCols` columns of `rCol` rings (`rCol <= 8192`) in slot space using ONE pre-expanded
-    // `aSlots[rCol * kb * 8]` table + lazy u128 accumulation (zero modular reduction inside inner loop!).
+    // Pre-expand the shared matrix for wide batches. Single-column roots
+    // stream their key, including roots spanning many chunks.
     template <class TIn>
     void commit_cols_fast_slots(const TIn *w, size_t wLen, int mCols, int rCol, int kb,
                                 vector<u64> &tOut) const {
         const auto &ring = ring36();
         tOut.assign(size_t(mCols) * kb * 64, 0ULL);
 
-        // Pre-expand `aSlots[r * kb * 8 + k * 8 + s]` once across all columns.
-        vector<K0_36> aSlots(size_t(rCol) * kb * 8);
-        par(std::min(12, std::max(1, rCol / 32)), [&](int tid) {
-            int nt = std::min(12, std::max(1, rCol / 32));
-            int r0 = (rCol * tid) / nt, r1 = (rCol * (tid + 1)) / nt;
-            u64 raw64[64];
-            for (int r = r0; r < r1; r++) {
-                for (int k = 0; k < kb; k++) {
-                    expand_poly(k, r, raw64);
-                    for (int s = 0; s < 8; s++)
-                        std::copy_n(raw64 + s * 8, 8, aSlots[(size_t(r) * kb + k) * 8 + s].c.data());
-                }
-            }
-        });
-
-        // Parallelize across columns when `mCols >= 12` (zero atomic reduction needed!),
-        // or across ring chunks when `mCols < 12`!
         if (mCols >= 12) {
+            vector<K0_36> aSlots(size_t(rCol) * kb * 8);
+            par(std::min(12, std::max(1, rCol / 32)), [&](int tid) {
+                int nt = std::min(12, std::max(1, rCol / 32));
+                int r0 = (rCol * tid) / nt, r1 = (rCol * (tid + 1)) / nt;
+                u64 raw64[64];
+                for (int r = r0; r < r1; r++) {
+                    for (int k = 0; k < kb; k++) {
+                        expand_poly(k, r, raw64);
+                        for (int s = 0; s < 8; s++)
+                            std::copy_n(raw64 + s * 8, 8, aSlots[(size_t(r) * kb + k) * 8 + s].c.data());
+                    }
+                }
+            });
+
             int nt = std::min(12, mCols);
             par(nt, [&](int tid) {
                 int c0 = (mCols * tid) / nt, c1 = (mCols * (tid + 1)) / nt;
@@ -491,7 +506,6 @@ struct StreamKey36 {
                             dst[s * 8 + 7] = q36_reduce(accLo[k * 8 + s][7]);
                         }
                     }
-                    // Guard: if rCol > 4096, reduce periodically — check rCol <= 8192 (8192 * 8 * 2^72 < 2^88 << 2^128, 100% safe!)
                 }
             });
         } else {
@@ -503,8 +517,13 @@ struct StreamKey36 {
                     return;
                 vector<K0_36> acc(size_t(mCols) * kb * 8, K0_36::zero());
                 u64 raw64[64];
+                vector<K0_36> ar(size_t(kb) * 8);
                 for (int r = r0; r < r1; r++) {
-                    const K0_36 *ar = &aSlots[size_t(r) * kb * 8];
+                    for (int k = 0; k < kb; ++k) {
+                        expand_poly(k, r, raw64);
+                        for (int s = 0; s < 8; ++s)
+                            std::copy_n(raw64 + s*8, 8, ar[k*8+s].c.data());
+                    }
                     for (int col = 0; col < mCols; col++) {
                         size_t base = (size_t(col) * rCol + r) * 64;
                         for (int j = 0; j < 64; j++) {
@@ -1116,41 +1135,53 @@ struct PlanarStepInputLayout {
     }
 };
 
-// Dedicated `u_libra` Bank (committed BEFORE `seed_J`, carried intact across Hops 1..N & Leaf):
-//   - `0 .. 54`    (`55` rings):  Libra1 (`bpDepth <= 28` x 4 Fp3 x 6 limbs = 672 limbs)
-//   - `55 .. 99`   (`45` rings):  Libra2 (`leafDepth <= 32` x 3 Fp3 x 6 limbs = 576 limbs)
-//   - `100 .. 483` (`384` rings): 8 outer hops x 48 rings (64 K0_36 slots = 32 vars * (c1, c2))
-//   - `484 .. 489` (`6` rings):   6 LHL blinding rings
+// Both field sumchecks use cubic masks. Each coefficient needs six
+// 31-bit limbs, stored in groups of 64 with five balanced planes.
 struct PlanarOsakaLibraLayout {
     static constexpr int MAX_BP_VARS = 28;
     static constexpr int MAX_LF_VARS = 32;
     static constexpr int MAX_OUTER_STEPS = 8;
     static constexpr int MAX_K0_VARS = 32;
-    static constexpr int R_LIBRA1 = 11 * 5;              // 55 rings
-    static constexpr int OFF_LIBRA2 = R_LIBRA1;          // 55
-    static constexpr int R_LIBRA2 = 9 * 5;               // 45 rings
-    static constexpr int OFF_K0 = OFF_LIBRA2 + R_LIBRA2; // 100
-    static constexpr int R_K0_PER_STEP = 8 * 6;          // 48 rings/step
-    static constexpr int R_K0_ALL = MAX_OUTER_STEPS * R_K0_PER_STEP; // 384 rings
-    static constexpr int OFF_BLIND = OFF_K0 + R_K0_ALL;  // 484
+    static constexpr int R_LIBRA1 = ((MAX_BP_VARS * 4 * 6 + 63) / 64) * 5;
+    static constexpr int OFF_LIBRA2 = R_LIBRA1;
+    static constexpr int R_LIBRA2 = ((MAX_LF_VARS * 4 * 6 + 63) / 64) * 5;
+    static constexpr int OFF_K0 = OFF_LIBRA2 + R_LIBRA2;
+    static constexpr int R_K0_PER_STEP = 8 * 6;
+    static constexpr int R_K0_ALL = MAX_OUTER_STEPS * R_K0_PER_STEP;
+    static constexpr int OFF_BLIND = OFF_K0 + R_K0_ALL;
     static constexpr int R_BLIND = 6;
-    static constexpr int U_LIBRA_RINGS = OFF_BLIND + R_BLIND; // 490 rings (`kb = 8` -> 2,304 B)
+    static constexpr int U_LIBRA_RINGS = OFF_BLIND + R_BLIND;
 };
 
-// Post-Hop-0 Exact Integer Quotient Bank `u_quo` (committed AFTER `u_pre0_root` freezes `Z`
-// and AFTER `v4Coords` is squeezed, carried alongside `u_libra` across Hops 1..6 & Leaf!):
-// The lifted V8 and evaluation-row dot products have two 61-bit factors.
-// After division by p, allow 61 bits for the coefficient, 15 for the fold,
-// 33 for the number of rows across all fold columns, and two for summation
-// over three coordinates. 18 balanced base-85 planes hold over 114 bits.
+// Segmented radix-64 witnesses are bound at Hop 0. Only the masking
+// rings need to travel unchanged through the later hops.
 struct PlanarQuoBankLayout {
     static constexpr int NUM_V4_SAMPLES = 8;
     static constexpr int NUM_P61_QUOS   = 30;
     static constexpr int NUM_QUO_SCALARS = NUM_V4_SAMPLES + NUM_P61_QUOS; // 38 quotients
-    static constexpr int R_QUO_DATA  = 18;
+    static constexpr int SEGMENT_DIGITS = 2000000;
+    static constexpr int SEGMENT_AUX = 66;
     static constexpr int R_QUO_BLIND = 6; // 4 hiding rings + two OTP rings
-    static constexpr int U_QUO_RINGS = R_QUO_DATA + R_QUO_BLIND; // 24 rings (`kb = 6` -> 1,728 B)
-    static constexpr int EXTRA_CARRY_RINGS = PlanarOsakaLibraLayout::U_LIBRA_RINGS + U_QUO_RINGS; // 514 rings
+    static constexpr int U_QUO_RINGS = R_QUO_BLIND;
+    static constexpr int EXTRA_CARRY_RINGS = PlanarOsakaLibraLayout::U_LIBRA_RINGS + U_QUO_RINGS;
+};
+
+// The bound in ZkEvm.osaka_table_height_iff applies to one Gram
+// identity. Every epoch begins on a block boundary, including the tail.
+struct GramEpoch {
+    static constexpr int LOG_ROWS = 21;
+    static constexpr int ROWS = 1 << LOG_ROWS;
+    static constexpr int BLOCKS = ROWS / H_BLK;
+    static constexpr int UPPER = K_COLS * (K_COLS + 1) / 2;
+    static constexpr int PLANES = 4;
+    static constexpr int RINGS = ((UPPER + 63) / 64) * PLANES;
+    static constexpr u64 MAX_HEIGHT = (PRIME_P - 1) /
+        (2ULL * (16 * 16 + 1) * K_COLS * K_COLS * 127 * 127);
+    static_assert(BLOCKS == 32 && BLOCKS * H_BLK == ROWS);
+    static_assert(MAX_HEIGHT == 4244037 && 2 * ROWS <= MAX_HEIGHT);
+    static_assert(ROWS <= (85 * 85 * 85 * 85 - 1) / 2);
+
+    static constexpr int count(size_t rows) { return int((rows + ROWS - 1) / ROWS); }
 };
 
 // Deterministic 2-Tier `u_1` / `u_2` + Block-Aligned `Z` Hop-0 Layout:
@@ -1161,7 +1192,26 @@ struct PlanarOsakaHop0Layout {
     array<int, OsakaVk::NUM_TABLES> nBlks{};
     array<int, OsakaVk::NUM_TABLES> blkOff{};
     int totalBlocks = 0;
+    array<int, OsakaVk::NUM_TABLES> nEpochs{}, epochOff{};
+    int totalEpochs = 0;
 
+    int gramRing(int t, int epoch) const {
+        return off_g_ring + (epochOff[t] + epoch) * GramEpoch::RINGS;
+    }
+
+    // One hidden R36 image of the entire B4 commitment per block.
+    // After the ordered root has been absorbed, open a short linear
+    // combination of the *digits*, retaining every block image in aux.
+    static constexpr int U1_DATA = K_COLS * (B4_CW / 64) * 5;
+    static constexpr int U1_RINGS = U1_DATA + 8;
+    static constexpr int U1_RANK = 8;
+    static constexpr int RF_PLANES = 9;
+    array<int, OsakaVk::NUM_TABLES> u1Offset{}, u1Planes{};
+
+    int u1Ring(int t, int ring, int plane) const {
+        return u1Offset[t] + ring * u1Planes[t] + plane;
+    }
+    int u1Tag(int block, int k) const { return (block * U1_RANK + k) * 6; }
     int r_u1_c = 0;
     int m_u1_cols = 0;
     int u1_root_in_rings = 0;
@@ -1185,30 +1235,43 @@ struct PlanarOsakaHop0Layout {
     int r_aux_tot = 0;
     int m_aux_cols = 0;
 
+    int carryBegin = 0, carryCols = 0, segments = 0;
     int m0_total_cols = 0;
 
+    size_t carryRing() const { return size_t(carryBegin) * H0_R_COL; }
+    int carryRings() const { return carryCols * H0_R_COL; }
+
     void init(const OsakaVk &vk, const array<u8, OsakaVk::NUM_TABLES> &log2Lanes) {
-        totalBlocks = 0;
+        totalBlocks = totalEpochs = 0;
         for (int t = 0; t < OsakaVk::NUM_TABLES; t++) {
             blkOff[t] = totalBlocks;
             size_t mRows = size_t(vk.tables[t].n) << int(log2Lanes[t]);
             nBlks[t] = int((mRows + H_BLK - 1) / H_BLK);
             require(nBlks[t] >= 1, "table must have >= 1 block");
             totalBlocks += nBlks[t];
+            epochOff[t] = totalEpochs;
+            nEpochs[t] = GramEpoch::count(mRows);
+            totalEpochs += nEpochs[t];
         }
 
-        const int cw64 = B4_CW / 64;
-        r_u1_c = OsakaVk::NUM_TABLES * K_COLS * cw64 * 5;
+        r_u1_c = 0;
+        for (int t = 0; t < OsakaVk::NUM_TABLES; ++t) {
+            u1Offset[t] = r_u1_c;
+            i64 maxDigit = nBlks[t] == 1 ? 42 : 42LL * 32767 * nBlks[t];
+            int planes = 1;
+            for (i64 range = 42; range < maxDigit; range = range * 85 + 42) ++planes;
+            require(planes <= 6, "block digit fold width");
+            u1Planes[t] = planes;
+            r_u1_c += planes * U1_RINGS;
+        }
         m_u1_cols = (r_u1_c + H0_DPC - 1) / H0_DPC;
-        u1_root_in_rings = m_u1_cols * 8 * 6 + 6;
+        u1_root_in_rings = u1Tag(totalBlocks, 0) + 6;
 
         u2_col_begin = m_u1_cols;
         off_y_ring = 0;
         r_u2_y = OsakaVk::NUM_TABLES * K_COLS * (BIN1_ROWS / 64) * 5;
         off_g_ring = r_u2_y;
-        const int gUpper = K_COLS * (K_COLS + 1) / 2;
-        const int gBlocks64PerTbl = (gUpper + 63) / 64;
-        r_u2_g = OsakaVk::NUM_TABLES * gBlocks64PerTbl * 5;
+        r_u2_g = totalEpochs * GramEpoch::RINGS;
         off_ye_ring = off_g_ring + r_u2_g;
         const int yeLimbs = OsakaVk::NUM_TABLES * K_COLS * 6;
         r_u2_ye = ((yeLimbs + 63) / 64) * 5;
@@ -1222,13 +1285,20 @@ struct PlanarOsakaHop0Layout {
 
         aux_col_begin = z_col_begin + m_z_cols;
         off_rfold_ring = 0;
-        r_rfold = OsakaVk::NUM_TABLES * T_FOLD * (B4_BLIND_RINGS * 4) * 6;
+        r_rfold = OsakaVk::NUM_TABLES * T_FOLD * (B4_BLIND_RINGS * 4) * RF_PLANES;
         off_tu1_ring = r_rfold;
         off_tu2_ring = off_tu1_ring + u1_root_in_rings;
         r_aux_tot = off_tu2_ring + u2_root_in_rings;
         m_aux_cols = (r_aux_tot + H0_DPC - 1) / H0_DPC;
 
-        m0_total_cols = aux_col_begin + m_aux_cols;
+        carryBegin = aux_col_begin + m_aux_cols;
+        // At most one coefficient per input digit per scalar equation.
+        using Bank = PlanarQuoBankLayout;
+        size_t terms = (size_t(carryBegin) * H0_DPC + PlanarOsakaLibraLayout::OFF_K0) * 64;
+        segments = int(terms / Bank::SEGMENT_DIGITS) + 1;
+        size_t aux = size_t(segments) * Bank::NUM_QUO_SCALARS * Bank::SEGMENT_AUX;
+        carryCols = int((aux + 64*8 + H0_DPC*64-1) / (H0_DPC*64));
+        m0_total_cols = carryBegin + carryCols;
     }
 };
 
@@ -1277,6 +1347,7 @@ struct OuterPublicKeys {
     StreamKey36 col_u2{"osaka/col_u2/v2", 14};
     StreamKey36 root_u2{"osaka/root_u2/v2", 15};
     StreamKey36 root_uquo{"osaka/root_uquo/v2", 16};
+    StreamKey36 root_carry{"osaka/root_carry/v4", 18};
     StreamKey36 root_pre0{"osaka/root_pre0/v2", 17};
     vector<StreamKey36> hop_keys;
     vector<StreamKey36> hop_roots;
@@ -1310,11 +1381,11 @@ struct OsakaZkProof {
     array<u64, 6 * 64> u2_post_j{};
 
     Fp3 leafMaskedClaim{};
-    vector<QuadRound> leafRounds;
+    vector<CubicRound> leafRounds;
     array<Fp3, OsakaVk::NUM_TABLES * 2 + 1> leafEndValues{};
 
     array<u64, 6 * 64> u_pre0_root{};
-    array<u64, 6 * 64> u_quo{};
+    array<u64, 6 * 64> u_quo{}, u_carry{};
     array<u64, 40> hop0_bridge_evals{};
     array<u64, 35> leaf_lq_lifts{};
 
@@ -1358,11 +1429,12 @@ struct OsakaZkProof {
 
         bw.putFp3Vec(&leafMaskedClaim, 1);
         for (const auto &r : leafRounds)
-            bw.putRoundFp3Elided(r);
+            bw.putRoundFp3CubicElided(r);
         bw.putFp3Vec(leafEndValues.data(), leafEndValues.size());
 
         require(!hops.empty(), "hops empty");
         bw.putU36Vec(u_pre0_root.data(), u_pre0_root.size());
+        bw.putU36Vec(u_carry.data(), u_carry.size());
         bw.putU36Vec(u_quo.data(), u_quo.size());
         bw.putU36Vec(hop0_bridge_evals.data(), hop0_bridge_evals.size());
         bw.putU36Vec(leaf_lq_lifts.data(), leaf_lq_lifts.size());
@@ -1421,7 +1493,7 @@ struct OsakaZkProof {
             return false;
         leafRounds.resize(lfD);
         for (auto &r : leafRounds)
-            if (!br.getRoundFp3Elided(r))
+            if (!br.getRoundFp3CubicElided(r))
                 return false;
         if (!br.getFp3Vec(leafEndValues.data(), leafEndValues.size()))
             return false;
@@ -1433,6 +1505,8 @@ struct OsakaZkProof {
         };
 
         if (!br.getU36Vec(u_pre0_root.data(), u_pre0_root.size()))
+            return false;
+        if (!br.getU36Vec(u_carry.data(), u_carry.size()))
             return false;
         if (!br.getU36Vec(u_quo.data(), u_quo.size()))
             return false;

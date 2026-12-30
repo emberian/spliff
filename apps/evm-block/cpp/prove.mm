@@ -1,4 +1,4 @@
-#include "protocol_engine.hpp"
+#include "shared_fold.hpp"
 #include "witness_gen.hpp"
 
 using namespace zkevm;
@@ -58,12 +58,13 @@ static string hexDigest(const Digest &d) {
 
 int main(int argc, char **argv) {
     try {
-        bool checkOnly = argc == 4 && string(argv[3]) == "--check-witness";
+        bool checkFold = argc == 4 && string(argv[3]) == "--check-fold";
+        bool checkOnly = checkFold || (argc == 4 && string(argv[3]) == "--check-witness");
         if (argc < 5 && !checkOnly) {
             fprintf(stderr,
                     "usage: prove_evm_block <emitted_vk_dir> <ethcap_dir> <out_pub_96B> <out_proof.spliff> "
                     "[--cpu] [--accelerate] [--warm N] [--fault <mode>]\n"
-                    "       prove_evm_block <emitted_vk_dir> <ethcap_dir> --check-witness\n");
+                    "       prove_evm_block <emitted_vk_dir> <ethcap_dir> --check-witness|--check-fold\n");
             return 1;
         }
 
@@ -102,6 +103,7 @@ int main(int argc, char **argv) {
         double tReplay0 = nowMs();
         int okRun = RunBlock(bundle.data(), bundle.size());
         require(okRun != 0, "RunBlock failed on ethcap bundle");
+        vector<u8>().swap(bundle);
         double tReplay1 = nowMs();
 
         PublicStatement96 pub{};
@@ -120,6 +122,11 @@ int main(int argc, char **argv) {
 
         fprintf(stderr, "WITNESS rows=%zu vk_load_ms=%.3f go_replay_ms=%.3f witness_build_ms=%.3f\n",
                 totalRows, tVk - t0, tReplay1 - tReplay0, tWit1 - tReplay1);
+        if (checkFold) {
+            checkSharedFold(vk, pub, rowBufs);
+            printf("FOLD_CHECK_MS %.3f\n", nowMs() - tWit1);
+            return 0;
+        }
         if (checkOnly) {
             checkWitnessTables(vk, pub, rowBufs);
             printf("WITNESS_CHECK_OK tables=%d channels=28 check_ms=%.3f\n",
@@ -135,7 +142,7 @@ int main(int argc, char **argv) {
             ProverStageTimings wTm{};
             vector<u8> wBytes = proveOsakaTables(vk, pub, rowBufs, AdversarialFaultConfig{faultMode},
                                                  useMetal, &wTm, useBlas);
-            if (wTm.totalProveMs < bestWarmTm.totalProveMs) {
+            if (w == 0 || wTm.totalProveMs < bestWarmTm.totalProveMs) {
                 bestWarmTm = wTm;
                 proofBytes = std::move(wBytes);
             }

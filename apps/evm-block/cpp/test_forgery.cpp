@@ -98,14 +98,15 @@ static OsakaZkProof buildTranscriptConsistentShell(const OsakaVk &vk, const Publ
     }
 
     // Step 2: Pass Stage-1B `Fp3` sumcheck (`V6 + V7`) with rigged `leafEndValues`
-    array<Fp3, OsakaVk::NUM_TABLES> gammaLin{}, rhoTable{};
+    array<Fp3, OsakaVk::NUM_TABLES> gammaLin{};
+    GramSelectors rhoTable;
     for (int t = 0; t < OsakaVk::NUM_TABLES; t++) {
         for (int j = 0; j < T_FOLD; j++)
             (void)squeezeFp3(tr, "a_leaf");
         for (int j = 0; j < T_FOLD; j++)
             (void)squeezeFp3(tr, "d_leaf");
         gammaLin[t] = squeezeFp3(tr, "gamma_lin");
-        rhoTable[t] = squeezeFp3(tr, "rho_table");
+        rhoTable[t].sample(tr, h0.nEpochs[t]);
     }
     Fp3 lambdaLeaf = squeezeFp3(tr, "lambda_leaf");
 
@@ -115,11 +116,12 @@ static OsakaZkProof buildTranscriptConsistentShell(const OsakaVk &vk, const Publ
     vector<Fp3> rLeaf(leafDepth);
     Fp3 lfRun = pf.leafMaskedClaim;
     for (int k = 0; k < leafDepth; k++) {
-        QuadRound qr{Fp3::fromU64(33), Fp3::zero(), Fp3::zero()};
-        qr.at1 = lfRun - qr.at0;
+        CubicRound qr{Fp3::fromU64(33), {}, {}, {}};
+        qr.c1 = lfRun - qr.c0 - qr.c0;
         pf.leafRounds[k] = qr;
-        tr.put(qr.at0);
-        tr.put(qr.quad);
+        tr.put(qr.c0);
+        tr.put(qr.c2);
+        tr.put(qr.c3);
         Fp3 r = squeezeFp3(tr, "r_leaf");
         rLeaf[k] = r;
         lfRun = qr.eval(r);

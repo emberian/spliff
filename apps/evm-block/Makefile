@@ -1,5 +1,5 @@
 .DELETE_ON_ERROR:
-.PHONY: all verifier prover test test-layout emit clean
+.PHONY: all verifier prover test test-layout test-cascade emit clean
 
 BUILD_DIR ?= /tmp/spliff-evm-block-build
 BIN_DIR   := $(BUILD_DIR)/bin
@@ -68,10 +68,13 @@ emit:
 clean:
 	rm -rf "$(BUILD_DIR)"
 
-$(BIN_DIR)/test_layout: cpp/test_layout.mm $(CPP_HDRS) $(B3_OBJS) | $(BIN_DIR)
+$(BIN_DIR)/test_layout $(BIN_DIR)/test_cascade: $(BIN_DIR)/%: cpp/%.mm $(CPP_HDRS) $(B3_OBJS) | $(BIN_DIR)
 	$(CXX) -std=c++20 $(OPT_FLAGS) -fobjc-arc $(COMMON_WARN) -DPROVER $(CPP_INC) \
 		-isystem $(GMP)/include $< $(B3_OBJS) -L$(GMP)/lib -lgmpxx -lgmp \
 		-framework Accelerate -framework Metal -framework Foundation -o $@
 
 test-layout: $(BIN_DIR)/test_layout
 	$(BIN_DIR)/test_layout ../../prover/libspliff/kernels.metal
+
+test-cascade: $(BIN_DIR)/test_cascade
+	$(BIN_DIR)/test_cascade

@@ -81,15 +81,16 @@ inline void projectBlas(const spliff::SharedBlockBin1 &key, const u32 *bits,
 
 // Compute 256 rows per tile. Compact the shared dimension by dropping
 // columns whose entire 256-bit ring is zero. Bound is 256 * 127.
-inline void foldBlas(const u32 *bits, const i8 *alpha, int rows, i32 *out) {
-    require(rows % 256 == 0, "fold alignment");
+inline void foldBlas(const u32 *bits, const i8 *alpha, int rows, i32 *out, int pitch = 0) {
+    if (!pitch) pitch = rows / 32;
+    require(rows % 256 == 0 && pitch >= rows/32, "fold alignment");
     const int nt = std::min(rows / 256, 12);
     par(nt, [&](int tid) {
         vector<float> w(K_COLS * 256), a(K_COLS * T_FOLD), z(256 * T_FOLD);
         for (int tile = tid; tile < rows / 256; tile += nt) {
             int live = 0;
             for (int col = 0; col < K_COLS; ++col) {
-                const u32 *src = bits + size_t(col) * (rows / 32) + tile * 8;
+                const u32 *src = bits + size_t(col) * pitch + tile * 8;
                 if (zeroRing256(src)) continue;
                 unpackRing256(src, w.data() + live * 256);
                 std::copy_n(alpha + col * T_FOLD, T_FOLD, a.data() + live * T_FOLD);

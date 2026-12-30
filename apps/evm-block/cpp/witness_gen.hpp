@@ -419,7 +419,7 @@ struct OsakaWitnessBuilder {
 
     // Build all 19 `TableRowBuffer`s + `PublicStatement96` from `RunBlock` sections `dataSet[0..10]`
     // and raw `blockJsonStr`!
-    void buildAll(const array<vector<u8>, 11> &dataSet, std::string_view blockJsonStr,
+    void buildAll(array<vector<u8>, 11> &dataSet, std::string_view blockJsonStr,
                   const string &faultMode, PublicStatement96 &pubOut,
                   array<TableRowBuffer, OsakaVk::NUM_TABLES> &bufs) {
 
@@ -664,17 +664,33 @@ struct OsakaWitnessBuilder {
             }
         }
 
-        vector<vector<const GoPort *>> stackPortsAtClk(nSteps + 1);
-        vector<vector<const GoPort *>> memPortsAtClk(nSteps + 1);
-        for (size_t i = 0; i < nPorts; i++) {
-            u32 clk = ports[i].clk;
-            require(clk >= 1 && clk <= nSteps, "port clk bounds");
-            u8 space = u8(ports[i].key >> 56);
-            if (space == 1)
-                stackPortsAtClk[clk].push_back(&ports[i]);
-            else if (space == 2)
-                memPortsAtClk[clk].push_back(&ports[i]);
-        }
+        // Two stable counting passes avoid a heap allocation per step.
+        // A clock may have several stack reads with order-sensitive operands.
+        struct PortIndex {
+            vector<size_t> offsets;
+            vector<const GoPort *> entries;
+
+            std::span<const GoPort *const> operator[](size_t clk) const {
+                return std::span(entries).subspan(offsets[clk], offsets[clk+1] - offsets[clk]);
+            }
+        };
+        auto indexPorts = [&](u8 space) {
+            PortIndex index;
+            index.offsets.resize(nSteps + 2);
+            for (size_t i = 0; i < nPorts; ++i) {
+                require(ports[i].clk >= 1 && ports[i].clk <= nSteps, "port clk bounds");
+                if (u8(ports[i].key >> 56) == space) ++index.offsets[ports[i].clk];
+            }
+            for (size_t i = 1; i < index.offsets.size(); ++i)
+                index.offsets[i] += index.offsets[i-1];
+            index.entries.resize(index.offsets.back());
+            for (size_t i = nPorts; i-- > 0;)
+                if (u8(ports[i].key >> 56) == space)
+                    index.entries[--index.offsets[ports[i].clk]] = ports + i;
+            return index;
+        };
+        auto stackPortsAtClk = indexPorts(1);
+        auto memPortsAtClk = indexPorts(2);
 
         vector<const GoAlu *> aluAtClk(nSteps + 1, nullptr);
         for (size_t i = 0; i < nAlus; i++) {
@@ -691,7 +707,7 @@ struct OsakaWitnessBuilder {
             lastSeenInFrame[fid] = u32(i);
         }
 
-        bufs[9].rows.reserve((nSteps + nSteps / 8) * bufs[9].hintWords64);
+        bufs[9].useSparsePacks(nSteps + nSteps / 8);
 
         // --------------------------------------------------------------------
         // 5. Build Unified `RwTable` Events (World State + ByteRam + EIP-2929 WarmSlot)
@@ -1126,6 +1142,7 @@ struct OsakaWitnessBuilder {
         };
         vector<StepKeccakBind> stepKeccakAtClk(nSteps + 1);
 
+        vector<Digest> sReads, sWrites;
         // Pre-synchronize RAM writes from `memPortsAtClk` across all steps `1 .. nSteps` in exact chronological order!
         u32 ramRwClk = 1;
         for (size_t i = 0; i < nSteps; i++) {
@@ -1138,7 +1155,8 @@ struct OsakaWitnessBuilder {
             u8 op = s.op;
 
             // Extract stack operands at `clk1`:
-            vector<Digest> sReads, sWrites;
+            sReads.clear();
+            sWrites.clear();
             for (const auto *sp : stackPortsAtClk[clk1]) {
                 if (sp->mode == 0)
                     sReads.push_back(sp->v);
@@ -1462,6 +1480,10 @@ struct OsakaWitnessBuilder {
         });
 
         // --------------------------------------------------------------------
+        memPortsAtClk = {};
+        vector<MemWindowRec>().swap(memWinRows);
+        vector<StepRwBind>().swap(stepRwAtClk);
+
         // 8. Build `StackRw` (Table 6), `ALU256` (Table 10), `BytecodeRom`
         //    (Table 4), `OpcodeLut` (Table 1), and `OpcodeStep` (Table 9)!
         // --------------------------------------------------------------------
@@ -1470,7 +1492,13 @@ struct OsakaWitnessBuilder {
             std::span<const u8> code;
             u32 paddedRows = 0; // max(1, code.size()) + 33 (so `isLastRowOfCode` has `isPastEnd == 1`!)
             vector<u8> isJumpdest;
-            vector<Digest> window256;
+            Digest window(u32 pc) const {
+                Digest d{};
+                size_t start = size_t(pc) + 1;
+                if (start < code.size())
+                    memcpy(d.data(), code.data() + start, std::min(d.size(), code.size() - start));
+                return d;
+            }
             vector<u32> fetchMult;
             u32 spongeId = 0;
         };
@@ -1484,7 +1512,6 @@ struct OsakaWitnessBuilder {
             require(code.size() + 33 < 65536, "ROM exceeds 65535 bytes");
             rd.paddedRows = u32(code.size() + 33);
             rd.isJumpdest.assign(rd.paddedRows, 0);
-            rd.window256.assign(rd.paddedRows, Digest{});
             rd.fetchMult.assign(rd.paddedRows, 0);
 
             u32 pushRem = 0;
@@ -1499,10 +1526,6 @@ struct OsakaWitnessBuilder {
                 } else {
                     pushRem--;
                 }
-                for (u32 k = 0; k < 32; k++) {
-                    u32 idx = pc + 1 + k;
-                    rd.window256[pc][k] = (idx < code.size()) ? code[idx] : 0;
-                }
             }
             rd.spongeId = sponge.requestHash(code, true, nullptr);
         }
@@ -1513,15 +1536,19 @@ struct OsakaWitnessBuilder {
         // Flatten all bloom entries (`address` + each `topic` of each log) per `txIdx` (`0 .. nTxs-1`),
         // and queue them onto `LOG0..4` steps in chronological order!
         vector<vector<Digest>> logEntriesPerTx(nTxs);
+        vector<vector<const ParsedTxLog *>> logsByTx(nTxs);
         for (const auto &lg : allLogs) {
             require(lg.txIdx < nTxs, "log txIdx out of bounds");
-            Digest addrHash = keccak256Raw(lg.address.data(), 20);
-            logEntriesPerTx[lg.txIdx].push_back(addrHash);
-            for (const auto &tp : lg.topics) {
-                Digest tpHash = keccak256Raw(tp.data(), 32);
-                logEntriesPerTx[lg.txIdx].push_back(tpHash);
-            }
+            logsByTx[lg.txIdx].push_back(&lg);
         }
+        parChecked(int(nTxs), [&](int ti) {
+            auto &entries = logEntriesPerTx[ti];
+            for (const auto *lg : logsByTx[ti]) {
+                entries.push_back(keccak256Raw(lg->address.data(), 20));
+                for (const auto &tp : lg->topics)
+                    entries.push_back(keccak256Raw(tp.data(), 32));
+            }
+        });
 
         // Deduplicated `ALU256` lookup map `(op, a, b, m, out) -> idx`:
         struct AluKey {
@@ -1615,15 +1642,15 @@ struct OsakaWitnessBuilder {
 
         // Derive `callValue` for every root tx frame from `hMsgs[12]` raw transactions, and for
         // every child `0xf1`/`0xf2`/`0xf0`/`0xf5` frame from the spawning step's popped stack word!
-        for (size_t ti = 0; ti < nTxs; ti++) {
+        parChecked(int(nTxs), [&](int ti) {
             u32 rfId = rootFrameIds[2 + ti];
             auto raw = hMsgs[12][ti].bytes;
             u8 txType = (!raw.empty() && raw[0] < 0x80) ? raw[0] : 0;
             auto items = RlpItem::one(raw.subspan(txType ? 1 : 0)).items();
             // Value field index: type 0 -> 4, type 1 -> 5, type 2/3/4 -> 6!
             size_t valIdx = (txType == 0) ? 4 : (txType == 1 ? 5 : 6);
-            frameEnv[rfId].callValue = items[valIdx].wordBE32();
-        }
+            frameEnv[rfId].callValue = items.at(valIdx).wordBE32();
+        });
         for (size_t i = 0; i < nCalls; i++) {
             const auto &c = calls[i];
             u32 id = c.id;
@@ -1665,6 +1692,12 @@ struct OsakaWitnessBuilder {
 
         vector<u32> frameNextStepClk(nCalls + 1, 1);
 
+        struct StPortItem {
+            bool isWrite;
+            u16 spIdx;
+            Digest val;
+        };
+        vector<StPortItem> stReads, stWrites;
         for (size_t i = 0; i < nSteps; i++) {
             const auto &s = steps[i];
             const u32 rawClk1 = u32(i + 1);
@@ -1685,7 +1718,7 @@ struct OsakaWitnessBuilder {
             u16 fetchPc = std::min<u16>(pc, u16(rd.paddedRows - 1));
             u8 romByte = (fetchPc < rd.code.size()) ? rd.code[fetchPc] : 0;
             bool isJd = rd.isJumpdest[fetchPc] != 0;
-            Digest immWin = rd.window256[fetchPc];
+            Digest immWin = rd.window(fetchPc);
 
             const auto &meta = vk.opcodeLut[op];
             const bool opValid  = meta[0] != 0;
@@ -1699,12 +1732,8 @@ struct OsakaWitnessBuilder {
             const bool isJumpi  = meta[8] != 0;
             const bool isHaltOp = meta[9] != 0;
 
-            struct StPortItem {
-                bool isWrite;
-                u16 spIdx;
-                Digest val;
-            };
-            vector<StPortItem> stReads, stWrites;
+            stReads.clear();
+            stWrites.clear();
             for (const auto *p : stackPortsAtClk[rawClk1]) {
                 u16 spIdx = u16(p->key & 0xfffu);
                 bool isWr = (p->mode != 0);
@@ -1925,7 +1954,7 @@ struct OsakaWitnessBuilder {
                 require(jumpDest16 < rd.paddedRows, "jumpDest16 >= paddedRows");
                 destValid = rd.isJumpdest[jumpDest16] != 0;
                 destByte = (jumpDest16 < rd.code.size()) ? rd.code[jumpDest16] : 0;
-                destWin = rd.window256[jumpDest16];
+                destWin = rd.window(jumpDest16);
             }
 
             auto emitStepRow = [&](bool isExtra, const Slot4 sl[4], bool rowCtxEn, bool rowSpawnEn,
@@ -2098,6 +2127,16 @@ struct OsakaWitnessBuilder {
         }
 
 
+        // Release the raw step, port and ALU sections before building the
+        // large ROM and stack tables. Later phases only read the other sections.
+        stackPortsAtClk = {};
+        vector<const GoAlu *>().swap(aluAtClk);
+        for (int section : {1, 2, 3}) vector<u8>().swap(dataSet[section]);
+        vector<StepKeccakBind>().swap(stepKeccakAtClk);
+        vector<u32>().swap(nextStepInFrame);
+        vector<u32>().swap(childAtClk);
+        aluDedup.clear();
+
         // Verify all `LOG0..4` bloom entries across all `nTxs` transactions were emitted:
         for (size_t ti = 0; ti < nTxs; ti++)
             require(txLogCursor[ti] == logEntriesPerTx[ti].size(),
@@ -2116,9 +2155,17 @@ struct OsakaWitnessBuilder {
 
         // Table 4: `bytecode_rom`
         size_t romRows = 0;
-        for (const auto &entry : romTable) romRows += entry.second.paddedRows;
-        bufs[4].rows.reserve(romRows * bufs[4].hintWords64);
-        for (const auto &[ch, rd] : romTable) {
+        vector<std::pair<size_t, const decltype(romTable)::value_type *>> romJobs;
+        for (const auto &entry : romTable) {
+            romJobs.emplace_back(romRows, &entry);
+            romRows += entry.second.paddedRows;
+        }
+        auto &rom = bufs[4];
+        rom.numRows = romRows;
+        rom.rows.assign(romRows * rom.hintWords64, 0);
+        parChecked(int(romJobs.size()), [&](int job) {
+            const auto &[first, entry] = romJobs[job];
+            const auto &[ch, rd] = *entry;
             u32 pushRem = 0;
             u32 codeLen = u32(rd.code.size());
             for (u32 pc = 0; pc < rd.paddedRows; pc++) {
@@ -2127,9 +2174,9 @@ struct OsakaWitnessBuilder {
                 bool inB     = (pc < codeLen);
                 u8 byteVal   = inB ? rd.code[pc] : 0;
                 u8 nextByte  = (!isLast && (pc + 1 < codeLen)) ? rd.code[pc + 1] : 0;
-                Digest nextWin = (!isLast) ? rd.window256[pc + 1] : Digest{};
+                Digest nextWin = (!isLast) ? rd.window(pc + 1) : Digest{};
 
-                HintCursor cur{bufs[4].appendRow(), vk.tables[4].ties};
+                HintCursor cur{rom.rows.data() + (first + pc) * rom.hintWords64, vk.tables[4].ties};
                 cur.putBit(true);
                 cur.putBit(isFirst);
                 cur.putBit(isLast);
@@ -2139,7 +2186,7 @@ struct OsakaWitnessBuilder {
                 cur.putU64(pc, 16);
                 cur.putU64(byteVal, 8);
                 cur.putU64(pushRem, 6);
-                cur.putU256BE(rd.window256[pc]);
+                cur.putU256BE(rd.window(pc));
                 cur.putU64(nextByte, 8);
                 cur.putU256BE(nextWin);
                 cur.putU64(rd.fetchMult[pc], 24);
@@ -2152,11 +2199,12 @@ struct OsakaWitnessBuilder {
                     pushRem--;
                 }
             }
-        }
+        });
+        romTable.clear();
 
         // Table 6: `stack_rw`
         std::sort(stackEvents.begin(), stackEvents.end());
-        bufs[6].fillRows(stackEvents.size(), [&](size_t i, u64 *row) {
+        bufs[6].fillSparseRows(stackEvents.size(), [&](size_t i, u64 *row) {
             const auto &ev = stackEvents[i];
             bool isFirst = (i == 0);
             bool isLast  = (i + 1 == stackEvents.size());
@@ -2190,6 +2238,8 @@ struct OsakaWitnessBuilder {
             cur.putU256BE(ev.val);
             require(cur.bitPos == vk.tables[6].hintCount, "stack_rw hintCount mismatch");
         });
+
+        vector<StackEvent>().swap(stackEvents);
 
         // Table 10: `alu256` (+ populates `mulSecp` for `0x02, 0x04..0x09`!)
         const Mpz MASK_256 = (Mpz(1) << 256) - 1;
@@ -3883,10 +3933,14 @@ struct OsakaWitnessBuilder {
 
         // Emit `keccak_round8` (2), `keccak_sponge` (3), `mul256_poly` (11), `secp_mod_poly` (12),
         // `sha256_block` (16), and `bls_mul384_kzg` (18)!
-        sponge.emitTables(vk, bufs[2], bufs[3]);
-        mulSecp.emitTables(vk, bufs[11], bufs[12]);
-        sha256.emitTable(vk, bufs[16]);
-        blsKzg.emitTable(vk, bufs[18]);
+        parChecked(4, [&](int group) {
+            switch (group) {
+                case 0: sponge.emitTables(vk, bufs[2], bufs[3]); break;
+                case 1: mulSecp.emitTables(vk, bufs[11], bufs[12]); break;
+                case 2: sha256.emitTable(vk, bufs[16]); break;
+                case 3: blsKzg.emitTable(vk, bufs[18]); break;
+            }
+        });
     }
 };
 

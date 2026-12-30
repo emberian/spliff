@@ -75,7 +75,7 @@ inline Digest keccak256Raw(const void *data, size_t len) {
 struct SpongeRegistry {
     struct PermRecord {
         u32 permId;
-        array<u64, 25> st0, st8, st16, st24;
+        array<u64, 25> st0, st8, st16;
     };
     struct BlockRecord {
         bool streamedOnBus;
@@ -157,7 +157,6 @@ struct SpongeRegistry {
             keccakPermuteRange(st, 8, 16);
             pr.st16 = st;
             keccakPermuteRange(st, 16, 24);
-            pr.st24 = st;
             perms.push_back(pr);
 
             br.permOut = st;

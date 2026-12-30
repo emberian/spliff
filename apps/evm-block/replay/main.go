@@ -28,6 +28,7 @@ import (
 	"github.com/ethereum/go-ethereum/trie"
 	"github.com/ethereum/go-ethereum/triedb"
 	"math/big"
+	"runtime/debug"
 	"time"
 	"unsafe"
 )
@@ -353,6 +354,8 @@ func RunBlock(p unsafe.Pointer, n C.size_t) (ok C.int) {
 	}
 	need(len(data) == 0, "capture framing")
 	replay(f)
+	// The C++ collector owns copies of all trace sections at this boundary.
+	debug.FreeOSMemory()
 	return 1
 }
 func main() {}

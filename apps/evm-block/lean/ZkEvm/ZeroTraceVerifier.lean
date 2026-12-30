@@ -152,6 +152,28 @@ theorem osaka_table_height_iff (height : Nat) :
   unfold v7ResidualEntryBound v6ResidualEntryBound p
   omega
 
+/-- A full 32-block epoch and every shorter tail have a factor of two
+    to spare in both residual checks when the Gram bound is the height. -/
+theorem osaka_gram_epoch_no_wrap (height : Nat) (h : height ≤ 32 * 65536) :
+    4 * v7ResidualEntryBound height 256 (16 * 256 * 127) height 127 < p ∧
+    4 * v6ResidualEntryBound height 256 (16 * 256 * 127) height 127 < p := by
+  have twice := (osaka_table_height_iff (2 * height)).mpr (by omega)
+  unfold v7ResidualEntryBound v6ResidualEntryBound at *
+  omega
+
+/-- The same headroom holds for the full representable ranges of three
+    balanced base-85 planes for folded entries and four for the Gram data.
+    This bound does not assume that the encoded Gram entries are honest counts. -/
+theorem osaka_gram_epoch_digit_no_wrap (height : Nat) (h : height ≤ 32 * 65536) :
+    let bV := (85 ^ 3 - 1) / 2
+    let bG := (85 ^ 4 - 1) / 2
+    4 * v7ResidualEntryBound height 256 bV bG 127 < p ∧
+    4 * v6ResidualEntryBound height 256 bV bG 127 < p := by
+  change 4 * v7ResidualEntryBound height 256 307062 26100312 127 < p ∧
+    4 * v6ResidualEntryBound height 256 307062 26100312 127 < p
+  unfold v7ResidualEntryBound v6ResidualEntryBound p
+  omega
+
 /-- **Narrowed-Alphabet (`B_α = 19, |S| = 39, τ = 27, K = 256`) Height & Soundness Theorem
     (`osaka_table_height_b19_tau27_iff`)**:
     Lowering `B_α` from `127` to `19` (`|S| = 39` nonzero/centered scalars with `τ = 27` columns)

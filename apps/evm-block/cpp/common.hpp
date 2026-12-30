@@ -87,6 +87,20 @@ template <class Fn> inline void par(int n, Fn fn) {
                      [](void *p, size_t i) { (*static_cast<Fn *>(p))(int(i)); });
 }
 
+// Keep exceptions on the submitting thread across a dispatch boundary.
+template<class Fn> inline void parChecked(int count, Fn fn) {
+    vector<std::exception_ptr> errors(count);
+    par(count, [&](int i) {
+        try {
+            fn(i);
+        } catch (...) {
+            errors[i] = std::current_exception();
+        }
+    });
+    for (const auto &err : errors)
+        if (err) std::rethrow_exception(err);
+}
+
 inline double nowMs() {
     return std::chrono::duration<double, std::milli>(
                std::chrono::steady_clock::now().time_since_epoch())

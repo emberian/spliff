@@ -78,7 +78,7 @@ type trace struct {
 }
 
 func newTrace() *trace {
-	return &trace{steps: make([]step, 0, 1300000), ports: make([]port, 0, 2100000), arith: make([]alu, 0, 220000), hashes: make([]byte, 0, 20000000), accountIDs: map[account]uint32{}, preCount: map[A]int{}}
+	return &trace{steps: make([]step, 0, 2<<20), ports: make([]port, 0, 3<<20), arith: make([]alu, 0, 1<<19), hashes: make([]byte, 0, 20000000), accountIDs: map[account]uint32{}, preCount: map[A]int{}}
 }
 func (t *trace) export() {
 	send(1, t.steps)
