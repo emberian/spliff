@@ -1,0 +1,94 @@
+#version 460
+// Keyed BLAKE3 over the exact byte stream of spliff_cpu::panel::Session::bind.
+layout(local_size_x=64) in;
+layout(std430,binding=0) buffer Arena { uint a[]; };
+layout(push_constant) uniform Params {
+    uint cm, gram, bin, stride, cols, rows, index, words;
+    uint outputCV;
+    uint key[8];
+} p;
+struct CV { uvec4 lo,hi; };
+shared CV nodes[64];
+
+uint input_word(uint i) {
+    if(i<4) return i==0 ? p.index : (i==2?p.rows:0);
+    i-=4;
+    if(i<2560*p.cols) {
+        // Vulkan interleaves primes. The wire encodes each rank as p1 then p2.
+        return a[p.cm+(i&~511u)+2*(i&255u)+((i>>8)&1)];
+    }
+    i-=2560*p.cols;
+    uint off=p.gram;
+    if(i>=p.cols*p.cols) {off=p.bin; i-=p.cols*p.cols;}
+    return a[off+(i/p.cols)*p.stride+i%p.cols];
+}
+
+uvec4 rotr(uvec4 x,uint r) {return (x>>r)|(x<<(32-r));}
+void mix(inout uvec4 x,inout uvec4 y,inout uvec4 z,inout uvec4 w,uvec4 m,uvec4 n) {
+    x+=y+m; w=rotr(w^x,16); z+=w; y=rotr(y^z,12);
+    x+=y+n; w=rotr(w^x,8);  z+=w; y=rotr(y^z,7);
+}
+
+CV compress(CV cv,uint message[16],uint counter,uint len,uint flags) {
+    uvec4 x=cv.lo, y=cv.hi;
+    uvec4 z=uvec4(0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a);
+    uvec4 w=uvec4(counter,0,len,flags|16);
+    for(uint r=0;r<7;r++) {
+        mix(x,y,z,w,uvec4(message[0],message[2],message[4],message[6]),
+                    uvec4(message[1],message[3],message[5],message[7]));
+        y=y.yzwx; z=z.zwxy; w=w.wxyz;
+        mix(x,y,z,w,uvec4(message[8],message[10],message[12],message[14]),
+                    uvec4(message[9],message[11],message[13],message[15]));
+        y=y.wxyz; z=z.zwxy; w=w.yzwx;
+        message=uint[16](message[2],message[6],message[3],message[10],message[7],message[0],
+            message[4],message[13],message[1],message[11],message[12],message[5],
+            message[9],message[14],message[15],message[8]);
+    }
+    return CV(x^z,y^w);
+}
+
+void main() {
+    uint lane=gl_LocalInvocationID.x, group=gl_WorkGroupID.x;
+    uint count=(p.words+255)/256, chunk=group*64+lane;
+    bool live=chunk<count;
+    CV key;
+    for(uint i=0;i<4;i++){key.lo[i]=p.key[i];key.hi[i]=p.key[i+4];}
+    CV cv=key;
+    uint msg[16];
+    if(live) {
+        uint begin=chunk*256;
+        uint n=min(256u,p.words-begin);
+        for(uint b=0;b<n;b+=16) {
+            for(uint j=0;j<16;j++) {
+                uint off=begin+b+j;
+                msg[j]=off>=p.words ? 0 : input_word(off);
+            }
+            cv=compress(cv,msg,chunk,4*min(16u,n-b),(b==0?1:0)|(b+16>=n?2:0));
+        }
+    }
+    // Interior workgroups collapse 64 complete chunks locally. Boundary groups
+    // retain the individual CVs to preserve the global chunk alignment and root.
+    uint groups=(count+63)/64;
+    uint slot=group==0?lane:64+lane;
+    if(group>0 && group+1<groups) {
+        nodes[lane]=cv;
+        for(uint step=1;step<64;step*=2) {
+            barrier();
+            if(lane%(2*step)==0) {
+                CV right=nodes[lane+step];
+                for(uint i=0;i<4;i++) {
+                    msg[i]=cv.lo[i];msg[4+i]=cv.hi[i];
+                    msg[8+i]=right.lo[i];msg[12+i]=right.hi[i];
+                }
+                cv=compress(key,msg,0,64,4);
+                nodes[lane]=cv;
+            }
+        }
+        slot=128+group;
+        live=lane==0;
+    }
+    if(live) {
+        uint dst=p.outputCV+slot*8;
+        for(uint i=0;i<4;i++){a[dst+i]=cv.lo[i];a[dst+4+i]=cv.hi[i];}
+    }
+}

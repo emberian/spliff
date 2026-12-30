@@ -1,0 +1,455 @@
+#include <metal_stdlib>
+using namespace metal;
+
+struct Shape {
+    uint width, pubs, steps, rows, pack, stride, cols, nonlinear, vs, active;
+    uint splits, kind, chunks, capacity;
+};
+
+inline uint maj(uint a, uint b, uint c) { return (a & b) ^ ((a ^ b) & c); }
+
+// One group evaluates 32 rows. Only window boundaries access the global
+// plane store. All gates within a level have independent reads/writes.
+kernel void bitslice_trace_32(constant Shape& s [[buffer(0)]],
+        device const uint* program [[buffer(1)]], device const uint* inputs [[buffer(2)]],
+        device uint* planes [[buffer(3)]], uint batch [[threadgroup_position_in_grid]],
+        uint lane [[thread_index_in_threadgroup]]) {
+    threadgroup uint w[8192];
+    uint pitch=(s.rows+31)/32;
+    uint live=0xffffffffu >> (32-min(32u,s.rows-batch*32));
+    device uint* dst=planes+batch*s.width;
+    for (uint i=lane;i<s.width;i+=32)
+        dst[i]=i==1 ? live : (i>=2 && i<s.pubs+2 ? inputs[(i-2)*pitch+batch]&live : 0);
+    simdgroup_barrier(mem_flags::mem_device);
+    device const uint* pc=program;
+    while (pc<program+s.steps) {
+        uint loads=pc[0],levels=pc[1],stores=pc[2];
+        pc+=3;
+        for (uint i=lane;i<loads;i+=32) w[pc[2*i]]=dst[pc[2*i+1]];
+        pc+=2*loads;
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint l=0;l<levels;++l) {
+            uint n=*pc++;
+            for (uint i=lane;i<n;i+=32) {
+                device const uint* op=pc+10*i;
+                uint value;
+                switch(op[0]) {
+                case 0: value=inputs[(s.pubs+op[2])*pitch+batch]&live; break;
+                case 1: value=w[op[2]] & w[op[3]]; break;
+                case 2: value=w[op[2]] ^ w[op[3]]; break;
+                case 3: value=live ^ w[op[2]]; break;
+                case 4: value=maj(w[op[2]],w[op[3]],w[op[4]]); break;
+                default: {
+                    uint a=w[op[3]], b=w[op[4]], c=w[op[5]], d=w[op[6]];
+                    uint e=w[op[7]], f=w[op[8]], g=w[op[9]];
+                    uint x=maj(a,b,c), y=maj(d,e,f), z=maj(a^b^c,d^e^f,g);
+                    value=x^y^z;
+                    w[op[2]]=maj(x,y,z);
+                }}
+                w[op[1]]=value;
+            }
+            pc+=10*n;
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        for (uint i=lane;i<stores;i+=32) dst[pc[2*i+1]]=w[pc[2*i]];
+        pc+=2*stores;
+        simdgroup_barrier(mem_flags::mem_threadgroup|mem_flags::mem_device);
+    }
+}
+
+// One SIMD group packs a complete destination word. A word can straddle
+// logical rows for non-power-of-two widths. No atomic writes are needed.
+kernel void pack_columns(constant Shape& s [[buffer(0)]],
+        device const uint* planes [[buffer(1)]],device uint* w [[buffer(2)]],
+        uint2 pos [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {
+    uint idx=pos.x*32+lane, row=pos.y*s.pack+idx/s.width;
+    uint bit=0;
+    if (idx<s.pack*s.width && row<s.rows)
+        bit=(planes[(row>>5)*s.width+idx%s.width]>>(row&31))&1;
+    uint packed=simd_sum(bit<<lane);
+    if (lane==0) w[pos.y*s.stride+pos.x]=packed;
+}
+
+inline uint wire_bit(device const uint* w,uint bit) {
+    return (w[bit>>5]>>(bit&31))&1;
+}
+// Both compiled and general SREL producers have the same packed W.
+// Evaluate signed affine forms before narrowing them to one bit.
+kernel void pack_cone(constant Shape& s [[buffer(0)]], device const uint* w [[buffer(1)]],
+        device const uint* desc [[buffer(2)]], device uint* v [[buffer(3)]],
+        device atomic_uint* invalid [[buffer(4)]],
+        uint2 pos [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {
+    uint i=pos.x*32+lane, bit=0;
+    if(i<s.nonlinear*s.pack) {
+        uint r=i%s.nonlinear, base=(i/s.nonlinear)*s.width;
+        uint x=desc[2*r], y=desc[2*r+1];
+        device const uint* line=w+pos.y*s.stride;
+        if(x>>31) {
+            int sum=0;
+            for(uint j=0;j<y;j++) {
+                uint term=desc[2*s.nonlinear+(x&0x7fffffffu)+j];
+                sum+=(int(term)>>24)*int(wire_bit(line,base+(term&0xffffff)));
+            }
+            if(uint(sum)>1) atomic_store_explicit(invalid,1u,memory_order_relaxed);
+            bit=uint(sum)&1;
+        } else {
+            uint a=wire_bit(line,base+(x&0x3fffffffu)), b=wire_bit(line,base+y);
+            bit=(x>>30) ? (a^b) : (a&b);
+        }
+    }
+    uint packed=simd_sum(bit<<lane);
+    if(!lane) v[pos.y*s.vs+pos.x]=packed;
+}
+
+inline uint frequency(uint slot) {
+    return ((slot>>5)&3)+(slot&128)+4*(reverse_bits(slot)>>27);
+}
+
+inline uint canon(uint x,uint p) { return min(x,x-p); }
+inline uint product(uint x,uint2 k,uint p) {
+    return canon(x*k.x-mulhi(x,k.y)*p,p);
+}
+
+// Eight register values per lane. The first three levels are two
+// nibble shuffles. Five lane exchanges finish all 256 odd-root images.
+inline void binary_ntt(uint bits, constant uint* tw, uint p, uint lane,
+                       threadgroup uint* tile) {
+    uint x[8];
+    #pragma unroll
+    for (uint j=0;j<8;++j) {
+        uint v=tw[32*j+lane];
+        x[j]=simd_shuffle(v,ushort(bits&15))+simd_shuffle(v,ushort(16+(bits>>4)));
+    }
+    #pragma unroll
+    for (uint stage=0;stage<5;++stage) {
+        uint delta=16>>stage;
+        bool odd=lane&delta;
+        #pragma unroll
+        for (uint j=0;j<4;++j) {
+            uint other=simd_shuffle_xor(odd ? x[j]:x[j+4],ushort(delta));
+            uint a=canon(odd ? other:x[j],p);
+            uint off=32*(8+8*stage+2*j)+lane;
+            uint b=product(odd ? x[j+4]:other,uint2(tw[off],tw[off+32]),p);
+            x[j]=a+b;
+            x[j+4]=a+p-b;
+        }
+    }
+    #pragma unroll
+    for (uint j=0;j<8;++j) tile[32*j+lane]=canon(x[j],p);
+}
+
+// 16 SIMD groups transform 16 columns. The two halves of the group
+// split the 5 ranks (0..3 and 3..5) for one prime. Each key pair feeds 16 products.
+// Partition rings to keep the machine busy even at K=128.
+[[max_total_threads_per_threadgroup(512)]]
+kernel void b4_ntt_commit_1pass(constant Shape& s [[buffer(0)]],
+        device const uint* w [[buffer(1)]],device const uint* active [[buffer(2)]],
+        constant uint* tw [[buffer(3)]],device const uint2* key [[buffer(4)]],
+        device uint* partial [[buffer(5)]],device const uint* mask [[buffer(6)]],
+        uint3 pos [[threadgroup_position_in_grid]],
+        uint t [[thread_index_in_threadgroup]]) {
+    threadgroup uint tile[16][256];
+    uint lane=t&31, c=t>>5, first=16*pos.x, slot=t&255;
+    uint prime=pos.y, p=prime ? 2130706433u:2013265921u;
+    uint acc[3][16]={};
+    for(uint i=pos.z;i<s.active;i+=s.splits) {
+        uint r=active[i], bits=0;
+        if(first+c<s.cols) {
+            #pragma unroll
+            for(uint j=0;j<8;++j) {
+                uint word=w[(first+c)*s.stride+r*8+j];
+                if (s.chunks) word&=~mask[r*8+j];
+                bits|=((word>>lane)&1)<<j;
+            }
+        }
+        binary_ntt(bits,tw+prime*1536,p,lane,tile[c]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for(uint a=0;a<3;++a) {
+            uint rank=3*(t>>8)+a;
+            if (rank < 5) {
+                uint2 k=key[r*2560+prime*1280+rank*256+slot];
+                #pragma unroll
+                for(uint j=0;j<16;++j)
+                    acc[a][j]=canon(acc[a][j]+product(tile[j][slot],k,p),p);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    #pragma unroll
+    for(uint a=0;a<3;++a) {
+        uint rank=3*(t>>8)+a;
+        if (rank < 5) {
+            #pragma unroll
+            for(uint j=0;j<16;++j) if(first+j<s.cols)
+                partial[(pos.z*s.cols+first+j)*2560+rank*512+prime*256+slot]=acc[a][j];
+        }
+    }
+}
+
+kernel void b4_reduce(constant Shape& s [[buffer(0)]],device const uint* partial [[buffer(1)]],
+        device uint* cm [[buffer(2)]],uint i [[thread_position_in_grid]]) {
+    uint slot=i&255, base=(i>>8)*512+slot;
+    uint2 p=uint2(2013265921u,2130706433u), sum=0;
+    for(uint j=0;j<s.splits;++j) {
+        uint offset=j*s.cols*2560+base;
+        sum+=uint2(partial[offset],partial[offset+256]);
+        sum=min(sum,sum-p);
+    }
+    uint f=frequency(slot);
+    uint dst=(i>>8)*512+f;
+    cm[dst]=sum.x;
+    cm[dst+256]=sum.y;
+}
+
+// Wide grids stream 16 rings at a time. Each SIMD group transforms
+// one column. The padded tile transposes frequencies to contiguous
+// column runs without writing the full, expanded NTT to device memory.
+kernel void b4_ntt_stripe(constant Shape& s [[buffer(0)]],
+        device const uint* w [[buffer(1)]],device const uint* active [[buffer(2)]],
+        constant uint* tw [[buffer(3)]],device uint* stripe [[buffer(4)]],
+        constant uint& first [[buffer(5)]],uint3 pos [[threadgroup_position_in_grid]],
+        uint t [[thread_index_in_threadgroup]]) {
+    if(first+pos.z>=s.active) return;
+    threadgroup uint tile[16][257];
+    uint prime=pos.y, lane=t&31, col=16*pos.x+t/32, bits=0;
+    uint r=active[first+pos.z];
+    #pragma unroll
+    for(uint j=0;j<8;++j)
+        bits|=((w[col*s.stride+8*r+j]>>lane)&1)<<j;
+    binary_ntt(bits,tw+prime*1536,prime ? 2130706433u:2013265921u,lane,tile[t/32]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    #pragma unroll
+    for(uint j=0;j<8;++j) {
+        uint slot=t/16+j*32;
+        stripe[((prime*256+slot)*16+pos.z)*1024+16*pos.x+t%16]=tile[t%16][slot];
+    }
+}
+
+// One threadgroup owns a prime and frequency for all 1024 columns.
+// Each (ring,rank) key pair is loaded just once. All 5 ranks share
+// four adjacent NTT values per thread and retain their sums in registers.
+kernel void b4_rank_stripe(constant Shape& s [[buffer(0)]],
+        device const uint4* stripe [[buffer(1)]],device const uint* active [[buffer(2)]],
+        device const uint2* key [[buffer(3)]],device uint4* sums [[buffer(4)]],
+        constant uint& first [[buffer(5)]],
+        uint freq [[threadgroup_position_in_grid]],uint t [[thread_index_in_threadgroup]]) {
+    if(first && first>=s.active) return;
+    uint n=min(16u,s.active-first), prime=freq/256;
+    uint4 p=prime ? 2130706433u:2013265921u;
+    threadgroup uint2 factors[16][5];
+    if(t<n*5) {
+        uint r=active[first+t/5];
+        factors[t/5][t%5]=key[r*2560+prime*1280+(t%5)*256+freq%256];
+    }
+    // Store in natural order across frequencies so the final
+    // transpose can read and write adjacent words in every SIMD group.
+    uint coord=prime*256+frequency(freq%256);
+    uint4 acc[5]={};
+    if(first) {
+        #pragma unroll
+        for(uint a=0;a<5;++a) acc[a]=sums[(a*512+coord)*256+t];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for(uint i=0;i<n;++i) {
+        uint4 x=stripe[(freq*16+i)*256+t];
+        #pragma unroll
+        for(uint a=0;a<5;++a) {
+            uint2 k=factors[i][a];
+            uint4 z=x*k.x-mulhi(x,uint4(k.y))*p;
+            uint4 sum=acc[a]+min(z,z-p);
+            acc[a]=min(sum,sum-p);
+        }
+    }
+    #pragma unroll
+    for(uint a=0;a<5;++a) sums[(a*512+coord)*256+t]=acc[a];
+}
+
+kernel void b4_finish_stripe(device const uint* sums [[buffer(0)]],device uint* cm [[buffer(1)]],
+        uint2 pos [[threadgroup_position_in_grid]],uint t [[thread_index_in_threadgroup]]) {
+    threadgroup uint tile[32][33];
+    uint lane=t%32, row=t/32, block=pos.y*32;
+    #pragma unroll
+    for(uint j=0;j<32;j+=8)
+        tile[row+j][lane]=sums[(block+row+j)*1024+pos.x*32+lane];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    #pragma unroll
+    for(uint j=0;j<32;j+=8)
+        cm[(pos.x*32+row+j)*2560+block+lane]=tile[lane][row+j];
+}
+
+// The z grid selects independent panels. A full off-diagonal tile
+// computes 16 products, a full diagonal tile computes 10.
+kernel void gram_popcount_simd(constant Shape& s [[buffer(0)]],device const uint* v [[buffer(1)]],
+        device uint* gram [[buffer(2)]],uint3 pos [[threadgroup_position_in_grid]],
+        uint lane [[thread_index_in_simdgroup]]) {
+    uint first=pos.z*s.capacity, n=min(s.capacity,s.cols-first);
+    uint row=pos.x*4, col=pos.y*4;
+    if(row>col || col>=n) return;
+    uint base=first*s.capacity;
+    if(row==col || col+4>n) {
+        // Uniform across a SIMD group. Keep the vector path below
+        // for full rectangles and never evaluate a padded dot product.
+        uint triangle[4][4]={};
+        for(uint k=lane;k<s.vs;k+=32) {
+            uint y[4];
+            for(uint j=0;j<4 && col+j<n;++j) y[j]=v[(first+col+j)*s.vs+k];
+            for(uint i=0;i<4 && row+i<n;++i) {
+                uint x=row==col ? y[i] : v[(first+row+i)*s.vs+k];
+                for(uint j=row==col ? i:0;j<4 && col+j<n;++j)
+                    triangle[i][j]+=popcount(x&y[j]);
+            }
+        }
+        for(uint i=0;i<4 && row+i<n;++i)
+            for(uint j=row==col ? i:0;j<4 && col+j<n;++j) {
+                uint sum=simd_sum(triangle[i][j]);
+                if(!lane) {
+                    gram[base+(row+i)*n+col+j]=sum;
+                    if(row+i!=col+j) gram[base+(col+j)*n+row+i]=sum;
+                }
+            }
+        return;
+    }
+    uint4 sums[4]={};
+    for(uint k=lane;k<s.vs;k+=32) {
+        uint4 y;
+        #pragma unroll
+        for(uint j=0;j<4;++j) y[j]=v[(first+col+j)*s.vs+k];
+        #pragma unroll
+        for(uint i=0;i<4;++i) {
+            uint x=v[(first+row+i)*s.vs+k];
+            sums[i]+=popcount(x&y);
+        }
+    }
+    #pragma unroll
+    for(uint i=0;i<4;++i) {
+        uint4 value=simd_sum(sums[i]);
+        if(!lane) for(uint j=0;j<4;++j) {
+            gram[base+(row+i)*n+col+j]=value[j];
+            gram[base+(col+j)*n+row+i]=value[j];
+        }
+    }
+}
+
+// The stream supplies bits, not decoded addresses. Decode each packed
+// pointer once per column. The final partial column has zero selectors
+// for absent rows. All memory addresses here depend only on the layout.
+kernel void hot_indices(constant Shape& s [[buffer(0)]],device const uint* w [[buffer(1)]],
+        device const uint2* chunks [[buffer(2)]],device uint* indices [[buffer(3)]],
+        uint2 pos [[thread_position_in_grid]]) {
+    if (pos.x>=s.cols) return;
+    uint2 info=chunks[pos.y];
+    uint shift=info.x&31, off=info.x>>5;
+    device const uint* line=w+pos.x*s.stride;
+    uint idx=0,count=0;
+    for(uint j=0;j<info.y;j+=32) {
+        uint a=off+j/32;
+        uint x=line[a]>>shift;
+        if (shift && a+1<s.stride) x|=line[a+1]<<(32-shift);
+        x&=0xffffffffu>>(32-min(info.y-j,32u));
+        idx|=x ? j+ctz(x):0;
+        count+=popcount(x);
+    }
+    indices[pos.y*s.cols+pos.x]=count==1 ? idx : (count==0 ? 8192:8193);
+}
+
+// Each SIMD group computes 32 packed columns of one output coordinate.
+// A selected column at bit b is key[b/256,f] * psi^((2*f+1)*(b%256)).
+// Small chunks have one candidate per lane. For larger chunks shuffle
+// three factors instead of materializing up to 8192 expanded columns.
+// Shuffles, including selection of the key ring, keep indices off the bus.
+kernel void hot_gather(constant Shape& s [[buffer(0)]],device const uint2* chunks [[buffer(1)]],
+        device const uint* indices [[buffer(2)]],device const uint4* powers [[buffer(3)]],
+        device const uint2* key [[buffer(4)]],device uint* cm [[buffer(5)]],
+        uint2 pos [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {
+    uint col=pos.y*32+lane, slot=pos.x&255, rank=pos.x>>8;
+    uint f=frequency(slot);
+    uint2 sum=0, p=uint2(2013265921u,2130706433u);
+    uint4 low=powers[((2*f+1)*lane)&511];
+    uint4 high=powers[((2*f+1)*32*lane)&511];
+    for(uint i=0;i<s.chunks;++i) {
+        uint2 info=chunks[i];
+        uint idx=indices[i*s.cols+min(col,s.cols-1)];
+        uint2 value;
+        if (info.y<=32) {
+            uint bit=info.x+min(lane,info.y-1u);
+            uint k=(bit>>8)*2560+rank*256+slot;
+            uint4 x=powers[((2*f+1)*(bit&255))&511];
+            uint2 choice=uint2(product(x.x,key[k],p.x), product(x.z,key[k+1280],p.y));
+            value=simd_shuffle(choice,ushort(idx&31));
+        } else {
+            uint bit=info.x+(idx&8191);
+            uint base=info.x>>8, end=(info.x+info.y-1)>>8;
+            uint k=min(base+lane,end)*2560+rank*256+slot;
+            ushort ring=ushort(((bit>>8)-base)&31);
+            uint2 a=simd_shuffle(key[k],ring), b=simd_shuffle(key[k+1280],ring);
+            uint4 lo=simd_shuffle(low,ushort(bit&31));
+            uint4 hi=simd_shuffle(high,ushort((bit>>5)&7));
+            value=uint2(product(product(lo.x,hi.xy,p.x),a,p.x),
+                        product(product(lo.z,hi.zw,p.y),b,p.y));
+        }
+        sum+=idx<8192 ? value:uint2(0);
+        sum=min(sum,sum-p);
+    }
+    if (col<s.cols) {
+        uint off=col*2560+rank*512+f;
+        sum+=uint2(cm[off],cm[off+256]);
+        sum=min(sum,sum-p);
+        cm[off]=sum.x;
+        cm[off+256]=sum.y;
+    }
+}
+
+// For D = J+ XOR J-, popcount((W XOR J-) & D) - popcount(J- & D)
+// counts the positive matches minus the negative matches. The second
+// term is a public per-row bias, including when the two masks overlap.
+kernel void bin1_packed(constant Shape& s [[buffer(0)]],device const uint* w [[buffer(1)]],
+        device const uint* masks [[buffer(2)]],device int* y [[buffer(3)]],
+        constant uint* bias [[buffer(4)]],
+        uint2 pos [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {
+    uint row=pos.y*4, col=pos.x*8;
+    uint first=col/s.capacity*s.capacity, n=min(s.capacity,s.cols-first);
+    uint4 acc[4][2]={};
+    for(uint k=lane;k<s.stride;k+=32) {
+        uint4 x[2];
+        #pragma unroll
+        for(uint j=0;j<8;++j) x[j/4][j%4]=w[min(col+j,s.cols-1)*s.stride+k];
+        #pragma unroll
+        for(uint i=0;i<4;++i) {
+            uint a=masks[(row+i)*s.stride+k], b=masks[(row+i+256)*s.stride+k];
+            #pragma unroll
+            for(uint j=0;j<2;++j)
+                acc[i][j]+=popcount((x[j]^b)&a);
+        }
+    }
+    #pragma unroll
+    for(uint i=0;i<4;++i) {
+        #pragma unroll
+        for(uint j=0;j<2;++j) {
+            int4 value=int4(simd_sum(acc[i][j]))-int(bias[row+i]);
+            if (!lane) for(uint l=0;l<4 && col+4*j+l<s.cols;++l)
+                y[first*256+(row+i)*n+(col-first)+4*j+l]=value[l];
+        }
+    }
+}
+
+// Transpose 32 columns in registers. A signed dot product costs eight
+// popcounts after the transpose. The host supplies sign bit plane last.
+kernel void fold_packed(constant Shape& s [[buffer(0)]],device const uint* w [[buffer(1)]],
+        constant uint* alpha [[buffer(2)]],device int* z [[buffer(3)]],
+        uint2 pos [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {
+    uint word=pos.x, first=pos.y*s.capacity, n=min(s.capacity,s.cols-first);
+    int sum=0;
+    for(uint col=0;col<n;col+=32) {
+        uint x=col+lane<n ? w[(first+col+lane)*s.stride+word]:0;
+        #pragma unroll
+        for(uint j=1;j<32;j*=2) {
+            uint v=simd_shuffle_xor(x,ushort(j)), m=0xffffffffu/((1u<<j)+1u);
+            x=(lane&j) ? ((v>>j)&m)|(x&~m):(x&m)|((v<<j)&~m);
+        }
+        #pragma unroll
+        for(uint j=0;j<8;++j)
+            sum+=int(popcount(x&alpha[pos.y*32+col/4+j]))*(j==7 ? -128:int(1u<<j));
+    }
+    z[(pos.y*s.stride+word)*32+lane]=sum;
+}

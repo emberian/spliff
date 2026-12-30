@@ -40,28 +40,6 @@ operators-*/
 *.fatbin
 *.ptx
 
-# Standalone driver binaries built in-directory by Makefiles
-/prover/libspliff/spliff_prove
-/prover/libspliff/spliff_verify
-/prover/streaming-low-ram/stream
-/prover/streaming-low-ram/stream-verify
-/prover/linux-avx512-vulkan-xdna2/cone-*
-/prover/cuda-tensorcore/prover
-/prover/cuda-tensorcore/verify
-/prover/cuda-tensorcore/reference
-/prover/cuda-tensorcore/inner
-/apps/heterogeneous-dag/prove
-/apps/heterogeneous-dag/verify
-/apps/homomorphic-delegation/suite
-/apps/homomorphic-delegation/verify
-/apps/certified-optimization/bench
-/apps/certified-optimization/test_opt
-/apps/certified-optimization/verify
-/apps/certified-optimization/rv_count
-/apps/semvm-contracts/wordcone
-/apps/semvm-contracts/check
-/apps/semvm-contracts/test
-
 # Ephemeral logs and transient proof/witness dumps
 *.log
 *.proof

@@ -1,27 +1,33 @@
 # SPLIFF — Short-Integer Positive-Cone Lattice Folding
-# Tasteful top-level developer & verification entrypoint (macOS & Linux x86_64)
+# Unified Zero-C++ Rust + Lean 4.37.1 Entrypoint
 
 SHELL := /bin/sh
 PYTHON ?= PYTHONDONTWRITEBYTECODE=1 python3 -B
 
-.PHONY: help quickstart verify-cones lean lean-zkevm hygiene paper test-packaging clean-scratch
+.PHONY: help quickstart test wasm ratchet lean lean-zkevm hygiene paper
 
 help:
-	@printf "SPLIFF top-level targets:\n"
-	@printf "  make quickstart      Build standalone verifier & run end-to-end ZK proof smoke check\n"
-	@printf "  make verify-cones    Verify single-source Lean CONE1 circuit certificates & KATs\n"
-	@printf "  make lean            Build stdlib-only Lean 4.37.1 core mechanization (lean/)\n"
-	@printf "  make lean-zkevm      Build Lean 4.37.1 Osaka zkEVM circuit & bus proofs\n"
-	@printf "  make paper           Verify numeric provenance, build paper/main.pdf & check Hexagon bundle\n"
-	@printf "  make hygiene         Run repository public-hygiene & packaging audit\n"
-	@printf "  make test-packaging  Run repository packaging & reproducibility test suite\n"
+	@printf "SPLIFF v0.3 top-level targets:\n"
+	@printf "  make quickstart  Build & run standalone zero-replay SPLF60 verifier + core tests\n"
+	@printf "  make test        Run unified Rust workspace tests (cargo test --workspace --release)\n"
+	@printf "  make wasm        Build & benchmark #![no_std] zero-import wasm32+simd128 verifier\n"
+	@printf "  make ratchet     Verify high-water-mark performance & size ratchets (benchmarks/ratchet.toml)\n"
+	@printf "  make lean        Build stdlib-only Lean 4.37.1 mechanization (lean/)\n"
+	@printf "  make lean-zkevm  Build Lean 4.37.1 Osaka zkEVM specification\n"
+	@printf "  make paper       Verify numeric provenance, build paper/main.pdf & check Hexagon bundle\n"
+	@printf "  make hygiene     Run strict One-Engine / Zero-C++ / public-hygiene repository audit\n"
 
-quickstart: verify-cones
-	@printf "=== Building & running standalone zero-replay SPLIFF proof smoke check ===\n"
-	@$(MAKE) -C apps/heterogeneous-dag test
+quickstart:
+	cargo test --release -p spliff-core -p spliff-verify
 
-verify-cones:
-	@$(PYTHON) prover/circuit-certificate/certify_circuits.py
+test:
+	cargo test --workspace --release
+
+wasm:
+	node scripts/bench_wasm_verify.mjs
+
+ratchet:
+	cargo run --release -p spliff-cli -- ratchet check
 
 lean:
 	cd lean && lake build
@@ -35,7 +41,4 @@ paper:
 	@$(PYTHON) paper/check_release.py
 
 hygiene:
-	@$(PYTHON) scripts/hygiene_audit.py
-
-test-packaging:
-	@$(PYTHON) scripts/test_packaging.py
+	@$(PYTHON) scripts/hygiene_audit.py --v03-strict

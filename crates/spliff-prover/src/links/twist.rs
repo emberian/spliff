@@ -1,0 +1,346 @@
+//! Sparse address-side Twist. Each occupied address owns a time-ordered
+//! run of events. Binding a bit merges only sibling runs. A run without a
+//! sibling can carry its common equality factor without visiting its events.
+use super::*;
+use spliff_core::{field::add60, TwistMemSpec};
+use spliff_verify::links::protocol::{row_log, Read};
+use std::ops::Range;
+
+#[derive(Clone)]
+struct Run {
+    addr: u64,
+    events: Range<usize>,
+    scale: F,
+    pending: usize,
+    // Sum of reads times strictly earlier writes, including all bound bits.
+    sum: F,
+    // Mixed term with the odd sibling, computed while merging their indices.
+    cross: F,
+}
+
+impl Run {
+    fn apply_pending(&mut self, weights: &[F]) {
+        if self.pending != 1 {
+            self.scale = self.scale.mul(weights[self.pending]);
+            self.pending = 1;
+        }
+    }
+}
+
+pub(crate) struct Sparse {
+    runs: Vec<Run>,
+    order: Vec<usize>,
+    merged: Vec<usize>,
+    values: Vec<F>,
+    weights: Vec<F>,
+    lanes: usize,
+    n: usize,
+}
+
+impl Twist for Matrix<'_> {
+    fn twist_spec(&self, id: usize) -> (&Layout, &TwistMemSpec) {
+        (self.l, &self.s.twist_memories[id])
+    }
+    fn twist_address(&self, t: usize, u: usize, chunks: &[Chunk]) -> Option<u64> {
+        self.address(t, u, chunks)
+    }
+    fn twist_bit(&self, t: usize, u: usize, w: usize) -> u8 {
+        self.row(t, u)[w]
+    }
+}
+
+/// The matrix and packed folded witness use the same memory and sumcheck order.
+pub(crate) trait Twist {
+    fn twist_spec(&self, id: usize) -> (&Layout, &TwistMemSpec);
+    fn twist_address(&self, t: usize, u: usize, chunks: &[Chunk]) -> Option<u64>;
+    fn twist_bit(&self, t: usize, u: usize, w: usize) -> u8;
+
+    fn delta(&self, id: usize, u: usize) -> u64 {
+        let (_, mem) = self.twist_spec(id);
+        let t = mem.accessor_table as usize;
+        let sum = mem
+            .delta_wires
+            .iter()
+            .map(|&(i, k)| i128::from(k) * i128::from(self.twist_bit(t, u, i as usize)))
+            .sum::<i128>();
+        signed60(sum)
+    }
+
+    // Event IDs sort by time, with all reads before the write at that time.
+    fn events(&self, id: usize, offsets: &[usize]) -> Option<Vec<(u64, usize)>> {
+        let (layout, mem) = self.twist_spec(id);
+        let t = mem.accessor_table as usize;
+        let mut events = Vec::with_capacity(layout.n[t].checked_mul(offsets.len() + 1)?);
+        for u in 0..layout.n[t] {
+            let addr = self.twist_address(t, u, &mem.addr_chunks)?;
+            for &offset in offsets {
+                events.push((addr.checked_add(offset as u64)?, events.len()));
+            }
+            events.push((addr, events.len()));
+        }
+        events.sort_unstable();
+        Some(events)
+    }
+
+    fn memory(&self, id: usize, offset: usize) -> Option<Vec<u64>> {
+        let events = self.events(id, &[offset])?;
+        let mut values = vec![0; events.len() / 2];
+        for run in events.chunk_by(|a, b| a.0 == b.0) {
+            let mut prefix = 0;
+            for &(_, i) in run {
+                if i & 1 == 0 {
+                    values[i / 2] = prefix;
+                } else {
+                    prefix = add60(prefix, self.delta(id, i / 2));
+                }
+            }
+        }
+        Some(values)
+    }
+
+    fn sparse(&self, id: usize, reads: &[Read]) -> Option<Sparse> {
+        let (layout, mem) = self.twist_spec(id);
+        let t = mem.accessor_table as usize;
+        let offsets: Vec<_> = reads.iter().map(|r| r.offset).collect();
+        let events = self.events(id, &offsets)?;
+        let lanes = reads.len() + 1;
+        let mut values = vec![F::ZERO; events.len()];
+        for (j, read) in reads.iter().enumerate() {
+            for (row, y) in values.chunks_exact_mut(lanes).zip(eq_table(&read.pt)) {
+                row[j] = read.coeff.mul(y);
+            }
+        }
+        for (u, row) in values.chunks_exact_mut(lanes).enumerate() {
+            row[lanes - 1] = F::from_scalar(self.delta(id, u));
+        }
+        Some(Sparse::new(events, values, lanes, 1 << row_log(layout, t)))
+    }
+}
+
+impl Sparse {
+    fn new(events: Vec<(u64, usize)>, values: Vec<F>, lanes: usize, n: usize) -> Self {
+        let mut runs = Vec::new();
+        let mut order = Vec::with_capacity(events.len());
+        for run in events.chunk_by(|a, b| a.0 == b.0) {
+            let start = order.len();
+            let mut prefix = 0;
+            let mut sum = F::ZERO;
+            for &(_, i) in run {
+                order.push(i);
+                if i % lanes == lanes - 1 {
+                    // The unbound write deltas are still base-field scalars.
+                    prefix = add60(prefix, values[i].0[0]);
+                } else {
+                    sum = sum.add(values[i].scale(prefix));
+                }
+            }
+            runs.push(Run {
+                addr: run[0].0,
+                events: start..order.len(),
+                scale: F::ONE,
+                pending: 1,
+                sum,
+                cross: F::ZERO,
+            });
+        }
+        // Share up to five consecutive equality factors across unpaired runs.
+        let mut weights = vec![F::ZERO; 2 * runs.len().clamp(2, 32).next_power_of_two()];
+        weights[1] = F::ONE;
+        Self {
+            weights,
+            runs,
+            merged: vec![0; order.len()],
+            order,
+            values,
+            lanes,
+            n,
+        }
+    }
+
+    pub fn round(&mut self) -> [F; 3] {
+        let mut diag = [F::ZERO; 2];
+        let mut cross = F::ZERO;
+        for pair in self.runs.chunk_by_mut(|a, b| a.addr >> 1 == b.addr >> 1) {
+            for run in pair.iter() {
+                let side = run.addr as usize & 1;
+                diag[side] = diag[side].add(run.sum);
+            }
+            let [left, right] = pair else { continue };
+            left.apply_pending(&self.weights);
+            right.apply_pending(&self.weights);
+            // Merge the two chronological streams once, keeping only indices
+            // in scratch. A read sees the other side's prefix before its row.
+            let mut a = &self.order[left.events.clone()];
+            let mut b = &self.order[right.events.clone()];
+            let mut prefix = [F::ZERO; 2];
+            let mut mixed = F::ZERO;
+            for dst in &mut self.merged[left.events.start..right.events.end] {
+                let side = if b.is_empty() || (!a.is_empty() && a[0] < b[0]) {
+                    *dst = a[0];
+                    a = &a[1..];
+                    0
+                } else {
+                    *dst = b[0];
+                    b = &b[1..];
+                    1
+                };
+                let value = self.values[*dst];
+                if *dst % self.lanes == self.lanes - 1 {
+                    prefix[side] = prefix[side].add(value);
+                } else {
+                    mixed = mixed.add(value.mul(prefix[1 - side]));
+                }
+            }
+            left.cross = mixed.mul(left.scale).mul(right.scale);
+            cross = cross.add(left.cross);
+        }
+        // g(t) = (1-t)² diag[0] + t² diag[1] + t(1-t) cross.
+        let twice = diag[1].add(diag[1]).sub(cross);
+        [diag[0], diag[1], diag[0].add(twice).add(twice)]
+    }
+
+    pub fn bind(&mut self, x: F) {
+        // The leading 1 encodes the empty suffix. Appending bit b maps
+        // index i to 2*i+b. Descending order preserves the old products.
+        let limit = self.weights.len() / 2;
+        for i in (1..limit).rev() {
+            let high = self.weights[i].mul(x);
+            self.weights[2 * i] = self.weights[i].sub(high);
+            self.weights[2 * i + 1] = high;
+        }
+        let factor = [F::ONE.sub(x), x];
+        let square = factor.map(|v| v.mul(v));
+        let mixed = factor[0].mul(x);
+        let (mut src, mut dst) = (0, 0);
+        while src < self.runs.len() {
+            let mut run = self.runs[src].clone();
+            src += 1;
+            let side = run.addr as usize & 1;
+            run.addr >>= 1;
+            // Isolated addresses with a single access have no earlier write.
+            if run.sum != F::ZERO {
+                run.sum = run.sum.mul(square[side]);
+            }
+            if let Some(next) = self.runs.get(src).filter(|b| b.addr >> 1 == run.addr) {
+                run.sum = run
+                    .sum
+                    .add(next.sum.mul(square[1]))
+                    .add(run.cross.mul(mixed));
+                for (range, weight) in [
+                    (run.events.clone(), run.scale.mul(factor[0])),
+                    (next.events.clone(), next.scale.mul(x)),
+                ] {
+                    for &i in &self.order[range] {
+                        self.values[i] = self.values[i].mul(weight);
+                    }
+                }
+                run.events.end = next.events.end;
+                self.order[run.events.clone()].copy_from_slice(&self.merged[run.events.clone()]);
+                run.scale = F::ONE;
+                src += 1;
+            } else {
+                run.pending = 2 * run.pending + side;
+                if run.pending >= limit {
+                    run.apply_pending(&self.weights);
+                }
+            }
+            self.runs[dst] = run;
+            dst += 1;
+        }
+        self.runs.truncate(dst);
+    }
+
+    pub fn time(mut self) -> (Vec<F>, Vec<F>) {
+        for mut run in self.runs {
+            run.apply_pending(&self.weights);
+            if run.scale != F::ONE {
+                for &i in &self.order[run.events] {
+                    self.values[i] = self.values[i].mul(run.scale);
+                }
+            }
+        }
+        let mut a = vec![F::ZERO; self.n];
+        let mut v = vec![F::ZERO; self.n];
+        let mut prev = F::ZERO;
+        for (u, row) in self.values.chunks_exact(self.lanes).enumerate() {
+            let (&write, reads) = row.split_last().unwrap();
+            a[u] = reads.iter().copied().fold(F::ZERO, F::add);
+            v[u] = prev;
+            prev = prev.add(write);
+        }
+        // Padded time points have no access but still observe the final prefix.
+        v[self.values.len() / self.lanes..].fill(prev);
+        (a, v)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sparse_rounds_match_strict_time_prefixes() {
+        // Interleaved siblings, repeated reads/writes, and a long gap
+        // between occupied address bits. The last three time rows are padding.
+        let high = 1u64 << 60;
+        let bases = [high, 0, 1, 3, high + 1, 0, 7, high, 1, 7, 3, high + 3, 0];
+        let offsets = [0, 1, 3, 1];
+        let lanes = offsets.len() + 1;
+        let mut tr = Transcript::new(&[7; 32], &[1; 32]);
+        let mut values = Vec::new();
+        let mut addr = Vec::new();
+        for (u, base) in bases.iter().enumerate() {
+            for offset in offsets {
+                addr.push(base + offset);
+                values.push(tr.draw_slot8(b"read"));
+            }
+            addr.push(*base);
+            values.push(F::from_scalar(signed60(u as i128 - 6)));
+        }
+        let mut events: Vec<_> = addr.iter().copied().zip(0..).collect();
+        events.sort_unstable();
+        let mut state = Sparse::new(events, values.clone(), lanes, 16);
+        for depth in 0..61 {
+            // Enumerate each read and all strictly earlier writes at grid points.
+            let expected = [0, 1, 2].map(|t| {
+                let weight = [F::from_scalar(signed60(1 - t)), F::from_scalar(t as u64)];
+                let eval = |i: usize| values[i].mul(weight[addr[i] as usize & 1]);
+                let mut sum = F::ZERO;
+                for u in 0..bases.len() {
+                    for i in u * lanes..(u + 1) * lanes - 1 {
+                        for j in (lanes - 1..u * lanes).step_by(lanes) {
+                            if addr[i] >> 1 == addr[j] >> 1 {
+                                sum = sum.add(eval(i).mul(eval(j)));
+                            }
+                        }
+                    }
+                }
+                sum
+            });
+            assert_eq!(state.round(), expected, "address bit {depth}");
+            let x = match depth {
+                3 => F::ZERO,
+                60 => F::ONE,
+                _ => tr.draw_slot8(b"bind"),
+            };
+            state.bind(x);
+            for (a, v) in addr.iter_mut().zip(&mut values) {
+                *v = v.mul(if *a & 1 == 0 { F::ONE.sub(x) } else { x });
+                *a >>= 1;
+            }
+        }
+        let (a, v) = state.time();
+        let mut prefix = F::ZERO;
+        for u in 0..16 {
+            assert_eq!(v[u], prefix);
+            let mut reads = F::ZERO;
+            if u < bases.len() {
+                for &v in &values[u * lanes..(u + 1) * lanes - 1] {
+                    reads = reads.add(v);
+                }
+                prefix = prefix.add(values[(u + 1) * lanes - 1]);
+            }
+            assert_eq!(a[u], reads);
+        }
+    }
+}

@@ -1,0 +1,217 @@
+//! Domain-separated BLAKE3 Fiat-Shamir transcript & deterministic XOF challenge draws.
+
+use crate::field::{Slot8, E4, P60, PM60_D};
+
+pub const BEGIN_DOMAIN: [u8; 32] = *b"spliff/pm60/begin/v2............";
+pub const NONCE_DOMAIN: [u8; 32] = *b"spliff/pm60/nonce/v2............";
+pub const CASCADE_DOMAIN: [u8; 32] = *b"spliff/pm60/cascade/v2..........";
+
+#[derive(Clone)]
+pub struct Transcript {
+    hasher: blake3::Hasher,
+}
+
+impl Transcript {
+    pub fn new(domain: &[u8; 32], vk_digest: &[u8; 32]) -> Self {
+        let mut hasher = blake3::Hasher::new_keyed(domain);
+        hasher.update(b"SPLIFF-PM60-V2");
+        hasher.update(vk_digest);
+        Self { hasher }
+    }
+
+    pub fn cascade() -> Self {
+        Self::new(&CASCADE_DOMAIN, &[0; 32])
+    }
+
+    // All lengths are byte counts, independent of the target word size.
+    #[inline]
+    fn frame(&mut self, kind: u8, label: &[u8], n: usize) {
+        self.hasher.update(&[kind]);
+        self.hasher.update(&(label.len() as u64).to_le_bytes());
+        self.hasher.update(label);
+        self.hasher.update(&(n as u64).to_le_bytes());
+    }
+
+    #[inline]
+    pub fn absorb_bytes(&mut self, label: &[u8], data: &[u8]) {
+        self.frame(1, label, data.len());
+        self.hasher.update(data);
+    }
+
+    #[inline]
+    pub fn absorb_u64(&mut self, v: u64) {
+        self.frame(2, &[], 8);
+        self.hasher.update(&v.to_le_bytes());
+    }
+
+    #[inline]
+    pub fn absorb_slot8(&mut self, s: &Slot8) {
+        self.frame(3, &[], 64);
+        for &w in &s.0 {
+            self.hasher.update(&w.to_le_bytes());
+        }
+    }
+
+    #[inline]
+    pub fn absorb_e4(&mut self, e: &E4) {
+        self.frame(7, &[], 32);
+        for &w in &e.0 {
+            self.hasher.update(&w.to_le_bytes());
+        }
+    }
+
+    pub fn draw_e4(&mut self, tag: &[u8]) -> E4 {
+        let seed = self.squeeze_digest(tag);
+        let mut xof = blake3::Hasher::new_keyed(&seed).finalize_xof();
+        let mut out = [0u64; 4];
+        let mut i = 0;
+        while i < 4 {
+            let mut buf = [0u8; 8];
+            xof.fill(&mut buf);
+            let w = u64::from_le_bytes(buf) & ((1u64 << 60) - 1);
+            if w < P60 {
+                out[i] = w;
+                i += 1;
+            }
+        }
+        E4(out)
+    }
+
+    pub fn squeeze_digest(&mut self, tag: &[u8]) -> [u8; 32] {
+        self.frame(5, tag, 32);
+        let d = *self.hasher.finalize().as_bytes();
+        self.frame(6, &[], d.len());
+        self.hasher.update(&d);
+        d
+    }
+
+    pub fn draw_u64_p60(&mut self, tag: &[u8]) -> u64 {
+        let seed = self.squeeze_digest(tag);
+        let mut xof = blake3::Hasher::new_keyed(&seed).finalize_xof();
+        loop {
+            let mut buf = [0u8; 8];
+            xof.fill(&mut buf);
+            let w = u64::from_le_bytes(buf) & ((1u64 << 60) - 1);
+            if w < P60 {
+                return w;
+            }
+        }
+    }
+
+    pub fn draw_slot8(&mut self, tag: &[u8]) -> Slot8 {
+        let seed = self.squeeze_digest(tag);
+        let mut xof = blake3::Hasher::new_keyed(&seed).finalize_xof();
+        let mut out = [0u64; 8];
+        let mut i = 0;
+        // Read each XOF block once. Rejection still consumes consecutive
+        // little-endian words, and the reader is local to this challenge.
+        loop {
+            let mut buf = [0u8; 64];
+            xof.fill(&mut buf);
+            for &word in buf.as_chunks::<8>().0 {
+                let w = u64::from_le_bytes(word) & ((1u64 << 60) - 1);
+                if w < P60 {
+                    out[i] = w;
+                    i += 1;
+                    if i == out.len() {
+                        return Slot8(out);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Nonzero quinary unit challenge `c ∈ {-2, -1, 0, 1, 2}^64 \ {0}` (`||c||_∞ <= 2 <= 63`).
+    pub fn draw_quinary_unit(digest: &[u8; 32]) -> [i8; PM60_D] {
+        let mut xof = blake3::Hasher::new_keyed(digest).finalize_xof();
+        loop {
+            let mut c = [0i8; PM60_D];
+            let mut nonzero = false;
+            let mut i = 0;
+            while i < PM60_D {
+                let mut bytes = [0; 64];
+                xof.fill(&mut bytes);
+                for b in bytes {
+                    if b >= 250 {
+                        continue;
+                    }
+                    let v = (b % 5) as i8 - 2;
+                    if v != 0 {
+                        nonzero = true;
+                    }
+                    c[i] = v;
+                    i += 1;
+                    if i == PM60_D {
+                        break;
+                    }
+                }
+            }
+            if nonzero {
+                return c;
+            }
+        }
+    }
+}
+
+impl Transcript {
+    pub fn absorb_rings(&mut self, label: &[u8], rings: &[crate::Ring60]) {
+        self.frame(4, label, core::mem::size_of_val(rings));
+        #[cfg(target_endian = "little")]
+        {
+            // SAFETY: arrays of u64 have no padding. The byte slice shares the
+            // input's lifetime and never outlives this call.
+            let bytes = unsafe {
+                core::slice::from_raw_parts(
+                    rings.as_ptr().cast::<u8>(),
+                    core::mem::size_of_val(rings),
+                )
+            };
+            self.hasher.update(bytes);
+        }
+        #[cfg(target_endian = "big")]
+        {
+            let bytes: alloc::vec::Vec<_> = rings
+                .iter()
+                .flatten()
+                .flat_map(|v| v.to_le_bytes())
+                .collect();
+            self.hasher.update(&bytes);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn typed_prefixes_and_domains() {
+        let digest = |domain: &[u8; 32], write: fn(&mut Transcript)| {
+            let mut t = Transcript::new(domain, &[0; 32]);
+            write(&mut t);
+            t.squeeze_digest(b"end")
+        };
+        let d = digest(&BEGIN_DOMAIN, |_| {});
+        assert_ne!(d, digest(&NONCE_DOMAIN, |_| {}));
+        assert_ne!(d, digest(&CASCADE_DOMAIN, |_| {}));
+        assert_ne!(
+            digest(&BEGIN_DOMAIN, |t| t.absorb_bytes(b"x", &[0; 512])),
+            digest(&BEGIN_DOMAIN, |t| t.absorb_rings(b"x", &[[0; 64]]))
+        );
+        assert_ne!(
+            digest(&BEGIN_DOMAIN, |t| t.absorb_slot8(&Slot8::ZERO)),
+            digest(&BEGIN_DOMAIN, |t| for _ in 0..8 {
+                t.absorb_u64(0)
+            })
+        );
+        assert_ne!(
+            digest(&BEGIN_DOMAIN, |t| {
+                t.squeeze_digest(b"ab");
+                t.squeeze_digest(b"c");
+            }),
+            digest(&BEGIN_DOMAIN, |t| {
+                t.squeeze_digest(b"a");
+                t.squeeze_digest(b"bc");
+            })
+        );
+    }
+}

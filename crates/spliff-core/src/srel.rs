@@ -1,0 +1,1347 @@
+//! `.srel` (`Spliff Relation`) single-file multi-table IR.
+//!
+//! Replaces legacy `.cone` + `.bcone` + `.zmeta` + `cones_manifest.tsv` with ONE canonical
+//! Lean-emitted binary bundle (`vk_id = blake3(srel_bytes)`), natively supporting:
+//! - Sparse positive-cone integer linear/quadratic gates `L w = u ⊙ v` over `Z`,
+//! - Zero-gate `Z`-one-hot pointer chunks (`∑_{v < 2^w} e_v = 1` over `{0,1}` wires),
+//! - Virtual byte-carries (`8` carry bits per 64-bit `ADD`, `0` nonlinear gates),
+//! - Deterministic forward bit-sliced schedule verified against `L w = u ⊙ v` in Lean,
+//! - `Shout` static read-only tables (`virtual` uncommitted outputs),
+//! - `Twist` read-write register/RAM spaces with increments `Δ` + Vectorized Block Pointers,
+//! - `Hotwire` unordered multi-table cycle coverage (`σ_cyc ∈ [0, T)`, non-power-of-two `T`)
+//!   + virtual cross-table operand reads (`0` re-committed operands, `0` LogUp fractional GKR!),
+//! - Flat continuation state envelope (`Theorem 10.6` zero union-bound security loss).
+
+use alloc::{string::String, vec::Vec};
+
+pub const SREL_MAGIC: &[u8; 8] = b"SREL\x01\x00\x00\x00";
+
+/// Explicit zero-skipping & side-channel hygiene policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrivacyMode {
+    /// Strict secret-independent control flow & memory access (no data-dependent ring skipping).
+    ZkConstantTime,
+    /// Skips only publicly/structurally zero wire ranges (padding / public shape masks).
+    ZkStructuralZeroSkip,
+}
+
+/// Straight-line topological forward bit-slice step (executes across 32/64/512 instances per word).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BitSliceOp {
+    /// Load witness/hint bit-plane `hint_idx` into wire `dst`.
+    Hint { dst: u32, hint_idx: u32 },
+    /// `dst = a & b`
+    And { dst: u32, a: u32, b: u32 },
+    /// `dst = a ^ b`
+    Xor { dst: u32, a: u32, b: u32 },
+    /// `dst = ~a` (against all-ones active instance mask)
+    Not { dst: u32, a: u32 },
+    /// `dst = majority3(a, b, c) = (a & b) | ((a ^ b) & c)` (`1`-cycle `lop3`/`VPTERNLOGD`)
+    Maj3 { dst: u32, a: u32, b: u32, c: u32 },
+    /// 2-row 5/7-input positive-cone skip adder writing `(sum_lo, carry_hi)`.
+    SkipAdd {
+        dst_lo: u32,
+        dst_hi: u32,
+        inputs: [u32; 7],
+    },
+}
+
+/// Zero-gate `Z`-one-hot chunk (`∑_{v=0}^{2^width - 1} wire[base_wire + v] = 1` over `Z`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OneHotChunkSpec {
+    pub base_wire: u32,
+    pub log_width: u8,
+}
+
+/// The constraint on the integer linear form returned by [`SparseRow::coefficients`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowKind {
+    /// L(w) = 0.
+    Linear,
+    /// `L(w) = w[a] * w[b]`.
+    Product(u32, u32),
+    /// L(w) is 0 or 1.
+    AffineBit,
+    /// L(w) = 0 with power-of-two weights.
+    Weighted,
+}
+
+/// One sparse integer constraint. Use the constructors, [`Self::kind`] and
+/// [`Self::coefficients`] to work with logical wires, including shifted terms.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SparseRow {
+    /// Raw storage retained for ordinary row literals. May contain a tag
+    /// and packed shifts. Never use these words as wire indices.
+    #[doc(hidden)]
+    pub terms: Vec<(u32, i8)>,
+    /// The two physical inputs for a product gate, if present.
+    pub mul_pair: Option<(u32, u32)>,
+}
+
+impl SparseRow {
+    // These markers never occur on the wire. The decoder reserves u32::MAX
+    // for every tag, even when the coefficient is zero.
+    const BIT: (u32, i8) = (u32::MAX, 0);
+    const WEIGHTED: (u32, i8) = (u32::MAX, 1);
+    const WIRE_BITS: u32 = 24;
+    const WIRE_MASK: u32 = (1 << Self::WIRE_BITS) - 1;
+    const MAX_SHIFT: u32 = 34;
+
+    /// Require L(w) = 0.
+    pub fn linear(terms: Vec<(u32, i8)>) -> Self {
+        assert!(terms.iter().all(|&(i, _)| i != u32::MAX));
+        Self {
+            terms,
+            mul_pair: None,
+        }
+    }
+
+    /// Require `L(w) = w[a] * w[b]`.
+    pub fn product(terms: Vec<(u32, i8)>, a: u32, b: u32) -> Self {
+        Self {
+            mul_pair: Some((a, b)),
+            ..Self::linear(terms)
+        }
+    }
+
+    /// Require L(w) to be 0 or 1 without allocating a physical product wire.
+    pub fn affine_bit(terms: Vec<(u32, i8)>) -> Self {
+        let mut row = Self::linear(terms);
+        row.terms.insert(0, Self::BIT);
+        row
+    }
+
+    /// Each (wire, coefficient, shift) contributes coefficient * 2^shift.
+    pub fn weighted(terms: impl IntoIterator<Item = (u32, i8, u8)>) -> Self {
+        let terms = terms.into_iter();
+        let mut encoded = Vec::with_capacity(1 + terms.size_hint().0);
+        encoded.push(Self::WEIGHTED);
+        for (w, k, shift) in terms {
+            assert!(w <= Self::WIRE_MASK && u32::from(shift) <= Self::MAX_SHIFT);
+            encoded.push((w | u32::from(shift) << Self::WIRE_BITS, k));
+        }
+        Self {
+            terms: encoded,
+            mul_pair: None,
+        }
+    }
+
+    fn parts(&self) -> (RowKind, &[(u32, i8)]) {
+        match (self.mul_pair, self.terms.as_slice()) {
+            (Some((a, b)), terms) => (RowKind::Product(a, b), terms),
+            (None, [Self::BIT, terms @ ..]) => (RowKind::AffineBit, terms),
+            (None, [Self::WEIGHTED, terms @ ..]) => (RowKind::Weighted, terms),
+            (None, terms) => (RowKind::Linear, terms),
+        }
+    }
+
+    pub fn kind(&self) -> RowKind {
+        self.parts().0
+    }
+
+    pub fn is_affine_bit(&self) -> bool {
+        self.kind() == RowKind::AffineBit
+    }
+
+    /// Both ordinary and weighted zero equations commute with a linear fold.
+    pub fn is_linear(&self) -> bool {
+        matches!(self.kind(), RowKind::Linear | RowKind::Weighted)
+    }
+
+    /// Borrow the i8 terms of an ordinary, unweighted zero equation.
+    pub fn linear_terms(&self) -> Option<&[(u32, i8)]> {
+        match self.parts() {
+            (RowKind::Linear, terms) => Some(terms),
+            _ => None,
+        }
+    }
+
+    /// Relocate a constraint into a larger circuit, preserving the row tag
+    /// and each weight. Only weighted rows restrict wire IDs to 24 bits.
+    pub fn map_wires(&self, map: impl Fn(u32) -> u32) -> Self {
+        let (kind, terms) = self.parts();
+        if kind == RowKind::Weighted {
+            return Self::weighted(
+                terms
+                    .iter()
+                    .map(|&(w, k)| (map(w & Self::WIRE_MASK), k, (w >> Self::WIRE_BITS) as u8)),
+            );
+        }
+        let mut row = self.clone();
+        let start = row.terms.len() - terms.len();
+        for (w, _) in &mut row.terms[start..] {
+            *w = map(*w);
+            assert_ne!(*w, u32::MAX);
+        }
+        row.mul_pair = self.mul_pair.map(|(a, b)| (map(a), map(b)));
+        row
+    }
+
+    /// Output wire for the common single-term AND gate `w[out] = w[a] * w[b]`.
+    pub fn product_output(&self) -> Option<u32> {
+        match self.parts() {
+            (RowKind::Product(..), &[(out, 1)]) => Some(out),
+            _ => None,
+        }
+    }
+
+    /// Visit logical wire indices and signed, fully shifted coefficients.
+    pub fn coefficients(&self) -> impl ExactSizeIterator<Item = (u32, i64)> + '_ {
+        let (kind, terms) = self.parts();
+        terms.iter().map(move |&(w, k)| {
+            if kind == RowKind::Weighted {
+                let wire = w & Self::WIRE_MASK;
+                (wire, i64::from(k).wrapping_shl(w >> Self::WIRE_BITS))
+            } else {
+                (w, i64::from(k))
+            }
+        })
+    }
+
+    pub fn wires_in_range(&self, width: u32) -> bool {
+        self.mul_pair.is_none_or(|(a, b)| a < width && b < width)
+            && self.coefficients().all(|(i, _)| i < width)
+    }
+
+    fn valid_word(kind: RowKind, w: u32) -> bool {
+        w != u32::MAX && (kind != RowKind::Weighted || w >> Self::WIRE_BITS <= Self::MAX_SHIFT)
+    }
+
+    // The tag follows the five-byte terms. Read it before allocating so a
+    // tagged row has room for its marker without shifting the payload.
+    fn decode(r: &mut Reader<'_>) -> Option<Self> {
+        let count = usize::from(r.u16()?);
+        let mut payload = Reader(r.take(count * 5)?);
+        let kind = match r.u8()? {
+            0 => RowKind::Linear,
+            1 => RowKind::Product(r.u32()?, r.u32()?),
+            2 => RowKind::AffineBit,
+            3 => RowKind::Weighted,
+            _ => return None,
+        };
+        let (marker, mul_pair) = match kind {
+            RowKind::Linear => (None, None),
+            RowKind::Product(a, b) => (None, Some((a, b))),
+            RowKind::AffineBit => (Some(Self::BIT), None),
+            RowKind::Weighted => (Some(Self::WEIGHTED), None),
+        };
+        let mut terms = Vec::with_capacity(count + usize::from(marker.is_some()));
+        terms.extend(marker);
+        for _ in 0..count {
+            let w = payload.u32()?;
+            if !Self::valid_word(kind, w) {
+                return None;
+            }
+            terms.push((w, payload.u8()? as i8));
+        }
+        Some(Self { terms, mul_pair })
+    }
+
+    fn encode(&self, out: &mut Vec<u8>) -> Option<()> {
+        let (kind, terms) = self.parts();
+        out.extend_from_slice(&u16::try_from(terms.len()).ok()?.to_le_bytes());
+        for &(w, k) in terms {
+            if !Self::valid_word(kind, w) {
+                return None;
+            }
+            out.extend_from_slice(&w.to_le_bytes());
+            out.push(k as u8);
+        }
+        match kind {
+            RowKind::Linear => out.push(0),
+            RowKind::Product(u, v) => {
+                out.push(1);
+                out.extend_from_slice(&u.to_le_bytes());
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            RowKind::AffineBit => out.push(2),
+            RowKind::Weighted => out.push(3),
+        }
+        Some(())
+    }
+}
+
+/// Specification of a single execution/circuit table inside an `.srel` bundle.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TableSpec {
+    pub name: String,
+    /// Total committed `{0,1}` wires per single logical row (`wire 0 = const 0`, `wire 1 = const 1`).
+    pub num_wires: u32,
+    /// Leading public input wires tied to statement (`0` for private internal tables).
+    pub public_ties: u32,
+    /// Number of external hint bit-planes consumed by `forward_schedule`.
+    pub num_hints: u32,
+    /// Zero-gate `Z`-one-hot pointer chunks embedded in this row.
+    pub onehot_chunks: Vec<OneHotChunkSpec>,
+    /// Linear, weighted, product and virtual bit constraints over the integers.
+    pub constraints: Vec<SparseRow>,
+    /// Verified forward bit-slice evaluator schedule.
+    pub forward_schedule: Vec<BitSliceOp>,
+}
+
+/// `Shout` static read-only lookup table (`bytecode`, `65536` byte-pair LUT, `SiLU`, `opcode_lut`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShoutRomSpec {
+    pub name: String,
+    pub log_entries: u8,
+    pub value_cols: Vec<Vec<i64>>,
+    pub reader_table: u16,
+    pub addr_chunks: Vec<OneHotChunkSpec>,
+    /// Virtual output linear hooks (`0` committed copy wires needed!).
+    pub virtual_out_id: u16,
+}
+
+/// `Twist` read-write register or RAM space with write increments `Δ` and vectorized block offsets.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TwistMemSpec {
+    pub name: String,
+    pub log_cells: u8,
+    /// Block window width `1` for scalar word/register access, `4..32` for vectorized precompile ports.
+    pub block_words: u16,
+    pub accessor_table: u16,
+    pub addr_chunks: Vec<OneHotChunkSpec>,
+    /// Bit-wires encoding signed/unsigned write increment `Δ(u) = v_new - v_old`.
+    pub delta_wires: Vec<(u32, i64)>,
+}
+
+/// Virtual operand read across tables via a `Hotwire` pointer (`0` re-committed operand bits).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VirtualOperandSpec {
+    pub source_table: u16,
+    pub target_space: u16,
+    pub word_offset: u16,
+}
+
+/// Start of a little-endian bit string (table, physical row, first wire).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Port(pub u16, pub u32, pub u32);
+
+/// Fixed wiring in the verification key. Each read consumer is one
+/// unsigned limb. The producer must have the same bound in the link field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WireLink {
+    Copy(Port, Port, u16),
+    Pin(Port, u8, u64),
+    /// (Shout index, value column, first reader wire, bits) on every row.
+    Rom(u16, u16, u32, u8),
+    /// (Twist index, first accessor wire, bits) before every increment.
+    Memory(u16, u32, u8),
+}
+
+impl WireLink {
+    /// Visit physical inputs, including every accessor of a virtual read.
+    pub fn visit(self, s: &SrelBundle, mut f: impl FnMut(Port, u32)) -> Option<()> {
+        match self {
+            Self::Copy(a, b, n) if n > 0 => {
+                f(a, n.into());
+                f(b, n.into());
+            }
+            Self::Pin(a, n @ 1..=64, v) if n == 64 || v >> n == 0 => f(a, n.into()),
+            Self::Rom(i, j, w, n @ 1..=32) => {
+                let rom = s.shout_roms.get(i as usize)?;
+                if rom.addr_chunks.len() < 2 || j as usize >= rom.value_cols.len() {
+                    return None;
+                }
+                f(Port(rom.reader_table, 0, w), n.into());
+            }
+            Self::Memory(i, w, n @ 1..=32) => {
+                let mem = s.twist_memories.get(i as usize)?;
+                f(Port(mem.accessor_table, 0, w), n.into());
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+
+    fn encode(self, out: &mut Vec<u8>) {
+        fn port(out: &mut Vec<u8>, Port(t, r, w): Port) {
+            out.extend(t.to_le_bytes());
+            out.extend(r.to_le_bytes());
+            out.extend(w.to_le_bytes());
+        }
+        match self {
+            Self::Copy(a, b, n) => {
+                out.push(0);
+                port(out, a);
+                port(out, b);
+                out.extend(n.to_le_bytes());
+            }
+            Self::Pin(a, n, v) => {
+                out.push(1);
+                port(out, a);
+                out.push(n);
+                out.extend(v.to_le_bytes());
+            }
+            Self::Rom(i, j, w, n) => {
+                out.push(2);
+                out.extend(i.to_le_bytes());
+                out.extend(j.to_le_bytes());
+                out.extend(w.to_le_bytes());
+                out.push(n);
+            }
+            Self::Memory(i, w, n) => {
+                out.push(3);
+                out.extend(i.to_le_bytes());
+                out.extend(w.to_le_bytes());
+                out.push(n);
+            }
+        }
+    }
+    fn decode(r: &mut Reader<'_>) -> Option<Self> {
+        let port = |r: &mut Reader<'_>| Some(Port(r.u16()?, r.u32()?, r.u32()?));
+        Some(match r.u8()? {
+            0 => Self::Copy(port(r)?, port(r)?, r.u16()?),
+            1 => Self::Pin(port(r)?, r.u8()?, r.i64()? as u64),
+            2 => Self::Rom(r.u16()?, r.u16()?, r.u32()?, r.u8()?),
+            3 => Self::Memory(r.u16()?, r.u32()?, r.u8()?),
+            _ => return None,
+        })
+    }
+}
+
+/// `Hotwire` cycle-pointer linking across unordered instruction/precompile tables (`σ_cyc ∈ [0, T)`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HotwireLinkSpec {
+    /// Participating `(table_idx, cycle_pointer_chunks, start_state_wires, end_state_wires)`.
+    pub regions: Vec<(u16, Vec<OneHotChunkSpec>, Vec<u32>, Vec<u32>)>,
+    pub virtual_reads: Vec<VirtualOperandSpec>,
+    /// Nonempty lists use Hotwire tag 2. Tag 1 retains its original bytes.
+    pub bindings: Vec<WireLink>,
+}
+
+/// Optional flat-continuation boundary digests (`Binary Jolt` Theorem 10.6 zero security loss).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ContinuationSpec {
+    pub chunk_index: u32,
+    pub total_chunks: u32,
+    pub start_state_digest: [u8; 32],
+    pub end_state_digest: [u8; 32],
+}
+
+/// Canonical `.srel` relation bundle (single-table hashes to 19-table zkEVMs).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SrelBundle {
+    pub name: String,
+    pub tables: Vec<TableSpec>,
+    pub shout_roms: Vec<ShoutRomSpec>,
+    pub twist_memories: Vec<TwistMemSpec>,
+    pub hotwire: Option<HotwireLinkSpec>,
+}
+
+impl SrelBundle {
+    /// Deterministic 32-byte verification-key identity `vk_id = blake3(canonical_bytes)`.
+    pub fn vk_digest(&self) -> [u8; 32] {
+        let bytes = self.encode();
+        *blake3::hash(&bytes).as_bytes()
+    }
+
+    /// Canonical little-endian `.srel` binary encoding (`SREL\x01\0\0\0`...).
+    /// Panics for invalid raw row terms or lengths exceeding the wire integer width.
+    pub fn encode(&self) -> Vec<u8> {
+        self.try_encode()
+            .expect("invalid SrelBundle term or length")
+    }
+
+    /// Checked canonical encoder rejecting invalid raw row terms and length overflow.
+    pub fn try_encode(&self) -> Option<Vec<u8>> {
+        let mut out = Vec::with_capacity(256);
+        out.extend_from_slice(SREL_MAGIC);
+        push_str(&mut out, &self.name)?;
+        out.extend_from_slice(&u32::try_from(self.tables.len()).ok()?.to_le_bytes());
+        for t in &self.tables {
+            push_str(&mut out, &t.name)?;
+            out.extend_from_slice(&t.num_wires.to_le_bytes());
+            out.extend_from_slice(&t.public_ties.to_le_bytes());
+            out.extend_from_slice(&t.num_hints.to_le_bytes());
+            out.extend_from_slice(&u32::try_from(t.onehot_chunks.len()).ok()?.to_le_bytes());
+            for c in &t.onehot_chunks {
+                out.extend_from_slice(&c.base_wire.to_le_bytes());
+                out.push(c.log_width);
+            }
+            out.extend_from_slice(&u32::try_from(t.constraints.len()).ok()?.to_le_bytes());
+            for r in &t.constraints {
+                r.encode(&mut out)?;
+            }
+            out.extend_from_slice(&u32::try_from(t.forward_schedule.len()).ok()?.to_le_bytes());
+            for op in &t.forward_schedule {
+                match *op {
+                    BitSliceOp::Hint { dst, hint_idx } => {
+                        out.push(0);
+                        out.extend_from_slice(&dst.to_le_bytes());
+                        out.extend_from_slice(&hint_idx.to_le_bytes());
+                    }
+                    BitSliceOp::And { dst, a, b } => {
+                        out.push(1);
+                        out.extend_from_slice(&dst.to_le_bytes());
+                        out.extend_from_slice(&a.to_le_bytes());
+                        out.extend_from_slice(&b.to_le_bytes());
+                    }
+                    BitSliceOp::Xor { dst, a, b } => {
+                        out.push(2);
+                        out.extend_from_slice(&dst.to_le_bytes());
+                        out.extend_from_slice(&a.to_le_bytes());
+                        out.extend_from_slice(&b.to_le_bytes());
+                    }
+                    BitSliceOp::Not { dst, a } => {
+                        out.push(3);
+                        out.extend_from_slice(&dst.to_le_bytes());
+                        out.extend_from_slice(&a.to_le_bytes());
+                    }
+                    BitSliceOp::Maj3 { dst, a, b, c } => {
+                        out.push(4);
+                        out.extend_from_slice(&dst.to_le_bytes());
+                        out.extend_from_slice(&a.to_le_bytes());
+                        out.extend_from_slice(&b.to_le_bytes());
+                        out.extend_from_slice(&c.to_le_bytes());
+                    }
+                    BitSliceOp::SkipAdd {
+                        dst_lo,
+                        dst_hi,
+                        inputs,
+                    } => {
+                        out.push(5);
+                        out.extend_from_slice(&dst_lo.to_le_bytes());
+                        out.extend_from_slice(&dst_hi.to_le_bytes());
+                        for x in inputs {
+                            out.extend_from_slice(&x.to_le_bytes());
+                        }
+                    }
+                }
+            }
+        }
+        out.extend_from_slice(&u32::try_from(self.shout_roms.len()).ok()?.to_le_bytes());
+        for rom in &self.shout_roms {
+            push_str(&mut out, &rom.name)?;
+            out.push(rom.log_entries);
+            out.extend_from_slice(&u32::try_from(rom.value_cols.len()).ok()?.to_le_bytes());
+            for col in &rom.value_cols {
+                out.extend_from_slice(&u32::try_from(col.len()).ok()?.to_le_bytes());
+                for &v in col {
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            out.extend_from_slice(&rom.reader_table.to_le_bytes());
+            push_chunks(&mut out, &rom.addr_chunks)?;
+            out.extend_from_slice(&rom.virtual_out_id.to_le_bytes());
+        }
+        out.extend_from_slice(&u32::try_from(self.twist_memories.len()).ok()?.to_le_bytes());
+        for mem in &self.twist_memories {
+            push_str(&mut out, &mem.name)?;
+            out.push(mem.log_cells);
+            out.extend_from_slice(&mem.block_words.to_le_bytes());
+            out.extend_from_slice(&mem.accessor_table.to_le_bytes());
+            push_chunks(&mut out, &mem.addr_chunks)?;
+            out.extend_from_slice(&u32::try_from(mem.delta_wires.len()).ok()?.to_le_bytes());
+            for &(w, weight) in &mem.delta_wires {
+                out.extend_from_slice(&w.to_le_bytes());
+                out.extend_from_slice(&weight.to_le_bytes());
+            }
+        }
+        match &self.hotwire {
+            None => out.push(0),
+            Some(hw) => {
+                out.push(if hw.bindings.is_empty() { 1 } else { 2 });
+                out.extend_from_slice(&u32::try_from(hw.regions.len()).ok()?.to_le_bytes());
+                for (table_idx, chunks, start_wires, end_wires) in &hw.regions {
+                    out.extend_from_slice(&table_idx.to_le_bytes());
+                    push_chunks(&mut out, chunks)?;
+                    push_u32_vec(&mut out, start_wires)?;
+                    push_u32_vec(&mut out, end_wires)?;
+                }
+                out.extend_from_slice(&u32::try_from(hw.virtual_reads.len()).ok()?.to_le_bytes());
+                for vr in &hw.virtual_reads {
+                    out.extend_from_slice(&vr.source_table.to_le_bytes());
+                    out.extend_from_slice(&vr.target_space.to_le_bytes());
+                    out.extend_from_slice(&vr.word_offset.to_le_bytes());
+                }
+                if !hw.bindings.is_empty() {
+                    out.extend(u32::try_from(hw.bindings.len()).ok()?.to_le_bytes());
+                    for link in &hw.bindings {
+                        link.encode(&mut out);
+                    }
+                }
+            }
+        }
+        Some(out)
+    }
+
+    /// Canonical `.srel` binary decoder (`decode(&b.encode()) == Some(b)`), rejecting invalid
+    /// tags, truncated frames, non-UTF-8 names, and any trailing bytes.
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let mut r = Reader(bytes);
+        let magic = r.take(8)?;
+        if magic != SREL_MAGIC {
+            return None;
+        }
+        let name = r.str()?;
+        let n_tables = r.u32()? as usize;
+        if n_tables > r.rem() {
+            return None;
+        }
+        let mut tables = Vec::with_capacity(n_tables.min(64));
+        for _ in 0..n_tables {
+            let t_name = r.str()?;
+            let num_wires = r.u32()?;
+            let public_ties = r.u32()?;
+            let num_hints = r.u32()?;
+            let onehot_chunks = r.chunks()?;
+            let constraints = r.rows()?;
+            let n_ops = r.u32()? as usize;
+            if n_ops > r.rem() {
+                return None;
+            }
+            let mut forward_schedule = Vec::with_capacity(n_ops.min(4096));
+            for _ in 0..n_ops {
+                let op = match r.u8()? {
+                    0 => BitSliceOp::Hint {
+                        dst: r.u32()?,
+                        hint_idx: r.u32()?,
+                    },
+                    1 => BitSliceOp::And {
+                        dst: r.u32()?,
+                        a: r.u32()?,
+                        b: r.u32()?,
+                    },
+                    2 => BitSliceOp::Xor {
+                        dst: r.u32()?,
+                        a: r.u32()?,
+                        b: r.u32()?,
+                    },
+                    3 => BitSliceOp::Not {
+                        dst: r.u32()?,
+                        a: r.u32()?,
+                    },
+                    4 => BitSliceOp::Maj3 {
+                        dst: r.u32()?,
+                        a: r.u32()?,
+                        b: r.u32()?,
+                        c: r.u32()?,
+                    },
+                    5 => {
+                        let dst_lo = r.u32()?;
+                        let dst_hi = r.u32()?;
+                        let inputs = [
+                            r.u32()?,
+                            r.u32()?,
+                            r.u32()?,
+                            r.u32()?,
+                            r.u32()?,
+                            r.u32()?,
+                            r.u32()?,
+                        ];
+                        BitSliceOp::SkipAdd {
+                            dst_lo,
+                            dst_hi,
+                            inputs,
+                        }
+                    }
+                    _ => return None,
+                };
+                forward_schedule.push(op);
+            }
+            tables.push(TableSpec {
+                name: t_name,
+                num_wires,
+                public_ties,
+                num_hints,
+                onehot_chunks,
+                constraints,
+                forward_schedule,
+            });
+        }
+        let n_roms = r.u32()? as usize;
+        if n_roms > r.rem() {
+            return None;
+        }
+        let mut shout_roms = Vec::with_capacity(n_roms.min(64));
+        for _ in 0..n_roms {
+            let rom_name = r.str()?;
+            let log_entries = r.u8()?;
+            let n_cols = r.u32()? as usize;
+            if n_cols > r.rem() {
+                return None;
+            }
+            let mut value_cols = Vec::with_capacity(n_cols.min(64));
+            for _ in 0..n_cols {
+                let col_len = r.u32()? as usize;
+                if col_len > r.rem() / 8 {
+                    return None;
+                }
+                let mut col = Vec::with_capacity(col_len);
+                for _ in 0..col_len {
+                    col.push(r.i64()?);
+                }
+                value_cols.push(col);
+            }
+            let reader_table = r.u16()?;
+            let addr_chunks = r.chunks()?;
+            let virtual_out_id = r.u16()?;
+            shout_roms.push(ShoutRomSpec {
+                name: rom_name,
+                log_entries,
+                value_cols,
+                reader_table,
+                addr_chunks,
+                virtual_out_id,
+            });
+        }
+        let n_mems = r.u32()? as usize;
+        if n_mems > r.rem() {
+            return None;
+        }
+        let mut twist_memories = Vec::with_capacity(n_mems.min(64));
+        for _ in 0..n_mems {
+            let mem_name = r.str()?;
+            let log_cells = r.u8()?;
+            let block_words = r.u16()?;
+            let accessor_table = r.u16()?;
+            let addr_chunks = r.chunks()?;
+            let n_deltas = r.u32()? as usize;
+            if n_deltas > r.rem() / 12 {
+                return None;
+            }
+            let mut delta_wires = Vec::with_capacity(n_deltas);
+            for _ in 0..n_deltas {
+                delta_wires.push((r.u32()?, r.i64()?));
+            }
+            twist_memories.push(TwistMemSpec {
+                name: mem_name,
+                log_cells,
+                block_words,
+                accessor_table,
+                addr_chunks,
+                delta_wires,
+            });
+        }
+        let hotwire = match r.u8()? {
+            0 => None,
+            tag @ (1 | 2) => {
+                let n_regions = r.u32()? as usize;
+                if n_regions > r.rem() {
+                    return None;
+                }
+                let mut regions = Vec::with_capacity(n_regions.min(64));
+                for _ in 0..n_regions {
+                    let table_idx = r.u16()?;
+                    let chunks = r.chunks()?;
+                    let start_wires = r.u32_vec()?;
+                    let end_wires = r.u32_vec()?;
+                    regions.push((table_idx, chunks, start_wires, end_wires));
+                }
+                let n_vreads = r.u32()? as usize;
+                if n_vreads > r.rem() / 6 {
+                    return None;
+                }
+                let mut virtual_reads = Vec::with_capacity(n_vreads);
+                for _ in 0..n_vreads {
+                    virtual_reads.push(VirtualOperandSpec {
+                        source_table: r.u16()?,
+                        target_space: r.u16()?,
+                        word_offset: r.u16()?,
+                    });
+                }
+                let mut bindings = Vec::new();
+                if tag == 2 {
+                    let n = r.u32()? as usize;
+                    if n == 0 || n > r.rem() / 8 {
+                        return None;
+                    }
+                    for _ in 0..n {
+                        bindings.push(WireLink::decode(&mut r)?);
+                    }
+                }
+                Some(HotwireLinkSpec {
+                    regions,
+                    virtual_reads,
+                    bindings,
+                })
+            }
+            _ => return None,
+        };
+        if r.rem() != 0 {
+            return None;
+        }
+        Some(Self {
+            name,
+            tables,
+            shout_roms,
+            twist_memories,
+            hotwire,
+        })
+    }
+
+    /// Compact single-table verifier decoder returning `(bundle_without_schedule, canonical_vk_digest)`.
+    /// Validates the entire canonical `.srel` byte stream (rejecting invalid opcodes, multi-table or
+    /// linked bundles, non-UTF-8 strings, and trailing bytes) and hashes the canonical bytes directly,
+    /// avoiding linking `SrelBundle::encode` and `forward_schedule` into `< 48 KiB` Wasm verifiers.
+    pub fn decode_single_table_for_verify(bytes: &[u8]) -> Option<(Self, [u8; 32])> {
+        let mut r = Reader(bytes);
+        if r.take(8)? != SREL_MAGIC {
+            return None;
+        }
+        let name = r.str()?;
+        if r.u32()? != 1 {
+            return None;
+        }
+        let t_name = r.str()?;
+        let num_wires = r.u32()?;
+        let public_ties = r.u32()?;
+        let num_hints = r.u32()?;
+        let onehot_chunks = r.chunks()?;
+        let constraints = r.rows()?;
+        // Validate forward_schedule framing canonically without allocating Vec<BitSliceOp>.
+        let n_ops = r.u32()? as usize;
+        if n_ops > r.rem() {
+            return None;
+        }
+        for _ in 0..n_ops {
+            let skip = match r.u8()? {
+                0 | 3 => 8,
+                1 | 2 => 12,
+                4 => 16,
+                5 => 36,
+                _ => return None,
+            };
+            r.take(skip)?;
+        }
+        // Single-table unlinked verifier requires zero ROMs, zero Twist memories, and no Hotwire.
+        if r.u32()? != 0 || r.u32()? != 0 || r.u8()? != 0 || r.rem() != 0 {
+            return None;
+        }
+        let digest = *blake3::hash(bytes).as_bytes();
+        let bundle = Self {
+            name,
+            tables: alloc::vec![TableSpec {
+                name: t_name,
+                num_wires,
+                public_ties,
+                num_hints,
+                onehot_chunks,
+                constraints,
+                forward_schedule: Vec::new(),
+            }],
+            shout_roms: Vec::new(),
+            twist_memories: Vec::new(),
+            hotwire: None,
+        };
+        Some((bundle, digest))
+    }
+}
+
+impl TableSpec {
+    /// Validate that `forward_schedule` satisfies SSA read-before-write (`written[src]`),
+    /// never clobbers const wires `0`, `1`, or any `public_ties` wire (`2..2 + public_ties`),
+    /// keeps all wire/hint indices in range, and never aliases `SkipAdd` destinations.
+    pub fn check_schedule(&self) -> bool {
+        let nw = self.num_wires as usize;
+        let pt = self.public_ties as usize;
+        let nh = self.num_hints as usize;
+        if nw < 2 || pt > nw - 2 {
+            return false;
+        }
+        let min_dst = 2 + pt;
+        let mut written = alloc::vec![false; nw];
+        written[..min_dst].fill(true);
+        for op in &self.forward_schedule {
+            match *op {
+                BitSliceOp::Hint { dst, hint_idx } => {
+                    let (d, hi) = (dst as usize, hint_idx as usize);
+                    if d < min_dst || d >= nw || hi >= nh {
+                        return false;
+                    }
+                    written[d] = true;
+                }
+                BitSliceOp::And { dst, a, b } | BitSliceOp::Xor { dst, a, b } => {
+                    let (d, ia, ib) = (dst as usize, a as usize, b as usize);
+                    if d < min_dst
+                        || d >= nw
+                        || ia >= nw
+                        || ib >= nw
+                        || !written[ia]
+                        || !written[ib]
+                    {
+                        return false;
+                    }
+                    written[d] = true;
+                }
+                BitSliceOp::Not { dst, a } => {
+                    let (d, ia) = (dst as usize, a as usize);
+                    if d < min_dst || d >= nw || ia >= nw || !written[ia] {
+                        return false;
+                    }
+                    written[d] = true;
+                }
+                BitSliceOp::Maj3 { dst, a, b, c } => {
+                    let (d, ia, ib, ic) = (dst as usize, a as usize, b as usize, c as usize);
+                    if d < min_dst
+                        || d >= nw
+                        || ia >= nw
+                        || ib >= nw
+                        || ic >= nw
+                        || !written[ia]
+                        || !written[ib]
+                        || !written[ic]
+                    {
+                        return false;
+                    }
+                    written[d] = true;
+                }
+                BitSliceOp::SkipAdd {
+                    dst_lo,
+                    dst_hi,
+                    inputs,
+                } => {
+                    let (dl, dh) = (dst_lo as usize, dst_hi as usize);
+                    if dl < min_dst || dl >= nw || dh < min_dst || dh >= nw || dl == dh {
+                        return false;
+                    }
+                    if inputs
+                        .iter()
+                        .any(|&ix| ix as usize >= nw || !written[ix as usize])
+                    {
+                        return false;
+                    }
+                    written[dl] = true;
+                    written[dh] = true;
+                }
+            }
+        }
+        true
+    }
+
+    /// Evaluate `forward_schedule` on `(pub_inputs, hints)` and verify every one-hot chunk and
+    /// every linear/quadratic `SparseRow` in `constraints` over `Z` (mirroring Lean
+    /// `Spliff.Srel.checkForwardSatisfiesMatrix`).
+    pub fn check_forward_satisfies_matrix(&self, pub_inputs: &[bool], hints: &[bool]) -> bool {
+        self.checked_row(pub_inputs, hints).is_some()
+    }
+
+    /// Evaluate the same row that passed the integer matrix checks.
+    pub fn checked_row(&self, pub_inputs: &[bool], hints: &[bool]) -> Option<Vec<bool>> {
+        let nw = self.num_wires as usize;
+        let pt = self.public_ties as usize;
+        let nh = self.num_hints as usize;
+        if pt > nw.saturating_sub(2) || nw < 2 || pub_inputs.len() != pt || hints.len() != nh {
+            return None;
+        }
+        let min_dst = 2 + pt;
+        let mut w = alloc::vec![false; nw];
+        w[0] = false;
+        w[1] = true;
+        w[2..2 + pt].copy_from_slice(pub_inputs);
+        for op in &self.forward_schedule {
+            match *op {
+                BitSliceOp::Hint { dst, hint_idx } => {
+                    let (d, hi) = (dst as usize, hint_idx as usize);
+                    if d < min_dst || d >= nw || hi >= nh {
+                        return None;
+                    }
+                    w[d] = hints[hi] && w[1];
+                }
+                BitSliceOp::And { dst, a, b } => {
+                    let (d, ia, ib) = (dst as usize, a as usize, b as usize);
+                    if d < min_dst || d >= nw || ia >= nw || ib >= nw {
+                        return None;
+                    }
+                    w[d] = w[ia] && w[ib];
+                }
+                BitSliceOp::Xor { dst, a, b } => {
+                    let (d, ia, ib) = (dst as usize, a as usize, b as usize);
+                    if d < min_dst || d >= nw || ia >= nw || ib >= nw {
+                        return None;
+                    }
+                    w[d] = w[ia] ^ w[ib];
+                }
+                BitSliceOp::Not { dst, a } => {
+                    let (d, ia) = (dst as usize, a as usize);
+                    if d < min_dst || d >= nw || ia >= nw {
+                        return None;
+                    }
+                    w[d] = w[1] ^ w[ia];
+                }
+                BitSliceOp::Maj3 { dst, a, b, c } => {
+                    let (d, ia, ib, ic) = (dst as usize, a as usize, b as usize, c as usize);
+                    if d < min_dst || d >= nw || ia >= nw || ib >= nw || ic >= nw {
+                        return None;
+                    }
+                    w[d] = (w[ia] && w[ib]) ^ ((w[ia] ^ w[ib]) && w[ic]);
+                }
+                BitSliceOp::SkipAdd {
+                    dst_lo,
+                    dst_hi,
+                    inputs,
+                } => {
+                    let (dl, dh) = (dst_lo as usize, dst_hi as usize);
+                    if dl < min_dst || dl >= nw || dh < min_dst || dh >= nw || dl == dh {
+                        return None;
+                    }
+                    let mut sum: u32 = 0;
+                    for idx in inputs {
+                        let ix = idx as usize;
+                        if ix >= nw {
+                            return None;
+                        }
+                        sum += w[ix] as u32;
+                    }
+                    w[dl] = ((sum / 2) % 2) == 1;
+                    w[dh] = (sum / 4) == 1;
+                }
+            }
+        }
+        (w[2..2 + pt] == *pub_inputs && self.check_assignment(&w)).then_some(w)
+    }
+
+    /// Check the integer relation independently of the witness generator.
+    pub fn check_assignment(&self, w: &[bool]) -> bool {
+        self.check_matrix(w).is_some()
+    }
+
+    fn check_matrix(&self, w: &[bool]) -> Option<()> {
+        let nw = self.num_wires as usize;
+        if nw < 2 || w.len() != nw || w[0] || !w[1] {
+            return None;
+        }
+        for chunk in &self.onehot_chunks {
+            if chunk.log_width >= 30 {
+                return None;
+            }
+            let base = chunk.base_wire as usize;
+            let width = 1usize << chunk.log_width;
+            if base > nw || width > nw - base {
+                return None;
+            }
+            let mut sum: i64 = 0;
+            for v in 0..width {
+                sum += w[base + v] as i64;
+            }
+            if sum != 1 {
+                return None;
+            }
+        }
+        for row in &self.constraints {
+            let mut lhs: i64 = 0;
+            for (wire_idx, coeff) in row.coefficients() {
+                let ix = wire_idx as usize;
+                if ix >= nw {
+                    return None;
+                }
+                lhs = lhs.checked_add(coeff * i64::from(w[ix]))?;
+            }
+            let valid = match row.kind() {
+                RowKind::Linear | RowKind::Weighted => lhs == 0,
+                RowKind::AffineBit => (0..=1).contains(&lhs),
+                RowKind::Product(u, v) => {
+                    lhs == i64::from(*w.get(u as usize)? & *w.get(v as usize)?)
+                }
+            };
+            if !valid {
+                return None;
+            }
+        }
+        Some(())
+    }
+}
+
+fn push_str(out: &mut Vec<u8>, s: &str) -> Option<()> {
+    let b = s.as_bytes();
+    out.extend_from_slice(&u32::try_from(b.len()).ok()?.to_le_bytes());
+    out.extend_from_slice(b);
+    Some(())
+}
+
+fn push_chunks(out: &mut Vec<u8>, chunks: &[OneHotChunkSpec]) -> Option<()> {
+    out.extend_from_slice(&u32::try_from(chunks.len()).ok()?.to_le_bytes());
+    for c in chunks {
+        out.extend_from_slice(&c.base_wire.to_le_bytes());
+        out.push(c.log_width);
+    }
+    Some(())
+}
+
+fn push_u32_vec(out: &mut Vec<u8>, xs: &[u32]) -> Option<()> {
+    out.extend_from_slice(&u32::try_from(xs.len()).ok()?.to_le_bytes());
+    for &x in xs {
+        out.extend_from_slice(&x.to_le_bytes());
+    }
+    Some(())
+}
+
+struct Reader<'a>(&'a [u8]);
+
+impl<'a> Reader<'a> {
+    #[inline(always)]
+    fn rem(&self) -> usize {
+        self.0.len()
+    }
+
+    #[inline(always)]
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        if self.0.len() < n {
+            return None;
+        }
+        let (head, tail) = self.0.split_at(n);
+        self.0 = tail;
+        Some(head)
+    }
+
+    #[inline(always)]
+    fn u8(&mut self) -> Option<u8> {
+        Some(self.take(1)?[0])
+    }
+
+    #[inline(always)]
+    fn u16(&mut self) -> Option<u16> {
+        let b = self.take(2)?;
+        Some(u16::from_le_bytes([b[0], b[1]]))
+    }
+
+    #[inline(always)]
+    fn u32(&mut self) -> Option<u32> {
+        let b = self.take(4)?;
+        Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    #[inline(always)]
+    fn i64(&mut self) -> Option<i64> {
+        let b = self.take(8)?;
+        Some(i64::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
+    }
+
+    fn str(&mut self) -> Option<String> {
+        let len = self.u32()? as usize;
+        let bytes = self.take(len)?;
+        Some(String::from(core::str::from_utf8(bytes).ok()?))
+    }
+
+    fn rows(&mut self) -> Option<Vec<SparseRow>> {
+        let n = self.u32()? as usize;
+        if n > self.rem() / 3 {
+            return None;
+        }
+        let mut rows = Vec::with_capacity(n.min(4096));
+        for _ in 0..n {
+            rows.push(SparseRow::decode(self)?);
+        }
+        Some(rows)
+    }
+
+    fn chunks(&mut self) -> Option<Vec<OneHotChunkSpec>> {
+        let n = self.u32()? as usize;
+        if n > self.rem() / 5 {
+            return None;
+        }
+        let mut out = Vec::with_capacity(n);
+        for _ in 0..n {
+            out.push(OneHotChunkSpec {
+                base_wire: self.u32()?,
+                log_width: self.u8()?,
+            });
+        }
+        Some(out)
+    }
+
+    fn u32_vec(&mut self) -> Option<Vec<u32>> {
+        let n = self.u32()? as usize;
+        if n > self.rem() / 4 {
+            return None;
+        }
+        let mut out = Vec::with_capacity(n);
+        for _ in 0..n {
+            out.push(self.u32()?);
+        }
+        Some(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn row_tags_preserve_wire_bytes_in_both_decoders() {
+        let rows = alloc::vec![
+            SparseRow::linear(alloc::vec![(0x21000001, -1)]),
+            SparseRow::product(alloc::vec![(4, 1)], 2, 3),
+            SparseRow::affine_bit(alloc::vec![(2, -2)]),
+            SparseRow::weighted([(0xffffff, -3, 34)]),
+        ];
+        assert!(rows[0].coefficients().eq([(0x21000001, -1)]));
+        assert_eq!(rows[1].product_output(), Some(4));
+        assert!(rows[2].coefficients().eq([(2, -2)]));
+        assert!(!rows[2].is_linear());
+        assert!(rows[2].linear_terms().is_none());
+        assert!(rows[3].is_linear());
+        assert!(rows[3].linear_terms().is_none());
+        assert!(rows[3].coefficients().eq([(0xffffff, -3i64 << 34)]));
+        assert!(rows[3].wires_in_range(1 << 24));
+        assert!(!rows[3].wires_in_range(0xffffff));
+        let mapped: Vec<_> = rows.iter().map(|r| r.map_wires(|w| w - 1)).collect();
+        assert_eq!(mapped[0].linear_terms(), Some(&[(0x21000000, -1)][..]));
+        assert_eq!(
+            rows[0].map_wires(|w| w >> 24),
+            SparseRow::linear(alloc::vec![(33, -1)])
+        );
+        assert_eq!(mapped[1], SparseRow::product(alloc::vec![(3, 1)], 1, 2));
+        assert_eq!(mapped[2], SparseRow::affine_bit(alloc::vec![(1, -2)]));
+        assert_eq!(mapped[3], SparseRow::weighted([(0xfffffe, -3, 34)]));
+        let bundle = SrelBundle {
+            name: String::new(),
+            tables: alloc::vec![TableSpec {
+                name: String::new(),
+                num_wires: 0x21000002,
+                public_ties: 0,
+                num_hints: 0,
+                onehot_chunks: Vec::new(),
+                constraints: rows,
+                forward_schedule: Vec::new(),
+            }],
+            shout_roms: Vec::new(),
+            twist_memories: Vec::new(),
+            hotwire: None,
+        };
+        let mut bytes = bundle.encode();
+        // Two empty names, one table, no chunks. Each row carries one term.
+        let rows: &[u8] = &[
+            1, 0, 1, 0, 0, 33, 255, 0, // linear, full 32-bit wire
+            1, 0, 4, 0, 0, 0, 1, 1, 2, 0, 0, 0, 3, 0, 0, 0, // product
+            1, 0, 2, 0, 0, 0, 254, 2, // affine bit
+            1, 0, 255, 255, 255, 34, 253, 3, // weighted, maximum shift
+        ];
+        let start = 40;
+        assert_eq!(&bytes[start..start + rows.len()], rows);
+        assert_eq!(SrelBundle::decode(&bytes).as_ref(), Some(&bundle));
+        let (decoded, digest) = SrelBundle::decode_single_table_for_verify(&bytes).unwrap();
+        assert_eq!(decoded, bundle);
+        assert_eq!(digest, bundle.vk_digest());
+        // Reserved wire, excessive shift and unknown tag.
+        for (offset, replacement) in [(2, &u32::MAX.to_le_bytes()[..]), (37, &[35]), (39, &[4])] {
+            let range = start + offset..start + offset + replacement.len();
+            bytes[range.clone()].copy_from_slice(replacement);
+            assert!(SrelBundle::decode(&bytes).is_none());
+            assert!(SrelBundle::decode_single_table_for_verify(&bytes).is_none());
+            bytes[range].copy_from_slice(&rows[offset..offset + replacement.len()]);
+        }
+    }
+
+    #[test]
+    fn srel_encode_decode_roundtrip_full() {
+        let bundle = SrelBundle {
+            name: String::from("test_full_srel"),
+            tables: alloc::vec![TableSpec {
+                name: String::from("alu"),
+                num_wires: 12,
+                public_ties: 2,
+                num_hints: 2,
+                onehot_chunks: alloc::vec![OneHotChunkSpec {
+                    base_wire: 4,
+                    log_width: 1,
+                }],
+                constraints: alloc::vec![
+                    SparseRow::product(alloc::vec![(6, 1)], 2, 3),
+                    SparseRow::linear(alloc::vec![(2, 1), (3, 1), (6, -2), (7, -1)]),
+                ],
+                forward_schedule: alloc::vec![
+                    BitSliceOp::Hint {
+                        dst: 4,
+                        hint_idx: 0,
+                    },
+                    BitSliceOp::Hint {
+                        dst: 5,
+                        hint_idx: 1,
+                    },
+                    BitSliceOp::And { dst: 6, a: 2, b: 3 },
+                    BitSliceOp::Xor { dst: 7, a: 2, b: 3 },
+                    BitSliceOp::Not { dst: 8, a: 6 },
+                    BitSliceOp::Maj3 {
+                        dst: 9,
+                        a: 2,
+                        b: 3,
+                        c: 4,
+                    },
+                    BitSliceOp::SkipAdd {
+                        dst_lo: 10,
+                        dst_hi: 11,
+                        inputs: [1, 2, 3, 4, 5, 0, 0],
+                    },
+                ],
+            }],
+            shout_roms: alloc::vec![ShoutRomSpec {
+                name: String::from("lut"),
+                log_entries: 1,
+                value_cols: alloc::vec![alloc::vec![10, -20]],
+                reader_table: 0,
+                addr_chunks: alloc::vec![OneHotChunkSpec {
+                    base_wire: 4,
+                    log_width: 1,
+                }],
+                virtual_out_id: 1,
+            }],
+            twist_memories: alloc::vec![TwistMemSpec {
+                name: String::from("regs"),
+                log_cells: 5,
+                block_words: 1,
+                accessor_table: 0,
+                addr_chunks: alloc::vec![OneHotChunkSpec {
+                    base_wire: 4,
+                    log_width: 1,
+                }],
+                delta_wires: alloc::vec![(7, 1), (8, -2)],
+            }],
+            hotwire: Some(HotwireLinkSpec {
+                regions: alloc::vec![(
+                    0,
+                    alloc::vec![OneHotChunkSpec {
+                        base_wire: 4,
+                        log_width: 1,
+                    }],
+                    alloc::vec![2],
+                    alloc::vec![7],
+                )],
+                bindings: Default::default(),
+                virtual_reads: alloc::vec![VirtualOperandSpec {
+                    source_table: 0,
+                    target_space: 0,
+                    word_offset: 0,
+                }],
+            }),
+        };
+        let encoded = bundle.encode();
+        assert_eq!(SrelBundle::decode(&encoded), Some(bundle.clone()));
+        let mut wired = bundle.clone();
+        let a = Port(0, 0, 2);
+        wired.hotwire.as_mut().unwrap().bindings = alloc::vec![
+            WireLink::Copy(a, Port(0, 1, 4), 2),
+            WireLink::Pin(a, 64, u64::MAX),
+            WireLink::Rom(0, 0, 5, 8),
+            WireLink::Memory(0, 3, 32),
+        ];
+        let mut with_edges = wired.encode();
+        assert_eq!(SrelBundle::decode(&with_edges), Some(wired));
+        let first = encoded.len() + 4;
+        for len in encoded.len()..with_edges.len() {
+            assert!(SrelBundle::decode(&with_edges[..len]).is_none());
+        }
+        with_edges[first] = 4;
+        assert!(SrelBundle::decode(&with_edges).is_none());
+        // There is only one canonical encoding of an empty binding list.
+        with_edges.truncate(first);
+        with_edges[encoded.len()..].fill(0);
+        assert!(SrelBundle::decode(&with_edges).is_none());
+        let mut trailing = encoded.clone();
+        trailing.push(0);
+        assert_eq!(SrelBundle::decode(&trailing), None);
+        assert!(bundle.tables[0].check_schedule());
+        assert!(bundle.tables[0].check_forward_satisfies_matrix(&[true, true], &[true, false]));
+        assert!(!bundle.tables[0].check_forward_satisfies_matrix(&[true, true], &[true, true]));
+        // B-5: reject schedules clobbering wire 0, wire 1, or any public_ties wire.
+        let mut bad = bundle.tables[0].clone();
+        bad.forward_schedule[0] = BitSliceOp::Hint {
+            dst: 2,
+            hint_idx: 0,
+        };
+        assert!(!bad.check_schedule());
+        assert!(bad.checked_row(&[true, true], &[true, false]).is_none());
+    }
+}

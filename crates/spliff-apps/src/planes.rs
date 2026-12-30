@@ -1,0 +1,263 @@
+//! Pack 32 consecutive rows at a time. Each field owns disjoint, complete
+//! planes, including the last partial word. No row buffer or shared scratch.
+use super::*;
+use rayon::prelude::*;
+
+pub(super) struct Packed<F> {
+    rows: usize,
+    width: usize,
+    write: F,
+}
+
+impl<F: Fn(&mut Planes) + Send + Sync> Packed<F> {
+    pub fn new(rows: usize, spec: &TableSpec, write: F) -> Self {
+        Self {
+            rows,
+            width: spec.num_hints as usize,
+            write,
+        }
+    }
+}
+
+impl<F: Fn(&mut Planes) + Send + Sync> TableInputStream for Packed<F> {
+    fn total_rows(&self) -> u64 {
+        self.rows as u64
+    }
+
+    fn fill_batch(&self, start: u64, n: usize, public: &mut [u32], hints: &mut [u32]) {
+        assert!(start <= self.total_rows() && n as u64 <= self.total_rows() - start);
+        public.fill(0);
+        let (dst, extra) = hints.split_at_mut(self.width * n.div_ceil(32));
+        extra.fill(0);
+        if n != 0 {
+            let mut out = Planes::new(start as usize, n, dst);
+            (self.write)(&mut out);
+            assert!(out.remaining.is_empty(), "packed schema differs from input");
+        }
+    }
+}
+
+pub(super) struct Planes<'a> {
+    start: usize,
+    n: usize,
+    remaining: &'a mut [u32],
+}
+
+// Exchange off-diagonal submatrices of successively smaller squares.
+// Input word i, bit j becomes output plane j, lane i (both LSB first).
+#[inline]
+pub(super) fn transpose(x: &mut [u32; 32]) {
+    #[inline(always)]
+    fn swap<const D: usize>(x: &mut [u32; 32], mask: u32) {
+        for pair in x.chunks_exact_mut(2 * D) {
+            let (a, b) = pair.split_at_mut(D);
+            for (l, r) in a.iter_mut().zip(b) {
+                let bits = ((*l >> D) ^ *r) & mask;
+                *l ^= bits << D;
+                *r ^= bits;
+            }
+        }
+    }
+    swap::<16>(x, 0x0000_ffff);
+    swap::<8>(x, 0x00ff_00ff);
+    swap::<4>(x, 0x0f0f_0f0f);
+    swap::<2>(x, 0x3333_3333);
+    swap::<1>(x, 0x5555_5555);
+}
+
+impl<'a> Planes<'a> {
+    pub fn new(start: usize, n: usize, remaining: &'a mut [u32]) -> Self {
+        Self {
+            start,
+            n,
+            remaining,
+        }
+    }
+
+    fn take(&mut self, bits: usize) -> &'a mut [u32] {
+        let (field, rest) =
+            std::mem::take(&mut self.remaining).split_at_mut(bits * self.n.div_ceil(32));
+        self.remaining = rest;
+        field
+    }
+
+    /// Give each task contiguous ownership of whole fields. This is
+    /// also safe when the caller already parallelizes across panels.
+    pub fn split(
+        &mut self,
+        width: usize,
+        first: impl FnOnce(&mut Planes) + Send,
+        rest: impl FnOnce(&mut Planes) + Send,
+    ) {
+        let mut left = Planes::new(self.start, self.n, self.take(width));
+        if self.n >= 2048 {
+            rayon::join(|| first(&mut left), || rest(self));
+        } else {
+            first(&mut left);
+            rest(self);
+        }
+        assert!(left.remaining.is_empty());
+    }
+
+    /// Load one 32-bit field at a time, with no concurrent writes to
+    /// neighboring lanes. Thin requests stay on the calling thread.
+    pub fn words(&mut self, count: usize, load: impl Fn(usize, usize) -> u32 + Sync) {
+        let (start, n) = (self.start, self.n);
+        let pitch = n.div_ceil(32);
+        let dst = self.take(32 * count);
+        let write = |(j, field): (usize, &mut [u32])| {
+            for k in 0..pitch {
+                let offset = k * 32;
+                let live = (n - offset).min(32);
+                let mut x = [0; 32];
+                for (i, v) in x[..live].iter_mut().enumerate() {
+                    *v = load(start + offset + i, j);
+                }
+                transpose(&mut x);
+                for (plane, v) in field.chunks_exact_mut(pitch).zip(x) {
+                    plane[k] = v;
+                }
+            }
+        };
+        if n * count >= 16384 && count > 1 {
+            dst.par_chunks_exact_mut(32 * pitch)
+                .enumerate()
+                .for_each(write);
+        } else {
+            dst.chunks_exact_mut(32 * pitch).enumerate().for_each(write);
+        }
+    }
+
+    // Sequential producers such as Keccak can carry state across
+    // consecutive rows. Transpose one stack-resident tile before advancing.
+    pub fn generated<const N: usize>(&mut self, mut next: impl FnMut(usize) -> [u64; N]) {
+        let pitch = self.n.div_ceil(32);
+        let field = self.take(64 * N);
+        for k in 0..pitch {
+            let offset = k * 32;
+            let live = (self.n - offset).min(32);
+            let mut tile = [[0; N]; 32];
+            for (i, row) in tile[..live].iter_mut().enumerate() {
+                *row = next(self.start + offset + i);
+            }
+            for (j, dst) in field.chunks_exact_mut(32 * pitch).enumerate() {
+                let mut x = std::array::from_fn(|i| (tile[i][j / 2] >> (32 * (j % 2))) as u32);
+                transpose(&mut x);
+                for (plane, v) in dst.chunks_exact_mut(pitch).zip(x) {
+                    plane[k] = v;
+                }
+            }
+        }
+    }
+
+    pub fn bits(&mut self, width: usize, load: impl Fn(usize) -> u64) {
+        self.field(width, false, load)
+    }
+
+    pub fn pointer(&mut self, width: u8, load: impl Fn(usize) -> u64) {
+        self.field(width as usize, true, load)
+    }
+
+    // Radix four digits use two binary planes to select four masks.
+    // Keep padding lanes zero even in the complement (digit zero).
+    fn field(&mut self, width: usize, pointer: bool, load: impl Fn(usize) -> u64) {
+        assert!(width <= 64);
+        let (start, n) = (self.start, self.n);
+        let pitch = n.div_ceil(32);
+        let field = self.take(if pointer { 2 * width } else { width });
+        for k in 0..pitch {
+            let offset = k * 32;
+            let live = (n - offset).min(32);
+            let mask = u32::MAX >> (32 - live);
+            let mut lo = [0; 32];
+            let mut hi = [0; 32];
+            for i in 0..live {
+                let v = load(start + offset + i);
+                debug_assert!(width == 64 || v >> width == 0);
+                lo[i] = v as u32;
+                if width > 32 {
+                    hi[i] = (v >> 32) as u32;
+                }
+            }
+            transpose(&mut lo);
+            if width > 32 {
+                transpose(&mut hi);
+            }
+            let mut dst = field.chunks_exact_mut(pitch);
+            let mut put = |v| dst.next().unwrap()[k] = v;
+            for (x, bits) in [(&lo, width.min(32)), (&hi, width.saturating_sub(32))] {
+                if !pointer {
+                    for &v in &x[..bits] {
+                        put(v);
+                    }
+                    continue;
+                }
+                for digit in x[..bits].chunks(2) {
+                    let a = digit[0];
+                    if digit.len() == 2 {
+                        let b = digit[1];
+                        put(!(a | b) & mask);
+                        put(a & !b);
+                        put(!a & b);
+                        put(a & b);
+                    } else {
+                        put(!a & mask);
+                        put(a);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tiles_match_scalar_on_unaligned_ranges() {
+        let value = |i: usize| (i as u64).wrapping_mul(0x931d_ed49_13d8_96d7);
+        let width = 2 * 61 + 24 * 32 + 3 * 64 + 17;
+        let reference = Inputs {
+            rows: 10000,
+            width,
+            write: |i: usize, r: &mut Row| {
+                r.pointer(value(i) >> 3, 61);
+                for j in 0..24 {
+                    r.put(value(i + j) as u32 as u64, 32);
+                }
+                for j in 0..3 {
+                    r.put(value(i + j), 64);
+                }
+                r.put(value(i) >> 47, 17);
+            },
+        };
+        let packed = Packed::new(10000, &table("tiles", width as u32), |out| {
+            out.split(
+                122,
+                |l| l.pointer(61, |i| value(i) >> 3),
+                |r| {
+                    r.words(24, |i, j| value(i + j) as u32);
+                    r.generated::<3>(|i| std::array::from_fn(|j| value(i + j)));
+                    r.bits(17, |i| value(i) >> 47);
+                },
+            );
+        });
+        for (start, count) in [
+            (17, 2051),
+            (53, 33),
+            (3, 31),
+            (60, 32),
+            (9999, 1),
+            (10000, 0),
+        ] {
+            let mut expected = vec![0; width * (count as usize).div_ceil(32) + 7];
+            let mut actual = vec![!0; expected.len()];
+            let mut public = [!0; 5];
+            reference.fill_batch(start, count, &mut [], &mut expected);
+            packed.fill_batch(start, count, &mut public, &mut actual);
+            assert_eq!(public, [0; 5]);
+            assert!(actual == expected, "range {start} + {count}");
+        }
+    }
+}

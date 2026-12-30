@@ -1,0 +1,79 @@
+//! Check the v0.3 stream layout against the Lean-emitted bundles.
+use spliff_apps::hashes::{batch, Hash};
+use std::{fs, path::Path};
+
+#[test]
+fn weighted_hashes_match_lean() {
+    for hash in [Hash::Sha256, Hash::Blake3] {
+        let bytes = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../srel")
+                .join(format!("{}.srel", hash.name())),
+        )
+        .unwrap();
+        let w = batch(hash, 33, false).unwrap();
+        let encoded = w.srel.encode();
+        assert!(
+            encoded == bytes,
+            "{hash:?} differs at byte {:?}, lengths {} and {}",
+            encoded.iter().zip(&bytes).position(|(a, b)| a != b),
+            encoded.len(),
+            bytes.len()
+        );
+        // Straddle a plane boundary, including a partially occupied final word.
+        let t = &w.srel.tables[0];
+        let mut public = vec![0; 8 * 33];
+        let mut planes = vec![0; 2 * t.num_hints as usize];
+        w.streams()[0].fill_batch(0, 33, &mut public, &mut planes);
+        for lane in [0, 31, 32] {
+            let output: Vec<bool> = (0..256)
+                .map(|j| (public[lane * 8 + j / 32] >> (j % 32)) & 1 != 0)
+                .collect();
+            let hints: Vec<bool> = planes
+                .chunks_exact(2)
+                .map(|p| (p[lane / 32] >> (lane % 32)) & 1 != 0)
+                .collect();
+            assert!(
+                t.check_forward_satisfies_matrix(&output, &hints),
+                "{hash:?} lane {lane}"
+            );
+        }
+    }
+}
+
+#[test]
+fn rv64im_retirements_match_lean() {
+    let w = spliff_apps::rv64im::execute("sha256", 7000).unwrap();
+    let bytes = include_bytes!("../../../srel/rv64im.srel");
+    let encoded = w.srel.encode();
+    assert!(
+        encoded == bytes,
+        "RV layout differs at byte {:?}",
+        encoded.iter().zip(bytes).position(|(x, y)| x != y)
+    );
+    let (id, cycles, start, end) = &w.srel.hotwire.as_ref().unwrap().regions[0];
+    let t = &w.srel.tables[*id as usize];
+    let stream = w.streams()[*id as usize];
+    let mut previous = None;
+    for i in 0..stream.total_rows() {
+        let mut planes = vec![0; t.num_hints as usize];
+        stream.fill_batch(i, 1, &mut [], &mut planes);
+        let hints: Vec<bool> = planes.iter().map(|&v| v != 0).collect();
+        let row = t.checked_row(&[], &hints).unwrap();
+        let mut cycle = 0;
+        for chunk in cycles.iter().rev() {
+            let base = chunk.base_wire as usize;
+            let digit = row[base..base + (1 << chunk.log_width)]
+                .iter()
+                .position(|&x| x)
+                .unwrap();
+            cycle = (cycle << chunk.log_width) | digit as u64;
+        }
+        assert_eq!(cycle, i);
+        let read = |ws: &[u32]| ws.iter().map(|&j| row[j as usize]).collect::<Vec<_>>();
+        if let Some(pc) = previous {
+            assert_eq!(read(start), pc);
+        }
+        previous = Some(read(end));
+    }
+}

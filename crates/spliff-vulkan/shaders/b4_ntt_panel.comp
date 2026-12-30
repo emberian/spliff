@@ -1,0 +1,70 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_shuffle_relative : require
+#include "b4.glsl"
+// One full wave32, required by device.rs, for one (column, ring).
+layout(local_size_x=32) in;
+layout(std430,binding=0) readonly buffer Arena { uint a[]; };
+layout(std430,binding=0) writeonly buffer Evaluations { uvec2 values[]; };
+uvec2 tw(uint i) { return uvec2(a[p.twiddles+i],a[p.twiddles+1536+i]); }
+uvec4 power(uint i) {
+    uint o=p.powers+4*i;
+    return uvec4(a[o],a[o+2],a[o+1],a[o+3]);
+}
+
+void main() {
+    uint col=gl_WorkGroupID.x, ring=gl_WorkGroupID.y, lane=gl_SubgroupInvocationID;
+    uint r=p.first+ring;
+    uint begin=0, end=0;
+    bool dense=true;
+    if(p.spans!=0) {
+        uint span=p.spans+3*r;
+        begin=a[span]; end=a[span+1]; dense=a[span+2]!=0;
+    }
+    uvec2 x[8];
+    if(dense) {
+        uint bits=0;
+        for(uint i=0;i<8;i++) {
+            uint word=r*8+i;
+            uint w=a[p.w+col*p.words+word];
+            if(p.spans!=0) w&=~a[p.mask+word];
+            bits|=((w>>lane)&1)<<i;
+        }
+        // Two register lookups combine the first three binary stages.
+        for(uint j=0;j<8;j++) {
+            uvec2 t=tw(32*j+lane);
+            x[j]=subgroupShuffle(t,bits&15u)+subgroupShuffle(t,16u+(bits>>4));
+        }
+        for(uint stage=0;stage<5;stage++) {
+            uint delta=16u>>stage;
+            bool odd=(lane&delta)!=0;
+            for(uint j=0;j<4;j++) {
+                uvec2 peer=subgroupShuffleXor(odd?x[j]:x[j+4],delta);
+                uvec2 left=red(odd?peer:x[j]);
+                uint off=32*(8+stage*8+2*j)+lane;
+                uvec2 right=mul(odd?x[j+4]:peer,uvec4(tw(off),tw(off+32)));
+                // Both below 2P. The next Shoup product accepts any uint.
+                x[j]=left+right;
+                x[j+4]=left+P-right;
+            }
+        }
+    }
+    for(uint j=0;j<8;j++) x[j]=dense?red(x[j]):uvec2(0);
+    if(begin!=end) {
+        // The entire 512-entry exponent range decomposes into two
+        // register shuffles. Only public indices reach the power table.
+        uvec2 low=power(lane).xy;
+        uvec4 high=power((lane&15u)*32);
+        for(uint i=begin;i<end;i++) {
+            uint bit=a[p.selectors+a[i]*p.columns+col];
+            for(uint j=0;j<8;j++) {
+                uint exp=(2*frequency(32*j+lane)+1)*(bit&255u);
+                uvec2 v=mul(subgroupShuffle(low,exp&31u),subgroupShuffle(high,(exp>>5)&15u));
+                x[j]=red(x[j]+(bit/256==r?v:uvec2(0)));
+            }
+        }
+    }
+    for(uint j=0;j<8;j++) values[plane(ring,col,32*j+lane)]=x[j];
+}

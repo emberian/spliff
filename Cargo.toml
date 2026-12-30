@@ -1,0 +1,38 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/spliff-core",
+    "crates/spliff-verify",
+    "crates/spliff-prover",
+    "crates/spliff-cpu",
+    "crates/spliff-metal",
+    "crates/spliff-cuda",
+    "crates/spliff-vulkan",
+    "crates/spliff-apps",
+    "crates/spliff-cli",
+]
+
+[workspace.package]
+version = "0.3.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+authors = ["Ember Arlynx"]
+
+[workspace.dependencies]
+blake3 = { version = "1.8", default-features = false }
+rayon = "1.10"
+ash = { version = "0.38", default-features = false, features = ["loaded", "std"] }
+spliff-core = { path = "crates/spliff-core", default-features = false }
+spliff-verify = { path = "crates/spliff-verify", default-features = false }
+spliff-prover = { path = "crates/spliff-prover" }
+spliff-cpu = { path = "crates/spliff-cpu" }
+spliff-metal = { path = "crates/spliff-metal" }
+spliff-cuda = { path = "crates/spliff-cuda" }
+spliff-vulkan = { path = "crates/spliff-vulkan" }
+spliff-apps = { path = "crates/spliff-apps" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"

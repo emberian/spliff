@@ -1,0 +1,252 @@
+use super::*;
+use spliff_core::PrivacyMode;
+use spliff_verify::VerifierKey;
+
+fn table_id(w: &Witness, name: &str) -> usize {
+    w.srel.tables.iter().position(|t| t.name == name).unwrap()
+}
+
+fn inputs(w: &Witness, id: usize, row: usize) -> Vec<bool> {
+    let t = &w.srel.tables[id];
+    assert_eq!(t.public_ties, 0);
+    let mut h = vec![0; t.num_hints as usize];
+    w.streams[id].fill_batch(row as u64, 1, &mut [], &mut h);
+    let hints = h.into_iter().map(|x| x != 0).collect::<Vec<_>>();
+    assert!(
+        t.check_forward_satisfies_matrix(&[], &hints),
+        "{} row {row}",
+        t.name
+    );
+    hints
+}
+
+fn reject_bit(w: &Witness, id: usize, row: usize, bit: usize) {
+    let mut h = inputs(w, id, row);
+    h[bit] = !h[bit];
+    let t = &w.srel.tables[id];
+    assert!(
+        !t.check_forward_satisfies_matrix(&[], &h),
+        "{} row {row} hint {bit}",
+        t.name
+    );
+}
+
+#[test]
+fn product_and_division_forgeries() -> Result<()> {
+    for name in ["mul_chain50", "mul_chain88"] {
+        let w = execute(name, 128)?;
+        let id = table_id(&w, "muldiv");
+        for bit in [128, 159, 160, 191, 192, 224, 255, 256, 273] {
+            reject_bit(&w, id, 0, bit);
+        }
+        let div = table_id(&w, "isa_ab3_0");
+        reject_bit(&w, div, 0, RESULT as usize);
+        let base = w.srel.tables[div].num_hints as usize - 320;
+        reject_bit(&w, div, 0, base + 256);
+    }
+    Ok(())
+}
+
+#[test]
+fn sha256_delta_and_untaken_branch() -> Result<()> {
+    let code = image("sha256")?;
+    let (_, tr, rom) = run(code, 7000)?;
+    let w = execute("sha256", 7000)?;
+    let first_clock = w.srel.hotwire.as_ref().unwrap().regions[0].1[0].base_wire;
+    let delta = first_clock as usize - 64 - 2;
+    for tag in [0x33, 0x233, 0x103] {
+        // ADD, XOR, LW
+        let cycle = tr
+            .pc
+            .iter()
+            .position(|i| opcode(rom[*i as usize]) == tag)
+            .unwrap();
+        for bit in [0, 31, 32, 63] {
+            reject_bit(&w, 0, cycle, delta + bit);
+        }
+        let id = table_id(&w, &format!("isa_{tag:03x}_0"));
+        reject_bit(&w, id, 0, RESULT as usize);
+    }
+    let id = table_id(&w, "isa_0e3_0");
+    let p = w.srel.shout_roms[0].log_entries as usize;
+    let (row, (cycle, &ip)) = tr
+        .pc
+        .iter()
+        .enumerate()
+        .filter(|(_, i)| opcode(rom[**i as usize]) == 0xe3)
+        .enumerate()
+        .find(|(_, (i, ip))| tr.pc[i + 1] == **ip + 1)
+        .unwrap();
+    let mut h = inputs(&w, id, row);
+    let target = ip as i64 + (rom[ip as usize].imm as i64) / 4;
+    assert_ne!(i64::from(tr.pc[cycle + 1]), target);
+    for bit in 0..p {
+        h[PC as usize + p + bit] = target >> bit & 1 != 0;
+    }
+    assert!(!w.srel.tables[id].check_forward_satisfies_matrix(&[], &h));
+    Ok(())
+}
+
+#[test]
+fn pointer_chase_address_and_store() -> Result<()> {
+    let w = execute("ram_pointer_chase", 83_000)?;
+    let id = table_id(&w, "ram");
+    // Change a valid radix-four digit, keeping its one-hot constraint.
+    let mut h = inputs(&w, id, 0);
+    h[..4].rotate_left(1);
+    assert!(!w.srel.tables[id].check_forward_satisfies_matrix(&[], &h));
+    reject_bit(&w, id, 0, 28);
+    for (name, field) in [("isa_1a3_0", 64), ("isa_183_0", 128)] {
+        let id = table_id(&w, name);
+        let base = w.srel.tables[id].num_hints as usize - 192 - 17;
+        reject_bit(&w, id, 0, base + field);
+    }
+    Ok(())
+}
+
+// Change the supplied public words as well as the statement. A plain
+// transcript mutation alone would not test the link to the last Twist read.
+struct Changed<'a> {
+    src: &'a dyn TableInputStream,
+    bit: usize,
+}
+impl TableInputStream for Changed<'_> {
+    fn total_rows(&self) -> u64 {
+        self.src.total_rows()
+    }
+    fn fill_batch(&self, start: u64, n: usize, p: &mut [u32], h: &mut [u32]) {
+        self.src.fill_batch(start, n, p, h);
+        if start == 0 && n > 0 {
+            p[self.bit / 32] ^= 1 << (self.bit % 32);
+        }
+    }
+}
+fn check_public(w: &Witness, bytes: &[usize], reprove: bool) {
+    let engine = spliff_cpu::CpuEngine::scalar();
+    let vk = VerifierKey::from_srel(w.srel.clone());
+    let prove = |p: &[u8], s: &[&dyn TableInputStream]| {
+        spliff_prover::try_prove_relation(&engine, &w.srel, p, s, PrivacyMode::ZkConstantTime)
+    };
+    let proof = prove(&w.statement, &w.streams()).unwrap();
+    assert!(vk.verify(&w.statement, &proof));
+    for &byte in bytes {
+        let mut public = w.statement.clone();
+        public[byte] ^= 1;
+        assert!(!vk.verify(&public, &proof));
+        if reprove {
+            let mut streams = w.streams();
+            let changed = Changed {
+                src: *streams.last().unwrap(),
+                bit: 8 * byte,
+            };
+            *streams.last_mut().unwrap() = &changed;
+            if let Ok(other) = prove(&public, &streams) {
+                assert!(!vk.verify(&public, &other), "forged public byte {byte}");
+            }
+        }
+    }
+}
+
+#[test]
+fn final_ram_and_registers() -> Result<()> {
+    let w = execute("sha256", 7000)?;
+    assert_eq!(
+        &w.statement[296..304],
+        &0x8f01cfea_ba7816bfu64.to_le_bytes()
+    );
+    check_public(&w, &[0, 32, 40, 120, 296, 327], false);
+    // Short image writes a nonzero result to the output region. Re-prove
+    // each wrong claim against the same key and modified public input.
+    let code = program(&[0x00300537, 0x01700593, 0x00b53023, 0x73]);
+    let (m, t, rom) = run(&code, 3)?;
+    let w = witness("store", &code, m, t, rom)?;
+    assert_eq!(w.statement[296], 23);
+    check_public(&w, &[128, 296, 327], true);
+    Ok(())
+}
+
+#[test]
+fn rollup_output_word() -> Result<()> {
+    let w = rollup::execute(rollup::Chain::example(1)?)?.witness;
+    let t = &w.srel.tables[0];
+    let mut p = vec![0; 25];
+    let mut h = vec![0; t.num_hints as usize];
+    w.streams[0].fill_batch(0, 1, &mut p, &mut h);
+    let hints = h.into_iter().map(|b| b == 1).collect::<Vec<_>>();
+    let mut public = (0..800)
+        .map(|i| p[i / 32] >> (i % 32) & 1 != 0)
+        .collect::<Vec<_>>();
+    assert!(t.check_forward_satisfies_matrix(&public, &hints));
+    public[256] ^= true;
+    assert!(!t.check_forward_satisfies_matrix(&public, &hints));
+    Ok(())
+}
+
+fn program(words: &[u32]) -> Vec<u8> {
+    words.iter().flat_map(|w| w.to_le_bytes()).collect()
+}
+
+#[test]
+fn all_m_encodings_and_exceptions() -> Result<()> {
+    // Test the independent interpreter and the two halves of the arithmetic
+    // relation on boundary values, including arbitrary high halves on W ops.
+    let layout = Layout {
+        pc_bits: 3,
+        time: 1,
+        rd_bits: 5,
+        delta_base: 0,
+        edge: None,
+    };
+    for word in [false, true] {
+        for f in 0..8 {
+            if word && matches!(f, 1..=3) {
+                continue;
+            }
+            let tag = (if word { 0x3b } else { 0x33 }) | (f << 7) | 2048;
+            let t = kernel::circuit(layout, tag, 0);
+            for (x, y) in [
+                (0, 0),
+                (123, 0),
+                (!0, 0),
+                (!0, !0),
+                (1 << 63, !0),
+                (1 << 63, 1),
+                (1 << 31, !0),
+                (0xaaaa_aaaa_8000_0000, 0x1234_5678_ffff_ffff),
+                (u64::MAX - 1, 3),
+                (77, (-3i64) as u64),
+                ((-77i64) as u64, (-3i64) as u64),
+                (u64::MAX, 1 << 63),
+                (0x8000_0000_0000_0001, 0xdead_beef_cafe_babe),
+            ] {
+                let product = multiply::Product::new(x, y, f, word);
+                let z = muldiv(x, y, f, word).0;
+                let z = if word { z as i32 as u64 } else { z };
+                let mut h = vec![false; t.num_hints as usize];
+                let mut put = |off: u32, v: u64, len: u32| {
+                    for i in 0..len {
+                        h[(off + i) as usize] = v >> i & 1 != 0;
+                    }
+                };
+                put(0, tag.into(), 12);
+                put(RS1 + 6, x, 64);
+                put(RS2 + 6, y, 64);
+                put(RESULT, z, 64);
+                put(layout.next(), 1, 3);
+                for (i, v) in product.words().into_iter().enumerate() {
+                    put(layout.size() + 64 * i as u32, v, 64);
+                }
+                if f >= 4 {
+                    put(layout.size() + 256, product.rem, 64);
+                }
+                assert!(
+                    t.check_forward_satisfies_matrix(&[], &h),
+                    "tag {tag:x} {x:x} {y:x}"
+                );
+                h[RESULT as usize] ^= true;
+                assert!(!t.check_forward_satisfies_matrix(&[], &h));
+            }
+        }
+    }
+    Ok(())
+}

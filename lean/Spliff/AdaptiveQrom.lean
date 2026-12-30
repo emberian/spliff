@@ -26,6 +26,10 @@ equations are authenticated under the inner key, so the additional tail
 rate is 2^(-kOut), with no field assumption on the outer ring. These
 theorems concern the ideal typed oracle and exact draws. They make no
 identification with a particular byte hash, sampler or multi-hop variant.
+
+The final sections give Liu's transfer for a finite dyadic rotation
+schedule from principal-plane data, and Chen's verified binary one-hot
+measurement interface for the joint-opening proof.
 -/
 
 namespace Spliff.AdaptiveQrom
@@ -4779,5 +4783,650 @@ theorem fixed_anchor_noncompressing_comparison
         (by decide)) (Rat.pow_nonneg (Rat.add_nonneg Rat.natCast_nonneg (by decide))))))
 
 end Noncompressing
+
+/-! ## Two-sided rotations (Liu, §3)
+
+The scalar computation starts at the principal-plane decomposition of Lemma 2.
+We stop at scale k and send the remaining mass to a dummy branch. No infinite
+series or real trigonometric evaluation is needed. -/
+namespace Rotation
+
+/-- c = cos(2φ). The second coordinate below is multiplied by sin(2φ)
+in the orthonormal basis, so even the endpoints use rational arithmetic. -/
+structure Plane where
+  c : Rat
+  unit : 0 ≤ 1 - c*c
+
+namespace Plane
+
+variable (p : Plane)
+
+def turn (v : Rat × Rat) : Rat × Rat :=
+  (p.c*v.1 - (1-p.c*p.c)*v.2, v.1 + p.c*v.2)
+
+def power : Nat → Rat × Rat
+  | 0 => (1,0)
+  | n+1 => p.turn (power n)
+
+def cos (n : Nat) := (p.power n).1
+
+theorem norm (n : Nat) :
+    (p.power n).1 * (p.power n).1 + (1-p.c*p.c)*(p.power n).2*(p.power n).2 = 1 := by
+  induction n with
+  | zero => rw [power]; dsimp only; grind only
+  | succ n ih =>
+    rw [power]
+    dsimp only [turn]
+    grind only
+
+theorem cosine_sq (n : Nat) : p.cos n * p.cos n ≤ 1 := by
+  have h := Rat.mul_nonneg p.unit (Quantum.sq (p.power n).2)
+  have e := p.norm n
+  unfold cos
+  grind only
+
+theorem cosine_lo (n : Nat) : -1 ≤ p.cos n := by
+  have h := p.cosine_sq n
+  have s := Quantum.sq (p.cos n + 1)
+  grind only
+
+theorem add (n m : Nat) :
+    p.power (n+m) =
+      ((p.power n).1*(p.power m).1 - (1-p.c*p.c)*(p.power n).2*(p.power m).2,
+       (p.power n).1*(p.power m).2 + (p.power n).2*(p.power m).1) := by
+  induction m with
+  | zero => rw [Nat.add_zero,power]; apply Prod.ext <;> dsimp only <;> grind only
+  | succ m ih =>
+    rw [← Nat.add_assoc, power, ih, power]
+    apply Prod.ext <;> dsimp only [turn] <;> grind only
+
+/-- Pair the odd harmonics 4j+1 and 4j+3 around 4j+2. -/
+theorem pair (j : Nat) :
+    (p.cos (2*(2*j)+1) + p.cos (2*(2*j+1)+1)) * (1/2) =
+      p.c * (2 * p.cos (2*j+1) * p.cos (2*j+1) - 1) := by
+  let m := 2*(2*j)+1
+  have neighbors (m : Nat) : (p.cos m + p.cos (m+2)) * (1/2) = p.c * p.cos (m+1) := by
+    unfold cos
+    simp only [power,turn]
+    grind only
+  have dbl (n : Nat) : p.cos (n+n) = 2 * p.cos n * p.cos n - 1 := by
+    unfold cos
+    rw [p.add]
+    have h := p.norm n
+    dsimp only
+    grind only
+  rw [show 2*(2*j+1)+1 = m+2 by unfold m; omega, neighbors m,
+    show m+1 = (2*j+1)+(2*j+1) by unfold m; omega, dbl]
+
+def success : Rat := (1+p.c)*(1/2)
+
+/-- The forward acceptance probability occurs once on the way in and
+again on the way back, for the very same count j. -/
+def coherent (j : Nat) : Rat :=
+  let a := (1 + p.cos (2*j+1)) * (1/2)
+  a*a
+
+end Plane
+
+/-- h independent bits, giving J uniform on [0,2^h). -/
+def scale : Nat → (Nat → Rat) → Rat
+  | 0, f => f 0
+  | h+1, f => scale h (fun j => (f (2*j) + f (2*j+1)) * (1/2))
+
+theorem scale_mono (h : Nat) {f g : Nat → Rat} (le : ∀ j, f j ≤ g j) :
+    scale h f ≤ scale h g := by
+  induction h generalizing f g with
+  | zero => exact le 0
+  | succ h ih =>
+    rw [scale,scale]
+    apply ih
+    intro j
+    have := le (2*j)
+    have := le (2*j+1)
+    grind only
+
+theorem scale_const (h : Nat) (a : Rat) : scale h (fun _ => a) = a := by
+  induction h with
+  | zero => rfl
+  | succ h ih =>
+    rw [scale, show (a+a)*(1/2) = a by grind only, ih]
+
+theorem scale_affine (h : Nat) (f g : Nat → Rat) (a b c : Rat) :
+    scale h (fun j => a + b*f j + c*g j) = a + b*scale h f + c*scale h g := by
+  induction h generalizing f g with
+  | zero => rfl
+  | succ h ih =>
+    simp only [scale]
+    rw [← ih]
+    apply congrArg (scale h)
+    funext j
+    grind only
+
+theorem scale_mul (h : Nat) (a : Rat) (f : Nat → Rat) :
+    scale h (fun j => a * f j) = a * scale h f := by
+  simpa only [Rat.zero_add,Rat.add_zero,Rat.zero_mul] using scale_affine h f f 0 a 0
+
+
+/-- Probability of reaching scale h, before the independent 3/4 stop test. -/
+def tail (h : Nat) : Rat := (1/4)^h
+
+theorem tail_nn (h : Nat) : 0 ≤ tail h := Rat.pow_nonneg (by grind only)
+
+theorem tail_next (h : Nat) : tail (h+1) = tail h * (1/4) := Rat.pow_succ _ _
+
+/-- Stop at the first selected scale below k. The tail is a zero-cost
+dummy with the same output in both worlds. -/
+def draw : Nat → (Nat → Rat) → Rat
+  | 0, _ => 0
+  | h+1, f => draw h f + 3 * tail (h+1) * scale h f
+
+theorem draw_const (k : Nat) : draw k (fun _ => 1) + tail k = 1 := by
+  induction k with
+  | zero => rw [draw,tail,Rat.pow_zero,Rat.zero_add]
+  | succ k ih => rw [draw, scale_const, tail_next]; grind only
+
+theorem draw_add (k : Nat) (f g : Nat → Rat) (a : Rat) :
+    draw k (fun j => a*f j + g j) = a * draw k f + draw k g := by
+  have eq (h) : scale h (fun j => a*f j + g j) = a * scale h f + scale h g := by
+    simpa only [Rat.zero_add, Rat.one_mul] using scale_affine h f g 0 a 1
+  induction k with
+  | zero => simp only [draw, Rat.mul_zero, Rat.add_zero]
+  | succ k ih => rw [draw, draw, draw, ih, eq]; grind only
+
+namespace Plane
+variable (p : Plane)
+
+/-- Normalized second harmonic at the preceding scale. -/
+def harmonic : Nat → Rat
+  | 0 => 1
+  | h+1 => scale h (fun j => 2 * p.cos (2*j+1) * p.cos (2*j+1) - 1)
+
+theorem harmonic_lo (h : Nat) : -1 ≤ p.harmonic h := by
+  cases h with
+  | zero => rw [harmonic]; grind only
+  | succ h =>
+    rw [harmonic, ← scale_const h (-1)]
+    apply scale_mono
+    intro j
+    have := Quantum.sq (p.cos (2*j+1))
+    grind only
+
+theorem mean_cos (h : Nat) :
+    scale h (fun j => p.cos (2*j+1)) = p.c * p.harmonic h := by
+  cases h with
+  | zero => simp only [scale,cos,power,turn,harmonic]; grind only
+  | succ h =>
+    rw [scale,harmonic,← scale_mul]
+    exact congrArg (scale h) (funext p.pair)
+
+theorem fourth (h : Nat) :
+    8 * scale h p.coherent = 3 + 4 * p.c * p.harmonic h + p.harmonic (h+1) := by
+  let f := fun j => p.cos (2*j+1)
+  let g := fun j => 2*f j*f j-1
+  have eq : (fun j => 8 * p.coherent j) = fun j => 3 + 4*f j + 1*g j := by
+    funext j
+    dsimp only [coherent,g,f]
+    grind only
+  rw [← scale_mul, eq, scale_affine]
+  unfold g f
+  rw [mean_cos,harmonic]
+  grind only
+
+/-- The finite telescoping estimate keeps the signed boundary harmonic.
+The induction increment after cancellation is 6·tail·success·(1+harmonic). -/
+private theorem telescope (h : Nat) :
+    4*p.success + tail (h+1) * (8*p.success + 3*p.harmonic (h+1) - 3) ≤
+      8 * draw (h+1) p.coherent := by
+  induction h with
+  | zero =>
+    have eq := p.fourth 0
+    rw [harmonic] at eq
+    rw [draw,draw,tail_next,show tail 0 = 1 from Rat.pow_zero _]
+    unfold success
+    grind only
+  | succ h ih =>
+    have ok : 0 ≤ p.success := by
+      have lo := p.cosine_lo 1
+      simp only [cos,power,turn] at lo
+      unfold success
+      grind only
+    have nn := Rat.mul_nonneg (tail_nn (h+1)) (Rat.mul_nonneg ok
+      (show 0 ≤ 1+p.harmonic (h+1) by have := p.harmonic_lo (h+1); grind only))
+    have eq := congrArg (fun x => tail (h+1) * x) (p.fourth (h+1))
+    rw [draw,tail_next (h+1)]
+    unfold success at *
+    grind only
+
+theorem lower (k : Nat) (hk : 0 < k) :
+    p.success * (1/2) - tail k ≤ draw k p.coherent := by
+  cases k with
+  | zero => contradiction
+  | succ h =>
+    have ok := p.cosine_lo 1
+    simp only [cos,power,turn] at ok
+    have nn := Rat.mul_nonneg (tail_nn (h+1))
+      (show 0 ≤ 8*p.success + 3*p.harmonic (h+1) + 5 by
+        have := p.harmonic_lo (h+1)
+        unfold success
+        grind only)
+    have := p.telescope h
+    grind only
+
+end Plane
+
+
+/-- Both stages together use at most 2(2J+1) response calls. -/
+def odd (j : Nat) : Rat := 2*(j : Rat)+1
+def calls (j : Nat) := 2*odd j
+def squared (j : Nat) := odd j * odd j
+
+theorem scale_calls (h : Nat) : scale (h+1) calls = 2 * scale h calls := by
+  rw [scale, ← scale_mul]
+  apply congrArg (scale h)
+  funext j
+  simp only [calls, odd, Rat.natCast_add, Rat.natCast_mul, Rat.natCast_ofNat]
+  grind only
+
+theorem scale_squared (h : Nat) :
+    scale (h+1) squared = 1 + 4 * scale h squared := by
+  have eq : (fun j => (squared (2*j) + squared (2*j+1)) * (1/2)) =
+      fun j => 1 + 4*squared j + 0*squared j := by
+    funext j
+    simp only [squared, odd, Rat.natCast_add, Rat.natCast_mul, Rat.natCast_ofNat]
+    grind only
+  rw [scale,eq,scale_affine,Rat.zero_mul,Rat.add_zero]
+
+theorem measured_scale (h : Nat) :
+    3 * tail (h+1) * scale h squared + tail (h+1) = 1 := by
+  induction h with
+  | zero =>
+    simp only [scale, squared, odd, Rat.natCast_ofNat, tail, Rat.pow_zero,
+      Rat.pow_succ]
+    grind only
+  | succ h ih =>
+    rw [scale_squared,tail_next (h+1)]
+    grind only
+
+theorem expected_calls (k : Nat) : draw k calls ≤ 3 := by
+  have exactCost (h : Nat) :
+      draw h calls + (3/2)*tail h*scale h calls = 3 := by
+    induction h with
+    | zero =>
+      simp only [draw,scale,calls,odd,Rat.natCast_ofNat,tail,Rat.pow_zero]
+      grind only
+    | succ h ih =>
+      rw [draw,scale_calls,tail_next]
+      grind only
+  have nonneg : 0 ≤ scale k calls := by
+    rw [← scale_const k 0]
+    apply scale_mono
+    intro j
+    have := Rat.natCast_nonneg (a := j)
+    unfold calls odd
+    grind only
+  have := Rat.mul_nonneg (tail_nn k) nonneg
+  have := exactCost k
+  grind only
+
+theorem measured (k : Nat) (n : Rat) (f : Nat → Rat)
+    (bound : ∀ j, n * f j ≤ squared j) :
+    n * draw k f ≤ (k : Rat) := by
+  induction k with
+  | zero => simp only [draw,Rat.mul_zero,Rat.natCast_ofNat]; exact Rat.le_refl
+  | succ k ih =>
+    have single := scale_mono k bound
+    rw [scale_mul] at single
+    have h := Rat.mul_le_mul_of_nonneg_left single (tail_nn (k+1))
+    have := measured_scale k
+    have := tail_nn (k+1)
+    rw [draw,Rat.natCast_add,Rat.natCast_ofNat]
+    grind only
+
+theorem tail_bound (k n : Nat) (hk : n ≤ 4^k) : (n : Rat)*tail k ≤ 1 := by
+  have eq (h : Nat) : ((4^h : Nat) : Rat) * tail h = 1 := by
+    induction h with
+    | zero => simp only [Nat.pow_zero,Rat.natCast_ofNat,tail,Rat.pow_zero,Rat.one_mul]
+    | succ h ih =>
+      rw [Nat.pow_succ,Rat.natCast_mul,Rat.natCast_ofNat,tail_next]
+      grind only
+  exact (eq k) ▸ Rat.mul_le_mul_of_nonneg_right (Rat.natCast_le_natCast.mpr hk) (tail_nn k)
+
+/-- Rational weights combine the first-stage classical branches and the
+orthogonal principal planes. -/
+structure Component where
+  mass : Rat
+  nn : 0 ≤ mass
+  plane : Plane
+
+def mix (ps : List Component) (f : Plane → Rat) : Rat :=
+  (ps.map fun p => p.mass * f p.plane).sum
+
+def ccb (ps : List Component) := mix ps Plane.success
+def joint (ps : List Component) (j : Nat) := mix ps (fun p => p.coherent j)
+
+theorem coherent_lower (k : Nat) (hk : 0 < k) (ps : List Component)
+    (normalized : mix ps (fun _ => 1) = 1) :
+    ccb ps * (1/2) - tail k ≤ draw k (joint ps) := by
+  suffices ∀ xs, ccb xs * (1/2) - tail k * mix xs (fun _ => 1) ≤ draw k (joint xs) by
+    simpa only [normalized,Rat.mul_one] using this ps
+  intro xs
+  induction xs with
+  | nil =>
+    have z (h : Nat) : draw h (fun _ => 0) = 0 := by
+      induction h with
+      | zero => rfl
+      | succ h ih => rw [draw,scale_const,ih,Rat.mul_zero,Rat.add_zero]
+    change (0 : Rat)*(1/2) - tail k * 0 ≤ draw k (fun _ => 0)
+    rw [z]
+    grind only
+  | cons p ps ih =>
+    have bound := Rat.mul_le_mul_of_nonneg_left (p.plane.lower k hk) p.nn
+    change (p.mass * p.plane.success + ccb ps) * (1/2) -
+        tail k * (p.mass * 1 + mix ps (fun _ => 1)) ≤
+      draw k (fun j => p.mass * p.plane.coherent j + joint ps j)
+    rw [draw_add]
+    grind only
+
+end Rotation
+
+
+namespace Rotation
+
+/-- Sign (-1)^n in the odd-multiple estimate. -/
+def sign : Nat → Rat
+  | 0 => 1
+  | n+1 => -sign n
+
+private theorem sign_sq (n : Nat) : sign n * sign n = 1 := by
+  induction n with
+  | zero => rw [sign, Rat.one_mul]
+  | succ n ih => rw [sign,Rat.neg_mul,Rat.mul_neg,Rat.neg_neg,ih]
+
+private theorem sign_odd (j : Nat) : sign (2*j+1) = -1 := by
+  induction j with
+  | zero => rfl
+  | succ j ih =>
+    rw [show 2*(j+1)+1 = (2*j+1)+2 by omega, sign, sign, Rat.neg_neg, ih]
+
+namespace Plane
+
+variable (p : Plane)
+
+def lengthSq (a b : Rat) := a*a + (1-p.c*p.c)*b*b
+
+private theorem triangle (n a b u v : Rat) :
+    n * p.lengthSq (a+u) (b+v) ≤
+      (n+1) * (p.lengthSq a b + n * p.lengthSq u v) := by
+  have := Quantum.sq (a - n*u)
+  have := Rat.mul_nonneg p.unit (Quantum.sq (b - n*v))
+  unfold lengthSq
+  grind only
+
+private theorem delta (n : Nat) :
+    p.lengthSq ((p.power n).1 - sign n) (p.power n).2 = 2*(1 - sign n*p.cos n) := by
+  have := p.norm n
+  have := sign_sq n
+  unfold lengthSq cos
+  grind only
+
+/-- Squared chord from (-1)^n to exp(2inφ), bounded by n times
+the single-step chord in length. -/
+private theorem chord (n : Nat) :
+    2*(1 - sign n*p.cos n) ≤ (n : Rat)*n*(2*(1+p.c)) := by
+  induction n with
+  | zero => simp only [sign,cos,power,Rat.natCast_ofNat]; grind only
+  | succ n ih =>
+    by_cases hn : n = 0
+    · subst n
+      simp only [sign,cos,power,turn]
+      grind only
+    have pos := Rat.natCast_pos.mpr (Nat.pos_of_ne_zero hn)
+    let a := (p.power n).1 - sign n
+    let b := (p.power n).2
+    let u := sign n * (1 + p.c)
+    let v := sign n
+    have turnEq : p.lengthSq (p.turn (a,b)).1 (p.turn (a,b)).2 = 2*(1-sign n*p.cos n) := by
+      rw [← p.delta]
+      dsimp only [turn,lengthSq,a,b]
+      grind only
+    have unitEq : p.lengthSq u v = 2*(1+p.c) := by
+      have := sign_sq n
+      unfold lengthSq u v
+      grind only
+    have stepEq : p.lengthSq ((p.turn (a,b)).1 + u) ((p.turn (a,b)).2 + v) =
+        2*(1-sign (n+1)*p.cos (n+1)) := by
+      rw [← p.delta, power, sign]
+      dsimp only [turn,lengthSq,a,b,u,v]
+      grind only
+    have h := p.triangle n (p.turn (a,b)).1 (p.turn (a,b)).2 u v
+    rw [stepEq,turnEq,unitEq] at h
+    have ih' := Rat.mul_le_mul_of_nonneg_left ih (Rat.le_of_lt pos)
+    rw [Rat.natCast_add,Rat.natCast_ofNat]
+    apply Rat.le_of_mul_le_mul_left _ pos
+    grind only
+
+def acceptance (j : Nat) := (1+p.cos (2*j+1)) * (1/2)
+
+theorem amplification (j : Nat) : p.acceptance j ≤ squared j * p.success := by
+  have h := p.chord (2*j+1)
+  rw [sign_odd] at h
+  simp only [Rat.natCast_add,Rat.natCast_mul,Rat.natCast_ofNat] at h
+  unfold acceptance squared odd success
+  grind only
+
+end Plane
+
+theorem measured_plane (ps : List Component) (j : Nat) :
+    mix ps (fun p => p.acceptance j) ≤ squared j * ccb ps := by
+  induction ps with
+  | nil => change (0 : Rat) ≤ squared j * 0; rw [Rat.mul_zero]; exact Rat.le_refl
+  | cons p ps ih =>
+    change p.mass * p.plane.acceptance j + mix ps (fun q => q.acceptance j) ≤
+      squared j * (p.mass * p.plane.success + ccb ps)
+    have := Rat.mul_le_mul_of_nonneg_left (p.plane.amplification j) p.nn
+    grind only
+
+end Rotation
+
+open Rotation in
+omit [NeZero D] in
+/-- The signed gap is averaged *before* taking the absolute value.
+The first plane decomposition is shared across j. In the second, project
+each measured outcome back into its planes. The readout identity expresses
+that each verified outcome fixes one of C uniform challenges. These are
+the circuit-side hypotheses of Liu's Lemma 2. No bound on the gap is assumed.
+
+For 2^128 labels take k = 64. Liu's Theorem 1 has a logarithmic additive
+correction. The last implication states a constant-factor form above that
+explicit threshold. -/
+theorem two_sided_rotation_linear_loss_bound
+    (C k : Nat) (large : 2 ≤ C) (cover : C ≤ 4^k)
+    (U : Nat → UnruhCollapsingGame W X N D)
+    (test : Nat → Oracle X N → Basis W X N → Bool)
+    (ps : List Component) (post : Nat → List Component)
+    (normalized : mix ps (fun _ => 1) = 1)
+    (coherent : ∀ j, (U j).unobserved (test j) = joint ps j)
+    (projected : ∀ j, (U j).observed (test j) = mix (post j) (fun p => p.acceptance j))
+    (readout : ∀ j, (C : Rat) * ccb (post j) = mix (post j) (fun _ => 1))
+    (subprob : ∀ j, mix (post j) (fun _ => 1) ≤ 1) :
+    let ε := ccb ps
+    let adv := (Rotation.draw k (fun j => (U j).unobserved (test j)) -
+      Rotation.draw k (fun j => (U j).observed (test j))).abs
+    Rotation.draw k calls ≤ 3 ∧
+    ε * (1/2) - ((k : Rat)+1) / C ≤ adv ∧
+    ((4*(k : Rat)+3) / C ≤ ε → (1/4) * (ε - 1/(C : Rat)) ≤ adv) := by
+  intro ε adv
+  have hk : 0 < k := by
+    cases k with
+    | zero => rw [Nat.pow_zero] at cover; omega
+    | succ => omega
+  have pos : (0 : Rat) < C := Rat.natCast_pos.mpr (by omega)
+  have bound (j : Nat) : (C : Rat) * (U j).observed (test j) ≤ squared j := by
+    rw [projected]
+    have h := Rat.mul_le_mul_of_nonneg_left (measured_plane (post j) j) (Rat.le_of_lt pos)
+    rw [← Rat.mul_assoc, Rat.mul_comm (C : Rat) (squared j), Rat.mul_assoc, readout] at h
+    have hn : 0 ≤ squared j := Quantum.sq _
+    have := Rat.mul_le_mul_of_nonneg_left (subprob j) hn
+    grind only
+  have r₀ := coherent_lower k hk ps normalized
+  have r₁ := measured k C (fun j => (U j).observed (test j)) bound
+  have htail := tail_bound k C cover
+  have lin : ε * (1/2) - ((k : Rat)+1) / C ≤ adv := by
+    unfold adv
+    rw [funext coherent]
+    have le (a : Rat) : a ≤ a.abs := by
+      rcases (Rat.le_total : 0 ≤ a ∨ a ≤ 0) with h | h
+      · rw [Rat.abs_of_nonneg h]; exact Rat.le_refl
+      · rw [Rat.abs_of_nonpos h]; grind only
+    apply Rat.le_trans _ (le _)
+    apply Rat.le_of_mul_le_mul_right _ pos
+    have r := Rat.mul_le_mul_of_nonneg_right r₀ (Rat.le_of_lt pos)
+    have cancel := Rat.div_mul_cancel (a := (k : Rat)+1) (Rat.ne_of_gt pos)
+    unfold ε
+    grind only
+  refine ⟨expected_calls k, lin, ?_⟩
+  intro high
+  rw [Rat.div_def] at high lin ⊢
+  grind only
+
+/-! ## Sparse-input binary linear commitments (Chen, Definition 2.1)
+
+A per-key game identity. Applying a uniform-key LPN assumption requires
+averaging the signed experiments over that key law. -/
+namespace OneHot
+
+variable {w d rows : Nat}
+
+abbrev Word (w d : Nat) := Fin w → Fin d
+abbrev Matrix (rows w d : Nat) := Fin rows → Fin w → Fin d → Fin 2
+
+/-- The classical commitment must retain the whole binary digest. -/
+structure Encoding (rows : Nat) where
+  write : (Fin rows → Fin 2) → Mat
+  read : Mat → Fin rows → Fin 2
+  roundtrip : ∀ y, read (write y) = y
+
+def expand (σ : Word w d) (i : Fin w) (j : Fin d) : Fin 2 :=
+  if σ i = j then 1 else 0
+
+theorem single_bit (σ : Word w d) (i : Fin w) :
+    ∃ j, expand σ i j = 1 ∧ ∀ k, expand σ i k = 1 → k = j := by
+  refine ⟨σ i, ite_eq_left rfl, ?_⟩
+  intro k h
+  by_cases e : σ i = k
+  · exact e.symm
+  · rw [expand, ite_eq_right e] at h
+    contradiction
+
+theorem injective {σ τ : Word w d} (eq : expand σ = expand τ) : σ = τ := by
+  funext i
+  have h := congrFun (congrFun eq i) (σ i)
+  by_cases e : τ i = σ i
+  · exact e.symm
+  · simp [expand,e] at h
+
+/-- Matrix multiplication over F₂ with one block of columns per symbol. -/
+def hash (M : Matrix rows w d) (σ : Word w d) (r : Fin rows) : Fin 2 :=
+  ((List.finRange w).map fun i =>
+    ((List.finRange d).map fun j => M r i j * expand σ i j).sum).sum
+
+private theorem block (a : Fin d → Fin 2) (z : Fin d) (l : List (Fin d)) (nd : l.Nodup) :
+    (l.map fun j => a j * (if z = j then 1 else 0)).sum =
+      if z ∈ l then a z else 0 := by
+  induction l with
+  | nil => simp
+  | cons j l ih =>
+    obtain ⟨absent,tail⟩ := List.nodup_cons.mp nd
+    by_cases e : z = j
+    · subst j
+      simp only [List.map_cons,List.sum_cons,ih tail,List.mem_cons,absent,true_or,
+        ↓reduceIte,Fin.add_zero,Lean.Grind.Semiring.mul_one]
+    · simp only [List.map_cons,List.sum_cons,ih tail,List.mem_cons,e,false_or,
+        ↓reduceIte,Lean.Grind.Semiring.mul_zero,Fin.zero_add]
+
+theorem selected_columns (M : Matrix rows w d) (σ : Word w d) (r : Fin rows) :
+    hash M σ r = ((List.finRange w).map fun i => M r i (σ i)).sum := by
+  unfold hash expand
+  simp only [block _ _ _ (List.nodup_finRange _),List.mem_finRange,↓reduceIte]
+
+variable (U : UnruhCollapsingGame W X N D) (out : Basis W X N → FsTranscript)
+    (M : Matrix rows w d) (code : Fin D → Word w d) (enc : Encoding rows)
+
+open Classical in
+/-- Verify the announced commitment and project on a single *expanded*
+word. Do not renormalize the surviving amplitudes. -/
+noncomputable def branch (H : Oracle X N) (i : Fin D) :=
+  U.suffix H fun s =>
+    if enc.read (out s).f.C = hash M (code (U.label s)) ∧
+        expand (code i) = expand (code (U.label s)) then runQrom U.prepare H s else 0
+
+noncomputable def gap (test : Oracle X N → Basis W X N → Bool) :=
+  let b := branch U out M code enc
+  let before := avg (allOracles X N) fun H =>
+    normSqOn (enum (Basis W X N)) (test H) fun s =>
+      ComplexQ.sum (enum (Fin D)) fun i => b H i s
+  let after := avg (allOracles X N) fun H =>
+    ((enum (Fin D)).map fun i => normSqOn (enum (Basis W X N)) (test H) (b H i)).sum
+  before - after
+
+end OneHot
+
+open UnruhCollapsingGame in
+/-- If a joint opening is encoded injectively as a one-hot word and its
+published commitment is the binary linear hash, Chen's verified gap
+prices exactly the measurement in the Fiat–Shamir proof. This does not
+identify a PM60 matrix with a binary key. -/
+theorem chen_sparse_onehot_hash_collapsing_interface {w d rows : Nat}
+    (U : UnruhCollapsingGame W X N D) (out : Basis W X N → FsTranscript)
+    (M : OneHot.Matrix rows w d) (code : Fin D → OneHot.Word w d)
+    (enc : OneHot.Encoding rows) (inj : ∀ i j, code i = code j → i = j)
+    (keep : U.KeepsCommitment out)
+    (verified : ∀ H s, runQrom U.prepare H s ≠ 0 →
+      (out s).f.C = enc.write (OneHot.hash M (code (U.label s))))
+    (test : Oracle X N → Basis W X N → Bool) :
+    (∀ H s, U.suffix H (onCommitment out (out s).f.C (runQrom U.prepare H)) s =
+      runQrom U.A H s) ∧
+    U.collapsingAdv test = (OneHot.gap U out M code enc test).abs ∧
+    winProb U.A test ≤ (OneHot.gap U out M code enc test).abs +
+      winProb U.measured (fun H s => test H (forget s)) := by
+  classical
+  have eq : OneHot.branch U out M code enc = U.branch := by
+    funext H i
+    unfold OneHot.branch UnruhCollapsingGame.branch
+    apply congrArg (U.suffix H)
+    funext s
+    by_cases zero : runQrom U.prepare H s = 0
+    · simp [project,zero]
+    have same : OneHot.expand (code i) = OneHot.expand (code (U.label s)) ↔ i = U.label s :=
+      ⟨fun e => inj _ _ (OneHot.injective e), fun e => by rw [e]⟩
+    simp only [project,verified H s zero,enc.roundtrip,true_and,same]
+  have congr : U.collapsingAdv test = (OneHot.gap U out M code enc test).abs := by
+    unfold OneHot.gap
+    rw [eq]
+    rfl
+  exact ⟨U.classical_commitment out keep, congr, congr ▸ (U.shift test).1⟩
+
+open UnruhCollapsingGame in
+/-- Route 2 with the verified one-hot measurement term on the same circuit. -/
+theorem onehot_fiat_shamir_bound {w d rows : Nat}
+    (p : FsStatement) (desc : ConeDesc) (parsed : decodeCone p.bytes = some desc)
+    (params : p.Parameters) (bad : p.FalseStatement desc) (c : FsCodec X) (fit : p.Fits N)
+    (U : UnruhCollapsingGame W X N D) (out : Basis W X N → FsTranscript)
+    (read : Fin D → Opening) (keep : U.KeepsCommitment out) (valid : U.ValidSender p out read)
+    (M : OneHot.Matrix rows w d) (code : Fin D → OneHot.Word w d)
+    (enc : OneHot.Encoding rows) (inj : ∀ i j, code i = code j → i = j)
+    (agrees : ∀ s i, p.Opens (out s).f.C (read i) →
+      (out s).f.C = enc.write (OneHot.hash M (code i))) :
+    let real := U.real p c out fit
+    let measured := U.hybrid p c out fit
+    let binding := measured.msisBinding (p.reference read) (recordOpening read)
+    real.chance ≤ (OneHot.gap U out M code enc real.win).abs +
+      (binding + ((U.A.steps.length : Rat)+1)^2 * (2*p.fullRate)) := by
+  have price := (chen_sparse_onehot_hash_collapsing_interface U out M code enc inj keep
+    (fun H s nz => agrees s _ (valid.1 H s nz)) (U.real p c out fit).win).2.1
+  have h := (spliff_bona_fide_adaptive_qrom_soundness p desc parsed params bad c fit
+    U out read keep valid).2
+  rw [price] at h
+  exact h
 
 end Spliff.AdaptiveQrom

@@ -1,0 +1,450 @@
+use super::*;
+use rayon::prelude::*;
+use spliff_verify::links::fold::Layout;
+
+fn hex<const N: usize>(s: &str) -> [u8; N] {
+    assert_eq!(s.len(), 2 * N);
+    std::array::from_fn(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap())
+}
+
+#[test]
+fn slot_leaders_and_sha512() -> Result<()> {
+    use sha2::{Digest as _, Sha512};
+    let a = ed::leader(482653434)?;
+    assert_eq!(
+        a,
+        hex("3ef0d451c510a0c28bdb1806caf8369009c54d09f0dd30afbc0d2799c2651f01")
+    );
+    assert_eq!(ed::leader(482658242)?, ed::leader(482658243)?);
+    assert_eq!(
+        ed::leader(482658242)?,
+        hex("c15f6693d20b13c95a2b74375c50f373134691ce757ef910337d63544626dd4f")
+    );
+    let l = (Nat::from(1u8) << 252usize) + Nat::from(27742317777372353535851937790883648493u128);
+    let t = sha::leader(&a, &l);
+    let input = [0x42u8; 32];
+    let expected = Sha512::new()
+        .chain_update(input)
+        .chain_update(a)
+        .chain_update(input)
+        .finalize();
+    let bits = |b: &[u8]| {
+        b.iter()
+            .flat_map(|v| (0..8).map(move |i| v >> i & 1 != 0))
+            .collect::<Vec<_>>()
+    };
+    let mut data = [input.as_slice(), &le(&(&l - 1u8), 32), &input].concat();
+    let mut row = t.checked_row(&bits(&data), &[]).unwrap();
+    let last = row.len() - 512;
+    assert_eq!(row[last..], bits(&expected));
+    row[last] ^= true;
+    assert!(!t.check_assignment(&row));
+    data[32..64].copy_from_slice(&le(&l, 32));
+    assert!(t.checked_row(&bits(&data), &[]).is_none());
+    Ok(())
+}
+
+#[test]
+fn modular_products_reject_bad_carries() {
+    let c = Circuit::new(&Witness::new("arithmetic", &[]));
+    use ark_ff::{BigInteger, PrimeField};
+    let bls = Nat::from_bytes_le(&ark_bls12_381::Fq::MODULUS.to_bytes_le());
+    for (p, n) in [((Nat::from(1u8) << 255usize) - 19u8, 32), (bls, 48)] {
+        let f = Field::new(&c, if n == 32 { "ed" } else { "bls" }, p, n);
+        let x = f.var(&f.p - 1u8);
+        let y = x.sq();
+        assert_eq!(y.val(), Nat::from(1u8));
+        let batches = c.batches.borrow();
+        let batch = &batches[y.port.0 as usize];
+        let t = &batch.spec;
+        let mut h: Vec<_> = batch
+            .rows
+            .iter()
+            .flat_map(|v| (0..8).map(move |i| v >> i & 1 != 0))
+            .collect();
+        assert!(t.check_forward_satisfies_matrix(&[], &h));
+        for j in [0, 16 * n, 24 * n, 32 * n, h.len() - 1] {
+            h[j] ^= true;
+            assert!(!t.check_forward_satisfies_matrix(&[], &h));
+            h[j] ^= true;
+        }
+    }
+}
+
+// Keep only the prefixes addressed by fixed edges after checking each
+// complete Boolean row. In particular no integer product is trusted here.
+type Rows = Vec<Vec<Vec<bool>>>;
+fn wires(rows: &Rows, Port(t, r, w): Port, n: usize) -> &[bool] {
+    &rows[t as usize][r as usize][w as usize..w as usize + n]
+}
+fn holds(rows: &Rows, edge: WireLink) -> bool {
+    match edge {
+        WireLink::Copy(a, b, n) => wires(rows, a, n as usize) == wires(rows, b, n as usize),
+        WireLink::Pin(a, n, v) => wires(rows, a, n as usize)
+            .iter()
+            .enumerate()
+            .all(|(i, &b)| b == (v >> i & 1 != 0)),
+        _ => unreachable!(),
+    }
+}
+
+fn check_crypto(w: &Witness, slot: u64) {
+    let streams = w.streams();
+    let counts: Vec<_> = streams.iter().map(|s| s.total_rows() as usize).collect();
+    let layout = Layout::new(&w.srel, counts.clone(), &w.statement).expect("linked layout");
+    spliff_verify::folded::FoldedLayout::new(&w.srel, &layout).expect("folded layout");
+    assert_eq!(SrelBundle::decode(&w.srel.encode()).as_ref(), Some(&w.srel));
+    let table_id = |name: &str| w.srel.tables.iter().position(|t| t.name == name).unwrap();
+    let ed = table_id("ed25519_leader");
+    let cert = table_id("votor_certificate");
+    let agg = table_id("votor_bls_agg");
+    let quorum = table_id("votor_quorum");
+    let sha = table_id("sha256-weighted");
+    assert_eq!(counts[ed], if slot == 482653434 { 24 } else { 58 });
+    assert_eq!(counts[agg], 644);
+    let mut needed: Vec<Vec<usize>> = counts.iter().map(|&n| vec![0; n]).collect();
+    let mut edges = vec![];
+    for &edge in &w.srel.hotwire.as_ref().unwrap().bindings {
+        let mut ours = false;
+        edge.visit(&w.srel, |Port(t, _, _), _| {
+            let name = &w.srel.tables[t as usize].name;
+            ours |= name.starts_with("votor_") || name.starts_with("ed25519") || t as usize == sha;
+        })
+        .unwrap();
+        if !ours {
+            continue;
+        }
+        edge.visit(&w.srel, |Port(t, r, j), n| {
+            let width = &mut needed[t as usize][r as usize];
+            *width = (*width).max((j + n) as usize);
+        })
+        .unwrap();
+        edges.push(edge);
+    }
+    let mut rows = Vec::new();
+    let mut public = 0;
+    for (id, t) in w.srel.tables.iter().enumerate() {
+        let n = counts[id];
+        let stream = streams[id];
+        let pt = t.public_ties as usize;
+        let pw = pt.div_ceil(32);
+        let nh = t.num_hints as usize;
+        if needed[id].iter().all(|&v| v == 0) {
+            rows.push(vec![]);
+            public += n * pt;
+            continue;
+        }
+        assert!(t.check_schedule());
+        assert!(
+            needed[id].iter().all(|&v| v != 0),
+            "unlinked {} row",
+            t.name
+        );
+        let chunks: Vec<_> = (0..n.div_ceil(64))
+            .into_par_iter()
+            .map(|group| {
+                let first = group * 64;
+                let count = (n - first).min(64);
+                let stride = count.div_ceil(32);
+                let mut p = vec![0; pw * count];
+                let mut h = vec![0; nh * stride];
+                stream.fill_batch(first as u64, count, &mut p, &mut h);
+                (0..count)
+                    .map(|i| {
+                        let row = first + i;
+                        let width = needed[id][row];
+                        if width == 0 {
+                            return vec![];
+                        }
+                        let pub_in: Vec<_> = (0..pt)
+                            .map(|j| {
+                                let b = p[i * pw + j / 32] >> (j % 32) & 1 != 0;
+                                let pos = public + row * pt + j;
+                                assert_eq!(b, w.statement[pos / 8] >> (pos % 8) & 1 != 0);
+                                b
+                            })
+                            .collect();
+                        let hints: Vec<_> = (0..nh)
+                            .map(|j| h[j * stride + i / 32] >> (i % 32) & 1 != 0)
+                            .collect();
+                        let v = t
+                            .checked_row(&pub_in, &hints)
+                            .unwrap_or_else(|| panic!("{} row {row}", t.name));
+                        v[..width].to_vec()
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        rows.push(chunks.into_iter().flatten().collect());
+        public += n * pt;
+    }
+    for &edge in &edges {
+        assert!(holds(&rows, edge), "bad link {edge:?}");
+    }
+    let votes = &rows[quorum][0][2..646];
+    assert_eq!(
+        votes.iter().filter(|&&b| b).count(),
+        if slot == 482653434 { 445 } else { 426 }
+    );
+    eprintln!(
+        "{slot}: {} leaders, {} signers, {} links, {} Ed and {} BLS multiplication rows",
+        counts[ed],
+        votes.iter().filter(|&&b| b).count(),
+        edges.len(),
+        counts[table_id("ed25519_mul")],
+        counts[table_id("votor_fp_mul")]
+    );
+
+    // Mutate public wires with the original, already verified witness.
+    // Index only incident constraints so each FEC and rank is exercised.
+    let mut incident: HashMap<(usize, usize), Vec<WireLink>> = HashMap::new();
+    for &edge in &edges {
+        edge.visit(&w.srel, |Port(t, r, _), _| {
+            if [quorum, cert, ed].contains(&(t as usize)) {
+                incident
+                    .entry((t as usize, r as usize))
+                    .or_default()
+                    .push(edge);
+            }
+        })
+        .unwrap();
+    }
+    let mut reject = |t: usize, r: usize, j: usize| {
+        rows[t][r][2 + j] ^= true;
+        assert!(
+            incident[&(t, r)].iter().any(|&e| !holds(&rows, e)),
+            "accepted mutation {t} {r} {j}"
+        );
+        rows[t][r][2 + j] ^= true;
+    };
+    for i in 0..counts[ed] {
+        for j in [i % 256, 256 + i % 256, 512 + i % 256] {
+            reject(ed, i, j);
+        }
+    }
+    for i in 0..644 {
+        reject(quorum, 0, i);
+    }
+    for i in 0..(96 + 48) * 8 {
+        reject(cert, 0, 43 * 8 + i);
+    }
+}
+
+#[test]
+#[ignore = "requires SOLCAP_DIR with both mainnet slots"]
+fn mainnet_crypto() -> Result<()> {
+    let dir = std::env::var_os("SOLCAP_DIR").ok_or("missing SOLCAP_DIR")?;
+    for slot in [482653434, 482658242] {
+        let w = capture(Path::new(&dir), slot)?;
+        check_crypto(&w, slot);
+    }
+    Ok(())
+}
+
+// Also regenerate *all* arithmetic for a changed public input. Check
+// equality on the physical residue bits of the emitted Copy constraints,
+// including the final equation, independently of the early capture error.
+fn field_edges(c: &Circuit, prefix: &str, bits: u16) -> bool {
+    let batches = c.batches.borrow();
+    let read = |Port(t, r, w): Port| {
+        let b = batches.get(t.checked_sub(c.first)? as usize)?;
+        if !b.spec.name.starts_with(prefix) {
+            return None;
+        }
+        let stride = b.spec.num_hints.div_ceil(8) as usize;
+        assert_eq!((w - 2) % 8, 0);
+        let start = r as usize * stride + (w - 2) as usize / 8;
+        Some(&b.rows[start..start + bits as usize / 8])
+    };
+    let mut seen = 0;
+    for &e in c.edges.borrow().iter() {
+        if let WireLink::Copy(a, b, n) = e {
+            if n != bits {
+                continue;
+            }
+            if let (Some(x), Some(y)) = (read(a), read(b)) {
+                seen += 1;
+                if x != y {
+                    return false;
+                }
+            }
+        }
+    }
+    assert!(seen > 100);
+    true
+}
+
+#[test]
+fn recomputed_edwards_equation() -> Result<()> {
+    // First FEC of 482658242. Alter S without changing R or the message.
+    let mut leader = fixture_leader();
+    let mut expected = None;
+    for valid in [true, false] {
+        let c = Circuit::new(&Witness::new("leader", &[]));
+        ed::prove(&c, 482658242, std::slice::from_ref(&leader))?;
+        assert_eq!(field_edges(&c, "ed25519_", 256), valid);
+        if let Some(prev) = expected.take() {
+            assert!(prev == *c.edges.borrow());
+        }
+        expected = Some(c.edges.into_inner());
+        leader.signature[32] ^= 1;
+    }
+    Ok(())
+}
+
+// Compare against the library's complete hash-to-curve and pairing path.
+// Only the fixed registry decoder is shared with the relation compiler.
+fn reference(cert: &Cert, msg: &[u8], aggregate: &[u8]) -> bool {
+    use ark_bls12_381::{g2, Bls12_381, G1Affine, G1Projective, G2Affine, G2Projective};
+    use ark_ec::{
+        hashing::{curve_maps::wb::WBMap, map_to_curve_hasher::MapToCurveBasedHasher, HashToCurve},
+        pairing::Pairing,
+        AffineRepr, CurveGroup,
+    };
+    use ark_ff::field_hashers::DefaultFieldHasher;
+    use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
+    type Hasher =
+        MapToCurveBasedHasher<G2Projective, DefaultFieldHasher<sha2::Sha256>, WBMap<g2::Config>>;
+    let mut pk = G1Projective::default();
+    for ((_, key), selected) in registry().into_iter().zip(cert.selected) {
+        if selected {
+            pk += G1Affine::deserialize_compressed(key).unwrap();
+        }
+    }
+    let pk = pk.into_affine();
+    let mut compressed = vec![];
+    pk.serialize_compressed(&mut compressed).unwrap();
+    assert_eq!(compressed, aggregate);
+    let h = Hasher::new(b"BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_")
+        .unwrap()
+        .hash(msg)
+        .unwrap();
+    let sig = G2Affine::deserialize_compressed(&cert.sig[..]).unwrap();
+    Bls12_381::pairing(pk, h) == Bls12_381::pairing(G1Affine::generator(), sig)
+}
+
+#[test]
+fn recomputed_pairing_equation() -> Result<()> {
+    // FastFinal for 482658242 from its successor. The high sign bit
+    // changes the signature to another valid subgroup point. Switching
+    // on an absent signer preserves quorum and changes the aggregate.
+    let mut cert = fixture_cert();
+    let mut msg = cert.message();
+    let voters = registry();
+    let mut expected = None;
+    assert!(!cert.selected[2]);
+    for case in 0..4 {
+        match case {
+            1 => cert.sig[0] ^= 32,
+            2 => {
+                cert.sig[0] ^= 32;
+                cert.selected[2] = true;
+            }
+            3 => {
+                cert.selected[2] = false;
+                msg[9] ^= 1;
+            }
+            _ => (),
+        }
+        let c = Circuit::new(&Witness::new("vote", &[]));
+        let xmd = sha::Xmd::new(&mut vec![], &msg);
+        let vote = bls::prove(&c, &cert, &msg, &voters, u16::MAX, &xmd, u16::MAX - 1)?;
+        let native = reference(
+            &cert,
+            &msg,
+            &c.batches.borrow()[vote.0 as usize].public[139..187],
+        );
+        assert_eq!(native, case == 0);
+        assert_eq!(
+            field_edges(&c, "votor_fp_", 384),
+            case == 0,
+            "fixture {case}"
+        );
+        if let Some(prev) = expected.take() {
+            assert!(prev == *c.edges.borrow(), "wiring depends on case {case}");
+        }
+        expected = Some(c.edges.into_inner());
+    }
+    Ok(())
+}
+
+fn fixture_leader() -> Leader {
+    Leader {
+        signature: hex(concat!(
+            "80feadf9944f6dd2ca44371602369aefcaa595d3ef1f29de96f355a1309474aa",
+            "df998f81e96f4706ae91a8973871dc0391315d4184e3f27726eb8f071a6b5e07"
+        )),
+        root: hex("ec8aec333a066659ea9763be718e95b08b5c1badad230cf824397400b8c3291a"),
+        sha_rows: [0; 32],
+        first_size: 142,
+    }
+}
+
+#[test]
+#[ignore = "standalone folded receipt for a complete FEC signature"]
+fn leader_receipt() -> Result<()> {
+    let mut w = Witness::new("leader", &[]);
+    let c = Circuit::new(&w);
+    let anchor = ed::prove(&c, 482658242, &[fixture_leader()])?;
+    c.finish(&mut w, anchor);
+    receipt(w, &[0, 256, 512])
+}
+
+#[test]
+#[ignore = "standalone folded receipt for a complete 426-signer FastFinal certificate"]
+fn fast_final_receipt() -> Result<()> {
+    let mut w = Witness::new("fast-final", blake3::hash(REGISTRY).as_bytes());
+    let cert = fixture_cert();
+    let voters = registry();
+    quorum(&mut w, &cert.selected, &voters);
+    let mut sha = vec![];
+    let msg = cert.message();
+    let xmd = sha::Xmd::new(&mut sha, &msg);
+    hashes::compressions(&mut w, Hash::Sha256, sha)?;
+    let c = Circuit::new(&w);
+    bls::prove(&c, &cert, &msg, &voters, 0, &xmd, 1)?;
+    c.finish(&mut w, 0);
+    // Bitmap, signed id, G2 signature and G1 aggregate.
+    receipt(w, &[2, 644 + 9 * 8, 644 + 43 * 8, 644 + 139 * 8])
+}
+
+fn receipt(w: Witness, flip: &[usize]) -> Result<()> {
+    let engine = spliff_cpu::composite::CompositeEngine::new(4);
+    let proof = spliff_prover::try_prove_relation(
+        &engine,
+        &w.srel,
+        &w.statement,
+        &w.streams(),
+        spliff_core::PrivacyMode::ZkConstantTime,
+    )
+    .map_err(|e| format!("{} receipt {e:?}", w.srel.name))?;
+    let vk = spliff_verify::VerifierKey::from_srel(w.srel);
+    assert!(vk.verify(&w.statement, &proof));
+    for &pos in flip {
+        let mut bad = w.statement.clone();
+        bad[pos / 8] ^= 1 << (pos % 8);
+        assert!(!vk.verify(&bad, &proof));
+    }
+    eprintln!("{} receipt, {} bytes", vk.srel.name, proof.len());
+    Ok(())
+}
+
+fn fixture_cert() -> Cert {
+    let mask: [u8; 81] = hex(concat!(
+        "fbd3ffdddff3fb7bfffdbffffdfe67fe5e9cfffef6ba4fdf991ecbfe3bfedd9d",
+        "bb1b7bf256ff7bfddb7843fc752e4f5cf52d621fa370d02726735d3d0a3f5f0a",
+        "9d7a73e693f71b2a34eaa6bffaf89b5c05"
+    ));
+    Cert {
+        agent: 58,
+        bits: 643,
+        target: 482658242,
+        id: hex("6eaf4b2205a902a0552c0b21b2f045a1075fdcbaa69e20238196dbdebbf15927"),
+        sig: hex(concat!(
+            "a700cb225be55d68b653019d47e9e257e0a5dc35f86697338a4bded73ac9455b",
+            "a6d113eb7e4fec600696c8510ded336e03b8f19b96f853b2ef47818fccbf489a",
+            "c37520eefc1d28119133a76f741632d923351372359ab7c094d76f41e0575539"
+        )),
+        selected: std::array::from_fn(|i| mask[i / 8] >> (i % 8) & 1 != 0),
+    }
+}

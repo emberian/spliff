@@ -1,0 +1,525 @@
+use spliff_core::{
+    BitSliceOp, HotwireLinkSpec, OneHotChunkSpec as Chunk, PrivacyMode, ShoutRomSpec, SrelBundle,
+    TableSpec, TwistMemSpec, VirtualOperandSpec,
+};
+use spliff_prover::{links, TableInputStream};
+use spliff_verify::{
+    links::{
+        fold::{Layout, TAU},
+        verify_explicit, MAGIC,
+    },
+    VerifierKey,
+};
+use std::time::Instant;
+
+#[test]
+fn rv64im_standalone() {
+    let cpu = spliff_cpu::CpuEngine::scalar();
+    for (guest, n) in [("sha256", 1024), ("sha256", 7000), ("mul_chain50", 65536)] {
+        let w = spliff_apps::rv64im::execute(guest, n).unwrap();
+        assert!(
+            w.srel.tables.len() > 1
+                && w.srel.hotwire.is_some()
+                && !w.srel.twist_memories.is_empty()
+                && !w.srel.shout_roms.is_empty()
+        );
+        if guest == "sha256" {
+            assert!(w.srel.shout_roms.iter().any(|rom| rom.log_entries == 16));
+        }
+        let vk = VerifierKey::from_srel(w.srel.clone());
+        let now = Instant::now();
+        let proof = spliff_prover::try_prove_relation(
+            &cpu,
+            &w.srel,
+            &w.statement,
+            &w.streams(),
+            PrivacyMode::ZkStructuralZeroSkip,
+        )
+        .unwrap();
+        let prove = now.elapsed();
+        let parsed = spliff_core::SpliffProof::from_bytes(&proof).expect("expected standalone SPLF60");
+        assert!(!parsed.needs_replay());
+        vk.warm_folded();
+        let start = Instant::now();
+        assert!(vk.verify(&w.statement, &proof));
+        eprintln!(
+            "{guest} {n} retirements, {} tables, {} bytes (cols={}), prove {prove:?}, verify {:?}",
+            w.srel.tables.len(),
+            proof.len(),
+            parsed.columns,
+            start.elapsed()
+        );
+        assert!(!vk.verify(&[], &proof));
+    }
+}
+
+struct Rows {
+    n: usize,
+    base: usize,
+    corrupt: bool,
+}
+impl TableInputStream for Rows {
+    fn total_rows(&self) -> u64 {
+        self.n as u64
+    }
+    fn fill_batch(&self, start: u64, n: usize, _: &mut [u32], h: &mut [u32]) {
+        let pitch = n.div_ceil(32);
+        for i in 0..n {
+            let j = self.base + start as usize + i;
+            let mut set = |v: usize| h[v * pitch + i / 32] |= 1 << (i % 32);
+            set(j % 4);
+            set(4 + j / 4 % 4);
+            set(8 + j % 3);
+            if j % 2 == 1 {
+                set(12)
+            }
+            if j % 2 == 0 {
+                set(13)
+            }
+            if j % 3 != 0 {
+                set(14)
+            }
+            if self.corrupt && i == 0 {
+                set((j + 1) % 4)
+            }
+        }
+    }
+}
+fn chunk(base_wire: u32) -> Chunk {
+    Chunk {
+        base_wire,
+        log_width: 2,
+    }
+}
+fn table() -> TableSpec {
+    TableSpec {
+        name: "events".into(),
+        num_wires: 17,
+        num_hints: 15,
+        public_ties: 0,
+        onehot_chunks: vec![],
+        constraints: vec![],
+        forward_schedule: (0..15)
+            .map(|i| BitSliceOp::Hint {
+                dst: 2 + i,
+                hint_idx: i,
+            })
+            .collect(),
+    }
+}
+fn bundle() -> SrelBundle {
+    let ptr = vec![chunk(2), chunk(6)];
+    SrelBundle {
+        name: "mixed".into(),
+        tables: vec![table(), table(), table()],
+        shout_roms: vec![ShoutRomSpec {
+            name: "xor".into(),
+            reader_table: 1,
+            log_entries: 4,
+            virtual_out_id: 1,
+            value_cols: vec![(0..16).map(|i| (i & 3) ^ (i >> 2)).collect()],
+            addr_chunks: ptr.clone(),
+        }],
+        twist_memories: vec![TwistMemSpec {
+            name: "words".into(),
+            log_cells: 2,
+            block_words: 2,
+            accessor_table: 2,
+            addr_chunks: vec![chunk(10)],
+            delta_wires: vec![(16, -3)],
+        }],
+        hotwire: Some(HotwireLinkSpec {
+            regions: vec![
+                (0, ptr.clone(), vec![14], vec![15]),
+                (1, ptr, vec![14], vec![15]),
+            ],
+            bindings: Default::default(),
+            virtual_reads: vec![VirtualOperandSpec {
+                source_table: 1,
+                target_space: 0,
+                word_offset: 1,
+            }],
+        }),
+    }
+}
+
+#[test]
+fn direct_links_share_physical_offsets_and_statement_counts() {
+    let mut s = bundle();
+    // A unary ROM in table 1 exercises the direct transpose alongside
+    // the non-linear opening over all three unequal table heights.
+    s.shout_roms.push(ShoutRomSpec {
+        name: "digit".into(),
+        reader_table: 1,
+        log_entries: 2,
+        virtual_out_id: 2,
+        value_cols: vec![vec![-3, 7, 11, 0]],
+        addr_chunks: vec![chunk(2)],
+    });
+    let rows = |base, n| Rows {
+        base,
+        n,
+        corrupt: false,
+    };
+    let (a, b, ram) = (rows(0, 5), rows(5, 6), rows(0, 11));
+    let mut stmt = b"SPLIFF-APP\x01".to_vec();
+    stmt.extend((s.name.len() as u32).to_le_bytes());
+    stmt.extend(s.name.as_bytes());
+    stmt.extend(0u64.to_le_bytes());
+    for n in [5u64, 6, 11] {
+        stmt.extend(n.to_le_bytes());
+    }
+    let proof = spliff_prover::try_prove_relation(
+        &spliff_cpu::CpuEngine::scalar(),
+        &s,
+        &stmt,
+        &[&a, &b, &ram],
+        PrivacyMode::ZkConstantTime,
+    )
+    .unwrap();
+    let parsed = spliff_core::SpliffProof::from_bytes(&proof).unwrap();
+    assert_eq!(parsed.columns, 1);
+    let compile = |stmt: &[u8]| spliff_verify::relation::compile_packed(&s, &parsed.tables, stmt);
+    let (sys, layout) = compile(&stmt).unwrap();
+    assert_eq!(sys.coords, 22 * 17);
+    assert_eq!(layout.unwrap().offsets, [0, 5 * 17, 11 * 17]);
+    assert!(VerifierKey::from_srel(s.clone()).verify(&stmt, &proof));
+    *stmt.last_mut().unwrap() ^= 1;
+    assert!(compile(&stmt).is_none());
+    assert!(Layout::new(&s, vec![5, 6, 11], &stmt).is_none());
+}
+
+#[test]
+fn adjacent_regions_offsets_and_corruptions() {
+    let s = bundle();
+    let a = Rows {
+        base: 0,
+        n: 5,
+        corrupt: false,
+    };
+    let b = Rows {
+        base: 5,
+        n: 6,
+        corrupt: false,
+    };
+    let ram = Rows {
+        base: 0,
+        n: 11,
+        corrupt: false,
+    };
+    let stmt = b"public";
+    let mut proof = links::prove(&s, stmt, &[&a, &b, &ram]).unwrap();
+    let vk = VerifierKey::from_srel(s.clone());
+    assert!(verify_explicit(&vk, stmt, &proof));
+    assert!(!vk.verify(stmt, &proof));
+    let bound =
+        VerifierKey::from_srel(s.clone()).with_fold_binding(spliff_verify::cascade::FoldBinding {
+            vk_digest: vk.vk_digest,
+            statement_digest: *blake3::hash(stmt).as_bytes(),
+            tables: vec![],
+            path: [0; 64],
+            image: vec![],
+        });
+    assert!(!verify_explicit(&bound, stmt, &proof));
+    let l = Layout::new(&s, vec![5, 6, 11], stmt).unwrap();
+    let cm = 72 + 3 * 8;
+    let y = cm + l.k * spliff_core::b4::IMAGE * 4;
+    let g = y + l.k * 256 * 4;
+    let sc = g + 2 * l.k * (l.k + 1);
+    let z = proof.len() - 3 * 64 * l.m.next_power_of_two().ilog2() as usize - 2 * TAU * l.m;
+    for pos in [
+        0,
+        9,
+        43,
+        72,
+        cm,
+        y,
+        g,
+        g + 4,
+        sc,
+        sc + 64,
+        z - l.k * 64,
+        z - 1,
+        z,
+        z + 36,
+        proof.len() - 1,
+    ] {
+        proof[pos] ^= 1;
+        assert!(
+            !verify_explicit(&vk, stmt, &proof),
+            "accepted mutation at {pos}"
+        );
+        proof[pos] ^= 1;
+    }
+    assert!(!verify_explicit(&vk, stmt, &proof[..proof.len() - 1]));
+    proof.push(0);
+    assert!(!verify_explicit(&vk, stmt, &proof));
+    for bad in [
+        Rows {
+            base: 4,
+            n: 6,
+            corrupt: false,
+        },
+        Rows {
+            base: 6,
+            n: 6,
+            corrupt: false,
+        },
+        Rows {
+            base: 5,
+            n: 6,
+            corrupt: true,
+        },
+    ] {
+        assert!(links::prove(&s, stmt, &[&a, &bad, &ram]).is_err());
+    }
+    let mut broken = s.clone();
+    broken.hotwire.as_mut().unwrap().regions[1].2 = vec![15];
+    assert!(links::prove(&broken, stmt, &[&a, &b, &ram]).is_err());
+    broken = s;
+    broken.hotwire.as_mut().unwrap().virtual_reads[0].word_offset = 2;
+    assert!(links::prove(&broken, stmt, &[&a, &b, &ram]).is_err());
+}
+#[test]
+fn unary_rom_has_no_sumcheck_payload() {
+    let mut s = bundle();
+    s.tables.truncate(1);
+    s.hotwire = None;
+    s.twist_memories.clear();
+    let r = &mut s.shout_roms[0];
+    r.reader_table = 0;
+    r.log_entries = 2;
+    r.addr_chunks = vec![chunk(2)];
+    r.value_cols = vec![vec![17, -5, 0, 65536]];
+    let a = Rows {
+        base: 0,
+        n: 257,
+        corrupt: false,
+    };
+    let l = Layout::new(&s, vec![257], &[]).unwrap();
+    let mut proof = links::prove(&s, &[], &[&a]).unwrap();
+    let vk = VerifierKey::from_srel(s);
+    assert!(proof.starts_with(MAGIC));
+    assert_eq!(
+        proof.len(),
+        80 + 4 * l.k * (spliff_core::b4::IMAGE + 256)
+            + 2 * l.k * (l.k + 1)
+            + 2 * TAU * l.m
+            + 16 * TAU * 257usize.div_ceil(l.k)
+    );
+    assert!(verify_explicit(&vk, &[], &proof));
+    *proof.last_mut().unwrap() ^= 1;
+    assert!(!verify_explicit(&vk, &[], &proof));
+    assert!(links::prove(&vk.srel, &[], &[&Rows { corrupt: true, ..a }]).is_err());
+}
+
+struct ByteRows {
+    bad: bool,
+}
+impl TableInputStream for ByteRows {
+    fn total_rows(&self) -> u64 {
+        257
+    }
+    fn fill_batch(&self, start: u64, n: usize, p: &mut [u32], h: &mut [u32]) {
+        let pitch = n.div_ceil(32);
+        for u in 0..n {
+            let i = start as usize + u;
+            p[u] = (i % 2) as u32;
+            for bit in [i % 256, 256 + (255 - i % 256)] {
+                h[bit * pitch + u / 32] |= 1 << (u % 32);
+            }
+            if self.bad && i == 256 {
+                h[255 * pitch + u / 32] |= 1 << (u % 32);
+            }
+        }
+    }
+}
+
+#[test]
+fn byte_ports_and_real_two_byte_rom() {
+    use spliff_core::srel::SparseRow;
+    let chunks = vec![
+        Chunk {
+            base_wire: 3,
+            log_width: 8,
+        },
+        Chunk {
+            base_wire: 259,
+            log_width: 8,
+        },
+    ];
+    let mut schedule: Vec<_> = (0..512)
+        .map(|i| BitSliceOp::Hint {
+            dst: 3 + i,
+            hint_idx: i,
+        })
+        .collect();
+    schedule.push(BitSliceOp::And {
+        dst: 515,
+        a: 2,
+        b: 4,
+    });
+    let spec = TableSpec {
+        name: "bytes".into(),
+        num_wires: 516,
+        num_hints: 512,
+        public_ties: 1,
+        onehot_chunks: chunks.clone(),
+        forward_schedule: schedule,
+        constraints: vec![
+            SparseRow::product(vec![(515, 1)], 2, 4),
+            SparseRow::affine_bit(vec![(3, 1), (4, 1)]),
+            SparseRow::linear(vec![(3, 1), (514, -1)]),
+        ],
+    };
+    let mut s = SrelBundle {
+        name: "byte-test".into(),
+        tables: vec![spec],
+        shout_roms: vec![ShoutRomSpec {
+            name: "opcode".into(),
+            reader_table: 0,
+            log_entries: 8,
+            virtual_out_id: 0,
+            addr_chunks: chunks[..1].to_vec(),
+            value_cols: vec![(0..256).map(|i| 65536 - i * 600).collect()],
+        }],
+        hotwire: None,
+        twist_memories: vec![],
+    };
+    let mut statement = [0xaa; 33];
+    statement[32] = 0;
+    let rows = ByteRows { bad: false };
+    for pair in [false, true] {
+        if pair {
+            s.shout_roms.push(ShoutRomSpec {
+                name: "byte_pair".into(),
+                reader_table: 0,
+                log_entries: 16,
+                virtual_out_id: 1,
+                addr_chunks: chunks.clone(),
+                value_cols: vec![(0..65536).map(|i| (i & 255) ^ (i >> 8)).collect()],
+            });
+        }
+        let proof = links::prove(&s, &statement, &[&rows]).unwrap();
+        let vk = VerifierKey::from_srel(s.clone());
+        assert!(verify_explicit(&vk, &statement, &proof));
+        if !pair {
+            let l = Layout::new(&s, vec![257], &statement).unwrap();
+            let tail = 16 * TAU * 257usize.div_ceil(l.k);
+            assert_eq!(
+                proof.len(),
+                80 + 4 * l.k * (spliff_core::b4::IMAGE + 256)
+                    + 2 * l.k * (l.k + 1)
+                    + 2 * TAU * l.m
+                    + tail
+            );
+        }
+    }
+    assert!(links::prove(&s, &statement, &[&ByteRows { bad: true }]).is_err());
+    statement[0] ^= 1;
+    assert!(links::prove(&s, &statement, &[&rows]).is_err());
+}
+
+#[test]
+fn engine_shared_fold_matches_reference() {
+    let s = bundle();
+    let a = Rows {
+        base: 0,
+        n: 5,
+        corrupt: false,
+    };
+    let b = Rows {
+        base: 5,
+        n: 6,
+        corrupt: false,
+    };
+    let ram = Rows {
+        base: 0,
+        n: 11,
+        corrupt: false,
+    };
+    let streams: [&dyn TableInputStream; 3] = [&a, &b, &ram];
+    let reference = links::prove(&s, b"public", &streams).unwrap();
+    let cpu = spliff_cpu::CpuEngine::new();
+    let mode = PrivacyMode::ZkConstantTime;
+    let out = links::prove_with_engine(&cpu, &s, b"public", &streams, mode).unwrap();
+    assert!(reference == out);
+    let fold = links::stage1(&cpu, &s, b"public", &streams, mode).unwrap();
+    let k = fold.alpha.len();
+    assert_eq!(k, 16);
+    assert_eq!(fold.z.len(), 3 * 17);
+    assert_eq!(fold.y.len(), 256 * k);
+    assert_eq!(fold.gram.len(), k * (k + 1) / 2);
+    let mut at = 72 + 8 * 3;
+    for v in fold
+        .images
+        .iter()
+        .copied()
+        .chain(fold.y.iter().map(|&x| x as u32))
+        .chain(fold.gram)
+    {
+        assert_eq!(v.to_le_bytes(), out[at..at + 4]);
+        at += 4;
+    }
+    assert!(links::prove_with_engine(
+        &cpu,
+        &s,
+        b"public",
+        &[&a, &Rows { corrupt: true, ..b }, &ram],
+        mode
+    )
+    .is_err());
+}
+
+#[test]
+fn final_panel_changes_shared_challenge_and_affine_gram() {
+    use spliff_core::srel::SparseRow;
+    struct Tail(bool);
+    impl TableInputStream for Tail {
+        fn total_rows(&self) -> u64 {
+            129
+        }
+        fn fill_batch(&self, start: u64, n: usize, _: &mut [u32], h: &mut [u32]) {
+            for i in 0..n {
+                if self.0 && start + i as u64 == 128 {
+                    h[i / 32] |= 1 << (i % 32);
+                }
+            }
+        }
+    }
+    let mut s = SrelBundle {
+        name: "tail".into(),
+        tables: vec![TableSpec {
+            name: "one minus hint".into(),
+            num_wires: 3,
+            num_hints: 1,
+            public_ties: 0,
+            onehot_chunks: vec![],
+            constraints: vec![SparseRow::affine_bit(vec![(1, 1), (2, -1)])],
+            forward_schedule: vec![BitSliceOp::Hint {
+                dst: 2,
+                hint_idx: 0,
+            }],
+        }],
+        shout_roms: vec![],
+        twist_memories: vec![],
+        hotwire: None,
+    };
+    let cpu = spliff_cpu::CpuEngine::new();
+    let mode = PrivacyMode::ZkConstantTime;
+    let a = links::stage1(&cpu, &s, &[], &[&Tail(false)], mode).unwrap();
+    let b = links::stage1(&cpu, &s, &[], &[&Tail(true)], mode).unwrap();
+    assert_eq!(a.gram.len(), 8256);
+    // Full block contributes two ones, the partial block three
+    // physical/complement pairs plus the virtual affine row.
+    assert_eq!(&a.gram[..3], &[6, 2, 2]);
+    assert_eq!(&b.gram[..3], &[5, 2, 2]);
+    assert_ne!(a.alpha, b.alpha);
+    assert_ne!(a.y, b.y);
+    assert_eq!(b.z[5], b.alpha[0]);
+    s.tables[0].constraints[0] = SparseRow::affine_bit(vec![(2, -1)]);
+    assert!(matches!(
+        links::stage1(&cpu, &s, &[], &[&Tail(true)], mode),
+        Err(spliff_prover::ProveError::InvalidRow)
+    ));
+}

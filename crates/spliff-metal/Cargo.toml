@@ -1,0 +1,16 @@
+[package]
+name = "spliff-metal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+spliff-core = { workspace = true, features = ["std"] }
+spliff-prover = { workspace = true }
+spliff-cpu = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+rayon.workspace = true
+
+[dev-dependencies]
+spliff-verify.workspace = true

@@ -14,13 +14,13 @@ The universal proofs cover both arithmetic splices and the native vector operati
 
 ## Reproduce
 
-From this directory in a SPLIFF checkout, run the fast check with a little-endian host, Python 3 and a C11 compiler with unsigned 128-bit support for the reference headers.
+From this directory in a SPLIFF checkout, run the fast check with Python 3 (no C compiler required):
 
 ```sh
 python3 -B check.py
 ```
 
-This checks the emitted vectors against the repository's `mulp` and `product8`, reconstructs both points using Python SHA-256, and checks the direct sum, both C `next_claim` rounds, the opening, the account update, binary layout, CU records and benchmark medians. It reads the recorded runs. To rebuild the proofs and execute both VMs, set `SINTER_SOURCE` and `TRJITT_SOURCE` to the roots of these checkouts.
+This checks the emitted vectors against a pure-Python arbitrary-precision `PM60` `mulp` and `product8` oracle, reconstructs both points using Python SHA-256, and checks the direct sum, both `next_claim` rounds, the opening, the account update, binary layout, CU records and benchmark medians. It reads the recorded runs. To rebuild the proofs and execute both VMs, set `SINTER_SOURCE` and `TRJITT_SOURCE` to the roots of these checkouts.
 
 | Input | Revision used |
 | --- | --- |
@@ -139,7 +139,7 @@ Sinter's linear scan allocator assigns register 1 to the destination and 0 to th
 | [x64.bin](bytes/x64.bin) | `66 40 0f d4 c8` | `paddq xmm1, xmm0` |
 | [arm64.bin](bytes/arm64.bin) | `21 84 e0 4e` | `add v1.2d, v1.2d, v0.2d` |
 
-`bench.S` uses `.incbin` to run those exact bytes in a dependent chain. `bench.c` checks both output lanes after each trial. It times 500,000 trips of 128 adds with `CLOCK_MONOTONIC`, including loop and call overhead. Small constant increments keep both lanes in range for all 64 million additions. `bench.sh` uses `flock /tmp/spliff-host-bench.lock` on Linux and the same file with `fcntl.flock` on macOS. There are two warm-ups and 11 measured trials per host. Figures are elapsed nanoseconds per **two-lane** addition, with no subtraction for overhead.
+`bench.S` uses `.incbin` to run those exact bytes in a dependent chain. `bench.sh` builds an inline Rust harness linked against `bench.S`, checks both output lanes after each trial, and times 500,000 trips of 128 adds with `std::time::Instant`, including loop and call overhead. Small constant increments keep both lanes in range for all 64 million additions. `bench.sh` uses `flock /tmp/spliff-host-bench.lock` on Linux and the same file with `fcntl.flock` on macOS. There are two warm-ups and 11 measured trials per host. Figures are elapsed nanoseconds per **two-lane** addition, with no subtraction for overhead.
 
 | CPU | OS | Median ns/vector | Raw trials |
 | --- | --- | ---: | --- |

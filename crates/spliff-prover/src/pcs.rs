@@ -1,0 +1,1359 @@
+//! Prover side of the recursive `PM60` Vector Commitment Scheme (`Kestrel` Protocol 1 + Geometric `A_inner` Tree).
+
+use rayon::prelude::*;
+use spliff_core::{field::*, Ring60, Slot8, Transcript, E4};
+use spliff_verify::{
+    pcs::{
+        block_width_for_tree, e4_sc_next, negacyclic_bilinear, AlignedLayerLayout, AlignedSeg,
+        PcsKey, RootDigits, TensorChallenges, TreeCheckParams, DIGIT_OFFSET, DIGIT_POWERS,
+        DIGIT_SHIFT, PCS_BLOCK, PCS_DIGITS, PCS_GAMMA, PCS_LEAF_MAX, PCS_RANK, PCS_ULO_BITS,
+        PCS_ULO_RINGS, PCS_ULO_SHIFT0, PCS_ULO_SHIFT1, PCS_Z_RINGS, W_POWERS,
+    },
+    tensor_bin1::eq_e4,
+};
+
+/// Committed geometric `A_inner` tree over a short-integer ring vector (`|coord| <= 16384`).
+/// Root is compressed via 32-bit `Power2Round` (`root = u_hi`, `root_lo` = 24 balanced digit rings).
+pub struct PcsTree {
+    pub root: [Ring60; PCS_RANK],
+    pub root_lo: Vec<[i32; PM60_D]>,
+    /// `levels[0]` is the committed input vector; `levels[d+1]` holds plane-major `48 * m_pad_d`
+    /// base-`2^15` digits of `A_inner * levels[d]`.
+    pub levels: Vec<Vec<[i32; PM60_D]>>,
+}
+
+/// Split canonical `v ∈ [0, P60)` into 32-bit `u_hi = v >> 28` and 2 balanced base-`2^15` digits
+/// of `u_lo = v & ((1 << 28) - 1)` (`d0 ∈ [-16384, 16383]`, `d1 ∈ [-4096, 4095]`).
+#[inline]
+pub fn decomp_ulo(v: u64) -> (u64, [i32; 2]) {
+    let u_hi = v >> PCS_ULO_BITS;
+    let u_lo = v & ((1u64 << PCS_ULO_BITS) - 1);
+    let d0 = ((u_lo & 0x7fff) as i32) - PCS_ULO_SHIFT0 as i32;
+    let d1 = ((u_lo >> 15) as i32) - PCS_ULO_SHIFT1 as i32;
+    (u_hi, [d0, d1])
+}
+
+/// Decompose a canonical `u64` residue `< P60` into 4 balanced base-`2^15` digits `[-16384, 16383]`.
+#[inline]
+pub fn decomp_u60(v: u64) -> [i32; PCS_DIGITS] {
+    [
+        ((v & 0x7fff) as i32) - DIGIT_SHIFT as i32,
+        (((v >> 15) & 0x7fff) as i32) - DIGIT_SHIFT as i32,
+        (((v >> 30) & 0x7fff) as i32) - DIGIT_SHIFT as i32,
+        (((v >> 45) & 0x7fff) as i32) - DIGIT_SHIFT as i32,
+    ]
+}
+
+/// Decompose a signed `i64` in `[-536_887_296, 536_854_527]` into 2 balanced base-`2^15` digits (zero offset!).
+#[inline]
+pub fn decomp_i64_two(x: i64) -> Option<[i32; 2]> {
+    let shifted = x.checked_add((1i64 << 29) + (1i64 << 14))?;
+    if shifted < 0 || shifted >= (1i64 << 30) {
+        return None;
+    }
+    Some([
+        ((shifted & 0x7fff) as i32) - DIGIT_SHIFT as i32,
+        (((shifted >> 15) & 0x7fff) as i32) - DIGIT_SHIFT as i32,
+    ])
+}
+
+/// Decompose a signed `i64` in `[-1.759e13, +1.759e13)` into 3 balanced base-`2^15` digits (zero offset!).
+#[inline]
+pub fn decomp_i64_three(x: i64) -> Option<[i32; 3]> {
+    let shifted = x.checked_add((1i64 << 44) + (1i64 << 29) + (1i64 << 14))?;
+    if shifted < 0 || shifted >= (1i64 << 45) {
+        return None;
+    }
+    Some([
+        ((shifted & 0x7fff) as i32) - DIGIT_SHIFT as i32,
+        (((shifted >> 15) & 0x7fff) as i32) - DIGIT_SHIFT as i32,
+        (((shifted >> 30) & 0x7fff) as i32) - DIGIT_SHIFT as i32,
+    ])
+}
+
+#[inline]
+fn ring_to_slots(r: &[i32; PM60_D]) -> Ring60 {
+    if *r == [0; PM60_D] {
+        return [0; PM60_D];
+    }
+    let mut s = core::array::from_fn(|i| {
+        let v = r[i] as i64;
+        if v < 0 {
+            (P60 as i64 + v) as u64
+        } else {
+            v as u64
+        }
+    });
+    transform_ring60(&mut s, false);
+    s
+}
+
+/// Commit one level of `cur` (`m` blocks of `r_blk` rings) into plane-major `[4*k + d][j]` (`48 * m_pad` rings).
+fn commit_level_plane_major(
+    key: &PcsKey,
+    len: usize,
+    get: &RingReader<'_>,
+    r_blk: usize,
+    cached: &[(std::ops::Range<usize>, &[[i32; PM60_D]])],
+) -> Vec<[i32; PM60_D]> {
+    let m = len.div_ceil(r_blk);
+    let m_pad = m.next_power_of_two();
+    let block_imgs: Vec<_> = (0..m)
+        .into_par_iter()
+        .filter(|&j| !cached.iter().any(|(range, _)| range.contains(&j)))
+        .map(|j| {
+            let start = j * r_blk;
+            let end = (start + r_blk).min(len);
+            let slots: Vec<Ring60> = (start..end).map(|i| ring_to_slots(&get(i))).collect();
+            (j, key.commit_block_coeff(&slots))
+        })
+        .collect();
+    let mut out = vec![[0i32; PM60_D]; PCS_GAMMA * m_pad];
+    for (range, data) in cached {
+        let stride = data.len() / PCS_GAMMA;
+        for (dst, src) in out.chunks_mut(m_pad).zip(data.chunks(stride)) {
+            dst[range.clone()].copy_from_slice(&src[..range.len()]);
+        }
+    }
+    for (j, img) in block_imgs {
+        put_image(&mut out, m_pad, j, &img);
+    }
+    out
+}
+
+fn put_image(out: &mut [[i32; PM60_D]], stride: usize, j: usize, img: &[Ring60; PCS_RANK]) {
+    for k in 0..PCS_RANK {
+        for c in 0..PM60_D {
+            let ds = decomp_u60(img[k][c]);
+            for d in 0..PCS_DIGITS {
+                out[(4 * k + d) * stride + j][c] = ds[d];
+            }
+        }
+    }
+}
+
+pub(crate) type RingReader<'a> = dyn Fn(usize) -> [i32; PM60_D] + Sync + 'a;
+
+impl PcsTree {
+    /// Leave the externally supplied bottom level implicit. All higher
+    /// levels have the same indices and contents as in a materialized tree.
+    pub(crate) fn commit_source(
+        key: &PcsKey,
+        len: usize,
+        get: &RingReader<'_>,
+        engine: Option<&mut (dyn crate::stage1::ResidentFold + '_)>,
+    ) -> Result<Self, crate::ProveError> {
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(device) = engine.filter(|_| block_width_for_tree(len) == PCS_BLOCK) {
+            // Keep one 16 MiB stripe in host memory. The last partial
+            // block uses exactly the same zero extension as the CPU.
+            const STRIPE: usize = 64;
+            let m = len.div_ceil(PCS_BLOCK);
+            let stride = m.next_power_of_two();
+            let mut next = vec![[0; PM60_D]; PCS_GAMMA * stride];
+            let mut digits = vec![[0i16; PM60_D]; STRIPE.min(m) * PCS_BLOCK];
+            for first in (0..m).step_by(STRIPE) {
+                let blocks = STRIPE.min(m - first);
+                let batch = &mut digits[..blocks * PCS_BLOCK];
+                batch.par_iter_mut().enumerate().for_each(|(j, dst)| {
+                    let i = first * PCS_BLOCK + j;
+                    *dst = if i < len {
+                        get(i).map(|v| i16::try_from(v).expect("PCS digit"))
+                    } else {
+                        [0; PM60_D]
+                    };
+                });
+                let key_data = (first == 0).then(|| key.prepared_freqs());
+                let spectra = match device.tree_batch(key_data, batch) {
+                    Err(crate::ProveError::Unsupported) if first == 0 => {
+                        return Ok(Self::commit_reusing(key, len, get, &[]))
+                    }
+                    result => result?,
+                };
+                if spectra.len() != blocks {
+                    return Err(crate::ProveError::Layout);
+                }
+                for (j, row) in spectra.into_iter().enumerate() {
+                    let image = row.map(PcsKey::finish_frequency_dot);
+                    put_image(&mut next, stride, first + j, &image);
+                }
+            }
+            let mut tree = Self::commit(key, next);
+            tree.levels.insert(0, Vec::new());
+            return Ok(tree);
+        }
+        #[cfg(target_family = "wasm")]
+        let _ = engine;
+        Ok(Self::commit_reusing(key, len, get, &[]))
+    }
+
+    /// The combined level contains the original inputs verbatim. Reuse
+    /// complete aligned blocks already committed under the same key.
+    /// Never reuse the partial block at a source boundary: its neighbor
+    /// may contribute nonzero rings in the combined tree.
+    pub(crate) fn commit_reusing(
+        key: &PcsKey,
+        len: usize,
+        get: &RingReader<'_>,
+        segments: &[(AlignedSeg, &Self)],
+    ) -> Self {
+        if len <= PCS_LEAF_MAX {
+            return Self::commit(key, (0..len).map(get).collect());
+        }
+        let width = block_width_for_tree(len);
+        let mut cached = Vec::new();
+        for &(seg, tree) in segments {
+            if seg.offset % width == 0
+                && block_width_for_tree(seg.len) == width
+                && seg.len >= width
+                && tree.levels.len() > 1
+            {
+                let start = seg.offset / width;
+                cached.push((start..start + seg.len / width, tree.levels[1].as_slice()));
+            }
+        }
+        let next = commit_level_plane_major(key, len, get, width, &cached);
+        let mut tree = Self::commit(key, next);
+        tree.levels.insert(0, Vec::new());
+        tree
+    }
+
+    pub fn commit(key: &PcsKey, data: Vec<[i32; PM60_D]>) -> Self {
+        let mut levels = vec![data];
+        loop {
+            let len = levels.last().unwrap().len();
+            if len <= PCS_LEAF_MAX {
+                break;
+            }
+            let r_blk = block_width_for_tree(len);
+            let cur = levels.last().unwrap();
+            let next = commit_level_plane_major(key, len, &|i| cur[i], r_blk, &[]);
+            levels.push(next);
+        }
+        let top = levels.last().unwrap();
+        let top_slots: Vec<Ring60> = top.iter().map(ring_to_slots).collect();
+        let root_full = key.commit_block_coeff(&top_slots);
+        let mut root = [[0u64; PM60_D]; PCS_RANK];
+        let mut root_lo = vec![[0i32; PM60_D]; PCS_ULO_RINGS];
+        for k in 0..PCS_RANK {
+            for c in 0..PM60_D {
+                let (hi, [d0, d1]) = decomp_ulo(root_full[k][c]);
+                root[k][c] = hi;
+                root_lo[2 * k][c] = d0;
+                root_lo[2 * k + 1][c] = d1;
+            }
+        }
+        Self {
+            root,
+            root_lo,
+            levels,
+        }
+    }
+}
+
+/// Packing buffer for `E4` values into `SpliffProof::sumcheck_rounds` (`4` `E4`s per `(Slot8, Slot8)`).
+#[derive(Default)]
+pub struct E4Sink {
+    buf: Vec<E4>,
+}
+
+impl E4Sink {
+    pub(crate) fn reserve_slot8(&mut self, count: usize) {
+        self.buf.reserve(2 * count + self.buf.len() % 2);
+    }
+    pub fn push_e4(&mut self, v: E4) {
+        self.buf.push(v);
+    }
+    pub fn push_slot8(&mut self, s: Slot8) {
+        if self.buf.len() % 2 != 0 {
+            self.buf.push(E4::ZERO);
+        }
+        let (a, b) = E4::unpack_pair(s);
+        self.buf.push(a);
+        self.buf.push(b);
+    }
+    pub fn finish(mut self) -> Vec<(Slot8, Slot8)> {
+        while self.buf.len() % 4 != 0 {
+            self.buf.push(E4::ZERO);
+        }
+        self.buf
+            .chunks_exact(4)
+            .map(|c| (E4::pack_pair(c[0], c[1]), E4::pack_pair(c[2], c[3])))
+            .collect()
+    }
+}
+
+/// For `a*(Y) = a(Y^-1)`, `M(a)^T u = a* u = (a u*)*`. The key is
+/// already in slots, so transform `u*` once and apply the last involution
+/// in coefficient order after the products.
+pub(crate) struct LayerAdjoint {
+    rows: [[Ring60; 4]; 4],
+}
+
+impl LayerAdjoint {
+    fn involute(v: &mut Ring60) {
+        v[1..].reverse();
+        for x in &mut v[1..] {
+            *x = sub60(0, *x);
+        }
+    }
+
+    pub(crate) fn new(u: &[E4; PM60_D]) -> Self {
+        let slots: [Ring60; 4] = core::array::from_fn(|i| {
+            let mut s = core::array::from_fn(|j| u[j].0[i]);
+            Self::involute(&mut s);
+            transform_ring60(&mut s, false);
+            s
+        });
+        // Row i gives limb i of the E4 product. T^4 = ZETA16.
+        let rows = core::array::from_fn(|i| {
+            core::array::from_fn(|j| {
+                if j <= i {
+                    slots[i - j]
+                } else {
+                    slots[i + 4 - j].map(|x| mul60(x, ZETA16))
+                }
+            })
+        });
+        Self { rows }
+    }
+
+    fn apply(&self, a: &[Ring60]) -> [E4; PM60_D] {
+        let limbs = self.rows.each_ref().map(|row| {
+            let mut v = inner60(a, &row[..a.len()]);
+            transform_ring60(&mut v, true);
+            Self::involute(&mut v);
+            v
+        });
+        core::array::from_fn(|j| E4(core::array::from_fn(|i| limbs[i][j])))
+    }
+
+    /// Contract the rank in slots before taking one adjoint per column.
+    pub(crate) fn key_columns(
+        &self,
+        key: &PcsKey,
+        cols: usize,
+        eta: &[E4; PCS_RANK],
+    ) -> Vec<[E4; PM60_D]> {
+        (0..cols)
+            .into_par_iter()
+            .map(|rho| {
+                // All 12 products are below 2^120. Reduce once per limb.
+                let mut acc = [[0u128; PM60_D]; 4];
+                for (k, e) in eta.iter().enumerate() {
+                    let a = &key.inner[k * PCS_BLOCK + rho];
+                    for (dst, &w) in acc.iter_mut().zip(&e.0) {
+                        for (z, &v) in dst.iter_mut().zip(a) {
+                            *z += v as u128 * w as u128;
+                        }
+                    }
+                }
+                self.apply(&acc.map(|limb| limb.map(red128_p60)))
+            })
+            .collect()
+    }
+}
+
+/// A block `(start, weight)` contributes `weight * base[rho]` to ring
+/// `start + rho`. A sparse operator is just a list of width-one blocks.
+struct LayerOp {
+    blocks: Vec<(usize, E4)>,
+    base: Vec<[E4; PM60_D]>,
+}
+
+impl LayerOp {
+    fn sparse(blocks: Vec<(usize, E4)>, b: [E4; PM60_D]) -> Self {
+        Self {
+            blocks,
+            base: vec![b],
+        }
+    }
+
+    // Coefficient folds commute with summing the rings that share a
+    // basis. Contract these witnesses once, before the first challenge.
+    fn witnesses(&self, w: &[[i32; PM60_D]]) -> Vec<[E4; PM60_D]> {
+        (0..self.base.len())
+            .into_par_iter()
+            .map(|rho| {
+                let sum = |blocks: &[(usize, E4)]| {
+                    let mut out = [E4::ZERO; PM60_D];
+                    for &(start, weight) in blocks {
+                        if let Some(poly) = w.get(start + rho) {
+                            for (dst, &v) in out.iter_mut().zip(poly) {
+                                *dst = dst.add(weight.scale(signed60(i128::from(v))));
+                            }
+                        }
+                    }
+                    out
+                };
+                if self.blocks.len() <= 256 {
+                    sum(&self.blocks)
+                } else {
+                    self.blocks.par_chunks(256).map(sum).reduce(
+                        || [E4::ZERO; PM60_D],
+                        |mut a, b| {
+                            for (x, y) in a.iter_mut().zip(b) {
+                                *x = x.add(y);
+                            }
+                            a
+                        },
+                    )
+                }
+            })
+            .collect()
+    }
+}
+
+/// Build the contribution of the inner key for one tree level.
+fn tree_lhs(
+    key: &PcsKey,
+    seg_cur: AlignedSeg,
+    cols: usize,
+    m_cur: usize,
+    eq_rb: &[E4],
+    eta: &[E4; PCS_RANK],
+    adj: &LayerAdjoint,
+    g_pow: E4,
+) -> LayerOp {
+    let base = adj.key_columns(key, cols, eta);
+    let stride = cols.next_power_of_two();
+    let blocks: Vec<(usize, E4)> = (0..m_cur)
+        .filter_map(|j| {
+            let wj = g_pow.mul(eq_rb[j]);
+            (wj != E4::ZERO).then_some((seg_cur.offset + j * stride, wj))
+        })
+        .collect();
+    LayerOp { blocks, base }
+}
+
+/// Add `-g_pow * recompose_weights` for a tree check's RHS into `ops` (plane-major `[4*k+d][j]`).
+fn push_tree_rhs(
+    ops: &mut Vec<LayerOp>,
+    seg_next: AlignedSeg,
+    m_cur: usize,
+    m_pad_cur: usize,
+    eq_rb: &[E4],
+    eta: &[E4; PCS_RANK],
+    u: &[E4; PM60_D],
+    g_pow: E4,
+) {
+    let mut entries = Vec::with_capacity(PCS_RANK * PCS_DIGITS * m_cur);
+    for k in 0..PCS_RANK {
+        let ek = E4::ZERO.sub(g_pow.mul(eta[k]));
+        for d in 0..PCS_DIGITS {
+            let scale_d = ek.scale(DIGIT_POWERS[d]);
+            let plane_off = seg_next.offset + (4 * k + d) * m_pad_cur;
+            for j in 0..m_cur {
+                let w = scale_d.mul(eq_rb[j]);
+                if w != E4::ZERO {
+                    entries.push((plane_off + j, w));
+                }
+            }
+        }
+    }
+    ops.push(LayerOp::sparse(entries, *u));
+}
+
+/// Add `-g_pow * recompose_ulo` for a top-level 32-bit `Power2Round` root's `u_lo` segment (`24` rings).
+fn push_tree_ulo(
+    ops: &mut Vec<LayerOp>,
+    ulo_seg: RootDigits,
+    eta: &[E4; PCS_RANK],
+    u: &[E4; PM60_D],
+    g_pow: E4,
+) {
+    let mut entries = Vec::with_capacity(PCS_ULO_RINGS);
+    for k in 0..PCS_RANK {
+        let ek = E4::ZERO.sub(g_pow.mul(eta[k]));
+        entries.push((ulo_seg.index(2 * k), ek));
+        entries.push((ulo_seg.index(2 * k + 1), ek.scale(W_POWERS[1])));
+    }
+    ops.push(LayerOp::sparse(entries, *u));
+}
+
+fn product_grid(l: &[E4], w: &[E4]) -> [E4; 3] {
+    debug_assert_eq!(l.len(), w.len());
+    let mut grid = [E4::ZERO; 3];
+    for (&[l0, l1], &[w0, w1]) in l.as_chunks::<2>().0.iter().zip(w.as_chunks::<2>().0) {
+        grid[0] = grid[0].add(l0.mul(w0));
+        grid[1] = grid[1].add(l1.mul(w1));
+        grid[2] = grid[2].add(l1.add(l1).sub(l0).mul(w1.add(w1).sub(w0)));
+    }
+    grid
+}
+
+fn add_grids(a: [E4; 3], b: [E4; 3]) -> [E4; 3] {
+    core::array::from_fn(|i| a[i].add(b[i]))
+}
+
+fn sumcheck_challenge(
+    tr: &mut Transcript,
+    sink: &mut E4Sink,
+    claim: &mut E4,
+    [zero, one, two]: [E4; 3],
+) -> Option<E4> {
+    if zero.add(one) != *claim {
+        return None;
+    }
+    sink.push_e4(zero);
+    sink.push_e4(two);
+    tr.absorb_e4(&zero);
+    tr.absorb_e4(&two);
+    let x = tr.draw_e4(b"pcs/sc");
+    *claim = e4_sc_next(*claim, zero, two, x);
+    Some(x)
+}
+
+fn bind_pairs(v: &mut [E4], x: E4) {
+    for i in 0..v.len() / 2 {
+        let a = v[2 * i];
+        v[i] = a.add(x.mul(v[2 * i + 1].sub(a)));
+    }
+}
+
+/// Bind the six coefficient variables, then run the ordinary ring sumcheck.
+fn prove_layer_ops_sumcheck(
+    mut ops: Vec<LayerOp>,
+    w_rings: &[[i32; PM60_D]],
+    tr: &mut Transcript,
+    sink: &mut E4Sink,
+    expected: E4,
+) -> Option<(Vec<E4>, E4)> {
+    let s_pad = w_rings.len().next_power_of_two();
+    let mut witnesses: Vec<_> = ops.par_iter().map(|op| op.witnesses(w_rings)).collect();
+    let mut claim = expected;
+    let mut r = Vec::with_capacity(6 + s_pad.ilog2() as usize);
+    for round in 0..6 {
+        // Bind the previous challenge and evaluate the next pairs in
+        // one pass over each basis and its contracted witness.
+        let width = PM60_D >> round;
+        let grid = ops
+            .par_iter_mut()
+            .zip(&mut witnesses)
+            .flat_map(|(op, ws)| op.base.par_iter_mut().zip(ws))
+            .map(|(l, w)| {
+                if let Some(&x) = r.last() {
+                    bind_pairs(&mut l[..2 * width], x);
+                    bind_pairs(&mut w[..2 * width], x);
+                }
+                product_grid(&l[..width], &w[..width])
+            })
+            .reduce(|| [E4::ZERO; 3], add_grids);
+        r.push(sumcheck_challenge(tr, sink, &mut claim, grid)?);
+    }
+    drop(witnesses);
+
+    // Only the bases need the last fold. Ring rounds use the original
+    // witness evaluated at r, since they mix different bases.
+    let mut l_ring = vec![E4::ZERO; s_pad];
+    for op in ops {
+        let base: Vec<_> = op
+            .base
+            .iter()
+            .map(|b| b[0].add(r[5].mul(b[1].sub(b[0]))))
+            .collect();
+        for (start, weight) in op.blocks {
+            for (dst, &b) in l_ring[..w_rings.len()].iter_mut().skip(start).zip(&base) {
+                *dst = dst.add(weight.mul(b));
+            }
+        }
+    }
+    let eq = eq_e4(&r);
+    let mut w_ring = vec![E4::ZERO; s_pad];
+    w_ring.par_iter_mut().zip(w_rings).for_each(|(dst, poly)| {
+        // 64 products of a signed i32 and a 60-bit limb fit in i128.
+        let mut acc = [0i128; 4];
+        for (&v, e) in poly.iter().zip(&eq) {
+            for (a, &b) in acc.iter_mut().zip(&e.0) {
+                *a += i128::from(v) * i128::from(b);
+            }
+        }
+        *dst = E4(acc.map(signed60));
+    });
+
+    let (r_tail, w_end) = prove_e4_inner_sumcheck(l_ring, w_ring, tr, sink, claim)?;
+    r.extend(r_tail);
+    Some((r, w_end))
+}
+
+#[inline]
+fn negacyclic_mul_i32_i32(c: &[i32; PM60_D], x: &[i32; PM60_D]) -> [i64; PM60_D] {
+    let mut out = [0i64; PM60_D];
+    for i in 0..PM60_D {
+        let ci = i64::from(c[i]);
+        if ci == 0 {
+            continue;
+        }
+        for j in 0..PM60_D - i {
+            out[i + j] += ci * i64::from(x[j]);
+        }
+        for j in PM60_D - i..PM60_D {
+            out[i + j - PM60_D] -= ci * i64::from(x[j]);
+        }
+    }
+    out
+}
+
+// For a pair x[i], x[i+1], output t needs the signed coefficients
+// c[t-i], c[t-i-1]. Store both in a single word for each rotation.
+#[cfg(target_arch = "x86_64")]
+fn fold_pairs(c: &[i32; PM60_D]) -> [i32; 2 * PM60_D] {
+    let at = |n: usize| {
+        if n & PM60_D == 0 {
+            -c[n % PM60_D]
+        } else {
+            c[n % PM60_D]
+        }
+    };
+    core::array::from_fn(|n| (at(n) & 0xffff) | (at(n.wrapping_sub(1)) << 16))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn fold_product(pairs: &[i32; 2 * PM60_D], x: &[i32; PM60_D]) -> [i64; PM60_D] {
+    use std::arch::x86_64::*;
+    // Each tensor coefficient has magnitude <= 64 * 2 * 2. With
+    // signed 16-bit inputs all 64 terms together are bounded by 2^29.
+    let mut sums = [_mm256_setzero_si256(); PM60_D / 8];
+    for (i, &[a, b]) in x.as_chunks::<2>().0.iter().enumerate() {
+        let pair = _mm256_set1_epi32((a & 0xffff) | (b << 16));
+        let start = PM60_D - 2 * i;
+        for (sum, block) in sums.iter_mut().zip(pairs[start..].chunks_exact(8)) {
+            // SAFETY: each complete block contains eight i32 values.
+            let c = unsafe { _mm256_loadu_si256(block.as_ptr().cast()) };
+            *sum = _mm256_add_epi32(*sum, _mm256_madd_epi16(c, pair));
+        }
+    }
+    let mut out = [0i64; PM60_D];
+    for (dst, sum) in out.chunks_exact_mut(8).zip(sums) {
+        // SAFETY: the vector contains eight signed 32-bit lanes.
+        let lanes: [i32; 8] = unsafe { core::mem::transmute(sum) };
+        dst.copy_from_slice(&lanes.map(i64::from));
+    }
+    out
+}
+
+/// Run a degree-2 `E4` inner-product sumcheck for `\sum_{i=0}^{N-1} l[i] * w[i] == target`,
+/// pushing `(zero, two)` per round and final `w_end` into `sink`.
+/// Returns `(r_point, w_end)`!
+pub fn prove_e4_inner_sumcheck(
+    mut l: Vec<E4>,
+    mut w: Vec<E4>,
+    tr: &mut Transcript,
+    sink: &mut E4Sink,
+    expected: E4,
+) -> Option<(Vec<E4>, E4)> {
+    debug_assert_eq!(l.len(), w.len());
+    debug_assert!(l.len().is_power_of_two());
+    let n_vars = l.len().ilog2() as usize;
+    let mut claim = expected;
+    let mut r = Vec::with_capacity(n_vars);
+    for _ in 0..n_vars {
+        let half = l.len() / 2;
+        let grid = if half >= 2048 {
+            l.par_chunks(2048)
+                .zip(w.par_chunks(2048))
+                .map(|(a, b)| product_grid(a, b))
+                .reduce(|| [E4::ZERO; 3], add_grids)
+        } else {
+            product_grid(&l, &w)
+        };
+        let x = sumcheck_challenge(tr, sink, &mut claim, grid)?;
+        r.push(x);
+
+        // Fold `l` and `w` by `x`.
+        if half >= 4096 {
+            let (new_l, new_w): (Vec<E4>, Vec<E4>) = (0..half)
+                .into_par_iter()
+                .map(|i| {
+                    let li = l[2 * i].add(x.mul(l[2 * i + 1].sub(l[2 * i])));
+                    let wi = w[2 * i].add(x.mul(w[2 * i + 1].sub(w[2 * i])));
+                    (li, wi)
+                })
+                .unzip();
+            l = new_l;
+            w = new_w;
+        } else {
+            bind_pairs(&mut l, x);
+            bind_pairs(&mut w, x);
+            l.truncate(half);
+            w.truncate(half);
+        }
+    }
+    if l[0].mul(w[0]) != claim {
+        return None;
+    }
+    sink.push_e4(w[0]);
+    tr.absorb_e4(&w[0]);
+    Some((r, w[0]))
+}
+
+/// Fold a committed `PcsTree` from `s_0` rings down to a leaf `W_leaf` (`<= PCS_LEAF_MAX` rings),
+/// emitting intermediate 32-bit `Power2Round` roots into `roots_out` and `E4` messages into `sink`.
+/// Returns `(W_leaf_rings, u_leaf_hi, u_leaf_lo, r_leaf, val_leaf)`!
+pub fn prove_layers(
+    key: &PcsKey,
+    tr: &mut Transcript,
+    roots_out: &mut Vec<Ring60>,
+    sink: &mut E4Sink,
+    tree: PcsTree,
+    r_cur: Vec<E4>,
+    val_cur: E4,
+) -> Option<(
+    Vec<[i32; PM60_D]>,
+    [Ring60; PCS_RANK],
+    Vec<[i32; PM60_D]>,
+    Vec<E4>,
+    E4,
+)> {
+    prove_layers_from(key, tr, roots_out, sink, tree, r_cur, val_cur, None)
+}
+
+pub(crate) fn prove_layers_from(
+    key: &PcsKey,
+    tr: &mut Transcript,
+    roots_out: &mut Vec<Ring60>,
+    sink: &mut E4Sink,
+    mut tree: PcsTree,
+    mut r_cur: Vec<E4>,
+    mut val_cur: E4,
+    mut bottom: Option<(usize, &RingReader<'_>)>,
+) -> Option<(
+    Vec<[i32; PM60_D]>,
+    [Ring60; PCS_RANK],
+    Vec<[i32; PM60_D]>,
+    Vec<E4>,
+    E4,
+)> {
+    loop {
+        let source = bottom.take();
+        let s_cur = source.map_or(tree.levels[0].len(), |(len, _)| len);
+        let read = |idx: usize| match source {
+            Some((_, get)) => get(idx),
+            None => tree.levels[0][idx],
+        };
+        if s_cur <= PCS_LEAF_MAX {
+            return Some((
+                tree.levels.swap_remove(0),
+                tree.root,
+                tree.root_lo,
+                r_cur,
+                val_cur,
+            ));
+        }
+        let lay = AlignedLayerLayout::new(s_cur);
+        let log_r = lay.r_blk.ilog2() as usize;
+        let log_m = lay.m_pad.ilog2() as usize;
+        debug_assert_eq!(r_cur.len(), 6 + log_r + log_m);
+        let r_coeff: [E4; 6] = r_cur[..6].try_into().ok()?;
+        let r_row = &r_cur[6..6 + log_r];
+        let r_col = &r_cur[6 + log_r..];
+        let eq_row = eq_e4(r_row);
+
+        // 1. Compute per-block partial evals `Z_j[k] = sum_rho eq(r_row, rho) * W[j, rho][k]` in `E4`.
+        let z_vals: Vec<[E4; PM60_D]> = (0..lay.m)
+            .into_par_iter()
+            .map(|j| {
+                let start = j * lay.r_blk;
+                let end = (start + lay.r_blk).min(s_cur);
+                // At most 2048 products of an i32 and a 60-bit limb.
+                // Reduce once per output limb, including for partial blocks.
+                let mut sums = [[0i128; 4]; PM60_D];
+                for rho in 0..end - start {
+                    let poly = read(start + rho);
+                    if poly == [0; PM60_D] {
+                        continue;
+                    }
+                    let e = eq_row[rho].0;
+                    for (acc, v) in sums.iter_mut().zip(poly) {
+                        for i in 0..4 {
+                            acc[i] += i128::from(v) * i128::from(e[i]);
+                        }
+                    }
+                }
+                sums.map(|acc| E4(acc.map(signed60)))
+            })
+            .collect();
+
+        // Commit or emit `Z`.
+        let z_tree = if lay.explicit_z {
+            for zj in &z_vals {
+                for &v in zj {
+                    sink.push_e4(v);
+                    tr.absorb_e4(&v);
+                }
+            }
+            None
+        } else {
+            let mut z_rings = vec![[0i32; PM60_D]; PCS_Z_RINGS * lay.m_pad];
+            for (j, zj) in z_vals.iter().enumerate() {
+                for k in 0..PM60_D {
+                    for comp in 0..4 {
+                        let ds = decomp_u60(zj[k].0[comp]);
+                        for d in 0..PCS_DIGITS {
+                            z_rings[(4 * comp + d) * lay.m_pad + j][k] = ds[d];
+                        }
+                    }
+                }
+            }
+            let zt = PcsTree::commit(key, z_rings);
+            roots_out.extend_from_slice(&zt.root);
+            tr.absorb_rings(b"pcs/u-z", &zt.root);
+            Some(zt)
+        };
+
+        // 2. Draw rank-1 tensor fold challenges `c` and fold `w_folded[rho] = sum_j c_j * W[j, rho]`.
+        let challenges = TensorChallenges::draw(tr, lay.m);
+        let c_polys: Vec<_> = (0..lay.m)
+            .map(|j| spliff_verify::pcs::challenge_i32_at(&challenges, j))
+            .collect();
+        #[cfg(target_arch = "x86_64")]
+        let pairs = std::is_x86_feature_detected!("avx2")
+            .then(|| c_polys.iter().map(fold_pairs).collect::<Vec<_>>());
+        let product = |j: usize, x: &[i32; PM60_D]| {
+            #[cfg(target_arch = "x86_64")]
+            if let Some(pairs) = &pairs {
+                if x.iter().all(|&v| v == i32::from(v as i16)) {
+                    // SAFETY: pairs is populated only on AVX2 hardware.
+                    return unsafe { fold_product(&pairs[j], x) };
+                }
+            }
+            negacyclic_mul_i32_i32(&c_polys[j], x)
+        };
+        // Visit adjacent rings together so each challenge stays hot.
+        let mut w_folded = vec![[0i64; PM60_D]; lay.r_blk];
+        w_folded
+            .par_chunks_mut(16)
+            .enumerate()
+            .for_each(|(tile, out)| {
+                for j in 0..lay.m {
+                    let start = j * lay.r_blk + tile * 16;
+                    if start >= s_cur {
+                        break;
+                    }
+                    for (rho, acc) in out.iter_mut().take(s_cur - start).enumerate() {
+                        let x = read(start + rho);
+                        if x == [0; PM60_D] {
+                            continue;
+                        }
+                        let prod = product(j, &x);
+                        for k in 0..PM60_D {
+                            acc[k] += prod[k];
+                        }
+                    }
+                }
+            });
+
+        // Build `W_next` (aligned segments: `w`, `T_levels = tree.levels[1..]`, `Z_levels`).
+        let mut w_next = vec![[0i32; PM60_D]; lay.total_rings];
+        match lay.w_digits {
+            1 => {
+                for (rho, poly) in w_folded.iter().enumerate() {
+                    for k in 0..PM60_D {
+                        w_next[lay.w_seg.offset + rho][k] = i32::try_from(poly[k]).ok()?;
+                    }
+                }
+            }
+            2 => {
+                for (rho, poly) in w_folded.iter().enumerate() {
+                    for k in 0..PM60_D {
+                        let [d0, d1] = decomp_i64_two(poly[k])?;
+                        w_next[lay.w_seg.offset + rho][k] = d0;
+                        w_next[lay.w_seg.offset + lay.r_blk + rho][k] = d1;
+                    }
+                }
+            }
+            _ => {
+                for (rho, poly) in w_folded.iter().enumerate() {
+                    for k in 0..PM60_D {
+                        let [d0, d1, d2] = decomp_i64_three(poly[k])?;
+                        w_next[lay.w_seg.offset + rho][k] = d0;
+                        w_next[lay.w_seg.offset + lay.r_blk + rho][k] = d1;
+                        w_next[lay.w_seg.offset + 2 * lay.r_blk + rho][k] = d2;
+                    }
+                }
+            }
+        }
+        debug_assert_eq!(tree.levels.len() - 1, lay.t_segs.len());
+        for (d, &(seg, len, _, _)) in lay.t_segs.iter().enumerate() {
+            debug_assert_eq!(tree.levels[1 + d].len(), len);
+            w_next[seg.offset..seg.offset + len].copy_from_slice(&tree.levels[1 + d]);
+        }
+        if let Some(zt) = &z_tree {
+            debug_assert_eq!(zt.levels.len(), lay.z_segs.len());
+            for (d, &(seg, len, _, _)) in lay.z_segs.iter().enumerate() {
+                debug_assert_eq!(zt.levels[d].len(), len);
+                w_next[seg.offset..seg.offset + len].copy_from_slice(&zt.levels[d]);
+            }
+            for (i, &ring) in zt.root_lo.iter().enumerate() {
+                w_next[lay.z_ulo_seg?.index(i)] = ring;
+            }
+        }
+        for (i, &ring) in tree.root_lo.iter().enumerate() {
+            w_next[lay.t_ulo_seg.index(i)] = ring;
+        }
+
+        // Commit `W_next`!
+        let next_tree = PcsTree::commit(key, w_next);
+        roots_out.extend_from_slice(&next_tree.root);
+        tr.absorb_rings(b"pcs/u-next", &next_tree.root);
+
+        // 3. Draw batching challenges and tree-check parameters (exact same order as verifier!).
+        let r_fold_coeff: [E4; 6] = core::array::from_fn(|_| tr.draw_e4(b"pcs/fold-coeff"));
+        let eta_cm: [E4; PCS_RANK] = core::array::from_fn(|_| tr.draw_e4(b"pcs/eta-cm"));
+        let gamma = tr.draw_e4(b"pcs/eq-batch");
+        let u_fold: [E4; PM60_D] = eq_e4(&r_fold_coeff).try_into().unwrap();
+
+        let t_params: Vec<TreeCheckParams> = lay
+            .t_segs
+            .iter()
+            .enumerate()
+            .map(|(d, &(_, len, rb, mp))| {
+                let m_cur = if d + 1 == lay.t_segs.len() {
+                    1
+                } else {
+                    len.div_ceil(rb)
+                };
+                TreeCheckParams::draw_with_u(
+                    tr,
+                    if d + 1 == lay.t_segs.len() { 1 } else { mp },
+                    m_cur,
+                    u_fold,
+                )
+            })
+            .collect();
+        let z_params: Vec<TreeCheckParams> = lay
+            .z_segs
+            .iter()
+            .enumerate()
+            .map(|(d, &(_, len, rb, mp))| {
+                let m_cur = if d + 1 == lay.z_segs.len() {
+                    1
+                } else {
+                    len.div_ceil(rb)
+                };
+                TreeCheckParams::draw_with_u(
+                    tr,
+                    if d + 1 == lay.z_segs.len() { 1 } else { mp },
+                    m_cur,
+                    u_fold,
+                )
+            })
+            .collect();
+
+        let adj = LayerAdjoint::new(&u_fold);
+        let mut ops: Vec<LayerOp> = Vec::new();
+        let mut target = E4::ZERO;
+        let mut g_pow = E4::ONE;
+
+        // Eq 0 (Eq-Commit):
+        {
+            let w_blocks = (0..lay.w_digits)
+                .map(|d| (lay.w_seg.offset + d * lay.r_blk, g_pow.scale(W_POWERS[d])))
+                .collect();
+            ops.push(LayerOp {
+                blocks: w_blocks,
+                base: adj.key_columns(key, lay.r_blk, &eta_cm),
+            });
+            let t0_seg = lay.t_segs[0].0;
+            let c_adj_u: Vec<_> = c_polys
+                .par_iter()
+                .map(|cp| adj.apply(&[ring_to_slots(cp)]))
+                .collect();
+            // Both T and Z use the same challenge adjoints.
+            let mut challenge_blocks = Vec::with_capacity(PCS_GAMMA + PCS_Z_RINGS);
+            for k in 0..PCS_RANK {
+                let ek = E4::ZERO.sub(g_pow.mul(eta_cm[k]));
+                for d in 0..PCS_DIGITS {
+                    challenge_blocks.push((
+                        t0_seg.offset + (4 * k + d) * lay.m_pad,
+                        ek.scale(DIGIT_POWERS[d]),
+                    ));
+                }
+            }
+            let sum_eta_cm = eta_cm.iter().fold(E4::ZERO, |a, &b| a.add(b));
+            let c_sum = spliff_verify::pcs::sum_challenges(&challenges, lay.m);
+            let off_commit = negacyclic_bilinear(&c_sum, &[E4::ONE; PM60_D], &u_fold)
+                .mul(sum_eta_cm)
+                .scale(DIGIT_OFFSET);
+            target = target.add(g_pow.mul(off_commit));
+            g_pow = g_pow.mul(gamma);
+
+            // Eq 1 (Eq-Fold):
+            let mut eq1_w = Vec::with_capacity(lay.w_digits * lay.r_blk);
+            for d in 0..lay.w_digits {
+                let sd = g_pow.scale(W_POWERS[d]);
+                for rho in 0..lay.r_blk {
+                    eq1_w.push((lay.w_seg.offset + d * lay.r_blk + rho, sd.mul(eq_row[rho])));
+                }
+            }
+            ops.push(LayerOp::sparse(eq1_w, u_fold));
+            if lay.explicit_z {
+                let mut rhs_fold = E4::ZERO;
+                for j in 0..lay.m {
+                    rhs_fold = rhs_fold.add(spliff_verify::pcs::e4_dot(&c_adj_u[j], &z_vals[j]));
+                }
+                target = target.add(g_pow.mul(rhs_fold));
+                g_pow = g_pow.mul(gamma);
+            } else {
+                let z0_seg = lay.z_segs[0].0;
+                for comp in 0..4 {
+                    let mut basis = [0u64; 4];
+                    basis[comp] = 1;
+                    let eb = E4::ZERO.sub(g_pow.mul(E4(basis)));
+                    for d in 0..PCS_DIGITS {
+                        challenge_blocks.push((
+                            z0_seg.offset + (4 * comp + d) * lay.m_pad,
+                            eb.scale(DIGIT_POWERS[d]),
+                        ));
+                    }
+                }
+                let off_e4 = E4([DIGIT_OFFSET; 4]);
+                let off_fold = negacyclic_bilinear(&c_sum, &[off_e4; PM60_D], &u_fold);
+                target = target.add(g_pow.mul(off_fold));
+                g_pow = g_pow.mul(gamma);
+
+                // Eq 2 (Eq-Eval):
+                let eq_col = eq_e4(r_col);
+                let eq_rc_in: [E4; PM60_D] = eq_e4(&r_coeff).try_into().unwrap();
+                let mut z0_eval_entries = Vec::with_capacity(4 * PCS_DIGITS * lay.m);
+                for comp in 0..4 {
+                    let mut basis = [0u64; 4];
+                    basis[comp] = 1;
+                    let eb = g_pow.mul(E4(basis));
+                    for d in 0..PCS_DIGITS {
+                        let sd = eb.scale(DIGIT_POWERS[d]);
+                        let plane_off = z0_seg.offset + (4 * comp + d) * lay.m_pad;
+                        for j in 0..lay.m {
+                            z0_eval_entries.push((plane_off + j, sd.mul(eq_col[j])));
+                        }
+                    }
+                }
+                ops.push(LayerOp::sparse(z0_eval_entries, eq_rc_in));
+                let sum_eq_col = eq_col[..lay.m].iter().fold(E4::ZERO, |a, &b| a.add(b));
+                let sum_eq_coeff = eq_rc_in.iter().fold(E4::ZERO, |a, &b| a.add(b));
+                let rhs_eval = val_cur.sub(sum_eq_col.mul(sum_eq_coeff).mul(off_e4));
+                target = target.add(g_pow.mul(rhs_eval));
+                g_pow = g_pow.mul(gamma);
+            }
+            ops.push(LayerOp {
+                blocks: challenge_blocks,
+                base: c_adj_u,
+            });
+        }
+
+        // Eq 3..: T-tree and Z-tree checks.
+        for (d, tp) in t_params.iter().enumerate() {
+            let (seg_cur, len, rb, mp) = lay.t_segs[d];
+            let seg_next = lay.t_segs.get(d + 1).map(|x| x.0);
+            let cols = if seg_next.is_none() { len } else { rb };
+            let eq_rb = eq_e4(&tp.r_b);
+            let mut lhs = tree_lhs(key, seg_cur, cols, tp.m_cur, &eq_rb, &tp.eta, &adj, g_pow);
+            if lay.t_ulo_seg.stride > 1 {
+                // The tree committed zeros in this lane. Its low digits
+                // enter only through the two root equations below.
+                debug_assert!(seg_next.is_none());
+                lay.clear_root_lane(&mut lhs.base, [E4::ZERO; PM60_D]);
+            }
+            ops.push(lhs);
+            if let Some(sn) = seg_next {
+                push_tree_rhs(&mut ops, sn, tp.m_cur, mp, &eq_rb, &tp.eta, &tp.u, g_pow);
+                target = target.add(g_pow.mul(tp.rhs_const(None)));
+            } else {
+                push_tree_ulo(&mut ops, lay.t_ulo_seg, &tp.eta, &tp.u, g_pow);
+                target = target.add(g_pow.mul(tp.rhs_const(Some(&tree.root))));
+            }
+            g_pow = g_pow.mul(gamma);
+        }
+        if let Some(zt) = &z_tree {
+            let z_ulo = lay.z_ulo_seg.unwrap();
+            for (d, zp) in z_params.iter().enumerate() {
+                let (seg_cur, len, rb, mp) = lay.z_segs[d];
+                let seg_next = lay.z_segs.get(d + 1).map(|x| x.0);
+                let cols = if seg_next.is_none() { len } else { rb };
+                let eq_rb = eq_e4(&zp.r_b);
+                ops.push(tree_lhs(
+                    key, seg_cur, cols, zp.m_cur, &eq_rb, &zp.eta, &adj, g_pow,
+                ));
+                if let Some(sn) = seg_next {
+                    push_tree_rhs(&mut ops, sn, zp.m_cur, mp, &eq_rb, &zp.eta, &zp.u, g_pow);
+                    target = target.add(g_pow.mul(zp.rhs_const(None)));
+                } else {
+                    push_tree_ulo(&mut ops, z_ulo, &zp.eta, &zp.u, g_pow);
+                    target = target.add(g_pow.mul(zp.rhs_const(Some(&zt.root))));
+                }
+                g_pow = g_pow.mul(gamma);
+            }
+        }
+
+        let (r_next, val_next) =
+            prove_layer_ops_sumcheck(ops, &next_tree.levels[0], tr, sink, target)?;
+
+        tree = next_tree;
+        r_cur = r_next;
+        val_cur = val_next;
+    }
+}
+
+/// Evaluate `<eq(r_pt), data>` in `E4` (where `data` has `s` rings, `r_pt` has `6 + log2(s.next_power_of_two())` vars).
+pub fn eval_rings_e4(data: &[[i32; PM60_D]], r_pt: &[E4]) -> E4 {
+    let eq_c = eq_e4(&r_pt[..6]);
+    let eq_r = eq_e4(&r_pt[6..]);
+    data.par_iter()
+        .enumerate()
+        .map(|(i, poly)| {
+            let mut inner = E4::ZERO;
+            for c in 0..PM60_D {
+                if poly[c] != 0 {
+                    inner = inner.add(eq_c[c].scale(signed60(i128::from(poly[c]))));
+                }
+            }
+            eq_r[i].mul(inner)
+        })
+        .reduce(|| E4::ZERO, E4::add)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use spliff_verify::pcs::{verify_layers, E4Cursor};
+
+    fn schoolbook_adjoint(a: &Ring60, u: &[E4; PM60_D]) -> [E4; PM60_D] {
+        core::array::from_fn(|j| {
+            let mut sum = E4::ZERO;
+            for (i, &v) in a.iter().enumerate() {
+                if i + j < PM60_D {
+                    sum = sum.add(u[i + j].scale(v));
+                } else {
+                    sum = sum.sub(u[i + j - PM60_D].scale(v));
+                }
+            }
+            sum
+        })
+    }
+
+    #[test]
+    fn tree_lhs_matches_schoolbook_adjoint() {
+        let mut tr = Transcript::new(&[3; 32], &[17; 32]);
+        let key = PcsKey::expand(&tr.squeeze_digest(b"key"));
+        for cols in [13, PCS_BLOCK] {
+            let seg = spliff_verify::pcs::pack_aligned(&[cols]).0[0];
+            let eta = core::array::from_fn(|_| tr.draw_e4(b"eta"));
+            let u = core::array::from_fn(|_| tr.draw_e4(b"u"));
+            let adj = LayerAdjoint::new(&u);
+            let lhs = tree_lhs(&key, seg, cols, 1, &[E4::ONE], &eta, &adj, E4::ONE);
+            let sample = (0..6).map(|_| tr.draw_u64_p60(b"rho") as usize % cols);
+            for rho in [0, cols - 1].into_iter().chain(sample) {
+                let mut expected = [E4::ZERO; PM60_D];
+                for (k, e) in eta.iter().enumerate() {
+                    let slots = key.inner[k * PCS_BLOCK + rho];
+                    let mut a = slots;
+                    transform_ring60(&mut a, true);
+                    let prod = schoolbook_adjoint(&a, &u);
+                    if k == 0 {
+                        assert_eq!(adj.apply(&[slots]), prod);
+                    }
+                    for (dst, y) in expected.iter_mut().zip(prod) {
+                        *dst = dst.add(e.mul(y));
+                    }
+                }
+                assert_eq!(lhs.base[rho], expected, "column {rho}");
+            }
+        }
+    }
+
+    #[test]
+    fn layer_sumcheck_matches_dense_transcript() {
+        let mut tr = Transcript::new(&[7; 32], &[33; 32]);
+        let n = 273usize;
+        let data: Vec<_> = (0..n)
+            .map(|i| core::array::from_fn(|j| ((37 * i + 11 * j) % 257) as i32 - 128))
+            .collect();
+        // Overlapping blocks, a short final block, repeated sparse entries and padding.
+        let ops = vec![
+            LayerOp {
+                blocks: [1, 9, 264].map(|i| (i, tr.draw_e4(b"weight"))).to_vec(),
+                base: (0..17)
+                    .map(|_| core::array::from_fn(|_| tr.draw_e4(b"base")))
+                    .collect(),
+            },
+            LayerOp::sparse(
+                (0..n + 5).map(|i| (i % n, tr.draw_e4(b"sparse"))).collect(),
+                core::array::from_fn(|_| tr.draw_e4(b"b")),
+            ),
+        ];
+        let mut l = vec![E4::ZERO; n.next_power_of_two() * PM60_D];
+        let mut w = vec![E4::ZERO; l.len()];
+        for (i, row) in data.iter().enumerate() {
+            for (j, &v) in row.iter().enumerate() {
+                w[i * PM60_D + j] = E4::from_scalar(signed60(i128::from(v)));
+            }
+        }
+        for op in &ops {
+            for &(start, weight) in &op.blocks {
+                for (rho, b) in op.base.iter().take(n - start).enumerate() {
+                    for (j, &x) in b.iter().enumerate() {
+                        let dst = &mut l[(start + rho) * PM60_D + j];
+                        *dst = dst.add(weight.mul(x));
+                    }
+                }
+            }
+        }
+        let claim = spliff_verify::pcs::e4_dot(&l, &w);
+        let mut dense_tr = tr.clone();
+        let (mut dense_sink, mut sink) = (E4Sink::default(), E4Sink::default());
+        let expected =
+            prove_e4_inner_sumcheck(l, w, &mut dense_tr, &mut dense_sink, claim).unwrap();
+        let got = prove_layer_ops_sumcheck(ops, &data, &mut tr, &mut sink, claim).unwrap();
+        assert_eq!(got, expected);
+        assert_eq!(sink.finish(), dense_sink.finish());
+        assert_eq!(tr.squeeze_digest(b"end"), dense_tr.squeeze_digest(b"end"));
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn packed_fold_matches_schoolbook() {
+        if !std::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let mut tr = Transcript::new(&[13; 32], &[54; 32]);
+        for m in [1, 2, 17, 129] {
+            let coins = TensorChallenges::draw(&mut tr, m);
+            for j in 0..m {
+                let c = spliff_verify::pcs::challenge_i32_at(&coins, j);
+                let x = core::array::from_fn(|i| match i {
+                    0 => -32768,
+                    63 => 32767,
+                    _ => i32::from(tr.draw_u64_p60(b"x") as i16),
+                });
+                // SAFETY: AVX2 checked above.
+                let got = unsafe { fold_product(&fold_pairs(&c), &x) };
+                assert_eq!(got, negacyclic_mul_i32_i32(&c, &x));
+            }
+        }
+    }
+
+    #[test]
+    fn small_single_column_leaf_opening() {
+        use spliff_core::{wire::TableFoldSummary, SpliffProof, TerminalProfile};
+        use spliff_verify::{folded::build_leaf_terminal_rows, terminal};
+        let digest = [19; 32];
+        let pcs = PcsKey::expand(&digest);
+        let key = terminal::TerminalKey::from(terminal::expand(&digest, 192));
+        for n in [64usize, 96] {
+            let data = (0..n)
+                .map(|i| core::array::from_fn(|k| (64 * i + k) as i32 - 1000))
+                .collect();
+            let tree = PcsTree::commit(&pcs, data);
+            let mut rng = crate::entropy().unwrap();
+            let profile = TerminalProfile::ZeroAbortZk;
+            let mut x: Vec<_> = tree.levels[0]
+                .iter()
+                .chain(&tree.root_lo)
+                .flatten()
+                .copied()
+                .map(i64::from)
+                .collect();
+            let cm = crate::terminal::commit(&key, &mut x, profile, 0, &mut rng).unwrap();
+            let mut proof = SpliffProof {
+                vk_digest: digest,
+                statement_digest: [23; 32],
+                continuation: None,
+                columns: 3,
+                profile,
+                tables: vec![TableFoldSummary {
+                    table_idx: 0,
+                    active_rows: 1,
+                    num_panels: 1,
+                    pack_rows: 1,
+                    stage1_digest: [0; 32],
+                }],
+                root_commitment: cm.root,
+                sumcheck_rounds: vec![],
+                cascade_commitments: tree.root.to_vec(),
+                linear_tie_rings: [[0; PM60_D]; spliff_core::wire::TIES],
+                schnorr_digest: [0; 32],
+                rice_response: vec![],
+            };
+            let mut tr = terminal::begin(&proof);
+            let r = (0..6 + n.next_power_of_two().ilog2())
+                .map(|_| tr.draw_e4(b"point"))
+                .collect::<Vec<_>>();
+            let value = eval_rings_e4(&tree.levels[0], &r);
+            let (rows, rhs) =
+                build_leaf_terminal_rows(&pcs, &proof, &mut tr, n, &tree.root, &r, value).unwrap();
+            crate::terminal::open(&key, &mut proof, tr.clone(), &rows, rhs, &x, cm.exact, rng)
+                .unwrap();
+            let mut decoded = SpliffProof::from_bytes(&proof.to_bytes()).unwrap();
+            terminal::verify(&key, &decoded, tr.clone(), &rows, rhs).unwrap();
+            decoded.rice_response[42] ^= 1;
+            assert!(terminal::verify(&key, &decoded, tr, &rows, rhs).is_none());
+        }
+    }
+
+    #[test]
+    fn pcs_recursive_commit_open_verify_roundtrip() {
+        let key = PcsKey::expand(&[42u8; 32]);
+        for s_rings in [
+            64usize, 96, 97, 128, 450, 480, 481, 512, 513, 1024, 1025, 1200, 1281, 1536, 1537,
+            1592, 1792, 1793, 2048, 2049, 3500, 34817,
+        ] {
+            let data: Vec<[i32; PM60_D]> = (0..s_rings)
+                .map(|r| core::array::from_fn(|c| (((r * 37 + c * 13) % 32767) as i32) - 16384))
+                .collect();
+            let tree = PcsTree::commit(&key, data);
+            let root = tree.root;
+            let n_vars = 6 + s_rings.next_power_of_two().ilog2() as usize;
+            let mut tr_p = Transcript::new(&[1u8; 32], &[42u8; 32]);
+            tr_p.absorb_rings(b"root0", &root);
+            let r0: Vec<E4> = (0..n_vars).map(|_| tr_p.draw_e4(b"q")).collect();
+            let v0 = eval_rings_e4(&tree.levels[0], &r0);
+            tr_p.absorb_e4(&v0);
+
+            let mut roots_out = Vec::new();
+            let mut sink = E4Sink::default();
+            let (leaf, u_leaf_hi, u_leaf_lo, r_leaf, v_leaf) =
+                prove_layers(&key, &mut tr_p, &mut roots_out, &mut sink, tree, r0.clone(), v0)
+                    .expect("pcs prove_layers failed");
+            assert!(leaf.len() <= PCS_LEAF_MAX);
+            assert_eq!(eval_rings_e4(&leaf, &r_leaf), v_leaf);
+            let leaf_slots: Vec<Ring60> = leaf.iter().map(ring_to_slots).collect();
+            let leaf_full = key.commit_block_coeff(&leaf_slots);
+            for k in 0..PCS_RANK {
+                for c in 0..PM60_D {
+                    let (hi, [d0, d1]) = decomp_ulo(leaf_full[k][c]);
+                    assert_eq!(hi, u_leaf_hi[k][c]);
+                    assert_eq!(d0, u_leaf_lo[2 * k][c]);
+                    assert_eq!(d1, u_leaf_lo[2 * k + 1][c]);
+                }
+            }
+
+            let packed = sink.finish();
+            let mut tr_v = Transcript::new(&[1u8; 32], &[42u8; 32]);
+            tr_v.absorb_rings(b"root0", &root);
+            let r0_v: Vec<E4> = (0..n_vars).map(|_| tr_v.draw_e4(b"q")).collect();
+            assert_eq!(r0, r0_v);
+            tr_v.absorb_e4(&v0);
+            let mut r_slice = roots_out.as_slice();
+            let mut cursor = E4Cursor::new(&packed);
+            let (s_l, u_l, r_l, v_l) =
+                verify_layers(&key, &mut tr_v, &mut r_slice, &mut cursor, s_rings, root, r0_v, v0)
+                    .expect("pcs verify_layers failed");
+            assert!(r_slice.is_empty());
+            assert!(cursor.finish().is_some());
+            assert_eq!(s_l, leaf.len());
+            assert_eq!(u_l, u_leaf_hi);
+            assert_eq!(r_l, r_leaf);
+            assert_eq!(v_l, v_leaf);
+            eprintln!(
+                "PCS roundtrip OK: s={} -> leaf={} rings, extra_roots={} ({} B @ 32b), sc_pairs={} ({} B)",
+                s_rings,
+                s_l,
+                roots_out.len(),
+                roots_out.len() * 256,
+                packed.len(),
+                packed.len() * 120
+            );
+        }
+    }
+}

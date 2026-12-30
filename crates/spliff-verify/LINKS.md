@@ -1,0 +1,192 @@
+# Linked SREL statements
+
+For a standalone receipt use `spliff_prover::try_prove_relation` and
+`VerifierKey::verify`. Supply the expected relation and the public
+statement. The [SPLF60 v2 verifier](README.md) handles all four standalone
+column tags without replay. A link claim can enter the opening in two ways.
+
+| SPLF60 path | How the verifier binds the link claim |
+| --- | --- |
+| Direct, `columns = 1` | Transpose the claim into linear equations on the committed row bits. |
+| Folded, `columns = 3` or `4` | Bind the partial evaluations to the committed folded matrix through the PCS opening. |
+
+Tag 2 is the two-column direct path for unlinked matrices. The ordinary
+prover uses a standalone fold for large linked jobs, including an RV64IM
+run with 65,536 retirements. Both the linked RV64IM example and the unlinked
+65,536-row SHA-256 example return `needs_replay() == false`.
+
+## Direct and folded openings
+
+In the direct layout, K is one. Each table begins immediately after the
+last active row of its predecessor. Its coordinate count is
+`active_rows * num_wires`. Every pointer chunk gets a one-hot equation,
+including chunks declared only on a port. For a zero- or one-chunk Shout
+read the verifier transposes the public ROM into the committed wires at a
+fresh row point. Nonlinear links reduce to one Slot8 partial. Its eight
+base-field coordinates become eight linear equations in the same matrix
+sumcheck. The prover and verifier use the same checked layout throughout.
+
+In a standalone fold, a common panel width K lets the tables share column
+weights. The prover commits to PM60 block images before the tensor Bin1
+projection challenge. Multi-chunk Shout, Twist and Hotwire claims reduce
+to one Slot8 partial per column. The verifier checks these partials against
+the folded response in the batched E4 checks, alongside the linear ports,
+Gram equation and commitment tree. The recursive opening ends at the
+[three-tie terminal](TERMINAL.md). The terminal column count is independent
+of K.
+
+The experimental CPU K=1024 fold applies to linked PM60 proofs with
+more than 512 rows in at least one table. The verifier identifies the
+schedule from the panel count, validates every table count, and uses a
+distinct `folded/v2/k1024` transcript domain. The normal K cap remains
+128. The explicit SPLL60 response is unchanged.
+
+The optional `SPLIFF-APP\x01` trailer follows the dense public bits.
+The shared statement check matches the relation name and all active
+row counts. Applications must enforce their intended counts when they
+omit the trailer.
+
+## Explicit SPLL60 responses
+
+`spliff_prover::links::prove` and `spliff_verify::links::verify_explicit`
+implement a separate public Stage-1 format. The checker requires an
+unbound key, a linked relation and the statement. SPLL60 has its own
+magic, parser and size costs. It has no PM60 profile.
+
+**Use public fixtures only.** The explicit prover sends raw projections,
+folded wires and virtual evaluations. These can reveal the witness.
+Neither zero-skipping policy masks the data. Sparse memory accesses also
+involve data-dependent indexing. The explicit prover excludes both
+routed Qwen tensor profiles.
+
+### Explicit matrix and transcript
+
+Write a logical row as `p*K + a`. The common arity is the smaller of 128
+and the next power of two of the largest active count. Stack the physical
+wires of each panel p of each table vertically into column a of W. Write M
+for the resulting physical column height. Column zero of the wire schema
+is the fixed zero wire and wire one is the active indicator. The last
+panel's unused columns have all wires zero. The verifier checks the folded
+active mask explicitly. In mixed panels it includes both b and active − b
+in the Boolean rows for each bit b, forcing padding bits to zero.
+
+The transcript binds the canonical SREL digest, statement and ordered
+active counts. The explicit prover then proceeds in four steps.
+
+1. Commit each complete column under the shared B4 matrix over both primes.
+   Draw two Bin1 matrices after binding the images.
+2. Send the projections Y and the lower triangle of one integer Gram
+   matrix G. The popcounts include all tables and panels. Each physical bit,
+   affine bit and the two Boolean forms f and a+b−2f for f=ab contribute
+   to G. One-hot sums and unary ROMs contribute no extra Gram rows.
+3. Run the link protocol below, ending in one linear form on the stacked
+   rows. Send its K partial evaluations before drawing any column weights.
+4. Sample the shared K × 18 matrix Alpha by rejecting 255 and subtracting
+   127 from each remaining byte. Send Z = W Alpha and the folded unary
+   ROM results. Check the response and projection norms, B4 images, the
+   linear and full symmetric Gram identities, all ports and every
+   partial-evaluation tie. The projection product sumcheck uses fresh
+   coins after Z. A purely linear link set uses direct integer products
+   for that check and has no Slot8 rounds.
+
+All integers in the explicit receipt are little-endian. In order, the
+fields are the eight-byte `SPLL60\x01\x00` magic, two 32-byte digests
+(key and statement), one u64 count per table, K B4 images of 2560 u32
+residues, 256 signed i32 projections per column, K(K+1)/2 u32 Gram entries,
+link messages, 18 signed i16 responses per physical coordinate, folded
+unary ROM outputs as i128 and any projection messages. Each Slot8 is eight
+canonical u64 residues. Message dimensions come from the relation and
+counts. The reader rejects truncation, excess data and out-of-range entries.
+
+## Link equations
+
+Chunk order and round order are least significant first. Every declared
+chunk, including pointer chunks absent from the table's own list, gets
+a port equation. Its folded sum equals the folded active wire.
+At K ≤ 128 and width ≤ 8 the absolute residual is at most 257 × 128 × 127.
+In SPLL60 unary ROM outputs are gathered before folding and checked by transposing
+the public integer column onto the folded indicators. Signed i128 arithmetic
+also handles the wider ROM coefficients in program images.
+
+The index sumcheck combines the cycle histogram with the prefix indicator,
+the two adjacent-state weights, multi-chunk ROMs and virtual operand reads.
+The shifted equality recurrence drops overflow and omits the edge beyond
+the last active cycle. Adjacency alone leaves the two endpoints free.
+Fixed wire bindings can additionally pin rows, copy limbs between them,
+and bind physical operands to Shout or Twist evaluations. In the
+[RV64IM rollup](../spliff-apps/guest/README.md), each Hotwire
+cycle represents a full compiled invocation. Public height pins align
+the order with the Twist accessors. The retirement benchmarks use
+separate RAM, byte and multiply rows that do not advance the clock.
+
+Twist is zero-initialized and ordered by accessor row. A query reads before
+the current increment. Each address round groups by the remaining high
+address and accumulates earlier writes in two prefix sums. No array is
+allocated over the address universe. After the address rounds a time
+sumcheck reduces the read to an access MLE and a prefix MLE. The latter
+uses the public multilinear extension of strict less-than. Padded times
+retain the final memory prefix but have no access. Offsets within one
+aligned window share the upper pointer chunks. In the descriptor-per-lane
+representation, the descriptor selects the word of a block. For a single
+base memory descriptor the offset shifts the low chunk, and a linear
+port excludes addresses that would carry across its window.
+
+The row sumcheck combines all these terminal claims. Short tables use a
+zero corner for extra coordinates. Small indicator forms use delayed
+binding on packed bit planes for the first three coordinates when the
+table is large enough. Each byte selects a subset of the low-coordinate
+equality weights. Subsequent rounds fold dense Slot8 columns. The prover
+uses the integer interpolation grid from zero through the individual
+degree. The verifier absorbs each complete round before sampling its coin.
+
+After binding the terminal factor values, fresh coefficients combine their
+linear forms across all tables. The low log K coordinates select the
+column. The remaining coordinates and the combined forms define a vector
+h on the M physical rows. The verifier checks the claimed evaluation
+against the K values z[a] = hᵀ W[:,a]. The explicit verifier checks
+hᵀ Z = zᵀ Alpha directly. The folded verifier batches this identity into
+the PCS opening. There is a single Slot8 value per column, independent of the number of
+tables and read ports.
+
+### Physical consumers of virtual reads
+
+The Rust and Lean SREL codecs use Hotwire tag 1 for the original region
+and virtual-read lists. Tag 2 appends a nonempty vector of `WireLink`
+bindings. A port specifies the table, physical row and first bit. Copies
+and constants are checked in little-endian limbs of at most 32 bits.
+Each limb gets a fresh coefficient after the virtual evaluations have
+entered the transcript. For tall tables, a shared wire range uses one
+public polynomial of weighted row selectors. Short tables use one
+linear form per row.
+
+`Rom` binds a multi-chunk Shout column to a bit range on every reader
+row. `Memory` does the same for the Twist value before the increment.
+The verifier evaluates the consumer at the producer's original row
+point. The row sumcheck includes the resulting equalities in the same
+partial opening as the addresses and increments. A virtual descriptor
+by itself makes no claim about a later use. The link field interprets
+increments and lookups modulo PM60, so the frontend must bound values
+or split wider words into limbs. The sBPF frontend uses two 32-bit lanes
+and constrains the carry between them over the integers.
+
+## Explicit verification cost and tests
+
+The Kestrel evaluator uses J2 (I ⊗ J1) with independent 256-row Bin1
+matrices and a balanced power-of-two split. It evaluates the transpose
+MLE in O(256 × (n1 + n2)) with n1 × n2 = 256 times the padded height.
+This is O(√M) for the projection polynomial. Reading Z, checking the
+Gram and B4 equations and evaluating the folded response still cost
+linear work in M. Public ROM evaluation scans each public ROM column.
+The cycle and comparison weights take logarithmic verifier work.
+For fixed descriptor widths the prover uses linear storage and sparse
+Twist costs O(N log A) for N accesses and address space size A.
+The explicit prover materializes W and runs on the CPU.
+
+Run the scoped checks from the workspace root.
+
+```sh
+cargo test --release -p spliff-verify --lib links::
+cargo test --release -p spliff-prover --lib links::
+cargo test --release -p spliff-prover --test roundtrip linked_three_cycles
+cargo test --release -p spliff-prover --test fusion -- --nocapture --test-threads=1
+```

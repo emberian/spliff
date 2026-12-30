@@ -1,0 +1,217 @@
+\section{Short-Integer Gram Folding}\label{sec:fold}
+
+Checking $K$ witness columns individually requires opening $K$ commitments, whereas folding columns before checking bitness destroys the coordinate-wise nonnegativity of \eqref{eq:sphere}.
+To verify all $K$ columns after folding, the prover sends the integer Gram matrix $G=V\tp V$ before drawing the short folding challenge $\Alpha$, reducing $K$ columns to $\tau\ll K$ folded combinations.
+
+\subsection{Protocol Specification and Cross-Table Accumulation}
+
+Let $A\in(\Z/q\Z)^{(\kappa d)\times M}$ be the coefficient matrix of a public module commitment key of rank $\kappa$ over $(\Z/q\Z)[X]/(X^d+1)$, where $q\ge 3$ is odd and inputs are zero-padded to complete polynomials.
+A binding collision at radius $\beta$ is a nonzero Module-SIS~\cite{module} solution $e\in\Z^M$ satisfying $Ae\equiv 0\pmod q$, $e\not\equiv 0\pmod q$, and $\norm{e}_2\le\beta$. Unless indicated otherwise, we use the Euclidean norm on coefficient vectors.
+Stage-1 profile B4 uses $d=256$ and the product of two 31-bit primes each congruent to $1\pmod{512}$,
+\[
+\begin{gathered}
+ p_1=2{,}013{,}265{,}921,\qquad p_2=2{,}130{,}706{,}433,\\
+ q=p_1 p_2\approx 2^{61.90}.
+\end{gathered}
+\]
+The binding assumption uses only the unstructured uniform module key, avoiding decomposed auxiliary images~\cite{hsww}.
+Pei~\cite{pei} gives an ERH-free worst-case to average-case reduction for module lattices, which is distinct from our assumed average-case commitment advantage; our extraction theorems retain explicit Module-SIS advantages.
+
+Fix $\tau\ge 1$ and a duplicate-free challenge alphabet $S\subset\Z$ of cardinality $s\ge 2$, magnitude bound $B_\alpha\ge 0$, and diameter $\dm=\max_{x,y\in S}|x-y|\ge 1$ such that every nonzero difference $x-y$ is coprime to $q$.
+For signed bytes we take $S=\{-127,\dots,127\}$ ($s=255$, $B_\alpha=127$, $\dm=254$).
+Let $\binlaw$ be the law of $b_1-b_2\in\{-1,0,1\}$ for independent fair bits $b_1,b_2\in\B$ (weights $1/4,1/2,1/4$), and let $\ctr_q\colon\Z/q\Z\to\{-(q-1)/2,\dots,(q-1)/2\}$ denote the centered representative modulo odd $q$.
+Following LaBRADOR's commit--project--fold structure~\cite{lab}, \cref{fig:protocol} specifies the public-coin fold $\gram$.
+
+\begin{figure}[tb]
+\centering
+\begin{tikzpicture}[x=1cm,y=.48cm,font=\small]
+\node[ink,font=\bfseries\sffamily\small] at (0,0) {Prover};
+\node[ink,font=\bfseries\sffamily\small] at (6.25,0) {Verifier};
+\foreach \y/\msg in {1.25/{C=AW\bmod q},3.8/{Y=\ctr_q(JW),\ G=V\tp V},6.4/{Z=W\Alpha\ \text{over }\Z}}{
+ \draw[ink,thick,-{Stealth}] (0,-\y)--node[above] {$\msg$}(6.25,-\y);}
+\draw[sea,thick,-{Stealth}] (6.25,-2.5)--node[above] {$J\gets\binlaw^{R\times M}$}(0,-2.5);
+\draw[sea,thick,-{Stealth}] (6.25,-5.1)--node[above] {$\Alpha\gets S^{K\times\tau}$}(0,-5.1);
+\end{tikzpicture}
+\par\smallskip
+\small
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lll@{}}
+\toprule
+& Verifier predicate & Domain\\\midrule
+(V1)&$\norm{Y_c}_2\le\Bj$ for each $c<K$ & $\Z$\\
+(V2)&$G=G\tp$ & $\Z$\\
+(V3)&$\norm{Z_j}_2\le\bc$ for each $j<\tau$ & $\Z$\\
+(V4)&$AZ\equiv C\Alpha$&mod $q$\\
+(V5)&$JZ\equiv Y\Alpha$&mod $q$\\
+(V6)&$\one\tp\Vo=\diag(G)\tp\Alpha$&$\Z$\\
+(V7)&$\Vo\tp\Vo=\Alpha\tp G\Alpha$&$\Z$\\
+(V8)&$OZ=U\Alpha$&$\Z$\\
+\bottomrule
+\end{tabular*}
+\caption{The public-coin integer Gram fold $\gram$. Arrows show honest prover messages, independent $\binlaw$ entries for $J\in\Z^{R\times M}$, and uniform independent entries of $S$ for $\Alpha\in S^{K\times\tau}$. From $Z$, the verifier forms $\Vo=LZ+D\Alpha$ and evaluates (V1)--(V8). The two rewinding reset points are immediately after $C$ and immediately after $(Y,G)$.}\label{fig:protocol}
+\end{figure}
+
+For a valid witness with column norm $\norm{w_c}_2\le\beta_0$, setting $\bc=KB_\alpha\beta_0$ makes all checks except (V1) hold deterministically.
+For a binary column of Hamming weight $h_c$, each uncentered coordinate of $Jw_c$ has mean $0$, second moment $h_c/2$, and fourth moment $(3h_c^2-h_c)/4$, so $\mathbb{E}\norm{Jw_c}_2^2=Rh_c/2$ and centering cannot increase any magnitude.
+With $\Bj>0$, a union bound and Markov's inequality bound the probability of honest rejection at (V1) by $\min(1,R\sum_c h_c/(2\Bj^2))$; this elementary bound can be vacuous for large batches.
+
+\paragraph{Carried example ($\mathsf{Ex}$, continued).}
+In $\mathsf{Ex}$, the two virtual columns $v_0=(1,1,1,0,0,0,1,0)\tp$ and $v_1=(1,0,0,1,1,0,0,0)\tp$ share a single $1$ at coordinate $a$, yielding
+\[
+ G = V\tp V = \begin{pmatrix} 4 & 1 \\ 1 & 3 \end{pmatrix}.
+\]
+Take one challenge column $\alpha=(3,-2)\tp$.
+The folded witness is $Z=3w_0-2w_1=(1,3,3,-2,0,3,0)\tp$ and its virtual expansion is $\Vo=LZ=(1,3,3,-2,-2,0,3,0)\tp$.
+The verifier checks (V6) $\one\tp\Vo=6=12-6=\diag(G)\tp\alpha$, (V7) $\Vo\tp\Vo=36=36-12+12=\alpha\tp G\alpha$, and (V8) $OZ=(1,0)\tp=U\alpha$.
+Neither the one-hot indicators nor the ROM read need to be decoded back into an address after folding.
+
+\paragraph{Cross-table Gram accumulation.}
+Vertical concatenation of table blocks $(t,b)$ under a common column indexing adds their Gram matrices by block matrix multiplication:
+\begin{equation}\label{eq:global}
+ G_{\rm global}=\sum_{t,b} V_{t,b}\tp V_{t,b}.
+\end{equation}
+Because every block defect is nonnegative over $\Z$, the diagonal defect in column $c$ sums its per-block defects, so one (V6) tie and one (V7) check certify bitness across all blocks simultaneously.
+A streaming prover accumulates only the lower triangle of $G_{\rm global}$ and discards each packed block immediately.
+
+\subsection{Soundness of the Gram Test}
+
+Intuitively, if a prover cheats on $G$ by a nonzero symmetric discrepancy $\DG$, checking only the $\tau$ diagonal entries $\alpha_j\tp\DG\alpha_j=0$ ignores the $\binom{\tau}{2}$ cross equations $\alpha_j\tp\DG\alpha_k=0$ ($j\neq k$).
+When $\operatorname{rank}(\DG)\ge 2$, a nonsingular $2\times 2$ minor fixes two coordinates of every kernel vector, cutting the probability of landing in $\ker(\DG)$ to at most $s^{-2}$ per column; the first column $\alpha$ outside $\ker(\DG)$ imposes a nonzero linear equation $(\DG\alpha)\tp\alpha_k=0$ on every later column.
+
+\begin{theorem}[Coupled Gram test]\label{thm:gram}
+For any fixed nonzero symmetric integer matrix $\DG\in\Z^{K\times K}$ and uniform independent $\Alpha\in S^{K\times\tau}$,
+\begin{equation}\label{eq:gramprob}
+ \Pr[\Alpha\tp\DG\Alpha=0]\le\eG,
+ \qquad
+ \eG = s^{-2\tau} + 2s^{-\tau}\sum_{i=0}^{\tau-1} s^{-i}.
+\end{equation}
+If $0\in S$, the $2\times 2$ matrix $\bigl(\begin{smallmatrix}0&1\\1&0\end{smallmatrix}\bigr)$ attains exact probability $2s^{-\tau}-s^{-2\tau}$.
+\end{theorem}
+
+\begin{proof}
+A nonzero linear form over $S^K$ vanishes on at most a $1/s$ fraction by fixing all coordinates except one nonzero pivot.
+A nonzero symmetric quadratic form vanishes on at most a $2/s$ fraction: if a diagonal entry is nonzero, the univariate slice has at most two roots; otherwise an off-diagonal entry $(u,v)$ makes the coefficient of $\alpha_u$ a nonzero linear form in the remaining variables, contributing at most $1/s$ when that coefficient vanishes and at most $1/s$ when it survives.
+
+If $\operatorname{rank}(\DG)=1$ over $\Q$, writing $\DG$ as a nonzero rational multiple of a rank-1 square $uu\tp$ forces every column of $\Alpha$ into the hyperplane $u\tp\alpha=0$, giving probability at most $s^{-\tau}<\eG$.
+If $\operatorname{rank}(\DG)\ge 2$, a nonsingular $2\times 2$ minor fixes two coordinates of any vector in $\ker(\DG)$, so each column lands in $\ker(\DG)$ with probability at most $s^{-2}$.
+Either all $\tau$ columns lie in $\ker(\DG)$ (probability $\le s^{-2\tau}$), or some first index $i<\tau$ yields $\alpha=\Alpha_{:,i}\notin\ker(\DG)$ passing $\alpha\tp\DG\alpha=0$ (probability $\le 2/s$) while each of the remaining $\tau-i-1$ columns satisfies the nonzero linear constraint $(\DG\alpha)\tp\Alpha_{:,k}=0$ (probability $\le s^{-(\tau-i-1)}$).
+Summing $s^{-2i}(2/s)s^{-(\tau-i-1)}=2s^{-\tau-i}$ over $0\le i<\tau$ gives \eqref{eq:gramprob}.
+For $\DG=\bigl(\begin{smallmatrix}0&1\\1&0\end{smallmatrix}\bigr)$, $\Alpha\tp\DG\Alpha=0$ holds if and only if at least one of the two rows of $\Alpha$ is identically zero, whose probability by inclusion--exclusion is $2s^{-\tau}-s^{-2\tau}$.
+\end{proof}
+
+At $s=255$ and $\tau=18$, the diagonal-only upper bound $(2/s)^\tau$ has $\log_2$ value $-125.90$, whereas the coupled upper bound $\eG$ has $\log_2$ value $-142.89$ (\cref{tab:width}).
+For a general nonzero square discrepancy $D\in\Z^{K\times K}$ under the same challenge matrix, the pivot bound gives $\Pr[\Alpha\tp D\Alpha=0]\le 2s^{-(\tau-1)}$, and for a nonzero rectangular $D\in\Z^{K_1\times K_2}$ with independent uniform $\Alpha\in S^{K_1\times\tau},\boldsymbol\beta\in S^{K_2\times\tau}$, $\Pr[\Alpha\tp D\boldsymbol\beta=0]\le 2s^{-\tau}$.
+Once $G$ is authenticated on binary columns, its off-diagonal entries also certify whole-column equality, disjointness, inclusion, and conjunction (\cref{app:statements}).
+
+\begin{table}[tb]
+\caption{Least width $\tau$ certified by each displayed upper bound at target error $\le 2^{-128}$. The right two columns add $(K+1)s^{-\tau}$ for rewinding repeats and linear ports.}\label{tab:width}
+\centering\smalltable
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}rrrrr@{}}
+\toprule
+$s$ & Diagonal & Coupled & $K=256$ & $K=1{,}024$\\\midrule
+\dataset{width}
+\bottomrule
+\end{tabular*}
+\end{table}
+
+\subsection{Integrality of Extracted Columns}
+
+Subtracting two accepting responses modulo $q$ at a changed challenge entry $\delta_c\neq 0$ yields a rational opening $x_c=u_c'/\delta_c$ rather than an integer column.
+For example, the half-integer vector $(1,1,1,3)/2$ satisfies the equality in \eqref{eq:sphere} over $\Q$ (both squared norm and sum equal $3$), outside the integer domain of the equivalence.
+The projection $Y=\ctr_q(JW)$ rules out fixed fractional openings without a normal approximation: fix a coordinate $i$ whose numerator $u_i$ is not divisible by $\nu$; the two choices of one fair bit in $J_{r,i}$ give two modular inner products whose oriented difference has magnitude at most $2\Bj$ if both centered outputs lie in $[-\Bj,\Bj]$, and the no-wrap margin then forces $\nu\mid u_i$.
+
+Formally, call a full accepting transcript of $\gram$ an \emph{anchor}.
+For each column $c<K$, choose a \emph{fork} with the same header through $(Y,G)$ passing (V1)--(V6), and a selected column $j_c<\tau$ in which the fork agrees with the anchor off row $c$ and differs there by $\delta_c\neq 0$ (with $|\delta_c|\le\dm$ and $\gcd(|\delta_c|,q)=1$; other columns may differ), yielding response difference $u_c'=Z'_{:,j_c}-Z_{:,j_c}$.
+In $\mathsf{Ex}$, changing $\alpha_0\colon 3\mapsto 4$ ($\delta_0=1$) gives $Z'-Z=w_0$, a virtual-sum change of $4=G_{00}$, and new squared norm $60$.
+A \emph{reference} $x_c^0=u_c^0/\nu_c^0$ for column $c$ satisfies $1\le\nu_c^0\le\dm$, $\gcd(\nu_c^0,q)=1$, $\norm{u_c^0}_2\le 2\bc$, and $Au_c^0\equiv\nu_c^0 C_c\pmod q$.
+Write $[x]_q=\ctr_q((\nu^0)^{-1}u^0)$ for centered modular division.
+With nonnegative bounds and $2\Bj<q$, impose
+\begin{equation}\label{eq:radii}
+ \begin{aligned}
+  2\dm\Bj+2\bc &< q,\\
+  \bu = 4\dm\bc &< q,\\
+  \bs = (1+2KB_\alpha)\bc &< q .
+ \end{aligned}
+\end{equation}
+
+\begin{theorem}[Deterministic affine extraction]\label{thm:lift}
+Under \eqref{eq:radii}, given an anchor, $K$ forks, and $K$ references, either the cleared integer columns $W^0$ open $C$, satisfy $\norm{w_c^0}_2\le 2\bc$, and satisfy \eqref{eq:relation}, or one of four events occurs:
+\begin{enumerate}[label=(\roman*)]
+\item a Module-SIS collision at radius $\bu$ or $\bs$;
+\item a fractional reference passes $\norm{\ctr_q(J[x_c^0]_q)}_2\le\Bj$;
+\item the integral references give $V^0=LW^0+D$ with nonzero $\DG=(V^0)\tp V^0-G$ satisfying $\Alpha\tp\DG\Alpha=0$;
+\item the integral references satisfy $OW^0\neq U$ and $(OW^0-U)\Alpha=0$.
+\end{enumerate}
+\end{theorem}
+
+\begin{proof}
+Fix column $c<K$ and suppress its subscript.
+Subtracting the selected columns of (V4)--(V6) and using (V3) gives $Au'\equiv\delta C_c\pmod q$, $Ju'\equiv\delta Y_c\pmod q$, $\one\tp(Lu'+\delta d_c)=\delta G_{cc}$ over $\Z$, and $\norm{u'}_2\le 2\bc$.
+If the rational pair $(u',\delta)$ disagrees with $(u^0,\nu^0)$, then $e=\nu^0 u'-\delta u^0$ is nonzero, satisfies $Ae\equiv 0\pmod q$, and has $\norm{e}_2\le 4\dm\bc=\bu<q$, giving (i).
+Otherwise $Ju^0\equiv\nu^0 Y_c\pmod q$, so $Y_c=\ctr_q(J[x_c^0]_q)$ by $2\Bj<q$.
+Outside (ii), each reference is integral: $w_c^0=u_c^0/\nu_c^0\in\Z^M$ opens $C_c$ with $\norm{w_c^0}_2\le 2\bc$; substituting $u'=\delta w_c^0$ into (V6) and cancelling the nonzero signed integer $\delta$ over $\Z$ gives $\one\tp(Lw_c^0+d_c)=G_{cc}$.
+Each column of $Z-W^0\Alpha$ lies in $\ker(A\bmod q)$ with norm at most $\bc+KB_\alpha(2\bc)=\bs<q$; any nonzero column yields (i).
+Thus $Z=W^0\Alpha$ and $\Vo=V^0\Alpha$.
+Checks (V7) and (V8) then yield (iii), (iv), or $(V^0)\tp V^0=G$ and $OW^0=U$; \eqref{eq:sphere} concludes $V^0\in\B^{N\times K}$.
+\end{proof}
+
+\begin{lemma}[Fractional clearing]\label{lem:fraction}
+Fix a fractional reference $u/\nu$ before sampling $J\gets\binlaw^{R\times M}$.
+Under the reference bounds and \eqref{eq:radii}, $\Pr[\norm{\ctr_q(J[u/\nu]_q)}_2\le\Bj]\le 2^{-R}$.
+\end{lemma}
+
+\begin{proof}
+Pick coordinate $i<M$ with $\nu\nmid u_i$.
+In one row of $J$, expose all entries except the bit $b_1$ in $J_{r,i}=b_1-b_2$ (keeping $b_2$ fixed).
+If both choices $b_1=1$ and $b_1=0$ produce centered inner products in $[-\Bj,\Bj]$, their difference ($b_1=1$ minus $b_1=0$) is an integer $v$ with $|v|\le 2\Bj$ and $\nu v\equiv u_i\pmod q$.
+Since $|\nu v-u_i|\le 2\dm\Bj+2\bc<q$, we get $\nu v=u_i$ over $\Z$, contradicting $\nu\nmid u_i$.
+Thus at most half the coin pairs pass each row; independence across the $R$ rows gives at most $2^{-R}$.
+\end{proof}
+
+Structured projections trade dense storage for smaller verifier work, but require care with factor distributions.
+Kestrel~\cite[Section~3.4]{kestrel} develops Kronecker chains including a Kane--Nelson construction; specializing to two independent $\binlaw$ levels $J_2(I_B\otimes J_1)$ with $R_1,R_2$ rows gives clearing failure at most $2^{-R_1}+2^{-R_2}$ under the stronger margin $2\dm\Bj+2n_1\bc<q$ (\cref{app:statements}).
+For tensor-product rows, Rademacher $\{-1,+1\}$ factors cannot clear half-integers: on the $2\times 2$ all-ones witness $u/2$, every pair of sign vectors $(s_1,s_2)$ makes $(s_{1,0}+s_{1,1})(s_{2,0}+s_{2,1})$ a multiple of $4$, passing (V1) with probability $1$ across any number of rows (\cref{sec:formal}).
+Replacing every tensor factor with $\binlaw$ restores non-asymptotic exponential clearing: under $\nu\Bj+M B_u<q$, 2-factor $\binlaw\otimes\binlaw$ passes each row with probability at most $3/4$ ($<2^{-159}$ at $R=384$), and 3-factor $\binlaw^{\otimes 3}$ passes each row with probability at most $7/8$ ($<2^{-132}$ at $R=688$, $<2^{-147}$ at $R=768$).
+
+\subsection{Interactive Extraction with Linear Uniqueness Loss}
+
+Let $\pi_x$ be the unconditional mass of completed attempts outputting rational candidate matrix $x$ after fixing the key, prover tape, and commitment $C$, with $\pi=\sum_x\pi_x$ and $h=\max_x\pi_x$.
+Two independent attempts both complete with probability $\pi^2$, and they complete with different candidates with probability $\pi^2-\sum_x\pi_x^2\ge\pi(\pi-h)\ge(\pi-h)^2$, yielding a square-root bound on completing off the mode.
+The uniqueness reduction instead waits for a second completion only after the first attempt completes.
+For $\pi>0$ the disagreement mass becomes $\pi-\sum_x\pi_x^2/\pi\ge\pi-h$, while the expected number of attempts is $2$ (or $1$ if $\pi=0$).
+
+\begin{theorem}[Interactive knowledge soundness]\label{thm:knowledge}
+Fix a statement, a nonempty key distribution (modeled as a finite list of keys), and a resettable classical prover's random tape.
+Under \eqref{eq:radii}, let $\eps$ be its acceptance probability over the key and both challenges.
+An extractor making at most $K+1$ expected prover calls returns integer witnesses opening $C$ within norm $2\bc$ and satisfying \eqref{eq:relation} with probability at least
+\begin{equation}\label{eq:err}
+ \eps - \frac{K+1}{s^\tau} - \eG - \frac{K}{2^R}
+      - \Ac(\bs) - \mathrm{Adv}_{\rm Wald}(\bu),
+\end{equation}
+where $\Ac$ and $\mathrm{Adv}_{\rm Wald}$ are Module-SIS collision probabilities (under the key distribution) of reductions making at most $K+1$ and $2(K+1)$ expected prover calls, respectively.
+\end{theorem}
+
+\begin{proof}
+Run one anchor call.
+If it accepts, restore the post-$(Y,G)$ state and, independently for each row $c<K$, resample row $c$ of $\Alpha$ uniformly until acceptance (stopping on equality if the anchor row is redrawn).
+On a fiber where $k>0$ of the $s^\tau$ choices accept, entry has probability $k/s^\tau$ and geometric resampling averages $s^\tau/k$ calls, so each row adds at most $1$ expected call ($K+1$ total).
+The joint probability of acceptance and repeating the anchor row is $s^{-\tau}$ on a nonempty fiber and $0$ on an empty one, hence at most $s^{-\tau}$ per row and at most $Ks^{-\tau}$ in total.
+Normalize each distinct-row fork difference to a positive denominator; the extractor outputs the cleared integer matrix only after checking the opening, norm $\le 2\bc$, Boolean rows, and ports, and otherwise outputs failure.
+
+Call an attempt \emph{complete} if the anchor accepts and every row obtains a distinct fork (supplying at least one changed column $j_c$).
+At the state after $C$, define the pre-$J$ reference $x^0$ as a modal matrix maximizing $\pi_x$ (neither reduction computes $x^0$).
+The uniqueness reduction runs one attempt; if it completes (probability $\pi$), it restores the post-$C$ state and runs fresh independent attempts until a second attempt completes.
+For $\pi>0$, their disagreement has unconditional probability $\pi-\sum_x\pi_x^2/\pi\ge\pi-h$, yielding a Module-SIS collision at radius $\bu$ in a differing column; by Wald's identity, the expected number of attempts is $1+\pi/\pi=2$, giving at most $2(K+1)$ expected calls (and $1$ attempt if $\pi=0$).
+
+On the remaining mass where the completed attempt matches $x^0$, \cref{thm:lift} applies: \cref{lem:fraction} bounds the $K$ clearing events by $K2^{-R}$, the single-attempt consistency reduction bounds non-consistent folds by $\Ac(\bs)$, \cref{thm:gram} bounds a false Gram matrix by $\eG$, and the linear pivot bound charges $s^{-\tau}$ for a nonzero port error.
+Averaging over the key list gives \eqref{eq:err}.
+\end{proof}
+
+At $s=255,\tau=18,K=1{,}024,R=256$, the statistical sum $(K+1)s^{-\tau}+\eG+K2^{-R}$ has $\log_2$ value $-133.89$ (excluding collision terms).
+A separate shared-block variant (Theorem~$3'$ in \cref{sec:formal}, \cref{app:statements}) splits height into $B$ blocks of $65{,}536$ under a common block key and two independent attempts, giving $[\eps-\eps_{\rm ext}-e_B-\overline{\mathrm{Adv}}_{\rm cons}]_+^2\le\overline{\mathrm{Adv}}_{\rm uniq}$ with $e_B=(K+1)s^{-\tau}+\eG+BK2^{-R}$.
+
+Separately, for $R=256$ independent dense $\binlaw$ rows and a fixed nonzero $w$, exact fourth moments and a rational secant quadratic MGF prove $\Pr[\norm{Jw}_2^2<\norm{w}_2^2]<2^{-140}$.
+On the simultaneous complementary event for $K$ fixed reference columns (exceptional probability at most $K2^{-140}$, i.e., $2^{-130}$ at $K=1{,}024$), integer lifting of (V1) under $M(2\bc)^2<(Q_{B4}/2)^2$ yields $\norm{w_c}_2\le\Bj$, tightening the consistency radius on that event to $\bs'=\bc+KB_\alpha\Bj=37\bc<1{,}016\bc=\bu<Q_{B4}/2$.
+The unconditioned radius $\bs$ remains in \eqref{eq:err}, and the implementation uses B4 rank $\kappa=8$.
+
+The extractor uses the full integer response.
+To reduce communication we now express its quadratic check as a sum over rows.

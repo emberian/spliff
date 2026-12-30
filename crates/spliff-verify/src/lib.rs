@@ -1,0 +1,225 @@
+#![no_std]
+//! SPLF60 v2 direct and standalone folded matrix openings. An ordinary
+//! [`VerifierKey`] handles column tags 1 through 4. Legacy replay openings
+//! require an independent [`cascade::FoldBinding`]. These protocols are experimental.
+extern crate alloc;
+
+pub mod cascade;
+pub mod folded;
+pub mod hop;
+pub mod links;
+pub mod pcs;
+#[cfg(not(target_family = "wasm"))]
+mod prepared;
+pub mod relation;
+pub mod small_links;
+pub mod sumcheck;
+pub mod tensor_bin1;
+pub mod terminal;
+pub use spliff_core::TerminalProfile;
+
+use spliff_core::{SpliffProof, SrelBundle, PM60_D, PM60_RANK};
+
+#[cfg(feature = "std")]
+extern crate std;
+
+#[cfg(feature = "std")]
+type LazyKey<T> = std::sync::OnceLock<T>;
+#[cfg(not(feature = "std"))]
+type LazyKey<T> = core::cell::OnceCell<T>;
+
+pub struct VerifierKey {
+    pub vk_digest: [u8; 32],
+    pub srel: relation::RelationKey,
+    pub terminal_key_slots: terminal::TerminalKey,
+    pcs_key_cell: LazyKey<pcs::PcsKey>,
+    binding: Option<cascade::FoldBinding>,
+}
+
+impl VerifierKey {
+    pub fn from_srel(srel: SrelBundle) -> Self {
+        let vk_digest = srel.vk_digest();
+        Self::from_srel_with_digest(srel, vk_digest)
+    }
+
+    /// Construct a `VerifierKey` using a pre-hashed canonical `.srel` digest (avoids linking
+    /// `SrelBundle::encode` into `< 48 KiB` Wasm verifiers when decoding from canonical bytes).
+    pub fn from_srel_with_digest(srel: SrelBundle, vk_digest: [u8; 32]) -> Self {
+        let terminal_key_slots = terminal::expand(
+            &vk_digest,
+            256usize.max(hop::MULTI / PM60_D) + terminal::BLIND - PM60_RANK,
+        );
+        Self {
+            vk_digest,
+            srel: srel.into(),
+            terminal_key_slots: terminal_key_slots.into(),
+            pcs_key_cell: LazyKey::new(),
+            binding: None,
+        }
+    }
+
+    pub fn pcs_key(&self) -> &pcs::PcsKey {
+        self.pcs_key_cell
+            .get_or_init(|| pcs::PcsKey::expand(&self.vk_digest))
+    }
+
+    /// Pre-warm folded PCS key during `prepare()` (e.g. for large relations on Wasm).
+    pub fn warm_folded(&self) {
+        let _ = self.pcs_key();
+    }
+    /// Attach a reference made by an independent replay of the intended
+    /// inputs. In this mode only a matching folded opening is accepted.
+    pub fn with_fold_binding(mut self, binding: cascade::FoldBinding) -> Self {
+        self.binding = Some(binding);
+        self
+    }
+
+    /// Require the caller's chosen profile tag.
+    pub fn verify_with_profile(
+        &self,
+        statement: &[u8],
+        proof: &[u8],
+        profile: TerminalProfile,
+    ) -> bool {
+        SpliffProof::profile_from_bytes(proof) == Some(profile) && self.verify(statement, proof)
+    }
+
+    pub fn verify(&self, statement_bytes: &[u8], proof_bytes: &[u8]) -> bool {
+        if let Some(binding) = &self.binding {
+            return self.verify_folded(statement_bytes, proof_bytes, binding);
+        }
+        self.check_inner::<true, false>(statement_bytes, proof_bytes, None)
+            .is_some()
+    }
+
+    /// Single-table unlinked verification entry point (for `< 48 KiB` single-table Wasm builds;
+    /// shares 100% of direct + folded logic while dead-code-eliminating multi-table link sumchecks).
+    pub fn verify_single_table(&self, statement_bytes: &[u8], proof_bytes: &[u8]) -> bool {
+        self.check_inner::<false, false>(statement_bytes, proof_bytes, None)
+            .is_some()
+    }
+
+    /// Direct two-column opening for exactly two unlinked rows. Only an
+    /// extension needs the digest of the checked terminal image. A final
+    /// verifier can skip deriving it without skipping any acceptance check.
+    pub fn verify_pair(
+        &self,
+        statement: &[u8],
+        bytes: &[u8],
+        profile: TerminalProfile,
+        summary: Option<&mut terminal::OpeningSummary>,
+    ) -> bool {
+        if self.binding.is_some()
+            || bytes.len() >= spliff_core::wire::direct_size_limit(1)
+            || SpliffProof::profile_from_bytes(bytes) != Some(profile)
+        {
+            return false;
+        }
+        self.check_inner::<false, true>(statement, bytes, summary)
+            .is_some()
+    }
+
+    /// Fully verify a standalone folded receipt and expose its checked
+    /// terminal opening. No summary is returned for a failed PCS, link,
+    /// transcript, hop, norm or terminal check.
+    pub fn verify_folded_opening(
+        &self,
+        statement: &[u8],
+        bytes: &[u8],
+        profile: TerminalProfile,
+    ) -> Option<terminal::OpeningSummary> {
+        if self.binding.is_some() || SpliffProof::profile_from_bytes(bytes) != Some(profile) {
+            return None;
+        }
+        let mut summary = terminal::OpeningSummary::default();
+        self.check_inner::<true, false>(statement, bytes, Some(&mut summary))?;
+        Some(summary)
+    }
+
+    fn check_inner<const WITH_LINKS: bool, const PAIR: bool>(
+        &self,
+        statement: &[u8],
+        bytes: &[u8],
+        summary: Option<&mut terminal::OpeningSummary>,
+    ) -> Option<()> {
+        let mut p = SpliffProof::from_bytes(bytes)?;
+        if PAIR {
+            let [table] = p.tables.as_slice() else {
+                return None;
+            };
+            if p.columns != 2
+                || table.active_rows != 2
+                || table.num_panels != 1
+                || table.pack_rows != 1
+                || table.stage1_digest != [0; 32]
+            {
+                return None;
+            }
+        }
+        if p.vk_digest != self.vk_digest
+            || &p.statement_digest != blake3::hash(statement).as_bytes()
+            || p.continuation.is_some()
+        {
+            return None;
+        }
+        if p.columns == 3 || p.columns == 4 {
+            return if WITH_LINKS {
+                folded::verify_inner::<true>(self, statement, &p, summary)
+            } else {
+                folded::verify_single_table(self, statement, &p)
+            };
+        }
+        if (!PAIR && summary.is_some())
+            || bytes.len() >= spliff_core::wire::direct_size_limit(self.srel.tables.len())
+        {
+            return None;
+        }
+        if p.cascade_commitments.len()
+            != if p.columns == 2 {
+                p.profile.rank() + 2 * spliff_core::wire::TIES
+            } else {
+                0
+            }
+        {
+            return None;
+        }
+        let mut tr = terminal::begin(&p);
+        let (linear, rhs) = self.linear::<WITH_LINKS>(&mut p, statement, &mut tr)?;
+        if p.columns == 2 {
+            let f = hop::fold(&p, &mut tr, linear, rhs)?;
+            terminal::verify_and_summarize(self, &p, tr, &f.linear, &f.root, &f.tie, None, summary)
+        } else {
+            terminal::verify_direct(self.into(), &p, tr, &linear, rhs)
+        }
+    }
+
+    fn linear<const WITH_LINKS: bool>(
+        &self,
+        p: &mut SpliffProof,
+        statement: &[u8],
+        tr: &mut spliff_core::Transcript,
+    ) -> Option<(sumcheck::Rows, sumcheck::Targets)> {
+        #[cfg(not(target_family = "wasm"))]
+        if !links::required(&self.srel) {
+            let rows = self.srel.bind(&p.tables, statement, p.columns != 0)?;
+            return sumcheck::linear_rows(rows, tr, p);
+        }
+        // Link equations depend on fresh transcript challenges.
+        let (mut sys, layout) = relation::compile_inner::<WITH_LINKS>(
+            &self.srel,
+            &p.tables,
+            statement,
+            p.columns != 0,
+        )?;
+        if let Some(l) = layout {
+            if !WITH_LINKS || p.columns != 1 {
+                return None;
+            }
+            small_links::verify(&mut sys, &self.srel, &l, tr, &mut p.sumcheck_rounds)?;
+        }
+        sumcheck::linear(&sys, tr, p)
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", feature = "wasm"))]
+mod wasm;

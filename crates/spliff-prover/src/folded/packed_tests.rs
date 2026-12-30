@@ -1,0 +1,294 @@
+use super::*;
+use spliff_core::{srel::SparseRow, TableSpec};
+use spliff_verify::links::fold::visit_v;
+
+fn sample(widths: &[u32], rows: &[usize], run: impl FnOnce(&mut PackedWitness<'_>)) {
+    let s = SrelBundle {
+        name: "packed".into(),
+        tables: widths
+            .iter()
+            .map(|&num_wires| TableSpec {
+                name: "bits".into(),
+                num_wires,
+                public_ties: 0,
+                num_hints: 0,
+                onehot_chunks: vec![],
+                forward_schedule: vec![],
+                constraints: vec![
+                    SparseRow::linear(vec![(0, 1)]),
+                    SparseRow::affine_bit(vec![(1, 1), (2, -1)]),
+                    SparseRow::product(vec![(4, 1)], 2, 3),
+                ],
+            })
+            .collect(),
+        shout_roms: vec![],
+        twist_memories: vec![],
+        hotwire: None,
+    };
+    let l = Layout::new(&s, rows.to_vec(), &[]).unwrap();
+    let fl = FoldedLayout::new(&s, &l).unwrap();
+    let mut seed = 0xd6e8_feb8_6659_fd93u64;
+    let tables = rows
+        .iter()
+        .enumerate()
+        .map(|(t, &n)| {
+            let wr = fl.w_rings[t];
+            let mut data = vec![0; fl.k * fl.p_cnt[t] * wr];
+            for row in data.chunks_mut(wr).take(n) {
+                for word in &mut *row {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    *word = seed; // deliberately leave junk above num_wires
+                }
+                row[0] = (row[0] & !19) | 2 | (u64::from(row[0] & 12 == 12) << 4);
+            }
+            data
+        })
+        .collect();
+    run(&mut PackedWitness {
+        s: &s,
+        l: &l,
+        fl: &fl,
+        tables,
+        link_map: None,
+    });
+}
+
+#[test]
+fn m4r_z_matches_reference() {
+    use crate::binary::{FoldTable, TILE};
+    let mut tr = Transcript::new(&[3; 32], &[9; 32]);
+    for n in [1, 2, 4, 7, 8, 15, 128, 137, 257] {
+        sample(&[63, 64, 513], &[n, n, n], |pw| {
+            let k = pw.fl.k;
+            let alpha = draw_alpha(&mut tr, k);
+            let z = pw.compute_z(&alpha);
+            let tables = FoldTable::build(&alpha);
+            for (t, spec) in pw.s.tables.iter().enumerate() {
+                let nw = spec.num_wires as usize;
+                for (p, panel) in z[t].chunks_exact(nw).enumerate() {
+                    let mut want = vec![[0i16; TAU]; nw];
+                    let mut cols = vec![vec![0; nw]; k];
+                    for (a, coin) in alpha.iter().enumerate() {
+                        for (w, row) in want.iter_mut().enumerate() {
+                            cols[a][w] = pw.wire_bit(t, p * k + a, w);
+                            let bit = i16::from(cols[a][w]);
+                            for j in 0..TAU {
+                                row[j] += bit * coin[j];
+                            }
+                        }
+                    }
+                    assert_eq!(panel, want, "n={n}, t={t}, p={p}");
+                    let mut explicit = vec![[0i16; TAU]; nw];
+                    for (i, dst) in explicit.chunks_mut(TILE).enumerate() {
+                        for (table, group) in tables.iter().zip(cols.chunks(8)) {
+                            table.bytes(dst, group, i * TILE);
+                        }
+                    }
+                    assert_eq!(explicit, want);
+                }
+            }
+        });
+    }
+}
+
+#[test]
+fn fast_gram_matches_reference() {
+    for n in [1, 2, 4, 8, 16, 128, 257] {
+        sample(
+            &[64, 31, 32, 63, 65, 133],
+            &[n, n, n, 1, n, (n - 1).max(1)],
+            |pw| {
+                let k = pw.fl.k;
+                let mut cols = vec![Vec::new(); k];
+                for (a, col) in cols.iter_mut().enumerate() {
+                    for (t, spec) in pw.s.tables.iter().enumerate() {
+                        for p in 0..pw.fl.p_cnt[t] {
+                            visit_v(
+                                spec,
+                                pw.fl.has_partial[t],
+                                |i| i64::from(pw.wire_bit(t, p * k + a, i)),
+                                |v| col.push(v as u32),
+                            )
+                            .unwrap();
+                        }
+                    }
+                }
+                let mut want = Vec::new();
+                for (i, a) in cols.iter().enumerate() {
+                    for b in &cols[..=i] {
+                        want.push(a.iter().zip(b).map(|(x, y)| x * y).sum::<u32>());
+                    }
+                }
+                assert_eq!(pw.compute_gram().unwrap(), want);
+                if k > 1 {
+                    pw.tables[3][1] = 1 << 33; // inactive - wire is negative
+                    assert!(pw.compute_gram().is_none());
+                    pw.tables[3][1] = 0;
+                }
+                pw.tables[0][0] = 2 | 16; // f=1 with both product inputs zero
+                assert!(pw.compute_gram().is_none());
+            },
+        );
+    }
+}
+
+#[test]
+fn virtual_planes_match_signed_forms_and_reject_bad_carries() {
+    use crate::binary::virtual_bits;
+    let (a, b, c) = (
+        0xaaaa_aaaa_aaaa_aaaau64,
+        0xcccc_cccc_cccc_cccc,
+        0xf0f0_f0f0_f0f0_f0f0,
+    );
+    let mut planes = [a, b, c, a & b, (a & b) ^ ((a ^ b) & c)];
+    let half = SparseRow::affine_bit(vec![(0, 1), (1, 1), (3, -2)]);
+    let full = SparseRow::affine_bit(vec![(0, 1), (1, 1), (2, 1), (4, -2)]);
+    assert_eq!(virtual_bits(&half, &planes), Some((a ^ b, None)));
+    assert_eq!(virtual_bits(&full, &planes), Some((a ^ b ^ c, None)));
+    let wide = SparseRow::product(vec![(0, -128), (3, 1), (0, 127), (0, 1)], 0, 1);
+    assert_eq!(virtual_bits(&wide, &planes), Some((a & b, Some(a ^ b))));
+    for k in [-128, -7, -1, 2, 127] {
+        let invalid = SparseRow::affine_bit(vec![(0, k)]);
+        assert!(virtual_bits(&invalid, &planes).is_none());
+    }
+    planes[3] ^= 1 << 63;
+    planes[4] ^= 1 << 63;
+    for row in [&half, &full, &wide] {
+        assert!(virtual_bits(row, &planes).is_none());
+    }
+}
+
+#[test]
+fn gram_tile_reduces_before_lane_overflow() {
+    let mut cols = vec![vec![u64::MAX; 8193]; 7];
+    cols[5].fill(0x5555_5555_5555_5555);
+    cols[6].fill(0xaaaa_aaaa_aaaa_aaaa);
+    let mut want = vec![];
+    for (i, a) in cols.iter().enumerate() {
+        for b in &cols[..=i] {
+            want.push(
+                a.iter()
+                    .zip(b)
+                    .map(|(x, y)| (x & y).count_ones())
+                    .sum::<u32>(),
+            );
+        }
+    }
+    assert_eq!(crate::binary::gram(&cols), want);
+}
+
+#[test]
+fn fast_address_matches_reference() {
+    sample(&[768], &[2], |pw| {
+        for projected in [false, true] {
+            let mut map = vec![usize::MAX; 12];
+            for (slot, i) in (1..=7).chain([11]).enumerate() {
+                map[i] = slot;
+            }
+            pw.link_map = projected.then(|| vec![map.clone()]);
+            for shift in 0..64 {
+                for log_width in 0..=8 {
+                    let base = 128 + shift;
+                    let width = 1 << log_width;
+                    let ptr = [
+                        Chunk {
+                            base_wire: base as u32,
+                            log_width,
+                        },
+                        Chunk {
+                            base_wire: 752,
+                            log_width: 4,
+                        },
+                    ];
+                    for selected in [None, Some(0), Some(width / 2), Some(width - 1), Some(width)] {
+                        let mut row = [0u64; 12];
+                        let mut set = |w: usize| row[w / 64] |= 1 << (w % 64);
+                        set(base - 1);
+                        set(base + width);
+                        set(765);
+                        if let Some(i) = selected {
+                            if i == width {
+                                set(base);
+                                set(base + width - 1);
+                            } else {
+                                set(base + i);
+                            }
+                        }
+                        pw.tables[0] = if projected {
+                            let mut rows = vec![0; 16];
+                            for (i, &slot) in map.iter().enumerate() {
+                                if slot != usize::MAX {
+                                    rows[8 + slot] = row[i];
+                                }
+                            }
+                            rows
+                        } else {
+                            [[0; 12], row].concat()
+                        };
+                        let hits: Vec<_> = (0..width)
+                            .filter(|i| {
+                                let w = base + i;
+                                row[w / 64] >> (w % 64) & 1 != 0
+                            })
+                            .collect();
+                        let want = (hits.len() == 1).then(|| (13 * width + hits[0]) as u64);
+                        assert_eq!(pw.address(0, 1, &ptr), want);
+                    }
+                }
+            }
+        }
+    });
+}
+
+#[test]
+fn parallel_link_histograms_match_row_order() {
+    let n = 4103;
+    sample(&[128], &[n], |pw| {
+        let ptr = [Chunk {
+            base_wire: 61,
+            log_width: 5,
+        }];
+        let mut tr = Transcript::new(&[11; 32], &[5; 32]);
+        let c = tr.draw_slot8(b"c");
+        let scale = tr.draw_slot8(b"scale");
+        let zeta = protocol::point(&mut tr, b"zeta", 5);
+        let mut want = vec![Slot8::ZERO; 32];
+        for (u, row) in pw.tables[0].chunks_exact_mut(2).take(n).enumerate() {
+            let i = (u * 17) % 32;
+            row.fill(0);
+            row[(61 + i) / 64] = 1 << ((61 + i) % 64);
+            row[0] |= 2 | ((u as u64 & 1) << 2);
+            let v = if u % 2 == 0 { c } else { c.add(Slot8::ONE) };
+            want[i] = want[i].add(v).add(scale.mul(v));
+        }
+        let terms = [Slot8::ONE, scale].map(|coeff| Index {
+            t: 0,
+            addr: &ptr,
+            weight: Factor::W(vec![(1, c), (2, Slot8::ONE)]),
+            target: Target::Coverage,
+            coeff,
+        });
+        let mut sink = E4Sink::default();
+        let lp = LinkProver {
+            pw,
+            sink: &mut sink,
+            sparse: None,
+            polys: vec![],
+            columns: vec![],
+            registers: vec![],
+            partials: vec![],
+        };
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(3)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            let result = lp.histograms(&terms, &zeta).unwrap();
+            assert_eq!(result.len(), 1);
+            assert_eq!(result[0][0], want);
+            assert!(lp.histograms(&terms, &zeta[..4]).is_none());
+        });
+    });
+}

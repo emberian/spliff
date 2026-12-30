@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Fail closed on private content, unreadable paths or generated files."""
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -8,6 +9,10 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 LIMIT = 5_000_000
+# The 19 Osaka templates share one canonical verification key. Pin the
+# entire oversized fixture and still run all path and content checks.
+OSAKA_SIZE = 12_389_743
+OSAKA_SHA256 = "b0953ced35898fbbe2c941de1d1a4097892fa9afa786c617010529b56a00e842"
 BLOCK = 256 * 1024
 
 # Split literals so the rule definitions can themselves pass the same scan.
@@ -49,6 +54,15 @@ HEX = re.compile(rb"[0-9a-fA-F]{8,}")
 OVERLAP = 20 * max(len(word) for _, word in PATTERNS) - 1
 BUILD_DIRS = {"target", ".lake"}
 ARTIFACTS = {".a", ".o", ".olean", ".proof", ".pyc", ".dylib", ".spv", ".xclbin"}
+BANNED_CPP_EXTS = {".cpp", ".cc", ".hpp", ".mm", ".inc"}
+BANNED_STAGERS = {"stage.py", "generate_cap.py", "compact36.py"}
+SINGLETON_DEFS = [
+    ("VerifierKey", re.compile(r"\bpub\s+struct\s+VerifierKey\b")),
+    ("Transcript", re.compile(r"\bpub\s+struct\s+Transcript\b")),
+    ("SpliffProof", re.compile(r"\bpub\s+struct\s+SpliffProof\b")),
+    ("rice_unpack", re.compile(r"\bpub\s+fn\s+rice_unpack\b")),
+    ("prove_relation", re.compile(r"\bpub\s+fn\s+prove_relation\b")),
+]
 
 
 def octet(match):
@@ -83,13 +97,20 @@ def scan_file(path):
     tail = b""
     with path.open("rb") as stream:
         before = os.fstat(stream.fileno())
+        osaka = path.parts[-2:] == ("srel", "osaka_evm.srel")
+        digest = hashlib.sha256() if osaka else None
         while chunk := stream.read(BLOCK):
+            if digest is not None:
+                digest.update(chunk)
             count += len(chunk)
             window = tail + chunk
             issues.update(matches(window))
             tail = window[-OVERLAP:]
         after = os.fstat(stream.fileno())
-    if count > LIMIT:
+    if digest is not None:
+        if count != OSAKA_SIZE or digest.hexdigest() != OSAKA_SHA256:
+            issues.add("Osaka relation differs from the pinned fixture")
+    elif count > LIMIT:
         issues.add("file exceeds 5 MB")
     if path.suffix.lower() in ARTIFACTS:
         issues.add("compiled or generated artifact")
@@ -98,13 +119,16 @@ def scan_file(path):
     return issues, count
 
 
-def audit(root):
+def audit(root, v03_strict=False):
     errors = files = size = 0
+    seen_defs = {name: [] for name, _ in SINGLETON_DEFS}
 
     def reject(path, reason):
         nonlocal errors
         errors += 1
         print(f"FAIL {str(path.relative_to(root))!r} ({reason})", file=sys.stderr)
+
+    is_git_worktree = (root / ".git").exists()
 
     def visit(directory):
         nonlocal files, size
@@ -115,6 +139,8 @@ def audit(root):
             return
         for path in children:
             if path.name == ".git":
+                continue
+            if is_git_worktree and path.name.lower() in BUILD_DIRS and path.is_dir():
                 continue
             issues = matches(os.fsencode(path.relative_to(root)))
             try:
@@ -128,6 +154,16 @@ def audit(root):
                     files += 1
                     size += length
                     issues.update(found)
+                    if v03_strict:
+                        if path.suffix.lower() in BANNED_CPP_EXTS:
+                            issues.add("banned C++/ObjC++ source in v0.3 unified tree")
+                        if path.name in BANNED_STAGERS:
+                            issues.add("banned text-surgery staging script in v0.3 unified tree")
+                        if path.suffix == ".rs":
+                            text = path.read_text(encoding="utf-8", errors="replace")
+                            for name, pat in SINGLETON_DEFS:
+                                if pat.search(text):
+                                    seen_defs[name].append(str(path.relative_to(root)))
                 else:
                     issues.add("symlink or special file")
             except OSError as exc:
@@ -136,6 +172,11 @@ def audit(root):
                 reject(path, ", ".join(sorted(issues)))
 
     visit(root)
+    if v03_strict:
+        for name, locs in seen_defs.items():
+            if len(locs) > 1:
+                errors += 1
+                print(f"FAIL duplicate {name} across {locs}", file=sys.stderr)
     if not files:
         reject(root, "no files scanned")
     status = "FAIL" if errors else "PASS"
@@ -144,4 +185,10 @@ def audit(root):
 
 
 if __name__ == "__main__":
-    sys.exit(audit(ROOT))
+    args = sys.argv[1:]
+    strict = "--legacy" not in args
+    targets = [Path(a).resolve() for a in args if a not in ("--v03-strict", "--legacy")] or [ROOT]
+    rc = 0
+    for t in targets:
+        rc |= audit(t, v03_strict=strict)
+    sys.exit(rc)

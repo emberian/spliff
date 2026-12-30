@@ -2228,6 +2228,784 @@ theorem theorem3_compiled_circuit_knowledge_soundness
   exact ⟨fun A W hw => ⟨sound A W hw, fun a ha =>
     (sound A W hw).compiled_column a ha (C a) (hc a ha)⟩, bound⟩
 
+/-! ## Wald repeat-until-complete linear uniqueness (square-root-free Theorem 3)
+
+Conditioned on the post-commitment state with completion probability `π > 0`,
+running one attempt and—whenever it completes—repeating fresh independent
+attempts until a second complete attempt yields:
+  * Expected attempts `1 + π · (1/π) = 2`, hence `≤ 2(K + 1)` expected calls by
+    Wald's identity (identical to `runBuniq`).
+  * Disagreement probability `∑_x π_x (1 - π_x / π) = π - (∑_x π_x^2) / π ≥ π - max_x π_x`,
+    eliminating the square root completely (and, with the joint whole-witness mode,
+    eliminating the factor `K` as well).
+-/
+
+private theorem val_mul_recip {x : Frac} (h : 0 < x.num) :
+    val x * val ⟨x.den, x.num, h⟩ = 1 := by
+  rw [← vMul]
+  apply valEq
+  simp only [Frac.mul_num, Frac.mul_den, Rat.one_mul, Nat.mul_comm]
+
+private theorem val_zero_of_num_zero {x : Frac} (h : x.num = 0) : val x = 0 := by
+  apply valEq
+  simp [h]
+
+/-- Exact rational algebra behind Wald linear uniqueness: for any finite list of
+outcome masses with total `π = ∑_x π_x` and mode `maxF = max_x π_x`,
+`π · (π - maxF) ≤ π^2 - ∑_x π_x^2`. -/
+theorem wald_linear_disagreement_frac (ms : List Frac) :
+    let pi := ms.foldr (· + ·) 0
+    let maxF := peak ms
+    let sumSq := ms.foldr (fun x z => x * x + z) 0
+    maxF ≤ pi ∧
+    sumSq ≤ maxF * pi ∧
+    pi * Frac.sub pi maxF ≤ Frac.sub (pi * pi) sumSq := by
+  dsimp only
+  have hmax : peak ms ≤ ms.foldr (· + ·) 0 :=
+    (modal_reference_two_attempt_disagreement_frac ms).1
+  have hsq_aux : ∀ (l : List Frac) (b : Frac), (∀ x ∈ l, x ≤ b) →
+      val (l.foldr (fun x z => x * x + z) 0) ≤ val b * val (l.foldr (· + ·) 0) := by
+    intro l b hb
+    induction l with
+    | nil => simp [Rat.mul_zero]
+    | cons x l ih =>
+      simp only [List.foldr_cons, vAdd, vMul]
+      have hx : val x ≤ val b := valLE.mp (hb x (.head _))
+      have htail := ih (fun y hy => hb y (.tail _ hy))
+      have hxx : val x * val x ≤ val b * val x :=
+        Rat.mul_le_mul_of_nonneg_right hx (valNN x)
+      rw [Rat.mul_add]
+      exact plus hxx htail
+  have hsumSq : ms.foldr (fun x z => x * x + z) 0 ≤ peak ms * ms.foldr (· + ·) 0 :=
+    valLE.mpr (by rw [vMul]; exact hsq_aux ms (peak ms) (fun x hx => peakLe ms x hx))
+  refine ⟨hmax, hsumSq, ?_⟩
+  let pi := ms.foldr (· + ·) 0
+  let maxF := peak ms
+  let sumSq := ms.foldr (fun x z => x * x + z) 0
+  have hsub1 : val maxF + val (Frac.sub pi maxF) = val pi := vSub (valLE.mp hmax)
+  have hsq_le : val sumSq ≤ val (pi * pi) := by
+    have h1 := valLE.mp hsumSq
+    have h2 : val (maxF * pi) ≤ val (pi * pi) := by
+      rw [vMul, vMul]
+      exact Rat.mul_le_mul_of_nonneg_right (valLE.mp hmax) (valNN pi)
+    exact Rat.le_trans h1 h2
+  have hsub2 : val sumSq + val (Frac.sub (pi * pi) sumSq) = val (pi * pi) := vSub hsq_le
+  apply valLE.mpr
+  have hprod : val maxF * val pi + val (pi * Frac.sub pi maxF) = val (pi * pi) := by
+    rw [vMul, vMul, Rat.mul_comm (val pi) (val (Frac.sub pi maxF)), ← Rat.add_mul, hsub1]
+  have hle_prod : val sumSq ≤ val maxF * val pi := by
+    simpa only [vMul] using valLE.mp hsumSq
+  have hlin : val sumSq + val (pi * Frac.sub pi maxF) ≤
+      val sumSq + val (Frac.sub (pi * pi) sumSq) := by
+    rw [hsub2, ← hprod]
+    exact Rat.add_le_add_right.mpr hle_prod
+  exact (Rat.add_le_add_left (c := val sumSq)).mp hlin
+
+/-- Conditional distribution of `attempts S g A` given completion (`complete g A`),
+modeling "repeat i.i.d. attempts until complete" with Wald expected call cost
+`(1 / π) * (attempts S g A).calls` whenever `π > 0`. -/
+def completeCond (S : List Int) (g : InteractiveResamplingGame p) (A : Mat) : Experiment Coins :=
+  let d := attempts S g A
+  let pi := d.prob (complete g A)
+  if h : 0 < pi.num then
+    { support := d.support.filter (complete g A)
+      eval := fun f =>
+        ⟨pi.den, pi.num, h⟩ * d.eval (fun u => if complete g A u then f u else 0)
+      calls := ⟨pi.den, pi.num, h⟩ * d.calls }
+  else
+    Experiment.pure ⟨fun _ _ => 0, fun _ _ => 0, fun _ _ => 0⟩
+
+/-- Second phase of `runBuniqWald`: only entered when the first attempt completes. -/
+def afterFirstComplete (S : List Int) (g : InteractiveResamplingGame p) (A : Mat)
+    (c : Coins) : Experiment (Option Vec) :=
+  if complete g A c then
+    (completeCond S g A).bind fun u => Experiment.pure (uniqVector g A c u)
+  else
+    Experiment.pure none
+
+/-- Repeat-until-second-complete-attempt uniqueness reduction `B'_uniq`. -/
+def runBuniqWald (S : List Int) (g : InteractiveResamplingGame p) (A : Mat) :
+    Experiment (Option Vec) :=
+  (attempts S g A).bind (afterFirstComplete S g A)
+
+private theorem completeCondLaw (hs : ChallengeAlphabet p S) (g : InteractiveResamplingGame p)
+    (A : Mat) : (completeCond S g A).Law := by
+  let d := attempts S g A
+  let pi := d.prob (complete g A)
+  have hd := attemptsLaw hs g A
+  unfold completeCond
+  dsimp only
+  split
+  · rename_i hpos
+    let invPi : Frac := ⟨pi.den, pi.num, hpos⟩
+    constructor
+    · intro f k hle
+      change val (invPi * d.eval _) ≤ val (invPi * d.eval _)
+      rw [vMul, vMul]
+      apply Rat.mul_le_mul_of_nonneg_left _ (valNN invPi)
+      apply hd.mono
+      intro u hu
+      by_cases ok : complete g A u
+      · simp only [ok, ↓reduceIte]
+        exact hle u (List.mem_filter.mpr ⟨hu, ok⟩)
+      · simp only [ok, Bool.false_eq_true, ↓reduceIte]
+        exact Rat.le_refl
+    · intro c
+      change val (invPi * d.eval (fun u => if complete g A u then c else 0)) = val c
+      have eq : d.E (fun u => if complete g A u then c else 0) = val c * val pi := by
+        refine Eq.trans (hd.congr (k := fun u => c * hit (complete g A u)) ?_) (hd.mul c _)
+        intro u _
+        cases complete g A u <;> simp [hit, Rat.mul_zero, Rat.mul_one]
+      rw [vMul]
+      change val invPi * d.E _ = val c
+      rw [eq, ← Rat.mul_assoc, Rat.mul_comm (val invPi) (val c), Rat.mul_assoc,
+        Rat.mul_comm (val invPi) (val pi), val_mul_recip hpos, Rat.mul_one]
+    · intro f k
+      change val (invPi * d.eval _) = val (invPi * d.eval _) + val (invPi * d.eval _)
+      rw [vMul, vMul, vMul, ← Rat.mul_add]
+      congr 1
+      refine Eq.trans (hd.congr (k := fun u =>
+        (if complete g A u then f u else 0) + (if complete g A u then k u else 0)) ?_)
+        (hd.add _ _)
+      intro u _
+      cases complete g A u <;> simp [Rat.add_zero]
+    · intro c f
+      change val (invPi * d.eval _) = val c * val (invPi * d.eval _)
+      rw [vMul, vMul, ← Rat.mul_assoc, Rat.mul_comm (val c) (val invPi), Rat.mul_assoc]
+      congr 1
+      refine Eq.trans (hd.congr (k := fun u => c * (if complete g A u then f u else 0)) ?_)
+        (hd.mul c _)
+      intro u _
+      cases complete g A u <;> simp [Rat.mul_zero]
+  · exact lawPure _
+
+/-- Wald's identity for `runBuniqWald`: expected calls are `≤ 2 * (K + 1)`,
+matching the two-independent-attempt reduction `runBuniq`. -/
+theorem runBuniqWald_calls_le (hs : ChallengeAlphabet p S) (g : InteractiveResamplingGame p)
+    (A : Mat) : (runBuniqWald S g A).calls ≤ ((2 * (p.K + 1) : Nat) : Frac) := by
+  let d := attempts S g A
+  let pi := d.prob (complete g A)
+  have hd := attemptsLaw hs g A
+  have hc := completeCondLaw hs g A
+  have one : val d.calls ≤ val ((p.K + 1 : Nat) : Frac) :=
+    Rat.le_trans (leEq (attemptCost hs g A)) (valLE.mp (expectedCalls_le hs g A))
+  have stepCalls (c : Coins) :
+      val (afterFirstComplete S g A c).calls =
+        if complete g A c then val (completeCond S g A).calls else 0 := by
+    unfold afterFirstComplete
+    by_cases ok : complete g A c
+    · simp only [ok, ↓reduceIte]
+      exact finishCalls hc (uniqVector g A c)
+    · simp only [ok, Bool.false_eq_true, ↓reduceIte]
+      exact vZero
+  have secondLe : d.E (fun c => (afterFirstComplete S g A c).calls) ≤ val d.calls := by
+    have eq1 : d.E (fun c => (afterFirstComplete S g A c).calls) =
+        val (completeCond S g A).calls * val pi := by
+      refine Eq.trans (hd.congr (k := fun c => (completeCond S g A).calls * hit (complete g A c)) ?_)
+        (hd.mul _ _)
+      intro c _
+      rw [stepCalls c]
+      cases complete g A c <;> simp [hit, Rat.mul_zero, Rat.mul_one]
+    rw [eq1]
+    unfold completeCond
+    dsimp only
+    split
+    · rename_i hpos
+      rw [vMul, Rat.mul_assoc, Rat.mul_comm (val d.calls) (val pi), ← Rat.mul_assoc,
+        Rat.mul_comm (val ⟨pi.den, pi.num, hpos⟩) (val pi), val_mul_recip hpos, Rat.one_mul]
+      exact Rat.le_refl
+    · rename_i hzero
+      have h0 : val (Experiment.pure (⟨fun _ _ => 0, fun _ _ => 0, fun _ _ => 0⟩ : Coins)).calls = 0 :=
+        vZero
+      rw [h0, Rat.zero_mul]
+      exact valNN _
+  apply valLE.mpr
+  change val (d.calls + d.eval (fun c => (afterFirstComplete S g A c).calls)) ≤ _
+  rw [vAdd, vNat, Nat.two_mul, Rat.natCast_add, ← vNat]
+  exact plus one (Rat.le_trans secondLe one)
+
+/-- Exact scaling relation between repeat-until-complete (`runBuniqWald`) and
+two independent attempts (`runBuniq`): `π · Pr[B'_uniq wins] = Pr[B_uniq wins]`. -/
+private theorem wald_prob_eq_indep (hs : ChallengeAlphabet p S)
+    (g : InteractiveResamplingGame p) (A : Mat) :
+    let d := attempts S g A
+    let pi := d.prob (complete g A)
+    val pi * val ((runBuniqWald S g A).prob (won p A (betaUniq p))) =
+      val ((runBuniq S g A).prob (won p A (betaUniq p))) := by
+  dsimp only
+  let d := attempts S g A
+  let pi := d.prob (complete g A)
+  let win := fun c u => hit (won p A (betaUniq p) (uniqVector g A c u))
+  have hd := attemptsLaw hs g A
+  have winZeroL (c u : Coins) (h : complete g A c = false) : win c u = 0 := by
+    simp [win, uniqVector, h, won, hit]
+  have winZeroR (c u : Coins) (h : complete g A u = false) : win c u = 0 := by
+    simp [win, uniqVector, h, won, hit]
+  by_cases hpos : 0 < pi.num
+  · let invPi : Frac := ⟨pi.den, pi.num, hpos⟩
+    have hwald : val ((runBuniqWald S g A).prob (won p A (betaUniq p))) =
+        val invPi * val ((runBuniq S g A).prob (won p A (betaUniq p))) := by
+      change d.E (fun c => (afterFirstComplete S g A c).eval (fun e => hit (won p A (betaUniq p) e))) = _
+      have inner : ∀ c ∈ d.support,
+          val ((afterFirstComplete S g A c).eval (fun e => hit (won p A (betaUniq p) e))) =
+            val (invPi * d.eval (fun u => win c u)) := by
+        intro c _
+        by_cases ok : complete g A c
+        · simp only [afterFirstComplete, ok, ↓reduceIte, Experiment.bind, Experiment.pure,
+            completeCond]
+          rw [dite_eq_left hpos, vMul, vMul]
+          congr 1
+          apply hd.congr
+          intro u _
+          by_cases ou : complete g A u
+          · simp [ou, win]
+          · have hfu : complete g A u = false := Bool.eq_false_iff.mpr ou
+            simp [hfu, winZeroR c u hfu]
+        · have hfc : complete g A c = false := Bool.eq_false_iff.mpr ok
+          simp only [afterFirstComplete, hfc, Bool.false_eq_true, ↓reduceIte, Experiment.pure,
+            won, hit, vZero, vMul]
+          have hz : d.E (fun u => win c u) = 0 :=
+            ((hd.congr (k := fun _ => (0 : Frac)) fun u _ => by rw [winZeroL c u hfc]).trans
+              (hd.const 0)).trans vZero
+          change (0 : Rat) = val invPi * d.E (fun u => win c u)
+          rw [hz, Rat.mul_zero]
+      exact (hd.congr inner).trans (hd.mul invPi _)
+    change val pi * val ((runBuniqWald S g A).prob (won p A (betaUniq p))) = _
+    rw [hwald, ← Rat.mul_assoc, val_mul_recip hpos, Rat.one_mul]
+  · have hpi0 : val pi = 0 := val_zero_of_num_zero (by omega)
+    change val pi * val ((runBuniqWald S g A).prob (won p A (betaUniq p))) = _
+    rw [hpi0, Rat.zero_mul]
+    have hle : val ((runBuniq S g A).prob (won p A (betaUniq p))) ≤ val pi := by
+      change d.E (fun c => d.eval (fun u => win c u)) ≤ d.E (fun c => hit (complete g A c))
+      apply hd.mono
+      intro c _
+      by_cases ok : complete g A c
+      · rw [show hit (complete g A c) = 1 by simp [hit, ok]]
+        apply hd.upper
+        intro u _
+        cases hw : won p A (betaUniq p) (uniqVector g A c u) <;> simp [win, hit, hw]
+        decide
+      · have hfc : complete g A c = false := Bool.eq_false_iff.mpr ok
+        rw [show hit (complete g A c) = 0 by simp [hit, hfc], vZero]
+        have hz : d.E (fun u => win c u) = 0 :=
+          ((hd.congr (k := fun _ => (0 : Frac)) fun u _ => by rw [winZeroL c u hfc]).trans
+            (hd.const 0)).trans vZero
+        exact leEq hz
+    exact (Rat.le_antisymm (Rat.le_trans hle (leEq hpi0)) (valNN _)).symm
+
+/-- **Wald Repeat-Until-Complete Square-Root-Free Uniqueness Reduction**:
+Conditioned on the post-`C` state, repeating attempts until a second complete
+attempt costs at most `2(K + 1)` expected calls and achieves linear uniqueness:
+`π - (∑_x π_x^2) / π ≤ Pr[B'_uniq wins]` (cleared of denominators as
+`Frac.sub (π^2) (∑ π_x^2) ≤ π · Adv'_uniq`) and `Pr[offMode a] ≤ Adv'_uniq`
+with **no square root**. -/
+theorem wald_repeat_until_complete_linear_uniqueness
+    (s : Strict p) (hs : ChallengeAlphabet p S)
+    (g : InteractiveResamplingGame p) (A : Mat) (ha : a < p.K) :
+    let d := attempts S g A
+    let ms := masses S g A a
+    let pi := ms.foldr (· + ·) 0
+    let sumSq := ms.foldr (fun x z => x * x + z) 0
+    let advWald := (runBuniqWald S g A).prob (won p A (betaUniq p))
+    (runBuniqWald S g A).calls ≤ ((2 * (p.K + 1) : Nat) : Frac) ∧
+    Frac.sub (pi * pi) sumSq ≤ pi * advWald ∧
+    d.prob (offMode S g A a) ≤ advWald := by
+  dsimp only
+  let d := attempts S g A
+  let ms := masses S g A a
+  let pi := ms.foldr (· + ·) 0
+  let sumSq := ms.foldr (fun x z => x * x + z) 0
+  let advWald := (runBuniqWald S g A).prob (won p A (betaUniq p))
+  have hpiEq : val pi = val (d.prob (complete g A)) := piEq hs g A a
+  have hscale : val (pi * advWald) = val ((runBuniq S g A).prob (won p A (betaUniq p))) := by
+    rw [vMul, hpiEq]
+    exact wald_prob_eq_indep hs g A
+  have hdis := two_attempt_disagreement_le s hs g A ha
+  have hquad : Frac.sub (pi * pi) sumSq ≤ pi * advWald :=
+    valLE.mpr (Rat.le_trans (valLE.mp hdis) (leEq hscale.symm))
+  refine ⟨runBuniqWald_calls_le hs g A, hquad, ?_⟩
+  have hoff := offBound hs g A a
+  apply Frac.le_trans hoff
+  have halg := (wald_linear_disagreement_frac ms).2.2
+  have hcomb : val (pi * Frac.sub pi (peak ms)) ≤ val (pi * advWald) :=
+    valLE.mp (Frac.le_trans halg hquad)
+  rw [vMul, vMul] at hcomb
+  apply valLE.mpr
+  by_cases hpos : 0 < pi.num
+  · have hp : 0 < val pi := by
+      rw [val, Rat.div_def]
+      exact Rat.mul_pos (Rat.natCast_pos.mpr hpos) (Rat.inv_pos.mpr (denPos pi))
+    exact Rat.le_of_mul_le_mul_left hcomb hp
+  · have hpi0 : val pi = 0 := val_zero_of_num_zero (by omega)
+    have hle : val (Frac.sub pi (peak ms)) ≤ val pi := by
+      have hsub := vSub (valLE.mp (wald_linear_disagreement_frac ms).1)
+      have hnn := valNN (peak ms)
+      grind only
+    exact Rat.le_trans (Rat.le_trans hle (leEq hpi0)) (valNN advWald)
+
+/-! ### Whole-witness joint mode: square-root-free AND factor-1 Theorem 3 -/
+
+private abbrev JointCode := List Code
+
+private def jointCode (g : InteractiveResamplingGame p) (A : Mat) (c : Coins) : JointCode :=
+  (List.range p.K).map (fun a => codeAt g A a c)
+
+private theorem jointCode_ne_iff {c u : Coins} :
+    jointCode g A c ≠ jointCode g A u ↔ ∃ a, a < p.K ∧ codeAt g A a c ≠ codeAt g A a u := by
+  constructor
+  · intro hne
+    apply Classical.byContradiction
+    intro hall
+    apply hne
+    apply List.map_congr_left
+    intro a ha
+    have hlt := List.mem_range.mp ha
+    exact Classical.byContradiction fun ne => hall ⟨a, hlt, ne⟩
+  · rintro ⟨a, ha, hne⟩ eq
+    have := congrArg (fun l => l[a]?) eq
+    simp only [jointCode, List.getElem?_map, List.getElem?_range ha, Option.map_some,
+      Option.some.injEq] at this
+    exact hne this
+
+private def jointOutcomes (S : List Int) (g : InteractiveResamplingGame p) (A : Mat) :
+    List JointCode :=
+  (((attempts S g A).support.filter (complete g A)).map (jointCode g A)).eraseDups
+
+private def jointCell (g : InteractiveResamplingGame p) (A : Mat) (xs : JointCode) (c : Coins) :
+    Bool :=
+  complete g A c && decide (jointCode g A c = xs)
+
+private def jointMass (S : List Int) (g : InteractiveResamplingGame p) (A : Mat)
+    (xs : JointCode) : Frac :=
+  (attempts S g A).prob (jointCell g A xs)
+
+private def jointBest (m : JointCode → Frac) (l : List JointCode) : JointCode × Frac :=
+  l.foldr (fun x acc => let w := m x; if acc.2 ≤ w then (x, w) else acc) ([], 0)
+
+private def jointMode (S : List Int) (g : InteractiveResamplingGame p) (A : Mat) : JointCode :=
+  (jointBest (jointMass S g A) (jointOutcomes S g A)).1
+
+private def offJoint (S : List Int) (g : InteractiveResamplingGame p) (A : Mat) (c : Coins) :
+    Bool :=
+  complete g A c && decide (jointCode g A c ≠ jointMode S g A)
+
+private theorem nodupJoint (l : List JointCode) : l.eraseDups.Nodup := by
+  suffices ∀ n, l.length ≤ n → l.eraseDups.Nodup from this l.length (Nat.le_refl _)
+  intro n
+  induction n generalizing l with
+  | zero =>
+    intro h
+    rw [List.eq_nil_of_length_eq_zero (show l.length = 0 by omega)]
+    exact List.nodup_nil
+  | succ n ih =>
+    intro h
+    cases l with
+    | nil => exact List.nodup_nil
+    | cons x l =>
+      rw [List.eraseDups_cons, List.nodup_cons]
+      exact ⟨by simp, ih _ (Nat.le_trans (List.length_filter_le _ _) (Nat.le_of_succ_le_succ h))⟩
+
+private theorem jointBestMass (m : JointCode → Frac) (l : List JointCode) :
+    (jointBest m l).2 = peak (l.map m) := by
+  induction l with
+  | nil => rfl
+  | cons x l ih =>
+    change (if (jointBest m l).2 ≤ m x then (x, m x) else jointBest m l).2 =
+      if peak (l.map m) ≤ m x then m x else peak (l.map m)
+    rw [← ih]
+    split <;> rfl
+
+private theorem jointWinnerSpec (m : JointCode → Frac) (l : List JointCode) :
+    (l = [] ∧ (jointBest m l).1 = [] ∧ peak (l.map m) = 0) ∨
+    ((jointBest m l).1 ∈ l ∧ peak (l.map m) = m (jointBest m l).1) := by
+  induction l with
+  | nil => exact .inl ⟨rfl, rfl, rfl⟩
+  | cons x l ih =>
+    right
+    have e : peak ((x :: l).map m) = if peak (l.map m) ≤ m x then m x else peak (l.map m) := rfl
+    have pick : (jointBest m (x :: l)).1 =
+        if peak (l.map m) ≤ m x then x else (jointBest m l).1 := by
+      change (if (jointBest m l).2 ≤ m x then (x, m x) else jointBest m l).1 = _
+      rw [← jointBestMass]
+      split <;> rfl
+    rw [e, pick]
+    split
+    · exact ⟨.head _, rfl⟩
+    rename_i h
+    rcases ih with ⟨_, _, z⟩ | ⟨mem, eq⟩
+    · rw [z] at h
+      exact False.elim (h (valLE.mpr (by rw [vZero]; exact valNN _)))
+    exact ⟨.tail _ mem, eq⟩
+
+private theorem sumSingleJoint (l : List JointCode) (nd : l.Nodup) (x : JointCode) (hx : x ∈ l)
+    (f : JointCode → Frac) (h : ∀ y ∈ l, x ≠ y → f y = 0) : val (total l f) = val (f x) := by
+  induction l with
+  | nil => contradiction
+  | cons y l ih =>
+    obtain ⟨ny, nd⟩ := List.nodup_cons.mp nd
+    change val (f y + total l f) = _
+    rw [vAdd]
+    rcases List.mem_cons.mp hx with eq | mem
+    · subst y
+      rw [sumZero l f (fun z hz => h z (.tail _ hz) fun e => ny (e.symm ▸ hz)), Rat.add_zero]
+    rw [h y (.head _) (fun e => ny (e ▸ mem)), vZero, Rat.zero_add]
+    exact ih nd mem (fun z hz => h z (.tail _ hz))
+
+private theorem jointOutcomeMem {c : Coins} (hc : c ∈ (attempts S g A).support)
+    (oc : complete g A c) : jointCode g A c ∈ jointOutcomes S g A :=
+  List.mem_eraseDups.mpr (List.mem_map.mpr ⟨c, List.mem_filter.mpr ⟨hc, oc⟩, rfl⟩)
+
+private theorem jointPiEq (hs : ChallengeAlphabet p S) (g : InteractiveResamplingGame p)
+    (A : Mat) :
+    let ms := (jointOutcomes S g A).map (jointMass S g A)
+    val (ms.foldr (· + ·) 0) = val ((attempts S g A).prob (complete g A)) := by
+  let l := jointOutcomes S g A
+  have h := attemptsLaw hs g A
+  have eq := totalE h l (fun i c => hit (jointCell g A i c))
+  simp only [List.foldr_map]
+  refine Eq.trans eq.symm (h.congr ?_)
+  intro c hc
+  by_cases ok : complete g A c
+  · rw [sumSingleJoint l (nodupJoint _) _ (jointOutcomeMem hc ok) _ (by
+      intro y _ ne; simp [jointCell, ne, hit])]
+    simp [jointCell, ok]
+  rw [sumZero _ _ (fun y _ => by simp [jointCell, ok, hit])]
+  simp [hit, ok]
+
+private theorem jointOffBound (hs : ChallengeAlphabet p S) (g : InteractiveResamplingGame p)
+    (A : Mat) :
+    let ms := (jointOutcomes S g A).map (jointMass S g A)
+    (attempts S g A).prob (offJoint S g A) ≤ Frac.sub (ms.foldr (· + ·) 0) (peak ms) := by
+  let ms := (jointOutcomes S g A).map (jointMass S g A)
+  have le : peak ms ≤ ms.foldr (· + ·) 0 := (modal_reference_two_attempt_disagreement_frac ms).1
+  have h := attemptsLaw hs g A
+  have split : val ((attempts S g A).prob (complete g A)) =
+      val (jointMass S g A (jointMode S g A)) + val ((attempts S g A).prob (offJoint S g A)) := by
+    refine Eq.trans (h.congr (k := fun c => hit (jointCell g A (jointMode S g A) c) +
+        hit (offJoint S g A c)) ?_) (h.add _ _)
+    intro c _
+    by_cases e : jointCode g A c = jointMode S g A <;>
+      simp [offJoint, jointCell, e, hit, Rat.zero_add, Rat.add_zero]
+  have mx : val (peak ms) ≤ val (jointMass S g A (jointMode S g A)) := by
+    rcases jointWinnerSpec (jointMass S g A) (jointOutcomes S g A) with ⟨_, _, z⟩ | ⟨_, eq⟩
+    · change val (peak ((jointOutcomes S g A).map _)) ≤ _
+      rw [z, vZero]; exact valNN _
+    exact leEq (congrArg val eq)
+  apply valLE.mpr
+  apply (Rat.add_le_add_left (c := val (peak ms))).mp
+  rw [vSub (valLE.mp le), jointPiEq hs g A, split]
+  exact Rat.add_le_add_right.mpr mx
+
+private theorem jointWaldOffLe (s : Strict p) (hs : ChallengeAlphabet p S)
+    (g : InteractiveResamplingGame p) (A : Mat) :
+    (attempts S g A).prob (offJoint S g A) ≤
+      (runBuniqWald S g A).prob (won p A (betaUniq p)) := by
+  let d := attempts S g A
+  let l := jointOutcomes S g A
+  let ms := l.map (jointMass S g A)
+  let pi := ms.foldr (· + ·) 0
+  let sumSq := ms.foldr (fun x z => x * x + z) 0
+  let advWald := (runBuniqWald S g A).prob (won p A (betaUniq p))
+  have h := attemptsLaw hs g A
+  have h2 := twiceLaw h
+  let both := fun (z : Coins × Coins) => hit (complete g A z.1 && complete g A z.2)
+  let same := fun x (z : Coins × Coins) => hit (jointCell g A x z.1 && jointCell g A x z.2)
+  let diag := fun z => total l (fun x => same x z)
+  let win := fun z : Coins × Coins => hit (won p A (betaUniq p) (uniqVector g A z.1 z.2))
+  have bd : (twice d).E both ≤ (twice d).E diag + (twice d).E win := by
+    rw [← h2.add]
+    apply h2.mono
+    intro z hz
+    obtain ⟨c, hc, hz⟩ := List.mem_flatMap.mp hz
+    obtain ⟨u, hu, hz⟩ := List.mem_flatMap.mp hz
+    have e : z = (c, u) := List.mem_singleton.mp hz
+    subst z
+    by_cases ok : complete g A c && complete g A u
+    · obtain ⟨oc, ou⟩ := Bool.and_eq_true_iff.mp ok
+      by_cases eq : jointCode g A c = jointCode g A u
+      · apply Rat.le_trans _ (leL _ _)
+        have hitEq : both (c, u) = same (jointCode g A c) (c, u) := by
+          simp [both, same, jointCell, eq, oc, ou]
+        rw [hitEq]
+        exact totalMember l (fun x => same x (c, u)) _ (jointOutcomeMem hc oc)
+      obtain ⟨a, ha, hne⟩ := jointCode_ne_iff.mp eq
+      have hw := uniqWins s hs hc hu oc ou ha hne
+      have eqv : both (c, u) = win (c, u) := by simp [both, win, oc, ou, hw]
+      rw [eqv]
+      exact leR _ _
+    change val (hit (complete g A c && complete g A u)) ≤ _
+    rw [show hit (complete g A c && complete g A u) = 0 by simp [hit, ok], vZero]
+    exact valNN _
+  have eqDiag : (twice d).E diag = val sumSq := by
+    rw [show (twice d).E diag = _ from totalE h2 l same]
+    simp only [sumSq, ms, List.foldr_map]
+    change val (total l _) = val (total l (fun x => jointMass S g A x * jointMass S g A x))
+    rw [vTotal, vTotal]
+    exact congrArg List.sum (List.map_congr_left fun x _ => independent h (jointCell g A x))
+  have hdis : Frac.sub (pi * pi) sumSq ≤ (runBuniq S g A).prob (won p A (betaUniq p)) := by
+    apply vSubLe
+    rw [vMul, jointPiEq hs g A, ← vMul, ← independent h, ← eqDiag]
+    exact bd
+  have hscale : val (pi * advWald) = val ((runBuniq S g A).prob (won p A (betaUniq p))) := by
+    rw [vMul, jointPiEq hs g A]
+    exact wald_prob_eq_indep hs g A
+  have hquad : Frac.sub (pi * pi) sumSq ≤ pi * advWald :=
+    valLE.mpr (Rat.le_trans (valLE.mp hdis) (leEq hscale.symm))
+  apply Frac.le_trans (jointOffBound hs g A)
+  have hcomb : val (pi * Frac.sub pi (peak ms)) ≤ val (pi * advWald) :=
+    valLE.mp (Frac.le_trans (wald_linear_disagreement_frac ms).2.2 hquad)
+  rw [vMul, vMul] at hcomb
+  apply valLE.mpr
+  by_cases hpos : 0 < pi.num
+  · have hp : 0 < val pi := by
+      rw [val, Rat.div_def]
+      exact Rat.mul_pos (Rat.natCast_pos.mpr hpos) (Rat.inv_pos.mpr (denPos pi))
+    exact Rat.le_of_mul_le_mul_left hcomb hp
+  · have hpi0 : val pi = 0 := val_zero_of_num_zero (by omega)
+    have hle : val (Frac.sub pi (peak ms)) ≤ val pi := by
+      have hsub := vSub (valLE.mp (wald_linear_disagreement_frac ms).1)
+      have hnn := valNN (peak ms)
+      grind only
+    exact Rat.le_trans (Rat.le_trans hle (leEq hpi0)) (valNN advWald)
+
+private theorem perKeyLinear (s : Strict p) (hs : ChallengeAlphabet p S) (ht : 1 ≤ p.tau)
+    (g : InteractiveResamplingGame p) (A : Mat) :
+    let err := Frac.ofDiv (p.K + 1) (S.length ^ p.tau) + epsGramExact S.length p.tau +
+      Frac.ofDiv p.K (2 ^ p.nProj)
+    acceptance S g A ≤
+      (runExtractor S g A).prob Option.isSome + err +
+      (runBcons S g A).prob (won p A (betaConsUncond p)) +
+      (runBuniqWald S g A).prob (won p A (betaUniq p)) := by
+  dsimp only
+  let d := attempts S g A
+  have hd := attemptsLaw hs g A
+  have sp : 0 < S.length := Nat.lt_of_lt_of_le (by decide) hs.2.1
+  have hpow : 0 < S.length ^ p.tau := Nat.pow_pos sp
+  have hK1 : val (Frac.ofDiv p.K (S.length ^ p.tau)) + val (Frac.ofDiv 1 (S.length ^ p.tau)) =
+      val (Frac.ofDiv (p.K + 1) (S.length ^ p.tau)) := by
+    rw [vDiv _ _ hpow, vDiv _ _ hpow, vDiv _ _ hpow, Rat.div_def, Rat.div_def, Rat.div_def,
+      ← Rat.add_mul, Rat.natCast_add, Rat.natCast_ofNat]
+  rcases jointWinnerSpec (jointMass S g A) (jointOutcomes S g A) with ⟨emp, _, _⟩ | ⟨mem, _⟩
+  · -- No complete attempt in support: every accepting attempt must repeat a row
+    have hrep : d.E (fun c => hit (accepts g A c)) ≤ d.E (fun c => hit (repeated g A c)) := by
+      apply hd.mono
+      intro c hc
+      by_cases ac : accepts g A c
+      · by_cases rep : anyRangeBool p.K (repeats p c)
+        · simp [repeated, ac, rep, hit]
+        · have oc : complete g A c := by simp [complete, ac, rep]
+          have hm := jointOutcomeMem hc oc
+          rw [emp] at hm
+          contradiction
+      · simp [ac, hit]
+        exact valNN _
+    have hac : d.E (fun c => hit (accepts g A c)) = val (acceptance S g A) :=
+      anchorE hs g A (fun J M => hit (gameAnchorAcceptBool p g A J M))
+    have hrb := valLE.mp (repeatBound hs g A)
+    have hle1 : val (Frac.ofDiv p.K (S.length ^ p.tau)) ≤
+        val (Frac.ofDiv (p.K + 1) (S.length ^ p.tau)) := by
+      rw [← hK1]
+      exact Rat.le_trans (leEq (Rat.add_zero _).symm)
+        (Rat.add_le_add_left.mpr (valNN _))
+    apply valLE.mpr
+    rw [← hac]
+    refine Rat.le_trans hrep (Rat.le_trans hrb ?_)
+    simp only [vAdd]
+    have hnn1 := valNN ((runExtractor S g A).prob Option.isSome)
+    have hnn2 := valNN (epsGramExact S.length p.tau)
+    have hnn3 := valNN (Frac.ofDiv p.K (2 ^ p.nProj))
+    have hnn4 := valNN ((runBcons S g A).prob (won p A (betaConsUncond p)))
+    have hnn5 := valNN ((runBuniqWald S g A).prob (won p A (betaUniq p)))
+    grind only
+  · -- Modal complete attempt c* supplies one fixed Reference vector across all K columns
+    obtain ⟨c0, hc0, eq0⟩ := List.mem_map.mp (List.mem_eraseDups.mp mem)
+    obtain ⟨hc0, oc0⟩ := List.mem_filter.mp hc0
+    change jointCode g A c0 = jointMode S g A at eq0
+    let x := candidates p (transcript g A c0)
+    have href : ∀ a, a < p.K → Reference p A (g.commit A a) (x a) :=
+      (candidate_spec s (realized hs hc0 oc0)).1
+    have hfracRow (a : Nat) (ha : a < p.K) :
+        (projections p).prob (fracTest p (x a)) ≤ Frac.ofDiv 1 (2 ^ p.nProj) := by
+      apply valLE.mpr
+      apply testBound (projLaw p)
+      rintro ⟨J, hj⟩
+      obtain ⟨i, hi, nd⟩ := ((frac_iff ..).mp hj).1
+      have ref := href a ha
+      have nonunit : (x a).1 ≠ 1 := by
+        intro u
+        change ¬ (((x a).1 : Int) ∣ (x a).2 i) at nd
+        rw [u] at nd
+        exact nd (by simp)
+      have two : 2 ≤ (x a).1 := by have pos := ref.pos; omega
+      have bc := s.col
+      have coord := abs_le_of_sq_le _ (2 * bCol p) (by omega)
+        (Int.le_trans (coord_sq_le_sq _ _ i hi) ref.norm)
+      have bd := (bin1_disjoint_coset_fractional_clearing p.q p.nProj p.M (x a).1 i
+        p.deltaMax p.bProj (bCol p) (x a).2 s.modulus s.odd two ref.small ref.unit hi s.proj bc
+        coord nd s.margin).2.2.1.2
+      refine ⟨fun B => decide (sq p.nProj (fun r => ctrMod p.q (ip p.M (B r) (modImage p (x a)))) ≤
+        p.bProj * p.bProj), fun B h => decide_eq_true ((frac_iff ..).mp h).2, ?_⟩
+      rw [projections, matProb _ _ _ (by decide), nbin, Nat.mul_comm p.M, show bin.length = 4 from rfl]
+      apply valLE.mp
+      have pos : 0 < 2 ^ p.nProj := Nat.pow_pos (by decide)
+      rw [show Frac.ofDiv 1 (2 ^ p.nProj) = Frac.twoNeg p.nProj by
+        simp only [Frac.ofDiv, pos, ↓reduceDIte, Frac.twoNeg]]
+      exact bd
+    have hfrac : (projections p).prob (anyFrac p x) ≤ Frac.ofDiv p.K (2 ^ p.nProj) := by
+      have bd := unionBound (projLaw p) p.K 1 (2 ^ p.nProj) (Nat.pow_pos (by decide))
+        (anyFrac p x) (fun i => fracTest p (x i))
+        (fun _ _ h => (anyRangeBool_eq_true_iff _ _).mp h) (fun _ hi => valLE.mp (hfracRow _ hi))
+      rwa [Nat.mul_one] at bd
+    have hcases : ∀ c ∈ d.support, accepts g A c →
+        (extract g A c).isSome ∨ repeated g A c ∨ anyFrac p x c.J ∨
+        gramTest g x (g.header A c.J).2 c.M ∨ portTest g x c.M ∨
+        won p A (betaConsUncond p) (consVector g A c) ∨ offJoint S g A c := by
+      intro c hc ac
+      by_cases rep : anyRangeBool p.K (repeats p c)
+      · exact .inr (.inl (Bool.and_eq_true_iff.mpr ⟨ac, rep⟩))
+      have oc : complete g A c := by simp [complete, ac, rep]
+      by_cases diff : jointCode g A c ≠ jointMode S g A
+      · exact .inr (.inr (.inr (.inr (.inr (.inr (by simp [offJoint, oc, diff]))))))
+      have heqJ : jointCode g A c = jointCode g A c0 :=
+        (Classical.not_not.mp diff).trans eq0.symm
+      have heqX : x = candidates p (transcript g A c) := by
+        funext a
+        by_cases ha : a < p.K
+        · have hca : codeAt g A a c = codeAt g A a c0 :=
+            Classical.byContradiction fun hne =>
+              (jointCode_ne_iff.mpr ⟨a, ha, hne⟩) heqJ
+          simp only [x, candidates, columns, ha, ↓reduceIte]
+          exact congrArg decode hca.symm
+        · simp [x, candidates, columns, ha]
+      have htC := realized hs hc oc
+      obtain ⟨refs, m⟩ := candidate_spec s htC
+      rw [heqX]
+      rcases theorem2_strict_deterministic_affine_extraction s htC _ refs with
+        ⟨_, cl, w⟩ | (⟨a, ha, col⟩ | ⟨integ, ex⟩) | ⟨a, ha, fr, pass⟩ | gram | port
+      · left
+        simp only [extract, oc, (cleared_iff ..).mpr cl, (check_iff ..).mpr w, Bool.and_self,
+          ↓reduceIte, Option.isSome_some]
+      · obtain ⟨i, hi, ne⟩ := col.1
+        exact False.elim (ne (by unfold cross; rw [m a ha i hi, Int.sub_self]; exact Int.dvd_zero _))
+      · have cl := (clearRows s htC refs m integ).1
+        exact .inr (.inr (.inr (.inr (.inr (.inl (consWins oc cl ex))))))
+      · exact .inr (.inr (.inl ((anyRangeBool_eq_true_iff ..).mpr
+          ⟨a, ha, (frac_iff ..).mpr ⟨fr, pass⟩⟩)))
+      · exact .inr (.inr (.inr (.inl ((gram_iff ..).mpr gram))))
+      · exact .inr (.inr (.inr (.inr (.inl ((port_iff ..).mpr port)))))
+    have hstep : d.E (fun c => hit (accepts g A c)) ≤ d.E (fun c =>
+        hit (extract g A c).isSome + hit (repeated g A c) + hit (anyFrac p x c.J) +
+        hit (gramTest g x (g.header A c.J).2 c.M) + hit (portTest g x c.M) +
+        hit (won p A (betaConsUncond p) (consVector g A c)) + hit (offJoint S g A c)) := by
+      apply hd.mono
+      intro c hc
+      have hc' : accepts g A c →
+          (extract g A c).isSome ∨ repeated g A c ∨ anyFrac p x c.J ∨
+          gramTest g x (g.header A c.J).2 c.M ∨ portTest g x c.M ∨
+          won p A (betaConsUncond p) (consVector g A c) ∨
+          ∃ i : Nat, i < 1 ∧ offJoint S g A c := by
+        simpa using hcases c hc
+      have z := pointwise 1 (fun _ => offJoint S g A c) hc'
+      simpa only [sumFrac, vAdd, vZero, Rat.zero_add] using z
+    have hac : d.E (fun c => hit (accepts g A c)) = val (acceptance S g A) :=
+      anchorE hs g A (fun J M => hit (gameAnchorAcceptBool p g A J M))
+    have hfr : d.E (fun c => hit (anyFrac p x c.J)) ≤ val (Frac.ofDiv p.K (2 ^ p.nProj)) := by
+      have e := (anchorE hs g A (fun J _ => hit (anyFrac p x J))).trans
+        ((projLaw p).congr fun J _ => (chalLaw p hs).const _)
+      exact Rat.le_trans (leEq e) (valLE.mp hfrac)
+    have hgr : d.E (fun c => hit (gramTest g x (g.header A c.J).2 c.M)) ≤
+        val (epsGramExact S.length p.tau) :=
+      Rat.le_trans (leEq (anchorE hs g A (fun J M => hit (gramTest g x (g.header A J).2 M))))
+        ((projLaw p).upper fun J _ => gramBound hs ht g x (g.header A J).2)
+    have hpo : d.E (fun c => hit (portTest g x c.M)) ≤ val (Frac.ofDiv 1 (S.length ^ p.tau)) :=
+      Rat.le_trans (leEq ((anchorE hs g A (fun _ M => hit (portTest g x M))).trans
+        ((projLaw p).const _))) (portBound hs g x)
+    have hrb := valLE.mp (repeatBound hs g A)
+    have hoffW := valLE.mp (jointWaldOffLe s hs g A)
+    rw [hac, hd.add, hd.add, hd.add, hd.add, hd.add, hd.add] at hstep
+    have hext : d.E (fun c => hit (extract g A c).isSome) =
+        val ((runExtractor S g A).prob Option.isSome) := rfl
+    have hcons : d.E (fun c => hit (won p A (betaConsUncond p) (consVector g A c))) =
+        val ((runBcons S g A).prob (won p A (betaConsUncond p))) := rfl
+    rw [hext, hcons] at hstep
+    apply valLE.mpr
+    simp only [vAdd]
+    have htot := Rat.le_trans hstep
+      (plus (plus (plus (plus (plus (plus (Rat.le_refl (a := val ((runExtractor S g A).prob Option.isSome)))
+        hrb) hfr) hgr) hpo) (Rat.le_refl (a := val ((runBcons S g A).prob (won p A (betaConsUncond p))))))
+        hoffW)
+    have hre :
+        val ((runExtractor S g A).prob Option.isSome) +
+          val (Frac.ofDiv p.K (S.length ^ p.tau)) +
+          val (Frac.ofDiv p.K (2 ^ p.nProj)) +
+          val (epsGramExact S.length p.tau) +
+          val (Frac.ofDiv 1 (S.length ^ p.tau)) +
+          val ((runBcons S g A).prob (won p A (betaConsUncond p))) +
+          val ((runBuniqWald S g A).prob (won p A (betaUniq p))) =
+        val ((runExtractor S g A).prob Option.isSome) +
+          (val (Frac.ofDiv (p.K + 1) (S.length ^ p.tau)) +
+            val (epsGramExact S.length p.tau) +
+            val (Frac.ofDiv p.K (2 ^ p.nProj))) +
+          val ((runBcons S g A).prob (won p A (betaConsUncond p))) +
+          val ((runBuniqWald S g A).prob (won p A (betaUniq p))) := by
+      rw [← hK1]; ac_rfl
+    exact Rat.le_trans htot (leEq hre)
+
+/-- **Square-Root-Free, Factor-1 Theorem 3 (`theorem3_wald_linear_knowledge_soundness`)**:
+Replacing the two-independent-attempt uniqueness reduction with `runBuniqWald`
+eliminates BOTH the square root (no Cauchy-Schwarz loss!) AND the factor `K`,
+with the exact same `≤ 2(K + 1)` expected calls by Wald's identity:
+`eps ≤ epsExt + (K + 1) / |S|^τ + ε_Gram + K / 2^{nProj} + advCons + advUniqWald`. -/
+theorem theorem3_wald_linear_knowledge_soundness
+    (p : GramParams) (S : List Int) (g : InteractiveResamplingGame p)
+    (keys : List Mat) (hk : 0 < keys.length)
+    (s : Strict p) (hs : ChallengeAlphabet p S) (ht : 1 ≤ p.tau) :
+    let eps := keyAvg keys (acceptance S g)
+    let epsExt := keyAvg keys (fun A => (runExtractor S g A).prob Option.isSome)
+    let advCons := keyAvg keys (fun A => (runBcons S g A).prob (won p A (betaConsUncond p)))
+    let advUniqWald := keyAvg keys (fun A => (runBuniqWald S g A).prob (won p A (betaUniq p)))
+    let err := Frac.ofDiv (p.K + 1) (S.length ^ p.tau) + epsGramExact S.length p.tau +
+      Frac.ofDiv p.K (2 ^ p.nProj)
+    (∀ A, (runExtractor S g A).calls ≤ ((p.K + 1 : Nat) : Frac) ∧
+      (runBcons S g A).calls ≤ ((p.K + 1 : Nat) : Frac) ∧
+      (runBuniqWald S g A).calls ≤ ((2 * (p.K + 1) : Nat) : Frac)) ∧
+    (∀ A W, some W ∈ (runExtractor S g A).support → Witness g A W) ∧
+    eps ≤ epsExt + err + advCons + advUniqWald := by
+  refine ⟨fun A => ⟨(run_calls hs g A).1, (run_calls hs g A).2.1, runBuniqWald_calls_le hs g A⟩,
+    fun _ _ hw => extractor_sound hw, ?_⟩
+  let err := Frac.ofDiv (p.K + 1) (S.length ^ p.tau) + epsGramExact S.length p.tau +
+    Frac.ofDiv p.K (2 ^ p.nProj)
+  have havgAdd (f h : Mat → Frac) :
+      val (keyAvg keys (fun A => f A + h A)) = val (keyAvg keys f) + val (keyAvg keys h) := by
+    unfold keyAvg
+    rw [vMul, vMul, vMul, ← Rat.mul_add]
+    congr 1
+    generalize keys.length = n
+    induction n with
+    | zero => simp only [sumFrac, vZero, Rat.add_zero]
+    | succ n ih =>
+      simp only [sumFrac, vAdd, ih]
+      ac_rfl
+  have havgConst (e : Frac) : val (keyAvg keys (fun _ => e)) = val e := by
+    have eq (n : Nat) : val (sumFrac n (fun _ => e)) = (n : Rat) * val e := by
+      induction n with
+      | zero => exact vZero.trans (Rat.zero_mul _).symm
+      | succ n ih =>
+        rw [sumFrac, vAdd, ih, Rat.natCast_add, Rat.natCast_ofNat, Rat.add_mul, Rat.one_mul]
+    unfold keyAvg
+    rw [vMul, eq, ← Rat.mul_assoc, vDiv _ _ hk,
+      Rat.div_mul_cancel (Rat.ne_of_gt (Rat.natCast_pos.mpr hk)), Rat.natCast_ofNat, Rat.one_mul]
+  have hmono : keyAvg keys (acceptance S g) ≤ keyAvg keys (fun A =>
+      (runExtractor S g A).prob Option.isSome + err +
+      (runBcons S g A).prob (won p A (betaConsUncond p)) +
+      (runBuniqWald S g A).prob (won p A (betaUniq p))) :=
+    Frac.mul_le_mul (Frac.le_refl _) (sumFrac_le fun i _ =>
+      perKeyLinear s hs ht g (keys[i]?.getD (fun _ _ => 0)))
+  apply valLE.mpr
+  have h1 := valLE.mp hmono
+  rw [havgAdd, havgAdd, havgAdd, havgConst] at h1
+  simpa only [err, vAdd] using h1
+
 end Spliff.InteractiveRewinding
 
 open PositiveConeGram.AxiomAudit in
@@ -2236,3 +3014,7 @@ open PositiveConeGram.AxiomAudit in
   Spliff.InteractiveRewinding.concreteKeyAccount_valid
   Spliff.InteractiveRewinding.theorem3_complete_interactive_rewinding_knowledge_soundness
   Spliff.InteractiveRewinding.theorem3_compiled_circuit_knowledge_soundness
+  Spliff.InteractiveRewinding.wald_linear_disagreement_frac
+  Spliff.InteractiveRewinding.runBuniqWald_calls_le
+  Spliff.InteractiveRewinding.wald_repeat_until_complete_linear_uniqueness
+  Spliff.InteractiveRewinding.theorem3_wald_linear_knowledge_soundness

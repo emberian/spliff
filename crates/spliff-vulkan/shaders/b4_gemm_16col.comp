@@ -1,0 +1,35 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "b4.glsl"
+layout(local_size_x=64) in;
+layout(std430,binding=0) readonly buffer Keys { uvec4 key[]; };
+layout(std430,binding=0) buffer Arena { uvec2 v[]; };
+
+// Constant subscripts keep the two sets of 16 accumulators scalarizable even
+// when the driver decides against unrolling the loop over rings.
+#define EACH(F) F(0) F(1) F(2) F(3) F(4) F(5) F(6) F(7) \
+                F(8) F(9) F(10) F(11) F(12) F(13) F(14) F(15)
+void main() {
+    uint first=gl_WorkGroupID.x*16;
+    uint coord=gl_WorkGroupID.y*64+gl_LocalInvocationID.x;
+    uint slot=coord&255u;
+    uint h=2*(coord/256);
+    bool has1=(h+1u)<5u;
+    uvec2 acc0[16],acc1[16];
+#define ZERO(c) acc0[c]=uvec2(0); acc1[c]=uvec2(0);
+    EACH(ZERO)
+    for(uint i=0;i<p.rings;i++) {
+        uint at=p.key/4+((p.first+i)*5+h)*256+slot;
+        uvec4 k0=key[at], k1=has1 ? key[at+256] : uvec4(0);
+        uint src=plane(i,first,slot);
+        // The NTT launch includes the final partial tile's zero columns.
+#define ADD(c) { uvec2 x=v[src+32*c]; \
+    acc0[c]=red(acc0[c]+mul(x,k0)); if(has1) acc1[c]=red(acc1[c]+mul(x,k1)); }
+        EACH(ADD)
+    }
+    uint dst=p.images/2+(first*5+h)*256+frequency(slot);
+#define STORE(c) if(first+c<p.cols) { uint off=dst+c*1280; \
+    v[off]=p.first==0 ? acc0[c] : red(v[off]+acc0[c]); \
+    if(has1) v[off+256]=p.first==0 ? acc1[c] : red(v[off+256]+acc1[c]); }
+    EACH(STORE)
+}

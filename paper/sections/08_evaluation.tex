@@ -1,0 +1,77 @@
+\section{Implementation and End-to-End Evaluation}\label{sec:eval}
+
+\begin{table*}[t]
+\caption{Frozen standalone zero-replay end-to-end proving and verification (\texttt{needs\_replay = false}, unbound \texttt{VerifierKey}). Rows from \texttt{workloads\_e2e.csv}, \texttt{all\_silicon\_coexecution.csv}, and \texttt{recursion.csv} report single observations ($n=1$) except Ryzen SHA-64K ($n=4$ medians). Verify time uses the proving host's thread budget (5-trial median; 3-trial median for recursion).}\label{tab:standalone}
+\smalltable\centering
+\begin{tabular*}{\textwidth}{@{\extracolsep{\fill}}lllrrrrrr@{}}
+\toprule
+Workload & Platform / engine (thr.) & Profile & Cols & $n$ & Prove (ms) & Size (KiB) & Verify (ms) & RSS (MiB)\\\midrule
+\dataset{standalone}
+\bottomrule
+\end{tabular*}
+\end{table*}
+
+\begin{table*}[t]
+\caption{Replay-bound proving for 65,536 SHA-256 compressions (512-panel 64,260-wire or 171-panel 20,562-wire layout, $K=128$). Total includes panel reduction and the PM60 opening; excludes setup, independent replay, and verification. Size is the median for the faster engine in each pair; Ratio is A/B of marginal medians.}\label{tab:fleet}
+\smalltable\centering
+\begin{tabular*}{\textwidth}{@{\extracolsep{\fill}}lrrllrrrrrr@{}}
+\toprule
+ & & & & & \multicolumn{2}{c}{Total (ms)} & \multicolumn{2}{c}{Stage~1 (ms)} & Size & Ratio\\
+\cmidrule(lr){6-7}\cmidrule(lr){8-9}
+Host & Panels & $n$ & A & B & A & B & A & B & KiB & A/B\\\midrule
+\dataset{fleet}
+\bottomrule
+\end{tabular*}
+\end{table*}
+
+\begin{table*}[t]
+\caption{Standalone direct verification of one SPL transfer row (338 wires, 18 equations, \texttt{SPLF60} v2) on one M2 Max core. Native Rust and zero-import Wasm SIMD128 (\factWasmBytes{} B module) verify identical receipt bytes over 200 warm resident-input trials after 20 warm-ups, excluding one-time key preparation.}\label{tab:verifier}
+\smalltable\centering
+\begin{tabular*}{\textwidth}{@{\extracolsep{\fill}}lrrrrrrrrr@{}}
+\toprule
+&&&&\multicolumn{2}{c}{Receipt}&\multicolumn{2}{c}{Native (ms)}&\multicolumn{2}{c}{Wasm SIMD128 (ms)}\\
+\cmidrule(lr){5-6}\cmidrule(lr){7-8}\cmidrule(lr){9-10}
+Profile & Rank & Base secret & Base $k$ & Bytes & KiB & Median & p95 & Median & p95\\\midrule
+\dataset{verifier}
+\bottomrule
+\end{tabular*}
+\end{table*}
+
+We evaluate the Rust implementation as evidence about proving cost, multi-device scheduling, receipt size, and standalone verification time across three frozen measurement cohorts: standalone zero-replay proving and verification (\cref{tab:standalone}), replay-bound multi-device SHA-256 proving (\cref{tab:fleet}), and one-core standalone direct verification in native Rust and WebAssembly (\cref{tab:verifier}).
+
+\subsection{Architecture and Multi-Device Scheduling}
+
+Applications pass an encoded \code{.srel} relation, a public statement, and streams of public words and hint planes through one host interface (\code{FusedTableEngine} and \code{try_prove_relation_with_profile}).
+Direct 1- and 2-column openings (\code{columns = 1, 2}) and standalone folded proofs (\code{columns = 3, 4}) are both verified by \code{VerifierKey::verify} from the relation and statement alone, whereas the replay-bound composite scheduler pairs Stage~1 panel reduction with a replay-bound PM60 opening checked via \code{with_fold_binding}.
+
+In panel reduction, backend workers pack assigned rows into columns of arity $K$, holding at most 2 MiB of packed witness per CPU or Metal slot.
+Under \code{CompositeEngine}, workers across CPU (AVX2/AVX-512/NEON), CUDA, Vulkan, Metal, and XDNA~2 acquire panel ranges from an atomic cursor and return fragments via a bounded queue; assuming each backend computes the same panel function, placing fragments at their absolute panel indices preserves digests and commutative-associative folds under any arrival order (\cref{sec:formal}).
+For multiplication in $\E=\F_p[X]/(X^8-\zeta)$, three Karatsuba levels execute $3^3=27$ wide coefficient multiplications in \code{spliff-core/src/field.rs} on native targets, whereas WebAssembly uses a compact schoolbook loop (cf.\ bilinear rank trade-offs in~\cite{odagiri}).
+
+\subsection{Standalone End-to-End Proving and Verification}
+
+\Cref{tab:standalone} reports frozen standalone zero-replay (\code{needs_replay = false}) measurements verified by an unbound \code{VerifierKey} reconstructed from the serialized relation alone.
+Total prove time spans \code{try_prove_relation_with_profile} end-to-end (including prover key construction, trace, commitments, sumchecks, and opening) and excludes device setup, input construction, independent key preparation, verification, and file I/O.
+Direct workloads (\code{qwen4}, \code{shielded}, 19-table \code{adder19}, 34-cycle \code{fibonacci}) prove in 8.2--20.4 ms on Core i9-12900 with 19.5--41.1 KiB receipts verified in 0.26--1.60 ms.
+Standalone folded workloads (\code{columns = 4}, \code{ZeroAbortZk}) cover single-table and multi-table linked applications up to 65,536 SHA-256 compressions (\factStandaloneShaMS{} ms total prove, \factStandaloneShaKiB{} KiB receipt, \factStandaloneShaVerifyMS{} ms standalone verify on i9-12900 + RX 6750 XT; 4-trial median \factStandaloneRyzenMS{} ms prove and \factStandaloneRyzenVerifyMS{} ms verify on 3-thread Ryzen AI 9) and 65,536 RV64IM \code{mul_chain50} steps (54.2 s, 199.7 KiB, 19.9 ms verify).
+On Apple M2 Max, 1-, 4-, and 16-child recursive product aggregation (\code{benchmarks/e2e/recursion.csv}) keeps outer receipts near-constant at 194.5, 198.5, and 202.8 KiB while reading zero child proof bytes in the outer verifier.
+For co-SPLIFF (\code{benchmarks/e2e/co_spliff.csv}), one M2 Max core runs three parties sequentially. Median times over five warm trials from shared inputs, including setup and one verification, are \factCoShieldedMS{} ms for the shielded transfer and \factCoQwenMS{} ms for the public 64-token Qwen packet with a shared query adapter. Both take 15 online rounds and 154.7 kB per party over two links. Separate verification of the 31,302-byte tag-4 receipts takes \factCoShieldedUS{} and \factCoQwenUS{} $\mu$s respectively (21 warm trials).
+The separate Gram experiment at $N=256$ takes \factCoSmallMS{} and \factCoLargeMS{} ms for $K=128$ and $1{,}024$. The upper triangle costs one broadcast per party of 33,024 and 2,099,200 bytes respectively. Folding to 18 columns is local. At $K=1{,}024$, charging 50 ms per round puts one broadcast plus eight hypothetical row rounds at 450 ms versus 900 ms for $\log_2(NK)=18$ rounds, excluding computation and bandwidth.
+
+\subsection{Replay-Bound Multi-Device Proving}
+
+\Cref{tab:fleet} compares matched single-device and shared-device runs on replay-bound proving of 65,536 SHA-256 compressions across four hosts ($K=128$ panels, SPLF60 v1 wire format): either 512 panels of the 64,260-wire relation (one execution per block) or 171 panels of the compact 20,562-wire relation (three executions per block).
+Across all 14 displayed engine groups, the within-trial median difference between total proving time and Stage~1 panel reduction ranged from \factOpenMinMS{} ms to \factOpenMaxMS{} ms (e.g., 19.8 ms solo and 19.3 ms shared on RTX 3080, 47.3 ms on shared i9 + RX 6750 XT compact, and 16.6 ms on shared Ryzen AI 9 compact).
+
+Adding 21 AVX2/VNNI CPU workers to the RX 6750 XT (Vulkan) improves total proving by $1.44\times$ on both layouts (from \factCompactVulkanSoloMS{} ms to \factCompactVulkanMS{} ms on 171 panels).
+Combining Zen~5 AVX-512, Radeon 890M Vulkan, and the 50-TOPS XDNA~2 NPU on Ryzen AI 9 improves CPU-only proving from \factCompactRyzenCpuMS{} ms to \factCompactRyzenMS{} ms ($1.80\times$).
+On discrete-bandwidth GPUs with slower hosts, solo GPU wins: RTX 3080 finishes in \factCudaFullMS{} ms alone versus \factCudaSharedFullMS{} ms shared with i7-10700KF, and Metal~4 on M2 Max finishes in \factMetalFullMS{} ms alone versus \factMetalSharedFullMS{} ms shared with NEON.
+In the final row isolating XDNA~2 against CPU+Vulkan on Ryzen AI 9 (5--6 of 171 panels assigned to the NPU), the difference of marginal medians is \factNpuMargDiff{} ms (723.7 ms vs.\ 657.3 ms, ratio 1.10), whereas the median paired gain across the five alternating pairs was \factNpuGain{} ms (winning \factNpuWins{} of 5 pairs).
+
+\subsection{Standalone Direct Native and WebAssembly Verification}
+
+\Cref{tab:verifier} measures standalone direct verification of one SPL transfer row (338 wires, 18 equations, \code{SPLF60} v2) on one M2 Max core across all four profile tags, checking identical bytes in native Rust and a zero-import WebAssembly SIMD128 module (\factWasmBytes{} bytes) over 200 warm resident-input trials excluding key preparation.
+Under \code{CompactZk}, the receipt occupies \factDirect{} bytes (\factCompactKiB{} KiB) and verifies in \factNative{} ms natively (0.590 ms p95) and \factWasm{} ms in Wasm SIMD128 (2.200 ms p95).
+Normalized \code{ZeroAbortZk} adds 1,359 bytes (1.33 KiB) and 0.032 ms native median time.
+Both statistical LHL tags allocate 72 base secret rings (\factLhlKiB{}--\factLhlSeventyTwoKiB{} KiB, 0.880--0.886 ms native); the 23-byte difference between tags 3 and 4 reflects fresh random mask draws in Rice coding.
+Across three platforms in \code{benchmarks/e2e/verifier_profiles.csv} (M2 Max, i9-12900, Ryzen AI 9, 200 warm 1-core trials each), one-core standalone verification of 44-row \code{and44} (\code{CompactZk}, 18,347 B) takes 0.169--0.213 ms native and 0.654--0.697 ms Wasm, and 19-table \code{adder19} (\code{ZeroAbortZk}, 42,091 B, 2 columns) takes 0.839--1.012 ms native and 3.435--3.578 ms Wasm.

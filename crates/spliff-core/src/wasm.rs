@@ -1,0 +1,122 @@
+//! Pair slots or adjacent NTT evaluations in two SIMD lanes.
+use crate::field::{
+    add60, eval8, fold8, interpolate, ntt16::Spectrum, red128_p60, Ring60, INNER_TILE, PM60_D,
+    TWISTS,
+};
+use core::arch::wasm32::*;
+use core::num::Wrapping as W;
+
+#[inline(never)]
+fn eval(a: &[u64; 16]) -> [v128; 27] {
+    let p = a.as_ptr().cast::<v128>();
+    let mut s = [i64x2_splat(0); 8];
+    for i in 0..4 {
+        let (x, y) = unsafe { (v128_load(p.add(i)), v128_load(p.add(i + 4))) };
+        s[i * 2] = i64x2_shuffle::<0, 2>(x, y);
+        s[i * 2 + 1] = i64x2_shuffle::<1, 3>(x, y);
+    }
+    eval8(s, |a, b| i64x2_add(a, b))
+}
+
+#[inline(never)]
+fn mac(acc: &mut [v128; 3], x: v128, y: v128) {
+    let a = i32x4_shuffle::<0, 2, 1, 3>(x, x);
+    let b = i32x4_shuffle::<0, 2, 1, 3>(y, y);
+    let c = i32x4_shuffle::<1, 3, 0, 2>(y, y);
+    mac_packed(acc, a, b, c);
+}
+
+#[inline(never)]
+fn mac_packed(acc: &mut [v128; 3], a: v128, b: v128, c: v128) {
+    let ll = i64x2_extmul_low_u32x4(a, b);
+    let hh = i64x2_extmul_high_u32x4(a, b);
+    let t = i64x2_add(i64x2_extmul_low_u32x4(a, c), i64x2_extmul_high_u32x4(a, c));
+    let m = i64x2_add(t, u64x2_shr(ll, 32));
+    let mask = u64x2_splat(0xffffffff);
+    acc[0] = i64x2_add(acc[0], v128_and(ll, mask));
+    acc[1] = i64x2_add(acc[1], v128_and(m, mask));
+    acc[2] = i64x2_add(acc[2], i64x2_add(hh, u64x2_shr(m, 32)));
+}
+
+#[inline(always)]
+fn lane_sum(acc: [v128; 3], lane: usize) -> u128 {
+    let [l, m, h] = acc.map(|x| {
+        if lane == 0 {
+            u64x2_extract_lane::<0>(x) as u128
+        } else {
+            u64x2_extract_lane::<1>(x) as u128
+        }
+    });
+    (l + (m << 32)).wrapping_add(h << 64)
+}
+
+// Group the low halves and high halves once, outside the row loop.
+pub(crate) fn pack_spectrum(f: &[u64; 2 * PM60_D]) -> Spectrum {
+    let mut result = [i64x2_splat(0); PM60_D];
+    for (i, pair) in result.iter_mut().enumerate() {
+        // SAFETY: each load covers two consecutive words within f.
+        let v = unsafe { v128_load(f.as_ptr().add(2 * i).cast()) };
+        *pair = i32x4_shuffle::<0, 2, 1, 3>(v, v);
+    }
+    result
+}
+
+// For canonical inputs each high digit is below 2^56 and each
+// low/middle digit below 2^32, so 256 MACs fit in each u64 lane.
+pub(crate) struct Pointwise([v128; 3 * PM60_D]);
+
+impl Pointwise {
+    pub(crate) fn new() -> Self {
+        // A flat array lets LLVM clear the whole buffer with memory.fill.
+        Self([i64x2_splat(0); 3 * PM60_D])
+    }
+
+    pub(crate) fn add(&mut self, row: &[Spectrum], input: &[Spectrum]) {
+        for (a, b) in row.iter().zip(input) {
+            for (k, sum) in self.0.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                let y = b[k];
+                mac_packed(sum, a[k], y, i32x4_shuffle::<2, 3, 0, 1>(y, y));
+            }
+        }
+    }
+
+    #[inline(never)]
+    pub(crate) fn reduce(&self) -> [u64; 2 * PM60_D] {
+        let mut f = [0; 2 * PM60_D];
+        for (pair, &sum) in f.chunks_exact_mut(2).zip(self.0.as_chunks::<3>().0) {
+            pair[0] = red128_p60(lane_sum(sum, 0));
+            pair[1] = red128_p60(lane_sum(sum, 1));
+        }
+        f
+    }
+}
+
+#[inline(never)]
+fn finish(acc: &[[v128; 3]; 27], lane: usize, t: u64) -> [u64; 8] {
+    let p = core::array::from_fn(|k| W(lane_sum(acc[k], lane)));
+    fold8(interpolate(p), t)
+}
+
+#[inline(never)]
+pub fn inner60(a: &[Ring60], b: &[Ring60]) -> Ring60 {
+    let mut out = [0; PM60_D];
+    for (xs, ys) in a.chunks(INNER_TILE).zip(b.chunks(INNER_TILE)) {
+        for i in (0..8).step_by(2) {
+            let mut acc = [[i64x2_splat(0); 3]; 27];
+            for (x, y) in xs.iter().zip(ys) {
+                let u = eval(x[8 * i..8 * i + 16].try_into().unwrap());
+                let v = eval(y[8 * i..8 * i + 16].try_into().unwrap());
+                for k in 0..27 {
+                    mac(&mut acc[k], u[k], v[k]);
+                }
+            }
+            let a0 = finish(&acc, 0, TWISTS[i]);
+            let a1 = finish(&acc, 1, TWISTS[i + 1]);
+            for j in 0..8 {
+                out[8 * i + j] = add60(out[8 * i + j], a0[j]);
+                out[8 * i + 8 + j] = add60(out[8 * i + 8 + j], a1[j]);
+            }
+        }
+    }
+    out
+}

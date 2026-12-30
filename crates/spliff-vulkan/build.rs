@@ -1,0 +1,95 @@
+use std::{env, fs, io, path::PathBuf, process::Command};
+
+const KERNELS: [&str; 9] = [
+    "trace_bitslice",
+    "trace_window",
+    "trace_sha256",
+    "trace_blake3",
+    "gram_bin1",
+    "b4_ntt_panel",
+    "b4_gemm_16col",
+    "fold_int8",
+    "panel_digest",
+];
+
+fn main() {
+    println!("cargo:rerun-if-changed=shaders");
+    for var in [
+        "GLSLC",
+        "GLSLANG_VALIDATOR",
+        "PATH",
+        "SPLIFF_DISABLE_VULKAN",
+    ] {
+        println!("cargo:rerun-if-env-changed={var}");
+    }
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let mut kernels = String::new();
+    if env::var_os("SPLIFF_DISABLE_VULKAN").is_none() {
+        for (var, program, flags) in [
+            (
+                "GLSLC",
+                "glslc",
+                &["--target-env=vulkan1.3", "--target-spv=spv1.6", "-O"][..],
+            ),
+            (
+                "GLSLANG_VALIDATOR",
+                "glslangValidator",
+                &["--target-env", "vulkan1.3", "-V"][..],
+            ),
+        ] {
+            let exe = env::var_os(var).unwrap_or_else(|| program.into());
+            let mut compiled = String::new();
+            for kernel in KERNELS {
+                let spv = out.join(format!("{kernel}.spv"));
+                let result = Command::new(&exe)
+                    .args(flags)
+                    .arg(format!("shaders/{kernel}.comp"))
+                    .arg("-o")
+                    .arg(&spv)
+                    .output();
+                match result {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+                    Err(e) => panic!("cannot run {exe:?}: {e}"),
+                    Ok(r) if !r.status.success() => {
+                        for line in r
+                            .stdout
+                            .split(|&b| b == b'\n')
+                            .chain(r.stderr.split(|&b| b == b'\n'))
+                        {
+                            if !line.is_empty() {
+                                println!(
+                                    "cargo:warning={program}: {}",
+                                    String::from_utf8_lossy(line)
+                                );
+                            }
+                        }
+                        break;
+                    }
+                    Ok(_) => {}
+                }
+                let bytes = fs::read(&spv).unwrap();
+                assert_eq!(
+                    bytes.get(..8),
+                    Some(&[3, 2, 35, 7, 0, 6, 1, 0][..]),
+                    "expected SPIR-V 1.6"
+                );
+                compiled.push_str(&format!("include_bytes!(\"{kernel}.spv\"),"));
+            }
+            if compiled.matches("include_bytes!").count() == KERNELS.len() {
+                kernels = compiled;
+                break;
+            }
+        }
+    }
+    if kernels.is_empty() {
+        println!("cargo:warning=Vulkan disabled. Install glslc or glslangValidator with SPIR-V 1.6 support and rebuild.");
+    }
+    let mut registry = format!("const SHADERS: &[&[u8]] = &[{kernels}];\n");
+    for (id, name) in KERNELS.iter().enumerate() {
+        registry.push_str(&format!(
+            "pub const {}: usize = {id};\n",
+            name.to_uppercase()
+        ));
+    }
+    fs::write(out.join("shaders.rs"), registry).unwrap();
+}

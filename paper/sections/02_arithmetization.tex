@@ -1,0 +1,124 @@
+\section{Integer Constraints for Boolean Circuits}\label{sec:arith}
+
+A batch proof over $\Z$ requires an arithmetization in which Boolean gates, multi-bit additions, one-hot addresses, and cross-table links reduce to two integer predicates: affine combinations lying in $\B$ and exact linear equations that do not wrap modulo a prime.
+We first introduce a small two-column circuit carried through the paper, then state the general relation and its gadgets.
+
+\subsection{A Two-Column Circuit and Constraint Relation}
+
+Consider a $K=2$ batch of one miniature row combining a Boolean \textsc{and}/\textsc{xor} gate on independent input bits $(a,b)$ with an independently addressed lookup into a four-entry public ROM $T=(9,4,6,2)$.
+Each column stores $M=7$ witness coordinates $w=(a,b,z,e_0,e_1,e_2,e_3)\tp$, where $z$ holds $a\land b$ and $e=(e_0,e_1,e_2,e_3)$ is a one-hot address.
+A shared linear map $L\in\Z^{8\times 7}$ copies all seven stored coordinates and inserts the virtual parity coordinate $x=a+b-2z$ immediately after $z$, producing $N=8$ virtual wires $v=Lw=(a,b,z,a+b-2z,e_0,e_1,e_2,e_3)\tp$.
+Two linear port rows $O_0=(0,0,0,1,1,1,1)$ and $O_1=(0,0,0,9,4,6,2)$ enforce one-hotness and the ROM read, with target matrix $U=\bigl(\begin{smallmatrix}1&1\\6&9\end{smallmatrix}\bigr)$.
+In column $0$, setting $(a,b)=(1,1)$ and address $y_0=2$ gives $w_0=(1,1,1,0,0,1,0)\tp$ and $v_0=(1,1,1,0,0,0,1,0)\tp$, with $O_0w_0=1$ and $O_1w_0=T_2=6$.
+In column $1$, setting $(a,b)=(1,0)$ and address $y_1=0$ gives $w_1=(1,0,0,1,0,0,0)\tp$ and $v_1=(1,0,0,1,1,0,0,0)\tp$, with $O_0w_1=1$ and $O_1w_1=T_0=9$.
+Both columns satisfy \eqref{eq:sphere} with $v_0\tp v_0=\one\tp v_0=4$ and $v_1\tp v_1=\one\tp v_1=3$.
+We refer to this two-column instance as $\mathsf{Ex}$ throughout the paper.
+
+In general, fix a table layout, public inputs, and output targets for $K$ columns, each stacking one or more circuit executions.
+In column $c\in\{0,\dots,K-1\}$, a stored integer witness $w_c\in\Z^M$ expands via a common sparse matrix $L\in\Z^{N\times M}$ and per-column public offset $d_c\in\Z^N$ into virtual wires $v_c=Lw_c+d_c$, subject to $n_{\rm pub}$ linear port equations $Ow_c=u_c$ for $O\in\Z^{n_{\rm pub}\times M}$ and $u_c\in\Z^{n_{\rm pub}}$.
+Writing $W,D,U$ for the column matrices, the batched relation is
+\begin{equation}\label{eq:relation}
+ \exists W\in\Z^{M\times K}:\;
+ V=LW+D\in\B^{N\times K},\; OW=U .
+\end{equation}
+The energy of column $c$,
+\[
+ \sum_{i<N}v_{i,c}(v_{i,c}-1)+\sum_{j<n_{\rm pub}}((Ow_c)_j-u_{j,c})^2,
+\]
+is nonnegative on $\Z^M$ and vanishes if and only if $v_c\in\B^N$ and $Ow_c=u_c$.
+Keeping the port equations linear rather than squaring and summing them across rows ensures that each folded port produces one linear residual per row without accumulating row-squared growth across table height.
+
+Because $a+b-2z\in\B$ alone admits the non-Boolean triple $(a,b,z)=(2,0,1)$, circuit soundness relies on inductive input certification.
+The compiler maintains a set of affine expressions already certified as bits: private inputs receive stored bit rows, public bits decode canonically, and negation $1-a$, copying, or wire rotation rewrite affine references without allocating new rows.
+Each gate consumes certified inputs and introduces stored witness coordinates uniquely determined by its bitness rows, so for a well-formed DAG with distinct input identifiers, the compiled Boolean affine system has an integer solution if and only if some input assignment makes the DAG accept, and forward evaluation on the extracted inputs matches every live wire.
+
+\subsection{Addition at Bit, Word, and Byte Granularities}
+
+Integer bitness supports exact addition at three granularities while presenting the same uniform relation \eqref{eq:relation} to the prover.
+
+\paragraph{Single bits and five-input skip adders.}
+For certified bits $a,b$ (or $a,b,c$), requiring $s-2z\in\B$ on $s=a+b$ (or $s=a+b+c$) forces $z=\lfloor s/2\rfloor\in\B$ automatically because $s\in[0,3]$ has a unique quotient and remainder on division by two.
+In $\mathsf{Ex}$, the single virtual row $a+b-2z\in\B$ certifies both $z=a\land b$ and $x=a\oplus b$.
+For multi-operand word addition at bit position $j$, a five-input skip adder combines five input bits with two carries from lower positions,
+\[
+ p_j=\sum_{\ell=1}^5 b_{\ell j}+l_{j-1}+h_{j-2},
+ \qquad
+ y_j=p_j-2l_j-4h_j,
+\]
+with missing carries taken as zero.
+Storing $(l_j,h_j)$ and testing only $l_j,y_j\in\B$ forces $h_j\in\B$ by induction: $p_j\in[0,7]$ implies $4h_j=p_j-2l_j-y_j\in[-3,7]$, whose only multiples of $4$ are $0$ and $4$.
+A sixth independent bit could reach $p_j=8$ and invalidate this bound.
+
+\paragraph{Weighted-word decomposition.}
+Parity determines the low bit of an integer sum.
+Once the lower quotient bits are fixed, the input range leaves only two choices for the top digit.
+Formally, for $n\ge 1$ and $0\le x<2^{n+1}$, placing $n$ stored digits $d_0,\dots,d_{n-1}$ in the witness and testing bitness on $d_0,\dots,d_{n-2}$ together with the virtual row
+\[
+ r = x - 2\sum_{i=0}^{n-1} 2^i d_i
+\]
+forces $d_{n-1}=\lfloor x/2^n\rfloor\in\B$ and makes $r+2\sum_{i=0}^{n-2}2^i d_i$ the least nonnegative residue of $x$ modulo $2^n$.
+Three 32-bit summands occupy 33 bit rows and seven occupy 34, cutting the SHA-256~\cite{sha} compression cone from 27,648 to 20,272 slots and BLAKE3~\cite{blake} from 18,944 to 15,472 slots (the encoded \code{.srel} tables add constants, public outputs, and scratch wires; see \cref{app:secondary}).
+
+\paragraph{Byte-carry addition.}
+Write $[a]=\sum_{i=0}^7 256^i a_i$ for an unsigned 64-bit word with range-checked bytes $a_i,b_i,s_i\in[0,255]$.
+Setting $c_0=0$, there exist intermediate bit carries $c_1,\dots,c_7\in\B$ satisfying eight linear equations
+\begin{equation}\label{eq:byte}
+ a_i+b_i+c_i = s_i + 256c_{i+1},
+ \qquad 0\le i<8,
+\end{equation}
+with $c_8=\mathrm{out}$ if and only if $[a]+[b]=[s]+2^{64}\mathrm{out}$.
+Because $a_i+b_i+c_i\in[0,511]$, successive divisions by 256 fix every intermediate byte and carry uniquely, and weighting \eqref{eq:byte} by $256^i$ telescopes the internal carries (\cref{tab:bytes} in \cref{app:secondary} illustrates \texttt{0x01FF} $+$ \texttt{0x0102}).
+Subtraction applies \eqref{eq:byte} to $[s]+[b]=[a]+2^{64}c_8$ with borrow $c_8$.
+Whereas zk8~\cite{zk8} proves circuits of byte-valued gates, here a 64-bit addition uses eight linear carry equations after byte range checks.
+
+\subsection{One-Hot Addressing, Linear ROM Reads, and Cycle Coverage}
+
+In a finite field of characteristic $p$ with $2^w\ge p+1$, summing $2^w$ indicator bits cannot distinguish one active entry from $1+p$ active entries; over $\Z$, nonnegativity eliminates every modular alias.
+For $N_{\rm rom}=2^w$ certified bits $e=(e_0,\dots,e_{N_{\rm rom}-1})\in\B^{N_{\rm rom}}$ on an active row,
+\begin{equation}\label{eq:pointer}
+ \sum_{v<N_{\rm rom}} e_v = 1
+ \iff
+ \exists!\,y<N_{\rm rom}\ \text{with } e_y=1
+\end{equation}
+requires zero additional quadratic rows once the indicators have been certified as bits.
+For an inactive row we require $\sum_v e_v=0$, and in a partially active panel adding the virtual bit $\mathit{active}-b\in\B$ pins every wire $b$ on inactive rows to $0$.
+Under a fold with $|\Alpha_{cj}|\le B_\alpha$, any linear port with $\norm{O_r}_1+|u_r|\le 2^w+1$ on binary inputs has folded residual magnitude at most $(2^w+1)KB_\alpha$, independent of table height $N$ ($8{,}522{,}955{,}776<2^{33}<P_{60}/2$ at $w=16,K=1{,}024,B_\alpha=127$).
+By contrast, for $w=8,K=128,B_\alpha=127$, putting $B_V=2(2^8+1)KB_\alpha=8{,}355{,}584$, the quadratic sum estimate $NB_V^2$ stays below $P_{60}/2$ at $8{,}256$ rows and exceeds it at $8{,}257$, where this sufficient signed-lifting bound runs out (\cref{sec:formal}).
+
+\paragraph{One-chunk Shout ROM reads and column gathers.}
+Given a public ROM table $T$ of length $N_{\rm rom}=2^w$ addressed by a single chunk ($d=1$ in the Shout read-only memory argument~\cite{twist}; see also Williams--Xi~\cite[Lemma~3.3]{wx} for 2D positive-cone lookups), one-hotness makes both the read and the commitment image linear:
+\[
+ t=\sum_{v<N_{\rm rom}} T_v e_v = T_y,
+ \qquad
+ \sum_{v<N_{\rm rom}} A_{j,o+v} e_v = A_{j,o+y}.
+\]
+In $\mathsf{Ex}$, the linear ports $O_0w=1$ and $O_1w=t$ certify $e^{(0)}\mapsto 6$ and $e^{(1)}\mapsto 9$ with no field sumcheck and no separate one-hot mirror check.
+When an address splits into $d>1$ chunks, \eqref{eq:pointer} constrains each chunk independently and an index sumcheck evaluates the $d$-way indicator product; Twist read/write memory~\cite{twist} accumulates increments strictly preceding each query.
+
+\paragraph{Non-power-of-two Hotwire cycle coverage.}
+In Hotwire's unordered table-linking framework~\cite{hotwire}, the cycle-coverage component requires that $T\le 2^W$ cycle indices $t_0,\dots,t_{T-1}\in[0,2^W)$ permute $\{0,\dots,T-1\}$.
+Writing $t_{j,i}$ for bit $i$ of $t_j$ and $\eqw(r,j)=\prod_{i<W}(j_i r_i+(1-j_i)(1-r_i))$ for arbitrary $r\in\E^W$, permutation coverage is equivalent to the all-point polynomial identity
+\begin{equation}\label{eq:cycles}
+ \sum_{j<T} \eqw(r,t_j) = \sum_{u<T} \eqw(r,u)
+ \qquad\text{for all }r\in\E^W.
+\end{equation}
+Evaluating at each Boolean corner $r\in\B^W$ forces every index $u<T$ to occur at least once, and exact list length $T$ forbids duplicates or out-of-range indices.
+The verifier evaluates the right-hand side in $O(W)$ field operations via the prefix recurrence splitting $[0,T)$ at its high bit.
+
+\subsection{Pre-Fold Partial Evaluations and Relation Encoding}
+
+When a pre-fold link sumcheck over $\E$ ends at point $r$, let $h=\eqw(r)$ restricted to the true $N$ rows, so the batched linear form on stored coordinates is $\ell=L\tp h$ (with public offset $h\tp d_c$) and column weights $\eta_c$ define the aggregate target $\sum_c \eta_c(\ell\tp w_c + h\tp d_c)$.
+Fix a linear functional $\ell\in\E^M$ on stored coordinates after batching any requested forms.
+Because $\Alpha$ acts by scalar integer multiplication on columns, one partial $z_c=\ell\tp w_c\in\E$ per column suffices to update this functional under scalar folds:
+\[
+ \ell\tp Z_{:,j} = \sum_{c<K} \Alpha_{cj}\,z_c,
+ \qquad
+ z_c = \ell\tp w_c \in \E .
+\]
+Binding the $K$ partials $z_c$ before sampling $\Alpha$ prevents a prover from adding a left-kernel perturbation after seeing $\Alpha$.
+For ring shifts the query family is larger: Lu, Yuan, and Ren~\cite{lu} give a converse for direct coefficient packing with exact linear updates.
+In our ring $R_{60}$ of dimension 64, the constant coefficients $[X^0](X^s w)$ for $0\le s<k\le 64$ recover $w_0,-w_{63},\dots,-w_{65-k}$ (empty after $w_0$ when $k=1$); distinguishing their $p^k$ possible values requires at least $k$ base-field coordinates even with a nonlinear decoder.
+
+Across the compiler boundary, the binary \code{.srel} format pairs a forward bit-sliced schedule with the sparse matrix $(L,O)$ and link descriptors (Shout ROMs, Twist memories, and Hotwire cycles).
+Distinct row tags encode quadratic products, linear port equalities, affine bit tests, and shifted weighted equalities; the verification key commits to the encoded bundle.
+The remaining task is to check these integer predicates after combining columns.

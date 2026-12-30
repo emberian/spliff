@@ -1,0 +1,22 @@
+[package]
+name = "spliff-verify"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["std"]
+wasm = []
+wasm-folded = ["wasm"]
+std = ["spliff-core/std", "dep:rayon"]
+
+[dependencies]
+blake3 = { workspace = true }
+spliff-core = { workspace = true, default-features = false }
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+rayon = { workspace = true, optional = true }
+
+[[example]]
+name = "wasm_verify"
+crate-type = ["cdylib"]

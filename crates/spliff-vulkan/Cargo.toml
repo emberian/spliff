@@ -1,0 +1,21 @@
+[package]
+name = "spliff-vulkan"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+spliff-core = { workspace = true, features = ["std"] }
+spliff-prover = { workspace = true }
+ash = { workspace = true }
+rayon.workspace = true
+spliff-cpu.workspace = true
+blake3 = { workspace = true, features = ["std"] }
+spliff-apps = { workspace = true, optional = true }
+
+[[example]]
+name = "hash_panels"
+required-features = ["spliff-apps"]
+
+[dev-dependencies]
+spliff-verify = { workspace = true, features = ["std"] }

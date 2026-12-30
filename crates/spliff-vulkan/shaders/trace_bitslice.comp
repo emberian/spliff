@@ -1,0 +1,93 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_GOOGLE_include_directive : require
+#include "trace.glsl"
+layout(local_size_x=128) in;
+layout(std430,binding=0) buffer Arena { uint a[]; };
+// Exchange one bit of the lane number with one bit of the bit index at each step.
+uint swap_bits(uint x,uint shift,uint mask) {
+    uint y=subgroupShuffleXor(x,shift);
+    return (gl_SubgroupInvocationID&shift)==0 ?
+        (x&mask)|((y&mask)<<shift) : (x&~mask)|((y>>shift)&mask);
+}
+uint transpose32(uint x) {
+    x=swap_bits(x,1,0x55555555u);
+    x=swap_bits(x,2,0x33333333u);
+    x=swap_bits(x,4,0x0f0f0f0fu);
+    x=swap_bits(x,8,0x00ff00ffu);
+    x=swap_bits(x,16,0x0000ffffu);
+    return x;
+}
+void main() {
+    if(p.mode==3) {
+        uint i=gl_GlobalInvocationID.x;
+        if(i>=p.numChunks*p.columns) return;
+        uint off=p.chunks+2*(i/p.columns), start=a[off], end=start+a[off+1];
+        uint base=p.packedW+(i%p.columns)*((p.wires+255)/256)*8;
+        uint pos=0, count=0;
+        for(uint j=start/32;j<((end+31)/32);j++) {
+            uint bits=a[base+j] & (0xffffffffu<<uint(max(int(start)-int(32*j),0)));
+            bits&=0xffffffffu>>(32-min(end-j*32,32u));
+            count+=bitCount(bits);
+            pos|=bits==0?0:j*32+uint(findLSB(bits));
+        }
+        if(count>1) atomicOr(a[p.invalid],2u);
+        a[p.selectors+i]=count==0?0xffffffffu:pos;
+        return;
+    }
+    // Four full wave32 subgroups are mandatory for this pipeline.
+    uint tile=gl_WorkGroupID.x*4+gl_SubgroupID;
+    uint stride=p.columns/32;
+    if(p.mode==5) {
+        // Convert each 32x32 input tile once. Until the writer finishes,
+        // the otherwise idle plane arena holds [panel, input word, row].
+        uint pitch=stride*p.pack, panel=gl_WorkGroupID.y;
+        uint lane=gl_SubgroupInvocationID, block=tile%pitch, w=tile/pitch;
+        uint src=p.hints+panel*p.hintWords+(32*w+lane)*pitch+block;
+        uint dst=p.planes+panel*p.hintWords+tile*32+lane;
+        a[dst]=transpose32(a[src]);
+        return;
+    }
+    if(p.mode==4) {
+        // The compiled writers emit packed columns. The same self-inverse
+        // shuffle network recovers planes for projection and folding.
+        uint col=gl_WorkGroupID.y*32+gl_SubgroupInvocationID;
+        uint x=a[p.packedW+col*((p.wires+255)/256)*8+tile];
+        uint wire=tile*32+gl_SubgroupInvocationID;
+        x=transpose32(x);
+        if(wire<p.wires) a[p.planes+wire*stride+gl_WorkGroupID.y]=x;
+        return;
+    }
+    uint row=tile*32+gl_SubgroupInvocationID;
+    uint n=p.mode==1?p.wires:p.rowsV;
+    uint padded=p.mode==1?((n+255)/256)*256:n;
+    if(tile*32>=padded) return;
+    uint x=0;
+    if (row<n && p.mode==1) x=a[p.planes+row*stride+gl_WorkGroupID.y];
+    if (row<n && p.mode==2) {
+        uint per=p.rowsV/p.pack;
+        uint base=p.planes+(row/per)*p.width*stride+gl_WorkGroupID.y;
+        uint desc=p.selectV+2*(row%per);
+        uint first=a[desc], second=a[desc+1];
+        if((first>>31)!=0) {
+            uint off=p.selectV+2*per+(first&0x7fffffffu);
+            for(uint bit=0;bit<32;bit++) {
+                int sum=0;
+                for(uint i=0;i<second;i++) {
+                    uint t=a[off+i];
+                    sum+=(int(t)>>24)*int((a[base+(t&0xffffffu)*stride]>>bit)&1);
+                }
+                if(uint(sum)>1) atomicOr(a[p.invalid],1u);
+                x|=(uint(sum)&1)<<bit;
+            }
+        } else {
+            uint u=a[base+(first&0x3fffffffu)*stride], v=a[base+second*stride];
+            x=(first>>30)==0 ? (u&v) : (u^v);
+        }
+    }
+    x=transpose32(x);
+    uint col=gl_WorkGroupID.y*32+gl_SubgroupInvocationID;
+    uint off=p.mode==1?p.packedW:p.packedV;
+    a[off+col*((padded+31)/32)+tile]=x;
+}

@@ -1,0 +1,392 @@
+# SPLIFF witness frontends
+
+The six modules generate domain inputs and table descriptors. The CLI owns
+engine selection, proof dispatch, file output and verification. Use public
+test data. The current shared direct opening is experimental.
+
+Build from the repository root. The four demos work without downloads.
+
+```sh
+cargo build --release -p spliff-cli
+export PATH="$PWD/target/release:$PATH"
+spliff info
+spliff demo
+spliff demo zkml
+spliff pq lamport-blake3 --rows 2
+spliff zkml qwen4-packet --profile compact
+spliff contract shielded-transfer --srel note.srel --statement note.pub --out note.proof
+spliff verify note.srel note.pub note.proof
+```
+
+`spliff demo` accepts `all`, `zkml`, `shielded`, `pq` or `rv64im`. Each
+run generates a proof and verifies it with the public statement and a
+fresh verifier key. Proving time excludes workload preparation. The
+verification timer measures a call to `vk.verify` with a prepared key.
+The demo total includes device initialization. Use `--profile compact`,
+`zero-abort` or `stat-lhl` to select an experimental terminal profile.
+Demos, bundled Qwen packets and shielded transfers default to compact.
+Other workloads use the prover default, zero-abort.
+
+The [payment scan and private split experiments](../../benchmarks/e2e/pq_pickles.md)
+cover two distinct cases. `spliff recursion ivc --steps 16` and
+`spliff recursion scan-tree --leaves 16` prove payment reachability with
+two fresh PM60 columns and native checks of the supplied children.
+`recursion::split` verifies one private product proof in two circuits.
+Neither path verifies a folded PCS proof recursively.
+
+Use `--sample` to inspect workload inputs or `--trace` for full streams.
+
+```sh
+spliff hashes sha256 --rows 16384 --sample
+spliff hashes blake3 --rows 65536 --fastbool --trace
+spliff hashes keccak --rows 16384 --sample
+spliff pq slh-dsa-64 --input "$BATCH_DIR" --sample
+spliff pq leanxmss-blake3 --input "$BATCH_DIR" --sample
+spliff pq ml-dsa-44 --rows 1 --sample
+spliff rv64im fibonacci --rows 1048576 --trace
+spliff solana 482658242 --input "$SOLCAP_DIR" --sample
+spliff osaka 26651203 --input "$ETHCAP_DIR" --sample
+spliff zkml qwen4-35b-a3b --input "$Q4_DIR" --sample
+spliff contract semvm --rows 1 --sample
+```
+
+`--sample` checks local equations on selected rows and every signature
+root or challenge. `--trace` also consumes the streams in bounded batches.
+Neither command proves cross-table assertions. Without either flag the CLI
+calls the shared prover and checks the resulting receipt. The default
+`--engine auto` tries CUDA, Metal 4, Vulkan and CPU in order. An explicit
+device request reports initialization errors. `--stage1` uses the selected
+device for table reduction. Folded proofs can use it to trace witness
+rows with `--privacy constant|structural`, with a host fallback. The
+small direct openings run on the host. Guest execution, filesystem
+access and domain preprocessing can depend on the inputs.
+
+For a small direct opening, use fresh output filenames.
+
+```sh
+spliff contract semvm --rows 1 --srel demo.srel \
+    --statement demo.public --out demo.receipt
+spliff verify demo.srel demo.public demo.receipt
+```
+
+Use a trusted relation and the expected public statement. Public input
+bits are packed densely, LSB first, in table and row order. The application
+metadata and counts follow. The stream ABI uses little-endian public words
+per row and hint planes with one bit per instance. Packed streams transpose
+32 rows at a time into the caller's planes. Row zero in a request always
+means its starting offset. An incomplete last word has zero padding. The
+backend chooses panel width and packing independently of record boundaries.
+
+## Fixture checks
+
+To measure the median and p95 of 101 warm, in-process verifications of
+each compact packet with a key reconstructed from the serialized relation,
+run the standalone test. The CLI reports one verification per invocation.
+
+```sh
+SPLIFF_MEASURE_VERIFY=1 cargo test --release -p spliff-apps --test showcase -- --nocapture
+```
+
+Set `BATCH_DIR` to the directory with the three native `.batch` files,
+`SOLCAP_DIR` to the Solana recording root and `CAPTURES` to the mainnet
+ethcap directory. The second command also constructs the deterministic
+1,024-record ML-DSA batch and streams 2²⁴ Fibonacci retirements.
+
+```sh
+cargo test --release -p spliff-apps --lib --test lean_srel
+cargo test --release -p spliff-apps --lib -- --ignored tree_batches full_batch mainnet full_fibonacci_stream
+```
+
+## Inputs and scope
+
+* Hashes use deterministic inputs. The default loads the repository's
+  `srel/` files when present. Set `SPLIFF_SREL_DIR` to require a specific
+  set. Weighted SHA-256 and BLAKE3 use 20,562 and 16,090 wires per row,
+  respectively, packing three and four rows per column. The Rust builder
+  also supports variable BLAKE3 lengths, counters and flags. A
+  Keccak-f permutation occupies 24 rows. The public digest occurs on the
+  last round. In a batch the Hotwire clock equals 24 times the permutation
+  number plus the round. The same statement is used for FastBool.
+* `lamport-blake3` generates fresh one-time keys for two byte messages
+  by default. Each row has two public 256-bit hashes and one public
+  message bit. The matrix requires the BLAKE3 digest of a private 32-byte
+  preimage to equal the key selected by that bit. Each byte uses eight
+  independent key pairs. Save all three files to verify the same batch
+  again. Regenerating the batch changes its public keys.
+* Each tree record contains 32 public key bytes, 32 message bytes and a
+  7,856-byte SLH-DSA or 2,404-byte leanXMSS signature. Fixed segment
+  capacities include inactive compression slots. The full batches have
+  one compression stream and a separate public root table. The frontend
+  checks every root and the leanXMSS codeword before returning a witness.
+  Private compression schedules compute the output directly. The leanXMSS
+  BLAKE3 schedule reuses 128 output planes for temporary lanes, leaving
+  room for variable lengths and flags at 16,090 wires. The Solana variant
+  uses 16,218 wires including a variable 64-bit counter.
+* ML-DSA-44 accepts a concatenation of 1,312-byte public keys, 32-byte
+  messages and 2,420-byte signatures, interleaved per record. Without a file
+  it signs deterministic benchmark messages using a public test seed.
+  Public key and message preprocessing are outside the SHAKE256 traces.
+  SampleInBall normally consumes one permutation and can request more.
+  The challenge hash takes seven. The 1,024-signature benchmark uses
+  12,956 wires per round, packing five rows per column. Each 167-wire
+  coefficient row checks a two-limb integer reduction, canonical residue
+  and the strict z interval. The frontend checks the challenge. Cross-table
+  bindings to all hash inputs and products remain incomplete.
+* The [six RV64IM guests](guest/README.md) link at 0x10000. The compiled
+  rollup authenticates two accounts and executes two payments per block.
+  One proof covers all blocks, including root and balance continuity.
+  Use `spliff rv64im rollup-chain --blocks 3 --statement chain.pub --out chain.receipt`
+  and `spliff rv64im verify-rollup 3 chain.pub chain.receipt`.
+  Fibonacci fuses each five-instruction loop into a checked addition
+  and register links. The four other trace benchmarks exercise register,
+  memory and byte lookup machinery with host-computed instruction results.
+* Solana reads `blocks/shreds-*.bin`, the epoch footer and the SBNK journal.
+  Each public FEC signature and root is checked against the scheduled
+  epoch-1117 identity. The relation links SHA-256 Merkle paths to the
+  signed roots, computes the Ed25519 SHA-512 challenge and checks 64
+  four-bit windows over both bases. It binds the footer bitmap to both
+  the four-fifths stake test and 644 G1 accumulator steps. The public
+  FastFinal vote, compressed G2 signature and aggregate key feed the
+  BLS12-381 POP check with XMD, the G2 map, two Miller inputs and final
+  exponentiation. Arithmetic uses shared radix-65536 tables and fixed
+  Hotwire copies. Regenerate old statements and verification keys.
+  Slot 482653434 carries 445 votes for 482653432. Slot 482658242 uses
+  its successor's 426 votes for the opened block id. These relations
+  assume the supplied epoch registry, leader schedule and marker layouts.
+  They cover the two captures and do not establish full sBPF replay.
+  To check every linked signature row and the mutation cases, run
+  `cargo test --release -p spliff-apps --lib solana_slot::crypto -- --include-ignored`
+  with `SOLCAP_DIR` set.
+
+## Solana VM
+
+Run a single-frame transfer or supply raw little-endian sBPF text. The
+bundled guests implement direct owner-authorized SPL Token transfers
+between two initialized non-native accounts, or the lamport transfer
+operation of the native System Program. They are small v3 programs
+written for this frontend. They assume signer privileges at entry.
+The scope excludes ELF loading, CPI, syscalls, fees, and the deployed
+Token program's other instruction paths.
+
+```sh
+spliff solana-vm --srel transfer.srel --statement transfer.pub --out transfer.proof
+spliff verify transfer.srel transfer.pub transfer.proof
+spliff contract sbpf-spl-transfer --replay transfer.proof
+spliff solana-vm system-transfer
+spliff solana-vm arithmetic
+spliff solana-vm text-v3 --input program.bin --rows 4096
+```
+
+Raw text starts at slot zero. Register r1 points to the empty input region.
+The initial r10 is at the end of the first frame in v3 and the end of
+the stack in v2. Register r0 on exit is public.
+The instruction bound defaults to 65,536. The supported subset includes
+64-bit arithmetic, comparisons, bitwise operations, shifts, endian
+conversion and 1/2/4/8-byte memory operations including unaligned
+accesses. Use `text-v2` for PQR signed division and remainder. In v3
+the same instruction class denotes 32-bit branches. Unsupported opcodes,
+invalid branch targets, division traps and incomplete runs fail closed.
+
+The key specializes the opcode schedule, byte shifts, effective addresses
+and account identities. Use an expected key and statement. Each register
+or aligned RAM word has two exact 32-bit Twist lanes sharing an address.
+The public transfer statement includes r0, source before and after,
+destination before and after, amount, 32 pairs of pre/post lattice
+blocks, parent, signature count, PoH and bank hash. Images use little-endian
+lamports followed by data, executable byte, owner and key. A zero balance
+removes the image. The receipt binds RAM to both halves of every BLAKE3
+XOF block, all 1,024 modular differences and the final two SHA-256 hashes.
+
+To prove a selected net change from a capture, use zero-based SBNK
+record indices. The JSON file supplies `source`, `destination`, `amount`
+and optionally `program` as an array of v3 instruction bytes.
+
+```sh
+pair=crates/spliff-apps/fixtures/solana/spl-482658242.json
+spliff solana-vm 482658242 --input "$SOLCAP_DIR" --full-trace "$pair"
+spliff solana 482658242 --input "$SOLCAP_DIR" --full-trace "$pair" --sample
+cargo test --release -p spliff-apps --lib solana_slot::sbpf_vm -- --include-ignored
+cargo test --release -p spliff-apps --test sbpf_interop sbpf_vm
+```
+
+The first command checks the journal, folds the other records into a
+fixed starting lattice and proves the selected execution ending at the
+footer bank hash. The second samples the combined slot relation, where
+the selected entries also connect to the journal and signed footer.
+Matching a pair of net changes does not identify the historical
+transaction or prove the instruction stream of the whole slot.
+The mainnet test expects both captures. Omit `--include-ignored` to
+exercise the local fixtures only. For a separate codec and schedule
+check, run `lake env lean --run CheckSrel.lean ../transfer.srel`
+in the Lean project after building `Spliff.Srel.Codec`.
+
+## Osaka
+
+Set `ETHCAP_DIR` to the recordings' `mainnet` directory or a numbered child
+containing `block.json`, `codes.bin`, `pre.nodes` and `post.nodes`.
+The short records under `apps/evm-block/inputs` supply state roots, block
+hash and gas. The 96-byte `.pub` supplies the configuration digest, parent
+block hash and block hash. Run both fixtures with
+
+```sh
+CAPTURES="$ETHCAP_DIR" cargo test -p spliff-apps --release osaka_evm::tests::mainnet -- --ignored
+```
+
+The Rust frontend replays Osaka transactions and system calls with REVM,
+checks logs, receipts, withdrawals and gas, then rebuilds the post-state
+root using unchanged trie siblings and the resulting account and slot writes.
+Its 19 streams include static opcode and byte-pair Shout ports, eight
+signed 33-bit Twist increments per 256-bit block, and an exact Hotwire
+schedule. Weighted equations check gas and 32-bit ALU limbs. Each
+multiplication digit uses nine five-bit carries between 30-bit limbs.
+The SHA precompile uses the private weighted compression. Sponge
+absorption interleaves with three eight-round Keccak rows.
+The old emitted descriptors enter the configuration digest. No sorted
+read/write table or LogUp bus is generated.
+
+Replay checks more than the local matrices. In particular the public trie
+records, the opcode gas equations, the virtual operand register and the
+KZG decompression product leave execution and pairing checks in the host.
+Some arithmetic inputs still appear as local hints. A successful sample
+does not establish the whole block transition cryptographically.
+
+## Qwen4
+
+### Bundled packet
+
+`spliff zkml qwen4-35b-a3b` uses the 48 prompt and 16 generated token
+IDs in the repository when `--input` is omitted. `qwen4-packet`,
+`attention-gram` and `transformer-attention-gram` select this same
+workload. Choose a prefix of 16 through 64 tokens with `--rows`.
+
+The packet contains no trained weights. The proof covers an integer
+linear attention head for the supplied IDs. It makes no claim that the
+checkpoint generated the tokens. Token IDs, positions and the public model
+descriptor determine four-dimensional columns X. The first four signed
+Hadamard columns ensure full row rank. The relation fixes the fold coefficients
+and the synthetic signed 4-bit expert weights derived from the catalog.
+
+For private sign matrix A and public Hadamard matrix B, queries are AX
+and keys are BX. Store all pairwise scores in factored form Xᵀ H X.
+Folding by Xᵀ gives M = XXᵀ and the 16 integer equations
+(AM)ᵀ(BM) = Mᵀ H M. Since M is invertible, these enforce H = AᵀB.
+The last query mixes the values from the whole prefix. Its quantized
+byte privately selects one of 256 experts. Single-digit Shout reads
+lower to one-hot sums and integer linear equations. The inverse RMS
+lookup composes into the router column. The expert residual feeds a
+256-entry SiLU lookup with one public signed output byte. No softmax or
+full-model transitions are included.
+
+`attention_with_query` takes the 16 private sign bits. The CLI uses
+reproducible fixture bits, so its route is reproducible as well. Use the
+trusted relation for the intended prefix and the expected statement.
+
+### External checkpoint
+
+`spliff zkml qwen4-35b-a3b --input "$Q4_DIR"` selects the routed trace.
+A missing or malformed capture is an error.
+
+`Q4_DIR` needs the recorded `trace/projections` (or `projections`) and
+`weights/layers.{0..39}.mlp.experts.{gate_up_proj,down_proj}` from
+`apps/sglang-tpu-prove`. The repository packet provides the Q4TEXT02 public
+model root, 48 prompt IDs and 16 generated IDs. The private projections
+and tensors must correspond to this request.
+
+Use `--rows 16` through `--rows 64` to select a prefix of the recorded
+positions. The default processes all 64 with structural zero skipping.
+Each of the 40 layers has eight 256-bit one-hot selectors per token.
+Integer port equations enforce distinct IDs and select all 32 bytes
+of each native `Q4PM60K1` expert leaf. SiLU, inverse RMS and exponential
+tables use the same single-chunk construction. None adds a Shout
+sumcheck. Only the selected slots generate signed W4 by offset-binary
+A8 dot products with INT32 results. That removes 96.875% of the expert
+dot rows relative to evaluating all experts. At 64 tokens the 125,829,120
+remaining rows span four signed folds with global Hotwire cycle numbers.
+
+`zkml_and_contracts::qwen_with_router(root, tokens, kernel, privacy)`
+accepts two router modes. The default `RouterPrivacy::PrivateMlweOneHot`
+puts a digest of MLWE-blinded B4 images in the public statement. For
+repeatable private replay, provide a fresh secret 32-byte random
+`Q4_DIR/router.seed` for the run and retain it with the private trace.
+Without that file each construction uses new OS randomness. The
+`RouterPrivacy::PublicSchedule` ablation instead binds eight public ID
+bytes per token per layer.
+
+Supply the private native setup's `Q4INDEX1` file as `Q4_DIR/index` to
+authenticate active W4 pages against the pinned expert leaves. The
+statement records whether this check ran. Use `qwen_with_catalog` with
+the catalog bytes to require authentication. Legacy traces without the
+index only check arithmetic and leaf selection. Private replay checks
+stable top-eight ordering, the randomized images and the mapping from
+IDs to matrix reads. The replay host can see file offsets and timings.
+The relation does not certify FP32 transitions, greedy choices or a
+standalone proof of inference from the Q4TEXT02 root.
+
+The default suite checks the 40-layer synthetic layout, CPU folds and
+faults in the integer ports. To also construct a PM60 receipt for the
+small router and activation fixture and verify it against CPU replay, run
+
+```sh
+cargo test -p spliff-apps --lib private_router_receipt -- --ignored
+```
+
+## Contracts
+
+`--rows` counts independent instances of the following workloads.
+
+* `shielded-transfer` proves a private split into payment and change.
+  The input, payment and change each have a 12-bit unsigned value and
+  a fresh 96-bit blinding vector. Each commitment is the two-word image
+  A [blinding || value bits] modulo 2³². An independent matrix maps the
+  spent blinding to its nullifier. The four images are public. The
+  relation checks the remainders with private quotients and separately
+  checks input = payment + change over the integers. The frontend
+  rejects duplicate nullifiers within a batch. A ledger must authenticate
+  inputs and track spent nullifiers. The 64-bit images are demonstration
+  parameters only. Use `shielded_transfers` with your own test openings
+  or save the random CLI statement alongside the proof.
+* `semvm` batches WETH9 and SPL balance conservation with public amounts
+  and checked arithmetic. Use `weth9` or `spl` for one asset. The Rust
+  `transfers` entrypoint accepts caller-supplied distinct-account records.
+* `certified-opt` combines `auction` (64 orders) and `flow` (16 nodes and
+  32 arcs). Each checks capacities, balance and complementary slackness.
+* `homomorphic-delegation` runs the 2-of-3 example. Use
+  `threshold_delegation(instances, Threshold::new(t, n)?)` for other
+  committees. Each public 16-hop example checks degree bounds by forward
+  differences, addition and both worker images. The single-row format
+  uses F257 through 256 workers and F65537 for larger rosters, subject
+  to SREL row and term limits.
+* `heterogeneous-dag` uses the seven original wide-profile Lean cones. The
+  frontend routes public outputs to the next inputs in topological order.
+  Check the expected public statement, including both ends of every edge.
+
+Use `spliff verify` with a trusted relation, statement and standalone proof.
+Legacy replay-bound receipts require the original workload and `--replay`. Check
+[the verifier modes](../spliff-verify/README.md) before using a receipt.
+Explicit linked receipts can disclose witness values.
+
+### PM60 custody and aggregate privacy
+
+`DelegationKey::deal` independently Shamir-shares every PM60 witness and
+mask coefficient. `Custody::audit` checks the interpolated result and
+each supplied commitment and projection against the dealer's assigned
+opening, including errors that cancel. Authenticate roster positions
+before attributing a failed equation to a person. Invalid committees
+return an error without accusations.
+
+`DelegationKey::aggregate_setup` sizes a separate one-row additive
+experiment. Use fresh `masked_binary` inputs and publish only the
+commitments and the two integer totals from `open_aggregate`. Check them
+with `verify_aggregate`. The guarantee assumes uniform setup and a
+static passive coalition leaving at least two honest parties. Individual
+projections and Shamir evaluations fall outside this experiment.
+
+`m_mask(d, n, t, 128)` returns a width per participant per prime.
+[Zhao, Theorem 1.3](https://eprint.iacr.org/2026/3579) gives the exact
+minimum of 15 for degree 1024, one binary message, one row, up to 1024
+participants and primes 12289 or 12251. The second-moment baselines are
+23 and 17 respectively. For SPLIFF's degree-256 B4 and degree-64 PM60,
+the code uses the full key ranks from `spliff-core` and reports sufficient
+finite bounds with `proved_minimum = false`. B4 requires independent
+masks in its two limbs.
+Use `MaskRing::width` to specify another row count.

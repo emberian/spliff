@@ -1,0 +1,33 @@
+# SPLIFF v0.3 acceptance bounds. Change only via
+#   spliff ratchet update --tighten-only results.json
+# A result contains the measured subset of these keys, with max/min optional.
+# The limits are targets. A tighter target does not claim a measured record.
+
+# Serialized receipts, including framing.
+single_table_max_bytes = 43008
+multi_table_vm_max_bytes = 53248
+
+# Warm one-core verification (median), key preparation excluded.
+# Historical PM60 measurements in d7ce075, prover/pm60-zero-bridge/wasm-verify.json.
+native_single_table_max_ms = 0.287
+native_multi_table_max_ms = 1.013
+wasm_simd128_single_table_max_ms = 1.26
+wasm_binary_max_bytes = 49152
+
+# DRAM bytes moved / packed witness bytes, and peak resident memory.
+max_dram_reread_ratio = 2.5
+streaming_prover_max_rss_mib = 96.0
+osaka_evm_prover_max_rss_mib = 512.0
+
+# 28c3bf6, prover/cuda-tensorcore/rtx3080.csv, K=1024 spliff total medians
+# for 65536 rows were 53.3738, 38.0994 and 42.3803 ms respectively.
+rtx3080_sha256_64k_max_ms = 48.0
+rtx3080_simon128_64k_max_ms = 36.0
+rtx3080_blake3_64k_max_ms = 39.0
+rtx3080_rv64im_fib_min_mhz = 50.0
+rtx3080_rv64im_mul50_min_mhz = 28.0
+rtx3080_slh_dsa_64_max_ms = 450.0
+rtx3080_leanxmss_1408_max_ms = 500.0
+rx6750xt_sha256_64k_max_ms = 95.0
+zen5_cpu_sha256_64k_max_ms = 500.0
+m2max_metal_amx_sha256_64k_max_ms = 160.0

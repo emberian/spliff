@@ -1,0 +1,86 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "trace.glsl"
+layout(local_size_x=32) in;
+layout(std430,binding=0) coherent buffer Arena { uint a[]; };
+shared uint win[4096];
+
+uint maj(uint x,uint y,uint z) { return (x&y)^((x^y)&z); }
+
+uint hint(uint i,uint word,uint row,uint stride) {
+    uint off=p.hints+gl_WorkGroupID.y*p.hintWords+i*stride*p.pack;
+    if(p.pack==1) return a[off+word];
+    uint bits=0;
+    for(uint j=0;j<32;j++) {
+        uint t=row+j*p.pack;
+        bits|=((a[off+t/32]>>(t%32))&1)<<j;
+    }
+    return bits;
+}
+
+// One workgroup handles one 32-instance plane. Instructions only access
+// operand values in LDS. SSBO transfers are inputs and window boundaries.
+void main() {
+    uint lane=gl_LocalInvocationID.x, word=gl_WorkGroupID.x;
+    uint stride=p.columns/32, slot=word/stride, group=word%stride;
+    uint row=group*32*p.pack+slot, panel=gl_WorkGroupID.y;
+    uint remaining=p.count-panel*p.pack*p.columns;
+    uint valid=min(32u,(remaining-min(row,remaining)+p.pack-1)/p.pack);
+    uint live=valid==0 ? 0 : 0xffffffffu>>(32-valid);
+    uint base=p.planes+(panel*p.wires+slot*p.width)*stride+group;
+    if(lane<2) {
+        win[lane]=lane==0 ? 0 : live;
+        a[base+lane*stride]=win[lane];
+    }
+    uint pc=p.code;
+    while(pc<p.code+p.steps) {
+        uint loads=a[pc], levels=a[pc+1], stores=a[pc+2];
+        pc+=3;
+        for(uint i=lane;i<loads;i+=32) {
+            uint addr=a[pc+i];
+            win[addr&4095]=a[base+(addr>>12)*stride];
+        }
+        pc+=loads;
+        barrier();
+        for(uint level=0;level<levels;level++) {
+            uint n=a[pc], adds=a[pc+1];
+            pc+=2;
+            for(uint i=lane;i<n;i+=32) {
+                uint head=a[pc+2*i], args=a[pc+2*i+1];
+                uint op=(head>>12)&15, dst=head&4095;
+                uint outLo;
+                if(op==0) outLo=hint(args,word,row,stride)&live;
+                else {
+                    uint x=win[head>>16], y=win[args&4095], z=win[args>>12];
+                    if(op==1) outLo=x&y;
+                    else if(op==2) outLo=x^y;
+                    else if(op==3) outLo=x^live;
+                    else if(op==4) outLo=maj(x,y,z);
+                    else {
+                        uint off=pc+2*n+3*i;
+                        uint hi=a[off];
+                        if(op==5) {
+                            uint pair=a[off+1], last=a[off+2];
+                            uint b=win[pair&4095], c=win[pair>>12];
+                            uint d=win[last&4095], e=win[last>>12];
+                            uint l=maj(x,y,z), m=maj(b,c,d), h=maj(x^y^z,b^c^d,e);
+                            x=l; y=m; z=h;
+                        }
+                        outLo=x^y^z;
+                        win[hi]=maj(x,y,z);
+                    }
+                }
+                win[dst]=outLo;
+            }
+            pc+=2*n+3*adds;
+            barrier();
+        }
+        for(uint i=lane;i<stores;i+=32) {
+            uint addr=a[pc+i];
+            a[base+(addr>>12)*stride]=win[addr&4095];
+        }
+        pc+=stores;
+        memoryBarrierBuffer();
+        barrier();
+    }
+}

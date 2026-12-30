@@ -1,0 +1,266 @@
+# Standalone proving and verification
+
+The [committed W4A8 Transformer](zkml_authentic_transformer.md) runs causal
+attention and two routed experts per token. Its [CSV](zkml_authentic_transformer.csv)
+includes 16- and 64-token proofs and single-core native and Wasm verification.
+
+The [RV64IM comparison](rv64im_v03.csv) covers five instruction traces
+and a [compiled BLAKE3 rollup](../../crates/spliff-apps/guest/README.md).
+Each row records one CPU proof and the median of three standalone
+one-core verifications. At 1,024 blocks, K=128 gave 5.22 effective MHz
+and a 176,900-byte proof. K=1024 reduced peak RSS from 838 to 708 MiB
+and gave 4.48 effective MHz and a 230,285-byte proof. The [driver](rv64im_v03.py)
+checks the panel counts in the serialized receipt.
+
+The [co-SPLIFF experiment](co_spliff.md) has its own [CSV](co_spliff.csv)
+and timing conventions. Its direct rows produce standalone receipts. Its
+separate hash traces and Gram folds measure communication without a receipt.
+
+The [workloads](workloads_e2e.csv), [paired SHA-256 trials](all_silicon_coexecution.csv)
+and [verifier profiles](verifier_profiles.csv) use the v0.3.0 workspace
+exported on 2026-12-30 at 12:15 EST with the bundled SREL files. These
+measurements predate the resident device implementation. They require
+SPLF60 v2 with
+`needs_replay() == false` and acceptance by an unbound verification key
+reconstructed from the serialized relation.
+
+The [standalone SHA and mainnet runs](l1_blocks_and_gpu_folded.csv)
+use the later resident CUDA implementation. Their [measurement notes](l1_blocks_and_gpu_folded.md)
+describe the one-core verifier and the scope of the application statements.
+
+## Compact PCS schedule
+
+[Paired CPU measurements](pcs_compact_leaf.csv) compare the original and
+compact schedules in one v0.3.0 snapshot with 1,024 tensor projection rows,
+a rank-12 inner key and the same terminal parameters. The relation and
+statement bytes match within every pair. All 11 workloads use standalone
+tag 4. Each signature workload uses one signature. RV64IM runs the SHA-256
+guest. The delegation workload uses a 16-of-24 committee.
+
+The final 472-ring leaf has 256 witness rings, 192 commitment digit rings
+and 24 low root rings. The terminal appends another 24 low root rings and
+folds two columns into **one** response. For SHA-256 at 65,536 rows the
+original receipt has 176,412 bytes, of which 70,504 are the response
+including the lift and hints. The remaining 105,908 bytes alone exceed
+75 KiB.
+
+A one-block fold of 480 rings would keep a 512-ring witness, 48 commitment
+digits, 16 alignment rings and 24 low root rings, for 600 rings total.
+Two or more blocks require at least 96 commitment digits before counting
+the witness. The cutoff remains 480. The compact schedule instead changes
+the preceding steps from `1592 → 1080 → 920 → 472` to
+`1592 → 1024 → 472`. With five to seven live blocks, one unused block
+index across the 48 commitment planes holds both 24-ring low parts.
+The tree check still treats those positions as zero. Narrow tables also
+pack adjacent panels into unused stage-one key columns. A nonzero joint
+stage-one digest selects the new transcript. Zero digests select the prior
+schedule with the same tensor parameters.
+
+Measurements used Linux x86-64, an AMD EPYC Milan CPU and rustc 1.99.1
+in release mode. Proving times are individual runs with eight Rayon
+threads on a shared machine. They include proof serialization. The compact
+prover uses AVX2 for short integer fold products and reduces the partial
+evaluations once per output limb. [Native verification](native.rs) ran
+with one thread pinned to a single logical CPU, 20 warm-ups and 200 timed
+calls per receipt. Times in the CSV are medians in milliseconds. Key
+construction and fixture I/O are excluded. Response sampling can change
+the exact byte count across runs.
+
+Both schedules passed native and SIMD128 Wasm checks for the original
+receipt, 25 single-bit mutations and a changed statement per workload.
+The full `wasm` ABI consumes the serialized relation. The separate
+`wasm-folded` ABI requires an independent replay binding.
+
+## SHA-256 at 65,536 rows
+
+On three isolated Zen 5 cores pinned at 4,000 MHz, the complete proof
+took about 154 seconds in each configuration. The separate
+[dynamic scheduler comparison](../composite/sha64k-replay-v2.csv)
+produced much smaller replay-bound openings. Its timing cannot predict
+the cost of a standalone proof.
+
+| Requested engines | Median prove ms | Median proof bytes | Median verify ms | CPU / Vulkan / NPU trace panels |
+| --- | ---: | ---: | ---: | ---: |
+| CPU | 153,842.325 | 176,376 | 16.882 | 171 / 0 / 0 |
+| CPU + Vulkan | 153,916.738 | 176,384 | 16.889 | 22 / 149 / 0 |
+| CPU + Vulkan + XDNA 2 | 154,092.137 | 176,371 | 16.889 | 11 / 160 / 0 |
+
+Each column is an independent median. Four rounds finished before a
+timeout. The fifth comes from a separately warmed run, using the round
+with the same engine order as the interrupted one. The original run
+and round identifiers appear in `run` and `run_trial`. Zen 5 used
+CPUs 1–3 with the three Rayon workers spread across those cores and the
+SMT siblings idle. Busy-frequency samples were 4,000 MHz throughout.
+Other cores shared memory bandwidth and the package power budget.
+
+For Linux, `load1` is the one-minute load immediately before proving.
+This includes preceding proofs. Where available, `cpu_busy_before_pct`
+measures whole-host CPU activity in the preceding three seconds and
+`background_cpu_pct` estimates activity outside the benchmark during
+the run from CPU tick deltas. Blanks mean unavailable or too short to
+sample. On the i9 we require less than 5% prior CPU use for workloads,
+and at most 5% mean background CPU activity when sampled. Both members
+of an i9 pair must meet the background cutoff. A selected engine list
+does not imply every device ran a kernel.
+
+## What the clocks cover
+
+* **Total prove** starts immediately before `try_prove_relation_with_profile`
+  and stops when it returns serialized proof bytes. It includes the prover's
+  key construction, trace production, commitments, sumchecks and opening.
+  Device initialization, application input construction, independent key
+  preparation, verification and file I/O are outside this interval.
+* **Stage 1** runs from the start of packed witness construction through
+  absorption of the combined commitment `folded/u-0`, just before the Gram
+  sumcheck. Direct proofs have no such interval. The trace panel counts
+  are per engine at the physical packing width. For SHA-256, 20,562 wires
+  pack three rows per column, 128 columns per trace panel, or 171 panels
+  for 65,536 rows. The shared proof layout itself uses 512 groups of 128
+  rows. The two counts answer different questions.
+* **Standalone verification** in the proving tables is the median of five
+  successful warm calls to `vk.verify(&stmt, &proof)` on the proving host.
+  Each process first accepts the proof and rejects a changed statement.
+  These timings use the host's proving thread budget. For one-core timings
+  use [verifier_profiles.csv](verifier_profiles.csv).
+* **Peak RSS** is the process high-water mark through return from proving,
+  including input construction, resident keys, libraries and device runtime.
+  Each workload starts a fresh process. Linux reads VmHWM and Windows reads
+  PeakWorkingSetSize. Device-local memory and child processes are excluded.
+
+The earlier snapshot uses `trace_table` for accelerator work. The CPU runs
+the remainder of the shared proof. A direct proof bypasses the selected
+device. A failed accelerated trace can fall back to the host, so the driver
+flags fallback and discards its proposed panel counts. The separate
+`prove_table_fused` scheduler uses a different transcript and opening.
+Only that scheduler implements XDNA 2 panel work in this snapshot. Device
+initialization alone earns zero completed panels.
+
+## Build the drivers
+
+Use an exported source tree with no Git metadata. Run from its root with
+Cargo.lock, crates, srel, apps/solana-slot/epoch-1117.bin,
+apps/evm-block/inputs, apps/evm-block/proofs/*.pub, benchmarks and
+scripts/bench_wasm_verify.mjs present. The preparation script adds two
+examples and timing probes to this scratch tree. Run it once per fresh
+export. Leave SPLIFF_SREL_DIR unset.
+
+```sh
+python3 -B benchmarks/e2e/prepare.py
+cargo build --locked --release -j6 -p spliff-cli --example native --example e2e --example composite
+CARGO_PROFILE_RELEASE_LTO=fat \
+RUSTFLAGS="-C target-feature=+simd128 -C opt-level=3 -C lto=fat -C codegen-units=1 -C embed-bitcode=yes -C strip=symbols" \
+cargo rustc -p spliff-verify --locked --no-default-features --features wasm \
+  --release --target wasm32-unknown-unknown --lib --crate-type=cdylib
+```
+
+Linux uses the release profile, RADV and glslc. The x86 builds used rustc
+1.100.0-nightly on the i9 and 1.98.0-nightly on Zen 5. On Windows, use the
+native MSVC toolchain, Rust 1.100.0 and CUDA 13.1. Compile
+`crates/spliff-cuda/kernels/ampere.cu` with
+`nvcc.exe -allow-unsupported-compiler --ptx -arch=sm_86 -O3`, set
+`SPLIFF_CUDA_PTX` to the PTX file, set `SPLIFF_DISABLE_VULKAN=1`, and use
+`RUSTFLAGS=-C target-cpu=native`, `CARGO_PROFILE_RELEASE_LTO=off` and
+`CARGO_PROFILE_RELEASE_CODEGEN_UNITS=8`. The M2 Max ran just the verification
+drivers, with the native one linked to existing release libraries.
+
+## One-core verifier matrix
+
+Generate fixtures once on a prover and copy the same six directories and
+Wasm module to the verification machines. The AND relation is the 44-row
+terminal profile test. The adder uses 19 tables of 40 rows each from the
+standalone two-column test. Qwen4 is the bundled 64-token integer attention
+and private-router MoE packet. Each new generation uses fresh prover
+randomness. Proof sizes and hashes can vary.
+
+```sh
+mkdir fixtures
+export RAYON_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1
+for c in 'compact 44' 'zero 44' 'stat72 44' 'qwen4 64' 'shielded 1' 'adder19 40'
+do
+  FIXTURES=fixtures target/release/examples/e2e $c 1 cpu
+done
+cp target/wasm32-unknown-unknown/release/spliff_verify.wasm .
+set -- fixtures/compact fixtures/zero fixtures/stat72 fixtures/qwen4 fixtures/shielded fixtures/adder19
+target/release/examples/native "$@"
+node --single-threaded benchmarks/e2e/wasm.mjs spliff_verify.wasm "$@"
+```
+
+Zen 5 used CPU 2 at a measured 4,000 MHz with its SMT sibling idle.
+The i9 used `taskset -c 0`. macOS used `taskpolicy -t 0 -l 0` with one
+verification thread. Physical P-core placement and exclusive access on
+the M2 Max were unconfirmed. The one-minute load is recorded at startup.
+
+All cases check the original proof, 25 evenly spaced single-bit mutations
+and a changed statement before 20 warm-ups and 200 timed verifications.
+Median averages sorted samples 100 and 101. P95 is sorted sample 190.
+Wasm uses the full `wasm` library ABI, unshared memory, resident inputs
+and zero imports. The SIMD module has SHA-256
+`a03f2df96feb388a7996b9eb95a41b15837031e1ef57651d9929e60dc9f980fc`.
+Its 344,620 bytes exceed the 49,152-byte size target.
+
+## Proving commands
+
+`e2e CASE N ROUNDS ENGINE...` prints one JSON object per proof. With five
+rounds it discards round zero from analysis and rotates starting order by
+one each round. With one round it runs a single proof. Use one process per
+workload. The Linux examples below assume exclusive access to the devices.
+Set `SPLIFF_XDNA2_PYTHON` to a Python interpreter with NumPy, IRON and HRX
+for the three-device configuration.
+
+```sh
+b=target/release/examples/e2e
+RAYON_NUM_THREADS=22 "$b" sha256 65536 5 vulkan cpu+vulkan
+RAYON_NUM_THREADS=3 "$b" sha256 65536 5 cpu cpu+vulkan cpu+vulkan+xdna2
+RAYON_NUM_THREADS=16 "$b" sha256 65536 5 cuda cpu+cuda
+for c in 'qwen4 64' 'shielded 1' 'delegation 1' 'adder19 40' 'fibonacci 34'
+do
+  "$b" $c 1 cpu
+done
+for h in sha256 blake3
+do
+  for n in 16384 65536; do "$b" "$h" "$n" 1 "$ENGINE"; done
+done
+for guest in rv_sha256 mul_chain50
+do
+  for n in 1024 7000 65536; do "$b" "$guest" "$n" 1 "$ENGINE"; done
+done
+for sig in ml-dsa-44 leanxmss-blake3 slh-dsa-64
+do
+  "$b" "$sig" 1 1 "$ENGINE"
+done
+```
+
+The delegation case uses one 16-of-24 committee. The Fibonacci guest runs
+34 retirements. Signature cases measure one signature each, including all
+compression or arithmetic rows. ML-DSA-44 uses the built-in deterministic
+benchmark input. Supply the public binary batches described by
+[the applications guide](../../crates/spliff-apps/README.md) under `batch/`.
+The full input files used here have the following SHA-256 digests.
+
+| Batch | SHA-256 |
+| --- | --- |
+| leanxmss-blake3.batch | `ba4ba3973dc28680447f31176c01629f37097391fe6479c53b4b2106ea0f3915` |
+| slh-dsa-64.batch | `ff2a6020f5b9e7bcbcc082aef1473c51240ed1f79f3fb8e2e823c4cd6e2e5889` |
+
+For a separate CUDA trace-width experiment, create an empty file named
+`cuda-trace-1024` in the **fresh export** before running `prepare.py`.
+Use only the single `cuda` engine there. The optional patch dispatches
+1,024-column physical trace panels, skips scratch space for unused
+virtual rows, and rejects host fallback. The shared standalone protocol
+still caps its own K at 128. The CUDA compact K=1,024 microbenchmark
+produces a folded table without a standalone receipt.
+
+## Ratchet scope
+
+`python3 -B benchmarks/e2e/check.py` computes the three direct-profile
+latency bounds from the slowest platform and case medians, rounded up
+to whole microseconds. Check this measured subset with
+`spliff ratchet check benchmarks/e2e/verifier_limits.json`.
+The verifier subset excludes proof sizes, binary size, folded-workload
+verification and proving throughput. Its pass does not certify those targets.
+
+
+Run `python3 -B benchmarks/e2e/check.py --complete` to check measurement
+fields and require the entire platform matrix, including five complete
+rounds per host and the CUDA trace-width suite. A missing run fails this
+coverage check independently of the verifier latency ratchet.

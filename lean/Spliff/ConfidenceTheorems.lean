@@ -1,0 +1,3654 @@
+import Spliff.DesignLaws
+import Spliff.InteractiveRewinding
+
+/-!
+# `Spliff.ConfidenceTheorems` — Closing the Remaining Confidence Gaps in Pure-Kernel Lean 4
+
+Mechanizes four substantive confidence theorems closing the gap between SPLIFF v0.3's
+ideal mathematical proofs and its deployed prover/verifier/wire formats, with zero `sorry`,
+zero `native_decide`, zero Mathlib, and strictly standard Lean axioms:
+
+1. **CLT-Free Discrete `Bin1` / Rademacher Anti-Concentration & `B4` Rank-Reduction Certificate**
+   (`rademacher_fourth_moment_exact`, `bin1_fourth_moment_exact`, `paley_zygmund_expect`,
+   `rademacher_paley_zygmund_row`, `bin1_paley_zygmund_row`, `binomial_chernoff_lower_tail`,
+   `discrete_secant_quad_mgf_bound`, `bin1_256_clt_free_lower_tail`,
+   `b4_wald_rank_reduction_sound`):
+   - Exact discrete 2nd and 4th moments over `{±1}^M` and `Bin1^M` (`{-1, 0, +1}` with weights
+     `1/4, 1/2, 1/4`), universal Paley–Zygmund (`Pr[⟨j, w⟩^2 ≥ θ 𝔼[⟨j, w⟩^2]] ≥ (1 - θ)^2 / 3`),
+     exact rational binomial Chernoff across `R` i.i.d. rows, and pure-rational discrete-secant
+     quadratic MGF sharpening (zero `Real`/`exp`/`log`).
+   - Proves for `R = 256` independent `Bin1` rows both `Pr[‖J w‖₂² < (1/128)‖w‖₂²] < 2^{-144}`
+     (Paley–Zygmund at `θ = 1/64`) and `Pr[‖J w‖₂² < ‖w‖₂²] < 2^{-140}` (discrete-secant MGF),
+     plus `(V1)` no-wrap over `ℤ` (`√M · 2β_c < q_{B4}/2`) and the tightened consistency radius
+     `β_s' = 37 β_c < β_u = 1016 β_c` certifying `B4` rank reduction (`7 → 4` at `K = 256`,
+     `8 → 5` at `K = 1024`).
+2. **Finite-Precision Q63 Discrete Sampler TV Transfer** (`sequential_kernel_tv_bound`,
+   `finite_precision_irs_tv_bound`):
+   - Proves L1 contraction of finite-support sub-Markov kernels, one-step kernel perturbation,
+     and `d`-step hybrid telescoping (`≤ ε_init + d · ε_step`), specializing to `d = 64` steps
+     of the Whiteout mod-4 iterative sampler (`64 · 2^{-55} = 2^{-49}`) composed with
+     `Spliff.ZK.whiteout_mod4_irs_zero_tv_simulation`.
+3. **Canonical `SPLF60` Framed Transcript & Proof Wire Injectivity** (`encodeOp_prefix_free`,
+   `framed_transcript_injective`):
+   - Models the exact `spliff-core/src/transcript.rs` length-delimited typed framing
+     `(tag : UInt8, le64(label.len), label, le64(payload.len), payload)` and domain-separated
+     keyed BLAKE3 headers (`BEGIN_DOMAIN`, `NONCE_DOMAIN`, `CASCADE_DOMAIN`), proving strict
+     prefix-freeness, sequence injectivity, and concrete cross-type non-collision.
+4. **Machine-Checked Concrete v0.3 Parameter-Budget Certificate** (`certified_v03_profiles_budget`):
+   - Certifies in-kernel that `CompactZk`, `ZeroAbortZk`, and `StatisticalLhlZk72` all
+     simultaneously satisfy Lyubashevsky–Seiler unit invertibility (`2 · 31 = 62 ≤ 63`),
+     `ℓ_2` operator-norm unit margin (`2 · 80 = 160 < 181`, `181^8 < P60`), `< P60 / 2`
+     no-wrap margins for 1-col and 2-col 2-fork extraction, `P60^3 > 2^{179}` 3-tie soundness,
+     and (for `StatisticalLhlZk72`) exact `13,608 ≥ 13,224` 255-slot union-bounded LHL entropy.
+-/
+
+namespace Spliff.ConfidenceTheorems
+
+open PositiveConeGram.Gates
+open PositiveConeGram.SchwartzZippel
+open PositiveConeGram.Extraction
+open Spliff.PaperProofs
+open Spliff.SingleRingZeroBridge
+open Spliff.UnifiedProtocol
+open Spliff.DesignLaws
+open Spliff.InteractiveRewinding
+open Lean.Grind
+
+set_option autoImplicit false
+set_option maxRecDepth 8192
+set_option maxHeartbeats 1200000
+
+/-! ## Shared Rational Helpers (Pure Kernel, Zero Mathlib) -/
+
+private theorem rat_lt_of_le_of_lt {a b c : Rat} (h1 : a ≤ b) (h2 : b < c) : a < c := by
+  grind only
+
+private theorem rat_lt_of_lt_of_le {a b c : Rat} (h1 : a < b) (h2 : b ≤ c) : a < c := by
+  grind only
+
+private theorem rat_lt_trans {a b c : Rat} (h1 : a < b) (h2 : b < c) : a < c := by
+  grind only
+
+def ratPow (x : Rat) : Nat → Rat
+  | 0 => 1
+  | n + 1 => x * ratPow x n
+
+private theorem ratPow_zero (x : Rat) : ratPow x 0 = 1 := rfl
+private theorem ratPow_succ (x : Rat) (n : Nat) : ratPow x (n + 1) = x * ratPow x n := rfl
+
+private theorem ratPow_add (x : Rat) (a b : Nat) :
+    ratPow x (a + b) = ratPow x a * ratPow x b := by
+  induction a with
+  | zero => simp [ratPow, Rat.one_mul]
+  | succ a ih =>
+    rw [Nat.succ_add, ratPow_succ, ratPow_succ, ih, Rat.mul_assoc]
+
+private theorem ratPow_mul (x : Rat) (a b : Nat) :
+    ratPow x (a * b) = ratPow (ratPow x a) b := by
+  induction b with
+  | zero => simp [ratPow]
+  | succ b ih =>
+    rw [Nat.mul_succ, ratPow_add, ih, ratPow_succ, Rat.mul_comm]
+
+private theorem ratPow_nonneg {x : Rat} (hx : 0 ≤ x) (n : Nat) : 0 ≤ ratPow x n := by
+  induction n with
+  | zero => simp only [ratPow]; grind only
+  | succ n ih => exact Rat.mul_nonneg hx ih
+
+private theorem ratPow_pos {x : Rat} (hx : 0 < x) (n : Nat) : 0 < ratPow x n := by
+  induction n with
+  | zero => simp only [ratPow]; grind only
+  | succ n ih => exact Rat.mul_pos hx ih
+
+private theorem ratPow_le_one {x : Rat} (hx0 : 0 ≤ x) (hx1 : x ≤ 1) (n : Nat) :
+    ratPow x n ≤ 1 := by
+  induction n with
+  | zero => exact Rat.le_refl
+  | succ n ih =>
+    rw [ratPow_succ]
+    have h1 := Rat.mul_le_mul_of_nonneg_left ih hx0
+    rw [Rat.mul_one] at h1
+    exact Rat.le_trans h1 hx1
+
+private theorem ratPow_mono_base {x y : Rat} (hx : 0 ≤ x) (hxy : x ≤ y) (n : Nat) :
+    ratPow x n ≤ ratPow y n := by
+  induction n with
+  | zero => exact Rat.le_refl
+  | succ n ih =>
+    rw [ratPow_succ, ratPow_succ]
+    have hy : 0 ≤ y := Rat.le_trans hx hxy
+    exact Rat.le_trans
+      (Rat.mul_le_mul_of_nonneg_left ih hx)
+      (Rat.mul_le_mul_of_nonneg_right hxy (ratPow_nonneg hy n))
+
+private theorem ratPow_strict_mono_base {x y : Rat} (hx : 0 ≤ x) (hxy : x < y)
+    {n : Nat} (hn : 1 ≤ n) : ratPow x n < ratPow y n := by
+  cases n with
+  | zero => omega
+  | succ n =>
+    induction n with
+    | zero =>
+      simp only [ratPow, Rat.mul_one]
+      exact hxy
+    | succ n ih =>
+      have hy : 0 < y := rat_lt_of_le_of_lt hx hxy
+      have hprev : ratPow x (n + 1) < ratPow y (n + 1) := ih (by omega)
+      rw [ratPow_succ, ratPow_succ]
+      have h1 : x * ratPow x (n + 1) ≤ x * ratPow y (n + 1) :=
+        Rat.mul_le_mul_of_nonneg_left (Rat.le_of_lt hprev) hx
+      have h2 : x * ratPow y (n + 1) < y * ratPow y (n + 1) := by
+        have hpos := ratPow_pos hy (n + 1)
+        have hdiff : 0 < (y - x) * ratPow y (n + 1) := Rat.mul_pos (by grind only) hpos
+        grind only
+      exact rat_lt_of_le_of_lt h1 h2
+
+private theorem ratPow_antitone_exp {x : Rat} (hx0 : 0 ≤ x) (hx1 : x ≤ 1) {a b : Nat}
+    (hab : a ≤ b) : ratPow x b ≤ ratPow x a := by
+  obtain ⟨k, rfl⟩ := Nat.exists_eq_add_of_le hab
+  rw [ratPow_add]
+  have h1 := Rat.mul_le_mul_of_nonneg_left (ratPow_le_one hx0 hx1 k) (ratPow_nonneg hx0 a)
+  simpa [Rat.mul_one] using h1
+
+private theorem ratPow_bernoulli {u : Rat} (hu : 0 ≤ u) (n : Nat) :
+    1 + (n : Rat) * u ≤ ratPow (1 + u) n := by
+  induction n with
+  | zero =>
+    simp only [ratPow_zero, Rat.natCast_ofNat, Rat.zero_mul, Rat.add_zero]
+    exact Rat.le_refl
+  | succ n ih =>
+    rw [ratPow_succ, Rat.natCast_add, Rat.natCast_ofNat]
+    have hpos : 0 ≤ 1 + u := by grind only
+    have hstep := Rat.mul_le_mul_of_nonneg_left ih hpos
+    have hsq : 0 ≤ (n : Rat) * (u * u) :=
+      Rat.mul_nonneg Rat.natCast_nonneg (Rat.mul_nonneg hu hu)
+    grind only
+
+private theorem ratPow_inv_cancel {x : Rat} (hx : x ≠ 0) (n : Nat) :
+    ratPow x n * ratPow (x⁻¹) n = 1 := by
+  induction n with
+  | zero => simp only [ratPow]; grind only
+  | succ n ih =>
+    rw [ratPow_succ, ratPow_succ]
+    calc
+      (x * ratPow x n) * (x⁻¹ * ratPow x⁻¹ n)
+        = (x * x⁻¹) * (ratPow x n * ratPow x⁻¹ n) := by grind only
+      _ = 1 * 1 := by rw [Rat.mul_inv_cancel _ hx, ih]
+      _ = 1 := Rat.one_mul 1
+
+private theorem ratPow_div_distrib {x y : Rat} (n : Nat) :
+    ratPow (x / y) n = ratPow x n / ratPow y n := by
+  induction n with
+  | zero => simp only [ratPow]; grind only
+  | succ n ih =>
+    rw [ratPow_succ, ratPow_succ, ratPow_succ, ih, Rat.div_def, Rat.div_def, Rat.div_def]
+    have hinv : (y * ratPow y n)⁻¹ = y⁻¹ * (ratPow y n)⁻¹ := by grind only
+    rw [hinv]
+    grind only
+
+private theorem ratPow_natCast (a n : Nat) :
+    ratPow (a : Rat) n = ((a ^ n : Nat) : Rat) := by
+  induction n with
+  | zero => rfl
+  | succ n ih =>
+    rw [ratPow_succ, ih, Nat.pow_succ, Rat.natCast_mul, Rat.mul_comm]
+
+private theorem rat_sq_nonneg (x : Rat) : 0 ≤ x * x := by
+  rcases Rat.nonneg_total x with h | h
+  · exact Rat.mul_nonneg h h
+  · simpa only [Rat.neg_mul, Rat.mul_neg, Rat.neg_neg] using Rat.mul_nonneg h h
+
+private theorem rat_abs_nonneg (x : Rat) : 0 ≤ x.abs := by
+  rcases (Rat.le_total : 0 ≤ x ∨ x ≤ 0) with h | h
+  · rw [Rat.abs_of_nonneg h]; exact h
+  · rw [Rat.abs_of_nonpos h]; grind only
+
+private theorem rat_abs_add_le (x y : Rat) : (x + y).abs ≤ x.abs + y.abs := by
+  rcases (Rat.le_total : 0 ≤ x ∨ x ≤ 0) with hx | hx <;>
+  rcases (Rat.le_total : 0 ≤ y ∨ y ≤ 0) with hy | hy <;>
+  rcases (Rat.le_total : 0 ≤ x + y ∨ x + y ≤ 0) with hxy | hxy
+  all_goals
+    try rw [Rat.abs_of_nonneg hx]
+    try rw [Rat.abs_of_nonpos hx]
+    try rw [Rat.abs_of_nonneg hy]
+    try rw [Rat.abs_of_nonpos hy]
+    try rw [Rat.abs_of_nonneg hxy]
+    try rw [Rat.abs_of_nonpos hxy]
+    grind only
+
+private theorem rat_abs_mul (x y : Rat) : (x * y).abs = x.abs * y.abs := by
+  rcases (Rat.le_total : 0 ≤ x ∨ x ≤ 0) with hx | hx <;>
+  rcases (Rat.le_total : 0 ≤ y ∨ y ≤ 0) with hy | hy
+  · have hxy := Rat.mul_nonneg hx hy
+    rw [Rat.abs_of_nonneg hxy, Rat.abs_of_nonneg hx, Rat.abs_of_nonneg hy]
+  · have hxy : x * y ≤ 0 := by
+      have := Rat.mul_nonneg hx (show 0 ≤ -y by grind only)
+      grind only
+    rw [Rat.abs_of_nonpos hxy, Rat.abs_of_nonneg hx, Rat.abs_of_nonpos hy]
+    grind only
+  · have hxy : x * y ≤ 0 := by
+      have := Rat.mul_nonneg (show 0 ≤ -x by grind only) hy
+      grind only
+    rw [Rat.abs_of_nonpos hxy, Rat.abs_of_nonpos hx, Rat.abs_of_nonneg hy]
+    grind only
+  · have hxy : 0 ≤ x * y := by
+      have := Rat.mul_nonneg (show 0 ≤ -x by grind only) (show 0 ≤ -y by grind only)
+      grind only
+    rw [Rat.abs_of_nonneg hxy, Rat.abs_of_nonpos hx, Rat.abs_of_nonpos hy]
+    grind only
+
+private theorem rat_abs_sub_le (a b c : Rat) : (a - c).abs ≤ (a - b).abs + (b - c).abs := by
+  have h : a - c = (a - b) + (b - c) := by grind only
+  rw [h]
+  exact rat_abs_add_le _ _
+
+private theorem int_cast_rat_add (a b : Int) : ((a + b : Int) : Rat) = (a : Rat) + (b : Rat) := by
+  grind only
+
+private theorem int_cast_rat_mul (a b : Int) : ((a * b : Int) : Rat) = (a : Rat) * (b : Rat) := by
+  grind only
+
+private theorem natAbs_sq_int (x : Int) : (((x.natAbs * x.natAbs : Nat) : Int)) = x * x := by
+  rw [Int.natCast_mul]
+  cases x with
+  | ofNat n => rfl
+  | negSucc n =>
+    simp only [Int.natAbs]
+    have h : Int.negSucc n = -((n + 1 : Nat) : Int) := rfl
+    rw [h]
+    grind only
+
+private theorem int_natAbs_sq_cast_rat (x : Int) :
+    (((x.natAbs * x.natAbs : Nat) : Rat)) = (x : Rat) * (x : Rat) := by
+  have hi : (((x.natAbs * x.natAbs : Nat) : Int)) = x * x := natAbs_sq_int x
+  have hr : ((((x.natAbs * x.natAbs : Nat) : Int) : Rat)) = ((x * x : Int) : Rat) :=
+    congrArg Int.cast hi
+  rw [int_cast_rat_mul] at hr
+  exact hr
+
+/-! ## Section 1: CLT-Free Discrete `Bin1` & Rademacher Anti-Concentration + `B4` Rank Reduction -/
+
+/-- Abstract linear, positive, normalized expectation functional over `Rat`. -/
+structure LinExpect (Ω : Type) where
+  E : (Ω → Rat) → Rat
+  const_one : E (fun _ => 1) = 1
+  add : ∀ f g, E (fun ω => f ω + g ω) = E f + E g
+  smul : ∀ c f, E (fun ω => c * f ω) = c * E f
+  mono : ∀ {f g}, (∀ ω, f ω ≤ g ω) → E f ≤ E g
+
+namespace LinExpect
+
+variable {Ω : Type} (μ : LinExpect Ω)
+
+theorem const (c : Rat) : μ.E (fun _ => c) = c := by
+  have h : (fun _ : Ω => c) = (fun _ => c * 1) := funext fun _ => (Rat.mul_one c).symm
+  rw [h, μ.smul, μ.const_one, Rat.mul_one]
+
+theorem nonneg {f : Ω → Rat} (hf : ∀ ω, 0 ≤ f ω) : 0 ≤ μ.E f := by
+  rw [← μ.const 0]
+  exact μ.mono hf
+
+theorem sub (f g : Ω → Rat) : μ.E (fun ω => f ω - g ω) = μ.E f - μ.E g := by
+  have h : (fun ω => f ω - g ω) = (fun ω => f ω + (-1) * g ω) := funext fun _ => by grind only
+  rw [h, μ.add, μ.smul]
+  grind only
+
+/-- Cauchy–Schwarz over any `LinExpect` in pure `Rat` arithmetic (zero square roots). -/
+theorem cauchy_schwarz (f g : Ω → Rat) :
+    μ.E (fun ω => f ω * g ω) * μ.E (fun ω => f ω * g ω) ≤
+      μ.E (fun ω => f ω * f ω) * μ.E (fun ω => g ω * g ω) := by
+  have hquad (t : Rat) :
+      0 ≤ μ.E (fun ω => f ω * f ω) - 2 * t * μ.E (fun ω => f ω * g ω) +
+          t * t * μ.E (fun ω => g ω * g ω) := by
+    have hnn : 0 ≤ μ.E (fun ω => (f ω - t * g ω) * (f ω - t * g ω)) :=
+      μ.nonneg fun ω => rat_sq_nonneg _
+    have hexp : (fun ω => (f ω - t * g ω) * (f ω - t * g ω)) =
+        (fun ω => (f ω * f ω + (-2 * t) * (f ω * g ω)) + (t * t) * (g ω * g ω)) :=
+      funext fun _ => by grind only
+    rw [hexp, μ.add, μ.add, μ.smul, μ.smul] at hnn
+    grind only
+  have hgg : 0 ≤ μ.E (fun ω => g ω * g ω) := μ.nonneg fun ω => rat_sq_nonneg _
+  by_cases hg0 : μ.E (fun ω => g ω * g ω) = 0
+  · have hfg0 : μ.E (fun ω => f ω * g ω) = 0 := by
+      apply Classical.byContradiction
+      intro hne
+      let t := (μ.E (fun ω => f ω * f ω) + 1) / (2 * μ.E (fun ω => f ω * g ω))
+      have hq := hquad t
+      rw [hg0, Rat.mul_zero, Rat.add_zero] at hq
+      have h2ne : 2 * μ.E (fun ω => f ω * g ω) ≠ 0 := by grind only
+      have hmul : 2 * t * μ.E (fun ω => f ω * g ω) = μ.E (fun ω => f ω * f ω) + 1 := by
+        unfold t
+        have : 2 * ((μ.E (fun ω => f ω * f ω) + 1) / (2 * μ.E (fun ω => f ω * g ω))) *
+            μ.E (fun ω => f ω * g ω) =
+            ((μ.E (fun ω => f ω * f ω) + 1) / (2 * μ.E (fun ω => f ω * g ω))) *
+            (2 * μ.E (fun ω => f ω * g ω)) := by grind only
+        rw [this, Rat.div_mul_cancel h2ne]
+      grind only
+    rw [hfg0, hg0, Rat.mul_zero, Rat.mul_zero]
+    exact Rat.le_refl
+  · have hgPos : 0 < μ.E (fun ω => g ω * g ω) := by grind only
+    let t := μ.E (fun ω => f ω * g ω) / μ.E (fun ω => g ω * g ω)
+    have hq := hquad t
+    have hmul := Rat.mul_le_mul_of_nonneg_right hq (Rat.le_of_lt hgPos)
+    rw [Rat.zero_mul] at hmul
+    have ht1 : t * μ.E (fun ω => g ω * g ω) = μ.E (fun ω => f ω * g ω) :=
+      Rat.div_mul_cancel hg0
+    have hsimp :
+        (μ.E (fun ω => f ω * f ω) - 2 * t * μ.E (fun ω => f ω * g ω) +
+          t * t * μ.E (fun ω => g ω * g ω)) * μ.E (fun ω => g ω * g ω) =
+        μ.E (fun ω => f ω * f ω) * μ.E (fun ω => g ω * g ω) -
+          μ.E (fun ω => f ω * g ω) * μ.E (fun ω => f ω * g ω) := by
+      have h1 : (2 * t * μ.E (fun ω => f ω * g ω)) * μ.E (fun ω => g ω * g ω) =
+          2 * (t * μ.E (fun ω => g ω * g ω)) * μ.E (fun ω => f ω * g ω) := by grind only
+      have h2 : (t * t * μ.E (fun ω => g ω * g ω)) * μ.E (fun ω => g ω * g ω) =
+          (t * μ.E (fun ω => g ω * g ω)) * (t * μ.E (fun ω => g ω * g ω)) := by grind only
+      rw [Rat.add_mul]
+      have hsub : (μ.E (fun ω => f ω * f ω) - 2 * t * μ.E (fun ω => f ω * g ω)) *
+            μ.E (fun ω => g ω * g ω) =
+          μ.E (fun ω => f ω * f ω) * μ.E (fun ω => g ω * g ω) -
+            (2 * t * μ.E (fun ω => f ω * g ω)) * μ.E (fun ω => g ω * g ω) := by grind only
+      rw [hsub, h1, h2, ht1]
+      grind only
+    rw [hsimp] at hmul
+    grind only
+
+end LinExpect
+
+/-- **Universal Paley–Zygmund Inequality (`paley_zygmund_expect`)**:
+For any linear normalized positive expectation `μ`, any nonnegative random variable `Z`,
+and any rational `θ ∈ [0, 1]`,
+`((1 - θ) * μ.E Z)^2 ≤ μ.E (Z^2) * μ.E (1_{Z ≥ θ * μ.E Z})`. -/
+theorem paley_zygmund_expect {Ω : Type} (μ : LinExpect Ω) (Z : Ω → Rat)
+    (hZ : ∀ ω, 0 ≤ Z ω) (θ : Rat) (hθ0 : 0 ≤ θ) (hθ1 : θ ≤ 1) :
+    let m := μ.E Z
+    let ind : Ω → Rat := fun ω => if θ * m ≤ Z ω then 1 else 0
+    ((1 - θ) * m) * ((1 - θ) * m) ≤ μ.E (fun ω => Z ω * Z ω) * μ.E ind := by
+  intro m ind
+  have hm : 0 ≤ m := μ.nonneg hZ
+  have hpt : ∀ ω, Z ω ≤ θ * m + Z ω * ind ω := by
+    intro ω
+    dsimp only [ind]
+    split
+    · rw [Rat.mul_one]
+      have : 0 ≤ θ * m := Rat.mul_nonneg hθ0 hm
+      grind only
+    · rw [Rat.mul_zero, Rat.add_zero]
+      grind only
+  have hE := μ.mono hpt
+  rw [μ.add, μ.const] at hE
+  have hlow : (1 - θ) * m ≤ μ.E (fun ω => Z ω * ind ω) := by grind only
+  have hlow0 : 0 ≤ (1 - θ) * m := Rat.mul_nonneg (by grind only) hm
+  have hsq : ((1 - θ) * m) * ((1 - θ) * m) ≤
+      μ.E (fun ω => Z ω * ind ω) * μ.E (fun ω => Z ω * ind ω) :=
+    Rat.le_trans
+      (Rat.mul_le_mul_of_nonneg_left hlow hlow0)
+      (Rat.mul_le_mul_of_nonneg_right hlow (Rat.le_trans hlow0 hlow))
+  have hcs := μ.cauchy_schwarz Z ind
+  have hindSq : (fun ω => ind ω * ind ω) = ind := by
+    funext ω; dsimp only [ind]; split <;> grind only
+  rw [hindSq] at hcs
+  exact Rat.le_trans hsq hcs
+
+/-! ### Exact Recursive Expectations on `{±1}^M` (Rademacher) and `Bin1^M` -/
+
+/-- Sign value `Bool → {-1, +1}`. -/
+def radSign (b : Bool) : Int := if b then 1 else -1
+
+/-- `Bin1` coordinate law on `Fin 4` (`-1` with `1/4`, `0` with `1/2`, `+1` with `1/4`). -/
+def bin1Val : Fin 4 → Int
+  | ⟨0, _⟩ => -1
+  | ⟨1, _⟩ => 0
+  | ⟨2, _⟩ => 0
+  | ⟨3, _⟩ => 1
+
+/-- Recursive inner product `∑_{i < M} w_i * v_i` aligned with `Fin.cases`. -/
+def dotFin : {M : Nat} → (Fin M → Int) → (Fin M → Int) → Int
+  | 0, _, _ => 0
+  | _ + 1, w, v => w 0 * v 0 + dotFin (fun i => w i.succ) (fun i => v i.succ)
+
+/-- Squared `ℓ_2` norm `∑_{i < M} w_i^2` as `Nat`. -/
+def norm2Sq : {M : Nat} → (Fin M → Int) → Nat
+  | 0, _ => 0
+  | _ + 1, w => (w 0).natAbs * (w 0).natAbs + norm2Sq (fun i => w i.succ)
+
+/-- Fourth-power sum `∑_{i < M} w_i^4` as `Nat`. -/
+def norm4Pow : {M : Nat} → (Fin M → Int) → Nat
+  | 0, _ => 0
+  | _ + 1, w =>
+    let a := (w 0).natAbs * (w 0).natAbs
+    a * a + norm4Pow (fun i => w i.succ)
+
+/-- Sum of squared inner products `‖J w‖₂² = ∑_{r < R} ⟨J_r, w⟩²` over `Nat`. -/
+def projNorm2Sq {M : Nat} (w : Fin M → Int) : {R : Nat} → (Fin R → Fin M → Int) → Nat
+  | 0, _ => 0
+  | _ + 1, J =>
+    let d := (dotFin w (J 0)).natAbs
+    d * d + projNorm2Sq w (fun r => J r.succ)
+
+private theorem norm2Sq_pos_of_nonzero {M : Nat} (w : Fin M → Int) (hnz : ∃ i, w i ≠ 0) :
+    0 < norm2Sq w := by
+  induction M with
+  | zero => obtain ⟨i, _⟩ := hnz; exact Fin.elim0 i
+  | succ M ih =>
+    obtain ⟨i, hi⟩ := hnz
+    rw [norm2Sq]
+    cases i using Fin.cases with
+    | zero =>
+      have hpos : 0 < (w 0).natAbs := Int.natAbs_pos.mpr hi
+      have hsq : 0 < (w 0).natAbs * (w 0).natAbs := Nat.mul_pos hpos hpos
+      omega
+    | succ j =>
+      have hrest := ih (fun k => w k.succ) ⟨j, hi⟩
+      omega
+
+/-- Uniform expectation on `{±1}^M` (zero list enumeration; works for all `M : Nat`). -/
+def radExpectFn : (M : Nat) → ((Fin M → Bool) → Rat) → Rat
+  | 0, f => f Fin.elim0
+  | M + 1, f => (1 / 2 : Rat) *
+      (radExpectFn M (fun s => f (Fin.cases true s)) +
+       radExpectFn M (fun s => f (Fin.cases false s)))
+
+def radExpect (M : Nat) : LinExpect (Fin M → Bool) where
+  E := radExpectFn M
+  const_one := by
+    induction M with
+    | zero => rfl
+    | succ M ih => simp only [radExpectFn, ih]; grind only
+  add := by
+    intro f g
+    induction M with
+    | zero => rfl
+    | succ M ih =>
+      simp only [radExpectFn]
+      rw [ih (fun s => f (Fin.cases true s)) (fun s => g (Fin.cases true s)),
+          ih (fun s => f (Fin.cases false s)) (fun s => g (Fin.cases false s))]
+      grind only
+  smul := by
+    intro c f
+    induction M with
+    | zero => rfl
+    | succ M ih =>
+      simp only [radExpectFn]
+      rw [ih (fun s => f (Fin.cases true s)), ih (fun s => f (Fin.cases false s))]
+      grind only
+  mono := by
+    intro f g hfg
+    induction M with
+    | zero => exact hfg Fin.elim0
+    | succ M ih =>
+      simp only [radExpectFn]
+      have h1 := ih (fun s => hfg (Fin.cases true s))
+      have h2 := ih (fun s => hfg (Fin.cases false s))
+      exact Rat.mul_le_mul_of_nonneg_left (by grind only) (by grind only)
+
+/-- Exact `Bin1^M` expectation (`-1` w.p. `1/4`, `0` w.p. `1/2`, `+1` w.p. `1/4`). -/
+def bin1ExpectFn : (M : Nat) → ((Fin M → Fin 4) → Rat) → Rat
+  | 0, f => f Fin.elim0
+  | M + 1, f => (1 / 4 : Rat) *
+      ((bin1ExpectFn M (fun s => f (Fin.cases ⟨0, by decide⟩ s)) +
+        bin1ExpectFn M (fun s => f (Fin.cases ⟨1, by decide⟩ s))) +
+       (bin1ExpectFn M (fun s => f (Fin.cases ⟨2, by decide⟩ s)) +
+        bin1ExpectFn M (fun s => f (Fin.cases ⟨3, by decide⟩ s))))
+
+def bin1Expect (M : Nat) : LinExpect (Fin M → Fin 4) where
+  E := bin1ExpectFn M
+  const_one := by
+    induction M with
+    | zero => rfl
+    | succ M ih => simp only [bin1ExpectFn, ih]; grind only
+  add := by
+    intro f g
+    induction M with
+    | zero => rfl
+    | succ M ih =>
+      simp only [bin1ExpectFn]
+      rw [ih, ih, ih, ih]
+      grind only
+  smul := by
+    intro c f
+    induction M with
+    | zero => rfl
+    | succ M ih =>
+      simp only [bin1ExpectFn]
+      rw [ih, ih, ih, ih]
+      grind only
+  mono := by
+    intro f g hfg
+    induction M with
+    | zero => exact hfg Fin.elim0
+    | succ M ih =>
+      simp only [bin1ExpectFn]
+      have h0 := ih (fun s => hfg (Fin.cases ⟨0, by decide⟩ s))
+      have h1 := ih (fun s => hfg (Fin.cases ⟨1, by decide⟩ s))
+      have h2 := ih (fun s => hfg (Fin.cases ⟨2, by decide⟩ s))
+      have h3 := ih (fun s => hfg (Fin.cases ⟨3, by decide⟩ s))
+      exact Rat.mul_le_mul_of_nonneg_left (by grind only) (by grind only)
+
+/-- **Exact Discrete Rademacher 2nd & 4th Moments (`rademacher_fourth_moment_exact`)**:
+For any dimension `M : Nat` and any fixed integer vector `w : Fin M → Int`,
+- `𝔼_{j ∈ {±1}^M}[⟨j, w⟩^2] = ‖w‖₂²`,
+- `𝔼_{j ∈ {±1}^M}[⟨j, w⟩^4] = 3 ‖w‖₂⁴ - 2 ∑_i w_i^4 ≤ 3 ‖w‖₂⁴`. -/
+theorem rademacher_fourth_moment_exact {M : Nat} (w : Fin M → Int) :
+    let S (s : Fin M → Bool) : Rat := (dotFin w (fun i => radSign (s i)) : Rat)
+    (radExpect M).E (fun s => S s * S s) = (norm2Sq w : Rat) ∧
+    (radExpect M).E (fun s => (S s * S s) * (S s * S s)) =
+      3 * ((norm2Sq w : Rat) * (norm2Sq w : Rat)) - 2 * (norm4Pow w : Rat) ∧
+    (radExpect M).E (fun s => (S s * S s) * (S s * S s)) ≤
+      3 * ((norm2Sq w : Rat) * (norm2Sq w : Rat)) := by
+  induction M with
+  | zero =>
+    simp only [radExpect, radExpectFn, dotFin, norm2Sq, norm4Pow]
+    refine ⟨by grind only, by grind only, by grind only⟩
+  | succ M ih =>
+    let w' : Fin M → Int := fun i => w i.succ
+    obtain ⟨h2, h4, _⟩ := ih w'
+    let a : Rat := (w 0 : Rat)
+    let S' (s : Fin M → Bool) : Rat := (dotFin w' (fun i => radSign (s i)) : Rat)
+    have haSq : (((w 0).natAbs * (w 0).natAbs : Nat) : Rat) = a * a := int_natAbs_sq_cast_rat (w 0)
+    have ha4 : ((((w 0).natAbs * (w 0).natAbs) * ((w 0).natAbs * (w 0).natAbs) : Nat) : Rat) =
+        (a * a) * (a * a) := by
+      rw [Rat.natCast_mul, haSq]
+    have hnorm2 : (norm2Sq w : Rat) = a * a + (norm2Sq w' : Rat) := by
+      change ((((w 0).natAbs * (w 0).natAbs + norm2Sq w' : Nat) : Rat)) = _
+      rw [Rat.natCast_add, haSq]
+    have hnorm4 : (norm4Pow w : Rat) = (a * a) * (a * a) + (norm4Pow w' : Rat) := by
+      change (((((w 0).natAbs * (w 0).natAbs) * ((w 0).natAbs * (w 0).natAbs) + norm4Pow w' : Nat) : Rat)) = _
+      rw [Rat.natCast_add, ha4]
+    have hstepT (s : Fin M → Bool) :
+        (dotFin w (fun i => radSign (Fin.cases true s i)) : Rat) = a + S' s := by
+      change ((w 0 * radSign true + dotFin w' (fun i => radSign (s i)) : Int) : Rat) = a + S' s
+      rw [int_cast_rat_add]
+      have h1 : radSign true = 1 := rfl
+      rw [h1, Int.mul_one]
+    have hstepF (s : Fin M → Bool) :
+        (dotFin w (fun i => radSign (Fin.cases false s i)) : Rat) = -a + S' s := by
+      change ((w 0 * radSign false + dotFin w' (fun i => radSign (s i)) : Int) : Rat) = -a + S' s
+      rw [int_cast_rat_add]
+      have h1 : w 0 * radSign false = -(w 0) := by change w 0 * (-1) = -(w 0); omega
+      rw [h1]; grind only
+    have hM2 : (radExpect (M + 1)).E (fun s =>
+        (dotFin w (fun i => radSign (s i)) : Rat) * (dotFin w (fun i => radSign (s i)) : Rat)) =
+        (norm2Sq w : Rat) := by
+      change (1 / 2 : Rat) * ((radExpect M).E _ + (radExpect M).E _) = _
+      simp only [hstepT, hstepF]
+      rw [← (radExpect M).add]
+      have halg : (fun s => (a + S' s) * (a + S' s) + (-a + S' s) * (-a + S' s)) =
+          (fun s => (2 * (a * a)) + 2 * (S' s * S' s)) := funext fun _ => by grind only
+      rw [halg, (radExpect M).add, (radExpect M).const, (radExpect M).smul, h2, hnorm2]
+      grind only
+    have hM4 : (radExpect (M + 1)).E (fun s =>
+        ((dotFin w (fun i => radSign (s i)) : Rat) * (dotFin w (fun i => radSign (s i)) : Rat)) *
+        ((dotFin w (fun i => radSign (s i)) : Rat) * (dotFin w (fun i => radSign (s i)) : Rat))) =
+        3 * ((norm2Sq w : Rat) * (norm2Sq w : Rat)) - 2 * (norm4Pow w : Rat) := by
+      change (1 / 2 : Rat) * ((radExpect M).E _ + (radExpect M).E _) = _
+      simp only [hstepT, hstepF]
+      rw [← (radExpect M).add]
+      have halg : (fun s =>
+          ((a + S' s) * (a + S' s)) * ((a + S' s) * (a + S' s)) +
+          ((-a + S' s) * (-a + S' s)) * ((-a + S' s) * (-a + S' s))) =
+          (fun s => (2 * ((a * a) * (a * a)) + (12 * (a * a)) * (S' s * S' s)) +
+            2 * ((S' s * S' s) * (S' s * S' s))) := funext fun _ => by grind only
+      rw [halg, (radExpect M).add, (radExpect M).add, (radExpect M).const,
+          (radExpect M).smul, (radExpect M).smul, h2, h4, hnorm2, hnorm4]
+      grind only
+    refine ⟨hM2, hM4, ?_⟩
+    rw [hM4]
+    have hnn : (0 : Rat) ≤ (norm4Pow w : Rat) := Rat.natCast_nonneg
+    grind only
+
+/-- **Exact Discrete `Bin1` 2nd & 4th Moments (`bin1_fourth_moment_exact`)**:
+For any dimension `M : Nat` and any fixed integer vector `w : Fin M → Int`, under the
+centered binomial law `Bin1` (`{-1, 0, +1}` with weights `1/4, 1/2, 1/4`):
+- `𝔼_{j ~ Bin1^M}[⟨j, w⟩^2] = (1/2) ‖w‖₂²`,
+- `𝔼_{j ~ Bin1^M}[⟨j, w⟩^4] = (3/4) ‖w‖₂⁴ - (1/4) ∑_i w_i^4 ≤ 3 (𝔼[⟨j, w⟩^2])^2`. -/
+theorem bin1_fourth_moment_exact {M : Nat} (w : Fin M → Int) :
+    let S (s : Fin M → Fin 4) : Rat := (dotFin w (fun i => bin1Val (s i)) : Rat)
+    (bin1Expect M).E (fun s => S s * S s) = (1 / 2 : Rat) * (norm2Sq w : Rat) ∧
+    (bin1Expect M).E (fun s => (S s * S s) * (S s * S s)) =
+      (3 / 4 : Rat) * ((norm2Sq w : Rat) * (norm2Sq w : Rat)) - (1 / 4 : Rat) * (norm4Pow w : Rat) ∧
+    (bin1Expect M).E (fun s => (S s * S s) * (S s * S s)) ≤
+      3 * (((bin1Expect M).E (fun s => S s * S s)) * ((bin1Expect M).E (fun s => S s * S s))) := by
+  induction M with
+  | zero =>
+    simp only [bin1Expect, bin1ExpectFn, dotFin, norm2Sq, norm4Pow]
+    refine ⟨by grind only, by grind only, by grind only⟩
+  | succ M ih =>
+    let w' : Fin M → Int := fun i => w i.succ
+    obtain ⟨h2, h4, _⟩ := ih w'
+    let a : Rat := (w 0 : Rat)
+    let S' (s : Fin M → Fin 4) : Rat := (dotFin w' (fun i => bin1Val (s i)) : Rat)
+    have haSq : (((w 0).natAbs * (w 0).natAbs : Nat) : Rat) = a * a := int_natAbs_sq_cast_rat (w 0)
+    have ha4 : ((((w 0).natAbs * (w 0).natAbs) * ((w 0).natAbs * (w 0).natAbs) : Nat) : Rat) =
+        (a * a) * (a * a) := by
+      rw [Rat.natCast_mul, haSq]
+    have hnorm2 : (norm2Sq w : Rat) = a * a + (norm2Sq w' : Rat) := by
+      change ((((w 0).natAbs * (w 0).natAbs + norm2Sq w' : Nat) : Rat)) = _
+      rw [Rat.natCast_add, haSq]
+    have hnorm4 : (norm4Pow w : Rat) = (a * a) * (a * a) + (norm4Pow w' : Rat) := by
+      change (((((w 0).natAbs * (w 0).natAbs) * ((w 0).natAbs * (w 0).natAbs) + norm4Pow w' : Nat) : Rat)) = _
+      rw [Rat.natCast_add, ha4]
+    have hstep0 (s : Fin M → Fin 4) :
+        (dotFin w (fun i => bin1Val (Fin.cases ⟨0, by decide⟩ s i)) : Rat) = -a + S' s := by
+      change ((w 0 * bin1Val ⟨0, by decide⟩ + dotFin w' (fun i => bin1Val (s i)) : Int) : Rat) = -a + S' s
+      rw [int_cast_rat_add]
+      have h1 : w 0 * bin1Val ⟨0, by decide⟩ = -(w 0) := by change w 0 * (-1) = -(w 0); omega
+      rw [h1]; grind only
+    have hstep1 (s : Fin M → Fin 4) :
+        (dotFin w (fun i => bin1Val (Fin.cases ⟨1, by decide⟩ s i)) : Rat) = S' s := by
+      change ((w 0 * bin1Val ⟨1, by decide⟩ + dotFin w' (fun i => bin1Val (s i)) : Int) : Rat) = S' s
+      have h1 : w 0 * bin1Val ⟨1, by decide⟩ = 0 := by change w 0 * 0 = 0; omega
+      rw [h1, Int.zero_add]
+    have hstep2 (s : Fin M → Fin 4) :
+        (dotFin w (fun i => bin1Val (Fin.cases ⟨2, by decide⟩ s i)) : Rat) = S' s := by
+      change ((w 0 * bin1Val ⟨2, by decide⟩ + dotFin w' (fun i => bin1Val (s i)) : Int) : Rat) = S' s
+      have h1 : w 0 * bin1Val ⟨2, by decide⟩ = 0 := by change w 0 * 0 = 0; omega
+      rw [h1, Int.zero_add]
+    have hstep3 (s : Fin M → Fin 4) :
+        (dotFin w (fun i => bin1Val (Fin.cases ⟨3, by decide⟩ s i)) : Rat) = a + S' s := by
+      change ((w 0 * bin1Val ⟨3, by decide⟩ + dotFin w' (fun i => bin1Val (s i)) : Int) : Rat) = a + S' s
+      rw [int_cast_rat_add]
+      have h1 : w 0 * bin1Val ⟨3, by decide⟩ = w 0 := by change w 0 * 1 = w 0; omega
+      rw [h1]
+    have hM2 : (bin1Expect (M + 1)).E (fun s =>
+        (dotFin w (fun i => bin1Val (s i)) : Rat) * (dotFin w (fun i => bin1Val (s i)) : Rat)) =
+        (1 / 2 : Rat) * (norm2Sq w : Rat) := by
+      change (1 / 4 : Rat) * (((bin1Expect M).E _ + (bin1Expect M).E _) +
+        ((bin1Expect M).E _ + (bin1Expect M).E _)) = _
+      simp only [hstep0, hstep1, hstep2, hstep3]
+      rw [← (bin1Expect M).add, ← (bin1Expect M).add, ← (bin1Expect M).add]
+      have halg : (fun s => ((-a + S' s) * (-a + S' s) + S' s * S' s) +
+          (S' s * S' s + (a + S' s) * (a + S' s))) =
+          (fun s => (2 * (a * a)) + 4 * (S' s * S' s)) := funext fun _ => by grind only
+      rw [halg, (bin1Expect M).add, (bin1Expect M).const, (bin1Expect M).smul, h2, hnorm2]
+      grind only
+    have hM4 : (bin1Expect (M + 1)).E (fun s =>
+        ((dotFin w (fun i => bin1Val (s i)) : Rat) * (dotFin w (fun i => bin1Val (s i)) : Rat)) *
+        ((dotFin w (fun i => bin1Val (s i)) : Rat) * (dotFin w (fun i => bin1Val (s i)) : Rat))) =
+        (3 / 4 : Rat) * ((norm2Sq w : Rat) * (norm2Sq w : Rat)) - (1 / 4 : Rat) * (norm4Pow w : Rat) := by
+      change (1 / 4 : Rat) * (((bin1Expect M).E _ + (bin1Expect M).E _) +
+        ((bin1Expect M).E _ + (bin1Expect M).E _)) = _
+      simp only [hstep0, hstep1, hstep2, hstep3]
+      rw [← (bin1Expect M).add, ← (bin1Expect M).add, ← (bin1Expect M).add]
+      have halg : (fun s =>
+          ((((-a + S' s) * (-a + S' s)) * ((-a + S' s) * (-a + S' s))) +
+            ((S' s * S' s) * (S' s * S' s))) +
+          (((S' s * S' s) * (S' s * S' s)) +
+            (((a + S' s) * (a + S' s)) * ((a + S' s) * (a + S' s))))) =
+          (fun s => (2 * ((a * a) * (a * a)) + (12 * (a * a)) * (S' s * S' s)) +
+            4 * ((S' s * S' s) * (S' s * S' s))) := funext fun _ => by grind only
+      rw [halg, (bin1Expect M).add, (bin1Expect M).add, (bin1Expect M).const,
+          (bin1Expect M).smul, (bin1Expect M).smul, h2, h4, hnorm2, hnorm4]
+      grind only
+    refine ⟨hM2, hM4, ?_⟩
+    rw [hM4, hM2]
+    have hnn : (0 : Rat) ≤ (norm4Pow w : Rat) := Rat.natCast_nonneg
+    grind only
+
+/-- Per-row Paley–Zygmund lower-tail bound for Rademacher `{±1}^M`:
+`Pr[⟨j, w⟩^2 ≥ θ ‖w‖₂²] ≥ (1 - θ)^2 / 3` (`≥ 3/16` at `θ = 1/4`, `≥ 1323/4096` at `θ = 1/64`). -/
+theorem rademacher_paley_zygmund_row {M : Nat} (w : Fin M → Int) (hnz : ∃ i, w i ≠ 0)
+    (θ : Rat) (hθ0 : 0 ≤ θ) (hθ1 : θ ≤ 1) :
+    let Z (s : Fin M → Bool) : Rat :=
+      let v : Rat := (dotFin w (fun i => radSign (s i)) : Rat)
+      v * v
+    ((1 - θ) * (1 - θ)) / 3 ≤
+      (radExpect M).E (fun s => if θ * (norm2Sq w : Rat) ≤ Z s then 1 else 0) := by
+  intro Z
+  obtain ⟨h2, _, h4le⟩ := rademacher_fourth_moment_exact w
+  have hpz := paley_zygmund_expect (radExpect M) Z (fun s => rat_sq_nonneg _) θ hθ0 hθ1
+  dsimp only at hpz
+  rw [h2] at hpz
+  have hmPos : (0 : Rat) < (norm2Sq w : Rat) := Rat.natCast_pos.mpr (norm2Sq_pos_of_nonzero w hnz)
+  have hmSqPos : (0 : Rat) < (norm2Sq w : Rat) * (norm2Sq w : Rat) := Rat.mul_pos hmPos hmPos
+  have hindNN : 0 ≤ (radExpect M).E (fun s => if θ * (norm2Sq w : Rat) ≤ Z s then 1 else 0) :=
+    (radExpect M).nonneg fun s => by split <;> grind only
+  have hstep := Rat.le_trans hpz (Rat.mul_le_mul_of_nonneg_right h4le hindNN)
+  have hmul : ((1 - θ) * (1 - θ)) * ((norm2Sq w : Rat) * (norm2Sq w : Rat)) ≤
+      (3 * (radExpect M).E (fun s => if θ * (norm2Sq w : Rat) ≤ Z s then 1 else 0)) *
+        ((norm2Sq w : Rat) * (norm2Sq w : Rat)) := by
+    grind only
+  have h3 := Rat.le_of_mul_le_mul_right hmul hmSqPos
+  grind only
+
+/-- Per-row Paley–Zygmund lower-tail bound for `Bin1^M`:
+`Pr[⟨j, w⟩^2 ≥ (θ / 2) ‖w‖₂²] ≥ (1 - θ)^2 / 3` (`≥ 3/16` at `θ = 1/4`, `≥ 1323/4096` at `θ = 1/64`). -/
+theorem bin1_paley_zygmund_row {M : Nat} (w : Fin M → Int) (hnz : ∃ i, w i ≠ 0)
+    (θ : Rat) (hθ0 : 0 ≤ θ) (hθ1 : θ ≤ 1) :
+    let Z (s : Fin M → Fin 4) : Rat :=
+      let v : Rat := (dotFin w (fun i => bin1Val (s i)) : Rat)
+      v * v
+    ((1 - θ) * (1 - θ)) / 3 ≤
+      (bin1Expect M).E (fun s => if (θ / 2) * (norm2Sq w : Rat) ≤ Z s then 1 else 0) := by
+  intro Z
+  obtain ⟨h2, _, h4le⟩ := bin1_fourth_moment_exact w
+  have hpz := paley_zygmund_expect (bin1Expect M) Z (fun s => rat_sq_nonneg _) θ hθ0 hθ1
+  dsimp only at hpz
+  have hthr : θ * (bin1Expect M).E Z = (θ / 2) * (norm2Sq w : Rat) := by
+    rw [h2]; grind only
+  rw [hthr] at hpz
+  have hmPos : (0 : Rat) < (bin1Expect M).E Z := by
+    rw [h2]
+    exact Rat.mul_pos (by grind only) (Rat.natCast_pos.mpr (norm2Sq_pos_of_nonzero w hnz))
+  have hmSqPos : (0 : Rat) < (bin1Expect M).E Z * (bin1Expect M).E Z := Rat.mul_pos hmPos hmPos
+  have hindNN : 0 ≤ (bin1Expect M).E (fun s => if (θ / 2) * (norm2Sq w : Rat) ≤ Z s then 1 else 0) :=
+    (bin1Expect M).nonneg fun s => by split <;> grind only
+  have hstep := Rat.le_trans hpz (Rat.mul_le_mul_of_nonneg_right h4le hindNN)
+  have hmul : ((1 - θ) * (1 - θ)) * ((bin1Expect M).E Z * (bin1Expect M).E Z) ≤
+      (3 * (bin1Expect M).E (fun s => if (θ / 2) * (norm2Sq w : Rat) ≤ Z s then 1 else 0)) *
+        ((bin1Expect M).E Z * (bin1Expect M).E Z) := by
+    grind only
+  have h3 := Rat.le_of_mul_le_mul_right hmul hmSqPos
+  grind only
+
+/-! ### Exact `R`-Row Product Expectation & Binomial Rational Chernoff -/
+
+/-- Exact `R`-row i.i.d. product expectation (recursive in `R`, zero list blowup). -/
+def iidExpectFn {Row : Type} (μ : LinExpect Row) :
+    (R : Nat) → ((Fin R → Row) → Rat) → Rat
+  | 0, f => f Fin.elim0
+  | R + 1, f => μ.E (fun r => iidExpectFn μ R (fun rest => f (Fin.cases r rest)))
+
+def iidExpect {Row : Type} (μ : LinExpect Row) (R : Nat) : LinExpect (Fin R → Row) where
+  E := iidExpectFn μ R
+  const_one := by
+    induction R with
+    | zero => rfl
+    | succ R ih => simp only [iidExpectFn, ih, μ.const_one]
+  add := by
+    intro f g
+    induction R with
+    | zero => rfl
+    | succ R ih =>
+      simp only [iidExpectFn]
+      have h : (fun r => iidExpectFn μ R (fun rest => f (Fin.cases r rest) + g (Fin.cases r rest))) =
+          (fun r => iidExpectFn μ R (fun rest => f (Fin.cases r rest)) +
+            iidExpectFn μ R (fun rest => g (Fin.cases r rest))) :=
+        funext fun r => ih _ _
+      rw [h, μ.add]
+  smul := by
+    intro c f
+    induction R with
+    | zero => rfl
+    | succ R ih =>
+      simp only [iidExpectFn]
+      have h : (fun r => iidExpectFn μ R (fun rest => c * f (Fin.cases r rest))) =
+          (fun r => c * iidExpectFn μ R (fun rest => f (Fin.cases r rest))) :=
+        funext fun r => ih _
+      rw [h, μ.smul]
+  mono := by
+    intro f g hfg
+    induction R with
+    | zero => exact hfg Fin.elim0
+    | succ R ih =>
+      simp only [iidExpectFn]
+      exact μ.mono fun r => ih (fun rest => hfg _)
+
+/-- Product of `R` independent row functions. -/
+def prodFin {Row : Type} (g : Row → Rat) : {R : Nat} → (Fin R → Row) → Rat
+  | 0, _ => 1
+  | _ + 1, J => g (J 0) * prodFin g (fun i => J i.succ)
+
+theorem iidExpect_prod {Row : Type} (μ : LinExpect Row) (g : Row → Rat) (R : Nat) :
+    (iidExpect μ R).E (prodFin g) = ratPow (μ.E g) R := by
+  induction R with
+  | zero => rfl
+  | succ R ih =>
+    change μ.E (fun r => (iidExpect μ R).E (fun rest => g r * prodFin g rest)) = _
+    have h : (fun r => (iidExpect μ R).E (fun rest => g r * prodFin g rest)) =
+        (fun r => g r * ratPow (μ.E g) R) := by
+      funext r
+      rw [(iidExpect μ R).smul, ih]
+    rw [h]
+    have hcomm : (fun r => g r * ratPow (μ.E g) R) = (fun r => ratPow (μ.E g) R * g r) :=
+      funext fun r => Rat.mul_comm _ _
+    rw [hcomm, μ.smul, ratPow_succ, Rat.mul_comm]
+
+/-- Sum of `R` independent row natural-number functions. -/
+def sumFinNat {Row : Type} (g : Row → Nat) : {R : Nat} → (Fin R → Row) → Nat
+  | 0, _ => 0
+  | _ + 1, J => g (J 0) + sumFinNat g (fun i => J i.succ)
+
+private theorem ratPow_sumFinNat {Row : Type} (g : Row → Nat) (t : Rat) :
+    ∀ {R : Nat} (J : Fin R → Row),
+      ratPow t (sumFinNat g J) = prodFin (fun r => ratPow t (g r)) J
+  | 0, _ => rfl
+  | R + 1, J => by
+    rw [sumFinNat, prodFin, ratPow_add, ratPow_sumFinNat g t (fun i => J i.succ)]
+
+/-- Count of rows `r < R` satisfying Boolean predicate `good`. -/
+def countGood {Row : Type} (good : Row → Bool) : {R : Nat} → (Fin R → Row) → Nat
+  | 0, _ => 0
+  | _ + 1, J => (if good (J 0) then 1 else 0) + countGood good (fun i => J i.succ)
+
+private theorem ratPow_countGood {Row : Type} (good : Row → Bool) (t : Rat) :
+    ∀ {R : Nat} (J : Fin R → Row),
+      ratPow t (countGood good J) = prodFin (fun r => if good r then t else 1) J
+  | 0, _ => rfl
+  | R + 1, J => by
+    rw [countGood, prodFin, ratPow_add, ratPow_countGood good t (fun i => J i.succ)]
+    cases good (J 0) <;> simp [ratPow, Rat.one_mul, Rat.mul_one]
+
+/-- **Exact Rational Binomial Chernoff Lower-Tail Bound (`binomial_chernoff_lower_tail`)**:
+Across `R` independent rows drawn from `μ`, if each row satisfies `good` with probability at
+least `p` (`p ≤ μ.E (1_good)`), then for EVERY rational `t ∈ (0, 1]` and threshold `k : Nat`:
+1. `Pr[countGood good J ≤ k] ≤ ratPow (1 - p + p * t) R / ratPow t k`,
+2. Special case `k = 0`: `Pr[countGood good J = 0] ≤ ratPow (1 - p) R`. -/
+theorem binomial_chernoff_lower_tail {Row : Type} (μ : LinExpect Row)
+    (good : Row → Bool) (p : Rat)
+    (hp : p ≤ μ.E (fun r => if good r then 1 else 0)) (R : Nat) :
+    (∀ (t : Rat) (k : Nat), 0 < t → t ≤ 1 →
+      (iidExpect μ R).E (fun J => if countGood good J ≤ k then 1 else 0) ≤
+        ratPow (1 - p + p * t) R / ratPow t k) ∧
+    (iidExpect μ R).E (fun J => if countGood good J = 0 then 1 else 0) ≤
+      ratPow (1 - p) R := by
+  constructor
+  · intro t k ht0 ht1
+    have htkPos : 0 < ratPow t k := ratPow_pos ht0 k
+    have hpt : ∀ J : Fin R → Row,
+        ratPow t k * (if countGood good J ≤ k then (1 : Rat) else 0) ≤
+          prodFin (fun r => if good r then t else 1) J := by
+      intro J
+      rw [← ratPow_countGood good t J]
+      split
+      next hle =>
+        rw [Rat.mul_one]
+        exact ratPow_antitone_exp (Rat.le_of_lt ht0) ht1 hle
+      next =>
+        rw [Rat.mul_zero]
+        exact ratPow_nonneg (Rat.le_of_lt ht0) _
+    have hE := (iidExpect μ R).mono hpt
+    rw [(iidExpect μ R).smul, iidExpect_prod] at hE
+    have hrow : μ.E (fun r => if good r then t else 1) ≤ 1 - p + p * t := by
+      have heq : (fun r => if good r then t else (1 : Rat)) =
+          (fun r => 1 + (t - 1) * (if good r then 1 else 0)) := by
+        funext r; cases good r <;> grind only
+      rw [heq, μ.add, μ.const, μ.smul]
+      have h1mt : 0 ≤ 1 - t := by grind only
+      have hstep := Rat.mul_le_mul_of_nonneg_left hp h1mt
+      grind only
+    have hrowNN : 0 ≤ μ.E (fun r => if good r then t else 1) := by
+      apply μ.nonneg
+      intro r
+      cases good r
+      · grind only
+      · exact Rat.le_of_lt ht0
+    have hpow := ratPow_mono_base hrowNN hrow R
+    have hcomb := Rat.le_trans hE hpow
+    have hmul := Rat.mul_le_mul_of_nonneg_right hcomb (Rat.le_of_lt (Rat.inv_pos.mpr htkPos))
+    have hlhs : (ratPow t k * (iidExpect μ R).E (fun J => if countGood good J ≤ k then 1 else 0)) *
+        (ratPow t k)⁻¹ = (iidExpect μ R).E (fun J => if countGood good J ≤ k then 1 else 0) := by
+      rw [Rat.mul_comm (ratPow t k), Rat.mul_assoc,
+          Rat.mul_inv_cancel _ (Rat.ne_of_gt htkPos), Rat.mul_one]
+    rw [hlhs, ← Rat.div_def] at hmul
+    exact hmul
+  · have hzero : ∀ {n : Nat} (J : Fin n → Row),
+        (if countGood good J = 0 then (1 : Rat) else 0) =
+          prodFin (fun r => if good r then 0 else 1) J := by
+      intro n
+      induction n with
+      | zero => intro J; simp [countGood, prodFin]
+      | succ n ih =>
+        intro J
+        rw [countGood, prodFin, ← ih (fun i => J i.succ)]
+        cases good (J 0)
+        · simp [Rat.one_mul]
+        · simp [Rat.zero_mul]
+    have heq : (fun J : Fin R → Row => if countGood good J = 0 then (1 : Rat) else 0) =
+        prodFin (fun r => if good r then 0 else 1) := funext fun J => hzero J
+    rw [heq, iidExpect_prod]
+    have hrow : μ.E (fun r => if good r then (0 : Rat) else 1) ≤ 1 - p := by
+      have h1 : (fun r => if good r then (0 : Rat) else 1) =
+          (fun r => 1 - (if good r then 1 else 0)) := by
+        funext r; cases good r <;> grind only
+      rw [h1, μ.sub, μ.const_one]
+      grind only
+    have hrowNN : 0 ≤ μ.E (fun r => if good r then (0 : Rat) else 1) :=
+      μ.nonneg fun r => by cases good r <;> grind only
+    exact ratPow_mono_base hrowNN hrow R
+
+/-! ### Pure-Rational Discrete-Secant Quadratic MGF (Zero `Real`, Zero `exp`, Zero `log`) -/
+
+private def secantC (M : Nat) (r : Rat) : Rat :=
+  let h : Rat := 1 / (M : Rat)
+  let ra := ratPow r (3 * M)
+  (h * (1 - ra) - 3 * (1 - r) * ra) / (3 * (3 + h) * h)
+
+private def secantB (M : Nat) (r : Rat) : Rat :=
+  (ratPow r (3 * M) - 1) / 3 - 3 * secantC M r
+
+private def secantQ0 (M : Nat) (r x : Rat) : Rat :=
+  1 + secantB M r * x + secantC M r * (x * x)
+
+private theorem secantC_bounds {M : Nat} (hM : 1 ≤ M) {r : Rat} (hr0 : 0 < r) (hr1 : r < 1) :
+    0 < secantC M r ∧ secantC M r ≤ 1 / 9 := by
+  have hMpos : (0 : Rat) < (M : Rat) := Rat.natCast_pos.mpr (by omega)
+  have hhPos : (0 : Rat) < 1 / (M : Rat) := by
+    rw [Rat.div_def, Rat.one_mul]; exact Rat.inv_pos.mpr hMpos
+  have hraPos : 0 < ratPow r (3 * M) := ratPow_pos hr0 (3 * M)
+  have hraLe1 : ratPow r (3 * M) ≤ 1 := ratPow_le_one (Rat.le_of_lt hr0) (Rat.le_of_lt hr1) (3 * M)
+  let u : Rat := (1 - r) / r
+  have huPos : 0 < u := Rat.mul_pos (by grind only) (Rat.inv_pos.mpr hr0)
+  have h1u : 1 + u = r⁻¹ := by
+    unfold u
+    have hrne : r ≠ 0 := Rat.ne_of_gt hr0
+    have h : (1 + (1 - r) / r) * r = r⁻¹ * r := by
+      rw [Rat.add_mul, Rat.one_mul, Rat.div_mul_cancel hrne, Rat.inv_mul_cancel _ hrne]
+      grind only
+    exact Rat.le_antisymm
+      (Rat.le_of_mul_le_mul_right (by rw [h]; exact Rat.le_refl) hr0)
+      (Rat.le_of_mul_le_mul_right (by rw [h]; exact Rat.le_refl) hr0)
+  have hbern := ratPow_bernoulli (Rat.le_of_lt huPos) (3 * M)
+  rw [h1u] at hbern
+  have hstrict : 1 + ((3 * M : Nat) : Rat) * (1 - r) < 1 + ((3 * M : Nat) : Rat) * u := by
+    have hlt : 1 - r < u := by
+      unfold u
+      have h1 : (1 - r) * r < (1 - r) * 1 := by
+        have hpos : 0 < 1 - r := by grind only
+        have hdiff : 0 < (1 - r) * (1 - r) := Rat.mul_pos hpos hpos
+        grind only
+      rw [Rat.mul_one] at h1
+      have hmul : ((1 - r) * r) * r⁻¹ < (1 - r) * r⁻¹ := by
+        have hinv : 0 < r⁻¹ := Rat.inv_pos.mpr hr0
+        have hdiff : 0 < ((1 - r) - (1 - r) * r) * r⁻¹ := Rat.mul_pos (by grind only) hinv
+        grind only
+      have hl : (1 - r) * r * r⁻¹ = 1 - r := by
+        rw [Rat.mul_assoc, Rat.mul_inv_cancel _ (Rat.ne_of_gt hr0), Rat.mul_one]
+      rw [hl, ← Rat.div_def] at hmul
+      exact hmul
+    have h3m : (0 : Rat) < ((3 * M : Nat) : Rat) := Rat.natCast_pos.mpr (by omega)
+    have hdiff : 0 < ((3 * M : Nat) : Rat) * (u - (1 - r)) := Rat.mul_pos h3m (by grind only)
+    grind only
+  have hinvLt : 1 + ((3 * M : Nat) : Rat) * (1 - r) < ratPow r⁻¹ (3 * M) :=
+    rat_lt_of_lt_of_le hstrict hbern
+  have hmulR : (1 + ((3 * M : Nat) : Rat) * (1 - r)) * ratPow r (3 * M) <
+      ratPow r⁻¹ (3 * M) * ratPow r (3 * M) := by
+    have hdiff : 0 < (ratPow r⁻¹ (3 * M) - (1 + ((3 * M : Nat) : Rat) * (1 - r))) * ratPow r (3 * M) :=
+      Rat.mul_pos (by grind only) hraPos
+    grind only
+  rw [Rat.mul_comm (ratPow r⁻¹ (3 * M)), ratPow_inv_cancel (Rat.ne_of_gt hr0)] at hmulR
+  have h3Mcast : ((3 * M : Nat) : Rat) = 3 * (M : Rat) := by
+    rw [Rat.natCast_mul]; rfl
+  rw [h3Mcast] at hmulR
+  have hnumPos : 0 < (1 / (M : Rat)) * (1 - ratPow r (3 * M)) - 3 * (1 - r) * ratPow r (3 * M) := by
+    have hinvM : 0 < (M : Rat)⁻¹ := Rat.inv_pos.mpr hMpos
+    have hMmul : (M : Rat)⁻¹ * ((1 + 3 * (M : Rat) * (1 - r)) * ratPow r (3 * M)) <
+        (M : Rat)⁻¹ * (1 : Rat) := by
+      have hdiff : 0 < (M : Rat)⁻¹ * (1 - (1 + 3 * (M : Rat) * (1 - r)) * ratPow r (3 * M)) :=
+        Rat.mul_pos hinvM (by grind only)
+      grind only
+    have hrhs : (M : Rat)⁻¹ * (1 : Rat) = 1 / (M : Rat) := by rw [Rat.div_def]; grind only
+    have hlhs : (M : Rat)⁻¹ * ((1 + 3 * (M : Rat) * (1 - r)) * ratPow r (3 * M)) =
+        (1 / (M : Rat)) * ratPow r (3 * M) + 3 * (1 - r) * ratPow r (3 * M) := by
+      have hmne : (M : Rat) ≠ 0 := Rat.ne_of_gt hMpos
+      have : (M : Rat)⁻¹ * (M : Rat) = 1 := Rat.inv_mul_cancel _ hmne
+      rw [Rat.div_def]
+      calc
+        (M : Rat)⁻¹ * ((1 + 3 * (M : Rat) * (1 - r)) * ratPow r (3 * M))
+          = (M : Rat)⁻¹ * ratPow r (3 * M) +
+            3 * ((M : Rat)⁻¹ * (M : Rat)) * (1 - r) * ratPow r (3 * M) := by grind only
+        _ = 1 * (M : Rat)⁻¹ * ratPow r (3 * M) + 3 * (1 - r) * ratPow r (3 * M) := by
+            rw [this]; grind only
+    rw [hrhs, hlhs] at hMmul
+    grind only
+  have hdenPos : 0 < 3 * (3 + 1 / (M : Rat)) * (1 / (M : Rat)) :=
+    Rat.mul_pos (Rat.mul_pos (by grind only) (by grind only)) hhPos
+  constructor
+  · unfold secantC
+    exact Rat.mul_pos hnumPos (Rat.inv_pos.mpr hdenPos)
+  · unfold secantC
+    have hsub : 0 ≤ 3 * (1 - r) * ratPow r (3 * M) :=
+      Rat.mul_nonneg (Rat.mul_nonneg (by grind only) (by grind only)) (Rat.le_of_lt hraPos)
+    have hnumLe : (1 / (M : Rat)) * (1 - ratPow r (3 * M)) - 3 * (1 - r) * ratPow r (3 * M) ≤
+        1 / (M : Rat) := by
+      have h1 : (1 / (M : Rat)) * (1 - ratPow r (3 * M)) ≤ (1 / (M : Rat)) * 1 :=
+        Rat.mul_le_mul_of_nonneg_left (by grind only) (Rat.le_of_lt hhPos)
+      rw [Rat.mul_one] at h1
+      grind only
+    have hdenGe : 9 * (1 / (M : Rat)) ≤ 3 * (3 + 1 / (M : Rat)) * (1 / (M : Rat)) := by
+      have : 0 ≤ 3 * (1 / (M : Rat)) * (1 / (M : Rat)) :=
+        Rat.mul_nonneg (Rat.mul_nonneg (by grind only) (Rat.le_of_lt hhPos)) (Rat.le_of_lt hhPos)
+      grind only
+    have h1 := Rat.mul_le_mul_of_nonneg_right hnumLe (Rat.le_of_lt (Rat.inv_pos.mpr hdenPos))
+    rw [← Rat.div_def] at h1
+    have h2 : (1 / (M : Rat)) * (3 * (3 + 1 / (M : Rat)) * (1 / (M : Rat)))⁻¹ ≤ 1 / 9 := by
+      have h3 := Rat.mul_le_mul_of_nonneg_right hdenGe (Rat.le_of_lt (Rat.inv_pos.mpr hdenPos))
+      rw [Rat.mul_inv_cancel _ (Rat.ne_of_gt hdenPos)] at h3
+      have h4 := Rat.mul_le_mul_of_nonneg_left h3 (by grind only : (0 : Rat) ≤ 1 / 9)
+      grind only
+    exact Rat.le_trans h1 h2
+
+private theorem secantQ0_at_knots {M : Nat} (hM : 1 ≤ M) {r : Rat} :
+    secantQ0 M r 0 = 1 ∧
+    secantQ0 M r ((3 * M : Nat) * (1 / (M : Rat))) = ratPow r (3 * M) ∧
+    secantQ0 M r (((3 * M + 1 : Nat) : Rat) * (1 / (M : Rat))) = ratPow r (3 * M + 1) := by
+  have hMpos : (0 : Rat) < (M : Rat) := Rat.natCast_pos.mpr (by omega)
+  have hMne : (M : Rat) ≠ 0 := Rat.ne_of_gt hMpos
+  have h3m : ((3 * M : Nat) : Rat) * (1 / (M : Rat)) = 3 := by
+    rw [Rat.natCast_mul, Rat.div_def]
+    calc
+      ((3 : Nat) : Rat) * (M : Rat) * (1 * (M : Rat)⁻¹)
+        = 3 * ((M : Rat) * (M : Rat)⁻¹) := by grind only
+      _ = 3 * 1 := by rw [Rat.mul_inv_cancel _ hMne]
+      _ = 3 := Rat.mul_one 3
+  have h3m1 : ((3 * M + 1 : Nat) : Rat) * (1 / (M : Rat)) = 3 + 1 / (M : Rat) := by
+    rw [Rat.natCast_add, Rat.natCast_ofNat, Rat.add_mul, h3m, Rat.one_mul]
+  refine ⟨by unfold secantQ0; grind only, ?_, ?_⟩
+  · rw [h3m]; unfold secantQ0 secantB; grind only
+  · rw [h3m1]; unfold secantQ0 secantB secantC
+    let h : Rat := 1 / (M : Rat)
+    let ra := ratPow r (3 * M)
+    have hdne : 3 * (3 + h) * h ≠ 0 := by
+      have hhPos : 0 < h := by unfold h; rw [Rat.div_def, Rat.one_mul]; exact Rat.inv_pos.mpr hMpos
+      exact Rat.ne_of_gt (Rat.mul_pos (Rat.mul_pos (by grind only) (by grind only)) hhPos)
+    have hmul : (3 * (3 + h) * h) * ((h * (1 - ra) - 3 * (1 - r) * ra) / (3 * (3 + h) * h)) =
+        h * (1 - ra) - 3 * (1 - r) * ra := by
+      rw [Rat.mul_comm, Rat.div_mul_cancel hdne]
+    have hexp :
+        1 + ((ra - 1) / 3 - 3 * ((h * (1 - ra) - 3 * (1 - r) * ra) / (3 * (3 + h) * h))) * (3 + h) +
+          ((h * (1 - ra) - 3 * (1 - r) * ra) / (3 * (3 + h) * h)) * ((3 + h) * (3 + h)) =
+        1 + ((ra - 1) / 3) * (3 + h) +
+          ((3 + h) * h) * ((h * (1 - ra) - 3 * (1 - r) * ra) / (3 * (3 + h) * h)) := by
+      grind only
+    change 1 + ((ra - 1) / 3 - 3 * ((h * (1 - ra) - 3 * (1 - r) * ra) / (3 * (3 + h) * h))) * (3 + h) +
+      ((h * (1 - ra) - 3 * (1 - r) * ra) / (3 * (3 + h) * h)) * ((3 + h) * (3 + h)) =
+      ratPow r (3 * M + 1)
+    rw [hexp, ratPow_succ]
+    change 1 + ((ra - 1) / 3) * (3 + h) +
+      ((3 + h) * h) * ((h * (1 - ra) - 3 * (1 - r) * ra) / (3 * (3 + h) * h)) = r * ra
+    have h3mul : 3 * (((3 + h) * h) * ((h * (1 - ra) - 3 * (1 - r) * ra) / (3 * (3 + h) * h))) =
+        h * (1 - ra) - 3 * (1 - r) * ra := by
+      have : 3 * (((3 + h) * h) * ((h * (1 - ra) - 3 * (1 - r) * ra) / (3 * (3 + h) * h))) =
+          (3 * (3 + h) * h) * ((h * (1 - ra) - 3 * (1 - r) * ra) / (3 * (3 + h) * h)) := by grind only
+      rw [this, hmul]
+    grind only
+
+/-- Discrete Rolle / third-difference positivity: if `d : Nat → Rat` has strictly increasing
+second differences and vanishes at `0`, `K₀ ≥ 1`, `K₀ + 1`, then `0 ≤ d k` for ALL `k : Nat`. -/
+private theorem nonneg_of_strict_inc_diff2 (d : Nat → Rat) (K₀ : Nat) (hK₀ : 1 ≤ K₀)
+    (hd0 : d 0 = 0) (hdK : d K₀ = 0) (hdK1 : d (K₀ + 1) = 0)
+    (hinc : ∀ k, (d (k + 2) - 2 * d (k + 1) + d k) < (d (k + 3) - 2 * d (k + 2) + d (k + 1))) :
+    ∀ k, 0 ≤ d k := by
+  let Δ1 (k : Nat) : Rat := d (k + 1) - d k
+  let Δ2 (k : Nat) : Rat := Δ1 (k + 1) - Δ1 k
+  have hΔ2_inc : ∀ a b, a < b → Δ2 a < Δ2 b := by
+    intro a b hab
+    obtain ⟨m, rfl⟩ := Nat.exists_eq_add_of_le (Nat.succ_le_of_lt hab)
+    induction m with
+    | zero =>
+      have := hinc a; dsimp only [Δ2, Δ1]; grind only
+    | succ m ih =>
+      have h1 := ih (by omega)
+      have h2 := hinc (a + 1 + m)
+      have heq : a + 1 + (m + 1) = a + 1 + m + 1 := by omega
+      rw [heq]; dsimp only [Δ2, Δ1] at h1 ⊢; grind only
+  have hΔ1K : Δ1 K₀ = 0 := by dsimp only [Δ1]; rw [hdK1, hdK]; grind only
+  have hΔ2K : 0 ≤ Δ2 K₀ := by
+    apply Classical.byContradiction
+    intro hlt
+    have hlt' : Δ2 K₀ < 0 := by grind only
+    have hΔ1pos : ∀ k, k < K₀ → 0 < Δ1 k := by
+      intro k hk
+      have desc : ∀ j, j ≤ K₀ → 0 < j → 0 < Δ1 (K₀ - j) := by
+        intro j
+        induction j with
+        | zero => intro _ h0; omega
+        | succ j ihj =>
+          intro hle _
+          have hstep : Δ2 (K₀ - (j + 1)) < 0 :=
+            rat_lt_trans (hΔ2_inc (K₀ - (j + 1)) K₀ (by omega)) hlt'
+          have hnext : K₀ - (j + 1) + 1 = K₀ - j := by omega
+          have hdiff : Δ1 (K₀ - j) - Δ1 (K₀ - (j + 1)) = Δ2 (K₀ - (j + 1)) := by
+            dsimp only [Δ2]; rw [hnext]
+          by_cases hj0 : j = 0
+          · subst hj0; simp only [Nat.sub_zero] at hdiff; rw [hΔ1K] at hdiff; grind only
+          · have hprev := ihj (by omega) (by omega); grind only
+      have := desc (K₀ - k) (by omega) (by omega)
+      have heq : K₀ - (K₀ - k) = k := by omega
+      rw [heq] at this; exact this
+    have hgrow : ∀ j, j ≤ K₀ → 0 < j → 0 < d j := by
+      intro j
+      induction j with
+      | zero => intro _ h0; omega
+      | succ j ihj =>
+        intro hle _
+        have hstep := hΔ1pos j (by omega)
+        dsimp only [Δ1] at hstep
+        by_cases hj0 : j = 0
+        · subst hj0; rw [hd0] at hstep; grind only
+        · have hprev := ihj (by omega) (by omega); grind only
+    have := hgrow K₀ (Nat.le_refl _) (by omega)
+    rw [hdK] at this
+    grind only
+  have hge : ∀ m, 0 ≤ d (K₀ + m) ∧ 0 ≤ Δ1 (K₀ + m) := by
+    intro m
+    induction m with
+    | zero => rw [Nat.add_zero, hdK, hΔ1K]; exact ⟨Rat.le_refl, Rat.le_refl⟩
+    | succ m ih =>
+      have hΔ2m : 0 ≤ Δ2 (K₀ + m) := by
+        by_cases hm0 : m = 0
+        · subst hm0; simpa using hΔ2K
+        · exact Rat.le_of_lt (rat_lt_of_le_of_lt hΔ2K (hΔ2_inc K₀ (K₀ + m) (by omega)))
+      have heq : K₀ + (m + 1) = K₀ + m + 1 := by omega
+      rw [heq]; dsimp only [Δ2, Δ1] at hΔ2m ih ⊢; grind only
+  intro k
+  by_cases hk : K₀ ≤ k
+  · obtain ⟨m, rfl⟩ := Nat.exists_eq_add_of_le hk
+    exact (hge m).1
+  · apply Classical.byContradiction
+    intro hneg
+    have hlt : d k < 0 := by grind only
+    have hexMin : ∀ n, 1 ≤ n → ∃ m, m < n ∧ ∀ j, j < n → d m ≤ d j := by
+      intro n
+      induction n with
+      | zero => intro h; omega
+      | succ n ihn =>
+        intro _
+        by_cases hn0 : n = 0
+        · subst hn0
+          refine ⟨0, by decide, fun j hj => ?_⟩
+          have : j = 0 := by omega
+          subst this
+          exact Rat.le_refl
+        · obtain ⟨m, hmLt, hmMin⟩ := ihn (by omega)
+          by_cases hcmp : d m ≤ d n
+          · refine ⟨m, by omega, fun j hj => ?_⟩
+            by_cases hjn : j = n
+            · subst hjn; exact hcmp
+            · exact hmMin j (by omega)
+          · refine ⟨n, Nat.lt_succ_self n, fun j hj => ?_⟩
+            by_cases hjn : j = n
+            · subst hjn; exact Rat.le_refl
+            · exact Rat.le_trans (by grind only) (hmMin j (by omega))
+    obtain ⟨m, hmLt, hmMin⟩ := hexMin K₀ hK₀
+    have hdmNeg : d m < 0 := rat_lt_of_le_of_lt (hmMin k (by omega)) hlt
+    have hmPos : 0 < m := by
+      apply Classical.byContradiction
+      intro h0
+      have hm0 : m = 0 := by omega
+      subst hm0; rw [hd0] at hdmNeg; grind only
+    have hleft : Δ1 (m - 1) ≤ 0 := by
+      dsimp only [Δ1]
+      have h1 : m - 1 + 1 = m := by omega
+      rw [h1]; have := hmMin (m - 1) (by omega); grind only
+    have hright : 0 ≤ Δ1 m := by
+      dsimp only [Δ1]
+      by_cases hm1 : m + 1 = K₀
+      · rw [hm1, hdK]; grind only
+      · have := hmMin (m + 1) (by omega); grind only
+    have hΔ2m : 0 ≤ Δ2 (m - 1) := by
+      dsimp only [Δ2]
+      have h1 : m - 1 + 1 = m := by omega
+      rw [h1]; grind only
+    have hgrowΔ1 : ∀ j, m < j → 0 < Δ1 j := by
+      intro j hj
+      obtain ⟨t, rfl⟩ := Nat.exists_eq_add_of_le (Nat.succ_le_of_lt hj)
+      induction t with
+      | zero =>
+        have hpos2 : 0 < Δ2 m :=
+          rat_lt_of_le_of_lt hΔ2m (hΔ2_inc (m - 1) m (by omega))
+        dsimp only [Δ2] at hpos2; grind only
+      | succ t iht =>
+        have hprev := iht (by omega)
+        have hpos2 : 0 < Δ2 (m + 1 + t) :=
+          rat_lt_of_le_of_lt hΔ2m (hΔ2_inc (m - 1) (m + 1 + t) (by omega))
+        have heq : m + 1 + (t + 1) = m + 1 + t + 1 := by omega
+        rw [heq]; dsimp only [Δ2] at hpos2; grind only
+    have hcontra := hgrowΔ1 K₀ hmLt
+    rw [hΔ1K] at hcontra
+    grind only
+
+private theorem secantQ0_ge_pow {M : Nat} (hM : 1 ≤ M) {r : Rat} (hr0 : 0 < r) (hr1 : r < 1) :
+    ∀ k : Nat, ratPow r k ≤ secantQ0 M r ((k : Rat) * (1 / (M : Rat))) := by
+  let h : Rat := 1 / (M : Rat)
+  let d (k : Nat) : Rat := secantQ0 M r ((k : Rat) * h) - ratPow r k
+  obtain ⟨h0, hK, hK1⟩ := secantQ0_at_knots hM (r := r)
+  have hd0 : d 0 = 0 := by
+    dsimp only [d]; rw [Rat.natCast_ofNat, Rat.zero_mul, h0, ratPow_zero]; grind only
+  have hdK : d (3 * M) = 0 := by dsimp only [d]; rw [hK]; grind only
+  have hdK1 : d (3 * M + 1) = 0 := by dsimp only [d]; rw [hK1]; grind only
+  have hinc : ∀ k, (d (k + 2) - 2 * d (k + 1) + d k) < (d (k + 3) - 2 * d (k + 2) + d (k + 1)) := by
+    intro k
+    dsimp only [d, secantQ0]
+    have hk1 : ((k + 1 : Nat) : Rat) = (k : Rat) + 1 := by rw [Rat.natCast_add, Rat.natCast_ofNat]
+    have hk2 : ((k + 2 : Nat) : Rat) = (k : Rat) + 2 := by rw [Rat.natCast_add, Rat.natCast_ofNat]
+    have hk3 : ((k + 3 : Nat) : Rat) = (k : Rat) + 3 := by rw [Rat.natCast_add, Rat.natCast_ofNat]
+    have hr1' : ratPow r (k + 1) = r * ratPow r k := rfl
+    have hr2' : ratPow r (k + 2) = r * (r * ratPow r k) := rfl
+    have hr3' : ratPow r (k + 3) = r * (r * (r * ratPow r k)) := rfl
+    rw [hk1, hk2, hk3, hr1', hr2', hr3']
+    have hpos : 0 < ratPow r k * ((1 - r) * ((1 - r) * (1 - r))) :=
+      Rat.mul_pos (ratPow_pos hr0 k)
+        (Rat.mul_pos (by grind only) (Rat.mul_pos (by grind only) (by grind only)))
+    grind only
+  intro k
+  have := nonneg_of_strict_inc_diff2 d (3 * M) (by omega) hd0 hdK hdK1 hinc k
+  dsimp only [d] at this
+  grind only
+
+/-- **Pure-Rational Discrete-Secant Quadratic MGF Bound (`discrete_secant_quad_mgf_bound`)**:
+For ANY grid resolution `M ≥ 1`, decay `0 < r < 1`, expectation `μ`, random variable `X`
+with `μ.E X = 1` and `μ.E (X^2) ≤ 3`, and integer bin index `kOf ω` bracketing
+`kOf ω / M ≤ X ω ≤ (kOf ω + 1) / M`:
+`μ.E (fun ω => r^{kOf ω + 1}) ≤ (2 + r^{3 M}) / 3 + 1 / (36 M^2)`.
+Requires zero `Real`, zero `exp`, zero `log` — pure `Rat` algebra + discrete Rolle! -/
+theorem discrete_secant_quad_mgf_bound {Ω : Type} (μ : LinExpect Ω)
+    (X : Ω → Rat) (kOf : Ω → Nat) (M : Nat) (hM : 1 ≤ M) (r : Rat)
+    (hr0 : 0 < r) (hr1 : r < 1)
+    (hE1 : μ.E X = 1) (hE2 : μ.E (fun ω => X ω * X ω) ≤ 3)
+    (hbracket : ∀ ω, (kOf ω : Rat) * (1 / (M : Rat)) ≤ X ω ∧
+      X ω ≤ ((kOf ω + 1 : Nat) : Rat) * (1 / (M : Rat))) :
+    μ.E (fun ω => ratPow r (kOf ω + 1)) ≤
+      (2 + ratPow r (3 * M)) / 3 + 1 / (36 * ((M : Rat) * (M : Rat))) := by
+  let h : Rat := 1 / (M : Rat)
+  have hMpos : (0 : Rat) < (M : Rat) := Rat.natCast_pos.mpr (by omega)
+  have hhPos : 0 < h := by unfold h; rw [Rat.div_def, Rat.one_mul]; exact Rat.inv_pos.mpr hMpos
+  obtain ⟨hCpos, hCle⟩ := secantC_bounds hM hr0 hr1
+  have hpt : ∀ ω, ratPow r (kOf ω + 1) ≤ secantQ0 M r (X ω) + secantC M r * (h * h) / 4 := by
+    intro ω
+    obtain ⟨hlo, hhi⟩ := hbracket ω
+    let u : Rat := (kOf ω : Rat) * h
+    let v : Rat := ((kOf ω + 1 : Nat) : Rat) * h
+    have hvEq : v = u + h := by
+      unfold u v; rw [Rat.natCast_add, Rat.natCast_ofNat, Rat.add_mul, Rat.one_mul]
+    let t : Rat := (X ω - u) / h
+    have ht0 : 0 ≤ t := Rat.mul_nonneg (by grind only) (Rat.le_of_lt (Rat.inv_pos.mpr hhPos))
+    have ht1 : t ≤ 1 := by
+      have hsub : X ω - u ≤ h := by grind only
+      have hmul := Rat.mul_le_mul_of_nonneg_right hsub (Rat.le_of_lt (Rat.inv_pos.mpr hhPos))
+      rw [Rat.mul_inv_cancel _ (Rat.ne_of_gt hhPos)] at hmul
+      exact hmul
+    have hxEq : X ω = (1 - t) * u + t * (u + h) := by
+      unfold t
+      have hth : ((X ω - u) / h) * h = X ω - u := Rat.div_mul_cancel (Rat.ne_of_gt hhPos)
+      grind only
+    have hchord :
+        secantQ0 M r (X ω) =
+        (1 - t) * secantQ0 M r u + t * secantQ0 M r (u + h) -
+          secantC M r * (t * (1 - t)) * (h * h) := by
+      rw [hxEq]; unfold secantQ0; grind only
+    have htprod : t * (1 - t) ≤ 1 / 4 := by
+      have hsq : 0 ≤ (2 * t - 1) * (2 * t - 1) := rat_sq_nonneg _
+      grind only
+    have hqu : ratPow r (kOf ω + 1) ≤ secantQ0 M r u :=
+      Rat.le_trans (ratPow_antitone_exp (Rat.le_of_lt hr0) (Rat.le_of_lt hr1) (Nat.le_succ _))
+        (secantQ0_ge_pow hM hr0 hr1 (kOf ω))
+    have hqv : ratPow r (kOf ω + 1) ≤ secantQ0 M r (u + h) := by
+      rw [← hvEq]; exact secantQ0_ge_pow hM hr0 hr1 (kOf ω + 1)
+    have hconv : ratPow r (kOf ω + 1) ≤ (1 - t) * secantQ0 M r u + t * secantQ0 M r (u + h) := by
+      have h1 := Rat.mul_le_mul_of_nonneg_left hqu (by grind only : 0 ≤ 1 - t)
+      have h2 := Rat.mul_le_mul_of_nonneg_left hqv ht0
+      grind only
+    have herr : secantC M r * (t * (1 - t)) * (h * h) ≤ secantC M r * (h * h) / 4 := by
+      have h1 := Rat.mul_le_mul_of_nonneg_left htprod (Rat.le_of_lt hCpos)
+      have h2 := Rat.mul_le_mul_of_nonneg_right h1 (Rat.mul_nonneg (Rat.le_of_lt hhPos) (Rat.le_of_lt hhPos))
+      grind only
+    rw [hchord]; grind only
+  have hE := μ.mono hpt
+  have hQexp : μ.E (fun ω => secantQ0 M r (X ω) + secantC M r * (h * h) / 4) =
+      (1 + secantB M r * μ.E X + secantC M r * μ.E (fun ω => X ω * X ω)) +
+        secantC M r * (h * h) / 4 := by
+    have h1 : (fun ω => secantQ0 M r (X ω) + secantC M r * (h * h) / 4) =
+        (fun ω => ((1 + secantB M r * X ω) + secantC M r * (X ω * X ω)) +
+          secantC M r * (h * h) / 4) := funext fun _ => by unfold secantQ0; rfl
+    rw [h1, μ.add, μ.add, μ.add, μ.const, μ.const, μ.smul, μ.smul]
+  rw [hQexp, hE1] at hE
+  have hCstep : secantC M r * μ.E (fun ω => X ω * X ω) ≤ secantC M r * 3 :=
+    Rat.mul_le_mul_of_nonneg_left hE2 (Rat.le_of_lt hCpos)
+  have h1B3C : 1 + secantB M r * 1 + secantC M r * 3 = (2 + ratPow r (3 * M)) / 3 := by
+    unfold secantB; grind only
+  have hepsLe : secantC M r * (h * h) / 4 ≤ 1 / (36 * ((M : Rat) * (M : Rat))) := by
+    have hhSq : h * h = 1 / ((M : Rat) * (M : Rat)) := by
+      unfold h
+      have hMne : (M : Rat) ≠ 0 := Rat.ne_of_gt hMpos
+      have hM2pos : 0 < (M : Rat) * (M : Rat) := Rat.mul_pos hMpos hMpos
+      have hM2ne : (M : Rat) * (M : Rat) ≠ 0 := Rat.ne_of_gt hM2pos
+      have hmul : ((1 / (M : Rat)) * (1 / (M : Rat))) * ((M : Rat) * (M : Rat)) =
+          (1 / ((M : Rat) * (M : Rat))) * ((M : Rat) * (M : Rat)) := by
+        rw [Rat.div_mul_cancel hM2ne]
+        calc
+          ((1 / (M : Rat)) * (1 / (M : Rat))) * ((M : Rat) * (M : Rat))
+            = ((1 / (M : Rat)) * (M : Rat)) * ((1 / (M : Rat)) * (M : Rat)) := by grind only
+          _ = 1 * 1 := by rw [Rat.div_mul_cancel hMne]
+          _ = 1 := Rat.one_mul 1
+      exact Rat.le_antisymm
+        (Rat.le_of_mul_le_mul_right (by rw [hmul]; exact Rat.le_refl) hM2pos)
+        (Rat.le_of_mul_le_mul_right (by rw [hmul]; exact Rat.le_refl) hM2pos)
+    have h1 := Rat.mul_le_mul_of_nonneg_right hCle
+      (Rat.mul_nonneg (Rat.le_of_lt hhPos) (Rat.le_of_lt hhPos))
+    rw [hhSq] at h1
+    have h1d : secantC M r * (h * h) / 4 ≤ (1 / 9 : Rat) * (1 / ((M : Rat) * (M : Rat))) / 4 := by
+      have h4 := Rat.mul_le_mul_of_nonneg_right h1 (by grind only : (0 : Rat) ≤ 1 / 4)
+      rw [← hhSq] at h4
+      have hl : secantC M r * (h * h) / 4 = secantC M r * (h * h) * (1 / 4) := by grind only
+      have hr : (1 / 9 : Rat) * (1 / ((M : Rat) * (M : Rat))) / 4 =
+          (1 / 9 : Rat) * (h * h) * (1 / 4) := by rw [hhSq]; grind only
+      rw [hl, hr]; exact h4
+    have h2 : (1 / 9 : Rat) * (1 / ((M : Rat) * (M : Rat))) / 4 =
+        1 / (36 * ((M : Rat) * (M : Rat))) := by
+      have hm2ne : (M : Rat) * (M : Rat) ≠ 0 := Rat.ne_of_gt (Rat.mul_pos hMpos hMpos)
+      have hpos36 : 0 < 36 * ((M : Rat) * (M : Rat)) :=
+        Rat.mul_pos (by grind only) (Rat.mul_pos hMpos hMpos)
+      have h36 : 36 * ((M : Rat) * (M : Rat)) ≠ 0 := Rat.ne_of_gt hpos36
+      have hmul : ((1 / 9 : Rat) * (1 / ((M : Rat) * (M : Rat))) / 4) * (36 * ((M : Rat) * (M : Rat))) =
+          (1 / (36 * ((M : Rat) * (M : Rat)))) * (36 * ((M : Rat) * (M : Rat))) := by
+        rw [Rat.div_mul_cancel h36]
+        have : ((1 / 9 : Rat) * (1 / ((M : Rat) * (M : Rat))) / 4) * (36 * ((M : Rat) * (M : Rat))) =
+            (1 / ((M : Rat) * (M : Rat))) * ((M : Rat) * (M : Rat)) := by grind only
+        rw [this, Rat.div_mul_cancel hm2ne]
+      exact Rat.le_antisymm
+        (Rat.le_of_mul_le_mul_right (by rw [hmul]; exact Rat.le_refl) hpos36)
+        (Rat.le_of_mul_le_mul_right (by rw [hmul]; exact Rat.le_refl) hpos36)
+    exact Rat.le_trans h1d (by rw [h2]; exact Rat.le_refl)
+  grind only
+
+/-! ### Tiny-Power Kernel Certificates (`< 1 ms` in Lean's Kernel) -/
+
+private theorem pz_256_pow_lt_two_neg_144 :
+    ratPow (2773 / 4096 : Rat) 256 < 1 / ((2 ^ 144 : Nat) : Rat) := by
+  have h16 : ratPow (2773 / 4096 : Rat) 16 < 1 / ((2 ^ 9 : Nat) : Rat) := by decide +kernel
+  have hpow := ratPow_strict_mono_base (ratPow_nonneg (by grind only) 16) h16 (n := 16) (by decide)
+  rw [← ratPow_mul] at hpow
+  have h256 : 16 * 16 = 256 := by decide
+  rw [h256] at hpow
+  rw [ratPow_div_distrib (x := 1), ratPow_natCast] at hpow
+  have h1 : ratPow (1 : Rat) 16 = 1 := by decide +kernel
+  rw [h1, ← Nat.pow_mul] at hpow
+  exact hpow
+
+private theorem secant_256_pow_lt_two_neg_140 :
+    let r : Rat := 509 / 512
+    let mu : Rat := (2 + ratPow r (3 * 256)) / 3 + 1 / (36 * ((256 : Rat) * (256 : Rat)))
+    ratPow mu 256 / ratPow r (511 + 256) < 1 / ((2 ^ 140 : Nat) : Rat) := by
+  intro r mu
+  have hr16 : ratPow r 16 ≤ (911 / 1000 : Rat) := by decide +kernel
+  have hr96 : ratPow r 96 ≤ (572 / 1000 : Rat) := by
+    have h6 := ratPow_mono_base (ratPow_nonneg (by grind only) 16) hr16 6
+    rw [← ratPow_mul] at h6
+    have hnum : ratPow (911 / 1000 : Rat) 6 ≤ (572 / 1000 : Rat) := by decide +kernel
+    exact Rat.le_trans h6 hnum
+  have hr768 : ratPow r (3 * 256) ≤ (12 / 1000 : Rat) := by
+    have h8 := ratPow_mono_base (ratPow_nonneg (by grind only) 96) hr96 8
+    rw [← ratPow_mul] at h8
+    have hnum : ratPow (572 / 1000 : Rat) 8 ≤ (12 / 1000 : Rat) := by decide +kernel
+    exact Rat.le_trans h8 hnum
+  have hmuLe : mu ≤ (671 / 1000 : Rat) := by
+    have hnum : (2 + (12 / 1000 : Rat)) / 3 + 1 / (36 * ((256 : Rat) * (256 : Rat))) ≤
+        (671 / 1000 : Rat) := by decide +kernel
+    unfold mu; grind only
+  have hmuNN : 0 ≤ mu := by
+    unfold mu
+    have h1 := ratPow_nonneg (by grind only : (0 : Rat) ≤ r) (3 * 256)
+    have h2 : (0 : Rat) ≤ 1 / (36 * ((256 : Rat) * (256 : Rat))) := by grind only
+    grind only
+  have hrPos : 0 < r := by grind only
+  have hrLe1 : r ≤ 1 := by grind only
+  have hsplit : ratPow mu 256 / ratPow r (511 + 256) = r * ratPow (mu / ratPow r 3) 256 := by
+    rw [ratPow_div_distrib (x := mu), ← ratPow_mul]
+    have h768 : ratPow r (3 * 256) = ratPow r (511 + 256) * r := by
+      have h1 : 3 * 256 = (511 + 256) + 1 := by decide
+      rw [h1, ratPow_add, show ratPow r 1 = r by simp [ratPow]]
+    rw [h768]
+    have h767pos : 0 < ratPow r (511 + 256) := ratPow_pos hrPos _
+    have h767ne : ratPow r (511 + 256) ≠ 0 := Rat.ne_of_gt h767pos
+    have hprodPos : 0 < ratPow r (511 + 256) * r := Rat.mul_pos h767pos hrPos
+    have hprodNe : ratPow r (511 + 256) * r ≠ 0 := Rat.ne_of_gt hprodPos
+    have heq : (ratPow mu 256 / ratPow r (511 + 256)) * (ratPow r (511 + 256) * r) =
+        (r * (ratPow mu 256 / (ratPow r (511 + 256) * r))) * (ratPow r (511 + 256) * r) := by
+      rw [Rat.mul_assoc r, Rat.div_mul_cancel hprodNe]
+      have : (ratPow mu 256 / ratPow r (511 + 256)) * (ratPow r (511 + 256) * r) =
+          ((ratPow mu 256 / ratPow r (511 + 256)) * ratPow r (511 + 256)) * r := by grind only
+      rw [this, Rat.div_mul_cancel h767ne]; grind only
+    exact Rat.le_antisymm
+      (Rat.le_of_mul_le_mul_right (by rw [heq]; exact Rat.le_refl) hprodPos)
+      (Rat.le_of_mul_le_mul_right (by rw [heq]; exact Rat.le_refl) hprodPos)
+  rw [hsplit]
+  have hratio : mu / ratPow r 3 ≤ (683 / 1000 : Rat) := by
+    have h1 := Rat.mul_le_mul_of_nonneg_right hmuLe (Rat.le_of_lt (Rat.inv_pos.mpr (ratPow_pos hrPos 3)))
+    rw [← Rat.div_def] at h1
+    have hnum : (671 / 1000 : Rat) / ratPow r 3 ≤ (683 / 1000 : Rat) := by decide +kernel
+    exact Rat.le_trans h1 hnum
+  have hratioNN : 0 ≤ mu / ratPow r 3 :=
+    Rat.mul_nonneg hmuNN (Rat.le_of_lt (Rat.inv_pos.mpr (ratPow_pos hrPos 3)))
+  have hpowLe : ratPow (mu / ratPow r 3) 256 ≤ ratPow (683 / 1000 : Rat) 256 :=
+    ratPow_mono_base hratioNN hratio 256
+  have hrMul : r * ratPow (mu / ratPow r 3) 256 ≤ ratPow (683 / 1000 : Rat) 256 := by
+    have h1 := Rat.mul_le_mul_of_nonneg_right hrLe1 (ratPow_nonneg hratioNN 256)
+    rw [Rat.one_mul] at h1
+    exact Rat.le_trans h1 hpowLe
+  have h8 : ratPow (683 / 1000 : Rat) 8 ≤ (474 / 10000 : Rat) := by decide +kernel
+  have h64 : ratPow (683 / 1000 : Rat) 64 < 1 / ((2 ^ 35 : Nat) : Rat) := by
+    have hm := ratPow_mono_base (ratPow_nonneg (by grind only) 8) h8 8
+    rw [← ratPow_mul] at hm
+    have hnum : ratPow (474 / 10000 : Rat) 8 < 1 / ((2 ^ 35 : Nat) : Rat) := by decide +kernel
+    exact rat_lt_of_le_of_lt hm hnum
+  have h256 := ratPow_strict_mono_base (ratPow_nonneg (by grind only) 64) h64 (n := 4) (by decide)
+  rw [← ratPow_mul, ratPow_div_distrib (x := 1), ratPow_natCast] at h256
+  have h1 : ratPow (1 : Rat) 4 = 1 := by decide +kernel
+  rw [h1, ← Nat.pow_mul] at h256
+  exact rat_lt_of_le_of_lt hrMul h256
+
+private theorem projNorm2Sq_eq_zero_of_all_below {M : Nat} (w : Fin M → Int)
+    (thr : Rat) {R : Nat} (J : Fin R → Fin M → Int) :
+    (∀ r : Fin R, (dotFin w (J r) : Rat) * (dotFin w (J r) : Rat) < thr) ∨
+      thr ≤ (projNorm2Sq w J : Rat) := by
+  induction R with
+  | zero => left; intro r; exact Fin.elim0 r
+  | succ R ih =>
+    by_cases h0 : thr ≤ (dotFin w (J 0) : Rat) * (dotFin w (J 0) : Rat)
+    · right
+      rw [projNorm2Sq, Rat.natCast_add, int_natAbs_sq_cast_rat]
+      have hnn : (0 : Rat) ≤ (projNorm2Sq w (fun r => J r.succ) : Rat) := Rat.natCast_nonneg
+      grind only
+    · rcases ih (fun r => J r.succ) with hall | hge
+      · left
+        intro r
+        cases r using Fin.cases with
+        | zero => grind only
+        | succ j => exact hall j
+      · right
+        rw [projNorm2Sq, Rat.natCast_add]
+        have hnn : (0 : Rat) ≤ (((dotFin w (J 0)).natAbs * (dotFin w (J 0)).natAbs : Nat) : Rat) :=
+          Rat.natCast_nonneg
+        grind only
+
+/-- **CLT-Free Exponential Lower-Tail Anti-Concentration across `R = 256` Rows
+(`bin1_256_clt_free_lower_tail`)**:
+For ANY dimension `M : Nat` and ANY nonzero integer vector `w : Fin M → Int`, across
+`R = 256` independent `Bin1` (and Rademacher) rows:
+1. **Elementary Paley–Zygmund (`θ = 1/64`)**:
+   - `Bin1`: `Pr[‖J w‖₂² < (1/128) ‖w‖₂²] ≤ (2773 / 4096)^256 < 2^{-144}`,
+   - Rademacher: `Pr[‖J w‖₂² < (1/64) ‖w‖₂²] ≤ (2773 / 4096)^256 < 2^{-144}`.
+2. **Pure-Rational Discrete-Secant MGF (`M_grid = 256, r = 509/512`)**:
+   - `Bin1`: `Pr[‖J w‖₂² < ‖w‖₂²] < 2^{-140}`,
+   - Rademacher: `Pr[‖J w‖₂² < 2 ‖w‖₂²] < 2^{-140}`. -/
+theorem bin1_256_clt_free_lower_tail {M : Nat} (w : Fin M → Int) (hnz : ∃ i, w i ≠ 0) :
+    (iidExpect (bin1Expect M) 256).E (fun J =>
+      if (projNorm2Sq w (fun r i => bin1Val (J r i)) : Rat) < (1 / 128 : Rat) * (norm2Sq w : Rat)
+      then 1 else 0) < 1 / ((2 ^ 144 : Nat) : Rat) ∧
+    (iidExpect (radExpect M) 256).E (fun J =>
+      if (projNorm2Sq w (fun r i => radSign (J r i)) : Rat) < (1 / 64 : Rat) * (norm2Sq w : Rat)
+      then 1 else 0) < 1 / ((2 ^ 144 : Nat) : Rat) ∧
+    (iidExpect (bin1Expect M) 256).E (fun J =>
+      if projNorm2Sq w (fun r i => bin1Val (J r i)) < norm2Sq w
+      then 1 else 0) < 1 / ((2 ^ 140 : Nat) : Rat) ∧
+    (iidExpect (radExpect M) 256).E (fun J =>
+      if projNorm2Sq w (fun r i => radSign (J r i)) < 2 * norm2Sq w
+      then 1 else 0) < 1 / ((2 ^ 140 : Nat) : Rat) := by
+  have hDpos : 0 < norm2Sq w := norm2Sq_pos_of_nonzero w hnz
+  have hDposR : (0 : Rat) < (norm2Sq w : Rat) := Rat.natCast_pos.mpr hDpos
+  -- Part 1a: Bin1 Paley-Zygmund at θ = 1/64
+  have h1a :
+      (iidExpect (bin1Expect M) 256).E (fun J =>
+        if (projNorm2Sq w (fun r i => bin1Val (J r i)) : Rat) < (1 / 128 : Rat) * (norm2Sq w : Rat)
+        then 1 else 0) < 1 / ((2 ^ 144 : Nat) : Rat) := by
+    let good : (Fin M → Fin 4) → Bool := fun s =>
+      decide ((1 / 128 : Rat) * (norm2Sq w : Rat) ≤
+        (dotFin w (fun i => bin1Val (s i)) : Rat) * (dotFin w (fun i => bin1Val (s i)) : Rat))
+    have hp := bin1_paley_zygmund_row w hnz (1 / 64 : Rat) (by grind only) (by grind only)
+    have hpeq : ((1 - (1 / 64 : Rat)) * (1 - (1 / 64 : Rat))) / 3 = (1323 / 4096 : Rat) := by grind only
+    have hth : ((1 / 64 : Rat) / 2) = (1 / 128 : Rat) := by grind only
+    rw [hpeq, hth] at hp
+    have hpBool : (1323 / 4096 : Rat) ≤ (bin1Expect M).E (fun r => if good r then 1 else 0) := by
+      have heq : (fun r => if good r then (1 : Rat) else 0) =
+          (fun r => if (1 / 128 : Rat) * (norm2Sq w : Rat) ≤
+            (dotFin w (fun i => bin1Val (r i)) : Rat) * (dotFin w (fun i => bin1Val (r i)) : Rat)
+            then 1 else 0) := by
+        funext r; dsimp only [good]
+        by_cases h : (1 / 128 : Rat) * (norm2Sq w : Rat) ≤
+          (dotFin w (fun i => bin1Val (r i)) : Rat) * (dotFin w (fun i => bin1Val (r i)) : Rat) <;>
+          simp [h]
+      rw [heq]; exact hp
+    have hch := (binomial_chernoff_lower_tail (bin1Expect M) good (1323 / 4096) hpBool 256).2
+    have hsub : 1 - (1323 / 4096 : Rat) = (2773 / 4096 : Rat) := by grind only
+    rw [hsub] at hch
+    have hle : (iidExpect (bin1Expect M) 256).E (fun J =>
+        if (projNorm2Sq w (fun r i => bin1Val (J r i)) : Rat) < (1 / 128 : Rat) * (norm2Sq w : Rat)
+        then 1 else 0) ≤
+        (iidExpect (bin1Expect M) 256).E (fun J => if countGood good J = 0 then 1 else 0) := by
+      apply (iidExpect (bin1Expect M) 256).mono
+      intro J
+      by_cases hlt : (projNorm2Sq w (fun r i => bin1Val (J r i)) : Rat) < (1 / 128 : Rat) * (norm2Sq w : Rat)
+      · have hcount0 : countGood good J = 0 := by
+          have hall : ∀ r : Fin 256, good (J r) = false := by
+            rcases projNorm2Sq_eq_zero_of_all_below w ((1 / 128 : Rat) * (norm2Sq w : Rat))
+              (fun r i => bin1Val (J r i)) with h | hge
+            · intro r; dsimp only [good]; exact _root_.decide_eq_false (by have := h r; grind only)
+            · grind only
+          have aux : ∀ {n : Nat} (K : Fin n → (Fin M → Fin 4)),
+              (∀ r, good (K r) = false) → countGood good K = 0 := by
+            intro n; induction n with
+            | zero => intros; rfl
+            | succ n ihn =>
+              intro K hK
+              rw [countGood, hK 0, ihn (fun r => K r.succ) (fun r => hK r.succ)]
+              rfl
+          exact aux J hall
+        simp [hlt, hcount0]
+      · simp only [hlt, ↓reduceIte]; split <;> grind only
+    exact rat_lt_of_le_of_lt (Rat.le_trans hle hch) pz_256_pow_lt_two_neg_144
+  -- Part 1b: Rademacher Paley-Zygmund at θ = 1/64
+  have h1b :
+      (iidExpect (radExpect M) 256).E (fun J =>
+        if (projNorm2Sq w (fun r i => radSign (J r i)) : Rat) < (1 / 64 : Rat) * (norm2Sq w : Rat)
+        then 1 else 0) < 1 / ((2 ^ 144 : Nat) : Rat) := by
+    let good : (Fin M → Bool) → Bool := fun s =>
+      decide ((1 / 64 : Rat) * (norm2Sq w : Rat) ≤
+        (dotFin w (fun i => radSign (s i)) : Rat) * (dotFin w (fun i => radSign (s i)) : Rat))
+    have hp := rademacher_paley_zygmund_row w hnz (1 / 64 : Rat) (by grind only) (by grind only)
+    have hpeq : ((1 - (1 / 64 : Rat)) * (1 - (1 / 64 : Rat))) / 3 = (1323 / 4096 : Rat) := by grind only
+    rw [hpeq] at hp
+    have hpBool : (1323 / 4096 : Rat) ≤ (radExpect M).E (fun r => if good r then 1 else 0) := by
+      have heq : (fun r => if good r then (1 : Rat) else 0) =
+          (fun r => if (1 / 64 : Rat) * (norm2Sq w : Rat) ≤
+            (dotFin w (fun i => radSign (r i)) : Rat) * (dotFin w (fun i => radSign (r i)) : Rat)
+            then 1 else 0) := by
+        funext r; dsimp only [good]
+        by_cases h : (1 / 64 : Rat) * (norm2Sq w : Rat) ≤
+          (dotFin w (fun i => radSign (r i)) : Rat) * (dotFin w (fun i => radSign (r i)) : Rat) <;>
+          simp [h]
+      rw [heq]; exact hp
+    have hch := (binomial_chernoff_lower_tail (radExpect M) good (1323 / 4096) hpBool 256).2
+    have hsub : 1 - (1323 / 4096 : Rat) = (2773 / 4096 : Rat) := by grind only
+    rw [hsub] at hch
+    have hle : (iidExpect (radExpect M) 256).E (fun J =>
+        if (projNorm2Sq w (fun r i => radSign (J r i)) : Rat) < (1 / 64 : Rat) * (norm2Sq w : Rat)
+        then 1 else 0) ≤
+        (iidExpect (radExpect M) 256).E (fun J => if countGood good J = 0 then 1 else 0) := by
+      apply (iidExpect (radExpect M) 256).mono
+      intro J
+      by_cases hlt : (projNorm2Sq w (fun r i => radSign (J r i)) : Rat) < (1 / 64 : Rat) * (norm2Sq w : Rat)
+      · have hcount0 : countGood good J = 0 := by
+          have hall : ∀ r : Fin 256, good (J r) = false := by
+            rcases projNorm2Sq_eq_zero_of_all_below w ((1 / 64 : Rat) * (norm2Sq w : Rat))
+              (fun r i => radSign (J r i)) with h | hge
+            · intro r; dsimp only [good]; exact _root_.decide_eq_false (by have := h r; grind only)
+            · grind only
+          have aux : ∀ {n : Nat} (K : Fin n → (Fin M → Bool)),
+              (∀ r, good (K r) = false) → countGood good K = 0 := by
+            intro n; induction n with
+            | zero => intros; rfl
+            | succ n ihn =>
+              intro K hK
+              rw [countGood, hK 0, ihn (fun r => K r.succ) (fun r => hK r.succ)]
+              rfl
+          exact aux J hall
+        simp [hlt, hcount0]
+      · simp only [hlt, ↓reduceIte]; split <;> grind only
+    exact rat_lt_of_le_of_lt (Rat.le_trans hle hch) pz_256_pow_lt_two_neg_144
+  -- Helper for Parts 2a & 2b: discrete-secant MGF on any row expectation with `E[X] = 1, E[X^2] ≤ 3`
+  have hmgfGen : ∀ {Row : Type} (μ : LinExpect Row) (sqRow : Row → Nat) (scale : Nat),
+      0 < scale →
+      let X (r : Row) : Rat := ((scale * sqRow r : Nat) : Rat) / (norm2Sq w : Rat)
+      μ.E X = 1 →
+      μ.E (fun r => X r * X r) ≤ 3 →
+      (iidExpect μ 256).E (fun J =>
+        if scale * sumFinNat sqRow J < 2 * norm2Sq w then 1 else 0) <
+        1 / ((2 ^ 140 : Nat) : Rat) := by
+    intro Row μ sqRow scale _hscale X hE1 hE2
+    let r : Rat := 509 / 512
+    have hr0 : 0 < r := by grind only
+    have hr1 : r < 1 := by grind only
+    let kOf (row : Row) : Nat := (256 * (scale * sqRow row)) / norm2Sq w
+    have hbracket : ∀ row, (kOf row : Rat) * (1 / (256 : Rat)) ≤ X row ∧
+        X row ≤ ((kOf row + 1 : Nat) : Rat) * (1 / (256 : Rat)) := by
+      intro row
+      have hloN : kOf row * norm2Sq w ≤ 256 * (scale * sqRow row) := Nat.div_mul_le_self _ _
+      have hhiN : 256 * (scale * sqRow row) < (kOf row + 1) * norm2Sq w := by
+        have h := Nat.lt_div_mul_add (a := 256 * (scale * sqRow row)) hDpos
+        rw [Nat.add_mul, Nat.one_mul]; exact h
+      have hloR : ((kOf row : Rat) * (norm2Sq w : Rat)) ≤ 256 * ((scale * sqRow row : Nat) : Rat) := by
+        have := Rat.natCast_le_natCast.mpr hloN
+        simpa [Rat.natCast_mul] using this
+      have hhiR : 256 * ((scale * sqRow row : Nat) : Rat) ≤ ((kOf row + 1 : Nat) : Rat) * (norm2Sq w : Rat) := by
+        have := Rat.natCast_le_natCast.mpr (Nat.le_of_lt hhiN)
+        simpa [Rat.natCast_mul] using this
+      have h256D : (0 : Rat) < 256 * (norm2Sq w : Rat) := Rat.mul_pos (by grind only) hDposR
+      have hinv := Rat.le_of_lt (Rat.inv_pos.mpr h256D)
+      have h1 := Rat.mul_le_mul_of_nonneg_right hloR hinv
+      have h2 := Rat.mul_le_mul_of_nonneg_right hhiR hinv
+      have hDne : (norm2Sq w : Rat) ≠ 0 := Rat.ne_of_gt hDposR
+      have h256ne : (256 : Rat) ≠ 0 := by grind only
+      have hinvSplit : (256 * (norm2Sq w : Rat))⁻¹ = (256 : Rat)⁻¹ * (norm2Sq w : Rat)⁻¹ := by grind only
+      rw [hinvSplit] at h1 h2
+      have hsimpL : (kOf row : Rat) * (norm2Sq w : Rat) * ((256 : Rat)⁻¹ * (norm2Sq w : Rat)⁻¹) =
+          (kOf row : Rat) * (1 / (256 : Rat)) := by
+        rw [Rat.div_def]
+        calc
+          (kOf row : Rat) * (norm2Sq w : Rat) * ((256 : Rat)⁻¹ * (norm2Sq w : Rat)⁻¹)
+            = (kOf row : Rat) * (256 : Rat)⁻¹ * ((norm2Sq w : Rat) * (norm2Sq w : Rat)⁻¹) := by grind only
+          _ = (kOf row : Rat) * (256 : Rat)⁻¹ * 1 := by rw [Rat.mul_inv_cancel _ hDne]
+          _ = (kOf row : Rat) * (1 * (256 : Rat)⁻¹) := by grind only
+      have hsimpM : 256 * ((scale * sqRow row : Nat) : Rat) * ((256 : Rat)⁻¹ * (norm2Sq w : Rat)⁻¹) =
+          X row := by
+        unfold X; rw [Rat.div_def]
+        calc
+          256 * ((scale * sqRow row : Nat) : Rat) * ((256 : Rat)⁻¹ * (norm2Sq w : Rat)⁻¹)
+            = (256 * (256 : Rat)⁻¹) * (((scale * sqRow row : Nat) : Rat) * (norm2Sq w : Rat)⁻¹) := by grind only
+          _ = 1 * (((scale * sqRow row : Nat) : Rat) * (norm2Sq w : Rat)⁻¹) := by rw [Rat.mul_inv_cancel _ h256ne]
+          _ = ((scale * sqRow row : Nat) : Rat) * (norm2Sq w : Rat)⁻¹ := Rat.one_mul _
+      have hsimpR : ((kOf row + 1 : Nat) : Rat) * (norm2Sq w : Rat) * ((256 : Rat)⁻¹ * (norm2Sq w : Rat)⁻¹) =
+          ((kOf row + 1 : Nat) : Rat) * (1 / (256 : Rat)) := by
+        rw [Rat.div_def]
+        calc
+          ((kOf row + 1 : Nat) : Rat) * (norm2Sq w : Rat) * ((256 : Rat)⁻¹ * (norm2Sq w : Rat)⁻¹)
+            = ((kOf row + 1 : Nat) : Rat) * (256 : Rat)⁻¹ * ((norm2Sq w : Rat) * (norm2Sq w : Rat)⁻¹) := by grind only
+          _ = ((kOf row + 1 : Nat) : Rat) * (256 : Rat)⁻¹ * 1 := by rw [Rat.mul_inv_cancel _ hDne]
+          _ = ((kOf row + 1 : Nat) : Rat) * (1 * (256 : Rat)⁻¹) := by grind only
+      rw [hsimpL, hsimpM] at h1
+      rw [hsimpM, hsimpR] at h2
+      exact ⟨h1, h2⟩
+    have hrow := discrete_secant_quad_mgf_bound μ X kOf 256 (by decide) r hr0 hr1 hE1 hE2 hbracket
+    have hsumPlus : ∀ {n : Nat} (J : Fin n → Row),
+        sumFinNat (fun row => kOf row + 1) J = sumFinNat kOf J + n := by
+      intro n; induction n with
+      | zero => intros; rfl
+      | succ n ihn =>
+        intro J; rw [sumFinNat, sumFinNat, ihn (fun i => J i.succ)]; omega
+    have hsumBound : ∀ {n : Nat} (J : Fin n → Row),
+        sumFinNat kOf J * norm2Sq w ≤ 256 * (scale * sumFinNat sqRow J) := by
+      intro n; induction n with
+      | zero => intros; simp [sumFinNat]
+      | succ n ihn =>
+        intro J
+        rw [sumFinNat, sumFinNat, Nat.add_mul, Nat.mul_add, Nat.mul_add]
+        have h0 : kOf (J 0) * norm2Sq w ≤ 256 * (scale * sqRow (J 0)) := Nat.div_mul_le_self _ _
+        have hrest := ihn (fun i => J i.succ)
+        omega
+    have hpt : ∀ J : Fin 256 → Row,
+        ratPow r (511 + 256) * (if scale * sumFinNat sqRow J < 2 * norm2Sq w then (1 : Rat) else 0) ≤
+          prodFin (fun row => ratPow r (kOf row + 1)) J := by
+      intro J
+      rw [← ratPow_sumFinNat (fun row => kOf row + 1) r J, hsumPlus J]
+      split
+      next hlt =>
+        rw [Rat.mul_one]
+        have hkle : sumFinNat kOf J ≤ 511 := by
+          have hb := hsumBound J
+          have h512 : 256 * (scale * sumFinNat sqRow J) < 512 * norm2Sq w := by omega
+          have hlt2 : sumFinNat kOf J * norm2Sq w < 512 * norm2Sq w := Nat.lt_of_le_of_lt hb h512
+          have hltK : sumFinNat kOf J < 512 := Nat.lt_of_mul_lt_mul_right hlt2
+          omega
+        exact ratPow_antitone_exp (Rat.le_of_lt hr0) (Rat.le_of_lt hr1) (by omega)
+      next =>
+        rw [Rat.mul_zero]
+        exact ratPow_nonneg (Rat.le_of_lt hr0) _
+    have hE := (iidExpect μ 256).mono hpt
+    rw [(iidExpect μ 256).smul, iidExpect_prod] at hE
+    have hrowNN : 0 ≤ μ.E (fun row => ratPow r (kOf row + 1)) :=
+      μ.nonneg fun row => ratPow_nonneg (Rat.le_of_lt hr0) _
+    have hpow := ratPow_mono_base hrowNN hrow 256
+    have hcomb := Rat.le_trans hE hpow
+    have hdenPos : 0 < ratPow r (511 + 256) := ratPow_pos hr0 _
+    have hdiv := Rat.mul_le_mul_of_nonneg_right hcomb (Rat.le_of_lt (Rat.inv_pos.mpr hdenPos))
+    have hlhs : (ratPow r (511 + 256) * (iidExpect μ 256).E
+        (fun J => if scale * sumFinNat sqRow J < 2 * norm2Sq w then 1 else 0)) *
+        (ratPow r (511 + 256))⁻¹ =
+        (iidExpect μ 256).E (fun J => if scale * sumFinNat sqRow J < 2 * norm2Sq w then 1 else 0) := by
+      rw [Rat.mul_comm (ratPow r (511 + 256)), Rat.mul_assoc,
+          Rat.mul_inv_cancel _ (Rat.ne_of_gt hdenPos), Rat.mul_one]
+    rw [hlhs, ← Rat.div_def] at hdiv
+    exact rat_lt_of_le_of_lt hdiv secant_256_pow_lt_two_neg_140
+  -- Part 2a: Bin1 (`scale = 2`, so `2 * projNorm2Sq < 2 * norm2Sq ↔ projNorm2Sq < norm2Sq`)
+  have h2a :
+      (iidExpect (bin1Expect M) 256).E (fun J =>
+        if projNorm2Sq w (fun r i => bin1Val (J r i)) < norm2Sq w then 1 else 0) <
+        1 / ((2 ^ 140 : Nat) : Rat) := by
+    let sqRow (s : Fin M → Fin 4) : Nat :=
+      (dotFin w (fun i => bin1Val (s i))).natAbs * (dotFin w (fun i => bin1Val (s i))).natAbs
+    have hsumEq : ∀ {n : Nat} (J : Fin n → (Fin M → Fin 4)),
+        sumFinNat sqRow J = projNorm2Sq w (fun r i => bin1Val (J r i)) := by
+      intro n; induction n with
+      | zero => intros; rfl
+      | succ n ihn => intro J; rw [sumFinNat, projNorm2Sq, ihn (fun r => J r.succ)]
+    obtain ⟨h2, _, h4⟩ := bin1_fourth_moment_exact w
+    have hDne : (norm2Sq w : Rat) ≠ 0 := Rat.ne_of_gt hDposR
+    have hXeq : (fun s : Fin M → Fin 4 => ((2 * sqRow s : Nat) : Rat) / (norm2Sq w : Rat)) =
+        (fun s => (2 / (norm2Sq w : Rat)) *
+          ((dotFin w (fun i => bin1Val (s i)) : Rat) * (dotFin w (fun i => bin1Val (s i)) : Rat))) := by
+      funext s; dsimp only [sqRow]
+      rw [Rat.natCast_mul, int_natAbs_sq_cast_rat, Rat.div_def, Rat.div_def]
+      grind only
+    have hE1 : (bin1Expect M).E (fun s => ((2 * sqRow s : Nat) : Rat) / (norm2Sq w : Rat)) = 1 := by
+      rw [hXeq, (bin1Expect M).smul, h2, Rat.div_def]
+      calc
+        2 * (norm2Sq w : Rat)⁻¹ * ((1 / 2 : Rat) * (norm2Sq w : Rat))
+          = (2 * (1 / 2 : Rat)) * ((norm2Sq w : Rat) * (norm2Sq w : Rat)⁻¹) := by grind only
+        _ = 1 * 1 := by rw [Rat.mul_inv_cancel _ hDne]; grind only
+        _ = 1 := Rat.one_mul 1
+    have hE2 : (bin1Expect M).E (fun s =>
+        (((2 * sqRow s : Nat) : Rat) / (norm2Sq w : Rat)) *
+        (((2 * sqRow s : Nat) : Rat) / (norm2Sq w : Rat))) ≤ 3 := by
+      have hsq : (fun s : Fin M → Fin 4 =>
+          (((2 * sqRow s : Nat) : Rat) / (norm2Sq w : Rat)) *
+          (((2 * sqRow s : Nat) : Rat) / (norm2Sq w : Rat))) =
+          (fun s => (4 / ((norm2Sq w : Rat) * (norm2Sq w : Rat))) *
+            (((dotFin w (fun i => bin1Val (s i)) : Rat) * (dotFin w (fun i => bin1Val (s i)) : Rat)) *
+             ((dotFin w (fun i => bin1Val (s i)) : Rat) * (dotFin w (fun i => bin1Val (s i)) : Rat)))) := by
+        funext s; rw [congrFun hXeq s, Rat.div_def, Rat.div_def]
+        have : ((norm2Sq w : Rat) * (norm2Sq w : Rat))⁻¹ = (norm2Sq w : Rat)⁻¹ * (norm2Sq w : Rat)⁻¹ := by
+          grind only
+        rw [this]; grind only
+      rw [hsq, (bin1Expect M).smul]
+      rw [h2] at h4
+      have h4' : (bin1Expect M).E (fun s =>
+          ((dotFin w (fun i => bin1Val (s i)) : Rat) * (dotFin w (fun i => bin1Val (s i)) : Rat)) *
+          ((dotFin w (fun i => bin1Val (s i)) : Rat) * (dotFin w (fun i => bin1Val (s i)) : Rat))) ≤
+          (3 / 4 : Rat) * ((norm2Sq w : Rat) * (norm2Sq w : Rat)) := by grind only
+      have hfacNN : (0 : Rat) ≤ 4 / ((norm2Sq w : Rat) * (norm2Sq w : Rat)) :=
+        Rat.mul_nonneg (by grind only) (Rat.le_of_lt (Rat.inv_pos.mpr (Rat.mul_pos hDposR hDposR)))
+      have hmul := Rat.mul_le_mul_of_nonneg_left h4' hfacNN
+      have hrhs : (4 / ((norm2Sq w : Rat) * (norm2Sq w : Rat))) *
+          ((3 / 4 : Rat) * ((norm2Sq w : Rat) * (norm2Sq w : Rat))) = 3 := by
+        rw [Rat.div_def]
+        have hne2 : (norm2Sq w : Rat) * (norm2Sq w : Rat) ≠ 0 :=
+          Rat.ne_of_gt (Rat.mul_pos hDposR hDposR)
+        calc
+          4 * ((norm2Sq w : Rat) * (norm2Sq w : Rat))⁻¹ *
+              ((3 / 4 : Rat) * ((norm2Sq w : Rat) * (norm2Sq w : Rat)))
+            = (4 * (3 / 4 : Rat)) *
+              (((norm2Sq w : Rat) * (norm2Sq w : Rat)) * ((norm2Sq w : Rat) * (norm2Sq w : Rat))⁻¹) := by
+              grind only
+          _ = 3 * 1 := by rw [Rat.mul_inv_cancel _ hne2]; grind only
+          _ = 3 := Rat.mul_one 3
+      rw [hrhs] at hmul; exact hmul
+    have hmain := hmgfGen (bin1Expect M) sqRow 2 (by decide) hE1 hE2
+    have hcongr : (fun J : Fin 256 → (Fin M → Fin 4) =>
+        if projNorm2Sq w (fun r i => bin1Val (J r i)) < norm2Sq w then (1 : Rat) else 0) =
+        (fun J => if 2 * sumFinNat sqRow J < 2 * norm2Sq w then 1 else 0) := by
+      funext J; rw [hsumEq J]; by_cases h : projNorm2Sq w (fun r i => bin1Val (J r i)) < norm2Sq w
+      · simp [h, show 2 * projNorm2Sq w (fun r i => bin1Val (J r i)) < 2 * norm2Sq w by omega]
+      · simp [h, show ¬(2 * projNorm2Sq w (fun r i => bin1Val (J r i)) < 2 * norm2Sq w) by omega]
+    rw [hcongr]; exact hmain
+  -- Part 2b: Rademacher (`scale = 1`, `projNorm2Sq < 2 * norm2Sq`)
+  have h2b :
+      (iidExpect (radExpect M) 256).E (fun J =>
+        if projNorm2Sq w (fun r i => radSign (J r i)) < 2 * norm2Sq w then 1 else 0) <
+        1 / ((2 ^ 140 : Nat) : Rat) := by
+    let sqRow (s : Fin M → Bool) : Nat :=
+      (dotFin w (fun i => radSign (s i))).natAbs * (dotFin w (fun i => radSign (s i))).natAbs
+    have hsumEq : ∀ {n : Nat} (J : Fin n → (Fin M → Bool)),
+        sumFinNat sqRow J = projNorm2Sq w (fun r i => radSign (J r i)) := by
+      intro n; induction n with
+      | zero => intros; rfl
+      | succ n ihn => intro J; rw [sumFinNat, projNorm2Sq, ihn (fun r => J r.succ)]
+    obtain ⟨h2, _, h4⟩ := rademacher_fourth_moment_exact w
+    have hDne : (norm2Sq w : Rat) ≠ 0 := Rat.ne_of_gt hDposR
+    have hXeq : (fun s : Fin M → Bool => ((1 * sqRow s : Nat) : Rat) / (norm2Sq w : Rat)) =
+        (fun s => (1 / (norm2Sq w : Rat)) *
+          ((dotFin w (fun i => radSign (s i)) : Rat) * (dotFin w (fun i => radSign (s i)) : Rat))) := by
+      funext s; dsimp only [sqRow]
+      rw [Nat.one_mul, int_natAbs_sq_cast_rat, Rat.div_def, Rat.div_def]
+      grind only
+    have hE1 : (radExpect M).E (fun s => ((1 * sqRow s : Nat) : Rat) / (norm2Sq w : Rat)) = 1 := by
+      rw [hXeq, (radExpect M).smul, h2, Rat.div_def, Rat.one_mul, Rat.inv_mul_cancel _ hDne]
+    have hE2 : (radExpect M).E (fun s =>
+        (((1 * sqRow s : Nat) : Rat) / (norm2Sq w : Rat)) *
+        (((1 * sqRow s : Nat) : Rat) / (norm2Sq w : Rat))) ≤ 3 := by
+      have hsq : (fun s : Fin M → Bool =>
+          (((1 * sqRow s : Nat) : Rat) / (norm2Sq w : Rat)) *
+          (((1 * sqRow s : Nat) : Rat) / (norm2Sq w : Rat))) =
+          (fun s => (1 / ((norm2Sq w : Rat) * (norm2Sq w : Rat))) *
+            (((dotFin w (fun i => radSign (s i)) : Rat) * (dotFin w (fun i => radSign (s i)) : Rat)) *
+             ((dotFin w (fun i => radSign (s i)) : Rat) * (dotFin w (fun i => radSign (s i)) : Rat)))) := by
+        funext s; rw [congrFun hXeq s, Rat.div_def, Rat.div_def]
+        have : ((norm2Sq w : Rat) * (norm2Sq w : Rat))⁻¹ = (norm2Sq w : Rat)⁻¹ * (norm2Sq w : Rat)⁻¹ := by
+          grind only
+        rw [this]; grind only
+      rw [hsq, (radExpect M).smul]
+      have hfacNN : (0 : Rat) ≤ 1 / ((norm2Sq w : Rat) * (norm2Sq w : Rat)) :=
+        Rat.mul_nonneg (by grind only) (Rat.le_of_lt (Rat.inv_pos.mpr (Rat.mul_pos hDposR hDposR)))
+      have hmul := Rat.mul_le_mul_of_nonneg_left h4 hfacNN
+      have hrhs : (1 / ((norm2Sq w : Rat) * (norm2Sq w : Rat))) *
+          (3 * ((norm2Sq w : Rat) * (norm2Sq w : Rat))) = 3 := by
+        rw [Rat.div_def, Rat.one_mul]
+        have hne2 : (norm2Sq w : Rat) * (norm2Sq w : Rat) ≠ 0 :=
+          Rat.ne_of_gt (Rat.mul_pos hDposR hDposR)
+        calc
+          ((norm2Sq w : Rat) * (norm2Sq w : Rat))⁻¹ * (3 * ((norm2Sq w : Rat) * (norm2Sq w : Rat)))
+            = 3 * (((norm2Sq w : Rat) * (norm2Sq w : Rat)) * ((norm2Sq w : Rat) * (norm2Sq w : Rat))⁻¹) := by
+              grind only
+          _ = 3 * 1 := by rw [Rat.mul_inv_cancel _ hne2]
+          _ = 3 := Rat.mul_one 3
+      rw [hrhs] at hmul; exact hmul
+    have hmain := hmgfGen (radExpect M) sqRow 1 (by decide) hE1 hE2
+    have hcongr : (fun J : Fin 256 → (Fin M → Bool) =>
+        if projNorm2Sq w (fun r i => radSign (J r i)) < 2 * norm2Sq w then (1 : Rat) else 0) =
+        (fun J => if 1 * sumFinNat sqRow J < 2 * norm2Sq w then 1 else 0) := by
+      funext J; rw [hsumEq J, Nat.one_mul]
+    rw [hcongr]; exact hmain
+  exact ⟨h1a, h1b, h2a, h2b⟩
+
+/-! ### `B4` No-Wrap + Tightened Consistency Radius & Rank-Reduction Certificate -/
+
+private theorem dotFin_sq_le_cauchy {M : Nat} (u v : Fin M → Int) :
+    (dotFin u v) * (dotFin u v) ≤ (norm2Sq u : Int) * (norm2Sq v : Int) := by
+  induction M with
+  | zero => simp [dotFin, norm2Sq]
+  | succ M ih =>
+    let u' : Fin M → Int := fun i => u i.succ
+    let v' : Fin M → Int := fun i => v i.succ
+    have hprev := ih u' v'
+    change (u 0 * v 0 + dotFin u' v') * (u 0 * v 0 + dotFin u' v') ≤
+      (((u 0).natAbs * (u 0).natAbs + norm2Sq u' : Nat) : Int) *
+      (((v 0).natAbs * (v 0).natAbs + norm2Sq v' : Nat) : Int)
+    rw [Int.natCast_add, Int.natCast_add, natAbs_sq_int (u 0), natAbs_sq_int (v 0)]
+    have hU : (0 : Int) ≤ (norm2Sq u' : Int) := Int.natCast_nonneg _
+    have hV : (0 : Int) ≤ (norm2Sq v' : Int) := Int.natCast_nonneg _
+    by_cases hU0 : (norm2Sq u' : Int) = 0
+    · have hD0 : dotFin u' v' = 0 := by
+        have h1 : dotFin u' v' * dotFin u' v' ≤ 0 := by rw [hU0, Int.zero_mul] at hprev; exact hprev
+        have h2 : 0 ≤ dotFin u' v' * dotFin u' v' := mul_self_nonneg _
+        have h3 : dotFin u' v' * dotFin u' v' = 0 := by omega
+        exact (Int.mul_eq_zero.mp h3).elim id id
+      rw [hU0, hD0, Int.add_zero, Int.add_zero]
+      have : 0 ≤ (u 0 * u 0) * (norm2Sq v' : Int) := Int.mul_nonneg (mul_self_nonneg _) hV
+      grind only
+    · have hUpos : (0 : Int) < (norm2Sq u' : Int) := by omega
+      have hmul : 0 ≤ (norm2Sq u' : Int) *
+          (((u 0 * u 0 + (norm2Sq u' : Int)) * (v 0 * v 0 + (norm2Sq v' : Int))) -
+           (u 0 * v 0 + dotFin u' v') * (u 0 * v 0 + dotFin u' v')) := by
+        have hsq1 : 0 ≤ (v 0 * (norm2Sq u' : Int) - u 0 * dotFin u' v') *
+            (v 0 * (norm2Sq u' : Int) - u 0 * dotFin u' v') := mul_self_nonneg _
+        have hsq2 : 0 ≤ (u 0 * u 0 + (norm2Sq u' : Int)) *
+            ((norm2Sq u' : Int) * (norm2Sq v' : Int) - dotFin u' v' * dotFin u' v') :=
+          Int.mul_nonneg (by have := mul_self_nonneg (u 0); omega) (by omega)
+        have hid :
+            (norm2Sq u' : Int) *
+              (((u 0 * u 0 + (norm2Sq u' : Int)) * (v 0 * v 0 + (norm2Sq v' : Int))) -
+               (u 0 * v 0 + dotFin u' v') * (u 0 * v 0 + dotFin u' v')) =
+            (v 0 * (norm2Sq u' : Int) - u 0 * dotFin u' v') *
+              (v 0 * (norm2Sq u' : Int) - u 0 * dotFin u' v') +
+            (u 0 * u 0 + (norm2Sq u' : Int)) *
+              ((norm2Sq u' : Int) * (norm2Sq v' : Int) - dotFin u' v' * dotFin u' v') := by
+          grind only
+        rw [hid]; omega
+      have hge := Int.nonneg_of_mul_nonneg_right hmul hUpos
+      omega
+
+private theorem norm2Sq_bin1_le_dim {M : Nat} (j : Fin M → Int)
+    (hj : ∀ i, (j i).natAbs ≤ 1) : norm2Sq j ≤ M := by
+  induction M with
+  | zero => exact Nat.le_refl 0
+  | succ M ih =>
+    rw [norm2Sq]
+    have h0 := hj 0
+    have hsq : (j 0).natAbs * (j 0).natAbs ≤ 1 := by
+      have := Nat.mul_le_mul h0 h0; simpa using this
+    have hrest := ih (fun i => j i.succ) (fun i => hj i.succ)
+    omega
+
+private theorem norm2Sq_add_le_sq {M : Nat} (u v : Fin M → Int) (A B : Nat)
+    (hA : norm2Sq u ≤ A * A) (hB : norm2Sq v ≤ B * B) :
+    norm2Sq (fun i => u i + v i) ≤ (A + B) * (A + B) := by
+  have hexp : ∀ {n : Nat} (a b : Fin n → Int),
+      (norm2Sq (fun i => a i + b i) : Int) =
+      (norm2Sq a : Int) + 2 * dotFin a b + (norm2Sq b : Int) := by
+    intro n; induction n with
+    | zero => intros; simp [norm2Sq, dotFin]
+    | succ n ihn =>
+      intro a b
+      rw [norm2Sq, norm2Sq, norm2Sq, dotFin, Int.natCast_add, Int.natCast_add, Int.natCast_add,
+          ihn (fun i => a i.succ) (fun i => b i.succ),
+          natAbs_sq_int (a 0 + b 0), natAbs_sq_int (a 0), natAbs_sq_int (b 0)]
+      grind only
+  have hcs := dotFin_sq_le_cauchy u v
+  have hAB : (dotFin u v) * (dotFin u v) ≤ ((A * B : Nat) : Int) * ((A * B : Nat) : Int) := by
+    have h1 : (norm2Sq u : Int) * (norm2Sq v : Int) ≤ ((A * A : Nat) : Int) * ((B * B : Nat) : Int) :=
+      Int.mul_le_mul (Int.ofNat_le.mpr hA) (Int.ofNat_le.mpr hB) (Int.natCast_nonneg _) (Int.natCast_nonneg _)
+    have h2 : ((A * A : Nat) : Int) * ((B * B : Nat) : Int) = ((A * B : Nat) : Int) * ((A * B : Nat) : Int) := by
+      simp only [Int.natCast_mul]; grind only
+    omega
+  have hdotLe : dotFin u v ≤ (A * B : Nat) := by
+    by_cases hneg : dotFin u v ≤ 0
+    · have : (0 : Int) ≤ ((A * B : Nat) : Int) := Int.natCast_nonneg _; omega
+    · apply Classical.byContradiction
+      intro hgt
+      have hlt : ((A * B : Nat) : Int) < dotFin u v := by omega
+      have hsqLt : ((A * B : Nat) : Int) * ((A * B : Nat) : Int) < dotFin u v * dotFin u v := by
+        have hnn : (0 : Int) ≤ ((A * B : Nat) : Int) := Int.natCast_nonneg _
+        have h1 : ((A * B : Nat) : Int) * ((A * B : Nat) : Int) ≤ ((A * B : Nat) : Int) * dotFin u v :=
+          Int.mul_le_mul_of_nonneg_left (by omega) hnn
+        have h2 : ((A * B : Nat) : Int) * dotFin u v < dotFin u v * dotFin u v :=
+          Int.mul_lt_mul_of_pos_right hlt (by omega)
+        omega
+      omega
+  have htot : (norm2Sq (fun i => u i + v i) : Int) ≤ (((A + B) * (A + B) : Nat) : Int) := by
+    rw [hexp u v]
+    have hA' : (norm2Sq u : Int) ≤ ((A * A : Nat) : Int) := Int.ofNat_le.mpr hA
+    have hB' : (norm2Sq v : Int) ≤ ((B * B : Nat) : Int) := Int.ofNat_le.mpr hB
+    have hrhs : (((A + B) * (A + B) : Nat) : Int) =
+        ((A * A : Nat) : Int) + 2 * ((A * B : Nat) : Int) + ((B * B : Nat) : Int) := by
+      simp only [Int.natCast_mul, Int.natCast_add]; grind only
+    omega
+  exact Int.ofNat_le.mp htot
+
+private theorem norm2Sq_scale_le {M : Nat} (c : Int) (B : Nat) (v : Fin M → Int)
+    (hc : c.natAbs ≤ B) (R : Nat) (hv : norm2Sq v ≤ R * R) :
+    norm2Sq (fun i => c * v i) ≤ (B * R) * (B * R) := by
+  have hscale : ∀ {n : Nat} (u : Fin n → Int),
+      norm2Sq (fun i => c * u i) = (c.natAbs * c.natAbs) * norm2Sq u := by
+    intro n; induction n with
+    | zero => intros; simp [norm2Sq]
+    | succ n ihn =>
+      intro u
+      rw [norm2Sq, norm2Sq, ihn (fun i => u i.succ), Int.natAbs_mul, Nat.mul_add]
+      have h1 : (c.natAbs * (u 0).natAbs) * (c.natAbs * (u 0).natAbs) =
+          (c.natAbs * c.natAbs) * ((u 0).natAbs * (u 0).natAbs) := by ac_rfl
+      rw [h1]
+  rw [hscale v]
+  have hc2 : c.natAbs * c.natAbs ≤ B * B := Nat.mul_le_mul hc hc
+  have hprod := Nat.mul_le_mul hc2 hv
+  have heq : (B * B) * (R * R) = (B * R) * (B * R) := by ac_rfl
+  rw [heq] at hprod
+  exact hprod
+
+private theorem norm2Sq_neg {M : Nat} (v : Fin M → Int) :
+    norm2Sq (fun i => -(v i)) = norm2Sq v := by
+  induction M with
+  | zero => rfl
+  | succ M ih => rw [norm2Sq, norm2Sq, Int.natAbs_neg, ih (fun i => v i.succ)]
+
+/-- Linear combination `∑_{a < K} α_a * X_a` coordinatewise. -/
+def linCombCols {M : Nat} : {K : Nat} → (Fin K → Int) → (Fin K → Fin M → Int) → Fin M → Int
+  | 0, _, _, _ => 0
+  | _ + 1, α, X, i => α 0 * X 0 i + linCombCols (fun a => α a.succ) (fun a => X a.succ) i
+
+private theorem norm2Sq_linCombCols_le {M K : Nat} (α : Fin K → Int) (X : Fin K → Fin M → Int)
+    (B_α B_x : Nat) (hα : ∀ a, (α a).natAbs ≤ B_α) (hX : ∀ a, norm2Sq (X a) ≤ B_x * B_x) :
+    norm2Sq (linCombCols α X) ≤ (K * B_α * B_x) * (K * B_α * B_x) := by
+  induction K with
+  | zero =>
+    have hz : ∀ {n : Nat}, norm2Sq (fun _ : Fin n => (0 : Int)) = 0 := by
+      intro n; induction n with
+      | zero => rfl
+      | succ n ihn => simp [norm2Sq, ihn]
+    simp [linCombCols, hz]
+  | succ K ih =>
+    have h0 := norm2Sq_scale_le (α 0) B_α (X 0) (hα 0) B_x (hX 0)
+    have hrest := ih (fun a => α a.succ) (fun a => X a.succ) (fun a => hα a.succ) (fun a => hX a.succ)
+    have hadd := norm2Sq_add_le_sq (fun i => α 0 * X 0 i)
+      (linCombCols (fun a => α a.succ) (fun a => X a.succ)) (B_α * B_x) (K * B_α * B_x) h0 hrest
+    have hsum : B_α * B_x + K * B_α * B_x = (K + 1) * B_α * B_x := by
+      rw [Nat.add_mul, Nat.add_mul, Nat.one_mul, Nat.add_comm]
+    rw [hsum] at hadd
+    exact hadd
+
+/-- Stage-1 `B4` prime 1 (`2^31 - 2^27 + 1 = 2,013,265,921`). -/
+def B4_P1 : Nat := 2013265921
+/-- Stage-1 `B4` prime 2 (`2^31 - 2^24 + 1 = 2,130,706,433`). -/
+def B4_P2 : Nat := 2130706433
+/-- Stage-1 `B4` CRT modulus `Q_B4 = B4_P1 * B4_P2 ≈ 2^{61.90}`. -/
+def Q_B4 : Nat := B4_P1 * B4_P2
+
+/-- **CLT-Free `B4` Rank-Reduction Soundness Certificate (`b4_wald_rank_reduction_sound`)**:
+Combines:
+1. **No-wrap over `ℤ` for `(V1)`**: whenever `J_r ∈ {-1, 0, +1}^M`, `‖x‖₂ ≤ 2 β_c`, and
+   `M · (2 β_c)^2 < (q / 2)^2`, every coordinate `⟨J_r, x⟩` lies strictly inside `(-q/2, q/2)`,
+   so `ctrMod q (⟨J_r, x⟩) = ⟨J_r, x⟩` identically over `ℤ` (hence `(V1)` bounds the true
+   integer norm `‖J x‖₂² ≤ B_J²`).
+2. **Tightened consistency radius `β_s' = β_c + K B_α B_J`**: whenever `(V1)` holds and `J`
+   satisfies the CLT-free `Bin1` lower-tail event `‖x_a‖₂² ≤ ‖J x_a‖₂²` (which fails for each
+   column with probability `< 2^{-140}` by `bin1_256_clt_free_lower_tail`), the consistency
+   difference `z_cons = Z_j - ∑_a α_a x_a` obeys `‖z_cons‖₂² ≤ (β_c + K B_α B_J)^2`.
+3. **Concrete `B4` rank-reduction budget (`K = 256` `κ: 7 → 4`, `K = 1024` `κ: 8 → 5`)**:
+   at `M = 65,536`, `B_α = 127`, `B_J = 36 · 256 = 9,216`, `Q_B4 = B4_P1 · B4_P2`:
+   - Zero modular wrap of `J x_a` (`M · (2 β_c)^2 < (Q_B4 / 2)^2`),
+   - Tightened `β_s' = 37 β_c < 1016 β_c = β_u < Q_B4 / 2` (consistency strictly dominated by
+     Wald linear uniqueness, eliminating consistency as a rank bottleneck!),
+   - Union-bounded CLT-free tail `K / 2^140 < 1 / 2^128` for both `K = 256` and `K = 1024`. -/
+theorem b4_wald_rank_reduction_sound :
+    -- (1) No-wrap of `(V1)` over `ℤ` for any odd modulus `q ≥ 3`
+    (∀ {M R : Nat} (q : Nat) (_hq : 3 ≤ q) (_hodd : q % 2 = 1) (β_c : Nat)
+       (J : Fin R → Fin M → Int) (x : Fin M → Int),
+      (∀ r i, (J r i).natAbs ≤ 1) →
+      norm2Sq x ≤ (2 * β_c) * (2 * β_c) →
+      M * ((2 * β_c) * (2 * β_c)) < (q / 2) * (q / 2) →
+      ∀ r : Fin R,
+        (dotFin x (J r)).natAbs < q / 2 ∧
+        ctrMod q (dotFin x (J r)) = dotFin x (J r)) ∧
+    -- (2) Tightened consistency norm `‖Z_j - ∑ α_a x_a‖₂² ≤ (β_c + K B_α B_J)^2`
+    (∀ {M K R : Nat} (β_c B_α B_J : Nat)
+       (J : Fin R → Fin M → Int) (X : Fin K → Fin M → Int)
+       (Z : Fin M → Int) (α : Fin K → Int),
+      norm2Sq Z ≤ β_c * β_c →
+      (∀ a, (α a).natAbs ≤ B_α) →
+      (∀ a, projNorm2Sq (X a) J ≤ B_J * B_J) →
+      (∀ a, norm2Sq (X a) ≤ projNorm2Sq (X a) J) →
+      norm2Sq (fun i => Z i - linCombCols α X i) ≤
+        (β_c + K * B_α * B_J) * (β_c + K * B_α * B_J)) ∧
+    -- (3) Concrete `B4` certificate for `K = 256` (`κ: 7 → 4`) and `K = 1024` (`κ: 8 → 5`)
+    (B4_P1 % 512 = 1 ∧ B4_P2 % 512 = 1 ∧ B4_P1 ≠ B4_P2 ∧ Q_B4 % 2 = 1 ∧
+     (∀ K : Nat, K = 256 ∨ K = 1024 →
+       let M := 65536
+       let B_α := 127
+       let B_J := 36 * 256
+       let β_c := K * B_α * 256
+       let β_u := 4 * 254 * β_c
+       let β_s' := β_c + K * B_α * B_J
+       M * ((2 * β_c) * (2 * β_c)) < (Q_B4 / 2) * (Q_B4 / 2) ∧
+       β_s' = 37 * β_c ∧
+       β_s' < β_u ∧
+       β_u < Q_B4 / 2 ∧
+       (K : Rat) / ((2 ^ 140 : Nat) : Rat) < 1 / ((2 ^ 128 : Nat) : Rat))) := by
+  refine ⟨?_, ?_, ?_⟩
+  · intro M R q hq hodd β_c J x hJ hx hwrap r
+    have hcs := dotFin_sq_le_cauchy x (J r)
+    have hJnorm := norm2Sq_bin1_le_dim (J r) (hJ r)
+    have hsqInt : (dotFin x (J r)) * (dotFin x (J r)) < ((q / 2 : Nat) : Int) * ((q / 2 : Nat) : Int) := by
+      have h1 : (norm2Sq x : Int) * (norm2Sq (J r) : Int) ≤
+          (((2 * β_c) * (2 * β_c) : Nat) : Int) * (M : Int) :=
+        Int.mul_le_mul (Int.ofNat_le.mpr hx) (Int.ofNat_le.mpr hJnorm)
+          (Int.natCast_nonneg _) (Int.natCast_nonneg _)
+      have h2 : (((2 * β_c) * (2 * β_c) : Nat) : Int) * (M : Int) =
+          ((M * ((2 * β_c) * (2 * β_c)) : Nat) : Int) := by
+        rw [← Int.natCast_mul, Nat.mul_comm]
+      have h3 : ((M * ((2 * β_c) * (2 * β_c)) : Nat) : Int) <
+          (((q / 2) * (q / 2) : Nat) : Int) := Int.ofNat_lt.mpr hwrap
+      rw [Int.natCast_mul] at h3
+      omega
+    have hltAbs : (dotFin x (J r)).natAbs < q / 2 := by
+      have hsqNat : (dotFin x (J r)).natAbs * (dotFin x (J r)).natAbs < (q / 2) * (q / 2) := by
+        have hcast : (((dotFin x (J r)).natAbs * (dotFin x (J r)).natAbs : Nat) : Int) =
+            dotFin x (J r) * dotFin x (J r) := natAbs_sq_int _
+        have hltI : (((dotFin x (J r)).natAbs * (dotFin x (J r)).natAbs : Nat) : Int) <
+            (((q / 2) * (q / 2) : Nat) : Int) := by
+          rw [hcast, Int.natCast_mul]; exact hsqInt
+        exact Int.ofNat_lt.mp hltI
+      apply Classical.byContradiction
+      intro hge
+      have hge' : q / 2 ≤ (dotFin x (J r)).natAbs := by omega
+      have := Nat.mul_le_mul hge' hge'
+      omega
+    refine ⟨hltAbs, ?_⟩
+    unfold ctrMod
+    by_cases hv : 0 ≤ dotFin x (J r)
+    · have hvLt : dotFin x (J r) < (q / 2 : Int) := by omega
+      have hmod : dotFin x (J r) % (q : Int) = dotFin x (J r) :=
+        Int.emod_eq_of_lt hv (by omega)
+      rw [hmod]
+      dsimp only
+      split <;> omega
+    · have hvNeg : dotFin x (J r) < 0 := by omega
+      have hvLo : -((q / 2 : Nat) : Int) < dotFin x (J r) := by omega
+      have hshift : 0 ≤ dotFin x (J r) + (q : Int) := by omega
+      have hshiftLt : dotFin x (J r) + (q : Int) < (q : Int) := by omega
+      have hmod : dotFin x (J r) % (q : Int) = dotFin x (J r) + (q : Int) := by
+        rw [← Int.add_emod_right, Int.emod_eq_of_lt hshift hshiftLt]
+      rw [hmod]
+      dsimp only
+      split <;> omega
+  · intro M K R β_c B_α B_J J X Z α hZ hα hV1 hlow
+    have hX : ∀ a, norm2Sq (X a) ≤ B_J * B_J := fun a => Nat.le_trans (hlow a) (hV1 a)
+    have hcomb := norm2Sq_linCombCols_le α X B_α B_J hα hX
+    have hneg : norm2Sq (fun i => -(linCombCols α X i)) ≤ (K * B_α * B_J) * (K * B_α * B_J) := by
+      rw [norm2Sq_neg]; exact hcomb
+    have hsub : (fun i => Z i - linCombCols α X i) = (fun i => Z i + -(linCombCols α X i)) :=
+      funext fun _ => by omega
+    rw [hsub]
+    exact norm2Sq_add_le_sq Z (fun i => -(linCombCols α X i)) β_c (K * B_α * B_J) hZ hneg
+  · refine ⟨by decide, by decide, by decide, by decide, ?_⟩
+    intro K hK
+    rcases hK with rfl | rfl
+    · exact ⟨by decide, by decide, by decide, by decide, by decide +kernel⟩
+    · exact ⟨by decide, by decide, by decide, by decide, by decide +kernel⟩
+
+/-! ## Section 2: Finite-Precision Q63 Discrete Sampler TV Transfer -/
+
+/-- Finite sum over a support list `Ω`. -/
+def finListSum {α : Type} (Ω : List α) (f : α → Rat) : Rat :=
+  (Ω.map f).sum
+
+private theorem finListSum_cons {α : Type} (a : α) (l : List α) (f : α → Rat) :
+    finListSum (a :: l) f = f a + finListSum l f := by
+  simp [finListSum]
+
+private theorem finListSum_add {α : Type} (l : List α) (f g : α → Rat) :
+    finListSum l (fun x => f x + g x) = finListSum l f + finListSum l g := by
+  induction l with
+  | nil => simp only [finListSum, List.map_nil, List.sum_nil]; grind only
+  | cons a l ih => rw [finListSum_cons, finListSum_cons, finListSum_cons, ih]; grind only
+
+private theorem finListSum_smul {α : Type} (l : List α) (c : Rat) (f : α → Rat) :
+    finListSum l (fun x => c * f x) = c * finListSum l f := by
+  induction l with
+  | nil => simp only [finListSum, List.map_nil, List.sum_nil]; grind only
+  | cons a l ih => rw [finListSum_cons, finListSum_cons, ih, Rat.mul_add]
+
+private theorem finListSum_le {α : Type} (l : List α) (f g : α → Rat)
+    (h : ∀ x ∈ l, f x ≤ g x) : finListSum l f ≤ finListSum l g := by
+  induction l with
+  | nil => exact Rat.le_refl
+  | cons a l ih =>
+    rw [finListSum_cons, finListSum_cons]
+    have ha := h a (.head _)
+    have hl := ih fun x hx => h x (.tail _ hx)
+    grind only
+
+private theorem finListSum_nonneg {α : Type} (l : List α) (f : α → Rat)
+    (h : ∀ x ∈ l, 0 ≤ f x) : 0 ≤ finListSum l f := by
+  have hz : ∀ ls : List α, finListSum ls (fun _ => 0) = 0 := by
+    intro ls
+    induction ls with
+    | nil => rfl
+    | cons _ _ ih => rw [finListSum_cons, ih]; grind only
+  rw [← hz l]
+  exact finListSum_le l _ f h
+
+private theorem finListSum_swap {α β : Type} (l₁ : List α) (l₂ : List β) (f : α → β → Rat) :
+    finListSum l₁ (fun x => finListSum l₂ (f x)) =
+      finListSum l₂ (fun y => finListSum l₁ (fun x => f x y)) := by
+  induction l₁ with
+  | nil =>
+    change 0 = finListSum l₂ (fun _ => 0)
+    induction l₂ with
+    | nil => rfl
+    | cons _ _ ih2 => rw [finListSum_cons, ← ih2]; grind only
+  | cons a l₁ ih =>
+    simp only [finListSum_cons, finListSum_add, ih]
+
+private theorem finListSum_abs_le {α : Type} (l : List α) (f : α → Rat) :
+    (finListSum l f).abs ≤ finListSum l (fun x => (f x).abs) := by
+  induction l with
+  | nil =>
+    change (0 : Rat).abs ≤ 0
+    rw [Rat.abs_of_nonneg (by grind only)]
+    exact Rat.le_refl
+  | cons a l ih =>
+    rw [finListSum_cons, finListSum_cons]
+    exact Rat.le_trans (rat_abs_add_le (f a) (finListSum l f)) (by grind only)
+
+/-- L1 distance between two rational mass functions over finite support `Ω`. -/
+def L1Dist {α : Type} (Ω : List α) (μ ν : α → Rat) : Rat :=
+  finListSum Ω (fun x => (μ x - ν x).abs)
+
+/-- Total-variation distance `(1/2) ‖μ - ν‖₁` over finite support `Ω`. -/
+def TVDist {α : Type} (Ω : List α) (μ ν : α → Rat) : Rat :=
+  (1 / 2 : Rat) * L1Dist Ω μ ν
+
+/-- Sub-probability distribution on `Ω`: nonnegative with total mass `≤ 1`. -/
+def SubProb {α : Type} (Ω : List α) (μ : α → Rat) : Prop :=
+  (∀ x ∈ Ω, 0 ≤ μ x) ∧ finListSum Ω μ ≤ 1
+
+/-- Sub-Markov transition kernel on `Ω`: nonnegative entries with row mass `≤ 1`
+(accommodating both zero-abort Markov kernels and aborting rejection steps). -/
+def SubMarkov {α : Type} (Ω : List α) (K : α → α → Rat) : Prop :=
+  (∀ x ∈ Ω, ∀ y ∈ Ω, 0 ≤ K x y) ∧ (∀ x ∈ Ω, finListSum Ω (K x) ≤ 1)
+
+/-- Pushforward of distribution `μ` through transition kernel `K` on `Ω`. -/
+def applyKernel {α : Type} (Ω : List α) (K : α → α → Rat) (μ : α → Rat) (y : α) : Rat :=
+  finListSum Ω (fun x => μ x * K x y)
+
+/-- `d`-step sequential composition of time-varying transition kernels `Ks 0, ..., Ks (d - 1)`. -/
+def runKernels {α : Type} (Ω : List α) (Ks : Nat → α → α → Rat) : Nat → (α → Rat) → α → Rat
+  | 0, μ₀ => μ₀
+  | k + 1, μ₀ => applyKernel Ω (Ks k) (runKernels Ω Ks k μ₀)
+
+private theorem applyKernel_subProb {α : Type} (Ω : List α) (K : α → α → Rat) (μ : α → Rat)
+    (hK : SubMarkov Ω K) (hμ : SubProb Ω μ) : SubProb Ω (applyKernel Ω K μ) := by
+  constructor
+  · intro y hy
+    exact finListSum_nonneg Ω _ fun x hx => Rat.mul_nonneg (hμ.1 x hx) (hK.1 x hx y hy)
+  · unfold applyKernel
+    rw [finListSum_swap]
+    have hstep : finListSum Ω (fun x => finListSum Ω (fun y => μ x * K x y)) ≤ finListSum Ω μ := by
+      apply finListSum_le
+      intro x hx
+      rw [finListSum_smul]
+      have h1 := Rat.mul_le_mul_of_nonneg_left (hK.2 x hx) (hμ.1 x hx)
+      simpa [Rat.mul_one] using h1
+    exact Rat.le_trans hstep hμ.2
+
+private theorem applyKernel_l1_contraction {α : Type} (Ω : List α) (K : α → α → Rat)
+    (μ ν : α → Rat) (hK : SubMarkov Ω K) :
+    L1Dist Ω (applyKernel Ω K μ) (applyKernel Ω K ν) ≤ L1Dist Ω μ ν := by
+  unfold L1Dist applyKernel
+  have hdiff : ∀ y ∈ Ω,
+      (finListSum Ω (fun x => μ x * K x y) - finListSum Ω (fun x => ν x * K x y)).abs ≤
+      finListSum Ω (fun x => (μ x - ν x).abs * K x y) := by
+    intro y hy
+    have hlin : finListSum Ω (fun x => μ x * K x y) - finListSum Ω (fun x => ν x * K x y) =
+        finListSum Ω (fun x => (μ x - ν x) * K x y) := by
+      have hneg : finListSum Ω (fun x => (-1 : Rat) * (ν x * K x y)) =
+          (-1 : Rat) * finListSum Ω (fun x => ν x * K x y) := finListSum_smul Ω (-1) _
+      have h1 : (fun x => (μ x - ν x) * K x y) =
+          (fun x => μ x * K x y + (-1 : Rat) * (ν x * K x y)) := funext fun _ => by grind only
+      rw [h1, finListSum_add, hneg]; grind only
+    rw [hlin]
+    apply Rat.le_trans (finListSum_abs_le Ω _)
+    apply finListSum_le
+    intro x hx
+    rw [rat_abs_mul, Rat.abs_of_nonneg (hK.1 x hx y hy)]
+    exact Rat.le_refl
+  have h1 := finListSum_le Ω _ _ hdiff
+  rw [finListSum_swap] at h1
+  apply Rat.le_trans h1
+  apply finListSum_le
+  intro x hx
+  rw [finListSum_smul]
+  have h2 := Rat.mul_le_mul_of_nonneg_left (hK.2 x hx) (rat_abs_nonneg (μ x - ν x))
+  simpa [Rat.mul_one] using h2
+
+private theorem applyKernel_perturb_tv {α : Type} (Ω : List α)
+    (K₁ K₂ : α → α → Rat) (μ : α → Rat) (ε : Rat)
+    (hμ : SubProb Ω μ) (hε : 0 ≤ ε)
+    (hstep : ∀ x ∈ Ω, TVDist Ω (K₁ x) (K₂ x) ≤ ε) :
+    TVDist Ω (applyKernel Ω K₁ μ) (applyKernel Ω K₂ μ) ≤ ε := by
+  unfold TVDist L1Dist applyKernel
+  have hdiff : ∀ y ∈ Ω,
+      (finListSum Ω (fun x => μ x * K₁ x y) - finListSum Ω (fun x => μ x * K₂ x y)).abs ≤
+      finListSum Ω (fun x => μ x * (K₁ x y - K₂ x y).abs) := by
+    intro y _
+    have hlin : finListSum Ω (fun x => μ x * K₁ x y) - finListSum Ω (fun x => μ x * K₂ x y) =
+        finListSum Ω (fun x => μ x * (K₁ x y - K₂ x y)) := by
+      have hneg : finListSum Ω (fun x => (-1 : Rat) * (μ x * K₂ x y)) =
+          (-1 : Rat) * finListSum Ω (fun x => μ x * K₂ x y) := finListSum_smul Ω (-1) _
+      have h1 : (fun x => μ x * (K₁ x y - K₂ x y)) =
+          (fun x => μ x * K₁ x y + (-1 : Rat) * (μ x * K₂ x y)) := funext fun _ => by grind only
+      rw [h1, finListSum_add, hneg]; grind only
+    rw [hlin]
+    apply Rat.le_trans (finListSum_abs_le Ω _)
+    apply finListSum_le
+    intro x hx
+    rw [rat_abs_mul, Rat.abs_of_nonneg (hμ.1 x hx)]
+    exact Rat.le_refl
+  have h1 := finListSum_le Ω _ _ hdiff
+  rw [finListSum_swap] at h1
+  have h2 : finListSum Ω (fun x => finListSum Ω (fun y => μ x * (K₁ x y - K₂ x y).abs)) ≤
+      finListSum Ω (fun x => μ x * (2 * ε)) := by
+    apply finListSum_le
+    intro x hx
+    rw [finListSum_smul]
+    have hrow : finListSum Ω (fun y => (K₁ x y - K₂ x y).abs) ≤ 2 * ε := by
+      have := hstep x hx
+      unfold TVDist L1Dist at this
+      grind only
+    exact Rat.mul_le_mul_of_nonneg_left hrow (hμ.1 x hx)
+  have h3 : finListSum Ω (fun x => μ x * (2 * ε)) = (2 * ε) * finListSum Ω μ := by
+    have hcomm : (fun x => μ x * (2 * ε)) = (fun x => (2 * ε) * μ x) :=
+      funext fun _ => Rat.mul_comm _ _
+    rw [hcomm, finListSum_smul]
+  have h4 : (2 * ε) * finListSum Ω μ ≤ 2 * ε := by
+    have := Rat.mul_le_mul_of_nonneg_left hμ.2 (by grind only : 0 ≤ 2 * ε)
+    simpa [Rat.mul_one] using this
+  have htot := Rat.le_trans (Rat.le_trans h1 h2) (by rw [h3]; exact h4)
+  have hhalf := Rat.mul_le_mul_of_nonneg_left htot (by grind only : (0 : Rat) ≤ 1 / 2)
+  grind only
+
+private theorem tvDist_triangle {α : Type} (Ω : List α) (μ ν ρ : α → Rat) :
+    TVDist Ω μ ρ ≤ TVDist Ω μ ν + TVDist Ω ν ρ := by
+  unfold TVDist L1Dist
+  have h : finListSum Ω (fun x => (μ x - ρ x).abs) ≤
+      finListSum Ω (fun x => (μ x - ν x).abs + (ν x - ρ x).abs) :=
+    finListSum_le Ω _ _ fun x _ => rat_abs_sub_le (μ x) (ν x) (ρ x)
+  rw [finListSum_add] at h
+  have := Rat.mul_le_mul_of_nonneg_left h (by grind only : (0 : Rat) ≤ 1 / 2)
+  grind only
+
+/-- **Sequential `d`-Step Hybrid Coupling TV Bound (`sequential_kernel_tv_bound`)**:
+If an approximate `d`-step Markov/sub-Markov chain (`K_approx`, `μ₀_approx`) deviates from
+an ideal chain (`K_ideal`, `μ₀_ideal`) by at most `ε_init` initially and at most `ε_step` in
+total variation at every single transition step `j < d`, then the final output distributions
+deviate in total variation by at most `ε_init + d * ε_step`. -/
+theorem sequential_kernel_tv_bound {α : Type} (Ω : List α)
+    (K_approx K_ideal : Nat → α → α → Rat)
+    (μ₀_approx μ₀_ideal : α → Rat) (d : Nat) (ε_init ε_step : Rat)
+    (hε : 0 ≤ ε_step)
+    (hinitSub : SubProb Ω μ₀_approx)
+    (hinitTV : TVDist Ω μ₀_approx μ₀_ideal ≤ ε_init)
+    (hKapprox : ∀ j, j < d → SubMarkov Ω (K_approx j))
+    (hKideal : ∀ j, j < d → SubMarkov Ω (K_ideal j))
+    (hstepTV : ∀ j, j < d → ∀ x ∈ Ω, TVDist Ω (K_approx j x) (K_ideal j x) ≤ ε_step) :
+    SubProb Ω (runKernels Ω K_approx d μ₀_approx) ∧
+    TVDist Ω (runKernels Ω K_approx d μ₀_approx) (runKernels Ω K_ideal d μ₀_ideal) ≤
+      ε_init + (d : Rat) * ε_step := by
+  induction d with
+  | zero =>
+    simp only [runKernels, Rat.natCast_ofNat, Rat.zero_mul, Rat.add_zero]
+    exact ⟨hinitSub, hinitTV⟩
+  | succ d ih =>
+    obtain ⟨hsubPrev, htvPrev⟩ := ih
+      (fun j hj => hKapprox j (Nat.lt_succ_of_lt hj))
+      (fun j hj => hKideal j (Nat.lt_succ_of_lt hj))
+      (fun j hj => hstepTV j (Nat.lt_succ_of_lt hj))
+    refine ⟨applyKernel_subProb Ω (K_approx d) _ (hKapprox d (Nat.lt_succ_self d)) hsubPrev, ?_⟩
+    rw [runKernels, runKernels]
+    have htri := tvDist_triangle Ω
+      (applyKernel Ω (K_approx d) (runKernels Ω K_approx d μ₀_approx))
+      (applyKernel Ω (K_ideal d) (runKernels Ω K_approx d μ₀_approx))
+      (applyKernel Ω (K_ideal d) (runKernels Ω K_ideal d μ₀_ideal))
+    have hpert := applyKernel_perturb_tv Ω (K_approx d) (K_ideal d)
+      (runKernels Ω K_approx d μ₀_approx) ε_step hsubPrev hε (hstepTV d (Nat.lt_succ_self d))
+    have hcontr : TVDist Ω
+        (applyKernel Ω (K_ideal d) (runKernels Ω K_approx d μ₀_approx))
+        (applyKernel Ω (K_ideal d) (runKernels Ω K_ideal d μ₀_ideal)) ≤
+        TVDist Ω (runKernels Ω K_approx d μ₀_approx) (runKernels Ω K_ideal d μ₀_ideal) := by
+      unfold TVDist
+      exact Rat.mul_le_mul_of_nonneg_left
+        (applyKernel_l1_contraction Ω (K_ideal d) _ _ (hKideal d (Nat.lt_succ_self d)))
+        (by grind only)
+    rw [Rat.natCast_add, Rat.natCast_ofNat]
+    grind only
+
+/-- **Finite-Precision Q63 64-Step IRS Joint TV Transfer (`finite_precision_irs_tv_bound`)**:
+Closes `TERMINAL.md`'s finite-precision sampler gap:
+1. Averaged over ANY label distribution `labels : LinExpect Label`, if for every label `b` the
+   Q63-rounded 64-step transition chain `K_q63 b` deviates by at most `ε_step` per 1D step from
+   the exact ideal 64-step kernel `K_ideal b` whose terminal law matches the witness-free
+   simulator `simLaw b` (as certified for exact arithmetic by
+   `Spliff.ZK.whiteout_mod4_irs_zero_tv_simulation`), then the joint `(label, (c, z))` total
+   variation distance between the finite-precision sampler and the ideal simulator is at most
+   `ε_init + 64 * ε_step`.
+2. At Q63 per-step precision `ε_step ≤ 1 / 2^55`, the 64-step cumulative TV drift satisfies
+   `64 * ε_step ≤ 1 / 2^49` (and `ε_init + 64 * ε_step < 1 / 2^48` when `ε_init ≤ 1 / 2^55`). -/
+theorem finite_precision_irs_tv_bound {Label State : Type}
+    (labels : LinExpect Label) (Ω : List State)
+    (K_q63 K_ideal : Label → Nat → State → State → Rat)
+    (μ₀_q63 μ₀_ideal simLaw : Label → State → Rat)
+    (ε_init ε_step : Rat) (hε : 0 ≤ ε_step)
+    (hinitSub : ∀ b, SubProb Ω (μ₀_q63 b))
+    (hinitTV : ∀ b, TVDist Ω (μ₀_q63 b) (μ₀_ideal b) ≤ ε_init)
+    (hKq63 : ∀ b, ∀ j, j < 64 → SubMarkov Ω (K_q63 b j))
+    (hKideal : ∀ b, ∀ j, j < 64 → SubMarkov Ω (K_ideal b j))
+    (hstepTV : ∀ b, ∀ j, j < 64 → ∀ x ∈ Ω, TVDist Ω (K_q63 b j x) (K_ideal b j x) ≤ ε_step)
+    (hidealSim : ∀ b, runKernels Ω (K_ideal b) 64 (μ₀_ideal b) = simLaw b) :
+    labels.E (fun b => TVDist Ω (runKernels Ω (K_q63 b) 64 (μ₀_q63 b)) (simLaw b)) ≤
+      ε_init + 64 * ε_step ∧
+    (ε_step ≤ 1 / ((2 ^ 55 : Nat) : Rat) →
+      64 * ε_step ≤ 1 / ((2 ^ 49 : Nat) : Rat)) ∧
+    (ε_init ≤ 1 / ((2 ^ 55 : Nat) : Rat) → ε_step ≤ 1 / ((2 ^ 55 : Nat) : Rat) →
+      ε_init + 64 * ε_step < 1 / ((2 ^ 48 : Nat) : Rat)) := by
+  refine ⟨?_, ?_, ?_⟩
+  · have hpt : ∀ b, TVDist Ω (runKernels Ω (K_q63 b) 64 (μ₀_q63 b)) (simLaw b) ≤
+        ε_init + 64 * ε_step := by
+      intro b
+      rw [← hidealSim b]
+      exact (sequential_kernel_tv_bound Ω (K_q63 b) (K_ideal b) (μ₀_q63 b) (μ₀_ideal b) 64
+        ε_init ε_step hε (hinitSub b) (hinitTV b) (hKq63 b) (hKideal b) (hstepTV b)).2
+    have hE := labels.mono hpt
+    rw [labels.const] at hE
+    exact hE
+  · intro h55
+    have h1 := Rat.mul_le_mul_of_nonneg_left h55 (by grind only : (0 : Rat) ≤ 64)
+    have hnum : (64 : Rat) * (1 / ((2 ^ 55 : Nat) : Rat)) = 1 / ((2 ^ 49 : Nat) : Rat) := by
+      decide +kernel
+    rw [hnum] at h1
+    exact h1
+  · intro h55i h55s
+    have hnum : 1 / ((2 ^ 55 : Nat) : Rat) + 64 * (1 / ((2 ^ 55 : Nat) : Rat)) <
+        1 / ((2 ^ 48 : Nat) : Rat) := by decide +kernel
+    grind only
+
+/-! ## Section 3: Canonical `SPLF60` Framed Transcript & Proof Wire Injectivity -/
+
+/-- Exact 8-byte little-endian encoding of a `u64` length (matches `u64::to_le_bytes` in
+`spliff-core/src/transcript.rs`). -/
+def encodeU64LE (n : Nat) : List UInt8 :=
+  [ UInt8.ofNat (n % 256),
+    UInt8.ofNat ((n / 256) % 256),
+    UInt8.ofNat ((n / 256 ^ 2) % 256),
+    UInt8.ofNat ((n / 256 ^ 3) % 256),
+    UInt8.ofNat ((n / 256 ^ 4) % 256),
+    UInt8.ofNat ((n / 256 ^ 5) % 256),
+    UInt8.ofNat ((n / 256 ^ 6) % 256),
+    UInt8.ofNat ((n / 256 ^ 7) % 256) ]
+
+/-- Inverse 8-byte little-endian decoder. -/
+def decodeU64LE : List UInt8 → Nat
+  | [b0, b1, b2, b3, b4, b5, b6, b7] =>
+      b0.toNat + 256 * (b1.toNat + 256 * (b2.toNat + 256 * (b3.toNat +
+      256 * (b4.toNat + 256 * (b5.toNat + 256 * (b6.toNat + 256 * b7.toNat))))))
+  | _ => 0
+
+private theorem encodeU64LE_length (n : Nat) : (encodeU64LE n).length = 8 := rfl
+
+private theorem u8_ofNat_toNat_mod (k : Nat) : (UInt8.ofNat (k % 256)).toNat = k % 256 := by
+  have hlt : k % 256 < 256 := Nat.mod_lt k (by decide)
+  change (k % 256) % 256 = k % 256
+  exact Nat.mod_eq_of_lt hlt
+
+private theorem decodeU64LE_encodeU64LE (n : Nat) (hn : n < 2 ^ 64) :
+    decodeU64LE (encodeU64LE n) = n := by
+  unfold decodeU64LE encodeU64LE
+  simp only [u8_ofNat_toNat_mod]
+  omega
+
+theorem encodeU64LE_inj {a b : Nat} (ha : a < 2 ^ 64) (hb : b < 2 ^ 64)
+    (heq : encodeU64LE a = encodeU64LE b) : a = b := by
+  have h := congrArg decodeU64LE heq
+  rw [decodeU64LE_encodeU64LE a ha, decodeU64LE_encodeU64LE b hb] at h
+  exact h
+
+private theorem list_append_split_eq {α : Type} {a b c d : List α}
+    (hlen : a.length = c.length) (heq : a ++ b = c ++ d) : a = c ∧ b = d := by
+  induction a generalizing c with
+  | nil =>
+    cases c with
+    | nil => exact ⟨rfl, heq⟩
+    | cons _ _ => simp at hlen
+  | cons x xs ih =>
+    cases c with
+    | nil => simp at hlen
+    | cons y ys =>
+      simp only [List.cons_append, List.cons.injEq] at heq
+      have hlen' : xs.length = ys.length := by simp at hlen; omega
+      obtain ⟨h1, h2⟩ := ih hlen' heq.2
+      exact ⟨by rw [heq.1, h1], h2⟩
+
+/-- One length-delimited typed transcript frame matching `Transcript::frame` in
+`crates/spliff-core/src/transcript.rs`:
+`[tag] ++ le64(label.len) ++ label ++ le64(declaredLen) ++ payload`.
+Tag `5` (`squeeze_digest` pre-finalization frame) declares the requested output length
+(`declaredLen = 32`) with `payload = []` before hashing; every absorb tag (`tag ≠ 5`)
+carries `payload.length = declaredLen` bytes immediately following the header. -/
+structure FramedOp where
+  tag : UInt8
+  label : List UInt8
+  declaredLen : Nat
+  payload : List UInt8
+  labelBound : label.length < 2 ^ 64
+  declaredLenBound : declaredLen < 2 ^ 64
+  payloadSpec : if tag = 5 then payload = [] else payload.length = declaredLen
+deriving DecidableEq
+
+/-- Canonical byte serialization of a single `FramedOp`. -/
+def encodeOp (op : FramedOp) : List UInt8 :=
+  [op.tag] ++ encodeU64LE op.label.length ++ op.label ++ encodeU64LE op.declaredLen ++ op.payload
+
+/-- Canonical byte serialization of a sequence of `FramedOp`s absorbed into BLAKE3. -/
+def encodeOps (ops : List FramedOp) : List UInt8 :=
+  (ops.map encodeOp).flatten
+
+/-- **Single-Operation Prefix-Freeness (`encodeOp_prefix_free`)**:
+Every `FramedOp` byte encoding is strictly self-delimiting (including payload-free tag-`5`
+squeeze request frames with `declaredLen = 32`): agreeing on a concatenated stream
+`encodeOp op₁ ++ rest₁ = encodeOp op₂ ++ rest₂` forces `op₁ = op₂` AND `rest₁ = rest₂`. -/
+theorem encodeOp_prefix_free (op₁ op₂ : FramedOp) (rest₁ rest₂ : List UInt8)
+    (heq : encodeOp op₁ ++ rest₁ = encodeOp op₂ ++ rest₂) :
+    op₁ = op₂ ∧ rest₁ = rest₂ := by
+  unfold encodeOp at heq
+  simp only [List.append_assoc, List.cons_append, List.nil_append, List.cons.injEq] at heq
+  obtain ⟨htag, htail1⟩ := heq
+  obtain ⟨hllBytes, htail2⟩ :=
+    list_append_split_eq (by rw [encodeU64LE_length, encodeU64LE_length]) htail1
+  have hll : op₁.label.length = op₂.label.length :=
+    encodeU64LE_inj op₁.labelBound op₂.labelBound hllBytes
+  obtain ⟨hlabel, htail3⟩ := list_append_split_eq hll htail2
+  obtain ⟨hdlBytes, htail4⟩ :=
+    list_append_split_eq (by rw [encodeU64LE_length, encodeU64LE_length]) htail3
+  have hdlen : op₁.declaredLen = op₂.declaredLen :=
+    encodeU64LE_inj op₁.declaredLenBound op₂.declaredLenBound hdlBytes
+  have ⟨hpayload, hrest⟩ : op₁.payload = op₂.payload ∧ rest₁ = rest₂ := by
+    by_cases h5 : op₁.tag = 5
+    · have h5' : op₂.tag = 5 := htag ▸ h5
+      have hp1 : op₁.payload = [] := by
+        have hs := op₁.payloadSpec; rw [ite_eq_left h5] at hs; exact hs
+      have hp2 : op₂.payload = [] := by
+        have hs := op₂.payloadSpec; rw [ite_eq_left h5'] at hs; exact hs
+      rw [hp1, hp2] at htail4
+      exact ⟨hp1.trans hp2.symm, htail4⟩
+    · have h5' : op₂.tag ≠ 5 := fun h => h5 (htag.trans h)
+      have hp1 : op₁.payload.length = op₁.declaredLen := by
+        have hs := op₁.payloadSpec; rw [ite_eq_right h5] at hs; exact hs
+      have hp2 : op₂.payload.length = op₂.declaredLen := by
+        have hs := op₂.payloadSpec; rw [ite_eq_right h5'] at hs; exact hs
+      exact list_append_split_eq (by omega) htail4
+  cases op₁; cases op₂
+  simp only at htag hlabel hdlen hpayload
+  subst htag; subst hlabel; subst hdlen; subst hpayload
+  exact ⟨rfl, hrest⟩
+
+/-- Pure-kernel ASCII byte list helper (avoids opaque `String.toUTF8` in `decide`). -/
+def asciiBytes (s : List Char) : List UInt8 :=
+  s.map fun c => UInt8.ofNat c.toNat
+
+/-- Concrete domain separation keys matching `spliff-core/src/transcript.rs`. -/
+def BEGIN_DOMAIN : List UInt8 := asciiBytes "spliff/pm60/begin/v2............".toList
+def NONCE_DOMAIN : List UInt8 := asciiBytes "spliff/pm60/nonce/v2............".toList
+def CASCADE_DOMAIN : List UInt8 := asciiBytes "spliff/pm60/cascade/v2..........".toList
+def TRANSCRIPT_BANNER : List UInt8 := asciiBytes "SPLIFF-PM60-V2".toList
+
+/-- Full keyed-BLAKE3 input state `(domainKey, header ++ encodeOps ops)`. -/
+def encodeTranscript (domain vk : List UInt8) (ops : List FramedOp) :
+    List UInt8 × List UInt8 :=
+  (domain, TRANSCRIPT_BANNER ++ vk ++ encodeOps ops)
+
+/-- Typed high-level `SPLF60` transcript actions (`spliff-core/src/transcript.rs`). -/
+inductive SpliffTranscriptAction where
+  | absorbBytes (label data : List UInt8) (hl : label.length < 2 ^ 64) (hd : data.length < 2 ^ 64)
+  | absorbU64 (v : Nat)
+  | absorbSlot8 (limbs : Fin 8 → Nat)
+  | absorbRings (label : List UInt8) (payload : List UInt8)
+      (hl : label.length < 2 ^ 64) (hp : payload.length < 2 ^ 64)
+  | squeezeDigest (tag : List UInt8) (digest32 : List UInt8)
+      (ht : tag.length < 2 ^ 64) (hd : digest32.length = 32)
+  | absorbE4 (limbs : Fin 4 → Nat)
+
+/-- Compile a high-level `SpliffTranscriptAction` into its exact `FramedOp` list matching
+`crates/spliff-core/src/transcript.rs` byte-for-byte (notably `squeezeDigest` emits
+`frame(5, tag, 32)` with `declaredLen = 32, payload = []` followed by
+`frame(6, "", 32) ++ digest32`). -/
+def SpliffTranscriptAction.toOps : SpliffTranscriptAction → List FramedOp
+  | .absorbBytes label data hl hd =>
+      [⟨1, label, data.length, data, hl, hd, by simp⟩]
+  | .absorbU64 v =>
+      [⟨2, [], 8, encodeU64LE v, by decide, by decide, by simp [encodeU64LE_length]⟩]
+  | .absorbSlot8 limbs =>
+      let bytes := ((List.finRange 8).map fun i => encodeU64LE (limbs i)).flatten
+      have hlen : bytes.length = 64 := by
+        dsimp only [bytes]
+        have h : ∀ l : List (Fin 8), (l.map fun i => encodeU64LE (limbs i)).flatten.length = 8 * l.length := by
+          intro l; induction l with
+          | nil => simp
+          | cons _ _ ih => simp [ih, encodeU64LE_length]; omega
+        rw [h, List.length_finRange]
+      [⟨3, [], 64, bytes, by decide, by decide, by simp [hlen]⟩]
+  | .absorbRings label payload hl hp =>
+      [⟨4, label, payload.length, payload, hl, hp, by simp⟩]
+  | .squeezeDigest tag digest32 ht hd =>
+      [⟨5, tag, 32, [], ht, by decide, by simp⟩,
+       ⟨6, [], 32, digest32, by decide, by decide, by simp [hd]⟩]
+  | .absorbE4 limbs =>
+      let bytes := ((List.finRange 4).map fun i => encodeU64LE (limbs i)).flatten
+      have hlen : bytes.length = 32 := by
+        dsimp only [bytes]
+        have h : ∀ l : List (Fin 4), (l.map fun i => encodeU64LE (limbs i)).flatten.length = 8 * l.length := by
+          intro l; induction l with
+          | nil => simp
+          | cons _ _ ih => simp [ih, encodeU64LE_length]; omega
+        rw [h, List.length_finRange]
+      [⟨7, [], 32, bytes, by decide, by decide, by simp [hlen]⟩]
+
+/-- **Canonical `SPLF60` Framed Transcript & Wire Injectivity (`framed_transcript_injective`)**:
+1. **Sequence injectivity**: `encodeOps ops₁ = encodeOps ops₂ → ops₁ = ops₂`.
+2. **Prefix-consistent extension**: if `encodeOps ops₁ ++ tail₁ = encodeOps ops₂ ++ tail₂` with
+   `ops₁.length = ops₂.length`, then `ops₁ = ops₂ ∧ tail₁ = tail₂`.
+3. **Full keyed-BLAKE3 domain + VK + op-sequence injectivity**: for fixed 32-byte `vk₁, vk₂`,
+   `encodeTranscript d₁ vk₁ ops₁ = encodeTranscript d₂ vk₂ ops₂ → d₁ = d₂ ∧ vk₁ = vk₂ ∧ ops₁ = ops₂`.
+4. **Disjoint 32-byte domain keys**: `BEGIN_DOMAIN`, `NONCE_DOMAIN`, and `CASCADE_DOMAIN` all
+   have exact length `32` and are pairwise distinct.
+5. **Cross-type & variable-length framing collision impossibility + exact `squeeze_digest` wire layout**:
+   - `absorbSlot8` never collides with `8 × absorbU64`,
+   - `absorbBytes label data` never collides with `absorbRings label data`,
+   - `squeeze("ab") ++ squeeze("c")` never collides with `squeeze("a") ++ squeeze("bc")`,
+   - `squeezeDigest tag digest32` serializes byte-for-byte to
+     `[5] ++ le64(tag.len) ++ tag ++ le64(32) ++ [6] ++ le64(0) ++ le64(32) ++ digest32`,
+     matching `crates/spliff-core/src/transcript.rs:79-85`. -/
+theorem framed_transcript_injective :
+    (∀ ops₁ ops₂ : List FramedOp, encodeOps ops₁ = encodeOps ops₂ → ops₁ = ops₂) ∧
+    (∀ (ops₁ ops₂ : List FramedOp) (tail₁ tail₂ : List UInt8),
+      ops₁.length = ops₂.length →
+      encodeOps ops₁ ++ tail₁ = encodeOps ops₂ ++ tail₂ →
+      ops₁ = ops₂ ∧ tail₁ = tail₂) ∧
+    (∀ (d₁ d₂ vk₁ vk₂ : List UInt8) (ops₁ ops₂ : List FramedOp),
+      vk₁.length = 32 → vk₂.length = 32 →
+      encodeTranscript d₁ vk₁ ops₁ = encodeTranscript d₂ vk₂ ops₂ →
+      d₁ = d₂ ∧ vk₁ = vk₂ ∧ ops₁ = ops₂) ∧
+    (BEGIN_DOMAIN.length = 32 ∧ NONCE_DOMAIN.length = 32 ∧ CASCADE_DOMAIN.length = 32 ∧
+     BEGIN_DOMAIN ≠ NONCE_DOMAIN ∧ BEGIN_DOMAIN ≠ CASCADE_DOMAIN ∧ NONCE_DOMAIN ≠ CASCADE_DOMAIN) ∧
+    ((∀ limbs : Fin 8 → Nat,
+        encodeOps (SpliffTranscriptAction.absorbSlot8 limbs).toOps ≠
+        encodeOps ((List.finRange 8).flatMap fun i => (SpliffTranscriptAction.absorbU64 (limbs i)).toOps)) ∧
+     (∀ (label data : List UInt8) (hl : label.length < 2 ^ 64) (hd : data.length < 2 ^ 64),
+        encodeOps (SpliffTranscriptAction.absorbBytes label data hl hd).toOps ≠
+        encodeOps (SpliffTranscriptAction.absorbRings label data hl hd).toOps) ∧
+     (∀ (d₁ d₂ : List UInt8) (hd₁ : d₁.length = 32) (hd₂ : d₂.length = 32),
+        encodeOps ((SpliffTranscriptAction.squeezeDigest (asciiBytes ['a', 'b']) d₁ (by decide) hd₁).toOps ++
+                   (SpliffTranscriptAction.squeezeDigest (asciiBytes ['c']) d₂ (by decide) hd₂).toOps) ≠
+        encodeOps ((SpliffTranscriptAction.squeezeDigest (asciiBytes ['a']) d₁ (by decide) hd₁).toOps ++
+                   (SpliffTranscriptAction.squeezeDigest (asciiBytes ['b', 'c']) d₂ (by decide) hd₂).toOps)) ∧
+     (∀ (tag digest32 : List UInt8) (ht : tag.length < 2 ^ 64) (hd : digest32.length = 32),
+        encodeOps (SpliffTranscriptAction.squeezeDigest tag digest32 ht hd).toOps =
+          [5] ++ encodeU64LE tag.length ++ tag ++ encodeU64LE 32 ++
+          ([6] ++ encodeU64LE 0 ++ encodeU64LE 32 ++ digest32))) := by
+  have hseq : ∀ ops₁ ops₂ : List FramedOp, encodeOps ops₁ = encodeOps ops₂ → ops₁ = ops₂ := by
+    intro ops₁
+    induction ops₁ with
+    | nil =>
+      intro ops₂ heq
+      cases ops₂ with
+      | nil => rfl
+      | cons op₂ rest₂ => simp [encodeOps, encodeOp] at heq
+    | cons op₁ rest₁ ih =>
+      intro ops₂ heq
+      cases ops₂ with
+      | nil => simp [encodeOps, encodeOp] at heq
+      | cons op₂ rest₂ =>
+        simp only [encodeOps, List.map_cons, List.flatten_cons] at heq
+        obtain ⟨hop, hrest⟩ := encodeOp_prefix_free op₁ op₂ _ _ heq
+        rw [hop, ih rest₂ hrest]
+  have hpref : ∀ (ops₁ ops₂ : List FramedOp) (tail₁ tail₂ : List UInt8),
+      ops₁.length = ops₂.length →
+      encodeOps ops₁ ++ tail₁ = encodeOps ops₂ ++ tail₂ →
+      ops₁ = ops₂ ∧ tail₁ = tail₂ := by
+    intro ops₁
+    induction ops₁ with
+    | nil =>
+      intro ops₂ tail₁ tail₂ hlen heq
+      cases ops₂ with
+      | nil => exact ⟨rfl, heq⟩
+      | cons _ _ => simp at hlen
+    | cons op₁ rest₁ ih =>
+      intro ops₂ tail₁ tail₂ hlen heq
+      cases ops₂ with
+      | nil => simp at hlen
+      | cons op₂ rest₂ =>
+        simp only [encodeOps, List.map_cons, List.flatten_cons, List.append_assoc] at heq
+        obtain ⟨hop, hrem⟩ := encodeOp_prefix_free op₁ op₂ _ _ heq
+        have hlen' : rest₁.length = rest₂.length := by simp at hlen; omega
+        obtain ⟨hr, ht⟩ := ih rest₂ tail₁ tail₂ hlen' hrem
+        exact ⟨by rw [hop, hr], ht⟩
+  refine ⟨hseq, hpref, ?_, by decide +kernel, ?_, ?_, ?_, ?_⟩
+  · intro d₁ d₂ vk₁ vk₂ ops₁ ops₂ hvk1 hvk2 heq
+    unfold encodeTranscript at heq
+    have hd : d₁ = d₂ := congrArg Prod.fst heq
+    have hbody : TRANSCRIPT_BANNER ++ (vk₁ ++ encodeOps ops₁) =
+        TRANSCRIPT_BANNER ++ (vk₂ ++ encodeOps ops₂) := by
+      simpa [List.append_assoc] using congrArg Prod.snd heq
+    have htail := (list_append_split_eq rfl hbody).2
+    obtain ⟨hvk, hopsBytes⟩ := list_append_split_eq (by omega) htail
+    exact ⟨hd, hvk, hseq ops₁ ops₂ hopsBytes⟩
+  · intro limbs heq
+    have h := hseq _ _ heq
+    simp [SpliffTranscriptAction.toOps, List.finRange] at h
+  · intro label data hl hd heq
+    have h := hseq _ _ heq
+    simp [SpliffTranscriptAction.toOps] at h
+  · intro d₁ d₂ hd₁ hd₂ heq
+    have h := hseq _ _ heq
+    simp [SpliffTranscriptAction.toOps] at h
+    exact (by decide : asciiBytes ['a', 'b'] ≠ asciiBytes ['a']) h.1
+  · intro tag digest32 ht hd
+    simp [encodeOps, encodeOp, SpliffTranscriptAction.toOps, List.append_assoc]
+
+/-! ## Section 4: Machine-Checked Concrete v0.3 Parameter-Budget Certificate -/
+
+/-- Exact terminal parameter profile record matching `spliff-core/src/codec.rs` and
+`crates/spliff-verify/TERMINAL.md`. -/
+structure TerminalProfileSpec where
+  rank : Nat
+  lSec : Nat
+  riceK : Nat
+  cInf : Nat
+  cOp : Nat
+  ties : Nat
+  dropT : Nat
+  maxDataRings : Nat
+  maxUnaryQ : Nat
+
+/-- `CompactZk`: Whiteout mod-4 exact-TV profile (`rank=22, l_sec=24, k=24, |c|_∞≤31, ‖c‖_op≤80, TIES=3`). -/
+def profileCompactZk : TerminalProfileSpec :=
+  { rank := 22, lSec := 24, riceK := 24, cInf := 31, cOp := 80, ties := 3, dropT := 18,
+    maxDataRings := 128, maxUnaryQ := 24 }
+
+/-- `ZeroAbortZk`: SHUTTLE-Mod4 zero-abort profile (`rank=24, l_sec=26, k=25, |c|_∞≤31, ‖c‖_op≤80, TIES=3`). -/
+def profileZeroAbortZk : TerminalProfileSpec :=
+  { rank := 24, lSec := 26, riceK := 25, cInf := 31, cOp := 80, ties := 3, dropT := 18,
+    maxDataRings := 128, maxUnaryQ := 24 }
+
+/-- `StatisticalLhlZk72`: Pure statistical LHL 72-ring profile (`rank=24, l_sec=72, k=26, |c|_∞≤31, ‖c‖_op≤80, TIES=3`). -/
+def profileStatLhlZk72 : TerminalProfileSpec :=
+  { rank := 24, lSec := 72, riceK := 26, cInf := 31, cOp := 80, ties := 3, dropT := 18,
+    maxDataRings := 128, maxUnaryQ := 24 }
+
+/-- Per-profile concrete cryptographic & integer-margin soundness predicate. -/
+def ProfileBudgetOk (prof : TerminalProfileSpec) : Prop :=
+  2 * prof.cInf ≤ 63 ∧
+  2 * prof.cOp < 181 ∧ 181 ^ 8 < P60 ∧
+  let maxAbs1 := (prof.maxUnaryQ / 2 + 1) * 2 ^ prof.riceK
+  let maxAbs2 := (prof.maxUnaryQ / 2 + 1) * 2 ^ (prof.riceK + 4)
+  maxAbs1 < P60 / 2 ∧ maxAbs2 < P60 / 2 ∧
+  let nTot := (prof.maxDataRings + prof.lSec + prof.rank) * 64
+  let bzSq1 := 2 * nTot * 2 ^ (2 * prof.riceK)
+  let bzSq2 := 2 * nTot * 2 ^ (2 * (prof.riceK + 4))
+  (8 * prof.cOp) * (8 * prof.cOp) * bzSq1 < (P60 / 2) * (P60 / 2) ∧
+  (8 * prof.cOp) * (8 * prof.cOp) * bzSq2 < (P60 / 2) * (P60 / 2) ∧
+  2 ^ (prof.dropT - 1) < 2 ^ prof.riceK ∧
+  2 ^ 179 < P60 ^ prof.ties ∧ 2 ^ 128 ≤ P60 ^ prof.ties
+
+/-- **Machine-Checked Concrete v0.3 Parameter-Budget Certificate (`certified_v03_profiles_budget`)**:
+Verifies inside Lean 4's kernel that all three deployed v0.3 terminal profiles
+(`CompactZk`, `ZeroAbortZk`, `StatisticalLhlZk72`) simultaneously satisfy:
+1. Full `ProfileBudgetOk` (`2 * 31 = 62 ≤ 63` unit invertibility, `2 * 80 = 160 < 181` with
+   `181^8 < P60`, 1-col & 2-col 2-fork `< P60 / 2` no-wrap, `drop_t = 18` headroom,
+   `2^179 < P60^3` tie soundness);
+2. Universal constructive unit invertibility of every distinct mod-4 challenge lift pair
+   (`c₁ ≠ c₂`, `|c₁_i|, |c₂_i| ≤ 31`) in `R_60` via `mod4_lift_unit_diff`;
+3. For `StatisticalLhlZk72`, exact 255-slot union-bounded statistical LHL entropy across ALL
+   nonempty CRT slot supports `S : Fin 8 → Bool` (`s = 1`: `13,608 ≥ 13,224`, and globally
+   `256 * (2^128 * 2^128) * 2^(capacity S) ≤ 2^(entropy S)` via `Spliff.ZK.V4.budget .threeTies`). -/
+theorem certified_v03_profiles_budget :
+    ProfileBudgetOk profileCompactZk ∧
+    ProfileBudgetOk profileZeroAbortZk ∧
+    ProfileBudgetOk profileStatLhlZk72 ∧
+    (∀ prof ∈ [profileCompactZk, profileZeroAbortZk, profileStatLhlZk72],
+      ∀ (c₁ c₂ : Fin 64 → Int),
+        (∀ i, (c₁ i).natAbs ≤ prof.cInf) →
+        (∀ i, (c₂ i).natAbs ≤ prof.cInf) →
+        (∃ i, c₁ i ≠ c₂ i) →
+        let f := intToRq P60 64 (fun i => c₁ i - c₂ i)
+        let u := invRq P60 3 ZETA16 f
+        mulRq P60 64 f u = oneRq P60 64 ∧ mulRq P60 64 u f = oneRq P60 64) ∧
+    ((8 * 1 * (profileStatLhlZk72.lSec + profileStatLhlZk72.rank) - 12) * 18 = 13608 ∧
+     8 * 1 * (profileStatLhlZk72.rank + profileStatLhlZk72.ties) * 60 + 256 + 8 = 13224 ∧
+     (∀ S : Spliff.ZK.V4.Support, (∃ i, S i) →
+       let s := Spliff.ZK.V4.slots S
+       8 * s * (profileStatLhlZk72.rank + profileStatLhlZk72.ties) * 60 + 256 + 8 ≤
+         (8 * s * (profileStatLhlZk72.lSec + profileStatLhlZk72.rank) - 12) * 18 ∧
+       256 * (Spliff.ZK.V4.size 128 * Spliff.ZK.V4.size 128) *
+         Spliff.ZK.V4.size (Spliff.ZK.V4.capacity .threeTies S) ≤
+         Spliff.ZK.V4.size (Spliff.ZK.V4.entropy .threeTies S))) := by
+  refine ⟨by unfold ProfileBudgetOk profileCompactZk; decide +kernel,
+    by unfold ProfileBudgetOk profileZeroAbortZk; decide +kernel,
+    by unfold ProfileBudgetOk profileStatLhlZk72; decide +kernel, ?_, by decide, by decide, ?_⟩
+  · intro prof hmem c₁ c₂ h1 h2 hdiff
+    have hcInf : prof.cInf = 31 := by
+      simp only [List.mem_cons, List.not_mem_nil, or_false] at hmem
+      rcases hmem with rfl | rfl | rfl <;> rfl
+    rw [hcInf] at h1 h2
+    have hnz : ∃ i, c₁ i - c₂ i ≠ 0 := by
+      obtain ⟨i, hi⟩ := hdiff
+      exact ⟨i, by omega⟩
+    have hbd : ∀ i, (c₁ i - c₂ i).natAbs ≤ 63 := by
+      intro i
+      have a := h1 i
+      have b := h2 i
+      have htri := Int.natAbs_sub_le (c₁ i) (c₂ i)
+      omega
+    exact (p60_lyubashevsky_seiler 3 (fun i => c₁ i - c₂ i) hnz hbd).2
+  · intro S hn
+    have hbud := Spliff.ZK.V4.budget .threeTies S hn
+    have hs := Spliff.ZK.stat_lhl_v4_all_255_slot_characters_bound S hn
+    dsimp only at hs
+    refine ⟨?_, hbud⟩
+    change 8 * Spliff.ZK.V4.slots S * (24 + 3) * 60 + 256 + 8 ≤
+      (8 * Spliff.ZK.V4.slots S * (72 + 24) - 12) * 18
+    unfold Spliff.ZK.V4.slots
+    omega
+
+/-! ## Section 5: True All-`Bin1` Tensor Fractional Clearing (`Bin1 ⊗ Bin1` & `Bin1 ⊗ Bin1 ⊗ Bin1`) -/
+
+section TensorBin1Clearing
+
+open PositiveConeGram.SecurityReduction
+set_option exponentiation.threshold 1024
+
+private theorem pow4_pred (n : Nat) (hn : 1 ≤ n) : 4 * 4 ^ (n - 1) = 4 ^ n := by
+  cases n with
+  | zero => omega
+  | succ m => rw [Nat.add_sub_cancel, Nat.pow_succ, Nat.mul_comm]
+
+private theorem sumBin1RowNat_const_ct (M c : Nat) :
+    sumBin1RowNat M (fun _ => c) = c * 4 ^ M := by
+  induction M with
+  | zero => simp [sumBin1RowNat]
+  | succ m ih =>
+    simp only [sumBin1RowNat, ih, Nat.pow_succ]
+    have h4 : c * (4 ^ m * 4) = 4 * (c * 4 ^ m) := by ac_rfl
+    omega
+
+private theorem sumBin1RowNat_le_ct : ∀ (M : Nat) (F G : Vec → Nat),
+    (∀ row, (∀ i, i < M → row i = 0 ∨ row i = -1 ∨ row i = 1) → F row ≤ G row) →
+    sumBin1RowNat M F ≤ sumBin1RowNat M G
+  | 0, F, G, h => h _ (fun _ hi => absurd hi (Nat.not_lt_zero _))
+  | m + 1, F, G, h => by
+    have hstep (x : Int) (hx : x = 0 ∨ x = -1 ∨ x = 1) :
+        sumBin1RowNat m (fun j => F (updateAt j m x)) ≤
+        sumBin1RowNat m (fun j => G (updateAt j m x)) :=
+      sumBin1RowNat_le_ct m _ _ (fun j hj => h (updateAt j m x) (fun i hi => by
+        by_cases e : i = m
+        · subst e; simpa [updateAt] using hx
+        · simpa [updateAt, e] using hj i (by omega)))
+    have h0 := hstep 0 (.inl rfl)
+    have hm := hstep (-1) (.inr (.inl rfl))
+    have hp := hstep 1 (.inr (.inr rfl))
+    simp only [sumBin1RowNat]
+    omega
+
+private theorem sumBin1RowNat_add_ct (M : Nat) (F G : Vec → Nat) :
+    sumBin1RowNat M (fun r => F r + G r) = sumBin1RowNat M F + sumBin1RowNat M G := by
+  induction M generalizing F G with
+  | zero => rfl
+  | succ m ih =>
+    simp only [sumBin1RowNat, ih]
+    omega
+
+private theorem sumBin1RowNat_mul_right_ct (M : Nat) (F : Vec → Nat) (c : Nat) :
+    sumBin1RowNat M (fun r => F r * c) = sumBin1RowNat M F * c := by
+  induction M generalizing F with
+  | zero => rfl
+  | succ m ih =>
+    simp only [sumBin1RowNat, ih, Nat.add_mul]
+
+private theorem sumBin1RowNat_swap_ct : ∀ (M1 M2 : Nat) (F : Vec → Vec → Nat),
+    sumBin1RowNat M1 (fun b1 => sumBin1RowNat M2 (fun b2 => F b1 b2)) =
+    sumBin1RowNat M2 (fun b2 => sumBin1RowNat M1 (fun b1 => F b1 b2))
+  | 0, _, _ => rfl
+  | m1 + 1, M2, F => by
+    simp only [sumBin1RowNat]
+    rw [sumBin1RowNat_swap_ct m1 M2, sumBin1RowNat_swap_ct m1 M2, sumBin1RowNat_swap_ct m1 M2,
+      ← sumBin1RowNat_add_ct, ← sumBin1RowNat_add_ct, ← sumBin1RowNat_add_ct]
+
+private theorem sumBin1MatNat_const_ct (M R c : Nat) :
+    sumBin1MatNat M R (fun _ => c) = c * 4 ^ (R * M) := by
+  induction R with
+  | zero => simp [sumBin1MatNat]
+  | succ r ih =>
+    simp only [sumBin1MatNat, ih, sumBin1RowNat_const_ct, Nat.succ_mul, Nat.pow_add]
+    ac_rfl
+
+private theorem sumBin1MatNat_mul_right_ct (M : Nat) : ∀ (R : Nat) (F : Mat → Nat) (c : Nat),
+    sumBin1MatNat M R (fun J => F J * c) = sumBin1MatNat M R F * c
+  | 0, _, _ => rfl
+  | r + 1, F, c => by
+    simp only [sumBin1MatNat]
+    have h : (fun row => sumBin1MatNat M r (fun J => F (updateRow J r row) * c)) =
+        (fun row => sumBin1MatNat M r (fun J => F (updateRow J r row)) * c) :=
+      funext fun row => sumBin1MatNat_mul_right_ct M r _ c
+    rw [h, sumBin1RowNat_mul_right_ct]
+
+private theorem sumBin1MatNat_swap_row_ct (M1 : Nat) : ∀ (R M2 : Nat) (F : Mat → Vec → Nat),
+    sumBin1MatNat M1 R (fun J => sumBin1RowNat M2 (fun row => F J row)) =
+    sumBin1RowNat M2 (fun row => sumBin1MatNat M1 R (fun J => F J row))
+  | 0, _, _ => rfl
+  | r + 1, M2, F => by
+    simp only [sumBin1MatNat]
+    have h : (fun r1 => sumBin1MatNat M1 r (fun J => sumBin1RowNat M2 (fun r2 => F (updateRow J r r1) r2))) =
+        (fun r1 => sumBin1RowNat M2 (fun r2 => sumBin1MatNat M1 r (fun J => F (updateRow J r r1) r2))) :=
+      funext fun r1 => sumBin1MatNat_swap_row_ct M1 r M2 (fun J r2 => F (updateRow J r r1) r2)
+    rw [h, sumBin1RowNat_swap_ct]
+
+private theorem sumBin1RowNat_fiber_bound_ct :
+    ∀ (M iStar : Nat), iStar < M → ∀ (F : Vec → Nat) (C : Nat),
+      (∀ row : Vec, F (updateAt row iStar 0) + F (updateAt row iStar (-1)) +
+        F (updateAt row iStar 1) + F (updateAt row iStar 0) ≤ C) →
+      sumBin1RowNat M F ≤ C * 4 ^ (M - 1)
+  | 0, _, hi, _, _, _ => by omega
+  | m + 1, iStar, hi, F, C, hC => by
+    simp only [Nat.add_sub_cancel]
+    by_cases heq : iStar = m
+    · subst heq
+      simp only [sumBin1RowNat]
+      rw [← sumBin1RowNat_add_ct, ← sumBin1RowNat_add_ct, ← sumBin1RowNat_add_ct]
+      calc sumBin1RowNat iStar (fun j => F (updateAt j iStar 0) + F (updateAt j iStar (-1)) +
+              F (updateAt j iStar 1) + F (updateAt j iStar 0))
+          ≤ sumBin1RowNat iStar (fun _ => C) := sumBin1RowNat_le_ct iStar _ _ (fun j _ => hC j)
+        _ = C * 4 ^ iStar := sumBin1RowNat_const_ct iStar C
+    · have hi' : iStar < m := by omega
+      have hm1 : (m - 1).succ = m := by omega
+      have hcomm (j : Vec) (x y : Int) :
+          updateAt (updateAt j iStar y) m x = updateAt (updateAt j m x) iStar y := by
+        funext k; unfold updateAt
+        by_cases h1 : k = m <;> by_cases h2 : k = iStar <;> simp [h1, h2, heq, Ne.symm heq]
+      have hstep (x : Int) :
+          sumBin1RowNat m (fun j => F (updateAt j m x)) ≤ C * 4 ^ (m - 1) := by
+        apply sumBin1RowNat_fiber_bound_ct m iStar hi' (fun j => F (updateAt j m x)) C
+        intro j
+        rw [hcomm j x 0, hcomm j x (-1), hcomm j x 1]
+        exact hC (updateAt j m x)
+      simp only [sumBin1RowNat]
+      have h0 := hstep 0; have hm := hstep (-1); have hp := hstep 1
+      have hpow : 4 ^ m = 4 ^ (m - 1) * 4 := by rw [← Nat.pow_succ, hm1]
+      have h4 : C * (4 ^ (m - 1) * 4) = 4 * (C * 4 ^ (m - 1)) := by ac_rfl
+      rw [hpow, h4]
+      omega
+
+private theorem ip_updateAt_split (n iStar : Nat) (hi : iStar < n) (row u : Vec) (x : Int) :
+    ip n (updateAt row iStar x) u = ip n (updateAt row iStar 0) u + x * u iStar := by
+  induction n with
+  | zero => omega
+  | succ m ih =>
+    unfold ip
+    rw [sumR, sumR]
+    by_cases hEq : iStar = m
+    · subst hEq
+      have hpref :
+          sumR iStar (fun k => updateAt row iStar x k * u k) =
+          sumR iStar (fun k => updateAt row iStar 0 k * u k) := by
+        have aux : ∀ j, j ≤ iStar →
+            sumR j (fun k => updateAt row iStar x k * u k) =
+            sumR j (fun k => updateAt row iStar 0 k * u k) := by
+          intro j hj; induction j with
+          | zero => rfl
+          | succ j ihj =>
+            rw [sumR, sumR, ihj (by omega)]
+            simp [updateAt, show j ≠ iStar by omega]
+        exact aux iStar (Nat.le_refl iStar)
+      rw [hpref]
+      simp only [updateAt, ↓reduceIte, Int.zero_mul, Int.add_zero]
+    · have hi' : iStar < m := by omega
+      have hih := ih hi'
+      unfold ip at hih
+      rw [hih]
+      simp only [updateAt, show ¬ (m = iStar) by omega, ↓reduceIte]
+      omega
+
+private theorem ip_bin1_abs_le (n : Nat) (b u : Vec) (B : Nat)
+    (hb : ∀ i, i < n → b i = 0 ∨ b i = -1 ∨ b i = 1)
+    (hu : ∀ i, i < n → (u i).natAbs ≤ B) :
+    (ip n b u).natAbs ≤ n * B := by
+  induction n with
+  | zero => simp [ip, sumR]
+  | succ m ih =>
+    unfold ip at ih ⊢
+    rw [sumR, Nat.succ_mul]
+    have hprev := ih (fun i hi => hb i (by omega)) (fun i hi => hu i (by omega))
+    have hlast : (b m * u m).natAbs ≤ B := by
+      have hm := hu m (Nat.lt_succ_self m)
+      rcases hb m (Nat.lt_succ_self m) with h0 | h1 | h2
+      · rw [h0, Int.zero_mul]; exact Nat.zero_le B
+      · rw [h1, Int.neg_one_mul, Int.natAbs_neg]; exact hm
+      · rw [h2, Int.one_mul]; exact hm
+    exact Nat.le_trans (Int.natAbs_add_le _ _) (Nat.add_le_add hprev hlast)
+
+private theorem ip_mul_mod_eq (q ν n : Nat) (b wMod u : Vec)
+    (hcong : ∀ i, i < n → ((ν : Int) * wMod i) % (q : Int) = u i % (q : Int)) :
+    ((ν : Int) * ip n b wMod) % (q : Int) = (ip n b u) % (q : Int) := by
+  induction n with
+  | zero => simp [ip, sumR]
+  | succ m ih =>
+    unfold ip at ih ⊢
+    rw [sumR, sumR, Int.mul_add]
+    have hprev := ih (fun i hi => hcong i (by omega))
+    have hterm : ((ν : Int) * (b m * wMod m)) % (q : Int) = (b m * u m) % (q : Int) := by
+      have hcomm : (ν : Int) * (b m * wMod m) = b m * ((ν : Int) * wMod m) := by grind only
+      rw [hcomm, Int.mul_emod, hcong m (Nat.lt_succ_self m), ← Int.mul_emod]
+    rw [Int.add_emod, hprev, hterm, ← Int.add_emod]
+
+private theorem nowrap_v1_implies_dvd (q ν B_proj B_sum : Nat) (x y : Int)
+    (hq : 0 < q)
+    (hcong : ((ν : Int) * x) % (q : Int) = y % (q : Int))
+    (hyBnd : y.natAbs ≤ B_sum)
+    (hmargin : ν * B_proj + B_sum < q)
+    (hpass : (ctrMod q x).natAbs ≤ B_proj) :
+    (ν : Int) ∣ y ∧ y.natAbs ≤ ν * B_proj := by
+  let c := ctrMod q x
+  have hcMod : c % (q : Int) = x % (q : Int) := ctrMod_emod_eq q x hq
+  have hdiffMod : ((ν : Int) * c - y) % (q : Int) = 0 := by
+    rw [Int.sub_emod, Int.mul_emod, hcMod, ← Int.mul_emod, hcong, Int.sub_self, Int.zero_emod]
+  have hdvdQ : (q : Int) ∣ ((ν : Int) * c - y) := Int.dvd_of_emod_eq_zero hdiffMod
+  have habs : ((ν : Int) * c - y).natAbs < q := by
+    have htri := Int.natAbs_sub_le ((ν : Int) * c) y
+    have hmul : ((ν : Int) * c).natAbs ≤ ν * B_proj := by
+      rw [Int.natAbs_mul, Int.natAbs_natCast]
+      exact Nat.mul_le_mul_left ν hpass
+    exact Nat.lt_of_le_of_lt (Nat.le_trans htri (Nat.add_le_add hmul hyBnd)) hmargin
+  have heq0 : (ν : Int) * c - y = 0 := Int.eq_zero_of_dvd_of_natAbs_lt_natAbs hdvdQ habs
+  have heq : y = (ν : Int) * c := by omega
+  refine ⟨⟨c, heq⟩, ?_⟩
+  rw [heq, Int.natAbs_mul, Int.natAbs_natCast]
+  exact Nat.mul_le_mul_left ν hpass
+
+/-- 1-factor `Bin1` divisibility clearing count (`≤ 1/2` whenever `∃ i < n, ¬ ν ∣ u i`). -/
+def countDiv1D (n ν : Nat) (u : Vec) : Nat :=
+  sumBin1RowNat n (fun b => if ((ν : Int) ∣ ip n b u) then 1 else 0)
+
+/-- 1-factor `Bin1` single-row `(V1)` pass predicate `|ctr_q(⟨b, wMod⟩)| ≤ B_proj`. -/
+def passV1Row1D (q n B_proj : Nat) (wMod b : Vec) : Bool :=
+  decide ((ctrMod q (ip n b wMod)).natAbs ≤ B_proj)
+
+/-- 1-factor `Bin1` single-row `(V1)` pass count over `4^n` coin draws. -/
+def countPass1D (q n B_proj : Nat) (wMod : Vec) : Nat :=
+  sumBin1RowNat n (fun b => if passV1Row1D q n B_proj wMod b then 1 else 0)
+
+/-- 2-factor tensor inner product `⟨b₁ ⊗ b₂, f⟩ = ∑_{i₂ < n₂} b₂(i₂) ∑_{i₁ < n₁} b₁(i₁) f(i₁, i₂)`. -/
+def tensorDot2 (n1 n2 : Nat) (b1 b2 : Vec) (f : Nat → Nat → Int) : Int :=
+  ip n2 b2 (fun i2 => ip n1 b1 (fun i1 => f i1 i2))
+
+/-- 2-factor `Bin1 ⊗ Bin1` divisibility clearing count over `4^{n₁ + n₂}` coin draws. -/
+def countDiv2D (n1 n2 ν : Nat) (u : Nat → Nat → Int) : Nat :=
+  sumBin1RowNat n1 (fun b1 => sumBin1RowNat n2 (fun b2 =>
+    if ((ν : Int) ∣ tensorDot2 n1 n2 b1 b2 u) then 1 else 0))
+
+/-- 2-factor `Bin1 ⊗ Bin1` single-row `(V1)` pass predicate. -/
+def passV1Row2D (q n1 n2 B_proj : Nat) (wMod : Nat → Nat → Int) (b1 b2 : Vec) : Bool :=
+  decide ((ctrMod q (tensorDot2 n1 n2 b1 b2 wMod)).natAbs ≤ B_proj)
+
+/-- 2-factor `Bin1 ⊗ Bin1` single-row `(V1)` pass count over `4^{n₁ + n₂}` coin draws. -/
+def countPass2D (q n1 n2 B_proj : Nat) (wMod : Nat → Nat → Int) : Nat :=
+  sumBin1RowNat n1 (fun b1 => sumBin1RowNat n2 (fun b2 =>
+    if passV1Row2D q n1 n2 B_proj wMod b1 b2 then 1 else 0))
+
+/-- 2-factor `Bin1 ⊗ Bin1` `R`-independent-row joint `(V1)` pass count over `4^{R(n₁ + n₂)}` draws. -/
+def countPass2D_R (q n1 n2 R B_proj : Nat) (wMod : Nat → Nat → Int) : Nat :=
+  sumBin1MatNat n1 R (fun B1 => sumBin1MatNat n2 R (fun B2 =>
+    if allRangeBool R (fun r => passV1Row2D q n1 n2 B_proj wMod (B1 r) (B2 r)) then 1 else 0))
+
+/-- 3-factor tensor inner product `⟨b₁ ⊗ b₂ ⊗ b₃, f⟩`. -/
+def tensorDot3 (n1 n2 n3 : Nat) (b1 b2 b3 : Vec) (f : Nat → Nat → Nat → Int) : Int :=
+  ip n3 b3 (fun i3 => tensorDot2 n1 n2 b1 b2 (fun i1 i2 => f i1 i2 i3))
+
+/-- 3-factor `Bin1 ⊗ Bin1 ⊗ Bin1` divisibility clearing count over `4^{n₁ + n₂ + n₃}` coin draws. -/
+def countDiv3D (n1 n2 n3 ν : Nat) (u : Nat → Nat → Nat → Int) : Nat :=
+  sumBin1RowNat n1 (fun b1 => sumBin1RowNat n2 (fun b2 => sumBin1RowNat n3 (fun b3 =>
+    if ((ν : Int) ∣ tensorDot3 n1 n2 n3 b1 b2 b3 u) then 1 else 0)))
+
+/-- 3-factor `Bin1 ⊗ Bin1 ⊗ Bin1` single-row `(V1)` pass predicate. -/
+def passV1Row3D (q n1 n2 n3 B_proj : Nat) (wMod : Nat → Nat → Nat → Int) (b1 b2 b3 : Vec) : Bool :=
+  decide ((ctrMod q (tensorDot3 n1 n2 n3 b1 b2 b3 wMod)).natAbs ≤ B_proj)
+
+/-- 3-factor `Bin1 ⊗ Bin1 ⊗ Bin1` single-row `(V1)` pass count over `4^{n₁ + n₂ + n₃}` coin draws. -/
+def countPass3D (q n1 n2 n3 B_proj : Nat) (wMod : Nat → Nat → Nat → Int) : Nat :=
+  sumBin1RowNat n1 (fun b1 => sumBin1RowNat n2 (fun b2 => sumBin1RowNat n3 (fun b3 =>
+    if passV1Row3D q n1 n2 n3 B_proj wMod b1 b2 b3 then 1 else 0)))
+
+/-- 3-factor `Bin1 ⊗ Bin1 ⊗ Bin1` `R`-independent-row joint `(V1)` pass count over `4^{R(n₁ + n₂ + n₃)}` draws. -/
+def countPass3D_R (q n1 n2 n3 R B_proj : Nat) (wMod : Nat → Nat → Nat → Int) : Nat :=
+  sumBin1MatNat n1 R (fun B1 => sumBin1MatNat n2 R (fun B2 => sumBin1MatNat n3 R (fun B3 =>
+    if allRangeBool R (fun r => passV1Row3D q n1 n2 n3 B_proj wMod (B1 r) (B2 r) (B3 r)) then 1 else 0)))
+
+private theorem countDiv1D_le (n ν iStar : Nat) (u : Vec)
+    (hi : iStar < n) (hnd : ¬ ((ν : Int) ∣ u iStar)) :
+    countDiv1D n ν u ≤ 2 * 4 ^ (n - 1) := by
+  unfold countDiv1D
+  apply sumBin1RowNat_fiber_bound_ct n iStar hi _ 2
+  intro row
+  let S := ip n (updateAt row iStar 0) u
+  have h0 : ip n (updateAt row iStar 0) u = S := rfl
+  have hm : ip n (updateAt row iStar (-1)) u = S - u iStar := by
+    rw [ip_updateAt_split n iStar hi row u (-1)]; omega
+  have hp : ip n (updateAt row iStar 1) u = S + u iStar := by
+    rw [ip_updateAt_split n iStar hi row u 1]; omega
+  rw [h0, hm, hp]
+  by_cases hS : (ν : Int) ∣ S
+  · have hnm : ¬ ((ν : Int) ∣ (S - u iStar)) := by
+      intro hd; apply hnd
+      obtain ⟨k1, hk1⟩ := hS; obtain ⟨k2, hk2⟩ := hd
+      exact ⟨k1 - k2, by rw [Int.mul_sub]; omega⟩
+    have hnp : ¬ ((ν : Int) ∣ (S + u iStar)) := by
+      intro hd; apply hnd
+      obtain ⟨k1, hk1⟩ := hS; obtain ⟨k2, hk2⟩ := hd
+      exact ⟨k2 - k1, by rw [Int.mul_sub]; omega⟩
+    rw [ite_eq_left hS, ite_eq_right hnm, ite_eq_right hnp]
+    omega
+  · rw [ite_eq_right hS]
+    split <;> split <;> omega
+
+private theorem countDiv2D_le (n1 n2 ν i1Star i2Star : Nat) (u : Nat → Nat → Int)
+    (hi1 : i1Star < n1) (hi2 : i2Star < n2) (hnd : ¬ ((ν : Int) ∣ u i1Star i2Star)) :
+    4 * countDiv2D n1 n2 ν u ≤ 3 * 4 ^ (n1 + n2) := by
+  unfold countDiv2D
+  have hinner (b1 : Vec) :
+      sumBin1RowNat n2 (fun b2 => if ((ν : Int) ∣ tensorDot2 n1 n2 b1 b2 u) then 1 else 0) ≤
+        2 * 4 ^ (n2 - 1) +
+        (if ((ν : Int) ∣ ip n1 b1 (fun i1 => u i1 i2Star)) then 1 else 0) * (2 * 4 ^ (n2 - 1)) := by
+    by_cases hbad : (ν : Int) ∣ ip n1 b1 (fun i1 => u i1 i2Star)
+    · rw [ite_eq_left hbad, Nat.one_mul]
+      have htriv :
+          sumBin1RowNat n2 (fun b2 => if ((ν : Int) ∣ tensorDot2 n1 n2 b1 b2 u) then 1 else 0) ≤
+            4 ^ n2 := by
+        calc sumBin1RowNat n2 (fun b2 => if ((ν : Int) ∣ tensorDot2 n1 n2 b1 b2 u) then 1 else 0)
+            ≤ sumBin1RowNat n2 (fun _ => 1) :=
+              sumBin1RowNat_le_ct n2 _ _ (fun _ _ => by split <;> omega)
+          _ = 1 * 4 ^ n2 := sumBin1RowNat_const_ct n2 1
+          _ = 4 ^ n2 := Nat.one_mul _
+      have h4 : 4 ^ n2 = 2 * 4 ^ (n2 - 1) + 2 * 4 ^ (n2 - 1) := by
+        have hp := pow4_pred n2 (by omega)
+        omega
+      omega
+    · rw [ite_eq_right hbad, Nat.zero_mul, Nat.add_zero]
+      exact countDiv1D_le n2 ν i2Star (fun i2 => ip n1 b1 (fun i1 => u i1 i2)) hi2 hbad
+  have houter := sumBin1RowNat_le_ct n1 _ _ (fun b1 _ => hinner b1)
+  rw [sumBin1RowNat_add_ct, sumBin1RowNat_const_ct, sumBin1RowNat_mul_right_ct] at houter
+  have hbad1 := countDiv1D_le n1 ν i1Star (fun i1 => u i1 i2Star) hi1 hnd
+  unfold countDiv1D at hbad1
+  have hstep : countDiv2D n1 n2 ν u ≤
+      2 * 4 ^ (n2 - 1) * 4 ^ n1 + 2 * 4 ^ (n1 - 1) * (2 * 4 ^ (n2 - 1)) := by
+    unfold countDiv2D
+    exact Nat.le_trans houter (Nat.add_le_add_left (Nat.mul_le_mul_right _ hbad1) _)
+  have hpow1 : 4 * 4 ^ (n1 - 1) = 4 ^ n1 := pow4_pred n1 (by omega)
+  have hpow2 : 4 * 4 ^ (n2 - 1) = 4 ^ n2 := pow4_pred n2 (by omega)
+  have hA : 4 * (2 * 4 ^ (n2 - 1) * 4 ^ n1) = 2 * 4 ^ (n1 + n2) := by
+    rw [Nat.pow_add]
+    calc 4 * (2 * 4 ^ (n2 - 1) * 4 ^ n1)
+        = 2 * (4 ^ n1 * (4 * 4 ^ (n2 - 1))) := by ac_rfl
+      _ = 2 * (4 ^ n1 * 4 ^ n2) := by rw [hpow2]
+  have hB : 4 * (2 * 4 ^ (n1 - 1) * (2 * 4 ^ (n2 - 1))) = 4 ^ (n1 + n2) := by
+    rw [Nat.pow_add]
+    have h44 : 4 * (2 * 4 ^ (n1 - 1) * (2 * 4 ^ (n2 - 1))) =
+        (4 * 4 ^ (n1 - 1)) * (4 * 4 ^ (n2 - 1)) := by
+      have h22 : (2 : Nat) * 2 = 4 := rfl
+      calc 4 * (2 * 4 ^ (n1 - 1) * (2 * 4 ^ (n2 - 1)))
+          = (2 * 2) * 4 ^ (n1 - 1) * (4 * 4 ^ (n2 - 1)) := by ac_rfl
+        _ = (4 * 4 ^ (n1 - 1)) * (4 * 4 ^ (n2 - 1)) := by rw [h22]
+    rw [h44, hpow1, hpow2]
+  have h4 := Nat.mul_le_mul_left 4 hstep
+  rw [Nat.mul_add, hA, hB] at h4
+  have hsum : 2 * 4 ^ (n1 + n2) + 4 ^ (n1 + n2) = 3 * 4 ^ (n1 + n2) := by omega
+  exact hsum ▸ h4
+
+private theorem countDiv3D_le (n1 n2 n3 ν i1Star i2Star i3Star : Nat) (u : Nat → Nat → Nat → Int)
+    (hi1 : i1Star < n1) (hi2 : i2Star < n2) (hi3 : i3Star < n3)
+    (hnd : ¬ ((ν : Int) ∣ u i1Star i2Star i3Star)) :
+    8 * countDiv3D n1 n2 n3 ν u ≤ 7 * 4 ^ (n1 + n2 + n3) := by
+  have hinner (b1 b2 : Vec) :
+      sumBin1RowNat n3 (fun b3 => if ((ν : Int) ∣ tensorDot3 n1 n2 n3 b1 b2 b3 u) then 1 else 0) ≤
+        2 * 4 ^ (n3 - 1) +
+        (if ((ν : Int) ∣ tensorDot2 n1 n2 b1 b2 (fun i1 i2 => u i1 i2 i3Star)) then 1 else 0) *
+          (2 * 4 ^ (n3 - 1)) := by
+    by_cases hbad : (ν : Int) ∣ tensorDot2 n1 n2 b1 b2 (fun i1 i2 => u i1 i2 i3Star)
+    · rw [ite_eq_left hbad, Nat.one_mul]
+      have htriv :
+          sumBin1RowNat n3 (fun b3 => if ((ν : Int) ∣ tensorDot3 n1 n2 n3 b1 b2 b3 u) then 1 else 0) ≤
+            4 ^ n3 := by
+        calc sumBin1RowNat n3 (fun b3 => if ((ν : Int) ∣ tensorDot3 n1 n2 n3 b1 b2 b3 u) then 1 else 0)
+            ≤ sumBin1RowNat n3 (fun _ => 1) :=
+              sumBin1RowNat_le_ct n3 _ _ (fun _ _ => by split <;> omega)
+          _ = 1 * 4 ^ n3 := sumBin1RowNat_const_ct n3 1
+          _ = 4 ^ n3 := Nat.one_mul _
+      have h4 : 4 ^ n3 = 2 * 4 ^ (n3 - 1) + 2 * 4 ^ (n3 - 1) := by
+        have hp := pow4_pred n3 (by omega)
+        omega
+      omega
+    · rw [ite_eq_right hbad, Nat.zero_mul, Nat.add_zero]
+      exact countDiv1D_le n3 ν i3Star (fun i3 => tensorDot2 n1 n2 b1 b2 (fun i1 i2 => u i1 i2 i3)) hi3 hbad
+  have hmid :
+      countDiv3D n1 n2 n3 ν u ≤
+      sumBin1RowNat n1 (fun b1 => sumBin1RowNat n2 (fun b2 =>
+        2 * 4 ^ (n3 - 1) +
+        (if ((ν : Int) ∣ tensorDot2 n1 n2 b1 b2 (fun i1 i2 => u i1 i2 i3Star)) then 1 else 0) *
+          (2 * 4 ^ (n3 - 1)))) :=
+    sumBin1RowNat_le_ct n1 _ _ (fun b1 _ => sumBin1RowNat_le_ct n2 _ _ (fun b2 _ => hinner b1 b2))
+  have hsimp :
+      sumBin1RowNat n1 (fun b1 => sumBin1RowNat n2 (fun b2 =>
+        2 * 4 ^ (n3 - 1) +
+        (if ((ν : Int) ∣ tensorDot2 n1 n2 b1 b2 (fun i1 i2 => u i1 i2 i3Star)) then 1 else 0) *
+          (2 * 4 ^ (n3 - 1)))) =
+      2 * 4 ^ (n3 - 1) * 4 ^ n2 * 4 ^ n1 +
+      countDiv2D n1 n2 ν (fun i1 i2 => u i1 i2 i3Star) * (2 * 4 ^ (n3 - 1)) := by
+    have hinnerEq : (fun b1 => sumBin1RowNat n2 (fun b2 =>
+        2 * 4 ^ (n3 - 1) +
+        (if ((ν : Int) ∣ tensorDot2 n1 n2 b1 b2 (fun i1 i2 => u i1 i2 i3Star)) then 1 else 0) *
+          (2 * 4 ^ (n3 - 1)))) =
+      (fun b1 => 2 * 4 ^ (n3 - 1) * 4 ^ n2 +
+        sumBin1RowNat n2 (fun b2 =>
+          if ((ν : Int) ∣ tensorDot2 n1 n2 b1 b2 (fun i1 i2 => u i1 i2 i3Star)) then 1 else 0) *
+          (2 * 4 ^ (n3 - 1))) := by
+      funext b1
+      rw [sumBin1RowNat_add_ct, sumBin1RowNat_const_ct, sumBin1RowNat_mul_right_ct]
+    rw [hinnerEq, sumBin1RowNat_add_ct, sumBin1RowNat_const_ct, sumBin1RowNat_mul_right_ct]
+    rfl
+  rw [hsimp] at hmid
+  have h2d := countDiv2D_le n1 n2 ν i1Star i2Star (fun i1 i2 => u i1 i2 i3Star) hi1 hi2 hnd
+  have hpow3 : 4 * 4 ^ (n3 - 1) = 4 ^ n3 := pow4_pred n3 (by omega)
+  have h16 : (8 : Nat) * 2 = 4 * 4 := rfl
+  have h8 := Nat.mul_le_mul_left 8 hmid
+  rw [Nat.mul_add] at h8
+  have hA : 8 * (2 * 4 ^ (n3 - 1) * 4 ^ n2 * 4 ^ n1) = 4 * 4 ^ (n1 + n2 + n3) := by
+    rw [Nat.pow_add, Nat.pow_add]
+    calc 8 * (2 * 4 ^ (n3 - 1) * 4 ^ n2 * 4 ^ n1)
+        = (8 * 2) * (4 ^ n1 * 4 ^ n2 * 4 ^ (n3 - 1)) := by ac_rfl
+      _ = (4 * 4) * (4 ^ n1 * 4 ^ n2 * 4 ^ (n3 - 1)) := by rw [h16]
+      _ = 4 * (4 ^ n1 * 4 ^ n2 * (4 * 4 ^ (n3 - 1))) := by ac_rfl
+      _ = 4 * (4 ^ n1 * 4 ^ n2 * 4 ^ n3) := by rw [hpow3]
+  have hB : 8 * (countDiv2D n1 n2 ν (fun i1 i2 => u i1 i2 i3Star) * (2 * 4 ^ (n3 - 1))) ≤
+      3 * 4 ^ (n1 + n2 + n3) := by
+    have heq : 8 * (countDiv2D n1 n2 ν (fun i1 i2 => u i1 i2 i3Star) * (2 * 4 ^ (n3 - 1))) =
+        (4 * countDiv2D n1 n2 ν (fun i1 i2 => u i1 i2 i3Star)) * (4 * 4 ^ (n3 - 1)) := by
+      calc 8 * (countDiv2D n1 n2 ν (fun i1 i2 => u i1 i2 i3Star) * (2 * 4 ^ (n3 - 1)))
+          = (8 * 2) * (countDiv2D n1 n2 ν (fun i1 i2 => u i1 i2 i3Star) * 4 ^ (n3 - 1)) := by ac_rfl
+        _ = (4 * 4) * (countDiv2D n1 n2 ν (fun i1 i2 => u i1 i2 i3Star) * 4 ^ (n3 - 1)) := by rw [h16]
+        _ = (4 * countDiv2D n1 n2 ν (fun i1 i2 => u i1 i2 i3Star)) * (4 * 4 ^ (n3 - 1)) := by ac_rfl
+    rw [heq, hpow3, Nat.pow_add]
+    have hmul := Nat.mul_le_mul_right (4 ^ n3) h2d
+    exact Nat.le_trans hmul (Nat.le_of_eq (by ac_rfl))
+  rw [hA] at h8
+  omega
+
+private theorem countPass2D_R_eq_pow (q n1 n2 B_proj : Nat) (wMod : Nat → Nat → Int) :
+    ∀ R : Nat, countPass2D_R q n1 n2 R B_proj wMod = (countPass2D q n1 n2 B_proj wMod) ^ R
+  | 0 => by simp [countPass2D_R, sumBin1MatNat, allRangeBool]
+  | r + 1 => by
+    unfold countPass2D_R
+    simp only [sumBin1MatNat]
+    have hswap : ∀ b1 : Vec,
+        sumBin1MatNat n1 r (fun B1 => sumBin1RowNat n2 (fun b2 => sumBin1MatNat n2 r (fun B2 =>
+          if allRangeBool (r + 1) (fun k => passV1Row2D q n1 n2 B_proj wMod
+            (updateRow B1 r b1 k) (updateRow B2 r b2 k)) then 1 else 0))) =
+        sumBin1RowNat n2 (fun b2 => sumBin1MatNat n1 r (fun B1 => sumBin1MatNat n2 r (fun B2 =>
+          if allRangeBool (r + 1) (fun k => passV1Row2D q n1 n2 B_proj wMod
+            (updateRow B1 r b1 k) (updateRow B2 r b2 k)) then 1 else 0))) :=
+      fun b1 => sumBin1MatNat_swap_row_ct n1 r n2 _
+    have hfn1 : (fun b1 => sumBin1MatNat n1 r (fun B1 => sumBin1RowNat n2 (fun b2 =>
+        sumBin1MatNat n2 r (fun B2 =>
+          if allRangeBool (r + 1) (fun k => passV1Row2D q n1 n2 B_proj wMod
+            (updateRow B1 r b1 k) (updateRow B2 r b2 k)) then 1 else 0)))) =
+      (fun b1 => sumBin1RowNat n2 (fun b2 =>
+        (if passV1Row2D q n1 n2 B_proj wMod b1 b2 then 1 else 0) *
+          (countPass2D q n1 n2 B_proj wMod) ^ r)) := by
+      funext b1
+      rw [hswap b1]
+      congr 1; funext b2
+      have hcongr (B1 B2 : Mat) :
+          allRangeBool (r + 1) (fun k => passV1Row2D q n1 n2 B_proj wMod
+            (updateRow B1 r b1 k) (updateRow B2 r b2 k)) =
+          (allRangeBool r (fun k => passV1Row2D q n1 n2 B_proj wMod (B1 k) (B2 k)) &&
+            passV1Row2D q n1 n2 B_proj wMod b1 b2) := by
+        simp only [allRangeBool]
+        have hpref : ∀ m, m ≤ r →
+            allRangeBool m (fun k => passV1Row2D q n1 n2 B_proj wMod
+              (updateRow B1 r b1 k) (updateRow B2 r b2 k)) =
+            allRangeBool m (fun k => passV1Row2D q n1 n2 B_proj wMod (B1 k) (B2 k)) := by
+          intro m hm; induction m with
+          | zero => rfl
+          | succ m ihm =>
+            rw [allRangeBool, allRangeBool, ihm (by omega)]
+            simp only [updateRow, show m ≠ r by omega, ↓reduceIte]
+        rw [hpref r (Nat.le_refl r)]; simp [updateRow]
+      by_cases hp : passV1Row2D q n1 n2 B_proj wMod b1 b2 = true
+      · have hEq : (fun B1 => sumBin1MatNat n2 r (fun B2 =>
+            if allRangeBool (r + 1) (fun k => passV1Row2D q n1 n2 B_proj wMod
+              (updateRow B1 r b1 k) (updateRow B2 r b2 k)) then 1 else 0)) =
+          (fun B1 => sumBin1MatNat n2 r (fun B2 =>
+            if allRangeBool r (fun k => passV1Row2D q n1 n2 B_proj wMod (B1 k) (B2 k)) then 1 else 0)) := by
+          funext B1; congr 1; funext B2; rw [hcongr B1 B2, hp, Bool.and_true]
+        rw [hEq, hp, ite_eq_left rfl, Nat.one_mul]
+        exact countPass2D_R_eq_pow q n1 n2 B_proj wMod r
+      · have hpf : passV1Row2D q n1 n2 B_proj wMod b1 b2 = false := Bool.eq_false_iff.mpr hp
+        have hEq : (fun B1 => sumBin1MatNat n2 r (fun B2 =>
+            if allRangeBool (r + 1) (fun k => passV1Row2D q n1 n2 B_proj wMod
+              (updateRow B1 r b1 k) (updateRow B2 r b2 k)) then 1 else 0)) =
+          (fun _ => sumBin1MatNat n2 r (fun _ => 0)) := by
+          funext B1; congr 1; funext B2; rw [hcongr B1 B2, hpf, Bool.and_false]; rfl
+        rw [hEq]
+        simp only [sumBin1MatNat_const_ct, Nat.zero_mul, hpf]
+        simp
+    rw [hfn1]
+    have hmul : (fun b1 => sumBin1RowNat n2 (fun b2 =>
+        (if passV1Row2D q n1 n2 B_proj wMod b1 b2 then 1 else 0) *
+          (countPass2D q n1 n2 B_proj wMod) ^ r)) =
+      (fun b1 => sumBin1RowNat n2 (fun b2 =>
+        if passV1Row2D q n1 n2 B_proj wMod b1 b2 then 1 else 0) *
+          (countPass2D q n1 n2 B_proj wMod) ^ r) :=
+      funext fun b1 => sumBin1RowNat_mul_right_ct n2 _ _
+    rw [hmul, sumBin1RowNat_mul_right_ct, Nat.pow_succ, Nat.mul_comm]
+    rfl
+
+private theorem countPass3D_R_eq_pow (q n1 n2 n3 B_proj : Nat) (wMod : Nat → Nat → Nat → Int) :
+    ∀ R : Nat, countPass3D_R q n1 n2 n3 R B_proj wMod = (countPass3D q n1 n2 n3 B_proj wMod) ^ R
+  | 0 => by simp [countPass3D_R, sumBin1MatNat, allRangeBool]
+  | r + 1 => by
+    unfold countPass3D_R
+    simp only [sumBin1MatNat]
+    have hfn1 : (fun b1 => sumBin1MatNat n1 r (fun B1 => sumBin1RowNat n2 (fun b2 =>
+        sumBin1MatNat n2 r (fun B2 => sumBin1RowNat n3 (fun b3 => sumBin1MatNat n3 r (fun B3 =>
+          if allRangeBool (r + 1) (fun k => passV1Row3D q n1 n2 n3 B_proj wMod
+            (updateRow B1 r b1 k) (updateRow B2 r b2 k) (updateRow B3 r b3 k)) then 1 else 0)))))) =
+      (fun b1 => sumBin1RowNat n2 (fun b2 => sumBin1RowNat n3 (fun b3 =>
+        (if passV1Row3D q n1 n2 n3 B_proj wMod b1 b2 b3 then 1 else 0) *
+          (countPass3D q n1 n2 n3 B_proj wMod) ^ r))) := by
+      funext b1
+      rw [sumBin1MatNat_swap_row_ct n1 r n2]
+      congr 1; funext b2
+      have hswap2 : ∀ B1 : Mat,
+          sumBin1MatNat n2 r (fun B2 => sumBin1RowNat n3 (fun b3 => sumBin1MatNat n3 r (fun B3 =>
+            if allRangeBool (r + 1) (fun k => passV1Row3D q n1 n2 n3 B_proj wMod
+              (updateRow B1 r b1 k) (updateRow B2 r b2 k) (updateRow B3 r b3 k)) then 1 else 0))) =
+          sumBin1RowNat n3 (fun b3 => sumBin1MatNat n2 r (fun B2 => sumBin1MatNat n3 r (fun B3 =>
+            if allRangeBool (r + 1) (fun k => passV1Row3D q n1 n2 n3 B_proj wMod
+              (updateRow B1 r b1 k) (updateRow B2 r b2 k) (updateRow B3 r b3 k)) then 1 else 0))) :=
+        fun B1 => sumBin1MatNat_swap_row_ct n2 r n3 _
+      have h1 : (fun B1 => sumBin1MatNat n2 r (fun B2 => sumBin1RowNat n3 (fun b3 =>
+          sumBin1MatNat n3 r (fun B3 =>
+            if allRangeBool (r + 1) (fun k => passV1Row3D q n1 n2 n3 B_proj wMod
+              (updateRow B1 r b1 k) (updateRow B2 r b2 k) (updateRow B3 r b3 k)) then 1 else 0)))) =
+        (fun B1 => sumBin1RowNat n3 (fun b3 => sumBin1MatNat n2 r (fun B2 =>
+          sumBin1MatNat n3 r (fun B3 =>
+            if allRangeBool (r + 1) (fun k => passV1Row3D q n1 n2 n3 B_proj wMod
+              (updateRow B1 r b1 k) (updateRow B2 r b2 k) (updateRow B3 r b3 k)) then 1 else 0)))) :=
+        funext hswap2
+      rw [h1, sumBin1MatNat_swap_row_ct n1 r n3]
+      congr 1; funext b3
+      have hcongr (B1 B2 B3 : Mat) :
+          allRangeBool (r + 1) (fun k => passV1Row3D q n1 n2 n3 B_proj wMod
+            (updateRow B1 r b1 k) (updateRow B2 r b2 k) (updateRow B3 r b3 k)) =
+          (allRangeBool r (fun k => passV1Row3D q n1 n2 n3 B_proj wMod (B1 k) (B2 k) (B3 k)) &&
+            passV1Row3D q n1 n2 n3 B_proj wMod b1 b2 b3) := by
+        simp only [allRangeBool]
+        have hpref : ∀ m, m ≤ r →
+            allRangeBool m (fun k => passV1Row3D q n1 n2 n3 B_proj wMod
+              (updateRow B1 r b1 k) (updateRow B2 r b2 k) (updateRow B3 r b3 k)) =
+            allRangeBool m (fun k => passV1Row3D q n1 n2 n3 B_proj wMod (B1 k) (B2 k) (B3 k)) := by
+          intro m hm; induction m with
+          | zero => rfl
+          | succ m ihm =>
+            rw [allRangeBool, allRangeBool, ihm (by omega)]
+            simp only [updateRow, show m ≠ r by omega, ↓reduceIte]
+        rw [hpref r (Nat.le_refl r)]; simp [updateRow]
+      by_cases hp : passV1Row3D q n1 n2 n3 B_proj wMod b1 b2 b3 = true
+      · have hEq : (fun B1 => sumBin1MatNat n2 r (fun B2 => sumBin1MatNat n3 r (fun B3 =>
+            if allRangeBool (r + 1) (fun k => passV1Row3D q n1 n2 n3 B_proj wMod
+              (updateRow B1 r b1 k) (updateRow B2 r b2 k) (updateRow B3 r b3 k)) then 1 else 0))) =
+          (fun B1 => sumBin1MatNat n2 r (fun B2 => sumBin1MatNat n3 r (fun B3 =>
+            if allRangeBool r (fun k => passV1Row3D q n1 n2 n3 B_proj wMod (B1 k) (B2 k) (B3 k))
+            then 1 else 0))) := by
+          funext B1; congr 1; funext B2; congr 1; funext B3; rw [hcongr B1 B2 B3, hp, Bool.and_true]
+        rw [hEq, hp, ite_eq_left rfl, Nat.one_mul]
+        exact countPass3D_R_eq_pow q n1 n2 n3 B_proj wMod r
+      · have hpf : passV1Row3D q n1 n2 n3 B_proj wMod b1 b2 b3 = false := Bool.eq_false_iff.mpr hp
+        have hEq : (fun B1 => sumBin1MatNat n2 r (fun B2 => sumBin1MatNat n3 r (fun B3 =>
+            if allRangeBool (r + 1) (fun k => passV1Row3D q n1 n2 n3 B_proj wMod
+              (updateRow B1 r b1 k) (updateRow B2 r b2 k) (updateRow B3 r b3 k)) then 1 else 0))) =
+          (fun _ => sumBin1MatNat n2 r (fun _ => sumBin1MatNat n3 r (fun _ => 0))) := by
+          funext B1; congr 1; funext B2; congr 1; funext B3; rw [hcongr B1 B2 B3, hpf, Bool.and_false]; rfl
+        rw [hEq]
+        simp only [sumBin1MatNat_const_ct, Nat.zero_mul, hpf]
+        simp
+    rw [hfn1]
+    have hmul : (fun b1 => sumBin1RowNat n2 (fun b2 => sumBin1RowNat n3 (fun b3 =>
+        (if passV1Row3D q n1 n2 n3 B_proj wMod b1 b2 b3 then 1 else 0) *
+          (countPass3D q n1 n2 n3 B_proj wMod) ^ r))) =
+      (fun b1 => sumBin1RowNat n2 (fun b2 => sumBin1RowNat n3 (fun b3 =>
+        if passV1Row3D q n1 n2 n3 B_proj wMod b1 b2 b3 then 1 else 0)) *
+          (countPass3D q n1 n2 n3 B_proj wMod) ^ r) := by
+      funext b1
+      have h2 : (fun b2 => sumBin1RowNat n3 (fun b3 =>
+          (if passV1Row3D q n1 n2 n3 B_proj wMod b1 b2 b3 then 1 else 0) *
+            (countPass3D q n1 n2 n3 B_proj wMod) ^ r)) =
+        (fun b2 => sumBin1RowNat n3 (fun b3 =>
+          if passV1Row3D q n1 n2 n3 B_proj wMod b1 b2 b3 then 1 else 0) *
+            (countPass3D q n1 n2 n3 B_proj wMod) ^ r) :=
+        funext fun b2 => sumBin1RowNat_mul_right_ct n3 _ _
+      rw [h2, sumBin1RowNat_mul_right_ct]
+    rw [hmul, sumBin1RowNat_mul_right_ct, Nat.pow_succ, Nat.mul_comm]
+    rfl
+
+private theorem pow3_384_lt : 3 ^ 384 * 2 ^ 159 < 4 ^ 384 := by
+  have hbase : 3 ^ 128 * 2 ^ 53 < 4 ^ 128 := by decide +kernel
+  have h3 := Nat.pow_lt_pow_left hbase (by decide : 3 ≠ 0)
+  rw [Nat.mul_pow, ← Nat.pow_mul, ← Nat.pow_mul, ← Nat.pow_mul] at h3
+  exact h3
+
+private theorem pow3_512_lt : 3 ^ 512 * 2 ^ 212 < 4 ^ 512 := by
+  have hbase : 3 ^ 128 * 2 ^ 53 < 4 ^ 128 := by decide +kernel
+  have h4 := Nat.pow_lt_pow_left hbase (by decide : 4 ≠ 0)
+  rw [Nat.mul_pow, ← Nat.pow_mul, ← Nat.pow_mul, ← Nat.pow_mul] at h4
+  exact h4
+
+private theorem pow7_688_lt : 7 ^ 688 * 2 ^ 132 < 8 ^ 688 := by
+  have hbase : 7 ^ 172 * 2 ^ 33 < 8 ^ 172 := by decide +kernel
+  have h4 := Nat.pow_lt_pow_left hbase (by decide : 4 ≠ 0)
+  rw [Nat.mul_pow, ← Nat.pow_mul, ← Nat.pow_mul, ← Nat.pow_mul] at h4
+  exact h4
+
+private theorem pow7_768_lt : 7 ^ 768 * 2 ^ 147 < 8 ^ 768 := by
+  have hbase : 7 ^ 256 * 2 ^ 49 < 8 ^ 256 := by decide +kernel
+  have h3 := Nat.pow_lt_pow_left hbase (by decide : 3 ≠ 0)
+  rw [Nat.mul_pow, ← Nat.pow_mul, ← Nat.pow_mul, ← Nat.pow_mul] at h3
+  exact h3
+
+/-- **True All-`Bin1` Tensor Fractional Clearing (`tensor_bin1_fractional_clearing`)**:
+By contrast with `tooth13_rademacher_tensor_mod2_blindspot` (where Rademacher `±1` tensor
+factors suffer a 100% `mod 2` blindspot), using `Bin1 ∈ {-1, 0, +1}` (weights `1/4, 1/2, 1/4`)
+for EVERY tensor factor achieves pure-discrete, CLT-free exponential fractional clearing:
+1. **1-Factor `Bin1^n`**: Whenever `∃ i* < n, ¬ (ν ∣ u i*)` and no-wrap `ν · B_proj + n · B_u < q`,
+   every passing `Bin1` draw forces `ν ∣ ⟨b, u⟩` and `|⟨b, u⟩| ≤ ν · B_proj`, and at most `1/2`
+   of draws pass (`2 * countPass1D ≤ 4^n`).
+2. **2-Factor `Bin1^{n₁} ⊗ Bin1^{n₂}`**: Each row passes with probability `≤ 3/4`
+   (`4 * countPass2D ≤ 3 * 4^{n₁ + n₂}`), `R` independent rows satisfy
+   `countPass2D_R = countPass2D^R` with probability `≤ (3/4)^R`, and:
+   - at `R = 384` rows: `3^384 * 2^159 < 4^384` and `Pr[all 384 rows pass] < 2^{-159}`,
+   - at power-of-two `R = 512` (`8 * 64`) rows (`FoldedLayout`): `3^512 * 2^212 < 4^512` and
+     `Pr[all 512 rows pass] < 2^{-212}`.
+3. **3-Factor `Bin1^{n₁} ⊗ Bin1^{n₂} ⊗ Bin1^{n₃}`**: Each row passes with probability `≤ 7/8`
+   (`8 * countPass3D ≤ 7 * 4^{n₁ + n₂ + n₃}`), `R` independent rows satisfy
+   `countPass3D_R = countPass3D^R` with probability `≤ (7/8)^R`, and:
+   - at `R = 688` rows: `7^688 * 2^132 < 8^688` and `Pr[all 688 rows pass] < 2^{-132}`,
+   - at `R = 768` rows: `7^768 * 2^147 < 8^768` and `Pr[all 768 rows pass] < 2^{-147}`. -/
+theorem tensor_bin1_fractional_clearing :
+    -- (1) 1-Factor `Bin1^n` clearing (`≤ 1/2`)
+    (∀ (q ν n B_proj B_u iStar : Nat) (wMod u : Vec),
+      0 < q → iStar < n → ¬ ((ν : Int) ∣ u iStar) →
+      (∀ i, i < n → ((ν : Int) * wMod i) % (q : Int) = u i % (q : Int)) →
+      (∀ i, i < n → (u i).natAbs ≤ B_u) →
+      ν * B_proj + n * B_u < q →
+      (∀ b, (∀ i, i < n → b i = 0 ∨ b i = -1 ∨ b i = 1) →
+        passV1Row1D q n B_proj wMod b = true →
+        (ν : Int) ∣ ip n b u ∧ (ip n b u).natAbs ≤ ν * B_proj) ∧
+      2 * countPass1D q n B_proj wMod ≤ 4 ^ n ∧
+      Frac.ofDiv (countPass1D q n B_proj wMod) (4 ^ n) ≤ Frac.ofDiv 1 2) ∧
+    -- (2) 2-Factor `Bin1^{n₁} ⊗ Bin1^{n₂}` clearing (`≤ 3/4` per row, `< 2^{-159}` at `R = 384`, `< 2^{-212}` at `R = 512`)
+    (∀ (q ν n1 n2 B_proj B_u i1Star i2Star : Nat) (wMod u : Nat → Nat → Int),
+      0 < q → i1Star < n1 → i2Star < n2 → ¬ ((ν : Int) ∣ u i1Star i2Star) →
+      (∀ i1 i2, i1 < n1 → i2 < n2 → ((ν : Int) * wMod i1 i2) % (q : Int) = u i1 i2 % (q : Int)) →
+      (∀ i1 i2, i1 < n1 → i2 < n2 → (u i1 i2).natAbs ≤ B_u) →
+      ν * B_proj + n1 * n2 * B_u < q →
+      4 * countPass2D q n1 n2 B_proj wMod ≤ 3 * 4 ^ (n1 + n2) ∧
+      Frac.ofDiv (countPass2D q n1 n2 B_proj wMod) (4 ^ (n1 + n2)) ≤ Frac.ofDiv 3 4 ∧
+      (∀ R : Nat,
+        countPass2D_R q n1 n2 R B_proj wMod = (countPass2D q n1 n2 B_proj wMod) ^ R ∧
+        4 ^ R * countPass2D_R q n1 n2 R B_proj wMod ≤ 3 ^ R * 4 ^ (R * (n1 + n2)) ∧
+        Frac.ofDiv (countPass2D_R q n1 n2 R B_proj wMod) (4 ^ (R * (n1 + n2))) ≤
+          Frac.ofDiv (3 ^ R) (4 ^ R)) ∧
+      (3 ^ 384 * 2 ^ 159 < 4 ^ 384 ∧
+       Frac.ofDiv (countPass2D_R q n1 n2 384 B_proj wMod) (4 ^ (384 * (n1 + n2))) <
+         Frac.twoNeg 159 ∧
+       3 ^ 512 * 2 ^ 212 < 4 ^ 512 ∧
+       Frac.ofDiv (countPass2D_R q n1 n2 512 B_proj wMod) (4 ^ (512 * (n1 + n2))) <
+         Frac.twoNeg 212)) ∧
+    -- (3) 3-Factor `Bin1^{n₁} ⊗ Bin1^{n₂} ⊗ Bin1^{n₃}` clearing (`≤ 7/8` per row, `< 2^{-132}` at `R = 688`, `< 2^{-147}` at `R = 768`)
+    (∀ (q ν n1 n2 n3 B_proj B_u i1Star i2Star i3Star : Nat) (wMod u : Nat → Nat → Nat → Int),
+      0 < q → i1Star < n1 → i2Star < n2 → i3Star < n3 →
+      ¬ ((ν : Int) ∣ u i1Star i2Star i3Star) →
+      (∀ i1 i2 i3, i1 < n1 → i2 < n2 → i3 < n3 →
+        ((ν : Int) * wMod i1 i2 i3) % (q : Int) = u i1 i2 i3 % (q : Int)) →
+      (∀ i1 i2 i3, i1 < n1 → i2 < n2 → i3 < n3 → (u i1 i2 i3).natAbs ≤ B_u) →
+      ν * B_proj + n1 * n2 * n3 * B_u < q →
+      8 * countPass3D q n1 n2 n3 B_proj wMod ≤ 7 * 4 ^ (n1 + n2 + n3) ∧
+      Frac.ofDiv (countPass3D q n1 n2 n3 B_proj wMod) (4 ^ (n1 + n2 + n3)) ≤ Frac.ofDiv 7 8 ∧
+      (∀ R : Nat,
+        countPass3D_R q n1 n2 n3 R B_proj wMod = (countPass3D q n1 n2 n3 B_proj wMod) ^ R ∧
+        8 ^ R * countPass3D_R q n1 n2 n3 R B_proj wMod ≤ 7 ^ R * 4 ^ (R * (n1 + n2 + n3)) ∧
+        Frac.ofDiv (countPass3D_R q n1 n2 n3 R B_proj wMod) (4 ^ (R * (n1 + n2 + n3))) ≤
+          Frac.ofDiv (7 ^ R) (8 ^ R)) ∧
+      (7 ^ 688 * 2 ^ 132 < 8 ^ 688 ∧
+       Frac.ofDiv (countPass3D_R q n1 n2 n3 688 B_proj wMod) (4 ^ (688 * (n1 + n2 + n3))) <
+         Frac.twoNeg 132 ∧
+       7 ^ 768 * 2 ^ 147 < 8 ^ 768 ∧
+       Frac.ofDiv (countPass3D_R q n1 n2 n3 768 B_proj wMod) (4 ^ (768 * (n1 + n2 + n3))) <
+         Frac.twoNeg 147)) := by
+  refine ⟨?_, ?_, ?_⟩
+  · -- (1) 1-Factor `Bin1^n`
+    intro q ν n B_proj B_u iStar wMod u hq hi hnd hcong hu hmargin
+    have himp : ∀ b, (∀ i, i < n → b i = 0 ∨ b i = -1 ∨ b i = 1) →
+        passV1Row1D q n B_proj wMod b = true →
+        (ν : Int) ∣ ip n b u ∧ (ip n b u).natAbs ≤ ν * B_proj := by
+      intro b hb hp
+      unfold passV1Row1D at hp
+      exact nowrap_v1_implies_dvd q ν B_proj (n * B_u) (ip n b wMod) (ip n b u) hq
+        (ip_mul_mod_eq q ν n b wMod u hcong) (ip_bin1_abs_le n b u B_u hb hu)
+        hmargin (of_decide_eq_true hp)
+    have hleDiv : countPass1D q n B_proj wMod ≤ countDiv1D n ν u := by
+      unfold countPass1D countDiv1D
+      apply sumBin1RowNat_le_ct n _ _
+      intro b hb
+      by_cases hp : passV1Row1D q n B_proj wMod b = true
+      · rw [hp, ite_eq_left rfl, ite_eq_left (himp b hb hp).1]; exact Nat.le_refl 1
+      · have hpf : passV1Row1D q n B_proj wMod b = false := Bool.eq_false_iff.mpr hp
+        rw [hpf]; simp
+    have hdiv := countDiv1D_le n ν iStar u hi hnd
+    have h2 : 2 * countPass1D q n B_proj wMod ≤ 4 ^ n := by
+      have hpow := pow4_pred n (by omega)
+      have hmul := Nat.mul_le_mul_left 2 (Nat.le_trans hleDiv hdiv)
+      omega
+    refine ⟨himp, h2, ?_⟩
+    unfold Frac.ofDiv
+    rw [dite_eq_left (Nat.pow_pos (by decide)), dite_eq_left (by decide), Frac.le_def]
+    change countPass1D q n B_proj wMod * 2 ≤ 1 * 4 ^ n
+    rw [Nat.mul_comm, Nat.one_mul]; exact h2
+  · -- (2) 2-Factor `Bin1^{n₁} ⊗ Bin1^{n₂}`
+    intro q ν n1 n2 B_proj B_u i1Star i2Star wMod u hq hi1 hi2 hnd hcong hu hmargin
+    have hleDiv : countPass2D q n1 n2 B_proj wMod ≤ countDiv2D n1 n2 ν u := by
+      unfold countPass2D countDiv2D
+      apply sumBin1RowNat_le_ct n1 _ _; intro b1 hb1
+      apply sumBin1RowNat_le_ct n2 _ _; intro b2 hb2
+      by_cases hp : passV1Row2D q n1 n2 B_proj wMod b1 b2 = true
+      · have hcong2 : ((ν : Int) * tensorDot2 n1 n2 b1 b2 wMod) % (q : Int) =
+            (tensorDot2 n1 n2 b1 b2 u) % (q : Int) := by
+          unfold tensorDot2
+          exact ip_mul_mod_eq q ν n2 b2 _ _ (fun i2 hi2' =>
+            ip_mul_mod_eq q ν n1 b1 _ _ (fun i1 hi1' => hcong i1 i2 hi1' hi2'))
+        have habs2 : (tensorDot2 n1 n2 b1 b2 u).natAbs ≤ n1 * n2 * B_u := by
+          unfold tensorDot2
+          have h1 := ip_bin1_abs_le n2 b2 (fun i2 => ip n1 b1 (fun i1 => u i1 i2)) (n1 * B_u) hb2
+            (fun i2 hi2' => ip_bin1_abs_le n1 b1 (fun i1 => u i1 i2) B_u hb1
+              (fun i1 hi1' => hu i1 i2 hi1' hi2'))
+          have hassoc : n2 * (n1 * B_u) = n1 * n2 * B_u := by ac_rfl
+          exact hassoc ▸ h1
+        have hdvd := (nowrap_v1_implies_dvd q ν B_proj (n1 * n2 * B_u)
+          (tensorDot2 n1 n2 b1 b2 wMod) (tensorDot2 n1 n2 b1 b2 u) hq
+          hcong2 habs2 hmargin (of_decide_eq_true hp)).1
+        rw [hp, ite_eq_left rfl, ite_eq_left hdvd]; exact Nat.le_refl 1
+      · have hpf : passV1Row2D q n1 n2 B_proj wMod b1 b2 = false := Bool.eq_false_iff.mpr hp
+        rw [hpf]; simp
+    have h4single : 4 * countPass2D q n1 n2 B_proj wMod ≤ 3 * 4 ^ (n1 + n2) :=
+      Nat.le_trans (Nat.mul_le_mul_left 4 hleDiv) (countDiv2D_le n1 n2 ν i1Star i2Star u hi1 hi2 hnd)
+    have hfrac1 : Frac.ofDiv (countPass2D q n1 n2 B_proj wMod) (4 ^ (n1 + n2)) ≤ Frac.ofDiv 3 4 := by
+      unfold Frac.ofDiv
+      rw [dite_eq_left (Nat.pow_pos (by decide)), dite_eq_left (by decide), Frac.le_def]
+      change countPass2D q n1 n2 B_proj wMod * 4 ≤ 3 * 4 ^ (n1 + n2)
+      rw [Nat.mul_comm]; exact h4single
+    have hR : ∀ R : Nat,
+        countPass2D_R q n1 n2 R B_proj wMod = (countPass2D q n1 n2 B_proj wMod) ^ R ∧
+        4 ^ R * countPass2D_R q n1 n2 R B_proj wMod ≤ 3 ^ R * 4 ^ (R * (n1 + n2)) ∧
+        Frac.ofDiv (countPass2D_R q n1 n2 R B_proj wMod) (4 ^ (R * (n1 + n2))) ≤
+          Frac.ofDiv (3 ^ R) (4 ^ R) := by
+      intro R
+      have heq := countPass2D_R_eq_pow q n1 n2 B_proj wMod R
+      have hpow : 4 ^ R * countPass2D_R q n1 n2 R B_proj wMod ≤ 3 ^ R * 4 ^ (R * (n1 + n2)) := by
+        rw [heq]
+        have h1 := Nat.pow_le_pow_left h4single R
+        rw [Nat.mul_pow, Nat.mul_pow, ← Nat.pow_mul, Nat.mul_comm (n1 + n2) R] at h1
+        exact h1
+      refine ⟨heq, hpow, ?_⟩
+      unfold Frac.ofDiv
+      rw [dite_eq_left (Nat.pow_pos (by decide)), dite_eq_left (Nat.pow_pos (by decide)), Frac.le_def]
+      change countPass2D_R q n1 n2 R B_proj wMod * 4 ^ R ≤ 3 ^ R * 4 ^ (R * (n1 + n2))
+      rw [Nat.mul_comm]; exact hpow
+    have htail2D (R k : Nat) (hpowLt : 3 ^ R * 2 ^ k < 4 ^ R) :
+        Frac.ofDiv (countPass2D_R q n1 n2 R B_proj wMod) (4 ^ (R * (n1 + n2))) <
+          Frac.twoNeg k := by
+      have hRbd := (hR R).2.1
+      unfold Frac.ofDiv Frac.twoNeg
+      rw [dite_eq_left (Nat.pow_pos (by decide)), Frac.lt_def]
+      change countPass2D_R q n1 n2 R B_proj wMod * 2 ^ k < 1 * 4 ^ (R * (n1 + n2))
+      rw [Nat.one_mul]
+      have hmul1 : (4 ^ R * countPass2D_R q n1 n2 R B_proj wMod) * 2 ^ k ≤
+          (3 ^ R * 4 ^ (R * (n1 + n2))) * 2 ^ k :=
+        Nat.mul_le_mul_right _ hRbd
+      have hmul2 : (3 ^ R * 2 ^ k) * 4 ^ (R * (n1 + n2)) <
+          4 ^ R * 4 ^ (R * (n1 + n2)) :=
+        Nat.mul_lt_mul_of_pos_right hpowLt (Nat.pow_pos (by decide))
+      have hc1 : (3 ^ R * 4 ^ (R * (n1 + n2))) * 2 ^ k =
+          (3 ^ R * 2 ^ k) * 4 ^ (R * (n1 + n2)) := by ac_rfl
+      have hc2 : (4 ^ R * countPass2D_R q n1 n2 R B_proj wMod) * 2 ^ k =
+          4 ^ R * (countPass2D_R q n1 n2 R B_proj wMod * 2 ^ k) := by ac_rfl
+      rw [hc1] at hmul1
+      have hlt := Nat.lt_of_le_of_lt hmul1 hmul2
+      rw [hc2] at hlt
+      exact Nat.lt_of_mul_lt_mul_left hlt
+    exact ⟨h4single, hfrac1, hR,
+      pow3_384_lt, htail2D 384 159 pow3_384_lt,
+      pow3_512_lt, htail2D 512 212 pow3_512_lt⟩
+  · -- (3) 3-Factor `Bin1^{n₁} ⊗ Bin1^{n₂} ⊗ Bin1^{n₃}`
+    intro q ν n1 n2 n3 B_proj B_u i1Star i2Star i3Star wMod u
+      hq hi1 hi2 hi3 hnd hcong hu hmargin
+    have hleDiv : countPass3D q n1 n2 n3 B_proj wMod ≤ countDiv3D n1 n2 n3 ν u := by
+      unfold countPass3D countDiv3D
+      apply sumBin1RowNat_le_ct n1 _ _; intro b1 hb1
+      apply sumBin1RowNat_le_ct n2 _ _; intro b2 hb2
+      apply sumBin1RowNat_le_ct n3 _ _; intro b3 hb3
+      by_cases hp : passV1Row3D q n1 n2 n3 B_proj wMod b1 b2 b3 = true
+      · have hcong3 : ((ν : Int) * tensorDot3 n1 n2 n3 b1 b2 b3 wMod) % (q : Int) =
+            (tensorDot3 n1 n2 n3 b1 b2 b3 u) % (q : Int) := by
+          unfold tensorDot3 tensorDot2
+          exact ip_mul_mod_eq q ν n3 b3 _ _ (fun i3 hi3' =>
+            ip_mul_mod_eq q ν n2 b2 _ _ (fun i2 hi2' =>
+              ip_mul_mod_eq q ν n1 b1 _ _ (fun i1 hi1' => hcong i1 i2 i3 hi1' hi2' hi3')))
+        have habs3 : (tensorDot3 n1 n2 n3 b1 b2 b3 u).natAbs ≤ n1 * n2 * n3 * B_u := by
+          unfold tensorDot3 tensorDot2
+          have h1 := ip_bin1_abs_le n3 b3
+            (fun i3 => ip n2 b2 (fun i2 => ip n1 b1 (fun i1 => u i1 i2 i3)))
+            (n2 * (n1 * B_u)) hb3 (fun i3 hi3' =>
+              ip_bin1_abs_le n2 b2 (fun i2 => ip n1 b1 (fun i1 => u i1 i2 i3)) (n1 * B_u) hb2
+                (fun i2 hi2' => ip_bin1_abs_le n1 b1 (fun i1 => u i1 i2 i3) B_u hb1
+                  (fun i1 hi1' => hu i1 i2 i3 hi1' hi2' hi3')))
+          have hassoc : n3 * (n2 * (n1 * B_u)) = n1 * n2 * n3 * B_u := by ac_rfl
+          exact hassoc ▸ h1
+        have hdvd := (nowrap_v1_implies_dvd q ν B_proj (n1 * n2 * n3 * B_u)
+          (tensorDot3 n1 n2 n3 b1 b2 b3 wMod) (tensorDot3 n1 n2 n3 b1 b2 b3 u) hq
+          hcong3 habs3 hmargin (of_decide_eq_true hp)).1
+        rw [hp, ite_eq_left rfl, ite_eq_left hdvd]; exact Nat.le_refl 1
+      · have hpf : passV1Row3D q n1 n2 n3 B_proj wMod b1 b2 b3 = false := Bool.eq_false_iff.mpr hp
+        rw [hpf]; simp
+    have h8single : 8 * countPass3D q n1 n2 n3 B_proj wMod ≤ 7 * 4 ^ (n1 + n2 + n3) :=
+      Nat.le_trans (Nat.mul_le_mul_left 8 hleDiv)
+        (countDiv3D_le n1 n2 n3 ν i1Star i2Star i3Star u hi1 hi2 hi3 hnd)
+    have hfrac1 : Frac.ofDiv (countPass3D q n1 n2 n3 B_proj wMod) (4 ^ (n1 + n2 + n3)) ≤
+        Frac.ofDiv 7 8 := by
+      unfold Frac.ofDiv
+      rw [dite_eq_left (Nat.pow_pos (by decide)), dite_eq_left (by decide), Frac.le_def]
+      change countPass3D q n1 n2 n3 B_proj wMod * 8 ≤ 7 * 4 ^ (n1 + n2 + n3)
+      rw [Nat.mul_comm]; exact h8single
+    have hR : ∀ R : Nat,
+        countPass3D_R q n1 n2 n3 R B_proj wMod = (countPass3D q n1 n2 n3 B_proj wMod) ^ R ∧
+        8 ^ R * countPass3D_R q n1 n2 n3 R B_proj wMod ≤ 7 ^ R * 4 ^ (R * (n1 + n2 + n3)) ∧
+        Frac.ofDiv (countPass3D_R q n1 n2 n3 R B_proj wMod) (4 ^ (R * (n1 + n2 + n3))) ≤
+          Frac.ofDiv (7 ^ R) (8 ^ R) := by
+      intro R
+      have heq := countPass3D_R_eq_pow q n1 n2 n3 B_proj wMod R
+      have hpow : 8 ^ R * countPass3D_R q n1 n2 n3 R B_proj wMod ≤ 7 ^ R * 4 ^ (R * (n1 + n2 + n3)) := by
+        rw [heq]
+        have h1 := Nat.pow_le_pow_left h8single R
+        rw [Nat.mul_pow, Nat.mul_pow, ← Nat.pow_mul, Nat.mul_comm (n1 + n2 + n3) R] at h1
+        exact h1
+      refine ⟨heq, hpow, ?_⟩
+      unfold Frac.ofDiv
+      rw [dite_eq_left (Nat.pow_pos (by decide)), dite_eq_left (Nat.pow_pos (by decide)), Frac.le_def]
+      change countPass3D_R q n1 n2 n3 R B_proj wMod * 8 ^ R ≤ 7 ^ R * 4 ^ (R * (n1 + n2 + n3))
+      rw [Nat.mul_comm]; exact hpow
+    have htail (R k : Nat) (hpowLt : 7 ^ R * 2 ^ k < 8 ^ R) :
+        Frac.ofDiv (countPass3D_R q n1 n2 n3 R B_proj wMod) (4 ^ (R * (n1 + n2 + n3))) <
+          Frac.twoNeg k := by
+      have hRbd := (hR R).2.1
+      unfold Frac.ofDiv Frac.twoNeg
+      rw [dite_eq_left (Nat.pow_pos (by decide)), Frac.lt_def]
+      change countPass3D_R q n1 n2 n3 R B_proj wMod * 2 ^ k < 1 * 4 ^ (R * (n1 + n2 + n3))
+      rw [Nat.one_mul]
+      have hmul1 : (8 ^ R * countPass3D_R q n1 n2 n3 R B_proj wMod) * 2 ^ k ≤
+          (7 ^ R * 4 ^ (R * (n1 + n2 + n3))) * 2 ^ k :=
+        Nat.mul_le_mul_right _ hRbd
+      have hmul2 : (7 ^ R * 2 ^ k) * 4 ^ (R * (n1 + n2 + n3)) <
+          8 ^ R * 4 ^ (R * (n1 + n2 + n3)) :=
+        Nat.mul_lt_mul_of_pos_right hpowLt (Nat.pow_pos (by decide))
+      have hc1 : (7 ^ R * 4 ^ (R * (n1 + n2 + n3))) * 2 ^ k =
+          (7 ^ R * 2 ^ k) * 4 ^ (R * (n1 + n2 + n3)) := by ac_rfl
+      have hc2 : (8 ^ R * countPass3D_R q n1 n2 n3 R B_proj wMod) * 2 ^ k =
+          8 ^ R * (countPass3D_R q n1 n2 n3 R B_proj wMod * 2 ^ k) := by ac_rfl
+      rw [hc1] at hmul1
+      have hlt := Nat.lt_of_le_of_lt hmul1 hmul2
+      rw [hc2] at hlt
+      exact Nat.lt_of_mul_lt_mul_left hlt
+    exact ⟨h8single, hfrac1, hR,
+      pow7_688_lt, htail 688 132 pow7_688_lt,
+      pow7_768_lt, htail 768 147 pow7_768_lt⟩
+
+end TensorBin1Clearing
+
+end Spliff.ConfidenceTheorems
+
+open PositiveConeGram.AxiomAudit in
+#assert_std_axioms
+  Spliff.ConfidenceTheorems.paley_zygmund_expect
+  Spliff.ConfidenceTheorems.rademacher_fourth_moment_exact
+  Spliff.ConfidenceTheorems.bin1_fourth_moment_exact
+  Spliff.ConfidenceTheorems.rademacher_paley_zygmund_row
+  Spliff.ConfidenceTheorems.bin1_paley_zygmund_row
+  Spliff.ConfidenceTheorems.binomial_chernoff_lower_tail
+  Spliff.ConfidenceTheorems.discrete_secant_quad_mgf_bound
+  Spliff.ConfidenceTheorems.bin1_256_clt_free_lower_tail
+  Spliff.ConfidenceTheorems.b4_wald_rank_reduction_sound
+  Spliff.ConfidenceTheorems.sequential_kernel_tv_bound
+  Spliff.ConfidenceTheorems.finite_precision_irs_tv_bound
+  Spliff.ConfidenceTheorems.encodeOp_prefix_free
+  Spliff.ConfidenceTheorems.framed_transcript_injective
+  Spliff.ConfidenceTheorems.certified_v03_profiles_budget
+  Spliff.ConfidenceTheorems.tensor_bin1_fractional_clearing

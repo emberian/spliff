@@ -1,0 +1,14 @@
+[package]
+name = "spliff-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["std"]
+std = ["blake3/std"]
+# Opt in on Apple CPUs where the paired kernel beats scalar mul/umulh.
+neon-pairs = []
+
+[dependencies]
+blake3 = { workspace = true }

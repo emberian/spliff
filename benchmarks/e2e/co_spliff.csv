@@ -1,0 +1,7 @@
+case,scope,n,k,tau,trials,wall_ms,owner_fanout_bytes,setup_rounds,setup_bytes_per_party,gate_rounds,gate_bytes_per_party,bit2a_rounds,bit2a_bytes_per_party,row_rounds,proof_or_fold_rounds,online_rounds,online_bytes_per_party,online_wan_bytes_per_party,total_party_rounds,total_wan_bytes_per_party,receipt_bytes,verify_1core_us,model_online_50ms,model_all_50ms,model_with_rows_50ms,model_log2_nk_50ms
+shielded,direct_v2_tag4,1024,1,,5,12.287,288,3,10240,0,0,1,80,10,14,15,77392,154704,18,164944,31302,546.125,762.287,962.287,762.287,762.287
+qwen4,direct_v2_tag4,1024,1,,5,7.498,444,3,9552,0,0,1,75,10,14,15,77387,154699,18,164251,31302,505.000,757.498,957.498,757.498,757.498
+gram128,gram_only,256,128,18,5,2.341,786432,1,32,0,0,0,0,0,1,1,33024,66048,2,66080,,,52.341,152.341,452.341,752.341
+gram1024,gram_only,256,1024,18,5,173.747,6291456,1,32,0,0,0,0,0,1,1,2099200,4198400,2,4198432,,,223.747,323.747,623.747,1073.747
+blake3,trace_only,16090,1,,5,6.390,576,1,32,628,2430,0,0,0,0,628,2430,2430,629,2462,,,31406.390,31506.390,,
+sha256,trace_only,20562,1,,5,11.442,576,1,32,1610,6111,0,0,0,0,1610,6111,6111,1611,6143,,,80511.442,80611.442,,

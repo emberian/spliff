@@ -1,0 +1,209 @@
+//! In-process three-party REP3 experiment. A party holds components p and
+//! p+1. Only the input owner sees clear hints. Private links, authenticated
+//! broadcast and one passive corruption are assumed. The transport counts
+//! encoded payloads, including the pairwise seed exchange.
+//!
+//! **Experimental wire interoperability only.** The direct path releases
+//! exact aggregate images to the participants and uses bounded uniform
+//! response contributions. The tag selects the verifier parameters. The
+//! single-prover Gaussian transition's ZK argument does not apply to this
+//! distribution. The separate Gram experiment intentionally publishes G.
+//! Use synthetic inputs only.
+use crate::{Result, Witness};
+use spliff_core::{field::*, TableSpec};
+use std::array;
+
+mod direct;
+mod gram;
+mod trace;
+pub use direct::{prove_rep3, Receipt};
+pub use gram::{prove_rep3_gram_fold, share_matrix, GramFold, GramShare};
+pub use trace::trace_rep3;
+
+type Pair<T> = [T; 2];
+type Three<T> = [T; 3];
+
+/// Sent bytes per participant. A broadcast costs one payload on a broadcast
+/// channel, two payloads when sent separately to the other participants.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ChannelStats {
+    pub rounds: usize,
+    pub bytes_per_party: usize,
+    pub broadcast_bytes_per_party: usize,
+}
+
+impl ChannelStats {
+    pub fn wan_bytes_per_party(self) -> usize {
+        self.bytes_per_party + self.broadcast_bytes_per_party
+    }
+
+    fn send(&mut self, packets: &Three<Vec<u8>>, broadcast: bool) {
+        let n = packets[0].len();
+        assert!(packets.iter().all(|b| b.len() == n));
+        self.rounds += 1;
+        self.bytes_per_party += n;
+        if broadcast {
+            self.broadcast_bytes_per_party += n;
+        }
+    }
+
+    // p sends component p to p-1. Move ownership of each buffer.
+    fn exchange(&mut self, mut packets: Three<Vec<u8>>) -> Three<Vec<u8>> {
+        self.send(&packets, false);
+        packets.rotate_left(1);
+        packets
+    }
+
+    fn broadcast(&mut self, packets: Three<Vec<u8>>) -> Three<Vec<u8>> {
+        self.send(&packets, true);
+        packets
+    }
+
+    pub fn plus(mut self, other: Self) -> Self {
+        self.rounds += other.rounds;
+        self.bytes_per_party += other.bytes_per_party;
+        self.broadcast_bytes_per_party += other.broadcast_bytes_per_party;
+        self
+    }
+}
+
+fn entropy(buf: &mut [u8]) -> Result<()> {
+    getrandom::fill(buf).map_err(|_| "co-SPLIFF entropy unavailable".into())
+}
+
+// One fresh stream per edge per session. All parties consume the two
+// streams in lockstep, including rejection of noncanonical field words.
+struct PartyState {
+    id: usize,
+    coins: Pair<blake3::OutputReader>,
+}
+
+impl PartyState {
+    fn setup(channel: &mut ChannelStats) -> Result<Three<Self>> {
+        let mut keys = [[0; 32]; 3];
+        entropy(keys.as_flattened_mut())?;
+        let received = channel.exchange(keys.map(|k| k.to_vec()));
+        Ok(array::from_fn(|id| Self {
+            id,
+            coins: [keys[id], received[id].as_slice().try_into().unwrap()].map(|key| {
+                blake3::Hasher::new_keyed(&key)
+                    .update(b"spliff/rep3/session/v1")
+                    .finalize_xof()
+            }),
+        }))
+    }
+
+    fn random(&mut self, n: usize) -> Pair<Vec<u8>> {
+        self.coins.each_mut().map(|rng| {
+            let mut buf = vec![0; n];
+            rng.fill(&mut buf);
+            buf
+        })
+    }
+
+    fn masked(&mut self, values: impl ExactSizeIterator<Item = u64>) -> Vec<u8> {
+        let [a, b] = self.random(values.len() * 8);
+        let mut bytes = Vec::with_capacity(a.len());
+        for ((v, left), right) in values.zip(a.as_chunks::<8>().0).zip(b.as_chunks::<8>().0) {
+            let mut draw = |i: usize, mut word: [u8; 8]| {
+                while u64::from_le_bytes(word) >> 4 >= P60 {
+                    self.coins[i].fill(&mut word);
+                }
+                u64::from_le_bytes(word) >> 4
+            };
+            let m = sub60(draw(0, *left), draw(1, *right));
+            bytes.extend(add60(v, m).to_le_bytes());
+        }
+        bytes
+    }
+}
+
+fn fields(buf: &[u8]) -> impl ExactSizeIterator<Item = u64> + '_ {
+    buf.as_chunks::<8>()
+        .0
+        .iter()
+        .copied()
+        .map(u64::from_le_bytes)
+}
+
+fn open(channel: &mut ChannelStats, packets: Three<Vec<u8>>) -> Vec<u64> {
+    let [a, b, c] = channel.broadcast(packets);
+    fields(&a)
+        .zip(fields(&b))
+        .zip(fields(&c))
+        .map(|((a, b), c)| add60(add60(a, b), c))
+        .collect()
+}
+
+/// Private inputs delivered by the owner, independently of online proving.
+/// Each component is bit-packed, row-major. The owner sends two to each
+/// party, in a single fanout. Keep the three buffers at separate endpoints.
+pub struct HintShare {
+    rows: usize,
+    bits: Pair<Vec<u8>>,
+}
+
+impl HintShare {
+    pub fn new(rows: usize, bits: Pair<Vec<u8>>) -> Self {
+        Self { rows, bits }
+    }
+}
+
+pub fn share_hints(w: &Witness) -> Result<Three<HintShare>> {
+    let streams = w.streams();
+    let [s] = streams.as_slice() else {
+        return Err("expected one input stream".into());
+    };
+    let [t] = w.srel.tables.as_slice() else {
+        return Err("expected one relation table".into());
+    };
+    let rows = usize::try_from(s.total_rows())?;
+    let pitch = rows.div_ceil(32);
+    let nh = t.num_hints as usize;
+    let mut public = vec![0; rows * t.public_ties.div_ceil(32) as usize];
+    let mut planes = vec![0; nh * pitch];
+    s.fill_batch(0, rows, &mut public, &mut planes);
+    let n = (rows * nh).div_ceil(8);
+    let mut bits = vec![0; 3 * n];
+    entropy(&mut bits[..2 * n])?;
+    for i in 0..rows * nh {
+        let r = i / nh;
+        let b = (planes[i % nh * pitch + r / 32] >> (r % 32)) as u8 & 1;
+        bits[2 * n + i / 8] |= b << (i % 8);
+    }
+    for i in 0..n {
+        bits[2 * n + i] ^= bits[i] ^ bits[n + i];
+    }
+    Ok(array::from_fn(|p| {
+        HintShare::new(
+            rows,
+            array::from_fn(|j| {
+                let start = (p + j) % 3 * n;
+                bits[start..start + n].to_vec()
+            }),
+        )
+    }))
+}
+
+/// Online traffic starts with pre-shared hints. The input owner and offline
+/// traffic are separate to make end-to-end accounting reproducible.
+#[derive(Default, Debug)]
+pub struct Traffic {
+    pub owner_bytes: usize,
+    pub setup: ChannelStats,
+    pub gates: ChannelStats,
+    pub conversion: ChannelStats,
+    pub proof: ChannelStats,
+}
+
+impl Traffic {
+    pub fn online(&self) -> ChannelStats {
+        self.gates.plus(self.conversion).plus(self.proof)
+    }
+    pub fn total(&self) -> ChannelStats {
+        self.setup.plus(self.online())
+    }
+}
+
+#[cfg(test)]
+mod tests;

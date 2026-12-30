@@ -1,0 +1,5 @@
+{
+  "native_multi_table_max_ms": 1.013,
+  "native_single_table_max_ms": 0.287,
+  "wasm_simd128_single_table_max_ms": 1.26
+}

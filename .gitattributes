@@ -1,5 +1,6 @@
 * text=auto eol=lf
 *.bin binary
+*.srel binary
 *.pub binary
 *.wprg binary
 *.slbc binary

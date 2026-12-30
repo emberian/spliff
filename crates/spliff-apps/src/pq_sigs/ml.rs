@@ -1,0 +1,428 @@
+//! FIPS 204 ML-DSA-44 for 32-byte messages and the empty context.
+//! The public key and message determine ExpandA, NTT(t1) and mu in
+//! verification-key preprocessing. No signature values are pinned.
+use super::*;
+use ml_dsa::{Keypair, MlDsa44, Signer, SigningKey};
+use sha3::{
+    digest::{ExtendableOutput, Update, XofReader},
+    Shake128, Shake256,
+};
+use spliff_core::srel::{
+    HotwireLinkSpec, Port, WireLink,
+    WireLink::{Copy, Pin},
+};
+use std::{array::from_fn, sync::Arc};
+
+mod coeff;
+mod ntt;
+mod sample;
+#[cfg(test)]
+mod tests;
+
+const Q: i64 = 8_380_417;
+const MAX_Z: i64 = (1 << 17) - 78 - 1;
+const PUBLIC: usize = 1312 + 32;
+const PITCH: usize = PUBLIC + 2420;
+type Poly = [i64; 256];
+type State = [u64; 25];
+
+// Encode an integer scalar as signed base-128 digits. All callers
+// have |scalar| < 2^35, including the shifted quotient weights.
+fn weight(terms: &mut Vec<(u32, i8, u8)>, wire: u32, mut k: i64) {
+    let mut shift = 0;
+    while k != 0 {
+        let digit = (k % 128) as i8;
+        if digit != 0 {
+            terms.push((wire, digit, shift));
+        }
+        k /= 128;
+        shift += 7;
+    }
+}
+fn equation(t: &mut TableSpec, fields: &[(u32, u32, i64)], constant: i64) {
+    let mut terms = Vec::new();
+    for &(base, len, k) in fields {
+        for j in 0..len {
+            weight(&mut terms, base + j, k << j);
+        }
+    }
+    weight(&mut terms, 1, constant);
+    t.constraints.push(SparseRow::weighted(terms));
+}
+fn and_wire(t: &mut TableSpec, a: u32, b: u32) -> u32 {
+    let dst = t.num_wires;
+    t.num_wires += 1;
+    t.forward_schedule.push(BitSliceOp::And { dst, a, b });
+    t.constraints.push(SparseRow::product(vec![(dst, 1)], a, b));
+    dst
+}
+
+fn pin(links: &mut Vec<WireLink>, Port(t, r, w): Port, bytes: &[u8]) {
+    for (i, chunk) in bytes.chunks(8).enumerate() {
+        let mut data = [0; 8];
+        data[..chunk.len()].copy_from_slice(chunk);
+        links.push(Pin(
+            Port(t, r, w + 64 * i as u32),
+            8 * chunk.len() as u8,
+            u64::from_le_bytes(data),
+        ));
+    }
+}
+
+fn padded(tail: &[u8]) -> [u8; 136] {
+    let mut block = [0; 136];
+    block[..tail.len()].copy_from_slice(tail);
+    block[tail.len()] = 31;
+    block[135] |= 128;
+    block
+}
+fn shake(states: &mut Vec<State>, message: &[u8]) -> State {
+    let blocks = message.chunks_exact(136);
+    let last = padded(blocks.remainder());
+    let mut s = [0; 25];
+    for chunk in blocks.chain([last.as_slice()]) {
+        for (lane, b) in s.iter_mut().zip(chunk.chunks_exact(8)) {
+            *lane ^= u64::from_le_bytes(b.try_into().unwrap());
+        }
+        states.push(s);
+        keccak::f1600(&mut s);
+    }
+    s
+}
+
+fn unpack(bytes: &[u8], i: usize, bits: usize) -> i64 {
+    let start = i * bits;
+    let val = bytes[start / 8..]
+        .iter()
+        .take(4)
+        .enumerate()
+        .fold(0i64, |v, (k, &x)| v | ((x as i64) << (8 * k)));
+    (val >> (start % 8)) & ((1 << bits) - 1)
+}
+
+struct Record {
+    key: Arc<ntt::Key>,
+    first: u32,
+    states: Vec<State>,
+    sample: sample::Sample,
+    // Four z, one c, four w in coefficient and NTT order.
+    polys: Vec<Poly>,
+    hat: Vec<Poly>,
+    hints: [bool; 1024],
+    preimage: [u8; 832],
+    digest: [u8; 32],
+    seed: [u8; 32],
+}
+
+fn record(rec: &[u8], shared: Option<&Arc<ntt::Key>>) -> Result<Record> {
+    let (pk, rest) = rec.split_at(1312);
+    let (msg, sig) = rest.split_at(32);
+    let key = shared
+        .cloned()
+        .unwrap_or_else(|| Arc::new(ntt::Key::new(pk)));
+    let mut framed = [0; 98];
+    Shake256::default()
+        .chain(pk)
+        .finalize_xof()
+        .read(&mut framed[..64]);
+    framed[66..].copy_from_slice(msg);
+    let mut preimage = [0; 832];
+    Shake256::default()
+        .chain(&framed)
+        .finalize_xof()
+        .read(&mut preimage[..64]);
+    let mut states = Vec::with_capacity(8);
+    let seed = sig[..32].try_into()?;
+    let sample = sample::Sample::new(&mut states, &sig[..32]);
+    let mut polys = Vec::with_capacity(9);
+    for j in 0..4 {
+        let z: Poly = from_fn(|i| 131072 - unpack(&sig[32..], 256 * j + i, 18));
+        if z.iter().any(|v| v.abs() > MAX_Z) {
+            return Err("ML-DSA-44 z is out of range".into());
+        }
+        polys.push(z.map(|x| x.rem_euclid(Q)));
+    }
+    polys.push(sample.polynomial());
+    let mut hat: Vec<_> = polys.iter().copied().map(ntt::forward).collect();
+    let h = &sig[2336..];
+    let mut hints = [false; 1024];
+    let mut pos = 0;
+    for i in 0..4 {
+        let end = h[80 + i] as usize;
+        if end < pos || end > 80 || h[pos..end].windows(2).any(|p| p[0] >= p[1]) {
+            return Err("ML-DSA hint positions".into());
+        }
+        for &j in &h[pos..end] {
+            hints[256 * i + j as usize] = true;
+        }
+        pos = end;
+        let product = from_fn(|k| key.product(&hat, 256 * i + k));
+        let w = ntt::inverse(product);
+        for (j, &v) in w.iter().enumerate() {
+            let index = 256 * i + j;
+            let hi = coeff::high(v, hints[index]);
+            let bit = 512 + index * 6;
+            for k in 0..6 {
+                preimage[(bit + k) / 8] |= (((hi >> k) & 1) as u8) << ((bit + k) % 8);
+            }
+        }
+        polys.push(w);
+        hat.push(product);
+    }
+    if h[pos..80].iter().any(|&x| x != 0) {
+        return Err("nonzero hint padding".into());
+    }
+    let state = shake(&mut states, &preimage);
+    let digest = from_fn(|i| state[i / 8].to_le_bytes()[i % 8]);
+    if digest != seed {
+        return Err("ML-DSA-44 challenge mismatch".into());
+    }
+    Ok(Record {
+        key,
+        first: 0,
+        states,
+        sample,
+        polys,
+        hat,
+        hints,
+        preimage,
+        digest,
+        seed,
+    })
+}
+
+const KECCAK: u16 = 0;
+const OUT: u32 = 2;
+const INPUT: u32 = OUT + 1600;
+const RATE: u32 = 1088;
+const BLOCK: u32 = 2 + RATE;
+const XOR: u32 = BLOCK + RATE;
+fn absorb() -> TableSpec {
+    let mut t = table("shake256_absorb", 2 * RATE);
+    t.num_wires += RATE;
+    for j in 0..RATE {
+        let (a, b, dst) = (2 + j, BLOCK + j, XOR + j);
+        let carry = and_wire(&mut t, a, b);
+        t.forward_schedule.push(BitSliceOp::Xor { dst, a, b });
+        linear(&mut t, [(a, 1), (b, 1), (carry, -2), (dst, -1)]);
+    }
+    t
+}
+
+const SEED: u32 = 2 + 8 * PUBLIC as u32;
+const DIGEST: u32 = SEED + 256;
+const HINTS: u32 = DIGEST + 256;
+const SLACK: u32 = HINTS + 1024;
+fn challenge(
+    w: &mut Witness,
+    records: &Arc<Vec<Record>>,
+    public: Vec<u8>,
+) -> (u16, Vec<OneHotChunkSpec>) {
+    let bits = records.len().next_power_of_two().ilog2() as u8;
+    let mut t = table("challenge", SLACK + 7 - SEED + 2 * bits as u32);
+    t.public_ties = SEED - 2;
+    t.num_wires += t.public_ties;
+    for op in &mut t.forward_schedule {
+        if let BitSliceOp::Hint { dst, .. } = op {
+            *dst += t.public_ties;
+        }
+    }
+    let clock = pointer(&mut t, SLACK + 7, bits);
+    for i in 0..256 {
+        linear(&mut t, [(SEED + i, 1), (DIGEST + i, -1)]);
+    }
+    // A bitmap of weight <=80 has a unique canonical HintBitPack.
+    let mut terms = vec![(SLACK, 7, 1)];
+    terms.extend((0..1024).map(|j| (HINTS + j, 1, 1)));
+    equation(&mut t, &terms, -80);
+    let r = records.clone();
+    let id = w.output_table(t, records.len(), Some(public), 1, move |i, row| {
+        let rec = &r[i];
+        row.bytes(&rec.seed);
+        row.bytes(&rec.digest);
+        for h in rec.hints {
+            row.put(h as u64, 1);
+        }
+        row.put(80 - rec.hints.iter().filter(|&&v| v).count() as u64, 7);
+        row.pointer(i as u64, bits);
+    });
+    (id, clock)
+}
+
+fn linked(data: &[u8]) -> Result<Witness> {
+    let n = data.len() / PITCH;
+    let shared = data
+        .chunks_exact(PITCH)
+        .all(|r| r[..1312] == data[..1312])
+        .then(|| Arc::new(ntt::Key::new(&data[..1312])));
+    let mut records = data
+        .par_chunks_exact(PITCH)
+        .map(|r| record(r, shared.as_ref()))
+        .collect::<Result<Vec<_>>>()?;
+    let mut states = Vec::with_capacity(8 * n);
+    for rec in &mut records {
+        rec.first = states.len() as u32;
+        states.extend_from_slice(&rec.states);
+    }
+    let records = Arc::new(records);
+    let mut w = Witness::new("ml-dsa-44", &[]);
+    hashes::permutations(&mut w, Hash::Keccak, states, false)?;
+    let r = records.clone();
+    let coeff = w.table(coeff::spec(), 1024 * n, move |i, row| {
+        let rec = &r[i / 1024];
+        let (p, j) = ((i / 256) % 4, i % 256);
+        let z = rec.polys[p][j];
+        coeff::write(
+            row,
+            if z > Q / 2 { z - Q } else { z },
+            rec.polys[5 + p][j],
+            rec.hints[i % 1024],
+        );
+    });
+    let public = data
+        .chunks_exact(PITCH)
+        .flat_map(|rec| rec[..PUBLIC].iter().copied())
+        .collect();
+    let (challenge, clock) = challenge(&mut w, &records, public);
+    let r = records.clone();
+    let absorption = w.table(absorb(), 7 * n, move |i, row| {
+        let rec = &r[i / 7];
+        let j = i % 7;
+        let last = padded(&rec.preimage[816..]);
+        let bytes = if j == 6 {
+            last.as_slice()
+        } else {
+            &rec.preimage[j * 136..][..136]
+        };
+        let input = &rec.states[rec.states.len() - 7 + j];
+        for (&lane, b) in input.iter().zip(bytes.chunks_exact(8)) {
+            row.put(lane ^ u64::from_le_bytes(b.try_into().unwrap()), 64);
+        }
+        row.bytes(bytes);
+    });
+    let mut links = vec![];
+    let ntt = ntt::attach(&mut w, &records, shared.is_some(), &mut links);
+    sample::attach(&mut w, &records, ntt, &mut links);
+    for (i, (rec, bytes)) in records.iter().zip(data.chunks_exact(PITCH)).enumerate() {
+        let i = i as u32;
+        let first = rec.first;
+        let hash = first + rec.states.len() as u32 - 7;
+        pin(&mut links, Port(challenge, i, 2), &bytes[..PUBLIC]);
+        links.push(Copy(
+            Port(challenge, i, SEED),
+            Port(KECCAK, first, INPUT),
+            256,
+        ));
+        pin(
+            &mut links,
+            Port(KECCAK, first, INPUT + 256),
+            &padded(&[0; 32])[32..],
+        );
+        pin(&mut links, Port(KECCAK, first, INPUT + RATE), &[0; 64]);
+        for j in first + 1..hash {
+            links.push(Copy(Port(KECCAK, j - 1, OUT), Port(KECCAK, j, INPUT), 1600));
+        }
+        links.push(Copy(
+            Port(KECCAK, hash + 6, OUT),
+            Port(challenge, i, DIGEST),
+            256,
+        ));
+        let start = i * 7;
+        pin(&mut links, Port(absorption, start, 2), &[0; 136]);
+        pin(
+            &mut links,
+            Port(absorption, start, BLOCK),
+            &rec.preimage[..64],
+        );
+        pin(
+            &mut links,
+            Port(absorption, start + 6, BLOCK + 128),
+            &padded(&[0; 16])[16..],
+        );
+        pin(&mut links, Port(KECCAK, hash, INPUT + RATE), &[0; 64]);
+        for j in 0..7 {
+            links.push(Copy(
+                Port(absorption, start + j, XOR),
+                Port(KECCAK, hash + j, INPUT),
+                RATE as u16,
+            ));
+            if j != 0 {
+                links.push(Copy(
+                    Port(KECCAK, hash + j - 1, OUT),
+                    Port(absorption, start + j, 2),
+                    RATE as u16,
+                ));
+                links.push(Copy(
+                    Port(KECCAK, hash + j - 1, OUT + RATE),
+                    Port(KECCAK, hash + j, INPUT + RATE),
+                    512,
+                ));
+            }
+        }
+        for j in 0..1024 {
+            let row = i * 1024 + j;
+            for (src, poly) in [(coeff::Z, 0), (coeff::W, 5)] {
+                links.push(Copy(
+                    Port(coeff, row, src),
+                    Port(ntt, 9 * i + poly + j / 256, 2 + 23 * (j % 256)),
+                    23,
+                ));
+            }
+            links.push(Copy(
+                Port(coeff, row, coeff::HINT),
+                Port(challenge, i, HINTS + j),
+                1,
+            ));
+            // Six-bit symbols can straddle a 1088-bit rate boundary.
+            let bit = 512 + j * 6;
+            let (block, off) = (start + bit / RATE, bit % RATE);
+            let first = (RATE - off).min(6);
+            links.push(Copy(
+                Port(coeff, row, coeff::W1),
+                Port(absorption, block, BLOCK + off),
+                first as u16,
+            ));
+            if first < 6 {
+                links.push(Copy(
+                    Port(coeff, row, coeff::W1 + first),
+                    Port(absorption, block + 1, BLOCK),
+                    (6 - first) as u16,
+                ));
+            }
+        }
+    }
+    w.srel.hotwire = Some(HotwireLinkSpec {
+        regions: vec![(challenge, clock, vec![], vec![])],
+        bindings: links,
+        virtual_reads: vec![],
+    });
+    Ok(w)
+}
+
+pub(super) fn batch(input: Option<&Path>, n: usize) -> Result<Witness> {
+    if !(1..=1024).contains(&n) {
+        return Err("ML-DSA batch must have 1..=1024 records".into());
+    }
+    let mut data = vec![];
+    if let Some(p) = input {
+        data = std::fs::read(p)?;
+        if data.len() != PITCH * n {
+            return Err("bad ML-DSA batch length".into());
+        }
+    } else {
+        // Reproducible benchmark keys only.
+        let sk = SigningKey::<MlDsa44>::from_seed(&[42; 32].into());
+        let pk = sk.verifying_key().encode();
+        data.resize(n * PITCH, 0);
+        data.par_chunks_exact_mut(PITCH)
+            .enumerate()
+            .for_each(|(i, rec)| {
+                let msg = blake3::hash(&(i as u64).to_le_bytes());
+                let sig = sk.sign(msg.as_bytes());
+                rec[..1312].copy_from_slice(&pk);
+                rec[1312..1344].copy_from_slice(msg.as_bytes());
+                rec[1344..].copy_from_slice(&sig.encode());
+            });
+    }
+    linked(&data)
+}

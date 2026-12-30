@@ -1,0 +1,424 @@
+//! CPU-independent stage-one interface and PM60 proving.
+
+mod binary;
+pub mod bridge;
+pub mod cascade;
+pub mod folded;
+mod hop;
+pub use hop::try_prove_pair;
+pub mod links;
+pub mod pcs;
+pub mod stage1;
+mod sumcheck;
+mod terminal;
+pub use spliff_core::TerminalProfile;
+use spliff_core::{B4Ring, PrivacyMode, Slot8, SrelBundle, TableSpec};
+
+/// Measured hardware traffic & compute telemetry enforced by `roofline_gate`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct EngineTelemetry {
+    pub device_name: &'static str,
+    pub total_witness_bits: u64,
+    pub estimated_dram_bytes_moved: u64,
+    pub trace_ms: f64,
+    pub stage1_fused_ms: f64,
+    pub link_sumcheck_ms: f64,
+    pub closure_pm60_ms: f64,
+}
+
+impl EngineTelemetry {
+    /// Rejects juvenile `32x` / `64x` DRAM re-read regressions automatically in `cargo test`.
+    pub fn assert_no_reread_regression(&self) {
+        let min_witness_bytes = (self.total_witness_bits + 7) / 8;
+        if min_witness_bytes >= (1 << 20) && self.estimated_dram_bytes_moved > 0 {
+            assert!(
+                self.estimated_dram_bytes_moved <= 4 * min_witness_bytes,
+                "ROOFLINE VIOLATION on {}: moved {} B for {} B witness (> 4x single-pass budget!)",
+                self.device_name,
+                self.estimated_dram_bytes_moved,
+                min_witness_bytes
+            );
+        }
+    }
+}
+
+/// Output of a backend's fused streaming Stage-1 panel reduction for one packed table (`B_t -> 1`).
+#[derive(Clone, Debug)]
+pub struct FoldedTableState {
+    pub table_idx: u16,
+    pub active_rows: u64,
+    pub pack_rows: u16,
+    pub num_panels: u32,
+    /// Signed integer column Z_t accumulated over all panels.
+    pub folded_z: Vec<i32>,
+    /// Homomorphically folded `B4` commitment `C_fold = ∑ β_b C_b mod (p1, p2)` (`Rank = 8`).
+    pub folded_b4_cm: Vec<B4Ring>,
+    /// Per-panel `B4` commitments `{C_b}` (tucked via 4 byte-planes into `PM60` when `num_panels > 1`).
+    pub panel_commitments_digest: [u8; 32],
+    /// Linear evaluation claims accumulated from `Shout` / `Twist` / `Hotwire` row-side sumchecks.
+    pub link_eval_claims: Vec<(Vec<u64>, Slot8)>,
+    pub telemetry: EngineTelemetry,
+}
+
+/// Stream of compact domain inputs or pre-packed bit-plane hints for one table.
+pub trait TableInputStream: Send + Sync {
+    /// Total logical rows `N_t` (need NOT be a power of two; `Hotwire` `prefix_closed` handles exact `T`).
+    fn total_rows(&self) -> u64;
+    /// Fill compact per-instance input words + hint bit-planes for `rows = start_row .. start_row + count`.
+    fn fill_batch(
+        &self,
+        start_row: u64,
+        count: usize,
+        pub_words_out: &mut [u32],
+        hint_bits_out: &mut [u32],
+    );
+}
+
+/// Native table execution. Replay panels are reduced in place by
+/// `prove_table_fused`. Shared-column openings use `trace_table` and
+/// `commit_binary` and retain the matrix for the row-side sumchecks.
+pub trait FusedTableEngine: Send + Sync {
+    fn name(&self) -> &'static str;
+
+    /// Optional resident standalone backend. Unsupported shapes use the
+    /// host implementation. Errors after accepting a proof are propagated.
+    fn resident_fold<'a>(
+        &'a self,
+        _s: &'a SrelBundle,
+        _layout: &'a stage1::FoldedLayout,
+        _streams: &[&dyn TableInputStream],
+        _statement: &[u8],
+        _privacy: PrivacyMode,
+    ) -> Result<Box<dyn stage1::ResidentFold + 'a>, ProveError> {
+        Err(ProveError::Unsupported)
+    }
+
+    /// Render packed rows for a shared-column opening. Engines implementing
+    /// only the replay interface can decline before reading the stream.
+    fn trace_table(
+        &self,
+        _spec: &TableSpec,
+        _inputs: &dyn TableInputStream,
+        _privacy: PrivacyMode,
+        _sink: &mut stage1::TraceSink<'_>,
+    ) -> Result<(), ProveError> {
+        Err(ProveError::Unsupported)
+    }
+
+    /// Global columns are stacked across table boundaries. Keys are indexed
+    /// by the global ring, even when the engine tiles the contraction.
+    fn commit_binary(
+        &self,
+        _columns: &[Vec<u8>],
+        _chunks: &[spliff_core::OneHotChunkSpec],
+        _privacy: PrivacyMode,
+    ) -> Result<Vec<u32>, ProveError> {
+        Err(ProveError::Unsupported)
+    }
+
+    fn prove_table_fused(
+        &self,
+        table_idx: u16,
+        spec: &TableSpec,
+        inputs: &dyn TableInputStream,
+        fold_seed: &[u8; 32],
+        privacy: PrivacyMode,
+    ) -> FoldedTableState;
+}
+
+/// Check these standalone proofs with VerifierKey::verify. For the separate
+/// public-witness format see links::prove and spliff_verify::links::verify_explicit.
+/// Returns an empty vector on error. Use try_prove_relation for diagnostics.
+pub fn prove_relation(
+    engine: &dyn FusedTableEngine,
+    srel: &SrelBundle,
+    statement_bytes: &[u8],
+    table_streams: &[&dyn TableInputStream],
+    privacy: PrivacyMode,
+) -> Vec<u8> {
+    try_prove_relation(engine, srel, statement_bytes, table_streams, privacy).unwrap_or_default()
+}
+
+use spliff_core::{SpliffProof, TableFoldSummary, PM60_D};
+use spliff_verify::{relation, terminal::begin, VerifierKey};
+
+#[derive(Debug)]
+pub enum ProveError {
+    Layout,
+    Unsupported,
+    InvalidRow,
+    Bridge(bridge::BridgeError),
+    Entropy,
+    Sumcheck,
+    Response,
+    Size,
+}
+
+/// One canonical standalone zero-replay `SPLF60` proving entry point for ALL workloads.
+pub fn try_prove_relation(
+    engine: &dyn FusedTableEngine,
+    srel: &SrelBundle,
+    statement: &[u8],
+    streams: &[&dyn TableInputStream],
+    privacy: PrivacyMode,
+) -> Result<Vec<u8>, ProveError> {
+    try_prove_relation_with_profile(
+        engine,
+        srel,
+        statement,
+        streams,
+        privacy,
+        TerminalProfile::default(),
+    )
+}
+
+/// Select the PM60 opening independently of the Stage-1 backend.
+/// Always produces a standalone zero-replay hiding `SPLF60` proof verified by `vk.verify(&stmt, &proof)`.
+pub fn try_prove_relation_with_profile(
+    engine: &dyn FusedTableEngine,
+    srel: &SrelBundle,
+    statement: &[u8],
+    streams: &[&dyn TableInputStream],
+    privacy: PrivacyMode,
+    profile: TerminalProfile,
+) -> Result<Vec<u8>, ProveError> {
+    if streams.len() != srel.tables.len() || streams.is_empty() || streams.len() > u16::MAX as usize
+    {
+        return Err(ProveError::Layout);
+    }
+    let vk = VerifierKey::from_srel(srel.clone());
+    let statement_digest = *blake3::hash(statement).as_bytes();
+    let counts: Vec<usize> = streams
+        .iter()
+        .map(|s| usize::try_from(s.total_rows()).map_err(|_| ProveError::Layout))
+        .collect::<Result<_, _>>()?;
+    if counts.iter().any(|&c| c == 0) {
+        return Err(ProveError::Layout);
+    }
+    let limit = spliff_verify::hop::coordinate_limit(srel.tables.len());
+    if !spliff_verify::small_links::fits(srel, &counts) {
+        return folded::prove_folded_standalone_with_engine(
+            Some(engine),
+            &vk,
+            statement,
+            streams,
+            privacy,
+            profile,
+        );
+    }
+    let tables: Vec<TableFoldSummary> = srel
+        .tables
+        .iter()
+        .zip(&counts)
+        .enumerate()
+        .map(|(i, (_, &n))| TableFoldSummary {
+            table_idx: i as u16,
+            active_rows: n as u64,
+            num_panels: 1,
+            pack_rows: 1,
+            stage1_digest: [0u8; 32],
+        })
+        .collect();
+    let (mut sys, layout) = match relation::compile_packed(srel, &tables, statement) {
+        Some(compiled) => compiled,
+        None => {
+            return folded::prove_folded_standalone_with_engine(
+                Some(engine),
+                &vk,
+                statement,
+                streams,
+                privacy,
+                profile,
+            )
+        }
+    };
+    let mut x = Vec::with_capacity(sys.coords);
+    for ((t, &stream), &n) in srel.tables.iter().zip(streams).zip(&counts) {
+        let width = t.num_wires as usize;
+        if n > limit
+            || x.len() + width * n > limit
+            || t.num_hints as usize > limit
+            || t.public_ties as usize > width - 2
+        {
+            return folded::prove_folded_standalone_with_engine(
+                Some(engine),
+                &vk,
+                statement,
+                streams,
+                privacy,
+                profile,
+            );
+        }
+        let pitch = n.div_ceil(32);
+        let pw = (t.public_ties as usize).div_ceil(32);
+        let mut public = vec![0; pw * n];
+        let mut hints = vec![0; pitch * t.num_hints as usize];
+        stream.fill_batch(0, n, &mut public, &mut hints);
+        for r in 0..n {
+            let p: Vec<_> = (0..t.public_ties as usize)
+                .map(|i| public[r * pw + i / 32] >> (i % 32) & 1 != 0)
+                .collect();
+            let a: Vec<_> = (0..t.num_hints as usize)
+                .map(|i| hints[i * pitch + r / 32] >> (r % 32) & 1 != 0)
+                .collect();
+            let w = t.checked_row(&p, &a).ok_or(ProveError::InvalidRow)?;
+            for bit in w {
+                x.push(i64::from(bit));
+            }
+        }
+    }
+    if sys.coords != x.len() {
+        return Err(ProveError::Layout);
+    }
+    let mut proof = SpliffProof {
+        vk_digest: vk.vk_digest,
+        statement_digest,
+        continuation: None,
+        columns: 1,
+        profile,
+        tables,
+        root_commitment: Vec::new(),
+        sumcheck_rounds: Vec::new(),
+        cascade_commitments: Vec::new(),
+        linear_tie_rings: [[0; PM60_D]; spliff_core::wire::TIES],
+        schnorr_digest: [0; 32],
+        rice_response: Vec::new(),
+    };
+    if layout.is_none() && hop::use_two_columns(sys.coords, streams.len()) {
+        proof.columns = 2;
+        return match hop::prove(&vk.terminal_key_slots, &sys, proof, x) {
+            Err(ProveError::Size) => folded::prove_folded_standalone_with_engine(
+                Some(engine),
+                &vk,
+                statement,
+                streams,
+                privacy,
+                profile,
+            ),
+            res => res,
+        };
+    }
+    let mut rng = entropy()?;
+    let rounds = (sys.equations.len() + 2).next_power_of_two().ilog2() as usize;
+    let commitment =
+        terminal::commit(&vk.terminal_key_slots, &mut x, profile, rounds, &mut rng)
+            .ok_or(ProveError::Response)?;
+    proof.root_commitment = commitment.root;
+    let mut tr = begin(&proof);
+    let prefix = if let Some(l) = layout {
+        links::direct(&mut sys, srel, &l, &mut tr, &x).ok_or(ProveError::Sumcheck)?
+    } else {
+        Vec::new()
+    };
+    proof.sumcheck_rounds = sumcheck::prove(&sys, tr.clone(), &x).ok_or(ProveError::Sumcheck)?;
+    let (linear, rhs) =
+        spliff_verify::sumcheck::linear(&sys, &mut tr, &proof).ok_or(ProveError::Sumcheck)?;
+    terminal::open(
+        &vk.terminal_key_slots,
+        &mut proof,
+        tr,
+        &linear,
+        rhs,
+        &x,
+        commitment.exact,
+        rng,
+    )
+    .ok_or(ProveError::Response)?;
+    proof.sumcheck_rounds.splice(..0, prefix);
+    match encode(proof) {
+        Err(ProveError::Size) => folded::prove_folded_standalone_with_engine(
+            Some(engine),
+            &vk,
+            statement,
+            streams,
+            privacy,
+            profile,
+        ),
+        res => res,
+    }
+}
+
+impl From<&FoldedTableState> for TableFoldSummary {
+    fn from(state: &FoldedTableState) -> Self {
+        Self {
+            table_idx: state.table_idx,
+            active_rows: state.active_rows,
+            num_panels: state.num_panels,
+            pack_rows: state.pack_rows,
+            stage1_digest: state.panel_commitments_digest,
+        }
+    }
+}
+
+fn entropy() -> Result<blake3::OutputReader, ProveError> {
+    let mut seed = [0; 32];
+    getrandom::fill(&mut seed).map_err(|_| ProveError::Entropy)?;
+    Ok(blake3::Hasher::new_keyed(&seed).finalize_xof())
+}
+
+fn encode(proof: SpliffProof) -> Result<Vec<u8>, ProveError> {
+    let bytes = proof.to_bytes();
+    if bytes.len() >= spliff_core::wire::direct_size_limit(proof.tables.len()) {
+        return Err(ProveError::Size);
+    }
+    Ok(bytes)
+}
+
+fn fold_tables(
+    engine: &dyn FusedTableEngine,
+    vk: &VerifierKey,
+    statement_digest: &[u8; 32],
+    streams: &[&dyn TableInputStream],
+    privacy: PrivacyMode,
+) -> Result<Vec<FoldedTableState>, ProveError> {
+    let srel = &vk.srel;
+    if streams.len() != srel.tables.len() {
+        return Err(ProveError::Layout);
+    }
+    let mut states = Vec::with_capacity(streams.len());
+    for (idx, (t, &stream)) in srel.tables.iter().zip(streams).enumerate() {
+        let width = t.num_wires as usize;
+        let rows = stream.total_rows();
+        let (pack, k) = spliff_core::b4::layout(width).ok_or(ProveError::Layout)?;
+        if rows == 0 || rows > u64::from(u32::MAX) * (pack * k) as u64 {
+            return Err(ProveError::Layout);
+        }
+        let mut h = blake3::Hasher::new_keyed(&vk.vk_digest);
+        h.update(statement_digest)
+            .update(&(idx as u32).to_le_bytes());
+        let state =
+            engine.prove_table_fused(idx as u16, t, stream, h.finalize().as_bytes(), privacy);
+        state.telemetry.assert_no_reread_regression();
+        if state.table_idx as usize != idx
+            || state.active_rows != rows
+            || state.pack_rows as usize != pack
+            || state.folded_z.len() != width * pack
+            || !state.link_eval_claims.is_empty()
+            || u64::from(state.num_panels) != rows.div_ceil((pack * k) as u64)
+        {
+            return Err(ProveError::Layout);
+        }
+        states.push(state);
+    }
+    Ok(states)
+}
+
+/// Compute the expected folded opening from independently sourced inputs.
+/// This function repeats Stage 1. The resulting binding can be reused to
+/// check fresh openings for the same execution.
+pub fn replay_relation(
+    engine: &dyn FusedTableEngine,
+    vk: &VerifierKey,
+    statement: &[u8],
+    streams: &[&dyn TableInputStream],
+    privacy: PrivacyMode,
+) -> Result<spliff_verify::cascade::FoldBinding, ProveError> {
+    let states = fold_tables(
+        engine,
+        vk,
+        blake3::hash(statement).as_bytes(),
+        streams,
+        privacy,
+    )?;
+    cascade::replay_binding(vk, statement, &states)
+}

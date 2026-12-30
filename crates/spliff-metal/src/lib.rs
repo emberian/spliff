@@ -1,0 +1,364 @@
+//! Unified-memory Metal 4 stage-one backend.
+#[cfg(all(test, target_os = "macos"))]
+mod compact;
+#[cfg(target_os = "macos")]
+mod gpu;
+#[cfg(target_os = "macos")]
+mod plan;
+pub use spliff_core::b4::CompactHash;
+#[cfg(target_os = "macos")]
+mod runtime;
+use spliff_core::{PrivacyMode, TableSpec};
+use spliff_prover::{FoldedTableState, FusedTableEngine, TableInputStream};
+
+pub struct MetalAmxEngine {
+    #[cfg(target_os = "macos")]
+    device: runtime::Device,
+    #[cfg(not(target_os = "macos"))]
+    fallback: spliff_cpu::CpuEngine,
+}
+
+impl MetalAmxEngine {
+    pub fn new() -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            Self::try_new().expect("Metal 4 initialization")
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Self {
+                fallback: spliff_cpu::CpuEngine::new(),
+            }
+        }
+    }
+    /// Explicit device availability for callers that want to select another
+    /// engine on systems without Metal 4.
+    pub fn try_new() -> Result<Self, String> {
+        #[cfg(target_os = "macos")]
+        {
+            Ok(Self {
+                device: runtime::Device::new(concat!(
+                    include_str!("kernels.metal"),
+                    include_str!("compact.metal"),
+                    include_str!("../../spliff-cuda/kernels/compact.cuh"),
+                    include_str!("sha.metal"),
+                ))?,
+            })
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Err("Metal 4 requires macOS".into())
+        }
+    }
+}
+impl Default for MetalAmxEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FusedTableEngine for MetalAmxEngine {
+    fn name(&self) -> &'static str {
+        #[cfg(target_os = "macos")]
+        {
+            "spliff-metal4"
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.fallback.name()
+        }
+    }
+    fn trace_table(
+        &self,
+        spec: &TableSpec,
+        input: &dyn TableInputStream,
+        privacy: PrivacyMode,
+        sink: &mut spliff_prover::stage1::TraceSink<'_>,
+    ) -> Result<(), spliff_prover::ProveError> {
+        #[cfg(target_os = "macos")]
+        return self.render_rows(spec, input, privacy, sink);
+        #[cfg(not(target_os = "macos"))]
+        self.fallback.trace_table(spec, input, privacy, sink)
+    }
+    fn commit_binary(
+        &self,
+        columns: &[Vec<u8>],
+        chunks: &[spliff_core::OneHotChunkSpec],
+        privacy: PrivacyMode,
+    ) -> Result<Vec<u32>, spliff_prover::ProveError> {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = privacy;
+            spliff_cpu::global::commit(columns, chunks, |t| self.binary_tile(t))
+        }
+        #[cfg(not(target_os = "macos"))]
+        self.fallback.commit_binary(columns, chunks, privacy)
+    }
+    fn prove_table_fused(
+        &self,
+        table_idx: u16,
+        spec: &TableSpec,
+        inputs: &dyn TableInputStream,
+        fold_seed: &[u8; 32],
+        privacy: PrivacyMode,
+    ) -> FoldedTableState {
+        #[cfg(target_os = "macos")]
+        {
+            self.run(table_idx, spec, inputs, fold_seed, privacy)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.fallback
+                .prove_table_fused(table_idx, spec, inputs, fold_seed, privacy)
+        }
+    }
+}
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn compile_pipelines() {
+    MetalAmxEngine::try_new().unwrap();
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn shared_panels_match_scalar_and_neon() {
+    use spliff_core::{srel::SparseRow, BitSliceOp::*};
+    use spliff_cpu::CpuEngine;
+    struct Stream(u64);
+    impl TableInputStream for Stream {
+        fn total_rows(&self) -> u64 {
+            self.0
+        }
+        fn fill_batch(&self, start: u64, n: usize, p: &mut [u32], h: &mut [u32]) {
+            let pitch = n.div_ceil(32);
+            for i in 0..n {
+                let x = (start as u32 + i as u32).wrapping_mul(0x9e3779b9);
+                p[i] = x >> 11;
+                for bit in 0..3 {
+                    h[bit * pitch + i / 32] |= ((x >> bit) & 1) << (i % 32);
+                }
+            }
+        }
+    }
+    let gpu = MetalAmxEngine::try_new().unwrap();
+    let mut fleet = spliff_cpu::composite::CompositeEngine::new(0);
+    fleet.add(
+        MetalAmxEngine::try_new().unwrap(),
+        std::time::Duration::from_millis(4),
+    );
+    for (width, rows, mode) in [
+        (12, 0, PrivacyMode::ZkConstantTime),
+        (12, 8195, PrivacyMode::ZkStructuralZeroSkip),
+        // Two full grids followed by a reused slot with a short last column.
+        (12, 2 * 1024 * 64 + 67, PrivacyMode::ZkStructuralZeroSkip),
+        (71, 517, PrivacyMode::ZkConstantTime),
+    ] {
+        let t = TableSpec {
+            name: "metal".into(),
+            num_wires: width,
+            public_ties: 1,
+            num_hints: 3,
+            onehot_chunks: vec![],
+            constraints: vec![
+                SparseRow::product(vec![(6, 1)], 3, 4),
+                SparseRow::linear(vec![]),
+            ],
+            forward_schedule: vec![
+                Hint {
+                    dst: 3,
+                    hint_idx: 0,
+                },
+                Hint {
+                    dst: 4,
+                    hint_idx: 1,
+                },
+                Hint {
+                    dst: 5,
+                    hint_idx: 2,
+                },
+                And { dst: 6, a: 3, b: 4 },
+                Not { dst: 7, a: 2 },
+                Maj3 {
+                    dst: 8,
+                    a: 3,
+                    b: 4,
+                    c: 5,
+                },
+                Xor { dst: 9, a: 5, b: 2 },
+                SkipAdd {
+                    dst_lo: 10,
+                    dst_hi: 11,
+                    inputs: [2, 3, 4, 5, 6, 7, 8],
+                },
+            ],
+        };
+        let run =
+            |e: &dyn FusedTableEngine| e.prove_table_fused(3, &t, &Stream(rows), &[83; 32], mode);
+        let expected = run(&CpuEngine::scalar());
+        let trace = |e: &dyn FusedTableEngine| {
+            let mut batches = Vec::new();
+            e.trace_table(&t, &Stream(rows), mode, &mut |n, pack, w| {
+                batches.push((n, pack, w.to_vec()));
+                Ok(())
+            })
+            .unwrap();
+            batches
+        };
+        assert!(trace(&gpu) == trace(&CpuEngine::scalar()));
+        for got in [run(&CpuEngine::new()), run(&gpu), run(&fleet)] {
+            got.telemetry.assert_no_reread_regression();
+            assert_eq!(expected.folded_z, got.folded_z);
+            assert_eq!(expected.folded_b4_cm, got.folded_b4_cm);
+            assert_eq!(
+                expected.panel_commitments_digest,
+                got.panel_commitments_digest
+            );
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn sparse_chunks_and_window_boundaries() {
+    use spliff_core::{BitSliceOp::*, OneHotChunkSpec};
+    use spliff_cpu::CpuEngine;
+    struct Rows;
+    impl TableInputStream for Rows {
+        fn total_rows(&self) -> u64 {
+            35
+        }
+        fn fill_batch(&self, start: u64, n: usize, _: &mut [u32], h: &mut [u32]) {
+            for i in 0..n {
+                for (base, mask) in [(0, 3), (4, 255), (260, 15), (276, 8191)] {
+                    let pos = base + (((i + start as usize) * 977 + 8191) & mask);
+                    h[pos * n.div_ceil(32) + i / 32] |= 1 << (i & 31);
+                }
+            }
+        }
+    }
+    let mut t = TableSpec {
+        name: "sha256".into(),
+        num_wires: 20272,
+        num_hints: 276 + 8192,
+        public_ties: 0,
+        onehot_chunks: vec![
+            OneHotChunkSpec {
+                base_wire: 254,
+                log_width: 2,
+            },
+            OneHotChunkSpec {
+                base_wire: 512,
+                log_width: 8,
+            },
+            OneHotChunkSpec {
+                base_wire: 799,
+                log_width: 4,
+            },
+            OneHotChunkSpec {
+                base_wire: 821,
+                log_width: 13,
+            },
+        ],
+        constraints: vec![],
+        forward_schedule: vec![],
+    };
+    for (hint_idx, dst) in (254..258)
+        .chain(512..768)
+        .chain(799..815)
+        .chain(821..9013)
+        .enumerate()
+    {
+        t.forward_schedule.push(Hint {
+            dst,
+            hint_idx: hint_idx as u32,
+        });
+    }
+    for dst in 9013..19500 {
+        t.forward_schedule.push(Xor {
+            dst,
+            a: dst - 1,
+            b: 1,
+        });
+    }
+    t.forward_schedule.extend([
+        SkipAdd {
+            dst_lo: 819,
+            dst_hi: 820,
+            inputs: [820, 1, 819, 254, 799, 807, 19499],
+        },
+        Not {
+            dst: 19499,
+            a: 19499,
+        },
+        And {
+            dst: 20001,
+            a: 19499,
+            b: 820,
+        },
+    ]);
+    let gpu = MetalAmxEngine::new();
+    let run = |e: &dyn FusedTableEngine, mode| e.prove_table_fused(1, &t, &Rows, &[27; 32], mode);
+    let want = run(&CpuEngine::scalar(), PrivacyMode::ZkConstantTime);
+    for mode in [
+        PrivacyMode::ZkConstantTime,
+        PrivacyMode::ZkStructuralZeroSkip,
+    ] {
+        let got = run(&gpu, mode);
+        assert!(got.folded_z == want.folded_z);
+        assert!(got.folded_b4_cm == want.folded_b4_cm);
+        assert_eq!(got.panel_commitments_digest, want.panel_commitments_digest);
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn global_columns_match_reference() {
+    use spliff_core::{srel::SparseRow, BitSliceOp, OneHotChunkSpec, SrelBundle};
+    struct Pointer;
+    impl TableInputStream for Pointer {
+        fn total_rows(&self) -> u64 {
+            131
+        }
+        fn fill_batch(&self, start: u64, n: usize, _: &mut [u32], h: &mut [u32]) {
+            for i in 0..n {
+                h[((start as usize + i) * 13 % 256) * n.div_ceil(32) + i / 32] |= 1 << (i % 32);
+            }
+        }
+    }
+    let spec = TableSpec {
+        name: "affine pointer".into(),
+        num_wires: 259,
+        num_hints: 256,
+        public_ties: 0,
+        constraints: vec![SparseRow::affine_bit(vec![(1, 1), (3, -1)])],
+        onehot_chunks: vec![OneHotChunkSpec {
+            base_wire: 3,
+            log_width: 8,
+        }],
+        forward_schedule: (0..256)
+            .map(|i| BitSliceOp::Hint {
+                dst: 3 + i,
+                hint_idx: i,
+            })
+            .collect(),
+    };
+    let s = SrelBundle {
+        name: "global".into(),
+        tables: vec![spec],
+        shout_roms: vec![],
+        twist_memories: vec![],
+        hotwire: None,
+    };
+    let metal = MetalAmxEngine::new();
+    let mode = PrivacyMode::ZkConstantTime;
+    let proof =
+        spliff_prover::links::prove_with_engine(&metal, &s, &[], &[&Pointer], mode).unwrap();
+    assert!(proof == spliff_prover::links::prove(&s, &[], &[&Pointer]).unwrap());
+    let cpu = spliff_cpu::CpuEngine::new();
+    let run =
+        |e: &dyn FusedTableEngine| e.prove_table_fused(0, &s.tables[0], &Pointer, &[9; 32], mode);
+    assert_eq!(
+        run(&metal).panel_commitments_digest,
+        run(&cpu).panel_commitments_digest
+    );
+}

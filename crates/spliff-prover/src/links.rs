@@ -1,0 +1,440 @@
+//! Shared-column prover for the linked explicit-response fold. This is
+//! a public-witness protocol. It discloses unmasked linear combinations.
+use crate::{stage1::GlobalFold, FusedTableEngine, ProveError, TableInputStream};
+use rayon::prelude::*;
+use spliff_core::PrivacyMode;
+use spliff_core::{field::signed60, OneHotChunkSpec as Chunk, Slot8 as F, SrelBundle, Transcript};
+use spliff_verify::links::{
+    fold::Layout,
+    protocol::{self, eq_table, Channel, Query, Work},
+};
+mod fold;
+pub(crate) mod partials;
+mod poly;
+pub(crate) mod twist;
+use poly::Product;
+use twist::Twist;
+
+struct Matrix<'a> {
+    s: &'a SrelBundle,
+    l: &'a Layout,
+    w: Vec<Vec<u8>>,
+}
+impl<'a> Matrix<'a> {
+    fn new(s: &'a SrelBundle, l: &'a Layout) -> Self {
+        Self {
+            s,
+            l,
+            w: vec![vec![0; l.m]; l.k],
+        }
+    }
+    fn index(&self, t: usize, u: usize) -> usize {
+        self.l.offsets[t] + u / self.l.k * self.s.tables[t].num_wires as usize
+    }
+    fn row(&self, t: usize, u: usize) -> &[u8] {
+        &self.w[u % self.l.k][self.index(t, u)..][..self.s.tables[t].num_wires as usize]
+    }
+    fn address(&self, t: usize, u: usize, ptr: &[Chunk]) -> Option<u64> {
+        let row = self.row(t, u);
+        let mut addr = 0u64;
+        for c in ptr.iter().rev() {
+            let part = &row[c.base_wire as usize..][..1 << c.log_width];
+            let a = part.iter().position(|&x| x == 1)?;
+            addr = (addr << c.log_width) + a as u64;
+        }
+        Some(addr)
+    }
+    fn check(&self) -> Option<()> {
+        for t in 0..self.l.n.len() {
+            for u in 0..self.l.n[t] {
+                let row = self.row(t, u);
+                for c in &self.l.chunks[t] {
+                    if row[c.base_wire as usize..][..1 << c.log_width]
+                        .iter()
+                        .map(|&x| usize::from(x))
+                        .sum::<usize>()
+                        != 1
+                    {
+                        return None;
+                    }
+                }
+                for &(_, c, limit) in self.l.windows.iter().filter(|x| x.0 == t) {
+                    if row[c.base_wire as usize..][limit..1 << c.log_width].contains(&1) {
+                        return None;
+                    }
+                }
+            }
+        }
+        if let Some(hw) = &self.s.hotwire {
+            let mut order = vec![None; self.l.total];
+            for (i, (id, ptr, _, _)) in hw.regions.iter().enumerate() {
+                let t = *id as usize;
+                for u in 0..self.l.n[t] {
+                    let j = usize::try_from(self.address(t, u, ptr)?).ok()?;
+                    if order.get_mut(j)?.replace((i, u)).is_some() {
+                        return None;
+                    }
+                }
+            }
+            for pair in order.windows(2) {
+                let (a, u) = pair[0]?;
+                let (b, v) = pair[1]?;
+                let from = &hw.regions[a];
+                let to = &hw.regions[b];
+                let x = self.row(from.0 as usize, u);
+                let y = self.row(to.0 as usize, v);
+                if from
+                    .3
+                    .iter()
+                    .zip(&to.2)
+                    .any(|(&i, &j)| x[i as usize] != y[j as usize])
+                {
+                    return None;
+                }
+            }
+        }
+        Some(())
+    }
+    fn fill(
+        &mut self,
+        backend: Option<&dyn FusedTableEngine>,
+        streams: &[&dyn TableInputStream],
+        statement: &[u8],
+        privacy: PrivacyMode,
+    ) -> Result<(), ProveError> {
+        let mut public = 0;
+        for (t, (spec, stream)) in self.s.tables.iter().zip(streams).enumerate() {
+            if !spec.check_schedule() {
+                return Err(ProveError::Layout);
+            }
+            if let Some(engine) = backend {
+                let width = spec.num_wires as usize;
+                let mut row = vec![false; width];
+                let mut next = 0;
+                let result =
+                    engine.trace_table(spec, *stream, privacy, &mut |rows, pack, words| {
+                        if rows == 0 || rows > self.l.n[t] - next || !(1..=64).contains(&pack) {
+                            return Err(ProveError::Layout);
+                        }
+                        let stride = (width * pack).div_ceil(256) * 8;
+                        if words.len() != rows.div_ceil(pack) * stride {
+                            return Err(ProveError::Layout);
+                        }
+                        for r in 0..rows {
+                            let u = next + r;
+                            let dst = self.index(t, u);
+                            let src = (r / pack) * stride * 32 + (r % pack) * width;
+                            let dest = &mut self.w[u % self.l.k][dst..][..width];
+                            for (i, x) in dest.iter_mut().enumerate() {
+                                let b = src + i;
+                                *x = ((words[b / 32] >> (b % 32)) & 1) as u8;
+                                row[i] = *x != 0;
+                            }
+                            if !spec.check_assignment(&row) {
+                                return Err(ProveError::InvalidRow);
+                            }
+                            for &bit in &row[2..2 + spec.public_ties as usize] {
+                                if bit != (statement[public / 8] >> (public % 8) & 1 != 0) {
+                                    return Err(ProveError::InvalidRow);
+                                }
+                                public += 1;
+                            }
+                        }
+                        next += rows;
+                        Ok(())
+                    });
+                match result {
+                    Ok(()) if next == self.l.n[t] => continue,
+                    Ok(()) => return Err(ProveError::Layout),
+                    Err(ProveError::Unsupported) if next == 0 => (),
+                    Err(e) => return Err(e),
+                }
+            }
+            let pw = spec.public_ties.div_ceil(32) as usize;
+            let mut p = vec![false; spec.public_ties as usize];
+            let mut a = vec![false; spec.num_hints as usize];
+            let batch = (1_048_576 / (a.len() + p.len()).max(1)).clamp(32, 4096);
+            for start in (0..self.l.n[t]).step_by(batch) {
+                let n = batch.min(self.l.n[t] - start);
+                let pitch = n.div_ceil(32);
+                let mut words = vec![0; n * pw];
+                let mut hints = vec![0; a.len() * pitch];
+                stream.fill_batch(start as u64, n, &mut words, &mut hints);
+                for r in 0..n {
+                    for (i, v) in p.iter_mut().enumerate() {
+                        *v = words[r * pw + i / 32] >> (i % 32) & 1 != 0;
+                        if *v != (statement[public / 8] >> (public % 8) & 1 != 0) {
+                            return Err(ProveError::InvalidRow);
+                        }
+                        public += 1;
+                    }
+                    for (i, v) in a.iter_mut().enumerate() {
+                        *v = hints[i * pitch + r / 32] >> (r % 32) & 1 != 0;
+                    }
+                    let bits = spec.checked_row(&p, &a).ok_or(ProveError::InvalidRow)?;
+                    let u = start + r;
+                    let b = self.index(t, u);
+                    for (dst, x) in self.w[u % self.l.k][b..].iter_mut().zip(bits) {
+                        *dst = u8::from(x);
+                    }
+                }
+            }
+        }
+        self.check().ok_or(ProveError::InvalidRow)
+    }
+}
+
+struct Sender<'a> {
+    matrix: &'a Matrix<'a>,
+    slots: Vec<F>,
+    sparse: Option<twist::Sparse>,
+    polys: Vec<Product>,
+    partials: Vec<F>,
+}
+impl<'a> Sender<'a> {
+    fn new(matrix: &'a Matrix<'a>) -> Self {
+        Self {
+            matrix,
+            slots: vec![],
+            sparse: None,
+            polys: vec![],
+            partials: vec![],
+        }
+    }
+    fn flush(&mut self, out: &mut Vec<u8>) {
+        for v in self.slots.drain(..) {
+            for x in v.0 {
+                out.extend(x.to_le_bytes());
+            }
+        }
+    }
+}
+impl Channel for Sender<'_> {
+    fn value(&mut self, q: Query<'_>) -> Option<F> {
+        let m = self.matrix;
+        let v = match q {
+            Query::Rom(id, j, pt) => {
+                let rom = &m.s.shout_roms[id];
+                let t = rom.reader_table as usize;
+                let mut sum = F::ZERO;
+                for (u, y) in eq_table(pt).into_iter().take(m.l.n[t]).enumerate() {
+                    let addr = m.address(t, u, &rom.addr_chunks)? as usize;
+                    sum = sum.add(y.scale(signed60(rom.value_cols[j][addr].into())));
+                }
+                sum
+            }
+            Query::Memory(id, offset, pt) => eq_table(pt)
+                .iter()
+                .zip(m.memory(id, offset)?)
+                .fold(F::ZERO, |a, (&x, y)| a.add(x.scale(y))),
+            Query::Virtual(i, pt) => {
+                let hw = m.s.hotwire.as_ref()?;
+                let v = &hw.virtual_reads[i];
+                let t = v.source_table as usize;
+                let ptr = &hw.regions.iter().find(|r| r.0 == v.source_table)?.1;
+                let values = m.memory(v.target_space as usize, m.l.shifts[i])?;
+                let mut sum = F::ZERO;
+                for (u, y) in eq_table(pt).into_iter().take(m.l.n[t]).enumerate() {
+                    sum = sum.add(y.scale(*values.get(m.address(t, u, ptr)? as usize)?));
+                }
+                sum
+            }
+            Query::At(i, j) => *self.polys.get(i)?.cols.get(j)?.first()?,
+            Query::Partial(op, a) => {
+                if a == 0 {
+                    let mut weights = vec![];
+                    op.visit(m.l, |i, v| weights.push((i, v)));
+                    self.partials = partials::contract(&m.w, &weights);
+                }
+                self.partials[a]
+            }
+        };
+        self.slots.push(v);
+        Some(v)
+    }
+    fn start(&mut self, work: Work<'_>) -> Option<()> {
+        self.polys.clear();
+        let m = self.matrix;
+        self.polys = match work {
+            Work::Index(terms, pt) => m.histograms(terms, pt)?,
+            Work::Address(i, reads) => {
+                self.slots.reserve(
+                    3 * spliff_verify::links::fold::width(&m.s.twist_memories[i].addr_chunks),
+                );
+                self.sparse = Some(m.sparse(i, reads)?);
+                vec![]
+            }
+            Work::Time => {
+                let (a, v) = self.sparse.take()?.time();
+                vec![Product::pair(a, v)]
+            }
+            Work::Rows(rows) => m.products(rows),
+            Work::Projection(j, eta, beta, z) => {
+                let left = j.transpose(eta);
+                let mut right = vec![F::ZERO; left.len()];
+                right.par_iter_mut().zip(z).for_each(|(dst, row)| {
+                    *dst = beta
+                        .iter()
+                        .zip(row)
+                        .fold(F::ZERO, |v, (&b, &x)| v.add(b.scale(signed60(x.into()))));
+                });
+                vec![Product::pair(left, right)]
+            }
+        };
+        Some(())
+    }
+    fn round(&mut self, d: usize) -> Option<Vec<F>> {
+        self.round_reusing(d, Vec::new())
+    }
+    fn round_reusing(&mut self, d: usize, mut grid: Vec<F>) -> Option<Vec<F>> {
+        let y = if let Some(st) = &mut self.sparse {
+            grid.clear();
+            grid.extend(st.round());
+            grid
+        } else {
+            self.polys
+                .par_iter()
+                .map(|term| term.round(d))
+                .reduce_with(poly::plus)?
+        };
+        self.slots.extend_from_slice(&y);
+        Some(y)
+    }
+    fn bind(&mut self, x: F) {
+        if let Some(st) = &mut self.sparse {
+            st.bind(x);
+        } else {
+            self.polys.par_iter_mut().for_each(|p| p.bind(x));
+        }
+    }
+}
+
+/// Public CPU reference implementation. Reuses the same proof schedule
+/// and folded opening for all tables, even across backend panel boundaries.
+pub fn prove(
+    s: &SrelBundle,
+    statement: &[u8],
+    streams: &[&dyn TableInputStream],
+) -> Result<Vec<u8>, ProveError> {
+    execute(
+        None,
+        s,
+        statement,
+        streams,
+        PrivacyMode::ZkConstantTime,
+        false,
+    )
+    .map(|v| v.0)
+}
+
+pub fn prove_with_engine(
+    engine: &dyn FusedTableEngine,
+    s: &SrelBundle,
+    statement: &[u8],
+    streams: &[&dyn TableInputStream],
+    privacy: PrivacyMode,
+) -> Result<Vec<u8>, ProveError> {
+    execute(Some(engine), s, statement, streams, privacy, false).map(|v| v.0)
+}
+
+/// Obtain the actual protocol fold, including pre-alpha link challenges,
+/// for a standalone closure. This exposes witness combinations to the caller.
+pub fn stage1(
+    engine: &dyn FusedTableEngine,
+    s: &SrelBundle,
+    statement: &[u8],
+    streams: &[&dyn TableInputStream],
+    privacy: PrivacyMode,
+) -> Result<GlobalFold, ProveError> {
+    execute(Some(engine), s, statement, streams, privacy, true)?
+        .1
+        .ok_or(ProveError::Layout)
+}
+
+fn execute(
+    backend: Option<&dyn FusedTableEngine>,
+    s: &SrelBundle,
+    statement: &[u8],
+    streams: &[&dyn TableInputStream],
+    privacy: PrivacyMode,
+    fold_only: bool,
+) -> Result<(Vec<u8>, Option<GlobalFold>), ProveError> {
+    use spliff_verify::links::fold::{alpha, MAGIC};
+    let explicit_private_router = matches!(
+        s.name.as_str(),
+        "qwen4-35b-a3b/routed-private" | "qwen4-35b-a3b/routed-public"
+    );
+    if (!fold_only && !spliff_verify::links::required(s)) || explicit_private_router {
+        return Err(ProveError::Unsupported);
+    }
+    let n = streams
+        .iter()
+        .map(|st| usize::try_from(st.total_rows()).map_err(|_| ProveError::Layout))
+        .collect::<Result<_, _>>()?;
+    let l = Layout::new(s, n, statement).ok_or(ProveError::Layout)?;
+    let mut m = Matrix::new(s, &l);
+    m.fill(backend, streams, statement, privacy)?;
+    let vk = s.vk_digest();
+    let mut tr = l.begin(&vk, statement);
+    let mut out = MAGIC.to_vec();
+    out.extend(vk);
+    out.extend(blake3::hash(statement).as_bytes());
+    for &n in &l.n {
+        out.extend((n as u64).to_le_bytes());
+    }
+    let (j, y, gram, images) = m.commit(backend, privacy, &mut tr, &mut out)?;
+    let mut io = Sender::new(&m);
+    let op = if protocol::non_linear(s) {
+        let op = protocol::links(s, &l, &mut tr, &mut io).ok_or(ProveError::Sumcheck)?;
+        io.flush(&mut out);
+        Some(op)
+    } else {
+        None
+    };
+    let coins = alpha(&mut tr, l.k);
+    let z = m
+        .fold(&coins, &mut tr, &mut out, fold_only)
+        .ok_or(ProveError::InvalidRow)?;
+    if let Some(op) = op {
+        op.tie(&l, &coins, &z).ok_or(ProveError::Sumcheck)?;
+        if !fold_only {
+            protocol::projection(&mut io, &mut tr, &j, &y, &coins, &z)
+                .ok_or(ProveError::Sumcheck)?;
+            io.flush(&mut out);
+        }
+    }
+    Ok((
+        out,
+        fold_only.then_some(GlobalFold {
+            images,
+            gram,
+            y,
+            alpha: coins,
+            z,
+        }),
+    ))
+}
+
+pub(crate) fn direct(
+    sys: &mut spliff_verify::relation::System,
+    s: &SrelBundle,
+    l: &Layout,
+    tr: &mut Transcript,
+    x: &[i64],
+) -> Option<Vec<(F, F)>> {
+    // The direct layout is a single column, followed in x by padding and masks.
+    if l.k != 1 || l.m != sys.coords {
+        return None;
+    }
+    let mut m = Matrix::new(s, l);
+    for (wire, &value) in m.w[0].iter_mut().zip(x.get(..l.m)?) {
+        *wire = u8::try_from(value).ok()?;
+    }
+    m.check()?;
+    let mut io = Sender::new(&m);
+    spliff_verify::small_links::tie(sys, s, l, tr, &mut io)?;
+    if io.slots.len() % 2 == 1 {
+        io.slots.push(F::ZERO)
+    }
+    Some(io.slots.chunks_exact(2).map(|x| (x[0], x[1])).collect())
+}

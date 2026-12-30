@@ -88,6 +88,48 @@ class Packaging(unittest.TestCase):
             stream.truncate(LIMIT + 1)
         self.command("hygiene_audit.py", code=1)
 
+    def test_osaka_bundle_pin(self):
+        folder = self.root / "srel"
+        folder.mkdir()
+        dest = folder / "osaka_evm.srel"
+        shutil.copyfile(ROOT / "srel" / dest.name, dest)
+        self.command("hygiene_audit.py")
+        with dest.open("r+b") as stream:
+            stream.seek(-1, 2)
+            stream.write(b"\xff")
+        result = self.command("hygiene_audit.py", code=1)
+        self.assertIn("differs from the pinned fixture", result.stderr)
+        dest.write_bytes(PATTERNS[0][1])
+        self.assertIn(PATTERNS[0][0], scan_file(dest)[0])
+
+    def test_v03_strict_rules(self):
+        # Banned C++/ObjC++ sources must be rejected under v0.3 strict audit.
+        for ext in (".cpp", ".hpp", ".mm", ".inc"):
+            bad = self.root / f"legacy{ext}"
+            bad.write_text("// legacy\n")
+            self.command("hygiene_audit.py", "--v03-strict", code=1)
+            bad.unlink()
+        # Banned text-surgery stagers must be rejected.
+        stager = self.root / "stage.py"
+        stager.write_text("# legacy stager\n")
+        self.command("hygiene_audit.py", "--v03-strict", code=1)
+        stager.unlink()
+        # Duplicate singleton Rust definitions must be rejected.
+        (self.root / "crates" / "a").mkdir(parents=True)
+        (self.root / "crates" / "b").mkdir(parents=True)
+        (self.root / "crates" / "a" / "lib.rs").write_text("pub struct VerifierKey;\n")
+        (self.root / "crates" / "b" / "lib.rs").write_text("pub struct VerifierKey;\n")
+        res = self.command("hygiene_audit.py", "--v03-strict", code=1)
+        self.assertIn("duplicate VerifierKey", res.stderr)
+        shutil.rmtree(self.root / "crates")
+        # Live v0.3 workspace must pass strict audit cleanly.
+        live = subprocess.run(
+            [sys.executable, ROOT / "scripts/hygiene_audit.py", "--v03-strict"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(live.returncode, 0, live.stdout + live.stderr)
+
     def test_rename(self):
         args = ("rename_project.py", "--name", "Example One", "--slug", "example-one")
         self.command(*args)

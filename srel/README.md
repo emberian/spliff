@@ -1,0 +1,33 @@
+# SREL fixtures for v0.3
+
+Build with Lean 4.37.1 and regenerate all six files from the repository root.
+
+```sh
+(cd lean && lake build && lake env lean --run Spliff/Srel.lean ../srel)
+cargo test -p spliff-core
+cargo test -p spliff-core --test emitted -- --nocapture
+cargo test -p spliff-apps --test lean_srel
+```
+
+The emitter takes an optional second directory for unrolled kernels. It runs the Osaka emitter in the application's Lake package, which imports the shared codec. The VM image comes from `crates/spliff-apps/guest/sha256_guest.bin`.
+
+Each verification key below is BLAKE3 of the complete file. Wire counts include the two constant wires per table, public ties and any scratch slots pinned to zero at the end of the schedule.
+
+| File | Tables | Wires | Verification key |
+| --- | ---: | ---: | --- |
+| `sha256.srel` | 1 | 20,562 | `4ee378dc2d40a9077ecf3333e7a200543421f54c0d08eb2ff717c71d04762d97` |
+| `blake3.srel` | 1 | 16,090 | `5d0846f88c5a38cf04a30d2f886d3224edf122d3d01bfc9bce34de390e6dc960` |
+| `simon128.srel` | 1 | 15,457 | `d72395d398f0df56eba5c52e013332de74cc47895fcc99209e027e937611ae4d` |
+| `keccak.srel` | 1 | 18,997 | `d240f80f8e0720d2caf8395ddedfd49308362561acdbf42313ffd29e1f8dd27b` |
+| `rv64im.srel` | 3 | 291 | `69d8deb74991dfbe71208711a750ddd21231502d8167d9293e226d866c596efa` |
+| `osaka_evm.srel` | 19 | 339,720 | `4465c76493c675c6af825074befeb558cc609dbc5c08451adcdf9bd3ffede80b` |
+
+## Relation layouts
+
+SHA-256 and BLAKE3 use 768 input hints and 256 public output bits. The compact Lean cones have 20,272 and 15,472 witness slots. The SREL lowering follows the Rust weighted schedule, including 104 and 264 reusable scratch planes respectively. Row tag 2 checks that an integer affine expression is a bit. Tag 3 checks an integer zero equation with a power-of-two shift in the high byte of each wire index. Rotated XORs can therefore feed additions without committing every intermediate parity. The emitter checks the schedules against the word models. The Rust tests check independent known answers and mutate outputs, carries and overflow digits.
+
+Keccak uses a single table of 24 linked round rows per permutation. The RV64IM fixture matches `rv64im::execute("sha256", 7000)`. It has retirement, RAM and byte-operation tables, the decoded program and byte-pair ROMs, register and RAM deltas, and a retirement clock linking the PC to its successor. The tables use 138, 117 and 36 wires respectively. The eight byte rows of each operation share one binary cycle number. Other guests and trace lengths can produce different layouts. The Lean mul-add-XOR circuit has its own regression in the emitter.
+
+The Osaka file contains the 19 local templates from `allOsakaZkEvmTables` and the opcode ROM. Emission checks the 28 channel widths and both directions, the public input layout, three polynomial ports and all inactive rows. The application loads the six templates used directly by the replay, specializes the other streams from execution and adds block-specific memory and clock links. The resulting block has its own verification key. REVM still checks consensus rules. The template file alone does not attest to a block or enforce the original cross-table bus argument.
+
+The two recorded public statements retain their historical configuration ID. The application pins that ID and the compiled template key together. A deliberate change of templates requires reviewing both the application pin and the exact file size and SHA-256 pin in the publication audit. All files receive the full private-marker scan.

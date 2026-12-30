@@ -291,24 +291,75 @@ def verify_ram_positive_cone_truth_tables():
 
 
 
-def check_headers(primes):
-    root = Path(__file__).resolve().parents[1] / "prover"
-    for path in ("apple-metal", "linux-avx512-vulkan-xdna2/src", "cuda-tensorcore", "ablation"):
-        header = (root / path / "common.hpp").read_text()
-        dimensions = re.search(r"constexpr int K = (\d+), T = (\d+);", header)
-        moduli = re.search(r"constexpr u32 P\[\] = \{(\d+), (\d+)\};", header)
-        assert dimensions and tuple(map(int, dimensions.groups())) == (256, 18), path
-        assert moduli and list(map(int, moduli.groups())) == primes[:2], path
-    assert theorem_gram_bound(255, 18) + Fraction(256, 255**18) < Fraction(1, 2**128)
-    print("PASS  dimensions and NTT primes match all four native headers")
+def _parse_int(text: str, pattern: str, label: str) -> int:
+    m = re.search(pattern, text)
+    assert m, f"missing {label}"
+    return int(m.group(1).replace("_", ""))
+
+
+def check_v03_workspace():
+    root = Path(__file__).resolve().parents[1]
+    field_rs = (root / "crates/spliff-core/src/field.rs").read_text()
+    codec_rs = (root / "crates/spliff-core/src/codec.rs").read_text()
+    wire_rs = (root / "crates/spliff-core/src/wire.rs").read_text()
+    p60_lean = (root / "lean/Spliff/P60.lean").read_text()
+
+    # 1. PM60 prime, ZETA16 order, and Rust <-> Lean parity
+    p60 = 2**60 - 399
+    assert is_prime(p60), "P60 must be prime"
+    assert "(1u64 << 60) - 399" in field_rs, "Rust P60 constant mismatch"
+    assert _parse_int(p60_lean, r"def P60 : Nat := (\d+)", "Lean P60") == p60
+
+    zeta16_rs = _parse_int(field_rs, r"pub const ZETA16: u64 = ([0-9_]+);", "Rust ZETA16")
+    zeta16_lean = _parse_int(p60_lean, r"def ZETA16 : Nat := (\d+)", "Lean ZETA16")
+    assert zeta16_rs == zeta16_lean == 155_081_206_635_847_819
+    assert pow(zeta16_rs, 8, p60) == p60 - 1
+    assert pow(zeta16_rs, 16, p60) == 1
+    assert all(pow(zeta16_rs, k, p60) != 1 for k in range(1, 16))
+    assert (p60 - 1) % 16 == 0 and ((p60 - 1) // 16) % 2 == 1
+
+    # 2. B4 full-splitting NTT primes (≡ 1 mod 512) and dimensions
+    b4_p1 = _parse_int(field_rs, r"pub const B4_P1: u32 = ([0-9_]+);", "Rust B4_P1")
+    b4_p2 = _parse_int(field_rs, r"pub const B4_P2: u32 = ([0-9_]+);", "Rust B4_P2")
+    b4_n = _parse_int(field_rs, r"pub const B4_N: usize = ([0-9_]+);", "Rust B4_N")
+    b4_rank = _parse_int(field_rs, r"pub const B4_RANK: usize = ([0-9_]+);", "Rust B4_RANK")
+    assert (b4_p1, b4_p2) == (2_013_265_921, 2_130_706_433)
+    assert is_prime(b4_p1) and b4_p1 % (2 * b4_n) == 1
+    assert is_prime(b4_p2) and b4_p2 % (2 * b4_n) == 1
+    assert b4_n == 256 and b4_rank == 5
+
+    # 3. PM60 ring degree, slots, 3-ring projection (S-1), and Whiteout/SHUTTLE profiles
+    assert _parse_int(field_rs, r"pub const PM60_D: usize = (\d+);", "PM60_D") == 64
+    assert _parse_int(field_rs, r"pub const PM60_SLOTS: usize = (\d+);", "PM60_SLOTS") == 8
+    assert _parse_int(field_rs, r"pub const PM60_RANK: usize = (\d+);", "PM60_RANK") == 24
+    ties = _parse_int(wire_rs, r"pub const TIES: usize = (\d+);", "wire TIES")
+    assert ties == 3, f"expected 3 constant-term tie rings (S-1), got {ties}"
+    assert Fraction(1, p60**ties) < Fraction(1, 2**179), "3-ring projection bound"
+    assert _parse_int(codec_rs, r"pub const DROP_T: u32 = (\d+);", "DROP_T") == 18
+    for variant in ("CompactZk = 1", "ZeroAbortZk = 2", "StatisticalLhlZk = 3", "StatisticalLhlZk72 = 4"):
+        assert variant in codec_rs, f"missing TerminalProfile::{variant}"
+
+    # 4. Statistical LHL V4 3-tie slot-character capacity (`s = 1..8`)
+    for s in range(1, 9):
+        bits_3tie = s * 8 * (72 + 24) * 18 - 12 * 18
+        cap_3tie = s * 8 * 60 * (24 + ties)
+        assert cap_3tie + 256 <= bits_3tie, f"V4 3-tie LHL shortfall at s={s}"
+
+    # 5. Stage-1 Gram + linear port soundness (tau=18, K=256 and tau=19, K=1024)
+    assert theorem_gram_bound(255, 18) + Fraction(257, 255**18) < Fraction(1, 2**128)
+    assert theorem_gram_bound(255, 19) + Fraction(1025, 255**19) < Fraction(1, 2**128)
+    print(
+        "PASS  v0.3 Rust+Lean parameters (P60/ZETA16, B4 primes, 3-ring S-1 < 2^-179, "
+        "Whiteout/SHUTTLE/V4 profiles, Gram tau=18/19)"
+    )
 
 
 if __name__ == "__main__":
     if not __debug__:
         raise SystemExit("run Python without -O so checks are enabled")
     verify_gram_theorem()
-    _, primes = find_ntt_primes()
-    check_headers(primes)
+    find_ntt_primes()
+    check_v03_workspace()
     assert math.comb(4768, 161) * 2**128 < 256**161
     print("PASS  finite byte sampler bound")
     verify_ram_positive_cone_truth_tables()

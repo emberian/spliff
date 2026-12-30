@@ -1,0 +1,7 @@
+platform,engine,rayon_threads,workload,slot_product,profile,levels,children,child_columns,outer_columns,total_wires,wires_per_child,statement_bytes,child_bytes_read_by_outer_verifier,outer_prove_ms,total_prove_ms,proof_bytes,proof_kib,needs_replay,verify_warmups,verify_trials,standalone_verify_median_us,standalone_verify_median_ms,wasm_status
+Apple M2 Max,cpu-composite,5,product,schoolbook,CompactZk,1,1,1,4,240074456,240074456.000,64,0,76029.172,80350.616,199191,194.522,false,1,3,4477274.917,4477.274917,relation_exceeds_64_MiB
+Apple M2 Max,cpu-composite,5,product,schoolbook,CompactZk,1,4,1,4,960304498,240076124.500,64,0,173905.123,182024.459,203296,198.531,false,1,3,4925309.458,4925.309458,relation_exceeds_64_MiB
+Apple M2 Max,cpu-composite,5,product,schoolbook,CompactZk,1,16,1,4,3841257742,240078608.875,64,0,482533.456,517817.667,207710,202.842,false,1,3,4507020.167,4507.020167,relation_exceeds_64_MiB
+Apple M2 Max,cpu-composite,5,product,schoolbook,CompactZk,1,64,1,4,15365161698,240080651.531,64,0,1982182.876,2156152.620,219992,214.836,false,1,3,6940450.666,6940.450666,relation_exceeds_64_MiB
+Apple M2 Max,cpu,4,product,schoolbook,ZeroAbortZk,1,1,1,4,255621793,255621793.000,64,0,105864.325,111847.070,203315,198.550,false,1,3,8702137.917,8702.137917,relation_exceeds_64_MiB
+Apple M2 Max,cpu,4,product,ntt16,CompactZk,1,1,1,4,231282922,231282922.000,64,0,122070.205,131097.694,199203,194.534,false,1,3,7739441.167,7739.441167,relation_exceeds_64_MiB

@@ -73,50 +73,78 @@ def choose_single_bit_targets(n_bytes: int, samples: int, rng: random.Random) ->
     return targets
 
 
-def main() -> int:
-    ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--public", type=Path, required=True, help="Path to valid public statement file")
-    ap.add_argument("--proof", type=Path, required=True, help="Path to valid serialized proof file")
-    ap.add_argument("--samples", type=int, default=16, help="Single-bit tamper trials (default: 16)")
-    ap.add_argument("--multi", type=int, default=4, help="Multi-bit (2..32 bit) tamper trials (default: 4)")
-    ap.add_argument("--seed", type=int, default=20261229, help="Deterministic RNG seed")
-    ap.add_argument("--tamper-public", action="store_true", help="Also test 1-bit flips in public statement")
-    ap.add_argument("--timeout", type=float, default=30.0, help="Per-invocation timeout in seconds")
-    ap.add_argument(
-        "cmd",
-        nargs=argparse.REMAINDER,
-        help="Verifier command after '--', using {public} and {proof} (or binary followed by defaults)",
-    )
-    args = ap.parse_args()
-    # Cap legacy callers passing --samples 256 --multi 64 unless --exhaustive-tamper is explicitly requested
-    args.samples = min(args.samples, 20)
-    args.multi = min(args.multi, 4)
+def run_v03_self_test(args: argparse.Namespace) -> int:
+    """Prove a live v0.3 SPLF60 receipt via spliff-cli and run the tamper gauntlet."""
+    repo_root = Path(__file__).resolve().parents[1]
+    cli_bin = args.cli
+    if cli_bin is None:
+        for candidate in (
+            repo_root / "target/release/spliff-cli",
+            repo_root / "target/debug/spliff-cli",
+        ):
+            if candidate.exists():
+                cli_bin = candidate
+                break
+    with tempfile.TemporaryDirectory(prefix="spliff-v03-tamper-") as tmp:
+        tdir = Path(tmp)
+        srel_path = tdir / "semvm.srel"
+        stmt_path = tdir / "semvm.pub"
+        proof_path = tdir / "semvm.splf60"
+        base_cmd = [str(cli_bin)] if cli_bin is not None else [
+            "cargo", "run", "--release", "-q", "-p", "spliff-cli", "--"
+        ]
+        prove_cmd = [
+            *base_cmd,
+            "contract", "semvm", "--rows", "4",
+            "--srel", str(srel_path),
+            "--statement", str(stmt_path),
+            "--out", str(proof_path),
+        ]
+        proc = subprocess.run(prove_cmd, cwd=repo_root, capture_output=True, text=True, timeout=180)
+        if proc.returncode != 0:
+            print(f"FAIL v0.3 self-test prove (rc={proc.returncode}):\n{proc.stdout}\n{proc.stderr}", file=sys.stderr)
+            return 1
+        verify_cmd = [*base_cmd, "verify", str(srel_path), "{public}", "{proof}"]
+        return run_gauntlet(
+            stmt_path,
+            proof_path,
+            verify_cmd,
+            samples=args.samples,
+            multi=args.multi,
+            seed=args.seed,
+            tamper_public=True,
+            timeout_s=args.timeout,
+        )
 
-    cmd = list(args.cmd)
-    if cmd and cmd[0] == "--":
-        cmd = cmd[1:]
-    if not cmd:
-        ap.error("Provide verifier command after '--'")
-    if not any("{proof}" in c for c in cmd):
-        cmd.extend(["{public}", "{proof}"])
 
-    raw_pub = args.public.read_bytes()
-    raw_proof = args.proof.read_bytes()
+def run_gauntlet(
+    public_path: Path,
+    proof_path: Path,
+    cmd: list[str],
+    *,
+    samples: int,
+    multi: int,
+    seed: int,
+    tamper_public: bool,
+    timeout_s: float,
+) -> int:
+    raw_pub = public_path.read_bytes()
+    raw_proof = proof_path.read_bytes()
     if not raw_proof:
         print("FAIL: proof file is empty", file=sys.stderr)
         return 1
 
-    rng = random.Random(args.seed)
+    rng = random.Random(seed)
 
     with tempfile.TemporaryDirectory(prefix="spliff-tamper-") as tmp:
         tdir = Path(tmp)
-        pub_work = tdir / args.public.name
-        proof_work = tdir / args.proof.name
+        pub_work = tdir / public_path.name
+        proof_work = tdir / proof_path.name
         pub_work.write_bytes(raw_pub)
         proof_work.write_bytes(raw_proof)
 
         # 1. Positive control
-        rc, out = run_verifier(cmd, pub_work, proof_work, args.timeout)
+        rc, out = run_verifier(cmd, pub_work, proof_work, timeout_s)
         if rc != 0:
             print(f"FAIL positive control (rc={rc}):\n{out}", file=sys.stderr)
             return 1
@@ -132,7 +160,7 @@ def main() -> int:
         ]
         for label, mutated in framing_cases:
             proof_work.write_bytes(mutated)
-            rc, out = run_verifier(cmd, pub_work, proof_work, args.timeout)
+            rc, out = run_verifier(cmd, pub_work, proof_work, timeout_s)
             total_trials += 1
             if rc == 0:
                 print(f"FAIL framing mutation '{label}' ACCEPTED! out={out[:200]}", file=sys.stderr)
@@ -140,13 +168,13 @@ def main() -> int:
 
         # 3. Single-bit flips (including MSB padding probes and head/tail bytes)
         buf = bytearray(raw_proof)
-        single_targets = choose_single_bit_targets(len(raw_proof), args.samples, rng)
+        single_targets = choose_single_bit_targets(len(raw_proof), samples, rng)
         for byte_idx, bit_idx, tag in single_targets:
             mask = 1 << bit_idx
             buf[byte_idx] ^= mask
             proof_work.write_bytes(buf)
             buf[byte_idx] ^= mask
-            rc, out = run_verifier(cmd, pub_work, proof_work, args.timeout)
+            rc, out = run_verifier(cmd, pub_work, proof_work, timeout_s)
             total_trials += 1
             if rc == 0:
                 print(
@@ -157,7 +185,7 @@ def main() -> int:
 
         # 4. Multi-bit (2, 3, 4, 8, 32 bits) flips
         weights = (2, 3, 4, 8, 32)
-        for trial in range(args.multi):
+        for trial in range(multi):
             k = weights[trial % len(weights)]
             coords = rng.sample(range(len(raw_proof) * 8), min(k, len(raw_proof) * 8))
             for c in coords:
@@ -165,7 +193,7 @@ def main() -> int:
             proof_work.write_bytes(buf)
             for c in coords:
                 buf[c >> 3] ^= 1 << (c & 7)
-            rc, out = run_verifier(cmd, pub_work, proof_work, args.timeout)
+            rc, out = run_verifier(cmd, pub_work, proof_work, timeout_s)
             total_trials += 1
             if rc == 0:
                 print(f"FAIL {k}-bit proof tamper ACCEPTED on trial {trial} (coords={coords[:8]})!", file=sys.stderr)
@@ -173,24 +201,70 @@ def main() -> int:
 
         # 5. Optional public-statement 1-bit flips
         proof_work.write_bytes(raw_proof)
-        if args.tamper_public and len(raw_pub) > 0:
+        if tamper_public and len(raw_pub) > 0:
             pbuf = bytearray(raw_pub)
             pub_targets = choose_single_bit_targets(len(raw_pub), min(8, len(raw_pub) * 8), rng)
             for byte_idx, bit_idx, tag in pub_targets:
                 pbuf[byte_idx] ^= 1 << bit_idx
                 pub_work.write_bytes(pbuf)
                 pbuf[byte_idx] ^= 1 << bit_idx
-                rc, out = run_verifier(cmd, pub_work, proof_work, args.timeout)
+                rc, out = run_verifier(cmd, pub_work, proof_work, timeout_s)
                 total_trials += 1
                 if rc == 0:
                     print(f"FAIL 1-bit public tamper ACCEPTED at {tag}!", file=sys.stderr)
                     return 1
 
     print(
-        f"PASS {args.proof.name} ({len(raw_proof)} B): positive control ACCEPT + "
+        f"PASS {proof_path.name} ({len(raw_proof)} B): positive control ACCEPT + "
         f"{total_trials}/{total_trials} bit/frame tampers REJECTED (0 false accepts)"
     )
     return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--public", type=Path, help="Path to valid public statement file")
+    ap.add_argument("--proof", type=Path, help="Path to valid serialized proof file")
+    ap.add_argument("--v03-self-test", action="store_true", help="Prove & tamper-test a live v0.3 SPLF60 receipt via spliff-cli")
+    ap.add_argument("--cli", type=Path, help="Optional path to prebuilt spliff-cli binary for --v03-self-test")
+    ap.add_argument("--samples", type=int, default=16, help="Single-bit tamper trials (default: 16)")
+    ap.add_argument("--multi", type=int, default=4, help="Multi-bit (2..32 bit) tamper trials (default: 4)")
+    ap.add_argument("--seed", type=int, default=20261229, help="Deterministic RNG seed")
+    ap.add_argument("--tamper-public", action="store_true", help="Also test 1-bit flips in public statement")
+    ap.add_argument("--timeout", type=float, default=30.0, help="Per-invocation timeout in seconds")
+    ap.add_argument(
+        "cmd",
+        nargs=argparse.REMAINDER,
+        help="Verifier command after '--', using {public} and {proof} (or binary followed by defaults)",
+    )
+    args = ap.parse_args()
+    args.samples = min(args.samples, 20)
+    args.multi = min(args.multi, 4)
+
+    if args.v03_self_test or (args.public is None and args.proof is None and not args.cmd):
+        return run_v03_self_test(args)
+
+    if args.public is None or args.proof is None:
+        ap.error("Provide --public and --proof (or pass --v03-self-test)")
+
+    cmd = list(args.cmd)
+    if cmd and cmd[0] == "--":
+        cmd = cmd[1:]
+    if not cmd:
+        ap.error("Provide verifier command after '--'")
+    if not any("{proof}" in c for c in cmd):
+        cmd.extend(["{public}", "{proof}"])
+
+    return run_gauntlet(
+        args.public,
+        args.proof,
+        cmd,
+        samples=args.samples,
+        multi=args.multi,
+        seed=args.seed,
+        tamper_public=args.tamper_public,
+        timeout_s=args.timeout,
+    )
 
 
 if __name__ == "__main__":

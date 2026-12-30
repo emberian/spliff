@@ -4,10 +4,10 @@
 \usepackage[T1]{fontenc}
 \usepackage{lmodern,microtype}
 \usepackage{amsmath,amssymb,amsthm,mathtools}
-\usepackage{booktabs,tabularx,multirow,graphicx,xcolor}
-\usepackage{float,enumitem,caption,fancyhdr,titlesec}
-\usepackage{cite,xurl,tikz,balance}
-\usetikzlibrary{arrows.meta,positioning}
+\usepackage{booktabs,tabularx,xcolor}
+\usepackage{enumitem,caption,fancyhdr,titlesec}
+\usepackage{cite,xurl,tikz,flushend}
+\usetikzlibrary{arrows.meta}
 \definecolor{ink}{HTML}{143650}
 \definecolor{sea}{HTML}{00635F}
 \usepackage[colorlinks=true,linkcolor=ink,citecolor=sea,urlcolor=sea,
@@ -17,6 +17,7 @@
 \titleformat{\subsection}{\normalsize\bfseries\sffamily\color{ink}\raggedright}{\thesubsection}{.6em}{}
 \titlespacing*{\section}{0pt}{12pt plus 2pt}{5pt}
 \titlespacing*{\subsection}{0pt}{9pt plus 2pt}{4pt}
+\titlespacing*{\paragraph}{0pt}{5pt plus 1pt}{0.5em}
 \captionsetup{font=small,labelfont={bf,sf,color=ink},labelsep=quad,
   justification=raggedright,singlelinecheck=false,skip=5pt}
 \captionsetup[table]{position=top}
@@ -42,25 +43,15 @@
 \newcommand{\tp}{^{\mathsf T}}\newcommand{\norm}[1]{\lVert #1\rVert}
 \newcommand{\gram}{\Pi_{\mathrm{Gram}}}
 \newcommand{\diag}{\operatorname{diag}}\newcommand{\ctr}{\operatorname{ctr}}
-\newcommand{\eqw}{\operatorname{eq}}\newcommand{\rank}{\operatorname{rank}}
+\newcommand{\eqw}{\operatorname{eq}}
 \newcommand{\eps}{\varepsilon}\newcommand{\bc}{B_{\mathrm{col}}}
 \newcommand{\bu}{\beta_{\mathrm{uniq}}}\newcommand{\bs}{\beta_{\mathrm{cons}}}
 \newcommand{\dm}{\Delta_{\max}}
-\newcommand{\code}[1]{{\def\UrlBreaks{\do\_\do\.}\def\UrlBigBreaks{}\nolinkurl{#1}}}
-\newcommand{\module}[1]{\textsf{#1}}
-\newcommand{\decl}[5]{\href{https://github.com/emberian/spliff/blob/05ab8b2/lean/#1/#2.lean\#L#5}{\module{#2}}&\code{#3.#4}}
-\newcommand{\pmdecl}[2]{\href{https://github.com/emberian/spliff/blob/a84755e/lean/Spliff/SingleRingZeroBridge.lean\#L#2}{\module{SingleRingZeroBridge}}&\code{#1}}
-\newcommand{\sinterdecl}[2]{\href{https://github.com/emberian/spliff/blob/6cbf6c3/lean/Spliff/SinterVerifier.lean\#L#2}{\module{SinterVerifier}}&\code{#1}}
-\newcommand{\src}[1]{\par\smallskip{\footnotesize\raggedright\textsf{\color{sea}Note}\enspace #1\par}}
-\newcommand{\lead}[1]{\par\smallskip\noindent\textbf{#1}\enspace}
-\newcommand{\headrow}{\color{ink}\bfseries}
+\newcommand{\code}[1]{{\footnotesize\def\UrlBreaks{\do\_\do\.\do\/}\def\UrlBigBreaks{}\nolinkurl{#1}}}
+\newcommand{\entry}[3]{#1&\code{#2}&\code{#3}\\}
 \newcolumntype{Y}{>{\raggedright\arraybackslash}X}
 \newtheorem{theorem}{Theorem}
 \newtheorem{lemma}{Lemma}
-\definecolor{rust}{HTML}{A3411D}
-\definecolor{gold}{HTML}{DBA340}
-\newcommand{\Rq}{\mathcal R_q}\newcommand{\Ro}{\mathcal R_{36}}
-\newcommand{\Bp}{B_{\mathrm{pub}}}
 \newcommand{\Bj}{B_{\mathrm{proj}}}
 \newcommand{\Vo}{\widehat V}
 \newcommand{\DG}{\Delta_G}
@@ -68,11 +59,8 @@
 \newcommand{\Ac}{\mathrm{Adv}_{\mathrm{cons}}}
 \newcommand{\eG}{\varepsilon_G}
 \newcommand{\E}{\mathbb K}
-\newcommand{\bits}{\mathcal B}
 \newcommand{\binlaw}{\mathrm{Bin}_1}
 \newcommand{\smalltable}{\fontsize{8.5}{10.6}\selectfont\setlength{\tabcolsep}{3pt}}
-\newcommand{\callout}[1]{\par\medskip\noindent\begingroup
- \setlength{\fboxsep}{7pt}\colorbox{sea!6}{\parbox{\dimexpr\linewidth-14pt\relax}{\small\raggedright #1}}\endgroup\par\medskip}
 \newcommand{\papertitle}{SPLIFF: Short-Integer Positive-Cone Lattice Folding\\for Boolean and Arithmetic Circuits}
 \makeatletter
 \newcommand{\dataset}[1]{\@@input data/#1.tex }
@@ -92,33 +80,31 @@
 \vspace{1pt}
 {\small 30 December 2026 \quad$\cdot$\quad \emph{IACR AI Policy: Predominantly AI-generated work}\par}
 \vspace{1pt}
-{\small v0.2.0 \quad$\cdot$\quad \href{https://doi.org/10.5281/zenodo.25770422}{\texttt{doi:10.5281/zenodo.25770422}} (all versions)\par}
+{\small v0.3.0 \quad$\cdot$\quad \href{https://doi.org/10.5281/zenodo.25770422}{\texttt{doi:10.5281/zenodo.25770422}} (all versions)\par}
 \end{center}
 \begin{list}{}{\leftmargin=12pt\rightmargin=12pt}\item
 \small\noindent\textbf{\color{sea}Abstract}\enspace
-For every integer $z$, $z(z-1)\ge0$, with equality exactly at zero and one. SPLIFF proves batched Boolean and arithmetic circuit evaluations with this positive-cone test. Each Boolean gate becomes an affine integer row that must be a bit, with no separate multiplication constraint. Population counts of wordwise ANDs give the integer Gram matrix of the packed trace. Short integer challenges fold $K\le1{,}024$ columns into at most 19, and the quadratic sumcheck that follows covers rows only, without the $\log_2K$ column rounds. For an interactive verifier that reads the full response we prove knowledge soundness under Module-SIS, with at most $K+1$ expected calls to a resettable classical prover. Lean~4.37.1 checks the extraction argument and its compiled-circuit corollary. Two experimental compact openings close the fold: a dual-CRT cascade into $\Ro$ and the single-ring SPLIFF-PM60 over $p=2^{60}-399$. With the cascade an RTX~3080 proves \factBestRate{} SHA-256 compressions per second in files under \factKiB\,KiB, and SPLIFF has the lower median proving time in \factWins{} of \factComparisons{} comparisons with our FastBool-style baseline across four devices. Trial ranges overlap in \factOverlap{} pairs. At arity 256 the baseline's raw front end is faster. Extraction and hiding for the compact formats remain open.
+Batch arguments for Boolean circuits must certify that wires carry bits and that executions satisfy common constraints. Over the integers, each violation of Booleanity contributes a positive amount to a sum of quadratic terms. We present SPLIFF, a lattice-based interactive argument that uses this identity to check many executions together. The prover sends the Gram matrix of the wire vectors before receiving random integer coefficients. Checking inner products between the resulting linear combinations removes the execution index from the subsequent sumcheck. With 1,024 columns, 18 combinations, coefficients uniform on the integers from $-127$ to $127$ and 256 independent projection rows with independent entries distributed as differences of fair bits, the statistical terms in the extraction bound sum to less than $2^{-133}$. The extractor uses at most $K+1$ expected prover calls for $K$ columns. The reduction to Module-SIS for uniqueness uses at most $2(K+1)$ and incurs linear loss. Lean 4.37.1 machine-checks the interactive reduction, opening lemmas, collaborative proving over replicated shares and split-accumulation recursion across 11,142 theorem constants. For one transfer, standalone verification takes a median of \factNative{} ms on one M2 Max core with a prepared key.
 \end{list}
 \vspace{6pt}
 \end{@twocolumnfalse}]
 \thispagestyle{plain}
 \input{sections/01_intro}
-\input{sections/02_preliminaries}
-\input{sections/03_arithmetization}
-\input{sections/04_gram_folding}
-\input{sections/05_closure}
-\input{sections/06_mechanization}
-\input{sections/07_evaluation}
-\input{sections/08_applications}
-\input{sections/09_discussion}
-\appendix
-\input{sections/A_proofs}
-\input{sections/B_tables}
-\clearpage
+\input{sections/02_arithmetization}
+\input{sections/03_gram_folding}
+\input{sections/04_closure}
+\input{sections/05_extensions}
+\input{sections/06_formal_results}
+\input{sections/07_related_work}
+\input{sections/08_evaluation}
 \bibliographystyle{unsrt}
 \begingroup
 \fontsize{8.5}{9.3}\selectfont\raggedright
 \let\originalbibliography\thebibliography
 \renewcommand{\thebibliography}[1]{\originalbibliography{#1}\setlength{\itemsep}{1.7pt}\setlength{\parsep}{0pt}}
-\balance\bibliography{refs}
+\bibliography{refs}
 \endgroup
+\appendix
+\input{sections/A_statements}
+\input{sections/B_secondary}
 \end{document}

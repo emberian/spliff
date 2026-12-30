@@ -1,0 +1,11 @@
+host,trial,engine,stage1_ms,prover_ms,proof_bytes,cpu_panels,vulkan_panels,cuda_panels,xdna2_panels,metal_panels
+ryzen-ai9-zen5-890m-xdna2,1,cpu+vulkan+xdna2,645.140,657.327,37219,111,54,0,6,0
+ryzen-ai9-zen5-890m-xdna2,1,cpu+vulkan,644.124,657.952,37234,117,54,0,0,0
+ryzen-ai9-zen5-890m-xdna2,2,cpu+vulkan,632.368,648.213,37249,117,54,0,0,0
+ryzen-ai9-zen5-890m-xdna2,2,cpu+vulkan+xdna2,641.462,652.778,37240,111,55,0,5,0
+ryzen-ai9-zen5-890m-xdna2,3,cpu+vulkan+xdna2,636.667,645.754,37232,112,54,0,5,0
+ryzen-ai9-zen5-890m-xdna2,3,cpu+vulkan,705.123,723.725,37240,118,53,0,0,0
+ryzen-ai9-zen5-890m-xdna2,4,cpu+vulkan,751.787,775.815,37241,119,52,0,0,0
+ryzen-ai9-zen5-890m-xdna2,4,cpu+vulkan+xdna2,773.101,798.327,37233,114,52,0,5,0
+ryzen-ai9-zen5-890m-xdna2,5,cpu+vulkan+xdna2,770.527,789.056,37233,113,52,0,6,0
+ryzen-ai9-zen5-890m-xdna2,5,cpu+vulkan,795.055,807.769,37226,117,54,0,0,0

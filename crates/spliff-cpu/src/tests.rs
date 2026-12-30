@@ -1,0 +1,793 @@
+use super::*;
+use spliff_core::{field::B4_RANK, srel::SparseRow, B4Ring, BitSliceOp::*};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+struct Inputs(usize, AtomicUsize);
+impl TableInputStream for Inputs {
+    fn total_rows(&self) -> u64 {
+        self.0 as u64
+    }
+    fn fill_batch(&self, start: u64, count: usize, public: &mut [u32], hints: &mut [u32]) {
+        self.1.fetch_add(count, Ordering::SeqCst);
+        for (i, x) in public.iter_mut().enumerate() {
+            *x = (start as u32 + i as u32) >> 3;
+        }
+        let stride = count.div_ceil(32);
+        for i in 0..count {
+            for h in 0..3 {
+                hints[h * stride + i / 32] |= (((start as u32 + i as u32) >> h) & 1) << (i % 32);
+            }
+        }
+    }
+}
+
+fn spec() -> TableSpec {
+    TableSpec {
+        name: "unaligned".into(),
+        num_wires: 13,
+        public_ties: 1,
+        num_hints: 3,
+        onehot_chunks: vec![],
+        constraints: vec![
+            SparseRow::product(vec![(6, 1)], 3, 4),
+            SparseRow::linear(vec![]),
+        ],
+        forward_schedule: vec![
+            Hint {
+                dst: 3,
+                hint_idx: 0,
+            },
+            Hint {
+                dst: 4,
+                hint_idx: 1,
+            },
+            Hint {
+                dst: 5,
+                hint_idx: 2,
+            },
+            And { dst: 6, a: 3, b: 4 },
+            Not { dst: 7, a: 2 },
+            Maj3 {
+                dst: 8,
+                a: 3,
+                b: 4,
+                c: 5,
+            },
+            Xor { dst: 9, a: 5, b: 2 },
+            SkipAdd {
+                dst_lo: 10,
+                dst_hi: 11,
+                inputs: [2, 3, 4, 5, 6, 7, 8],
+            },
+            And {
+                dst: 12,
+                a: 1,
+                b: 7,
+            },
+        ],
+    }
+}
+
+pub(super) fn isas() -> Vec<Isa> {
+    let mut v = vec![Isa::Scalar, Isa::detect()];
+    #[cfg(target_arch = "x86_64")]
+    if Isa::alder() {
+        v.push(Isa::Alder);
+    }
+    #[cfg(target_arch = "x86_64")]
+    if Isa::avx2() {
+        v.push(Isa::Avx2);
+    }
+    v.dedup();
+    v
+}
+
+#[test]
+fn trace_word_and_batch_tails() {
+    for (width, rows) in [(31, 7), (32, 15), (33, 31), (65, 253), (1031, 517)] {
+        let mut t = spec();
+        t.num_wires = width;
+        // Fill the last word, including the bit that may cross a row boundary.
+        t.forward_schedule
+            .extend((13..width).map(|dst| Not { dst, a: dst % 7 }));
+        let input = Inputs(rows, AtomicUsize::new(0));
+        let s = Session::for_trace(&t, input.total_rows(), PrivacyMode::ZkConstantTime);
+        let p = s.panel(0);
+        let expected = trace::render(Isa::Scalar, &s, &p, &input);
+        for isa in isas() {
+            let (w, v) = trace::render(isa, &s, &p, &input);
+            assert_eq!(w, expected.0, "{isa:?} W width={width} rows={rows}");
+            assert_eq!(v, expected.1, "{isa:?} V width={width} rows={rows}");
+            for i in 0..rows {
+                let bit = i / s.pack * s.stride * 32 + (i % s.pack + 1) * width as usize - 1;
+                let source = [0, 1, i >> 3, i, i >> 1, i >> 2, i & (i >> 1)];
+                let value = 1 ^ (source[((width - 1) % 7) as usize] & 1);
+                assert_eq!((w[bit / 32] >> (bit % 32)) & 1, value as u32);
+            }
+        }
+    }
+}
+
+#[test]
+fn b4_all_quarter_patterns_and_lane_tails() {
+    // Every possible combination of the four input bits of a fused
+    // butterfly, with distinct lane data and a non-prefix ring list.
+    let plan = b4::Plan::new(&panel::key(3));
+    let mut w = vec![0; 17 * 24];
+    for (c, words) in w.chunks_exact_mut(24).enumerate() {
+        for i in 0..3 * 256 {
+            let pattern = (i % 64 + 3 * c + i / 256) % 16;
+            words[i / 32] |= (((pattern >> (i / 64 % 4)) & 1) as u32) << (i % 32);
+        }
+    }
+    let reference = plan.commit(Isa::Scalar, &w, 24, &[2, 0]);
+    for isa in isas() {
+        for n in [3, 7, 8, 17] {
+            let got = plan.commit(isa, &w[..n * 24], 24, &[2, 0]);
+            assert!(got == reference[..n * B4_RANK], "{isa:?} columns={n}");
+        }
+    }
+}
+
+#[test]
+fn packed_trace_and_products() {
+    let t = spec();
+    let input = Inputs(1051, AtomicUsize::new(0));
+    let s = Session::new(
+        &t,
+        input.total_rows(),
+        &[42; 32],
+        PrivacyMode::ZkConstantTime,
+    );
+    let mut p = s.panel(0);
+    let scalar = CpuEngine::scalar().panel(&s, &mut p, &input);
+    for isa in isas() {
+        let (w, v) = trace::render(isa, &s, &p, &input);
+        for i in 0..p.cols * s.pack {
+            let [a, b, c, d] = [0, 1, 2, 3].map(|j| ((i >> j) & 1) as u32);
+            let m = (a & b) | ((a ^ b) & c);
+            let sum = a + b + c + d + (a & b) + (1 - d) + m;
+            let expected = [
+                0,
+                1,
+                d,
+                a,
+                b,
+                c,
+                a & b,
+                1 - d,
+                m,
+                c ^ d,
+                (sum >> 1) & 1,
+                sum >> 2,
+                1 - d,
+            ];
+            for (j, bit) in expected.into_iter().enumerate() {
+                let pos = i / s.pack * s.stride * 32 + i % s.pack * 13 + j;
+                assert_eq!(
+                    w[pos / 32] >> (pos % 32) & 1,
+                    bit * u32::from(i < p.rows),
+                    "{isa:?} row {i}, bit {j}"
+                );
+            }
+            let at = (i / s.pack) * s.vstride * 32 + (i % s.pack) * 15 + 13;
+            assert_eq!(v[at / 32] >> (at % 32) & 1, (a & b) * u32::from(i < p.rows));
+        }
+        let z = CpuEngine { isa }.panel(&s, &mut p, &input);
+        assert_eq!(z.z, scalar.z, "{isa:?} fold");
+        assert_eq!(z.gram, scalar.gram, "{isa:?} Gram");
+        assert_eq!(z.bin1, scalar.bin1, "{isa:?} projection");
+        assert_eq!(z.cm, scalar.cm, "{isa:?} commitment");
+        assert_eq!(
+            z.gram[0],
+            v[..s.vstride]
+                .iter()
+                .map(|x| x.count_ones() as i32)
+                .sum::<i32>()
+        );
+    }
+}
+
+#[test]
+fn odd_roots_match_polynomial_evaluation() {
+    let mut key = vec![B4Ring::default(); B4_RANK];
+    key[0].p1.fill(1);
+    key[0].p2.fill(1);
+    let p = b4::Plan::new(&key);
+    let w = [0x81234678, 0xabcdef21, 1, 3, 0, 0, 0, 0x8000_0000];
+    for isa in isas() {
+        let c = p.commit(isa, &w, 8, &[0]);
+        for ((q, psi), col) in b4::P
+            .into_iter()
+            .zip([949217896u64, 665670555])
+            .zip([c[0].p1, c[0].p2])
+        {
+            let q = q as u64;
+            let mut x = psi;
+            for got in col {
+                let mut y = 0;
+                for j in (0..256).rev() {
+                    y = (y * x + ((w[j / 32] >> (j % 32)) & 1) as u64) % q;
+                }
+                assert_eq!(got, y as u32);
+                x = x * psi % q * psi % q;
+            }
+        }
+    }
+}
+
+#[test]
+fn ordered_panels_only_skip_public_zeros() {
+    let mut t = spec();
+    t.num_wires = 17;
+    let n = panel::K * 64 + 1;
+    let run = |engine: CpuEngine, mode| {
+        let input = Inputs(n, AtomicUsize::new(0));
+        let s = engine.prove_table_fused(3, &t, &input, &[31; 32], mode);
+        assert_eq!(input.1.load(Ordering::SeqCst), n);
+        assert_eq!(s.num_panels, 2);
+        assert_eq!(
+            s.telemetry.estimated_dram_bytes_moved,
+            2 * (n as u64 * 17).div_ceil(8)
+        );
+        s.telemetry.assert_no_reread_regression();
+        s
+    };
+    let a = run(CpuEngine::scalar(), PrivacyMode::ZkConstantTime);
+    let b = run(CpuEngine::new(), PrivacyMode::ZkStructuralZeroSkip);
+    assert_eq!(a.folded_z, b.folded_z);
+    assert_eq!(a.folded_b4_cm, b.folded_b4_cm);
+    assert_eq!(a.panel_commitments_digest, b.panel_commitments_digest);
+}
+
+#[test]
+fn alpha_binds_all_three_products() {
+    let t = spec();
+    let s = Session::new(&t, 777, &[93; 32], PrivacyMode::ZkConstantTime);
+    let mut p = s.panel(0);
+    assert!(p.alpha.is_empty());
+    let mut cm = vec![B4Ring::default(); p.cols * B4_RANK];
+    let mut gram = vec![0; p.cols * p.cols];
+    let mut y = vec![0; p.cols * panel::PROJECTIONS];
+    s.bind(&mut p, &cm, &gram, &y);
+    let a = p.alpha.clone();
+    cm[0].p2[255] = 1;
+    s.bind(&mut p, &cm, &gram, &y);
+    assert_ne!(a, p.alpha);
+    cm[0].p2[255] = 0;
+    gram[3] = 7;
+    s.bind(&mut p, &cm, &gram, &y);
+    assert_ne!(a, p.alpha);
+    gram[3] = 0;
+    y[1] = -3;
+    s.bind(&mut p, &cm, &gram, &y);
+    assert_ne!(a, p.alpha);
+    y[1] = 0;
+    s.bind(&mut p, &cm, &gram, &y);
+    assert_eq!(a, p.alpha);
+}
+
+#[test]
+fn wide_gram_and_projection_tails() {
+    for stride in [1, 8, 15, 16, 17, 93, 2048] {
+        let w: Vec<u32> = (0..stride * 11)
+            .map(|i| (i as u32).wrapping_mul(0x97db3799))
+            .collect();
+        let a: Vec<i8> = (0..11).map(|i| (i * 121) as i8).collect();
+        let counts = product::counts(Isa::Scalar, &w, &w, stride);
+        let folded = product::fold(Isa::Scalar, &w, stride, &a);
+        for isa in isas() {
+            assert_eq!(counts, product::counts(isa, &w, &w, stride));
+            assert_eq!(folded, product::fold(isa, &w, stride, &a));
+        }
+    }
+}
+
+#[test]
+fn fold_matches_committing_integer_column() {
+    let t = spec();
+    let input = Inputs(panel::K * 64 + 97, AtomicUsize::new(0));
+    let state =
+        CpuEngine::new().prove_table_fused(1, &t, &input, &[3; 32], PrivacyMode::ZkConstantTime);
+    let rings = state.folded_z.len().div_ceil(256);
+    let lifted = spliff_core::b4::BlockKey::new(rings);
+    spliff_prover::bridge::Bridge::checked(&lifted, &state).expect("exact integer lift");
+    let mut bad = state.clone();
+    bad.folded_z[0] += 1;
+    assert!(spliff_prover::bridge::Bridge::checked(&lifted, &bad).is_err());
+    let key = panel::key(rings);
+    for (q, psi, second) in [
+        (b4::P[0] as i64, 949217896i64, false),
+        (b4::P[1] as i64, 665670555i64, true),
+    ] {
+        let mut x = psi;
+        for slot in 0..256 {
+            let mut expected = [0; B4_RANK];
+            for (ring, chunk) in state.folded_z.chunks(256).enumerate() {
+                let v = chunk
+                    .iter()
+                    .rev()
+                    .fold(0i64, |a, &z| (a * x + z as i64).rem_euclid(q));
+                for (rank, y) in expected.iter_mut().enumerate() {
+                    let k = &key[ring * B4_RANK + rank];
+                    let a = if second { k.p2[slot] } else { k.p1[slot] };
+                    *y = (*y + v * a as i64) % q;
+                }
+            }
+            for (got, y) in state.folded_b4_cm.iter().zip(expected) {
+                assert_eq!(if second { got.p2[slot] } else { got.p1[slot] }, y as u32);
+            }
+            x = x * psi % q * psi % q;
+        }
+    }
+}
+
+#[test]
+fn wide_panel_budget_and_structural_mask() {
+    for width in [
+        2, 255, 65536, 65537, 131072, 131073, 262144, 262145, 310488, 524288,
+    ] {
+        let cols = panel::panel_cols(width);
+        let height = width * (65536 / width).clamp(1, 64);
+        assert!(cols * height.div_ceil(256) * 32 <= 2 << 20);
+    }
+    let mut t = spec();
+    t.num_wires = 65537;
+    t.forward_schedule.push(Hint {
+        dst: 65536,
+        hint_idx: 2,
+    });
+    let s = Session::new(&t, 129, &[7; 32], PrivacyMode::ZkStructuralZeroSkip);
+    assert_eq!(s.panel(0).active, [0, 256]);
+    assert_eq!(s.panel(1).rows, 1);
+    assert_eq!(s.pack, 1);
+    assert_eq!(
+        s.plan.key[..256 * 2 * b4::SLOTS],
+        b4::Plan::new(&panel::key(256)).key
+    );
+}
+
+#[test]
+fn empty_and_linear_tables() {
+    let t = TableSpec {
+        name: "linear".to_string(),
+        num_wires: 2,
+        public_ties: 0,
+        num_hints: 0,
+        onehot_chunks: vec![],
+        constraints: vec![SparseRow::linear(vec![])],
+        forward_schedule: vec![],
+    };
+    struct Empty(u64);
+    impl TableInputStream for Empty {
+        fn total_rows(&self) -> u64 {
+            self.0
+        }
+        fn fill_batch(&self, _: u64, n: usize, p: &mut [u32], h: &mut [u32]) {
+            assert!(n > 0 && p.is_empty() && h.is_empty());
+        }
+    }
+    let empty =
+        CpuEngine::new().prove_table_fused(0, &t, &Empty(0), &[2; 32], PrivacyMode::ZkConstantTime);
+    assert_eq!(empty.num_panels, 0);
+    assert!(empty.folded_z.iter().all(|&x| x == 0));
+    let s = Session::new(&t, 199, &[2; 32], PrivacyMode::ZkStructuralZeroSkip);
+    let mut p = s.panel(0);
+    let result = CpuEngine::new().panel(&s, &mut p, &Empty(199));
+    assert_eq!(
+        result.gram,
+        vec![64, 64, 64, 7, 64, 64, 64, 7, 64, 64, 64, 7, 7, 7, 7, 7]
+    );
+    assert!(result.z.iter().step_by(2).all(|&x| x == 0));
+}
+
+#[test]
+fn full_mebibyte_witness_reaches_traffic_gate() {
+    let mut t = spec();
+    t.num_wires = 65536;
+    let stream = Inputs(128, AtomicUsize::new(0));
+    let state = CpuEngine::new().prove_table_fused(
+        0,
+        &t,
+        &stream,
+        &[8; 32],
+        PrivacyMode::ZkStructuralZeroSkip,
+    );
+    assert_eq!(stream.1.load(Ordering::SeqCst), 128);
+    assert_eq!(state.telemetry.total_witness_bits, 8 << 20);
+    assert_eq!(state.telemetry.estimated_dram_bytes_moved, 2 << 20);
+    state.telemetry.assert_no_reread_regression();
+}
+
+#[test]
+fn composite_order_and_tail() {
+    use composite::CompositeEngine;
+    let t = spec();
+    for rows in [0, 19, 8192 * 4 + 53] {
+        let input = Inputs(rows, AtomicUsize::new(0));
+        let run = |engine: &dyn FusedTableEngine| {
+            engine.prove_table_fused(2, &t, &input, &[31; 32], PrivacyMode::ZkConstantTime)
+        };
+        let expected = run(&CpuEngine::new());
+        let mut e = CompositeEngine::new(3);
+        e.add(CpuEngine::scalar(), std::time::Duration::from_secs(60));
+        let got = run(&e);
+        assert_eq!(
+            expected.panel_commitments_digest,
+            got.panel_commitments_digest
+        );
+        assert_eq!(expected.folded_z, got.folded_z);
+        assert_eq!(expected.folded_b4_cm, got.folded_b4_cm);
+        assert_eq!(input.1.load(Ordering::SeqCst), rows * 2);
+        assert_eq!(e.last_stats()[3].panels, 0);
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+#[ignore = "requires HRX, IRON and XDNA 2"]
+fn xdna2_parity() {
+    let npu = xdna2::Xdna2::try_new().unwrap();
+    let weights: Vec<_> = (0..257 * 256).map(|i| (i * 137 + i / 257) as u8).collect();
+    let inputs: Vec<_> = (0..3 * 512).map(|i| (i * 51 + i / 21) as u8).collect();
+    let got = npu.expert(&weights, &inputs, 512).unwrap();
+    for (i, row) in weights.chunks_exact(256).enumerate() {
+        for (j, x) in inputs.chunks_exact(512).enumerate() {
+            let y: i32 = x
+                .iter()
+                .enumerate()
+                .map(|(k, &a)| {
+                    let nibble = row[k / 2] >> (4 * (k % 2));
+                    i32::from((nibble << 4) as i8 >> 4) * (i32::from(a) - 128)
+                })
+                .sum();
+            assert_eq!(got[i * 3 + j], y);
+        }
+    }
+    let mut e = composite::CompositeEngine::new(0);
+    e.add(npu, std::time::Duration::from_millis(25));
+    let mut t = spec();
+    t.num_wires = 1031;
+    let input = Inputs(128 * 63 + 103, AtomicUsize::new(0));
+    let run = |engine: &dyn FusedTableEngine| {
+        engine.prove_table_fused(2, &t, &input, &[77; 32], PrivacyMode::ZkStructuralZeroSkip)
+    };
+    let expected = run(&CpuEngine::new());
+    let got = run(&e);
+    assert_eq!(got.folded_z, expected.folded_z);
+    assert_eq!(got.folded_b4_cm, expected.folded_b4_cm);
+    assert_eq!(
+        got.panel_commitments_digest,
+        expected.panel_commitments_digest
+    );
+}
+
+#[test]
+fn failed_worker_cancels_a_blocked_tail() {
+    use composite::{CompositeEngine, Lane, PanelWorker};
+    use std::time::Duration;
+    struct Fault;
+    impl PanelWorker for Fault {
+        fn label(&self) -> &'static str {
+            "fault"
+        }
+        fn run(
+            &self,
+            _: &Session,
+            _: &dyn TableInputStream,
+            lane: &mut Lane<'_>,
+        ) -> Result<(), String> {
+            lane.process(1, |_| Err("device lost".into()))
+        }
+    }
+    let mut e = CompositeEngine::new(1);
+    e.add(Fault, Duration::from_micros(1));
+    let input = Inputs(8192 * 2, AtomicUsize::new(0));
+    let err = e
+        .try_prove_table(1, &spec(), &input, &[7; 32], PrivacyMode::ZkConstantTime)
+        .unwrap_err();
+    assert!(err.contains("device lost"));
+    assert_eq!(input.1.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn affine_planes_match_signed_sums() {
+    let mut t = spec();
+    let forms = [
+        vec![],
+        vec![(3, 1), (4, 1), (6, -2)],
+        vec![(3, 1), (4, 1), (5, 1), (8, -2)],
+        vec![(1, 1), (3, -1), (4, -1), (6, 2)],
+        vec![(3, -128), (3, 127), (3, 2), (4, 0)],
+        vec![(5, 87), (5, 86), (5, -109), (5, -63)],
+    ];
+    t.constraints = forms.iter().cloned().map(SparseRow::affine_bit).collect();
+    for rows in [1, 31, 64, 65, 255, 513, 1031] {
+        let input = Inputs(rows, AtomicUsize::new(0));
+        let s = Session::for_trace(&t, input.total_rows(), PrivacyMode::ZkConstantTime);
+        let p = s.panel(0);
+        for isa in isas() {
+            let (w, v) = trace::render(isa, &s, &p, &input);
+            for i in 0..p.cols * s.pack {
+                let offset = |stride, width| i / s.pack * stride * 32 + i % s.pack * width;
+                let base = offset(s.stride, t.num_wires as usize);
+                let out = offset(s.vstride, s.cone.rows.len()) + t.num_wires as usize;
+                for (j, terms) in forms.iter().enumerate() {
+                    let sum: i32 = terms
+                        .iter()
+                        .map(|&(idx, k)| {
+                            let bit = base + idx as usize;
+                            i32::from(k) * ((w[bit / 32] >> (bit % 32)) & 1) as i32
+                        })
+                        .sum();
+                    let bit = out + j;
+                    assert_eq!(
+                        ((v[bit / 32] >> (bit % 32)) & 1) as i32,
+                        sum,
+                        "{isa:?} row {i}/{rows} form {j}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn affine_planes_reject_non_boolean_sums() {
+    // The only bad lane is the last live bit of a partial tile.
+    struct Tail;
+    impl TableInputStream for Tail {
+        fn total_rows(&self) -> u64 {
+            543
+        }
+        fn fill_batch(&self, start: u64, n: usize, _: &mut [u32], hints: &mut [u32]) {
+            if start + n as u64 == self.total_rows() {
+                for plane in hints.chunks_exact_mut(n.div_ceil(32)) {
+                    plane[(n - 1) / 32] = 1 << ((n - 1) % 32);
+                }
+            }
+        }
+    }
+    for terms in [
+        vec![(3, -1)],
+        vec![(3, 3)],
+        vec![(3, -127)],
+        vec![(3, -128)],
+        vec![(3, 1), (4, 1), (0, -2)],
+        vec![(3, 1), (4, 1), (5, 1), (0, -2)],
+    ] {
+        let mut t = spec();
+        t.constraints = vec![SparseRow::affine_bit(terms)];
+        let s = Session::for_trace(&t, Tail.total_rows(), PrivacyMode::ZkConstantTime);
+        let p = s.panel(0);
+        for isa in isas() {
+            let err = std::panic::catch_unwind(|| trace::render(isa, &s, &p, &Tail))
+                .expect_err("accepted a non-Boolean tail");
+            assert_eq!(err.downcast_ref::<&str>(), Some(&"non-Boolean affine row"));
+        }
+    }
+}
+
+#[test]
+fn affine_integer_cone_and_ordered_roots() {
+    let mut t = spec();
+    t.constraints.push(SparseRow::affine_bit(vec![
+        (1, 1),
+        (3, -1),
+        (4, -1),
+        (6, 2),
+    ]));
+    let stream = Inputs(65, AtomicUsize::new(0));
+    let s = Session::new(&t, 65, &[4; 32], PrivacyMode::ZkConstantTime);
+    let (p, products) = CpuEngine::new().execute_panel(&s, 0, &stream);
+    let (w, v) = trace::render(Isa::Scalar, &s, &p, &stream);
+    for i in 0..65 {
+        let off = (i / s.pack) * s.vstride * 32 + (i % s.pack) * 16 + 15;
+        assert_eq!(
+            v[off / 32] >> (off % 32) & 1,
+            u32::from((i & 1) == (i >> 1 & 1))
+        );
+    }
+    assert_ne!(w, v);
+    assert_eq!(products.gram[1], products.gram[2]);
+    let chain = |a, b| {
+        let mut h = composite::PanelChain::new(s.seed);
+        h.push(a);
+        h.push(b);
+        h.finish()
+    };
+    let root = p.root.unwrap();
+    assert_ne!(chain(root, [0; 32]), chain([0; 32], root));
+}
+
+#[test]
+fn gather_matches_dense_across_rings_and_partial_rows() {
+    use spliff_core::{b4::OneHotPlan, OneHotChunkSpec};
+    let mut t = spec();
+    t.num_wires = 817;
+    t.onehot_chunks = vec![
+        OneHotChunkSpec {
+            base_wire: 31,
+            log_width: 8,
+        },
+        OneHotChunkSpec {
+            base_wire: 501,
+            log_width: 8,
+        },
+    ];
+    let hot = OneHotPlan::new(&t, 2);
+    let stride = hot.mask.len();
+    let mut w = vec![0; stride * 7];
+    for (i, c) in w.chunks_exact_mut(stride).enumerate() {
+        c[0] = 0x104;
+        for r in 0..if i == 6 { 1 } else { 2 } {
+            for x in [31 + ((i * 85 + r) % 256), 501 + (i * 43 + r) % 256] {
+                let b = r * 817 + x;
+                c[b / 32] |= 1 << (b % 32);
+            }
+        }
+    }
+    let sel = b4::Selectors::new(&w, &hot).unwrap();
+    let j: Vec<_> = (0..stride * 2 * 19)
+        .map(|i| (i as u32).wrapping_mul(0x93754869))
+        .collect();
+    let dense = product::counts(Isa::Scalar, &j, &w, stride);
+    let (a, b) = dense.split_at(dense.len() / 2);
+    assert_eq!(
+        sel.project(&j, &hot),
+        a.iter().zip(b).map(|(x, y)| x - y).collect::<Vec<_>>()
+    );
+    let plan = b4::Plan::new(&panel::key(stride / 8));
+    let active: Vec<_> = (0..(stride / 8) as u32).collect();
+    assert!(
+        plan.commit_selected(Isa::detect(), stride, &active, &hot, &sel)
+            == plan.commit(Isa::Scalar, &w, stride, &active)
+    );
+}
+
+#[test]
+fn fused_ring_matches_ordered_scalar_and_direct_reduction() {
+    let mut t = spec();
+    t.num_wires = 17;
+    t.constraints.push(SparseRow::affine_bit(vec![
+        (1, 1),
+        (3, -1),
+        (4, -1),
+        (6, 2),
+    ]));
+    let rows = 10 * panel::K * 64 + 35;
+    let mode = PrivacyMode::ZkConstantTime;
+    let seed = [71; 32];
+    let inputs = Inputs(rows, AtomicUsize::new(0));
+    let scalar = CpuEngine::scalar();
+    let s = Session::new(&t, rows as u64, &seed, mode);
+    let mut ordered = Reduction::new(&s, 4, scalar.name());
+    for i in 0..s.count {
+        let (p, products) = scalar.execute_panel(&s, i, &inputs);
+        ordered.push(&s, &p, products);
+    }
+    let expected = ordered.finish(&s, 0.);
+    assert_eq!(expected.num_panels, 11);
+    for (threads, engine) in [(1, scalar), (2, CpuEngine::new()), (3, CpuEngine::new())] {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap();
+        let got = pool.install(|| engine.prove_table_fused(4, &t, &inputs, &seed, mode));
+        assert_eq!(expected.folded_z, got.folded_z);
+        assert_eq!(expected.folded_b4_cm, got.folded_b4_cm);
+        assert_eq!(
+            expected.panel_commitments_digest,
+            got.panel_commitments_digest
+        );
+        assert_eq!(
+            expected.telemetry.estimated_dram_bytes_moved,
+            got.telemetry.estimated_dram_bytes_moved
+        );
+    }
+    assert_eq!(inputs.1.load(Ordering::Relaxed), 4 * rows);
+}
+
+// Count Rust allocations on the calling thread only. Other tests and
+// concurrent worker startup must not affect this assertion.
+mod allocations {
+    use super::*;
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    struct Counting;
+    thread_local! {
+        static COUNT: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+    fn record() {
+        let _ = COUNT.try_with(|c| {
+            if let Some(n) = c.get() {
+                c.set(Some(n + 1));
+            }
+        });
+    }
+    #[global_allocator]
+    static ALLOCATOR: Counting = Counting;
+    // SAFETY: all pointers, sizes and layouts are forwarded to System unchanged.
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            record();
+            System.alloc(layout)
+        }
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            record();
+            System.alloc_zeroed(layout)
+        }
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+            record();
+            System.realloc(ptr, layout, size)
+        }
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            System.dealloc(ptr, layout)
+        }
+    }
+
+    #[test]
+    fn warm_panels_and_tail_do_not_allocate() {
+        let rows = 2 * panel::K * 64 + 39;
+        let mut t = spec();
+        for hot in [false, true] {
+            if hot {
+                // Wires 0 and 1 are zero and the live mask.
+                t.onehot_chunks.push(spliff_core::OneHotChunkSpec {
+                    base_wire: 0,
+                    log_width: 1,
+                });
+            }
+            for engine in [CpuEngine::scalar(), CpuEngine::new()] {
+                let input = Inputs(rows, AtomicUsize::new(0));
+                let s = Session::new(&t, rows as u64, &[8; 32], PrivacyMode::ZkConstantTime);
+                let mut slot = Batch::buffer(s.stride * 32);
+                let mut fold = Reduction::new(&s, 0, engine.name());
+                engine.batch(&s, 0, &input, &mut slot);
+                fold.push_single(&s, 0, &slot);
+                COUNT.set(Some(0));
+                for i in 1..s.count {
+                    engine.batch(&s, i, &input, &mut slot);
+                    fold.push_single(&s, i, &slot);
+                }
+                let n = COUNT.replace(None);
+                assert_eq!(n, Some(0), "{} hot={hot}", engine.name());
+                fold.finish(&s, 0.);
+            }
+        }
+    }
+}
+
+#[test]
+fn reused_planes_clear_padding_and_structural_zeros() {
+    let mut scratch = trace::TraceScratch::default();
+    for isa in isas() {
+        // Switch between direct transposes, overlapping words, a padded
+        // ring and a short last column. Fresh scalar storage is the oracle.
+        for (width, n, dense) in [
+            (128, 8192, true),
+            (65, 515, false),
+            (64, 65, true),
+            (31, 33, false),
+            (128, 1, false),
+        ] {
+            let mut t = spec();
+            t.num_wires = width;
+            if dense {
+                t.forward_schedule
+                    .extend((13..width).map(|dst| Not { dst, a: 0 }));
+            }
+            let input = Inputs(n, AtomicUsize::new(0));
+            let s = Session::for_trace(&t, n as u64, PrivacyMode::ZkConstantTime);
+            let p = s.panel(0);
+            let (w, v) = trace::render(Isa::Scalar, &s, &p, &input);
+            for cone in [true, false, true] {
+                let (packed, virtuals) =
+                    trace::render_into(isa, &s, &p, &input, cone, &mut scratch);
+                assert_eq!(packed, &w[..]);
+                assert_eq!(virtuals, if cone { &v[..] } else { &[] });
+            }
+        }
+    }
+}

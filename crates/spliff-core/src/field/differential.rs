@@ -1,0 +1,128 @@
+use super::*;
+use alloc::vec::Vec;
+
+// Independent convolution in each slot, reducing every product.
+fn schoolbook(a: &[Ring60], b: &[Ring60]) -> Ring60 {
+    let mut out = [0; PM60_D];
+    for (x, y) in a.iter().zip(b) {
+        for (s, twist) in TWISTS.into_iter().enumerate() {
+            let k = s * 8;
+            for i in 0..8 {
+                for j in 0..8 {
+                    let p = mul60(x[k + i], y[k + j]);
+                    let t = &mut out[k + (i + j) % 8];
+                    *t = add60(*t, if i + j < 8 { p } else { mul60(twist, p) });
+                }
+            }
+        }
+    }
+    out
+}
+
+fn check(a: &[Ring60], b: &[Ring60]) {
+    let expected = schoolbook(a, b);
+    assert_eq!(inner_scalar(a, b), expected);
+    assert_eq!(inner60(a, b), expected);
+    let x: Vec<_> = a.iter().map(ntt16::forward).collect();
+    let y: Vec<_> = b.iter().map(ntt16::forward).collect();
+    assert_eq!(ntt16::dot(x.chunks(64).zip(y.chunks(64))), expected);
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    assert_eq!(neon::inner(a, b), expected);
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: explicitly exercise both kernels on IFMA hosts.
+    unsafe {
+        if x86::avx2() {
+            assert_eq!(x86::inner_avx2(a, b), expected);
+        }
+        if x86::ifma() {
+            assert_eq!(x86::inner_ifma(a, b), expected);
+        }
+    }
+}
+
+fn check_transform(x: Ring60) {
+    let mut y = x;
+    transform_ring60(&mut y, false);
+    for (i, twist) in TWISTS.into_iter().enumerate() {
+        for j in 0..8 {
+            let v = (0..8)
+                .rev()
+                .fold(0, |a, k| add60(mul60(a, twist), x[8 * k + j]));
+            assert_eq!(y[8 * i + j], v);
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    for (mut v, inverse) in [(x, false), (y, true)] {
+        let mut reference = v;
+        portable_stages(&mut reference, inverse);
+        // SAFETY: each function is guarded by its corresponding test.
+        unsafe {
+            if x86::avx2() {
+                let mut z = v;
+                x86::transform_avx2(&mut z, inverse);
+                assert_eq!(z, reference);
+            }
+            if x86::ifma() {
+                x86::transform_ifma(&mut v, inverse);
+                assert_eq!(v, reference);
+            }
+        }
+    }
+    transform_ring60(&mut y, true);
+    assert_eq!(y, x);
+}
+
+#[test]
+fn inner60_and_transforms_1000() {
+    let mut rng = blake3::Hasher::new_keyed(&[17; 32]).finalize_xof();
+    let mut ring = || {
+        let mut bytes = [0; PM60_D * 8];
+        rng.fill(&mut bytes);
+        core::array::from_fn(|i| u64::from_le_bytes(bytes.as_chunks::<8>().0[i]) % P60)
+    };
+    check(&[], &[]);
+    for i in 0..1000 {
+        let n = 1 + i % 97;
+        let a: Vec<_> = (0..n).map(|_| ring()).collect();
+        let b: Vec<_> = (0..n).map(|_| ring()).collect();
+        check(&a, &b);
+        let x = ring();
+        check_transform(x);
+    }
+    let max = [P60 - 1; PM60_D];
+    check_transform(max);
+    for n in [1, 31, 32, 33, 64, 96, 255, 256, 257, 384] {
+        let v = alloc::vec![max; n];
+        check(&v, &v);
+    }
+}
+
+#[test]
+fn e4_matches_schoolbook() {
+    let check = |a: E4, b: E4| {
+        let mut expected = E4::ZERO;
+        for i in 0..4 {
+            for j in 0..4 {
+                let p = mul60(a.0[i], b.0[j]);
+                let t = &mut expected.0[(i + j) % 4];
+                *t = add60(*t, if i + j < 4 { p } else { mul60(p, ZETA16) });
+            }
+        }
+        assert_eq!(a.mul(b), expected);
+    };
+    // Maximize every Karatsuba leaf, then isolate all twisted monomials.
+    let max = E4([P60 - 1; 4]);
+    check(max, max);
+    check(max, E4::ZERO);
+    let basis = |i| E4(core::array::from_fn(|j| u64::from(i == j)));
+    for i in 0..4 {
+        for j in 0..4 {
+            check(basis(i), basis(j));
+        }
+    }
+    let mut tr = crate::Transcript::cascade();
+    for _ in 0..1000 {
+        let (a, b) = E4::unpack_pair(tr.draw_slot8(b"e4"));
+        check(a, b);
+    }
+}

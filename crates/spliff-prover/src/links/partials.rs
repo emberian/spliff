@@ -1,0 +1,308 @@
+//! Four Russians contraction for the public link opening. Opening::visit
+//! already incorporates the high row challenges and the wire weights. Its
+//! consecutive entries need not be consecutive physical rows of W.
+use super::*;
+
+/// Only the first 2^n entries are live for n weights. The caller can
+/// reuse the table for a shorter final group without clearing it.
+pub(super) fn subset_sums(table: &mut [F; 256], weights: impl Iterator<Item = F>) {
+    table[0] = F::ZERO;
+    for (i, x) in weights.enumerate() {
+        let size = 1 << i;
+        let (lo, hi) = table.split_at_mut(size);
+        hi[0] = x;
+        for j in 1..size {
+            hi[j] = lo[j].add(x);
+        }
+    }
+}
+
+// Like the binary slot transform, this indexes by witness bytes. It
+// is not a constant-time primitive for the streaming CPU backend.
+#[inline]
+fn accumulate(
+    table: &mut [F; 256],
+    group: &[(usize, F)],
+    sums: &mut [F],
+    pack: impl Fn(usize) -> u8,
+) {
+    // For one-hot planes most bytes are zero or a single bit. A singleton
+    // is already a weight, so defer the table until two bits coincide.
+    let mut ready = false;
+    for (col, sum) in sums.iter_mut().enumerate() {
+        let byte = pack(col);
+        if byte == 0 {
+            continue;
+        }
+        if !ready {
+            if byte.is_power_of_two() {
+                *sum = sum.add(group[byte.trailing_zeros() as usize].1);
+                continue;
+            }
+            subset_sums(table, group.iter().map(|&(_, x)| x));
+            ready = true;
+        }
+        *sum = sum.add(table[byte as usize]);
+    }
+}
+
+// Eight binary bytes, first byte becomes bit zero.
+#[inline]
+fn pack8(bytes: [u8; 8]) -> u8 {
+    (u64::from_le_bytes(bytes).wrapping_mul(0x0102_0408_1020_4080) >> 56) as u8
+}
+
+pub(super) fn contract(columns: &[Vec<u8>], weights: &[(usize, F)]) -> Vec<F> {
+    contract_rows(
+        columns.len(),
+        weights,
+        |a, i| columns[a][i],
+        |a, i| pack8(columns[a][i..i + 8].try_into().unwrap()),
+    )
+}
+
+/// The standalone prover stores K consecutive rows of padded u64 words
+/// per panel. Factor the common high-row challenge out of each wire sum.
+/// No expansion of the witness or materialization of M field weights.
+pub(crate) fn packed(op: &protocol::Opening, l: &Layout, tables: &[Vec<u64>]) -> Vec<F> {
+    let mut sums = vec![F::ZERO; l.k];
+    for (t, ws) in op.weights.iter().enumerate() {
+        let weights: Vec<_> = ws
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|&(_, w)| w != F::ZERO)
+            .collect();
+        if weights.is_empty() {
+            continue;
+        }
+        let stride = ws.len().div_ceil(64);
+        let high = eq_table(&op.r[l.k.ilog2() as usize..protocol::row_log(l, t)]);
+        let panels = tables[t].par_chunks_exact(l.k * stride);
+        let term = panels
+            .enumerate()
+            .map(|(p, panel)| {
+                let mut part = contract_rows(
+                    l.k,
+                    &weights,
+                    |a, i| ((panel[a * stride + i / 64] >> (i % 64)) & 1) as u8,
+                    |a, i| {
+                        let word = a * stride + i / 64;
+                        let shift = i % 64;
+                        let mut byte = panel[word] >> shift;
+                        if shift > 56 {
+                            byte |= panel[word + 1] << (64 - shift);
+                        }
+                        byte as u8
+                    },
+                );
+                if high[p] != F::ONE {
+                    for v in &mut part {
+                        *v = v.mul(high[p]);
+                    }
+                }
+                part
+            })
+            .reduce_with(poly::plus)
+            .unwrap();
+        sums = poly::plus(sums, term);
+    }
+    sums
+}
+
+fn contract_rows(
+    k: usize,
+    weights: &[(usize, F)],
+    bit: impl Fn(usize, usize) -> u8 + Sync,
+    byte: impl Fn(usize, usize) -> u8 + Sync,
+) -> Vec<F> {
+    // The small matrix opening has just one column. A subset table
+    // would cost more than the entire direct sum in that case.
+    if k < 16 || weights.len() < 4 {
+        return (0..k)
+            .map(|a| {
+                weights.iter().fold(
+                    F::ZERO,
+                    |s, &(i, x)| if bit(a, i) != 0 { s.add(x) } else { s },
+                )
+            })
+            .collect();
+    }
+    // Split the *rows*. A worker builds each 16 KiB table just once
+    // for all K columns, then Rayon combines K-element partial sums.
+    let block = |rows: &[(usize, F)]| {
+        let mut sums = vec![F::ZERO; k];
+        let mut table = [F::ZERO; 256];
+        // K is at most 128. Use a smaller table when fewer columns
+        // share its construction cost.
+        let width = if k >= 128 { 8 } else { 4 };
+        for group in rows.chunks(width) {
+            if group.len() == 8 {
+                let ids: [usize; 8] = std::array::from_fn(|i| group[i].0);
+                let start = ids[0];
+                if ids == std::array::from_fn(|i| start + i) {
+                    accumulate(&mut table, group, &mut sums, |a| byte(a, start));
+                } else {
+                    accumulate(&mut table, group, &mut sums, |a| {
+                        pack8(ids.map(|i| bit(a, i)))
+                    });
+                }
+            } else {
+                accumulate(&mut table, group, &mut sums, |a| {
+                    group
+                        .iter()
+                        .rev()
+                        .fold(0, |v, &(i, _)| (v << 1) | bit(a, i))
+                });
+            }
+        }
+        sums
+    };
+    if weights.len() <= 256 {
+        block(weights)
+    } else {
+        weights
+            .par_chunks(256)
+            .map(block)
+            .reduce_with(poly::plus)
+            .unwrap()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packed_panels_match_the_verifier_opening() {
+        let s = SrelBundle {
+            name: "partial columns".into(),
+            tables: [329, 131]
+                .map(|num_wires| spliff_core::TableSpec {
+                    name: String::new(),
+                    num_wires,
+                    public_ties: 0,
+                    num_hints: 0,
+                    onehot_chunks: vec![],
+                    constraints: vec![],
+                    forward_schedule: vec![],
+                })
+                .to_vec(),
+            shout_roms: vec![],
+            twist_memories: vec![],
+            hotwire: None,
+        };
+        let l = Layout::new(&s, vec![257, 77], &[]).unwrap();
+        let mut tr = Transcript::new(&[17; 32], &[99; 32]);
+        let mut columns = vec![vec![0; l.m]; l.k];
+        let mut tables = vec![];
+        let mut op = protocol::Opening {
+            r: (0..l.row_bits).map(|_| tr.draw_slot8(b"row")).collect(),
+            weights: vec![],
+            z: vec![],
+        };
+        for (t, spec) in s.tables.iter().enumerate() {
+            let width = spec.num_wires as usize;
+            let stride = width.div_ceil(64);
+            let mut words = vec![0; l.n[t].next_multiple_of(l.k) * stride];
+            for u in 0..l.n[t] {
+                let start = l.offsets[t] + u / l.k * width;
+                for i in 0..width {
+                    let b = ((u * 73 + i * 59 + u * i) >> 4) & 1;
+                    columns[u % l.k][start + i] = b as u8;
+                    words[u * stride + i / 64] |= (b as u64) << (i % 64);
+                }
+            }
+            tables.push(words);
+            // Force windows crossing u64 boundaries and scattered groups.
+            op.weights.push(
+                (0..width)
+                    .map(|i| {
+                        if i < 4 || (t == 1 && i % 3 == 0) {
+                            F::ZERO
+                        } else {
+                            tr.draw_slot8(b"wire")
+                        }
+                    })
+                    .collect(),
+            );
+        }
+        let mut expected = vec![F::ZERO; l.k];
+        op.visit(&l, |i, x| {
+            for (sum, col) in expected.iter_mut().zip(&columns) {
+                if col[i] != 0 {
+                    *sum = sum.add(x);
+                }
+            }
+        });
+        assert_eq!(packed(&op, &l, &tables), expected);
+    }
+
+    #[test]
+    fn one_hot_bytes_across_reused_tables() {
+        let mut tr = Transcript::new(&[31; 32], &[17; 32]);
+        let weights: Vec<_> = (0..24).map(|i| (i, tr.draw_slot8(b"weights"))).collect();
+        let columns: Vec<_> = (0..128)
+            .map(|c| {
+                let mut col = vec![0; 24];
+                col[..8].fill(1);
+                col[8 + c % 8] = 1;
+                // Only the last column needs the third group's table.
+                if c == 127 {
+                    col[16] = 1;
+                    col[23] = 1;
+                }
+                col
+            })
+            .collect();
+        let first = weights[..8].iter().fold(F::ZERO, |s, &(_, x)| s.add(x));
+        let result = contract(&columns, &weights);
+        for c in 0..128 {
+            let mut expected = first.add(weights[8 + c % 8].1);
+            if c == 127 {
+                expected = expected.add(weights[16].1).add(weights[23].1);
+            }
+            assert_eq!(result[c], expected);
+        }
+    }
+
+    #[test]
+    fn partials_match_sparse_column_sums() {
+        let mut tr = Transcript::new(&[51; 32], &[27; 32]);
+        let weights: Vec<_> = (0..523)
+            .map(|i| {
+                let row = if i < 16 { i } else { (i * 59) % 547 };
+                (row, tr.draw_slot8(b"partial"))
+            })
+            .collect();
+        let columns: Vec<Vec<_>> = (0usize..128)
+            .map(|c| {
+                (0..547)
+                    .map(|i| {
+                        let byte = match i / 8 {
+                            0 => c,
+                            1 => c + 128,
+                            _ => (c + i / 8) * 115 + i * c,
+                        };
+                        ((byte >> (i % 8)) & 1) as u8
+                    })
+                    .collect()
+            })
+            .collect();
+        for k in [1, 8, 16, 64, 128] {
+            for n in [0, 1, 7, 8, 16, 17, 256, 257, 523] {
+                let got = contract(&columns[..k], &weights[..n]);
+                for (col, &sum) in columns[..k].iter().zip(&got) {
+                    let mut expected = F::ZERO;
+                    for &(i, w) in &weights[..n] {
+                        if col[i] == 1 {
+                            expected = expected.add(w);
+                        }
+                    }
+                    assert_eq!(sum, expected, "K={k}, entries={n}");
+                }
+                assert_eq!(got.len(), k);
+            }
+        }
+    }
+}

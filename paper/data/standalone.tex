@@ -1,0 +1,15 @@
+Qwen4 (1 row) & i9 / cpu (22) & Compact & 1 & 1 & 8.2 & 19.48 & 0.263 & 18.8\\
+Shielded (1 row) & i9 / cpu (22) & Compact & 1 & 1 & 10.0 & 19.49 & 0.737 & 18.7\\
+Adder-19 (19 tbl) & i9 / cpu (22) & ZeroAbort & 2 & 1 & 20.4 & 41.10 & 1.047 & 20.4\\
+RV64IM fib (34 cyc) & i9 / cpu (22) & Compact & 1 & 1 & 15.0 & 36.74 & 1.597 & 21.5\\
+16-of-24 deleg. & i9 / cpu (22) & Compact & 4 & 1 & 323.4 & 137.67 & 4.001 & 71.9\\
+ML-DSA-44 (1 sig) & i9 / vulkan (22) & ZeroAbort & 4 & 1 & 1,366.6 & 170.26 & 8.896 & 450.3\\
+leanXMSS (1 sig) & i9 / vulkan (22) & ZeroAbort & 4 & 1 & 1,644.7 & 156.63 & 11.981 & 412.8\\
+SHA-256 (16,384) & i9 / vulkan (22) & ZeroAbort & 4 & 1 & 16,992.6 & 164.60 & 11.227 & 3,232.7\\
+RV64IM mul50 (64K) & i9 / vulkan (22) & ZeroAbort & 4 & 1 & 54,163.7 & 199.66 & 19.872 & 15,482.5\\
+SHA-256 (65,536) & i9 / cpu+vulk (22) & ZeroAbort & 4 & 1 & 65,974.1 & 172.21 & 42.206 & ---\\
+SHA-256 (65,536) & Ryzen 9 / cpu (3) & ZeroAbort & 4 & 4 & 153,945.2 & 172.24 & 16.873 & ---\\
+\midrule
+Recursive (1 child.) & M2 Max / cpu (5) & Compact & 4 & 1 & 80,350.6 & 194.52 & 4,477.3 & ---\\
+Recursive (4 child.) & M2 Max / cpu (5) & Compact & 4 & 1 & 182,024.5 & 198.53 & 4,925.3 & ---\\
+Recursive (16 child.) & M2 Max / cpu (5) & Compact & 4 & 1 & 517,817.7 & 202.84 & 4,507.0 & ---\\

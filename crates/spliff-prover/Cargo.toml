@@ -1,0 +1,16 @@
+[package]
+name = "spliff-prover"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+spliff-core = { workspace = true, features = ["std"] }
+spliff-verify = { workspace = true, features = ["std"] }
+rayon = { workspace = true }
+blake3 = { workspace = true, features = ["std"] }
+getrandom = "0.3"
+
+[dev-dependencies]
+spliff-cpu = {workspace = true}
+spliff-apps = { workspace = true }

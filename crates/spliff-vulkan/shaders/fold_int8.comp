@@ -1,0 +1,35 @@
+#version 460
+#extension GL_EXT_integer_dot_product : require
+layout(local_size_x=128) in;
+layout(std430,binding=0) buffer Arena { uint a[]; };
+layout(push_constant) uniform Params {
+    uint w, columns, alpha, beta, z, wires, images, folded, weights, liveCols;
+} p;
+void main() {
+    uint row=gl_GlobalInvocationID.x;
+    if(row<p.wires) {
+        int sum=0;
+        for(uint c=0;c<p.columns/32;c++) {
+            uint bits=a[p.w+row*(p.columns/32)+c];
+            for(uint b=0;b<8;b++) {
+                uint packed=((bits&15)*0x00204081u)&0x01010101u;
+                sum+=dotPacked4x8EXT(int(packed),int(a[p.alpha+c*8+b]));
+                bits>>=4;
+            }
+        }
+        a[p.z+row]+=p.beta*uint(sum);
+    }
+    if(row<2560) {
+        uint prime=(row&1)==0?2013265921u:2130706433u;
+        uint sum=a[p.folded+row];
+        for(uint c=0;c<p.liveCols;c++) {
+            uint val=a[p.images+2560*c+row], off=p.weights+4*c+(row&1);
+            uint hi,lo;
+            umulExtended(val,a[off+2],hi,lo);
+            uint term=val*a[off]-hi*prime;
+            sum+=min(term,term-prime);
+            sum=min(sum,sum-prime);
+        }
+        a[p.folded+row]=sum;
+    }
+}

@@ -2,10 +2,9 @@ Original project code and documentation are licensed under the GNU Affero
 General Public License v3.0 or later (SPDX-License-Identifier: AGPL-3.0-or-later).
 See LICENSE for the full license text.
 
-The C, NEON and x86-64 assembly sources in third_party/blake3 are BLAKE3
-1.8.9 from the BLAKE3 team (https://github.com/BLAKE3-team/BLAKE3).
-They are redistributed under the CC0 1.0 option. See the unmodified
-third_party/blake3/LICENSE_CC0.
+The BLAKE3 license notice in third_party/blake3/LICENSE_CC0 (CC0 1.0) applies
+to BLAKE3 (https://github.com/BLAKE3-team/BLAKE3), consumed via the Rust
+`blake3` crate in the unified workspace.
 
 The Solana integration uses the trjitt interpreter under Apache-2.0.
 Its upstream notices are in apps/solana-slot/TRJITT_NOTICE. The interpreter
