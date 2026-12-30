@@ -1,5 +1,6 @@
 //! Pads stored as digits of a committed vector, and the sumcheck rounds
-//! sent under them.
+//! sent under them. No receipt format uses this module yet: folded
+//! receipts still send clear rounds and evaluations.
 //!
 //! Every vector of the folded format holds short digits. A value that
 //! hides a field element must be uniform over the field, so one digit
@@ -268,6 +269,75 @@ impl Masker {
     }
 }
 
+/// A sumcheck whose summand carries the public factor
+/// `eq(p, X) = (1 - p)(1 - X) + p X` in every variable and whose rounds are
+/// sent as the quadratic cofactor at 0 and 2, as the range lookup sends
+/// them. The claim may itself be hidden.
+///
+/// The verifier holds the claim as `public - shift`, with `shift` affine in
+/// pads. The pads `a, b` of a round add `a (X - p) + b X (X - 1)` to the
+/// cofactor. That leaves `(1 - p) q(0) + p q(1)` unchanged, so the cofactor
+/// at 1 follows from `public` as in the clear protocol, and the claim after
+/// the round is `public' - shift'` with
+/// `shift' = shift + a (x - p) + b x (x - 1)`. Both sent values are uniform
+/// given the earlier ones when `p != 0`. No message carries the claim and
+/// no equation is left over: the last claim is an affine form like the first.
+#[derive(Clone, Debug)]
+pub struct Cofactor {
+    pub public: E4,
+    pub shift: Aff,
+}
+
+impl Cofactor {
+    pub fn new(claim: &Aff) -> Self {
+        Self {
+            public: claim.c,
+            shift: Aff::default().sub(&Aff {
+                c: E4::ZERO,
+                terms: claim.terms.clone(),
+            }),
+        }
+    }
+
+    /// Consume the pair sent for a variable with equality point `p`, whose
+    /// inverse is `p_inv`, and the challenge `x` drawn after it. `a` and `b`
+    /// are the indices of the round's pads.
+    pub fn round(&mut self, p: E4, p_inv: E4, zero: E4, two: E4, x: E4, a: u32, b: u32) {
+        let one = self.public.sub(E4::ONE.sub(p).mul(zero)).mul(p_inv);
+        let second = two.sub(one).sub(one).add(zero).scale(P60.div_ceil(2));
+        self.public = zero.add(x.mul(one.sub(zero).add(x.sub(E4::ONE).mul(second))));
+        self.shift.terms.push((a, x.sub(p)));
+        self.shift.terms.push((b, quadratic(x)));
+    }
+
+    /// The hidden claim.
+    pub fn claim(&self) -> Aff {
+        Aff::public(self.public).sub(&self.shift)
+    }
+}
+
+/// The prover's side of [`Cofactor`]. `shift` starts as the prover's value
+/// of the public part of the claim minus the claim.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CofactorMasker {
+    pub shift: E4,
+}
+
+impl CofactorMasker {
+    pub fn send(&self, p: E4, zero: E4, two: E4, a: E4, b: E4) -> [E4; 2] {
+        [
+            zero.add(self.shift).sub(a.mul(p)),
+            two.add(self.shift)
+                .add(a.mul(E4::from_scalar(2).sub(p)))
+                .add(b.add(b)),
+        ]
+    }
+
+    pub fn bind(&mut self, p: E4, x: E4, a: E4, b: E4) {
+        self.shift = self.shift.add(a.mul(x.sub(p))).add(b.mul(quadratic(x)));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -482,6 +552,126 @@ mod tests {
             assert_eq!(wire2, wire);
             assert_eq!(value.eval(&pads2), Some(end2));
             assert_ne!(pads2, pads);
+        }
+    }
+
+    /// Cofactor of `eq(p, .) l w` in the first variable at 0 and 2, the
+    /// other variables summed with their equality weights.
+    fn cofactor_grid(l: &[E4], w: &[E4], rest: &[E4]) -> [E4; 2] {
+        let mut out = [E4::ZERO; 2];
+        for (i, (a, b)) in l.chunks_exact(2).zip(w.chunks_exact(2)).enumerate() {
+            let weight = eq_index(rest, i);
+            out[0] = out[0].add(weight.mul(a[0]).mul(b[0]));
+            let at = |v: &[E4]| v[1].add(v[1]).sub(v[0]);
+            out[1] = out[1].add(weight.mul(at(a)).mul(at(b)));
+        }
+        out
+    }
+
+    /// Messages, true cofactors, and `l(r) w(r)`. `start` is the prover's
+    /// value of the first shift.
+    fn prove_cofactor(
+        mut l: Vec<E4>,
+        mut w: Vec<E4>,
+        point: &[E4],
+        start: E4,
+        pads: &[E4],
+        challenges: &[E4],
+    ) -> (Vec<[E4; 2]>, Vec<[E4; 2]>, E4) {
+        let mut masker = CofactorMasker { shift: start };
+        let (mut wire, mut clear) = (Vec::new(), Vec::new());
+        for (i, &x) in challenges.iter().enumerate() {
+            let [zero, two] = cofactor_grid(&l, &w, &point[i + 1..]);
+            clear.push([zero, two]);
+            let (a, b) = (pads[2 * i], pads[2 * i + 1]);
+            wire.push(masker.send(point[i], zero, two, a, b));
+            masker.bind(point[i], x, a, b);
+            fold(&mut l, x);
+            fold(&mut w, x);
+        }
+        (wire, clear, l[0].mul(w[0]))
+    }
+
+    fn verify_cofactor(claim: &Aff, point: &[E4], wire: &[[E4; 2]], challenges: &[E4]) -> Aff {
+        let mut state = Cofactor::new(claim);
+        for (i, (m, &x)) in wire.iter().zip(challenges).enumerate() {
+            let p = point[i];
+            let k = 2 * i as u32;
+            state.round(p, p.inv().unwrap(), m[0], m[1], x, k, k + 1);
+        }
+        state.claim()
+    }
+
+    #[test]
+    fn cofactor_rounds_carry_a_hidden_claim_to_a_hidden_end_value() {
+        let mut tr = Transcript::new(&[31; 32], &[32; 32]);
+        for n in 1..=6usize {
+            let draw = |tr: &mut Transcript, k: usize| -> Vec<E4> {
+                (0..k).map(|_| tr.draw_e4(b"v")).collect()
+            };
+            let l = draw(&mut tr, 1 << n);
+            let w = draw(&mut tr, 1 << n);
+            let point = draw(&mut tr, n);
+            let sum = |w: &[E4]| {
+                (0..1usize << n).fold(E4::ZERO, |s, i| {
+                    s.add(eq_index(&point, i).mul(l[i]).mul(w[i]))
+                })
+            };
+            let total = sum(&w);
+            let challenges = draw(&mut tr, n);
+            // Pads 0..2n mask the rounds. The last pad hides the claim:
+            // the verifier knows it only as `sent - kappa * pad`.
+            let mut pads = draw(&mut tr, 2 * n + 1);
+            let hide = 2 * n;
+            let kappa = tr.draw_e4(b"kappa");
+            let claim = Aff::public(total.add(kappa.mul(pads[hide])))
+                .sub(&Aff::pad(hide as u32, kappa));
+            assert_eq!(claim.eval(&pads), Some(total));
+            let start = claim.c.sub(total);
+
+            let (wire, clear, end) = prove_cofactor(l.clone(), w.clone(), &point, start, &pads, &challenges);
+            let value = verify_cofactor(&claim, &point, &wire, &challenges);
+            assert_eq!(value.eval(&pads), Some(end));
+            for (i, (m, c)) in wire.iter().zip(&clear).enumerate() {
+                assert!(m[0] != c[0] && m[1] != c[1], "round {i}");
+                for side in 0..2 {
+                    let mut bad = wire.clone();
+                    bad[i][side] = bad[i][side].add(E4::ONE);
+                    let got = verify_cofactor(&claim, &point, &bad, &challenges);
+                    assert_ne!(got.eval(&pads), Some(end), "round {i}");
+                }
+            }
+            // A claim that is off by one ends in a false equation.
+            let off = claim.clone().add_public(E4::ONE);
+            assert_ne!(verify_cofactor(&off, &point, &wire, &challenges).eval(&pads), Some(end));
+
+            // Another summand, with another sum, has pads under which the
+            // verifier sees the same claim constant and the same wire.
+            let w2 = draw(&mut tr, 1 << n);
+            let total2 = sum(&w2);
+            assert_ne!(total2, total);
+            pads[hide] = claim.c.sub(total2).mul(kappa.inv().unwrap());
+            assert_eq!(claim.eval(&pads), Some(total2));
+            let start2 = claim.c.sub(total2);
+            let (_, clear2, end2) = prove_cofactor(l.clone(), w2.clone(), &point, start2, &pads, &challenges);
+            let mut masker = CofactorMasker { shift: start2 };
+            for (i, &x) in challenges.iter().enumerate() {
+                let p = point[i];
+                // zero + shift - a p = m0, two + shift + a (2 - p) + 2 b = m2.
+                let a = clear2[i][0].add(masker.shift).sub(wire[i][0]).mul(p.inv().unwrap());
+                let b = wire[i][1]
+                    .sub(clear2[i][1])
+                    .sub(masker.shift)
+                    .sub(a.mul(E4::from_scalar(2).sub(p)))
+                    .scale(P60.div_ceil(2));
+                assert_eq!(masker.send(p, clear2[i][0], clear2[i][1], a, b), wire[i]);
+                masker.bind(p, x, a, b);
+                pads[2 * i] = a;
+                pads[2 * i + 1] = b;
+            }
+            let (wire2, _, _) = prove_cofactor(l.clone(), w2, &point, start2, &pads, &challenges);
+            assert_eq!(wire2, wire);
+            assert_eq!(value.eval(&pads), Some(end2));
         }
     }
 }
