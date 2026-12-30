@@ -150,8 +150,10 @@ cargo test --release -p spliff-apps --lib -- --ignored tree_batches full_batch m
   Use `spliff rv64im rollup-chain --blocks 3 --statement chain.pub --out chain.receipt`
   and `spliff rv64im verify-rollup 3 chain.pub chain.receipt`.
   Fibonacci fuses each five-instruction loop into a checked addition
-  and register links. The four other trace benchmarks exercise register,
-  memory and byte lookup machinery with host-computed instruction results.
+  and register links. The general retirement relation checks both source
+  reads, arithmetic, control flow, memory accesses and destination writes.
+  The public prefix binds the image digest, PC, registers and 32 output bytes.
+  Its verification key fixes the instruction routing for the requested prefix.
 * Solana reads `blocks/shreds-*.bin`, the epoch footer and the SBNK journal.
   Each public FEC signature and root is checked against the scheduled
   epoch-1117 identity. The relation links SHA-256 Merkle paths to the

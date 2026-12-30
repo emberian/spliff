@@ -96,42 +96,68 @@ binds the public registers, PC, image and output words. At 2²⁴
 retirements the loop costs 240 wires per five instructions, plus a
 single 2,626-wire exit row.
 
-For the other retirement traces, let t be the clock width and p the
-program index width. All widths below include the two constants.
-These traces exercise links and lookups. Their proofs leave the full
-ISA arithmetic and final output semantics to the host.
+### General retirement proofs
 
-| Row | Committed wires |
+The verification key fixes the image, instruction count and routing to
+instruction kernels, including the subword lane of each RAM access.
+It therefore reveals the operation schedule. Use the key for the intended
+guest and prefix. The output of `--srel` must come from a trusted build.
+
+The first 328 statement bytes are dense public inputs. The application
+trailer follows them. Integers are little-endian.
+
+| Byte range | Value |
 | --- | --- |
-| Retire | 2 + 4p + twice the register index width + 64 + 2t |
-| SHA-256 RAM | 2 + 38 address + 64 delta + t |
-| Pointer-chase RAM | 2 + 28 address + 64 delta + t |
-| Byte operation | 2 + 32 lookup + ceil(t/8) |
-| Multiply or divide | 2 + 64 complementary result + t |
+| 0–31 | BLAKE3 of the guest image |
+| 32–39 | PC after the last retirement |
+| 40–295 | x0 through x31, eight bytes each |
+| 296–327 | RAM at 0x300000 through 0x30001f |
 
-Only the retiring row uses Hotwire's one-hot clock. Auxiliary rows
-preserve the binary cycle ID, distributed across each group of eight
-byte rows. SHA-256 accesses words below 4 MiB. Pointer-chase addresses
-encode a 13-bit node and one lane. The producer checks the inverse of
-each address mapping before narrowing it.
+Hotwire joins successive PCs from the entry point to the public exit PC.
+A constant-address Twist counter ties the clock to physical order.
+The program ROM supplies a legal opcode tag, register indices and the
+32-bit immediate, which the kernel sign extends. Each instruction reads
+both operands before updating its destination. Register zero discards
+writes. The two 32-bit Twist lanes of each register and RAM cell accumulate
+exact differences. Final reads expose the registers and output words.
+
+The ordinary RAM map covers 4 MiB and starts with the image data.
+Pointer chase uses a separate map with a 13-bit node and two word lanes.
+Its address equation reconstructs the full sparse address. Both the
+image and the output window are disjoint from that map, so the output
+words stay zero. Loads and stores require natural alignment.
+
+Each group of eight byte rows shares a striped binary cycle number.
+Two Shout columns pack the logic results, shifts and spill bits. Shift
+kernels combine adjacent bytes and apply the whole-byte portion of the
+count. The shared multiplier aggregates 4,096 single-bit products into
+four 32-bit weighted equations with three six-bit carries. Division checks
+the product on magnitudes, a non-overflowing remainder addition and a
+strict remainder bound for a nonzero divisor. The sign and zero cases
+are applied before word-result sign extension.
+
+### Width measurements
 
 The following comparison counts active rows times table width across
 all tables, divided by the number of retired instructions. It includes
-the Fibonacci exit row. The original columns come from the unmodified
-v0.3 frontend at the same trace lengths.
+the Fibonacci exit row. The first two columns of measurements show the
+original and compact layouts. The last column uses the checked
+relation, including register accesses, instruction kernels and the
+public exit. Fibonacci and rollup retain their specialized layouts.
 
-| Guest | Retirements | Original bits/instruction | Updated bits/instruction |
-| --- | ---: | ---: | ---: |
-| Fibonacci | 8,192 | 126.00 | 43.91 |
-| SHA-256 | 8,192 | 439.30 | 312.89 |
-| Multiply chain 50 | 8,192 | 293.97 | 231.46 |
-| Multiply chain 88 | 8,192 | 232.26 | 205.06 |
-| RAM pointer chase | 131,072 | 329.49 | 231.75 |
-| State rollup, 1,024 blocks | 15,138,816 | — | 14.30 |
+| Guest | Retirements | Original bits/instruction | Compact bits/instruction | Checked bits/instruction |
+| --- | ---: | ---: | ---: | ---: |
+| Fibonacci | 8,192 | 126.00 | 43.91 | 43.91 |
+| SHA-256 | 8,192 | 439.30 | 312.89 | 2,483.58 |
+| Multiply chain 50 | 8,192 | 293.97 | 231.46 | 4,241.94 |
+| Multiply chain 88 | 8,192 | 232.26 | 205.06 | 5,678.80 |
+| RAM pointer chase | 131,072 | 329.49 | 231.75 | 2,091.43 |
+| State rollup, 1,024 blocks | 15,138,816 | — | 14.30 | 14.30 |
 
 On Linux run `python3 -B benchmarks/e2e/rv64im_v03.py target/release/spliff --verify-cpu 24`
 from the repository root. Omit the CPU option to use the middle of the allowed affinity list. The [CSV](../../../benchmarks/e2e/rv64im_v03.csv)
-reports logical wires over active rows, excluding layout padding.
+records earlier runs using the compact layout. Regenerate it before
+comparing proof times with the checked instruction kernels.
 Effective MHz includes guest preparation and proving. Peak RSS covers
 the entire proving process in KiB. Standalone verification reports the
 median of three fresh processes pinned to one CPU, both for the prepared
