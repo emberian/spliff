@@ -100,6 +100,31 @@ pub trait FusedTableEngine: Send + Sync {
         Err(ProveError::Unsupported)
     }
 
+    /// B4 needs the stacked binary images before J. A PM60-only resident
+    /// session cannot supply them, even when the two layouts have equal K.
+    fn resident_b4_fold<'a>(
+        &'a self,
+        _s: &'a SrelBundle,
+        _layout: &'a stage1::FoldedLayout,
+        _streams: &[&dyn TableInputStream],
+        _statement: &[u8],
+        _privacy: PrivacyMode,
+    ) -> Result<Box<dyn stage1::ResidentFold + 'a>, ProveError> {
+        Err(ProveError::Unsupported)
+    }
+
+    /// Optional B4 digit lookup. Positions in the counts interval are
+    /// public table entries with negated multiplicities as numerators.
+    fn b4_range_tree(
+        &self,
+        _digits: &[i16],
+        _start: usize,
+        _counts: &[i64],
+        _pole: spliff_core::E4,
+    ) -> Result<Box<dyn stage1::RangeTree + '_>, ProveError> {
+        Err(ProveError::Unsupported)
+    }
+
     /// Optional resident standalone backend. Unsupported shapes use the
     /// host implementation. Errors after accepting a proof are propagated.
     fn resident_fold<'a>(

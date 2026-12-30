@@ -66,9 +66,10 @@ const TREE: usize = 65536;
 const PARENT_THREADS: u32 = 128;
 const SERIAL_WORDS: usize = 256 + 4 + MAX_K * (CM_WORDS + MAX_K + PROJECTIONS);
 
-// One bounded transform stripe, independent of the K and table width.
-// 128 columns at 256 rings, or 16 columns at the 2048-ring limit.
-const STRIPE_BYTES: usize = 64 << 20;
+// A stacked B4 column spans at most 32 rows of 32768 bits. Even the
+// widest IMMA stripe must hold 16 columns of both prime transforms.
+const KEY_BITS: usize = 32 * 32768;
+const STRIPE_BYTES: usize = 16 * KEY_BITS / 256 * 512 * 4;
 struct Imma {
     ntt: Function,
     gemm: Function,
@@ -135,11 +136,16 @@ macro_rules! launch {
     ($s:expr, $f:ident, $($tail:tt)*) => { launch!($s, $s.$f, $($tail)*) };
     ($s:expr, @$f:ident, $($tail:tt)*) => { launch!($s, { $f }, $($tail)*) };
     ($s:expr, $f:expr, $grid:expr, $threads:expr, $($arg:expr),+ $(,)?) => {{
-        let mut args = [$(std::ptr::from_ref(&$arg).cast_mut().cast()),+];
-        unsafe { $s.d.launch($f,$s.compute,$grid,$threads,&mut args) }?
+        // Keep computed parameters alive until the driver copies them.
+        unsafe {
+            $s.d.launch($f, $s.compute, $grid, $threads,
+                &mut [$(std::ptr::from_ref(&$arg).cast_mut().cast()),+])
+        }?
     }}
 }
 
+#[path = "range.rs"]
+pub(crate) mod range;
 #[path = "resident.rs"]
 pub(crate) mod resident;
 
@@ -186,7 +192,7 @@ impl Session {
                 } else {
                     KEY_WORDS
                 }) * 4
-                    * (MAX_WIDTH / CAP),
+                    * (KEY_BITS / CAP),
             )?,
             imma,
             key_blocks: 0,
@@ -194,9 +200,9 @@ impl Session {
             program: d.alloc(PLAN_WORDS * 4)?,
             projection: d.alloc(PROJECTIONS * 2 * MAX_WIDTH / 8)?,
             ring: d.alloc(RING_BYTES)?,
-            live: d.alloc(MAX_WIDTH / 256 / 8)?,
+            live: d.alloc(KEY_BITS / 256 / 8)?,
             gram: d.alloc(MAX_K * (MAX_K + 1) * 2)?,
-            bin: d.alloc((PROJECTIONS * MAX_K * 4).max(128 * spliff_prover::stage1::BIN1_R * 8))?,
+            bin: d.alloc(MAX_K * spliff_prover::stage1::BIN1_R * 8)?,
             tile: d.alloc(TREE * 32)?,
             cm: d.alloc(CM_WORDS * 4)?,
             z: d.alloc(MAX_WIDTH * 4)?,
@@ -223,7 +229,7 @@ impl Session {
 
     pub fn load_key(&mut self, key: &[B4Ring], roots: [u32; 2]) -> Result<()> {
         let _ctx = self.d.bind()?;
-        if key.len() != B4_RANK * 256 || self.key_blocks >= MAX_WIDTH / CAP {
+        if key.len() != B4_RANK * 256 || self.key_blocks >= KEY_BITS / CAP {
             return Err("expected a full B4 block key".into());
         }
         let key_words = if self.imma.is_some() {
@@ -320,7 +326,12 @@ impl Session {
             self.d
                 .clear(self.compute, self.hot.as_ref().unwrap().invalid, 4)?;
         }
-        let blocks = (p.words as usize * 32).div_ceil(CAP);
+        self.ensure_key(p.words as usize * 32)?;
+        self.initialize_panel(p, j, seed)
+    }
+
+    fn ensure_key(&mut self, bits: usize) -> Result<()> {
+        let blocks = bits.div_ceil(CAP);
         if blocks > self.key_blocks {
             let key_words = if self.imma.is_some() {
                 IMMA_KEY_WORDS
@@ -333,6 +344,10 @@ impl Session {
                 self.times.upload_bytes += 4 * (key_words + TWIDDLE_WORDS) as u64;
             }
         }
+        Ok(())
+    }
+
+    fn initialize_panel(&mut self, p: &Plan, j: &[u32], seed: &[u8; 32]) -> Result<()> {
         self.d.clear(self.compute, self.cm, CM_WORDS * 4)?;
         self.d.clear(self.compute, self.z, p.words as usize * 128)?;
         let h = self.queues[0].host;
@@ -628,7 +643,6 @@ impl Session {
         partial: DevicePtr,
     ) -> Result<()> {
         let rings = p.words / 8;
-        let split = partial != 0;
         let meta = self.program + u64::from(p.hot_offset) * 4;
         let dense = if p.hot_count != 0 {
             let hot = self.hot.as_ref().unwrap();
@@ -651,6 +665,18 @@ impl Session {
         } else {
             w
         };
+        self.commit_dense(dense, rings, cols, commitments, partial)
+    }
+
+    fn commit_dense(
+        &self,
+        dense: DevicePtr,
+        rings: u32,
+        cols: u32,
+        commitments: DevicePtr,
+        partial: DevicePtr,
+    ) -> Result<()> {
+        let split = partial != 0;
         if let Some(imma) = &self.imma {
             let groups = rings.div_ceil(32);
             let stripe = (STRIPE_BYTES as u32 / (groups * 32 * 512 * 4)) & !15;

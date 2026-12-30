@@ -1960,8 +1960,12 @@ pub(crate) fn prove_with_width(
             last = now;
         }
     };
-    let mut resident = match engine.filter(|_| !use_b4) {
-        Some(eng) => match eng.resident_fold(s, &fl, streams, statement, privacy) {
+    let mut resident = match engine {
+        Some(eng) => match if use_b4 {
+            eng.resident_b4_fold(s, &fl, streams, statement, privacy)
+        } else {
+            eng.resident_fold(s, &fl, streams, statement, privacy)
+        } {
             Ok(state) => Some(state),
             Err(ProveError::Unsupported) => None,
             Err(err) => return Err(err),
@@ -2053,13 +2057,16 @@ pub(crate) fn prove_with_width(
     // 1. Stage-1 `X_C` committed under `U_C` BEFORE `J`!
     let pcs_key = vk.pcs_key();
     let (images, columns_b4) = if let Some(shape) = &b4 {
-        let cm = b4_folded::Columns::compute(
-            engine.ok_or(ProveError::Unsupported)?,
-            privacy,
-            &fl,
-            shape,
-            &pw.tables[0],
-        )?;
+        let cm = match &mut resident {
+            Some(state) => b4_folded::Columns::from_images(state.b4_images()?, shape, &fl)?,
+            None => b4_folded::Columns::compute(
+                engine.ok_or(ProveError::Unsupported)?,
+                privacy,
+                &fl,
+                shape,
+                &pw.tables[0],
+            )?,
+        };
         (Vec::new(), Some(cm))
     } else {
         let key: Vec<Ring60> = (0..S1_RANK * S1_BLOCK)
@@ -2280,7 +2287,14 @@ pub(crate) fn prove_with_width(
     mark("commit_w0");
     let lookup = match &b4 {
         Some(shape) => {
-            let check = b4_folded::lookup(shape, &fl, &get_w0, &mut tr, &mut sink)?;
+            let check = b4_folded::lookup(
+                engine.ok_or(ProveError::Unsupported)?,
+                shape,
+                &fl,
+                &get_w0,
+                &mut tr,
+                &mut sink,
+            )?;
             mark("b4_range");
             Some(check)
         }

@@ -459,6 +459,39 @@ impl FusedTableEngine for CompositeEngine {
     fn name(&self) -> &'static str {
         "spliff-composite"
     }
+
+    fn packed_b4(
+        &self,
+        layout: &spliff_prover::stage1::FoldedLayout,
+        words: &[u64],
+        privacy: PrivacyMode,
+    ) -> Result<Vec<u32>, ProveError> {
+        // Keep the complete key prefix on one device. The packed trace
+        // above the commitment is already partitioned by worker rate.
+        let (engine, _) = self
+            .shares(1)
+            .into_iter()
+            .next()
+            .ok_or(ProveError::Unsupported)?;
+        engine.packed_b4(layout, words, privacy)
+    }
+
+    fn b4_range_tree(
+        &self,
+        digits: &[i16],
+        start: usize,
+        counts: &[i64],
+        pole: spliff_core::E4,
+    ) -> Result<Box<dyn spliff_prover::stage1::RangeTree + '_>, ProveError> {
+        // One device owns the tree across all Fiat-Shamir rounds.
+        let (engine, _) = self
+            .shares(1)
+            .into_iter()
+            .next()
+            .ok_or(ProveError::Unsupported)?;
+        engine.b4_range_tree(digits, start, counts, pole)
+    }
+
     fn trace_table(
         &self,
         spec: &TableSpec,

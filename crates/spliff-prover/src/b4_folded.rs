@@ -105,6 +105,17 @@ impl Columns {
                 .enumerate()
                 .try_for_each(fill)?;
         }
+        Self::from_images(images, shape, fl)
+    }
+
+    pub(crate) fn from_images(
+        mut images: Vec<u32>,
+        shape: &Shape,
+        fl: &FoldedLayout,
+    ) -> Result<Self, ProveError> {
+        if images.len() != shape.groups * fl.k * IMAGE {
+            return Err(ProveError::Layout);
+        }
         images.par_chunks_exact_mut(2 * B4_N).try_for_each(|r| {
             let mut a = B4Ring {
                 p1: r[..B4_N].try_into().unwrap(),
@@ -326,12 +337,16 @@ fn product([[x, a], [y, b]]: Pair, m: E4) -> E4 {
     x.mul(b).add(a.mul(y.add(m.mul(b))))
 }
 
+enum Round<'a> {
+    Host(&'a (dyn Fn(usize) -> Pair + Sync)),
+    Device(&'a mut dyn crate::stage1::RangeTree),
+}
+
 // For each layer prove sum eq(point,i) * (N(i) + mix * D(i)), then
 // interpolate the two child claims along their low bit. The equality
 // polynomial factors out of each round's quadratic before interpolation.
 fn lookup_round(
-    n: usize,
-    read: impl Fn(usize) -> Pair + Sync,
+    source: Round<'_>,
     point: &[E4],
     m: E4,
     claim: &mut E4,
@@ -340,25 +355,29 @@ fn lookup_round(
     sink: &mut E4Sink,
 ) -> Result<E4, ProveError> {
     let (&first, rest) = point.split_first().ok_or(ProveError::Layout)?;
-    let (lo, hi) = rest.split_at(rest.len().min(10));
+    let (lo, hi) = rest.split_at(rest.len().div_ceil(2));
     let low = eq_e4(lo);
     let high = eq_e4(hi);
-    let len = n / 2;
+    let len = low.len() * high.len();
     // A quadratic is fixed by its leading term, one endpoint and
     // the previous claim. Swap endpoints when the weight of 1 is zero.
     // The leading term is invariant under that swap.
     let swap = usize::from(first == E4::ZERO);
-    let [endpoint, leading] = (0..len)
-        .into_par_iter()
-        .map(|i| {
-            let a = read(2 * i + swap);
-            let b = read(2 * i + 1 - swap);
-            let w = low[i % low.len()].mul(high[i / low.len()]);
-            let diff = core::array::from_fn(|k| core::array::from_fn(|l| b[k][l].sub(a[k][l])));
-            [product(a, m).mul(w), product(diff, m).mul(w)]
-        })
-        .reduce(|| [E4::ZERO; 2], |a, b| [a[0].add(b[0]), a[1].add(b[1])])
-        .map(|x| x.mul(*eq));
+    let [endpoint, leading] = match source {
+        Round::Device(tree) => tree.quadratic(&low, &high, m, swap != 0)?,
+        Round::Host(read) => (0..len)
+            .into_par_iter()
+            .with_min_len(256)
+            .map(|i| {
+                let a = read(2 * i + swap);
+                let b = read(2 * i + 1 - swap);
+                let w = low[i % low.len()].mul(high[i / low.len()]);
+                let diff = core::array::from_fn(|k| core::array::from_fn(|l| b[k][l].sub(a[k][l])));
+                [product(a, m).mul(w), product(diff, m).mul(w)]
+            })
+            .reduce(|| [E4::ZERO; 2], |a, b| [a[0].add(b[0]), a[1].add(b[1])]),
+    }
+    .map(|x| x.mul(*eq));
     let e0 = E4::ONE.sub(first);
     let (a, b) = if swap == 1 {
         (*claim, endpoint)
@@ -423,6 +442,7 @@ fn lookup_node(
 }
 
 pub(crate) fn lookup(
+    engine: &dyn FusedTableEngine,
     shape: &Shape,
     fl: &FoldedLayout,
     get: &crate::pcs::RingReader<'_>,
@@ -515,11 +535,23 @@ pub(crate) fn lookup(
         }
         acc
     };
-    let mut levels = vec![(0..1usize << top)
-        .into_par_iter()
-        .map(|i| read(top, i, &[E4::ONE]))
-        .collect::<Vec<Pair>>()];
-    while levels.last().unwrap().len() > 1 {
+    let mut device = match engine.b4_range_tree(&data, start, &counts, challenge) {
+        Ok(tree) => Some(tree),
+        Err(ProveError::Unsupported) => None,
+        Err(e) => return Err(e),
+    };
+    if std::env::var_os("SPLIFF_FOLDED_TIMINGS").is_some() {
+        eprintln!("folded range_device={} digits={}", device.is_some(), data.len());
+    }
+    let mut levels = if device.is_some() {
+        Vec::new()
+    } else {
+        vec![(0..1usize << top)
+            .into_par_iter()
+            .map(|i| read(top, i, &[E4::ONE]))
+            .collect::<Vec<Pair>>()]
+    };
+    while levels.last().is_some_and(|v| v.len() > 1) {
         let next = levels
             .last()
             .unwrap()
@@ -540,14 +572,34 @@ pub(crate) fn lookup(
         let mut claim = protocol::mix(val, m);
         let mut next = Vec::with_capacity(depth + 1);
         let mut n = 1 << depth;
-        let mut current = if let Some(level) = levels.pop() {
+        let mut current = if let Some(tree) = &mut device {
+            tree.layer(depth)?;
+            while n > 512 {
+                let x = lookup_round(
+                    Round::Device(&mut **tree),
+                    &point[next.len()..],
+                    m,
+                    &mut claim,
+                    &mut eq,
+                    tr,
+                    sink,
+                )?;
+                tree.bind(x)?;
+                next.push(x);
+                n /= 2;
+            }
+            let tail = tree.pairs()?;
+            if tail.len() != n {
+                return Err(ProveError::Layout);
+            }
+            tail
+        } else if let Some(level) = levels.pop() {
             level
         } else {
             let mut at = vec![E4::ONE];
             while n > 1 << FRONTIER {
                 let x = lookup_round(
-                    n,
-                    |i| read(depth, i, &at),
+                    Round::Host(&|i| read(depth, i, &at)),
                     &point[next.len()..],
                     m,
                     &mut claim,
@@ -567,8 +619,7 @@ pub(crate) fn lookup(
         let mut tmp = Vec::new();
         while n > 1 {
             let x = lookup_round(
-                n,
-                |i| current[i],
+                Round::Host(&|i| current[i]),
                 &point[next.len()..],
                 m,
                 &mut claim,
@@ -579,6 +630,7 @@ pub(crate) fn lookup(
             next.push(x);
             current
                 .par_chunks_exact(2)
+                .with_min_len(256)
                 .map(|a| fold(a[0], a[1], x))
                 .collect_into_vec(&mut tmp);
             std::mem::swap(&mut current, &mut tmp);

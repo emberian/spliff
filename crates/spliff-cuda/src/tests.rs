@@ -452,12 +452,64 @@ fn composite_range_parity() {
     }
 }
 
+#[cfg(feature = "spliff-apps")]
+#[test]
+#[ignore = "requires sm_86 CUDA and freshly compiled PTX"]
+fn standalone_b4_parity() {
+    use spliff_apps::hashes::{batch, Hash};
+    use spliff_core::{SpliffProof, TerminalProfile};
+    use spliff_verify::VerifierKey;
+    // Nine panels exercise nonzero row padding, seven absent panels,
+    // 256-bit per-row alignment and the full 1024 x 1024 projection.
+    let w = batch(Hash::Sha256, 8193, false).unwrap();
+    let vk = VerifierKey::from_srel(w.srel.clone());
+    let run = |engine: &dyn FusedTableEngine| {
+        let receipt = spliff_prover::prove_b4_standalone_with_engine(
+            engine,
+            &vk,
+            &w.statement,
+            &w.streams(),
+            PrivacyMode::ZkConstantTime,
+            TerminalProfile::ZeroAbortZk,
+        )
+        .unwrap();
+        assert!(vk.verify(&w.statement, &receipt));
+        let proof = SpliffProof::from_bytes(&receipt).unwrap();
+        assert!(!proof.needs_replay());
+        proof
+    };
+    let gpu = CudaAmpereEngine::try_new().unwrap();
+    let actual = run(&gpu);
+    let expected = run(&spliff_cpu::CpuEngine::new());
+    assert_eq!(actual.tables, expected.tables);
+    assert_eq!(actual.sumcheck_rounds, expected.sumcheck_rounds);
+    assert_eq!(actual.columns, expected.columns);
+    // A resident session returns both 64-bit Y and all the B4 images.
+    let bytes = 1024 * (1024 * 8 + spliff_core::b4::IMAGE * 4);
+    assert!(gpu.last_times().download_bytes >= bytes as u64);
+    let (l, shape) = spliff_verify::b4_folded::layout(&vk.srel, 8193, &w.statement).unwrap();
+    let fl = spliff_prover::stage1::FoldedLayout::for_schedule(&vk.srel, &l, true, Some(&shape))
+        .unwrap();
+    let mut state = gpu
+        .resident_b4_fold(
+            &vk.srel,
+            &fl,
+            &w.streams(),
+            &w.statement,
+            PrivacyMode::ZkConstantTime,
+        )
+        .unwrap();
+    // The active bit sums to 130048 on every full panel. Narrowing
+    // without checking first would silently turn it into -1024.
+    assert!(state.fold(&vec![[127; 18]; fl.k]).is_err());
+}
+
 #[test]
 fn unsigned_imma_diagonals() {
     // Independent of the driver. The accumulation bound includes the
     // widest shared layout and byte values above the signed i8 limit.
-    let rings = plan::MAX_WIDTH / 256;
-    assert!(4 * rings * 255 * 255 < (1 << 29));
+    let rings = 32 * 32768 / 256;
+    assert!(4 * rings * 255 * 255 < (1 << 30));
     for p in spliff_core::b4::PRIMES.map(u64::from) {
         for len in [1, 31, 32, 33, 238, 256, 257, rings] {
             let mut d = [0u32; 7];
@@ -661,10 +713,9 @@ fn resident_parity() {
     assert_eq!(cpu.sumcheck_rounds, gpu.sumcheck_rounds);
     let times = engine.last_times();
     // The layout may group several narrow panels per C image.
-    let expected = 4
-        + 128 * spliff_prover::stage1::BIN1_R as u64 * 8
-        + 128 * 129 * 2
-        + (32773 + 2 * 65) * 36;
+    // Trace validity and checked narrowing of the fold each return one flag.
+    let expected =
+        8 + 128 * spliff_prover::stage1::BIN1_R as u64 * 8 + 128 * 129 * 2 + (32773 + 2 * 65) * 36;
     // Only large trees use 2048-ring stripes. Also count their first
     // level output, 128 frequency values per rank per live block.
     let layout =
@@ -698,4 +749,85 @@ fn resident_parity() {
     let gpu = run(&linked, Some(&engine));
     assert_eq!(cpu.sumcheck_rounds, gpu.sumcheck_rounds);
     assert_eq!(engine.last_times().download_bytes, expected + 2 * 128 * 8);
+}
+
+#[test]
+#[ignore = "requires sm_86 CUDA and freshly compiled PTX"]
+fn range_tree_parity() {
+    use spliff_core::E4;
+    use spliff_verify::b4_folded::{interpolate, join, mix};
+    use spliff_verify::tensor_bin1::eq_e4;
+    let gpu = CudaAmpereEngine::try_new().unwrap();
+    let start = 32768;
+    let digits: Vec<_> = (0..2 * start)
+        .map(|i| ((i * 11 % start) as i32 - 16384) as i16)
+        .collect();
+    let counts = vec![1; start];
+    let pole = E4([P60 - 1, 987655433, P60 - 9, 245322422334]);
+    let m = E4([P60 - 3, 7, 454321678, 987654321]);
+    let mut tree = gpu.b4_range_tree(&digits, start, &counts, pole).unwrap();
+    let leaves: Vec<_> = digits
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| {
+            let (num, d) = if i < start {
+                (1, v as i128)
+            } else {
+                (-1, (i - start) as i128 - 16384)
+            };
+            [
+                E4::from_scalar(signed60(num)),
+                pole.add(E4::from_scalar(signed60(d))),
+            ]
+        })
+        .collect();
+    let mut levels = vec![leaves];
+    while levels.last().unwrap().len() > 2 {
+        let parents = levels
+            .last()
+            .unwrap()
+            .chunks_exact(2)
+            .map(|b| join(b[0], b[1]))
+            .collect();
+        levels.push(parents);
+    }
+    for (depth, mut layer) in levels.into_iter().rev().enumerate() {
+        tree.layer(depth).unwrap();
+        let mut round = 0;
+        while layer.len() > 1024 {
+            let n = layer.len() / 4;
+            let bits = n.ilog2() as usize;
+            let lo = eq_e4(&vec![pole; bits / 2]);
+            let hi = eq_e4(&vec![m; bits - bits / 2]);
+            for swap in [false, true] {
+                let mut expected = [E4::ZERO; 2];
+                for (i, a) in layer.chunks_exact(4).enumerate() {
+                    let w = lo[i % lo.len()].mul(hi[i / lo.len()]);
+                    let dx =
+                        |idx: usize| [a[idx + 2][0].sub(a[idx][0]), a[idx + 2][1].sub(a[idx][1])];
+                    let j = 2 * usize::from(swap);
+                    let terms = [join(a[j], a[j + 1]), join(dx(0), dx(1))];
+                    for k in 0..2 {
+                        expected[k] = expected[k].add(w.mul(mix(terms[k], m)));
+                    }
+                }
+                assert_eq!(
+                    tree.quadratic(&lo, &hi, m, swap).unwrap(),
+                    expected,
+                    "depth {depth} round {round} swap {swap}"
+                );
+            }
+            let x = m.add(E4::from_scalar(round));
+            tree.bind(x).unwrap();
+            layer = layer
+                .chunks_exact(4)
+                .flat_map(|p| [interpolate(p[0], p[2], x), interpolate(p[1], p[3], x)])
+                .collect();
+            round += 1;
+        }
+        let tail = tree.pairs().unwrap();
+        for (i, (a, b)) in tail.as_flattened().iter().zip(&layer).enumerate() {
+            assert_eq!(a, b, "depth {depth} tail {i}");
+        }
+    }
 }

@@ -45,13 +45,23 @@ pub(crate) fn trace<'a>(
     streams: &[&dyn TableInputStream],
     statement: &[u8],
     privacy: PrivacyMode,
+    b4: bool,
 ) -> Proof<Box<dyn ResidentFold + 'a>> {
     let k = fl.k;
     let (l1, l2, l3) = TensorBin1::dimensions(fl.log_j).ok_or(ProveError::Unsupported)?;
     // The innermost factor must contain whole 64-bit words. Each of
     // its entries needs two mask bits, while the signs use a byte.
     let tensor_bytes = BIN1_R * ((1usize << l1) + (1 << l2) + (1 << l3) / 4);
-    if !matches!(k, 32 | 64 | 128) || l3 < 6 || tensor_bytes > 4 * PLAN_WORDS {
+    // Keep the host's exact-one check for B4 tables with selectors.
+    if b4
+        && (tables.tables.len() != 1
+            || tables.tables[0].num_wires > 32768
+            || !tables.tables[0].onehot_chunks.is_empty())
+    {
+        return Err(ProveError::Unsupported);
+    }
+    if !(32..=MAX_K).contains(&k) || !k.is_power_of_two() || l3 < 6 || tensor_bytes > 4 * PLAN_WORDS
+    {
         return Err(ProveError::Unsupported);
     }
     let mut plans = Vec::new();
@@ -89,7 +99,11 @@ pub(crate) fn trace<'a>(
             || fl.p_cnt[t] as u64 > 1u64 << fl.p_bits
             || fl.has_partial[t] != (fl.n[t] % k != 0)
             || fl.c_pack[t] == 0
-            || fl.c_pack[t] > (S1_BLOCK / wr).max(1)
+            || if b4 {
+                fl.c_pack[t] != fl.p_cnt[t].next_power_of_two().min(32)
+            } else {
+                fl.c_pack[t] > (S1_BLOCK / wr).max(1)
+            }
             || fl.sb_cnt[t] != wr.div_ceil(S1_BLOCK)
             || fl.j_base(t, fl.p_cnt[t] - 1) + wr as u64 * 64 > 1u64 << fl.log_j
         {
@@ -132,6 +146,80 @@ pub(crate) fn trace<'a>(
         Err(msg) => return Err(failure(msg)),
     }
     Ok(Box::new(state))
+}
+
+// A composite trace is assembled in host memory. Reuse the resident
+// gather and key cache without first expanding binary digits to bytes.
+pub(crate) fn packed(
+    engine: &CudaAmpereEngine,
+    fl: &FoldedLayout,
+    words: &[u64],
+) -> Proof<Vec<u32>> {
+    let ([wr], [pack], [np]) = (
+        fl.w_rings.as_slice(),
+        fl.c_pack.as_slice(),
+        fl.p_cnt.as_slice(),
+    ) else {
+        return Err(ProveError::Layout);
+    };
+    let (wr, pack, np) = (*wr, *pack, *np);
+    if !(32..=MAX_K).contains(&fl.k) || !fl.k.is_power_of_two() {
+        return Err(ProveError::Unsupported);
+    }
+    if !(1..=512).contains(&wr)
+        || !(1..=64).contains(&np)
+        || pack != np.next_power_of_two().min(32)
+        || words.len() != np * fl.k * wr
+    {
+        return Err(ProveError::Layout);
+    }
+    let mut gpu = engine.session.lock().map_err(|_| ProveError::Layout)?;
+    let _ctx = gpu.d.bind().map_err(failure)?;
+    let ptr = gpu
+        .d
+        .alloc(std::mem::size_of_val(words))
+        .map_err(|_| ProveError::Unsupported)?;
+    // SAFETY: u64 is aligned for u32 and its entire representation is initialized.
+    let raw = unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u32>(), words.len() * 2) };
+    gpu.begin().map_err(failure)?;
+    gpu.setup_copy(ptr, raw).map_err(failure)?;
+    gpu.times.upload_bytes += std::mem::size_of_val(words) as u64;
+    gpu.complete();
+    let result = stacked_images(&mut gpu, fl, ptr);
+    if gpu.valid {
+        gpu.d.free(ptr).map_err(failure)?;
+    }
+    result.map_err(failure)
+}
+
+fn stacked_images(gpu: &mut Session, fl: &FoldedLayout, src: DevicePtr) -> Result<Vec<u32>> {
+    let pack = fl.c_pack[0] as u32;
+    let k = fl.k as u32;
+    let wr = fl.w_rings[0] as u32;
+    let np = fl.p_cnt[0] as u32;
+    let rings = wr.div_ceil(4) * pack;
+    if rings == 0 || rings as usize > KEY_BITS / 256 {
+        return Err("invalid B4 stack".into());
+    }
+    let kernel = gpu.d.function(c"splf_stack")?;
+    gpu.begin()?;
+    gpu.ensure_key(rings as usize * 256)?;
+    gpu.setup_copy(gpu.live, &vec![u32::MAX; rings.div_ceil(32) as usize])?;
+    let n = np.div_ceil(pack) * k;
+    // The prefix is shared across groups. Stripe columns, never key
+    // coordinates, so no partial image needs a second reduction.
+    let stripe = (RING_BYTES as u32 / (32 * rings)).min(k) & !31;
+    let mut out = Vec::with_capacity(n as usize * CM_WORDS);
+    for first in (0..n).step_by(stripe as usize) {
+        let count = stripe.min(n - first);
+        let words = count * rings * 8;
+        launch!(gpu,@kernel,[words.div_ceil(256),1,1],256,
+                    src,gpu.ring,wr,k,np,pack,first,words);
+        gpu.commit_dense(gpu.ring, rings, count, gpu.serialized, 0)?;
+        out.extend(gpu.read(gpu.serialized, count as usize * CM_WORDS)?);
+    }
+    gpu.complete();
+    Ok(out)
 }
 
 impl State<'_> {
@@ -199,7 +287,7 @@ impl State<'_> {
                 let v = gpu.ring + 4 * u64::from(plan.words) * count as u64 * u64::from(k);
                 launch!(gpu, @rows_fn, [words.div_ceil(256),1,1],256,
                         gpu.ring,dest,plan.words,wr,words);
-                launch!(gpu, @gram_fn, [k/8,k/8,count as u32],128,
+                launch!(gpu, @gram_fn, [k/32,k/32,count as u32],128,
                         gpu.ring,v,gpu.gram,k,plan.words,plan.vwords,plan.wires,partial);
             }
         }
@@ -424,6 +512,7 @@ impl State<'_> {
         gpu.begin()?;
         gpu.setup_copy(gpu.program, &bits)?;
         gpu.times.upload_bytes += 4 * bits.len() as u64;
+        gpu.d.clear(gpu.compute, gpu.invalid, 4)?;
         let mut out = Vec::new();
         for (t, &w) in self.buffers.iter().enumerate() {
             let wires = self.tables.tables[t].num_wires;
@@ -435,7 +524,7 @@ impl State<'_> {
                 let first = p as u32;
                 let tiles = count * wires.div_ceil(32);
                 launch!(gpu,@kernel,[tiles.div_ceil(8),1,1],256,
-                        w,gpu.program,gpu.ring,wr,wires,k,first,count);
+                        w,gpu.program,gpu.ring,wr,wires,k,first,count,gpu.invalid);
                 let data = gpu.read(gpu.ring, count as usize * wires as usize * 9)?;
                 table.extend(
                     data.chunks_exact(9)
@@ -444,12 +533,23 @@ impl State<'_> {
             }
             out.push(table);
         }
+        let invalid = gpu.read(gpu.invalid, 1)?[0];
         gpu.complete();
+        if invalid != 0 {
+            return Err("signed fold exceeds i16".into());
+        }
         Ok(out)
     }
 }
 
 impl ResidentFold for State<'_> {
+    fn b4_images(&mut self) -> Proof<Vec<u32>> {
+        let [src] = self.buffers.as_slice() else {
+            return Err(ProveError::Layout);
+        };
+        stacked_images(&mut self.gpu, self.layout, *src).map_err(failure)
+    }
+
     fn images(&mut self, key: &[Ring60]) -> Proof<Vec<Vec<Ring60>>> {
         self.commit(key).map_err(failure)
     }

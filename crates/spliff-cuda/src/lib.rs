@@ -212,6 +212,28 @@ impl FusedTableEngine for CudaAmpereEngine {
     fn name(&self) -> &'static str {
         "spliff-cuda-ampere"
     }
+    fn packed_b4(
+        &self,
+        fl: &spliff_prover::stage1::FoldedLayout,
+        words: &[u64],
+        _: PrivacyMode,
+    ) -> std::result::Result<Vec<u32>, spliff_prover::ProveError> {
+        session::resident::packed(self, fl, words)
+    }
+
+    fn b4_range_tree(
+        &self,
+        digits: &[i16],
+        start: usize,
+        counts: &[i64],
+        pole: spliff_core::E4,
+    ) -> std::result::Result<
+        Box<dyn spliff_prover::stage1::RangeTree + '_>,
+        spliff_prover::ProveError,
+    > {
+        session::range::build(self, digits, start, counts, pole)
+    }
+
     fn resident_fold<'a>(
         &'a self,
         s: &'a spliff_core::SrelBundle,
@@ -223,7 +245,21 @@ impl FusedTableEngine for CudaAmpereEngine {
         Box<dyn spliff_prover::stage1::ResidentFold + 'a>,
         spliff_prover::ProveError,
     > {
-        session::resident::trace(self, s, fl, streams, statement, privacy)
+        session::resident::trace(self, s, fl, streams, statement, privacy, false)
+    }
+
+    fn resident_b4_fold<'a>(
+        &'a self,
+        s: &'a spliff_core::SrelBundle,
+        fl: &'a spliff_prover::stage1::FoldedLayout,
+        streams: &[&dyn TableInputStream],
+        statement: &[u8],
+        privacy: PrivacyMode,
+    ) -> std::result::Result<
+        Box<dyn spliff_prover::stage1::ResidentFold + 'a>,
+        spliff_prover::ProveError,
+    > {
+        session::resident::trace(self, s, fl, streams, statement, privacy, true)
     }
 
     fn trace_table(

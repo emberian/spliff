@@ -266,7 +266,7 @@ D void binary_ntt(U byte,const U *table,U p,U *out) {
 }
 
 // Four columns x four rings x two primes. Both primes share the input
-// tile. In the product each thread owns one slot and four ranks of one
+// tile. In the product each thread owns one slot and two or three ranks of one
 // prime. Reuse each key load across all columns and each NTT across ranks.
 extern "C" __global__ __launch_bounds__(1024)
 void b4_commit_tiled(const U *__restrict__ W,const U *__restrict__ live,const U *table,
@@ -386,7 +386,7 @@ D void imma(U *c,U a0,U a1,U a2,U a3,U b0,U b1) {
 }
 D U limb(uint4 v,U j) { return j==0 ? v.x : j==1 ? v.y : j==2 ? v.z : v.w; }
 
-// At most 4*2048*255^2 < 2^29 per diagonal. Carry the low part into
+// At most 4*4096*255^2 < 2^30 per diagonal. Carry the low part into
 // the next 32-bit word. Fold with 2^32 and 2^64 modulo p before one
 // reciprocal reduction. The high part fits in 46 bits, sum below 2^61.
 template<U p>
@@ -762,6 +762,18 @@ extern "C" __global__ void splf_rows(const U *src, L *dst, U stride, U wr, U n) 
     dst[i]=L(src[offset]) | (L(src[offset+1])<<32);
 }
 
+// Gather [panel, a, word] into the same 32-column slabs as pack_columns.
+// Each panel gets its own 256-bit padding, including absent tail panels.
+extern "C" __global__ void splf_stack(const U *src,U *dst,U wr,U k,U np,U pack,U first,U words) {
+    U i=blockIdx.x*blockDim.x+threadIdx.x;
+    if (i>=words) return;
+    U pitch=((wr+3)/4)*8;
+    U chunk=i/128, col=first+32*(chunk/(pitch*pack/4))+(i/4)%32;
+    U word=(chunk%(pitch*pack/4))*4+i%4;
+    U p=(col/k)*pack+word/pitch, j=word%pitch;
+    dst[i]=(p<np && j<2*wr) ? src[(p*k+col%k)*2*wr+j] : 0;
+}
+
 // Link descriptors address only a few clock, endpoint and delta words.
 extern "C" __global__ void splf_links(const L *src,const U *indices,L *dst,
                                      U stride,U selected,U first,U count) {
@@ -777,28 +789,48 @@ extern "C" __global__ void splf_links(const L *src,const U *indices,L *dst,
 // Permuting the same V coordinates in every column preserves the Gram.
 extern "C" __global__ void splf_gram(const U *w,const U *v,U *g,
     U k,U stride,U vs,U wires,U partial) {
-    U lane=threadIdx.x%32, sub=lane%4;
-    U a=blockIdx.x*8, b=blockIdx.y*8;
+    // One warp owns a full 16 x 16 tile. Reuse each load in two
+    // 8 x 8 products and accumulate the full dot before the panel add.
+    U warp=threadIdx.x/32,lane=threadIdx.x%32,sub=lane%4;
+    U a=blockIdx.x*32+16*(warp&1), b=blockIdx.y*32+16*(warp>>1);
     if (b>a) return;
     U row=blockIdx.z*k+lane/4;
-    int sum[2]={};
-    U ar=w[index32(row+a,0,stride)]>>1&1;
-    U br=w[index32(row+b,0,stride)]>>1&1;
-    for (U j=sub+4*(threadIdx.x/32); j<stride+vs; j+=blockDim.x/8) {
+    int sum[2][2][2]={};
+    U ar[2],br[2];
+#pragma unroll
+    for (U i=0;i<2;++i) {
+        ar[i]=0u-((w[index32(row+a+8*i,0,stride)]>>1)&1);
+        br[i]=0u-((w[index32(row+b+8*i,0,stride)]>>1)&1);
+    }
+    for (U j=sub;j<stride+vs;j+=4) {
         bool virt=j>=stride;
         U off=virt ? j-stride:j, pitch=virt ? vs:stride;
         const U *src=virt ? v:w;
-        U x=src[index32(row+a,off,pitch)], y=src[index32(row+b,off,pitch)];
-        bmma(sum,x,y);
-        if (partial && !virt) {
-            U valid=j<wires/32 ? FULL : j==wires/32 ? (1u<<(wires%32))-1 : 0;
-            bmma(sum,x^((0u-ar)&valid),y^((0u-br)&valid));
+        U x[2],y[2];
+#pragma unroll
+        for (U i=0;i<2;++i) {
+            x[i]=src[index32(row+a+8*i,off,pitch)];
+            y[i]=src[index32(row+b+8*i,off,pitch)];
         }
+        U valid=j<wires/32 ? FULL : j==wires/32 ? (1u<<(wires%32))-1 : 0;
+#pragma unroll
+        for (U i=0;i<2;++i)
+#pragma unroll
+            for (U q=0;q<2;++q) {
+                bmma(sum[i][q],x[i],y[q]);
+                if (partial && !virt)
+                    bmma(sum[i][q],x[i]^(ar[i]&valid),y[q]^(br[q]&valid));
+            }
     }
-    for (U d=0;d<2;++d) {
-        U r=a+lane/4, c=b+2*sub+d;
-        if (c<=r) atomicAdd(g+r*(r+1)/2+c,U(sum[d]));
-    }
+#pragma unroll
+    for (U i=0;i<2;++i)
+#pragma unroll
+        for (U q=0;q<2;++q)
+#pragma unroll
+            for (U d=0;d<2;++d) {
+                U r=a+8*i+lane/4, c=b+8*q+2*sub+d;
+                if (c<=r) atomicAdd(g+r*(r+1)/2+c,U(sum[i][q][d]));
+            }
 }
 
 D L splf_reduce(L x) {
@@ -919,7 +951,7 @@ extern "C" __global__ void splf_project(const L *w,const signed char *s1,
 // Each warp transposes 32x32 bits once for all 18 signed challenge
 // columns. Alpha's high bit has weight -128.
 extern "C" __global__ void splf_z(const U *w,const U *alpha,short *out,
-    U wr,U wires,U k,U first,U count) {
+    U wr,U wires,U k,U first,U count,U *invalid) {
     U lane=threadIdx.x&31;
     U tile=(blockIdx.x*blockDim.x+threadIdx.x)/32;
     U words=(wires+31)/32,p=tile/words,word=tile%words;
@@ -938,8 +970,12 @@ extern "C" __global__ void splf_z(const U *w,const U *alpha,short *out,
     U wire=32*word+lane;
     if (wire<wires) {
 #pragma unroll
-        for (U j=0;j<18;++j) out[(p*wires+wire)*18+j]=short(z[j]);
+        for (U j=0;j<18;++j) {
+            if (z[j]<-32768 || z[j]>32767) atomicOr(invalid,1u);
+            out[(p*wires+wire)*18+j]=short(z[j]);
+        }
     }
 }
 
+#include "range.cuh"
 #include "compact.cuh"

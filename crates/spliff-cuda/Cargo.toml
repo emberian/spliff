@@ -3,6 +3,7 @@ name = "spliff-cuda"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+authors.workspace = true
 
 [dependencies]
 spliff-core = { workspace = true, features = ["std"] }
@@ -18,4 +19,8 @@ spliff-verify = { workspace = true, features = ["std"] }
 
 [[example]]
 name = "cuda_roofline"
+required-features = ["spliff-apps"]
+
+[[example]]
+name = "standalone"
 required-features = ["spliff-apps"]

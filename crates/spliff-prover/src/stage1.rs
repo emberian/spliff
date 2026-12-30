@@ -15,7 +15,7 @@ pub struct GlobalFold {
     pub images: Vec<u32>,
     /// Packed symmetric G, indexed by max(i,j)*(max(i,j)+1)/2 + min(i,j).
     pub gram: Vec<u32>,
-    /// Column-major Bin1 responses, 256 signed integers per column.
+    /// Column-major Bin1 responses, BIN1_R signed integers per column.
     pub y: Vec<i32>,
     pub alpha: Vec<Row>,
     /// [sum_t ceil(rows_t/K)*width_t, 18]
@@ -32,6 +32,10 @@ pub use spliff_verify::{
 /// The prover controls the transcript and commits each result before
 /// supplying the next challenge. Columns are shared across all tables.
 pub trait ResidentFold {
+    /// B4 spectra in group, column, rank, prime, frequency order.
+    fn b4_images(&mut self) -> Result<Vec<u32>, ProveError> {
+        Err(ProveError::Unsupported)
+    }
     /// Per table, canonical Ring60 images in [sub-block, rank, packed panel, column] order.
     fn images(
         &mut self,
@@ -53,4 +57,22 @@ pub trait ResidentFold {
     fn project(&mut self, j: &TensorBin1) -> Result<(Vec<i32>, Vec<u32>), ProveError>;
     /// Per table, [live panel, wire, challenge].
     fn fold(&mut self, alpha: &[Row]) -> Result<Vec<Vec<Row>>, ProveError>;
+}
+
+/// Each layer holds adjacent (numerator, denominator) pairs.
+/// The host owns every transcript operation and challenge.
+pub trait RangeTree {
+    fn layer(&mut self, depth: usize) -> Result<(), ProveError>;
+    /// Weighted endpoint and leading coefficient before the prefix factor.
+    /// The weight at i is low[i % low.len()] times high[i / low.len()].
+    fn quadratic(
+        &mut self,
+        low: &[spliff_core::E4],
+        high: &[spliff_core::E4],
+        mix: spliff_core::E4,
+        swap: bool,
+    ) -> Result<[spliff_core::E4; 2], ProveError>;
+    fn bind(&mut self, x: spliff_core::E4) -> Result<(), ProveError>;
+    /// Finish a small layer on the host to avoid round-trip overhead.
+    fn pairs(&mut self) -> Result<Vec<[[spliff_core::E4; 2]; 2]>, ProveError>;
 }
