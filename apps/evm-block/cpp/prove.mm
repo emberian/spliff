@@ -145,13 +145,13 @@ int main(int argc, char **argv) {
         }
         ProverStageTimings coldTm{};
         vector<u8> proofBytes = proveOsakaTables(vk, pub, rowBufs, AdversarialFaultConfig{faultMode},
-                                                 useMetal, &coldTm, useBlas, images);
+                                                 useMetal, &coldTm, useBlas, images, warmIters == 0);
 
         ProverStageTimings bestWarmTm = coldTm;
         for (int w = 0; w < warmIters; w++) {
             ProverStageTimings wTm{};
             vector<u8> wBytes = proveOsakaTables(vk, pub, rowBufs, AdversarialFaultConfig{faultMode},
-                                                 useMetal, &wTm, useBlas);
+                                                 useMetal, &wTm, useBlas, {}, w+1 == warmIters);
             if (w == 0 || wTm.totalProveMs < bestWarmTm.totalProveMs) {
                 bestWarmTm = wTm;
                 proofBytes = std::move(wBytes);

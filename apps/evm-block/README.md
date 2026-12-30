@@ -1,6 +1,6 @@
 # Osaka EVM block prover
 
-**Mainnet status on 2026-12-29.** Both captures replayed to the recorded post-state roots and passed all 19 cone tables and 28 LogUp channels. The standalone verifier accepted both proofs. Version 5 of `OSKZKEV2` closes Hop 0 with a masked row and block sumcheck, a shared integer fold and the seven-hop outer cascade. The measured runs exceed the 115 KB proof, 25 ms standalone verification and 2.5 GiB prover RSS targets.
+**Mainnet status on 2026-12-29.** Both Osaka captures replayed to their recorded post-state roots. Both `OSKZKEV2` version 6 proofs verified with the standalone C++ verifier. The larger proof is 110,971 bytes. Peak RSS was at most 1.97 GiB for proving and 2.29 GiB for image preparation. Both blocks met the 115,000-byte and 3 GiB targets. **Standalone verification missed the 50 ms goal and the 60 ms validation limit.** Median total time was 624.345 ms for block 26651203 and 757.376 ms for block 26652316.
 
 ## Standalone proofs
 
@@ -12,46 +12,59 @@ make BUILD_DIR="$build" verifier
 for number in 26651203 26652316
 do
     stat -f%z "proofs/$number.spliff"
-    env -i PATH=/usr/bin:/bin "$build/bin/verify_evm_block" emitted \
-        "proofs/$number.pub" "proofs/$number.spliff"
+done
+for run in 1 2 3 4 5
+do
+    for number in 26651203 26652316
+    do
+        env -i "$build/bin/verify_evm_block" emitted \
+            "proofs/$number.pub" "proofs/$number.spliff"
+    done
 done
 ```
 
-The sizes below come from `stat -f%z`. The standalone measurements used a separate directory containing just the verifier, the emitted key and proof files with their public statements. The verifier reports the time in `verifyOsakaProof`, the time to load the emitted key and the total including input reads. All three are wall-clock milliseconds.
+The measurements used a separate directory containing only the verifier, `emitted/` and the two file pairs. Each invocation started a fresh process with an empty environment. Each row shows the run with the median total time out of five, alternating blocks. Pure verification measures `verifyOsakaProof`. Total time includes key loading and input reads. Times are wall-clock milliseconds.
 
-| Block | Blocks of 65,536 rows | Masked rounds | Proof bytes | Pure verify | Key load | Total | Result |
+| Block | Blocks of 65,536 rows | Row + block rounds | Proof bytes | Pure verify | Key load | Total | Result |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| 26651203 | 2,631 | 16 + 12 | 279,500 | 3135.884 | 39.627 | 3175.971 | ACCEPT |
-| 26652316 | 4,561 | 16 + 13 | 279,737 | 3713.290 | 48.145 | 3761.969 | ACCEPT |
+| 26651203 | 2,631 | 16 + 12 | 110,859 | 613.661 | 10.569 | 624.345 | ACCEPT |
+| 26652316 | 4,561 | 16 + 13 | 110,971 | 746.347 | 10.939 | 757.376 | ACCEPT |
 
 ### Where the bytes and time go
 
-| Block | Rice-coded terminal vector | Terminal tags | Terminal cross terms | Other bytes | Hop 0 columns | Bytes per slot array |
+| Block | Rice-coded terminal vector | Terminal tags | Terminal cross terms | Other bytes | Hop 0 columns | Bytes per folded slot array |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 26651203 | 181,586 | 27,360 | 5,760 | 64,794 | 2,386 | 3,754,075,136 |
-| 26652316 | 181,636 | 27,360 | 5,760 | 64,981 | 2,534 | 3,986,934,784 |
+| 26651203 | 42,478 | 21,888 | 4,608 | 41,885 | 958 | 58,920,832 |
+| 26652316 | 42,475 | 21,888 | 4,608 | 42,000 | 1,017 | 62,549,568 |
 
-The four-column terminal opening retains rank 19, CDT level 13 and both norm checks. With 56,256 coordinates and Rice parameter 24, the remainder and unary terminator alone require at least 175,800 bytes. For a fixed input with `R` rings and `m` terminal columns, the vector has `64 × (ceil(R / m) + 24)` coordinates. Reducing `m` to two or three increases this length.
+The terminal vector fell from 56,256 to 14,976 coordinates. Both encodings use Rice parameter 21. Four terminal columns carry rank-19 tags and a 4 × 4 cross matrix. The 32-byte terminal seed is included in other bytes. The verifier reconstructs the Gaussian tag and its cross column from the response, checks the full transcript digest and enforces both norm bounds.
 
-The verifier evaluates the independent transpose weights from table adjoints, lane products and the block point. It also expands the commitment keys and evaluates the radix-64 bridge over millions of Gram, projection and evaluation digits. The full verifier includes all of that work. The prover has eliminated the old 256 and 512 GiB padded array pairs. The two smaller slot arrays, packed tables and proof scratch still exceed the memory target.
+The largest part of Hop 0 is the 18 folded B4 digit vectors. They occupy 841 columns of 7,680 data rings plus one hiding ring each. Bin1 already aggregates projections by table. The three metadata sections share a column key and have separate ordered roots. Their contents still enter the Hop 0 equations.
+
+| Block | B4 digits | Image tags | Bin1, Gram and bus | Block evaluations | Folded witness | Auxiliary | Carries |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 26651203 | 841 | 17 | 39 | 42 | 15 | 2 | 2 |
+| 26652316 | 841 | 29 | 55 | 72 | 15 | 3 | 2 |
+
+The verifier contracts the shared metadata key once. It still computes table adjoints, expands the other commitment keys and evaluates the radix-64 bridge over the Gram, projection, evaluation and folded witness digits. The bridge dominated the verifier profile. The terminal vector accounts for only a small part of verification time.
 
 ### Proving measurements
 
-Each proof used two invocations on the shared machine described below. Both invocations replay the block and build the witness. Image preparation measures the offline B4 pass alone. Cold proving starts after the second witness build and ends before self-verification. The wall times in seconds include the complete invocations. RSS is the high-water mark for each process in bytes. No warm iterations were requested.
+These runs used a shared 12-core Apple M2 Max with 96 GiB of memory. Each proof used two processes. Both replayed the block and built the witness. Preparation measures the offline B4 pass. Cold proving starts after the second witness build and ends before self-verification. Wall time and maximum resident set size come from `/usr/bin/time -l` for each entire invocation. The two blocks ran concurrently. No warm iterations were requested.
 
-| Block | Pass | Go replay (ms) | Witness (ms) | Preparation or cold proving (ms) | Self-verify (ms) | Wall (s) | Peak RSS |
+| Block | Pass | Go replay (ms) | Witness (ms) | Preparation or cold proving (ms) | Self-verify (ms) | Wall (s) | Peak RSS (bytes) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 26651203 | Prepare | 7761.304 | 3157.652 | 765684.916 | — | 776.79 | 1,981,775,872 |
-| 26651203 | Prove | 6441.193 | 3478.773 | 300577.06 | 6939.076 | 317.94 | 15,906,471,936 |
-| 26652316 | Prepare | 6913.697 | 4921.597 | 849344.034 | — | 861.33 | 2,441,347,072 |
-| 26652316 | Prove | 2430.738 | 1827.126 | 203244.17 | 3797.096 | 211.88 | 24,932,057,088 |
+| 26651203 | Prepare | 2123.348 | 1271.580 | 391177.596 | — | 394.69 | 2,048,589,824 |
+| 26651203 | Prove | 2224.719 | 1452.533 | 165013.37 | 1787.919 | 170.52 | 1,696,890,880 |
+| 26652316 | Prepare | 2200.823 | 1652.172 | 564613.650 | — | 568.62 | 2,449,768,448 |
+| 26652316 | Prove | 2327.025 | 2469.881 | 227076.78 | 1164.501 | 233.11 | 2,106,785,792 |
 
-The following stages are included in cold proving. Times are milliseconds. The first proof was generated before the final verifier arithmetic optimizations and verified again with the current standalone binary.
+The proving processes used `MallocLargeCache=0 MallocSpaceEfficient=1` to limit allocator retention. The stages below are included in cold proving, in milliseconds. The timed proofs preceded the final vectorization of key expansion and radix weights and the combined B4 blind traversal. The final standalone build verified both files.
 
 | Block | Cone evaluation | First root | LogUp and polynomial | Projections and Gram | Leaf sumcheck | Block sumcheck | Shared fold | Outer cascade |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 26651203 | 9512.84 | 455.26 | 20903.03 | 59021.40 | 36358.87 | 23311.31 | 38249.22 | 112765.09 |
-| 26652316 | 19146.75 | 1174.64 | 14598.49 | 53817.58 | 23700.64 | 16634.61 | 46895.16 | 27276.19 |
+| 26651203 | 9057.435 | 529.972 | 20611.685 | 36848.010 | 18443.769 | 12472.175 | 32191.119 | 34859.181 |
+| 26652316 | 16497.127 | 1640.122 | 27635.362 | 55355.391 | 31345.243 | 34268.720 | 41601.547 | 18733.239 |
 
 ## Recorded blocks
 
@@ -85,9 +98,13 @@ The separate `--check-fold` diagnostic evaluates the real cone data in tiles of 
 | 26651203 | 46,313,472 | 23 | 95 | 2,631 | 47242.717 | 2,206,793,728 |
 | 26652316 | 92,626,944 | 45 | 155 | 4,561 | 94364.286 | 2,671,181,824 |
 
-## Block opening in OSKZKEV2 version 5
+## Block opening in OSKZKEV2 version 6
 
-The wire version and the Fiat-Shamir domain change together. The first commitment covers the ordered B4 images of every block. The second covers the Bin1 projections, Gram epochs and bus evaluation rows. The prover commits both cubic Libra masks, the quadratic block mask and the outer masks before deriving the Bin1 seed.
+The wire version and Fiat-Shamir domain changed together. Version 6 needs the matching verifier. The original 96-byte public statements are unchanged.
+
+The first ordered root covers the B4 image tags of every block. The prover commits two mask banks before deriving the Bin1 seed. The early bank holds the two cubic masks, the quadratic block mask, the first four outer masks and the bridge pads. The late bank holds the remaining three outer masks. The first cascade transition checks the scalar mask equations.
+
+LogUp and the polynomial constraints share a masked sumcheck over 22 instance bits and eight port bits on these captures. The port rounds reduce the bus evaluations to three field elements per table. The polynomial residuals occupy port zero. Both proofs carry 67 endpoint field elements, including the polynomial openings and the mask evaluation. The second ordered root covers Bin1 projections, Gram epochs and bus evaluation rows. The leaf sumcheck then takes 26 or 27 rounds.
 
 Each table has its own number of lanes, rounded to a power of two. For a table with `2^k` lanes, row `i` of local block `b` corresponds to lane `i mod 2^k` and wire `b × 2^(16−k) + floor(i / 2^k)`. Blocks are concatenated in table order. Only the final global block domain is padded to a power of two. The last physical block of each table has zero witness padding.
 
@@ -106,14 +123,16 @@ to the sum of 18 products at one common point, plus the mask evaluation. The low
 
 The equality weights at the block point are cubic-extension field elements. The B4 commitments use two other primes and the outer image commitments use a 36-bit modulus. Reducing field coefficients independently in these rings would lose the relation to the integer openings.
 
-The prover therefore commits a hidden matrix `E[g,c] = Σ(i) eq(r_in,i) W[g,i,c]` using a separate R36 key. The endpoint uses `Σ(g,c) eq(r_blk,g) α[table(g),c,j] E[g,c]` for each output. After this commitment, the transcript selects 18 independent pairs of integer vectors `β[g,j]` in [−511,511] and `D[c,j]` in [−127,127]. The shared fold produces a single 65,536 × 18 signed integer block. For each column it checks
+The prover therefore commits a hidden matrix `E[g,c] = Σ(i) eq(r_in,i) W[g,i,c]` under a third ordered root. These evaluations depend on the row challenges, which arrive after the second root. The endpoint uses `Σ(g,c) eq(r_blk,g) α[table(g),c,j] E[g,c]` for each output. After this commitment, the transcript selects 18 independent pairs of integer vectors `β[g,j]` in [−511,511] and `D[c,j]` in [−127,127]. The shared fold produces a single 65,536 × 18 signed integer block. For each column it checks
 
 ```text
 F[i,j] = Σ(g,c) β[g,j] D[c,j] W[g,i,c]
 Σ(i) eq(r_in,i) F[i,j] = Σ(g,c) β[g,j] D[c,j] E[g,c].
 ```
 
-The prover applies the same weights to the B4 commitment digits and blinds. Hop 0 checks the 18 digit combinations against the ordered image tags and checks the sampled B4 coordinates. The original column tags are committed before the field equation mixers. The endpoint and projection identities share a random linear combination chosen after the tags. The new reduction and parameters have no end-to-end Lean soundness proof or independent security audit.
+The prover applies the same weights to the B4 commitment digits and blinds. Hop 0 checks the 18 digit combinations against the ordered image tags and checks the sampled B4 coordinates. The original column tags are committed before the field equation mixers. The endpoint and projection identities share a random linear combination chosen after the tags.
+
+The seven outer hops use ranks 9, 17, 17, 17, 10, 10 and 10 with 5, 3, 3, 3, 2, 2 and 2 balanced planes respectively. After Hop 0 the widths are 75, 20, 10, 5, 5 and 5 columns. The terminal sampler uses CDT level 11 and the prover checks `144 × ‖shift‖₂² ≤ variance`. The version 6 reduction and parameters have no end-to-end Lean soundness proof or independent security audit.
 
 ### Integer bridge and working storage
 
@@ -121,7 +140,11 @@ Each scalar equation splits into segments of at most 2,000,000 digit terms. Each
 
 For digits in [−42,42], the five places 1, 85, 85², 85³ and 4,000,000 bound a quotient or carry by 194,100,312 in absolute value. Each limb residual is bounded by `2,000,000 × 42 × 63 + 128 × 194,100,312 + 84 + 63`, below `Q36 / 2`. This argument depends on the outer commitment enforcing the assumed short digit bounds.
 
-The Gram prover takes two passes over tiles. An 8 × 8 matrix of cross products determines the first three messages because the epoch selector is constant on each group of eight rows. The second pass evaluates those groups at the first three challenges. Hop 0 stores actual rings for the first three slot rounds and introduces the power-of-two row and column padding only after the slot variables have been evaluated.
+Cone evaluation scatters bounded column panels into unlinked temporary files, in 32-block epoch order. Normal proving releases compact witness rows after their last bus pass. Large LogUp and leaf field arrays also use private temporary storage. The leaf, block sumcheck and shared fold revisit one epoch at a time. The image fold uses panels of at most 64 blocks. Its accumulator uses 32-bit signed entries when the block count and weight bound permit, with a 64-bit fallback.
+
+The Gram prover takes two passes over tiles. An 8 × 8 matrix of cross products determines the first three messages because the epoch selector is constant on each group of eight rows. The second pass evaluates those groups at the first three challenges.
+
+Hop 0 transforms 64-byte rings directly from balanced base-85 digits. The first three slot rounds and the first three row rounds each use an 8 × 8 matrix of cross products. The prover constructs the B4 functional from a shared key and sparse corrections. Only the folded pair of slot arrays is materialized after those six rounds. The size per array is `64 × columns × ceil(7,681 / 8)` bytes, excluding the key, corrections and dense tail. Odd widths use implicit zero padding.
 
 ## Tests and reproduction
 
@@ -140,18 +163,18 @@ do
 done
 ```
 
-The layout test compares CPU, Metal and Accelerate results. It checks the field reduction against a direct sparse inner product for heterogeneous lane counts and unaligned block offsets, verifies the transcript replay and checks that changing a block round changes the projection. It also covers a partial Gram epoch, ordered image tags, the segmented carry boundary, GMP integer references and the rank-19 key contraction. The cascade test uses a synthetic key with one two-block table and performs an in-memory prove, serialize, deserialize and verify round trip. It mutates the first row round, first and last block rounds and evaluation commitment separately.
+The layout test compares CPU, Metal and Accelerate results. It checks the field reduction against a direct sparse inner product for heterogeneous lane counts and unaligned block offsets, verifies the transcript replay and checks that changing a block round changes the projection. It also covers a partial Gram epoch, ordered image tags, the segmented carry boundary, GMP integer references and the rank-19 key contraction. The cascade test uses a synthetic key with one two-block table and performs an in-memory prove, serialize, deserialize and verify round trip. It tests ten separate changes across the row, block and port rounds, evaluation root, late masks and terminal opening.
 
 `test-mainnet` compares the public block hashes against `inputs/`, verifies both files and runs the 25-probe tampering suite for each. It requires Python 3 and the standalone verifier. The five forgery cases run separately under `make test`.
 
-The layout and cascade tests passed. The verifier rejected all five forgery cases, all four targeted cascade mutations and both mainnet proofs paired with the other block's statement. Both unmodified mainnet proofs passed the tampering script's positive control.
+The layout and cascade tests passed. The verifier rejected all five forgery cases, all ten targeted cascade mutations and both mainnet proofs paired with the other block's statement. Both unmodified mainnet proofs passed the tampering script's positive control.
 
 | Block | Pure verify in `test-mainnet` (ms) | Tampered proofs rejected | False accepts |
 | --- | ---: | ---: | ---: |
-| 26651203 | 2260.145 | 25 / 25 | 0 |
-| 26652316 | 2147.087 | 25 / 25 | 0 |
+| 26651203 | 526.435 | 25 / 25 | 0 |
+| 26652316 | 751.211 | 25 / 25 | 0 |
 
-The prover can regenerate block images from its private seed in a single invocation. To avoid repeating the B4 and blinding work, the measured runs used an offline pass. Its output holds **private witness data and blinds**. Create it in a private directory for one proof and remove it after use. Each block takes 8,262,144 bytes plus a shared 96-byte header. With `--accelerate --images`, large packed tables also use unlinked temporary files. Allow space for both the image file and the packed tables.
+The prover can regenerate block images from its private seed in a single invocation. To avoid repeating the B4 and blinding work, the measured runs used an offline pass. Its output holds **private witness data and blinds**. Create it in a private directory for one proof and remove it after use. Each block takes 8,262,144 bytes plus a shared 96-byte header. Allow additional disk space for the unlinked packed tables, field arrays and slot scratch in either proving mode. The measured image files were 21,737,700,960 and 37,683,638,880 bytes respectively.
 
 ```sh
 set -e
@@ -160,11 +183,12 @@ do
     base="$build/$number"
     /usr/bin/time -l "$build/bin/prove_evm_block" emitted "$CAPTURES/$number" \
         --prepare-images "$base.images"
-    /usr/bin/time -l "$build/bin/prove_evm_block" emitted "$CAPTURES/$number" \
+    MallocLargeCache=0 MallocSpaceEfficient=1 \
+        /usr/bin/time -l "$build/bin/prove_evm_block" emitted "$CAPTURES/$number" \
         "$base.pub" "$base.spliff" --accelerate --images "$base.images"
     rm "$base.images"
     stat -f%z "$base.spliff"
-    "$build/bin/verify_evm_block" emitted "$base.pub" "$base.spliff"
+    env -i "$build/bin/verify_evm_block" emitted "$base.pub" "$base.spliff"
     python3 -B ../../scripts/test_proof_tampering.py --public "$base.pub" \
         --proof "$base.spliff" --timeout 180 -- "$build/bin/verify_evm_block" emitted
 done

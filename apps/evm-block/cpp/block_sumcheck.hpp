@@ -48,18 +48,37 @@ struct BlockTranspose {
         }
         lambda = squeezeFp3(tr,"block_lambda");
         // Compute J^T once. The same 65536-vector serves every block.
-        bin.resize(H_BLK);
+        bin.assign(H_BLK,{});
+        // Transpose eight key rows a byte at a time. Each byte then
+        // indexes a subset sum of eight field weights.
+        vector<array<Fp3,256>> sums(BIN1_ROWS/8);
+        for (int i = 0; i < BIN1_ROWS/8; ++i)
+            for (unsigned x = 1; x < 256; ++x)
+                sums[i][x] = sums[i][x&(x-1)]+binRow[i*8+std::countr_zero(x)];
         par(32,[&](int task) {
-            constexpr int words = H_BLK/32;
-            for (int i = task*words; i < (task+1)*words; ++i) {
-                Fp3 x{};
-                for (int r = 0; r < BIN1_ROWS; ++r) {
-                    const u32 *row = key.raw.p+2*words*r;
-                    int s = int((row[i/32]>>(i%32))&1) - int((row[i/32+words]>>(i%32))&1);
-                    if (s) x = s > 0 ? x+binRow[r] : x-binRow[r];
+            constexpr int stride = H_BLK/8;
+            const auto *raw = reinterpret_cast<const u8 *>(key.raw.p);
+            for (int g = 0; g < BIN1_ROWS/8; ++g)
+                for (int i = task*stride/32; i < (task+1)*stride/32; ++i) {
+                    auto transpose = [&](const u8 *p) {
+                        u64 x = 0;
+                        for (int j = 0; j < 8; ++j) x |= u64(p[j*2*stride])<<(8*j);
+                        u64 a = (x^(x>>7)) & 0x00aa00aa00aa00aaULL;
+                        x ^= a^(a<<7);
+                        a = (x^(x>>14)) & 0x0000cccc0000ccccULL;
+                        x ^= a^(a<<14);
+                        a = (x^(x>>28)) & 0x00000000f0f0f0f0ULL;
+                        return x^a^(a<<28);
+                    };
+                    auto *src = raw+g*16*stride+i;
+                    u64 pos = transpose(src), neg = transpose(src+stride);
+                    for (int j = 0; j < 8; ++j) {
+                        auto &dst = bin[8*i+j];
+                        dst = dst+sums[g][u8(pos)]-sums[g][u8(neg)];
+                        pos >>= 8;
+                        neg >>= 8;
+                    }
                 }
-                bin[i] = x;
-            }
         });
     }
 
@@ -117,7 +136,7 @@ struct BlockOpening {
             for (int j = 0; j < T_FOLD; ++j)
                 vEnd[j] = vEnd[j]+eqBlock[b]*rows[b][j];
         tr.put(proof.u_eval);
-        Hash seed("osaka/eval_projection/v5");
+        Hash seed("osaka/eval_projection/v6");
         seed.put(tr.digest());
         Sample rnd(seed);
         rnd.sampleSmallMatrix(columns.data(),columns.size(),127);
@@ -206,7 +225,7 @@ struct BlockProver {
         bin.v = weights.bin;
     }
 
-    void collect(int t, const u32 *bits) {
+    template<class Tiles> void collect(int t, const Tiles &bits) {
         const auto &v = weights.tables[t];
         size_t lanes = v.leafLane.size();
         auto &pair = local[t];
@@ -215,10 +234,9 @@ struct BlockProver {
         for (auto &p : pair) p.w.resize(lanes);
         constexpr int tile = GramEpoch::ROWS;
         vector<i32> z(size_t(std::min(tile,H_BLK*h0.nBlks[t]))*T_FOLD);
-        int rows = H_BLK*h0.nBlks[t];
-        for (int base = 0; base < rows; base += tile) {
-            int n = std::min(tile,rows-base);
-            foldBlas(bits+base/32,alpha[t].data(),n,z.data(),rows/32);
+        bits.visit([&](int first,int blocks,auto &tileBits) {
+            int n = H_BLK*blocks;
+            foldBlas(tileBits.p,alpha[t].data(),n,z.data());
             // Each worker owns distinct intra-block positions. Lane
             // reductions are private, so even one-lane tables are safe.
             constexpr int tasks = 16;
@@ -226,7 +244,7 @@ struct BlockProver {
             for (auto &a : sums) a.resize(2*lanes);
             par(tasks,[&](int task) {
                 for (int b = 0; b < n/H_BLK; ++b) {
-                    int block = base/H_BLK+b;
+                    int block = first+b;
                     for (int i = task*H_BLK/tasks; i < (task+1)*H_BLK/tasks; ++i) {
                         size_t row = size_t(block)*H_BLK+i;
                         size_t wire = row/lanes;
@@ -249,14 +267,14 @@ struct BlockProver {
             for (auto &a : sums)
                 for (size_t l = 0; l < lanes; ++l)
                     for (int k = 0; k < 2; ++k) pair[k].w[l] = pair[k].w[l]+a[2*l+k];
-        }
+        });
     }
 
-    void startWires(int t, const u32 *bits) {
+    template<class Tiles> void startWires(int t, const Tiles &bits) {
         const auto &v = weights.tables[t];
         auto &pair = local[t];
         auto lane = buildEqTable(opening.point.data(),int(opening.point.size()));
-        const size_t lanes = lane.size(), pitch = size_t(h0.nBlks[t])*H_BLK/32;
+        const size_t lanes = lane.size();
         const int width = H_BLK/lanes;
         BinaryEvaluation lookup(lane);
         array<array<Fp3,K_COLS>,2> coeff{};
@@ -275,26 +293,31 @@ struct BlockProver {
             }
             p.w.resize(p.v.size());
         }
-        par(int(v.leafWire.size()),[&](int i) {
-            size_t row = size_t(i)*lanes;
-            for (int c = 0; c < K_COLS; ++c) {
-                const u32 *src = bits+pitch*c;
-                Fp3 x{};
-                if (lanes >= 8)
-                    x = lookup(reinterpret_cast<const u8 *>(src)+row/8);
-                else
-                    for (size_t l = 0; l < lanes; ++l)
-                        if ((src[row/32]>>((row+l)%32))&1) x = x+lane[l];
-                if (!x.isZero())
-                    for (int k = 0; k < 2; ++k)
-                        pair[k].w[i] = pair[k].w[i]+x*coeff[k][c];
-            }
+        bits.visit([&](int first,int n,auto &tile) {
+            size_t pitch = size_t(n)*H_BLK/32;
+            int count = std::min(n*width,int(v.leafWire.size())-first*width);
+            par(count,[&](int localWire) {
+                int i = first*width+localWire;
+                size_t row = size_t(localWire)*lanes;
+                for (int c = 0; c < K_COLS; ++c) {
+                    const u32 *src = tile.p+pitch*c;
+                    Fp3 x{};
+                    if (lanes >= 8)
+                        x = lookup(reinterpret_cast<const u8 *>(src)+row/8);
+                    else
+                        for (size_t l = 0; l < lanes; ++l)
+                            if ((src[row/32]>>((row+l)%32))&1) x = x+lane[l];
+                    if (!x.isZero())
+                        for (int k = 0; k < 2; ++k)
+                            pair[k].w[i] = pair[k].w[i]+x*coeff[k][c];
+                }
+            });
         });
     }
 
     template<class Tables>
     void prove(Hash &tr, const Tables &data, const LibraMaskFp3 &mask, OsakaZkProof &proof) {
-        for (int t = 0; t < OsakaVk::NUM_TABLES; ++t) collect(t,data[t].wBits.p);
+        for (int t = 0; t < OsakaVk::NUM_TABLES; ++t) collect(t,data[t].wBits);
         auto &point = opening.point;
         auto round = [&](QuadRound r) {
             auto m = mask.roundPoly(int(point.size()),point);
@@ -313,7 +336,7 @@ struct BlockProver {
         for (int k = 0; k < 16; ++k) {
             QuadRound msg = bin.polynomial();
             for (int t = 0; t < OsakaVk::NUM_TABLES; ++t) {
-                if (proof.log2Lanes[t]==k) startWires(t,data[t].wBits.p);
+                if (proof.log2Lanes[t]==k) startWires(t,data[t].wBits);
                 for (auto &p : local[t]) addProduct(msg,p.polynomial());
             }
             auto r = round(msg);
@@ -332,11 +355,13 @@ struct BlockProver {
             p.v.resize(p.w.size());
         }
         for (int t = 0; t < OsakaVk::NUM_TABLES; ++t) {
-            par(h0.nBlks[t]*K_COLS,[&](int idx) {
-                int c = idx%K_COLS, b = idx/K_COLS;
-                auto src = reinterpret_cast<const u8 *>(data[t].wBits.p);
-                evaluations[h0.blkOff[t]*K_COLS+idx] =
-                    lookup(src+size_t(c*h0.nBlks[t]+b)*(H_BLK/8));
+            data[t].wBits.visit([&](int first,int n,auto &tile) {
+                par(n*K_COLS,[&](int idx) {
+                    int c = idx%K_COLS, b = idx/K_COLS;
+                    auto src = reinterpret_cast<const u8 *>(tile.p);
+                    evaluations[(h0.blkOff[t]+first)*K_COLS+idx] =
+                        lookup(src+size_t(c*n+b)*(H_BLK/8));
+                });
             });
             par(h0.nBlks[t],[&](int b) {
                 int g = h0.blkOff[t]+b;

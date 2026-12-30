@@ -79,8 +79,8 @@ struct Radix64 {
         }
     }
 
-    // A joint Fp3 mix has at most 33 limbs. One fold suffices because
-    // the high part is at most 33 * 63 and Q36 = 2^36 - 303.
+    // A joint B4 and Fp3 mix has at most 81 limbs. The high part
+    // is at most 81*63 and Q36 = 2^36 - 303.
     static Weights reduce(Weights out) {
         for (auto &v : out)
             v = q36_add(v & ((1ULL<<36)-1),303*(v >> 36));
@@ -93,6 +93,51 @@ struct Radix64 {
         else accumulate(out,coins,w);
         return reduce(out);
     }
+
+    // Four radix-64 limbs per dot product. Accumulate the five bytes
+    // of each coin separately. Even the joint B4/field mix is bounded by
+    // 81 * 63 * 255 per lane. The final byte of the fifth coin uses only
+    // one lane of the seventh vector.
+    struct PackedCoins {
+        uint8x16_t rows[3][7]{};
+        void init(const Coins &coins) {
+            for (int i = 0; i < LIMBS; ++i)
+                for (int k = 0; k < 5; ++k)
+                    for (int j = 0; j < 5; ++j) {
+                        int idx = 5*j+k;
+                        rows[i/4][idx/4][(idx%4)*4+i%4] = u8(coins[i][k]>>(8*j));
+                    }
+        }
+    };
+    struct JointMix {
+        uint32x4_t sums[7]{};
+        template<int N = LIMBS>
+        inline void add(const PackedCoins &c, u64 x) {
+            static_assert(N==LIMBS || N==6);
+            if constexpr (N==6) x &= (1ULL<<36)-1;
+            auto raw = vreinterpretq_u8_u64(vcombine_u64(vcreate_u64(x),vdup_n_u64(0)));
+            const uint8x16_t idx{0,0,1,2,3,3,4,5,6,6,7,8};
+            const int8x16_t shift{0,-6,-4,-2,0,-6,-4,-2,0,-6,-4,-2};
+            auto a = vshlq_u8(vqtbl1q_u8(raw,idx),shift);
+            auto b = vshlq_u8(vqtbl1q_u8(raw,idx+vdupq_n_u8(1)),shift+vdupq_n_s8(8));
+            auto limbs = (a|b)&vdupq_n_u8(63);
+            for (int j = 0; j < 7; ++j) {
+                sums[j] = vdotq_laneq_u32(sums[j],c.rows[0][j],limbs,0);
+                sums[j] = vdotq_laneq_u32(sums[j],c.rows[1][j],limbs,1);
+                if constexpr (N==LIMBS)
+                    sums[j] = vdotq_laneq_u32(sums[j],c.rows[2][j],limbs,2);
+            }
+        }
+        Weights finish() const {
+            Weights w{};
+            for (int j = 0; j < 5; ++j)
+                for (int k = 0; k < 5; ++k) {
+                    int idx = 5*j+k;
+                    w[k] += u64(sums[idx/4][idx%4])<<(8*j);
+                }
+            return reduce(w);
+        }
+    };
 
     // For an internal boundary the very same signed residue digit occurs
     // negatively here and positively in the next segment.
@@ -137,6 +182,11 @@ struct RadixAccumulator {
         int count = 0, group = 0;
         Radix64::Sums sums{};
         Radix64::Coins coins{};
+        Radix64::PackedCoins packed{};
+        void setCoins(const Radix64::Coins &source) {
+            coins = source;
+            packed.init(coins);
+        }
         u64 target = 0;
     };
     const PlanarOsakaHop0Layout &layout;
@@ -159,7 +209,7 @@ struct RadixAccumulator {
         if (!witness) {
             rhs = {};
             for (auto &row : maskWeights) row.assign(PlanarOsakaLibraLayout::OFF_K0*64,0);
-            for (int i = 0; i < COUNT; ++i) chain[i].coins = Radix64::sample(seed,i,0);
+            for (int i = 0; i < COUNT; ++i) chain[i].setCoins(Radix64::sample(seed,i,0));
         }
     }
     static u64 modulus(int q) {
@@ -189,7 +239,7 @@ struct RadixAccumulator {
                 auto target = Radix64::mix(ch.coins, ch.target);
                 for (int k = 0; k < 5; ++k) rhs[k] = q36_add(rhs[k],target[k]);
             }
-            ch.coins = next;
+            ch.setCoins(next);
         }
         ++ch.group;
         ch.count = 0;
@@ -244,12 +294,54 @@ struct RadixAccumulator {
         ++chain[q].count;
         ++chain[q+1].count;
         ++chain[q+2].count;
-        Radix64::Weights w{};
-        Radix64::accumulate(w,chain[q].coins,x.a);
-        Radix64::accumulate(w,chain[q+1].coins,x.b);
-        Radix64::accumulate(w,chain[q+2].coins,x.c);
-        add(ring,e,Radix64::reduce(w));
+        Radix64::JointMix mix;
+        mix.add(chain[q].packed,x.a);
+        mix.add(chain[q+1].packed,x.b);
+        mix.add(chain[q+2].packed,x.c);
+        add(ring,e,mix.finish());
     }
+    // One segment normally covers an entire ring. Fuse all equations
+    // for each coefficient, falling back to scalar carry handling on
+    // the ring that straddles a boundary.
+    template<class Field, class Prime = std::nullptr_t>
+    void dense(int q, size_t ring, Field field, Prime prime = nullptr) {
+        constexpr int samples = std::is_same_v<Prime,std::nullptr_t> ? 0 :
+                                PlanarQuoBankLayout::NUM_V4_SAMPLES;
+        constexpr int fields = std::is_same_v<Field,std::nullptr_t> ? 0 : 3;
+        bool simple = !witness;
+        for (int k = 0; k < samples; ++k)
+            simple &= chain[k].count <= Radix64::CAPACITY-64;
+        for (int k = q; k < q+fields; ++k)
+            simple &= chain[k].count <= Radix64::CAPACITY-64;
+        if (!simple) {
+            for (int i = 0; i < 64; ++i) {
+                if constexpr (samples)
+                    for (int k = 0; k < samples; ++k) term(k,ring,i,prime(k,i));
+                if constexpr (fields) term3(q,ring,i,field(i));
+            }
+            return;
+        }
+        flush();
+        for (int k = 0; k < samples; ++k) chain[k].count += 64;
+        for (int k = q; k < q+fields; ++k) chain[k].count += 64;
+        Ring out;
+        out.lo = 0;
+        out.hi = 64;
+        for (int i = 0; i < 64; ++i) {
+            Radix64::JointMix mix;
+            if constexpr (samples)
+                for (int k = 0; k < samples; ++k) mix.add<6>(chain[k].packed,prime(k,i));
+            if constexpr (fields) {
+                Fp3 x = field(i);
+                mix.add(chain[q].packed,x.a);
+                mix.add(chain[q+1].packed,x.b);
+                mix.add(chain[q+2].packed,x.c);
+            }
+            out.w[i] = mix.finish();
+        }
+        sink(worker,ring,out);
+    }
+
     void target3(int q, Fp3 x) {
         chain[q].target = x.a;
         chain[q+1].target = x.b;
@@ -297,6 +389,57 @@ struct RadixAccumulator {
     void finish() {
         for (int q = 0; q < COUNT; ++q) advance(q,true);
         if (!witness) flush();
+    }
+};
+
+// Dot up to 320 field scalars against eight coefficients each. With
+// h=2^18, xy = lo + h*(sum-lo-hi) + h^2*hi. All three component
+// sums fit below 2^47 before the final reconstruction.
+struct BridgeBasis {
+    struct Half { uint32x4_t low,high,both; };
+    struct Entry { Half part[2]; };
+    array<array<Entry,5>,64> basis;
+
+    explicit BridgeBasis(const array<array<K0_36,64>,5> &weights) {
+        for (int i = 0; i < 64; ++i)
+            for (int k = 0; k < 5; ++k)
+                for (int j = 0; j < 2; ++j) {
+                    u32 l[4],h[4];
+                    for (int b = 0; b < 4; ++b) {
+                        u64 x = weights[k][i].c[4*j+b];
+                        l[b] = x&0x3ffff;
+                        h[b] = x>>18;
+                    }
+                    auto &w = basis[i][k].part[j];
+                    w.low = vld1q_u32(l);
+                    w.high = vld1q_u32(h);
+                    w.both = w.low+w.high;
+                }
+    }
+
+    K0_36 dot(const RadixAccumulator::Ring &ring) const {
+        uint64x2_t lo[4]{},hi[4]{},sum[4]{};
+        for (int i = ring.lo; i < ring.hi; ++i)
+            for (int k = 0; k < 5; ++k) {
+                u64 x = ring[i][k];
+                u32 a = x&0x3ffff, b = x>>18;
+                for (int j = 0; j < 2; ++j) {
+                    const auto &v = basis[i][k].part[j];
+                    lo[2*j] = vmlal_n_u32(lo[2*j],vget_low_u32(v.low),a);
+                    lo[2*j+1] = vmlal_high_n_u32(lo[2*j+1],v.low,a);
+                    hi[2*j] = vmlal_n_u32(hi[2*j],vget_low_u32(v.high),b);
+                    hi[2*j+1] = vmlal_high_n_u32(hi[2*j+1],v.high,b);
+                    sum[2*j] = vmlal_n_u32(sum[2*j],vget_low_u32(v.both),a+b);
+                    sum[2*j+1] = vmlal_high_n_u32(sum[2*j+1],v.both,a+b);
+                }
+            }
+        K0_36 result;
+        for (int i = 0; i < 8; ++i) {
+            u64 l = lo[i/2][i%2], h = hi[i/2][i%2];
+            u64 cross = sum[i/2][i%2]-l-h;
+            result.c[i] = q36_reduce(l+(u128(cross)<<18)+(u128(h)<<36));
+        }
+        return result;
     }
 };
 

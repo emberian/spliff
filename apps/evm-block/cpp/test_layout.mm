@@ -8,8 +8,12 @@ static void checkRadixBridge() {
     // including a full low limb and the highest possible input bit.
     for (u64 value : array<u64,6>{0,1,UINT32_MAX,1ULL<<32,PRIME_P-1,UINT64_MAX}) {
         Radix64::Weights combined{}, reference{};
+        Radix64::JointMix mix;
         for (int q = 8; q < 11; ++q) {
             auto coins = Radix64::sample({},q,1);
+            Radix64::PackedCoins packed;
+            packed.init(coins);
+            mix.add(packed,value);
             Radix64::accumulate(combined,coins,value);
             auto single = Radix64::mix(coins,value);
             for (int k = 0; k < 5; ++k) {
@@ -20,7 +24,33 @@ static void checkRadixBridge() {
                 reference[k] = (reference[k]+sum)%Q36;
             }
         }
-        require(Radix64::reduce(combined)==reference,"radix joint mix");
+        require(Radix64::reduce(combined)==reference && mix.finish()==reference,"radix joint mix");
+        for (int q = 0; q < 8; ++q) {
+            auto coins = Radix64::sample({},q,1);
+            Radix64::PackedCoins packed;
+            packed.init(coins);
+            mix.add<6>(packed,value);
+            Radix64::accumulate<6>(combined,coins,value);
+        }
+        require(Radix64::reduce(combined)==mix.finish(),"radix field and B4 mix");
+    }
+    // Compare dense bridge contraction against direct u128 products,
+    // with all coefficients near the modulus and with random inputs.
+    Hash seed("osaka/test/bridge_dot");
+    Sample sample(seed);
+    for (bool random : {false,true}) {
+        array<array<K0_36,64>,5> weights;
+        RadixAccumulator::Ring ring;
+        ring.lo = random ? 11 : 0;
+        ring.hi = random ? 57 : 64;
+        K0_36 sum{};
+        for (int k = 0; k < 5; ++k)
+            for (int e = 0; e < 64; ++e) {
+                for (auto &x : weights[k][e].c) x = random ? sample.limbFp()%Q36 : Q36-1;
+                ring.w[e][k] = random ? sample.limbFp()%Q36 : Q36-1;
+                if (e >= ring.lo && e < ring.hi) sum = sum+weights[k][e].scale(ring.w[e][k]);
+            }
+        require(BridgeBasis(weights).dot(ring)==sum,"bridge basis dot");
     }
     PlanarOsakaHop0Layout layout;
     layout.carryBegin = layout.carryCols = 1;
@@ -332,6 +362,7 @@ static void checkSumcheck() {
         }
     LibraMaskK0 mask(nv, seed.digest(), 1);
     Hash tr = seed;
+    Hash streamed = seed;
     auto work = q;
     vector<RoundK0_36> rounds;
     vector<K0_36> point, replay;
@@ -348,6 +379,21 @@ static void checkSumcheck() {
         refQ = refQ + q[i] * eq[i];
     }
     require(refW == wAt && refQ == qAt, "outer direct evaluation");
+    vector<RoundK0_36> compact;
+    vector<K0_36> challenges;
+    vector<u64> images;
+    K0_36 a,b;
+    auto read = [&](size_t i) {
+        Hop0Slots::Slots out{};
+        std::copy_n(q.data()+((i/r)*(1<<nr)+i%r)*8,8,out.data());
+        return out;
+    };
+    proveStreamedSlots(digits.data(),m,r,read,target,mask,streamed,compact,challenges,images,a,b);
+    require(streamed.digest()==tr.digest() && challenges==point && a==wAt && b==qAt &&
+            images==eval,"streamed outer transcript");
+    for (int k = 0; k < nv; ++k)
+        require(compact[k].at0==rounds[k].at0 && compact[k].at1==rounds[k].at1 &&
+                compact[k].leading==rounds[k].leading,"streamed outer polynomial");
     auto eqR = buildEqK0_36(std::span<const K0_36>(point.data() + 3, nr));
     for (int c = 0; c < m; ++c)
         for (int s = 0; s < 8; ++s) {
@@ -371,13 +417,13 @@ static void checkBlockTranspose() {
     TableArray<vector<i16>> scales;
     Hash tr("osaka/test/block_point");
     Sample rnd(tr);
-    struct Data { spliff::SharedBuf<u32> wBits; };
+    struct Data { PackedEpochs wBits; };
     TableArray<Data> data;
     struct Hit { int t,b,c,i; };
     vector<Hit> hits;
     for (int t = 0; t < OsakaVk::NUM_TABLES; ++t) {
         int k = t%17;
-        int n = t == 9 ? 311 : 3+(t%3);
+        int n = t == 9 ? 311 : t == 15 ? 65 : 3+(t%3);
         vk.tables[t].n = n;
         proof.log2Lanes[t] = k;
         rnd.sampleSmallMatrix(alpha[t].data(),alpha[t].size(),127);
@@ -398,7 +444,7 @@ static void checkBlockTranspose() {
     PlanarOsakaHop0Layout h;
     h.init(vk,proof.log2Lanes);
     for (int t = 0; t < OsakaVk::NUM_TABLES; ++t) {
-        auto &bits = data[t].wBits;
+        spliff::SharedBuf<u32> bits;
         bits.alloc(size_t(h.nBlks[t])*K_COLS*(H_BLK/32),false);
         std::fill_n(bits.p,bits.n,0);
         for (int b = 0; b < h.nBlks[t]; ++b) {
@@ -410,11 +456,21 @@ static void checkBlockTranspose() {
                 hits.push_back({t,b,c,i});
             }
         }
+        data[t].wBits.append(0,K_COLS,h.nBlks[t],bits.p);
     }
     spliff::SharedBlockBin1 key(false);
     key.expand(spliff::Hash("osaka/test/block_bin"));
     BlockTranspose v;
     v.init(tr,key,scales,top,mask,a,d,lf,bp,wl,wb);
+    for (int i = 0; i < H_BLK; i += 113) {
+        Fp3 ref{};
+        for (int j = 0; j < BIN1_ROWS; ++j) {
+            auto *src = key.raw.p+j*2*(H_BLK/32);
+            if ((src[i/32]>>(i%32))&1) ref = ref+v.binRow[j];
+            if ((src[i/32+H_BLK/32]>>(i%32))&1) ref = ref-v.binRow[j];
+        }
+        require(ref==v.bin[i],"Bin1 transpose reference");
+    }
     Hash replay = tr;
     LibraMaskFp3 libra;
     libra.sampleRandom(h.blockDepth(),tr.digest(),"osaka/test/block_mask");

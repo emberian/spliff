@@ -46,7 +46,23 @@ struct SharedImageFold {
     static constexpr int blind = BlockImage::blindSize;
     static_assert(panel*PlanarOsakaHop0Layout::BETA_BOUND*128 < 1<<24);
     vector<i8> digits = vector<i8>(size_t(panel)*block);
-    vector<i64> sums = vector<i64>(size_t(T_FOLD)*block);
+    vector<i32> sums;
+    vector<i64> wide;
+
+    explicit SharedImageFold(int blocks) {
+        i64 bound = i64(blocks)*PlanarOsakaHop0Layout::BETA_BOUND*42;
+        if (bound <= INT32_MAX) sums.resize(size_t(T_FOLD)*block);
+        else wide.resize(size_t(T_FOLD)*block);
+    }
+
+    void pack(int j,int ring,int planes,i8 *out) const {
+        size_t offset = size_t(j)*block+ring*64;
+        if (wide.empty()) {
+            i64 values[64];
+            std::copy_n(sums.data()+offset,64,values);
+            pack_ring_planar_i64(values,planes,out);
+        } else pack_ring_planar_i64(wide.data()+offset,planes,out);
+    }
     vector<i64> rFold = vector<i64>(T_FOLD*blind);
     array<float,T_FOLD*panel> beta{};
     int pending = 0;
@@ -75,9 +91,13 @@ struct SharedImageFold {
                     std::copy_n(digits.data()+b*block+off,n,input.data()+b*tile);
                 cblas_sgemm(CblasRowMajor,CblasNoTrans,CblasNoTrans,T_FOLD,n,pending,
                             1.f,beta.data(),panel,input.data(),tile,0.f,out.data(),tile);
-                for (int j = 0; j < T_FOLD; ++j)
-                    for (int i = 0; i < n; ++i)
-                        sums[j*block+off+i] += i64(out[j*tile+i]);
+                auto accumulate = [&](auto &dest) {
+                    for (int j = 0; j < T_FOLD; ++j)
+                        for (int i = 0; i < n; ++i)
+                            dest[j*block+off+i] += i32(out[j*tile+i]);
+                };
+                if (wide.empty()) accumulate(sums);
+                else accumulate(wide);
             }
         });
         pending = 0;

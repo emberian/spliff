@@ -29,6 +29,8 @@ static OsakaZkProof buildTranscriptConsistentShell(const OsakaVk &vk, const Publ
     tr.bytes(pf.log2Lanes.data(), pf.log2Lanes.size());
     tr.bytes(pf.u1_pre_j.data(), sizeof(pf.u1_pre_j));
     tr.bytes(pf.u_libra.data(), sizeof(pf.u_libra));
+    pf.u_quo.fill(13);
+    tr.put(pf.u_quo);
 
     Digest seedJ{};
     {
@@ -42,8 +44,8 @@ static OsakaZkProof buildTranscriptConsistentShell(const OsakaVk &vk, const Publ
     Fp3 zetaBus = squeezeFp3(tr, "zeta_bus");
     (void)squeezeFp3(tr, "zeta_poly");
 
-    vector<Fp3> tauBp(bpDepth);
-    for (int k = 0; k < bpDepth; k++)
+    vector<Fp3> tauBp(bpDepth-OsakaZkProof::portBits(vk));
+    for (int k = 0; k < int(tauBp.size()); k++)
         tauBp[k] = squeezeFp3(tr, "tau_bp");
     array<Fp3, 29> alphaCh{};
     for (int c = 1; c <= 28; c++)
@@ -135,7 +137,6 @@ static OsakaZkProof buildTranscriptConsistentShell(const OsakaVk &vk, const Publ
     // Step 3: Fill Hop-0 commitments and outer hop rounds
     pf.blockRounds.resize(h0.blockDepth());
     pf.u_pre0_root.fill(11);
-    pf.u_quo.fill(13);
     pf.hop0_bridge_evals.fill(0);
     pf.leaf_lq_lifts.fill(0);
 
@@ -152,8 +153,8 @@ static OsakaZkProof buildTranscriptConsistentShell(const OsakaVk &vk, const Publ
     }
 
     // Step 4: Attempt to forge terminal opening `(leaf_t, leaf_u_cross, z_terminal)` without a valid witness
-    pf.leaf_t.assign(size_t(spec.m_leaf + 1) * spec.kb_leaf * 64, 0ULL);
-    pf.leaf_u_cross.assign(size_t(spec.m_leaf) * (spec.m_leaf + 1) * 64, 0ULL);
+    pf.leaf_t.assign(size_t(spec.m_leaf) * spec.kb_leaf * 64, 0ULL);
+    pf.leaf_u_cross.assign(size_t(spec.m_leaf) * spec.m_leaf * 64, 0ULL);
     pf.z_terminal.assign(size_t(spec.r_leaf) * 64, 0LL);
 
     if (variant == 1) {
@@ -163,8 +164,11 @@ static OsakaZkProof buildTranscriptConsistentShell(const OsakaVk &vk, const Publ
         vector<u64> tG;
         pk.leaf_key.commit_cols_fast_slots(pf.z_terminal.data(), pf.z_terminal.size(), 1,
                                            spec.r_leaf, spec.kb_leaf, tG);
-        std::copy(tG.begin(), tG.end(),
-                  pf.leaf_t.begin() + size_t(spec.m_leaf) * spec.kb_leaf * 64);
+        Hash h = tr;
+        h.bytes(pf.leaf_t.data(),pf.leaf_t.size()*sizeof(u64));
+        h.bytes(tG.data(),tG.size()*sizeof(u64));
+        h.bytes(pf.leaf_u_cross.data(),pf.leaf_u_cross.size()*sizeof(u64));
+        pf.terminalSeed = h.digest();
     } else if (variant == 2) {
         // Exceed `leaf_linf_bound`
         pf.z_terminal[0] = spec.leaf_linf_bound + 5;

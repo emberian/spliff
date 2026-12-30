@@ -44,7 +44,17 @@ struct ConeTable {
     u32 hintCount = 0;
     vector<u32> rows;
     vector<u32> outWires;
-    vector<vector<AffineTerm>> ops;
+    // Flat offsets keep the reverse sweep contiguous and avoid a heap
+    // allocation for every affine gate. Offsets survive table copies.
+    struct Operations {
+        vector<u32> offsets;
+        vector<AffineTerm> terms;
+        size_t size() const { return offsets.empty() ? 0 : offsets.size()-1; }
+        bool empty() const { return !size(); }
+        std::span<const AffineTerm> operator[](size_t i) const {
+            return {terms.data()+offsets[i],offsets[i+1]-offsets[i]};
+        }
+    } ops;
     vector<GateInst> gates;
     vector<BusPortSpec> busPorts;
     vector<PolyPortSpec> polyPorts;
@@ -67,20 +77,22 @@ struct ConeTable {
         return buf;
     }
 
-    void load(const std::filesystem::path &dir, const string &tblName, Hash &vkHash) {
+    void decode(const string &tblName, std::span<const u8> cone, std::span<const u8> meta) {
         name = tblName;
         // 1. Parse CONE1
         {
-            auto buf = slurp(dir / (tblName + ".cone"), vkHash);
+            auto buf = cone;
             size_t pos = 0;
             auto getByte = [&]() -> u8 {
                 require(pos < buf.size(), "CONE1 EOF");
                 return buf[pos++];
             };
             auto getU32 = [&]() -> u32 {
-                u32 v = 0;
-                for (int s = 0; s < 32; s += 8)
-                    v |= u32(getByte()) << s;
+                require(pos+4 <= buf.size(),"short descriptor integer");
+                u32 v;
+                memcpy(&v,buf.data()+pos,4);
+                if constexpr (std::endian::native==std::endian::big) v = __builtin_bswap32(v);
+                pos += 4;
                 return v;
             };
             require(buf.size() >= 7 && memcmp(buf.data(), "CONE1 ", 6) == 0, "CONE1 magic");
@@ -112,7 +124,9 @@ struct ConeTable {
             base = wbase + n;
             rows.resize(n);
             outWires.resize(outputs);
-            ops.resize(opCount);
+            ops.offsets.resize(opCount+1);
+            ops.terms.clear();
+            ops.terms.reserve((buf.size()-pos)/5);
             for (u32 &r : rows) {
                 r = getU32();
                 require(r < base + opCount, "CONE1 row wire out of range");
@@ -124,29 +138,32 @@ struct ConeTable {
             for (u32 i = 0; i < opCount; i++) {
                 u8 len = getByte();
                 require(len >= 1 && len <= 9, "CONE1 op arity");
-                ops[i].resize(len);
+                ops.offsets[i] = u32(ops.terms.size());
                 for (u8 j = 0; j < len; j++) {
                     u32 src = getU32();
                     i8 sc = i8(getByte());
                     require(src > 0 && src < base + i && sc != 0, "CONE1 op term bounds");
-                    ops[i][j] = {src, sc};
+                    ops.terms.push_back({src,sc});
                 }
             }
+            ops.offsets[opCount] = u32(ops.terms.size());
             require(pos == buf.size(), "CONE1 trailing bytes");
         }
 
         // 2. Parse ZMETA1
         {
-            auto buf = slurp(dir / (tblName + ".zmeta"), vkHash);
+            auto buf = meta;
             size_t pos = 0;
             auto getByte = [&]() -> u8 {
                 require(pos < buf.size(), "ZMETA1 EOF");
                 return buf[pos++];
             };
             auto getU32 = [&]() -> u32 {
-                u32 v = 0;
-                for (int s = 0; s < 32; s += 8)
-                    v |= u32(getByte()) << s;
+                require(pos+4 <= buf.size(),"short descriptor integer");
+                u32 v;
+                memcpy(&v,buf.data()+pos,4);
+                if constexpr (std::endian::native==std::endian::big) v = __builtin_bswap32(v);
+                pos += 4;
                 return v;
             };
             require(buf.size() >= 8 && memcmp(buf.data(), "ZMETA1 ", 7) == 0, "ZMETA1 magic");
@@ -521,9 +538,15 @@ struct OsakaVk {
         h.put(u64(1)); // Ethereum Mainnet chainId = 1
         const char *forkName = "Osaka";
         h.bytes(forkName, 5);
-        for (int i = 0; i < NUM_TABLES; i++) {
-            tables[i].load(emittedDir, TABLE_NAMES[i], h);
+        array<vector<u8>,NUM_TABLES> cones,meta;
+        for (int i = 0; i < NUM_TABLES; ++i) {
+            string name = TABLE_NAMES[i];
+            cones[i] = ConeTable::slurp(emittedDir/(name+".cone"),h);
+            meta[i] = ConeTable::slurp(emittedDir/(name+".zmeta"),h);
         }
+        parChecked(NUM_TABLES,[&](int i) {
+            tables[i].decode(TABLE_NAMES[i],cones[i],meta[i]);
+        });
         auto lutBytes = ConeTable::slurp(emittedDir / "osaka_opcode_lut.bin", h);
         require(lutBytes.size() == 256 * 10 * 4, "osaka_opcode_lut.bin size");
         memcpy(opcodeLut.data(), lutBytes.data(), lutBytes.size());

@@ -25,6 +25,7 @@ int main() {
                 table.rows.push_back(i+table.wbase);
             }
             table.busPorts = {{1,true,{2},{3,4}}, {1,false,{2},{3,4}}};
+            if (t==3) table.busPorts.push_back({2,true,{0},{2}});
             rows[t].init(table.hintCount);
             rows[t].fillRows(t == 2 ? 16385 : 129, [t](size_t i, u64 *row) {
                 row[0] = (i + t) % 8;
@@ -52,7 +53,24 @@ int main() {
         }
         proof.u_eval[0] = q36_add(proof.u_eval[0],1);
         reject("changed block evaluation root accepted");
-        printf("PASS synthetic two-block cascade round trip and four block opening mutations\n");
+        proof.u_eval[0] = q36_sub(proof.u_eval[0],1);
+        auto &lastPort = proof.bpRounds.back().c2;
+        lastPort = lastPort+Fp3::one();
+        reject("changed port round accepted");
+        lastPort = lastPort-Fp3::one();
+        proof.terminalSeed[0] ^= 1;
+        reject("changed terminal seed accepted");
+        proof.terminalSeed[0] ^= 1;
+        for (auto *x : {&proof.u_quo[0],&proof.leaf_t[0],&proof.leaf_u_cross[64]}) {
+            *x = q36_add(*x,1);
+            reject("changed late mask, terminal tag or cross term accepted");
+            *x = q36_sub(*x,1);
+        }
+        ++proof.z_terminal[0];
+        reject("changed Gaussian response accepted");
+        --proof.z_terminal[0];
+        require(data==proof.serialize(),"cascade mutations restored");
+        printf("PASS synthetic two-block cascade round trip and ten targeted mutations\n");
     } catch (const std::exception &e) {
         fprintf(stderr, "FAIL %s\n",e.what());
         return 1;
