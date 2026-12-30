@@ -29,7 +29,11 @@ mod alloc_impl {
 
     #[inline]
     fn class_for(layout: Layout) -> (usize, usize) {
-        let size = layout.size().max(layout.align()).max(16).next_power_of_two();
+        let size = layout
+            .size()
+            .max(layout.align())
+            .max(16)
+            .next_power_of_two();
         let cls = (size.trailing_zeros() as usize).saturating_sub(4).min(31);
         (cls, 16usize << cls)
     }
@@ -95,7 +99,8 @@ static KEY: Cell<Option<Prepared>> = Cell(UnsafeCell::new(None));
 pub extern "C" fn alloc_buf(len: usize) -> *mut u8 {
     unsafe {
         let v = &mut *BUF.0.get();
-        if len > 64 << 20 || v.try_reserve(len.saturating_sub(v.len())).is_err() {
+        // A full slot has roughly 81 MiB of canonical tables and fixed links.
+        if len > 128 << 20 || v.try_reserve(len.saturating_sub(v.len())).is_err() {
             return core::ptr::null_mut();
         }
         v.resize(len, 0);
@@ -123,8 +128,7 @@ pub extern "C" fn verify_receipt(stmt: usize, n: usize, proof: usize, m: usize) 
     unsafe {
         let key = &*KEY.0.get();
         let buf = &*BUF.0.get();
-        let (Some(vk), Some(s), Some(p)) =
-            (key.as_ref(), view(buf, stmt, n), view(buf, proof, m))
+        let (Some(vk), Some(s), Some(p)) = (key.as_ref(), view(buf, stmt, n), view(buf, proof, m))
         else {
             return false;
         };
@@ -134,7 +138,13 @@ pub extern "C" fn verify_receipt(stmt: usize, n: usize, proof: usize, m: usize) 
 
 #[cfg(not(feature = "wasm-folded"))]
 fn prepare(bytes: &[u8]) -> Option<Prepared> {
-    spliff_core::SrelBundle::decode(bytes).map(Prepared::from_srel)
+    let srel = spliff_core::SrelBundle::decode(bytes)?;
+    // The decoder accepts canonical encodings only. Keep a single copy
+    // of the wire bytes in linear memory while preparing large keys.
+    Some(Prepared::from_srel_with_digest(
+        srel,
+        *blake3::hash(bytes).as_bytes(),
+    ))
 }
 
 #[cfg(feature = "wasm-folded")]

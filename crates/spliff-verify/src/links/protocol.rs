@@ -52,6 +52,13 @@ pub fn less(u: &[F], t: &[F]) -> F {
     v
 }
 pub type Linear = Vec<(usize, F)>;
+#[cfg(target_family = "wasm")]
+mod selectors;
+#[cfg(target_family = "wasm")]
+pub use selectors::Selectors;
+#[cfg(not(target_family = "wasm"))]
+pub type Selectors = Linear;
+
 pub type Limbs = Vec<(usize, usize, F)>;
 #[derive(Clone)]
 pub enum Factor {
@@ -60,7 +67,7 @@ pub enum Factor {
     Limbs(Limbs),
     Eq(Vec<F>),
     /// Weighted public row selectors for a cohort of fixed links.
-    Select(Linear),
+    Select(Selectors),
     /// Multilinearization of eq(x,u) eq(y,u) on Boolean u.
     Pair(Vec<F>, Vec<F>),
     Lt(Vec<F>),
@@ -537,7 +544,7 @@ fn bindings(
         return Some(F::ZERO);
     };
     let mut grouped = BTreeMap::<(usize, Option<u32>), Limbs>::new();
-    let mut columns = BTreeMap::<(usize, u32, u32), Linear>::new();
+    let mut columns = BTreeMap::<(usize, u32, u32), Selectors>::new();
     // All reads have been absorbed. There is no intervening prover
     // message, even when fixed bindings alternate with read consumers.
     // Only the fixed limbs share this XOF. Other challenges keep their tags.
