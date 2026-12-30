@@ -1,6 +1,6 @@
-\section{Collaborative Proving and Split-Accumulation Recursion}\label{sec:extensions}
+\section{Collaborative Proving and Recursive Verification of Direct Receipts}\label{sec:extensions}
 
-The column fold in \cref{sec:fold} reduces the number of interactions between cooperating provers. The linear opening in \cref{sec:closure} also admits a separate application to recursive accumulation.
+The column fold in \cref{sec:fold} reduces the number of interactions between cooperating provers. The linear opening in \cref{sec:closure} also admits a separate application: a parent relation can verify a direct child receipt.
 
 \subsection{co-SPLIFF over Replicated Shares}
 
@@ -64,22 +64,36 @@ A bounded uniform mask shifted by $cx$ has witness-dependent support, and partic
 The Gram diagonal also reveals the weight of each binary column.
 The experiments establish arithmetic and wire compatibility. End-to-end statistical zero knowledge would require a separate distributed sampling and disclosure argument.
 
-\subsection{Split-Accumulation Recursion and Unbounded-Depth IVC}
+\subsection{Recursive Verification of Direct Receipts}
 
-Checking a child \code{SPLF60} receipt inside a parent \code{.srel} circuit faces two obstacles: multiplying by the fixed terminal matrix $A_{\rm term}$ inside the circuit inflates witness width, and naive recursive folding grows witness norms exponentially with depth.
-We address both via native integer limb checks, 16-point cyclic NTT field arithmetic, and deferred split-accumulation.
+A parent \code{.srel} relation verifies a child \code{SPLF60} receipt of the direct one-column format.
+It recomputes the child transcript with BLAKE3 rows, checks the sumcheck and the three projections, bounds the response, and checks the terminal equation $[A_{\rm term}\ I](z,e)=u$.
+The enclosing proof uses the folded format, for which the artifact has no in-circuit verifier.
+A second level of recursion and incrementally verifiable computation (IVC) are therefore not provided.
 
-\paragraph{Native integer limb and 16-point NTT building blocks.}
-Every canonical child key entry $A_i\in[0,P_{60})$ decomposes uniquely into four 15-bit public constants $A_i=\sum_{m<4}2^{15m}A_{i,m}$.
-Expanding signed 28-bit response coordinates linearly in certified bits ($b_{\rm lo}+2^{14}b_{\rm hi}-2^{28}s$, $s\in\B$) keeps each folded 14-bit partial limb dot product over $N\le 4{,}096$ coordinates (folded bit bound $\le 16{,}384$) below $2^{55}<P_{60}/2$, lifting the child congruence modulo $P_{60}$ inside linear (V8) ports with zero multiplication gates (assuming a claim below $2^{55}$ and quotient $|Q|\le 2^{42}$).
-For Euclidean norm checks on $|z_i|<2^{28}$ (represented in sign-magnitude with four unsigned bytes, top byte $<16$), four one-hot byte lookups supply the individual byte squares; given certified squares of the six pair sums (indices in $0,\dots,510$), the polarization identity $2b_jb_k=(b_j+b_k)^2-b_j^2-b_k^2$ reconstructs $z_i^2$ linearly, and an $L$-bit nonnegative slack decomposition certifies $\sum z_i^2\le B_v^2$ (complete for $B_v^2<2^L$).
-Finally, because $16\mid(P_{60}-1)$ with primitive 16th root $\zeta$, every \code{Slot8} product modulo $X^8-\zeta^{2s+1}$ factors through a 16-point cyclic NTT and public linear fold using 16 base-field multiplications instead of 64 schoolbook products.
+\paragraph{Fixed-key matrix check without multiplication gates.}
+Each response slot value in $[0,P_{60})$ is split into three 20-bit digits.
+For every slot, output position and digit, one weighted linear row sums the digits against the centered key entries and is reduced modulo $P_{60}$ by an explicit signed quotient; a recombination row with weights $2^{20d}$ compares the three sums with $u-e$.
+Each integer identity is checked in radix $2^{23}$ with signed carries and no carry out of the last digit.
+Every row has coefficient $\ell_1$ norm at most $2^{42}$, so with $K=1{,}024$ columns and fold coefficients of magnitude at most 127 a folded row value stays below $P_{60}/2$, and a row that vanishes modulo $P_{60}$ vanishes over $\Z$.
+Response coordinates are 32-bit two's-complement words. Range rows bound each coordinate, and squares formed from AND gates are summed in a chained 72-bit accumulator against the Euclidean cap.
+Products of two private field elements are checked modulo 23 pairwise coprime integers whose product exceeds $2^{124}$.
+Because $16\mid(P_{60}-1)$ with primitive 16th root $\zeta$, every \code{Slot8} product modulo $X^8-\zeta^{2s+1}$ factors through a 16-point cyclic NTT and public linear fold using 16 base-field multiplications instead of 64 schoolbook products.
 
-\paragraph{Norm bounds for split accumulation.}
-Rather than executing $A_{\rm term}z$ in-circuit, a split-accumulation step defers the linear relation $AW=U$ into a short accumulator instance $U\in R_{60}^{\rm rank}$.
-To prevent exponential norm growth across steps, the prover folds $(U_0,W_0)$ and $(U_1,W_1)$ under a short quinary challenge $q$ ($\norm{q}_1\le L_q$), splits $W_{\rm fold}=D_0+(2h)D_1$ into balanced digits $|D_m|\le h$, commits $T_m=AD_m$, and re-folds under a second quinary challenge $q'$ to obtain $W_{\rm next}=D_0+q'D_1$ and $U_{\rm next}=T_0+q'T_1$.
-The in-circuit verifier checks only the two linear target equations $T_0+(2h)T_1=U_0+qU_1$ and $U_{\rm next}=T_0+q'T_1$ in $R_{60}^{\rm rank}$ with zero $A_{\rm term}z$ products.
-Whenever $(1+L_q)h\le B_\infty$ and $(1+L_q)B_\infty\le 2h^2-h$ (certified at $h=8{,}192,L_q=16,B_\infty=139{,}264$), the output satisfies $\norm{W_{\rm next}}_\infty\le B_\infty$ identically at every step, and two quinary forks extract $(D_0,D_1,W_0,z_{\rm step})$ via two-column unmixing.
+\paragraph{Extension chains.}
+An extension is a pair of folded proofs that verifies one child and carries two chain values and an application state.
+Its statements list the child key, the chain values before and after, and the states before and after, where $s'=\mathrm{BLAKE3}(s\,\|\,x)$ for a private 32-byte input $x$ is computed inside the proof.
+Every statement byte is a public wire.
+Prover work per extension does not depend on the position.
+A verifier that holds the head before an extension checks that extension in constant work; checking a history from the genesis head verifies every extension.
+The extension proof does not verify its predecessor, so this is a chain of proofs and not IVC.
 
-For a fixed proof system with uniform outer size and work bounds and per-node extraction implications, iterating this step yields unbounded-depth incrementally verifiable computation (IVC) with $O(1)$ tip size and verifier work, invariant accumulator norm $\norm{W_T}_\infty\le B_\infty$ for every chain height $T$, and linear additive error budget $(T+1)(\eps_{\rm step}+\eps_{\rm acc})$ (at hypothetical per-slot allowance $\eps_{\rm step}+\eps_{\rm acc}\le 2^{-160}$, height $T=10^9$ stays below $2^{-130}<2^{-128}$).
-Analogously, depth-$d$ $K$-ary proof-carrying data (PCD) inherits uniform outer cost bounds with additive tree budget $(\sum_{j<d}K^j)\eps_o+K^d\eps_l$ (assigning $2^{-150}$ to each of $4{,}369$ internal nodes and $65{,}536$ leaves at $K=16,d=4$ yields $69{,}905\cdot 2^{-150}<2^{-133}$).
+\paragraph{Norm-resetting accumulation does not bind.}
+A tempting alternative defers the terminal equation into an accumulator $(U,W)$ with $[A\ I]W=U$.
+The prover folds $(U_0,W_0)$ and $(U_1,W_1)$ under a short quinary challenge $q$ ($\norm{q}_1\le L_q$), splits $W_{\rm fold}=D_0+(2h)D_1$ into balanced digits, commits $T_m=[A\ I]D_m$, and re-folds under a second challenge $q'$; the circuit checks only $T_0+(2h)T_1=U_0+qU_1$ and $U_{\rm next}=T_0+q'T_1$, and a final decider checks one short opening.
+For an honest prover $\norm{W_{\rm next}}_\infty\le(1+L_q)h$ holds whenever $(1+L_q)h+L_qB_{\rm in}\le 2h^2-h$ for inputs bounded by $B_{\rm in}$; at $h=2^{21}$, $L_q=128$ and $B_{\rm in}=17\cdot 2^{31}$ the bound is $129\cdot 2^{21}$.
+The construction is nevertheless unsound.
+The identity block opens every target $u$ to the integer vector $(0,u)$, both target equations hold for the balanced digits of any opening of the folded target, and a reset contracts the norm: if $\norm{W_{\rm fold}}_\infty\le N$ then $\norm{W_{\rm next}}_\infty\le h+L_q\lfloor(N+h)/(2h)\rfloor$.
+Starting from any opening below $P_{60}/2$, three honest folds bring the accumulator under $129\cdot 2^{21}$ and the decider accepts, whatever the absorbed target was (machine-checked, \cref{app:statements}).
+Binding the digits to $T_0$ and $T_1$ needs a range proof on each, which costs two fixed-key matrix checks per step in place of the one it would defer.
+The artifact therefore keeps the matrix check in every extension.

@@ -32,4 +32,4 @@ The interactive extractor uses at most $K+1$ expected prover calls for $K$ colum
 
 The Gram sumcheck over \eqref{eq:pair} has no column rounds, reducing the remaining row summation to linear evaluations bound in the splitting cyclotomic ring $R_{60}=\F_p[X]/(X^{64}+1)\cong\E^8$ at $p=P_{60}=2^{60}-399$ and $\E=\F_{p^8}$ (\cref{sec:closure}).
 Bounded commitment residues lift directly to exact integer quotients in $\F_p$, three constant-term linear checks bind terminal evaluations with projection miss probability $p^{-3}<2^{-179}$, and mod-4 challenge lifts with $|c_i|\le 31$ guarantee invertible differences for zero-knowledge openings.
-We also examine the communication cost of collaborative proving over replicated shares and the role of linear openings in deferred split-accumulation recursion (\cref{sec:extensions}).
+We also examine the communication cost of collaborative proving over replicated shares and the in-circuit verification of direct receipts (\cref{sec:extensions}).

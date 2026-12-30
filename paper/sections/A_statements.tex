@@ -47,7 +47,7 @@ For $2\le C\le 4^k$ under normalization, coherent/projected identities, readout 
 For replicated shares, \code{Spliff.CoSpliff} proves the integer Gram and column-fold identities and decomposes quadratic sums over commutative rings. It gives a bijection of finite mask tapes for each fixed public sum. Its response norm bound assumes bounded individual shares. The Rust code uses field shares and bounds the aggregate directly (\cref{sec:extensions}).
 
 \paragraph{Recursion.}
-\code{Spliff.Recursion} proves unique 4$\times$15-bit key decomposition, zero-mult 14-bit partial limb lifting ($<2^{55}<P_{60}/2$), byte-table polarization norm soundness/completeness (given pair-sum squares in $[0,510]$ and $B_v^2<2^L$), 16-point cyclic NTT \code{Slot8} multiplication (16 vs.\ 64 products), norm-invariant base-$2h$ split accumulation ($h=8192,L_q=16,B_\infty=139264$) with 2-fork unmixing, and uniform-cost depth-$T$ IVC ($(T+1)(\eps_{\rm step}+\eps_{\rm acc})<2^{-130}$ at $T=10^9, 2^{-160}$) and depth-$d$ $K$-ary PCD ($69{,}905\cdot 2^{-150}<2^{-133}$ at $K=16,d=4$).
+\code{Spliff.Recursion} states the gadgets of the reference recursion circuit at its own constants. A linear row with coefficient $\ell_1$ norm at most $2^{42}$ on folded wires of magnitude at most $127K$, $K\le 1{,}024$, that vanishes modulo $P_{60}$ vanishes over $\Z$. The centered-weight quotient check and the radix-$2^{23}$ carry chain are equivalent to the congruence and to the integer identity they encode, and the allocated quotient and carry widths suffice. The 20-bit digit rows, wrap rows and recombination row are equivalent to the fixed-key product equation at one position of one slot. The AND-gate squares, range rows and running sum enforce the coordinate and Euclidean bounds, the 23-modulus product check is exact for 60-bit operands, and the 16-point cyclic NTT computes \code{Slot8} products (16 vs.\ 64 products). For the norm-resetting fold the file proves the honest invariant $\norm{W}_\infty\le 129\cdot 2^{21}$ at $h=2^{21}$, coin $\ell_1$ norm at most 128 and inputs at most $17\cdot 2^{31}$, and a negative result: with commitment $[A\mid I]$ every target is absorbed with both target equations satisfied, and after three honest folds the decider accepts at the honest bound. Two conditional composition lemmas (induction over an assumed per-node extraction step) have no instance in the implementation.
 
 \begin{table*}[p]
 \caption{Selected Lean 4.37.1 declaration index, Part I (entries 1--46 of 93). Prefix entries 1--16 with \texttt{PositiveConeGram.} and entries 17--46 with \texttt{Spliff.}}\label{tab:lean_core}
@@ -153,13 +153,17 @@ Result & Namespace & Declaration\\\midrule
 \entry{Abort-free opening}{CoSpliff}{cospliff_abort_free_lhl_opening_completeness}
 \entry{2-col 92-ring sub.}{CoSpliff}{stat_lhl_two_col_92_all_255_subsets_bound}
 \entry{2-col 92-ring LHL}{CoSpliff}{two_col_92_pm60_statistical_hiding}
-\entry{15-bit key limbs}{Recursion}{decompose15_spec}
-\entry{Rec.\ PM60 (V8)}{Recursion}{recursive_pm60_limb15_v8_nowrap_sound}
-\entry{Rec.\ Shout norm}{Recursion}{recursive_byte_square_norm_sound}
-\entry{$K$-to-$1$ PCD}{Recursion}{recursive_k_to_1_pcd_knowledge_soundness}
+\entry{Folded row no-wrap}{Recursion}{recursion_stage_row_nowrap}
+\entry{Residue quotient}{Recursion}{residue_sound_complete}
+\entry{Radix-$2^{23}$ zero chain}{Recursion}{zero_radix23_sound_complete}
+\entry{20-bit digit matrix}{Recursion}{lattice_slot_product_check}
+\entry{Norm range and sum}{Recursion}{norm_chain_sound_complete}
+\entry{23-modulus product}{Recursion}{dot60_sound}
 \entry{16-pt NTT \texttt{Slot8}}{Recursion}{ntt16_slot8_mul_sound}
-\entry{Split accumulation}{Recursion}{split_accumulation_step_sound}
-\entry{Unbounded IVC}{Recursion}{pq_pickles_unbounded_ivc_knowledge_soundness}
+\entry{Honest norm reset}{Recursion}{norm_reset_honest_fold_invariant}
+\entry{Reset decider does not bind}{Recursion}{norm_reset_decider_accepts_every_target}
+\entry{Tree composition (cond.)}{Recursion}{tree_conditional_extraction}
+\entry{Chain composition (cond.)}{Recursion}{chain_conditional_extraction}
 \entry{Sinter PM60 verify}{SinterVerifier}{sinterVerifyPm60_sound}
 \bottomrule
 \end{tabularx}

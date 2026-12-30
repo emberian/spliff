@@ -6,7 +6,7 @@ SPLIFF is a lattice-based interactive folding and opening argument for Boolean a
 
 * **Integer bit gates and linear ports.** On certified bits $a,b$, requiring $a+b-2z\in\{0,1\}$ determines both $z=a\land b$ and $a\oplus b$. Eight linear byte-carry equations certify 64-bit addition, and one linear equation $\sum_v e_v = 1$ certifies one-hot addressing and one-chunk public ROM reads without modular ambiguity.
 * **Coupled Gram folding with linear uniqueness loss.** With $K=1{,}024$ columns, $\tau=18$ combinations over $\{-127,\dots,127\}$, and $R=256$ independent dense $\mathrm{Bin}_1$ projection rows, the statistical terms in the extraction bound sum to less than $2^{-133}$. The interactive extractor uses at most $K+1$ expected prover calls; the Module-SIS uniqueness reduction uses at most $2(K+1)$ expected calls and enters the error bound linearly.
-* **Single-ring opening, collaborative proving (`co-SPLIFF`), and split-accumulation IVC.** The splitting cyclotomic ring $R_{60}=\mathbb{F}_{P_{60}}[X]/(X^{64}+1)\cong \mathbb{K}^8$ ($P_{60}=2^{60}-399$) unifies row-only sumcheck, three minimal constant-term projections ($<2^{-179}$), uniform $|c_i|\le 31$ mod-4 zero-knowledge openings (`CompactZk`, `ZeroAbortZk`, `StatisticalLhlZk72`), three-party `REP3` collaborative proving with local column folding and a bounded response, and norm-invariant split-accumulation recursion.
+* **Single-ring opening, collaborative proving (`co-SPLIFF`), and recursive verification of direct receipts.** The splitting cyclotomic ring $R_{60}=\mathbb{F}_{P_{60}}[X]/(X^{64}+1)\cong \mathbb{K}^8$ ($P_{60}=2^{60}-399$) unifies row-only sumcheck, three minimal constant-term projections ($<2^{-179}$), uniform $|c_i|\le 31$ mod-4 zero-knowledge openings (`CompactZk`, `ZeroAbortZk`, `StatisticalLhlZk72`), three-party `REP3` collaborative proving with local column folding and a bounded response, and an in-circuit verifier for direct one-column receipts whose fixed-key matrix check uses no multiplication gate.
 
 ## Run a standalone proof
 
@@ -35,10 +35,12 @@ The Rust host streams [SREL tables](srel/README.md) through a [common engine](cr
 | Measured end-to-end task | Result and boundary | Record |
 | --- | --- | --- |
 | Standalone direct verification, one SPL transfer on M2 Max (`SPLF60` v2 `CompactZk`, prepared key) | 16,813 bytes (16.42 KiB), 0.496 ms native median, 2.074 ms zero-import Wasm SIMD128 median (239,081 B module) | [Verifier trials](paper/bench/verification.csv) |
-| Standalone folded 65,536 SHA-256 (`needs_replay=false`, `columns=4`, `ZeroAbortZk`, Core i9-12900 + RX 6750 XT `cpu+vulkan`, 1 run) | 65,974.1 ms total prove, 172.21 KiB receipt, 42.2 ms standalone verify | [Standalone co-execution](benchmarks/e2e/all_silicon_coexecution.csv) |
+| Standalone folded 65,536 SHA-256 block compressions (`needs_replay=false`, `columns=4`, `ZeroAbortZk`, Core i9-12900 + RX 6750 XT `cpu+vulkan`, 1 run) | 65,974.1 ms total prove, 172.21 KiB receipt, 42.2 ms standalone verify | [Standalone co-execution](benchmarks/e2e/all_silicon_coexecution.csv) |
 | Unsloth Qwen4-35B-A3B UD-Q4_K_M, layer 0, one token, 16 CPU threads | 15.67 s proving, 372,724 proof bytes for stable top-eight routing and 27 integer projections. Floating-point transitions are checked separately. | [GGUF measurements and public inputs](benchmarks/e2e/unsloth_qwen4_35b_q4km.md) |
-| Replay-bound 65,536 SHA-256 proving (Stage 1 + PM60 opening, excluding independent replay), RTX 3080 (`cuda`, 512 panels) | 386.1 ms median, 36.36 KiB replay-bound receipt | [Composite trials](benchmarks/composite/sha64k.csv) |
-| Replay-bound 65,536 SHA-256 proving (171-panel compact layout, excluding independent replay) | Core i9-12900 + RX 6750 XT (`cpu+vulkan`) 472.2 ms; Ryzen AI 9 + Radeon 890M + XDNA 2 (`cpu+vulkan+xdna2`) 731.3 ms; 5-pair medians, 36.4 KiB receipts | [Compact composite trials](benchmarks/composite/sha64k-compact.csv) |
+| Replay-bound 65,536 SHA-256 block compressions (Stage 1 + PM60 opening, excluding independent replay), RTX 3080 (`cuda`, 512 panels) | 386.1 ms median, 36.36 KiB replay-bound receipt | [Composite trials](benchmarks/composite/sha64k.csv) |
+| Replay-bound 65,536 SHA-256 block compressions (171-panel compact layout, excluding independent replay) | Core i9-12900 + RX 6750 XT (`cpu+vulkan`) 472.2 ms; Ryzen AI 9 + Radeon 890M + XDNA 2 (`cpu+vulkan+xdna2`) 731.3 ms; 5-pair medians, 36.4 KiB receipts | [Compact composite trials](benchmarks/composite/sha64k-compact.csv) |
+
+A SHA-256 row is one compression of a raw 64-byte block: no padding and no length, so its public output is not the SHA-256 digest of a message. The three SHA-256 rows above were measured on the table of [`srel/sha256.srel`](srel/sha256.srel), whose chaining value is a free private input. `spliff hashes sha256` now adds eight rows that fix it to the initial hash value; those rows have not been timed. [What each hash row proves](crates/spliff-apps/README.md#inputs-and-scope).
 
 Sub-stage Stage-1 diagnostic breakdowns—including RTX 3080 kernel intervals across $K\in\{128,256,1{,}024\}$ ([CUDA profiles](crates/spliff-cuda/measurements/rtx3080-stage1.csv)), CPU table-width profiles for SLH-DSA, leanXMSS, ML-DSA-44, and RV64IM ([Application runs](paper/bench/applications.csv)), and the Sinter sBPFv3 arithmetic splice (`67,922` CU)—appear in Appendix B of the [core paper](paper/main.pdf).
 
@@ -56,7 +58,7 @@ Sub-stage Stage-1 diagnostic breakdowns—including RTX 3080 kernel intervals ac
 | Shared-block Theorem $3'$, $R_{60}$ splitting, and PM60 extraction model | [SingleRingZeroBridge](lean/Spliff/SingleRingZeroBridge.lean) |
 | Libra/MLWE/IRS/LHL zero knowledge and adaptive QROM (with Liu rotation and Chen sparse hash) | [ZeroKnowledge](lean/Spliff/ZeroKnowledge.lean) and [AdaptiveQrom](lean/Spliff/AdaptiveQrom.lean) |
 | Three-party `REP3` collaborative proving (`co-SPLIFF`) and 2-col 92-ring statistical LHL | [CoSpliff](lean/Spliff/CoSpliff.lean) |
-| Native `.srel` limb/norm checks, 16-pt NTT `Slot8`, norm-invariant split accumulation, and unbounded IVC / $K$-to-$1$ PCD | [Recursion](lean/Spliff/Recursion.lean) |
+| Recursion circuit gadgets (no-wrap rows, quotient and carry checks, 20-bit digit matrix, norm), 16-pt NTT `Slot8`, and the non-binding of decider-only norm-reset accumulation | [Recursion](lean/Spliff/Recursion.lean) |
 
 Install Lean via `elan`. Building and auditing the paper requires Python 3.11+, TeX Live (`latexmk`, `pdflatex`, `bibtex`), Poppler, and `qpdf`:
 

@@ -20,7 +20,7 @@ Shared-block Thm.~$3'$ \& tensor clearing & Shared block key; all-$\binlaw$ fact
 Single-ring $R_{60}$ \& linked v0.3 & Verified equations; $\|\alpha\|_1\le 255$; $\|\gamma\|_1\le 8$; $|c_i|\le 31$; $|T_0|\le 2^{17}$ & Proving premises from folded bytes; equating $x_{\rm ext}$ with $W$ & Machine-checked (\cref{app:statements})\\
 Zero knowledge \& LHL hiding & Uniform coins/salts; slot collision law; Q63 $\eps_{\rm step}$ premise & Validating $\eps_{\rm step}$ in Rust; conditioning/retries; concrete key law & Machine-checked (\cref{app:statements})\\
 Transcripts \& adaptive QROM & Ideal finite oracle; cubic-field binary outer fold; readout & BLAKE3 instantiation; PM60 matrix as binary hash; folded PCS & Machine-checked (\cref{app:statements})\\
-\texttt{co-SPLIFF} \& split-accum.\ IVC & Fixed sum, ideal masks, bounded responses, uniform outer cost, per-node extractors & Joint transcript privacy, active MPC security, recursive circuit hashing, folded outer verifier & Machine-checked (\cref{app:statements})\\
+\texttt{co-SPLIFF} \& recursion gadgets & Fixed sum, ideal masks, bounded responses; row $\ell_1$ norm at most $2^{42}$ & Joint transcript privacy, active MPC security, recursive circuit hashing, folded outer verifier, IVC & Machine-checked (\cref{app:statements})\\
 \bottomrule
 \end{tabularx}
 \end{table*}
@@ -56,11 +56,11 @@ In the adaptive QROM for the \code{Fp3} public-check game with a single binary o
 \emph{Assumptions.} Ideal finite random oracle, verified opening readout, and normalized principal-plane decomposition.
 \emph{Not covered.} Instantiating the oracle with BLAKE3, identifying a PM60 matrix with a binary linear hash, and knowledge extraction from a Rust PM60 receipt.
 
-\paragraph{6. Collaborative proving and split-accumulation recursion.}
+\paragraph{6. Collaborative proving and recursion gadgets.}
 \emph{Statement.} With replicated sharing, local symmetric Gram shares sum to $V\tp V$ over $\Z$, column folding commutes with reconstruction, and quadratic round polynomials decompose over any commutative ring. For a fixed public sum the unseen edge mask admits a simulator bijection modulo any positive integer. The opening identity holds in $R_{60}$, with a conditional norm bound given short individual responses.
-For recursion, canonical key entries decompose uniquely into four 15-bit limbs, 14-bit folded partial products over $N\le 4{,}096$ lift below $2^{55}<P_{60}/2$, byte-table polarization with certified pair-sum squares and $L$-bit slack ($B_v^2<2^L$) certifies Euclidean norm bounds, 16-point cyclic NTT computes \code{Slot8} products in 16 scalar multiplications, norm-resetting split accumulation preserves $\norm{W_T}_\infty\le B_\infty$ with 2-fork unmixing, and uniform-cost IVC/PCD schemes satisfy additive error budgets $(T+1)(\eps_{\rm step}+\eps_{\rm acc})$ and $(\sum_{j<d}K^j)\eps_o+K^d\eps_l$.
-\emph{Assumptions.} One passive corruption and ideal uniform edge masks for each finite-group opening. Recursion assumes pair-sum squares in $[0,510]$, uniform outer cost bounds and per-node extraction implications.
-\emph{Not covered.} Joint transcript hiding, active security, recursive in-circuit transcript hashing, and a general recursive verifier circuit for the folded PCS format.
+For recursion, a row of coefficient $\ell_1$ norm at most $2^{42}$ on folded wires lifts from $P_{60}$ to $\Z$, the quotient and radix-$2^{23}$ carry checks are equivalent to the identities they encode, the 20-bit digit rows recombine to the fixed-key product equation, AND-gate squares with range rows certify the norm bounds, and the 16-point cyclic NTT computes \code{Slot8} products in 16 scalar multiplications. The honest norm-resetting fold preserves $\norm{W}_\infty\le 129\cdot 2^{21}$, while a verifier that checks only its two target equations and a final decider accepts after any target is absorbed.
+\emph{Assumptions.} One passive corruption and ideal uniform edge masks for each finite-group opening. The recursion statements assume certified bits; the two composition lemmas assume per-node extraction implications that no implemented object provides.
+\emph{Not covered.} Joint transcript hiding, active security, recursive in-circuit transcript hashing, a general recursive verifier circuit for the folded PCS format, and incrementally verifiable computation.
 
 \subsection{Examples and Bounds}
 
