@@ -74,9 +74,9 @@ fn folded_grids_and_leaf_capacity() {
     assert_eq!((range::degree(0, false), range::degree(1, false)), (9, 5));
     assert_eq!(range::degree(0, true), 5);
     assert_eq!(layers::LEAF_WIDTH + layers::LEAF_LOW_RINGS, 256);
-    let columns = layers::MASK_START - layers::COLUMN - layers::PARTIAL_RINGS;
-    let masks = layers::LEAF_WIDTH - layers::MASK_START - layers::MASK_CAP;
-    assert_eq!((columns, masks), (76, 50));
-    assert!(layers::BLIND.div_ceil(columns) <= 5);
-    assert!(layers::BLIND.div_ceil(masks) <= 8);
+    assert_eq!(layers::BLIND_START, layers::COLUMN + layers::PARTIAL_RINGS);
+    assert_eq!(layers::MASK_START + layers::MASK_CAP, layers::LEAF_WIDTH);
+    let blind = layers::MASK_START - layers::BLIND_START;
+    assert_eq!((layers::BLIND_START, blind, layers::MASK_CAP), (88, 126, 30));
+    assert_eq!(layers::BLIND.div_ceil(blind), 3);
 }

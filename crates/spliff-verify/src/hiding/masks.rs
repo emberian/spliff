@@ -1,25 +1,15 @@
 //! Pads stored as digits of a committed vector, and the sumcheck rounds
 //! sent under them by the folded protocol.
 //!
-//! Every vector of the folded format holds short digits. A value that
-//! hides a field element must be uniform over the field, so one digit
-//! cannot be a pad: a multilinear evaluation weights it by a coefficient
-//! the verifier does not choose and it covers 12 or 15 of 240 bits. A pad
-//! here is `4` limbs of `digits` balanced digits each, read back with the
-//! weights `basis_l * 2^(bits * d)`. That reading is exact wherever the
-//! verifier chooses the weights of a linear form on the vector: in the
-//! linear batch of a layer and in the rows of the terminal opening. The
-//! limbs are drawn uniformly below `P60`, so the pad is uniform in `E4`.
+//! A pad holds four uniformly sampled field limbs. Ordinary pad banks
+//! use four balanced 15-bit digits per limb. Column partials use six
+//! balanced 10-bit digits per limb and transpose the digit bank so that
+//! recomposition commutes with the negacyclic fold.
 //!
-//! Where a pad can be read decides where it may be stored. A layer
-//! transports only one multilinear evaluation of the vector it folds, but
-//! the next vector holds every level of that vector's commitment tree above
-//! the bottom one verbatim. Pads committed in the top level of the tree
-//! (one key block, bound by the root check alone) are therefore fixed
-//! before the sumcheck over the vector starts and readable under chosen
-//! weights one layer later. The same rings hold [`PadCodec::blind_rings`]
-//! rings of blinding digits. The codec controls the digit distribution
-//! and the entropy budget, without checking the commitment key.
+//! A tree commits its sumcheck pads at the top. The next layer reads
+//! them with chosen linear weights. The final column fold includes a
+//! separate commitment to the last bank. Each commitment also has fresh
+//! blinding coordinates of zero functional weight.
 //!
 //! A sumcheck of a public claim over `n` variables then runs as follows.
 //! Round `i` has pads `a_i, b_i` and sends
@@ -57,9 +47,15 @@ const E4_BASIS: [E4; 4] = [
 
 impl PadCodec {
     /// Four 15-bit digits per limb.
-    pub const WIDE: Self = Self { bits: 15, digits: 4 };
-    /// Five 12-bit digits per limb, the range of the layer lookup.
-    pub const TABLE: Self = Self { bits: 12, digits: 5 };
+    pub const WIDE: Self = Self {
+        bits: 15,
+        digits: 4,
+    };
+    /// Six 10-bit digits per limb keep the folded column pads short.
+    pub const PARTIAL: Self = Self {
+        bits: 10,
+        digits: 6,
+    };
 
     /// Coefficients of a ring that hold one pad.
     pub const fn coords(&self) -> usize {
@@ -152,7 +148,8 @@ impl PadCodec {
         rings: &mut [[i32; PM60_D]],
         fill: &mut dyn FnMut(&mut [u8]) -> Option<()>,
     ) -> Option<()> {
-        if !(1..=16).contains(&self.bits) || !(1..=PM60_D / 4).contains(&self.digits)
+        if !(1..=16).contains(&self.bits)
+            || !(1..=PM60_D / 4).contains(&self.digits)
             || self.digits != 60usize.div_ceil(self.bits as usize)
         {
             return None;
@@ -246,8 +243,11 @@ pub fn mask_terms(r: &[E4], public: E4, first: u32) -> Aff {
     let mut terms = vec![(0, E4::ZERO); 2 * r.len()];
     let mut weight = E4::ONE;
     for (j, &x) in r.iter().enumerate().rev() {
-        let at = u32::try_from(2 * j).ok().and_then(|i| first.checked_add(i))
-            .filter(|&i| i < u32::MAX).expect("pad index overflow");
+        let at = u32::try_from(2 * j)
+            .ok()
+            .and_then(|i| first.checked_add(i))
+            .filter(|&i| i < u32::MAX)
+            .expect("pad index overflow");
         terms[2 * j] = (at, E4::ZERO.sub(weight.mul(linear(x))));
         terms[2 * j + 1] = (at + 1, E4::ZERO.sub(weight.mul(quadratic(x))));
         weight = weight.scale(P60.div_ceil(2));
@@ -286,74 +286,6 @@ impl Masker {
     }
 }
 
-/// A sumcheck whose summand carries the public factor
-/// `eq(p, X) = (1 - p)(1 - X) + p X` in every variable and whose rounds are
-/// sent as the quadratic cofactor at 0 and 2, as the range lookup sends
-/// them. The claim may itself be hidden.
-///
-/// The verifier holds the claim as `public - shift`, with `shift` affine in
-/// pads. The pads `a, b` of a round add `a (X - p) + b X (X - 1)` to the
-/// cofactor. That leaves `(1 - p) q(0) + p q(1)` unchanged, so the cofactor
-/// at 1 follows from `public` as in the clear protocol, and the claim after
-/// the round is `public' - shift'` with
-/// `shift' = shift + a (x - p) + b x (x - 1)`. Both sent values are uniform
-/// given the earlier ones when `p != 0`. No message carries the claim and
-/// no equation is left over: the last claim is an affine form like the first.
-#[derive(Clone, Debug)]
-pub struct Cofactor {
-    pub public: E4,
-    pub shift: Aff,
-}
-
-impl Cofactor {
-    pub fn new(claim: &Aff) -> Self {
-        Self {
-            public: claim.c,
-            shift: Aff {
-                c: E4::ZERO,
-                terms: claim.terms.iter().map(|&(i, k)| (i, E4::ZERO.sub(k))).collect(),
-            },
-        }
-    }
-
-    /// Consume the pair sent for a variable with equality point `p`, whose
-    /// inverse is `p_inv`, and the challenge `x` drawn after it. `a` and `b`
-    /// are the indices of the round's pads.
-    pub fn round(&mut self, p: E4, p_inv: E4, zero: E4, two: E4, x: E4, a: u32, b: u32) {
-        let one = self.public.sub(E4::ONE.sub(p).mul(zero)).mul(p_inv);
-        self.public = crate::pcs::e4_sc_next(zero.add(one), zero, two, x);
-        self.shift.terms.push((a, x.sub(p)));
-        self.shift.terms.push((b, quadratic(x)));
-    }
-
-    /// The hidden claim.
-    pub fn claim(&self) -> Aff {
-        Aff::public(self.public).sub(&self.shift)
-    }
-}
-
-/// The prover's side of [`Cofactor`]. `shift` starts as the prover's value
-/// of the public part of the claim minus the claim.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct CofactorMasker {
-    pub shift: E4,
-}
-
-impl CofactorMasker {
-    pub fn send(&self, p: E4, zero: E4, two: E4, a: E4, b: E4) -> [E4; 2] {
-        [
-            zero.add(self.shift).sub(a.mul(p)),
-            two.add(self.shift)
-                .add(a.mul(E4::from_scalar(2).sub(p)))
-                .add(b.add(b)),
-        ]
-    }
-
-    pub fn bind(&mut self, p: E4, x: E4, a: E4, b: E4) {
-        self.shift = self.shift.add(a.mul(x.sub(p))).add(b.mul(quadratic(x)));
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -369,22 +301,26 @@ mod tests {
 
     #[test]
     fn entropy_failure_clears_partial_output() {
-        for codec in [PadCodec::TABLE, PadCodec::WIDE] {
+        for codec in [PadCodec::PARTIAL, PadCodec::WIDE] {
             let mut data = [[1; PM60_D]; 3];
             let mut remaining = 17;
-            assert!(codec.draw(&mut data, &mut |bytes| {
-                remaining -= 1;
-                bytes.fill(1);
-                (remaining > 0).then_some(())
-            }).is_none());
+            assert!(codec
+                .draw(&mut data, &mut |bytes| {
+                    remaining -= 1;
+                    bytes.fill(1);
+                    (remaining > 0).then_some(())
+                })
+                .is_none());
             assert_eq!(data, [[0; PM60_D]; 3]);
             data.fill([1; PM60_D]);
             let mut remaining = 2;
-            assert!(codec.blind(&mut data, &mut |bytes| {
-                remaining -= 1;
-                bytes.fill(1);
-                (remaining > 0).then_some(())
-            }).is_none());
+            assert!(codec
+                .blind(&mut data, &mut |bytes| {
+                    remaining -= 1;
+                    bytes.fill(1);
+                    (remaining > 0).then_some(())
+                })
+                .is_none());
             assert_eq!(data, [[0; PM60_D]; 3]);
         }
     }
@@ -403,11 +339,17 @@ mod tests {
             }
             assert!((rings - 1) * 8 * (bits as usize) < 8 * PCS_RANK * 60 + 264);
         }
-        for (codec, want) in [(PadCodec::WIDE, 51), (PadCodec::TABLE, 63)] {
+        for (codec, want) in [(PadCodec::WIDE, 51), (PadCodec::PARTIAL, 76)] {
             assert_eq!(codec.blind_rings(PCS_RANK), want);
-            assert_eq!(codec.per_ring() * codec.coords() + PM60_D % codec.coords(), PM60_D);
+            assert_eq!(
+                codec.per_ring() * codec.coords() + PM60_D % codec.coords(),
+                PM60_D
+            );
         }
-        assert_eq!((PadCodec::WIDE.per_ring(), PadCodec::TABLE.per_ring()), (4, 3));
+        assert_eq!(
+            (PadCodec::WIDE.per_ring(), PadCodec::PARTIAL.per_ring()),
+            (4, 2)
+        );
     }
 
     #[test]
@@ -425,7 +367,7 @@ mod tests {
 
     #[test]
     fn drawn_digits_are_in_range_and_recombine_under_the_weights() {
-        for codec in [PadCodec::WIDE, PadCodec::TABLE] {
+        for codec in [PadCodec::WIDE, PadCodec::PARTIAL] {
             let half = 1 << (codec.bits - 1);
             let mut data = vec![[0i32; PM60_D]; 5];
             codec.draw(&mut data[..3], &mut coins(3)).unwrap();
@@ -436,7 +378,9 @@ mod tests {
             assert!(data[3..].iter().flatten().any(|&d| d < 0));
             assert!(data[3..].iter().flatten().any(|&d| d > 0));
             let used = codec.per_ring() * codec.coords();
-            assert!(data[..3].iter().all(|ring| ring[used..].iter().all(|&d| d == 0)));
+            assert!(data[..3]
+                .iter()
+                .all(|ring| ring[used..].iter().all(|&d| d == 0)));
 
             let pads = codec.values(&data[..3]);
             assert_eq!(pads.len(), 3 * codec.per_ring());
@@ -461,9 +405,8 @@ mod tests {
             let base = 40;
             let r_c: [E4; 6] = core::array::from_fn(|_| tr.draw_e4(b"c"));
             let r_r: Vec<E4> = (0..7).map(|_| tr.draw_e4(b"r")).collect();
-            let eq = |r: &[E4]| -> Vec<E4> {
-                (0..1usize << r.len()).map(|i| eq_index(r, i)).collect()
-            };
+            let eq =
+                |r: &[E4]| -> Vec<E4> { (0..1usize << r.len()).map(|i| eq_index(r, i)).collect() };
             let eq_c: [E4; PM60_D] = eq(&r_c).try_into().unwrap();
             let eq_r = eq(&r_r);
             let mut extension = E4::ZERO;
@@ -480,11 +423,23 @@ mod tests {
     /// distinct and their weighted sum is the residue shifted by a constant.
     #[test]
     fn a_limb_is_a_shift_of_its_residue() {
-        for codec in [PadCodec::WIDE, PadCodec::TABLE] {
+        for codec in [PadCodec::WIDE, PadCodec::PARTIAL] {
             let shift = (0..codec.digits).fold(0, |v, d| {
-                add60(v, mul60(1 << (codec.bits as usize * d), 1 << (codec.bits - 1)))
+                add60(
+                    v,
+                    mul60(1 << (codec.bits as usize * d), 1 << (codec.bits - 1)),
+                )
             });
-            for v in [0u64, 1, 4095, 4096, 32767, 32768, (1 << 59) + 12345, P60 - 1] {
+            for v in [
+                0u64,
+                1,
+                4095,
+                4096,
+                32767,
+                32768,
+                (1 << 59) + 12345,
+                P60 - 1,
+            ] {
                 let mut coords = vec![0i32; codec.coords()];
                 for d in 0..codec.digits {
                     let digit = (v >> (codec.bits as usize * d)) & ((1 << codec.bits) - 1);
@@ -557,7 +512,10 @@ mod tests {
             };
             let l = draw(&mut tr, 1 << n);
             let w = draw(&mut tr, 1 << n);
-            let claim = l.iter().zip(&w).fold(E4::ZERO, |s, (a, b)| s.add(a.mul(*b)));
+            let claim = l
+                .iter()
+                .zip(&w)
+                .fold(E4::ZERO, |s, (a, b)| s.add(a.mul(*b)));
             let challenges = draw(&mut tr, n);
             let pads = draw(&mut tr, sumcheck_pads(n));
 
@@ -588,7 +546,10 @@ mod tests {
             // They are a bijective image of the original pads, so uniform
             // pads give the same distribution of messages for both.
             let mut w2 = draw(&mut tr, 1 << n);
-            let sum2 = l.iter().zip(&w2).fold(E4::ZERO, |s, (a, b)| s.add(a.mul(*b)));
+            let sum2 = l
+                .iter()
+                .zip(&w2)
+                .fold(E4::ZERO, |s, (a, b)| s.add(a.mul(*b)));
             w2[0] = w2[0].add(claim.sub(sum2).mul(l[0].inv().unwrap()));
             let (_, clear2, end2) = prove(l.clone(), w2.clone(), &pads, &challenges);
             assert_ne!(end2, end);
@@ -610,126 +571,6 @@ mod tests {
             assert_eq!(wire2, wire);
             assert_eq!(value.eval(&pads2), Some(end2));
             assert_ne!(pads2, pads);
-        }
-    }
-
-    /// Cofactor of `eq(p, .) l w` in the first variable at 0 and 2, the
-    /// other variables summed with their equality weights.
-    fn cofactor_grid(l: &[E4], w: &[E4], rest: &[E4]) -> [E4; 2] {
-        let mut out = [E4::ZERO; 2];
-        for (i, (a, b)) in l.chunks_exact(2).zip(w.chunks_exact(2)).enumerate() {
-            let weight = eq_index(rest, i);
-            out[0] = out[0].add(weight.mul(a[0]).mul(b[0]));
-            let at = |v: &[E4]| v[1].add(v[1]).sub(v[0]);
-            out[1] = out[1].add(weight.mul(at(a)).mul(at(b)));
-        }
-        out
-    }
-
-    /// Messages, true cofactors, and `l(r) w(r)`. `start` is the prover's
-    /// value of the first shift.
-    fn prove_cofactor(
-        mut l: Vec<E4>,
-        mut w: Vec<E4>,
-        point: &[E4],
-        start: E4,
-        pads: &[E4],
-        challenges: &[E4],
-    ) -> (Vec<[E4; 2]>, Vec<[E4; 2]>, E4) {
-        let mut masker = CofactorMasker { shift: start };
-        let (mut wire, mut clear) = (Vec::new(), Vec::new());
-        for (i, &x) in challenges.iter().enumerate() {
-            let [zero, two] = cofactor_grid(&l, &w, &point[i + 1..]);
-            clear.push([zero, two]);
-            let (a, b) = (pads[2 * i], pads[2 * i + 1]);
-            wire.push(masker.send(point[i], zero, two, a, b));
-            masker.bind(point[i], x, a, b);
-            fold(&mut l, x);
-            fold(&mut w, x);
-        }
-        (wire, clear, l[0].mul(w[0]))
-    }
-
-    fn verify_cofactor(claim: &Aff, point: &[E4], wire: &[[E4; 2]], challenges: &[E4]) -> Aff {
-        let mut state = Cofactor::new(claim);
-        for (i, (m, &x)) in wire.iter().zip(challenges).enumerate() {
-            let p = point[i];
-            let k = 2 * i as u32;
-            state.round(p, p.inv().unwrap(), m[0], m[1], x, k, k + 1);
-        }
-        state.claim()
-    }
-
-    #[test]
-    fn cofactor_rounds_carry_a_hidden_claim_to_a_hidden_end_value() {
-        let mut tr = Transcript::new(&[31; 32], &[32; 32]);
-        for n in 1..=6usize {
-            let draw = |tr: &mut Transcript, k: usize| -> Vec<E4> {
-                (0..k).map(|_| tr.draw_e4(b"v")).collect()
-            };
-            let l = draw(&mut tr, 1 << n);
-            let w = draw(&mut tr, 1 << n);
-            let point = draw(&mut tr, n);
-            let sum = |w: &[E4]| {
-                (0..1usize << n).fold(E4::ZERO, |s, i| {
-                    s.add(eq_index(&point, i).mul(l[i]).mul(w[i]))
-                })
-            };
-            let total = sum(&w);
-            let challenges = draw(&mut tr, n);
-            // Pads 0..2n mask the rounds. The last pad hides the claim:
-            // the verifier knows it only as `sent - kappa * pad`.
-            let mut pads = draw(&mut tr, 2 * n + 1);
-            let hide = 2 * n;
-            let kappa = tr.draw_e4(b"kappa");
-            let claim = Aff::public(total.add(kappa.mul(pads[hide])))
-                .sub(&Aff::pad(hide as u32, kappa));
-            assert_eq!(claim.eval(&pads), Some(total));
-            let start = claim.c.sub(total);
-
-            let (wire, clear, end) = prove_cofactor(l.clone(), w.clone(), &point, start, &pads, &challenges);
-            let value = verify_cofactor(&claim, &point, &wire, &challenges);
-            assert_eq!(value.eval(&pads), Some(end));
-            for (i, (m, c)) in wire.iter().zip(&clear).enumerate() {
-                assert!(m[0] != c[0] && m[1] != c[1], "round {i}");
-                for side in 0..2 {
-                    let mut bad = wire.clone();
-                    bad[i][side] = bad[i][side].add(E4::ONE);
-                    let got = verify_cofactor(&claim, &point, &bad, &challenges);
-                    assert_ne!(got.eval(&pads), Some(end), "round {i}");
-                }
-            }
-            // A claim that is off by one ends in a false equation.
-            let off = claim.clone().add_public(E4::ONE);
-            assert_ne!(verify_cofactor(&off, &point, &wire, &challenges).eval(&pads), Some(end));
-
-            // Another summand, with another sum, has pads under which the
-            // verifier sees the same claim constant and the same wire.
-            let w2 = draw(&mut tr, 1 << n);
-            let total2 = sum(&w2);
-            assert_ne!(total2, total);
-            pads[hide] = claim.c.sub(total2).mul(kappa.inv().unwrap());
-            assert_eq!(claim.eval(&pads), Some(total2));
-            let start2 = claim.c.sub(total2);
-            let (_, clear2, end2) = prove_cofactor(l.clone(), w2.clone(), &point, start2, &pads, &challenges);
-            let mut masker = CofactorMasker { shift: start2 };
-            for (i, &x) in challenges.iter().enumerate() {
-                let p = point[i];
-                // zero + shift - a p = m0, two + shift + a (2 - p) + 2 b = m2.
-                let a = clear2[i][0].add(masker.shift).sub(wire[i][0]).mul(p.inv().unwrap());
-                let b = wire[i][1]
-                    .sub(clear2[i][1])
-                    .sub(masker.shift)
-                    .sub(a.mul(E4::from_scalar(2).sub(p)))
-                    .scale(P60.div_ceil(2));
-                assert_eq!(masker.send(p, clear2[i][0], clear2[i][1], a, b), wire[i]);
-                masker.bind(p, x, a, b);
-                pads[2 * i] = a;
-                pads[2 * i + 1] = b;
-            }
-            let (wire2, _, _) = prove_cofactor(l.clone(), w2, &point, start2, &pads, &challenges);
-            assert_eq!(wire2, wire);
-            assert_eq!(value.eval(&pads), Some(end2));
         }
     }
 }

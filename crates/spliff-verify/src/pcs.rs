@@ -108,9 +108,12 @@ fn finish_contraction(
     for ring in &mut slots {
         transform_ring60(ring, true);
     }
-    E4::sum_products(kernel.iter().enumerate().map(|(i, &w)| {
-        (E4(core::array::from_fn(|k| slots[k][i])), w)
-    }))
+    E4::sum_products(
+        kernel
+            .iter()
+            .enumerate()
+            .map(|(i, &w)| (E4(core::array::from_fn(|k| slots[k][i])), w)),
+    )
 }
 
 impl PcsKey {
@@ -125,12 +128,8 @@ impl PcsKey {
     }
 
     pub fn expand(seed: &[u8; 32]) -> Self {
-        let inner = crate::terminal::expand_matrix(
-            seed,
-            b"spliff/pm60/pcs-inner/v2",
-            PCS_RANK,
-            PCS_BLOCK,
-        );
+        let inner =
+            crate::terminal::expand_matrix(seed, b"spliff/pm60/pcs-inner/v2", PCS_RANK, PCS_BLOCK);
         Self {
             #[cfg(not(all(feature = "std", not(target_family = "wasm"))))]
             inner,
@@ -1136,7 +1135,17 @@ mod layout_tests {
             let (segs, _) = pack_aligned(&[len, 4 * PCS_GAMMA]);
             let mut dense = vec![E4::ZERO; PCS_RANK * cols];
             let rhs = params.accumulate_batched(
-                &mut dense, cols, E4::ONE, &eq, &point, segs[0], len, cols, 4, Some(segs[1]), None,
+                &mut dense,
+                cols,
+                E4::ONE,
+                &eq,
+                &point,
+                segs[0],
+                len,
+                cols,
+                4,
+                Some(segs[1]),
+                None,
             );
             let expected = key.eval_batched(cols, &dense, &params.u, &eq).sub(rhs);
             let got = params.eval_at(&key, &eq, &point, segs[0], len, cols, 4, Some(segs[1]));
@@ -1234,9 +1243,22 @@ pub fn eval_tree_check(
 
     // This entry point draws u after the row mixer. Preserve that order
     // when sharing the evaluation with a pre-drawn tree check.
-    let check = TreeCheckParams { r_b, m_cur, m_pad_cur, eta, u: u_arr };
+    let check = TreeCheckParams {
+        r_b,
+        m_cur,
+        m_pad_cur,
+        eta,
+        u: u_arr,
+    };
     let weight = check.eval_at(
-        key, &eq_coeff, r_ring, seg_cur, seg_cur.len, r_blk, m_pad_cur, seg_next,
+        key,
+        &eq_coeff,
+        r_ring,
+        seg_cur,
+        seg_cur.len,
+        r_blk,
+        m_pad_cur,
+        seg_next,
     );
     let target = if seg_next.is_some() {
         check.rhs_const(None)
@@ -1584,7 +1606,6 @@ pub fn verify_layers_for_schedule(
         let eq_nc_vec = eq_e4(&r_nc);
         let eq_nc: [E4; PM60_D] = eq_nc_vec.try_into().unwrap();
 
-
         let mut l_eval = E4::ZERO;
         let mut g_pow = E4::ONE;
 
@@ -1909,8 +1930,16 @@ impl TreeCheckParams {
     ) -> E4 {
         let mut batch = PrefixBatch::new();
         let rhs = self.accumulate_prefix(
-            &mut batch, E4::ONE, eq_nc, r_nr, seg_cur, len_cur, r_blk,
-            _m_pad_cur, seg_next, None,
+            &mut batch,
+            E4::ONE,
+            eq_nc,
+            r_nr,
+            seg_cur,
+            len_cur,
+            r_blk,
+            _m_pad_cur,
+            seg_next,
+            None,
         );
         let kernel = negacyclic_kernel(eq_nc, &self.u);
         key.eval_prefix_batched(&batch, r_nr, &kernel).sub(rhs)

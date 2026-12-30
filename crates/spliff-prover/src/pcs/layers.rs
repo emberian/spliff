@@ -178,15 +178,27 @@ impl Columns {
                 }
                 // Six balanced base-1024 digits for each limb, laid out
                 // coefficient-wise so reading q commutes with the fold.
-                let (_, values) = pads(64)?;
-                for i in 0..64 {
-                    q[i] = E4::ZERO;
-                    for k in 0..PARTIAL_RINGS {
-                        let shift = 10 * (k % 6);
-                        let digit = ((values[i].0[k / 6] >> shift) & 1023) as i32 - 512;
-                        rows[COLUMN + k][i] = digit;
-                        q[i] =
-                            q[i].add(BASIS[k / 6].scale(mul60(signed60(digit.into()), 1 << shift)));
+                let codec = PadCodec::PARTIAL;
+                let mut packed = Zeroizing::new([[0; PM60_D]; PadCodec::PARTIAL.rings(PM60_D)]);
+                let mut bytes = Zeroizing::new([0u8; PM60_D * 4 * 8]);
+                let mut left = 0;
+                codec
+                    .draw(&mut packed[..], &mut |dst| {
+                        if left < dst.len() {
+                            getrandom::fill(&mut bytes[..]).ok()?;
+                            left = bytes.len();
+                        }
+                        left -= dst.len();
+                        dst.copy_from_slice(&bytes[left..left + dst.len()]);
+                        Some(())
+                    })
+                    .ok_or(ProveError::Entropy)?;
+                for (i, value) in q.iter_mut().enumerate() {
+                    let start = i % codec.per_ring() * PARTIAL_RINGS;
+                    let d = &packed[i / codec.per_ring()][start..][..PARTIAL_RINGS];
+                    *value = codec.value(d);
+                    for (row, &v) in rows[COLUMN..].iter_mut().zip(d) {
+                        row[i] = v;
                     }
                 }
                 blind(&mut rows[BLIND_START..], profile, 3)?;
@@ -532,5 +544,107 @@ pub(crate) fn prove(
         (point, scale) = layer_sumcheck(ops, &data, tr, sink, checks.target, Some(mask))
             .ok_or(ProveError::Sumcheck)?;
         current = next;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use spliff_verify::pcs::{draw_e4_vec, run_e4_sumcheck, E4Cursor};
+
+    #[test]
+    fn signed_codec_bounds() {
+        for narrow in [true, false] {
+            let bias = if narrow { 16384 } else { 32768 };
+            for x in [-bias, -bias + 1, -2, -1, 0, 1, bias - 2, bias - 1] {
+                let d = digits(x, narrow).unwrap();
+                assert!(d.iter().all(|v| (-2..=1).contains(v)));
+                assert!(!narrow || (0..=1).contains(&d[7]));
+                let sum = d.iter().rev().fold(0, |s, &v| 4 * s + i32::from(v));
+                assert_eq!(sum + if narrow { -5462 } else { 10922 }, x);
+            }
+            assert!(digits(-bias - 1, narrow).is_none());
+            assert!(digits(bias, narrow).is_none());
+        }
+    }
+
+    // Model a single nonzero digit in the first block of the smallest
+    // ragged recursive layout. Build T and Z directly, without expanding
+    // the padded input or committing a second full digit vector.
+    #[test]
+    fn recursive_linear_codec() {
+        let key = PcsKey::universal();
+        let shape = Shape::new(LEAF_MAX / PLANES, true).unwrap();
+        let lay = Layer::new(shape).unwrap();
+        let mut tr = Transcript::new(&[16; 32], &[32; 32]);
+        let r = draw_e4_vec(&mut tr, b"r", vars(shape.size));
+        let mut t = vec![[0; 64]; PCS_GAMMA * lay.mp];
+        let mut z = vec![[0; 64]; PCS_Z_RINGS * lay.mp];
+        let mut one = [0; 64];
+        one[0] = 1;
+        let image = key.commit_block_coeff_dense(&[ring_to_slots(&one)]);
+        for j in 0..lay.m {
+            put_image(
+                &mut t,
+                lay.mp,
+                j,
+                if j == 0 { &image } else { &[[0; 64]; PCS_RANK] },
+            );
+            for row in z.chunks_exact_mut(lay.mp) {
+                row[j] = [-16384; 64];
+            }
+        }
+        let partial = eq_e4(&r[6..17])[0];
+        for (l, v) in partial.0.into_iter().enumerate() {
+            for (d, digit) in decomp_u60(v).into_iter().enumerate() {
+                z[(4 * l + d) * lay.mp][0] = digit;
+            }
+        }
+        let (bank, masks) = pads(shape.masks()).unwrap();
+        let profile = TerminalProfile::ZeroAbortZk;
+        let privacy = PrivacyMode::ZkStructuralZeroSkip;
+        let mut t = PcsTree::commit_with(key, t, privacy);
+        let mut z = PcsTree::commit_with(key, z, privacy);
+        hide_tree(&mut t, key, &bank, profile, privacy).unwrap();
+        hide_tree(&mut z, key, &[], profile, privacy).unwrap();
+        let clear = r.iter().fold(E4::ONE, |s, &x| s.mul(E4::ONE.sub(x)));
+        let w = clear.add(masks[shape.masks() - 1].mul(spliff_verify::range::p2(r[0])));
+        let residual = spliff_verify::range::mask_weights(&r, false)
+            .iter()
+            .fold(E4::ZERO, |s, &(i, c)| s.add(c.mul(masks[i as usize])));
+        let end = Endpoint::new(&mut tr, r, residual, w, E4::ZERO);
+        let c = fold_challenges(&mut tr, b"c", lay.m);
+        let coins: Vec<_> = c.iter().map(|a| a.map(i32::from)).collect();
+        let mut data = vec![[0; 64]; lay.next.data];
+        data[lay.w.offset] = coins[0];
+        for (i, (levels, tree)) in [(&lay.t, &t), (&lay.z, &z)].into_iter().enumerate() {
+            for (&(seg, len, _, _), rows) in levels.iter().zip(&tree.levels) {
+                data[seg.offset..][..len].copy_from_slice(rows);
+            }
+            data[lay.low[i].offset..][..PCS_ULO_RINGS].copy_from_slice(&tree.root_lo);
+        }
+        let ch = Checks::new(&mut tr, &lay, &c, &end, [&t.root, &z.root]);
+        let ops = operators(key, &lay, &coins, &end, &ch);
+        let mut io = E4Sink::default();
+        let mut statement = ch.target;
+        let (_, fresh) = pads(2 * vars(lay.next.data)).unwrap();
+        let mask = LinearMask::new(&fresh, &mut statement);
+        let mut vt = tr.clone();
+        let (r, scale) =
+            layer_sumcheck(ops, &data, &mut tr, &mut io, ch.target, Some(mask)).unwrap();
+        let wire = io.finish();
+        let mut cursor = E4Cursor::new(&wire);
+        let (rv, claim) = run_e4_sumcheck(
+            &mut vt,
+            &mut cursor,
+            b"pcs/sc",
+            vars(lay.next.data),
+            ch.target,
+        )
+        .unwrap();
+        cursor.finish().unwrap();
+        assert_eq!(rv, r);
+        assert_eq!(claim, statement);
+        assert_eq!(scale, ch.eval(key, &lay, &c, &end, &r));
     }
 }

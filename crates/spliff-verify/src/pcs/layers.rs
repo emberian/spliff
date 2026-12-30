@@ -19,7 +19,7 @@ pub const LEAF_LOW_RINGS: usize = PCS_RANK;
 pub const LEAF_WIDTH: usize = 256 - LEAF_LOW_RINGS;
 /// Size the statistical tree bank for the worst nonempty CRT support.
 pub const BLIND: usize = PadCodec::blind_rings_for_bits(PCS_RANK, 2);
-pub const PARTIAL_RINGS: usize = 24;
+pub const PARTIAL_RINGS: usize = PadCodec::PARTIAL.coords();
 /// Data and mask images have disjoint functional weights. Fresh blind
 /// vectors occupy the same zero-weight key columns and add at the fold.
 pub const BLIND_START: usize = COLUMN + PARTIAL_RINGS;
@@ -327,7 +327,15 @@ impl Checks {
         }
     }
 
-    fn eval(&self, key: &PcsKey, lay: &Layer, c: &[[i8; PM60_D]], end: &Endpoint, r: &[E4]) -> E4 {
+    /// Evaluate the batched linear functional on the next layer at r.
+    pub fn eval(
+        &self,
+        key: &PcsKey,
+        lay: &Layer,
+        c: &[[i8; PM60_D]],
+        end: &Endpoint,
+        r: &[E4],
+    ) -> E4 {
         let coeff = eq_e4(&r[..6]).try_into().unwrap();
         let high = &r[6..];
         let log = lay.mp.ilog2() as usize;
@@ -458,7 +466,8 @@ pub fn finish_leaf(
         .iter_mut()
         .enumerate()
     {
-        let k = x.mul(BASIS[j / 6]).scale(1 << (10 * (j % 6)));
+        let codec = PadCodec::PARTIAL;
+        let k = x.mul(codec.weight(j / codec.digits, j % codec.digits));
         *row = core::array::from_fn(|i| u[i].mul(k));
     }
     let mut terms = range::mask_weights(point, true);

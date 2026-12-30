@@ -787,6 +787,27 @@ fn resident_parity() {
     }
     let engine = CudaAmpereEngine::try_new().unwrap();
     let vk = VerifierKey::from_srel(s);
+    let layout =
+        spliff_verify::links::fold::Layout::new(&vk.srel, vec![33, 159], &statement).unwrap();
+    let fl = spliff_verify::folded::FoldedLayout::new(&vk.srel, &layout).unwrap();
+    // The wide trace has whole zero columns and a final word that is
+    // nonzero in only some warps. Compare before proof randomization.
+    {
+        use spliff_prover::stage1::{S1_BLOCK, S1_RANK};
+        let key: Vec<_> = (0..S1_BLOCK * S1_RANK)
+            .map(|c| std::array::from_fn(|i| (64 * c + i + 1) as u64))
+            .collect();
+        let images = |mode| {
+            engine
+                .resident_fold(&vk.srel, &fl, &streams, &statement, mode)
+                .unwrap()
+                .images(&key)
+                .unwrap()
+        };
+        let dense = images(PrivacyMode::ZkConstantTime);
+        assert!(dense[0].iter().any(|r| *r != [0; 64]));
+        assert!(images(PrivacyMode::ZkStructuralZeroSkip) == dense);
+    }
     let run = |vk: &VerifierKey, backend: Option<&dyn FusedTableEngine>| {
         let proof = prove_folded_standalone_with_engine(
             backend,
@@ -816,9 +837,6 @@ fn resident_parity() {
         8 + 128 * spliff_prover::stage1::BIN1_R as u64 * 8 + 128 * 129 * 4 + (32773 + 2 * 65) * 36;
     // Only large trees use 2048-ring stripes. Also count their first
     // level output, 128 frequency values per rank per live block.
-    let layout =
-        spliff_verify::links::fold::Layout::new(&vk.srel, vec![33, 159], &statement).unwrap();
-    let fl = spliff_verify::folded::FoldedLayout::new(&vk.srel, &layout).unwrap();
     let blocks: usize = [fl.c_total, fl.z_total]
         .into_iter()
         .filter(|&n| spliff_verify::pcs::block_width_for_tree(n) == 2048)

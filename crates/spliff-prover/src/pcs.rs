@@ -158,7 +158,8 @@ impl BlockScratch {
         privacy: PrivacyMode,
     ) -> [Ring60; PCS_RANK] {
         self.0.clear();
-        self.0.extend(rings.map(|ring| witness_slots(&ring, privacy)));
+        self.0
+            .extend(rings.map(|ring| witness_slots(&ring, privacy)));
         commit_block(key, &self.0, privacy)
     }
 }
@@ -237,7 +238,8 @@ impl PcsTree {
             let m = len.div_ceil(PCS_BLOCK);
             let stride = m.next_power_of_two();
             let mut next = vec![[0; PM60_D]; PCS_GAMMA * stride];
-            let mut digits = zeroize::Zeroizing::new(vec![[0i16; PM60_D]; STRIPE.min(m) * PCS_BLOCK]);
+            let mut digits =
+                zeroize::Zeroizing::new(vec![[0i16; PM60_D]; STRIPE.min(m) * PCS_BLOCK]);
             for first in (0..m).step_by(STRIPE) {
                 let blocks = STRIPE.min(m - first);
                 let batch = &mut digits[..blocks * PCS_BLOCK];
@@ -358,7 +360,9 @@ impl From<Vec<E4>> for E4Sink {
 }
 
 impl E4Sink {
-    pub(crate) fn extend(&mut self,wire:Vec<E4>){self.buf.extend(wire);}
+    pub(crate) fn extend(&mut self, wire: Vec<E4>) {
+        self.buf.extend(wire);
+    }
     pub fn push_e4(&mut self, v: E4) {
         self.buf.push(v);
     }
@@ -659,8 +663,8 @@ fn sumcheck_challenge(
     grid: ProductGrid,
 ) -> Option<E4> {
     let [zero, two] = grid.message(*claim)?;
-    if let Some(mask)=mask{
-        return mask.round(tr,sink,b"pcs/sc",claim,zero,two)
+    if let Some(mask) = mask {
+        return mask.round(tr, sink, b"pcs/sc", claim, zero, two);
     }
     sink.push_e4(zero);
     sink.push_e4(two);
@@ -720,8 +724,14 @@ impl RingBlocks {
 }
 
 /// Bind the six coefficient variables, then run the ordinary ring sumcheck.
-fn prove_layer_ops_sumcheck(ops:Vec<LayerOp>,w_rings:&[[i32;PM60_D]],tr:&mut Transcript,sink:&mut E4Sink,expected:E4)->Option<(Vec<E4>,E4)>{
-    layer_sumcheck(ops,w_rings,tr,sink,expected,None)
+fn prove_layer_ops_sumcheck(
+    ops: Vec<LayerOp>,
+    w_rings: &[[i32; PM60_D]],
+    tr: &mut Transcript,
+    sink: &mut E4Sink,
+    expected: E4,
+) -> Option<(Vec<E4>, E4)> {
+    layer_sumcheck(ops, w_rings, tr, sink, expected, None)
 }
 
 fn layer_sumcheck(
@@ -752,7 +762,7 @@ fn layer_sumcheck(
                 product_grid(&l[..width], &w[..width])
             })
             .reduce(ProductGrid::default, ProductGrid::add);
-        r.push(sumcheck_challenge(&mut mask,tr, sink, &mut claim, grid)?);
+        r.push(sumcheck_challenge(&mut mask, tr, sink, &mut claim, grid)?);
     }
     drop(witnesses);
 
@@ -788,7 +798,7 @@ fn layer_sumcheck(
         *dst = E4(acc.map(signed60));
     });
 
-    let (r_tail, w_end) = inner_sumcheck(l_ring, w_ring, tr, sink, claim,mask)?;
+    let (r_tail, w_end) = inner_sumcheck(l_ring, w_ring, tr, sink, claim, mask)?;
     r.extend(r_tail);
     Some((r, w_end))
 }
@@ -877,13 +887,16 @@ fn fold_blocks(
     let sparse = skips_zero_rings(privacy);
     #[cfg(target_arch = "x86_64")]
     let packed = std::is_x86_feature_detected!("avx2").then(|| {
-        coins.iter().map(|c| {
-            let pairs = fold_pairs(c);
-            // SAFETY: AVX2 was detected. Negating the product of -32768
-            // keeps the input within the signed 16-bit domain.
-            let correction = unsafe { fold_product(&pairs, &[-32768; PM60_D]) }.map(|v| -v);
-            (pairs, correction)
-        }).collect::<Vec<_>>()
+        coins
+            .iter()
+            .map(|c| {
+                let pairs = fold_pairs(c);
+                // SAFETY: AVX2 was detected. Negating the product of -32768
+                // keeps the input within the signed 16-bit domain.
+                let correction = unsafe { fold_product(&pairs, &[-32768; PM60_D]) }.map(|v| -v);
+                (pairs, correction)
+            })
+            .collect::<Vec<_>>()
     });
     let product = |j: usize, x: &[i32; PM60_D]| {
         #[cfg(target_arch = "x86_64")]
@@ -901,33 +914,42 @@ fn fold_blocks(
         negacyclic_mul_i32_i32(&coins[j], x)
     };
     let mut folded = zeroize::Zeroizing::new(vec![[0i64; PM60_D]; width]);
-    folded.par_chunks_mut(16).enumerate().for_each(|(tile, out)| {
-        for j in 0..coins.len() {
-            let start = j * width + tile * 16;
-            if start >= len {
-                break;
-            }
-            for (rho, acc) in out.iter_mut().take(len - start).enumerate() {
-                let x = read(start + rho);
-                if sparse && x == [0; PM60_D] {
-                    continue;
+    folded
+        .par_chunks_mut(16)
+        .enumerate()
+        .for_each(|(tile, out)| {
+            for j in 0..coins.len() {
+                let start = j * width + tile * 16;
+                if start >= len {
+                    break;
                 }
-                #[cfg(test)]
-                ops::add(&ops::PRODUCTS, 1);
-                for (a, v) in acc.iter_mut().zip(product(j, &x)) {
-                    *a += v;
+                for (rho, acc) in out.iter_mut().take(len - start).enumerate() {
+                    let x = read(start + rho);
+                    if sparse && x == [0; PM60_D] {
+                        continue;
+                    }
+                    #[cfg(test)]
+                    ops::add(&ops::PRODUCTS, 1);
+                    for (a, v) in acc.iter_mut().zip(product(j, &x)) {
+                        *a += v;
+                    }
                 }
             }
-        }
-    });
+        });
     folded
 }
 
 /// Run a degree-2 `E4` inner-product sumcheck for `\sum_{i=0}^{N-1} l[i] * w[i] == target`,
 /// pushing `(zero, two)` per round and final `w_end` into `sink`.
 /// Returns `(r_point, w_end)`.
-pub fn prove_e4_inner_sumcheck(l:Vec<E4>,w:Vec<E4>,tr:&mut Transcript,sink:&mut E4Sink,expected:E4)->Option<(Vec<E4>,E4)>{
-    inner_sumcheck(l,w,tr,sink,expected,None)
+pub fn prove_e4_inner_sumcheck(
+    l: Vec<E4>,
+    w: Vec<E4>,
+    tr: &mut Transcript,
+    sink: &mut E4Sink,
+    expected: E4,
+) -> Option<(Vec<E4>, E4)> {
+    inner_sumcheck(l, w, tr, sink, expected, None)
 }
 
 fn inner_sumcheck(
@@ -954,7 +976,7 @@ fn inner_sumcheck(
         } else {
             product_grid(&l, &w)
         };
-        let x = sumcheck_challenge(&mut mask,tr, sink, &mut claim, grid)?;
+        let x = sumcheck_challenge(&mut mask, tr, sink, &mut claim, grid)?;
         r.push(x);
 
         if half >= 4096 {
@@ -979,7 +1001,9 @@ fn inner_sumcheck(
     if l[0].mul(w[0]) != claim {
         return None;
     }
-    if mask.is_some(){return Some((r,l[0]))}
+    if mask.is_some() {
+        return Some((r, l[0]));
+    }
     sink.push_e4(w[0]);
     tr.absorb_e4(&w[0]);
     Some((r, w[0]))
@@ -1099,7 +1123,14 @@ pub fn prove_layers(
     val_cur: E4,
 ) -> Option<LayerOpening> {
     prove_layers_with_privacy(
-        key, tr, roots_out, sink, tree, r_cur, val_cur, PrivacyMode::default(),
+        key,
+        tr,
+        roots_out,
+        sink,
+        tree,
+        r_cur,
+        val_cur,
+        PrivacyMode::default(),
     )
 }
 
@@ -1114,7 +1145,9 @@ pub fn prove_layers_with_privacy(
     val_cur: E4,
     privacy: PrivacyMode,
 ) -> Option<LayerOpening> {
-    prove_layers_from(key, tr, roots_out, sink, tree, r_cur, val_cur, None, false, privacy)
+    prove_layers_from(
+        key, tr, roots_out, sink, tree, r_cur, val_cur, None, false, privacy,
+    )
 }
 
 /// The transcript and the opening are the same in both modes. Under
@@ -1153,13 +1186,7 @@ pub(crate) fn prove_layers_from(
                 Some((_, get)) => (0..s_cur).map(get).collect(),
                 None => tree.levels.swap_remove(0),
             };
-            return Some((
-                leaf,
-                tree.root,
-                tree.root_lo,
-                r_cur,
-                val_cur,
-            ));
+            return Some((leaf, tree.root, tree.root_lo, r_cur, val_cur));
         }
         let lay = AlignedLayerLayout::new(s_cur);
         let log_r = lay.r_blk.ilog2() as usize;
@@ -1604,7 +1631,8 @@ mod tests {
                 &mut tr,
                 &mut sink,
                 E4::ZERO,
-            ).is_none());
+            )
+            .is_none());
         }
         assert!(sink.finish().is_empty());
         assert_eq!(tr.squeeze_digest(b"end"), expected.squeeze_digest(b"end"));
@@ -1706,7 +1734,10 @@ mod tests {
                     _ => tr.draw_u64_p60(b"wide") as i32,
                 });
                 let exact = negacyclic_mul_i32_i32(&c, &wide);
-                for mode in [PrivacyMode::ZkConstantTime, PrivacyMode::ZkStructuralZeroSkip] {
+                for mode in [
+                    PrivacyMode::ZkConstantTime,
+                    PrivacyMode::ZkStructuralZeroSkip,
+                ] {
                     let folded = fold_blocks(&[c], 1, 1, &|_| wide, mode);
                     assert_eq!(folded[0], exact);
                 }
@@ -1726,12 +1757,16 @@ mod tests {
                 .map(|i| core::array::from_fn(|k| (64 * i + k) as i32 - 1000))
                 .collect();
             let tree = PcsTree::commit(&pcs, data);
-            let root=pcs.commit_block_coeff_dense(&tree.levels[0].iter().map(ring_to_slots).collect::<Vec<_>>());
+            let full = pcs.commit_block_coeff_dense(
+                &tree.levels[0].iter().map(ring_to_slots).collect::<Vec<_>>(),
+            );
+            let low = full.map(|row| row.map(|v| (v & 255) as i32 - 128));
+            let root = full.map(|row| row.map(|v| add60(v & !255, 128)));
             let mut rng = crate::entropy().unwrap();
             let profile = TerminalProfile::ZeroAbortZk;
             let mut x: Vec<_> = tree.levels[0]
                 .iter()
-                .chain(&[[0;PM60_D];PCS_RANK])
+                .chain(&low)
                 .flatten()
                 .copied()
                 .map(i64::from)
@@ -1751,7 +1786,10 @@ mod tests {
                 }],
                 root_commitment: cm.root,
                 sumcheck_rounds: vec![],
-                cascade_commitments: root.to_vec(),
+                cascade_commitments: [8, 40]
+                    .into_iter()
+                    .flat_map(|shift| full.map(|row| row.map(|v| (v >> shift) & 0xffff_ffff)))
+                    .collect(),
                 linear_tie_rings: [[0; PM60_D]; spliff_core::wire::TIES],
                 schnorr_digest: [0; 32],
                 rice_response: vec![],
@@ -1761,10 +1799,18 @@ mod tests {
                 .map(|_| tr.draw_e4(b"point"))
                 .collect::<Vec<_>>();
             let value = eval_rings_e4(&tree.levels[0], &r);
-            let weights=eq_e4(&r).chunks_exact(PM60_D).take(n).map(|c|c.try_into().unwrap()).collect();
-            let leaf=spliff_verify::pcs::layers::Leaf{weights,root,value};
+            let weights = eq_e4(&r)
+                .chunks_exact(PM60_D)
+                .take(n)
+                .map(|c| c.try_into().unwrap())
+                .collect();
+            let leaf = spliff_verify::pcs::layers::Leaf {
+                weights,
+                root,
+                value,
+            };
             let (rows, rhs) = build_leaf_terminal_rows(&pcs, &proof, &mut tr, &leaf).unwrap();
-            assert_eq!(x.len(),rows[0].len()*PM60_D);
+            assert_eq!(x.len(), (rows[0].len() + profile.rank()) * PM60_D);
             crate::terminal::open(&key, &mut proof, tr.clone(), &rows, rhs, &x, cm.exact, rng)
                 .unwrap();
             let mut decoded = SpliffProof::from_bytes(&proof.to_bytes()).unwrap();
@@ -1798,10 +1844,9 @@ mod tests {
                 .collect();
             let value = eval_rings_e4(&data, &point);
             let mut sink = E4Sink::default();
-            let (w, hi, lo, r, v) = open_short_columns(
-                &mut tr, &roots, &mut sink, &data, &low, &point, value, mode,
-            )
-            .unwrap();
+            let (w, hi, lo, r, v) =
+                open_short_columns(&mut tr, &roots, &mut sink, &data, &low, &point, value, mode)
+                    .unwrap();
             assert_eq!(eval_rings_e4(&w, &r), v);
             let image = key.commit_block_coeff(&w.iter().map(ring_to_slots).collect::<Vec<_>>());
             for k in 0..PCS_RANK {
@@ -1925,7 +1970,12 @@ mod tests {
         data: Vec<[i32; PM60_D]>,
         short: bool,
         mode: PrivacyMode,
-    ) -> ([Ring60; PCS_RANK], Vec<Ring60>, Vec<(Slot8, Slot8)>, LayerOpening) {
+    ) -> (
+        [Ring60; PCS_RANK],
+        Vec<Ring60>,
+        Vec<(Slot8, Slot8)>,
+        LayerOpening,
+    ) {
         let n_vars = 6 + data.len().next_power_of_two().ilog2() as usize;
         let tree = PcsTree::commit_with(key, data, mode);
         let root = tree.root;
@@ -1970,7 +2020,13 @@ mod tests {
                     None => prove_layers(key, &mut tr, &mut roots, &mut sink, tree, point, value),
                 }
                 .unwrap();
-                (root, roots, sink.finish(), opening, tr.squeeze_digest(b"end"))
+                (
+                    root,
+                    roots,
+                    sink.finish(),
+                    opening,
+                    tr.squeeze_digest(b"end"),
+                )
             })
         };
         let (default, sparse_work) = run(None);

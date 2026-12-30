@@ -178,6 +178,36 @@ fn folded_b4_candidates() {
 }
 
 #[test]
+fn hiding_routes_uniform_columns_to_a_single_terminal_column() {
+    let s = and_relation().with_uniform_columns();
+    let vk = VerifierKey::from_srel(s.clone());
+    let engine = CpuEngine::new();
+    for profile in [
+        TerminalProfile::CompactZk,
+        TerminalProfile::StatisticalLhlZk72,
+    ] {
+        let w = Witness {
+            rows: 1,
+            secret: SECRET,
+        };
+        let receipt = try_prove_hiding(
+            &engine,
+            &s,
+            &[0],
+            &[&w],
+            PrivacyMode::ZkStructuralZeroSkip,
+            profile,
+        )
+        .unwrap();
+        assert!(vk.verify_hiding(&[0], &receipt, profile));
+        let mut p = SpliffProof::from_bytes(&receipt).unwrap();
+        assert_eq!(p.columns, 3);
+        p.cascade_commitments.last_mut().unwrap()[0] ^= 1;
+        assert!(!vk.verify_hiding(&[0], &p.to_bytes(), profile));
+    }
+}
+
+#[test]
 fn folded_link_pads() {
     let vk = VerifierKey::from_srel(lookup_relation());
     let profile = TerminalProfile::ZeroAbortZk;

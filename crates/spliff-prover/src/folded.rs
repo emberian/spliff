@@ -2052,6 +2052,10 @@ pub(crate) fn prove_with_width(
         )
     };
     let fl = FoldedLayout::for_schedule(s, &l, b4.as_ref()).ok_or(ProveError::Layout)?;
+    let leaf_rings = fl.terminal_rings();
+    if leaf_rings == 0 {
+        return Err(ProveError::Size);
+    }
     let z_digits = fl.z_digits;
 
     let timing = std::env::var_os("SPLIFF_FOLDED_TIMINGS").is_some();
@@ -2149,7 +2153,6 @@ pub(crate) fn prove_with_width(
         })
         .collect();
 
-    let leaf_rings = fl.terminal_rings();
     let columns = if use_b4 { 5 } else { 3 };
 
     let mut tr = Transcript::new(&spliff_core::transcript::BEGIN_DOMAIN, &vk.vk_digest);
@@ -2414,33 +2417,50 @@ pub(crate) fn prove_with_width(
         Some((shape, values)) => values.ring(shape, &fl, &b4_rows[0], i),
         None => z_ring(&fl, &z_planes, i),
     };
-    if let Some(gpu) = resident.as_mut().filter(|_| retain(fl.z_total)) {
+    // PM60 binds Z directly in W0. Only run the bottom stripes when
+    // the device needs to retain Z for the delayed projection.
+    let retain_z = resident.is_some() && retain(fl.z_total);
+    if let Some(gpu) = resident.as_mut().filter(|_| retain_z) {
         gpu.retain_w0(W0Source::Z);
     }
-    let mut tree_z = PcsTree::commit_source(
-        pcs_key,
-        fl.z_total,
-        &get_z,
-        resident.as_deref_mut(),
-        privacy,
-    )?;
+    let tree_z = if use_b4 || retain_z {
+        let mut tree = PcsTree::commit_source(
+            pcs_key,
+            fl.z_total,
+            &get_z,
+            resident.as_deref_mut(),
+            privacy,
+        )?;
+        if use_b4 {
+            layers::hide_tree(&mut tree, pcs_key, &[], profile, privacy)?;
+            extra_roots.extend_from_slice(&tree.root);
+            tr.absorb_rings(b"folded/u-z", &tree.root);
+            Some(tree)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let pending_w0 = resident.and_then(|gpu| gpu.finish_w0());
-    // Reuse the Z block images for W0. Only the B4 schedule still
-    // transports an independent Z root and its tree equations.
-    if use_b4 {
-        layers::hide_tree(&mut tree_z, pcs_key, &[], profile, privacy)?;
-        extra_roots.extend_from_slice(&tree_z.root);
-        tr.absorb_rings(b"folded/u-z", &tree_z.root);
-    }
 
     mark("commit_z");
     // W0 binds the two earlier trees and the Z input before the Gram challenges.
     let get_w0 = |i: usize| {
+        let off = i.wrapping_sub(fl.w0_z_levels[0].0.offset);
+        if off < fl.z_total {
+            return get_z(off);
+        }
         for (levels, tree, ulo) in [
             (&fl.w0_c_levels, &tree_c, fl.w0_c_ulo),
             (&fl.w0_ygz_levels, &tree_ygz, fl.w0_ygz_ulo),
-            (&fl.w0_z_levels, &tree_z, fl.w0_z_ulo),
-        ] {
+        ]
+        .into_iter()
+        .chain(
+            tree_z
+                .as_ref()
+                .map(|tree| (&fl.w0_z_levels, tree, fl.w0_z_ulo)),
+        ) {
             let off = i.wrapping_sub(ulo.offset);
             if off < ulo.len {
                 return tree.root_lo[off];
@@ -2450,9 +2470,6 @@ pub(crate) fn prove_with_width(
                 if off < len {
                     if d == 0 && off < fl.c_total && seg.offset == fl.w0_c_levels[0].0.offset {
                         return get_c(off);
-                    }
-                    if d == 0 && off < fl.z_total && seg.offset == fl.w0_z_levels[0].0.offset {
-                        return get_z(off);
                     }
                     return tree.levels[d][off];
                 }
@@ -3113,8 +3130,13 @@ pub(crate) fn prove_with_width(
             &tree_ygz.root,
             fl.w0_ygz_ulo,
         ),
-        (&fl.w0_z_levels, &z_tparams, &tree_z.root, fl.w0_z_ulo),
-    ] {
+    ]
+    .into_iter()
+    .chain(
+        tree_z
+            .as_ref()
+            .map(|tree| (&fl.w0_z_levels, &z_tparams, &tree.root, fl.w0_z_ulo)),
+    ) {
         for (d, tp) in params.iter().enumerate() {
             let (seg_cur, len, rb, mp) = lvls[d];
             let seg_next = lvls.get(d + 1).map(|x| x.0);
