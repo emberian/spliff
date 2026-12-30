@@ -58,6 +58,9 @@ spliff SUITE WORKLOAD [--rows N] [--input PATH] [--fastbool]
              Native child verification with a two-row junction checkpoint.
              Full replay requires block receipts (default FILE.blocks).
   zkml       attention-gram [--rows 16..64]   4 x 4 integer gadget
+             unsloth-q4km --input DIRECTORY [--layer 0..39] [--position N]
+             Integer GGUF projections for all eight ranks and shared expert.
+             unsloth-q4km-routers --input DIRECTORY   all captured top-eight decisions
              qwen4-35b-routers --input CHECKPOINT_DIRECTORY
              qwen4-35b-greedy --input CHECKPOINT_DIRECTORY [--rows 1..16]
              Decision proofs against digests of captured private scores.
@@ -358,6 +361,8 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
             name.as_str(),
             "rollup-block" | "state_rollup" | "rollup-chain"
         );
+    let gguf = suite == "zkml" && name == "unsloth-q4km";
+    let (mut layer, mut position) = (0, 0);
     let mut blocks = None;
     let mut wide = false;
     let mut full_trace = None;
@@ -388,6 +393,8 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
                     _ => return Err("expected --slot-product ntt16|schoolbook".into()),
                 }
             }
+            "--layer" if gguf => layer = val()?.parse()?,
+            "--position" if gguf => position = val()?.parse()?,
             "--levels" if suite == "recursion" => levels = val()?.parse()?,
             "--profile" => profile = Some(parse_profile(&val()?)?),
             "--engine" => engine = val()?,
@@ -603,6 +610,16 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
             name.parse()?,
             input.as_deref().ok_or("supply --input ETHCAP_DIRECTORY")?,
         )?,
+        "zkml" if (gguf || name == "unsloth-q4km-routers") && rows.is_none() => {
+            use spliff_apps::unsloth_gguf::{witness, Scope};
+            let root = input.as_deref().ok_or("expected --input DIRECTORY")?;
+            let scope = if gguf {
+                Scope::Layer { position, layer }
+            } else {
+                Scope::Routers
+            };
+            witness(root, scope)?
+        }
         "zkml" if name == "qwen4-35b-routers" && rows.is_none() => {
             let root = input.as_deref().ok_or("supply --input CHECKPOINT_DIRECTORY")?;
             zkml_and_contracts::qwen4_35b::routers(root)?

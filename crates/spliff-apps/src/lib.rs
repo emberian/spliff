@@ -15,6 +15,7 @@ pub mod pq_sigs;
 pub mod recursion;
 pub mod rv64im;
 pub mod solana_slot;
+pub mod unsloth_gguf;
 pub mod zkml_and_contracts;
 
 pub use osaka_evm::block as osaka_block;
