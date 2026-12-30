@@ -182,6 +182,39 @@ fn folded_receipt_identifies_its_witness_among_candidates() {
     assert_eq!(matches, [false, true]);
 }
 
+/// The root is not the only such value. Outside the terminal opening a
+/// folded receipt is a function of the witness: two receipts for one
+/// witness carry the same commitments and the same field messages (Gram
+/// sum, every round, every evaluation, the leaf partials), each of which
+/// can be recomputed for a candidate. Randomizing the roots alone would
+/// leave the messages recomputable at the receipt's own challenges. A
+/// hiding folded format turns both equalities below into inequalities of
+/// every root and every message.
+#[test]
+fn folded_transcript_is_a_function_of_the_witness() {
+    let vk = VerifierKey::from_srel(and_relation());
+    let profile = TerminalProfile::ZeroAbortZk;
+    let n = 2000u64;
+    let stmt = vec![0xaa; n as usize / 8];
+    let prove = |secret| {
+        let receipt =
+            prove_folded_standalone(&vk, &stmt, &[&Witness { rows: n, secret }], profile).unwrap();
+        assert!(vk.verify(&stmt, &receipt));
+        assert!(!vk.masks_transcript(&receipt));
+        SpliffProof::from_bytes(&receipt).unwrap()
+    };
+    let (a, b) = (prove(SECRET), prove(SECRET));
+    assert!(a.columns >= 3 && !a.cascade_commitments.is_empty() && !a.sumcheck_rounds.is_empty());
+    assert_eq!(a.cascade_commitments, b.cascade_commitments);
+    assert_eq!(a.sumcheck_rounds, b.sumcheck_rounds);
+    // Only the terminal opening is fresh.
+    assert_ne!(a.root_commitment, b.root_commitment);
+    assert_ne!(a.rice_response, b.rice_response);
+    let other = prove(SECRET ^ (1 << 17));
+    assert_ne!(a.cascade_commitments, other.cascade_commitments);
+    assert_ne!(a.sumcheck_rounds[0], other.sumcheck_rounds[0]);
+}
+
 /// One row reads a 16-entry ROM at a private two-digit address and
 /// holds the two bits it read.
 struct Lookup(usize);
