@@ -175,6 +175,7 @@ fn standalone_folded_profiles() {
     let other = VerifierKey::from_srel(other);
     assert_ne!(vk.vk_digest, other.vk_digest);
     assert!(std::ptr::eq(vk.pcs_key(), other.pcs_key()));
+    #[cfg(not(target_family = "wasm"))]
     assert!(std::ptr::eq(
         vk.pcs_key().prepared_freqs(),
         other.pcs_key().prepared_freqs()

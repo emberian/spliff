@@ -1,5 +1,6 @@
 //! Public AES-128 test-vector key 00..0f. Only a repeatable benchmark
 //! fixture, independent of the protocol's BLAKE3 transcript.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 const KEYS: [u128; 11] = [
     0x000102030405060708090a0b0c0d0e0f,
     0xd6aa74fdd2af72fadaa678f1d6ab76fe,
@@ -39,6 +40,8 @@ unsafe fn x86(x: u128) -> u128 {
 }
 
 pub fn block(x: u128) -> u128 {
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let _ = x;
     #[cfg(target_arch = "x86_64")]
     if is_x86_feature_detected!("aes") {
         return unsafe { x86(x) };
@@ -52,6 +55,7 @@ pub fn block(x: u128) -> u128 {
     panic!("this benchmark's public counter stream needs hardware AES");
 }
 
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn known_answer() {
     let x = 0x00112233445566778899aabbccddeeffu128;

@@ -84,6 +84,7 @@ unsafe impl GlobalAlloc for WasmAlloc {
     }
 }
 
+#[cfg(not(feature = "std"))]
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! {
     wasm32::unreachable()

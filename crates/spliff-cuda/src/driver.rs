@@ -24,7 +24,7 @@ extern "system" {
     fn FreeLibrary(handle: Handle) -> c_int;
 }
 
-struct Library(Handle);
+struct Library(#[cfg(any(unix, windows))] Handle);
 impl Library {
     fn open() -> Result<Self> {
         #[cfg(unix)]
@@ -56,6 +56,7 @@ impl Library {
     }
 }
 
+#[cfg(any(unix, windows))]
 impl Drop for Library {
     fn drop(&mut self) {
         unsafe {

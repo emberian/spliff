@@ -1,4 +1,6 @@
 //! Runtime-loaded Vulkan 1.3 compute for RDNA. No link-time driver or SDK dependency.
+#![cfg(not(target_family = "wasm"))]
+
 mod device;
 mod digest;
 mod panel;
