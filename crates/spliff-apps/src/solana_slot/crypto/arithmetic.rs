@@ -58,7 +58,7 @@ impl Equation {
             + self.products.bits
             + (self.columns - 1) * self.carry
     }
-    fn data(&self, mut src: Vec<u8>, q: &Nat, r: &Nat) -> Vec<u8> {
+    fn data(&self, mut src: Vec<u8>, q: &Nat, r: &Nat) -> Result<Vec<u8>> {
         let n = self.p.len();
         let x = limbs(&src);
         let quotient = le(q, 2 * self.quotient);
@@ -96,20 +96,28 @@ impl Equation {
                     c -= self.p[i] * q[j];
                 }
             }
-            debug_assert_eq!(c & 65535, 0);
+            if c & 65535 != 0 {
+                return Err("arithmetic column residue not divisible by 2^16".into());
+            }
             c >>= 16;
             if k + 1 < self.columns {
-                debug_assert!(c.abs() < 1 << (self.carry - 1));
+                if c.abs() >= 1 << (self.carry - 1) {
+                    return Err("arithmetic carry out of range".into());
+                }
                 hints.put(c as u64 & ((1 << self.carry) - 1), self.carry);
             }
         }
-        debug_assert_eq!(c, 0);
-        debug_assert_eq!(hints.pos, self.hints());
-        words
+        if c != 0 {
+            return Err("arithmetic final carry nonzero".into());
+        }
+        if hints.pos != self.hints() {
+            return Err("arithmetic hint bit count mismatch".into());
+        }
+        Ok(words
             .into_iter()
             .flat_map(u64::to_le_bytes)
             .take(self.hints().div_ceil(8))
-            .collect()
+            .collect())
     }
     fn matrix(&self) -> TableSpec {
         let n = self.p.len();
@@ -244,11 +252,16 @@ impl<'a> Field<'a> {
     pub fn reduce(&self, bytes: &[u8; 64]) -> (Port, F<'_>) {
         let x = Nat::from_bytes_le(bytes);
         let r = &x % &self.p;
-        let row = self.c.row(
-            &format!("{}_reduce", self.prefix),
-            || self.reduce.matrix(),
-            &self.reduce.data(bytes.to_vec(), &(&x / &self.p), &r),
-        );
+        let data = self
+            .reduce
+            .data(bytes.to_vec(), &(&x / &self.p), &r)
+            .unwrap_or_else(|_| {
+                self.c.inconsistent.set(true);
+                vec![0; self.reduce.hints().div_ceil(8)]
+            });
+        let row = self
+            .c
+            .row(&format!("{}_reduce", self.prefix), || self.reduce.matrix(), &data);
         let out = self.var(r);
         self.c.copy(
             at(row, 512 + 16 * self.reduce.quotient),
@@ -327,7 +340,12 @@ impl<'a> F<'a> {
         } else {
             (&a + &b) / &f.p
         };
-        let data = eq.data([le(&a, f.n), le(&b, f.n)].concat(), &q, &r);
+        let data = eq
+            .data([le(&a, f.n), le(&b, f.n)].concat(), &q, &r)
+            .unwrap_or_else(|_| {
+                f.c.inconsistent.set(true);
+                vec![0; eq.hints().div_ceil(8)]
+            });
         let row =
             f.c.row(&format!("{}_{name}", f.prefix), || eq.matrix(), &data);
         // A Product binding covers every physical row of this table.

@@ -425,7 +425,7 @@ impl LayerAdjoint {
 
 /// A block `(start, weight)` contributes `weight * base[rho]` to ring
 /// `start + rho`. A sparse operator is just a list of width-one blocks.
-struct LayerOp {
+pub(crate) struct LayerOp {
     blocks: Vec<(usize, E4)>,
     base: Vec<[E4; PM60_D]>,
 }
@@ -473,26 +473,59 @@ impl LayerOp {
     }
 }
 
-/// Build the contribution of the inner key for one tree level.
-fn tree_lhs(
+/// Append the inner-key linear operators for one tree level, bounding the
+/// final block of a non-top level to the rings that actually exist in `seg_cur`.
+pub(crate) fn push_tree_lhs(
+    ops: &mut Vec<LayerOp>,
     key: &PcsKey,
     seg_cur: AlignedSeg,
-    cols: usize,
+    len_cur: usize,
+    r_blk: usize,
+    has_next: bool,
     m_cur: usize,
     eq_rb: &[E4],
     eta: &[E4; PCS_RANK],
     adj: &LayerAdjoint,
     g_pow: E4,
-) -> LayerOp {
+) {
+    let cols = if has_next { r_blk } else { len_cur };
     let base = adj.key_columns(key, cols, eta);
     let stride = cols.next_power_of_two();
-    let blocks: Vec<(usize, E4)> = (0..m_cur)
-        .filter_map(|j| {
-            let wj = g_pow.mul(eq_rb[j]);
-            (wj != E4::ZERO).then_some((seg_cur.offset + j * stride, wj))
-        })
-        .collect();
-    LayerOp { blocks, base }
+    let tail_cols = if has_next {
+        len_cur - (m_cur - 1) * r_blk
+    } else {
+        cols
+    };
+    if tail_cols < cols {
+        let full: Vec<(usize, E4)> = (0..m_cur - 1)
+            .filter_map(|j| {
+                let wj = g_pow.mul(eq_rb[j]);
+                (wj != E4::ZERO).then_some((seg_cur.offset + j * stride, wj))
+            })
+            .collect();
+        if !full.is_empty() {
+            ops.push(LayerOp {
+                blocks: full,
+                base: base.clone(),
+            });
+        }
+        let last = m_cur - 1;
+        let w_last = g_pow.mul(eq_rb[last]);
+        if w_last != E4::ZERO {
+            ops.push(LayerOp {
+                blocks: vec![(seg_cur.offset + last * stride, w_last)],
+                base: base[..tail_cols].to_vec(),
+            });
+        }
+    } else {
+        let blocks: Vec<(usize, E4)> = (0..m_cur)
+            .filter_map(|j| {
+                let wj = g_pow.mul(eq_rb[j]);
+                (wj != E4::ZERO).then_some((seg_cur.offset + j * stride, wj))
+            })
+            .collect();
+        ops.push(LayerOp { blocks, base });
+    }
 }
 
 /// Add `-g_pow * recompose_weights` for a tree check's RHS into `ops` (plane-major `[4*k+d][j]`).
@@ -1306,16 +1339,27 @@ pub(crate) fn prove_layers_from(
         for (d, tp) in t_params.iter().enumerate() {
             let (seg_cur, len, rb, mp) = lay.t_segs[d];
             let seg_next = lay.t_segs.get(d + 1).map(|x| x.0);
-            let cols = if seg_next.is_none() { len } else { rb };
             let eq_rb = eq_e4(&tp.r_b);
-            let mut lhs = tree_lhs(key, seg_cur, cols, tp.m_cur, &eq_rb, &tp.eta, &adj, g_pow);
+            let start_op = ops.len();
+            push_tree_lhs(
+                &mut ops,
+                key,
+                seg_cur,
+                len,
+                rb,
+                seg_next.is_some(),
+                tp.m_cur,
+                &eq_rb,
+                &tp.eta,
+                &adj,
+                g_pow,
+            );
             if lay.t_ulo_seg.stride > 1 {
                 // The tree committed zeros in this lane. Its low digits
                 // enter only through the two root equations below.
                 debug_assert!(seg_next.is_none());
-                lay.clear_root_lane(&mut lhs.base, [E4::ZERO; PM60_D]);
+                lay.clear_root_lane(&mut ops[start_op].base, [E4::ZERO; PM60_D]);
             }
-            ops.push(lhs);
             if let Some(sn) = seg_next {
                 push_tree_rhs(&mut ops, sn, tp.m_cur, mp, &eq_rb, &tp.eta, &tp.u, g_pow);
                 target = target.add(g_pow.mul(tp.rhs_const(None)));
@@ -1330,11 +1374,20 @@ pub(crate) fn prove_layers_from(
             for (d, zp) in z_params.iter().enumerate() {
                 let (seg_cur, len, rb, mp) = lay.z_segs[d];
                 let seg_next = lay.z_segs.get(d + 1).map(|x| x.0);
-                let cols = if seg_next.is_none() { len } else { rb };
                 let eq_rb = eq_e4(&zp.r_b);
-                ops.push(tree_lhs(
-                    key, seg_cur, cols, zp.m_cur, &eq_rb, &zp.eta, &adj, g_pow,
-                ));
+                push_tree_lhs(
+                    &mut ops,
+                    key,
+                    seg_cur,
+                    len,
+                    rb,
+                    seg_next.is_some(),
+                    zp.m_cur,
+                    &eq_rb,
+                    &zp.eta,
+                    &adj,
+                    g_pow,
+                );
                 if let Some(sn) = seg_next {
                     push_tree_rhs(&mut ops, sn, zp.m_cur, mp, &eq_rb, &zp.eta, &zp.u, g_pow);
                     target = target.add(g_pow.mul(zp.rhs_const(None)));
@@ -1412,7 +1465,21 @@ mod tests {
             let eta = core::array::from_fn(|_| tr.draw_e4(b"eta"));
             let u = core::array::from_fn(|_| tr.draw_e4(b"u"));
             let adj = LayerAdjoint::new(&u);
-            let lhs = tree_lhs(&key, seg, cols, 1, &[E4::ONE], &eta, &adj, E4::ONE);
+            let mut ops = Vec::new();
+            push_tree_lhs(
+                &mut ops,
+                &key,
+                seg,
+                cols,
+                cols,
+                false,
+                1,
+                &[E4::ONE],
+                &eta,
+                &adj,
+                E4::ONE,
+            );
+            let lhs = ops.pop().unwrap();
             let sample = (0..6).map(|_| tr.draw_u64_p60(b"rho") as usize % cols);
             for rho in [0, cols - 1].into_iter().chain(sample) {
                 let mut expected = [E4::ZERO; PM60_D];

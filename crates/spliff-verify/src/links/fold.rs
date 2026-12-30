@@ -87,7 +87,7 @@ impl Layout {
         }
         let row_bits = bits(*n.iter().max()?);
         let k = if wide {
-            if row_bits < 10 || s.hotwire.is_none() {
+            if row_bits < 10 || !s.has_link_protocol() {
                 return None;
             }
             1024
@@ -126,7 +126,7 @@ impl Layout {
         }
         // Bounds are on integer encodings and the two-level projection,
         // independent of the old direct-opening coordinate limit.
-        if m > u32::MAX as usize || m.checked_next_power_of_two().is_none() {
+        if m.checked_next_power_of_two().is_none() {
             return None;
         }
         crate::relation::check_app_statement(s, &n, public, stmt)?;

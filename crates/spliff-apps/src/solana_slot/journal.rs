@@ -19,6 +19,7 @@ const ADDR: u32 = 2114;
 pub(super) struct Journal {
     hash: u16,
     links: Vec<WireLink>,
+    initial: [u16; 1024],
     state: [u16; 1024],
     rows: Vec<[u16; 4]>,
 }
@@ -40,19 +41,14 @@ impl Journal {
         let mut j = Self {
             hash: w.srel.tables.len() as u16,
             links: vec![],
+            initial,
             state: [0; 1024],
             rows: vec![],
         };
-        // Twist starts at zero. The first pass loads the initial lattice
-        // fixed by this capture's verification key.
-        for (i, block) in initial.as_chunks::<32>().0.iter().enumerate() {
-            let at = |w| Port(j.hash + 1, i as u32, w);
-            fixed(&mut j.links, at(514), &[0; 64]);
-            fixed(
-                &mut j.links,
-                at(1026),
-                block.map(u16::to_le_bytes).as_flattened(),
-            );
+        // Twist starts at zero. The first pass loads the starting lattice,
+        // authenticated via SHA-256 against the public bank_pre_lattice digest.
+        for i in 0..32u32 {
+            fixed(&mut j.links, Port(j.hash + 1, i, 514), &[0; 64]);
         }
         j.apply([0; 1024], initial);
         j
@@ -230,6 +226,71 @@ impl Journal {
                 delta_wires,
             });
         }
+        // Bind the starting lattice in rows 0..32 of lt_hash_delta to its
+        // public SHA-256 digest in bank_pre_lattice instead of pinning it in the key.
+        let pre_bytes: Vec<u8> = self
+            .initial
+            .iter()
+            .copied()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let mut sha = Vec::new();
+        let digest = sha_chain(&mut sha, IV, 0, &[&pre_bytes]);
+        let mut pre_spec = public_table("bank_pre_lattice", 256, 256);
+        for i in 0..8u32 {
+            let mut terms = Vec::with_capacity(64);
+            for j in 0..4u32 {
+                for b in 0..8u32 {
+                    let shift = (8 * j + b) as u8;
+                    terms.push((2 + 32 * i + 8 * j + b, 1, shift));
+                    terms.push((258 + 32 * i + 8 * (3 - j) + b, -1, shift));
+                }
+            }
+            pre_spec.constraints.push(SparseRow::weighted(terms));
+        }
+        let pre_words: [u32; 8] = std::array::from_fn(|i| {
+            u32::from_be_bytes(digest[4 * i..4 * i + 4].try_into().unwrap())
+        });
+        let pub_id = w.output_table(pre_spec, 1, Some(digest.to_vec()), 1, move |_, r| {
+            for word in pre_words {
+                r.put(word.into(), 32);
+            }
+        });
+        let sha_id = w.srel.tables.len() as u16;
+        for (i, b) in sha.iter().enumerate() {
+            let p = |base| Port(sha_id, i as u32, base);
+            if i == 0 {
+                for (j, &v) in IV.iter().enumerate() {
+                    self.links
+                        .push(Pin(p(258 + 32 * j as u32), 32, u64::from(v)));
+                }
+            } else {
+                self.links
+                    .push(Copy(Port(sha_id, i as u32 - 1, 2), p(258), 256));
+            }
+            for j in 0..16u32 {
+                let dst = p(514 + 32 * j);
+                if i < 32 {
+                    let src = Port(id, i as u32, 1026 + 32 * j);
+                    for l in 0..4u32 {
+                        self.links.push(Copy(
+                            Port(dst.0, dst.1, dst.2 + 8 * (3 - l)),
+                            Port(src.0, src.1, src.2 + 8 * l),
+                            8,
+                        ));
+                    }
+                } else {
+                    self.links
+                        .push(Pin(dst, 32, u64::from(b.words[j as usize])));
+                }
+            }
+        }
+        self.links.push(Copy(
+            Port(sha_id, sha.len() as u32 - 1, 2),
+            Port(pub_id, 0, 258),
+            256,
+        ));
+        hashes::compressions(w, Hash::Sha256, sha)?;
         w.srel.hotwire = Some(HotwireLinkSpec {
             regions: vec![],
             virtual_reads: vec![],

@@ -106,7 +106,6 @@ api! {
     cuMemFreeHost(Handle);
     cuMemcpyHtoDAsync_v2(DevicePtr, *const c_void, usize, Handle);
     cuMemcpyDtoHAsync_v2(Handle, DevicePtr, usize, Handle);
-    cuMemcpyDtoDAsync_v2(DevicePtr, DevicePtr, usize, Handle);
     cuMemsetD8Async(DevicePtr, u8, usize, Handle);
     cuLaunchKernel(Handle, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, Handle, *mut Handle, *mut Handle);
     cuStreamCreate(*mut Handle, c_uint);
@@ -379,9 +378,6 @@ impl Driver {
     ) -> Result<()> {
         call!(self.api, cuMemcpyHtoDAsync_v2(p, h.cast(), words * 4, s.0))
     }
-    pub fn copy(&self, s: Stream, dst: DevicePtr, src: DevicePtr, bytes: usize) -> Result<()> {
-        call!(self.api, cuMemcpyDtoDAsync_v2(dst, src, bytes, s.0))
-    }
     pub unsafe fn download(
         &self,
         s: Stream,
@@ -426,13 +422,13 @@ impl Drop for Driver {
                     (self.api.cuStreamSynchronize)(s.0);
                 }
                 // Proof data must not outlive the context in device or
-                // pinned memory. Failures cannot be reported from here.
-                if let Some(s) = self.streams.first() {
-                    for &(p, bytes) in &self.allocations {
-                        (self.api.cuMemsetD8Async)(p, 0, bytes, s.0);
-                    }
-                    (self.api.cuStreamSynchronize)(s.0);
+                // pinned memory. Fall back to the default stream when no
+                // explicit stream was created yet.
+                let wipe_stream = self.streams.first().map_or(null_mut(), |s| s.0);
+                for &(p, bytes) in &self.allocations {
+                    (self.api.cuMemsetD8Async)(p, 0, bytes, wipe_stream);
                 }
+                (self.api.cuStreamSynchronize)(wipe_stream);
                 self.wipe_pinned();
                 for e in &self.events {
                     (self.api.cuEventDestroy_v2)(e.0);
@@ -450,6 +446,8 @@ impl Drop for Driver {
                     (self.api.cuModuleUnload)(self.module);
                 }
             }
+        } else {
+            self.wipe_pinned();
         }
         unsafe {
             (self.api.cuDevicePrimaryCtxRelease_v2)(self.device);

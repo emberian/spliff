@@ -4,7 +4,7 @@ pub mod bin1;
 pub mod protocol;
 
 pub fn required(s: &SrelBundle) -> bool {
-    s.hotwire.is_some()
+    s.has_link_protocol()
         || !s.shout_roms.is_empty()
         || !s.twist_memories.is_empty()
         || s.tables.iter().any(|t| !t.onehot_chunks.is_empty())
@@ -75,6 +75,9 @@ pub fn verify_explicit(vk: &crate::VerifierKey, statement: &[u8], proof: &[u8]) 
 /// untrusted row counts is preceded by a remaining-length check.
 pub(crate) fn verify(vk: &crate::VerifierKey, statement: &[u8], proof: &[u8]) -> Option<()> {
     let s = &vk.srel;
+    if s.has_uniform_columns() {
+        return None;
+    }
     let mut input = Reader(proof.strip_prefix(MAGIC)?);
     if input.word::<32>()? != vk.vk_digest
         || &input.word::<32>()? != blake3::hash(statement).as_bytes()

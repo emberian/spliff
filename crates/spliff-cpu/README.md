@@ -75,7 +75,7 @@ the replay-only private router profiles.
   the single-row fold consumes packed words directly with NEON. ARM
   dot-product hardware accumulates byte popcounts with UDOT and signed
   fold terms with SDOT. AVX2 accumulates up to 31 vector popcounts per
-  byte before widening. The AVX-512 kernel uses 5 by 4 tiles and masks
+  byte before widening. The AVX-512 kernel uses 6 by 4 tiles and masks
   only the final incomplete vector.
 - The fused CPU engine claims panels dynamically. At most twice the
   worker count can be in flight. Ring slots hold the panel root, folded

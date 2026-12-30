@@ -423,12 +423,14 @@ struct Word {
 struct Circuit {
     t: TableSpec,
     fields: Vec<(u64, u8)>,
+    products: Vec<(u32, u32, u32, u8, u8)>,
 }
 impl Circuit {
     fn new(name: &str) -> Self {
         Self {
             t: table(name, 0),
             fields: vec![],
+            products: vec![],
         }
     }
     fn bits(&mut self, v: u64, n: u8) -> Word {
@@ -534,47 +536,74 @@ impl Circuit {
         self.add(flipped, bit, out);
         out
     }
-    // Each schoolbook byte diagonal has at most 8 products of two
-    // bytes, one remainder byte and a carry. 11 carry bits suffice.
-    fn product(&mut self, a: Word, b: Word, rem: Option<Word>, out: Word) {
-        let mut carry = None::<Word>;
-        let limbs = if rem.is_some() { 16 } else { 8 };
-        for k in 0..limbs {
-            let mut eq = vec![];
-            let mut acc = 0;
-            if let Some(c) = carry {
-                acc = c.v;
-                eq.extend((0..11).map(|i| (c.w + i, 1, i as u8)));
-            }
-            if k < 8 {
-                if let Some(r) = rem {
-                    acc += r.v >> (8 * k) & 255;
-                    eq.extend((0..8).map(|i| (r.w + 8 * k + i, 1, i as u8)));
-                }
-                eq.extend((0..8).map(|i| (out.w + 8 * k + i, -1, i as u8)));
-            }
-            for i in 0..=k.min(7) {
-                let j = k - i;
-                if j >= 8 {
+    // Split 64-bit operands into 22+22+20-bit limbs constrained by
+    // WireLink::Product bindings, then accumulate into 16-bit weighted columns.
+    fn product(&mut self, a: Word, b: Word, rem: Option<Word>, out: Word) -> Result<()> {
+        const LIMBS: [(u32, u8); 3] = [(0, 22), (22, 22), (44, 20)];
+        let cols = if rem.is_some() { 8 } else { 4 };
+        let mut col_terms: Vec<Vec<(u32, i8, u8)>> = vec![vec![]; cols];
+        let mut col_sums = vec![0u64; cols];
+        for (oa, ba) in LIMBS {
+            let va = (a.v >> oa) & ((1u64 << ba) - 1);
+            for (ob, bb) in LIMBS {
+                let shift = (oa + ob) as usize;
+                if rem.is_none() && shift >= 64 {
                     continue;
                 }
-                acc += (a.v >> (8 * i) & 255) * (b.v >> (8 * j) & 255);
-                for p in 0..8 {
-                    for q in 0..8 {
-                        let bit = self.and(a.w + 8 * i + p, b.w + 8 * j + q);
-                        eq.push((bit, 1, (p + q) as u8));
+                let vb = (b.v >> ob) & ((1u64 << bb) - 1);
+                let width = ba + bb;
+                let prod = self.bits(va * vb, width);
+                self.products.push((a.w + oa, b.w + ob, prod.w, ba, bb));
+                for bit in 0..usize::from(width) {
+                    let pos = shift + bit;
+                    let col = pos / 16;
+                    if col < cols {
+                        let s = (pos % 16) as u8;
+                        col_terms[col].push((prod.w + bit as u32, 1, s));
+                        if (prod.v >> bit) & 1 != 0 {
+                            col_sums[col] += 1u64 << s;
+                        }
                     }
                 }
             }
-            if k != 15 {
-                let c = self.bits(acc >> 8, 11);
-                eq.extend((0..11).map(|i| (c.w + i, -1, (8 + i) as u8)));
+        }
+        let mut carry = None::<Word>;
+        for k in 0..cols {
+            let mut eq = std::mem::take(&mut col_terms[k]);
+            let mut acc = col_sums[k];
+            if let Some(c) = carry {
+                acc += c.v;
+                eq.extend((0..4).map(|i| (c.w + i, 1, i as u8)));
+            }
+            let out_k = if k < 4 {
+                if let Some(r) = rem {
+                    acc += (r.v >> (16 * k)) & 0xffff;
+                    eq.extend((0..16).map(|i| (r.w + 16 * k as u32 + i, 1, i as u8)));
+                }
+                eq.extend((0..16).map(|i| (out.w + 16 * k as u32 + i, -1, i as u8)));
+                (out.v >> (16 * k)) & 0xffff
+            } else {
+                0
+            };
+            if (acc & 0xffff) != out_k {
+                return Err("sBPF product column residue mismatch".into());
+            }
+            let next_carry = acc >> 16;
+            if rem.is_none() || k + 1 < cols {
+                if next_carry >= 16 {
+                    return Err("sBPF product carry out of range".into());
+                }
+                let c = self.bits(next_carry, 4);
+                eq.extend((0..4).map(|i| (c.w + i, -1, (16 + i) as u8)));
                 carry = Some(c);
+            } else if next_carry != 0 {
+                return Err("sBPF division product overflow".into());
             }
             self.t.constraints.push(SparseRow::weighted(eq));
         }
+        Ok(())
     }
-    fn division(&mut self, x: Word, y: Word, z: Word, signed: bool, rem: bool) {
+    fn division(&mut self, x: Word, y: Word, z: Word, signed: bool, rem: bool) -> Result<()> {
         let sx = x.v >> 63 != 0;
         let sy = y.v >> 63 != 0;
         let (a, b) = if signed {
@@ -587,7 +616,7 @@ impl Circuit {
         };
         let q = self.word(a.v / b.v);
         let r = self.word(a.v % b.v);
-        self.product(b, q, Some(r), a);
+        self.product(b, q, Some(r), a)?;
         let lt = self.lt(r, b, false);
         self.fixed(lt, 1, 1);
         let v = if signed {
@@ -607,6 +636,7 @@ impl Circuit {
             q
         };
         self.equal(z.w, v.w, 64);
+        Ok(())
     }
 }
 
@@ -791,138 +821,13 @@ const TAKEN: u32 = 258;
 const EFFECTIVE: u32 = 259;
 const FIRST: u32 = 323;
 
-// For shifts, the lookup supplies the in-byte part. The spill is the
-// adjacent byte's high or low bits. Whole-byte shifts are just routing.
-struct ByteOp {
-    at: Port,
-    x: u64,
-    y: u64,
-    op: Op,
-}
-fn byte_pairs(w: &mut Witness, pairs: Vec<ByteOp>) {
-    use Op::*;
-    if pairs.is_empty() {
-        return;
-    }
-    let mut t = table("sbpf_byte_ops", 16 + 6 * 8 + 32);
-    let ptr = pointer(&mut t, 66, 16);
-    decode_pointer(&mut t, &ptr, 2);
-    // OR + AND = x + y.
-    t.constraints.push(SparseRow::weighted(
-        [(2, 1), (10, 1), (18, -1), (58, -1)]
-            .into_iter()
-            .flat_map(|(base, k)| (0..8).map(move |i| (base + i, k, i as u8))),
-    ));
-    let id = w.srel.tables.len() as u16;
-    let mut inputs = vec![];
-    for ByteOp {
-        at: Port(table, row, _),
-        x,
-        y,
-        op,
-    } in pairs
-    {
-        let shift = matches!(op, Left | Right | Arsh);
-        let whole = ((y & 63) >> 3) as i32;
-        let part = (y & 7) as u32;
-        for j in 0..8u32 {
-            let row_id = inputs.len() as u32;
-            let a = (x >> (8 * j)) as u8;
-            let b = if shift {
-                part as u8
-            } else {
-                (y >> (8 * j)) as u8
-            };
-            inputs.push((a, b));
-            let byte = |p| Port(id, row_id, p);
-            let step = |p| Port(table, row, p);
-            tie(w, byte(2), step(X + 8 * j), 8);
-            if shift {
-                tie(w, byte(10), step(Y), 3);
-                pin(w, byte(13), 5, 0);
-            } else {
-                tie(w, byte(10), step(Y + 8 * j), 8);
-                let col = match op {
-                    And => 18,
-                    Xor => 26,
-                    Or => 58,
-                    _ => unreachable!(),
-                };
-                tie(w, byte(col), step(Z + 8 * j), 8);
-            }
-            if !shift {
-                continue;
-            }
-            let dst = j as i32 + if op == Left { whole } else { -whole };
-            if (0..8).contains(&dst) {
-                let out = Z + 8 * dst as u32;
-                let (col, pos) = if op == Left {
-                    (34, part)
-                } else if op == Arsh && j == 7 {
-                    (50, 0)
-                } else {
-                    (42, 0)
-                };
-                tie(w, byte(col + pos), step(out + pos), (8 - part) as u16);
-                if part != 0 {
-                    if op == Left {
-                        if j > 0 {
-                            tie(w, step(out), step(X + 8 * j - part), part as u16);
-                        } else {
-                            pin(w, step(out), part as u8, 0);
-                        }
-                    } else if j < 7 {
-                        tie(w, step(out + 8 - part), step(X + 8 * j + 8), part as u16);
-                    } else {
-                        tie(w, step(out + 8 - part), byte(col + 8 - part), part as u16);
-                    }
-                }
-            }
-        }
-        for j in 0..whole as u32 {
-            let at = Z + 8 * if op == Left { j } else { 7 - j };
-            if op == Arsh {
-                for i in 0..8 {
-                    tie(w, Port(table, row, at + i), Port(table, row, X + 63), 1);
-                }
-            } else if shift {
-                pin(w, Port(table, row, at), 8, 0);
-            }
-        }
-    }
-    w.table(t, inputs.len(), move |i, r| {
-        let (a, b) = inputs[i];
-        let s = b & 7;
-        r.bytes(&[
-            a,
-            b,
-            a & b,
-            a ^ b,
-            a << s,
-            a >> s,
-            ((a as i8) >> s) as u8,
-            a | b,
-        ]);
-        r.pointer(u64::from(a) | (u64::from(b) << 8), 16);
-    });
-    let mut lut = rv64im::byte_lut(id, ptr);
-    lut.virtual_out_id = w.srel.shout_roms.len() as u16;
-    for j in 0..5 {
-        connect(
-            w,
-            WireLink::Rom(lut.virtual_out_id, j, 18 + 8 * u32::from(j), 8),
-        );
-    }
-    w.srel.shout_roms.push(lut);
-}
-
 fn kernel(
     step: &Step,
     time: u8,
     cycle: usize,
     version: Version,
     events: &[Access],
-) -> (Circuit, Vec<OneHotChunkSpec>) {
+) -> Result<(Circuit, Vec<OneHotChunkSpec>)> {
     use Op::*;
     let d = step.insn;
     let name = match d.op {
@@ -1000,10 +905,49 @@ fn kernel(
                 );
             }
         }
-        Left | Right | Arsh => c.fixed(Y, y.v & 63, 6),
-        And | Or | Xor => {}
-        Mul => c.product(x, y, None, z),
-        Div(s) | Rem(s) => c.division(x, y, z, s, matches!(d.op, Rem(_))),
+        Left => {
+            let s = (y.v & 63) as u32;
+            c.fixed(Y, u64::from(s), 6);
+            c.fixed(Z, 0, s);
+            c.equal(Z + s, X, 64 - s);
+        }
+        Right => {
+            let s = (y.v & 63) as u32;
+            c.fixed(Y, u64::from(s), 6);
+            c.equal(Z, X + s, 64 - s);
+            c.fixed(Z + 64 - s, 0, s);
+        }
+        Arsh => {
+            let s = (y.v & 63) as u32;
+            c.fixed(Y, u64::from(s), 6);
+            c.equal(Z, X + s, 64 - s);
+            for i in 0..s {
+                c.equal(Z + 64 - s + i, X + 63, 1);
+            }
+        }
+        And => {
+            for j in 0..64 {
+                c.t.constraints
+                    .push(SparseRow::product(vec![(Z + j, 1)], X + j, Y + j));
+            }
+        }
+        Or => {
+            for j in 0..64 {
+                c.t.constraints.push(SparseRow::product(
+                    vec![(X + j, 1), (Y + j, 1), (Z + j, -1)],
+                    X + j,
+                    Y + j,
+                ));
+            }
+        }
+        Xor => {
+            for j in 0..64 {
+                let p = c.and(X + j, Y + j);
+                linear(&mut c.t, [(X + j, 1), (Y + j, 1), (p, -2), (Z + j, -1)]);
+            }
+        }
+        Mul => c.product(x, y, None, z)?,
+        Div(s) | Rem(s) => c.division(x, y, z, s, matches!(d.op, Rem(_)))?,
         Load(n) | Store(n) => {
             let store = matches!(d.op, Store(_));
             let address = c.word(step.addr);
@@ -1048,7 +992,7 @@ fn kernel(
         c.bits(1 << ((cycle >> i) & (width as usize - 1)), width);
     }
     let ptr = pointer(&mut c.t, base, time);
-    (c, ptr)
+    Ok((c, ptr))
 }
 
 fn instructions(
@@ -1086,7 +1030,6 @@ fn instructions(
     }
     let reg_id = memory(w, true, regs);
     let ram_id = w.srel.tables.len() as u16;
-    let mut pairs = vec![];
     for (i, v) in [
         (1, INPUT),
         (
@@ -1114,10 +1057,11 @@ fn instructions(
     for (_, cycles) in groups {
         let id = w.srel.tables.len() as u16;
         let mut spec = None;
+        let mut group_products = vec![];
         let mut inputs = vec![];
         for (row, cycle) in cycles.into_iter().enumerate() {
             let s = &steps[cycle];
-            let (c, ptr) = kernel(s, time, cycle, version, &ram.accesses);
+            let (c, ptr) = kernel(s, time, cycle, version, &ram.accesses)?;
             let at = |wire| Port(id, row as u32, wire);
             for (j, ch) in ptr.iter().enumerate() {
                 let size = 1u8 << ch.log_width;
@@ -1135,9 +1079,23 @@ fn instructions(
                     (IP..IP + 32).collect(),
                     (NEXT..NEXT + 32).collect(),
                 ));
+                for &(a, b, out, a_bits, b_bits) in &c.products {
+                    connect(
+                        w,
+                        WireLink::Product {
+                            table: id,
+                            a,
+                            b,
+                            out,
+                            a_bits,
+                            b_bits,
+                        },
+                    );
+                }
+                group_products = c.products;
                 spec = Some(c.t);
-            } else {
-                debug_assert_eq!(spec.as_ref(), Some(&c.t));
+            } else if spec.as_ref() != Some(&c.t) || group_products != c.products {
+                return Err("inconsistent sBPF instruction table group".into());
             }
             inputs.push(c.fields);
             let d = s.insn;
@@ -1180,12 +1138,6 @@ fn instructions(
                         tie(w, ram(OLD), at(FIRST + 128 * k as u32), 128);
                     }
                 }
-                And | Or | Xor | Left | Right | Arsh => pairs.push(ByteOp {
-                    at: at(0),
-                    x: s.x,
-                    y: s.y,
-                    op: d.op,
-                }),
                 Exit => exit = Some(at(Z)),
                 _ => {}
             }
@@ -1194,7 +1146,6 @@ fn instructions(
             write_fields(r, &inputs[i])
         });
     }
-    byte_pairs(w, pairs);
     let mut out = Circuit::new("sbpf_return");
     out.t.public_ties = 64;
     out.t.num_wires += 64;

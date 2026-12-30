@@ -340,19 +340,26 @@ fn prove_routed(
             claimed,
         )
     };
-    // Larger matrices use one folded leaf, avoiding a second terminal root.
-    let limit = 8192;
-    if claimed.is_none()
-        && engine.accelerated_b4()
-        && spliff_verify::b4_folded::eligible(srel, counts[0])
-        && counts[0] >= 1024
-        && counts[0] * srel.tables[0].num_wires as usize > limit
-    {
+    let fold_or_b4 = || {
         if hiding {
             return Err(ProveError::NotHiding);
         }
-        return prove_b4_standalone_with_engine(engine, &vk, statement, streams, privacy, profile);
+        if claimed.is_none()
+            && engine.accelerated_b4()
+            && spliff_verify::b4_folded::eligible(srel, counts[0])
+            && counts[0] >= 1024
+        {
+            return prove_b4_standalone_with_engine(
+                engine, &vk, statement, streams, privacy, profile,
+            );
+        }
+        fold()
+    };
+    if srel.has_uniform_columns() {
+        return fold_or_b4();
     }
+    let limit = spliff_verify::hop::coordinate_limit(counts.len());
+    let size_limit = spliff_core::wire::direct_size_limit(counts.len());
     let coords = srel
         .tables
         .iter()
@@ -360,8 +367,12 @@ fn prove_routed(
         .try_fold(0usize, |sum, (t, &n)| {
             sum.checked_add(n.checked_mul(t.num_wires as usize)?)
         });
-    if coords.is_none_or(|n| n > limit) {
-        return fold();
+    if coords.is_none_or(|n| {
+        n > limit
+            || direct_size_upper_bound(profile, counts.len(), n.div_ceil(PM60_D), 0, 0)
+                >= size_limit
+    }) {
+        return fold_or_b4();
     }
     let tables: Vec<TableFoldSummary> = srel
         .tables
@@ -378,10 +389,30 @@ fn prove_routed(
         .collect();
     let (sys, layout) = match relation::compile_packed(srel, &tables, statement) {
         Some(compiled) => compiled,
-        None => {
-            return fold()
-        }
+        None => return fold_or_b4(),
     };
+    let (pads, tie_rows) = match &layout {
+        Some(l) => match spliff_verify::small_links::pad_count(srel, l) {
+            Some(p) => (p, spliff_verify::small_links::tie_rows(srel)),
+            None => return fold_or_b4(),
+        },
+        None => (0, 0),
+    };
+    let data_rings = match sys
+        .coords
+        .checked_add(pads.saturating_mul(spliff_verify::small_links::PAD_COORDS))
+    {
+        Some(total) => total.div_ceil(PM60_D),
+        None => return fold_or_b4(),
+    };
+    let rounds = (sys.equations.len() + tie_rows + 2)
+        .next_power_of_two()
+        .ilog2() as usize;
+    if data_rings > spliff_verify::TERMINAL_DATA_RINGS
+        || direct_size_upper_bound(profile, tables.len(), data_rings, rounds, pads) >= size_limit
+    {
+        return fold_or_b4();
+    }
     let mut x = Vec::with_capacity(sys.coords);
     for ((t, &stream), &n) in srel.tables.iter().zip(streams).zip(&counts) {
         let width = t.num_wires as usize;
@@ -390,7 +421,7 @@ fn prove_routed(
             || t.num_hints as usize > limit
             || t.public_ties as usize > width - 2
         {
-            return fold();
+            return fold_or_b4();
         }
         let pitch = n.div_ceil(32);
         let pw = (t.public_ties as usize).div_ceil(32);
@@ -411,7 +442,7 @@ fn prove_routed(
         }
     }
     match prove_direct(&vk, statement_digest, profile, tables, sys, layout, x) {
-        Err(ProveError::Size) => fold(),
+        Err(ProveError::Size) => fold_or_b4(),
         res => res,
     }
 }
@@ -464,8 +495,11 @@ fn prove_direct(
     let rounds = (sys.equations.len() + tie_rows + 2)
         .next_power_of_two()
         .ilog2() as usize;
+    let term_width = x.len().div_ceil(PM60_D)
+        + spliff_verify::sumcheck::bank_width(profile, rounds, false);
+    let term_key = vk.terminal_key_for_width(term_width);
     let commitment = terminal::commit_reserved(
-        &vk.terminal_key_slots,
+        term_key,
         &mut x,
         profile,
         rounds,
@@ -488,19 +522,68 @@ fn prove_direct(
     proof.sumcheck_rounds = sumcheck::prove(&sys, tr.clone(), &x).ok_or(ProveError::Sumcheck)?;
     let (linear, rhs) =
         spliff_verify::sumcheck::linear(&sys, &mut tr, &proof).ok_or(ProveError::Sumcheck)?;
+    proof.sumcheck_rounds.splice(..0, prefix);
     terminal::open(
-        &vk.terminal_key_slots,
+        term_key,
         &mut proof,
-        tr,
+        tr.clone(),
         &linear,
         rhs,
         &x,
-        commitment.exact,
+        commitment.exact.clone(),
         rng,
     )
     .ok_or(ProveError::Response)?;
-    proof.sumcheck_rounds.splice(..0, prefix);
-    encode(proof)
+    match encode_checked(&proof) {
+        Ok(bytes) => Ok(bytes),
+        Err(ProveError::Size) => {
+            // Retry the randomized terminal opening once before leaving the direct format.
+            let retry_rng = entropy()?;
+            terminal::open(
+                term_key,
+                &mut proof,
+                tr,
+                &linear,
+                rhs,
+                &x,
+                commitment.exact,
+                retry_rng,
+            )
+            .ok_or(ProveError::Response)?;
+            encode_checked(&proof)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Deterministic shape-only direct receipt byte bound used to choose direct vs.
+/// folded formatting before running the direct prover.
+fn direct_size_upper_bound(
+    profile: TerminalProfile,
+    tables: usize,
+    data_rings: usize,
+    rounds: usize,
+    pads: usize,
+) -> usize {
+    let rank = profile.rank();
+    let k = profile.rice(1) as usize;
+    let width = data_rings + spliff_verify::sumcheck::bank_width(profile, rounds, false);
+    let round_entries = rounds + 1 + pads.div_ceil(4);
+    let fixed = 76
+        + 48 * tables
+        + 336 * rank
+        + 2
+        + 120 * round_entries
+        + 2
+        + 1440
+        + 32
+        + 4
+        + 32
+        + (8 * rank + 2);
+    // Expected Rice length is ~k + 2.13 bits/coord; reserving k + 2.25 bits/coord
+    // plus 256 bytes accommodates hint exceptions and >12 sigma of Rice variance.
+    let rice = width * (8 * (k + 2) + 2) + 256;
+    fixed + rice
 }
 
 impl From<&FoldedTableState> for TableFoldSummary {
@@ -521,12 +604,16 @@ fn entropy() -> Result<blake3::OutputReader, ProveError> {
     Ok(blake3::Hasher::new_keyed(&seed).finalize_xof())
 }
 
-fn encode(proof: SpliffProof) -> Result<Vec<u8>, ProveError> {
+fn encode_checked(proof: &SpliffProof) -> Result<Vec<u8>, ProveError> {
     let bytes = proof.to_bytes();
     if bytes.len() >= spliff_core::wire::direct_size_limit(proof.tables.len()) {
         return Err(ProveError::Size);
     }
     Ok(bytes)
+}
+
+fn encode(proof: SpliffProof) -> Result<Vec<u8>, ProveError> {
+    encode_checked(&proof)
 }
 
 fn fold_tables(

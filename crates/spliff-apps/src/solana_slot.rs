@@ -393,6 +393,68 @@ fn quorum(w: &mut Witness, selected: &[bool; 644], voters: &[(u64, &[u8])]) {
     });
 }
 
+/// Compute the SHA-256 digest authenticating a starting LtHash lattice.
+pub fn pre_lattice_digest(pre: &[u16; 1024]) -> [u8; 32] {
+    let bytes: Vec<u8> = pre.iter().copied().flat_map(u16::to_le_bytes).collect();
+    sha_chain(&mut vec![], IV, 0, &[&bytes])
+}
+
+/// Build a verifier key after checking that the public statement commits to
+/// the caller's expected starting LtHash lattice digest.
+pub fn capture_verifier(
+    srel: SrelBundle,
+    statement: &[u8],
+    expected_pre_lattice_digest: [u8; 32],
+) -> Result<spliff_verify::VerifierKey> {
+    let n_tables = srel.tables.len();
+    let count_bytes = n_tables
+        .checked_mul(8)
+        .ok_or("too many tables in relation")?;
+    if statement.len() < count_bytes {
+        return Err("truncated capture statement".into());
+    }
+    let pre_idx = srel
+        .tables
+        .iter()
+        .position(|t| t.name == "bank_pre_lattice")
+        .ok_or("relation missing bank_pre_lattice table")?;
+    if srel.tables[pre_idx].public_ties != 256 {
+        return Err("unexpected bank_pre_lattice width".into());
+    }
+    let counts = &statement[statement.len() - count_bytes..];
+    let rows = |i: usize| -> Result<usize> {
+        let raw = u64::from_le_bytes(counts[8 * i..8 * i + 8].try_into()?);
+        Ok(usize::try_from(raw)?)
+    };
+    if rows(pre_idx)? != 1 {
+        return Err("unexpected bank_pre_lattice row count".into());
+    }
+    let mut bit_offset = 0usize;
+    for i in 0..pre_idx {
+        bit_offset = bit_offset
+            .checked_add(
+                rows(i)?
+                    .checked_mul(srel.tables[i].public_ties as usize)
+                    .ok_or("statement bit offset overflow")?,
+            )
+            .ok_or("statement bit offset overflow")?;
+    }
+    if (bit_offset + 256).div_ceil(8) > statement.len() - count_bytes {
+        return Err("short public prefix for bank_pre_lattice".into());
+    }
+    let mut got = [0u8; 32];
+    for bit in 0..256 {
+        let pos = bit_offset + bit;
+        if (statement[pos / 8] >> (pos % 8)) & 1 != 0 {
+            got[bit / 8] |= 1 << (bit % 8);
+        }
+    }
+    if got != expected_pre_lattice_digest {
+        return Err("starting lattice digest mismatch".into());
+    }
+    Ok(spliff_verify::VerifierKey::from_srel(srel))
+}
+
 pub fn capture(root: &Path, slot: u64) -> Result<Witness> {
     capture_with_trace(root, slot, None)
 }

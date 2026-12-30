@@ -1,12 +1,5 @@
 const REVISION: &str = "c93e56b88723044caa5fb44d752795e41f7a0cc8";
-pub const MAGIC: &[u8; 8] = b"Q4TEXT02";
-pub const LEGACY: &[u8; 8] = b"Q4TEXT01";
-pub const BLOCK_BITS: usize = 256 * 256;
-pub const BLOCK_BYTES: usize = BLOCK_BITS / 8;
-pub const BLOCKS_PER_COLUMN: u64 = COLUMN_BYTES / BLOCK_BYTES as u64;
-pub const KEY_LABEL: &str = "qwen4/text/shared bit blocks/v2";
-pub const ROOT_LABEL: &str = "qwen4/text/weights/v2";
-pub const TRACE_LABEL: &str = "qwen4/text/trace/v2";
+const MAGIC: &[u8; 8] = b"Q4TEXT02";
 
 pub struct Part {
     pub name: String,
@@ -116,12 +109,6 @@ pub fn layout() -> Vec<Part> {
 }
 
 pub fn header(parts: &[Part]) -> Vec<u8> {
-    let mut bytes = legacy_header(parts);
-    bytes[..8].copy_from_slice(MAGIC);
-    bytes
-}
-
-pub fn legacy_header(parts: &[Part]) -> Vec<u8> {
     let mut hash = blake3::Hasher::new_derive_key("sglang/qwen4/weight-layout/v1");
     hash.update(REVISION.as_bytes());
     for p in parts {
@@ -129,7 +116,7 @@ pub fn legacy_header(parts: &[Part]) -> Vec<u8> {
         hash.update(&[0]);
         hash.update(&(p.bytes as u64).to_le_bytes());
     }
-    let mut bytes = LEGACY.to_vec();
+    let mut bytes = MAGIC.to_vec();
     for v in [40u32, 2048, 16, 2, 256, 8, 248320] {
         bytes.extend(v.to_le_bytes());
     }
@@ -137,38 +124,11 @@ pub fn legacy_header(parts: &[Part]) -> Vec<u8> {
     bytes
 }
 
-// The full stream overflows usize on the Wasm target. Keep dimensions of
-// individual files separate from global byte and bit offsets.
-pub const COLUMN_BYTES: u64 = 1 << 21;
-
 pub struct Geometry {
     pub trace: TracePlan,
+    #[cfg(test)]
     pub weight_bytes: u64,
     pub projection_bytes: u64,
-    pub choice_bytes: u64,
-    pub matrices: u64,
-}
-
-impl Geometry {
-    pub fn weight_columns(&self) -> u64 {
-        self.weight_bytes.div_ceil(COLUMN_BYTES)
-    }
-
-    pub fn trace_columns(&self) -> u64 {
-        (self.projection_bytes + self.choice_bytes).div_ceil(COLUMN_BYTES)
-    }
-
-    pub fn weight_blocks(&self) -> u64 {
-        self.weight_columns() * BLOCKS_PER_COLUMN
-    }
-
-    pub fn trace_blocks(&self) -> u64 {
-        self.trace_columns() * BLOCKS_PER_COLUMN
-    }
-
-    pub fn padded_bits(&self) -> u64 {
-        (self.weight_columns() + self.trace_columns()) * COLUMN_BYTES * 8
-    }
 }
 
 // Byte offsets below refer to the original streamed files, before padding.
@@ -177,13 +137,10 @@ impl Geometry {
 #[derive(Debug)]
 pub struct Projection {
     pub name: String,
-    pub weight: u64,
-    pub scale: u64,
     pub rows: u32,
     pub width: u32,
     pub experts: u32,
     pub inputs: u64,
-    pub input_scales: u64,
     pub products: u64,
 }
 
@@ -191,7 +148,6 @@ pub struct Projection {
 pub struct Router {
     pub probabilities: u64,
     pub ranks: u64,
-    pub choices: u64,
 }
 
 #[derive(Default)]
@@ -199,7 +155,6 @@ pub struct TracePlan {
     pub headers: Vec<(u64, Vec<u8>)>,
     pub projections: Vec<Projection>,
     pub routers: Vec<Router>,
-    pub streams: Vec<u64>,
     pub scores: u64,
     pub bytes: u64,
 }
@@ -211,10 +166,6 @@ const V: u32 = 248320;
 const U8: &[u8; 3] = b"|u1";
 const FP32: &[u8; 3] = b"<f4";
 const I32: &[u8; 3] = b"<i4";
-// Rank factors and IDs, scores, ranked keys and gaps, membership,
-// comparison margins and seven modular power steps per rank.
-pub const ROUTER_BYTES: u64 = (8 * (32 + 8) + 256 * 32 + 15 * 40 + 256 * 41 + 8 * 7 * 26) / 8;
-pub const GREEDY_BYTES: u64 = 4 * (V as u64 - 1);
 
 impl TracePlan {
     fn header(&mut self, h: Vec<u8>) {
@@ -243,7 +194,6 @@ impl TracePlan {
     }
 
     fn build(parts: &[Part]) -> Self {
-        let mut offset = 0u64;
         let mut matrices = std::collections::BTreeMap::new();
         for (i, w) in parts.iter().enumerate() {
             if let Some(scale) = parts.get(i + 1).filter(|s| s.name.ends_with(".scale")) {
@@ -253,50 +203,35 @@ impl TracePlan {
                     let rows = scale.bytes / 4;
                     let width = w.bytes / rows * if experts == E { 2 } else { 1 };
                     assert!(matrices
-                        .insert(
-                            name,
-                            (
-                                offset,
-                                offset + w.bytes as u64,
-                                rows as u32 / experts,
-                                width as u32,
-                                experts
-                            )
-                        )
+                        .insert(name, (rows as u32 / experts, width as u32, experts))
                         .is_none());
                 }
             }
-            offset += w.bytes as u64;
         }
         let mut plan = Self::default();
         plan.header(b"Q4ROWS01".to_vec());
         let mut project = |p: &mut Self, name: String| {
-            let (weight, scale, rows, width, experts) = matrices.remove(name.as_str()).unwrap();
+            let (rows, width, experts) = matrices.remove(name.as_str()).unwrap();
             p.record(&name, 3);
-            let (inputs, input_scales, products) = if experts == 1 {
-                (
-                    p.field(U8, &[T, width]),
-                    p.field(FP32, &[T, 1]),
-                    p.field(I32, &[T, rows]),
-                )
+            let (inputs, products) = if experts == 1 {
+                let q = p.field(U8, &[T, width]);
+                let _ = p.field(FP32, &[T, 1]);
+                (q, p.field(I32, &[T, rows]))
             } else {
                 let q = p.field(U8, &[T, K, width]);
-                let s = if name.ends_with("gate_up_proj") {
-                    p.field(FP32, &[T, 1])
+                if name.ends_with("gate_up_proj") {
+                    let _ = p.field(FP32, &[T, 1]);
                 } else {
-                    p.field(FP32, &[T, K, 1])
-                };
-                (q, s, p.field(I32, &[T, K, rows]))
+                    let _ = p.field(FP32, &[T, K, 1]);
+                }
+                (q, p.field(I32, &[T, K, rows]))
             };
             p.projections.push(Projection {
                 name,
-                weight,
-                scale,
                 rows,
                 width,
                 experts,
                 inputs,
-                input_scales,
                 products,
             });
         };
@@ -351,7 +286,6 @@ impl TracePlan {
             plan.routers.push(Router {
                 probabilities,
                 ranks,
-                choices: layer * 64 * ROUTER_BYTES,
             });
             for x in [
                 "experts.gate_up_proj",
@@ -364,8 +298,7 @@ impl TracePlan {
                 project(&mut plan, format!("{prefix}mlp.{x}"));
             }
             plan.record(&format!("{prefix}streams"), 1);
-            let streams = plan.field(FP32, &[T, 4, 2048]);
-            plan.streams.push(streams);
+            let _ = plan.field(FP32, &[T, 4, 2048]);
         }
         for x in ["input_mix_weight_down", "input_mix_weight_up"] {
             project(&mut plan, format!("hyper_connection_mixer.{x}"));
@@ -381,45 +314,9 @@ impl TracePlan {
 pub fn geometry(parts: &[Part]) -> Geometry {
     let trace = TracePlan::build(parts);
     Geometry {
+        #[cfg(test)]
         weight_bytes: parts.iter().map(|p| p.bytes as u64).sum(),
         projection_bytes: trace.bytes,
-        choice_bytes: 40 * 64 * ROUTER_BYTES + 16 * GREEDY_BYTES,
-        matrices: trace.projections.iter().map(|p| u64::from(p.experts)).sum(),
         trace,
     }
-}
-// The small integer relation has its own layout digest and public shape.
-// It uses a single 256-ring weight block, with separately padded activations.
-pub const SMALL_VOCAB: usize = 16;
-pub const SMALL_EXPERTS: usize = 16;
-pub const SMALL_K: usize = 8;
-
-pub fn small_layout() -> Vec<Part> {
-    let mut parts = Vec::new();
-    let mut add = |name: String, bytes: usize| parts.push(Part { name, bytes });
-    add("embed_tokens.weight".into(), SMALL_VOCAB * 2);
-    for layer in 0..2 {
-        add(format!("layers.{layer}.mlp.gate.weight"), SMALL_EXPERTS * 2);
-        add(
-            format!("layers.{layer}.mlp.experts.down_proj"),
-            SMALL_EXPERTS * 2,
-        );
-    }
-    add("lm_head.weight".into(), SMALL_VOCAB * 2);
-    parts
-}
-
-pub fn small_header() -> Vec<u8> {
-    let mut h = blake3::Hasher::new_derive_key("sglang/qwen4/two-layer-integer/v2");
-    for p in small_layout() {
-        h.update(p.name.as_bytes());
-        h.update(&[0]);
-        h.update(&(p.bytes as u64).to_le_bytes());
-    }
-    let mut bytes = MAGIC.to_vec();
-    for n in [2, 2, 1, 1, SMALL_EXPERTS, SMALL_K, SMALL_VOCAB] {
-        bytes.extend((n as u32).to_le_bytes());
-    }
-    bytes.extend(h.finalize().as_bytes());
-    bytes
 }

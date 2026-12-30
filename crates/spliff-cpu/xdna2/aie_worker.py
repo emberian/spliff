@@ -1,7 +1,7 @@
-"""Private child of Xdna2. Only slot numbers cross the pipes."""
+import sys; sys.path[:] = [p for p in sys.path if p not in ("", ".")]
+# Private child of Xdna2. Only slot numbers cross the pipes.
 import mmap
 import os
-import sys
 
 ack = os.dup(1)
 os.dup2(2, 1)  # Compiler/runtime diagnostics must never look like completions.

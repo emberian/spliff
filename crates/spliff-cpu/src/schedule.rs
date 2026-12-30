@@ -37,10 +37,22 @@ pub(super) fn run<T: Send>(
     count: usize,
     init: impl Fn() -> T,
     produce: impl Fn(usize, &mut T) + Sync,
-    mut consume: impl FnMut(usize, &T) + Send,
+    mut consume: impl FnMut(usize, &T),
 ) {
+    let _ = try_run::<T, std::convert::Infallible>(count, init, produce, |i, slot| {
+        consume(i, slot);
+        Ok(())
+    });
+}
+
+pub(super) fn try_run<T: Send, E>(
+    count: usize,
+    init: impl Fn() -> T,
+    produce: impl Fn(usize, &mut T) + Sync,
+    mut consume: impl FnMut(usize, &T) -> Result<(), E>,
+) -> Result<(), E> {
     if count == 0 {
-        return;
+        return Ok(());
     }
     let workers = rayon::current_num_threads().min(count);
     let slots: Vec<_> = (0..count.min(2 * workers))
@@ -53,11 +65,11 @@ pub(super) fn run<T: Send>(
     let reduced = AtomicUsize::new(0);
     let cancel = AtomicBool::new(false);
 
-    let drive = |mut consumer: Option<&mut dyn FnMut(usize, &T)>| {
+    let drive = |mut consumer: Option<&mut dyn FnMut(usize, &T) -> Result<(), E>>| -> Result<(), E> {
         let _cancel = CancelOnPanic(&cancel);
         let nested = PARTICIPATING.replace(true);
         if nested && consumer.is_none() {
-            return;
+            return Ok(());
         }
         struct Reset(bool);
         impl Drop for Reset {
@@ -68,6 +80,7 @@ pub(super) fn run<T: Send>(
         let _reset = Reset(nested);
         crate::pin_current_rayon_worker();
         let mut head = 0;
+        let mut spins = 0u32;
         while !cancel.load(Acquire) {
             if let Some(consume) = &mut consumer {
                 while head < count {
@@ -77,24 +90,33 @@ pub(super) fn run<T: Send>(
                     }
                     // SAFETY: acquire observes the sole producer's release.
                     // Only this consumer can recycle the slot.
-                    consume(head, unsafe { &*slot.value.get() });
+                    if let Err(err) = consume(head, unsafe { &*slot.value.get() }) {
+                        cancel.store(true, Release);
+                        return Err(err);
+                    }
                     slot.ready.store(false, Relaxed);
                     head += 1;
                     reduced.store(head, Release);
+                    spins = 0;
                 }
                 if head == count {
-                    return;
+                    return Ok(());
                 }
             }
 
             let i = next.load(Relaxed);
             if i == count && consumer.is_none() {
-                return;
+                return Ok(());
             }
             // Never reserve a panel outside the window, even when several
             // workers race for the last free slot.
             if i == count || i >= reduced.load(Acquire).saturating_add(slots.len()) {
-                std::thread::yield_now();
+                if spins < 16 {
+                    spins += 1;
+                    std::thread::yield_now();
+                } else {
+                    std::thread::sleep(std::time::Duration::from_micros(50));
+                }
                 continue;
             }
             if next
@@ -103,19 +125,23 @@ pub(super) fn run<T: Send>(
             {
                 continue;
             }
+            spins = 0;
             let slot = &slots[i % slots.len()];
             // SAFETY: the successful CAS uniquely owns i. Acquiring reduced
             // above ensures the previous occupant i - window was consumed.
             produce(i, unsafe { &mut *slot.value.get() });
             slot.ready.store(true, Release);
         }
+        Ok(())
     };
-    rayon::scope(|scope| {
+    rayon::in_place_scope(|scope| {
         for _ in 1..workers {
-            scope.spawn(|_| drive(None));
+            scope.spawn(|_| {
+                let _ = drive(None);
+            });
         }
-        drive(Some(&mut consume));
-    });
+        drive(Some(&mut consume))
+    })
 }
 
 #[cfg(test)]

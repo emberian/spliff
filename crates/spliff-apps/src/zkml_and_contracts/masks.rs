@@ -187,8 +187,18 @@ mod tests {
             }
         }
         assert!(!m_mask(1024, 1025, 2, 128)?.proved_minimum);
-        assert_eq!(m_mask(B4_N, 24, 16, 128)?.polynomials, 172);
         let committee = Threshold::new(16, 24)?;
+        for (rows, expected) in [(5, 172), (6, 205)] {
+            assert_eq!(
+                MaskRing::B4.width(rows, committee, 128)?.polynomials,
+                expected
+            );
+        }
+        assert_eq!(
+            m_mask(B4_N, 24, 16, 128)?,
+            MaskRing::B4.width(B4_RANK as u32, committee, 128)?
+        );
+        assert_eq!(m_mask(B4_N, 24, 16, 128)?.polynomials, 205);
         for (rows, expected) in [(1, 74), (20, 1283), (24, 1534)] {
             assert_eq!(
                 MaskRing::Pm60.width(rows, committee, 128)?.polynomials,

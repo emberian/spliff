@@ -39,6 +39,11 @@ const fn larger(a: usize, b: usize) -> usize {
     }
 }
 
+/// Direct opening column count expanded eagerly in `VerifierKey`: covers
+/// all direct matrices up to `hop::MULTI / PM60_D` data rings plus the
+/// largest direct blind bank (`CoSpliffZk` uses 138 bank rings at 16 rounds).
+pub const DIRECT_TERMINAL_COLS: usize = hop::MULTI / PM60_D + 144;
+
 /// Columns of the terminal key before its blind bank. A direct opening
 /// may fill them with witness rows and link pads.
 pub const TERMINAL_DATA_RINGS: usize = larger(
@@ -53,9 +58,13 @@ pub struct VerifierKey {
     pub vk_digest: [u8; 32],
     pub srel: relation::RelationKey,
     pub terminal_key_slots: terminal::TerminalKey,
+    wide_terminal_key: LazyKey<terminal::TerminalKey>,
     #[cfg(not(feature = "std"))]
     pcs_key_cell: LazyKey<pcs::PcsKey>,
-    b4_coefficients: LazyKey<alloc::vec::Vec<spliff_core::B4Ring>>,
+    #[cfg(feature = "std")]
+    pub(crate) b4_coefficients: std::sync::RwLock<alloc::vec::Vec<spliff_core::B4Ring>>,
+    #[cfg(not(feature = "std"))]
+    pub(crate) b4_coefficients: core::cell::RefCell<alloc::vec::Vec<spliff_core::B4Ring>>,
     binding: Option<cascade::FoldBinding>,
 }
 
@@ -68,18 +77,41 @@ impl VerifierKey {
     /// Construct a `VerifierKey` using a pre-hashed canonical `.srel` digest (avoids linking
     /// `SrelBundle::encode` into `< 48 KiB` Wasm verifiers when decoding from canonical bytes).
     pub fn from_srel_with_digest(srel: SrelBundle, vk_digest: [u8; 32]) -> Self {
-        let terminal_key_slots = terminal::expand(
-            &vk_digest,
-            TERMINAL_DATA_RINGS + terminal::BLIND - PM60_RANK,
-        );
+        let terminal_key_slots = terminal::expand(&vk_digest, DIRECT_TERMINAL_COLS);
         Self {
             vk_digest,
             srel: srel.into(),
             terminal_key_slots: terminal_key_slots.into(),
+            wide_terminal_key: LazyKey::new(),
             #[cfg(not(feature = "std"))]
             pcs_key_cell: LazyKey::new(),
-            b4_coefficients: LazyKey::new(),
+            #[cfg(feature = "std")]
+            b4_coefficients: std::sync::RwLock::new(alloc::vec::Vec::new()),
+            #[cfg(not(feature = "std"))]
+            b4_coefficients: core::cell::RefCell::new(alloc::vec::Vec::new()),
             binding: None,
+        }
+    }
+
+    /// Full-width terminal key expanded lazily on first wide/folded opening.
+    /// Its leading `DIRECT_TERMINAL_COLS` columns match `terminal_key_slots`.
+    pub fn folded_terminal_key(&self) -> &terminal::TerminalKey {
+        self.wide_terminal_key.get_or_init(|| {
+            terminal::expand(
+                &self.vk_digest,
+                TERMINAL_DATA_RINGS + terminal::BLIND - PM60_RANK,
+            )
+            .into()
+        })
+    }
+
+    /// Return the narrow terminal key when `width` fits its column count,
+    /// falling back to the lazily expanded full-width key otherwise.
+    pub fn terminal_key_for_width(&self, width: usize) -> &terminal::TerminalKey {
+        if width <= self.terminal_key_slots.len() / PM60_RANK {
+            &self.terminal_key_slots
+        } else {
+            self.folded_terminal_key()
         }
     }
 
@@ -93,9 +125,10 @@ impl VerifierKey {
             .get_or_init(|| pcs::PcsKey::expand(&pcs::PCS_UNIVERSAL_SEED))
     }
 
-    /// Pre-warm folded PCS key during `prepare()` (e.g. for large relations on Wasm).
+    /// Pre-warm folded PCS key and wide terminal key during `prepare()`.
     pub fn warm_folded(&self) {
         let _ = self.pcs_key();
+        let _ = self.folded_terminal_key();
     }
     /// Attach a reference made by an independent replay of the intended
     /// inputs. In this mode only a matching folded opening is accepted.
@@ -124,11 +157,17 @@ impl VerifierKey {
     /// the ordinary parser reject that tag, so a caller accepts such a
     /// receipt only by asking here or through `verify_with_profile`. One
     /// unlinked table, one direct column, its own byte limit.
+    ///
+    /// Acceptance is a statement of soundness only: the tag names the
+    /// parameter set the receipt was checked against, not how its producer
+    /// sampled, and the checks are upper bounds that a response leaking
+    /// the witness also meets.
     pub fn verify_co_spliff(&self, statement: &[u8], bytes: &[u8]) -> bool {
         let check = || {
             let mut p = SpliffProof::from_bytes_co_spliff(bytes)?;
             if self.binding.is_some()
                 || self.srel.tables.len() != 1
+                || self.srel.has_uniform_columns()
                 || links::required(&self.srel)
                 || p.vk_digest != self.vk_digest
                 || &p.statement_digest != blake3::hash(statement).as_bytes()
@@ -138,7 +177,14 @@ impl VerifierKey {
             }
             let mut tr = terminal::begin(&p);
             let (linear, rhs) = self.linear::<false>(&mut p, statement, &mut tr)?;
-            terminal::verify_direct(self.into(), &p, tr, &linear, rhs, None)
+            terminal::verify_direct(
+                self.terminal_key_for_width(linear[0].len()),
+                &p,
+                tr,
+                &linear,
+                rhs,
+                None,
+            )
         };
         check().is_some()
     }
@@ -262,6 +308,9 @@ impl VerifierKey {
                 folded::verify_single_table(self, statement, &p)
             };
         }
+        if self.srel.has_uniform_columns() {
+            return None;
+        }
         if (!PAIR && summary.is_some())
             || bytes.len() >= spliff_core::wire::direct_size_limit(self.srel.tables.len())
         {
@@ -272,7 +321,14 @@ impl VerifierKey {
         }
         let mut tr = terminal::begin(&p);
         let (linear, rhs) = self.linear::<WITH_LINKS>(&mut p, statement, &mut tr)?;
-        terminal::verify_direct(self.into(), &p, tr, &linear, rhs, summary)
+        terminal::verify_direct(
+            self.terminal_key_for_width(linear[0].len()),
+            &p,
+            tr,
+            &linear,
+            rhs,
+            summary,
+        )
     }
 
     fn linear<const WITH_LINKS: bool>(

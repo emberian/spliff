@@ -144,7 +144,7 @@ pub(super) fn trace<'a>(
         return Err(ProveError::Unsupported);
     };
     if !t.onehot_chunks.is_empty()
-        || s.hotwire.is_some()
+        || s.has_link_protocol()
         || !s.shout_roms.is_empty()
         || !s.twist_memories.is_empty()
     {

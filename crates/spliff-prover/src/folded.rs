@@ -812,27 +812,41 @@ impl<'a> PackedWitness<'a> {
 
     /// Global positive-cone `u64`-popcount Gram `G = V^T V` (lower triangle `K*(K+1)/2` `u64`s)!
     fn compute_gram(&self) -> Option<Vec<u64>> {
-        // Bound the auxiliary packed cone for both PM60 and B4. Count
-        // the widest panel across all tables, including partial rows.
+        // Bound total concurrent packed-cone scratch across worker threads while
+        // creating enough bands to saturate all cores even when `K / 64 <= 2`.
         let per_panel = self
             .fl
             .v_cnt
             .iter()
             .try_fold(0usize, |n, v| n.checked_add(*v))?;
-        let band = (32 * 1024 * 1024 * 8 / self.fl.k / per_panel).max(1);
+        let panels = *self.fl.p_cnt.iter().max()?;
+        let threads = rayon::current_num_threads().max(1);
+        let mem_band = (64 * 1024 * 1024 * 8 / self.fl.k / per_panel / threads).max(1);
+        let target_bands = (threads * 4).min(panels.max(1));
+        let par_band = panels.div_ceil(target_bands).max(1);
+        let band = mem_band.min(par_band).max(1);
         self.gram_bands(band)
     }
 
     fn gram_bands(&self, band: usize) -> Option<Vec<u64>> {
         let panels = *self.fl.p_cnt.iter().max()?;
-        let mut sums = self.gram_range(0, band)?;
-        for p in (band..panels).step_by(band) {
-            let values = self.gram_range(p, p + band)?;
-            for (sum, v) in sums.iter_mut().zip(values) {
-                *sum += v;
-            }
+        if panels <= band {
+            return self.gram_range(0, band);
         }
-        Some(sums)
+        let starts: Vec<usize> = (0..panels).step_by(band).collect();
+        let gram_len = self.fl.k * (self.fl.k + 1) / 2;
+        starts
+            .into_par_iter()
+            .map(|p| self.gram_range(p, p + band))
+            .try_reduce(
+                || vec![0u64; gram_len],
+                |mut acc, values| {
+                    for (sum, v) in acc.iter_mut().zip(values) {
+                        *sum += v;
+                    }
+                    Some(acc)
+                },
+            )
     }
 
     fn gram_range(&self, start: usize, end: usize) -> Option<Vec<u64>> {
@@ -2339,55 +2353,84 @@ pub(crate) fn prove_with_width(
     let panels: Vec<_> = (0..s.tables.len())
         .flat_map(|t| (0..fl.p_cnt[t]).map(move |p| (t, p)))
         .collect();
+    let wl = lambda.map(Weight::new);
+    let wm = mu.map(Weight::new);
     let panel = |&(t, p): &(usize, usize)| {
         let spec = &s.tables[t];
         let nw = spec.num_wires as usize;
         let z = &z_tables[t][p * nw..(p + 1) * nw];
-        let mut v = Vec::with_capacity(fl.v_cnt[t]);
-        let mut push = |values: [i64; TAU]| {
-            let dot = |weights: &[E4; TAU]| {
-                let mut acc = [0i128; 4];
-                for (&x, e) in values.iter().zip(weights) {
-                    for (limb, &y) in acc.iter_mut().zip(&e.0) {
-                        *limb += i128::from(x) * i128::from(y);
-                    }
-                }
-                E4(acc.map(signed60))
-            };
-            v.push([dot(&lambda), dot(&mu).sub(gamma_diag)]);
-        };
+        let mut wire_fg = Vec::with_capacity(nw);
         for wire in z {
-            push(wire.map(i64::from));
+            let mut acc_l = [0i64; 8];
+            let mut acc_m = [0i64; 8];
+            for j in 0..TAU {
+                let d = i32::from(wire[j]);
+                wl[j].add(&mut acc_l, d);
+                wm[j].add(&mut acc_m, d);
+            }
+            wire_fg.push([Weight::finish(acc_l), Weight::finish(acc_m)]);
+        }
+        let add_scaled = |acc: &mut [E4; 2], term: [E4; 2], coeff: i64| match coeff {
+            0 => {}
+            1 => {
+                acc[0] = acc[0].add(term[0]);
+                acc[1] = acc[1].add(term[1]);
+            }
+            -1 => {
+                acc[0] = acc[0].sub(term[0]);
+                acc[1] = acc[1].sub(term[1]);
+            }
+            2 => {
+                acc[0] = acc[0].add(term[0].add(term[0]));
+                acc[1] = acc[1].add(term[1].add(term[1]));
+            }
+            -2 => {
+                acc[0] = acc[0].sub(term[0].add(term[0]));
+                acc[1] = acc[1].sub(term[1].add(term[1]));
+            }
+            c if c > 0 => {
+                let m = c as u64;
+                let s = if m < P60 { m } else { m % P60 };
+                acc[0] = acc[0].add(term[0].scale(s));
+                acc[1] = acc[1].add(term[1].scale(s));
+            }
+            c => {
+                let m = c.unsigned_abs();
+                let s = if m < P60 { m } else { m % P60 };
+                acc[0] = acc[0].sub(term[0].scale(s));
+                acc[1] = acc[1].sub(term[1].scale(s));
+            }
+        };
+        let mut v = Vec::with_capacity(fl.v_cnt[t]);
+        let [f1, g1] = wire_fg[1];
+        for &[f, g] in &wire_fg {
+            v.push([f, g.sub(gamma_diag)]);
             if fl.has_partial[t] {
-                push(core::array::from_fn(|j| {
-                    i64::from(z[1][j]) - i64::from(wire[j])
-                }));
+                v.push([f1.sub(f), g1.sub(g).sub(gamma_diag)]);
             }
         }
         for g in spec.constraints.iter().filter(|g| !g.is_linear()) {
             if let Some(product) = g.bilinear() {
                 for form in product.cone_forms() {
-                    let mut f = [0i64; TAU];
+                    let mut fg = [E4::ZERO; 2];
                     for (ix, coeff) in form {
-                        for (x, &y) in f.iter_mut().zip(&z[ix as usize]) {
-                            *x += coeff * i64::from(y);
-                        }
+                        add_scaled(&mut fg, wire_fg[ix as usize], coeff);
                     }
-                    push(f);
+                    v.push([fg[0], fg[1].sub(gamma_diag)]);
                 }
                 continue;
             }
-            let mut f = [0i64; TAU];
+            let mut fg = [E4::ZERO; 2];
             for (ix, coeff) in g.coefficients() {
-                for (x, &y) in f.iter_mut().zip(&z[ix as usize]) {
-                    *x += coeff * i64::from(y);
-                }
+                add_scaled(&mut fg, wire_fg[ix as usize], coeff);
             }
-            push(f);
+            v.push([fg[0], fg[1].sub(gamma_diag)]);
             if let Some((a, b)) = g.mul_pair {
-                push(core::array::from_fn(|j| {
-                    i64::from(z[a as usize][j]) + i64::from(z[b as usize][j]) - 2 * f[j]
-                }));
+                let [fa, ga] = wire_fg[a as usize];
+                let [fb, gb] = wire_fg[b as usize];
+                let f2 = fg[0].add(fg[0]);
+                let g2 = fg[1].add(fg[1]);
+                v.push([fa.add(fb).sub(f2), ga.add(gb).sub(g2).sub(gamma_diag)]);
             }
         }
         v
@@ -2450,6 +2493,9 @@ pub(crate) fn prove_with_width(
         }
     }
     let [val_f, val_g_raw] = groups[0][0];
+    if val_f.mul(val_g_raw) != claim {
+        return Err(ProveError::Sumcheck);
+    }
     let r_gv = &r_gram[..fl.v_bits];
     let r_gp = &r_gram[fl.v_bits..fl.v_bits + fl.p_bits];
     let r_gt = &r_gram[fl.v_bits + fl.p_bits..];
@@ -2874,15 +2920,41 @@ pub(crate) fn prove_with_width(
             let eq_rb = eq_e4(&tp.r_b);
             let base = adj.key_columns(pcs_key, cols, &tp.eta);
             let stride = cols.next_power_of_two();
-            let blocks: Vec<(usize, E4)> = (0..tp.m_cur)
-                .map(|j| (j * stride, g_pow.mul(eq_rb[j])))
-                .collect();
-            ops.push(RingOp::MatrixBlocks {
-                seg_off: seg_cur.offset,
-                cols,
-                blocks,
-                base,
-            });
+            let tail_cols = if seg_next.is_some() {
+                len - (tp.m_cur - 1) * rb
+            } else {
+                cols
+            };
+            if tail_cols < cols {
+                let full_blocks: Vec<(usize, E4)> = (0..tp.m_cur - 1)
+                    .map(|j| (j * stride, g_pow.mul(eq_rb[j])))
+                    .collect();
+                if !full_blocks.is_empty() {
+                    ops.push(RingOp::MatrixBlocks {
+                        seg_off: seg_cur.offset,
+                        cols,
+                        blocks: full_blocks,
+                        base: base.clone(),
+                    });
+                }
+                let last = tp.m_cur - 1;
+                ops.push(RingOp::MatrixBlocks {
+                    seg_off: seg_cur.offset,
+                    cols: tail_cols,
+                    blocks: vec![(last * stride, g_pow.mul(eq_rb[last]))],
+                    base: base[..tail_cols].to_vec(),
+                });
+            } else {
+                let blocks: Vec<(usize, E4)> = (0..tp.m_cur)
+                    .map(|j| (j * stride, g_pow.mul(eq_rb[j])))
+                    .collect();
+                ops.push(RingOp::MatrixBlocks {
+                    seg_off: seg_cur.offset,
+                    cols,
+                    blocks,
+                    base,
+                });
+            }
             if let Some(sn) = seg_next {
                 let mut entries = Vec::with_capacity(PCS_RANK * PCS_DIGITS * tp.m_cur);
                 for k in 0..PCS_RANK {
@@ -3318,7 +3390,10 @@ pub(crate) fn prove_with_width(
         .copied()
         .map(i64::from)
         .collect();
-    let cm = terminal::commit(&vk.terminal_key_slots, &mut x_flat, profile, 0, &mut rng)
+    let term_width = x_flat.len().div_ceil(PM60_D)
+        + spliff_verify::sumcheck::bank_width(profile, 0, false);
+    let term_key = vk.terminal_key_for_width(term_width);
+    let cm = terminal::commit(term_key, &mut x_flat, profile, 0, &mut rng)
         .ok_or(ProveError::Response)?;
     proof.root_commitment = cm.root;
     proof.cascade_commitments = extra_roots;
@@ -3335,7 +3410,7 @@ pub(crate) fn prove_with_width(
     )
     .ok_or(ProveError::Sumcheck)?;
     terminal::open(
-        &vk.terminal_key_slots,
+        term_key,
         &mut proof,
         term_tr,
         &rows,

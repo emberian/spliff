@@ -377,10 +377,31 @@ impl Slot {
                 },
             )
         };
-        // A composite lane runs on an OS thread. Its caller may be
-        // waiting for it from inside the only available Rayon worker.
-        if matches!(binding, Binding::Standalone) && panels.len() > 1 {
-            panels.into_par_iter().enumerate().map(bind).collect()
+        if panels.len() > 1 {
+            if matches!(binding, Binding::Standalone) {
+                panels.into_par_iter().enumerate().map(bind).collect()
+            } else {
+                // A composite lane runs on an OS thread whose caller may occupy
+                // the only Rayon worker. Bind panels across a bounded OS thread scope.
+                let threads = panels.len().min(4);
+                let chunk = panels.len().div_ceil(threads);
+                let bind_ref = &bind;
+                std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(threads);
+                    let mut iter = panels.into_iter().enumerate();
+                    while iter.len() > 0 {
+                        let part: Vec<_> = iter.by_ref().take(chunk).collect();
+                        handles.push(
+                            scope.spawn(move || part.into_iter().map(bind_ref).collect::<Vec<_>>()),
+                        );
+                    }
+                    let mut out = Vec::with_capacity(grid.panels);
+                    for h in handles {
+                        out.extend(h.join().unwrap());
+                    }
+                    out
+                })
+            }
         } else {
             panels.into_iter().enumerate().map(bind).collect()
         }
@@ -770,10 +791,57 @@ impl MetalAmxEngine {
         }
         Ok(())
     }
+}
 
-    pub(super) fn binary_tile(
+#[derive(Default)]
+struct BinaryTileScratch {
+    shape: Option<Buffer>,
+    w: Option<Buffer>,
+    rings: Option<Buffer>,
+    key: Option<Buffer>,
+    partial: Option<Buffer>,
+    mask: Option<Buffer>,
+    cm: Option<Buffer>,
+    chunks: Option<Buffer>,
+    selectors: Option<Buffer>,
+    powers: Option<Buffer>,
+}
+
+impl BinaryTileScratch {
+    fn buffer<'a>(slot: &'a mut Option<Buffer>, d: &Device, words: usize) -> &'a mut Buffer {
+        if slot.as_ref().is_none_or(|b| b.len() < words) {
+            *slot = Some(d.buffer(words));
+        }
+        slot.as_mut().unwrap()
+    }
+
+    fn upload<'a>(slot: &'a mut Option<Buffer>, d: &Device, data: &[u32]) -> &'a mut Buffer {
+        let buf = Self::buffer(slot, d, data.len());
+        buf.write(data);
+        buf
+    }
+}
+
+impl MetalAmxEngine {
+    pub(super) fn commit_binary_tiles(
+        &self,
+        columns: &[Vec<u64>],
+        width: usize,
+        chunks: &[spliff_core::OneHotChunkSpec],
+    ) -> Result<Vec<u32>, spliff_prover::ProveError> {
+        let _pool = Pool::new();
+        let tw = self.device.upload(&simd_twiddles(ROOTS));
+        let mut scratch = BinaryTileScratch::default();
+        spliff_cpu::global::commit_packed(columns, width, chunks, |t| {
+            self.binary_tile(t, &tw, &mut scratch)
+        })
+    }
+
+    fn binary_tile(
         &self,
         t: &spliff_cpu::global::Tile<'_>,
+        tw: &Buffer,
+        scratch: &mut BinaryTileScratch,
     ) -> Result<Vec<u32>, spliff_prover::ProveError> {
         let pool = Pool::new();
         let d = &self.device;
@@ -786,32 +854,40 @@ impl MetalAmxEngine {
             .map(|i| i as u32)
             .collect();
         let splits = (t.stride / 8).div_ceil(32);
-        let shape = d.upload(&[
-            t.spec.num_wires,
-            0,
-            0,
-            cols as u32,
-            1,
-            t.stride as u32,
-            cols as u32,
-            0,
-            0,
-            active.len() as u32,
-            splits as u32,
-            0,
-            hot.chunks.len() as u32,
-            cols as u32,
-        ]);
-        let w = d.upload(&t.w);
-        let rings = d.upload(&active);
-        let tw = d.upload(&simd_twiddles(ROOTS));
-        let key = d.upload(&plan::key(&spliff_cpu::b4::Plan::new(t.key).key));
-        let partial = d.buffer(splits * cols * SLOTS * 2);
-        let mask = d.upload(&hot.mask);
-        let cm = d.buffer(cols * SLOTS * 2);
-        let chunks = d.upload(hot.chunks.as_flattened());
-        let selectors = d.buffer(cols * hot.chunks.len());
-        let powers = d.upload(&hot.powers);
+        let shape = BinaryTileScratch::upload(
+            &mut scratch.shape,
+            d,
+            &[
+                t.spec.num_wires,
+                0,
+                0,
+                cols as u32,
+                1,
+                t.stride as u32,
+                cols as u32,
+                0,
+                0,
+                active.len() as u32,
+                splits as u32,
+                0,
+                hot.chunks.len() as u32,
+                cols as u32,
+            ],
+        );
+        let w = BinaryTileScratch::upload(&mut scratch.w, d, &t.w);
+        let rings = BinaryTileScratch::upload(&mut scratch.rings, d, &active);
+        let key = BinaryTileScratch::upload(
+            &mut scratch.key,
+            d,
+            &plan::key(&spliff_cpu::b4::Plan::new(t.key).key),
+        );
+        let partial = BinaryTileScratch::buffer(&mut scratch.partial, d, splits * cols * SLOTS * 2);
+        let mask = BinaryTileScratch::upload(&mut scratch.mask, d, &hot.mask);
+        let cm = BinaryTileScratch::buffer(&mut scratch.cm, d, cols * SLOTS * 2);
+        let chunks = BinaryTileScratch::upload(&mut scratch.chunks, d, hot.chunks.as_flattened());
+        let selectors =
+            BinaryTileScratch::buffer(&mut scratch.selectors, d, cols * hot.chunks.len());
+        let powers = BinaryTileScratch::upload(&mut scratch.powers, d, &hot.powers);
         let mut cmd = d.commands(&pool);
         // SAFETY: buffers above use the exact packed global tile dimensions.
         unsafe {
@@ -821,8 +897,17 @@ impl MetalAmxEngine {
                 splits,
                 hot.chunks.len(),
                 [
-                    &shape, &w, &rings, &tw, &key, &partial, &mask, &cm, &chunks, &selectors,
-                    &powers,
+                    &*shape,
+                    &*w,
+                    &*rings,
+                    tw,
+                    &*key,
+                    &*partial,
+                    &*mask,
+                    &*cm,
+                    &*chunks,
+                    &*selectors,
+                    &*powers,
                 ],
             );
         }

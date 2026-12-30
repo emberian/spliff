@@ -6,26 +6,95 @@ layout(local_size_x=128) in;
 layout(std430,binding=0) buffer Arena { uint a[]; };
 layout(std430,binding=1) readonly buffer Cache { uint retained[]; };
 layout(push_constant) uniform Params { uint digits,basis,dst,rings; } p;
-// A point is a column in the 64 x 128 PCS basis, or a limb in
-// the 64 x 4 W0 weight matrix. Signed half sums fit in 54 bits.
+shared uint64_t sh[128];
+// Tree mode (p.rings == 0) evaluates one 64-digit ring at all 128 frequency
+// points via the 3-stage negacyclic split followed by eight 16-point NTTs.
+// W0 mode (p.rings != 0) contracts retained digits with the 64 x 4 E4 weights.
 void main() {
-    bool w0=p.rings!=0;
-    uint index=gl_GlobalInvocationID.x+gl_WorkGroupID.y*128*gl_NumWorkGroups.x;
-    uint cols=w0?4:128, ring=index/cols, point=index%cols;
-    if(w0 && ring>=p.rings) return;
-    int64_t lo=0,hi=0;
-    for(uint j=0;j<32;j++) {
-        uint addr=p.digits+ring*32+j;
-        uint pair=w0?retained[addr]:a[addr];
-        for(uint k=0;k<2;k++) {
-            int64_t digit=bitfieldExtract(int(pair),int(16*k),16);
-            uint off=p.basis+2*((2*j+k)*cols+point);
-            lo+=digit*int64_t(a[off]);
-            hi+=digit*int64_t(a[off+1]);
+    if(p.rings!=0u) {
+        uint index=gl_GlobalInvocationID.x+gl_WorkGroupID.y*128u*gl_NumWorkGroups.x;
+        uint ring=index/4u, point=index&3u;
+        if(ring>=p.rings) return;
+        int64_t lo=0l,hi=0l;
+        for(uint j=0u;j<32u;j++) {
+            uint pair=retained[p.digits+ring*32u+j];
+            for(uint k=0u;k<2u;k++) {
+                int64_t digit=bitfieldExtract(int(pair),int(16u*k),16);
+                uint off=p.basis+2u*((2u*j+k)*4u+point);
+                lo+=digit*int64_t(a[off]);
+                hi+=digit*int64_t(a[off+1u]);
+            }
         }
+        int64_t x=lo+((hi&0xfffffffl)<<32)+(hi>>28)*399l;
+        uvec2 limbs=unpackUint2x32(red60(uint64_t(x)+P));
+        a[p.dst+2u*index]=limbs.x;
+        a[p.dst+2u*index+1u]=limbs.y;
+        return;
     }
-    int64_t x=lo+((hi&0xfffffffl)<<32)+(hi>>28)*399l;
-    uvec2 limbs=unpackUint2x32(red60(uint64_t(x)+P));
-    a[p.dst+2*index]=limbs.x;
-    a[p.dst+2*index+1]=limbs.y;
+    uint tid=gl_LocalInvocationID.x;
+    uint ring=gl_WorkGroupID.x+gl_WorkGroupID.y*gl_NumWorkGroups.x;
+    if(tid<64u) {
+        uint pair=a[p.digits+ring*32u+(tid>>1)];
+        int64_t digit=int64_t(bitfieldExtract(int(pair),int(16u*(tid&1u)),16));
+        sh[tid]=signed60(digit);
+    }
+    barrier();
+    // Three negacyclic stages: Z_P[X]/(X^64 + 1) -> eight degree-7 slots.
+    for(uint step=0u;step<3u;step++) {
+        uint n=32u>>step;
+        if(tid<32u) {
+            uint i=tid/n, j=tid&(n-1u);
+            uint base=i*(2u*n)+j;
+            uint64_t x=sh[base];
+            uint64_t t=mul60(sh[base+n],FWD[(1u<<step)+i]);
+            sh[base]=add60(x,t);
+            sh[base+n]=sub60(x,t);
+        }
+        barrier();
+    }
+    // Fused zero-padded duplicate (8 -> 16) and stage N = 4 of the 16-point NTT.
+    uint64_t lo_out=0ul, hi_out=0ul;
+    uint dst_base=0u;
+    if(tid<64u) {
+        uint slot=tid>>3, i=(tid>>2)&1u, j=tid&3u;
+        uint64_t x=sh[(slot<<3)+j];
+        uint64_t y=sh[(slot<<3)+j+4u];
+        uint64_t t=i==0u?y:mul60(y,FWD[1]);
+        lo_out=add60(x,t);
+        hi_out=sub60(x,t);
+        dst_base=(slot<<4)+(i<<3)+j;
+    }
+    barrier();
+    if(tid<64u) {
+        sh[dst_base]=lo_out;
+        sh[dst_base+4u]=hi_out;
+    }
+    barrier();
+    // Stage N = 2 of the 16-point NTT.
+    if(tid<64u) {
+        uint slot=tid>>3, i=(tid>>1)&3u, j=tid&1u;
+        uint base=(slot<<4)+(i<<2)+j;
+        uint64_t x=sh[base], y=sh[base+2u];
+        uint64_t t=i==0u?y:mul60(y,FWD[i]);
+        sh[base]=add60(x,t);
+        sh[base+2u]=sub60(x,t);
+    }
+    barrier();
+    // Stage N = 1 of the 16-point NTT.
+    if(tid<64u) {
+        uint slot=tid>>3, i=tid&7u;
+        uint base=(slot<<4)+(i<<1);
+        uint64_t x=sh[base], y=sh[base+1u];
+        uint64_t t=i==0u?y:mul60(y,FWD[i]);
+        sh[base]=add60(x,t);
+        sh[base+1u]=sub60(x,t);
+    }
+    barrier();
+    uvec2 limbs=unpackUint2x32(sh[tid]);
+    uint out_idx=ring*128u+tid;
+    a[p.dst+2u*out_idx]=limbs.x;
+    a[p.dst+2u*out_idx+1u]=limbs.y;
+    sh[tid]=0ul;
+    memoryBarrierShared();
+    barrier();
 }

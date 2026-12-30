@@ -423,6 +423,16 @@ mod tests {
             pack_rows: 1,
             stage1_digest: [0; 32],
         });
+        let with_trailer = |raw: &[u8], n1: u64| {
+            let mut stmt = raw.to_vec();
+            stmt.extend_from_slice(b"SPLIFF-APP\x01");
+            stmt.extend_from_slice(&4u32.to_le_bytes());
+            stmt.extend_from_slice(b"test");
+            stmt.extend_from_slice(&0u64.to_le_bytes());
+            stmt.extend_from_slice(&2u64.to_le_bytes());
+            stmt.extend_from_slice(&n1.to_le_bytes());
+            stmt
+        };
         let mut tr = Transcript::cascade();
         for n in [1, 2, 3] {
             tables[1].active_rows = n;
@@ -433,7 +443,9 @@ mod tests {
                 (1u8 << (public_bits % 8)) - 1
             };
             for raw in [[0, 0], [0xad, 0x52], [255, 255]] {
-                let bits = [raw[0], raw[1] & hi_mask];
+                let raw_bits = [raw[0], raw[1] & hi_mask];
+                assert!(plan.bind(&tables, &raw_bits, true).is_none());
+                let bits = with_trailer(&raw_bits, n);
                 let sys = compile_mode(&plan, &tables, &bits, true).unwrap();
                 let rows = plan.bind(&tables, &bits, true).unwrap();
                 assert_eq!((rows.0, rows.1), (sys.coords, sys.equations.len()));
@@ -456,24 +468,26 @@ mod tests {
                 );
             }
             if hi_mask != 0xff {
-                assert!(plan.bind(&tables, &[0, !hi_mask], true).is_none());
+                let bad = with_trailer(&[0, !hi_mask], n);
+                assert!(plan.bind(&tables, &bad, true).is_none());
             }
         }
         assert!(plan.bind(&tables, &[0], true).is_none());
         assert!(plan.bind(&tables, &[0, 0, 0], true).is_none());
         assert!(plan.bind(&tables, b"aaSPLIFF-APP\x01", true).is_none());
+        let ok = with_trailer(&[0; 2], 3);
         tables[0].active_rows = u64::MAX;
-        assert!(plan.bind(&tables, &[0; 2], true).is_none());
+        assert!(plan.bind(&tables, &ok, true).is_none());
         tables[0].active_rows = 2;
         tables[1].table_idx = 0;
-        assert!(plan.bind(&tables, &[0; 2], true).is_none());
+        assert!(plan.bind(&tables, &ok, true).is_none());
         tables[1].table_idx = 1;
         // A mutable borrow must invalidate the row-local gates.
         plan.tables[1]
             .constraints
             .push(SparseRow::linear(vec![(7, 1)]));
-        assert!(plan.bind(&tables, &[0; 2], true).is_none());
+        assert!(plan.bind(&tables, &ok, true).is_none());
         plan.tables[1].constraints.pop();
-        assert!(plan.bind(&tables, &[0; 2], true).is_some());
+        assert!(plan.bind(&tables, &ok, true).is_some());
     }
 }

@@ -2,8 +2,8 @@
 //! `spliff_verify::pcs::layers`.
 
 use super::{
-    block_partial, commit_block, negacyclic_mul_i32_i32, prove_layer_ops_sumcheck, ring_to_slots,
-    tree_lhs, witness_slots, E4Sink, LayerAdjoint, LayerOp, RingReader,
+    block_partial, commit_block, negacyclic_mul_i32_i32, prove_layer_ops_sumcheck, push_tree_lhs,
+    ring_to_slots, witness_slots, E4Sink, LayerAdjoint, LayerOp, RingReader,
 };
 use crate::{range, ProveError};
 use rayon::prelude::*;
@@ -566,9 +566,20 @@ pub(crate) fn prove_with(
             for (d, check) in checks.iter().enumerate() {
                 let (seg, len, r_blk, m_pad) = levels[d];
                 let next = levels.get(d + 1).map(|level| level.0);
-                let cols = if next.is_none() { len } else { r_blk };
                 let eq_rb = eq_e4(&check.r_b);
-                ops.push(tree_lhs(key, seg, cols, check.m_cur, &eq_rb, &check.eta, &adj, g_pow));
+                push_tree_lhs(
+                    &mut ops,
+                    key,
+                    seg,
+                    len,
+                    r_blk,
+                    next.is_some(),
+                    check.m_cur,
+                    &eq_rb,
+                    &check.eta,
+                    &adj,
+                    g_pow,
+                );
                 let minus = E4::ZERO.sub(g_pow);
                 let entries = match next {
                     Some(next) => plane_entries(next, m_pad, &eq_rb[..check.m_cur], &check.eta, minus),

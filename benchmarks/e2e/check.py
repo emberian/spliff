@@ -59,7 +59,15 @@ def check_profiles():
     assert seen == {(p, rt, c) for p in (ZEN, RX, MAC)
                     for rt in ("native", "wasm32+simd128") for c in PROFILES}
     # Round the slowest per-case median up to the next whole microsecond.
-    return {k: math.ceil(v) / 1000 for k, v in worst_us.items()}
+    limits = {k: math.ceil(v) / 1000 for k, v in worst_us.items()}
+    limits.update(
+        clean=True,
+        false_accepts=0,
+        tamper_rejections=25,
+        trials=200,
+        wasm_imports=0,
+    )
+    return limits
 
 
 CASES = {

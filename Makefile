@@ -27,7 +27,7 @@ wasm:
 	node scripts/bench_wasm_verify.mjs
 
 ratchet:
-	cargo run --release -p spliff-cli -- ratchet check
+	cargo run --release -p spliff-cli -- ratchet check benchmarks/e2e/verifier_limits.json
 
 lean:
 	cd lean && lake build

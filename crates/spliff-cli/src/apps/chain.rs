@@ -98,6 +98,7 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
         return Ok(());
     }
     let steps = steps.unwrap_or(3);
+    let tip_file = open_output(tip)?;
     let fleet = Fleet::open(&device)?;
     let engine = fleet.backend();
     let mut chain = Chain::new(profile)?;
@@ -134,9 +135,7 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     println!("  state {}", hex(&chain.head().state));
     println!("  Each extension was checked against the head before it.");
     println!("  A verifier of the history checks all {steps} of them.");
-    if let Some(path) = tip {
-        save(path, &encode(&tags, &extensions))?;
-    }
+    write_output(tip_file, &encode(&tags, &extensions))?;
     Ok(())
 }
 

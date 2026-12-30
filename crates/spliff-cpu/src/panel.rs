@@ -19,6 +19,11 @@ pub fn panel_cols(width: usize) -> usize {
         .1
 }
 
+struct SignedMasks {
+    diff: Vec<u32>,
+    bias: Vec<i32>,
+}
+
 pub struct Session<'a> {
     pub spec: &'a TableSpec,
     pub rows: u64,
@@ -31,6 +36,7 @@ pub struct Session<'a> {
     pub capacity: usize,
     #[cfg(target_os = "macos")]
     projection: OnceLock<crate::accelerate::Projection>,
+    signed_j: OnceLock<SignedMasks>,
     pub j: Vec<u32>,
     pub count: usize,
     pub seed: [u8; 32],
@@ -249,6 +255,7 @@ impl<'a> Session<'a> {
         Self {
             #[cfg(target_os = "macos")]
             projection: OnceLock::new(),
+            signed_j: OnceLock::new(),
             spec,
             rows,
             pack,
@@ -361,6 +368,33 @@ impl<'a> Session<'a> {
     pub fn projection(&self) -> &crate::accelerate::Projection {
         self.projection
             .get_or_init(|| crate::accelerate::Projection::new(self.stride, &self.j))
+    }
+
+    /// Single-popcount signed projection masks: for `D = J+ ^ J-`,
+    /// `popcount((W ^ J-) & D) - popcount(J- & D)` equals
+    /// `popcount(W & J+) - popcount(W & J-)`, including overlapping masks.
+    pub(crate) fn signed_j(&self) -> (&[u32], &[u32], &[i32]) {
+        let m = self.j.len() / (2 * self.stride);
+        let neg = &self.j[m * self.stride..];
+        let signed = self.signed_j.get_or_init(|| {
+            let pos = &self.j[..m * self.stride];
+            let mut diff = Vec::with_capacity(pos.len());
+            let mut bias = Vec::with_capacity(m);
+            for (p_row, n_row) in pos
+                .chunks_exact(self.stride)
+                .zip(neg.chunks_exact(self.stride))
+            {
+                let mut b = 0u32;
+                for (&p, &n) in p_row.iter().zip(n_row) {
+                    let d = p ^ n;
+                    diff.push(d);
+                    b += (d & n).count_ones();
+                }
+                bias.push(b as i32);
+            }
+            SignedMasks { diff, bias }
+        });
+        (&signed.diff, neg, &signed.bias)
     }
 }
 

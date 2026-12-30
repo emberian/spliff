@@ -46,6 +46,29 @@ The [explicit SPLL60 format](LINKS.md) uses a separate parser and
 are experimental. Use public fixtures until the privacy of the complete
 transcript has been established.
 
+## Which receipts hide the witness
+
+The terminal profile describes the last opening only. Whether the rest of
+the transcript is masked depends on the format, and
+`VerifierKey::masks_transcript` reports it from the header:
+
+* Direct receipts are masked, with or without a link protocol. The root is
+  blinded, each sumcheck round carries a committed pad, the two final
+  evaluations are padded, and the link messages of a linked relation are
+  sent under pads committed by the same root.
+* Folded receipts are not. Their tree roots are deterministic commitments
+  to the witness images, and the Gram, linear and PCS sumcheck values are
+  exact linear combinations of the witness. Anyone holding such a receipt
+  can test a candidate witness against it by recomputing the first root.
+  For a linked relation they also carry the link transcript in the clear.
+* Replay receipts carry a hash of unblinded witness images.
+
+`VerifierKey::verify_hiding` accepts only a valid masked receipt under the
+caller's profile. On the proving side `spliff_prover::try_prove_hiding`
+returns `ProveError::NotHiding` instead of falling back to a folded
+receipt. Relations above the direct limit therefore have no hiding receipt
+in this version.
+
 ## Statement and matrix
 
 The first statement bits are public wires in table, row, wire order, low bit

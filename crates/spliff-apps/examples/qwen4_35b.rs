@@ -91,19 +91,31 @@ fn main() -> Result<()> {
                 Some(index) => ("moe", index.parse::<usize>()?),
                 None => (case.as_str(), 47),
             };
-            let (scope, count) = match part {
-                "down" | "down-zero" => (Scope::Down, 3),
-                "expert" => (Scope::Expert(0), 5),
-                "top8" => (Scope::Top8, 33),
-                "moe" => (Scope::Moe, 43),
+            let (scope, count, legacy_name) = match part {
+                "down" | "down-zero" => (Scope::Down, 3, "qwen4-35b-a3b/routed-projections"),
+                "expert" => (Scope::Expert(0), 5, "qwen4-35b-a3b/routed-projections"),
+                "top8" => (Scope::Top8, 33, "qwen4-35b-a3b/routed-projections"),
+                "moe" => (Scope::Moe, 43, "qwen4-35b-a3b/moe-projections"),
                 _ => return Err("unknown case".into()),
             };
-            Projections {
+            let proj = Projections {
                 layer: 0,
                 position,
                 scope,
+            };
+            let legacy = stmt
+                .get(count * 32..)
+                .and_then(|t| t.strip_prefix(b"SPLIFF-APP\x01"))
+                .is_some_and(|rest| {
+                    rest.len() >= 4 + legacy_name.len()
+                        && rest[..4] == (legacy_name.len() as u32).to_le_bytes()
+                        && &rest[4..4 + legacy_name.len()] == legacy_name.as_bytes()
+                });
+            if legacy {
+                proj.verifier_unsalted(&model, &req, digests(count)?)?
+            } else {
+                proj.verifier(&model, &req, digests(count)?)?
             }
-            .verifier(&model, &req, digests(count)?)?
         }
     };
     if expected != stmt || (emit.is_none() && vk.srel.encode() != read("relation.srel")?) {

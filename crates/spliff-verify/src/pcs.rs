@@ -127,6 +127,8 @@ impl PcsKey {
     }
 
     fn commit_block(&self, data_slots: &[Ring60], trim: bool) -> [Ring60; PCS_RANK] {
+        #[cfg(not(all(feature = "std", not(target_family = "wasm"))))]
+        let _ = trim;
         let cols = data_slots.len();
         assert!(cols <= PCS_BLOCK);
         #[cfg(all(feature = "std", not(target_family = "wasm")))]
@@ -1887,17 +1889,38 @@ impl TreeCheckParams {
         if p_cur != E4::ZERO {
             let cols = if seg_next.is_none() { len_cur } else { r_blk };
             let log_r = cols.next_power_of_two().ilog2() as usize;
-            let block_eq = if log_m == 0 {
-                E4::ONE
+            let cols_tail = if seg_next.is_some() {
+                len_cur - (self.m_cur - 1) * r_blk
             } else {
-                let eq_rj = eq_e4(&r_nr[log_r..log_r + log_m]);
-                let mut acc = E4::ZERO;
-                for j in 0..self.m_cur {
-                    acc = acc.add(eq_rb[j].mul(eq_rj[j]));
-                }
-                acc
+                cols
             };
-            batch.add_prefix(cols, g_pow.mul(p_cur).mul(block_eq), &self.eta);
+            if cols_tail < cols {
+                let eq_rj = if log_m == 0 {
+                    alloc::vec![E4::ONE]
+                } else {
+                    eq_e4(&r_nr[log_r..log_r + log_m])
+                };
+                if self.m_cur > 1 {
+                    let full_eq = e4_dot(&eq_rb[..self.m_cur - 1], &eq_rj[..self.m_cur - 1]);
+                    batch.add_prefix(cols, g_pow.mul(p_cur).mul(full_eq), &self.eta);
+                }
+                let last = self.m_cur - 1;
+                let log_tail = cols_tail.next_power_of_two().ilog2() as usize;
+                let mut suffix = E4::ONE;
+                for &rv in &r_nr[log_tail..log_r] {
+                    suffix = suffix.mul(E4::ONE.sub(rv));
+                }
+                let tail_eq = eq_rb[last].mul(eq_rj[last]).mul(suffix);
+                batch.add_prefix(cols_tail, g_pow.mul(p_cur).mul(tail_eq), &self.eta);
+            } else {
+                let block_eq = if log_m == 0 {
+                    E4::ONE
+                } else {
+                    let eq_rj = eq_e4(&r_nr[log_r..log_r + log_m]);
+                    e4_dot(&eq_rb[..self.m_cur], &eq_rj[..self.m_cur])
+                };
+                batch.add_prefix(cols, g_pow.mul(p_cur).mul(block_eq), &self.eta);
+            }
         }
 
         if let Some(sn) = seg_next {
@@ -1945,22 +1968,39 @@ impl TreeCheckParams {
             let cols = if seg_next.is_none() { len_cur } else { r_blk };
             let log_r = cols.next_power_of_two().ilog2() as usize;
             let eq_rho = eq_e4(&r_nr[..log_r]);
-            let block_eq = if log_m == 0 {
-                E4::ONE
+            let cols_tail = if seg_next.is_some() {
+                len_cur - (self.m_cur - 1) * r_blk
             } else {
-                let eq_rj = eq_e4(&r_nr[log_r..log_r + log_m]);
-                let mut acc = E4::ZERO;
-                for j in 0..self.m_cur {
-                    acc = acc.add(eq_rb[j].mul(eq_rj[j]));
-                }
-                acc
+                cols
             };
-            let sc = g_pow.mul(p_cur).mul(block_eq);
+            let eq_rj = if log_m == 0 {
+                alloc::vec![E4::ONE]
+            } else {
+                eq_e4(&r_nr[log_r..log_r + log_m])
+            };
+            let full_count = if cols_tail < cols {
+                self.m_cur - 1
+            } else {
+                self.m_cur
+            };
+            let full_eq = e4_dot(&eq_rb[..full_count], &eq_rj[..full_count]);
+            let sc_full = g_pow.mul(p_cur).mul(full_eq);
+            let sc_tail = if cols_tail < cols {
+                let last = self.m_cur - 1;
+                g_pow.mul(p_cur).mul(eq_rb[last].mul(eq_rj[last]))
+            } else {
+                E4::ZERO
+            };
             for k in 0..PCS_RANK {
-                let sek = sc.mul(self.eta[k]);
-                for rho in 0..cols {
+                let sek_full = sc_full.mul(self.eta[k]);
+                let sek_both = sek_full.add(sc_tail.mul(self.eta[k]));
+                for rho in 0..cols_tail {
                     a_weights[k * max_cols + rho] =
-                        a_weights[k * max_cols + rho].add(sek.mul(eq_rho[rho]));
+                        a_weights[k * max_cols + rho].add(sek_both.mul(eq_rho[rho]));
+                }
+                for rho in cols_tail..cols {
+                    a_weights[k * max_cols + rho] =
+                        a_weights[k * max_cols + rho].add(sek_full.mul(eq_rho[rho]));
                 }
             }
         }

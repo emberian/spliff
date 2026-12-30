@@ -2,7 +2,9 @@
 //! of native PM60 block images and tensor hashes. Do not interpret them
 //! as single field elements or truncate them to a machine word.
 use super::*;
+#[cfg(test)]
 use spliff_core::{b4, codec::DiscreteGaussian, field::B4_RANK, B4Ring, B4_N};
+#[cfg(test)]
 use std::sync::OnceLock;
 
 pub(super) const KEY: &[u8] = include_bytes!("../../fixtures/qwen4/model.pub");
@@ -11,7 +13,9 @@ pub(super) const SLOTS: usize = 8;
 pub(super) const EXPERTS: usize = 256;
 const LEAF_BYTES: usize = 32;
 pub(super) const SLOT_BITS: usize = EXPERTS + LEAF_BYTES * 8;
-const PRIVATE_NAME: &str = "qwen4-35b-a3b/routed-private";
+const PRIVATE_NAME: &str = "qwen4-35b-a3b/unbound-replay-private";
+const PUBLIC_NAME: &str = "qwen4-35b-a3b/unbound-replay-public";
+pub(super) const UNBOUND_REPLAY_TAG: &[u8] = b"UNBOUND-ARITHMETIC-REPLAY\x01";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RouterPrivacy {
@@ -254,6 +258,7 @@ pub(super) fn decisions(w: &mut Witness, rows: Vec<Decision>) -> u16 {
 // The MLWE secret and error are fresh for every block. Absorb C in
 // canonical rank/prime/frequency order. Replay reconstructs the same C
 // from the checked schedule and the *private* seed, never from public IDs.
+#[cfg(test)]
 fn commitment(ids: &[Arc<Vec<u8>>], seed: &[u8; 32]) -> Result<[u8; 32]> {
     let mut coins = blake3::Hasher::new_keyed(seed);
     coins.update(b"spliff/qwen4/router/blinds/v1");
@@ -330,8 +335,6 @@ pub(super) fn witness(
     ids: &[Arc<Vec<u8>>],
     tokens: usize,
     privacy: RouterPrivacy,
-    private_seed: Option<[u8; 32]>,
-    authenticated: bool,
 ) -> Result<Witness> {
     if ids.len() != LAYERS
         || ids.iter().any(|layer| layer.len() != tokens * SLOTS)
@@ -340,22 +343,14 @@ pub(super) fn witness(
     {
         return Err("invalid full Qwen router or PM60 key layout".into());
     }
-    let mut data = [
-        MODEL,
-        REQUEST,
-        &[tokens as u8, authenticated as u8],
-        blake3::hash(KEY).as_bytes(),
-    ]
-    .concat();
+    // Unbound replay does not wire router leaves or BLAKE3 weight trees into
+    // dot-product rows; never emit unverified model/request/authenticated flags
+    // or host-only commitments into its statement. For cryptographically bound
+    // model/weight/router proofs, use `qwen4_35b::{Projections, routers, greedy}`.
+    let data = [UNBOUND_REPLAY_TAG, &[tokens as u8]].concat();
     let name = match privacy {
-        RouterPrivacy::PublicSchedule => "qwen4-35b-a3b/routed-public",
-        RouterPrivacy::PrivateMlweOneHot => {
-            data.extend(commitment(
-                ids,
-                &private_seed.ok_or("missing private router seed")?,
-            )?);
-            PRIVATE_NAME
-        }
+        RouterPrivacy::PublicSchedule => PUBLIC_NAME,
+        RouterPrivacy::PrivateMlweOneHot => PRIVATE_NAME,
     };
     let mut w = Witness::new(name, &data);
     for (layer, route) in ids.iter().enumerate() {

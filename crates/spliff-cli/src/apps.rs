@@ -16,7 +16,7 @@ use std::{
 
 pub const HELP: &str = r#"Quick start
   spliff demo [all|shielded|pq|rv64im|recursion]
-  spliff cospliff shielded|simon128 [--srel FILE --statement FILE --out FILE]
+  spliff cospliff spl|shielded|simon128 [--srel FILE --statement FILE --out FILE]
   spliff cospliff gram128|gram1024|blake3|sha256|all [--csv]
              REP3 on public fixtures. The input owner finalizes wide traces.
              Hash traces and Gram experiments omit receipts.
@@ -72,7 +72,7 @@ Options
              Other workloads default to zero-abort.
   --engine auto (default) tries CUDA, Metal, Vulkan, then CPU
   --engine cpu|metal|cuda|vulkan|xdna2|composite or a list such as cpu+vulkan+xdna2
-  --privacy constant|structural
+  --privacy constant|structural (default constant)
   --stage1   reduce tables and print panel counts without producing a receipt
   --sample   inspect local equations, including every signature root
   --trace    consume all input batches without proving
@@ -82,8 +82,17 @@ Options
   --replay FILE   check a saved receipt against the same workload on CPU
 spliff verify RELATION.srel STATEMENT RECEIPT"#;
 
-fn save(path: PathBuf, bytes: &[u8]) -> Result<()> {
-    std::fs::File::create_new(path)?.write_all(bytes)?;
+fn open_output(path: Option<PathBuf>) -> Result<Option<std::fs::File>> {
+    Ok(match path {
+        Some(path) => Some(std::fs::File::create(path)?),
+        None => None,
+    })
+}
+
+fn write_output(file: Option<std::fs::File>, bytes: &[u8]) -> Result<()> {
+    if let Some(mut file) = file {
+        file.write_all(bytes)?;
+    }
     Ok(())
 }
 
@@ -135,6 +144,7 @@ fn profile_name(profile: TerminalProfile) -> &'static str {
         TerminalProfile::ZeroAbortZk => "zero-abort",
         TerminalProfile::StatisticalLhlZk => "stat-lhl",
         TerminalProfile::StatisticalLhlZk72 => "stat-lhl-72",
+        TerminalProfile::CoSpliffZk => "co-spliff",
     }
 }
 
@@ -154,8 +164,11 @@ fn verify(
     prove_time: Option<Duration>,
 ) -> Result<()> {
     let parsed = SpliffProof::from_bytes(proof).ok_or("malformed SPLF60 receipt")?;
-    if matches!(parsed.columns, 3 | 4) {
+    if matches!(parsed.columns, 3 | 5) {
         vk.warm_folded();
+        if parsed.columns == 5 && !vk.verify(statement, proof) {
+            return Err("receipt rejected".into());
+        }
     }
     let start = Instant::now();
     if !vk.verify(statement, proof) {
@@ -183,10 +196,11 @@ fn verify(
         format!("  prove {:.3} ms", t.as_secs_f64() * 1e3)
     });
     println!(
-        "  {}  {} bytes ({:.2} KiB){timing}  {mode} verify {latency}  ✓",
+        "  {}  {} bytes ({:.2} KiB){timing}  {mode} verify {latency}  vk={}  ✓",
         profile_name(parsed.profile),
         proof.len(),
-        proof.len() as f64 / 1024.0
+        proof.len() as f64 / 1024.0,
+        blake3::Hash::from(vk.vk_digest)
     );
     Ok(())
 }
@@ -196,7 +210,7 @@ fn prove(
     backend: &dyn FusedTableEngine,
     privacy: PrivacyMode,
     profile: TerminalProfile,
-    out: Option<PathBuf>,
+    out: Option<std::fs::File>,
     prepared: Option<Duration>,
 ) -> Result<()> {
     let streams = w.streams();
@@ -216,9 +230,7 @@ fn prove(
     }
     let vk = VerifierKey::from_srel(w.srel);
     verify(&vk, &w.statement, &proof, Some(elapsed))?;
-    if let Some(path) = out {
-        save(path, &proof)?;
-    }
+    write_output(out, &proof)?;
     Ok(())
 }
 
@@ -430,6 +442,9 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
         if input.is_some() || fast || trace || sample || stage1 || replay.is_some() {
             return Err("recursion generates fresh child proofs. Use --srel, --statement and --out to save the outer receipt".into());
         }
+        let stmt_file = open_output(statement)?;
+        let srel_file = open_output(srel)?;
+        let out_file = open_output(out)?;
         let fleet = Fleet::open(&engine)?;
         let backend = fleet.backend();
         let profile = profile.unwrap_or(TerminalProfile::CompactZk);
@@ -442,27 +457,24 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
         );
         let w = recursive_witness(backend, count, profile, product)?;
         let prepared = start.elapsed();
-        if let Some(path) = statement {
-            save(path, &w.statement)?;
-        }
-        if let Some(path) = srel {
+        write_output(stmt_file, &w.statement)?;
+        if let Some(file) = srel_file {
             let program = recursion::key::Program::Direct(product);
-            save(path, &program.encode(count, profile, w.srel.vk_digest())?)?;
+            write_output(
+                Some(file),
+                &program.encode(count, profile, w.srel.vk_digest())?,
+            )?;
         }
         return prove(
             w,
             backend,
             privacy.unwrap_or(PrivacyMode::ZkConstantTime),
             profile,
-            out,
+            out_file,
             Some(prepared),
         );
     }
-    let privacy = privacy.unwrap_or(if suite == "zkml" && input.is_some() {
-        zkml_and_contracts::QWEN_PRIVACY
-    } else {
-        PrivacyMode::ZkConstantTime
-    });
+    let privacy = privacy.unwrap_or(PrivacyMode::ZkConstantTime);
     let shielded = suite == "contract" && name == "shielded-transfer";
     if (trace || sample || stage1 || replay.is_some()) && profile.is_some() {
         return Err("--profile applies to proof generation only".into());
@@ -513,6 +525,9 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
         engine = "cpu".into();
     }
     Fleet::validate(&engine)?;
+    let stmt_file = open_output(statement)?;
+    let srel_file = open_output(srel)?;
+    let out_file = open_output(out)?;
     let fleet = if sample || trace {
         None
     } else {
@@ -644,9 +659,10 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
         println!("Shielded transfer · u64 amounts · 256-bit BLAKE3 commitments and nullifiers");
     }
     println!(
-        "{}  prepared in {:.3} ms",
+        "{}  prepared in {:.3} ms  vk={}",
         w.srel.name,
-        start.elapsed().as_secs_f64() * 1e3
+        start.elapsed().as_secs_f64() * 1e3,
+        blake3::Hash::from(w.srel.vk_digest())
     );
     for (t, s) in w.srel.tables.iter().zip(w.streams()) {
         println!(
@@ -659,11 +675,9 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
             t.onehot_chunks.len()
         );
     }
-    if let Some(path) = statement {
-        save(path, &w.statement)?;
-    }
-    if let Some(path) = srel {
-        save(path, &w.srel.encode())?;
+    write_output(stmt_file, &w.statement)?;
+    if let Some(file) = srel_file {
+        write_output(Some(file), &w.srel.encode())?;
     }
     if sample || trace {
         inspect(&w, trace)?;
@@ -750,12 +764,10 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
             spliff_prover::folded::prove_folded_1024(&vk, &w.statement, &w.streams(), profile)
                 .map_err(|e| format!("K=1024 fold failed ({e:?})"))?;
         verify(&vk, &w.statement, &proof, Some(start.elapsed()))?;
-        if let Some(path) = out {
-            save(path, &proof)?;
-        }
+        write_output(out_file, &proof)?;
         return Ok(());
     }
-    prove(w, backend, privacy, profile, out, None)
+    prove(w, backend, privacy, profile, out_file, None)
 }
 
 #[cfg(test)]

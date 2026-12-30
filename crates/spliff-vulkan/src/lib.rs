@@ -88,23 +88,25 @@ impl VulkanRdnaEngine {
         };
         let m = s.pack * spec.num_wires as usize;
         let mut folded = None;
-        let gpu = self.gpu.lock().map_err(|_| "Vulkan queue poisoned")?;
+        let gpu = device::Lease::new(&self.gpu)?;
 
         for first in (0..s.count).step_by(plan.batch_size) {
             let end = (first + plan.batch_size).min(s.count);
             let panels: Vec<_> = (first..end).map(|i| s.panel(i)).collect();
-            let (_, hints) = prepare(&s, stream, &panels, true);
+            let (_, mut hints) = prepare(&s, stream, &panels, true);
             let jobs: Vec<_> = panels
                 .iter()
                 .map(|p| (p.rows as u32, s.beta(p.index)))
                 .collect();
-            let (ms, out) = plan.run(
+            let run = plan.run(
                 &gpu,
                 &hints,
                 &jobs,
                 first == 0,
                 Binding::Transcript(&mut digest, end == s.count),
-            )?;
+            );
+            device::wipe_host(&mut hints);
+            let (ms, out) = run?;
             if end == s.count {
                 folded = Some(panel::unpack(&out, m));
             }
@@ -198,15 +200,15 @@ impl FusedTableEngine for VulkanRdnaEngine {
         let s = Session::for_trace(spec, input.total_rows(), privacy);
         let mut plan = Plan::new(program, s.capacity as u32, s.pack as u32, &[], &[], &[])
             .map_err(|_| ProveError::Unsupported)?;
-        let gpu = self.gpu.lock().map_err(|_| ProveError::Layout)?;
+        let gpu = device::Lease::new(&self.gpu).map_err(|_| ProveError::Layout)?;
         for first in (0..s.count).step_by(plan.batch_size) {
             let panels: Vec<_> = (first..s.count.min(first + plan.batch_size))
                 .map(|i| s.panel(i))
                 .collect();
-            let (n, hints) = prepare(&s, input, &panels, true);
-            let w = plan
-                .trace_only(&gpu, &hints, n)
-                .map_err(|_| ProveError::Layout)?;
+            let (n, mut hints) = prepare(&s, input, &panels, true);
+            let w = plan.trace_only(&gpu, &hints, n);
+            device::wipe_host(&mut hints);
+            let w = w.map_err(|_| ProveError::Layout)?;
             sink(
                 n as usize,
                 s.pack,
@@ -223,7 +225,7 @@ impl FusedTableEngine for VulkanRdnaEngine {
         _: PrivacyMode,
     ) -> Result<Vec<u32>, spliff_prover::ProveError> {
         use spliff_prover::ProveError;
-        let gpu = self.gpu.lock().map_err(|_| ProveError::Layout)?;
+        let gpu = device::Lease::new(&self.gpu).map_err(|_| ProveError::Layout)?;
         spliff_cpu::global::commit_packed(columns, width, chunks, |t| {
             panel::binary_tile(&gpu, t).map_err(|_| ProveError::Layout)
         })
@@ -297,22 +299,24 @@ impl PanelWorker for VulkanRdnaEngine {
         lane: &mut Lane<'_>,
     ) -> Result<(), String> {
         let mut plan = make_plan(s, Program::new(s.spec)?)?;
-        let gpu = self.gpu.lock().map_err(|_| "Vulkan queue poisoned")?;
+        let gpu = device::Lease::new(&self.gpu)?;
         lane.process(plan.batch_size, |r| {
             let panels: Vec<_> = r.clone().map(|i| s.panel(i)).collect();
             let mut digest = digest::Digest::range(s.seed, r.start)?;
-            let (_, hints) = prepare(s, input, &panels, false);
+            let (_, mut hints) = prepare(s, input, &panels, false);
             let jobs: Vec<_> = panels
                 .iter()
                 .map(|p| (p.rows as u32, s.beta(p.index)))
                 .collect();
-            let (ms, result) = plan.run(
+            let run = plan.run(
                 &gpu,
                 &hints,
                 &jobs,
                 true,
                 Binding::Transcript(&mut digest, true),
-            )?;
+            );
+            device::wipe_host(&mut hints);
+            let (ms, result) = run?;
             let trace_ms = ms[0];
             let (z, cm) = panel::unpack(&result, s.pack * s.spec.num_wires as usize);
             Ok(Batch {

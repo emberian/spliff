@@ -56,19 +56,58 @@ unsafe impl GlobalAlloc for WasmAlloc {
             *limit = bytes;
         }
         let mask = size.min(64) - 1;
-        let Some(aligned) = bump.checked_add(mask).map(|n| n & !mask) else {
-            return ptr::null_mut();
+        let mut aligned = match bump.checked_add(mask).map(|n| n & !mask) {
+            Some(a) => a,
+            None => return ptr::null_mut(),
         };
-        let end = match aligned.checked_add(size) {
+        let mut end = match aligned.checked_add(size) {
             Some(e) => e,
             None => return ptr::null_mut(),
         };
         if end > *limit {
+            let Some(current_limit) = wasm32::memory_size(0).checked_mul(65536) else {
+                return ptr::null_mut();
+            };
+            if current_limit > *limit {
+                *bump = current_limit;
+                *limit = current_limit;
+                aligned = match bump.checked_add(mask).map(|n| n & !mask) {
+                    Some(a) => a,
+                    None => return ptr::null_mut(),
+                };
+                end = match aligned.checked_add(size) {
+                    Some(e) => e,
+                    None => return ptr::null_mut(),
+                };
+            }
             let need = (end - *limit).div_ceil(65536);
-            if wasm32::memory_grow(0, need) == usize::MAX {
+            let prev_pages = wasm32::memory_grow(0, need);
+            if prev_pages == usize::MAX {
                 return ptr::null_mut();
             }
-            *limit = limit.saturating_add(need << 16);
+            let Some(prev_bytes) = prev_pages.checked_mul(65536) else {
+                return ptr::null_mut();
+            };
+            let Some(new_limit) = prev_pages
+                .checked_add(need)
+                .and_then(|pages| pages.checked_mul(65536))
+            else {
+                return ptr::null_mut();
+            };
+            if prev_bytes > *limit {
+                aligned = match prev_bytes.checked_add(mask).map(|n| n & !mask) {
+                    Some(a) => a,
+                    None => return ptr::null_mut(),
+                };
+                end = match aligned.checked_add(size) {
+                    Some(e) => e,
+                    None => return ptr::null_mut(),
+                };
+                if end > new_limit {
+                    return ptr::null_mut();
+                }
+            }
+            *limit = new_limit;
         }
         *bump = end;
         aligned as *mut u8

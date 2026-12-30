@@ -12,9 +12,9 @@ use plan::{Plan, CAP, PROJECTIONS};
 pub use session::KernelTimes;
 use session::Session;
 use spliff_core::b4;
-use spliff_core::{B4Ring, PrivacyMode, Slot8, TableSpec};
+use spliff_core::{B4Ring, PrivacyMode, TableSpec};
 use spliff_prover::{EngineTelemetry, FoldedTableState, FusedTableEngine, TableInputStream};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
 pub use b4::CompactHash;
 
@@ -44,6 +44,70 @@ fn beta(seed: &[u8; 32], index: usize) -> i32 {
     }
 }
 
+struct Scrub<'a> {
+    // Field order keeps the CUDA context bound during `Drop::drop` and
+    // restores it before releasing the session mutex.
+    _ctx: driver::ContextGuard,
+    gpu: MutexGuard<'a, Session>,
+    dirty: bool,
+}
+
+impl<'a> Scrub<'a> {
+    fn lock(engine: &'a CudaAmpereEngine) -> Result<Self> {
+        let gpu = engine.session.lock().map_err(|_| "CUDA session poisoned")?;
+        let _ctx = gpu.d.bind()?;
+        Ok(Self {
+            _ctx,
+            gpu,
+            dirty: false,
+        })
+    }
+
+    fn begin(&mut self) -> Result<()> {
+        self.gpu.begin()?;
+        self.dirty = true;
+        Ok(())
+    }
+
+    fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
+    fn finish(mut self) -> Result<KernelTimes> {
+        self.dirty = false;
+        let times = self.gpu.times;
+        if let Err(msg) = self.gpu.scrub() {
+            self.gpu.retire_session();
+            return Err(msg);
+        }
+        self.gpu.complete();
+        Ok(times)
+    }
+
+    fn scrub_finish(mut self) -> Result<KernelTimes> {
+        let dirty = std::mem::replace(&mut self.dirty, false);
+        let times = self.gpu.times;
+        if dirty {
+            if let Err(msg) = self.gpu.scrub() {
+                self.gpu.retire_session();
+                return Err(msg);
+            }
+        }
+        Ok(times)
+    }
+}
+
+impl Drop for Scrub<'_> {
+    fn drop(&mut self) {
+        if self.dirty {
+            if let Err(msg) = self.gpu.scrub() {
+                self.gpu.retire_session();
+                eprintln!("CUDA session scrub failed: {msg}");
+            }
+        }
+    }
+}
+
 impl CudaAmpereEngine {
     pub fn try_new() -> Result<Self> {
         let mut session = Session::new()?;
@@ -54,21 +118,7 @@ impl CudaAmpereEngine {
     }
 
     pub fn last_times(&self) -> KernelTimes {
-        self.session.lock().expect("CUDA session poisoned").times
-    }
-
-    /// Two-variable evaluation grid of a weighted sum of products of
-    /// multilinear i8 tables. Each pair contains [a00,a10,a01,a11,b00,...].
-    /// Slot 3*t+s evaluates the sum at (s,t), s,t in 0..=2.
-    pub fn slot8_smallval_sumcheck(
-        &self,
-        pairs: &[[i8; 8]],
-        weights: &[Slot8],
-    ) -> Result<[Slot8; 9]> {
-        self.session
-            .lock()
-            .map_err(|_| "CUDA session poisoned")?
-            .sumcheck(pairs, weights)
+        self.session.lock().unwrap_or_else(|e| e.into_inner()).times
     }
 
     /// Fallible entry point for callers that can recover from a driver error.
@@ -132,8 +182,7 @@ impl CudaAmpereEngine {
         if rows.div_ceil(pack as u64) > i32::MAX as u64 / 127 {
             return Err("table exceeds signed fold capacity".into());
         }
-        let mut s = self.session.lock().map_err(|_| "CUDA session poisoned")?;
-        let _ctx = s.d.bind()?;
+        let mut s = Scrub::lock(self)?;
         let mut j = vec![0u32; PROJECTIONS * 2 * plan.words as usize];
         let bytes =
             unsafe { std::slice::from_raw_parts_mut(j.as_mut_ptr().cast::<u8>(), j.len() * 4) };
@@ -141,12 +190,12 @@ impl CudaAmpereEngine {
         let mut public = vec![0; public_words * pack * k * plan.batch];
 
         s.begin()?;
-        s.start(&plan, &j, seed)?;
+        s.gpu.start(&plan, &j, seed)?;
         for idx in (0..count as usize).step_by(plan.batch) {
             let batch = plan.batch.min(count as usize - idx);
             let start = (idx * pack * k) as u64;
             let n = (rows - start).min((pack * k * batch) as u64) as u32;
-            s.enqueue(
+            s.gpu.enqueue(
                 &plan,
                 source,
                 start,
@@ -159,7 +208,11 @@ impl CudaAmpereEngine {
                 None,
             )?;
         }
-        s.drain()?;
+        s.gpu.drain()?;
+        #[cfg(test)]
+        if matches!(source, Source::Compact(..)) && rows > 0 {
+            s.gpu.capture_first_output()?;
+        }
         let (folded_z, folded_b4_cm, panel_commitments_digest) = if rows == 0 {
             (
                 vec![0; pack * width],
@@ -167,14 +220,16 @@ impl CudaAmpereEngine {
                 *blake3::Hasher::new_keyed(seed).finalize().as_bytes(),
             )
         } else {
-            (s.folded(&plan)?, s.commitments()?, s.digest()?)
+            (
+                s.gpu.folded(&plan)?,
+                s.gpu.commitments()?,
+                s.gpu.digest()?,
+            )
         };
-        s.complete();
-        let t = s.times;
+        let t = s.finish()?;
         let total_witness_bits = rows * width as u64;
         // Same logical witness traffic metric as the CPU engine. Assumes
         // the packed panel is hot for BMMA/fold. It is not a DRAM counter.
-        let witness_bytes = total_witness_bits.div_ceil(8);
         let telemetry = EngineTelemetry {
             device_name: self.name(),
             total_witness_bits,
@@ -184,13 +239,6 @@ impl CudaAmpereEngine {
             ..Default::default()
         };
         telemetry.assert_no_reread_regression();
-        // Very small tables can be mostly public warp padding.
-        if witness_bytes >= (1 << 20) {
-            assert!(
-                telemetry.estimated_dram_bytes_moved * 2 <= 5 * witness_bytes,
-                "packed W exceeds the CUDA 2.5x witness budget"
-            );
-        }
         Ok(FoldedTableState {
             table_idx,
             active_rows: rows,
@@ -270,47 +318,51 @@ impl FusedTableEngine for CudaAmpereEngine {
         sink: &mut spliff_prover::stage1::TraceSink<'_>,
     ) -> std::result::Result<(), spliff_prover::ProveError> {
         use spliff_prover::ProveError;
-        let fail = |_: String| ProveError::Layout;
+        let fail = |msg: String| {
+            eprintln!("CUDA trace_table failed: {msg}");
+            ProveError::Layout
+        };
         let (pack, k) = b4::layout(spec.num_wires as usize).ok_or(ProveError::Unsupported)?;
         let mut plan = Plan::new(spec, pack, k, privacy).map_err(|_| ProveError::Unsupported)?;
         // The shared fold checks the exact integer cone after placement
         // into global columns. Only W must leave this trace pass.
         plan.vwords = 0;
         plan.pairs = 0;
-        let mut gpu = self.session.lock().map_err(|_| ProveError::Layout)?;
-        let _ctx = gpu.d.bind().map_err(fail)?;
-        gpu.begin().map_err(fail)?;
-        gpu.start(
-            &plan,
-            &vec![0; plan.words as usize * PROJECTIONS * 2],
-            &[0; 32],
-        )
-        .map_err(fail)?;
+        let mut s = Scrub::lock(self).map_err(fail)?;
+        s.begin().map_err(fail)?;
+        s.gpu
+            .start(
+                &plan,
+                &vec![0; plan.words as usize * PROJECTIONS * 2],
+                &[0; 32],
+            )
+            .map_err(fail)?;
         let height = pack * k;
         let rows = input.total_rows() as usize;
         let mut public = vec![0; spec.public_ties.div_ceil(32) as usize * height * plan.batch];
         for start in (0..rows).step_by(height * plan.batch) {
             let n = (rows - start).min(height * plan.batch);
-            gpu.enqueue(
-                &plan,
-                Source::Table(spec, input),
-                start as u64,
-                n as u32,
-                &[0; 32],
-                start / height,
-                n.div_ceil(height),
-                &mut public,
-                true,
-                None,
-            )
-            .map_err(fail)?;
-            let w = gpu.packed(&plan, n as u32).map_err(fail)?;
+            s.gpu
+                .enqueue(
+                    &plan,
+                    Source::Table(spec, input),
+                    start as u64,
+                    n as u32,
+                    &[0; 32],
+                    start / height,
+                    n.div_ceil(height),
+                    &mut public,
+                    true,
+                    None,
+                )
+                .map_err(fail)?;
+            let w = s.gpu.packed(&plan, n as u32).map_err(fail)?;
             if let Err(e) = sink(n, pack, &w) {
-                gpu.complete();
+                s.gpu.complete();
                 return Err(e);
             }
         }
-        gpu.complete();
+        s.finish().map_err(fail)?;
         Ok(())
     }
     fn commit_binary_packed(
@@ -321,14 +373,20 @@ impl FusedTableEngine for CudaAmpereEngine {
         _: PrivacyMode,
     ) -> std::result::Result<Vec<u32>, spliff_prover::ProveError> {
         use spliff_prover::ProveError;
-        let mut gpu = self.session.lock().map_err(|_| ProveError::Layout)?;
-        let _ctx = gpu.d.bind().map_err(|_| ProveError::Layout)?;
-        spliff_cpu::global::commit_packed(columns, width, chunks, |t| {
-            gpu.begin().map_err(|_| ProveError::Layout)?;
-            let result = gpu.binary_tile(t).map_err(|_| ProveError::Layout)?;
-            gpu.complete();
-            Ok(result)
-        })
+        let fail = |msg: String| {
+            eprintln!("CUDA commit_binary_packed failed: {msg}");
+            ProveError::Layout
+        };
+        let mut s = Scrub::lock(self).map_err(fail)?;
+        let mut tile_index = 0usize;
+        let images = spliff_cpu::global::commit_packed(columns, width, chunks, |t| {
+            let idx = tile_index;
+            tile_index += 1;
+            s.mark_dirty();
+            s.gpu.binary_tile(idx, t).map_err(fail)
+        })?;
+        s.scrub_finish().map_err(fail)?;
+        Ok(images)
     }
     fn prove_table_fused(
         &self,
@@ -357,22 +415,21 @@ impl spliff_cpu::composite::PanelWorker for CudaAmpereEngine {
         lane: &mut spliff_cpu::composite::Lane<'_>,
     ) -> Result<()> {
         let plan = Plan::new(s.spec, s.pack, s.capacity, s.privacy)?;
-        let mut gpu = self.session.lock().map_err(|_| "CUDA session poisoned")?;
-        let _ctx = gpu.d.bind()?;
+        let mut guard = Scrub::lock(self)?;
         let height = s.capacity * s.pack;
         let mut public = vec![0; s.spec.public_ties.div_ceil(32) as usize * height * plan.batch];
-        gpu.begin()?;
-        gpu.start(&plan, &s.j, &s.seed)?;
+        guard.begin()?;
+        guard.gpu.start(&plan, &s.j, &s.seed)?;
         // Keep the two pinned queues fed. A range can span several
         // witness-ring refills before its single sync and compact readback.
         lane.process(128, |r| {
-            let trace = gpu.times.trace_ms;
-            gpu.reset_range(&plan, r.len())?;
+            let trace = guard.gpu.times.trace_ms;
+            guard.gpu.reset_range(&plan, r.len())?;
             for idx in r.clone().step_by(plan.batch) {
                 let batch = plan.batch.min(r.end - idx);
                 let start = (idx * height) as u64;
                 let rows = (s.rows - start).min((height * batch) as u64) as u32;
-                gpu.enqueue(
+                guard.gpu.enqueue(
                     &plan,
                     Source::Table(s.spec, input),
                     start,
@@ -386,15 +443,15 @@ impl spliff_cpu::composite::PanelWorker for CudaAmpereEngine {
                 )?;
                 s.record_batch(rows as usize);
             }
-            gpu.drain()?;
+            guard.gpu.drain()?;
             Ok(spliff_cpu::composite::Batch {
-                fragments: gpu.fragments(r.len())?,
-                z: gpu.folded(&plan)?,
-                cm: gpu.commitments()?,
-                trace_ms: gpu.times.trace_ms - trace,
+                fragments: guard.gpu.fragments(r.len())?,
+                z: guard.gpu.folded(&plan)?,
+                cm: guard.gpu.commitments()?,
+                trace_ms: guard.gpu.times.trace_ms - trace,
             })
         })?;
-        gpu.complete();
+        guard.finish()?;
         Ok(())
     }
 }

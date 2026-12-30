@@ -12,6 +12,10 @@
 //! keeps `G` shared and opens nothing about it.
 //!
 //! Outside any argument made here:
+//! * The tag names the parameter set a receipt was checked against, not
+//!   how its producer sampled. The verifier has only upper bounds on the
+//!   response, so anyone holding the witness can emit a valid tag-5
+//!   receipt whose response leaks it.
 //! * The participants see the exact images `A x` and `A y` and the mask
 //!   ties of every attempt, rejected ones included. That these are
 //!   statistically uniform is argued from the budgets the tests check,

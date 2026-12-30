@@ -30,8 +30,10 @@ struct Batch {
 
 struct Circuit {
     first: u16,
+    first_rom: u16,
     index: RefCell<HashMap<String, usize>>,
     batches: RefCell<Vec<Batch>>,
+    roms: RefCell<Vec<spliff_core::ShoutRomSpec>>,
     edges: RefCell<Vec<WireLink>>,
     inconsistent: std::cell::Cell<bool>,
 }
@@ -39,11 +41,20 @@ impl Circuit {
     fn new(w: &Witness) -> Self {
         Self {
             first: w.srel.tables.len() as u16,
+            first_rom: w.srel.shout_roms.len() as u16,
             index: RefCell::default(),
             batches: RefCell::default(),
+            roms: RefCell::default(),
             edges: RefCell::default(),
             inconsistent: std::cell::Cell::new(false),
         }
+    }
+    fn rom(&self, mut spec: spliff_core::ShoutRomSpec) -> u16 {
+        let mut roms = self.roms.borrow_mut();
+        let id = self.first_rom + roms.len() as u16;
+        spec.virtual_out_id = id;
+        roms.push(spec);
+        id
     }
     fn row(&self, name: &str, build: impl FnOnce() -> TableSpec, data: &[u8]) -> Port {
         let mut batches = self.batches.borrow_mut();
@@ -101,7 +112,11 @@ impl Circuit {
         self.edges.borrow_mut().push(WireLink::Pin(p, 1, v as u64));
     }
     fn finish(self, w: &mut Witness) -> Result<()> {
+        if self.inconsistent.get() {
+            return Err("arithmetic constraint mismatch".into());
+        }
         assert_eq!(self.first as usize, w.srel.tables.len());
+        assert_eq!(self.first_rom as usize, w.srel.shout_roms.len());
         for Batch { spec, rows, public } in self.batches.into_inner() {
             let m = spec.num_hints as usize;
             let stride = m.div_ceil(8);
@@ -124,6 +139,7 @@ impl Circuit {
                 },
             );
         }
+        w.srel.shout_roms.extend(self.roms.into_inner());
         let hw = w.srel.hotwire.as_mut().ok_or("missing execution trace")?;
         hw.bindings.extend(self.edges.into_inner());
         hw.coalesce_bindings();

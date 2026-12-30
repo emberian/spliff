@@ -35,9 +35,24 @@ struct State<'a> {
     engine: &'a VulkanRdnaEngine,
     b4: bool,
     cache: crate::w0::Cache<'a>,
-    trace: Storage<'a>,
+    trace: Option<Storage<'a>>,
     fl: &'a FoldedLayout,
     tables: Vec<Table>,
+}
+
+impl Drop for State<'_> {
+    fn drop(&mut self) {
+        let mut storages = self.cache.take_storages();
+        if let Some(trace) = self.trace.take() {
+            storages.push(trace);
+        }
+        for slot in 1..=5 {
+            self.gpu.bind(slot, None);
+        }
+        if let Err(msg) = self.gpu.release_all(storages) {
+            eprintln!("Vulkan standalone fold could not clear device memory: {msg}");
+        }
+    }
 }
 
 fn check_k(k: usize) -> Proof<()> {
@@ -139,11 +154,21 @@ pub fn trace<'a>(
         return Err(Unsupported);
     }
     let storage = gpu.alloc(len).map_err(|_| Unsupported)?;
-    gpu.bind(1, Some(&storage));
-    gpu.begin(0..0, 0..gram_words as u32).map_err(failure)?;
-    gpu.stamp(1);
-    gpu.store(&storage, 0, 0..gram_words as u32);
-    gpu.finish(0..0).map_err(failure)?;
+    let state = State {
+        gpu,
+        trace: Some(storage),
+        fl,
+        tables,
+        engine,
+        b4,
+        cache: Default::default(),
+    };
+    let storage = state.trace.as_ref().unwrap();
+    state.gpu.bind(1, Some(storage));
+    state.gpu.begin(0..0, 0..gram_words as u32).map_err(failure)?;
+    state.gpu.stamp(1);
+    state.gpu.store(storage, 0, 0..gram_words as u32);
+    state.gpu.finish(0..0).map_err(failure)?;
     let mut public_base = 0usize;
     for (t, plan) in plans.iter_mut().enumerate() {
         let spec = &s.tables[t];
@@ -159,7 +184,7 @@ pub fn trace<'a>(
             let count = (fl.p_cnt[t] - first).min(plan.batch_size);
             let rows = (fl.n[t] - first * k).min(count * k);
             let mut input = vec![0; count * words.max(1)];
-            input
+            let fill = input
                 .par_chunks_mut(words.max(1))
                 .enumerate()
                 .try_for_each(|(i, dst)| {
@@ -209,26 +234,27 @@ pub fn trace<'a>(
                         }
                     }
                     Ok(())
-                })?;
-            let offset = tables[t].offset + (first * k) as u32 * tables[t].pitch;
-            if !plan
-                .keep(&gpu, &storage, offset, &input[..count * words], rows as u32)
-                .map_err(failure)?
-            {
+                });
+            if let Err(err) = fill {
+                device::wipe_host(&mut input);
+                return Err(err);
+            }
+            let offset = state.tables[t].offset + (first * k) as u32 * state.tables[t].pitch;
+            let ok = plan.keep(
+                &state.gpu,
+                storage,
+                offset,
+                &input[..count * words],
+                rows as u32,
+            );
+            device::wipe_host(&mut input);
+            if !ok.map_err(failure)? {
                 return Err(InvalidRow);
             }
         }
         public_base = end;
     }
-    Ok(Box::new(State {
-        gpu,
-        trace: storage,
-        fl,
-        tables,
-        engine,
-        b4,
-        cache: Default::default(),
-    }))
+    Ok(Box::new(state))
 }
 
 fn shape(fl: &FoldedLayout) -> Proof<(u32, u32, u32)> {
@@ -254,17 +280,25 @@ pub fn packed(engine: &VulkanRdnaEngine, fl: &FoldedLayout, words: &[u64]) -> Pr
     }
     let gpu = Lease::new(&engine.gpu).map_err(failure)?;
     let storage = gpu.alloc(words.len() * 2).map_err(|_| Unsupported)?;
-    gpu.bind(1, Some(&storage));
-    for (i, chunk) in words.chunks(1 << 21).enumerate() {
-        let raw = encode(chunk.iter().copied());
-        let n = raw.len() as u32;
-        gpu.upload(0, &raw);
-        gpu.begin(0..n, 0..0).map_err(failure)?;
-        gpu.stamp(1);
-        gpu.store(&storage, (i as u32) << 22, 0..n);
-        gpu.finish(0..0).map_err(failure)?;
-    }
-    stacked(&gpu, fl, 0, 2 * wr)
+    let result = (|| {
+        gpu.bind(1, Some(&storage));
+        for (i, chunk) in words.chunks(1 << 21).enumerate() {
+            let mut raw = encode(chunk.iter().copied());
+            let n = raw.len() as u32;
+            gpu.upload(0, &raw);
+            device::wipe_host(&mut raw);
+            gpu.begin(0..n, 0..0).map_err(failure)?;
+            gpu.stamp(1);
+            gpu.store(&storage, (i as u32) << 22, 0..n);
+            gpu.finish(0..0).map_err(failure)?;
+        }
+        stacked(&gpu, fl, 0, 2 * wr)
+    })();
+    gpu.bind(1, None);
+    let released = gpu.release(storage);
+    let out = result?;
+    released.map_err(failure)?;
+    Ok(out)
 }
 
 fn stacked(gpu: &Gpu, fl: &FoldedLayout, offset: u32, pitch: u32) -> Proof<Vec<u32>> {
@@ -348,7 +382,7 @@ impl ResidentFold for State<'_> {
         self.cache.select(source, len);
     }
 
-    fn finish_w0<'a>(self: Box<Self>) -> Option<Box<dyn W0Contraction + 'a>>
+    fn finish_w0<'a>(mut self: Box<Self>) -> Option<Box<dyn W0Contraction + 'a>>
     where
         Self: 'a,
     {
@@ -359,12 +393,14 @@ impl ResidentFold for State<'_> {
         // B4 skips the generic retention hint because lookup re-enters
         // the queue. The detached cache owns only allocations, no lease.
         self.retain_w0(W0Source::C);
+        self.cache.invalidate();
         let [t] = self.tables.as_slice() else {
             return Err(Layout);
         };
         stacked(&self.gpu, self.fl, t.offset, t.pitch)
     }
     fn link_words(&mut self, t: usize, indices: &[u32]) -> Proof<Vec<u64>> {
+        self.cache.invalidate();
         let table = self.tables.get(t).ok_or(Layout)?;
         let wr = self.fl.w_rings[t];
         if indices.len() > wr || indices.iter().any(|&i| i as usize >= wr) {
@@ -392,6 +428,7 @@ impl ResidentFold for State<'_> {
         Ok(out)
     }
     fn project(&mut self, j: &TensorBin1) -> Proof<(Vec<i32>, Vec<u64>)> {
+        self.cache.invalidate();
         if TensorBin1::dimensions(self.fl.log_j) != Some((j.l1, j.l2, j.l3))
             || j.s1.len() != BIN1_R << j.l1
             || j.s2.len() != BIN1_R << j.l2
@@ -483,7 +520,7 @@ impl ResidentFold for State<'_> {
                 gpu.barrier();
             }
         }
-        gpu.load(&self.trace, 0..k * (k + 1), gram);
+        gpu.load(self.trace.as_ref().ok_or(Layout)?, 0..k * (k + 1), gram);
         gpu.finish(y..support).map_err(failure)?;
         let vals = gpu
             .read(y..gram)
@@ -498,6 +535,7 @@ impl ResidentFold for State<'_> {
         Ok((vals, g))
     }
     fn fold(&mut self, alpha: &[FoldRow]) -> Proof<Vec<Vec<FoldRow>>> {
+        self.cache.invalidate();
         if self.b4 {
             self.retain_w0(W0Source::Z);
         }
@@ -576,59 +614,100 @@ impl ResidentFold for State<'_> {
         Ok(result)
     }
     fn images(&mut self, key: &[Ring60]) -> Proof<Vec<Vec<Ring60>>> {
+        if !self.gpu.int64 {
+            return Err(Unsupported);
+        }
         if key.len() != S1_RANK * S1_BLOCK {
             return Err(Layout);
         }
+        self.cache.invalidate();
+        let key_freqs: Vec<u32> = key
+            .par_iter()
+            .flat_map_iter(|ring| {
+                let mut r = *ring;
+                spliff_core::field::transform_ring60(&mut r, false);
+                let spec = spliff_core::field::ntt16::forward(&r);
+                spec.into_iter().flat_map(|x| [x as u32, (x >> 32) as u32])
+            })
+            .collect();
+        let key_words = key_freqs.len() as u32;
         let gpu = &self.gpu;
-        let data = encode(key.iter().flatten().copied());
-        let base = data.len() as u32;
-        gpu.upload(0, &data);
-        let mut result = Vec::new();
+        gpu.upload(0, &key_freqs);
+        let mut uploaded_key = false;
+        let mut result = Vec::with_capacity(self.tables.len());
         for (t, table) in self.tables.iter().enumerate() {
             let k = self.fl.k as u32;
             let np = self.fl.p_cnt[t] as u32;
             let wr = self.fl.w_rings[t] as u32;
             let pack = self.fl.c_pack[t] as u32;
             let rows = np.div_ceil(pack) * k;
-            let mut out = Vec::new();
-            for sb in 0..self.fl.sb_cnt[t] as u32 {
-                for rank in 0..S1_RANK as u32 {
-                    for first in (0..rows).step_by(8192) {
-                        let n = (rows - first).min(8192);
-                        gpu.begin(
-                            0..if t == 0 && sb == 0 && rank == 0 && first == 0 {
-                                base
-                            } else {
-                                0
-                            },
-                            0..0,
-                        )
-                        .map_err(failure)?;
-                        gpu.stamp(1);
-                        gpu.dispatch(
-                            device::PM60,
-                            &[
-                                table.offset,
-                                table.pitch,
-                                wr,
-                                k,
-                                np,
-                                pack,
-                                first,
-                                sb,
-                                rank,
-                                base,
-                            ],
-                            n,
+            let sb_cnt = self.fl.sb_cnt[t];
+            let mut out = vec![[0u64; 64]; sb_cnt * S1_RANK * rows as usize];
+            for sb in 0..sb_cnt as u32 {
+                let cols = (wr * pack - 512 * sb).min(512);
+                let per_row = cols * 256 + S1_RANK as u32 * 128;
+                let tile_rows = ((ARENA_WORDS - key_words) / per_row).clamp(1, 8192);
+                for first in (0..rows).step_by(tile_rows as usize) {
+                    let n = (rows - first).min(tile_rows);
+                    let spec_base = key_words;
+                    let out_base = spec_base + n * cols * 256;
+                    let upload_end = if !uploaded_key {
+                        uploaded_key = true;
+                        key_words
+                    } else {
+                        0
+                    };
+                    gpu.begin(0..upload_end, 0..0).map_err(failure)?;
+                    gpu.stamp(1);
+                    gpu.dispatch(
+                        device::PM60,
+                        &[
+                            table.offset,
+                            table.pitch,
+                            wr,
+                            k,
+                            np,
+                            pack,
+                            first,
+                            sb,
+                            cols,
+                            spec_base,
+                            out_base,
+                            0,
+                        ],
+                        cols,
+                        n,
+                    );
+                    gpu.barrier();
+                    gpu.dispatch(
+                        device::PM60,
+                        &[
+                            table.offset,
+                            table.pitch,
+                            wr,
+                            k,
+                            np,
+                            pack,
+                            first,
+                            sb,
+                            cols,
+                            spec_base,
+                            out_base,
                             1,
-                        );
-                        let range = base..base + n * 128;
-                        gpu.finish(range.clone()).map_err(failure)?;
-                        out.extend(
-                            gpu.read(range)
-                                .chunks_exact(128)
-                                .map(|v| std::array::from_fn(|i| decode(&v[2 * i..]))),
-                        );
+                        ],
+                        n,
+                        S1_RANK as u32,
+                    );
+                    let range = out_base..out_base + n * S1_RANK as u32 * 128;
+                    gpu.finish(range.clone()).map_err(failure)?;
+                    let raw = gpu.read(range);
+                    for rank in 0..S1_RANK {
+                        let dst = &mut out[((sb as usize * S1_RANK + rank) * rows as usize
+                            + first as usize)..][..n as usize];
+                        let src = &raw[rank * n as usize * 128..][..n as usize * 128];
+                        for (ring, words) in dst.iter_mut().zip(src.chunks_exact(128)) {
+                            *ring = std::array::from_fn(|i| decode(&words[2 * i..]));
+                        }
                     }
                 }
             }

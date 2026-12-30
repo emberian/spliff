@@ -303,29 +303,6 @@ fn interpret(
     Ok((state, t, rom))
 }
 
-pub(crate) fn byte_lut(reader_table: u16, addr_chunks: Vec<OneHotChunkSpec>) -> ShoutRomSpec {
-    let mut value_cols = vec![Vec::with_capacity(65536); 5];
-    for i in 0..65536u32 {
-        let (x, y) = (i as u8, (i >> 8) as u8);
-        let s = y & 7;
-        for (c, v) in
-            value_cols
-                .iter_mut()
-                .zip([x & y, x ^ y, x << s, x >> s, ((x as i8) >> s) as u8])
-        {
-            c.push(v.into());
-        }
-    }
-    ShoutRomSpec {
-        name: "byte_pair".into(),
-        log_entries: 16,
-        value_cols,
-        reader_table,
-        addr_chunks,
-        virtual_out_id: 1,
-    }
-}
-
 // In a small straight-line program with one back edge, the current
 // one-hot PC also represents every fall-through successor except at
 // the branch. Two direction bits suffice there. Use a flat ROM only

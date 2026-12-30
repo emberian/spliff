@@ -1,6 +1,7 @@
 //! Seven wide Lean cones. Only the source input and the two sink results
 //! are public. Each edge copies a private output bank into the destination
 //! input hints, including both fan-outs and the two disjoint RV inputs.
+//! Non-routed upstream operands on nodes 1..=4 are pinned as deterministic constants.
 use super::*;
 use contracts::public_table;
 use spliff_core::srel::{Port as LinkPort, WireLink};
@@ -162,6 +163,12 @@ fn lower(id: usize) -> Result<Node> {
         }
         linear(&mut spec, [(o, 1), (dst, -1)]);
     }
+    if name == "fee_rollback" {
+        for j in 0..63u32 {
+            linear(&mut spec, [(input_base + 1 + j, 1), (input_base + 64 + j, -1)]);
+            linear(&mut spec, [(input_base + 1 + j, 1), (input_base + 128 + j, -1)]);
+        }
+    }
     if matches!(name, "fee_rollback" | "votor_quorum" | "bls384_canon") {
         linear(&mut spec, [(*outputs.last().unwrap(), 1), (1, -1)]);
     }
@@ -225,18 +232,92 @@ impl Node {
     }
 }
 
+fn push_copy_rows(
+    bindings: &mut Vec<WireLink>,
+    from: LinkPort,
+    to: LinkPort,
+    width: u16,
+    n: usize,
+) {
+    let mut done = 0usize;
+    while done < n {
+        let remain = n - done;
+        let count = if remain > usize::from(u16::MAX) {
+            1 << 15
+        } else {
+            remain
+        };
+        let a = LinkPort(from.0, from.1 + done as u32, from.2);
+        let b = LinkPort(to.0, to.1 + done as u32, to.2);
+        if count == 1 {
+            bindings.push(WireLink::Copy(a, b, width));
+        } else {
+            bindings.push(WireLink::CopyStride(a, b, width, count as u16, 1, 1));
+        }
+        done += count;
+    }
+}
+
+fn push_pin_rows(bindings: &mut Vec<WireLink>, port: LinkPort, bits: &[bool], n: usize) {
+    for (chunk_idx, chunk) in bits.chunks(64).enumerate() {
+        let len = chunk.len() as u8;
+        let val = chunk
+            .iter()
+            .enumerate()
+            .fold(0u64, |acc, (j, &b)| acc | (u64::from(b) << j));
+        let wire = port.2 + 64 * chunk_idx as u32;
+        let mut done = 0usize;
+        while done < n {
+            let remain = n - done;
+            let count = if remain > usize::from(u16::MAX) {
+                1 << 15
+            } else {
+                remain
+            };
+            let p = LinkPort(port.0, port.1 + done as u32, wire);
+            if count == 1 {
+                bindings.push(WireLink::Pin(p, len, val));
+            } else {
+                bindings.push(WireLink::PinStride(p, len, val, count as u16, 1));
+            }
+            done += count;
+        }
+    }
+}
+
 pub(super) fn build(w: &mut Witness, n: usize) -> Result<()> {
     let mut nodes = (0..NODES.len()).map(lower).collect::<Result<Vec<_>>>()?;
     let mut seed =
         blake3::Hasher::new_derive_key("spliff/heterogeneous-dag/wide/v1").finalize_xof();
+    let mut const_xof =
+        blake3::Hasher::new_derive_key("spliff/heterogeneous-dag/constants/v1").finalize_xof();
+    let mut draw_bits = |len: usize| -> Vec<bool> {
+        let mut bytes = vec![0u8; len.div_ceil(8)];
+        const_xof.fill(&mut bytes);
+        (0..len)
+            .map(|i| (bytes[i / 8] >> (i % 8)) & 1 != 0)
+            .collect()
+    };
+    let const1 = [true, false, false, false, false, false, true, false, false];
+    assert_eq!(nodes[1].inputs - nodes[1].routed, const1.len());
+    let const2_tail = [false, draw_bits(1)[0], true, true, false];
+    assert_eq!(nodes[2].inputs, 196);
+    let mut const3 = draw_bits(nodes[3].inputs - nodes[3].routed);
+    const3[63 - nodes[3].routed] = false;
+    const3[127 - nodes[3].routed] = false;
+    let mut const4 = draw_bits(nodes[4].inputs - nodes[4].routed);
+    const4[380 - nodes[4].routed..].fill(false);
+
     for start in (0..n).step_by(64) {
         let mut output: Vec<Vec<u64>> = vec![];
         for (k, node) in nodes.iter_mut().enumerate() {
             let mut input = vec![0u64; node.inputs];
-            for x in &mut input[node.routed..] {
-                let mut b = [0; 8];
-                seed.fill(&mut b);
-                *x = u64::from_le_bytes(b);
+            if k == 0 {
+                for x in &mut input[..128] {
+                    let mut b = [0; 8];
+                    seed.fill(&mut b);
+                    *x = u64::from_le_bytes(b);
+                }
             }
             for (src, dst, offset, width) in EDGES {
                 if k == dst {
@@ -246,23 +327,28 @@ pub(super) fn build(w: &mut Witness, n: usize) -> Result<()> {
             match k {
                 0 => input[128..].fill(0),
                 1 => {
-                    input[64..].fill(0);
-                    input[64] = !0;
-                    input[70] = !0;
+                    for (dst, &bit) in input[64..].iter_mut().zip(&const1) {
+                        *dst = if bit { !0 } else { 0 };
+                    }
                 }
                 2 => {
                     input.copy_within(1..64, 64);
                     input[127] = 0;
                     input.copy_within(64..128, 128);
-                    input[193] = !0;
-                    input[194] = !0;
-                    input[195] = 0;
+                    for (dst, &bit) in input[191..].iter_mut().zip(&const2_tail) {
+                        *dst = if bit { !0 } else { 0 };
+                    }
                 }
                 3 => {
-                    input[63] = 0;
-                    input[127] = 0;
+                    for (dst, &bit) in input[4..].iter_mut().zip(&const3) {
+                        *dst = if bit { !0 } else { 0 };
+                    }
                 }
-                4 => input[380..].fill(0),
+                4 => {
+                    for (dst, &bit) in input[129..].iter_mut().zip(&const4) {
+                        *dst = if bit { !0 } else { 0 };
+                    }
+                }
                 _ => {}
             }
             output.push(node.evaluate(&input, (n - start).min(64)));
@@ -270,15 +356,44 @@ pub(super) fn build(w: &mut Witness, n: usize) -> Result<()> {
     }
     // Hotwire requires a cycle region. Index the source by the batch row,
     // with no transition state between independent DAG executions.
-    let mut bindings = Vec::with_capacity(n * EDGES.len());
-    for row in 0..n as u32 {
-        for (src, dst, offset, width) in EDGES {
-            let from = LinkPort(src as u16, row, nodes[src].output_base);
-            let to = LinkPort(dst as u16, row, nodes[dst].input_base + offset as u32);
-            bindings.push(WireLink::Copy(from, to, width as u16));
-        }
+    let mut bindings = Vec::new();
+    for (src, dst, offset, width) in EDGES {
+        let from = LinkPort(src as u16, 0, nodes[src].output_base);
+        let to = LinkPort(dst as u16, 0, nodes[dst].input_base + offset as u32);
+        push_copy_rows(&mut bindings, from, to, width as u16, n);
     }
-    let bits = n.next_power_of_two().ilog2() as u8;
+    // Pin all non-routed constant input wires on nodes 1..=4 across every row.
+    push_pin_rows(
+        &mut bindings,
+        LinkPort(1, 0, nodes[1].input_base + 64),
+        &const1,
+        n,
+    );
+    push_pin_rows(
+        &mut bindings,
+        LinkPort(2, 0, nodes[2].input_base + 127),
+        &[false],
+        n,
+    );
+    push_pin_rows(
+        &mut bindings,
+        LinkPort(2, 0, nodes[2].input_base + 191),
+        &const2_tail,
+        n,
+    );
+    push_pin_rows(
+        &mut bindings,
+        LinkPort(3, 0, nodes[3].input_base + 4),
+        &const3,
+        n,
+    );
+    push_pin_rows(
+        &mut bindings,
+        LinkPort(4, 0, nodes[4].input_base + 129),
+        &const4,
+        n,
+    );
+    let bits = n.next_power_of_two().ilog2().max(1) as u8;
     let source = &mut nodes[0].spec;
     let first = source.num_wires;
     for _ in 0..2 * bits {
@@ -319,34 +434,47 @@ mod tests {
 
     #[test]
     fn private_fanout_and_join_span_batches() -> Result<()> {
+        let small = contract("heterogeneous-dag", 3)?;
         let w = contract("heterogeneous-dag", 65)?;
         assert_eq!(w.public_bits, 65 * (136 + 1 + 64));
         let hw = w.srel.hotwire.as_ref().unwrap();
-        assert_eq!(hw.bindings.len(), 65 * EDGES.len());
+        assert_eq!(hw.bindings.len(), small.srel.hotwire.as_ref().unwrap().bindings.len());
+        assert_eq!(hw.bindings.len(), EDGES.len() + 11);
         for i in [0, 1, 63, 64] {
             let rows: Vec<_> = (0..7)
                 .map(|id| crate::tests::check_row(&w, id, i))
                 .collect();
-            for &link in &hw.bindings[i as usize * 7..][..7] {
-                let WireLink::Copy(a, b, len) = link else {
-                    panic!()
-                };
-                let bits = |LinkPort(t, r, base)| {
-                    assert_eq!(r, i as u32);
-                    assert!(base >= 2 + w.srel.tables[t as usize].public_ties);
-                    &rows[t as usize][base as usize..][..len as usize]
-                };
-                assert_eq!(bits(a), bits(b));
+            for &link in &hw.bindings {
+                match link.instance(i as u16).unwrap() {
+                    WireLink::Copy(a, b, len) => {
+                        let bits = |LinkPort(t, r, base)| {
+                            assert_eq!(r, i as u32);
+                            assert!(base >= 2 + w.srel.tables[t as usize].public_ties);
+                            &rows[t as usize][base as usize..][..len as usize]
+                        };
+                        assert_eq!(bits(a), bits(b));
+                    }
+                    WireLink::Pin(LinkPort(t, r, base), len, expected) => {
+                        assert_eq!(r, i as u32);
+                        assert!(base >= 2 + w.srel.tables[t as usize].public_ties);
+                        let got: u64 = (0..len)
+                            .map(|j| u64::from(rows[t as usize][base as usize + j as usize]) << j)
+                            .sum();
+                        assert_eq!(got, expected);
+                    }
+                    other => panic!("unexpected binding {other:?}"),
+                }
             }
         }
         Ok(())
     }
 
     // The receiver's row is valid on its own, but its input differs from
-    // the sender's output in the first bit of the edge 3 -> 4.
+    // the sender's output in the first bit of the edge 3 -> 4, or in a
+    // pinned constant operand on node 4.
     #[test]
     fn independently_valid_receiver_with_wrong_input_is_rejected() -> Result<()> {
-        struct Change<'a>(&'a dyn TableInputStream);
+        struct Change<'a>(&'a dyn TableInputStream, usize);
         impl TableInputStream for Change<'_> {
             fn total_rows(&self) -> u64 {
                 self.0.total_rows()
@@ -354,7 +482,7 @@ mod tests {
             fn fill_batch(&self, start: u64, n: usize, p: &mut [u32], h: &mut [u32]) {
                 self.0.fill_batch(start, n, p, h);
                 if start == 0 && n != 0 {
-                    h[0] ^= 1;
+                    h[self.1] ^= 1;
                 }
             }
         }
@@ -373,22 +501,25 @@ mod tests {
         let streams = w.streams();
         let proof = prove(&streams).unwrap();
         assert!(vk.verify(&w.statement, &proof));
-        // Flipping the low input bit keeps the BLS encoding canonical.
-        // Its local matrix and public result still agree.
-        let changed = Change(streams[4]);
-        let mut hints = vec![0; w.srel.tables[4].num_hints as usize];
-        let mut public = [0];
-        changed.fill_batch(0, 1, &mut public, &mut hints);
-        let bits: Vec<_> = hints.iter().map(|&v| v == 1).collect();
-        assert!(w.srel.tables[4].check_forward_satisfies_matrix(&[true], &bits));
-        let mut forged = streams.clone();
-        forged[4] = &changed;
-        // The link 3 -> 4 must refuse it: either the honest prover does,
-        // or its receipt does not verify.
-        match prove(&forged) {
-            Ok(bad) => assert!(!vk.verify(&w.statement, &bad)),
-            Err(spliff_prover::ProveError::InvalidRow | spliff_prover::ProveError::Sumcheck) => {}
-            Err(e) => panic!("unrelated prover failure: {e:?}"),
+        // Both flipping routed bit 0 (edge 3 -> 4) and flipping pinned
+        // constant bit 129 keep the BLS encoding canonical locally; the
+        // strided CopyStride / PinStride bindings must reject both.
+        for bit_idx in [0usize, 129usize] {
+            let changed = Change(streams[4], bit_idx);
+            let mut hints = vec![0; w.srel.tables[4].num_hints as usize];
+            let mut public = [0];
+            changed.fill_batch(0, 1, &mut public, &mut hints);
+            let bits: Vec<_> = hints.iter().map(|&v| v == 1).collect();
+            assert!(w.srel.tables[4].check_forward_satisfies_matrix(&[true], &bits));
+            let mut forged = streams.clone();
+            forged[4] = &changed;
+            match prove(&forged) {
+                Ok(bad) => assert!(!vk.verify(&w.statement, &bad)),
+                Err(
+                    spliff_prover::ProveError::InvalidRow | spliff_prover::ProveError::Sumcheck,
+                ) => {}
+                Err(e) => panic!("unrelated prover failure: {e:?}"),
+            }
         }
         Ok(())
     }

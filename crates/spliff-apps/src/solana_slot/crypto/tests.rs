@@ -158,6 +158,31 @@ fn holds(rows: &Rows, edge: WireLink) -> bool {
     }
 }
 
+fn roms_hold(row: &[bool], shout_roms: &[spliff_core::ShoutRomSpec], links: &[WireLink]) -> bool {
+    let read = |wire: u32, bits: u8| {
+        (0..bits).fold(0u64, |v, i| {
+            v | (u64::from(row[wire as usize + i as usize]) << i)
+        })
+    };
+    links.iter().all(|&link| {
+        let WireLink::Rom(rom_idx, col, wire, bits) = link else {
+            unreachable!()
+        };
+        let rom = &shout_roms[rom_idx as usize];
+        let mut addr = 0usize;
+        let mut shift = 0u32;
+        for ch in &rom.addr_chunks {
+            let width = 1usize << ch.log_width;
+            let pos = (0..width)
+                .position(|i| row[ch.base_wire as usize + i])
+                .unwrap();
+            addr |= pos << shift;
+            shift += u32::from(ch.log_width);
+        }
+        read(wire, bits) as i64 == rom.value_cols[col as usize][addr]
+    })
+}
+
 fn check_crypto(w: &Witness, slot: u64) {
     let streams = w.streams();
     let counts: Vec<_> = streams.iter().map(|s| s.total_rows() as usize).collect();
@@ -180,6 +205,7 @@ fn check_crypto(w: &Witness, slot: u64) {
     let mut needed: Vec<Vec<usize>> = counts.iter().map(|&n| vec![0; n]).collect();
     let mut edges = vec![];
     let mut products = vec![vec![]; counts.len()];
+    let mut roms = vec![vec![]; counts.len()];
     for &edge in &w.srel.hotwire.as_ref().unwrap().bindings {
         let mut ours = false;
         edge.visit(&w.srel, |Port(t, _, _), _| {
@@ -192,6 +218,11 @@ fn check_crypto(w: &Witness, slot: u64) {
         }
         if let WireLink::Product { table, .. } = edge {
             products[table as usize].push(edge);
+            continue;
+        }
+        if let WireLink::Rom(rom_idx, ..) = edge {
+            let table = w.srel.shout_roms[rom_idx as usize].reader_table as usize;
+            roms[table].push(edge);
             continue;
         }
         edge.visit(&w.srel, |Port(t, r, j), n| {
@@ -209,7 +240,7 @@ fn check_crypto(w: &Witness, slot: u64) {
         let pt = t.public_ties as usize;
         let pw = pt.div_ceil(32);
         let nh = t.num_hints as usize;
-        if products[id].is_empty() && needed[id].iter().all(|&v| v == 0) {
+        if products[id].is_empty() && roms[id].is_empty() && needed[id].iter().all(|&v| v == 0) {
             rows.push(vec![]);
             public += n * pt;
             continue;
@@ -251,6 +282,11 @@ fn check_crypto(w: &Witness, slot: u64) {
                             .checked_row(&pub_in, &hints)
                             .unwrap_or_else(|| panic!("{} row {row}", t.name));
                         assert!(products_hold(&v, &products[id]), "{} row {row}", t.name);
+                        assert!(
+                            roms_hold(&v, &w.srel.shout_roms, &roms[id]),
+                            "{} row {row}",
+                            t.name
+                        );
                         v[..width].to_vec()
                     })
                     .collect::<Vec<_>>()

@@ -133,16 +133,25 @@ impl Graph {
     }
 }
 
-// Pairwise coprime moduli for the exact product and projection checks.
-const MODULI: [i128; 23] = [
-    512, 27, 25, 49, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83,
-];
+fn is_contiguous(v: &[u32]) -> bool {
+    !v.is_empty() && v.windows(2).all(|w| w[1] == w[0] + 1)
+}
+
+#[derive(Clone, Copy)]
+struct LimbProduct {
+    a: u32,
+    b: u32,
+    out: u32,
+    a_bits: u8,
+    b_bits: u8,
+}
 
 // Internal witnesses are derived by this plan. Only the accompanying
 // SparseRows and the cross-table links constrain the assignment.
 enum Eval {
     Rem(u32, usize, Form, i128),
     Product(u32, u32, u32),
+    Mul(u32, u32, u32, u8, u8),
     Quotient(u32, usize, Vec<(Bits, Bits)>),
     Divide(u32, usize, Form, i128),
 }
@@ -150,6 +159,7 @@ struct Kernel {
     spec: TableSpec,
     inputs: Bits,
     eval: Vec<Eval>,
+    products: Vec<LimbProduct>,
 }
 impl Kernel {
     fn new(name: &str) -> Self {
@@ -157,6 +167,7 @@ impl Kernel {
             spec: table(name, 0),
             inputs: vec![],
             eval: vec![],
+            products: vec![],
         }
     }
     fn allocate(&mut self, n: usize) -> Bits {
@@ -196,7 +207,103 @@ impl Kernel {
             .push(SparseRow::product(vec![(dst, 1)], a, b));
         dst
     }
+    fn mul_unsigned(&mut self, a: &[u32], b: &[u32]) -> Bits {
+        assert!(is_contiguous(a) && is_contiguous(b));
+        assert!(a.len() + b.len() <= 59);
+        let (a_bits, b_bits) = (a.len() as u8, b.len() as u8);
+        let out = self.hint(a.len() + b.len());
+        self.eval
+            .push(Eval::Mul(out[0], a[0], b[0], a_bits, b_bits));
+        self.products.push(LimbProduct {
+            a: a[0],
+            b: b[0],
+            out: out[0],
+            a_bits,
+            b_bits,
+        });
+        out
+    }
+    fn shift_signed(&mut self, v: &[u32]) -> Bits {
+        let k = v.len();
+        assert!(k >= 1);
+        let mut f = vec![(1, 1i128 << (k - 1))];
+        signed(&mut f, v, 1);
+        let u = self.divide(f.clone(), 1, k);
+        unsigned(&mut f, &u, -1);
+        self.zero(f);
+        u
+    }
+    // Exact 60 x 60 unsigned product via 3 x 20-bit limbs and 6 Karatsuba
+    // WireLink::Product links (3 of 20x20->40 and 3 of 21x21->42, 0 AND gates).
+    fn mul60_karatsuba(&mut self, e: &mut Form, a: &[u32], b: &[u32], weight: i128) {
+        assert_eq!(a.len(), 60);
+        assert_eq!(b.len(), 60);
+        let (a0, a1, a2) = (&a[0..20], &a[20..40], &a[40..60]);
+        let (b0, b1, b2) = (&b[0..20], &b[20..40], &b[40..60]);
+        let s01 = self.add_unsigned(a0, a1);
+        let s02 = self.add_unsigned(a0, a2);
+        let s12 = self.add_unsigned(a1, a2);
+        let t01 = self.add_unsigned(b0, b1);
+        let t02 = self.add_unsigned(b0, b2);
+        let t12 = self.add_unsigned(b1, b2);
+        let d0 = self.mul_unsigned(a0, b0);
+        let d1 = self.mul_unsigned(a1, b1);
+        let d2 = self.mul_unsigned(a2, b2);
+        let m01 = self.mul_unsigned(&s01, &t01);
+        let m02 = self.mul_unsigned(&s02, &t02);
+        let m12 = self.mul_unsigned(&s12, &t12);
+        unsigned(e, &d0, weight);
+        unsigned(e, &d0, -(weight << 20));
+        unsigned(e, &d0, -(weight << 40));
+        unsigned(e, &d1, -(weight << 20));
+        unsigned(e, &d1, weight << 40);
+        unsigned(e, &d1, -(weight << 60));
+        unsigned(e, &d2, -(weight << 40));
+        unsigned(e, &d2, -(weight << 60));
+        unsigned(e, &d2, weight << 80);
+        unsigned(e, &m01, weight << 20);
+        unsigned(e, &m02, weight << 40);
+        unsigned(e, &m12, weight << 60);
+    }
     fn product(&mut self, e: &mut Form, a: &[u32], b: &[u32], weight: i128, sa: bool, sb: bool) {
+        if a.is_empty() || b.is_empty() {
+            return;
+        }
+        if (a.len() > 4 || b.len() > 4) && is_contiguous(a) && is_contiguous(b) {
+            if sa {
+                let ua = self.shift_signed(a);
+                let shift_a = weight << (a.len() - 1);
+                if sb {
+                    signed(e, b, -shift_a);
+                } else {
+                    unsigned(e, b, -shift_a);
+                }
+                self.product(e, &ua, b, weight, false, sb);
+                return;
+            }
+            if sb {
+                let ub = self.shift_signed(b);
+                unsigned(e, a, -(weight << (b.len() - 1)));
+                self.product(e, a, &ub, weight, false, false);
+                return;
+            }
+            if a.len() + b.len() <= 59 {
+                let p = self.mul_unsigned(a, b);
+                unsigned(e, &p, weight);
+                return;
+            }
+            if a.len() == 60 && b.len() == 60 {
+                self.mul60_karatsuba(e, a, b, weight);
+                return;
+            }
+            for (ia, ca) in a.chunks(29).enumerate() {
+                for (ib, cb) in b.chunks(29).enumerate() {
+                    let p = self.mul_unsigned(ca, cb);
+                    unsigned(e, &p, weight << (29 * (ia + ib)));
+                }
+            }
+            return;
+        }
         for (i, &u) in a.iter().enumerate() {
             for (j, &v) in b.iter().enumerate() {
                 let negative = (sa && i + 1 == a.len()) ^ (sb && j + 1 == b.len());
@@ -215,11 +322,8 @@ impl Kernel {
         self.zero(e);
         sum
     }
-    // Prove sum(a_i b_i) = P60*q + y over Z, with at most 8 terms.
-    // Both sides are in [0,2^124), including arbitrary 60-bit inputs
-    // and a malicious 64-bit quotient. The coprime moduli below have
-    // product > 2^124. The two reductions and the dot product in each
-    // modulus need only small weighted equations, with no carry chain.
+    // Prove sum(a_i b_i) = P60*q + y directly over Z via 3x20-bit Karatsuba
+    // WireLink::Product limbs and one radix-2^23 carry chain (0 AND gates).
     fn dot60(&mut self, a: &[Bits], b: &[Bits], y: &[u32]) {
         assert!(matches!(a.len(), 1 | 4 | 8) && a.len() == b.len() && y.len() == 60);
         assert!(a.iter().chain(b).all(|v| v.len() == 60));
@@ -227,28 +331,14 @@ impl Kernel {
         let q = self.hint(n);
         let terms: Vec<_> = a.iter().cloned().zip(b.iter().cloned()).collect();
         self.eval.push(Eval::Quotient(q[0], n, terms));
-        for m in MODULI {
-            let mut e = vec![];
-            for (x, z) in a.iter().zip(b) {
-                if m == 512 {
-                    for (i, &bit) in x[..9].iter().enumerate() {
-                        for (j, &other) in z[..9 - i].iter().enumerate() {
-                            e.push((self.and(bit, other), 1 << (i + j)));
-                        }
-                    }
-                } else {
-                    let [u, v] = [x, z].map(|w| {
-                        let mut f = vec![];
-                        unsigned(&mut f, w, 1);
-                        self.small_value(f, m)
-                    });
-                    self.product(&mut e, &u, &v, 1, false, false);
-                }
-            }
-            unsigned(&mut e, &q, -(i128::from(P60) % m));
-            unsigned(&mut e, y, -1);
-            self.small_zero(e, m);
+        let mut e = vec![];
+        for (x, z) in a.iter().zip(b) {
+            self.mul60_karatsuba(&mut e, x, z, 1);
         }
+        unsigned(&mut e, &q, 399);
+        unsigned(&mut e, &q, -(1 << 60));
+        unsigned(&mut e, y, -1);
+        self.zero(e);
     }
     fn equal(&mut self, a: &[u32], b: &[u32]) {
         assert_eq!(a.len(), b.len());
@@ -363,6 +453,7 @@ struct EmittedStage {
     inputs: Bits,
     calls: Vec<Bits>,
     const_in_stage: Vec<bool>,
+    products: Vec<LimbProduct>,
 }
 
 struct Hints {
@@ -420,8 +511,26 @@ impl Assignments {
 impl Stage {
     #[cfg(test)]
     fn emit(self, w: &mut Witness, assignments: &Assignments) {
-        let (t, hints, _) = self.build(w.srel.tables.len() as u16, assignments);
+        let id = w.srel.tables.len() as u16;
+        let (t, hints, stage) = self.build(id, assignments);
         w.push(t, hints);
+        if !stage.products.is_empty() {
+            let hw = w.srel.hotwire.get_or_insert_with(|| HotwireLinkSpec {
+                regions: vec![],
+                virtual_reads: vec![],
+                bindings: vec![],
+            });
+            for p in stage.products {
+                hw.bindings.push(WireLink::Product {
+                    table: id,
+                    a: p.a,
+                    b: p.b,
+                    out: p.out,
+                    a_bits: p.a_bits,
+                    b_bits: p.b_bits,
+                });
+            }
+        }
     }
 
     fn build(mut self, id: u16, assignments: &Assignments) -> (TableSpec, Hints, EmittedStage) {
@@ -485,6 +594,20 @@ impl Stage {
                     Eval::Product(w, a, b) => {
                         bits[*w as usize] = bits[*a as usize] & bits[*b as usize]
                     }
+                    Eval::Mul(out, a, b, a_bits, b_bits) => {
+                        let read = |start: u32, n: u8| {
+                            (0..usize::from(n)).fold(0u64, |v, i| {
+                                v | (u64::from(bits[start as usize + i]) << i)
+                            })
+                        };
+                        let prod = read(*a, *a_bits) * read(*b, *b_bits);
+                        write_bits(
+                            &mut bits,
+                            *out,
+                            usize::from(*a_bits) + usize::from(*b_bits),
+                            i128::from(prod),
+                        );
+                    }
                     Eval::Divide(w, n, f, d) => {
                         let sum = f
                             .iter()
@@ -501,6 +624,7 @@ impl Stage {
             }
         }
         let inputs = self.k.inputs;
+        let products = self.k.products;
         (
             self.k.spec,
             Hints { rows, words },
@@ -512,6 +636,7 @@ impl Stage {
                 inputs,
                 calls: self.calls,
                 const_in_stage,
+                products,
             },
         )
     }
@@ -682,6 +807,16 @@ fn lower(
             + 1
     ];
     for s in &emitted {
+        for &p in &s.products {
+            bindings.push(WireLink::Product {
+                table: s.id,
+                a: p.a,
+                b: p.b,
+                out: p.out,
+                a_bits: p.a_bits,
+                b_bits: p.b_bits,
+            });
+        }
         for j in 0..s.count {
             let mut pins = Vec::new();
             let mut copies = Vec::new();
@@ -1342,21 +1477,64 @@ fn linear_rows(
 }
 
 impl Kernel {
-    // Square a two's complement word. The diagonal is linear because
-    // bits are idempotent. Above eight bits use (l+h)^2-l^2-h^2 for
-    // the cross term, with a signed extra bit when h is signed.
+    // Square an unsigned or two's complement word over Z via WireLink::Product
+    // limbs (1 product for <= 29 bits, 3 products for <= 58 bits, 0 AND gates).
     fn square(&mut self, e: &mut Form, x: &[u32], weight: i128, twos: bool) {
-        if x.len() <= 9 {
+        let w = x.len();
+        if w == 0 {
+            return;
+        }
+        if w == 1 {
+            e.push((x[0], weight));
+            return;
+        }
+        if is_contiguous(x) && w <= 29 {
+            if twos {
+                let y = self.shift_signed(x);
+                let yy = self.mul_unsigned(&y, &y);
+                unsigned(e, &yy, weight);
+                signed(e, x, -(weight << w));
+                e.push((1, -(weight << (2 * w - 2))));
+            } else {
+                let xx = self.mul_unsigned(x, x);
+                unsigned(e, &xx, weight);
+            }
+            return;
+        }
+        if is_contiguous(x) && w <= 58 {
+            let m = w / 2;
+            let (l, h) = x.split_at(m);
+            if twos {
+                let hs = self.shift_signed(h);
+                let ll = self.mul_unsigned(l, l);
+                let lh = self.mul_unsigned(l, &hs);
+                let hh = self.mul_unsigned(&hs, &hs);
+                unsigned(e, &ll, weight);
+                unsigned(e, &lh, weight << (m + 1));
+                unsigned(e, &hh, weight << (2 * m));
+                signed(e, x, -(weight << w));
+                e.push((1, -(weight << (2 * w - 2))));
+            } else {
+                let ll = self.mul_unsigned(l, l);
+                let lh = self.mul_unsigned(l, h);
+                let hh = self.mul_unsigned(h, h);
+                unsigned(e, &ll, weight);
+                unsigned(e, &lh, weight << (m + 1));
+                unsigned(e, &hh, weight << (2 * m));
+            }
+            return;
+        }
+        if w <= 9 {
             for (j, &b) in x.iter().enumerate() {
                 e.push((b, weight << (2 * j)));
-                let sign = if twos && j + 1 == x.len() { -1 } else { 1 };
+                let sign = if twos && j + 1 == w { -1 } else { 1 };
                 for (i, &a) in x[..j].iter().enumerate() {
                     e.push((self.and(a, b), (weight * sign) << (1 + i + j)));
                 }
             }
             return;
         }
-        let m = x.len() / 2;
+        let m = w / 2;
         let (l, h) = x.split_at(m);
         let sum = if twos {
             let mut f = vec![];
@@ -2319,6 +2497,7 @@ mod tests {
                 let (dst, len) = match b {
                     WireLink::Copy(_, p, _) => (p.0, 23),
                     WireLink::Pin(p, _, _) => (p.0, 20),
+                    WireLink::Product { table, .. } => (*table, 17),
                     _ => unreachable!(),
                 };
                 if dst as usize == i {
@@ -2420,36 +2599,42 @@ mod tests {
         }
     }
 
-    #[test]
-    fn product_moduli_cover_the_dot_product() {
-        let mut product = 1i128;
-        for m in MODULI {
-            let (mut a, mut b) = (product, m);
-            while b != 0 {
-                (a, b) = (b, a % b);
-            }
-            assert_eq!(a, 1);
-            product = product.checked_mul(m).unwrap();
-        }
-        assert!(product > 1 << 124);
+    fn product_links_hold(row: &[bool], table: u16, links: &[WireLink]) -> bool {
+        let read = |start: u32, n: u8| {
+            (0..usize::from(n)).fold(0u64, |v, i| {
+                v | (u64::from(row[start as usize + i]) << i)
+            })
+        };
+        links.iter().all(|&link| match link {
+            WireLink::Product {
+                table: t,
+                a,
+                b,
+                out,
+                a_bits,
+                b_bits,
+            } if t == table => read(a, a_bits) * read(b, b_bits) == read(out, a_bits + b_bits),
+            _ => true,
+        })
     }
 
     #[test]
-    fn scalar_crt_checks_both_edges_and_quotient() {
+    fn scalar_dot60_checks_both_edges_and_quotient() {
         let mut g = Graph::new(true, SlotProduct::Ntt16);
         let id = g.stage("scalar", 1, |k| {
             let (x, y, z) = (k.input(60), k.input(60), k.input(60));
             k.dot60(&[x], &[y], &z);
         });
         let spec = &g.stages[id].k.spec;
-        assert_eq!(spec.num_wires, 1671); // Includes 180 port bits and two constants.
+        assert!(spec.num_wires < 700);
         assert_eq!(
             spec.constraints
                 .iter()
                 .filter(|r| r.mul_pair.is_some())
                 .count(),
-            785
+            0
         );
+        assert_eq!(g.stages[id].k.products.len(), 6);
         let max = (1 << 60) - 1;
         for (x, y) in [(0, max), (P60 - 1, P60 - 1), (max, max), (P60, 1)] {
             let z = (u128::from(x) * u128::from(y) % u128::from(P60)) as u64;
@@ -2462,8 +2647,10 @@ mod tests {
             .unwrap()
             .emit(&mut w, &Assignments::Private(vec![g.values]));
         let t = &w.srel.tables[0];
+        let links = &w.srel.hotwire.as_ref().unwrap().bindings;
         for r in 0..4 {
-            crate::tests::check_row(&w, 0, r);
+            let row = crate::tests::check_row(&w, 0, r);
+            assert!(product_links_hold(&row, 0, links));
             let mut h = vec![0; t.num_hints as usize];
             w.streams()[0].fill_batch(r, 1, &mut [], &mut h);
             let mut b: Vec<_> = h.into_iter().map(|x| x == 1).collect();
@@ -2472,6 +2659,10 @@ mod tests {
                 assert!(t.checked_row(&[], &b).is_none());
                 b[j] = !b[j];
             }
+            // Flipping an operand bit without updating product hints breaks WireLink::Product.
+            let mut bad_row = row;
+            bad_row[2] = !bad_row[2];
+            assert!(!product_links_hold(&bad_row, 0, links));
         }
     }
 
@@ -2503,8 +2694,9 @@ mod tests {
                     .iter()
                     .filter(|r| r.mul_pair.is_some())
                     .count(),
-                16 * 785
+                0
             );
+            assert_eq!(k.products.len(), 16 * 6);
             let high = Slot8([0, 0, 0, 0, 0, 0, 0, P60 - 1]);
             for (i, (a, b)) in [
                 (high, high),
@@ -2536,8 +2728,10 @@ mod tests {
                 .pop()
                 .unwrap()
                 .emit(&mut w, &Assignments::Private(vec![g.values]));
+            let links = &w.srel.hotwire.as_ref().unwrap().bindings;
             for i in 0..4 {
-                crate::tests::check_row(&w, 0, i);
+                let row = crate::tests::check_row(&w, 0, i);
+                assert!(product_links_hold(&row, 0, links));
             }
             let t = &w.srel.tables[0];
             let mut h = vec![0; t.num_hints as usize];
@@ -2580,6 +2774,27 @@ mod tests {
                             row[w0 as usize + b],
                             ((v >> b) & 1) != 0,
                             "WireLink::Pin mismatch ({t},{r},{w0})+{b}"
+                        );
+                    }
+                }
+                WireLink::Product {
+                    table,
+                    a,
+                    b,
+                    out,
+                    a_bits,
+                    b_bits,
+                } => {
+                    let read = |row: &[bool], start: u32, n: u8| {
+                        (0..usize::from(n)).fold(0u64, |v, i| {
+                            v | (u64::from(row[start as usize + i]) << i)
+                        })
+                    };
+                    for (r, row) in all_rows[table as usize].iter().enumerate() {
+                        assert_eq!(
+                            read(row, a, a_bits) * read(row, b, b_bits),
+                            read(row, out, a_bits + b_bits),
+                            "WireLink::Product mismatch table={table} row={r} ({a}:{a_bits} * {b}:{b_bits} != {out})"
                         );
                     }
                 }

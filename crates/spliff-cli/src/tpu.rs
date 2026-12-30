@@ -35,51 +35,12 @@ unsafe fn write<T: Copy>(data: &[T], out: *mut T, cap: usize) -> usize {
 
 /// Return required u32 count, or zero on invalid or unsupported input. An
 /// undersized output is left untouched. The five header words give wires,
-/// hint count, public count, op count and nonlinear row count.
+/// hint count, public count, op count and cone descriptor count, followed
+/// by the trace schedule and the common signed cone program.
 ///
 /// # Safety
 /// Input must be readable for len bytes. If non-null, out must be aligned
 /// and independently writable for cap u32 words.
-#[no_mangle]
-pub unsafe extern "C" fn spliff_tpu_schedule_v1(
-    srel: *const u8,
-    len: usize,
-    out: *mut u32,
-    cap: usize,
-) -> usize {
-    let Some(b) = bundle(srel, len) else { return 0 };
-    let t = &b.tables[0];
-    if t.num_wires as usize > MAX_WIDTH {
-        return 0;
-    }
-    let Ok(code) = spliff_vulkan::schedule(t) else {
-        return 0;
-    };
-    let mut data = vec![
-        t.num_wires,
-        t.num_hints,
-        t.public_ties,
-        code.len() as u32 / 10,
-        0,
-    ];
-    data.extend(code);
-    for r in &t.constraints {
-        if r.bilinear().is_some() || !r.wires_in_range(t.num_wires) {
-            return 0;
-        }
-        if let Some((u, v)) = r.mul_pair {
-            data[4] += 1;
-            data.extend([u, v]);
-        }
-    }
-    write(&data, out, cap)
-}
-
-/// Version 2 appends the common signed cone program after the trace
-/// schedule. The fifth word counts two-word descriptors before the terms.
-///
-/// # Safety
-/// Same pointer and length contract as spliff_tpu_schedule_v1.
 #[no_mangle]
 pub unsafe extern "C" fn spliff_tpu_schedule_v2(
     srel: *const u8,
@@ -415,28 +376,10 @@ impl TpuJob {
     }
 }
 
-// The shared prover replays the compact public/hint stream for its direct
-// matrix opening. It obtains Stage 1 from the TPU without recomputing it.
-struct Ready(FoldedTableState);
-impl FusedTableEngine for Ready {
-    fn name(&self) -> &'static str {
-        "spliff-tpu-mxu"
-    }
-    fn prove_table_fused(
-        &self,
-        _: u16,
-        _: &TableSpec,
-        _: &dyn TableInputStream,
-        _: &[u8; 32],
-        _: PrivacyMode,
-    ) -> FoldedTableState {
-        self.0.clone()
-    }
-}
-
-/// Pass Z followed by [rank,frequency,prime] residues to the shared prover.
-/// Return the receipt length or zero on failure. The compact inputs are
-/// used to check the rows during the direct matrix opening.
+/// Pass Z followed by [rank,frequency,prime] residues to build a replay-bound
+/// receipt directly from the device's folded state, verified against the
+/// independent CPU replay binding of the compact inputs.
+/// Return the receipt length or zero on failure.
 /// # Safety
 /// job must be live. state and planes must be readable for n and count
 /// aligned u32 words. out must be null or independently writable for cap bytes.
@@ -451,7 +394,7 @@ pub unsafe extern "C" fn spliff_tpu_finish_v1(
     cap: usize,
 ) -> usize {
     let Some(j) = job.as_ref() else { return 0 };
-    if state.is_null() || n > MAX_WIDTH + IMAGE_WORDS {
+    if state.is_null() || !state.is_aligned() || n > MAX_WIDTH + IMAGE_WORDS {
         return 0;
     }
     let Some(st) = j.folded(slice::from_raw_parts(state, n)) else {
@@ -460,10 +403,22 @@ pub unsafe extern "C" fn spliff_tpu_finish_v1(
     let Some(inputs) = j.planes(planes, count) else {
         return 0;
     };
-    let Ok(wire) = try_prove_relation(&Ready(st), &j.relation, &j.stmt, &[&inputs], PRIVACY) else {
+    let vk = VerifierKey::from_srel(j.relation.clone());
+    let Ok(wire) =
+        cascade::prove_folded_with_profile(&vk, &j.stmt, &[st], TerminalProfile::default())
+    else {
         return 0;
     };
-    if !valid(&j.relation, &j.stmt, &wire) {
+    let Ok(binding) = replay_relation(
+        &spliff_cpu::CpuEngine::new(),
+        &vk,
+        &j.stmt,
+        &[&inputs],
+        PRIVACY,
+    ) else {
+        return 0;
+    };
+    if !vk.with_fold_binding(binding).verify(&j.stmt, &wire) {
         return 0;
     }
     write(&wire, out, cap)
@@ -490,6 +445,7 @@ impl TpuJob {
     unsafe fn planes<'a>(&self, planes: *const u32, count: usize) -> Option<Planes<'a>> {
         let t = &self.relation.tables[0];
         if planes.is_null()
+            || !planes.is_aligned()
             || count != (t.public_ties + t.num_hints) as usize * self.rows.div_ceil(32)
         {
             return None;
@@ -541,7 +497,7 @@ pub unsafe extern "C" fn spliff_tpu_matches_cpu_v1(
         return false;
     };
     let spec = &j.relation.tables[0];
-    if state.is_null() || n > MAX_WIDTH + IMAGE_WORDS {
+    if state.is_null() || !state.is_aligned() || n > MAX_WIDTH + IMAGE_WORDS {
         return false;
     }
     let Some(got) = j.folded(slice::from_raw_parts(state, n)) else {
@@ -606,7 +562,10 @@ pub unsafe extern "C" fn spliff_tpu_global_v2(
     if l.m > i32::MAX as usize / R
         || matches!(
             j.relation.name.as_str(),
-            "qwen4-35b-a3b/routed-private" | "qwen4-35b-a3b/routed-public"
+            "qwen4-35b-a3b/routed-private"
+                | "qwen4-35b-a3b/routed-public"
+                | "qwen4-35b-a3b/unbound-replay-private"
+                | "qwen4-35b-a3b/unbound-replay-public"
         )
     {
         return 0;
@@ -902,12 +861,14 @@ pub unsafe extern "C" fn spliff_tpu_b4_finish_v1(
     else {
         return 0;
     };
+    let compact_len = shape.groups * layout.k * shape.image_words();
+    let full_len = shape.groups * layout.k * IMAGE_WORDS;
     if packed.is_null()
         || images.is_null()
         || !packed.is_aligned()
         || !images.is_aligned()
         || n != j.rows * (shape.stride() / 32)
-        || m != shape.groups * layout.k * IMAGE_WORDS
+        || (m != compact_len && m != full_len)
         || out.is_null()
     {
         return 0;
@@ -956,11 +917,14 @@ pub unsafe extern "C" fn spliff_tpu_rounds_v2(
     let Some(j) = job.as_ref() else { return 0 };
     let width = j.relation.tables[0].num_wires as usize;
     let b4 = spliff_verify::b4_folded::layout(&j.relation, j.rows, &j.stmt);
-    let image_len = if let Some((l, shape)) = &b4 {
+    let (compact_image_len, full_image_len) = if let Some((l, shape)) = &b4 {
         if l.k != k {
             return 0;
         }
-        shape.groups * k * IMAGE_WORDS
+        (
+            shape.groups * k * shape.image_words(),
+            shape.groups * k * IMAGE_WORDS,
+        )
     } else {
         let Some(l) = spliff_verify::links::fold::Layout::for_folded(
             &j.relation,
@@ -973,7 +937,7 @@ pub unsafe extern "C" fn spliff_tpu_rounds_v2(
         if l.k != k {
             return 0;
         }
-        0
+        (0, 0)
     };
     let packed_len = if b4.is_some() {
         0
@@ -982,7 +946,7 @@ pub unsafe extern "C" fn spliff_tpu_rounds_v2(
     };
     if n != packed_len
         || (n > 0 && (packed.is_null() || !packed.is_aligned()))
-        || m != image_len
+        || (m != compact_image_len && m != full_image_len)
         || (m > 0 && (images.is_null() || !images.is_aligned()))
         || out.is_null()
     {

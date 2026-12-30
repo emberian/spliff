@@ -58,7 +58,7 @@ impl Dense {
                 .ok_or("dense projection")?;
             let width = m.width as usize;
             let channels = m.rows as usize;
-            let (weights, x, y) = match &mut src {
+            let (weights, x, y, x_salt, y_salt) = match &mut src {
                 Some((root, trace, _)) => {
                     let path = root.join("weights").join(&name);
                     if path.metadata()?.len() != (channels * width) as u64 {
@@ -83,15 +83,26 @@ impl Dense {
                             return Err("dense product disagrees with checkpoint".into());
                         }
                     }
-                    (weights, x, y)
+                    (weights, x, y, fresh_salt()?, fresh_salt()?)
                 }
                 None => (
                     vec![0; width * channels],
                     vec![128; width],
                     vec![0; channels * 4],
+                    [0; 32],
+                    [0; 32],
                 ),
             };
-            matrices.push((offset, Mat { weights, x, y }));
+            matrices.push((
+                offset,
+                Mat {
+                    weights,
+                    x,
+                    y,
+                    x_salt,
+                    y_salt,
+                },
+            ));
         }
         Ok(Some(Self {
             material,
@@ -105,6 +116,7 @@ impl Dense {
         trees: &mut Trees,
         roots: &mut Vec<u8>,
         public: u16,
+        salted: bool,
     ) -> (Vec<Mat>, Vec<usize>) {
         let span = trees.derived(&self.material, b"Q4/dense/v1");
         for (i, bytes) in self.pins {
@@ -124,7 +136,7 @@ impl Dense {
             let matrix = trees.hash(&mat.weights);
             span.bind(&mut trees.links, offset, matrix.root, 32);
             // All inputs of width 2048 share the first routed gate/up row.
-            mat.bind(trees, matrix, roots, public, &mut ends, TABLE, false);
+            mat.bind(trees, matrix, roots, public, &mut ends, TABLE, false, salted);
             mats.push(mat);
         }
         (mats, ends)

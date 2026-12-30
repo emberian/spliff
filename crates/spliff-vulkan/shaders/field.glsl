@@ -2,11 +2,43 @@
 // products. Split each operand into two 32-bit limbs for umulExtended.
 const uint64_t P=(1ul<<60)-399ul, MASK=(1ul<<60)-1ul;
 const uint64_t ZETA=155081206635847819ul;
+const uint64_t FWD[8]=uint64_t[8](
+    1ul,
+    872261493031242214ul,
+    151337635773726158ul,
+    582166539818422453ul,
+    155081206635847819ul,
+    136539538064529846ul,
+    436103518399324564ul,
+    67384750828413190ul
+);
+const uint64_t INV[8]=uint64_t[8](
+    1ul,
+    280660011575604363ul,
+    570754964788424124ul,
+    1001583868833120419ul,
+    1085536753778433387ul,
+    716817986207522013ul,
+    1016381966542316731ul,
+    997840297970998758ul
+);
+const uint64_t FOLD[8]=uint64_t[8](
+    442038139642307955ul,
+    854998553040394444ul,
+    801167255546240137ul,
+    495869437136462262ul,
+    964005192393020629ul,
+    333031500289681770ul,
+    796845081343982846ul,
+    500191611338719553ul
+);
 uint64_t red60(uint64_t x) {
     uint64_t v=(x&MASK)+(x>>60)*399ul;
     return min(v,v-P);
 }
 uint64_t add60(uint64_t x,uint64_t y) { return min(x+y,x+y-P); }
+uint64_t sub60(uint64_t x,uint64_t y) { return x>=y?x-y:x+P-y; }
+uint64_t div8_60(uint64_t x) { return (x+((0ul-x)&7ul)*P)>>3; }
 uint64_t signed60(int64_t x) { return uint64_t(x)+(x<0?P:0ul); }
 
 struct Wide { uint64_t lo,hi; };

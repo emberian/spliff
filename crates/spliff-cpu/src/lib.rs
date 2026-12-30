@@ -31,8 +31,6 @@ struct PanelScratch {
     trace: trace::TraceScratch,
     selectors: b4::Selectors,
     counts: Vec<u32>,
-    live: Vec<usize>,
-    rings: Vec<u32>,
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     projection: accelerate::ProjectionScratch,
 }
@@ -120,34 +118,18 @@ impl CpuEngine {
         }
         let y = &mut products.bin1;
         if !s.hot.chunks.is_empty() {
-            let selectors = &mut scratch.selectors;
-            selectors.decode(w, &s.hot, &mut scratch.counts);
-            selectors.project_into(&s.j, &s.hot, &mut scratch.live, y);
-            s.plan.commit_selected_into(
-                self.isa,
-                s.stride,
-                &p.active,
-                &s.hot,
-                selectors,
-                &mut scratch.rings,
-                &mut products.cm,
-            );
-        } else {
-            match self.isa {
-                #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-                Isa::Neon => s.projection().project_into(w, &mut scratch.projection, y),
-                _ => {
-                    product::counts_into(self.isa, &s.j, w, s.stride, y);
-                    let n = y.len() / 2;
-                    for i in 0..n {
-                        y[i] -= y[i + n];
-                    }
-                    y.truncate(n);
-                }
-            }
-            s.plan
-                .commit_into(self.isa, w, s.stride, &p.active, &mut products.cm);
+            scratch.selectors.decode(w, &s.hot, &mut scratch.counts);
         }
+        match self.isa {
+            #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+            Isa::Neon => s.projection().project_into(w, &mut scratch.projection, y),
+            _ => {
+                let (diff, neg, bias) = s.signed_j();
+                product::signed_counts_into(self.isa, diff, neg, bias, w, s.stride, y);
+            }
+        }
+        s.plan
+            .commit_into(self.isa, w, s.stride, &p.active, &mut products.cm);
         s.bind(p, &products.cm, &products.gram, y);
         product::fold_into(self.isa, w, s.stride, &p.alpha, &mut products.z);
     }
@@ -186,15 +168,34 @@ impl FusedTableEngine for CpuEngine {
         spliff_core::b4::layout(spec.num_wires as usize)
             .ok_or(spliff_prover::ProveError::Unsupported)?;
         let s = Session::for_trace(spec, inputs.total_rows(), privacy);
-        pin_current_rayon_worker();
-        with_scratch(|scratch, p, _| {
-            for i in 0..s.count {
-                s.prepare(i, p);
-                let (w, _) = trace::render_into(self.isa, &s, p, inputs, false, &mut scratch.trace);
-                sink(p.rows, s.pack, w)?;
-            }
-            Ok(())
-        })
+        if s.count <= 1 {
+            pin_current_rayon_worker();
+            return with_scratch(|scratch, p, _| {
+                if s.count == 1 {
+                    s.prepare(0, p);
+                    let (w, _) =
+                        trace::render_into(self.isa, &s, p, inputs, false, &mut scratch.trace);
+                    sink(p.rows, s.pack, w)?;
+                }
+                Ok(())
+            });
+        }
+        schedule::try_run(
+            s.count,
+            || (0usize, Vec::<u32>::new()),
+            |index, (rows, buf)| {
+                with_scratch(|scratch, p, _| {
+                    s.prepare(index, p);
+                    // Swap the slot buffer into scratch so rendering writes directly
+                    // into the slot without an extra copy.
+                    std::mem::swap(&mut scratch.trace.w_buf, buf);
+                    let _ = trace::render_into(self.isa, &s, p, inputs, false, &mut scratch.trace);
+                    std::mem::swap(&mut scratch.trace.w_buf, buf);
+                    *rows = p.rows;
+                });
+            },
+            |_, (rows, w)| sink(*rows, s.pack, w),
+        )
     }
     fn commit_binary_packed(
         &self,

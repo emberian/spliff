@@ -2,7 +2,8 @@
 //! the shared data predicate, and what two witnesses leave in a receipt.
 use crate::co_spliff::direct::*;
 use crate::co_spliff::*;
-use spliff_core::codec::{rice_unpack, split_hint, unpack_lift, DiscreteGaussian};
+use rayon::prelude::*;
+use spliff_core::codec::{centered, rice_unpack, split_hint, unpack_lift};
 use spliff_core::wire::{CO_SPLIFF_SIZE_LIMIT, TIES};
 use spliff_core::{SpliffProof, TerminalProfile};
 use spliff_verify::{
@@ -224,80 +225,154 @@ fn local_rejection_threshold_is_the_closed_form() {
 // A vector along `direction` with |c s| as close below `target` as an
 // integer scaling allows.
 fn secret(c: &[i8; PM60_D], direction: &[i64], target: f64) -> Vec<i64> {
-    let unit = (norm_sq(&negacyclic(c, direction)) as f64).sqrt();
+    let unit = (norm_sq(&shift_of(c, direction)) as f64).sqrt();
     let scale = (target / unit).floor() as i64;
     direction.iter().map(|d| d * scale).collect()
 }
 
+fn shift_of(c: &[i8; PM60_D], s: &[i64]) -> Vec<i64> {
+    s.chunks_exact(PM60_D)
+        .flat_map(|ring| negacyclic(c, ring))
+        .collect()
+}
+
+// `exponent` against the product that `respond` opens: |y + c s|^2 - |y|^2
+// with `c s` taken in the slot domain.
 #[test]
-fn local_rejection_rate_and_centre_do_not_depend_on_the_secret() {
-    const TRIALS: usize = 1 << 14;
+fn local_exponent_is_the_norm_gap_of_the_opened_response() {
+    let mut rng = SplitMix::new(b"exponent");
+    for seed in 0..8u8 {
+        let c = if seed == 0 { TWOS } else { low_lift(seed) };
+        let s: Vec<i64> = (0..3 * PM60_D)
+            .map(|_| (rng.next() >> 49) as i64 - (1 << 14))
+            .collect();
+        let y: Vec<i64> = (0..3 * PM60_D)
+            .map(|_| (rng.next() >> 30) as i64 - (1 << 33))
+            .collect();
+        let lifted = slots60(&c.map(i64::from));
+        let mut z = vec![];
+        for (s, y) in s.chunks_exact(PM60_D).zip(y.chunks_exact(PM60_D)) {
+            let mut ring = hop::add_product(&slots60(y), &lifted, &slots60(s));
+            transform_ring60(&mut ring, true);
+            z.extend(ring.map(centered));
+        }
+        let v = shift_of(&c, &s);
+        assert!(z.iter().zip(y.iter().zip(&v)).all(|(z, (y, v))| *z == y + v));
+        assert_eq!(
+            exponent(&c, &s, &y),
+            norm_sq(&z) as i128 - norm_sq(&y) as i128
+        );
+    }
+}
+
+#[derive(Default)]
+struct Filter {
+    trials: usize,
+    accepted: usize,
+    /// The sum of `<y + v, v>` over the accepted attempts.
+    kept: i128,
+    /// The same sum over every attempt.
+    all: i128,
+}
+
+// `chunks * per` attempts of one party that holds `s`, each a fresh mask
+// from `Prover::draw_short` and the bit of `Prover::local`.
+fn filter(c: &[i8; PM60_D], s: &[i64], label: u8, chunks: usize, per: usize) -> Filter {
+    let v = shift_of(c, s);
+    (0..chunks)
+        .into_par_iter()
+        .map(|chunk| {
+            let mut seed = [label; 32];
+            seed[..8].copy_from_slice(&(chunk as u64).to_le_bytes());
+            let mut party = Prover::short_only(s.to_vec(), &seed).unwrap();
+            let mut f = Filter::default();
+            for _ in 0..per {
+                let (y, bit) = party.short_attempt(c);
+                let along: i128 = y
+                    .iter()
+                    .zip(&v)
+                    .map(|(&y, &v)| i128::from(y + v) * i128::from(v))
+                    .sum();
+                f.trials += 1;
+                f.all += along;
+                if bit {
+                    f.accepted += 1;
+                    f.kept += along;
+                }
+            }
+            f
+        })
+        .reduce(Filter::default, |a, b| Filter {
+            trials: a.trials + b.trials,
+            accepted: a.accepted + b.accepted,
+            kept: a.kept + b.kept,
+            all: a.all + b.all,
+        })
+}
+
+// The matched filter for a response that is not centred at zero is
+// w = <z, v> / (sigma |v|) with v = c s: standard normal when z is the
+// centred Gaussian, so its mean over n accepted attempts has standard
+// error 1 / sqrt(n).
+//
+// At the largest shift the protocol admits, |v| = sigma / ALPHA, the mean
+// of w is
+//   0            under the rule of `accepts`,
+//   |v| / 2sigma with its exponent halved (1 / 72),
+//   |v| / sigma  with no test at all (1 / 36),
+//   2|v| / sigma with the sign of its exponent flipped (1 / 18).
+// 2^19 attempts leave about 375,500 accepted, a standard error of
+// 1.63e-3: the three wrong rules sit 8.5, 17 and 34 standard errors from
+// zero, and the test allows 3.
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "2^19 + 2^16 attempts of fixed-work Gaussian vectors: release only"
+)]
+fn local_rejection_centres_the_response_at_the_largest_admitted_shift() {
+    const CHUNKS: usize = 64;
     let c = low_lift(1);
     let sigma = (1u64 << LOG_SIGMA) as f64;
-    let ramp: Vec<i64> = (0..PM60_D as i64).map(|i| i % 7 - 3).collect();
-    let spike: Vec<i64> = (0..PM60_D as i64)
-        .map(|i| i64::from(i == 5) * 9 - (i % 2))
-        .collect();
-    // Zero, the largest norm the protocol admits, and three times that.
-    let secrets = [
-        vec![0; PM60_D],
-        secret(&c, &ramp, sigma / ALPHA as f64),
-        secret(&c, &spike, sigma / 12.0),
-    ];
-    let shift = |s: &[i64]| (norm_sq(&negacyclic(&c, s)) as f64).sqrt() / sigma;
-    assert!(shift(&secrets[1]) <= 1.0 / ALPHA as f64 && shift(&secrets[1]) > 0.027);
-    assert!(shift(&secrets[2]) > 0.083);
     let m = (12.0 / ALPHA as f64 + 1.0 / (2.0 * (ALPHA * ALPHA) as f64)).exp();
-    let rate_sd = ((1.0 / m) * (1.0 - 1.0 / m) / TRIALS as f64).sqrt();
-    let mut rates = vec![];
-    for (i, s) in secrets.iter().enumerate() {
-        // The same masks and coins for every secret.
-        let mut g = DiscreteGaussian::new(
-            LOG_SIGMA,
-            blake3::Hasher::new_keyed(&[61; 32]).finalize_xof(),
-        )
-        .unwrap();
-        let v = negacyclic(&c, s);
-        let length = shift(s) * sigma;
-        let mut y = vec![0; PM60_D];
-        let (mut accepted, mut centre, mut raw) = (0usize, 0.0, 0.0);
-        for _ in 0..TRIALS {
-            g.fill_fixed(&mut y);
-            let along: i128 = y
-                .iter()
-                .zip(&v)
-                .map(|(&y, &v)| i128::from(y + v) * i128::from(v))
-                .sum();
-            // <z, v> / (sigma |v|) is standard normal for a centred z.
-            let w = if length > 0.0 {
-                along as f64 / (sigma * length)
-            } else {
-                0.0
-            };
-            raw += w;
-            if accepts(exponent(&c, s, &y), g.neg_log_q100()) {
-                accepted += 1;
-                centre += w;
-            }
-        }
-        let rate = accepted as f64 / TRIALS as f64;
-        assert!(
-            (rate - 1.0 / m).abs() < 5.0 * rate_sd,
-            "secret {i}: rate {rate}"
-        );
-        rates.push(rate);
-        let tolerance = 5.0 / (accepted as f64).sqrt();
-        assert!((centre / accepted as f64).abs() < tolerance, "secret {i}");
-        // Without the test the response is centred at v: the statistic
-        // above would see it for the long secret.
-        let raw = raw / TRIALS as f64;
-        assert!((raw - shift(s)).abs() < 5.0 / (TRIALS as f64).sqrt());
-        if i == 2 {
-            assert!(raw > tolerance);
-        }
-    }
-    for pair in rates.windows(2) {
-        assert!((pair[0] - pair[1]).abs() < 5.0 * rate_sd * 2f64.sqrt());
+    let ramp: Vec<i64> = (0..PM60_D as i64).map(|i| i % 7 - 3).collect();
+    let long = secret(&c, &ramp, sigma / ALPHA as f64);
+    let length = (norm_sq(&shift_of(&c, &long)) as f64).sqrt();
+    let shift = length / sigma;
+    assert!(shift <= 1.0 / ALPHA as f64 && shift > 0.9999 / ALPHA as f64);
+
+    let f = filter(&c, &long, 1, CHUNKS, 1 << 13);
+    assert_eq!(f.trials, 1 << 19);
+    let n = f.accepted as f64;
+    let se = 1.0 / n.sqrt();
+    assert!(se < 1.64e-3 && shift / 2.0 > 8.4 * se, "se {se}");
+    let centre = f.kept as f64 / (n * sigma * length);
+    println!("accepted {n} of {}, centre {centre}, se {se}", f.trials);
+    assert!(centre.abs() < 3.0 * se, "centre {centre}, se {se}");
+    // The control: the same filter over every attempt is the response of
+    // a party that skips its test, and it finds the shift (20 standard
+    // errors of 1.38e-3 from zero).
+    let raw = f.all as f64 / (f.trials as f64 * sigma * length);
+    let raw_se = 1.0 / (f.trials as f64).sqrt();
+    println!("unrejected centre {raw}, shift {shift}, se {raw_se}");
+    assert!((raw - shift).abs() < 5.0 * raw_se, "raw {raw}");
+
+    // The bit is a coin of bias 1/M whatever the party holds: the largest
+    // admitted secret, and one of half that shift across two rings.
+    // Tolerance: five binomial standard deviations, 3.1e-3 at 2^19
+    // attempts and 8.8e-3 at 2^16.
+    let spike: Vec<i64> = (0..2 * PM60_D as i64)
+        .map(|i| i64::from(i % 64 == 5) * 9 - (i % 2))
+        .collect();
+    let half = secret(&c, &spike, sigma / (2 * ALPHA) as f64);
+    let half_shift = (norm_sq(&shift_of(&c, &half)) as f64).sqrt() / sigma;
+    assert!(half_shift <= 0.5 / ALPHA as f64 && half_shift > 0.4999 / ALPHA as f64);
+    assert!(norm_sq(&half) != norm_sq(&long));
+    let other = filter(&c, &half, 2, CHUNKS, 1 << 10);
+    for (i, f) in [&f, &other].into_iter().enumerate() {
+        let rate = f.accepted as f64 / f.trials as f64;
+        let tolerance = 5.0 * ((1.0 / m) * (1.0 - 1.0 / m) / f.trials as f64).sqrt();
+        println!("secret {i}: rate {rate} of {}, 1/M {}", f.trials, 1.0 / m);
+        assert!((rate - 1.0 / m).abs() < tolerance, "secret {i}: rate {rate}");
     }
 }
 
@@ -328,14 +403,24 @@ fn xor_shares(bits: &[bool], rng: &mut SplitMix) -> Three<Pair<Vec<u8>>> {
     array::from_fn(|p| [parts[p].clone(), parts[(p + 1) % 3].clone()])
 }
 
+// `c W` on every coordinate of the rings that hold `wires`, the last ring
+// padded with zeros as `Prover::new` pads it.
 fn shifts(c: &[i8; PM60_D], wires: &[bool]) -> Vec<i64> {
     wires
-        .chunks_exact(PM60_D)
-        .flat_map(|ring| negacyclic(c, &ring.iter().map(|&b| i64::from(b)).collect::<Vec<_>>()))
+        .chunks(PM60_D)
+        .flat_map(|ring| {
+            let mut w = [0; PM60_D];
+            for (dst, &b) in w.iter_mut().zip(ring) {
+                *dst = i64::from(b);
+            }
+            negacyclic(c, &w)
+        })
         .collect()
 }
 
-// The opened bit of the shared predicate, and its traffic.
+// The opened bit of the shared predicate, and its traffic, through the
+// two calls `opening` makes. One mask word per coordinate of every ring,
+// padding included.
 fn shared(
     c: &[i8; PM60_D],
     wires: &[bool],
@@ -343,7 +428,8 @@ fn shared(
     bits: usize,
     rng: &mut SplitMix,
 ) -> (bool, ChannelStats) {
-    let rings = wires.len() / PM60_D;
+    let rings = masks.len() / PM60_D;
+    assert!(masks.len() == rings * PM60_D && wires.len().div_ceil(PM60_D) == rings);
     let w = xor_shares(wires, rng);
     let expanded: Vec<bool> = masks
         .iter()
@@ -362,61 +448,126 @@ fn random_wires(n: usize, rng: &mut SplitMix) -> Vec<bool> {
     (0..n).map(|_| rng.next() & 1 == 1).collect()
 }
 
-#[test]
-fn data_predicate_circuit_is_the_inner_box_test() {
-    let mut rng = SplitMix::new(b"predicate circuit");
-    let alternating: [i8; PM60_D] = array::from_fn(|i| if i % 2 == 0 { 2 } else { -2 });
-    let lifts = [low_lift(2), low_lift(3), TWOS, alternating, [0; PM60_D]];
-    for (bits, cases) in [(11usize, 3usize), (DATA_BITS, 1)] {
-        let top = 1i64 << bits;
-        for c in &lifts[..if bits == 11 { 5 } else { 2 }] {
-            for rings in [1usize, 2, 65] {
-                // One multi-word case per lift is enough.
-                if rings == 65 && (bits != 11 || *c != lifts[0]) {
-                    continue;
-                }
-                let wires = random_wires(rings * PM60_D, &mut rng);
-                let v = shifts(c, &wires);
-                assert!(v.iter().all(|x| x.abs() <= BETA));
-                // Always inside: BETA - v <= u < 2^bits - BETA - v.
-                let base: Vec<u64> = (0..wires.len())
-                    .map(|_| (2 * BETA) as u64 + rng.next() % (top - 4 * BETA) as u64)
-                    .collect();
-                assert!(base.iter().zip(&v).all(|(&u, &v)| inner(u, v, bits)));
-                let (bit, traffic) = shared(c, &wires, &base, bits, &mut rng);
-                assert!(bit);
-                // Every AND gate is one bit per ring, per party.
-                let (plan, _) = predicate(c, bits);
-                assert!(traffic.bytes_per_party >= plan.and_gates() * rings / 8);
-                assert_eq!(traffic.broadcast_bytes_per_party, 0);
-                // Move one coordinate to each edge of the inner box.
-                for case in 0..cases {
-                    let at = match case {
-                        0 => 0,
-                        1 => wires.len() - 1,
-                        _ => rng.next() as usize % wires.len(),
-                    };
-                    let edges = [
-                        (BETA - v[at] - 1, false),
-                        (BETA - v[at], true),
-                        (top - BETA - v[at] - 1, true),
-                        (top - BETA - v[at], false),
-                        (0, v[at] == BETA),
-                        (top - 1, v[at] == -BETA),
-                    ];
-                    for (u, inside) in edges {
-                        if !(0..top).contains(&u) {
-                            continue;
-                        }
-                        let mut masks = base.clone();
-                        masks[at] = u as u64;
-                        assert_eq!(inner(u as u64, v[at], bits), inside);
-                        assert_eq!(shared(c, &wires, &masks, bits, &mut rng).0, inside);
-                    }
+const HALF: i64 = 1 << (DATA_BITS - 1);
+/// The least and the greatest response of the inner box.
+const LOW: i64 = -HALF + BETA;
+const HIGH: i64 = HALF - BETA - 1;
+
+// The mask words `u = y + 2^(DATA_BITS - 1)` that give the responses `z`.
+fn masks_for(z: &[i64], v: &[i64]) -> Vec<u64> {
+    z.iter()
+        .zip(v)
+        .map(|(z, v)| {
+            let u = z - v + HALF;
+            assert!((0..2 * HALF).contains(&u));
+            u as u64
+        })
+        .collect()
+}
+
+// Opens 1 with every response at an end of the inner box, and 0 once one
+// coordinate of `at` moves one step past either end while all the others
+// stay. Returns how many such single moves it opened.
+fn boundary(c: &[i8; PM60_D], wires: &[bool], at: &[usize], label: &[u8]) -> usize {
+    let mut rng = SplitMix::new(label);
+    let v = shifts(c, wires);
+    let n = v.len();
+    assert!(v.iter().all(|x| x.abs() <= BETA));
+    let open = |z: &[i64], rng: &mut SplitMix| {
+        shared(c, wires, &masks_for(z, &v), DATA_BITS, rng).0
+    };
+    assert!(open(&vec![LOW; n], &mut rng), "all at the low end");
+    assert!(open(&vec![HIGH; n], &mut rng), "all at the high end");
+    let base: Vec<i64> = (0..n)
+        .map(|i| match i % 3 {
+            0 => LOW,
+            1 => HIGH,
+            _ => LOW + (rng.next() % (HIGH - LOW) as u64) as i64,
+        })
+        .collect();
+    assert!(open(&base, &mut rng), "mixed ends");
+    let seed = rng.next();
+    at.par_iter()
+        .map(|&i| {
+            let mut rng = SplitMix(seed ^ i as u64);
+            // No mask reaches a response past the end that an extreme
+            // shift already touches.
+            let steps = [(LOW - 1, v[i] < BETA), (HIGH + 1, v[i] > -BETA)];
+            let mut opened = 0;
+            for (z, reachable) in steps {
+                if reachable {
+                    let mut moved = base.clone();
+                    moved[i] = z;
+                    assert!(!open(&moved, &mut rng), "coordinate {i} at {z}");
+                    opened += 1;
                 }
             }
-        }
+            opened
+        })
+        .sum()
+}
+
+#[test]
+fn data_predicate_opens_one_exactly_on_the_inner_box() {
+    let ones = vec![true; PM60_D];
+    // Wrapped products: (2 X^63 - X)(X^5 + X^63) = 1 - 2 X^4 - X^6 - 2 X^62.
+    let mut wrap = [0i8; PM60_D];
+    (wrap[1], wrap[63]) = (-1, 2);
+    let mut wires = vec![false; PM60_D];
+    (wires[5], wires[63]) = (true, true);
+    let v = shifts(&wrap, &wires);
+    assert_eq!((v[0], v[4], v[6], v[62]), (1, -2, -1, -2));
+    assert_eq!(v.iter().filter(|&&x| x != 0).count(), 4);
+    assert_eq!(boundary(&wrap, &wires, &[0, 4, 5, 6, 62], b"wrap"), 10);
+
+    // The extreme shifts: the low end is the mask word 0, the high end
+    // the mask word 2^DATA_BITS - 1.
+    let v = shifts(&TWOS, &ones);
+    assert_eq!((v[0], v[63]), (-124, BETA));
+    assert_eq!(masks_for(&[LOW], &v[63..])[0], 0);
+    assert_eq!(boundary(&TWOS, &ones, &[0, 63], b"twos"), 3);
+    let minus = [-2; PM60_D];
+    let v = shifts(&minus, &ones);
+    assert_eq!((v[0], v[63]), (124, -BETA));
+    assert_eq!(masks_for(&[HIGH], &v[63..])[0], (1 << DATA_BITS) - 1);
+    assert_eq!(boundary(&minus, &ones, &[0, 63], b"minus twos"), 3);
+    // No shift: the predicate on the mask alone.
+    assert_eq!(boundary(&[0; PM60_D], &ones, &[0, 63], b"zero"), 4);
+
+    // Lifts under the operator cut. Two rings, the second with 47 padding
+    // coordinates that hold no wire and still carry a mask and a wrapped
+    // shift: every coordinate of both.
+    let mut rng = SplitMix::new(b"predicate boundary");
+    for seed in [2, 3] {
+        let c = low_lift(seed);
+        let wires = random_wires(PM60_D + 17, &mut rng);
+        let v = shifts(&c, &wires);
+        assert!(v[PM60_D + 17..].iter().any(|&x| x > 0) && v.iter().any(|&x| x < 0));
+        let at: Vec<usize> = (0..2 * PM60_D).collect();
+        assert_eq!(boundary(&c, &wires, &at, &[b'p', seed]), 4 * PM60_D);
     }
+    // 66 rings, two words of the bit-sliced circuit: the first ring, both
+    // sides of the word boundary, and the last ring in its wires and in
+    // its padding.
+    let c = low_lift(2);
+    let wires = random_wires(65 * PM60_D + 17, &mut rng);
+    let at = [
+        0,
+        63 * PM60_D + 7,
+        64 * PM60_D + 9,
+        65 * PM60_D + 3,
+        65 * PM60_D + 40,
+        66 * PM60_D - 1,
+    ];
+    assert_eq!(boundary(&c, &wires, &at, b"two words"), 12);
+    // Every AND gate is one bit per ring and party, on private links.
+    let v = shifts(&c, &wires);
+    let masks = masks_for(&vec![0; v.len()], &v);
+    let (bit, traffic) = shared(&c, &wires, &masks, DATA_BITS, &mut rng);
+    let (plan, _) = predicate(&c, DATA_BITS);
+    assert!(bit);
+    assert!(traffic.bytes_per_party >= plan.and_gates() * 66 / 8);
+    assert_eq!(traffic.broadcast_bytes_per_party, 0);
 }
 
 // Two witnesses of two rings: weights 64 and 0 on the first, equal
@@ -506,158 +657,15 @@ fn data_rejection_is_exact_under_mask_translation() {
     assert_eq!((accepted, rejected), (48, 48));
 }
 
-// ------------------------------------------------ two-witness statistics
-
-#[derive(Clone, Copy, PartialEq)]
-enum Rule {
-    /// This protocol: a uniform box mask and the inner-box predicate.
-    Rejected,
-    /// The same mask with the predicate deleted.
-    Unrejected,
-    /// The response rule this module replaced: three independent uniform
-    /// 18-bit contributions, opened without any test.
-    Old,
-}
-
-struct Sample {
-    count: usize,
-    sums: Vec<i64>,
-    /// Coordinates opened outside the mask's own range.
-    outside: usize,
-    /// Coordinates in the top and bottom 2 BETA of the inner box.
-    band: usize,
-}
-
-fn sample(rule: Rule, v: &[i64], draws: usize, rng: &mut SplitMix) -> Sample {
-    let half = 1i64 << (DATA_BITS - 1);
-    let mut out = Sample {
-        count: 0,
-        sums: vec![0; v.len()],
-        outside: 0,
-        band: 0,
-    };
-    let mut z = vec![0i64; v.len()];
-    for _ in 0..draws {
-        let mut ok = true;
-        for (z, &v) in z.iter_mut().zip(v) {
-            let r = rng.next();
-            *z = match rule {
-                Rule::Old => {
-                    let part = |k: u32| ((r >> (18 * k)) & 0x3ffff) as i64 - (1 << 17);
-                    part(0) + part(1) + part(2) + v
-                }
-                _ => {
-                    let u = r >> (64 - DATA_BITS);
-                    ok &= rule == Rule::Unrejected || inner(u, v, DATA_BITS);
-                    u as i64 - half + v
-                }
-            };
-        }
-        if !ok {
-            continue;
-        }
-        out.count += 1;
-        for (i, &z) in z.iter().enumerate() {
-            out.sums[i] += z;
-            out.outside += usize::from(!(-half..half).contains(&z));
-            let edge = half - BETA;
-            out.band += usize::from(z >= edge - 2 * BETA || z < -edge + 2 * BETA);
-            if rule == Rule::Rejected {
-                assert!((-edge..edge).contains(&z));
-            }
-        }
-    }
-    out
-}
-
-/// The matched filter for a shift between the two witnesses, in standard
-/// deviations of its null law: sum_i d_i (mean_left z_i - mean_right z_i)
-/// over |d| sd sqrt(1/n_left + 1/n_right).
-fn separation(left: &Sample, right: &Sample, d: &[i64], sd: f64) -> f64 {
-    let mean = |s: &Sample, i: usize| s.sums[i] as f64 / s.count as f64;
-    let signal: f64 = (0..d.len())
-        .map(|i| d[i] as f64 * (mean(left, i) - mean(right, i)))
-        .sum();
-    let noise = (norm_sq(d) as f64).sqrt() * sd;
-    signal / (noise * (1.0 / left.count as f64 + 1.0 / right.count as f64).sqrt())
-}
-
-#[test]
-fn two_witness_statistics_separate_the_old_rule_and_not_this_one() {
-    const DRAWS: usize = 1 << 21;
-    const THRESHOLD: f64 = 4.0;
-    let c = TWOS;
-    let [left, right] = two_witnesses();
-    let (v, w) = (shifts(&c, &left), shifts(&c, &right));
-    let d: Vec<i64> = v.iter().zip(&w).map(|(a, b)| a - b).collect();
-    let length = (norm_sq(&d) as f64).sqrt();
-    let old_sd = (3.0 * ((1u64 << 36) as f64 - 1.0) / 12.0).sqrt();
-    let width = (1u64 << DATA_BITS) as f64;
-    let box_sd = (((width - (2 * BETA) as f64).powi(2) - 1.0) / 12.0).sqrt();
-    // What the filter must show on the old rule at this sample count.
-    let expected = length / old_sd * (DRAWS as f64 / 2.0).sqrt();
-    assert!(expected > THRESHOLD + 2.0, "expected {expected}");
-
-    let run = |rule: Rule, label: &[u8]| {
-        let mut rng = SplitMix::new(label);
-        [
-            sample(rule, &v, DRAWS, &mut rng),
-            sample(rule, &w, DRAWS, &mut rng),
-        ]
-    };
-    // (iii) The old rule: the filter finds the witness.
-    let [a, b] = run(Rule::Old, b"old rule");
-    let old = separation(&a, &b, &d, old_sd);
-    assert!(old > THRESHOLD, "old rule separation {old}");
-    assert!((old - expected).abs() < 4.0);
-
-    // (ii) This rule, same filter, same draws, same threshold.
-    let [a, b] = run(Rule::Rejected, b"this rule");
-    let new = separation(&a, &b, &d, box_sd);
-    assert!(new.abs() < THRESHOLD, "separation {new}");
-    // Acceptance does not depend on the witness: (1 - 2 BETA / 2^26)^128.
-    let rate = (1.0 - (2 * BETA) as f64 / width).powi(v.len() as i32);
-    let sd = (rate * (1.0 - rate) / DRAWS as f64).sqrt();
-    for s in [&a, &b] {
-        assert!((s.count as f64 / DRAWS as f64 - rate).abs() < 5.0 * sd);
-        assert_eq!(s.outside, 0);
-    }
-    // Edges: the outer bands of the inner box fill equally.
-    let band = 4.0 * BETA as f64 / (width - (2 * BETA) as f64) * (DRAWS * v.len()) as f64;
-    assert!(band > 2000.0);
-    assert!((a.band as f64 - b.band as f64).abs() < 5.0 * (2.0 * band).sqrt());
-    assert!((a.band as f64 - band).abs() < 5.0 * band.sqrt());
-
-    // Deleting the predicate moves the edges with the witness. On the
-    // first ring one witness has shift zero and stays inside the mask
-    // range; the other leaves it sum |v_i| / 2^26 times per draw.
-    assert!(w[..PM60_D].iter().all(|&x| x == 0));
-    let ring = |x: &[i64], label: &[u8]| {
-        sample(
-            Rule::Unrejected,
-            &x[..PM60_D],
-            DRAWS,
-            &mut SplitMix::new(label),
-        )
-        .outside
-    };
-    let leak: i64 = v[..PM60_D].iter().map(|x| x.abs()).sum();
-    let hits = leak as f64 / width * DRAWS as f64;
-    assert!(hits > 100.0);
-    let seen = ring(&v, b"no predicate") as f64;
-    assert!((seen - hits).abs() < 5.0 * hits.sqrt(), "{seen} {hits}");
-    assert_eq!(ring(&w, b"no predicate"), 0);
-}
-
 // ------------------------------------------------------------ end to end
 
 // One data ring per row and one equation between two hints: the all-zero
 // and the all-one assignments of the 62 hint bits are both witnesses.
-fn free_relation(ones: bool) -> Witness {
+fn free_relation(ones: bool, rows: usize) -> Witness {
     let mut t = crate::table("free", 62);
     crate::linear(&mut t, [(2, 1), (3, -1)]);
     let mut w = Witness::new("free", &[]);
-    w.table(t, 4, move |_, r| {
+    w.table(t, rows, move |_, r| {
         r.put(if ones { (1 << 31) - 1 } else { 0 }, 31);
         r.put(if ones { (1 << 31) - 1 } else { 0 }, 31);
     });
@@ -667,9 +675,10 @@ fn free_relation(ones: bool) -> Witness {
 struct Opened {
     data: Vec<i64>,
     short: Vec<i64>,
+    attempts: Attempts,
 }
 
-fn opened(vk: &VerifierKey, w: &Witness) -> Result<Opened> {
+fn opened(vk: &VerifierKey, w: &Witness, rows: usize) -> Result<Opened> {
     let receipt = prove_rep3(vk, &w.statement, share_hints(w)?)?;
     assert!(vk.verify_co_spliff(&w.statement, &receipt.proof));
     let p = SpliffProof::from_bytes_co_spliff(&receipt.proof).ok_or("receipt")?;
@@ -677,20 +686,154 @@ fn opened(vk: &VerifierKey, w: &Witness) -> Result<Opened> {
     assert_eq!(c, lift(&p.schnorr_digest));
     assert!(terminal::operator_bound(&c, OPERATOR));
     let (_, rice) = split_hint(rest, RANK).ok_or("hint")?;
-    let coords = w.srel.tables[0].num_wires as usize * 4;
+    let coords = w.srel.tables[0].num_wires as usize * rows;
     let width = coords.div_ceil(PM60_D) + bank_width(PROFILE, receipt.row_rounds, false);
     let z = rice_unpack(rice, width * PM60_D, K, 12 << K, u128::MAX).ok_or("response")?;
     let (data, short) = z.split_at(coords.next_multiple_of(PM60_D));
     Ok(Opened {
         data: data.to_vec(),
         short: short.to_vec(),
+        attempts: receipt.attempts,
     })
+}
+
+#[derive(Default, Clone, Copy, Debug)]
+struct Gates {
+    receipts: usize,
+    masks: usize,
+    local: usize,
+    accepts: [usize; 3],
+    data: usize,
+    opened: usize,
+    /// Opened data coordinates outside the inner box.
+    outside: usize,
+}
+
+impl Gates {
+    fn plus(mut self, o: Self) -> Self {
+        self.receipts += o.receipts;
+        self.masks += o.masks;
+        self.local += o.local;
+        for (a, b) in self.accepts.iter_mut().zip(o.accepts) {
+            *a += b;
+        }
+        self.data += o.data;
+        self.opened += o.opened;
+        self.outside += o.outside;
+        self
+    }
+}
+
+// What `opening` counted over `receipts` receipts of one witness of the
+// widest direct relation.
+fn gates(ones: bool, rows: usize, receipts: usize) -> std::result::Result<Gates, String> {
+    let w = free_relation(ones, rows);
+    let vk = VerifierKey::from_srel(w.srel.clone());
+    let mut g = Gates::default();
+    for _ in 0..receipts {
+        let o = opened(&vk, &w, rows).map_err(|e| e.to_string())?;
+        let a = o.attempts;
+        g = g.plus(Gates {
+            receipts: 1,
+            masks: a.masks,
+            local: a.local,
+            accepts: a.accepts,
+            data: a.data,
+            opened: a.opened,
+            outside: o.data.iter().filter(|z| !(LOW..=HIGH).contains(z)).count(),
+        });
+    }
+    Ok(g)
+}
+
+// Every attempt of `opening` passes three gates in turn, and each has a
+// rate that no witness moves:
+//   the operator cut on the lift, a function of the digest alone;
+//   three local bits, each a coin of bias 1/M = 0.716;
+//   the data bit, (1 - 2 BETA / 2^26)^13312 = 0.950 on 208 data rings.
+// 1024 receipts take about 3,150 masks, 2,930 lifts under the cut and
+// 1,080 data predicates, of which about 53 open 0. Tolerances are five
+// binomial standard deviations: 0.023 on the cut, 0.042 on a local bit,
+// 0.045 on the three together and 0.033 on the data bit. A gate that
+// always passes is off by 0.07, 0.28, 0.63 and 0.050.
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "1024 receipts of the widest direct relation: release only"
+)]
+fn rep3_gates_reject_at_their_expected_rates() {
+    const ROWS: usize = hop::MULTI / PM60_D;
+    const CHUNKS: usize = 64;
+    const PER: usize = 16;
+    const LIFTS: usize = 1 << 16;
+    let sd = |p: f64, n: usize| (p * (1.0 - p) / n as f64).sqrt();
+
+    // The cut, from the lifts of 2^16 digests the protocol never drew.
+    let under = (0..LIFTS as u32)
+        .into_par_iter()
+        .filter(|i| {
+            let digest = blake3::hash(&i.to_le_bytes());
+            terminal::profile_operator_bound(PROFILE, &lift(digest.as_bytes()))
+        })
+        .count();
+    let cut = under as f64 / LIFTS as f64;
+    assert!((cut - 0.93).abs() < 0.01, "operator cut passes {cut}");
+    let m = (12.0 / ALPHA as f64 + 1.0 / (2.0 * (ALPHA * ALPHA) as f64)).exp();
+    let coords = ROWS * PM60_D;
+    let inside = (1.0 - (2 * BETA) as f64 / (1u64 << DATA_BITS) as f64).powi(coords as i32);
+    assert!((1.0 / m - 0.716).abs() < 5e-4 && (inside - 0.9505).abs() < 5e-4);
+
+    let chunks: Vec<Gates> = (0..CHUNKS)
+        .into_par_iter()
+        .map(|chunk| gates(chunk % 2 == 1, ROWS, PER))
+        .collect::<std::result::Result<_, _>>()
+        .unwrap();
+    let by_witness: [Gates; 2] = array::from_fn(|ones| {
+        chunks
+            .iter()
+            .skip(ones)
+            .step_by(2)
+            .fold(Gates::default(), |a, &b| a.plus(b))
+    });
+    let all = by_witness[0].plus(by_witness[1]);
+    println!("cut {cut} 1/M {} data {inside}", 1.0 / m);
+    println!("zeros {:?}\nones {:?}", by_witness[0], by_witness[1]);
+    assert_eq!(all.receipts, CHUNKS * PER);
+
+    let near = |seen: usize, n: usize, p: f64, slack: f64, what: &str| {
+        let rate = seen as f64 / n as f64;
+        assert!(
+            (rate - p).abs() < 5.0 * sd(p, n) + slack,
+            "{what}: {seen} of {n} is {rate}, expected {p}"
+        );
+    };
+    near(all.local, all.masks, cut, 5.0 * sd(cut, LIFTS), "operator cut");
+    for p in 0..3 {
+        near(all.accepts[p], all.local, 1.0 / m, 0.0, "local bit");
+    }
+    near(all.data, all.local, m.powi(-3), 0.0, "three local bits");
+    near(all.opened, all.data, inside, 0.0, "data bit");
+    assert_eq!(all.outside, 0);
+    // An opened response ends the loop but for the tail events of the
+    // hint and the norm, which no receipt here should meet.
+    assert_eq!(all.opened, all.receipts);
+
+    // The same rates for both witnesses.
+    let [a, b] = by_witness;
+    let same = |x: (usize, usize), y: (usize, usize), p: f64, what: &str| {
+        let gap = x.0 as f64 / x.1 as f64 - y.0 as f64 / y.1 as f64;
+        let tolerance = 5.0 * (sd(p, x.1).powi(2) + sd(p, y.1).powi(2)).sqrt();
+        assert!(gap.abs() < tolerance, "{what}: {x:?} against {y:?}");
+    };
+    same((a.local, a.masks), (b.local, b.masks), cut, "operator cut");
+    same((a.data, a.local), (b.data, b.local), m.powi(-3), "local bits");
+    same((a.opened, a.data), (b.opened, b.data), inside, "data bit");
 }
 
 #[test]
 fn rep3_receipts_of_two_witnesses_open_the_same_boxes() -> Result<()> {
     const RECEIPTS: usize = 6;
-    let witnesses = [free_relation(false), free_relation(true)];
+    let witnesses = [free_relation(false, 4), free_relation(true, 4)];
     let vk = VerifierKey::from_srel(witnesses[0].srel.clone());
     assert_eq!(
         vk.vk_digest,
@@ -702,7 +845,7 @@ fn rep3_receipts_of_two_witnesses_open_the_same_boxes() -> Result<()> {
     for w in &witnesses {
         let (mut sum, mut n, mut squares, mut m) = (0.0, 0usize, 0.0, 0usize);
         for _ in 0..RECEIPTS {
-            let o = opened(&vk, w)?;
+            let o = opened(&vk, w, 4)?;
             assert_eq!(o.data.len(), 256);
             assert!(o.data.iter().all(|z| (-edge..edge).contains(z)));
             sum += o.data.iter().map(|&z| z as f64).sum::<f64>();

@@ -80,7 +80,8 @@ impl VerifierKey {
     /// Check a large folded opening relative to an independent backend
     /// replay. The ordinary verifier always rejects unpinned cascades.
     pub fn verify_folded(&self, statement: &[u8], bytes: &[u8], binding: &FoldBinding) -> bool {
-        binding.vk_digest == self.vk_digest
+        !self.srel.has_uniform_columns()
+            && binding.vk_digest == self.vk_digest
             && binding.tables.len() == self.srel.tables.len()
             && binding
                 .check(&self.terminal_key_slots, statement, bytes)

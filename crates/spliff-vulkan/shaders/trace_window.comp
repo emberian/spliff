@@ -83,4 +83,7 @@ void main() {
         memoryBarrierBuffer();
         barrier();
     }
+    for(uint i=lane;i<4096u;i+=32u) win[i]=0u;
+    memoryBarrierShared();
+    barrier();
 }

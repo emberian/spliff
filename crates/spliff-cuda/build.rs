@@ -6,6 +6,38 @@ use std::process::Command;
 #[path = "src/limits.rs"]
 mod limits;
 
+fn kernel_source_hash() -> u128 {
+    const PRIME: u128 = 0x0000000001000000000000000000013b;
+    let mut h: u128 = 0x6c62272e07bb014262b821756295c58d;
+    let mut feed = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= u128::from(b);
+            h = h.wrapping_mul(PRIME);
+        }
+    };
+    for path in [
+        "src/limits.rs",
+        "kernels/ampere.cu",
+        "kernels/compact.cuh",
+        "kernels/quotient.cuh",
+        "kernels/range.cuh",
+    ] {
+        feed(path.as_bytes());
+        feed(&[0]);
+        let raw = fs::read(path).unwrap_or_else(|e| panic!("read {path}: {e}"));
+        for &b in &raw {
+            if b != b'\r' {
+                feed(&[b]);
+            }
+        }
+        feed(&[0]);
+    }
+    feed(&(spliff_core::B4_RANK as u64).to_le_bytes());
+    feed(&(limits::MAX_WIDTH as u64).to_le_bytes());
+    feed(&(limits::KEY_BITS as u64).to_le_bytes());
+    h
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=src/limits.rs");
     println!("cargo:rerun-if-changed=kernels/ampere.cu");
@@ -15,6 +47,8 @@ fn main() {
     println!("cargo:rerun-if-env-changed=NVCC");
     println!("cargo:rerun-if-env-changed=PATH");
     println!("cargo:rerun-if-env-changed=SPLIFF_CUDA_PTX");
+    let abi_symbol = format!("spliff_ptx_abi_{:032x}", kernel_source_hash());
+    println!("cargo:rustc-env=SPLIFF_PTX_ABI_SYMBOL={abi_symbol}");
     let output = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("ampere.ptx");
     let ptx = if let Some(path) = env::var_os("SPLIFF_CUDA_PTX") {
         println!("cargo:rerun-if-changed={}", path.to_string_lossy());
@@ -25,6 +59,7 @@ fn main() {
             .arg(format!("-DB4_RANK={}", spliff_core::B4_RANK))
             .arg(format!("-DSPLIFF_MAX_WIDTH={}", limits::MAX_WIDTH))
             .arg(format!("-DSPLIFF_KEY_BITS={}", limits::KEY_BITS))
+            .arg(format!("-DSPLIFF_PTX_ABI_SYMBOL={abi_symbol}"))
             .args(["--ptx", "-O3", "-arch=sm_86", "kernels/ampere.cu", "-o"])
             .arg(&output)
             .status()

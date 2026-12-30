@@ -118,7 +118,16 @@ fn single_column_binds_matrix_public_bits_and_all_root_rows() {
         };
         let rows = Rows(n);
         let streams: Vec<&dyn TableInputStream> = vec![&rows; count];
-        let stmt = vec![0xaa; (n as usize / 8) * count];
+        let mut stmt = vec![0xaa; (n as usize / 8) * count];
+        if count > 1 {
+            stmt.extend_from_slice(b"SPLIFF-APP\x01");
+            stmt.extend_from_slice(&(s.name.len() as u32).to_le_bytes());
+            stmt.extend_from_slice(s.name.as_bytes());
+            stmt.extend_from_slice(&0u64.to_le_bytes());
+            for _ in 0..count {
+                stmt.extend_from_slice(&n.to_le_bytes());
+            }
+        }
         let mut p = check(&s, &stmt, &streams);
         assert_eq!(p.columns, 1);
         let vk = VerifierKey::from_srel(s.clone());

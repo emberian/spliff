@@ -302,6 +302,38 @@ fn hash<'a>(f: &'a Field<'a>, xmd: &sha::Xmd, sha_table: u16, msg: Port) -> Resu
 
 // Fp2[w]/(w^6 - (1+u)). Even coefficients form the low Fp6,
 // odd coefficients the high Fp6 in the quadratic tower.
+fn fp4_sq<'a>(x0: E<'a>, x1: E<'a>) -> (E<'a>, E<'a>) {
+    let s0 = x0.sq();
+    let s1 = x1.sq();
+    (s0 + s1.xi(), (x0 + x1).sq() - s0 - s1)
+}
+fn fp6_add<'a>(a: [E<'a>; 3], b: [E<'a>; 3]) -> [E<'a>; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+fn fp6_sub<'a>(a: [E<'a>; 3], b: [E<'a>; 3]) -> [E<'a>; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+fn fp6_mul_v<'a>(a: [E<'a>; 3]) -> [E<'a>; 3] {
+    [a[2].xi(), a[0], a[1]]
+}
+fn fp6_mul<'a>(x: [E<'a>; 3], y: [E<'a>; 3]) -> [E<'a>; 3] {
+    let v0 = x[0] * y[0];
+    let v1 = x[1] * y[1];
+    let v2 = x[2] * y[2];
+    let c0 = v0 + ((x[1] + x[2]) * (y[1] + y[2]) - v1 - v2).xi();
+    let c1 = (x[0] + x[1]) * (y[0] + y[1]) - v0 - v1 + v2.xi();
+    let c2 = (x[0] + x[2]) * (y[0] + y[2]) - v0 - v2 + v1;
+    [c0, c1, c2]
+}
+fn fp6_mul_01<'a>(x: [E<'a>; 3], d0: E<'a>, d1: E<'a>) -> [E<'a>; 3] {
+    let v0 = x[0] * d0;
+    let v1 = x[1] * d1;
+    let c0 = v0 + (x[2] * d1).xi();
+    let c1 = (x[0] + x[1]) * (d0 + d1) - v0 - v1;
+    let c2 = x[2] * d0 + v1;
+    [c0, c1, c2]
+}
+
 #[derive(Clone, Copy)]
 struct T<'a>([E<'a>; 6]);
 impl<'a> T<'a> {
@@ -309,6 +341,15 @@ impl<'a> T<'a> {
         let mut out = [E::zero(f); 6];
         out[0] = E::one(f);
         Self(out)
+    }
+    fn split(self) -> ([E<'a>; 3], [E<'a>; 3]) {
+        (
+            [self.0[0], self.0[2], self.0[4]],
+            [self.0[1], self.0[3], self.0[5]],
+        )
+    }
+    fn combine(c0: [E<'a>; 3], c1: [E<'a>; 3]) -> Self {
+        Self([c0[0], c1[0], c0[1], c1[1], c0[2], c1[2]])
     }
     fn eq(self, b: Self) {
         for (x, y) in self.0.into_iter().zip(b.0) {
@@ -336,37 +377,38 @@ impl<'a> T<'a> {
         (v * self).eq(Self::one(f));
         v
     }
-    fn product(self, b: Self, square: bool, line: bool) -> Self {
-        let mut out = [E::zero(self.0[0].0.f); 6];
-        for i in 0..6 {
-            for j in 0..6 {
-                if (square && j < i) || (line && !matches!(j, 0 | 2 | 3)) {
-                    continue;
-                }
-                let mut v = if square && i == j {
-                    self.0[i].sq()
-                } else {
-                    self.0[i] * b.0[j]
-                };
-                if square && i != j {
-                    v = v.twice();
-                }
-                if i + j >= 6 {
-                    v = v.xi();
-                }
-                out[(i + j) % 6] = out[(i + j) % 6] + v;
-            }
-        }
-        Self(out)
-    }
     fn sq(self) -> Self {
-        self.product(self, true, false)
+        let (a0, a1) = self.split();
+        let ab = fp6_mul(a0, a1);
+        let c0 = fp6_sub(
+            fp6_sub(fp6_mul(fp6_add(a0, a1), fp6_add(a0, fp6_mul_v(a1))), ab),
+            fp6_mul_v(ab),
+        );
+        let c1 = [ab[0].twice(), ab[1].twice(), ab[2].twice()];
+        Self::combine(c0, c1)
     }
-    // Only called after the easy exponent, on the unitary subgroup.
+    // Granger-Scott squaring in the cyclotomic subgroup over
+    // Fp4 = Fp2[y]/(y^2 - xi), Fp12 = Fp4[w]/(w^3 - y) with y = w^3.
+    fn cyclotomic_sq(self) -> Self {
+        let [t0, t1, t2, t3, t4, t5] = self.0;
+        let (a0, a1) = fp4_sq(t0, t3);
+        let (b0, b1) = fp4_sq(t1, t4);
+        let (c0, c1) = fp4_sq(t2, t5);
+        let yc0 = c1.xi();
+        Self([
+            (a0 - t0).twice() + a0,
+            (yc0 + t1).twice() + yc0,
+            (b0 - t2).twice() + b0,
+            (a1 + t3).twice() + a1,
+            (c0 - t4).twice() + c0,
+            (b1 + t5).twice() + b1,
+        ])
+    }
+    // Only called after the easy exponent, on the cyclotomic subgroup.
     fn exp_x(self) -> Self {
         let mut a = self;
         for i in (0..63).rev() {
-            a = a.sq();
+            a = a.cyclotomic_sq();
             if ABS_X >> i & 1 != 0 {
                 a = a * self;
             }
@@ -383,29 +425,39 @@ impl<'a> T<'a> {
         let b = a.exp_x() * a.conj();
         let c = b.frob() * b.exp_x();
         let d = c.exp_x().exp_x() * c.frob().frob() * c.conj();
-        (r * r.sq() * d).eq(Self::one(self.0[0].0.f));
+        (r * r.cyclotomic_sq() * d).eq(Self::one(self.0[0].0.f));
     }
     fn line(self, p: G1<'a>, r: &mut G2<'a>, q: Option<G2<'a>>) -> Self {
         let (next, slope) = r.step(q);
-        let z = E::zero(p.0.f);
         // M-twist line at P. Denominators in Fp2 disappear in
         // the easy exponent. The nonzero slope divisors were proved.
-        let ell = Self([
-            slope * r.0 - r.1,
-            z,
-            (-slope).scale(p.0),
-            E(p.1, p.0.f.k(0)),
-            z,
-            z,
-        ]);
+        let d0 = slope * r.0 - r.1;
+        let d1 = (-slope).scale(p.0);
         *r = next;
-        self.product(ell, false, true)
+        let (a0, a1) = self.split();
+        let m0 = fp6_mul_01(a0, d0, d1);
+        let m1 = [
+            a1[2].scale(p.1).xi(),
+            a1[0].scale(p.1),
+            a1[1].scale(p.1),
+        ];
+        let m2 = fp6_mul_01(fp6_add(a0, a1), d0, E(d1.0 + p.1, d1.1));
+        let c0 = fp6_add(m0, fp6_mul_v(m1));
+        let c1 = fp6_sub(fp6_sub(m2, m0), m1);
+        Self::combine(c0, c1)
     }
 }
 impl Mul for T<'_> {
     type Output = Self;
     fn mul(self, b: Self) -> Self {
-        self.product(b, false, false)
+        let (a0, a1) = self.split();
+        let (b0, b1) = b.split();
+        let m0 = fp6_mul(a0, b0);
+        let m1 = fp6_mul(a1, b1);
+        let m2 = fp6_mul(fp6_add(a0, a1), fp6_add(b0, b1));
+        let c0 = fp6_add(m0, fp6_mul_v(m1));
+        let c1 = fp6_sub(fp6_sub(m2, m0), m1);
+        Self::combine(c0, c1)
     }
 }
 

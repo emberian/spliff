@@ -119,30 +119,73 @@ impl System {
 /// binds it through the statement digest. Its semantics require public
 /// row ties or a separate application check against trusted inputs.
 ///
-/// Check the relation name and active row counts in an optional `SPLIFF-APP\x01` trailer.
+/// Verify dense public bit framing and any trailer following `ceil(public_bits / 8)`.
+///
+/// Rejects:
+/// - trailer-less statements when more than one table carries public ties,
+/// - non-zero unused high bits in the final partial public byte (except for a
+///   single-table, single-row, single-public-bit leaf carrying a caller-bound
+///   7-bit context tag in the same byte),
+/// - any non-empty tail on `public_bits > 0` that is neither a valid `SPLIFF-APP\x01`
+///   trailer whose final `active_rows.len() * 8` bytes match `active_rows` nor a 64-byte
+///   `SPLIFF-PREFIX\x01` linked split-chain digest trailer,
+/// - any malformed `SPLIFF-APP*` header on `public_bits == 0`.
+///
+/// This prevents prefix-truncation forgeries where a malicious prover reports fewer rows
+/// so the real `SPLIFF-APP\x01` trailer shifts behind unproved public rows.
 pub fn check_app_statement(
     s: &SrelBundle,
     active_rows: &[usize],
     public_bits: usize,
     stmt: &[u8],
 ) -> Option<()> {
-    let tail = stmt.get(public_bits.div_ceil(8)..)?;
-    if let Some(app) = tail.strip_prefix(b"SPLIFF-APP\x01") {
-        let name = s.name.as_bytes();
-        if u32::from_le_bytes(app.get(..4)?.try_into().ok()?) as usize != name.len() {
+    let pub_bytes = public_bits.div_ceil(8);
+    let tail = stmt.get(pub_bytes..)?;
+    if tail.is_empty() {
+        if public_bits > 0 && s.tables.iter().filter(|t| t.public_ties > 0).count() > 1 {
             return None;
         }
-        let app = app[4..].strip_prefix(name)?;
-        let len = usize::try_from(u64::from_le_bytes(app.get(..8)?.try_into().ok()?)).ok()?;
-        let counts = app.get(8..)?.get(len..)?;
-        if counts.len() != active_rows.len() * 8
-            || counts
-                .chunks_exact(8)
-                .zip(active_rows)
-                .any(|(b, &x)| b != (x as u64).to_le_bytes())
+        let single_bit_context = pub_bytes == 1
+            && public_bits == 1
+            && s.tables.len() == 1
+            && active_rows == [1];
+        if !single_bit_context
+            && public_bits % 8 != 0
+            && (stmt[pub_bytes - 1] >> (public_bits % 8)) != 0
         {
             return None;
         }
+        return Some(());
+    }
+    if public_bits % 8 != 0 && (stmt[pub_bytes - 1] >> (public_bits % 8)) != 0 {
+        return None;
+    }
+    if public_bits == 0 {
+        if s.tables.iter().any(|t| t.public_ties > 0) {
+            return None;
+        }
+        if !tail.starts_with(b"SPLIFF-APP") {
+            return Some(());
+        }
+    }
+    if let Some(prefix) = tail.strip_prefix(b"SPLIFF-PREFIX\x01") {
+        return (prefix.len() == 64 && public_bits == 512 && s.has_link_protocol()).then_some(());
+    }
+    let app = tail.strip_prefix(b"SPLIFF-APP\x01")?;
+    let name = s.name.as_bytes();
+    if u32::from_le_bytes(app.get(..4)?.try_into().ok()?) as usize != name.len() {
+        return None;
+    }
+    let app = app[4..].strip_prefix(name)?;
+    let len = usize::try_from(u64::from_le_bytes(app.get(..8)?.try_into().ok()?)).ok()?;
+    let counts = app.get(8..)?.get(len..)?;
+    if counts.len() != active_rows.len() * 8
+        || counts
+            .chunks_exact(8)
+            .zip(active_rows)
+            .any(|(b, &x)| b != (x as u64).to_le_bytes())
+    {
+        return None;
     }
     Some(())
 }
@@ -175,7 +218,7 @@ pub(crate) fn compile_inner<const WITH_LINKS: bool>(
     statement: &[u8],
     packed: bool,
 ) -> Option<(System, Option<Layout>)> {
-    if s.tables.is_empty() || s.tables.len() != tables.len() {
+    if s.tables.is_empty() || s.tables.len() != tables.len() || s.has_uniform_columns() {
         return None;
     }
     let links = if crate::links::required(s) {
@@ -371,7 +414,10 @@ impl RelationKey {
         statement: &'a [u8],
         packed: bool,
     ) -> Option<(usize, usize, impl Iterator<Item = Row<'a>> + 'a)> {
-        if tables.is_empty() || self.tables.len() != tables.len() {
+        if tables.is_empty()
+            || self.tables.len() != tables.len()
+            || self.bundle.has_uniform_columns()
+        {
             return None;
         }
         let plan = self
@@ -421,5 +467,109 @@ impl RelationKey {
             })
         });
         Some((coords, count, rows))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::string::String;
+    use spliff_core::{HotwireLinkSpec, TableSpec};
+
+    fn dummy_bundle(name: &str, linked: bool) -> SrelBundle {
+        SrelBundle {
+            name: String::from(name),
+            tables: alloc::vec![TableSpec {
+                name: String::from("t"),
+                num_wires: 1026,
+                public_ties: 1024,
+                num_hints: 0,
+                onehot_chunks: Vec::new(),
+                constraints: Vec::new(),
+                forward_schedule: Vec::new(),
+            }],
+            shout_roms: Vec::new(),
+            twist_memories: Vec::new(),
+            hotwire: linked.then(|| HotwireLinkSpec {
+                regions: alloc::vec![(0, Vec::new(), Vec::new(), Vec::new())],
+                virtual_reads: Vec::new(),
+                bindings: Vec::new(),
+            }),
+        }
+    }
+
+    #[test]
+    fn check_app_statement_rejects_prefix_truncation_and_bad_tails() {
+        let s = dummy_bundle("shielded-transfer", false);
+        let name = s.name.as_bytes();
+        // 2-row statement: row0 (128 B) || row1 (128 B) || SPLIFF-APP\x01 || name || data || 2u64
+        let mut stmt2 = alloc::vec![0x11u8; 128];
+        let mut row1 = alloc::vec![0x22u8; 128];
+        // Even if attacker embeds a synthetic SPLIFF-APP\x01 inside row1, the true final count is 2!
+        let mut fake = b"SPLIFF-APP\x01".to_vec();
+        fake.extend((name.len() as u32).to_le_bytes());
+        fake.extend(name);
+        // Set fake data_len so counts lands at the end of stmt2 (which holds 2u64, not 1u64).
+        let real_trailer_len = 11 + 4 + name.len() + 8 + 8;
+        let fake_data_len = (128 - fake.len() - 8) + real_trailer_len - 8;
+        fake.extend((fake_data_len as u64).to_le_bytes());
+        row1[..fake.len()].copy_from_slice(&fake);
+        stmt2.extend(&row1);
+        stmt2.extend(b"SPLIFF-APP\x01");
+        stmt2.extend((name.len() as u32).to_le_bytes());
+        stmt2.extend(name);
+        stmt2.extend(0u64.to_le_bytes());
+        stmt2.extend(2u64.to_le_bytes());
+
+        // Honest 2-row count passes.
+        assert!(check_app_statement(&s, &[2], 2048, &stmt2).is_some());
+        // Prefix-truncation forgery claiming 1 row MUST fail (both with normal row1 and fake header!).
+        assert!(check_app_statement(&s, &[1], 1024, &stmt2).is_none());
+        let mut stmt2_plain = alloc::vec![0x11u8; 256];
+        stmt2_plain.extend(b"SPLIFF-APP\x01");
+        stmt2_plain.extend((name.len() as u32).to_le_bytes());
+        stmt2_plain.extend(name);
+        stmt2_plain.extend(0u64.to_le_bytes());
+        stmt2_plain.extend(2u64.to_le_bytes());
+        assert!(check_app_statement(&s, &[1], 1024, &stmt2_plain).is_none());
+
+        // Multi-byte raw public bits: exact length passes, trailing garbage or high bits fail.
+        assert!(check_app_statement(&s, &[1], 10, &[0xff, 0x03]).is_some());
+        assert!(check_app_statement(&s, &[1], 10, &[0xff, 0x07]).is_none());
+        assert!(check_app_statement(&s, &[1], 8, &[0xff, 0x00]).is_none());
+        // Single-byte trailered statement still rejects non-zero unused high bits.
+        let mut bad_hi_app = alloc::vec![0x03u8];
+        bad_hi_app.extend(b"SPLIFF-APP\x01");
+        bad_hi_app.extend((name.len() as u32).to_le_bytes());
+        bad_hi_app.extend(name);
+        bad_hi_app.extend(0u64.to_le_bytes());
+        bad_hi_app.extend(1u64.to_le_bytes());
+        assert!(check_app_statement(&s, &[1], 1, &bad_hi_app).is_none());
+        bad_hi_app[0] = 0x01;
+        assert!(check_app_statement(&s, &[1], 1, &bad_hi_app).is_some());
+
+        // Valid SPLIFF-PREFIX\x01 (64B) on 512-bit linked split circuit passes; wrong length/unlinked fails.
+        let linked = dummy_bundle("split", true);
+        let mut split_stmt = alloc::vec![0xaa; 64];
+        split_stmt.extend(b"SPLIFF-PREFIX\x01");
+        split_stmt.extend([0x55u8; 64]);
+        assert!(check_app_statement(&linked, &[1], 512, &split_stmt).is_some());
+        assert!(check_app_statement(&s, &[1], 512, &split_stmt).is_none());
+        split_stmt.push(0);
+        assert!(check_app_statement(&linked, &[1], 512, &split_stmt).is_none());
+
+        // Zero-public-wire tables accept opaque non-SPLIFF-APP labels, while still enforcing
+        // SPLIFF-APP\x01 counts at byte 0 and rejecting malformed SPLIFF-APP headers.
+        let mut no_pub = dummy_bundle("opaque", false);
+        no_pub.tables[0].public_ties = 0;
+        assert!(check_app_statement(&no_pub, &[5], 0, b"public").is_some());
+        assert!(check_app_statement(&no_pub, &[5], 0, b"SPLIFF-APP\x02bad").is_none());
+        let mut app0 = b"SPLIFF-APP\x01".to_vec();
+        app0.extend((6u32).to_le_bytes());
+        app0.extend(b"opaque");
+        app0.extend(0u64.to_le_bytes());
+        app0.extend(5u64.to_le_bytes());
+        assert!(check_app_statement(&no_pub, &[5], 0, &app0).is_some());
+        assert!(check_app_statement(&no_pub, &[4], 0, &app0).is_none());
     }
 }

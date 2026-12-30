@@ -242,27 +242,6 @@ fn ampere_parity() {
             eprintln!("n={n} width={width} {mode:?} {:?}", engine.last_times());
         }
     }
-    let pairs: Vec<[i8; 8]> = (0..513)
-        .map(|i| std::array::from_fn(|j| (i * 703 + j * 39) as i8))
-        .collect();
-    let weights: Vec<_> = (0..513)
-        .map(|i| Slot8(std::array::from_fn(|j| P60 - 1 - (j + i * 71) as u64)))
-        .collect();
-    let result = engine.slot8_smallval_sumcheck(&pairs, &weights).unwrap();
-    let interp = |p: &[i8], x: i128, y: i128| {
-        let a = (1 - x) * p[0] as i128 + x * p[1] as i128;
-        let b = (1 - x) * p[2] as i128 + x * p[3] as i128;
-        (1 - y) * a + y * b
-    };
-    for (j, &v) in result.iter().enumerate() {
-        let (x, y) = ((j % 3) as i128, (j / 3) as i128);
-        let mut want = Slot8::ZERO;
-        for (p, w) in pairs.iter().zip(&weights) {
-            let prod = interp(p, x, y) * interp(&p[4..], x, y);
-            want = want.add(w.mul(Slot8::from_scalar(signed60(prod))));
-        }
-        assert_eq!(v, want);
-    }
 }
 
 #[test]
@@ -723,6 +702,13 @@ fn resident_parity() {
             statement[offset / 8] |= (v as u8) << (offset % 8);
             offset += 1;
         }
+    }
+    statement.extend_from_slice(b"SPLIFF-APP\x01");
+    statement.extend_from_slice(&(s.name.len() as u32).to_le_bytes());
+    statement.extend_from_slice(s.name.as_bytes());
+    statement.extend_from_slice(&0u64.to_le_bytes());
+    for stream in streams {
+        statement.extend_from_slice(&stream.total_rows().to_le_bytes());
     }
     let engine = CudaAmpereEngine::try_new().unwrap();
     let vk = VerifierKey::from_srel(s);

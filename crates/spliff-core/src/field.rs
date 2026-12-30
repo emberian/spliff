@@ -49,10 +49,6 @@ pub struct Slot8(pub [u64; 8]);
 #[repr(C, align(32))]
 pub struct E4(pub [u64; 4]);
 
-/// Pair of 31-bit residues `(mod B4_P1, mod B4_P2)`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub struct B4Pair(pub u32, pub u32);
-
 /// Stage-1 ring element over `Z_{p1}[X]/(X^256+1) × Z_{p2}[X]/(X^256+1)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct B4Ring {

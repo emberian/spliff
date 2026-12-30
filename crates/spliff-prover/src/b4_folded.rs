@@ -35,6 +35,7 @@ pub fn prove_b4_standalone_with_engine(
         profile,
         false,
         true,
+        None,
     )
 }
 
@@ -674,7 +675,11 @@ pub(crate) fn lookup(
         Err(e) => return Err(e),
     };
     if std::env::var_os("SPLIFF_FOLDED_TIMINGS").is_some() {
-        eprintln!("folded range_device={} digits={}", device.is_some(), data.len());
+        eprintln!(
+            "folded range_device={} digits={}",
+            device.is_some(),
+            data.len()
+        );
     }
     let mut levels = if device.is_some() {
         Vec::new()

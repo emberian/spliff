@@ -17,6 +17,30 @@ pub use public::{verify_components, Components, Receipt};
 mod trees;
 use trees::Trees;
 
+const ROUTED_LEGACY_NAME: &str = "qwen4-35b-a3b/routed-projections";
+const MOE_LEGACY_NAME: &str = "qwen4-35b-a3b/moe-projections";
+const ROUTED_SALTED_NAME: &str = "qwen4-35b-a3b/routed-projections/v2";
+const MOE_SALTED_NAME: &str = "qwen4-35b-a3b/moe-projections/v2";
+
+fn fresh_salt() -> Result<[u8; 32]> {
+    let mut salt = [0u8; 32];
+    getrandom::fill(&mut salt).map_err(|_| "endpoint blinding entropy")?;
+    Ok(salt)
+}
+
+fn is_legacy_statement(stmt: &[u8], digests: usize, legacy_name: &str) -> bool {
+    let Some(rest) = stmt
+        .get(digests * 32..)
+        .and_then(|trailer| trailer.strip_prefix(b"SPLIFF-APP\x01"))
+    else {
+        return false;
+    };
+    let len_bytes = (legacy_name.len() as u32).to_le_bytes();
+    rest.len() >= 4 + legacy_name.len()
+        && rest[..4] == len_bytes
+        && &rest[4..4 + legacy_name.len()] == legacy_name.as_bytes()
+}
+
 fn capture(root: &Path, g: &layout::Geometry) -> Result<File> {
     let mut f = File::open(root.join("trace/projections"))?;
     if f.metadata()?.len() != g.projection_bytes {
@@ -144,17 +168,25 @@ impl Projections {
                         return Err("captured product disagrees with checkpoint".into());
                     }
                 }
-                dots.push(Mat { weights, x, y });
+                dots.push(Mat {
+                    weights,
+                    x,
+                    y,
+                    x_salt: fresh_salt()?,
+                    y_salt: fresh_salt()?,
+                });
             }
             records.push(record);
         }
         let dense = Dense::load(self, Some((root, &mut f, &catalog)))?;
-        self.build(route, records, dots, dense)
+        self.build(route, records, dots, dense, true)
     }
 
-    /// Reconstruct the key and statement from public parameters alone.
-    /// Expected BLAKE3 digests are the probability row, then input
-    /// and i32 LE product per matrix, in rank order with gate/up first.
+    /// Reconstruct the key and statement from public parameters alone for
+    /// salted endpoint commitments (`blake3(salt || payload)` with a private
+    /// 32-byte witness salt per matrix input and output).
+    /// Expected BLAKE3 digests are the probability row, then salted input
+    /// and i32 LE product commitments per matrix, in rank order with gate/up first.
     /// Down uses signed bytes. All other scopes hash Q4ROWS01 offset bytes.
     /// Moe appends the router, shared gate/up/down and scalar gate pairs.
     pub fn verifier(
@@ -162,6 +194,27 @@ impl Projections {
         model: &[u8],
         request: &[u8],
         digests: &[[u8; 32]],
+    ) -> Result<(VerifierKey, Vec<u8>)> {
+        self.verifier_with_mode(model, request, digests, true)
+    }
+
+    /// Reconstruct the key and statement for archived v1 statements whose
+    /// matrix endpoint digests hash the raw endpoint bytes without a salt.
+    pub fn verifier_unsalted(
+        self,
+        model: &[u8],
+        request: &[u8],
+        digests: &[[u8; 32]],
+    ) -> Result<(VerifierKey, Vec<u8>)> {
+        self.verifier_with_mode(model, request, digests, false)
+    }
+
+    fn verifier_with_mode(
+        self,
+        model: &[u8],
+        request: &[u8],
+        digests: &[[u8; 32]],
+        salted: bool,
     ) -> Result<(VerifierKey, Vec<u8>)> {
         let ranks = self.ranks()?;
         if model != router::KEY
@@ -176,7 +229,7 @@ impl Projections {
         {
             return Err("unexpected checkpoint, request or digest count".into());
         }
-        // Only dimensions determine the tree topology and copy addresses.
+        // Only dimensions (and salt prefix length) determine tree topology and copy addresses.
         let mut dots = Vec::new();
         for _ in ranks.clone() {
             for which in self.matrices() {
@@ -185,6 +238,8 @@ impl Projections {
                     weights: vec![0; width * channels / 2],
                     x: vec![128; width],
                     y: vec![0; channels * 4],
+                    x_salt: [0; 32],
+                    y_salt: [0; 32],
                 });
             }
         }
@@ -196,6 +251,7 @@ impl Projections {
             vec![[[0; 64]; 4]; ranks.len()],
             dots,
             Dense::load(self, None)?,
+            salted,
         )?;
         shape.statement[..32 * digests.len()].copy_from_slice(digests.as_flattened());
         Ok((VerifierKey::from_srel(shape.srel), shape.statement))
@@ -207,6 +263,7 @@ impl Projections {
         records: Vec<[[u8; 64]; 4]>,
         dots: Vec<Mat>,
         dense: Option<Dense>,
+        salted: bool,
     ) -> Result<Witness> {
         const DOT: u16 = 1;
         const RANK: u16 = 2;
@@ -220,10 +277,11 @@ impl Projections {
             ranks.end as u8,
             self.matrices().start as u8,
         ]);
-        let name = if dense.is_some() {
-            "qwen4-35b-a3b/moe-projections"
-        } else {
-            "qwen4-35b-a3b/routed-projections"
+        let name = match (dense.is_some(), salted) {
+            (true, true) => MOE_SALTED_NAME,
+            (true, false) => MOE_LEGACY_NAME,
+            (false, true) => ROUTED_SALTED_NAME,
+            (false, false) => ROUTED_LEGACY_NAME,
         };
         let mut w = Witness::new(name, &public);
         let mut trees = Trees::default();
@@ -276,11 +334,11 @@ impl Projections {
                 let matrix = trees.hash(&mat.weights);
                 leaf.bind(&mut trees.links, at.0 + at.1.len() + 1, matrix.root, 32);
                 mat.bind(
-                    &mut trees, matrix, &mut roots, public_id, &mut ends, DOT, direct,
+                    &mut trees, matrix, &mut roots, public_id, &mut ends, DOT, direct, salted,
                 );
             }
         }
-        let dense_rows = dense.map(|data| data.bind(&mut trees, &mut roots, public_id));
+        let dense_rows = dense.map(|data| data.bind(&mut trees, &mut roots, public_id, salted));
         trees.install(&mut w)?;
         let n = *ends.last().unwrap();
         let spec = if direct {
@@ -311,9 +369,12 @@ struct Mat {
     weights: Vec<u8>,
     x: Vec<u8>,
     y: Vec<u8>,
+    x_salt: [u8; 32],
+    y_salt: [u8; 32],
 }
 
 impl Mat {
+    #[allow(clippy::too_many_arguments)]
     fn bind(
         &self,
         trees: &mut Trees,
@@ -323,6 +384,7 @@ impl Mat {
         ends: &mut Vec<usize>,
         table: u16,
         direct: bool,
+        salted: bool,
     ) {
         let bits = if table == dense::TABLE { 8 } else { 4 };
         let end = products::end(bits);
@@ -332,9 +394,18 @@ impl Mat {
             .iter()
             .map(|b| if direct { b ^ 128 } else { *b })
             .collect();
-        let x = trees.hash(&input);
-        let y = trees.hash(&self.y);
-        for (span, data) in [(&x, &input), (&y, &self.y)] {
+        let salt_off = if salted { 32 } else { 0 };
+        let mut x_pre = Vec::with_capacity(salt_off + input.len());
+        let mut y_pre = Vec::with_capacity(salt_off + self.y.len());
+        if salted {
+            x_pre.extend_from_slice(&self.x_salt);
+            y_pre.extend_from_slice(&self.y_salt);
+        }
+        x_pre.extend_from_slice(&input);
+        y_pre.extend_from_slice(&self.y);
+        let x = trees.hash(&x_pre);
+        let y = trees.hash(&y_pre);
+        for (span, data) in [(&x, &x_pre), (&y, &y_pre)] {
             trees.links.push(Copy(
                 span.root,
                 P(public_id, (roots.len() / 32) as u32, 2),
@@ -351,7 +422,7 @@ impl Mat {
             let part = i % parts;
             matrix.bind(&mut trees.links, i * stride, P(table, row, 2), stride);
             if i < parts {
-                x.bind(&mut trees.links, part * WIDTH, input(row), WIDTH);
+                x.bind(&mut trees.links, salt_off + part * WIDTH, input(row), WIDTH);
                 // All 2048-wide projections use the same four blocks as
                 // the first routed gate/up input, including the W8 router.
                 if parts == 4 && (base != 0 || table == dense::TABLE) {
@@ -376,7 +447,7 @@ impl Mat {
             if part + 1 == parts {
                 y.bind(
                     &mut trees.links,
-                    4 * (i / parts),
+                    salt_off + 4 * (i / parts),
                     P(table, row, end + 32),
                     4,
                 );
@@ -479,6 +550,51 @@ mod tests {
         assert!(copies
             .into_iter()
             .all(|(a, b)| b == a + 1 && b < 4096 && b % 4 != 0));
+        let (vk_legacy, expected_legacy) =
+            spec.verifier_unsalted(router::KEY, REQUEST, &[[23; 32]; 5])?;
+        assert!(is_legacy_statement(&expected_legacy, 5, ROUTED_LEGACY_NAME));
+        assert!(!is_legacy_statement(&expected, 5, ROUTED_LEGACY_NAME));
+        assert_ne!(vk.srel.vk_digest(), vk_legacy.srel.vk_digest());
         Ok(())
+    }
+
+    #[test]
+    fn salted_scalar_gate_digest_hides_i32_endpoint() {
+        let gate_y = 2048i32.to_le_bytes();
+        let make = |x_salt: [u8; 32], y_salt: [u8; 32]| {
+            let mat = Mat {
+                weights: vec![1; 2048],
+                x: vec![129; 2048],
+                y: gate_y.to_vec(),
+                x_salt,
+                y_salt,
+            };
+            let mut trees = Trees::default();
+            let matrix = trees.hash(&mat.weights);
+            let mut roots = Vec::new();
+            let mut ends = vec![0];
+            mat.bind(
+                &mut trees,
+                matrix,
+                &mut roots,
+                5,
+                &mut ends,
+                dense::TABLE,
+                false,
+                true,
+            );
+            (roots, trees.links)
+        };
+        let (roots_a, links_a) = make([0x11; 32], [0x22; 32]);
+        let (roots_b, links_b) = make([0x44; 32], [0x55; 32]);
+        assert_eq!(roots_a.len(), 64);
+        assert_ne!(&roots_a[32..64], blake3::hash(&gate_y).as_bytes());
+        assert_ne!(&roots_a[32..64], &roots_b[32..64]);
+        assert_eq!(
+            &roots_a[32..64],
+            blake3::hash(&[[0x22; 32].as_slice(), &gate_y].concat()).as_bytes()
+        );
+        // The salt stays private witness data and never enters the relation links.
+        assert_eq!(links_a, links_b);
     }
 }

@@ -9,6 +9,9 @@ constexpr U FULL = ~0u;
 #endif
 static_assert(B4_RANK == 6, "update the PTX entry point when changing the B4 layout");
 constexpr U B4_IMAGE = 512 * B4_RANK;
+#ifdef SPLIFF_PTX_ABI_SYMBOL
+extern "C" __global__ void SPLIFF_PTX_ABI_SYMBOL() {}
+#endif
 D U maj(U a, U b, U c) {
     U r;
     asm("lop3.b32 %0,%1,%2,%3,0xe8;" : "=r"(r) : "r"(a), "r"(b), "r"(c));
@@ -151,9 +154,15 @@ D void bmma(int *c, U a, U b) {
 
 // Four warps cover one 32 x 32 tile. J has independent positive and
 // negative planes, in row order. G is stored as an upper packed triangle.
+// blockIdx.z selects a panel within a contiguous multi-panel batch.
 extern "C" __global__ void bmma_gram_and_bin1(
     const U *W, const U *V, const U *J, int *G, int *Y,
     U columns, U words, U vwords, U projections, U physical) {
+    U panel = blockIdx.z;
+    W += L(panel) * columns * words;
+    V += L(panel) * columns * vwords;
+    G += L(panel) * (columns * (columns + 1) / 2);
+    Y += L(panel) * projections * columns;
     U warp = threadIdx.x / 32, lane = threadIdx.x & 31, t = lane & 3;
     U col = blockIdx.x * 32 + 16 * (warp & 1);
     U row = blockIdx.y * 32 + 16 * (warp >> 1);
@@ -561,42 +570,6 @@ extern "C" __global__ void fold_commitments(const U *cm, U *acc, const signed ch
 
 constexpr L MOD=(1ull<<60)-399;
 D L add60(L x, L y) { L z=x+y; return z>=MOD ? z-MOD : z; }
-D L scale60(L x, int y) {
-    // A bilinear extrapolation of four i8s has absolute value <=1152.
-    L m=y<0 ? -y : y, lo=x*m, hi=__umul64hi(x,m);
-    L v=add60(lo & ((1ull<<60)-1), ((hi<<4)|(lo>>60))*399);
-    return y<0 && v ? MOD-v : v;
-}
-D int interp(const signed char *v, int s, int t) {
-    int a=v[0]+s*(v[1]-v[0]), b=v[2]+s*(v[3]-v[2]);
-    return a+t*(b-a);
-}
-
-// Two multilinear coordinates at once. Each tail index supplies four
-// values of each small factor and a Slot8 weight. Return the entire 3x3
-// degree-two evaluation grid, s varying fastest, with no interpolation
-// inverses. One block reduces each (evaluation, extension coefficient).
-extern "C" __global__ void slot8_smallval_sumcheck(
-    const signed char *pairs, const L *weights, L *grid, U count) {
-    U j=blockIdx.x/8, k=blockIdx.x&7, tid=threadIdx.x;
-    L acc=0;
-    for (U i=tid;i<count;i+=blockDim.x) {
-        const signed char *p=pairs+8*i;
-        int v=interp(p,j%3,j/3)*interp(p+4,j%3,j/3);
-        acc=add60(acc,scale60(weights[8*i+k],v));
-    }
-    __shared__ L buf[8];
-#pragma unroll
-    for (int d=16;d;d/=2) acc=add60(acc,__shfl_xor_sync(FULL,acc,d));
-    if (!(tid&31)) buf[tid/32]=acc;
-    __syncthreads();
-    if (tid<32) {
-        acc=tid<8 ? buf[tid] : 0;
-#pragma unroll
-        for (int d=4;d;d/=2) acc=add60(acc,__shfl_xor_sync(FULL,acc,d));
-        if (!tid) grid[blockIdx.x]=acc;
-    }
-}
 
 // Keyed BLAKE3 over the canonical little-endian panel stream. One thread
 // owns one independent chunk or one parent. Chunk boundaries may cross

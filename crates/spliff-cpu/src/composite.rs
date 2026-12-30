@@ -137,19 +137,23 @@ impl Queue {
                 }
             }
             let remaining = self.count - start;
-            let mut budget = (remaining as u128 * fastest as u128) / own as u128;
-            if own > slow_threshold {
-                // Share half the fastest worker's remaining time across
-                // slow workers, including this one and any still in flight.
-                // A failed cursor CAS retries with the new tail and EMAs.
-                let peers = self
+            let budget = if own > slow_threshold {
+                // Budget slow workers against the aggregate active throughput rate
+                // sum_i (1 / micros[i]) so parallel slow workers contribute until
+                // another panel would finish after the rest of the fleet drains the tail.
+                const SCALE: u128 = 1 << 32;
+                let own_scaled = (own as u128) * SCALE;
+                let scaled_work: u128 = self
                     .micros
                     .iter()
                     .map(|v| v.load(Relaxed))
-                    .filter(|&us| us != u64::MAX && us > slow_threshold)
-                    .count();
-                budget /= 2 * peers.max(1) as u128;
-            }
+                    .filter(|&us| us != u64::MAX)
+                    .map(|us| own_scaled.div_ceil(us.max(1) as u128))
+                    .sum();
+                ((remaining as u128) * SCALE) / scaled_work.max(1)
+            } else {
+                (remaining as u128 * fastest as u128) / own as u128
+            };
             // Once the tail is too short, retire the worker. Leave
             // no stale estimate that could strand the last range if a
             // faster peer subsequently slows down. There is always at
@@ -265,7 +269,11 @@ impl CompositeEngine {
         });
     }
     pub fn last_stats(&self) -> Vec<WorkerStats> {
-        self.history.lock().unwrap().stats.clone()
+        self.history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stats
+            .clone()
     }
 
     pub fn try_prove_table(
@@ -289,7 +297,7 @@ impl CompositeEngine {
         );
         // Serialize calls sharing native queues. Two simultaneous tables
         // must never hold each other's fastest device while waiting for work.
-        let mut history = self.history.lock().unwrap();
+        let mut history = self.history.lock().unwrap_or_else(|e| e.into_inner());
         let micros: Vec<_> = self
             .workers
             .iter()
@@ -665,23 +673,56 @@ mod tests {
     }
 
     #[test]
-    fn slow_workers_share_one_tail_budget() {
+    fn parallel_slow_workers_budget_against_aggregate_rate() {
+        let count = 171usize;
+        let device_us = 1380u64;
+        let cpu_us = 35000u64;
+        let workers = 22usize;
         let q = Queue {
-            next: AtomicUsize::new(1),
-            reduced: AtomicUsize::new(1),
+            next: AtomicUsize::new(0),
+            reduced: AtomicUsize::new(count),
             cancel: AtomicBool::new(false),
-            count: 81,
-            window: 128,
-            micros: (0..22)
-                .map(|id| AtomicU64::new(if id == 0 { 1380 } else { 35000 }))
+            count,
+            window: 256,
+            micros: (0..workers)
+                .map(|id| AtomicU64::new(if id == 0 { device_us } else { cpu_us }))
                 .collect(),
         };
-        // Leave all successful claims in flight. At 80 panels the old
-        // per-worker check would admit all 21. Only one fits the shared
-        // budget, even as retiring workers release their shares.
-        let claims: Vec<_> = (1..22).filter_map(|id| q.claim(id, 1)).collect();
-        assert_eq!(claims, [1..2]);
-        assert_eq!(q.claim(0, 128), Some(2..81));
+        let mut ready_at = vec![0u64; workers];
+        let mut retired = vec![false; workers];
+        let mut panels_by = vec![0usize; workers];
+        let mut finish_by = vec![0u64; workers];
+        loop {
+            let next_worker = (0..workers)
+                .filter(|&id| !retired[id])
+                .min_by_key(|&id| (ready_at[id], id));
+            let Some(id) = next_worker else { break };
+            let max = if id == 0 { 16 } else { 1 };
+            if let Some(range) = q.claim(id, max) {
+                let per = if id == 0 { device_us } else { cpu_us };
+                let done = ready_at[id] + range.len() as u64 * per;
+                ready_at[id] = done;
+                finish_by[id] = done;
+                panels_by[id] += range.len();
+            } else {
+                retired[id] = true;
+            }
+        }
+        assert_eq!(panels_by.iter().sum::<usize>(), count);
+        let cpu_panels: usize = panels_by[1..].iter().sum();
+        assert!(cpu_panels >= 40, "expected active CPU help, got {cpu_panels}");
+        let device_finish = finish_by[0];
+        let max_cpu_finish = finish_by[1..].iter().copied().max().unwrap_or(0);
+        let makespan = device_finish.max(max_cpu_finish);
+        let device_alone = count as u64 * device_us;
+        assert!(
+            makespan * 4 < device_alone * 3,
+            "makespan {makespan} not below 0.75x device alone {device_alone}"
+        );
+        assert!(
+            max_cpu_finish <= device_finish,
+            "slow worker finished at {max_cpu_finish} after device at {device_finish}"
+        );
     }
 
     #[test]
@@ -694,27 +735,28 @@ mod tests {
             window: 128,
             micros: [1000, 10000, 15000, u64::MAX].map(AtomicU64::new).into(),
         };
-        assert_eq!(q.claim(1, 32), Some(1..4));
-        assert_eq!(q.claim(2, 32), Some(4..5));
-        assert_eq!(q.claim(0, 128), Some(5..121));
+        assert_eq!(q.claim(1, 32), Some(1..11));
+        assert_eq!(q.claim(2, 32), Some(11..17));
+        assert_eq!(q.claim(0, 128), Some(17..121));
     }
 
     #[test]
     fn guard_checks_the_entire_range_and_retires_at_the_tail() {
-        // With the 2x slow-worker tail guard, a 40 ms worker can still take
-        // a panel when 27 * 3 ms >= 2 * 40 ms (81 >= 80), and retires at 26 * 3 ms.
+        // With aggregate-rate budgeting, a 40 ms worker takes a panel while
+        // the remaining 14 * 3 ms >= 40 ms (42 >= 40), and retires at 14 left
+        // since 13 * 3 ms = 39 ms < 40 ms.
         let q = Queue {
-            next: AtomicUsize::new(37),
-            reduced: AtomicUsize::new(37),
+            next: AtomicUsize::new(49),
+            reduced: AtomicUsize::new(49),
             cancel: AtomicBool::new(false),
             count: 64,
             window: 64,
             micros: vec![AtomicU64::new(3000), AtomicU64::new(40000)],
         };
-        assert_eq!(q.claim(1, 8), Some(37..38));
+        assert_eq!(q.claim(1, 8), Some(49..50));
         assert_eq!(q.claim(1, 8), None);
-        assert_eq!(q.next.load(Relaxed), 38);
-        assert_eq!(q.claim(0, 32), Some(38..64));
+        assert_eq!(q.next.load(Relaxed), 50);
+        assert_eq!(q.claim(0, 32), Some(50..64));
         assert_eq!(q.claim(0, 1), None);
     }
 }

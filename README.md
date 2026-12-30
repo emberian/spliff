@@ -20,7 +20,7 @@ target/release/spliff contract spl --rows 1 \
 target/release/spliff verify "$demo/transfer.srel" "$demo/input.bin" "$demo/proof.bin"
 ```
 
-`VerifierKey::verify` verifies standalone direct (`columns = 1`) and standalone folded (`columns = 3, 5`) `SPLF60` v2 receipts from the relation and statement alone. Replay-bound composite receipts require an independently computed `FoldBinding` (`--replay`), and explicit `SPLL60` link receipts are for public fixtures only. See [verification modes](crates/spliff-verify/README.md), [link messages](crates/spliff-verify/LINKS.md), and [terminal profiles](crates/spliff-verify/TERMINAL.md).
+`VerifierKey::verify` verifies standalone direct (`columns = 1`) and standalone folded (`columns = 3, 5`) `SPLF60` v2 receipts from the relation and statement alone. Replay-bound composite receipts require an independently computed `FoldBinding` (`--replay`), and explicit `SPLL60` link receipts are for public fixtures only. Only direct receipts mask their whole transcript: a folded receipt lets its holder test a candidate witness, whatever the terminal profile, and `try_prove_hiding` refuses to produce one. See [verification modes](crates/spliff-verify/README.md), [link messages](crates/spliff-verify/LINKS.md), and [terminal profiles](crates/spliff-verify/TERMINAL.md).
 
 ## co-SPLIFF
 

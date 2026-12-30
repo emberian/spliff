@@ -25,7 +25,6 @@ use router::{EXPERTS, LAYERS, SLOTS};
 pub use shielded::{shielded_transfers, shielded_transfers_with_paths, Note, ShieldedTransfer};
 pub const QWEN_PRIVACY: PrivacyMode = PrivacyMode::ZkStructuralZeroSkip;
 
-#[allow(dead_code)]
 #[path = "zkml_and_contracts/qwen4_descriptor.rs"]
 mod layout;
 #[path = "zkml_and_contracts/lut_tables.rs"]
@@ -448,11 +447,10 @@ pub fn qwen_with_kernel(
     qwen_with_router(root, tokens, kernel, RouterPrivacy::PrivateMlweOneHot)
 }
 
-/// Private replay can supply a secret, uniformly random 32-byte
-/// `router.seed` file. Without it a fresh commitment is made on each
-/// invocation. The native setup's optional `index` file authenticates
-/// every consumed weight page. Its presence is bound in the statement.
-/// File offsets and timings can disclose the schedule to the replay host.
+/// Unbound arithmetic-only replay across all 40 layers of routed W4A8
+/// projections (for throughput/trace inspection only). Its statement carries
+/// no model/request/authentication claims; for cryptographically bound proofs
+/// tied to `Q4PM60K1` leaves, use [`qwen4_35b`].
 pub fn qwen_with_router(
     root: &Path,
     tokens: usize,
@@ -462,8 +460,9 @@ pub fn qwen_with_router(
     qwen_replay(root, tokens, kernel, privacy, None)
 }
 
-/// Require a supplied Q4INDEX1 catalog. Reject missing or mismatched
-/// records instead of accepting an arithmetic-only legacy trace.
+/// Require a supplied `Q4INDEX1` catalog for host-side page validation during
+/// local trace inspection. Does not emit an unverified `authenticated` flag in
+/// the `.srel` statement; for bound model proofs, use [`qwen4_35b`].
 pub fn qwen_with_catalog(
     root: &Path,
     tokens: usize,
@@ -585,7 +584,7 @@ fn qwen_replay(
     if matrices.len() != 2 * LAYERS {
         return Err("wrong checkpoint shape".into());
     }
-    let mut w = router::witness(&ids, tokens, privacy, seed, catalog.is_some())?;
+    let mut w = router::witness(&ids, tokens, privacy)?;
     let matrices = Arc::new(matrices);
     let window = Arc::new(Mutex::new(Window {
         file,
@@ -709,6 +708,98 @@ mod tests {
                 &h.iter().map(|&b| b == 1).collect::<Vec<_>>()
             ));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn unbound_replay_never_emits_authenticated_statement_and_bound_leaf_rejects_zero_weights()
+    -> Result<()> {
+        use spliff_core::srel::{Port, WireLink};
+        use spliff_prover::folded::prove_folded_standalone;
+        use spliff_verify::VerifierKey;
+
+        // 1. Legacy router::witness MUST carry explicit unbound-replay name/tag and NEVER emit
+        // MODEL, REQUEST, or prover-claimed `authenticated = 1` bytes in its statement.
+        let ids: Vec<_> = (0..LAYERS)
+            .map(|_| Arc::new([0, 1, 2, 3, 4, 5, 6, 7].repeat(16)))
+            .collect();
+        let w_priv = router::witness(&ids, 16, RouterPrivacy::PrivateMlweOneHot)?;
+        assert_eq!(w_priv.srel.name, "qwen4-35b-a3b/unbound-replay-private");
+        assert!(w_priv
+            .statement
+            .windows(router::UNBOUND_REPLAY_TAG.len())
+            .any(|win| win == router::UNBOUND_REPLAY_TAG));
+        assert!(!w_priv
+            .statement
+            .windows(MODEL.len())
+            .any(|win| win == MODEL));
+        assert!(!w_priv
+            .statement
+            .windows(REQUEST.len())
+            .any(|win| win == REQUEST));
+
+        // 2. Cryptographically bound weight-dot relation (mirroring `qwen4_35b` WireLink::Pin/Copy
+        // binding non-zero expert weights to `int4_int8_dot512`): an all-zero-weight forgery
+        // (`w = 0, before = after = 0`, locally valid on every dot row!) MUST be rejected.
+        let honest_weights = [0x11u8; WIDTH / 2]; // +1 in every signed 4-bit nibble
+        let x = [129u8; WIDTH]; // offset-binary +1
+        let honest_after = dot(&honest_weights, &x);
+        assert_eq!(honest_after, WIDTH as i32);
+
+        let build_bound = |weights: [u8; WIDTH / 2], after: i32| {
+            let mut w = Witness::new("bound-w4a8-dot", &[]);
+            let mut t = dot_table();
+            // Pin the first 64 bits of weight bytes (committed model leaf digest / tensor block)
+            // directly onto the dot row's weight wires (`wire 2..66`) as in `qwen4_35b`.
+            let expected_lo = u64::from_le_bytes(honest_weights[..8].try_into().unwrap());
+            let id = w.table(t.clone(), 1, move |_, r| put_dot(r, &weights, &x, 0, after));
+            // Single-row Hotwire region so `WireLink::Pin` binds the weight block in-circuit.
+            t.onehot_chunks.push(OneHotChunkSpec {
+                base_wire: 1,
+                log_width: 0,
+            });
+            w.srel.tables[id as usize] = t;
+            w.srel.hotwire = Some(HotwireLinkSpec {
+                regions: vec![(
+                    id,
+                    vec![OneHotChunkSpec {
+                        base_wire: 1,
+                        log_width: 0,
+                    }],
+                    vec![],
+                    vec![],
+                )],
+                virtual_reads: vec![],
+                bindings: vec![WireLink::Pin(Port(id, 0, 2), 64, expected_lo)],
+            });
+            w
+        };
+
+        let honest = build_bound(honest_weights, honest_after);
+        let vk = VerifierKey::from_srel(honest.srel.clone());
+        let proof = prove_folded_standalone(
+            &vk,
+            &honest.statement,
+            &honest.streams(),
+            spliff_core::TerminalProfile::ZeroAbortZk,
+        )
+        .expect("honest bound dot proof must succeed");
+        assert!(vk.verify(&honest.statement, &proof));
+
+        // Zero-weight forgery: satisfies `int4_int8_dot512` locally (`0 + <0, x> = 0`),
+        // MUST be rejected because `WireLink::Pin` binds the committed model weight block!
+        let forged = build_bound([0u8; WIDTH / 2], 0);
+        assert_eq!(forged.srel.vk_digest(), honest.srel.vk_digest());
+        assert!(
+            prove_folded_standalone(
+                &vk,
+                &forged.statement,
+                &forged.streams(),
+                spliff_core::TerminalProfile::ZeroAbortZk,
+            )
+            .is_err(),
+            "all-zero weight forgery MUST be rejected by bound weight relation"
+        );
         Ok(())
     }
 }

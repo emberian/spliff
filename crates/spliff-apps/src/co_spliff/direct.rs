@@ -23,21 +23,25 @@
 //! when a party rejects, or when the data bit is 0. The response is opened
 //! only after all four accept.
 //!
-//! Residuals of the short part, per party and attempt: each Gaussian draw
-//! is within `2^-110` of the discrete Gaussian, the acceptance test within
-//! `2^-92` of the ideal one, and the ideal one clamps with probability
-//! below `2^-100`. The short-norm retry at setup has probability below
-//! `2^-128`.
+//! Distance of the short part from the ideal rejection: below `2^-90` per
+//! attempt, which is three parties at `2^-96.6 + 2^-92 + 2^-108` each.
+//! The terms are the sampler (each draw within `2^-110` of the discrete
+//! Gaussian, at most 10,496 draws a party, which is `MAX_ROUNDS`), the
+//! fixed-point acceptance test (within `2^-92` of the ideal one), and the
+//! clamp of the ideal test (probability below `2^-108`). This is the
+//! number to quote for the response. The `2^-128` of `SHORT_NORM_SQ` is
+//! the probability of the retry at setup and bounds only the bias of the
+//! limb groups.
 //!
 //! A rejected attempt leaves the parties with the exact mask image `A y`,
-//! the mask ties and the accept bits. That these are simulatable is an
-//! argument and not a theorem of this repository: one honest party's
-//! Gaussian on the free and error rings has at least 30 bits a coordinate
-//! on `FREE_RINGS + RANK` rings against 60 bits on the `RANK` rings of the
-//! image (`tests::response::rep3_statistical_budget_for_root_and_mask_images`),
-//! under the slot collision law the single-prover statistical profile
-//! assumes, and the mask ties are limb sums of Gaussians far above the
-//! smoothing parameter of the limb lattice.
+//! the mask ties and the accept bits. In `lean/Spliff/CoSpliff.lean`,
+//! `cospliff_rejected_attempt_and_root_lhl_hiding` bounds the cost of
+//! replacing the image by uniform while retaining those disclosures.
+//! It assumes the slot collision law, a key-independent experiment,
+//! rejection probability at least `2^-128`, and one honest party with
+//! 13 bits per salt coordinate and 30 per mask coordinate on the free
+//! and error rings. Simulating the disclosures themselves and deriving
+//! these hypotheses for the hash-dependent retry loop remain separate.
 use super::*;
 use spliff_core::{
     codec::{
@@ -105,6 +109,8 @@ pub struct Attempts {
     pub masks: usize,
     /// Lifts under the operator cut, each followed by three local bits.
     pub local: usize,
+    /// Local bits that were 1, by party, out of `local` each.
+    pub accepts: [usize; 3],
     /// Data predicates evaluated and opened.
     pub data: usize,
     /// Responses opened. The last one is in the receipt.
@@ -217,7 +223,7 @@ pub(super) fn lift(digest: &[u8; 32]) -> [i8; PM60_D] {
 /// Residual: `neg_log` is within `2^-93` and `LN_M` within `2^-100`, so
 /// the acceptance probability is within `2^-92` of the ideal one. The
 /// minimum clamps only when `<z, v> < -12 sigma |v|`, which has
-/// probability below `2^-100` once `sigma >= ALPHA |v|`.
+/// probability below `2^-108` once `sigma >= ALPHA |v|`.
 pub(super) fn accepts(t: i128, neg_log: i128) -> bool {
     neg_log >= (t << (100 - 2 * LOG_SIGMA - 1)) + LN_M
 }
@@ -397,7 +403,7 @@ pub(super) fn data_accept(
     opened[0] == 1
 }
 
-struct Prover {
+pub(super) struct Prover {
     state: PartyState,
     data: Pair<Vec<i64>>,
     wires: Pair<Vec<u8>>,
@@ -486,9 +492,7 @@ impl Prover {
         x.extend(&short);
         let mut seed = [0; 32];
         entropy(&mut seed)?;
-        let gaussian =
-            DiscreteGaussian::new(LOG_SIGMA, blake3::Hasher::new_keyed(&seed).finalize_xof())
-                .ok_or("Gaussian width")?;
+        let gaussian = Self::gaussian(&seed)?;
         Ok(Self {
             state,
             data,
@@ -506,8 +510,21 @@ impl Prover {
         })
     }
 
+    /// The stream of a party's short masks and of its rejection coins.
+    fn gaussian(seed: &[u8; 32]) -> Result<DiscreteGaussian> {
+        DiscreteGaussian::new(LOG_SIGMA, blake3::Hasher::new_keyed(seed).finalize_xof())
+            .ok_or_else(|| "Gaussian width".into())
+    }
+
     fn data_len(&self) -> usize {
         self.x.len() * PM60_D - self.short.len()
+    }
+
+    /// A fresh mask on this party's short coordinates.
+    fn draw_short(&mut self) -> &[i64] {
+        self.y_short.resize(self.short.len(), 0);
+        self.gaussian.fill_fixed(&mut self.y_short);
+        &self.y_short
     }
 
     fn commit(&mut self, vk: &VerifierKey) -> Result<Vec<u8>> {
@@ -616,9 +633,7 @@ impl Prover {
             })
             .collect();
         assert_eq!(y.len(), self.data_len());
-        self.y_short.resize(self.short.len(), 0);
-        self.gaussian.fill_fixed(&mut self.y_short);
-        y.extend(&self.y_short);
+        y.extend(self.draw_short());
         self.y = rings(&y);
         self.mask = d.bits;
         let image = vk
@@ -656,6 +671,40 @@ impl Prover {
             .map(|(x, y)| add_product(y, c, x))
             .collect();
         self.state.masked(z.as_flattened().iter().copied())
+    }
+}
+
+#[cfg(test)]
+impl Prover {
+    /// A party that holds `short` and nothing else, for driving
+    /// `draw_short` and `local` as `opening` does.
+    pub(super) fn short_only(short: Vec<i64>, seed: &[u8; 32]) -> Result<Self> {
+        Ok(Self {
+            state: PartyState {
+                id: 0,
+                coins: [seed; 2].map(|k| blake3::Hasher::new_keyed(k).finalize_xof()),
+            },
+            data: Default::default(),
+            wires: Default::default(),
+            short,
+            x: vec![],
+            gaussian: Self::gaussian(seed)?,
+            pads: vec![],
+            endpoints: [[Slot8::ZERO; 2]; 2],
+            table: vec![],
+            prefix: Slot8::ZERO,
+            y: vec![],
+            y_short: vec![],
+            mask: Default::default(),
+        })
+    }
+
+    /// One attempt on the short coordinates: the fresh mask and the bit
+    /// the party would broadcast.
+    pub(super) fn short_attempt(&mut self, c: &[i8; PM60_D]) -> (&[i64], bool) {
+        self.draw_short();
+        let bit = self.local(c);
+        (&self.y_short, bit == 1)
     }
 }
 
@@ -750,6 +799,9 @@ fn opening(
         let bits = traffic
             .proof
             .broadcast(parties.each_mut().map(|p| vec![p.local(&lift)]));
+        for (n, b) in attempts.accepts.iter_mut().zip(&bits) {
+            *n += usize::from(b[0]);
+        }
         if bits.iter().any(|b| b[0] == 0) {
             continue;
         }

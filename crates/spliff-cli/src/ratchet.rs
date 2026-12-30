@@ -69,18 +69,25 @@ fn history(root: &Path, current: &DocumentMut) -> Result<()> {
         }
         Ok(String::from_utf8(output.stdout)?)
     };
+    if git(&["rev-parse", "--is-shallow-repository"])?.trim() == "true" {
+        return Err("shallow clone cannot verify ratchet history".into());
+    }
     let log = git(&[
         "log",
-        "--all",
         "--full-history",
         "-m",
         "--format=%H",
         "--no-renames",
         "--diff-filter=AM",
+        "HEAD",
         "--",
         FILE,
     ])?;
-    for rev in log.lines().collect::<BTreeSet<_>>() {
+    let revs: BTreeSet<_> = log.lines().collect();
+    if revs.is_empty() {
+        return Err(format!("no git history found for {FILE}").into());
+    }
+    for rev in revs {
         let previous = git(&["show", &format!("{rev}:{FILE}")])?;
         check_previous(current, &previous).map_err(|err| format!("{FILE} vs {rev}: {err}"))?;
     }
@@ -115,7 +122,7 @@ fn measurements(doc: &DocumentMut, json: &str) -> Result<BTreeMap<String, f64>> 
     let mut parser = serde_json::Deserializer::from_str(json);
     let mut fields = parser.deserialize_map(Fields)?;
     parser.end()?;
-    if fields.remove("clean").is_some_and(|v| v != true) {
+    if fields.remove("clean").and_then(|v| v.as_bool()) != Some(true) {
         return Err("benchmark was not clean".into());
     }
     for (key, expected) in [
@@ -124,10 +131,7 @@ fn measurements(doc: &DocumentMut, json: &str) -> Result<BTreeMap<String, f64>> 
         ("trials", 200),
         ("tamper_rejections", 25),
     ] {
-        if fields
-            .remove(key)
-            .is_some_and(|v| v.as_u64() != Some(expected))
-        {
+        if fields.remove(key).and_then(|v| v.as_u64()) != Some(expected) {
             return Err(format!("expected {key} = {expected}").into());
         }
     }

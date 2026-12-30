@@ -34,6 +34,7 @@ fn main() {
     // One invocation accumulates a pair of rows for each frequency.
     assert_eq!(spliff_core::B4_RANK % 2, 0);
     let mut kernels = String::new();
+    let mut compile_error: Option<String> = None;
     if env::var_os("SPLIFF_DISABLE_VULKAN").is_none() {
         for (var, program, flags) in [
             (
@@ -63,18 +64,22 @@ fn main() {
                     Err(e) if e.kind() == io::ErrorKind::NotFound => break,
                     Err(e) => panic!("cannot run {exe:?}: {e}"),
                     Ok(r) if !r.status.success() => {
+                        let mut diag = String::new();
                         for line in r
                             .stdout
                             .split(|&b| b == b'\n')
                             .chain(r.stderr.split(|&b| b == b'\n'))
                         {
                             if !line.is_empty() {
-                                println!(
-                                    "cargo:warning={program}: {}",
-                                    String::from_utf8_lossy(line)
-                                );
+                                let text = String::from_utf8_lossy(line);
+                                println!("cargo:warning={program}: {text}");
+                                diag.push_str(&text);
+                                diag.push('\n');
                             }
                         }
+                        compile_error = Some(format!(
+                            "{program} failed on shaders/{kernel}.comp:\n{diag}"
+                        ));
                         break;
                     }
                     Ok(_) => {}
@@ -94,6 +99,9 @@ fn main() {
         }
     }
     if kernels.is_empty() {
+        if let Some(err) = compile_error {
+            panic!("Vulkan shader compilation failed:\n{err}");
+        }
         println!("cargo:warning=Vulkan disabled. Install glslc or glslangValidator with SPIR-V 1.6 support and rebuild.");
     }
     let mut registry = format!("const SHADERS: &[&[u8]] = &[{kernels}];\n");

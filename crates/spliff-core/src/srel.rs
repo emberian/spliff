@@ -562,8 +562,9 @@ pub enum WireLink {
         b_bits: u8,
     },
     /// Zero-sumcheck Off-Diagonal Gram column-equality invariant (`0` extra proof bytes):
-    /// enforces `sum_{a < L - 1} (G[a,a] + G[a+1,a+1] - 2*G[a+1,a]) == 0` over `Z`,
-    /// certifying every panel's active columns `0..L` are bit-for-bit identical.
+    /// enforces `sum_{a < L - 1} (G[a,a] + G[a+1,a+1] - 2*G[a+1,a]) == 0` over `Z`
+    /// on single-panel folded layouts (`nt == L <= k`), certifying all active rows
+    /// `0..L` of every table are bit-for-bit identical.
     UniformColumns,
 }
 

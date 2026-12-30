@@ -122,7 +122,7 @@ impl FusedTableEngine for MetalAmxEngine {
         #[cfg(target_os = "macos")]
         {
             let _ = privacy;
-            spliff_cpu::global::commit_packed(columns, width, chunks, |t| self.binary_tile(t))
+            self.commit_binary_tiles(columns, width, chunks)
         }
         #[cfg(not(target_os = "macos"))]
         self.fallback.commit_binary_packed(columns, width, chunks, privacy)

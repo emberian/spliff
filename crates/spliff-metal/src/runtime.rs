@@ -170,6 +170,7 @@ impl Device {
             _obj: obj,
             ptr: NonNull::new(ptr).unwrap(),
             words,
+            owned: true,
         }
     }
     pub fn upload(&self, data: &[u32]) -> Buffer {
@@ -192,6 +193,7 @@ impl Device {
             _obj: Object(NonNull::new(raw)?),
             ptr: NonNull::new(ptr)?,
             words,
+            owned: false,
         })
     }
 
@@ -205,6 +207,7 @@ impl Device {
                 device: self,
                 cmd,
                 enc,
+                ended: false,
             }
         }
     }
@@ -214,8 +217,12 @@ pub(super) struct Buffer {
     _obj: Object,
     ptr: NonNull<u32>,
     words: usize,
+    owned: bool,
 }
 impl Buffer {
+    pub fn len(&self) -> usize {
+        self.words
+    }
     pub fn write(&mut self, data: &[u32]) {
         assert!(data.len() <= self.words);
         unsafe {
@@ -230,12 +237,30 @@ impl Buffer {
         assert!(n <= self.words);
         std::slice::from_raw_parts(self.ptr.as_ptr(), n)
     }
+    /// Zero-fill owned shared storage before release. Borrowed no-copy
+    /// buffers belong to the caller and are left untouched.
+    pub fn scrub(&mut self) {
+        if self.owned && self.words != 0 {
+            // SAFETY: owned shared buffer of `self.words` u32s with no live GPU writers.
+            unsafe {
+                std::ptr::write_bytes(self.ptr.as_ptr(), 0, self.words);
+            }
+            std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+            std::hint::black_box(self.ptr.as_ptr());
+        }
+    }
+}
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        self.scrub();
+    }
 }
 
 pub(super) struct Commands<'a> {
     device: &'a Device,
     cmd: Id,
     enc: Id,
+    ended: bool,
 }
 impl<'a> Commands<'a> {
     /// Buffers must match the kernel signature and grid, and any device
@@ -259,12 +284,22 @@ impl<'a> Commands<'a> {
         let [x, y, z] = groups;
         msg!(self.enc,"dispatchThreadgroups:threadsPerThreadgroup:"=>(),Size(x,y,z)=>Size,Size(threads,1,1)=>Size);
     }
-    pub fn commit(self) -> Pending<'a> {
+    pub fn commit(mut self) -> Pending<'a> {
+        self.ended = true;
         unsafe {
             msg!(self.enc,"endEncoding"=>());
             msg!(self.cmd,"commit"=>());
         }
         Pending(self)
+    }
+}
+impl Drop for Commands<'_> {
+    fn drop(&mut self) {
+        if !self.ended {
+            unsafe {
+                msg!(self.enc,"endEncoding"=>());
+            }
+        }
     }
 }
 pub(super) struct Pending<'a>(Commands<'a>);

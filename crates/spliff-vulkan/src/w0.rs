@@ -6,10 +6,7 @@ use crate::{
     resident::{decode, encode, failure, Proof},
     VulkanRdnaEngine,
 };
-use spliff_core::{
-    field::{mul60, pow60, TWISTS, ZETA16},
-    E4,
-};
+use spliff_core::E4;
 use spliff_prover::{
     stage1::{W0Contraction, W0Projection, W0Source, S1_RANK},
     ProveError::{Layout, Unsupported},
@@ -18,8 +15,7 @@ use spliff_prover::{
 const BLOCK: usize = 2048;
 const STRIPE: usize = 64 * BLOCK;
 const KEY: usize = BLOCK * S1_RANK;
-const BASIS: u32 = (KEY * 256) as u32;
-const INPUT: u32 = BASIS + 64 * 256;
+const INPUT: u32 = (KEY * 256) as u32;
 const SPECTRUM: u32 = INPUT + (STRIPE * 32) as u32;
 // Bound the live frequency matrix to 32 MiB. Reuse it across the
 // 16 MiB input stripe, leaving each block's products disjoint.
@@ -46,6 +42,19 @@ impl<'a> Cache<'a> {
         self.initialized = false;
     }
 
+    pub fn invalidate(&mut self) {
+        self.initialized = false;
+    }
+
+    pub fn take_storages(&mut self) -> Vec<Storage<'a>> {
+        self.next = None;
+        self.sources
+            .iter_mut()
+            .filter_map(Option::take)
+            .map(|s| s.storage)
+            .collect()
+    }
+
     pub fn batch(
         &mut self,
         gpu: &Lease<'a>,
@@ -65,16 +74,7 @@ impl<'a> Cache<'a> {
             return Err(Layout);
         }
         let start = if let Some(key) = key {
-            let mut data = encode(key.iter().flatten().copied());
-            for c in 0..64 {
-                for &twist in &TWISTS {
-                    for i in 0u32..16 {
-                        let f = u64::from(i.reverse_bits() >> 28);
-                        let w = mul60(pow60(twist, c / 8), pow60(ZETA16, f * (c % 8)));
-                        data.extend([w as u32, (w >> 32) as u32]);
-                    }
-                }
-            }
+            let data = encode(key.iter().flatten().copied());
             gpu.upload(0, &data);
             self.initialized = true;
             if let Some((index, len)) = self.next {
@@ -99,12 +99,13 @@ impl<'a> Cache<'a> {
         } else {
             INPUT
         };
-        let packed: Vec<_> = digits
+        let mut packed: Vec<_> = digits
             .as_flattened()
             .chunks_exact(2)
             .map(|v| v[0] as u16 as u32 | ((v[1] as u16 as u32) << 16))
             .collect();
         gpu.upload(INPUT, &packed);
+        device::wipe_host(&mut packed);
         let end = INPUT + packed.len() as u32;
         gpu.begin(start..end, 0..0).map_err(failure)?;
         gpu.stamp(1);
@@ -127,12 +128,7 @@ impl<'a> Cache<'a> {
             if first != 0 {
                 gpu.barrier();
             }
-            gpu.dispatch(
-                device::SPECTRUM,
-                &[src, BASIS, SPECTRUM, 0],
-                BLOCK as u32,
-                count,
-            );
+            gpu.dispatch(device::SPECTRUM, &[src, 0, SPECTRUM, 0], BLOCK as u32, count);
             gpu.barrier();
             gpu.dispatch(
                 device::TREE_DOT,
@@ -151,13 +147,13 @@ impl<'a> Cache<'a> {
             })
             .collect())
     }
-    pub fn detach(self, engine: &'a VulkanRdnaEngine) -> Option<Box<dyn W0Contraction + 'a>> {
+    pub fn detach(&mut self, engine: &'a VulkanRdnaEngine) -> Option<Box<dyn W0Contraction + 'a>> {
         if self.sources.iter().all(Option::is_none) {
             return None;
         }
         Some(Box::new(Pending {
             engine,
-            cache: self,
+            cache: std::mem::take(self),
         }))
     }
 }
@@ -167,42 +163,68 @@ struct Pending<'a> {
     cache: Cache<'a>,
 }
 
-impl W0Contraction for Pending<'_> {
-    fn contract(self: Box<Self>, weights: &[E4; 64]) -> Proof<W0Projection> {
-        let gpu = Lease::new(&self.engine.gpu).map_err(failure)?;
-        gpu.upload(0, &encode(weights.iter().flat_map(|v| v.0)));
-        let mut result = W0Projection::default();
-        for (d, out) in self
-            .cache
-            .sources
-            .iter()
-            .zip([&mut result.c, &mut result.z])
-        {
-            let Some(d) = d else { continue };
-            if d.written != d.len.next_multiple_of(BLOCK) {
-                return Err(Layout);
+impl Drop for Pending<'_> {
+    fn drop(&mut self) {
+        let storages = self.cache.take_storages();
+        if storages.is_empty() {
+            return;
+        }
+        match Lease::new(&self.engine.gpu) {
+            Ok(gpu) => {
+                if let Err(msg) = gpu.release_all(storages) {
+                    eprintln!("Vulkan W0 cache could not clear device memory: {msg}");
+                }
             }
-            gpu.bind(1, Some(&d.storage));
-            out.reserve_exact(d.len);
-            for first in (0..d.len).step_by(1 << 20) {
-                let n = (d.len - first).min(1 << 20) as u32;
-                gpu.begin(0..512, 0..0).map_err(failure)?;
-                gpu.stamp(1);
-                gpu.dispatch(
-                    device::SPECTRUM,
-                    &[first as u32 * 32, 0, 512, n],
-                    n.div_ceil(32),
-                    1,
-                );
-                let range = 512..512 + n * 8;
-                gpu.finish(range.clone()).map_err(failure)?;
-                out.extend(
-                    gpu.read(range)
-                        .chunks_exact(8)
-                        .map(|v| E4(std::array::from_fn(|i| decode(&v[2 * i..])))),
-                );
+            Err(msg) => {
+                eprintln!("Vulkan W0 cache could not acquire queue to clear device memory: {msg}");
             }
         }
-        Ok(result)
+    }
+}
+
+impl W0Contraction for Pending<'_> {
+    fn contract(mut self: Box<Self>, weights: &[E4; 64]) -> Proof<W0Projection> {
+        let gpu = Lease::new(&self.engine.gpu).map_err(failure)?;
+        let result = (|| {
+            gpu.upload(0, &encode(weights.iter().flat_map(|v| v.0)));
+            let mut result = W0Projection::default();
+            for (d, out) in self
+                .cache
+                .sources
+                .iter()
+                .zip([&mut result.c, &mut result.z])
+            {
+                let Some(d) = d else { continue };
+                if d.written != d.len.next_multiple_of(BLOCK) {
+                    return Err(Layout);
+                }
+                gpu.bind(1, Some(&d.storage));
+                out.reserve_exact(d.len);
+                for first in (0..d.len).step_by(1 << 20) {
+                    let n = (d.len - first).min(1 << 20) as u32;
+                    gpu.begin(0..512, 0..0).map_err(failure)?;
+                    gpu.stamp(1);
+                    gpu.dispatch(
+                        device::SPECTRUM,
+                        &[first as u32 * 32, 0, 512, n],
+                        n.div_ceil(32),
+                        1,
+                    );
+                    let range = 512..512 + n * 8;
+                    gpu.finish(range.clone()).map_err(failure)?;
+                    out.extend(
+                        gpu.read(range)
+                            .chunks_exact(8)
+                            .map(|v| E4(std::array::from_fn(|i| decode(&v[2 * i..])))),
+                    );
+                }
+            }
+            Ok(result)
+        })();
+        gpu.bind(1, None);
+        let released = gpu.release_all(self.cache.take_storages());
+        let out = result?;
+        released.map_err(failure)?;
+        Ok(out)
     }
 }

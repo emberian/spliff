@@ -54,7 +54,7 @@ const _: () = {
 
 pub fn eligible(s: &SrelBundle, n: usize) -> bool {
     s.tables.len() == 1
-        && s.hotwire.is_none()
+        && !s.has_link_protocol()
         && s.twist_memories.is_empty()
         && s.shout_roms.is_empty()
         && (1..=65536).contains(&n)
@@ -387,15 +387,38 @@ impl Weights {
             lane[p % shape.pack] = lane[p % shape.pack].add(panels[p].mul(eq_cp[p / shape.pack]));
         }
         let rings = shape.pack * shape.stride() / B4_N;
-        let key = vk.b4_coefficients.get_or_init(|| coefficients(rings));
-        let extra;
-        let key = if key.len() < rings * B4_RANK {
-            extra = coefficients(rings);
-            &extra
-        } else {
-            key
+        let need = rings * B4_RANK;
+        #[cfg(feature = "std")]
+        let az = {
+            let guard = {
+                let r = vk.b4_coefficients.read().unwrap_or_else(|e| e.into_inner());
+                if r.len() >= need {
+                    r
+                } else {
+                    drop(r);
+                    let grown = coefficients(rings);
+                    {
+                        let mut w = vk
+                            .b4_coefficients
+                            .write()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if w.len() < need {
+                            *w = grown;
+                        }
+                    }
+                    vk.b4_coefficients.read().unwrap_or_else(|e| e.into_inner())
+                }
+            };
+            key_eval(&guard, self, u, x, &z[..wr], &lane, shape)
         };
-        let az = key_eval(key, self, u, x, &z[..wr], &lane, shape);
+        #[cfg(not(feature = "std"))]
+        let az = {
+            if vk.b4_coefficients.borrow().len() < need {
+                *vk.b4_coefficients.borrow_mut() = coefficients(rings);
+            }
+            let guard = vk.b4_coefficients.borrow();
+            key_eval(&guard, self, u, x, &z[..wr], &lane, shape)
+        };
         sum.add(pz.mul(shape.z.prefix_weight(r_z)).mul(tau).mul(az))
     }
 }

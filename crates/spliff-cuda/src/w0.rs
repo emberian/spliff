@@ -114,6 +114,13 @@ impl Cache {
     }
 
     pub fn contract(&self, gpu: &mut Session, weights: &[E4; 64]) -> Result<W0Projection> {
+        for source in &self.sources {
+            if let Some(d) = source {
+                if d.written != d.padded {
+                    return Err("incomplete W0 source".into());
+                }
+            }
+        }
         let kernel = gpu.d.function(c"splf_contract_w0")?;
         let mut limbs = Vec::with_capacity(512);
         for i in 0..4 {
@@ -129,9 +136,6 @@ impl Cache {
             let Some(d) = source else {
                 continue;
             };
-            if d.written != d.padded {
-                return Err("incomplete W0 source".into());
-            }
             out.reserve_exact(d.len);
             const BATCH: usize = RING_BYTES / size_of::<E4>();
             for first in (0..d.len).step_by(BATCH) {

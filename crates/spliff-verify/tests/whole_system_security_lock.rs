@@ -102,14 +102,24 @@ fn deployed_key_shapes() {
             assert_eq!(*actual, expected);
         }
     }
-    let stride = vk.terminal_key_slots.len() / PM60_RANK;
+    let direct_stride = vk.terminal_key_slots.len() / PM60_RANK;
+    let folded_key = vk.folded_terminal_key();
+    let folded_stride = folded_key.len() / PM60_RANK;
+    // The eager direct key must be an exact column-wise prefix of the full folded key.
+    for row in 0..PM60_RANK {
+        assert_eq!(
+            vk.terminal_key_slots[row * direct_stride..row * direct_stride + direct_stride],
+            folded_key[row * folded_stride..row * folded_stride + direct_stride]
+        );
+    }
     assert_eq!(hop::coordinate_limit(1), 13_312);
     assert_eq!(hop::coordinate_limit(2), 13_312);
     for p in PROFILES {
         assert!(
-            stride >= pcs::PCS_LEAF_MAX + pcs::PCS_ULO_RINGS + sumcheck::bank_width(p, 0, false)
+            folded_stride
+                >= pcs::PCS_LEAF_MAX + pcs::PCS_ULO_RINGS + sumcheck::bank_width(p, 0, false)
         );
-        assert!(stride >= hop::MULTI / PM60_D + sumcheck::bank_width(p, 32, false));
+        assert!(direct_stride >= hop::MULTI / PM60_D + sumcheck::bank_width(p, 32, false));
     }
 }
 

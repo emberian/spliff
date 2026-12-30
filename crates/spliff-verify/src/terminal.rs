@@ -370,8 +370,8 @@ pub fn verify<'a>(
     verify_direct(key.into(), p, tr, linear, rhs, None)
 }
 
-pub(crate) fn verify_direct(
-    key: Matrix<'_>,
+pub(crate) fn verify_direct<'a>(
+    key: impl Into<Matrix<'a>>,
     p: &SpliffProof,
     tr: Transcript,
     linear: &Rows,

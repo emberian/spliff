@@ -13,7 +13,7 @@ use std::{
     os::unix::{fs::OpenOptionsExt, io::AsRawFd},
     process::{Child, Command, Stdio},
     sync::Mutex,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 const N: usize = 256;
@@ -28,7 +28,14 @@ struct Mapping(*mut i8);
 unsafe impl Send for Mapping {}
 impl Drop for Mapping {
     fn drop(&mut self) {
+        const _: () = assert!(TILES % std::mem::size_of::<u64>() == 0);
+        // SAFETY: `self.0` is page-aligned with length `TILES` bytes;
+        // `Runner::drop` waits for the child before `mapping` drops.
         unsafe {
+            let ptr = self.0.cast::<u64>();
+            for i in 0..TILES / std::mem::size_of::<u64>() {
+                std::ptr::write_volatile(ptr.add(i), 0);
+            }
             libc::munmap(self.0.cast(), TILES);
         }
     }
@@ -74,6 +81,7 @@ impl Runner {
         let mapping = Mapping(ptr.cast());
         let python = std::env::var_os("SPLIFF_XDNA2_PYTHON").unwrap_or_else(|| "python3".into());
         let child = Command::new(python)
+            .current_dir("/")
             .args(["-B", "-u", "-c", include_str!("../xdna2/aie_worker.py")])
             .arg(format!("/proc/{}/fd/{fd}", std::process::id()))
             .arg(N.to_string())
@@ -100,16 +108,29 @@ impl Runner {
             events: libc::POLLIN,
             revents: 0,
         };
-        // SAFETY: one live descriptor, valid for this call.
-        match unsafe { libc::poll(&mut poll, 1, timeout) } {
-            -1 => return Err(io::Error::last_os_error()),
-            0 => {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "XDNA worker timeout",
-                ))
+        let deadline = Instant::now() + Duration::from_millis(timeout.max(0) as u64);
+        loop {
+            let remaining = deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+                .min(i32::MAX as u128) as i32;
+            // SAFETY: one live descriptor, valid for this call.
+            match unsafe { libc::poll(&mut poll, 1, remaining) } {
+                -1 => {
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(err);
+                }
+                0 => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "XDNA worker timeout",
+                    ))
+                }
+                _ => break,
             }
-            _ => (),
         }
         let mut ack = [0];
         pipe.read_exact(&mut ack)?;

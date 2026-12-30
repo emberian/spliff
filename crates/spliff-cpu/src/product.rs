@@ -13,6 +13,75 @@ pub(super) fn counts(isa: Isa, a: &[u32], b: &[u32], stride: usize) -> Vec<i32> 
     out
 }
 
+#[cfg(test)]
+pub(super) fn signed_counts(
+    isa: Isa,
+    diff: &[u32],
+    neg: &[u32],
+    bias: &[i32],
+    b: &[u32],
+    stride: usize,
+) -> Vec<i32> {
+    let mut out = Vec::new();
+    signed_counts_into(isa, diff, neg, bias, b, stride, &mut out);
+    out
+}
+
+/// Signed binary projection via `popcount((w ^ neg) & diff) - bias`,
+/// where `diff = pos ^ neg` and `bias = popcount(neg & diff)`.
+pub(super) fn signed_counts_into(
+    isa: Isa,
+    diff: &[u32],
+    neg: &[u32],
+    bias: &[i32],
+    b: &[u32],
+    stride: usize,
+    out: &mut Vec<i32>,
+) {
+    assert!(
+        stride > 0
+            && diff.len() == neg.len()
+            && diff.len().is_multiple_of(stride)
+            && b.len().is_multiple_of(stride)
+    );
+    let (m, n) = (diff.len() / stride, b.len() / stride);
+    assert_eq!(bias.len(), m);
+    out.resize(m * n, 0);
+    if m == 0 || n == 0 {
+        return;
+    }
+    match isa {
+        #[cfg(target_arch = "x86_64")]
+        Isa::Zen => unsafe { zen_signed(diff, neg, bias, b, stride, out) },
+        #[cfg(target_arch = "x86_64")]
+        Isa::Avx2 | Isa::Alder => unsafe { avx2_signed(diff, neg, bias, b, stride, out) },
+        #[cfg(target_arch = "aarch64")]
+        Isa::Neon if Isa::dotprod() => unsafe {
+            neon_signed_dotprod(diff, neg, bias, b, stride, out)
+        },
+        #[cfg(target_arch = "aarch64")]
+        Isa::Neon => unsafe { neon_signed(diff, neg, bias, b, stride, out) },
+        Isa::Scalar => {
+            for (i, ((d, neg_row), &row_bias)) in diff
+                .chunks_exact(stride)
+                .zip(neg.chunks_exact(stride))
+                .zip(bias)
+                .enumerate()
+            {
+                for (j, y) in b.chunks_exact(stride).enumerate() {
+                    let sum: i32 = d
+                        .iter()
+                        .zip(neg_row)
+                        .zip(y)
+                        .map(|((&d, &ng), &w)| ((w ^ ng) & d).count_ones() as i32)
+                        .sum();
+                    out[i * n + j] = sum - row_bias;
+                }
+            }
+        }
+    }
+}
+
 pub(super) fn counts_into(isa: Isa, a: &[u32], b: &[u32], stride: usize, out: &mut Vec<i32>) {
     assert!(stride > 0 && a.len().is_multiple_of(stride) && b.len().is_multiple_of(stride));
     let (m, n) = (a.len() / stride, b.len() / stride);
@@ -86,6 +155,36 @@ macro_rules! tiles {
     }};
 }
 
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+macro_rules! signed_tiles {
+    ($diff:ident, $neg:ident, $bias:ident, $b:ident, $stride:ident, $out:ident,
+     $rows:literal, $cols:literal, |$d:ident,$n:ident,$y:ident| $body:block) => {{
+        let (m, cols) = ($diff.len() / $stride, $b.len() / $stride);
+        let block = 32 / $cols * $cols;
+        for first in (0..cols).step_by(block) {
+            for i in (0..m).step_by($rows) {
+                let $d: [*const u32; $rows] =
+                    std::array::from_fn(|r| $diff.as_ptr().add((i + r).min(m - 1) * $stride));
+                let $n: [*const u32; $rows] =
+                    std::array::from_fn(|r| $neg.as_ptr().add((i + r).min(m - 1) * $stride));
+                for j in (first..cols.min(first + block)).step_by($cols) {
+                    let $y: [*const u32; $cols] =
+                        std::array::from_fn(|c| $b.as_ptr().add((j + c).min(cols - 1) * $stride));
+                    let values: [[i32; $cols]; $rows] = $body;
+                    for (r, row) in values.iter().take(m - i).enumerate() {
+                        let row_bias = $bias[i + r];
+                        let len = (cols - j).min($cols);
+                        let dst = &mut $out[(i + r) * cols + j..][..len];
+                        for (dst, &val) in dst.iter_mut().zip(&row[..len]) {
+                            *dst = val - row_bias;
+                        }
+                    }
+                }
+            }
+        }
+    }};
+}
+
 // Both NEON paths accumulate directly into sixteen 32-bit vectors.
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
@@ -132,6 +231,72 @@ unsafe fn neon_tile<const DOT: bool>(
             let mut s = vaddvq_u32(sums[r][c]);
             for k in full..stride {
                 s += (*x[r].add(k) & *y[c].add(k)).count_ones();
+            }
+            s as i32
+        })
+    })
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn neon_signed(
+    diff: &[u32],
+    neg: &[u32],
+    bias: &[i32],
+    b: &[u32],
+    stride: usize,
+    out: &mut [i32],
+) {
+    signed_tiles!(diff, neg, bias, b, stride, out, 4, 4, |d, n, y| {
+        neon_signed_tile::<false>(d, n, y, stride)
+    });
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,dotprod")]
+unsafe fn neon_signed_dotprod(
+    diff: &[u32],
+    neg: &[u32],
+    bias: &[i32],
+    b: &[u32],
+    stride: usize,
+    out: &mut [i32],
+) {
+    signed_tiles!(diff, neg, bias, b, stride, out, 4, 4, |d, n, y| {
+        neon_signed_tile::<true>(d, n, y, stride)
+    });
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn neon_signed_tile<const DOT: bool>(
+    d: [*const u32; 4],
+    n: [*const u32; 4],
+    y: [*const u32; 4],
+    stride: usize,
+) -> [[i32; 4]; 4] {
+    let full = stride / 4 * 4;
+    let mut sums = [[vdupq_n_u32(0); 4]; 4];
+    for k in (0..full).step_by(4) {
+        let right = y.map(|p| vld1q_u8(p.add(k).cast()));
+        for r in 0..4 {
+            let diff = vld1q_u8(d[r].add(k).cast());
+            let neg = vld1q_u8(n[r].add(k).cast());
+            for c in 0..4 {
+                let counts = vcntq_u8(vandq_u8(veorq_u8(right[c], neg), diff));
+                sums[r][c] = if DOT {
+                    vdotq_u32(sums[r][c], counts, vdupq_n_u8(1))
+                } else {
+                    vpadalq_u16(sums[r][c], vpaddlq_u8(counts))
+                };
+            }
+        }
+    }
+    std::array::from_fn(|r| {
+        std::array::from_fn(|c| {
+            let mut s = vaddvq_u32(sums[r][c]);
+            for k in full..stride {
+                s += ((*y[c].add(k) ^ *n[r].add(k)) & *d[r].add(k)).count_ones();
             }
             s as i32
         })
@@ -213,6 +378,74 @@ unsafe fn avx2_tile(x: [*const u32; 3], y: [*const u32; 3], stride: usize) -> [[
 }
 
 #[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,popcnt")]
+unsafe fn avx2_signed(
+    diff: &[u32],
+    neg: &[u32],
+    bias: &[i32],
+    b: &[u32],
+    stride: usize,
+    out: &mut [i32],
+) {
+    signed_tiles!(diff, neg, bias, b, stride, out, 2, 3, |d, n, y| {
+        avx2_signed_tile(d, n, y, stride)
+    });
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,popcnt")]
+#[inline(never)]
+unsafe fn avx2_signed_tile(
+    d: [*const u32; 2],
+    n: [*const u32; 2],
+    y: [*const u32; 3],
+    stride: usize,
+) -> [[i32; 3]; 2] {
+    let lut = _mm256_broadcastsi128_si256(_mm_setr_epi8(
+        0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4,
+    ));
+    let nibble = _mm256_set1_epi8(15);
+    let zero = _mm256_setzero_si256();
+    let full = stride / 8 * 8;
+    let mut total = [[zero; 3]; 2];
+    // 31 * 8 = 248. Widen only at block boundaries.
+    for base in (0..full).step_by(31 * 8) {
+        let mut bytes = [[zero; 3]; 2];
+        for k in (base..full.min(base + 31 * 8)).step_by(8) {
+            let right = y.map(|p| _mm256_loadu_si256(p.add(k).cast()));
+            for r in 0..2 {
+                let diff = _mm256_loadu_si256(d[r].add(k).cast());
+                let neg = _mm256_loadu_si256(n[r].add(k).cast());
+                for c in 0..3 {
+                    let v = _mm256_and_si256(_mm256_xor_si256(right[c], neg), diff);
+                    let lo = _mm256_shuffle_epi8(lut, _mm256_and_si256(v, nibble));
+                    let hi = _mm256_shuffle_epi8(
+                        lut,
+                        _mm256_and_si256(_mm256_srli_epi16::<4>(v), nibble),
+                    );
+                    bytes[r][c] = _mm256_add_epi8(bytes[r][c], _mm256_add_epi8(lo, hi));
+                }
+            }
+        }
+        for r in 0..2 {
+            for c in 0..3 {
+                total[r][c] = _mm256_add_epi64(total[r][c], _mm256_sad_epu8(bytes[r][c], zero));
+            }
+        }
+    }
+    std::array::from_fn(|r| {
+        std::array::from_fn(|c| {
+            let lanes = std::mem::transmute::<__m256i, [u64; 4]>(total[r][c]);
+            let mut sum = lanes.into_iter().sum::<u64>() as i32;
+            for k in full..stride {
+                sum += ((*y[c].add(k) ^ *n[r].add(k)) & *d[r].add(k)).count_ones() as i32;
+            }
+            sum
+        })
+    })
+}
+
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512vpopcntdq")]
 unsafe fn zen(a: &[u32], b: &[u32], stride: usize, out: &mut [i32]) {
     tiles!(a, b, stride, out, 6, 4, |x, y| { zen_tile(x, y, stride) });
@@ -237,6 +470,61 @@ unsafe fn zen_tile(x: [*const u32; 6], y: [*const u32; 4], stride: usize) -> [[i
                     sums[r][c] = _mm512_add_epi64(
                         sums[r][c],
                         _mm512_popcnt_epi64(_mm512_and_si512(left, right[c])),
+                    );
+                }
+            }
+        }};
+    }
+    for k in (0..full).step_by(16) {
+        step!(|p: *const u32| _mm512_loadu_si512(p.add(k).cast()));
+    }
+    if tail != 0 {
+        step!(|p: *const u32| _mm512_maskz_loadu_epi32(tail, p.add(full).cast()));
+    }
+    sums.map(|row| row.map(|sum| _mm512_reduce_add_epi64(sum) as i32))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512vpopcntdq")]
+unsafe fn zen_signed(
+    diff: &[u32],
+    neg: &[u32],
+    bias: &[i32],
+    b: &[u32],
+    stride: usize,
+    out: &mut [i32],
+) {
+    signed_tiles!(diff, neg, bias, b, stride, out, 6, 4, |d, n, y| {
+        zen_signed_tile(d, n, y, stride)
+    });
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512vpopcntdq")]
+#[inline(never)]
+unsafe fn zen_signed_tile(
+    d: [*const u32; 6],
+    n: [*const u32; 6],
+    y: [*const u32; 4],
+    stride: usize,
+) -> [[i32; 4]; 6] {
+    let full = stride / 16 * 16;
+    let tail = (1u16 << (stride % 16)) - 1;
+    let mut sums = [[_mm512_setzero_si512(); 4]; 6];
+    macro_rules! step {
+        ($load:expr) => {{
+            let load = $load;
+            let right = y.map(load);
+            for r in 0..6 {
+                let diff = load(d[r]);
+                let neg = load(n[r]);
+                for c in 0..4 {
+                    // 0x28 = (A ^ B) & C for A = right[c], B = neg, C = diff.
+                    sums[r][c] = _mm512_add_epi64(
+                        sums[r][c],
+                        _mm512_popcnt_epi64(_mm512_ternarylogic_epi32::<0x28>(
+                            right[c], neg, diff,
+                        )),
                     );
                 }
             }
@@ -510,6 +798,35 @@ fn packed_product_tiles_and_byte_overflow_boundary() {
                         "{v:?} stride {stride}"
                     );
                 }
+            }
+            let pos = a;
+            let neg = &b[..7 * stride];
+            let mut diff = Vec::with_capacity(pos.len());
+            let mut bias = Vec::with_capacity(7);
+            for (p_row, n_row) in pos.chunks_exact(stride).zip(neg.chunks_exact(stride)) {
+                let mut acc = 0u32;
+                for (&p, &n) in p_row.iter().zip(n_row) {
+                    let d = p ^ n;
+                    diff.push(d);
+                    acc += (d & n).count_ones();
+                }
+                bias.push(acc as i32);
+            }
+            let pos_ref = counts(Isa::Scalar, pos, b, stride);
+            let neg_ref = counts(Isa::Scalar, neg, b, stride);
+            let signed_ref: Vec<i32> = pos_ref.iter().zip(&neg_ref).map(|(x, y)| x - y).collect();
+            #[cfg(target_arch = "aarch64")]
+            if variants.contains(&Isa::Neon) {
+                let mut plain = vec![0; signed_ref.len()];
+                unsafe { neon_signed(&diff, neg, &bias, b, stride, &mut plain) };
+                assert_eq!(plain, signed_ref);
+            }
+            for &v in &variants {
+                assert_eq!(
+                    signed_counts(v, &diff, neg, &bias, b, stride),
+                    signed_ref,
+                    "{v:?} signed stride {stride}"
+                );
             }
         }
     }

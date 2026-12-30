@@ -59,6 +59,9 @@ pub fn fits(s: &SrelBundle, n: &[usize]) -> bool {
 }
 
 pub fn layout(s: &SrelBundle, tables: &[TableFoldSummary], stmt: &[u8]) -> Option<Layout> {
+    if s.has_uniform_columns() {
+        return None;
+    }
     let n = tables
         .iter()
         .map(|t| usize::try_from(t.active_rows).ok())

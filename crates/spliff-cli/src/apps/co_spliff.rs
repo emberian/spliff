@@ -7,7 +7,8 @@ use spliff_core::{SrelBundle, TableSpec};
 use spliff_prover::{stage1::TraceSink, FoldedTableState, ProveError, TableInputStream};
 use spliff_verify::links::fold::TAU;
 
-const CASES: [&str; 6] = [
+const CASES: [&str; 7] = [
+    "spl",
     "shielded",
     "simon128",
     "gram128",
@@ -197,6 +198,7 @@ fn run_relation(w: &Witness, vk: Option<&VerifierKey>) -> Result<Sample> {
 
 fn measure(name: &str, csv: bool, files: Files) -> Result<()> {
     let witness = match name {
+        "spl" => Some(zkml_and_contracts::contract("spl", 1)?),
         "shielded" => Some(zkml_and_contracts::contract("shielded-transfer", 1)?),
         "simon128" => Some(spliff_apps::co_spliff::simon128()?),
         "blake3" | "sha256" => Some(hashes::batch(hashes::Hash::parse(name)?, 1, false)?),
@@ -205,8 +207,17 @@ fn measure(name: &str, csv: bool, files: Files) -> Result<()> {
     };
     let vk = witness
         .as_ref()
-        .filter(|_| matches!(name, "shielded" | "simon128"))
+        .filter(|_| matches!(name, "spl" | "shielded" | "simon128"))
         .map(|w| VerifierKey::from_srel(w.srel.clone()));
+    let (srel_file, stmt_file, out_file) = if vk.is_some() {
+        (
+            open_output(files.srel)?,
+            open_output(files.statement)?,
+            open_output(files.out)?,
+        )
+    } else {
+        (None, None, None)
+    };
     let sample = || match &witness {
         Some(w) => run_relation(w, vk.as_ref()),
         None => run_gram(if name == "gram128" { 128 } else { 1024 }),
@@ -247,15 +258,9 @@ fn measure(name: &str, csv: bool, files: Files) -> Result<()> {
         samples.sort_unstable();
         verify_us = format!("{:.3}", samples[10].as_secs_f64() * 1e6);
         proof_bytes = s.proof.len().to_string();
-        if let Some(path) = files.srel {
-            save(path, &encoded)?;
-        }
-        if let Some(path) = files.statement {
-            save(path, &w.statement)?;
-        }
-        if let Some(path) = files.out {
-            save(path, &s.proof)?;
-        }
+        write_output(srel_file, &encoded)?;
+        write_output(stmt_file, &w.statement)?;
+        write_output(out_file, &s.proof)?;
     }
     let t = s.traffic;
     let on = t.online();
@@ -314,9 +319,9 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
         match flag.as_str() {
             "--csv" => csv = true,
             "--out" | "--statement" | "--srel"
-                if !matches!(case.as_str(), "shielded" | "simon128") =>
+                if !matches!(case.as_str(), "spl" | "shielded" | "simon128") =>
             {
-                return Err("receipt export requires shielded or simon128".into())
+                return Err("receipt export requires spl, shielded or simon128".into())
             }
             "--out" => files.out = Some(path()?),
             "--srel" => files.srel = Some(path()?),

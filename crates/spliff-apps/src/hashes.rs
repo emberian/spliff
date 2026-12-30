@@ -500,13 +500,10 @@ fn round_table(
 }
 
 fn emitted(hash: Hash) -> Result<Option<SrelBundle>> {
-    let dir = std::env::var_os("SPLIFF_SREL_DIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../srel"));
-    let path = dir.join(format!("{}.srel", hash.name()));
-    if !path.try_exists()? && std::env::var_os("SPLIFF_SREL_DIR").is_none() {
+    let Some(dir) = std::env::var_os("SPLIFF_SREL_DIR").map(std::path::PathBuf::from) else {
         return Ok(None);
-    }
+    };
+    let path = dir.join(format!("{}.srel", hash.name()));
     let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     let b = SrelBundle::decode(&bytes).ok_or("invalid hash .srel")?;
     if b.tables.len() != 1

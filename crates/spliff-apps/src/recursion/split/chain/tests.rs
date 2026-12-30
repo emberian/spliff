@@ -242,6 +242,21 @@ fn broken_links(srel: &SrelBundle, rows: &[Vec<Vec<bool>>]) -> Vec<usize> {
             .iter()
             .enumerate()
             .all(|(i, &bit)| bit == (v >> i & 1 != 0)),
+        WireLink::Product {
+            table,
+            a,
+            b,
+            out,
+            a_bits,
+            b_bits,
+        } => {
+            let read = |row: &[bool], start: u32, n: u8| {
+                (0..usize::from(n)).fold(0u64, |v, i| v | (u64::from(row[start as usize + i]) << i))
+            };
+            rows[table as usize].iter().all(|row| {
+                read(row, a, a_bits) * read(row, b, b_bits) == read(row, out, a_bits + b_bits)
+            })
+        }
         _ => panic!("unexpected link"),
     };
     (0..links.len()).filter(|&i| !holds(&links[i])).collect()

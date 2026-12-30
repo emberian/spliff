@@ -422,7 +422,10 @@ fn execute(
     use spliff_verify::links::fold::{alpha, MAGIC};
     let explicit_private_router = matches!(
         s.name.as_str(),
-        "qwen4-35b-a3b/routed-private" | "qwen4-35b-a3b/routed-public"
+        "qwen4-35b-a3b/routed-private"
+            | "qwen4-35b-a3b/routed-public"
+            | "qwen4-35b-a3b/unbound-replay-private"
+            | "qwen4-35b-a3b/unbound-replay-public"
     );
     if (!fold_only && !spliff_verify::links::required(s)) || explicit_private_router {
         return Err(ProveError::Unsupported);
@@ -540,7 +543,13 @@ pub(crate) fn direct(
         }
     }
     m.check()?;
+    let end = l.m + pads * spliff_verify::small_links::PAD_COORDS;
+    let pads = pad_values(x.get(l.m..end)?);
     let mut io = Sender::new(&m);
-    spliff_verify::small_links::tie(sys, s, l, tr, &mut io)?;
-    Some(crate::pcs::E4Sink::from(io.messages).finish())
+    let mut sess = protocol::Session::prove(&mut io, &pads);
+    spliff_verify::small_links::tie(sys, s, l, tr, &mut sess)?;
+    if sess.pads() != pads.len() || sys.coords != end {
+        return None;
+    }
+    Some(crate::pcs::E4Sink::from(sess.wire).finish())
 }

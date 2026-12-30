@@ -1,32 +1,170 @@
 #version 460
 #extension GL_ARB_gpu_shader_int64 : require
-layout(local_size_x=64) in;
+#extension GL_GOOGLE_include_directive : require
+#include "field.glsl"
+layout(local_size_x=128) in;
 layout(std430,binding=0) buffer Arena { uint64_t a[]; };
 layout(std430,binding=1) readonly buffer Trace { uint64_t w[]; };
 layout(push_constant) uniform Params {
-    uint base,pitch,wr,k,np,pack,first,sb,rank,dst;
+    uint base,pitch,wr,k,np,pack,first,sb,cols,spec,dst,mode;
 } p;
-const uint64_t P=(1ul<<60)-399ul;
-uint64_t reduce60(uint64_t v) {
-    v=(v&((1ul<<60)-1))+(v>>60)*399ul;
-    return min(v,v-P);
-}
-// Negacyclic convolution. The key access pattern is independent of W.
+shared uint64_t sh[128];
+// Two-pass frequency-domain PM60 commitment shared across all 12 ranks:
+// mode 0 computes each witness word's 128-point spectrum once;
+// mode 1 accumulates the pointwise dot per rank and inverts to Ring60.
 void main() {
-    uint i=gl_LocalInvocationID.x,u=p.first+gl_WorkGroupID.x;
-    uint cols=min(512u,p.wr*p.pack-512*p.sb);
-    uint64_t sum=0;
-    for(uint c=0;c<cols;c++) {
-        uint j=512*p.sb+c, panel=u/p.k*p.pack+j/p.wr;
-        uint64_t bits=panel<p.np?w[p.base/2+(panel*p.k+u%p.k)*(p.pitch/2)+j%p.wr]:0ul;
-        uint key=(512*p.rank+c)*64;
-        for(uint start=0;start<64;start+=8) {
-            for(uint b=start;b<start+8;b++) {
-                uint64_t x=a[key+((i-b)&63)];
-                sum+=(i<b?P-x:x)&(0ul-((bits>>b)&1ul));
-            }
-            sum=reduce60(sum);
+    uint tid=gl_LocalInvocationID.x;
+    if(p.mode==0u) {
+        uint c=gl_WorkGroupID.x, r=gl_WorkGroupID.y;
+        uint u=p.first+r;
+        if(tid<64u) {
+            uint j=512u*p.sb+c, panel=(u/p.k)*p.pack+j/p.wr;
+            uint64_t bits=panel<p.np
+                ? w[p.base/2u+(panel*p.k+u%p.k)*(p.pitch/2u)+j%p.wr]
+                : 0ul;
+            sh[tid]=(bits>>tid)&1ul;
         }
+        barrier();
+        // Stage N = 32 on {0, 1} bits uses a branchless mask instead of mul60.
+        if(tid<32u) {
+            uint64_t x=sh[tid];
+            uint64_t t=FWD[1]&(0ul-sh[tid+32u]);
+            sh[tid]=add60(x,t);
+            sh[tid+32u]=sub60(x,t);
+        }
+        barrier();
+        // Stages N = 16 and N = 8 of the negacyclic ring split.
+        for(uint step=1u;step<3u;step++) {
+            uint n=32u>>step;
+            if(tid<32u) {
+                uint i=tid/n, j=tid&(n-1u);
+                uint base=i*(2u*n)+j;
+                uint64_t x=sh[base];
+                uint64_t t=mul60(sh[base+n],FWD[(1u<<step)+i]);
+                sh[base]=add60(x,t);
+                sh[base+n]=sub60(x,t);
+            }
+            barrier();
+        }
+        // Fused zero-padded duplicate (8 -> 16) and stage N = 4 of the 16-point NTT.
+        uint64_t lo_out=0ul, hi_out=0ul;
+        uint dst_base=0u;
+        if(tid<64u) {
+            uint slot=tid>>3, i=(tid>>2)&1u, j=tid&3u;
+            uint64_t x=sh[(slot<<3)+j];
+            uint64_t y=sh[(slot<<3)+j+4u];
+            uint64_t t=i==0u?y:mul60(y,FWD[1]);
+            lo_out=add60(x,t);
+            hi_out=sub60(x,t);
+            dst_base=(slot<<4)+(i<<3)+j;
+        }
+        barrier();
+        if(tid<64u) {
+            sh[dst_base]=lo_out;
+            sh[dst_base+4u]=hi_out;
+        }
+        barrier();
+        // Stage N = 2 of the 16-point NTT.
+        if(tid<64u) {
+            uint slot=tid>>3, i=(tid>>1)&3u, j=tid&1u;
+            uint base=(slot<<4)+(i<<2)+j;
+            uint64_t x=sh[base], y=sh[base+2u];
+            uint64_t t=i==0u?y:mul60(y,FWD[i]);
+            sh[base]=add60(x,t);
+            sh[base+2u]=sub60(x,t);
+        }
+        barrier();
+        // Stage N = 1 of the 16-point NTT.
+        if(tid<64u) {
+            uint slot=tid>>3, i=tid&7u;
+            uint base=(slot<<4)+(i<<1);
+            uint64_t x=sh[base], y=sh[base+1u];
+            uint64_t t=i==0u?y:mul60(y,FWD[i]);
+            sh[base]=add60(x,t);
+            sh[base+1u]=sub60(x,t);
+        }
+        barrier();
+        a[p.spec/2u+(r*p.cols+c)*128u+tid]=sh[tid];
+        sh[tid]=0ul;
+        memoryBarrierShared();
+        barrier();
+        return;
     }
-    a[p.dst/2+64*gl_WorkGroupID.x+i]=sum;
+    // Mode 1: pointwise frequency dot for (row r, rank) followed by inverse NTT + ring fold.
+    uint r=gl_WorkGroupID.x, rank=gl_WorkGroupID.y;
+    uint spec_row=p.spec/2u+r*p.cols*128u+tid;
+    uint key_row=rank*512u*128u+tid;
+    uint64_t sum=0ul;
+    for(uint chunk=0u;chunk<p.cols;chunk+=64u) {
+        Wide acc=Wide(0ul,0ul);
+        uint end=min(chunk+64u,p.cols);
+        for(uint c=chunk;c<end;c++) {
+            mac(acc,a[spec_row+c*128u],a[key_row+c*128u]);
+        }
+        sum=add60(sum,finish60(acc));
+    }
+    sh[tid]=sum;
+    barrier();
+    // Inverse 16-point NTT: stage N = 1.
+    if(tid<64u) {
+        uint slot=tid>>3, i=tid&7u;
+        uint base=(slot<<4)+(i<<1);
+        uint64_t x=sh[base], y=sh[base+1u];
+        uint64_t d=sub60(x,y);
+        sh[base]=add60(x,y);
+        sh[base+1u]=i==0u?d:mul60(d,INV[i]);
+    }
+    barrier();
+    // Inverse 16-point NTT: stage N = 2.
+    if(tid<64u) {
+        uint slot=tid>>3, i=(tid>>1)&3u, j=tid&1u;
+        uint base=(slot<<4)+(i<<2)+j;
+        uint64_t x=sh[base], y=sh[base+2u];
+        uint64_t d=sub60(x,y);
+        sh[base]=add60(x,y);
+        sh[base+2u]=i==0u?d:mul60(d,INV[i]);
+    }
+    barrier();
+    // Inverse 16-point NTT: stage N = 4.
+    if(tid<64u) {
+        uint slot=tid>>3, i=(tid>>2)&1u, j=tid&3u;
+        uint base=(slot<<4)+(i<<3)+j;
+        uint64_t x=sh[base], y=sh[base+4u];
+        uint64_t d=sub60(x,y);
+        sh[base]=add60(x,y);
+        sh[base+4u]=i==0u?d:mul60(d,INV[i]);
+    }
+    barrier();
+    // Fused final butterfly, X^8 = twist fold, and /16 scaling -> 64 slot coeffs.
+    uint64_t slot_val=0ul;
+    if(tid<64u) {
+        uint slot=tid>>3, j=tid&7u;
+        uint64_t x=sh[(slot<<4)+j];
+        uint64_t y=sh[(slot<<4)+j+8u];
+        uint64_t lo=div8_60(x);
+        uint64_t hi=j==7u?0ul:mul60(sub60(x,y),FOLD[slot]);
+        slot_val=add60(lo,hi);
+    }
+    barrier();
+    if(tid<64u) sh[tid]=slot_val;
+    barrier();
+    // Inverse negacyclic ring split: stages N = 8, 16, 32.
+    for(uint step=0u;step<3u;step++) {
+        uint n=8u<<step;
+        uint blocks=32u/n;
+        if(tid<32u) {
+            uint i=tid/n, j=tid&(n-1u);
+            uint base=i*(2u*n)+j;
+            uint64_t x=sh[base], y=sh[base+n];
+            sh[base]=add60(x,y);
+            sh[base+n]=mul60(sub60(x,y),INV[blocks+i]);
+        }
+        barrier();
+    }
+    if(tid<64u) {
+        a[p.dst/2u+(rank*gl_NumWorkGroups.x+r)*64u+tid]=div8_60(sh[tid]);
+    }
+    sh[tid]=0ul;
+    memoryBarrierShared();
+    barrier();
 }

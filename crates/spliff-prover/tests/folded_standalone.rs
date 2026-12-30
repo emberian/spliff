@@ -1,4 +1,4 @@
-//! End-to-end tests of the Universal Standalone Zero-Replay Hiding `SPLF60` Closure (`columns = 3`).
+//! End-to-end tests of the Universal Standalone Zero-Replay `SPLF60` Closure (`columns = 3`).
 use spliff_core::{srel::SparseRow, BitSliceOp::*, SrelBundle, TableSpec, TerminalProfile};
 use spliff_prover::{folded::prove_folded_standalone, TableInputStream};
 use spliff_verify::VerifierKey;
@@ -318,6 +318,12 @@ fn ragged_standalone_above_27_bits() {
     let n = 128 * 1024 + 1;
     let mut statement = vec![0xaa; (n + 8usize).div_ceil(8)];
     *statement.last_mut().unwrap() = 0;
+    statement.extend_from_slice(b"SPLIFF-APP\x01");
+    statement.extend_from_slice(&(vk.srel.name.len() as u32).to_le_bytes());
+    statement.extend_from_slice(vk.srel.name.as_bytes());
+    statement.extend_from_slice(&0u64.to_le_bytes());
+    statement.extend_from_slice(&8u64.to_le_bytes());
+    statement.extend_from_slice(&(n as u64).to_le_bytes());
     let l = spliff_verify::links::fold::Layout::new(&vk.srel, vec![8, n], &statement).unwrap();
     let fl = spliff_verify::folded::FoldedLayout::new(&vk.srel, &l).unwrap();
     assert_eq!(fl.log_j, 28);
@@ -332,6 +338,30 @@ fn ragged_standalone_above_27_bits() {
     assert!(vk.verify(&statement, &proof));
     statement[0] ^= 1;
     assert!(!vk.verify(&statement, &proof));
+}
+
+struct UniformStream {
+    rows: u64,
+    tamper_row: Option<u64>,
+}
+impl TableInputStream for UniformStream {
+    fn total_rows(&self) -> u64 {
+        self.rows
+    }
+    fn fill_batch(&self, start: u64, count: usize, pub_out: &mut [u32], h: &mut [u32]) {
+        for i in 0..count {
+            let row = start + i as u64;
+            // Wire 2 = public input (always 1), wire 3 = private hint (1, flipped to 0 on tamper_row).
+            // Wire 4 = wire 2 AND wire 3 satisfies TableSpec locally on EVERY row, including tamper_row!
+            pub_out[i] = 1;
+            let hint = if self.tamper_row == Some(row) {
+                0u32
+            } else {
+                1u32
+            };
+            h[i / 32] |= hint << (i % 32);
+        }
+    }
 }
 
 #[test]
@@ -400,4 +430,141 @@ fn b4_rank6_scalar_and_simd() {
         bad_stmt[0] ^= 1;
         assert!(!vk.verify(&bad_stmt, &p_simd));
     }
+}
+
+#[test]
+fn offdiag_gram_uniform_columns_zero_overhead_and_adversarial_tamper() {
+    use spliff_core::PrivacyMode;
+    use spliff_cpu::CpuEngine;
+    use spliff_prover::{prove_b4_standalone_with_engine, ProveError};
+    use spliff_verify::{folded::FoldedLayout, links::fold::Layout};
+
+    let t = TableSpec {
+        name: "shared_secret_cols".into(),
+        num_wires: 5,
+        public_ties: 1,
+        num_hints: 1,
+        onehot_chunks: vec![],
+        constraints: vec![SparseRow::product(vec![(4, 1)], 2, 3)],
+        forward_schedule: vec![
+            Hint {
+                dst: 3,
+                hint_idx: 0,
+            },
+            And { dst: 4, a: 2, b: 3 },
+        ],
+    };
+    let plain = SrelBundle {
+        name: "uniform_cols_test".into(),
+        tables: vec![t],
+        shout_roms: vec![],
+        twist_memories: vec![],
+        hotwire: None,
+    };
+    let uniform = plain.clone().with_uniform_columns();
+    assert!(uniform.has_uniform_columns());
+    assert!(!uniform.has_link_protocol());
+
+    let n = 128usize;
+    let stmt = vec![0xffu8; n / 8];
+    let l = Layout::new(&uniform, vec![n], &stmt).unwrap();
+    let fl = FoldedLayout::new(&uniform, &l).unwrap();
+    assert!(
+        !fl.non_linear,
+        "Off-Diagonal Gram check must use 0 Hotwire sumcheck rounds"
+    );
+    assert_eq!(fl.uniform_chain, n);
+
+    let vk_plain = VerifierKey::from_srel(plain);
+    let vk_uniform = VerifierKey::from_srel(uniform.clone());
+    // Also test Wasm single-table decoder path!
+    let (decoded_single, digest) =
+        SrelBundle::decode_single_table_for_verify(&uniform.encode()).unwrap();
+    let vk_wasm = VerifierKey::from_srel_with_digest(decoded_single, digest);
+
+    let honest = UniformStream {
+        rows: n as u64,
+        tamper_row: None,
+    };
+    let p_plain =
+        prove_folded_standalone(&vk_plain, &stmt, &[&honest], TerminalProfile::ZeroAbortZk)
+            .expect("plain prove failed");
+    let p_uniform =
+        prove_folded_standalone(&vk_uniform, &stmt, &[&honest], TerminalProfile::ZeroAbortZk)
+            .expect("uniform prove failed");
+    // Zero extra proof bytes on the wire! (ZeroAbortZk uses deterministic seed or identical structure;
+    // verify both prove & verify cleanly and check Wasm single-table path.)
+    assert!(vk_uniform.verify(&stmt, &p_uniform));
+    assert!(vk_wasm.verify_single_table(&stmt, &p_uniform));
+    // Verify identical sumcheck round count (0 extra rounds!).
+    let parsed_plain = spliff_core::SpliffProof::from_bytes(&p_plain).unwrap();
+    let parsed_uniform = spliff_core::SpliffProof::from_bytes(&p_uniform).unwrap();
+    assert_eq!(
+        parsed_uniform.sumcheck_rounds.len(),
+        parsed_plain.sumcheck_rounds.len(),
+        "Off-Diagonal Gram check must add 0 sumcheck rounds and 0 round bytes"
+    );
+    assert_eq!(
+        parsed_uniform.cascade_commitments.len(),
+        parsed_plain.cascade_commitments.len(),
+        "Off-Diagonal Gram check must add 0 commitments"
+    );
+
+    // Also works with B4 rank-6 standalone at K = 256!
+    let n256 = 256usize;
+    let stmt256 = vec![0xffu8; n256 / 8];
+    let honest256 = UniformStream {
+        rows: n256 as u64,
+        tamper_row: None,
+    };
+    let engine = CpuEngine::new();
+    let p_b4 = prove_b4_standalone_with_engine(
+        &engine,
+        &vk_uniform,
+        &stmt256,
+        &[&honest256],
+        PrivacyMode::ZkConstantTime,
+        TerminalProfile::ZeroAbortZk,
+    )
+    .expect("uniform b4 rank-6 prove failed");
+    assert!(vk_uniform.verify(&stmt256, &p_b4));
+    assert!(vk_wasm.verify_single_table(&stmt256, &p_b4));
+
+    // Adversarial tamper: flip 1 private hint bit in column 7 while keeping column 7
+    // 100% locally valid under TableSpec (wire 2=1, wire 3=0, wire 4=0 satisfies 2*3=4!).
+    let tampered = UniformStream {
+        rows: n as u64,
+        tamper_row: Some(7),
+    };
+    // Confirm the tampered witness is 100% locally valid on the plain (non-uniform) relation!
+    let p_plain_tampered =
+        prove_folded_standalone(&vk_plain, &stmt, &[&tampered], TerminalProfile::ZeroAbortZk)
+            .expect("column-7 tampered witness must be locally valid under TableSpec");
+    assert!(vk_plain.verify(&stmt, &p_plain_tampered));
+
+    // On the Off-Diagonal Gram uniform relation, column 7 mismatch MUST be rejected!
+    let err = prove_folded_standalone(
+        &vk_uniform,
+        &stmt,
+        &[&tampered],
+        TerminalProfile::ZeroAbortZk,
+    )
+    .expect_err("column-7 1-bit tamper MUST be rejected by Off-Diagonal Gram check");
+    assert!(matches!(err, ProveError::InvalidRow));
+
+    // Also rejected on B4 rank-6 standalone!
+    let tampered256 = UniformStream {
+        rows: n256 as u64,
+        tamper_row: Some(7),
+    };
+    let err_b4 = prove_b4_standalone_with_engine(
+        &engine,
+        &vk_uniform,
+        &stmt256,
+        &[&tampered256],
+        PrivacyMode::ZkConstantTime,
+        TerminalProfile::ZeroAbortZk,
+    )
+    .expect_err("column-7 1-bit tamper MUST be rejected in B4 rank-6 standalone");
+    assert!(matches!(err_b4, ProveError::InvalidRow));
 }

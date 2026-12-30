@@ -61,39 +61,78 @@ fn windows(p: &Nat, d: &Nat, mut base: Point) -> Vec<Vec<Point>> {
         .collect()
 }
 
-// Pack all 64 windows into one row per signature. Giving each
-// window a separate table exceeds the folded tensor address budget
-// when composed with the slot's tall lattice table.
-const WINDOW: usize = 40 + 1024;
-fn lookup(bs: &[Vec<Point>], neg: &[Vec<Point>]) -> TableSpec {
-    // Two four-bit digits, two one-hot selectors and four coordinates.
-    let mut t = table("", (64 * WINDOW) as u32);
-    for (i, (b, a)) in bs.iter().zip(neg).enumerate() {
-        let base = (i * WINDOW) as u32;
-        for (k, rom) in [b, a].into_iter().enumerate() {
-            let sel = base + 10 + 16 * k as u32;
-            t.onehot_chunks.push(OneHotChunkSpec {
-                base_wire: sel,
-                log_width: 4,
-            });
-            for j in 0..4 {
-                let bit = base + 2 + 4 * k as u32 + j;
-                linear(
-                    &mut t,
-                    std::iter::once((bit, -1))
-                        .chain((0..16).filter(|&v| v >> j & 1 != 0).map(|v| (sel + v, 1))),
-                );
+fn joint_windows(p: &Nat, d: &Nat, bs: &[Vec<Point>], neg: &[Vec<Point>]) -> Vec<Point> {
+    let total = 64 * 256;
+    let mut nums = Vec::with_capacity(total);
+    let mut dens = Vec::with_capacity(2 * total);
+    for (b, a) in bs.iter().zip(neg) {
+        for (u, v) in a {
+            for (x, y) in b {
+                let t = (d * x % p) * (u * y % p) % p * v % p;
+                nums.push(((x * v + y * u) % p, (x * u + y * v) % p));
+                dens.push((&t + 1u8) % p);
+                dens.push((p + 1u8 - &t) % p);
             }
-            for j in 0..512 {
-                let dst = base + 42 + 512 * k as u32 + j;
-                let mut terms = vec![(dst, -1)];
-                for (i, (x, y)) in rom.iter().enumerate() {
-                    if (if j < 256 { x } else { y }).bit(u64::from(j % 256)) {
-                        terms.push((sel + i as u32, 1));
-                    }
-                }
-                linear(&mut t, terms);
-            }
+        }
+    }
+    let mut prefix = Vec::with_capacity(dens.len());
+    let mut acc = Nat::from(1u8);
+    for den in &dens {
+        prefix.push(acc.clone());
+        acc = &acc * den % p;
+    }
+    let mut inv = acc.modinv(p).unwrap();
+    let mut invs = vec![Nat::from(0u8); dens.len()];
+    for idx in (0..dens.len()).rev() {
+        invs[idx] = &inv * &prefix[idx] % p;
+        inv = &inv * &dens[idx] % p;
+    }
+    nums.into_iter()
+        .enumerate()
+        .map(|(idx, (nx, ny))| (nx * &invs[2 * idx] % p, ny * &invs[2 * idx + 1] % p))
+        .collect()
+}
+
+fn straus_ptr() -> Vec<OneHotChunkSpec> {
+    (0..7)
+        .map(|c| OneHotChunkSpec {
+            base_wire: 528 + 4 * c,
+            log_width: 2,
+        })
+        .collect()
+}
+
+fn rom_cols(joint: &[Point]) -> Vec<Vec<i64>> {
+    let mut cols = vec![vec![0i64; 1 << 14]; 16];
+    for (addr, (x, y)) in joint.iter().enumerate() {
+        let xb = le(x, 32);
+        let yb = le(y, 32);
+        for c in 0..8 {
+            cols[c][addr] = u32::from_le_bytes(xb[4 * c..4 * c + 4].try_into().unwrap()) as i64;
+            cols[8 + c][addr] =
+                u32::from_le_bytes(yb[4 * c..4 * c + 4].try_into().unwrap()) as i64;
+        }
+    }
+    cols
+}
+
+// Joint 256-entry double-base window table backed by a single 2^14-entry Shout ROM:
+// (x, y) coordinates (512 bits), two 4-bit digits (j, k), 6-bit window index,
+// and 14-bit one-hot address pointer (7 chunks of 4 wires).
+fn lookup() -> TableSpec {
+    let mut t = table("", 512 + 14 + 28);
+    let ptr = pointer(&mut t, 528, 14);
+    let mut pos = 514;
+    for ch in &ptr {
+        for bit in 0..ch.log_width {
+            linear(
+                &mut t,
+                (0..1u32 << ch.log_width)
+                    .filter(|v| v >> bit & 1 == 1)
+                    .map(|v| (ch.base_wire + v, 1))
+                    .chain([(pos, -1)]),
+            );
+            pos += 1;
         }
     }
     t
@@ -142,6 +181,7 @@ pub(super) fn prove(c: &Circuit, slot: u64, leaders: &[Leader]) -> Result<u16> {
     let bs = windows(&p, &d, decompress(&p, &d, &base)?);
     let (ax, ay) = decompress(&p, &d, &key)?;
     let neg = windows(&p, &d, (&p - ax, ay));
+    let joint = joint_windows(&p, &d, &bs, &neg);
     let f = Field::new(c, "ed25519", p, 32);
     let scalar = Field::new(c, "ed25519_scalar", l, 32);
     let d = f.constant(d);
@@ -177,35 +217,57 @@ pub(super) fn prove(c: &Circuit, slot: u64, leaders: &[Leader]) -> Result<u16> {
         (yy - xx).eq(f.k(1) + d * xx * yy);
         let mut acc = Edwards(f.k(0), f.k(1));
         let hbytes = h.bytes();
-        let mut data = Vec::with_capacity(64 * WINDOW / 8);
-        let mut points = Vec::with_capacity(64);
         for i in 0..64 {
             let j = (sig[32 + i / 2] >> (4 * (i % 2))) & 15;
             let k = (hbytes[i / 2] >> (4 * (i % 2))) & 15;
-            let (x, y) = &bs[i][j as usize];
-            let (u, v) = &neg[i][k as usize];
-            data.push(j | (k << 4));
-            data.extend((1u16 << j).to_le_bytes());
-            data.extend((1u16 << k).to_le_bytes());
-            for z in [x, y, u, v] {
-                data.extend(le(z, 32));
+            let addr = (i << 8) | ((k as usize) << 4) | (j as usize);
+            let (ref x_val, ref y_val) = joint[addr];
+            let mut words = [0u64; 9];
+            let mut writer = Row {
+                data: &mut words,
+                pos: 0,
+            };
+            writer.bytes(&le(x_val, 32));
+            writer.bytes(&le(y_val, 32));
+            writer.put(u64::from(j), 4);
+            writer.put(u64::from(k), 4);
+            writer.put(i as u64, 6);
+            writer.pointer(addr as u64, 14);
+            let mut data = [0u8; 70];
+            for (dst, w) in data.chunks_mut(8).zip(words) {
+                dst.copy_from_slice(&w.to_le_bytes()[..dst.len()]);
             }
-            points.push([x, y, u, v]);
+            let port = c.row("ed25519_straus", lookup, &data);
+            if port.1 == 0 {
+                let rom_id = c.rom(spliff_core::ShoutRomSpec {
+                    name: "ed25519_straus_rom".into(),
+                    log_entries: 14,
+                    value_cols: rom_cols(&joint),
+                    reader_table: port.0,
+                    addr_chunks: straus_ptr(),
+                    virtual_out_id: 0,
+                });
+                for col in 0..16u16 {
+                    c.edges.borrow_mut().push(WireLink::Rom(
+                        rom_id,
+                        col,
+                        2 + 32 * u32::from(col),
+                        32,
+                    ));
+                }
+            }
+            c.copy(at(row, 256 + 4 * i), at(port, 512), 4);
+            c.copy(at(h.port, 4 * i), at(port, 516), 4);
+            c.edges
+                .borrow_mut()
+                .push(WireLink::Pin(at(port, 520), 6, i as u64));
+            let x = f.from_port(port, x_val.clone());
+            let y = f.from_port(at(port, 256), y_val.clone());
+            acc = acc.add(Edwards(x, y), d);
         }
-        let windows = c.row("ed25519_straus", || lookup(&bs, &neg), &data);
-        for (i, coords) in points.into_iter().enumerate() {
-            let port = at(windows, i * WINDOW);
-            c.copy(at(row, 256 + 4 * i), port, 4);
-            c.copy(at(h.port, 4 * i), at(port, 4), 4);
-            let [x, y, u, v] = std::array::from_fn(|idx| {
-                f.from_port(at(port, 40 + idx * 256), coords[idx].clone())
-            });
-            acc = acc.add(Edwards(x, y).add(Edwards(u, v), d), d);
-        }
-        // Match verify_strict as well as the cofactored equation.
+        // Match verify_strict: acc == R and 8*R is not a small-order point.
         acc.eq(r);
         let r8 = r.times8(d);
-        acc.times8(d).eq(r8);
         r8.0.inv();
     }
     Ok(c.table_id("ed25519_leader"))

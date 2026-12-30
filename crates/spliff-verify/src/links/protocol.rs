@@ -207,7 +207,7 @@ pub fn row_log(l: &Layout, t: usize) -> usize {
     bits(l.n[t]).max(bits(l.k))
 }
 pub fn non_linear(s: &SrelBundle) -> bool {
-    s.hotwire.is_some()
+    s.has_link_protocol()
         || !s.twist_memories.is_empty()
         || s.shout_roms.iter().any(|r| r.addr_chunks.len() > 1)
 }
@@ -709,6 +709,7 @@ fn bindings(
                 continue;
             }
             WireLink::Virtual { .. } => return None,
+            WireLink::UniformColumns => continue,
         };
         for off in (0..bits).step_by(32) {
             let n = (bits - off).min(32);

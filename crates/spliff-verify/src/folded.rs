@@ -187,11 +187,9 @@ impl FoldedLayout {
         let uniform_chain = if s.has_uniform_columns() {
             let min_n = *l.n.iter().min()?;
             let chain = min_n.min(k);
-            // Every table's panels must share the exact active column span `0..chain`.
-            if l.n
-                .iter()
-                .any(|&nt| (nt > k && nt % k != 0) || (nt <= k && nt != chain))
-            {
+            // Enforce equality across every active row of every table inside a single
+            // panel (`nt <= k` and identical active span `0..chain`), independent of `k`.
+            if !l.n.iter().all(|&nt| nt <= k && nt == chain) {
                 return None;
             }
             if chain >= 2 {
@@ -1688,7 +1686,7 @@ pub(crate) fn verify_schedule<const WITH_LINKS: bool>(
     let root: Vec<_> = p.root_commitment.iter().map(spliff_core::codec::expand_root).collect();
     let extra = terminal::LeafAExtra { pcs_key, adj_v, s_leaf };
     terminal::verify_and_summarize(
-        vk,
+        vk.terminal_key_for_width(linear[0].len()),
         p,
         term_tr,
         &linear,

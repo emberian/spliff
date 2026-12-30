@@ -69,7 +69,6 @@ impl TerminalProfile {
     }
 }
 
-pub const DEFAULT_RICE_K: u32 = TerminalProfile::ZeroAbortZk.rice(1);
 pub const DROP_T: u32 = 18;
 
 /// Round in coefficient order, with the last interval wrapping to zero.
@@ -366,15 +365,36 @@ pub(crate) mod fixed {
         a1 * b1 + (m1 >> 64) + (m2 >> 64) + (carry >> 64)
     }
 
+    /// Precomputed `ceil(2^128 / i)` for divisors `2..=22` (entries 0 and 1 unused).
+    const RECIP: [u128; 23] = {
+        let mut table = [0u128; 23];
+        let mut i = 2u128;
+        while i <= 22 {
+            table[i as usize] = u128::MAX / i + 1;
+            i += 1;
+        }
+        table
+    };
+
+    /// Exact constant-time quotient `v / i` for `2 <= i <= 22` and `v < 2^127`.
+    #[inline(always)]
+    const fn div_small(v: u128, i: usize) -> u128 {
+        let q = mulhi(v, RECIP[i]);
+        // `RECIP[i] = ceil(2^128 / i)` yields `floor(v / i)` or `floor(v / i) + 1`;
+        // `v < 2^127` keeps `q * i < 2^128`, so the borrow bit is exact.
+        q - (v.wrapping_sub(q.wrapping_mul(i as u128)) >> 127)
+    }
+
     /// Horner series for exp(-x), 0 <= x <= 3/32 in Q127. The omitted
     /// term (3/32)^23/23! is below 2^-150.
     #[inline(always)]
     pub fn exp_neg(x: u128) -> u128 {
+        let x2 = x << 1;
         let mut acc = ONE;
-        for i in (1..=22).rev() {
-            acc = ONE - mulhi(x << 1, acc) / i;
+        for i in (2..=22).rev() {
+            acc = ONE - div_small(mulhi(x2, acc), i);
         }
-        acc
+        ONE - mulhi(x2, acc)
     }
 }
 
@@ -516,14 +536,6 @@ impl DiscreteGaussian {
             }
         }
         core::array::from_fn(|i| inputs[i].0 as i64 + selected[i] * step as i64)
-    }
-
-    /// Gaussian rejection for z=y+shift. Check the shift with integers
-    /// before evaluating the likelihood ratio.
-    pub fn accept(&mut self, shift_sq: u128, delta: i128) -> bool {
-        let variance = self.sigma * self.sigma;
-        shift_sq <= (variance as u128) / 144
-            && self.unit() < ((delta as f64) / (2.0 * variance) - 1.5).exp()
     }
 }
 
@@ -677,7 +689,6 @@ mod tests {
         }
         assert!(sum.abs() < 4096 * 1024);
         assert!((0.95..1.05).contains(&(norm as f64 / (32768. * 4096. * 4096.))));
-        assert!(!g.accept((1 << 24) / 144 + 1, 0));
     }
 }
 

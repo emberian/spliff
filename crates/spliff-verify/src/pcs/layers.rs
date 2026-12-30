@@ -394,9 +394,29 @@ impl TreeCheck {
         if p_cur != E4::ZERO {
             let cols = if next.is_none() { len } else { r_blk };
             let log_r = cols.next_power_of_two().ilog2() as usize;
+            let cols_tail = if next.is_some() {
+                len - (self.m_cur - 1) * r_blk
+            } else {
+                cols
+            };
             let blocks = eq_e4(&r_nr[log_r..log_r + log_m]);
-            let block_eq = e4_dot(&eq_rb[..self.m_cur], &blocks[..self.m_cur]);
-            batch.add_prefix(cols, scale.mul(p_cur).mul(block_eq), &self.eta);
+            if cols_tail < cols {
+                if self.m_cur > 1 {
+                    let full_eq = e4_dot(&eq_rb[..self.m_cur - 1], &blocks[..self.m_cur - 1]);
+                    batch.add_prefix(cols, scale.mul(p_cur).mul(full_eq), &self.eta);
+                }
+                let last = self.m_cur - 1;
+                let log_tail = cols_tail.next_power_of_two().ilog2() as usize;
+                let mut suffix = E4::ONE;
+                for &rv in &r_nr[log_tail..log_r] {
+                    suffix = suffix.mul(E4::ONE.sub(rv));
+                }
+                let tail_eq = eq_rb[last].mul(blocks[last]).mul(suffix);
+                batch.add_prefix(cols_tail, scale.mul(p_cur).mul(tail_eq), &self.eta);
+            } else {
+                let block_eq = e4_dot(&eq_rb[..self.m_cur], &blocks[..self.m_cur]);
+                batch.add_prefix(cols, scale.mul(p_cur).mul(block_eq), &self.eta);
+            }
         }
         let c_dot = e4_dot(u, eq_nc);
         match next {

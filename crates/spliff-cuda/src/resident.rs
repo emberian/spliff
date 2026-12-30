@@ -308,7 +308,11 @@ impl State<'_> {
                 if ties != 0 {
                     for row in public[..n * stride].chunks_exact(stride) {
                         for i in 0..ties {
-                            let byte = statement.get(public_base / 8).ok_or("short statement")?;
+                            let Some(&byte) = statement.get(public_base / 8) else {
+                                gpu.d.sync(gpu.compute)?;
+                                gpu.complete();
+                                return Err("short statement".into());
+                            };
                             if ((row[i / 32] >> (i % 32)) & 1) as u8
                                 != ((byte >> (public_base % 8)) & 1)
                             {

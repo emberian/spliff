@@ -20,9 +20,11 @@ fn header() -> Vec<u8> {
     .concat()
 }
 
-// One injective PM60 image per original block. Seven little-endian
-// bytes per coefficient, zero-padded to 64 coefficients. The block type
-// fixes the length. Hash the ordered evaluation vectors as LE u64s.
+// One injective PM60 image per original block, included in the pinned
+// `UDPM60V1` catalog commitment (`ROOT`) during one-time `setup()`.
+// `Catalog::read` authenticates active weight slices against `record[0]`
+// (GGML kind) and `record[1..33]` (raw BLAKE3 digest) without recomputing
+// the PM60 transform.
 fn image(kind: Kind, data: &[u8]) -> blake3::Hash {
     let mut h = blake3::Hasher::new_derive_key("spliff/gguf/pm60/v1");
     for block in data.chunks_exact(kind.layout().1) {

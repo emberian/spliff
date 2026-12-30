@@ -553,6 +553,7 @@ impl Selectors {
 }
 
 impl Plan {
+    #[cfg(test)]
     pub(super) fn commit_selected(
         &self,
         isa: Isa,
@@ -566,6 +567,7 @@ impl Plan {
         out
     }
 
+    #[cfg(test)]
     pub(super) fn commit_selected_into(
         &self,
         isa: Isa,

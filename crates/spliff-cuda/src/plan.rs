@@ -66,7 +66,7 @@ impl Plan {
     pub fn new(spec: &TableSpec, pack: usize, columns: usize, mode: PrivacyMode) -> Result<Self> {
         let width = spec.num_wires as usize;
         if !(2..=MAX_WIDTH).contains(&width)
-            || !(1..=(CAP / width).max(1)).contains(&pack)
+            || !(1..=(CAP / width).clamp(1, 64)).contains(&pack)
             || spec.public_ties as usize > width - 2
             || spec.num_hints as usize > MAX_WIDTH
             || !(32..=MAX_K).contains(&columns)

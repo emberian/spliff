@@ -1,7 +1,10 @@
 //! Public preprocessing and standalone integer claims for Unsloth UD-Q4_K_M.
-//! The GGUF files stay immutable. Only the reference trace producer uses ggml.
-//! Routing scores and quantized projection inputs are endpoints of the claim.
-//! The surrounding floating-point graph is checked separately.
+//! The GGUF shards stay immutable. `verifier()` reads `ud-q4km.pub` (checked
+//! against the pinned catalog digest) and, for `Scope::Layer`, reads the 27
+//! active expert and shared weight slices from the GGUF shards to pin their
+//! catalog-verified integer fields into the key; it never opens a trace or
+//! runs inference. Routing scores and deduplicated quantized activation blocks
+//! are public endpoints of the claim; floating-point ops stay external.
 use crate::{Result, Witness};
 use std::{
     collections::BTreeMap,

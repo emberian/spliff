@@ -101,18 +101,26 @@ pub fn commit_packed(
 
 impl CpuEngine {
     pub fn commit_tile(&self, t: &Tile<'_>) -> Vec<u32> {
+        use rayon::prelude::*;
+        let hot = OneHotPlan::new(&t.spec, 1);
+        if !hot.chunks.is_empty() {
+            let _ = b4::Selectors::new(&t.w, &hot);
+        }
         let plan = b4::Plan::new(t.key);
         let active: Vec<_> = (0..(t.stride / 8) as u32).collect();
-        let hot = OneHotPlan::new(&t.spec, 1);
-        let cm = match b4::Selectors::new(&t.w, &hot) {
-            Some(sel) => plan.commit_selected(self.isa, t.stride, &active, &hot, &sel),
-            None => plan.commit(self.isa, &t.w, t.stride, &active),
-        };
-        let mut out = Vec::with_capacity(cm.len() * 512);
-        for c in cm {
-            out.extend(c.p1);
-            out.extend(c.p2);
-        }
+        let cols = t.w.len() / t.stride;
+        let mut out = vec![0u32; cols * IMAGE];
+        const BATCH: usize = 8;
+        out.par_chunks_mut(BATCH * IMAGE)
+            .zip(t.w.par_chunks(BATCH * t.stride))
+            .for_each(|(dst, w_chunk)| {
+                crate::pin_current_rayon_worker();
+                let cm = plan.commit(self.isa, w_chunk, t.stride, &active);
+                for (slot, c) in dst.chunks_exact_mut(512).zip(cm) {
+                    slot[..256].copy_from_slice(&c.p1);
+                    slot[256..].copy_from_slice(&c.p2);
+                }
+            });
         out
     }
 }

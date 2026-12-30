@@ -348,7 +348,7 @@ type Planes<T> = (Vec<T>, Vec<T>, Vec<T>);
 
 #[derive(Default)]
 pub(super) struct TraceScratch {
-    w_buf: Vec<u32>,
+    pub(super) w_buf: Vec<u32>,
     v_buf: Vec<u32>,
     tmp: Vec<u32>,
     public_words: Vec<u32>,
@@ -363,6 +363,39 @@ pub(super) struct TraceScratch {
     zen: Planes<__m512i>,
 }
 
+impl Drop for TraceScratch {
+    fn drop(&mut self) {
+        fn clear<T>(buf: &mut Vec<T>) {
+            let cap = buf.capacity();
+            if cap != 0 {
+                // SAFETY: plain integer or SIMD vector storage; `cap` elements are
+                // allocated and writable, and zero bytes are valid for every lane type.
+                unsafe { std::ptr::write_bytes(buf.as_mut_ptr(), 0, cap) };
+                std::hint::black_box(buf.as_ptr());
+            }
+        }
+        fn clear_planes<T>((a, b, c): &mut Planes<T>) {
+            clear(a);
+            clear(b);
+            clear(c);
+        }
+        clear(&mut self.w_buf);
+        clear(&mut self.v_buf);
+        clear(&mut self.tmp);
+        clear(&mut self.public_words);
+        clear(&mut self.data);
+        clear_planes(&mut self.narrow);
+        clear_planes(&mut self.scalar);
+        #[cfg(target_arch = "aarch64")]
+        clear_planes(&mut self.neon);
+        #[cfg(target_arch = "x86_64")]
+        clear_planes(&mut self.avx2);
+        #[cfg(target_arch = "x86_64")]
+        clear_planes(&mut self.zen);
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 #[cfg(test)]
 pub(super) fn render(
     isa: Isa,
@@ -372,7 +405,10 @@ pub(super) fn render(
 ) -> (Vec<u32>, Vec<u32>) {
     let mut scratch = TraceScratch::default();
     render_into(isa, s, p, stream, true, &mut scratch);
-    (scratch.w_buf, scratch.v_buf)
+    (
+        std::mem::take(&mut scratch.w_buf),
+        std::mem::take(&mut scratch.v_buf),
+    )
 }
 
 // put overwrites the first word of a column, then each overlapping

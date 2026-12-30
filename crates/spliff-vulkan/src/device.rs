@@ -141,7 +141,7 @@ impl Drop for Storage<'_> {
 
 impl<'a> Lease<'a> {
     pub fn new(gpu: &'a Mutex<Gpu>) -> Result<Self> {
-        Ok(Self(gpu.lock().map_err(|_| "Vulkan queue poisoned")?))
+        Ok(Self(gpu.lock().unwrap_or_else(|e| e.into_inner())))
     }
     pub fn alloc(&self, words: usize) -> Result<Storage<'a>> {
         if words == 0 || words > (self.max_storage / 4) as usize {
@@ -163,13 +163,36 @@ impl<'a> Lease<'a> {
         }
         Ok(s)
     }
+    pub fn release(&self, storage: Storage<'a>) -> Result<()> {
+        let status = self.fill_zero(storage.buffer.handle, u64::from(storage.words) * 4);
+        drop(storage);
+        status
+    }
+    pub fn release_all(&self, storages: Vec<Storage<'a>>) -> Result<()> {
+        let refs: Vec<_> = storages.iter().collect();
+        let status = self.wipe_buffers(&refs);
+        drop(storages);
+        status
+    }
 }
 impl Drop for Lease<'_> {
     fn drop(&mut self) {
         for slot in 1..=5 {
             self.bind(slot, None);
         }
+        if let Err(msg) = self.scrub() {
+            eprintln!("Vulkan arena scrub failed: {msg}");
+        }
     }
+}
+
+/// Zero a host witness buffer before its allocation is returned.
+pub fn wipe_host(words: &mut [u32]) {
+    for word in words.iter_mut() {
+        // SAFETY: valid, aligned, exclusive reference.
+        unsafe { std::ptr::write_volatile(word, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
 }
 
 fn err(e: vk::Result) -> String {
@@ -291,6 +314,9 @@ impl Loader {
 
 impl Gpu {
     pub fn available_devices() -> Result<Vec<VulkanDeviceInfo>> {
+        if SHADERS.is_empty() {
+            return Ok(Vec::new());
+        }
         Ok(Loader::new()?
             .adapters()?
             .into_iter()
@@ -747,6 +773,107 @@ impl Gpu {
             }))
         }
     }
+    fn fill_zero(&self, buffer: vk::Buffer, bytes: u64) -> Result<()> {
+        if buffer == vk::Buffer::null()
+            || bytes == 0
+            || self.pool == vk::CommandPool::null()
+            || self.cmd == vk::CommandBuffer::null()
+            || self.fence == vk::Fence::null()
+        {
+            return Ok(());
+        }
+        unsafe {
+            let d = &self.device;
+            d.reset_command_pool(self.pool, vk::CommandPoolResetFlags::empty())
+                .map_err(err)?;
+            d.begin_command_buffer(
+                self.cmd,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )
+            .map_err(err)?;
+            const CHUNK: u64 = 256 << 20;
+            let mut offset = 0u64;
+            while offset < bytes {
+                let size = (bytes - offset).min(CHUNK);
+                d.cmd_fill_buffer(self.cmd, buffer, offset, size, 0);
+                offset += size;
+            }
+            d.end_command_buffer(self.cmd).map_err(err)?;
+            d.queue_submit(
+                self.queue,
+                &[vk::SubmitInfo::default().command_buffers(&[self.cmd])],
+                self.fence,
+            )
+            .map_err(err)?;
+            d.wait_for_fences(&[self.fence], true, u64::MAX)
+                .map_err(err)?;
+            d.reset_fences(&[self.fence]).map_err(err)?;
+        }
+        Ok(())
+    }
+
+    pub fn wipe_buffers(&self, buffers: &[&Storage<'_>]) -> Result<()> {
+        if buffers.is_empty()
+            || self.pool == vk::CommandPool::null()
+            || self.cmd == vk::CommandBuffer::null()
+            || self.fence == vk::Fence::null()
+        {
+            return Ok(());
+        }
+        unsafe {
+            let d = &self.device;
+            d.reset_command_pool(self.pool, vk::CommandPoolResetFlags::empty())
+                .map_err(err)?;
+            d.begin_command_buffer(
+                self.cmd,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )
+            .map_err(err)?;
+            const CHUNK: u64 = 256 << 20;
+            for s in buffers {
+                if s.buffer.handle == vk::Buffer::null() {
+                    continue;
+                }
+                let bytes = u64::from(s.words) * 4;
+                let mut offset = 0u64;
+                while offset < bytes {
+                    let size = (bytes - offset).min(CHUNK);
+                    d.cmd_fill_buffer(self.cmd, s.buffer.handle, offset, size, 0);
+                    offset += size;
+                }
+            }
+            d.end_command_buffer(self.cmd).map_err(err)?;
+            d.queue_submit(
+                self.queue,
+                &[vk::SubmitInfo::default().command_buffers(&[self.cmd])],
+                self.fence,
+            )
+            .map_err(err)?;
+            d.wait_for_fences(&[self.fence], true, u64::MAX)
+                .map_err(err)?;
+            d.reset_fences(&[self.fence]).map_err(err)?;
+        }
+        Ok(())
+    }
+
+    pub fn wipe_staging(&self) {
+        if !self.mapped.0.is_null() {
+            // SAFETY: `self.mapped.0` covers `ARENA_WORDS` u32 words of HOST_COHERENT
+            // memory owned exclusively under the engine mutex while the queue is idle.
+            unsafe {
+                std::ptr::write_bytes(self.mapped.0, 0, ARENA_WORDS as usize);
+            }
+            std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    pub fn scrub(&self) -> Result<()> {
+        let vram = self.fill_zero(self.vram.handle, BYTES);
+        self.wipe_staging();
+        vram
+    }
 }
 
 fn copy(r: Range<u32>) -> vk::BufferCopy {
@@ -763,6 +890,7 @@ impl Drop for Gpu {
         unsafe {
             let d = &self.device;
             let _ = d.device_wait_idle();
+            let _ = self.scrub();
             d.destroy_command_pool(self.pool, None);
             d.destroy_query_pool(self.queries, None);
             d.destroy_fence(self.fence, None);

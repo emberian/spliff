@@ -15,11 +15,26 @@ use spliff_prover::{
 struct Tree<'a> {
     gpu: Lease<'a>,
     banks: Vec<Storage<'a>>,
-    _digits: Storage<'a>,
+    digits: Option<Storage<'a>>,
     pole: E4,
     params: [u32; 10],
     nodes: u32,
     next: usize,
+}
+
+impl Drop for Tree<'_> {
+    fn drop(&mut self) {
+        let mut storages = std::mem::take(&mut self.banks);
+        if let Some(d) = self.digits.take() {
+            storages.push(d);
+        }
+        for slot in 1..=5 {
+            self.gpu.bind(slot, None);
+        }
+        if let Err(msg) = self.gpu.release_all(storages) {
+            eprintln!("Vulkan range proof could not clear device memory: {msg}");
+        }
+    }
 }
 
 fn element(v: &[u32]) -> E4 {
@@ -53,52 +68,69 @@ pub fn build<'a>(
         return Err(Unsupported);
     }
     let bank = n / 4;
-    let banks = (0..4)
-        .map(|_| gpu.alloc(bank * 16).map_err(|_| Unsupported))
-        .collect::<Proof<Vec<_>>>()?;
-    let leaves = gpu.alloc(n / 2 + hist).map_err(|_| Unsupported)?;
-    for (i, b) in banks.iter().chain([&leaves]).enumerate() {
-        gpu.bind(i as u32 + 1, Some(b));
+    let mut banks = Vec::with_capacity(4);
+    for _ in 0..4 {
+        match gpu.alloc(bank * 16) {
+            Ok(b) => banks.push(b),
+            Err(_) => {
+                let _ = gpu.release_all(banks);
+                return Err(Unsupported);
+            }
+        }
+    }
+    let leaves = match gpu.alloc(n / 2 + hist) {
+        Ok(l) => l,
+        Err(_) => {
+            let _ = gpu.release_all(banks);
+            return Err(Unsupported);
+        }
+    };
+    let mut tree = Tree {
+        gpu,
+        banks,
+        digits: Some(leaves),
+        pole,
+        params: [bank as u32, 0, 0, 0, start as u32, hist as u32, 0, 0, 0, 0],
+        nodes: 0,
+        next: 0,
+    };
+    let leaves = tree.digits.as_ref().unwrap();
+    for (i, b) in tree.banks.iter().chain([leaves]).enumerate() {
+        tree.gpu.bind(i as u32 + 1, Some(b));
     }
     for (i, chunk) in digits.chunks(1 << 24).enumerate() {
-        let data: Vec<_> = chunk
+        let mut data: Vec<_> = chunk
             .chunks_exact(2)
             .map(|v| v[0] as u16 as u32 | ((v[1] as u16 as u32) << 16))
             .collect();
         let len = data.len() as u32;
-        gpu.upload(0, &data);
-        gpu.begin(0..len, 0..0).map_err(failure)?;
-        gpu.stamp(1);
-        gpu.store(&leaves, (i as u32) << 23, 0..len);
-        gpu.finish(0..0).map_err(failure)?;
+        tree.gpu.upload(0, &data);
+        device::wipe_host(&mut data);
+        tree.gpu.begin(0..len, 0..0).map_err(failure)?;
+        tree.gpu.stamp(1);
+        tree.gpu.store(leaves, (i as u32) << 23, 0..len);
+        tree.gpu.finish(0..0).map_err(failure)?;
     }
     let mut args = encode([pole, pole.mul(pole)].into_iter().flat_map(|e| e.0));
     args.extend(counts.iter().map(|&x| x as u32));
-    gpu.upload(0, &args);
-    gpu.begin(0..args.len() as u32, 0..0).map_err(failure)?;
-    gpu.stamp(1);
-    gpu.store(&leaves, (n / 2) as u32, 16..args.len() as u32);
-    gpu.barrier();
-    let mut p = [bank as u32, 0, 0, 0, start as u32, hist as u32, 0, 0, 0, 0];
+    tree.gpu.upload(0, &args);
+    tree.gpu
+        .begin(0..args.len() as u32, 0..0)
+        .map_err(failure)?;
+    tree.gpu.stamp(1);
+    tree.gpu.store(leaves, (n / 2) as u32, 16..args.len() as u32);
+    tree.gpu.barrier();
     let mut m = n as u32 / 2;
     while m >= 2 {
-        p[2] = m;
-        p[3] = m;
-        dispatch(&gpu, device::PARENTS, &p);
-        gpu.barrier();
-        p[1] = m;
+        tree.params[2] = m;
+        tree.params[3] = m;
+        dispatch(&tree.gpu, device::PARENTS, &tree.params);
+        tree.gpu.barrier();
+        tree.params[1] = m;
         m /= 2;
     }
-    gpu.finish(0..0).map_err(failure)?;
-    Ok(Box::new(Tree {
-        gpu,
-        banks,
-        _digits: leaves,
-        pole,
-        params: p,
-        nodes: 0,
-        next: 0,
-    }))
+    tree.gpu.finish(0..0).map_err(failure)?;
+    Ok(Box::new(tree))
 }
 
 fn dispatch(gpu: &device::Gpu, kernel: usize, p: &[u32; 10]) {
