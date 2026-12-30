@@ -17,11 +17,15 @@ build/compact36.hpp: $(CAP)/compact36.py $(CAP)/cap_key.inc $(CAP)/cap_dot.inc $
 all: build/rv build/check guests
 guests: $(GUESTS:%=build/%.bin)
 build/check build/check-wide: FLAGS+=-DCHECK_ONLY
+build/check: build/cap_keys.o
+build/cap_keys.o: $(CAP)/cap_keys.cpp $(CAP)/cap_keys.S build/compact36.hpp common.hpp $(PCS_HEADERS) $(B3) | build
+	clang++ -I. $(FLAGS) -std=c++20 -DCHECK_ONLY -DRV_RUNS -DACCELERATE_NEW_LAPACK -x objective-c++ $(CAP)/cap_keys.cpp -x none $(B3) -framework Accelerate -framework Foundation -o build/cap_keys
+	cd build && ./cap_keys > cap_keys.bin && clang -c ../$(CAP)/cap_keys.S -o cap_keys.o
 build/rv-wide build/check-wide: FLAGS+=-DSPLIFF_WIDE_KEYS
 wide: build/rv-wide build/check-wide guests
 build/warm: FLAGS+=-DWARM_RUN
 build/rv build/check build/warm build/rv-wide build/check-wide: main.mm build/compact36.hpp $(wildcard *.hpp) $(PCS_HEADERS) ../../prover/wire_domains.h $(B3) | build
-	clang++ $(FLAGS) -std=c++20 -fobjc-arc -DACCELERATE_NEW_LAPACK main.mm $(B3) -framework Accelerate $(if $(filter build/check build/check-wide,$@),,-framework Metal) -framework Foundation -o $@
+	clang++ $(FLAGS) -std=c++20 -fobjc-arc -DACCELERATE_NEW_LAPACK main.mm $(B3) $(if $(filter build/check,$@),-DCAP_EMBEDDED build/cap_keys.o) -framework Accelerate $(if $(filter build/check build/check-wide,$@),,-framework Metal) -framework Foundation -o $@
 build/%.o: ../../third_party/blake3/%.c | build
 	clang $(FLAGS) -DBLAKE3_USE_NEON=1 -c $< -o $@
 build/sha256_guest.elf: guest/start.S guest/sha.c guest/link.ld | build

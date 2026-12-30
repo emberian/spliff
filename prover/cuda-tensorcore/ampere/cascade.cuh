@@ -271,3 +271,49 @@ ENTRY binaryRows(const W *x, const F *lut, F *out) {
     int i = IDX;
     out[i] = binaryDot(x, lut, 2, (i / 64) * 65536 + i % 64, 1024);
 }
+
+// For output coordinate j, coefficient i contributes c[j-i] until the
+// wrap at i=j+1 and -c[j-i+64] thereafter. Represent the signed value
+// plus eight in five bit planes. One warp constructs both halves of each
+// plane. The same masks are reused by all 1024 rings in a binary column.
+ENTRY binaryMasks(const signed char *c, U *mask) {
+    int t = IDX / 32, j = t % 64, lane = IDX % 32;
+    c += (t / 64) * 64;
+    int lo = 8 + (lane <= j ? c[j - lane] : -c[j - lane + 64]);
+    int hi = 8 + (lane + 32 <= j ? c[j - lane - 32] : -c[j - lane + 32]);
+#pragma unroll
+    for (int k = 0; k < 5; ++k) {
+        W a = __ballot_sync(~0u, lo & (1 << k));
+        W b = __ballot_sync(~0u, hi & (1 << k));
+        if (!lane)
+            mask[(t / 64 * 5 + k) * 64 + j] = a | (U(b) << 32);
+    }
+}
+ENTRY combineBinary(const U *x, const U *mask, S *v, int cols) {
+    int total = 0;
+    for (int t = blockIdx.y; t < cols; t += gridDim.y) {
+        U word = x[t * 1024 + IDX / 64];
+        total -= 8 * __popcll(word);
+#pragma unroll
+        for (int k = 0; k < 5; ++k)
+            total += __popcll(word & mask[(t * 5 + k) * 64 + IDX % 64]) << k;
+    }
+    v[blockIdx.y * H + IDX] = total;
+}
+
+// The recursive Q36 commitment already computed the canonical images.
+// Retain those rows until their column challenge is available.
+ENTRY combineQ(const S *x, const signed char *c, S *v, int cols) {
+    int j = IDX % 64;
+    S s = 0;
+    for (int t = blockIdx.y; t < cols; t += gridDim.y) {
+        S a = x[t * 1280 + IDX], b = x[t * 1280 + (IDX ^ 32)];
+#pragma unroll
+        for (int k = 0; k < 64; ++k) {
+            int d = int(c[t * 64 + ((j - k) & 63)]);
+            S value = __shfl_sync(~0u, (j ^ k) & 32 ? b : a, k % 32);
+            s += (k <= j ? d : -d) * value;
+        }
+    }
+    v[blockIdx.y * 1280 + IDX] = s;
+}

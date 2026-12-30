@@ -36,6 +36,7 @@ def accelerate_lifts(root):
     # division, signed digits, carry checks and verifier in the shared code.
     hdr = root / "q36/ring.hpp"
     hdr.write_text(replace(hdr.read_text(), "struct Device {", """struct Device {
+    virtual vector<i64> qSum(int step, const vector<Ring> &c) = 0;
     virtual vector<i64> liftParts(const KeyMap &, const vector<i64> &) = 0;
     virtual vector<F> liftTranspose(const KeyMap &, const vector<F> &) = 0;"""))
     hdr = root / "q36/lift.hpp"
@@ -49,9 +50,15 @@ def accelerate_lifts(root):
                 std::copy_n(src+cols,D,hi[h]);
             }
         } else for (int t = 0; t < key.n / D; ++t) {""")
+    s = replace(s, "inline vector<F> transpose(", (here / "lift_transpose.inc").read_text() +
+                "inline vector<F> transpose(")
+    s = replace(s, "} // namespace pcs", "#endif\n} // namespace pcs")
     hdr.write_text(s)
     hdr = root / "q36/cascade.hpp"
-    s = replace(hdr.read_text(), "combinedImages(step, c), z);", "combinedImages(step, c), z, engine.device);")
+    s = replace(hdr.read_text(), "            vector<i64> out(width);", """            if (engine.device)
+                return engine.device->qSum(step, c);
+            vector<i64> out(width);""")
+    s = replace(s, "combinedImages(step, c), z);", "combinedImages(step, c), z, engine.device);")
     s = replace(s, "auto a = transpose(key, w);", "auto a = engine.device ? engine.device->liftTranspose(key,w) : transpose(key, w);")
     hdr.write_text(s)
 
@@ -170,7 +177,7 @@ def stage_sources(root, linux):
 template <class F> void par""")
     common = replace(common, "static unsigned rev8", "#endif\nstatic unsigned rev8")
     (root / "common.hpp").write_text(
-        '#include "portable.hpp"\n#ifdef __x86_64__\n#include <immintrin.h>\n#endif\n#ifdef _WIN32\n#include "divide.hpp"\n#endif\n' + common)
+        '#include "portable.hpp"\n#ifdef __x86_64__\n#include <immintrin.h>\n#elif defined(__ARM_NEON)\n#include <arm_neon.h>\n#endif\n#ifdef _WIN32\n#include "divide.hpp"\n#endif\n' + common)
     opening = replace((src / "opening.hpp").read_text(), "#include <openssl/bn.h>", "")
     opening = section(opening, "        using Big =", "        coins.next().get(&coin",
                       """        auto factors = (const u8 *)(cuts.data() + magnitudeCount);

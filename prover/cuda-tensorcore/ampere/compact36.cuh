@@ -33,13 +33,13 @@ FN U join(Acc lo, Acc hi) {
     U a = lo.value() + productQ(hi.value(), qRoots[1]);
     return min(a, a - Q);
 }
-ENTRY capMac(const U *data, const U *key, U *out, int n, int rank, int chunks) {
+ENTRY capMac(const U *data, const U *key, U *out, int n, int rank, int chunks, int pitch) {
     int job = blockIdx.x / chunks;
     int i = threadIdx.x % 64, k = job % rank, col = job / rank;
     Acc lo{}, hi{};
     for (int r = 4 * (blockIdx.x % chunks) + threadIdx.x / 64; r < n; r += 4 * chunks) {
         auto x = data + (col * n + r) * 64 + (i & 56);
-        auto y = key + (k * n + r) * 64 + (i & 56);
+        auto y = key + (k * pitch + r) * 64 + (i & 56);
 #pragma unroll
         for (int j = 0; j < 8; j++) {
             U a = x[j], b = y[(i - j) & 7];
@@ -100,13 +100,13 @@ FN void mac(Acc &lo, Acc &hi, const U *a, const U *b, int lane) {
             hi.mac(a[k], b[8 + lane - k]);
     }
 }
-ENTRY capProject(const U *keys, const U *alpha, U *out, int n, int rank) {
+ENTRY capProject(const U *keys, const U *alpha, U *out, int n, int rank, int pitch) {
     int i = IDX;
     if (i >= 64 * n)
         return;
     Acc lo{}, hi{};
     for (int k = 0; k < rank; k++)
-        mac(lo, hi, keys + k * n * 64 + (i & ~7), alpha + k * 64 + (i & 56), i % 8);
+        mac(lo, hi, keys + k * pitch * 64 + (i & ~7), alpha + k * 64 + (i & 56), i % 8);
     out[i] = join(lo, hi);
 }
 // Each group of eight lanes owns a K0 element. The dual transform is
@@ -257,5 +257,50 @@ ENTRY capPack(const Ext *x, const Ext *y, Ext *p, Ext *q, int width, int height,
     int a = (col * n + r) * 8 + slot, b = (col * h + r) * 8 + slot;
     p[i] = col < m && r < h ? x[a] : Ext{};
     q[i] = r < h && col * h + r < rings ? y[b] : Ext{};
+}
+} // namespace capgpu
+
+namespace capgpu {
+// Expand the p61 coefficients only once. The high bit of a descriptor
+// signals a blind ring. Other rings select two or three base-85 digits.
+// One block reduces 256 terms, each bounded by 42*63 in magnitude.
+ENTRY capWeights(const U *src, const int4 *layout, const S *x, U *w, int *parts, int digits) {
+    __shared__ int partial[8][33];
+    int t = threadIdx.x, i = IDX;
+    int4 desc = i < digits ? layout[i / 64] : make_int4(-1, 0, 0, 0);
+    bool live = desc.x >= 0;
+    int index = desc.y + (i & 63);
+    int j = desc.x + (desc.z == 2 ? index / 2 : index / 3);
+    int d = index - (j - desc.x) * desc.z;
+    int digit = live ? int(x[i]) : 0;
+#pragma unroll
+    for (int c = 0; c < 3; ++c) {
+        U a = live ? mul(src[3 * j + c], d == 0 ? 1 : d == 1 ? 85 : 7225) : 0;
+        if (i < digits)
+            w[3 * i + c] = a;
+#pragma unroll
+        for (int k = 0; k < 11; ++k, a >>= 6) {
+            int v = __reduce_add_sync(~0u, int(a & 63) * digit);
+            if (t % 32 == 0)
+                partial[t / 32][11 * c + k] = v;
+        }
+    }
+    __syncthreads();
+    if (t < 33) {
+        int v = 0;
+#pragma unroll
+        for (int k = 0; k < 8; ++k)
+            v += partial[k][t];
+        parts[blockIdx.x * 33 + t] = v;
+    }
+}
+ENTRY capTotals(const int *parts, S *out, int blocks) {
+    int i = threadIdx.x;
+    if (i >= 33)
+        return;
+    S sum = 0;
+    for (int j = 0; j < blocks; ++j)
+        sum += parts[33 * j + i];
+    out[i] = sum;
 }
 } // namespace capgpu

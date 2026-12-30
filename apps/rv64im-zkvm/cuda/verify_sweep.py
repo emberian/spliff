@@ -66,10 +66,10 @@ def verify(folder, log, trials):
     return records
 
 
-def tamper(record, timeout):
+def tamper(record, timeout, probes):
     pub, blob, row = record
     cmd = [sys.executable, "-B", APP.parents[1] / "scripts/test_proof_tampering.py",
-           "--samples", "20", "--multi", "4", "--tamper-public", "--timeout", str(timeout),
+           "--samples", str(probes - 17), "--multi", "4", "--tamper-public", "--timeout", str(timeout),
            "--public", pub, "--proof", blob, "--", APP / "build/check"]
     out = subprocess.check_output(cmd, cwd=APP, text=True)
     if "0 false accepts" not in out or os.path.getsize(blob) != row["bytes"]:
@@ -86,12 +86,14 @@ def main():
     parser.add_argument("--trials", type=int, default=7)
     parser.add_argument("--workers", type=int, default=1)
     parser.add_argument("--timeout", type=int, default=1, help="seconds per mutation check")
+    parser.add_argument("--probes", type=int, choices=(25, 37), default=37,
+                        help="frame, proof and public-claim mutations per control")
     args = parser.parse_args()
     if args.timeout <= 0:
         parser.error("--timeout must be positive")
     records = verify(args.folder.resolve(), args.capture, args.trials)
     with ThreadPoolExecutor(args.workers) as pool:
-        rows = list(pool.map(lambda record: tamper(record, args.timeout), records))
+        rows = list(pool.map(lambda record: tamper(record, args.timeout, args.probes), records))
     with args.csv.open("w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=rows[0], lineterminator="\n")
         writer.writeheader()

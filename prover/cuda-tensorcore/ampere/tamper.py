@@ -12,6 +12,9 @@ selection = cli.add_mutually_exclusive_group()
 selection.add_argument("--kat", action="store_true", help="only the deterministic warm-ups")
 selection.add_argument("--trial", type=int, help="only the selected measured trial")
 cli.add_argument("--arity", choices=["256", "1024"])
+cli.add_argument("--timeout", type=float, default=1, help="seconds per verifier process")
+cli.add_argument("--probes", type=int, choices=(25, 37), default=37,
+                 help="frame, proof and public-record mutations per control")
 args = cli.parse_args()
 root = Path(__file__).resolve().parents[3]
 proofs = sorted(args.directory.glob((args.arity or "*") + "-*.proof"))
@@ -29,7 +32,8 @@ for proof in proofs:
     public = proof.parent / ((prefix if kat else f"{k}-{work}") + ".public")
     subprocess.run([
         sys.executable, "-B", root / "scripts/test_proof_tampering.py",
-        "--samples", "20", "--multi", "4", "--tamper-public",
+        "--samples", str(args.probes - 17), "--multi", "4", "--tamper-public",
+        "--timeout", str(args.timeout),
         "--public", public, "--proof", proof, "--", args.bin.resolve() / f"verify{k}",
         "check-kat" if kat else "check", work, arm, "0", "{proof}", "{public}",
     ], check=True)

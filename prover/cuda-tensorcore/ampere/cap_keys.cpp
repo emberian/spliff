@@ -1,6 +1,8 @@
 // Build-time public parameters only. Generate with the same domain and
 // rejection of out-of-range coefficients as the independent host reader.
-#ifdef RV_RUNS
+#if defined(RV_RUNS) && defined(__APPLE__)
+#include "../../apple-metal/ring.hpp"
+#elif defined(RV_RUNS)
 #include "portable.hpp"
 #include "divide.hpp"
 #include "ring.hpp"
@@ -10,7 +12,9 @@
 
 int main() {
     namespace c = compact36;
+#ifdef _WIN32
     _setmode(_fileno(stdout), _O_BINARY);
+#endif
     array<c::KeyRows, 128> directory{};
     vector<c::Slots> slots;
     auto add = [&](int id, int n, int rank) {
@@ -47,7 +51,7 @@ int main() {
     CHECK(fwrite(directory.data(), sizeof(directory), 1, stdout) == 1);
     CHECK(fwrite(slots.data(), sizeof(c::Slots), slots.size(), stdout) == slots.size());
     CHECK(!fflush(stdout));
-#ifdef RV_RUNS
+#if defined(RV_RUNS) && defined(_WIN32)
     auto f = fopen("p61_keys.bin", "wb");
     CHECK(f);
     for (int id : {128, 256, 257}) {

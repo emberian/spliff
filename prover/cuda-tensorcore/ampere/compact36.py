@@ -34,6 +34,8 @@ def stage(dst):
 #endif
 #if defined(__AVX2__) && defined(CAP_EMBEDDED)
 #include <immintrin.h>
+#elif defined(__ARM_NEON) && defined(CAP_EMBEDDED)
+#include <arm_neon.h>
 #endif
 #include <mutex>
 #include <span>
@@ -80,6 +82,10 @@ struct RoundFp3 { Fp3 at0,at1,leading; };
             part(src, "        witness.resize(rings * 64);", "    Form equations(Wire &t) const {"),
             '''    Form equations(Wire &t) const {
         Form f(rings);
+#ifdef CAP_DEVICE
+        if (t.prove && Device::active)
+            Device::active->prefixes(f.q);
+#endif
         for (auto &p : prefixes)
             f.bind(t, p.id, p.start / 64, p.len / 64, p.root.data(), int(p.root.size()/64));
 ''',
@@ -88,6 +94,10 @@ struct RoundFp3 { Fp3 at0,at1,leading; };
     # Compute the same five dual tensors on both sides. The reader has
     # public weights only and consumes the masked lift from the wire.
     s = ''.join(out) + '\n} // namespace compact36\n'
+    # The two CUDA readers and the v2 vectors predate the change to the
+    # shared application's column layout. Pin the complete wire schedule.
+    s = change(s, 'constexpr int cols[] = {32, 12, 8, 6, 3}',
+               'constexpr int cols[] = {32, 12, 6, 4, 3}')
     s = change(s, 'constexpr u64 P = (1ULL << 61) - 49663;', 'constexpr u64 P = PRIME61;')
     s = change(s, '        std::copy_n(x, digits, witness.begin());', '        const i64 *x = witness.data();')
     # Bind the wider response profile to the transcript. Use the native
@@ -140,7 +150,7 @@ inline void cap_check(bool x) { if (!x) throw std::runtime_error("R36 invariant"
     s = change(s, '        par_for(workers, [&](int tid) {\n            for (int r = tid * total_r',
                """        array<K,Reps> fullGPU{};
 #ifdef CAP_DEVICE
-        if (gpu) fullGPU=Device::active->lift(witness,weights,total_r,betas,extras);
+        if (gpu) fullGPU=Device::active->lift(witness,total_r,betas,extras);
 #endif
         if (!gpu && t.prove) par_for(workers, [&](int tid) {
             for (int r = tid * total_r""")
@@ -148,7 +158,7 @@ inline void cap_check(bool x) { if (!x) throw std::runtime_error("R36 invariant"
     s = change(s, '        par_for(int(row.size() / 8),', """#ifdef CAP_DEVICE
         if (gpu) Device::active->merge(f.q,mu,total_r);
 #endif
-        if (!t.prove) readerLift(f.q,total_r,weights,betas,extras,mu);
+        if (!t.prove) readerLift(f.q,total_r,prefixes,raw,betas,extras,mu);
         t.profile("lift");
         par_for(int(row.size() / 8),""")
     # The device packs directly from the unpadded rings. The CPU keeps
@@ -193,6 +203,16 @@ inline void cap_check(bool x) { if (!x) throw std::runtime_error("R36 invariant"
     s = s[:a] + """        constexpr int splits = 16;
         struct alignas(64) Part { i128 total{}; array<i64, Limbs> sums{}; };
         array<Part,3*splits> parts{};
+#ifdef CAP_DEVICE
+        if (Device::active) {
+            auto sums = Device::active->totals(prefixes, raw, size, digits);
+            for (int c = 0; c < 3; ++c) {
+                parts[c].sums = sums[c];
+                for (int i = Limbs; i-- > 0;)
+                    parts[c].total = parts[c].total * 64 + sums[c][i];
+            }
+        } else
+#endif
         par_for(3*splits, [&](int t) {
             auto &p = parts[t];
             int i = t / 3;

@@ -1,8 +1,12 @@
 // A projection reuses each challenge against many public rows. Pre-twist
 // the wrapped coefficients by omega so the dot product has no branches.
-#if defined(__AVX2__) && defined(CAP_EMBEDDED)
+#if (defined(__AVX2__) || defined(__ARM_NEON)) && defined(CAP_EMBEDDED)
 struct Multiplier {
+#ifdef __AVX2__
     u64 lo[16], hi[16], folded[16];
+#else
+    u32 lo[16], hi[16], folded[16];
+#endif
     void set(const K &a) {
         for (int i = 0; i < 16; ++i) {
             u64 v = i < 8 ? q36_mul(OMEGA36, a.c[i]) : a.c[i - 8];
@@ -15,6 +19,7 @@ struct Multiplier {
 struct ReaderDot {
     // B = 2^18, B^2 = 303 (mod Q36). With at most 6*8 products,
     // lo < 2^50 and mid < 2^43, so the recombination fits in 64 bits.
+#ifdef __AVX2__
     __m256i lo[2]{}, mid[2]{};
     void add(const Multiplier &a, const u64 *b) {
         for (int j = 0; j < 8; ++j) {
@@ -42,6 +47,37 @@ struct ReaderDot {
         }
         return result;
     }
+#else
+    uint64x2_t lo[4]{}, mid[4]{};
+    void add(const Multiplier &a, const u64 *b) {
+        for (int j = 0; j < 8; ++j) {
+            u32 x = b[j] & 262143, y = b[j] >> 18;
+            for (int h = 0; h < 4; ++h) {
+                int k = 8 + 2 * h - j;
+                auto l = vld1_u32(a.lo + k);
+                auto u = vld1_u32(a.hi + k);
+                auto f = vld1_u32(a.folded + k);
+                lo[h] = vmlal_n_u32(vmlal_n_u32(lo[h], l, x), f, y);
+                mid[h] = vmlal_n_u32(vmlal_n_u32(mid[h], u, x), l, y);
+            }
+        }
+    }
+    K value() const {
+        K result;
+        for (int h = 0; h < 4; ++h) {
+            auto v = vaddq_u64(lo[h], vshlq_n_u64(mid[h], 18));
+            for (int i = 0; i < 2; ++i)
+                v = vmlal_n_u32(vandq_u64(v, vdupq_n_u64((1ull << 36) - 1)),
+                                vmovn_u64(vshrq_n_u64(v, 36)), 303);
+            vst1q_u64(result.c.data() + h * 2, vmin_u64_pair(v));
+        }
+        return result;
+    }
+    static uint64x2_t vmin_u64_pair(uint64x2_t v) {
+        auto q = vdupq_n_u64(Q36);
+        return vsubq_u64(v, vandq_u64(vcgeq_u64(v, q), q));
+    }
+#endif
 };
 #else
 struct Multiplier {

@@ -38,6 +38,7 @@ ENTRY inverseB4(const W *src, const Shoup *inv, int *dst) {
 }
 
 #include "slot.cuh"
+#include "q36_imma.cuh"
 #include "compact36.cuh"
 ENTRY qForward(const int *src, U *dst) {
     int j = IDX + (IDX & -32);

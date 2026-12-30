@@ -85,7 +85,10 @@ inline void matrix(const char *name, Buf src, Buf lut, span<const Ring> key, Buf
     if(!strcmp(name,"rv_block")) {
         require(rows==20 && n==1024 && s.d==4 && cols%16==0,"IMMA block layout");
         static ::Shared<u64> plan(729+8+16);
-        constexpr int batches = (blockRank+6)/7;
+        // Two full ten-row tiles share the same Karatsuba basis.
+        constexpr int rowsPerTile = 10;
+        static_assert(blockRank == 2 * rowsPerTile);
+        constexpr int batches = blockRank / rowsPerTile;
         static std::array<std::unique_ptr<::Shared<u32>>,batches> expanded;
         static bool ready=false;
         if(!ready) {
@@ -112,19 +115,19 @@ inline void matrix(const char *name, Buf src, Buf lut, span<const Ring> key, Buf
             par_for(key.size(),[&](int j){coeff[j]=ifft(key[j]);});
             ::Batch b;
             for (int k=0; k<batches; k++) {
-                expanded[k] = std::make_unique<::Shared<u32>>(729*32*4*128);
-                b.run("rv_expand_imma",2,729,8,128,{coeff,plan,*expanded[k]},{u32(7*k),u32(rows)});
+                expanded[k] = std::make_unique<::Shared<u32>>(729*32*(rowsPerTile/2)*128);
+                b.run("rv_expand_imma",2,729,rowsPerTile,128,{coeff,plan,*expanded[k]},{u32(rowsPerTile*k),u32(rows)});
             }
             b.wait();
             ready=true;
         }
         Digits output;
-        ::Shared<u64> partial(size_t(std::min(cols/16,256))*27*8*112);
+        ::Shared<u64> partial(size_t(std::min(cols/16,256))*27*8*16*rowsPerTile);
         ::slices(cols/16,256,[&](::Batch &b,u32 first,u32 count){
             for(int k=0;k<batches;++k) {
                 b.run("rv_imma",count,27,1,288,{src,*expanded[k],plan,partial},{u32(stride),0,0,first});
-                b.run("rv_interpolate",count*56,1,1,128,{partial,plan,dst,output.overflow},
-                      {u32(rows),u32(7*k),u32(s.off),first});
+                b.run("rv_interpolate",count*8*rowsPerTile,1,1,128,{partial,plan,dst,output.overflow},
+                      {u32(rows),u32(rowsPerTile*k),u32(s.off),first});
             }
         });
         output.check();

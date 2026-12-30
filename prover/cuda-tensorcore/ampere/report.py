@@ -3,10 +3,30 @@ import argparse
 import csv
 import hashlib
 import math
+import os
+import subprocess
 import statistics
 import sys
 from collections import defaultdict
 from pathlib import Path
+
+
+def crosscheck(root, readers):
+    env = dict(os.environ)
+    env.setdefault("OMP_NUM_THREADS", "8")
+    env.setdefault("OMP_WAIT_POLICY", "PASSIVE")
+    files = sorted(root.glob("*.proof"))
+    for proof in files:
+        prefix, arm, _ = proof.name.rsplit(".", 2)
+        k, work, trial = prefix.split("-")
+        kat = trial == "kat"
+        public = root / ((prefix if kat else f"{k}-{work}") + ".public")
+        cmd = [readers.resolve() / f"verify{k}", "check-kat" if kat else "check",
+               work, arm, "0", proof, public]
+        result = subprocess.check_output(cmd, env=env, text=True).strip().split(",")
+        if len(result) != 5 or result[:4] != ["ACCEPT", work, k, arm]:
+            raise ValueError(f"standalone verification failed for {proof.name}")
+    print(f"Standalone readers accepted {len(files)} files", file=sys.stderr)
 
 
 def report(root):
@@ -112,4 +132,8 @@ def report(root):
 if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("directory", type=Path)
-    report(cli.parse_args().directory)
+    cli.add_argument("--readers", type=Path, help="cross-check every proof with the host readers")
+    args = cli.parse_args()
+    if args.readers:
+        crosscheck(args.directory, args.readers)
+    report(args.directory)

@@ -1,6 +1,6 @@
 # RV64IM guest receipts
 
-**Fibonacci took 99.07 ms (10.58 MHz) with a 105,981-byte median receipt**, down from 141.51 ms in `a27e392`. Across the four million-cycle guests all warm receipts fit in 112,000 bytes. The wider Gaussian response adds 3,407 bytes to the Fibonacci median. The 45 ms prover and 15 ms standalone checker targets remain open.
+**Fibonacci took 72.26 ms (14.51 MHz) with a 105,961-byte median receipt.** The fastest of seven warm proofs took 68.34 ms (15.34 MHz). Windows verification took 43.72 ms. The corresponding medians in `157ff73` were 99.07 ms to prove and 50.58 ms to verify. Only Fibonacci stayed below 106,000 bytes. The 105,000-byte budget, 45 ms prover and 12 ms standalone checker targets remain open.
 
 **Experimental security.** The block key and both p61 split keys now have rank 20. The new R36 opening uses a different set of keys, described below. [security.py](security.py) checks the implementation parameters and response bounds against the shared profile. The new composition has no 135-bit post-quantum certificate. The public run histogram discloses control flow. Use test data.
 
@@ -8,14 +8,14 @@
 
 The [measurements](measurements.csv) cover Windows 11, CUDA 13.1, an i7-10700KF and an RTX 3080 on a PCIe Gen 3 x16 link. Each guest retired 1,048,576 instructions per proof, once cold and seven times warm. Every proof executes the guest afresh. The warm prover retains public keys, allocations and the public circuit for matching layouts. Wall time includes execution through serialization and file I/O, excluding process launch. MHz is `retired / (1000 * wall_ms)`.
 
-The table uses the seven warm samples. Proof length excludes the 344-byte public claim. Windows verification is the median of the five-check medians per file. The standalone macOS checker read each receipt once for this column. The Mac was under heavy load during cross-verification, so its times describe this validation run only. The attempts column counts the accepted draw and all preceding rejected draws.
+The table uses the seven warm samples. Proof length excludes the 344-byte public claim. Windows verification is the median of the five-check medians per file. The standalone macOS checker read each receipt once for this column. Mac timings describe the validation run only. The attempts column counts the accepted draw and all preceding rejected draws.
 
 | Guest | Median bytes | Range in bytes | Attempts | Wall ms | MHz | Windows check ms | macOS check ms |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| Fibonacci | 105,981 | 105,952–105,996 | 3 | 99.07 | 10.58 | 50.58 | 575.60 |
-| RAM pointer chase | 108,112 | 108,076–108,122 | 3 | 130.00 | 8.07 | 56.86 | 841.47 |
-| M50 (`chain50`) | 106,972 | 106,949–107,002 | 3 | 135.07 | 7.76 | 55.13 | 586.00 |
-| SHA-256 | 107,222 | 107,211–107,259 | 2 | 106.31 | 9.86 | 73.08 | 243.86 |
+| Fibonacci | 105,961 | 105,944–105,985 | 2 | 72.26 | 14.51 | 43.72 | 51.16 |
+| RAM pointer chase | 108,099 | 108,088–108,116 | 3 | 110.67 | 9.48 | 48.00 | 56.78 |
+| M50 (`chain50`) | 106,979 | 106,958–106,996 | 2 | 100.24 | 10.46 | 48.61 | 57.46 |
+| SHA-256 | 107,235 | 107,214–107,259 | 2 | 84.57 | 12.40 | 67.41 | 67.79 |
 
 ### Where the time goes
 
@@ -23,14 +23,18 @@ These are independent warm medians in milliseconds. GPU time sums device event i
 
 | Guest | Execute | Pack | Commit | Projection + Gram | LogUp | Opening | GPU |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| Fibonacci | 4.81 | 3.64 | 12.60 | 2.98 | 5.14 | 69.85 | 33.29 |
-| RAM pointer chase | 9.86 | 5.60 | 21.44 | 4.25 | 8.71 | 74.69 | 53.91 |
-| M50 (`chain50`) | 6.83 | 1.89 | 26.60 | 3.73 | 7.25 | 83.92 | 56.31 |
-| SHA-256 | 5.86 | 6.79 | 15.15 | 3.63 | 4.73 | 63.75 | 37.04 |
+| Fibonacci | 4.05 | 3.42 | 9.88 | 2.75 | 4.69 | 45.43 | 30.62 |
+| RAM pointer chase | 9.50 | 7.80 | 15.07 | 4.54 | 13.09 | 57.57 | 53.09 |
+| M50 (`chain50`) | 5.18 | 1.53 | 21.90 | 3.28 | 5.77 | 58.59 | 50.88 |
+| SHA-256 | 5.30 | 6.51 | 12.52 | 3.57 | 4.78 | 46.43 | 34.74 |
 
-Fibonacci's opening fell from 109.52 to 69.85 ms. Its seven warm proofs took 3, 5, 1, 1, 1, 8 and 3 attempts. Even the fastest one-attempt proof took 96.31 ms. The opening includes two p61 reductions, a cross-field lift, four R36 folds and the response. A separate warm diagnostic spent 32.36 ms in the joint opening before the response, then 1.43 ms on the response. The Windows checker embeds the public p61 and R36 rows at build time, parallelizes the p61 contractions and uses AVX2 for R36 projections. Fibonacci verification fell from 79.17 to 50.58 ms.
+The [rank-20 block product](cuda/imma.cuh) processes two ten-row tiles per witness block. This saves a third pass over the block while preserving all 20 output rows. Fibonacci commitment fell from 12.60 to 9.88 ms. The 44.76 ms Fibonacci result in `c7cb056` used a rank-seven block key, four p61 hops and a v9 receipt larger than 260,000 bytes. The first v10 build in `a27e392` took 141.51 ms.
 
-The shared CUDA kernels split each prefix commitment into parallel partial sums and pack padded sumcheck tables on the device. The host still handles public weight expansion, carries, challenges, the small round tails and rejection sampling.
+Fibonacci's opening fell from 69.85 to 45.43 ms. It includes two p61 reductions, a cross-field lift, four R36 folds and the response. A separate diagnostic measured 20.82 ms in the joint R36 opening, including 1.59 ms for the response. Its first fold took 10,776 rings, of which 6,167 came from the final prefix. The other guests start with 11,052, 12,708 or 12,984 rings. The prefix lengths and transcript order are unchanged.
+
+The [shared CUDA opening](../../prover/cuda-tensorcore/ampere/cap_device.inc) reuses uploaded prefix digits, accumulates radix-64 lift sums on the GPU and retains the padded columns for sumcheck and folding. It caches public key rows and uses pinned staging for small transfers. Host work includes carries, transcript hashing, challenges, short round tails and rejection sampling. The Windows reader embeds the public p61 and R36 rows. The macOS reader embeds R36 rows. Both use [vector projections](../../prover/cuda-tensorcore/ampere/cap_dot.inc) and expand the scalar weights one ring at a time.
+
+**Run conditions.** A shared lock excluded other coordinated builds and benchmarks. In an initial sweep Fibonacci execution spiked to 51.87 ms in one sample and packing times changed from about 7.7 to 3.5 ms during the run. Its wall medians were 91.04 ms for Fibonacci, 105.66 for RAM, 110.51 for M50 and 94.50 for SHA-256. The CSV and both tables use a full second sweep after a separate Fibonacci replay. The link reported Gen 3 x16 before and after that sweep. All seven warm samples per guest are included.
 
 * [Execution](vm.hpp) keeps run counts, register checkpoints roughly every 512 cycles, and three words per memory access for the previous value and timestamp gap. [Replay](replay.inc) rebuilds the raw run inputs. Long runs execute on the GPU while the host replays only the slices needed by short tables. The four benchmark guests allocate no step or snapshot tapes. Variable shifts still need host rows for the byte histogram and trigger a full-log pass. Fault injection and explicit replay comparisons retain the reference path.
 * The [CUDA driver](cuda/driver.hpp) reserves a device arena, stages uploads in pinned memory and recycles buffers in stream order. Batches without readbacks queue without waiting. The next readback checks the accumulated replay and digit-overflow flag. [IMMA](cuda/imma.cuh) unpacks binary tiles in the commitment kernel and skips all-zero masked warp products before loading the key. The witness fold uses binary tensor cores with three signed key planes.
@@ -43,7 +47,7 @@ The v9 wire paid 136,640 bytes for 14 rank-20 roots and 20,496 bytes for their t
 
 V10 reduces the p61 cascade to two hops. Eight ordered, independently blinded roots now take 13,824 bytes. They bind each prefix when it becomes available. The [joint opening](tucked.hpp) tucks the next hop's column images and mask planes into one root and its evaluations into another before drawing the short challenges. It folds 32 → 12 → 6 → 4 → 3 columns. Three final rank-27 images and their evaluations share one Gaussian response. The reader derives the nonce images from that response. The outer header still identifies v10. The shared inner transcript now uses `spliff/r36/p61-prefix/v2`. Receipts from `a27e392` require the earlier checker.
 
-The terminal sampler uses `σ² ≥ 144 ‖shift‖₂²` and `M = exp(289/288)`, with fresh randomness for every attempt. The 28 warm proofs averaged 2.86 attempts. The [parameter check](security.py) matched all four measured shapes at leaf rank 27. They use variance 12,694,994,638,144 and 13,568 or 13,760 response coordinates. Fourteen standard deviations are about 49.9 million, below half the modulus (34.36 billion). The [Lean theorem](../../lean/Spliff/PaperProofs.lean) also assumes a sub-Gaussian law for its clamping-tail result.
+The terminal sampler uses `σ² ≥ 144 ‖shift‖₂²` and `M = exp(289/288)`, with fresh randomness for every attempt. The 28 warm proofs averaged 2.75 attempts. The [parameter check](security.py) matched all four measured shapes at leaf rank 27. They use variance 12,694,994,638,144 and 13,568 or 13,760 response coordinates. Fourteen standard deviations are about 49.9 million, below half the modulus (34.36 billion). The [Lean theorem](../../lean/Spliff/PaperProofs.lean) also assumes a sub-Gaussian law for its clamping-tail result.
 
 Use `RV_PROFILE=1` for stage counters and wire offsets. Set `CONE_PROFILE=1` to print the joint opening's shapes, byte offsets and timings to stderr.
 
@@ -81,6 +85,7 @@ Copy that directory to a build host with CUDA 13.1. On Windows the build uses Vi
 
 ```bat
 powershell -NoProfile -File run.ps1 build
+powershell -NoProfile -File run.ps1 test -Guest fibonacci -Replay check
 powershell -NoProfile -File run.ps1 bench -Cycles 1048576 -Trials 7 > run.log
 ```
 
@@ -90,7 +95,7 @@ Copy `run.log` and every numbered claim and proof into `tmp/sweep` on the Mac. R
 
 ```sh
 make -j3 build/check guests
-python3 -B cuda/verify_sweep.py tmp/sweep tmp/sweep/run.log tmp/sweep/measurements.csv --workers 3 --timeout 30
+python3 -B cuda/verify_sweep.py tmp/sweep tmp/sweep/run.log tmp/sweep/measurements.csv --workers 1 --probes 25 --timeout 1
 ```
 
 ## Statement and layout
@@ -123,4 +128,4 @@ The reference profile supplies the public dimensions and norm recurrence. It doe
 
 The [application tests](test.py) cover M arithmetic, ALU and shift results, loads, branches and jumps, SHA-256 of `abc`, decoder substitutions, RAM versions and addresses, byte frequencies, upper-tree nodes, masked rounds, state joins and malformed receipts. CPU and Metal paths share the standalone CPU checker.
 
-The Windows and macOS readers accepted all 32 CUDA receipts with matching transcripts. [The mutation suite](../../scripts/test_proof_tampering.py) rejected all 1,184 changes across those receipts. Full CUDA replay matched all four public claims. Each file got a positive control, five frame edits, 20 single-bit edits, four multi-bit edits and eight claim edits. The sweep allowed 30 seconds per mutation check on the shared Mac. The timeout applies only to the mutation suite.
+The Windows and macOS readers accepted all 32 CUDA receipts with matching transcripts. [The mutation suite](../../scripts/test_proof_tampering.py) rejected all 800 changes across those receipts. Full CUDA replay matched all four public claims. Each file got a positive control, five frame edits, eight single-bit edits, four multi-bit edits and eight claim edits. Each verifier invocation had a one-second timeout.
