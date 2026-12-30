@@ -3,7 +3,11 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 
+#[path = "src/limits.rs"]
+mod limits;
+
 fn main() {
+    println!("cargo:rerun-if-changed=src/limits.rs");
     println!("cargo:rerun-if-changed=kernels/ampere.cu");
     println!("cargo:rerun-if-changed=kernels/compact.cuh");
     println!("cargo:rerun-if-changed=kernels/range.cuh");
@@ -17,6 +21,8 @@ fn main() {
     } else {
         let compiler = env::var_os("NVCC");
         match Command::new(compiler.as_deref().unwrap_or("nvcc".as_ref()))
+            .arg(format!("-DSPLIFF_MAX_WIDTH={}", limits::MAX_WIDTH))
+            .arg(format!("-DSPLIFF_KEY_BITS={}", limits::KEY_BITS))
             .args(["--ptx", "-O3", "-arch=sm_86", "kernels/ampere.cu", "-o"])
             .arg(&output)
             .status()

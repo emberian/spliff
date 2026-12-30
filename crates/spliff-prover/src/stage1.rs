@@ -35,7 +35,30 @@ pub trait ColumnRounds {
     fn fold(&self, alpha: &[Row]) -> Result<Vec<Vec<Row>>, ProveError>;
 }
 
-/// A single standalone proof owns this session through the Alpha round.
+/// The two externally supplied bottom levels of the PM60 witness.
+#[derive(Clone, Copy)]
+pub enum W0Source {
+    C,
+    Z,
+}
+
+/// Contractions in source ring order, excluding final block padding.
+/// An empty vector leaves that source to the host.
+#[derive(Default)]
+pub struct W0Projection {
+    pub c: Vec<spliff_core::E4>,
+    pub z: Vec<spliff_core::E4>,
+}
+
+/// First-level digits retained independently of the trace session.
+pub trait W0Contraction {
+    fn contract(
+        self: Box<Self>,
+        weights: &[spliff_core::E4; 64],
+    ) -> Result<W0Projection, ProveError>;
+}
+
+/// A single proof owns this session through its last tree commitment.
 /// The prover controls the transcript and commits each result before
 /// supplying the next challenge. Columns are shared across all tables.
 pub trait ResidentFold {
@@ -57,6 +80,17 @@ pub trait ResidentFold {
         _digits: &[[i16; 64]],
     ) -> Result<Vec<[[u64; 128]; S1_RANK]>, ProveError> {
         Err(ProveError::Unsupported)
+    }
+    /// Select the source of the next sequence of tree batches. A device
+    /// may retain these digits until the coefficient challenges are known.
+    fn retain_w0(&mut self, _source: W0Source) {}
+    /// Release the trace session before any other engine operation.
+    /// The caller supplies weights only after the six coefficient rounds.
+    fn finish_w0<'a>(self: Box<Self>) -> Option<Box<dyn W0Contraction + 'a>>
+    where
+        Self: 'a,
+    {
+        None
     }
     /// Gather only the requested 64-wire words per row for link sumchecks.
     fn link_words(&mut self, table: usize, indices: &[u32]) -> Result<Vec<u64>, ProveError>;

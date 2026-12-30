@@ -143,6 +143,21 @@ class MxuTest(unittest.TestCase):
                              for row in digits], np.uint32)
             np.testing.assert_array_equal(got[:, 0], want)
 
+    def test_image_ring_bound(self):
+        rings = 4096
+        # Constant polynomials evaluate to 1 at every frequency. The two
+        # low bytes of the key exercise the extreme digits -128 and +127.
+        w = np.zeros((rings * 256, 1), np.int8)
+        w[::256] = 1
+        key = np.full((rings, 1, 256, 2), 0x7e80, np.uint32)
+        got = _images(jnp.asarray(w), prepare_key(key))
+        np.testing.assert_array_equal(got, np.full((1, 1, 256, 2), rings * 0x7e80, np.uint32))
+        # Trace the first invalid shape without allocating its arrays.
+        with self.assertRaisesRegex(ValueError, "4096 rings"):
+            jax.eval_shape(_images,
+                           jax.ShapeDtypeStruct((rings * 256 + 1, 1), jnp.int8),
+                           jax.ShapeDtypeStruct((2, 256, 4, 4 * (rings + 1)), jnp.int8))
+
     def test_ring_and_column_tiles(self):
         rng = np.random.default_rng(17)
         for rings, cols in ((113, 3), (2, 129)):

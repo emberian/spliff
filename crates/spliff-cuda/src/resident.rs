@@ -5,25 +5,33 @@ use crate::{driver::ContextGuard, CudaAmpereEngine};
 use spliff_core::{PrivacyMode, Ring60, SrelBundle};
 use spliff_prover::{
     folded::bin1_masks,
-    stage1::{FoldRow, FoldedLayout, ResidentFold, TensorBin1, BIN1_R, S1_BLOCK, S1_RANK},
+    stage1::{
+        FoldRow, FoldedLayout, ResidentFold, TensorBin1, W0Contraction, W0Source, BIN1_R, S1_BLOCK,
+        S1_RANK,
+    },
     ProveError, TableInputStream,
 };
 use std::sync::MutexGuard;
 
+#[path = "w0.rs"]
+mod w0;
+
 type Proof<T> = std::result::Result<T, ProveError>;
 
 struct State<'a> {
+    engine: &'a CudaAmpereEngine,
     _context: ContextGuard,
     gpu: MutexGuard<'a, Session>,
     layout: &'a FoldedLayout,
     tables: &'a SrelBundle,
     buffers: Vec<DevicePtr>,
     spectrum: Option<DevicePtr>,
+    w0: w0::Cache,
 }
 
 impl Drop for State<'_> {
     fn drop(&mut self) {
-        if self.gpu.d.sync(self.gpu.compute).is_ok() {
+        if self.w0.release(&mut self.gpu).is_ok() {
             for ptr in self.buffers.drain(..).chain(self.spectrum.take()) {
                 if self.gpu.d.free(ptr).is_err() {
                     return;
@@ -124,12 +132,14 @@ pub(crate) fn trace<'a>(
     let gpu = engine.session.lock().map_err(|_| ProveError::Layout)?;
     let _context = gpu.d.bind().map_err(failure)?;
     let mut state = State {
+        engine,
         gpu,
         _context,
         layout: fl,
         tables,
         buffers: Vec::new(),
         spectrum: None,
+        w0: w0::Cache::default(),
     };
     for t in 0..plans.len() {
         let bytes = fl.p_cnt[t] * k * fl.w_rings[t] * 8;
@@ -420,10 +430,11 @@ impl State<'_> {
             .chunks_exact(2)
             .map(|v| v[0] as u16 as u32 | ((v[1] as u16 as u32) << 16))
             .collect();
-        gpu.setup_copy(gpu.ring, &packed)?;
+        let input = self.w0.stripe(gpu.ring, digits.len(), key.is_some())?;
+        gpu.setup_copy(input, &packed)?;
         gpu.times.upload_bytes += 4 * packed.len() as u64;
         let n = digits.len() / WIDTH;
-        launch!(gpu,@spectrum,[digits.len() as u32,1,1],128,gpu.ring,basis,ptr);
+        launch!(gpu,@spectrum,[digits.len() as u32,1,1],128,input,basis,ptr);
         launch!(gpu,@dot,[n as u32,S1_RANK as u32,1],128,ptr,gpu.program,gpu.tile);
         let words = gpu.read(gpu.tile, n * S1_RANK * 256)?;
         gpu.complete();
@@ -570,6 +581,29 @@ impl ResidentFold for State<'_> {
             );
         }
         self.tree(key, digits).map_err(failure)
+    }
+
+    fn retain_w0(&mut self, source: W0Source) {
+        // Reserve the tree scratch first. A cache miss must leave the
+        // regular GPU commitment path available.
+        if self.spectrum.is_none() {
+            self.spectrum = self.gpu.d.alloc(128 << 20).ok();
+            if self.spectrum.is_none() {
+                return;
+            }
+        }
+        let len = match source {
+            W0Source::C => self.layout.c_total,
+            W0Source::Z => self.layout.z_total,
+        };
+        self.w0.select(&mut self.gpu, source, len);
+    }
+
+    fn finish_w0<'a>(mut self: Box<Self>) -> Option<Box<dyn W0Contraction + 'a>>
+    where
+        Self: 'a,
+    {
+        self.w0.detach(self.engine)
     }
 
     fn link_words(&mut self, t: usize, indices: &[u32]) -> Proof<Vec<u64>> {

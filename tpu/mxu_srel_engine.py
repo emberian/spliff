@@ -508,6 +508,8 @@ def _image_tile(columns, key):
 def _images(w, key):
     """[wire, column] -> [column, rank, frequency, prime]."""
     rings = key.shape[3] // 4
+    if rings > 4096:
+        raise ValueError("B4 images support at most 4096 rings")
     if rings != (len(w)+255)//256:
         raise ValueError("column height and B4 key disagree")
     # Smaller column tiles leave the frequency contraction underfilled.

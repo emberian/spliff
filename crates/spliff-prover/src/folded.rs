@@ -13,7 +13,7 @@
 use crate::{
     b4_folded,
     links::twist::{Sparse as SparseTwist, Twist},
-    pcs::{decomp_u60, eval_rings_e4, prove_layers_from, E4Sink, PcsTree},
+    pcs::{decomp_u60, eval_rings_e4, prove_layers_from, E4Sink, PcsTree, ProductGrid},
     terminal, FusedTableEngine, ProveError, TableInputStream,
 };
 use rayon::prelude::*;
@@ -691,11 +691,13 @@ impl<'a> PackedWitness<'a> {
                         let start = (i / S1_RANK) * S1_BLOCK;
                         let cols = S1_BLOCK.min(stride - start);
                         let a = &key[(i % S1_RANK) * S1_BLOCK..][..cols];
+                        // Amortize the 128 KiB byte table over 1 MiB of output.
+                        const TILE_ROWS: usize = 2048;
                         plane
-                            .par_chunks_mut(256)
+                            .par_chunks_mut(TILE_ROWS)
                             .enumerate()
                             .for_each(|(tile, dst)| {
-                                let words = &src[tile * 256 * stride..];
+                                let words = &src[tile * TILE_ROWS * stride..];
                                 dst.copy_from_slice(&m4r_commit_tile(
                                     a,
                                     words,
@@ -709,62 +711,6 @@ impl<'a> PackedWitness<'a> {
                 images
             })
             .collect()
-    }
-
-    /// Contract only live words. Adjacent panels may share a b3 slice or
-    /// span many slices. Their addresses still use the global tensor strides.
-    fn compute_y(&self, j: &TensorBin1) -> Option<Vec<i32>> {
-        let (n2, n3) = (1usize << j.l2, 1usize << j.l3);
-        let masks = bin1_masks(j);
-        let mut out = vec![0; self.fl.k * BIN1_R];
-        out.par_chunks_mut(BIN1_R)
-            .enumerate()
-            .try_for_each(|(a, col)| {
-                let mut sums = [0i64; BIN1_R];
-                for t in 0..self.tables.len() {
-                    for p in 0..self.fl.p_cnt[t] {
-                        let mut words = self.row_words(t, p, a);
-                        let mut base = self.fl.j_base(t, p);
-                        while !words.is_empty() {
-                            let i3 = (base & (n3 as u64 - 1)) as usize;
-                            let span = ((n3 - i3) / 64).max(1).min(words.len());
-                            let (part, rest) = words.split_at(span);
-                            if n3 < 64 {
-                                for b in 0..64 {
-                                    if part[0] >> b & 1 != 0 {
-                                        for (r, acc) in sums.iter_mut().enumerate() {
-                                            *acc += i64::from(j_entry(j, r, base + b));
-                                        }
-                                    }
-                                }
-                            } else {
-                                let i1 = (base >> (j.l2 + j.l3)) as usize;
-                                let i2 = (base >> j.l3) as usize & (n2 - 1);
-                                for (r, acc) in sums.iter_mut().enumerate() {
-                                    let sign = j.s1[(r << j.l1) + i1] * j.s2[(r << j.l2) + i2];
-                                    if sign == 0 {
-                                        continue;
-                                    }
-                                    let start = (r * n3 + i3) / 64;
-                                    let mut d = 0i32;
-                                    for (&v, &[pos, neg]) in part.iter().zip(&masks[start..]) {
-                                        d += (v & pos).count_ones() as i32
-                                            - (v & neg).count_ones() as i32;
-                                    }
-                                    *acc += i64::from(sign) * i64::from(d);
-                                }
-                            }
-                            base += (span * PM60_D) as u64;
-                            words = rest;
-                        }
-                    }
-                }
-                for (dst, sum) in col.iter_mut().zip(sums) {
-                    *dst = i32::try_from(sum).ok()?;
-                }
-                Some(())
-            })?;
-        Some(out)
     }
 
     /// Global positive-cone `u64`-popcount Gram `G = V^T V` (lower triangle `K*(K+1)/2` `u32`s)!
@@ -934,50 +880,9 @@ impl<'a> PackedWitness<'a> {
     }
 }
 
-/// Read the packed digit planes lazily. Missing *rows* inside a live
-/// commitment have the balanced digits of zero. Padding outside the
-/// committed rectangle is instead a literal zero polynomial.
-fn c_ring(fl: &FoldedLayout, images: &[Vec<Ring60>], i: usize) -> [i32; PM60_D] {
-    for (t, seg) in fl.c_segs.iter().enumerate() {
-        let rel = i.wrapping_sub(seg.offset);
-        if rel >= seg.len {
-            continue;
-        }
-        let stride = fl.c_stride(t);
-        let plane = rel / stride;
-        let idx = rel % stride;
-        let sb = idx / fl.k % fl.sb_pad[t];
-        let p = idx / fl.k / fl.sb_pad[t];
-        if sb >= fl.sb_cnt[t] || p >= fl.c_panels(t) {
-            break;
-        }
-        let u = ((sb * S1_RANK + plane / PCS_DIGITS) * fl.c_panels(t) + p) * fl.k + idx % fl.k;
-        return images[t][u].map(|x| decomp_u60(x)[plane % PCS_DIGITS]);
-    }
-    [0; PM60_D]
-}
-
-fn z_ring(fl: &FoldedLayout, z: &[Vec<Row>], i: usize) -> [i32; PM60_D] {
-    let mut out = [0; PM60_D];
-    for (t, seg) in fl.z_segs.iter().enumerate() {
-        let rel = i.wrapping_sub(seg.offset);
-        if rel >= seg.len {
-            continue;
-        }
-        let row = rel / fl.w_pad_rings[t];
-        let pl = row / fl.p_pad[t];
-        let p = row % fl.p_pad[t];
-        let w = rel % fl.w_pad_rings[t] * PM60_D;
-        let nw = z[t].len() / fl.p_cnt[t];
-        if p < fl.p_cnt[t] && w < nw {
-            for (d, v) in out.iter_mut().zip(&z[t][p * nw + w..(p + 1) * nw]) {
-                *d = decomp_z_181(v[pl / 2]).expect("checked Z")[pl % 2];
-            }
-        }
-        break;
-    }
-    out
-}
+mod digits;
+use crate::stage1::{W0Projection, W0Source};
+use digits::{c_ring, z_ring, ZDigits};
 
 /// Public link descriptors determine exactly which words the link
 /// prover can reference. The witness never selects a transfer range.
@@ -1023,18 +928,14 @@ fn link_indices(s: &SrelBundle, t: usize) -> Vec<u32> {
     words
 }
 
-fn add_grid(a: [E4; 3], b: [E4; 3]) -> [E4; 3] {
-    core::array::from_fn(|i| a[i].add(b[i]))
-}
-
-fn prefix_grid(v: &[[E4; 2]]) -> [E4; 3] {
+fn prefix_grid(v: &[[E4; 2]]) -> ProductGrid {
     let (pairs, tail) = v.as_chunks::<2>();
-    let mut sums = crate::pcs::pair_grid(pairs.iter().copied());
+    let mut sums = crate::pcs::sumcheck_grid(pairs.iter().copied());
     if let Some(&[a, b]) = tail.first() {
         // Pairing the last entry with zero gives (1 - x)^2 ab.
         let value = a.mul(b);
-        sums[0] = sums[0].add(value);
-        sums[2] = sums[2].add(value);
+        sums.zero = sums.zero.add(value);
+        sums.two = sums.two.add(value);
     }
     sums
 }
@@ -1642,6 +1543,7 @@ impl Channel for LinkProver<'_> {
     }
 }
 
+mod bin1;
 mod projection;
 mod z_window;
 use projection::Projection;
@@ -1968,10 +1870,17 @@ pub(crate) fn prove_with_width(
         (images, None)
     };
     mark("images");
+    let images = digits::split_images(images);
     let get_c = |i| match &columns_b4 {
         Some(cm) => cm.ring(i),
         None => c_ring(&fl, &images, i),
     };
+    // Only full-width trees use device stripes. Never hold the session
+    // through B4 lookup, which needs to acquire the engine itself.
+    let retain = |len| !use_b4 && spliff_verify::pcs::block_width_for_tree(len) == PCS_BLOCK;
+    if let Some(gpu) = resident.as_mut().filter(|_| retain(fl.c_total)) {
+        gpu.retain_w0(W0Source::C);
+    }
     let tree_c = PcsTree::commit_source(pcs_key, fl.c_total, &get_c, resident.as_deref_mut())?;
     extra_roots.extend_from_slice(&tree_c.root);
     tr.absorb_rings(b"folded/u-c", &tree_c.root);
@@ -2095,8 +2004,9 @@ pub(crate) fn prove_with_width(
     if z_tables.len() != s.tables.len()
         || z_tables.iter().enumerate().any(|(t, v)| {
             v.len() != fl.p_cnt[t] * s.tables[t].num_wires as usize
-                || v.par_iter()
-                    .any(|row| row.iter().any(|&x| decomp_z_181(x).is_none()))
+                || (use_b4
+                    && v.par_iter()
+                        .any(|row| row.iter().any(|&x| decomp_z_181(x).is_none())))
         })
     {
         return Err(ProveError::InvalidRow);
@@ -2109,12 +2019,35 @@ pub(crate) fn prove_with_width(
         }
         _ => None,
     };
-    let get_z = |i| match &responses {
-        Some((shape, values)) => values.ring(shape, &fl, &z_tables[0], i),
-        None => z_ring(&fl, &z_tables, i),
+    // Split and range-check each live PM60 value once. B4 uses its
+    // separate response representation above.
+    let z_planes = if use_b4 {
+        Vec::new()
+    } else {
+        z_tables
+            .iter()
+            .zip(&s.tables)
+            .map(|(z, spec)| ZDigits::new(z, spec.num_wires as usize))
+            .collect::<Option<Vec<_>>>()
+            .ok_or(ProveError::InvalidRow)?
     };
+    // Only the B4 reader needs raw Z for later PCS layers. Keep its
+    // ownership separate so PM60 can release the unfolded rows early.
+    let (b4_rows, pm_rows) = if use_b4 {
+        (z_tables, Vec::new())
+    } else {
+        (Vec::new(), z_tables)
+    };
+    let z_tables = if use_b4 { &b4_rows } else { &pm_rows };
+    let get_z = |i| match &responses {
+        Some((shape, values)) => values.ring(shape, &fl, &b4_rows[0], i),
+        None => z_ring(&fl, &z_planes, i),
+    };
+    if let Some(gpu) = resident.as_mut().filter(|_| retain(fl.z_total)) {
+        gpu.retain_w0(W0Source::Z);
+    }
     let tree_z = PcsTree::commit_source(pcs_key, fl.z_total, &get_z, resident.as_deref_mut())?;
-    drop(resident);
+    let pending_w0 = resident.and_then(|gpu| gpu.finish_w0());
     // Reuse the Z block images for W0. Only the B4 schedule still
     // transports an independent Z root and its tree equations.
     if use_b4 {
@@ -2237,11 +2170,8 @@ pub(crate) fn prove_with_width(
     let gram_vars = fl.v_bits + fl.p_bits + fl.t_bits;
     let mut r_gram = Vec::with_capacity(gram_vars);
     let mut claim = v_gram_start;
-    let mut round = |grid: [E4; 3]| -> Result<E4, ProveError> {
-        let [zero, one, two] = grid;
-        if zero.add(one) != claim {
-            return Err(ProveError::Sumcheck);
-        }
+    let mut round = |grid: ProductGrid| -> Result<E4, ProveError> {
+        let [zero, two] = grid.message(claim).ok_or(ProveError::Sumcheck)?;
         sink.push_e4(zero);
         sink.push_e4(two);
         tr.absorb_e4(&zero);
@@ -2325,7 +2255,7 @@ pub(crate) fn prove_with_width(
                 }
                 prefix_grid(&v)
             })
-            .reduce(|| [E4::ZERO; 3], add_grid);
+            .reduce(ProductGrid::default, ProductGrid::add);
         early.push(round(grid)?);
     }
     let mut groups: Vec<_> = panels
@@ -2349,7 +2279,7 @@ pub(crate) fn prove_with_width(
             let grid = groups
                 .par_iter()
                 .map(|v| prefix_grid(v))
-                .reduce(|| [E4::ZERO; 3], add_grid);
+                .reduce(ProductGrid::default, ProductGrid::add);
             let x = round(grid)?;
             groups.par_iter_mut().for_each(|v| bind_prefix(v, x));
         }
@@ -2913,13 +2843,12 @@ pub(crate) fn prove_with_width(
         }
     }
     let projection = Projection::new(&j_mat, &eta_j);
-    let mut j_terms = projection.coefficients(&fl, &z_tables, &j_weights);
+    let mut j_terms = projection.coefficients(&fl, z_tables, &j_weights);
+    drop(pm_rows);
     let mut w0_claim = target_0;
     let mut r_0 = Vec::with_capacity(6 + s_pad.ilog2() as usize);
-    let mut bind_round = |[zero, one, two]: [E4; 3], r_0: &mut Vec<E4>| -> Result<E4, ProveError> {
-        if zero.add(one) != w0_claim {
-            return Err(ProveError::Sumcheck);
-        }
+    let mut bind_round = |grid: ProductGrid, r_0: &mut Vec<E4>| -> Result<E4, ProveError> {
+        let [zero, two] = grid.message(w0_claim).ok_or(ProveError::Sumcheck)?;
         sink.push_e4(zero);
         sink.push_e4(two);
         tr.absorb_e4(&zero);
@@ -2935,7 +2864,7 @@ pub(crate) fn prove_with_width(
             .par_iter()
             .chain(j_terms.par_iter())
             .map(|v| prefix_grid(&v[..n]))
-            .reduce(|| [E4::ZERO; 3], add_grid);
+            .reduce(ProductGrid::default, ProductGrid::add);
         let x = bind_round(grid, &mut r_0)?;
         terms
             .par_iter_mut()
@@ -2944,14 +2873,26 @@ pub(crate) fn prove_with_width(
     }
     let left: Vec<_> = terms.into_iter().map(|v| v[0][0]).collect();
     let eq0_c: [E4; PM60_D] = eq_e4(&r_0).try_into().unwrap();
+    let projected = match pending_w0 {
+        Some(gpu) => gpu.contract(&eq0_c)?,
+        None => W0Projection::default(),
+    };
+    if (!projected.c.is_empty() && projected.c.len() != fl.c_total)
+        || (!projected.z.is_empty() && projected.z.len() != fl.z_total)
+    {
+        return Err(ProveError::Layout);
+    }
     let j_cur = projection.complete(&fl, j_terms);
     let eq_digits = eq0_c.map(Weight::new);
     // A full aligned Z plane can be summed over columns and digits
     // until the low ring bits have been bound. B4 has additional
     // equations on these rings and uses the ordinary scatter.
     let z_table = |t: usize| z_window::ZTable {
-        z: &z_tables[t],
-        nw: s.tables[t].num_wires as usize,
+        digits: &z_planes[t],
+        projected: (!projected.z.is_empty()).then(|| {
+            let seg = fl.z_segs[t];
+            &projected.z[seg.offset..seg.offset + seg.len]
+        }),
         wpr: fl.w_pad_rings[t],
         basis: &tensors[t],
         weights: &z_columns[t],
@@ -3052,7 +2993,16 @@ pub(crate) fn prove_with_width(
             }
         }
         for (i, pair) in values.iter_mut().enumerate() {
-            let poly = get_w0(start + i);
+            let index = start + i;
+            if let Some(&value) = projected
+                .c
+                .get(index.wrapping_sub(c0_off))
+                .or_else(|| projected.z.get(index.wrapping_sub(z0_off)))
+            {
+                pair[1] = value;
+                continue;
+            }
+            let poly = get_w0(index);
             let mut acc = [0; 8];
             for (v, &e) in poly.into_iter().zip(&eq_digits) {
                 e.add(&mut acc, v);
@@ -3072,7 +3022,7 @@ pub(crate) fn prove_with_width(
                 }
                 prefix_grid(&v)
             })
-            .reduce(|| [E4::ZERO; 3], add_grid);
+            .reduce(ProductGrid::default, ProductGrid::add);
         early.push(bind_round(grid, &mut r_0)?);
     }
     let mut chunks: Vec<_> = (0..n_chunks)
@@ -3094,7 +3044,7 @@ pub(crate) fn prove_with_width(
         let grid = chunks
             .par_iter()
             .map(|v| prefix_grid(v))
-            .reduce(|| [E4::ZERO; 3], add_grid);
+            .reduce(ProductGrid::default, ProductGrid::add);
         let x = bind_round(grid, &mut r_0)?;
         chunks.par_iter_mut().for_each(|v| bind_prefix(v, x));
     }
@@ -3103,10 +3053,15 @@ pub(crate) fn prove_with_width(
         .map(|v| v.first().copied().unwrap_or_default())
         .collect();
     if compact.iter().any(Option::is_some) {
-        let eq: Vec<_> = eq_e4(&r_0[6..])
-            .into_par_iter()
-            .map(|x| eq0_c.map(|c| Weight::new(x.mul(c))))
-            .collect();
+        let eq_ring = eq_e4(&r_0[6..]);
+        let eq: Vec<_> = if projected.z.is_empty() {
+            eq_ring
+                .par_iter()
+                .map(|&x| eq0_c.map(|c| Weight::new(x.mul(c))))
+                .collect()
+        } else {
+            Vec::new()
+        };
         for (t, &wr) in fl.w_pad_rings.iter().enumerate() {
             let n = wr * fl.p_pad[t] / chunk_size;
             if n == 0 {
@@ -3116,7 +3071,7 @@ pub(crate) fn prove_with_width(
             let table = z_table(t);
             let restored: Vec<_> = (0..n)
                 .into_par_iter()
-                .map(|i| table.restore(i * chunk_size, &chunks[start + i], &eq))
+                .map(|i| table.restore(i * chunk_size, &chunks[start + i], &eq_ring, &eq))
                 .collect();
             for (i, planes) in restored.into_iter().enumerate() {
                 for (d, value) in planes.into_iter().enumerate() {
@@ -3125,7 +3080,7 @@ pub(crate) fn prove_with_width(
             }
         }
     }
-    drop(chunks);
+    drop((chunks, projected));
     for _ in local..s_pad.ilog2() as usize {
         let x = bind_round(prefix_grid(&top), &mut r_0)?;
         bind_prefix(&mut top, x);

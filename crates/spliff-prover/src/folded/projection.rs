@@ -308,7 +308,7 @@ mod tests {
                 let grid = |rows: &[CoeffRow]| {
                     rows.iter()
                         .map(|r| prefix_grid(&r[..n]))
-                        .fold([E4::ZERO; 3], add_grid)
+                        .fold(ProductGrid::default(), ProductGrid::add)
                 };
                 assert_eq!(grid(&compressed), grid(&direct), "log {log}, round {round}");
                 let x = tr.draw_e4(b"bind");

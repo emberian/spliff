@@ -31,6 +31,14 @@ session falls back to packed host contractions. The host owns the transcript.
 * The first levels of large C and Z trees use 16 MiB digit stripes and a
   reusable 128 MiB spectrum buffer. The host finishes each frequency dot
   product and reuses aligned subtree blocks for the combined commitment.
+* For PM60, CUDA retains each of those signed digit arrays when it fits
+  in 2 GiB and the allocation succeeds. This costs 128 bytes per ring,
+  rounded up to a whole 2,048-ring block. The trace buffers and session
+  lock are released before the linear sumcheck. After six coefficient
+  rounds the prover uploads 64 E4 weights. One warp contracts each ring
+  and returns four field limbs (32 bytes) per unpadded ring. Smaller
+  trees, missing kernels and allocation failures use the packed host
+  digits independently for C and Z.
 * The [range kernels](kernels/range.cuh) keep the signed leaves and
   internal numerator/denominator pairs on the GPU. Each sumcheck round
   returns two E4 coefficients. The host derives the missing endpoint,
@@ -38,7 +46,7 @@ session falls back to packed host contractions. The host owns the transcript.
   on the CPU once 512 pairs remain. For N digits the device uses 98N
   bytes plus the 128 KiB multiplicity table, reusing earlier levels as
   scratch. If this allocation fails, the host streams the original tree.
-  The Gram and linear sumchecks and terminal opening run on the CPU.
+  The CPU drives the Gram and linear sumchecks and the terminal opening.
 
 Set `SPLIFF_FOLDED_TIMINGS=1` for elapsed times, tensor dimensions and
 host witness bytes. The trace interval includes the CUDA Gram computation.

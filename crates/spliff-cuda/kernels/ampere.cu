@@ -386,6 +386,18 @@ D void imma(U *c,U a0,U a1,U a2,U a3,U b0,U b1) {
 }
 D U limb(uint4 v,U j) { return j==0 ? v.x : j==1 ? v.y : j==2 ? v.z : v.w; }
 
+// Cargo supplies the planner's limits. Keep standalone nvcc builds usable.
+#ifndef SPLIFF_MAX_WIDTH
+#define SPLIFF_MAX_WIDTH 524288
+#endif
+#ifndef SPLIFF_KEY_BITS
+#define SPLIFF_KEY_BITS (32 * 32768)
+#endif
+static_assert(4ull * ((SPLIFF_MAX_WIDTH + 255) / 256) * 255 * 255 < (1ull << 29),
+              "panel exceeds the IMMA diagonal bound");
+static_assert(4ull * ((SPLIFF_KEY_BITS + 255) / 256) * 255 * 255 < (1ull << 30),
+              "stacked key exceeds the IMMA diagonal bound");
+
 // At most 4*4096*255^2 < 2^30 per diagonal. Carry the low part into
 // the next 32-bit word. Fold with 2^32 and 2^64 modulo p before one
 // reciprocal reduction. The high part fits in 46 bits, sum below 2^61.
@@ -894,6 +906,32 @@ extern "C" __global__ void splf_spectrum(const short *digits,const L *basis,L *f
     }
     long long x=low+((high&0xfffffffll)<<32)+(high>>28)*399;
     freq[ring*128+point]=splf_reduce(L(x)+MOD);
+}
+
+// One warp per signed ring. Each lane reads two adjacent i16s and
+// contracts all four E4 limbs. The weights are laid out [limb][coeff].
+// For each half, 64 * 2^15 * 2^32 < 2^54, including all shuffle sums.
+extern "C" __global__ void splf_contract_w0(const short2 *digits,const L *weights,L *out,U n) {
+    U tid=blockIdx.x*blockDim.x+threadIdx.x, ring=tid/32, lane=tid&31;
+    if (ring>=n) return;
+    short2 v=digits[tid];
+#pragma unroll
+    for (U i=0;i<4;++i) {
+        L a=weights[i*64+2*lane], b=weights[i*64+2*lane+1];
+        long long lo=(long long)v.x*U(a)+(long long)v.y*U(b);
+        long long hi=(long long)v.x*U(a>>32)+(long long)v.y*U(b>>32);
+#pragma unroll
+        for (U delta=16;delta;delta>>=1) {
+            lo+=__shfl_down_sync(FULL,lo,delta);
+            hi+=__shfl_down_sync(FULL,hi,delta);
+        }
+        // 2^60 = 399 mod P60. The signed high carry is exact even
+        // for negative digits; adding MOD keeps the input nonnegative.
+        if (lane==0) {
+            long long x=lo+((hi&0xfffffffll)<<32)+(hi>>28)*399;
+            out[4*ring+i]=splf_reduce(L(x)+MOD);
+        }
+    }
 }
 
 // 64 products of canonical PM60 elements sum to less than 2^126.

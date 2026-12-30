@@ -508,10 +508,12 @@ fn standalone_b4_parity() {
 fn unsigned_imma_diagonals() {
     // Independent of the driver. The accumulation bound includes the
     // widest shared layout and byte values above the signed i8 limit.
-    let rings = 32 * 32768 / 256;
+    let rings = crate::plan::KEY_BITS.div_ceil(256);
+    let panel = crate::plan::MAX_WIDTH.div_ceil(256);
+    assert!(4 * panel * 255 * 255 < (1 << 29));
     assert!(4 * rings * 255 * 255 < (1 << 30));
     for p in spliff_core::b4::PRIMES.map(u64::from) {
-        for len in [1, 31, 32, 33, 238, 256, 257, rings] {
+        for len in [1, 31, 32, 33, 238, 256, 257, panel, rings] {
             let mut d = [0u32; 7];
             let mut expected = 0u64;
             for i in 0..len {
@@ -730,7 +732,14 @@ fn resident_parity() {
         .map(|t| fl.c_panels(t) * fl.k * fl.sb_cnt[t])
         .sum();
     let rank = spliff_prover::stage1::S1_RANK;
-    let expected = expected + (images * rank * 512 + blocks * rank * 128 * 8) as u64;
+    // Each retained source returns one E4 per logical ring. The zero
+    // suffix of its final PCS block stays on the device.
+    let projected: usize = [fl.c_total, fl.z_total]
+        .into_iter()
+        .filter(|&n| spliff_verify::pcs::block_width_for_tree(n) == 2048)
+        .sum();
+    let expected =
+        expected + (images * rank * 512 + blocks * rank * 128 * 8 + projected * 32) as u64;
     assert_eq!(times.download_bytes, expected);
 
     // The active bit and a delta at the far end of the wide table
@@ -743,6 +752,13 @@ fn resident_parity() {
         accessor_table: 0,
         addr_chunks: vec![],
         delta_wires: vec![(32772, 1), (3, -1)],
+    });
+    // Hint 0 is the low bit of an odd multiple of the row index.
+    // The increments +1, -1, ... give exactly that bit before each write.
+    linked.hotwire = Some(spliff_core::srel::HotwireLinkSpec {
+        regions: vec![],
+        virtual_reads: vec![],
+        bindings: vec![spliff_core::srel::WireLink::Memory(0, 3, 1)],
     });
     let linked = VerifierKey::from_srel(linked);
     let cpu = run(&linked, None);

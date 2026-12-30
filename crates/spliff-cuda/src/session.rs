@@ -66,9 +66,7 @@ const TREE: usize = 65536;
 const PARENT_THREADS: u32 = 128;
 const SERIAL_WORDS: usize = 256 + 4 + MAX_K * (CM_WORDS + MAX_K + PROJECTIONS);
 
-// A stacked B4 column spans at most 32 rows of 32768 bits. Even the
-// widest IMMA stripe must hold 16 columns of both prime transforms.
-const KEY_BITS: usize = 32 * 32768;
+// Hold 16 columns of both prime transforms for the widest stacked key.
 const STRIPE_BYTES: usize = 16 * KEY_BITS / 256 * 512 * 4;
 struct Imma {
     ntt: Function,

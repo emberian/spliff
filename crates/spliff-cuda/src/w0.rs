@@ -1,0 +1,205 @@
+//! Proof-local buffers for first-level digit stripes. The tree and W0
+//! kernels read precisely the same signed shorts, with no second upload.
+use super::*;
+use spliff_core::E4;
+use spliff_prover::stage1::{W0Projection, W0Source};
+
+const RING: usize = size_of::<[i16; 64]>();
+
+struct Digits {
+    ptr: DevicePtr,
+    len: usize,
+    padded: usize,
+    written: usize,
+}
+
+#[derive(Default)]
+pub(super) struct Cache {
+    sources: [Option<Digits>; 2],
+    active: Option<usize>,
+}
+
+// A W0 lookup may itself use the same CUDA engine. Hold only the
+// allocations across transcript barriers, never its mutex or context.
+struct Pending<'a> {
+    engine: &'a CudaAmpereEngine,
+    cache: Cache,
+}
+
+impl W0Contraction for Pending<'_> {
+    fn contract(self: Box<Self>, weights: &[E4; 64]) -> Proof<W0Projection> {
+        let mut gpu = self.engine.session.lock().map_err(|_| ProveError::Layout)?;
+        let _ctx = gpu.d.bind().map_err(failure)?;
+        self.cache.contract(&mut gpu, weights).map_err(failure)
+    }
+}
+
+impl Drop for Pending<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut gpu) = self.engine.session.lock() {
+            if let Ok(_ctx) = gpu.d.bind() {
+                let _ = self.cache.release(&mut gpu);
+            }
+        }
+    }
+}
+
+impl Cache {
+    pub fn detach<'a>(
+        &mut self,
+        engine: &'a CudaAmpereEngine,
+    ) -> Option<Box<dyn W0Contraction + 'a>> {
+        if self.sources.iter().all(Option::is_none) {
+            return None;
+        }
+        Some(Box::new(Pending {
+            engine,
+            cache: std::mem::take(self),
+        }))
+    }
+
+    pub fn select(&mut self, gpu: &mut Session, source: W0Source, len: usize) -> bool {
+        self.active = None;
+        let index = source as usize;
+        if self.sources[index].is_some() || len == 0 || gpu.d.function(c"splf_contract_w0").is_err()
+        {
+            return false;
+        }
+        let Some(padded) = len.checked_next_multiple_of(2048) else {
+            return false;
+        };
+        let Some(bytes) = padded.checked_mul(RING) else {
+            return false;
+        };
+        // Keep the ordinary stripe path for oversized inputs and devices
+        // without enough free memory for a complete source.
+        if bytes > 2 << 30 {
+            return false;
+        }
+        let Ok(ptr) = gpu.d.alloc(bytes) else {
+            return false;
+        };
+        self.sources[index] = Some(Digits {
+            ptr,
+            len,
+            padded,
+            written: 0,
+        });
+        self.active = Some(index);
+        true
+    }
+
+    pub fn stripe(&mut self, scratch: DevicePtr, count: usize, first: bool) -> Result<DevicePtr> {
+        let Some(i) = self.active else {
+            return Ok(scratch);
+        };
+        let d = self.sources[i].as_mut().unwrap();
+        if first != (d.written == 0) || count > d.padded - d.written {
+            return Err("out-of-order W0 stripe".into());
+        }
+        let ptr = d.ptr + (d.written * RING) as u64;
+        d.written += count;
+        if d.written == d.padded {
+            self.active = None;
+        }
+        Ok(ptr)
+    }
+
+    pub fn contract(&self, gpu: &mut Session, weights: &[E4; 64]) -> Result<W0Projection> {
+        let kernel = gpu.d.function(c"splf_contract_w0")?;
+        let mut limbs = Vec::with_capacity(512);
+        for i in 0..4 {
+            for w in weights {
+                limbs.extend([w.0[i] as u32, (w.0[i] >> 32) as u32]);
+            }
+        }
+        gpu.begin()?;
+        gpu.setup_copy(gpu.program, &limbs)?;
+        gpu.times.upload_bytes += (4 * limbs.len()) as u64;
+        let mut result = W0Projection::default();
+        for (source, out) in self.sources.iter().zip([&mut result.c, &mut result.z]) {
+            let Some(d) = source else {
+                continue;
+            };
+            if d.written != d.padded {
+                return Err("incomplete W0 source".into());
+            }
+            out.reserve_exact(d.len);
+            const BATCH: usize = RING_BYTES / size_of::<E4>();
+            for first in (0..d.len).step_by(BATCH) {
+                let n = BATCH.min(d.len - first) as u32;
+                let ptr = d.ptr + (first * RING) as u64;
+                launch!(gpu,@kernel,[n.div_ceil(8),1,1],256,ptr,gpu.program,gpu.ring,n);
+                let words = gpu.read(gpu.ring, n as usize * 8)?;
+                out.extend(words.chunks_exact(8).map(|v| {
+                    E4(std::array::from_fn(|i| {
+                        u64::from(v[2 * i]) | (u64::from(v[2 * i + 1]) << 32)
+                    }))
+                }));
+            }
+        }
+        gpu.complete();
+        Ok(result)
+    }
+
+    pub fn release(&mut self, gpu: &mut Session) -> Result<()> {
+        for d in self.sources.iter().flatten() {
+            gpu.d.clear(gpu.compute, d.ptr, d.padded * RING)?;
+        }
+        gpu.d.sync(gpu.compute)?;
+        for d in self.sources.iter_mut().filter_map(Option::take) {
+            gpu.d.free(d.ptr)?;
+        }
+        Ok(())
+    }
+}
+
+#[test]
+#[ignore = "requires sm_86 CUDA and freshly compiled PTX"]
+fn signed_w0_contraction() {
+    use spliff_core::{field::signed60, P60};
+    let engine = CudaAmpereEngine::try_new().unwrap();
+    let mut gpu = engine.session.lock().unwrap();
+    let _ctx = gpu.d.bind().unwrap();
+    let mut cache = Cache::default();
+    let weights = std::array::from_fn(|c| {
+        let x = (c as u64).wrapping_mul(0x9e3779b97f4a7c15) % P60;
+        E4([P60 - 1, x, P60 - 1 - x, x >> 27])
+    });
+    let digit = |ring: usize, c: usize| match ring % 5 {
+        0 => i16::MIN,
+        1 => i16::MAX,
+        2 => 0,
+        _ => (ring * 419 + c * 7919) as i16,
+    };
+    // Distinct lengths, odd tail, several uploads, one source crossing
+    // the readback boundary. No padded rings should be returned.
+    let lengths = [2049, RING_BYTES / size_of::<E4>() + 3];
+    for (src, len) in [W0Source::C, W0Source::Z].into_iter().zip(lengths) {
+        assert!(cache.select(&mut gpu, src, len));
+        let padded = len.next_multiple_of(2048);
+        for first in (0..padded).step_by(65536) {
+            let n = (padded - first).min(65536);
+            let ptr = cache.stripe(gpu.ring, n, first == 0).unwrap();
+            let words: Vec<_> = (0..n * 32)
+                .map(|j| {
+                    let ring = first + j / 32;
+                    let c = 2 * (j % 32);
+                    digit(ring, c) as u16 as u32 | ((digit(ring, c + 1) as u16 as u32) << 16)
+                })
+                .collect();
+            gpu.setup_copy(ptr, &words).unwrap();
+        }
+    }
+    let result = cache.contract(&mut gpu, &weights).unwrap();
+    cache.release(&mut gpu).unwrap();
+    for (values, n) in [result.c, result.z].into_iter().zip(lengths) {
+        assert_eq!(values.len(), n);
+        for i in (0..n).step_by(113).chain([0, 1, 2, n - 1]) {
+            let expected = weights.iter().enumerate().fold(E4::ZERO, |sum, (c, w)| {
+                sum.add(w.scale(signed60(i128::from(digit(i, c)))))
+            });
+            assert_eq!(values[i], expected, "ring {i}");
+        }
+    }
+}

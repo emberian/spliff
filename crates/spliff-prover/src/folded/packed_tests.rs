@@ -66,6 +66,61 @@ fn sample(widths: &[u32], rows: &[usize], run: impl FnOnce(&mut PackedWitness<'_
 }
 
 #[test]
+fn tiled_bin1_matches_signed_bits() {
+    let mut tr = Transcript::new(&[49; 32], &[51; 32]);
+    sample(&[65, 513], &[139, 9], |pw| {
+        for log in [pw.fl.log_j, 18, 24, 33] {
+            let j = TensorBin1::new(&mut tr, log).unwrap();
+            let y = pw.compute_y(&j).unwrap();
+            for a in [0, 1, 7, 8, pw.fl.k - 1] {
+                for r in (0..BIN1_R).step_by(7) {
+                    let mut want = 0;
+                    for t in 0..pw.tables.len() {
+                        for p in 0..pw.fl.p_cnt[t] {
+                            let base = pw.fl.j_base(t, p);
+                            for (w, &word) in pw.row_words(t, p, a).iter().enumerate() {
+                                for bit in 0..64 {
+                                    if word >> bit & 1 != 0 {
+                                        want +=
+                                            i32::from(j_entry(&j, r, base + (64 * w + bit) as u64));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    assert_eq!(y[a * BIN1_R + r], want, "log={log}, a={a}, r={r}");
+                }
+            }
+        }
+    });
+}
+
+#[test]
+fn m4r_images_cross_tile_boundary() {
+    sample(&[65], &[2049], |pw| {
+        // Force one panel per commitment so the final live word starts
+        // the second tile. A constant key selects the first word.
+        let mut fl = pw.fl.clone();
+        fl.c_pack[0] = 1;
+        let witness = PackedWitness {
+            s: pw.s,
+            l: pw.l,
+            fl: &fl,
+            tables: std::mem::take(&mut pw.tables),
+            link_map: None,
+        };
+        let mut key = vec![[0; PM60_D]; S1_RANK * S1_BLOCK];
+        key[0][0] = 1;
+        let images = witness.compute_images(&key);
+        let rows = fl.c_panels(0) * fl.k;
+        for i in [0, 2047, 2048, rows - 1] {
+            let word = witness.tables[0][i * fl.w_rings[0]];
+            assert_eq!(images[0][i], core::array::from_fn(|c| (word >> c) & 1));
+        }
+    });
+}
+
+#[test]
 fn m4r_z_matches_reference() {
     use crate::binary::{FoldTable, TILE};
     let mut tr = Transcript::new(&[3; 32], &[9; 32]);

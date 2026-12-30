@@ -11,7 +11,7 @@ pub const RING_BYTES: usize = 16 << 20;
 pub const KEY_WORDS: usize = spliff_core::field::B4_RANK * 2 * CAP;
 pub const IMMA_KEY_WORDS: usize = 8 * 2 * CAP;
 pub const CM_WORDS: usize = spliff_core::field::B4_RANK * 2 * 256;
-pub const MAX_WIDTH: usize = 524288;
+include!("limits.rs");
 pub const PLAN_WORDS: usize = 1 << 23;
 pub const INPUT_WORDS: usize = (1 << 22) + MAX_K / 2;
 pub const PROJECTIONS: usize = 256;

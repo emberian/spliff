@@ -470,8 +470,8 @@ fn push_tree_ulo(
     ops.push(LayerOp::sparse(entries, *u));
 }
 
-/// Sum a product of two linear polynomials at 0, 1 and 2. The
-/// quadratic coefficient is the product of the two first differences.
+/// Link terms need all three values before their grids can be combined.
+/// The quadratic coefficient is the product of the two first differences.
 pub(crate) fn pair_grid(pairs: impl Iterator<Item = [[E4; 2]; 2]> + Clone) -> [E4; 3] {
     let zero = E4::sum_products(pairs.clone().map(|[[a, b], _]| (a, b)));
     let one = E4::sum_products(pairs.clone().map(|[_, [a, b]]| (a, b)));
@@ -480,9 +480,47 @@ pub(crate) fn pair_grid(pairs: impl Iterator<Item = [[E4; 2]; 2]> + Clone) -> [E
     [zero, one, half.add(half).sub(zero)]
 }
 
-fn product_grid(l: &[E4], w: &[E4]) -> [E4; 3] {
+/// Only the endpoints at 0 and 2 are transmitted. The verifier recovers
+/// the value at 1 from the claim. Check it independently in debug builds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ProductGrid {
+    pub zero: E4,
+    #[cfg(debug_assertions)]
+    one: E4,
+    pub two: E4,
+}
+
+impl ProductGrid {
+    pub fn add(self, other: Self) -> Self {
+        Self {
+            zero: self.zero.add(other.zero),
+            #[cfg(debug_assertions)]
+            one: self.one.add(other.one),
+            two: self.two.add(other.two),
+        }
+    }
+
+    pub fn message(self, _claim: E4) -> Option<[E4; 2]> {
+        #[cfg(debug_assertions)]
+        if self.zero.add(self.one) != _claim {
+            return None;
+        }
+        Some([self.zero, self.two])
+    }
+}
+
+pub(crate) fn sumcheck_grid(pairs: impl Iterator<Item = [[E4; 2]; 2]> + Clone) -> ProductGrid {
+    ProductGrid {
+        zero: E4::sum_products(pairs.clone().map(|[[a, b], _]| (a, b))),
+        #[cfg(debug_assertions)]
+        one: E4::sum_products(pairs.clone().map(|[_, [c, d]]| (c, d))),
+        two: E4::sum_products(pairs.map(|[[a, b], [c, d]]| (c.add(c).sub(a), d.add(d).sub(b)))),
+    }
+}
+
+fn product_grid(l: &[E4], w: &[E4]) -> ProductGrid {
     debug_assert_eq!(l.len(), w.len());
-    pair_grid(
+    sumcheck_grid(
         l.as_chunks::<2>()
             .0
             .iter()
@@ -491,19 +529,13 @@ fn product_grid(l: &[E4], w: &[E4]) -> [E4; 3] {
     )
 }
 
-fn add_grids(a: [E4; 3], b: [E4; 3]) -> [E4; 3] {
-    core::array::from_fn(|i| a[i].add(b[i]))
-}
-
 fn sumcheck_challenge(
     tr: &mut Transcript,
     sink: &mut E4Sink,
     claim: &mut E4,
-    [zero, one, two]: [E4; 3],
+    grid: ProductGrid,
 ) -> Option<E4> {
-    if zero.add(one) != *claim {
-        return None;
-    }
+    let [zero, two] = grid.message(*claim)?;
     sink.push_e4(zero);
     sink.push_e4(two);
     tr.absorb_e4(&zero);
@@ -588,7 +620,7 @@ fn prove_layer_ops_sumcheck(
                 }
                 product_grid(&l[..width], &w[..width])
             })
-            .reduce(|| [E4::ZERO; 3], add_grids);
+            .reduce(ProductGrid::default, ProductGrid::add);
         r.push(sumcheck_challenge(tr, sink, &mut claim, grid)?);
     }
     drop(witnesses);
@@ -708,31 +740,31 @@ pub fn prove_e4_inner_sumcheck(
             l.par_chunks(2048)
                 .zip(w.par_chunks(2048))
                 .map(|(a, b)| product_grid(a, b))
-                .reduce(|| [E4::ZERO; 3], add_grids)
+                .reduce(ProductGrid::default, ProductGrid::add)
         } else {
             product_grid(&l, &w)
         };
         let x = sumcheck_challenge(tr, sink, &mut claim, grid)?;
         r.push(x);
 
-        // Fold `l` and `w` by `x`.
         if half >= 4096 {
-            let (new_l, new_w): (Vec<E4>, Vec<E4>) = (0..half)
-                .into_par_iter()
-                .map(|i| {
-                    let li = l[2 * i].add(x.mul(l[2 * i + 1].sub(l[2 * i])));
-                    let wi = w[2 * i].add(x.mul(w[2 * i + 1].sub(w[2 * i])));
-                    (li, wi)
-                })
-                .unzip();
-            l = new_l;
-            w = new_w;
+            // Each worker reads and writes only its own chunk. Once all
+            // reads finish, compact the live halves in increasing order.
+            const CHUNK: usize = 2048;
+            l.par_chunks_mut(CHUNK)
+                .chain(w.par_chunks_mut(CHUNK))
+                .for_each(|v| bind_pairs(v, x));
+            for v in [&mut l, &mut w] {
+                for start in (CHUNK..v.len()).step_by(CHUNK) {
+                    v.copy_within(start..start + CHUNK / 2, start / 2);
+                }
+            }
         } else {
             bind_pairs(&mut l, x);
             bind_pairs(&mut w, x);
-            l.truncate(half);
-            w.truncate(half);
         }
+        l.truncate(half);
+        w.truncate(half);
     }
     if l[0].mul(w[0]) != claim {
         return None;
@@ -1300,6 +1332,27 @@ mod tests {
                 assert_eq!(lhs.base[rho], expected, "column {rho}");
             }
         }
+    }
+
+    #[test]
+    fn product_grid_matches_direct_evaluation() {
+        let mut tr = Transcript::new(&[29; 32], &[13; 32]);
+        let mut values = || (0..258).map(|_| tr.draw_e4(b"pair")).collect::<Vec<_>>();
+        let (l, w) = (values(), values());
+        let eval = |x: E4| {
+            let at = |v: &[E4]| v[0].add(x.mul(v[1].sub(v[0])));
+            l.chunks_exact(2)
+                .zip(w.chunks_exact(2))
+                .fold(E4::ZERO, |sum, (a, b)| sum.add(at(a).mul(at(b))))
+        };
+        let grid = product_grid(&l, &w);
+        let claim = eval(E4::ZERO).add(eval(E4::ONE));
+        assert_eq!(
+            grid.message(claim),
+            Some([eval(E4::ZERO), eval(E4::from_scalar(2))])
+        );
+        #[cfg(debug_assertions)]
+        assert!(grid.message(claim.add(E4::ONE)).is_none());
     }
 
     #[test]
