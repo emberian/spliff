@@ -6,6 +6,8 @@ ZeroAbortZk profile with 1,024 projection rows and three Bin1 factors
 serialized SREL and public statement alone. The terminal opening is
 randomized, so independent runs can differ in size. The earlier
 [panel benchmarks](README.md) used a different accelerator boundary.
+A [three-column CPU comparison](folded_linear.md) measures the later
+linear sumcheck and its projection buffer.
 
 ## Same-host SHA-64K comparison
 
