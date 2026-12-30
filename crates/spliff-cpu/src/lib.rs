@@ -4,13 +4,10 @@
 mod affinity;
 mod isa;
 mod schedule;
-#[cfg(any(
-    target_os = "linux",
-    all(target_os = "macos", target_arch = "aarch64"),
-    all(windows, target_arch = "x86_64")
-))]
 mod topology;
+pub use affinity::{pin_current_rayon_worker, pin_rayon_pool};
 use isa::Isa;
+pub use topology::{performance_core_count, physical_core_count};
 #[cfg(target_os = "macos")]
 pub mod accelerate;
 pub mod b4;
@@ -65,9 +62,11 @@ pub struct CpuEngine {
 
 impl CpuEngine {
     pub fn new() -> Self {
+        pin_rayon_pool();
         Self { isa: Isa::detect() }
     }
     pub fn scalar() -> Self {
+        pin_rayon_pool();
         Self { isa: Isa::Scalar }
     }
 
@@ -85,7 +84,7 @@ impl CpuEngine {
     }
 
     fn panel(&self, s: &Session, p: &mut Panel, stream: &dyn TableInputStream) -> Products {
-        affinity::current();
+        pin_current_rayon_worker();
         let mut products = Products::default();
         with_scratch(|scratch, _, _| self.compute(s, p, stream, scratch, &mut products));
         products
@@ -183,7 +182,7 @@ impl FusedTableEngine for CpuEngine {
         spliff_core::b4::layout(spec.num_wires as usize)
             .ok_or(spliff_prover::ProveError::Unsupported)?;
         let s = Session::for_trace(spec, inputs.total_rows(), privacy);
-        affinity::current();
+        pin_current_rayon_worker();
         with_scratch(|scratch, p, _| {
             for i in 0..s.count {
                 s.prepare(i, p);

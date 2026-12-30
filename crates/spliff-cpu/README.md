@@ -69,14 +69,19 @@ the replay-only private router profiles.
   and full products stay in thread-local storage. Their allocations are
   reused across panels and retained until the thread exits. Larger tables
   can grow the buffers. Direct `execute_panel` callers own their outputs.
-- Placement is best effort and persists on participating Rayon threads,
-  including when they later run unrelated work. Use a dedicated Rayon pool
-  to isolate that effect. Linux ranks the initially allowed CPUs by capacity
-  and maximum frequency, grouping equal-speed cores by package and shared
-  caches. One allowed thread per core precedes all SMT siblings. Each
-  worker also respects its own inherited mask. Apple Silicon workers request
-  user-initiated QoS and a Mach affinity tag. Windows x64 workers request an
-  ideal processor. Cache residency depends on the hardware and workload.
+- `CpuEngine` and `CompositeEngine` call `spliff_cpu::pin_rayon_pool()` at
+  construction so sumchecks, PCS and links share the same placement. This
+  initializes the global pool when called outside Rayon. Set
+  `RAYON_NUM_THREADS` first or construct the engine inside a dedicated
+  pool's `install`. Placement persists for the workers' lifetimes.
+  `pin_current_rayon_worker()` affects only the calling Rayon worker.
+- Use `physical_core_count()` for one worker per physical core or
+  `performance_core_count()` for the fastest class. Neither changes the
+  pool size. Linux ranks allowed CPUs by capacity, maximum frequency and
+  cache locality. Windows x64 requests an ideal processor by efficiency
+  class within the worker's group. Both rank one allowed thread per core
+  before SMT siblings. Apple Silicon reports physical cores by performance
+  level and uses best-effort QoS and Mach affinity hints.
 - `estimated_dram_bytes_moved` counts one logical witness write for the
   rows fetched and a streaming read for each reduced panel. It excludes
   padding, public tables, outputs and on-chip reuse. The engine checks that

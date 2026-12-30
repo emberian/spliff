@@ -239,6 +239,8 @@ impl CompositeEngine {
     /// One CPU job per thread. For the normal fleet reserve one logical
     /// CPU for each accelerator feeder via `for_host`.
     pub fn new(cpu_threads: usize) -> Self {
+        // Accelerator-only fleets still use Rayon for the host prover.
+        crate::pin_rayon_pool();
         let mut e = Self {
             workers: vec![],
             history: Mutex::default(),

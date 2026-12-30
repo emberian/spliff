@@ -66,7 +66,7 @@ pub(super) fn run<T: Send>(
             }
         }
         let _reset = Reset(nested);
-        crate::affinity::current();
+        crate::pin_current_rayon_worker();
         let mut head = 0;
         while !cancel.load(Acquire) {
             if let Some(consume) = &mut consumer {

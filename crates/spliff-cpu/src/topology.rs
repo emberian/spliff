@@ -2,28 +2,58 @@
 //! for worker pools smaller than the number of available logical CPUs.
 use std::sync::OnceLock;
 
+#[derive(Default)]
 pub(super) struct CpuTopology {
     pub order: Vec<usize>,
+    physical: usize,
+    performance: usize,
 }
 
 impl CpuTopology {
-    pub fn get(initial: &[usize]) -> &'static Self {
+    pub fn get() -> &'static Self {
         static TOPOLOGY: OnceLock<CpuTopology> = OnceLock::new();
-        TOPOLOGY.get_or_init(|| Self {
-            order: discover(initial),
+        TOPOLOGY.get_or_init(|| {
+            let mut topology = discover();
+            if topology.order.is_empty() {
+                topology.physical = std::thread::available_parallelism().map_or(1, usize::from);
+                topology.performance = topology.physical;
+            }
+            topology
         })
     }
 }
 
+/// Number of physical cores in the initial CPU mask, counting each SMT
+/// group once. Falls back to available parallelism without topology data.
+pub fn physical_core_count() -> usize {
+    CpuTopology::get().physical
+}
+
+/// Number of physical cores in the fastest reported class. Homogeneous
+/// machines and systems without class information count all physical cores.
+pub fn performance_core_count() -> usize {
+    CpuTopology::get().performance
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(windows, target_arch = "x86_64")
+)))]
+fn discover() -> CpuTopology {
+    CpuTopology::default()
+}
+
 #[cfg(target_os = "linux")]
-fn discover(allowed: &[usize]) -> Vec<usize> {
-    linux::rank(allowed, |cpu, name| {
+fn discover() -> CpuTopology {
+    linux::rank(&crate::affinity::allowed(), |cpu, name| {
         std::fs::read_to_string(format!("/sys/devices/system/cpu/cpu{cpu}/{name}")).ok()
     })
 }
 
 #[cfg(any(target_os = "linux", test))]
 mod linux {
+    use super::CpuTopology;
     use std::{cmp::Reverse, collections::BTreeSet};
 
     // A group's identity is its lowest *allowed* member. Don't expand
@@ -44,7 +74,7 @@ mod linux {
     pub(super) fn rank(
         allowed: &[usize],
         read: impl Fn(usize, &str) -> Option<String>,
-    ) -> Vec<usize> {
+    ) -> CpuTopology {
         let mut cores = BTreeSet::new();
         let mut cpus = Vec::with_capacity(allowed.len());
         for &cpu in allowed {
@@ -71,7 +101,23 @@ mod linux {
             ));
         }
         cpus.sort_unstable();
-        cpus.into_iter().map(|c| c.6).collect()
+        let physical = cpus.partition_point(|c| !c.0);
+        let primary = &cpus[..physical];
+        // Some hybrid CPUs report identical capacities but distinct
+        // maximum clocks. Prefer capacity when it distinguishes classes.
+        let performance = primary.first().map_or(0, |best| {
+            let by_capacity = primary.partition_point(|c| c.1 == best.1);
+            if by_capacity < physical {
+                by_capacity
+            } else {
+                primary.partition_point(|c| c.2 == best.2)
+            }
+        });
+        CpuTopology {
+            order: cpus.into_iter().map(|c| c.6).collect(),
+            physical,
+            performance,
+        }
     }
 
     #[cfg(test)]
@@ -98,14 +144,17 @@ mod linux {
                 .into(),
             )
         });
-        assert_eq!(cpus, [6, 1, 5, 2, 4, 8, 13, 10]);
+        assert_eq!(cpus.order, [6, 1, 5, 2, 4, 8, 13, 10]);
+        assert_eq!((cpus.physical, cpus.performance), (6, 4));
     }
 
     #[cfg(test)]
     #[test]
     fn package_fallback_and_missing_sysfs() {
         let mask = [2, 3, 8, 9, 1030];
-        assert_eq!(rank(&mask, |_, _| None), mask);
+        let unknown = rank(&mask, |_, _| None);
+        assert_eq!(unknown.order, mask);
+        assert_eq!((unknown.physical, unknown.performance), (5, 5));
         let cpus = rank(&mask, |cpu, path| {
             Some(match path {
                 "topology/package_id" => (cpu / 8).to_string(),
@@ -114,12 +163,13 @@ mod linux {
                 _ => return None,
             })
         });
-        assert_eq!(cpus, [8, 1030, 2, 9, 3]);
+        assert_eq!(cpus.order, [8, 1030, 2, 9, 3]);
+        assert_eq!((cpus.physical, cpus.performance), (3, 2));
     }
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-fn discover(_: &[usize]) -> Vec<usize> {
+fn discover() -> CpuTopology {
     use std::ffi::{c_char, c_void, CStr};
     extern "C" {
         fn sysctlbyname(
@@ -152,26 +202,162 @@ fn discover(_: &[usize]) -> Vec<usize> {
     };
     let p = count(c"hw.perflevel0.physicalcpu");
     let e = count(c"hw.perflevel1.physicalcpu");
-    // These are nonzero affinity tags, not logical CPU numbers.
-    (1..=p + e).collect()
+    let physical = count(c"hw.physicalcpu").max(p + e);
+    CpuTopology {
+        // Mach uses nonzero affinity tags, independent of CPU numbers.
+        order: (1..=physical).collect(),
+        physical,
+        performance: if p == 0 { physical } else { p },
+    }
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
-fn discover(_: &[usize]) -> Vec<usize> {
-    use std::ffi::c_void;
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetCurrentProcess() -> *mut c_void;
-        fn GetProcessAffinityMask(
-            process: *mut c_void,
-            allowed: *mut usize,
-            system: *mut usize,
-        ) -> i32;
+pub(super) use windows::discover;
+
+#[cfg(any(all(windows, target_arch = "x86_64"), test))]
+mod windows {
+    use super::CpuTopology;
+    use std::cmp::Reverse;
+
+    // SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX for RelationProcessorCore,
+    // including its single GROUP_AFFINITY. The record size controls the
+    // stride even if a future Windows version extends the structure.
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct GroupAffinity {
+        mask: u64,
+        group: u16,
+        reserved: [u16; 3],
     }
-    let (mut allowed, mut system) = (0, 0);
-    // SAFETY: the process pseudo-handle is valid and both outputs are pointer-sized.
-    if unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut allowed, &mut system) } == 0 {
-        return Vec::new();
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Core {
+        relationship: u32,
+        size: u32,
+        flags: u8,
+        efficiency_class: u8,
+        reserved: [u8; 20],
+        group_count: u16,
+        affinity: GroupAffinity,
     }
-    (0..64).filter(|i| allowed & (1usize << i) != 0).collect()
+
+    fn rank(allowed: GroupAffinity, cores: &[Core]) -> CpuTopology {
+        let mut remaining = allowed.mask;
+        let mut cpus = Vec::new();
+        for core in cores {
+            if core.affinity.group != allowed.group {
+                continue;
+            }
+            let mut mask = core.affinity.mask & remaining;
+            remaining &= !mask;
+            let primary = mask.trailing_zeros();
+            while mask != 0 {
+                let cpu = mask.trailing_zeros();
+                cpus.push((cpu != primary, Reverse(core.efficiency_class), cpu as usize));
+                mask &= mask - 1;
+            }
+        }
+        // If the query failed or missed CPUs, retain the allowed IDs.
+        while remaining != 0 {
+            cpus.push((false, Reverse(0), remaining.trailing_zeros() as usize));
+            remaining &= remaining - 1;
+        }
+        cpus.sort_unstable();
+        let physical = cpus.partition_point(|c| !c.0);
+        let performance = cpus[..physical].partition_point(|c| c.1 == cpus[0].1);
+        CpuTopology {
+            order: cpus.into_iter().map(|c| c.2).collect(),
+            physical,
+            performance,
+        }
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub(crate) fn discover() -> CpuTopology {
+        use std::{ffi::c_void, ptr, sync::OnceLock};
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentThread() -> *mut c_void;
+            fn GetThreadGroupAffinity(thread: *mut c_void, affinity: *mut GroupAffinity) -> i32;
+            fn GetLogicalProcessorInformationEx(
+                relationship: u32,
+                buffer: *mut c_void,
+                length: *mut u32,
+            ) -> i32;
+        }
+        const PROCESSOR_CORE: u32 = 0;
+        const INSUFFICIENT_BUFFER: i32 = 122;
+        let mut allowed = GroupAffinity::default();
+        // SAFETY: a current-thread pseudo-handle and writable GROUP_AFFINITY.
+        // This includes the process restriction and identifies the primary
+        // group for SetThreadIdealProcessor, even on hosts with >64 CPUs.
+        if unsafe { GetThreadGroupAffinity(GetCurrentThread(), &mut allowed) } == 0 {
+            return CpuTopology::default();
+        }
+        static CORES: OnceLock<Vec<Core>> = OnceLock::new();
+        let cores = CORES.get_or_init(|| {
+            let mut len = 0;
+            // SAFETY: a null buffer and a zero input length request the size.
+            unsafe { GetLogicalProcessorInformationEx(PROCESSOR_CORE, ptr::null_mut(), &mut len) };
+            if std::io::Error::last_os_error().raw_os_error() != Some(INSUFFICIENT_BUFFER) {
+                return Vec::new();
+            }
+            let mut buf = vec![0u64; (len as usize).div_ceil(8)];
+            let ptr = buf.as_mut_ptr().cast();
+            // SAFETY: the aligned buffer holds at least len writable bytes.
+            if unsafe { GetLogicalProcessorInformationEx(PROCESSOR_CORE, ptr, &mut len) } == 0 {
+                return Vec::new();
+            }
+            let mut cores = Vec::new();
+            let mut offset = 0;
+            while offset + size_of::<Core>() <= len as usize {
+                // SAFETY: a complete record prefix remains. All fields are
+                // integers, and no record alignment is assumed.
+                let core = unsafe { ptr.byte_add(offset).cast::<Core>().read_unaligned() };
+                let size = core.size as usize;
+                if size < size_of::<Core>() || offset + size > len as usize {
+                    break;
+                }
+                if core.relationship == PROCESSOR_CORE && core.group_count == 1 {
+                    cores.push(core);
+                }
+                offset += size;
+            }
+            cores
+        });
+        rank(allowed, cores)
+    }
+
+    #[test]
+    fn hybrid_and_masked_siblings_stay_in_the_primary_group() {
+        assert_eq!(size_of::<Core>(), 48);
+        let core = |group, mask, efficiency_class| Core {
+            affinity: GroupAffinity {
+                group,
+                mask,
+                ..Default::default()
+            },
+            efficiency_class,
+            ..Default::default()
+        };
+        let cores = [
+            core(0, 0xff, 5),
+            core(1, 0b0000_0001, 0),
+            core(1, 0b0000_0110, 1),
+            core(1, 0b0001_1000, 1),
+            core(1, 0b0010_0000, 0),
+            core(1, 0b1100_0000, 1),
+        ];
+        // Only the second thread of the last core is allowed.
+        let allowed = GroupAffinity {
+            group: 1,
+            mask: 0xbf,
+            ..Default::default()
+        };
+        let topology = rank(allowed, &cores);
+        assert_eq!(topology.order, [1, 3, 7, 0, 5, 2, 4]);
+        assert_eq!((topology.physical, topology.performance), (5, 3));
+        assert_eq!(rank(allowed, &[]).order, [0, 1, 2, 3, 4, 5, 7]);
+    }
 }

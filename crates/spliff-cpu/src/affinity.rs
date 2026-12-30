@@ -1,15 +1,37 @@
 //! Best-effort worker placement. Never persistently pin a serial caller.
-#[cfg(any(
-    target_os = "linux",
-    all(target_os = "macos", target_arch = "aarch64"),
-    all(windows, target_arch = "x86_64")
-))]
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 use crate::topology::CpuTopology;
-use std::cell::OnceCell;
+use std::{
+    cell::{Cell, OnceCell},
+    sync::OnceLock,
+};
 
-pub(super) fn current() {
+/// Request placement for this Rayon worker once. A serial caller is unaffected.
+pub fn pin_current_rayon_worker() {
     if let Some(index) = rayon::current_thread_index() {
         worker(index);
+    }
+}
+
+/// Place all workers of the current Rayon pool (the global pool when
+/// called outside Rayon). Placement persists for the lifetime of the workers.
+pub fn pin_rayon_pool() {
+    static GLOBAL: OnceLock<()> = OnceLock::new();
+    thread_local! {
+        static BROADCAST: Cell<bool> = const { Cell::new(false) };
+    }
+    let place_pool = || {
+        rayon::broadcast(|ctx| {
+            worker(ctx.index());
+            BROADCAST.set(true);
+        });
+    };
+    if rayon::current_thread_index().is_none() {
+        GLOBAL.get_or_init(place_pool);
+    } else if !BROADCAST.get() {
+        // A worker may belong to a private pool. It must never wait on
+        // GLOBAL while the initializing thread is waiting for this worker.
+        place_pool();
     }
 }
 
@@ -25,7 +47,7 @@ pub(super) fn worker(index: usize) {
 }
 
 #[cfg(target_os = "linux")]
-fn allowed() -> Vec<usize> {
+pub(super) fn allowed() -> Vec<usize> {
     extern "C" {
         fn sched_getaffinity(pid: i32, size: usize, set: *mut usize) -> i32;
     }
@@ -62,7 +84,7 @@ fn place(index: usize) {
     if mask.len() <= 1 {
         return;
     }
-    let order = &CpuTopology::get(&mask).order;
+    let order = &CpuTopology::get().order;
     let eligible = || {
         order
             .iter()
@@ -96,7 +118,7 @@ fn place(index: usize) {
     }
     // One tag per physical slot. Oversubscribed workers share that
     // slot's tag, while a missing perflevel still allows the QoS request.
-    let tags = &CpuTopology::get(&[]).order;
+    let tags = &CpuTopology::get().order;
     let mut tag = index.checked_rem(tags.len()).map_or(index + 1, |i| tags[i]) as i32;
     // SAFETY: pthread_mach_thread_np borrows this thread's port. The policy
     // is one integer. Some kernels ignore or reject this cache sharing hint.
@@ -115,10 +137,13 @@ fn place(index: usize) {
         fn GetCurrentThread() -> *mut c_void;
         fn SetThreadIdealProcessor(thread: *mut c_void, cpu: u32) -> u32;
     }
-    if let Some(&cpu) = CpuTopology::get(&[]).order.get(index) {
+    // The OS topology is cached, but each worker can have its own
+    // primary processor group and a more restrictive affinity mask.
+    let order = crate::topology::discover().order;
+    if let Some(i) = index.checked_rem(order.len()) {
         // SAFETY: the pseudo-handle names this thread, within its primary group.
         unsafe {
-            SetThreadIdealProcessor(GetCurrentThread(), cpu as u32);
+            SetThreadIdealProcessor(GetCurrentThread(), order[i] as u32);
         }
     }
 }
@@ -129,3 +154,33 @@ fn place(index: usize) {
     all(windows, target_arch = "x86_64")
 )))]
 fn place(_: usize) {}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn engine_init_places_each_pool_before_panel_work() {
+    use crate::{composite::CompositeEngine, CpuEngine};
+    let original = allowed();
+    pin_current_rayon_worker();
+    assert_eq!(allowed(), original);
+    let order = &CpuTopology::get().order;
+    if order.is_empty() {
+        return;
+    }
+    let check = |ctx: rayon::BroadcastContext<'_>| {
+        let mask = allowed();
+        assert_eq!(mask, [order[ctx.index() % order.len()]]);
+        pin_current_rayon_worker();
+        assert_eq!(allowed(), mask);
+    };
+    let _engine = CpuEngine::new();
+    rayon::broadcast(check);
+    // A private pool must not consume the global once flag or vice versa.
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(3)
+        .build()
+        .unwrap();
+    pool.install(|| CompositeEngine::new(0));
+    pool.broadcast(check);
+    pool.broadcast(|_| pin_rayon_pool());
+    assert_eq!(allowed(), original);
+}
