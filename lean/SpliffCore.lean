@@ -388,11 +388,34 @@ open Lean Elab Command
   Spliff.Srel.chi_theta_iff
   Spliff.Srel.theta_column
   Spliff.Srel.checkRow_bilinear_iff
+  Spliff.Srel.encodeSrel_isSome_iff
+  Spliff.Srel.encodeSrel_roundtrip
+  Spliff.Srel.decodeSrel_encodeSrel
+  Spliff.Srel.decodeSrel_encodeSrel_wf
+  Spliff.Srel.encodeSrel_decodeSrel
+  Spliff.Srel.decodeSrel_inj
+  Spliff.Srel.encodeSrel_inj
   Spliff.Srel.checkedEncode_roundtrip
   Spliff.Srel.skip_correct
+  Spliff.Srel.popcount_forward_iff_matrix
+  Spliff.Srel.evalTerms_eq_some_iff
+  Spliff.Srel.checkChunk_iff_oneHot
+  Spliff.Srel.checkRow_iff_rowSatisfied
+  Spliff.Srel.runForward_invariants
+  Spliff.Srel.checkForwardSatisfiesMatrix_sem_iff
   Spliff.Srel.checkForwardSatisfiesMatrix_iff
   Spliff.Srel.Build.choose_correct
   Spliff.Srel.Vm.chunks_layout
+  Spliff.Srel.Vm.vm_not_forward_iff_matrix
+  Spliff.Srel.Vm.vm_and_forward_iff_matrix
+  Spliff.Srel.Vm.vm_or_forward_iff_matrix
+  Spliff.Srel.Vm.vm_disjoint_xor_forward_iff_matrix
+  Spliff.Srel.Vm.vm_select_forward_iff_matrix
+  Spliff.Srel.Vm.rippleAdd_forward_iff_weighted
+  Spliff.Srel.Vm.vm_add32_forward_iff_matrix
+  Spliff.Srel.Vm.vm_add64_forward_iff_matrix
+  Spliff.Srel.Vm.vm_digit_onehot_iff_bits
+  Spliff.Srel.Vm.checkTables_sound
   Spliff.Srel.Weighted.packTerm_spec
   Spliff.Srel.Weighted.full_sum
   Spliff.Srel.Weighted.weighted_sum_iff
@@ -400,6 +423,21 @@ open Lean Elab Command
   Spliff.SinterVerifier.response_norm
   Spliff.SinterVerifier.verifyWithKey_sound
   Spliff.SinterVerifier.sinterVerifyPm60_sound
+  Spliff.SinterVerifier.Splf60V2.inv2_spec
+  Spliff.SinterVerifier.Splf60V2.inv8_spec
+  Spliff.SinterVerifier.Splf60V2.invTwiddle_spec
+  Spliff.SinterVerifier.Splf60V2.expandRoot_shift_lt_p
+  Spliff.SinterVerifier.Splf60V2.checkConstantsV2_sound
+  Spliff.SinterVerifier.Splf60V2.quadEval_sum
+  Spliff.SinterVerifier.Splf60V2.quadEval_eval2
+  Spliff.SinterVerifier.Splf60V2.nextEval_ok
+  Spliff.SinterVerifier.Splf60V2.runSumcheckV2_sound
+  Spliff.SinterVerifier.Splf60V2.unpackLiftV2_sound
+  Spliff.SinterVerifier.Splf60V2.lift_diff_unit
+  Spliff.SinterVerifier.Splf60V2.riceUnpackV2_sound
+  Spliff.SinterVerifier.Splf60V2.useHintV2_sound
+  Spliff.SinterVerifier.Splf60V2.verifySplf60V2_sound
+  Spliff.SinterVerifier.sinterVerifySplf60V2_sound
 
 run_cmd do
   let env ← getEnv

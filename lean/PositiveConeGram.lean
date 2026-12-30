@@ -137,6 +137,15 @@ open PositiveConeGram.GameExtractor
   multi_operand_carry_cone_complete
   five_input_skip_adder_two_row_iff
   five_input_skip_adder_two_row_complete
+  fifteen_input_popcount_cone_iff
+  fifteen_input_popcount_three_row_iff
+  fifteen_input_popcount_cone_complete
+  thirtyone_input_popcount_cone_iff
+  thirtyone_input_popcount_four_row_iff
+  thirtyone_input_popcount_cone_complete
+  thirtyone_input_popcount_four_row_complete
+  popcount15_zero_and_iff
+  popcount31_zero_and_iff
   sqNorm_nonneg
   sumBoolDefect_nonneg
   sumBoolDefect_even
@@ -438,6 +447,13 @@ open PositiveConeGram.GameExtractor
 #print axioms topological_full_adder_one_row_iff
 #print axioms multi_operand_carry_cone_iff
 #print axioms five_input_skip_adder_two_row_iff
+#print axioms fifteen_input_popcount_cone_iff
+#print axioms fifteen_input_popcount_three_row_iff
+#print axioms fifteen_input_popcount_cone_complete
+#print axioms thirtyone_input_popcount_cone_iff
+#print axioms thirtyone_input_popcount_four_row_iff
+#print axioms thirtyone_input_popcount_cone_complete
+#print axioms thirtyone_input_popcount_four_row_complete
 #print axioms psi_eq_zero_iff_isOneHot
 #print axioms sqNorm_le_psi_add_one
 #print axioms lambdaLookup_nonneg

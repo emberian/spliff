@@ -360,6 +360,209 @@ theorem five_input_skip_adder_two_row_complete (s : Int) (hs : 0 ≤ s ∧ s ≤
   apply (five_input_skip_adder_two_row_iff s ((s / 2) % 2) (s / 4) hs).mpr
   omega
 
+/-- **15-Input Zero-AND Population-Count Compressor Cone Theorem**:
+For any integer sum `0 ≤ S ≤ 15` of up to 15 upstream Boolean wires (`S = ∑_{i=0}^{14} x_i`),
+three carry wires `c1, c2, c3` plus one virtual LSB wire `u := S - 2*c1 - 4*c2 - 8*c3`
+satisfy `boolDefect c1 + boolDefect c2 + boolDefect c3 + boolDefect u = 0` **iff**
+`c1, c2, c3, u ∈ {0, 1}` and `(u, c1, c2, c3)` is the exact 4-bit binary decomposition
+`S = (S % 2) + 2*c1 + 4*c2 + 8*c3` with **zero** AND gates. -/
+theorem fifteen_input_popcount_cone_iff (S c1 c2 c3 : Int) (_hS : 0 ≤ S ∧ S ≤ 15) :
+    let u := S - 2 * c1 - 4 * c2 - 8 * c3
+    boolDefect c1 + boolDefect c2 + boolDefect c3 + boolDefect u = 0 ↔
+      ((c1 = 0 ∨ c1 = 1) ∧
+       (c2 = 0 ∨ c2 = 1) ∧
+       (c3 = 0 ∨ c3 = 1) ∧
+       (u = 0 ∨ u = 1) ∧
+       S = (S % 2) + 2 * c1 + 4 * c2 + 8 * c3 ∧
+       u = S % 2 ∧
+       c1 = (S / 2) % 2 ∧
+       c2 = (S / 4) % 2 ∧
+       c3 = S / 8) := by
+  dsimp only
+  have hn1 := boolDefect_nonneg c1
+  have hn2 := boolDefect_nonneg c2
+  have hn3 := boolDefect_nonneg c3
+  have hnu := boolDefect_nonneg (S - 2 * c1 - 4 * c2 - 8 * c3)
+  constructor
+  · intro hsum
+    have h1 := (boolDefect_eq_zero_iff c1).mp (by omega)
+    have h2 := (boolDefect_eq_zero_iff c2).mp (by omega)
+    have h3 := (boolDefect_eq_zero_iff c3).mp (by omega)
+    have hu := (boolDefect_eq_zero_iff (S - 2 * c1 - 4 * c2 - 8 * c3)).mp (by omega)
+    refine ⟨h1, h2, h3, hu, ?_, ?_, ?_, ?_, ?_⟩ <;>
+      (rcases h1 with rfl | rfl <;> rcases h2 with rfl | rfl <;>
+        rcases h3 with rfl | rfl <;> rcases hu with hu0 | hu1 <;> omega)
+  · rintro ⟨h1, h2, h3, hu, _, _, _, _, _⟩
+    have h10 := (boolDefect_eq_zero_iff c1).mpr h1
+    have h20 := (boolDefect_eq_zero_iff c2).mpr h2
+    have h30 := (boolDefect_eq_zero_iff c3).mpr h3
+    have hu0 := (boolDefect_eq_zero_iff (S - 2 * c1 - 4 * c2 - 8 * c3)).mpr hu
+    omega
+
+/-- **3-Row 15-Input Zero-AND Popcount Compressor (Zero `boolDefect c3` Row!)**:
+When `0 ≤ S ≤ 15` and `u := S - 2*c1 - 4*c2 - 8*c3`, ONLY **three** positive-cone rows
+`boolDefect c1 + boolDefect c2 + boolDefect u = 0` are needed: `8*c3 = S - (u + 2*c1 + 4*c2) ∈ [-7..15]`
+forces `c3 ∈ {0, 1}` automatically with zero `boolDefect c3` row. -/
+theorem fifteen_input_popcount_three_row_iff (S c1 c2 c3 : Int) (hS : 0 ≤ S ∧ S ≤ 15) :
+    let u := S - 2 * c1 - 4 * c2 - 8 * c3
+    boolDefect c1 + boolDefect c2 + boolDefect u = 0 ↔
+      ((c1 = 0 ∨ c1 = 1) ∧
+       (c2 = 0 ∨ c2 = 1) ∧
+       (c3 = 0 ∨ c3 = 1) ∧
+       (u = 0 ∨ u = 1) ∧
+       S = (S % 2) + 2 * c1 + 4 * c2 + 8 * c3 ∧
+       u = S % 2 ∧
+       c1 = (S / 2) % 2 ∧
+       c2 = (S / 4) % 2 ∧
+       c3 = S / 8) := by
+  dsimp only
+  have hn1 := boolDefect_nonneg c1
+  have hn2 := boolDefect_nonneg c2
+  have hnu := boolDefect_nonneg (S - 2 * c1 - 4 * c2 - 8 * c3)
+  constructor
+  · intro hsum
+    have h1 := (boolDefect_eq_zero_iff c1).mp (by omega)
+    have h2 := (boolDefect_eq_zero_iff c2).mp (by omega)
+    have hu := (boolDefect_eq_zero_iff (S - 2 * c1 - 4 * c2 - 8 * c3)).mp (by omega)
+    refine ⟨h1, h2, ?_, hu, ?_, ?_, ?_, ?_, ?_⟩ <;>
+      (rcases h1 with rfl | rfl <;> rcases h2 with rfl | rfl <;>
+        rcases hu with hu0 | hu1 <;> omega)
+  · rintro ⟨h1, h2, _, hu, _, _, _, _, _⟩
+    have h10 := (boolDefect_eq_zero_iff c1).mpr h1
+    have h20 := (boolDefect_eq_zero_iff c2).mpr h2
+    have hu0 := (boolDefect_eq_zero_iff (S - 2 * c1 - 4 * c2 - 8 * c3)).mpr hu
+    omega
+
+/-- Completeness of the 15-input zero-AND popcount compressor for every `S ∈ [0..15]`. -/
+theorem fifteen_input_popcount_cone_complete (S : Int) (hS : 0 ≤ S ∧ S ≤ 15) :
+    let c1 := (S / 2) % 2
+    let c2 := (S / 4) % 2
+    let c3 := S / 8
+    let u := S - 2 * c1 - 4 * c2 - 8 * c3
+    boolDefect c1 + boolDefect c2 + boolDefect c3 + boolDefect u = 0 := by
+  dsimp only
+  apply (fifteen_input_popcount_cone_iff S ((S / 2) % 2) ((S / 4) % 2) (S / 8) hS).mpr
+  omega
+
+/-- **31-Input Zero-AND Population-Count Compressor Cone Theorem**:
+For any integer sum `0 ≤ S ≤ 31` of up to 31 upstream Boolean wires (`S = ∑_{i=0}^{30} x_i`),
+four carry wires `c1, c2, c3, c4` plus one virtual LSB wire
+`u := S - 2*c1 - 4*c2 - 8*c3 - 16*c4` satisfy
+`boolDefect c1 + boolDefect c2 + boolDefect c3 + boolDefect c4 + boolDefect u = 0` **iff**
+`c1, c2, c3, c4, u ∈ {0, 1}` and `(u, c1, c2, c3, c4)` is the exact 5-bit binary decomposition
+`S = (S % 2) + 2*c1 + 4*c2 + 8*c3 + 16*c4` with **zero** AND product gates. -/
+theorem thirtyone_input_popcount_cone_iff (S c1 c2 c3 c4 : Int) (_hS : 0 ≤ S ∧ S ≤ 31) :
+    let u := S - 2 * c1 - 4 * c2 - 8 * c3 - 16 * c4
+    boolDefect c1 + boolDefect c2 + boolDefect c3 + boolDefect c4 + boolDefect u = 0 ↔
+      ((c1 = 0 ∨ c1 = 1) ∧
+       (c2 = 0 ∨ c2 = 1) ∧
+       (c3 = 0 ∨ c3 = 1) ∧
+       (c4 = 0 ∨ c4 = 1) ∧
+       (u = 0 ∨ u = 1) ∧
+       S = (S % 2) + 2 * c1 + 4 * c2 + 8 * c3 + 16 * c4 ∧
+       u = S % 2 ∧
+       c1 = (S / 2) % 2 ∧
+       c2 = (S / 4) % 2 ∧
+       c3 = (S / 8) % 2 ∧
+       c4 = S / 16) := by
+  dsimp only
+  have hn1 := boolDefect_nonneg c1
+  have hn2 := boolDefect_nonneg c2
+  have hn3 := boolDefect_nonneg c3
+  have hn4 := boolDefect_nonneg c4
+  have hnu := boolDefect_nonneg (S - 2 * c1 - 4 * c2 - 8 * c3 - 16 * c4)
+  constructor
+  · intro hsum
+    have h1 := (boolDefect_eq_zero_iff c1).mp (by omega)
+    have h2 := (boolDefect_eq_zero_iff c2).mp (by omega)
+    have h3 := (boolDefect_eq_zero_iff c3).mp (by omega)
+    have h4 := (boolDefect_eq_zero_iff c4).mp (by omega)
+    have hu := (boolDefect_eq_zero_iff (S - 2 * c1 - 4 * c2 - 8 * c3 - 16 * c4)).mp (by omega)
+    have hb1 : 0 ≤ c1 ∧ c1 ≤ 1 := by rcases h1 with rfl | rfl <;> omega
+    have hb2 : 0 ≤ c2 ∧ c2 ≤ 1 := by rcases h2 with rfl | rfl <;> omega
+    have hb3 : 0 ≤ c3 ∧ c3 ≤ 1 := by rcases h3 with rfl | rfl <;> omega
+    have hb4 : 0 ≤ c4 ∧ c4 ≤ 1 := by rcases h4 with rfl | rfl <;> omega
+    have hbu : 0 ≤ S - 2 * c1 - 4 * c2 - 8 * c3 - 16 * c4 ∧
+        S - 2 * c1 - 4 * c2 - 8 * c3 - 16 * c4 ≤ 1 := by
+      rcases hu with hu0 | hu1 <;> omega
+    refine ⟨h1, h2, h3, h4, hu, by omega, by omega, by omega, by omega, by omega, by omega⟩
+  · rintro ⟨h1, h2, h3, h4, hu, _, _, _, _, _, _⟩
+    have h10 := (boolDefect_eq_zero_iff c1).mpr h1
+    have h20 := (boolDefect_eq_zero_iff c2).mpr h2
+    have h30 := (boolDefect_eq_zero_iff c3).mpr h3
+    have h40 := (boolDefect_eq_zero_iff c4).mpr h4
+    have hu0 := (boolDefect_eq_zero_iff (S - 2 * c1 - 4 * c2 - 8 * c3 - 16 * c4)).mpr hu
+    omega
+
+/-- **4-Row 31-Input Zero-AND Popcount Compressor (Zero `boolDefect c4` Row!)**:
+When `0 ≤ S ≤ 31` and `u := S - 2*c1 - 4*c2 - 8*c3 - 16*c4`, ONLY **four** positive-cone rows
+`boolDefect c1 + boolDefect c2 + boolDefect c3 + boolDefect u = 0` are needed:
+`16*c4 = S - (u + 2*c1 + 4*c2 + 8*c3) ∈ [-15..31]` forces `c4 ∈ {0, 1}` automatically with zero
+`boolDefect c4` row and zero AND product gates. -/
+theorem thirtyone_input_popcount_four_row_iff (S c1 c2 c3 c4 : Int) (hS : 0 ≤ S ∧ S ≤ 31) :
+    let u := S - 2 * c1 - 4 * c2 - 8 * c3 - 16 * c4
+    boolDefect c1 + boolDefect c2 + boolDefect c3 + boolDefect u = 0 ↔
+      ((c1 = 0 ∨ c1 = 1) ∧
+       (c2 = 0 ∨ c2 = 1) ∧
+       (c3 = 0 ∨ c3 = 1) ∧
+       (c4 = 0 ∨ c4 = 1) ∧
+       (u = 0 ∨ u = 1) ∧
+       S = (S % 2) + 2 * c1 + 4 * c2 + 8 * c3 + 16 * c4 ∧
+       u = S % 2 ∧
+       c1 = (S / 2) % 2 ∧
+       c2 = (S / 4) % 2 ∧
+       c3 = (S / 8) % 2 ∧
+       c4 = S / 16) := by
+  dsimp only
+  have hn1 := boolDefect_nonneg c1
+  have hn2 := boolDefect_nonneg c2
+  have hn3 := boolDefect_nonneg c3
+  have hnu := boolDefect_nonneg (S - 2 * c1 - 4 * c2 - 8 * c3 - 16 * c4)
+  constructor
+  · intro hsum
+    have h1 := (boolDefect_eq_zero_iff c1).mp (by omega)
+    have h2 := (boolDefect_eq_zero_iff c2).mp (by omega)
+    have h3 := (boolDefect_eq_zero_iff c3).mp (by omega)
+    have hu := (boolDefect_eq_zero_iff (S - 2 * c1 - 4 * c2 - 8 * c3 - 16 * c4)).mp (by omega)
+    have hb1 : 0 ≤ c1 ∧ c1 ≤ 1 := by rcases h1 with rfl | rfl <;> omega
+    have hb2 : 0 ≤ c2 ∧ c2 ≤ 1 := by rcases h2 with rfl | rfl <;> omega
+    have hb3 : 0 ≤ c3 ∧ c3 ≤ 1 := by rcases h3 with rfl | rfl <;> omega
+    have hbu : 0 ≤ S - 2 * c1 - 4 * c2 - 8 * c3 - 16 * c4 ∧
+        S - 2 * c1 - 4 * c2 - 8 * c3 - 16 * c4 ≤ 1 := by
+      rcases hu with hu0 | hu1 <;> omega
+    have h4 : c4 = 0 ∨ c4 = 1 := by omega
+    refine ⟨h1, h2, h3, h4, hu, by omega, by omega, by omega, by omega, by omega, by omega⟩
+  · rintro ⟨h1, h2, h3, _, hu, _, _, _, _, _, _⟩
+    have h10 := (boolDefect_eq_zero_iff c1).mpr h1
+    have h20 := (boolDefect_eq_zero_iff c2).mpr h2
+    have h30 := (boolDefect_eq_zero_iff c3).mpr h3
+    have hu0 := (boolDefect_eq_zero_iff (S - 2 * c1 - 4 * c2 - 8 * c3 - 16 * c4)).mpr hu
+    omega
+
+/-- Completeness of the 31-input zero-AND popcount compressor for every `S ∈ [0..31]`. -/
+theorem thirtyone_input_popcount_cone_complete (S : Int) (hS : 0 ≤ S ∧ S ≤ 31) :
+    let c1 := (S / 2) % 2
+    let c2 := (S / 4) % 2
+    let c3 := (S / 8) % 2
+    let c4 := S / 16
+    let u := S - 2 * c1 - 4 * c2 - 8 * c3 - 16 * c4
+    boolDefect c1 + boolDefect c2 + boolDefect c3 + boolDefect c4 + boolDefect u = 0 := by
+  dsimp only
+  apply (thirtyone_input_popcount_cone_iff S ((S / 2) % 2) ((S / 4) % 2) ((S / 8) % 2) (S / 16) hS).mpr
+  omega
+
+/-- Completeness of the 4-row 31-input zero-AND popcount compressor for every `S ∈ [0..31]`. -/
+theorem thirtyone_input_popcount_four_row_complete (S : Int) (hS : 0 ≤ S ∧ S ≤ 31) :
+    let c1 := (S / 2) % 2
+    let c2 := (S / 4) % 2
+    let c3 := (S / 8) % 2
+    let c4 := S / 16
+    let u := S - 2 * c1 - 4 * c2 - 8 * c3 - 16 * c4
+    boolDefect c1 + boolDefect c2 + boolDefect c3 + boolDefect u = 0 := by
+  dsimp only
+  apply (thirtyone_input_popcount_four_row_iff S ((S / 2) % 2) ((S / 4) % 2) ((S / 8) % 2) (S / 16) hS).mpr
+  omega
+
 /-- Four certified physical bits are uniquely fixed by one integer linear row.
 The upstream sum S may include repeated bit forms. No product rows occur. -/
 theorem popcount15_zero_and_iff (S c0 c1 c2 c3 : Int) (hs : 0 ≤ S ∧ S ≤ 15) :

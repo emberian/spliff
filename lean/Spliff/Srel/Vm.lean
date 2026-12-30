@@ -506,18 +506,262 @@ def rv64im (code : ByteArray) : Option SrelBundle := do
     twistMemories := lanes "registers" 1 5 8 (chunks 136 5) ++ #[clock] ++ lanes "ram" 2 19 106 (chunks 2 19)
     hotwire := some ⟨#[region],#[],bindings⟩ }
 
+/-- Build the canonical local smoke hint vector for a VM table. -/
+def smokeHints (t : TableSpec) : Array Bool :=
+  let h0 := t.onehotChunks.foldl (fun hints c => hints.set! (c.baseWire - 2) true)
+    (Array.replicate t.numHints false)
+  if t.name == "retire" then h0.set! (write - 2) true else h0
+
+/-- Local smoke check for one VM table: schedule validity, non-empty matrix,
+    and positive + negative one-hot satisfaction when chunks are present. -/
+def checkTableSmoke (t : TableSpec) : Bool :=
+  if !(checkSchedule t && !t.constraints.isEmpty) then false
+  else
+    match t.onehotChunks[0]? with
+    | none => true
+    | some c =>
+      let hints := smokeHints t
+      checkForwardSatisfiesMatrix t #[] hints &&
+        !checkForwardSatisfiesMatrix t #[] (hints.set! (c.baseWire - 2) false)
+
 /-- Local smoke rows for each address port. The register write flag
     is always one, including a discarded write to x0. The ROM and
     temporal reads are tested on the full trace by the linked prover. -/
-def checkTables (vm : SrelBundle) : Bool := Id.run do
-  for t in vm.tables do
-    unless checkSchedule t && !t.constraints.isEmpty do return false
-    let some c := t.onehotChunks[0]? | continue
-    let mut hints := Array.replicate t.numHints false
-    for c in t.onehotChunks do hints := hints.set! (c.baseWire-2) true
-    if t.name == "retire" then hints := hints.set! (write-2) true
-    unless checkForwardSatisfiesMatrix t #[] hints do return false
-    if checkForwardSatisfiesMatrix t #[] (hints.set! (c.baseWire-2) false) then return false
-  return true
+def checkTables (vm : SrelBundle) : Bool :=
+  vm.tables.all checkTableSmoke
+
+/-! ## Forward-Schedule-to-Matrix Satisfaction Equivalences for RV64IM VM Primitives -/
+
+/-- Exact forward-to-matrix equivalence for `Vm.inv` (`op (.not d a)` vs `#[(d,1),(a,1),(1,-1)]`). -/
+theorem vm_not_forward_iff_matrix (a d : Bool) :
+    d = !a ↔ (d.toNat : Int) + (a.toNat : Int) - 1 = 0 := by
+  cases a <;> cases d <;> decide
+
+/-- Exact forward-to-matrix equivalence for `Vm.prod` (`op (.and d a b)` vs `product a b`). -/
+theorem vm_and_forward_iff_matrix (a b d : Bool) :
+    d = (a && b) ↔ (d.toNat : Int) = (a.toNat : Int) * (b.toNat : Int) := by
+  cases a <;> cases b <;> cases d <;> decide
+
+/-- Exact forward-to-matrix equivalence for `Vm.anyBit` (`op (.maj3 d a b 1)` vs
+    `#[(a,1),(b,1),(d,-1)] (.product a b)`). -/
+theorem vm_or_forward_iff_matrix (a b d : Bool) :
+    d = majority a b true ↔
+      d = (a || b) ∧ (a.toNat : Int) + (b.toNat : Int) - (d.toNat : Int) = (a.toNat : Int) * (b.toNat : Int) := by
+  cases a <;> cases b <;> cases d <;> decide
+
+/-- Exact forward-to-matrix equivalence for `Vm.merge` on disjoint bits (`!(a && b)`). -/
+theorem vm_disjoint_xor_forward_iff_matrix (a b d : Bool) (hdisj : (a && b) = false) :
+    d = (a ^^ b) ↔ (a.toNat : Int) + (b.toNat : Int) - (d.toNat : Int) = 0 := by
+  cases a <;> cases b <;> cases d <;> simp_all
+
+/-- Exact forward-to-matrix equivalence for `Vm.select` (`c ? a : b` via `inv`, `prod`, `merge`). -/
+theorem vm_select_forward_iff_matrix (c a b d : Bool) :
+    let nc := !c
+    let p1 := c && a
+    let p0 := nc && b
+    (p1 && p0) = false ∧
+    (d = (p1 ^^ p0) ↔
+      d = (if c then a else b) ∧ (p1.toNat : Int) + (p0.toNat : Int) - (d.toNat : Int) = 0) := by
+  cases c <;> cases a <;> cases b <;> cases d <;> decide
+
+/-- Exact bit-sliced `skipAdd` ripple-carry forward schedule executed by `Vm.add` on `k` bits. -/
+def rippleAdd (a b : Nat → Bool) : Nat → Bool → (Nat → Bool) × Bool
+  | 0, cin => (fun _ => false, cin)
+  | k + 1, cin =>
+    let (zPrev, cPrev) := rippleAdd a b k cin
+    let (sumBit, nextCarry) :=
+      skip majority (fun p q r => p ^^ q ^^ r) #v[a k, a k, b k, b k, cPrev, cPrev, false]
+    (fun i => if i = k then sumBit else zPrev i, nextCarry)
+
+/-- Unsigned integer value of the low `k` Boolean bits `∑_{i < k} 2^i * x(i)`. -/
+def bitsVal (x : Nat → Bool) : Nat → Nat
+  | 0 => 0
+  | k + 1 => bitsVal x k + 2^k * (x k).toNat
+
+private theorem bitsVal_lt (x : Nat → Bool) : ∀ k, bitsVal x k < 2^k
+  | 0 => by simp [bitsVal]
+  | k + 1 => by
+    have ih := bitsVal_lt x k
+    rw [bitsVal, Nat.pow_succ]
+    cases x k <;> simp <;> omega
+
+private theorem skipAdd_full_step (a b c : Bool) :
+    let (s, co) := skip majority (fun p q r => p ^^ q ^^ r) #v[a, a, b, b, c, c, false]
+    s.toNat + 2 * co.toNat = a.toNat + b.toNat + c.toNat := by
+  cases a <;> cases b <;> cases c <;> decide
+
+private theorem bitsVal_congr (f g : Nat → Bool) :
+    ∀ k, (∀ i, i < k → f i = g i) → bitsVal f k = bitsVal g k
+  | 0, _ => rfl
+  | k + 1, h => by
+    simp only [bitsVal, h k (Nat.lt_succ_self k)]
+    rw [bitsVal_congr f g k (fun i hi => h i (Nat.lt_succ_of_lt hi))]
+
+private theorem rippleAdd_sound (a b : Nat → Bool) :
+    ∀ k cin,
+      let (z, cout) := rippleAdd a b k cin
+      bitsVal z k + 2^k * cout.toNat = cin.toNat + bitsVal a k + bitsVal b k
+  | 0, cin => by simp [rippleAdd, bitsVal]
+  | k + 1, cin => by
+    have ih := rippleAdd_sound a b k cin
+    dsimp only [rippleAdd]
+    generalize hprev : rippleAdd a b k cin = prev at ih ⊢
+    rcases prev with ⟨zPrev, cPrev⟩
+    dsimp only at ih ⊢
+    have hbv : ∀ s : Bool, bitsVal (fun i => if i = k then s else zPrev i) k = bitsVal zPrev k :=
+      fun s => bitsVal_congr _ _ k (fun i hi => by simp [show i ≠ k by omega])
+    simp only [bitsVal, ↓reduceIte, hbv]
+    rw [Nat.pow_succ]
+    cases ha : a k <;> cases hb : b k <;> cases hc : cPrev <;>
+      simp [hc, skip, majority] at ih ⊢ <;> omega
+
+private theorem bitsVal_inj (f g : Nat → Bool) :
+    ∀ k, bitsVal f k = bitsVal g k → ∀ i, i < k → f i = g i
+  | 0, _, _, hi => by omega
+  | k + 1, heq, i, hi => by
+    simp only [bitsVal] at heq
+    have hf := bitsVal_lt f k
+    have hg := bitsVal_lt g k
+    have htop_b : f k = g k := by
+      cases hf_k : f k <;> cases hg_k : g k <;> simp [hf_k, hg_k] at heq ⊢ <;> omega
+    have hlo : bitsVal f k = bitsVal g k := by
+      rw [htop_b] at heq
+      cases g k <;> simp at heq <;> omega
+    by_cases hik : i = k
+    · subst hik; exact htop_b
+    · exact bitsVal_inj f g k hlo i (by omega)
+
+/-- **Forward-Schedule-to-Weighted-Matrix Equivalence for `Vm.add` (`k`-bit `skipAdd` limb)**:
+    Executing the `k`-bit `BitSliceOp.skipAdd` ripple-carry schedule produces `(z, cout)` **if and only if**
+    the single weighted integer row `cin + ∑_{i<k} (a_i + b_i - z_i) * 2^i - 2^k * cout = 0` holds over `ℤ`. -/
+theorem rippleAdd_forward_iff_weighted (k : Nat) (a b z : Nat → Bool) (cin cout : Bool) :
+    ((∀ i, i < k → z i = (rippleAdd a b k cin).1 i) ∧ cout = (rippleAdd a b k cin).2) ↔
+    ((cin.toNat : Int) + (bitsVal a k : Int) + (bitsVal b k : Int) -
+      (bitsVal z k : Int) - ((2 : Int)^k) * (cout.toNat : Int) = 0) := by
+  have hsound := rippleAdd_sound a b k cin
+  have hz_lt := bitsVal_lt z k
+  have hr_lt := bitsVal_lt (rippleAdd a b k cin).1 k
+  have hpow : ((2 : Nat)^k : Int) = (2 : Int)^k := Int.natCast_pow 2 k
+  constructor
+  · rintro ⟨hz, hcout⟩
+    have hbv : bitsVal z k = bitsVal (rippleAdd a b k cin).1 k := bitsVal_congr z _ k hz
+    rw [hbv, hcout]
+    cases hc : (rippleAdd a b k cin).2 <;> simp [hc] at hsound ⊢ <;> omega
+  · intro heq
+    have hnat : bitsVal z k + 2^k * cout.toNat =
+        bitsVal (rippleAdd a b k cin).1 k + 2^k * (rippleAdd a b k cin).2.toNat := by
+      cases hc : cout <;> simp [hc, ← hpow] at heq ⊢ <;> omega
+    have hco : cout = (rippleAdd a b k cin).2 := by
+      cases hc1 : cout <;> cases hc2 : (rippleAdd a b k cin).2 <;> simp [hc1, hc2] at hnat ⊢ <;> omega
+    have hbv : bitsVal z k = bitsVal (rippleAdd a b k cin).1 k := by
+      rw [hco] at hnat; omega
+    exact ⟨bitsVal_inj z (rippleAdd a b k cin).1 k hbv, hco⟩
+
+/-- Exact 32-bit limb forward-schedule-to-matrix equivalence for `Vm.add`. -/
+theorem vm_add32_forward_iff_matrix (a b z : Nat → Bool) (cin cout : Bool) :
+    ((∀ i, i < 32 → z i = (rippleAdd a b 32 cin).1 i) ∧ cout = (rippleAdd a b 32 cin).2) ↔
+    ((cin.toNat : Int) + (bitsVal a 32 : Int) + (bitsVal b 32 : Int) -
+      (bitsVal z 32 : Int) - ((2 : Int)^32) * (cout.toNat : Int) = 0) :=
+  rippleAdd_forward_iff_weighted 32 a b z cin cout
+
+/-- Exact 64-bit two-limb forward-schedule-to-matrix equivalence for `Vm.add`:
+    chaining two 32-bit `skipAdd` limbs with intermediate carry `cmid` satisfies the two 32-bit
+    weighted matrix rows iff it executes the forward 64-bit ripple-carry schedule, and implies
+    exact 64-bit integer addition over `ℤ`. -/
+theorem vm_add64_forward_iff_matrix (a b z : Nat → Bool) (cin cmid cout : Bool) :
+    let aHi := fun i => a (32 + i)
+    let bHi := fun i => b (32 + i)
+    let zHi := fun i => z (32 + i)
+    (((∀ i, i < 32 → z i = (rippleAdd a b 32 cin).1 i) ∧ cmid = (rippleAdd a b 32 cin).2) ∧
+     ((∀ i, i < 32 → zHi i = (rippleAdd aHi bHi 32 cmid).1 i) ∧ cout = (rippleAdd aHi bHi 32 cmid).2)) ↔
+    (((cin.toNat : Int) + (bitsVal a 32 : Int) + (bitsVal b 32 : Int) -
+        (bitsVal z 32 : Int) - ((2 : Int)^32) * (cmid.toNat : Int) = 0) ∧
+     ((cmid.toNat : Int) + (bitsVal aHi 32 : Int) + (bitsVal bHi 32 : Int) -
+        (bitsVal zHi 32 : Int) - ((2 : Int)^32) * (cout.toNat : Int) = 0)) := by
+  dsimp only
+  rw [vm_add32_forward_iff_matrix a b z cin cmid,
+    vm_add32_forward_iff_matrix (fun i => a (32 + i)) (fun i => b (32 + i))
+      (fun i => z (32 + i)) cmid cout]
+
+/-- Sum of one-hot indicator bits with `v.testBit bitPos = true` over `[0, n)`. -/
+def digitBitSum (w : Array Bool) (baseWire bitPos : Nat) : Nat → Int
+  | 0 => 0
+  | n + 1 =>
+    digitBitSum w baseWire bitPos n +
+      if n.testBit bitPos then (w[baseWire + n]!.toNat : Int) else 0
+
+private theorem digitBitSum_eq_of_oneHot (w : Array Bool) (baseWire bitPos v : Nat) :
+    ∀ n, (∀ j, j < n → j ≠ v → w[baseWire + j]! = false) →
+      digitBitSum w baseWire bitPos n =
+        if v < n ∧ v.testBit bitPos then (w[baseWire + v]!.toNat : Int) else 0
+  | 0, _ => by simp [digitBitSum]
+  | n + 1, hall => by
+    simp only [digitBitSum]
+    have ih := digitBitSum_eq_of_oneHot w baseWire bitPos v n (fun j hj => hall j (by omega))
+    rw [ih]
+    by_cases hvn : v = n
+    · subst hvn
+      have hnotlt : ¬ (v < v ∧ v.testBit bitPos) := by omega
+      simp only [hnotlt, ↓reduceIte, Int.zero_add, Nat.lt_succ_self, true_and]
+    · have hf : w[baseWire + n]! = false := hall n (Nat.lt_succ_self n) (Ne.symm hvn)
+      simp only [hf, Bool.toNat_false]
+      have hz : (if n.testBit bitPos = true then ((0 : Nat) : Int) else 0) = 0 := by
+        cases n.testBit bitPos <;> rfl
+      rw [hz, Int.add_zero]
+      have hiff : (v < n ↔ v < n + 1) := by omega
+      simp only [hiff]
+
+/-- **One-Hot-to-Binary `Vm.digit` Equivalence**:
+    When `OneHotAt w c` holds with active index `v < 2^c.logWidth`, the `Vm.digit` linear constraint
+    `∑_{u.testBit bitPos} w[c.baseWire + u] - d = 0` holds **if and only if** `d = v.testBit bitPos`. -/
+theorem vm_digit_onehot_iff_bits (w : Array Bool) (c : OneHotChunkSpec) (v bitPos : Nat) (d : Bool)
+    (hv : v < 2 ^ c.logWidth.toNat) (hvt : w[c.baseWire + v]! = true)
+    (hrest : ∀ j, j < 2 ^ c.logWidth.toNat → j ≠ v → w[c.baseWire + j]! = false) :
+    digitBitSum w c.baseWire bitPos (2 ^ c.logWidth.toNat) - (d.toNat : Int) = 0 ↔
+      d = v.testBit bitPos := by
+  rw [digitBitSum_eq_of_oneHot w c.baseWire bitPos v (2 ^ c.logWidth.toNat) hrest, hvt]
+  simp only [hv, true_and, Bool.toNat_true]
+  cases v.testBit bitPos <;> cases d <;> decide
+
+/-- **Semantic Soundness of `Vm.checkTables`**:
+    If `checkTables vm = true`, then every table `t ∈ vm.tables` has a valid schedule and nonempty
+    matrix, and whenever `t` carries a one-hot chunk `c`, forward execution on `smokeHints t`
+    produces a witness `w` satisfying `w[0] = 0`, `w[1] = 1`, `OneHotAt w c'` for every chunk `c'`,
+    and `RowSatisfied w r` over `ℤ` for every constraint row `r` (across all five row kinds),
+    while clearing the first chunk bit refutes matrix satisfaction. -/
+theorem checkTables_sound {vm : SrelBundle} (h : checkTables vm = true) :
+    ∀ i (hi : i < vm.tables.size),
+      let t := vm.tables[i]
+      checkSchedule t = true ∧ 0 < t.constraints.size ∧
+      ∀ c, t.onehotChunks[0]? = some c →
+        (∃ w, runForward t #[] (smokeHints t) = some w ∧
+          w.size = t.numWires ∧ w[0]! = false ∧ w[1]! = true ∧
+          (∀ j (hj : j < t.onehotChunks.size), OneHotAt w t.onehotChunks[j]) ∧
+          (∀ j (hj : j < t.constraints.size), RowSatisfied w t.constraints[j])) ∧
+        checkForwardSatisfiesMatrix t #[] ((smokeHints t).set! (c.baseWire - 2) false) = false := by
+  unfold checkTables at h
+  rw [Array.all_eq_true] at h
+  intro i hi
+  have ht := h i hi
+  dsimp only
+  unfold checkTableSmoke at ht
+  split at ht
+  · cases ht
+  · rename_i hok
+    simp only [Bool.not_eq_true', Bool.and_eq_false_iff, not_or, Bool.not_eq_false] at hok
+    have hpos : 0 < vm.tables[i].constraints.size := by
+      have hne : !vm.tables[i].constraints.isEmpty = true := by
+        cases hc : vm.tables[i].constraints.isEmpty <;> simp_all
+      have : vm.tables[i].constraints.size ≠ 0 := by
+        intro hz
+        have : vm.tables[i].constraints.isEmpty = true := by simp [Array.isEmpty, hz]
+        rw [this] at hne; cases hne
+      omega
+    refine ⟨hok.1, hpos, fun c hc => ?_⟩
+    rw [hc] at ht
+    simp only [Bool.and_eq_true, Bool.not_eq_true'] at ht
+    obtain ⟨w, hrun, hsz, hw0, hw1, _, hchunks, hrows⟩ :=
+      (checkForwardSatisfiesMatrix_sem_iff vm.tables[i] #[] (smokeHints vm.tables[i])).mp ht.1
+    exact ⟨⟨w, hrun, hsz, hw0, hw1, hchunks, hrows⟩, ht.2⟩
 
 end Spliff.Srel.Vm
