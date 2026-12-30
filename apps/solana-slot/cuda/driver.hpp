@@ -21,6 +21,8 @@ struct Timer {
 using Ptr = CUdeviceptr;
 struct Device {
     CUmodule module;
+    CUstream transfer;
+    CUevent uploaded;
     void *message;
     Ptr pool;
     size_t capacity, pos = 0, peak = 0, used = 0;
@@ -34,6 +36,8 @@ struct Device {
         check(cuDevicePrimaryCtxRetain(&ctx, d));
         check(cuCtxSetCurrent(ctx));
         check(cuModuleLoad(&module, "slot.cubin"));
+        check(cuStreamCreate(&transfer, CU_STREAM_NON_BLOCKING));
+        check(cuEventCreate(&uploaded, CU_EVENT_DISABLE_TIMING));
         size_t free, total;
         check(cuMemGetInfo(&free, &total));
         capacity = std::min<size_t>(size_t(9216) << 20, free * 15 / 16);

@@ -9,7 +9,7 @@ module = runpy.run_path(str(amp / "compact36.py"))
 module["stage"](path)
 change = module["change"]
 src = path.read_text()
-# Keep SLDGR v9 deterministic with either generation of the shared adapter.
+# Keep SLDGR v10 deterministic with either generation of the shared adapter.
 if 'spliff/r36/p61-prefix/v2' in src:
     src = change(src, 'spliff/r36/p61-prefix/v2', 'spliff/r36/p61-prefix/v3')
     src = change(src, 'cols[] = {32, 12, 6, 4, 3}', 'cols[] = {32, 12, 8, 6, 3}')

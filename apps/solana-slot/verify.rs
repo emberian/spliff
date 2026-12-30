@@ -274,7 +274,7 @@ fn verify(mut h: &[u8], body: &[u8]) -> Check<Verified> {
         "header",
     )?;
     let mut s = body;
-    check(take(&mut s, 8)? == wire::MAGIC, "expected SLDGR v9")?;
+    check(take(&mut s, 8)? == wire::MAGIC, "expected SLDGR v10")?;
     // Separate the bounded marker records before the expensive checks so
     // signature verification can overlap the CPU polynomial opening.
     fn record<'a>(s: &mut &'a [u8]) -> Check<&'a [u8]> {
@@ -463,7 +463,7 @@ mod tests {
 
     #[test]
     fn terminal_profiles() {
-        assert_eq!(wire::MAGIC, b"SLDGR\x09\0\0");
+        assert_eq!(wire::MAGIC, b"SLDGR\x0a\0\0");
         let mut opening = [0; wire::PROFILE + 1];
         assert!(!wire::valid_size(&opening[..wire::PROFILE], 100));
         for columns in 0..=u8::MAX {
@@ -475,10 +475,47 @@ mod tests {
         assert!(!wire::valid_size(&opening, wire::MAX + 1));
     }
 
+    // Change only the Rice representation of the same signed response.
+    // The verifier must reject this even though the commitment, digest
+    // and all decoded coefficients are unchanged.
+    fn recode_rice(data: &[u8], count: usize) -> Vec<u8> {
+        let k = data[0] as usize;
+        assert!(k < 32);
+        let mut bits = data[1..]
+            .iter()
+            .flat_map(|v| (0..8).map(move |j| (v >> j) & 1));
+        let mut out = vec![(k + 1) as u8];
+        let mut pos = 0;
+        let mut write = |b: u8| {
+            if pos % 8 == 0 {
+                out.push(0);
+            }
+            *out.last_mut().unwrap() |= b << (pos % 8);
+            pos += 1;
+        };
+        for _ in 0..count {
+            let mut q = 0_usize;
+            while bits.next().unwrap() != 0 {
+                q += 1;
+            }
+            for _ in 0..q / 2 {
+                write(1);
+            }
+            write(0);
+            for _ in 0..k {
+                write(bits.next().unwrap());
+            }
+            write((q & 1) as u8);
+        }
+        let padding: Vec<_> = bits.collect();
+        assert!(padding.len() < 8 && padding.iter().all(|&v| v == 0));
+        out
+    }
+
     // Run on fresh files produced by bench.py. Hold the transcript binding
     // constant to exercise the scalar equations independently of rehashing.
     #[test]
-    #[ignore = "requires both freshly generated SLDGR v9 files"]
+    #[ignore = "requires both freshly generated SLDGR v10 files"]
     fn packed_public_equations() {
         let dir = std::path::PathBuf::from(env::var_os("SLOT_TEST_DIR").unwrap());
         let mut files = Vec::new();
@@ -494,10 +531,10 @@ mod tests {
                 assert!(verify(&bad, &body).is_err());
             }
             let mut obsolete = body.clone();
-            obsolete[5] = 8;
+            obsolete[5] = 9;
             assert!(matches!(
                 verify(&header, &obsolete),
-                Err("expected SLDGR v9")
+                Err("expected SLDGR v10")
             ));
             let mut s = &body[8..];
             let shreds = wire::Shreds::new(&header, s).unwrap();
@@ -550,14 +587,20 @@ mod tests {
                 swapped.swap(root + i, tail + i);
             }
             reject(&swapped);
-            // Fixed v9 offsets relative to the opening. The first
-            // masked lift follows the hop-zero root. The two shapes
-            // differ by a single K0 round before the terminal image.
-            let (cap, leaf, response) = if count == 557 {
-                (45_107, 18_160, 43_360)
+            // v10 pairs pages in the second reduction. Both shapes now
+            // have the same cap framing, with one fewer ring on the
+            // smaller capture in the variable-length response.
+            let (cap, rings) = if count == 557 {
+                (45_015, 204)
             } else {
-                (42_485, 18_088, 43_288)
+                (42_439, 203)
             };
+            let leaf = 18_088;
+            let response = 43_288;
+            let rice = cap + response + 32;
+            let mut alternate = s[..rice].to_vec();
+            alternate.extend(recode_rice(&s[rice..], rings * 64));
+            reject(&alternate);
             for offset in [
                 wire::PROFILE,
                 root,

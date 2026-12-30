@@ -63,8 +63,8 @@ void check_backend() {
 void prove(const string &base, int warm, const string &dest) {
     lap("start");
     auto header = load(base + ".header"), prefix = load(base + ".prefix");
-    require(header.size() == 193 && prefix.size() > 4104 && !memcmp(prefix.data(), "SLDGR\x09\0\0", 8),
-            "SLDGR v9");
+    require(header.size() == 193 && prefix.size() > 4104 && !memcmp(prefix.data(), "SLDGR\x0a\0\0", 8),
+            "SLDGR v10");
     std::ifstream f(base + ".witness", std::ios::binary);
     f.exceptions(std::ios::badbit | std::ios::failbit);
     auto get = [&](void *p, size_t n) {
@@ -77,7 +77,7 @@ void prove(const string &base, int warm, const string &dest) {
     };
     char magic[8];
     get(magic, 8);
-    require(!memcmp(magic, "SLCUDA09", 8), "witness version");
+    require(!memcmp(magic, "SLCUDA10", 8), "witness version");
     u64 meta[8];
     get(meta, sizeof(meta));
     slot::Claim c{};
@@ -90,13 +90,13 @@ void prove(const string &base, int warm, const string &dest) {
     require((small && c.slot == 482658242) || (c.count == 557 && c.slot == 482653434), "capture");
     require(meta[7] == (small ? 53936128 : 101646336) && meta[5] > 0 && meta[5] <= 65536 &&
                 meta[6] == (small ? 16744 : 8372) && prefix.size() == (small ? 12432 : 7980),
-            "v9 dimensions");
+            "v10 dimensions");
     get(c.binding.data(), 32);
     get(c.first_chain.data(), 32);
     get(c.poh_start.data(), 32);
     get(c.poh_end.data(), 32);
     blake3_hasher hash;
-    blake3_hasher_init_derive_key(&hash, "solcap/ledger/inclusion/v9");
+    blake3_hasher_init_derive_key(&hash, "solcap/ledger/inclusion/v10");
     blake3_hasher_update(&hash, header.data(), header.size());
     u64 len = prefix.size();
     blake3_hasher_update(&hash, &len, 8);
@@ -129,8 +129,7 @@ void prove(const string &base, int warm, const string &dest) {
         std::copy_n(w.p + k * (rows / 32), leaf.rows / 32, leaf.w.p + k * (leaf.rows / 32));
     lap("read");
     auto &gpu = dev::device();
-    // Register only the input slabs. Every proof still uploads both
-    // complete columns, including its newly randomized bridge.
+    // Pin the input slabs for asynchronous uploads within each trial.
     struct Registration {
         SharedBuf<u32> &buffer;
         explicit Registration(SharedBuf<u32> &b) : buffer(b) {

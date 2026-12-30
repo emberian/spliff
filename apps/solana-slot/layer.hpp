@@ -19,10 +19,8 @@ inline void commit_pages(const Matrix &key, const Data &input, int start, int co
 #ifdef SLOT_CUDA
             Frame temp;
             auto data = SlotBuffers::digits(input, start + i * key.n * D, size_t(len) * key.n * D);
-            auto slot = SlotBuffers::active;
-            if (slot && out.p == slot->t_host && dest.off == 0) {
-                require(size_t(dest.len()) == slot->t_length, "resident image length");
-                auto dst = slot->t + size_t(i) * key.h * D * limbs * sizeof(i32);
+            int offset = dest.off + i * key.h * D * limbs;
+            if (auto dst = SlotBuffers::resident(out, offset, len * key.h * D * limbs)) {
                 matrix(a, key.n, key.h, data, len, 0, 0, dst);
                 continue;
             }
@@ -69,7 +67,11 @@ struct Layer {
         auto src = SlotBuffers::digits(x, start, tail);
         check(cuMemcpyDtoD(data, src, tail * sizeof(i32)));
         check(cuMemsetD32(data + tail * sizeof(i32), 0, page - tail));
-        auto image = matrix(upload(key.a.p, key.a.n), key.n, key.h, data, 1, 0, 0);
+        int offset = images.off + full * rank * D * limbs;
+        auto dst = SlotBuffers::resident(x, offset, rank * D * limbs);
+        auto image = matrix(upload(key.a.p, key.a.n), key.n, key.h, data, 1, 0, 0, dst);
+        if (dst)
+            return;
 #else
         Data data(page, true);
         std::copy_n(x.p + start, tail, data.p);
@@ -118,21 +120,14 @@ struct Layer {
             decode(acc, row.data() + r * D);
         });
 #ifdef SLOT_CUDA
-        bool device = s.images.transposed() && !input.off;
-        if (device) {
-            require(input.n == s.images.skip, "image layer boundary");
-            s.images.layer(row, b);
-        }
-#else
-        constexpr bool device = false;
+        if (s.images.transposed())
+            return s.images.layer(input.off, input.n, images.off, row, b, y);
 #endif
         par_for(count, [&](int i) {
-            if (!device) {
-                int n = std::min(page, input.n - i * page);
-                F *q = s.q.data() + input.off + i * page;
-                for (int j = 0; j < n; ++j)
-                    q[j] = q[j] + b[i] * row[j];
-            }
+            int n = std::min(page, input.n - i * page);
+            F *q = s.q.data() + input.off + i * page;
+            for (int j = 0; j < n; ++j)
+                q[j] = q[j] + b[i] * row[j];
             for (int j = 0; j < rank * D; ++j)
                 s.add(images, i * rank * D + j, F{} - b[i] * y[j]);
         });

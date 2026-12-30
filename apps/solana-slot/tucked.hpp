@@ -64,7 +64,10 @@ constexpr int rank = 20, blind61 = (rank + 28) * D;
 // A native column covers one half of the R36 key. Both halves of
 // each ordered block get independent rotation challenges.
 constexpr int fold_rows = 65536, page_rings = fold_rows / D;
-constexpr int heights61[] = {fold_rows, fold_rows, fold_rows, 32768};
+// The next witness contains many four-limb T and E images. Pair
+// adjacent pages in its column fold without changing the page key
+// used to bind the original block images.
+constexpr int heights61[] = {fold_rows, 2 * fold_rows, fold_rows, 32768};
 constexpr int depth = std::size(heights61);
 constexpr int early = 3 + 2 * (depth - 1);
 constexpr int period36 = StreamMatrix36::SHARED_BLK_RINGS;
@@ -104,6 +107,22 @@ struct NativePoint : paired::Point {
                     v[i] = v[i & (i - 1)] + w[8 * b + std::countr_zero(unsigned(i))].times(32);
             }
         }
+#if defined(__AVX2__)
+        // Thirty-two positive and negative byte lookups per ring. Store
+        // the low 56 bits of each coordinate in independent SIMD lanes.
+        // The fourth lane packs their high five bits into 16-bit fields.
+        // A bias of 1024 prevents borrowing between those fields because
+        // 32 * 31 = 992. Each signed low sum fits in 61 bits.
+        using Packed = u64 __attribute__((vector_size(32)));
+        constexpr u64 mask = (1ULL << 56) - 1;
+        static_assert(projections == 4);
+        auto packed = std::make_unique_for_overwrite<Packed[]>(lut.size());
+        for (size_t i = 0; i < lut.size(); ++i) {
+            F t = lut[i];
+            packed[i] = Packed{t.a & mask, t.b & mask, t.c & mask,
+                               (t.a >> 56) | ((t.b >> 56) << 16) | ((t.c >> 56) << 32)};
+        }
+#endif
         Weights partial(ceildiv(n, chunk));
         par_for(partial.size(), [&](int task) {
             array<u64, 2> planes[projections][chunk];
@@ -112,6 +131,21 @@ struct NativePoint : paired::Point {
                 slot_projection_xof(&seed.h, planes[k], len * 16, 16ULL * (k * n + first));
             F acc{};
             for (int j = 0; j < len; ++j) {
+#if defined(__AVX2__)
+                Packed sum{0, 0, 0, 0x040004000400ULL};
+                for (int k = 0; k < projections; ++k) {
+                    auto [x, d] = planes[k][j];
+                    for (int i = 0; i < 8; ++i) {
+                        auto v = packed.get() + (8 * k + i) * 256;
+                        sum += v[u8(x >> (8 * i))] - v[u8(d >> (8 * i))];
+                    }
+                }
+                auto coord = [&](int i) {
+                    i64 high = i64((sum[3] >> (16 * i)) & 65535) - 1024;
+                    return fp61_from_signed(i64(sum[i]) + i128(high) * (i128(1) << 56));
+                };
+                acc = acc + scale(z, first + j) * F{coord(0), coord(1), coord(2)};
+#else
                 u128 a = 0, b = 0, c = 0;
                 for (int k = 0; k < projections; ++k) {
                     auto [x, d] = planes[k][j];
@@ -124,6 +158,7 @@ struct NativePoint : paired::Point {
                     }
                 }
                 acc = acc + scale(z, first + j) * F{fp61_reduce(a), fp61_reduce(b), fp61_reduce(c)};
+#endif
             }
             partial[task] = acc;
         });
@@ -337,6 +372,9 @@ struct Phase {
         for (const auto &layer : layers)
             layer.send(x);
         randomDigits(x.p + offset, blind61);
+#ifdef SLOT_CUDA
+        SlotBuffers::publish(x, offset, blind61);
+#endif
         image = commit(*matrix, x, start);
         for (int i = 0; i < rank * D; ++i) {
             i64 v = i64(image[i]) - (image[i] > P / 2 ? i64(P) : 0);
@@ -368,17 +406,30 @@ struct Phase {
             dot.add(y[i], image[i]);
         claim.target = claim.target + dot.sum();
         eq.rhs = eq.rhs + dot.sum();
+#ifdef SLOT_CUDA
+        Weights partial(eq.images.transposed() ? matrix->n * D : 0);
+#endif
         par_for(matrix->n, [&](int i) {
             FR acc{};
             for (int k = 0; k < rank; ++k)
                 mac(acc, matrix->at(k, i), adj[k], true);
             F row[D];
             decode(acc, row);
+#ifdef SLOT_CUDA
+            if (!partial.empty()) {
+                std::copy_n(row, D, partial.data() + D * i);
+                return;
+            }
+#endif
             for (int j = 0; j < D; ++j) {
                 auto &q = eq.q[start + D * i + j];
                 q = q + row[j];
             }
         });
+#ifdef SLOT_CUDA
+        if (!partial.empty())
+            eq.images.add(start, partial);
+#endif
 #endif
     }
 };

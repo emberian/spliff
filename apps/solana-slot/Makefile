@@ -1,5 +1,5 @@
 .DELETE_ON_ERROR:
-.PHONY: all test extended clean
+.PHONY: all test extended check-leaf clean
 export PYTHONDONTWRITEBYTECODE := 1
 export GMP_PREFIX ?= $(shell brew --prefix gmp)
 export CARGO_TARGET_DIR ?= target
@@ -22,6 +22,8 @@ build/tmp/cdt.inc: $(PAIRED)/make_cdt.py | build/staged
 	python3 $< > $@
 build/cdt.inc: cdt.py | build/staged
 	python3 $< > $@
+check-leaf: build/compact36.hpp
+	python3 cap_shapes.py
 test: all
 	python3 bench.py --self-check --warm 1 --controls --out build/output
 	SLOT_TEST_DIR=build/output cargo test --locked --release --bin verify_slot -- --include-ignored

@@ -162,7 +162,7 @@ def standalone(args, row):
             inside.append(checked["verify_ms"])
         print(f"{slot}  standalone verification {inside} ms  median {statistics.median(inside):.2f} ms"
               f"  including process launch {statistics.median(wall):.2f} ms", flush=True)
-        limit = 40 if slot == 482658242 else 55
+        limit = 30
         if statistics.median(inside) >= limit:
             print(f"{slot}  VERIFY TARGET MISSED  {statistics.median(inside):.2f} >= {limit} ms", flush=True)
         if args.tamper:
@@ -172,8 +172,8 @@ def standalone(args, row):
                            check=True, cwd=work, env=env)
             if (header.read_bytes(), proof.read_bytes()) != original or os.path.getsize(proof) != size:
                 raise ValueError("files changed during verification")
-        if size > 118000:
-            print(f"{slot}  SIZE TARGET MISSED  {size} > 118000 bytes", flush=True)
+        if size > 95000:
+            print(f"{slot}  SIZE TARGET MISSED  {size} > 95000 bytes", flush=True)
     return size
 
 

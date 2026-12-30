@@ -1,4 +1,4 @@
-"""Verify both sets of CUDA proofs with the standalone Mac reader and emit trial CSV."""
+"""Verify both sets of CUDA proofs with the standalone CPU reader and emit trial CSV."""
 import argparse
 import csv
 from decimal import Decimal
@@ -10,6 +10,7 @@ from statistics import median
 import subprocess
 import sys
 import tempfile
+import time
 
 SLOTS = (482658242, 482653434)
 FIELDS = ("slot", "trial", "local_ms", "bridge_ms", "opening_ms", "gpu_ms",
@@ -44,7 +45,33 @@ def verify(verifier, header, proof, slot):
     return result
 
 
-def trials(directory, verifier, slot):
+def idle_fraction(interval):
+    """Sample aggregate Linux CPU idle time, excluding time waiting on I/O."""
+    def sample():
+        with open("/proc/stat") as f:
+            fields = list(map(int, f.readline().split()[1:9]))
+        return fields[3], sum(fields)
+    idle, total = sample()
+    time.sleep(interval)
+    now, ticks = sample()
+    return (now - idle) / max(1, ticks - total)
+
+
+def quiet_verify(verifier, header, proof, slot, min_idle, timeout):
+    if not min_idle:
+        return verify(verifier, header, proof, slot)
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if idle_fraction(1) * 100 < min_idle:
+            continue
+        result = verify(verifier, header, proof, slot)
+        if idle_fraction(0.5) * 100 >= min_idle:
+            return result
+        print(f"discarding busy CPU sample for {proof.name}", file=sys.stderr)
+    raise TimeoutError(f"no quiet interval for {proof.name}")
+
+
+def trials(directory, verifier, slot, min_idle=0, timeout=600):
     with (directory / f"{slot}.csv").open(newline="") as stream:
         raw = list(csv.reader(stream))
     if len(raw) != 6:
@@ -66,13 +93,13 @@ def trials(directory, verifier, slot):
         if header_bytes != 193 or header.read_bytes() != reference or size != int(row["proof_bytes"]):
             raise ValueError(f"header or file length mismatch for {proof.name}")
         body = proof.read_bytes()
-        if not body.startswith(b"SLDGR\x09\0\0"):
-            raise ValueError(f"expected SLDGR v9 for {proof.name}")
+        if not body.startswith(b"SLDGR\x0a\0\0"):
+            raise ValueError(f"expected SLDGR v10 for {proof.name}")
         digest = sha256(body).hexdigest()
         if digest in seen:
             raise ValueError(f"repeated proof for {proof.name}")
         seen.add(digest)
-        result = verify(verifier, header, proof, slot)
+        result = quiet_verify(verifier, header, proof, slot, min_idle, timeout)
         if trial:
             yield dict(row, proof_bytes=size, header_bytes=header_bytes, verify_ms=result["verify_ms"],
                        verified=result["verified"], same_slot_finality=result["same_slot_finality"],
@@ -84,10 +111,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
     parser.add_argument("verifier", type=Path)
+    parser.add_argument("--min-idle", type=int, default=0, metavar="PERCENT",
+                        help="require Linux CPU idle percentage before and after each run")
+    parser.add_argument("--idle-timeout", type=int, default=600, metavar="SECONDS")
     args = parser.parse_args()
+    if not 0 <= args.min_idle <= 100 or args.idle_timeout <= 0:
+        parser.error("expected idle percentage 0..100 and positive timeout")
     rows = []
     for slot in SLOTS:
-        series = list(trials(args.directory.resolve(), args.verifier.resolve(), slot))
+        series = list(trials(args.directory.resolve(), args.verifier.resolve(), slot,
+                             args.min_idle, args.idle_timeout))
         for field in ("local_ms", "bridge_ms", "opening_ms", "gpu_ms", "prove_ms",
                       "with_write_ms", "verify_ms", "proof_bytes"):
             value = median(Decimal(row[field]) for row in series)

@@ -77,32 +77,52 @@ ENTRY expand_memory(F *out, const F *bits, const F *scale, int stride, int offse
         out[i] = out[i] + bits[j] * scale[g * stride];
 }
 
-// The first phase image T occupies the start of the next witness.
-// Its two contributions are the layer transpose and -c* Hom. Expand
-// the latter into the four signed base-65536 planes directly on device.
+// A native layer and its children share the same additive coefficient
+// buffer. Operations run in transcript order on the default stream.
+ENTRY add_weights(F *dst, const F *row, int n) {
+    if (IDX < n)
+        dst[IDX] = dst[IDX] + row[IDX];
+}
 ENTRY layer_weights(F *dst, const F *row, const F *page, int count) {
     if (IDX < count)
-        dst[IDX] = row[IDX % 65536] * page[IDX / 65536];
+        dst[IDX] = dst[IDX] + row[IDX % H] * page[IDX / H];
 }
-ENTRY image_transpose(F *dst, const Z *fold, const Z *mask, const Z *tw, int rings) {
+FN void subtract_field(F *dst, int i, F value) {
+    int pos = (i / 64) * 256 + i % 64;
+#pragma unroll
+    for (int d = 0; d < 4; ++d) {
+        dst[pos + 64 * d] = dst[pos + 64 * d] - value;
+        value = {radix(value.a, 16), radix(value.b, 16), radix(value.c, 16)};
+    }
+}
+ENTRY layer_images(F *dst, const F *weights, const F *y, int count) {
+    constexpr int stride = 20 * 64;
+    if (IDX < count)
+        subtract_field(dst, IDX, weights[IDX / stride] * y[IDX % stride]);
+}
+
+// T uses all twenty commitment rows. E uses three component masks
+// and adds its column weight only at rotation zero.
+ENTRY image_transpose(F *dst, const Z *fold, const Z *mask, const Z *tw, int rings, int rank, const F *col) {
     int r = IDX / 32, lane = IDX % 32;
     if (r >= rings)
         return;
-    Z alpha = bar(fold[(r / 20) * 32 + lane]);
+    Z alpha = bar(fold[(r / rank) * 32 + lane]);
     Z v[3];
 #pragma unroll
     for (int k = 0; k < 3; ++k)
-        v[k] = fft<true>(times(alpha, mask[(r % 20 * 3 + k) * 32 + lane]), tw, lane);
-#pragma unroll
-    for (int half = 0; half < 2; ++half) {
-        F value = half ? F{v[0].y, v[1].y, v[2].y} : F{v[0].x, v[1].x, v[2].x};
-#pragma unroll
-        for (int d = 0; d < 4; ++d) {
-            int i = (r * 4 + d) * 64 + half * 32 + lane;
-            dst[i] = dst[i] - value;
-            value = {radix(value.a, 16), radix(value.b, 16), radix(value.c, 16)};
-        }
+        v[k] = fft<true>(times(alpha, mask[(r % rank * 3 + k) * 32 + lane]), tw, lane);
+    F low{v[0].x, v[1].x, v[2].x};
+    if (col && !lane) {
+        F a = col[r / 3];
+        if (r % 3)
+            a = rotate(a);
+        if (r % 3 == 2)
+            a = rotate(a);
+        low = low - a;
     }
+    subtract_field(dst, r * 64 + lane, low);
+    subtract_field(dst, r * 64 + lane + 32, {v[0].y, v[1].y, v[2].y});
 }
 
 // The identity and aggregate bridge share one high scalar per ring.

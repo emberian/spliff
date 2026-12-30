@@ -123,7 +123,21 @@ struct Read {
         }
     }
 #ifdef SLOT_CUDA
-    void publish(SharedBuf<u32> &tile, Data &x) const { digits(x, e.off, bit_matrix(*this, tile, offset)); }
+    void publish(SharedBuf<u32> &tile, Data &x) const {
+        if (repeat.size() < 8192 || row.size() != memory::width)
+            return digits(x, e.off, bit_matrix(*this, tile, offset));
+        WeightedBits product(tile);
+        auto scale = upload(repeat.data(), repeat.size());
+        for (int r = 0; r < memory::width; r += D) {
+            auto low = span(row).subspan(r, D);
+            if (std::any_of(low.begin(), low.end(), [](F v) { return v != F{}; }))
+                product.add(scale, low, offset + r, int(repeat.size()), memory::width / D);
+        }
+        auto v = product.result();
+        if (getenv("SLOT_SELF_CHECK"))
+            require(v == bit_matrix(*this, tile, offset), "strided lookup evaluation");
+        digits(x, e.off, v);
+    }
 #elif defined(SPLIFF_ENABLE_METAL)
     void publish(SharedBuf<u32> &tile, Data &x) const { evaluate_bits(tile, x, e, row, offset); }
 #endif

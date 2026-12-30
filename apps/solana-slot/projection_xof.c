@@ -1,3 +1,9 @@
+#ifdef __x86_64__
+#include "blake3.h"
+void slot_projection_xof(const blake3_hasher *h, void *dst, size_t bytes, uint64_t seek) {
+    blake3_hasher_finalize_seek(h, seek, dst, bytes);
+}
+#else
 // Build the vendored NEON backend once. Its four parallel BLAKE3
 // rounds also serve the aligned, single-block public projection XOF.
 #include "blake3_neon.c"
@@ -38,3 +44,4 @@ void slot_projection_xof(const blake3_hasher *h, void *dst, size_t bytes, uint64
         }
     }
 }
+#endif

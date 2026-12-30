@@ -26,7 +26,7 @@ int main() {
     };
     for (int i = 0; i < slot::tucked::early; ++i)
         prefix(slot::tucked::Phases::image_length / 64 * 2 + c::Blind);
-    for (int n : {4700, 750, 2600})
+    for (int n : {2900, 450, 2600})
         prefix(n);
     for (int i = 0; i < int(std::size(c::cols)); ++i) {
         c::Layout l(i, rings, c::cols[i], c::ranks[i], c::planes[i]);

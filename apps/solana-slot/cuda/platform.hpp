@@ -1,15 +1,31 @@
 #pragma once
+#ifdef _WIN32
 #include "portable.hpp"
 #include "divide.hpp"
+#else
+#include <openssl/evp.h>
+#include <unistd.h>
+#endif
 #include <immintrin.h>
 #include <optional>
 #include <string_view>
 
+#ifdef _WIN32
 inline int slot_attempts;
 inline void arc4random_buf(void *p, size_t n) {
     if (!RAND_priv_bytes(static_cast<unsigned char *>(p), n))
         throw std::runtime_error("system RNG");
 }
+
+#endif
+#if !__has_builtin(__builtin_bitreverse8)
+inline unsigned char slot_reverse8(unsigned char x) {
+    x = (x >> 4) | (x << 4);
+    x = ((x & 0xcc) >> 2) | ((x & 0x33) << 2);
+    return ((x & 0xaa) >> 1) | ((x & 0x55) << 1);
+}
+#define __builtin_bitreverse8 slot_reverse8
+#endif
 
 // The shared matrix stream uses eleven XOF blocks as round keys.
 // Keep the keys byte-aligned, including inside Win64 thread-local objects.

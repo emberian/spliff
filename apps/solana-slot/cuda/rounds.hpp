@@ -251,7 +251,10 @@ inline void reset_digits(const Data &x, const Fold &c, Section z, Data &out) {
         read(actual.data(), p, z.len());
         require(expected == actual, "short fold parity");
     }
-    read(out.p + z.off, p, z.len());
+    if (auto dst = SlotBuffers::resident(out, z.off, z.len()))
+        check(cuMemcpyDtoD(dst, p, z.len() * sizeof(i32)));
+    else
+        read(out.p + z.off, p, z.len());
 }
 
 // Keep each layer and both interpolation buffers resident. The parent

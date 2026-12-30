@@ -27,21 +27,21 @@ FN void transpose(U x, W *dst, int pitch) {
         dst[r * pitch + blockIdx.x * 8 + j] = tile[r][j];
     }
 }
-ENTRY planes(const F *h, W *dst, int n, int pitch) {
-    F a = IDX < n ? h[IDX] : F{};
+ENTRY planes(const F *h, W *dst, int n, int pitch, int step) {
+    F a = IDX < n ? h[IDX * step] : F{};
     int j = blockIdx.y;
     transpose(j == 0 ? a.a : j == 1 ? a.b : j == 2 ? a.c : 0, dst + j * 64 * pitch, pitch);
 }
-ENTRY bits(const U *w, W *dst, int n, int pitch, int stride) {
+ENTRY bits(const U *w, W *dst, int n, int pitch, int stride, int step) {
     int j = blockIdx.y;
-    transpose(IDX < n ? w[j * stride + IDX] : 0, dst + j * 64 * pitch, pitch);
+    transpose(IDX < n ? w[j * stride + IDX * step] : 0, dst + j * 64 * pitch, pitch);
 }
 ENTRY count(const W *x, const W *h, W *dots, int pitch) {
     binary_tiles::product<true, false, true>(x, h, dots, pitch, 256);
 }
 // One thread per (column,lane). The three sums are coefficients in
 // Fp3, so the last correlation uses the full extension product.
-ENTRY finish(const W *dots, const F *low, U *out) {
+ENTRY finish(const W *dots, const F *low, U *out, int accumulate) {
     __shared__ F a[64];
     int i = threadIdx.x, col = blockIdx.x;
     auto p = dots + (col * 64 + i) * 256;
@@ -56,6 +56,8 @@ ENTRY finish(const W *dots, const F *low, U *out) {
         x = j + i < 64 ? x + t : x - t;
     }
     out += col * 192 + i;
+    if (accumulate)
+        x = x + F{out[0], out[64], out[128]};
     out[0] = x.a;
     out[64] = x.b;
     out[128] = x.c;

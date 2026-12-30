@@ -245,8 +245,19 @@ struct Linear {
                 result[j] = fp61_canonical(result[j] + v[j]);
         };
         const int end = memory_rows->shape.offset;
-        merge(bit_matrix(Slice{*this, end, int(size()) - end}, w, end));
-        Frame workspace;
+        WeightedBits product(w);
+        // Keep each scalar array on device once, including the common
+        // high weights shared by multiple input and output planes.
+        std::map<const Weights *, Ptr> scales;
+        for (const auto &t : memory_rows->terms) {
+            auto &ptr = scales[t.scales];
+            if (!ptr)
+                ptr = upload(t.scales->data(), t.scales->size());
+            require(t.count > 0 && size_t(t.first + (t.count - 1) * t.stride) < t.scales->size(),
+                    "memory evaluation extent");
+            product.add(ptr + t.first * sizeof(F), t.bits, end + t.dst * D, t.count,
+                        memory::width / D, t.stride);
+        }
         auto high = alloc<F>((end - exec_start) / D);
         check(cuMemsetD8(high, 0, size_t(end - exec_start) / D * sizeof(F)));
         for (auto &p : exec->parts) {
@@ -263,7 +274,8 @@ struct Linear {
                    upload(p.high.data(), p.high.size()), high + (p.start - exec_start) / D * sizeof(F),
                    int(p.high.size()), count);
         }
-        merge(weighted_bits(w, high, lo, exec_start, end - exec_start));
+        product.add(high, lo, exec_start, (end - exec_start) / D);
+        merge(product.result());
         if (getenv("SLOT_SELF_CHECK"))
             require(result == bit_matrix(*this, w, 0), "factored execution evaluation");
         return result;
@@ -353,6 +365,9 @@ inline void prove_or_verify(const Claim &claim, RowWire &wire, int rows, Digest 
     double t = now_ms();
     auto lap = [&](const char *stage) {
         if (getenv("SLOT_PROFILE")) {
+#ifdef SLOT_CUDA
+            check(cuStreamSynchronize(nullptr));
+#endif
             double end = now_ms();
             fprintf(stderr, "%s %.2f ms\n", stage, end - t);
             t = end;
@@ -381,7 +396,7 @@ inline void prove_or_verify(const Claim &claim, RowWire &wire, int rows, Digest 
     const Shape s(shape, 256, 256);
     int dim = s.bits + 1;
     Transcript tr;
-    tr.h = Hash("solcap/packed-columns/v9");
+    tr.h = Hash("solcap/packed-columns/v10");
     tr.h.put(claim.binding);
     tr.h.put(leaf);
     tr.h.put(claim.poh_start);
@@ -462,6 +477,8 @@ inline void prove_or_verify(const Claim &claim, RowWire &wire, int rows, Digest 
 #ifdef SPLIFF_ENABLE_METAL
 #ifdef SLOT_CUDA
     SlotBuffers buffers(x, c.images.len(), *w, first.data, first.t.len());
+    buffers.prefetch(*v, rows, (size_t(1) << mem.depth()) * 3 * sizeof(Pair) + (128 << 20), true);
+    lap("column setup");
 #endif
     Projection projection(rows / D);
     c.send(key, *w, x);
@@ -502,6 +519,9 @@ inline void prove_or_verify(const Claim &claim, RowWire &wire, int rows, Digest 
     ed_arg.run(wire, w, rows / 32);
     lap("lookup arguments");
 #ifdef SPLIFF_ENABLE_METAL
+#ifdef SLOT_CUDA
+    buffers.prefetch(*v, rows, 256 << 20);
+#endif
     projection.expand(seed);
 #ifdef SLOT_CUDA
     auto raw = project(*w, projection);
@@ -592,9 +612,11 @@ inline void prove_or_verify(const Claim &claim, RowWire &wire, int rows, Digest 
         tie.memory_rows->check(*w, *v, rows, tie.row, tie.memory_hi, tie.lo);
     evaluate_bits(*w, x, e, tie.row);
 #endif
+    lap("affine eval");
     accounts.publish(*w, x);
     bytes.publish(*w, x);
     intervals.publish(*w, x);
+    lap("lookup eval");
     links.publish(*w, x);
     products_arg.publish(*w, x);
     ed_arg.publish(*w, x);
@@ -637,6 +659,7 @@ inline void prove_or_verify(const Claim &claim, RowWire &wire, int rows, Digest 
         links.bind(eq, arg.hidden, beta, z);
         products_arg.bind(eq, beta, z);
         ed_arg.bind(eq, beta, z);
+        lap("native bindings");
         c.bind(key, beta, z, eq);
         lap("block equations");
         Hom proj(eq, projections);

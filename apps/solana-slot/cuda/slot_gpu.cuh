@@ -445,3 +445,4 @@ ENTRY fraction_sum(const F *src, F *out, int count, int fields) {
 #include "adjoint.cuh"
 #include "image_tile.cuh"
 #include "weighted_bits.cuh"
+#include "direct36.cuh"
