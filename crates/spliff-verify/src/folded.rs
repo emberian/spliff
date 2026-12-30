@@ -41,7 +41,7 @@ use spliff_core::{
     Ring60, SpliffProof, SrelBundle, TableSpec, Transcript, E4,
 };
 
-/// Stage-1 block commitment rank (unified with `PcsKey` `A_inner`, `12` rings -> `155b+ PQ` MSIS).
+/// Stage-1 block commitment rank shared with the inner PCS key.
 pub const S1_RANK: usize = PCS_RANK;
 /// Stage-1 block width in `R_60` rings (`512 * 64 = 32,768` bits/block, prefix of `PcsKey` `2048`,
 /// fitting canonical `SHA-256` `322` rings & `Keccak` `297` rings in `1` single sub-block!).
@@ -167,14 +167,11 @@ impl FoldedLayout {
     }
 
     pub fn new(s: &SrelBundle, l: &Layout) -> Option<Self> {
-        Self::layout(s, l, true, None, true)
+        Self::for_schedule(s, l, None)
     }
 
-    pub fn for_schedule(s: &SrelBundle, l: &Layout, compact: bool, b4: Option<&Shape>) -> Option<Self> {
-        Self::layout(s, l, compact, b4, false)
-    }
-
-    fn layout(s: &SrelBundle, l: &Layout, compact: bool, b4: Option<&Shape>, joint_z: bool) -> Option<Self> {
+    pub fn for_schedule(s: &SrelBundle, l: &Layout, b4: Option<&Shape>) -> Option<Self> {
+        let joint_z = b4.is_none();
         let t_cnt = s.tables.len();
         let k = l.k;
         let log_k = k.ilog2() as usize;
@@ -230,16 +227,9 @@ impl FoldedLayout {
             return None;
         }
 
-        // Reuse unused key columns within each narrow table. The first
-        // schedule packed panels only for tensors above 27 bits.
+        // Pack adjacent panels into unused key columns of narrow tables.
         let c_pack: Vec<_> = (0..t_cnt)
-            .map(|t| {
-                if !compact && log_j <= 27 {
-                    1
-                } else {
-                    (S1_BLOCK / w_pad_rings[t]).max(1).min(p_pad[t])
-                }
-            })
+            .map(|t| (S1_BLOCK / w_pad_rings[t]).max(1).min(p_pad[t]))
             .collect();
         let c_pack = b4.map_or(c_pack, |shape| vec![shape.pack]);
         let c_lens: Vec<usize> = (0..t_cnt)
@@ -297,6 +287,9 @@ impl FoldedLayout {
         }
         w0_lens.extend_from_slice(&[PCS_ULO_RINGS, PCS_ULO_RINGS, if joint_z { 0 } else { PCS_ULO_RINGS }]);
         let (w0_segs, w0_total) = checked_pack(&w0_lens)?;
+        if w0_total > crate::pcs::MAX_LAYER_RINGS {
+            return None;
+        }
         let mut off = 0;
         let mut take_lvls = |lvls: Vec<(usize, usize, usize, usize)>| {
             let out: Vec<_> = lvls
@@ -851,6 +844,9 @@ pub(crate) fn verify_single_table(
     verify_inner::<false>(vk, statement, p, None)
 }
 
+/// Bound the entire receipt before deriving any panel or PCS dimensions.
+pub(crate) const MAX_ACTIVE_ROWS: usize = 1 << 30;
+
 pub(crate) fn single_table_layout(s: &SrelBundle, active_rows: Vec<usize>, stmt: &[u8]) -> Option<Layout> {
     if s.tables.len() != 1
         || active_rows.len() != 1
@@ -865,7 +861,7 @@ pub(crate) fn single_table_layout(s: &SrelBundle, active_rows: Vec<usize>, stmt:
     let w = spec.num_wires as usize;
     let pt = spec.public_ties as usize;
     if n0 == 0
-        || n0 > u32::MAX as usize
+        || n0 > MAX_ACTIVE_ROWS
         || n0.checked_next_power_of_two().is_none()
         || w < 2
         || pt > w - 2
@@ -959,9 +955,6 @@ pub(crate) fn verify_schedule<const WITH_LINKS: bool>(
     b4: Option<Shape>,
 ) -> Option<()> {
     let s = &vk.srel;
-    // Original folded receipts left every stage-1 digest zero.
-    // New ones bind the joint C commitment in every table summary.
-    let compact = p.tables[0].stage1_digest != [0; 32];
     let z_bits = if b4.is_some() { 5 } else { 6 };
 
     let two = matches!(p.columns, 4 | 6);
@@ -973,49 +966,32 @@ pub(crate) fn verify_schedule<const WITH_LINKS: bool>(
     let mut roots = &p.cascade_commitments[extra_start..];
     let mut cursor = E4Cursor::new(&p.sumcheck_rounds);
 
-    // Bind the stage-one root before J. The stage digest selects one
-    // transcript and CRS before any matrix operation. Older receipts
-    // retain their relation-specific matrix, including the v1 schedule.
+    // The column family and panel width determine one transcript.
     let (uc_slice, rest) = roots.split_at_checked(PCS_RANK)?;
     roots = rest;
     let u_c: [Ring60; PCS_RANK] = uc_slice.try_into().ok()?;
-    let begin = |domain: &[u8]| {
-        let mut tr = Transcript::new(&spliff_core::transcript::BEGIN_DOMAIN, &p.vk_digest);
-        tr.absorb_bytes(domain, &[p.profile as u8, p.columns]);
-        tr.absorb_bytes(b"statement", &p.statement_digest);
-        tr.absorb_u64(p.tables.len() as u64);
-        for t in &p.tables {
-            tr.absorb_u64(t.table_idx as u64);
-            tr.absorb_u64(t.active_rows);
-        }
-        tr.absorb_rings(b"folded/u-c", &u_c);
-        let digest = if compact { tr.squeeze_digest(b"folded/stage1") } else { [0; 32] };
-        (tr, digest)
-    };
-    if wide && !compact {
+    let domain = if b4.is_some() { b4_folded::DOMAIN } else { folded_domain(wide) };
+    let mut tr = Transcript::new(&spliff_core::transcript::BEGIN_DOMAIN, &p.vk_digest);
+    tr.absorb_bytes(domain, &[p.profile as u8, p.columns]);
+    tr.absorb_bytes(b"statement", &p.statement_digest);
+    tr.absorb_u64(p.tables.len() as u64);
+    for t in &p.tables {
+        tr.absorb_u64(t.table_idx as u64);
+        tr.absorb_u64(t.active_rows);
+    }
+    tr.absorb_rings(b"folded/u-c", &u_c);
+    let stage1 = tr.squeeze_digest(b"folded/stage1");
+    if p.tables.iter().any(|t| t.stage1_digest != stage1) {
         return None;
     }
-    let (mut tr, mut stage1) = begin(if b4.is_some() { b4_folded::DOMAIN } else { folded_domain(wide) });
-    let universal = compact && stage1 == p.tables[0].stage1_digest;
-    if !universal {
-        if b4.is_some() { return None; }
-        (tr, stage1) = begin(if wide {
-            b"folded/v2/k1024"
-        } else if compact {
-            b"folded/v2"
-        } else {
-            b"folded/v1"
-        });
-    }
-    let joint_z = universal && b4.is_none();
-    let fl = FoldedLayout::layout(s, &l, compact, b4.as_ref(), joint_z)?;
+    let joint_z = b4.is_none();
+    let fl = FoldedLayout::for_schedule(s, &l, b4.as_ref())?;
     let (short, _, expected_two) = fl.terminal_layout();
-    if universal && two != expected_two {
+    if two != expected_two {
         return None;
     }
     for (i, table) in p.tables.iter().enumerate() {
-        if table.stage1_digest != stage1
-            || table.pack_rows != 1
+        if table.pack_rows != 1
             || table.num_panels as usize != fl.p_cnt[i]
         {
             return None;
@@ -1623,7 +1599,7 @@ pub(crate) fn verify_schedule<const WITH_LINKS: bool>(
         }
     }
     let w0_ker = negacyclic_kernel(&eq0_c, &u_c_vec);
-    let pcs_key = if universal { vk.pcs_key() } else { vk.legacy_pcs_key() };
+    let pcs_key = vk.pcs_key();
     l0_eval = l0_eval.add(pcs_key.eval_prefix_batched(&w0_batch, r0_r, &w0_ker));
 
     if l0_eval.mul(val_0) != w0_claim {
@@ -1642,10 +1618,8 @@ pub(crate) fn verify_schedule<const WITH_LINKS: bool>(
         val_0,
         if short {
             crate::pcs::LayerSchedule::Short
-        } else if compact {
-            crate::pcs::LayerSchedule::Compact
         } else {
-            crate::pcs::LayerSchedule::Original
+            crate::pcs::LayerSchedule::Compact
         },
     )?;
     if !roots.is_empty() {

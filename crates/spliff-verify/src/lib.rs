@@ -35,7 +35,6 @@ pub struct VerifierKey {
     pub terminal_key_slots: terminal::TerminalKey,
     #[cfg(not(feature = "std"))]
     pcs_key_cell: LazyKey<pcs::PcsKey>,
-    legacy_pcs: LazyKey<pcs::PcsKey>,
     b4_coefficients: LazyKey<alloc::vec::Vec<spliff_core::B4Ring>>,
     binding: Option<cascade::FoldBinding>,
 }
@@ -59,7 +58,6 @@ impl VerifierKey {
             terminal_key_slots: terminal_key_slots.into(),
             #[cfg(not(feature = "std"))]
             pcs_key_cell: LazyKey::new(),
-            legacy_pcs: LazyKey::new(),
             b4_coefficients: LazyKey::new(),
             binding: None,
         }
@@ -75,11 +73,6 @@ impl VerifierKey {
             .get_or_init(|| pcs::PcsKey::expand(&pcs::PCS_UNIVERSAL_SEED))
     }
 
-    fn legacy_pcs_key(&self) -> &pcs::PcsKey {
-        self.legacy_pcs
-            .get_or_init(|| pcs::PcsKey::expand(&self.vk_digest))
-    }
-
     /// Pre-warm folded PCS key during `prepare()` (e.g. for large relations on Wasm).
     pub fn warm_folded(&self) {
         let _ = self.pcs_key();
@@ -91,7 +84,10 @@ impl VerifierKey {
         self
     }
 
-    /// Require the caller's chosen profile tag.
+    /// Verify with the application's required terminal profile. Prefer this
+    /// entry point for protocol decisions. The profile is checked against
+    /// the receipt header before parsing the body and is bound by the
+    /// transcript. The relation still determines the allowed column modes.
     pub fn verify_with_profile(
         &self,
         statement: &[u8],
@@ -101,6 +97,8 @@ impl VerifierKey {
         SpliffProof::profile_from_bytes(proof) == Some(profile) && self.verify(statement, proof)
     }
 
+    /// Verify a receipt with any supported terminal profile. For a fixed
+    /// application policy use [Self::verify_with_profile].
     pub fn verify(&self, statement_bytes: &[u8], proof_bytes: &[u8]) -> bool {
         if let Some(binding) = &self.binding {
             return self.verify_folded(statement_bytes, proof_bytes, binding);
@@ -175,7 +173,6 @@ impl VerifierKey {
         }
         if p.vk_digest != self.vk_digest
             || &p.statement_digest != blake3::hash(statement).as_bytes()
-            || p.continuation.is_some()
         {
             return None;
         }

@@ -1,7 +1,6 @@
 //! Little-endian SPLF60 v2 receipt encoding.
 
 use crate::field::{Ring60, Slot8};
-use crate::srel::ContinuationSpec;
 use alloc::vec::Vec;
 
 /// Independent base-field projections of the terminal evaluations.
@@ -35,7 +34,6 @@ pub struct TableFoldSummary {
 pub struct SpliffProof {
     pub vk_digest: [u8; 32],
     pub statement_digest: [u8; 32],
-    pub continuation: Option<ContinuationSpec>,
     /// 0 for legacy direct/replay, 1 or 2 for direct matrices, 3/4 for PM60 folds, 5/6 for B4 folds.
     pub columns: u8,
     pub profile: TerminalProfile,
@@ -151,19 +149,8 @@ impl SpliffProof {
         out.extend(self.vk_digest);
         out.extend(self.statement_digest);
         out.push(self.profile as u8);
-        let packed = self.columns != 0;
-        assert!(self.columns <= 6 && (!packed || self.continuation.is_none()));
-        out.push(if packed {
-            self.columns + 1
-        } else {
-            self.continuation.is_some() as u8
-        });
-        if let Some(c) = self.continuation {
-            out.extend(c.chunk_index.to_le_bytes());
-            out.extend(c.total_chunks.to_le_bytes());
-            out.extend(c.start_state_digest);
-            out.extend(c.end_state_digest);
-        }
+        assert!(self.columns <= 6);
+        out.push(if self.columns == 0 { 0 } else { self.columns + 1 });
         out.extend(u16::try_from(self.tables.len()).unwrap().to_le_bytes());
         for t in &self.tables {
             out.extend(t.table_idx.to_le_bytes());
@@ -222,22 +209,9 @@ impl SpliffProof {
         let vk_digest = r.array()?;
         let statement_digest = r.array()?;
         let profile = TerminalProfile::from_tag(r.array::<1>()?[0])?;
-        let mode = r.array::<1>()?[0];
-        let columns = mode.saturating_sub(1);
-        let continuation = match mode {
-            0 | 2..=7 => None,
-            1 => {
-                let c = ContinuationSpec {
-                    chunk_index: r.u32()?,
-                    total_chunks: r.u32()?,
-                    start_state_digest: r.array()?,
-                    end_state_digest: r.array()?,
-                };
-                if c.chunk_index >= c.total_chunks {
-                    return None;
-                }
-                Some(c)
-            }
+        let columns = match r.array::<1>()?[0] {
+            0 => 0,
+            mode @ 2..=7 => mode - 1,
             _ => return None,
         };
         let n = usize::from(r.u16()?);
@@ -301,7 +275,6 @@ impl SpliffProof {
         Some(Self {
             vk_digest,
             statement_digest,
-            continuation,
             columns,
             profile,
             tables,

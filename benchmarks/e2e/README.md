@@ -18,8 +18,8 @@ and gave 4.48 effective MHz and a 230,285-byte proof. The [driver](rv64im_v03.py
 checks the panel counts in the serialized receipt.
 
 The [co-SPLIFF experiment](co_spliff.md) has its own [CSV](co_spliff.csv)
-and timing conventions. Its direct rows produce standalone receipts. Its
-separate hash traces and Gram folds measure communication without a receipt.
+and timing conventions. The SIMON128/128 circuit and shielded transfer
+return shared traces to the input owner for folded proofs. Separate hash traces and Gram folds measure communication without a receipt.
 
 The [workloads](workloads_e2e.csv), [paired SHA-256 trials](all_silicon_coexecution.csv)
 and [verifier profiles](verifier_profiles.csv) use the v0.3.0 workspace
@@ -243,22 +243,21 @@ drivers, with the native one linked to existing release libraries.
 
 ## One-core verifier matrix
 
-Generate fixtures once on a prover and copy the same six directories and
+Generate fixtures once on a prover and copy the same five directories and
 Wasm module to the verification machines. The AND relation is the 44-row
 terminal profile test. The adder uses 19 tables of 40 rows each from the
-standalone two-column test. The 64-token `attention-gram` case checks a
-four-dimensional integer attention gadget. Each new generation uses fresh prover
+standalone two-column test. Each new generation uses fresh prover
 randomness. Proof sizes and hashes can vary.
 
 ```sh
 mkdir fixtures
 export RAYON_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1
-for c in 'compact 44' 'zero 44' 'stat72 44' 'attention-gram 64' 'shielded 1' 'adder19 40'
+for c in 'compact 44' 'zero 44' 'stat72 44' 'shielded 1' 'adder19 40'
 do
   FIXTURES=fixtures target/release/examples/e2e $c 1 cpu
 done
 cp target/wasm32-unknown-unknown/release/spliff_verify.wasm .
-set -- fixtures/compact fixtures/zero fixtures/stat72 fixtures/attention-gram fixtures/shielded fixtures/adder19
+set -- fixtures/compact fixtures/zero fixtures/stat72 fixtures/shielded fixtures/adder19
 target/release/examples/native "$@"
 node --single-threaded benchmarks/e2e/wasm.mjs spliff_verify.wasm "$@"
 ```
@@ -290,7 +289,7 @@ b=target/release/examples/e2e
 RAYON_NUM_THREADS=22 "$b" sha256 65536 5 vulkan cpu+vulkan
 RAYON_NUM_THREADS=3 "$b" sha256 65536 5 cpu cpu+vulkan cpu+vulkan+xdna2
 RAYON_NUM_THREADS=16 "$b" sha256 65536 5 cuda cpu+cuda
-for c in 'attention-gram 64' 'shielded 1' 'delegation 1' 'adder19 40' 'fibonacci 34'
+for c in 'shielded 1' 'delegation 1' 'adder19 40' 'fibonacci 34'
 do
   "$b" $c 1 cpu
 done
@@ -341,8 +340,8 @@ several separate limits. The i9 SHA-256 proof at 65,536 rows measured
 retirements measured 250,281 bytes against 53,248. Those limits remain
 unchanged.
 
-The 2026-12-30 sweep covers 18 workloads on each Linux platform and
-six verifier cases on three platforms in both runtimes. The Windows
+The 2026-12-30 sweep covers 17 workloads on each Linux platform and
+five verifier cases on three platforms in both runtimes. The Windows
 CUDA builds completed, but the host did not sustain three consecutive
 samples below 10% CPU with GPU utilization at most 3% during the
 timed run attempts. The RTX 3080 workload, paired and trace-width

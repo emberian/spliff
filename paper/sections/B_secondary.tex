@@ -37,6 +37,8 @@ Profile tag & Rank & 1-col & 2-col & $k_0$ & Op cut\\\midrule
 \end{tabular*}
 \end{table}
 
+The explicit \code{SPLL60} checker caps the projection norm at $256\sqrt{M}$, or $65{,}536$ at $M=65{,}536$. The smaller model bound below applies to its stated parameters only.
+
 \Cref{tab:b4rank} records the proved Stage-1 B4 conditional radius calculation ($M=65{,}536,B_\alpha=127,\Bj=9{,}216,Q_{B4}=p_1p_2$) alongside candidate ranks; concrete lattice rank selection is outside the Lean proof, and \code{spliff-core/src/field.rs} uses \code{B4_RANK = 8} (4.0 MiB unexpanded block key).
 
 \begin{table}[tb]

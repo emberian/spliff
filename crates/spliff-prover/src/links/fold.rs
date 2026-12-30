@@ -174,34 +174,6 @@ impl Matrix<'_> {
             out.extend(v.to_le_bytes());
         }
         tr.absorb_bytes(b"z", &out[start..]);
-        // Independently gather raw ROM answers. The verifier computes
-        // their transpose from the folded one-hot wires instead.
-        for t in 0..l.n.len() {
-            let roms: Vec<_> = self
-                .s
-                .shout_roms
-                .iter()
-                .filter(|r| r.reader_table as usize == t && r.addr_chunks.len() < 2)
-                .collect();
-            if roms.is_empty() {
-                continue;
-            }
-            for p in 0..l.n[t].div_ceil(l.k) {
-                let live = (l.n[t] - p * l.k).min(l.k);
-                for j in 0..TAU {
-                    for rom in &roms {
-                        for col in &rom.value_cols {
-                            let mut v = 0i128;
-                            for (a, coin) in alpha[..live].iter().enumerate() {
-                                let addr = self.address(t, p * l.k + a, &rom.addr_chunks)? as usize;
-                                v += i128::from(coin[j]) * i128::from(col[addr]);
-                            }
-                            out.extend(v.to_le_bytes());
-                        }
-                    }
-                }
-            }
-        }
         Some(z)
     }
 }

@@ -4,7 +4,7 @@
 use super::{masks::MaskRing, Result};
 use spliff_core::{
     field::{add60, inner60, mul60, pow60, sub60},
-    transform_ring60, Ring60, P60, PM60_D,
+    transform_ring60, Ring60, P60, PM60_D, PM60_RANK,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,9 +60,17 @@ pub struct CustodianShare {
     pub mask: Vec<Ring60>,
 }
 
+/// Coefficient representation of the complete module image.
+pub type Commitment = [Ring60; PM60_RANK];
+
+/// Euclidean radius for the *difference* of two accepted openings.
+/// Binding assumes Module-SIS for the sampled matrix at this radius.
+pub const B_SIS: u64 = 1 << 20;
+const OPENING_NORM_SQ: u128 = (B_SIS as u128 / 2).pow(2);
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShareImage {
-    pub commitment: Ring60,
+    pub commitment: Commitment,
     pub projection: Ring60,
 }
 
@@ -72,6 +80,30 @@ pub struct ShareImage {
 pub struct AggregateOpening {
     pub message_total: [u64; PM60_D],
     pub mask_total: Vec<[i64; PM60_D]>,
+}
+
+impl AggregateOpening {
+    fn bounded(&self, n: u64, width: usize) -> bool {
+        if self.mask_total.len() != width {
+            return false;
+        }
+        let mut norm_sq = 0u128;
+        for x in self
+            .message_total
+            .iter()
+            .copied()
+            .chain(self.mask_total.iter().flatten().map(|x| x.unsigned_abs()))
+        {
+            if x > n {
+                return false;
+            }
+            norm_sq += u128::from(x).pow(2);
+            if norm_sq > OPENING_NORM_SQ {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -163,44 +195,59 @@ impl CustodianShare {
     }
 }
 
-/// Single commitment row and one projection row over R_60. The public
-/// constructor takes coefficient-domain polynomials. Internally all key
-/// products use the shared eight-slot negacyclic ring implementation.
+/// Each commitment row has an independent message polynomial followed
+/// by the same number of mask polynomials. The projection is separate.
 pub struct DelegationKey {
-    a: Vec<Ring60>,
+    rows: [Vec<Ring60>; PM60_RANK],
     j: Ring60,
+    aggregate: Option<Threshold>,
 }
+
 impl DelegationKey {
-    pub fn new(a_blk: Ring60, a_mask: Vec<Ring60>, j_blk: Ring60) -> Result<Self> {
-        if a_mask.is_empty()
-            || !canonical(&a_blk)
+    /// Import a coefficient-domain matrix for dealer-side Shamir checks.
+    /// Only uniform aggregate_setup keys support public aggregate openings.
+    pub fn new(mut rows: [Vec<Ring60>; PM60_RANK], j_blk: Ring60) -> Result<Self> {
+        let width = rows[0].len();
+        if width < 2
             || !canonical(&j_blk)
-            || !a_mask.iter().all(canonical)
+            || rows
+                .iter()
+                .any(|row| row.len() != width || !row.iter().all(canonical))
         {
             return Err("invalid PM60 delegation key".into());
         }
+        for poly in rows.iter_mut().flatten() {
+            transform_ring60(poly, false);
+        }
         Ok(Self {
-            a: std::iter::once(a_blk).chain(a_mask).map(slots).collect(),
+            rows,
             j: slots(j_blk),
+            aggregate: None,
         })
     }
 
-    /// Uniform one-row setup for Zhao's *additive* opening experiment.
-    /// For Shamir custody use the same maps but the separate sharing
-    /// guarantee. Never publish individual Y_i under Zhao's guarantee.
+    /// Sample a uniform matrix with PM60_RANK rows for the additive experiment.
+    /// Budget for every possible sum of N binary and ternary openings,
+    /// so even maximally aligned honest contributions fit the norm cap.
     pub fn aggregate_setup(threshold: Threshold, lambda: u32) -> Result<Self> {
-        if threshold.n as u64 > P60 / 2 {
-            return Err("aggregate binding requires 2N < p".into());
+        let m = MaskRing::Pm60
+            .width(PM60_RANK as u32, threshold, lambda)?
+            .polynomials;
+        let n = threshold.n as u128;
+        let coordinates = (m as u128 + 1) * PM60_D as u128;
+        if n > B_SIS as u128 / 2 || coordinates * n * n > OPENING_NORM_SQ {
+            return Err("aggregate roster exceeds the Module-SIS opening budget".into());
         }
-        let m = MaskRing::Pm60.width(1, threshold, lambda)?.polynomials;
-        Self::new(
-            sample_ring(false)?,
-            (0..m).map(|_| sample_ring(false)).collect::<Result<_>>()?,
-            sample_ring(false)?,
-        )
+        let mut rows = std::array::from_fn(|_| Vec::new());
+        for row in &mut rows {
+            *row = (0..=m).map(|_| sample_ring(false)).collect::<Result<_>>()?;
+        }
+        let mut key = Self::new(rows, sample_ring(false)?)?;
+        key.aggregate = Some(threshold);
+        Ok(key)
     }
     pub fn mask_width(&self) -> usize {
-        self.a.len() - 1
+        self.rows[0].len() - 1
     }
 
     pub fn masked_binary(&self, bits: [bool; PM60_D]) -> Result<CustodianShare> {
@@ -229,7 +276,7 @@ impl DelegationKey {
             .map(slots)
             .collect();
         Ok(ShareImage {
-            commitment: coeffs(inner60(&self.a, &x)),
+            commitment: std::array::from_fn(|i| coeffs(inner60(&self.rows[i], &x))),
             projection: coeffs(inner60(std::slice::from_ref(&self.j), &x[..1])),
         })
     }
@@ -237,8 +284,9 @@ impl DelegationKey {
     /// Each input must be an independent call to masked_binary under
     /// the same key. Shamir evaluations are a different distribution.
     pub fn open_aggregate(&self, participants: &[CustodianShare]) -> Result<AggregateOpening> {
-        if participants.len() < 2 || participants.len() as u64 > P60 / 2 {
-            return Err("need 2 <= N and 2N < p".into());
+        let roster = self.aggregate.ok_or("expected an aggregate setup key")?;
+        if participants.len() != roster.n {
+            return Err("aggregate requires the complete setup roster".into());
         }
         let mut opening = AggregateOpening {
             message_total: [0; PM60_D],
@@ -262,28 +310,27 @@ impl DelegationKey {
                 }
             }
         }
+        if !opening.bounded(roster.n as u64, self.mask_width()) {
+            return Err("aggregate opening exceeds the norm budget".into());
+        }
         Ok(opening)
     }
 
     /// Verify the published total against the complete ordered roster.
-    /// A failure alone gives no evidence against an individual.
+    /// Each coordinate has magnitude at most N and the Euclidean norm is at
+    /// most B_SIS/2. Two distinct openings of the same sum would therefore
+    /// give a nonzero kernel vector of norm at most B_SIS. A failure alone
+    /// gives no evidence against an individual.
     pub fn verify_aggregate(
         &self,
         roster: Threshold,
-        commitments: &[Ring60],
+        commitments: &[Commitment],
         opening: &AggregateOpening,
     ) -> bool {
-        let n = roster.n as u64;
-        if !(2..=P60 / 2).contains(&n)
+        if self.aggregate != Some(roster)
             || commitments.len() != roster.n
-            || !commitments.iter().all(canonical)
-            || opening.mask_total.len() != self.mask_width()
-            || opening.message_total.iter().any(|&x| x > n)
-            || opening
-                .mask_total
-                .iter()
-                .flatten()
-                .any(|x| x.unsigned_abs() > n)
+            || !commitments.iter().flatten().all(canonical)
+            || !opening.bounded(roster.n as u64, self.mask_width())
         {
             return false;
         }
@@ -295,9 +342,11 @@ impl DelegationKey {
                 .map(|r| r.map(|x| x.rem_euclid(P60 as i64) as u64))
                 .collect(),
         };
-        let mut actual = [0; PM60_D];
+        let mut actual = [[0; PM60_D]; PM60_RANK];
         for c in commitments {
-            scaled_add(&mut actual, c, 1);
+            for (row, src) in actual.iter_mut().zip(c) {
+                scaled_add(row, src, 1);
+            }
         }
         self.image(&sum).is_ok_and(|y| y.commitment == actual)
     }
@@ -371,14 +420,16 @@ impl Custody<'_> {
         let weights = self.threshold.interpolation(&indices)?;
         let mut opening = CustodianShare::zero(self.key.mask_width());
         let mut sum = ShareImage {
-            commitment: [0; PM60_D],
+            commitment: [[0; PM60_D]; PM60_RANK],
             projection: [0; PM60_D],
         };
         let mut valid = true;
         for ((i, y), k) in responses.iter().zip(weights) {
             opening.add(&self.assigned[*i], k);
-            if canonical(&y.commitment) && canonical(&y.projection) {
-                scaled_add(&mut sum.commitment, &y.commitment, k);
+            if y.commitment.iter().all(canonical) && canonical(&y.projection) {
+                for (row, src) in sum.commitment.iter_mut().zip(&y.commitment) {
+                    scaled_add(row, src, k);
+                }
                 scaled_add(&mut sum.projection, &y.projection, k);
             } else {
                 valid = false;
@@ -420,17 +471,41 @@ mod tests {
         opened.mask_total[0][0] = i64::MIN;
         assert!(!key.verify_aggregate(roster, &commitments, &opened));
         let opened = key.open_aggregate(&shares)?;
-        commitments[3][0] = add60(commitments[3][0], 1);
+        assert!(!key.verify_aggregate(Threshold::new(2, 5)?, &commitments, &opened));
+        assert!(key.open_aggregate(&shares[..4]).is_err());
+        for row in 0..PM60_RANK {
+            commitments[3][row][0] = add60(commitments[3][row][0], 1);
+            assert!(!key.verify_aggregate(roster, &commitments, &opened));
+            commitments[3][row][0] = sub60(commitments[3][row][0], 1);
+        }
+        let mut opened = opened;
+        opened.message_total[0] += 1;
         assert!(!key.verify_aggregate(roster, &commitments, &opened));
         shares[0].mask[0][0] = 2;
         assert!(key.open_aggregate(&shares).is_err());
         Ok(())
     }
     #[test]
+    fn aggregate_norm_and_roster_bounds() -> Result<()> {
+        let n = usize::try_from(P60 / 2).unwrap_or(usize::MAX);
+        assert!(DelegationKey::aggregate_setup(Threshold::new(2, n)?, 128).is_err());
+        let mut opening = AggregateOpening {
+            message_total: [0; PM60_D],
+            mask_total: vec![[0; PM60_D]],
+        };
+        opening.mask_total[0][0] = -(B_SIS as i64 / 2);
+        assert!(opening.bounded(B_SIS / 2, 1));
+        assert!(!opening.bounded(B_SIS / 2 - 1, 1));
+        opening.message_total[0] = 1;
+        assert!(!opening.bounded(B_SIS / 2, 1));
+        Ok(())
+    }
+
+    #[test]
     fn every_position_both_maps_and_recovery() -> Result<()> {
         let mut x = [0; PM60_D];
         x[1] = 1;
-        let key = DelegationKey::new(x, vec![x, [3; PM60_D]], [7; PM60_D])?;
+        let key = DelegationKey::new(std::array::from_fn(|_| vec![x, [3; PM60_D]]), [7; PM60_D])?;
         for (t, n) in [(1, 1), (1, 5), (2, 3), (3, 5), (7, 11), (16, 24), (5, 5)] {
             let threshold = Threshold::new(t, n)?;
             let secret = key.masked_binary(std::array::from_fn(|j| j % 3 == 0))?;
@@ -452,7 +527,7 @@ mod tests {
                     let mut bad = responses.clone();
                     let y = &mut bad[i].1;
                     let r = if commitment {
-                        &mut y.commitment
+                        &mut y.commitment[i % PM60_RANK]
                     } else {
                         &mut y.projection
                     };
@@ -472,7 +547,7 @@ mod tests {
             let mut bad = responses.clone();
             for (i, y) in &mut bad {
                 if *i % 2 == 0 {
-                    y.commitment[0] = P60;
+                    y.commitment[0][0] = P60;
                     y.projection[0] = P60;
                 }
             }
@@ -496,7 +571,9 @@ mod tests {
         let key = DelegationKey::aggregate_setup(threshold, 128)?;
         assert_eq!(
             key.mask_width(),
-            MaskRing::Pm60.width(1, threshold, 128)?.polynomials
+            MaskRing::Pm60
+                .width(PM60_RANK as u32, threshold, 128)?
+                .polynomials
         );
         let secret = key.masked_binary([false; PM60_D])?;
         assert!(secret

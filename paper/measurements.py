@@ -110,7 +110,6 @@ def render():
     srows = []
     # Frozen direct + folded standalone workloads on Core i9-12900 + RX 6750 XT (22 threads, n=1).
     wl_specs = [
-        ("attention-gram", "64", "cpu", "Attention Gram (1 row)"),
         ("shielded", "1", "cpu", "Shielded (1 row)"),
         ("adder19", "40", "cpu", "Adder-19 (19 tbl)"),
         ("fibonacci", "34", "cpu", "RV64IM fib (34 cyc)"),
@@ -224,21 +223,28 @@ def render():
     out["standalone"] = rows(srows) + "\\midrule\n" + rows(rec_rows_s)
 
     # Frozen co-SPLIFF 3-party collaborative proving facts.
-    (co_sh,) = (r for r in cospliff if r["case"] == "shielded")
-    (co_gram,) = (r for r in cospliff if r["case"] == "attention-gram")
-    for r, tag, conversion in [(co_sh, "Shielded", 80), (co_gram, "Gram", 75)]:
-        # The 14 broadcasts contain 48 images, 6 ties, 93 response
-        # rings, 10 polynomials, and two final evaluations.
-        payload = (48 + 6 + 93) * 512 + 10 * 192 + 128
-        check(
-            r["scope"] == "direct_v2_tag4" and r["receipt_bytes"] == "31302"
-            and r["trials"] == "5" and r["online_rounds"] == "15"
-            and int(r["online_wan_bytes_per_party"]) == 2 * payload + conversion
-            and float(r["verify_1core_us"]) > 0,
-            r["case"],
-        )
-        facts["Co" + tag + "US"] = f"{float(r['verify_1core_us']):.0f}"
-        facts["Co" + tag + "MS"] = f"{float(r['wall_ms']):.2f}"
+    (r,) = (r for r in cospliff if r["case"] == "shielded")
+    # The 14 broadcasts contain 48 images, 6 ties, 93 response
+    # rings, 10 polynomials, and two final evaluations.
+    payload = (48 + 6 + 93) * 512 + 10 * 192 + 128
+    check(
+        r["scope"] == "direct_v2_tag4" and r["receipt_bytes"] == "31302"
+        and r["trials"] == "5" and r["online_rounds"] == "15"
+        and int(r["online_wan_bytes_per_party"]) == 2 * payload + 80
+        and float(r["verify_1core_us"]) > 0,
+        r["case"],
+    )
+    facts["CoShieldedUS"] = f"{float(r['verify_1core_us']):.0f}"
+    facts["CoShieldedMS"] = f"{float(r['wall_ms']):.2f}"
+    (simon,) = (r for r in cospliff if r["case"] == "simon128")
+    check(
+        simon["scope"] == "rep3_trace_owner_pcs" and simon["trials"] == "5"
+        and int(simon["receipt_bytes"]) > 0 and float(simon["verify_1core_us"]) > 0
+        and int(simon["online_rounds"]) == int(simon["gate_rounds"]) + 1
+        and int(simon["online_bytes_per_party"]) == int(simon["gate_bytes_per_party"])
+        + (int(simon["n"]) + 7) // 8,
+        "SIMON128/128 owner receipt",
+    )
     for k, tag in [(128, "Small"), (1024, "Large")]:
         (r,) = (x for x in cospliff if x["case"] == f"gram{k}")
         check(

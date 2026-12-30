@@ -1983,7 +1983,6 @@ fn shape(p: &SpliffProof, child: &Child, profile: TerminalProfile, vk: &[u8; 32]
         && p.statement_digest == *blake3::hash(&child.statement).as_bytes()
         && p.profile == profile
         && p.columns == 1
-        && p.continuation.is_none()
         && p.tables.len() == 1
         && p.tables[0].active_rows == 1
         && p.tables[0].num_panels == 1
@@ -2150,7 +2149,6 @@ fn empty_child(profile: TerminalProfile) -> Result<(Vec<Ring60>, SpliffProof)> {
     let shape = SpliffProof {
         vk_digest: vk,
         statement_digest: [0; 32],
-        continuation: None,
         columns: 1,
         profile,
         tables: vec![],

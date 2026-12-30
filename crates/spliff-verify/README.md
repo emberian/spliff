@@ -5,22 +5,29 @@ independently. The same call verifies direct matrices and standalone folded
 proofs, including SHA-256 with 65,536 rows and RV64IM with 65,536 retirements.
 
 ```rust,ignore
-use spliff_core::SrelBundle;
+use spliff_core::{SrelBundle, TerminalProfile};
 use spliff_verify::VerifierKey;
 
 let relation = SrelBundle::decode(&relation_bytes).expect("invalid relation");
 let vk = VerifierKey::from_srel(relation);
-assert!(vk.verify(&statement, &receipt));
+assert!(vk.verify_with_profile(&statement, &receipt, TerminalProfile::ZeroAbortZk));
 ```
 
 Keep the key across calls. The folded polynomial commitment (PCS) key is
 initialized on first use. Call `vk.warm_folded()` to move that setup out of
-the first verification. Use `vk.verify_with_profile` when the application
-requires a particular [terminal profile](TERMINAL.md).
+the first verification. Prefer `verify_with_profile` when the caller
+requires a particular [terminal profile](TERMINAL.md). The shorter
+`verify(statement, receipt)` accepts every supported profile.
+
+The v0.3.0 PM60 fold uses only `folded/v3` or its `/k1024` domain for
+wide linked panels. Each table must carry the same computed stage-one
+digest. The standalone B4 family uses its own domain. Regenerate older
+folded receipts. Mode byte 1 is reserved and rejected. The total active
+row count is capped at 2^30 before deriving folded layouts.
 
 ## Reading a receipt
 
-`SpliffProof::columns` is a format tag. **Tags 1 through 4 are standalone**
+`SpliffProof::columns` is a format tag. **Tags 1 through 6 are standalone**
 and return `false` from `needs_replay()`. The tag describes how the verifier
 reaches the terminal opening.
 
@@ -30,6 +37,7 @@ reaches the terminal opening.
 | 2 | Direct matrix with two independently masked commitments and a ring fold | 2 |
 | 3 | Standalone folded matrix, link checks and recursive PCS opening | 1 |
 | 4 | Same folded protocol with a two-column terminal opening | 2 |
+| 5, 6 | Standalone B4 fold with recursive PCS opening | 1, 2 |
 | 0 | Legacy direct opening or a replay-bound opening when `cascade_commitments` is nonempty | 1 |
 
 Check `SpliffProof::needs_replay()` when inspecting a decoded receipt.
@@ -112,7 +120,7 @@ The input buffer accepts up to 128 MiB. After initializing the key,
 reuse the buffer for the statement and receipt.
 
 * The `wasm` feature takes canonical `.srel` bytes and uses ordinary
-  `vk.verify` for all four standalone tags.
+  `vk.verify` for standalone receipts.
 * The `wasm-folded` feature is the legacy replay adapter. It takes the output
   of `FoldBinding::to_bytes` from a trusted replay.
 
@@ -122,12 +130,14 @@ size below 48 KiB. The standalone single-table example includes the relation
 decoder and standalone PCS checks. `make wasm` benchmarks that larger module
 and reports its size separately.
 
-With the `wasm32-unknown-unknown` target and Node installed, run both ABI
-tests. They check zero host imports, valid receipts, modified proofs and
-statements, and invalid key initialization.
+With the `wasm32-unknown-unknown` target and Node installed, run the ABI
+tests. They check zero host imports, buffer alignment, oversized requests,
+valid receipts, modified proofs and statements, and invalid key initialization.
 
 ```sh
-SPLIFF_DIRECT_FIXTURE="$PWD/target" cargo test --release -p spliff-prover --test roundtrip
+SPLIFF_DIRECT_FIXTURE="$PWD/target" cargo test --release -p spliff-prover --test roundtrip -- cpu_roundtrip full_width_split_opening
+cargo build --release -p spliff-verify --no-default-features --example wasm_verify --target wasm32-unknown-unknown
+node crates/spliff-verify/tests/wasm.mjs single target/wasm32-unknown-unknown/release/examples/wasm_verify.wasm target
 for mode in direct folded; do
     feature=wasm
     if [ "$mode" = folded ]; then feature=wasm-folded; fi

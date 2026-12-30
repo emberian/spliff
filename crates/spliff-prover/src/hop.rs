@@ -58,7 +58,6 @@ pub fn try_prove_pair(
     let p = SpliffProof {
         vk_digest: vk.vk_digest,
         statement_digest: *blake3::hash(statement).as_bytes(),
-        continuation: None,
         columns: 2,
         profile,
         tables,
@@ -201,7 +200,6 @@ fn statistical_two_column_opening() {
         let p = SpliffProof {
             vk_digest: vk.vk_digest,
             statement_digest: *blake3::hash(&statement).as_bytes(),
-            continuation: None,
             columns: 2,
             profile,
             tables: tables.clone(),

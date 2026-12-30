@@ -6,7 +6,6 @@ use spliff_prover::{try_prove_pair, FusedTableEngine};
 use spliff_verify::{terminal::OpeningSummary, VerifierKey};
 
 pub mod fold;
-pub mod osaka;
 pub mod payment_accumulator;
 mod wire;
 

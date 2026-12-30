@@ -115,6 +115,10 @@ impl System {
     }
 }
 
+/// The SPLIFF-APP payload is opaque application data. The transcript
+/// binds it through the statement digest. Its semantics require public
+/// row ties or a separate application check against trusted inputs.
+///
 /// Check the relation name and active row counts in an optional `SPLIFF-APP\x01` trailer.
 pub fn check_app_statement(
     s: &SrelBundle,

@@ -136,9 +136,7 @@ pub(crate) fn verify(vk: &crate::VerifierKey, statement: &[u8], proof: &[u8]) ->
     }
     l.check_z(&z)?;
     tr.absorb_bytes(b"z", raw);
-    fold::check_fold(s, &l, statement, &alpha, &z, &g, || {
-        Some(i128::from_le_bytes(input.word()?))
-    })?;
+    fold::check_fold(s, &l, statement, &alpha, &z, &g)?;
     if let Some(op) = op {
         op.tie(&l, &alpha, &z)?;
         protocol::projection(&mut input, &mut tr, &j, &y, &alpha, &z)?;

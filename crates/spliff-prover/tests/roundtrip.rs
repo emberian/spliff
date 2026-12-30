@@ -49,6 +49,18 @@ fn bundle(n: usize) -> SrelBundle {
     }
 }
 #[test]
+fn folded_row_budget_precedes_panel_allocation() {
+    use spliff_verify::links::fold::Layout;
+    let cap = 1usize << 30;
+    let s = bundle(1);
+    assert!(Layout::for_folded(&s, vec![cap], &[], false).is_some());
+    for rows in [cap + 1, u32::MAX as usize, usize::MAX] {
+        assert!(Layout::for_folded(&s, vec![rows], &[], false).is_none());
+    }
+    assert!(Layout::for_folded(&bundle(2), vec![cap, 1], &[], false).is_none());
+}
+
+#[test]
 fn cpu_roundtrip() {
     let s = bundle(1);
     let stream = Stream(7);
@@ -63,6 +75,17 @@ fn cpu_roundtrip() {
     assert!(b.len() < 42000);
     let proof = SpliffProof::from_bytes(&b).unwrap();
     assert_eq!(proof.to_bytes(), b);
+    let mut reserved = b.clone();
+    let mode = spliff_core::wire::PROOF_MAGIC.len() + 2 * 32 + 1;
+    reserved[mode] = 1;
+    reserved.splice(
+        mode + 1..mode + 1,
+        [0u32.to_le_bytes(), 1u32.to_le_bytes()]
+            .concat()
+            .into_iter()
+            .chain([0; 64]),
+    );
+    assert!(SpliffProof::from_bytes(&reserved).is_none());
     if let Some(path) = std::env::var_os("SPLIFF_DIRECT_FIXTURE") {
         let dir = std::path::Path::new(&path);
         std::fs::write(dir.join("spliff-direct-srel"), s.encode()).unwrap();
@@ -309,7 +332,16 @@ fn linked_three_cycles() {
     });
     s.hotwire = Some(HotwireLinkSpec {
         regions: vec![(0, vec![time], vec![1], vec![1])],
-        bindings: Default::default(),
+        // Read-before-write values are [0,0,1]. Following cycle
+        // pointers [2,0,1] selects [1,0,0].
+        bindings: vec![
+            spliff_core::srel::WireLink::Memory(0, 3, 1),
+            spliff_core::srel::WireLink::Virtual {
+                read_index: 0,
+                dst: spliff_core::srel::Port(0, 0, 4),
+                bits: 1,
+            },
+        ],
         virtual_reads: vec![VirtualOperandSpec {
             source_table: 0,
             target_space: 0,

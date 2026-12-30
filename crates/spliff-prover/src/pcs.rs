@@ -1400,7 +1400,6 @@ mod tests {
             let mut proof = SpliffProof {
                 vk_digest: digest,
                 statement_digest: [23; 32],
-                continuation: None,
                 columns: 3,
                 profile,
                 tables: vec![TableFoldSummary {

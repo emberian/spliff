@@ -9,8 +9,7 @@
 //! - `Shout` static read-only tables (`virtual` uncommitted outputs),
 //! - `Twist` read-write register/RAM spaces with increments `Δ` + Vectorized Block Pointers,
 //! - `Hotwire` unordered multi-table cycle coverage (`σ_cyc ∈ [0, T)`, non-power-of-two `T`)
-//!   + virtual cross-table operand reads (`0` re-committed operands, `0` LogUp fractional GKR!),
-//! - Flat continuation state envelope (`Theorem 10.6` zero union-bound security loss).
+//!   + virtual cross-table operand reads (`0` re-committed operands, `0` LogUp fractional GKR!).
 
 use alloc::{string::String, vec::Vec};
 
@@ -437,6 +436,9 @@ pub enum WireLink {
     Rom(u16, u16, u32, u8),
     /// (Twist index, first accessor wire, bits) before every increment.
     Memory(u16, u32, u8),
+    /// Unsigned operand on every source row. The destination is the
+    /// column origin Port(source_table, 0, first_wire).
+    Virtual { read_index: u32, dst: Port, bits: u16 },
     /// Exact unsigned product on every row. The output spans a_bits + b_bits
     /// wires. Both the product and its encoding must fit below P60.
     Product {
@@ -460,10 +462,20 @@ impl WireLink {
             Self::Pin(a, n @ 1..=64, v) if n == 64 || v >> n == 0 => f(a, n.into()),
             Self::Rom(i, j, w, n @ 1..=32) => {
                 let rom = s.shout_roms.get(i as usize)?;
-                if rom.addr_chunks.len() < 2 || j as usize >= rom.value_cols.len() {
+                let column = rom.value_cols.get(j as usize)?;
+                if rom.addr_chunks.len() < 2
+                    || column.iter().any(|&v| !(0..1i64 << n).contains(&v))
+                {
                     return None;
                 }
                 f(Port(rom.reader_table, 0, w), n.into());
+            }
+            Self::Virtual { read_index, dst, bits: n @ 1..=32 } => {
+                let v = s.hotwire.as_ref()?.virtual_reads.get(read_index as usize)?;
+                if dst.0 != v.source_table || dst.1 != 0 {
+                    return None;
+                }
+                f(dst, n.into());
             }
             Self::Memory(i, w, n @ 1..=32) => {
                 let mem = s.twist_memories.get(i as usize)?;
@@ -537,6 +549,12 @@ impl WireLink {
                 out.extend(dst.to_le_bytes());
                 out.extend([a_bits, b_bits]);
             }
+            Self::Virtual { read_index, dst, bits } => {
+                out.push(6);
+                out.extend(read_index.to_le_bytes());
+                port(out, dst);
+                out.extend(bits.to_le_bytes());
+            }
         }
     }
     fn decode(r: &mut Reader<'_>) -> Option<Self> {
@@ -554,6 +572,11 @@ impl WireLink {
                 a_bits: r.u8()?,
                 b_bits: r.u8()?,
             },
+            6 => Self::Virtual {
+                read_index: r.u32()?,
+                dst: port(r)?,
+                bits: r.u16()?,
+            },
             _ => return None,
         })
     }
@@ -567,15 +590,6 @@ pub struct HotwireLinkSpec {
     pub virtual_reads: Vec<VirtualOperandSpec>,
     /// Nonempty lists use Hotwire tag 2. Tag 1 retains its original bytes.
     pub bindings: Vec<WireLink>,
-}
-
-/// Optional flat-continuation boundary digests (`Binary Jolt` Theorem 10.6 zero security loss).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ContinuationSpec {
-    pub chunk_index: u32,
-    pub total_chunks: u32,
-    pub start_state_digest: [u8; 32],
-    pub end_state_digest: [u8; 32],
 }
 
 /// Canonical `.srel` relation bundle (single-table hashes to 19-table zkEVMs).
@@ -1556,6 +1570,7 @@ mod tests {
             WireLink::Pin(a, 64, u64::MAX),
             WireLink::Rom(0, 0, 5, 8),
             WireLink::Memory(0, 3, 32),
+            WireLink::Virtual { read_index: 0, dst: Port(0, 0, 3), bits: 8 },
             WireLink::Product {
                 table: 0,
                 a: 2,
@@ -1571,7 +1586,7 @@ mod tests {
         for len in encoded.len()..with_edges.len() {
             assert!(SrelBundle::decode(&with_edges[..len]).is_none());
         }
-        with_edges[first] = 5;
+        with_edges[first] = 7;
         assert!(SrelBundle::decode(&with_edges).is_none());
         // There is only one canonical encoding of an empty binding list.
         with_edges.truncate(first);

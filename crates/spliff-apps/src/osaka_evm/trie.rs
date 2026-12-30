@@ -96,15 +96,17 @@ fn supplement(number: u64) -> &'static [u8] {
             _ => &[],
         } };
     }
-    blocks!(26652317, 26661076, 26664656, 26664657, 26664658, 26664659,
-            26664660, 26664661, 26664662, 26664663, 26664664, 26664665)
+    blocks!(
+        26652317, 26661076, 26664656, 26664657, 26664658, 26664659, 26664660, 26664661, 26664662,
+        26664663, 26664664, 26664665
+    )
 }
 
-fn records(path: &Path, codes: bool, trace: &mut Trace) -> Result<Nodes> {
-    parse(&fs::read(path)?, codes, true, trace)
+fn records(path: &Path, codes: bool) -> Result<Nodes> {
+    parse(&fs::read(path)?, codes, true)
 }
 
-fn parse(mut raw: &[u8], codes: bool, ordered: bool, trace: &mut Trace) -> Result<Nodes> {
+fn parse(mut raw: &[u8], codes: bool, ordered: bool) -> Result<Nodes> {
     let mut result = Nodes::new();
     while !raw.is_empty() {
         let start = raw;
@@ -115,7 +117,10 @@ fn parse(mut raw: &[u8], codes: bool, ordered: bool, trace: &mut Trace) -> Resul
             &start[..start.len() - raw.len()]
         };
         let hash = keccak256(b);
-        if ordered && result.last_key_value().is_some_and(|(last, _)| *last >= hash)
+        if ordered
+            && result
+                .last_key_value()
+                .is_some_and(|(last, _)| *last >= hash)
         {
             return Err("non-canonical ethcap ordering".into());
         }
@@ -125,7 +130,6 @@ fn parse(mut raw: &[u8], codes: bool, ordered: bool, trace: &mut Trace) -> Resul
                 _ => return Err("empty MPT node".into()),
             }
         }
-        trace.hash(b);
         result.insert(hash, b.to_vec());
     }
     Ok(result)
@@ -141,18 +145,12 @@ pub(super) struct State {
     loaded: BTreeSet<(Address, U256)>,
 }
 impl State {
-    pub fn load(
-        dir: &Path,
-        f: &Fixture,
-        json: &Value,
-        db: &mut InMemoryDB,
-        trace: &mut Trace,
-    ) -> Result<Self> {
-        let codes = records(&dir.join("codes.bin"), true, trace)?;
-        let mut nodes = records(&dir.join("pre.nodes"), false, trace)?;
+    pub fn load(dir: &Path, f: &Fixture, json: &Value, db: &mut InMemoryDB) -> Result<Self> {
+        let codes = records(&dir.join("codes.bin"), true)?;
+        let mut nodes = records(&dir.join("pre.nodes"), false)?;
         // Only content-addressed nodes are imported. Both roots still come
         // from the linked headers and all reads must have an authenticated path.
-        nodes.extend(parse(supplement(f.number), false, false, trace)?);
+        nodes.extend(parse(supplement(f.number), false, false)?);
         let mut loaded = BTreeSet::new();
         let accounts = Trie::open(&nodes, f.roots[0].into())?;
         let mut slots = BTreeMap::new();
@@ -191,7 +189,7 @@ impl State {
                 return Err("duplicate account".into());
             }
         }
-        nodes.extend(records(&dir.join("post.nodes"), false, trace)?);
+        nodes.extend(records(&dir.join("post.nodes"), false)?);
         let post = Trie::open(&nodes, f.roots[2].into())?;
         if post.root() != B256::from(f.roots[2]) || accounts.root() != B256::from(f.roots[0]) {
             return Err("invalid state trie root".into());
@@ -216,7 +214,8 @@ impl State {
             };
             for s in d.storage.keys() {
                 if !self.loaded.contains(&(addr, *s))
-                    && storage.get::<U256>(key(s.to_be_bytes::<32>()))?.is_some() {
+                    && storage.get::<U256>(key(s.to_be_bytes::<32>()))?.is_some()
+                {
                     return Err(format!("unrecorded nonzero storage at {addr} slot {s}").into());
                 }
             }

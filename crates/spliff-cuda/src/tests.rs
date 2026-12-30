@@ -488,7 +488,7 @@ fn standalone_b4_parity() {
     let bytes = 1024 * (1024 * 8 + spliff_core::b4::IMAGE * 4);
     assert!(gpu.last_times().download_bytes >= bytes as u64);
     let (l, shape) = spliff_verify::b4_folded::layout(&vk.srel, 8193, &w.statement).unwrap();
-    let fl = spliff_prover::stage1::FoldedLayout::for_schedule(&vk.srel, &l, true, Some(&shape))
+    let fl = spliff_prover::stage1::FoldedLayout::for_schedule(&vk.srel, &l, Some(&shape))
         .unwrap();
     let mut state = gpu
         .resident_b4_fold(

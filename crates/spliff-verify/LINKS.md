@@ -2,7 +2,7 @@
 
 For a standalone receipt use `spliff_prover::try_prove_relation` and
 `VerifierKey::verify`. Supply the expected relation and the public
-statement. The [SPLF60 v2 verifier](README.md) handles all four standalone
+statement. The [SPLF60 v2 verifier](README.md) handles the standalone
 column tags without replay. A link claim can enter the opening in two ways.
 
 | SPLF60 path | How the verifier binds the link claim |
@@ -52,9 +52,10 @@ and Fiat–Shamir require separate analysis.
 In the direct layout, K is one. Each table begins immediately after the
 last active row of its predecessor. Its coordinate count is
 `active_rows * num_wires`. Every pointer chunk gets a one-hot equation,
-including chunks declared only on a port. For a zero- or one-chunk Shout
-read the verifier transposes the public ROM into the committed wires at a
-fresh row point. Nonlinear links reduce to one E4 partial. Its four
+including chunks declared only on a port. Zero- and one-chunk Shout
+descriptors add no value messages. The relation must express any uses
+of those values as linear equations on the active wire or indicators.
+Nonlinear links reduce to one E4 partial. Its four
 base-field coordinates become four linear equations in the same matrix
 sumcheck. The prover and verifier use the same checked layout throughout.
 
@@ -114,9 +115,8 @@ active counts. The explicit prover then proceeds in four steps.
 3. Run the link protocol below, ending in one linear form on the stacked
    rows. Send its K partial evaluations before drawing any column weights.
 4. Sample the shared K × 18 matrix Alpha by rejecting 255 and subtracting
-   127 from each remaining byte. Send Z = W Alpha and the folded unary
-   ROM results. Check the response and projection norms, B4 images, the
-   linear and full symmetric Gram identities, all ports and every
+   127 from each remaining byte. Send Z = W Alpha. Check the response and
+   projection norms, B4 images, the linear and full symmetric Gram identities, all ports and every
    partial-evaluation tie. The projection product sumcheck uses fresh
    coins after Z. A purely linear link set uses direct integer products
    for that check and has no sumcheck rounds.
@@ -125,8 +125,8 @@ All integers in the explicit receipt are little-endian. In order, the
 fields are the eight-byte `SPLL60\x02\x00` magic, two 32-byte digests
 (key and statement), one u64 count per table, K B4 images of 2560 u32
 residues, 256 signed i32 projections per column, K(K+1)/2 u32 Gram entries,
-link messages, 18 signed i16 responses per physical coordinate, folded
-unary ROM outputs as i128 and any projection messages. Each E4 is four
+link messages, 18 signed i16 responses per physical coordinate and
+any projection messages. Each E4 is four
 canonical u64 residues (32 bytes). Message dimensions come from the relation and
 counts. The reader rejects truncation, excess data and out-of-range entries.
 
@@ -136,9 +136,6 @@ Chunk order and round order are least significant first. Every declared
 chunk, including pointer chunks absent from the table's own list, gets
 a port equation. Its folded sum equals the folded active wire.
 At K ≤ 128 and width ≤ 8 the absolute residual is at most 257 × 128 × 127.
-In SPLL60 unary ROM outputs are gathered before folding and checked by transposing
-the public integer column onto the folded indicators. Signed i128 arithmetic
-also handles the wider ROM coefficients in program images.
 
 The index sumcheck combines the cycle histogram with the prefix indicator,
 the two adjacent-state weights, multi-chunk ROMs and virtual operand reads.
@@ -197,15 +194,17 @@ For tall tables, a shared wire range uses one
 public polynomial of weighted row selectors. Short tables use one
 linear form per row.
 
-`Rom` binds a multi-chunk Shout column to a bit range on every reader
-row. `Memory` does the same for the Twist value before the increment.
-The verifier evaluates the consumer at the producer's original row
-point. The row sumcheck includes the resulting equalities in the same
-partial opening as the addresses and increments. A virtual descriptor
-by itself makes no claim about a later use. The link field interprets
-increments and lookups modulo PM60, so the frontend must bound values
-or split wider words into limbs. The sBPF frontend uses two 32-bit lanes
-and constrains the carry between them over the integers.
+Every multi-chunk Shout column needs a `Rom` consumer and every Twist
+space needs a `Memory` consumer for its value before each increment.
+Every virtual read needs a `Virtual` binding (tag 6). The codec stores
+the read index (u32), destination port and width (u16). The port must
+start at row zero of the source table. Its wire range applies to every
+active row. The verifier reuses the evaluation at the original random
+row point and batches the physical limb equality into the row sumcheck.
+
+All three read bindings consume unsigned limbs of 1 to 32 bits. A ROM
+entry must fit every bound consumer. Twist increments are interpreted
+modulo PM60, so the frontend must enforce integer bounds and carries.
 
 `Product` (binding tag 4) checks an unsigned product on every row of
 one table. Its two inputs have positive widths m and n. The output

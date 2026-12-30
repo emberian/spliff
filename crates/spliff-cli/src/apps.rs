@@ -1,9 +1,8 @@
 //! Application entry points share one engine selection and receipt path.
 mod co_spliff;
-mod osaka_chain;
 mod payment_accumulator;
 use spliff_apps::{
-    hashes, osaka_evm, pq_sigs, recursion, rv64im, solana_slot, zkml_and_contracts, Result, Witness,
+    hashes, pq_sigs, recursion, rv64im, solana_slot, zkml_and_contracts, Result, Witness,
 };
 use spliff_core::{PrivacyMode, SpliffProof, TerminalProfile};
 use spliff_ffi::fleet::Fleet;
@@ -16,12 +15,11 @@ use std::{
 };
 
 pub const HELP: &str = r#"Quick start
-  spliff demo [all|zkml|shielded|pq|rv64im|recursion]
-  spliff cospliff shielded|attention-gram [--srel FILE --statement FILE --out FILE]
+  spliff demo [all|shielded|pq|rv64im|recursion]
+  spliff cospliff shielded|simon128 [--srel FILE --statement FILE --out FILE]
   spliff cospliff gram128|gram1024|blake3|sha256|all [--csv]
-             REP3 on synthetic inputs. The shielded trace goes back to the
-             input owner for a folded proof. Hash and Gram cases omit receipts.
-  spliff zkml attention-gram --rows 64 --profile compact
+             REP3 on public fixtures. The input owner finalizes wide traces.
+             Hash traces and Gram experiments omit receipts.
   spliff contract shielded-transfer --srel note.srel --statement note.pub --out note.proof
   spliff verify note.srel note.pub note.proof
 
@@ -50,15 +48,7 @@ spliff SUITE WORKLOAD [--rows N] [--input PATH] [--fastbool]
              text-v3 | text-v2   --input RAW_TEXT [--rows STEP_LIMIT]
              SLOT --input SOLCAP_DIR --full-trace FILE
              Prove a selected net change against the captured bank hash.
-  osaka      HEIGHT --input ETHCAP_DIRECTORY
-  osaka-chain 26664656..26664659 | 26652316,26652317 | 26651203x4
-             --input ETHCAP_DIRECTORY [--tip FILE | --replay FILE]
-             [--receipts DIR] [--benchmark | --sample]
-             Both range spellings include the end. xN repeats a single receipt.
-             Native child verification with a two-row junction checkpoint.
-             Full replay requires block receipts (default FILE.blocks).
-  zkml       attention-gram [--rows 16..64]   4 x 4 integer gadget
-             unsloth-q4km --input DIRECTORY [--layer 0..39] [--position N]
+  zkml       unsloth-q4km --input DIRECTORY [--layer 0..39] [--position N]
              Integer GGUF projections for all eight ranks and shared expert.
              unsloth-q4km-routers --input DIRECTORY   all captured top-eight decisions
              qwen4-35b-routers --input CHECKPOINT_DIRECTORY
@@ -76,7 +66,7 @@ spliff SUITE WORKLOAD [--rows N] [--input PATH] [--fastbool]
 
 Options
   --profile compact|zero-abort|stat-lhl
-             Demos, attention-gram and shielded transfers default to compact.
+             Demos and shielded transfers default to compact.
              Other workloads default to zero-abort.
   --engine auto (default) tries CUDA, Metal, Vulkan, then CPU
   --engine cpu|metal|cuda|vulkan|xdna2|composite or a list such as cpu+vulkan+xdna2
@@ -259,9 +249,9 @@ fn demo(
     profile: TerminalProfile,
     start: Instant,
 ) -> Result<()> {
-    const DEMOS: [&str; 5] = ["zkml", "shielded", "pq", "rv64im", "recursion"];
+    const DEMOS: [&str; 4] = ["shielded", "pq", "rv64im", "recursion"];
     if which != "all" && !DEMOS.contains(&which) {
-        return Err("expected demo [all|zkml|shielded|pq|rv64im|recursion]".into());
+        return Err("expected demo [all|shielded|pq|rv64im|recursion]".into());
     }
     println!(
         "SPLIFF demo  ·  {} selected  ·  experimental proofs",
@@ -284,10 +274,6 @@ fn demo(
             continue;
         }
         let (label, w) = match name {
-            "zkml" => (
-                "Attention Gram · 4 × 4 integer gadget",
-                zkml_and_contracts::attention_gram(64)?,
-            ),
             "shielded" => (
                 "Shielded transfer · payment + change · BLAKE3 commitments and nullifier",
                 zkml_and_contracts::contract("shielded-transfer", 1)?,
@@ -319,9 +305,6 @@ fn demo(
 pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     let total = Instant::now();
     let suite = args.next().ok_or(HELP)?;
-    if suite == "osaka-chain" {
-        return osaka_chain::run(args);
-    }
     if suite == "cospliff" {
         return co_spliff::run(args);
     }
@@ -473,7 +456,6 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
             Some(prepared),
         );
     }
-    let gram = suite == "zkml" && name == "attention-gram";
     let privacy = privacy.unwrap_or(if suite == "zkml" && input.is_some() {
         zkml_and_contracts::QWEN_PRIVACY
     } else {
@@ -505,7 +487,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
             "hashes" | "pq" | "contract" | "rv64im" | "zkml"
         )
         || input.is_some() && !rollup && !vm_text && !vm_capture
-            && !matches!(suite.as_str(), "solana" | "osaka" | "pq" | "zkml")
+            && !matches!(suite.as_str(), "solana" | "pq" | "zkml")
         || rollup && rows.is_some()
     {
         return Err("option does not apply to this workload".into());
@@ -606,10 +588,6 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
             name.parse()?,
             full_trace.as_deref(),
         )?,
-        "osaka" => osaka_evm::block(
-            name.parse()?,
-            input.as_deref().ok_or("supply --input ETHCAP_DIRECTORY")?,
-        )?,
         "zkml" if (gguf || name == "unsloth-q4km-routers") && rows.is_none() => {
             use spliff_apps::unsloth_gguf::{witness, Scope};
             let root = input.as_deref().ok_or("expected --input DIRECTORY")?;
@@ -654,14 +632,6 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
                 &index,
             )?
         }
-        "zkml" if gram => {
-            if input.is_some() {
-                return Err(
-                    "use zkml qwen4-35b-a3b --input PATH for checkpoint projections".into(),
-                );
-            }
-            zkml_and_contracts::attention_gram(rows.unwrap_or(64))?
-        }
         "contract" => {
             let single = shielded || matches!(name.as_str(), "sbpf-spl-transfer" | "sbpf-system-transfer");
             zkml_and_contracts::contract(&name, rows.unwrap_or(if single { 1 } else { 2048 }))?
@@ -670,9 +640,6 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     };
     if shielded {
         println!("Shielded transfer · u64 amounts · 256-bit BLAKE3 commitments and nullifiers");
-    }
-    if gram {
-        println!("Attention Gram · 4 × 4 integer gadget");
     }
     println!(
         "{}  prepared in {:.3} ms",
@@ -765,7 +732,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
         return verify(&vk, &w.statement, &proof, None);
     }
     println!("  Selected engine  {}", backend.name());
-    let profile = profile.unwrap_or(if gram || shielded {
+    let profile = profile.unwrap_or(if shielded {
         TerminalProfile::CompactZk
     } else {
         TerminalProfile::default()
@@ -798,10 +765,10 @@ mod tests {
     }
 
     #[test]
-    fn attention_profiles_and_checkpoint_requirement() -> Result<()> {
+    fn terminal_profiles_and_checkpoint_requirement() -> Result<()> {
         for profile in ["compact", "zero-abort", "stat-lhl"] {
             assert_eq!(profile_name(parse_profile(profile)?), profile);
-            invoke(&["zkml", "attention-gram", "--engine", "cpu", "--profile", profile])?;
+            invoke(&["contract", "spl", "--rows", "1", "--engine", "cpu", "--profile", profile])?;
         }
         assert!(invoke(&["zkml", "qwen4-35b-a3b", "--sample"]).is_err());
         Ok(())
@@ -837,8 +804,8 @@ mod tests {
             &["payment-accumulator", "chain", "--profile", "stat-lhl"],
             &["hashes", "blake3", "--levels", "1"],
             &["contract", "shielded-transfer", "--profile", "bad"],
-            &["zkml", "attention-gram", "--engine", "auto+cpu"],
-            &["zkml", "attention-gram", "--engine", "cpu", "--input", "."],
+            &["contract", "spl", "--rows", "1", "--engine", "auto+cpu"],
+            &["contract", "spl", "--rows", "1", "--engine", "cpu", "--input", "."],
             &["zkml", "qwen4-35b-a3b", "--sample", "--input", "."],
         ] {
             assert!(invoke(args).is_err(), "{args:?}");

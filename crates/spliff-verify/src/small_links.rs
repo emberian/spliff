@@ -4,14 +4,14 @@
 use crate::{
     links::{
         fold::Layout,
-        protocol::{self, Channel, Query},
+        protocol::{self, Channel},
     },
     pcs::E4Cursor,
     relation::{Form, System},
 };
 use alloc::vec::Vec;
 use spliff_core::{
-    field::{signed60, sub60},
+    field::sub60,
     Slot8, SrelBundle, TableFoldSummary, Transcript, E4 as F,
 };
 
@@ -95,32 +95,8 @@ pub fn tie(
         return None;
     }
     tr.absorb_bytes(b"pm60/row-links/e4/v1", &[]);
-    // One digit needs no sumcheck. Evaluate each virtual output at a
-    // fresh row point and transpose the public ROM directly into W.
-    for (id, rom) in s
-        .shout_roms
-        .iter()
-        .enumerate()
-        .filter(|(_, r)| r.addr_chunks.len() < 2)
-    {
-        let t = usize::from(rom.reader_table);
-        let pt = protocol::point(tr, b"linear-rom", protocol::row_log(l, t));
-        let eq = protocol::eq_table(&pt);
-        let start = l.offsets[t];
-        let width = s.tables[t].num_wires as usize;
-        let base = start + rom.addr_chunks.first().map_or(1, |c| c.base_wire as usize);
-        for (j, col) in rom.value_cols.iter().enumerate() {
-            let y = io.value(Query::Rom(id, j, &pt))?;
-            tr.absorb_e4(&y);
-            equal_e4(sys, y, |add| {
-                for (a, &e) in eq.iter().take(l.n[t]).enumerate() {
-                    for (i, &v) in col.iter().enumerate() {
-                        add(base + a * width + i, e.scale(signed60(v.into())));
-                    }
-                }
-            });
-        }
-    }
+    // Zero- and one-chunk ROMs have no read claims. ports() enforces
+    // their one-hot wires and the relation supplies any linear uses.
     if !protocol::non_linear(s) {
         return Some(());
     }

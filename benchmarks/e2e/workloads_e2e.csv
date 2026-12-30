@@ -1,5 +1,4 @@
 platform,workload,n,engine,threads,profile,tables,table_rows,table_wires,columns,needs_replay,trace_k,trace_fallback,stage1_ms,total_prove_ms,proof_bytes,standalone_verify_us,standalone_verify_ms,load1,cpu_busy_before_pct,background_cpu_pct,peak_rss_mib
-rx6750xt-i9-12900,attention-gram,64,cpu,22,CompactZk,1,1,595,1,false,,false,,8.165,19947,263.332,0.263332,9.8,1.017,,18.828
 rx6750xt-i9-12900,shielded,1,cpu,22,CompactZk,1,1,638,1,false,,false,,9.957,19959,736.593,0.736593,9.8,1.604,,18.680
 rx6750xt-i9-12900,delegation,1,cpu,22,CompactZk,1,16,1731,4,false,128,false,36.127,323.435,140970,4000.777,4.000777,9.02,0.934,,71.867
 rx6750xt-i9-12900,adder19,40,cpu,22,ZeroAbortZk,19,40+40+40+40+40+40+40+40+40+40+40+40+40+40+40+40+40+40+40,7+7+7+7+7+7+7+7+7+7+7+7+7+7+7+7+7+7+7,2,false,,false,,20.419,42089,1047.200,1.047200,9.02,1.534,,20.406
@@ -17,7 +16,6 @@ rx6750xt-i9-12900,rv_sha256,65536,vulkan,22,ZeroAbortZk,3,65536+5724+296712,152+
 rx6750xt-i9-12900,mul_chain50,65536,vulkan,22,ZeroAbortZk,3,65536+131080+32760,134+66+98,4,false,128,false,19857.261,54163.656,204447,19872.303,19.872303,16.47,1.327,2.238,15482.477
 rx6750xt-i9-12900,blake3,65536,vulkan,22,ZeroAbortZk,1,65536,16090,4,false,128,false,16482.230,45373.119,176253,25013.598,25.013598,2.87,1.421,1.139,8848.148
 rx6750xt-i9-12900,sha256,65536,vulkan,22,ZeroAbortZk,1,65536,20562,4,false,128,false,22318.213,65160.267,176374,32512.081,32.512081,10.06,0.976,1.034,12213.977
-ryzen-ai9-zen5-890m-xdna2,attention-gram,64,cpu,3,CompactZk,1,1,595,1,false,,false,,12.219,19955,267.123,0.267123,3.15,2.326,,20.117
 ryzen-ai9-zen5-890m-xdna2,shielded,1,cpu,3,CompactZk,1,1,638,1,false,,false,,12.337,19950,282.643,0.282643,3.15,3.233,,19.637
 ryzen-ai9-zen5-890m-xdna2,delegation,1,cpu,3,CompactZk,1,16,1731,4,false,128,false,42.585,776.506,140989,4439.740,4.439740,3.22,2.244,,73.141
 ryzen-ai9-zen5-890m-xdna2,adder19,40,cpu,3,ZeroAbortZk,19,40+40+40+40+40+40+40+40+40+40+40+40+40+40+40+40+40+40+40,7+7+7+7+7+7+7+7+7+7+7+7+7+7+7+7+7+7+7,2,false,,false,,17.825,42090,969.478,0.969478,2.96,2.480,,21.688

@@ -1,8 +1,5 @@
 //! Only the serialized public inputs cross the prover/verifier boundary.
-use spliff_apps::{
-    zkml_and_contracts::{attention_gram, contract},
-    Result,
-};
+use spliff_apps::{contract, Result};
 use spliff_core::{PrivacyMode, SpliffProof, SrelBundle, TerminalProfile};
 use spliff_prover::try_prove_relation_with_profile;
 use spliff_verify::VerifierKey;
@@ -11,11 +8,7 @@ use spliff_verify::VerifierKey;
 fn standalone_compact_packets() -> Result<()> {
     let notes = contract("shielded-transfer", 1)?;
     assert_eq!(notes.srel.tables[0].public_ties, 4 * 256);
-    for (w, columns, kib) in [
-        (attention_gram(64)?, 1, 22),
-        (contract("spl", 1)?, 1, 20),
-        (notes, 3, 128),
-    ] {
+    for (w, columns, kib) in [(contract("spl", 1)?, 1, 20), (notes, 3, 128)] {
         let bytes = w.srel.encode();
         let mut proof = try_prove_relation_with_profile(
             &spliff_cpu::CpuEngine::new(),

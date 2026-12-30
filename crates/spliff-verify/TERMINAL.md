@@ -29,8 +29,8 @@ tags share parameters and remain distinct in the wire format and transcript.
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | CompactZk | 1 | 22 | 24 | 24 | 24 | 32 B |
 | ZeroAbortZk | 2 | 24 | 26 | 26 | 25 | 32 B |
-| StatisticalLhlZk | 3 | 24 | 72 | 82 | 26 | 32 B |
-| StatisticalLhlZk72 | 4 | 24 | 72 | 82 | 26 | 32 B |
+| StatisticalLhlZk | 3 | 24 | 72 | 92 | 26 | 32 B |
+| StatisticalLhlZk72 | 4 | 24 | 72 | 92 | 26 | 32 B |
 
 The [codec](../spliff-core/src/codec.rs) selects the base Rice parameter
 for tags `columns = 0, 1` and adds four for `columns = 2, 3, 4`. In
@@ -49,7 +49,7 @@ a direct sumcheck with `r > 0` rounds.
   `r = 0` and add no direct-sumcheck pads.
 
 For example, a 14-round statistical opening allocates 87 secret and pad
-rings for one column, or 90 in each of two columns. The mask positions
+rings for one column, or 100 in each of two columns. The mask positions
 are already included in the base bank. Four radix-2¹⁵ limbs encode each
 mask coefficient. The direct sumcheck uses two zero-Boolean-sum basis
 polynomials per round and two dummy rows for the final multiplicands.

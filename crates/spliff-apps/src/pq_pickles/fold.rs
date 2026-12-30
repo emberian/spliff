@@ -92,33 +92,6 @@ impl<'a> ResetKey<'a> {
         Self { vk: &circuit.vk, profile: circuit.profile, width, domain: DOMAIN }
     }
 
-    pub(super) fn osaka(vk: &'a VerifierKey, profile: TerminalProfile) -> Self {
-        // Either leaf format has at most 256 data rings per column.
-        let width = 256 + spliff_verify::sumcheck::bank_width(profile, 0, true) + profile.rank();
-        Self { vk, profile, width, domain: *b"spliff/pm60/osaka-reset/v1......" }
-    }
-
-    /// Block-specific VKs select different terminal matrices. Only after
-    /// full native verification, map the response into the common key.
-    /// Pad *before* the identity block so the signed residual stays intact.
-    /// This recommitment does not defer the original matrix check.
-    pub(super) fn absorb(
-        self,
-        prior: Option<&PrivateOpening>,
-        checked: OpeningSummary,
-        context: [Digest; 2],
-    ) -> Result<PrivateOpening> {
-        let rank = self.profile.rank();
-        let mut z = checked.response;
-        let n = z.len();
-        if n <= rank * PM60_D || n > self.width * PM60_D || n % PM60_D != 0 {
-            return Err("wrong folded response width".into());
-        }
-        z.resize(self.width * PM60_D, 0);
-        z[n-rank*PM60_D..].rotate_right(self.width * PM60_D - n);
-        let u = image(self.vk, &z, rank)?;
-        reset_under(self, prior, &PrivateOpening { z, u }, context)
-    }
 }
 
 impl PrivateOpening {

@@ -11,20 +11,19 @@ cargo build --release -p spliff-cli
 export PATH="$PWD/target/release:$PATH"
 spliff info
 spliff demo
-spliff demo zkml
 spliff pq lamport-blake3 --rows 2
-spliff zkml attention-gram --profile compact
+spliff cospliff simon128
 spliff contract shielded-transfer --srel note.srel --statement note.pub --out note.proof
 spliff verify note.srel note.pub note.proof
 ```
 
-`spliff demo` accepts `all`, `zkml`, `shielded`, `pq` or `rv64im`. Each
+`spliff demo` accepts `all`, `shielded`, `pq`, `rv64im` or `recursion`. Each
 run generates a proof and verifies it with the public statement and a
 fresh verifier key. Proving time excludes workload preparation. The
 verification timer measures a call to `vk.verify` with a prepared key.
 The demo total includes device initialization. Use `--profile compact`,
 `zero-abort` or `stat-lhl` to select an experimental terminal profile.
-Demos, `attention-gram` and shielded transfers default to compact.
+Demos and shielded transfers default to compact.
 Other workloads use the prover default, zero-abort.
 
 The [payment accumulator and private split experiments](../../benchmarks/e2e/pq_pickles.md)
@@ -53,7 +52,6 @@ spliff pq leanxmss-blake3 --input "$BATCH_DIR" --sample
 spliff pq ml-dsa-44 --rows 1 --sample
 spliff rv64im fibonacci --rows 1048576 --trace
 spliff solana 482658242 --input "$SOLCAP_DIR" --sample
-spliff osaka 26651203 --input "$ETHCAP_DIR" --sample
 spliff zkml qwen4-35b-a3b --input "$Q4_DIR" --sample
 spliff contract semvm --rows 1 --sample
 ```
@@ -265,63 +263,25 @@ in the Lean project after building `Spliff.Srel.Codec`.
 
 ## Osaka
 
-Set `ETHCAP_DIR` to the recordings' `mainnet` directory or a numbered child
-containing `block.json`, `codes.bin`, `pre.nodes` and `post.nodes`.
-The short records under `apps/evm-block/inputs` supply state roots, block
-hash and gas. The 96-byte `.pub` supplies the configuration digest, parent
-block hash and block hash. Run both fixtures with
+`osaka_evm::capture` runs a native REVM replay of an ethcap-1 recording
+and returns its checked boundary. `fixture` also supports offline pins.
+These are host checks. The Rust frontend exposes no Osaka proof or chain
+receipt. Historical timings for the former table streams do not establish
+a block transition.
 
-```sh
-CAPTURES="$ETHCAP_DIR" cargo test -p spliff-apps --release osaka_evm::tests::mainnet -- --ignored
-```
+## Application metadata
 
-The Rust frontend replays Osaka transactions and system calls with REVM,
-checks logs, receipts, withdrawals and gas, then rebuilds the post-state
-root using unchanged trie siblings and the resulting account and slot writes.
-Its 17 streams on the pinned blocks include opcode and byte-pair Shout ports, eight
-signed 33-bit Twist increments per 256-bit block, and an exact Hotwire
-schedule. Weighted equations check gas and 32-bit ALU limbs. Each
-multiplication digit uses nine five-bit carries between 30-bit limbs.
-The SHA precompile uses the private weighted compression. Sponge
-absorption interleaves with three eight-round Keccak rows.
-The old emitted descriptors enter the configuration digest. No sorted
-read/write table or LogUp bus is generated.
+The `SPLIFF-APP` payload is bound by the statement digest. Applications
+must supply the expected context independently. In particular,
 
-The operand window checks each signed increment against the old Twist
-value and the next unsigned word. Replay still checks trie paths and
-account updates on the host. The receipt omits the node and leaf dumps.
-Regenerate Osaka keys and statements before verifying new receipts.
-Opcode gas equations and KZG decompression leave execution and pairing
-checks in the host.
-Some arithmetic inputs still appear as local hints. A successful sample
-does not establish the whole block transition cryptographically.
-
-## Attention Gram
-
-`spliff zkml attention-gram` runs a 4 × 4 micro-gadget on a public
-prefix of 16 through 64 token IDs. Choose its length with `--rows`.
-
-The packet contains no trained weights. The proof covers an integer
-linear attention head for the supplied IDs. It makes no claim that the
-checkpoint generated the tokens. Token IDs, positions and the public model
-descriptor determine four-dimensional columns X. The first four signed
-Hadamard columns ensure full row rank. The relation fixes the fold coefficients
-and the synthetic signed 4-bit expert weights derived from the catalog.
-
-For private sign matrix A and public Hadamard matrix B, queries are AX
-and keys are BX. Store all pairwise scores in factored form Xᵀ H X.
-Folding by Xᵀ gives M = XXᵀ and the 16 integer equations
-(AM)ᵀ(BM) = Mᵀ H M. Since M is invertible, these enforce H = AᵀB.
-The last query mixes the values from the whole prefix. Its quantized
-byte privately selects one of 256 experts. Single-digit Shout reads
-lower to one-hot sums and integer linear equations. The inverse RMS
-lookup composes into the router column. The expert residual feeds a
-256-entry SiLU lookup with one public signed output byte. No softmax or
-full-model transitions are included.
-
-`attention_with_query` takes the 16 private sign bits. The CLI uses
-reproducible fixture bits, so its route is reproducible as well. Use the
-trusted relation for the intended prefix and the expected statement.
+* For a payment tip, `verify_children` compares the child IDs against
+  supplied receipts and `check_history` checks a private history opening
+  against the image digest. A tip alone does neither.
+* For a Solana slot, pin the registry digest and derive the expected
+  relation from that registry. For sBPF text, pin the program digest and
+  derive the program relation. For net changes, supply the expected bank
+  hash from the trusted footer. A digest in the trailer alone proves no
+  link to these inputs.
 
 ## Qwen4-35B-A3B
 
@@ -452,10 +412,15 @@ opening, including errors that cancel. Authenticate roster positions
 before attributing a failed equation to a person. Invalid committees
 return an error without accusations.
 
-`DelegationKey::aggregate_setup` sizes a separate one-row additive
-experiment. Use fresh `masked_binary` inputs and publish only the
+`DelegationKey::aggregate_setup` samples one independent row for each of the
+`PM60_RANK` commitment rows and sizes the ternary mask for the full rank. The key pins the threshold
+and complete roster size. Each opening has absolute coefficients at most
+N and Euclidean norm at most 2^19, including message and mask. Setup
+rejects dimensions whose worst-case honest sum exceeds that bound.
+Binding assumes Module-SIS at difference radius 2^20 for this matrix.
+Use fresh `masked_binary` inputs and publish only the
 commitments and the two integer totals from `open_aggregate`. Check them
-with `verify_aggregate`. The guarantee assumes uniform setup and a
+with `verify_aggregate`. The privacy guarantee assumes uniform setup and a
 static passive coalition leaving at least two honest parties. Individual
 projections and Shamir evaluations fall outside this experiment.
 

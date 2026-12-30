@@ -155,7 +155,6 @@ impl FoldBinding {
         if p.vk_digest != self.vk_digest
             || p.statement_digest != self.statement_digest
             || &p.statement_digest != blake3::hash(statement).as_bytes()
-            || p.continuation.is_some()
             || p.columns != 0
             || p.tables != self.tables
             || p.cascade_commitments.as_slice() != [self.path]

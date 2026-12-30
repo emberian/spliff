@@ -39,9 +39,9 @@ impl Layout {
     pub fn for_folded(s: &SrelBundle, n: Vec<usize>, stmt: &[u8], wide: bool) -> Option<Self> {
         if n.len() != s.tables.len()
             || n.is_empty()
-            || n.iter().any(|&x| {
-                x == 0 || x > u32::MAX as usize || x.checked_next_power_of_two().is_none()
-            })
+            || n.contains(&0)
+            || n.iter().try_fold(0usize, |sum, &x| sum.checked_add(x))?
+                > crate::folded::MAX_ACTIVE_ROWS
         {
             return None;
         }
@@ -90,6 +90,13 @@ impl Layout {
             return None;
         }
         crate::relation::check_app_statement(s, &n, public, stmt)?;
+        // Unary ROMs contribute pointer constraints only. Every claim
+        // produced by the non-linear protocol must have a physical user.
+        use spliff_core::srel::WireLink;
+        let mut rom_used: Vec<_> = s.shout_roms.iter()
+            .map(|r| vec![false; if r.addr_chunks.len() < 2 { 0 } else { r.value_cols.len() }])
+            .collect();
+        let mut memory_used = vec![false; s.twist_memories.len()];
         let mut index_bits = 0;
         for r in &s.shout_roms {
             let b = register(r.reader_table as usize, &r.addr_chunks)?;
@@ -123,6 +130,7 @@ impl Layout {
         let mut windows = vec![];
         let mut shifts = vec![];
         if let Some(hw) = &s.hotwire {
+            let mut operand_used = vec![false; hw.virtual_reads.len()];
             for &link in &hw.bindings {
                 let mut valid = true;
                 link.visit(s, |spliff_core::srel::Port(t, r, w), bits| {
@@ -135,68 +143,83 @@ impl Layout {
                 if !valid {
                     return None;
                 }
-            }
-            let lanes = hw.regions.first()?.2.len();
-            let mut seen = vec![false; n.len()];
-            for (id, ptr, start, end) in &hw.regions {
-                let t = *id as usize;
-                let b = register(t, ptr)?;
-                if b > 64
-                    || seen[t]
-                    || start.len() != lanes
-                    || end.len() != lanes
-                    || start.iter().chain(end).any(|&i| i >= s.tables[t].num_wires)
-                {
-                    return None;
+                // visit checked descriptor indices, limb widths and origins.
+                match link {
+                    WireLink::Rom(i, j, ..) => rom_used[i as usize][j as usize] = true,
+                    WireLink::Memory(i, ..) => memory_used[i as usize] = true,
+                    WireLink::Virtual { read_index, .. } => operand_used[read_index as usize] = true,
+                    _ => {}
                 }
-                seen[t] = true;
-                total = total.checked_add(n[t])?;
             }
-            total.checked_next_power_of_two()?;
-            index_bits = index_bits.max(bits(total));
-            for v in &hw.virtual_reads {
-                let mem = s.twist_memories.get(v.target_space as usize)?;
-                let t = mem.accessor_table as usize;
-                if !*seen.get(v.source_table as usize)?
-                    || v.word_offset >= mem.block_words
-                    || n[t] < total
-                {
-                    return None;
-                }
-                index_bits = index_bits.max(bits(n[t])).max(bits(k));
-                // Osaka uses one descriptor per lane, all sharing a
-                // block index. Otherwise the port indexes a window of
-                // cells at base + offset (Hotwire Eq. 7).
-                let lanes: Vec<_> = s
-                    .twist_memories
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, other)| {
-                        other.accessor_table == mem.accessor_table
-                            && other.log_cells == mem.log_cells
-                            && other.addr_chunks == mem.addr_chunks
-                            && other.block_words == mem.block_words
-                    })
-                    .map(|(i, _)| i)
-                    .collect();
-                let offset = v.word_offset as usize;
-                let shift = if lanes.len() == mem.block_words as usize
-                    && lanes[offset] == v.target_space as usize
-                {
-                    0
-                } else {
-                    offset
-                };
-                if shift > 0 {
-                    let c = *mem.addr_chunks.first()?;
-                    let size = 1usize << c.log_width;
-                    if shift >= size {
+            if operand_used.contains(&false) {
+                return None;
+            }
+            if !hw.regions.is_empty() || !hw.virtual_reads.is_empty() {
+                let lanes = hw.regions.first()?.2.len();
+                let mut seen = vec![false; n.len()];
+                for (id, ptr, start, end) in &hw.regions {
+                    let t = *id as usize;
+                    let b = register(t, ptr)?;
+                    if b > 64
+                        || seen[t]
+                        || start.len() != lanes
+                        || end.len() != lanes
+                        || start.iter().chain(end).any(|&i| i >= s.tables[t].num_wires)
+                    {
                         return None;
                     }
-                    windows.push((t, c, size - shift));
+                    seen[t] = true;
+                    total = total.checked_add(n[t])?;
                 }
-                shifts.push(shift);
+                total.checked_next_power_of_two()?;
+                index_bits = index_bits.max(bits(total));
+                for v in &hw.virtual_reads {
+                    let mem = s.twist_memories.get(v.target_space as usize)?;
+                    let t = mem.accessor_table as usize;
+                    if !*seen.get(v.source_table as usize)?
+                        || v.word_offset >= mem.block_words
+                        || n[t] < total
+                    {
+                        return None;
+                    }
+                    index_bits = index_bits.max(bits(n[t])).max(bits(k));
+                    // Osaka uses one descriptor per lane, all sharing a
+                    // block index. Otherwise the port indexes a window of
+                    // cells at base + offset (Hotwire Eq. 7).
+                    let lanes: Vec<_> = s
+                        .twist_memories
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, other)| {
+                            other.accessor_table == mem.accessor_table
+                                && other.log_cells == mem.log_cells
+                                && other.addr_chunks == mem.addr_chunks
+                                && other.block_words == mem.block_words
+                        })
+                        .map(|(i, _)| i)
+                        .collect();
+                    let offset = v.word_offset as usize;
+                    let shift = if lanes.len() == mem.block_words as usize
+                        && lanes[offset] == v.target_space as usize
+                    {
+                        0
+                    } else {
+                        offset
+                    };
+                    if shift > 0 {
+                        let c = *mem.addr_chunks.first()?;
+                        let size = 1usize << c.log_width;
+                        if shift >= size {
+                            return None;
+                        }
+                        windows.push((t, c, size - shift));
+                    }
+                    shifts.push(shift);
+                }
             }
+        }
+        if memory_used.contains(&false) || rom_used.iter().any(|cols| cols.contains(&false)) {
+            return None;
         }
         Some(Self {
             n,
@@ -336,7 +359,6 @@ pub fn check_fold(
     alpha: &[Row],
     z: &[Row],
     g: &[u32],
-    mut out: impl FnMut() -> Option<i128>,
 ) -> Option<()> {
     let mut public = 0;
     let mut sums = [0i128; TAU];
@@ -377,23 +399,6 @@ pub fn check_fold(
                     let b = c.base_wire as usize;
                     if (b + limit..b + (1 << c.log_width)).map(at).sum::<i64>() != 0 {
                         return None;
-                    }
-                }
-                for r in s
-                    .shout_roms
-                    .iter()
-                    .filter(|r| r.reader_table as usize == t && r.addr_chunks.len() < 2)
-                {
-                    for col in &r.value_cols {
-                        let b = r.addr_chunks.first().map_or(1, |c| c.base_wire as usize);
-                        let expected = col
-                            .iter()
-                            .enumerate()
-                            .map(|(i, &x)| i128::from(x) * i128::from(at(b + i)))
-                            .sum::<i128>();
-                        if out()? != expected {
-                            return None;
-                        }
                     }
                 }
                 for gate in spec.constraints.iter().filter(|g| g.is_linear()) {

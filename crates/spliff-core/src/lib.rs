@@ -19,7 +19,7 @@ pub use field::{
     B4_P1, B4_P2, E4, P60, PM60_D, PM60_RANK, PM60_SLOTS, ZETA16,
 };
 pub use srel::{
-    BitSliceOp, ContinuationSpec, HotwireLinkSpec, OneHotChunkSpec, PrivacyMode, ShoutRomSpec,
+    BitSliceOp, HotwireLinkSpec, OneHotChunkSpec, PrivacyMode, ShoutRomSpec,
     SrelBundle, TableSpec, TwistMemSpec, VirtualOperandSpec, SREL_MAGIC,
 };
 pub use transcript::Transcript;

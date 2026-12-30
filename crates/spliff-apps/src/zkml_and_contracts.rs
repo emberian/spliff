@@ -9,8 +9,6 @@ use std::{
     sync::Mutex,
 };
 
-mod attention;
-pub use attention::{attention_gram, attention_with_query};
 mod contracts;
 mod dag;
 pub mod delegation;

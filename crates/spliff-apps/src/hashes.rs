@@ -456,7 +456,6 @@ fn relation(hash: Hash, fast: bool, public: bool) -> Result<TableSpec> {
 
 mod circuit;
 mod compact;
-pub(crate) use circuit::round as keccak_round;
 pub(crate) use compact::{blake3_keyed_block, keccak, xof_block};
 
 #[cfg(test)]

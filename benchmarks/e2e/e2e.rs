@@ -144,7 +144,7 @@ fn main() -> Result<()> {
         .map(|s| Fleet::open(s))
         .collect::<std::result::Result<Vec<_>, _>>()?;
     let profile = match name {
-        "compact" | "attention-gram" | "shielded" | "delegation" | "fibonacci" => CompactZk,
+        "compact" | "shielded" | "delegation" | "fibonacci" => CompactZk,
         "stat72" => StatisticalLhlZk72,
         _ => ZeroAbortZk,
     };
@@ -159,7 +159,6 @@ fn main() -> Result<()> {
         }
         _ => {
             w = match name {
-                "attention-gram" => apps::attention_gram(n)?,
                 "shielded" => apps::contract("shielded-transfer", n)?,
                 "delegation" => apps::threshold_delegation(n, apps::Threshold::new(16, 24)?)?,
                 "fibonacci" | "rv_sha256" | "mul_chain50" => {

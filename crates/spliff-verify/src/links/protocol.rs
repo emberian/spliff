@@ -285,53 +285,57 @@ fn index(
     rows: &mut Vec<Term>,
     mems: &mut [Vec<(Read, F)>],
     outputs: &mut [Vec<F>],
+    operands: &mut Vec<F>,
 ) -> Option<F> {
     let zeta = point(tr, b"cycle", l.index_bits);
     let mut expected = lt_prefix_e4(l.total, &zeta);
     let mut terms = vec![];
     if let Some(hw) = &s.hotwire {
-        let gamma = point(tr, b"state", hw.regions[0].2.len());
-        for (id, addr, start, end) in &hw.regions {
-            let t = *id as usize;
-            terms.push(Index {
-                t,
-                addr,
-                weight: Factor::W(vec![(1, F::ONE)]),
-                target: Target::Coverage,
-                coeff: F::ONE,
-            });
-            if !gamma.is_empty() {
-                for (w, target) in [(start, Target::Start), (end, Target::End)] {
-                    let weight = Factor::W(
-                        w.iter()
-                            .zip(&gamma)
-                            .map(|(&i, &c)| (i as usize, c))
-                            .collect(),
-                    );
-                    terms.push(Index {
-                        t,
-                        addr,
-                        weight,
-                        target,
-                        coeff: F::ONE,
-                    });
+        if let Some(first) = hw.regions.first() {
+            let gamma = point(tr, b"state", first.2.len());
+            for (id, addr, start, end) in &hw.regions {
+                let t = *id as usize;
+                terms.push(Index {
+                    t,
+                    addr,
+                    weight: Factor::W(vec![(1, F::ONE)]),
+                    target: Target::Coverage,
+                    coeff: F::ONE,
+                });
+                if !gamma.is_empty() {
+                    for (w, target) in [(start, Target::Start), (end, Target::End)] {
+                        let weight = Factor::W(
+                            w.iter()
+                                .zip(&gamma)
+                                .map(|(&i, &c)| (i as usize, c))
+                                .collect(),
+                        );
+                        terms.push(Index {
+                            t,
+                            addr,
+                            weight,
+                            target,
+                            coeff: F::ONE,
+                        });
+                    }
                 }
             }
-        }
-        for (i, v) in hw.virtual_reads.iter().enumerate() {
-            let t = v.source_table as usize;
-            let addr = &hw.regions.iter().find(|r| r.0 == v.source_table)?.1;
-            let pt = &tau[..row_log(l, t)];
-            let read = send(io, tr, Query::Virtual(i, pt))?;
-            let coeff = tr.draw_e4(b"operand");
-            expected = expected.add(coeff.mul(read));
-            terms.push(Index {
-                t,
-                addr,
-                weight: Factor::Eq(pt.to_vec()),
-                target: Target::Memory(v.target_space as usize, l.shifts[i]),
-                coeff,
-            });
+            for (i, v) in hw.virtual_reads.iter().enumerate() {
+                let t = v.source_table as usize;
+                let addr = &hw.regions.iter().find(|r| r.0 == v.source_table)?.1;
+                let pt = &tau[..row_log(l, t)];
+                let read = send(io, tr, Query::Virtual(i, pt))?;
+                operands.push(read);
+                let coeff = tr.draw_e4(b"operand");
+                expected = expected.add(coeff.mul(read));
+                terms.push(Index {
+                    t,
+                    addr,
+                    weight: Factor::Eq(pt.to_vec()),
+                    target: Target::Memory(v.target_space as usize, l.shifts[i]),
+                    coeff,
+                });
+            }
         }
     }
     for (i, rom) in s
@@ -537,6 +541,7 @@ fn bindings(
     tau: &[F],
     roms: &[Vec<F>],
     memories: &[F],
+    operands: &[F],
     rows: &mut Vec<Term>,
 ) -> Option<F> {
     use alloc::collections::BTreeMap;
@@ -624,6 +629,13 @@ fn bindings(
                 );
                 continue;
             }
+            WireLink::Virtual { read_index, dst: Port(t, 0, w), bits } => {
+                let coin = tr.draw_e4(b"operand-tie");
+                expected = expected.add(coin.mul(*operands.get(read_index as usize)?));
+                limb(grouped.entry((t as usize, None)).or_default(), w, bits.into(), coin);
+                continue;
+            }
+            WireLink::Virtual { .. } => return None,
         };
         for off in (0..bits).step_by(32) {
             let n = (bits - off).min(32);
@@ -728,9 +740,12 @@ pub fn links(
     let mut memories: Vec<Vec<(Read, F)>> = (0..s.twist_memories.len()).map(|_| vec![]).collect();
     let mut roms = vec![vec![]; s.shout_roms.len()];
     let mut reads = vec![];
-    let claim = index(s, l, &tau, tr, io, &mut rows, &mut memories, &mut roms)?;
+    let mut operands = vec![];
+    let claim = index(
+        s, l, &tau, tr, io, &mut rows, &mut memories, &mut roms, &mut operands,
+    )?;
     let claim = claim.add(twist(s, l, &tau, tr, io, &mut rows, memories, &mut reads)?);
-    let claim = claim.add(bindings(s, l, tr, &tau, &roms, &reads, &mut rows)?);
+    let claim = claim.add(bindings(s, l, tr, &tau, &roms, &reads, &operands, &mut rows)?);
     let degree = rows.iter().map(|row| row.factors.len()).max()?;
     let (r, c) = reduce(io, tr, Work::Rows(&rows), claim, l.row_bits, degree)?;
     let mut sum = F::ZERO;

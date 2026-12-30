@@ -1,3 +1,4 @@
+use spliff_core::srel::{Port, WireLink};
 use spliff_core::{
     BitSliceOp, HotwireLinkSpec, OneHotChunkSpec as Chunk, PrivacyMode, ShoutRomSpec, SrelBundle,
     TableSpec, TwistMemSpec, VirtualOperandSpec,
@@ -79,6 +80,18 @@ impl TableInputStream for Rows {
             if j % 3 != 0 {
                 set(14)
             }
+            // The RAM increments addresses 1 and 2 once per three
+            // cycles. Virtual reads use the next address, before writing.
+            let xor = (j & 3) ^ ((j >> 2) & 3);
+            let old = if j % 3 == 0 { 0 } else { j / 3 };
+            let next = if j % 3 == 2 { 0 } else { j / 3 };
+            for (base, value) in [(15, xor), (17, old), (19, next)] {
+                for bit in 0..2 {
+                    if value >> bit & 1 != 0 {
+                        set(base + bit);
+                    }
+                }
+            }
             if self.corrupt && i == 0 {
                 set((j + 1) % 4)
             }
@@ -94,12 +107,12 @@ fn chunk(base_wire: u32) -> Chunk {
 fn table() -> TableSpec {
     TableSpec {
         name: "events".into(),
-        num_wires: 17,
-        num_hints: 15,
+        num_wires: 23,
+        num_hints: 21,
         public_ties: 0,
         onehot_chunks: vec![],
         constraints: vec![],
-        forward_schedule: (0..15)
+        forward_schedule: (0..21)
             .map(|i| BitSliceOp::Hint {
                 dst: 2 + i,
                 hint_idx: i,
@@ -126,14 +139,22 @@ fn bundle() -> SrelBundle {
             block_words: 2,
             accessor_table: 2,
             addr_chunks: vec![chunk(10)],
-            delta_wires: vec![(16, -3)],
+            delta_wires: vec![(16, 1)],
         }],
         hotwire: Some(HotwireLinkSpec {
             regions: vec![
                 (0, ptr.clone(), vec![14], vec![15]),
                 (1, ptr, vec![14], vec![15]),
             ],
-            bindings: Default::default(),
+            bindings: vec![
+                WireLink::Memory(0, 19, 2),
+                WireLink::Virtual {
+                    read_index: 0,
+                    dst: Port(1, 0, 21),
+                    bits: 2,
+                },
+                WireLink::Rom(0, 0, 17, 2),
+            ],
             virtual_reads: vec![VirtualOperandSpec {
                 source_table: 1,
                 target_space: 0,
@@ -146,8 +167,7 @@ fn bundle() -> SrelBundle {
 #[test]
 fn direct_links_share_physical_offsets_and_statement_counts() {
     let mut s = bundle();
-    // A unary ROM in table 1 exercises the direct transpose alongside
-    // the non-linear opening over all three unequal table heights.
+    // These unary columns add no messages alongside the nonlinear reads.
     s.shout_roms.push(ShoutRomSpec {
         name: "digit".into(),
         reader_table: 1,
@@ -181,12 +201,12 @@ fn direct_links_share_physical_offsets_and_statement_counts() {
     assert_eq!(parsed.columns, 1);
     let compile = |stmt: &[u8]| spliff_verify::relation::compile_packed(&s, &parsed.tables, stmt);
     let (sys, layout) = compile(&stmt).unwrap();
-    assert_eq!(sys.coords, 22 * 17);
-    assert_eq!(layout.unwrap().offsets, [0, 5 * 17, 11 * 17]);
+    assert_eq!(sys.coords, 22 * 23);
+    assert_eq!(layout.unwrap().offsets, [0, 5 * 23, 11 * 23]);
     let vk = VerifierKey::from_srel(s.clone());
     assert!(vk.verify(&stmt, &proof));
 
-    // Two unary outputs, 66 nonlinear messages and one direct partial.
+    // 68 nonlinear messages and one direct partial.
     // The last pair has one E4 value followed by three zero pads.
     let mut bad = parsed.clone();
     let (first, second) = &mut bad.sumcheck_rounds[17];
@@ -201,7 +221,6 @@ fn direct_links_share_physical_offsets_and_statement_counts() {
 
 #[test]
 fn mixed_fixed_bindings_and_rom_consumer() {
-    use spliff_core::srel::{Port, WireLink};
     let mut s = bundle();
     // Wire 14 is the low address bit in all three tables.
     s.shout_roms[0].value_cols[0] = (0..16).map(|i| i & 1).collect();
@@ -214,7 +233,7 @@ fn mixed_fixed_bindings_and_rom_consumer() {
     let inputs: [&dyn TableInputStream; 3] = [&a, &b, &ram];
     for count in [1023, 1024] {
         let bindings = &mut s.hotwire.as_mut().unwrap().bindings;
-        bindings.clear();
+        bindings.truncate(2);
         for i in 0..count {
             if i == 511 {
                 bindings.push(WireLink::Rom(0, 0, 14, 1));
@@ -275,8 +294,8 @@ fn adjacent_regions_offsets_and_corruptions() {
     let projection = 3 * E4_BYTES * l.m.next_power_of_two().ilog2() as usize;
     let z = proof.len() - projection - 2 * TAU * l.m;
     // Index (15), address and time (21), row grid and terminal forms
-    // (16 + 14), followed by one E4 partial for each column.
-    assert_eq!(z - sc, (15 + 21 + 16 + 14 + l.k) * E4_BYTES);
+    // (16 + 16), followed by one E4 partial for each column.
+    assert_eq!(z - sc, (15 + 21 + 16 + 16 + l.k) * E4_BYTES);
     let mut noncanonical = proof.clone();
     noncanonical[sc + 24..sc + 32].copy_from_slice(&spliff_core::P60.to_le_bytes());
     assert!(!verify_explicit(&vk, stmt, &noncanonical));
@@ -329,10 +348,83 @@ fn adjacent_regions_offsets_and_corruptions() {
     let mut broken = s.clone();
     broken.hotwire.as_mut().unwrap().regions[1].2 = vec![15];
     assert!(links::prove(&broken, stmt, &[&a, &b, &ram]).is_err());
+    // Exercise the same consumers in the packed folded prover and
+    // through the public verifier with a round-tripped verification key.
+    let profile = spliff_core::TerminalProfile::ZeroAbortZk;
+    let key = VerifierKey::from_srel(SrelBundle::decode(&s.encode()).unwrap());
+    let folded =
+        spliff_prover::folded::prove_folded_standalone(&key, stmt, &[&a, &b, &ram], profile)
+            .unwrap();
+    assert!(key.verify_with_profile(stmt, &folded, profile));
+    let mut parsed = spliff_core::SpliffProof::from_bytes(&folded).unwrap();
+    for summary in &mut parsed.tables {
+        summary.stage1_digest = [0; 32];
+    }
+    assert!(!key.verify(stmt, &parsed.to_bytes()));
+
+    // A valid destination with the wrong contents must fail the equation.
+    broken = s.clone();
+    broken.hotwire.as_mut().unwrap().bindings[1] = WireLink::Virtual {
+        read_index: 0,
+        dst: Port(1, 0, 19),
+        bits: 2,
+    };
+    assert!(Layout::new(&broken, vec![5, 6, 11], stmt).is_some());
+    assert!(links::prove(&broken, stmt, &[&a, &b, &ram]).is_err());
     broken = s;
     broken.hotwire.as_mut().unwrap().virtual_reads[0].word_offset = 2;
     assert!(links::prove(&broken, stmt, &[&a, &b, &ram]).is_err());
 }
+#[test]
+fn read_consumers_are_required_in_both_layouts() {
+    use spliff_core::TableFoldSummary;
+    let tables: Vec<_> = [5, 6, 11]
+        .into_iter()
+        .enumerate()
+        .map(|(i, active_rows)| TableFoldSummary {
+            table_idx: i as u16,
+            active_rows,
+            num_panels: 1,
+            pack_rows: 1,
+            stage1_digest: [0; 32],
+        })
+        .collect();
+    let reject = |s: &SrelBundle| {
+        assert!(Layout::for_folded(s, vec![5, 6, 11], &[], false).is_none());
+        assert!(spliff_verify::small_links::layout(s, &tables, &[]).is_none());
+    };
+    for i in 0..3 {
+        let mut s = bundle();
+        s.hotwire.as_mut().unwrap().bindings.remove(i);
+        reject(&s);
+    }
+    let mut s = bundle();
+    s.shout_roms[0].value_cols.push(vec![0; 16]);
+    reject(&s);
+    s.hotwire = None;
+    reject(&s);
+    for value in [-1, 4, spliff_core::P60 as i64 + 1] {
+        let mut s = bundle();
+        s.shout_roms[0].value_cols[0][15] = value;
+        reject(&s);
+    }
+    for (read_index, dst, bits) in [
+        (1, Port(1, 0, 21), 2),
+        (0, Port(0, 0, 21), 2),
+        (0, Port(1, 1, 21), 2),
+        (0, Port(1, 0, 22), 2),
+        (0, Port(1, 0, 21), 0),
+    ] {
+        let mut s = bundle();
+        s.hotwire.as_mut().unwrap().bindings[1] = WireLink::Virtual {
+            read_index,
+            dst,
+            bits,
+        };
+        reject(&s);
+    }
+}
+
 #[test]
 fn unary_rom_has_no_sumcheck_payload() {
     let mut s = bundle();
@@ -355,10 +447,7 @@ fn unary_rom_has_no_sumcheck_payload() {
     assert!(proof.starts_with(MAGIC));
     assert_eq!(
         proof.len(),
-        80 + 4 * l.k * (spliff_core::b4::IMAGE + 256)
-            + 2 * l.k * (l.k + 1)
-            + 2 * TAU * l.m
-            + 16 * TAU * 257usize.div_ceil(l.k)
+        80 + 4 * l.k * (spliff_core::b4::IMAGE + 256) + 2 * l.k * (l.k + 1) + 2 * TAU * l.m
     );
     assert!(verify_explicit(&vk, &[], &proof));
     *proof.last_mut().unwrap() ^= 1;
@@ -444,6 +533,18 @@ fn byte_ports_and_real_two_byte_rom() {
     let rows = ByteRows { bad: false };
     for pair in [false, true] {
         if pair {
+            // Complementary bytes have XOR 255. Bind all eight output bits.
+            s.hotwire = Some(HotwireLinkSpec {
+                regions: vec![],
+                virtual_reads: vec![],
+                bindings: vec![WireLink::Rom(1, 0, 516, 8)],
+            });
+            s.tables[0].num_wires += 8;
+            for dst in 516..524 {
+                s.tables[0]
+                    .forward_schedule
+                    .push(BitSliceOp::Not { dst, a: 0 });
+            }
             s.shout_roms.push(ShoutRomSpec {
                 name: "byte_pair".into(),
                 reader_table: 0,
@@ -458,13 +559,9 @@ fn byte_ports_and_real_two_byte_rom() {
         assert!(verify_explicit(&vk, &statement, &proof));
         if !pair {
             let l = Layout::new(&s, vec![257], &statement).unwrap();
-            let tail = 16 * TAU * 257usize.div_ceil(l.k);
             assert_eq!(
                 proof.len(),
-                80 + 4 * l.k * (spliff_core::b4::IMAGE + 256)
-                    + 2 * l.k * (l.k + 1)
-                    + 2 * TAU * l.m
-                    + tail
+                80 + 4 * l.k * (spliff_core::b4::IMAGE + 256) + 2 * l.k * (l.k + 1) + 2 * TAU * l.m
             );
         }
     }
@@ -500,7 +597,7 @@ fn engine_shared_fold_matches_reference() {
     let fold = links::stage1(&cpu, &s, b"public", &streams, mode).unwrap();
     let k = fold.alpha.len();
     assert_eq!(k, 16);
-    assert_eq!(fold.z.len(), 3 * 17);
+    assert_eq!(fold.z.len(), 3 * 23);
     assert_eq!(fold.y.len(), 256 * k);
     assert_eq!(fold.gram.len(), k * (k + 1) / 2);
     let mut at = 72 + 8 * 3;

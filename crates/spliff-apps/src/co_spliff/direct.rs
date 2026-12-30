@@ -357,7 +357,6 @@ pub fn prove_rep3(vk: &VerifierKey, statement: &[u8], hints: Three<HintShare>) -
     let mut proof = SpliffProof {
         vk_digest: vk.vk_digest,
         statement_digest: *blake3::hash(statement).as_bytes(),
-        continuation: None,
         profile: PROFILE,
         columns: 1,
         tables,

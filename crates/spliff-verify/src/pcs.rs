@@ -8,7 +8,7 @@ use crate::tensor_bin1::eq_e4;
 use alloc::{vec, vec::Vec};
 use spliff_core::{field::*, Ring60, Transcript, E4};
 
-/// Inner commitment rank (`12` `R_60` rings -> `155b+ PQ` MSIS for digits, `138b+ PQ` with 32-bit `Power2Round`).
+/// Number of ring equations in an inner commitment.
 pub const PCS_RANK: usize = 12;
 /// Balanced base-`2^15` digits per `R_60` coefficient (`4 * 15 = 60` bits).
 pub const PCS_DIGITS: usize = 4;
@@ -1074,10 +1074,6 @@ pub fn aligned_tree_levels(mut len: usize) -> Vec<(usize, usize, usize, usize)> 
 }
 
 impl AlignedLayerLayout {
-    pub fn new(s_in: usize) -> Self {
-        Self::for_schedule(s_in, true)
-    }
-
     /// Project the combined witness back onto the original T image.
     /// The adjoint is the same projection on the linear weights.
     pub fn clear_root_lane<T: Copy>(&self, plane_weights: &mut [T], zero: T) {
@@ -1088,7 +1084,7 @@ impl AlignedLayerLayout {
         }
     }
 
-    fn for_schedule(s_in: usize, compact: bool) -> Self {
+    pub fn new(s_in: usize) -> Self {
         assert!(s_in > PCS_LEAF_MAX);
         let r_blk = block_width_for_tree(s_in);
         let m = s_in.div_ceil(r_blk);
@@ -1097,7 +1093,7 @@ impl AlignedLayerLayout {
         // T plane. Its 48 positions fit both sets of low digits. Keeping
         // Z committed gives 512 + 384 + 128 = 1024 rings, skipping the
         // old 1080 -> 920 layer and its five explicit Z polynomials.
-        let reuse = compact && (1025..=2048).contains(&s_in) && m < m_pad;
+        let reuse = (1025..=2048).contains(&s_in) && m < m_pad;
         let explicit_z = s_in <= 1536 && !reuse;
         let w_digits = if s_in <= 1024 {
             1
@@ -1236,12 +1232,6 @@ mod layout_tests {
             }
             n = if n <= 16384 { n + 1 } else { l.m * l.r_blk + 1 };
         }
-        let previous = AlignedLayerLayout::for_schedule(1592, false);
-        assert_eq!(previous.total_rings, 1080);
-        assert_eq!(
-            AlignedLayerLayout::for_schedule(1080, false).total_rings,
-            920
-        );
         assert_eq!(AlignedLayerLayout::new(1024).total_rings, 472);
     }
 }
@@ -1427,11 +1417,13 @@ pub fn short_claim(
     Some((coins, root, next, e4_dot(&eq, &folded)))
 }
 
-/// The first two schedules open a geometric leaf. The standalone v3
-/// schedule terminates at a vector of independently committed columns.
+/// Bound the recursive witness before rounding up and allocating
+/// equality tables, including calls through the standalone PCS API.
+pub(crate) const MAX_LAYER_RINGS: usize = 1 << 30;
+
+/// Terminal shapes used by the canonical folded protocol.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum LayerSchedule {
-    Original,
     Compact,
     Short,
 }
@@ -1478,10 +1470,12 @@ pub fn verify_layers_for_schedule(
     mut val_cur: E4,
     schedule: LayerSchedule,
 ) -> Option<(usize, [Ring60; PCS_RANK], Vec<E4>, E4)> {
-    let compact = schedule != LayerSchedule::Original;
+    if s_cur == 0 || s_cur > MAX_LAYER_RINGS {
+        return None;
+    }
     let short_leaf = schedule == LayerSchedule::Short && s_cur > SHORT_MAX;
     while s_cur > PCS_LEAF_MAX {
-        let lay = AlignedLayerLayout::for_schedule(s_cur, compact);
+        let lay = AlignedLayerLayout::new(s_cur);
         let log_r = lay.r_blk.ilog2() as usize;
         let log_m = lay.m_pad.ilog2() as usize;
         if r_cur.len() != 6 + log_r + log_m {

@@ -18,7 +18,6 @@ pub mod solana_slot;
 pub mod unsloth_gguf;
 pub mod zkml_and_contracts;
 
-pub use osaka_evm::block as osaka_block;
 pub use pq_pickles::payment_accumulator;
 pub use zkml_and_contracts::{contract, qwen};
 
@@ -33,6 +32,8 @@ pub struct Witness {
 }
 
 impl Witness {
+    /// The trailer payload is application context. The statement digest
+    /// authenticates these bytes, but only public row wires carry equations.
     fn new(name: &str, public: &[u8]) -> Self {
         let mut statement = b"SPLIFF-APP\x01".to_vec();
         statement.extend_from_slice(&(name.len() as u32).to_le_bytes());

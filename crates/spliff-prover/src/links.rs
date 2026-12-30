@@ -254,10 +254,12 @@ impl Channel for Sender<'_> {
                 .fold(F::ZERO, |a, (&x, y)| a.add(x.scale(y))),
             Query::Virtual(i, pt) => {
                 let hw = m.s.hotwire.as_ref()?;
-                let v = &hw.virtual_reads[i];
+                // The shared protocol reuses this evaluation for the source
+                // limb equality, with the same row point and no second claim.
+                let v = hw.virtual_reads.get(i)?;
                 let t = v.source_table as usize;
                 let ptr = &hw.regions.iter().find(|r| r.0 == v.source_table)?.1;
-                let values = m.memory(v.target_space as usize, m.l.shifts[i])?;
+                let values = m.memory(v.target_space as usize, *m.l.shifts.get(i)?)?;
                 let mut sum = F::ZERO;
                 for (u, y) in eq_table(pt).into_iter().take(m.l.n[t]).enumerate() {
                     sum = sum.add(y.scale(*values.get(m.address(t, u, ptr)? as usize)?));

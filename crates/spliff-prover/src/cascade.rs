@@ -217,7 +217,6 @@ pub fn prove_folded_with_profile(
     let mut p = SpliffProof {
         vk_digest: vk.vk_digest,
         statement_digest: binding.statement_digest,
-        continuation: None,
         columns: 0,
         profile,
         tables: binding.tables.clone(),

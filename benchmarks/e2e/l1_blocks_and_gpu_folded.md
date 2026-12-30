@@ -33,15 +33,15 @@ the elapsed time on the latter.
 The Solana capture includes the successor shreds for the certificate
 targeting 482658242. Its six tables cover quorum and hash computations
 including the lattice updates. Signature arithmetic and full sBPF replay
-remain outside this relation. Osaka uses all 19 tables produced after
-REVM replay of block 26651203. Some execution, trie and pairing checks
-remain in the frontend. See [the application scope](../../crates/spliff-apps/README.md#osaka)
-before interpreting either result as a consensus check.
+remain outside this relation. The archived Osaka timings cover local table
+checks after native replay. Those receipts did not bind all read ports.
+The [Rust frontend](../../crates/spliff-apps/README.md#osaka) now offers
+native replay only.
 
 ## Reproduce
 
 Use a fresh process and output directory for each proof. Set
-`SOLCAP_DIR` and `ETHCAP_DIR` to the local capture roots. The SHA case
+`SOLCAP_DIR` to the local capture root. The SHA case
 uses the bundled weighted relation. For CUDA, build the PTX for sm_86
 as described in [the CUDA guide](../../crates/spliff-cuda/README.md).
 In an exported workspace with the capture-independent fixtures present,
@@ -64,7 +64,6 @@ run_folded() {
 }
 run_folded sha hashes sha256 --rows 65536
 run_folded sol solana 482658242 --input "$SOLCAP_DIR"
-run_folded eth osaka 26651203 --input "$ETHCAP_DIR"
 ```
 
 The Windows runs used the same cross-built x86_64-pc-windows-gnu

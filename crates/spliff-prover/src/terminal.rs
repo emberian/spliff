@@ -647,7 +647,6 @@ mod tests {
                 columns: 1,
                 vk_digest: [3; 32],
                 statement_digest: [1; 32],
-                continuation: None,
                 tables: vec![],
                 root_commitment,
                 sumcheck_rounds: vec![],

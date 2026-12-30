@@ -9,7 +9,7 @@ use spliff_verify::links::fold::TAU;
 
 const CASES: [&str; 6] = [
     "shielded",
-    "attention-gram",
+    "simon128",
     "gram128",
     "gram1024",
     "blake3",
@@ -194,14 +194,14 @@ fn run_relation(w: &Witness, vk: Option<&VerifierKey>) -> Result<Sample> {
 fn measure(name: &str, csv: bool, files: Files) -> Result<()> {
     let witness = match name {
         "shielded" => Some(zkml_and_contracts::contract("shielded-transfer", 1)?),
-        "attention-gram" => Some(zkml_and_contracts::attention_gram(64)?),
+        "simon128" => Some(spliff_apps::co_spliff::simon128()?),
         "blake3" | "sha256" => Some(hashes::batch(hashes::Hash::parse(name)?, 1, false)?),
         "gram128" | "gram1024" => None,
         _ => return Err(HELP.into()),
     };
     let vk = witness
         .as_ref()
-        .filter(|_| matches!(name, "shielded" | "attention-gram"))
+        .filter(|_| matches!(name, "shielded" | "simon128"))
         .map(|w| VerifierKey::from_srel(w.srel.clone()));
     let sample = || match &witness {
         Some(w) => run_relation(w, vk.as_ref()),
@@ -304,9 +304,9 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
         match flag.as_str() {
             "--csv" => csv = true,
             "--out" | "--statement" | "--srel"
-                if !matches!(case.as_str(), "shielded" | "attention-gram") =>
+                if !matches!(case.as_str(), "shielded" | "simon128") =>
             {
-                return Err("receipt export requires shielded or attention-gram".into())
+                return Err("receipt export requires shielded or simon128".into())
             }
             "--out" => files.out = Some(path()?),
             "--srel" => files.srel = Some(path()?),

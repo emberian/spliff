@@ -1,5 +1,5 @@
 use super::*;
-use crate::{hashes, zkml_and_contracts};
+use crate::hashes;
 use spliff_core::wire::TIES;
 use spliff_core::{BitSliceOp::*, SpliffProof, TerminalProfile};
 use spliff_verify::{
@@ -45,10 +45,6 @@ fn rep3_produces_valid_standard_splf60_receipt_and_rejects_25_tampers() -> Resul
         (2 * p.profile.rank() + 2 * TIES + width) * 512 + 192 * r + 128
     );
     assert_eq!(t.proof.wan_bytes_per_party(), 2 * t.proof.bytes_per_party);
-    let w = zkml_and_contracts::attention_with_query(64, 0xaafe)?;
-    let vk = VerifierKey::from_srel(w.srel.clone());
-    let q = prove_rep3(&vk, &w.statement, share_hints(&w)?)?;
-    assert!(vk.verify(&w.statement, &q.proof));
     Ok(())
 }
 
@@ -154,14 +150,17 @@ fn rep3_product_accepts_only_satisfying_private_input() -> Result<()> {
 
 #[test]
 fn rep3_matches_complete_hash_schedules() -> Result<()> {
-    for hash in [hashes::Hash::Sha256, hashes::Hash::Blake3] {
-        let w = hashes::batch(hash, 1, false)?;
+    for w in [
+        hashes::batch(hashes::Hash::Sha256, 1, false)?,
+        hashes::batch(hashes::Hash::Blake3, 1, false)?,
+        simon128()?,
+    ] {
         let t = &w.srel.tables[0];
         let (shares, traffic) = trace_rep3(t, &w.statement, share_hints(&w)?)?;
         assert!(traffic.gates.rounds > 1);
         for (j, v) in crate::tests::check_row(&w, 0, 0).into_iter().enumerate() {
             let byte = shares.iter().fold(0, |acc, s| acc ^ s[0][j / 8]);
-            assert_eq!((byte >> (j % 8)) & 1, u8::from(v), "{hash:?} wire {j}");
+            assert_eq!((byte >> (j % 8)) & 1, u8::from(v), "{} wire {j}", t.name);
         }
         let vk = VerifierKey::from_srel(w.srel.clone());
         assert!(prove_rep3(&vk, &w.statement, share_hints(&w)?).is_err());

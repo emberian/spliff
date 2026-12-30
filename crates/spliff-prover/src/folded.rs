@@ -1818,12 +1818,7 @@ pub(crate) fn prove_with_width(
             None,
         )
     };
-    let fl = if use_b4 {
-        FoldedLayout::for_schedule(s, &l, true, b4.as_ref())
-    } else {
-        FoldedLayout::new(s, &l)
-    }
-    .ok_or(ProveError::Layout)?;
+    let fl = FoldedLayout::for_schedule(s, &l, b4.as_ref()).ok_or(ProveError::Layout)?;
     let z_digits = if use_b4 { 1 } else { 2 };
 
     let timing = std::env::var_os("SPLIFF_FOLDED_TIMINGS").is_some();
@@ -3169,7 +3164,6 @@ pub(crate) fn prove_with_width(
     let mut proof = SpliffProof {
         vk_digest: vk.vk_digest,
         statement_digest,
-        continuation: None,
         columns,
         profile,
         tables,

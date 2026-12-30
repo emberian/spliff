@@ -13,6 +13,13 @@ use crate::{Result, Witness};
 use spliff_core::{field::*, TableSpec};
 use std::array;
 
+/// A full 68-round SIMON128/128 permutation with a public output.
+/// The CLI evaluates its shared trace and returns it privately to the
+/// input owner for the wide, single-row PCS proof.
+pub fn simon128() -> Result<Witness> {
+    crate::hashes::batch(crate::hashes::Hash::Simon128, 1, false)
+}
+
 mod direct;
 mod gram;
 mod trace;

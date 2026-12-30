@@ -331,7 +331,6 @@ pub fn try_prove_relation_with_profile(
     let mut proof = SpliffProof {
         vk_digest: vk.vk_digest,
         statement_digest,
-        continuation: None,
         columns: 1,
         profile,
         tables,
