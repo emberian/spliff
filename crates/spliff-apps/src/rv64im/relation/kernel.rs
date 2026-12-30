@@ -223,12 +223,18 @@ fn memory_result(
     extend(part, width, f < 4)
 }
 
-pub(super) fn circuit(layout: Layout, tag: u32, offset: u8) -> TableSpec {
+pub(super) fn circuit(
+    layout: Layout,
+    tag: u32,
+    offset: u8,
+    id: u16,
+    bindings: &mut Vec<WireLink>,
+) -> TableSpec {
     let op = tag & 127;
     let f = tag >> 7 & 7;
     let word = matches!(op, 0x1b | 0x3b);
     let extra = if tag & 2048 != 0 {
-        256 + 64 * u32::from(f >= 4)
+        multiply::hints(f)
     } else if matches!(op, 3 | 0x23) {
         192 + u32::from(layout.time)
     } else if is_byte(tag) {
@@ -287,7 +293,15 @@ pub(super) fn circuit(layout: Layout, tag: u32, offset: u8) -> TableSpec {
             );
             memory_result(&mut t, base, x, y, imm, tag, offset)
         }
-        _ if tag & 2048 != 0 => multiply::result(&mut t, x, y, f, word, base),
+        _ if tag & 2048 != 0 => {
+            let operands = if f < 4 {
+                [x[0], y[0]]
+            } else {
+                [base, base + 64]
+            };
+            multiply::constrain(&mut t, base + multiply::prefix(f), operands, id, bindings);
+            multiply::result(&mut t, x, y, f, word, base)
+        }
         _ if is_byte(tag) => byte_result(&mut t, layout, base, tag, x, rhs),
         _ if f == 0 && tag & 1024 != 0 => sub(&mut t, x, rhs).0,
         _ if f == 0 => add(&mut t, x, rhs, 0).0,
@@ -319,10 +333,9 @@ pub(super) fn install(
     rows: Vec<(u32, usize)>,
     ram: Option<memory::Ram>,
     bytes: Option<u16>,
-    products: Option<u16>,
 ) {
     let id = w.srel.tables.len() as u16;
-    let t = circuit(layout, tag, offset);
+    let t = circuit(layout, tag, offset, id, links(w));
     let base = 2 + layout.size();
     let digit = layout.time.div_ceil(8) as usize;
     let is_mem = matches!(tag & 127, 3 | 0x23);
@@ -340,18 +353,6 @@ pub(super) fn install(
                 here(base),
                 Port(r.id, r.first + aux as u32, r.old),
                 192 + u16::from(layout.time),
-            ));
-        } else if tag & 2048 != 0 {
-            let product = |wire| Port(products.unwrap(), aux as u32, wire);
-            l.push(WireLink::Copy(
-                here(base),
-                product(2),
-                multiply::PRODUCT_BITS as u16,
-            ));
-            l.push(WireLink::Copy(
-                here(2 + layout.clock()),
-                product(multiply::CLOCK),
-                layout.time.into(),
             ));
         } else if is_byte(tag) {
             for j in 0..8 {
@@ -386,13 +387,9 @@ pub(super) fn install(
             }
             r.put(time.into(), layout.time.into());
         } else if tag & 2048 != 0 {
-            let product = tr.m[aux].1;
-            for v in product.words() {
-                r.put(v, 64);
-            }
-            if d.f >= 4 {
-                r.put(product.rem, 64);
-            }
+            let [x, y, ..] = tr.operands[idx];
+            let product = multiply::Product::new(x, y, d.f, d.op == 0x3b);
+            product.write(d.f, |value, bits| r.put(value, bits));
         } else if is_byte(tag) {
             let pair = tr.pairs[aux];
             for j in 0..8 {

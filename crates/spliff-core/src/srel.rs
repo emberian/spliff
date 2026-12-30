@@ -326,6 +326,16 @@ pub enum WireLink {
     Rom(u16, u16, u32, u8),
     /// (Twist index, first accessor wire, bits) before every increment.
     Memory(u16, u32, u8),
+    /// Exact unsigned product on every row. The output spans a_bits + b_bits
+    /// wires. Both the product and its encoding must fit below P60.
+    Product {
+        table: u16,
+        a: u32,
+        b: u32,
+        out: u32,
+        a_bits: u8,
+        b_bits: u8,
+    },
 }
 
 impl WireLink {
@@ -347,6 +357,22 @@ impl WireLink {
             Self::Memory(i, w, n @ 1..=32) => {
                 let mem = s.twist_memories.get(i as usize)?;
                 f(Port(mem.accessor_table, 0, w), n.into());
+            }
+            Self::Product {
+                table,
+                a,
+                b,
+                out,
+                a_bits,
+                b_bits,
+            } => {
+                let width = u32::from(a_bits) + u32::from(b_bits);
+                if a_bits == 0 || b_bits == 0 || width > 59 {
+                    return None;
+                }
+                f(Port(table, 0, a), a_bits.into());
+                f(Port(table, 0, b), b_bits.into());
+                f(Port(table, 0, out), width);
             }
             _ => return None,
         }
@@ -385,6 +411,21 @@ impl WireLink {
                 out.extend(w.to_le_bytes());
                 out.push(n);
             }
+            Self::Product {
+                table,
+                a,
+                b,
+                out: dst,
+                a_bits,
+                b_bits,
+            } => {
+                out.push(4);
+                out.extend(table.to_le_bytes());
+                out.extend(a.to_le_bytes());
+                out.extend(b.to_le_bytes());
+                out.extend(dst.to_le_bytes());
+                out.extend([a_bits, b_bits]);
+            }
         }
     }
     fn decode(r: &mut Reader<'_>) -> Option<Self> {
@@ -394,6 +435,14 @@ impl WireLink {
             1 => Self::Pin(port(r)?, r.u8()?, r.i64()? as u64),
             2 => Self::Rom(r.u16()?, r.u16()?, r.u32()?, r.u8()?),
             3 => Self::Memory(r.u16()?, r.u32()?, r.u8()?),
+            4 => Self::Product {
+                table: r.u16()?,
+                a: r.u32()?,
+                b: r.u32()?,
+                out: r.u32()?,
+                a_bits: r.u8()?,
+                b_bits: r.u8()?,
+            },
             _ => return None,
         })
     }
@@ -1316,6 +1365,14 @@ mod tests {
             WireLink::Pin(a, 64, u64::MAX),
             WireLink::Rom(0, 0, 5, 8),
             WireLink::Memory(0, 3, 32),
+            WireLink::Product {
+                table: 0,
+                a: 2,
+                b: 4,
+                out: 7,
+                a_bits: 2,
+                b_bits: 3
+            },
         ];
         let mut with_edges = wired.encode();
         assert_eq!(SrelBundle::decode(&with_edges), Some(wired));
@@ -1323,7 +1380,7 @@ mod tests {
         for len in encoded.len()..with_edges.len() {
             assert!(SrelBundle::decode(&with_edges[..len]).is_none());
         }
-        with_edges[first] = 4;
+        with_edges[first] = 5;
         assert!(SrelBundle::decode(&with_edges).is_none());
         // There is only one canonical encoding of an empty binding list.
         with_edges.truncate(first);

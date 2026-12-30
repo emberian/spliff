@@ -603,6 +603,41 @@ fn bindings(
         let (a, other, bits) = match link {
             WireLink::Copy(a, b, n) => (a, Some(b), u32::from(n)),
             WireLink::Pin(a, n, _) => (a, None, u32::from(n)),
+            WireLink::Product {
+                table,
+                a,
+                b,
+                out,
+                a_bits,
+                b_bits,
+            } => {
+                // The product lookup factors into two unsigned linear forms.
+                // Sum eq(tau,u) * (A(u) B(u) - P(u)) over Boolean rows u.
+                // Multiplying the two evaluations at tau would mix rows.
+                let t = usize::from(table);
+                let coin = tr.draw_slot8(b"product-tie");
+                let operand = |wire, bits: u8| {
+                    let mut form = Linear::new();
+                    limb(&mut form, wire, bits.into(), F::ONE);
+                    Factor::W(form)
+                };
+                rows.push(Term {
+                    t,
+                    coeff: coin,
+                    factors: vec![
+                        Factor::Eq(tau[..row_log(l, t)].to_vec()),
+                        operand(a, a_bits),
+                        operand(b, b_bits),
+                    ],
+                });
+                limb(
+                    grouped.entry((t, None)).or_default(),
+                    out,
+                    u32::from(a_bits) + u32::from(b_bits),
+                    F::ZERO.sub(coin),
+                );
+                continue;
+            }
             WireLink::Rom(i, j, w, n) => {
                 let v = roms.get(i as usize)?.get(j as usize)?;
                 let t = s.shout_roms[i as usize].reader_table;

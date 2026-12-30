@@ -117,7 +117,8 @@ and bind physical operands to Shout or Twist evaluations. In the
 [RV64IM rollup](../spliff-apps/guest/README.md), each Hotwire
 cycle represents a full compiled invocation. Public height pins align
 the order with the Twist accessors. The retirement benchmarks use
-separate RAM, byte and multiply rows that do not advance the clock.
+separate RAM and byte rows that do not advance the clock. Each M
+instruction checks its product on the instruction row itself.
 
 Twist is zero-initialized and ordered by accessor row. A query reads before
 the current increment. Each address round groups by the remaining high
@@ -168,6 +169,21 @@ by itself makes no claim about a later use. The link field interprets
 increments and lookups modulo PM60, so the frontend must bound values
 or split wider words into limbs. The sBPF frontend uses two 32-bit lanes
 and constrains the carry between them over the integers.
+
+`Product` (binding tag 4) checks an unsigned product on every row of
+one table. Its two inputs have positive widths m and n. The output
+has m+n bits, with m+n ≤ 59. Both sides are below the link prime,
+so their equality in PM60 implies exact integer equality. The Rust and
+Lean codecs store the table index (u16), three starting wires (u32)
+and the two input widths (u8), in that order.
+
+The multiplication table factors into the two unsigned input values.
+The row sumcheck batches a fresh multiple of
+`sum_u eq(tau,u) (A(u) B(u) - P(u))` for each binding. Here u ranges
+over Boolean row indices and padding contributes zero. The degree is
+at most three in each variable. Both inputs and the result enter the
+same final opening as the other links. This avoids materializing a
+public multiplication table or committing any address digits.
 
 ## Explicit verification cost and tests
 

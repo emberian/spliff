@@ -276,7 +276,6 @@ impl Layout {
         let mut groups = BTreeMap::<(u32, u8), Vec<(u32, usize)>>::new();
         let mut mem = 0;
         let mut pair = 0;
-        let mut mul = 0;
         for i in 0..n {
             let d = data.at(i);
             let tag = opcode(d);
@@ -285,9 +284,6 @@ impl Layout {
                 offset = (data.trace.operands[i][0].wrapping_add(d.imm) & 7) as u8;
                 mem += 1;
                 mem - 1
-            } else if tag & 2048 != 0 {
-                mul += 1;
-                mul - 1
             } else if kernel::is_byte(tag) {
                 pair += 1;
                 pair - 1
@@ -299,19 +295,9 @@ impl Layout {
                 .or_default()
                 .push((i as u32, aux));
         }
-        assert_eq!(
-            (mem, pair, mul),
-            (
-                data.trace.mem.len(),
-                data.trace.pairs.len(),
-                data.trace.m.len()
-            )
-        );
-        let products = multiply::install(w, self.time, data.clone());
+        assert_eq!((mem, pair), (data.trace.mem.len(), data.trace.pairs.len()));
         for ((tag, offset), rows) in groups {
-            kernel::install(
-                w, self, &data, base, tag, offset, rows, ram, bytes, products,
-            );
+            kernel::install(w, self, &data, base, tag, offset, rows, ram, bytes);
         }
 
         let id = w.srel.tables.len() as u16;

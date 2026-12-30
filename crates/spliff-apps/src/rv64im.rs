@@ -119,7 +119,6 @@ struct Trace {
     delta: Vec<u64>,
     mem: Vec<(u32, u64, u64, u64)>,
     operands: Vec<[u64; 4]>,
-    m: Vec<(u32, multiply::Product)>,
     pairs: Vec<(u32, u64, u64)>,
 }
 
@@ -242,7 +241,6 @@ fn interpret(
                 let rhs = if reg { y } else { imm };
                 let shift = rhs & if word { 31 } else { 63 };
                 if reg && high == 1 {
-                    t.m.push((cycle, multiply::Product::new(x, y, f, word)));
                     muldiv(x, y, f, word).0
                 } else {
                     if matches!(f, 1 | 4 | 5 | 6 | 7) {
@@ -601,7 +599,6 @@ mod tests {
                         trace.mem.len(),
                     ),
                     "byte_ops" => (0, 8 * trace.pairs.len()),
-                    "muldiv" => (0, trace.m.len()),
                     _ => continue,
                 };
                 assert!(w.streams()[id].total_rows() as usize >= first + rows);
@@ -616,7 +613,6 @@ mod tests {
                 for row in [0, 1, 31, rows / 2, rows - 1] {
                     match t.name.as_str() {
                         "ram" => assert_eq!(read(row), trace.mem[row].0),
-                        "muldiv" => assert_eq!(read(row), trace.m[row].0),
                         "byte_ops" => {
                             let value = (0..8)
                                 .rev()

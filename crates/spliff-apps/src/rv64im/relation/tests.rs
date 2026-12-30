@@ -35,14 +35,80 @@ fn reject_bit(w: &Witness, id: usize, row: usize, bit: usize) {
 fn product_and_division_forgeries() -> Result<()> {
     for name in ["mul_chain50", "mul_chain88"] {
         let w = execute(name, 128)?;
-        let id = table_id(&w, "muldiv");
-        for bit in [128, 159, 160, 191, 192, 224, 255, 256, 273] {
-            reject_bit(&w, id, 0, bit);
+        let id = table_id(&w, "isa_833_0");
+        let t = &w.srel.tables[id];
+        assert!(t.constraints.iter().all(SparseRow::is_linear));
+        assert_eq!(multiply::hints(0), 457);
+        let base = (t.num_hints - multiply::hints(0)) as usize;
+        for bit in [0, 31, 32, 63, 64, 96, 127, 128, 136, 137, 456] {
+            reject_bit(&w, id, 0, base + bit);
         }
         let div = table_id(&w, "isa_ab3_0");
         reject_bit(&w, div, 0, RESULT as usize);
-        let base = w.srel.tables[div].num_hints as usize - 320;
-        reject_bit(&w, div, 0, base + 256);
+        let base = (w.srel.tables[div].num_hints - multiply::hints(5)) as usize;
+        reject_bit(&w, div, 0, base + 128);
+    }
+    Ok(())
+}
+
+#[test]
+fn product_links_bind_the_unused_high_half() -> Result<()> {
+    // MUL x1,x0,x0. Set bit 127 of the full product and the matching
+    // top bit of the last partial together on the last active row.
+    // This preserves every local equation and the entire public state.
+    struct HighBit<'a> {
+        src: &'a dyn TableInputStream,
+        bits: [usize; 2],
+    }
+    impl TableInputStream for HighBit<'_> {
+        fn total_rows(&self) -> u64 {
+            self.src.total_rows()
+        }
+        fn fill_batch(&self, start: u64, n: usize, p: &mut [u32], h: &mut [u32]) {
+            self.src.fill_batch(start, n, p, h);
+            if n > 0 && start + n as u64 == self.total_rows() {
+                for bit in self.bits {
+                    h[bit * n.div_ceil(32) + (n - 1) / 32] ^= 1 << ((n - 1) % 32);
+                }
+            }
+        }
+    }
+    for n in [1, 129] {
+        let mut words = vec![0x020000b3; n];
+        words.push(0x73);
+        let code = program(&words);
+        let (m, tr, rom) = run(&code, n)?;
+        let w = witness("mul", &code, m, tr, rom)?;
+        let id = table_id(&w, "isa_833_0");
+        let t = &w.srel.tables[id];
+        let end = t.num_hints as usize;
+        let changed = HighBit {
+            src: w.streams[id].as_ref(),
+            bits: [end - 457 + 127, end - 1],
+        };
+        let mut h = vec![0; end];
+        changed.fill_batch(n as u64 - 1, 1, &mut [], &mut h);
+        let hints = h.iter().map(|&b| b == 1).collect::<Vec<_>>();
+        assert!(t.check_forward_satisfies_matrix(&[], &hints));
+        let engine = spliff_cpu::CpuEngine::scalar();
+        let vk = VerifierKey::from_srel(w.srel.clone());
+        let prove = |streams: &[&dyn TableInputStream]| {
+            spliff_prover::try_prove_relation(
+                &engine,
+                &w.srel,
+                &w.statement,
+                streams,
+                PrivacyMode::ZkConstantTime,
+            )
+        };
+        let mut streams = w.streams();
+        assert!(vk.verify(&w.statement, &prove(&streams).unwrap()));
+        streams[id] = &changed;
+        match prove(&streams) {
+            Ok(proof) => assert!(!vk.verify(&w.statement, &proof)),
+            Err(spliff_prover::ProveError::Sumcheck) => (),
+            Err(e) => panic!("unexpected product error {e:?}"),
+        }
     }
     Ok(())
 }
@@ -206,7 +272,9 @@ fn all_m_encodings_and_exceptions() -> Result<()> {
                 continue;
             }
             let tag = (if word { 0x3b } else { 0x33 }) | (f << 7) | 2048;
-            let t = kernel::circuit(layout, tag, 0);
+            let mut bindings = Vec::new();
+            let t = kernel::circuit(layout, tag, 0, 0, &mut bindings);
+            assert_eq!(bindings.len(), 6);
             for (x, y) in [
                 (0, 0),
                 (123, 0),
@@ -236,16 +304,35 @@ fn all_m_encodings_and_exceptions() -> Result<()> {
                 put(RS2 + 6, y, 64);
                 put(RESULT, z, 64);
                 put(layout.next(), 1, 3);
-                for (i, v) in product.words().into_iter().enumerate() {
-                    put(layout.size() + 64 * i as u32, v, 64);
+                let mut pos = layout.size();
+                product.write(f, |v, n| {
+                    put(pos, v, n as u32);
+                    pos += n as u32;
+                });
+                assert_eq!(pos, t.num_hints);
+                let row = t.checked_row(&[], &h).unwrap();
+                let read = |base: u32, width: u8| {
+                    (0..width).fold(0u64, |acc, j| {
+                        acc | (u64::from(row[base as usize + j as usize]) << j)
+                    })
+                };
+                for &link in &bindings {
+                    let WireLink::Product {
+                        table: 0,
+                        a,
+                        b,
+                        out,
+                        a_bits,
+                        b_bits,
+                    } = link
+                    else {
+                        panic!("unexpected binding {link:?}");
+                    };
+                    assert_eq!(
+                        read(a, a_bits) * read(b, b_bits),
+                        read(out, a_bits + b_bits)
+                    );
                 }
-                if f >= 4 {
-                    put(layout.size() + 256, product.rem, 64);
-                }
-                assert!(
-                    t.check_forward_satisfies_matrix(&[], &h),
-                    "tag {tag:x} {x:x} {y:x}"
-                );
                 h[RESULT as usize] ^= true;
                 assert!(!t.check_forward_satisfies_matrix(&[], &h));
             }
@@ -358,7 +445,7 @@ fn noncanonical_division_witnesses() {
     // the result too. Only the strict bound and zero rule distinguish them.
     for f in [4, 5, 6, 7] {
         let tag = 0x833 | (f << 7);
-        let t = kernel::circuit(layout, tag, 0);
+        let t = kernel::circuit(layout, tag, 0, 0, &mut Vec::new());
         for (d, q, r, valid) in [
             (3u64, 3u64, 1u64, true),
             (3, 2, 4, false),
@@ -377,9 +464,11 @@ fn noncanonical_division_witnesses() {
             put(RS2 + 6, d, 64);
             put(RESULT, if f < 6 { q } else { r }, 64);
             put(layout.next(), 1, 3);
-            for (i, v) in [q, d, q * d, 0, r].into_iter().enumerate() {
-                put(layout.size() + 64 * i as u32, v, 64);
-            }
+            let mut pos = layout.size();
+            multiply::Product { a: q, b: d, rem: r }.write(f, |v, n| {
+                put(pos, v, n as u32);
+                pos += n as u32;
+            });
             assert_eq!(t.check_forward_satisfies_matrix(&[], &h), valid);
         }
     }

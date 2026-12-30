@@ -1,51 +1,101 @@
 //! One unsigned 64 × 64 → 128 product per M instruction. Both high
 //! halves and division consume all 128 bits. MULW truncates at writeback.
 use super::{gates::*, *};
-use std::sync::Arc;
+use spliff_core::srel::WireLink;
 
-pub(super) const PRODUCT_BITS: u32 = 256;
-const CARRIES: u32 = 2 + PRODUCT_BITS;
-pub(super) const CLOCK: u32 = CARRIES + 3 * 6;
+// MUL uses the two register fields directly. Only division needs a
+// separate quotient, divisor magnitude and remainder.
+pub(super) fn prefix(f: u32) -> u32 {
+    if f < 4 {
+        0
+    } else {
+        192
+    }
+}
+const PRODUCT_HINTS: u32 = 128 + 9 + 320;
+pub(super) fn hints(f: u32) -> u32 {
+    prefix(f) + PRODUCT_HINTS
+}
 
-// The SREL product primitive has two bit inputs. Collect the schoolbook
-// products by weight before reducing, as in the Osaka multiplier. Each
-// window sums at most 64 shifted 32-bit slices plus the preceding carry,
-// so a carry is at most 63. No carry is discarded at bit 128.
-fn product_table(time: u8) -> TableSpec {
-    let mut t = table("muldiv", CLOCK - 2 + u32::from(time));
-    for limb in 0..4 {
-        let mut eq = Vec::new();
-        for bit in 0..32 {
-            let k: u32 = limb * 32 + bit;
-            eq.push((130 + k, -1, bit as u8));
-            for j in k.saturating_sub(63)..=k.min(63) {
-                eq.push((and(&mut t, 2 + j, 66 + k - j), 1, bit as u8));
-            }
+// A 32-by-32 product could wrap in the link field. Splitting the second
+// operand into 24, 24 and 16 bits keeps all six products below 2^56.
+// The slices are views of the input wires, in little-endian order.
+#[derive(Clone, Copy)]
+struct Tile {
+    a: u32,
+    b: u32,
+}
+impl Tile {
+    fn width(self) -> u32 {
+        32 + (64 - self.b).min(24)
+    }
+    fn product(self, p: Product) -> u64 {
+        let x = p.a >> self.a & 0xffff_ffff;
+        let y = p.b >> self.b & 0xff_ffff;
+        x * y
+    }
+}
+
+fn tiles() -> impl Iterator<Item = Tile> {
+    [0, 32]
+        .into_iter()
+        .flat_map(|a| [0, 24, 48].map(|b| Tile { a, b }))
+}
+
+pub(super) fn constrain(
+    t: &mut TableSpec,
+    base: u32,
+    [a, b]: [u32; 2],
+    table_id: u16,
+    links: &mut Vec<WireLink>,
+) {
+    let carries = base + 128;
+    let mut sums = std::array::from_fn::<_, 4, _>(|_| Vec::new());
+    let mut out = carries + 9;
+    for tile in tiles() {
+        links.push(WireLink::Product {
+            table: table_id,
+            a: a + tile.a,
+            b: b + tile.b,
+            out,
+            a_bits: 32,
+            b_bits: (tile.width() - 32) as u8,
+        });
+        for bit in 0..tile.width() {
+            let k = tile.a + tile.b + bit;
+            sums[(k / 32) as usize].push((out + bit, 1, (k % 32) as u8));
         }
-        for i in 0..6 {
+        out += tile.width();
+    }
+    assert_eq!(out, base + PRODUCT_HINTS);
+    // Six 32-bit slices plus an incoming carry <= 5 produce a carry
+    // <= 5. No outgoing carry is allowed in the most significant limb.
+    for (limb, mut eq) in (0..4).zip(sums) {
+        eq.extend((0..32).map(|i| (base + limb * 32 + i, -1, i as u8)));
+        for i in 0..3 {
             if limb > 0 {
-                eq.push((CARRIES + 6 * (limb - 1) + i, 1, i as u8));
+                eq.push((carries + 3 * (limb - 1) + i, 1, i as u8));
             }
             if limb < 3 {
-                // SREL stores shifts through 34. Encode the carry
-                // weights in the signed coefficients instead.
-                eq.push((CARRIES + 6 * limb + i, -(1i8 << i), 32));
+                eq.push((carries + 3 * limb + i, -1, 32 + i as u8));
             }
         }
         t.constraints.push(SparseRow::weighted(eq));
     }
-    t
 }
-fn carries(a: u64, b: u64) -> u64 {
-    let mut packed = 0;
-    let mut c = 0;
-    for j in 0..3 {
-        for i in 0..64 {
-            let window = (((a as u128) << i) >> (32 * j)) as u32;
-            c += u64::from(window) * (b >> i & 1);
+
+fn carries(p: Product) -> u64 {
+    let mut sums = [0u64; 3];
+    for tile in tiles() {
+        let partial = u128::from(tile.product(p)) << (tile.a + tile.b);
+        for (j, sum) in sums.iter_mut().enumerate() {
+            *sum += (partial >> (32 * j)) as u32 as u64;
         }
-        c >>= 32;
-        packed |= c << (j * 6);
+    }
+    let (mut packed, mut carry) = (0, 0);
+    for (j, sum) in sums.into_iter().enumerate() {
+        carry = (sum + carry) >> 32;
+        packed |= carry << (j * 3);
     }
     packed
 }
@@ -58,6 +108,10 @@ pub(super) struct Product {
 }
 impl Product {
     pub fn new(x: u64, y: u64, f: u32, word: bool) -> Self {
+        if f < 4 {
+            // The low 32 bits of the full product are also the MULW result.
+            return Self { a: x, b: y, rem: 0 };
+        }
         let operand = |v: u64| match (word, matches!(f, 4 | 6)) {
             (false, false) => v,
             (true, false) => v as u32 as u64,
@@ -65,49 +119,29 @@ impl Product {
             (true, true) => (v as i32).unsigned_abs() as u64,
         };
         let (x, b) = (operand(x), operand(y));
-        let (a, rem) = if f < 4 {
-            (x, 0)
-        } else if b == 0 {
-            (!0, x)
-        } else {
-            (x / b, x % b)
-        };
+        let (a, rem) = if b == 0 { (!0, x) } else { (x / b, x % b) };
         Self { a, b, rem }
     }
-    pub fn words(self) -> [u64; 4] {
-        let p = self.a as u128 * self.b as u128;
-        [self.a, self.b, p as u64, (p >> 64) as u64]
+    pub fn write(self, f: u32, mut put: impl FnMut(u64, usize)) {
+        if f >= 4 {
+            for v in [self.a, self.b, self.rem] {
+                put(v, 64);
+            }
+        }
+        let p = u128::from(self.a) * u128::from(self.b);
+        put(p as u64, 64);
+        put((p >> 64) as u64, 64);
+        put(carries(self), 9);
+        for tile in tiles() {
+            put(tile.product(self), tile.width() as usize);
+        }
     }
 }
 
-pub(super) fn install(w: &mut Witness, time: u8, data: Arc<relation::Data>) -> Option<u16> {
-    let n = data.trace.m.len();
-    if n == 0 {
-        return None;
-    }
-    Some(w.packed(product_table(time), n, move |out| {
-        let rows = &data.trace.m;
-        out.generated::<4>(|i| rows[i].1.words());
-        out.bits(18, |i| carries(rows[i].1.a, rows[i].1.b));
-        out.bits(time as usize, |i| rows[i].0.into());
-    }))
-}
-
-// The caller supplies a contiguous pair of operands and the two product
-// limbs, linked to product_table. Division also supplies the remainder.
 pub(super) fn result(t: &mut TableSpec, x: Word, y: Word, f: u32, word: bool, base: u32) -> Word {
-    let (a, b, lo, hi) = (
-        bits(base),
-        bits(base + 64),
-        bits(base + 128),
-        bits(base + 192),
-    );
-    let signed = matches!(f, 4 | 6);
-    let narrow = |v| if word { extend(v, 32, signed) } else { v };
-    let (x, y) = (narrow(x), narrow(y));
+    let product = base + prefix(f);
+    let (lo, hi) = (bits(product), bits(product + 64));
     if f < 4 {
-        equal(t, &a, &x);
-        equal(t, &b, &y);
         // In two's complement each negative operand contributes a
         // correction of -2^64 times its partner. The cross term is
         // a multiple of 2^128.
@@ -122,8 +156,10 @@ pub(super) fn result(t: &mut TableSpec, x: Word, y: Word, f: u32, word: bool, ba
         }
         return z;
     }
-    let q = a;
-    let r = bits(base + 256);
+    let (q, b, r) = (bits(base), bits(base + 64), bits(base + 128));
+    let signed = matches!(f, 4 | 6);
+    let narrow = |v| if word { extend(v, 32, signed) } else { v };
+    let (x, y) = (narrow(x), narrow(y));
     let sx = if signed { x[63] } else { 0 };
     let sy = if signed { y[63] } else { 0 };
     let dividend = negate_if(t, x, sx);

@@ -94,6 +94,7 @@ inductive WireLink where
   | pin (a : Port) (bits : UInt8) (value : UInt64)
   | rom (index column : Nat) (wire : Wire) (bits : UInt8)
   | memory (index : Nat) (wire : Wire) (bits : UInt8)
+  | product (table : Nat) (a b dst : Wire) (aBits bBits : UInt8)
   deriving DecidableEq
 
 structure HotwireLinkSpec where
@@ -204,6 +205,7 @@ def binding : WireLink → Put
   | .pin a n v => do byte 1; port a; byte n; le 8 v.toNat
   | .rom i j w n => do byte 2; u16 i; u16 j; u32 w; byte n
   | .memory i w n => do byte 3; u16 i; u32 w; byte n
+  | .product t a b dst m n => do byte 4; u16 t; u32 a; u32 b; u32 dst; byte m; byte n
 
 def links (hw : HotwireLinkSpec) : Put := do
   byte (if hw.bindings.isEmpty then 1 else 2)
@@ -317,6 +319,7 @@ def binding : Get WireLink := do
   | 1 => return .pin (← port) (← byte) (← le 8).toUInt64
   | 2 => return .rom (← u16) (← u16) (← u32) (← byte)
   | 3 => return .memory (← u16) (← u32) (← byte)
+  | 4 => return .product (← u16) (← u32) (← u32) (← u32) (← byte) (← byte)
   | _ => failure
 
 def links : Get (Option HotwireLinkSpec) := do
