@@ -1,6 +1,21 @@
-//! Mod-4 iterative PM60 opening. All retries are local to CompactZk.
-//! The finite random tables and numerical transitions below approximate
-//! their ideal Gaussian kernels. This is experimental, not a TV certificate.
+//! Mod-4 iterative PM60 opening (Whiteout, ePrint 2026/3534, Def. 2.5).
+//!
+//! Every profile runs the line-mass acceptance test at each of the 64
+//! steps. For an exact Gaussian start and exact tests, a step accepts with
+//! probability 1/(M M') whatever the secret and the label, and the accepted
+//! (lift, response) has the simulator's law. An abort restarts with a fresh
+//! mask and nonce. `M - 1` is about 2^-12.2 for CompactZk and 5/2^20 for the
+//! other profiles, so those restart about once in 3,000 proofs.
+//!
+//! Finite precision, per attempt, against that ideal chain:
+//! * each response coordinate of the start: below 2^-110 (`sample_fixed`);
+//! * each lift coordinate of the start: 128-bit tail thresholds;
+//! * each step: the two acceptance thresholds and the move thresholds are
+//!   Q100 values with error below 2^-88 (`q100`), compared with 100-bit and
+//!   128-bit uniform words; harmonics beyond the second are below 2^-130.
+//!   `one_step_carries_the_target_law_to_the_scaled_target_law` enumerates
+//!   a step exactly on one coefficient and bounds its L1 error by 2^-75.
+//! For at most 2^17 response coordinates the sum is below 2^-80.
 use spliff_core::wire::TieRings;
 use spliff_core::{
     codec::{
@@ -8,12 +23,13 @@ use spliff_core::{
         DiscreteGaussian,
     },
     field::*,
-    rice_pack, SpliffProof, TerminalProfile, Transcript,
+    q100, rice_pack, SpliffProof, TerminalProfile, Transcript,
 };
 use spliff_verify::{
-    sumcheck::{bank_width, Rows, Targets, LIMBS, MASK_RINGS},
+    sumcheck::{bank_width, exposed_rings, mask_rings, Rows, Targets, LIMBS, MASK_RINGS},
     terminal::{nonce, profile_operator_bound, TerminalKey},
 };
+
 
 // Only the rounded indices go on the wire. Retain the full image in
 // slot order locally, including the identity block of the secret.
@@ -35,23 +51,49 @@ pub fn commit(
     rounds: usize,
     rng: &mut blake3::OutputReader,
 ) -> Option<Commitment> {
-    blind(key, x, profile, rounds, rng, false, 0)
+    commit_reserved(key, x, profile, rounds, rng, 0)
 }
 
-/// Four independent 15-bit digits alone would sample modulo 2^60.
-/// Reduce 256 fresh bits modulo P60 before splitting, preserving the
-/// independent three high bits of each signed 18-bit salt coefficient.
-/// The high bits add a translation modulo P60. A tie uses strided limbs,
-/// while the sumcheck uses consecutive limbs.
-fn statistical_pads(bank: &mut [i64], two: bool) -> Option<()> {
-    let tie_len = MASK_RINGS * PM60_D * if two { 2 } else { 1 };
-    let mut buf = vec![0; 32 * (bank.len() / LIMBS)];
-    getrandom::fill(&mut buf).ok()?;
-    for (group, bytes) in buf.chunks_exact(32).enumerate() {
-        let mut v = 0;
-        for b in bytes.chunks_exact(8) {
-            let word = u64::from_le_bytes(b.try_into().unwrap());
-            v = red128_p60((u128::from(v) << 64) | u128::from(word));
+/// As `commit`, for data that is not only bits. `reserved` is the squared
+/// norm of the data coordinates beyond the 2^20 allowed for a matrix of
+/// bits. It must not depend on the witness (link pads qualify): the bank
+/// is redrawn until its own norm leaves that much room.
+pub fn commit_reserved(
+    key: &TerminalKey,
+    x: &mut Vec<i64>,
+    profile: TerminalProfile,
+    rounds: usize,
+    rng: &mut blake3::OutputReader,
+    reserved: u128,
+) -> Option<Commitment> {
+    blind(key, x, profile, rounds, rng, false, 0, reserved)
+}
+
+/// Give every four-limb group of `rings` a sum that is exactly uniform
+/// modulo `P60`. Four independent 15-bit digits would be uniform modulo
+/// 2^60, which leaves 399 residues with double mass (2^-51.36 per sum).
+/// Draw 60 bits, reject values of at least `P60`, and split the result into
+/// four radix-2^15 digits. `put` maps the old coordinate and a digit to the
+/// new coordinate: any map that changes the sum by a constant or by an
+/// independent amount keeps it uniform. A tie reads its limbs from four
+/// consecutive rings at one coefficient. The sumcheck reads four
+/// consecutive coefficients.
+fn uniform_groups(
+    rings: &mut [i64],
+    two: bool,
+    fill: &mut dyn FnMut(&mut [u8]) -> Option<()>,
+    put: impl Fn(i64, i64) -> i64,
+) -> Option<()> {
+    const MASK60: u64 = (1u64 << 60) - 1;
+    let tie_len = mask_rings(two) * PM60_D;
+    let mut buf = vec![0u8; 8 * (rings.len() / LIMBS)];
+    fill(&mut buf)?;
+    for (group, bytes) in buf.chunks_exact(8).enumerate() {
+        let mut v = u64::from_le_bytes(bytes.try_into().unwrap()) & MASK60;
+        while v >= P60 {
+            let mut retry = [0u8; 8];
+            fill(&mut retry)?;
+            v = u64::from_le_bytes(retry) & MASK60;
         }
         for j in 0..LIMBS {
             let i = if group * LIMBS < tie_len {
@@ -59,10 +101,18 @@ fn statistical_pads(bank: &mut [i64], two: bool) -> Option<()> {
             } else {
                 group * LIMBS + j
             };
-            bank[i] = (bank[i] & !32767) | ((v >> (15 * j)) & 32767) as i64;
+            rings[i] = put(rings[i], ((v >> (15 * j)) & 32767) as i64);
         }
     }
     Some(())
+}
+
+/// Largest squared norm of the bank and error block for which a direct
+/// opening of bits is always admitted by `Kernel::new` at the base Rice
+/// parameter. The data of a direct matrix has at most 2^20 coordinates.
+fn blind_budget(profile: TerminalProfile) -> u128 {
+    let (a, b) = Kernel::admission(profile == TerminalProfile::CompactZk);
+    ((b * b) << (2 * profile.rice(1))) / (a * a) - (1 << 20)
 }
 
 fn blind(
@@ -73,52 +123,72 @@ fn blind(
     rng: &mut blake3::OutputReader,
     two: bool,
     tie_start: usize,
+    reserved: u128,
 ) -> Option<Commitment> {
     x.resize(x.len().next_multiple_of(PM60_D), 0);
     let start = x.len();
+    let budget = blind_budget(profile).checked_sub(reserved)?;
     let bank = bank_width(profile, rounds, two);
     let n = (bank + profile.rank()) * PM60_D;
-    if matches!(
-        profile,
-        TerminalProfile::StatisticalLhlZk | TerminalProfile::StatisticalLhlZk72
-    ) {
-        let mut salt = vec![0; 3 * n];
-        // The LHL source model needs independent salt coordinates.
-        // Request the entire bank from the OS. Expanding the proof's
-        // 256-bit seed here would cap the source entropy at 256 bits.
-        getrandom::fill(&mut salt).ok()?;
-        x.extend(
-            salt.chunks_exact(3)
-                .map(|b| i64::from(u32::from_le_bytes([b[0], b[1], b[2] & 3, 0])) - (1 << 17)),
-        );
-        // Keep the rectangular 18-bit source for both bank widths.
-        let _ = statistical_pads;
-    } else {
-        let mut g = DiscreteGaussian::new(16, stream(rng))?;
-        x.resize(start + profile.secret_rings() * PM60_D, 0);
-        g.fill_fixed(&mut x[start..]);
-        // Additional pad capacity for wider matrices is separate from
-        // the Gaussian secret and error. Use short radix-2^15 digits.
-        let mut extra = vec![0; 2 * (bank - profile.secret_rings()) * PM60_D];
-        rng.fill(&mut extra);
-        x.extend(
-            extra
-                .chunks_exact(2)
-                .map(|b| i64::from(u16::from_le_bytes([b[0], b[1]]) & 32767) - 16384),
-        );
-        let error = x.len();
-        x.resize(error + profile.rank() * PM60_D, 0);
-        g.fill_fixed(&mut x[error..]);
+    // The sampled block is redrawn until its norm is within the budget.
+    // The test reads no witness data, so it leaves the commitment's
+    // dependence on the witness unchanged, and the response sampler then
+    // never refuses a direct opening. For Gaussian blocks the budget is
+    // six standard deviations above the mean (CompactZk) or more.
+    for _ in 0..16 {
+        x.truncate(start);
+        if matches!(
+            profile,
+            TerminalProfile::StatisticalLhlZk | TerminalProfile::StatisticalLhlZk72
+        ) {
+            let mut salt = vec![0; 3 * n];
+            // The LHL source model needs independent salt coordinates.
+            // Request the entire bank from the OS. Expanding the proof's
+            // 256-bit seed here would cap the source entropy at 256 bits.
+            getrandom::fill(&mut salt).ok()?;
+            x.extend(
+                salt.chunks_exact(3)
+                    .map(|b| i64::from(u32::from_le_bytes([b[0], b[1], b[2] & 3, 0])) - (1 << 17)),
+            );
+            // The low 15 bits of each limb carry the uniform residue. The
+            // three high bits stay independent and translate the sum.
+            uniform_groups(
+                &mut x[start..start + bank * PM60_D],
+                two,
+                &mut |buf| getrandom::fill(buf).ok(),
+                |old, digit| (old & !32767) | digit,
+            )?;
+        } else {
+            // Mask and pad rings: centered digits of a uniform residue.
+            // Nothing else in the bank or the error block enters a
+            // published relation.
+            let exposed = exposed_rings(rounds, two) * PM60_D;
+            x.resize(start + n, 0);
+            uniform_groups(
+                &mut x[start..start + exposed],
+                two,
+                &mut |buf| {
+                    rng.fill(buf);
+                    Some(())
+                },
+                |_, digit| digit - 16384,
+            )?;
+            let mut g = DiscreteGaussian::new(16, stream(rng))?;
+            g.fill_fixed(&mut x[start + exposed..]);
+        }
+        // These positions reconstruct the constant coefficient of m_lin.
+        // All mask digits are covered by the root before drawing any row coin.
+        for j in tie_start..tie_start + MASK_RINGS {
+            x[start + j * PM60_D] = 0;
+        }
+        if norm(&x[start..]) <= budget {
+            let data: Vec<_> = x.chunks_exact(PM60_D).map(slots60).collect();
+            let exact = key.map(&data, profile.rank())?;
+            let root = exact.iter().copied().map(compress_root).collect();
+            return Some(Commitment { root, exact });
+        }
     }
-    // These positions reconstruct the constant coefficient of m_lin.
-    // All mask digits are covered by the root before drawing any row coin.
-    for j in tie_start..tie_start + MASK_RINGS {
-        x[start + j * PM60_D] = 0;
-    }
-    let data: Vec<_> = x.chunks_exact(PM60_D).map(slots60).collect();
-    let exact = key.map(&data, profile.rank())?;
-    let root = exact.iter().copied().map(compress_root).collect();
-    Some(Commitment { root, exact })
+    None
 }
 
 pub(crate) fn shift(dst: &mut [i64], x: &[i64], c: &[i8; PM60_D]) {
@@ -173,11 +243,12 @@ impl Rotations {
     fn dot(&self, z: &[i64], j: usize, small: bool) -> i128 {
         let rows = z.as_chunks::<PM60_D>().0.iter().zip(&self.0);
         if small {
-            // The initial draw has |z_i| < 10 sigma. Each |delta| <= 3,
-            // so the shift adds <= 3 sqrt(64) ||x||_2 <= 6 sigma per
-            // coordinate. For sigma <= 2^26 and len <= 65536, z fits
-            // i32 and 16 sigma sqrt(len) ||x||_2 <= 2^62 bounds the
-            // sum of absolute products. Use widening signed MACs.
+            // The initial draw has |z_i| < 13 sigma (51 intervals of
+            // sigma/4). Each |delta| <= 3, so the shift adds
+            // <= 3 sqrt(64) ||x||_2 <= 6 sigma per coordinate. For
+            // sigma <= 2^26 and len <= 65536, z fits i32, and by
+            // Cauchy-Schwarz every partial sum is at most
+            // 19 sigma sqrt(len) ||x||_2 < 2^63. Use widening signed MACs.
             let mut sum = 0i64;
             for (row, a) in rows {
                 let r = &a[PM60_D - j..2 * PM60_D - j];
@@ -203,176 +274,215 @@ fn norm(x: &[i64]) -> u128 {
     x.iter().map(|&v| i128::from(v).pow(2) as u128).sum()
 }
 
-// Floor(2^64 Pr[|c0| >= 4j]) for D_sigma_c conditioned on 4Z.
-// Every draw visits every threshold, including the vanishing tail.
-const C4: [u64; 9] = [
-    11087557966338133598,
-    2160413957034067760,
-    168498884569955603,
-    4992538587815687,
-    55074766210742,
-    224497708836,
-    337198131,
-    186433,
-    37,
+// Floor(2^128 Pr[|c0| >= 4j]) for D_sigma_c conditioned on 4Z, sigma_c = 4
+// and 6. Every draw visits every threshold, including the vanishing tail.
+const C4: [u128; 13] = [
+    204529344207459094135583303701305944541,
+    39852603358677591331261684385110816018,
+    3108255800367498332018154081568038941,
+    92096081607555293875355100801886133,
+    1015950117208958475938771815854703,
+    4141251780046948035987201896728,
+    6220207627339686184634771533,
+    3439097164367787995335042,
+    699657500898863248737,
+    52368166392114315,
+    1442008261193,
+    14607585,
+    54,
 ];
-const C6: [u64; 14] = [
-    13540619975878016648,
-    5683585838907634317,
-    1649650008163572564,
-    321706619415569163,
-    41414835884152760,
-    3481467971033188,
-    189825405684375,
-    6685002302223,
-    151652770355,
-    2212429085,
-    20734482,
-    124745,
-    481,
-    1,
+const C6: [u128; 19] = [
+    249780351294380975364297513984564299351,
+    104843653391288933649960913030746918714,
+    30430671511786295648363839849731398361,
+    5934439675177284634583229709827040967,
+    763968878409648612391375199319607862,
+    64221748662466092504543546845661867,
+    3501660677347759575735287371284703,
+    123316526601281814436847729281505,
+    2797499842822915725986576459702,
+    40812113126643081859313175441,
+    382483697997316773499838931,
+    2301148731274846356285156,
+    8883714431982190249476,
+    22000938360389109364,
+    34946749080430238,
+    35599304400065,
+    23254846423,
+    9740970,
+    2616,
 ];
 
 fn initial_lift(compact: bool, rng: &mut blake3::OutputReader) -> [i8; 64] {
-    let tails: &[u64] = if compact { &C4 } else { &C6 };
-    let mut bytes = [0; 8 + 64 * 8];
+    let tails: &[u128] = if compact { &C4 } else { &C6 };
+    let mut bytes = [0; 8 + 64 * 16];
     rng.fill(&mut bytes);
     core::array::from_fn(|i| {
-        let u = u64::from_le_bytes(bytes[8 + i * 8..16 + i * 8].try_into().unwrap());
+        let u = u128::from_le_bytes(bytes[8 + i * 16..24 + i * 16].try_into().unwrap());
         let magnitude = tails.iter().map(|&t| (u < t) as i8).sum::<i8>();
         let sign = 1 - 2 * ((bytes[i / 8] >> (i % 8)) & 1) as i8;
         4 * sign * magnitude
     })
 }
 
-// Fixed-trip binary division for the secret-dependent normalizer.
-// The denominator is a positive scaled kappa smaller than 2^63.
-fn quotient(n: i128, d: i128) -> i128 {
-    let mut rem = 0i128;
-    let mut result = 0i128;
-    for j in (0..127).rev() {
-        rem = (rem << 1) | ((n >> j) & 1);
-        let take = i128::from(rem >= d);
-        rem -= take * d;
-        result = (result << 1) | take;
-    }
-    result
-}
-
-// Q63 first Poisson harmonic, 2 exp(-pi^2/(8 kappa)). Scale the
-// exponent down by 1024 for the Taylor evaluation and square ten times.
-fn harmonic(denom: i128, kappa: i128) -> i128 {
-    let h = quotient(347255833617502 * denom, kappa) << 5;
-    let one = 1i128 << 63;
-    let mut e = one;
-    for i in (1..=12).rev() {
-        e = one - ((h * e) >> 63) / i;
-    }
-    for _ in 0..10 {
-        e = (e * e + (1 << 62)) >> 63;
-    }
-    2 * e
-}
-
-// cos(pi/2 * t), with four-periodic reduction and Q36 coefficients.
-fn cosine(t: i128) -> i128 {
-    let one = 1i128 << 36;
-    let reduced = ((t + 2 * one) & (4 * one - 1)) - 2 * one;
-    let angle = (reduced * 107944301636) >> 36;
-    let square = (angle * angle) >> 36;
-    let mut sum = one;
-    for i in (1..=12).rev() {
-        sum = one - ((sum * square) >> 36) / (2 * i * (2 * i - 1));
-    }
-    sum
-}
-
+/// The line through (c, z) in direction (1, X^j x) carries the weights
+/// w(t) = exp(-(kappa t^2 + 2 tau t) / (2 denom)). By Poisson summation the
+/// mass of its residue class r modulo 4 is proportional to
+/// N_r = 1 + h_1 cos(phi + r pi/2) + h_2 cos(2 phi + r pi) + ...,
+/// phi = (pi/2) tau / kappa, h_k = 2 exp(-k^2 pi^2 denom / (8 kappa)).
 struct Kernel {
     compact: bool,
     variance: i128,
     denom: i128,
     kappa: i128,
-    harmonic: i128,
+    /// h_1 and h_2 in Q100. h_3 is below 2^-130 for every admitted secret.
+    harmonics: [i128; 2],
+    /// 1/M in Q100.
+    inv_m: i128,
+    #[cfg(test)]
+    inv_m_prime: i128,
+    /// Abort thresholds 1 - theta(0) / (M' theta(r)) of the dummy test.
+    dummy: [i128; 4],
+    /// Fractional bits kept below one unit 1/(2 denom) of the line cost,
+    /// chosen so that 2 denom 2^shift lies in [2^106, 2^107). The rounded
+    /// correction then moves an exponent by less than 2^-106. Costs stay
+    /// below 2^14 in natural units, so scaled costs fit in 121 bits.
+    shift: u32,
 }
 
 impl Kernel {
+    /// The response sampler admits a secret with a ||x||_2 <= b sigma.
+    const fn admission(compact: bool) -> (u128, u128) {
+        if compact {
+            (109, 25)
+        } else {
+            (4, 1)
+        }
+    }
+
     fn new(profile: TerminalProfile, k: u32, sq: u128) -> Option<Self> {
         let compact = profile == TerminalProfile::CompactZk;
         let sigma_sq = 1u128 << (2 * k);
-        let (a, b) = if compact { (109, 25) } else { (42, 5) };
-        if sq.checked_mul(a * a)? > sigma_sq * b * b {
+        let (a, b) = Self::admission(compact);
+        if k > 30 || sq.checked_mul(a * a)? > sigma_sq * b * b {
             return None;
         }
+        Self::with(compact, sigma_sq, sq)
+    }
+
+    fn with(compact: bool, sigma_sq: u128, sq: u128) -> Option<Self> {
+        use q100::{exp_neg, inv1p, mul, ONE};
         let variance = if compact { 16 } else { 36 };
         let denom = sigma_sq as i128 * variance;
         let kappa = sigma_sq as i128 + sq as i128 * variance;
+        // M - 1 and M' - 1. CompactZk keeps the constants of Def. 2.5.
+        // The others have sigma_c = 6, where 5/2^20 exceeds the largest
+        // line ratio at ||x|| = sigma/4 (1 + 4.657e-6) and 2^-61 exceeds
+        // theta(0)/theta(2) - 1 = 2^-62.07.
+        let (m, m_prime) = if compact {
+            ((1099739136083 - (1i128 << 40)) << 60, (1099511639543 - (1i128 << 40)) << 60)
+        } else {
+            (5 << 80, 1 << 39)
+        };
+        let harmonics = |inverse: i128| {
+            let x = mul(inverse, q100::PI2_8);
+            [2 * exp_neg(x), 2 * exp_neg(4 * x)]
+        };
+        let line = harmonics(q100::div(denom as u128, kappa as u128, 100) as i128);
+        // The largest line ratio (1 + h)/(1 - h) must stay below M.
+        let top = line[0] + line[1];
+        if top >= ONE >> 12 || mul(ONE + top, inv1p(-top)) >= ONE + m {
+            return None;
+        }
+        // theta(r) is the class mass of the lift alone: kappa' = 1/variance
+        // at phase zero.
+        let [g1, g2] = harmonics(variance * ONE);
+        let theta = [ONE + g1 + g2, ONE - g2, ONE - g1 + g2, ONE - g2];
+        let inv_m_prime = inv1p(m_prime);
+        let mut dummy = [0; 4];
+        for (d, t) in dummy.iter_mut().zip(theta) {
+            *d = ONE - mul(mul(theta[0], inv1p(t - ONE)), inv_m_prime);
+            if *d < 0 {
+                return None;
+            }
+        }
         Some(Self {
             compact,
             variance,
             denom,
             kappa,
-            harmonic: harmonic(denom, kappa),
+            harmonics: line,
+            inv_m: inv1p(m),
+            #[cfg(test)]
+            inv_m_prime,
+            dummy,
+            shift: 106 - (2 * denom).ilog2(),
         })
     }
 
-    // At kappa <= 1/36 + 1/8.4^2, log(Omega_r/Omega_0) equals
-    // h*(cos(pi/2*(tau/kappa+r))-cos(pi/2*tau/kappa)) to first order.
-    // h < 2^-41, so the omitted log-series terms are below Q63 precision.
-    fn normalized_correction(&self, tau: i128, r: i128) -> i128 {
-        let phase = quotient(tau << 36, self.kappa);
-        let diff = cosine(phase + (r << 36)) - cosine(phase);
-        let log_q63 = (self.harmonic * diff) >> 36;
-        (2 * self.denom * log_q63 + (1 << 62)) >> 63
+    /// For the reflected line (tau >= 0) and target class r, the abort
+    /// threshold 1 - N_r / (M N_0) and the correction
+    /// 2 denom ln(N_r / N_0) in cost units scaled by 2^shift.
+    fn line(&self, tau: i128, r: i128) -> (i128, i128) {
+        use q100::{cos_quarter, inv1p, ln1p, mul, ONE};
+        // Only the phase modulo four quarter turns matters, so the
+        // quotient may wrap.
+        let t = q100::div(tau as u128, self.kappa as u128, 100) & ((1 << 102) - 1);
+        let (c, s) = (cos_quarter(t as i128), cos_quarter(t as i128 - ONE));
+        // cos(phi + r pi/2) is c, -s, -c, s. The second harmonic alternates.
+        let odd = -(r & 1);
+        let flip = -(((r + 1) >> 1) & 1);
+        let first = (((s & odd) | (c & !odd)) ^ flip) - flip;
+        let double = 2 * mul(c, c) - ONE;
+        let [h1, h2] = self.harmonics;
+        let e0 = mul(h1, c) + mul(h2, double);
+        let er = mul(h1, first) + mul(h2, (double ^ odd) - odd);
+        let abort = ONE - mul(mul(ONE + er, inv1p(e0)), self.inv_m);
+        let log = ln1p(er) - ln1p(e0);
+        let sign = log >> 127;
+        let correction = q100::scale(log.unsigned_abs(), self.cost_unit(), 100) as i128;
+        (abort, (correction ^ sign) - sign)
     }
 
-    // Whiteout: shift to the peak so even extreme dot products do not
-    // overflow, then sum the four-spaced Gaussian progression.
-    fn compact_ratio(&self, tau: i128, r: i128) -> f64 {
-        let offset = tau as f64 / self.kappa as f64;
-        let k = -0.5 * self.kappa as f64 / self.denom as f64;
-        let omega = |s: f64| {
-            let d = s - 4.0 * (s / 4.0).round();
-            (-18..=18)
-                .map(|i| (k * (d + 4.0 * f64::from(i)).powi(2)).exp())
-                .sum::<f64>()
-        };
-        omega(offset + r as f64) / omega(offset)
+    /// 2 denom, scaled by 2^shift.
+    fn cost_unit(&self) -> u128 {
+        (2 * self.denom as u128) << self.shift
     }
 
-    fn step(&self, tau: i128, residue: i8, coins: &mut DiscreteGaussian) -> Option<i64> {
+    /// The disjoint intervals [low, high) of the scaled exponential
+    /// variable on which the reflected line steps outward:
+    /// sum over n >= 0 of w(4n + r) / R - w(4n + 4), R = N_r / N_0.
+    /// The dropped terms n >= 20 are below 2^-128.
+    fn outward(&self, tau: i128, r: i128, correction: i128) -> [(i128, i128); 20] {
+        let cost = |t: i128| (t * (2 * tau + t * self.kappa)) << self.shift;
+        core::array::from_fn(|n| {
+            let n = n as i128;
+            (cost(4 * n + r) + correction, cost(4 * n + 4))
+        })
+    }
+
+    /// One step from three uniform words: the Whiteout line test, the
+    /// independent dummy test, and the coupling of class 0 with class r.
+    /// The work does not depend on the outcome.
+    fn decide(&self, tau: i128, residue: i8, [line, dummy, log]: [u128; 3]) -> Option<i64> {
         let sign = 1 - 2 * i128::from(tau < 0);
         let r = (sign * i128::from(residue)) & 3;
         let tau = tau.abs();
-        let correction = if self.compact {
-            let ratio = self.compact_ratio(tau, r);
-            // Whiteout Def. 2.5, including the independent dummy test.
-            const M: f64 = 1099739136083.0 / 1099511627776.0;
-            const M_PRIME: f64 = 1099511639543.0 / 1099511627776.0;
-            let theta = |a: i128| {
-                (-18..=18)
-                    .map(|j| (-((4 * j + a) as f64).powi(2) / 32.0).exp())
-                    .sum::<f64>()
-            };
-            if coins.unit() * M >= ratio || coins.unit() * M_PRIME * theta(r) >= theta(0) {
-                return None;
-            }
-            ((2 * self.denom) as f64 * ratio.ln()).round() as i128
-        } else {
-            self.normalized_correction(tau, r)
-        };
-        // Reflect the line if needed, then take the outward step with
-        // probability sum_{n>=0}(w(4n+r)/R - w(4n+4)). The intervals
-        // are disjoint. Use one random log and integer endpoints in
-        // units of 1/(2 sigma^2 sigma_c^2). No normalized retry branch.
-        let log_sigma_sq = (self.denom / self.variance).ilog2();
-        let lambda = ((coins.neg_log_q62() * self.variance as u128) >> (61 - log_sigma_sq)) as i128;
-        let cost = |t: i128| t * (2 * tau + t * self.kappa);
+        let (abort, correction) = self.line(tau, r);
+        // theta is even, so the public residue indexes the dummy table.
+        let reject = (((line >> 28) as i128) < abort)
+            | (((dummy >> 28) as i128) < self.dummy[(residue & 3) as usize]);
+        let lambda = q100::scale(q100::neg_log(log) as u128, self.cost_unit(), 100) as i128;
         let mut outward = false;
-        for j in 0..20i128 {
-            outward |= (lambda >= cost(4 * j + r) + correction) & (lambda < cost(4 * j + 4));
+        for (low, high) in self.outward(tau, r, correction) {
+            outward |= (lambda >= low) & (lambda < high);
         }
         let delta = sign * (r - 4 * i128::from(!outward)) * i128::from(r != 0);
-        Some(delta as i64)
+        (!reject).then_some(delta as i64)
+    }
+
+    fn step(&self, tau: i128, residue: i8, coins: &mut DiscreteGaussian) -> Option<i64> {
+        self.decide(tau, residue, [coins.wide(), coins.wide(), coins.wide()])
     }
 
     fn transition(
@@ -463,8 +573,10 @@ pub fn respond(
     let mut z = vec![0; x.len()];
     let mut y = vec![0; x.len()];
     let bound = (2 * x.len() as u128) << (2 * k);
-    // CompactZk retries on Whiteout acceptance; normalized SHUTTLE profiles have zero
-    // secret-dependent aborts and retry only on rare (~2e-4) public challenge/tail bounds.
+    // Every restart draws a fresh mask, so a fresh nonce and label. The
+    // kernel aborts with a probability that does not depend on the secret.
+    // The other restarts are functions of the lift, the response and the
+    // public rounding hints.
     let attempts = if kernel.compact { 128 } else { 8 };
     for attempt in 1..=attempts {
         let mut c = initial_lift(kernel.compact, &mut rng);
@@ -556,22 +668,214 @@ mod tests {
         }
     }
 
+    // Direct Gaussian sums in double precision.
+    fn reference_ratio(kernel: &Kernel, tau: i128, r: i128) -> f64 {
+        let offset = tau as f64 / kernel.kappa as f64;
+        let k = -0.5 * kernel.kappa as f64 / kernel.denom as f64;
+        let omega = |s: f64| {
+            let d = s - 4.0 * (s / 4.0).round();
+            (-18..=18)
+                .map(|i| (k * (d + 4.0 * f64::from(i)).powi(2)).exp())
+                .sum::<f64>()
+        };
+        omega(offset + r as f64) / omega(offset)
+    }
+
     #[test]
-    fn integer_normalization_matches_gaussian_sums() {
-        for k in [25, 26, 29, 30] {
-            let var = 1u128 << (2 * k);
-            for sq in [0, var / 100, var * 25 / 1764] {
-                let kernel = Kernel::new(ZeroAbortZk, k, sq).unwrap();
-                for r in 0..4 {
-                    for j in [0, 1, 7, 21, 98, 1297] {
-                        let tau = j * kernel.kappa / 9;
-                        let approx =
-                            kernel.normalized_correction(tau, r) as f64 / (2 * kernel.denom) as f64;
-                        let reference = kernel.compact_ratio(tau, r).ln();
-                        assert!((approx - reference).abs() < 3e-15);
+    fn line_thresholds_match_gaussian_sums() {
+        let one = q100::ONE as f64;
+        for (profile, m) in [
+            (CompactZk, 1099739136083.0 / 1099511627776.0),
+            (ZeroAbortZk, 1.0 + 5.0 / 1048576.0),
+        ] {
+            for k in [24, 26, 30] {
+                let var = 1u128 << (2 * k);
+                let (a, b) = Kernel::admission(profile == CompactZk);
+                for sq in [0, var / 100, var * b * b / (a * a)] {
+                    let kernel = Kernel::new(profile, k, sq).unwrap();
+                    assert!(Kernel::new(profile, k, sq + var / 1000 + 1).is_none() || sq < var / 50);
+                    for r in 0..4 {
+                        for j in [0, 1, 7, 21, 98, 1297] {
+                            let tau = j * kernel.kappa / 9;
+                            let (abort, correction) = kernel.line(tau, r);
+                            let ratio = reference_ratio(&kernel, tau, r);
+                            assert!(abort > 0);
+                            assert!((abort as f64 / one - (1.0 - ratio / m)).abs() < 1e-15);
+                            let log = correction as f64 / kernel.cost_unit() as f64;
+                            assert!((log - ratio.ln()).abs() < 1e-15);
+                        }
                     }
                 }
             }
+        }
+        // The dummy thresholds: 1 - theta(0) / (M' theta(r)).
+        for (compact, variance, m_prime) in [
+            (true, 16.0, 1099511639543.0 / 1099511627776.0),
+            (false, 36.0, 1.0 + 0.5f64.powi(61)),
+        ] {
+            let kernel = Kernel::with(compact, 1 << 50, 0).unwrap();
+            let theta = |r: i32| {
+                (-40..=40)
+                    .map(|n| (-f64::from(4 * n + r).powi(2) / (2.0 * variance)).exp())
+                    .sum::<f64>()
+            };
+            for r in 0..4 {
+                let expected = 1.0 - theta(0) / (m_prime * theta(r));
+                assert!((kernel.dummy[r as usize] as f64 / one - expected).abs() < 2e-15);
+                assert!(kernel.dummy[r as usize] >= 0);
+            }
+            assert_eq!(kernel.dummy[1], kernel.dummy[3]);
+        }
+    }
+
+    #[test]
+    fn decisions_follow_their_thresholds() {
+        let kernel = Kernel::new(ZeroAbortZk, 25, (1u128 << 50) / 20).unwrap();
+        for (i, residue) in [0i8, 1, 2, 3, 1, 2, 3].into_iter().enumerate() {
+            let tau = (i as i128 * 37 - 90) * kernel.kappa / 11;
+            let sign = 1 - 2 * i128::from(tau < 0);
+            let r = (sign * i128::from(residue)) & 3;
+            let (abort, correction) = kernel.line(tau.abs(), r);
+            let pass = u128::MAX;
+            // A word maps to its top 100 bits, and the test is strict.
+            let edge = (abort as u128) << 28;
+            assert!(kernel.decide(tau, residue, [edge - 1, pass, pass]).is_none());
+            assert!(kernel.decide(tau, residue, [edge, pass, pass]).is_some());
+            let edge = (kernel.dummy[residue as usize] as u128) << 28;
+            assert!(kernel.decide(tau, residue, [pass, edge - 1, pass]).is_none());
+            let inward = kernel.decide(tau, residue, [pass, edge, pass]).unwrap();
+            // The largest word has the smallest logarithm, below every
+            // interval unless the first one starts at zero or below.
+            let first = kernel.outward(tau.abs(), r, correction)[0];
+            let expected = if r == 0 {
+                0
+            } else if first.0 <= 0 {
+                sign * r
+            } else {
+                sign * (r - 4)
+            };
+            assert_eq!(i128::from(inward), expected);
+            assert_eq!(i128::from(inward) & 3, i128::from(residue));
+            // A word whose scaled logarithm lies inside the first interval
+            // steps outward.
+            if r != 0 {
+                let target = (first.0.max(0) + first.1) / 2;
+                let exponent = q100::div(target as u128, kernel.cost_unit(), 100) as i128;
+                let word = (q100::exp_neg(exponent) as u128) << 28;
+                let out = kernel.decide(tau, residue, [pass, pass, word]).unwrap();
+                assert_eq!(i128::from(out), sign * r);
+            }
+        }
+    }
+
+    /// The exact one-coefficient analogue of a kernel step: points (c, z)
+    /// with z = y + c x, secret x, lift variance and sigma as given. Returns
+    /// (Z_0, L1) in Q100, where Z_0 is the mass of class 0 under the target
+    /// weight and L1 = sum over class-r points q of
+    /// |moved mass at q - weight(q) (Z_0 / Z_r) / (M M')|.
+    /// With `rejection` off the acceptance tests are skipped and the
+    /// comparison is with weight(q) Z_0 / Z_r, the normalized kernel.
+    fn one_step_l1(compact: bool, sigma: i128, x: i128, r: i128, rejection: bool) -> (i128, i128) {
+        use q100::{div, exp_neg, mul, ONE};
+        let kernel = Kernel::with(compact, (sigma * sigma) as u128, (x * x) as u128).unwrap();
+        let (variance, denom) = (kernel.variance, kernel.denom);
+        let weight = |c: i128, y: i128| {
+            let z = y + c * x;
+            let exponent = sigma * sigma * c * c + variance * z * z;
+            if exponent > 180 * denom {
+                return 0;
+            }
+            exp_neg(div(exponent as u128, 2 * denom as u128, 100) as i128)
+        };
+        let probability = |bound: i128| {
+            if bound <= 0 {
+                return ONE;
+            }
+            let exponent = div(bound as u128, kernel.cost_unit(), 100);
+            if exponent > 180 << 100 {
+                0
+            } else {
+                exp_neg(exponent as i128)
+            }
+        };
+        let reach = if compact { 56 } else { 84 };
+        let lines = 13 * sigma + reach * x;
+        let (mut z0, mut zr) = (0i128, 0i128);
+        let mut moved = std::collections::HashMap::<(i128, i128), i128>::new();
+        for y in -lines..=lines {
+            for c in (-reach..=reach).step_by(4) {
+                let w = weight(c, y);
+                z0 += w;
+                zr += weight(c + r, y);
+                if w == 0 {
+                    continue;
+                }
+                let tau = sigma * sigma * c + variance * (y + c * x) * x;
+                let sign = 1 - 2 * i128::from(tau < 0);
+                let reflected = (sign * r) & 3;
+                let (abort, correction) = kernel.line(tau.abs(), reflected);
+                let mut out = 0;
+                for (low, high) in kernel.outward(tau.abs(), reflected, correction) {
+                    assert!(low < high);
+                    out += probability(low) - probability(high);
+                }
+                assert!((0..=ONE).contains(&out));
+                let keep = if rejection {
+                    mul(ONE - abort, ONE - kernel.dummy[r as usize])
+                } else {
+                    ONE
+                };
+                let mass = mul(w, keep);
+                *moved.entry((c + sign * reflected, y)).or_default() += mul(mass, out);
+                *moved.entry((c + sign * (reflected - 4), y)).or_default() += mul(mass, ONE - out);
+            }
+        }
+        let scale = div(z0 as u128, zr as u128, 100) as i128;
+        let scale = if rejection {
+            mul(mul(scale, kernel.inv_m), kernel.inv_m_prime)
+        } else {
+            scale
+        };
+        let mut l1 = 0;
+        for y in -lines..=lines {
+            for c in (-reach - 4..=reach + 4).step_by(4) {
+                let expected = mul(weight(c + r, y), scale);
+                l1 += (moved.remove(&(c + r, y)).unwrap_or(0) - expected).abs();
+            }
+        }
+        assert!(moved.is_empty());
+        (z0, l1)
+    }
+
+    // Port of the audit's exact enumeration (lean-a finding 1). A step of
+    // the kernel must carry the target law of class 0 to the target law of
+    // class r scaled by 1/(M M'), at the largest admitted secret.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "about a minute unoptimized")]
+    fn one_step_carries_the_target_law_to_the_scaled_target_law() {
+        for (compact, sigma, x) in [(false, 40, 10), (true, 44, 10)] {
+            let (a, b) = Kernel::admission(compact);
+            assert!((a * x as u128) <= b * sigma as u128);
+            assert!((a * (x as u128 + 1)) > b * sigma as u128);
+            for r in 1..4 {
+                let (z0, l1) = one_step_l1(compact, sigma, x, r, true);
+                // Half the L1 distance per unit of input mass is below
+                // 2^-76. The enumeration itself rounds at about 2^-80.
+                assert!(l1 << 75 < z0, "compact {compact} r {r}: {l1} of {z0}");
+            }
+        }
+    }
+
+    // The same enumeration without the acceptance tests is the kernel that
+    // tags 2 to 4 ran before: its output differs from the simulator's law
+    // by about half the first harmonic. This keeps the test above honest.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "about a minute unoptimized")]
+    fn one_step_without_acceptance_drifts_by_the_first_harmonic() {
+        for r in 1..4 {
+            let (z0, l1) = one_step_l1(false, 40, 10, r, false);
+            assert!(l1 << 30 > z0, "r {r}: {l1} of {z0}");
+            assert!(l1 << 12 < z0);
         }
     }
 
@@ -617,7 +921,7 @@ mod tests {
         for profile in [ZeroAbortZk, StatisticalLhlZk, StatisticalLhlZk72] {
             let mut rng = blake3::Hasher::new_keyed(&[11; 32]).finalize_xof();
             let mut x = vec![57; 8 * PM60_D];
-            let width = 8 + profile.secret_rings();
+            let width = 8 + bank_width(profile, 0, false);
             let key = TerminalKey::from(expand(&[3; 32], width));
             let Commitment {
                 root: root_commitment,
@@ -657,4 +961,99 @@ mod tests {
             assert_eq!(verify(&key, &p, tr, &row, [0; 3]), Some(()));
         }
     }
+
+    #[test]
+    fn uniform_groups_are_reduced_and_index_each_coordinate_once() {
+        for two in [false, true] {
+            let rings = bank_width(StatisticalLhlZk72, 10, two);
+            let len = rings * PM60_D;
+            let mut bank: Vec<i64> = (0..len)
+                .map(|i| (((i * 37) % 8) as i64 - 4) * 32768 + 32767)
+                .collect();
+            let high_before: Vec<i64> = bank.iter().map(|&v| v & !32767).collect();
+            uniform_groups(
+                &mut bank,
+                two,
+                &mut |buf| getrandom::fill(buf).ok(),
+                |old, digit| (old & !32767) | digit,
+            )
+            .unwrap();
+            // Every coordinate stays in signed 18-bit range and preserves its independent 3 high bits.
+            for (&v, &hi) in bank.iter().zip(&high_before) {
+                assert!((-131072..131072).contains(&v));
+                assert_eq!(v & !32767, hi);
+            }
+            // Every 4-limb group visits distinct coordinates bijectively and has low 60 bits < P60.
+            let tie_len = mask_rings(two) * PM60_D;
+            let mut seen = vec![false; len];
+            for group in 0..(len / LIMBS) {
+                let mut low60 = 0u64;
+                for j in 0..LIMBS {
+                    let i = if group * LIMBS < tie_len {
+                        (group / PM60_D * LIMBS + j) * PM60_D + group % PM60_D
+                    } else {
+                        group * LIMBS + j
+                    };
+                    assert!(!seen[i], "duplicate pad index {i}");
+                    seen[i] = true;
+                    low60 |= ((bank[i] & 32767) as u64) << (15 * j);
+                }
+                assert!(low60 < P60, "unreduced low60 {low60} >= P60");
+            }
+            assert!(seen.into_iter().all(|b| b));
+        }
+    }
+
+    // prover.md F7 and F3: for the Module-LWE profiles the tie masks and
+    // Libra pads have their own rings ahead of the Gaussian secret, their
+    // limbs recombine to a residue below P60 exactly as the verifier's rows
+    // and the sumcheck read them, and `secret_rings()` Gaussian rings plus
+    // the error block stay outside every published relation.
+    #[test]
+    fn exposed_rings_are_uniform_and_leave_the_gaussian_secret_untouched() {
+        use spliff_verify::{
+            sumcheck::{pad_rings, DIGITS, PAD_START},
+            terminal::expand,
+        };
+        assert_eq!((1u128 << 60) - u128::from(P60), 399);
+        for (profile, rounds) in [(CompactZk, 0), (CompactZk, 14), (ZeroAbortZk, 0), (ZeroAbortZk, 9)] {
+            let exposed = exposed_rings(rounds, false);
+            let bank = bank_width(profile, rounds, false);
+            assert_eq!(exposed, MASK_RINGS + pad_rings(rounds, false));
+            assert_eq!(bank - exposed, profile.secret_rings());
+            assert!(profile.secret_rings() >= 24);
+            let mut rng = blake3::Hasher::new_keyed(&[9; 32]).finalize_xof();
+            let key = TerminalKey::from(expand(&[5; 32], 2 + bank));
+            let mut x = vec![1; 2 * PM60_D];
+            commit(&key, &mut x, profile, rounds, &mut rng).unwrap();
+            let bank = &x[2 * PM60_D..];
+            assert!(norm(bank) <= blind_budget(profile));
+            // Digits are centered 15-bit values. A tie mask coefficient is
+            // sum_l 2^(15 l) d_l over rings 4i..4i+4 at one coefficient.
+            let offset: u128 = DIGITS.iter().map(|&d| u128::from(d) * 16384).sum();
+            let residue = |digits: [i64; LIMBS]| {
+                assert!(digits.iter().all(|d| (-16384..16384).contains(d)));
+                let v: i128 = digits.iter().zip(DIGITS).map(|(&d, w)| i128::from(d) * w as i128).sum();
+                (v + offset as i128) as u128
+            };
+            for tie in 0..MASK_RINGS / LIMBS {
+                assert!((0..LIMBS).all(|l| bank[(tie * LIMBS + l) * PM60_D] == 0));
+                for k in 1..PM60_D {
+                    let v = residue(core::array::from_fn(|l| bank[(tie * LIMBS + l) * PM60_D + k]));
+                    assert!(v < u128::from(P60));
+                }
+            }
+            // A pad coefficient is four consecutive coordinates from PAD_START.
+            let pads = &bank[PAD_START..exposed * PM60_D];
+            assert_eq!(pads.len(), pad_rings(rounds, false) * PM60_D);
+            for group in pads.chunks_exact(LIMBS) {
+                assert!(residue(group.try_into().unwrap()) < u128::from(P60));
+            }
+            // The rest is the sigma = 2^16 Gaussian: far wider than 15 bits.
+            let secret = &bank[exposed * PM60_D..];
+            assert_eq!(secret.len(), (profile.secret_rings() + profile.rank()) * PM60_D);
+            assert!(secret.iter().filter(|v| v.abs() > 16384).count() > secret.len() / 2);
+        }
+    }
+
 }

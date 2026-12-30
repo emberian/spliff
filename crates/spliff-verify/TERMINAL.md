@@ -25,12 +25,16 @@ assert!(vk.verify_with_profile(&statement, &bytes, profile));
 profile. Use `verify_with_profile` to pin the tag. The two statistical
 tags share parameters and remain distinct in the wire format and transcript.
 
-| Profile | Tag | Rank | Base secret rings | Rice k | Lift |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| CompactZk | 1 | 22 | 24 | 24 | 32 B |
-| ZeroAbortZk | 2 | 24 | 26 | 25 | 32 B |
-| StatisticalLhlZk | 3 | 26 | 78 | 26 | 32 B |
-| StatisticalLhlZk72 | 4 | 26 | 78 | 26 | 32 B |
+| Profile | Tag | Rank | Secret rings | Bank rings at `r` rounds | Rice k | Lift |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| CompactZk | 1 | 22 | 24 | 12 + (r + 1) + 24 | 24 | 32 B |
+| ZeroAbortZk | 2 | 24 | 26 | 12 + (r + 1) + 26 | 25 | 32 B |
+| StatisticalLhlZk | 3 | 26 | 78 | 78 + (r + 1) | 26 | 32 B |
+| StatisticalLhlZk72 | 4 | 26 | 78 | 78 + (r + 1) | 26 | 32 B |
+
+The bank column is [`bank_width(profile, r, false)`](src/sumcheck.rs) for
+`r > 0`. At `r = 0` the `r + 1` pad rings are absent: 36, 38, 78 and 78.
+The rank-sized error block follows the bank and is not counted in it.
 
 The 72 suffix identifies a legacy wire tag. Both statistical tags use
 78 secret rings. The [codec](../spliff-core/src/codec.rs) uses the listed
@@ -41,17 +45,56 @@ The v2 magic is `SPLF60\x02\x00`. The decoder rejects v1 receipts.
 
 ### Blind bank and Libra
 
-The base counts above exclude the rank-sized error block and the additional
-Libra capacity. [`bank_width`](src/sumcheck.rs) adds dedicated capacity for
-a direct sumcheck with `r > 0` rounds.
-
-The column gets `r + 1` extra rings. Folded PCS leaves and replay openings
-use `r = 0` and add no direct sumcheck pads. A 14-round statistical opening
-therefore uses 93 secret and pad rings. The mask positions
-are already included in the base bank. Four radix-2¹⁵ limbs encode each
-mask coefficient. The direct sumcheck uses two zero-Boolean-sum basis
+Each tie has a mask, and each coefficient of a mask is four radix-2¹⁵
+limbs held in four consecutive rings: 3 ties, 12 mask rings
+(`MASK_RINGS`). A direct sumcheck of `r > 0` rounds reads `2r + 2` Libra
+pads, each eight coefficients of four limbs: `r + 1` pad rings
+(`pad_rings`). Folded PCS leaves and replay openings use `r = 0` and have
+no pad rings. The direct sumcheck uses two zero-Boolean-sum basis
 polynomials per round and two dummy rows for the final multiplicands.
 The verifier transposes their evaluation into the same committed opening.
+
+Mask and pad rings are the only bank rings that enter a published linear
+relation: a tie ring is a mask plus a linear function of the witness, and
+a sumcheck message is a pad combination plus a function of the witness.
+The prover draws each four-limb group so that its sum is exactly uniform
+modulo `P60 = 2^60 - 399`: 60 random bits, rejected when at least `P60`,
+split into four 15-bit digits. Four independent 15-bit digits would leave
+399 residues with double mass, a bias of `2^-51.36` per published value.
+The constant coefficient of each mask ring is zero, since the verifier
+checks the constant coefficient of each tie.
+
+**CompactZk and ZeroAbortZk.** The bank is the 12 mask rings, then the pad
+rings, then `secret_rings()` rings with a discrete Gaussian of width
+`2^16`. The mask and pad digits are centered (`digit - 16384`). The
+Gaussian rings and the error block (also width `2^16`) enter no published
+relation. Given a candidate witness, the mask and pad digits are
+determined by the receipt, so the root hides the witness exactly when
+`A s + e` does for the Gaussian `s` and `e`: a Module-LWE instance over
+`q = P60` with `64 * secret_rings()` secret and `64 * rank` error
+coordinates. The primal uSVP core-SVP heuristic (GSA, `0.292 b` classical
+and `0.265 b` quantum) gives the following. No theorem here covers these
+numbers, and the rounding of the root is not credited.
+
+| Profile | Secret coordinates | Samples | BKZ block | Classical | Quantum |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| CompactZk | 1,536 | 1,408 | 573 | 2^167 | 2^152 |
+| ZeroAbortZk | 1,664 | 1,536 | 626 | 2^183 | 2^166 |
+
+Earlier builds took the first 12 Gaussian rings as mask rings and the
+next ones as pads, which left 12 or 14 rings outside every
+published relation (block size 161 or 205 by the same estimate, if the
+exposed digits are counted as known).
+
+**Statistical tags.** The salt bank has 78 rings of centered 18-bit
+coordinates from the OS, and the masks are its first 12 rings. The low 15
+bits of each limb carry the uniform residue and the three high bits stay
+independent, so each mask or pad sum is exactly uniform and each limb
+keeps three bits that no published value determines. The salt budget
+counts the 3 tie rings as leakage against the salt entropy and requires
+the remainder to cover the 26-ring root for each of the 255 nonempty
+slot supports. Pad rings are added on top: a pad ring holds 1,152 bits
+and publishes 960. A 14-round statistical opening uses 93 bank rings.
 
 ### Three ties
 
@@ -81,15 +124,52 @@ a sorted exception list encodes other carries. The centered rounding
 residual counts toward the squared norm bound `2 N 2^(2k)`. All three
 exact tie images enter the nonce.
 
+### Response sampler
+
+The response is drawn by the Whiteout mod-4 kernel (ePrint 2026/3534,
+Def. 2.5) in every profile. The start is a lift in `4Z^64` of width 4
+(CompactZk) or 6 and a discrete Gaussian response of width `2^k`. The
+nonce digest gives 64 residues, and each of 64 steps moves one lift
+coefficient to its residue class along the line through the secret. A
+step first accepts with probability `N_r / (M N_0)`, the ratio of the two
+class masses of its line, and with the independent probability
+`theta(0) / (M' theta(r))`. For exact arithmetic a step then accepts with
+probability `1 / (M M')` for every secret and every label, and the
+accepted lift and response have the law the simulator samples without
+the secret. An abort restarts with a fresh mask, nonce and label.
+
+| Profile | Lift width | Admitted secret | `M - 1` | `M' - 1` | Abort per attempt |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| CompactZk | 4 | `‖x‖ <= 25σ/109` | 2.07e-4 | 1.07e-8 | 1.3e-2 |
+| others | 6 | `‖x‖ <= σ/4` | 4.77e-6 | 2^-61 | 3.1e-4 |
+
+Earlier builds of tags 2 to 4 skipped the acceptance step. Their accepted
+law then differed from the simulator's by about half the first Poisson
+harmonic of the line at each step, `2^-42` to `2^-50` at the old admission
+`5σ/42`. The prover redraws the bank at commitment time until its norm
+leaves room for a matrix of bits, so the admission test never depends on
+the witness for direct receipts. Callers with other witness-independent
+data (link pads) pass its squared norm to `commit_reserved`.
+
+Arithmetic is fixed point with fixed work per draw. A response coordinate
+of the start is within `2^-110` of the discrete Gaussian (Q127 weights, a
+128-bit threshold). The lift uses 128-bit tail thresholds. The acceptance
+and move thresholds of a step are Q100 values with error below `2^-88`.
+For at most `2^17` response coordinates the total over an attempt is below
+`2^-80`. The unit tests enumerate one step exactly on a one-coefficient
+analogue at the largest admitted secret and bound its L1 error by `2^-75`;
+the same enumeration without the acceptance step differs by more than
+`2^-30`. No Lean theorem covers the fixed-point arithmetic.
+
 ## Limits and tests
 
 These profiles are experimental. The statistical profiles draw their
 centered 18-bit salt from the OS. The response sampler uses a separately
-seeded BLAKE3 stream and finite Q63 weights. CompactZk uses floating-point
-acceptance tests and permits up to 128 attempts. The normalized profiles
-permit up to eight attempts. Proving can return `ProveError::Response`.
-The parameter counts alone establish neither statistical hiding of the
-complete transcript nor constant-time execution.
+seeded BLAKE3 stream. CompactZk permits up to 128 attempts and the other
+profiles eight. Proving can return `ProveError::Response`. The response
+sampler has no secret-dependent branch or table index, but nothing here
+establishes constant-time execution of the compiled code, and the
+commitment and sumcheck arithmetic are not covered at all.
 
 The profile test uses 44 five-wire AND rows and a separate 19-table
 replay fixture. To measure warmed native medians for the full direct

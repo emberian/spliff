@@ -205,13 +205,17 @@ pub fn compact_operator_bound(c: &[i8; PM60_D]) -> bool {
     operator_bound(c, 80)
 }
 
+/// Operator bound on the lift for the three-party tag. Its parties retry
+/// in public above it, and their rejection widths rely on it.
+pub const CO_SPLIFF_OPERATOR: i128 = 24;
+
 pub fn profile_operator_bound(profile: TerminalProfile, c: &[i8; PM60_D]) -> bool {
     operator_bound(
         c,
-        if profile == TerminalProfile::CompactZk {
-            80
-        } else {
-            160
+        match profile {
+            TerminalProfile::CompactZk => 80,
+            TerminalProfile::CoSpliffZk => CO_SPLIFF_OPERATOR,
+            _ => 160,
         },
     )
 }
@@ -417,7 +421,7 @@ pub(crate) fn verify_and_summarize<'a>(
     let width = linear[0].len();
     if linear.iter().any(|row| row.len() != width)
         || root.len() != rank
-        || width <= profile.secret_rings()
+        || width <= crate::sumcheck::bank_width(profile, 0, false)
         || width > key.slots.len() / PM60_RANK
     {
         return None;

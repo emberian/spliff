@@ -40,7 +40,10 @@ impl FoldBinding {
         let mut rows = Rows::default();
         let mut targets = Targets::default();
         for (index, row) in rows.iter_mut().enumerate() {
-            row.resize(LEAF + p.profile.secret_rings(), [0; PM60_D]);
+            row.resize(
+                LEAF + crate::sumcheck::bank_width(p.profile, 0, false),
+                [0; PM60_D],
+            );
             let mut target = [0; PM60_D];
             for (t, src) in self.image.iter().zip(key.chunks_exact(stride)) {
                 let k = tr.draw_u64_p60(b"image");

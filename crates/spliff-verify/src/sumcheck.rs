@@ -30,30 +30,55 @@ pub const DIGITS: [u64; LIMBS] = [1, 1 << 15, 1 << 30, 1 << 45];
 pub const MASK_RINGS: usize = TIES * LIMBS;
 pub const PAD_START: usize = MASK_RINGS * PM60_D;
 
-/// Dedicated Libra pad rings (`rounds + 1` on 1-col, `(rounds + 1).div_ceil(2)` per col on 2-col)
-/// allocated on top of the base MLWE / Statistical-LHL secret bank so deep sumchecks never
-/// exhaust pad capacity (`CompactZk` at `rounds >= 12`) and never cannibalize LHL salt entropy.
-pub const fn bank_width(profile: TerminalProfile, rounds: usize, two: bool) -> usize {
-    let pads = if rounds == 0 {
+/// Rings holding the tie masks: one 12-ring block per column for the
+/// diagonal masks, and a second block per column for the cross terms.
+pub const fn mask_rings(two: bool) -> usize {
+    if two {
+        2 * MASK_RINGS
+    } else {
+        MASK_RINGS
+    }
+}
+
+/// Rings holding the Libra pads of a direct sumcheck. A sumcheck of `r`
+/// rounds reads `2r + 2` pads of 32 coefficients, that is `r + 1` rings.
+pub const fn pad_rings(rounds: usize, two: bool) -> usize {
+    if rounds == 0 {
         0
     } else if two {
         (rounds + 1).div_ceil(2)
     } else {
         rounds + 1
-    };
-    let base = match (profile, two) {
-        // Two roots, one diagonal and two cross terms per tie. With only
-        // 14 error rings credited per column, one slot supplies
-        // 2 * (8 * (92 + 14) - 12) * 18 = 30,096 bits vs 61 * 480 + 264.
-        (TerminalProfile::StatisticalLhlZk | TerminalProfile::StatisticalLhlZk72, true) => 92,
-        (p, _) => p.secret_rings(),
-    };
-    let min_needed = (if two { 2 * MASK_RINGS } else { MASK_RINGS }) + pads;
-    let total = base + pads;
-    if total > min_needed {
-        total
-    } else {
-        min_needed
+    }
+}
+
+/// Mask and pad rings lead the bank. Their four-limb sums enter published
+/// linear relations: each tie ring and each sumcheck message is one of
+/// them plus a function of the witness.
+pub const fn exposed_rings(rounds: usize, two: bool) -> usize {
+    mask_rings(two) + pad_rings(rounds, two)
+}
+
+/// Bank rings per column, excluding the rank-sized error block.
+///
+/// `CompactZk` and `ZeroAbortZk`: the exposed rings, then
+/// `secret_rings()` Gaussian rings that enter no published relation.
+/// With the error block these are the Module-LWE secret of the root.
+///
+/// Statistical tags: the salt bank has `secret_rings()` rings (92 with
+/// two columns) and the tie masks are its first rings. Their sums are
+/// counted against the salt entropy as leakage of the tie rings. Pad
+/// rings are added on top, since each pad ring publishes fewer bits than
+/// it holds.
+pub const fn bank_width(profile: TerminalProfile, rounds: usize, two: bool) -> usize {
+    match profile {
+        TerminalProfile::StatisticalLhlZk | TerminalProfile::StatisticalLhlZk72 => {
+            // Two roots, one diagonal and two cross terms per tie. With only
+            // 14 error rings credited per column, one slot supplies
+            // 2 * (8 * (92 + 14) - 12) * 18 = 30,096 bits vs 61 * 480 + 264.
+            (if two { 92 } else { profile.secret_rings() }) + pad_rings(rounds, two)
+        }
+        _ => exposed_rings(rounds, two) + profile.secret_rings(),
     }
 }
 
@@ -144,7 +169,7 @@ pub(crate) fn masked_row(
     // Pack only the occupied pad coefficients, in the same order as
     // the two banks. Do not transform the unused suffix of either bank.
     let start = columns * MASK_RINGS;
-    let capacity = (bank_len - start) * PM60_D;
+    let capacity = pad_rings(point.len(), two) * PM60_D;
     let mut pads = Vec::with_capacity((2 * point.len() + 2) * 8 * LIMBS);
     let mut add_pad = |weight: Slot8, mix: Slot8| {
         for k in transpose_product(mix, weight).0 {
@@ -401,7 +426,14 @@ mod tests {
         let mut tr = Transcript::cascade();
         for n in [1, 2, 3] {
             tables[1].active_rows = n;
-            for bits in [[0, 0], [0xad, 0x52], [255, 255]] {
+            let public_bits = (2 + n as usize) * 3;
+            let hi_mask = if public_bits % 8 == 0 {
+                0xff
+            } else {
+                (1u8 << (public_bits % 8)) - 1
+            };
+            for raw in [[0, 0], [0xad, 0x52], [255, 255]] {
+                let bits = [raw[0], raw[1] & hi_mask];
                 let sys = compile_mode(&plan, &tables, &bits, true).unwrap();
                 let rows = plan.bind(&tables, &bits, true).unwrap();
                 assert_eq!((rows.0, rows.1), (sys.coords, sys.equations.len()));
@@ -423,8 +455,12 @@ mod tests {
                     )
                 );
             }
+            if hi_mask != 0xff {
+                assert!(plan.bind(&tables, &[0, !hi_mask], true).is_none());
+            }
         }
         assert!(plan.bind(&tables, &[0], true).is_none());
+        assert!(plan.bind(&tables, &[0, 0, 0], true).is_none());
         assert!(plan.bind(&tables, b"aaSPLIFF-APP\x01", true).is_none());
         tables[0].active_rows = u64::MAX;
         assert!(plan.bind(&tables, &[0; 2], true).is_none());

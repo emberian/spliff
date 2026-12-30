@@ -8,6 +8,7 @@ extern crate alloc;
 
 pub mod b4;
 pub mod codec;
+pub mod q100;
 pub mod field;
 pub mod srel;
 pub mod transcript;

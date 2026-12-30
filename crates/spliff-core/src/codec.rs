@@ -15,6 +15,10 @@ pub enum TerminalProfile {
     StatisticalLhlZk = 3,
     /// Same parameters as StatisticalLhlZk, with a distinct legacy wire tag.
     StatisticalLhlZk72 = 4,
+    /// Three-party co-SPLIFF direct receipts only. Rejection-sampled
+    /// response of three summed Gaussians, statistically hidden root.
+    /// The ordinary parser and `from_tag` do not accept this tag.
+    CoSpliffZk = 5,
 }
 
 impl TerminalProfile {
@@ -27,11 +31,15 @@ impl TerminalProfile {
             _ => None,
         }
     }
+    /// The three-party tag, parsed only by the co-SPLIFF entry points.
+    pub fn from_co_spliff_tag(tag: u8) -> Option<Self> {
+        (tag == Self::CoSpliffZk as u8).then_some(Self::CoSpliffZk)
+    }
     pub const fn rank(self) -> usize {
         match self {
             Self::CompactZk => 22,
             Self::ZeroAbortZk => 24,
-            Self::StatisticalLhlZk | Self::StatisticalLhlZk72 => 26,
+            Self::StatisticalLhlZk | Self::StatisticalLhlZk72 | Self::CoSpliffZk => 26,
         }
     }
     pub const fn secret_rings(self) -> usize {
@@ -40,6 +48,9 @@ impl TerminalProfile {
             Self::ZeroAbortZk => 26,
             // Both statistical tags use the same three-tie salt budget.
             Self::StatisticalLhlZk | Self::StatisticalLhlZk72 => 78,
+            // Free rings only: they enter the root and no published
+            // relation. Tie masks and Libra pads are counted separately.
+            Self::CoSpliffZk => 109,
         }
     }
     pub const fn rice(self, columns: u8) -> u32 {
@@ -52,6 +63,8 @@ impl TerminalProfile {
             Self::CompactZk => 24,
             Self::ZeroAbortZk => 25,
             Self::StatisticalLhlZk | Self::StatisticalLhlZk72 => 26,
+            // Three parties each add a Gaussian of width 2^29.
+            Self::CoSpliffZk => 30,
         }
     }
 }
@@ -330,6 +343,41 @@ pub fn rice_unpack_with_norm(
     (padded && norm_sq <= max_norm_sq).then_some((out, norm_sq))
 }
 
+/// Q127 arithmetic for the fixed-work Gaussian.
+#[cfg(feature = "std")]
+pub(crate) mod fixed {
+    pub const ONE: u128 = 1 << 127;
+    /// exp(-1/16) in Q127.
+    pub const DECAY: u128 = 159832850265308889904695081996280803007;
+    /// 4 sqrt(2 pi) in Q123, the mass of one progression in Q123 weights.
+    pub const MASS: u128 = 106620175285298127452718589299709918091;
+    /// exp(-50^2/32) < 2^-112: the dropped tail of either direction.
+    pub const STEPS: usize = 50;
+
+    /// floor(a b / 2^128).
+    #[inline(always)]
+    pub const fn mulhi(a: u128, b: u128) -> u128 {
+        let (a1, a0) = (a >> 64, a & 0xffff_ffff_ffff_ffff);
+        let (b1, b0) = (b >> 64, b & 0xffff_ffff_ffff_ffff);
+        let (m1, m2) = (a1 * b0, a0 * b1);
+        let carry = ((a0 * b0) >> 64)
+            + (m1 & 0xffff_ffff_ffff_ffff)
+            + (m2 & 0xffff_ffff_ffff_ffff);
+        a1 * b1 + (m1 >> 64) + (m2 >> 64) + (carry >> 64)
+    }
+
+    /// Horner series for exp(-x), 0 <= x <= 3/32 in Q127. The omitted
+    /// term (3/32)^23/23! is below 2^-150.
+    #[inline(always)]
+    pub fn exp_neg(x: u128) -> u128 {
+        let mut acc = ONE;
+        for i in (1..=22).rev() {
+            acc = ONE - mulhi(x << 1, acc) / i;
+        }
+        acc
+    }
+}
+
 /// Bucketed cumulative distribution table with a within-bucket rejection
 /// correction. This sampler is variable time. Use a fresh secret XOF stream
 /// for every proof, independent of the public transcript.
@@ -403,14 +451,17 @@ impl DiscreteGaussian {
     /// Fixed-work discretized Gaussian for the terminal. Choose a uniform
     /// residue modulo sigma/4, then draw along that progression. Its mass
     /// is 4 sqrt(2 pi) up to Poisson terms starting at exp(-32 pi^2).
-    /// The Q63 recurrence and 64-bit threshold introduce rounding error.
+    /// Weights are Q127, the threshold has 128 random bits, and each
+    /// direction scans `FIXED_STEPS` intervals. Rounding, the 128-bit grid
+    /// and the truncated tail (below 2^-112 of the mass) leave each draw
+    /// within 2^-110 of the exact law in total variation.
     /// There are no secret-indexed table lookups or rejection loops.
     pub fn sample_fixed(&mut self) -> i64 {
         self.fixed_batch::<1>()[0]
     }
 
     /// Interleave four independent recurrence chains. Consumes the same
-    /// two consecutive stream words per draw as repeated sample_fixed().
+    /// three consecutive stream words per draw as repeated sample_fixed().
     pub fn fill_fixed(&mut self, dst: &mut [i64]) {
         let (groups, tail) = dst.as_chunks_mut::<4>();
         for group in groups {
@@ -421,59 +472,31 @@ impl DiscreteGaussian {
         }
     }
 
-    fn fixed_batch<const N: usize>(&mut self) -> [i64; N] {
-        const ONE: u64 = 1 << 63;
-        const DECAY: u64 = 8664556174609911609; // exp(-1/16) in Q63
-        const MASS: u64 = 11559782567510551730; // 4 sqrt(2 pi) in Q60
-        #[inline]
-        const fn mul(x: u64, y: u64) -> u64 {
-            ((x as u128 * y as u128 + (1 << 62)) >> 63) as u64
-        }
-        // Horner series for exp(-x) with 0 <= x <= 3/32.
-        fn exp_neg(x: u64) -> u64 {
-            let mut acc = ONE;
-            for i in (1..=12).rev() {
-                acc = ONE - mul(x, acc) / i;
-            }
-            acc
-        }
-        let step = self.bucket * 4;
+    /// Two consecutive stream words, low word first.
+    pub fn wide(&mut self) -> u128 {
+        let low = u128::from(self.word());
+        low | (u128::from(self.word()) << 64)
+    }
 
-        // Even starting both factors at their maximal Q63 value, the
-        // rounded recurrence reaches weight zero after 39 updates.
-        const STEPS: usize = 39;
-        // This is an upper bound by monotonicity of rounded unsigned
-        // multiplication. Zero is absorbing, so the old steps 39..48
-        // cannot change the sampled interval.
-        const _: () = {
-            let (mut w, mut r) = (ONE, ONE);
-            let mut j = 0;
-            while j < STEPS {
-                w = mul(w, r);
-                r = mul(r, DECAY);
-                j += 1;
-            }
-            assert!(w == 0);
-        };
-        // The ratio starts at exp(-x) with x >= 1/32 and stays below
-        // ONE, so it can be doubled exactly. Round the high half using
-        // the top bit of the low half, as in mul(a,b).
-        #[inline(always)]
-        fn advance(a: u64, b: u64) -> u64 {
-            let p = u128::from(a) * u128::from(b << 1);
-            (p >> 64) as u64 + ((p as u64) >> 63)
-        }
+    /// -ln(U) in Q100 for a uniform 128-bit U, within 2^-93.
+    pub fn neg_log_q100(&mut self) -> i128 {
+        crate::q100::neg_log(self.wide())
+    }
+
+    fn fixed_batch<const N: usize>(&mut self) -> [i64; N] {
+        use fixed::*;
+        let step = self.bucket * 4;
         let inputs: [_; N] = core::array::from_fn(|_| {
             let residue = self.word() & (step - 1);
-            let u = (u128::from(self.word()) * u128::from(MASS)) >> 61;
-            (residue, u as i128)
+            (residue, mulhi(self.wide(), MASS) as i128)
         });
-        let t = inputs.map(|(r, _)| r << (63 - step.ilog2()));
+        // Offsets are Q126 so that the reflected offset 1 - t may equal one.
+        let t = inputs.map(|(r, _)| u128::from(r) << (126 - step.ilog2()));
         let mut remaining = inputs.map(|(_, u)| u);
         let mut selected = [0i64; N];
-        for (offset, direction) in [(t, 1i64), (t.map(|v| ONE - v), -1)] {
-            let mut weight = offset.map(|x| exp_neg(mul(x, x) >> 5));
-            let mut ratio = offset.map(|x| exp_neg((ONE >> 5) + (x >> 4)));
+        for (offset, direction) in [(t, 1i64), (t.map(|v| (ONE >> 1) - v), -1)] {
+            let mut weight = offset.map(|x| exp_neg(mulhi(x << 1, x << 1) >> 4));
+            let mut ratio = offset.map(|x| exp_neg((ONE >> 5) + (x >> 3)));
             // Count completed intervals. After crossing u, every
             // subsequent subtraction contributes -1. If the first
             // direction already crossed, ignore the second entirely.
@@ -481,10 +504,10 @@ impl DiscreteGaussian {
             let mut count = [STEPS as i64; N];
             for _ in 0..STEPS {
                 for i in 0..N {
-                    remaining[i] -= i128::from(weight[i]);
+                    remaining[i] -= (weight[i] >> 4) as i128;
                     count[i] += (remaining[i] >> 127) as i64;
-                    weight[i] = advance(weight[i], ratio[i]);
-                    ratio[i] = advance(ratio[i], DECAY);
+                    weight[i] = mulhi(weight[i], ratio[i] << 1);
+                    ratio[i] = mulhi(ratio[i] << 1, DECAY);
                 }
             }
             for i in 0..N {
@@ -493,26 +516,6 @@ impl DiscreteGaussian {
             }
         }
         core::array::from_fn(|i| inputs[i].0 as i64 + selected[i] * step as i64)
-    }
-
-    /// -log(U) in Q62. Normalize the random word to [1/2,1) and
-    /// evaluate 2 atanh((1-u)/(1+u)) with a fixed number of terms.
-    pub fn neg_log_q62(&mut self) -> u128 {
-        const ONE: u128 = 1 << 62;
-        const LN2: u128 = 3196577161300663914;
-        let word = self.word();
-        let n = word.leading_zeros();
-        let u = (u128::from(word) << n) >> 2;
-        let u = u + u128::from(word == 0) * ONE;
-        let x = ((ONE - u) << 62) / (ONE + u);
-        let x2 = (x * x) >> 62;
-        let mut power = x;
-        let mut sum = 0;
-        for i in 0..21 {
-            sum += power / (2 * i + 1);
-            power = (power * x2) >> 62;
-        }
-        u128::from(n) * LN2 + 2 * sum
     }
 
     /// Gaussian rejection for z=y+shift. Check the shift with integers
@@ -574,39 +577,25 @@ mod tests {
     #[cfg(feature = "std")]
     #[test]
     fn fixed_batches_match_full_interval_scan() {
-        // Original Q63 recurrence and 48 intervals in each direction.
+        use super::fixed::*;
+        // The same Q127 recurrence as an explicit cumulative scan.
         fn reference(g: &mut DiscreteGaussian) -> i64 {
-            const ONE: u64 = 1 << 63;
-            const DECAY: u64 = 8664556174609911609; // exp(-1/16) in Q63
-            const MASS: u64 = 11559782567510551730; // 4 sqrt(2 pi) in Q60
-            #[inline]
-            fn mul(x: u64, y: u64) -> u64 {
-                ((u128::from(x) * u128::from(y) + (1 << 62)) >> 63) as u64
-            }
-            // Horner series for exp(-x) with 0 <= x <= 3/32.
-            fn exp_neg(x: u64) -> u64 {
-                let mut acc = ONE;
-                for i in (1..=12).rev() {
-                    acc = ONE - mul(x, acc) / i;
-                }
-                acc
-            }
             let step = g.bucket * 4;
             let residue = g.word() & (step - 1);
-            let u = (u128::from(g.word()) * u128::from(MASS)) >> 61;
-            let t = residue << (63 - step.ilog2());
+            let u = mulhi(g.wide(), MASS);
+            let t = u128::from(residue) << (126 - step.ilog2());
             let mut cumulative = 0u128;
             let mut selected = 0i64;
-            for (offset, direction) in [(t, 1i64), (ONE - t, -1)] {
-                let mut weight = exp_neg(mul(offset, offset) >> 5);
-                let mut ratio = exp_neg((ONE >> 5) + (offset >> 4));
-                for j in 0..48 {
-                    let next = cumulative + u128::from(weight);
+            for (offset, direction) in [(t, 1i64), ((ONE >> 1) - t, -1)] {
+                let mut weight = exp_neg(mulhi(offset << 1, offset << 1) >> 4);
+                let mut ratio = exp_neg((ONE >> 5) + (offset >> 3));
+                for j in 0..STEPS as i64 {
+                    let next = cumulative + (weight >> 4);
                     let index = direction * j - i64::from(direction < 0);
                     selected |= -i64::from((cumulative <= u) & (u < next)) & index;
                     cumulative = next;
-                    weight = mul(weight, ratio);
-                    ratio = mul(ratio, DECAY);
+                    weight = mulhi(weight, ratio << 1);
+                    ratio = mulhi(ratio << 1, DECAY);
                 }
             }
             residue as i64 + selected * step as i64
@@ -631,16 +620,38 @@ mod tests {
 
     #[cfg(feature = "std")]
     #[test]
-    fn fixed_sampler_and_log() {
+    fn fixed_weights_sum_to_the_progression_mass() {
+        use super::fixed::*;
+        // Each residue's two-sided Q123 weights must sum to MASS up to the
+        // accumulated rounding (below 2^-116 of the mass) and the dropped
+        // tails, so that a threshold beyond the scan has probability
+        // below 2^-110. This is the per-draw distance stated on sample_fixed.
+        assert_eq!(mulhi(ONE, ONE), ONE >> 1);
+        assert_eq!(mulhi(u128::MAX, u128::MAX), u128::MAX - 1);
+        assert_eq!(exp_neg(0), ONE);
+        // exp(-1/16) from the series agrees with the tabulated constant.
+        assert!(exp_neg(ONE >> 4).abs_diff(DECAY) < 1 << 6);
+        for t in [0u128, 1, ONE >> 3, ONE >> 2, (ONE >> 1) - 1, 3 * (ONE >> 3)] {
+            let mut total = 0u128;
+            for offset in [t, (ONE >> 1) - t] {
+                let mut weight = exp_neg(mulhi(offset << 1, offset << 1) >> 4);
+                let mut ratio = exp_neg((ONE >> 5) + (offset >> 3));
+                for _ in 0..STEPS {
+                    total += weight >> 4;
+                    weight = mulhi(weight, ratio << 1);
+                    ratio = mulhi(ratio << 1, DECAY);
+                }
+            }
+            assert!(total <= MASS + (1 << 12));
+            assert!(MASS - total.min(MASS) < 1 << 16, "{t}: {}", MASS - total.min(MASS));
+        }
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn fixed_sampler_moments() {
         let mut g =
             DiscreteGaussian::new(16, blake3::Hasher::new_keyed(&[5; 32]).finalize_xof()).unwrap();
-        let mut reference =
-            DiscreteGaussian::new(16, blake3::Hasher::new_keyed(&[5; 32]).finalize_xof()).unwrap();
-        for _ in 0..256 {
-            let word = reference.word();
-            let expected = -((word as f64) / (1u128 << 64) as f64).ln();
-            assert!((g.neg_log_q62() as f64 / (1u64 << 62) as f64 - expected).abs() < 2e-15);
-        }
         let mut mean = 0.;
         let mut variance = 0.;
         for _ in 0..8192 {
