@@ -93,7 +93,7 @@ impl Product {
                     if slope == F::ZERO && y == F::ONE {
                         continue;
                     }
-                    let small = y.0[1..] == [0; 7] && slope.0[1..] == [0; 7];
+                    let small = y.0[1..] == [0; 3] && slope.0[1..] == [0; 3];
                     for v in &mut prod {
                         *v = if !used {
                             y
@@ -287,7 +287,7 @@ mod tests {
         let mut tr = Transcript::new(&[9; 32], &[3; 32]);
         let planes: Vec<_> = (0..4)
             .map(|i| Plane {
-                weight: tr.draw_slot8(b"plane"),
+                weight: tr.draw_e4(b"plane"),
                 bytes: (0..32).map(|b| ((b + 1) * (i + 3) * 119) as u8).collect(),
             })
             .collect();
@@ -299,7 +299,7 @@ mod tests {
                     .fold(F::ZERO, |v, p| v.add(p.weight))
             })
             .collect();
-        let right: Vec<_> = (0..256).map(|_| tr.draw_slot8(b"right")).collect();
+        let right: Vec<_> = (0..256).map(|_| tr.draw_e4(b"right")).collect();
         let mut reference = Product::pair(dense.clone(), right.clone());
         let mut packed = Product::pair(dense, right);
         packed.planes = vec![planes, vec![]];
@@ -313,7 +313,7 @@ mod tests {
                 });
                 assert_eq!(y, expected);
             }
-            let x = tr.draw_slot8(b"bind");
+            let x = tr.draw_e4(b"bind");
             reference.bind(x);
             packed.bind(x);
             assert_eq!(packed.cols, reference.cols);

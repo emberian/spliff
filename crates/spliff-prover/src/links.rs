@@ -2,8 +2,9 @@
 //! a public-witness protocol. It discloses unmasked linear combinations.
 use crate::{stage1::GlobalFold, FusedTableEngine, ProveError, TableInputStream};
 use rayon::prelude::*;
-use spliff_core::PrivacyMode;
-use spliff_core::{field::signed60, OneHotChunkSpec as Chunk, Slot8 as F, SrelBundle, Transcript};
+use spliff_core::{
+    field::signed60, OneHotChunkSpec as Chunk, PrivacyMode, Slot8, SrelBundle, Transcript, E4 as F,
+};
 use spliff_verify::links::{
     fold::Layout,
     protocol::{self, eq_table, Channel, Query, Work},
@@ -186,7 +187,7 @@ impl<'a> Matrix<'a> {
 
 struct Sender<'a> {
     matrix: &'a Matrix<'a>,
-    slots: Vec<F>,
+    messages: Vec<F>,
     sparse: Option<twist::Sparse>,
     polys: Vec<Product>,
     partials: Vec<F>,
@@ -195,14 +196,14 @@ impl<'a> Sender<'a> {
     fn new(matrix: &'a Matrix<'a>) -> Self {
         Self {
             matrix,
-            slots: vec![],
+            messages: vec![],
             sparse: None,
             polys: vec![],
             partials: vec![],
         }
     }
     fn flush(&mut self, out: &mut Vec<u8>) {
-        for v in self.slots.drain(..) {
+        for v in self.messages.drain(..) {
             for x in v.0 {
                 out.extend(x.to_le_bytes());
             }
@@ -249,7 +250,7 @@ impl Channel for Sender<'_> {
                 self.partials[a]
             }
         };
-        self.slots.push(v);
+        self.messages.push(v);
         Some(v)
     }
     fn start(&mut self, work: Work<'_>) -> Option<()> {
@@ -258,7 +259,7 @@ impl Channel for Sender<'_> {
         self.polys = match work {
             Work::Index(terms, pt) => m.histograms(terms, pt)?,
             Work::Address(i, reads) => {
-                self.slots.reserve(
+                self.messages.reserve(
                     3 * spliff_verify::links::fold::width(&m.s.twist_memories[i].addr_chunks),
                 );
                 self.sparse = Some(m.sparse(i, reads)?);
@@ -297,7 +298,7 @@ impl Channel for Sender<'_> {
                 .map(|term| term.round(d))
                 .reduce_with(poly::plus)?
         };
-        self.slots.extend_from_slice(&y);
+        self.messages.extend_from_slice(&y);
         Some(y)
     }
     fn bind(&mut self, x: F) {
@@ -421,7 +422,7 @@ pub(crate) fn direct(
     l: &Layout,
     tr: &mut Transcript,
     x: &[i64],
-) -> Option<Vec<(F, F)>> {
+) -> Option<Vec<(Slot8, Slot8)>> {
     // The direct layout is a single column, followed in x by padding and masks.
     if l.k != 1 || l.m != sys.coords {
         return None;
@@ -433,8 +434,5 @@ pub(crate) fn direct(
     m.check()?;
     let mut io = Sender::new(&m);
     spliff_verify::small_links::tie(sys, s, l, tr, &mut io)?;
-    if io.slots.len() % 2 == 1 {
-        io.slots.push(F::ZERO)
-    }
-    Some(io.slots.chunks_exact(2).map(|x| (x[0], x[1])).collect())
+    Some(crate::pcs::E4Sink::from(io.messages).finish())
 }

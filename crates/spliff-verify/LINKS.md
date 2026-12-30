@@ -15,6 +15,31 @@ prover uses a standalone fold for large linked jobs, including an RV64IM
 run with 65,536 retirements. Both the linked RV64IM example and the unlinked
 65,536-row SHA-256 example return `needs_replay() == false`.
 
+## Field and encoding
+
+Hotwire, Shout and Twist use the same field as the folded Gram and PCS
+checks, E4 = F_p[T]/(T⁴ − ζ₁₆) with p = 2⁶⁰ − 399. Each message has
+four canonical residues. The transcript absorbs 32 bytes per value.
+SPLF60 packs two 60-bit residues in 15 bytes, so each E4 costs 30 bytes
+on the wire. A pair of Slot8 containers holds four E4 messages. Direct
+proofs zero-pad the last link pair before the matrix rounds. Folded
+proofs continue with the next E4 message and pad only at the end.
+
+Regenerate receipts containing the former Slot8 link messages. SPLF60
+keeps its outer header and separates nonlinear links with the
+`links/e4/v1` transcript label. Direct row links use `pm60/row-links/e4/v1`.
+The explicit format uses SPLL60 version 2.
+
+With fresh uniform interactive challenges, the [sumcheck error bound
+(Proposition 4.1)](https://people.cs.georgetown.edu/jthaler/ProofsArgsAndZK.pdf#page=37)
+for r rounds of individual degree at most d is r d / p⁴. For example,
+25 rounds of degree 12 contribute at most 300 / p⁴ < 2⁻²³¹. Each index,
+address, time and explicit projection round contributes at most 2 / p⁴.
+The row degree depends on the largest number of factors in a term.
+Sum these contributions over all checks in a relation. This bound covers
+the interactive reductions alone. Batching, the integer fold, commitment
+binding and Fiat–Shamir require separate analysis.
+
 ## Direct and folded openings
 
 In the direct layout, K is one. Each table begins immediately after the
@@ -22,14 +47,14 @@ last active row of its predecessor. Its coordinate count is
 `active_rows * num_wires`. Every pointer chunk gets a one-hot equation,
 including chunks declared only on a port. For a zero- or one-chunk Shout
 read the verifier transposes the public ROM into the committed wires at a
-fresh row point. Nonlinear links reduce to one Slot8 partial. Its eight
-base-field coordinates become eight linear equations in the same matrix
+fresh row point. Nonlinear links reduce to one E4 partial. Its four
+base-field coordinates become four linear equations in the same matrix
 sumcheck. The prover and verifier use the same checked layout throughout.
 
 In a standalone fold, a common panel width K lets the tables share column
 weights. The prover commits to PM60 block images before the tensor Bin1
 projection challenge. Multi-chunk Shout, Twist and Hotwire claims reduce
-to one Slot8 partial per column. The verifier checks these partials against
+to one E4 partial per column. The verifier checks these partials against
 the folded response in the batched E4 checks, alongside the linear ports,
 Gram equation and commitment tree. The recursive opening ends at the
 [three-tie terminal](TERMINAL.md). The terminal column count is independent
@@ -38,8 +63,8 @@ of K.
 The experimental CPU K=1024 fold applies to linked PM60 proofs with
 more than 512 rows in at least one table. The verifier identifies the
 schedule from the panel count, validates every table count, and uses a
-distinct `folded/v2/k1024` transcript domain. The normal K cap remains
-128. The explicit SPLL60 response is unchanged.
+distinct `folded/v3/k1024` transcript domain. The normal K cap remains
+128 for both ordinary folds and explicit responses.
 
 The optional `SPLIFF-APP\x01` trailer follows the dense public bits.
 The shared statement check matches the relation name and all active
@@ -87,15 +112,15 @@ active counts. The explicit prover then proceeds in four steps.
    linear and full symmetric Gram identities, all ports and every
    partial-evaluation tie. The projection product sumcheck uses fresh
    coins after Z. A purely linear link set uses direct integer products
-   for that check and has no Slot8 rounds.
+   for that check and has no sumcheck rounds.
 
 All integers in the explicit receipt are little-endian. In order, the
-fields are the eight-byte `SPLL60\x01\x00` magic, two 32-byte digests
+fields are the eight-byte `SPLL60\x02\x00` magic, two 32-byte digests
 (key and statement), one u64 count per table, K B4 images of 2560 u32
 residues, 256 signed i32 projections per column, K(K+1)/2 u32 Gram entries,
 link messages, 18 signed i16 responses per physical coordinate, folded
-unary ROM outputs as i128 and any projection messages. Each Slot8 is eight
-canonical u64 residues. Message dimensions come from the relation and
+unary ROM outputs as i128 and any projection messages. Each E4 is four
+canonical u64 residues (32 bytes). Message dimensions come from the relation and
 counts. The reader rejects truncation, excess data and out-of-range entries.
 
 ## Link equations
@@ -136,7 +161,7 @@ The row sumcheck combines all these terminal claims. Short tables use a
 zero corner for extra coordinates. Small indicator forms use delayed
 binding on packed bit planes for the first three coordinates when the
 table is large enough. Each byte selects a subset of the low-coordinate
-equality weights. Subsequent rounds fold dense Slot8 columns. The prover
+equality weights. Subsequent rounds fold dense E4 columns. The prover
 uses the integer interpolation grid from zero through the individual
 degree. The verifier absorbs each complete round before sampling its coin.
 
@@ -146,8 +171,10 @@ column. The remaining coordinates and the combined forms define a vector
 h on the M physical rows. The verifier checks the claimed evaluation
 against the K values z[a] = hᵀ W[:,a]. The explicit verifier checks
 hᵀ Z = zᵀ Alpha directly. The folded verifier batches this identity into
-the PCS opening. There is a single Slot8 value per column, independent of the number of
-tables and read ports.
+the PCS opening as hᵀ Z β = zᵀ Alpha β, with fresh E4 weights β.
+The panel and wire weights form one outer product per table. Only
+live panels contribute. Each column sends a single E4 partial regardless
+of the number of tables and read ports.
 
 ### Physical consumers of virtual reads
 

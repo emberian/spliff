@@ -8,49 +8,35 @@ use alloc::{vec, vec::Vec};
 use spliff_core::srel::{Port, WireLink};
 use spliff_core::{
     field::{pow60, signed60, P60},
-    lt_prefix_mle, OneHotChunkSpec as Chunk, Slot8 as F, SrelBundle, Transcript,
+    OneHotChunkSpec as Chunk, SrelBundle, Transcript, E4 as F,
 };
 
-pub use crate::sumcheck::cube as eq_table;
+use crate::folded::lt_prefix_e4;
+pub use crate::{pcs::draw_e4_vec as point, tensor_bin1::eq_e4 as eq_table};
 
 #[inline]
 fn rom_col_dot(col: &[i64], eq: &[F]) -> F {
-    const MASK60: u64 = (1u64 << 60) - 1;
-    let mut total = [0u64; 8];
-    for (cc, ec) in col.chunks(15).zip(eq.chunks(15)) {
-        let mut pos = [0u64; 8];
-        let mut neg = [0u64; 8];
-        let mut scaled = F::ZERO;
-        let mut has_scaled = false;
+    use spliff_core::field::canon60;
+
+    // Sixteen canonical residues fit in u64. Most indicator columns
+    // only need additions, including for negative unit coefficients.
+    let mut total = F::ZERO;
+    for (cc, ec) in col.chunks(16).zip(eq.chunks(16)) {
+        let mut sum = [0u64; 4];
         for (&x, &y) in cc.iter().zip(ec) {
-            if x == 0 {
-                continue;
-            } else if x == 1 {
-                for l in 0..8 {
-                    pos[l] += y.0[l];
-                }
-            } else if x == -1 {
-                for l in 0..8 {
-                    neg[l] += y.0[l];
-                }
-            } else {
-                scaled = scaled.add(y.scale(signed60(x.into())));
-                has_scaled = true;
+            let term = match x {
+                0 => continue,
+                1 => y,
+                -1 => F::ZERO.sub(y),
+                _ => y.scale(x.rem_euclid(P60 as i64) as u64),
+            };
+            for (dst, limb) in sum.iter_mut().zip(term.0) {
+                *dst += limb;
             }
         }
-        for l in 0..8 {
-            let p = spliff_core::field::canon60((pos[l] & MASK60) + (pos[l] >> 60) * 399);
-            let n = spliff_core::field::canon60((neg[l] & MASK60) + (neg[l] >> 60) * 399);
-            let diff = spliff_core::field::sub60(p, n);
-            let sum = spliff_core::field::add60(total[l], diff);
-            total[l] = if has_scaled {
-                spliff_core::field::add60(sum, scaled.0[l])
-            } else {
-                sum
-            };
-        }
+        total = total.add(F(sum.map(|x| canon60((x & ((1 << 60) - 1)) + (x >> 60) * 399))));
     }
-    F(total)
+    total
 }
 pub fn at(r: &[F], i: usize) -> F {
     if r.len() < usize::BITS as usize && i >= 1 << r.len() {
@@ -86,9 +72,6 @@ pub fn less(u: &[F], t: &[F]) -> F {
         v = v.mul(a.mul(b).add(lo.mul(F::ONE.sub(b)))).add(lo.mul(b));
     }
     v
-}
-pub fn point(tr: &mut Transcript, tag: &[u8], n: usize) -> Vec<F> {
-    (0..n).map(|_| tr.draw_slot8(tag)).collect()
 }
 pub type Linear = Vec<(usize, F)>;
 #[derive(Clone)]
@@ -172,7 +155,7 @@ pub trait Channel {
 }
 fn send(io: &mut dyn Channel, tr: &mut Transcript, q: Query<'_>) -> Option<F> {
     let v = io.value(q)?;
-    tr.absorb_slot8(&v);
+    tr.absorb_e4(&v);
     Some(v)
 }
 /// Lagrange interpolation at `0..=d` with precomputed factorial inverses (`0` `pow60` calls for `d <= 12`).
@@ -249,7 +232,7 @@ fn reduce(
     tr.absorb_bytes(b"sumcheck", tag);
     tr.absorb_u64(n as u64);
     tr.absorb_u64(d as u64);
-    tr.absorb_slot8(&claim);
+    tr.absorb_e4(&claim);
     let mut y = if matches!(work, Work::Address(..)) {
         Vec::with_capacity(3)
     } else {
@@ -263,9 +246,9 @@ fn reduce(
             return None;
         }
         for v in &y {
-            tr.absorb_slot8(v);
+            tr.absorb_e4(v);
         }
-        let x = tr.draw_slot8(b"variable");
+        let x = tr.draw_e4(b"variable");
         claim = interpolate(&y, x);
         io.bind(x);
         r.push(x);
@@ -316,7 +299,7 @@ fn index(
     outputs: &mut [Vec<F>],
 ) -> Option<F> {
     let zeta = point(tr, b"cycle", l.index_bits);
-    let mut expected = lt_prefix_mle(l.total as u64, &zeta);
+    let mut expected = lt_prefix_e4(l.total, &zeta);
     let mut terms = vec![];
     if let Some(hw) = &s.hotwire {
         let gamma = point(tr, b"state", hw.regions[0].2.len());
@@ -352,7 +335,7 @@ fn index(
             let addr = &hw.regions.iter().find(|r| r.0 == v.source_table)?.1;
             let pt = &tau[..row_log(l, t)];
             let read = send(io, tr, Query::Virtual(i, pt))?;
-            let coeff = tr.draw_slot8(b"operand");
+            let coeff = tr.draw_e4(b"operand");
             expected = expected.add(coeff.mul(read));
             terms.push(Index {
                 t,
@@ -375,7 +358,7 @@ fn index(
         for j in 0..rom.value_cols.len() {
             let read = send(io, tr, Query::Rom(i, j, pt))?;
             outputs[i].push(read);
-            let a = tr.draw_slot8(b"rom-output");
+            let a = tr.draw_e4(b"rom-output");
             expected = expected.add(a.mul(read));
             mix.push(a);
         }
@@ -511,7 +494,7 @@ fn twist(
         let mut expected = F::ZERO;
         let mut reads = vec![];
         for (mut read, val) in mems[i].drain(..) {
-            read.coeff = tr.draw_slot8(b"read");
+            read.coeff = tr.draw_e4(b"read");
             expected = expected.add(val.mul(read.coeff));
             reads.push(read);
         }
@@ -531,8 +514,8 @@ fn twist(
         if a.mul(v) != c {
             return None;
         }
-        let ra = tr.draw_slot8(b"read-pointer");
-        let rv = tr.draw_slot8(b"prefix-value");
+        let ra = tr.draw_e4(b"read-pointer");
+        let rv = tr.draw_e4(b"prefix-value");
         claim = claim.add(a.mul(ra)).add(v.mul(rv));
         // Offsets share all upper chunks. Group equal row weights by
         // combining their low forms before making the product.
@@ -615,7 +598,7 @@ fn bindings(
                 // Sum eq(tau,u) * (A(u) B(u) - P(u)) over Boolean rows u.
                 // Multiplying the two evaluations at tau would mix rows.
                 let t = usize::from(table);
-                let coin = tr.draw_slot8(b"product-tie");
+                let coin = tr.draw_e4(b"product-tie");
                 let operand = |wire, bits: u8| {
                     let mut form = Linear::new();
                     limb(&mut form, wire, bits.into(), F::ONE);
@@ -641,7 +624,7 @@ fn bindings(
             WireLink::Rom(i, j, w, n) => {
                 let v = roms.get(i as usize)?.get(j as usize)?;
                 let t = s.shout_roms[i as usize].reader_table;
-                let coin = tr.draw_slot8(b"shout-tie");
+                let coin = tr.draw_e4(b"shout-tie");
                 expected = expected.add(coin.mul(*v));
                 limb(
                     grouped.entry((t as usize, None)).or_default(),
@@ -653,7 +636,7 @@ fn bindings(
             }
             WireLink::Memory(i, w, n) => {
                 let t = s.twist_memories[i as usize].accessor_table;
-                let coin = tr.draw_slot8(b"twist-tie");
+                let coin = tr.draw_e4(b"twist-tie");
                 expected = expected.add(coin.mul(*memories.get(i as usize)?));
                 limb(
                     grouped.entry((t as usize, None)).or_default(),
@@ -666,7 +649,7 @@ fn bindings(
         };
         for off in (0..bits).step_by(32) {
             let n = (bits - off).min(32);
-            let coin = tr.draw_slot8(b"fixed-tie");
+            let coin = tr.draw_e4(b"fixed-tie");
             let mut add = |Port(t, r, w), weight| {
                 let t = t as usize;
                 // Transpose tall tables. A distinct equality polynomial
@@ -758,6 +741,7 @@ pub fn links(
     tr: &mut Transcript,
     io: &mut dyn Channel,
 ) -> Option<Opening> {
+    tr.absorb_bytes(b"links/e4/v1", &[]);
     let tau = point(tr, b"tau", l.row_bits);
     let mut rows = vec![];
     let mut memories: Vec<Vec<(Read, F)>> = (0..s.twist_memories.len()).map(|_| vec![]).collect();
@@ -812,7 +796,7 @@ pub fn links(
     };
     let mut rhs = F::ZERO;
     for (t, form, x) in forms {
-        let mix = tr.draw_slot8(b"column-batch");
+        let mix = tr.draw_e4(b"column-batch");
         rhs = rhs.add(mix.mul(x));
         for &(i, w) in form {
             op.weights[t][i] = op.weights[t][i].add(mix.mul(w));
@@ -874,6 +858,22 @@ pub fn projection(
 mod tests {
     use super::*;
     #[test]
+    fn rom_dot_matches_each_signed_coefficient() {
+        let mut tr = Transcript::new(&[7; 32], &[11; 32]);
+        let mut values = point(&mut tr, b"rom", 67);
+        values[..16].fill(F([P60 - 1; 4]));
+        let coefficients = [0, 1, -1, i64::MIN, i64::MAX, -(P60 as i64), P60 as i64 + 5];
+        let mut col = vec![1; 16];
+        col.extend((16..values.len()).map(|i| coefficients[i % coefficients.len()]));
+        for n in [0, 1, 15, 16, 17, 32, 67] {
+            let expected = col[..n].iter().zip(&values).fold(F::ZERO, |sum, (&k, &v)| {
+                sum.add(v.scale(signed60(k.into())))
+            });
+            assert_eq!(rom_col_dot(&col[..n], &values[..n]), expected);
+        }
+    }
+
+    #[test]
     fn cycle_and_time_weights_match_enumeration() {
         let mut tr = Transcript::new(&[0; 32], &[3; 32]);
         for n in 0..=8 {
@@ -885,16 +885,19 @@ mod tests {
             let mut shift = F::ZERO;
             let mut lt = F::ZERO;
             let mut prefix = F::ZERO;
+            let mut panels = F::ZERO;
             for (i, (&u, &v)) in a.iter().zip(&b).enumerate() {
+                panels = panels.add(u.mul(v));
+                assert_eq!(crate::b4_folded::eq_dot(&x, &t, i + 1), panels);
                 shift = shift.add(prev.mul(v));
                 lt = lt.add(prefix.mul(v));
-                assert_eq!(lt_prefix_mle(i as u64, &x), prefix);
+                assert_eq!(lt_prefix_e4(i, &x), prefix);
                 prev = u;
                 prefix = prefix.add(u);
             }
             assert_eq!(shift, shifted(&x, &t));
             assert_eq!(lt, less(&x, &t));
-            assert_eq!(prefix, lt_prefix_mle(a.len() as u64, &x));
+            assert_eq!(prefix, lt_prefix_e4(a.len(), &x));
         }
     }
 }

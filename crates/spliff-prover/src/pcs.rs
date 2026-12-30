@@ -258,20 +258,18 @@ pub struct E4Sink {
     buf: Vec<E4>,
 }
 
+impl From<Vec<E4>> for E4Sink {
+    fn from(buf: Vec<E4>) -> Self {
+        Self { buf }
+    }
+}
+
 impl E4Sink {
-    pub(crate) fn reserve_slot8(&mut self, count: usize) {
-        self.buf.reserve(2 * count + self.buf.len() % 2);
+    pub(crate) fn reserve_e4(&mut self, count: usize) {
+        self.buf.reserve(count);
     }
     pub fn push_e4(&mut self, v: E4) {
         self.buf.push(v);
-    }
-    pub fn push_slot8(&mut self, s: Slot8) {
-        if self.buf.len() % 2 != 0 {
-            self.buf.push(E4::ZERO);
-        }
-        let (a, b) = E4::unpack_pair(s);
-        self.buf.push(a);
-        self.buf.push(b);
     }
     pub fn finish(mut self) -> Vec<(Slot8, Slot8)> {
         while self.buf.len() % 4 != 0 {

@@ -61,20 +61,7 @@ impl Transcript {
     }
 
     pub fn draw_e4(&mut self, tag: &[u8]) -> E4 {
-        let seed = self.squeeze_digest(tag);
-        let mut xof = blake3::Hasher::new_keyed(&seed).finalize_xof();
-        let mut out = [0u64; 4];
-        let mut i = 0;
-        while i < 4 {
-            let mut buf = [0u8; 8];
-            xof.fill(&mut buf);
-            let w = u64::from_le_bytes(buf) & ((1u64 << 60) - 1);
-            if w < P60 {
-                out[i] = w;
-                i += 1;
-            }
-        }
-        E4(out)
+        E4(self.draw_limbs(tag))
     }
 
     pub fn squeeze_digest(&mut self, tag: &[u8]) -> [u8; 32] {
@@ -99,9 +86,13 @@ impl Transcript {
     }
 
     pub fn draw_slot8(&mut self, tag: &[u8]) -> Slot8 {
+        Slot8(self.draw_limbs(tag))
+    }
+
+    fn draw_limbs<const N: usize>(&mut self, tag: &[u8]) -> [u64; N] {
         let seed = self.squeeze_digest(tag);
         let mut xof = blake3::Hasher::new_keyed(&seed).finalize_xof();
-        let mut out = [0u64; 8];
+        let mut out = [0u64; N];
         let mut i = 0;
         // Read each XOF block once. Rejection still consumes consecutive
         // little-endian words, and the reader is local to this challenge.
@@ -114,7 +105,7 @@ impl Transcript {
                     out[i] = w;
                     i += 1;
                     if i == out.len() {
-                        return Slot8(out);
+                        return out;
                     }
                 }
             }
@@ -183,6 +174,30 @@ impl Transcript {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn extension_draws_follow_the_scalar_xof_stream() {
+        let mut tr = Transcript::new(&BEGIN_DOMAIN, &[42; 32]);
+        for _ in 0..16 {
+            let mut four = tr.clone();
+            let mut eight = tr.clone();
+            let seed = tr.squeeze_digest(b"point");
+            let mut xof = blake3::Hasher::new_keyed(&seed).finalize_xof();
+            let words: [u64; 8] = core::array::from_fn(|_| loop {
+                let mut buf = [0; 8];
+                xof.fill(&mut buf);
+                let w = u64::from_le_bytes(buf) & ((1 << 60) - 1);
+                if w < P60 {
+                    break w;
+                }
+            });
+            assert_eq!(four.draw_e4(b"point").0, words[..4]);
+            assert_eq!(eight.draw_slot8(b"point").0, words);
+            let next = tr.squeeze_digest(b"next");
+            assert_eq!(four.squeeze_digest(b"next"), next);
+            assert_eq!(eight.squeeze_digest(b"next"), next);
+        }
+    }
+
     #[test]
     fn typed_prefixes_and_domains() {
         let digest = |domain: &[u8; 32], write: fn(&mut Transcript)| {

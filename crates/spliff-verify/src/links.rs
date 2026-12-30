@@ -16,7 +16,22 @@ use bin1::{Bin1, R};
 pub use fold::MAGIC;
 use fold::{bits, Layout, Row, TAU};
 use protocol::{Channel, Query, Work};
-use spliff_core::{b4, field::P60, Slot8 as F, B4_N};
+use spliff_core::{b4, field::P60, B4_N, E4 as F};
+
+// Both standalone layouts read the same packed E4 stream. Only the
+// direct layout ends it early to resume the matrix rounds.
+impl Channel for crate::pcs::E4Cursor<'_> {
+    fn value(&mut self, _: Query<'_>) -> Option<F> {
+        self.next_e4()
+    }
+    fn start(&mut self, _: Work<'_>) -> Option<()> {
+        Some(())
+    }
+    fn round(&mut self, d: usize) -> Option<Vec<F>> {
+        (0..=d).map(|_| self.next_e4()).collect()
+    }
+    fn bind(&mut self, _: F) {}
+}
 
 struct Reader<'a>(&'a [u8]);
 impl<'a> Reader<'a> {

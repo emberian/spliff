@@ -251,22 +251,22 @@ fn parallel_link_histograms_match_row_order() {
             log_width: 5,
         }];
         let mut tr = Transcript::new(&[11; 32], &[5; 32]);
-        let c = tr.draw_slot8(b"c");
-        let scale = tr.draw_slot8(b"scale");
+        let c = tr.draw_e4(b"c");
+        let scale = tr.draw_e4(b"scale");
         let zeta = protocol::point(&mut tr, b"zeta", 5);
-        let mut want = vec![Slot8::ZERO; 32];
+        let mut want = vec![E4::ZERO; 32];
         for (u, row) in pw.tables[0].chunks_exact_mut(2).take(n).enumerate() {
             let i = (u * 17) % 32;
             row.fill(0);
             row[(61 + i) / 64] = 1 << ((61 + i) % 64);
             row[0] |= 2 | ((u as u64 & 1) << 2);
-            let v = if u % 2 == 0 { c } else { c.add(Slot8::ONE) };
+            let v = if u % 2 == 0 { c } else { c.add(E4::ONE) };
             want[i] = want[i].add(v).add(scale.mul(v));
         }
-        let terms = [Slot8::ONE, scale].map(|coeff| Index {
+        let terms = [E4::ONE, scale].map(|coeff| Index {
             t: 0,
             addr: &ptr,
-            weight: Factor::W(vec![(1, c), (2, Slot8::ONE)]),
+            weight: Factor::W(vec![(1, c), (2, E4::ONE)]),
             target: Target::Coverage,
             coeff,
         });

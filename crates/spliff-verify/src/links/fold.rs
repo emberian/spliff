@@ -7,7 +7,7 @@ use spliff_core::{
 };
 pub const TAU: usize = 18;
 pub type Row = [i16; TAU];
-pub const MAGIC: &[u8; 8] = b"SPLL60\x01\0";
+pub const MAGIC: &[u8; 8] = b"SPLL60\x02\0";
 
 pub struct Layout {
     pub n: Vec<usize>,
@@ -244,7 +244,7 @@ impl Layout {
         norms.iter().all(|&n| n <= cap).then_some(())
     }
     pub fn begin(&self, vk: &[u8; 32], statement: &[u8]) -> Transcript {
-        let mut tr = Transcript::new(blake3::hash(b"spliff/explicit-links/v1").as_bytes(), vk);
+        let mut tr = Transcript::new(blake3::hash(b"spliff/explicit-links/v2").as_bytes(), vk);
         tr.absorb_bytes(b"statement", statement);
         for &n in &self.n {
             tr.absorb_u64(n as u64)

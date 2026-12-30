@@ -42,7 +42,8 @@ pub struct SpliffProof {
     pub tables: Vec<TableFoldSummary>,
     /// Compressed PM60 image in coefficient order, 42 bits per coefficient.
     pub root_commitment: Vec<Ring60>,
-    /// Degree-2 / small-value `Slot8` sumcheck round messages (`Shout` + `Twist` + `Hotwire` + `.srel` + `Leaf`).
+    /// Each pair holds four packed E4 messages for links and folded rounds,
+    /// or two Slot8 evaluations for a direct matrix round.
     pub sumcheck_rounds: Vec<(Slot8, Slot8)>,
     /// Replay path, second root and cross terms, or standalone fold commitments.
     pub cascade_commitments: Vec<Ring60>,

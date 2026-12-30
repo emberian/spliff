@@ -1,8 +1,9 @@
 //! Kestrel §3.4. The second matrix acts on all first-level
 //! outputs, i.e. J2 (I_blocks ⊗ J1). Both matrices have 256 rows.
 use super::protocol::eq_table;
+use crate::tensor_bin1::signed_dot;
 use alloc::{vec, vec::Vec};
-use spliff_core::{Slot8 as F, Transcript};
+use spliff_core::{Transcript, E4 as F};
 pub const R: usize = 256;
 pub struct Bin1 {
     pub low: usize,
@@ -20,31 +21,6 @@ fn sample(tr: &mut Transcript, label: &[u8], len: usize) -> Vec<i8> {
         .take(len)
         .collect()
 }
-/// Lazy `u64` positive/negative accumulation reduced every 15 terms (`15 * P60 < 2^64`).
-fn signed_sum(weights: &[i8], values: &[F]) -> F {
-    let mut out = [0u64; 8];
-    for (wc, vc) in weights.chunks(15).zip(values.chunks(15)) {
-        let mut pos = [0u64; 8];
-        let mut neg = [0u64; 8];
-        for (&w, v) in wc.iter().zip(vc) {
-            if w == 1 {
-                for i in 0..8 {
-                    pos[i] += v.0[i];
-                }
-            } else if w == -1 {
-                for i in 0..8 {
-                    neg[i] += v.0[i];
-                }
-            }
-        }
-        for i in 0..8 {
-            let p = spliff_core::field::red128_p60(u128::from(pos[i]));
-            let n = spliff_core::field::red128_p60(u128::from(neg[i]));
-            out[i] = spliff_core::field::add60(out[i], spliff_core::field::sub60(p, n));
-        }
-    }
-    F(out)
-}
 /// Evaluate a single J_row ⊗ J_col summand without expanding the
 /// product. Columns occupy the low bits of the multilinear point.
 /// The full chain below shares the same inner products across 256 rows.
@@ -59,7 +35,7 @@ pub fn tensor_mle(row: &[i8], col: &[i8], point: &[F]) -> Option<F> {
     if point.len() != low + row.len().ilog2() as usize {
         return None;
     }
-    Some(signed_sum(row, &eq_table(&point[low..])).mul(signed_sum(col, &eq_table(&point[..low]))))
+    Some(signed_dot(row, &eq_table(&point[low..])).mul(signed_dot(col, &eq_table(&point[..low]))))
 }
 
 impl Bin1 {
@@ -86,13 +62,13 @@ impl Bin1 {
         let high = eq_table(&r[self.low..]);
         let mut tmp = [F::ZERO; R];
         for (v, row) in tmp.iter_mut().zip(self.inner.chunks_exact(low.len())) {
-            *v = signed_sum(row, &low);
+            *v = signed_dot(row, &low);
         }
         let mut sum = F::ZERO;
         for (&a, row) in eta.iter().zip(self.outer.chunks_exact(R * self.blocks)) {
             let mut v = F::ZERO;
             for (&b, block) in high.iter().zip(row.chunks_exact(R)) {
-                v = v.add(b.mul(signed_sum(block, &tmp)));
+                v = v.add(b.mul(signed_dot(block, &tmp)));
             }
             sum = sum.add(a.mul(v));
         }
@@ -152,8 +128,8 @@ mod tests {
         let mut tr = Transcript::new(&[1; 32], &[2; 32]);
         for d in [0, 5, 11, 14] {
             let j = Bin1::new(&mut tr, d).unwrap();
-            let r: Vec<_> = (0..d).map(|_| tr.draw_slot8(b"point")).collect();
-            let eta: Vec<_> = (0..R).map(|_| tr.draw_slot8(b"row")).collect();
+            let r: Vec<_> = (0..d).map(|_| tr.draw_e4(b"point")).collect();
+            let eta: Vec<_> = (0..R).map(|_| tr.draw_e4(b"row")).collect();
             let dense = j.transpose(&eta);
             let row = &j.outer[..j.blocks];
             let col = &j.inner[..1 << j.low];
@@ -163,7 +139,7 @@ mod tests {
                 .collect();
             assert_eq!(
                 tensor_mle(row, col, &r),
-                Some(signed_sum(&expanded, &eq_table(&r)))
+                Some(signed_dot(&expanded, &eq_table(&r)))
             );
             let expected = dense
                 .iter()

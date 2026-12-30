@@ -5,7 +5,7 @@
 //!    `R_60 = Z_{P60}[X]/(X^64 + 1) ≅ (F_{P60}[X]/(X^8 - ζ_16^{2s+1}))^8` (`Slot8 = F_{P60^8}`).
 //!    - Characteristic `1.15e18` (`0` wrap on `|(A_blk Z)_j| <= 2^58 < P60/2` -> `0` carry bridge!).
 //!    - Deterministic Lyubashevsky-Seiler unit invertibility for all nonzero `||f||_∞ <= 63` (`m_leaf = 1`).
-//!    - `480`-bit irreducible `Slot8` field for logarithmic-soundness `Shout` / `Twist` / `Hotwire` sumchecks.
+//!    - `240`-bit `E4` subfield for `Shout` / `Twist` / `Hotwire` sumchecks.
 
 use core::num::Wrapping as W;
 
@@ -38,7 +38,7 @@ pub type Ring60 = [u64; PM60_D];
 pub struct Slot8(pub [u64; 8]);
 
 /// Degree-4 irreducible subfield `E4 = F_{P60}[T]/(T^4 - ZETA16) ⊂ Slot8` (`240`-bit field,
-/// `2^-238` soundness per sumcheck round, half the wire size of `Slot8`).
+/// four canonical limbs, half the wire size of `Slot8`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 #[repr(C, align(32))]
 pub struct E4(pub [u64; 4]);

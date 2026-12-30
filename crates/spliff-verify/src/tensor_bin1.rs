@@ -70,7 +70,7 @@ pub fn eq_e4(r: &[E4]) -> Vec<E4> {
 }
 
 #[inline]
-fn signed_dot(w: &[i8], eq: &[E4]) -> E4 {
+pub(crate) fn signed_dot(w: &[i8], eq: &[E4]) -> E4 {
     use spliff_core::field::{add60, canon60, P60};
     let mut total = [0; 4];
     // Each term is in [0, P60]. Even sixteen copies of P60 fit in

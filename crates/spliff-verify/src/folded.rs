@@ -5,9 +5,9 @@
 //! 1. Stage-1 `PM60` block commitments `C = A_s1 W` (`S1_RANK = 12`, `S1_BLOCK = 512`)
 //!    committed under `U_C` before drawing `J`.
 //! 2. Exact 3-way All-`Bin1` Tensor `J` (`R = 1024`, `(7/8)^1024 < 2^-197` CLT-free clearing).
-//! 3. Optional `Hotwire` / multi-chunk `Shout` / `Twist` link sumchecks reducing to `K` pre-fold partials.
+//! 3. Optional `Hotwire` / multi-chunk `Shout` / `Twist` link sumchecks reducing to `K` pre-fold `E4` partials.
 //! 4. Global positive-cone Gram `G = V^T V` (lower triangle, symmetry by construction) + `Y = J W`
-//!    (`|Y| <= 524,800` enforced by 2 balanced base-1024 digits) + `z_partial` + Libra Gram mask `m_gram`,
+//!    (`|Y| <= 524,800` enforced by 2 balanced base-1024 digits),
 //!    committed under `U_YGZ` before drawing `Alpha ∈ [-127, 127]^{K × 18}`.
 //! 5. Folded witness `Z = W Alpha` (`|Z| <= 16,380` enforced by 2 balanced base-181 digits -> strict
 //!    zero-wrap integer lift `<< P60/2`).
@@ -21,7 +21,7 @@ use crate::{
     hop,
     links::{
         fold::{Layout, TAU},
-        protocol::{self, Channel, Query, Work},
+        protocol,
     },
     pcs::{
         aligned_tree_levels, digit_plane_dot, draw_e4_vec, e4_dot, e4_sum, eval_root_hi_dot,
@@ -38,7 +38,7 @@ use alloc::{vec, vec::Vec};
 use spliff_core::{
     field::*,
     wire::TIES,
-    Ring60, Slot8, SpliffProof, SrelBundle, TableSpec, Transcript, E4,
+    Ring60, SpliffProof, SrelBundle, TableSpec, Transcript, E4,
 };
 
 /// Stage-1 block commitment rank (unified with `PcsKey` `A_inner`, `12` rings -> `155b+ PQ` MSIS).
@@ -117,8 +117,6 @@ pub struct FoldedLayout {
     pub y_stride_rings: usize,
     pub g_seg: AlignedSeg,
     pub g_stride_rings: usize,
-    pub zpart_seg: AlignedSeg,
-    pub zpart_stride_rings: usize,
     pub mask_seg: AlignedSeg,
     pub ygz_total: usize,
 
@@ -266,25 +264,12 @@ impl FoldedLayout {
             checked_pack(&c_lens)?
         };
 
-        // Pack `X_YGZ`: Y (`2 * (BIN1_R / 64) * k`), G (`3 * g_stride`), zpart (`4 * zp_stride`), gram_mask (`4` rings).
+        // The E4 partials are bound in the transcript before Alpha.
+        // Only Y and G need data in this tree. Keep the mask reservation.
         let y_stride_rings = (BIN1_R / PM60_D) * k; // 16 * k, exact power of two
         let g_entries = k * (k + 1) / 2;
         let g_stride_rings = g_entries.div_ceil(PM60_D).next_power_of_two();
-        let zpart_stride_rings = if non_linear {
-            (k * 8).div_ceil(PM60_D).next_power_of_two()
-        } else {
-            0
-        };
-        let ygz_lens = [
-            2 * y_stride_rings,
-            G_DIGITS * g_stride_rings,
-            if non_linear {
-                PCS_DIGITS * zpart_stride_rings
-            } else {
-                0
-            },
-            PCS_DIGITS,
-        ];
+        let ygz_lens = [2 * y_stride_rings, G_DIGITS * g_stride_rings, PCS_DIGITS];
         let (ygz_segs, ygz_total) = pack_aligned(&ygz_lens);
 
         // Pack `X_Z`: per table `2 * TAU * p_pad[t] * w_pad_rings[t]` rings.
@@ -352,9 +337,7 @@ impl FoldedLayout {
             y_stride_rings,
             g_seg: ygz_segs[1],
             g_stride_rings,
-            zpart_seg: ygz_segs[2],
-            zpart_stride_rings,
-            mask_seg: ygz_segs[3],
+            mask_seg: ygz_segs[2],
             ygz_total,
             z_segs,
             z_total,
@@ -643,18 +626,22 @@ pub fn linear_port_table(
     (w, rhs)
 }
 
-/// Exact `E4`-module decomposition of `Slot8 = F_{P60}[X]/(X^8 - ZETA16)` over `E4 = F_{P60}[X^2]/(X^8 - ZETA16)`.
-#[inline]
-pub const fn slot8_to_e4_pair(s: Slot8) -> (E4, E4) {
-    (
-        E4([s.0[0], s.0[2], s.0[4], s.0[6]]),
-        E4([s.0[1], s.0[3], s.0[5], s.0[7]]),
-    )
+/// Batch the columns of the folded link equality with fresh E4 weights.
+pub fn draw_link_weights(tr: &mut Transcript, linked: bool) -> [E4; TAU] {
+    let beta = core::array::from_fn(|_| tr.draw_e4(b"folded/link-tau"));
+    if !linked {
+        // Preserve the unlinked transcript. Its two unused projection
+        // draws advanced the digest even when there was no link opening.
+        for _ in 0..2 {
+            tr.squeeze_digest(b"folded/link-s8");
+        }
+    }
+    beta
 }
 
-#[inline]
-pub const fn e4_to_slot8(e: E4) -> Slot8 {
-    Slot8([e.0[0], 0, e.0[1], 0, e.0[2], 0, e.0[3], 0])
+/// The right side of hᵀ Z β = zᵀ Alpha β, where z contains the K partials.
+pub fn link_target(alpha: &[[i16; TAU]], beta: &[E4; TAU], z: &[E4]) -> E4 {
+    e4_dot(&alpha_mix(alpha, beta), z)
 }
 
 /// Evaluate `\sum_{i=0}^{2^n - 1} gamma^i * eq(r, i) = \prod_{b<n} ((1 - r[b]) + gamma^{2^b} * r[b])` in `O(n)`.
@@ -665,21 +652,6 @@ pub fn pow_eq_e4(mut gamma: E4, r: &[E4]) -> E4 {
         gamma = gamma.mul(gamma);
     }
     acc
-}
-
-/// Read link sumcheck messages from `E4Cursor` using `Slot8` alignment.
-struct LinkCursor<'a, 'b>(&'a mut E4Cursor<'b>);
-impl Channel for LinkCursor<'_, '_> {
-    fn value(&mut self, _: Query<'_>) -> Option<Slot8> {
-        self.0.next_slot8()
-    }
-    fn start(&mut self, _: Work<'_>) -> Option<()> {
-        Some(())
-    }
-    fn round(&mut self, d: usize) -> Option<Vec<Slot8>> {
-        (0..=d).map(|_| self.0.next_slot8()).collect()
-    }
-    fn bind(&mut self, _: Slot8) {}
 }
 
 /// Build factored leaf terminal rows (`eq(r_leaf) + bank` ONLY, `0.03 ms`!) plus `adj_v[3][12]`
@@ -1019,8 +991,7 @@ pub(crate) fn verify_schedule<const WITH_LINKS: bool>(
     // 2. Draw 3-way Tensor `Bin1` `J` and run link sumchecks (if non-linear).
     let j_mat = TensorBin1::new(&mut tr, fl.log_j)?;
     let link_op = if WITH_LINKS && fl.non_linear {
-        let mut lio = LinkCursor(&mut cursor);
-        Some(protocol::links(s, &l, &mut tr, &mut lio)?)
+        Some(protocol::links(s, &l, &mut tr, &mut cursor)?)
     } else if fl.non_linear {
         return None;
     } else {
@@ -1113,8 +1084,7 @@ pub(crate) fn verify_schedule<const WITH_LINKS: bool>(
     let beta_j: [E4; TAU] = core::array::from_fn(|_| tr.draw_e4(b"folded/j-tau"));
 
     let gamma_pad = tr.draw_e4(b"folded/pad-zero");
-    let beta_link: [E4; TAU] = core::array::from_fn(|_| tr.draw_e4(b"folded/link-tau"));
-    let link_mix: [E4; 2] = core::array::from_fn(|_| tr.draw_e4(b"folded/link-s8"));
+    let beta_link = draw_link_weights(&mut tr, link_op.is_some());
 
     let draw_tree_params = |tr: &mut Transcript, lvls: &[(AlignedSeg, usize, usize, usize)]| {
         lvls.iter()
@@ -1218,13 +1188,7 @@ pub(crate) fn verify_schedule<const WITH_LINKS: bool>(
 
     if WITH_LINKS {
         if let Some(op) = &link_op {
-            let alpha_bl = alpha_mix(&alpha, &beta_link);
-            let mut rhs_link = E4::ZERO;
-            for (a, &za) in op.z.iter().enumerate() {
-                let (lo, hi) = slot8_to_e4_pair(za);
-                let ze = link_mix[0].mul(lo).add(link_mix[1].mul(hi));
-                rhs_link = rhs_link.add(alpha_bl[a].mul(ze));
-            }
+            let rhs_link = link_target(&alpha, &beta_link, &op.z);
             target_0 = target_0.add(g_pow.mul(rhs_link));
             g_pow = g_pow.mul(gamma_0);
         }
@@ -1574,24 +1538,16 @@ pub(crate) fn verify_schedule<const WITH_LINKS: bool>(
                     let lp = fl.p_pad[t].ilog2() as usize;
                     let rt = &r_z0[..zseg.log_align];
                     let eq_wr = eq_e4(&rt[..lw]);
-                    let eq_pr = eq_e4(&rt[lw..lw + lp]);
                     let r_pl = &rt[lw + lp..lw + lp + z_bits];
-                    let high = protocol::eq_table(&op.r[low..protocol::row_log(&l, t)]);
-                    let mut p_s8 = Slot8::ZERO;
-                    for p in 0..fl.p_cnt[t] {
-                        p_s8 = p_s8.add(high[p].mul(e4_to_slot8(eq_pr[p])));
-                    }
-                    let mut w_s8 = Slot8::ZERO;
-                    for (wi, &val) in ws.iter().enumerate() {
-                        if val != Slot8::ZERO {
-                            let ew = eq_wr[wi / PM60_D].mul(eq0_c[wi % PM60_D]);
-                            w_s8 = w_s8.add(val.mul(e4_to_slot8(ew)));
-                        }
-                    }
-                    let prod_s8 = p_s8.mul(w_s8);
-                    let (lo, hi) = slot8_to_e4_pair(prod_s8);
-                    let proj = link_mix[0].mul(lo).add(link_mix[1].mul(hi));
-                    ev = ev.add(pt.mul(proj).mul(eval_z_planes(r_pl, &beta_link)));
+                    // Only live panels contribute, including a partial final panel.
+                    let panels = b4_folded::eq_dot(
+                        &op.r[low..low + lp],
+                        &rt[lw..lw + lp],
+                        fl.p_cnt[t],
+                    );
+                    let wires = ring_dot(ws, &eq_wr, &eq0_c);
+                    let weight = pt.mul(panels).mul(wires);
+                    ev = ev.add(weight.mul(eval_z_planes(r_pl, &beta_link)));
                 }
                 l0_eval = l0_eval.add(g_pow.mul(ev));
             }

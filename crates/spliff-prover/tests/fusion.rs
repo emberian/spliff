@@ -153,7 +153,7 @@ fn direct_links_share_physical_offsets_and_statement_counts() {
         reader_table: 1,
         log_entries: 2,
         virtual_out_id: 2,
-        value_cols: vec![vec![-3, 7, 11, 0]],
+        value_cols: vec![vec![-3, 7, 11, 0], vec![0, -1, 0, 1]],
         addr_chunks: vec![chunk(2)],
     });
     let rows = |base, n| Rows {
@@ -183,7 +183,17 @@ fn direct_links_share_physical_offsets_and_statement_counts() {
     let (sys, layout) = compile(&stmt).unwrap();
     assert_eq!(sys.coords, 22 * 17);
     assert_eq!(layout.unwrap().offsets, [0, 5 * 17, 11 * 17]);
-    assert!(VerifierKey::from_srel(s.clone()).verify(&stmt, &proof));
+    let vk = VerifierKey::from_srel(s.clone());
+    assert!(vk.verify(&stmt, &proof));
+
+    // Two unary outputs, 66 nonlinear messages and one direct partial.
+    // The last pair has one E4 value followed by three zero pads.
+    let mut bad = parsed.clone();
+    let last = &mut bad.sumcheck_rounds[17];
+    assert_eq!(last.0.0[4..], [0; 4]);
+    assert_eq!(last.1, spliff_core::Slot8::ZERO);
+    last.0.0[4] = 1;
+    assert!(!vk.verify(&stmt, &bad.to_bytes()));
     *stmt.last_mut().unwrap() ^= 1;
     assert!(compile(&stmt).is_none());
     assert!(Layout::new(&s, vec![5, 6, 11], &stmt).is_none());
@@ -226,7 +236,15 @@ fn adjacent_regions_offsets_and_corruptions() {
     let y = cm + l.k * spliff_core::b4::IMAGE * 4;
     let g = y + l.k * 256 * 4;
     let sc = g + 2 * l.k * (l.k + 1);
-    let z = proof.len() - 3 * 64 * l.m.next_power_of_two().ilog2() as usize - 2 * TAU * l.m;
+    const E4_BYTES: usize = 4 * 8;
+    let projection = 3 * E4_BYTES * l.m.next_power_of_two().ilog2() as usize;
+    let z = proof.len() - projection - 2 * TAU * l.m;
+    // Index (15), address and time (21), row grid and terminal forms
+    // (16 + 14), followed by one E4 partial for each column.
+    assert_eq!(z - sc, (15 + 21 + 16 + 14 + l.k) * E4_BYTES);
+    let mut noncanonical = proof.clone();
+    noncanonical[sc + 24..sc + 32].copy_from_slice(&spliff_core::P60.to_le_bytes());
+    assert!(!verify_explicit(&vk, stmt, &noncanonical));
     for pos in [
         0,
         9,
@@ -237,8 +255,8 @@ fn adjacent_regions_offsets_and_corruptions() {
         g,
         g + 4,
         sc,
-        sc + 64,
-        z - l.k * 64,
+        sc + E4_BYTES,
+        z - l.k * E4_BYTES,
         z - 1,
         z,
         z + 36,

@@ -18,19 +18,19 @@ use crate::{
 };
 use rayon::prelude::*;
 use spliff_core::{
-    field::*, wire::TIES, BitSliceOp, OneHotChunkSpec as Chunk, PrivacyMode, Ring60, Slot8,
+    field::*, wire::TIES, BitSliceOp, OneHotChunkSpec as Chunk, PrivacyMode, Ring60,
     SpliffProof, SrelBundle, TableFoldSummary, TerminalProfile, Transcript, E4,
 };
 use spliff_verify::{
     folded::{
-        build_leaf_terminal_rows, linear_port_table, slot8_to_e4_pair, transpose_v_spec,
+        build_leaf_terminal_rows, draw_link_weights, linear_port_table, link_target, transpose_v_spec,
         FoldedLayout, G_DIGITS, G_OFFSET, G_POWERS, S1_BLOCK, S1_GAMMA, S1_RANK, Y_BASE, Y_HALF,
         Z_BASE, Z_HALF,
     },
     hop,
     links::{
         fold::{alpha as draw_alpha, Layout, Row, TAU},
-        protocol::{self, eq_table, Channel, Factor, Index, Query, Target, Term, Work},
+        protocol::{self, Channel, Factor, Index, Query, Target, Term, Work},
     },
     pcs::{
         e4_sc_next, AlignedSeg, TreeCheckParams, DIGIT_OFFSET, DIGIT_POWERS, PCS_BLOCK, PCS_DIGITS,
@@ -1064,7 +1064,7 @@ struct LinkProver<'a> {
     columns: Vec<LinkColumn>,
     // Multiple regions may request the same single-register operand.
     registers: Vec<Option<Vec<u64>>>,
-    partials: Vec<Slot8>,
+    partials: Vec<E4>,
 }
 
 impl Twist for LinkProver<'_> {
@@ -1083,8 +1083,8 @@ impl Twist for LinkProver<'_> {
 /// Keep one byte per row until the first challenge halves its length.
 /// This matters for the many independent 32-bit stack read points.
 enum LinkColumn {
-    Dense(Vec<Slot8>),
-    Indexed(Vec<u8>, Vec<Slot8>),
+    Dense(Vec<E4>),
+    Indexed(Vec<u8>, Vec<E4>),
 }
 
 impl LinkColumn {
@@ -1096,19 +1096,19 @@ impl LinkColumn {
     }
 
     #[inline]
-    fn at(&self, index: usize) -> Slot8 {
+    fn at(&self, index: usize) -> E4 {
         match self {
             Self::Dense(v) => v[index],
             Self::Indexed(v, lookup) => lookup[usize::from(v[index])],
         }
     }
 
-    fn bind(&mut self, x: Slot8) {
+    fn bind(&mut self, x: E4) {
         let half = self.len() / 2;
         if half == 0 {
             return;
         }
-        let fold = |a: Slot8, b: Slot8| if a == b { a } else { a.add(x.mul(b.sub(a))) };
+        let fold = |a: E4, b: E4| if a == b { a } else { a.add(x.mul(b.sub(a))) };
         match self {
             Self::Dense(v) => {
                 for i in 0..half {
@@ -1135,11 +1135,11 @@ impl LinkColumn {
 }
 
 struct LinkPoly {
-    coeff: Slot8,
+    coeff: E4,
     cols: Vec<usize>,
 }
 impl LinkPoly {
-    fn round(&self, degree: usize, columns: &[LinkColumn]) -> Vec<Slot8> {
+    fn round(&self, degree: usize, columns: &[LinkColumn]) -> Vec<E4> {
         let n = columns[self.cols[0]].len();
         if n == 1 {
             let z = self
@@ -1153,11 +1153,11 @@ impl LinkPoly {
             // Long one-hot pointers often agree on most high chunks in
             // adjacent rows. A constant factor needs one multiplication,
             // and only the varying factors determine the polynomial degree.
-            let mut sums: Vec<Vec<_>> = (0..=d).map(|i| vec![Slot8::ZERO; i + 1]).collect();
+            let mut sums: Vec<Vec<_>> = (0..=d).map(|i| vec![E4::ZERO; i + 1]).collect();
             let mut varying = Vec::with_capacity(d);
-            let mut prod = vec![Slot8::ONE; d + 1];
+            let mut prod = vec![E4::ONE; d + 1];
             'row: for h in range {
-                let mut constant = Slot8::ONE;
+                let mut constant = E4::ONE;
                 varying.clear();
                 for &id in &self.cols {
                     let c = &columns[id];
@@ -1165,10 +1165,10 @@ impl LinkPoly {
                     let b = c.at(2 * h + 1);
                     if a != b {
                         varying.push((a, b.sub(a)));
-                    } else if a == Slot8::ZERO {
+                    } else if a == E4::ZERO {
                         continue 'row;
-                    } else if a != Slot8::ONE {
-                        constant = if constant == Slot8::ONE {
+                    } else if a != E4::ONE {
+                        constant = if constant == E4::ONE {
                             a
                         } else {
                             constant.mul(a)
@@ -1176,7 +1176,7 @@ impl LinkPoly {
                     }
                 }
                 let width = varying.len() + 1;
-                let mut init = constant != Slot8::ONE || varying.is_empty();
+                let mut init = constant != E4::ONE || varying.is_empty();
                 if init {
                     prod[..width].fill(constant);
                 }
@@ -1191,9 +1191,9 @@ impl LinkPoly {
                     *sum = sum.add(value);
                 }
             }
-            let mut sum = vec![Slot8::ZERO; degree + 1];
+            let mut sum = vec![E4::ZERO; degree + 1];
             for mut grid in sums {
-                if grid.iter().all(|&x| x == Slot8::ZERO) {
+                if grid.iter().all(|&x| x == E4::ZERO) {
                     continue;
                 }
                 // Extend this degree's grid by forward differences. The
@@ -1226,7 +1226,7 @@ impl LinkPoly {
                 .into_par_iter()
                 .map(|i| eval(i * 1024..((i + 1) * 1024).min(n / 2)))
                 .reduce(
-                    || vec![Slot8::ZERO; degree + 1],
+                    || vec![E4::ZERO; degree + 1],
                     |mut a, b| {
                         for (x, y) in a.iter_mut().zip(b) {
                             *x = x.add(y);
@@ -1261,25 +1261,25 @@ impl<'a> LinkProver<'a> {
         self.memory(id, offset).map(std::borrow::Cow::Owned)
     }
 
-    fn factor(&self, t: usize, f: &Factor) -> Vec<Slot8> {
+    fn factor(&self, t: usize, f: &Factor) -> Vec<E4> {
         let n = 1 << protocol::row_log(self.pw.l, t);
         match f {
-            Factor::Eq(pt) => eq_table(pt),
+            Factor::Eq(pt) => eq_e4(pt),
             Factor::Select(weights) => {
-                let mut v = vec![Slot8::ZERO; n];
+                let mut v = vec![E4::ZERO; n];
                 for &(i, k) in weights {
                     v[i] = v[i].add(k);
                 }
                 v
             }
-            Factor::Pair(x, y) => eq_table(x)
+            Factor::Pair(x, y) => eq_e4(x)
                 .into_iter()
-                .zip(eq_table(y))
+                .zip(eq_e4(y))
                 .map(|(a, b)| a.mul(b))
                 .collect(),
             Factor::Lt(time) => {
-                let mut out = eq_table(time);
-                let mut after = Slot8::ZERO;
+                let mut out = eq_e4(time);
+                let mut after = E4::ZERO;
                 for a in out.iter_mut().rev() {
                     let v = *a;
                     *a = after;
@@ -1288,7 +1288,7 @@ impl<'a> LinkProver<'a> {
                 out
             }
             Factor::W(weights) => {
-                let mut v = vec![Slot8::ZERO; n];
+                let mut v = vec![E4::ZERO; n];
                 fill_link_rows(&mut v[..self.pw.l.n[t]], |(u, dst)| {
                     let word = self.pw.link_row(t, u);
                     for &(w, c) in weights {
@@ -1302,12 +1302,12 @@ impl<'a> LinkProver<'a> {
         }
     }
 
-    fn add_histogram(&self, term: &Index<'_>, hist: &mut [Slot8]) -> Option<()> {
+    fn add_histogram(&self, term: &Index<'_>, hist: &mut [E4]) -> Option<()> {
         let mut weights = self.factor(term.t, &term.weight);
         let rows = weights.get_mut(..self.pw.l.n[term.t])?;
         let index = |u| usize::try_from(self.pw.address(term.t, u, term.addr)?).ok();
         let scale = |v| {
-            if term.coeff == Slot8::ONE {
+            if term.coeff == E4::ONE {
                 v
             } else {
                 term.coeff.mul(v)
@@ -1353,13 +1353,13 @@ impl<'a> LinkProver<'a> {
         Some(())
     }
 
-    fn histograms(&self, terms: &[Index<'_>], zeta: &[Slot8]) -> Option<Vec<[Vec<Slot8>; 2]>> {
-        let cycle = eq_table(zeta);
+    fn histograms(&self, terms: &[Index<'_>], zeta: &[E4]) -> Option<Vec<[Vec<E4>; 2]>> {
+        let cycle = eq_e4(zeta);
         let n = cycle.len();
         // Terms with the same public target can share both columns:
         // sum_i c_i H_i(x) T(x) = (sum_i c_i H_i(x)) T(x). In
         // particular all regions reading one operand lane share T.
-        let mut products: Vec<[Vec<Slot8>; 2]> = Vec::new();
+        let mut products: Vec<[Vec<E4>; 2]> = Vec::new();
         let mut targets = Vec::new();
         for term in terms {
             let same = |target: &&Target| match (*target, &term.target) {
@@ -1373,7 +1373,7 @@ impl<'a> LinkProver<'a> {
             let mut hist = if let Some(i) = index {
                 core::mem::take(&mut products[i][0])
             } else {
-                vec![Slot8::ZERO; n]
+                vec![E4::ZERO; n]
             };
             self.add_histogram(term, &mut hist)?;
             if let Some(i) = index {
@@ -1381,14 +1381,14 @@ impl<'a> LinkProver<'a> {
                 continue;
             }
             targets.push(&term.target);
-            let mut target = vec![Slot8::ZERO; n];
+            let mut target = vec![E4::ZERO; n];
             match &term.target {
                 Target::Coverage => target.copy_from_slice(&cycle),
                 Target::Start => target[1..].copy_from_slice(&cycle[1..]),
                 Target::End => {
                     for i in 0..n - 1 {
                         if i + 1 != self.pw.l.total {
-                            target[i] = Slot8::ZERO.sub(cycle[i + 1]);
+                            target[i] = E4::ZERO.sub(cycle[i + 1]);
                         }
                     }
                 }
@@ -1401,7 +1401,7 @@ impl<'a> LinkProver<'a> {
                 }
                 Target::Memory(id, offset) => {
                     for (v, &x) in target.iter_mut().zip(self.values(*id, *offset)?.iter()) {
-                        *v = Slot8::from_scalar(x);
+                        *v = E4::from_scalar(x);
                     }
                 }
             }
@@ -1448,7 +1448,7 @@ impl<'a> LinkProver<'a> {
                 let n = 1 << protocol::row_log(self.pw.l, t);
                 if let Factor::W(weights) = f {
                     if n >= 4096 && weights.len() <= 4 {
-                        let mut lookup = vec![Slot8::ZERO; 1 << weights.len()];
+                        let mut lookup = vec![E4::ZERO; 1 << weights.len()];
                         let mut codes = vec![0u8; n];
                         for (b, &(_, weight)) in weights.iter().enumerate() {
                             for i in 0..1 << b {
@@ -1472,30 +1472,30 @@ impl<'a> LinkProver<'a> {
 }
 
 impl Channel for LinkProver<'_> {
-    fn value(&mut self, q: Query<'_>) -> Option<Slot8> {
+    fn value(&mut self, q: Query<'_>) -> Option<E4> {
         let v = match q {
             Query::Rom(id, j, pt) => {
                 let rom = &self.pw.s.shout_roms[id];
                 let t = rom.reader_table as usize;
-                let mut sum = Slot8::ZERO;
-                for (u, y) in eq_table(pt).into_iter().take(self.pw.l.n[t]).enumerate() {
+                let mut sum = E4::ZERO;
+                for (u, y) in eq_e4(pt).into_iter().take(self.pw.l.n[t]).enumerate() {
                     let addr = self.pw.address(t, u, &rom.addr_chunks)? as usize;
                     sum = sum.add(y.scale(signed60(rom.value_cols[j][addr].into())));
                 }
                 sum
             }
-            Query::Memory(id, offset, pt) => eq_table(pt)
+            Query::Memory(id, offset, pt) => eq_e4(pt)
                 .iter()
                 .zip(self.values(id, offset)?.iter())
-                .fold(Slot8::ZERO, |a, (&x, &y)| a.add(x.scale(y))),
+                .fold(E4::ZERO, |a, (&x, &y)| a.add(x.scale(y))),
             Query::Virtual(i, pt) => {
                 let hw = self.pw.s.hotwire.as_ref()?;
                 let vr = &hw.virtual_reads[i];
                 let t = vr.source_table as usize;
                 let ptr = &hw.regions.iter().find(|r| r.0 == vr.source_table)?.1;
                 let values = self.values(vr.target_space as usize, self.pw.l.shifts[i])?;
-                let mut sum = Slot8::ZERO;
-                for (u, y) in eq_table(pt).into_iter().take(self.pw.l.n[t]).enumerate() {
+                let mut sum = E4::ZERO;
+                for (u, y) in eq_e4(pt).into_iter().take(self.pw.l.n[t]).enumerate() {
                     let addr = self.pw.address(t, u, ptr)? as usize;
                     sum = sum.add(y.scale(*values.get(addr)?));
                 }
@@ -1513,9 +1513,9 @@ impl Channel for LinkProver<'_> {
                             .map(|(t, ws)| {
                                 let wr =
                                     self.pw.tables[t].len() / (self.pw.fl.p_cnt[t] * self.pw.fl.k);
-                                let mut compact = vec![Slot8::ZERO; wr * PM60_D];
+                                let mut compact = vec![E4::ZERO; wr * PM60_D];
                                 for (w, &x) in ws.iter().enumerate() {
-                                    if x != Slot8::ZERO {
+                                    if x != E4::ZERO {
                                         let idx = maps[t][w / PM60_D].checked_mul(PM60_D)?;
                                         *compact.get_mut(idx + w % PM60_D)? = x;
                                     }
@@ -1537,7 +1537,7 @@ impl Channel for LinkProver<'_> {
                 self.partials[a]
             }
         };
-        self.sink.push_slot8(v);
+        self.sink.push_e4(v);
         Some(v)
     }
     fn start(&mut self, work: Work<'_>) -> Option<()> {
@@ -1559,13 +1559,13 @@ impl Channel for LinkProver<'_> {
                     let i = self.columns.len();
                     self.columns.extend(pair.map(LinkColumn::Dense));
                     LinkPoly {
-                        coeff: Slot8::ONE,
+                        coeff: E4::ONE,
                         cols: vec![i, i + 1],
                     }
                 })
                 .collect(),
             Work::Address(i, reads) => {
-                self.sink.reserve_slot8(
+                self.sink.reserve_e4(
                     3 * spliff_verify::links::fold::width(&self.pw.s.twist_memories[i].addr_chunks),
                 );
                 self.sparse = Some(self.sparse(i, reads)?);
@@ -1575,7 +1575,7 @@ impl Channel for LinkProver<'_> {
                 let (a, v) = self.sparse.take()?.time();
                 self.columns = vec![LinkColumn::Dense(a), LinkColumn::Dense(v)];
                 vec![LinkPoly {
-                    coeff: Slot8::ONE,
+                    coeff: E4::ONE,
                     cols: vec![0, 1],
                 }]
             }
@@ -1584,10 +1584,10 @@ impl Channel for LinkProver<'_> {
         };
         Some(())
     }
-    fn round(&mut self, d: usize) -> Option<Vec<Slot8>> {
+    fn round(&mut self, d: usize) -> Option<Vec<E4>> {
         self.round_reusing(d, Vec::new())
     }
-    fn round_reusing(&mut self, d: usize, mut grid: Vec<Slot8>) -> Option<Vec<Slot8>> {
+    fn round_reusing(&mut self, d: usize, mut grid: Vec<E4>) -> Option<Vec<E4>> {
         let y = if let Some(st) = &mut self.sparse {
             grid.clear();
             grid.extend(st.round());
@@ -1604,17 +1604,17 @@ impl Channel for LinkProver<'_> {
                 })?
         };
         for &v in &y {
-            self.sink.push_slot8(v);
+            self.sink.push_e4(v);
         }
         Some(y)
     }
-    fn bind(&mut self, x: Slot8) {
+    fn bind(&mut self, x: E4) {
         if let Some(st) = &mut self.sparse {
             st.bind(x);
         } else {
             for term in &mut self.polys {
                 if self.columns[term.cols[0]].len() == 1 {
-                    term.coeff = term.coeff.mul(Slot8::ONE.sub(x));
+                    term.coeff = term.coeff.mul(E4::ONE.sub(x));
                 }
             }
             self.columns.par_iter_mut().for_each(|col| col.bind(x));
@@ -2497,8 +2497,7 @@ pub(crate) fn prove_with_width(
     let beta_j: [E4; TAU] = core::array::from_fn(|_| tr.draw_e4(b"folded/j-tau"));
 
     let gamma_pad = tr.draw_e4(b"folded/pad-zero");
-    let beta_link: [E4; TAU] = core::array::from_fn(|_| tr.draw_e4(b"folded/link-tau"));
-    let link_mix: [E4; 2] = core::array::from_fn(|_| tr.draw_e4(b"folded/link-s8"));
+    let beta_link = draw_link_weights(&mut tr, link_op.is_some());
 
     let draw_tree_params = |tr: &mut Transcript, lvls: &[(AlignedSeg, usize, usize, usize)]| {
         lvls.iter()
@@ -2835,68 +2834,21 @@ pub(crate) fn prove_with_width(
     }
 
     // Eq (Links): if non_linear
-    if let Some(op) = &link_op {
-        let alpha_bl: Vec<E4> = alpha
-            .iter()
-            .map(|row| {
-                let mut acc = E4::ZERO;
-                for j in 0..TAU {
-                    if row[j] != 0 {
-                        acc = acc.add(beta_link[j].scale(signed60(i128::from(row[j]))));
-                    }
-                }
-                acc
-            })
-            .collect();
-        let mut rhs_link = E4::ZERO;
-        for (a, &za) in op.z.iter().enumerate() {
-            let (lo, hi) = slot8_to_e4_pair(za);
-            let ze = link_mix[0].mul(lo).add(link_mix[1].mul(hi));
-            rhs_link = rhs_link.add(alpha_bl[a].mul(ze));
-        }
+    if let Some(op) = link_op {
+        let rhs_link = link_target(&alpha, &beta_link, &op.z);
         target_0 = target_0.add(g_pow.mul(rhs_link));
 
-        // Note: `prod = high[p] * ws[w]` in `Slot8` -> projected by `link_mix` into `E4`!
-        // Since `(high[p] * ws[w])` has even/odd components:
-        //   `even(a*b) = even(a)*even(b) + T*odd(a)*odd(b)` (where `T = E4([0,1,0,0])` is `X^2`!)
-        //   `odd(a*b)  = even(a)*odd(b)  + odd(a)*even(b)`
-        // So `proj(a * b) = (mix[0]*even(a) + mix[1]*odd(a))*even(b) + (mix[0]*T*odd(a) + mix[1]*even(a))*odd(b)`!
-        // That's a sum of JUST TWO rank-1 `TensorZ` terms per table!!
-        let low = fl.log_k;
-        let t_shift = E4([0, 1, 0, 0]);
-        for (t, ws) in op.weights.iter().enumerate() {
-            let high = eq_table(&op.r[low..protocol::row_log(&l, t)]);
-            let mut p_even = Vec::with_capacity(fl.p_cnt[t]);
-            let mut p_odd = Vec::with_capacity(fl.p_cnt[t]);
-            for p in 0..fl.p_cnt[t] {
-                let (he, ho) = slot8_to_e4_pair(high[p]);
-                p_even.push(link_mix[0].mul(he).add(link_mix[1].mul(ho)));
-                p_odd.push(link_mix[0].mul(t_shift).mul(ho).add(link_mix[1].mul(he)));
-            }
-            let mut w_even = Vec::with_capacity(ws.len());
-            let mut w_odd = Vec::with_capacity(ws.len());
-            for &wv in ws {
-                let (we, wo) = slot8_to_e4_pair(wv);
-                w_even.push(we);
-                w_odd.push(wo);
-            }
+        // Each table contributes one outer product of panel, wire and fold weights.
+        for (t, wire_w) in op.weights.into_iter().enumerate() {
+            let mut panel_w = eq_e4(&op.r[fl.log_k..protocol::row_log(&l, t)]);
+            panel_w.truncate(fl.p_cnt[t]);
             ops.push(RingOp::TensorZ {
                 seg_off: z0_off + fl.z_segs[t].offset,
                 wpr: fl.w_pad_rings[t],
                 pp: fl.p_pad[t],
                 p_cnt: fl.p_cnt[t],
-                panel_w: p_even,
-                wire_w: w_even,
-                tau_w: beta_link,
-                scale: g_pow,
-            });
-            ops.push(RingOp::TensorZ {
-                seg_off: z0_off + fl.z_segs[t].offset,
-                wpr: fl.w_pad_rings[t],
-                pp: fl.p_pad[t],
-                p_cnt: fl.p_cnt[t],
-                panel_w: p_odd,
-                wire_w: w_odd,
+                panel_w,
+                wire_w,
                 tau_w: beta_link,
                 scale: g_pow,
             });
@@ -3393,13 +3345,13 @@ mod tests {
                 let mut v = Vec::new();
                 for h in 0..20 {
                     let a = if h == 19 {
-                        Slot8::ZERO
+                        E4::ZERO
                     } else {
-                        tr.draw_slot8(b"a")
+                        tr.draw_e4(b"a")
                     };
                     v.push(a);
                     v.push(if c < h && h != 19 {
-                        tr.draw_slot8(b"b")
+                        tr.draw_e4(b"b")
                     } else {
                         a
                     });
@@ -3408,12 +3360,12 @@ mod tests {
             })
             .collect();
         let term = LinkPoly {
-            coeff: tr.draw_slot8(b"mix"),
+            coeff: tr.draw_e4(b"mix"),
             cols: (0..cols.len()).collect(),
         };
         let grid = term.round(19, &cols);
         for (i, &y) in grid.iter().enumerate() {
-            let want = (0..20).fold(Slot8::ZERO, |sum, h| {
+            let want = (0..20).fold(E4::ZERO, |sum, h| {
                 sum.add(cols.iter().fold(term.coeff, |prod, c| {
                     let a = c.at(2 * h);
                     prod.mul(a.add(c.at(2 * h + 1).sub(a).scale(i as u64)))

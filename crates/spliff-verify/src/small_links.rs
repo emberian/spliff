@@ -1,17 +1,18 @@
-//! Use the same Slot8 link protocol on a small direct PM60 witness.
+//! Use the same E4 link protocol on a small direct PM60 witness.
 //! Here the root already commits every row. Each partial can therefore
 //! be transposed into that row directly, without sending the B4 matrix.
 use crate::{
     links::{
         fold::Layout,
-        protocol::{self, Channel, Query, Work},
+        protocol::{self, Channel, Query},
     },
+    pcs::E4Cursor,
     relation::{Form, System},
 };
 use alloc::vec::Vec;
 use spliff_core::{
     field::{signed60, sub60},
-    Slot8 as F, SrelBundle, TableFoldSummary, Transcript,
+    Slot8, SrelBundle, TableFoldSummary, Transcript, E4 as F,
 };
 
 /// A direct witness stores one coordinate per physical wire in each active row.
@@ -38,7 +39,7 @@ pub fn layout(s: &SrelBundle, tables: &[TableFoldSummary], stmt: &[u8]) -> Optio
     let mut l = Layout::new(s, n, stmt)?;
     // PM60 has committed W in full, so use a single vertical column.
     // All row variables are high variables. This reduces the final
-    // partials to one Slot8, independent of the number of active rows.
+    // partials to one E4 value, independent of the number of active rows.
     l.k = 1;
     l.m = 0;
     for (i, t) in s.tables.iter().enumerate() {
@@ -67,9 +68,9 @@ pub(crate) fn ports(sys: &mut System, l: &Layout, t: usize, base: usize) {
     }
 }
 
-// Each extension-field equality contributes eight ordinary matrix rows.
+// Each extension-field equality contributes four ordinary matrix rows.
 // The matrix sumcheck batches these with the rest of the relation.
-fn equal_slot(sys: &mut System, expected: F, terms: impl FnOnce(&mut dyn FnMut(usize, F))) {
+fn equal_e4(sys: &mut System, expected: F, terms: impl FnOnce(&mut dyn FnMut(usize, F))) {
     let mut rows = expected.0.map(|v| Form::constant(sub60(0, v)));
     terms(&mut |at, weight| {
         for (row, k) in rows.iter_mut().zip(weight.0) {
@@ -93,7 +94,7 @@ pub fn tie(
     if l.k != 1 || l.m != sys.coords {
         return None;
     }
-    tr.absorb_bytes(b"pm60/row-links/v2", &[]);
+    tr.absorb_bytes(b"pm60/row-links/e4/v1", &[]);
     // One digit needs no sumcheck. Evaluate each virtual output at a
     // fresh row point and transpose the public ROM directly into W.
     for (id, rom) in s
@@ -110,8 +111,8 @@ pub fn tie(
         let base = start + rom.addr_chunks.first().map_or(1, |c| c.base_wire as usize);
         for (j, col) in rom.value_cols.iter().enumerate() {
             let y = io.value(Query::Rom(id, j, &pt))?;
-            tr.absorb_slot8(&y);
-            equal_slot(sys, y, |add| {
+            tr.absorb_e4(&y);
+            equal_e4(sys, y, |add| {
                 for (a, &e) in eq.iter().take(l.n[t]).enumerate() {
                     for (i, &v) in col.iter().enumerate() {
                         add(base + a * width + i, e.scale(signed60(v.into())));
@@ -125,27 +126,8 @@ pub fn tie(
     }
     let op = protocol::links(s, l, tr, io)?;
     let &[z] = op.z.as_slice() else { return None };
-    equal_slot(sys, z, |add| op.visit(l, add));
+    equal_e4(sys, z, |add| op.visit(l, add));
     Some(())
-}
-
-struct Reader<'a> {
-    slots: &'a [(F, F)],
-    pos: usize,
-}
-impl Channel for Reader<'_> {
-    fn value(&mut self, _: Query<'_>) -> Option<F> {
-        let p = self.slots.get(self.pos / 2)?;
-        self.pos += 1;
-        Some(if self.pos % 2 == 1 { p.0 } else { p.1 })
-    }
-    fn start(&mut self, _: Work<'_>) -> Option<()> {
-        Some(())
-    }
-    fn round(&mut self, d: usize) -> Option<Vec<F>> {
-        (0..=d).map(|_| self.value(Query::At(0, 0))).collect()
-    }
-    fn bind(&mut self, _: F) {}
 }
 
 pub(crate) fn verify(
@@ -153,17 +135,11 @@ pub(crate) fn verify(
     s: &SrelBundle,
     l: &Layout,
     tr: &mut Transcript,
-    rounds: &mut Vec<(F, F)>,
+    rounds: &mut Vec<(Slot8, Slot8)>,
 ) -> Option<()> {
-    let mut io = Reader {
-        slots: rounds,
-        pos: 0,
-    };
+    let mut io = E4Cursor::new(rounds);
     tie(sys, s, l, tr, &mut io)?;
-    if io.pos % 2 != 0 && io.value(Query::At(0, 0))? != F::ZERO {
-        return None;
-    }
-    let pairs = io.pos / 2;
+    let pairs = io.finish_prefix()?;
     rounds.drain(..pairs);
     Some(())
 }

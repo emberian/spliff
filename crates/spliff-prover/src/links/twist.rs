@@ -292,7 +292,7 @@ mod tests {
         for (u, base) in bases.iter().enumerate() {
             for offset in offsets {
                 addr.push(base + offset);
-                values.push(tr.draw_slot8(b"read"));
+                values.push(tr.draw_e4(b"read"));
             }
             addr.push(*base);
             values.push(F::from_scalar(signed60(u as i128 - 6)));
@@ -321,7 +321,7 @@ mod tests {
             let x = match depth {
                 3 => F::ZERO,
                 60 => F::ONE,
-                _ => tr.draw_slot8(b"bind"),
+                _ => tr.draw_e4(b"bind"),
             };
             state.bind(x);
             for (a, v) in addr.iter_mut().zip(&mut values) {

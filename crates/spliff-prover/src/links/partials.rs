@@ -128,12 +128,12 @@ fn contract_rows(
             })
             .collect();
     }
-    // Split the *rows*. A worker builds each 16 KiB table just once
+    // Split the *rows*. A worker builds each 8 KiB table just once
     // for all K columns, then Rayon combines K-element partial sums.
     let block = |rows: &[(usize, F)]| {
         let mut sums = vec![F::ZERO; k];
         let mut table = [F::ZERO; 256];
-        // K is at most 128. Use a smaller table when fewer columns
+        // Use a smaller table when fewer columns
         // share its construction cost.
         let width = if k >= 128 { 8 } else { 4 };
         for group in rows.chunks(width) {
@@ -197,7 +197,7 @@ mod tests {
         let mut columns = vec![vec![0; l.m]; l.k];
         let mut tables = vec![];
         let mut op = protocol::Opening {
-            r: (0..l.row_bits).map(|_| tr.draw_slot8(b"row")).collect(),
+            r: (0..l.row_bits).map(|_| tr.draw_e4(b"row")).collect(),
             weights: vec![],
             z: vec![],
         };
@@ -221,7 +221,7 @@ mod tests {
                         if i < 4 || (t == 1 && i % 3 == 0) {
                             F::ZERO
                         } else {
-                            tr.draw_slot8(b"wire")
+                            tr.draw_e4(b"wire")
                         }
                     })
                     .collect(),
@@ -241,7 +241,7 @@ mod tests {
     #[test]
     fn one_hot_bytes_across_reused_tables() {
         let mut tr = Transcript::new(&[31; 32], &[17; 32]);
-        let weights: Vec<_> = (0..24).map(|i| (i, tr.draw_slot8(b"weights"))).collect();
+        let weights: Vec<_> = (0..24).map(|i| (i, tr.draw_e4(b"weights"))).collect();
         let columns: Vec<_> = (0..128)
             .map(|c| {
                 let mut col = vec![0; 24];
@@ -272,7 +272,7 @@ mod tests {
         let weights: Vec<_> = (0..523)
             .map(|i| {
                 let row = if i < 16 { i } else { (i * 59) % 547 };
-                (row, tr.draw_slot8(b"partial"))
+                (row, tr.draw_e4(b"partial"))
             })
             .collect();
         let columns: Vec<Vec<_>> = (0usize..128)

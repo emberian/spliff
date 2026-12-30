@@ -898,29 +898,18 @@ impl<'a> E4Cursor<'a> {
         self.pos += 1;
         Some(v)
     }
-    pub fn next_slot8(&mut self) -> Option<Slot8> {
-        // Align to a Slot8 boundary (checking any skipped E4 padding is zero).
-        if self.pos % 2 != 0 {
-            if self.next_e4()? != E4::ZERO {
-                return None;
-            }
-        }
-        let pair = self.slots.get(self.pos / 4)?;
-        let v = if (self.pos / 2) % 2 == 0 {
-            pair.0
-        } else {
-            pair.1
-        };
-        self.pos += 2;
-        Some(v)
-    }
-    pub fn finish(&mut self) -> Option<()> {
+    /// Check the padding at the end of an E4 prefix and return the
+    /// number of complete wire pairs it occupied.
+    pub(crate) fn finish_prefix(&mut self) -> Option<usize> {
         while self.pos % 4 != 0 {
             if self.next_e4()? != E4::ZERO {
                 return None;
             }
         }
-        (self.pos / 4 == self.slots.len()).then_some(())
+        Some(self.pos / 4)
+    }
+    pub fn finish(&mut self) -> Option<()> {
+        (self.finish_prefix()? == self.slots.len()).then_some(())
     }
 }
 

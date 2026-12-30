@@ -1,8 +1,9 @@
 \section{Polynomial Openings and Zero Knowledge}\label{sec:closure}
 
 In the integer fold, short challenges remove the column index from the Gram sum, so its remaining row sum can be checked over a field.
-In the implementation, direct constraints use the degree-eight field $\E=\F_p[X]/(X^8-\zeta)$ (\code{Slot8}), whereas standalone folded Gram and polynomial-commitment scheme (PCS) rounds use its degree-four subfield $\E_4=\F_p[T]/(T^4-\zeta)$ with $T=X^2$.
-Nonlinear links can use degree-eight challenges before the integer fold.
+The direct constraint sumcheck uses the degree-eight field $\E=\F_p[X]/(X^8-\zeta)$ (\code{Slot8}).
+Hotwire, Shout, Twist, folded Gram and polynomial-commitment scheme (PCS) rounds use its degree-four subfield $\E_4=\F_p[T]/(T^4-\zeta)$ with $T=X^2$.
+Each link partial contributes four base-field coordinates in a direct opening or one $\E_4$ value per column in a folded opening.
 Both paths finish with a ring opening over $R_{60}=\F_p[X]/(X^{64}+1)$ (\cref{tab:dispatch}).
 
 \begin{table*}[t]
