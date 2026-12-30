@@ -3,7 +3,7 @@
 //! the relation compiler, never by an address in the witness.
 use super::*;
 use num_bigint::BigUint as Nat;
-use spliff_core::srel::{HotwireLinkSpec, Port, WireLink};
+use spliff_core::srel::{Port, WireLink};
 use std::{
     cell::RefCell,
     collections::HashMap,
@@ -100,7 +100,7 @@ impl Circuit {
     fn bit(&self, p: Port, v: bool) {
         self.edges.borrow_mut().push(WireLink::Pin(p, 1, v as u64));
     }
-    fn finish(self, w: &mut Witness, anchor: u16) {
+    fn finish(self, w: &mut Witness) -> Result<()> {
         assert_eq!(self.first as usize, w.srel.tables.len());
         for Batch { spec, rows, public } in self.batches.into_inner() {
             let m = spec.num_hints as usize;
@@ -124,14 +124,9 @@ impl Circuit {
                 },
             );
         }
-        // A one-row anchor gives the cycle argument exactly one address.
-        // If the execution trace already owns it, just append fixed edges.
-        let hw = w.srel.hotwire.get_or_insert_with(|| HotwireLinkSpec {
-            regions: vec![(anchor, vec![], vec![], vec![])],
-            virtual_reads: vec![],
-            bindings: vec![],
-        });
+        let hw = w.srel.hotwire.as_mut().ok_or("missing execution trace")?;
         hw.bindings.extend(self.edges.into_inner());
+        Ok(())
     }
 }
 
@@ -208,23 +203,21 @@ pub(super) fn signatures(
     }
     let vote = bls::prove(&c, cert, &msg, voters, quorum, &xmd, sha_table)?;
     ledger::bind(&c, sha_table, claim, leaders, vote, quorum, cert);
-    if let Some(t) = w
+    let head = w
         .srel
         .tables
         .iter()
         .position(|t| t.name == "sbpf_bank_hash")
-    {
-        c.copy(
-            Port(t as u16, 0, 578),
-            Port(c.table_id("solana_block"), 0, 66),
-            256,
-        );
-    }
+        .ok_or("missing executed bank")?;
+    c.copy(
+        Port(head as u16, 0, 578),
+        Port(c.table_id("solana_block"), 0, 66),
+        256,
+    );
     if c.inconsistent.get() {
         return Err("signature equation mismatch".into());
     }
-    c.finish(w, quorum);
-    Ok(())
+    c.finish(w)
 }
 
 #[cfg(test)]

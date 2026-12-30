@@ -1,17 +1,7 @@
 use super::*;
 use alloy_primitives::U256;
 
-pub(super) fn public_table(name: &str, public: u32, hints: u32) -> TableSpec {
-    let mut t = table(name, hints);
-    t.public_ties = public;
-    t.num_wires += public;
-    for op in &mut t.forward_schedule {
-        if let BitSliceOp::Hint { dst, .. } = op {
-            *dst += public;
-        }
-    }
-    t
-}
+pub(super) use crate::public_table;
 
 #[derive(Clone, Copy)]
 pub enum Asset {

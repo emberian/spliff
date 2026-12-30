@@ -13,7 +13,6 @@ pub(in super::super) struct BlockClaim {
     pub slot: u64,
     pub id: Digest,
     pub bank: Digest,
-    pub bank_start: usize,
     pub fec: usize,
 }
 struct LedgerHash<'a> {
@@ -176,15 +175,7 @@ pub(super) fn bind(
     let (own, next) = leaders.split_at(claim.fec);
     let id = h.slot(claim.slot, own);
     let footer = h.footer(own);
-    // Bind the outer bank digest to both the signed footer and the
-    // SBNK SHA-256 computation over the inner digest and post lattice.
-    h.chain(claim.bank_start, 72);
-    h.chain(claim.bank_start + 2, 32 + 2048);
-    c.copy(
-        Port(sha_table, claim.bank_start as u32 + 1, 2),
-        Port(sha_table, claim.bank_start as u32 + 2, 514),
-        256,
-    );
+    // The VM's bank transition supplies the single SHA-256 bank digest.
     let public = c.row(
         "solana_block",
         || {
@@ -198,11 +189,6 @@ pub(super) fn bind(
     );
     for j in 0..32 {
         c.copy(at(public, 64 + 8 * j), h.input(footer, PAYLOAD + 14 + j), 8);
-        c.copy(
-            at(public, 64 + 8 * j),
-            h.digest(claim.bank_start + 34, j),
-            8,
-        );
         c.copy(at(public, 320 + 8 * j), h.digest(id, j), 8);
     }
     let signed = if next.is_empty() {

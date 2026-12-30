@@ -57,6 +57,11 @@ impl Witness {
     }
 
     fn push(&mut self, spec: TableSpec, stream: impl TableInputStream + 'static) -> u16 {
+        assert!(
+            !spec.constraints.is_empty() || !spec.onehot_chunks.is_empty(),
+            "application table {} has no equations or one-hot constraints",
+            spec.name
+        );
         let index = self.srel.tables.len() as u16;
         self.statement
             .extend_from_slice(&stream.total_rows().to_le_bytes());
@@ -334,6 +339,18 @@ fn table(name: &str, hints: u32) -> TableSpec {
     }
 }
 
+pub(crate) fn public_table(name: &str, public: u32, hints: u32) -> TableSpec {
+    let mut t = table(name, hints);
+    t.public_ties = public;
+    t.num_wires += public;
+    for op in &mut t.forward_schedule {
+        if let BitSliceOp::Hint { dst, .. } = op {
+            *dst += public;
+        }
+    }
+    t
+}
+
 fn pointer(t: &mut TableSpec, mut base: u32, bits: u8) -> Vec<OneHotChunkSpec> {
     let mut chunks = Vec::new();
     for shift in (0..bits).step_by(2) {
@@ -474,9 +491,10 @@ mod tests {
     fn public_bits_cross_byte_and_table_boundaries() {
         let mut w = Witness::new("packed", &[]);
         for (width, v) in [(3, 0b101u32), (6, 0b101011u32)] {
-            let mut t = table("public", 0);
-            t.public_ties = width;
-            t.num_wires += width;
+            let mut t = public_table("public", width, 0);
+            for i in 0..width {
+                linear(&mut t, [(2 + i, 1), ((v >> i) & 1, -1)]);
+            }
             w.output_table(t, 1, Some(v.to_le_bytes().to_vec()), 1, |_, _| {});
         }
         assert_eq!(&w.statement[..2], &[0b0101_1101, 1]);

@@ -90,6 +90,16 @@ fn rep3_schedule_reuses_scratch_and_checks_all_skip_add_inputs() -> Result<()> {
             b: 14,
         },
     ]);
+    // SkipAdd discards bit zero of the seven-input sum. Its remainder
+    // must be a bit. Doubling the three inputs gives an exact full adder.
+    let mut remainder: Vec<_> = (2..=8).map(|i| (i, 1)).collect();
+    remainder.extend([(9, -2), (10, -4)]);
+    t.constraints
+        .push(spliff_core::srel::SparseRow::affine_bit(remainder));
+    crate::linear(&mut t, [(2, 1), (3, 1), (4, 1), (11, -1), (12, -2)]);
+    crate::linear(&mut t, [(12, 1), (13, -1)]);
+    crate::linear(&mut t, [(14, 1), (12, 1), (1, -1)]);
+    crate::linear(&mut t, [(15, 1), (16, 1), (1, -1)]);
     let mut w = Witness::new("adder", &[]);
     w.table(t, 129, |i, r| r.put((i % 128) as u64, 7));
     let mut traffic = Traffic::default();

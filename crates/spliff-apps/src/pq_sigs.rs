@@ -12,6 +12,7 @@ use std::{path::Path, sync::Arc};
 
 #[derive(Default)]
 struct Auxiliary {
+    root: Node,
     // (false, true, select) for both Merkle order and WOTS advancement.
     choices: Vec<(Node, Node, bool)>,
     digests: Vec<Node>,
@@ -859,7 +860,8 @@ fn link_tree(w: &mut Witness, hash: Hash, public: Vec<u8>, aux: Vec<Auxiliary>, 
     } else {
         plan.lean(&inputs)
     };
-    plan.bind(Port(PUBLIC, 0, 130), &root);
+    let computed = 2 + width as u32;
+    plan.bind(Port(PUBLIC, 0, computed), &root);
     assert_eq!(plan.row as u64 * n as u64, w.streams[0].total_rows());
 
     let mut hw = HotwireLinkSpec {
@@ -867,34 +869,28 @@ fn link_tree(w: &mut Witness, hash: Hash, public: Vec<u8>, aux: Vec<Auxiliary>, 
         virtual_reads: vec![],
         bindings: Vec::with_capacity(n * (plan.links.len() + if slh { 0 } else { 2 * CYCLES })),
     };
-    let mut t = table("tree_root", 0);
-    t.public_ties = width as u32;
-    t.num_wires += t.public_ties;
-    let time = if slh {
-        n.next_power_of_two().ilog2().max(1)
-    } else {
-        0
-    };
+    let time = if slh { n.next_power_of_two().ilog2().max(1) } else { 0 };
+    // The last compression supplies the computed root through Hotwire.
+    // Compare it to the public key in four exact 32-bit limbs.
+    let mut t = public_table("tree_root", width as u32, 128 + 2 * time);
+    for word in 0..4 {
+        t.constraints.push(SparseRow::weighted((0..32).flat_map(|j| {
+            let i = word * 32 + j;
+            [(computed + i, 1, j as u8), (130 + i, -1, j as u8)]
+        })));
+    }
     if slh {
-        // Fixed links share the Hotwire protocol. Use the record
-        // ordinal for cycle coverage, with no running state.
-        let start = t.num_wires;
-        t.num_hints = 2 * time;
-        t.num_wires += t.num_hints;
-        t.forward_schedule
-            .extend((0..t.num_hints).map(|hint_idx| BitSliceOp::Hint {
-                dst: start + hint_idx,
-                hint_idx,
-            }));
-        let clock = pointer(&mut t, start, time as u8);
+        let clock = pointer(&mut t, computed + 128, time as u8);
         hw.regions.push((PUBLIC, clock, vec![], vec![]));
     }
+    let aux = Arc::new(aux);
+    let roots = aux.clone();
     w.output_table(t, n, Some(public), 1, move |i, r| {
+        r.bytes(&roots[i].root);
         if slh {
             r.pointer(i as u64, time as u8);
         }
     });
-    let aux = Arc::new(aux);
     let rows = aux.clone();
     let sha = plan.sha;
     let per = plan.choice as usize;
@@ -1007,6 +1003,7 @@ fn tree_batch(profile: &str, data: &[u8], count: Option<usize>) -> Result<Witnes
             } else {
                 lean(&mut trace, hash == Hash::Sha256, rec)?
             };
+            trace.aux.root = actual;
             assert_eq!(trace.written, per);
             if actual != node(&rec[16..32]) {
                 return Err("signature root mismatch".into());
@@ -1336,6 +1333,9 @@ mod tests {
         for byte in [0, 16, 32, if slh { 63 } else { 67 }] {
             let mut claim = Replace::new(w, PUBLIC, 0);
             claim.public[byte / 4] ^= 1 << (8 * (byte % 4));
+            if byte == 16 {
+                claim.hints[0] ^= 1;
+            }
             reject(&[claim]);
         }
     }
@@ -1354,9 +1354,10 @@ mod tests {
             r.bytes(&[0xaa; 16]);
             r.put(i as u64, 1);
         });
-        let mut root = table("tree_root", 0);
-        root.public_ties = 256;
-        root.num_wires += 256;
+        let mut root = public_table("tree_root", 256, 0);
+        for i in 0..128 {
+            linear(&mut root, [(2 + i, 1), (130 + i, 1), (1, -1)]);
+        }
         w.output_table(
             root,
             1,

@@ -65,8 +65,6 @@ pub(super) struct Trace {
     pub alu: Vec<(u32, U256, U256, U256, bool)>,
     pub mul: Vec<(u32, U256, U256)>,
     pub pairs: Vec<(u32, U256, U256)>,
-    pub nodes: Vec<(B256, u8, usize)>,
-    pub accounts: Vec<(Address, alloy_trie::TrieAccount, alloy_trie::TrieAccount)>,
     pub receipts: Vec<(u64, u64, [u8; 256], [u8; 256])>,
     pub sha: Vec<hashes::Block>,
     pub signatures: Vec<(B256, [u8; 65], Address, u8)>,
@@ -535,7 +533,7 @@ pub(super) fn run(height: u64, dir: &Path) -> Result<(Fixture, Trace)> {
         db.insert_account_info(wd.address, info);
     }
     let mut trace = evm.inspector;
-    state.finish(evm.ctx.db_mut(), &f, &mut trace)?;
+    state.finish(evm.ctx.db_mut(), &f)?;
     trace.gas_limit = h.gas_limit.try_into()?;
     trace.withdrawals_root = h.withdrawals_root.ok_or("no withdrawals root")?;
     Ok((f, trace))

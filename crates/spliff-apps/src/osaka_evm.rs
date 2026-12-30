@@ -176,7 +176,7 @@ fn text(v: &Value) -> Result<&str> {
     v.as_str().ok_or_else(|| "expected a string".into())
 }
 
-pub const TABLES: [&str; 19] = [
+pub const TABLES: [&str; 17] = [
     "block_anchor",
     "opcode_step",
     "alu256",
@@ -187,8 +187,6 @@ pub const TABLES: [&str; 19] = [
     "storage",
     "transient_storage",
     "call_frame",
-    "mpt_node",
-    "account_leaf",
     "tx_receipt_bloom",
     "sha256_block",
     "secp256k1_recover",
@@ -428,40 +426,9 @@ fn multiply(w: &mut Witness, rows: Vec<(u32, U256, U256)>, time: u8) {
     });
 }
 
-// Public ethcap records use the same little-endian word order in the
-// statement and the stream. They require no additional witness copy.
-fn records(w: &mut Witness, name: &str, width: u32, bytes: Vec<u8>) {
-    let mut t = table(name, 0);
-    t.num_wires += width;
-    t.public_ties = width;
-    w.output_table(
-        t,
-        bytes.len() * 8 / width as usize,
-        Some(bytes),
-        1,
-        |_, _| {},
-    );
-}
-
+// Trie decoding and account updates are checked in replay::run. Only
+// the header roots cross that boundary, not a second dump of every leaf.
 fn ledger(w: &mut Witness, tr: &mut Trace) {
-    let mut nodes = vec![];
-    for &(hash, kind, len) in &tr.nodes {
-        nodes.extend(hash.0);
-        nodes.extend(((len as u32) << 2 | u32::from(kind)).to_le_bytes());
-    }
-    records(w, "mpt_node", 288, nodes);
-    let mut accounts = vec![];
-    for &(addr, pre, post) in &tr.accounts {
-        accounts.extend(addr.as_slice());
-        for a in [pre, post] {
-            accounts.extend(a.nonce.to_le_bytes());
-            accounts.extend(a.balance.to_le_bytes::<32>());
-            accounts.extend(a.storage_root.0);
-            accounts.extend(a.code_hash.0);
-        }
-    }
-    records(w, "account_leaf", 1824, accounts);
-
     let mut t = table("tx_receipt_bloom", 3 * 64 + 8 + 3 * 2048);
     byte_add(&mut t, [2, 66, 130], 194, 8, false);
     for j in 0..2048 {
@@ -713,7 +680,8 @@ pub fn capture(number: u64, dir: &Path) -> Result<(Fixture, Witness)> {
     ledger(&mut w, &mut trace);
     precompiles(&mut w, &mut trace)?;
     sponge(&mut w, trace.messages, &mut trace.operands)?;
-    debug_assert!(w.srel.tables.iter().map(|t| t.name.as_str()).eq(TABLES[..18].iter().copied()));
+    debug_assert!(w.srel.tables.iter().map(|t| t.name.as_str())
+        .eq(TABLES[..TABLES.len() - 1].iter().copied()));
     omit_empty(&mut w);
     link(&mut w, trace.operands)?;
     Ok((f, w))
@@ -891,17 +859,39 @@ fn link(w: &mut Witness, operands: Vec<U256>) -> Result<()> {
     }
     // One vector register. Row c reads its old value, then writes the
     // next operand. The anchor loads the first word, the last read clears it.
-    let id = w.packed(table("operand_window", 264), operands.len(), move |out| {
+    use spliff_core::srel::{Port, WireLink};
+    let mut window = table("operand_window", 8 * (33 + 32 + 32));
+    const OLD: u32 = 2 + 264;
+    const NEXT: u32 = OLD + 256;
+    for k in 0..8 {
+        let mut eq = vec![(2 + 33 * k + 32, -1, 32)];
+        for j in 0..32 {
+            eq.extend([
+                (OLD + 32 * k + j, 1, j as u8),
+                (2 + 33 * k + j, 1, j as u8),
+                (NEXT + 32 * k + j, -1, j as u8),
+            ]);
+        }
+        window.constraints.push(SparseRow::weighted(eq));
+    }
+    let last = u32::try_from(operands.len() - 1)?;
+    let id = w.packed(window, operands.len(), move |out| {
+        let limb = |i: usize, k: usize| {
+            operands.get(i).map_or(0, |x| (x.as_limbs()[k / 2] >> (32 * (k % 2))) as u32)
+        };
         for k in 0..8 {
             out.bits(33, |i| {
-                let limb = |x: &U256| (x.as_limbs()[k / 2] >> (32 * (k % 2))) as u32;
-                let old = limb(&operands[i]);
-                let new = operands.get(i + 1).map_or(0, limb);
-                u64::from(new).wrapping_sub(u64::from(old)) & 0x1_ffff_ffff
+                u64::from(limb(i + 1, k)).wrapping_sub(u64::from(limb(i, k))) & 0x1_ffff_ffff
             });
         }
+        out.words(8, limb);
+        out.words(8, |i, k| limb(i + 1, k));
     });
     for k in 0..8 {
+        hw.bindings
+            .push(WireLink::Memory(first_space + k as u16, OLD + 32 * k, 32));
+        hw.bindings
+            .push(WireLink::Pin(Port(id, last, NEXT + 32 * k), 32, 0));
         w.srel.twist_memories.push(TwistMemSpec {
             name: format!("operand_{k}"),
             log_cells: 0,
@@ -965,7 +955,9 @@ mod tests {
             ("keccak_round8", 6),
             ("keccak_sponge", 2),
         ] {
-            w.table(table(name, 0), rows, |_, _| {});
+            let mut spec = table(name, 1);
+            linear(&mut spec, [(2, 1)]);
+            w.table(spec, rows, |_, r| r.put(0, 1));
         }
         link(&mut w, (0..11).map(U256::from).collect())?;
         let mut seen = vec![];
@@ -988,8 +980,26 @@ mod tests {
                 seen.push(decode(start));
             }
         }
+        let id = w.streams.len() - 1;
+        for i in 0..11 {
+            let mut row = crate::tests::check_row(&w, id, i);
+            for wire in [2, 34, 266, 522] {
+                row[wire] ^= true;
+                assert!(!w.srel.tables[id].check_assignment(&row));
+                row[wire] ^= true;
+            }
+        }
         seen.sort_unstable();
         assert_eq!(seen, (0..11).collect::<Vec<_>>());
+        let proof = spliff_prover::try_prove_relation(
+            &spliff_cpu::CpuEngine::new(),
+            &w.srel,
+            &w.statement,
+            &w.streams(),
+            spliff_core::PrivacyMode::ZkConstantTime,
+        )
+        .map_err(|e| format!("operand window proof {e:?}"))?;
+        assert!(spliff_verify::VerifierKey::from_srel(w.srel).verify(&w.statement, &proof));
         Ok(())
     }
     #[test]
@@ -1064,8 +1074,13 @@ mod tests {
                     Path::new(DIR).join("../../../eth-mainnet-block-recordings/mainnet")
                 });
             let w = block(number, &dir)?;
-            assert_eq!(w.streams()[1].total_rows(), steps);
-            assert_eq!(w.streams()[12].total_rows(), txs);
+            let rows = |name| {
+                let id = w.srel.tables.iter().position(|t| t.name == name).unwrap();
+                w.streams[id].total_rows()
+            };
+            assert_eq!(rows("opcode_step"), steps);
+            assert_eq!(rows("tx_receipt_bloom"), txs);
+            assert_eq!(w.srel.tables.len(), TABLES.len());
             let hw = w.srel.hotwire.as_ref().unwrap();
             let total: u64 = hw
                 .regions
@@ -1073,7 +1088,7 @@ mod tests {
                 .map(|(id, ..)| w.streams()[*id as usize].total_rows())
                 .sum();
             assert!(!total.is_power_of_two());
-            assert_eq!(w.streams()[18].total_rows(), total);
+            assert_eq!(rows("operand_window"), total);
             assert!(hw
                 .virtual_reads
                 .iter()

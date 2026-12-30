@@ -99,7 +99,12 @@ fn check_crypto(w: &Witness, slot: u64) {
     let cert = table_id("votor_certificate");
     let agg = table_id("votor_bls_agg");
     let quorum = table_id("votor_quorum");
-    let sha = table_id("sha256-weighted");
+    let sha = w
+        .srel
+        .tables
+        .iter()
+        .rposition(|t| t.name == "sha256-weighted")
+        .unwrap();
     assert_eq!(counts[ed], if slot == 482653434 { 24 } else { 58 });
     assert_eq!(counts[agg], 644);
     let mut needed: Vec<Vec<usize>> = counts.iter().map(|&n| vec![0; n]).collect();
@@ -386,7 +391,7 @@ fn leader_receipt() -> Result<()> {
     let mut w = Witness::new("leader", &[]);
     let c = Circuit::new(&w);
     let anchor = ed::prove(&c, 482658242, &[fixture_leader()])?;
-    c.finish(&mut w, anchor);
+    finish_single(c, &mut w, anchor)?;
     receipt(w, &[0, 256, 512])
 }
 
@@ -403,9 +408,18 @@ fn fast_final_receipt() -> Result<()> {
     hashes::compressions(&mut w, Hash::Sha256, sha)?;
     let c = Circuit::new(&w);
     bls::prove(&c, &cert, &msg, &voters, 0, &xmd, 1)?;
-    c.finish(&mut w, 0);
+    finish_single(c, &mut w, 0)?;
     // Bitmap, signed id, G2 signature and G1 aggregate.
     receipt(w, &[2, 644 + 9 * 8, 644 + 43 * 8, 644 + 139 * 8])
+}
+
+fn finish_single(c: Circuit, w: &mut Witness, anchor: u16) -> Result<()> {
+    w.srel.hotwire = Some(spliff_core::HotwireLinkSpec {
+        regions: vec![(anchor, vec![], vec![], vec![])],
+        virtual_reads: vec![],
+        bindings: vec![],
+    });
+    c.finish(w)
 }
 
 fn receipt(w: Witness, flip: &[usize]) -> Result<()> {

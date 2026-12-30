@@ -1195,14 +1195,22 @@ fn instructions(
         });
     }
     byte_pairs(w, pairs);
-    let mut output = table("sbpf_return", 0);
-    output.public_ties = 64;
-    output.num_wires += 64;
+    let mut out = Circuit::new("sbpf_return");
+    out.t.public_ties = 64;
+    out.t.num_wires += 64;
+    let reg = out.word(result);
+    out.equal(2, reg.w, 64);
     if transfer {
-        linear(&mut output, (2..66).map(|i| (i, 1)));
+        linear(&mut out.t, (2..66).map(|i| (i, 1)));
     }
-    let out = w.output_table(output, 1, Some(result.to_le_bytes().to_vec()), 1, |_, _| {});
-    tie(w, exit.ok_or("missing exit")?, Port(out, 0, 2), 64);
+    let id = w.output_table(
+        out.t,
+        1,
+        Some(result.to_le_bytes().to_vec()),
+        1,
+        move |_, r| write_fields(r, &out.fields),
+    );
+    tie(w, exit.ok_or("missing exit")?, Port(id, 0, reg.w), 64);
     Ok(ram_id)
 }
 
@@ -1640,43 +1648,31 @@ fn bank_transition(
             transitions.push([old, removed[i], added[i], state[i]]);
         }
     }
-    // A row covers one XOF block. Only its 32 signed carries are
-    // additional hints. Link the end of debit to the start of credit.
-    let mut t = table("sbpf_lt_hash_delta", 4 * 512 + 64);
-    for lane in 0..32 {
-        let mut eq = vec![(2050 + 2 * lane, -1, 16), (2051 + 2 * lane, 1, 17)];
-        for (j, k) in [1, -1, 1, -1].into_iter().enumerate() {
-            eq.extend((0..16).map(|b| (2 + 512 * j as u32 + 16 * lane + b, k, b as u8)));
-        }
-        t.constraints.push(SparseRow::weighted(eq));
-    }
-    let deltas = w.table(t, 64, move |i, r| {
-        let chunk = &transitions[i * 32..(i + 1) * 32];
-        for j in 0..4 {
-            for v in chunk {
-                r.put(v[j].into(), 16);
-            }
-        }
-        for v in chunk {
-            let [a, b, c, d] = v.map(i32::from);
-            r.put((((a - b + c - d) >> 16) & 3) as u64, 2);
-        }
-    });
+    // Both transfers share the intermediate state. Constrain the public
+    // endpoints in the same row as the four 512-bit XOF outputs.
     let mut public = Vec::new();
     for i in 0..32 {
         public.extend(lattice_bytes(&bank.lattice[32 * i..32 * i + 32]));
         public.extend(lattice_bytes(&state[32 * i..32 * i + 32]));
     }
-    let mut t = table("sbpf_bank_lattice", 0);
-    t.public_ties = 1024;
-    t.num_wires += 1024;
-    let lattice = w.output_table(t, 32, Some(public), 1, |_, _| {});
+    let mut t = public_table("sbpf_bank_lattice", 1024, 5 * 512 + 128);
+    journal::delta(&mut t, [2, 1026, 1538, 3074], 3586);
+    journal::delta(&mut t, [3074, 2050, 2562, 514], 3650);
+    let lattice = w.output_table(t, 32, Some(public), 1, move |i, r| {
+        let a = &transitions[32 * i..32 * i + 32];
+        let b = &transitions[1024 + 32 * i..1024 + 32 * i + 32];
+        for (chunk, j) in [(a, 1), (a, 2), (b, 1), (b, 2), (a, 3)] {
+            for row in chunk {
+                r.put(row[j].into(), 16);
+            }
+        }
+        for &row in a.iter().chain(b) {
+            r.put(journal::wrap(row), 2);
+        }
+    });
     for i in 0..32 {
-        tie(w, Port(lattice, i, 2), Port(deltas, i, 2), 512);
-        tie(w, Port(deltas, i, 1538), Port(deltas, 32 + i, 2), 512);
-        tie(w, Port(deltas, 32 + i, 1538), Port(lattice, i, 514), 512);
         for (j, root) in roots.iter().enumerate() {
-            let p = Port(deltas, i + 32 * (j as u32 / 2), 514 + 512 * (j as u32 % 2));
+            let p = Port(lattice, i, 1026 + 512 * j as u32);
             if let Some(r) = root {
                 tie(w, p, Port(xof_id, r + i, 2), 512);
             } else {
@@ -1688,11 +1684,21 @@ fn bank_transition(
     let sigs = bank.signatures.to_le_bytes();
     let inner = sha_chain(&mut sha, IV, 0, &[&bank.parent, &sigs, &bank.poh]);
     let hash = sha_chain(&mut sha, IV, 0, &[&inner, &lattice_bytes(&state)]);
-    let mut h = table("sbpf_bank_hash", 0);
-    h.public_ties = 104 * 8;
-    h.num_wires += h.public_ties;
     let header = [bank.parent.as_slice(), &sigs, &bank.poh, &hash].concat();
-    let head = w.output_table(h, 1, Some(header), 1, |_, _| {});
+    // Convert the public byte stream into the SHA table's u32 words.
+    let mut h = Circuit::new("sbpf_bank_hash");
+    h.t.public_ties = 104 * 8;
+    h.t.num_wires += h.t.public_ties;
+    let words = h.t.num_wires;
+    for (i, bytes) in header.chunks_exact(4).enumerate() {
+        let word = h.bits(u32::from_be_bytes(bytes.try_into()?).into(), 32);
+        for j in 0..4 {
+            h.equal(2 + 32 * i as u32 + 8 * j, word.w + 8 * (3 - j), 8);
+        }
+    }
+    let head = w.output_table(h.t, 1, Some(header), 1, move |_, r| {
+        write_fields(r, &h.fields)
+    });
     let id = w.srel.tables.len() as u16;
     // SHA wires are little-endian u32s. Hash bytes are big endian
     // inside a word, so reverse the byte index, never the bits.
@@ -1710,10 +1716,10 @@ fn bank_transition(
             let dst = p(514 + 32 * j as u32);
             if i == 2 && j < 8 {
                 tie(w, dst, Port(id, 1, 2 + 32 * j as u32), 32);
-            } else if i < 2 && off < 72 || i >= 2 && off < 2080 {
-                let src = if i < 2 {
-                    byte_port(Port(head, 0, 2), off)
-                } else {
+            } else if i < 2 && off < 72 {
+                tie(w, dst, byte_port(Port(head, 0, words), off), 32);
+            } else if i >= 2 && off < 2080 {
+                let src = {
                     let k = off - 32;
                     byte_port(Port(lattice, (k / 64) as u32, 514), k % 64)
                 };
@@ -1725,14 +1731,12 @@ fn bank_transition(
             }
         }
     }
-    for i in 0..32 {
-        tie(
-            w,
-            byte_port(Port(id, sha.len() as u32 - 1, 2), i ^ 3),
-            byte_port(Port(head, 0, 2), 72 + i),
-            8,
-        );
-    }
+    tie(
+        w,
+        Port(id, sha.len() as u32 - 1, 2),
+        Port(head, 0, words + 576),
+        256,
+    );
     hashes::compressions(w, Hash::Sha256, sha)?;
     Ok(hash)
 }
@@ -1817,10 +1821,15 @@ fn transfer_in(
         }
     }
     let mut w = if let Some(mut prior) = capture {
-        if prior.srel.hotwire.is_some() {
+        if prior
+            .srel
+            .hotwire
+            .as_ref()
+            .is_some_and(|hw| !hw.regions.is_empty())
+        {
             return Err("execution must precede certificate wiring".into());
         }
-        prior.srel.hotwire = Some(HotwireLinkSpec {
+        prior.srel.hotwire.get_or_insert_with(|| HotwireLinkSpec {
             regions: vec![],
             virtual_reads: vec![],
             bindings: vec![],
@@ -1904,7 +1913,7 @@ pub fn demo(token: bool) -> Result<Witness> {
 /// A sidecar contains source, destination, amount and optional program
 /// (raw v3 text as an array of octets). It cannot supply account bytes.
 pub(super) struct FullTrace {
-    indices: [usize; 2],
+    pub(super) indices: [usize; 2],
     amount: u64,
     program: Option<Vec<u8>>,
     accounts: [Option<[Account; 2]>; 2],
@@ -2029,35 +2038,20 @@ impl FullTrace {
         let mut w = tx.witness;
         let head = table(&w, "sbpf_bank_hash")?;
         let lattice = table(&w, "sbpf_bank_lattice")?;
-        fixed_bytes(&mut w, Port(head, 0, 578), &expected);
-        for i in 0..32 {
-            fixed_bytes(
-                &mut w,
-                Port(lattice, i as u32, 2),
-                &lattice_bytes(&self.bank.lattice[32 * i..32 * i + 32]),
-            );
-        }
-        if !join_journal {
-            return Ok(w);
-        }
-        let slot = table(&w, "lt_hash_delta")?;
-        let delta = table(&w, "sbpf_lt_hash_delta")?;
-        for (j, index) in self.indices.into_iter().enumerate() {
-            for i in 0..1024 {
-                let row = u32::try_from(index * 1024 + i)?;
-                pin(&mut w, Port(slot, row, 2), 20, radix4(i));
-                for k in 0..2 {
-                    tie(
-                        &mut w,
-                        Port(slot, row, 38 + 16 * k),
-                        Port(
-                            delta,
-                            (32 * j + i / 32) as u32,
-                            514 + 512 * k + 16 * (i % 32) as u32,
-                        ),
-                        16,
-                    );
-                }
+        if join_journal {
+            let slot = table(&w, "lt_hash_delta")?;
+            let last = u32::try_from(w.streams[slot as usize].total_rows())? - 32;
+            for i in 0..32 {
+                tie(&mut w, Port(slot, last + i, 1538), Port(lattice, i, 2), 512);
+            }
+        } else {
+            fixed_bytes(&mut w, Port(head, 0, 578), &expected);
+            for i in 0..32 {
+                fixed_bytes(
+                    &mut w,
+                    Port(lattice, i as u32, 2),
+                    &lattice_bytes(&self.bank.lattice[32 * i..32 * i + 32]),
+                );
             }
         }
         Ok(w)
@@ -2076,26 +2070,11 @@ pub fn capture_transfer(root: &Path, slot: u64, sidecar: &Path) -> Result<Witnes
     }
     let expected = footer.get(16..48).ok_or("short footer")?.try_into()?;
     let journal = fs::read(dir.join(format!("banks/block-{slot}.bank")))?;
-    bank(
-        &journal,
-        slot,
-        expected,
-        &mut vec![],
-        &mut Witness::new("journal", &[]),
-        Some(&mut trace),
-    )?;
+    bank(&journal, slot, expected, None, &mut trace)?;
     let [src, dst] = trace.indices;
     let w = Witness::new(
         &format!("solana-vm/V3/{slot}/net-change/{src}/{dst}"),
         &expected,
     );
     trace.finish(w, expected, false)
-}
-fn radix4(mut i: usize) -> u64 {
-    let mut word = 0;
-    for j in 0..5 {
-        word |= 1 << (4 * j + (i & 3));
-        i >>= 2;
-    }
-    word
 }

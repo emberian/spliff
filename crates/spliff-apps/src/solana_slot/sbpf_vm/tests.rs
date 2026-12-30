@@ -64,7 +64,7 @@ fn reject(
             probe = Flip {
                 input: &*w.streams[i],
                 row: 0,
-                hints: vec![],
+                hints: vec![bit - 64],
                 public: Some(bit - 64),
             };
             inputs[i] = &probe;
@@ -95,10 +95,11 @@ fn sbpf_vm_rejects_alu_and_branch() -> Result<()> {
     ];
     // Expose precisely the three attacked bits as claims on a real
     // proof. The normal API only exposes the final return value.
-    let mut probe = table("retired_bits", 0);
-    probe.num_wires += 3;
-    probe.public_ties = 3;
-    let probe_id = w.output_table(probe, 1, Some(vec![0; 4]), 1, |_, _| {});
+    let mut probe = public_table("retired_bits", 3, 3);
+    for i in 0..3 {
+        linear(&mut probe, [(2 + i, 1), (5 + i, -1)]);
+    }
+    let probe_id = w.output_table(probe, 1, Some(vec![0; 4]), 1, |_, r| r.put(0, 3));
     for (i, (name, wire)) in cases.iter().enumerate() {
         let id = index(&w, name);
         assert!(
@@ -111,7 +112,7 @@ fn sbpf_vm_rejects_alu_and_branch() -> Result<()> {
         tie(
             &mut w,
             Port(id as u16, 0, *wire),
-            Port(probe_id, 0, 2 + i as u32),
+            Port(probe_id, 0, 5 + i as u32),
             1,
         );
     }
@@ -303,7 +304,8 @@ fn sbpf_vm_sbnk_trace() -> Result<()> {
         lamports: 13,
         key: [99; 32],
         owner: [0; 32],
-        data: vec![],
+        // 1,025 bytes including metadata. The key straddles a chunk boundary.
+        data: vec![17; 952],
     };
     let pre = context.lattice;
     for (a, b) in context
@@ -352,13 +354,47 @@ fn sbpf_vm_sbnk_trace() -> Result<()> {
         let mut t = FullTrace::parse(&serde_json::to_vec(
             &serde_json::json!({"source":2,"destination":1,"amount":amount}),
         )?)?;
-        bank(&raw, 1, tx.bank_hash, &mut vec![], &mut w, Some(&mut t))?;
+        bank(&raw, 1, tx.bank_hash, Some(&mut w), &mut t)?;
         t.attach(w, tx.bank_hash)
     };
     assert!(replay(258).is_err());
     let w = replay(257)?;
     check(&w);
     let proof = prove(&w)?;
+    let id = index(&w, "bank_xof");
+    // Recompute a complete, locally valid leaf on a changed account byte.
+    // The next compression must consume its actual chaining value.
+    reject(
+        &w,
+        &proof,
+        id,
+        Flip {
+            input: &*w.streams[id],
+            hints: vec![256 + 64],
+            public: None,
+            row: 0,
+        },
+        None,
+        true,
+    );
+    let id = index(&w, "lt_hash_delta");
+    // Shift old and next together on the first access. The signed delta
+    // still holds, but the zero-initialized Twist read must reject it.
+    let row = crate::tests::check_row(&w, id, 0);
+    let bit = (0..512).find(|&i| !row[1538 + i]).unwrap();
+    reject(
+        &w,
+        &proof,
+        id,
+        Flip {
+            input: &*w.streams[id],
+            hints: vec![bit, 1536 + bit],
+            public: None,
+            row: 0,
+        },
+        None,
+        true,
+    );
     assert!(VerifierKey::from_srel(w.srel).verify(&w.statement, &proof));
     Ok(())
 }
@@ -526,7 +562,10 @@ fn sbpf_vm_mainnet() -> Result<()> {
         let id = index(&w, "sbpf_bank_hash");
         let hash = &crate::tests::check_row(&w, id, 0)[578..834];
         assert!(VerifierKey::from_srel(w.srel).verify(&w.statement, &proof));
-        let combined = capture_with_trace(root, slot, Some(&path))?;
+        let combined = capture(root, slot)?;
+        let explicit = capture_with_trace(root, slot, Some(&path))?;
+        assert_eq!(combined.statement, explicit.statement);
+        assert_eq!(combined.srel.vk_digest(), explicit.srel.vk_digest());
         let block = index(&combined, "solana_block");
         let head = index(&combined, "sbpf_bank_hash");
         assert_eq!(hash, &crate::tests::check_row(&combined, block, 0)[66..322]);

@@ -120,13 +120,10 @@ fn parse(mut raw: &[u8], codes: bool, ordered: bool, trace: &mut Trace) -> Resul
             return Err("non-canonical ethcap ordering".into());
         }
         if !codes {
-            let kind = match alloy_rlp::decode_exact::<TrieNode>(b)? {
-                TrieNode::Branch(_) => 0,
-                TrieNode::Extension(_) => 1,
-                TrieNode::Leaf(_) => 2,
+            match alloy_rlp::decode_exact::<TrieNode>(b)? {
+                TrieNode::Branch(_) | TrieNode::Extension(_) | TrieNode::Leaf(_) => (),
                 _ => return Err("empty MPT node".into()),
-            };
-            trace.nodes.push((hash, kind, b.len()));
+            }
         }
         trace.hash(b);
         result.insert(hash, b.to_vec());
@@ -206,7 +203,7 @@ impl State {
             loaded,
         })
     }
-    pub fn finish(mut self, db: &InMemoryDB, f: &Fixture, trace: &mut Trace) -> Result<()> {
+    pub fn finish(mut self, db: &InMemoryDB, f: &Fixture) -> Result<()> {
         for (&addr, d) in &db.cache.accounts {
             let k = key(addr);
             let old = self.accounts.get::<TrieAccount>(k)?;
@@ -245,11 +242,7 @@ impl State {
                 .into());
             }
             self.accounts.update(k, new);
-            trace
-                .accounts
-                .push((addr, old.unwrap_or_default(), new.unwrap_or_default()));
         }
-        trace.accounts.sort_by_key(|a| a.0);
         if self.accounts.root() != B256::from(f.roots[2]) {
             return Err("computed post-state root differs from header".into());
         }

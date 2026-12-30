@@ -2,6 +2,7 @@
 //! The certificate in a slot's own footer targets an earlier slot.
 use super::*;
 use hashes::{sha_chain, Block, Hash, IV};
+mod journal;
 use spliff_core::TwistMemSpec;
 use std::{fs, path::Path};
 
@@ -260,9 +261,8 @@ fn bank(
     mut p: &[u8],
     slot: u64,
     bank_hash: Digest,
-    sha: &mut Vec<Block>,
-    w: &mut Witness,
-    mut trace: Option<&mut sbpf_vm::FullTrace>,
+    w: Option<&mut Witness>,
+    trace: &mut sbpf_vm::FullTrace,
 ) -> Result<()> {
     if take(&mut p, 8)? != b"SBNK\x01\0\0\0" || num(&mut p)? != slot {
         return Err("wrong bank journal".into());
@@ -282,23 +282,26 @@ fn bank(
     }
     let mut state: [u16; 1024] =
         std::array::from_fn(|i| u16::from_le_bytes([pre[2 * i], pre[2 * i + 1]]));
-    let mut transitions = Vec::with_capacity(n * 1024);
+    trace.start(parent, poh, sigs, state)?;
+    let mut changes = w.as_ref().map(|w| journal::Journal::new(w, state));
     let mut blake = Vec::new();
-    if let Some(t) = trace.as_deref_mut() {
-        t.start(parent, poh, sigs, state)?;
-    }
     for index in 0..n {
         let key = get(&mut p)?;
         let sides = p;
+        let start = blake.len();
         let neg = side(&mut p, &key, &mut blake)?;
+        let mid = blake.len();
         let pos = side(&mut p, &key, &mut blake)?;
-        if let Some(t) = trace.as_deref_mut() {
-            t.record(index, key, &sides[..sides.len() - p.len()], &neg, &pos)?;
+        trace.record(index, key, &sides[..sides.len() - p.len()], &neg, &pos)?;
+        // LtHash is additive. Apply the two VM records last, exactly once,
+        // using the account images read from and written to guest RAM.
+        if let Some(j) = changes.as_mut().filter(|_| !trace.indices.contains(&index)) {
+            j.record(&blake, start..mid, mid..blake.len(), &key, neg, pos)?;
+        } else {
+            blake.truncate(start);
         }
         for j in 0..1024 {
-            let old = state[j];
-            state[j] = old.wrapping_sub(neg[j]).wrapping_add(pos[j]);
-            transitions.push([old, neg[j], pos[j], state[j]]);
+            state[j] = state[j].wrapping_sub(neg[j]).wrapping_add(pos[j]);
         }
     }
     if !p.is_empty()
@@ -309,48 +312,10 @@ fn bank(
     {
         return Err("SBNK does not reproduce post lattice".into());
     }
-    let h = sha_chain(sha, IV, 0, &[parent, sigs, poh]);
-    if sha_chain(sha, IV, 0, &[&h, post]) != bank_hash {
-        return Err("SBNK bank hash mismatch".into());
+    if let (Some(j), Some(w)) = (changes, w) {
+        j.emit(w, blake)?;
     }
-    hashes::compressions(w, Hash::Blake3, blake)?;
-    lattice(w, transitions);
     Ok(())
-}
-
-fn lattice(w: &mut Witness, transitions: Vec<[u16; 4]>) {
-    let mut t = table("lt_hash_delta", 20 + 64 + 2);
-    let addr = pointer(&mut t, 2, 10);
-    // old - removed + added - next = 2^16 * signed wrap. A single
-    // weighted equation suffices. Twist reads next - old directly.
-    let mut terms = vec![(86, -1, 16), (87, 1, 17)];
-    let mut delta_wires = Vec::with_capacity(32);
-    for j in 0..16 {
-        for (base, sign) in [(22, 1), (38, -1), (54, 1), (70, -1)] {
-            terms.push((base + j, sign, j as u8));
-        }
-        delta_wires.extend([(70 + j, 1i64 << j), (22 + j, -(1i64 << j))]);
-    }
-    t.constraints.push(SparseRow::weighted(terms));
-    let id = w.packed(t, transitions.len(), move |out| {
-        out.pointer(10, |i| (i % 1024) as u64);
-        out.bits(64, |i| {
-            let [a, b, c, d] = transitions[i].map(u64::from);
-            a | b << 16 | c << 32 | d << 48
-        });
-        out.bits(2, |i| {
-            let [old, neg, pos, next] = transitions[i].map(i32::from);
-            (((old - neg + pos - next) >> 16) & 3) as u64
-        });
-    });
-    w.srel.twist_memories.push(TwistMemSpec {
-        name: "bank_lattice".into(),
-        log_cells: 10,
-        block_words: 1,
-        accessor_table: id,
-        addr_chunks: addr,
-        delta_wires,
-    });
 }
 
 fn registry() -> Vec<(u64, &'static [u8])> {
@@ -383,15 +348,7 @@ fn quorum(w: &mut Witness, selected: &[bool; 644], voters: &[(u64, &[u8])]) {
     for (i, &bit) in selected.iter().enumerate() {
         mask[i / 8] |= (bit as u8) << (i % 8);
     }
-    let mut spec = table("votor_quorum", 644 + 64 + 2 * 13);
-    spec.public_ties = 644;
-    spec.num_hints -= 644;
-    spec.forward_schedule.drain(..644);
-    for op in &mut spec.forward_schedule {
-        if let BitSliceOp::Hint { hint_idx, .. } = op {
-            *hint_idx -= 644;
-        }
-    }
+    let mut spec = public_table("votor_quorum", 644, 64 + 2 * 13);
     let mut carries = [0; 2];
     let mut carry = 0i64;
     for limb in 0..3u32 {
@@ -440,14 +397,16 @@ pub fn capture(root: &Path, slot: u64) -> Result<Witness> {
     capture_with_trace(root, slot, None)
 }
 
-/// Include the full execution of a transfer selected by a JSON sidecar.
+/// The bundled selection can be replaced by a JSON transfer sidecar.
+/// Either path proves one guest execution and the rest of the bank journal.
 pub fn capture_with_trace(root: &Path, slot: u64, sidecar: Option<&Path>) -> Result<Witness> {
-    let mut trace = sidecar
-        .map(|p| sbpf_vm::FullTrace::parse(&fs::read(p)?))
-        .transpose()?;
-    if ![482653434, 482658242].contains(&slot) {
-        return Err("unsupported slot".into());
-    }
+    let selection: &[u8] = match slot {
+        482653434 => include_bytes!("../fixtures/solana/spl-482653434.json"),
+        482658242 => include_bytes!("../fixtures/solana/spl-482658242.json"),
+        _ => return Err("unsupported slot".into()),
+    };
+    let custom = sidecar.map(fs::read).transpose()?;
+    let mut trace = sbpf_vm::FullTrace::parse(custom.as_deref().unwrap_or(selection))?;
     let dir = root.join(format!("block-{slot}"));
     let side = fs::read(dir.join(format!("block-{slot}.footer")))?;
     if !side.starts_with(b"SOLCAP01")
@@ -487,7 +446,6 @@ pub fn capture_with_trace(root: &Path, slot: u64, sidecar: Option<&Path>) -> Res
         slot,
         bank: bank_hash,
         id: opened.block_id,
-        bank_start: sha.len(),
         fec,
     };
     // Block commitments and the complete vote are public matrix inputs.
@@ -498,10 +456,8 @@ pub fn capture_with_trace(root: &Path, slot: u64, sidecar: Option<&Path>) -> Res
     );
     let voters = registry();
     quorum(&mut w, &certificate.selected, &voters);
-    bank(&journal, slot, bank_hash, &mut sha, &mut w, trace.as_mut())?;
-    if let Some(t) = trace {
-        w = t.attach(w, bank_hash)?;
-    }
+    bank(&journal, slot, bank_hash, Some(&mut w), &mut trace)?;
+    w = trace.attach(w, bank_hash)?;
     crypto::signatures(&mut w, &claim, &leaders, &certificate, &voters, sha)?;
     Ok(w)
 }
@@ -554,36 +510,4 @@ fn mainnet() -> Result<()> {
         }
     }
     Ok(())
-}
-
-#[test]
-fn signed_lattice_wraps() {
-    let mut w = Witness::new("lattice", &[]);
-    let rows = vec![
-        [0, 65535, 0, 1],
-        [65535, 0, 65535, 65534],
-        [1, 0, 65534, 65535],
-        [65535, 65535, 0, 0],
-    ];
-    lattice(&mut w, rows.clone());
-    let t = &w.srel.tables[0];
-    assert_eq!(t.num_wires, 88);
-    for (i, [old, _, _, next]) in rows.into_iter().enumerate() {
-        let mut hints = vec![0; t.num_hints as usize];
-        w.streams[0].fill_batch(i as u64, 1, &mut [], &mut hints);
-        let mut row = t
-            .checked_row(&[], &hints.iter().map(|&x| x != 0).collect::<Vec<_>>())
-            .unwrap();
-        let delta = w.srel.twist_memories[0]
-            .delta_wires
-            .iter()
-            .map(|&(wire, k)| i64::from(row[wire as usize]) * k)
-            .sum::<i64>();
-        assert_eq!(delta, i64::from(next) - i64::from(old));
-        for j in 22..88 {
-            row[j] ^= true;
-            assert!(!t.check_assignment(&row));
-            row[j] ^= true;
-        }
-    }
 }
