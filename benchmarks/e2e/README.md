@@ -28,6 +28,11 @@ The [standalone SHA and mainnet runs](l1_blocks_and_gpu_folded.csv)
 use the later resident CUDA implementation. Their [measurement notes](l1_blocks_and_gpu_folded.md)
 describe the one-core verifier and the scope of the application statements.
 
+The [48-table Solana slot proofs](solana_fullstack_v03.md) include
+Ed25519, FastFinal pairing verification, journal updates and one sBPFv3
+transfer per recording. Their [CSV](solana_fullstack_v03.csv) gives CPU
+proving, peak memory, proof size and one-core native and Wasm results.
+
 ## Universal PCS and a single terminal column
 
 [Paired measurements](pcs_compact_leaf.csv) use the same serialized
