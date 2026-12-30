@@ -37,6 +37,9 @@ const fields = ['trace','images','commit_c','links','project','commit_yg','fold'
                 'b4_quotients','commit_z','commit_w0','b4_range','gram_sumcheck',
                 'linear_sumcheck','layers'];
 const filters = new Set(process.argv.slice(2));
+const engines = ['cuda', 'cpu+cuda'];
+if (filters.delete('--reverse')) engines.reverse();
+const requireResident = filters.delete('--resident');
 console.log(['workload','n','scheme','engine','columns','resident','log_j','host_w_bytes',
   'gpu_free_start_mib','gpu_util_start_pct','gpu_free_min_mib','gpu_util_max_pct','samples',
   'prove_ms','stage1_ms','peak_rss_mib','proof_bytes','verify_median_ms',
@@ -46,7 +49,7 @@ let failures = 0;
 for (const [i, [name, n]] of cases.entries()) {
   let identity;
   for (const scheme of i < 5 ? ['b4','pm60'] : ['pm60']) {
-    for (const engine of ['cuda','cpu+cuda']) {
+    for (const engine of engines) {
       const key = [name,n,scheme,engine].join('-');
       if (filters.size && !filters.has(key)) continue;
       const dir = root + '/' + key;
@@ -78,6 +81,11 @@ for (const [i, [name, n]] of cases.entries()) {
         identity ??= inputs;
         assert.deepEqual(inputs,identity);
         const [,resident,j,host] = stderr.match(/folded resident=(\w+) log_j=(\d+) host_w_bytes=(\d+)/);
+        if (requireResident) {
+          assert.equal(resident, 'true', key);
+          assert.equal(host, '0', key);
+          if (scheme === 'b4') assert.match(stderr, /folded range_device=true /);
+        }
         const stages = Object.fromEntries([...stderr.matchAll(/folded (\w+) ms=([\d.]+) elapsed_ms=([\d.]+)/g)]
           .map(([,k,v,t]) => [k,[v,t]]));
         for (const f of fields) if (scheme === 'b4' || !f.startsWith('b4_')) assert.ok(stages[f],f);

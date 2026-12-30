@@ -7,6 +7,21 @@ The [Metal backend](../spliff-metal/) batches up to eight panels per grid.
 Use `cpu+metal` to share panel work with CPU workers.
 On non-macOS hosts `MetalAmxEngine::new()` reports and uses the CPU path.
 
+## Standalone folds
+
+On SIMD hosts, `CpuEngine::new()` advertises packed B4. The automatic
+prover selects it for eligible unlinked single tables with at least 1,024
+rows and more than 8,192 coordinates. `CpuEngine::scalar()` leaves this
+selection off. Use the explicit folded prover to select PM60.
+
+For a standalone fold the composite asks shared engines in estimated
+cost order. The first engine accepting the layout keeps the trace through
+projection and folding. A Rayon worker can prepare the public PCS key
+during tracing. Only `Unsupported` permits trying another engine. The
+digit range tree has its own device selection after the trace session
+ends. The replay queue and host trace partitioning still apply to their
+respective workloads. See the [RTX 3080 measurements](../../benchmarks/e2e/rtx3080_resident.md).
+
 ## Shared-column openings
 
 `spliff_prover::links::stage1(engine, srel, statement, streams, privacy)`
