@@ -1,7 +1,7 @@
 //! Application entry points share one engine selection and receipt path.
 mod co_spliff;
 mod osaka_chain;
-mod payment_scan;
+mod payment_accumulator;
 use spliff_apps::{
     hashes, osaka_evm, pq_sigs, recursion, rv64im, solana_slot, zkml_and_contracts, Result, Witness,
 };
@@ -19,8 +19,8 @@ pub const HELP: &str = r#"Quick start
   spliff demo [all|zkml|shielded|pq|rv64im|recursion]
   spliff cospliff shielded|qwen4 [--srel FILE --statement FILE --out FILE]
   spliff cospliff gram128|gram1024|blake3|sha256|all [--csv]
-             REP3 experiment on synthetic inputs. Hash traces and Gram folds
-             are separate measurements without a receipt.
+             REP3 on synthetic inputs. The shielded trace goes back to the
+             input owner for a folded proof. Hash and Gram cases omit receipts.
   spliff zkml committed-transformer --rows 16 --profile compact
   spliff contract shielded-transfer --srel note.srel --statement note.pub --out note.proof
   spliff verify note.srel note.pub note.proof
@@ -30,9 +30,9 @@ spliff SUITE WORKLOAD [--rows N] [--input PATH] [--fastbool]
              [--slot-product ntt16|schoolbook] (default ntt16)
              Verify fresh direct product receipts in one folded proof.
              Large CPU workload even with one child. Defaults to compact.
-             ivc [--steps N] | scan-tree [--leaves K] [--tip FILE]
-             Two-column payment reachability with native child checks.
-             Defaults to compact, CPU, 8 payments. No generic recursion.
+  payment-accumulator chain [--steps N] | tree [--leaves K] [--tip FILE]
+             Prove denomination counts and balances. The host verifies children.
+             Defaults to compact, CPU, 8 payments. Use --replay FILE to verify a tip.
   hashes     sha256 | blake3 | simon128 | keccak
   pq         slh-dsa-64 | leanxmss-sha256 | leanxmss-blake3 | ml-dsa-44 | lamport-blake3
              SLH-DSA and leanXMSS require --input BATCH.
@@ -294,7 +294,7 @@ fn demo(
                 zkml_and_contracts::committed_transformer(16)?,
             ),
             "shielded" => (
-                "Shielded transfer · payment + change · 64-bit demo commitments and nullifier",
+                "Shielded transfer · payment + change · BLAKE3 commitments and nullifier",
                 zkml_and_contracts::contract("shielded-transfer", 1)?,
             ),
             "pq" => (
@@ -351,8 +351,8 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     } else {
         args.next().ok_or(HELP)?
     };
-    if suite == "recursion" && matches!(name.as_str(), "ivc" | "scan-tree") {
-        return payment_scan::run(&name, args);
+    if suite == "payment-accumulator" && matches!(name.as_str(), "chain" | "tree") {
+        return payment_accumulator::run(&name, args);
     }
     if suite == "rv64im" && name == "verify-rollup" {
         let n = args.next().ok_or(HELP)?.parse()?;
@@ -656,7 +656,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
         _ => return Err(HELP.into()),
     };
     if shielded {
-        println!("Shielded transfer · 12-bit values · 64-bit demo commitments and nullifiers");
+        println!("Shielded transfer · u64 amounts · 256-bit BLAKE3 commitments and nullifiers");
     }
     if committed {
         transformer_summary(&w);
@@ -838,11 +838,11 @@ mod tests {
             ],
             &["recursion", "aggregate", "--rows", "65", "--engine", "cpu"],
             &["recursion", "aggregate", "--input", "."],
-            &["recursion", "ivc", "--steps", "0"],
-            &["recursion", "ivc", "--leaves", "3"],
-            &["recursion", "scan-tree", "--steps", "2"],
-            &["recursion", "scan-tree", "--leaves", "0"],
-            &["recursion", "ivc", "--profile", "stat-lhl"],
+            &["payment-accumulator", "chain", "--steps", "0"],
+            &["payment-accumulator", "chain", "--leaves", "3"],
+            &["payment-accumulator", "tree", "--steps", "2"],
+            &["payment-accumulator", "tree", "--leaves", "0"],
+            &["payment-accumulator", "chain", "--profile", "stat-lhl"],
             &["hashes", "blake3", "--levels", "1"],
             &["contract", "shielded-transfer", "--profile", "bad"],
             &["zkml", "attention-gram", "--engine", "auto+cpu"],

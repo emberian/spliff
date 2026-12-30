@@ -25,7 +25,7 @@ pub use delegation::{CustodianShare, Custody, DelegationKey, ShareImage, Thresho
 pub use masks::{m_mask, MaskRing, MaskWidth};
 pub use router::RouterPrivacy;
 use router::{EXPERTS, LAYERS, SLOTS};
-pub use shielded::{shielded_transfers, Note, ShieldedTransfer};
+pub use shielded::{shielded_transfers, shielded_transfers_with_paths, Note, ShieldedTransfer};
 pub const QWEN_PRIVACY: PrivacyMode = PrivacyMode::ZkStructuralZeroSkip;
 
 #[allow(dead_code)]

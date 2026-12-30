@@ -24,7 +24,7 @@ target/release/spliff verify "$demo/transfer.srel" "$demo/input.bin" "$demo/proo
 
 ## co-SPLIFF
 
-Run `target/release/spliff cospliff shielded` or `cospliff qwen4` to simulate three parties producing a standalone one-column receipt. Both accept `--srel`, `--statement` and `--out` for independent verification. Use `cospliff gram1024` for the separate public Gram opening and local fold to 18 columns.
+Run `target/release/spliff cospliff qwen4` for a three-party one-column proof. In `cospliff shielded`, the parties evaluate the BLAKE3 trace and privately return shares to the input owner, who produces the folded receipt. Both accept `--srel`, `--statement` and `--out` for independent verification. Use `cospliff gram1024` for the separate public Gram opening and local fold to 18 columns.
 
 Use synthetic inputs only. Participants learn aggregate images and the bounded uniform response lacks an end-to-end zero-knowledge guarantee. See the [experiment and scope](benchmarks/e2e/co_spliff.md).
 
@@ -36,7 +36,7 @@ The Rust host streams [SREL tables](srel/README.md) through a [common engine](cr
 | --- | --- | --- |
 | Standalone direct verification, one SPL transfer on M2 Max (`SPLF60` v2 `CompactZk`, prepared key) | 16,813 bytes (16.42 KiB), 0.496 ms native median, 2.074 ms zero-import Wasm SIMD128 median (239,081 B module) | [Verifier trials](paper/bench/verification.csv) |
 | Standalone folded 65,536 SHA-256 (`needs_replay=false`, `columns=4`, `ZeroAbortZk`, Core i9-12900 + RX 6750 XT `cpu+vulkan`, 1 run) | 65,974.1 ms total prove, 172.21 KiB receipt, 42.2 ms standalone verify | [Standalone co-execution](benchmarks/e2e/all_silicon_coexecution.csv) |
-| Standalone 3-party `co-SPLIFF` (`StatisticalLhlZk72`, 5-trial medians) | `qwen4` 7.50 ms, `shielded` 12.29 ms (15 online rounds, 154.7 KB WAN/party, 31,302 B standard receipt, 0.51--0.55 ms 1-core verify) | [co-SPLIFF trials](benchmarks/e2e/co_spliff.csv) |
+| Standalone 3-party `co-SPLIFF` (`StatisticalLhlZk72`, 5-trial medians) | `qwen4` 7.50 ms, legacy pre-BLAKE3 `shielded` 12.29 ms (15 online rounds, 154.7 KB WAN/party, 31,302 B standard receipt, 0.51--0.55 ms 1-core verify) | [co-SPLIFF trials](benchmarks/e2e/co_spliff.csv) |
 | Replay-bound 65,536 SHA-256 proving (Stage 1 + PM60 opening, excluding independent replay), RTX 3080 (`cuda`, 512 panels) | 386.1 ms median, 36.36 KiB replay-bound receipt | [Composite trials](benchmarks/composite/sha64k.csv) |
 | Replay-bound 65,536 SHA-256 proving (171-panel compact layout, excluding independent replay) | Core i9-12900 + RX 6750 XT (`cpu+vulkan`) 472.2 ms; Ryzen AI 9 + Radeon 890M + XDNA 2 (`cpu+vulkan+xdna2`) 731.3 ms; 5-pair medians, 36.4 KiB receipts | [Compact composite trials](benchmarks/composite/sha64k-compact.csv) |
 

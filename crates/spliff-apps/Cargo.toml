@@ -30,6 +30,12 @@ ark-ec = "0.5"
 ark-ff = "0.5"
 ark-serialize = "0.5"
 
+# Enable browser entropy for the application and the older rand_core
+# used by the replay dependencies. The standalone verifier has no JS ABI.
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+getrandom = { version = "0.3", features = ["wasm_js"] }
+getrandom02 = { package = "getrandom", version = "0.2", features = ["js"] }
+
 [dev-dependencies]
 spliff-cpu = { workspace = true }
 solana-sbpf = { version = "=0.23.0", default-features = false }

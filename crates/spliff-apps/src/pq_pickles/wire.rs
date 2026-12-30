@@ -18,7 +18,7 @@ pub(super) struct Segment {
 }
 
 #[derive(Clone)]
-pub struct PqPicklesChainReceipt {
+pub struct PaymentReceipt {
     pub(super) statement: Vec<u8>,
     pub(super) proof: Vec<u8>,
 }
@@ -32,7 +32,7 @@ pub const TIP_BYTES: usize = 36 * 1024;
 pub(super) const STATEMENT_BYTES: usize =
     80 + b"SPLIFF-APP\x01".len() + 4 + NAME.len() + 8 + 96 + 8;
 
-impl PqPicklesChainReceipt {
+impl PaymentReceipt {
     pub fn statement(&self) -> &[u8] {
         &self.statement
     }

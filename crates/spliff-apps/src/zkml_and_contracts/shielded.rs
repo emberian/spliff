@@ -1,23 +1,24 @@
-//! One spent note, a payment and change. Public images are short binary
-//! lattice commitments C = A [r || bits(value)] mod 2^32 and a deterministic
-//! nullifier N = B r_in mod 2^32. A and B have separate public XOF domains.
-//! Deliberately small demonstration parameters (64-bit images). A ledger
-//! must check membership and reject reused nullifiers. No production
-//! security level, owner authentication or anonymity set is claimed.
+//! Bearer notes. The secret blinding authorizes spending. Use independent
+//! uniformly random openings and deliver them privately. The ledger must
+//! authenticate the spent commitment (or anchor) and track nullifiers.
+//! The public BLAKE3 keys separate commitments, nullifiers and tree nodes.
 use super::*;
+use crate::hashes::blake3_keyed_block;
 
-const VALUE: u32 = 12;
-const BLIND: u32 = 96;
-const WIDTH: u32 = BLIND + VALUE;
-const PUBLIC: u32 = 4 * 64;
+const NOTE: &str = "spliff/note/commitment/v2";
+const NF: &str = "spliff/note/nullifier/v2";
+const NODE: &str = "spliff/note/parent/v2";
+const DIGEST: u32 = 256;
+const PUBLIC: u32 = 4 * DIGEST;
+const WIDTH: u32 = DIGEST + 64;
 const NOTES: u32 = 2 + PUBLIC;
-const QUOT: u32 = NOTES + 3 * WIDTH;
-const CARRY_BITS: u32 = 7; // each dot product is strictly below 108 * 2^32
+const CARRY: u32 = NOTES + 3 * WIDTH;
+const LEVEL: u32 = 2 * DIGEST + 1;
 
 #[derive(Clone, Copy)]
 pub struct Note {
-    pub value: u16,
-    pub blinding: [u8; 12],
+    pub value: u64,
+    pub blinding: [u8; 32],
 }
 
 pub struct ShieldedTransfer {
@@ -26,123 +27,178 @@ pub struct ShieldedTransfer {
     pub change: Note,
 }
 
+fn image(domain: &str, block: &[u8; 64]) -> [u8; 32] {
+    *blake3::keyed_hash(&blake3::derive_key(domain, &[]), block).as_bytes()
+}
+
+impl Note {
+    fn block(&self) -> [u8; 64] {
+        let mut block = [0; 64];
+        block[..32].copy_from_slice(&self.blinding);
+        block[32..40].copy_from_slice(&self.value.to_le_bytes());
+        block
+    }
+
+    pub fn commitment(&self) -> [u8; 32] {
+        image(NOTE, &self.block())
+    }
+
+    pub fn nullifier(&self) -> [u8; 32] {
+        image(NF, &self.block())
+    }
+}
+
 impl ShieldedTransfer {
     fn notes(&self) -> [Note; 3] {
         [self.spent, self.payment, self.change]
     }
 }
 
-fn matrix(domain: &str, width: u32) -> [Vec<u32>; 2] {
-    let mut stream = blake3::Hasher::new_derive_key(domain).finalize_xof();
-    std::array::from_fn(|_| {
-        (0..width)
-            .map(|_| {
-                let mut bytes = [0; 4];
-                stream.fill(&mut bytes);
-                u32::from_le_bytes(bytes)
-            })
-            .collect()
-    })
-}
-
-fn product(row: &[u32], note: Note) -> u64 {
-    let bits = note
-        .blinding
-        .into_iter()
-        .chain(note.value.to_le_bytes())
-        .flat_map(|byte| (0..8).map(move |j| (byte >> j) & 1));
-    row.iter()
-        .zip(bits)
-        .map(|(&a, b)| u64::from(a) * u64::from(b))
-        .sum()
-}
-
-/// The public row contains C_spent, C_payment, C_change and N_spent.
-/// Only the image equations use modular quotients. The independent value
-/// equation is an equality in Z, including at the 12-bit range boundary.
-pub fn shielded_transfers(rows: Vec<ShieldedTransfer>) -> Result<Witness> {
-    if !(1..=65536).contains(&rows.len()) {
-        return Err("expected 1..=65536 shielded transfers".into());
-    }
-    let a = matrix("spliff/note/commitment/v1", WIDTH);
-    let b = matrix("spliff/note/nullifier/v1", BLIND);
-    let mut spec = contracts::public_table(
-        "note_openings_and_balance",
-        PUBLIC,
-        3 * WIDTH + 8 * CARRY_BITS,
-    );
-    let mut balance = Port::default();
-    for i in 0..3 {
-        balance.word(
-            NOTES + i * WIDTH + BLIND,
-            VALUE,
-            if i == 0 { 1 } else { -1 },
-        );
-    }
-    balance.check(&mut spec);
-    for i in 0..8u32 {
-        let note = if i < 6 { i / 2 } else { 0 };
-        let row = &(if i < 6 { &a } else { &b })[i as usize % 2];
+fn relation(depth: u32) -> TableSpec {
+    let mut t = contracts::public_table("blake3_note_split", PUBLIC, 3 * WIDTH + 1 + depth * LEVEL);
+    // payment + change = spent. The only carry goes from low to high.
+    for limb in 0..2 {
         let mut eq = Port::default();
-        for (j, &coefficient) in row.iter().enumerate() {
-            eq.add(NOTES + note * WIDTH + j as u32, coefficient);
+        for i in 0..3 {
+            eq.word(
+                NOTES + WIDTH * i + DIGEST + 32 * limb,
+                32,
+                if i == 0 { -1 } else { 1 },
+            );
         }
-        eq.word(2 + i * 32, 32, -1);
-        eq.word(QUOT + i * CARRY_BITS, CARRY_BITS, -(1i64 << 32));
-        eq.check(&mut spec);
+        eq.add(CARRY, if limb == 0 { -(1i64 << 32) } else { 1 });
+        eq.check(&mut t);
     }
 
-    let mut public = Vec::with_capacity(rows.len() * 32);
-    let mut quotients = Vec::with_capacity(rows.len());
-    let mut seen = std::collections::HashSet::new();
-    for transfer in &rows {
-        let notes = transfer.notes();
-        if notes.iter().any(|n| n.value >= 1 << VALUE)
-            || transfer.payment.value + transfer.change.value != transfer.spent.value
-        {
-            return Err("expected a balanced 12-bit note split".into());
+    // The spent commitment and nullifier read the very same 320 wires.
+    let mut child = 2;
+    for i in 0..4 {
+        let base = NOTES + if i == 3 { 0 } else { WIDTH * i };
+        let words = std::array::from_fn(|j| if j < 10 { base + 32 * j as u32 } else { 0 });
+        let key = blake3::derive_key(if i == 3 { NF } else { NOTE }, &[]);
+        let out = if depth != 0 && i == 0 {
+            child = t.num_wires;
+            t.num_wires += DIGEST;
+            child
+        } else {
+            2 + i * DIGEST
+        };
+        t = blake3_keyed_block(t, &key, words, out);
+    }
+
+    for level in 0..depth {
+        let left = CARRY + 1 + level * LEVEL;
+        let right = left + DIGEST;
+        let dir = right + DIGEST;
+        // child = left + dir * (right - left). The other input is the sibling.
+        for j in 0..DIGEST {
+            let dl = t.num_wires;
+            t.num_wires += 1;
+            t.forward_schedule.push(BitSliceOp::And {
+                dst: dl,
+                a: dir,
+                b: left + j,
+            });
+            t.constraints
+                .push(SparseRow::product(vec![(dl, 1)], dir, left + j));
+            t.constraints.push(SparseRow::product(
+                vec![(child + j, 1), (left + j, -1), (dl, 1)],
+                dir,
+                right + j,
+            ));
         }
-        let products: [u64; 8] = std::array::from_fn(|i| {
-            if i < 6 {
-                product(&a[i % 2], notes[i / 2])
-            } else {
-                product(&b[i % 2], transfer.spent)
-            }
-        });
-        if !seen.insert([products[6] as u32, products[7] as u32]) {
+        child = if level + 1 == depth {
+            2
+        } else {
+            let out = t.num_wires;
+            t.num_wires += DIGEST;
+            out
+        };
+        let words = std::array::from_fn(|j| left + 32 * j as u32);
+        t = blake3_keyed_block(t, &blake3::derive_key(NODE, &[]), words, child);
+    }
+    t
+}
+
+/// Public row order is spent, payment, change, nullifier (32 bytes each).
+pub fn shielded_transfers(rows: Vec<ShieldedTransfer>) -> Result<Witness> {
+    shielded_transfers_with_paths(rows.into_iter().map(|row| (row, [])).collect())
+}
+
+/// Replace the first public digest with the tree root. Paths run from
+/// leaf to root as (sibling, child_is_right). Depth zero exposes the leaf.
+/// Check the returned root against an independently trusted ledger root.
+pub fn shielded_transfers_with_paths<const D: usize>(
+    rows: Vec<(ShieldedTransfer, [([u8; 32], bool); D])>,
+) -> Result<Witness> {
+    if !(1..=65536).contains(&rows.len()) || D > 8 {
+        return Err("expected 1..=65536 shielded transfers and depth 0..=8".into());
+    }
+    let mut public = Vec::with_capacity(rows.len() * 128);
+    let mut seen = std::collections::HashSet::new();
+    let mut openings = Vec::with_capacity(rows.len());
+    for (transfer, path) in rows {
+        if transfer.payment.value.checked_add(transfer.change.value) != Some(transfer.spent.value) {
+            return Err("expected a balanced u64 note split".into());
+        }
+        let nf = transfer.spent.nullifier();
+        if !seen.insert(nf) {
             return Err("repeated spent-note nullifier".into());
         }
-        for value in products {
-            public.extend_from_slice(&(value as u32).to_le_bytes());
-        }
-        quotients.push(products.map(|v| v >> 32));
+        let mut anchor = transfer.spent.commitment();
+        let blocks = path.map(|(sibling, right)| {
+            let pair = if right {
+                [sibling, anchor]
+            } else {
+                [anchor, sibling]
+            };
+            anchor = image(NODE, pair.as_flattened().try_into().unwrap());
+            (pair, right)
+        });
+        public.extend(anchor);
+        public.extend(transfer.payment.commitment());
+        public.extend(transfer.change.commitment());
+        public.extend(nf);
+        openings.push((transfer, blocks));
     }
     let mut w = Witness::new("shielded-transfer", &[]);
-    w.output_table(spec, rows.len(), Some(public), 1, move |i, r| {
-        for note in rows[i].notes() {
-            r.bytes(&note.blinding);
-            r.put(note.value.into(), VALUE as usize);
-        }
-        for q in quotients[i] {
-            r.put(q, CARRY_BITS as usize);
-        }
-    });
+    w.output_table(
+        relation(D as u32),
+        openings.len(),
+        Some(public),
+        1,
+        move |i, r| {
+            let (transfer, blocks) = &openings[i];
+            for note in transfer.notes() {
+                r.bytes(&note.blinding);
+                r.put(note.value, 64);
+            }
+            r.put(
+                u64::from((transfer.spent.value as u32) < transfer.payment.value as u32),
+                1,
+            );
+            for (pair, right) in blocks {
+                r.bytes(pair.as_flattened());
+                r.put(u64::from(*right), 1);
+            }
+        },
+    );
     Ok(w)
 }
 
 pub(super) fn fixture(n: usize) -> Result<Witness> {
     let mut rows = Vec::with_capacity(n);
     let note = |value| -> Result<Note> {
-        let mut blinding = [0; 12];
+        let mut blinding = [0; 32];
         getrandom::fill(&mut blinding).map_err(|_| "note entropy")?;
         Ok(Note { value, blinding })
     };
     for _ in 0..n {
-        let mut coins = [0; 2];
+        let mut coins = [0; 8];
         getrandom::fill(&mut coins).map_err(|_| "amount entropy")?;
-        let value = 2048 + (u16::from_le_bytes(coins) & 2047);
+        let value = u64::from_le_bytes(coins) | (1 << 63);
         getrandom::fill(&mut coins).map_err(|_| "amount entropy")?;
-        let amount = 1 + (u16::from_le_bytes(coins) & 1023);
+        let amount = u64::from_le_bytes(coins) >> 1;
         rows.push(ShieldedTransfer {
             spent: note(value)?,
             payment: note(amount)?,
@@ -156,10 +212,10 @@ pub(super) fn fixture(n: usize) -> Result<Witness> {
 mod tests {
     use super::*;
 
-    fn split(spent: u16, payment: u16, change: u16) -> ShieldedTransfer {
+    fn split(spent: u64, payment: u64, change: u64) -> ShieldedTransfer {
         let note = |value, id| Note {
             value,
-            blinding: [id; 12],
+            blinding: [id; 32],
         };
         ShieldedTransfer {
             spent: note(spent, 1),
@@ -169,29 +225,113 @@ mod tests {
     }
 
     #[test]
-    fn only_balanced_distinct_spends() -> Result<()> {
-        for bad in [split(1, 4095, 2), split(4096, 4095, 1), split(200, 199, 0)] {
+    fn full_width_conservation_and_images() -> Result<()> {
+        for bad in [
+            split(0, u64::MAX, 1),
+            split(1, u64::MAX, 2),
+            split(200, 199, 0),
+        ] {
             assert!(shielded_transfers(vec![bad]).is_err());
         }
         assert!(shielded_transfers(vec![split(10, 5, 5), split(10, 6, 4)]).is_err());
-        let w = shielded_transfers(vec![split(4095, 2048, 2047)])?;
+        let w = shielded_transfers(vec![
+            split(0, 0, 0),
+            split(1 << 32, u32::MAX as u64, 1),
+            split(u64::MAX, u64::MAX - 1, 1),
+        ])?;
         let spec = &w.srel.tables[0];
-        assert!(spec.constraints.iter().all(|r| r.is_linear()));
+        assert_eq!(spec.public_ties, PUBLIC);
+        assert!(spec.check_schedule());
+        for i in 0..3 {
+            let mut row = crate::tests::check_row(&w, 0, i);
+            for bit in [2, 257, 513, 769, 1025, NOTES, NOTES + 319, CARRY] {
+                row[bit as usize] ^= true;
+                assert!(!spec.check_assignment(&row), "wire {bit}");
+                row[bit as usize] ^= true;
+            }
+        }
+        // Recompute all hash gates and all public images for a wrapping
+        // split. The high limb must still reject the complete assignment.
+        let bad = split(0, u64::MAX, 1);
+        let public = [
+            bad.spent.commitment(),
+            bad.payment.commitment(),
+            bad.change.commitment(),
+            bad.spent.nullifier(),
+        ];
+        let bits = |bytes: &[u8]| {
+            bytes
+                .iter()
+                .flat_map(|&b| (0..8).map(move |j| b >> j & 1 == 1))
+                .collect::<Vec<_>>()
+        };
+        let mut hints = vec![];
+        for note in bad.notes() {
+            hints.extend(bits(&note.block()[..40]));
+        }
+        hints.push(true);
+        let inputs = bits(public.as_flattened());
+        assert!(!spec.check_forward_satisfies_matrix(&inputs, &hints));
+        let mut without_high = spec.clone();
+        without_high.constraints.remove(1);
+        assert!(without_high.check_forward_satisfies_matrix(&inputs, &hints));
+        Ok(())
+    }
+
+    #[test]
+    fn nullifier_binds_only_the_complete_spent_opening() -> Result<()> {
+        let mut second = split(10, 5, 5);
+        second.payment.blinding[31] ^= 1;
+        let w = shielded_transfers(vec![split(10, 5, 5)])?;
+        let next = shielded_transfers(vec![second])?;
+        assert_eq!(w.srel, next.srel);
+        assert_eq!(w.statement[..32], next.statement[..32]);
+        assert_ne!(w.statement[32..64], next.statement[32..64]);
+        assert_eq!(w.statement[64..], next.statement[64..]);
+        let mut note = split(10, 5, 5).spent;
+        let nf = note.nullifier();
+        assert_ne!(nf, note.commitment());
+        note.value ^= 1 << 63;
+        assert_ne!(nf, note.nullifier());
+        note.value ^= 1 << 63;
+        note.blinding[31] ^= 1;
+        assert_ne!(nf, note.nullifier());
+        Ok(())
+    }
+
+    #[test]
+    fn co_spliff_trace_matches_every_wire() -> Result<()> {
+        use crate::co_spliff::{share_hints, trace_rep3};
+        let w = shielded_transfers(vec![split(1 << 32, 1, u32::MAX as u64)])?;
+        let (shares, traffic) = trace_rep3(&w.srel.tables[0], &w.statement, share_hints(&w)?)?;
+        assert!(traffic.gates.rounds > 0);
+        let row = crate::tests::check_row(&w, 0, 0);
+        for (i, bit) in row.into_iter().enumerate() {
+            let byte = shares.iter().fold(0, |x, pair| x ^ pair[0][i / 8]);
+            assert_eq!((byte >> (i % 8)) & 1, bit as u8, "wire {i}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn path_hides_leaf_and_binds_order() -> Result<()> {
+        let path = std::array::from_fn::<_, 8, _>(|i| ([i as u8; 32], i % 2 != 0));
+        let x = split(4096, 1, 4095);
+        let leaf = x.spent.commitment();
+        let nf = x.spent.nullifier();
+        let w = shielded_transfers_with_paths(vec![(x, path)])?;
+        let spec = &w.srel.tables[0];
+        assert!(spec.num_wires < 200_000);
+        assert!(spec.check_schedule());
+        assert_ne!(w.statement[..32], leaf);
+        assert_eq!(w.statement[96..128], nf);
         let mut row = crate::tests::check_row(&w, 0, 0);
-        for bit in 2..row.len() {
+        for i in 0..path.len() as u32 {
+            let bit = (CARRY + (i + 1) * LEVEL) as usize;
             row[bit] ^= true;
-            assert!(!spec.check_assignment(&row), "wire {bit}");
+            assert!(!spec.check_assignment(&row));
             row[bit] ^= true;
         }
-        // New openings for the outputs should leave the spent note and
-        // its nullifier intact. No balance or blinding enters the trailer.
-        let mut rerandomized = split(4095, 2048, 2047);
-        rerandomized.payment.blinding = [4; 12];
-        let next = shielded_transfers(vec![rerandomized])?;
-        assert_eq!(w.srel, next.srel);
-        assert_eq!(w.statement[..8], next.statement[..8]);
-        assert_ne!(w.statement[8..16], next.statement[8..16]);
-        assert_eq!(w.statement[16..], next.statement[16..]);
         Ok(())
     }
 }

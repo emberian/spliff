@@ -283,7 +283,7 @@ impl Builder {
         }
         for j in 0..256 {
             // Finish b ^ d before overwriting b with a ^ c.
-            let (i, dst) = if block_len.is_none() {
+            let (i, dst) = if block_len.is_none() && out >= 2 + self.t.public_ties {
                 (j ^ 128, out + (j ^ 128) as u32)
             } else {
                 (j, self.tmp(0))
@@ -435,6 +435,36 @@ pub(super) fn build(hash: Hash) -> TableSpec {
 
 pub(super) fn tree(counter: bool) -> TableSpec {
     schedule(Hash::Blake3, if counter { 896 } else { 832 })
+}
+
+/// Append one BLAKE3 keyed hash of exactly 64 bytes. Each input word is a
+/// little-endian wire base (zero denotes a constant zero word). The key is
+/// part of the relation. A public destination is checked in place, a
+/// private destination is also computed by the forward schedule.
+pub(crate) fn blake3_keyed_block(
+    mut t: TableSpec,
+    key: &[u8; 32],
+    words: [u32; 16],
+    out: u32,
+) -> TableSpec {
+    let scratch = t.num_wires;
+    t.num_wires += 264;
+    let mut g = Builder {
+        t,
+        scratch,
+        temps: 264,
+    };
+    let mut src: Vec<_> = key
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&bytes| constant(u32::from_le_bytes(bytes)))
+        .collect();
+    src.extend(words.map(|base| if base == 0 { constant(0) } else { word(base) }));
+    // Block length, CHUNK_START | CHUNK_END | ROOT | KEYED_HASH, counter.
+    src.extend([64, 1 | 2 | 8 | 16, 0, 0].map(constant));
+    g.blake(&src, out, None, false);
+    g.finish()
 }
 
 /// Full 64-byte output with dynamic length, flags and counter.

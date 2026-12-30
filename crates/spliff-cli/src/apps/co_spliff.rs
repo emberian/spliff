@@ -3,7 +3,8 @@ use super::*;
 use spliff_apps::co_spliff::{
     prove_rep3, prove_rep3_gram_fold, share_hints, share_matrix, trace_rep3, Traffic,
 };
-use spliff_core::SrelBundle;
+use spliff_core::{SrelBundle, TableSpec};
+use spliff_prover::{stage1::TraceSink, FoldedTableState, ProveError, TableInputStream};
 use spliff_verify::links::fold::TAU;
 
 const CASES: [&str; 6] = [
@@ -83,10 +84,80 @@ fn run_gram(k: usize) -> Result<Sample> {
     })
 }
 
+// Wide PCS proofs are finalized by the original input owner. Each party
+// returns one component over a private channel. Only the owner combines
+// them and supplies the resulting checked trace to the folded prover.
+struct OwnerTrace(Vec<u32>);
+
+impl FusedTableEngine for OwnerTrace {
+    fn name(&self) -> &'static str {
+        "rep3-owner"
+    }
+    fn trace_table(
+        &self,
+        _: &TableSpec,
+        _: &dyn TableInputStream,
+        _: PrivacyMode,
+        sink: &mut TraceSink<'_>,
+    ) -> std::result::Result<(), ProveError> {
+        sink(1, 1, &self.0)
+    }
+    fn prove_table_fused(
+        &self,
+        _: u16,
+        _: &TableSpec,
+        _: &dyn TableInputStream,
+        _: &[u8; 32],
+        _: PrivacyMode,
+    ) -> FoldedTableState {
+        unreachable!("standalone PCS does not request replay panels")
+    }
+}
+
 fn run_relation(w: &Witness, vk: Option<&VerifierKey>) -> Result<Sample> {
     let hints = share_hints(w)?;
     let start = Instant::now();
     if let Some(vk) = vk {
+        let t = &w.srel.tables[0];
+        let n = t.num_wires as usize;
+        if n > spliff_verify::hop::SINGLE {
+            if w.streams()[0].total_rows() != 1 {
+                return Err("owner finalization expects a single trace row".into());
+            }
+            let (shares, mut traffic) = trace_rep3(t, &w.statement, hints)?;
+            let mut packed = vec![0u32; n.div_ceil(256) * 8];
+            traffic.proof.rounds = 1;
+            traffic.proof.bytes_per_party = n.div_ceil(8);
+            for [component, _] in shares {
+                for (i, byte) in component.into_iter().enumerate() {
+                    packed[i / 4] ^= u32::from(byte) << (8 * (i % 4));
+                }
+            }
+            let row: Vec<_> = (0..n)
+                .map(|i| packed[i / 32] >> (i % 32) & 1 != 0)
+                .collect();
+            if !t.check_assignment(&row) {
+                return Err("invalid returned REP3 trace".into());
+            }
+            let proof = spliff_prover::folded::prove_folded_standalone_with_engine(
+                Some(&OwnerTrace(packed)),
+                vk,
+                &w.statement,
+                &w.streams(),
+                PrivacyMode::ZkConstantTime,
+                TerminalProfile::StatisticalLhlZk72,
+            )
+            .map_err(|e| format!("owner PCS proof failed ({e:?})"))?;
+            return Ok(Sample {
+                scope: "rep3_trace_owner_pcs",
+                n,
+                k: 1,
+                rows: 0,
+                traffic,
+                elapsed: start.elapsed(),
+                proof,
+            });
+        }
         let result = prove_rep3(vk, &w.statement, hints)?;
         let elapsed = start.elapsed();
         Ok(Sample {
@@ -210,6 +281,8 @@ fn measure(name: &str, csv: bool, files: Files) -> Result<()> {
                 "  Public Gram checked at N={} · {} → {TAU} columns · 0 bytes for local folding",
                 s.n, s.k
             );
+        } else if s.scope == "rep3_trace_owner_pcs" {
+            println!("  REP3 trace returned privately to input owner · owner-generated PCS receipt · {proof_bytes} bytes · warm verify {verify_us} µs");
         } else if !s.proof.is_empty() {
             println!("  {} row rounds · SPLF60 v2 tag 4 · {proof_bytes} bytes · warm verify {verify_us} µs ✓",s.rows);
         }

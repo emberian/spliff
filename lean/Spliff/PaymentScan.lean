@@ -1,7 +1,7 @@
 import Std
 
 /-!
-The exact application summary used by `spliff_apps::pq_pickles`.
+The exact application summary used by `spliff_apps::payment_accumulator`.
 This models the three integer equations after limb recombination.
 The statements concern reachability and make no proof-system assumptions.
 -/

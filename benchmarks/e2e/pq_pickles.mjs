@@ -1,7 +1,7 @@
-// Run on macOS. One new process per case makes peak RSS comparable.
+// Run on macOS or Linux. One new process per case makes peak RSS comparable.
 import { spawnSync, execFileSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { cpus, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import assert from 'node:assert/strict';
 import { performance } from 'node:perf_hooks';
@@ -9,7 +9,8 @@ import { performance } from 'node:perf_hooks';
 const [, , cli, modulePath] = process.argv;
 const mod = new WebAssembly.Module(readFileSync(modulePath));
 assert.equal(WebAssembly.Module.imports(mod).length, 0);
-const cpu = execFileSync('sysctl', ['-n', 'machdep.cpu.brand_string'], { encoding: 'utf8' }).trim();
+const mac = process.platform === 'darwin';
+const cpu = cpus()[0].model.replaceAll(',', ' ');
 const env = { ...process.env, RAYON_NUM_THREADS: '1', VECLIB_MAXIMUM_THREADS: '1' };
 
 function wasmMedian(relation, frame, n, trials) {
@@ -47,18 +48,19 @@ function wasmMedian(relation, frame, n, trials) {
 function measure(engine, name, n) {
   const dir = mkdtempSync(join(tmpdir(), 'spliff-payment-'));
   try {
-    const flag = name === 'ivc' ? '--steps' : '--leaves';
+    const flag = name === 'chain' ? '--steps' : '--leaves';
     const tip = join(dir, 'tip.bin');
     const srel = join(dir, 'payment.srel');
-    const args = ['recursion', name, flag, String(n)];
-    const result = spawnSync('/usr/bin/time', ['-l', cli, ...args, '--engine', engine,
+    const args = ['payment-accumulator', name, flag, String(n)];
+    const time = mac ? ['-l'] : ['-f', '%M maximum resident set size'];
+    const result = spawnSync('/usr/bin/time', [...time, cli, ...args, '--engine', engine,
         '--tip', tip, '--srel', srel, '--benchmark'], { env, encoding: 'utf8' });
     assert.equal(result.status, 0, result.stderr);
     const r = JSON.parse(result.stdout.trim().split('\n').at(-1));
     assert.ok(r.trace.startsWith('spliff-' + engine), 'unexpected trace backend ' + r.trace);
-    assert.equal(r.nodes, name === 'ivc' ? n : 2 * n - 1);
-    assert.equal(r.steps_ms.length, name === 'ivc' ? n : 0);
-    const rss = Number(result.stderr.match(/(\d+)\s+maximum resident set size/)[1]);
+    assert.equal(r.nodes, name === 'chain' ? n : 2 * n - 1);
+    assert.equal(r.steps_ms.length, name === 'chain' ? n : 0);
+    const rss = Number(result.stderr.match(/(\d+)\s+maximum resident set size/)[1]) * (mac ? 1 : 1024);
     assert.ok(rss > 0);
     const frame = readFileSync(tip);
     assert.equal(frame.length, r.tip_bytes);
@@ -76,7 +78,9 @@ function measure(engine, name, n) {
     }
     execFileSync(cli, [...args, '--replay', tip], { env });
     const wasm = wasmMedian(readFileSync(srel), frame, n, r.trials);
-    return [cpu, r.profile, 'payment-reachability', false, r.workload, n, r.nodes, engine, r.trace,
+    assert.equal(r.relation, 'payment_accumulator');
+    assert.equal(r.child_verification, 'native');
+    return [cpu, r.profile, r.relation, r.child_verification, r.workload, n, r.nodes, engine, r.trace,
       1, r.prove_total_ms.toFixed(6), (r.prove_total_ms / r.nodes).toFixed(6),
       r.steps_ms.map(x => x.toFixed(6)).join('|'), r.proof_bytes, r.statement_bytes,
       r.tip_bytes, (r.tip_bytes / 1024).toFixed(3), (rss / 1048576).toFixed(3),
@@ -88,10 +92,10 @@ function measure(engine, name, n) {
 }
 
 const rows = [];
-for (const engine of ['cpu', 'metal']) {
-  for (const name of ['ivc', 'scan-tree']) {
+for (const engine of mac ? ['cpu', 'metal'] : ['cpu']) {
+  for (const name of ['chain', 'tree']) {
     for (const n of [1, 4, 16]) rows.push(measure(engine, name, n));
   }
 }
-console.log('platform,profile,relation,recursive_verifier,workload,payments,proof_nodes,engine,trace_backend,rayon_threads,prove_total_ms,mean_ms_per_node,chain_steps_ms,proof_bytes,statement_bytes,tip_bytes,tip_kib,peak_rss_mib,norm_sq,bound_sq,max_abs,verify_trials,native_median_us,wasm_median_us,node,reset_norm_sq,reset_bound_sq,reset_max_abs');
+console.log('platform,profile,relation,child_verification,workload,payments,proof_nodes,engine,trace_backend,rayon_threads,prove_total_ms,mean_ms_per_node,chain_steps_ms,proof_bytes,statement_bytes,tip_bytes,tip_kib,peak_rss_mib,norm_sq,bound_sq,max_abs,verify_trials,native_median_us,wasm_median_us,node,reset_norm_sq,reset_bound_sq,reset_max_abs');
 console.log(rows.join('\n'));

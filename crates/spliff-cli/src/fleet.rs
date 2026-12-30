@@ -1,10 +1,18 @@
 //! Device selection shared by the CLI and paired benchmark.
 use spliff_cpu::{composite::CompositeEngine, CpuEngine};
 use spliff_prover::FusedTableEngine;
-use std::{collections::BTreeMap, time::Duration};
+use std::collections::BTreeMap;
+#[cfg(not(target_family = "wasm"))]
+use std::time::Duration;
+
+#[cfg(target_family = "wasm")]
+pub fn capabilities() -> String {
+    CpuEngine::new().name().to_owned()
+}
 
 // Report usable backends. In particular, a driver library alone does not
 // imply that the GPU can run the kernels this binary was built with.
+#[cfg(not(target_family = "wasm"))]
 pub fn capabilities() -> String {
     let cpu = CpuEngine::new().name().trim_start_matches("spliff-cpu-");
     let threads = std::thread::available_parallelism().map_or(1, usize::from);
@@ -75,6 +83,16 @@ impl Fleet {
         }
         Ok(())
     }
+    #[cfg(target_family = "wasm")]
+    pub fn open(name: &str) -> Result<Self, String> {
+        let engine = match name {
+            "cpu" | "auto" => Engine::Native(Box::new(CpuEngine::new())),
+            "composite" => Engine::Shared(CompositeEngine::new(1)),
+            _ => return Err("only the CPU backend is available on WebAssembly".into()),
+        };
+        Ok(Self { engine })
+    }
+    #[cfg(not(target_family = "wasm"))]
     pub fn open(name: &str) -> Result<Self, String> {
         Self::validate(name)?;
         if name == "auto" {

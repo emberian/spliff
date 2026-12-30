@@ -10,17 +10,11 @@ use spliff_verify::VerifierKey;
 #[test]
 fn standalone_compact_packets() -> Result<()> {
     let notes = contract("shielded-transfer", 1)?;
-    // The public row identifies the note format. Four 64-bit demo
-    // images fit a direct opening. Four BLAKE3 digests require PCS.
-    let note_packet = match notes.srel.tables[0].public_ties {
-        256 => (notes, 1, 20),
-        1024 => (notes, 3, 128),
-        width => panic!("unexpected note statement width {width}"),
-    };
+    assert_eq!(notes.srel.tables[0].public_ties, 4 * 256);
     for (w, columns, kib) in [
         (qwen_workload(None, 64, None)?, 1, 22),
         (contract("spl", 1)?, 1, 20),
-        note_packet,
+        (notes, 3, 128),
     ] {
         let bytes = w.srel.encode();
         let mut proof = try_prove_relation_with_profile(

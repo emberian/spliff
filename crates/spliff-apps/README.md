@@ -27,9 +27,9 @@ The demo total includes device initialization. Use `--profile compact`,
 Demos, bundled Qwen packets and shielded transfers default to compact.
 Other workloads use the prover default, zero-abort.
 
-The [payment scan and private split experiments](../../benchmarks/e2e/pq_pickles.md)
-cover two distinct cases. `spliff recursion ivc --steps 16` and
-`spliff recursion scan-tree --leaves 16` prove payment reachability with
+The [payment accumulator and private split experiments](../../benchmarks/e2e/pq_pickles.md)
+cover two distinct cases. `spliff payment-accumulator chain --steps 16` and
+`spliff payment-accumulator tree --leaves 16` prove payment reachability with
 two fresh PM60 columns and native checks of the supplied children.
 `recursion::split` verifies one private product proof in two circuits.
 Neither path verifies a folded PCS proof recursively.
@@ -349,16 +349,20 @@ cargo test -p spliff-apps --lib private_router_receipt -- --ignored
 `--rows` counts independent instances of the following workloads.
 
 * `shielded-transfer` proves a private split into payment and change.
-  The input, payment and change each have a 12-bit unsigned value and
-  a fresh 96-bit blinding vector. Each commitment is the two-word image
-  A [blinding || value bits] modulo 2³². An independent matrix maps the
-  spent blinding to its nullifier. The four images are public. The
-  relation checks the remainders with private quotients and separately
-  checks input = payment + change over the integers. The frontend
-  rejects duplicate nullifiers within a batch. A ledger must authenticate
-  inputs and track spent nullifiers. The 64-bit images are demonstration
-  parameters only. Use `shielded_transfers` with your own test openings
-  or save the random CLI statement alongside the proof.
+  A bearer note holds a `u64` and a secret 32-byte blinding. Generate
+  independent uniform blindings and deliver openings privately. Anyone
+  who knows an opening can spend the note. Each BLAKE3 block contains
+  the blinding, little-endian value and 24 zero bytes. Separate public
+  keys distinguish commitments, nullifiers and Merkle nodes. Two
+  32-bit limb equations use a single carry and forbid overflow.
+  `shielded_transfers` publishes the spent, payment and change commitments
+  followed by the spent nullifier, each 32 bytes. The spent commitment
+  identifies the input. To keep it private, `shielded_transfers_with_paths`
+  replaces it with the Merkle root and checks up to eight private levels.
+  Each path lists sibling digests and right-child flags from the leaf up.
+  The frontend checks duplicate nullifiers within its batch. A ledger
+  must authenticate the first digest and enforce nullifier uniqueness
+  across all accepted spends, including within a single receipt.
 * `semvm` batches WETH9 and SPL balance conservation with public amounts
   and checked arithmetic. Use `weth9` or `spl` for one asset. The Rust
   `transfers` entrypoint accepts caller-supplied distinct-account records.
@@ -366,13 +370,17 @@ cargo test -p spliff-apps --lib private_router_receipt -- --ignored
   32 arcs). Each checks capacities, balance and complementary slackness.
 * `homomorphic-delegation` runs the 2-of-3 example. Use
   `threshold_delegation(instances, Threshold::new(t, n)?)` for other
-  committees. Each public 16-hop example checks degree bounds by forward
-  differences, addition and both worker images. The single-row format
-  uses F257 through 256 workers and F65537 for larger rosters, subject
-  to SREL row and term limits.
-* `heterogeneous-dag` uses the seven original wide-profile Lean cones. The
-  frontend routes public outputs to the next inputs in topological order.
-  Check the expected public statement, including both ends of every edge.
+  committees. Each public 16-hop example uses canonical residues modulo
+  `P60 = 2^60 - 399`. Two 30-bit limb equations check each modular
+  identity. Staging forward differences in groups of at most eight
+  bounds the signed quotients and carries. Each hop checks degree bounds,
+  addition and both worker images. Committee sizes depend on row capacity.
+* `heterogeneous-dag` uses the seven original wide-profile Lean cones.
+  The public inputs are 136 source bits per execution. The public
+  results are the BLS canonicality bit and the 64-bit RV result.
+  Seven private Hotwire copies connect the tables on every row.
+  The example uses deterministic fixtures, so their values can be
+  recomputed independently.
 
 Use `spliff verify` with a trusted relation, statement and standalone proof.
 Legacy replay-bound receipts require the original workload and `--replay`. Check

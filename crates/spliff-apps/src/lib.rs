@@ -18,6 +18,7 @@ pub mod solana_slot;
 pub mod zkml_and_contracts;
 
 pub use osaka_evm::block as osaka_block;
+pub use pq_pickles::payment_accumulator;
 pub use zkml_and_contracts::{contract, qwen};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;

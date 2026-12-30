@@ -1,9 +1,9 @@
 //! Payment reachability demo. Save ordinary SPLF60 files or one framed tip.
 use super::*;
-use spliff_apps::pq_pickles::{verify_ivc_tip, PqPicklesChainReceipt, State, StepCircuit};
+use spliff_apps::payment_accumulator::{verify_payment_tip, PaymentReceipt, State, StepCircuit};
 
 pub(super) fn run(name: &str, mut args: impl Iterator<Item = String>) -> Result<()> {
-    let tree = name == "scan-tree";
+    let tree = name == "tree";
     let mut n = 8usize;
     let mut profile = TerminalProfile::CompactZk;
     let mut device = "cpu".to_owned();
@@ -49,9 +49,9 @@ pub(super) fn run(name: &str, mut args: impl Iterator<Item = String>) -> Result<
         if bench || device != "cpu" || [out, tip, srel, statement].iter().any(Option::is_some) {
             return Err("use --replay with just the count and profile".into());
         }
-        let receipt = PqPicklesChainReceipt::from_bytes(&std::fs::read(path)?)
-            .ok_or("invalid payment frame")?;
-        if !verify_ivc_tip(&circuit, &genesis, &expected, n as u64, &receipt) {
+        let receipt =
+            PaymentReceipt::from_bytes(&std::fs::read(path)?).ok_or("invalid payment frame")?;
+        if !verify_payment_tip(&circuit, &genesis, &expected, n as u64, &receipt) {
             return Err("payment tip rejected".into());
         }
         println!("Verified reachability for {n} payments");
@@ -89,8 +89,8 @@ pub(super) fn run(name: &str, mut args: impl Iterator<Item = String>) -> Result<
     let mut times = Vec::with_capacity(trials);
     for _ in 0..trials {
         let start = Instant::now();
-        let decoded = PqPicklesChainReceipt::from_bytes(&frame).ok_or("invalid payment frame")?;
-        if !verify_ivc_tip(&circuit, &genesis, &expected, n as u64, &decoded) {
+        let decoded = PaymentReceipt::from_bytes(&frame).ok_or("invalid payment frame")?;
+        if !verify_payment_tip(&circuit, &genesis, &expected, n as u64, &decoded) {
             return Err("payment tip rejected".into());
         }
         times.push(start.elapsed().as_secs_f64() * 1e6);
@@ -114,6 +114,7 @@ pub(super) fn run(name: &str, mut args: impl Iterator<Item = String>) -> Result<
         println!(
             "{}",
             serde_json::json!({
+                "relation": "payment_accumulator", "child_verification": "native",
                 "workload": name, "payments": n, "nodes": nodes,
                 "trace": engine.name(), "profile": profile_name(profile),
                 "prove_total_ms": elapsed_ms, "steps_ms": steps_ms,
@@ -127,7 +128,7 @@ pub(super) fn run(name: &str, mut args: impl Iterator<Item = String>) -> Result<
             })
         );
     } else {
-        println!("Payment reachability · {name} · {n} payments · {nodes} two-column proofs");
+        println!("Payment accumulator · {name} · {n} payments · {nodes} two-column proofs");
         println!(
             "  ({}, {}) → ({}, {}) · {}",
             genesis.debit,

@@ -1,22 +1,22 @@
-# Payment scans and private split verification
+# Payment accumulator and private split verification
 
 The two experiments use the same PM60 opening implementation. They prove
 different statements. Only the payment experiment appears in
-[pq_pickles_ivc.csv](pq_pickles_ivc.csv). Neither experiment implements
+[the payment measurements](pq_pickles_ivc.csv). The historical filename and measurements are retained. The workload labels describe the chain and tree with native child checks. Neither experiment implements
 general recursive verification of the folded PCS format.
 
-## Incremental payments
+## Payment accumulator
 
 ```sh
 cargo build --locked --release -p spliff-cli --bin spliff
-target/release/spliff recursion ivc --steps 16 --tip payments.bin
-target/release/spliff recursion ivc --steps 16 --replay payments.bin
-target/release/spliff recursion scan-tree --leaves 7 --engine metal
+target/release/spliff payment-accumulator chain --steps 16 --tip payments.bin
+target/release/spliff payment-accumulator chain --steps 16 --replay payments.bin
+target/release/spliff payment-accumulator tree --leaves 7 --engine metal
 ```
 
 A block transfers 1, 4 or 10 units from one account to the other. The
 CLI fixture starts with `(10N, 0)` and cycles through that list. The
-[library](../../crates/spliff-apps/src/pq_pickles.rs) takes arbitrary
+[library](../../crates/spliff-apps/src/pq_pickles/payment_accumulator.rs) takes arbitrary
 starting balances and payments from the same set. The caller pins
 `CompactZk` or `ZeroAbortZk` and the application constructs the key.
 
@@ -50,7 +50,7 @@ The statement contains both segments' public boundaries and lengths, the
 digest of the reset target, and two child identifiers. Each identifier hashes the checked terminal target,
 statement and proof. The verifier must check the pinned relation and
 profile, count, outer boundaries and equality of the middle balances.
-Use `verify_ivc_tip` for this. `--srel`, `--statement` and `--out` export
+Use `verify_payment_tip` for this. `--srel`, `--statement` and `--out` export
 the ordinary two-row proof. The ordinary relation verifier alone does
 not perform the cross-row application checks.
 
@@ -106,8 +106,9 @@ The actual norm varies with fresh randomness. The bounds, key and number
 of coordinates stay fixed across depths. No prior response becomes the
 secret for another opening.
 
-### Reproduce the CSV on macOS
+### Reproduce the CSV on macOS or run the CPU cases on Linux
 
+Linux uses GNU time and runs the six CPU cases. macOS also runs Metal.
 Start in the repository root with Node, Binaryen and the
 `wasm32-unknown-unknown` Rust target installed. The following commands
 use a fresh directory for the Wasm dependencies.

@@ -110,156 +110,200 @@ fn transfer_fixture(n: usize, asset: Asset) -> Vec<Transfer> {
 // The streamed contract is a deterministic, public arithmetic example.
 // Use Custody for actual random PM60 sharings. Here W=(x,y), A_blk=(1,1),
 // A_mask=1, J_blk=(1,-1). Every worker's C and Y are public ties.
+const FIELD_BITS: usize = 60;
+const LIMB: i64 = 1 << 30;
+const SLACK: usize = 15;
+const AUX: usize = 8 + 9;
+const _: () = assert!(P60 == (1 << FIELD_BITS) - 399);
+
+// A 60-bit word is >= P60 exactly when the top 51 bits are all ones
+// and the low nine bits are >= 113. Count each missing high bit as 512.
+// 0 <= 512 * missing + 112 - low <= 26224 fits a 15-bit slack.
+fn canonical(t: &mut TableSpec, index: usize, slack: u32) {
+    let base = 2 + (FIELD_BITS * index) as u32;
+    let mut eq = Port::default();
+    eq.add(1, 51 * 512 + 112);
+    eq.word(base, 9, -1);
+    for bit in 9..60 {
+        eq.add(base + bit, -512);
+    }
+    eq.word(slack, SLACK as u32, -1);
+    eq.check(t);
+}
+
+fn slack(v: u64) -> u64 {
+    512 * (51 - u64::from((v >> 9).count_ones())) + 112 - (v & 511)
+}
+
+// Stage forward differences in batches of at most eight. The positive
+// and negative coefficient sums of (X-1)^d are each <= 128. Subtracting
+// a canonical output therefore leaves -129p < sum < 128p. The exact
+// quotient fits signed 8 bits and the low-limb carry fits signed 9 bits.
+// Both integer residuals are bounded by 2^40, well below P60.
 struct FieldEquation {
-    inputs: Vec<(usize, u64)>,
-    output: usize,
-    quotient_bits: usize,
+    terms: Vec<(usize, i64)>,
+    output: Option<usize>,
 }
 
 impl FieldEquation {
-    fn new(inputs: Vec<(usize, u64)>, output: usize) -> Self {
-        // All coefficients are canonical nonnegative representatives.
-        // 0 <= (sum - output) / p < sum of the coefficients.
-        let bound = inputs.iter().map(|&(_, c)| c).sum::<u64>();
+    fn add(a: usize, b: usize, out: usize) -> Self {
         Self {
-            inputs,
-            output,
-            quotient_bits: (bound - 1).checked_ilog2().map_or(0, |b| b as usize + 1),
+            terms: vec![(a, 1), (b, 1)],
+            output: Some(out),
         }
     }
 
-    fn constrain(&self, table: &mut TableSpec, bits: u32, q: u32) -> Result<()> {
-        let mut terms = vec![];
-        for &(i, c) in &self.inputs {
-            for shift in (0..bits).step_by(7) {
-                let k = ((c >> shift) & 127) as i8;
-                if k != 0 {
-                    for b in 0..bits {
-                        terms.push((2 + bits * i as u32 + b, k, (shift + b) as u8));
-                    }
-                }
-            }
+    fn constrain(&self, t: &mut TableSpec, q: u32) {
+        let mut lo = Port::default();
+        let mut hi = Port::default();
+        for (index, c) in self
+            .terms
+            .iter()
+            .copied()
+            .chain(self.output.map(|i| (i, -1)))
+        {
+            let base = 2 + (index * FIELD_BITS) as u32;
+            lo.word(base, 30, c);
+            hi.word(base + 30, 30, c);
         }
-        for b in 0..bits {
-            terms.push((2 + bits * self.output as u32 + b, -1, b as u8));
+        for (wire, k) in signed_delta(q, 8) {
+            lo.add(wire, 399 * k);
+            hi.add(wire, -LIMB * k);
         }
-        // p = 1 + 2^(bits-1). Shift the coefficient in two pieces if
-        // necessary to stay within the weighted SREL format.
-        for b in 0..self.quotient_bits as u32 {
-            terms.push((q + b, -1, b as u8));
-            let high = bits - 1 + b;
-            if high > 41 {
-                return Err("field quotient exceeds SREL shift range".into());
-            }
-            terms.push((q + b, (-1i8) << high.saturating_sub(34), high.min(34) as u8));
+        for (wire, k) in signed_delta(q + 8, 9) {
+            lo.add(wire, -LIMB * k);
+            hi.add(wire, k);
         }
-        if terms.len() > u16::MAX as usize {
-            return Err("field equation exceeds SREL term capacity".into());
-        }
-        table.constraints.push(SparseRow::weighted(terms));
-        Ok(())
+        lo.check(t);
+        hi.check(t);
     }
 
-    fn quotient(&self, words: &[u64], p: u64) -> u64 {
-        let sum = self.inputs.iter().map(|&(i, c)| words[i] * c).sum::<u64>();
-        debug_assert_eq!(sum % p, words[self.output]);
-        sum / p
+    fn sum(&self, words: &[u64]) -> i128 {
+        self.terms
+            .iter()
+            .map(|&(i, c)| i128::from(c) * i128::from(words[i]))
+            .sum()
+    }
+
+    fn write(&self, words: &[u64], r: &mut Row) {
+        let out = self.output.map_or(0, |i| words[i]);
+        let total = self.sum(words) - i128::from(out);
+        debug_assert_eq!(signed60(total), 0);
+        let q = (total / i128::from(P60)) as i64;
+        let low = |v: u64| v as i64 & (LIMB - 1);
+        let sum = self
+            .terms
+            .iter()
+            .map(|&(i, c)| c * low(words[i]))
+            .sum::<i64>();
+        let carry = (sum - low(out) + 399 * q) / LIMB;
+        debug_assert!((-128..128).contains(&q) && (-256..256).contains(&carry));
+        r.put(q as u64 & 255, 8);
+        r.put(carry as u64 & 511, 9);
     }
 }
 
-/// Check t-th forward differences on consecutive evaluation points. This
-/// characterizes degree < t in O(N*t), including the constant at x=0.
-/// The committee size never appears in an array type.
+/// Check t-th forward differences at consecutive PM60 points, including
+/// the constant at x=0. Each 16-hop chain uses deterministic example shares.
 pub fn threshold_delegation(instances: usize, threshold: Threshold) -> Result<Witness> {
+    use spliff_core::field::{add60, mul60, sub60};
     if !(1..=65536).contains(&instances) {
         return Err("contract batch must have 1..=65536 instances".into());
     }
     let (t, n) = (threshold.required(), threshold.custodians());
-    let bits = if n <= 256 { 9u32 } else { 17 };
-    let p = (1u64 << (bits - 1)) + 1;
-    // Public x(0),y(0),z(0), then (C_i,Y_i). Private shares x,y,z,m
-    // on points 1..N followed by m(0) and the modular quotients.
-    if n >= p as usize || (6 * n + 4) * bits as usize > 524288 {
+    if n > 524288 / (6 * (FIELD_BITS + SLACK)) {
         return Err("committee exceeds single-row SREL layout".into());
     }
+    // Public x(0), y(0), z(0), then (C_i, Y_i). Private x,y,z,m on
+    // points 1..N, m(0), intermediate differences, slacks and carries.
     let public = 3 + 2 * n;
-    let count = public + 4 * n + 1;
+    let initial = public + 4 * n + 1;
     let word = move |line: usize, point: usize| {
         if point > 0 {
             public + 4 * (point - 1) + line
         } else if line == 3 {
-            count - 1
+            initial - 1
         } else {
             line
         }
     };
-    // Coefficients of -(X-1)^t excluding the leading -1.
-    let mut diff = vec![p - 1];
-    for _ in 0..t {
-        diff.push(0);
-        for i in (1..diff.len()).rev() {
-            diff[i] = (diff[i - 1] + p - diff[i]) % p;
-        }
-        diff[0] = p - diff[0];
-    }
+    let mut count = initial;
     let mut equations = vec![];
     for line in [0, 1, 3] {
-        for k in t..=n {
-            equations.push(FieldEquation::new(
-                (0..t).map(|j| (word(line, k - t + j), diff[j])).collect(),
-                word(line, k),
-            ));
+        let mut points: Vec<_> = (0..=n).map(|k| word(line, k)).collect();
+        for start in (0..t).step_by(8) {
+            let order = (t - start).min(8);
+            let mut coeffs = vec![1i64];
+            for _ in 0..order {
+                coeffs.push(0);
+                for i in (1..coeffs.len()).rev() {
+                    coeffs[i] = coeffs[i - 1] - coeffs[i];
+                }
+                coeffs[0] = -coeffs[0];
+            }
+            let mut next = vec![];
+            for window in points.windows(order + 1) {
+                let output = (start + order < t).then(|| {
+                    next.push(count);
+                    count += 1;
+                    count - 1
+                });
+                let terms = window.iter().copied().zip(coeffs.iter().copied()).collect();
+                equations.push(FieldEquation { terms, output });
+            }
+            if count * (FIELD_BITS + SLACK) > 524288 {
+                return Err("differences exceed single-row SREL layout".into());
+            }
+            points = next;
         }
     }
     for k in 0..=n {
         let [x, y, z, m] = std::array::from_fn(|line| word(line, k));
-        equations.push(FieldEquation::new(vec![(x, 1), (y, 1)], z));
+        equations.push(FieldEquation::add(x, y, z));
         if k > 0 {
             let c = 3 + 2 * (k - 1);
-            equations.push(FieldEquation::new(vec![(z, 1), (m, 1)], c));
-            equations.push(FieldEquation::new(vec![(y, 1), (c + 1, 1)], x));
+            equations.push(FieldEquation::add(z, m, c));
+            equations.push(FieldEquation::add(y, c + 1, x));
         }
     }
-    let hints =
-        (count - public) * bits as usize + equations.iter().map(|e| e.quotient_bits).sum::<usize>();
-    let ties = public as u32 * bits;
+    let hints = (count - public) * FIELD_BITS + count * SLACK + equations.len() * AUX;
+    let ties = (public * FIELD_BITS) as u32;
     spliff_core::b4::layout(2 + ties as usize + hints)
         .ok_or("committee exceeds B4 row capacity")?;
-    let mut spec = public_table(&format!("threshold_{t}_of_{n}"), ties, hints as u32);
-    for i in 0..count as u32 {
-        let base = 2 + i * bits;
-        for b in 0..bits - 1 {
-            spec.constraints
-                .push(SparseRow::product(vec![], base + bits - 1, base + b));
-        }
+    let mut spec = public_table(&format!("threshold_pm60_{t}_of_{n}"), ties, hints as u32);
+    let mut aux = 2 + (count * FIELD_BITS) as u32;
+    for i in 0..count {
+        canonical(&mut spec, i, aux);
+        aux += SLACK as u32;
     }
-    let mut q = 2 + count as u32 * bits;
     for equation in &equations {
-        equation.constrain(&mut spec, bits, q)?;
-        q += equation.quotient_bits as u32;
+        equation.constrain(&mut spec, aux);
+        aux += AUX as u32;
     }
+    debug_assert_eq!(aux, spec.num_wires);
     let fields = move |idx: usize| {
         let (i, hop) = ((idx / 16) as u64, (idx % 16) as u64);
-        let x = (i + hop * (i + 1) + 13 * hop * (hop.saturating_sub(1)) / 2) % p;
-        let y = (i + 1 + 13 * hop) % p;
-        let mut words = vec![0; count];
-        for (line, constant) in [(0, x), (1, y), (3, (idx as u64 + 41) % p)] {
+        let x = i + hop * (i + 1) + 13 * hop * (hop.saturating_sub(1)) / 2;
+        let y = i + 1 + 13 * hop;
+        let mut words = vec![0; initial];
+        for (line, constant) in [(0, x), (1, y), (3, idx as u64 + 41)] {
             words[word(line, 0)] = constant;
             for k in 1..=n {
                 let mut v = 0;
                 for a in (1..t).rev() {
-                    v = (v * k as u64 + 29 + 17 * line as u64 + idx as u64 + 11 * a as u64) % p;
+                    let coeff = 29 + 17 * line as u64 + idx as u64 + 11 * a as u64;
+                    v = add60(mul60(v, k as u64), coeff);
                 }
-                words[word(line, k)] = (v * k as u64 + constant) % p;
+                words[word(line, k)] = add60(mul60(v, k as u64), constant);
             }
         }
         for k in 0..=n {
             let [x, y, z, m] = std::array::from_fn(|line| word(line, k));
-            words[z] = (words[x] + words[y]) % p;
+            words[z] = add60(words[x], words[y]);
             if k > 0 {
                 let c = 3 + 2 * (k - 1);
-                words[c] = (words[z] + words[m]) % p;
-                words[c + 1] = (words[x] + p - words[y]) % p;
+                words[c] = add60(words[z], words[m]);
+                words[c + 1] = sub60(words[x], words[y]);
             }
         }
         words
@@ -269,13 +313,18 @@ pub fn threshold_delegation(instances: usize, threshold: Threshold) -> Result<Wi
         domain.extend((x as u64).to_le_bytes());
     }
     let stride = ties.div_ceil(32) as usize * 4;
-    let mut rows = vec![0u8; instances * 16 * stride];
+    let bytes = (instances * 16)
+        .checked_mul(stride)
+        .ok_or("delegation batch size overflow")?;
+    let mut rows = Vec::new();
+    rows.try_reserve_exact(bytes)?;
+    rows.resize(bytes, 0u8);
     for (i, chain) in rows.chunks_exact_mut(16 * stride).enumerate() {
-        let mut root = blake3::derive_key("spliff/delegation/v2", &(i as u64).to_le_bytes());
+        let mut root = blake3::derive_key("spliff/delegation/pm60/v3", &(i as u64).to_le_bytes());
         for (hop, row) in chain.chunks_exact_mut(stride).enumerate() {
             for (j, &v) in fields(16 * i + hop)[..public].iter().enumerate() {
-                for b in 0..bits as usize {
-                    let k = j * bits as usize + b;
+                for b in 0..FIELD_BITS {
+                    let k = j * FIELD_BITS + b;
                     row[k / 8] |= ((v >> b) as u8 & 1) << (k % 8);
                 }
             }
@@ -290,12 +339,22 @@ pub fn threshold_delegation(instances: usize, threshold: Threshold) -> Result<Wi
     }
     let mut w = Witness::new("homomorphic-delegation", &domain);
     w.output_table(spec, instances * 16, Some(rows), 1, move |idx, r| {
-        let words = fields(idx);
+        let mut words = fields(idx);
+        for eq in &equations {
+            if eq.output.is_some_and(|i| i >= initial) {
+                debug_assert_eq!(eq.output, Some(words.len()));
+                words.push(signed60(eq.sum(&words)));
+            }
+        }
+        debug_assert_eq!(words.len(), count);
         for &v in &words[public..] {
-            r.put(v, bits as usize);
+            r.put(v, FIELD_BITS);
+        }
+        for &v in &words {
+            r.put(slack(v), SLACK);
         }
         for eq in &equations {
-            r.put(eq.quotient(&words, p), eq.quotient_bits);
+            eq.write(&words, r);
         }
     });
     Ok(w)
@@ -345,6 +404,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pm60_canonical_boundary_and_double_carry() {
+        let mut range = table("range", (FIELD_BITS + SLACK) as u32);
+        canonical(&mut range, 0, 62);
+        let bits = |value: u64, n: usize| (0..n).map(move |i| (value >> i) & 1 != 0);
+        for value in [0, 511, P60 - 113, P60 - 1] {
+            let h: Vec<_> = bits(value, FIELD_BITS)
+                .chain(bits(slack(value), SLACK))
+                .collect();
+            assert!(range.check_forward_satisfies_matrix(&[], &h));
+        }
+        for value in P60..(1 << 60) {
+            let h: Vec<_> = bits(value, FIELD_BITS).chain(bits(0, SLACK)).collect();
+            assert!(!range.check_forward_satisfies_matrix(&[], &h));
+        }
+
+        let mut t = table("add", (3 * FIELD_BITS + AUX) as u32);
+        FieldEquation::add(0, 1, 2).constrain(&mut t, 182);
+        let x = (1 << 59) + (1 << 30) - 1;
+        let mut h: Vec<_> = [x, x, 2 * x - P60]
+            .into_iter()
+            .flat_map(|v| bits(v, FIELD_BITS))
+            .chain(bits(1, 8))
+            .chain(bits(2, 9))
+            .collect();
+        assert!(t.check_forward_satisfies_matrix(&[], &h));
+        for i in 0..h.len() {
+            h[i] ^= true;
+            assert!(!t.check_forward_satisfies_matrix(&[], &h), "bit {i}");
+            h[i] ^= true;
+        }
+    }
+
+    #[test]
     fn threshold_rows_bind_each_response() -> Result<()> {
         for (t, n) in [
             (1, 1),
@@ -352,6 +444,7 @@ mod tests {
             (2, 3),
             (3, 5),
             (7, 11),
+            (9, 12),
             (16, 24),
             (5, 5),
             (2, 257),
@@ -366,9 +459,9 @@ mod tests {
                 .collect();
             let h: Vec<_> = hints.iter().map(|&b| b != 0).collect();
             assert!(table.check_forward_satisfies_matrix(&p, &h));
-            let bits = if n <= 256 { 9 } else { 17 };
+            assert_eq!(p.len(), (3 + 2 * n) * FIELD_BITS);
             for k in 0..2 * n.min(24) {
-                let bit = (3 + k) * bits;
+                let bit = (3 + k) * FIELD_BITS + k % FIELD_BITS;
                 p[bit] ^= true;
                 assert!(!table.check_forward_satisfies_matrix(&p, &h));
                 p[bit] ^= true;
@@ -403,6 +496,12 @@ mod tests {
                         "{} {i}",
                         t.name
                     );
+                    // Primary inputs can legitimately select another execution.
+                    // Private DAG edges are tested through the link transcript.
+                    if name == "heterogeneous-dag" && (public.is_empty() || t.name == "sbpf_alu64")
+                    {
+                        continue;
+                    }
                     let pos = public.len() - 1;
                     public[pos] ^= true;
                     assert!(

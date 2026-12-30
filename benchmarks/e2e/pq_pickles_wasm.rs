@@ -7,7 +7,7 @@ pub mod wire;
 use spliff_core::SrelBundle;
 use spliff_verify::{TerminalProfile, VerifierKey};
 use std::cell::RefCell;
-use wire::{PqPicklesChainReceipt, State};
+use wire::{PaymentReceipt, State};
 
 thread_local! {
     static BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
@@ -37,8 +37,7 @@ pub extern "C" fn verify() -> bool {
             let Some((expected, bytes)) = v.split_at_checked(40) else {
                 return false;
             };
-            let (Some(vk), Some(tip)) = (key.as_ref(), PqPicklesChainReceipt::from_bytes(bytes))
-            else {
+            let (Some(vk), Some(tip)) = (key.as_ref(), PaymentReceipt::from_bytes(bytes)) else {
                 return false;
             };
             let w = |i: usize| u64::from_le_bytes(expected[i * 8..i * 8 + 8].try_into().unwrap());

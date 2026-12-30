@@ -19,11 +19,13 @@ spliff-core = { workspace = true, features = ["std"] }
 spliff-verify = { workspace = true, features = ["std"] }
 spliff-prover = { workspace = true }
 spliff-cpu = { workspace = true }
-spliff-metal = { workspace = true }
-spliff-cuda = { workspace = true }
-spliff-vulkan = { workspace = true }
 
 blake3 = { workspace = true, features = ["std"] }
 serde = "1"
 serde_json = { version = "1", features = ["float_roundtrip"] }
 toml_edit = "0.22"
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+spliff-metal = { workspace = true }
+spliff-cuda = { workspace = true }
+spliff-vulkan = { workspace = true }
