@@ -1,6 +1,6 @@
 //! Only the serialized public inputs cross the prover/verifier boundary.
 use spliff_apps::{
-    zkml_and_contracts::{contract, qwen_workload},
+    zkml_and_contracts::{attention_gram, contract},
     Result,
 };
 use spliff_core::{PrivacyMode, SpliffProof, SrelBundle, TerminalProfile};
@@ -12,7 +12,7 @@ fn standalone_compact_packets() -> Result<()> {
     let notes = contract("shielded-transfer", 1)?;
     assert_eq!(notes.srel.tables[0].public_ties, 4 * 256);
     for (w, columns, kib) in [
-        (qwen_workload(None, 64, None)?, 1, 22),
+        (attention_gram(64)?, 1, 22),
         (contract("spl", 1)?, 1, 20),
         (notes, 3, 128),
     ] {

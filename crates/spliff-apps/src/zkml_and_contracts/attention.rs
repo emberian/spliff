@@ -144,7 +144,7 @@ pub fn attention_gram(tokens: usize) -> Result<Witness> {
 /// projection on the fixed prefix. This is linear attention, without softmax.
 pub fn attention_with_query(tokens: usize, query: u16) -> Result<Witness> {
     if !(16..=64).contains(&tokens) {
-        return Err("Qwen prefix must have 16..=64 positions".into());
+        return Err("attention prefix must have 16..=64 positions".into());
     }
     let p = packet()?;
     let (x, v) = columns(&p, tokens);
@@ -249,9 +249,8 @@ mod tests {
 
     #[test]
     fn packet_rejects_wrong_ports_and_input() -> Result<()> {
-        assert!(qwen_workload(Some(Path::new("missing-checkpoint")), 64, None).is_err());
         assert!(attention_gram(15).is_err() && attention_gram(65).is_err());
-        let w = qwen_workload(None, 64, None)?;
+        let w = attention_gram(64)?;
         let spec = &w.srel.tables[0];
         let row = crate::tests::check_row(&w, 0, 0);
         for start in [OUT, A, H, NORM, LOW, spec.num_wires - 1] {

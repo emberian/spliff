@@ -10,14 +10,13 @@ use std::{
 };
 
 mod attention;
-pub mod authentic_transformer;
-pub use authentic_transformer::committed_transformer;
 pub use attention::{attention_gram, attention_with_query};
 mod contracts;
 mod dag;
 pub mod delegation;
 pub mod masks;
 mod optimization;
+pub mod qwen4_35b;
 mod router;
 mod shielded;
 pub use contracts::{contract, threshold_delegation, transfers, Asset, Transfer};
@@ -80,45 +79,38 @@ impl Port {
 
 const WIDTH: usize = 512;
 const PAGE: usize = 65536;
-const CARRY: u32 = 13;
 const END: u32 = 2 + 12 * WIDTH as u32;
-const HINTS: u32 = END - 2 + 64 + 31 * CARRY;
+const HINTS: u32 = END - 2 + 64;
 
-fn carry(terms: &mut Vec<(u32, i8)>, j: u32, scale: i32) {
-    for i in 0..CARRY {
-        let sign = if i == CARRY - 1 { -1 } else { 1 };
-        weighted(terms, END + 64 + j * CARRY + i, sign * scale * (1 << i));
-    }
-}
 fn dot_table() -> TableSpec {
     let mut t = table("int4_int8_dot512", HINTS);
-    let mut terms: [Vec<(u32, i8)>; 32] = std::array::from_fn(|_| vec![]);
+    let mut sum = Port::default();
     for i in 0..WIDTH as u32 {
         for a in 0..4 {
             for b in 0..8 {
-                let u = 2 + i * 12 + a;
-                let v = 2 + i * 12 + 4 + b;
+                let u = 2 + i * 4 + a;
+                let v = 2 + WIDTH as u32 * 4 + i * 8 + b;
                 let dst = t.num_wires;
                 t.num_wires += 1;
                 t.forward_schedule.push(BitSliceOp::And { dst, a: u, b: v });
                 t.constraints.push(SparseRow::product(vec![(dst, 1)], u, v));
-                terms[(a + b) as usize].push((dst, if (a == 3) ^ (b == 7) { -1 } else { 1 }));
+                let sign = if (a == 3) ^ (b == 7) { -1 } else { 1 };
+                sum.add(dst, sign << (a + b));
             }
         }
     }
-    for (j, mut eq) in terms.into_iter().enumerate() {
-        let i = j as u32;
-        let sign = if i == 31 { -1 } else { 1 };
-        eq.extend([(END + i, sign), (END + 32 + i, -sign)]);
-        if i != 0 {
-            carry(&mut eq, i - 1, 1);
-        }
-        if i != 31 {
-            carry(&mut eq, i, -2);
-        }
-        linear(&mut t, eq);
-    }
+    finish_dot(&mut t, sum);
     t
+}
+
+fn finish_dot(t: &mut TableSpec, mut sum: Port) {
+    // Even inconsistent signed endpoints give
+    // |before + dot - after| < 2^32 + 512 * 8 * 128, well below 2^45.
+    for (base, sign) in [(END, 1i64), (END + 32, -1)] {
+        sum.word(base, 31, sign);
+        sum.add(base + 31, -sign << 31);
+    }
+    sum.check(t);
 }
 
 // Eight stripes of signed W4A8 products, summed in Slot8. The width is
@@ -147,26 +139,13 @@ fn dot(weights: &[u8], x: &[u8]) -> i32 {
 }
 
 fn put_dot(r: &mut Row, weights: &[u8], x: &[u8], before: i32, after: i32) {
-    let mut columns = [0i32; 32];
-    for (i, &value) in x.iter().enumerate() {
-        let k = (weights[i / 2] >> (4 * (i % 2))) & 15;
-        let value = value ^ 128;
-        r.put(k.into(), 4);
-        r.put(value.into(), 8);
-        for a in 0..4 {
-            for b in 0..8 {
-                let bit = i32::from((k >> a) & (value >> b) & 1);
-                columns[a + b] += if (a == 3) ^ (b == 7) { -bit } else { bit };
-            }
-        }
+    // Contiguous packed weights allow a single link per hash block.
+    r.bytes(weights);
+    for &value in x {
+        r.put((value ^ 128).into(), 8);
     }
     r.put(before as u32 as u64, 32);
     r.put(after as u32 as u64, 32);
-    let mut c = 0;
-    for (i, col) in columns[..31].iter().enumerate() {
-        c = (c + col + ((before >> i) & 1) - ((after >> i) & 1)) >> 1;
-        r.put((c as u64) & ((1 << CARRY) - 1), CARRY as usize);
-    }
 }
 
 fn read(mut file: impl Read + Seek, offset: u64, n: usize) -> Result<Vec<u8>> {
@@ -288,7 +267,7 @@ impl Window {
         }
         // Compute all WIDTH-element dot products in this page together.
         // Weight block b pairs with activation block b % parts. Keep
-        // intermediate carries, even though the final value is recorded.
+        // intermediate sums, even though the final value is recorded.
         if let Some(kernel) = &self.kernel {
             if self.prefixes.is_empty() {
                 let products = kernel(&self.weights, &self.x, WIDTH)?;
@@ -348,19 +327,7 @@ fn routes(file: &mut File, router: &layout::Router, tokens: usize) -> Result<Vec
     let ids = read(&mut *file, router.ranks, tokens * 8)?;
     let raw = read(file, router.probabilities, tokens * 256 * 4)?;
     for (ranks, probs) in ids.chunks_exact(8).zip(raw.chunks_exact(1024)) {
-        // For canonical non-negative binary32 words unsigned ordering is
-        // exact. Stable sorting preserves the lower-ID tie break.
-        let scores: [u32; 256] = std::array::from_fn(|i| {
-            u32::from_le_bytes(probs[i * 4..i * 4 + 4].try_into().unwrap())
-        });
-        if scores.iter().any(|&x| x > 0x3f800000) {
-            return Err("invalid router probability".into());
-        }
-        let mut order: [u8; 256] = std::array::from_fn(|i| i as u8);
-        order.sort_by_key(|&i| std::cmp::Reverse(scores[i as usize]));
-        if &order[..8] != ranks {
-            return Err("router ranks disagree with stable top eight".into());
-        }
+        router::Decision::parse(probs, ranks)?;
     }
     Ok(ids)
 }
@@ -466,19 +433,6 @@ fn lookups(w: &mut Witness, matrices: Arc<Vec<Matrix>>, window: Arc<Mutex<Window
             router::put_activations(r, [b, rms, 255 - (max - b)]);
         },
     );
-}
-
-/// Omit the checkpoint for the bundled integer packet. An explicit path
-/// always requests the private trace, even if a file is missing.
-pub fn qwen_workload(
-    root: Option<&Path>,
-    tokens: usize,
-    kernel: Option<ExpertKernel>,
-) -> Result<Witness> {
-    match root {
-        Some(root) => qwen_with_kernel(root, tokens, kernel),
-        None => attention_gram(tokens),
-    }
 }
 
 /// All 40 layers of the routed W4A8 projections. The prefix length selects
@@ -664,6 +618,9 @@ mod tests {
     #[test]
     fn routed() -> Result<()> {
         let t = dot_table();
+        assert_eq!(t.num_wires, 22_594);
+        assert_eq!(t.constraints.len(), 16_385);
+        assert_eq!(t.constraints.last().unwrap().coefficients().len(), 16_448);
         for (x, weights) in [
             ([0; WIDTH], [0x88; WIDTH / 2]),
             ([255; WIDTH], [0x87; WIDTH / 2]),
@@ -680,8 +637,12 @@ mod tests {
             .fill_batch(0, 1, &mut [], &mut h);
             let mut bits: Vec<_> = h.iter().map(|&x| x != 0).collect();
             assert!(t.check_forward_satisfies_matrix(&[], &bits));
-            bits[END as usize + 30] ^= true;
-            assert!(!t.check_forward_satisfies_matrix(&[], &bits));
+            for b in 0..64 {
+                let index = END as usize - 2 + b;
+                bits[index] ^= true;
+                assert!(!t.check_forward_satisfies_matrix(&[], &bits));
+                bits[index] ^= true;
+            }
         }
         assert_eq!(dot(&[0x88; WIDTH / 2], &[0; WIDTH]), 524288);
         let p = packet()?;

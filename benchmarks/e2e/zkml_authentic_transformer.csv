@@ -1,3 +1,0 @@
-tokens,cpu,node,load1,threads,profile,prepare_ms,prove_ms,prepare_plus_prove_ms,srel_bytes,proof_bytes,verify_trials,native_1core_ms,wasm_1core_ms,wasm_bytes,next_byte,vk_id
-16,AMD EPYC-Milan Processor,v26.13.0,6.19,16,compact,66.213,1398.729,1464.942,48194237,165441,5,363.377,1207.386,376076,0x65,73138c8d06b8f7719857dcf090397e9d348e2a8716026ed44a4a7767595d4460
-64,AMD EPYC-Milan Processor,v26.13.0,6.54,16,compact,259.767,3406.318,3666.085,64516604,170616,5,545.742,1797.112,376076,0x61,4f786e8abce2ee887865accb573da908c12f29701973ede5bbcd3829f4e24470

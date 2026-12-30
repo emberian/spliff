@@ -17,11 +17,11 @@ use std::{
 
 pub const HELP: &str = r#"Quick start
   spliff demo [all|zkml|shielded|pq|rv64im|recursion]
-  spliff cospliff shielded|qwen4 [--srel FILE --statement FILE --out FILE]
+  spliff cospliff shielded|attention-gram [--srel FILE --statement FILE --out FILE]
   spliff cospliff gram128|gram1024|blake3|sha256|all [--csv]
              REP3 on synthetic inputs. The shielded trace goes back to the
              input owner for a folded proof. Hash and Gram cases omit receipts.
-  spliff zkml committed-transformer --rows 16 --profile compact
+  spliff zkml attention-gram --rows 64 --profile compact
   spliff contract shielded-transfer --srel note.srel --statement note.pub --out note.proof
   spliff verify note.srel note.pub note.proof
 
@@ -55,20 +55,23 @@ spliff SUITE WORKLOAD [--rows N] [--input PATH] [--fastbool]
              Both range spellings include the end. xN repeats a single receipt.
              Native child verification with a two-row junction checkpoint.
              Full replay requires block receipts (default FILE.blocks).
-  zkml       committed-transformer [--rows 16..64] [--input PROMPT [--adapter LORA]]
-             W4A8 byte LM, four causal heads, top two of 16 experts.
-             Defaults to 16 example bytes. PROMPT is 16..64 private raw bytes.
-             LORA is 128 signed INT4 values stored as i8, A then B.
-             qwen4-packet | attention-gram | transformer-attention-gram
-             qwen4-35b-a3b [--input CHECKPOINT_DIRECTORY] [--rows 16..64]
-             Without a checkpoint, prove the bundled packet's integer head.
+  zkml       attention-gram [--rows 16..64]   4 x 4 integer gadget
+             qwen4-35b-routers --input CHECKPOINT_DIRECTORY
+             qwen4-35b-greedy --input CHECKPOINT_DIRECTORY [--rows 1..16]
+             Decision proofs against digests of captured private scores.
+             qwen4-35b-down | qwen4-35b-expert | qwen4-35b-top8
+             --input CHECKPOINT_DIRECTORY [--rows 1..64] (default 48)
+             Layer 0, last prefix position. Prove the first down projection,
+             both first-expert matrices or all eight routed matrix pairs.
+             qwen4-35b-a3b --input CHECKPOINT_DIRECTORY [--rows 16..64]
+             Inspect private routed projections from a captured trace.
   contract   shielded-transfer | semvm | weth9 | spl | certified-opt | auction
              sbpf-spl-transfer | sbpf-system-transfer
              flow | homomorphic-delegation | heterogeneous-dag
 
 Options
   --profile compact|zero-abort|stat-lhl
-             Demos, bundled packets and shielded transfers default to compact.
+             Demos, attention-gram and shielded transfers default to compact.
              Other workloads default to zero-abort.
   --engine auto (default) tries CUDA, Metal, Vulkan, then CPU
   --engine cpu|metal|cuda|vulkan|xdna2|composite or a list such as cpu+vulkan+xdna2
@@ -174,9 +177,6 @@ fn verify(
             return Err("verifier accepted a changed statement".into());
         }
     }
-    if vk.srel.name == "committed-transformer" {
-        println!("  vk_id={}", blake3::Hash::from(vk.vk_digest));
-    }
     let mode = if parsed.needs_replay() {
         "replay-bound"
     } else {
@@ -248,16 +248,6 @@ fn recursive_witness(
     Ok(w)
 }
 
-fn transformer_summary(w: &Witness) {
-    let n = w.streams()[0].total_rows() as usize;
-    let inputs = n * (w.srel.tables[0].public_ties as usize / 8);
-    let byte = w.statement[inputs + (n - 1) * 4 + 1];
-    println!(
-        "  W4A8 Transformer · {n} bytes · 4 × 16 causal attention · 2 of 16 experts · next byte 0x{byte:02x} '{}'",
-        std::ascii::escape_default(byte)
-    );
-}
-
 fn demo(
     which: &str,
     backend: &dyn FusedTableEngine,
@@ -290,8 +280,8 @@ fn demo(
         }
         let (label, w) = match name {
             "zkml" => (
-                "Committed byte language model",
-                zkml_and_contracts::committed_transformer(16)?,
+                "Attention Gram · 4 × 4 integer gadget",
+                zkml_and_contracts::attention_gram(64)?,
             ),
             "shielded" => (
                 "Shielded transfer · payment + change · BLAKE3 commitments and nullifier",
@@ -312,9 +302,6 @@ fn demo(
             _ => unreachable!(),
         };
         println!("\n{label}");
-        if name == "zkml" {
-            transformer_summary(&w);
-        }
         prove(w, backend, PrivacyMode::ZkConstantTime, profile, None, None)?;
     }
     println!(
@@ -371,8 +358,6 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
         );
     let mut blocks = None;
     let mut wide = false;
-    let committed = suite == "zkml" && name == "committed-transformer";
-    let mut adapter = None;
     let mut full_trace = None;
     let vm_capture = suite == "solana-vm" && name.parse::<u64>().is_ok();
     let mut levels = 1usize;
@@ -426,7 +411,6 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
                 blocks = Some(val()?.parse::<usize>()?)
             }
             "--rows" => rows = Some(val()?.parse::<usize>()?),
-            "--adapter" if committed => adapter = Some(PathBuf::from(val()?)),
             "--full-trace" if suite == "solana" || vm_capture => {
                 full_trace = Some(PathBuf::from(val()?))
             }
@@ -479,8 +463,8 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
             Some(prepared),
         );
     }
-    let packet = suite == "zkml" && !committed && input.is_none();
-    let privacy = privacy.unwrap_or(if suite == "zkml" && !committed && input.is_some() {
+    let gram = suite == "zkml" && name == "attention-gram";
+    let privacy = privacy.unwrap_or(if suite == "zkml" && input.is_some() {
         zkml_and_contracts::QWEN_PRIVACY
     } else {
         PrivacyMode::ZkConstantTime
@@ -517,7 +501,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
         return Err("option does not apply to this workload".into());
     }
     if replay.is_some() {
-        if shielded || (committed && input.is_some()) || (suite == "pq" && name == "lamport-blake3") {
+        if shielded || (suite == "pq" && name == "lamport-blake3") {
             return Err("fresh random inputs on each run. Use spliff verify with the saved relation, statement and proof".into());
         }
         engine = "cpu".into();
@@ -616,32 +600,40 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
             name.parse()?,
             input.as_deref().ok_or("supply --input ETHCAP_DIRECTORY")?,
         )?,
-        "zkml" if committed => {
-            if let Some(path) = input {
-                let prompt = std::fs::read(path)?;
-                if rows.is_some_and(|n| n != prompt.len()) {
-                    return Err("--rows must equal the private prompt length".into());
-                }
-                let ab = adapter.map(std::fs::read).transpose()?.map(|bytes| {
-                    bytes.into_iter().map(|v| v as i8).collect::<Vec<_>>()
-                });
-                zkml_and_contracts::authentic_transformer::private_prompt(&prompt, ab.as_deref())?
-            } else {
-                if adapter.is_some() {
-                    return Err("--adapter requires --input PROMPT".into());
-                }
-                zkml_and_contracts::committed_transformer(rows.unwrap_or(16))?
-            }
+        "zkml" if name == "qwen4-35b-routers" && rows.is_none() => {
+            let root = input.as_deref().ok_or("supply --input CHECKPOINT_DIRECTORY")?;
+            zkml_and_contracts::qwen4_35b::routers(root)?
+        }
+        "zkml" if name == "qwen4-35b-greedy" => {
+            let root = input.as_deref().ok_or("supply --input CHECKPOINT_DIRECTORY")?;
+            zkml_and_contracts::qwen4_35b::greedy(root, 0..rows.unwrap_or(16))?
+        }
+        "zkml" if matches!(name.as_str(), "qwen4-35b-down" | "qwen4-35b-expert" | "qwen4-35b-top8") => {
+            use zkml_and_contracts::qwen4_35b::{Projections, Scope};
+            let root = input.as_deref().ok_or("supply --input CHECKPOINT_DIRECTORY")?;
+            let position = rows.unwrap_or(48).checked_sub(1).ok_or("empty prefix")?;
+            let scope = match name.as_str() {
+                "qwen4-35b-down" => Scope::Down,
+                "qwen4-35b-expert" => Scope::Expert(0),
+                _ => Scope::Top8,
+            };
+            Projections { layer: 0, position, scope }.witness(root)?
         }
         "zkml" if name == "qwen4-35b-a3b" => {
-            zkml_and_contracts::qwen_workload(input.as_deref(), rows.unwrap_or(64), expert)?
+            let root = input.as_deref().ok_or("supply --input CHECKPOINT_DIRECTORY")?;
+            if !(sample || trace || stage1) {
+                return Err("routed trace inspection requires --sample, --trace or --stage1".into());
+            }
+            let index = std::fs::read(root.join("index"))?;
+            zkml_and_contracts::qwen_with_catalog(
+                root,
+                rows.unwrap_or(64),
+                expert,
+                zkml_and_contracts::RouterPrivacy::PrivateMlweOneHot,
+                &index,
+            )?
         }
-        "zkml"
-            if matches!(
-                name.as_str(),
-                "attention-gram" | "transformer-attention-gram" | "qwen4-packet"
-            ) =>
-        {
+        "zkml" if gram => {
             if input.is_some() {
                 return Err(
                     "use zkml qwen4-35b-a3b --input PATH for checkpoint projections".into(),
@@ -658,14 +650,8 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     if shielded {
         println!("Shielded transfer · u64 amounts · 256-bit BLAKE3 commitments and nullifiers");
     }
-    if committed {
-        transformer_summary(&w);
-    }
-    if packet {
-        println!(
-            "Qwen4-35B-A3B · bundled {}-token packet · integer head only (no checkpoint weights)",
-            rows.unwrap_or(64)
-        );
+    if gram {
+        println!("Attention Gram · 4 × 4 integer gadget");
     }
     println!(
         "{}  prepared in {:.3} ms",
@@ -757,7 +743,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
         return verify(&vk, &w.statement, &proof, None);
     }
     println!("  Selected engine  {}", backend.name());
-    let profile = profile.unwrap_or(if packet || committed || shielded {
+    let profile = profile.unwrap_or(if gram || shielded {
         TerminalProfile::CompactZk
     } else {
         TerminalProfile::default()
@@ -790,29 +776,13 @@ mod tests {
     }
 
     #[test]
-    fn committed_transformer_arguments() -> Result<()> {
-        invoke(&["zkml", "committed-transformer", "--rows", "17", "--sample"])?;
-        for invalid in [
-            &["zkml", "committed-transformer", "--sample", "--rows", "15"][..],
-            &["zkml", "committed-transformer", "--sample", "--adapter", "A"],
-            &["zkml", "committed-transformer", "--input", "A", "--replay", "B"],
-        ] {
-            assert!(invoke(invalid).is_err());
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn packet_aliases_and_profiles() -> Result<()> {
-        for (name, profile) in [
-            ("qwen4-packet", "compact"),
-            ("attention-gram", "zero-abort"),
-            ("transformer-attention-gram", "stat-lhl"),
-        ] {
+    fn attention_profiles_and_checkpoint_requirement() -> Result<()> {
+        for profile in ["compact", "zero-abort", "stat-lhl"] {
             assert_eq!(profile_name(parse_profile(profile)?), profile);
-            invoke(&["zkml", name, "--engine", "cpu", "--profile", profile])?;
+            invoke(&["zkml", "attention-gram", "--engine", "cpu", "--profile", profile])?;
         }
-        invoke(&["zkml", "qwen4-35b-a3b", "--engine", "cpu"])
+        assert!(invoke(&["zkml", "qwen4-35b-a3b", "--sample"]).is_err());
+        Ok(())
     }
 
     #[test]
@@ -846,7 +816,7 @@ mod tests {
             &["hashes", "blake3", "--levels", "1"],
             &["contract", "shielded-transfer", "--profile", "bad"],
             &["zkml", "attention-gram", "--engine", "auto+cpu"],
-            &["zkml", "qwen4-packet", "--engine", "cpu", "--input", "."],
+            &["zkml", "attention-gram", "--engine", "cpu", "--input", "."],
             &["zkml", "qwen4-35b-a3b", "--sample", "--input", "."],
         ] {
             assert!(invoke(args).is_err(), "{args:?}");

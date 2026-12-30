@@ -19,7 +19,7 @@ PROFILES = {
     ("and44", "CompactZk"),
     ("and44", "ZeroAbortZk"),
     ("and44", "StatisticalLhlZk72"),
-    ("qwen4", "CompactZk"),
+    ("attention-gram", "CompactZk"),
     ("shielded", "CompactZk"),
     ("adder19", "ZeroAbortZk"),
 }
@@ -64,7 +64,7 @@ def check_profiles():
 
 
 CASES = {
-    ("qwen4", 64), ("shielded", 1), ("delegation", 1), ("adder19", 40),
+    ("attention-gram", 64), ("shielded", 1), ("delegation", 1), ("adder19", 40),
     ("fibonacci", 34), ("ml-dsa-44", 1), ("leanxmss-blake3", 1), ("slh-dsa-64", 1),
 } | {(h, n) for h in ("sha256", "blake3") for n in (16384, 65536)} | {
     (g, n) for g in ("rv_sha256", "mul_chain50") for n in (1024, 7000, 65536)

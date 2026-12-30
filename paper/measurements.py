@@ -101,14 +101,16 @@ def render():
 
     # Frozen standalone zero-replay end-to-end table (benchmarks/e2e/).
     we2e = records(E2E + "workloads_e2e.csv")
-    coex = records(E2E + "all_silicon_coexecution.csv")
+    # Pin the five paired rows used for this table at 2a90850. The live
+    # coexecution CSV now contains replacement and additional trials.
+    coex = records("paper/bench/standalone_sha256.csv")
     rec_rows = records(E2E + "recursion.csv")
     cospliff = records(E2E + "co_spliff.csv")
 
     srows = []
     # Frozen direct + folded standalone workloads on Core i9-12900 + RX 6750 XT (22 threads, n=1).
     wl_specs = [
-        ("qwen4", "64", "cpu", "Qwen4 (1 row)"),
+        ("attention-gram", "64", "cpu", "Attention Gram (1 row)"),
         ("shielded", "1", "cpu", "Shielded (1 row)"),
         ("adder19", "40", "cpu", "Adder-19 (19 tbl)"),
         ("fibonacci", "34", "cpu", "RV64IM fib (34 cyc)"),
@@ -143,7 +145,7 @@ def render():
             ]
         )
 
-    # Frozen standalone 65,536 SHA-256 rows from all_silicon_coexecution.csv.
+    # Frozen standalone 65,536 SHA-256 rows.
     (rx_sha,) = (
         r
         for r in coex
@@ -223,8 +225,8 @@ def render():
 
     # Frozen co-SPLIFF 3-party collaborative proving facts.
     (co_sh,) = (r for r in cospliff if r["case"] == "shielded")
-    (co_qw,) = (r for r in cospliff if r["case"] == "qwen4")
-    for r, tag, conversion in [(co_sh, "Shielded", 80), (co_qw, "Qwen", 75)]:
+    (co_gram,) = (r for r in cospliff if r["case"] == "attention-gram")
+    for r, tag, conversion in [(co_sh, "Shielded", 80), (co_gram, "Gram", 75)]:
         # The 14 broadcasts contain 48 images, 6 ties, 93 response
         # rings, 10 polynomials, and two final evaluations.
         payload = (48 + 6 + 93) * 512 + 10 * 192 + 128

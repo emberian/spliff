@@ -5,8 +5,8 @@ ryzen-ai9-zen5-890m-xdna2,and44,ZeroAbortZk,native,1,1,19773,false,1,cpu2-4000MH
 ryzen-ai9-zen5-890m-xdna2,and44,ZeroAbortZk,wasm32+simd128,1,1,19773,false,1,cpu2-4000MHz,1.97,20,200,749.0620,755.063,25,0,true,v24.22.3,13.6.233.17-node.63,344620,0,5b4a16bf9ea85d40cfb67bba2b19b738ed52e5aca0c36d13fd10cbd8adf4516e
 ryzen-ai9-zen5-890m-xdna2,and44,StatisticalLhlZk72,native,1,1,30495,false,1,cpu2-4000MHz,1.97,20,200,286.2850,287.512,25,0,true,,,,,dd2fea9411bbd89896bdb5433c5cbdfe4f98486cd49c05435546ff011dea025d
 ryzen-ai9-zen5-890m-xdna2,and44,StatisticalLhlZk72,wasm32+simd128,1,1,30495,false,1,cpu2-4000MHz,1.97,20,200,1202.4520,1212.235,25,0,true,v24.22.3,13.6.233.17-node.63,344620,0,dd2fea9411bbd89896bdb5433c5cbdfe4f98486cd49c05435546ff011dea025d
-ryzen-ai9-zen5-890m-xdna2,qwen4,CompactZk,native,1,1,19960,false,1,cpu2-4000MHz,1.97,20,200,270.9805,272.474,25,0,true,,,,,8f1451d31be97cd20155226805ad1a09f5cecf39f9ece743bc709d5a1e88ccd7
-ryzen-ai9-zen5-890m-xdna2,qwen4,CompactZk,wasm32+simd128,1,1,19960,false,1,cpu2-4000MHz,1.97,20,200,933.6945,938.619,25,0,true,v24.22.3,13.6.233.17-node.63,344620,0,8f1451d31be97cd20155226805ad1a09f5cecf39f9ece743bc709d5a1e88ccd7
+ryzen-ai9-zen5-890m-xdna2,attention-gram,CompactZk,native,1,1,19960,false,1,cpu2-4000MHz,1.97,20,200,270.9805,272.474,25,0,true,,,,,8f1451d31be97cd20155226805ad1a09f5cecf39f9ece743bc709d5a1e88ccd7
+ryzen-ai9-zen5-890m-xdna2,attention-gram,CompactZk,wasm32+simd128,1,1,19960,false,1,cpu2-4000MHz,1.97,20,200,933.6945,938.619,25,0,true,v24.22.3,13.6.233.17-node.63,344620,0,8f1451d31be97cd20155226805ad1a09f5cecf39f9ece743bc709d5a1e88ccd7
 ryzen-ai9-zen5-890m-xdna2,shielded,CompactZk,native,1,1,19933,false,1,cpu2-4000MHz,1.97,20,200,278.2050,279.707,25,0,true,,,,,ee3d8f5857aa36b907ad8185502e74917a943603ed0b032aa8f1b71f1ad15ec8
 ryzen-ai9-zen5-890m-xdna2,shielded,CompactZk,wasm32+simd128,1,1,19933,false,1,cpu2-4000MHz,1.97,20,200,1031.1935,1036.223,25,0,true,v24.22.3,13.6.233.17-node.63,344620,0,ee3d8f5857aa36b907ad8185502e74917a943603ed0b032aa8f1b71f1ad15ec8
 ryzen-ai9-zen5-890m-xdna2,adder19,ZeroAbortZk,native,19,2,42091,false,1,cpu2-4000MHz,1.97,20,200,1012.2780,1015.023,25,0,true,,,,,f5f5ecdae6815c9dff69c693fc1a5b6b653eb963a63533ec5c25c1483c828301
@@ -17,8 +17,8 @@ rx6750xt-i9-12900,and44,ZeroAbortZk,native,1,1,19773,false,1,cpu0,3.84,20,200,16
 rx6750xt-i9-12900,and44,ZeroAbortZk,wasm32+simd128,1,1,19773,false,1,cpu0,3.84,20,200,704.1230,735.795,25,0,true,v20.16.0,11.3.244.8-node.23,344620,0,5b4a16bf9ea85d40cfb67bba2b19b738ed52e5aca0c36d13fd10cbd8adf4516e
 rx6750xt-i9-12900,and44,StatisticalLhlZk72,native,1,1,30495,false,1,cpu0,3.84,20,200,260.8550,275.310,25,0,true,,,,,dd2fea9411bbd89896bdb5433c5cbdfe4f98486cd49c05435546ff011dea025d
 rx6750xt-i9-12900,and44,StatisticalLhlZk72,wasm32+simd128,1,1,30495,false,1,cpu0,3.84,20,200,1120.7025,1162.093,25,0,true,v20.16.0,11.3.244.8-node.23,344620,0,dd2fea9411bbd89896bdb5433c5cbdfe4f98486cd49c05435546ff011dea025d
-rx6750xt-i9-12900,qwen4,CompactZk,native,1,1,19960,false,1,cpu0,3.84,20,200,219.0265,228.916,25,0,true,,,,,8f1451d31be97cd20155226805ad1a09f5cecf39f9ece743bc709d5a1e88ccd7
-rx6750xt-i9-12900,qwen4,CompactZk,wasm32+simd128,1,1,19960,false,1,cpu0,3.84,20,200,895.7355,923.950,25,0,true,v20.16.0,11.3.244.8-node.23,344620,0,8f1451d31be97cd20155226805ad1a09f5cecf39f9ece743bc709d5a1e88ccd7
+rx6750xt-i9-12900,attention-gram,CompactZk,native,1,1,19960,false,1,cpu0,3.84,20,200,219.0265,228.916,25,0,true,,,,,8f1451d31be97cd20155226805ad1a09f5cecf39f9ece743bc709d5a1e88ccd7
+rx6750xt-i9-12900,attention-gram,CompactZk,wasm32+simd128,1,1,19960,false,1,cpu0,3.84,20,200,895.7355,923.950,25,0,true,v20.16.0,11.3.244.8-node.23,344620,0,8f1451d31be97cd20155226805ad1a09f5cecf39f9ece743bc709d5a1e88ccd7
 rx6750xt-i9-12900,shielded,CompactZk,native,1,1,19933,false,1,cpu0,3.84,20,200,234.9880,245.606,25,0,true,,,,,ee3d8f5857aa36b907ad8185502e74917a943603ed0b032aa8f1b71f1ad15ec8
 rx6750xt-i9-12900,shielded,CompactZk,wasm32+simd128,1,1,19933,false,1,cpu0,3.84,20,200,987.7065,1018.284,25,0,true,v20.16.0,11.3.244.8-node.23,344620,0,ee3d8f5857aa36b907ad8185502e74917a943603ed0b032aa8f1b71f1ad15ec8
 rx6750xt-i9-12900,adder19,ZeroAbortZk,native,19,2,42091,false,1,cpu0,3.84,20,200,885.7095,911.925,25,0,true,,,,,f5f5ecdae6815c9dff69c693fc1a5b6b653eb963a63533ec5c25c1483c828301
@@ -29,8 +29,8 @@ m2-max,and44,ZeroAbortZk,native,1,1,19773,false,1,foreground-unpinned,9.46,20,20
 m2-max,and44,ZeroAbortZk,wasm32+simd128,1,1,19773,false,1,foreground-unpinned,9.46,20,200,750.1040,810.708,25,0,true,v26.13.0,14.6.202.34-node.40,344620,0,5b4a16bf9ea85d40cfb67bba2b19b738ed52e5aca0c36d13fd10cbd8adf4516e
 m2-max,and44,StatisticalLhlZk72,native,1,1,30495,false,1,foreground-unpinned,9.46,20,200,256.2290,280.375,25,0,true,,,,,dd2fea9411bbd89896bdb5433c5cbdfe4f98486cd49c05435546ff011dea025d
 m2-max,and44,StatisticalLhlZk72,wasm32+simd128,1,1,30495,false,1,foreground-unpinned,9.46,20,200,1259.5205,1331.042,25,0,true,v26.13.0,14.6.202.34-node.40,344620,0,dd2fea9411bbd89896bdb5433c5cbdfe4f98486cd49c05435546ff011dea025d
-m2-max,qwen4,CompactZk,native,1,1,19960,false,1,foreground-unpinned,9.46,20,200,241.4165,269.292,25,0,true,,,,,8f1451d31be97cd20155226805ad1a09f5cecf39f9ece743bc709d5a1e88ccd7
-m2-max,qwen4,CompactZk,wasm32+simd128,1,1,19960,false,1,foreground-unpinned,9.46,20,200,935.0000,1034.000,25,0,true,v26.13.0,14.6.202.34-node.40,344620,0,8f1451d31be97cd20155226805ad1a09f5cecf39f9ece743bc709d5a1e88ccd7
+m2-max,attention-gram,CompactZk,native,1,1,19960,false,1,foreground-unpinned,9.46,20,200,241.4165,269.292,25,0,true,,,,,8f1451d31be97cd20155226805ad1a09f5cecf39f9ece743bc709d5a1e88ccd7
+m2-max,attention-gram,CompactZk,wasm32+simd128,1,1,19960,false,1,foreground-unpinned,9.46,20,200,935.0000,1034.000,25,0,true,v26.13.0,14.6.202.34-node.40,344620,0,8f1451d31be97cd20155226805ad1a09f5cecf39f9ece743bc709d5a1e88ccd7
 m2-max,shielded,CompactZk,native,1,1,19933,false,1,foreground-unpinned,9.46,20,200,243.2295,267.042,25,0,true,,,,,ee3d8f5857aa36b907ad8185502e74917a943603ed0b032aa8f1b71f1ad15ec8
 m2-max,shielded,CompactZk,wasm32+simd128,1,1,19933,false,1,foreground-unpinned,9.46,20,200,1015.9170,1081.167,25,0,true,v26.13.0,14.6.202.34-node.40,344620,0,ee3d8f5857aa36b907ad8185502e74917a943603ed0b032aa8f1b71f1ad15ec8
 m2-max,adder19,ZeroAbortZk,native,19,2,42091,false,1,foreground-unpinned,9.46,20,200,838.6045,951.375,25,0,true,,,,,f5f5ecdae6815c9dff69c693fc1a5b6b653eb963a63533ec5c25c1483c828301

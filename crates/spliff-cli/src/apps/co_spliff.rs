@@ -8,7 +8,12 @@ use spliff_prover::{stage1::TraceSink, FoldedTableState, ProveError, TableInputS
 use spliff_verify::links::fold::TAU;
 
 const CASES: [&str; 6] = [
-    "shielded", "qwen4", "gram128", "gram1024", "blake3", "sha256",
+    "shielded",
+    "attention-gram",
+    "gram128",
+    "gram1024",
+    "blake3",
+    "sha256",
 ];
 const HEADER: &str = concat!(
     "case,scope,n,k,tau,trials,wall_ms,owner_fanout_bytes,setup_rounds,setup_bytes_per_party,",
@@ -189,14 +194,14 @@ fn run_relation(w: &Witness, vk: Option<&VerifierKey>) -> Result<Sample> {
 fn measure(name: &str, csv: bool, files: Files) -> Result<()> {
     let witness = match name {
         "shielded" => Some(zkml_and_contracts::contract("shielded-transfer", 1)?),
-        "qwen4" => Some(zkml_and_contracts::attention_gram(64)?),
+        "attention-gram" => Some(zkml_and_contracts::attention_gram(64)?),
         "blake3" | "sha256" => Some(hashes::batch(hashes::Hash::parse(name)?, 1, false)?),
         "gram128" | "gram1024" => None,
         _ => return Err(HELP.into()),
     };
     let vk = witness
         .as_ref()
-        .filter(|_| matches!(name, "shielded" | "qwen4"))
+        .filter(|_| matches!(name, "shielded" | "attention-gram"))
         .map(|w| VerifierKey::from_srel(w.srel.clone()));
     let sample = || match &witness {
         Some(w) => run_relation(w, vk.as_ref()),
@@ -299,9 +304,9 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
         match flag.as_str() {
             "--csv" => csv = true,
             "--out" | "--statement" | "--srel"
-                if !matches!(case.as_str(), "shielded" | "qwen4") =>
+                if !matches!(case.as_str(), "shielded" | "attention-gram") =>
             {
-                return Err("receipt export requires shielded or qwen4".into())
+                return Err("receipt export requires shielded or attention-gram".into())
             }
             "--out" => files.out = Some(path()?),
             "--srel" => files.srel = Some(path()?),

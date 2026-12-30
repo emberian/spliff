@@ -770,6 +770,10 @@ pub fn links(
     let (r, c) = reduce(io, tr, Work::Rows(&rows), claim, l.row_bits, degree)?;
     let mut sum = F::ZERO;
     let mut forms = vec![];
+    // All fixed links of a given table height use the same row point.
+    // Expand it once for dense selectors. Keep sparse or very tall cases
+    // on the point evaluator. The sum of cached lengths is below 2^20.
+    let mut selectors = vec![None; r.len() + 1];
     for (i, row) in rows.iter().enumerate() {
         let n = row_log(l, row.t);
         let mut term = row.coeff.mul(at(&r[n..], 0));
@@ -778,6 +782,15 @@ pub fn links(
                 let x = send(io, tr, Query::At(i, j))?;
                 forms.push((row.t, form, x));
                 x
+            } else if let Factor::Select(weights) = factor {
+                if n <= 19 && (selectors[n].is_some() || weights.len() >= (1usize << n) / 4) {
+                    let table = selectors[n].get_or_insert_with(|| eq_table(&r[..n]));
+                    weights
+                        .iter()
+                        .try_fold(F::ZERO, |acc, &(i, k)| Some(acc.add(k.mul(*table.get(i)?))))?
+                } else {
+                    factor.public(&r[..n])?
+                }
             } else {
                 factor.public(&r[..n])?
             };

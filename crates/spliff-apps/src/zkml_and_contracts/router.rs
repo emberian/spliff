@@ -10,7 +10,7 @@ pub(super) const LAYERS: usize = 40;
 pub(super) const SLOTS: usize = 8;
 pub(super) const EXPERTS: usize = 256;
 const LEAF_BYTES: usize = 32;
-const SLOT_BITS: usize = EXPERTS + LEAF_BYTES * 8;
+pub(super) const SLOT_BITS: usize = EXPERTS + LEAF_BYTES * 8;
 const PRIVATE_NAME: &str = "qwen4-35b-a3b/routed-private";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,7 +90,12 @@ fn layer_spec(layer: usize, privacy: RouterPrivacy) -> TableSpec {
     t
 }
 
-fn layer_table(w: &mut Witness, layer: usize, ids: Arc<Vec<u8>>, privacy: RouterPrivacy) {
+pub(super) fn layer_table(
+    w: &mut Witness,
+    layer: usize,
+    ids: Arc<Vec<u8>>,
+    privacy: RouterPrivacy,
+) {
     let spec = layer_spec(layer, privacy);
     let public = (privacy == RouterPrivacy::PublicSchedule).then(|| ids.as_ref().clone());
     w.output_table(spec, ids.len() / SLOTS, public, 1, move |i, r| {
@@ -104,6 +109,144 @@ fn layer_table(w: &mut Witness, layer: usize, ids: Arc<Vec<u8>>, privacy: Router
             r.put(word, 64);
         }
     });
+}
+
+// Stable order on nonnegative binary32 values. One unit in the high
+// part dominates all possible index differences, even at the pivot.
+const ONE: u32 = 1f32.to_bits();
+const KEY_BITS: u32 = 38;
+pub(super) const SCORES: u32 = 2;
+pub(super) const IDS: u32 = SCORES + 32 * EXPERTS as u32;
+pub(super) const HOT: u32 = IDS + 64;
+const MEMBER: u32 = HOT + 8 * 256;
+const UPPER: u32 = MEMBER + 256;
+const RANK: u32 = UPPER + 256 * 30;
+const GAP: u32 = RANK + 8 * KEY_BITS;
+const MARGIN: u32 = GAP + 7 * KEY_BITS;
+
+#[derive(Clone)]
+pub(super) struct Decision {
+    pub scores: [u32; EXPERTS],
+    pub ids: [u8; SLOTS],
+}
+
+impl Decision {
+    pub fn parse(raw: &[u8], ids: &[u8]) -> Result<Self> {
+        if raw.len() != 4 * EXPERTS {
+            return Err("router probability row size".into());
+        }
+        let scores =
+            std::array::from_fn(|i| u32::from_le_bytes(raw[i * 4..][..4].try_into().unwrap()));
+        if scores.iter().any(|&x| x > ONE) {
+            return Err("invalid router probability".into());
+        }
+        let mut order: [u8; EXPERTS] = std::array::from_fn(|i| i as u8);
+        order.sort_by_key(|&i| std::cmp::Reverse(scores[i as usize]));
+        if &order[..SLOTS] != ids {
+            return Err("router ranks disagree with stable top eight".into());
+        }
+        Ok(Self {
+            scores,
+            ids: ids.try_into()?,
+        })
+    }
+
+    fn write(&self, r: &mut Row) {
+        for score in self.scores {
+            r.put(score.into(), 32);
+        }
+        r.bytes(&self.ids);
+        for id in self.ids {
+            write_hot(r, id);
+        }
+        for v in 0..EXPERTS {
+            r.put(self.ids.contains(&(v as u8)) as u64, 1);
+        }
+        for score in self.scores {
+            r.put((ONE - score).into(), 30);
+        }
+        let key = |i: u8| (u64::from(self.scores[i as usize]) << 8) + u64::from(!i);
+        let ranks = self.ids.map(key);
+        for k in ranks {
+            r.put(k, KEY_BITS as usize);
+        }
+        for pair in ranks.windows(2) {
+            r.put(pair[0] - pair[1] - 1, KEY_BITS as usize);
+        }
+        for v in 0..EXPERTS {
+            let gap = key(v as u8).wrapping_sub(ranks[SLOTS - 1]);
+            r.put(gap & ((1 << KEY_BITS) - 1), KEY_BITS as usize);
+        }
+    }
+}
+
+pub(super) fn decisions(w: &mut Witness, rows: Vec<Decision>) -> u16 {
+    let mut t = table("stable_top8_of_256", MARGIN + KEY_BITS * 256 - 2);
+    for slot in 0..8 {
+        let e = HOT + slot * 256;
+        one_hot(&mut t, e);
+        select_byte(&mut t, e, IDS + slot * 8, |i| i);
+        let rank = RANK + slot * KEY_BITS;
+        // Extract the selected 30-bit score, tie it to this exact ID,
+        // and order consecutive ranks strictly.
+        let mut low = Port::default();
+        low.word(rank, 8, 1);
+        low.word(IDS + slot * 8, 8, 1);
+        low.add(1, -255);
+        low.check(&mut t);
+        // Exactly one product per bit can be nonzero. Select each bit
+        // separately so even the sum of absolute coefficients is small.
+        for b in 0..30 {
+            let start = t.num_wires;
+            for v in 0..256 {
+                let a = e + v;
+                let x = SCORES + v * 32 + b;
+                let dst = t.num_wires;
+                t.num_wires += 1;
+                t.forward_schedule.push(BitSliceOp::And { dst, a, b: x });
+                t.constraints.push(SparseRow::product(vec![(dst, 1)], a, x));
+            }
+            linear(
+                &mut t,
+                (start..start + 256)
+                    .map(|w| (w, 1))
+                    .chain([(rank + 8 + b, -1)]),
+            );
+        }
+        if slot < 7 {
+            let mut gap = Port::default();
+            gap.word(rank, KEY_BITS, 1);
+            gap.word(rank + KEY_BITS, KEY_BITS, -1);
+            gap.word(GAP + slot * KEY_BITS, KEY_BITS, -1);
+            gap.add(1, -1);
+            gap.check(&mut t);
+        }
+    }
+    for v in 0..256 {
+        let score = SCORES + 32 * v;
+        let mut range = Port::default();
+        range.word(score, 32, 1);
+        range.word(UPPER + v * 30, 30, 1);
+        range.add(1, -i64::from(ONE));
+        range.check(&mut t);
+        linear(
+            &mut t,
+            (0..8)
+                .map(|j| (HOT + j * 256 + v, 1))
+                .chain([(MEMBER + v, -1)]),
+        );
+        // key - pivot + (1 - member) * 2^38 must fit in 38 bits.
+        // Thus selected keys are >= pivot, all others strictly below it.
+        let mut m = Port::default();
+        m.word(score, 30, 256);
+        m.add(1, 255 - i64::from(v));
+        m.word(RANK + 7 * KEY_BITS, KEY_BITS, -1);
+        m.add(MEMBER + v, -(1i64 << KEY_BITS));
+        m.encode(1, 1i64 << KEY_BITS);
+        m.word(MARGIN + v * KEY_BITS, KEY_BITS, -1);
+        m.check(&mut t);
+    }
+    w.table(t, rows.len(), move |i, r| rows[i].write(r))
 }
 
 // One 65536-bit block holds 32 tokens. Each e_slot is the coefficient

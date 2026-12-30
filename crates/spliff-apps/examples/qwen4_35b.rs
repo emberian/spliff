@@ -1,0 +1,95 @@
+//! Standalone reader for the public subclaims in the checkpoint benchmark.
+//! The claimed endpoint digests come from the public statement. Callers
+//! checking an existing claim should supply their own expected digests.
+use spliff_apps::{
+    zkml_and_contracts::qwen4_35b::{greedy_verifier, routers_verifier, Projections, Scope},
+    Result,
+};
+use spliff_core::{SpliffProof, TerminalProfile};
+use std::{fs, io::Write, path::Path, time::Instant};
+
+fn main() -> Result<()> {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    let (inputs, emit) = match args.as_slice() {
+        [inputs @ .., flag, file] if flag == "--emit-srel" => (inputs, Some(file)),
+        _ => (args.as_slice(), None),
+    };
+    let [case, model, request, dir] = inputs else {
+        return Err("usage: qwen4_35b CASE MODEL REQUEST DIRECTORY [--emit-srel NEW_FILE]".into());
+    };
+    let model = fs::read(model)?;
+    let req = fs::read(request)?;
+    let read = |file| fs::read(Path::new(dir).join(file));
+    let mut proof = read("proof.bin")?;
+    let mut stmt = read("statement.bin")?;
+    let p = SpliffProof::from_bytes(&proof).ok_or("invalid SPLF60")?;
+    if p.needs_replay()
+        || !matches!(
+            p.profile,
+            TerminalProfile::CompactZk | TerminalProfile::ZeroAbortZk
+        )
+    {
+        return Err("expected standalone CompactZk or ZeroAbortZk".into());
+    }
+    let digests = |n: usize| -> Result<&[[u8; 32]]> {
+        Ok(stmt
+            .get(..32 * n)
+            .ok_or("missing public digests")?
+            .as_chunks::<32>()
+            .0)
+    };
+    let (vk, expected) = match case.as_str() {
+        "routers" => routers_verifier(&model, &req, digests(2562)?)?,
+        "greedy" => greedy_verifier(&model, &req, 0..16, digests(16)?)?,
+        "greedy-first" => greedy_verifier(&model, &req, 0..1, digests(1)?)?,
+        _ => {
+            let (scope, count) = match case.as_str() {
+                "down" => (Scope::Down, 3),
+                "expert" => (Scope::Expert(0), 5),
+                "top8" => (Scope::Top8, 33),
+                _ => return Err("unknown case".into()),
+            };
+            Projections {
+                layer: 0,
+                position: 47,
+                scope,
+            }
+            .verifier(&model, &req, digests(count)?)?
+        }
+    };
+    if expected != stmt || (emit.is_none() && vk.srel.encode() != read("relation.srel")?) {
+        return Err("unexpected public statement or relation".into());
+    }
+    if !vk.verify(&stmt, &proof) {
+        return Err("receipt rejected".into());
+    }
+    if let Some(file) = emit {
+        fs::File::create_new(file)?.write_all(&vk.srel.encode())?;
+        println!("verified {case} and exported its relation");
+        return Ok(());
+    }
+    assert_eq!(std::env::var("RAYON_NUM_THREADS")?, "1");
+    let mut ns = [0u64; 5];
+    for n in &mut ns {
+        let start = Instant::now();
+        assert!(vk.verify(&stmt, &proof));
+        *n = start.elapsed().as_nanos() as u64;
+    }
+    ns.sort_unstable();
+    for i in 0..25 {
+        let at = i * (proof.len() - 1) / 24;
+        proof[at] ^= 1 << (i % 8);
+        assert!(!vk.verify(&stmt, &proof));
+        proof[at] ^= 1 << (i % 8);
+    }
+    stmt[0] ^= 1;
+    assert!(!vk.verify(&stmt, &proof));
+    println!(
+        "{case},{:?},{},{},{:.3},25,0",
+        p.profile,
+        p.columns,
+        proof.len(),
+        ns[2] as f64 / 1e6
+    );
+    Ok(())
+}
