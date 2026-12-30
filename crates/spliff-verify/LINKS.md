@@ -36,9 +36,16 @@ for r rounds of individual degree at most d is r d / p⁴. For example,
 25 rounds of degree 12 contribute at most 300 / p⁴ < 2⁻²³¹. Each index,
 address, time and explicit projection round contributes at most 2 / p⁴.
 The row degree depends on the largest number of factors in a term.
-Sum these contributions over all checks in a relation. This bound covers
-the interactive reductions alone. Batching, the integer fold, commitment
-binding and Fiat–Shamir require separate analysis.
+
+For any standalone SPLF60 receipt, the [wire decoder](../spliff-core/src/wire.rs)
+reads a u16 count of pairs. Each [link sumcheck round](src/links/protocol.rs)
+of degree d consumes d + 1 E4 values from those pairs. Thus the sum of
+the individual round degrees across all link sumchecks is at most
+4 × 65,535. The union bound on their interactive reduction error is
+262,140 / p⁴ < 2⁻²²², even if the entire message budget went to links.
+For explicit SPLL60 use the actual sum of degrees, since its parser
+has no such pair count. Batching, the integer fold, commitment binding
+and Fiat–Shamir require separate analysis.
 
 ## Direct and folded openings
 
