@@ -1,19 +1,19 @@
 \section{Derivations of the mechanized results}\label{sec:proofs}
 
-The following derivations explain the Lean proofs indexed in \cref{tab:lean}. In particular, \module{InteractiveRewinding} separates the deterministic implication of \cref{thm:lift} from the random experiment that supplies its inputs in \cref{thm:knowledge}.
+Except for the indicated paper arguments these derivations explain the Lean proofs indexed in \cref{tab:lean}. In particular, \module{InteractiveRewinding} separates the deterministic implication of \cref{thm:lift} from the random experiment that supplies its inputs in \cref{thm:knowledge}.
 
 \subsection{The symmetric Gram test}
 
 \begin{proof}[Proof of \cref{thm:gram}]
 A nonzero linear form in a uniform column $\alpha$ vanishes with probability at most $1/s$: condition on all but a coordinate with nonzero coefficient, and at most one choice remains.
 
-For $\alpha\tp\DG \alpha$, a nonzero diagonal entry gives a nonzero quadratic in its coordinate, with at most two roots. If the diagonal vanishes, select $(\DG)_{ab}\ne0$. The coefficient of $\alpha_a$ is $2(\DG \alpha)_a$. It is independent of $\alpha_a$ and vanishes with probability at most $1/s$ by the pivot $\alpha_b$; otherwise at most one $\alpha_a$ works. Both cases give a bound of $2/s$. Testing only the diagonal entries of the folded matrix thus gives $(2/s)^\tau$ by independence.
+For $\alpha\tp\DG \alpha$, a nonzero diagonal entry gives a nonzero quadratic in its coordinate, with at most two roots. If the diagonal vanishes, select $(\DG)_{ab}\ne0$. The coefficient of $\alpha_a$ is $2(\DG \alpha)_a$. It is independent of $\alpha_a$ and vanishes with probability at most $1/s$ by the pivot $\alpha_b$; otherwise at most one $\alpha_a$ works. Both cases give a bound of $2/s$. Testing only the diagonal entries of the folded matrix thus gives at most $(2/s)^\tau$ by independence.
 
 If $\DG$ has rank one over $\Q$, symmetry gives $\DG=tyy\tp$ for $t\ne0$, $y\ne0$. Every column must then satisfy $y\tp \alpha=0$, costing at most $s^{-\tau}$. At higher rank a nonsingular two-by-two minor determines two coordinates of a kernel vector once the others are fixed, so a column lies in the kernel with probability at most $s^{-2}$.
 
 If all columns lie in the kernel, the cost is at most $s^{-2\tau}$. Otherwise let $i$ count the kernel columns preceding the first column $\alpha$ outside the kernel. Their cost is at most $s^{-2i}$. The joint event that $\alpha$ is outside and passes its diagonal equation costs at most $2/s$. Conditional on this $\alpha$, each later column must be orthogonal to the same nonzero vector $\DG \alpha$, and these independent linear tests cost at most $s^{-(\tau-i-1)}$. Summing the products over $0\le i<\tau$ gives \eqref{eq:gramprob}.
 
-Finally take $\DG$ with zero diagonal and two off-diagonal ones. For the two rows $\alpha_1\tp,\alpha_2\tp$ of $\Alpha$ the condition is $\alpha_1\alpha_2\tp+\alpha_2\alpha_1\tp=0$. If $\alpha_{1,i}\ne0$, the diagonal forces $\alpha_{2,i}=0$ and row $i$ forces $\alpha_2=0$; otherwise $\alpha_1=0$. The union of these two events has probability $2s^{-\tau}-s^{-2\tau}$.
+Finally suppose $0\in S$ and take $\DG$ with zero diagonal and two off-diagonal ones. For the two rows $\alpha_1\tp,\alpha_2\tp$ of $\Alpha$ the condition is $\alpha_1\alpha_2\tp+\alpha_2\alpha_1\tp=0$. If some coordinate $\alpha_{1,i}\ne0$, the diagonal forces $\alpha_{2,i}=0$ and row $i$ forces $\alpha_2=0$; otherwise $\alpha_1=0$. The union of these two events has probability $2s^{-\tau}-s^{-2\tau}$.
 \end{proof}
 
 \subsection{Proof of deterministic extraction}
@@ -33,19 +33,24 @@ Otherwise $x_a=x_a^0$. By (V1) and $2\Bj<q$, $Y_a$ is already the centred projec
 
 For each response column, (V4) implies that $z_j-W^0\Alpha_{:,j}$ commits to zero. Its norm is at most $\bc+KB_\alpha(2\bc)=\bs<q$. If any difference is nonzero, it gives (i). Otherwise $Z=W^0\Alpha$, hence $\Vo=V^0\Alpha$. Conditions (V2), (V7) now imply symmetry and $\Alpha\tp\DG\Alpha=0$, and (V8) gives $(OW^0-U)\Alpha=0$.
 
-Outside (iii) and (iv), the Gram diagonal and the extracted linear equations place every integral virtual column on \eqref{eq:sphere}, with the prescribed ports. The compiler induction of \cref{sec:compiler} identifies every stored coordinate and recovers the accepting assignments.
+Outside (iii) and (iv), the Gram diagonal and the extracted linear equations place every integral virtual column on \eqref{eq:sphere}, with the prescribed ports. With the matching hypotheses of the compiled corollary, the compiler induction of \cref{sec:compiler} identifies every live stored coordinate and recovers the accepting assignments.
 \end{proof}
 
 \subsection{Interactive knowledge soundness}
 
 \begin{proof}[Proof of \cref{thm:knowledge}]
-Sample $A$ and run $\mathcal P^*$ up to $C$; if $\mathcal P^*$ is randomized, the linear bound \eqref{eq:err} holds after averaging over its random tape. Save its commitment state. Draw $J$, obtain $Y,G$, save the second state, and sample the anchor challenge and response. If verification fails, stop. Otherwise, for each row independently restore the second state, replace just that row by fresh uniform entries, and repeat until the resulting transcript verifies. If any accepted row repeats the anchor row, report failure. Select the first changed component in each other row. Compute all rational candidates of \cref{thm:lift}, check integrality, the commitments and the circuit, and output the recovered assignments when valid.
+Sample $A$ and run $\mathcal P^*$ up to $C$. For a randomized prover fix its tape $\rho$ throughout both attempts. Average \eqref{eq:err} by linearity for additive probabilities and by Jensen's inequality for the concave square root,
+\[
+ \mathrm E_\rho\sqrt{\Au(\rho)}
+ \le\sqrt{\mathrm E_\rho\Au(\rho)} .
+\]
+Save the state after $C$. Draw $J$, obtain $Y,G$, save the second state, and sample the anchor challenge and response. If verification fails, stop. Otherwise, for each row independently restore the second state, replace just that row by fresh uniform entries, and repeat until the resulting transcript verifies. If any accepted row repeats the anchor row, report failure. Select the first changed component in each other row. Compute all rational candidates of \cref{thm:lift}, check integrality, the commitments and the affine relation, and output the recovered assignments when valid.
 
 \lead{Time and repeats.}
 Fix the state through $G$ and all anchor rows except one. Let $k_{\rm acc}$ of the $s^\tau$ possible choices of that row accept. A nonempty fibre is entered with probability $k_{\rm acc}/s^\tau$ and costs $s^\tau/k_{\rm acc}$ further calls in expectation, so the product is one, and an empty fibre contributes zero. The accepted draw is uniform on its fibre, hence the joint mass of accepting and repeating the anchor is $(k_{\rm acc}/s^\tau)/k_{\rm acc}=s^{-\tau}$ for $k_{\rm acc}>0$. Summing expectations and taking a union bound proves the time claim and the first term. These are unconditional quantities.
 
 \lead{A reference before projection.}
-Call an attempt complete if the anchor accepts and all rows have distinct alternatives. Fix the state immediately after $C$, which determines $A$, the statement and $C$. For row $a$ let $\pi_x$ be the mass of complete attempts producing rational column $x$, and $\pi=\sum_x\pi_x$. Choose the most frequent $x$ as reference with deterministic tie breaking, using a realizing pair. The support is finite by the response and difference bounds. If $\pi=0$ there is no loss to charge. The extractor never needs to compute this mode. The distribution of the two attempts and the choice of reference enter the proof of \code{concreteKeyAccount_valid} in \module{InteractiveRewinding}.
+Call an attempt complete if the anchor accepts and each sampled alternative differs from its own anchor row. Fix the state immediately after $C$, which determines $A$, the statement and $C$. For row $a$ let $\pi_x$ be the mass of complete attempts producing rational column $x$, and $\pi=\sum_x\pi_x$. Choose the most frequent $x$ as reference with deterministic tie breaking, using a realizing pair. The support is finite by the response and difference bounds. If $\pi=0$ there is no loss to charge. The extractor never needs to compute this mode. The distribution of the two attempts and the choice of reference enter the proof of \code{concreteKeyAccount_valid} in \module{InteractiveRewinding}.
 
 The reduction $\mathcal B_{\rm uniq}^{\mathcal P^*}(A)$ runs $\mathcal P^*$ to $C$ and executes two independent attempts from that commitment state with fresh projections, $2(K+1)$ expected calls in all, outputting the cross difference $e=\delta_a^{(1)}\bar w_a^{(2)}-\delta_a^{(2)}\bar w_a^{(1)}$ of the first row $a$ whose rational candidates disagree. Conditioned on the post-$C$ state, two complete attempts disagree at row $a$ with probability
 \[
@@ -63,7 +68,7 @@ After $Y,G$ are fixed, so are $\DG$ and $OW^0-U$. Under the unconditioned $\Alph
 
 \subsection{The centred-lift variant and sparse vectors}
 
-The mechanized byte-level theorem reaches the conclusion of \cref{thm:lift} by comparing centred lifts instead of rationals. It compares $[x_a]_q$ and $[x_a^0]_q$ directly; a difference of centred lifts already implies a nonzero kernel vector by the unit property, so the comparison needs no $\bu<q$. In place of fractional survival it treats a passing reference of norm at least a slack parameter $\theta>0$ as exceptional. Its deterministic conditions are
+The separate byte-level theorem takes a logged oracle and supplied fork family. It analyzes a positive-$\theta$ variant by comparing centred lifts instead of rationals. It compares $[x_a]_q$ and $[x_a^0]_q$ directly; a difference of centred lifts already implies a nonzero kernel vector by the unit property, so the comparison needs no $\bu<q$. In place of fractional survival it treats a passing reference of norm at least a slack parameter $\theta>0$ as exceptional. Its deterministic conditions are
 \[
  2\Bj<q,\quad \dm\theta+2\bc<q,\quad
  \bc+KB_\alpha\theta<q ,
@@ -74,16 +79,16 @@ A tight slack $\theta$ combined with an independently chosen completeness thresh
 
 \subsection{Vectors vanishing in one CRT component}
 
-A composite modulus admits one extra family of short solutions, and it is harder to reach than the direct one. For $q=p_1p_2$, any $z'$ with $Az'\equiv0\pmod{p_1}$ and $\norm{z'}_2\le\beta/p_2$ gives a valid solution $z=p_2 z'$ modulo $q$, which the full-modulus assumption covers. At $K=256$ and $M=2^{20}$, $\bu/p_2\approx15.8$ and $\bs/p_2\approx1{,}008$ ($20{,}965$ for SHA-256 at $K=1{,}024$). Reaching norm $\beta/p_2$ in the $p_1$-ary lattice requires root-Hermite exponent $\log_2^2(\beta/p_2)/(4n_{\rm SIS}\log_2 p_1)$, against $\log_2^2\beta/(4n_{\rm SIS}\log_2 q)$ for direct reduction modulo $q$: $0.00007$ against $0.0028$ on $\bu$, $0.00045$ against $0.0038$ on $\bs$, and $0.00093$ against $0.0046$ on $\bs$ at $K=1{,}024$ (\cref{tab:strict}). In block sizes this is BKZ-4,304 or more for the sublattice, against BKZ-542 to 1,093 for direct reduction on the same shapes. In general, for $L_i=\ln p_i$ and $L_2\le B=\ln\beta\le L_1+L_2$,
+The full-modulus assumption also covers vectors supported in one CRT factor. For $q=p_1p_2$, any $z'$ with $Az'\equiv0\pmod{p_1}$ and $\norm{z'}_2\le\beta/p_2$ gives a valid solution $z=p_2 z'$ modulo $q$, which the full-modulus assumption covers. At $K=256$ and $M=2^{20}$, $\bu/p_2\approx15.8$ and $\bs/p_2\approx1{,}008$ ($20{,}965$ for SHA-256 at $K=1{,}024$). Reaching norm $\beta/p_2$ in the $p_1$-ary lattice requires root-Hermite exponent $\log_2^2(\beta/p_2)/(4n_{\rm SIS}\log_2 p_1)$, against $\log_2^2\beta/(4n_{\rm SIS}\log_2 q)$ for direct reduction modulo $q$: $0.00007$ against $0.0028$ on $\bu$, $0.00045$ against $0.0038$ on $\bs$, and $0.00093$ against $0.0046$ on $\bs$ at $K=1{,}024$ (\cref{tab:strict}). In block sizes this is BKZ-4,304 or more for the sublattice, against BKZ-542 to 1,093 for direct reduction on the same shapes. In general, for $L_i=\ln p_i$ and $L_2\le B=\ln\beta\le L_1+L_2$,
 \begin{multline*}
  L_1 B^2-(L_1+L_2)(B-L_2)^2\\
  =L_2(B-L_2)(2L_1+L_2-B)+L_1 L_2^2>0,
 \end{multline*}
-so $(B-L_2)^2/L_1<B^2/(L_1+L_2)$, and the scaled lattice $p_2\Lambda_{p_1}^\perp(A)$ has strictly larger covolume than $\Lambda_q^\perp(A)$ in every subdimension. The inequality compares heuristic exponents; it is not a reduction.
+so $(B-L_2)^2/L_1<B^2/(L_1+L_2)$, and the scaled lattice $p_2\Lambda_{p_1}^\perp(A)$ has strictly larger covolume than $\Lambda_q^\perp(A)$ in subdimensions $m^\prime>n_{\rm SIS}$ under full row rank in both factors. At full column rank for $m^\prime\le n_{\rm SIS}$ the covolumes coincide. The inequality compares heuristic exponents; it is not a reduction.
 
 \subsection{A secret four-input truth table}
 
-The table gadget of \cref{sec:gadgets} extends to a table that is itself part of the witness. Include a table $\mathcal T_g\in\Z^{16}$ and a selector $r\in\Z^{32}$ among the variables. Write $t_i=(\mathcal T_g)_i$ and $r_{i,o}=r_{2i+o}$, and define
+In this separate paper derivation the table gadget of \cref{sec:gadgets} extends to a table that is itself part of the witness. Include a table $\mathcal T_g\in\Z^{16}$ and a selector $r\in\Z^{32}$ among the variables. Write $t_i=(\mathcal T_g)_i$ and $r_{i,o}=r_{2i+o}$, and define
 \begin{align*}
  \eta_g&=\Psi(r)+2\sum_i b(t_i),\\
  \xi_g&=\sum_i[r_{i,1}(1-t_i)+r_{i,0}t_i],\\
@@ -97,14 +102,18 @@ Let $S_m=W\Alpha$ have entries of magnitude at most $H_m$. Draw $R_m$ uniformly 
 \[
  d_{\rm TV}(Z,R_m)\le\frac{2M\tau H_m}{2B_m+1}.
 \]
-At $M=2^{20}$, $\tau=18$ and $H_m=32{,}512$, a bound of $2^{-128}$ requires $B_m>2^{167}$; with $B_m$ near $M\tau H_m$ a column can still have norm of order $2^{49}$. Conditioning on the common interior gives identical response laws, which is the rejection-sampling view; the simulation result of \cref{tab:gap} is this identity composed with the commitment pads and the sumcheck masks. The Gaussian of \cref{sec:zk} achieves the same effect at a width proportional to the shift norm instead of to $M\tau H_m$.
+At $M=2^{20}$, $\tau=18$ and $H_m=32{,}512$, using this sufficient bound for $2^{-128}$ calls for $B_m>2^{167}$; with $B_m$ near $M\tau H_m$ a column can still have norm of order $2^{49}$. Conditioning on the common interior gives identical response laws, which is the rejection-sampling view; the simulation result of \cref{tab:gap} is this identity composed with the commitment pads and the sumcheck masks. For independent coordinates the acceptance rate is
+\[
+ \left(\frac{2(B_m-H_m)+1}{2B_m+1}\right)^{M\tau}.
+\]
+Substitution of the scalar example $B_m=2^{22}$ at these hypothetical dimensions gives about $10^{-63{,}787}$. Equality of the conditional laws gives no useful lower bound on the rate.
 
 \subsection{State restoration from round-by-round soundness}
 
 \begin{proof}[Proof of the bound of \cref{sec:fs}]
 A state-restoration prover grows a tree of prefixes. Each move selects a prefix already in the tree, appends one message, and receives a uniform challenge for the round of that prefix; the continuation may depend on the whole tree. The empty prefix is doomed, and a complete accepted transcript is not, so a winning tree contains a move that extends a doomed prefix to one that is not doomed. Call such a move an escape. For a move at a doomed prefix of round $i$, at most an $\eps_i$ fraction of the challenges escape, whatever the message and the history. The probability of winning is therefore at most the expected number of escapes, which is at most the sum of $\eps_i$ over the $Q$ moves, hence at most $Q\max_i\eps_i$.
 
-The round errors are those of the fixed openings. A fractional opening survives the projection with probability at most $2^{-R}$ by \cref{lem:fraction}, and $K$ openings give $K2^{-R}$. If the openings are integral and some wire is not a bit, then the Gram discrepancy or the linear discrepancy is nonzero whatever $G$ is sent: a false Gram matrix survives $\Alpha$ with probability at most $\eG$ by \cref{thm:gram}, and a true one leaves a nonzero linear form, which survives with probability $s^{-\tau}\le\eG$. A nonzero folded residual survives the two mixers with probability at most $2/|\E|$, and a false sumcheck claim remains false after a round unless the challenge is a root of a nonzero polynomial of degree at most three, which costs $3/|\E|$.
+The round errors are those of the fixed openings. A fractional opening survives the projection with probability at most $2^{-R}$ by \cref{lem:fraction}, and $K$ openings give $K2^{-R}$. If the openings are integral and some wire is not a bit, then the Gram discrepancy or the linear discrepancy is nonzero whatever $G$ is sent: a false Gram matrix survives $\Alpha$ with probability at most $\eG$ by \cref{thm:gram}, and a true one leaves a nonzero linear form, which survives with probability $s^{-\tau}\le\eG$. A port-only discrepancy also gives a fixed linear test. A nonzero folded residual survives the two mixers with probability at most $2/|\E|$, and a false sumcheck claim remains false after a round unless the challenge is a root of a nonzero polynomial of degree at most three, which costs at most $3/|\E|$. This envelope includes equality-weighted cubics. The leaf itself is quadratic.
 \end{proof}
 
 \subsection{Optimality without a solver trace}\label{sec:opt}
@@ -118,4 +127,4 @@ Encode unused capacity $d_i=q^{\rm cap}_i-\xi_i$ and shifted benefit $z=r_i+2^\o
 \]
 to be a bit for all relevant digits. Positive benefit forces full use, negative benefit forces zero, and with neither selector active all $z_k$ vanish. This replaces price-times-fill products by affine rows.
 
-For the planted packing instances an odd cycle through all 15 vertices suffices. Weight each edge inequality by two and one of them by three. Dividing by four and rounding down gives coefficient one per vertex and right side $\lfloor31/4\rfloor=7$; nonnegative integer variables justify this Chv\'atal--Gomory cut, and an independent set of size seven attains it. The certificate is specific to this family.
+For the planted packing instances an odd cycle through all 15 vertices suffices. Assign weight two to fourteen edge inequalities and weight three to the remaining one. Dividing by four and rounding down gives coefficient one per vertex and right side $\lfloor31/4\rfloor=7$; nonnegative integer variables justify this Chv\'atal--Gomory cut, and an independent set of size seven attains it. The certificate is specific to this family.

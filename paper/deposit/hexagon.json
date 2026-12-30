@@ -1,16 +1,17 @@
 {
   "title": "SPLIFF: Short-Integer Positive-Cone Lattice Folding for Boolean and Arithmetic Circuits",
-  "abstract": "Proving Boolean gates by sumcheck requires repeated passes over a bit trace with extension-field arithmetic. We present SPLIFF, a lattice-based argument that checks these gates using population counts and short integer products. The compiler expresses each gate by affine forms over the integers. The sum of their squares equals their sum exactly when all forms are bits. The prover computes a Gram matrix for 256 or 1,024 executions and folds them into 18 or 19 columns. A ternary projection bounds the probability of accepting a fractional opening without norm slack. We prove knowledge soundness of the interactive fold under two Module-SIS assumptions. For K executions the extractor makes at most K+1 calls to a classical resettable prover in expectation. Lean 4.37.1 checks every formal result, including the compiler for four circuits, the rewinding extractor, simulation and a conditional quantum random-oracle bound. With a joint R_36 opening on an NVIDIA RTX 3080, SPLIFF proves 328,333 SHA-256 compressions per second in proofs under 110.7 KiB. Median proving time is lower than for a FastBool-style sumcheck in all 32 comparisons across four devices.",
-  "comments": "34 pages, two columns. Table 6 gives the assumptions and exclusions for each formal result. Lean 4.37.1 checks all of them with zero sorry and zero external libraries. Archive https://doi.org/10.5281/zenodo.25770423 and code https://github.com/emberian/spliff.",
-  "subject": "cs.CC",
+  "abstract": "An integer vector is binary exactly when the sum of its squares equals the sum of its entries. We present SPLIFF, a method for proving batched circuit evaluations that applies this test to affine wire expressions. Packed population counts give their Gram matrix. Short integer challenges fold 256 or 1,024 witness columns into 18 or 19 responses. For an interactive verifier that reads the full response, we prove knowledge soundness under Module-SIS at two radii. The extractor makes at most K+1 calls in expectation to a classical resettable prover for K columns. Lean 4.37.1 checks the coupled Gram bound, the finite rewinding analysis and its compiled-circuit corollary. A separate counting theorem covers full-height mixtures. Experimental compact proofs on an RTX 3080 reach 328,333 SHA-256 compressions per second with proof files under 110.7 KiB, excluding public inputs. SPLIFF has a lower median proving time than our FastBool-style implementation in 32 of 32 comparisons across four devices. The trial ranges overlap in 8 pairs. At arity 256 the baseline is faster in the raw front-end test. Extraction and hiding for the compact formats remain open.",
+  "comments": "36 pages, two columns. Table 6 gives the scope of each result. Table 7 links declarations at 05ab8b2 and the shared-block and PM60 supplement at a84755e. Version v0.2.0. All versions at https://doi.org/10.5281/zenodo.25770422",
+  "subject": "cs.CR",
   "crossListSubjects": [
-    "cs.LO"
+    "cs.LO",
+    "cs.PF"
   ],
   "mscCodes": [
-    "68Q15",
     "94A60",
+    "68Q25",
     "03B35",
-    "11H06"
+    "11T71"
   ],
   "tags": [
     "interactive proofs",
@@ -49,7 +50,7 @@
     }
   ],
   "humanUnderstanding": "some",
-  "provenance": "Collaborative human-AI research directed and co-authored by Ember Arlynx, who guided the protocol architecture, zero-skipping and succinct outer-cascade design, hardware roofline engineering, threat-model and specification audits, and empirical validation, in collaboration with AI models used for proof mechanization, implementation, red-team auditing, and manuscript drafting. Every formal result in Table 6 of the paper is checked by the Lean 4.37.1 kernel (with zero external library dependencies, zero sorry, and zero opaque constants) using only the three standard axioms propext, Classical.choice, and Quot.sound, and audited with lean-audit-kit including in-RAM kernel mutation testing. Reproducibility archive: https://doi.org/10.5281/zenodo.25770423 (concept DOI: https://doi.org/10.5281/zenodo.25770422).",
+  "provenance": "Predominantly AI-generated work directed and co-authored by Ember Arlynx. The author guided the protocol architecture, zero-skipping and succinct outer-cascade design, hardware roofline engineering, threat-model and specification audits, and empirical validation, in collaboration with AI models used for proof mechanization, implementation, red-team auditing, and manuscript drafting. The kernel replay uses Lean 4.37.1 at repository revision 05ab8b2. It checks the indicated declarations against propext, Classical.choice and Quot.sound. Table 6 distinguishes the conditional results, including the a84755e supplement, from the open security claims for compact proofs.",
   "license": "CC BY 4.0",
   "correctnessConfirmed": true,
   "communityInterestConfirmed": true,

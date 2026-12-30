@@ -40,21 +40,21 @@ Take odd $q\ge3$. We write $\equiv$ for congruence modulo $q$ and $\ctr_q$ for t
 \[
  \Rq=(\Z/q\Z)[X]/(X^d+1).
 \]
-The public key is a uniform module matrix over $\Rq$ with $\kappa$ rows, shared by all columns. With zero padding to complete polynomials, its coefficient map $A$ has $n_{\rm SIS}=\kappa d$ integer rows. Norms are taken on integer coefficient vectors. Binding is computational under this key distribution; an unstructured uniform matrix gives a different assumption and different setup costs. We use two moduli at $d=256$. Profile \emph{B3} takes the prime $q=2^{64}-59$. Profile \emph{B4}, the one all implementations use, takes $q=p_1p_2$ with the 31-bit primes $p_1=2{,}147{,}483{,}137$ and $p_2=2{,}147{,}478{,}017$, both $\equiv1\pmod{512}$, and stores the two residues separately.
+The public key is a uniform module matrix over $\Rq$ with $\kappa$ rows, shared by all columns. With zero padding to complete polynomials, its coefficient map $A$ has $n_{\rm SIS}=\kappa d$ integer rows. Norms are taken on integer coefficient vectors. Binding is computational under this key distribution; an unstructured uniform matrix gives a different assumption and different setup costs. We use two moduli at $d=256$. Profile \emph{B3} takes the prime $q=2^{64}-59$. Profile \emph{B4}, used in the dual-CRT first stage, takes $q=p_1p_2$ with the 31-bit primes $p_1=2{,}147{,}483{,}137$ and $p_2=2{,}147{,}478{,}017$, both $\equiv1\pmod{512}$, and stores the two residues separately.
 
 \lead{Module-SIS.}
-For radius $\beta$, the Module-SIS event is to produce $e\in\Z^M$ satisfying
+Following the module lattice formulation~\cite{module}, for radius $\beta$, the Module-SIS event is to produce $e\in\Z^M$ satisfying
 \[
  Ae\equiv0,\qquad e\not\equiv0,\qquad \norm e_2\le\beta .
 \]
-We state hardness directly for expected-time adversaries: Module-SIS at radius $\beta$ has $b$ bits in the time-to-success sense if every algorithm of expected running time $T$ outputs a valid $e$, over key generation and its coins, with probability at most $T\cdot 2^{-b}$. In \cref{thm:knowledge}, $\Au(\bu)$ and $\Ac(\bs)$ denote the success probabilities of two explicit Las Vegas reductions $\mathcal B_{\rm uniq}^{\mathcal P^*}$ and $\mathcal B_{\rm cons}^{\mathcal P^*}$ making at most $2(K+1)$ and $K+1$ calls in expectation to a prover $\mathcal P^*$. Expected time is the right convention here because truncation is expensive: cutting off $\mathcal B_{\rm uniq}^{\mathcal P^*}$ at $1/\gamma$ times its mean would place Markov slack $\gamma$ inside a square root, requiring $\gamma\le2^{-288}$ for a $2^{-136}$ budget.
+We state hardness directly for expected-time adversaries: Module-SIS at radius $\beta$ has $b$ bits in the time-to-success sense if every algorithm of expected running time $T$ outputs a valid $e$, over key generation and its coins, with probability at most $T\cdot 2^{-b}$. In \cref{thm:knowledge}, $\Au(\bu)$ and $\Ac(\bs)$ denote the success probabilities of two explicit expected-time reductions that may fail, $\mathcal B_{\rm uniq}^{\mathcal P^*}$ and $\mathcal B_{\rm cons}^{\mathcal P^*}$ making at most $2(K+1)$ and $K+1$ calls in expectation to a prover $\mathcal P^*$. Expected time is the right convention here because truncation is expensive: cutting off $\mathcal B_{\rm uniq}^{\mathcal P^*}$ at $1/\gamma$ times its mean would place Markov slack $\gamma$ inside a square root, so $K\sqrt\gamma\le2^{-136}$ requires $\gamma\le(2^{-136}/K)^2$, or $2^{-288}$ at $K=256$.
 
 \lead{Module-LWE.}
-Hiding (\cref{sec:zk}) uses the decision form. For a uniform blinding matrix $A_{\rm blind}$ over the ring in question and a short secret $r$ drawn from the blinding distribution, Module-LWE with $m_{\rm mlwe}$ secret ring elements states that $A_{\rm blind}r$ is computationally indistinguishable from uniform, with the same $T\cdot2^{-b}$ convention.
+For a systematic pad, sample a public uniform ring matrix $D$ once. For each of $t$ images sample a fresh independent short secret $r_2$ and error $r_1$ from specified distributions. The decision problem distinguishes $(D,(Dr_2+r_1)_{1:t})$ from $(D,(u_i)_{1:t})$ with independent uniform images. A reduction must fix both laws, the dimensions and $t$. A one-image bound costs a factor $t$ by hybridization if the other views can be sampled. \Cref{sec:zk} distinguishes this assumption from an abstract pad map.
 
 \subsection{Positive-cone quadratic systems over the integers}\label{sec:cone}
 
-Following Williams and Xi \cite[Sec.~3.2]{wx}, define $b(z)=z(z-1)$. Consecutive integers have even product, and no integer lies strictly between zero and one. Consequently
+For the integer criterion~\cite{lnp}, define $b(z)=z(z-1)$. Consecutive integers have even product, and no integer lies strictly between zero and one. Consequently
 \begin{equation}\label{eq:defect}
  b(z)\in 2\Z_{\geq0},\qquad b(z)=0\iff z\in\B .
 \end{equation}
@@ -94,13 +94,15 @@ The cube corners are exactly the lattice points closest to the centre, and an in
  \fill[sea] (0,0) circle(1.2pt);
  \draw[sea,dashed] (0,0)--(0,1);
  \fill[rust] (0,1) circle(2.2pt);
- \node[right=2pt,rust] at (.02,.96) {$\tfrac12(1,1,1,3)$};
+ \foreach \i in {-.5,.5}\foreach \j in {-.5,.5}\fill[ink] (\i,\j) circle(1.5pt);
+ \draw[rust] (0,1)--(.48,1.3);
+ \node[right=1pt,rust] at (.48,1.3) {$\tfrac12(1,1,1,3)$};
  \node[below,ink] at (0,-1.08) {$N=4,\;v_2=v_3=1/2$};
 \end{scope}
 \end{tikzpicture}\par
 \par\smallskip\raggedright
 {\small\noindent\textbf{Integer points and a fractional witness.}
-Left, the four corners lie on the radius-$1/\sqrt 2$ circle around $(1/2,1/2)$. Right, on the slice $v_2=v_3=1/2$ in coordinates $(v_1-1/2,v_4-1/2)$, Boolean corners project to the dashed radius-$1/\sqrt 2$ circle, whereas $(0,1)$ represents $(1,1,1,3)/2$ on the outer radius-$1$ slice of the $N=4$ sphere (sum and squared norm both three).\par}
+Left, the four corners lie on the radius-$1/\sqrt 2$ circle around $(1/2,1/2)$. Right, on the slice $v_2=v_3=1/2$ in coordinates $(v_1-1/2,v_4-1/2)$, the corners lie outside the slice. Their four distinct images project to the dashed radius-$1/\sqrt 2$ circle, whereas $(0,1)$ represents $(1,1,1,3)/2$ on the outer radius-$1$ slice of the $N=4$ sphere (sum and squared norm both three).\par}
 \end{minipage}\par\smallskip
 
 \subsection{Statement and relation}
@@ -122,10 +124,18 @@ The second challenge has independent uniform entries in $S\subset\Z$, with $s=|S
 \]
 which bounds each column of an honest $Z$ by the triangle inequality. We write $C_a,Y_a$ for columns of the two prefix messages and $z_j$ for column $j$ of $Z$.
 
-\subsection{Shared-block commitments}\label{sec:blocks}
+\lead{Shared-block commitments.}\label{sec:blocks}
 
-A full-height key for a column of $M$ bits occupies hundreds of megabytes and must be streamed, so a column is split into $B=\lceil M/H_{\rm blk}\rceil$ vertical blocks of height $H_{\rm blk}=65{,}536$, committed and projected under the Kronecker maps
+At eight bytes per CRT pair a full key takes $8\kappa M$ bytes, or 56\,MiB at rank seven and $M=2^{20}$. To reuse the key, split each column into $B=\lceil M/H_{\rm blk}\rceil$ vertical blocks of height $H_{\rm blk}=65{,}536$, committed and projected under the Kronecker maps
 \[
  A=I_B\otimes A_{\rm blk},\qquad J=I_B\otimes J_{\rm blk},
 \]
-with $A_{\rm blk}\in\Rq^{\kappa\times(H_{\rm blk}/d)}$ (256 ring columns at $d=256$) and $J_{\rm blk}\in\binlaw^{R\times H_{\rm blk}}$ with $R=256$. At $\kappa=7$ ($\kappa=8$) the block key occupies $3.50$\,MiB ($4.00$\,MiB) across two 31-bit CRT primes, and the two bit planes of $J_{\rm blk}$ occupy $4.00$\,MiB, so both stay resident in a last-level or GPU cache. An honest binary block has norm at most $\beta_{0,\rm blk}=\sqrt{H_{\rm blk}}=256$ and projection bound $\Bj=\sqrt{1{,}296H_{\rm blk}}=9{,}216$. \Cref{sec:lattice} gives the effect on the lattice parameters.
+with $A_{\rm blk}\in\Rq^{\kappa\times(H_{\rm blk}/d)}$ (256 ring columns at $d=256$) and $J_{\rm blk}\in\binlaw^{R\times H_{\rm blk}}$ with $R=256$. At $\kappa=7$ ($\kappa=8$) the block key occupies $3.50$\,MiB ($4.00$\,MiB) across two 31-bit CRT primes, and the two bit planes of $J_{\rm blk}$ occupy $4.00$\,MiB. Their joint footprint can exceed the device cache.
+
+Pad the last block by zeros and enforce padding through public ports. The shared verifier receives $B\kappa d$ commitment and $BR$ projection coordinates per column. For every block $b$, input column $a$ and response column $j$ it requires
+\begin{align*}
+ \text{(V1)}\quad &\norm{Y_{b,a}}_2\le9{,}216,\\
+ \text{(V3)}\quad &\norm{z_{b,j}}_2\le KB_\alpha\beta_{0,\rm blk},\\
+ \text{(V5)}\quad &J_{\rm blk}Z_b\equiv Y_b\Alpha .
+\end{align*}
+Here $\beta_{0,\rm blk}=\sqrt{H_{\rm blk}}=256$. The image test (V4) likewise uses $A_{\rm blk}Z_b\equiv C_b\Alpha$. The Gram and port equations use the assembled columns. The same $\Alpha$ serves every block.

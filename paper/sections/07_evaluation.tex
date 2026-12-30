@@ -2,39 +2,41 @@
 
 \subsection{Implementations and back ends}\label{sec:impl}
 
-Two provers and a library implement the fold of \cref{sec:fold} and the closure of \cref{sec:closure}. The CUDA prover and the Linux prover each implement two \emph{arms} on one statement and one key: SPLIFF, and a FastBool-style baseline~\cite{fast} that proves Booleanity by an unweighted sumcheck over rows and columns, commits $K$ column evaluations in place of the Gram matrix, and draws the fold challenge after that sumcheck. Their verifiers are standalone CPU programs that read a proof and 32 public bytes per instance and evaluate the public linear forms through the transpose of the gate equations, with no seed, trace, prover state or accelerator.
+The CUDA and Linux provers each run two arms on the same statement and key. SPLIFF uses the Gram test. Our FastBool-style baseline~\cite{fast} omits $G$ and runs an unweighted Booleanity sumcheck on $V(V-1)$ over the row and column bits. Early rounds use Hamming distances. Two padded factors and a mask enter the reduction. At the endpoint the transposed circuit and column equality weights tie the values back to $W$. The short fold follows this reduction. The archived baseline in \cref{sec:fair} instead sends an explicit vector of $K$ evaluations. Neither implementation is a benchmark of the original FastBool software.
+
+Standalone CPU readers take a proof and a public file. They evaluate the public linear forms through the transpose of the gate equations. They require no seed, witness trace, prover state or accelerator. We call this interface \emph{zero replay}. It makes no privacy guarantee.
 
 \lead{Commitments.}
 Both provers commit the witness with the dual-CRT block commitment of \cref{sec:blocks}, of degree 256 and of rank~7 at $K=256$ or rank~8 at $K=1{,}024$, applied block by block as $I_B\otimes A_{\rm blk}$. Four $\Ro$ layers of degree 64 and rank 20 follow, and each of their images holds 1,280 residues.
 
 \lead{Openings.}
-The provers differ in the opening that closes the proof. In the CUDA prover each of thirteen prefixes receives a blinded rank-6 root of 1,728 bytes before the next challenge is drawn, a radix-64 lift ties the three $\F_p$ components of the leaf to the $\Ro$ equations, four folds under rank-5 keys reduce 32 columns to 3, and three rank-27 leaves share one Gaussian response in a variable-length code. Revision~7 of the Linux wire has the same structure with twelve prefix roots, a fold from 32 columns to 2 and two rank-20 leaves, and bounds the proof below 131,072 bytes. The RX~6750~XT record carries revision~\factRxRevision, the Radeon~890M record revision~\factIgpuRevision{} and the Zen~5 CPU record revision~\factCpuRevision. The repository has no 135-bit post-quantum certificate for the composition. Its checks leave extraction across folds, hidden digit ranges, witness bitness and hiding open.
+Each of thirteen CUDA prefixes receives a blinded rank-6 root of 1,728 bytes with 23 blinding rings before its next challenge. A radix-64 lift ties three $\F_p$ components to the $\Ro$ equations. Rank-5 column keys reduce the width through \factRtxWidths. Three rank-27 leaves share a Gaussian response. Linux uses twelve prefix roots. Revision~7 reduces $32,12,6,4,2$ to two rank-20 leaves. Revision~8 uses the schedule in \cref{sec:cascade}. \Cref{tab:backends} identifies the revision of each record. The parameter checks do not certify extraction, hiding or 135-bit post-quantum security for these compositions.
 
 \lead{The library.}
-A single-source C++ library holds one prover and one verifier: shared-block commitments of rank~7 at $K=256$ and rank~8 at $K=1{,}024$, and an $\Ro$ cascade of six balanced base-85 digits with hop ranks $22,20,19,18,18,18$ and six terminal columns under a rank-20 key. It consumes the Lean-emitted descriptors of \cref{sec:lean}, runs on Metal~4 or on the CPU with byte-identical proofs under a fixed seed, and is the engine behind most of the applications of \cref{sec:apps}.
+The single-source C++ library uses shared-block commitments of rank~7 at $K=256$ and rank~8 at $K=1{,}024$, and an $\Ro$ cascade of six balanced base-85 digits with hop ranks $22,20,19,18,18,18$ and six terminal columns under a rank-20 key. For the circuit fixtures it consumes the Lean-emitted descriptors of \cref{sec:lean}, runs on Metal~4 or on the CPU with byte-identical proofs under a fixed seed, and is the engine behind most of the applications of \cref{sec:apps}.
 
 \begin{table*}[t]
-\caption{Back ends and the records behind this section. Byte ranges span every timed proof of both arms.}\label{tab:backends}
+\caption{Back ends. Lengths span timed proofs of both arms. The sample counts give timed proofs and standalone CPU checks per arm and configuration. The four current records use native circuits and experimental openings outside the kernel replay.}\label{tab:backends}
 \smalltable
-\begin{tabularx}{\textwidth}{@{}lYl@{}}
+\begin{tabularx}{\textwidth}{@{}llYrrl@{}}
 \toprule
-Device & Interface and opening & Record\\\midrule
-NVIDIA RTX~3080 & CUDA 13.1, joint $\Ro$ opening, \factRtxBytesLo{} to \factRtxBytesHi{} bytes & \factRtxTrials{} warm proofs per arm (\cref{tab:cuda})\\
-AMD RX~6750~XT & Vulkan 1.3, Core i9-12900 host; revision~\factRxRevision, \factRxBytesLo{} to \factRxBytesHi{} bytes & \factRxTrials{} proofs per arm (\cref{tab:vulkan})\\
-AMD Radeon~890M & Vulkan 1.4, Zen~5 host; revision~\factIgpuRevision, \factIgpuBytesLo{} to \factIgpuBytesHi{} bytes & \factIgpuTrials{} proofs per arm (\cref{tab:vulkan})\\
-AMD Zen~5 & AVX-512 with no GPU; revision~\factCpuRevision, \factCpuBytesLo{} to \factCpuBytesHi{} bytes & \factCpuTrials{} proofs per arm (\cref{tab:cpu})\\
-Apple M2~Max & Metal~4; library, and an archived paired harness & 4 warm trials, archived (\cref{tab:metal})\\
+Device & Interface & Host and format & Proof bytes & Prove / check & Results\\\midrule
+RTX~3080 & CUDA 13.1 & i7-10700KF, joint & \factRtxBytesLo--\factRtxBytesHi & \factRtxTrials{} / \factRtxVerifyN & \cref{tab:cuda}\\
+RX~6750~XT & Vulkan 1.3 & i9-12900, v\factRxRevision & \factRxBytesLo--\factRxBytesHi & \factRxTrials{} / \factRxVerifyN & \cref{tab:vulkan}\\
+Radeon~890M & Vulkan 1.4 & Zen~5, v\factIgpuRevision & \factIgpuBytesLo--\factIgpuBytesHi & \factIgpuTrials{} / \factIgpuVerifyN & \cref{tab:vulkan}\\
+Zen~5 & AVX-512 & CPU only, v\factCpuRevision & \factCpuBytesLo--\factCpuBytesHi & \factCpuTrials{} / \factCpuVerifyN & \cref{tab:cpu}\\
+M2~Max & Metal~4 & Archived pair & See retained sizes & 4 / 4 & \cref{tab:metal}\\
 \bottomrule
 \end{tabularx}
 \end{table*}
 
 \lead{Kernels.}
-The devices share the stage-one arithmetic and differ in the instructions that carry it. On Ampere the prover uses binary tensor instructions for the Gram matrix and projection of the bit-sliced trace. It uses INT8 Tensor Cores for the dual-prime commitment and the largest rank-20 product. The main workspace occupies up to \factRtxDevice{} bytes. Explicit device allocations peak at \factRtxPeak{} bytes, excluding the CUDA context and driver. Under Vulkan the passes are compute shaders with 32-lane waves, packed four-byte integer dot products for the binary fold and 18-bit partial products for $\Ro$. On Zen~5 the prover uses AVX-512 IFMA for partial products, VNNI for the short folds and GFNI for the projection transposes. The final $\Ro$ opening of the Linux prover runs on the host under both back ends.
+The four device records use fixed circuit layouts. Their timers include mask generation and rejection retries. The reports do not certify constant-time execution or record a per-trial skip policy. We draw no timing-privacy conclusion. On Ampere the prover uses binary tensor instructions for the Gram matrix and projection of the bit-sliced trace. It uses INT8 Tensor Cores for the dual-prime commitment and the largest rank-20 product. The main workspace occupies up to \factRtxDevice{} bytes. Explicit device allocations peak at \factRtxPeak{} bytes, excluding the CUDA context and driver. Under Vulkan the passes are compute shaders with 32-lane waves, packed four-byte integer dot products for the binary fold and 18-bit partial products for $\Ro$. On Zen~5 the prover uses AVX-512 IFMA for partial products, VNNI for the short folds and GFNI for the projection transposes. The final $\Ro$ opening of the Linux prover runs on the host under both back ends.
 
 \subsection{End-to-end succinct zero-replay proofs}\label{sec:outer}
 
 \begin{table*}[t]
-\caption{Zero-replay proofs on an NVIDIA RTX~3080 under CUDA (SPLIFF / FastBool-style baseline). Medians in ms over \factRtxTrials{} warm proofs per arm with fresh coins, and over \factRtxVerifyN{} standalone CPU verifications per configuration. Proof bytes are the median file length. SIMON-128 includes a per-instance key schedule.}\label{tab:cuda}
+\caption{Zero-replay proofs on an NVIDIA RTX~3080 under CUDA. Entries pair SPLIFF with our FastBool-style baseline. Times in ms and proof bytes are warm medians. \ifnum\factRtxVerifyN=0 Linux readers accepted the files. Dashes indicate that host contention prevented a timed verification sweep.\else CPU verification includes both file reads.\fi SIMON-128 includes a fresh key schedule per instance.}\label{tab:cuda}
 \centering\fontsize{8.2}{10.2}\selectfont\setlength{\tabcolsep}{2.4pt}
 \begin{tabular*}{\textwidth}{@{\extracolsep{\fill}}lrrrrrr@{}}
 \toprule
@@ -45,7 +47,7 @@ Batch & $K$ & Proof bytes & Prove wall & Bridge + outer, GPU & Bridge + outer, w
 \end{table*}
 
 \begin{table*}[t]
-\caption{Zero-replay proofs of the Linux prover under Vulkan (SPLIFF / baseline): an RX~6750~XT beside a Core i9-12900, with the wire at revision~\factRxRevision, and an integrated Radeon~890M beside a Zen~5 host, at revision~\factIgpuRevision. Medians in ms over \factRxTrials{} and \factIgpuTrials{} proofs per arm with fresh coins, and over \factRxVerifyN{} and \factIgpuVerifyN{} standalone CPU verifications per configuration, with eight threads on the i9 and twelve on Zen~5.}\label{tab:vulkan}
+\caption{Linux prover under Vulkan, SPLIFF / baseline. Times in ms are warm medians. Sizes give retained file lengths. The RX~6750~XT uses eight host threads on a Core i9-12900 and the integrated Radeon~890M uses twelve on Zen~5. \Cref{tab:ranges} gives both bridge and outer totals.}\label{tab:vulkan}
 \centering\fontsize{7.8}{9.8}\selectfont\setlength{\tabcolsep}{2.2pt}
 \begin{tabular*}{\textwidth}{@{\extracolsep{\fill}}lrrrrrrrr@{}}
 \toprule
@@ -57,29 +59,37 @@ Batch & $K$ & Proof bytes & Prove wall & Bridge + outer & CPU verify & Proof byt
 \end{tabular*}
 \end{table*}
 
-The statement is one of four batches: 16,384 or 65,536 SHA-256 hashes of private 32-byte messages, 65,536 BLAKE3 hashes of private 64-byte blocks, or 65,536 SIMON-128 encryptions under private keys. The provers build these circuits themselves, with 27,136 stored bits per SHA-256 record, 18,688 per BLAKE3 record and 17,408 per SIMON-128 record including its key schedule; they are not the kernel-checked descriptors of \cref{sec:lean}, which fix public inputs. Each batch is proved at $K=256$ ($\tau=18$) and at $K=1{,}024$ ($\tau=19$), which gives eight workload and arity pairs per record. A proof reveals 32 bytes per instance, and its verifier replays nothing. Each pair uses one fresh batch. After a warm-up in each arm, the prover draws fresh coins for every trial and alternates which arm runs first. Wall time ends when the proof file is closed and excludes key generation, circuit setup and verification.
+Each batch contains 16,384 or 65,536 SHA-256 hashes of private 32-byte messages, 65,536 BLAKE3 hashes of private 64-byte blocks, or 65,536 SIMON-128 encryptions under private keys. The public 32 bytes per instance are a digest or a 16-byte plaintext and ciphertext pair. Native layouts store 27,136, 18,688 and 17,408 bits per instance, respectively. Relative to the fixed-input descriptors of \cref{sec:lean}, SHA-256 omits 512 bits of constants and padding, BLAKE3 omits the 256-bit IV and SIMON adds a per-instance key schedule.
+
+We test $K=256$ ($\tau=18$) and $K=1{,}024$ ($\tau=19$). Each pair shares a fresh batch. After one warm-up per arm, trials use fresh coins and alternate which arm runs first. Wall time ends at proof file close. It excludes key generation, input preparation, circuit setup and verification.
 
 \lead{Proving time.}
-SPLIFF has the lower median proving time in all eight pairs of every record, \factComparisons{} of \factComparisons{} comparisons (\cref{tab:cuda,tab:vulkan,tab:cpu}). On the RTX~3080 the median ranges from \factRtxWallLo{} to \factRtxWallHi\,ms, which is \factRtxLowerLo{} to \factRtxLowerHi\% below the baseline; its fastest SHA-256 case, the 65,536-instance batch at arity \factBestK, takes \factBestMs\,ms, or \factBestRate{} compressions per second at the median. On the RX~6750~XT the median ranges from \factRxWallLo{} to \factRxWallHi\,ms and the margin is \factRxLowerLo{} to \factRxLowerHi\%. On the Radeon~890M the median ranges from \factIgpuWallLo{} to \factIgpuWallHi\,ms and the margin is \factIgpuLowerLo{} to \factIgpuLowerHi\%, and on the Zen~5 CPU alone \factCpuWallLo{} to \factCpuWallHi\,ms and \factCpuLowerLo{} to \factCpuLowerHi\%. The records differ in device, in revision and in host load, so the comparison that each supports is between its two arms.
+Counting the lower median once per pair gives SPLIFF \factWins{} wins, \factTies{} ties and \factLosses{} losses (\cref{tab:cuda,tab:vulkan,tab:cpu}). The percentage saving, $100(1-t_{\rm SPLIFF}/t_{\rm base})$, ranges from \factMarginLo\% to \factMarginHi\%. Observed ranges overlap in \factOverlap{} pairs (\cref{tab:ranges}). The workloads share hardware and code, and the summaries do not preserve trial pairing. The count describes these records. A sign test treating configurations as independent trials would overstate the evidence.
+
+On the RTX~3080 the SPLIFF median spans \factRtxWallLo{} to \factRtxWallHi\,ms, \factRtxLowerLo{} to \factRtxLowerHi\% relative to baseline. The fastest SHA-256 rate comes from \factBestBatch{} instances at arity \factBestK. The median is \factBestMs\,ms or \factBestRate{} compressions per second. The median \factBestBytes-byte proof accompanies a \factBestPublic-byte public file.
+
+On the RX~6750~XT the median spans \factRxWallLo{} to \factRxWallHi\,ms with a saving of \factRxLowerLo{} to \factRxLowerHi\%. On the Radeon~890M it spans \factIgpuWallLo{} to \factIgpuWallHi\,ms with a saving of \factIgpuLowerLo{} to \factIgpuLowerHi\%. Zen~5 alone takes \factCpuWallLo{} to \factCpuWallHi\,ms, a saving of \factCpuLowerLo{} to \factCpuLowerHi\%. Device, format and host load differ. Only the two arms within a pair share the experimental conditions.
 
 \lead{Proof size.}
 The CUDA proofs stay under \factKiB\,KiB, and the Linux proofs have the sizes of their revisions in \cref{tab:backends}. The paired lengths in \cref{tab:cuda,tab:vulkan,tab:cpu} are medians for CUDA and retained file lengths for Linux. They differ by at most \factByteGap{} bytes within a pair and by at most \factByteSpread\% across the sixteen configurations of one record.
 
 \lead{Verification.}
-Median standalone verification takes \factRtxVerifyLo{} to \factRtxVerifyHi\,ms for the CUDA proofs, \factRxVerifyLo{} to \factRxVerifyHi\,ms on the RX~6750~XT record, \factIgpuVerifyLo{} to \factIgpuVerifyHi\,ms on the Radeon~890M record and \factCpuVerifyLo{} to \factCpuVerifyHi\,ms on the Zen~5 CPU record, across both arms. The median is under 10\,ms in \factVerifyUnder{} of the \factVerifyCases{} configurations, and the slowest single check took \factVerifyMax\,ms. The timer covers reading both files and all checks through the terminal challenge, in a fresh process for each check.
+Median standalone verification takes \ifnum\factRtxVerifyN>0 \factRtxVerifyLo{} to \factRtxVerifyHi\,ms for the CUDA proofs, \fi\factRxVerifyLo{} to \factRxVerifyHi\,ms on the RX~6750~XT record, \factIgpuVerifyLo{} to \factIgpuVerifyHi\,ms on the Radeon~890M record and \factCpuVerifyLo{} to \factCpuVerifyHi\,ms on the Zen~5 CPU record, across both arms. Across \factVerifyCases{} timed configurations the slowest individual check took \factVerifyMax\,ms. Each timer covers reading both files through the terminal challenge in a fresh process. Repeated reads can benefit from file caching.
 
 \lead{Stage attribution.}
-The two arms share the trace, the block commitment and the projection, and differ in three stages (\cref{tab:stagesrtx,tab:stagesrx}). At $K=1{,}024$ SPLIFF spends more on the Gram matrix, which has $K^2$ entries, on every 65,536-instance batch, and less in the leaf, which sums over rows only. In the bridge and outer stages, which contain the first outer hop, the baseline takes longer in every pair of every record: by factors of \factRtxHopLo{} to \factRtxHopHi{} on the RTX~3080, \factRxHopLo{} to \factRxHopHi{} on the RX~6750~XT, \factIgpuHopLo{} to \factIgpuHopHi{} on the Radeon~890M and \factCpuHopLo{} to \factCpuHopHi{} on the Zen~5 CPU. The baseline's opening binds the full row-and-column equality product on $W$, with one $\F_{p^3}$ weight of three 61-bit coordinates for each of the $K$ columns, whereas SPLIFF opens $Z=W\Alpha$, which has $18$ or $19$ columns whose weights are signed bytes. The factor is larger at $K=1{,}024$ than at $K=256$ in \factHopWider{} of the \factHopCases{} combinations of workload and record.
+Trace construction, commitment and projection are common to both arms. \Cref{tab:stagesrtx,tab:stagesrx} separate these stages from the Gram matrix, fold and leaf. Increasing $K$ raises the number of Gram entries quadratically but shortens SPLIFF's row-only sumcheck. The baseline opens a row-and-column equality product with $K$ weights in $\F_{p^3}$, each represented by three 61-bit coordinates. SPLIFF uses $Z=W\Alpha$ with 18 or 19 columns and signed-byte weights.
+
+For bridge and outer combined, baseline time divided by SPLIFF time ranges from \factRtxHopLo{} to \factRtxHopHi{} on the RTX~3080, \factRxHopLo{} to \factRxHopHi{} on the RX~6750~XT, \factIgpuHopLo{} to \factIgpuHopHi{} on the Radeon~890M and \factCpuHopLo{} to \factCpuHopHi{} on Zen~5. The ratio increases with arity in \factHopWider{} of \factHopCases{} workload and device combinations. These aggregates include several kernels and retries. They cannot isolate the cost of the first outer hop.
 
 \lead{Rejection tests.}
-The repository's mutation suite applies single-bit, multiple-bit, framing and public-file changes to retained proofs of both arms at both arities. The Linux readers rejected all \factMutations{} sampled mutations of \factMutatedProofs{} retained proofs. Independent macOS readers accepted the \factRtxTimed{} timed CUDA proofs and the deterministic warm-ups. They rejected all \factRtxMutations{} mutations of those \factRtxChecked{} files.
+The repository's mutation suite applies single-bit, multiple-bit, framing and public-file changes to retained proofs of both arms at both arities. The Linux readers rejected all \factMutations{} sampled mutations of \factMutatedProofs{} retained proofs. Independent \factRtxReader{} readers accepted the \factRtxTimed{} timed CUDA proofs and the deterministic warm-ups. They rejected all \factRtxMutations{} mutations of those \factRtxChecked{} files.
 
 \subsection{Front-end crossover and arity scaling}\label{sec:fair}
 
 Raw receipts separate the cost of the front end from the cost of the opening. A raw receipt transmits $Z$ in the clear under the strict rank-seven dense-$\binlaw$ profile of \cref{thm:knowledge}; it is neither succinct nor private, and its verifier works harder than a native evaluator. The measurements were recorded on an Apple M2~Max (12 CPU cores, 38 GPU cores) with an earlier Metal harness that the single-source library has since replaced, and every byte count below is reproduced by the wire formula.
 
 \begin{table*}[t]
-\caption{Raw-receipt front ends on an M2~Max at rank seven with dense $\binlaw$ and $K=256$. Arm~A is an equality-weighted cubic zerocheck, BW its packed variant, B the FastBool-style baseline and C is SPLIFF; B and C run their large field reductions on Metal. Median [range] in ms over five warm proofs; cold is setup plus first proof. Ratio divides receipt bytes by packed witness bytes. All receipts disclose $Z$.}\label{tab:fair}
+\caption{Raw-receipt front ends on an M2~Max at rank seven with dense $\binlaw$ and $K=256$. Each epoch covers 16,384 SHA-256 or 65,536 SIMON instances. Arm~A is an equality-weighted cubic zerocheck, BW its packed variant, B the FastBool-style baseline and C is SPLIFF; B and C run their large field reductions on Metal. Median [range] in ms over five warm proofs. Cold is setup plus first proof. Ratio divides receipt bytes by packed witness bytes. All receipts disclose $Z$.}\label{tab:fair}
 \centering\smalltable
 \begin{tabular*}{\textwidth}{@{\extracolsep{\fill}}lrlrrrrr@{}}
 \toprule
@@ -94,11 +104,14 @@ Work & Epochs & Arm & Cold & Prove & CPU verify & Receipt bytes & Ratio\\\midrul
 \newcommand{\stagebar}[9]{%
  \node[anchor=east,font=\footnotesize\sffamily,ink] at (-.2,#1) {#2 {\scriptsize(#3)}};
  \def\startx{0}
- \foreach \len/\shade in {#5/ink,#6/sea,#7/gold,#8/rust,#9/ink!50}{
+ \foreach \len/\shade/\fg in {#5/ink/white,#6/sea/white,#7/gold/black,#8/rust/white,#9/ink!50/black}{
   \pgfmathsetmacro{\endx}{\startx+\len}
   \fill[\shade] (\startx,#1-.28) rectangle (\endx,#1+.28);
   \ifdim\len pt>3.9pt
-   \node[font=\fontsize{6.2}{7.5}\selectfont\sffamily,text=white] at ({(\startx+\endx)/2},#1) {\len};
+   \node[font=\fontsize{6.2}{7.5}\selectfont\sffamily,text=\fg] at ({(\startx+\endx)/2},#1) {\len};
+  \else
+   \draw[ink,thin] ({(\startx+\endx)/2},#1+.14) -- (\endx+1.5,#1+.4)
+    node[right,inner sep=1pt,font=\fontsize{6.2}{7.5}\selectfont\sffamily] {\len};
   \fi
   \xdef\startx{\endx}
  }
@@ -106,7 +119,7 @@ Work & Epochs & Arm & Cold & Prove & CPU verify & Receipt bytes & Ratio\\\midrul
 \begin{minipage}[t]{.58\textwidth}
 \centering
 \newcommand{\compbar}[4]{}
-\begin{tikzpicture}[x=.114cm,y=.66cm]
+\begin{tikzpicture}[x=.109cm,y=.76cm]
  \foreach \x in {0,15,30,45,60}{
    \draw[ink!15] (\x,-.48)--(\x,3.48);
    \node[below,ink,font=\scriptsize] at (\x,-.48) {\x};}
@@ -127,10 +140,10 @@ Work & Epochs & Arm & Cold & Prove & CPU verify & Receipt bytes & Ratio\\\midrul
  \pgfmathsetmacro{\bx}{#1*1.92}
  \fill[ink] (\bx,0) rectangle (\bx+.55,#3);
  \fill[sea] (\bx+.63,0) rectangle (\bx+1.18,#4);
- \node[above=1pt,font=\fontsize{6.4}{7.5}\selectfont\sffamily,ink] at (\bx+.275,#3) {#3};
- \node[above=1pt,font=\fontsize{6.4}{7.5}\selectfont\sffamily,sea] at (\bx+.905,#4) {#4};
+ \node[above=1pt,fill=white,inner sep=.75pt,font=\fontsize{6.4}{7.5}\selectfont\sffamily,text=ink] at (\bx+.275,#3) {#3};
+ \node[above=1pt,fill=white,inner sep=.75pt,font=\fontsize{6.4}{7.5}\selectfont\sffamily,text=sea] at (\bx+.905,#4) {#4};
  \node[below=3pt,font=\footnotesize\sffamily,ink] at (\bx+.59,0) {$K{=}#2$};}
-\begin{tikzpicture}[x=.90cm,y=.84cm]
+\begin{tikzpicture}[x=.90cm,y=1.05cm]
  \foreach \y in {0,1,2,3,4}{
    \draw[ink!15] (-.25,\y)--(5.28,\y);
    \node[left,ink,font=\scriptsize] at (-.25,\y) {\y$\times$};}
@@ -138,14 +151,14 @@ Work & Epochs & Arm & Cold & Prove & CPU verify & Receipt bytes & Ratio\\\midrul
  \dataset{bars}
 \end{tikzpicture}\par\vspace{2pt}
 {\scriptsize\sffamily
- \textcolor{ink}{$\blacksquare$} SHA 64K ($R/W$) \quad
- \textcolor{sea}{$\blacksquare$} SIMON 64K ($R/W$)}
+ \textcolor{ink}{$\blacksquare$} SHA 64K \quad
+ \textcolor{sea}{$\blacksquare$} SIMON 64K}
 \end{minipage}
-\caption{Raw-receipt front ends on an M2~Max. Left: post-prefix stage medians in ms at $K=256$; parenthesized labels give the shared prefix (trace, commitment and projection) and right labels the end-to-end warm prove medians. Right: raw-receipt to packed-witness byte ratio across arity on 65,536 instances at rank seven.}\label{fig:stages}
+\caption{M2~Max raw receipts. The left panel gives post-prefix times in legend order at $K=256$ in ms. Parentheses give the shared prefix time (trace, commitment and projection). Right labels give wall times. Separate medians need not sum. Right bars show receipt bytes divided by packed witness bytes for SHA (left) and SIMON (right), 65,536 instances at rank seven. The dashed line marks equal sizes.}\label{fig:stages}
 \end{figure*}
 
 \begin{table*}[t]
-\caption{Arity sweep of the SPLIFF raw-receipt front end on an M2~Max at rank seven across 65,536 instances (packed witness 226,492,416 bytes for SHA-256, 71,303,168 bytes for SIMON). Widths $\tau$ for $K=64,256,1{,}024$ are $17,18,19$. Times in ms as in \cref{tab:fair}; Serial/s gives accepted thousands of instances per second with CPU verification charged.}\label{tab:sweep}
+\caption{Arity sweep of the SPLIFF raw-receipt front end on an M2~Max at rank seven across 65,536 instances (packed witness 226,492,416 bytes for SHA-256, 71,303,168 bytes for SIMON). Widths $\tau$ for $K=64,256,1{,}024$ are $17,18,19$. Times in ms from a separate sweep. Serial/s gives accepted thousands of instances per second with CPU verification charged.}\label{tab:sweep}
 \centering\fontsize{8}{10}\selectfont\setlength{\tabcolsep}{2.3pt}
 \begin{tabular*}{\textwidth}{@{\extracolsep{\fill}}lrrrrrrrrr@{}}
 \toprule
@@ -156,17 +169,17 @@ Work & $K$ & Cold & Gram & GPU leaf & Prove & CPU verify & Receipt bytes & Ratio
 \end{table*}
 
 \lead{At $K=256$ the baseline's front end is faster.}
-In \cref{tab:fair} all four arms share identical commitment and projection digests. SPLIFF's leaf runs on Metal in 8.29\,ms on SHA-256 (11.4\,ms on SIMON), yet the baseline has the lower one-shot medians on both workloads: 128 versus 142\,ms on SHA-256 and 161 versus 180\,ms on SIMON. \Cref{fig:stages} (left) locates the difference. SPLIFF's population-count Gram is the faster early stage (4.11 and 5.02\,ms against 7.71 and 9.03\,ms of Hamming rounds), but it then loses 16 to 23\,ms across folding, ties and encoding: integer folding takes 7.15 against 4.00\,ms on SHA-256, the reverse-DAG ties 15.7 against 8.26\,ms, and binding plus encoding 7.81 against 2.16\,ms, because a raw receipt must write out all of $Z$. The baseline sends a terminal vector of $K=256$ evaluations (6,144 bytes); SPLIFF replaces that vector and eight round messages by the $256\times256$ Gram matrix and a terminal pair, $262{,}144+48-6{,}144-8\cdot72=255{,}472$ more bytes, and saves seven sequential challenge rounds. With 4 and 16 epochs settled by one shared sumcheck, SPLIFF takes $1.12$ and $1.07$ times the baseline's proving time on SHA-256 and $1.13$ and $1.16$ times on SIMON.
+In \cref{tab:fair} all four arms share identical commitment and projection digests. SPLIFF's leaf runs on Metal in 8.29\,ms on SHA-256 (11.4\,ms on SIMON), yet the baseline has the lower one-shot medians on both workloads: 128 versus 142\,ms on SHA-256 and 161 versus 180\,ms on SIMON. \Cref{fig:stages} (left) locates the difference. SPLIFF's population-count Gram is the faster early stage (4.11 and 5.02\,ms against 7.71 and 9.03\,ms of Hamming rounds), but it then loses 16 to 23\,ms across folding, ties and encoding: integer folding takes 7.15 against 4.00\,ms on SHA-256, the reverse-DAG ties 15.7 against 8.26\,ms, and binding plus encoding 7.81 against 2.16\,ms, with both B and C writing $Z$ in full. The baseline sends a terminal vector of $K=256$ evaluations (6,144 bytes); SPLIFF replaces that vector and eight round messages by the $256\times256$ Gram matrix and a terminal pair, $262{,}144+48-6{,}144-8\cdot72=255{,}472$ more bytes. For $e$ epochs the archived harness charges B for $e$ complete receipts. For example, four SHA epochs cost $4\cdot67{,}641{,}384=270{,}565{,}536$ bytes. C repeats the arrays but shares one sumcheck on the enlarged domain, adding $\log_2 e$ rounds to the single-epoch transcript. This is an implementation choice. The comparison does not rule out batching B's rounds. With 4 and 16 epochs, SPLIFF takes $1.12$ and $1.07$ times the baseline's proving time on SHA-256 and $1.13$ and $1.16$ times on SIMON.
 
 \lead{Compression appears at high arity.}
 For $M=N$ and $R=256$ a single-stage raw receipt occupies
 \[
  M\tau b_{\rm enc}/8+4K(512\kappa+256+K)+72m+48
 \]
-bytes. At $K=1{,}024$, packing 19 columns into $b_{\rm enc}=18$ signed bits shrinks $Z$ to 75,644,928 bytes on SHA-256 and 23,814,144 bytes on SIMON, a $1{,}024/342\approx2.99\times$ response compression. With commitments, projections, the $1{,}024^2$ Gram table and leaf messages at $\kappa=7$, full receipts are 42.2\% of the SHA-256 witness ($2.37\times$) and 61.3\% of SIMON's ($1.63\times$; \cref{tab:sweep,fig:stages}). Full-column $\kappa=7$ misses \eqref{eq:req} at $K=1{,}024$ by 20 classical bits on SHA-256 and 3 on SIMON (\cref{tab:strict}); one more module row (2,097,152 bytes) gives 97,666,584 bytes on SHA-256 (43.1\%, $2.32\times$) and 45,835,728 on SIMON (64.3\%, $1.56\times$) with $+32$ and $+52$ bits of margin, and shared blocks clear the threshold at $\kappa=7$ with no added bytes. Raising $K$ from 256 to 1,024 raises SHA-256 Gram time from 21.1 to 67.3\,ms while the shorter leaf falls from 30.7 to 14.9\,ms; total proving time falls from 660 to 594\,ms and CPU verification nearly threefold, from 968 to 339\,ms.
+bytes. The terms count signed $Z$, the two-residue commitment $C$, signed $Y$ and the full 32-bit Gram array, then three 24-byte extension elements per round and two at the endpoint. Here $m=\log_2 M$. At $K=1{,}024$, packing 19 columns into $b_{\rm enc}=18$ signed bits shrinks $Z$ to 75,644,928 bytes on SHA-256 and 23,814,144 bytes on SIMON, a $1{,}024/342\approx2.99\times$ response compression. With commitments, projections, the $1{,}024^2$ Gram table and leaf messages at $\kappa=7$, full receipts are 42.2\% of the SHA-256 witness ($2.37\times$) and 61.3\% of SIMON's ($1.63\times$; \cref{tab:sweep,fig:stages}). The rank-seven full-column rows at this arity fall short of the stated target in \cref{tab:strict}. One more module row (2,097,152 bytes) gives 97,666,584 bytes on SHA-256 (43.1\%, $2.32\times$) and 45,835,728 on SIMON (64.3\%, $1.56\times$). Blocking changes the receipt. For SHA-256, 27 block images in place of one add 408,944,640 bytes at rank seven, giving 504,514,072 bytes before any additional framing. Raising $K$ from 256 to 1,024 raises SHA-256 Gram time from 21.1 to 67.3\,ms while the shorter leaf falls from 30.7 to 14.9\,ms; total proving time falls from 660 to 594\,ms and CPU verification nearly threefold, from 968 to 339\,ms.
 
 \lead{Front end and opening together.}
-At $K=256$ a front end that exposes $G$ is slower than one that keeps Hamming statistics local. Gram folding yields a response of $\tau$ short integer columns. A raw receipt transmits that response in full, and a succinct opening takes the same $\tau$ columns as its input: with the opening included, SPLIFF has the lower median in every pair of \cref{sec:outer}.
+The raw and compact records answer different questions. B wins the archived $K=256$ front-end comparison. The compact records measure an entire proof with different circuits, hardware and openings. They do not supply an ablation that changes only the opening.
 
 \subsection{Streaming the witness}\label{sec:stream}
 
@@ -178,4 +191,4 @@ Two separate checks isolate the memory cost of reading and folding. The trace co
 
 \subsection{Apple Metal}\label{sec:metal}
 
-An archived record of a paired Metal implementation at earlier, smaller parameters (\cref{tab:metal}) shows the same ordering on an M2~Max as the other devices: SPLIFF proved all six configurations faster, by factors of \factMetalSpeedLo{} to \factMetalSpeedHi, at \factMetalBytesLo{} to \factMetalBytesHi{} bytes. That harness has been retired. On the current library a batch of 16,384 SHA-256 compressions at $K=256$ proves on Metal and on the CPU to byte-identical proofs of 124,596 bytes under a fixed seed, and the standalone verifier accepts them. In a separate run of the paired driver, with fresh masking randomness on which the encoded response length depends, the baseline's proof of that statement is 125,657 bytes against 124,574 for SPLIFF, and the verifier rejects 234 of 234 bit and frame flips of each. Both are single runs on a machine with a load average above 200. Neither smoke test records a timing.
+An archived record of a paired Metal implementation at earlier, smaller parameters (\cref{tab:metal}) covers six configurations on an M2~Max. SPLIFF proved all six faster, by factors of \factMetalSpeedLo{} to \factMetalSpeedHi, with SPLIFF files of \factMetalBytesLo{} to \factMetalBytesHi{} bytes. The retained SIMON baseline at $K=1{,}024$ is smaller at 101,200 bytes. That harness has been retired. On the current library a batch of 16,384 SHA-256 compressions at $K=256$ proves on Metal and on the CPU to byte-identical proofs of 124,596 bytes under a fixed seed, and the standalone verifier accepts them. In a separate run of the paired driver, with fresh masking randomness on which the encoded response length depends, the baseline's proof of that statement is 125,657 bytes against 124,574 for SPLIFF, and the verifier rejects 234 of 234 bit and frame flips of each. These untimed checks ran once each at load average above 200.

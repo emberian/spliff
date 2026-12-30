@@ -6,7 +6,7 @@
 \usepackage{amsmath,amssymb,amsthm,mathtools}
 \usepackage{booktabs,tabularx,multirow,graphicx,xcolor}
 \usepackage{float,enumitem,caption,fancyhdr,titlesec}
-\usepackage{cite,xurl,tikz}
+\usepackage{cite,xurl,tikz,balance}
 \usetikzlibrary{arrows.meta,positioning}
 \definecolor{ink}{HTML}{143650}
 \definecolor{sea}{HTML}{00635F}
@@ -21,7 +21,6 @@
   justification=raggedright,singlelinecheck=false,skip=5pt}
 \captionsetup[table]{position=top}
 \raggedbottom
-\linespread{1.023}
 \pagestyle{fancy}\fancyhf{}
 \fancyhead[L]{\footnotesize\sffamily\color{ink}SPLIFF}
 \fancyhead[R]{\footnotesize\sffamily\color{ink}Short-integer positive-cone lattice folding}
@@ -47,10 +46,10 @@
 \newcommand{\eps}{\varepsilon}\newcommand{\bc}{B_{\mathrm{col}}}
 \newcommand{\bu}{\beta_{\mathrm{uniq}}}\newcommand{\bs}{\beta_{\mathrm{cons}}}
 \newcommand{\dm}{\Delta_{\max}}
-\newcommand{\code}[1]{{\small\nolinkurl{#1}}}
-\newcommand{\redproof}[1]{\nolinkurl{#1}}
-\newcommand{\gadgetproof}[1]{\nolinkurl{#1}}
+\newcommand{\code}[1]{{\def\UrlBreaks{\do\_\do\.}\def\UrlBigBreaks{}\nolinkurl{#1}}}
 \newcommand{\module}[1]{\textsf{#1}}
+\newcommand{\decl}[5]{\href{https://github.com/emberian/spliff/blob/05ab8b2/lean/#1/#2.lean\#L#5}{\module{#2}}&\code{#3.#4}}
+\newcommand{\pmdecl}[2]{\href{https://github.com/emberian/spliff/blob/a84755e/lean/Spliff/SingleRingZeroBridge.lean\#L#2}{\module{SingleRingZeroBridge}}&\code{#1}}
 \newcommand{\src}[1]{\par\smallskip{\footnotesize\raggedright\textsf{\color{sea}Note}\enspace #1\par}}
 \newcommand{\lead}[1]{\par\smallskip\noindent\textbf{#1}\enspace}
 \newcommand{\headrow}{\color{ink}\bfseries}
@@ -67,7 +66,7 @@
 \newcommand{\Au}{\mathrm{Adv}_{\mathrm{uniq}}}
 \newcommand{\Ac}{\mathrm{Adv}_{\mathrm{cons}}}
 \newcommand{\eG}{\varepsilon_G}
-\newcommand{\E}{\mathbb E}
+\newcommand{\E}{\mathbb K}
 \newcommand{\bits}{\mathcal B}
 \newcommand{\binlaw}{\mathrm{Bin}_1}
 \newcommand{\smalltable}{\fontsize{8.5}{10.6}\selectfont\setlength{\tabcolsep}{3pt}}
@@ -92,11 +91,11 @@
 \vspace{1pt}
 {\small 29 December 2026 \quad$\cdot$\quad \emph{IACR AI Policy: Predominantly AI-generated work}\par}
 \vspace{1pt}
-{\small \href{https://doi.org/10.5281/zenodo.25770423}{\texttt{doi:10.5281/zenodo.25770423}} \quad$\cdot$\quad \href{https://doi.org/10.5281/zenodo.25770422}{\texttt{doi:10.5281/zenodo.25770422}} (all versions)\par}
+{\small v0.2.0 \quad$\cdot$\quad \href{https://doi.org/10.5281/zenodo.25770422}{\texttt{doi:10.5281/zenodo.25770422}} (all versions)\par}
 \end{center}
 \begin{list}{}{\leftmargin=12pt\rightmargin=12pt}\item
 \small\noindent\textbf{\color{sea}Abstract}\enspace
-Proving Boolean gates by sumcheck requires repeated passes over a bit trace with extension-field arithmetic. We present SPLIFF, a lattice-based argument that checks these gates using population counts and short integer products. The compiler expresses each gate by affine forms over the integers. The sum of their squares equals their sum exactly when all forms are bits. The prover computes a Gram matrix for 256 or 1,024 executions and folds them into 18 or 19 columns. A ternary projection bounds the probability of accepting a fractional opening without norm slack. We prove knowledge soundness of the interactive fold under two Module-SIS assumptions. For $K$ executions the extractor makes at most $K+1$ calls to a classical resettable prover in expectation. Lean~4.37.1 checks every formal result, including the compiler for four circuits, the rewinding extractor, simulation and a conditional quantum random-oracle bound. With a joint $\Ro$ opening on an NVIDIA RTX~3080, SPLIFF proves \factBestRate{} SHA-256 compressions per second in proofs under \factKiB\,KiB. Median proving time is lower than for a FastBool-style sumcheck in all \factComparisons{} comparisons across four devices.
+An integer vector is binary exactly when the sum of its squares equals the sum of its entries. We present SPLIFF, a method for proving batched circuit evaluations that applies this test to affine wire expressions. Packed population counts give their Gram matrix. Short integer challenges fold 256 or 1,024 witness columns into 18 or 19 responses. For an interactive verifier that reads the full response, we prove knowledge soundness under Module-SIS at two radii. The extractor makes at most $K+1$ calls in expectation to a classical resettable prover for $K$ columns. Lean~4.37.1 checks the coupled Gram bound, the finite rewinding analysis and its compiled-circuit corollary. A separate counting theorem covers full-height mixtures. Experimental compact proofs on an RTX~3080 reach \factBestRate{} SHA-256 compressions per second with proof files under \factKiB\,KiB, excluding public inputs. SPLIFF has a lower median proving time than our FastBool-style implementation in \factWins{} of \factComparisons{} comparisons across four devices. The trial ranges overlap in \factOverlap{} pairs. At arity 256 the baseline is faster in the raw front-end test. Extraction and hiding for the compact formats remain open.
 \end{list}
 \vspace{6pt}
 \end{@twocolumnfalse}]
@@ -110,16 +109,15 @@ Proving Boolean gates by sumcheck requires repeated passes over a bit trace with
 \input{sections/07_evaluation}
 \input{sections/08_applications}
 \input{sections/09_discussion}
-\clearpage
 \appendix
 \input{sections/A_proofs}
 \input{sections/B_tables}
 \clearpage
 \bibliographystyle{unsrt}
 \begingroup
-\fontsize{9}{10.6}\selectfont\raggedright
+\fontsize{8.5}{9.3}\selectfont\raggedright
 \let\originalbibliography\thebibliography
-\renewcommand{\thebibliography}[1]{\originalbibliography{#1}\setlength{\itemsep}{3pt}\setlength{\parsep}{0pt}}
-\bibliography{refs}
+\renewcommand{\thebibliography}[1]{\originalbibliography{#1}\setlength{\itemsep}{1.7pt}\setlength{\parsep}{0pt}}
+\balance\bibliography{refs}
 \endgroup
 \end{document}

@@ -1,34 +1,75 @@
 \begin{thebibliography}{10}
 
-\bibitem{lfkn}
-Carsten Lund, Lance Fortnow, Howard Karloff, and Noam Nisan.
-\newblock Algebraic methods for interactive proof systems.
-\newblock {\em Journal of the ACM}, 39(4):859--868, 1992.
-
-\bibitem{fast}
-Quang Dao.
-\newblock {FastBool}: Efficient booleanity checking via structured modular
-  projections.
-\newblock \href{https://eprint.iacr.org/2026/3264}{Cryptology ePrint Archive,
-  2026/3264}, 2026.
-
-\bibitem{lab}
-Ward Beullens and Gregor Seiler.
-\newblock {LaBRADOR}: Compact proofs for {R1CS} from {Module-SIS}.
-\newblock In {\em Advances in Cryptology -- {CRYPTO} 2023}. Springer, 2023.
-\newblock \url{https://eprint.iacr.org/2022/1341}.
-
 \bibitem{wx}
 Ryan Williams and Zoe Xi.
 \newblock Short non-interactive proofs for time-space computations.
 \newblock \href{https://arxiv.org/abs/2612.30022}{arXiv:2612.30022}, December
   2026.
 
+\bibitem{lnp}
+Vadim Lyubashevsky, Ngoc~Khanh Nguyen, and Maxime Plan{\c c}on.
+\newblock Lattice-based zero-knowledge proofs and applications: Shorter,
+  simpler, and more general.
+\newblock In {\em Advances in Cryptology -- {CRYPTO} 2022}, volume 13508 of
+  {\em LNCS}, pages 71--101. Springer, 2022.
+\newblock \url{https://eprint.iacr.org/2022/284}.
+
+\bibitem{lfkn}
+Carsten Lund, Lance Fortnow, Howard Karloff, and Noam Nisan.
+\newblock Algebraic methods for interactive proof systems.
+\newblock {\em Journal of the ACM}, 39(4):859--868, 1992.
+\newblock
+  \href{https://doi.org/10.1145/146585.146605}{\nolinkurl{doi:10.1145/146585.146605}}.
+
+\bibitem{fast}
+Quang Dao.
+\newblock {FastBool}: Efficient {Booleanity} checking via structured modular
+  projections.
+\newblock \href{https://eprint.iacr.org/2026/3264}{Cryptology ePrint Archive,
+  2026/3264}, 2026.
+
+\bibitem{twist}
+Srinath Setty, Justin Thaler, and Michael Zhu.
+\newblock {Twist and Shout}: Faster memory checking arguments via one-hot
+  addressing and increments.
+\newblock \href{https://eprint.iacr.org/2025/105}{Cryptology ePrint Archive,
+  2025/105}, 2025.
+
+\bibitem{jolt}
+Quang Dao, Alberto Centelles, Michael Zhu, Markos Georghiades, Andrew
+  Tretyakov, Alexander Frolov, and Justin Thaler.
+\newblock {Binary Jolt}: Fast post-quantum proofs for {RISC-V} over binary
+  fields.
+\newblock \href{https://eprint.iacr.org/2026/3477}{Cryptology ePrint Archive,
+  2026/3477}, 2026.
+
+\bibitem{lab}
+Ward Beullens and Gregor Seiler.
+\newblock {LaBRADOR}: Compact proofs for {R1CS} from {Module-SIS}.
+\newblock In {\em Advances in Cryptology -- {CRYPTO} 2023}, volume 14085 of
+  {\em LNCS}, pages 518--548. Springer, 2023.
+\newblock \url{https://eprint.iacr.org/2022/1341}.
+
+\bibitem{module}
+Adeline Langlois and Damien Stehl{\'e}.
+\newblock Worst-case to average-case reductions for module lattices.
+\newblock {\em Designs, Codes and Cryptography}, 75(3):565--599, 2015.
+\newblock
+  \href{https://doi.org/10.1007/s10623-014-9938-4}{\nolinkurl{doi:10.1007/s10623-014-9938-4}}.
+
 \bibitem{sha}
 {National Institute of Standards and Technology}.
 \newblock Secure hash standard ({SHS}).
 \newblock Technical Report FIPS PUB 180-4, NIST, 2015.
-\newblock \url{https://doi.org/10.6028/NIST.FIPS.180-4}.
+\newblock
+  \href{https://doi.org/10.6028/NIST.FIPS.180-4}{\nolinkurl{doi:10.6028/NIST.FIPS.180-4}}.
+
+\bibitem{simoncipher}
+Ray Beaulieu, Douglas Shors, Jason Smith, Stefan Treatman-Clark, Bryan Weeks,
+  and Louis Wingers.
+\newblock The {SIMON} and {SPECK} families of lightweight block ciphers.
+\newblock \href{https://eprint.iacr.org/2013/404}{Cryptology ePrint Archive,
+  2013/404}, 2013.
 
 \bibitem{simon}
 Ray Beaulieu, Douglas Shors, Jason Smith, Stefan Treatman-Clark, Bryan Weeks,
@@ -37,6 +78,53 @@ Ray Beaulieu, Douglas Shors, Jason Smith, Stefan Treatman-Clark, Bryan Weeks,
 \newblock Technical report, National Security Agency, 2019.
 \newblock
   \url{https://nsacyber.github.io/simon-speck/implementations/ImplementationGuide1.1.pdf}.
+
+\bibitem{blake}
+Jack O'Connor, Jean-Philippe Aumasson, Samuel Neves, and Zooko Wilcox-O'Hearn.
+\newblock {BLAKE3}: One function, fast everywhere, 2020.
+\newblock \url{https://github.com/BLAKE3-team/BLAKE3-specs}.
+
+\bibitem{memory}
+Manuel Blum, William Evans, Peter Gemmell, Sampath Kannan, and Moni Naor.
+\newblock Checking the correctness of memories.
+\newblock {\em Algorithmica}, 12:225--244, 1994.
+\newblock
+  \href{https://doi.org/10.1007/BF01185212}{\nolinkurl{doi:10.1007/BF01185212}}.
+
+\bibitem{permute}
+Ariel Gabizon, Zachary~J. Williamson, and Oana Ciobotaru.
+\newblock {PLONK}: Permutations over lagrange-bases for oecumenical
+  noninteractive arguments of knowledge.
+\newblock \href{https://eprint.iacr.org/2019/953}{Cryptology ePrint Archive,
+  2019/953}, 2019.
+
+\bibitem{schwartz}
+Jacob~T. Schwartz.
+\newblock Fast probabilistic algorithms for verification of polynomial
+  identities.
+\newblock {\em Journal of the ACM}, 27(4):701--717, 1980.
+\newblock
+  \href{https://doi.org/10.1145/322217.322225}{\nolinkurl{doi:10.1145/322217.322225}}.
+
+\bibitem{zippel}
+Richard Zippel.
+\newblock Probabilistic algorithms for sparse polynomials.
+\newblock In {\em {EUROSAM} 1979}, volume~72 of {\em LNCS}, pages 216--226.
+  Springer, 1979.
+\newblock
+  \href{https://doi.org/10.1007/3-540-09519-5_73}{\nolinkurl{doi:10.1007/3-540-09519-5_73}}.
+
+\bibitem{logup}
+Ulrich Hab{\"o}ck.
+\newblock Multivariate lookups based on logarithmic derivatives.
+\newblock \href{https://eprint.iacr.org/2022/1530}{Cryptology ePrint Archive,
+  2022/1530}, 2022.
+
+\bibitem{logupgkr}
+Shahar Papini and Ulrich Hab{\"o}ck.
+\newblock Improving logarithmic derivative lookups using {GKR}.
+\newblock \href{https://eprint.iacr.org/2023/1284}{Cryptology ePrint Archive,
+  2023/1284}, 2023.
 
 \bibitem{aerie}
 Alberto Centelles, Quang Dao, Mohammadtaghi Badakhshan, and Justin Thaler.
@@ -49,7 +137,8 @@ Yuanmi Chen and Phong~Q. Nguyen.
 \newblock {BKZ} 2.0: Better lattice security estimates.
 \newblock In {\em Advances in Cryptology -- {ASIACRYPT} 2011}, volume 7073 of
   {\em LNCS}, pages 1--20. Springer, 2011.
-\newblock \url{https://doi.org/10.1007/978-3-642-25385-0_1}.
+\newblock
+  \href{https://doi.org/10.1007/978-3-642-25385-0_1}{\nolinkurl{doi:10.1007/978-3-642-25385-0_1}}.
 
 \bibitem{adps}
 Erdem Alkim, L{\'e}o Ducas, Thomas P{\"o}ppelmann, and Peter Schwabe.
@@ -58,17 +147,12 @@ Erdem Alkim, L{\'e}o Ducas, Thomas P{\"o}ppelmann, and Peter Schwabe.
   Association, 2016.
 \newblock \url{https://eprint.iacr.org/2015/1092}.
 
-\bibitem{kestrel}
-Prashanth Ramakrishna.
-\newblock Birds of a feather fold together.
-\newblock \href{https://eprint.iacr.org/2026/3585}{Cryptology ePrint Archive,
-  2026/3585}, December 2026.
-
-\bibitem{fips204}
-{National Institute of Standards and Technology}.
-\newblock Module-lattice-based digital signature standard.
-\newblock Technical Report FIPS PUB 204, NIST, 2024.
-\newblock \url{https://doi.org/10.6028/NIST.FIPS.204}.
+\bibitem{cl}
+Andr{\'e} Chailloux and Johanna Loyer.
+\newblock Lattice sieving via quantum random walks.
+\newblock In {\em Advances in Cryptology -- {ASIACRYPT} 2021}, volume 13093 of
+  {\em LNCS}, pages 63--91. Springer, 2021.
+\newblock \url{https://arxiv.org/abs/2105.05608}.
 
 \bibitem{ls18}
 Vadim Lyubashevsky and Gregor Seiler.
@@ -77,6 +161,43 @@ Vadim Lyubashevsky and Gregor Seiler.
 \newblock In {\em Advances in Cryptology -- {EUROCRYPT} 2018}, volume 10820 of
   {\em LNCS}, pages 204--224. Springer, 2018.
 \newblock \url{https://eprint.iacr.org/2017/523}.
+
+\bibitem{kestrel}
+Prashanth Ramakrishna.
+\newblock Birds of a feather fold together.
+\newblock \href{https://eprint.iacr.org/2026/3585}{Cryptology ePrint Archive,
+  2026/3585}, December 2026.
+\newblock {Kestrel}.
+
+\bibitem{fips204}
+{National Institute of Standards and Technology}.
+\newblock Module-lattice-based digital signature standard.
+\newblock Technical Report FIPS PUB 204, NIST, 2024.
+\newblock
+  \href{https://doi.org/10.6028/NIST.FIPS.204}{\nolinkurl{doi:10.6028/NIST.FIPS.204}}.
+
+\bibitem{ill}
+Russell Impagliazzo, Leonid~A. Levin, and Michael Luby.
+\newblock Pseudo-random generation from one-way functions.
+\newblock In {\em Proceedings of the 21st Annual ACM Symposium on Theory of
+  Computing}, pages 12--24. ACM, 1989.
+\newblock
+  \href{https://doi.org/10.1145/73007.73009}{\nolinkurl{doi:10.1145/73007.73009}}.
+
+\bibitem{hill}
+Johan H{\aa}stad, Russell Impagliazzo, Leonid~A. Levin, and Michael Luby.
+\newblock A pseudorandom generator from any one-way function.
+\newblock {\em SIAM Journal on Computing}, 28(4):1364--1396, 1999.
+\newblock
+  \href{https://doi.org/10.1137/S0097539793244708}{\nolinkurl{doi:10.1137/S0097539793244708}}.
+
+\bibitem{lhl}
+Marco Tomamichel, Christian Schaffner, Adam Smith, and Renato Renner.
+\newblock Leftover hashing against quantum side information.
+\newblock {\em IEEE Transactions on Information Theory}, 57(8):5524--5535,
+  2011.
+\newblock
+  \href{https://doi.org/10.1109/TIT.2011.2158473}{\nolinkurl{doi:10.1109/TIT.2011.2158473}}.
 
 \bibitem{libra}
 Tiancheng Xie, Jiaheng Zhang, Yupeng Zhang, Charalampos Papamanthou, and Dawn
@@ -90,26 +211,18 @@ Tiancheng Xie, Jiaheng Zhang, Yupeng Zhang, Charalampos Papamanthou, and Dawn
 \bibitem{lyu}
 Vadim Lyubashevsky.
 \newblock Lattice signatures without trapdoors.
-\newblock In {\em Advances in Cryptology -- {EUROCRYPT} 2012}. Springer, 2012.
+\newblock In {\em Advances in Cryptology -- {EUROCRYPT} 2012}, volume 7237 of
+  {\em LNCS}, pages 738--755. Springer, 2012.
 \newblock \url{https://eprint.iacr.org/2011/537}.
 
-\bibitem{ill}
-Russell Impagliazzo, Leonid~A. Levin, and Michael Luby.
-\newblock Pseudo-random generation from one-way functions.
-\newblock In {\em Proceedings of the 21st Annual ACM Symposium on Theory of
-  Computing}, pages 12--24. ACM, 1989.
-\newblock \url{https://doi.org/10.1145/73007.73009}.
-
-\bibitem{hill}
-Johan H{\aa}stad, Russell Impagliazzo, Leonid~A. Levin, and Michael Luby.
-\newblock A pseudorandom generator from any one-way function.
-\newblock {\em SIAM Journal on Computing}, 28(4):1364--1396, 1999.
-\newblock \url{https://doi.org/10.1137/S0097539793244708}.
-
-\bibitem{lhl}
-Marco Tomamichel, Christian Schaffner, Adam Smith, and Renato Renner.
-\newblock Leftover hashing against quantum side information.
-\newblock \href{https://arxiv.org/abs/1002.2436}{arXiv:1002.2436}, 2010.
+\bibitem{rbr}
+Ran Canetti, Yilei Chen, Justin Holmgren, Alex Lombardi, Guy~N. Rothblum,
+  Ron~D. Rothblum, and Daniel Wichs.
+\newblock {Fiat--Shamir}: From practice to theory.
+\newblock In {\em Proceedings of the 51st Annual ACM Symposium on Theory of
+  Computing}, pages 1082--1090. ACM, 2019.
+\newblock
+  \href{https://doi.org/10.1145/3313276.3316380}{\nolinkurl{doi:10.1145/3313276.3316380}}.
 
 \bibitem{bcs}
 Eli Ben-Sasson, Alessandro Chiesa, and Nicholas Spooner.
@@ -118,13 +231,22 @@ Eli Ben-Sasson, Alessandro Chiesa, and Nicholas Spooner.
   LNCS}, pages 31--60. Springer, 2016.
 \newblock \url{https://eprint.iacr.org/2016/116}.
 
-\bibitem{rbr}
-Ran Canetti, Yilei Chen, Justin Holmgren, Alex Lombardi, Guy~N. Rothblum,
-  Ron~D. Rothblum, and Daniel Wichs.
-\newblock {Fiat--Shamir}: From practice to theory.
-\newblock In {\em Proceedings of the 51st Annual ACM Symposium on Theory of
-  Computing}, pages 1082--1090. ACM, 2019.
-\newblock \url{https://eprint.iacr.org/2018/1004}.
+\bibitem{afk}
+Thomas Attema, Serge Fehr, and Michael Kloo{\ss}.
+\newblock {Fiat--Shamir} transformation of multi-round interactive proofs.
+\newblock In {\em Theory of Cryptography -- {TCC} 2022}, volume 13747 of {\em
+  LNCS}, pages 113--142. Springer, 2022.
+\newblock
+  \href{https://doi.org/10.1007/978-3-031-22318-1_5}{\nolinkurl{doi:10.1007/978-3-031-22318-1_5}}.
+
+\bibitem{zhandry}
+Mark Zhandry.
+\newblock How to record quantum queries, and applications to quantum
+  indifferentiability.
+\newblock In {\em Advances in Cryptology -- {CRYPTO} 2019}, volume 11693 of
+  {\em LNCS}, pages 239--268. Springer, 2019.
+\newblock
+  \href{https://doi.org/10.1007/978-3-030-26951-7_9}{\nolinkurl{doi:10.1007/978-3-030-26951-7_9}}.
 
 \bibitem{cms}
 Alessandro Chiesa, Peter Manohar, and Nicholas Spooner.
@@ -133,32 +255,102 @@ Alessandro Chiesa, Peter Manohar, and Nicholas Spooner.
   LNCS}, pages 1--29. Springer, 2019.
 \newblock \url{https://eprint.iacr.org/2019/834}.
 
+\bibitem{unruh}
+Dominique Unruh.
+\newblock Computationally binding quantum commitments.
+\newblock In {\em Advances in Cryptology -- {EUROCRYPT} 2016}, volume 9665 of
+  {\em LNCS}, pages 497--527. Springer, 2016.
+\newblock
+  \href{https://doi.org/10.1007/978-3-662-49896-5_18}{\nolinkurl{doi:10.1007/978-3-662-49896-5_18}}.
+
+\bibitem{dfms}
+Jelle Don, Serge Fehr, Christian Majenz, and Christian Schaffner.
+\newblock Security of the {Fiat--Shamir} transformation in the quantum
+  random-oracle model.
+\newblock In {\em Advances in Cryptology -- {CRYPTO} 2019}, volume 11693 of
+  {\em LNCS}, pages 356--383. Springer, 2019.
+\newblock \url{https://arxiv.org/abs/1902.07556}.
+
 \bibitem{dfm}
 Jelle Don, Serge Fehr, and Christian Majenz.
 \newblock The measure-and-reprogram technique 2.0: Multi-round {Fiat--Shamir}
   and more.
-\newblock In {\em Advances in Cryptology -- {CRYPTO} 2020}, pages 602--631.
-  Springer, 2020.
+\newblock In {\em Advances in Cryptology -- {CRYPTO} 2020}, volume 12172 of
+  {\em LNCS}, pages 602--631. Springer, 2020.
 \newblock \url{https://arxiv.org/abs/2003.05207}.
 
-\bibitem{afk}
-Thomas Attema, Serge Fehr, and Michael Kloo{\ss}.
-\newblock {Fiat--Shamir} transformation of multi-round interactive proofs.
-\newblock In {\em Theory of Cryptography -- {TCC} 2022}, volume 13747 of {\em
-  LNCS}, pages 113--142. Springer, 2022.
+\bibitem{lean}
+Leonardo de~Moura and Sebastian Ullrich.
+\newblock The {Lean} 4 theorem prover and programming language.
+\newblock In {\em Automated Deduction -- {CADE} 28}, volume 12699 of {\em
+  LNCS}, pages 625--635. Springer, 2021.
+\newblock
+  \href{https://doi.org/10.1007/978-3-030-79876-5_37}{\nolinkurl{doi:10.1007/978-3-030-79876-5_37}}.
+
+\bibitem{riscv}
+{RISC-V International}.
+\newblock The {RISC-V} instruction set manual, volume {I}: Unprivileged
+  architecture, 2024.
+\newblock \url{https://docs.riscv.org/reference/isa/unpriv/}.
 
 \bibitem{slh}
 {National Institute of Standards and Technology}.
 \newblock Stateless hash-based digital signature standard.
 \newblock Technical Report FIPS PUB 205, NIST, 2024.
-\newblock \url{https://doi.org/10.6028/NIST.FIPS.205}.
+\newblock
+  \href{https://doi.org/10.6028/NIST.FIPS.205}{\nolinkurl{doi:10.6028/NIST.FIPS.205}}.
 
-\bibitem{lnp}
-Vadim Lyubashevsky, Ngoc~Khanh Nguyen, and Maxime Plan{\c c}on.
-\newblock Lattice-based zero-knowledge proofs and applications: Shorter,
-  simpler, and more general.
-\newblock In {\em Advances in Cryptology -- {CRYPTO} 2022}. Springer, 2022.
-\newblock \url{https://eprint.iacr.org/2022/284}.
+\bibitem{freivalds}
+R{\=u}si{\c n}{\v s} Freivalds.
+\newblock Fast probabilistic algorithms.
+\newblock In {\em Mathematical Foundations of Computer Science}, volume~74 of
+  {\em LNCS}, pages 57--69. Springer, 1979.
+\newblock
+  \href{https://doi.org/10.1007/3-540-09526-8_5}{\nolinkurl{doi:10.1007/3-540-09526-8_5}}.
+
+\bibitem{tfhe}
+Ilaria Chillotti, Nicolas Gama, Mariya Georgieva, and Malika Izabach{\`e}ne.
+\newblock {TFHE}: Fast fully homomorphic encryption over the torus.
+\newblock {\em Journal of Cryptology}, 33:34--91, 2020.
+\newblock
+  \href{https://doi.org/10.1007/s00145-019-09319-x}{\nolinkurl{doi:10.1007/s00145-019-09319-x}}.
+
+\bibitem{shamir}
+Adi Shamir.
+\newblock How to share a secret.
+\newblock {\em Communications of the ACM}, 22(11):612--613, 1979.
+\newblock
+  \href{https://doi.org/10.1145/359168.359176}{\nolinkurl{doi:10.1145/359168.359176}}.
+
+\bibitem{flock}
+Benedikt B{\"u}nz, Ron~D. Rothblum, and William Wang.
+\newblock {Flock}: Fast proving for batch {Boolean} computations.
+\newblock \href{https://eprint.iacr.org/2026/1329}{Cryptology ePrint Archive,
+  2026/1329}, 2026.
+
+\bibitem{latticefold}
+Dan Boneh and Binyi Chen.
+\newblock {LatticeFold}: A lattice-based folding scheme and its applications to
+  succinct proof systems.
+\newblock In {\em Advances in Cryptology -- {ASIACRYPT} 2025}, volume 16247 of
+  {\em LNCS}, pages 330--362. Springer, 2025.
+\newblock
+  \href{https://doi.org/10.1007/978-981-95-5099-9_11}{\nolinkurl{doi:10.1007/978-981-95-5099-9_11}}.
+
+\bibitem{lfplus}
+Dan Boneh and Binyi Chen.
+\newblock {LatticeFold+}: Faster, simpler, shorter lattice-based folding for
+  succinct proof systems.
+\newblock In {\em Advances in Cryptology -- {CRYPTO} 2025}, volume 16006 of
+  {\em LNCS}, pages 327--361. Springer, 2025.
+\newblock \url{https://eprint.iacr.org/2025/247}.
+
+\bibitem{neo}
+Wilson Nguyen and Srinath Setty.
+\newblock {Neo}: Lattice-based folding scheme for {CCS} over small fields and
+  pay-per-bit commitments.
+\newblock \href{https://eprint.iacr.org/2025/294}{Cryptology ePrint Archive,
+  2025/294}, 2025.
 
 \bibitem{symph}
 Binyi Chen.
@@ -175,22 +367,34 @@ Shuto Kuriyama, Russell W.~F. Lai, Micha{\l} Osadnik, and Lorenzo Tucci.
   2025/2124}, 2025.
 
 \bibitem{rokoko}
-Michael Klooss, Russell W.~F. Lai, Ngoc~Khanh Nguyen, Micha{\l} Osadnik, and
+Michael Kloo{\ss}, Russell W.~F. Lai, Ngoc~Khanh Nguyen, Micha{\l} Osadnik, and
   Lorenzo Tucci.
 \newblock {RoKoko}: Lattice-based succinct arguments, a committed refinement.
 \newblock \href{https://eprint.iacr.org/2026/575}{Cryptology ePrint Archive,
   2026/575}, 2026.
 
-\bibitem{flock}
-Benedikt B{\"u}nz, Ron~D. Rothblum, and William Wang.
-\newblock {Flock}: Fast proving for batch boolean computations.
-\newblock \href{https://eprint.iacr.org/2026/1329}{Cryptology ePrint Archive,
-  2026/1329}, 2026.
+\bibitem{binius}
+Benjamin~E. Diamond and Jim Posen.
+\newblock Succinct arguments over towers of binary fields.
+\newblock \href{https://eprint.iacr.org/2023/1784}{Cryptology ePrint Archive,
+  2023/1784}, 2023.
+
+\bibitem{binius64}
+{Irreducible}.
+\newblock {Binius64} blueprint, November 2026.
+\newblock 16 November edition. \url{https://www.binius.xyz/spec.pdf}.
+
+\bibitem{labinius}
+Micha{\l} Osadnik and Gregor Seiler.
+\newblock {LaBinius} -- fast lattice-based binary polynomial commitment scheme.
+\newblock \href{https://eprint.iacr.org/2026/2103}{Cryptology ePrint Archive,
+  2026/2103}, 2026.
 
 \bibitem{greyhound}
 Ngoc~Khanh Nguyen and Gregor Seiler.
 \newblock {Greyhound}: Fast polynomial commitments from lattices.
-\newblock In {\em Advances in Cryptology -- {CRYPTO} 2024}. Springer, 2024.
+\newblock In {\em Advances in Cryptology -- {CRYPTO} 2024}, volume 14929 of
+  {\em LNCS}, pages 243--275. Springer, 2024.
 \newblock \url{https://eprint.iacr.org/2024/1293}.
 
 \bibitem{peregrine}

@@ -1,6 +1,6 @@
 {
   "title": "SPLIFF: Short-Integer Positive-Cone Lattice Folding for Boolean and Arithmetic Circuits",
-  "version": "v6",
+  "version": "v0.2.0",
   "date": "2026-12-29",
   "subject": "cs.CR",
   "cross_subjects": "cs.LO, cs.PF",
@@ -31,12 +31,14 @@
     "data/facts.tex",
     "data/fair.tex",
     "data/metal.tex",
+    "data/ranges.tex",
     "data/rv.tex",
     "data/slot.tex",
     "data/stagesrtx.tex",
     "data/stagesrx.tex",
     "data/strict.tex",
     "data/sweep.tex",
-    "data/vulkan.tex"
+    "data/vulkan.tex",
+    "data/work.tex"
   ]
 }

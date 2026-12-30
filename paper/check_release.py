@@ -1,9 +1,8 @@
-"""Compile SPLIFF v6 cleanly out-of-tree, verify the Hexagon bundle, and audit paper/ hygiene.
+"""Compile SPLIFF v0.2.0 cleanly out-of-tree, verify the Hexagon bundle, and audit paper/ hygiene.
 
 Run with `PYTHONDONTWRITEBYTECODE=1 python3 -B check_release.py` from `paper/`.
 
-The build happens in temporary directories, so no LaTeX intermediate is ever written to
-`paper/`. Only `main.pdf` and `main.bbl` are installed, after every check has passed.
+Both builds use temporary subdirectories inside paper/. Only `main.pdf` and `main.bbl` are installed, after every check has passed.
 """
 from pathlib import Path
 import hashlib
@@ -22,7 +21,7 @@ base = Path(__file__).resolve().parent
 root = base.parent
 SECTIONS = "intro prelim arith fold closure lean hardware apps discussion".split()
 APPENDICES = "proofs tables".split()
-TABLES, FIGURES, THEOREMS, CITATIONS = 20, 3, 3, 30
+TABLES, FIGURES, THEOREMS, CITATIONS = 22, 3, 3, 56
 
 
 def require(ok, why):
@@ -132,7 +131,7 @@ require(
 )
 
 # 1. Primary clean build in an isolated temporary directory (keeps paper/ free of .fls/.log local paths).
-with tempfile.TemporaryDirectory() as tmp1:
+with tempfile.TemporaryDirectory(dir=base) as tmp1:
     build_dir = Path(tmp1)
     copy_sources(build_dir, tex_inputs)
     run("/Library/TeX/texbin/latexmk", "-pdf", "-interaction=nonstopmode", "main.tex", cwd=build_dir)
@@ -186,7 +185,7 @@ with tempfile.TemporaryDirectory() as tmp1:
     # 2. Verify Hexagon metadata and the standalone bundle rebuild using main.bbl (without running BibTeX):
     meta_json = json.loads((base / "hexagon_meta.json").read_text())
     for k, v in [
-        ("version", "v6"),
+        ("version", "v0.2.0"),
         ("subject", "cs.CR"),
         ("cross_subjects", "cs.LO, cs.PF"),
         ("msc", "94A60, 68Q25, 03B35, 11T71"),
@@ -201,7 +200,7 @@ with tempfile.TemporaryDirectory() as tmp1:
     hexagon_bundle = ["main.tex", "main.bbl", "refs.bib", *section_files, *data_files]
     require(meta_json.get("bundle_files") == hexagon_bundle, "hexagon bundle_files mismatch")
 
-    with tempfile.TemporaryDirectory() as tmp2:
+    with tempfile.TemporaryDirectory(dir=base) as tmp2:
         hex_dir = Path(tmp2)
         copy_sources(hex_dir, [f for f in hexagon_bundle if f != "main.bbl"])
         shutil.copy2(build_dir / "main.bbl", hex_dir / "main.bbl")
@@ -219,6 +218,10 @@ with tempfile.TemporaryDirectory() as tmp1:
     require(deposit["abstract"] == measurements.plain_abstract(main_tex, facts), "deposit abstract differs from main.tex")
     require(150 <= len(deposit["abstract"].split()) <= 200, "deposit abstract length")
     zenodo = json.loads((base / "deposit" / "meta.json").read_text())["metadata"]
+    require(zenodo["description"] == measurements.description(deposit["abstract"], facts), "Zenodo abstract and scope")
+    require(zenodo["version"] == meta_json["version"] and deposit["subject"] == meta_json["subject"]
+            and ", ".join(deposit["mscCodes"]) == meta_json["msc"]
+            and ", ".join(deposit["crossListSubjects"]) == meta_json["cross_subjects"], "submission metadata")
     require(zenodo["title"] == deposit["title"] and "<code>https://github.com/emberian/spliff</code>" in zenodo["description"]
             and not re.search(r"<a\b", zenodo["description"], re.I), "Zenodo title and repository markup")
     for name in ("BestRate", "KiB", "Comparisons", "EvmBytesA", "EvmBytesB", "SparkShortWasm", "QwenBlocks", "QwenBytes"):
