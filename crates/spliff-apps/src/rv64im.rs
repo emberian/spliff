@@ -219,6 +219,14 @@ fn interpret(
                 if addr % (width / 8) != 0 || f == 7 || op == 0x23 && f > 3 {
                     return Err("invalid RAM operation".into());
                 }
+                // Instructions are fetched from the decoded image, never
+                // from RAM. A store into the image would change the RAM
+                // copy only, so the guest could not observe its own patch.
+                // Natural alignment keeps a store that starts below the
+                // image from reaching into it.
+                if op == 0x23 && (START..START + code.len() as u64).contains(&addr) {
+                    return Err("write to ROM".into());
+                }
                 let base = addr & !7;
                 let cell = state.ram.entry(base).or_default();
                 let shift = (addr & 7) * 8;
@@ -243,16 +251,9 @@ fn interpret(
                 if reg && high == 1 {
                     muldiv(x, y, f, word).0
                 } else {
-                    if matches!(f, 1 | 4 | 5 | 6 | 7) {
-                        t.pairs.push((
-                            cycle,
-                            x,
-                            if matches!(f, 1 | 5) {
-                                0x0101_0101_0101_0101 * (shift & 7)
-                            } else {
-                                rhs
-                            },
-                        ));
+                    if reg && matches!(f, 1 | 5) {
+                        t.pairs
+                            .push((cycle, x, 0x0101_0101_0101_0101 * (shift & 7)));
                     }
                     let sub = f == 0 && reg && high == 32;
                     match f {
@@ -328,11 +329,10 @@ pub(crate) fn byte_lut(reader_table: u16, addr_chunks: Vec<OneHotChunkSpec>) -> 
 // In a small straight-line program with one back edge, the current
 // one-hot PC also represents every fall-through successor except at
 // the branch. Two direction bits suffice there. Use a flat ROM only
-// when the entire retirement row stays within the radix-four budget.
-fn single_loop(rom: &[Decoded], pc_bits: u8, rd_bits: u8) -> Option<(usize, usize)> {
-    if (1usize << pc_bits) + 2 + 2 * rd_bits as usize > 4 * pc_bits as usize + 10
-        || rom.last()?.op != 0x73
-    {
+// when the one-hot PC is no wider than the two radix-four pointers
+// (current and successor PC) it replaces.
+fn single_loop(rom: &[Decoded], pc_bits: u8) -> Option<(usize, usize)> {
+    if (1usize << pc_bits) > 4 * pc_bits as usize || rom.last()?.op != 0x73 {
         return None;
     }
     let mut edge = None;
@@ -352,11 +352,26 @@ fn single_loop(rom: &[Decoded], pc_bits: u8, rd_bits: u8) -> Option<(usize, usiz
     edge
 }
 
+/// Execute the first `n` retirements of a built-in guest and build the
+/// relation, the public statement and the witness streams for them.
+///
+/// Every guest except `fibonacci` uses the general retirement relation,
+/// which decodes each instruction from the image and checks its operands,
+/// result, control flow and memory accesses. From five retirements on,
+/// `fibonacci` uses a circuit specialized to that one binary: it checks
+/// the additions of the loop and takes the PC, the loop counter and all
+/// other registers of the exit state as constants computed here from `n`.
+/// It is a proof of the Fibonacci recurrence with RISC-V bookkeeping
+/// supplied by the host, and its width per retirement is not comparable
+/// with the general relation's.
 pub fn execute(guest: &str, n: usize) -> Result<Witness> {
     if !(1..=1 << 24).contains(&n) {
         return Err("retirements must be in 1..=16777216".into());
     }
-    let code = image(guest)?;
+    build(guest, image(guest)?, n)
+}
+
+fn build(guest: &str, code: &[u8], n: usize) -> Result<Witness> {
     let fused = guest == "fibonacci" && n >= 5;
     let (state, trace, rom) = if fused {
         interpret(code, n, &[], false)?
@@ -364,6 +379,59 @@ pub fn execute(guest: &str, n: usize) -> Result<Witness> {
         run(code, n)?
     };
     witness(guest, code, state, trace, rom)
+}
+
+/// Derive the verification key for the first `n` retirements of a built-in
+/// guest by executing it again, and check the claimed statement and the
+/// receipt's row counts against that execution.
+///
+/// The key of the general retirement relation is not a function of the
+/// image alone. It also fixes, from the execution:
+///
+/// * the instruction kernel each cycle is routed to, that is the opcode
+///   tag of every retirement in order, and the amount of each immediate
+///   shift;
+/// * the low three bits of every effective address, which select the lane
+///   of a load or store inside its 64-bit RAM word;
+/// * the order of RAM accesses and of register-amount shifts, and with it
+///   the height of every table.
+///
+/// Register values, word addresses and branch outcomes are not in the key.
+/// The relation derives them from the image, and a key built from a
+/// different path through the program has no satisfying witness.
+///
+/// A verifier therefore pays for one interpretation of the guest, linear in
+/// `n`, or must trust whoever handed it an `.srel` file. The built-in guests
+/// read no private input, so the image and `n` determine the run and the
+/// key reveals nothing beyond them. For the same reason the whole statement
+/// is known here and is compared, not parsed. A guest whose branches or
+/// addresses depended on a secret would publish them through its key. Such
+/// a guest needs a relation with a static schedule, like [`rollup`], whose
+/// key depends only on the binary and the block count.
+pub fn verifier(
+    guest: &str,
+    n: usize,
+    statement: &[u8],
+    proof: &[u8],
+) -> Result<spliff_verify::VerifierKey> {
+    let w = execute(guest, n)?;
+    if statement != w.statement {
+        return Err("statement differs from the re-executed guest".into());
+    }
+    let parsed = spliff_core::SpliffProof::from_bytes(proof).ok_or("invalid RV64IM proof")?;
+    let rows = w.streams.iter().map(|s| s.total_rows());
+    if parsed.needs_replay()
+        || parsed.tables.len() != w.streams.len()
+        || parsed
+            .tables
+            .iter()
+            .zip(rows)
+            .enumerate()
+            .any(|(i, (t, n))| usize::from(t.table_idx) != i || t.active_rows != n)
+    {
+        return Err("wrong RV64IM receipt shape".into());
+    }
+    Ok(spliff_verify::VerifierKey::from_srel(w.srel))
 }
 
 fn witness(
@@ -389,23 +457,14 @@ fn witness(
     let mut w = Witness::new(&format!("rv64im/{guest}"), &[]);
     let pc_bits = rom.len().next_power_of_two().ilog2().max(3) as u8;
     let time = n.next_power_of_two().ilog2().max(1) as u8;
-    let rd_bits = rom
-        .iter()
-        .map(|d| d.rd + 1)
-        .max()
-        .unwrap()
-        .next_power_of_two()
-        .ilog2()
-        .max(1) as u8;
-    let edge = single_loop(&rom, pc_bits, rd_bits);
+    let edge = single_loop(&rom, pc_bits);
     let width = if edge.is_some() {
         1 << pc_bits
     } else {
         2 * pc_bits as u32
     };
-    let rd_base = 2 + width;
-    let delta_base = rd_base + 2 * rd_bits as u32;
-    let clock_base = delta_base + 64;
+    // Pointer digits first: current PC, clock, then the successor.
+    let clock_base = 2 + width;
     let next_base = clock_base + 2 * time as u32;
     let next_width = if edge.is_some() { 2 } else { width };
     let mut steps = table("retire", next_base + next_width - 2);
@@ -419,22 +478,13 @@ fn witness(
     } else {
         pointer(&mut steps, 2, pc_bits)
     };
-    let rd = pointer(&mut steps, rd_base, rd_bits);
     let cycles = pointer(&mut steps, clock_base, time);
     let (start, end): (Vec<u32>, Vec<u32>) = if let Some((branch, target)) = edge {
-        // Exclude ecall and padded cells. Bind each radix-four rd
-        // digit to the same decoded instruction as the Shout read.
-        linear(&mut steps, (rom.len() as u32 + 1..rd_base).map(|w| (w, 1)));
-        for (j, c) in rd.iter().enumerate() {
-            for v in 0..1 << c.log_width {
-                let decoding = rom
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, d)| (d.rd >> (2 * j)) & 3 == v)
-                    .map(|(i, _)| (2 + i as u32, 1));
-                linear(&mut steps, decoding.chain([(c.base_wire + v as u32, -1)]));
-            }
-        }
+        // Exclude ecall and padded cells.
+        linear(
+            &mut steps,
+            (rom.len() as u32 + 1..clock_base).map(|w| (w, 1)),
+        );
         linear(
             &mut steps,
             [(next_base, 1), (next_base + 1, 1), (2 + branch as u32, -1)],
@@ -457,18 +507,16 @@ fn witness(
     } else {
         pointer(&mut steps, next_base, pc_bits);
         (
-            (2..rd_base).collect(),
+            (2..clock_base).collect(),
             (next_base..next_base + width).collect(),
         )
     };
     let layout = relation::Layout {
         pc_bits,
         time,
-        rd_bits,
-        delta_base,
         edge,
     };
-    let packet = layout.retire(&mut w, &mut steps, &rom, ip, rd, cycles, start, end);
+    let packet = layout.retire(&mut w, &mut steps, &rom, ip, cycles, start, end);
     if state.pc < START || state.pc % 4 != 0 {
         return Err("invalid successor PC".into());
     }
@@ -483,18 +531,15 @@ fn witness(
     });
     let rows = data.clone();
     w.packed(steps, n, move |out| {
-        let Trace { pc, delta, .. } = &rows.trace;
-        let rom = &rows.rom;
+        let pc = &rows.trace.pc;
         out.split(
-            (delta_base - 2 + 64) as usize,
+            width as usize,
             |out| {
                 if edge.is_some() {
                     out.bits(width as usize, |i| 1 << pc[i]);
                 } else {
                     out.pointer(pc_bits, |i| pc[i].into());
                 }
-                out.pointer(rd_bits, |i| rom[pc[i] as usize].rd as u64);
-                out.bits(64, |i| delta[i]);
             },
             |out| {
                 out.pointer(time, |i| i as u64);
@@ -575,13 +620,31 @@ mod tests {
     }
     #[test]
     fn packed_auxiliary_clocks() -> Result<()> {
+        // No built-in guest shifts by a register amount. This program
+        // does so 192 times, far enough apart for a two-bit clock digit.
+        let mut words = vec![0x89abc0b7u32, 0xdef08093];
+        for shift in 0..64 {
+            words.push(shift << 20 | 0x113);
+            for (top, f) in [(0, 1), (0, 5), (32, 5)] {
+                words.push(top << 25 | 2 << 20 | 1 << 15 | f << 12 | 3 << 7 | 0x33);
+            }
+        }
+        let shifts = words.len();
+        words.push(0x73);
+        let shifter: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let mut byte_rows = 0;
         for (guest, n) in [
             ("sha256", 7000),
             ("ram_pointer_chase", 83_000),
-            ("mul_chain88", 1025),
+            ("shifter", shifts),
         ] {
-            let (_, trace, _) = run(image(guest)?, n)?;
-            let w = execute(guest, n)?;
+            let code = if guest == "shifter" {
+                &shifter[..]
+            } else {
+                image(guest)?
+            };
+            let (_, trace, _) = run(code, n)?;
+            let w = build(guest, code, n)?;
             for (id, t) in w.srel.tables.iter().enumerate().skip(1) {
                 let time = n.next_power_of_two().ilog2() as usize;
                 let digit = if t.name == "byte_ops" {
@@ -594,13 +657,17 @@ mod tests {
                         if guest == "ram_pointer_chase" {
                             0
                         } else {
-                            image(guest)?.len().div_ceil(8)
+                            code.len().div_ceil(8)
                         },
                         trace.mem.len(),
                     ),
                     "byte_ops" => (0, 8 * trace.pairs.len()),
                     _ => continue,
                 };
+                if t.name == "byte_ops" {
+                    assert_eq!(digit, 2);
+                    byte_rows += rows;
+                }
                 assert!(w.streams()[id].total_rows() as usize >= first + rows);
                 let read = |i: usize| {
                     let bits = crate::tests::check_row(&w, id, (first + i) as u64);
@@ -624,6 +691,82 @@ mod tests {
                 }
             }
         }
+        assert_eq!(byte_rows, 8 * 192);
+        Ok(())
+    }
+
+    #[test]
+    fn store_into_the_image_is_refused() -> Result<()> {
+        let program =
+            |words: &[u32]| -> Vec<u8> { words.iter().flat_map(|w| w.to_le_bytes()).collect() };
+        // lui x1,0x10 ; <store> ; ecall ; one data word.
+        let store = |f: u32, offset: u32| {
+            program(&[
+                0x000100b7,
+                (offset >> 5) << 25 | 1 << 15 | f << 12 | (offset & 31) << 7 | 0x23,
+                0x73,
+                0,
+            ])
+        };
+        let refused = |code: &[u8]| run(code, 2).err().map(|e| e.to_string());
+        // SW over the first instruction, SB into the last byte of the
+        // image, and SD over its last two words.
+        for (f, offset) in [(2, 0), (0, 15), (3, 8)] {
+            assert_eq!(
+                refused(&store(f, offset)).as_deref(),
+                Some("write to ROM"),
+                "funct3 {f} offset {offset}"
+            );
+        }
+        // The first byte after the image is ordinary RAM, and loads from
+        // the image stay legal.
+        let (m, t, _) = run(&store(0, 16), 2)?;
+        assert_eq!(t.mem, vec![(1, (START + 16) >> 3, 0, 0)]);
+        assert_eq!(m.pc, START + 8);
+        let load = program(&[0x000100b7, 0x0000a103, 0x73]);
+        let (m, _, _) = run(&load, 2)?;
+        assert_eq!(m.regs[2], 0x000100b7);
+        // Key derivation re-executes, so no key exists for such a guest.
+        assert!(build("patch", &store(2, 0), 2).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn verifier_key_comes_from_re_execution() -> Result<()> {
+        let w = execute("mul_chain50", 128)?;
+        let engine = spliff_cpu::CpuEngine::scalar();
+        let proof = spliff_prover::try_prove_relation(
+            &engine,
+            &w.srel,
+            &w.statement,
+            &w.streams(),
+            spliff_core::PrivacyMode::ZkConstantTime,
+        )
+        .unwrap();
+        let vk = verifier("mul_chain50", 128, &w.statement, &proof)?;
+        assert!(vk.verify(&w.statement, &proof));
+        // One more retirement routes one more cycle: a different key,
+        // and a statement that no longer matches the re-execution.
+        let longer = execute("mul_chain50", 129)?;
+        assert_ne!(longer.srel.vk_digest(), vk.vk_digest);
+        let refused = |guest, n, statement: &[u8]| {
+            verifier(guest, n, statement, &proof)
+                .err()
+                .map(|e| e.to_string())
+        };
+        let differs = Some("statement differs from the re-executed guest".to_string());
+        assert_eq!(refused("mul_chain50", 129, &w.statement), differs);
+        assert_eq!(refused("mul_chain88", 128, &w.statement), differs);
+        let mut public = w.statement.clone();
+        public[40 + 8 * 10] ^= 1;
+        assert_eq!(refused("mul_chain50", 128, &public), differs);
+        // A receipt of another execution has other table heights.
+        assert_eq!(
+            verifier("mul_chain50", 129, &longer.statement, &proof)
+                .err()
+                .map(|e| e.to_string()),
+            Some("wrong RV64IM receipt shape".to_string())
+        );
         Ok(())
     }
 
@@ -669,7 +812,8 @@ fn linked_guest_uses_shared_columns() {
             spliff_core::PrivacyMode::ZkConstantTime,
         )
         .unwrap();
-        assert!(spliff_verify::VerifierKey::from_srel(w.srel).verify(&w.statement, &proof));
+        let vk = verifier(guest, 128, &w.statement, &proof).unwrap();
+        assert!(vk.verify(&w.statement, &proof));
     }
 }
 
@@ -700,14 +844,14 @@ fn full_fibonacci_stream() -> Result<()> {
 fn rv64im_wide_fold_rejects_tamper() {
     use spliff_core::{SpliffProof, TerminalProfile};
     let w = execute("ram_pointer_chase", 1025).unwrap();
-    let vk = spliff_verify::VerifierKey::from_srel(w.srel.clone());
     let proof = spliff_prover::folded::prove_folded_1024(
-        &vk,
+        &spliff_verify::VerifierKey::from_srel(w.srel.clone()),
         &w.statement,
         &w.streams(),
         TerminalProfile::ZeroAbortZk,
     )
     .unwrap();
+    let vk = verifier("ram_pointer_chase", 1025, &w.statement, &proof).unwrap();
     assert!(vk.verify(&w.statement, &proof));
     let mut parsed = SpliffProof::from_bytes(&proof).unwrap();
     assert_eq!(parsed.tables[0].num_panels, 2);

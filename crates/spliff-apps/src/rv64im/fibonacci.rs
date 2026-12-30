@@ -1,3 +1,13 @@
+//! A circuit for one binary, not an RV64IM retirement relation.
+//!
+//! It accepts exactly the ten instruction words below and proves the
+//! recurrence `Z = X + Y` once per loop iteration. Nothing is decoded or
+//! executed in the circuit. The exit PC, the loop counter and every
+//! register other than the three that hold Fibonacci numbers are constants
+//! that this file computes from the retirement count. The closed forms
+//! hold for every permitted count because the counter starts at 4,000,000
+//! and the count is at most 2^24, so the loop never exits.
+//!
 //! Fuse the five-instruction basic block. The two moves alias existing
 //! registers. The countdown and branch are static for the permitted prefix.
 //! A final partial iteration still executes its ADD, then zero to three

@@ -1,12 +1,17 @@
-//! Specialize only the opcode and the subword lane. The ROM tag and
-//! effective address must select that exact instruction on every row.
+//! Specialize only the opcode and one small constant: the subword lane
+//! of a memory access, or the amount of an immediate shift. The ROM tag
+//! and the effective address or immediate must select that exact
+//! instruction on every row.
 use super::*;
 use std::array::from_fn;
 
+/// Shifts by a register amount. Only these use the byte table.
 pub(super) fn is_byte(tag: u32) -> bool {
-    matches!(tag & 127, 0x13 | 0x1b | 0x33 | 0x3b)
-        && tag & 2048 == 0
-        && matches!(tag >> 7 & 7, 1 | 4 | 5 | 6 | 7)
+    matches!(tag & 127, 0x33 | 0x3b) && tag & 2048 == 0 && matches!(tag >> 7 & 7, 1 | 5)
+}
+/// SLLI, SRLI, SRAI and their word forms. One kernel per shift amount.
+pub(super) fn is_constant_shift(tag: u32) -> bool {
+    matches!(tag & 127, 0x13 | 0x1b) && matches!(tag >> 7 & 7, 1 | 5)
 }
 
 fn spills(x: u8, s: u8) -> [u8; 2] {
@@ -15,23 +20,16 @@ fn spills(x: u8, s: u8) -> [u8; 2] {
         ((u16::from(x) << 8) >> s) as u8,
     ]
 }
-fn byte_record(pair: (u32, u64, u64), j: usize) -> [u8; 9] {
+// Byte, count, the three shifted bytes and the bits spilled to each
+// neighbor.
+const RECORD: usize = 7;
+fn byte_record(pair: (u32, u64, u64), j: usize) -> [u8; RECORD] {
     let (_, a, b) = pair;
     let x = (a >> (8 * j)) as u8;
     let y = (b >> (8 * j)) as u8;
     let s = y & 7;
     let [l, r] = spills(x, s);
-    [
-        x,
-        y,
-        x & y,
-        x ^ y,
-        x << s,
-        x >> s,
-        ((x as i8) >> s) as u8,
-        l,
-        r,
-    ]
+    [x, y, x << s, x >> s, ((x as i8) >> s) as u8, l, r]
 }
 
 pub(super) fn byte_ops(w: &mut Witness, data: &Arc<Data>, time: u8) -> Option<u16> {
@@ -39,16 +37,16 @@ pub(super) fn byte_ops(w: &mut Witness, data: &Arc<Data>, time: u8) -> Option<u1
         return None;
     }
     let digit = time.div_ceil(8);
-    let mut t = table("byte_ops", 32 + 72 + u32::from(digit));
+    let mut t = table("byte_ops", 32 + 8 * RECORD as u32 + u32::from(digit));
     let addr = pointer(&mut t, 2, 16);
     decode_pointer(&mut t, &addr, 34);
     let id = w.srel.tables.len() as u16;
-    // Two small unsigned Shout limbs carry all seven result bytes.
+    // Two small unsigned Shout limbs carry all five result bytes.
     let mut value_cols = vec![Vec::with_capacity(65536), Vec::with_capacity(65536)];
     for i in 0..65536u64 {
         let v = byte_record((0, i & 255, i >> 8), 0);
         value_cols[0].push(u32::from_le_bytes(v[2..6].try_into().unwrap()).into());
-        value_cols[1].push(u32::from_le_bytes([v[6], v[7], v[8], 0]).into());
+        value_cols[1].push(v[6].into());
     }
     w.srel.shout_roms.push(ShoutRomSpec {
         name: "byte_pair".into(),
@@ -59,7 +57,7 @@ pub(super) fn byte_ops(w: &mut Witness, data: &Arc<Data>, time: u8) -> Option<u1
         virtual_out_id: 1,
     });
     links(w).push(WireLink::Rom(1, 0, 50, 32));
-    links(w).push(WireLink::Rom(1, 1, 82, 24));
+    links(w).push(WireLink::Rom(1, 1, 82, 8));
     let data = data.clone();
     w.packed(t, 8 * data.trace.pairs.len(), move |out| {
         let pair = |i: usize| data.trace.pairs[i / 8];
@@ -68,12 +66,11 @@ pub(super) fn byte_ops(w: &mut Witness, data: &Arc<Data>, time: u8) -> Option<u1
             let s = 8 * (i % 8);
             (x >> s & 255) | ((y >> s & 255) << 8)
         });
-        out.generated::<1>(|i| {
-            [u64::from_le_bytes(
-                byte_record(pair(i), i % 8)[..8].try_into().unwrap(),
-            )]
+        out.bits(8 * RECORD, |i| {
+            let mut b = [0; 8];
+            b[..RECORD].copy_from_slice(&byte_record(pair(i), i % 8));
+            u64::from_le_bytes(b)
         });
-        out.bits(8, |i| byte_record(pair(i), i % 8)[8].into());
         out.bits(digit.into(), |i| {
             (pair(i).0 >> ((i % 8) * usize::from(digit)) & ((1 << digit) - 1)).into()
         });
@@ -82,16 +79,14 @@ pub(super) fn byte_ops(w: &mut Witness, data: &Arc<Data>, time: u8) -> Option<u1
 }
 
 fn byte_result(t: &mut TableSpec, layout: Layout, base: u32, tag: u32, x: Word, rhs: Word) -> Word {
-    let f = tag >> 7 & 7;
     let digit = u32::from(layout.time.div_ceil(8));
-    let byte = |j: u32, k: u32| base + (72 + digit) * j + 8 * k;
-    let shift = matches!(f, 1 | 5);
+    let width = 8 * RECORD as u32 + digit;
+    let byte = |j: u32, k: u32| base + width * j + 8 * k;
+    let count = extend(rhs, 3, false);
     for j in 0..8 {
         let start = 8 * j as usize;
         equal(t, &bits(byte(j, 0))[..8], &x[start..start + 8]);
-        let y = if shift { extend(rhs, 3, false) } else { rhs };
-        let lo = if shift { 0 } else { start };
-        equal(t, &bits(byte(j, 1))[..8], &y[lo..lo + 8]);
+        equal(t, &bits(byte(j, 1))[..8], &count[..8]);
         for i in 0..digit {
             let k = digit * j + i;
             let want = if k < layout.time.into() {
@@ -99,12 +94,12 @@ fn byte_result(t: &mut TableSpec, layout: Layout, base: u32, tag: u32, x: Word, 
             } else {
                 0
             };
-            linear(t, [(byte(j, 9) + i, 1), (want, -1)]);
+            linear(t, [(byte(j, RECORD as u32) + i, 1), (want, -1)]);
         }
     }
     let word = tag & 8 != 0;
     let n = if word { 32 } else { 64 };
-    let left = f == 1;
+    let left = tag >> 7 & 7 == 1;
     let signed = tag & 1024 != 0;
     // Within each byte the discarded bits are the neighboring byte's
     // carry. The two contributions have disjoint support.
@@ -113,20 +108,12 @@ fn byte_result(t: &mut TableSpec, layout: Layout, base: u32, tag: u32, x: Word, 
         if i >= n {
             return 0;
         }
-        if f == 4 {
-            return byte(j, 3) + b;
-        }
-        if f == 7 {
-            return byte(j, 2) + b;
-        }
-        let (a, c) = if f == 6 {
-            (byte(j, 2) + b, byte(j, 3) + b)
-        } else if left {
-            (byte(j, 4) + b, if j == 0 { 0 } else { byte(j - 1, 7) + b })
+        let (a, c) = if left {
+            (byte(j, 2) + b, if j == 0 { 0 } else { byte(j - 1, 5) + b })
         } else if j as usize == n / 8 - 1 {
-            (byte(j, if signed { 6 } else { 5 }) + b, 0)
+            (byte(j, if signed { 4 } else { 3 }) + b, 0)
         } else {
-            (byte(j, 5) + b, byte(j + 1, 8) + b)
+            (byte(j, 3) + b, byte(j + 1, 6) + b)
         };
         if c == 0 {
             return a;
@@ -137,26 +124,75 @@ fn byte_result(t: &mut TableSpec, layout: Layout, base: u32, tag: u32, x: Word, 
         linear(t, [(a, 1), (c, 1), (dst, -1)]);
         dst
     });
-    if shift {
-        for k in 3..if word { 5 } else { 6 } {
-            let moved = from_fn(|i| {
-                let src = if left {
-                    i.wrapping_sub(1 << k)
-                } else {
-                    i + (1 << k)
-                };
-                if src < n {
-                    z[src]
-                } else if signed {
-                    z[n - 1]
-                } else {
-                    0
-                }
-            });
-            z = mux(t, rhs[k], moved, z);
-        }
+    for k in 3..if word { 5 } else { 6 } {
+        let moved = from_fn(|i| {
+            let src = if left {
+                i.wrapping_sub(1 << k)
+            } else {
+                i + (1 << k)
+            };
+            if src < n {
+                z[src]
+            } else if signed {
+                z[n - 1]
+            } else {
+                0
+            }
+        });
+        z = mux(t, rhs[k], moved, z);
     }
     z
+}
+
+// The operands and the result are stored wires of this row, so each is
+// already a bit. AND and OR are one product row per bit on those wires.
+// XOR needs the product itself as a wire: x + y = r + 2xy.
+fn logic(t: &mut TableSpec, x: Word, y: Word, f: u32) -> Word {
+    let out = bits(2 + RESULT);
+    for ((a, b), r) in x.into_iter().zip(y).zip(out) {
+        match f {
+            7 => t.constraints.push(SparseRow::product(vec![(r, 1)], a, b)),
+            6 => t
+                .constraints
+                .push(SparseRow::product(vec![(a, 1), (b, 1), (r, -1)], a, b)),
+            4 => {
+                let p = and(t, a, b);
+                linear(t, [(a, 1), (b, 1), (p, -2), (r, -1)]);
+            }
+            _ => unreachable!(),
+        }
+    }
+    out
+}
+
+// The amount comes from the instruction word, so the shift is a fixed
+// rewiring of the operand. Bind the six-bit field of the immediate to
+// the amount this kernel was built for. The word forms have a five-bit
+// field and a legal tag only when the sixth bit is clear.
+fn constant_shift(t: &mut TableSpec, x: Word, tag: u32, amount: u8) -> Word {
+    let n = if tag & 8 != 0 { 32 } else { 64 };
+    let s = usize::from(amount);
+    assert!(s < n);
+    equal(t, &bits(2 + IMM)[..6], &constant(amount.into())[..6]);
+    let left = tag >> 7 & 7 == 1;
+    let signed = tag & 1024 != 0;
+    from_fn(|i| {
+        if i >= n {
+            0
+        } else if left {
+            if i < s {
+                0
+            } else {
+                x[i - s]
+            }
+        } else if i + s < n {
+            x[i + s]
+        } else if signed {
+            x[n - 1]
+        } else {
+            0
+        }
+    })
 }
 
 fn branch(t: &mut TableSpec, x: Word, y: Word, f: u32) -> u32 {
@@ -238,7 +274,7 @@ pub(super) fn circuit(
     } else if matches!(op, 3 | 0x23) {
         192 + u32::from(layout.time)
     } else if is_byte(tag) {
-        8 * (72 + u32::from(layout.time.div_ceil(8)))
+        8 * (8 * RECORD as u32 + u32::from(layout.time.div_ceil(8)))
     } else {
         0
     };
@@ -303,6 +339,8 @@ pub(super) fn circuit(
             multiply::result(&mut t, x, y, f, word, base)
         }
         _ if is_byte(tag) => byte_result(&mut t, layout, base, tag, x, rhs),
+        _ if is_constant_shift(tag) => constant_shift(&mut t, x, tag, offset),
+        _ if matches!(f, 4 | 6 | 7) => logic(&mut t, x, rhs, f),
         _ if f == 0 && tag & 1024 != 0 => sub(&mut t, x, rhs).0,
         _ if f == 0 => add(&mut t, x, rhs, 0).0,
         _ if f == 2 || f == 3 => {
@@ -338,6 +376,7 @@ pub(super) fn install(
     let t = circuit(layout, tag, offset, id, links(w));
     let base = 2 + layout.size();
     let digit = layout.time.div_ceil(8) as usize;
+    let record = 8 * RECORD + digit;
     let is_mem = matches!(tag & 127, 3 | 0x23);
     let l = links(w);
     for (row, &(cycle, aux)) in rows.iter().enumerate() {
@@ -357,9 +396,9 @@ pub(super) fn install(
         } else if is_byte(tag) {
             for j in 0..8 {
                 l.push(WireLink::Copy(
-                    here(base + ((72 + digit) * j) as u32),
+                    here(base + (record * j) as u32),
                     Port(bytes.unwrap(), (8 * aux + j) as u32, 34),
-                    (72 + digit) as u16,
+                    record as u16,
                 ));
             }
         }

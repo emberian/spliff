@@ -21,22 +21,22 @@ pub(super) fn hints(f: u32) -> u32 {
 // operand into 24, 24 and 16 bits keeps all six products below 2^56.
 // The slices are views of the input wires, in little-endian order.
 #[derive(Clone, Copy)]
-struct Tile {
-    a: u32,
-    b: u32,
+pub(super) struct Tile {
+    pub a: u32,
+    pub b: u32,
 }
 impl Tile {
-    fn width(self) -> u32 {
+    pub fn width(self) -> u32 {
         32 + (64 - self.b).min(24)
     }
-    fn product(self, p: Product) -> u64 {
+    pub fn product(self, p: Product) -> u64 {
         let x = p.a >> self.a & 0xffff_ffff;
         let y = p.b >> self.b & 0xff_ffff;
         x * y
     }
 }
 
-fn tiles() -> impl Iterator<Item = Tile> {
+pub(super) fn tiles() -> impl Iterator<Item = Tile> {
     [0, 32]
         .into_iter()
         .flat_map(|a| [0, 24, 48].map(|b| Tile { a, b }))

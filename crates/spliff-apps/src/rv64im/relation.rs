@@ -69,8 +69,6 @@ impl Data {
 pub(super) struct Layout {
     pub pc_bits: u8,
     pub time: u8,
-    pub rd_bits: u8,
-    pub delta_base: u32,
     pub edge: Option<(usize, usize)>,
 }
 
@@ -115,23 +113,16 @@ impl Layout {
         t: &mut TableSpec,
         rom: &[Decoded],
         ip: Vec<OneHotChunkSpec>,
-        rd: Vec<OneHotChunkSpec>,
         cycles: Vec<OneHotChunkSpec>,
         start: Vec<u32>,
         end: Vec<u32>,
     ) -> u32 {
         let base = hints(t, self.size());
-        let write = hints(t, 134);
-        let carry = hints(t, 2);
+        // The write record holds the flag, the destination index and the
+        // value written. The register table supplies the value replaced.
+        let write = hints(t, memory::RECORD.into());
         let p = self.pc_bits as u32;
         decode_pointer(t, &ip, base + PC);
-        decode_pointer(t, &rd, write + 1);
-        if self.rd_bits < 5 {
-            linear(
-                t,
-                (write + 1 + self.rd_bits as u32..write + 6).map(|i| (i, 1)),
-            );
-        }
         decode_pointer(t, &cycles, base + self.clock());
         if let Some((_, target)) = self.edge {
             // The omitted coordinate is the branch target.
@@ -159,8 +150,7 @@ impl Layout {
         linear(t, [(base + RS1, 1), (base + RS2, 1)]);
         linear(t, [(write, 1), (1, -1)]);
         let enabled = nonzero(t, extend(bits(write + 1), 5, false));
-        let old = write + 6;
-        let new = old + 64;
+        let new = write + 6;
         for j in 0..64 {
             t.constraints.push(SparseRow::product(
                 vec![(new + j, 1)],
@@ -168,7 +158,6 @@ impl Layout {
                 enabled,
             ));
         }
-        memory::update(t, old, self.delta_base, new, carry);
 
         let mut bindings = vec![WireLink::Pin(Port(0, 0, base + PC), self.pc_bits, 0)];
         let mut cols = vec![vec![0; 1 << p]; 5];
@@ -236,11 +225,7 @@ impl Layout {
         out.bits(self.pc_bits.into(), |i| rows.next(i));
         out.bits(self.time.into(), |i| i as u64);
         out.bits(6, |i| 1 + 2 * rows.at(i).rd as u64);
-        out.generated::<2>(|i| {
-            let old = tr.operands[i][2];
-            [old, old.wrapping_add(tr.delta[i])]
-        });
-        out.bits(2, |i| memory::carries(tr.operands[i][2], tr.delta[i]));
+        out.bits(64, |i| tr.operands[i][2].wrapping_add(tr.delta[i]));
     }
 
     pub fn install(
@@ -288,6 +273,11 @@ impl Layout {
                 pair += 1;
                 pair - 1
             } else {
+                if kernel::is_constant_shift(tag) {
+                    // The amount is part of the instruction word. Each
+                    // kernel checks it against the immediate from the ROM.
+                    offset = (d.imm & 63) as u8;
+                }
                 0
             };
             groups
@@ -325,7 +315,7 @@ impl Layout {
         equal(&mut exit, &bits(322), &[0; 64]);
         for i in 0..32 {
             links(w).push(WireLink::Copy(
-                Port(reg, 3 * n as u32 + i, 8),
+                Port(reg, 3 * n as u32 + i, memory::OLD),
                 Port(id, 0, 322 + 64 * i),
                 64,
             ));

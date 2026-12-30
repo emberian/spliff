@@ -96,12 +96,28 @@ binds the public registers, PC, image and output words. At 2²⁴
 retirements the loop costs 240 wires per five instructions, plus a
 single 2,626-wire exit row.
 
+This is a circuit for `fibonacci.bin` alone, not the retirement relation
+described next. It accepts exactly that image, proves the additions and
+writes the exit PC, the loop counter and the untouched registers as
+constants computed from the retirement count. Nothing is decoded or
+executed in the circuit, so its width is not a width per RV64IM
+retirement in the sense of the other guests.
+
 ### General retirement proofs
 
 The verification key fixes the image, instruction count and routing to
-instruction kernels, including the subword lane of each RAM access.
-It therefore reveals the operation schedule. Use the key for the intended
-guest and prefix. The output of `--srel` must come from a trusted build.
+instruction kernels, including the subword lane of each RAM access and
+the amount of each immediate shift. It is built from an execution, not
+from the image alone, and it reveals the operation schedule: the opcode
+of every cycle, the low three bits of every address and the order of
+memory operations. The built-in guests read no private input, so this
+reveals nothing beyond the image and the count. A guest with
+secret-dependent branches or addresses would publish them through its
+key and needs a statically scheduled relation like the rollup above.
+`rv64im::verifier(guest, n, statement, proof)` executes the guest again,
+compares the statement and the receipt's row counts with that run and
+returns the key. Otherwise use the key for the intended guest and
+prefix, and take the output of `--srel` only from a trusted build.
 
 The first 328 statement bytes are dense public inputs. The application
 trailer follows them. Integers are little-endian.
@@ -125,12 +141,21 @@ The ordinary RAM map covers 4 MiB and starts with the image data.
 Pointer chase uses a separate map with a 13-bit node and two word lanes.
 Its address equation reconstructs the full sparse address. Both the
 image and the output window are disjoint from that map, so the output
-words stay zero. Loads and stores require natural alignment.
+words stay zero. Loads and stores require natural alignment. The image
+is read-only: instructions are fetched from the decoded image and never
+from RAM, so the interpreter refuses a store into the loaded image with
+`write to ROM`.
 
-Each group of eight byte rows shares a striped binary cycle number.
-Two Shout columns pack the logic results, shifts and spill bits. Shift
-kernels combine adjacent bytes and apply the whole-byte portion of the
-count.
+AND, OR and XOR are checked bit by bit on the operand and result wires
+of the kernel row: one product row per bit, and for XOR one product wire
+per bit. A shift by an immediate has one kernel per amount. It checks
+the amount against the immediate from the ROM and equates the result
+with a fixed rewiring of the operand, without further wires. Only a
+shift by a register amount uses the byte table. Each group of eight byte
+rows shares a striped binary cycle number, two Shout columns pack the
+three shifted bytes and the spill bits, and the kernel combines adjacent
+bytes and applies the whole-byte portion of the count. No built-in guest
+shifts by a register.
 
 Each M instruction proves a full unsigned 64 × 64 → 128 product on its
 own row. Two 32-bit limbs of one operand multiply three limbs of the
@@ -142,8 +167,9 @@ the quotient, divisor magnitude and remainder. It checks a non-overflowing
 remainder addition and a strict remainder bound for a nonzero divisor.
 The sign and zero cases are applied before word-result sign extension.
 
-Rebuild M instruction keys and use a verifier that understands Hotwire
-binding tag 4. The SHA-256 guest uses no M instructions and retains its key.
+Use a verifier that understands Hotwire binding tag 4. Every key of the
+retirement relation depends on the row layout and must be rebuilt when
+it changes.
 
 ### Width measurements
 
@@ -157,11 +183,16 @@ public exit. Fibonacci and rollup retain their specialized layouts.
 | Guest | Retirements | Original bits/instruction | Compact bits/instruction | Checked bits/instruction |
 | --- | ---: | ---: | ---: | ---: |
 | Fibonacci | 8,192 | 126.00 | 43.91 | 43.91 |
-| SHA-256 | 8,192 | 439.30 | 312.89 | 2,483.58 |
-| Multiply chain 50 | 8,192 | 293.97 | 231.46 | 2,170.00 |
-| Multiply chain 88 | 8,192 | 232.26 | 205.06 | 2,039.77 |
-| RAM pointer chase | 131,072 | 329.49 | 231.75 | 2,091.43 |
+| SHA-256 | 8,192 | 439.30 | 312.89 | 1,429.71 |
+| Multiply chain 50 | 8,192 | 293.97 | 231.46 | 1,610.24 |
+| Multiply chain 88 | 8,192 | 232.26 | 205.06 | 1,845.00 |
+| RAM pointer chase | 131,072 | 329.49 | 231.75 | 1,514.06 |
 | State rollup, 1,024 blocks | 15,138,816 | — | 14.30 | 14.30 |
+
+The checked column was 2,483.58, 2,170.00, 2,039.77 and 2,091.43 before
+the retirement row dropped 138 to 140 wires that no equation outside
+the row read, and before logic and immediate shifts left the byte table. The
+timing records below predate that change and have not been rerun.
 
 At 65,536 instructions the [paired comparison](../../../benchmarks/e2e/rv64im_multiply.md)
 measured 30% less proving time on chain 50 and 38% less on chain 88.

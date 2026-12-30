@@ -24,9 +24,6 @@ fn rv64im_standalone() {
                 && !w.srel.twist_memories.is_empty()
                 && !w.srel.shout_roms.is_empty()
         );
-        if guest == "sha256" {
-            assert!(w.srel.shout_roms.iter().any(|rom| rom.log_entries == 16));
-        }
         let vk = VerifierKey::from_srel(w.srel.clone());
         let now = Instant::now();
         let proof = spliff_prover::try_prove_relation(

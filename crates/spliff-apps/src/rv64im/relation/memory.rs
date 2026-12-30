@@ -23,10 +23,11 @@ pub(super) fn update(t: &mut TableSpec, old: u32, delta: u32, new: u32, carry: u
         t.constraints.push(SparseRow::weighted(eq));
     }
 }
-fn twist(w: &mut Witness, id: u16, name: &str, addr: Vec<OneHotChunkSpec>, old: u32) {
+fn twist(w: &mut Witness, id: u16, name: &str, addr: Vec<OneHotChunkSpec>, old: u32, new: u32) {
     for j in [0, 32] {
         let index = w.srel.twist_memories.len() as u16;
         let lane = old + j;
+        let next = new + j;
         w.srel.twist_memories.push(TwistMemSpec {
             name: if j == 0 {
                 name.into()
@@ -38,17 +39,27 @@ fn twist(w: &mut Witness, id: u16, name: &str, addr: Vec<OneHotChunkSpec>, old: 
             accessor_table: id,
             addr_chunks: addr.clone(),
             delta_wires: (0..32)
-                .flat_map(|k| [(lane + 64 + k, 1i64 << k), (lane + k, -(1i64 << k))])
+                .flat_map(|k| [(next + k, 1i64 << k), (lane + k, -(1i64 << k))])
                 .collect(),
         });
         links(w).push(WireLink::Memory(index, lane, 32));
     }
 }
 
+/// Flag, five-bit index and one 64-bit value: the form in which the
+/// retirement row states each of its three register accesses.
+pub(super) const RECORD: u16 = 70;
+const NEW: u32 = 8;
+/// The value before the access, read from the two Twist lanes.
+pub(super) const OLD: u32 = NEW + 64;
+
 // Read rs1, read rs2, then read and update rd. Both sources therefore
 // see the old value even when all three indices are identical.
+//
+// A record supplies the value after the access. A read leaves the cell
+// unchanged, so its record is also the value read. For a write the old
+// value stays inside this table: Twist reads it and nothing else uses it.
 pub(super) fn registers(w: &mut Witness, data: &Arc<Data>, base: u32, size: u32) -> u16 {
-    const OLD: u32 = 8;
     let n = data.trace.pc.len();
     let mut t = table("registers", 134 + 10);
     let ptr = pointer(&mut t, 136, 5);
@@ -57,17 +68,17 @@ pub(super) fn registers(w: &mut Witness, data: &Arc<Data>, base: u32, size: u32)
     for i in 0..64 {
         let saved = and(&mut t, read, OLD + i);
         t.constraints
-            .push(SparseRow::product(vec![(saved, 1)], read, OLD + 64 + i));
+            .push(SparseRow::product(vec![(saved, 1)], read, NEW + i));
     }
     let mut regs = [0u64; 32];
     let id = w.srel.tables.len() as u16;
     let l = links(w);
     for i in 0..n as u32 {
-        for (j, (field, width)) in [(RS1, 70), (RS2, 70), (size, 134)].into_iter().enumerate() {
+        for (j, field) in [RS1, RS2, size].into_iter().enumerate() {
             l.push(WireLink::Copy(
                 Port(0, i, base + field),
                 Port(id, 3 * i + j as u32, 2),
-                width,
+                RECORD,
             ));
         }
         let d = data.at(i as usize);
@@ -103,11 +114,11 @@ pub(super) fn registers(w: &mut Witness, data: &Arc<Data>, base: u32, size: u32)
             } else {
                 0
             };
-            [old, old.wrapping_add(delta)]
+            [old.wrapping_add(delta), old]
         });
         out.pointer(5, |i| index(i) as u64);
     });
-    twist(w, id, "registers", ptr, OLD);
+    twist(w, id, "registers", ptr, OLD, NEW);
     id
 }
 
@@ -221,7 +232,7 @@ pub(super) fn ram(
         });
         out.bits(time.into(), |i| event(i).0.into());
     });
-    twist(w, id, "ram", ptr, old);
+    twist(w, id, "ram", ptr, old, old + 64);
     Ok(Some(Ram {
         id,
         first: first as u32,
