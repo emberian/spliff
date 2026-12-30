@@ -7,6 +7,7 @@ extern crate alloc;
 pub mod b4_folded;
 pub mod cascade;
 pub mod folded;
+pub mod hiding;
 pub mod hop;
 pub mod links;
 pub mod pcs;

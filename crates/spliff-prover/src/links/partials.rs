@@ -192,6 +192,7 @@ mod tests {
             r: (0..l.row_bits).map(|_| tr.draw_e4(b"row")).collect(),
             weights: vec![],
             z: vec![],
+            z_pad: 0,
         };
         for (t, spec) in s.tables.iter().enumerate() {
             let width = spec.num_wires as usize;

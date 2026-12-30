@@ -238,6 +238,122 @@ fn direct_links_share_physical_offsets_and_statement_counts() {
     assert!(Layout::new(&s, vec![5, 6, 11], &stmt).is_none());
 }
 
+/// Hotwire coverage and states, a Twist memory, a two-digit Shout ROM and
+/// an operand read all run in the link transcript of this direct receipt.
+/// It is sent under pads committed by the root: a second receipt of the
+/// same rows repeats no message, and every message is bound.
+#[test]
+fn direct_mixed_link_transcript_is_masked_and_bound() {
+    use spliff_core::{SpliffProof, E4};
+    use spliff_verify::{pcs::E4Cursor, small_links};
+
+    let s = bundle();
+    let rows = |base, n| Rows {
+        base,
+        n,
+        corrupt: false,
+    };
+    let (a, b, ram) = (rows(0, 5), rows(5, 6), rows(0, 11));
+    let mut stmt = b"SPLIFF-APP\x01".to_vec();
+    stmt.extend((s.name.len() as u32).to_le_bytes());
+    stmt.extend(s.name.as_bytes());
+    stmt.extend(0u64.to_le_bytes());
+    for n in [5u64, 6, 11] {
+        stmt.extend(n.to_le_bytes());
+    }
+    let vk = VerifierKey::from_srel(s.clone());
+    let prove = || {
+        let receipt = spliff_prover::try_prove_relation(
+            &spliff_cpu::CpuEngine::scalar(),
+            &s,
+            &stmt,
+            &[&a, &b, &ram],
+            PrivacyMode::ZkConstantTime,
+        )
+        .unwrap();
+        assert!(vk.verify(&stmt, &receipt));
+        let parsed = SpliffProof::from_bytes(&receipt).unwrap();
+        assert_eq!(parsed.columns, 1);
+        parsed
+    };
+    let (first, second) = (prove(), prove());
+    let (sys, layout) =
+        spliff_verify::relation::compile_packed(&s, &first.tables, &stmt).unwrap();
+    let layout = layout.unwrap();
+    let pads = small_links::pad_count(&s, &layout).unwrap();
+    let matrix = (sys.equations.len() + small_links::tie_rows(&s) + 2)
+        .next_power_of_two()
+        .ilog2() as usize
+        + 1;
+    let pairs = first.sumcheck_rounds.len() - matrix;
+    let messages = |p: &SpliffProof| {
+        let mut cursor = E4Cursor::new(&p.sumcheck_rounds[..pairs]);
+        let mut values: Vec<E4> = (0..4 * pairs).map(|_| cursor.next_e4().unwrap()).collect();
+        while values.last() == Some(&E4::ZERO) {
+            values.pop();
+        }
+        values
+    };
+    let (x, y) = (messages(&first), messages(&second));
+    eprintln!("mixed direct links: {} messages, {pads} pads", x.len());
+    assert_eq!(x.len(), y.len());
+    assert!(x.len() > 4 * (pairs - 1));
+    // A pad for every message but the sent final evaluations, which reuse
+    // the pad of their masking variable.
+    assert!(pads >= x.len() / 2 && pads <= x.len());
+    for (i, (u, v)) in x.iter().zip(&y).enumerate() {
+        assert_ne!(u, v, "link message {i} repeated");
+    }
+    // The root, the ties and the matrix rounds are fresh as well.
+    assert!(first.cascade_commitments.is_empty());
+    assert_ne!(first.root_commitment, second.root_commitment);
+    assert_ne!(first.linear_tie_rings, second.linear_tie_rings);
+    for (u, v) in first.sumcheck_rounds[pairs..]
+        .iter()
+        .zip(&second.sumcheck_rounds[pairs..])
+    {
+        assert!(u.0 .0 != v.0 .0 && u.1 .0 != v.1 .0);
+    }
+    for i in 0..x.len() {
+        let mut bad = first.clone();
+        let pair = &mut bad.sumcheck_rounds[i / 4];
+        let slot = if i / 2 % 2 == 0 {
+            &mut pair.0
+        } else {
+            &mut pair.1
+        };
+        let limb = &mut slot.0[4 * (i % 2)];
+        *limb = spliff_core::field::add60(*limb, 1);
+        assert!(!vk.verify(&stmt, &bad.to_bytes()), "link message {i} is free");
+    }
+}
+
+/// The hiding link schedule of a folded layout, counted without a witness.
+/// A hiding folded format has to commit this many E4 pads before the link
+/// challenges: one per column partial plus the read, round and final pads.
+#[test]
+fn hiding_link_pad_count_for_folded_rv64im() {
+    use spliff_verify::links::protocol::pad_count;
+    let w = spliff_apps::rv64im::execute("sha256", 1024).unwrap();
+    let counts: Vec<usize> = w
+        .streams()
+        .iter()
+        .map(|s| s.total_rows() as usize)
+        .collect();
+    let l = Layout::for_folded(&w.srel, counts.clone(), &w.statement, false).unwrap();
+    let pads = pad_count(&w.srel, &l).unwrap();
+    eprintln!(
+        "rv64im sha256/1024: {} tables, K = {}, row bits {}, index bits {}, {pads} link pads",
+        counts.len(),
+        l.k,
+        l.row_bits,
+        l.index_bits
+    );
+    assert!(pads > l.k && pads < 1 << 16);
+    // The count is a function of the public shape alone.
+    assert_eq!(pad_count(&w.srel, &l), Some(pads));
+}
+
 #[test]
 fn packed_link_padding_must_be_zero() {
     use spliff_core::Slot8;

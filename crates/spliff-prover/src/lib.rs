@@ -387,14 +387,45 @@ fn prove_direct(
         rice_response: Vec::new(),
     };
     let mut rng = entropy()?;
-    let rounds = (sys.equations.len() + 2).next_power_of_two().ilog2() as usize;
-    let commitment =
-        terminal::commit(&vk.terminal_key_slots, &mut x, profile, rounds, &mut rng)
-            .ok_or(ProveError::Response)?;
+    // The pads of the link transcript follow the witness rows, so the
+    // root binds them before the first link challenge. The link tie adds
+    // its rows to the matrix after that root.
+    let (pads, tie_rows) = match &layout {
+        Some(l) => (
+            spliff_verify::small_links::pad_count(&vk.srel, l).ok_or(ProveError::Size)?,
+            spliff_verify::small_links::tie_rows(&vk.srel),
+        ),
+        None => (0, 0),
+    };
+    let witness = x.len();
+    links::draw_pads(&mut x, pads)?;
+    // The response sampler admits a bounded norm. The pads are independent
+    // of the witness, so the bank may be drawn to leave room for them.
+    let reserved = x[witness..]
+        .iter()
+        .map(|&v| u128::from(v.unsigned_abs()).pow(2))
+        .sum();
+    let rounds = (sys.equations.len() + tie_rows + 2)
+        .next_power_of_two()
+        .ilog2() as usize;
+    let commitment = terminal::commit_reserved(
+        &vk.terminal_key_slots,
+        &mut x,
+        profile,
+        rounds,
+        &mut rng,
+        reserved,
+    )
+    // Too many pads for this profile: the caller leaves the direct format.
+    .ok_or(if pads > 0 {
+        ProveError::Size
+    } else {
+        ProveError::Response
+    })?;
     proof.root_commitment = commitment.root;
     let mut tr = begin(&proof);
     let prefix = if let Some(l) = layout {
-        links::direct(&mut sys, &vk.srel, &l, &mut tr, &x).ok_or(ProveError::Sumcheck)?
+        links::direct(&mut sys, &vk.srel, &l, &mut tr, &x, pads).ok_or(ProveError::Sumcheck)?
     } else {
         Vec::new()
     };

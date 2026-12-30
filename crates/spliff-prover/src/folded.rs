@@ -1459,6 +1459,7 @@ impl Channel for LinkProver<'_> {
                             r: op.r.clone(),
                             weights,
                             z: Vec::new(),
+                            z_pad: op.z_pad,
                         };
                         &projected
                     } else {

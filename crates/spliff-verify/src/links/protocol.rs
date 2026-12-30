@@ -7,7 +7,7 @@ use super::{
 use alloc::{vec, vec::Vec};
 use spliff_core::srel::{Port, WireLink};
 use spliff_core::{
-    field::{pow60, signed60, P60},
+    field::{pow60, signed60, sub60, P60},
     OneHotChunkSpec as Chunk, SrelBundle, Transcript, E4 as F,
 };
 
@@ -141,11 +141,9 @@ pub trait Channel {
     }
     fn bind(&mut self, x: F);
 }
-fn send(io: &mut dyn Channel, tr: &mut Transcript, q: Query<'_>) -> Option<F> {
-    let v = io.value(q)?;
-    tr.absorb_e4(&v);
-    Some(v)
-}
+mod mask;
+pub use crate::hiding::{Aff, Ledger};
+pub use mask::Session;
 /// Lagrange interpolation at `0..=d` with precomputed factorial inverses (`0` `pow60` calls for `d <= 12`).
 const fn inv_factorials() -> [u64; 13] {
     let mut fact = [1u64; 13];
@@ -202,47 +200,6 @@ fn interpolate(y: &[F], x: F) -> F {
     }
     result
 }
-fn reduce(
-    io: &mut dyn Channel,
-    tr: &mut Transcript,
-    work: Work<'_>,
-    mut claim: F,
-    n: usize,
-    d: usize,
-) -> Option<(Vec<F>, F)> {
-    let tag: &[u8] = match &work {
-        Work::Index(..) => b"index",
-        Work::Address(..) => b"address",
-        Work::Time => b"time",
-        Work::Rows(..) => b"row",
-        Work::Projection(..) => b"projection",
-    };
-    tr.absorb_bytes(b"sumcheck", tag);
-    tr.absorb_u64(n as u64);
-    tr.absorb_u64(d as u64);
-    tr.absorb_e4(&claim);
-    let mut y = if matches!(work, Work::Address(..)) {
-        Vec::with_capacity(3)
-    } else {
-        Vec::new()
-    };
-    io.start(work)?;
-    let mut r = Vec::with_capacity(n);
-    for _ in 0..n {
-        y = io.round_reusing(d, y)?;
-        if y.len() != d + 1 || y[0].add(y[1]) != claim {
-            return None;
-        }
-        for v in &y {
-            tr.absorb_e4(v);
-        }
-        let x = tr.draw_e4(b"variable");
-        claim = interpolate(&y, x);
-        io.bind(x);
-        r.push(x);
-    }
-    Some((r, claim))
-}
 pub fn row_log(l: &Layout, t: usize) -> usize {
     bits(l.n[t]).max(bits(l.k))
 }
@@ -281,14 +238,14 @@ fn index(
     l: &Layout,
     tau: &[F],
     tr: &mut Transcript,
-    io: &mut dyn Channel,
+    sess: &mut Session<'_>,
     rows: &mut Vec<Term>,
-    mems: &mut [Vec<(Read, F)>],
-    outputs: &mut [Vec<F>],
-    operands: &mut Vec<F>,
-) -> Option<F> {
+    mems: &mut [Vec<(Read, Aff)>],
+    outputs: &mut [Vec<Aff>],
+    operands: &mut Vec<Aff>,
+) -> Option<Aff> {
     let zeta = point(tr, b"cycle", l.index_bits);
-    let mut expected = lt_prefix_e4(l.total, &zeta);
+    let mut expected = Aff::public(lt_prefix_e4(l.total, &zeta));
     let mut terms = vec![];
     if let Some(hw) = &s.hotwire {
         if let Some(first) = hw.regions.first() {
@@ -324,10 +281,10 @@ fn index(
                 let t = v.source_table as usize;
                 let addr = &hw.regions.iter().find(|r| r.0 == v.source_table)?.1;
                 let pt = &tau[..row_log(l, t)];
-                let read = send(io, tr, Query::Virtual(i, pt))?;
-                operands.push(read);
+                let read = sess.send(tr, Query::Virtual(i, pt))?;
                 let coeff = tr.draw_e4(b"operand");
-                expected = expected.add(coeff.mul(read));
+                expected = expected.add(&read.clone().scale(coeff));
+                operands.push(read);
                 terms.push(Index {
                     t,
                     addr,
@@ -348,10 +305,10 @@ fn index(
         let pt = &tau[..row_log(l, t)];
         let mut mix = vec![];
         for j in 0..rom.value_cols.len() {
-            let read = send(io, tr, Query::Rom(i, j, pt))?;
-            outputs[i].push(read);
+            let read = sess.send(tr, Query::Rom(i, j, pt))?;
             let a = tr.draw_e4(b"rom-output");
-            expected = expected.add(a.mul(read));
+            expected = expected.add(&read.clone().scale(a));
+            outputs[i].push(read);
             mix.push(a);
         }
         terms.push(Index {
@@ -363,16 +320,74 @@ fn index(
         });
     }
     if terms.is_empty() {
-        return Some(F::ZERO);
+        return Some(Aff::default());
     }
-    let (r, claim) = reduce(
-        io,
+    let hidden = sess.masked()
+        && terms
+            .iter()
+            .any(|term| matches!(term.target, Target::Memory(..)));
+    let mut st = sess.reduce(
         tr,
         Work::Index(&terms, &zeta),
         expected,
         l.index_bits,
         2,
+        if hidden { 3 } else { 0 },
     )?;
+    // An operand read multiplies two hidden evaluations, the histogram of
+    // its source rows and the memory value. Both leave under the masking
+    // variable, and their product is taken on the sent values.
+    let mut products = F::ZERO;
+    let mut operand_reads = vec![];
+    if hidden {
+        let mut parts = vec![];
+        for (j, term) in terms.iter().enumerate() {
+            let Target::Memory(i, offset) = term.target else {
+                continue;
+            };
+            let n = row_log(l, s.twist_memories[i].accessor_table as usize);
+            let h = sess.truth(Query::At(j, 0))?;
+            let y = sess.truth(Query::Memory(i, offset, &st.r[..n]))?;
+            let scale = term.coeff.mul(at(&st.r[n..], 0));
+            parts.push((scale, [sess.alloc(), sess.alloc()], [h, y]));
+        }
+        let end = sess.current(&st)?;
+        let x = sess.extra(tr, &mut st, 3, |pads| {
+            let mut public = end;
+            let mut grid = [F::ZERO; 4];
+            for &(scale, [a, b], [h, y]) in &parts {
+                public = public.sub(scale.mul(h).mul(y));
+                let (a, b) = (*pads.get(a as usize)?, *pads.get(b as usize)?);
+                for (t, g) in grid.iter_mut().enumerate() {
+                    let keep = sub60(1, t as u64);
+                    let h = h.scale(keep).add(a.scale(t as u64));
+                    let y = y.scale(keep).add(b.scale(t as u64));
+                    *g = g.add(scale.mul(h).mul(y));
+                }
+            }
+            Some(
+                grid.iter()
+                    .enumerate()
+                    .map(|(t, g)| g.add(public).scale(sub60(1, t as u64)))
+                    .collect(),
+            )
+        })?;
+        for (scale, [a, b], [h, y]) in parts {
+            let (sent_h, h) = sess.blind(tr, x, a, h)?;
+            let (sent_y, y) = sess.blind(tr, x, b, y)?;
+            products = products.add(scale.mul(sent_h).mul(sent_y));
+            operand_reads.push((h, y));
+        }
+    }
+    let (mut r, mut claim) = sess.finish(st)?;
+    if hidden {
+        // What remains is the sum of the terms with public targets.
+        let x = r.pop()?;
+        claim = claim
+            .scale(F::ONE.sub(x).inv()?)
+            .add_public(F::ZERO.sub(products));
+    }
+    let mut operand_reads = operand_reads.into_iter();
     let coverage = eq(&zeta, &r);
     // The IR exposes adjacent states, without public endpoints.
     let start = coverage.sub(at(&r, 0).mul(at(&zeta, 0)));
@@ -393,17 +408,30 @@ fn index(
             }
             Target::Memory(i, offset) => {
                 let n = row_log(l, s.twist_memories[i].accessor_table as usize);
-                let pt = r[..n].to_vec();
-                let y = send(io, tr, Query::Memory(i, offset, &pt))?;
-                mems[i].push((
-                    Read {
-                        pt,
-                        offset,
-                        coeff: F::ZERO,
-                    },
-                    y,
-                ));
-                y.mul(at(&r[n..], 0))
+                let read = Read {
+                    pt: r[..n].to_vec(),
+                    offset,
+                    coeff: F::ZERO,
+                };
+                if hidden {
+                    // The histogram at r is a row claim of its own.
+                    let (h, y) = operand_reads.next()?;
+                    mems[i].push((read, y));
+                    let coin = tr.draw_e4(b"operand-rows");
+                    claim = claim.add(&h.scale(coin));
+                    let (scale, mut factors) = pointer(term.addr, &r, 0);
+                    factors.push(term.weight);
+                    rows.push(Term {
+                        t: term.t,
+                        coeff: scale.mul(coin),
+                        factors,
+                    });
+                    continue;
+                }
+                let y = sess.send(tr, Query::Memory(i, offset, &read.pt))?;
+                let val = y.c.mul(at(&r[n..], 0));
+                mems[i].push((read, y));
+                val
             }
         };
         // The three state histograms now have public coefficients,
@@ -437,18 +465,18 @@ fn twist(
     l: &Layout,
     tau: &[F],
     tr: &mut Transcript,
-    io: &mut dyn Channel,
+    sess: &mut Session<'_>,
     rows: &mut Vec<Term>,
-    mut mems: Vec<Vec<(Read, F)>>,
-    outputs: &mut Vec<F>,
-) -> Option<F> {
-    let mut claim = F::ZERO;
+    mut mems: Vec<Vec<(Read, Aff)>>,
+    outputs: &mut Vec<Aff>,
+) -> Option<Aff> {
+    let mut claim = Aff::default();
     for (i, mem) in s.twist_memories.iter().enumerate() {
         let t = mem.accessor_table as usize;
         let n = row_log(l, t);
         let pt = tau[..n].to_vec();
-        let x = send(io, tr, Query::Memory(i, 0, &pt))?;
-        outputs.push(x);
+        let x = sess.send(tr, Query::Memory(i, 0, &pt))?;
+        outputs.push(x.clone());
         mems[i].push((
             Read {
                 pt,
@@ -457,32 +485,64 @@ fn twist(
             },
             x,
         ));
-        let mut expected = F::ZERO;
+        let mut expected = Aff::default();
         let mut reads = vec![];
         for (mut read, val) in mems[i].drain(..) {
             read.coeff = tr.draw_e4(b"read");
-            expected = expected.add(val.mul(read.coeff));
+            expected = expected.add(&val.scale(read.coeff));
             reads.push(read);
         }
         // At x, A(x,u) is the weighted sum of access indicators.
         // V(x,u) = sum_{v<u} Δ(v) E(x,addr(v)), zero-initialized.
-        let (x, c) = reduce(
-            io,
+        let st = sess.reduce(
             tr,
             Work::Address(i, &reads),
             expected,
             width(&mem.addr_chunks),
             2,
+            0,
         )?;
-        let (time, c) = reduce(io, tr, Work::Time, c, n, 2)?;
-        let a = send(io, tr, Query::At(0, 0))?;
-        let v = send(io, tr, Query::At(0, 1))?;
-        if a.mul(v) != c {
-            return None;
-        }
+        let (x, c) = sess.finish(st)?;
+        let hidden = sess.masked();
+        let mut st = sess.reduce(tr, Work::Time, c, n, 2, if hidden { 3 } else { 0 })?;
+        let (time, a, v) = if hidden {
+            // The product of the two final evaluations is checked on the
+            // values sent under the masking variable.
+            let values = [sess.truth(Query::At(0, 0))?, sess.truth(Query::At(0, 1))?];
+            let pads = [sess.alloc(), sess.alloc()];
+            let t = sess.extra(tr, &mut st, 3, |secret| {
+                let p = *secret.get(pads[0] as usize)?;
+                let q = *secret.get(pads[1] as usize)?;
+                Some(
+                    (0..4u64)
+                        .map(|t| {
+                            let keep = sub60(1, t);
+                            let a = values[0].scale(keep).add(p.scale(t));
+                            let v = values[1].scale(keep).add(q.scale(t));
+                            a.mul(v).scale(keep)
+                        })
+                        .collect(),
+                )
+            })?;
+            let (sent_a, a) = sess.blind(tr, t, pads[0], values[0])?;
+            let (sent_v, v) = sess.blind(tr, t, pads[1], values[1])?;
+            let (mut time, end) = sess.finish(st)?;
+            time.pop()?;
+            let product = F::ONE.sub(t).mul(sent_a).mul(sent_v);
+            sess.oblige(tr, &end.add_public(F::ZERO.sub(product)))?;
+            (time, a, v)
+        } else {
+            let (time, c) = sess.finish(st)?;
+            let a = sess.send(tr, Query::At(0, 0))?;
+            let v = sess.send(tr, Query::At(0, 1))?;
+            if a.c.mul(v.c) != c.c {
+                return None;
+            }
+            (time, a, v)
+        };
         let ra = tr.draw_e4(b"read-pointer");
         let rv = tr.draw_e4(b"prefix-value");
-        claim = claim.add(a.mul(ra)).add(v.mul(rv));
+        claim = claim.add(&a.scale(ra)).add(&v.scale(rv));
         // Offsets share all upper chunks. Group equal row weights by
         // combining their low forms before making the product.
         let mut groups: Vec<(Vec<F>, Linear)> = vec![];
@@ -539,14 +599,14 @@ fn bindings(
     l: &Layout,
     tr: &mut Transcript,
     tau: &[F],
-    roms: &[Vec<F>],
-    memories: &[F],
-    operands: &[F],
+    roms: &[Vec<Aff>],
+    memories: &[Aff],
+    operands: &[Aff],
     rows: &mut Vec<Term>,
-) -> Option<F> {
+) -> Option<Aff> {
     use alloc::collections::BTreeMap;
     let Some(hw) = &s.hotwire else {
-        return Some(F::ZERO);
+        return Some(Aff::default());
     };
     let mut grouped = BTreeMap::<(usize, Option<u32>), Limbs>::new();
     let mut columns = BTreeMap::<(usize, u32, u32), Selectors>::new();
@@ -564,7 +624,7 @@ fn bindings(
         remaining == 0
     });
     let mut coins = batch.then(|| fixed::Coins::new(tr));
-    let mut expected = F::ZERO;
+    let mut expected = Aff::default();
     for &link in &hw.bindings {
         let (a, other, bits) = match link {
             WireLink::Copy(a, b, n) => (a, Some(b), u32::from(n)),
@@ -608,7 +668,7 @@ fn bindings(
                 let v = roms.get(i as usize)?.get(j as usize)?;
                 let t = s.shout_roms[i as usize].reader_table;
                 let coin = tr.draw_e4(b"shout-tie");
-                expected = expected.add(coin.mul(*v));
+                expected = expected.add(&v.clone().scale(coin));
                 limb(
                     grouped.entry((t as usize, None)).or_default(),
                     w,
@@ -620,7 +680,7 @@ fn bindings(
             WireLink::Memory(i, w, n) => {
                 let t = s.twist_memories[i as usize].accessor_table;
                 let coin = tr.draw_e4(b"twist-tie");
-                expected = expected.add(coin.mul(*memories.get(i as usize)?));
+                expected = expected.add(&memories.get(i as usize)?.clone().scale(coin));
                 limb(
                     grouped.entry((t as usize, None)).or_default(),
                     w,
@@ -631,11 +691,13 @@ fn bindings(
             }
             WireLink::Virtual { read_index, dst: Port(t, 0, w), bits } => {
                 let coin = tr.draw_e4(b"operand-tie");
-                expected = expected.add(coin.mul(*operands.get(read_index as usize)?));
+                expected =
+                    expected.add(&operands.get(read_index as usize)?.clone().scale(coin));
                 limb(grouped.entry((t as usize, None)).or_default(), w, bits.into(), coin);
                 continue;
             }
             WireLink::Virtual { .. } => return None,
+            WireLink::UniformColumns => continue,
         };
         for off in (0..bits).step_by(32) {
             let n = (bits - off).min(32);
@@ -660,7 +722,7 @@ fn bindings(
             if let Some(b) = other {
                 add(b, F::ZERO.sub(coin));
             } else if let WireLink::Pin(_, _, value) = link {
-                expected = expected.add(coin.scale((value >> off) & ((1 << n) - 1)));
+                expected = expected.add_public(coin.scale((value >> off) & ((1 << n) - 1)));
             }
         }
     }
@@ -697,7 +759,10 @@ fn limb(form: &mut Limbs, base: u32, bits: u32, weight: F) {
 pub struct Opening {
     pub r: Vec<F>,
     pub weights: Vec<Vec<F>>,
+    /// Column partials as sent. In the hiding transcript partial `a` is
+    /// `z[a]` minus pad `z_pad + a`.
     pub z: Vec<F>,
+    pub z_pad: usize,
 }
 /// Public transpose of all terminal forms, with one scalar per physical
 /// wire coordinate (shared across all K columns).
@@ -728,40 +793,98 @@ impl Opening {
         (lhs == [F::ZERO; TAU]).then_some(())
     }
 }
+/// Clear transcript, for the explicit SPLL60 response and receipts
+/// whose commitments do not hide the witness either.
 pub fn links(
     s: &SrelBundle,
     l: &Layout,
     tr: &mut Transcript,
     io: &mut dyn Channel,
 ) -> Option<Opening> {
-    tr.absorb_bytes(b"links/e4/v1", &[]);
+    run(s, l, tr, &mut Session::clear(io))
+}
+
+/// Hiding transcript. Afterwards `sess.ledger` holds one linear equation
+/// on the first `sess.pads()` committed pads. It and the partials behind
+/// `Opening::z` remain to be tied to the commitment by the caller.
+pub fn links_hiding(
+    s: &SrelBundle,
+    l: &Layout,
+    tr: &mut Transcript,
+    sess: &mut Session<'_>,
+) -> Option<Opening> {
+    if !sess.masked() {
+        return None;
+    }
+    run(s, l, tr, sess)
+}
+
+/// Pads consumed by the hiding transcript. The schedule depends on the
+/// relation and the layout only, never on a message.
+pub fn pad_count(s: &SrelBundle, l: &Layout) -> Option<usize> {
+    let mut tr = Transcript::new(&[0; 32], &[0; 32]);
+    Session::count(|sess| run(s, l, &mut tr, sess).map(|_| ()))
+}
+
+fn run(
+    s: &SrelBundle,
+    l: &Layout,
+    tr: &mut Transcript,
+    sess: &mut Session<'_>,
+) -> Option<Opening> {
+    let hidden = sess.masked();
+    if hidden {
+        tr.absorb_bytes(b"links/e4/hiding/v1", &[]);
+    } else {
+        tr.absorb_bytes(b"links/e4/v1", &[]);
+    }
     let tau = point(tr, b"tau", l.row_bits);
     let mut rows = vec![];
-    let mut memories: Vec<Vec<(Read, F)>> = (0..s.twist_memories.len()).map(|_| vec![]).collect();
+    let mut memories: Vec<Vec<(Read, Aff)>> =
+        (0..s.twist_memories.len()).map(|_| vec![]).collect();
     let mut roms = vec![vec![]; s.shout_roms.len()];
     let mut reads = vec![];
     let mut operands = vec![];
     let claim = index(
-        s, l, &tau, tr, io, &mut rows, &mut memories, &mut roms, &mut operands,
+        s,
+        l,
+        &tau,
+        tr,
+        sess,
+        &mut rows,
+        &mut memories,
+        &mut roms,
+        &mut operands,
     )?;
-    let claim = claim.add(twist(s, l, &tau, tr, io, &mut rows, memories, &mut reads)?);
-    let claim = claim.add(bindings(s, l, tr, &tau, &roms, &reads, &operands, &mut rows)?);
+    let claim = claim.add(&twist(s, l, &tau, tr, sess, &mut rows, memories, &mut reads)?);
+    let claim = claim.add(&bindings(
+        s, l, tr, &tau, &roms, &reads, &operands, &mut rows,
+    )?);
     let degree = rows.iter().map(|row| row.factors.len()).max()?;
-    let (r, c) = reduce(io, tr, Work::Rows(&rows), claim, l.row_bits, degree)?;
-    let mut sum = F::ZERO;
-    let mut forms = vec![];
+    let mut st = sess.reduce(
+        tr,
+        Work::Rows(&rows),
+        claim,
+        l.row_bits,
+        degree,
+        if hidden { degree + 1 } else { 0 },
+    )?;
     // All fixed links of a given table height use the same row point.
     // A full bank XOF trace can cross 2^19 rows. Cache its dense
     // selectors too. All heights together use < 2^21 E4s (64 MiB).
-    let mut selectors = vec![None; r.len() + 1];
+    let mut selectors = vec![None; st.r.len() + 1];
+    // Each term's coefficient and public factors at the row point, and
+    // the positions of its witness factors in sending order.
+    let mut scales = Vec::with_capacity(rows.len());
+    let mut opened = vec![];
     for (i, row) in rows.iter().enumerate() {
+        let r = &st.r;
         let n = row_log(l, row.t);
         let mut term = row.coeff.mul(at(&r[n..], 0));
         for (j, factor) in row.factors.iter().enumerate() {
             let x = if matches!(factor, Factor::W(_) | Factor::Limbs(_)) {
-                let x = send(io, tr, Query::At(i, j))?;
-                forms.push((row.t, factor, x));
-                x
+                opened.push((i, j));
+                continue;
             } else if let Factor::Select(weights) = factor {
                 if n <= 20
                     && (n <= 12 || selectors[n].is_some() || weights.len() >= (1usize << n) / 4)
@@ -779,11 +902,52 @@ pub fn links(
             };
             term = term.mul(x);
         }
-        sum = sum.add(term);
+        scales.push(term);
     }
-    if sum != c {
-        return None;
-    }
+    let mut forms = Vec::with_capacity(opened.len());
+    let total = |scales: &[F]| scales.iter().fold(F::ZERO, |a, &b| a.add(b));
+    let r = if hidden {
+        // Each witness factor leaves as (1 - x) v + x pad for the masking
+        // variable x, and the summand carries the factor 1 - X.
+        let mut values = Vec::with_capacity(opened.len());
+        for &(i, j) in &opened {
+            values.push((sess.truth(Query::At(i, j))?, sess.alloc()));
+        }
+        let x = sess.extra(tr, &mut st, degree + 1, |pads| {
+            let mut grid = Vec::with_capacity(degree + 2);
+            for t in 0..degree as u64 + 2 {
+                let keep = sub60(1, t);
+                let mut terms = scales.clone();
+                for (&(i, _), &(v, k)) in opened.iter().zip(&values) {
+                    let pad = pads.get(k as usize)?.scale(t);
+                    terms[i] = terms[i].mul(v.scale(keep).add(pad));
+                }
+                grid.push(total(&terms).scale(keep));
+            }
+            Some(grid)
+        })?;
+        for (&(i, j), (v, k)) in opened.iter().zip(values) {
+            let (sent, v) = sess.blind(tr, x, k, v)?;
+            scales[i] = scales[i].mul(sent);
+            forms.push((rows[i].t, &rows[i].factors[j], v));
+        }
+        let (mut r, end) = sess.finish(st)?;
+        r.pop()?;
+        let sum = total(&scales).mul(F::ONE.sub(x));
+        sess.oblige(tr, &end.add_public(F::ZERO.sub(sum)))?;
+        r
+    } else {
+        let (r, end) = sess.finish(st)?;
+        for &(i, j) in &opened {
+            let x = sess.send(tr, Query::At(i, j))?;
+            scales[i] = scales[i].mul(x.c);
+            forms.push((rows[i].t, &rows[i].factors[j], x));
+        }
+        if total(&scales) != end.c {
+            return None;
+        }
+        r
+    };
     let mut op = Opening {
         r,
         weights: s
@@ -792,13 +956,14 @@ pub fn links(
             .map(|t| vec![F::ZERO; t.num_wires as usize])
             .collect(),
         z: vec![],
+        z_pad: 0,
     };
-    let mut rhs = F::ZERO;
+    let mut rhs = Aff::default();
     let mut ordinary = Vec::new();
     let mut runs = vec![false; s.tables.len()];
     for (t, factor, x) in forms {
         let mix = tr.draw_e4(b"column-batch");
-        rhs = rhs.add(mix.mul(x));
+        rhs = rhs.add(&x.scale(mix));
         match factor {
             Factor::Limbs(limbs) => {
                 runs[t] = true;
@@ -818,14 +983,17 @@ pub fn links(
             op.weights[t][i] = op.weights[t][i].add(mix.mul(w));
         }
     }
-    // Send the partials in the clear, before any alpha coins.
-    let mut lhs = F::ZERO;
+    // Send the partials before any alpha coins: in the clear, or each
+    // under its own pad.
+    op.z_pad = sess.pads();
+    let mut lhs = Aff::default();
     for (a, e) in eq_table(&op.r[..bits(l.k)]).into_iter().enumerate() {
-        let z = send(io, tr, Query::Partial(&op, a))?;
-        lhs = lhs.add(e.mul(z));
-        op.z.push(z);
+        let z = sess.send(tr, Query::Partial(&op, a))?;
+        op.z.push(z.c);
+        lhs = lhs.add(&z.scale(e));
     }
-    (lhs == rhs).then_some(op)
+    sess.oblige(tr, &lhs.sub(&rhs))?;
+    Some(op)
 }
 
 pub fn projection(
@@ -850,14 +1018,17 @@ pub fn projection(
             .fold(F::ZERO, |v, (&x, &k)| v.add(x.scale(signed60(k.into()))));
         claim = claim.add(weight.mul(value));
     }
-    let (r, c) = reduce(
-        io,
+    let mut sess = Session::clear(io);
+    let st = sess.reduce(
         tr,
         Work::Projection(j, &eta, &beta, z),
-        claim,
+        Aff::public(claim),
         bits(z.len()),
         2,
+        0,
     )?;
+    let (r, c) = sess.finish(st)?;
+    let c = c.c;
     let left = j.evaluate(&eta, &r)?;
     let mut right = F::ZERO;
     for (e, row) in eq_table(&r).iter().zip(z) {

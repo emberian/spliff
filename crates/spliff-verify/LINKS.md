@@ -7,8 +7,11 @@ column tags without replay. A link claim can enter the opening in two ways.
 
 | SPLF60 path | How the verifier binds the link claim |
 | --- | --- |
-| Direct, `columns = 1` | Transpose the claim into linear equations on the committed row bits. |
-| Folded, `columns = 3` | Bind the partial evaluations to the committed folded matrix through the PCS opening. |
+| Direct, `columns = 1` | Transpose the claim into linear equations on the committed row bits and link pads. The link transcript is sent under those pads. |
+| Folded, `columns = 3` | Bind the partial evaluations to the committed folded matrix through the PCS opening. The link transcript is in the clear. |
+
+`VerifierKey::masks_transcript` reports which of the two a receipt is.
+`try_prove_hiding` produces only the first.
 
 The prover uses a standalone fold for large linked jobs, including an RV64IM
 run with 65,536 retirements. Both the linked RV64IM example and the unlinked
@@ -26,7 +29,8 @@ proofs continue with the next E4 message and pad only at the end.
 
 Regenerate receipts containing the former Slot8 link messages. SPLF60
 keeps its outer header and separates nonlinear links with the
-`links/e4/v1` transcript label. Direct row links use `pm60/row-links/e4/v1`.
+`links/e4/v1` transcript label for clear links and `links/e4/hiding/v1`
+for hiding ones. Direct row links use `pm60/row-links/e4/v2`.
 The explicit format uses SPLL60 version 2.
 
 With fresh uniform interactive challenges, the [sumcheck error bound
@@ -54,9 +58,10 @@ last active row of its predecessor. Its coordinate count is
 including chunks declared only on a port. Zero- and one-chunk Shout
 descriptors add no value messages. The relation must express any uses
 of those values as linear equations on the active wire or indicators.
-Nonlinear links reduce to one E4 partial. Its four
-base-field coordinates become four linear equations in the same matrix
-sumcheck. The prover and verifier use the same checked layout throughout.
+Nonlinear links run the hiding transcript below and reduce to one E4
+equation on the committed rows and pads. Its four base-field coordinates
+become four linear equations in the same matrix sumcheck. The prover and
+verifier use the same checked layout throughout.
 
 In a standalone fold, a common panel width K lets the tables share column
 weights. The prover commits to PM60 block images before the tensor Bin1
@@ -77,6 +82,65 @@ The optional `SPLIFF-APP\x01` trailer follows the dense public bits.
 The shared statement check matches the relation name and all active
 row counts. Applications must enforce their intended counts when they
 omit the trailer.
+
+## Hiding link transcript
+
+A direct receipt sends no link value that depends on the witness without
+a pad. The pads are E4 elements committed by the terminal root: sixteen
+coordinates each, placed after the witness rows, four centered 15-bit
+digits per base-field coefficient of a residue drawn below p by
+rejection. The root is absorbed before the first link challenge. The
+number of pads depends on the relation and the row counts only
+(`links::protocol::pad_count`, a run of the verifier's schedule with no
+messages).
+
+| Message | Clear transcript | Hiding transcript |
+| --- | --- | --- |
+| Claimed read (Shout column, Twist value, operand) | v | v + pad |
+| Round of a sumcheck over n variables, degree d | q(0), …, q(d) | q + A + g on the same grid |
+| Final evaluations at the sumcheck point | each v | (1 − x) v + x pad, after one more round with coin x |
+| Column partial | z | z + pad |
+
+The round mask comes from G = c₀ + Σᵢ 2^(i−n+1) gᵢ(Xᵢ). Each gᵢ is
+u(1 − 2X) + Σ_{k≥2} v_k X(X − 1)X^(k−2) with d fresh pads, so it sums
+to zero on {0, 1} and spans every such polynomial of degree d. The
+constant pad c₀ hides the claimed sum, which is itself a combination
+of hidden reads. The first message is uniform. Each later one is
+uniform among the polynomials that continue the previous round.
+
+The verifier never multiplies two hidden values. Where the clear
+protocol does (the access and prefix evaluations after the Twist time
+rounds, the histogram and memory value of an operand read, the factors
+of a row term), the summand gets one more variable X: every witness
+factor f becomes (1 − X) f + X pad and the term is multiplied by
+1 − X. The Boolean sum is unchanged, the degree rises by one in that
+round only, and at the coin x ≠ 0 each sent factor is uniform. The
+product is then taken on the sent values. For an operand read the
+histogram at the index point becomes a row claim of its own with a
+fresh coefficient, so no row term carries a hidden coefficient.
+
+What the verifier cannot check on sent values is linear in the pads
+with public coefficients: the first-round sum of each sumcheck, the
+final value of each masked sumcheck, and the equality of the batched
+factor evaluations with the column partial. `hiding::Ledger` batches
+these equations as they arise, each with a coin drawn after the
+messages that fix it. The direct verifier adds the tie of the partial
+to the committed rows and puts the single resulting E4 equation into
+the matrix as four rows. The masked matrix sumcheck and the terminal
+opening then cover the pads exactly as they cover the witness bits.
+
+Soundness is that of the clear transcript on f + G: the pads are fixed
+by the root before every coin, each added round contributes (d + 1) / p⁴,
+and a failing equation survives the batch with probability at most
+1 / p⁴ per equation. Given uniform pads, the link messages of a receipt
+have the same distribution for every witness of the statement. What
+remains is the hiding of the root and of the terminal opening, as for a
+direct receipt without links ([TERMINAL.md](TERMINAL.md)).
+
+Folded receipts still run the clear transcript. Their tree commitments
+are deterministic in the witness, so pads on the link messages alone
+would hide nothing there. `links::protocol::links_hiding` with a
+committed pad segment is the entry point for a hiding folded format.
 
 ## Explicit SPLL60 responses
 

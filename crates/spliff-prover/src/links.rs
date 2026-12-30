@@ -1,5 +1,8 @@
-//! Shared-column prover for the linked explicit-response fold. This is
-//! a public-witness protocol. It discloses unmasked linear combinations.
+//! Shared-column prover for the linked explicit-response fold. `prove`,
+//! `prove_with_engine` and `stage1` are a public-witness protocol: they
+//! disclose unmasked linear combinations. `direct` runs the same link
+//! schedule for a direct PM60 receipt under committed pads and discloses
+//! none.
 use crate::{stage1::GlobalFold, FusedTableEngine, ProveError, TableInputStream};
 use rayon::prelude::*;
 use spliff_core::{
@@ -472,14 +475,58 @@ fn execute(
     ))
 }
 
+/// Append `count` uniform E4 pads to the vector about to be committed.
+/// Each coefficient is drawn below P60 from the OS and stored as four
+/// centered 15-bit digits, so the committed residue is exactly uniform.
+pub(crate) fn draw_pads(x: &mut Vec<i64>, count: usize) -> Result<(), ProveError> {
+    use spliff_core::field::P60;
+    use spliff_verify::sumcheck::LIMBS;
+    const MASK: u64 = (1 << 60) - 1;
+    let mut bytes = vec![0u8; 8 * 4 * count];
+    getrandom::fill(&mut bytes).map_err(|_| ProveError::Entropy)?;
+    x.reserve(4 * LIMBS * count);
+    for chunk in bytes.chunks_exact(8) {
+        let mut v = u64::from_le_bytes(chunk.try_into().unwrap()) & MASK;
+        while v >= P60 {
+            let mut retry = [0u8; 8];
+            getrandom::fill(&mut retry).map_err(|_| ProveError::Entropy)?;
+            v = u64::from_le_bytes(retry) & MASK;
+        }
+        x.extend((0..LIMBS).map(|j| ((v >> (15 * j)) & 32767) as i64 - 16384));
+    }
+    Ok(())
+}
+
+/// The pads as the matrix rows of `small_links::tie` read them.
+fn pad_values(coords: &[i64]) -> Vec<F> {
+    use spliff_core::field::{add60, mul60};
+    use spliff_verify::{
+        small_links::PAD_COORDS,
+        sumcheck::{DIGITS, LIMBS},
+    };
+    coords
+        .chunks_exact(PAD_COORDS)
+        .map(|pad| {
+            F(core::array::from_fn(|i| {
+                DIGITS
+                    .into_iter()
+                    .zip(&pad[i * LIMBS..])
+                    .fold(0, |v, (d, &x)| add60(v, mul60(d, signed60(x.into()))))
+            }))
+        })
+        .collect()
+}
+
 pub(crate) fn direct(
     sys: &mut spliff_verify::relation::System,
     s: &SrelBundle,
     l: &Layout,
     tr: &mut Transcript,
     x: &[i64],
+    pads: usize,
 ) -> Option<Vec<(Slot8, Slot8)>> {
-    // The direct layout is a single column, followed in x by padding and masks.
+    // The direct layout is a single column, followed in x by the link
+    // pads, then padding and the terminal bank.
     if l.k != 1 || l.m != sys.coords {
         return None;
     }
