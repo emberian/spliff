@@ -1,6 +1,22 @@
 #pragma once
 #include "../../prover/apple-metal/split.hpp"
-#include <spliff/libspliff.hpp>
+#include <spliff/outer_pcs.hpp>
+
+// The same generated p61-prefix adapter as the RV64 prover. Only the
+// CUDA writer instantiates its device workspace. Both readers use the
+// host code and derive their parameters from the public shape.
+using spliff::i8, spliff::u8, spliff::u16, spliff::u32, spliff::i32,
+      spliff::i64, spliff::u64, spliff::u128, spliff::i128;
+inline double ms() { return spliff::now_ms(); }
+#define RV_RUNS
+#ifdef SLOT_CUDA
+#define RV_DISCRETE
+#endif
+#include "compact36.hpp"
+#undef RV_RUNS
+#ifdef SLOT_CUDA
+#undef RV_DISCRETE
+#endif
 
 // The packed Metal kernels and their adjoints work over p61. Keep that
 // arithmetic private. A phase publishes a blinded R36 root of its p61
@@ -44,32 +60,21 @@ struct RowWire : paired::Wire {
 
 namespace slot::tucked {
 using namespace paired;
-using Bank = PlanarLibraBankLayout;
-using Plan = PlanarHop0Layout;
-using Root36 = array<u64, 6 * D>;
-constexpr int rank = 20, planes = 10, blind61 = (rank + 28) * D;
-constexpr int rootRings = rank * planes + Plan::R_ROOT_BLIND;
+constexpr int rank = 20, blind61 = (rank + 28) * D;
 // A native column covers one half of the R36 key. Both halves of
 // each ordered block get independent rotation challenges.
-constexpr int fold_rows = 65536;
+constexpr int fold_rows = 65536, page_rings = fold_rows / D;
 constexpr int heights61[] = {fold_rows, fold_rows, fold_rows, 32768};
-constexpr int widths[] = {10, 7, 6, 5};
-constexpr int fold_planes = 5;
-static_assert(85LL * 85 * 85 * 85 * 85 / 2 > 32768LL * 65537);
-// The response is a sum across all leaf columns. More columns shorten
-// that sum's vector, at a cost of m*rank + m*m published rings.
-constexpr int max_leaf_columns = 3;
-static_assert(36 - rank - max_leaf_columns >= 11);
 constexpr int depth = std::size(heights61);
 constexpr int early = 3 + 2 * (depth - 1);
-static_assert(D == 64 && rankFirst == rank && Q36 == (1ULL << 36) - 303);
-static_assert(SPLIFF_WIRE_VERSION == 4 && Plan::R_CARRY_GRP == 5);
-static_assert(std::size(widths) <= Bank::MAX_K0_STEPS);
-// Each column uses at most one block of public key material.
 constexpr int period36 = StreamMatrix36::SHARED_BLK_RINGS;
-static_assert(rootRings <= period36 && Bank::U_LIBRA_RINGS <= period36 &&
-              Plan::U_BLK_RINGS <= period36);
-inline void one_period(int rings) { require(rings <= period36, "R36 column exceeds one block"); }
+static_assert(D == 64 && rankFirst == rank && Q36 == compact36::Q36);
+static_assert(PRIME61 == compact36::P && compact36::cols[4] == 3);
+static_assert(compact36::LeafRank == 27 && compact36::Wide == 12);
+
+#ifndef SPLIFF_ENABLE_METAL
+extern "C" void slot_projection_xof(const blake3_hasher *, void *, size_t, uint64_t);
+#endif
 
 // Native verification uses the same coordinates for key pages,
 // image blocks and execution planes. Preserve both Kronecker factors.
@@ -79,7 +84,7 @@ struct NativePoint : paired::Point {
     // Number of leading rings contracted directly, outside Point::hi.
     int origin = 0;
     explicit NativePoint(span<const F> r) : paired::Point(r.first(6)), coords(r),
-        within(build_eq_fp3(r.subspan(6, 11))), page(build_eq_fp3(r.subspan(17))) {}
+        within(build_eq_fp3(r.subspan(6, 10))), page(build_eq_fp3(r.subspan(16))) {}
 
 #ifndef SPLIFF_ENABLE_METAL
     // Stream exactly the XOF ranges used by Projection::expand. Decode
@@ -104,7 +109,7 @@ struct NativePoint : paired::Point {
             array<u64, 2> planes[projections][chunk];
             int first = task * chunk, len = std::min(n - first, chunk);
             for (int k = 0; k < projections; ++k)
-                seed.get(planes[k], len * 16, 16ULL * (k * n + first));
+                slot_projection_xof(&seed.h, planes[k], len * 16, 16ULL * (k * n + first));
             F acc{};
             for (int j = 0; j < len; ++j) {
                 u128 a = 0, b = 0, c = 0;
@@ -131,22 +136,22 @@ struct NativePoint : paired::Point {
     // final page. Each column weight is independent of its page number.
     Weights pages(int base, int stride, int count, int length, span<const F> mix) const {
         base += origin;
-        int first = base / period36, shift = base % period36;
-        int tail = length - (count - 1) * period36;
-        require(tail > 0 && tail <= period36, "native page tail");
-        F sums[2]{};
-        for (int i = 0; i < count - 1; ++i) {
-            sums[0] = sums[0] + mix[i] * page[first + i * stride];
-            if (shift)
-                sums[1] = sums[1] + mix[i] * page[first + i * stride + 1];
-        }
-        Weights out(period36);
-        for (int i = 0; i < period36; ++i) {
+        require(stride == 1 || stride == 2, "native page stride");
+        int width = page_rings * stride;
+        int first = base / page_rings, shift = base % page_rings;
+        int tail = length - (count - 1) * width;
+        require(tail > 0 && tail <= width, "native page tail");
+        F sums[3]{};
+        for (int i = 0; i < count - 1; ++i)
+            for (int j = 0; j < stride + (shift != 0); ++j)
+                sums[j] = sums[j] + mix[i] * page[first + i * stride + j];
+        Weights out(width);
+        for (int i = 0; i < width; ++i) {
             int j = i + shift;
-            F x = sums[j / period36];
+            F x = sums[j / page_rings];
             if (i < tail)
-                x = x + mix[count - 1] * page[first + (count - 1) * stride + j / period36];
-            out[i] = x * within[j % period36];
+                x = x + mix[count - 1] * page[first + (count - 1) * stride + j / page_rings];
+            out[i] = x * within[j % page_rings];
         }
         return out;
     }
@@ -156,66 +161,146 @@ inline void parameters(Hash &tr) {
     tr.put(PRIME61);
     tr.put(Q36);
     tr.put(period36);
+    tr.put(page_rings);
     tr.put(heights61);
-    tr.put(widths);
     tr.put(rank);
-    tr.put(planes);
-    tr.put(fold_planes);
     tr.put(blind61);
-    tr.put(rootRings);
-    tr.put(SPLIFF_WIRE_VERSION);
+    tr.put(compact36::Root);
+    tr.put(compact36::Blind);
+    tr.put(compact36::cols);
+    tr.put(compact36::ranks);
+    tr.put(compact36::planes);
+    tr.put(compact36::Wide);
+    tr.put(compact36::LeafBlind);
 }
 
-inline void blind85(i8 *dst, size_t n) {
-    // Rejection keeps all 85 digits equiprobable.
-    array<u8, 1024> buf;
-    while (n) {
-        arc4random_buf(buf.data(), buf.size());
-        for (u8 b : buf)
-            if (b != 255) {
-                *dst++ = i8(int(b % 85) - 42);
-                if (!--n)
-                    return;
-            }
-    }
+#ifdef SLOT_CUDA
+inline double cap_ms;
+inline void start_device() {
+    static thread_local compact36::Device device(dev::device().module, cap_ms);
+    cap_ms = 0;
 }
-
-template <size_t N> void publish(Wire &w, Transcript &tr, array<u64, N> &v) {
-    static_assert(N % 2 == 0);
-    if (gpu) {
-        BitWriter enc;
-        enc.put_u36_vec(v.data(), N);
-        w.data(enc.buf.data(), enc.buf.size());
-    } else {
-        array<u8, N * 36 / 8> packed;
-        w.data(packed.data(), packed.size());
-        BitReader dec(packed.data(), packed.size());
-        require(dec.get_u36_vec(v.data(), N) && dec.at_exact_end(), "R36 root encoding");
-    }
-    tr.h.put(v);
-}
-
-// We commit one randomised inner image per phase. The actual images, their
-// digit planes and the opening randomness stay in the hop-zero witness.
-struct Phases {
-    bool self_check = false;
-    int omitted = 0;
-    u8 columns = max_leaf_columns;
-    void profile(Wire &wire, Transcript &tr) {
-#ifdef SPLIFF_ENABLE_METAL
-        if (auto requested = getenv("SLOT_LEAF_COLUMNS")) {
-            require(std::string_view(requested) == "2" || std::string_view(requested) == "3",
-                    "SLOT_LEAF_COLUMNS must be 2 or 3");
-            columns = requested[0] - '0';
-        }
 #endif
-        wire.data(&columns, 1);
-        require(columns == 2 || columns == max_leaf_columns, "terminal profile");
-        tr.h.put(columns);
+
+// All offsets refer to one append-only vector. First come the blinded
+// p61 images in wire order, then the last sumcheck's T, mask, E and Z.
+// The first dependent challenge always sees the entire encoded root.
+struct Phases {
+    int omitted = 0, bound = 0;
+    bool self_check = false;
+    compact36::Opening proof;
+    // Five balanced base-7225 limbs fit every centered p61 scalar and
+    // map exactly to ten base-85 digits in the shared two-plane codec.
+    static constexpr int base = 85 * 85, digits61 = 5;
+    static constexpr int image_length = rank * D * digits61;
+    static void split(i64 v, i32 *dst) {
+        for (int i = 0; i < digits61; ++i) {
+            int d = int(v % base);
+            d += d < -base / 2 ? base : d > base / 2 ? -base : 0;
+            dst[i] = d;
+            v = (v - d) / base;
+        }
+        require(v == 0, "p61 image range");
     }
-    StreamMatrix36 key{"solcap/slot/phase/v4", 0};
-    vector<Root36> roots;
-    vector<i8> digits;
+    void profile(Wire &wire, Transcript &tr) {
+        u8 columns = compact36::cols[4];
+        wire.fixed(columns);
+        tr.h.put(columns);
+#ifdef SLOT_CUDA
+        start_device();
+#endif
+        if (gpu)
+            proof.coins.seed.put(os_urandom_32());
+    }
+    void seal(const i32 *x, int n, int planes, Wire &wire, Transcript &tr) {
+        require(n > 0 && n % D == 0, "R36 prefix alignment");
+        array<u8, compact36::Opening::rootBytes> root{};
+        if (!gpu)
+            wire.data(root.data(), root.size());
+        proof.append(gpu, x, n, bound, planes, root.data());
+        if (gpu)
+            wire.data(root.data(), root.size());
+        tr.h.put(bound);
+        tr.h.put(n);
+        tr.h.put(planes);
+        tr.h.put(root);
+        bound += n;
+    }
+    void fields(const Data &x, Section s, Wire &wire, Transcript &tr) {
+        require(s.d == limbs && s.n % D == 0, "field prefix extent");
+        vector<i32> data(gpu ? s.n * digits61 : 0);
+        if (gpu) {
+            par_for(s.n / D, [&](int r) {
+                for (int j = r * D; j < (r + 1) * D; ++j) {
+                    i64 v = 0;
+                    for (int k = limbs; k-- > 0;)
+                        v = 65536 * v + x.p[s.ix(j) + k * D];
+                    split(v, data.data() + j * digits61);
+                }
+            });
+        }
+        seal(data.data(), s.n * digits61, 2, wire, tr);
+    }
+    // Five signed digits span the entire two-limb reset, including
+    // the negative carry in its high limb.
+    static constexpr int short_digits = 5;
+    static_assert(85LL * 85 * 85 * 85 * 85 / 2 > 32768LL * 65537);
+    void folded(const Data &x, Section z, Wire &wire, Transcript &tr) {
+        require(z.d == 2 && z.n % D == 0, "short fold extent");
+        vector<i32> data(gpu ? z.n * short_digits : 0);
+        if (gpu)
+            par_for(z.n / D, [&](int r) {
+                for (int j = r * D; j < (r + 1) * D; ++j) {
+                    int i = z.ix(j);
+                    i8 d[short_digits];
+                    decomp_base85(x.p[i] + 65536LL * x.p[i + D], short_digits, d);
+                    std::copy_n(d, short_digits, data.data() + j * short_digits);
+                }
+            });
+        seal(data.data(), z.n * short_digits, 1, wire, tr);
+    }
+    int rings() const {
+        auto &last = proof.list.back();
+        return (last.start + last.len) / D + compact36::Aux + compact36::Pad;
+    }
+    // The last 51 free rings do not enter the data or mask evaluation.
+    // Check the rank of that submatrix in all eight field factors.
+    void check_blinding() const {
+        namespace c = compact36;
+        constexpr int rows = c::LeafRank, cols = c::LeafBlind;
+        int n = rings();
+        for (int i = 0; i < int(std::size(c::cols)); ++i) {
+            c::Layout l(i, n, c::cols[i], c::ranks[i], c::planes[i]);
+            n = l.next;
+            if (!l.leaf)
+                continue;
+            vector<array<c::Slots, cols>> a(rows);
+            require(l.n >= cols && l.rank == rows, "leaf dimensions");
+            for (int k = 0; k < rows; ++k)
+                for (int j = 0; j < cols; ++j)
+                    a[k][j] = c::Key::generate(l.id, k, l.n - cols + j);
+            for (int slot = 0; slot < 8; ++slot) {
+                int r = 0;
+                for (int j = 0; j < cols && r < rows; ++j) {
+                    int pivot = r;
+                    while (pivot < rows && a[pivot][j][slot] == c::K{})
+                        ++pivot;
+                    if (pivot == rows)
+                        continue;
+                    if (pivot != r)
+                        std::swap(a[pivot], a[r]);
+                    for (int k = r + 1; k < rows; ++k)
+                        for (int t = j + 1; t < cols; ++t)
+                            a[k][t][slot] = a[k][t][slot] * a[r][j][slot] -
+                                            a[r][t][slot] * a[k][j][slot];
+                    ++r;
+                }
+                require(r == rows, "leaf blinding span");
+            }
+            return;
+        }
+        throw std::runtime_error("missing leaf");
+    }
     struct Claim61 {
         Weights y;
         vector<int> roots;
@@ -245,32 +330,22 @@ struct Phase {
     }
 
     void send(Phases &ph, Data &x, Wire &wire, Transcript &tr) {
-        index = int(ph.roots.size());
-        auto &root = ph.roots.emplace_back();
+        index = int(ph.proof.list.size());
+        require(index < early && ph.bound == index * Phases::image_length, "phase order");
+        array<i32, Phases::image_length> digits;
 #ifdef SPLIFF_ENABLE_METAL
         for (const auto &layer : layers)
             layer.send(x);
         randomDigits(x.p + offset, blind61);
         image = commit(*matrix, x, start);
-        size_t first = ph.digits.size();
-        ph.digits.resize(first + rootRings * D);
-        i8 *dst = ph.digits.data() + first;
-        for (int i = 0; i < rank; ++i) {
-            i64 poly[D];
-            for (int j = 0; j < D; ++j) {
-                u64 v = image[i * D + j];
-                poly[j] = i64(v) - (v > P / 2 ? i64(P) : 0);
-            }
-            pack_ring_planar_i64(poly, planes, dst + i * planes * D);
+        for (int i = 0; i < rank * D; ++i) {
+            i64 v = i64(image[i]) - (image[i] > P / 2 ? i64(P) : 0);
+            Phases::split(v, digits.data() + i * Phases::digits61);
         }
-        blind85(dst + rank * planes * D, Plan::R_ROOT_BLIND * D);
-        Values out;
-        ph.key.commit_cols_fast_slots(dst, rootRings * D, 1, rootRings, 6, out);
-        std::copy(out.begin(), out.end(), root.begin());
 #else
         (void)x;
 #endif
-        publish(wire, tr, root);
+        ph.seal(gpu ? digits.data() : nullptr, digits.size(), 2, wire, tr);
     }
 
     // Retain the wire index even when a root opens in a later reduction.
@@ -308,282 +383,70 @@ struct Phase {
     }
 };
 
-// The last native fold lands directly in the three libspliff sections.
-// u1 holds T and the linear mask, u2 the evaluations, u3 the folded
-// digits and earlier images. The three carry chains follow u3 so their
-// weights are drawn only once the first cascade commitment binds them.
-struct Cap {
-    Plan h{0, 0, 0, 0, 0, 0, 0};
-    OuterCascadeSpec spec;
-    // Reuse only the public page and limb tables between resident proofs.
-    // The masks, seed, digit planes and response belong to this instance.
-    // libspliff uses the final key in the vector for the leaf equations,
-    // so the cache must have precisely the selected number of hops.
-    static const OuterPublicKeys &public_keys(int columns) {
-        require(columns == 2 || columns == max_leaf_columns, "terminal columns");
-        static thread_local const OuterPublicKeys keys(std::size(widths), gpu);
-        return keys;
-    }
-    const OuterPublicKeys &pk;
-    SuccinctProofWire proof;
-    vector<i8> w, bank;
-    vector<LibraMaskK0> masks;
-    Digest seed{};
-    int images, carries;
-    Cap(int nt, int ne, int nz, int columns) : pk(public_keys(columns)) {
-        constexpr int block = Plan::U_BLK_RINGS, mid = Plan::U_BLK_KB * 6;
-        require(nt % (D * limbs) == 0 && ne % (D * limbs) == 0 && nz % (2 * D) == 0,
-                "terminal plane alignment");
-        h.r_u1_raw = nt / (D * limbs) * planes;
-        h.n_u1_blks = ceildiv(h.r_u1_raw, block);
-        h.r_u1_mid = h.n_u1_blks * mid;
-        h.r_u1_top_tot = h.r_u1_mid + Plan::R_ROOT_BLIND;
-        h.r_u1_tot = h.r_u1_raw + h.r_u1_top_tot;
-        h.r_u2_start = h.r_u1_tot;
-        h.r_u2_tot = ne / (D * limbs) * planes + h.r_u2_blind;
-        h.r_u3_start = h.r_u2_start + h.r_u2_tot;
-        images = h.r_u3_start + nz / (2 * D) * fold_planes;
-        h.r_u3_raw = images - h.r_u3_start + early * rootRings;
-        h.n_u3_blks = ceildiv(h.r_u3_raw, block);
-        h.r_u3_mid = h.n_u3_blks * mid;
-        h.r_u3_top_tot = h.r_u3_mid + Plan::R_ROOT_BLIND;
-        h.r_u3_tot = h.r_u3_raw + h.r_u3_top_tot;
-        carries = h.r_u3_start + h.r_u3_tot;
-        // The library opens u3 on the flat rings below r_dc_start.
-        h.r_dc_start = carries;
-        h.r_p61_carries_start = carries;
-        h.r_p61_carries = 3 * Plan::R_CARRY_GRP;
-        h.total_rings = carries + h.r_p61_carries;
-
-        // Only active K0 rounds enter this bank. The native p61 masks
-        // are already in the exact bridge. The rounded bank size affects
-        // subsequent heights, so solve the small monotone recurrence.
-        spec.r0_rings = h.total_rings;
-        auto &masks_layout = spec.bank;
-        masks_layout.s1_rings = 0;
-        masks_layout.first_var.fill(0);
-        int n;
-        for (;;) {
-            int reserved = masks_layout.committed();
-            n = h.total_rings;
-            spec.steps.clear();
-            auto hops = span(widths).first(pk.hop_keys.size());
-            for (int m : hops) {
-                int r = ceildiv(n, m) + 3;
-                int kb = spec.steps.empty() ? 22 : rank;
-                int dz = m >= 12 ? 3 : 2;
-                size_t i = spec.steps.size();
-                int count = 3 + lg(r) + lg(m);
-                require(count <= Bank::capacity(i), "Libra capacity");
-                masks_layout.first_var[i + 1] = masks_layout.first_var[i] + count;
-                spec.steps.push_back({m, r, kb, 6, dz});
-                PlanarStepInputLayout step(m, r, kb, dz);
-                require(r * D <= fold_rows, "R36 fold height");
-                one_period(step.u_pre_rings);
-                one_period(step.u_post_rings);
-                n = step.total_active_rings + reserved;
-            }
-            auto &offset = masks_layout.first_var;
-            std::fill(offset.begin() + spec.steps.size() + 1, offset.end(), offset[spec.steps.size()]);
-            if (reserved == masks_layout.committed())
-                break;
+// A phase's contribution to the initial claim is disclosed only as
+// a difference. Bind these differences by independent Fp3 weights after
+// the last fold root, including every limb of each original image.
+inline void finish(Phases &ph, System &eq, Section z, RowWire &wire, Transcript &tr) {
+    constexpr int start = early * Phases::image_length;
+    require(ph.proof.list.size() == early + 3 && ph.claims.size() == depth &&
+                z.off % (D * limbs) == 0 && z.off + z.len() == int(eq.q.size()), "terminal layout");
+    Weights q(ph.bound);
+    auto weights = [&](int dst, F a) {
+        for (int k = 0; k < Phases::digits61; ++k) {
+            q[dst + k] = a;
+            a = a.times(Phases::base);
         }
-        spec.m_leaf = columns;
-        spec.kb_leaf = rank;
-        spec.r_leaf = ceildiv(n + Bank::R_S1_QUO + 2, spec.m_leaf) + 36;
-        one_period(h.r_u1_top_tot);
-        one_period(h.r_u2_tot);
-        one_period(h.r_u3_top_tot);
-        require(spec.r_leaf * D <= fold_rows, "R36 leaf height");
-        spec.cdt_level = 11;
-        spec.leaf_var = CdtGaussianSampler::variance_for_level(spec.cdt_level);
-        spec.leaf_linf_bound = 14500000;
-        spec.leaf_l2_sq_bound = u128(spec.leaf_var) * spec.r_leaf * D * 135 / 100;
-        if (!gpu)
-            return;
-        seed = os_urandom_32();
-        w.resize(h.total_rings * D);
-        bank.resize(masks_layout.total() * D);
-        for (auto &s : spec.steps)
-            masks.emplace_back(3 + lg(s.r_col) + lg(s.m_cols), seed, 100 + int(masks.size()));
-        masks_layout.pack(masks, bank);
-        blind85(bank.data() + masks_layout.blind_offset() * D, Bank::R_ULIB_LHL * D);
-        Hash otp("solcap/slot/libra-otp/v4");
-        otp.put(seed);
-        pack_otp_7coords_planar(otp, bank.data() + masks_layout.otp_offset() * D);
-        Values out;
-        pk.root_ulibra.commit_cols_fast_slots(bank.data(), masks_layout.committed() * D, 1,
-                                              masks_layout.committed(), 10, out);
-        std::copy(out.begin(), out.end(), proof.u_libra.begin());
-    }
-
-    // U selects the first m independent blinding coordinates in each
-    // column. Check that the remaining coordinates span every T coordinate over
-    // each of the eight fields. The two cancellation rings are data.
-    void check_blinding() const {
-        // For both profiles check a sufficient common subset of the
-        // free blinding rings, disjoint from all evaluation columns.
-        constexpr int free_cols = 36 - max_leaf_columns;
-        using Row = array<K0_36, free_cols>;
-        vector<array<Row, rank>> a(8);
-        for (int k = 0; k < rank; ++k)
-            for (int j = 0; j < free_cols; ++j) {
-                u64 raw[D];
-                pk.leaf_key.expand_poly(k, spec.r_leaf - free_cols + j, raw);
-                for (int s = 0; s < 8; ++s)
-                    std::copy_n(raw + 8 * s, 8, a[s][k][j].c.data());
-            }
-        for (auto &slot : a) {
-            int row = 0;
-            for (int j = 0; j < free_cols && row < rank; ++j) {
-                int pivot = row;
-                while (pivot < rank && slot[pivot][j] == K0_36{})
-                    ++pivot;
-                if (pivot == rank)
-                    continue;
-                std::swap(slot[row], slot[pivot]);
-                for (int i = row + 1; i < rank; ++i)
-                    for (int k = j + 1; k < free_cols; ++k)
-                        slot[i][k] = slot[i][k] * slot[row][j] - slot[row][k] * slot[i][j];
-                ++row;
-            }
-            require(row == rank, "leaf blinding span");
+    };
+    // The last T, mask and E are linear in the recomposed value. Check
+    // this for every original limb, then change radix on both sides.
+    Section fields{0, z.off / limbs};
+    int end = start + fields.n * Phases::digits61;
+    require(end + z.n * Phases::short_digits == ph.bound, "terminal coefficient count");
+    for (int j = 0; j < fields.n; ++j) {
+        int i = fields.ix(j);
+        F a = eq.q[i];
+        weights(start + j * Phases::digits61, a);
+        for (int k = 1; k < limbs; ++k) {
+            a = a.times(65536);
+            require(a == eq.q[i + k * D], "terminal limb weight");
         }
     }
-
-    // R36 is a product of fields. Check the actual leaf challenges in
-    // all eight factors using the library's Schnorr expansion.
-    void check_units() const {
-        Hash xof(PC_WIRE_PREFIX "/schnorr_leaf_c/v4");
-        xof.put(proof.leaf_chal_seed);
-        for (int j = 0; j < spec.m_leaf; ++j) {
-            auto c = sample_challenge_c64(xof, "leaf_c", j);
-            u64 poly[D];
-            for (int k = 0; k < D; ++k)
-                poly[k] = q36_from_signed(c[k]);
-            for (auto v : ring36().poly_to_slots_k0(poly))
-                require(!(v == K0_36{}), "nonunit leaf challenge");
+    for (int j = 0; j < z.n; ++j) {
+        int i = z.ix(j);
+        F a = eq.q[i];
+        require(a.times(65536) == eq.q[i + D], "reset limb weight");
+        for (int k = 0; k < Phases::short_digits; ++k) {
+            q[end + j * Phases::short_digits + k] = a;
+            a = a.times(85);
         }
     }
-
-    // T, E and the mask are centered p61 values in four signed
-    // base-65536 limbs. The short fold has two limbs. Recompose each
-    // integer once before changing radix, including negative carries.
-    void pack(const Data &x, Section src, int dst, int count) {
-        require(src.off + src.len() <= int(x.n), "terminal plane range");
-        par_for(src.n / D, [&](int r) {
-            i64 v[D]{};
-            for (int limb = src.d - 1; limb >= 0; --limb) {
-                auto p = x.p + src.off + (r * src.d + limb) * D;
-                for (int j = 0; j < D; ++j)
-                    v[j] = v[j] * 65536 + p[j];
-            }
-            pack_ring_planar_i64(v, count, w.data() + (dst + count * r) * D);
-        });
-    }
-    void pre(const Data &x, int n, Wire &wire, Transcript &tr) {
-        tr.h.put(h.total_rings);
-        tr.h.put(spec.bank.first_var);
-        tr.h.put(spec.bank.committed());
-        for (auto step : spec.steps) {
-            tr.h.put(step.m_cols);
-            tr.h.put(step.r_col);
-            tr.h.put(step.kb);
-            tr.h.put(step.kb0);
-            tr.h.put(step.dz);
+    array<bool, early> used{};
+    F rhs = eq.rhs;
+    for (auto &claim : ph.claims) {
+        F rho = eq.rng.field();
+        rhs = rhs + rho * claim.target;
+        require(claim.y.size() == claim.roots.size() * rank * D, "phase weights");
+        for (size_t i = 0; i < claim.roots.size(); ++i) {
+            int idx = claim.roots[i];
+            require(idx >= 0 && idx < early && !used[idx], "phase index");
+            used[idx] = true;
+            for (int j = 0; j < rank * D; ++j)
+                weights(idx * Phases::image_length + j * Phases::digits61,
+                        claim.y[i * rank * D + j] * rho);
         }
-        tr.h.put(spec.m_leaf);
-        tr.h.put(spec.kb_leaf);
-        tr.h.put(spec.r_leaf);
-        tr.h.put(spec.cdt_level);
-        tr.h.put(spec.leaf_var);
-        tr.h.put(spec.leaf_linf_bound);
-        tr.h.put(spec.leaf_l2_sq_bound);
-        if (gpu) {
-            pack(x, {0, n / limbs, limbs}, 0, planes);
-            commit_two_tier_planar(pk.root_u1_blk, pk.root_u1, 0, h.r_u1_raw, h.n_u1_blks, h.r_u1_mid,
-                                   h.r_u1_top_tot, "solcap/slot/pre/v4", seed, w, proof.u1_pre_j);
-        }
-        publish(wire, tr, proof.u1_pre_j);
-        publish(wire, tr, proof.u_libra);
     }
-    void post(const Data &x, Section e, Wire &wire, Transcript &tr) {
-        if (gpu) {
-            pack(x, e, h.r_u2_start, planes);
-            i8 *p = w.data() + (h.r_u3_start - h.r_u2_blind) * D;
-            blind85(p, Plan::R_ROOT_BLIND * D);
-            Hash otp("solcap/slot/otp/v4");
-            otp.put(seed);
-            pack_otp_7coords_planar(otp, p + Plan::R_ROOT_BLIND * D);
-            Values out;
-            pk.root_u2.commit_cols_fast_slots(w.data() + h.r_u2_start * D, h.r_u2_tot * D, 1, h.r_u2_tot,
-                                              6, out);
-            std::copy(out.begin(), out.end(), proof.u2_post_j.begin());
-        }
-        publish(wire, tr, proof.u2_post_j);
-    }
-
-    void folded(const Data &x, Section z, const Phases &ph, Wire &wire, Transcript &tr) {
-        require(ph.roots.size() == early && ph.claims.size() == depth, "phase count");
-        if (gpu) {
-            pack(x, z, h.r_u3_start, fold_planes);
-            std::copy(ph.digits.begin(), ph.digits.end(), w.begin() + images * D);
-            commit_two_tier_planar(pk.root_u3_blk, pk.root_u3, h.r_u3_start, h.r_u3_raw, h.n_u3_blks,
-                                   h.r_u3_mid, h.r_u3_top_tot, "solcap/slot/fold/v4", seed, w,
-                                   proof.u3_post_s1);
-        }
-        publish(wire, tr, proof.u3_post_s1);
-    }
-
-    // Locally fixed lengths and previously transmitted roots replace the
-    // generic cone header. All residues, padding and Rice parameters are
-    // decoded by the same canonical library codec.
-    void encode(Wire &wire) const {
-        BitWriter b;
-        b.put_u36_vec(proof.hop0_lifts.data(), proof.hop0_lifts.size());
-        for (const auto &hop : proof.hops) {
-            b.put_u36_vec(hop.u_pre.data(), hop.u_pre.size());
-            for (const auto &round : hop.rounds)
-                b.put_round_k0_elided(round);
-            b.put_u36_vec(hop.u_post.data(), hop.u_post.size());
-        }
-        b.put_u36_vec(proof.leaf_s1_lifts.data(), proof.leaf_s1_lifts.size());
-        b.put_u36_vec(proof.leaf_t.data(), proof.leaf_t.size());
-        b.put_u36_vec(proof.leaf_z_eval.data(), proof.leaf_z_eval.size());
-        b.put_bytes(proof.leaf_chal_seed.data(), 32);
-        size_t prefix = b.buf.size();
-        b.put_golomb_rice(proof.z_terminal.data(), proof.z_terminal.size());
-        if (getenv("SLOT_PROFILE"))
-            fprintf(stderr, "native %zu B, R36 %zu B, response %zu B (%d rings from %d)\n", wire.pos,
-                    prefix, b.buf.size() - prefix, spec.r_leaf, h.total_rings);
-        wire.data(b.buf.data(), b.buf.size());
-    }
-
-    void decode_wire(Wire &wire) {
-        BitReader b(wire.buf.data() + wire.pos, wire.buf.size() - wire.pos);
-        auto read = [&](auto &x) { require(b.get_u36_vec(x.data(), x.size()), "R36 encoding"); };
-        read(proof.hop0_lifts);
-        for (auto &s : spec.steps) {
-            auto &hop = proof.hops.emplace_back();
-            hop.u_pre.resize(6 * D);
-            hop.u_post.resize(6 * D);
-            read(hop.u_pre);
-            hop.rounds.resize(3 + lg(s.r_col) + lg(s.m_cols));
-            for (auto &round : hop.rounds)
-                require(b.get_round_k0_elided(round), "R36 sumcheck round");
-            read(hop.u_post);
-        }
-        read(proof.leaf_s1_lifts);
-        proof.leaf_t.resize(spec.m_leaf * spec.kb_leaf * D);
-        proof.leaf_z_eval.resize((spec.m_leaf * spec.m_leaf * 8 - 1) * 8);
-        read(proof.leaf_t);
-        read(proof.leaf_z_eval);
-        proof.z_terminal.resize(spec.r_leaf * D);
-        require(b.get_bytes(proof.leaf_chal_seed.data(), 32) &&
-                    b.get_golomb_rice(proof.z_terminal.data(), proof.z_terminal.size()) &&
-                    b.at_exact_end(),
-                "R36 terminal encoding");
-        wire.pos = wire.buf.size();
-    }
-};
+    require(std::all_of(used.begin(), used.end(), [](bool x) { return x; }), "unopened phase");
+    if (ph.self_check)
+        ph.check_blinding();
+    size_t native = wire.pos;
+    int attempts = ph.proof.finish(gpu, tr.h.digest(), q, rhs, wire.buf, wire.pos);
+#ifdef SLOT_CUDA
+    slot_attempts = attempts;
+#else
+    (void)attempts;
+#endif
+    if (getenv("SLOT_PROFILE"))
+        fprintf(stderr, "native %zu B, R36 %zu B, %d input rings\n", native, wire.pos - native,
+                ph.rings());
+}
 } // namespace slot::tucked

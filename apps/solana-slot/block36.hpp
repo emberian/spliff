@@ -13,6 +13,9 @@ inline int low(i64 v) { return int((v + radix / 2) & (radix - 1)) - radix / 2; }
 
 // Both sides use the same 2048 polynomials per rank. Keep the two
 // coefficient halves in transform order for the *integer* opening below.
+#ifdef CAP_EMBEDDED
+extern "C" const i32 slot_block_rows[][128];
+#endif
 struct Key {
     StreamMatrix36 crs{"solcap/slot/packed-block/v6", 0};
 #ifdef SPLIFF_ENABLE_METAL
@@ -153,8 +156,24 @@ struct Commitments {
 #ifdef SLOT_CUDA
         // reserve_tail zeroed the inactive half of the last block.
         Frame frame;
-        auto a = matrix(upload(key.split.a.p, key.split.a.n), width, 2 * rank,
-                        SlotBuffers::digits(x, z.off, blocks * width * D), blocks, 0, 0);
+        auto az = matrix_device(upload(key.split.a.p, key.split.a.n), width, 2 * rank,
+                                SlotBuffers::digits(x, z.off, blocks * width * D), blocks, 0, 0);
+        int count = blocks * rank * D;
+        auto bc = matrix_device(upload(beta.f.data(), cols), cols, 1,
+                                SlotBuffers::digits(x, images.off, images.len()), blocks * rank * 2, 0, 0);
+        auto bad = alloc<u32>(1);
+        dev::check(cuMemsetD32(bad, 0, 1));
+        require(carry.off == quotient.off + 2 * count && carry.off + 2 * count <= z.off, "lift layout");
+        auto planes = SlotBuffers::active->images + quotient.off * sizeof(i32);
+        launch("lift_planes", {ceildiv(count, 256)}, 256, az, bc, planes, bad, count);
+        require(dev::scalar<u32>(bad) == 0, "signed block lift");
+        if (!getenv("SLOT_SELF_CHECK"))
+            return;
+        // Exercise the complete signed 128-bit reference on the same
+        // two products, including the half block at the end.
+        Values a(2 * count), c(2 * count);
+        dev::read(a.data(), az, a.size());
+        dev::read(c.data(), bc, c.size());
 #else
         // z is the last section. Use a separate padded view to keep the
         // ragged tail independent of the next column and of buffer capacity.
@@ -162,10 +181,10 @@ struct Commitments {
         std::copy_n(x.p + z.off, z.n, padded.p);
         std::fill(padded.p + z.n, padded.p + padded.n, 0);
         auto a = commit(key.split, padded, 0, blocks);
-#endif
         Matrix challenge(1, cols);
         std::copy(beta.f.begin(), beta.f.end(), challenge.a.p);
         auto c = commit(challenge, x, images.off, blocks * rank * 2);
+#endif
         for (int i = 0; i < blocks * rank * D; ++i) {
             int j = i / D * 2 * D + i % D;
             i64 lo = centered(a[j], P) - centered(c[j], P);
@@ -183,6 +202,11 @@ struct Commitments {
             write(quotient, d);
             write(carry, radix * d - hi);
         }
+#ifdef SLOT_CUDA
+        vector<i32> actual(4 * count);
+        dev::read(actual.data(), planes, actual.size());
+        require(std::equal(actual.begin(), actual.end(), x.p + quotient.off), "exact lift parity");
+#endif
     }
 #endif
 
@@ -196,9 +220,10 @@ struct Commitments {
         Hom hom(s, 2 * rank);
 #ifndef SPLIFF_ENABLE_METAL
         {
+            (void)key;
             auto p = static_cast<tucked::NativePoint *>(s.point);
             require(z.d == 1 && images.d == 1 && images.off == 0, "block contraction layout");
-            auto mix = p->pages(z.off / D, 1, blocks, n, weights);
+            auto mix = p->pages(z.off / D, 2, blocks, n, weights);
             // Transform the 40 duals back to coefficient order once.
             // This eliminates a forward FFT for every key polynomial
             // and both expanded matrix allocations on the verifier.
@@ -213,10 +238,18 @@ struct Commitments {
             par_for(width, [&](int r) {
                 i128 sum[3]{};
                 for (int k = 0; k < rank; ++k) {
+#ifdef CAP_EMBEDDED
+                    const auto &poly = slot_block_rows[r * rank + k];
+#else
                     auto poly = key.poly(k, r);
+#endif
                     for (int i = 0; i < D; ++i) {
+#ifdef CAP_EMBEDDED
+                        i64 lo = poly[i], hi = poly[i + D];
+#else
                         i64 x = centered(poly[i], Q36);
                         i64 lo = low(x), hi = (x - lo) / radix;
+#endif
                         for (int j = 0; j < 3; ++j)
                             sum[j] += i128(lo) * coeff[2 * k][j][i] + i128(hi) * coeff[2 * k + 1][j][i];
                     }
@@ -231,16 +264,16 @@ struct Commitments {
                 for (int j = 0; j < cols; ++j)
                     right[k * cols + j] = paired::Point::dot(beta.f[j], dual[k]);
             });
-            // Each image covers exactly five aligned native pages.
+            // Each image covers exactly ten aligned native pages.
             // Separate the within-page and page weights before applying
             // the independent block coefficients.
-            constexpr int pages = 2 * rank * cols / width;
-            static_assert(pages * width == 2 * rank * cols);
+            constexpr int page = tucked::page_rings, pages = 2 * rank * cols / page;
+            static_assert(pages * page == 2 * rank * cols && width == 2 * page);
             terms.resize(pages);
             par_for(pages, [&](int k) {
                 F lo{}, hi{};
-                for (int i = 0; i < width; ++i)
-                    lo = lo + right[k * width + i] * p->within[i];
+                for (int i = 0; i < page; ++i)
+                    lo = lo + right[k * page + i] * p->within[i];
                 for (int b = 0; b < blocks; ++b)
                     hi = hi + weights[b] * p->page[b * pages + k];
                 terms[k] = lo * hi;
@@ -279,6 +312,12 @@ struct Commitments {
                 mac(acc, beta.f[i % cols], hom.f[i / cols], true);
                 decode(acc, right.data() + i * D);
             });
+#ifdef SLOT_CUDA
+            s.images.blocks(row, weights);
+            require(images.off == 0 && images.len() == s.images.skip, "image prefix");
+            s.images.right = std::move(right);
+            s.images.block_scale = weights;
+#else
             par_for(blocks, [&](int b) {
                 int limit = std::min(width, n - b * width) * D;
                 F *q = s.q.data() + z.off + b * width * D;
@@ -288,7 +327,27 @@ struct Commitments {
                 for (size_t i = 0; i < right.size(); ++i)
                     q[i] = q[i] - weights[b] * right[i];
             });
+#endif
         }
+#ifdef SLOT_CUDA
+        // The two lift planes use exactly the same block weight as C.
+        // Leave them factored until the low seven sumcheck coordinates
+        // have been consumed. The verifier still checks both congruences.
+        constexpr int stride = 2 * rank * D;
+        require(quotient.len() == blocks * stride && carry.off == quotient.off + quotient.len() &&
+                    carry.len() == quotient.len(), "auxiliary planes");
+        auto &f = s.images;
+        f.aux_start = quotient.off - f.skip;
+        f.aux.resize(2 * stride);
+        for (int j = 0; j < stride; j += 2 * D)
+            for (int i = j; i < j + D; ++i) {
+                F lo = hom.u[i], hi = hom.u[i + D];
+                f.aux[i] = lo.times(303) - hi.times(radix);
+                f.aux[i + D] = f.aux[i].times(65536);
+                f.aux[stride + i] = hi - lo.times(radix);
+                f.aux[stride + i + D] = f.aux[stride + i].times(65536);
+            }
+#else
         for (int i = 0; i < blocks * rank * D; ++i) {
             int j = (i / D % rank) * 2 * D + i % D;
             F lo = hom.u[j] * weights[i / (rank * D)];
@@ -296,6 +355,7 @@ struct Commitments {
             s.add(quotient, i, lo.times(303) - hi.times(radix));
             s.add(carry, i, hi - lo.times(radix));
         }
+#endif
 #endif
     }
 };

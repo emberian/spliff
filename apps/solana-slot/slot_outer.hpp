@@ -67,11 +67,12 @@ struct Linear {
         suffix = l.delta;
         countAccounts = l.accounts;
 #ifdef SLOT_CUDA
-        row.resize(exec_start);
+        constexpr bool dense = false;
 #else
-        row.resize(gpu ? rows : suffix);
+        constexpr bool dense = gpu;
 #endif
-        par_for((gpu ? exec_start : suffix) / D, [&](int i) {
+        row.resize(dense ? rows : suffix);
+        par_for((dense ? exec_start : suffix) / D, [&](int i) {
             for (int k = 0; k < D; k++)
                 row[D * i + k] = lo[k] * hi[i];
         });
@@ -146,15 +147,15 @@ struct Linear {
         }
         ledger = l.height + bridge::extra;
         int np = exec_start - ledger;
-        if (!gpu) {
+        if (!dense) {
             private_path.resize(np);
             par_for(np / D, [&](int i) {
                 for (int k = 0; k < D; k++)
                     private_path[D * i + k] = lo[k] * hi[ledger / D + i];
             });
         }
-        shred::bind(c, cones, coins, gpu ? row.data() + ledger : private_path.data(), rhs, constant);
-        auto hash_row = (gpu ? row.data() + ledger : private_path.data()) + shred::rows(l.tx);
+        shred::bind(c, cones, coins, dense ? row.data() + ledger : private_path.data(), rhs, constant);
+        auto hash_row = (dense ? row.data() + ledger : private_path.data()) + shred::rows(l.tx);
         poh::bind(poh::Shape(l.tx), cones.sha, coins, hash_row, constant);
         muldiv::constrain(l.tx, coins, hash_row + poh::Shape(l.tx).rows);
         curve::constrain(c, l, coins, hash_row + poh::Shape(l.tx).rows + muldiv::rows(l.tx),
@@ -169,7 +170,7 @@ struct Linear {
 #endif
         for (int j = 0; j < 256; j++)
             pub = pub + col[j] * (constant - rhs[j]);
-        if (gpu) {
+        if (dense) {
             bridge.expand(row);
             for (int i = 0; i < l.accounts; i++)
                 for (int j = 0; j < 128; j++)
@@ -187,8 +188,20 @@ struct Linear {
     Ptr chunk(int start, int count) const {
         Ptr out = alloc<F>(count);
         int prefix = std::clamp(exec_start - start, 0, count);
-        if (prefix)
-            dev::write(out, row.data() + start, prefix);
+        int used = std::clamp(ledger - start, 0, count);
+        if (used) {
+            Frame temp;
+            if (start < suffix)
+                dev::write(out, row.data() + start, std::min(used, suffix - start));
+            launch("affine_prefix", {ceildiv(used, 256)}, 256, out, upload(lo.data(), D),
+                   upload(hi.data(), hi.size()), upload(bridge.block.data(), H),
+                   upload(bridge.weight.data(), bridge.weight.size()),
+                   upload(bridge.tail.data(), bridge.tail.size()), upload(delta.data(), delta.size()),
+                   upload(carry.data(), D), start, used, int(bridge.weight.size()) * H,
+                   suffix, suffix + 128 * countAccounts);
+        }
+        if (prefix > used)
+            dev::write(out + used * sizeof(F), private_path.data() + (start + used - ledger), prefix - used);
         if (prefix < count)
             check(cuMemsetD8(out + prefix * sizeof(F), 0, (count - prefix) * sizeof(F)));
         for (auto &part : exec->parts) {
@@ -216,9 +229,57 @@ struct Linear {
         }
         return out;
     }
+    // The prefix also includes the message contributions from the
+    // compression transpose. The memory rows have a different stride.
+    struct Slice {
+        const Linear &linear;
+        int start, length;
+        size_t size() const { return length; }
+        Ptr chunk(int i, int n) const { return linear.chunk(start + i, n); }
+    };
+    Values evaluate(const SharedBuf<u32> &w) const {
+        auto result = bit_matrix(Slice{*this, 0, exec_start}, w, 0);
+        auto merge = [&](const Values &v) {
+            require(v.size() == result.size(), "evaluation width");
+            for (size_t j = 0; j < v.size(); ++j)
+                result[j] = fp61_canonical(result[j] + v[j]);
+        };
+        const int end = memory_rows->shape.offset;
+        merge(bit_matrix(Slice{*this, end, int(size()) - end}, w, end));
+        Frame workspace;
+        auto high = alloc<F>((end - exec_start) / D);
+        check(cuMemsetD8(high, 0, size_t(end - exec_start) / D * sizeof(F)));
+        for (auto &p : exec->parts) {
+            if (p.start < exec_start) {
+                require(p.start + p.lane.size() * p.gates.size() <= size_t(exec_start),
+                        "execution message slice");
+                continue;
+            }
+            Frame temp;
+            int count = int(p.high.size() * p.gates.size());
+            require(!p.high.empty() && p.high.size() * D == p.lane.size() &&
+                    p.start % D == 0 && p.start + count * D <= end, "execution tile bounds");
+            launch("factors", {ceildiv(count, 256)}, 256, upload(p.gates.data(), p.gates.size()),
+                   upload(p.high.data(), p.high.size()), high + (p.start - exec_start) / D * sizeof(F),
+                   int(p.high.size()), count);
+        }
+        merge(weighted_bits(w, high, lo, exec_start, end - exec_start));
+        if (getenv("SLOT_SELF_CHECK"))
+            require(result == bit_matrix(*this, w, 0), "factored execution evaluation");
+        return result;
+    }
     void check_chunks() const {
         Weights reference = row;
         reference.resize(size());
+        for (int i = suffix; i < ledger; ++i)
+            reference[i] = lo[i % D] * hi[i / D];
+        std::copy(private_path.begin(), private_path.end(), reference.begin() + ledger);
+        bridge.expand(reference);
+        int boundary = suffix + 128 * countAccounts;
+        for (int i = suffix; i < boundary; ++i)
+            reference[i] = reference[i] + delta[(i - suffix) % 128];
+        for (int i = 0; i < D; ++i)
+            reference[boundary + i] = reference[boundary + i] + carry[i];
         exec->expand(reference);
         memory_rows->expand(reference);
         constexpr int tile = 1 << 22;
@@ -320,7 +381,7 @@ inline void prove_or_verify(const Claim &claim, RowWire &wire, int rows, Digest 
     const Shape s(shape, 256, 256);
     int dim = s.bits + 1;
     Transcript tr;
-    tr.h = Hash("solcap/packed-columns/v8");
+    tr.h = Hash("solcap/packed-columns/v9");
     tr.h.put(claim.binding);
     tr.h.put(leaf);
     tr.h.put(claim.poh_start);
@@ -374,6 +435,9 @@ inline void prove_or_verify(const Claim &claim, RowWire &wire, int rows, Digest 
     auto curve_masks = layout.take(3 * (3 + 2 * (curve::Argument::bits + 1)));
     tucked::Phases phases;
     phases.self_check = self_check;
+#ifdef SLOT_CUDA
+    phases.self_check |= getenv("SLOT_SELF_CHECK") != nullptr;
+#endif
     phases.profile(wire, tr);
     phases.omitted = omitted;
     auto padding = layout.take((-layout.size) & (tucked::fold_rows - 1), 1);
@@ -397,7 +461,7 @@ inline void prove_or_verify(const Claim &claim, RowWire &wire, int rows, Digest 
     Messages sc(tr, mask, gpu);
 #ifdef SPLIFF_ENABLE_METAL
 #ifdef SLOT_CUDA
-    SlotBuffers buffers(x, c.images.len(), *w);
+    SlotBuffers buffers(x, c.images.len(), *w, first.data, first.t.len());
 #endif
     Projection projection(rows / D);
     c.send(key, *w, x);
@@ -441,7 +505,7 @@ inline void prove_or_verify(const Claim &claim, RowWire &wire, int rows, Digest 
     projection.expand(seed);
 #ifdef SLOT_CUDA
     auto raw = project(*w, projection);
-    buffers.release();
+
 #else
     // Keep partial sums separate until the dispatch has completed. This
     // also bounds the signed SIMD reductions for the expanded bit planes.
@@ -489,7 +553,7 @@ inline void prove_or_verify(const Claim &claim, RowWire &wire, int rows, Digest 
         engine.initLut(col);
         auto last = engine.sumcheck(s, *v, sc, mix.gamma, false);
 #ifdef SLOT_CUDA
-        buffers.release();
+        buffers.release_pairs();
 #endif
         F r = sc.submit(products(last, sc.shadow));
         end = last + (sc.shadow - last) * r;
@@ -522,8 +586,7 @@ inline void prove_or_verify(const Claim &claim, RowWire &wire, int rows, Digest 
     if (getenv("SLOT_SELF_CHECK"))
         tie.check_chunks();
     buffers.reserve_tail(x, z.off, c.blocks * blocks::width * D);
-    buffers.load();
-    digits(x, e.off, bit_matrix(tie, *w, 0));
+    digits(x, e.off, tie.evaluate(*w));
 #else
     if (self_check)
         tie.memory_rows->check(*w, *v, rows, tie.row, tie.memory_hi, tie.lo);
@@ -542,7 +605,7 @@ inline void prove_or_verify(const Claim &claim, RowWire &wire, int rows, Digest 
 #ifdef SPLIFF_ENABLE_METAL
 #ifdef SLOT_CUDA
     reset_bits(*w, beta, z, x);
-    buffers.release();
+    buffers.release_bits();
 #else
     SharedBuf<array<u64, 4>> planes(s.K, true);
     for (int i = 0; i < s.K; i++) {
@@ -557,7 +620,7 @@ inline void prove_or_verify(const Claim &claim, RowWire &wire, int rows, Digest 
 #endif
     c.lift(key, beta, z, x);
 #ifdef SLOT_CUDA
-    buffers.finish_tail();
+    buffers.finish_tail(c.quotient.off);
 #endif
 #endif
     // Commit T and Libra coefficients before sampling the

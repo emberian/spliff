@@ -66,6 +66,39 @@ fn compile_registry() {
     .unwrap();
 }
 
+// Embed public CRS rows in the reader. The writer still expands from
+// the public seed, so cross-backend tests exercise the table contents.
+fn compile_public_keys() {
+    use std::{path::PathBuf, process::Command};
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let compiler = cc::Build::new().cpp(true).get_compiler();
+    let build = compiler
+        .to_command()
+        .args([
+            "-std=c++20",
+            "-O3",
+            "-mcpu=native",
+            "-Ibuild",
+            "-I../../prover/libspliff/include",
+        ])
+        .arg("public_keys.cpp")
+        .arg(out.join("libslot_b3.a"))
+        .arg("-o")
+        .arg(out.join("public_keys"))
+        .status()
+        .unwrap();
+    assert!(build.success());
+    assert!(Command::new(out.join("public_keys"))
+        .current_dir(&out)
+        .status()
+        .unwrap()
+        .success());
+    cc::Build::new()
+        .include(&out)
+        .file("public_keys.S")
+        .compile("slot_public_keys");
+}
+
 fn main() {
     compile_registry();
     let gmp = env::var("GMP_PREFIX").unwrap_or_else(|_| "/opt/homebrew/opt/gmp".to_string());
@@ -109,6 +142,12 @@ fn main() {
         "slot_cascade.hpp",
         "slot_linear.hpp",
         "tucked.hpp",
+        "cap_metal.hpp",
+        "public_keys.cpp",
+        "projection_xof.c",
+        "../../third_party/blake3/blake3_neon.c",
+        "public_keys.S",
+        "build/compact36.hpp",
         "../../prover/wire_domains.h",
         "../../prover/libspliff/include/spliff/outer_pcs.hpp",
         "../../prover/libspliff/include/spliff/protocol.hpp",
@@ -147,14 +186,10 @@ fn main() {
         .define("BLAKE3_USE_NEON", "1")
         .define("blake3_compress_in_place_portable", "slot_b3_portable")
         .files(
-            [
-                "blake3",
-                "blake3_dispatch",
-                "blake3_portable",
-                "blake3_neon",
-            ]
+            ["blake3", "blake3_dispatch", "blake3_portable"]
             .map(|n| format!("../../third_party/blake3/{n}.c")),
         )
+        .file("projection_xof.c")
         .compile("slot_b3");
     cc::Build::new()
         .include("build/lt")
@@ -163,6 +198,7 @@ fn main() {
             ["blake3", "slot_lt_dispatch", "slot_lt_portable"].map(|n| format!("build/lt/{n}.c")),
         )
         .compile("slot_lt");
+    compile_public_keys();
     // Compile the independent native translation units concurrently.
     std::thread::scope(|scope| {
         for source in ["pairing.cpp", "main.mm", "opening.cpp", "outer.mm"] {

@@ -274,7 +274,7 @@ fn verify(mut h: &[u8], body: &[u8]) -> Check<Verified> {
         "header",
     )?;
     let mut s = body;
-    check(take(&mut s, 8)? == wire::MAGIC, "expected SLDGR v8")?;
+    check(take(&mut s, 8)? == wire::MAGIC, "expected SLDGR v9")?;
     // Separate the bounded marker records before the expensive checks so
     // signature verification can overlap the CPU polynomial opening.
     fn record<'a>(s: &mut &'a [u8]) -> Check<&'a [u8]> {
@@ -463,24 +463,22 @@ mod tests {
 
     #[test]
     fn terminal_profiles() {
-        assert_eq!(wire::MAGIC, b"SLDGR\x08\0\0");
+        assert_eq!(wire::MAGIC, b"SLDGR\x09\0\0");
         let mut opening = [0; wire::PROFILE + 1];
         assert!(!wire::valid_size(&opening[..wire::PROFILE], 100));
         for columns in 0..=u8::MAX {
             opening[wire::PROFILE] = columns;
-            assert_eq!(wire::valid_size(&opening, 100), matches!(columns, 2 | 3));
+            assert_eq!(wire::valid_size(&opening, 100), columns == 3);
         }
-        for (columns, limit) in [(2, 250_000), (3, 215_000)] {
-            opening[wire::PROFILE] = columns;
-            assert!(wire::valid_size(&opening, limit));
-            assert!(!wire::valid_size(&opening, limit + 1));
-        }
+        opening[wire::PROFILE] = 3;
+        assert!(wire::valid_size(&opening, wire::MAX));
+        assert!(!wire::valid_size(&opening, wire::MAX + 1));
     }
 
     // Run on fresh files produced by bench.py. Hold the transcript binding
     // constant to exercise the scalar equations independently of rehashing.
     #[test]
-    #[ignore = "requires both freshly generated SLDGR v8 files"]
+    #[ignore = "requires both freshly generated SLDGR v9 files"]
     fn packed_public_equations() {
         let dir = std::path::PathBuf::from(env::var_os("SLOT_TEST_DIR").unwrap());
         let mut files = Vec::new();
@@ -488,11 +486,18 @@ mod tests {
             let header = std::fs::read(dir.join(format!("{slot}.header"))).unwrap();
             let body = std::fs::read(dir.join(format!("{slot}.spliff"))).unwrap();
             let v = verify(&header, &body).unwrap();
+            assert_eq!(v.columns, 3);
+            assert_eq!(v.same_slot.is_some(), slot == 482658242);
+            for index in [0, 80, 152, 192] {
+                let mut bad = header.clone();
+                bad[index] ^= 1;
+                assert!(verify(&bad, &body).is_err());
+            }
             let mut obsolete = body.clone();
-            obsolete[5] = 7;
+            obsolete[5] = 8;
             assert!(matches!(
                 verify(&header, &obsolete),
-                Err("expected SLDGR v8")
+                Err("expected SLDGR v9")
             ));
             let mut s = &body[8..];
             let shreds = wire::Shreds::new(&header, s).unwrap();
@@ -545,6 +550,14 @@ mod tests {
                 swapped.swap(root + i, tail + i);
             }
             reject(&swapped);
+            // Fixed v9 offsets relative to the opening. The first
+            // masked lift follows the hop-zero root. The two shapes
+            // differ by a single K0 round before the terminal image.
+            let (cap, leaf, response) = if count == 557 {
+                (45_107, 18_160, 43_360)
+            } else {
+                (42_485, 18_088, 43_288)
+            };
             for offset in [
                 wire::PROFILE,
                 root,
@@ -557,6 +570,13 @@ mod tests {
                 curve + 3 * 23,
                 tail,
                 rotations,
+                cap - root_bytes,    // folded Z
+                cap,                 // pre-commitment to the lift witness
+                cap + root_bytes,    // projected carry chain
+                cap + leaf,          // first terminal commitment
+                cap + response,      // Schnorr challenge digest
+                cap + response + 32, // Rice parameter
+                s.len() - 2,
             ] {
                 let mut bad = s.to_vec();
                 bad[offset] ^= 1;

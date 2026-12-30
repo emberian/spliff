@@ -917,3 +917,38 @@ kernel void slot_projection(device const ulong *w [[buffer(0)]],device const ulo
         if(!lane)out[((g.y*8+j)*4+row)*64+k]=v<0 ? Q61-ulong(-v) : ulong(v);
     }
 }
+
+// X^64 = -1. One thread owns an output coefficient. The shared cap
+// applies its integer per-ring bound to the result before acceptance.
+kernel void slot_cap_fold(device const long *w [[buffer(0)]],
+                          device const char *c [[buffer(1)]],
+                          device long *z [[buffer(2)]],
+                          constant uint4 &cfg [[buffer(10)]],
+                          uint i [[thread_position_in_grid]]) {
+    if (i >= cfg.x * 64) return;
+    uint j = i % 64;
+    long sum = 0;
+    for (uint col = 0; col < cfg.y; ++col)
+        for (uint k = 0; k < 64; ++k) {
+            long v = w[col * cfg.x * 64 + (i & ~63u) + k];
+            sum += (k > j ? -v : v) * c[col * 64 + ((j - k) & 63)];
+        }
+    z[i] = sum;
+}
+
+kernel void slot_cap_product(device const short *w [[buffer(0)]],
+                             device const long *key [[buffer(1)]],
+                             device long *parts [[buffer(2)]],
+                             constant uint4 &cfg [[buffer(10)]],
+                             uint2 pos [[thread_position_in_grid]]) {
+    uint j = pos.x % 64, ck = pos.x / 64, n = cfg.x, rank = cfg.z;
+    if (ck >= cfg.y * rank) return;
+    long sum = 0;
+    for (uint r = 32 * pos.y; r < min(n, 32 * pos.y + 32); ++r) {
+        auto a = key + ((ck % rank) * n + r) * 64;
+        auto b = w + ((ck / rank) * n + r) * 64;
+        for (uint k = 0; k < 64; ++k)
+            sum += a[(j - k) & 63] * (k <= j ? int(b[k]) : -int(b[k]));
+    }
+    parts[(pos.y * cfg.y * rank + ck) * 64 + j] = sum;
+}

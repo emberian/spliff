@@ -26,7 +26,7 @@ struct Adjoint {
     }
     struct Part {
         int start;
-        Weights lane, gates;
+        Weights lane, gates, high;
     };
     vector<Part> parts;
     void append(Tile t, span<const F> point, F &constant, auto reverse) {
@@ -34,6 +34,9 @@ struct Adjoint {
         auto &part = parts.emplace_back();
         part.start = t.start;
         part.lane = build_eq_fp3(point.first(bits));
+#ifdef SLOT_CUDA
+        part.high = build_eq_fp3(point.subspan(6, bits - 6));
+#endif
         part.gates = slice(point.subspan(bits), t.start / t.lanes, t.width);
         // The lane weights sum to one.
         constant = constant + reverse(part.gates);
@@ -96,7 +99,7 @@ struct Adjoint {
                 return bias;
             });
             int pos = s.message_start + t.first / 256 * Blake::state;
-            parts.push_back({pos, parts.back().lane, std::move(message)});
+            parts.push_back({pos, parts.back().lane, std::move(message), {}});
         }
     }
     void expand(Weights &row) const {

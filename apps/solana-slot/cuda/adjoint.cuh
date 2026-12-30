@@ -82,7 +82,7 @@ ENTRY expand_memory(F *out, const F *bits, const F *scale, int stride, int offse
 // the latter into the four signed base-65536 planes directly on device.
 ENTRY layer_weights(F *dst, const F *row, const F *page, int count) {
     if (IDX < count)
-        dst[IDX] = row[IDX % 131072] * page[IDX / 131072];
+        dst[IDX] = row[IDX % 65536] * page[IDX / 65536];
 }
 ENTRY image_transpose(F *dst, const Z *fold, const Z *mask, const Z *tw, int rings) {
     int r = IDX / 32, lane = IDX % 32;
@@ -102,5 +102,40 @@ ENTRY image_transpose(F *dst, const Z *fold, const Z *mask, const Z *tw, int rin
             dst[i] = dst[i] - value;
             value = {radix(value.a, 16), radix(value.b, 16), radix(value.c, 16)};
         }
+    }
+}
+
+// The identity and aggregate bridge share one high scalar per ring.
+// Only the descriptor prefix and the private hash paths are dense.
+ENTRY affine_prefix(F *dst, const F *lo, const F *hi, const F *bridge, const int *weight,
+                    const F *tail, const F *delta, const F *carry, int first, int n, int height,
+                    int suffix, int boundary) {
+    int i = first + IDX;
+    if (IDX >= n)
+        return;
+    F v = i < suffix ? dst[IDX] : hi[i / 64] * lo[i % 64];
+    if (i < height)
+        v = weight[i / H] > 0 ? v + bridge[i % H] : v - bridge[i % H];
+    else
+        v = v + tail[i - height];
+    if (i >= suffix && i < boundary)
+        v = v + delta[(i - suffix) % 128];
+    if (i >= boundary && i < boundary + 64)
+        v = v + carry[i - boundary];
+    dst[IDX] = v;
+}
+
+// Convert canonical field outputs to exactly four balanced signed
+// limbs without taking the ordered prefix back across PCIe.
+ENTRY image_limbs(const U *values, int *out, int count) {
+    int i = IDX;
+    if (i >= count)
+        return;
+    S x = S(values[i]) - (values[i] > P / 2 ? S(P) : 0);
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        int d = int((x + 32768) & 65535) - 32768;
+        out[(i / 64 * 4 + k) * 64 + i % 64] = d;
+        x = (x - d) >> 16;
     }
 }

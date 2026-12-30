@@ -18,7 +18,7 @@ inline void digits(Data &dst, int off, span<const u64> src, int planes = limbs) 
     });
 }
 
-inline Values matrix(Ptr a, int n, int h, Ptr input, int cols, int pitch, int start) {
+inline Ptr matrix_device(Ptr a, int n, int h, Ptr input, int cols, int pitch, int start) {
     int slice = pitch || h == 3 ? 3 : h == 1 ? 1 : 10;
     int parts = std::min(256, ceildiv(n, 4));
     parts = std::min(parts, std::max(1, 131072 / (cols * h)));
@@ -31,34 +31,53 @@ inline Values matrix(Ptr a, int n, int h, Ptr input, int cols, int pitch, int st
     const char *fn = pitch ? "mat_bits" : h == 3 ? "mat_short" : h == 1 ? "mat_one" : "mat_wide";
     launch(fn, {cols, parts, ceildiv(h, slice)}, 128, input, a, tw, lut, tmp, n, pitch, start, h);
     launch("mat_finish", {ceildiv(cols * h, 4)}, 128, tmp, tw, dst, parts, cols * h);
+    return dst;
+}
+inline Values matrix(Ptr a, int n, int h, Ptr input, int cols, int pitch, int start, Ptr digits = 0) {
+    auto dst = matrix_device(a, n, h, input, cols, pitch, start);
+    if (digits) {
+        int count = cols * h * D;
+        launch("image_limbs", {ceildiv(count, 256)}, 256, dst, digits, count);
+        return {};
+    }
     Values v(size_t(cols) * h * D);
     read(v.data(), dst, v.size());
     return v;
 }
 // Scope device views to one proof. The ordered image prefix is produced
 // directly on the GPU. No host consumer needs its digits. Keep W for
-// commitments and projection, then for the packed reads and reset. Release
-// its storage during the large Boolean sumcheck and the native rounds.
+// all reads in this proof at the high end of the arena. Release its space
+// before the first native round. Never reuse a private column across jobs.
 struct SlotBuffers {
     static inline thread_local SlotBuffers *active = nullptr;
     Frame lifetime;
     const i32 *host;
     size_t length, capacity = 0, reset_start = 0;
-    Ptr images, bits{}, pairs{};
-    static constexpr int pair_tile = 1 << 23;
+    // The first T is both the input of the phase commitment and the
+    // prefix of the next reduction. Keep a single device copy of it.
+    const i32 *t_host;
+    size_t t_length;
+    Ptr t, images, bits{}, pairs{};
+    static constexpr int pair_tile = 1 << 22;
     const SharedBuf<u32> &w;
     std::optional<Frame> packed;
-    SlotBuffers(Data &x, int prefix, const SharedBuf<u32> &w)
-        : host(x.p), length(prefix), images(alloc<i32>(prefix)), w(w) {
-        require(!active && length <= x.n, "native device prefix");
-        load();
+    size_t limit = dev::device().capacity;
+    bool compact_pairs = false;
+    SlotBuffers(Data &x, int prefix, const SharedBuf<u32> &w, Data &first, size_t count)
+        : host(x.p), length(prefix), t_host(first.p), t_length(count), t(alloc<i32>(count)),
+          images(alloc<i32>(prefix)), w(w) {
+        require(count && count <= first.n, "prefix device allocation");
+        auto &d = dev::device();
+        require(!active && length <= x.n && w.byte_size() <= limit - d.pos, "native device prefix");
+        auto end = (limit - w.byte_size()) & ~size_t(255);
+        bits = d.pool + end;
+        dev::write(bits, w.p, w.n);
+        d.capacity = end;
         active = this;
     }
-    ~SlotBuffers() { active = nullptr; }
-    void load() {
-        require(!packed, "packed columns already resident");
-        packed.emplace();
-        bits = upload(w.p, w.n);
+    ~SlotBuffers() {
+        dev::device().capacity = limit;
+        active = nullptr;
     }
     // The Boolean pair table has been released. Extend the prefix in
     // place through the last (possibly short) R36 block. The binary
@@ -71,19 +90,33 @@ struct SlotBuffers {
         require(tail == images + length * sizeof(i32), "native tail alignment");
         check(cuMemsetD32(tail, 0, capacity - length));
     }
-    void finish_tail() {
-        require(length < reset_start && reset_start < capacity, "native tail extent");
-        dev::write(images + length * sizeof(i32), host + length, reset_start - length);
+    void finish_tail(size_t first_lift) {
+        require(length < first_lift && first_lift < reset_start && reset_start < capacity, "native tail extent");
+        dev::write(images + length * sizeof(i32), host + length, first_lift - length);
         reset_start = 0;
     }
     void reserve_pairs(int n) {
         require(!packed && n % pair_tile == 0, "Boolean tile lifetime");
         packed.emplace();
-        pairs = alloc<Pair>(n);
+        auto &d = dev::device();
+        compact_pairs = n * sizeof(Pair) + (size_t(pair_tile) * 64) > d.capacity - d.pos;
+        pairs = compact_pairs ? alloc<u8>(std::max(w.byte_size(), n / 2 * sizeof(Pair)))
+                             : alloc<Pair>(n);
     }
-    void release() {
-        bits = pairs = 0;
+    size_t pair_stride() const { return compact_pairs ? 32 : sizeof(Pair); }
+    void release_pairs() {
+        pairs = 0;
         packed.reset();
+    }
+    void release_bits() {
+        require(!pairs, "active Boolean tiles");
+        bits = 0;
+        dev::device().capacity = limit;
+    }
+    void move_prefix(const Data &from, const Data &to, size_t n) {
+        require(t_host == from.p && n >= t_length && n <= from.n && n <= to.n, "prefix move");
+        std::copy_n(from.p + t_length, n - t_length, to.p + t_length);
+        t_host = to.p;
     }
     static Ptr columns(const SharedBuf<u32> &src) {
         return active && active->bits && &active->w == &src ? active->bits : upload(src.p, src.n);
@@ -95,15 +128,20 @@ struct SlotBuffers {
             require(start + count <= active->capacity, "resident digit range");
             return active->images + start * sizeof(i32);
         }
-        if (!active || x.p != active->host || start >= active->length)
+        bool prefix = active && x.p == active->t_host;
+        if (!active || (!prefix && x.p != active->host))
             return upload(x.p + start, count);
-        if (start + count <= active->length)
-            return active->images + start * sizeof(i32);
+        size_t available = prefix ? active->t_length : active->length;
+        auto base = prefix ? active->t : active->images;
+        if (start >= available)
+            return upload(x.p + start, count);
+        if (start + count <= available)
+            return base + start * sizeof(i32);
         // A batch may straddle the last image and the first dense page.
         auto out = alloc<i32>(count);
-        size_t n = active->length - start;
-        check(cuMemcpyDtoD(out, active->images + start * sizeof(i32), n * sizeof(i32)));
-        dev::write(out + n * sizeof(i32), x.p + active->length, count - n);
+        size_t n = available - start;
+        check(cuMemcpyDtoD(out, base + start * sizeof(i32), n * sizeof(i32)));
+        dev::write(out + n * sizeof(i32), x.p + available, count - n);
         return out;
     }
 };
@@ -134,6 +172,31 @@ template <class Row> Values bit_matrix(const Row &row, const SharedBuf<u32> &w, 
     require(off >= 0 && size_t(off / D + n) * 512 <= w.n, "packed read extent");
     return matrix(a, n, 3, SlotBuffers::columns(w), 256, int(w.n / 512), off / D);
 }
+// Process at most 65,536 live rings per tile. All subtiles contribute
+// to one count matrix, then one negacyclic correlation per column.
+inline Values weighted_bits(const SharedBuf<u32> &w, Ptr high, span<const F> lo, int off, int len) {
+    Frame frame;
+    constexpr int tile = 65536;
+    int stride = int(w.n / 512);
+    require(off >= 0 && len > 0 && off % D == 0 && len % D == 0 &&
+                off + len <= stride * D && lo.size() == D, "weighted bit dimensions");
+    auto src = SlotBuffers::columns(w) + off / 8;
+    auto bits = alloc<u32>(256 * D * (tile / 32)), planes = alloc<u32>(256 * (tile / 32));
+    auto dots = alloc<u32>(256 * D * 256);
+    check(cuMemsetD32(dots, 0, 256 * D * 256));
+    for (int i = 0; i < len / D; i += tile) {
+        int n = std::min(tile, len / D - i), pitch = ceildiv(n, 512) * 16;
+        launch("planes", {pitch / 8, 4}, 256, high + i * sizeof(F), planes, n, pitch);
+        launch("bits", {pitch / 8, 256}, 256, src + i * sizeof(u64), bits, n, pitch, stride);
+        launch("count", {128, 2, std::min(16, pitch / 16)}, 128, bits, planes, dots, pitch);
+    }
+    Values result(256 * 3 * D);
+    auto out = alloc<u64>(result.size());
+    launch("finish", {256}, D, dots, upload(lo.data(), lo.size()), out);
+    read(result.data(), out, result.size());
+    return result;
+}
+
 inline void compute_gram(const SharedBuf<u32> &v, int rows, int k, SharedBuf<u32> &g, bool) {
     require(k == 256 && rows % 512 == 0 && g.n == 65536, "Gram shape");
     auto slot = SlotBuffers::active;
@@ -147,7 +210,7 @@ inline void compute_gram(const SharedBuf<u32> &v, int rows, int k, SharedBuf<u32
         // matrix and Boolean sumcheck share one upload across PCIe.
         for (int i = 0; i < rows; i += SlotBuffers::pair_tile) {
             int count = std::min(SlotBuffers::pair_tile, rows - i);
-            Ptr tile = slot->pairs + size_t(i) * sizeof(Pair);
+            Ptr tile = slot->pairs + size_t(i) * slot->pair_stride();
             CUDA_MEMCPY2D copy{};
             copy.srcMemoryType = CU_MEMORYTYPE_HOST;
             copy.srcHost = v.p + i / 32;
@@ -235,7 +298,7 @@ inline void image36(const Key &key, const SharedBuf<u32> &w, int n, int blocks, 
 // Only the leading array of whole R36 images has this factorization.
 // The rest of the linear form keeps its native, dense coordinates.
 struct ImageTerms {
-    static constexpr int page = 131072, pages = 5, terms = pages;
+    static constexpr int page = H, pages = 10, terms = pages;
     int skip = 0, rows = 0, base = 0;
     Ptr coefficients = 0;
     ImageTerms(int n, int prefix, int height) : skip(prefix), rows(height), base(n - height) {
@@ -288,15 +351,19 @@ struct ImageTerms {
     }
     void blocks(const Weights &row, const Weights &scale) const {
         Frame frame;
-        require(row.size() == page && scale.size() == size_t(ceildiv(rows, page)), "block adjoint extent");
+        require(row.size() == 2 * page && scale.size() == size_t(ceildiv(rows, 2 * page)), "block adjoint extent");
         launch("block_adjoint", {ceildiv(rows, 256)}, 256, upload(row.data(), row.size()),
                upload(scale.data(), scale.size()), z(base), rows);
     }
-    Weights right, block_scale;
+    static constexpr int aux_stride = 2 * 20 * D, aux_slice = 2 * D;
+    int aux_start = -1;
+    Weights right, block_scale, aux;
     int count() const { return skip / page; }
     void validate() const {
         require(skip > 0 && skip % (pages * page) == 0 &&
-                    right.size() == pages * page &&
+                    right.size() == pages * page && aux.size() == 2 * aux_stride &&
+                    aux_start >= 0 && aux_start % (2 * aux_slice) == 0 &&
+                    aux_start + int(aux.size() * block_scale.size()) <= base - skip &&
                     block_scale.size() * pages == size_t(count()) && block_scale.size() <= 1024,
                 "image factor dimensions");
     }

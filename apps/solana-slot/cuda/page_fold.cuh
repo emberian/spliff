@@ -3,13 +3,36 @@
 // coefficient at (b,k,i) is -block[b] * right[k,i]. The prefix root
 // opens on the next vector, so it needs no second product here.
 namespace pages {
-constexpr int size = 131072, per_image = 5;
+constexpr int size = H, per_image = 10;
 ENTRY fold_images(const int *x, const F *block, const F *right, Pair *terms, int blocks) {
     int i = IDX;
     Dot acc{};
     for (int j = 0; j < blocks; ++j)
         acc.mac(block[j], x[j * per_image * size + i]);
     terms[i] = {F{} - right[i], acc.sum()};
+}
+
+// d and h are laid out as two sets of ordered 20-rank blocks.
+// For each plane fold all blocks into a single representative. The
+// largest partial limb is below 1024 * 32768 * 2^32.
+constexpr int ranks = 20, slice = 128;
+ENTRY fold_aux(const int *x, const F *weights, const F *row, Pair *out, int blocks) {
+    int i = IDX, plane = i / (ranks * slice);
+    int pos = plane * blocks * ranks * slice + i % (ranks * slice);
+    Dot sum{};
+    for (int b = 0; b < blocks; ++b)
+        sum.mac(weights[b], x[pos + b * ranks * slice]);
+    out[i] = {row[i], sum.sum()};
+}
+// All 128 coefficients for one rank now have a single evaluation.
+// Restore the weight for every original rank, preserving its witness
+// evaluation and the exact order of the subsequent full rotation fold.
+ENTRY restore_aux(Pair *dst, const Pair *row, const F *weights, int blocks) {
+    int i = IDX;
+    if (i < 2 * ranks * blocks) {
+        int group = i / ranks;
+        dst[i].x = row[(group / blocks) * ranks + i % ranks].x * weights[group % blocks];
+    }
 }
 
 // Before the first between-page round, recover both original factors
@@ -107,3 +130,32 @@ ENTRY fold_digits(const S *partial, int *out, int rows, int parts, int planes) {
     }
 }
 } // namespace short_fold
+
+// Q = B^2 - 303. Subtract Q * floor(hi/B) before recombining the
+// halves. The remainder fits a signed 64-bit word even for the largest
+// pair of centered p61 inputs. Division must be exact.
+ENTRY lift_planes(const U *a, const U *c, int *out, W *bad, int n) {
+    if (IDX >= n)
+        return;
+    constexpr S B = 1 << 18, modulus = B * B - 303;
+    int j = IDX / 64 * 128 + IDX % 64;
+    auto center = [](U x) { return S(x) - (x > P / 2 ? S(P) : 0); };
+    S lo = center(a[j]) - center(c[j]);
+    S hi = center(a[j + 64]) - center(c[j + 64]);
+    S top = hi >> 18;
+    S remainder = lo + B * (hi - B * top) + 303 * top;
+    S correction = remainder / modulus;
+    if (correction * modulus != remainder)
+        atomicOr(bad, 1u);
+    S d = top + correction;
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+        S v = k == 0 ? d : B * d - hi;
+        int low = int((v + 32768) & 65535) - 32768;
+        S high = (v - low) >> 16;
+        if (high < -32768 || high > 32767)
+            atomicOr(bad, 2u);
+        out[k * 2 * n + j] = low;
+        out[k * 2 * n + j + 64] = int(high);
+    }
+}

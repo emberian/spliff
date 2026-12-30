@@ -903,7 +903,7 @@ extern "C" bool slot_check(const Job *job, Metrics *m) {
                         const auto &c = *j.claim;
                         u64 meta[] = {c.count, c.cu, c.sigs, c.slot, c.parent,
                                       j.products, j.quorum_n, u64(total)};
-                        put("SLCUDA08", 8);
+                        put("SLCUDA09", 8);
                         put(meta, sizeof(meta));
                         for (auto &hash : {c.binding, c.first_chain, c.poh_start, c.poh_end})
                             put(hash.data(), hash.size());

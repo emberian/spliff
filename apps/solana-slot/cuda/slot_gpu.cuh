@@ -409,16 +409,6 @@ ENTRY byte_leaves(const W *words, Pair *out, const U *table, F beta, F key, F va
     out[2 * i] = {mix * (U(m[0]) + m[1]), den};
     out[2 * i + 1] = {F{} - mix * U(m[2]), den};
 }
-// Each lane sums one coefficient across at most 256 K0 messages.
-ENTRY cap_total(U *sums, int groups) {
-    int k = threadIdx.x;
-    if (k < 24) {
-        U total = 0;
-        for (int i = 0; i < groups; i++)
-            total += sums[24 * i + k];
-        sums[k] = total % Q;
-    }
-}
 
 struct EqualityPoint {
     F r[30];
@@ -454,3 +444,4 @@ ENTRY fraction_sum(const F *src, F *out, int count, int fields) {
 #include "page_fold.cuh"
 #include "adjoint.cuh"
 #include "image_tile.cuh"
+#include "weighted_bits.cuh"

@@ -1,4 +1,4 @@
-"""Stage a Win64 build from the same v8 prover sources as the Apple build."""
+"""Stage a Win64 build from the same v9 prover sources as the Apple build."""
 from pathlib import Path
 import shutil
 import sys
@@ -50,7 +50,8 @@ def stage(dst):
     # The outer projection sums independently rotated 64K strips with
     # the same BMMA tile, reading the original long column stride.
     f = dst/'binary_tiles.cuh'
-    tile = replace(f.read_text(), 'template <bool Gram>', 'template <bool Gram, bool Sum = false>')
+    tile = replace(f.read_text(), 'template <bool Gram>', 'template <bool Gram, bool Sum = false, bool Rect = false>')
+    tile = replace(tile, 'Gram && row > col', 'Gram && !Rect && row > col')
     tile = replace(tile, 'int pitch, int n) {\n    int row', 'int pitch, int n, int strideA=0) {\n    int row')
     tile = replace(tile, 'a + row * pitch, pitch, start', 'a + row * (Sum?strideA:pitch), Sum?strideA:pitch, start')
     tile = replace(tile, 'int first = blockIdx.z * 16, stride = gridDim.z * 16;',
@@ -64,26 +65,12 @@ def stage(dst):
                                   '#include "rounds.cuh"\n#include "slot_gpu.cuh"\n')
 
     cap = (amp/'compact36.cuh').read_text()
-    # The slot cap always uploads a contiguous key. Keep the launch
-    # signature stable with either version of the shared pitched kernel.
-    for name, args in [('capMac', 'int n, int rank, int chunks'), ('capProject', 'int n, int rank')]:
-        start = cap.index('ENTRY ' + name + '(')
-        end = cap.index('\n}', start)
-        kernel = cap[start:end]
-        if args + ', int pitch)' in kernel:
-            kernel = replace(kernel, args + ', int pitch)', args + ')')
-            kernel = replace(kernel, 'k * pitch', 'k * n')
-        cap = cap[:start] + kernel + cap[end:]
-    # v8 absorbs both endpoints. Accumulate the second explicitly, keeping
-    # the same independent endpoint check in K0RoundDriver::send.
-    cap = replace(cap, 'Acc x{}, y{}, a{}, b{};', 'Acc x{}, y{}, a{}, b{}, x1{}, y1{};')
-    cap = replace(cap, 'mac(x, y, p + i, q + i, k);',
-                  'mac(x, y, p + i, q + i, k); mac(x1,y1,p+i+8,q+i+8,k);')
-    cap = replace(cap, 'U at = groupSum(join(x, y), sm), lead',
-                  'U at = groupSum(join(x, y), sm), at1 = groupSum(join(x1,y1), sm), lead')
-    cap = replace(cap, 'out[blockIdx.x * 16 + k] = at;', 'out[blockIdx.x*24+k]=at; out[blockIdx.x*24+8+k]=at1;')
-    cap = replace(cap, 'out[blockIdx.x * 16 + 8 + k] = lead;', 'out[blockIdx.x*24+16+k]=lead;')
+    # The shared lift accepts the already-decomposed short reset as
+    # one plane. No scaling is required for those coordinates.
+    cap = replace(cap, 'desc.z == 2 ? index / 2 : index / 3',
+                  'desc.z == 1 ? index : desc.z == 2 ? index / 2 : index / 3')
     (dst/'compact36.cuh').write_text(cap)
+    shutil.copy(slot/'build/compact36.hpp', dst)
 
     # Only the scalar/key generation part of Stage 1 is needed on the CPU.
     out = dst/'spliff'
@@ -118,37 +105,11 @@ template<class Fn> inline void par_for(int n, Fn fn) {
     s = (lib/'zk_gaussian.hpp').read_text()
     s = cut(s, '    int fd = open(', '    return out;', '    arc4random_buf(out.data(),out.size());\n')
     (out/'zk_gaussian.hpp').write_text(s)
-    for name in ['cone','outer_pcs','protocol','scratch_table','cascade_tie','libspliff']:
-        s = (lib/(name+'.hpp')).read_text()
-        if name == 'outer_pcs':
-            s = replace(s, 'struct StreamMatrix36 {', '#include "cap.hpp"\nstruct StreamMatrix36 {')
-            s = cut(s, '        size_t size = size_t(m_cols) * kb * 64;', '    vector<array<K0_36, 8>> slot_functional_base', """
-        vector<i64> v(size_t(m_cols)*r_col*64);
-        for(int c=0;c<m_cols;c++) for(int r=0;r<r_col;r++) {
-            i8 b[64];
-            if constexpr (std::is_invocable_v<RingFn,int,int,i8 *>) ring(c,r,b);
-            else std::copy_n(ring(c,r),64,b);
-            std::copy_n(b,64,v.data()+(size_t(c)*r_col+r)*64);
-        }
-        cap_image(*this,m_cols,r_col,kb,v,t_out);
-    }
-
-    template<class T>
-    void commit_cols_fast_slots(const T &w,size_t len,int cols,int rings,int kb,vector<u64>& out,
-                                size_t off=0,bool=false) const {
-        vector<i64> v(size_t(cols)*rings*64);
-        for(size_t i=0;i<std::min(v.size(),len);i++) v[i]=w[off+i];
-        cap_image(*this,cols,rings,kb,v,out);
-    }
-""")
-        if name == 'protocol':
-            s = cut(s, 'inline void k0_table_rounds(', 'inline void fold_k0_slot_sumcheck(',
-                    '#include "cap_rounds.hpp"\n')
-            s = cut(s, '    FoldedPublicStatement(const', 'struct KroneckerAdjointWeights', '};\n')
-        if name == 'libspliff':
-            s = replace(s, '        SPLIFF_CHECK(attempt < 256);',
-                        '        SPLIFF_CHECK(attempt < 256);\n        slot_attempts = attempt + 1;')
-        (out/(name+'.hpp')).write_text(s)
+    shutil.copy(lib/'cone.hpp', out)
+    # The packed block key uses only the public stream expansion.
+    s = (lib/'outer_pcs.hpp').read_text()
+    (out/'outer_pcs.hpp').write_text(s.split('    // A key owns only public data.')[0] +
+                                     '};\n} // namespace spliff\n')
 
     for name in ['paired','statement','ring','adjoint','contract','opening','split']:
         s = (paired/(name+'.hpp')).read_text()
@@ -203,13 +164,6 @@ template<class Fn> inline void par_for(int n, Fn fn) {
         if name == 'layer':
             s = replace(s, 's.q.data() + input.off + i * page', 's.dense(input.off + i * page)')
         if name == 'block36':
-            s = cut(s, '            par_for(blocks, [&](int b) {', '        for (int i = 0; i < blocks * rank * D; ++i) {\n            int j = (i / D % rank)', '''
-            s.images.blocks(row, weights);
-            require(images.off == 0 && images.len() == s.images.skip, "image prefix");
-            s.images.right = std::move(right);
-            s.images.block_scale = weights;
-        }
-''')
             # Store the same Shoup quotients in input-major order for
             # coalesced loads across 64 frequencies and all 20 ranks.
             s = replace(s, '(h * rank * width + i) * D + j',

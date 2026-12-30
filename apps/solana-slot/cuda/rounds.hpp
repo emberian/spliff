@@ -36,14 +36,16 @@ inline Round pair_sum(Ptr data, int n, Ptr parts) {
 }
 
 // Take the sum over the image index before folding the low coordinates.
-// Every image receives its own block challenge. At round 17 the
+// Every image receives its own block challenge. At round 16 the
 // original pages rejoin the dense tail in their original order.
 inline F image_rounds(System &sys, const Data &x, Messages &sc) {
     Frame frame;
     auto &f = sys.images;
     f.validate();
     constexpr int page = ImageTerms::page, width = ImageTerms::terms * page;
-    int n = int(sys.q.size()) + f.rows, m = width;
+    constexpr int slice = ImageTerms::aux_slice, aux = 2 * ImageTerms::aux_stride;
+    int blocks = int(f.block_scale.size()), aux_len = blocks * aux;
+    int n = int(sys.q.size()) + f.rows, m = width + aux;
     require(n % 4 == 0 && x.n >= size_t(n + f.skip), "native tail extent");
     auto block_weights = upload(f.block_scale.data(), f.block_scale.size());
     auto images = SlotBuffers::digits(x, 0, f.skip);
@@ -52,12 +54,20 @@ inline F image_rounds(System &sys, const Data &x, Messages &sc) {
     {
         Frame temp;
         launch("fold_images", {int(f.right.size() / 256)}, 256, images, block_weights,
-               upload(f.right.data(), f.right.size()), u, f.count() / 5);
+               upload(f.right.data(), f.right.size()), u, blocks);
+        auto lift = SlotBuffers::digits(x, f.skip + f.aux_start, aux_len);
+        launch("fold_aux", {aux / 256}, 256, lift, block_weights, upload(f.aux.data(), aux),
+               u + width * sizeof(Pair), blocks);
     }
     // After the first interpolation the dense buffer holds n/2 Pairs.
     // The two residual tables and all images fit in the 10 GiB device.
     auto a = f.coefficients;
-    dev::write(a, sys.q.data(), sys.q.size());
+    // Leave the auxiliary witnesses in place, but zero their dense
+    // coefficients until restore_aux. Other equations are disjoint.
+    dev::write(a, sys.q.data(), f.aux_start);
+    check(cuMemsetD8(a + f.aux_start * sizeof(F), 0, aux_len * sizeof(F)));
+    int end = f.aux_start + aux_len;
+    dev::write(a + end * sizeof(F), sys.q.data() + end, sys.q.size() - end);
     Weights().swap(sys.q);
     auto b = alloc<Pair>(n / 4);
     auto next = [&](Ptr &src, Ptr &dst, int &len, F r) {
@@ -84,7 +94,17 @@ inline F image_rounds(System &sys, const Data &x, Messages &sc) {
     while (m > ImageTerms::terms) {
         F r = sc.submit(sum);
         sum = next(a, b, n, r);
-        sum = add(sum, next(u, v, m, r));
+        Round metadata = next(u, v, m, r);
+        if (m == (width + aux) / slice) {
+            // The start and end are even at this boundary, so no
+            // product straddles the restored range in the next round.
+            m = width / slice;
+            auto dst = a + f.aux_start / slice * sizeof(Pair);
+            launch("restore_aux", {ceildiv(aux_len / slice, 256)}, 256, dst,
+                   u + m * sizeof(Pair), block_weights, blocks);
+            metadata = add(pair_sum(u, m, parts), pair_sum(dst, aux_len / slice, parts));
+        }
+        sum = add(sum, metadata);
     }
     // The last within-page interpolation changes the position of the
     // boundary. Recompute its round polynomial after restoring the pages.
@@ -112,7 +132,7 @@ inline F linearRounds(System &sys, const Data &x, Messages &sc) {
     Frame frame;
     auto a = sys.images.transposed() ? sys.images.coefficients : alloc<F>(n);
     dev::write(a + sys.images.skip * sizeof(F), q.data(), q.size());
-    auto b = upload(x.p, n);
+    auto b = SlotBuffers::digits(x, 0, n);
     Weights().swap(q);
     auto parts = alloc<Round>(ceildiv(n, 256));
     launch("linear_first", {ceildiv(n, 256)}, 128, a, b, parts, n);
@@ -133,37 +153,51 @@ struct Leaf {
     Pair sumcheck(const Shape &s, SharedBuf<u32> &v, Messages &sc, F gamma, bool) {
         int n = 1 << s.bits;
         auto send = [&](Round p) { return sc.submit(p); };
-        // At 2^27 rows the pair table uses 6 GiB. Keep packed tiles
-        // small enough to coexist with the R36 images. Padding is (0,-gamma).
+        // Keep the full pair table when it fits. On the larger slot,
+        // retain 32 bytes of packed V per row during round zero instead.
+        // Its first interpolation writes 24 bytes per original row in
+        // ascending tile order, so it cannot overwrite a future input.
         Frame frame;
         constexpr int tile = SlotBuffers::pair_tile;
-        auto a = SlotBuffers::active->pairs, table = upload(lut.data(), lut.size());
+        auto &buf = *SlotBuffers::active;
+        auto a = buf.pairs, table = upload(lut.data(), lut.size());
         require(a && n % tile == 0 && v.n == size_t(s.m) * 8, "resident Gram tiles");
         auto parts = alloc<Round>(tile / 512);
         Round sum{};
         {
             Frame temp;
-            auto bits = alloc<u32>(size_t(tile) * 8);
+            bool compact = buf.compact_pairs;
+            auto scratch = alloc<Pair>(compact ? tile : 2 * tile / 3 + 1);
+            auto unpack = [&](int i) {
+                int rows = std::clamp(s.m - i, 0, tile);
+                auto src = a + size_t(i) * buf.pair_stride();
+                if (!compact && rows)
+                    check(cuMemcpyDtoD(scratch, src, size_t(rows) * 32));
+                auto dst = compact ? scratch : src;
+                launch("row_pairs", {tile / 128}, 128, compact ? src : scratch, table, dst, gamma, rows);
+                return dst;
+            };
             for (int i = 0; i < n; i += tile) {
-                int rows = std::min(tile, std::max(s.m - i, 0));
-                auto dest = a + size_t(i) * sizeof(Pair);
-                if (rows)
-                    check(cuMemcpyDtoD(bits, dest, size_t(rows) * 32));
-                launch("row_pairs", {tile / 128}, 128, bits, table, dest, gamma, rows);
-                launch("leaf_reduce", {tile / 1024}, 128, dest, parts, Cfg{u32(tile / 2)});
+                launch("leaf_reduce", {tile / 1024}, 128, unpack(i), parts, Cfg{u32(tile / 2)});
                 sum = add(sum, aggregate(parts, tile / 1024));
             }
-        }
-        auto r = send(sum);
-        sum = {};
-        {
-            Frame temp;
-            auto b = alloc<Pair>(tile / 2);
+            if (compact) {
+                auto r = send(sum);
+                sum = {};
+                for (int i = 0; i < n; i += tile) {
+                    launch("rv_next", {tile / 512}, 128, unpack(i), a + size_t(i / 2) * sizeof(Pair),
+                           r, parts, Cfg{u32(tile)});
+                    sum = add(sum, aggregate(parts, tile / 512));
+                }
+                n /= 2;
+            }
+            auto r = send(sum);
+            sum = {};
             for (int i = 0; i < n; i += tile) {
-                launch("rv_next", {tile / 512}, 128, a + size_t(i) * sizeof(Pair), b, r, parts,
+                launch("rv_next", {tile / 512}, 128, a + size_t(i) * sizeof(Pair), scratch, r, parts,
                        Cfg{u32(tile)});
                 sum = add(sum, aggregate(parts, tile / 512));
-                check(cuMemcpyDtoD(a + size_t(i / 2) * sizeof(Pair), b, size_t(tile / 2) * sizeof(Pair)));
+                check(cuMemcpyDtoD(a + size_t(i / 2) * sizeof(Pair), scratch, size_t(tile / 2) * sizeof(Pair)));
             }
         }
         // Reuse the empty upper half for subsequent folds.

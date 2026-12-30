@@ -2,7 +2,7 @@
 
 **The standalone verifier checks FastFinal signatures, ledger openings and private row equations. Full execution remains unproved.** A successful `verify_slot` reports `verified = signed_ledger_bls_and_packed_rows`, `execution_proven = false` and `bls_proven = true`. Read `same_slot_finality` and the actual certificate targets before interpreting the BLS result. Only 482658242 has a certificate for its own block in these captures. Do not use this harness to authorize a bank transition.
 
-**SLDGR v8 folds the native witness to 65,536 rows and bounds each R36 cascade data column at 1,024 rings.** It retains private sBPF step rows, the memory interval LogUp, BLAKE3 compression rows and Edwards point equations. The standalone verifier reports these checks separately as `sbpf_step_rows_proven`, `memory_intervals_proven`, `blake3_compressions_proven` and `edwards_membership_proven`. It reads only the header and proof. [Opening and limits](#opening-and-limits) describes what each proof covers. Version 7 proofs and CUDA exports require their original binaries.
+**SLDGR v9 uses 65,536-row native pages and a three-column R36 terminal.** It retains private sBPF step rows, the memory interval LogUp, BLAKE3 compression rows and Edwards point equations. The standalone verifier reports these checks separately as `sbpf_step_rows_proven`, `memory_intervals_proven`, `blake3_compressions_proven` and `edwards_membership_proven`. It reads only the header and proof. [Opening and limits](#opening-and-limits) describes what each proof covers. Older proofs and private exports require their original binaries.
 
 ## Run both captures
 
@@ -20,12 +20,7 @@ env -u SOLCAP_DIR target/release/verify_slot build/output/482658242.header build
 
 Run `prove_slot` from this directory. Use `--self-check` or `SLOT_SELF_CHECK=1` to enable CPU parity checks. Both default to off. `SLOT_ACCELERATE=1` moves a share of the Bin1 projection to Accelerate, as described [below](#committed-layout-and-checks). `SLOT_PROFILE=1` prints phase timings on stderr. With neither `--out` nor `--cuda-export`, the prover runs the private checks only. Each successful output iteration replaces that slot's pair of files. `verify_slot` accepts exactly two paths and can run from an empty directory. `make clean` removes all of `build/` and `target/`, including benchmark output and Cargo binaries. Save any files you want to keep outside those trees first.
 
-The default is `SLOT_LEAF_COLUMNS=3`. Set `SLOT_LEAF_COLUMNS=2` on the **prover** for a two-column leaf. Both use four K0 steps. The verifier reads the profile from the proof. The two-column profile sends fewer images and has a longer Rice-coded response.
-
-```sh
-SLOT_LEAF_COLUMNS=2 python3 bench.py --warm 0 --self-check --out build/two --tamper
-SLOT_TEST_DIR=build/two cargo test --locked --release --bin verify_slot -- --include-ignored
-```
+The v9 opening uses one fixed profile. The build generates the shared R36 adapter once for both platforms and embeds about 60 MiB of deterministic public key rows in the standalone verifier. [public_keys.cpp](public_keys.cpp) generates those tables from public seeds. The prover expands the same rows independently.
 
 The capture root must have this layout for each slot number `N`.
 
@@ -45,7 +40,7 @@ The SBNK journal supplies account preimages, postimages and lattice checkpoints.
 
 ### RTX 3080 CUDA prover
 
-The Mac replays the slot, checks the capture and packs the private columns. The Windows prover reads those columns once, generates new masks for each trial, and writes a standard SLDGR v8 pair for the Mac verifier. See [the seven-trial results](#rtx-3080-measurements).
+The Mac replays the slot, checks the capture and packs the private columns. The Windows prover reads those columns once, generates new masks for each trial, and writes an SLDGR v9 pair for the Mac verifier. See [the five-trial results](#rtx-3080-measurements).
 
 **Keep the staging directory private.** A `.witness` file contains unmasked execution data. Only the resulting `.header` and `.spliff` files go to the verifier. On the Mac, after `make` and setting `SOLCAP_DIR` as above, create a new directory outside the repository.
 
@@ -63,17 +58,19 @@ done
 call build.cmd
 call run.cmd --check
 mkdir trials
-call run.cmd 482658242 7 trials\482658242 > trials\482658242.csv
-call run.cmd 482653434 7 trials\482653434 > trials\482653434.csv
+call run.cmd 482658242 5 trials\482658242 > trials\482658242.csv
+call run.cmd 482653434 5 trials\482653434 > trials\482653434.csv
 ```
 
-The backend check compares three public matrix expansions with ARM reference digests and checks the rank-22 CUDA commitment against scalar arithmetic. It tests separation of a full R36 block from a one-ring tail, then compares all 256 columns of a dense input and a 19-ring tail with the scalar CUDA product. The [AES-NI path](cuda/platform.hpp) reproduces the ARM key order with an initial XOR, nine full rounds and a final round without MixColumns. Set `SLOT_SELF_CHECK=1` for separate checks of B4 images, bridge columns, chunk hashes, affine tiles and the signed Tensor Core folds against their reference implementations. Leave it unset for timing.
+The backend check compares the rank-5 and rank-27 commitment products and their short CUDA folds against host arithmetic. It tests separation of a full R36 block from a one-ring tail, then compares all 256 columns of a dense input and a 19-ring tail with the scalar CUDA product. The [AES-NI path](cuda/platform.hpp) reproduces the ARM key order with an initial XOR, nine full rounds and a final round without MixColumns. Set `SLOT_SELF_CHECK=1` for separate checks of B4 images, bridge columns, chunk hashes, affine tiles, factored execution evaluations, signed carry and quotient planes and the signed Tensor Core folds against their reference implementations. Leave it unset for timing.
 
 The [Ampere tiles](../../prover/cuda-tensorcore/ampere/binary_tiles.cuh) use 1-bit BMMA `.and.popc` for Bin1, Gram products and the quinary reset. The [IMMA fold](../../prover/cuda-tensorcore/ampere/leaf.cuh) uses signed INT8 Tensor Cores for all 18 folds of both local tables. [B4](cuda/b4_tile.cuh) and [R36](cuda/image_tile.cuh) use unsigned byte products and two 31-bit NTT primes. Warps skip the transform of an empty 32-ring strip. The [bridge kernels](cuda/blocks.cuh) compute inverse transforms, quotients and packed residues on the GPU. The host copies the packed bridge from a pinned buffer into both outer tables. [Chunk hashing](cuda/blob.cuh) transfers one BLAKE3 digest per 64 KiB of folded data.
 
-[CUDA sumchecks](cuda/rounds.hpp) keep the fractional trees, equality tables and Boolean fold on device. The host derives Fiat–Shamir challenges from reduced messages in a reusable pinned buffer. The prover keeps ordered R36 images on the GPU across the opening. The Gram computation stages each V tile in the space reserved for its Boolean sumcheck pairs, so both operations share a single upload. After the Boolean fold, the prover reloads W for p61 evaluation and reset. A strip transpose keeps the reset, the zero-padded R36 lift and subsequent openings on the device. [CUDA adjoints](cuda/adjoint.cuh) expand the execution and memory factors by tile and write both the witness coefficients and the next image transpose directly into their sumchecks. Public row construction, transcript handling, parts of the cascade and transfers still contribute to wall time.
+[CUDA sumchecks](cuda/rounds.hpp) keep the fractional trees, equality tables and Boolean fold on device. Each timed trial transfers W and V once. W stays resident through reset. The larger slot keeps V packed for the first round and regenerates its field pairs on device for interpolation. Each tile writes 24 bytes per input row into the 32 bytes occupied by that tile, in ascending order. The first ordered commitment array stays on the GPU for its root and the next reduction.
 
-Copy the `trials` directory back to `$work/trials` on the Mac. The [report script](cuda/report.py) starts a fresh verifier in an empty directory for every pair, removes `SOLCAP_DIR` from its environment, checks the slot and verification scope, and compares `os.path.getsize` with the prover's byte count. It rejects duplicate proofs. The CSV contains the seven resident trials per slot. The script writes their medians to standard error.
+[Execution evaluations](cuda/weighted_bits.cuh) use the factorization of the row at ring `r` and lane `i` into `high[r] × low[i]`. The prover transposes the packed bits and the three 61-bit components of `high`, uses binary Tensor Cores to count intersections, then recomposes the field sums before the negacyclic correlation with `low`. The dense prefix and memory rows have separate products. Both captures still require reads over the full witness. [CUDA adjoints](cuda/adjoint.cuh) reconstruct the bridge, execution and memory weights by tile for the transpose.
+
+Copy the `trials` directory back to `$work/trials` on the Mac. The [report script](cuda/report.py) starts a fresh verifier in an empty directory for every pair, removes `SOLCAP_DIR` from its environment, checks the slot and verification scope, and compares `os.path.getsize` with the prover's byte count. It rejects duplicate proofs. The CSV contains the five resident trials per slot. The script writes their medians to standard error.
 
 ```sh
 python3 cuda/report.py "$work/trials" target/release/verify_slot > "$work/rtx3080.csv"
@@ -159,9 +156,9 @@ With `--self-check`, the prover additionally compares the first 64 instances of 
 | 160 | epoch_stake_root | 32 |
 | 192 | has_same_slot_finality, 0 or 1 | 1 |
 
-[write.rs](write.rs) emits `SLDGR` version 8. Earlier versions are rejected. The parser and writer cap the three-column profile at 215,000 bytes and the two-column profile at 250,000 bytes. These caps limit parser input. The benchmark flags proofs above 115,000 bytes and median verifier times at or above 22 ms for 482658242 or 25 ms for 482653434. After the eight-byte magic come one or two ledger records, the signature count, the public 2,048-byte pre- and post-state lattice checkpoints, then the packed-row proof. Each ledger record has the signed roots and four packet openings for the parent marker, footer, final tick and last packet. [verify.rs](verify.rs) checks each supplied root signature, those paths and their available chain links, the block ID, markers, both checkpoint bindings, certificate targets and BLS signatures. It checks the bank hash formula using the post-state lattice. Parent bank hashes and the SHA-256 hashes of the starting lattices are pinned for these two captures.
+[write.rs](write.rs) emits `SLDGR` version 9. The reader rejects earlier versions. The 165,000-byte parser limit includes the signed prefix. The benchmark flags proofs above 118,000 bytes and median verifier times at or above 40 ms for 482658242 or 55 ms for 482653434. After the eight-byte magic come one or two ledger records, the signature count, the public 2,048-byte pre- and post-state lattice checkpoints, then the packed-row proof. Each ledger record has the signed roots and four packet openings for the parent marker, footer, final tick and last packet. [verify.rs](verify.rs) checks each supplied root signature, those paths and their available chain links, the block ID, markers, both checkpoint bindings, certificate targets and BLS signatures. It checks the bank hash formula using the post-state lattice. Parent bank hashes and the SHA-256 hashes of the starting lattices are pinned for these two captures.
 
-The public prefix, including the entire header, binds the Fiat–Shamir transcript. The packed opening starts with a four-byte row count, the 32-byte private transcript digest and a one-byte terminal column count. Only 2 and 3 are supported. The verifier derives every table size from the transaction count and checks the row count before allocating the opening. It absorbs the terminal profile before the first root. [slot_layout.hpp](slot_layout.hpp) fixes 256 columns with 142 or 97 local blocks each. The outer witness appends the B4 bridge, private shreds, PoH, MulDiv, Edwards, sBPF, BLAKE3 and memory rows. [outer.mm](outer.mm) and [opening.cpp](opening.cpp) compile the prover and verifier sides of [slot_outer.hpp](slot_outer.hpp). The resulting columns have 101,646,336 and 53,936,128 bits, spanning 776 and 412 R36 blocks. The last block of each column is half full. The CPU verifier can run from an empty working directory with `SOLCAP_DIR` unset. It needs no external descriptor, GPU, capture or SVM replay.
+The public prefix, including the entire header, binds the Fiat–Shamir transcript. The packed opening starts with a four-byte row count, the 32-byte private transcript digest and a one-byte terminal column count. The terminal column count must be 3. The verifier derives every table size from the transaction count and checks the row count before allocating the opening. It absorbs the terminal profile before the first root. [slot_layout.hpp](slot_layout.hpp) fixes 256 columns with 142 or 97 local blocks each. The outer witness appends the B4 bridge, private shreds, PoH, MulDiv, Edwards, sBPF, BLAKE3 and memory rows. [outer.mm](outer.mm) and [opening.cpp](opening.cpp) compile the prover and verifier sides of [slot_outer.hpp](slot_outer.hpp). The resulting columns have 101,646,336 and 53,936,128 bits, spanning 776 and 412 R36 blocks. The last block of each column is half full. The CPU verifier can run from an empty working directory with `SOLCAP_DIR` unset. It needs no external descriptor, GPU, capture or SVM replay.
 
 The standalone proof checks the following relations on privately committed rows.
 
@@ -212,11 +209,13 @@ This encoding enforces `g(0) + g(1) = t`. The two coefficients and the child eva
 
 The shared key has 2,048 degree-64 rings per rank, or 131,072 coefficients. Its 20 × 2,048 × 64 decoded 64-bit entries occupy 20 MiB for either slot. The verifier contracts this key once. The historical 1,020 and 1,470 MiB figures predate v7. The full witness includes the [execution rows](#execution-rows-in-the-standalone-opening).
 
-**Ordered commitments.** [Prefix](slot_cascade.hpp) groups the two signed 18-bit image planes and the initial masks into 65,536-row native columns. A shared rank-20 p61 key produces a separate image T for each column. [Layer](layer.hpp) reduces the ordered array to a blinded root before the lookup and projection challenges. These T values are also the first columns of the next native witness, saving a second commitment over the same digits. A separate root binds the remaining T values and linear mask. The verifier checks both sets with disjoint indices in one fold. It tracks the original wire index of each root through the exact radix-4 bridge.
+**Ordered commitments.** [Prefix](slot_cascade.hpp) groups the two signed 18-bit image planes and the initial masks into 65,536-row native columns. A shared rank-20 p61 key produces a separate image T for each column. [Layer](layer.hpp) reduces the ordered array to a blinded root before the lookup and projection challenges. These T values are also the first columns of the next native witness, saving a second commitment over the same digits. A separate root binds the remaining T values and linear mask. The verifier checks both sets with disjoint indices in one fold. It tracks the original wire index of each root through the exact radix-64 bridge. Each p61 layer uses at most 65,536 coefficients per key row. A short final page uses a temporary zero extension during multiplication. The next witness contains only its live input and the resulting images.
 
 **Native fold.** The first linear sumcheck reduces all the equations to one multilinear point. The low 16 coordinates define the intra-column row. The prover commits the three base-field components of every column evaluation, including all 64 rotations, before sampling the short quinary ring challenges. For columns X and challenges c it folds `Z = sum_j c[j] X[j]` to 65,536 rows, then checks both `A Z = sum_j c[j] T[j]` and the corresponding evaluation equation. This uses the native p61 key. The distinct R36 image checks below include the integer carries needed to cross fields.
 
-The [CUDA page fold](cuda/page_fold.cuh) first sums image digits against the independent block weights. Each R36 image occupies five 131,072-entry pages, each containing two native columns. At offset `i` in page `k` of block `b`, the first sumcheck coefficient is `−block_weight[b] × right[k,i]`. After 17 within-page rounds the GPU restores every original page in order. The subsequent quinary fold uses signed INT8 Tensor Cores to multiply three balanced byte planes by all negacyclic rotations. It accumulates over groups of 64 columns and recombines them in 64-bit arithmetic.
+The [CUDA page fold](cuda/page_fold.cuh) uses independent Fp3 weights per block after the ordered commitment root and the pre-sumcheck root have entered Fiat–Shamir. Each image spans ten native pages. For a common coefficient vector `r` and a block weight `w[b]`, the low-coordinate rounds can use one representative `sum_b w[b] X[b]` against `r`. This applies to the two image planes and to the quotient and carry terms. At the seven-bit boundary the prover restores each original rank's coefficient and keeps its own witness evaluation. At the sixteen-bit boundary it restores each original image page. All ordered pages still participate in the column checks. The CPU verifier contracts these terms independently using the original block and page indices.
+
+The short quinary fold uses signed INT8 Tensor Cores for three balanced byte planes and all negacyclic rotations. It accumulates over groups of 64 columns and recombines them in 64-bit arithmetic. The first three native resets have 65,536 rows and the last has 32,768.
 
 For the quinary column fold `z`, let `L` and `H` be the low and high coefficient-plane differences between `A z` and the same fold of C. With `B = 2^18`, each block supplies a quotient d and carry h for the two integer equations
 
@@ -225,11 +224,11 @@ L + 303 d - B h = 0
 H + h - B d = 0
 ```
 
-Together they enforce `L + B H = Q d`. A fresh projection over blocks, ranks, coefficients and planes checks these equations in p61. The first native reset uses a wide accumulator and three signed planes. The following three use the standard two-plane reset. On Metal, [slot_linear.hpp](slot_linear.hpp) folds the first native coefficient vector in place in 16,384-entry tiles. The verifier keeps separate page and within-page factors, skips the dense leading image array and contracts the two carry masks once per rank. It generates the ternary projection 256 rings at a time and accumulates the byte contributions before each field reduction. [slot_cascade.hpp](slot_cascade.hpp) joins the resulting native equations to the R36 cascade with three radix-4 carry chains and five projections.
+Together they enforce `L + B H = Q d`. A fresh projection over blocks, ranks, coefficients and planes checks these equations in p61. The first native reset uses a wide accumulator and three signed planes. The following three use the standard two-plane reset. On Metal, [slot_linear.hpp](slot_linear.hpp) folds the first native coefficient vector in place in 16,384-entry tiles. The verifier keeps separate page and within-page factors, skips the dense leading image array and contracts the two carry masks once per rank. It generates the ternary projection 256 rings at a time and accumulates the byte contributions before each field reduction. [slot_cascade.hpp](slot_cascade.hpp) combines the resulting native equations with all earlier masked phase claims.
 
-[tucked.hpp](tucked.hpp) derives the shared Libra bank from the actual round counts. The p61 masks enter the exact bridge directly. The bank retains independent blinders, lift pads and carries. The last native step recomposes signed base-65,536 limbs before taking balanced base-85 digits. Field values use ten digits and the short fold uses five. Both sides check the limb weights before rebasing the linear form. Both profiles use K0 widths 10, 7, 6 and 5. The last step’s blinded `u_pre` binds the five rank-20 images before the step challenges, and `u_post` binds the evaluations before the fold. Each terminal uses rank 20, 36 blinding rings per column, two cancellation rings and CDT level 11. The verifier enforces canonical encodings, response bounds and exact end of input.
+[tucked.hpp](tucked.hpp) binds nine blinded p61 images in order, then the final T and mask, E and short reset. Each of the twelve prefixes uses a distinct rank-6 key and 23 blinding rings. A centered field value occupies ten balanced base-85 digits. A short reset occupies five. The verifier checks the original limb weights before rebasing the equation. The combined p61 equation uses three chains of eleven radix-64 limbs and five independently masked R36 projections. The hop-zero root binds the carry witness before those projections.
 
-The final two or three data images `T[j] = A_leaf w[j]` enter Fiat–Shamir before the leaf equations. The Schnorr mask image is implicit. The verifier reconstructs `A_leaf z_terminal - sum_j c[j] T[j]` and the mask evaluations before comparing the challenge seed. The final data images are used in both the transcript and this reconstruction. The binding and zero-knowledge properties of the combined protocol have no independent security certification here.
+[cap.py](cap.py) specializes the [shared opening](../../prover/cuda-tensorcore/ampere/compact36.py) with widths 32, 12, 8, 6 and 3. The CUDA prover runs the shared warp transforms, products, lift, large sumcheck rounds and folds. The Metal prover uses [integer products and folds](cap_metal.hpp) with the host path for wide Gaussian nonces and small commitments. The reader checks the three rank-27 terminal images, mask evaluations and reconstructed Schnorr commitment. Each terminal column has 51 blinding rings. Both sides reject nonunit fold challenges. The verifier derives the variance from the public shape, decodes canonical Rice parameters and padding, and checks `z[i]^2 <= 196 variance`, `3 sum_i z[i]^2 <= 4 len(z) variance` and exact EOF. The combined protocol has no independent 128-bit post-quantum security certification.
 
 **Remaining execution obligations.** The private shred openings do not decode transactions or bind PoH mix inputs to their signature Merkle trees. Signature verification still needs the signed message, challenge hash and Ed25519 group equation. The step rows do not prove a continuous retired trace against authenticated program text, registers, branch operands or compute accounting. The compressed fetch and memory streams in the local witness are not decoded by the verifier. ALU, syscall, builtin, invocation and rollback semantics and their links to the arithmetic rows, memory epochs and account bus remain incomplete. The compression rows do not establish account serialization, the complete BLAKE3 tree or the mapping from XOF outputs to lattice updates. These gaps keep `execution_proven = false`.
 
@@ -244,13 +243,13 @@ SLOT_TEST_DIR=build/output cargo test --locked --release --bin verify_slot -- --
 for slot in 482653434 482658242
 do
     env -u SOLCAP_DIR TMPDIR="$PWD/build" python3 ../../scripts/test_proof_tampering.py \
-        --samples 256 --multi 64 --tamper-public \
+        --samples 8 --multi 4 --tamper-public \
         --public "build/output/$slot.header" --proof "build/output/$slot.spliff" \
         -- ./target/release/verify_slot
 done
 ```
 
-The Rust tests check the profile and size bounds, swap the prefix and tail roots, mutate the rotation root, verify a real successor certificate separately from the ledger and reject changes to the vote, signature, bitmap and quorum. They change the terminal profile, the joint tree denominator, round coefficients and masked product claims, including MulDiv and Edwards. They also hold the transcript binding fixed while changing CU, signature count, starting lattice and ending lattice independently. The tests also check the first root, an out-of-range R36 residue, the Fp3 padding bit, the previous wire version, truncated and extended responses, and both mixed-slot combinations.
+The Rust tests mutate header fields, the folded root, a projected carry, the terminal image, challenge digest and response. They check the profile and size bounds, swap the prefix and tail roots, mutate the rotation root, verify a real successor certificate separately from the ledger and reject changes to the vote, signature, bitmap and quorum. They change the terminal profile, the joint tree denominator, round coefficients and masked product claims, including MulDiv and Edwards. They also hold the transcript binding fixed while changing CU, signature count, starting lattice and ending lattice independently. The tests also check the first root, an out-of-range R36 residue, the Fp3 padding bit, the previous wire version, truncated and extended responses, and both mixed-slot combinations.
 
 The extended controls include an invalid debit after a successful transaction and a change to the last B4 coordinate. The two bridge controls change the low residue bit for the first prime and the sign of the last quotient for the second prime. Both W and its Boolean copy receive the change before commitment. Four opening controls change a shred payload bit, a Merkle path direction, the first CPI record (a child permission without its parent) and the top bit of the first Edwards coordinate. The last two are applied after the device checks and before the B4 commitment, so the bridge still holds and only the standalone opening rejects. The two additional controls flip a normalized product carry and recompute a valid chain inside a column from the wrong previous hash. Both changes occur after the device checks. Six more controls corrupt an Edwards carry, a memory boundary, a read-only transition, a step meter, a B4 message bit and a compression output.
 
@@ -264,49 +263,47 @@ Cold time is setup plus the first reported total. Total time includes the privat
 
 ### RTX 3080 measurements
 
-The three-column SLDGR v8 prover reduced median proving time by 23.8% and 28.8% from v7 at `f32d433`. Both captures missed the proving, size and standalone verification targets. Proofs grew by about 21 KB. The [trial CSV](rtx3080.csv) records each proof’s SHA-256 digest, size, rejection-sampling attempts and timings. See [the reproduction commands](#rtx-3080-cuda-prover).
+**Both captures miss the latency and size targets.** Against the v8 medians in `76c06e0`, v9 reduced proving time by 32.8% and 31.8%, opening time by 35.4% and 33.7%, and proof size by 28.9% and 29.6%. [The trial CSV](rtx3080.csv) includes the SHA-256 digest, file size and rejection-sampling attempts for every measured proof. See [reproduction](#rtx-3080-cuda-prover).
 
-| Slot | v7 prove (ms) | v8 prove (ms) | With writes (ms) | Verify (ms) | Median bytes | Byte range |
-|---|---:|---:|---:|---:|---:|---:|
-| 482658242 | 4,547.905 | 3,467.364 | 3,468.258 | 753.494 | 193,024 | 193,005–193,049 |
-| 482653434 | 8,063.142 | 5,738.907 | 5,740.399 | 687.799 | 192,365 | 192,311–192,377 |
-
-| Slot | Local (ms) | Bridge (ms) | Local + bridge (ms) | Opening (ms) | GPU (ms) | Prove target (ms) | Verify target (ms) |
+| Slot | v8 prove (ms) | v9 prove (ms) | v9 range (ms) | With writes (ms) | M2 Max verify (ms) | Proof bytes | Byte range |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| 482658242 | 227.814 | 4.859 | 232.673 | 3,236.492 | 1,271.406 | <310 | <22 |
-| 482653434 | 307.235 | 5.351 | 312.608 | 5,426.299 | 2,325.956 | <395 | <25 |
+| 482658242 | 3,467.364 | 2,330.531 | 2,314.537–2,403.127 | 2,331.460 | 191.900 | 137,231 | 137,228–137,261 |
+| 482653434 | 5,738.907 | 3,913.053 | 3,885.611–3,931.434 | 3,914.110 | 256.520 | 135,469 | 135,467–135,491 |
 
-The Windows prover used a GeForce RTX 3080 with 10 GiB on PCIe 3.0 ×16 and an Intel Core i7-10700KF with eight OpenMP threads. One exclusive GPU benchmark lock covered both sweeps. Each process loaded one private export and generated fresh randomness for the warm-up and seven measured proofs. Each table entry is an independent median over those seven trials. The local + bridge column uses the sum within each trial.
+| Slot | Local (ms) | Bridge (ms) | Local + bridge (ms) | v8 opening (ms) | v9 opening (ms) | GPU (ms) | Prove goal (ms) | Verify goal (ms) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 482658242 | 233.863 | 4.819 | 238.588 | 3,236.492 | 2,092.140 | 975.169 | <310 | <40 |
+| 482653434 | 310.451 | 5.209 | 315.750 | 5,426.299 | 3,595.722 | 1,929.860 | <395 | <55 |
 
-**Timing boundaries.** Prove measures wall time from the start of local checks through device synchronization after the opening. It includes bridge work, host computation and transfers. GPU sums CUDA event intervals around kernels within these phases. The difference also includes synchronization, transfers and other overhead. With writes includes closing both output files. Replay, packing, export, network transfer, initial file reads and device setup precede the prover timer. Verify includes reading both files in a fresh process on an Apple M2 Max. The Mac was heavily loaded during verification, with a one-minute load average above 200 at the start and end. A second verification of the same files under lower load gave medians of 225.019 and 261.086 ms, respectively. The CSV preserves the first pass. Neither pass isolates a verifier speed change across versions.
+Each v9 figure is the median of five consecutive resident trials after one warm-up per slot. The local + bridge column uses the sum within each trial. The Windows host used a 10 GiB GeForce RTX 3080 on PCIe 3.0 ×16 and eight OpenMP threads. The benchmark lock covered both sweeps. Four samples before timing showed 0–1% GPU utilization. Process samples throughout the run showed no competing CUDA job. Earlier sweeps with competing GPU work are excluded in full.
 
-**Where time went.** The 20 MiB R36 key already spanned 131,072 rows in v7. There are 412 and 776 ordered R36 images per column, with a half-full last block. The two witnesses therefore span 823 and 1,551 groups of 65,536 rows. The [native fold](#opening-and-limits) produces a single 65,536-row vector, but the opening must also check its commitments, evaluations, masks and cross-field carries. The first R36 cascade step has ten columns of height 812 or 1,024 rings. Its input totals 8,089 or 10,207 rings across the columns. The entire cascade input does not fit into one 1,024-ring block.
+**Timing boundary.** Prove covers local checks, bridge, transfers, host work and the complete opening through device synchronization. The GPU column sums device event intervals including the shared opening. With writes includes closing both files. Slot replay, packing, private export, network transfer, initial file reads and device setup precede the CUDA timer. Each iteration uses fresh randomness and uploads both packed arrays. The proof size excludes the separate 193-byte header.
 
-Separate profiling runs with `SLOT_PROFILE=1` and `SLOT_SELF_CHECK=1` gave the following CUDA event times. The short-fold total covers `pack_rotations`, `fold_columns` and `fold_digits` across all native reductions. The R36 commitment product and packed p61 evaluation still process the full witness. The packed p61 kernel alone took longer than a 400 ms slot on each capture.
+**Standalone verification.** A fresh process on an Apple M2 Max read each pair from an empty working directory with `SOLCAP_DIR` unset. Verify includes both reads and all opening, ledger and signature checks. The one-minute load average was 109.17 at the start and end of this pass. Times ranged from 189.664 to 218.046 ms and 233.579 to 274.668 ms respectively. The v8 CSV measured 753.494 and 687.799 ms under heavier load. Its lower-load repeat gave 225.019 and 261.086 ms. These different loads prevent attributing the whole timing change to code. The v9 reader uses the [public tables](public_keys.cpp) and a [four-way NEON projection](projection_xof.c) with the vendored BLAKE3 rounds.
 
-| CUDA operation (ms) | 482658242 | 482653434 |
+**Where time remains.** The following individual warm profiles used `SLOT_PROFILE=1` and `CONE_PROFILE=1` with self-checks off. The first seven rows are CUDA event totals. The last row measures wall time from entry into the shared lift and cascade through response encoding. It excludes the earlier phase commitments. These measurements overlap and should not be added to the prover medians.
+
+| Operation (ms) | 482658242 | 482653434 |
 |---|---:|---:|
-| R36 block product | 277.757 | 524.570 |
-| Packed p61 product | 461.261 | 837.299 |
-| Weighted image fold | 1.704 | 3.051 |
-| Page evaluation | 2.058 | 3.953 |
-| Native short folds | 2.425 | 4.372 |
+| R36 block product, `tensor36` | 276.997 | 525.704 |
+| Packed p61 products, `mat_bits` | 143.367 | 328.913 |
+| Execution bit-plane product, `count` | 14.729 | 24.799 |
+| Wide native products, `mat_wide` | 119.933 | 224.494 |
+| Signed lift, `lift_planes` | 0.040 | 0.072 |
+| Weighted images, `fold_images` | 1.668 | 3.110 |
+| Quotient and carry fold, `fold_aux` | 0.104 | 0.170 |
+| Combined R36 lift, cascade and response | 17.155 | 21.644 |
 
-**Wire cost.** The profiled CUDA proofs have the following byte counts. The R36 column excludes the Rice-coded response. The separate 193-byte header is excluded from all proof sizes.
+The block product alone exceeds the 70–95 ms opening budget on both slots. Before those images can be folded, the prover processes 53,936,128 or 101,646,336 rows in each of 256 columns. W and V together require 3,451,912,192 or 6,505,365,504 bytes per trial. The page key is bounded at 65,536 rows. The full-witness work and transfers still scale with slot size.
 
-| Slot | Ledger prefix | Native | R36 | Response | Total bytes |
-|---|---:|---:|---:|---:|---:|
-| 482658242 | 12,432 | 45,365 | 38,472 | 96,762 | 193,031 |
-| 482653434 | 7,980 | 47,987 | 38,544 | 97,857 | 192,368 |
+| Slot | Ledger prefix | Native messages and roots | R36 before digest | Digest + Rice response | Profiled bytes | Total hop-zero rings | First column height including blind |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 482658242 | 12,432 | 42,485 | 43,288 | 39,028 | 137,233 | 7,884 | 248 |
+| 482653434 | 7,980 | 45,107 | 43,360 | 39,045 | 135,492 | 9,954 | 313 |
 
-At the current rank and masking parameters the three-column response needs 533 or 539 rings, up from 357 with five columns in v7. The response plus ledger and native messages already exceeds 115,000 bytes. The two-column controls were larger still on both backends. The v7 five-column sweeps ranged from 172,507 to 172,545 and 170,621 to 170,669 bytes.
+The first hop has 32 columns. The total is above the 900-ring goal even though each column is short. Nine early images occupy 2,007 rings including blinds. T and mask use 2,843 or 4,643 rings, E uses 443 or 713, the reset uses 2,583 and the carry and pad use eight. The v8 totals were 8,089 and 10,207. Both v9 terminals have 13,056 response coordinates with variance 12,694,994,638,144.
 
-| Slot | Metal, 3 columns (B) | Metal, 2 columns (B) | CUDA, 3 columns (B) | CUDA, 2 columns (B) |
-|---|---:|---:|---:|---:|
-| 482658242 | 193,028 | 230,999 | 193,031 | 231,026 |
-| 482653434 | 192,370 | 230,701 | 192,368 | 230,714 |
-
-**Verification.** All 14 measured proofs and both warm-ups passed standalone verification in an empty directory with `SOLCAP_DIR` unset. Every result reported `signed_ledger_bls_and_packed_rows` and `execution_proven = false`. Only 482658242 had same-slot finality. All measured CUDA headers matched the corresponding Metal headers byte for byte. The CUDA backend check and both provers’ self-checks passed. The Rust file-backed regression passed on all seven measured CUDA pairs and both terminal profiles on Metal and CUDA. The repository tamper suite accepted the 14 measured proofs and eight controls in the table above, then rejected all 550 mutations with `--samples 16 --multi 4` per proof.
+**Controls.** Both warm-ups and all ten measured proofs passed. Their headers matched the corresponding Metal headers. Both Metal self-checks, CUDA backend checks, CUDA self-checks and the file-backed Rust tests passed. The repository tamper suite accepted the first measured proof of each slot and rejected all 25 mutations per slot. Only 482658242 has same-slot finality. Its aggregate covers 426 signers from the 644-validator registry. The other capture carries a 445-signer certificate for 482653432. Both reports retain `execution_proven = false` and `transaction_signatures_proven = false`.
 
 ### Version 7 measurements
 

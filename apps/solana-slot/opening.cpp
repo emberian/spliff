@@ -1,4 +1,5 @@
-// The verifier uses the CPU adjoint and libspliff R36 cascade. It never
+#define CAP_EMBEDDED
+// The verifier uses the CPU adjoint and shared R36 cascade. It never
 // initializes Metal, loads a descriptor from disk or calls the VM.
 #include "slot_outer.hpp"
 
