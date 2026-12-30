@@ -19,7 +19,6 @@ import Spliff.DesignLaws
 import Spliff.ConfidenceTheorems
 import Spliff.Recursion
 import Spliff.CoSpliff
-import Spliff.PaymentScan
 import Spliff.Srel
 import Spliff.SinterVerifier
 
@@ -371,9 +370,6 @@ open Lean Elab Command
   Spliff.Recursion.treeBudget_arithmetic
   Spliff.Recursion.chain_conditional_extraction
   Spliff.Recursion.chainBudget_arithmetic
-  Spliff.PaymentScan.path_iff_row
-  Spliff.PaymentScan.pair_reachable
-  Spliff.PaymentScan.reset_parameters
   Spliff.CoSpliff.rep3_local_gram_decomposition
   Spliff.CoSpliff.rep3_zero_sum_mask_perfect_privacy
   Spliff.CoSpliff.rep3_any_party_corruption_privacy
