@@ -3074,6 +3074,7 @@ name = "spliff-cli"
 version = "0.3.0"
 dependencies = [
  "blake3",
+ "rayon",
  "serde",
  "serde_json",
  "spliff-apps",

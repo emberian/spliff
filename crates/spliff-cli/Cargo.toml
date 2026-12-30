@@ -29,3 +29,4 @@ toml_edit = "0.22"
 spliff-metal = { workspace = true }
 spliff-cuda = { workspace = true }
 spliff-vulkan = { workspace = true }
+rayon.workspace = true

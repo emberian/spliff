@@ -2151,9 +2151,11 @@ pub(crate) fn prove_with_width(
 
     mark("links");
     // 3. Compute `Y`, global positive-cone `G`, pack `X_YGZ`, commit under `U_YGZ` BEFORE `Alpha`!
-    let (y_vals, g_vals) = match &mut resident {
-        Some(state) => state.project(&j_mat)?,
-        None => {
+    let rounds = engine.and_then(|e| e.column_rounds());
+    let (y_vals, g_vals) = match (&mut resident, rounds) {
+        (Some(state), _) => state.project(&j_mat)?,
+        (None, Some(device)) => device.project(&j_mat)?,
+        (None, None) => {
             let (y, g) = rayon::join(
                 || {
                     if use_b4 && j_mat.l3 >= 6 {
@@ -2207,10 +2209,11 @@ pub(crate) fn prove_with_width(
     // 4. Draw `Alpha` and compute `Z` + `X_Z` -> commit under `U_Z`!
     mark("commit_yg");
     let alpha = draw_alpha(&mut tr, fl.k);
-    let z_tables = match &mut resident {
-        Some(state) => state.fold(&alpha)?,
-        None if wide || use_b4 => pw.compute_z_wide(&alpha)?,
-        None => pw.compute_z(&alpha),
+    let z_tables = match (&mut resident, rounds) {
+        (Some(state), _) => state.fold(&alpha)?,
+        (None, Some(device)) => device.fold(&alpha)?,
+        (None, None) if wide || use_b4 => pw.compute_z_wide(&alpha)?,
+        (None, None) => pw.compute_z(&alpha),
     };
     mark("fold");
     drop(pw);

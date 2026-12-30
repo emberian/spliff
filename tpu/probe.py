@@ -9,7 +9,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from mxu_srel_engine import Engine, products
+from mxu_srel_engine import Engine, pack_planes, products
 
 
 def fixture():
@@ -69,8 +69,12 @@ def main():
     assert wire[73] in (6, 7) and engine.verify(statement, wire)
     assert not engine.verify(statement + b"!", wire)
     print("Standalone B4 receipt bytes", len(wire), flush=True)
-    engine.fold(statement, inputs, check_cpu=True)
-    print("Two-panel CPU state parity OK", flush=True)
+    reference = engine.fold(statement, inputs, check_cpu=True)
+    planes = pack_planes(jnp.asarray(inputs))
+    packed = engine.fold(statement, planes, rows=inputs.shape[1], check_cpu=True)
+    for got, want in zip(packed, reference):
+        np.testing.assert_array_equal(got, want)
+    print("Packed and unpacked two-panel CPU state parity OK", flush=True)
     wire = engine.prove(statement, inputs[:, :32], check_cpu=True)
     assert len(wire)<40000 and wire.startswith(b"SPLF60")
     assert not engine.verify(statement + b"!", wire)

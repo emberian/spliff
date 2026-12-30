@@ -7,6 +7,7 @@ import numpy as np
 from mxu_srel_engine import (
     PSI, PRIMES, _binary_ntt, _images, commit, cone_program, gram_upper,
     prepare_key, products, trace, trace_program, unpack, vmem_dot,
+    pack_planes, _reduce_product, _shared_z, _tensor_y,
 )
 
 
@@ -95,6 +96,81 @@ class MxuTest(unittest.TestCase):
             np.testing.assert_array_equal(_binary_ntt(jnp.asarray(rings), q), vals)
             terms = vals.reshape(w.shape[1], 3, 1, 256) * key[..., q] % p
             np.testing.assert_array_equal(images[..., q], terms.sum(axis=1) % p)
+
+    def test_live_ranges_and_packed_adder(self):
+        rng = np.random.default_rng(78)
+        bits = rng.integers(0, 2, (3, 161), np.uint8)
+        words = np.asarray(pack_planes(jnp.asarray(bits)))
+        np.testing.assert_array_equal(unpack(jnp.asarray(words), 161), bits)
+        code = [[0, i+2, i] + [0]*7 for i in range(3)]
+        x, y, z = words
+        saved = []
+        for i in range(39):
+            # Overwrite both operands. The third operand lives across
+            # multiple compacted blocks and every sum is a final wire.
+            code.append([5, 2, 2, 2, 3, 3, 4, 4, 0, 3])
+            code.append([2, 5+i, 2, 0] + [0]*6)
+            x, y = x ^ y ^ z, (x & y) | ((x ^ y) & z)
+            saved.append(x)
+        program = jax.jit(trace_program(np.array(code, np.int32), 44))
+        np.testing.assert_array_equal(program(words)[2:], [x, y, z, *saved])
+
+    def test_packed_signed_affine(self):
+        rng = np.random.default_rng(7)
+        x, y, z = rng.integers(0, 2**32, (3, 7), np.uint32)
+        carry = (x & y) | ((x ^ y) & z)
+        w = np.stack([np.zeros_like(x), ~np.zeros_like(x), x, y, z, carry])
+        # Odd coefficients, high bits, negative bias and unequal arities.
+        a = [(2, 1), (3, 1), (4, 1), (5, -2)]
+        b = [(1, 1), (2, -1), (3, -128), (3, 127), (3, 1)]
+        desc = np.array([[0x80000000, len(a)], [0x80000000+len(a), len(b)]], np.uint32)
+        terms = np.array([i | ((c & 255) << 24) for i, c in a+b], np.uint32)
+        cone = cone_program(desc, terms)
+        v, valid = cone(w)
+        self.assertTrue(valid)
+        np.testing.assert_array_equal(v, [x ^ y ^ z, ~x])
+        w[5, 1] ^= 1
+        self.assertFalse(cone(w)[1])
+
+    def test_digit_carries(self):
+        rng = np.random.default_rng(113)
+        bound = 4*4096*128*128
+        digits = rng.integers(-bound, bound+1, (4096, 4), np.int32)
+        digits[:4] = [[bound]*4, [-bound]*4, [0, -1, 0, 0], [-1, 0, 0, 0]]
+        for q, p in enumerate(PRIMES):
+            got = _reduce_product(jnp.asarray(digits), q)
+            want = np.array([sum(int(d) << (8*i) for i, d in enumerate(row)) % p
+                             for row in digits], np.uint32)
+            np.testing.assert_array_equal(got[:, 0], want)
+
+    def test_ring_and_column_tiles(self):
+        rng = np.random.default_rng(17)
+        for rings, cols in ((113, 3), (2, 129)):
+            key = rng.integers(0, PRIMES, (rings, 5, 256, 2), dtype=np.uint32)
+            w = np.zeros((rings*256-7, cols), np.int8)
+            # Constant polynomials make the direct answer independent of NTT order.
+            w[::256] = rng.integers(0, 2, (rings, cols), dtype=np.int8)
+            cm = _images(jnp.asarray(w), prepare_key(key))
+            want = w[::256].T.astype(np.int64) @ key.reshape(rings, -1).astype(np.int64)
+            np.testing.assert_array_equal(cm, want.reshape(cols, 5, 256, 2) % PRIMES)
+
+    def test_tensor_strides_and_signed_fold(self):
+        rng = np.random.default_rng(3)
+        w = rng.integers(0, 2, (3, 67, 64), dtype=np.int8)
+        packed = pack_planes(w.reshape(-1, 64)).reshape(3, 67, 2).transpose(0, 2, 1)
+        padded = np.pad(w, ((0, 1), (0, 61), (0, 0))).reshape(512, 64)
+        for shape in ((8, 8, 8), (2, 16, 16)):
+            a, b, c = [rng.integers(-1, 2, (13, n), dtype=np.int8) for n in shape]
+            j = np.einsum("ri,rj,rk->rijk", a, b, c).reshape(13, -1)
+            y = _tensor_y(packed, tuple(map(jnp.asarray, (a, b, c))), 64)
+            np.testing.assert_array_equal(y, padded.T.astype(np.int32) @ j.T)
+        alpha = rng.integers(-127, 128, (64, 18), dtype=np.int8)
+        z, ok = _shared_z(packed, jnp.asarray(alpha))
+        self.assertTrue(ok)
+        np.testing.assert_array_equal(z.transpose(0, 2, 1), w.astype(np.int32) @ alpha)
+        _, ok = _shared_z(jnp.full((1, 32, 1), 0xffffffff, jnp.uint32),
+                          jnp.full((1024, 18), 127, jnp.int8))
+        self.assertFalse(ok)
 
     def test_commit(self):
         rng = np.random.default_rng(5)

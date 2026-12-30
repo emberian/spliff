@@ -100,6 +100,12 @@ pub trait FusedTableEngine: Send + Sync {
         Err(ProveError::Unsupported)
     }
 
+    /// Optional challenge-dependent rounds for engines retaining the packed
+    /// witness while the host constructs the column commitment tree.
+    fn column_rounds(&self) -> Option<&dyn stage1::ColumnRounds> {
+        None
+    }
+
     /// B4 needs the stacked binary images before J. A PM60-only resident
     /// session cannot supply them, even when the two layouts have equal K.
     fn resident_b4_fold<'a>(

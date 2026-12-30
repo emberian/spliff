@@ -28,6 +28,13 @@ pub use spliff_verify::{
     tensor_bin1::{TensorBin1, MAX_LOG_J, R as BIN1_R},
 };
 
+/// The host still owns the packed trace for link and sumcheck operations.
+/// The device keeps its copy through both transcript barriers.
+pub trait ColumnRounds {
+    fn project(&self, j: &TensorBin1) -> Result<(Vec<i32>, Vec<u32>), ProveError>;
+    fn fold(&self, alpha: &[Row]) -> Result<Vec<Vec<Row>>, ProveError>;
+}
+
 /// A single standalone proof owns this session through the Alpha round.
 /// The prover controls the transcript and commits each result before
 /// supplying the next challenge. Columns are shared across all tables.

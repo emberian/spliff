@@ -261,6 +261,21 @@ pub(super) fn fold(isa: Isa, w: &[u32], stride: usize, alpha: &[i8]) -> Vec<i32>
 pub(super) fn fold_into(isa: Isa, w: &[u32], stride: usize, alpha: &[i8], z: &mut Vec<i32>) {
     assert_eq!(w.len(), stride * alpha.len());
     z.resize(stride * 32, 0);
+    // Wider accelerator panels still use the bounded SIMD weight scratch.
+    if alpha.len() > crate::panel::K {
+        z.fill(0);
+        let mut part = Vec::new();
+        for (cols, weights) in w
+            .chunks(stride * crate::panel::K)
+            .zip(alpha.chunks(crate::panel::K))
+        {
+            fold_into(isa, cols, stride, weights, &mut part);
+            for (dst, &v) in z.iter_mut().zip(&part) {
+                *dst += v;
+            }
+        }
+        return;
+    }
     match isa {
         #[cfg(target_arch = "x86_64")]
         Isa::Zen => unsafe { fold_zen(w, stride, alpha, z) },
@@ -425,6 +440,28 @@ unsafe fn fold_256<const VNNI: bool>(w: &[u32], stride: usize, a: &[i8], z: &mut
         }
         for (i, sum) in sums.into_iter().enumerate() {
             _mm256_storeu_si256(dst.as_mut_ptr().add(8 * i).cast(), sum);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn wide_weighted_columns() {
+    let stride = 5;
+    for cols in [129, 256, 1023, 1024] {
+        let weights: Vec<i8> = (0..cols).map(|i| (83 * i + 19) as i8).collect();
+        let bits: Vec<_> = (0..stride * cols)
+            .map(|i| (i as u32).wrapping_mul(0x9e3779b9))
+            .collect();
+        // Compute directly so the reference does not share the chunking.
+        let mut want = vec![0i32; 32 * stride];
+        for (&alpha, row) in weights.iter().zip(bits.chunks_exact(stride)) {
+            for (i, z) in want.iter_mut().enumerate() {
+                *z += i32::from(alpha) * ((row[i / 32] >> (i % 32)) & 1) as i32;
+            }
+        }
+        for isa in crate::tests::isas() {
+            assert_eq!(fold(isa, &bits, stride, &weights), want);
         }
     }
 }

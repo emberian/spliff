@@ -1,6 +1,7 @@
 //! Buffers belong to the caller for the duration of each call. No Rust-owned
 //! pointers or Vec layouts cross the ABI. Lengths are in bytes unless specified.
 use super::*;
+use rayon::prelude::*;
 use std::{ptr, slice};
 
 unsafe fn bytes<'a>(p: *const u8, n: usize) -> Option<&'a [u8]> {
@@ -211,6 +212,25 @@ pub unsafe extern "C" fn spliff_tpu_begin_v1(
     }))
 }
 
+/// Increase replay panel capacity before the first absorption. The
+/// standalone proof uses its own verifier-selected column layout.
+/// # Safety
+/// Job must be live and exclusive.
+#[no_mangle]
+pub unsafe extern "C" fn spliff_tpu_capacity_v1(job: *mut TpuJob, k: usize) -> bool {
+    let Some(j) = job.as_mut() else { return false };
+    if j.next != 0 || !matches!(k, 256 | 1024) || k < j.capacity {
+        return false;
+    }
+    let count = j.rows.div_ceil(j.pack * k);
+    let old = j.params[4] as usize;
+    j.params.truncate(j.params.len() - old + count);
+    j.params[1] = k as u32;
+    j.params[4] = count as u32;
+    j.capacity = k;
+    true
+}
+
 /// Copy public layout, NTT key, J bit planes and panel weights. Return word count.
 /// # Safety
 /// job must be live, out null or independently writable for cap aligned words.
@@ -248,12 +268,25 @@ pub unsafe extern "C" fn spliff_tpu_absorb_v1(
     if alpha.is_null() || capacity < cols || len != 4 * cols * (IMAGE_WORDS + cols + PROJECTIONS) {
         return false;
     }
+    let weights = slice::from_raw_parts_mut(alpha, cols);
+    let Some(result) = bind_panel(j, index, data, weights) else {
+        return false;
+    };
+    push_panel(j, result);
+    true
+}
+
+type BoundPanel = ([u8; 32], Vec<i64>);
+
+fn bind_panel(j: &TpuJob, index: usize, data: &[u8], weights: &mut [i8]) -> Option<BoundPanel> {
+    let cols = weights.len();
+    let n = (j.rows - index * j.pack * j.capacity).min(j.pack * j.capacity);
     // Reject non-canonical images before advancing the transcript.
     let images = &data[..cols * IMAGE_WORDS * 4];
     let word = |b: &[u8]| u32::from_le_bytes(b.try_into().unwrap());
     for (i, b) in images.chunks_exact(4).enumerate() {
         if word(b) >= spliff_core::b4::PRIMES[i / B4_N % 2] {
-            return false;
+            return None;
         }
     }
     let mut panel_hash = blake3::Hasher::new_keyed(&j.seed);
@@ -261,9 +294,9 @@ pub unsafe extern "C" fn spliff_tpu_absorb_v1(
         .update(&(index as u64).to_le_bytes())
         .update(&(n as u64).to_le_bytes())
         .update(data);
-    j.digest.push(*panel_hash.finalize().as_bytes());
+
     let mut reader = panel_hash.finalize_xof();
-    let weights = slice::from_raw_parts_mut(alpha, cols);
+
     for x in weights.iter_mut() {
         loop {
             let mut b = [0];
@@ -285,6 +318,11 @@ pub unsafe extern "C" fn spliff_tpu_absorb_v1(
             *s += scale * i64::from(word(b));
         }
     }
+    Some((*panel_hash.finalize().as_bytes(), sums))
+}
+
+fn push_panel(j: &mut TpuJob, (hash, sums): BoundPanel) {
+    j.digest.push(hash);
     for (i, x) in sums.into_iter().enumerate() {
         let q = i / B4_N % 2;
         let slot = (i / (2 * B4_N) * B4_N + i % B4_N) * 2 + q;
@@ -292,6 +330,45 @@ pub unsafe extern "C" fn spliff_tpu_absorb_v1(
         j.expected_image[slot] = value.rem_euclid(i64::from(spliff_core::b4::PRIMES[q])) as u32;
     }
     j.next += 1;
+}
+
+/// Bind a contiguous run of full panels in order. Hashes and image checks
+/// are independent, only the final digest chain is sequential.
+/// # Safety
+/// Same buffer contract as spliff_tpu_absorb_v1. Capacity is in i8s.
+#[no_mangle]
+pub unsafe extern "C" fn spliff_tpu_batch_v1(
+    job: *mut TpuJob,
+    data: *const u8,
+    len: usize,
+    alpha: *mut i8,
+    capacity: usize,
+) -> bool {
+    let (Some(j), Some(buf)) = (job.as_mut(), bytes(data, len)) else {
+        return false;
+    };
+    let k = j.capacity;
+    let stride = 4 * k * (IMAGE_WORDS + k + PROJECTIONS);
+    let count = len / stride;
+    if alpha.is_null()
+        || !len.is_multiple_of(stride)
+        || count == 0
+        || j.next + count > j.rows / (j.pack * k)
+        || capacity < count * k
+    {
+        return false;
+    }
+    let out = slice::from_raw_parts_mut(alpha, count * k);
+    let results: Option<Vec<_>> = buf
+        .par_chunks_exact(stride)
+        .zip(out.par_chunks_exact_mut(k))
+        .enumerate()
+        .map(|(i, (panel, weights))| bind_panel(j, j.next + i, panel, weights))
+        .collect();
+    let Some(results) = results else { return false };
+    for value in results {
+        push_panel(j, value);
+    }
     true
 }
 
@@ -473,7 +550,21 @@ pub unsafe extern "C" fn spliff_tpu_matches_cpu_v1(
     let Some(inputs) = j.planes(planes, count) else {
         return false;
     };
-    let cpu = spliff_cpu::CpuEngine::new().prove_table_fused(0, spec, &inputs, &j.seed, PRIVACY);
+    let engine = spliff_cpu::CpuEngine::new();
+    let mut s = Session::new(spec, j.rows as u64, &j.seed, PRIVACY);
+    s.capacity = j.capacity;
+    s.count = j.next;
+    let mut reduction = spliff_cpu::panel::Reduction::new(&s, 0, "reference");
+    for first in (0..s.count).step_by(16) {
+        let parts: Vec<_> = (first..s.count.min(first + 16))
+            .into_par_iter()
+            .map(|i| engine.execute_panel(&s, i, &inputs))
+            .collect();
+        for (p, values) in parts {
+            reduction.push(&s, &p, values);
+        }
+    }
+    let cpu = reduction.finish(&s, 0.0);
     got.folded_z == cpu.folded_z
         && got.folded_b4_cm == cpu.folded_b4_cm
         && got.panel_commitments_digest == cpu.panel_commitments_digest
@@ -649,10 +740,85 @@ pub unsafe extern "C" fn spliff_tpu_b4_key_v1(
     write(&words, out, cap)
 }
 
+// Callbacks borrow Rust-owned challenge and output arrays for one round.
+// Lengths for the three signed factors are per row, each has BIN1_R rows.
+type Project = unsafe extern "C" fn(
+    *const i8,
+    usize,
+    *const i8,
+    usize,
+    *const i8,
+    usize,
+    *mut i32,
+    *mut u32,
+) -> bool;
+type Fold = unsafe extern "C" fn(*const i16, *mut i16) -> bool;
+
+struct Rounds {
+    project: Project,
+    fold: Fold,
+    k: usize,
+    height: usize,
+}
+impl stage1::ColumnRounds for Rounds {
+    fn project(&self, j: &stage1::TensorBin1) -> Result<(Vec<i32>, Vec<u32>), ProveError> {
+        let mut y = vec![0; self.k * stage1::BIN1_R];
+        let mut gram = vec![0; self.k * (self.k + 1) / 2];
+        // SAFETY: callback contract from spliff_tpu_rounds_v1.
+        let ok = unsafe {
+            (self.project)(
+                j.s1.as_ptr(),
+                1 << j.l1,
+                j.s2.as_ptr(),
+                1 << j.l2,
+                j.b3.as_ptr(),
+                1 << j.l3,
+                y.as_mut_ptr(),
+                gram.as_mut_ptr(),
+            )
+        };
+        ok.then_some((y, gram)).ok_or(ProveError::InvalidRow)
+    }
+    fn fold(&self, alpha: &[stage1::FoldRow]) -> Result<Vec<Vec<stage1::FoldRow>>, ProveError> {
+        if alpha.len() != self.k {
+            return Err(ProveError::Layout);
+        }
+        let mut z = vec![[0; spliff_verify::links::fold::TAU]; self.height];
+        // SAFETY: callback contract from spliff_tpu_rounds_v1.
+        let ok = unsafe { (self.fold)(alpha.as_ptr().cast(), z.as_mut_ptr().cast()) };
+        ok.then_some(vec![z]).ok_or(ProveError::InvalidRow)
+    }
+}
+
 struct DeviceColumns<'a> {
+    rounds: Option<Rounds>,
     rows: usize,
     packed: &'a [u32],
     images: &'a [u32],
+}
+
+// B4 already has everything needed for the column tree on device.
+// Only the PM60 path needs the packed rows for host image generation.
+struct ResidentColumns<'a> {
+    rounds: &'a Rounds,
+    images: &'a [u32],
+}
+impl stage1::ResidentFold for ResidentColumns<'_> {
+    fn b4_images(&mut self) -> Result<Vec<u32>, ProveError> {
+        Ok(self.images.to_vec())
+    }
+    fn images(&mut self, _: &[Ring60]) -> Result<Vec<Vec<Ring60>>, ProveError> {
+        Err(ProveError::Unsupported)
+    }
+    fn link_words(&mut self, _: usize, _: &[u32]) -> Result<Vec<u64>, ProveError> {
+        Err(ProveError::Unsupported)
+    }
+    fn project(&mut self, j: &stage1::TensorBin1) -> Result<(Vec<i32>, Vec<u32>), ProveError> {
+        stage1::ColumnRounds::project(self.rounds, j)
+    }
+    fn fold(&mut self, a: &[stage1::FoldRow]) -> Result<Vec<Vec<stage1::FoldRow>>, ProveError> {
+        stage1::ColumnRounds::fold(self.rounds, a)
+    }
 }
 
 impl TableInputStream for DeviceColumns<'_> {
@@ -676,6 +842,23 @@ impl FusedTableEngine for DeviceColumns<'_> {
         sink: &mut stage1::TraceSink<'_>,
     ) -> Result<(), ProveError> {
         sink(self.rows, 1, self.packed)
+    }
+    fn resident_b4_fold<'a>(
+        &'a self,
+        _: &'a SrelBundle,
+        _: &'a stage1::FoldedLayout,
+        _: &[&dyn TableInputStream],
+        _: &[u8],
+        _: PrivacyMode,
+    ) -> Result<Box<dyn stage1::ResidentFold + 'a>, ProveError> {
+        let rounds = self.rounds.as_ref().ok_or(ProveError::Unsupported)?;
+        Ok(Box::new(ResidentColumns {
+            rounds,
+            images: self.images,
+        }))
+    }
+    fn column_rounds(&self) -> Option<&dyn stage1::ColumnRounds> {
+        self.rounds.as_ref().map(|v| v as &dyn stage1::ColumnRounds)
     }
     fn packed_b4(
         &self,
@@ -728,6 +911,7 @@ pub unsafe extern "C" fn spliff_tpu_b4_finish_v1(
         return 0;
     }
     let device = DeviceColumns {
+        rounds: None,
         rows: j.rows,
         packed: slice::from_raw_parts(packed, n),
         images: slice::from_raw_parts(images, m),
@@ -744,4 +928,105 @@ pub unsafe extern "C" fn spliff_tpu_b4_finish_v1(
         return 0;
     };
     write(&receipt, out, cap)
+}
+
+/// Prove using the device trace, optional B4 images and two synchronous
+/// device callbacks. A wide table uses the regular folded PM60 opening.
+/// # Safety
+/// As for spliff_tpu_b4_finish_v1. Pass no packed rows for B4 and no
+/// images for the PM60 opening. Callbacks must remain live for the
+/// entire call and must not unwind or keep pointers. Project reads three
+/// BIN1_R-row matrices and fills K*BIN1_R and K*(K+1)/2 words. Fold reads
+/// K*TAU i16s and fills ceil(rows/K)*width*TAU i16s.
+#[no_mangle]
+pub unsafe extern "C" fn spliff_tpu_rounds_v1(
+    job: *const TpuJob,
+    k: usize,
+    packed: *const u32,
+    n: usize,
+    images: *const u32,
+    m: usize,
+    project: Project,
+    fold: Fold,
+    out: *mut u8,
+    cap: usize,
+) -> usize {
+    let Some(j) = job.as_ref() else { return 0 };
+    let width = j.relation.tables[0].num_wires as usize;
+    let b4 = spliff_verify::b4_folded::layout(&j.relation, j.rows, &j.stmt);
+    let image_len = if let Some((l, shape)) = &b4 {
+        if l.k != k {
+            return 0;
+        }
+        shape.groups * k * IMAGE_WORDS
+    } else {
+        let Some(l) = spliff_verify::links::fold::Layout::for_folded(
+            &j.relation,
+            vec![j.rows],
+            &j.stmt,
+            false,
+        ) else {
+            return 0;
+        };
+        if l.k != k {
+            return 0;
+        }
+        0
+    };
+    let packed_len = if b4.is_some() {
+        0
+    } else {
+        j.rows * width.div_ceil(256) * 8
+    };
+    if n != packed_len
+        || (n > 0 && (packed.is_null() || !packed.is_aligned()))
+        || m != image_len
+        || (m > 0 && (images.is_null() || !images.is_aligned()))
+        || out.is_null()
+    {
+        return 0;
+    }
+    let device = DeviceColumns {
+        rows: j.rows,
+        packed: if n == 0 {
+            &[]
+        } else {
+            slice::from_raw_parts(packed, n)
+        },
+        images: if m == 0 {
+            &[]
+        } else {
+            slice::from_raw_parts(images, m)
+        },
+        rounds: Some(Rounds {
+            project,
+            fold,
+            k,
+            height: j.rows.div_ceil(k) * width,
+        }),
+    };
+    let vk = VerifierKey::from_srel(j.relation.clone());
+    let result = if b4.is_some() {
+        prove_b4_standalone_with_engine(
+            &device,
+            &vk,
+            &j.stmt,
+            &[&device],
+            PRIVACY,
+            TerminalProfile::default(),
+        )
+    } else {
+        folded::prove_folded_standalone_with_engine(
+            Some(&device),
+            &vk,
+            &j.stmt,
+            &[&device],
+            PRIVACY,
+            TerminalProfile::default(),
+        )
+    };
+    match result {
+        Ok(receipt) => write(&receipt, out, cap),
+        Err(_) => 0,
+    }
 }
