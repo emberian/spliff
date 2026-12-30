@@ -31,18 +31,23 @@ time despite having identical wiring.
 | `sha256` | 65,536 | Before | 2,481.09 | 11,932.494 | 2,231,264 | 232,438 | 7,554.232 |
 | `sha256` | 65,536 | After | 2,481.09 | 11,861.541 | 2,228,576 | 232,403 | 7,510.875 |
 
-The [driver](rv64im_v03.py) records the active table heights and widths,
-preparation time and whole-process verification time in the
-[trace CSV](rv64im_v03.csv). To reproduce the matched comparison, build
-the CLI on the base revision and again with the product commit applied.
-Use the same driver for both binaries.
+To reproduce the matched comparison, build the CLI on the base revision
+and again with the product commit applied. Use the same
+[driver](rv64im_v03.py) for both binaries.
+
+The [CSV](rv64im_v03.csv) reports a separate run of the integrated
+E4 link protocol at `49970d4` for all trace rows. Every table height
+and width matched the corresponding updated circuit. The integrated
+run includes changes to the link protocol, CPU scheduling and opening
+costs. Use the paired measurements above to isolate multiplication.
 
 ## Cost of one full product
 
 These counts use a 13-bit clock for the 8,192-instruction runs. A
 separate row starts with two constants, two 64-bit operands, 128 result
-bits and the clock (271 wires). V counts below use full panels. A partial
-panel adds one more V row per physical wire in that table. Each Boolean
+bits and the clock (271 wires). V counts below use full panels. If the
+last panel is partial, every panel of that table includes one more
+V row per physical wire. Each Boolean
 product constraint adds two V rows. The row sumcheck checks the new
 product links separately.
 
