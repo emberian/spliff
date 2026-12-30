@@ -8,6 +8,69 @@ namespace Spliff.Srel.Vm
 open Build
 set_option autoImplicit false
 
+namespace Mul
+
+/-- Integer interpretation of a Product binding after the link check.
+    Both ranges are needed, including the full output range. -/
+theorem product_exact (a b z m n : Nat) (ha : a < 2^m) (hb : b < 2^n)
+    (hz : z < 2^(m+n)) (h : m+n ≤ 59)
+    (link : a*b % (2^60-399) = z % (2^60-399)) : a*b = z := by
+  have bound : (2 : Nat)^(m+n) < 2^60-399 :=
+    Nat.lt_of_le_of_lt (Nat.pow_le_pow_right (by decide) h) (by decide)
+  have ab : a*b < 2^(m+n) := by
+    rw [Nat.pow_add]
+    exact Nat.mul_lt_mul_of_lt_of_lt ha hb
+  rwa [Nat.mod_eq_of_lt (Nat.lt_trans ab bound), Nat.mod_eq_of_lt (Nat.lt_trans hz bound)] at link
+
+/-- A 32-bit window of all shifted partial products. -/
+def window (xs : List Nat) (j : Nat) :=
+  (xs.map fun x => x / 2^(32*j) % 2^32).sum
+
+/-- The incoming carry bound is preserved at every 32-bit boundary. -/
+theorem carry_bound (a b c d e f j carry : Nat) (h : carry ≤ 5) :
+    (window [a,b,c,d,e,f] j + carry) / 2^32 ≤ 5 := by
+  simp only [window, List.map_cons, List.map_nil, List.sum_cons, List.sum_nil]
+  omega
+
+private theorem reassemble (xs : List Nat) (h : ∀ x ∈ xs, x < 2^128) :
+    window xs 0 + 2^32 * window xs 1 + 2^64 * window xs 2 + 2^96 * window xs 3 = xs.sum := by
+  induction xs with
+  | nil => simp [window]
+  | cons x xs ih =>
+    have hx := h x (by simp)
+    have ht := ih (fun y hy => h y (List.mem_cons_of_mem _ hy))
+    simp only [window, List.map_cons, List.sum_cons] at ht ⊢
+    omega
+
+/-- The four integer equations used in rv64im/multiply.rs. The last
+    window has no outgoing carry, so the equality includes the high half. -/
+theorem six_products (a₀ a₁ b₀ b₁ b₂ p₀ p₁ p₂ p₃ c₀ c₁ c₂ : Nat)
+    (ha₀ : a₀ < 2^32) (ha₁ : a₁ < 2^32)
+    (hb₀ : b₀ < 2^24) (hb₁ : b₁ < 2^24) (hb₂ : b₂ < 2^16) :
+    let xs := [a₀*b₀, 2^24*(a₀*b₁), 2^48*(a₀*b₂),
+               2^32*(a₁*b₀), 2^56*(a₁*b₁), 2^80*(a₁*b₂)]
+    window xs 0 = p₀ + 2^32*c₀ →
+    window xs 1 + c₀ = p₁ + 2^32*c₁ →
+    window xs 2 + c₁ = p₂ + 2^32*c₂ →
+    window xs 3 + c₂ = p₃ →
+    p₀ + 2^32*p₁ + 2^64*p₂ + 2^96*p₃ =
+      (a₀ + 2^32*a₁) * (b₀ + 2^24*b₁ + 2^48*b₂) := by
+  intro xs h₀ h₁ h₂ h₃
+  have hs := reassemble xs (by
+    have := Nat.mul_lt_mul_of_lt_of_lt ha₀ hb₀
+    have := Nat.mul_lt_mul_of_lt_of_lt ha₀ hb₁
+    have := Nat.mul_lt_mul_of_lt_of_lt ha₀ hb₂
+    have := Nat.mul_lt_mul_of_lt_of_lt ha₁ hb₀
+    have := Nat.mul_lt_mul_of_lt_of_lt ha₁ hb₁
+    have := Nat.mul_lt_mul_of_lt_of_lt ha₁ hb₂
+    simp [xs]
+    omega)
+  apply Eq.trans (b := xs.sum) (by omega)
+  simp only [xs, List.sum_cons, List.sum_nil]
+  grind only
+
+end Mul
+
 def chunks (base bits : Nat) : Array OneHotChunkSpec :=
   (Array.range ((bits+1)/2)).map fun i => ⟨base + 4*i,(min 2 (bits-2*i)).toUInt8⟩
 

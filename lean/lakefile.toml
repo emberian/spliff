@@ -13,7 +13,7 @@ globs = ["SpliffCore", "Spliff.+"]
 
 [[lean_exe]]
 name = "emit-cone"
-root = "EmitCone"
+root = "Spliff.Srel"
 
 [[lean_exe]]
 name = "check-protocol"

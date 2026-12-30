@@ -52,6 +52,40 @@ fn product_and_division_forgeries() -> Result<()> {
 }
 
 #[test]
+fn product_link_width_and_wire_bounds() -> Result<()> {
+    let mut w = execute("mul_chain50", 128)?;
+    let id = table_id(&w, "isa_833_0");
+    let rows: Vec<_> = w
+        .streams()
+        .iter()
+        .map(|s| s.total_rows() as usize)
+        .collect();
+    let end = w.srel.tables[id].num_wires;
+    let mut accepts = |a_bits, b_bits, out| {
+        let links = &mut w.srel.hotwire.as_mut().unwrap().bindings;
+        links.push(WireLink::Product {
+            table: id as u16,
+            a: 2,
+            b: 66,
+            out,
+            a_bits,
+            b_bits,
+        });
+        let ok =
+            spliff_verify::links::fold::Layout::new(&w.srel, rows.clone(), &w.statement).is_some();
+        w.srel.hotwire.as_mut().unwrap().bindings.pop();
+        ok
+    };
+    assert!(accepts(32, 27, end - 59));
+    assert!(!accepts(32, 28, end - 60));
+    assert!(!accepts(0, 24, 2));
+    assert!(!accepts(32, 0, 2));
+    assert!(!accepts(32, 24, end - 55));
+    assert!(!accepts(32, 24, u32::MAX));
+    Ok(())
+}
+
+#[test]
 fn product_links_bind_the_unused_high_half() -> Result<()> {
     // MUL x1,x0,x0. Set bit 127 of the full product and the matching
     // top bit of the last partial together on the last active row.
@@ -84,7 +118,7 @@ fn product_links_bind_the_unused_high_half() -> Result<()> {
         let end = t.num_hints as usize;
         let changed = HighBit {
             src: w.streams[id].as_ref(),
-            bits: [end - 457 + 127, end - 1],
+            bits: [end - multiply::hints(0) as usize + 127, end - 1],
         };
         let mut h = vec![0; end];
         changed.fill_batch(n as u64 - 1, 1, &mut [], &mut h);
