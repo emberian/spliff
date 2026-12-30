@@ -130,11 +130,20 @@ words stay zero. Loads and stores require natural alignment.
 Each group of eight byte rows shares a striped binary cycle number.
 Two Shout columns pack the logic results, shifts and spill bits. Shift
 kernels combine adjacent bytes and apply the whole-byte portion of the
-count. The shared multiplier aggregates 4,096 single-bit products into
-four 32-bit weighted equations with three six-bit carries. Division checks
-the product on magnitudes, a non-overflowing remainder addition and a
-strict remainder bound for a nonzero divisor. The sign and zero cases
-are applied before word-result sign extension.
+count.
+
+Each M instruction proves a full unsigned 64 × 64 → 128 product on its
+own row. Two 32-bit limbs of one operand multiply three limbs of the
+other (24, 24 and 16 bits). Six [product links](../../spliff-verify/LINKS.md)
+check the 320 partial-product bits. Four 32-bit integer equations bind
+both halves with three 3-bit carries and no overflow at bit 128.
+MUL reuses the register fields and adds 457 wires. Division also supplies
+the quotient, divisor magnitude and remainder. It checks a non-overflowing
+remainder addition and a strict remainder bound for a nonzero divisor.
+The sign and zero cases are applied before word-result sign extension.
+
+Rebuild M instruction keys and use a verifier that understands Hotwire
+binding tag 4. The SHA-256 guest uses no M instructions and retains its key.
 
 ### Width measurements
 
@@ -149,15 +158,21 @@ public exit. Fibonacci and rollup retain their specialized layouts.
 | --- | ---: | ---: | ---: | ---: |
 | Fibonacci | 8,192 | 126.00 | 43.91 | 43.91 |
 | SHA-256 | 8,192 | 439.30 | 312.89 | 2,483.58 |
-| Multiply chain 50 | 8,192 | 293.97 | 231.46 | 4,241.94 |
-| Multiply chain 88 | 8,192 | 232.26 | 205.06 | 5,678.80 |
+| Multiply chain 50 | 8,192 | 293.97 | 231.46 | 2,170.00 |
+| Multiply chain 88 | 8,192 | 232.26 | 205.06 | 2,039.77 |
 | RAM pointer chase | 131,072 | 329.49 | 231.75 | 2,091.43 |
 | State rollup, 1,024 blocks | 15,138,816 | — | 14.30 | 14.30 |
 
+At 65,536 instructions the [paired comparison](../../../benchmarks/e2e/rv64im_multiply.md)
+measured 30% less proving time on chain 50 and 38% less on chain 88.
+It includes the single-ROM byte product experiment and the original
+checked bit multiplier.
+
 On Linux run `python3 -B benchmarks/e2e/rv64im_v03.py target/release/spliff --verify-cpu 24`
-from the repository root. Omit the CPU option to use the middle of the allowed affinity list. The [CSV](../../../benchmarks/e2e/rv64im_v03.csv)
-records earlier runs using the compact layout. Regenerate it before
-comparing proof times with the checked instruction kernels.
+from the repository root. Omit the CPU option to use the middle of the
+allowed affinity list. The [CSV](../../../benchmarks/e2e/rv64im_v03.csv)
+uses the checked relation for all trace rows. The Fibonacci and rollup
+rows retain the earlier specialized measurements.
 Effective MHz includes guest preparation and proving. Peak RSS covers
 the entire proving process in KiB. Standalone verification reports the
 median of three fresh processes pinned to one CPU, both for the prepared

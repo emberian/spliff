@@ -93,6 +93,7 @@ def main():
     # The chase first builds 8192 nodes at ten retirements per node.
     jobs = [(g, 131072 if g == "ram_pointer_chase" else 8192, k)
             for g in GUESTS for k in (128, 1024)]
+    jobs.extend((g, 65536, 128) for g in ("sha256", "mul_chain50", "mul_chain88"))
     jobs.extend([("state_rollup", 1, 1), ("state_rollup", 3, 4),
                  ("state_rollup", 1024, 128), ("state_rollup", 1024, 1024)])
     for guest, n, k in jobs:
