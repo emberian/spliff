@@ -12,6 +12,7 @@ mod hop;
 pub use hop::try_prove_pair;
 pub mod links;
 pub mod pcs;
+mod range;
 pub mod stage1;
 mod sumcheck;
 mod terminal;
@@ -218,6 +219,9 @@ pub enum ProveError {
     Sumcheck,
     Response,
     Size,
+    /// No receipt format that masks its transcript can carry this relation at
+    /// this size. See `try_prove_hiding`.
+    NotHiding,
 }
 
 /// One canonical standalone zero-replay `SPLF60` proving entry point for ALL workloads.
@@ -238,8 +242,15 @@ pub fn try_prove_relation(
     )
 }
 
-/// Select the PM60 opening independently of the Stage-1 backend.
-/// Always produces a standalone zero-replay hiding `SPLF60` proof verified by `vk.verify(&stmt, &proof)`.
+/// Select the PM60 opening independently of the Stage-1 backend. Produces a
+/// standalone zero-replay `SPLF60` receipt verified by `vk.verify(&stmt, &proof)`,
+/// in whichever format fits: direct, direct with links, or folded.
+///
+/// The profile describes the terminal opening only. Folded receipts carry
+/// deterministic commitments and unmasked linear combinations of the
+/// witness (`VerifierKey::masks_transcript` is false for them), so a
+/// candidate witness can be tested against the receipt. Use
+/// [try_prove_hiding] when the witness must stay private.
 pub fn try_prove_relation_with_profile(
     engine: &dyn FusedTableEngine,
     srel: &SrelBundle,
@@ -248,12 +259,63 @@ pub fn try_prove_relation_with_profile(
     privacy: PrivacyMode,
     profile: TerminalProfile,
 ) -> Result<Vec<u8>, ProveError> {
+    prove_routed(engine, srel, statement, streams, privacy, profile, false, None)
+}
+
+/// Support for negative tests of the verifier. Runs the ordinary prover on
+/// `proved`, the statement the streams satisfy, and binds the digest of
+/// `claimed` in its place, in the transcript and in the receipt. No local
+/// check is skipped. A verifier given `claimed` passes the statement-digest
+/// compare and replays the same transcript, so it can reject only through
+/// what it reads from the statement bytes: public ties, the trailer and
+/// its row counts. With `claimed == proved` this is
+/// [try_prove_relation_with_profile].
+#[doc(hidden)]
+pub fn prove_claiming_for_tests(
+    engine: &dyn FusedTableEngine,
+    srel: &SrelBundle,
+    proved: &[u8],
+    claimed: &[u8],
+    streams: &[&dyn TableInputStream],
+    privacy: PrivacyMode,
+    profile: TerminalProfile,
+) -> Result<Vec<u8>, ProveError> {
+    let digest = *blake3::hash(claimed).as_bytes();
+    prove_routed(engine, srel, proved, streams, privacy, profile, false, Some(digest))
+}
+
+/// Prove only in a format whose transcript is masked: a direct receipt
+/// (`columns = 1`). A relation with Shout, Twist, Hotwire or one-hot
+/// links qualifies while its rows and link pads fit that format. Returns
+/// `ProveError::NotHiding` instead of falling back to a folded receipt.
+/// `VerifierKey::verify_hiding` is the matching check on the receiving side.
+pub fn try_prove_hiding(
+    engine: &dyn FusedTableEngine,
+    srel: &SrelBundle,
+    statement: &[u8],
+    streams: &[&dyn TableInputStream],
+    privacy: PrivacyMode,
+    profile: TerminalProfile,
+) -> Result<Vec<u8>, ProveError> {
+    prove_routed(engine, srel, statement, streams, privacy, profile, true, None)
+}
+
+fn prove_routed(
+    engine: &dyn FusedTableEngine,
+    srel: &SrelBundle,
+    statement: &[u8],
+    streams: &[&dyn TableInputStream],
+    privacy: PrivacyMode,
+    profile: TerminalProfile,
+    hiding: bool,
+    claimed: Option<[u8; 32]>,
+) -> Result<Vec<u8>, ProveError> {
     if streams.len() != srel.tables.len() || streams.is_empty() || streams.len() > u16::MAX as usize
     {
         return Err(ProveError::Layout);
     }
     let vk = VerifierKey::from_srel(srel.clone());
-    let statement_digest = *blake3::hash(statement).as_bytes();
+    let statement_digest = claimed.unwrap_or_else(|| *blake3::hash(statement).as_bytes());
     let counts: Vec<usize> = streams
         .iter()
         .map(|s| usize::try_from(s.total_rows()).map_err(|_| ProveError::Layout))
@@ -261,12 +323,34 @@ pub fn try_prove_relation_with_profile(
     if counts.iter().any(|&c| c == 0) {
         return Err(ProveError::Layout);
     }
+    // Every route that leaves the direct format has an unmasked transcript.
+    let fold = || {
+        if hiding {
+            return Err(ProveError::NotHiding);
+        }
+        folded::prove_with_width(
+            Some(engine),
+            &vk,
+            statement,
+            streams,
+            privacy,
+            profile,
+            false,
+            false,
+            claimed,
+        )
+    };
+    // Larger matrices use one folded leaf, avoiding a second terminal root.
     let limit = 8192;
-    if engine.accelerated_b4()
+    if claimed.is_none()
+        && engine.accelerated_b4()
         && spliff_verify::b4_folded::eligible(srel, counts[0])
         && counts[0] >= 1024
         && counts[0] * srel.tables[0].num_wires as usize > limit
     {
+        if hiding {
+            return Err(ProveError::NotHiding);
+        }
         return prove_b4_standalone_with_engine(engine, &vk, statement, streams, privacy, profile);
     }
     let coords = srel
@@ -277,14 +361,7 @@ pub fn try_prove_relation_with_profile(
             sum.checked_add(n.checked_mul(t.num_wires as usize)?)
         });
     if coords.is_none_or(|n| n > limit) {
-        return folded::prove_folded_standalone_with_engine(
-            Some(engine),
-            &vk,
-            statement,
-            streams,
-            privacy,
-            profile,
-        );
+        return fold();
     }
     let tables: Vec<TableFoldSummary> = srel
         .tables
@@ -302,14 +379,7 @@ pub fn try_prove_relation_with_profile(
     let (sys, layout) = match relation::compile_packed(srel, &tables, statement) {
         Some(compiled) => compiled,
         None => {
-            return folded::prove_folded_standalone_with_engine(
-                Some(engine),
-                &vk,
-                statement,
-                streams,
-                privacy,
-                profile,
-            )
+            return fold()
         }
     };
     let mut x = Vec::with_capacity(sys.coords);
@@ -320,14 +390,7 @@ pub fn try_prove_relation_with_profile(
             || t.num_hints as usize > limit
             || t.public_ties as usize > width - 2
         {
-            return folded::prove_folded_standalone_with_engine(
-                Some(engine),
-                &vk,
-                statement,
-                streams,
-                privacy,
-                profile,
-            );
+            return fold();
         }
         let pitch = n.div_ceil(32);
         let pw = (t.public_ties as usize).div_ceil(32);
@@ -348,14 +411,7 @@ pub fn try_prove_relation_with_profile(
         }
     }
     match prove_direct(&vk, statement_digest, profile, tables, sys, layout, x) {
-        Err(ProveError::Size) => folded::prove_folded_standalone_with_engine(
-            Some(engine),
-            &vk,
-            statement,
-            streams,
-            privacy,
-            profile,
-        ),
+        Err(ProveError::Size) => fold(),
         res => res,
     }
 }

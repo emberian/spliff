@@ -13,6 +13,7 @@ pub mod links;
 pub mod pcs;
 #[cfg(not(target_family = "wasm"))]
 mod prepared;
+pub mod range;
 pub mod relation;
 pub mod small_links;
 pub mod sumcheck;
@@ -113,7 +114,62 @@ impl VerifierKey {
         proof: &[u8],
         profile: TerminalProfile,
     ) -> bool {
+        if profile == TerminalProfile::CoSpliffZk {
+            return self.verify_co_spliff(statement, proof);
+        }
         SpliffProof::profile_from_bytes(proof) == Some(profile) && self.verify(statement, proof)
+    }
+
+    /// Verify a three-party direct receipt (profile tag 5). `verify` and
+    /// the ordinary parser reject that tag, so a caller accepts such a
+    /// receipt only by asking here or through `verify_with_profile`. One
+    /// unlinked table, one direct column, its own byte limit.
+    pub fn verify_co_spliff(&self, statement: &[u8], bytes: &[u8]) -> bool {
+        let check = || {
+            let mut p = SpliffProof::from_bytes_co_spliff(bytes)?;
+            if self.binding.is_some()
+                || self.srel.tables.len() != 1
+                || links::required(&self.srel)
+                || p.vk_digest != self.vk_digest
+                || &p.statement_digest != blake3::hash(statement).as_bytes()
+                || !p.cascade_commitments.is_empty()
+            {
+                return None;
+            }
+            let mut tr = terminal::begin(&p);
+            let (linear, rhs) = self.linear::<false>(&mut p, statement, &mut tr)?;
+            terminal::verify_direct(self.into(), &p, tr, &linear, rhs, None)
+        };
+        check().is_some()
+    }
+
+    /// Whether this receipt's format masks every prover message outside the
+    /// terminal opening with committed randomness. The terminal profile tag
+    /// describes only the last opening and says nothing about this.
+    ///
+    /// True for direct receipts (`columns = 1`), with or without a link
+    /// protocol: the link transcript of a direct receipt is sent under pads
+    /// committed by the same root (`small_links`). False for the rest:
+    /// * folded receipts (`columns = 3, 5`) carry deterministic tree
+    ///   commitments to the witness images and unmasked sumcheck values,
+    ///   and for a linked relation the clear link transcript,
+    /// * replay receipts carry a hash of unblinded witness images.
+    ///
+    /// A candidate witness can be checked against any receipt for which this
+    /// is false. This reads the header only and does not verify the receipt.
+    pub fn masks_transcript(&self, proof: &[u8]) -> bool {
+        let tag = proof
+            .strip_prefix(spliff_core::PROOF_MAGIC)
+            .and_then(|body| body.get(65));
+        // The header stores `columns + 1` for every non-replay format.
+        matches!(tag, Some(2))
+    }
+
+    /// Accept only a valid receipt whose format masks its transcript, under
+    /// the caller's terminal profile. See [Self::masks_transcript] for which
+    /// formats qualify and `TERMINAL.md` for what each profile establishes.
+    pub fn verify_hiding(&self, statement: &[u8], proof: &[u8], profile: TerminalProfile) -> bool {
+        self.masks_transcript(proof) && self.verify_with_profile(statement, proof, profile)
     }
 
     /// Verify a receipt with any supported terminal profile. For a fixed

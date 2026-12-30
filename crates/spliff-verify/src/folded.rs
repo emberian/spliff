@@ -1,4 +1,8 @@
-//! Universal Standalone Zero-Replay Hiding `SPLF60` Closure (`columns = 3 | 4`).
+//! Universal Standalone Zero-Replay `SPLF60` Closure (`columns = 3`).
+//!
+//! Not hiding: the tree roots are deterministic commitments to the witness images and the
+//! sumcheck values are unmasked linear combinations of the witness. Only the last opening is
+//! masked by the terminal profile. `VerifierKey::masks_transcript` reports this per receipt.
 //!
 //! Replaces both replay-bound `SPLB60` (`FoldBinding`) and explicit `8.14 MB` `SPLL60` with
 //! ONE canonical verifier path inside `VerifierKey::verify(&statement, &proof)`:
@@ -23,11 +27,10 @@ use crate::{
         protocol,
     },
     pcs::{
-        aligned_tree_levels, digit_plane_dot, draw_e4_vec, e4_dot, e4_sum, eval_root_hi_dot,
-        negacyclic_kernel, pack_aligned, run_e4_sumcheck, verify_layers_for_schedule,
+        aligned_tree_levels, digit_plane_dot, draw_e4_vec, e4_dot, e4_sum, eval_root_dot, layers,
+        negacyclic_kernel, pack_aligned, run_e4_sumcheck,
         AlignedSeg, E4Cursor,
         PcsKey, PrefixBatch, TreeCheckParams, DIGIT_OFFSET, PCS_DIGITS, PCS_RANK, PCS_ULO_RINGS,
-        W_POWERS,
     },
     sumcheck::{bank_width, Rows, Targets, DIGITS, LIMBS, MASK_RINGS},
     tensor_bin1::{eq_e4, TensorBin1, R as BIN1_R},
@@ -111,6 +114,9 @@ pub struct FoldedLayout {
     pub w_bits_max: usize,
     pub log_j: usize,
     pub non_linear: bool,
+    /// Active column chain length `L >= 2` for the zero-sumcheck Off-Diagonal Gram
+    /// cross-column equality check (`0` when disabled or vacuously `<= 1` column).
+    pub uniform_chain: usize,
 
     // Segments inside `X_C`
     /// Consecutive panels sharing the 512-ring key for narrow tables.
@@ -155,14 +161,17 @@ impl FoldedLayout {
         (((t as u64) << self.p_bits) | p as u64) << self.w_bits_max
     }
 
-    /// Number of data rings opened directly under the terminal key.
+    /// Block equivalents of the W0 digits wider than 12 bits, for the first
+    /// fold. Every stage digit and stage tree digit of W0 is 15 bits wide.
+    pub fn fold_extra(&self) -> usize {
+        layers::wide_extra(self.w0_total)
+    }
+
+    /// Data rings of the terminal witness: the fold of the last vector's
+    /// columns. Its low remainder adds `layers::LEAF_LOW_RINGS` more. Zero
+    /// for a W0 the recursive opening does not support.
     pub fn terminal_rings(&self) -> usize {
-        use crate::pcs::{AlignedLayerLayout, PCS_LEAF_MAX};
-        let mut n = self.w0_total;
-        while n > PCS_LEAF_MAX {
-            n = AlignedLayerLayout::new(n).total_rings;
-        }
-        n
+        layers::leaf_width(self.w0_total, self.fold_extra()).unwrap_or(0)
     }
 
     pub fn new(s: &SrelBundle, l: &Layout) -> Option<Self> {
@@ -175,6 +184,24 @@ impl FoldedLayout {
         let k = l.k;
         let log_k = k.ilog2() as usize;
         let non_linear = protocol::non_linear(s);
+        let uniform_chain = if s.has_uniform_columns() {
+            let min_n = *l.n.iter().min()?;
+            let chain = min_n.min(k);
+            // Every table's panels must share the exact active column span `0..chain`.
+            if l.n
+                .iter()
+                .any(|&nt| (nt > k && nt % k != 0) || (nt <= k && nt != chain))
+            {
+                return None;
+            }
+            if chain >= 2 {
+                chain
+            } else {
+                0
+            }
+        } else {
+            0
+        };
 
         let mut p_cnt = Vec::with_capacity(t_cnt);
         let mut p_pad = Vec::with_capacity(t_cnt);
@@ -221,8 +248,12 @@ impl FoldedLayout {
         let w_bits_max = max_w_pad.ilog2() as usize;
         let log_j = t_bits + p_bits + w_bits_max;
         // Each Boolean coordinate contributes at most one to an entry.
+        // The uniform-column test additionally sums K-1 adjacent distances.
         let gram_rows = l.gram_rows(s)?;
-        if log_j > crate::tensor_bin1::MAX_LOG_J || gram_rows >= P60 / 2 {
+        if log_j > crate::tensor_bin1::MAX_LOG_J
+            || gram_rows >= P60 / 2
+            || gram_rows.checked_mul(uniform_chain.saturating_sub(1) as u64)? >= P60
+        {
             return None;
         }
 
@@ -324,6 +355,7 @@ impl FoldedLayout {
             w_bits_max,
             log_j,
             non_linear,
+            uniform_chain,
             c_pack,
             c_segs,
             c_total,
@@ -693,7 +725,7 @@ pub fn build_leaf_terminal_factored(
 ) -> Option<(Rows, Targets, [[Ring60; PCS_RANK]; TIES], usize)> {
     let two = matches!(p.columns, 4 | 6);
     let cols = if two { 2 } else { 1 };
-    let total_leaf = s_leaf + PCS_ULO_RINGS;
+    let total_leaf = s_leaf + layers::LEAF_LOW_RINGS;
     let col_rings = if two && total_leaf > 256 {
         256.max(total_leaf.div_ceil(2))
     } else {
@@ -710,7 +742,7 @@ pub fn build_leaf_terminal_factored(
     let eq_c = eq_e4(&r_leaf[..6]);
     let eq_r = eq_e4(&r_leaf[6..]);
 
-    let rhs_b = eval_root_hi_dot(u_leaf, &eta_leaf, &u_leaf_vec);
+    let rhs_b = eval_root_dot(u_leaf, &eta_leaf, &u_leaf_vec);
 
     let adj_v: [[Ring60; PCS_RANK]; TIES] = core::array::from_fn(|tie| {
         let m1 = mixes[tie][1];
@@ -766,16 +798,9 @@ pub fn build_leaf_terminal_factored(
             }
             data_rings[rho] = acc;
         }
-        // Attach `-W_POWERS[d] * adj_v[tie][k]` at `s_leaf + 2*k + d` for the 24 `u_leaf_lo` rings!
+        // The low remainder of row k has weight one: A X - L = root.
         for k in 0..PCS_RANK {
-            for d in 0..2 {
-                let neg_scale = P60 - W_POWERS[d];
-                let av = &adj_v[tie][k];
-                let dst = &mut data_rings[s_leaf + 2 * k + d];
-                for i in 0..PM60_D {
-                    dst[i] = mul60(av[i], neg_scale);
-                }
-            }
+            data_rings[s_leaf + k] = adj_v[tie][k].map(|v| sub60(0, v));
         }
         let mut row = Vec::with_capacity((col_rings + bank_len) * cols);
         for col in 0..cols {
@@ -849,7 +874,7 @@ pub(crate) const MAX_ACTIVE_ROWS: usize = 1 << 30;
 pub(crate) fn single_table_layout(s: &SrelBundle, active_rows: Vec<usize>, stmt: &[u8]) -> Option<Layout> {
     if s.tables.len() != 1
         || active_rows.len() != 1
-        || s.hotwire.is_some()
+        || s.has_link_protocol()
         || !s.shout_roms.is_empty()
         || !s.twist_memories.is_empty()
     {
@@ -903,6 +928,29 @@ pub(crate) fn single_table_layout(s: &SrelBundle, active_rows: Vec<usize>, stmt:
         windows: Vec::new(),
         shifts: Vec::new(),
     })
+}
+
+/// Exact `O(L)` verifier evaluation of the sparse lower-triangular Off-Diagonal Gram chain
+/// weights `G[0,0] + G[L-1,L-1] + 2 sum_{a=1}^{L-2} G[a,a] - 2 sum_{a=0}^{L-2} G[a+1,a]`
+/// against `(eq_gr, eq0_c)` (`UnifiedProtocol.off_diag_chain_weighted_form`).
+fn offdiag_chain_dot(chain_len: usize, eq_gr: &[E4], eq0_c: &[E4; PM60_D]) -> E4 {
+    let mut acc = E4::ZERO;
+    let two = E4::from_scalar(2);
+    let neg_two = E4::from_scalar(P60 - 2);
+    for a in 0..chain_len {
+        let diag = a * (a + 1) / 2 + a;
+        let w = if a == 0 || a + 1 == chain_len {
+            E4::ONE
+        } else {
+            two
+        };
+        acc = acc.add(w.mul(eq_gr[diag / PM60_D].mul(eq0_c[diag % PM60_D])));
+        if a + 1 < chain_len {
+            let off = (a + 1) * (a + 2) / 2 + a;
+            acc = acc.add(neg_two.mul(eq_gr[off / PM60_D].mul(eq0_c[off % PM60_D])));
+        }
+    }
+    acc
 }
 
 /// Current standalone transcript. Both panel widths use the universal CRS.
@@ -1018,10 +1066,10 @@ pub(crate) fn verify_schedule<const WITH_LINKS: bool>(
     }
 
     // 5. Read `u_0` (commitment to combined `W_0`) BEFORE drawing Stage-2 challenges!
-    let (u0_slice, rest) = roots.split_at_checked(PCS_RANK)?;
+    // A tree root, or the column images of a W0 short enough to be a leaf.
+    let (u_0, rest) = roots.split_at_checked(layers::commitment_rings(fl.w0_total))?;
     roots = rest;
-    let u_0: [Ring60; PCS_RANK] = u0_slice.try_into().ok()?;
-    tr.absorb_rings(b"folded/u-0", &u_0);
+    tr.absorb_rings(b"folded/u-0", u_0);
     let lookup = match &b4 {
         Some(shape) => Some(b4_folded::Lookup::verify(shape, &mut tr, &mut cursor)?),
         None => None,
@@ -1031,12 +1079,12 @@ pub(crate) fn verify_schedule<const WITH_LINKS: bool>(
     let lambda: [E4; TAU] = core::array::from_fn(|_| tr.draw_e4(b"folded/gram-lam"));
     let mu: [E4; TAU] = core::array::from_fn(|_| tr.draw_e4(b"folded/gram-mu"));
     let gamma_diag = tr.draw_e4(b"folded/gram-diag");
-    let masked_gram_start = cursor.next_e4()?;
-    tr.absorb_e4(&masked_gram_start);
+    let v_gram_start = cursor.next_e4()?;
+    tr.absorb_e4(&v_gram_start);
 
     let gram_vars = fl.v_bits + fl.p_bits + fl.t_bits;
     let (r_gram, g_claim) =
-        run_e4_sumcheck(&mut tr, &mut cursor, b"folded/gram-sc", gram_vars, masked_gram_start)?;
+        run_e4_sumcheck(&mut tr, &mut cursor, b"folded/gram-sc", gram_vars, v_gram_start)?;
     let val_f = cursor.next_e4()?;
     let val_g = cursor.next_e4()?;
     tr.absorb_e4(&val_f);
@@ -1169,8 +1217,13 @@ pub(crate) fn verify_schedule<const WITH_LINKS: bool>(
             g_w_sum = g_w_sum.add(w_ab);
         }
     }
-    target_0 = target_0.add(g_pow.mul(masked_gram_start.sub(g_w_sum.scale(G_OFFSET))));
+    target_0 = target_0.add(g_pow.mul(v_gram_start.sub(g_w_sum.scale(G_OFFSET))));
     g_pow = g_pow.mul(gamma_0);
+    if fl.uniform_chain >= 2 {
+        // Eq 2b (Off-Diagonal Gram chain): weights sum to 0 so `G_OFFSET` cancels identically
+        // (`off_diag_chain_shift_invariant`) and the honest target is 0 (`0` extra proof bytes).
+        g_pow = g_pow.mul(gamma_0);
+    }
 
     for &rhs_t in &lin_rhs {
         target_0 = target_0.add(g_pow.mul(rhs_t));
@@ -1277,7 +1330,7 @@ pub(crate) fn verify_schedule<const WITH_LINKS: bool>(
         g_pow = g_pow.mul(gamma_0);
     }
 
-    // Eq 2: Gram start on `G` inside `X_YGZ`
+    // Eq 2: Gram start on `G` inside `X_YGZ` (+ Eq 2b Off-Diagonal Gram chain when enabled)
     {
         if p_y0 != E4::ZERO {
             let pg = p_y0.mul(fl.g_seg.prefix_weight(r_y0));
@@ -1289,9 +1342,17 @@ pub(crate) fn verify_schedule<const WITH_LINKS: bool>(
                 let digit_w = eval_g_planes(&rg[lg..lg + plane_bits]);
                 let g_dot = ring_dot(&g_weights, &eq_gr, &eq0_c);
                 l0_eval = l0_eval.add(g_pow.mul(pg).mul(digit_w).mul(g_dot));
+                if fl.uniform_chain >= 2 {
+                    let g_off = g_pow.mul(gamma_0);
+                    let chain_dot = offdiag_chain_dot(fl.uniform_chain, &eq_gr, &eq0_c);
+                    l0_eval = l0_eval.add(g_off.mul(pg).mul(digit_w).mul(chain_dot));
+                }
             }
         }
         g_pow = g_pow.mul(gamma_0);
+        if fl.uniform_chain >= 2 {
+            g_pow = g_pow.mul(gamma_0);
+        }
     }
 
     // Eq 3..3+T: `(V8)` linear ports on `X_Z`
@@ -1600,17 +1661,18 @@ pub(crate) fn verify_schedule<const WITH_LINKS: bool>(
     }
 
     // 10. Verify recursive PCS layers from `W_0` down to `W_leaf` (`<= PCS_LEAF_MAX` rings)!
-    let (s_leaf, u_leaf, r_leaf, val_leaf) = verify_layers_for_schedule(
+    let leaf = layers::verify(
         pcs_key,
         &mut tr,
         &mut roots,
         &mut cursor,
         fl.w0_total,
+        fl.fold_extra(),
         u_0,
         r_0,
         val_0,
-        crate::pcs::LayerSchedule::Compact,
     )?;
+    let (s_leaf, u_leaf, r_leaf, val_leaf) = (leaf.width, leaf.root, leaf.point, leaf.value);
     if s_leaf != expected_rings || !roots.is_empty() {
         return None;
     }

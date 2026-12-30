@@ -8,6 +8,8 @@ use crate::tensor_bin1::eq_e4;
 use alloc::{vec, vec::Vec};
 use spliff_core::{field::*, Ring60, Transcript, E4};
 
+pub mod layers;
+
 /// Number of ring equations in an inner commitment.
 pub const PCS_RANK: usize = 12;
 /// Balanced base-`2^15` digits per `R_60` coefficient (`4 * 15 = 60` bits).
@@ -113,7 +115,18 @@ impl PcsKey {
 
     /// `A_inner[..cols] * data` in coefficient order (canonical residues in `[0, P60)`).
     /// The 16-point dot already returns slots. Only the outer inverse remains.
+    /// Zero rings are trimmed and skipped: the work depends on where `data_slots` is zero.
     pub fn commit_block_coeff(&self, data_slots: &[Ring60]) -> [Ring60; PCS_RANK] {
+        self.commit_block(data_slots, true)
+    }
+
+    /// The same value as `commit_block_coeff`. No ring is compared with zero:
+    /// which rings are transformed and multiplied depends only on `data_slots.len()`.
+    pub fn commit_block_coeff_dense(&self, data_slots: &[Ring60]) -> [Ring60; PCS_RANK] {
+        self.commit_block(data_slots, false)
+    }
+
+    fn commit_block(&self, data_slots: &[Ring60], trim: bool) -> [Ring60; PCS_RANK] {
         let cols = data_slots.len();
         assert!(cols <= PCS_BLOCK);
         #[cfg(all(feature = "std", not(target_family = "wasm")))]
@@ -132,16 +145,23 @@ impl PcsKey {
             let mut spectra = Vec::with_capacity(cols);
             let mut blocks = Vec::with_capacity(cols.div_ceil(SLAB));
             for (i, chunk) in data_slots.chunks(SLAB).enumerate() {
-                let Some(first) = chunk.iter().position(|s| *s != [0; PM60_D]) else {
-                    continue;
+                let (first, last) = if trim {
+                    let Some(first) = chunk.iter().position(|s| *s != [0; PM60_D]) else {
+                        continue;
+                    };
+                    let last = chunk.iter().rposition(|s| *s != [0; PM60_D]).unwrap();
+                    (first, last)
+                } else {
+                    (0, chunk.len() - 1)
                 };
-                let last = chunk.iter().rposition(|s| *s != [0; PM60_D]).unwrap();
                 let offset = i * SLAB + first;
                 let start = spectra.len();
                 spectra.extend(chunk[first..=last].iter().map(|s| {
-                    if *s == [0; PM60_D] {
+                    if trim && *s == [0; PM60_D] {
                         [0; 2 * PM60_D]
                     } else {
+                        #[cfg(test)]
+                        FORWARDS.with(|n| n.set(n.get() + 1));
                         ntt16::forward(s)
                     }
                 }));
@@ -2154,4 +2174,42 @@ fn pcs_spectra_match_device_order_and_slot_products() {
             assert_eq!(*dst, expected, "columns {n}");
         }
     }
+}
+
+#[cfg(all(test, feature = "std", not(target_family = "wasm")))]
+std::thread_local! {
+    /// Rings transformed by `commit_block` on this thread.
+    static FORWARDS: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+}
+
+#[cfg(all(test, feature = "std", not(target_family = "wasm")))]
+#[test]
+fn dense_block_commit_never_skips_a_zero_ring() {
+    let key = PcsKey::expand(&[17; 32]);
+    let mut sparse = vec![[0; PM60_D]; PCS_BLOCK];
+    for (i, slot) in sparse.iter_mut().enumerate() {
+        if i % 7 != 0 && !(256..1100).contains(&i) && i < 1900 {
+            *slot = key.inner[PCS_BLOCK + i];
+        }
+    }
+    let forwards = |f: &dyn Fn() -> [Ring60; PCS_RANK]| {
+        FORWARDS.with(|n| n.set(0));
+        (f(), FORWARDS.with(|n| n.get()))
+    };
+    for n in [32, 255, 256, 257, 513, 514, 1100, PCS_BLOCK] {
+        let (want, trimmed) = forwards(&|| key.commit_block_coeff(&sparse[..n]));
+        let (got, dense) = forwards(&|| key.commit_block_coeff_dense(&sparse[..n]));
+        assert_eq!(got, want, "columns {n}");
+        assert_eq!(dense, n as u64);
+        assert!(trimmed < dense);
+        let zero = vec![[0; PM60_D]; n];
+        let (image, all) = forwards(&|| key.commit_block_coeff_dense(&zero));
+        assert_eq!(image, [[0; PM60_D]; PCS_RANK]);
+        assert_eq!(all, n as u64);
+    }
+    // Below 32 columns both variants use the same branch-free inner product.
+    assert_eq!(
+        key.commit_block_coeff_dense(&sparse[..31]),
+        key.commit_block_coeff(&sparse[..31])
+    );
 }

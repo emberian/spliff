@@ -1,7 +1,7 @@
 //! Prover side of the recursive `PM60` Vector Commitment Scheme (`Kestrel` Protocol 1 + Geometric `A_inner` Tree).
 
 use rayon::prelude::*;
-use spliff_core::{field::*, Ring60, Slot8, Transcript, E4};
+use spliff_core::{field::*, PrivacyMode, Ring60, Slot8, Transcript, E4};
 use spliff_verify::{
     pcs::{
         block_width_for_tree, e4_sc_next, negacyclic_bilinear, short_claim, AlignedLayerLayout,
@@ -12,6 +12,8 @@ use spliff_verify::{
     },
     tensor_bin1::eq_e4,
 };
+
+pub mod layers;
 
 /// Committed geometric `A_inner` tree over a short-integer ring vector (`|coord| <= 16384`).
 /// Root is compressed via 32-bit `Power2Round` (`root = u_hi`, `root_lo` = 24 balanced digit rings).
@@ -72,21 +74,77 @@ pub fn decomp_i64_three(x: i64) -> Option<[i32; 3]> {
     ])
 }
 
+/// Only `ZkStructuralZeroSkip` may compare a witness ring with zero and
+/// skip its work. Every such test in this module goes through here.
+#[inline(always)]
+fn skips_zero_rings(privacy: PrivacyMode) -> bool {
+    privacy == PrivacyMode::ZkStructuralZeroSkip
+}
+
+/// Always runs the transform. The sign is folded in with a mask.
 #[inline]
 fn ring_to_slots(r: &[i32; PM60_D]) -> Ring60 {
-    if *r == [0; PM60_D] {
-        return [0; PM60_D];
-    }
     let mut s = core::array::from_fn(|i| {
         let v = r[i] as i64;
-        if v < 0 {
-            (P60 as i64 + v) as u64
-        } else {
-            v as u64
-        }
+        (v + ((v >> 63) & P60 as i64)) as u64
     });
     transform_ring60(&mut s, false);
+    #[cfg(test)]
+    ops::add(&ops::TRANSFORMS, 1);
     s
+}
+
+#[inline]
+fn witness_slots(r: &[i32; PM60_D], privacy: PrivacyMode) -> Ring60 {
+    if skips_zero_rings(privacy) && *r == [0; PM60_D] {
+        return [0; PM60_D];
+    }
+    ring_to_slots(r)
+}
+
+#[inline]
+fn commit_block(key: &PcsKey, slots: &[Ring60], privacy: PrivacyMode) -> [Ring60; PCS_RANK] {
+    if skips_zero_rings(privacy) {
+        key.commit_block_coeff(slots)
+    } else {
+        key.commit_block_coeff_dense(slots)
+    }
+}
+
+/// Units of witness work done on the calling thread, for tests that
+/// compare an all-zero input with a dense one.
+#[cfg(test)]
+pub(crate) mod ops {
+    use std::cell::Cell;
+    use std::thread::LocalKey;
+    thread_local! {
+        pub static TRANSFORMS: Cell<u64> = const { Cell::new(0) };
+        pub static PARTIALS: Cell<u64> = const { Cell::new(0) };
+        pub static PRODUCTS: Cell<u64> = const { Cell::new(0) };
+        pub static IMAGE_WORDS: Cell<u64> = const { Cell::new(0) };
+    }
+    pub fn add(counter: &'static LocalKey<Cell<u64>>, n: u64) {
+        counter.with(|c| c.set(c.get() + n));
+    }
+    fn take() -> [u64; 4] {
+        [&TRANSFORMS, &PARTIALS, &PRODUCTS, &IMAGE_WORDS].map(|c| c.with(|c| c.replace(0)))
+    }
+    /// Run `f` on a private pool and return the work of all its threads.
+    pub fn count<T: Send>(f: impl FnOnce() -> T + Send) -> (T, [u64; 4]) {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(3)
+            .build()
+            .unwrap();
+        pool.broadcast(|_| take());
+        let out = pool.install(f);
+        let mut sum = [0; 4];
+        for part in pool.broadcast(|_| take()) {
+            for (s, p) in sum.iter_mut().zip(part) {
+                *s += p;
+            }
+        }
+        (out, sum)
+    }
 }
 
 /// Commit one level of `cur` (`m` blocks of `r_blk` rings) into plane-major `[4*k + d][j]` (`48 * m_pad` rings).
@@ -96,6 +154,7 @@ fn commit_level_plane_major(
     get: &RingReader<'_>,
     r_blk: usize,
     cached: &[(std::ops::Range<usize>, &[[i32; PM60_D]])],
+    privacy: PrivacyMode,
 ) -> Vec<[i32; PM60_D]> {
     let m = len.div_ceil(r_blk);
     let m_pad = m.next_power_of_two();
@@ -105,8 +164,10 @@ fn commit_level_plane_major(
         .map(|j| {
             let start = j * r_blk;
             let end = (start + r_blk).min(len);
-            let slots: Vec<Ring60> = (start..end).map(|i| ring_to_slots(&get(i))).collect();
-            (j, key.commit_block_coeff(&slots))
+            let slots: Vec<Ring60> = (start..end)
+                .map(|i| witness_slots(&get(i), privacy))
+                .collect();
+            (j, commit_block(key, &slots, privacy))
         })
         .collect();
     let mut out = vec![[0i32; PM60_D]; PCS_GAMMA * m_pad];
@@ -143,6 +204,7 @@ impl PcsTree {
         len: usize,
         get: &RingReader<'_>,
         engine: Option<&mut (dyn crate::stage1::ResidentFold + '_)>,
+        privacy: PrivacyMode,
     ) -> Result<Self, crate::ProveError> {
         #[cfg(not(target_family = "wasm"))]
         if let Some(device) = engine.filter(|_| block_width_for_tree(len) == PCS_BLOCK) {
@@ -167,7 +229,7 @@ impl PcsTree {
                 let key_data = (first == 0).then(|| key.prepared_freqs());
                 let spectra = match device.tree_batch(key_data, batch) {
                     Err(crate::ProveError::Unsupported) if first == 0 => {
-                        return Ok(Self::commit_reusing(key, len, get, &[]))
+                        return Ok(Self::commit_reusing(key, len, get, &[], privacy))
                     }
                     result => result?,
                 };
@@ -179,13 +241,13 @@ impl PcsTree {
                     put_image(&mut next, stride, first + j, &image);
                 }
             }
-            let mut tree = Self::commit(key, next);
+            let mut tree = Self::commit_with(key, next, privacy);
             tree.levels.insert(0, Vec::new());
             return Ok(tree);
         }
         #[cfg(target_family = "wasm")]
         let _ = engine;
-        Ok(Self::commit_reusing(key, len, get, &[]))
+        Ok(Self::commit_reusing(key, len, get, &[], privacy))
     }
 
     /// The combined level contains the original inputs verbatim. Reuse
@@ -197,9 +259,10 @@ impl PcsTree {
         len: usize,
         get: &RingReader<'_>,
         segments: &[(AlignedSeg, &Self)],
+        privacy: PrivacyMode,
     ) -> Self {
         if len <= PCS_LEAF_MAX {
-            return Self::commit(key, (0..len).map(get).collect());
+            return Self::commit_with(key, (0..len).map(get).collect(), privacy);
         }
         let width = block_width_for_tree(len);
         let mut cached = Vec::new();
@@ -213,13 +276,20 @@ impl PcsTree {
                 cached.push((start..start + seg.len / width, tree.levels[1].as_slice()));
             }
         }
-        let next = commit_level_plane_major(key, len, get, width, &cached);
-        let mut tree = Self::commit(key, next);
+        let next = commit_level_plane_major(key, len, get, width, &cached, privacy);
+        let mut tree = Self::commit_with(key, next, privacy);
         tree.levels.insert(0, Vec::new());
         tree
     }
 
+    /// `commit_with` under `ZkConstantTime`.
     pub fn commit(key: &PcsKey, data: Vec<[i32; PM60_D]>) -> Self {
+        Self::commit_with(key, data, PrivacyMode::ZkConstantTime)
+    }
+
+    /// Root and levels are the same in both modes. Under `ZkConstantTime`
+    /// no ring of `data` or of a level is compared with zero.
+    pub fn commit_with(key: &PcsKey, data: Vec<[i32; PM60_D]>, privacy: PrivacyMode) -> Self {
         let mut levels = vec![data];
         loop {
             let len = levels.last().unwrap().len();
@@ -228,12 +298,12 @@ impl PcsTree {
             }
             let r_blk = block_width_for_tree(len);
             let cur = levels.last().unwrap();
-            let next = commit_level_plane_major(key, len, &|i| cur[i], r_blk, &[]);
+            let next = commit_level_plane_major(key, len, &|i| cur[i], r_blk, &[], privacy);
             levels.push(next);
         }
         let top = levels.last().unwrap();
-        let top_slots: Vec<Ring60> = top.iter().map(ring_to_slots).collect();
-        let root_full = key.commit_block_coeff(&top_slots);
+        let top_slots: Vec<Ring60> = top.iter().map(|r| witness_slots(r, privacy)).collect();
+        let root_full = commit_block(key, &top_slots, privacy);
         let mut root = [[0u64; PM60_D]; PCS_RANK];
         let mut root_lo = vec![[0i32; PM60_D]; PCS_ULO_RINGS];
         for k in 0..PCS_RANK {
@@ -662,6 +732,7 @@ fn prove_layer_ops_sumcheck(
     Some((r, w_end))
 }
 
+/// `c` must be public: its zero coefficients are skipped.
 #[inline]
 fn negacyclic_mul_i32_i32(c: &[i32; PM60_D], x: &[i32; PM60_D]) -> [i64; PM60_D] {
     let mut out = [0i64; PM60_D];
@@ -776,12 +847,18 @@ pub fn prove_e4_inner_sumcheck(
 
 // At most 2048 products of a signed i32 and a 60-bit limb fit
 // in i128. Reduce once per output limb, including for ragged blocks.
-fn block_partial(weights: &[E4], rings: impl Iterator<Item = [i32; PM60_D]>) -> [E4; PM60_D] {
+fn block_partial(
+    weights: &[E4],
+    rings: impl Iterator<Item = [i32; PM60_D]>,
+    privacy: PrivacyMode,
+) -> [E4; PM60_D] {
     let mut sums = [[0i128; 4]; PM60_D];
     for (e, poly) in weights.iter().zip(rings) {
-        if poly == [0; PM60_D] {
+        if skips_zero_rings(privacy) && poly == [0; PM60_D] {
             continue;
         }
+        #[cfg(test)]
+        ops::add(&ops::PARTIALS, 1);
         for (acc, v) in sums.iter_mut().zip(poly) {
             for i in 0..4 {
                 acc[i] += i128::from(v) * i128::from(e.0[i]);
@@ -806,11 +883,12 @@ fn short_columns(
     data: &[[i32; PM60_D]],
     tr: &mut Transcript,
     roots: &mut Vec<Ring60>,
+    privacy: PrivacyMode,
 ) -> Vec<Vec<[i32; PM60_D]>> {
     let start = roots.len();
     let mut low = Vec::new();
     for chunk in data.chunks(SHORT_WIDTH) {
-        let column = PcsTree::commit(key, chunk.to_vec());
+        let column = PcsTree::commit_with(key, chunk.to_vec(), privacy);
         roots.extend_from_slice(&column.root);
         low.push(column.root_lo);
     }
@@ -826,11 +904,12 @@ fn open_short_columns(
     low: &[Vec<[i32; PM60_D]>],
     point: &[E4],
     value: E4,
+    privacy: PrivacyMode,
 ) -> Option<LayerOpening> {
     let eq = eq_e4(&point[6..6 + SHORT_WIDTH.ilog2() as usize]);
     let partials: Vec<_> = data
         .chunks(SHORT_WIDTH)
-        .map(|chunk| block_partial(&eq, chunk.iter().copied()))
+        .map(|chunk| block_partial(&eq, chunk.iter().copied(), privacy))
         .collect();
     for v in partials.iter().flatten() {
         sink.push_e4(*v);
@@ -869,6 +948,7 @@ pub type LayerOpening = (
 /// Fold a committed `PcsTree` from `s_0` rings down to a leaf `W_leaf` (`<= PCS_LEAF_MAX` rings),
 /// emitting intermediate 32-bit `Power2Round` roots into `roots_out` and `E4` messages into `sink`.
 /// Returns `(W_leaf_rings, u_leaf_hi, u_leaf_lo, r_leaf, val_leaf)`!
+/// Runs under `ZkConstantTime`.
 pub fn prove_layers(
     key: &PcsKey,
     tr: &mut Transcript,
@@ -878,9 +958,23 @@ pub fn prove_layers(
     r_cur: Vec<E4>,
     val_cur: E4,
 ) -> Option<LayerOpening> {
-    prove_layers_from(key, tr, roots_out, sink, tree, r_cur, val_cur, None, false)
+    prove_layers_from(
+        key,
+        tr,
+        roots_out,
+        sink,
+        tree,
+        r_cur,
+        val_cur,
+        None,
+        false,
+        PrivacyMode::ZkConstantTime,
+    )
 }
 
+/// The transcript and the opening are the same in both modes. Under
+/// `ZkConstantTime` no committed ring is compared with zero, so every
+/// partial evaluation, fold product and level commitment is computed.
 pub(crate) fn prove_layers_from(
     key: &PcsKey,
     tr: &mut Transcript,
@@ -891,6 +985,7 @@ pub(crate) fn prove_layers_from(
     mut val_cur: E4,
     mut bottom: Option<(usize, &RingReader<'_>)>,
     short: bool,
+    privacy: PrivacyMode,
 ) -> Option<LayerOpening> {
     loop {
         let source = bottom.take();
@@ -923,7 +1018,7 @@ pub(crate) fn prove_layers_from(
             .map(|j| {
                 let start = j * lay.r_blk;
                 let end = (start + lay.r_blk).min(s_cur);
-                block_partial(&eq_row, (start..end).map(read))
+                block_partial(&eq_row, (start..end).map(read), privacy)
             })
             .collect();
 
@@ -948,7 +1043,7 @@ pub(crate) fn prove_layers_from(
                     }
                 }
             }
-            let zt = PcsTree::commit(key, z_rings);
+            let zt = PcsTree::commit_with(key, z_rings, privacy);
             roots_out.extend_from_slice(&zt.root);
             tr.absorb_rings(b"pcs/u-z", &zt.root);
             Some(zt)
@@ -965,7 +1060,10 @@ pub(crate) fn prove_layers_from(
         let product = |j: usize, x: &[i32; PM60_D]| {
             #[cfg(target_arch = "x86_64")]
             if let Some(pairs) = &pairs {
-                if x.iter().all(|&v| v == i32::from(v as i16)) {
+                // Every committed digit fits i16, so a valid witness
+                // always takes this path. Scan all 64 without an early exit.
+                let wide = x.iter().fold(0, |m, &v| m | (v ^ i32::from(v as i16)));
+                if wide == 0 {
                     // SAFETY: pairs is populated only on AVX2 hardware.
                     return unsafe { fold_product(&pairs[j], x) };
                 }
@@ -985,9 +1083,11 @@ pub(crate) fn prove_layers_from(
                     }
                     for (rho, acc) in out.iter_mut().take(s_cur - start).enumerate() {
                         let x = read(start + rho);
-                        if x == [0; PM60_D] {
+                        if skips_zero_rings(privacy) && x == [0; PM60_D] {
                             continue;
                         }
+                        #[cfg(test)]
+                        ops::add(&ops::PRODUCTS, 1);
                         let prod = product(j, &x);
                         for k in 0..PM60_D {
                             acc[k] += prod[k];
@@ -1049,10 +1149,10 @@ pub(crate) fn prove_layers_from(
         // Bind all of them before any sumcheck challenge.
         let start = roots_out.len();
         let next = if short && lay.total_rings <= SHORT_MAX {
-            let low = short_columns(key, &w_next, tr, roots_out);
+            let low = short_columns(key, &w_next, tr, roots_out, privacy);
             NextLayer::Columns { data: w_next, low }
         } else {
-            let next = PcsTree::commit(key, w_next);
+            let next = PcsTree::commit_with(key, w_next, privacy);
             roots_out.extend_from_slice(&next.root);
             tr.absorb_rings(b"pcs/u-next", &next.root);
             NextLayer::Tree(next)
@@ -1258,6 +1358,7 @@ pub(crate) fn prove_layers_from(
                     &low,
                     &point,
                     value,
+                    privacy,
                 );
             }
         };
@@ -1276,9 +1377,7 @@ pub fn eval_rings_e4(data: &[[i32; PM60_D]], r_pt: &[E4]) -> E4 {
         .map(|(i, poly)| {
             let mut inner = E4::ZERO;
             for c in 0..PM60_D {
-                if poly[c] != 0 {
-                    inner = inner.add(eq_c[c].scale(signed60(i128::from(poly[c]))));
-                }
+                inner = inner.add(eq_c[c].scale(signed60(i128::from(poly[c]))));
             }
             eq_r[i].mul(inner)
         })
@@ -1502,14 +1601,17 @@ mod tests {
                     })
                 })
                 .collect();
-            let low = short_columns(key, &data, &mut tr, &mut roots);
+            let mode = PrivacyMode::ZkConstantTime;
+            let low = short_columns(key, &data, &mut tr, &mut roots, mode);
             let point: Vec<_> = (0..6 + n.next_power_of_two().ilog2())
                 .map(|_| tr.draw_e4(b"point"))
                 .collect();
             let value = eval_rings_e4(&data, &point);
             let mut sink = E4Sink::default();
-            let (w, hi, lo, r, v) =
-                open_short_columns(&mut tr, &roots, &mut sink, &data, &low, &point, value).unwrap();
+            let (w, hi, lo, r, v) = open_short_columns(
+                &mut tr, &roots, &mut sink, &data, &low, &point, value, mode,
+            )
+            .unwrap();
             assert_eq!(eval_rings_e4(&w, &r), v);
             let image = key.commit_block_coeff(&w.iter().map(ring_to_slots).collect::<Vec<_>>());
             for k in 0..PCS_RANK {
@@ -1611,6 +1713,78 @@ mod tests {
                 packed.len(),
                 packed.len() * 120
             );
+        }
+    }
+
+    // Zero runs at the start, inside and at the end of a block, one
+    // whole zero block, and a ragged tail.
+    fn sparse_rings(n: usize) -> Vec<[i32; PM60_D]> {
+        (0..n)
+            .map(|r| {
+                if r < 40 || (300..700).contains(&r) || (2048..4096).contains(&r) || r + 9 >= n {
+                    [0; PM60_D]
+                } else {
+                    core::array::from_fn(|c| (((r * 37 + c * 13) % 32767) as i32) - 16384)
+                }
+            })
+            .collect()
+    }
+
+    fn open(
+        key: &PcsKey,
+        data: Vec<[i32; PM60_D]>,
+        short: bool,
+        mode: PrivacyMode,
+    ) -> ([Ring60; PCS_RANK], Vec<Ring60>, Vec<(Slot8, Slot8)>, LayerOpening) {
+        let n_vars = 6 + data.len().next_power_of_two().ilog2() as usize;
+        let tree = PcsTree::commit_with(key, data, mode);
+        let root = tree.root;
+        let mut tr = Transcript::new(&[1; 32], &[42; 32]);
+        tr.absorb_rings(b"root0", &root);
+        let r0: Vec<E4> = (0..n_vars).map(|_| tr.draw_e4(b"q")).collect();
+        let v0 = eval_rings_e4(&tree.levels[0], &r0);
+        let mut roots = Vec::new();
+        let mut sink = E4Sink::default();
+        let opening = prove_layers_from(
+            key, &mut tr, &mut roots, &mut sink, tree, r0, v0, None, short, mode,
+        )
+        .unwrap();
+        (root, roots, sink.finish(), opening)
+    }
+
+    #[test]
+    fn privacy_modes_commit_and_open_identically() {
+        let key = PcsKey::expand(&[42; 32]);
+        for (n, short) in [(1025, false), (1281, true), (3500, false), (34817, false)] {
+            for data in [sparse_rings(n), vec![[0; PM60_D]; n]] {
+                let a = open(&key, data.clone(), short, PrivacyMode::ZkConstantTime);
+                let b = open(&key, data, short, PrivacyMode::ZkStructuralZeroSkip);
+                assert!(a == b, "modes differ at {n} rings");
+            }
+        }
+    }
+
+    #[test]
+    fn constant_time_mode_does_the_same_work_on_zero_rings() {
+        let key = PcsKey::expand(&[42; 32]);
+        for (n, short) in [(1281, true), (34817, false)] {
+            let dense: Vec<[i32; PM60_D]> = (0..n)
+                .map(|r| core::array::from_fn(|c| (((r * 37 + c * 13) % 32767) as i32) - 16384))
+                .collect();
+            let work = |data: Vec<[i32; PM60_D]>, mode| {
+                ops::count(|| {
+                    open(&key, data, short, mode);
+                })
+                .1
+            };
+            let ct = PrivacyMode::ZkConstantTime;
+            let full = work(dense.clone(), ct);
+            assert!(full[..3].iter().all(|&n| n != 0));
+            assert_eq!(work(sparse_rings(n), ct), full);
+            assert_eq!(work(vec![[0; PM60_D]; n], ct), full);
+            // The counters do see a skip: the other mode does less on zeros.
+            let sparse = work(sparse_rings(n), PrivacyMode::ZkStructuralZeroSkip);
+            assert!(sparse[..3].iter().zip(&full).all(|(a, b)| a < b));
         }
     }
 }

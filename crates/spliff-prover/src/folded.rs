@@ -1,4 +1,8 @@
-//! Universal Standalone Zero-Replay Hiding `SPLF60` Prover (`columns = 3`).
+//! Universal Standalone Zero-Replay `SPLF60` Prover (`columns = 3`).
+//!
+//! Not hiding: the tree roots are deterministic commitments to the witness images and the
+//! sumcheck values are unmasked linear combinations of the witness. Only the last opening is
+//! masked by the terminal profile. `VerifierKey::masks_transcript` reports this per receipt.
 //!
 //! Works for every `.srel` bundle (`1` to `19+` tables, `1` to `65,536+` rows, linked or unlinked)
 //! with ZERO `FoldBinding` replay and ZERO explicit `SPLL60` dumps:
@@ -13,7 +17,7 @@
 use crate::{
     b4_folded,
     links::twist::{Sparse as SparseTwist, Twist},
-    pcs::{decomp_u60, eval_rings_e4, prove_layers_from, E4Sink, PcsTree, ProductGrid},
+    pcs::{decomp_u60, eval_rings_e4, layers, E4Sink, PcsTree, ProductGrid},
     terminal, FusedTableEngine, ProveError, TableInputStream,
 };
 use rayon::prelude::*;
@@ -74,6 +78,8 @@ fn build_m4r_byte_table(a: &Ring60) -> Vec<Ring60> {
 
 /// Contract binary rows against one coefficient-order key row. Select
 /// the vector width once for the entire tile, including table generation.
+/// Only for `ZkStructuralZeroSkip`: zero columns, words and bytes of the
+/// witness are skipped and the table is indexed by witness bytes.
 fn m4r_commit_tile(
     a_coeff: &[Ring60],
     row_words: &[u64],
@@ -137,6 +143,8 @@ impl M4rTile<'_> {
                 if word == 0 {
                     continue;
                 }
+                #[cfg(test)]
+                crate::pcs::ops::add(&crate::pcs::ops::IMAGE_WORDS, 1);
                 // Accumulate X^(8g) times a byte product in one contiguous
                 // 64-lane range. Defer X^64 = -1 until all eight additions.
                 let mut sum = [0u64; 2 * PM60_D];
@@ -158,6 +166,195 @@ impl M4rTile<'_> {
             }
         }
         out
+    }
+}
+
+/// Stage-1 key for the masked contraction, `[column][rank]`. Entry `63 + m`
+/// is the coefficient of `X^m` for `m >= 0` and minus the coefficient of
+/// `X^(64 + m)` for `m < 0`. Bit `j` of a word then adds entries
+/// `63 - j..127 - j` to coefficients `0..64`, the wrap `X^64 = -1` included.
+struct MaskedKey {
+    rings: Vec<[u64; 2 * PM60_D]>,
+}
+
+/// Rows contracted against one key column while it is cache resident.
+const MASKED_TILE: usize = 16;
+
+impl MaskedKey {
+    fn new(key: &[Ring60], cols: usize) -> Self {
+        let rings = (0..cols * S1_RANK)
+            .into_par_iter()
+            .map(|i| {
+                let a = &key[i % S1_RANK * S1_BLOCK + i / S1_RANK];
+                core::array::from_fn(|n| match n {
+                    0..=62 => sub60(0, a[n + 1]),
+                    63..=126 => a[n - 63],
+                    _ => 0,
+                })
+            })
+            .collect();
+        Self { rings }
+    }
+
+    /// `out[r][k] = sum_c key[k][c] * word(r, start + c)`. Every bit of
+    /// every word selects its key ring through a mask, so the operations
+    /// and the addresses read depend only on `cols` and `out.len()`.
+    fn commit_tile(
+        &self,
+        words: &[u64],
+        stride: usize,
+        start: usize,
+        cols: usize,
+        out: &mut [[Ring60; S1_RANK]],
+    ) {
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("avx2") {
+            // SAFETY: the feature check includes OS support for the register state.
+            return unsafe { self.tile_avx2(words, stride, start, cols, out) };
+        }
+        self.tile(words, stride, start, cols, out, add_masked)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn tile_avx2(
+        &self,
+        words: &[u64],
+        stride: usize,
+        start: usize,
+        cols: usize,
+        out: &mut [[Ring60; S1_RANK]],
+    ) {
+        self.tile(words, stride, start, cols, out, |sum, ext, masks| {
+            // SAFETY: this closure is only built with AVX2 enabled.
+            unsafe { add_masked_avx2(sum, ext, masks) }
+        })
+    }
+
+    #[inline(always)]
+    fn tile(
+        &self,
+        words: &[u64],
+        stride: usize,
+        start: usize,
+        cols: usize,
+        out: &mut [[Ring60; S1_RANK]],
+        add: impl Fn(&mut [u64; PM60_D], &[u64; 2 * PM60_D], &[u64; PM60_D]),
+    ) {
+        #[cfg(test)]
+        crate::pcs::ops::add(&crate::pcs::ops::IMAGE_WORDS, (cols * out.len()) as u64);
+        let mut acc = vec![[[0u64; PM60_D]; S1_RANK]; out.len()];
+        for (c, key) in self.rings.chunks_exact(S1_RANK).take(cols).enumerate() {
+            for (r, sums) in acc.iter_mut().enumerate() {
+                let word = words[r * stride + start + c];
+                let masks = core::array::from_fn(|j| ((word >> j) & 1).wrapping_neg());
+                for (sum, ext) in sums.iter_mut().zip(key) {
+                    add(sum, ext, &masks);
+                }
+            }
+        }
+        for (dst, sums) in out.iter_mut().zip(acc) {
+            // Each lane is below 2^60 + 2^13 < 2 P60. Subtract P60 and add
+            // it back under the sign mask.
+            *dst = sums.map(|ring| {
+                ring.map(|x| {
+                    let d = x.wrapping_sub(P60);
+                    d.wrapping_add(P60 & ((d as i64 >> 63) as u64))
+                })
+            });
+        }
+    }
+
+    /// All rank planes of one table, `images[(sb * S1_RANK + k) * rows + u]`.
+    fn images(&self, src: &[u64], stride: usize, rows: usize, images: &mut [Ring60]) {
+        // Rows are contracted for all ranks at once and then scattered
+        // into the planes. Bound that scratch to 24 MiB.
+        const BAND: usize = 4096;
+        let mut band = vec![[[0u64; PM60_D]; S1_RANK]; BAND.min(rows)];
+        for (sb, planes) in images.chunks_exact_mut(S1_RANK * rows).enumerate() {
+            let start = sb * S1_BLOCK;
+            let cols = S1_BLOCK.min(stride - start);
+            for first in (0..rows).step_by(BAND) {
+                let n = BAND.min(rows - first);
+                band[..n]
+                    .par_chunks_mut(MASKED_TILE)
+                    .enumerate()
+                    .for_each(|(tile, out)| {
+                        let words = &src[(first + tile * MASKED_TILE) * stride..];
+                        self.commit_tile(words, stride, start, cols, out);
+                    });
+                planes
+                    .par_chunks_mut(rows)
+                    .enumerate()
+                    .for_each(|(k, plane)| {
+                        for (dst, row) in plane[first..first + n].iter_mut().zip(&band) {
+                            *dst = row[k];
+                        }
+                    });
+            }
+        }
+    }
+}
+
+/// `sum += ext * word`, where `masks[j]` is all ones iff bit `j` of the
+/// word is set. Every lane is below `2^60 + 2^13` on entry and on exit.
+#[inline(always)]
+fn add_masked(sum: &mut [u64; PM60_D], ext: &[u64; 2 * PM60_D], masks: &[u64; PM60_D]) {
+    const LOW: u64 = (1 << 60) - 1;
+    for (b, lanes) in sum.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+        let mut s = *lanes;
+        for (g, byte) in masks.as_chunks::<8>().0.iter().enumerate() {
+            for (t, &m) in byte.iter().enumerate() {
+                let src = &ext[63 + 8 * b - (8 * g + t)..][..8];
+                for (x, &y) in s.iter_mut().zip(src) {
+                    *x += y & m;
+                }
+            }
+            // Eight terms below 2^60 and a carry below 2^61 fit u64.
+            // 2^60 = 399 mod P60 folds the top four bits back.
+            for x in &mut s {
+                *x = (*x & LOW) + (*x >> 60) * 399;
+            }
+        }
+        *lanes = s;
+    }
+}
+
+/// `add_masked` with sixteen lanes in registers.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn add_masked_avx2(
+    sum: &mut [u64; PM60_D],
+    ext: &[u64; 2 * PM60_D],
+    masks: &[u64; PM60_D],
+) {
+    use std::arch::x86_64::*;
+    let low = _mm256_set1_epi64x((1 << 60) - 1);
+    let fold = _mm256_set1_epi64x(399);
+    for b in 0..4 {
+        // SAFETY: lanes 16b..16b+16 of `sum`, and `ext[63 + 16b - j..]`
+        // for j < 64 and 16 lanes ends at most at index 127.
+        let p = sum.as_mut_ptr().add(16 * b).cast::<__m256i>();
+        let mut s: [__m256i; 4] = core::array::from_fn(|l| _mm256_loadu_si256(p.add(l)));
+        for (g, group) in masks.chunks(14).enumerate() {
+            for (t, &m) in group.iter().enumerate() {
+                let m = _mm256_set1_epi64x(m as i64);
+                let src = ext.as_ptr().add(63 + 16 * b - (14 * g + t)).cast::<__m256i>();
+                for (l, x) in s.iter_mut().enumerate() {
+                    *x = _mm256_add_epi64(*x, _mm256_and_si256(m, _mm256_loadu_si256(src.add(l))));
+                }
+            }
+            // Fourteen terms below 2^60 and a carry below 2^60 + 2^13
+            // stay under 2^64. The high part is below 16.
+            for x in &mut s {
+                let high = _mm256_srli_epi64(*x, 60);
+                *x = _mm256_add_epi64(_mm256_and_si256(*x, low), _mm256_mul_epu32(high, fold));
+            }
+        }
+        for (l, x) in s.into_iter().enumerate() {
+            _mm256_storeu_si256(p.add(l), x);
+        }
     }
 }
 
@@ -392,9 +589,8 @@ impl<'a> PackedWitness<'a> {
                             }
                             let mut lhs = 0i64;
                             for (ix, coeff) in g.coefficients() {
-                                if (dst[ix as usize / 64] >> (ix as usize % 64)) & 1 != 0 {
-                                    lhs += coeff;
-                                }
+                                let bit = (dst[ix as usize / 64] >> (ix as usize % 64)) & 1;
+                                lhs += coeff * bit as i64;
                             }
                             if lhs != 0 {
                                 return Err(ProveError::InvalidRow);
@@ -654,8 +850,16 @@ impl<'a> PackedWitness<'a> {
         Ok(pw)
     }
 
-    fn compute_images(&self, key: &[Ring60]) -> Vec<Vec<Ring60>> {
+    /// Stage-1 images of every table. The values do not depend on
+    /// `privacy`. Under `ZkConstantTime` each word is contracted with bit
+    /// masks. `ZkStructuralZeroSkip` uses the byte tables, which skip
+    /// zero witness words and are indexed by witness bytes.
+    fn compute_images(&self, key: &[Ring60], privacy: PrivacyMode) -> Vec<Vec<Ring60>> {
         let fl = self.fl;
+        let masked = (privacy == PrivacyMode::ZkConstantTime).then(|| {
+            let widest = (0..self.tables.len()).map(|t| fl.w_rings[t] * fl.c_pack[t]);
+            MaskedKey::new(key, widest.max().unwrap_or(0).min(S1_BLOCK))
+        });
         (0..self.tables.len())
             .map(|t| {
                 let pack = fl.c_pack[t];
@@ -681,6 +885,10 @@ impl<'a> PackedWitness<'a> {
                     &packed
                 };
                 let mut images = vec![[0; PM60_D]; fl.sb_cnt[t] * S1_RANK * rows];
+                if let Some(key) = &masked {
+                    key.images(src, stride, rows, &mut images);
+                    return images;
+                }
                 images
                     .par_chunks_mut(rows)
                     .enumerate()
@@ -929,6 +1137,20 @@ fn link_indices(s: &SrelBundle, t: usize) -> Vec<u32> {
     words.sort_unstable();
     words.dedup();
     words
+}
+
+/// Exact integer Off-Diagonal Gram chain energy
+/// `sum_{a = 0}^{chain_len - 2} (G[a,a] + G[a+1,a+1] - 2*G[a+1,a]) >= 0`
+/// (`UnifiedProtocol.off_diag_chain_column_equality_iff`).
+fn offdiag_chain_energy(g_vals: &[u64], chain_len: usize) -> i128 {
+    let mut energy = 0i128;
+    for a in 0..chain_len.saturating_sub(1) {
+        let g_aa = i128::from(g_vals[a * (a + 1) / 2 + a]);
+        let g_bb = i128::from(g_vals[(a + 1) * (a + 2) / 2 + (a + 1)]);
+        let g_ba = i128::from(g_vals[(a + 1) * (a + 2) / 2 + a]);
+        energy += g_aa + g_bb - 2 * g_ba;
+    }
+    energy
 }
 
 fn prefix_grid(v: &[[E4; 2]]) -> ProductGrid {
@@ -1673,7 +1895,7 @@ pub fn prove_folded_standalone_with_engine(
     privacy: PrivacyMode,
     profile: TerminalProfile,
 ) -> Result<Vec<u8>, ProveError> {
-    prove_with_width(engine, vk, statement, streams, privacy, profile, false, false)
+    prove_with_width(engine, vk, statement, streams, privacy, profile, false, false, None)
 }
 
 /// CPU-only K=1024 experiment. Keep the same opening digit limits and
@@ -1693,9 +1915,12 @@ pub fn prove_folded_1024(
         profile,
         true,
         false,
+        None,
     )
 }
 
+/// `claimed` replaces the digest of `statement` in the transcript and the
+/// receipt. Only `prove_claiming_for_tests` passes one.
 pub(crate) fn prove_with_width(
     engine: Option<&dyn FusedTableEngine>,
     vk: &VerifierKey,
@@ -1705,6 +1930,7 @@ pub(crate) fn prove_with_width(
     profile: TerminalProfile,
     wide: bool,
     use_b4: bool,
+    claimed: Option<[u8; 32]>,
 ) -> Result<Vec<u8>, ProveError> {
     let s = &vk.srel;
     if streams.len() != s.tables.len() || streams.is_empty() {
@@ -1812,7 +2038,7 @@ pub(crate) fn prove_with_width(
         );
     }
     mark("trace");
-    let statement_digest = *blake3::hash(statement).as_bytes();
+    let statement_digest = claimed.unwrap_or_else(|| *blake3::hash(statement).as_bytes());
     let mut tables: Vec<TableFoldSummary> = (0..s.tables.len())
         .map(|i| TableFoldSummary {
             table_idx: i as u16,
@@ -1869,7 +2095,7 @@ pub(crate) fn prove_with_width(
         mark("key");
         let images = match &mut resident {
             Some(state) => state.images(&key)?,
-            None => pw.compute_images(&key),
+            None => pw.compute_images(&key, privacy),
         };
         if images.len() != s.tables.len()
             || images
@@ -1893,7 +2119,13 @@ pub(crate) fn prove_with_width(
     if let Some(gpu) = resident.as_mut().filter(|_| retain(fl.c_total)) {
         gpu.retain_w0(W0Source::C);
     }
-    let tree_c = PcsTree::commit_source(pcs_key, fl.c_total, &get_c, resident.as_deref_mut())?;
+    let tree_c = PcsTree::commit_source(
+        pcs_key,
+        fl.c_total,
+        &get_c,
+        resident.as_deref_mut(),
+        privacy,
+    )?;
     extra_roots.extend_from_slice(&tree_c.root);
     tr.absorb_rings(b"folded/u-c", &tree_c.root);
     let stage1 = tr.squeeze_digest(b"folded/stage1");
@@ -1977,6 +2209,9 @@ pub(crate) fn prove_with_width(
     if y_vals.len() != fl.k * BIN1_R || g_vals.len() != fl.k * (fl.k + 1) / 2 {
         return Err(ProveError::Layout);
     }
+    if fl.uniform_chain >= 2 && offdiag_chain_energy(&g_vals, fl.uniform_chain) != 0 {
+        return Err(ProveError::InvalidRow);
+    }
     mark("project");
     let mut x_ygz = vec![[0i32; PM60_D]; fl.ygz_total];
     // Pack `Y`: `[d * y_stride_rings + a * 4 + k/64][k%64]`
@@ -1998,7 +2233,7 @@ pub(crate) fn prove_with_width(
             x_ygz[fl.g_seg.offset + d * fl.g_stride_rings + r_idx][c_idx] = ds[d];
         }
     }
-    let tree_ygz = PcsTree::commit(pcs_key, x_ygz);
+    let tree_ygz = PcsTree::commit_with(pcs_key, x_ygz, privacy);
     extra_roots.extend_from_slice(&tree_ygz.root);
     tr.absorb_rings(b"folded/u-ygz", &tree_ygz.root);
 
@@ -2069,7 +2304,13 @@ pub(crate) fn prove_with_width(
     if let Some(gpu) = resident.as_mut().filter(|_| retain(fl.z_total)) {
         gpu.retain_w0(W0Source::Z);
     }
-    let tree_z = PcsTree::commit_source(pcs_key, fl.z_total, &get_z, resident.as_deref_mut())?;
+    let tree_z = PcsTree::commit_source(
+        pcs_key,
+        fl.z_total,
+        &get_z,
+        resident.as_deref_mut(),
+        privacy,
+    )?;
     let pending_w0 = resident.and_then(|gpu| gpu.finish_w0());
     // Reuse the Z block images for W0. Only the B4 schedule still
     // transports an independent Z root and its tree equations.
@@ -2105,18 +2346,26 @@ pub(crate) fn prove_with_width(
         }
         [0; PM60_D]
     };
-    let tree_0 = PcsTree::commit_reusing(
-        pcs_key,
-        fl.w0_total,
-        &get_w0,
-        &[
-            (fl.w0_c_levels[0].0, &tree_c),
-            (fl.w0_ygz_levels[0].0, &tree_ygz),
-            (fl.w0_z_levels[0].0, &tree_z),
-        ],
-    );
-    extra_roots.extend_from_slice(&tree_0.root);
-    tr.absorb_rings(b"folded/u-0", &tree_0.root);
+    // W0 gets a tree with 12-bit digit levels, or column images when it is
+    // short enough to be opened as a leaf.
+    let w0 = if fl.w0_total > spliff_verify::pcs::layers::LEAF_MAX {
+        layers::Committed::Tree(layers::Tree::commit_reusing(
+            pcs_key,
+            fl.w0_total,
+            &get_w0,
+            &[
+                (fl.w0_c_levels[0].0, &tree_c),
+                (fl.w0_ygz_levels[0].0, &tree_ygz),
+                (fl.w0_z_levels[0].0, &tree_z),
+            ],
+            privacy,
+        ))
+    } else {
+        let rings = (0..fl.w0_total).into_par_iter().map(&get_w0).collect();
+        layers::Committed::commit(pcs_key, rings, privacy)
+    };
+    extra_roots.extend_from_slice(w0.rings());
+    tr.absorb_rings(b"folded/u-0", w0.rings());
 
     mark("commit_w0");
     let lookup = match &b4 {
@@ -2456,17 +2705,37 @@ pub(crate) fn prove_with_width(
         }
     }
 
-    // Eq 2: Gram start on `G` inside `X_YGZ`
+    // Eq 2: Gram start on `G` inside `X_YGZ` (+ Eq 2b Off-Diagonal Gram chain when enabled)
     {
         target_0 = target_0.add(g_pow.mul(v_gram_start.sub(g_w_sum.scale(G_OFFSET))));
-        // `G` is tiny (`<= 256` rings × 3 digits); build exact sparse coeff-wise entries?
-        // Wait: `G` has varying weights across `c ∈ 0..64` inside each ring!
-        // Put `G` as a `TensorZ`-like coeff-indexed op? Even simpler: `G` has `<= 768` rings —
-        // handle per-ring-per-coeff ops in a tiny `DenseSeg { off, data: Vec<[E4; 64]> }`?
-        // YES! `768 × 64` `E4`s is ONLY `1.5 MB`!
         let mut g_base = vec![[E4::ZERO; PM60_D]; fl.g_stride_rings];
         for (idx, &gw) in g_weights.iter().enumerate() {
             g_base[idx / PM60_D][idx % PM60_D] = g_pow.mul(gw);
+        }
+        g_pow = g_pow.mul(gamma_0);
+        if fl.uniform_chain >= 2 {
+            // Eq 2b (Off-Diagonal Gram chain): weights sum to 0, so `G_OFFSET` cancels identically
+            // and honest target_0 contribution is 0 (`0` extra proof bytes, `0` sumcheck rounds).
+            let g_off = g_pow;
+            let l_chain = fl.uniform_chain;
+            let two = E4::from_scalar(2);
+            let neg_two = E4::from_scalar(P60 - 2);
+            for a in 0..l_chain {
+                let diag_idx = a * (a + 1) / 2 + a;
+                let w = if a == 0 || a + 1 == l_chain {
+                    E4::ONE
+                } else {
+                    two
+                };
+                let dst = &mut g_base[diag_idx / PM60_D][diag_idx % PM60_D];
+                *dst = dst.add(g_off.mul(w));
+                if a + 1 < l_chain {
+                    let off_idx = (a + 1) * (a + 2) / 2 + a;
+                    let dst_off = &mut g_base[off_idx / PM60_D][off_idx % PM60_D];
+                    *dst_off = dst_off.add(g_off.mul(neg_two));
+                }
+            }
+            g_pow = g_pow.mul(gamma_0);
         }
         let mut g_blocks = Vec::with_capacity(G_DIGITS);
         for d in 0..G_DIGITS {
@@ -2478,7 +2747,6 @@ pub(crate) fn prove_with_width(
             blocks: g_blocks,
             base: g_base,
         });
-        g_pow = g_pow.mul(gamma_0);
     }
 
     // Eq 3..3+T: `(V8)` linear ports on `X_Z`
@@ -3119,18 +3387,22 @@ pub(crate) fn prove_with_width(
 
     mark("linear_sumcheck");
     // 9. Run recursive PCS layers from `W_0` down to `W_leaf` (`<= PCS_LEAF_MAX` rings)!
-    let (leaf_rings_data, u_leaf, u_leaf_lo, r_leaf, val_leaf) = prove_layers_from(
+    let source: Option<(usize, &crate::pcs::RingReader<'_>)> =
+        matches!(w0, layers::Committed::Tree(_)).then_some((fl.w0_total, &get_w0));
+    let opening = layers::prove(
         pcs_key,
         &mut tr,
         &mut extra_roots,
         &mut sink,
-        tree_0,
+        w0,
+        source,
+        fl.fold_extra(),
         r_0,
         val_0,
-        Some((fl.w0_total, &get_w0)),
-        false,
-    )
-    .ok_or(ProveError::Sumcheck)?;
+        privacy,
+    )?;
+    let (leaf_rings_data, u_leaf_lo) = (opening.x, opening.low);
+    let (u_leaf, r_leaf, val_leaf) = (opening.leaf.root, opening.leaf.point, opening.leaf.value);
     let s_leaf = leaf_rings_data.len();
     debug_assert_eq!(s_leaf, leaf_rings);
     debug_assert_eq!(eval_rings_e4(&leaf_rings_data, &r_leaf), val_leaf);
@@ -3195,6 +3467,8 @@ pub(crate) fn prove_with_width(
 
 #[cfg(test)]
 mod packed_tests;
+#[cfg(test)]
+mod privacy_tests;
 
 #[cfg(test)]
 mod tests {
@@ -3327,5 +3601,105 @@ mod tests {
             transform_ring60(&mut exp, true);
             assert_eq!(got[r], exp, "M4R mismatch on row {r}");
         }
+    }
+
+    #[test]
+    fn offdiag_gram_chain_algebraic_cheating_prover_discrepancy() {
+        use spliff_core::{srel::SparseRow, BitSliceOp::*, TableSpec};
+        struct LocalStream(Option<u64>);
+        impl TableInputStream for LocalStream {
+            fn total_rows(&self) -> u64 {
+                16
+            }
+            fn fill_batch(&self, start: u64, count: usize, pub_out: &mut [u32], h: &mut [u32]) {
+                for i in 0..count {
+                    let row = start + i as u64;
+                    pub_out[i] = 1;
+                    let hint = if self.0 == Some(row) { 0u32 } else { 1u32 };
+                    h[i / 32] |= hint << (i % 32);
+                }
+            }
+        }
+        let s = SrelBundle {
+            name: "offdiag_unit".into(),
+            tables: vec![TableSpec {
+                name: "t".into(),
+                num_wires: 5,
+                public_ties: 1,
+                num_hints: 1,
+                onehot_chunks: vec![],
+                constraints: vec![SparseRow::product(vec![(4, 1)], 2, 3)],
+                forward_schedule: vec![
+                    Hint {
+                        dst: 3,
+                        hint_idx: 0,
+                    },
+                    And { dst: 4, a: 2, b: 3 },
+                ],
+            }],
+            shout_roms: vec![],
+            twist_memories: vec![],
+            hotwire: None,
+        }
+        .with_uniform_columns();
+        let stmt = vec![0xffu8; 2];
+        let l = Layout::new(&s, vec![16], &stmt).unwrap();
+        let fl = FoldedLayout::new(&s, &l).unwrap();
+        assert_eq!(fl.uniform_chain, 16);
+
+        let eval_chain_on_packed_g = |g_vals: &[u64]| -> E4 {
+            let mut x_g = vec![[0i32; PM60_D]; G_DIGITS * fl.g_stride_rings];
+            for (idx, &gv) in g_vals.iter().enumerate() {
+                let ds = decomp_g_u64(gv).unwrap();
+                for d in 0..G_DIGITS {
+                    x_g[d * fl.g_stride_rings + idx / PM60_D][idx % PM60_D] = ds[d];
+                }
+            }
+            let two = E4::from_scalar(2);
+            let neg_two = E4::from_scalar(P60 - 2);
+            let mut acc = E4::ZERO;
+            let mut add_term = |idx: usize, w: E4| {
+                let mut val = E4::ZERO;
+                for d in 0..G_DIGITS {
+                    let digit = x_g[d * fl.g_stride_rings + idx / PM60_D][idx % PM60_D];
+                    val = val.add(
+                        E4::from_scalar(signed60(i128::from(digit))).scale(G_POWERS[d]),
+                    );
+                }
+                acc = acc.add(w.mul(val));
+            };
+            for a in 0..fl.uniform_chain {
+                let diag = a * (a + 1) / 2 + a;
+                let w = if a == 0 || a + 1 == fl.uniform_chain {
+                    E4::ONE
+                } else {
+                    two
+                };
+                add_term(diag, w);
+                if a + 1 < fl.uniform_chain {
+                    let off = (a + 1) * (a + 2) / 2 + a;
+                    add_term(off, neg_two);
+                }
+            }
+            acc
+        };
+
+        // 1. Honest identical columns -> energy == 0 and L_0 Eq 2b evaluates to exact 0 (G_OFFSET cancels!).
+        let pw_ok = PackedWitness::build(&s, &l, &fl, &[&LocalStream(None)], &stmt).unwrap();
+        let g_ok = pw_ok.compute_gram().unwrap();
+        assert_eq!(offdiag_chain_energy(&g_ok, fl.uniform_chain), 0);
+        assert_eq!(eval_chain_on_packed_g(&g_ok), E4::ZERO);
+
+        // 2. Tampered column 7 (locally valid under TableSpec!) -> strictly positive integer energy
+        // and non-zero L_0 discrepancy in F_{P60} matching exact integer energy!
+        let pw_bad = PackedWitness::build(&s, &l, &fl, &[&LocalStream(Some(7))], &stmt).unwrap();
+        let g_bad = pw_bad.compute_gram().unwrap();
+        let energy = offdiag_chain_energy(&g_bad, fl.uniform_chain);
+        assert!(energy > 0, "1-bit column-7 tamper must have positive Gram chain energy");
+        assert_eq!(
+            eval_chain_on_packed_g(&g_bad),
+            E4::from_scalar(energy as u64),
+            "Eq 2b on packed G digits must equal exact integer chain energy (zero G_OFFSET drift)"
+        );
     }
 }
