@@ -189,14 +189,49 @@ fn direct_links_share_physical_offsets_and_statement_counts() {
     // Two unary outputs, 66 nonlinear messages and one direct partial.
     // The last pair has one E4 value followed by three zero pads.
     let mut bad = parsed.clone();
-    let last = &mut bad.sumcheck_rounds[17];
-    assert_eq!(last.0.0[4..], [0; 4]);
-    assert_eq!(last.1, spliff_core::Slot8::ZERO);
-    last.0.0[4] = 1;
+    let (first, second) = &mut bad.sumcheck_rounds[17];
+    assert_eq!(first.0[4..], [0; 4]);
+    assert_eq!(*second, spliff_core::Slot8::ZERO);
+    first.0[4] = 1;
     assert!(!vk.verify(&stmt, &bad.to_bytes()));
     *stmt.last_mut().unwrap() ^= 1;
     assert!(compile(&stmt).is_none());
     assert!(Layout::new(&s, vec![5, 6, 11], &stmt).is_none());
+}
+
+#[test]
+fn mixed_fixed_bindings_and_rom_consumer() {
+    use spliff_core::srel::{Port, WireLink};
+    let mut s = bundle();
+    // Wire 14 is the low address bit in all three tables.
+    s.shout_roms[0].value_cols[0] = (0..16).map(|i| i & 1).collect();
+    let rows = |base, n| Rows {
+        base,
+        n,
+        corrupt: false,
+    };
+    let (a, b, ram) = (rows(0, 5), rows(5, 6), rows(0, 11));
+    let inputs: [&dyn TableInputStream; 3] = [&a, &b, &ram];
+    for count in [1023, 1024] {
+        let bindings = &mut s.hotwire.as_mut().unwrap().bindings;
+        bindings.clear();
+        for i in 0..count {
+            if i == 511 {
+                bindings.push(WireLink::Rom(0, 0, 14, 1));
+            }
+            bindings.push(if i % 2 == 0 {
+                WireLink::Pin(Port(0, i % 5, 14), 1, u64::from(i % 5 & 1))
+            } else {
+                WireLink::Copy(Port(1, i % 6, 14), Port(2, 5 + i % 6, 14), 1)
+            });
+        }
+        let proof = links::prove(&s, &[], &inputs).unwrap();
+        let vk = VerifierKey::from_srel(s.clone());
+        assert!(verify_explicit(&vk, &[], &proof));
+        *s.hotwire.as_mut().unwrap().bindings.last_mut().unwrap() =
+            WireLink::Pin(Port(0, 0, 14), 1, 1);
+        assert!(links::prove(&s, &[], &inputs).is_err());
+    }
 }
 
 #[test]

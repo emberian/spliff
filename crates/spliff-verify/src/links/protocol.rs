@@ -14,30 +14,8 @@ use spliff_core::{
 use crate::folded::lt_prefix_e4;
 pub use crate::{pcs::draw_e4_vec as point, tensor_bin1::eq_e4 as eq_table};
 
-#[inline]
-fn rom_col_dot(col: &[i64], eq: &[F]) -> F {
-    use spliff_core::field::canon60;
+mod rom;
 
-    // Sixteen canonical residues fit in u64. Most indicator columns
-    // only need additions, including for negative unit coefficients.
-    let mut total = F::ZERO;
-    for (cc, ec) in col.chunks(16).zip(eq.chunks(16)) {
-        let mut sum = [0u64; 4];
-        for (&x, &y) in cc.iter().zip(ec) {
-            let term = match x {
-                0 => continue,
-                1 => y,
-                -1 => F::ZERO.sub(y),
-                _ => y.scale(x.rem_euclid(P60 as i64) as u64),
-            };
-            for (dst, limb) in sum.iter_mut().zip(term.0) {
-                *dst += limb;
-            }
-        }
-        total = total.add(F(sum.map(|x| canon60((x & ((1 << 60) - 1)) + (x >> 60) * 399))));
-    }
-    total
-}
 pub fn at(r: &[F], i: usize) -> F {
     if r.len() < usize::BITS as usize && i >= 1 << r.len() {
         return F::ZERO;
@@ -399,33 +377,7 @@ fn index(
             Target::Rom(i, mix) => {
                 let rom = &s.shout_roms[i];
                 let w = rom.log_entries as usize;
-                let eq = eq_table(&r[..w]);
-                #[cfg(all(feature = "std", not(target_family = "wasm")))]
-                let v = {
-                    use rayon::prelude::*;
-                    if rom.value_cols.len() >= 4
-                        && eq.len() >= 256
-                        && rayon::current_num_threads() > 1
-                    {
-                        mix.par_iter()
-                            .zip(rom.value_cols.par_iter())
-                            .map(|(&a, col)| a.mul(rom_col_dot(col, &eq)))
-                            .reduce(|| F::ZERO, F::add)
-                    } else {
-                        mix.iter()
-                            .zip(&rom.value_cols)
-                            .fold(F::ZERO, |acc, (&a, col)| {
-                                acc.add(a.mul(rom_col_dot(col, &eq)))
-                            })
-                    }
-                };
-                #[cfg(not(all(feature = "std", not(target_family = "wasm"))))]
-                let v = mix
-                    .iter()
-                    .zip(&rom.value_cols)
-                    .fold(F::ZERO, |acc, (&a, col)| {
-                        acc.add(a.mul(rom_col_dot(col, &eq)))
-                    });
+                let v = rom::evaluate(&rom.value_cols, &mix, &r[..w]);
                 v.mul(at(&r[w..], 0))
             }
             Target::Memory(i, offset) => {
@@ -793,9 +745,10 @@ pub fn links(
                     && (n <= 12 || selectors[n].is_some() || weights.len() >= (1usize << n) / 4)
                 {
                     let table = selectors[n].get_or_insert_with(|| eq_table(&r[..n]));
-                    weights
-                        .iter()
-                        .try_fold(F::ZERO, |acc, &(i, k)| Some(acc.add(k.mul(*table.get(i)?))))?
+                    if weights.iter().any(|&(i, _)| i >= table.len()) {
+                        return None;
+                    }
+                    F::sum_products(weights.iter().map(|&(i, k)| (k, table[i])))
                 } else {
                     factor.public(&r[..n])?
                 }
@@ -898,22 +851,6 @@ pub fn projection(
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn rom_dot_matches_each_signed_coefficient() {
-        let mut tr = Transcript::new(&[7; 32], &[11; 32]);
-        let mut values = point(&mut tr, b"rom", 67);
-        values[..16].fill(F([P60 - 1; 4]));
-        let coefficients = [0, 1, -1, i64::MIN, i64::MAX, -(P60 as i64), P60 as i64 + 5];
-        let mut col = vec![1; 16];
-        col.extend((16..values.len()).map(|i| coefficients[i % coefficients.len()]));
-        for n in [0, 1, 15, 16, 17, 32, 67] {
-            let expected = col[..n].iter().zip(&values).fold(F::ZERO, |sum, (&k, &v)| {
-                sum.add(v.scale(signed60(k.into())))
-            });
-            assert_eq!(rom_col_dot(&col[..n], &values[..n]), expected);
-        }
-    }
-
     #[test]
     fn cycle_and_time_weights_match_enumeration() {
         let mut tr = Transcript::new(&[0; 32], &[3; 32]);

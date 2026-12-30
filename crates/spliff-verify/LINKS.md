@@ -183,7 +183,10 @@ and virtual-read lists. Tag 2 appends a nonempty vector of `WireLink`
 bindings. A port specifies the table, physical row and first bit. Copies
 and constants are checked in little-endian limbs of at most 32 bits.
 Each limb gets a fresh coefficient after the virtual evaluations have
-entered the transcript. For tall tables, a shared wire range uses one
+entered the transcript. At 1,024 or more fixed limbs the verifier draws
+them in key order from one domain-separated BLAKE3 XOF. Interleaved
+read and product bindings retain their own challenge labels.
+For tall tables, a shared wire range uses one
 public polynomial of weighted row selectors. Short tables use one
 linear form per row.
 
@@ -220,7 +223,11 @@ MLE in O(256 × (n1 + n2)) with n1 × n2 = 256 times the padded height.
 This is O(√M) for the projection polynomial. Reading Z, checking the
 Gram and B4 equations and evaluating the folded response still cost
 linear work in M. Public ROM evaluation scans each public ROM column.
-The cycle and comparison weights take logarithmic verifier work.
+The verifier splits the address into low and high parts. A 16-bit ROM
+uses two 256-element equality tables. Each block accumulates up to 256
+products of canonical residues in a u128 per limb, then multiplies its
+E4 result by the high address weight. The cycle and comparison weights
+take logarithmic verifier work.
 For fixed descriptor widths the prover uses linear storage and sparse
 Twist costs O(N log A) for N accesses and address space size A.
 The explicit prover materializes W and runs on the CPU.
