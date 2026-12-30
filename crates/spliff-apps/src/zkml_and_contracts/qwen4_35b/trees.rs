@@ -174,11 +174,13 @@ impl Trees {
         let id = w.output_table(t, count, Some(roots), 1, move |i, r| {
             r.pointer(i as u64, bits)
         });
-        w.srel.hotwire = Some(HotwireLinkSpec {
+        let mut hw = HotwireLinkSpec {
             regions: vec![(id, ptr, vec![], vec![])],
             bindings: self.links,
             virtual_reads: vec![],
-        });
+        };
+        hw.coalesce_bindings();
+        w.srel.hotwire = Some(hw);
     }
 }
 

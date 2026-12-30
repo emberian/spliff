@@ -26,28 +26,31 @@ impl LedgerHash<'_> {
     fn digest(&self, end: usize, byte: usize) -> Port {
         sha::sha_byte(self.t, end, 2, byte)
     }
+    // A SHA word has its bytes in reverse order on the wires. Take the
+    // longest run that does not cross a word on either side, then copy
+    // from the lowest wire of that run. Neither side crosses a row.
+    fn copy_digest(&self, end: usize, start: usize, byte: usize, len: usize) {
+        let mut i = 0;
+        while i < len {
+            let n = (len - i).min(4 - i % 4).min(4 - (byte + i) % 4);
+            i += n;
+            self.c.copy(
+                self.digest(end, i - 1),
+                self.input(start, byte + i - 1),
+                8 * n,
+            );
+        }
+    }
     fn pin(&self, start: usize, mut byte: usize, mut src: &[u8]) {
-        // SHA words are stored least significant bit first. Batch aligned
-        // pairs of words into a single Pin where possible.
         while !src.is_empty() {
-            if byte % 4 == 0 && src.len() >= 4 {
-                let n = if byte % 64 != 60 && src.len() >= 8 {
-                    8
-                } else {
-                    4
-                };
-                let mut b = [0; 8];
-                for j in 0..n {
-                    b[j ^ 3] = src[j];
-                }
-                self.c.pin(self.input(start, byte + 3), &b[..n]);
-                byte += n;
-                src = &src[n..];
-            } else {
-                self.c.pin(self.input(start, byte), &src[..1]);
-                byte += 1;
-                src = &src[1..];
+            let n = src.len().min(4 - byte % 4);
+            let mut word = [0; 4];
+            for (dst, &x) in word.iter_mut().zip(src[..n].iter().rev()) {
+                *dst = x;
             }
+            self.c.pin(self.input(start, byte + n - 1), &word[..n]);
+            byte += n;
+            src = &src[n..];
         }
     }
     fn chain(&self, start: usize, n: usize) {
@@ -73,13 +76,7 @@ impl LedgerHash<'_> {
         self.pin(row, 0, NODE);
         for (i, child) in [left, right].into_iter().enumerate() {
             if let Some(end) = child {
-                for j in 0..20 {
-                    self.c.copy(
-                        self.digest(end, j),
-                        self.input(row, NODE.len() + 20 * i + j),
-                        8,
-                    );
-                }
+                self.copy_digest(end, row, NODE.len() + 20 * i, 20);
             }
         }
     }
@@ -106,13 +103,12 @@ impl LedgerHash<'_> {
                     .concat(),
                 );
                 if k != 0 {
-                    for d in 0..32 {
-                        self.c.copy(
-                            self.digest(leaders[k - 1].sha_rows[0], d),
-                            self.input(start, LEAF.len() + 1051 - 64 + d),
-                            8,
-                        );
-                    }
+                    self.copy_digest(
+                        leaders[k - 1].sha_rows[0],
+                        start,
+                        LEAF.len() + 1051 - 64,
+                        32,
+                    );
                 }
                 for level in 0..DEPTH {
                     let row = start + LEAF_BLOCKS + 2 * level;

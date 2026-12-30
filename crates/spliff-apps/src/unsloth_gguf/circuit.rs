@@ -160,11 +160,13 @@ fn build(
             projections(&mut w, &mut links, kind, matrices, live);
         }
     }
-    w.srel.hotwire = Some(HotwireLinkSpec {
+    let mut hw = HotwireLinkSpec {
         regions: vec![(0, ptr, vec![], vec![])],
         bindings: links,
         virtual_reads: vec![],
-    });
+    };
+    hw.coalesce_bindings();
+    w.srel.hotwire = Some(hw);
     Ok(w)
 }
 
@@ -174,18 +176,17 @@ fn build(
 struct Equation(Vec<(u32, i8, u8)>);
 impl Equation {
     fn word(&mut self, first: u32, bits: u32, sign: i8, shift: u8) {
+        assert!(bits + u32::from(shift) <= SparseRow::MAX_SHIFT + 1);
         for b in 0..bits {
-            let k = shift + b as u8;
-            self.0
-                .push((first + b, sign << (k.saturating_sub(34)), k.min(34)));
+            self.0.push((first + b, sign, shift + b as u8));
         }
     }
     fn constant(&mut self, v: i64) {
         let mut m = v.unsigned_abs();
         while m != 0 {
-            let k = m.trailing_zeros() as u8;
-            self.0
-                .push((1, (v.signum() as i8) << (k.saturating_sub(34)), k.min(34)));
+            let k = m.trailing_zeros();
+            assert!(k <= SparseRow::MAX_SHIFT);
+            self.0.push((1, v.signum() as i8, k as u8));
             m &= m - 1;
         }
     }
@@ -448,6 +449,28 @@ mod tests {
         (0..len)
             .map(|i| u64::from(row[start as usize + i as usize]) << i)
             .sum()
+    }
+
+    #[test]
+    fn signed_coefficients_at_max_shift() {
+        let mut eq = Equation::default();
+        eq.word(2, 5, -1, 41);
+        eq.constant((1 << 45) + (1 << 41));
+        eq.constant(-(1 << 44));
+        let row = SparseRow::weighted(eq.0);
+        assert_eq!(
+            row.coefficients().collect::<Vec<_>>(),
+            vec![
+                (2, -(1i64 << 41)),
+                (3, -(1 << 42)),
+                (4, -(1 << 43)),
+                (5, -(1 << 44)),
+                (6, -(1 << 45)),
+                (1, 1 << 41),
+                (1, 1 << 45),
+                (1, -(1 << 44)),
+            ]
+        );
     }
 
     #[test]

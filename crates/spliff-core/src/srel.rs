@@ -667,6 +667,59 @@ pub struct HotwireLinkSpec {
     pub bindings: Vec<WireLink>,
 }
 
+impl HotwireLinkSpec {
+    /// Pack consecutive, equally oriented bit runs without reordering bindings.
+    /// Run this when building the relation, before hashing it. Decoding an
+    /// existing key must preserve its original descriptor boundaries.
+    pub fn coalesce_bindings(&mut self) {
+        use WireLink::{Copy, Pin};
+        fn follows(a: Port, n: u32, b: Port) -> bool {
+            a.0 == b.0 && a.1 == b.1 && a.2.checked_add(n) == Some(b.2)
+        }
+        fn valid_pin(n: u8, v: u64) -> bool {
+            n == 64 || ((1..64).contains(&n) && v >> n == 0)
+        }
+
+        let mut len = 0;
+        for i in 0..self.bindings.len() {
+            let mut next = self.bindings[i];
+            match (self.bindings[..len].last_mut(), next) {
+                (Some(Copy(a, b, n)), Copy(c, d, m))
+                    if *n > 0 && *n < u16::MAX && m > 0
+                        && follows(*a, (*n).into(), c) && follows(*b, (*n).into(), d)
+                        && c.2.checked_add(m.into()).is_some()
+                        && d.2.checked_add(m.into()).is_some() =>
+                {
+                    let take = m.min(u16::MAX - *n);
+                    *n += take;
+                    if take == m {
+                        continue;
+                    }
+                    let advance = |Port(t, r, w)| Port(t, r, w + u32::from(take));
+                    next = Copy(advance(c), advance(d), m - take);
+                }
+                (Some(Pin(a, n, v)), Pin(b, m, x))
+                    if *n < 64 && valid_pin(*n, *v) && valid_pin(m, x)
+                        && follows(*a, (*n).into(), b)
+                        && b.2.checked_add(m.into()).is_some() =>
+                {
+                    let take = m.min(64 - *n);
+                    *v |= x << *n;
+                    *n += take;
+                    if take == m {
+                        continue;
+                    }
+                    next = Pin(Port(b.0, b.1, b.2 + u32::from(take)), m - take, x >> take);
+                }
+                _ => {}
+            }
+            self.bindings[len] = next;
+            len += 1;
+        }
+        self.bindings.truncate(len);
+    }
+}
+
 /// Canonical `.srel` relation bundle (single-table hashes to 19-table zkEVMs).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SrelBundle {
@@ -1498,6 +1551,48 @@ impl<'a> Reader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coalesce_bindings_preserves_runs_and_barriers() {
+        use WireLink::{Copy, Pin};
+        let a = |w| Port(0, 7, w);
+        let b = |w| Port(1, 3, w);
+        let mut hw = HotwireLinkSpec {
+            regions: Vec::new(),
+            virtual_reads: Vec::new(),
+            bindings: alloc::vec![
+                Copy(a(0), b(2), 8),
+                Copy(a(8), b(10), 65528),
+                Copy(a(65536), b(65538), 7),
+                Copy(a(65543), b(0), 8),
+                Pin(a(0), 1, 1),
+                Pin(a(1), 63, 1),
+                Pin(a(64), 8, 0xab),
+                Pin(a(72), 64, 0x1234_5678_9abc_def0),
+                Pin(a(136), 8, 0x34),
+                Pin(Port(0, 8, 144), 1, 0),
+                Pin(Port(1, 8, 145), 1, 1),
+                Pin(Port(1, 8, 146), 1, 2), // malformed high bit
+                Copy(a(1), b(1), 0),
+                Copy(a(1), b(1), 1),
+                WireLink::Memory(0, 0, 1),
+                Copy(a(2), b(2), 1),
+            ],
+        };
+        let mut expected = alloc::vec![
+            Copy(a(0), b(2), u16::MAX),
+            Copy(a(65535), b(65537), 8),
+            Copy(a(65543), b(0), 8),
+            Pin(a(0), 64, 3),
+            Pin(a(64), 64, 0x3456_789a_bcde_f0ab),
+            Pin(a(128), 16, 0x3412),
+        ];
+        expected.extend_from_slice(&hw.bindings[9..]);
+        for _ in 0..2 {
+            hw.coalesce_bindings();
+            assert_eq!(hw.bindings, expected);
+        }
+    }
 
     #[test]
     fn row_tags_preserve_wire_bytes_in_both_decoders() {

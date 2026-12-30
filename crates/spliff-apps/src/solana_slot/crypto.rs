@@ -126,6 +126,7 @@ impl Circuit {
         }
         let hw = w.srel.hotwire.as_mut().ok_or("missing execution trace")?;
         hw.bindings.extend(self.edges.into_inner());
+        hw.coalesce_bindings();
         Ok(())
     }
 }
@@ -195,10 +196,18 @@ pub(super) fn signatures(
     let ed = ed::prove(&c, claim.slot, leaders)?;
     for (i, leader) in leaders.iter().enumerate() {
         let root = Port(ed, i as u32, 514);
-        for &end in &leader.sha_rows {
-            for j in 0..32 {
-                c.copy(at(root, j * 8), sha::sha_byte(sha_table, end, 2, j), 8);
-            }
+        // Only the public Ed25519 root needs byte swapping. All 32
+        // digests in this FEC set have the same SHA word layout.
+        let first = leader.sha_rows[0];
+        for j in 0..32 {
+            c.copy(at(root, j * 8), sha::sha_byte(sha_table, first, 2, j), 8);
+        }
+        for &end in &leader.sha_rows[1..] {
+            c.copy(
+                Port(sha_table, first as u32, 2),
+                Port(sha_table, end as u32, 2),
+                256,
+            );
         }
     }
     let vote = bls::prove(&c, cert, &msg, voters, quorum, &xmd, sha_table)?;

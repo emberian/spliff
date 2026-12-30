@@ -467,11 +467,13 @@ fn assemble(public: &[u8], mut params: Vec<Parameters>, records: Vec<Record>) ->
             }
         }
     }
-    w.srel.hotwire = Some(HotwireLinkSpec {
+    let mut hw = HotwireLinkSpec {
         regions: vec![(challenge, clock, vec![], vec![])],
         bindings: links,
         virtual_reads: vec![],
-    });
+    };
+    hw.coalesce_bindings();
+    w.srel.hotwire = Some(hw);
     Ok(w)
 }
 
