@@ -579,16 +579,8 @@ impl<'a> PackedWitness<'a> {
                                     .ok_or(ProveError::InvalidRow)?;
                                 continue;
                             }
-                            for r in 0..len {
-                                let mut lhs = 0i64;
-                                for (ix, coeff) in g.coefficients() {
-                                    if (wp[ix as usize] >> r) & 1 != 0 {
-                                        lhs += coeff;
-                                    }
-                                }
-                                if lhs != 0 {
-                                    return Err(ProveError::InvalidRow);
-                                }
+                            if !crate::binary::linear_zero(g, &wp) {
+                                return Err(ProveError::InvalidRow);
                             }
                         }
 
@@ -1789,7 +1781,15 @@ pub(crate) fn prove_with_width(
             tables,
             link_map: Some(maps),
         }
-    } else if let Some(eng) = engine.filter(|e| !e.name().starts_with("cpu")) {
+    } else if let Some(eng) = engine.filter(|e| {
+        // Native CPU engines use names such as spliff-cpu-avx2. Keep
+        // their trace in 64-row planes through the matrix checks.
+        let name = e.name();
+        !name
+            .strip_prefix("spliff-")
+            .unwrap_or(name)
+            .starts_with("cpu")
+    }) {
         PackedWitness::build_with_engine(eng, s, &l, &fl, streams, statement, privacy)
             .or_else(|err| match err {
                 ProveError::Unsupported => PackedWitness::build(s, &l, &fl, streams, statement),

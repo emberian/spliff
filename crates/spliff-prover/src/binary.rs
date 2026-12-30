@@ -194,6 +194,28 @@ fn signed_bits(terms: impl Iterator<Item = (u32, i64)> + Clone, planes: &[u64]) 
     sum[1..bits].iter().all(|&v| v == 0).then_some(sum[0])
 }
 
+/// Test the complete signed equation in all 64 rows, including the
+/// zero-filled lanes of the last word. A Boolean one also fails.
+pub(crate) fn linear_zero(g: &SparseRow, planes: &[u64]) -> bool {
+    debug_assert!(g.is_linear());
+    signed_bits(g.coefficients(), planes) == Some(0)
+}
+
+#[test]
+fn weighted_zero_checks_each_lane() {
+    let x = 0xaaaa_aaaa_aaaa_aaaa;
+    let y = 0xcccc_cccc_cccc_cccc;
+    let row = SparseRow::weighted([(0, 1, 39), (1, 1, 39), (2, -1, 39), (3, -2, 39)]);
+    let mut planes = [x, y, x ^ y, x & y];
+    assert!(linear_zero(&row, &planes));
+    for lane in 0..64 {
+        planes[3] ^= 1 << lane;
+        assert!(!linear_zero(&row, &planes));
+        planes[3] ^= 1 << lane;
+        assert!(!linear_zero(&SparseRow::linear(vec![(0, 1)]), &[1 << lane]));
+    }
+}
+
 /// Check the exact signed forms before emitting any plane to Gram.
 pub(crate) fn virtual_bits(g: &SparseRow, planes: &[u64], mut emit: impl FnMut(u64)) -> Option<()> {
     if let Some(product) = g.bilinear() {
