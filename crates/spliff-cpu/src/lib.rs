@@ -160,6 +160,15 @@ impl Default for CpuEngine {
 }
 
 impl FusedTableEngine for CpuEngine {
+    fn packed_b4(
+        &self,
+        layout: &spliff_prover::stage1::FoldedLayout,
+        words: &[u64],
+        _: PrivacyMode,
+    ) -> Result<Vec<u32>, spliff_prover::ProveError> {
+        global::packed(self, layout, words)
+    }
+
     fn name(&self) -> &'static str {
         self.isa.name()
     }

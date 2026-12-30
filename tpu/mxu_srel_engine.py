@@ -340,6 +340,8 @@ def _library(path):
         "schedule": (size, [ptr, size, ptr, size]),
         "global": (size, [ptr, c.c_uint32, ptr, size, ptr, size]),
         "begin": (ptr, [ptr, size, ptr, size, size]),
+        "b4_key": (size, [ptr, ptr, size]),
+        "b4_finish": (size, [ptr, ptr, size, ptr, size, ptr, size]),
         "params": (size, [ptr, ptr, size]),
         "absorb": (c.c_bool, [ptr, size, ptr, size, ptr, size]),
         "matches_cpu": (c.c_bool, [ptr, ptr, size, ptr, size]),
@@ -397,6 +399,43 @@ class Engine:
     def fold(self, statement, inputs, *, check_cpu=False):
         """Return Stage 1 Z and B4 residues. This result is not a receipt."""
         return self._run(statement, inputs, check_cpu=check_cpu, finish=False)
+
+    def prove_b4(self, statement, inputs):
+        """Render rows and commit B4 columns on device for a standalone receipt."""
+        if inputs.ndim != 2 or inputs.shape[0] != self.inputs or not np.isin(inputs, (0, 1)).all():
+            raise ValueError("invalid bit planes")
+        rows = inputs.shape[1]
+        job = self.lib.begin(self.srel, len(self.srel), statement, len(statement), rows)
+        if not job:
+            raise ValueError("Rust rejected job")
+        try:
+            params = _get_words(self.lib.b4_key, job)
+            k, pack, groups = map(int, params[:3])
+            key = prepare_key(params[3:].reshape(-1, B4_RANK, 256, 2))
+            stride = (self.wires + 255) // 256 * 256
+            height = pack * k
+            packed = np.empty((rows, stride // 32), dtype="<u4")
+            images = np.empty((groups, k, B4_RANK, 2, 256), dtype="<u4")
+            for g in range(groups):
+                first = g * height
+                live = min(rows - first, height)
+                slab = inputs[:, first:first + live].astype(np.uint8, copy=False)
+                planes = np.packbits(np.pad(slab, ((0, 0), (0, -live % 32))),
+                                     axis=1, bitorder="little").view("<u4")
+                raw = unpack(self.render(jnp.asarray(planes)), live).T
+                padded = jnp.pad(raw, ((0, height - live), (0, stride - self.wires)))
+                packed[first:first + live] = np.asarray(
+                    jnp.packbits(padded[:live], axis=1, bitorder="little")).view("<u4")
+                columns = padded.reshape(pack, k, stride).transpose(0, 2, 1).reshape(-1, k)
+                images[g] = np.asarray(_images(columns, key).transpose(0, 1, 3, 2))
+            out = np.empty(1 << 20, np.uint8)
+            n = self.lib.b4_finish(job, packed.ctypes.data, packed.size, images.ctypes.data,
+                                   images.size, out.ctypes.data, out.size)
+            if not 0 < n <= out.size or not self.verify(statement, out[:n].tobytes()):
+                raise RuntimeError("B4 standalone receipt failed")
+            return out[:n].tobytes()
+        finally:
+            self.lib.free(job)
 
     def global_fold(self, statement, inputs, *, check_cpu=False):
         """Return single-table shared-column C, G, Y, alpha and integer Z.

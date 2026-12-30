@@ -135,9 +135,9 @@ theorem virtual_byte_carry_add64_iff (a b s : Nat → Int)
     exact telescope 8 a b s c h
   · exact carryExists 8 a b s ha hb hs out
 
-private theorem dotBound {n : Nat} (A Z : Fin n → Int)
-    (hA : ∀ i, (A i).natAbs ≤ 2130706432) (hZ : ∀ i, (Z i).natAbs ≤ 2048) :
-    (finSum fun i => A i * Z i).natAbs ≤ n * (2130706432 * 2048) := by
+private theorem dotBound {n a z : Nat} (A Z : Fin n → Int)
+    (ha : ∀ i, (A i).natAbs ≤ a) (hz : ∀ i, (Z i).natAbs ≤ z) :
+    (finSum fun i => A i * Z i).natAbs ≤ n * (a*z) := by
   induction n with
   | zero => simp [finSum]
   | succ n ih =>
@@ -145,9 +145,14 @@ private theorem dotBound {n : Nat} (A Z : Fin n → Int)
     apply Nat.le_trans (Int.natAbs_add_le ..)
     apply Nat.add_le_add
     · exact ih (fun i => A i.castSucc) (fun i => Z i.castSucc)
-        (fun i => hA _) (fun i => hZ _)
+        (fun i => ha _) (fun i => hz _)
     · rw [Int.natAbs_mul]
-      exact Nat.mul_le_mul (hA _) (hZ _)
+      exact Nat.mul_le_mul (ha _) (hz _)
+
+private theorem liftSmall (a b : Int) (small : (a-b).natAbs < P60 / 2)
+    (congr : a % (P60:Int) = b % (P60:Int)) : a = b := by
+  have dv := Int.dvd_of_emod_eq_zero (Int.emod_eq_emod_iff_emod_sub_eq_zero.mp congr)
+  exact Int.sub_eq_zero.mp (Int.eq_zero_of_dvd_of_natAbs_lt_natAbs dv (by unfold P60 at *; omega))
 
 /-- Residue equality is expressed using Lean's Euclidean remainder. -/
 theorem b4_to_pm60_nowrap_sound {M : Nat} (A Z : Fin M → Int) (C Q p : Int)
@@ -159,7 +164,7 @@ theorem b4_to_pm60_nowrap_sound {M : Nat} (A Z : Fin M → Int) (C Q p : Int)
     ((d - C) % (P60:Int) = (p * Q) % (P60:Int) →
       d - C = p * Q ∧ d % p = C % p) := by
   intro d
-  have bound := dotBound A Z (fun i => by have := ha i; omega) hz
+  have bound := dotBound (a := 2130706432) A Z (fun i => by have := ha i; omega) hz
   have mul : (p * Q).natAbs ≤ 2130706433 * 2^27 := by
     rw [Int.natAbs_mul]
     exact Nat.mul_le_mul (by omega) hq
@@ -169,10 +174,52 @@ theorem b4_to_pm60_nowrap_sound {M : Nat} (A Z : Fin M → Int) (C Q p : Int)
     unfold d P60 at *
     omega
   refine ⟨small, fun congr => ?_⟩
-  have dv := Int.dvd_of_emod_eq_zero (Int.emod_eq_emod_iff_emod_sub_eq_zero.mp congr)
-  have e := Int.eq_zero_of_dvd_of_natAbs_lt_natAbs dv (by unfold P60 at *; omega)
-  exact ⟨by omega, Int.emod_eq_emod_iff_emod_sub_eq_zero.mpr
+  have e := liftSmall _ _ small congr
+  exact ⟨e, Int.emod_eq_emod_iff_emod_sub_eq_zero.mpr
     (by rw [show d-C = p*Q by omega, Int.mul_emod_right])⟩
+
+/-- Standalone coefficient check with a split key. Both key digits carry
+    the negacyclic sign. The image is an unreduced inner product against
+    Alpha. Its digits have radix 2048, the carry radix 4096 and the upper
+    quotient radix 512. Each digit is bounded in magnitude by 16384.
+    The two residuals lift separately, even when their weighted sum
+    would be too large for the single-residue lemma. -/
+theorem b4_split_to_pm60_nowrap_sound {M K : Nat}
+    (L H Z : Fin M → Int) (C α : Fin K → Int) (q₀ q₁ t p : Int)
+    (hp : p = 2013265921 ∨ p = 2130706433) (hm : M ≤ 1048576) (hk : K ≤ 1024)
+    (hl : ∀ i, (L i).natAbs ≤ 32767) (hh : ∀ i, (H i).natAbs ≤ 65024)
+    (hz : ∀ i, (Z i).natAbs ≤ 16384)
+    (hc : ∀ i, (C i).natAbs ≤ 16384*(1+2048+2048^2)) (ha : ∀ i, (α i).natAbs ≤ 127)
+    (h₀ : q₀.natAbs ≤ 16384) (h₁ : q₁.natAbs ≤ 16384*(1+512))
+    (ht : t.natAbs ≤ 16384*(1+4096+4096^2)) :
+    let l := finSum fun i => L i * Z i
+    let h := finSum fun i => H i * Z i
+    let c := finSum fun i => C i * α i
+    let a := l - c - q₀
+    let b := h + t - (p / 32768) * q₀
+    (a - 32768*t).natAbs < P60 / 2 ∧ (b - p*q₁).natAbs < P60 / 2 ∧
+    (a % (P60:Int) = (32768*t) % (P60:Int) →
+     b % (P60:Int) = (p*q₁) % (P60:Int) →
+     l + 32768*h - c = p * (q₀ + 32768*q₁) ∧
+     (l + 32768*h) % p = c % p) := by
+  intro l h c a b
+  have dl := dotBound L Z hl hz
+  have dh := dotBound H Z hh hz
+  have dc := dotBound C α hc ha
+  have low : (a - 32768*t).natAbs < P60 / 2 := by
+    unfold a l c P60
+    omega
+  have high : (b - p*q₁).natAbs < P60 / 2 := by
+    unfold b h P60
+    rcases hp with rfl | rfl <;> omega
+  refine ⟨low, high, fun x y => ?_⟩
+  have le := liftSmall _ _ low x
+  have he := liftSmall _ _ high y
+  have eq : l + 32768*h - c = p * (q₀ + 32768*q₁) := by
+    unfold a at le
+    unfold b at he
+    rcases hp with rfl | rfl <;> omega
+  exact ⟨eq, Int.emod_eq_emod_iff_emod_sub_eq_zero.mpr (by rw [eq, Int.mul_emod_right])⟩
 
 /-! ## v0.3 split, shared block and terminal -/
 
@@ -320,7 +367,7 @@ theorem shared_b4_cross_table_prefold_sound {L M : Nat} (hm : M ≤ 65536)
   have exactQ := Int.mul_ediv_cancel' dv
   have physical (m) : (z m).natAbs ≤ 2048 := Nat.le_trans (short m) (by decide)
   have bound : (d j).natAbs < 2^58 := by
-    have hd := dotBound (A j) z (fun m => by have := ha j m; have := hp j; omega) physical
+    have hd := dotBound (a := 2130706432) (A j) z (fun m => by have := ha j m; have := hp j; omega) physical
     unfold d
     omega
   have diff : (d j - c j).natAbs < P60 / 2 := by

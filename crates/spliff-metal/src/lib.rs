@@ -58,6 +58,10 @@ impl Default for MetalAmxEngine {
 }
 
 impl FusedTableEngine for MetalAmxEngine {
+    fn accelerated_b4(&self) -> bool {
+        cfg!(target_os = "macos")
+    }
+
     fn name(&self) -> &'static str {
         #[cfg(target_os = "macos")]
         {

@@ -48,3 +48,9 @@ matrix rows. Its size limits are independent of the panel engine.
 `fold` returns Stage 1 data only. `prove` raises if the shared prover
 cannot produce a verified SPLF60 receipt. The shared prover samples
 fresh randomness, so repeated receipts for the same state can differ.
+
+`Engine.prove_b4(statement, planes)` uses the device trace and binary NTT
+for the standalone B4 receipt. The host receives packed rows and the
+individual column images, then computes the projection, Gram, signed fold,
+quotient and PCS. Verification needs only the SREL, statement and receipt.
+Use the matching rebuilt library for the B4 key and finish entry points.

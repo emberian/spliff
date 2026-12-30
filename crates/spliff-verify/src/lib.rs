@@ -1,9 +1,10 @@
 #![no_std]
 //! SPLF60 v2 direct and standalone folded matrix openings. An ordinary
-//! [`VerifierKey`] handles column tags 1 through 4. Legacy replay openings
+//! [`VerifierKey`] handles column tags 1 through 6. Legacy replay openings
 //! require an independent [`cascade::FoldBinding`]. These protocols are experimental.
 extern crate alloc;
 
+pub mod b4_folded;
 pub mod cascade;
 pub mod folded;
 pub mod hop;
@@ -35,6 +36,7 @@ pub struct VerifierKey {
     #[cfg(not(feature = "std"))]
     pcs_key_cell: LazyKey<pcs::PcsKey>,
     legacy_pcs: LazyKey<pcs::PcsKey>,
+    b4_coefficients: LazyKey<alloc::vec::Vec<spliff_core::B4Ring>>,
     binding: Option<cascade::FoldBinding>,
 }
 
@@ -58,6 +60,7 @@ impl VerifierKey {
             #[cfg(not(feature = "std"))]
             pcs_key_cell: LazyKey::new(),
             legacy_pcs: LazyKey::new(),
+            b4_coefficients: LazyKey::new(),
             binding: None,
         }
     }
@@ -175,6 +178,9 @@ impl VerifierKey {
             || p.continuation.is_some()
         {
             return None;
+        }
+        if matches!(p.columns, 5 | 6) {
+            return b4_folded::verify(self, statement, &p, summary);
         }
         if p.columns == 3 || p.columns == 4 {
             return if WITH_LINKS {

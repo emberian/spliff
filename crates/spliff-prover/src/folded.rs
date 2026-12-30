@@ -11,6 +11,7 @@
 //! - Recursive `PM60` PCS folding (`pcs::prove_layers`) -> 3-tie-ring Whiteout/SHUTTLE/StatLhlZk terminal!
 
 use crate::{
+    b4_folded,
     links::twist::{Sparse as SparseTwist, Twist},
     pcs::{decomp_u60, eval_rings_e4, prove_layers_from, E4Sink, PcsTree},
     terminal, FusedTableEngine, ProveError, TableInputStream,
@@ -768,6 +769,25 @@ impl<'a> PackedWitness<'a> {
 
     /// Global positive-cone `u64`-popcount Gram `G = V^T V` (lower triangle `K*(K+1)/2` `u32`s)!
     fn compute_gram(&self) -> Option<Vec<u32>> {
+        self.gram_range(0, usize::MAX)
+    }
+
+    // Cone rows in disjoint panels have additive Gram matrices. The
+    // wide B4 fold only needs one small band resident beside the trace.
+    fn gram_bands(&self) -> Option<Vec<u32>> {
+        let panels = self.fl.p_cnt[0];
+        let band = (32 * 1024 * 1024 * 8 / (self.fl.k * self.fl.v_cnt[0])).max(1);
+        let mut sums = self.gram_range(0, band)?;
+        for p in (band..panels).step_by(band) {
+            let values = self.gram_range(p, p + band)?;
+            for (sum, v) in sums.iter_mut().zip(values) {
+                *sum += v;
+            }
+        }
+        Some(sums)
+    }
+
+    fn gram_range(&self, start: usize, end: usize) -> Option<Vec<u32>> {
         use crate::binary::{gram, transpose, virtual_bits, GramColumn};
         let k = self.fl.k;
         let count = self
@@ -775,7 +795,7 @@ impl<'a> PackedWitness<'a> {
             .v_cnt
             .iter()
             .zip(&self.fl.p_cnt)
-            .map(|(v, p)| v * p)
+            .map(|(v, &p)| v * (p.min(end) - p.min(start)))
             .sum();
         let mut cols: Vec<_> = (0..k).map(|_| GramColumn::new(count)).collect();
         for (t, spec) in self.s.tables.iter().enumerate() {
@@ -793,7 +813,7 @@ impl<'a> PackedWitness<'a> {
                 .try_for_each(|(group, dst)| {
                     let mut planes = vec![0; plane_len];
                     let mut forms = Vec::with_capacity(extra);
-                    for p in 0..self.fl.p_cnt[t] {
+                    for p in start..self.fl.p_cnt[t].min(end) {
                         for (lane, bits) in dst.iter_mut().enumerate() {
                             let words = self.row_words(t, p, group * lanes + lane);
                             bits.physical(words, nw, part)?;
@@ -1789,7 +1809,7 @@ fn z_dot(v: &Row, weights: &[E4; TAU]) -> E4 {
     E4(limbs.map(signed60))
 }
 
-enum RingOp {
+pub(crate) enum RingOp {
     /// Constant `b_coeff` on every ring in `seg` weighted by a vector of `(ring_idx, weight)`.
     Sparse {
         entries: Vec<(usize, E4)>,
@@ -1853,7 +1873,7 @@ pub fn prove_folded_standalone_with_engine(
     privacy: PrivacyMode,
     profile: TerminalProfile,
 ) -> Result<Vec<u8>, ProveError> {
-    prove_with_width(engine, vk, statement, streams, privacy, profile, false)
+    prove_with_width(engine, vk, statement, streams, privacy, profile, false, false)
 }
 
 /// CPU-only K=1024 experiment. Keep the same opening digit limits and
@@ -1872,10 +1892,11 @@ pub fn prove_folded_1024(
         PrivacyMode::ZkConstantTime,
         profile,
         true,
+        false,
     )
 }
 
-fn prove_with_width(
+pub(crate) fn prove_with_width(
     engine: Option<&dyn FusedTableEngine>,
     vk: &VerifierKey,
     statement: &[u8],
@@ -1883,6 +1904,7 @@ fn prove_with_width(
     privacy: PrivacyMode,
     profile: TerminalProfile,
     wide: bool,
+    use_b4: bool,
 ) -> Result<Vec<u8>, ProveError> {
     let s = &vk.srel;
     if streams.len() != s.tables.len() || streams.is_empty() {
@@ -1892,9 +1914,24 @@ fn prove_with_width(
         .iter()
         .map(|st| usize::try_from(st.total_rows()).map_err(|_| ProveError::Layout))
         .collect::<Result<_, _>>()?;
-    let l =
-        Layout::for_folded(s, active_rows.clone(), statement, wide).ok_or(ProveError::Layout)?;
-    let fl = FoldedLayout::new(s, &l).ok_or(ProveError::Layout)?;
+    let (l, b4) = if use_b4 {
+        let (l, shape) = spliff_verify::b4_folded::layout(s, active_rows[0], statement)
+            .ok_or(ProveError::Layout)?;
+        (l, Some(shape))
+    } else {
+        (
+            Layout::for_folded(s, active_rows.clone(), statement, wide)
+                .ok_or(ProveError::Layout)?,
+            None,
+        )
+    };
+    let fl = if use_b4 {
+        FoldedLayout::for_schedule(s, &l, true, b4.as_ref())
+    } else {
+        FoldedLayout::new(s, &l)
+    }
+    .ok_or(ProveError::Layout)?;
+    let z_digits = if use_b4 { 1 } else { 2 };
 
     let timing = std::env::var_os("SPLIFF_FOLDED_TIMINGS").is_some();
     let start = std::time::Instant::now();
@@ -1910,7 +1947,7 @@ fn prove_with_width(
             last = now;
         }
     };
-    let mut resident = match engine {
+    let mut resident = match engine.filter(|_| !use_b4) {
         Some(eng) => match eng.resident_fold(s, &fl, streams, statement, privacy) {
             Ok(state) => Some(state),
             Err(ProveError::Unsupported) => None,
@@ -1947,7 +1984,11 @@ fn prove_with_width(
         }
     } else if let Some(eng) = engine.filter(|e| !e.name().starts_with("cpu")) {
         PackedWitness::build_with_engine(eng, s, &l, &fl, streams, statement, privacy)
-            .or_else(|_| PackedWitness::build(s, &l, &fl, streams, statement))?
+            .or_else(|err| match err {
+                ProveError::Unsupported => PackedWitness::build(s, &l, &fl, streams, statement),
+                _ if use_b4 => Err(err),
+                _ => PackedWitness::build(s, &l, &fl, streams, statement),
+            })?
     } else {
         PackedWitness::build(s, &l, &fl, streams, statement)?
     };
@@ -1977,10 +2018,14 @@ fn prove_with_width(
 
     // Determine leaf column count ahead of time (deterministic from `fl.w0_total`!)
     let (short, leaf_rings, two) = fl.terminal_layout();
-    let columns = if two { 4u8 } else { 3u8 };
+    let columns = if use_b4 { 5 } else { 3 } + u8::from(two);
 
     let mut tr = Transcript::new(&spliff_core::transcript::BEGIN_DOMAIN, &vk.vk_digest);
-    let domain = spliff_verify::folded::folded_domain(wide);
+    let domain = if use_b4 {
+        spliff_verify::b4_folded::DOMAIN
+    } else {
+        spliff_verify::folded::folded_domain(wide)
+    };
     tr.absorb_bytes(domain, &[profile as u8, columns]);
     tr.absorb_bytes(b"statement", &statement_digest);
     tr.absorb_u64(tables.len() as u64);
@@ -1994,29 +2039,44 @@ fn prove_with_width(
 
     // 1. Stage-1 `X_C` committed under `U_C` BEFORE `J`!
     let pcs_key = vk.pcs_key();
-    let key: Vec<Ring60> = (0..S1_RANK * S1_BLOCK)
-        .into_par_iter()
-        .map(|i| {
-            let mut a = pcs_key.inner[i / S1_BLOCK * PCS_BLOCK + i % S1_BLOCK];
-            transform_ring60(&mut a, true);
-            a
-        })
-        .collect();
-    mark("key");
-    let images = match &mut resident {
-        Some(state) => state.images(&key)?,
-        None => pw.compute_images(&key),
+    let (images, columns_b4) = if let Some(shape) = &b4 {
+        let cm = b4_folded::Columns::compute(
+            engine.ok_or(ProveError::Unsupported)?,
+            privacy,
+            &fl,
+            shape,
+            &pw.tables[0],
+        )?;
+        (Vec::new(), Some(cm))
+    } else {
+        let key: Vec<Ring60> = (0..S1_RANK * S1_BLOCK)
+            .into_par_iter()
+            .map(|i| {
+                let mut a = pcs_key.inner[i / S1_BLOCK * PCS_BLOCK + i % S1_BLOCK];
+                transform_ring60(&mut a, true);
+                a
+            })
+            .collect();
+        mark("key");
+        let images = match &mut resident {
+            Some(state) => state.images(&key)?,
+            None => pw.compute_images(&key),
+        };
+        if images.len() != s.tables.len()
+            || images
+                .iter()
+                .enumerate()
+                .any(|(t, v)| v.len() != fl.sb_cnt[t] * S1_RANK * fl.c_panels(t) * fl.k)
+        {
+            return Err(ProveError::Layout);
+        }
+        (images, None)
     };
-    if images.len() != s.tables.len()
-        || images
-            .iter()
-            .enumerate()
-            .any(|(t, v)| v.len() != fl.sb_cnt[t] * S1_RANK * fl.c_panels(t) * fl.k)
-    {
-        return Err(ProveError::Layout);
-    }
     mark("images");
-    let get_c = |i| c_ring(&fl, &images, i);
+    let get_c = |i| match &columns_b4 {
+        Some(cm) => cm.ring(i),
+        None => c_ring(&fl, &images, i),
+    };
     let tree_c = PcsTree::commit_source(pcs_key, fl.c_total, &get_c, resident.as_deref_mut())?;
     extra_roots.extend_from_slice(&tree_c.root);
     tr.absorb_rings(b"folded/u-c", &tree_c.root);
@@ -2074,7 +2134,22 @@ fn prove_with_width(
     let (y_vals, g_vals) = match &mut resident {
         Some(state) => state.project(&j_mat)?,
         None => {
-            let (y, g) = rayon::join(|| pw.compute_y(&j_mat), || pw.compute_gram());
+            let (y, g) = rayon::join(
+                || {
+                    if use_b4 && j_mat.l3 >= 6 {
+                        b4_folded::project(&fl, &pw.tables[0], &j_mat)
+                    } else {
+                        pw.compute_y(&j_mat)
+                    }
+                },
+                || {
+                    if use_b4 {
+                        pw.gram_bands()
+                    } else {
+                        pw.compute_gram()
+                    }
+                },
+            );
             (
                 y.ok_or(ProveError::InvalidRow)?,
                 g.ok_or(ProveError::InvalidRow)?,
@@ -2114,7 +2189,7 @@ fn prove_with_width(
     let alpha = draw_alpha(&mut tr, fl.k);
     let z_tables = match &mut resident {
         Some(state) => state.fold(&alpha)?,
-        None if wide => pw.compute_z_wide(&alpha)?,
+        None if wide || use_b4 => pw.compute_z_wide(&alpha)?,
         None => pw.compute_z(&alpha),
     };
     mark("fold");
@@ -2128,9 +2203,26 @@ fn prove_with_width(
     {
         return Err(ProveError::InvalidRow);
     }
-    let get_z = |i| z_ring(&fl, &z_tables, i);
+    let responses = match (&b4, &columns_b4) {
+        (Some(shape), Some(cm)) => {
+            let response = b4_folded::Responses::new(shape, cm, &z_tables[0], &alpha)?;
+            mark("b4_quotients");
+            Some((shape, response))
+        }
+        _ => None,
+    };
+    let get_z = |i| match &responses {
+        Some((shape, values)) => values.ring(shape, &fl, &z_tables[0], i),
+        None => z_ring(&fl, &z_tables, i),
+    };
     let tree_z = PcsTree::commit_source(pcs_key, fl.z_total, &get_z, resident.as_deref_mut())?;
     drop(resident);
+    // Reuse the Z block images for W0. Only the B4 schedule still
+    // transports an independent Z root and its tree equations.
+    if use_b4 {
+        extra_roots.extend_from_slice(&tree_z.root);
+        tr.absorb_rings(b"folded/u-z", &tree_z.root);
+    }
 
     mark("commit_z");
     // W0 binds the two earlier trees and the Z input before the Gram challenges.
@@ -2173,6 +2265,14 @@ fn prove_with_width(
     tr.absorb_rings(b"folded/u-0", &tree_0.root);
 
     mark("commit_w0");
+    let lookup = match &b4 {
+        Some(shape) => {
+            let check = b4_folded::lookup(shape, &fl, &get_w0, &mut tr, &mut sink)?;
+            mark("b4_range");
+            Some(check)
+        }
+        None => None,
+    };
     // 6. Stage-2 `(V6)+(V7)` Gram sumcheck in `E4`!
     let lambda: [E4; TAU] = core::array::from_fn(|_| tr.draw_e4(b"folded/gram-lam"));
     let mu: [E4; TAU] = core::array::from_fn(|_| tr.draw_e4(b"folded/gram-mu"));
@@ -2420,6 +2520,12 @@ fn prove_with_width(
     };
     let c_tparams = draw_tree_params(&mut tr, &fl.w0_c_levels);
     let ygz_tparams = draw_tree_params(&mut tr, &fl.w0_ygz_levels);
+    let z_tparams = if use_b4 {
+        draw_tree_params(&mut tr, &fl.w0_z_levels)
+    } else {
+        Vec::new()
+    };
+    let weights = b4.as_ref().map(|_| spliff_verify::b4_folded::Weights::draw(&mut tr));
     let gamma_0 = tr.draw_e4(b"folded/w0-batch");
 
     // Precompute linear port weights & RHS per table.
@@ -2541,82 +2647,99 @@ fn prove_with_width(
     let sum_alpha_bc = alpha_bc.iter().fold(E4::ZERO, |a, &b| a.add(b));
     // The stage-1 and tree checks share the same coefficient challenge.
     let adj = crate::pcs::LayerAdjoint::new(&u_c_vec);
-    let base_s1 = adj.key_columns(pcs_key, S1_BLOCK, &eta_c);
-    for t in 0..s.tables.len() {
-        let eq_cp = eq_e4(&r_c_p[t]);
-        let eq_csb = eq_e4(&r_c_sb[t]);
-        let sp = eq_cp[..fl.c_panels(t)]
-            .iter()
-            .fold(E4::ZERO, |a, &b| a.add(b));
-        let ssb = eq_csb[..fl.sb_cnt[t]]
-            .iter()
-            .fold(E4::ZERO, |a, &b| a.add(b));
-        let off_c = sp
-            .mul(ssb)
-            .mul(sum_alpha_bc)
-            .mul(sum_eta_c)
-            .mul(sum_u_c)
-            .scale(DIGIT_OFFSET);
-        target_0 = target_0.add(g_pow.mul(off_c));
+    if let (Some(shape), Some(weights), Some(check)) = (&b4, &weights, &lookup) {
+        target_0 = target_0.add(g_pow.mul(check.target));
+        b4_folded::linear_ops(
+            &mut ops,
+            shape,
+            &fl,
+            check,
+            weights,
+            &eq_e4(&r_c_p[0]),
+            &alpha_bc,
+            &beta_c,
+            &u_c_vec,
+            g_pow,
+            gamma_0,
+        );
+        g_pow = g_pow.mul(gamma_0).mul(gamma_0);
+    } else {
+        let base_s1 = adj.key_columns(pcs_key, S1_BLOCK, &eta_c);
+        for t in 0..s.tables.len() {
+            let eq_cp = eq_e4(&r_c_p[t]);
+            let eq_csb = eq_e4(&r_c_sb[t]);
+            let sp = eq_cp[..fl.c_panels(t)]
+                .iter()
+                .fold(E4::ZERO, |a, &b| a.add(b));
+            let ssb = eq_csb[..fl.sb_cnt[t]]
+                .iter()
+                .fold(E4::ZERO, |a, &b| a.add(b));
+            let off_c = sp
+                .mul(ssb)
+                .mul(sum_alpha_bc)
+                .mul(sum_eta_c)
+                .mul(sum_u_c)
+                .scale(DIGIT_OFFSET);
+            target_0 = target_0.add(g_pow.mul(off_c));
 
-        // A panel in lane b uses A[:, b*wr..(b+1)*wr]. Wide
-        // tables always have a single lane and restart A at each block.
-        let plane_stride = fl.p_pad[t] * fl.w_pad_rings[t];
-        let pack = fl.c_pack[t];
-        for lane in 0..pack {
-            let key_off = lane * fl.w_rings[t];
-            for sb in 0..fl.sb_cnt[t] {
-                let start = sb * S1_BLOCK;
-                let cols = (fl.w_rings[t] - start).min(S1_BLOCK);
-                let mut blocks = Vec::new();
-                for j in 0..TAU {
-                    for d in 0..2 {
-                        let sd = g_pow.mul(beta_c[j]).scale(if d == 0 { 1 } else { Z_BASE });
-                        let pl_off = (2 * j + d) * plane_stride;
-                        for p in (lane..fl.p_cnt[t]).step_by(pack) {
-                            blocks.push((
-                                pl_off + p * fl.w_pad_rings[t] + start,
-                                sd.mul(eq_cp[p / pack]).mul(eq_csb[sb]),
-                            ));
+            // A panel in lane b uses A[:, b*wr..(b+1)*wr]. Wide
+            // tables always have a single lane and restart A at each block.
+            let plane_stride = fl.p_pad[t] * fl.w_pad_rings[t];
+            let pack = fl.c_pack[t];
+            for lane in 0..pack {
+                let key_off = lane * fl.w_rings[t];
+                for sb in 0..fl.sb_cnt[t] {
+                    let start = sb * S1_BLOCK;
+                    let cols = (fl.w_rings[t] - start).min(S1_BLOCK);
+                    let mut blocks = Vec::new();
+                    for j in 0..TAU {
+                        for d in 0..2 {
+                            let sd = g_pow.mul(beta_c[j]).scale(if d == 0 { 1 } else { Z_BASE });
+                            let pl_off = (2 * j + d) * plane_stride;
+                            for p in (lane..fl.p_cnt[t]).step_by(pack) {
+                                blocks.push((
+                                    pl_off + p * fl.w_pad_rings[t] + start,
+                                    sd.mul(eq_cp[p / pack]).mul(eq_csb[sb]),
+                                ));
+                            }
+                        }
+                    }
+                    ops.push(RingOp::MatrixBlocks {
+                        seg_off: z0_off + fl.z_segs[t].offset,
+                        cols,
+                        blocks,
+                        base: base_s1[key_off..key_off + cols].to_vec(),
+                    });
+                }
+            }
+
+            // RHS on `X_C` (negative sign!):
+            let c_plane_stride = fl.c_stride(t);
+            let mut c_entries = Vec::with_capacity(S1_GAMMA * fl.c_panels(t) * fl.sb_cnt[t] * fl.k);
+            for k in 0..S1_RANK {
+                let ek = E4::ZERO.sub(g_pow.mul(eta_c[k]));
+                for d in 0..PCS_DIGITS {
+                    let sd = ek.scale(DIGIT_POWERS[d]);
+                    let pl_off = c0_off + fl.c_segs[t].offset + (4 * k + d) * c_plane_stride;
+                    for p in 0..fl.c_panels(t) {
+                        let wp = sd.mul(eq_cp[p]);
+                        for sb in 0..fl.sb_cnt[t] {
+                            let ws = wp.mul(eq_csb[sb]);
+                            let base_idx = pl_off + (p * fl.sb_pad[t] + sb) * fl.k;
+                            for a in 0..fl.k {
+                                c_entries.push((base_idx + a, ws.mul(alpha_bc[a])));
+                            }
                         }
                     }
                 }
-                ops.push(RingOp::MatrixBlocks {
-                    seg_off: z0_off + fl.z_segs[t].offset,
-                    cols,
-                    blocks,
-                    base: base_s1[key_off..key_off + cols].to_vec(),
-                });
             }
+            ops.push(RingOp::Sparse {
+                entries: c_entries,
+                b: u_c_vec,
+            });
+            g_pow = g_pow.mul(gamma_0);
         }
-
-        // RHS on `X_C` (negative sign!):
-        let c_plane_stride = fl.c_stride(t);
-        let mut c_entries = Vec::with_capacity(S1_GAMMA * fl.c_panels(t) * fl.sb_cnt[t] * fl.k);
-        for k in 0..S1_RANK {
-            let ek = E4::ZERO.sub(g_pow.mul(eta_c[k]));
-            for d in 0..PCS_DIGITS {
-                let sd = ek.scale(DIGIT_POWERS[d]);
-                let pl_off = c0_off + fl.c_segs[t].offset + (4 * k + d) * c_plane_stride;
-                for p in 0..fl.c_panels(t) {
-                    let wp = sd.mul(eq_cp[p]);
-                    for sb in 0..fl.sb_cnt[t] {
-                        let ws = wp.mul(eq_csb[sb]);
-                        let base_idx = pl_off + (p * fl.sb_pad[t] + sb) * fl.k;
-                        for a in 0..fl.k {
-                            c_entries.push((base_idx + a, ws.mul(alpha_bc[a])));
-                        }
-                    }
-                }
-            }
-        }
-        ops.push(RingOp::Sparse {
-            entries: c_entries,
-            b: u_c_vec,
-        });
-        g_pow = g_pow.mul(gamma_0);
     }
-
     // Eq (V5): `J Z - Y Alpha = 0`
     {
         for t in 0..s.tables.len() {
@@ -2790,6 +2913,7 @@ fn prove_with_width(
             &tree_ygz.root,
             fl.w0_ygz_ulo,
         ),
+        (&fl.w0_z_levels, &z_tparams, &tree_z.root, fl.w0_z_ulo),
     ] {
         for (d, tp) in params.iter().enumerate() {
             let (seg_cur, len, rb, mp) = lvls[d];
@@ -3016,12 +3140,12 @@ fn prove_with_width(
         }
         for (seg, wpr, pp, panel, term) in &tensors {
             let stride = wpr * pp;
-            for i in start.max(*seg)..end.min(seg + 2 * TAU * stride) {
+            for i in start.max(*seg)..end.min(seg + z_digits * TAU * stride) {
                 let plane = (i - seg) / stride;
                 let p = (i - seg) % stride / wpr;
                 if let Some(weights) = panel.get(p) {
-                    let mut w = weights[plane / 2];
-                    if plane % 2 == 1 {
+                    let mut w = weights[plane / z_digits];
+                    if plane % z_digits == 1 {
                         w = w.scale(Z_BASE);
                     }
                     let dst = &mut values[i - start][0];
@@ -3030,10 +3154,10 @@ fn prove_with_width(
             }
         }
         for (t, &(seg, stride, weights)) in projections.iter().enumerate() {
-            for i in start.max(seg)..end.min(seg + 2 * TAU * stride) {
+            for i in start.max(seg)..end.min(seg + z_digits * TAU * stride) {
                 let plane = (i - seg) / stride;
-                let mut w = weights[plane / 2];
-                if plane % 2 == 1 {
+                let mut w = weights[plane / z_digits];
+                if plane % z_digits == 1 {
                     w = w.scale(Z_BASE);
                 }
                 let dst = &mut values[i - start][0];

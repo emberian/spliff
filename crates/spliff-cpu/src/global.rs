@@ -104,3 +104,69 @@ impl CpuEngine {
         out
     }
 }
+
+/// Traverse the public key once. Each worker gathers just the rings of
+/// its column batch covered by this key tile, including zero tail bits.
+pub(super) fn packed(
+    engine: &CpuEngine,
+    fl: &spliff_prover::stage1::FoldedLayout,
+    words: &[u64],
+) -> Result<Vec<u32>, ProveError> {
+    use rayon::prelude::*;
+    use spliff_core::field::B4_RANK;
+    let ([wr], [pack], [panels]) = (
+        fl.w_rings.as_slice(),
+        fl.c_pack.as_slice(),
+        fl.p_cnt.as_slice(),
+    ) else {
+        return Err(ProveError::Layout);
+    };
+    let (wr, pack, panels) = (*wr, *pack, *panels);
+    if wr == 0 || pack == 0 || fl.k == 0 || words.len() != panels * fl.k * wr {
+        return Err(ProveError::Layout);
+    }
+    let blocks = wr.div_ceil(4);
+    let mut images = vec![0u32; panels.div_ceil(pack) * fl.k * IMAGE];
+    const TILE: usize = 128;
+    const BATCH: usize = 32;
+    for (b, key) in spliff_core::b4::key_tiles(blocks * pack, TILE).enumerate() {
+        let plan = b4::Plan::new(&key);
+        let len = key.len() / B4_RANK;
+        let active: Vec<_> = (0..len as u32).collect();
+        let stride = len * 8;
+        images
+            .par_chunks_mut(BATCH * IMAGE)
+            .enumerate()
+            .for_each(|(batch, dst)| {
+                let mut packed = vec![0u32; dst.len() / IMAGE * stride];
+                for (a, col) in packed.chunks_exact_mut(stride).enumerate() {
+                    let u = batch * BATCH + a;
+                    for (r, ring) in col.chunks_exact_mut(8).enumerate() {
+                        let block = b * TILE + r;
+                        let panel = u / fl.k * pack + block / blocks;
+                        let first = block % blocks * 4;
+                        let start = (panel * fl.k + u % fl.k) * wr + first;
+                        if panel < panels {
+                            for (pair, &word) in
+                                ring.chunks_exact_mut(2).zip(&words[start..][..wr - first])
+                            {
+                                pair.copy_from_slice(&[word as u32, (word >> 32) as u32]);
+                            }
+                        }
+                    }
+                }
+                let part = plan.commit(engine.isa, &packed, stride, &active);
+                for (row, cm) in dst.chunks_exact_mut(512).zip(part) {
+                    for ((chunk, coeff), p) in
+                        row.chunks_exact_mut(256).zip([cm.p1, cm.p2]).zip(PRIMES)
+                    {
+                        for (v, x) in chunk.iter_mut().zip(coeff) {
+                            let sum = *v + x;
+                            *v = sum.min(sum.wrapping_sub(p));
+                        }
+                    }
+                }
+            });
+    }
+    Ok(images)
+}

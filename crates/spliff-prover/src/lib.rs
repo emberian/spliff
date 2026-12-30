@@ -1,5 +1,7 @@
 //! CPU-independent stage-one interface and PM60 proving.
 
+pub mod b4_folded;
+pub use b4_folded::prove_b4_standalone_with_engine;
 mod binary;
 pub mod bridge;
 pub mod cascade;
@@ -79,6 +81,24 @@ pub trait TableInputStream: Send + Sync {
 /// `commit_binary` and retain the matrix for the row-side sumchecks.
 pub trait FusedTableEngine: Send + Sync {
     fn name(&self) -> &'static str;
+
+    /// Select the B4 standalone transcript for large unlinked tables.
+    /// Replay-only engines leave this off.
+    fn accelerated_b4(&self) -> bool {
+        false
+    }
+
+    /// Optional packed implementation. Each group stacks c_pack panels
+    /// down each of K columns, padding individual rows to 256 bits.
+    /// Return [group, column, rank, prime, frequency] or decline before use.
+    fn packed_b4(
+        &self,
+        _layout: &stage1::FoldedLayout,
+        _words: &[u64],
+        _privacy: PrivacyMode,
+    ) -> Result<Vec<u32>, ProveError> {
+        Err(ProveError::Unsupported)
+    }
 
     /// Optional resident standalone backend. Unsupported shapes use the
     /// host implementation. Errors after accepting a proof are propagated.
@@ -196,6 +216,13 @@ pub fn try_prove_relation_with_profile(
         return Err(ProveError::Layout);
     }
     let limit = spliff_verify::hop::coordinate_limit(srel.tables.len());
+    if engine.accelerated_b4()
+        && spliff_verify::b4_folded::eligible(srel, counts[0])
+        && counts[0] >= 1024
+        && counts[0] * srel.tables[0].num_wires as usize > limit
+    {
+        return prove_b4_standalone_with_engine(engine, &vk, statement, streams, privacy, profile);
+    }
     if !spliff_verify::small_links::fits(srel, &counts) {
         return folded::prove_folded_standalone_with_engine(
             Some(engine),

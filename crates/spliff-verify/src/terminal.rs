@@ -188,7 +188,7 @@ pub fn begin(p: &SpliffProof) -> Transcript {
         tr.absorb_bytes(b"stage1", &t.stage1_digest);
     }
     tr.absorb_rings(b"root", &p.root_commitment);
-    if p.columns == 2 || p.columns == 4 {
+    if matches!(p.columns, 2 | 4 | 6) {
         tr.absorb_rings(
             b"second-root",
             p.cascade_commitments

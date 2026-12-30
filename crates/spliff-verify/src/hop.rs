@@ -34,9 +34,9 @@ pub struct Fold {
 
 pub fn fold(p: &SpliffProof, tr: &mut Transcript, rows: Rows, rhs: Targets) -> Option<Fold> {
     let rank = p.profile.rank();
-    if (p.columns != 2 && p.columns != 4)
+    if !matches!(p.columns, 2 | 4 | 6)
         || (p.columns == 2 && p.cascade_commitments.len() != rank + 2 * TIES)
-        || (p.columns == 4 && p.cascade_commitments.len() < rank + 2 * TIES)
+        || (matches!(p.columns, 4 | 6) && p.cascade_commitments.len() < rank + 2 * TIES)
         || p.root_commitment.len() != rank
         || rows.iter().any(|v| v.is_empty() || v.len() % 2 != 0)
     {

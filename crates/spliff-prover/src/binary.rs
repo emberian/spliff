@@ -208,6 +208,22 @@ pub(crate) fn virtual_bits(g: &SparseRow, planes: &[u64]) -> Option<(u64, Option
 // Four columns from each side stay live across all sixteen products.
 // Only the final tile can be short. Its spare lanes are discarded.
 fn gram_tile(a: &[Vec<u64>], b: &[Vec<u64>]) -> [[u32; 4]; 4] {
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("popcnt") {
+        // SAFETY: the entire tile runs under the detected instruction set.
+        return unsafe { gram_popcnt(a, b) };
+    }
+    gram_portable(a, b)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "popcnt")]
+unsafe fn gram_popcnt(a: &[Vec<u64>], b: &[Vec<u64>]) -> [[u32; 4]; 4] {
+    gram_portable(a, b)
+}
+
+#[inline(always)]
+fn gram_portable(a: &[Vec<u64>], b: &[Vec<u64>]) -> [[u32; 4]; 4] {
     let n = a[0].len();
     let x: [_; 4] = core::array::from_fn(|i| &a[i.min(a.len() - 1)][..n]);
     let y: [_; 4] = core::array::from_fn(|i| &b[i.min(b.len() - 1)][..n]);

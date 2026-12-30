@@ -36,7 +36,7 @@ pub struct SpliffProof {
     pub vk_digest: [u8; 32],
     pub statement_digest: [u8; 32],
     pub continuation: Option<ContinuationSpec>,
-    /// 0 for legacy direct/replay, 1 or 2 for direct matrices, 3 or 4 for standalone folds.
+    /// 0 for legacy direct/replay, 1 or 2 for direct matrices, 3/4 for PM60 folds, 5/6 for B4 folds.
     pub columns: u8,
     pub profile: TerminalProfile,
     pub tables: Vec<TableFoldSummary>,
@@ -151,7 +151,7 @@ impl SpliffProof {
         out.extend(self.statement_digest);
         out.push(self.profile as u8);
         let packed = self.columns != 0;
-        assert!(self.columns <= 4 && (!packed || self.continuation.is_none()));
+        assert!(self.columns <= 6 && (!packed || self.continuation.is_none()));
         out.push(if packed {
             self.columns + 1
         } else {
@@ -189,15 +189,15 @@ impl SpliffProof {
                 .unwrap()
                 .to_le_bytes(),
         );
-        let hop_end = if self.columns == 4 {
+        let hop_end = if matches!(self.columns, 4 | 6) {
             self.profile.rank() + 2 * TIES
         } else {
             0
         };
         for (i, x) in self.cascade_commitments.iter().enumerate() {
-            if (self.columns == 2 || self.columns == 4) && i < self.profile.rank() {
+            if matches!(self.columns, 2 | 4 | 6) && i < self.profile.rank() {
                 root(&mut out, x);
-            } else if (self.columns == 3 || self.columns == 4) && i >= hop_end {
+            } else if self.columns >= 3 && i >= hop_end {
                 root32(&mut out, x);
             } else {
                 field(&mut out, x);
@@ -224,7 +224,7 @@ impl SpliffProof {
         let mode = r.array::<1>()?[0];
         let columns = mode.saturating_sub(1);
         let continuation = match mode {
-            0 | 2 | 3 | 4 | 5 => None,
+            0 | 2..=7 => None,
             1 => {
                 let c = ContinuationSpec {
                     chunk_index: r.u32()?,
@@ -273,16 +273,16 @@ impl SpliffProof {
         if n > r.0.len() / 256 {
             return None;
         }
-        let hop_end = if columns == 4 {
+        let hop_end = if matches!(columns, 4 | 6) {
             profile.rank() + 2 * TIES
         } else {
             0
         };
         let mut cascade_commitments = Vec::with_capacity(n);
         for i in 0..n {
-            cascade_commitments.push(if (columns == 2 || columns == 4) && i < profile.rank() {
+            cascade_commitments.push(if matches!(columns, 2 | 4 | 6) && i < profile.rank() {
                 r.root()?
-            } else if (columns == 3 || columns == 4) && i >= hop_end {
+            } else if columns >= 3 && i >= hop_end {
                 r.root32()?
             } else {
                 r.field()?

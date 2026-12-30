@@ -625,3 +625,130 @@ pub unsafe extern "C" fn spliff_tpu_global_v1(
     }
     write(&result, out, cap)
 }
+
+/// Grouping and public key for the standalone B4 transcript. Lengths
+/// are in u32 words. The key uses [ring, rank, frequency, prime].
+/// # Safety
+/// The job must be live. A non-null output must have capacity for cap words.
+#[no_mangle]
+pub unsafe extern "C" fn spliff_tpu_b4_key_v1(
+    job: *const TpuJob,
+    out: *mut u32,
+    cap: usize,
+) -> usize {
+    let Some(j) = job.as_ref() else { return 0 };
+    let Some((layout, shape)) = spliff_verify::b4_folded::layout(&j.relation, j.rows, &j.stmt)
+    else {
+        return 0;
+    };
+    let rings = shape.pack * shape.stride() / B4_N;
+    let size = 3 + rings * IMAGE_WORDS;
+    if out.is_null() || cap < size {
+        return size;
+    }
+    let mut words = Vec::with_capacity(size);
+    words.extend([layout.k as u32, shape.pack as u32, shape.groups as u32]);
+    for poly in spliff_core::b4::key(rings) {
+        for (x, y) in poly.p1.into_iter().zip(poly.p2) {
+            words.extend([x, y]);
+        }
+    }
+    write(&words, out, cap)
+}
+
+struct DeviceColumns<'a> {
+    rows: usize,
+    packed: &'a [u32],
+    images: &'a [u32],
+}
+
+impl TableInputStream for DeviceColumns<'_> {
+    fn total_rows(&self) -> u64 {
+        self.rows as u64
+    }
+    fn fill_batch(&self, _: u64, _: usize, _: &mut [u32], _: &mut [u32]) {
+        unreachable!("device supplies the rendered trace")
+    }
+}
+
+impl FusedTableEngine for DeviceColumns<'_> {
+    fn name(&self) -> &'static str {
+        "spliff-tpu-b4"
+    }
+    fn trace_table(
+        &self,
+        _: &TableSpec,
+        _: &dyn TableInputStream,
+        _: PrivacyMode,
+        sink: &mut stage1::TraceSink<'_>,
+    ) -> Result<(), ProveError> {
+        sink(self.rows, 1, self.packed)
+    }
+    fn packed_b4(
+        &self,
+        _: &stage1::FoldedLayout,
+        _: &[u64],
+        _: PrivacyMode,
+    ) -> Result<Vec<u32>, ProveError> {
+        Ok(self.images.to_vec())
+    }
+    fn prove_table_fused(
+        &self,
+        _: u16,
+        _: &TableSpec,
+        _: &dyn TableInputStream,
+        _: &[u8; 32],
+        _: PrivacyMode,
+    ) -> FoldedTableState {
+        unreachable!("B4 standalone does not replay a panel fold")
+    }
+}
+
+/// Consume packed 256-bit-aligned rows and [group, column, rank, prime,
+/// frequency] images. Rust owns all challenge sampling and quotient checks.
+/// # Safety
+/// The job must be live. Inputs must be readable for their respective
+/// lengths in u32 words. Output must be separately writable for cap bytes.
+#[no_mangle]
+pub unsafe extern "C" fn spliff_tpu_b4_finish_v1(
+    job: *const TpuJob,
+    packed: *const u32,
+    n: usize,
+    images: *const u32,
+    m: usize,
+    out: *mut u8,
+    cap: usize,
+) -> usize {
+    let Some(j) = job.as_ref() else { return 0 };
+    let Some((layout, shape)) = spliff_verify::b4_folded::layout(&j.relation, j.rows, &j.stmt)
+    else {
+        return 0;
+    };
+    if packed.is_null()
+        || images.is_null()
+        || !packed.is_aligned()
+        || !images.is_aligned()
+        || n != j.rows * (shape.stride() / 32)
+        || m != shape.groups * layout.k * IMAGE_WORDS
+        || out.is_null()
+    {
+        return 0;
+    }
+    let device = DeviceColumns {
+        rows: j.rows,
+        packed: slice::from_raw_parts(packed, n),
+        images: slice::from_raw_parts(images, m),
+    };
+    let vk = VerifierKey::from_srel(j.relation.clone());
+    let Ok(receipt) = prove_b4_standalone_with_engine(
+        &device,
+        &vk,
+        &j.stmt,
+        &[&device],
+        PRIVACY,
+        TerminalProfile::default(),
+    ) else {
+        return 0;
+    };
+    write(&receipt, out, cap)
+}

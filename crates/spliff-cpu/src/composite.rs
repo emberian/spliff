@@ -450,6 +450,10 @@ impl CompositeEngine {
     }
 }
 impl FusedTableEngine for CompositeEngine {
+    fn accelerated_b4(&self) -> bool {
+        true
+    }
+
     fn name(&self) -> &'static str {
         "spliff-composite"
     }

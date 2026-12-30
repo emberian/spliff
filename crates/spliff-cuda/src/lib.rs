@@ -205,6 +205,10 @@ impl CudaAmpereEngine {
     }
 }
 impl FusedTableEngine for CudaAmpereEngine {
+    fn accelerated_b4(&self) -> bool {
+        true
+    }
+
     fn name(&self) -> &'static str {
         "spliff-cuda-ampere"
     }

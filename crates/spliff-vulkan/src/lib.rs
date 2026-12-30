@@ -132,6 +132,10 @@ impl VulkanRdnaEngine {
 }
 
 impl FusedTableEngine for VulkanRdnaEngine {
+    fn accelerated_b4(&self) -> bool {
+        true
+    }
+
     fn name(&self) -> &'static str {
         "spliff-vulkan-rdna"
     }
