@@ -467,6 +467,8 @@ fn ring_dot(v: &[E4], eq_r: &[E4], eq_c: &[E4; PM60_D]) -> E4 {
     total
 }
 
+pub(crate) mod columns;
+
 /// Build the per-table linear-port wire weights `(wire_w[0..nw], rhs_e4)` for `(V8)` at random
 /// panel point `r_p`, equation mixer `gamma_lin`, and `tau`-mixer `beta_lin`!
 #[cfg_attr(target_arch = "wasm32", inline(never))]
@@ -480,6 +482,23 @@ pub fn linear_port_table(
     r_p: &[E4],
     gamma_lin: E4,
     beta_lin: &[E4; TAU],
+) -> (Vec<E4>, E4) {
+    linear_ports(
+        spec, l, t, public_bit_off, statement, alpha, r_p, gamma_lin, beta_lin, None,
+    )
+}
+
+fn linear_ports(
+    spec: &TableSpec,
+    l: &Layout,
+    t: usize,
+    public_bit_off: usize,
+    statement: &[u8],
+    alpha: &[[i16; TAU]],
+    r_p: &[E4],
+    gamma_lin: E4,
+    beta_lin: &[E4; TAU],
+    columns: Option<&columns::Columns>,
 ) -> (Vec<E4>, E4) {
     let nw = spec.num_wires as usize;
     let pt = spec.public_ties as usize;
@@ -627,6 +646,10 @@ pub fn linear_port_table(
     }
 
     // Linear & weighted `SparseRow` gates:
+    if let Some(plan) = columns {
+        plan.add(&mut w, gp, gamma_lin);
+        return (w, rhs);
+    }
     for gate in spec.constraints.iter().filter(|g| g.is_linear()) {
         for (ix, coeff) in gate.coefficients() {
             add_scaled_i64(&mut w[ix as usize], gp, coeff);
@@ -1129,8 +1152,11 @@ pub(crate) fn verify_schedule<const WITH_LINKS: bool>(
     let mut lin_wire_w = Vec::with_capacity(s.tables.len());
     let mut lin_rhs = Vec::with_capacity(s.tables.len());
     let mut pub_off = 0usize;
+    let plans = s
+        .columns
+        .get_or_init(|| s.tables.iter().map(columns::Columns::prepare).collect());
     for (t, spec) in s.tables.iter().enumerate() {
-        let (ww, trhs) = linear_port_table(
+        let (ww, trhs) = linear_ports(
             spec,
             &l,
             t,
@@ -1140,6 +1166,7 @@ pub(crate) fn verify_schedule<const WITH_LINKS: bool>(
             &r_lin_p[t],
             gamma_lin,
             &beta_lin,
+            plans[t].as_ref(),
         );
         lin_wire_w.push(ww);
         lin_rhs.push(trhs);

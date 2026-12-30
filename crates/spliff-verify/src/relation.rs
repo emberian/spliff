@@ -280,6 +280,7 @@ fn compile_gate(
 /// A different relation identity still needs a new verifier key.
 pub struct RelationKey {
     bundle: SrelBundle,
+    pub(crate) columns: crate::LazyKey<Vec<Option<crate::folded::columns::Columns>>>,
     #[cfg(not(target_family = "wasm"))]
     prepared: crate::LazyKey<Option<PreparedRelation>>,
 }
@@ -288,6 +289,7 @@ impl From<SrelBundle> for RelationKey {
     fn from(bundle: SrelBundle) -> Self {
         Self {
             bundle,
+            columns: crate::LazyKey::new(),
             #[cfg(not(target_family = "wasm"))]
             prepared: crate::LazyKey::new(),
         }
@@ -305,6 +307,7 @@ impl core::ops::DerefMut for RelationKey {
     fn deref_mut(&mut self) -> &mut SrelBundle {
         #[cfg(not(target_family = "wasm"))]
         self.prepared.take();
+        self.columns.take();
         &mut self.bundle
     }
 }
