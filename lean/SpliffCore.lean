@@ -12,6 +12,7 @@ import Spliff.OuterCascade
 import Spliff.PaperProofs
 import Spliff.CompletenessProofs
 import Spliff.AdaptiveQrom
+import Spliff.InteractiveRewinding
 
 open PositiveConeGram.AxiomAudit
 open Lean Elab Command
