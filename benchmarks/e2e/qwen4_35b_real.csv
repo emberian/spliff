@@ -1,0 +1,9 @@
+case,profile,columns,prove_ms,peak_rss_kib,proof_bytes,native_1core_median_ms,wasm_simd128_1core_median_ms,needs_replay,native_rejections_of_25,wasm_rejections_of_25
+down,CompactZk,3,2453.992,793768,151299,238.046,386.663,false,25,25
+down-zero,ZeroAbortZk,3,8117.636,794936,153897,386.467,1086.162,false,25,25
+expert,CompactZk,3,6614.217,1646328,190465,682.915,1004.750,false,25,25
+top8,CompactZk,3,48029.344,9199448,193200,4503.074,5859.810,false,25,25
+moe,CompactZk,3,72541.155,15584336,236586,7240.556,10996.784,false,25,25
+routers,CompactZk,3,13065.043,3264280,321415,1001.616,1896.028,false,25,25
+greedy-first,CompactZk,3,4541.190,1012216,144743,184.633,425.413,false,25,25
+greedy,CompactZk,3,73815.585,8164216,154850,2480.912,4039.028,false,25,25

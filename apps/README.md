@@ -42,21 +42,10 @@ The full signature run writes [measurements](pq-signatures/results/) for SLH-DSA
 
 The Node benchmark exits 1 when either median reaches 8 ms. Both recorded packets passed verification and exceeded that budget. The eight-token prompt with one output took 95.515 ms and the 61-token prompt with four outputs took 98.987 ms.
 
-[The JAX and Qwen4 experiments](sglang-tpu-prove/) use Rust, a C++20 compiler, `patch`, Python, NumPy, JAX and Node. The following commands check the standalone two-layer Q4TEXT fixture. The [40-layer checkpoint measurements](sglang-tpu-prove/results/qwen4_35b_full.json) cover private reductions, including the 3,778,816-block `Q4TEXT02` fold. They provide no public inference proof for the checkpoint.
-
-```sh
-(
-  cd apps/sglang-tpu-prove || exit 1
-  set -e
-  export CARGO_TARGET_DIR="$(mktemp -d)"
-  rustup target add wasm32-unknown-unknown
-  cargo test --release
-  RUSTFLAGS="-C target-feature=+simd128" cargo build --release --lib --target wasm32-unknown-unknown
-  cargo build --release
-  python3 -B tests/qwen4_packet.py --packet "$CARGO_TARGET_DIR/fixture"
-  node bench_qwen4_wasm.mjs "$CARGO_TARGET_DIR/fixture"
-)
-```
+[Qwen4-35B-A3B](../benchmarks/e2e/qwen4_35b_real.md) covers the pinned
+checkpoint, CPU forward pass and standalone projection and decision
+receipts. The earlier two-layer example and private replay tools live in
+the historical tree at `a50c2c5`.
 
 ## Composition, optimization and blind rotation
 

@@ -13,7 +13,7 @@ spliff info
 spliff demo
 spliff demo zkml
 spliff pq lamport-blake3 --rows 2
-spliff zkml qwen4-packet --profile compact
+spliff zkml attention-gram --profile compact
 spliff contract shielded-transfer --srel note.srel --statement note.pub --out note.proof
 spliff verify note.srel note.pub note.proof
 ```
@@ -24,7 +24,7 @@ fresh verifier key. Proving time excludes workload preparation. The
 verification timer measures a call to `vk.verify` with a prepared key.
 The demo total includes device initialization. Use `--profile compact`,
 `zero-abort` or `stat-lhl` to select an experimental terminal profile.
-Demos, bundled Qwen packets and shielded transfers default to compact.
+Demos, `attention-gram` and shielded transfers default to compact.
 Other workloads use the prover default, zero-abort.
 
 The [payment accumulator and private split experiments](../../benchmarks/e2e/pq_pickles.md)
@@ -296,14 +296,10 @@ checks in the host.
 Some arithmetic inputs still appear as local hints. A successful sample
 does not establish the whole block transition cryptographically.
 
-## Qwen4
+## Attention Gram
 
-### Bundled packet
-
-`spliff zkml qwen4-35b-a3b` uses the 48 prompt and 16 generated token
-IDs in the repository when `--input` is omitted. `qwen4-packet`,
-`attention-gram` and `transformer-attention-gram` select this same
-workload. Choose a prefix of 16 through 64 tokens with `--rows`.
+`spliff zkml attention-gram` runs a 4 × 4 micro-gadget on a public
+prefix of 16 through 64 token IDs. Choose its length with `--rows`.
 
 The packet contains no trained weights. The proof covers an integer
 linear attention head for the supplied IDs. It makes no claim that the
@@ -327,16 +323,42 @@ full-model transitions are included.
 reproducible fixture bits, so its route is reproducible as well. Use the
 trusted relation for the intended prefix and the expected statement.
 
-### External checkpoint
+## Qwen4-35B-A3B
 
-`spliff zkml qwen4-35b-a3b --input "$Q4_DIR"` selects the routed trace.
+The [checkpoint benchmark](../../benchmarks/e2e/qwen4_35b_real.md)
+has preparation commands, timings and the scope of each statement.
+All commands require the private capture directory on the proving side.
+
+* `qwen4-35b-down` authenticates the top expert's entire down matrix
+  in layer 0 and checks the 2,048 products with Boolean partial products.
+* `qwen4-35b-expert` covers gate/up and down for that expert.
+  `qwen4-35b-top8` covers the eight routed experts, sharing one input
+  across all gate/up products. `qwen4-35b-moe` adds the five W8 router
+  and shared-expert products, authenticated against the dense catalog.
+  Each signed dot in these three cases uses 512 unsigned product
+  links with offset corrections and a single weighted integer sum.
+  These projection commands use the last position of a prefix selected
+  by `--rows` (default 48). Each proves one position.
+* `qwen4-35b-routers` checks all 2,560 stable top-eight decisions, the
+  ranked ID stream and the selected leaves against the catalog.
+* `qwen4-35b-greedy` checks up to 16 greedy decisions over 248,320
+  ordered binary32 scores per position.
+
+Use the `qwen4_35b` module's public key constructors with the expected
+digests for these subclaims. A prover-supplied digest alone cannot
+establish that the model generated the scores. The FP32 transitions
+between matrix products remain outside these receipts.
+
+### Private projection inspection
+
+`spliff zkml qwen4-35b-a3b --input "$Q4_DIR" --sample` inspects the routed trace.
 A missing or malformed capture is an error.
 
-`Q4_DIR` needs the recorded `trace/projections` (or `projections`) and
-`weights/layers.{0..39}.mlp.experts.{gate_up_proj,down_proj}` from
-`apps/sglang-tpu-prove`. The repository packet provides the Q4TEXT02 public
-model root, 48 prompt IDs and 16 generated IDs. The private projections
-and tensors must correspond to this request.
+`Q4_DIR` needs the recorded `trace/projections` (or `projections`),
+`weights/layers.{0..39}.mlp.experts.{gate_up_proj,down_proj}` and
+the native setup catalog `index`. The packet supplies 48 prompt IDs
+and 16 continuation IDs. The host checks selected W4 pages against
+the pinned expert catalog.
 
 Use `--rows 16` through `--rows 64` to select a prefix of the recorded
 positions. The default processes all 64 with structural zero skipping.
@@ -349,24 +371,13 @@ A8 dot products with INT32 results. That removes 96.875% of the expert
 dot rows relative to evaluating all experts. At 64 tokens the 125,829,120
 remaining rows span four signed folds with global Hotwire cycle numbers.
 
-`zkml_and_contracts::qwen_with_router(root, tokens, kernel, privacy)`
-accepts two router modes. The default `RouterPrivacy::PrivateMlweOneHot`
-puts a digest of MLWE-blinded B4 images in the public statement. For
-repeatable private replay, provide a fresh secret 32-byte random
-`Q4_DIR/router.seed` for the run and retain it with the private trace.
-Without that file each construction uses new OS randomness. The
-`RouterPrivacy::PublicSchedule` ablation instead binds eight public ID
-bytes per token per layer.
-
-Supply the private native setup's `Q4INDEX1` file as `Q4_DIR/index` to
-authenticate active W4 pages against the pinned expert leaves. The
-statement records whether this check ran. Use `qwen_with_catalog` with
-the catalog bytes to require authentication. Legacy traces without the
-index only check arithmetic and leaf selection. Private replay checks
-stable top-eight ordering, the randomized images and the mapping from
-IDs to matrix reads. The replay host can see file offsets and timings.
-The relation does not certify FP32 transitions, greedy choices or a
-standalone proof of inference from the Q4TEXT02 root.
+The local inspection API `qwen_with_router` keeps selector hints
+private by default. `RouterPrivacy::PublicSchedule` exposes eight ID
+bytes per token per layer. The replay host can see both file offsets
+and timings. Pass the catalog bytes to `qwen_with_catalog` to require
+local page checks. This inspection path emits no inference proof.
+Use `qwen4_35b::verify_components` for the public set of projection
+and decision receipts.
 
 The default suite checks the 40-layer synthetic layout, CPU folds and
 faults in the integer ports. To also construct a PM60 receipt for the

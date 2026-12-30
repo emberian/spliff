@@ -1,8 +1,8 @@
 # Standalone proving and verification
 
-The [committed W4A8 Transformer](zkml_authentic_transformer.md) runs causal
-attention and two routed experts per token. Its [CSV](zkml_authentic_transformer.csv)
-includes 16- and 64-token proofs and single-core native and Wasm verification.
+[Qwen4-35B-A3B](qwen4_35b_real.md) separates the 40-layer CPU replay
+from the [standalone measurements](qwen4_35b_real.csv) for authenticated
+expert projections, router decisions and vocabulary comparisons.
 
 The [RV64IM comparison](rv64im_v03.csv) covers five instruction traces
 and a [compiled BLAKE3 rollup](../../crates/spliff-apps/guest/README.md).
@@ -241,19 +241,19 @@ drivers, with the native one linked to existing release libraries.
 Generate fixtures once on a prover and copy the same six directories and
 Wasm module to the verification machines. The AND relation is the 44-row
 terminal profile test. The adder uses 19 tables of 40 rows each from the
-standalone two-column test. Qwen4 is the bundled 64-token integer attention
-and private-router MoE packet. Each new generation uses fresh prover
+standalone two-column test. The 64-token `attention-gram` case checks a
+four-dimensional integer attention gadget. Each new generation uses fresh prover
 randomness. Proof sizes and hashes can vary.
 
 ```sh
 mkdir fixtures
 export RAYON_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1
-for c in 'compact 44' 'zero 44' 'stat72 44' 'qwen4 64' 'shielded 1' 'adder19 40'
+for c in 'compact 44' 'zero 44' 'stat72 44' 'attention-gram 64' 'shielded 1' 'adder19 40'
 do
   FIXTURES=fixtures target/release/examples/e2e $c 1 cpu
 done
 cp target/wasm32-unknown-unknown/release/spliff_verify.wasm .
-set -- fixtures/compact fixtures/zero fixtures/stat72 fixtures/qwen4 fixtures/shielded fixtures/adder19
+set -- fixtures/compact fixtures/zero fixtures/stat72 fixtures/attention-gram fixtures/shielded fixtures/adder19
 target/release/examples/native "$@"
 node --single-threaded benchmarks/e2e/wasm.mjs spliff_verify.wasm "$@"
 ```
@@ -285,7 +285,7 @@ b=target/release/examples/e2e
 RAYON_NUM_THREADS=22 "$b" sha256 65536 5 vulkan cpu+vulkan
 RAYON_NUM_THREADS=3 "$b" sha256 65536 5 cpu cpu+vulkan cpu+vulkan+xdna2
 RAYON_NUM_THREADS=16 "$b" sha256 65536 5 cuda cpu+cuda
-for c in 'qwen4 64' 'shielded 1' 'delegation 1' 'adder19 40' 'fibonacci 34'
+for c in 'attention-gram 64' 'shielded 1' 'delegation 1' 'adder19 40' 'fibonacci 34'
 do
   "$b" $c 1 cpu
 done
