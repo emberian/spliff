@@ -118,18 +118,32 @@ pub const fn wide_mul(a: u64, b: u64) -> u128 {
     }
 }
 
+// The multiplier fits in 13 bits. Two 32-bit limbs avoid another
+// high64 call when reducing a product on Wasm.
+#[cfg(any(test, target_arch = "wasm32"))]
+#[inline(always)]
+const fn fold_wasm(x: u128) -> u128 {
+    let hi = (x >> 64) as u64;
+    let a = hi as u32 as u64 * (16 * 399);
+    let b = (hi >> 32) * (16 * 399);
+    x as u64 as u128 + a as u128 + ((b as u128) << 32)
+}
+
 /// Reduction of a full-width `u128` modulo `P60 = 2^60 - 399`.
 #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
-#[cfg_attr(target_arch = "wasm32", inline(never))]
+#[cfg_attr(target_arch = "wasm32", inline)]
 pub const fn red128_p60(x: u128) -> u64 {
     const MASK: u64 = (1 << 60) - 1;
+    #[cfg(not(target_arch = "wasm32"))]
     let y = x as u64 as u128 + wide_mul((x >> 64) as u64, 16 * 399);
+    #[cfg(target_arch = "wasm32")]
+    let y = fold_wasm(x);
     // y < 2^77. A second fold gives < 2^60 + 399 * 2^17 < 2P.
     canon60((y as u64 & MASK) + ((y >> 60) as u64) * 399)
 }
 
 #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
-#[cfg_attr(target_arch = "wasm32", inline(never))]
+#[cfg_attr(target_arch = "wasm32", inline)]
 pub const fn mul60(a: u64, b: u64) -> u64 {
     red128_p60(wide_mul(a, b))
 }
@@ -150,7 +164,7 @@ impl Slot8 {
     }
 
     #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
-    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    #[cfg_attr(target_arch = "wasm32", inline)]
     pub fn add(self, rhs: Self) -> Self {
         let mut out = [0u64; 8];
         let mut i = 0;
@@ -162,7 +176,7 @@ impl Slot8 {
     }
 
     #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
-    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    #[cfg_attr(target_arch = "wasm32", inline)]
     pub fn sub(self, rhs: Self) -> Self {
         let mut out = [0u64; 8];
         let mut i = 0;
@@ -176,7 +190,7 @@ impl Slot8 {
     /// Multiply in F_P60[X]/(X^8 - twist). Three Karatsuba levels use
     /// 27 wide products before the twist reduction on every target.
     #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
-    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    #[cfg_attr(target_arch = "wasm32", inline)]
     pub fn mul_twisted(self, rhs: Self, twist: u64) -> Self {
         let a = eval8(self.0, core::ops::Add::add);
         let b = eval8(rhs.0, core::ops::Add::add);
@@ -185,7 +199,7 @@ impl Slot8 {
     }
 
     #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
-    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    #[cfg_attr(target_arch = "wasm32", inline)]
     pub fn mul(self, rhs: Self) -> Self {
         self.mul_twisted(rhs, ZETA16)
     }
@@ -217,7 +231,7 @@ impl E4 {
     }
 
     #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
-    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    #[cfg_attr(target_arch = "wasm32", inline)]
     pub fn add(self, rhs: Self) -> Self {
         Self([
             add60(self.0[0], rhs.0[0]),
@@ -228,7 +242,7 @@ impl E4 {
     }
 
     #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
-    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    #[cfg_attr(target_arch = "wasm32", inline)]
     pub fn sub(self, rhs: Self) -> Self {
         Self([
             sub60(self.0[0], rhs.0[0]),
@@ -239,7 +253,7 @@ impl E4 {
     }
 
     #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
-    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    #[cfg_attr(target_arch = "wasm32", inline)]
     pub fn scale(self, k: u64) -> Self {
         Self([
             mul60(self.0[0], k),
@@ -250,9 +264,14 @@ impl E4 {
     }
 
     #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
-    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    #[cfg_attr(target_arch = "wasm32", inline)]
     pub fn mul(self, rhs: Self) -> Self {
         Self::from_products(self.products(rhs))
+    }
+
+    #[inline(always)]
+    pub fn square(self) -> Self {
+        self.mul(self)
     }
 
     /// Sum products of canonical E4 values, sharing the Karatsuba
@@ -282,7 +301,7 @@ impl E4 {
         sum
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     fn products(self, rhs: Self) -> [W<u128>; 9] {
         // Each leaf sums at most four residues (< 2^62) before multiplication.
         let a = eval4(self.0, core::ops::Add::add);
@@ -290,7 +309,7 @@ impl E4 {
         core::array::from_fn(|i| W(wide_mul(a[i], b[i])))
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     fn from_products(leaves: [W<u128>; 9]) -> Self {
         let p = interpolate4(&leaves).map(|v| v.0);
         Self([
@@ -301,7 +320,6 @@ impl E4 {
         ])
     }
 
-    #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub fn inv(self) -> Option<Self> {
         let mut norm = self;
         let mut adj = Self::ONE;
@@ -319,7 +337,7 @@ impl E4 {
     }
 
     #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
-    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    #[cfg_attr(target_arch = "wasm32", inline)]
     pub fn dot(self, rhs: Self) -> u64 {
         red128_p60(
             wide_mul(self.0[0], rhs.0[0])
@@ -472,7 +490,6 @@ fn portable_stages(x: &mut Ring60, inverse: bool) {
 
 /// Compact runtime-stride butterfly for `wasm32` (avoids 6x monomorphized unrolling -> `-4.5 KiB`!).
 #[cfg(target_arch = "wasm32")]
-#[inline(never)]
 fn portable_stages(x: &mut Ring60, inverse: bool) {
     let table = if inverse { &INV } else { &FWD };
     for step in 0..3usize {
@@ -516,7 +533,6 @@ fn div8_lazy(x: u64) -> u64 {
     (x + (x.wrapping_neg() & 7) * P60) >> 3
 }
 
-#[cfg_attr(target_arch = "wasm32", inline(never))]
 pub fn transform_ring60(x: &mut Ring60, inverse: bool) {
     #[cfg(target_arch = "x86_64")]
     // SAFETY: the feature checks include the required OS register state.
@@ -579,7 +595,6 @@ pub(crate) fn eval8<T: Copy>(v: [T; 8], add: impl Fn(T, T) -> T) -> [T; 27] {
 }
 
 #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
-#[cfg_attr(target_arch = "wasm32", inline(never))]
 fn interpolate4(p: &[W<u128>]) -> [W<u128>; 7] {
     let lo = [p[0], p[2] - p[0] - p[1], p[1]];
     let hi = [p[3], p[5] - p[3] - p[4], p[4]];
@@ -717,6 +732,8 @@ mod tests {
         let edges = [0, 1, u32::MAX as u64, 1 << 32, P60 - 1, 1 << 63, u64::MAX];
         for a in edges {
             for b in edges {
+                let x = (u128::from(a) << 64) | u128::from(b);
+                assert_eq!(fold_wasm(x), u128::from(b) + u128::from(a) * (16 * 399));
                 let hi = high64(a as u32, (a >> 32) as u32, b as u32, (b >> 32) as u32);
                 assert_eq!(u128::from(hi), (u128::from(a) * u128::from(b)) >> 64);
             }
@@ -752,13 +769,12 @@ mod tests {
 }
 
 impl Slot8 {
-    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    #[inline]
     pub fn scale(self, k: u64) -> Self {
         Self(self.0.map(|x| mul60(x, k)))
     }
 
     /// Invert via three relative norms down the tower X^8, X^4, X^2.
-    #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub fn inv_twisted(self, twist: u64) -> Option<Self> {
         let mut norm = self;
         let mut adj = Self::ONE;
@@ -795,7 +811,6 @@ pub fn invert_quinary_unit(c: &[i8; PM60_D]) -> Option<Ring60> {
 /// Multilinear extension of the indicator x < total_rows. r[0] is the
 /// low bit. At each new high bit the lower-prefix test is needed only
 /// when that bit agrees. Handles full cubes and the empty point.
-#[cfg_attr(target_arch = "wasm32", inline(never))]
 pub fn lt_prefix_mle(total_rows: u64, r: &[Slot8]) -> Slot8 {
     if r.len() < 64 && total_rows >= 1u64 << r.len() {
         return Slot8::ONE;

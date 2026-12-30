@@ -210,7 +210,7 @@ fn key_eval(
     weights: &Weights,
     u: &[E4; PM60_D],
     x: &[E4; PM60_D],
-    rows: &[E4],
+    row_point: &[E4],
     lane: &[E4],
     shape: &Shape,
 ) -> E4 {
@@ -223,47 +223,64 @@ fn key_eval(
             *v = v.add(x[i].mul(u[(d + i) % PM60_D]));
         }
     }
+    // Each row weight factors into a 64-coefficient chunk weight and a
+    // polynomial weight. Fold the chunk and carry sums into the public
+    // weights once. Short polynomials have only one or two live chunks.
+    let (chunk_bits, poly_bits) = row_point.split_at(row_point.len().min(CHUNKS.ilog2() as usize));
+    let chunks = eq_e4(chunk_bits);
+    let rows = eq_e4(poly_bits);
+    const _: () = assert!(4 * B4_RANK * B4_N <= 1 << 16);
+    let mut factors = Vec::with_capacity(shape.rank * 2 * B4_N);
+    for base in (0..shape.rings()).step_by(CHUNKS) {
+        for chunk in 0..CHUNKS {
+            let coefficients = [&weights.lo, &weights.hi].map(|plane| {
+                [0, 1].map(|carry| {
+                    let mut sum = E4::ZERO;
+                    for (i, &weight) in chunks.iter().enumerate() {
+                        let idx = i + chunk + carry;
+                        let term = weight.mul(plane[base + idx % CHUNKS]);
+                        sum = if idx < CHUNKS {
+                            sum.add(term)
+                        } else {
+                            sum.sub(term)
+                        };
+                    }
+                    sum
+                })
+            });
+            for d in 0..PM60_D {
+                factors
+                    .push(coefficients.map(|[a, b]| a.mul(kernel[0][d]).add(b.mul(kernel[1][d]))));
+            }
+        }
+    }
+    let stride = shape.stride() / B4_N;
     let mut sum = E4::ZERO;
     for (j, &panel) in lane.iter().enumerate() {
-        let stride = shape.stride() / B4_N;
-        for (b, polys) in key
-            .chunks_exact(B4_RANK)
-            .skip(j * stride)
-            .take(stride)
-            .enumerate()
-        {
-            let mut mix = [E4::ZERO; CHUNKS];
-            for (k, a) in polys[..shape.rank].iter().enumerate() {
-                for (prime, coeff) in [&a.p1, &a.p2].into_iter().enumerate() {
-                    let base = (2 * k + prime) * CHUNKS;
-                    for (a_chunk, block) in coeff.chunks_exact(PM60_D).enumerate() {
-                        for (carry, ker) in kernel.iter().enumerate() {
-                            let mut lh = [[0u128; 4]; 2];
-                            for (&v, e) in block.iter().zip(ker) {
-                                for limb in 0..4 {
-                                    let w = e.0[limb];
-                                    lh[0][limb] += wide_mul(w, u64::from(v & 32767));
-                                    lh[1][limb] += wide_mul(w, u64::from(v >> 15));
-                                }
-                            }
-                            let [lo, hi] = lh.map(|v| E4(v.map(red128_p60)));
-                            for (i, sum) in mix.iter_mut().enumerate() {
-                                let idx = i + a_chunk + carry;
-                                let r = base + idx % CHUNKS;
-                                let v = weights.lo[r].mul(lo).add(weights.hi[r].mul(hi));
-                                *sum = if idx >= CHUNKS {
-                                    sum.sub(v)
-                                } else {
-                                    sum.add(v)
-                                };
+        let start = j * stride * B4_RANK;
+        for (polys, &row) in key[start..].chunks_exact(B4_RANK).take(stride).zip(&rows) {
+            // Each prime contributes two digits below 2^16. Even the low
+            // half sums at most 4 * B4_RANK * B4_N products below 2^48.
+            let mut lo = [0u64; 4];
+            let mut hi = [0u64; 4];
+            let mut blocks = factors.chunks_exact(B4_N);
+            for poly in &polys[..shape.rank] {
+                for plane in [&poly.p1, &poly.p2] {
+                    for (&v, pair) in plane.iter().zip(blocks.next().unwrap()) {
+                        for (digit, e) in [v & 32767, v >> 15].into_iter().zip(pair) {
+                            for limb in 0..4 {
+                                let w = e.0[limb];
+                                lo[limb] += u64::from(w as u32) * u64::from(digit);
+                                hi[limb] += (w >> 32) * u64::from(digit);
                             }
                         }
                     }
                 }
             }
-            for (&val, &row) in mix.iter().zip(&rows[b * CHUNKS..]) {
-                sum = sum.add(panel.mul(row).mul(val));
-            }
+            let dot = E4(core::array::from_fn(|i| {
+                red128_p60(u128::from(lo[i]) + (u128::from(hi[i]) << 32))
+            }));
+            sum = sum.add(panel.mul(row).mul(dot));
         }
     }
     sum
@@ -314,7 +331,6 @@ impl Weights {
 
         let wr = fl.w_pad_rings[0].ilog2() as usize;
         let z = &r_z[..shape.z.log_align];
-        let rows = eq_e4(&z[..wr]);
         let panels = eq_e4(&z[wr..wr + fl.p_bits]);
         let tau = e4_dot(beta, &eq_e4(&z[wr + fl.p_bits..])[..TAU]);
         let mut lane = vec![E4::ZERO; shape.pack];
@@ -330,7 +346,7 @@ impl Weights {
         } else {
             key
         };
-        let az = key_eval(key, self, u, x, &rows, &lane, shape);
+        let az = key_eval(key, self, u, x, &z[..wr], &lane, shape);
         sum.add(pz.mul(shape.z.prefix_weight(r_z)).mul(tau).mul(az))
     }
 }
@@ -493,9 +509,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn full_b4_image_at_every_arity() {
-        let s = SrelBundle {
+    fn rank_relation() -> SrelBundle {
+        SrelBundle {
             name: alloc::string::String::from("rank_check"),
             tables: vec![spliff_core::TableSpec {
                 name: alloc::string::String::from("t"),
@@ -509,7 +524,68 @@ mod tests {
             shout_roms: vec![],
             twist_memories: vec![],
             hotwire: None,
-        };
+        }
+    }
+
+    #[test]
+    fn key_eval_matches_individual_signed_shifts() {
+        let mut tr = Transcript::cascade();
+        let lane = [tr.draw_e4(b"panel"), tr.draw_e4(b"panel")];
+        let mut s = rank_relation();
+        for width in [64, 128, 256, 513] {
+            s.tables[0].num_wires = width;
+            let (_, shape) = layout(&s, 1025, &[]).unwrap();
+            let stride = shape.stride() / B4_N;
+            let key = coefficients(shape.pack * stride);
+            let weights = Weights::draw(&mut tr, shape.rings());
+            let bits = (width as usize)
+                .div_ceil(PM60_D)
+                .next_power_of_two()
+                .ilog2();
+            let point: Vec<_> = (0..bits).map(|_| tr.draw_e4(b"row")).collect();
+            for shift in [0, 63] {
+                let mut x = [E4::ZERO; PM60_D];
+                let mut u = [E4::ZERO; PM60_D];
+                x[shift] = E4::ONE;
+                u[1] = E4::ONE;
+                let mut expected = E4::ZERO;
+                for (p, panel) in lane.iter().enumerate() {
+                    for (r, row) in eq_e4(&point).into_iter().take(stride * CHUNKS).enumerate() {
+                        let start = (p * stride + r / CHUNKS) * B4_RANK;
+                        for (k, poly) in key[start..start + shape.rank].iter().enumerate() {
+                            for (prime, plane) in [&poly.p1, &poly.p2].into_iter().enumerate() {
+                                for (i, &v) in plane.iter().enumerate() {
+                                    let degree = i + r % CHUNKS * PM60_D + shift;
+                                    if degree % PM60_D != 1 {
+                                        continue;
+                                    }
+                                    let slot = (2 * k + prime) * CHUNKS + degree % B4_N / PM60_D;
+                                    let term = weights.lo[slot]
+                                        .scale(u64::from(v & 32767))
+                                        .add(weights.hi[slot].scale(u64::from(v >> 15)))
+                                        .mul(row)
+                                        .mul(*panel);
+                                    expected = if degree < B4_N {
+                                        expected.add(term)
+                                    } else {
+                                        expected.sub(term)
+                                    };
+                                }
+                            }
+                        }
+                    }
+                }
+                assert_eq!(
+                    key_eval(&key, &weights, &u, &x, &point, &lane, &shape),
+                    expected
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn full_b4_image_at_every_arity() {
+        let s = rank_relation();
         for n in [32, 64, 128, 256, 512, 1024] {
             let (l, shape) = layout(&s, n, &[]).unwrap();
             assert_eq!(l.k, n);
