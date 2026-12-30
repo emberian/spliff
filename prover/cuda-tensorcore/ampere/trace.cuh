@@ -90,7 +90,7 @@ template <int Lanes> __device__ void transpose(const W *src, W *dst, int gates, 
     int first = 32 * blockIdx.x;
 #pragma unroll
     for (int j = warp; j < 32; j += 8)
-        tile[j][l] = first < gates ? src[(blockIdx.y * gates + first + j) * 32 + l] : 0;
+        tile[j][l] = first + j < gates ? src[(blockIdx.y * gates + first + j) * 32 + l] : 0;
     __syncthreads();
 #pragma unroll
     for (int i = threadIdx.x; i < 1024; i += 256) {

@@ -198,27 +198,40 @@ ENTRY digitRound(const int *x, const F *q, Round *out, int len) {
 // During the first two folds the weight table itself holds both fields.
 // Each thread owns all the entries it overwrites. The original digits
 // remain live for the subsequent row and column openings.
-ENTRY digitInterpolate(const int *x, F *q, F r) {
-    int i = IDX / 64 * 128 + IDX % 64;
-    int a = x[i], b = x[i + 64];
-    F u = q[i], v = q[i + 64];
-    q[i] = F{residue(a), 0, 0} + r * residue(S(b) - a);
-    q[i + 64] = u + (v - u) * r;
-}
-ENTRY ringRound(const F *q, Round *out, int len, int stride) {
+// Use each interpolated pair twice while it is in registers. The
+// challenge r belongs to the preceding message. The two child rings
+// are disjoint across threads, so the writeback needs no second buffer.
+template<bool First>
+__device__ void foldedRound(const int *x, F *q, F r, Round *out, int len) {
     Round sum{};
+    constexpr int stride = First ? 64 : 128;
     for (int j = IDX; j < len / 2; j += gridDim.x * 128) {
-        int i = j / 64 * (2 * stride) + j % 64;
-        Pair x{q[i], q[i + 64]}, y{q[i + stride], q[i + stride + 64]};
-        sum = sum + Round{x.x * x.y, y.x * y.y, (x.x - y.x) * (x.y - y.y)};
+        int i = j / 64 * (4 * stride) + j % 64;
+        Pair v[2];
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            int t = i + k * (2 * stride);
+            if (First) {
+                int a = x[t], b = x[t + 64];
+                v[k] = {F{residue(a), 0, 0} + r * residue(S(b) - a),
+                        q[t] + (q[t + 64] - q[t]) * r};
+            } else {
+                v[k] = {q[t] + (q[t + 128] - q[t]) * r,
+                        q[t + 64] + (q[t + 192] - q[t + 64]) * r};
+            }
+            q[t] = v[k].x;
+            q[t + 64] = v[k].y;
+        }
+        sum = sum + Round{v[0].x * v[0].y, v[1].x * v[1].y,
+                          (v[0].x - v[1].x) * (v[0].y - v[1].y)};
     }
     blockSum(sum, out);
 }
-ENTRY ringInterpolate(F *q, F r) {
-    int i = IDX / 64 * 256 + IDX % 64;
-    F x = q[i], y = q[i + 64];
-    q[i] = x + (q[i + 128] - x) * r;
-    q[i + 64] = y + (q[i + 192] - y) * r;
+ENTRY secondRound(const int *x, F *q, F r, Round *out, int len) {
+    foldedRound<true>(x, q, r, out, len);
+}
+ENTRY thirdRound(F *q, F r, Round *out, int len) {
+    foldedRound<false>(nullptr, q, r, out, len);
 }
 // After three ring bits, transpose the remaining pairs into the small
 // buffer. All subsequent rounds use the ordinary contiguous layout.

@@ -294,13 +294,84 @@ ENTRY capWeights(const U *src, const int4 *layout, const S *x, U *w, int *parts,
         parts[blockIdx.x * 33 + t] = v;
     }
 }
-ENTRY capTotals(const int *parts, S *out, int blocks) {
-    int i = threadIdx.x;
-    if (i >= 33)
+// Split a signed dot into low + high * 2^61 by carrying up the eleven
+// radix-64 limbs. Since 2^61 = P+1, low+high is the remaining dividend.
+// Match truncation toward zero even for an inconsistent witness.
+ENTRY capTotals(const int *parts, S *aux, int blocks, F target, W *error) {
+    __shared__ S sums[33];
+    int t = threadIdx.x;
+    if (t < 192)
+        aux[t] = 0;
+    if (t < 33) {
+        S sum = 0;
+        for (int j = 0; j < blocks; ++j)
+            sum += parts[33 * j + t];
+        sums[t] = sum;
+    }
+    __syncthreads();
+    if (t >= 3)
         return;
-    S sum = 0;
-    for (int j = 0; j < blocks; ++j)
-        sum += parts[33 * j + i];
-    out[i] = sum;
+    U goal = t == 0 ? target.a : t == 1 ? target.b : target.c;
+    S high = 0, low = 0;
+    for (int i = 0; i < 11; ++i) {
+        high += sums[11 * t + i] - S((goal >> (6 * i)) & 63);
+        low |= (high & (i == 10 ? 1 : 63)) << (6 * i);
+        high >>= i == 10 ? 1 : 6;
+    }
+    S rem = low + high;
+    S quotient = high + (rem >= S(P)) - (rem < 0);
+    if (quotient < 0 && rem != 0 && rem != S(P))
+        ++quotient;
+    S carry = 0;
+    for (int i = 0; i < 11; ++i) {
+        S z = i ? carry : quotient;
+        auto dst = aux + 5 * (t * 11 + i);
+        dst[4] = z / 4000000;
+        z %= 4000000;
+        for (int k = 0; k < 4; ++k) {
+            S d = ((z % 85 + 127) % 85) - 42;
+            dst[k] = d;
+            z = (z - d) / 85;
+        }
+        if (z || dst[4] < -42 || dst[4] > 42)
+            atomicOr(error, 1u);
+        carry = (sums[11 * t + i] - S((goal >> (6 * i)) & 63) -
+                 S((P >> (6 * i)) & 63) * quotient + carry) / 64;
+    }
+}
+// Pitched signed bytes in the tensor prover, dense shorts in the VM.
+// The tensor grid stores each signed byte in an int.
+ENTRY capDigits(const void *grid, S *dst, int count, int planes, int height, int pitch, W *error) {
+    int i = IDX;
+    if (i >= count)
+        return;
+    int a = planes == 3 ? int(static_cast<const short *>(grid)[i])
+                        : static_cast<const int *>(grid)[i / height * pitch + i % height];
+    for (int k = 0; k < planes; ++k) {
+        int d = ((a % 85 + 127) % 85) - 42;
+        dst[planes * i + k] = d;
+        a = (a - d) / 85;
+    }
+    if (a)
+        atomicOr(error, 1u);
+}
+// The first hop appends a blind ring to every column. Its input
+// digits and carries are already on the device in unpadded order.
+ENTRY capPad(const S *source, const S *tail, S *dst, int digits, int n, int size) {
+    int i = IDX;
+    if (i >= size)
+        return;
+    int j = i / (n * 64), k = i % (n * 64);
+    int r = i - 64 * j;
+    dst[i] = k >= (n - 1) * 64 ? tail[5 * 64 + 64 * j + i % 64]
+           : r < digits ? source[r] : r < digits + 5 * 64 ? tail[r - digits] : 0;
+}
+ENTRY capLiftSum(const U *parts, U *out, int groups) {
+    if (threadIdx.x >= 40)
+        return;
+    U sum = 0;
+    for (int j = 0; j < groups; ++j)
+        sum += parts[j * 40 + threadIdx.x];
+    out[threadIdx.x] = reduceQ(sum);
 }
 } // namespace capgpu

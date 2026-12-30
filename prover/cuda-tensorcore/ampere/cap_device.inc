@@ -1,5 +1,5 @@
 // One context per CUDA job, active only on the prover. CPU verification
-// deliberately uses the independent scalar slot transform.
+// uses an independent host implementation of the slot transform.
 #if defined(RV_DISCRETE) || (defined(CUDA_R36_CAP) && !defined(VERIFIER_ONLY) && defined(CUDA_PROVER))
 #define CAP_DEVICE 1
 struct Device {
@@ -46,6 +46,7 @@ struct Device {
         }
     }
     bool ownDual;
+    CUdeviceptr error{};
     Device(CUmodule mod, double &ms, CUdeviceptr workspace = 0)
         : module(mod), ms(ms), dual(workspace), ownDual(!workspace) {
         check(cuMemAllocHost(&download, downloadBytes));
@@ -54,6 +55,7 @@ struct Device {
         check(cuEventCreate(&stop, 0));
         for (auto p : {&data, &slots, &scratch, &out, &columns})
             check(cuMemAlloc(p, bytes));
+        check(cuMemAlloc(&error, sizeof(u32)));
         if (ownDual)
             check(cuMemAlloc(&dual, 8 * bytes));
         CUdeviceptr tw;
@@ -64,7 +66,7 @@ struct Device {
         active = this;
     }
     size_t allocated() const {
-        size_t total = (ownDual ? 13 : 5) * bytes;
+        size_t total = (ownDual ? 13 : 5) * bytes + sizeof(u32);
         for (const auto &[id, key] : keys)
             total += size_t(key.rank) * key.n * sizeof(Slots);
         return total;
@@ -73,6 +75,7 @@ struct Device {
         active = nullptr;
         for (auto &entry : keys)
             cuMemFree(entry.second.p);
+        cuMemFree(error);
         if (ownDual)
             cuMemFree(dual);
         for (auto p : {data, slots, scratch, out, columns})
@@ -127,7 +130,8 @@ struct Device {
         }
         return cache;
     }
-    Image commit(const Key &key, const i64 *x, int m, int n, int rank) {
+    Image commit(const Key &key, const i64 *x, int m, int n, int rank,
+                 CUdeviceptr grid = 0, int planes = 0, int height = 1, int pitch = 1) {
         auto ptr = install(key, n, rank);
         size_t size = size_t(m) * n * 64 * sizeof(i64);
         require(size <= bytes);
@@ -145,7 +149,29 @@ struct Device {
             src = columns + prefixDigits * sizeof(i64);
             prefixDigits += size / sizeof(i64);
         }
-        put(src, x, size);
+        if (grid) {
+            require(key.id < 64 && height > 0 && pitch >= height && (planes == 2 || planes == 3));
+            int count = (n - Blind) * 64 / planes;
+            require(count > 0 && count * planes == (n - Blind) * 64);
+            put(src + count * planes * 8, x + count * planes, Blind * 64 * 8);
+            check(cuMemsetD32Async(error, 0, 1, stream));
+            begin();
+            run("capDigits", ceildiv(count, 256), grid, src, count, planes, height, pitch, error);
+        } else if (key.id == 100) {
+            int digits = int(prefixDigits) + 3 * 64;
+            require(m > 1 && n == ceildiv(digits / 64 + Planes, m) + 1);
+            Digits tail((Planes + m) * 64);
+            for (int j = 0; j < Planes; ++j) {
+                int r = digits / 64 + j;
+                std::copy_n(x + (r + r / (n - 1)) * 64, 64, tail.data() + j * 64);
+            }
+            for (int j = 0; j < m; ++j)
+                std::copy_n(x + ((j + 1) * n - 1) * 64, 64, tail.data() + (Planes + j) * 64);
+            put(scratch, tail.data(), tail.size() * 8);
+            begin();
+            run("capPad", ceildiv(m * n, 4), dual + 6 * bytes, scratch, src, digits, n, m * n * 64);
+        } else
+            put(src, x, size);
         Image result(m * rank * 64);
         begin();
         run("capForward", ceildiv(m * n, 8), src, slots, m * n);
@@ -155,10 +181,18 @@ struct Device {
             ptr.n);
         if (chunks > 1)
             run("capSum", ceildiv(int(result.size()), 256), scratch, out, chunks, int(result.size()));
-        end(result.data(), result.size() * 8);
+        if (grid || key.id == 100) {
+            size_t len = result.size() * 8;
+            result.push_back(0);
+            check(cuMemcpyDtoDAsync(out + len, error, sizeof(u32), stream));
+            end(result.data(), len + sizeof(u32));
+            invariant(!result.back());
+            result.pop_back();
+        } else
+            end(result.data(), result.size() * 8);
         return result;
     }
-    array<array<i64, 11>, 3> totals(const auto &prefixes, const u64 *raw, int count, int digits) {
+    void totals(const auto &prefixes, const u64 *raw, int count, int digits, const u64 *target) {
         require(size_t(digits) == prefixDigits && size_t(count) * 24 <= 3 * bytes);
         static_assert(Blind == 23 && Small == 42);
         vector<array<int, 4>> layout(digits / 64);
@@ -171,13 +205,15 @@ struct Device {
         put(scratch, layout.data(), layout.size() * sizeof(layout[0]));
         begin();
         run("capWeights", blocks, dual + 3 * bytes, scratch, columns, dual, data, digits);
-        run("capTotals", 1, data, out, blocks);
+        check(cuMemsetD32Async(error, 0, 1, stream));
+        Fp3 goal{target[0], target[1], target[2]};
+        run("capTotals", 1, data, dual + 6 * bytes + prefixDigits * 8, blocks, goal, error);
         // The first column commitment reuses columns with a padded pitch.
         // Save the original layout above the dead raw weights for capForward.
         check(cuMemcpyDtoDAsync(dual + 6 * bytes, columns, prefixDigits * sizeof(i64), stream));
-        array<array<i64, 11>, 3> sums;
-        end(&sums, sizeof(sums));
-        return sums;
+        // End the event interval before host-side mask and column setup.
+        // The first column commitment reads back the sticky error flag.
+        end(nullptr, 0);
     }
     // The first form consists of disjoint prefix projections followed
     // by the carry and pad rows. Materialize only the latter on the CPU.
@@ -206,25 +242,21 @@ struct Device {
     }
     // Lift the p61 equation in five independent projections. Keep the
     // five dual slot tensors until the masked totals have been absorbed.
-    array<K, 5> lift(const Digits &w, int rings, const auto &betas,
+    array<K, 5> lift(int rings, const auto &betas,
                      const auto &extras) {
         int groups = ceildiv(rings, 4);
         size_t size = size_t(rings) * sizeof(Slots);
         require(size <= bytes && sizeof(betas) == 165 * 8 && sizeof(extras) == 5 * 192 * 8);
         require(prefixBase && size == (prefixDigits + 3 * 64) * sizeof(i64));
-        put(dual + 6 * bytes + prefixDigits * 8, w.data() + prefixDigits, 3 * 64 * 8);
         put(scratch, &betas, sizeof(betas));
         put(scratch + sizeof(betas), &extras, sizeof(extras));
-        vector<array<K, 5>> parts(groups);
         begin();
         run("capForward", ceildiv(rings, 8), dual + 6 * bytes, slots, rings);
         run("capDual", ceildiv(rings, 8), dual, scratch, dual + 3 * bytes, int(prefixDigits), rings);
-        run("capLiftDot", groups, dual + 3 * bytes, slots, out, rings);
-        end(parts.data(), parts.size() * sizeof(parts[0]));
+        run("capLiftDot", groups, dual + 3 * bytes, slots, scratch, rings);
+        run("capLiftSum", 1, scratch, out, groups);
         array<K, 5> values{};
-        for (const auto &p : parts)
-            for (int j = 0; j < 5; j++)
-                values[j] = values[j] + p[j];
+        end(values.data(), sizeof(values));
         return values;
     }
     void merge(Vec &q, const array<K, 5> &mu, int rings) {

@@ -48,7 +48,14 @@ using spliff::Hash;
 using spliff::par_for;
 #else
 using ::Hash;
+#ifdef __linux__
+template<class Fn> void par_for(int n, Fn f) {
+#pragma omp parallel for schedule(static) if(n > 4)
+    for (int i=0; i<n; ++i) f(i);
+}
+#else
 template<class Fn> void par_for(int n, Fn f) { ::par(n, f); }
+#endif
 #endif
 inline double now_ms() { return ::ms(); }
 constexpr u64 PRIME61 = (1ull << 61) - 1;
@@ -94,15 +101,15 @@ struct RoundFp3 { Fp3 at0,at1,leading; };
     # Compute the same five dual tensors on both sides. The reader has
     # public weights only and consumes the masked lift from the wire.
     s = ''.join(out) + '\n} // namespace compact36\n'
-    # The two CUDA readers and the v2 vectors predate the change to the
-    # shared application's column layout. Pin the complete wire schedule.
-    s = change(s, 'constexpr int cols[] = {32, 12, 8, 6, 3}',
-               'constexpr int cols[] = {32, 12, 6, 4, 3}')
+    # Pin v3 to the same column schedule as the shared cap. A change
+    # upstream needs a new profile and matching known-answer vectors.
+    if 'constexpr int cols[] = {32, 12, 8, 6, 3}' not in s:
+        raise ValueError("unexpected v3 column layout")
     s = change(s, 'constexpr u64 P = (1ULL << 61) - 49663;', 'constexpr u64 P = PRIME61;')
     s = change(s, '        std::copy_n(x, digits, witness.begin());', '        const i64 *x = witness.data();')
     # Bind the wider response profile to the transcript. Use the native
     # Q192 rejection test from zk_gaussian.hpp with its fixed log M.
-    s = change(s, 'sparkprove/r36/cascade/v4', 'spliff/r36/p61-prefix/v2')
+    s = change(s, 'sparkprove/r36/cascade/v4', 'spliff/r36/p61-prefix/v3')
     s = change(s, 'constexpr u64 Wide = 7, WideDen = 2;', 'constexpr u64 Wide = 12, WideDen = 1;')
     s = change(s, 'var, LogM, LogMDen))', 'var))')
     s = s.replace('SPLIFF_CHECK(', 'cap_check(')
@@ -140,6 +147,15 @@ inline void cap_check(bool x) { if (!x) throw std::runtime_error("R36 invariant"
             twists[k][s].set(alpha[k][s]);""")
     s = change(s, '        Dot dot[8];', '        ReaderDot dot[8];')
     s = change(s, 'dot[s].add(alpha[k][s], raw + 8 * s);', 'dot[s].add(twists[k][s], raw + 8 * s);')
+    s = change(s, '            Vec partial(m);', '''            Vec partial(m);
+#if defined(__AVX512IFMA__) && defined(CAP_EMBEDDED)
+            const RowDot product(end.er);
+            par_for(m, [&](int j) {
+                int used = std::min(h, int(f.q.size() / 8) - j * h);
+                partial[j] = product(f.q, j * h, used, end.es) * end.ec[j];
+            });
+#else''')
+    s = change(s, '            for (K v : partial)', '#endif\n            for (K v : partial)')
     s = change(s, '        Vec row(8 * total_r);', """        bool gpu = false;
 #ifdef CAP_DEVICE
         gpu = Device::active && t.prove;
@@ -150,7 +166,7 @@ inline void cap_check(bool x) { if (!x) throw std::runtime_error("R36 invariant"
     s = change(s, '        par_for(workers, [&](int tid) {\n            for (int r = tid * total_r',
                """        array<K,Reps> fullGPU{};
 #ifdef CAP_DEVICE
-        if (gpu) fullGPU=Device::active->lift(witness,total_r,betas,extras);
+        if (gpu) fullGPU=Device::active->lift(total_r,betas,extras);
 #endif
         if (!gpu && t.prove) par_for(workers, [&](int tid) {
             for (int r = tid * total_r""")
@@ -196,41 +212,15 @@ inline void cap_check(bool x) { if (!x) throw std::runtime_error("R36 invariant"
             // Power-of-two waves""")
     s = change(s, '        Form f = prev ?', '        io.profile("bind");\n        Form f = prev ?')
     s = change(s, '        hop->reduce(io,', '        io.profile("equations");\n        hop->reduce(io,')
-    # Parallel integer subtotals, with the original exact quotient and
-    # carry recurrence retained after summing the stripes.
+    # The CPU fallback keeps the shared exact integer recurrence.
     a = s.index("        for (int c = 0; c < 3; c++) {\n            i128 total")
-    b = s.index("            // An inconsistent witness",a)
-    s = s[:a] + """        constexpr int splits = 16;
-        struct alignas(64) Part { i128 total{}; array<i64, Limbs> sums{}; };
-        array<Part,3*splits> parts{};
-#ifdef CAP_DEVICE
-        if (Device::active) {
-            auto sums = Device::active->totals(prefixes, raw, size, digits);
-            for (int c = 0; c < 3; ++c) {
-                parts[c].sums = sums[c];
-                for (int i = Limbs; i-- > 0;)
-                    parts[c].total = parts[c].total * 64 + sums[c][i];
-            }
-        } else
+    s = s[:a] + """#ifdef CAP_DEVICE
+        static_assert(Aux == 3 && Pad == 5 && Limbs == 11 && Top == 4000000);
+        if (Device::active)
+            Device::active->totals(prefixes, raw, size, digits, target);
+        else
 #endif
-        par_for(3*splits, [&](int t) {
-            auto &p = parts[t];
-            int i = t / 3;
-            for (int j = digits*i/splits; j < digits*(i+1)/splits; ++j) {
-                u64 a = weights[j][t%3];
-                p.total += i128(a)*x[j];
-                for (int l=0; l<Limbs; ++l)
-                    p.sums[l] += i64(limb(a,l))*x[j];
-            }
-        });
-        for (int c = 0; c < 3; c++) {
-            i128 total = -i128(target[c]);
-            array<i64, Limbs> sums{};
-            for (int j=0; j<splits; ++j) {
-                total += parts[3*j+c].total;
-                for (int l=0; l<Limbs; ++l) sums[l] += parts[3*j+c].sums[l];
-            }
-""" + s[b:]
+""" + s[a:]
     dst.write_text(s)
 
 

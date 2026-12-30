@@ -5,7 +5,8 @@ struct Opening {
     vector<Prefix> list;
     Digits data;
     static constexpr int rootBytes = Root * 64 * 36 / 8;
-    template <class T> void append(bool prove, const T *x, int n, int offset, int planes, u8 *encoded) {
+    template <class T> void append(bool prove, const T *x, int n, int offset, int planes, u8 *encoded,
+                                   u64 grid = 0, int height = 1, int pitch = 1) {
         require(n > 0 && n % 64 == 0 && list.size() < 64 && (planes == 2 || planes == 3));
         int start = list.empty() ? 0 : list.back().start + list.back().len;
         int len = n * planes + 64 * Blind;
@@ -19,7 +20,8 @@ struct Opening {
                 data.reserve(1 << 20);
             data.resize(start + len);
             auto dst = data.data() + start;
-            par_for(ceildiv(n, 512), [&](int block) {
+            require(!grid || (planes == 3 ? sizeof(T) == 2 : sizeof(T) == 4));
+            if (!grid) par_for(ceildiv(n, 512), [&](int block) {
                 for (int j = block * 512; j < std::min(n, (block + 1) * 512); j++) {
                     i64 a = x[j];
                     for (int k = 0; k < planes; k++) {
@@ -31,7 +33,17 @@ struct Opening {
                 }
             });
             randomize(dst + n * planes, 64 * Blind);
-            p.root = commit(p.id, dst, 1, len / 64, Root, false);
+#ifdef CAP_DEVICE
+            if (grid) {
+                require(Device::active);
+                p.root = Device::active->commit(Key(p.id, len / 64, Root), dst, 1, len / 64,
+                                                Root, grid, planes, height, pitch);
+            } else
+#endif
+            {
+                require(!grid);
+                p.root = commit(p.id, dst, 1, len / 64, Root, false);
+            }
             BitWriter out;
             out.put_u36_vec(p.root.data(), p.root.size());
             invariant(out.buf.size() == rootBytes);

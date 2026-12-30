@@ -119,6 +119,8 @@ struct Gpu : Context, pcs::Device {
     std::unique_ptr<compact36::Device> capDevice;
 #endif
     Shape shape;
+    CUmodule traces{};
+    CUfunction compiled{};
     Buffer io, w, v, slice, g, raw, y, z, vf, alpha, a, b, imagesBuf, partial, params, values, signs,
         columns, row, coeff, challenges, poly, lut, b4Key, b4Tile, b4Lut, inverse, keys[pcs::last + 1],
         layer[pcs::last + 1], bad;
@@ -162,6 +164,8 @@ struct Gpu : Context, pcs::Device {
     ~Gpu() {
         cuStreamSynchronize(transfer);
         cuStreamSynchronize(stream);
+        if (traces)
+            cuModuleUnload(traces);
         cuStreamDestroy(transfer);
         cuEventDestroy(inputsReady);
         cuEventDestroy(outputsReady);
@@ -180,6 +184,10 @@ struct Gpu : Context, pcs::Device {
         : shape(s), blocks(s.blocks()), pitch(blocks * H) {
         using namespace pcs;
         static_assert(D == 64 && rank == 20 && width == 1280 && last == 5);
+        if (s.work.stem) {
+            driver(cuModuleLoad(&traces, "traces.cubin"));
+            driver(cuModuleGetFunction(&compiled, traces, (string("trace_") + s.work.stem).c_str()));
+        }
         driver(cuStreamCreate(&transfer, CU_STREAM_NON_BLOCKING));
         driver(cuEventCreate(&inputsReady, CU_EVENT_DISABLE_TIMING));
         driver(cuEventCreate(&outputsReady, CU_EVENT_DISABLE_TIMING));
@@ -233,10 +241,14 @@ struct Gpu : Context, pcs::Device {
             buf->view(b, off, buf == &z || buf == &vf ? folded : packed);
             off += buf->bytes;
         }
-        // Largest use is a 64-bit forward transform of the first layer
-        // or the pairs left after three folds (six bytes per input digit).
-        a.alloc(*this, std::max({stage, 2 * layer[1].bytes, leaves * sizeof(Pair) / 4,
-                                 (size_t(1) << terms) * sizeof(Pair)}));
+        // The first transform uses five byte planes per digit in
+        // 16-column tiles. Later transforms use one u64. After three
+        // in-place folds only one pair per eight digits remains.
+        size_t transform = ((layer[1].bytes / (4 * H) + 15) / 16) * 16 * H * 5;
+        for (int i = 2; i <= last; ++i)
+            transform = std::max(transform, 2 * layer[i].bytes);
+        a.alloc(*this, std::max({stage, transform, leaves * sizeof(Pair) / 4,
+                                 size_t(128) << 20}));
         partial.alloc(*this, 8192 * sizeof(Round));
         driver(cuMemHostAlloc(reinterpret_cast<void **>(&messages), 32 * sizeof(Round),
                               CU_MEMHOSTALLOC_DEVICEMAP));
@@ -246,12 +258,19 @@ struct Gpu : Context, pcs::Device {
         g.alloc(*this, K * K * 4);
         alpha.alloc(*this, K * 24);
         bad.alloc(*this, 4);
-        for (auto buf : {&params, &coeff, &challenges, &poly, &lut})
-            buf->alloc(*this, 8 << 20);
+        size_t maxCols = size_t(blocks) * K;
+        params.alloc(*this, 1 << 20);
+        coeff.alloc(*this, layer[1].bytes / (4 * H) * sizeof(pcs::Eval));
+        challenges.alloc(*this, maxCols * sizeof(pcs::Ring));
+        poly.alloc(*this, maxCols * D * sizeof(i32));
+        lut.alloc(*this, 1 << 20);
         signs.alloc(*this, H * sizeof(F));
         columns.alloc(*this, K * sizeof(F));
         row.alloc(*this, H * sizeof(F));
-        imagesBuf.alloc(*this, 48 << 20);
+        // Row openings need 64 cubic fields per column. The largest
+        // image batch has one rank-20 image per first-layer column.
+        imagesBuf.alloc(*this, std::max({maxCols * sizeof(pcs::Eval),
+            layer[1].bytes / (4 * H) * sizeof(Image), size_t(4) << 20}));
         // Keep the canonical images in a separate region. The low
         // scratch also holds five masks per FastBool challenge.
         values.alloc(*this, 80 << 20);
@@ -351,9 +370,9 @@ struct Gpu : Context, pcs::Device {
     }
     // Optional KAT diagnostic, outside the measured benchmark. Compare
     // the full padded W/V planes and every first-layer balanced digit.
-    void checkTrace(const Statement &s, pcs::Engine &engine) {
+    void checkTrace(const Dag &d, const Statement &s, pcs::Engine &engine) {
         Shared<u32> left(w.bytes / 4), right(v.bytes / 4);
-        trace(s, left, right);
+        referenceTrace(d, s, left, right);
         constexpr int tile = 1024;
         vector<u32> packed(tile * H / 32);
         for (auto *buf : {&w, &v}) {
@@ -393,10 +412,16 @@ struct Gpu : Context, pcs::Device {
         driver(cuStreamWaitEvent(stream, inputsReady, 0));
         bad.clear(0, 4);
         timed([&] {
-            CHECK(a.bytes >= w.bytes && s.n % 32 == 0 &&
+            CHECK(a.bytes >= w.bytes && s.m % 32 == 0 &&
                   (s.lanes == 16 || s.lanes == 64 || s.lanes == 256));
-            run("traceBits", s.count() / 1024, 32, io.p, slice.p, a.p, bad.p, values.p, int(s.kind),
-                s.inputs, s.outputs, s.lanes, s.n);
+            if (compiled) {
+                int lanes = s.lanes;
+                void *args[] = {&io.p, &slice.p, &a.p, &values.p, &lanes};
+                driver(cuLaunchKernel(compiled, s.count() / 1024, 1, 1, 32, 1, 1, 0, stream, args, nullptr));
+            } else {
+                run("traceBits", s.count() / 1024, 32, io.p, slice.p, a.p, bad.p, values.p, int(s.kind),
+                    s.inputs, s.outputs, s.lanes, s.n);
+            }
             Grid tiles(pitch / s.lanes / 32, s.count() / 1024);
             run("traceLayout", tiles, 256, slice.p, w.p, s.n, pitch / 32, s.lanes);
             run("traceLayout", tiles, 256, a.p, v.p, s.n, pitch / 32, s.lanes);
@@ -518,7 +543,7 @@ struct Gpu : Context, pcs::Device {
         int rings = stride(step) / D, count = n * width, len = n * stride(step);
         int chunks = std::clamp(8192 / n, 1, 64);
         auto x = layer[step].at(size_t(off) * 4, size_t(len) * 4);
-        CHECK(size_t(len) * 8 <= a.bytes && size_t(count) * chunks * 8 <= values.bytes &&
+        CHECK((step == 1 || size_t(len) * 8 <= a.bytes) && size_t(count) * chunks * 8 <= values.bytes &&
               size_t(count) * 8 <= imagesBuf.bytes && len % 128 == 0);
         if (step == 1) {
             CHECK(rings == 1024 && size_t(ceildiv(n, 16)) * 16 * H * 5 <= a.bytes);
@@ -614,7 +639,7 @@ struct Gpu : Context, pcs::Device {
         return cm;
     }
 #ifdef CUDA_R36_CAP
-    void prefix(int off, pcs::Table &out) override {
+    u64 prefix(int off, pcs::Table &out) override {
         constexpr int h = pcs::height[pcs::last];
         auto &x = layer[pcs::last];
         size_t bytes = out.size() * sizeof(i32);
@@ -625,11 +650,17 @@ struct Gpu : Context, pcs::Device {
         copy.WidthInBytes = copy.dstPitch = h * sizeof(i32);
         copy.Height = out.size() / h;
         copy.srcDevice = x.at(size_t(off) * copy.srcPitch, copy.Height * copy.srcPitch);
+        if (capDevice) {
+            // The cap uses stream zero, this stream is nonblocking.
+            sync();
+            return copy.srcDevice;
+        }
         copy.dstMemoryType = CU_MEMORYTYPE_HOST;
         copy.dstHost = pinned + capacity;
         driver(cuMemcpy2DAsync(&copy, stream));
         sync();
         memcpy(out.data(), copy.dstHost, bytes);
+        return 0;
     }
 #endif
     void terminalValues(pcs::Table &out) override { layer[pcs::last].get(out.data(), out.size() * 4); }
@@ -785,6 +816,7 @@ struct Gpu : Context, pcs::Device {
         Buffer *in = &a, *out = &b;
         int digits = std::exchange(digitLayer, 0);
         int bit = 0;
+        F previous{};
         if (digits) {
             CHECK(count >= 3 && len % 4096 == 0 && size_t(len) * sizeof(F) <= b.bytes &&
                   size_t(len / 8) * sizeof(Pair) <= a.bytes);
@@ -800,8 +832,10 @@ struct Gpu : Context, pcs::Device {
             auto dst = groups > 32 ? partial.p : mapped;
             if (digits && !bit)
                 run("digitRound", groups, 128, layer[digits].p, b.p, dst, len);
+            else if (digits && bit == 1)
+                run("secondRound", groups, 128, layer[digits].p, b.p, previous, dst, len);
             else if (digits)
-                run("ringRound", groups, 128, b.p, dst, len, 64 << bit);
+                run("thirdRound", groups, 128, b.p, previous, dst, len);
             else
                 run("reducePairs", groups, 128, in->p, dst, len);
             if (groups > 32)
@@ -817,11 +851,8 @@ struct Gpu : Context, pcs::Device {
             // consume absorbs the message before deriving the next point.
             F r = consume(msg);
             driver(cuEventRecord(start, stream));
-            if (digits && bit == 0) {
-                run("digitInterpolate", next / 128, 128, layer[digits].p, b.p, r);
-                ++bit;
-            } else if (digits && bit == 1) {
-                run("ringInterpolate", next / 128, 128, b.p, r);
+            if (digits && bit < 2) {
+                previous = r;
                 ++bit;
             } else if (digits) {
                 run("ringTranspose", next / 512, 128, b.p, a.p, r, pcs::height[digits]);

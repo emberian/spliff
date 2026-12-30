@@ -92,7 +92,7 @@ class PublicLookup {
 
   public:
     explicit PublicLookup(const vector<F> &lut) : t(lut.size()) {
-        par(32, [&](int i) {
+        par(lut.size() / 256, [&](int i) {
             for (int k = i * 256; k < (i + 1) * 256; k++)
                 t[k] = {{lut[k].a, lut[k].b, lut[k].c, 0}};
         });
@@ -100,7 +100,7 @@ class PublicLookup {
     F value(const u8 *p) const {
         auto mask = _mm256_set1_epi64x(prime);
         auto total = _mm256_setzero_si256();
-        for (int i = 0; i < 32; i += 8) {
+        for (int i = 0; i < int(t.size() / 256); i += 8) {
             auto sum = _mm256_setzero_si256();
             for (int k = i; k < i + 8; k++)
                 sum = _mm256_add_epi64(sum, _mm256_load_si256((const __m256i *)&t[k * 256 + p[k]]));

@@ -25,18 +25,21 @@ static void prepare(Statement &s, const string &prefix, bool kat, const char *pu
     } else if (kat) {
         Hash h("spliff/private/kat/input");
         h.put(s.kind);
-        h.expand(secret.data(), secret.size());
+        if (!secret.empty())
+            h.expand(secret.data(), secret.size());
         if (s.sim) {
             h.put(1);
             h.expand(s.records.data(), s.records.size());
         }
     } else {
-        require(RAND_priv_bytes(secret.data(), secret.size()) == 1, "witness entropy");
+        if (!secret.empty())
+            require(RAND_priv_bytes(secret.data(), secret.size()) == 1, "witness entropy");
         if (s.sim)
             require(RAND_priv_bytes(s.records.data(), s.records.size()) == 1, "plaintext entropy");
     }
     s.prepare(secret, !pub);
-    OPENSSL_cleanse(secret.data(), secret.size());
+    if (!secret.empty())
+        OPENSSL_cleanse(secret.data(), secret.size());
     if (!pub)
         writeExact(prefix + ".public", s.records);
 }
@@ -98,7 +101,7 @@ static void verify(Kind k, bool fast, bool kat, const string &file, const string
     Tape t(false, file.c_str());
     Dag dag(k);
 #ifndef VERIFIER_ONLY
-    circuit(dag, k);
+    loadCircuit(dag, k);
 #endif
     statement(t, s, dag, fast, kat);
     pcs::Engine engine;
@@ -131,7 +134,7 @@ struct Job {
     CDT cdt;
     std::unique_ptr<Gpu> gpu;
     explicit Job(Kind k) : s(k), dag(k), fold(s.m) {
-        circuit(dag, k);
+        loadCircuit(dag, k);
         cone = coneDigest(dag);
         gpu = std::make_unique<Gpu>(dag, engine.keys);
         engine.device = gpu.get();
@@ -154,7 +157,7 @@ struct Job {
         double commit = device(), t2 = ms();
         bool check = kat && !fast && getenv("SPLIFF_CHECK_TRACE");
         if (check)
-            gpu->checkTrace(s, engine);
+            gpu->checkTrace(dag, s, engine);
         gpu->project(seed);
         double bin = device();
         if (check) {
@@ -221,9 +224,9 @@ int main(int argc, char **argv) try {
     require(argc >= 6 && argc <= 8, "usage: MODE WORK ARM TRIALS PREFIX [PUBLIC [WITNESS]]");
     string mode = argv[1], work = argv[2], which = argv[3], prefix = argv[5];
     Kind k = SHA16;
-    for (auto x : {SHA16, SHA64, SIMON, BLAKE})
-        if (work == Shape(x).name())
-            k = x;
+    for (int i = 0; i < workCount; ++i)
+        if (work == workloads[i].name)
+            k = Kind(i);
     require(work == Shape(k).name(), "workload");
     require(which == "spliff" || which == "fastbool" || which == "both", "arm");
     bool kat = mode == "kat" || mode == "verify-kat";

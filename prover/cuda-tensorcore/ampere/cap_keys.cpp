@@ -4,7 +4,9 @@
 #include "../../apple-metal/ring.hpp"
 #elif defined(RV_RUNS)
 #include "portable.hpp"
+#ifdef _WIN32
 #include "divide.hpp"
+#endif
 #include "ring.hpp"
 #endif
 #include "common.hpp"
@@ -51,7 +53,7 @@ int main() {
     CHECK(fwrite(directory.data(), sizeof(directory), 1, stdout) == 1);
     CHECK(fwrite(slots.data(), sizeof(c::Slots), slots.size(), stdout) == slots.size());
     CHECK(!fflush(stdout));
-#if defined(RV_RUNS) && defined(_WIN32)
+#if defined(RV_RUNS) && !defined(__APPLE__)
     auto f = fopen("p61_keys.bin", "wb");
     CHECK(f);
     for (int id : {128, 256, 257}) {

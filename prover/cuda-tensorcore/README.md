@@ -1,6 +1,10 @@
 # CUDA Tensor Cores
 
+See [Lean circuits on Ampere](#lean-circuits-on-ampere) for the current weighted-addition comparison, implementation and reproduction instructions.
+
 ## Ampere compact prover
+
+The tables and validation counts in this section describe the archived paper record with the v2 inner opening. The same native workload commands also work on the current build. Use a matching verifier for each wire revision.
 
 The [Ampere prover](ampere/) uses INT8 Tensor Cores for dual-prime B4 and the largest rank-20 Q36 product. SHA-256 64K at K=1024 took **201.48 ms** to prove and **57.93 ms** to check, down from 318.26 and 65.41 ms in `157ff73`. Its fastest trial took 198.24 ms. K=256 gave the best median SHA-256 throughput at **328,333 hashes/s** and **8.91 live Gbit/s**.
 
@@ -79,7 +83,7 @@ For one case run `prove256.exe prove sha16 both 0 sample` followed by `verify256
 Copy the results to the source host. For an independent reader, stage a fresh directory and run `sh host.sh` inside it with Homebrew GCC and the system C compiler on Apple silicon. From the source directory run the following for the default profile.
 
 ```sh
-python3 -B ampere/report.py /path/to/results --readers /path/to/verifiers > rtx3080.csv
+python3 -B ampere/report.py /path/to/results --readers /path/to/verifiers > native.csv
 python3 -B ampere/tamper.py /path/to/results --bin /path/to/verifiers --probes 25 --timeout 1
 ```
 
@@ -88,6 +92,71 @@ python3 -B ampere/tamper.py /path/to/results --bin /path/to/verifiers --probes 2
 CPU and CUDA openings produced identical files for all 16 deterministic vectors. Full trace, centered B4 and Bin1 comparisons passed for all eight workload and arity pairs. The independent macOS readers accepted all 112 fresh proofs and all 16 deterministic warm-ups. The [repository mutation suite](../../scripts/test_proof_tampering.py) rejected all 3,200 changes across those 128 files. Each control had five frame edits, eight single-bit edits, four multi-bit edits and eight public-record edits. Each verifier invocation had a one-second timeout. A separate `--shared-v5` build matched all 16 Linux v5 vectors.
 
 The [layout regression](../../apps/rv64im-zkvm/security.py) with `--profile` matched all five stages and response bounds at both ring counts. This checks dimensions and arithmetic only. It supplies no post-quantum bit estimate.
+
+## Lean circuits on Ampere
+
+[The paired comparison](rtx3080_compact.csv) uses the same columns as the [paper record](rtx3080.csv). The latter stays at 16 rows. Use the comparison file for speedups, since the terminal opening in this checkout has changed. The current inner domain is `spliff/r36/p61-prefix/v3` with column widths 32, 12, 8, 6 and 3. The opening still uses dual-prime B4 and four Q36 maps. Proof sizes exclude the public record.
+
+### Weighted-addition results
+
+Each pair is **SPLIFF / matched-CRS FastBool**. The RTX 3080 ran one deterministic warm-up per arm and seven trials with fresh coins on the same fresh batch, alternating the leading arm. Proving covers input-plane staging through proof close. Fixture preparation and key setup are outside the timer. GPU totals sum CUDA event intervals within each trial. The verifier ran separately on Linux on eight physical performance cores of a Core i9-12900. Each cell is a median.
+
+| Batch | K | Wall ms | GPU ms | Verify ms | Proof bytes |
+|---|---:|---:|---:|---:|---:|
+| SHA-256 16K | 256 | 88.49 / 90.99 | 41.76 / 45.19 | 31.61 / 31.51 | 110,602 / 111,024 |
+| SHA-256 64K | 256 | 172.95 / 181.88 | 109.56 / 123.47 | 34.62 / 34.95 | 111,005 / 111,387 |
+| BLAKE3 16K | 256 | 83.13 / 85.25 | 36.85 / 39.41 | 27.06 / 27.12 | 110,504 / 110,930 |
+| BLAKE3 64K | 256 | 153.12 / 160.71 | 87.42 / 97.85 | 29.52 / 30.11 | 110,912 / 111,337 |
+| SHA-256 16K | 1024 | 93.86 / 93.77 | 42.49 / 46.49 | 27.63 / 27.65 | 110,543 / 111,037 |
+| SHA-256 64K | 1024 | 174.85 / 193.12 | 107.35 / 129.21 | 30.27 / 31.05 | 110,911 / 111,402 |
+| BLAKE3 16K | 1024 | 87.07 / 89.97 | 38.04 / 40.83 | 27.89 / 27.59 | 110,464 / 110,943 |
+| BLAKE3 64K | 1024 | 152.61 / 161.50 | 89.65 / 105.18 | 29.73 / 30.29 | 110,865 / 111,351 |
+
+At K=1024, SHA-256 64K used 20 B4 blocks per column, down from 27 for standard Lean. SPLIFF wall time fell from 232.65 to 174.85 ms (24.8%). BLAKE3 64K went from 19 blocks to 16 and from 170.32 to 152.61 ms (10.4%). The fastest compact 64K medians were **378,933 SHA-256/s** at K=256 and **429,448 BLAKE3/s** at K=1024.
+
+The compact SHA-256 64K trace at K=1024 took 3.89 ms on the GPU, compared with 5.45 ms for the ordinary Lean trace and 2.33 ms for the native specialized circuit. The outer opening alone took 105.14 ms on the wall clock. The earlier 84,912-byte result in the historical comparison uses a different opening. This sweep missed the 48 ms wall, 33 ms GPU, 85 KB proof and 7.5 ms verification targets.
+
+Across 28 workload and arity pairs, the padded W and V planes, centered B4 digits and Bin1 coordinates matched the reference paths. The 16 native vectors remained byte-identical. The [40 Lean vectors](ampere/lean.sha256) pin deterministic proofs for this opening. Standalone Linux verification succeeded for 392 fresh proofs and 56 warm-ups without witness replay. Other CPU work averaged 0.05 cores during the sweep. For each of the 56 configurations the first fresh proof passed its positive control and rejected all 25 mutations, giving **0 false accepts in 1,400 probes**.
+
+### Statements
+
+| Workload keys | Slots | Private bytes per instance | Public record |
+|---|---:|---|---|
+| `sha16`, `sha64` | 27,136 | 32 message bytes | SHA-256 digest |
+| `sha16l`, `sha64l` | 27,648 | same | same |
+| `sha16c`, `sha64c` | 20,272 | same | same |
+| `blake3` | 18,688 | 64 message bytes | BLAKE3 digest |
+| `blake16l`, `blake64l` | 18,944 | same | same |
+| `blake16c`, `blake64c` | 15,472 | same | same |
+| `simon` | 17,408 | 16 key bytes | plaintext and ciphertext |
+| `simon128` | 8,704 | none, fixed schedule | plaintext and ciphertext |
+| `rv64im` | 4,416 | three little-endian 64-bit words x, y, z | low 64 bits of (x × y + z) XOR y, little endian |
+
+Keys containing `16` run 16,384 records. The others run 65,536. The four native keys keep their existing wire identifiers. The native hash circuits specialize constant inputs at construction. The Lean hash circuits carry all 768 input slots. The verifier batches independent equations for the IV and, for SHA, the complete padding and length alongside the 256 output equations. Only the message is private. For fixed-key SIMON the plaintext is public and an external witness file is empty.
+
+### Circuit checks and limits
+
+[Staging](ampere/lean_cones.py) runs both modes of [the Lean emitter](../../lean/EmitCone.lean). It checks the four issued files byte for byte, runs the independent weighted reference, and checks each kernel digest and dimension. The staged names `sha256_compact.cone` and `blake3_compact.cone` retain the emitter's hyphenated CONE1 keys. The prover and parameter generator load the pinned programs. Each standalone reader embeds the digests and signed reverse programs, with no CUDA context, descriptor file or witness at verification time.
+
+Each group of n slots emits n−1 direct digits and the low bit of the weighted remainder. Only prior Boolean exports feed the next group. The loader preserves the signed Horner chain, including +2, in the field transpose. The [device adapter](ampere/lean_trace.cu) gives the Lean compressors a warp-interleaved array view, with 32 records per thread. Both weighted shapes end with a half tile. The transpose zeroes each out-of-range row before B4, Bin1, Gram and the fold.
+
+* **V1–V5.** The GPU checks the projection norm against 9,216 per block. The Gram kernel mirrors the triangle. For binary W and signed challenges bounded by 127, each Z coordinate is bounded by 127K and each block norm by 256 × 127K. The B4 residue and signed projection accumulations remain within range. The commitment maps and projection equations are unchanged.
+* **V6–V8.** [The host test](ampere/cone_test.cpp) checks the original signed equations and the packed transpose on arbitrary extension-field assignments. For Boolean V, the folded virtual entries have magnitude at most 127K and Gram entries at most the live height m. The test checks the padded integer lift inequality before mixing. Staging checks the input sum and residual for each weighted group under the integral slot bound and Boolean predecessor hypothesis of the induction. The largest groups have 34 slots for SHA and 33 for BLAKE3.
+* **Scope.** These bounds do not establish the hypotheses on arbitrary hidden openings. In particular, the compact reader has no independent proof of hidden V1/V3 norms, V2 symmetry or general virtual range. The [paper](../../paper/sections/05_closure.tex) describes the remaining soundness conditions. Use test data.
+
+### Reproduce the comparison
+
+Use Python 3.12 or newer, a Git checkout containing `7129425`, Visual Studio 2022 Community, LLVM 22 with OpenMP and CUDA 13.1. Run `python3 -B ampere/stage.py /path/to/new-build` from this directory with Lean and Lake available. In the staged directory build with `build.cmd`. The extra trace module uses Clang's NVPTX target and NVIDIA's assembler once for both arities. Run `powershell -NoProfile -ExecutionPolicy Bypass -File with_lock.ps1 -Script measure.ps1` in a dedicated directory below the shared benchmark pool. The wrapper waits for the exclusive file lock and the script waits for four idle samples. For a separate diagnostic use `SPLIFF_CHECK_TRACE=1` with `bench.ps1 -Lean -Phase prove -Out parity` under the same lock.
+
+Build a separate Linux copy with `sh host.sh` in its staged directory. Copy the results to Linux. From this source directory, with the benchmark lock held, pin eight OpenMP workers to eight idle physical cores and include their siblings in the process affinity mask. Run the following commands using the same results directory and reader binaries.
+
+```sh
+export OMP_NUM_THREADS=8 OMP_PROC_BIND=true OMP_PLACES=cores OMP_WAIT_POLICY=ACTIVE
+python3 -B ampere/report.py results --lean --readers /path/to/readers --quiet > comparison.csv
+python3 -B ampere/tamper.py results --bin /path/to/readers --trial 1 --probes 25 --timeout 2
+```
+
+The reader timer includes file I/O and all checks. Each invocation starts a new process. The timer excludes process startup. The report rejects a run with more than half a core of other work before or during the sweep. The optional `--extended` flag adds per-stage minima and maxima for profiling.
 
 ## Original CUDA compact proofs
 

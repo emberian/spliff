@@ -1,5 +1,5 @@
 # Run in a staged build directory. All child processes have wall limits.
-param([string]$Out="results", [int]$Trials=7, [int]$Verify=9,
+param([string]$Out="results", [int]$Trials=7, [int]$Verify=7,[switch]$Lean,
       [ValidateSet('all','prove','verify')][string]$Phase="all")
 $ErrorActionPreference="Stop"
 Set-Location -LiteralPath $PSScriptRoot
@@ -11,6 +11,8 @@ $env:CUDA_CACHE_DISABLE="1"
 $env:OMP_NUM_THREADS="8"
 $env:OMP_WAIT_POLICY="ACTIVE"
 $env:KMP_AFFINITY="disabled"
+$works = 'sha16','sha64','simon','blake3'
+if ($Lean) { $works = Get-Content works.txt }
 function Measure-Program([string]$Exe,[string]$Arguments,[string]$Log) {
     $info=New-Object System.Diagnostics.ProcessStartInfo
     $info.FileName=Join-Path $PSScriptRoot $Exe
@@ -28,24 +30,27 @@ function Measure-Program([string]$Exe,[string]$Arguments,[string]$Log) {
 if($Phase -ne "verify") {
     New-Item -ItemType Directory $Out | Out-Null
     foreach($k in 256,1024) {
-        foreach($w in 'sha16','sha64','simon','blake3') {
+        foreach($w in $works) {
             "$w K=$k"
             Measure-Program "prove$k.exe" "bench $w both $Trials $Out\$k-$w" "runs.csv"
         }
     }
     $vectors = Get-Content vectors.sha256
-    if(($vectors | Sort-Object -Unique).Count -ne 16){ throw "incomplete known-answer vectors" }
+    if($Lean){ $vectors += Get-Content lean.sha256 }
+    $expected = 4 * $works.Count
+    if($vectors.Count -ne $expected -or (($vectors | ForEach-Object { ($_ -split '  ')[1] }) |
+        Sort-Object -Unique).Count -ne $expected){ throw "incomplete known-answer vectors" }
     foreach($line in $vectors) {
         $parts=$line -split '  '
         $name=$parts[1] -replace '^([^.]+)\.', '$1-kat.'
         if((Get-FileHash "$Out\$name").Hash -ne $parts[0]){ throw "KAT $name" }
     }
-    "16/16 known-answer proofs match"
+    "$expected known-answer proofs match"
 }
 if($Phase -ne "prove") {
     if(Test-Path "$Out\verify.csv"){throw "existing verification results"}
     foreach($k in 256,1024) {
-        foreach($w in 'sha16','sha64','simon','blake3') {
+        foreach($w in $works) {
             foreach($arm in 'spliff','fastbool') {
                 for($i=0;$i -lt $Verify;$i++) {
                     $t=1+($i%$Trials)

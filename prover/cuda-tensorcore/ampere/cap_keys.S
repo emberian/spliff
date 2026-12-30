@@ -8,7 +8,12 @@ _cap_directory:
 _cap_rows:
 .incbin "cap_keys.bin", 3072
 #else
+#ifdef __ELF__
+.section .note.GNU-stack,"",@progbits
+.section .rodata
+#else
 .section .rdata,"dr"
+#endif
 .balign 64
 .global cap_directory
 cap_directory:

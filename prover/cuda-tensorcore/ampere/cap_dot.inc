@@ -1,6 +1,64 @@
 // A projection reuses each challenge against many public rows. Pre-twist
 // the wrapped coefficients by omega so the dot product has no branches.
-#if (defined(__AVX2__) || defined(__ARM_NEON)) && defined(CAP_EMBEDDED)
+#if defined(__AVX512IFMA__) && defined(CAP_EMBEDDED)
+// IFMA returns the two halves in radix 2^52. Even for a partial row
+// of 128*8 products the low sum is below 2^62 and the high below 2^30.
+// 2^52 = 303 * 2^16 mod Q36. Two more folds leave at most one Q.
+inline __m512i reduceSlots(__m512i lo, __m512i hi) {
+    auto mask = _mm512_set1_epi64((1ull << 36) - 1);
+    auto v = lo + _mm512_mul_epu32(hi, _mm512_set1_epi64(303 << 16));
+    for (int i = 0; i < 2; ++i)
+        v = (v & mask) + _mm512_mul_epu32(_mm512_srli_epi64(v, 36), _mm512_set1_epi64(303));
+    return _mm512_min_epu64(v, v - _mm512_set1_epi64(Q36));
+}
+struct Multiplier {
+    u64 a[16];
+    void set(const K &x) {
+        for (int i = 0; i < 8; ++i) {
+            a[i] = q36_mul(OMEGA36, x.c[i]);
+            a[i + 8] = x.c[i];
+        }
+    }
+};
+struct ReaderDot {
+    __m512i lo{}, hi{};
+    void add(const Multiplier &a, const u64 *b) {
+        for (int j = 0; j < 8; ++j) {
+            auto x = _mm512_loadu_si512(a.a + 8 - j);
+            auto y = _mm512_set1_epi64(b[j]);
+            lo = _mm512_madd52lo_epu64(lo, x, y);
+            hi = _mm512_madd52hi_epu64(hi, x, y);
+        }
+    }
+    K value() const {
+        K result;
+        _mm512_storeu_si512(result.c.data(), reduceSlots(lo, hi));
+        return result;
+    }
+};
+// Reuse the row multipliers across all columns and slots of this hop.
+struct RowDot {
+    vector<Multiplier> row;
+    explicit RowDot(const Vec &x) : row(x.size()) {
+        for (size_t i = 0; i < x.size(); ++i)
+            row[i].set(x[i]);
+    }
+    K operator()(const Vec &q, int start, int n, const Vec &slots) const {
+        K v{};
+        for (int s = 0; s < 8; ++s) {
+            K sum{};
+            for (int base = 0; base < n; base += 128) {
+                ReaderDot dot;
+                for (int i = base; i < std::min(base + 128, n); ++i)
+                    dot.add(row[i], q[(start + i) * 8 + s].c.data());
+                sum = sum + dot.value();
+            }
+            v = v + sum * slots[s];
+        }
+        return v;
+    }
+};
+#elif (defined(__AVX2__) || defined(__ARM_NEON)) && defined(CAP_EMBEDDED)
 struct Multiplier {
 #ifdef __AVX2__
     u64 lo[16], hi[16], folded[16];
