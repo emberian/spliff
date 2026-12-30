@@ -1,5 +1,7 @@
 //! CPU-independent stage-one interface and PM60 proving.
 
+#[cfg(target_os = "macos")]
+pub mod accelerate;
 pub mod b4_folded;
 pub use b4_folded::prove_b4_standalone_with_engine;
 mod binary;
@@ -160,7 +162,20 @@ pub trait FusedTableEngine: Send + Sync {
     /// by the global ring, even when the engine tiles the contraction.
     fn commit_binary(
         &self,
-        _columns: &[Vec<u8>],
+        columns: &[Vec<u8>],
+        chunks: &[spliff_core::OneHotChunkSpec],
+        privacy: PrivacyMode,
+    ) -> Result<Vec<u32>, ProveError> {
+        let (words, width) = stage1::pack_binary(columns)?;
+        self.commit_binary_packed(&words, width, chunks, privacy)
+    }
+
+    /// Global binary columns, little-endian bits with only the final word
+    /// padded. Engines can tile directly without expanding the full matrix.
+    fn commit_binary_packed(
+        &self,
+        _columns: &[Vec<u64>],
+        _width: usize,
         _chunks: &[spliff_core::OneHotChunkSpec],
         _privacy: PrivacyMode,
     ) -> Result<Vec<u32>, ProveError> {

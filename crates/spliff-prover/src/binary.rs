@@ -71,18 +71,14 @@ impl FoldTable {
         }
     }
 
-    // The explicit matrix already stores one 0/1 byte per wire.
-    pub(crate) fn bytes(&self, dst: &mut [Row], cols: &[Vec<u8>], start: usize) {
-        let mut masks = [0u8; TILE];
-        let masks = &mut masks[..dst.len()];
-        for (b, col) in cols.iter().enumerate() {
-            let src = &col[start..start + dst.len()];
-            for (mask, &bit) in masks.iter_mut().zip(src) {
-                *mask |= bit << b;
+    pub(crate) fn columns(&self, dst: &mut [Row], cols: &[Vec<u64>], start: usize) {
+        debug_assert!(start.is_multiple_of(64));
+        for (i, rows) in dst.chunks_mut(64).enumerate() {
+            let mut x = [0; 8];
+            for (word, col) in x.iter_mut().zip(cols) {
+                *word = col[start / 64 + i];
             }
-        }
-        for (row, &mask) in dst.iter_mut().zip(masks.iter()) {
-            self.add(row, mask);
+            self.packed(rows, x);
         }
     }
 }

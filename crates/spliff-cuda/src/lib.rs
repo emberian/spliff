@@ -313,16 +313,17 @@ impl FusedTableEngine for CudaAmpereEngine {
         gpu.complete();
         Ok(())
     }
-    fn commit_binary(
+    fn commit_binary_packed(
         &self,
-        columns: &[Vec<u8>],
+        columns: &[Vec<u64>],
+        width: usize,
         chunks: &[spliff_core::OneHotChunkSpec],
         _: PrivacyMode,
     ) -> std::result::Result<Vec<u32>, spliff_prover::ProveError> {
         use spliff_prover::ProveError;
         let mut gpu = self.session.lock().map_err(|_| ProveError::Layout)?;
         let _ctx = gpu.d.bind().map_err(|_| ProveError::Layout)?;
-        spliff_cpu::global::commit(columns, chunks, |t| {
+        spliff_cpu::global::commit_packed(columns, width, chunks, |t| {
             gpu.begin().map_err(|_| ProveError::Layout)?;
             let result = gpu.binary_tile(t).map_err(|_| ProveError::Layout)?;
             gpu.complete();

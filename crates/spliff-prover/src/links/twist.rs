@@ -45,7 +45,7 @@ impl Twist for Matrix<'_> {
         self.address(t, u, chunks)
     }
     fn twist_bit(&self, t: usize, u: usize, w: usize) -> u8 {
-        self.row(t, u)[w]
+        self.wire_bit(t, u, w)
     }
 }
 

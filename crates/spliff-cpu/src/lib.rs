@@ -192,13 +192,14 @@ impl FusedTableEngine for CpuEngine {
             Ok(())
         })
     }
-    fn commit_binary(
+    fn commit_binary_packed(
         &self,
-        columns: &[Vec<u8>],
+        columns: &[Vec<u64>],
+        width: usize,
         chunks: &[spliff_core::OneHotChunkSpec],
         _: PrivacyMode,
     ) -> Result<Vec<u32>, spliff_prover::ProveError> {
-        global::commit(columns, chunks, |t| Ok(self.commit_tile(t)))
+        global::commit_packed(columns, width, chunks, |t| Ok(self.commit_tile(t)))
     }
     fn prove_table_fused(
         &self,

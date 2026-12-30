@@ -23,7 +23,7 @@ impl Matrix<'_> {
                         fold::visit_v(
                             spec,
                             (p + 1) * l.k > l.n[t],
-                            |i| w[b + i] as i64,
+                            |i| i64::from(bit(w, b + i)),
                             |x| {
                                 valid &= (0..=1).contains(&x);
                                 if len.is_multiple_of(64) {
@@ -62,11 +62,9 @@ impl Matrix<'_> {
             .par_iter()
             .map(|w| {
                 let mut mid = vec![0i32; j.blocks * R];
-                for (block, dst) in w.chunks(n).zip(mid.chunks_exact_mut(R)) {
-                    let packed: Vec<u64> = block
-                        .chunks(64)
-                        .map(|c| c.iter().rev().fold(0, |z, &x| 2 * z + u64::from(x)))
-                        .collect();
+                // Multi-block inner products always start at a word boundary.
+                // Short single-block inputs have a zero-filled last word.
+                for (packed, dst) in w.chunks(n.div_ceil(64)).zip(mid.chunks_exact_mut(R)) {
                     for (v, row) in dst.iter_mut().zip(&masks) {
                         *v = packed
                             .iter()
@@ -112,7 +110,7 @@ impl Matrix<'_> {
                     }));
                 }
             }
-            engine.commit_binary(&self.w, &chunks, privacy)
+            engine.commit_binary_packed(&self.w, l.m, &chunks, privacy)
         } else {
             Err(ProveError::Unsupported)
         };
@@ -120,11 +118,22 @@ impl Matrix<'_> {
             Ok(v) if v.len() == l.k * b4::IMAGE => v,
             Ok(_) => return Err(ProveError::Layout),
             Err(ProveError::Unsupported) => {
-                let key = b4::key(l.m.div_ceil(B4_N));
-                self.w
-                    .par_iter()
-                    .flat_map_iter(|w| fold::image(&key, w.iter().copied().map(i16::from)))
-                    .collect()
+                // Keep the reference path bounded too. Reuse one key tile
+                // across columns and accumulate its images modulo each prime.
+                const TILE: usize = 256;
+                let mut images = vec![0u32; l.k * b4::IMAGE];
+                for (i, key) in b4::key_tiles(l.m.div_ceil(B4_N), TILE).enumerate() {
+                    let start = i * TILE * B4_N;
+                    let end = l.m.min(start + TILE * B4_N);
+                    images.par_chunks_mut(b4::IMAGE).zip(&self.w).for_each(|(dst, w)| {
+                        let part = fold::image(&key, (start..end).map(|j| i16::from(bit(w, j))));
+                        for (j, (x, y)) in dst.iter_mut().zip(part).enumerate() {
+                            let sum = *x + y;
+                            *x = sum.min(sum.wrapping_sub(b4::PRIMES[j / B4_N % 2]));
+                        }
+                    });
+                }
+                images
             }
             Err(e) => return Err(e),
         };
@@ -163,7 +172,7 @@ impl Matrix<'_> {
         let tables = FoldTable::build(alpha);
         z.par_chunks_mut(TILE).enumerate().for_each(|(i, rows)| {
             for (table, cols) in tables.iter().zip(self.w.chunks(8)) {
-                table.bytes(rows, cols, i * TILE);
+                table.columns(rows, cols, i * TILE);
             }
         });
         let start = out.len();

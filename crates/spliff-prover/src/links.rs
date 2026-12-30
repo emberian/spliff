@@ -40,51 +40,88 @@ pub(crate) fn quadratic_grid(a: &[F], b: &[F], degree: usize) -> Vec<F> {
     out
 }
 
+#[inline]
+fn bit(col: &[u64], index: usize) -> u8 {
+    ((col[index / 64] >> (index % 64)) & 1) as u8
+}
+
+/// Read 1..=64 little-endian bits, including unaligned table boundaries.
+#[inline]
+fn word_slice(col: &[u64], index: usize, bits: usize) -> u64 {
+    debug_assert!((1..=64).contains(&bits));
+    let (i, shift) = (index / 64, index % 64);
+    let mut word = col[i] >> shift;
+    if shift + bits > 64 {
+        word |= col[i + 1] << (64 - shift);
+    }
+    word & (u64::MAX >> (64 - bits))
+}
+
+/// Each physical row is written once into a zero-initialized column.
+/// Keep both neighbours intact when rows share the same word.
+fn write_row(col: &mut [u64], mut start: usize, mut bits: &[bool]) {
+    while !bits.is_empty() {
+        let shift = start % 64;
+        let n = bits.len().min(64 - shift);
+        let word = bits[..n].iter().rev().fold(0u64, |x, &b| 2 * x + u64::from(b));
+        col[start / 64] |= word << shift;
+        bits = &bits[n..];
+        start += n;
+    }
+}
+
 struct Matrix<'a> {
     s: &'a SrelBundle,
     l: &'a Layout,
-    w: Vec<Vec<u8>>,
+    // K columns of M bits. Only the end of the whole column has padding.
+    w: Vec<Vec<u64>>,
 }
 impl<'a> Matrix<'a> {
     fn new(s: &'a SrelBundle, l: &'a Layout) -> Self {
         Self {
             s,
             l,
-            w: vec![vec![0; l.m]; l.k],
+            w: vec![vec![0; l.m.div_ceil(64)]; l.k],
         }
     }
     fn index(&self, t: usize, u: usize) -> usize {
         self.l.offsets[t] + u / self.l.k * self.s.tables[t].num_wires as usize
     }
-    fn row(&self, t: usize, u: usize) -> &[u8] {
-        &self.w[u % self.l.k][self.index(t, u)..][..self.s.tables[t].num_wires as usize]
+    #[inline]
+    fn wire_bit(&self, t: usize, u: usize, wire: usize) -> u8 {
+        bit(&self.w[u % self.l.k], self.index(t, u) + wire)
+    }
+    fn digit(&self, t: usize, u: usize, c: &Chunk) -> Option<usize> {
+        let width = 1usize << c.log_width;
+        let col = &self.w[u % self.l.k];
+        let base = self.index(t, u) + c.base_wire as usize;
+        let mut found = None;
+        for i in (0..width).step_by(64) {
+            let x = word_slice(col, base + i, width.min(64));
+            if x != 0 {
+                if found.is_some() || !x.is_power_of_two() {
+                    return None;
+                }
+                found = Some(i + x.trailing_zeros() as usize);
+            }
+        }
+        found
     }
     fn address(&self, t: usize, u: usize, ptr: &[Chunk]) -> Option<u64> {
-        let row = self.row(t, u);
         let mut addr = 0u64;
         for c in ptr.iter().rev() {
-            let part = &row[c.base_wire as usize..][..1 << c.log_width];
-            let a = part.iter().position(|&x| x == 1)?;
-            addr = (addr << c.log_width) + a as u64;
+            addr = (addr << c.log_width) + self.digit(t, u, c)? as u64;
         }
         Some(addr)
     }
     fn check(&self) -> Option<()> {
         for t in 0..self.l.n.len() {
             for u in 0..self.l.n[t] {
-                let row = self.row(t, u);
                 for c in &self.l.chunks[t] {
-                    if row[c.base_wire as usize..][..1 << c.log_width]
-                        .iter()
-                        .map(|&x| usize::from(x))
-                        .sum::<usize>()
-                        != 1
-                    {
-                        return None;
-                    }
+                    self.digit(t, u, c)?;
                 }
                 for &(_, c, limit) in self.l.windows.iter().filter(|x| x.0 == t) {
-                    if row[c.base_wire as usize..][limit..1 << c.log_width].contains(&1) {
+                    if self.digit(t, u, &c)? >= limit {
                         return None;
                     }
                 }
@@ -106,14 +143,10 @@ impl<'a> Matrix<'a> {
                 let (b, v) = pair[1]?;
                 let from = &hw.regions[a];
                 let to = &hw.regions[b];
-                let x = self.row(from.0 as usize, u);
-                let y = self.row(to.0 as usize, v);
-                if from
-                    .3
-                    .iter()
-                    .zip(&to.2)
-                    .any(|(&i, &j)| x[i as usize] != y[j as usize])
-                {
+                if from.3.iter().zip(&to.2).any(|(&i, &j)| {
+                    self.wire_bit(from.0 as usize, u, i as usize)
+                        != self.wire_bit(to.0 as usize, v, j as usize)
+                }) {
                     return None;
                 }
             }
@@ -149,15 +182,14 @@ impl<'a> Matrix<'a> {
                             let u = next + r;
                             let dst = self.index(t, u);
                             let src = (r / pack) * stride * 32 + (r % pack) * width;
-                            let dest = &mut self.w[u % self.l.k][dst..][..width];
-                            for (i, x) in dest.iter_mut().enumerate() {
+                            for (i, x) in row.iter_mut().enumerate() {
                                 let b = src + i;
-                                *x = ((words[b / 32] >> (b % 32)) & 1) as u8;
-                                row[i] = *x != 0;
+                                *x = words[b / 32] >> (b % 32) & 1 != 0;
                             }
                             if !spec.check_assignment(&row) {
                                 return Err(ProveError::InvalidRow);
                             }
+                            write_row(&mut self.w[u % self.l.k], dst, &row);
                             for &bit in &row[2..2 + spec.public_ties as usize] {
                                 if bit != (statement[public / 8] >> (public % 8) & 1 != 0) {
                                     return Err(ProveError::InvalidRow);
@@ -199,9 +231,7 @@ impl<'a> Matrix<'a> {
                     let bits = spec.checked_row(&p, &a).ok_or(ProveError::InvalidRow)?;
                     let u = start + r;
                     let b = self.index(t, u);
-                    for (dst, x) in self.w[u % self.l.k][b..].iter_mut().zip(bits) {
-                        *dst = u8::from(x);
-                    }
+                    write_row(&mut self.w[u % self.l.k], b, &bits);
                 }
             }
         }
@@ -454,8 +484,13 @@ pub(crate) fn direct(
         return None;
     }
     let mut m = Matrix::new(s, l);
-    for (wire, &value) in m.w[0].iter_mut().zip(x.get(..l.m)?) {
-        *wire = u8::try_from(value).ok()?;
+    for (word, values) in m.w[0].iter_mut().zip(x.get(..l.m)?.chunks(64)) {
+        for (i, &value) in values.iter().enumerate() {
+            if !(0..=1).contains(&value) {
+                return None;
+            }
+            *word |= (value as u64) << i;
+        }
     }
     m.check()?;
     let mut io = Sender::new(&m);

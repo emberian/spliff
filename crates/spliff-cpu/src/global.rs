@@ -17,10 +17,25 @@ pub struct Tile<'a> {
 pub fn commit(
     columns: &[Vec<u8>],
     chunks: &[OneHotChunkSpec],
+    run: impl FnMut(&Tile<'_>) -> Result<Vec<u32>, ProveError>,
+) -> Result<Vec<u32>, ProveError> {
+    let (words, width) = spliff_prover::stage1::pack_binary(columns)?;
+    commit_packed(&words, width, chunks, run)
+}
+
+pub fn commit_packed(
+    columns: &[Vec<u64>],
+    width: usize,
+    chunks: &[OneHotChunkSpec],
     mut run: impl FnMut(&Tile<'_>) -> Result<Vec<u32>, ProveError>,
 ) -> Result<Vec<u32>, ProveError> {
-    let width = columns.first().ok_or(ProveError::Layout)?.len();
-    if width == 0 || columns.len() > 128 || columns.iter().any(|c| c.len() != width) {
+    if width == 0
+        || !(1..=128).contains(&columns.len())
+        || columns.iter().any(|c| {
+            c.len() != width.div_ceil(64)
+                || (width % 64 != 0 && c[width / 64] >> (width % 64) != 0)
+        })
+    {
         return Err(ProveError::Layout);
     }
     let mut images = vec![0u32; columns.len() * IMAGE];
@@ -50,11 +65,8 @@ pub fn commit(
         let stride = (keys.len() / spliff_core::field::B4_RANK) * 8;
         let mut w = vec![0; stride * columns.len()];
         for (dst, c) in w.chunks_exact_mut(stride).zip(columns) {
-            for (x, bits) in dst.iter_mut().zip(c[start..end].chunks(32)) {
-                *x = bits
-                    .iter()
-                    .rev()
-                    .fold(0u32, |a, &b| (a << 1) | u32::from(b));
+            for (pair, &word) in dst.chunks_exact_mut(2).zip(&c[start / 64..end.div_ceil(64)]) {
+                pair.copy_from_slice(&[word as u32, (word >> 32) as u32]);
             }
         }
         let spec = TableSpec {

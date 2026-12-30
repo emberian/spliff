@@ -1952,6 +1952,12 @@ pub(crate) fn prove_with_width(
         (None, None) => {
             let (y, g) = rayon::join(
                 || {
+                    // Amortize unpacking and SGEMM over a wide panel. The
+                    // resident and device-owned paths above keep priority.
+                    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                    if fl.k >= 64 && j_mat.l3 >= 8 {
+                        return crate::accelerate::tensor(&fl, &pw.tables, &j_mat);
+                    }
                     if use_b4 && j_mat.l3 >= 6 {
                         b4_folded::project(&fl, &pw.tables[0], &j_mat)
                     } else {

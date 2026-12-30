@@ -533,9 +533,10 @@ impl FusedTableEngine for CompositeEngine {
         Ok(())
     }
 
-    fn commit_binary(
+    fn commit_binary_packed(
         &self,
-        columns: &[Vec<u8>],
+        columns: &[Vec<u64>],
+        width: usize,
         chunks: &[spliff_core::OneHotChunkSpec],
         privacy: PrivacyMode,
     ) -> Result<Vec<u32>, ProveError> {
@@ -546,8 +547,9 @@ impl FusedTableEngine for CompositeEngine {
         let parts = shares
             .into_par_iter()
             .map(|(engine, r)| {
-                engine.commit_binary(
+                engine.commit_binary_packed(
                     &columns[r.start * 16..columns.len().min(r.end * 16)],
+                    width,
                     chunks,
                     privacy,
                 )

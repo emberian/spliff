@@ -72,6 +72,11 @@ fn tiled_bin1_matches_signed_bits() {
         for log in [pw.fl.log_j, 18, 24, 33] {
             let j = TensorBin1::new(&mut tr, log).unwrap();
             let y = pw.compute_y(&j).unwrap();
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            if j.l3 >= 6 {
+                let apple = crate::accelerate::tensor(pw.fl, &pw.tables, &j).unwrap();
+                assert_eq!(apple, y, "Accelerate log={log}");
+            }
             for a in [0, 1, 7, 8, pw.fl.k - 1] {
                 for r in (0..BIN1_R).step_by(7) {
                     let mut want = 0;
@@ -134,11 +139,12 @@ fn m4r_z_matches_reference() {
                 let nw = spec.num_wires as usize;
                 for (p, panel) in z[t].chunks_exact(nw).enumerate() {
                     let mut want = vec![[0i16; TAU]; nw];
-                    let mut cols = vec![vec![0; nw]; k];
+                    let mut cols = vec![vec![0u64; nw.div_ceil(64)]; k];
                     for (a, coin) in alpha.iter().enumerate() {
                         for (w, row) in want.iter_mut().enumerate() {
-                            cols[a][w] = pw.wire_bit(t, p * k + a, w);
-                            let bit = i16::from(cols[a][w]);
+                            let b = pw.wire_bit(t, p * k + a, w);
+                            cols[a][w / 64] |= u64::from(b) << (w % 64);
+                            let bit = i16::from(b);
                             for j in 0..TAU {
                                 row[j] += bit * coin[j];
                             }
@@ -148,7 +154,7 @@ fn m4r_z_matches_reference() {
                     let mut explicit = vec![[0i16; TAU]; nw];
                     for (i, dst) in explicit.chunks_mut(TILE).enumerate() {
                         for (table, group) in tables.iter().zip(cols.chunks(8)) {
-                            table.bytes(dst, group, i * TILE);
+                            table.columns(dst, group, i * TILE);
                         }
                     }
                     assert_eq!(explicit, want);

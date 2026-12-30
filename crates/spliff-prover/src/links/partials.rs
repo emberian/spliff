@@ -48,16 +48,16 @@ fn accumulate(
 
 // Eight binary bytes, first byte becomes bit zero.
 #[inline]
-fn pack8(bytes: [u8; 8]) -> u8 {
+pub(super) fn pack8(bytes: [u8; 8]) -> u8 {
     (u64::from_le_bytes(bytes).wrapping_mul(0x0102_0408_1020_4080) >> 56) as u8
 }
 
-pub(super) fn contract(columns: &[Vec<u8>], weights: &[(usize, F)]) -> Vec<F> {
+pub(super) fn contract(columns: &[Vec<u64>], weights: &[(usize, F)]) -> Vec<F> {
     contract_rows(
         columns.len(),
         weights,
-        |a, i| columns[a][i],
-        |a, i| pack8(columns[a][i..i + 8].try_into().unwrap()),
+        |a, i| bit(&columns[a], i),
+        |a, i| word_slice(&columns[a], i, 8) as u8,
     )
 }
 
@@ -85,16 +85,8 @@ pub(crate) fn packed(op: &protocol::Opening, l: &Layout, tables: &[Vec<u64>]) ->
                 let mut part = contract_rows(
                     l.k,
                     &weights,
-                    |a, i| ((panel[a * stride + i / 64] >> (i % 64)) & 1) as u8,
-                    |a, i| {
-                        let word = a * stride + i / 64;
-                        let shift = i % 64;
-                        let mut byte = panel[word] >> shift;
-                        if shift > 56 {
-                            byte |= panel[word + 1] << (64 - shift);
-                        }
-                        byte as u8
-                    },
+                    |a, i| bit(panel, a * stride * 64 + i),
+                    |a, i| word_slice(panel, a * stride * 64 + i, 8) as u8,
                 );
                 if high[p] != F::ONE {
                     for v in &mut part {
@@ -238,6 +230,17 @@ mod tests {
         assert_eq!(packed(&op, &l, &tables), expected);
     }
 
+    fn pack(columns: &[Vec<u8>]) -> Vec<Vec<u64>> {
+        columns
+            .iter()
+            .map(|col| {
+                col.chunks(64)
+                    .map(|xs| xs.iter().rev().fold(0u64, |x, &b| 2 * x + u64::from(b)))
+                    .collect()
+            })
+            .collect()
+    }
+
     #[test]
     fn one_hot_bytes_across_reused_tables() {
         let mut tr = Transcript::new(&[31; 32], &[17; 32]);
@@ -256,7 +259,7 @@ mod tests {
             })
             .collect();
         let first = weights[..8].iter().fold(F::ZERO, |s, &(_, x)| s.add(x));
-        let result = contract(&columns, &weights);
+        let result = contract(&pack(&columns), &weights);
         for c in 0..128 {
             let mut expected = first.add(weights[8 + c % 8].1);
             if c == 127 {
@@ -271,7 +274,11 @@ mod tests {
         let mut tr = Transcript::new(&[51; 32], &[27; 32]);
         let weights: Vec<_> = (0..523)
             .map(|i| {
-                let row = if i < 16 { i } else { (i * 59) % 547 };
+                let row = match i {
+                    0..16 => i,
+                    16..24 => i + 45, // unaligned byte crossing bit 64
+                    _ => (i * 59) % 547,
+                };
                 (row, tr.draw_e4(b"partial"))
             })
             .collect();
@@ -289,9 +296,10 @@ mod tests {
                     .collect()
             })
             .collect();
+        let packed = pack(&columns);
         for k in [1, 8, 16, 64, 128] {
             for n in [0, 1, 7, 8, 16, 17, 256, 257, 523] {
-                let got = contract(&columns[..k], &weights[..n]);
+                let got = contract(&packed[..k], &weights[..n]);
                 for (col, &sum) in columns[..k].iter().zip(&got) {
                     let mut expected = F::ZERO;
                     for &(i, w) in &weights[..n] {

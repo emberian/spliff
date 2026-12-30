@@ -7,6 +7,28 @@ use spliff_verify::links::fold::Row;
 /// contiguous rows, then zero padding to the next 256-bit boundary.
 pub type TraceSink<'a> = dyn FnMut(usize, usize, &[u32]) -> Result<(), ProveError> + 'a;
 
+/// Adapter for callers of the original one-byte-per-bit commitment API.
+pub fn pack_binary(columns: &[Vec<u8>]) -> Result<(Vec<Vec<u64>>, usize), ProveError> {
+    let width = columns.first().ok_or(ProveError::Layout)?.len();
+    if width == 0 || columns.len() > 128 || columns.iter().any(|c| c.len() != width) {
+        return Err(ProveError::Layout);
+    }
+    let words = columns
+        .iter()
+        .map(|c| {
+            c.chunks(64)
+                .map(|bits| {
+                    bits.iter().rev().try_fold(0u64, |word, &b| match b {
+                        0 | 1 => Ok(2 * word + u64::from(b)),
+                        _ => Err(ProveError::InvalidRow),
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((words, width))
+}
+
 /// Standalone Stage 1, including all tables and partial panels. The
 /// transcript binds C before drawing J, then Y, G and any link claims
 /// before drawing a single shared K by 18 challenge. No panel beta.

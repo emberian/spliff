@@ -171,15 +171,16 @@ impl FusedTableEngine for VulkanRdnaEngine {
         }
         Ok(())
     }
-    fn commit_binary(
+    fn commit_binary_packed(
         &self,
-        columns: &[Vec<u8>],
+        columns: &[Vec<u64>],
+        width: usize,
         chunks: &[spliff_core::OneHotChunkSpec],
         _: PrivacyMode,
     ) -> Result<Vec<u32>, spliff_prover::ProveError> {
         use spliff_prover::ProveError;
         let gpu = self.gpu.lock().map_err(|_| ProveError::Layout)?;
-        spliff_cpu::global::commit(columns, chunks, |t| {
+        spliff_cpu::global::commit_packed(columns, width, chunks, |t| {
             panel::binary_tile(&gpu, t).map_err(|_| ProveError::Layout)
         })
     }

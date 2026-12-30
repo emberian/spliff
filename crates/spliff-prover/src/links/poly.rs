@@ -184,12 +184,10 @@ impl Matrix<'_> {
             Factor::Limbs(limbs) => {
                 let mut v = vec![F::ZERO; n];
                 for (i, dst) in v.iter_mut().take(self.l.n[t]).enumerate() {
-                    let row = self.row(t, i);
+                    let base = self.index(t, i);
+                    let col = &self.w[i % self.l.k];
                     for &(w, bits, c) in limbs {
-                        let x = row[w..w + bits]
-                            .iter()
-                            .rev()
-                            .fold(0u64, |x, &b| 2 * x + u64::from(b));
+                        let x = word_slice(col, base + w, bits);
                         *dst = dst.add(c.scale(x));
                     }
                 }
@@ -200,9 +198,8 @@ impl Matrix<'_> {
                 // Transpose the small wire alphabet before extension-field
                 // arithmetic. The delta limbs stay scalar on the first grid.
                 for (i, dst) in v.iter_mut().take(self.l.n[t]).enumerate() {
-                    let row = self.row(t, i);
                     for &(w, c) in weights {
-                        if row[w] != 0 {
+                        if self.wire_bit(t, i, w) != 0 {
                             *dst = dst.add(c);
                         }
                     }
@@ -211,6 +208,24 @@ impl Matrix<'_> {
             }
         }
     }
+    // A plane runs across columns at a fixed wire, the transpose of
+    // the contiguous bytes used by partials. Share the index calculation
+    // across eight rows and use the zero padding in the last panel.
+    fn plane(&self, t: usize, wire: usize, n: usize) -> Vec<u8> {
+        let mut bytes = vec![0; n / 8];
+        for (p, dst) in bytes.chunks_mut(self.l.k / 8).enumerate() {
+            let first = p * self.l.k;
+            if first >= self.l.n[t] {
+                break;
+            }
+            let index = self.index(t, first) + wire;
+            for (byte, cols) in dst.iter_mut().zip(self.w.as_chunks::<8>().0) {
+                *byte = partials::pack8(std::array::from_fn(|a| bit(&cols[a], index)));
+            }
+        }
+        bytes
+    }
+
     pub(super) fn products(&self, terms: &[Term]) -> Vec<Product> {
         terms
             .par_iter()
@@ -223,12 +238,9 @@ impl Matrix<'_> {
                 for f in &term.factors {
                     let mut planes = vec![];
                     if let Factor::W(weights) = f {
-                        if n >= 4096 && weights.len() <= 8 {
+                        if self.l.k >= 8 && n >= 4096 && weights.len() <= 8 {
                             for &(w, weight) in weights {
-                                let mut bytes = vec![0u8; n / 8];
-                                for row in 0..self.l.n[term.t] {
-                                    bytes[row / 8] |= self.row(term.t, row)[w] << (row % 8);
-                                }
+                                let bytes = self.plane(term.t, w, n);
                                 planes.push(Plane { weight, bytes });
                             }
                         }

@@ -88,19 +88,20 @@ impl FusedTableEngine for MetalAmxEngine {
         #[cfg(not(target_os = "macos"))]
         self.fallback.trace_table(spec, input, privacy, sink)
     }
-    fn commit_binary(
+    fn commit_binary_packed(
         &self,
-        columns: &[Vec<u8>],
+        columns: &[Vec<u64>],
+        width: usize,
         chunks: &[spliff_core::OneHotChunkSpec],
         privacy: PrivacyMode,
     ) -> Result<Vec<u32>, spliff_prover::ProveError> {
         #[cfg(target_os = "macos")]
         {
             let _ = privacy;
-            spliff_cpu::global::commit(columns, chunks, |t| self.binary_tile(t))
+            spliff_cpu::global::commit_packed(columns, width, chunks, |t| self.binary_tile(t))
         }
         #[cfg(not(target_os = "macos"))]
-        self.fallback.commit_binary(columns, chunks, privacy)
+        self.fallback.commit_binary_packed(columns, width, chunks, privacy)
     }
     fn prove_table_fused(
         &self,
