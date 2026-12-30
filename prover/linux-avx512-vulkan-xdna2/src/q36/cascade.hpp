@@ -80,6 +80,129 @@ template <class Consume> static vector<Pair> ringRounds(LinearTable &a, Consume 
     }
     return end;
 }
+// The first round consumes signed base-field digits. Read them directly
+// from the committed tables. Its interpolant fits in the old weight array,
+// so the large layer needs no second allocation or full-table transpose.
+struct DigitRows {
+    const vector<const i32 *> &x;
+    F *weights;
+    int height;
+    using Cubic = fp8::Cubic;
+    static Cubic load(const F *p) {
+        auto a = _mm512_loadu_si512(p);
+        auto b = _mm512_loadu_si512((const u64 *)p + 8);
+        auto c = _mm512_loadu_si512((const u64 *)p + 16);
+        auto column = [=](int j) {
+            auto ix =
+                _mm512_add_epi64(_mm512_setr_epi64(0, 3, 6, 9, 12, 15, 18, 21), fp8::broadcast(j));
+            return _mm512_mask_permutexvar_epi64(_mm512_permutex2var_epi64(a, ix, b),
+                                                 _mm512_cmpge_epi64_mask(ix, fp8::broadcast(16)), ix,
+                                                 c);
+        };
+        return {column(0), column(1), column(2)};
+    }
+    // |v| < 2^32. Negating the other factor keeps the IFMA input
+    // unsigned. At most 512 products enter either limb before reduction.
+    struct BaseSum {
+        Cubic lo{}, hi{};
+        void mac(__m512i v, Cubic y) {
+            auto neg = _mm512_movepi64_mask(v);
+            auto x = _mm512_abs_epi64(v);
+            auto add = [&](auto &l, auto &h, auto a) {
+                auto b = _mm512_mask_sub_epi64(a, neg, fp8::broadcast(prime), a);
+                l = _mm512_madd52lo_epu64(l, x, b);
+                h = _mm512_madd52hi_epu64(h, x, b);
+                h = _mm512_madd52lo_epu64(h, x, _mm512_srli_epi64(b, 52));
+            };
+            add(lo.a, hi.a, y.a);
+            add(lo.b, hi.b, y.b);
+            add(lo.c, hi.c, y.c);
+        }
+        F sum() const {
+            return Cubic{fp8::low(lo.a, hi.a), fp8::low(lo.b, hi.b), fp8::low(lo.c, hi.c)}.sum();
+        }
+    };
+    static __m512i digit(const i32 *p) {
+        return _mm512_cvtepi32_epi64(_mm256_loadu_si256((const __m256i *)p));
+    }
+    static Cubic scale(__m512i a, Cubic b) {
+        BaseSum s;
+        s.mac(a, b);
+        return {fp8::low(s.lo.a, s.hi.a), fp8::low(s.lo.b, s.hi.b), fp8::low(s.lo.c, s.hi.c)};
+    }
+    template <class Consume> vector<Pair> run(Consume consume) const {
+        int rows = height / D, groups = x.size() * D / 8;
+        CHECK(rows >= 4 && rows <= 1024);
+        vector<Round> sums(groups);
+        auto challenge = [&] {
+            Round total{};
+            for (auto v : sums)
+                total = total + v;
+            return fp8::Cubic::splat(consume(total));
+        };
+        par(groups, [&](int g) {
+            int col = g / 8, lane = g % 8 * 8;
+            auto p = x[col] + lane;
+            auto q = weights + col * height + lane;
+            BaseSum s0, s1, lead;
+            for (int i = 0; i < height; i += 2 * D) {
+                auto u = digit(p + i), v = digit(p + i + D);
+                auto a = load(q + i), b = load(q + i + D);
+                s0.mac(u, a);
+                s1.mac(v, b);
+                lead.mac(fp8::sub(u, v), a - b);
+            }
+            sums[g] = {s0.sum(), s1.sum(), lead.sum()};
+        });
+        Cubic r = challenge();
+        // Each worker owns one column so overwriting a pair of rows
+        // cannot race another worker reading adjacent coefficients.
+        par(x.size(), [&](int col) {
+            auto q = weights + col * height;
+            for (int i = 0; i < height; i += 2 * D) {
+                Pair8 block[D / 8];
+                for (int j = 0; j < D / 8; ++j) {
+                    int k = i + j * 8;
+                    auto u = digit(x[col] + k), v = digit(x[col] + k + D);
+                    auto a = load(q + k), b = load(q + k + D);
+                    auto t = scale(fp8::sub(v, u), r);
+                    u = fp8::add(u, _mm512_srai_epi64(u, 63) & fp8::broadcast(prime));
+                    t.a = fp8::canon(fp8::add(t.a, u));
+                    block[j] = {t, a + (b - a) * r};
+                }
+                memcpy(q + i, block, sizeof(block));
+            }
+        });
+        auto table = reinterpret_cast<Pair8 *>(weights);
+        for (int len = rows / 2; len > 1; len /= 2) {
+            par(groups, [&](int g) {
+                auto p = table + g / 8 * (height / 16) + g % 8;
+                Cubic s0{}, s1{}, lead{};
+                for (int j = 0; j < len; j += 2) {
+                    auto a = p + j * 8;
+                    if (len < rows / 2) {
+                        auto b = p + j * 16;
+                        a[0] = b[0].fold(b[8], r);
+                        a[8] = b[16].fold(b[24], r);
+                    }
+                    s0 = s0 + a[0].x * a[0].y;
+                    s1 = s1 + a[8].x * a[8].y;
+                    lead = lead + (a[0].x - a[8].x) * (a[0].y - a[8].y);
+                }
+                sums[g] = {s0.sum(), s1.sum(), lead.sum()};
+            });
+            r = challenge();
+        }
+        vector<Pair> end(groups * 8);
+        par(groups, [&](int g) {
+            auto p = table + g / 8 * (height / 16) + g % 8;
+            auto v = p[0].fold(p[8], r);
+            for (int j = 0; j < 8; ++j)
+                end[g * 8 + j] = v.lane(j);
+        });
+        return end;
+    }
+};
 #endif
 struct Linear {
     Tape &tape;
@@ -107,7 +230,8 @@ struct Linear {
     // A non-power-of-two tile count has implicit zero suffixes.
     // Recover the unmasked total from the first two endpoints, before
     // absorbing either. The final right operand is the folded linear form.
-    template <class Start> vector<Pair> run(Device *gpu, int len, LinearTable &a, Start start) {
+    template <class Start> vector<Pair> run(Device *gpu, int len, LinearTable &a, Start start,
+            const vector<const i32 *> *digits = nullptr, F *weights = nullptr) {
         auto consume = [&](Round raw) {
             if (point.empty())
                 claim = start(raw.at0 + raw.at1);
@@ -122,9 +246,10 @@ struct Linear {
         if (gpu) {
             end = gpu->linear(len, rounds, consume);
         } else {
-            CHECK(a.size() == sizeof(Pair) * len);
+            CHECK(digits || a.size() == sizeof(Pair) * len);
 #if defined(__AVX512F__) && defined(__AVX512IFMA__)
-            auto residual = ringRounds(a, consume);
+            auto residual = digits ? DigitRows{*digits, weights, a.rows * D}.run(consume)
+                                   : ringRounds(a, consume);
             Pair *in = residual.data();
             size_t n = residual.size();
 #else
@@ -170,7 +295,21 @@ struct Linear {
 struct Layer {
     vector<Matrix> list;
     int cols = 0;
-    vector<F> q;
+    struct Weights {
+        std::unique_ptr<Shared<F>> storage;
+        F *data() { return storage ? storage->p : nullptr; }
+        F &operator[](size_t i) { return (*storage)[i]; }
+        void resize(size_t n) {
+            if (storage) {
+                CHECK(storage->n == n);
+                return;
+            }
+            storage = std::make_unique<Shared<F>>(n);
+            par(ceildiv(n, 4096), [&](int i) {
+                std::fill_n(data() + 4096 * i, std::min<size_t>(4096, n - 4096 * i), F{});
+            });
+        }
+    } q;
     F target{};
     int add(int count) {
         int start = cols;
@@ -339,6 +478,11 @@ struct Cascade {
             images(step, m.x.data(), off, n);
         return off;
     }
+    double profileStart = ms();
+    void profile(const char *tag, int step) {
+        if (getenv("CONE_PROFILE"))
+            fprintf(stderr, "%s step=%d ms=%.3f\n", tag, step, ms() - profileStart);
+    }
     int images(int step, const i32 *x, int off, int n) {
         Table v;
         int b = imageBits(step + 1), d = imageDigits(step + 1);
@@ -356,6 +500,7 @@ struct Cascade {
             }
         }
 #endif
+        profile("image", step);
         return bind(step + 1, n * imageWidth(step) * d, std::move(v), true);
     }
     // Apply alpha to the challenges, preserving the separate B4
@@ -554,7 +699,10 @@ struct Cascade {
                         z[l * h + j] = digit[l];
                 }
             });
-            lift(engine.keys[step], acc, combinedImages(step, c), z);
+            auto sum = combinedImages(step, c);
+            profile("combined", step);
+            lift(engine.keys[step], acc, sum, z, engine.device);
+            profile("lift", step);
             if (engine.device) {
                 engine.device->uploadDigits(step + 1, dest(), z);
                 z.clear();
@@ -596,7 +744,9 @@ struct Cascade {
         vector<F> tmp(gpu ? liftLength(step) : 0);
         auto q = terminal ? terminal : l.q.data();
         auto weights = gpu ? tmp.data() : q + prev.z * h;
-        auto a = transpose(key, w);
+        profile("before transpose", step);
+        auto a = gpu ? gpu->transposeProducts(key.step, w) : transpose(key, w);
+        profile("transpose", step);
         par(prior / D, [&](int t) {
             for (int j = t * D; j < (t + 1) * D; ++j) {
                 F v = a[j] + prev.row[t] * y[j % D];
@@ -727,6 +877,7 @@ struct Cascade {
             }
 #endif
             equations(step, prev, step == 1 ? alpha : nullptr, blocks);
+            profile("equations", step);
             int h = height[step], cols = l.cols;
             bool terminal = step == last;
             int rows = terminal ? active : h;
@@ -774,7 +925,11 @@ struct Cascade {
             if (!terminal)
                 sc.prefix = bank[(step + 1) * bankSize - 1];
             int len = cols * D * (1 << nr);
-            LinearTable pairs(tape.prove && !gpu ? len : 0, 1 << nr, true);
+            bool direct = false;
+#if defined(__AVX512F__) && defined(__AVX512IFMA__)
+            direct = tape.prove && !gpu && !terminal;
+#endif
+            LinearTable pairs(tape.prove && !gpu && !direct ? len : 0, 1 << nr, true);
             if (pairs.n) {
 #if defined(__AVX512F__) && defined(__AVX512IFMA__)
                 par(len / 512, [&](int tile) {
@@ -821,7 +976,7 @@ struct Cascade {
                     require(bankTarget == check, "mask bank split");
                 }
                 return start;
-            });
+            }, direct ? &x : nullptr, l.q.data());
             vector<F> er, ec;
             if (tape.prove || terminal) {
                 er = eq(sc.point.data(), nr);
@@ -831,7 +986,7 @@ struct Cascade {
             if (tape.prove) {
                 CHECK(end.size() == 1);
                 value = end.front().y;
-                vector<F>().swap(l.q);
+                l.q.storage.reset();
             } else {
                 Point pt(step, sc.point, nr);
                 value = pt.images(layer[step - 1], prev, w, step == 1 ? alpha : nullptr, blocks,
@@ -846,6 +1001,7 @@ struct Cascade {
                         value = value + pt.field(bankOffset + i * 24) * weights[i];
                 }
             }
+            profile("sumcheck", step);
             if (!terminal) {
                 // Keep the verifier's equality tensor factored. Only the
                 // prover needs all columns of the integer opening.

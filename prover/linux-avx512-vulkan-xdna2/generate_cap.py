@@ -1,4 +1,4 @@
-"""Extract the shared Q36 arithmetic and opening for the two-column Linux profile."""
+"""Extract the shared Q36 arithmetic and opening for the Linux profile."""
 
 import sys
 from pathlib import Path
@@ -64,7 +64,10 @@ struct RoundFp3 { Fp3 at0,at1,leading; };
         part(src, "using K = K0_36;", "// One independent stream"),
         (here / "cap_key.inc").read_text(),
         part(src, "void randomize(", "// Only the deferred roots"),
-        part(src, "struct Wire {", "struct Bridge {"),
+        part(src, "struct Wire {", "#ifdef SPARK_PLANE_LIFT"),
+        part(src, '    Hash tr{"sparkprove/r36/cascade/v4', "#endif"),
+        part(src, "    double start = now_ms();", "#ifdef SPARK_PLANE_LIFT"),
+        part(src, "// Cross-field equality.", "struct Bridge {"),
         (here / "prefix.inc").read_text(),
         part(
             src,
@@ -111,12 +114,30 @@ struct RoundFp3 { Fp3 at0,at1,leading; };
                     continue;
                 auto a = weights[j / 64][3 * (j % 64) + c];""",
     )
+    # Support both the original square and the shared symmetric implementation.
+    if "        Gram sq{};" in s:
+        s = change(
+            s,
+            part(s, "        Gram sq{};", "        g = sq;") + "        g = sq;\n",
+            (here / "cap_square.inc").read_text(),
+        )
     s = change(
         s,
-        part(s, "        Gram sq{};", "        g = sq;") + "        g = sq;\n",
-        (here / "cap_square.inc").read_text(),
+        part(s, "    bool get_golomb_rice(", "    bool at_exact_end()"),
+        (here / "cap_rice.inc").read_text(),
     )
-    s = change(s, "sparkprove/r36/cascade/v4", "spliff/linux/q36/two-column/v1")
+    if "BitWriter canonical;" in s:
+        s = change(
+            s,
+            part(
+                s,
+                "            size_t pos = io.in.byte_pos;",
+                "            auto c = commit(id, z.data(), 1, n, rank, false, false);",
+            ),
+            """            require(io.in.get_golomb_rice(z.data(), z.size()) && io.in.at_exact_end() && bounded(z));
+""",
+        )
+    s = change(s, "sparkprove/r36/cascade/v4", "spliff/linux/q36/three-column/v1")
     s = s.replace("SPLIFF_CHECK(", "cap_check(")
     s = s.replace("sample_k0_36(", "cap_k0(").replace(
         "sample_challenge_c64(", "cap_challenge("

@@ -15,7 +15,7 @@ def check(which, out, small):
     binary = "cone" if small else "cone-v6"
     reference = {}
     for line in (
-        Path("q36-v7.sha256" if small else "q36-v6.sha256").read_text().splitlines()
+        Path("q36-v8.sha256" if small else "q36-v6.sha256").read_text().splitlines()
     ):
         digest, name = line.split()
         reference[name] = digest

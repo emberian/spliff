@@ -4,6 +4,7 @@
 #include <functional>
 
 #include "partial.hpp"
+#include "ifma.hpp"
 #include "ntt.hpp"
 
 namespace pcs {
@@ -159,10 +160,16 @@ struct KeyMap {
 #else
     vector<u64> a, freq;
     std::unique_ptr<Key> b4;
+#if defined(ZEN) && !defined(VULKAN)
+    std::unique_ptr<BinaryCommit> binary;
+#endif
     explicit KeyMap(int step)
         : step(step), n(stride(step)), cols(imageWidth(step)), a(size_t(n) / D * cols) {
         if (!step) {
             b4 = std::make_unique<Key>(H);
+#if defined(ZEN) && !defined(VULKAN)
+            binary = std::make_unique<BinaryCommit>(*b4);
+#endif
             par(H / D, [&](int t) {
                 for (int k = 0; k < CW; ++k) {
                     int r = 4 * (k % D) + (k / D) % 4 - t % 4;
@@ -310,6 +317,8 @@ struct Matrix {
 struct Carry;
 struct Device {
     virtual void images(int step, int off, int n, int dst, vector<Image> &raw) = 0;
+    virtual vector<i64> liftProducts(int step, const vector<i64> &z) = 0;
+    virtual vector<F> transposeProducts(int step, const vector<F> &w) = 0;
     virtual vector<i64> b4Sum(const vector<i32> &c) = 0;
     virtual void uploadDigits(int step, int off, const Table &x) = 0;
 #ifdef SPLIFF_Q36_V6
@@ -344,6 +353,9 @@ struct Engine {
     Table b4Images(const i32 *packed, int count) {
         auto &k = *keys[0].b4;
         Table v(size_t(count) * CW);
+#if defined(ZEN) && !defined(VULKAN)
+        keys[0].binary->run(reinterpret_cast<const u64 *>(packed), count, (u32 *)v.data());
+#else
         Shared<u32> permuted(size_t(count) * (H / 32));
         par(count, [&](int j) {
             auto x = (const u64 *)packed + size_t(j) * H / 64;
@@ -356,9 +368,6 @@ struct Engine {
                     y[r + i] = a;
                 }
         });
-#ifdef ZEN
-        ZenCommit(k, count / K).run(permuted.p, (u32 *)v.data());
-#else
         commitCPU(k, permuted.p, (u32 *)v.data(), count / K);
 #endif
         par(count, [&](int j) {
@@ -380,7 +389,20 @@ struct Engine {
     vector<Image> commit(int level, const i32 *x, int n) {
         auto &key = keys[level];
         vector<Image> cm(n);
-        par(n, [&](int j) { cm[j] = key.apply(x + size_t(j) * key.n); });
+        int first = 0;
+#if defined(__AVX512IFMA__) && !defined(VERIFIER_ONLY) && !defined(VULKAN)
+        if (n >= 4 * omp_get_max_threads()) {
+            first = n / 4 * 4;
+            par(first / 4, [&](int t) {
+                FourImages tile;
+                tile.apply(x + size_t(t) * 4 * key.n, key.n, key.freq.data(), &cm[t * 4]);
+            });
+        }
+#endif
+        par(n - first, [&](int i) {
+            int j = first + i;
+            cm[j] = key.apply(x + size_t(j) * key.n);
+        });
         return cm;
     }
     static Table reset(const i64 *x, int n, int b, int planes) {

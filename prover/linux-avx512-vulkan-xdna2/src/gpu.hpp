@@ -42,7 +42,7 @@ struct Gpu
 #ifdef ARITY
     Buffer upload, readback, w, v, wt, raw, y, g, alpha, z, mix, point, a, b, partial, hamlut, scratch,
         b4Key, b4Tw, b4Inv, b4Lut, values, imageBuf, vf;
-    Buffer layer[pcs::last + 1], keysGPU[pcs::last + 1], io, constants, params, signs,
+    Buffer coeff[pcs::last], layer[pcs::last + 1], keysGPU[pcs::last + 1], io, constants, params, signs,
         challenges, poly, mixColumns;
     bool binaryOpening{};
 #else
@@ -113,7 +113,7 @@ struct Gpu
 #ifdef ARITY
         CHECK(use32 && (sg.supportedOperations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) &&
               (sg.supportedOperations & VK_SUBGROUP_FEATURE_BALLOT_BIT) &&
-              (sg.supportedOperations & VK_SUBGROUP_FEATURE_VOTE_BIT) && lim.maxComputeSharedMemorySize >= 65536 &&
+              (sg.supportedOperations & VK_SUBGROUP_FEATURE_VOTE_BIT) && lim.maxComputeSharedMemorySize >= 32768 &&
               lim.maxComputeWorkGroupInvocations >= 512 && lim.maxComputeWorkGroupSize[0] >= 512 &&
               lim.maxPerStageDescriptorStorageBuffers >= 5);
 #else
@@ -208,7 +208,7 @@ struct Gpu
             "AUX",        "SIGNS",      "BRIDGE",     "SIDE",        "CHECKSIDE",
             "MERGEROW",   "OPENROW",    "COMBINEZ",   "ROWTABLE",    "FOLDSUM",
             "IMGQ",       "EVALQ",      "DIGITROUND", "DIGITINTERP", "PACK",
-            "BANKQ",      "TARGET"};
+            "BANKQ",      "TARGET", "LIFT", "DUAL"};
 #else
         const char *prefix = "";
         const char *shaders[] = {"SWIZZLE", "COMMIT", "COMBINE", "FIRST",
@@ -439,12 +439,32 @@ struct Gpu
             std::copy_n(key.n[i].inv, 256, inv + i * 256);
         begin();
         send(constants, RC);
-        send(b4Key, key.compressed.p);
+        vector<u32> byteKey(key.compressed.n);
+        par(64, [&](int group) {
+            for (int r = 0; r < L; r += 4)
+                for (int h = 0; h < Rank; ++h)
+                    for (int f = 0; f < 8; ++f) {
+                        auto dst = &byteKey[(((group * (L / 4) + r / 4) * Rank + h) * 8 + f) * 4];
+                        for (int j = 0; j < 4; ++j) {
+                            u32 x = key.key[((group * L + r + j) * 8 + f) * Rank + h].w;
+                            for (int b = 0; b < 4; ++b)
+                                reinterpret_cast<u8 *>(dst + b)[j] = x >> (8 * b);
+                        }
+                    }
+        });
+        send(b4Key, byteKey.data());
         send(b4Lut, key.lut.p);
         send(b4Tw, key.tw.p);
         send(b4Inv, inv);
         submit();
         wait();
+        for (int i = 0; i < pcs::last; ++i) {
+            alloc(coeff[i], keys[i].a.size() * sizeof(u64));
+            begin();
+            send(coeff[i], keys[i].a.data());
+            submit();
+            wait();
+        }
         for (int i = 1; i <= pcs::last; i++) {
             begin();
             send(keysGPU[i], keys[i].freq.data());

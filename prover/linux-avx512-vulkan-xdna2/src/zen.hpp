@@ -32,6 +32,9 @@ static inline void butterfly(Z &a, Z &b, Shoup w, Z p) {
     a = plus32(x, y);
     b = minus32(plus32(x, p), y);
 }
+#if defined(SPLIFF_Q36) && defined(ARITY)
+#include "b4_vnni.hpp"
+#endif
 // Each panel holds 16 columns of 32 rings. Transpose the two rings in
 // each cache line once. An octant then contains 32 bits spaced eight
 // apart, in coefficient order. The first five NTT levels are eight

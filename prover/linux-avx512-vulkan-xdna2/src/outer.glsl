@@ -2,8 +2,15 @@
 // with aligned zero suffixes supplied by the host dispatch schedule.
 #define S int64_t
 F baseMul(F f,U x){return F(prod(f.a,x),prod(f.b,x),prod(f.c,x));}
-U radix(U x){return ((x<<16)&P)|(x>>45);}
-U radix8(U x){return ((x<<8)&P)|(x>>53);}
+// Keep the 61-bit rotate explicit in 32-bit words. Some drivers
+// truncate the high word of a conditional 64-bit shift in EVALQ.
+U rotate61(U x,uint n){
+    uvec2 a=unpackUint2x32(x);
+    return packUint2x32(uvec2((a.x<<n)|(a.y>>(29-n)),
+                              ((a.y<<n)|(a.x>>(32-n)))&0x1fffffffu));
+}
+U radix(U x){return rotate61(x,16);}
+U radix8(U x){return rotate61(x,8);}
 F nextDigit(F f){return F(radix(f.a),radix(f.b),radix(f.c));}
 F advanceDigit(F f,bool small){
     return small?F(radix8(f.a),radix8(f.b),radix8(f.c)):nextDigit(f);
@@ -77,7 +84,7 @@ void main(){
 #ifdef BRIDGE
 shared Pair tile[8*33];
 #else
-shared Pair tile[32*33];
+shared Pair tile[16*33];
 #endif
 void transposePair(uint j,Pair v){
     tile[(j/32)*33+j%32]=v;
@@ -181,16 +188,16 @@ void main(){
 // The folded B4 coefficients are signed words. Keep a full i64
 // accumulator through the fold, including the negacyclic wrap.
 IN(0,int,x);IN(1,int,c);OUT(2,S,z);
-shared int challenge[64];
+shared int challenge[128];
 void main(){
     S acc=0;
     for(uint i=G.y;i<pc.size;i+=pc.tiles){
-        if(L<64)challenge[L]=c[i*64+L];
+        int a=c[i*64+L%64];
+        challenge[L]=L<64?-a:a;
         barrier();
         uint at=i*pc.step+(I&~63u);
-        for(uint k=0;k<64;k++){
-            int v=challenge[(I-k)&63u];
-            acc+=signedProduct(x[at+k],k<=I%64?v:-v);
+        [[unroll]] for(uint k=0;k<64;k++){
+            acc+=signedProduct(x[at+k],challenge[64+I%64-k]);
         }
         barrier();
     }
@@ -207,12 +214,16 @@ void main(){
 #endif
 #ifdef IMGQ
 IN(0,int,c);IN(1,F,w);OUT(2,F,q);
+shared int signedC[128];
 void main(){
     Acc d=zeros();
     uint col=pc.step+G.x,k0=G.y*128+L;
-    for(uint k=0;k<64;k++){
-        int v=c[col*64+((k-L)&63u)];
-        mac(d,w[(k0&~63u)+k],k<L%64?v:-v);
+    int t=c[col*64+L%64];
+    signedC[L]=L<64?t:-t;
+    barrier();
+    for(uint k=0;k<64;k+=4){
+        [[unroll]] for(uint i=0;i<4;i++)
+            mac(d,w[(k0&~63u)+k+i],signedC[64+k+i-L%64]);
     }
     F f=result(d);
     for(uint j=0;j<pc.tiles;j++){
@@ -270,17 +281,17 @@ void main(){
 #ifdef PACK
 IN(0,int,x);IN(1,F,q);OUT(2,Pair,pairs);
 void main(){
-    uint first=G.x*1024;
-    for(uint j=L;j<1024;j+=128){
+    uint first=G.x*512;
+    for(uint j=L;j<512;j+=128){
         uint i=first+j,col=i/pc.size,k=i%pc.size;
         int v=k<pc.tiles?x[col*pc.step+k]:0;
         F wt=k<pc.pad?q[col*pc.pad+k]:zero;
         transposePair(j,Pair(F(fromInt(v),0,0),wt));
     }
     barrier();
-    for(uint j=L;j<1024;j+=128)
-        pairs[(first/pc.size)*pc.size+j/16*(pc.size/64)+(first%pc.size)/64+j%16]
-            =tile[(j%16)*66+(j/16)/32+j/16];
+    for(uint j=L;j<512;j+=128)
+        pairs[(first/pc.size)*pc.size+j/8*(pc.size/64)+(first%pc.size)/64+j%8]
+            =tile[(j%8)*66+(j/8)/32+j/8];
 }
 #endif
 #ifdef BANKQ
@@ -310,5 +321,50 @@ void main(){
     }
     F diagonal=baseMul(gamma[0],g[I*pc.size+I]);
     outcome[I]=mul(wt[I].x,sub(result(d),diagonal));
+}
+#endif
+#ifdef LIFT
+// Split z into balanced 32-bit halves. Sum the three 12-bit key
+// planes over disjoint sets of rings. The host joins the halves in
+// 128 bits and still checks exact divisibility and both endpoint carries.
+IN(0,U,key);IN(1,ivec2,z);OUT(2,S,partial);
+void main(){
+    S lo[3],hi[3];
+    [[unroll]] for(uint l=0;l<3;l++)lo[l]=hi[l]=0;
+    for(uint r=G.y;r<pc.size;r+=pc.tiles){
+        for(uint j=0;j<64;j++){
+            ivec2 v=z[64*r+j];
+            v.y+=int(v.x<0);
+            U a=key[r*pc.step+(I&~63u)+((I-j)&63u)];
+            [[unroll]] for(uint l=0;l<3;l++){
+                int e=int(a>>(12*l))&4095;
+                if(j>I%64)e=-e;
+                lo[l]+=signedProduct(v.x,e);
+                hi[l]+=signedProduct(v.y,e);
+            }
+        }
+    }
+    [[unroll]] for(uint l=0;l<3;l++){
+        partial[(6*G.y+2*l)*pc.step+I]=lo[l];
+        partial[(6*G.y+2*l+1)*pc.step+I]=hi[l];
+    }
+}
+#endif
+#ifdef DUAL
+// Transpose the same negacyclic map with independent limb weights.
+// At most 3*4096 products of 12- and 31-bit values per accumulator.
+IN(0,U,key);IN(1,F,w);OUT(2,F,dst);
+void main(){
+    Acc d=zeros();
+    for(uint col=0;col<pc.step;col+=64){
+        for(uint j=0;j<64;j++){
+            U a=key[(I/64)*pc.step+col+((j-I)&63)];
+            [[unroll]] for(uint l=0;l<3;l++){
+                int e=int(a>>(12*l))&4095;
+                mac(d,w[l*pc.step+col+j],j<I%64?-e:e);
+            }
+        }
+    }
+    dst[I]=result(d);
 }
 #endif

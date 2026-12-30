@@ -10,30 +10,39 @@ namespace pcs {
 inline int liftLength(int step) {
     return height[step - 1] * planes(step) + imageWidth(step - 1) * limbs * liftDigits(step);
 }
-inline void lift(const KeyMap &key, const vector<i64> &z, const vector<i64> &sum, Table &v) {
+inline void lift(const KeyMap &key, const vector<i64> &z, const vector<i64> &sum, Table &v,
+                 Device *gpu = nullptr) {
     int next = key.step + 1, digits = liftDigits(next), cols = key.cols;
     int at = v.size();
     v.resize(liftLength(next));
     CHECK(at == key.n * planes(next) && int(sum.size()) == cols);
+    auto partial = gpu ? gpu->liftProducts(key.step, z) : vector<i64>{};
     par(cols / D, [&](int poly) {
         i128 row[limbs][D]{};
         // Signed 32-bit halves keep the accumulations in 64 bits
         // even for a full B4 digit column.
         i64 lo[limbs][D]{}, hi[limbs][D]{};
-        for (int t = 0; t < key.n / D; ++t) {
-            auto a = key.a.data() + t * cols + poly * D;
-            for (int h = 0; h < limbs; h++) {
-                i32 ext[2 * D];
-                for (int j = 0; j < D; j++) {
-                    ext[D + j] = limb(a[j], h);
-                    ext[j] = -ext[D + j];
-                }
-                for (int j = 0; j < D; j++) {
-                    i64 x = z[t * D + j];
-                    i32 l = x, r = (x - l) >> 32;
-                    for (int k = 0; k < D; k++) {
-                        lo[h][k] += i64(l) * ext[D - j + k];
-                        hi[h][k] += i64(r) * ext[D - j + k];
+        if (gpu) {
+            for (int i = 0; i < limbs; ++i) {
+                std::copy_n(&partial[2 * i * cols + poly * D], D, lo[i]);
+                std::copy_n(&partial[(2 * i + 1) * cols + poly * D], D, hi[i]);
+            }
+        } else {
+            for (int t = 0; t < key.n / D; ++t) {
+                auto a = key.a.data() + t * cols + poly * D;
+                for (int h = 0; h < limbs; h++) {
+                    i32 ext[2 * D];
+                    for (int j = 0; j < D; j++) {
+                        ext[D + j] = limb(a[j], h);
+                        ext[j] = -ext[D + j];
+                    }
+                    for (int j = 0; j < D; j++) {
+                        i64 x = z[t * D + j];
+                        i32 l = x, r = (x - l) >> 32;
+                        for (int k = 0; k < D; k++) {
+                            lo[h][k] += i64(l) * ext[D - j + k];
+                            hi[h][k] += i64(r) * ext[D - j + k];
+                        }
                     }
                 }
             }

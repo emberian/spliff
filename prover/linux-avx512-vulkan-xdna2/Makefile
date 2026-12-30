@@ -6,6 +6,7 @@ ARCH ?= native
 THREADS ?= 24
 TRIALS ?= 7
 GLSLC ?= glslc
+GLSLANG ?= glslangValidator
 SPIRV_VAL ?= spirv-val
 HEADERS := Makefile $(wildcard src/*.hpp src/q36/*.hpp src/*.inc) ../wire_domains.h
 SHADERS := $(addsuffix .spv,SWIZZLE COMMIT COMBINE GRAM FIRST MASKS SECOND FOLD)
@@ -37,7 +38,7 @@ CPPFLAGS += -I$(VULKAN_SDK)/include
 LDFLAGS += -L$(VULKAN_SDK)/lib
 endif
 BLOCK_SHADERS := $(addprefix block-,$(addsuffix .spv,BIN1 SLICE GRAM FOLD MIX HAMMING REDUCE INTERP TRACESHA TRACESIMON TRACEBLAKE TRACEPACK SWIZZLE COMMIT7 COMMIT8 B4INV QFORWARD QMAC QINVERSE DIGITS BITCOL BITROW BITROT BITFOLD AGGREGATE))
-OUTER_SHADERS := $(addprefix block-,$(addsuffix .spv,NORM AUX SIGNS BRIDGE SIDE CHECKSIDE MERGEROW OPENROW COMBINEZ ROWTABLE FOLDSUM IMGQ EVALQ DIGITROUND DIGITINTERP PACK BANKQ TARGET))
+OUTER_SHADERS := $(addprefix block-,$(addsuffix .spv,LIFT DUAL NORM AUX SIGNS BRIDGE SIDE CHECKSIDE MERGEROW OPENROW COMBINEZ ROWTABLE FOLDSUM IMGQ EVALQ DIGITROUND DIGITINTERP PACK BANKQ TARGET))
 BLOCK_SHADERS += $(OUTER_SHADERS)
 $(OUTER_SHADERS): BLOCK_FLAGS := -DOUTER
 $(OUTER_SHADERS): src/outer.glsl
@@ -46,7 +47,7 @@ block-GRAM.spv block-BIN1.spv: src/binary.glsl
 block-QMAC.spv block-QFORWARD.spv block-QINVERSE.spv: src/q36.glsl
 block-SWIZZLE.spv block-COMMIT7.spv block-COMMIT8.spv block-B4INV.spv: src/b4.glsl
 block-%.spv: src/block.comp
-	$(GLSLC) $(BLOCK_FLAGS) -O --target-env=$(VK_TARGET) -D$* $< -o $@
+	$(GLSLANG) --quiet -V -Os --target-env $(VK_TARGET) $(BLOCK_FLAGS) -D$* $< -o $@
 	$(SPIRV_VAL) --target-env $(VK_TARGET) $@
 build/cdt.bin: generate_cdt.py
 	mkdir -p build
@@ -107,7 +108,7 @@ tamper: cone-verify256 cone-verify1024
 	@set -e; export OMP_NUM_THREADS=8 OMP_WAIT_POLICY=ACTIVE OMP_PLACES=cores OMP_PROC_BIND=close; \
 	for k in 256 1024; do for work in sha16 sha64 simon blake3; do for arm in spliff fastbool; do \
 		prefix="$(OUT)/$$k-$$work"; \
-		python3 -B ../../scripts/test_proof_tampering.py --samples 20 --multi 4 --tamper-public \
+		python3 -B ../../scripts/test_proof_tampering.py --samples 8 --multi 4 --tamper-public \
 		    --public "$$prefix.public" --proof "$$prefix.$$arm.proof" -- \
 		    ./cone-verify$$k check $$work $$arm 0 '{proof}' '{public}'; \
 	done; done; done

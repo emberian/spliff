@@ -26,7 +26,7 @@ struct Coins {
 struct Tape {
     bool prove;
 #ifdef SPLIFF_Q36_CAP
-    Hash h{"spliff/private/b4-q36/v7"};
+    Hash h{"spliff/private/b4-q36/v8"};
     static constexpr size_t limit = 131072;
 #elif defined(SPLIFF_Q36_V6)
     Hash h{"spliff/private/b4-q36/v6"};

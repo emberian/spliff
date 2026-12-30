@@ -64,6 +64,11 @@ constexpr u32 P[] = {2147483137, 2147478017};
         }                                                                                               \
     } while (0)
 template <class F> void par(int n, F fn) {
+    if (omp_in_parallel()) {
+        for (int i = 0; i < n; ++i)
+            fn(i);
+        return;
+    }
 #pragma omp parallel for schedule(dynamic, 1) if (n > 1 && omp_get_max_threads() > 1)
     for (int i = 0; i < n; i++)
         fn(i);

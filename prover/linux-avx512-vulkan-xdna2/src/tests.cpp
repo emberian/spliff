@@ -99,6 +99,28 @@ static void matrices() {
 #else
     commitCPU(key, w.p, c.p, 1);
 #endif
+#ifdef ZEN
+    // Feed coset-major words straight to the VNNI path. Include both
+    // extreme binary panels, one isolated bit per coset and dense inputs.
+    vector<u64> cosets(16 * H / 64);
+    Hash("coset panels").expand(cosets.data(), cosets.size() * 8);
+    std::fill_n(cosets.begin(), H / 64, 0);
+    std::fill_n(cosets.begin() + H / 64, H / 64, ~0ull);
+    for (int s = 0; s < 4; ++s) {
+        auto p = &cosets[(s + 2) * H / 64];
+        std::fill_n(p, H / 64, 0);
+        p[H / 64 - 4 + s] = 1ull << 63;
+    }
+    vector<u32> got(16 * CW);
+    BinaryCommit(key).run(cosets.data(), 16, got.data());
+    for (int j = 0; j < 16; ++j) {
+        array<u32, CW> ref;
+        imageBoth(key, L, [&](int i) {
+            return int((cosets[j * H / 64 + i / 256 * 4 + i % 4] >> (i % 256 / 4)) & 1);
+        }, ref.data());
+        CHECK(std::equal(ref.begin(), ref.end(), got.begin() + j * CW));
+    }
+#endif
     // The separate block B4 map must commute with folding at every
     // coordinate of both moduli, including the last polynomial.
     static_assert(CW == 2 * Rank * 256 && Rank == (K == 256 ? 7 : 8));
@@ -287,6 +309,22 @@ static void rings() {
         for (int k = 0; k < D; k++)
             x[t * D + k] = int(s.limb() & 65535) - 32768;
     Image cm = key.apply(x.data());
+#if defined(__AVX512IFMA__)
+    // Compare all digit extremes, dense products and a partially filled
+    // final tile against the one-column path with scalar reductions.
+    for (int level : {1, last}) {
+        KeyMap m(level);
+        vector<i32> columns(4 * m.n);
+        Hash("Q36 dense columns").expand(columns.data(), columns.size() * sizeof(i32));
+        std::fill_n(columns.begin(), m.n, INT32_MIN);
+        std::fill_n(columns.begin() + m.n, m.n, INT32_MAX);
+        array<Image, 4> got;
+        FourImages tile;
+        tile.apply(columns.data(), m.n, m.freq.data(), got.data());
+        for (int j = 0; j < 4; ++j)
+            CHECK(m.apply(columns.data() + j * m.n) == got[j]);
+    }
+#endif
     vector<i64> z(x.begin(), x.end()), sum(cm.begin(), cm.end());
     for (int i = 0; i < width; i++) {
         i128 v = 0;
@@ -395,6 +433,50 @@ static void checkGram() {
     }
 }
 
+// Compare the streaming decoder with the exhaustive cost search, including
+// a tie at k=0 and vectors where the quotient cap excludes small k.
+static void checkRice() {
+    for (auto zz : {vector<u64>{0}, vector<u64>{1}, vector<u64>{2},
+                    vector<u64>{4096, 4097, 0, 0, 0, 0}, vector<u64>{(1ull << 39) - 1, 1ull << 39},
+                    vector<u64>{0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 31, 32, 63}}) {
+        int best = cap::golomb_rice_canonical_k(zz.data(), zz.size());
+        for (int k = 0; k <= cap::GOLOMB_RICE_MAX_K; ++k) {
+            if ((*std::max_element(zz.begin(), zz.end()) >> k) > cap::GOLOMB_RICE_MAX_Q)
+                continue;
+            cap::BitWriter writer;
+            writer.put_byte(k);
+            for (u64 v : zz) {
+                for (u64 j = 0; j < (v >> k); ++j)
+                    writer.put_bits(1, 1);
+                writer.put_bits(0, 1);
+                if (k)
+                    writer.put_bits(v & ((1ull << k) - 1), k);
+            }
+            int pad = writer.bits;
+            writer.flush_bits();
+            auto decode = [&](size_t n) {
+                cap::BitReader reader(writer.buf.data(), n);
+                vector<i64> values(zz.size());
+                if (!reader.get_golomb_rice(values.data(), values.size()) || !reader.at_exact_end())
+                    return false;
+                for (size_t j = 0; j < zz.size(); ++j)
+                    CHECK(cap::golomb_rice_zigzag(values[j]) == zz[j]);
+                return true;
+            };
+            CHECK(decode(writer.buf.size()) == (best == k));
+            CHECK(!decode(writer.buf.size() - 1));
+            if (pad) {
+                writer.buf.back() |= 128;
+                CHECK(!decode(writer.buf.size()));
+            }
+        }
+    }
+    vector<u8> malformed(515, 255);
+    malformed[0] = 0;
+    cap::BitReader reader(malformed.data(), malformed.size());
+    i64 x;
+    CHECK(!reader.get_golomb_rice(&x, 1));
+}
 static void prefixOpening() {
     using Root = array<u8, cap::Opening::rootBytes>;
     array<Root, 2> roots{};
@@ -457,6 +539,7 @@ int main() {
     terminalChecks();
 #ifdef SPLIFF_Q36_CAP
     checkGram();
+    checkRice();
     prefixOpening();
     printf("PASS K=%d Q36 row bounds, signed prefix lift, target, order and framing\n", K);
 #endif

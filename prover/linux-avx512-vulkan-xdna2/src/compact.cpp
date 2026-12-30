@@ -64,7 +64,10 @@ static Digest statement(Tape &t, const Statement &s, const Dag &d, bool fast, bo
     t.h.put(pcs::Q36);
 #ifdef SPLIFF_Q36_V6
 #ifdef SPLIFF_Q36_CAP
-    t.h.put(7u);
+    t.h.put(8u);
+    t.h.put(compact36::cols);
+    t.h.put(compact36::ranks);
+    t.h.put(compact36::planes);
     t.h.put(compact36::LeafRank);
     t.h.put(compact36::LeafBlind);
     t.h.put(compact36::Wide);

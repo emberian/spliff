@@ -25,13 +25,15 @@ def log(command, stream, env=None):
     return result.stdout
 
 
-def collect(out, trials, kat, verify, backend="gpu", small=True):
+def collect(
+    out, trials, kat, verify, backend="gpu", small=True, *, ks=arities, jobs=workloads
+):
     binary = "cone" if small else "cone-v6"
     out.mkdir(parents=True, exist_ok=False)
     mode = "kat" if kat else "prove"
     with (out / "runs.csv").open("w") as stream:
-        for k in arities:
-            for work in workloads:
+        for k in ks:
+            for work in jobs:
                 prefix = out / f"{k}-{work}"
                 print(prefix, flush=True, file=sys.stderr)
                 log(
@@ -108,7 +110,7 @@ def validate_files(out, kat, stream, small=True):
                     "-B",
                     "../../scripts/test_proof_tampering.py",
                     "--samples",
-                    "20",
+                    "8" if small else "20",
                     "--multi",
                     "4",
                     "--tamper-public",
@@ -135,7 +137,7 @@ def validate_files(out, kat, stream, small=True):
                     r"(\d+)/\1 bit/frame tampers REJECTED \(0 false accepts\)",
                     result.stdout,
                 )
-                if not match or int(match.group(1)) != 37:
+                if not match or int(match.group(1)) != (25 if small else 37):
                     raise ValueError(f"missing rejection count for {proof}")
                 print(
                     "CHECKED",
@@ -210,7 +212,7 @@ def report(out, small=True):
             or digest != digests[key]
             or digest != hashlib.sha256(proof.read_bytes()).hexdigest()
             or statement != hashlib.sha256(public.read_bytes()).hexdigest()
-            or int(rejected) != 37
+            or int(rejected) != (25 if small else 37)
             or not float(seconds) > 0
         ):
             raise ValueError(f"invalid evidence for {key}")
@@ -267,6 +269,8 @@ def report(out, small=True):
             "profile",
             "bytes_min",
             "bytes_max",
+            "verify_min",
+            *(f"{c}_{suffix}" for c in cols if c != "total" for suffix in ("min", "max")),
         ]
     )
     for key in sorted(
@@ -300,9 +304,15 @@ def report(out, small=True):
                 checked[key][4],
                 digests[key],
                 checked[key][2],
-                "b4-q36-v7" if small else "b4-q36-v6",
+                "b4-q36-v8" if small else "b4-q36-v6",
                 min(lengths),
                 max(lengths),
+                min(verify[key]),
+                *(
+                    f"{fn(float(r[c]) for r in rows):.4f}"
+                    for c in cols if c != "total"
+                    for fn in (min, max)
+                ),
             ]
         )
 

@@ -9,6 +9,7 @@ No inference about hardness, extraction or a hidden witness is made here.
 import argparse
 import csv
 import math
+import re
 import subprocess
 from pathlib import Path
 from typing import NamedTuple
@@ -90,7 +91,7 @@ def algebra(p, layers):
         and pow(q, 4, 128) != 1,
         "root and order",
     )
-    # The two-column challenge has magnitudes up to three.
+    # The opening challenge has magnitudes up to three.
     check(all(slots**4 * b**slots < q for b in (2, 4, 6)), "unit bound")
     n = d * p["rank"]
     check(
@@ -206,6 +207,12 @@ class Bounds(NamedTuple):
     variance: int
 
 
+V8 = ((16, 1756, 3), (8, 992, 2), (6, 790, 2), (5, 688, 2), (3, 472, 0))
+# Wire accounting only. The shared challenge sampler has no row_op(1).
+# For one column the individual challenge ceiling ColumnOp applies.
+ONE_COLUMN = ((32, 3210, 3), (12, 1378, 2), (6, 790, 2), (4, 580, 3), (1, 289, 0))
+
+
 def schedule(p, size, prefixes):
     d, q = p["D"], p["q"]
     root, blind, leaf = p["prefix_rank"], p["prefix_blind"], p["leaf_rank"]
@@ -241,15 +248,27 @@ def schedule(p, size, prefixes):
     )
     hops = [line.split() for line in data.splitlines()]
     check(len(hops) == p["steps"], "compiled schedule")
+    bounds, folds = model(p, size, prefixes, V8)
+    for i, expected in enumerate(folds):
+        check(
+            hops[i][0] == "hop" and tuple(map(int, hops[i][1:])) == expected,
+            f"compiled fold {i}",
+        )
+    check(bounds.upper < p["limit"] == 131072, "wire limit")
+    return bounds
+
+
+def model(p, size, prefixes, steps):
+    d, q = p["D"], p["q"]
+    root, blind, leaf = p["prefix_rank"], p["prefix_blind"], p["leaf_rank"]
+    folds = []
     small, digit = d * p["small"] ** 2, d * (p["base"] // 2) ** 2
     limits = []
     for n, b in prefixes:
         limits += [d * b * b] * n + [small] * blind
     limits += [small] * p["aux"] + [digit] * p["lift_pad"]
     size += len(prefixes) * root * 288 + p["reps"] * ceildiv(7 * 36, 8)
-    for i, (m, row, dz) in enumerate(
-        ((32, 3210, 3), (12, 1378, 2), (6, 790, 2), (4, 580, 2), (2, 356, 0))
-    ):
+    for m, row, dz in steps:
         rank = 5 if dz else leaf
         h = ceildiv(len(limits), m)
         slots = lg(h) + 3
@@ -292,11 +311,7 @@ def schedule(p, size, prefixes):
                 var >= 144 * shift and 4 * 196 * var < q * q,
                 "leaf shift or coordinate bound",
             )
-        expected = (m, rank, dz, h, rounds, masks, n, cm, ev, row, shift, var, a, b)
-        check(
-            hops[i][0] == "hop" and tuple(map(int, hops[i][1:])) == expected,
-            f"compiled fold {i}",
-        )
+        folds.append((m, rank, dz, h, rounds, masks, n, cm, ev, row, shift, var, a, b))
     # Rice selects a shortest canonical code. Cauchy-Schwarz bounds the
     # sum of unary quotients for any admissible choice of remainder bits.
     count = n * d
@@ -309,14 +324,37 @@ def schedule(p, size, prefixes):
         if max_zz >> k <= p["rice_max_q"]
     )
     upper = size + ceildiv(bits, 8)
-    check(upper < p["limit"] == 131072, "wire limit")
-    return Bounds(size, upper, n, shift, var)
+    return Bounds(size, upper, n, shift, var), folds
+
+
+def check_ranges(row, label):
+    timings = (
+        "load attempts total trace commit projection gram fold leaf bridge outer "
+        "bridge_outer gpu_trace gpu_commit gpu_bin1 gpu_gram gpu_fold gpu_init "
+        "gpu_rounds gpu_aux gpu_bridge gpu_outer gpu_total gpu_gram_bin1 verify"
+    )
+    for field in timings.split():
+        lo = float(row[field + "_min"])
+        median = float(row[field])
+        hi = float(row[field + "_max"])
+        check(0 <= lo <= median <= hi < math.inf, f"{label} {field} range")
+    check(
+        float(row["total_min"]) > 0
+        and float(row["verify_min"]) > 0
+        and float(row["tamper_seconds"]) > 0
+        and 0 <= int(row["verify_ge10"]) <= int(row["verify_ge8"]) <= 7
+        and all(re.fullmatch("[0-9a-f]{64}", row[f + "_sha256"]) for f in ("proof", "public")),
+        f"{label} measurement evidence",
+    )
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--reports", action="store_true", help="also check all saved CSV sizes"
+        "--reports", action="store_true", help="also check the saved reports and their timing ranges"
+    )
+    parser.add_argument(
+        "--compare", action="store_true", help="model the one-column wire for sha64 SPLIFF"
     )
     args = parser.parse_args()
     sizes, reference = {}, {}
@@ -330,10 +368,22 @@ def main():
                     p, layers, *shape, arm == "fastbool"
                 )
                 sizes[key] = schedule(p, size, prefixes)
+                if args.compare and name == "sha64" and arm == "spliff":
+                    n = sum(r + p["prefix_blind"] for r, _ in prefixes)
+                    n += p["aux"] + p["lift_pad"]
+                    print(f"  sha64 SPLIFF K={k} initial_rings={n}")
+                    for label, steps in (("v8", V8), ("one-column estimate", ONE_COLUMN)):
+                        bound, folds = model(p, size, prefixes, steps)
+                        _, _, dz, _, _, _, n0, cm, ev, *_ = folds[0]
+                        print(
+                            f"    {label} after_first={dz * n0 + cm + ev} "
+                            f"leaf_rings={bound.rings} fixed={bound.fixed} "
+                            f"max_bytes={bound.upper} limit={p['limit']}"
+                        )
         bounds = [v for key, v in sizes.items() if key[1] == k]
         beta2 = max(4 * x.rings * p["D"] * x.variance // 3 for x in bounds)
         print(
-            f"  Q36 v7 n_sis={p['leaf_rank'] * p['D']} log2_q={math.log2(p['q']):.9f} "
+            f"  Q36 v8 n_sis={p['leaf_rank'] * p['D']} log2_q={math.log2(p['q']):.9f} "
             f"log2_beta_response={math.log2(beta2) / 2:.6f} "
             f"log2_beta_difference={math.log2(4 * beta2) / 2:.6f}"
         )
@@ -343,7 +393,7 @@ def main():
         )
         print(
             f"  leaf m_blind={p['leaf_blind']} m_eq={p['m_eq']} m_mlwe={p['m_mlwe']} "
-            f"columns=2 rings={max(x.rings for x in bounds)} "
+            f"columns=3 rings={max(x.rings for x in bounds)} "
             f"max_shift_sq={max(x.shift_sq for x in bounds)} "
             f"min_variance={min(x.variance for x in bounds)} "
             f"max_bytes={max(x.upper for x in bounds)}"
@@ -362,14 +412,15 @@ def main():
         ):
             with (HERE / filename).open() as stream:
                 seen = set()
+                statements = {}
                 for row in csv.DictReader(stream):
                     key = row["work"], int(row["K"]), row["arm"]
                     b = sizes[key]
                     check(
                         key not in seen
-                        and row["profile"] == "b4-q36-v7"
+                        and row["profile"] == "b4-q36-v8"
                         and row["trials"] == row["verify_n"] == "7"
-                        and row["rejected"] == "37"
+                        and row["rejected"] == "25"
                         and b.fixed + b.rings * 8
                         <= int(row["bytes_min"])
                         <= int(row["bytes"])
@@ -377,6 +428,9 @@ def main():
                         <= b.upper,
                         f"{filename} {key}",
                     )
+                    check_ranges(row, f"{filename} {key}")
+                    digest = statements.setdefault(key[:2], row["public_sha256"])
+                    check(digest == row["public_sha256"], f"{filename} {key} public batch")
                     seen.add(key)
                 check(seen == sizes.keys(), f"incomplete {filename}")
         expected = {

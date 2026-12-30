@@ -57,7 +57,7 @@ void qImages(int step, int off, int n, vector<pcs::Image> &cm) {
     CHECK(size_t(len) * 8 <= a.bytes && size_t(count) * 8 * chunks <= values.bytes);
     CHECK(size_t(count) * 8 <= imageBuf.bytes && (off + size_t(len)) * 4 <= layer[step].bytes);
     run("QFORWARD", rows * D / 128, n, 1, {&layer[step], &a}, {len, 0, 0, u32(off)});
-    run("QMAC", count / 128, chunks, 1, {&a, &keysGPU[step], &values}, {rows, chunks, count});
+    run("QMAC", 10 * ceildiv(n, 4), chunks, 1, {&a, &keysGPU[step], &values}, {rows, chunks, count});
     run("QINVERSE", count / 128, 1, 1, {&values, &imageBuf}, {count, chunks});
     cm.resize(n);
 }
@@ -68,9 +68,14 @@ void images(int step, int off, int n, int dst, vector<pcs::Image> &cm) override 
     if (!step) {
         CHECK(!off && !dst && n % 256 == 0 && size_t(n) * CW * 4 <= layer[1].bytes);
         run("SWIZZLE", L / 32, 32, batches, {&w, &wt}, {L});
-        run(Rank == 7 ? "COMMIT7" : "COMMIT8", 32, 2, batches, {&wt, &b4Key, &b4Lut, &b4Tw, &a}, {L});
+        run(Rank == 7 ? "COMMIT7" : "COMMIT8", 32, 2, batches * 16, {&wt, &b4Key, &b4Lut, &b4Tw, &a}, {L});
         run("B4INV", n, 2 * Rank, 1, {&a, &b4Inv, &layer[1]}, {Rank});
         padTable(1, 0, n * CW);
+        if (getenv("CONE_PROFILE")) {
+            submit();
+            wait();
+            fprintf(stderr, "B4 GPU %.3f ms\n", dispatchMs);
+        }
         return;
     }
     qImages(step, off, n, cm);
@@ -231,6 +236,31 @@ vector<i64> b4Sum(const vector<i32> &c) override {
     wait(out.data(), CW * 8);
     return out;
 }
+vector<i64> liftProducts(int step, const vector<i64> &z) override {
+    u32 width = pcs::imageWidth(step), chunks = 128, stride = 6 * width;
+    CHECK(z.size() == size_t(pcs::height[step]) && size_t(chunks) * stride * 8 <= values.bytes);
+    begin();
+    push(params, z.data(), z.size() * 8);
+    timer();
+    run("LIFT", width / 128, chunks, 1, {&coeff[step], &params, &values},
+        {u32(z.size() / pcs::D), width, chunks});
+    run("FOLDSUM", stride / 128, 1, 1, {&values, &imageBuf}, {chunks, stride});
+    vector<i64> out(stride);
+    submit(&imageBuf, stride * 8);
+    wait(out.data(), stride * 8);
+    return out;
+}
+vector<F> transposeProducts(int step, const vector<F> &w) override {
+    vector<F> out(pcs::height[step]);
+    begin();
+    push(params, w.data(), w.size() * sizeof(F));
+    timer();
+    run("DUAL", out.size() / 128, 1, 1, {&coeff[step], &params, &imageBuf},
+        {u32(out.size()), u32(pcs::imageWidth(step))});
+    submit(&imageBuf, out.size() * sizeof(F));
+    wait(out.data(), out.size() * sizeof(F));
+    return out;
+}
 void equations(int step, int cols, const pcs::Carry &prev, const vector<F> &weight,
                const vector<F> &yWeight, F scale, const vector<int> &counts, int bankOffset, std::span<const F> bank,
                const vector<F> &reset) override {
@@ -275,7 +305,7 @@ void equations(int step, int cols, const pcs::Carry &prev, const vector<F> &weig
     run("EVALQ", (n * D + 127) / 128, 1, 1, {&challenges, &hamlut, &values, &b, &mixColumns},
         {u32(n * D), span, d, u32(prev.ev * h)});
     if (final)
-        run("PACK", cols * padded / 1024, 1, 1, {&layer[step], &b, &a},
+        run("PACK", cols * padded / 512, 1, 1, {&layer[step], &b, &a},
             {padded, u32(stride(step)), rows, u32(h)});
     else
         digitLayer = step;

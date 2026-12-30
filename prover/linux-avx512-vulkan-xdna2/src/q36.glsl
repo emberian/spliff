@@ -65,24 +65,32 @@ void main(){
 }
 #endif
 #ifdef QMAC
-// Two 18-bit halves per operand. Accumulate for a complete slice
-// before using the relation 2^36 = 303 mod Q.
+// Reuse one key product row across adjacent columns. Each 18-bit pair
+// contributes at most 2^36 to a limb, with at most 2*8*1024 terms.
 IN(0,U,x);IN(1,U,key);OUT(2,U,part);
+// Dispatch one workgroup per four columns and 128 output coefficients.
+#define TILE 4
 void main(){
-    uint col=G.x/10,k=(G.x%10)*128+L,job=k/8;
-    U lo=0,mid=0,hi=0;
+    uint first=(G.x/10)*TILE,k=(G.x%10)*128+L,job=k/8;
+    U lo[TILE],mid[TILE],hi[TILE];
+    [[unroll]] for(uint i=0;i<TILE;i++)lo[i]=mid[i]=hi[i]=0;
     for(uint r=G.y;r<pc.size;r+=pc.step){
         uint base=(job*pc.size+r)*16+8+k%8;
-        uint start=(col*pc.size+r)*64+(k&56);
+        uint start=(first*pc.size+r)*64+(k&56);
         [[unroll]] for(uint j=0;j<8;j++){
-            U a=x[start+j],b=key[base-j];
-            uint u=uint(a)&262143u,v=uint(a>>18);
+            U b=key[base-j];
             uint s=uint(b)&262143u,t=uint(b>>18);
-            lo+=U(u)*s;
-            mid+=U(u)*t+U(v)*s;
-            hi+=U(v)*t;
+            [[unroll]] for(uint i=0;i<TILE;i++){
+                U a=x[start+j+min(i,pc.tiles/1280-1-first)*pc.size*64];
+                uint u=uint(a)&262143u,v=uint(a>>18);
+                lo[i]+=U(u)*s;
+                mid[i]+=U(u+v)*(s+t);
+                hi[i]+=U(v)*t;
+            }
         }
     }
-    part[G.y*pc.tiles+I]=mergeQ(lo,mid,hi);
+    [[unroll]] for(uint i=0;i<TILE;i++)
+        if((first+i)*1280<pc.tiles)
+            part[G.y*pc.tiles+(first+i)*1280+k]=mergeQ(lo[i],mid[i]-lo[i]-hi[i],hi[i]);
 }
 #endif
