@@ -176,6 +176,14 @@ fn direct_links_share_physical_offsets_and_statement_counts() {
         value_cols: vec![vec![-3, 7, 11, 0], vec![0, -1, 0, 1]],
         addr_chunks: vec![chunk(2)],
     });
+    s.shout_roms.push(ShoutRomSpec {
+        name: "constants".into(),
+        reader_table: 1,
+        log_entries: 0,
+        virtual_out_id: 3,
+        value_cols: vec![vec![42], vec![-1]],
+        addr_chunks: vec![],
+    });
     let rows = |base, n| Rows {
         base,
         n,
@@ -206,17 +214,50 @@ fn direct_links_share_physical_offsets_and_statement_counts() {
     let vk = VerifierKey::from_srel(s.clone());
     assert!(vk.verify(&stmt, &proof));
 
-    // 68 nonlinear messages and one direct partial.
-    // The last pair has one E4 value followed by three zero pads.
+    // The same pointer wires are already covered by the nonlinear
+    // ROM. Four extra E4 values would fill a complete wire pair even
+    // when the number of messages in the link protocol changes.
+    let baseline = bundle();
+    let other = spliff_prover::try_prove_relation(
+        &spliff_cpu::CpuEngine::scalar(),
+        &baseline,
+        &stmt,
+        &[&a, &b, &ram],
+        PrivacyMode::ZkConstantTime,
+    )
+    .unwrap();
+    assert!(VerifierKey::from_srel(baseline).verify(&stmt, &other));
+    let other = spliff_core::SpliffProof::from_bytes(&other).unwrap();
+    assert_eq!(parsed.sumcheck_rounds.len(), other.sumcheck_rounds.len());
     let mut bad = parsed.clone();
-    let (first, second) = &mut bad.sumcheck_rounds[17];
-    assert_eq!(first.0[4..], [0; 4]);
-    assert_eq!(*second, spliff_core::Slot8::ZERO);
-    first.0[4] = 1;
+    let (first, _) = &mut bad.sumcheck_rounds[0];
+    first.0[0] ^= 1;
     assert!(!vk.verify(&stmt, &bad.to_bytes()));
     *stmt.last_mut().unwrap() ^= 1;
     assert!(compile(&stmt).is_none());
     assert!(Layout::new(&s, vec![5, 6, 11], &stmt).is_none());
+}
+
+#[test]
+fn packed_link_padding_must_be_zero() {
+    use spliff_core::Slot8;
+    use spliff_verify::pcs::E4Cursor;
+
+    for used in 1..4 {
+        let valid = |pair| {
+            let input = [pair];
+            let mut cursor = E4Cursor::new(&input);
+            for _ in 0..used {
+                cursor.next_e4().unwrap();
+            }
+            cursor.finish().is_some()
+        };
+        let mut pair = (Slot8::ZERO, Slot8::ZERO);
+        assert!(valid(pair));
+        let slot = if used < 2 { &mut pair.0 } else { &mut pair.1 };
+        slot.0[4 * (used % 2)] = 1;
+        assert!(!valid(pair));
+    }
 }
 
 #[test]
