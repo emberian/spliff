@@ -120,5 +120,36 @@ inline CubicRound gramLeafRound(const vector<Fp3> &u, const vector<Fp3> &w,
     }
     return out;
 }
+
+// The epoch selector is constant on each group of eight rows. The
+// first three sumcheck messages depend only on the 8 by 8 matrix of
+// paired sums. Revisit the tiles once at the resulting point.
+struct GramPrefix {
+    static constexpr int BITS = 3;
+    static constexpr int N = 1<<BITS;
+    array<array<Fp3,N>,N> cross{};
+
+    QuadRound round(int k) const {
+        QuadRound msg;
+        for (int i = 0; i < (N>>k); i += 2) {
+            msg.at0 = msg.at0+cross[i][i];
+            msg.at1 = msg.at1+cross[i+1][i+1];
+            msg.quad = msg.quad+cross[i][i]+cross[i+1][i+1]-cross[i][i+1]-cross[i+1][i];
+        }
+        return msg;
+    }
+    void fold(int k, Fp3 r) {
+        for (int i = 0; i < (N>>(k+1)); ++i)
+            for (int j = 0; j < (N>>(k+1)); ++j) {
+                auto eval = [&](int row) {
+                    Fp3 a = cross[row][2*j];
+                    return a+r*(cross[row][2*j+1]-a);
+                };
+                Fp3 a = eval(2*i);
+                cross[i][j] = a+r*(eval(2*i+1)-a);
+            }
+    }
+};
+
 #endif
 } // namespace zkevm

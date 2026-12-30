@@ -4,8 +4,11 @@
 #include "gram_epochs.hpp"
 #include "block_images.hpp"
 #include "radix_bridge.hpp"
+#include "block_sumcheck.hpp"
+#include "shared_fold.hpp"
 #if defined(PROVER) && defined(__APPLE__)
 #include <sys/sysctl.h>
+#include <sys/mman.h>
 #endif
 
 namespace zkevm {
@@ -159,34 +162,11 @@ inline void ntt256_unit_row_transpose(const spliff::NTT256 &nt, int fIdx, u32 *r
         rowOut256[j] = u32(vec[j]);
 }
 
-// The public commitment is an ordered root of individual block images.
-// These coefficients serve only to batch openings after that root is fixed.
+// Bin1 uses its own per-table weights. B4 projection challenges
+// become available later, after the evaluation commitment.
 struct BlockCombineWeights {
-    array<vector<i32>, OsakaVk::NUM_TABLES> wBlkC;
-    array<vector<i16>, OsakaVk::NUM_TABLES> wBlkY;
-
+    TableArray<vector<i16>> wBlkY;
     void initPostJ(const Digest &seedJ, const PlanarOsakaHop0Layout &h0) {
-        Hash hc("osaka/block_open/v4");
-        hc.put(seedJ);
-        Sample points(hc);
-        for (int t = 0; t < OsakaVk::NUM_TABLES; ++t) {
-            auto &weights = wBlkC[t];
-            weights.resize(h0.nBlks[t]);
-            if (weights.size() == 1) {
-                weights[0] = 1;
-                continue;
-            }
-            require(weights.size() <= 65534, "block opening count");
-            vector<bool> used(65536);
-            for (auto &w : weights) {
-                unsigned v;
-                do {
-                    v = unsigned(points.limbFp() & 65535);
-                } while (!v || v == 32768 || used[v]);
-                used[v] = true;
-                w = int(v) - 32768;
-            }
-        }
         Hash h("osaka/bin1_block_combine/v2");
         h.bytes(seedJ.data(), 32);
         Sample s(h);
@@ -204,17 +184,12 @@ struct BlockCombineWeights {
 
 // Sampled AFTER `u_pre0_root` freezes `(C, Y, G, Y_E, Z, R_fold)`!
 struct PostHop0BridgeChallenges {
-    // 1. `(V4)` 8 sampled `(prime_i, row_h, freq_f)` coordinates + `[8][19 * 18]` small combination weights:
     int v4Prime[PlanarQuoBankLayout::NUM_V4_SAMPLES]{};
     int v4RowH[PlanarQuoBankLayout::NUM_V4_SAMPLES]{};
     int v4FreqF[PlanarQuoBankLayout::NUM_V4_SAMPLES]{};
-    array<array<i16, OsakaVk::NUM_TABLES * T_FOLD>, PlanarQuoBankLayout::NUM_V4_SAMPLES> v4TjW{};
-
-    // 2. Batch mixers across the 19 tables for `Y_E` claim (1 Fp3 = 3 Fp), `(V8)_A` (3 Fp), `(V8)_D` (3 Fp), and Fable §B.3 (3 Fp):
-    array<Fp3, OsakaVk::NUM_TABLES> mixYeClaim{};
-    array<Fp3, OsakaVk::NUM_TABLES> mixV8A{};
-    array<Fp3, OsakaVk::NUM_TABLES> mixV8D{};
-    array<array<Fp3, T_FOLD>, OsakaVk::NUM_TABLES> mixB3Fold{};
+    array<array<i8,T_FOLD>,PlanarQuoBankLayout::NUM_V4_SAMPLES> v4TjW{};
+    TableArray<Fp3> mixYeClaim{};
+    FoldPoint mixOpening{};
 
     static PostHop0BridgeChallenges sample(Hash &tr, int rank) {
         PostHop0BridgeChallenges ch;
@@ -229,62 +204,26 @@ struct PostHop0BridgeChallenges {
             ch.v4FreqF[q] = int(rnd[2 * q + 1] & 255u);
         }
         Sample sW(hv);
-        for (int q = 0; q < PlanarQuoBankLayout::NUM_V4_SAMPLES; q++) {
-            for (int idx = 0; idx < OsakaVk::NUM_TABLES * T_FOLD; idx++) {
-                i8 v = 0;
-                sW.sampleSmallMatrix(&v, 1, 63);
-                ch.v4TjW[q][idx] = i16(v);
-            }
-        }
-        for (int t = 0; t < OsakaVk::NUM_TABLES; t++) {
-            ch.mixYeClaim[t] = squeezeFp3(tr, "mix_ye_cl");
-            ch.mixV8A[t] = squeezeFp3(tr, "mix_v8_a");
-            ch.mixV8D[t] = squeezeFp3(tr, "mix_v8_d");
-            for (int j = 0; j < T_FOLD; j++)
-                ch.mixB3Fold[t][j] = squeezeFp3(tr, "mix_b3_f");
-        }
+        for (auto &w : ch.v4TjW) sW.sampleSmallMatrix(w.data(),w.size(),63);
+        for (auto &x : ch.mixYeClaim) x = squeezeFp3(tr,"mix_ye_cl");
+        for (auto &x : ch.mixOpening) x = squeezeFp3(tr,"mix_opening");
         return ch;
     }
 };
 
 // The carry and mask commitments precede every limb batching challenge.
 struct ScalarBridge5Challenges {
-    // 5 independent F_{Q36} repetitions (`5 * 36 = 180` bits of soundness!):
-    array<array<u64, OsakaVk::NUM_TABLES * T_FOLD>, 5> v5Tj{};
-    array<array<u64, BIN1_ROWS>, 5> v5Row{};
     array<u64, 5> otpQuoW{};
 
     static ScalarBridge5Challenges sample(const Hash &tr) {
         ScalarBridge5Challenges sc;
         for (int rep = 0; rep < 5; rep++) {
-            u64 base = u64(rep) * 100000ULL;
-            for (int i = 0; i < OsakaVk::NUM_TABLES * T_FOLD; i++)
-                sc.v5Tj[rep][i] = sample_k0_36(tr, "sb5_v5tj", base + i).c[0];
-            for (int r = 0; r < BIN1_ROWS; r++)
-                sc.v5Row[rep][r] = sample_k0_36(tr, "sb5_v5r", base + r).c[0];
             sc.otpQuoW[rep] = q36_add(1ULL, sample_k0_36(tr, "sb5_otp", u64(rep)).c[0] % (Q36 - 1ULL));
         }
         return sc;
     }
 };
 
-// ============================================================================
-// Shared Hop-0 + Libra + Quo `F_{Q36}` Scalar Bridge Builder
-// (Executed identically by Prover and Standalone Zero-GPU Verifier!)
-//
-// Enforces all 38 exact integer equations + `256`-row `Bin1` `(V5)` over `Q36`:
-//   - `q = 0..7`   (`8` eqs):  `(V4)` `Rank = 7` `SharedBlockB4Key` NTT commitment + MLWE blind + `P_B4 * Q_q`
-//   - `(V5)`       (`0` quo):  Exact integer `256`-row `SharedBlockBin1` `J_blk * Z == Y * Alpha`
-//   - `q = 8..10`  (`3` eqs):  `bpMaskedClaim == lambdaBp * Libra1_sum (mod p)`
-//   - `q = 11..13` (`3` eqs):  `bpLibraEval   == Libra1(rBp) (mod p)`
-//   - `q = 14..16` (`3` eqs):  `V6 + V7` `leafMaskedClaim == Gram(G, Alpha, a, d, gammaLin) + lambdaLeaf * Libra2_sum (mod p)`
-//   - `q = 17..19` (`3` eqs):  `leafLibraEval == Libra2(rLeaf) (mod p)`
-//   - `q = 20..22` (`3` eqs):  `sum_t mixYeClaim[t] * (<eqColBp[t], Y_E^(t)> - targetWitnessBp[t]) == 0 (mod p)`
-//   - `q = 23..25` (`3` eqs):  `(V8)_A`: `sum_t mixV8A[t] * (<L_t^T eq_t, Z_t * aLeaf_t> - (zvA_t - pubOffA_t)) == 0 (mod p)`
-//   - `q = 26..28` (`3` eqs):  `(V8)_D`: `sum_t mixV8D[t] * (<L_t^T eq_t, Z_t * dLeaf_t> - (zvD_t - pubOffD_t)) == 0 (mod p)`
-//   - `q = 29..31` (`3` eqs):  `Fable §B.3`: `sum_{t,j} mixB3Fold[t,j] * (<E_bp,t, Z_{t,j}> - (Y_E^(t) * Alpha_t)_j) == 0 (mod p)`
-//   - `q = 32..37` (`6` eqs):  Reserved zero-check padding (`0 == P61 * Q`, forcing `Q_{32..37} == 0`)
-// ============================================================================
 // ============================================================================
 // Outer `K0_36` Degree-2 Slot Sumcheck Prover & Verifier + Step Equations
 // ============================================================================
@@ -319,9 +258,12 @@ inline void prove_k0_slot_sumcheck(
     int bitsC = int(std::bit_width(unsigned(std::max(1, mCols - 1))));
     int nVars = 3 + bitsR + bitsC;
     size_t nPow2 = 1ULL << nVars;
-    require(qTable.size() == nPow2 && libra.n_vars == nVars, "prove_k0_slot_sumcheck shape");
+    const bool compact = qTable.size()!=nPow2;
+    const size_t pitch = compact ? rCol : size_t(1)<<bitsR;
+    require((!compact || qTable.size()==size_t(mCols)*rCol*8) &&
+            libra.n_vars == nVars,"prove_k0_slot_sumcheck shape");
 
-    vector<K0_36> pTable(nPow2, K0_36::zero());
+    vector<K0_36> pTable(qTable.size());
     par(std::min(12, mCols), [&](int tid) {
         int nt = std::min(12, mCols);
         int c0 = (mCols * tid) / nt, c1 = (mCols * (tid + 1)) / nt;
@@ -338,7 +280,7 @@ inline void prove_k0_slot_sumcheck(
                 if (!any)
                     continue;
                 auto slots = ring.poly_to_slots_k0(poly64);
-                size_t idx0 = (((size_t(col) << bitsR) + size_t(r)) << 3);
+                size_t idx0 = (size_t(col)*pitch+r)*8;
                 for (int s = 0; s < 8; s++)
                     pTable[idx0 + s] = slots[s];
             }
@@ -352,7 +294,7 @@ inline void prove_k0_slot_sumcheck(
     roundsOut.resize(nVars);
     rChalOut.resize(nVars);
     K0_36 runningClaim = rawTarget;
-    size_t len = nPow2;
+    size_t len = qTable.size();
 
     for (int rnd = 0; rnd < nVars; rnd++) {
         size_t half = len >> 1;
@@ -389,6 +331,20 @@ inline void prove_k0_slot_sumcheck(
         foldPairs(pTable, ri, scratch);
         foldPairs(qCur, ri, scratch);
         len = half;
+        if (compact && rnd == 2) {
+            // The first three variables only combine slots of a single
+            // ring. Padding becomes observable at the first row round.
+            vector<K0_36>().swap(scratch);
+            len = nPow2/8;
+            for (auto *table : {&pTable,&qCur}) {
+                vector<K0_36> padded(len);
+                par(mCols,[&](int c) {
+                    std::copy_n(table->data()+size_t(c)*pitch,rCol,
+                                padded.data()+(size_t(c)<<bitsR));
+                });
+                table->swap(padded);
+            }
+        }
     }
 
     wEvalAtROut = pTable[0];
@@ -766,41 +722,30 @@ inline void build_step_equations(
 // Structured Hop-0 + Terminal-Leaf Scalar Bridge Builder (Shared by Prover & Verifier!)
 // ============================================================================
 struct Hop0StructuredBridge {
-    array<vector<i32>, OsakaVk::NUM_TABLES> blockWeights;
+    vector<BlockOpening::Weights> beta;
     array<vector<u64>,5> libraWeights;
     Radix64::Weights rhsScalars{};
     std::function<void(const RadixAccumulator::Sink &)> visit;
 };
 
+// Equations 0..7 open the B4 coordinates. The field equations bind
+// the two cubic masks (8..19), Y_E (20..22), the masked block sum
+// (23..25), and its endpoint batched with the short projections (26..28).
 inline void build_osaka_structured_bridge(
-    const OsakaVk &vk, const PlanarOsakaHop0Layout &h0,
-    const spliff::SharedBlockB4Key &b4Key, const spliff::SharedBlockBin1 &bin1Key,
-    const BlockCombineWeights &blkW,
-    int bpDepth, int leafDepth,
-    Fp3 lambdaBp, const vector<Fp3> &rBp,
-    const array<Fp3, OsakaVk::NUM_TABLES> &bpTopMask,
-    const array<vector<Fp3>, OsakaVk::NUM_TABLES> &eqLaneBp,
-    const array<vector<Fp3>, OsakaVk::NUM_TABLES> &eqColBp,
-    const array<vector<Fp3>, OsakaVk::NUM_TABLES> &wBpWeights,
-    const array<Fp3, OsakaVk::NUM_TABLES> &targetWitnessBp,
-    const array<array<i8, K_COLS * T_FOLD>, OsakaVk::NUM_TABLES> &alphaFold,
-    const array<array<Fp3, T_FOLD>, OsakaVk::NUM_TABLES> &aLeaf,
-    const array<array<Fp3, T_FOLD>, OsakaVk::NUM_TABLES> &dLeaf,
-    const array<Fp3, OsakaVk::NUM_TABLES> &gammaLin,
-    const GramSelectors &rhoTable,
-    Fp3 lambdaLeaf, const vector<Fp3> &rLeaf,
-    const array<vector<Fp3>, OsakaVk::NUM_TABLES> &eqLaneLf,
-    const array<vector<Fp3>, OsakaVk::NUM_TABLES> &wLeafWeights,
-    const array<Fp3, OsakaVk::NUM_TABLES> &pubOffA,
-    const array<Fp3, OsakaVk::NUM_TABLES> &pubOffD,
-    const OsakaZkProof &proof,
-    const PostHop0BridgeChallenges &postCh,
-    const ScalarBridge5Challenges *sc, RadixAccumulator &lift) {
+    const PlanarOsakaHop0Layout &h0, const spliff::SharedBlockB4Key &b4Key,
+    const BlockTranspose &transpose, const BlockOpening &opening,
+    int bpDepth, int leafDepth, Fp3 lambdaBp, const vector<Fp3> &rBp,
+    const TableArray<vector<Fp3>> &eqColBp, const TableArray<Fp3> &targetWitnessBp,
+    const TableArray<FoldMatrix> &alphaFold, const TableArray<FoldPoint> &aLeaf,
+    const TableArray<FoldPoint> &dLeaf, const TableArray<Fp3> &gammaLin,
+    const GramSelectors &rhoTable, Fp3 lambdaLeaf, const vector<Fp3> &rLeaf,
+    const TableArray<Fp3> &pubOffA, const TableArray<Fp3> &pubOffD,
+    const OsakaZkProof &proof, const PostHop0BridgeChallenges &postCh, RadixAccumulator &lift) {
 
     auto dataRing = [&](int col, int r) -> size_t {
         return size_t(col + r/h0.H0_DPC)*h0.H0_R_COL + r%h0.H0_DPC;
     };
-    auto addFp3Limbs6 = [&](int start, int limbOff, Fp3 coeff, int q) {
+    auto addFp3Limbs6 = [&](int start, int limbOff, Fp3 coeff, int q, int section = -1) {
         // Multiplication by 1, u, u² with u³ = 5, then by each limb place.
         Fp3 basis[] = {coeff, {mulFp(5,coeff.c),coeff.a,coeff.b},
                       {mulFp(5,coeff.b),mulFp(5,coeff.c),coeff.a}};
@@ -809,8 +754,7 @@ inline void build_osaka_structured_bridge(
             int x = limbOff+i;
             for (int l = 0; l < 5; ++l) {
                 int r = start + (x/64)*5+l;
-                size_t ring = start == h0.off_ye_ring ? dataRing(h0.u2_col_begin,r)
-                                                      : RadixAccumulator::MASK+r;
+                size_t ring = section < 0 ? RadixAccumulator::MASK+r : dataRing(section,r);
                 lift.term3(q,ring,x%64,w);
                 w = w.scaleInt(85);
             }
@@ -832,50 +776,45 @@ inline void build_osaka_structured_bridge(
             u64 a = b4Key.freq[(pi*256+i/256)*rowElems+k*256+f];
             aAdj[q][i] = u32(a*row[i%256]%p);
         }
-        for (int t = 0; t < OsakaVk::NUM_TABLES; ++t) {
-            for (int c = 0; c < K_COLS; ++c) {
-                i64 u = 0;
-                for (int j = 0; j < T_FOLD; ++j)
-                    u -= i64(postCh.v4TjW[q][t*T_FOLD+j])*alphaFold[t][c*T_FOLD+j];
-                u64 scale = (i64(p)+u)%p;
+        for (int j = 0; j < T_FOLD; ++j) {
+            i64 u = postCh.v4TjW[q][j];
+            lift.batch(K_COLS,5*h0.u1Planes,{q},[&](RadixAccumulator &part,int c) {
+                u64 scale = (i64(p)-u*opening.columns[c*T_FOLD+j])%p;
                 int base = ((c*B4_CW + coord)/64)*5;
                 for (int i = 0; i < 5; ++i) {
                     u64 w = scale;
-                    for (int l = 0; l < h0.u1Planes[t]; ++l) {
-                        lift.term(q,dataRing(0,h0.u1Ring(t,base+i,l)),coord%64,w);
+                    for (int l = 0; l < h0.u1Planes; ++l) {
+                        part.term(q,dataRing(0,h0.u1Ring(j,base+i,l)),coord%64,w);
                         w = w*85%p;
                     }
                     scale = scale*85%p;
                 }
-            }
-            for (int j = 0; j < T_FOLD; ++j) {
-                i64 u = postCh.v4TjW[q][t*T_FOLD+j];
-                for (int r = 0; r < B4_BLIND_RINGS*4; ++r) {
-                    u64 a = b4Key.blind_freq[(pi*B4_BLIND_RINGS+r/4)*rowElems+k*256+f];
-                    u64 w = a*(p+u)%p;
-                    for (int l = 0; l < h0.RF_PLANES; ++l) {
-                        int idx = ((t*T_FOLD+j)*B4_BLIND_RINGS*4+r)*h0.RF_PLANES+l;
-                        size_t ring = dataRing(h0.aux_col_begin,idx);
-                        for (int e = 0; e < 64; ++e)
-                            lift.term(q,ring,e,w*row[(r%4)*64+e]%p);
-                        w = w*85%p;
-                    }
+            });
+            lift.batch(B4_BLIND_RINGS*4,h0.RF_PLANES*64,{q},[&](RadixAccumulator &part,int r) {
+                u64 a = b4Key.blind_freq[(pi*B4_BLIND_RINGS+r/4)*rowElems+k*256+f];
+                u64 w = a*(p+u)%p;
+                for (int l = 0; l < h0.RF_PLANES; ++l) {
+                    int idx = (j*B4_BLIND_RINGS*4+r)*h0.RF_PLANES+l;
+                    size_t ring = dataRing(h0.aux_col_begin,idx);
+                    for (int e = 0; e < 64; ++e)
+                        part.term(q,ring,e,w*row[(r%4)*64+e]%p);
+                    w = w*85%p;
                 }
-            }
+            });
         }
     }
 
     auto mask = [&](int depth, const vector<Fp3> &point, Fp3 lambda,
-                    int start, int q, Fp3 claim, Fp3 end) {
+                    int start, int q, Fp3 claim, Fp3 end, int count = 4) {
         lift.target3(q,claim);
         lift.target3(q+3,end);
         Fp3 factor = lambda * LibraMaskFp3::pow2Fp3(depth-1);
         for (int k = 0; k < depth; ++k) {
             Fp3 power = Fp3::one();
-            for (int d = 0; d < 4; ++d) {
-                int off = (4*k+d)*6;
+            for (int d = 0; d < count; ++d) {
+                int off = (count*k+d)*6;
                 addFp3Limbs6(start,off,d ? factor : factor+factor,q);
-                addFp3Limbs6(start,off,power,q+3);
+                addFp3Limbs6(start,off,count == 3 ? power*lambda : power,q+3);
                 power = power*point[k];
             }
         }
@@ -884,7 +823,7 @@ inline void build_osaka_structured_bridge(
     mask(leafDepth,rLeaf,lambdaLeaf,PlanarOsakaLibraLayout::OFF_LIBRA2,14,
          proof.leafMaskedClaim,proof.leafEndValues.back());
 
-    Fp3 ye{}, va{}, vd{};
+    Fp3 ye{}, publicLeaf{};
     for (int t = 0; t < OsakaVk::NUM_TABLES; ++t) {
         vector<Fp3> gram(size_t(h0.nEpochs[t])*GramEpoch::UPPER);
         visitGramWeights(alphaFold[t],aLeaf[t],dLeaf[t],gammaLin[t],rhoTable[t],
@@ -892,116 +831,110 @@ inline void build_osaka_structured_bridge(
             gram[size_t(epoch)*GramEpoch::UPPER+idx] = w;
         });
         for (int epoch = 0; epoch < h0.nEpochs[t]; ++epoch)
-            for (int idx = 0; idx < GramEpoch::UPPER; idx += 64) {
+            lift.batch(GramEpoch::UPPER/64,64*GramEpoch::PLANES,{14,15,16},
+                       [&](RadixAccumulator &part,int group) {
+                static_assert(GramEpoch::UPPER%64==0);
+                int idx = group*64;
                 int start = h0.gramRing(t,epoch) + (idx/64)*GramEpoch::PLANES;
                 Fp3 power = Fp3::one();
                 for (int l = 0; l < GramEpoch::PLANES; ++l) {
                     size_t r = dataRing(h0.u2_col_begin,start+l);
                     for (int e = 0; e < 64 && idx+e < GramEpoch::UPPER; ++e)
-                        lift.term3(14,r,e,power*gram[size_t(epoch)*GramEpoch::UPPER+idx+e]);
+                        part.term3(14,r,e,power*gram[size_t(epoch)*GramEpoch::UPPER+idx+e]);
                     power = power.scaleInt(85);
                 }
-            }
+            });
 
         ye = ye + postCh.mixYeClaim[t]*targetWitnessBp[t];
-        va = va + postCh.mixV8A[t]*(proof.leafEndValues[2*t]-pubOffA[t]);
-        vd = vd + postCh.mixV8D[t]*(proof.leafEndValues[2*t+1]-pubOffD[t]);
+        const auto &v = transpose.tables[t];
+        publicLeaf = publicLeaf + v.mixA*(proof.leafEndValues[2*t]-pubOffA[t])
+                                + v.mixD*(proof.leafEndValues[2*t+1]-pubOffD[t]);
+        array<Fp3,K_COLS> yMix{};
         for (int c = 0; c < K_COLS; ++c) {
             int off = (t*K_COLS+c)*6;
-            addFp3Limbs6(h0.off_ye_ring,off,postCh.mixYeClaim[t]*eqColBp[t][c],20);
-            Fp3 weight{};
-            for (int j = 0; j < T_FOLD; ++j)
-                weight = weight - postCh.mixB3Fold[t][j].scaleInt(alphaFold[t][c*T_FOLD+j]);
-            addFp3Limbs6(h0.off_ye_ring,off,weight,29);
+            addFp3Limbs6(h0.off_ye_ring,off,postCh.mixYeClaim[t]*eqColBp[t][c],20,h0.u2_col_begin);
+            DotFp3 bus,bin;
+            for (int j = 0; j < T_FOLD; ++j) {
+                bus.add(v.busMix[j],alphaFold[t][c*T_FOLD+j]);
+                bin.add(v.bin[j],alphaFold[t][c*T_FOLD+j]);
+            }
+            // Y_E already includes the bus top mask. The original
+            // unscaled mixer is stored separately for this linear form.
+            addFp3Limbs6(h0.off_ye_ring,off,bus.finish(),23,h0.u2_col_begin);
+            yMix[c] = bin.finish();
         }
+        lift.batch(K_COLS,5*BIN1_ROWS,{23,24,25},[&](RadixAccumulator &part,int c) {
+            Fp3 y = yMix[c];
+            for (int l = 0; l < 5; ++l) {
+                for (int i = 0; i < BIN1_ROWS; ++i) {
+                    int r = h0.off_y_ring + ((t*K_COLS+c)*4+i/64)*5+l;
+                    part.term3(23,dataRing(h0.u2_col_begin,r),i%64,y*transpose.binRow[i]);
+                }
+                y = y.scaleInt(85);
+            }
+        });
     }
     lift.target3(20,ye);
-    lift.target3(23,va);
-    lift.target3(26,vd);
+    mask(h0.blockDepth(),opening.point,transpose.lambda,PlanarOsakaLibraLayout::OFF_BLOCK,
+         23,proof.blockMaskedClaim-publicLeaf,opening.end,3);
 
-    // Bin1 is already an equation over Q36. Combine it with the radix
-    // checks only after the carry commitment and its challenges.
-    vector<Radix64::Weights> jAdj(H_BLK);
-    if (sc) {
-        for (int r = 0; r < BIN1_ROWS; ++r) {
-            auto x = bin1Key.raw.p + size_t(r)*4096;
-            for (int i = 0; i < H_BLK; ++i) {
-                u32 bit = 1u << (i%32);
-                int sign = int(bool(x[i/32]&bit)) - int(bool(x[i/32+2048]&bit));
-                if (!sign) continue;
-                for (int k = 0; k < 5; ++k) {
-                    u64 w = sc->v5Row[k][r];
-                    jAdj[i][k] = sign > 0 ? q36_add(jAdj[i][k],w) : q36_sub(jAdj[i][k],w);
-                }
-            }
-        }
-        for (int t = 0; t < OsakaVk::NUM_TABLES; ++t)
-            for (int c = 0; c < K_COLS; ++c) {
-                Radix64::Weights m{};
-                for (int j = 0; j < T_FOLD; ++j)
-                    for (int k = 0; k < 5; ++k)
-                        m[k] = q36_sub(m[k],q36_mul(sc->v5Tj[k][t*T_FOLD+j],
-                                                    q36_from_i64(alphaFold[t][c*T_FOLD+j])));
-                for (int l = 0; l < 5; ++l) {
-                    for (int i = 0; i < BIN1_ROWS; ++i) {
-                        int r = h0.off_y_ring + ((t*K_COLS+c)*4+i/64)*5+l;
-                        Radix64::Weights w;
-                        for (int k = 0; k < 5; ++k) w[k] = q36_mul(m[k],sc->v5Row[k][i]);
-                        lift.add(dataRing(h0.u2_col_begin,r),i%64,w);
-                    }
-                    for (u64 &x : m) x = q36_mul(x,85);
-                }
-            }
-    }
-
+    // E is bound twice, at the sumcheck endpoint and in an independent
+    // test of its inner products against the short integer block fold.
     for (int t = 0; t < OsakaVk::NUM_TABLES; ++t) {
-        int bits = int(proof.log2Lanes[t]);
-        Fp3 top = Fp3::one();
-        for (int i = bits + int(std::bit_width(vk.tables[t].n-1)); i < leafDepth; ++i)
-            top = top*(Fp3::one()-rLeaf[i]);
-        for (int b = 0; b < h0.nBlks[t]; ++b)
-            for (int j = 0; j < T_FOLD; ++j) {
-                int col = h0.z_col_begin + (h0.blkOff[t]+b)*T_FOLD+j;
-                array<u64,samples> a{};
-                for (int q = 0; q < samples; ++q) {
-                    i64 v = i64(blkW.wBlkC[t][b])*postCh.v4TjW[q][t*T_FOLD+j];
-                    a[q] = (v + i64(lift.modulus(q))) % lift.modulus(q);
-                }
-                Fp3 ma = postCh.mixV8A[t]*top*aLeaf[t][j];
-                Fp3 md = postCh.mixV8D[t]*top*dLeaf[t][j];
-                Fp3 mb = postCh.mixB3Fold[t][j]*bpTopMask[t];
-                Radix64::Weights m{};
-                if (sc)
-                    for (int k = 0; k < 5; ++k)
-                        m[k] = q36_mul(sc->v5Tj[k][t*T_FOLD+j],q36_from_i64(blkW.wBlkY[t][b]));
-                for (int l = 0; l < 3; ++l) {
-                    for (int i = 0; i < H_BLK; ++i) {
-                        size_t r = dataRing(col,(i/64)*3+l);
-                        int e = i%64;
-                        for (int q = 0; q < samples; ++q)
-                            lift.term(q,r,e,a[q]*aAdj[q][i]%lift.modulus(q));
-                        size_t idx = size_t(b)*H_BLK+i, wire = idx >> bits;
-                        if (wire < vk.tables[t].n) {
-                            int lane = int(idx & ((1u<<bits)-1));
-                            Fp3 fl = wLeafWeights[t][wire]*eqLaneLf[t][lane];
-                            Fp3 fb = wBpWeights[t][wire]*eqLaneBp[t][lane];
-                            lift.term3(23,r,e,ma*fl);
-                            lift.term3(26,r,e,md*fl);
-                            lift.term3(29,r,e,mb*fb);
-                        }
-                        if (sc) {
-                            Radix64::Weights w;
-                            for (int k = 0; k < 5; ++k) w[k] = q36_mul(m[k],jAdj[i][k]);
-                            lift.add(r,e,w);
-                        }
+        array<Fp3,K_COLS> vCol{};
+        for (int c = 0; c < K_COLS; ++c) {
+            DotFp3 d;
+            for (int j = 0; j < T_FOLD; ++j)
+                d.add(opening.vEnd[j],alphaFold[t][c*T_FOLD+j]);
+            vCol[c] = d.finish();
+        }
+        lift.batch(h0.nBlks[t],K_COLS*6*5,{26,27,28},[&](RadixAccumulator &part,int idx) {
+            int b = h0.blkOff[t]+idx;
+            // Complete each ring before sending it to the slot transform.
+            // The projection challenges follow all of E, Z and the
+            // sumcheck messages, so both identities can share a target.
+            array<Fp3,K_COLS*6> limbs;
+            for (int c = 0; c < K_COLS; ++c) {
+                DotFp3 shortMix;
+                for (int j = 0; j < T_FOLD; ++j)
+                    shortMix.add(postCh.mixOpening[j],opening.beta[b][j]*opening.columns[c*T_FOLD+j]);
+                Fp3 x = opening.eqBlock[b]*vCol[c]+shortMix.finish();
+                limbs[6*c] = x;
+                limbs[6*c+2] = {mulFp(5,x.c),x.a,x.b};
+                limbs[6*c+4] = {mulFp(5,x.b),mulFp(5,x.c),x.a};
+                for (int k = 0; k < 6; k += 2)
+                    limbs[6*c+k+1] = limbs[6*c+k]*Fp3::fromU64(1ULL<<31);
+            }
+            for (int i = 0; i < K_COLS*6; i += 64) {
+                int start = ((b*K_COLS*6+i)/64)*5;
+                for (int l = 0; l < 5; ++l) {
+                    size_t r = dataRing(h0.evalBegin,start+l);
+                    for (int e = 0; e < 64; ++e) {
+                        part.term3(26,r,e,limbs[i+e]);
+                        limbs[i+e] = limbs[i+e].scaleInt(85);
                     }
-                    for (int q = 0; q < samples; ++q) a[q] = a[q]*85%lift.modulus(q);
-                    for (auto &w : m) w = q36_mul(w,85);
-                    ma = ma.scaleInt(85);
-                    md = md.scaleInt(85);
-                    mb = mb.scaleInt(85);
                 }
             }
+        });
+    }
+    for (int j = 0; j < T_FOLD; ++j) {
+        array<u64,samples> a{};
+        for (int q = 0; q < samples; ++q)
+            a[q] = (i64(lift.modulus(q))+postCh.v4TjW[q][j])%lift.modulus(q);
+        Fp3 m = -postCh.mixOpening[j];
+        for (int l = 0; l < h0.zPlanes; ++l) {
+            lift.batch(H_BLK/64,64,{0,1,2,3,4,5,6,7,26,27,28},[&](RadixAccumulator &part,int g) {
+                int idx = (j*(H_BLK/64)+g)*h0.zPlanes+l;
+                size_t r = dataRing(h0.z_col_begin,idx);
+                for (int i = 64*g; i < 64*(g+1); ++i) {
+                    for (int q = 0; q < samples; ++q)
+                        part.term(q,r,i%64,a[q]*aAdj[q][i]%lift.modulus(q));
+                    part.term3(26,r,i%64,m*opening.eqIn[i]);
+                }
+            });
+            for (int q = 0; q < samples; ++q) a[q] = a[q]*85%lift.modulus(q);
+            m = m.scaleInt(85);
+        }
     }
     lift.finish();
 }
@@ -1013,11 +946,11 @@ inline void build_osaka_hop0_equations(
     const vector<array<K0_36, 8>> &alphaRootU1 /* [6][8] */,
     const vector<array<K0_36, 8>> &alphaColU2 /* [8][8] */,
     const vector<array<K0_36, 8>> &alphaRootU2 /* [6][8] */,
-    const vector<array<K0_36, 8>> &alphaCarry /* [6][8] */,
+    const vector<array<K0_36, 8>> &alphaCarry, const vector<array<K0_36,8>> &alphaEval,
     const array<K0_36, 5> &muRep,
     const array<u64, 6 * 64> &u1PreJ,
     const array<u64, 6 * 64> &u2PostJ,
-    const array<u64, 6 * 64> &uCarry,
+    const array<u64, 6 * 64> &uCarry, const array<u64,6*64> &uEval,
     const array<K0_36, 5> &hop0BridgeFull,
     vector<K0_36> *proverQOut,
     const vector<K0_36> *verR0,
@@ -1044,17 +977,19 @@ inline void build_osaka_hop0_equations(
             std::copy_n(&u2PostJ[(k * 8 + s) * 8], 8, u2Ks.c.data());
             K0_36 carry;
             std::copy_n(&uCarry[(k*8+s)*8],8,carry.c.data());
-            rhs = rhs + alphaRootU1[k][s] * u1Ks + alphaRootU2[k][s] * u2Ks + alphaCarry[k][s]*carry;
+            K0_36 eval;
+            std::copy_n(&uEval[(k*8+s)*8],8,eval.c.data());
+            rhs = rhs + alphaEval[k][s]*eval + alphaRootU1[k][s] * u1Ks + alphaRootU2[k][s] * u2Ks + alphaCarry[k][s]*carry;
         }
     for (int rep = 0; rep < 5; rep++)
         rhs = rhs + muRep[rep] * hop0BridgeFull[rep];
     targetOut = rhs;
 
-    // Batch one opening per table for u1, and one per column for u2.
-    vector<K0_36> colW1(OsakaVk::NUM_TABLES), colW2(h0.m_u2_cols);
+    // Batch one opening per short projection for u1, and one per column for u2.
+    vector<K0_36> colW1(T_FOLD), colW2(h0.m_u2_cols);
     {
         K0_36 g1 = alphaColU1[0][1] + K0_36::one(), cur1 = K0_36::one();
-        for (int c = 0; c < OsakaVk::NUM_TABLES; c++) {
+        for (int c = 0; c < T_FOLD; c++) {
             colW1[c] = cur1;
             cur1 = cur1 * g1;
         }
@@ -1065,12 +1000,16 @@ inline void build_osaka_hop0_equations(
         }
     }
 
+    vector<K0_36> tagWeights(h0.totalBlocks);
+    for (int b = 0; b < h0.totalBlocks; ++b)
+        for (int j = 0; j < T_FOLD; ++j)
+            tagWeights[b] = tagWeights[b] - colW1[j].scale(q36_from_i64(br.beta[b][j]));
     int otpU2Ring = h0.off_otp_ring + h0.r_u2_otp - 1;
 
     if (proverQOut) {
-        proverQOut->assign(1ULL << nVars0, K0_36::zero());
+        proverQOut->assign(size_t(s0.m_cols)*s0.r_col*8,K0_36::zero());
         auto addSlot = [&](int col, int rIn, int s, const K0_36 &wt) {
-            size_t idx = (((size_t(col) << bitsR0) + size_t(rIn)) << 3) | size_t(s);
+            size_t idx = (size_t(col)*s0.r_col+rIn)*8+s;
             (*proverQOut)[idx] = (*proverQOut)[idx] + wt;
         };
         auto addAuxRingSlot = [&](int auxRing, int s, const K0_36 &wt) {
@@ -1095,24 +1034,23 @@ inline void build_osaka_hop0_equations(
         // A * sum_b w_b * digits(C_b) = sum_b w_b * T_b in R36.
         vector<K0_36> qCu1(size_t(h0.U1_RINGS) * 8);
         pk.col_u1.build_slot_functional(h0.U1_RINGS, h0.U1_RANK, alphaColU1, qCu1.data());
-        par(OsakaVk::NUM_TABLES, [&](int t) {
+        par(T_FOLD, [&](int j) {
             for (int r = 0; r < h0.U1_RINGS; ++r)
                 for (int s = 0; s < 8; ++s) {
-                    K0_36 wt = colW1[t] * qCu1[size_t(r)*8+s];
-                    for (int l = 0; l < h0.u1Planes[t]; ++l) {
-                        int i = h0.u1Ring(t, r, l);
+                    K0_36 wt = colW1[j] * qCu1[size_t(r)*8+s];
+                    for (int l = 0; l < h0.u1Planes; ++l) {
+                        int i = h0.u1Ring(j,r,l);
                         addSlot(i / dpc, i % dpc, s, wt.scale(p85[l]));
                     }
                 }
-            for (int b = 0; b < h0.nBlks[t]; ++b) {
-                K0_36 wt = colW1[t].scale(q36_from_i64(-br.blockWeights[t][b]));
-                for (int k = 0; k < h0.U1_RANK; ++k) {
-                    int base = h0.off_tu1_ring + h0.u1Tag(h0.blkOff[t]+b, k);
-                    for (int s = 0; s < 8; ++s) {
-                        K0_36 neg = wt * alphaColU1[k][s];
-                        for (int l = 0; l < 6; ++l)
-                            addAuxRingSlot(base + l, s, neg.scale(p85[l]));
-                    }
+        });
+        par(h0.totalBlocks,[&](int b) {
+            for (int k = 0; k < h0.U1_RANK; ++k) {
+                int base = h0.off_tu1_ring + h0.u1Tag(b,k);
+                for (int s = 0; s < 8; ++s) {
+                    K0_36 neg = tagWeights[b]*alphaColU1[k][s];
+                    for (int l = 0; l < 6; ++l)
+                        addAuxRingSlot(base+l,s,neg.scale(p85[l]));
                 }
             }
         });
@@ -1135,12 +1073,25 @@ inline void build_osaka_hop0_equations(
             }
         }
 
+        vector<K0_36> eval(size_t(h0.evalRings())*8);
+        pk.root_eval.build_slot_functional(h0.evalRings(),6,alphaEval,eval.data());
+        for (int r = 0; r < h0.evalRings(); ++r)
+            for (int s = 0; s < 8; ++s)
+                addSlot(h0.evalBegin+r/s0.r_col,r%s0.r_col,s,eval[size_t(r)*8+s]);
         vector<K0_36> aux(size_t(h0.carryRings())*8);
         pk.root_carry.build_slot_functional(h0.carryRings(),6,alphaCarry,aux.data());
         for (int r = 0; r < h0.carryRings(); ++r)
             for (int s = 0; s < 8; ++s)
                 addSlot(h0.carryBegin+r/s0.r_col,r%s0.r_col,s,aux[size_t(r)*8+s]);
-        br.visit([&](size_t r, const RadixAccumulator::Ring &terms) {
+        br.visit([&](int, size_t r, const RadixAccumulator::Ring &terms) {
+            if (terms.single()) {
+                K0_36 scale{};
+                for (int k = 0; k < 5; ++k) scale = scale+muRep[k].scale(terms[terms.lo][k]);
+                const auto &basis = slotBasis36(ring)[terms.lo];
+                for (int s = 0; s < 8; ++s)
+                    addSlot(int(r/s0.r_col),int(r%s0.r_col),s,scale*basis[s]);
+                return;
+            }
             for (int rep = 0; rep < 5; ++rep) {
                 u64 w[64];
                 for (int i = 0; i < 64; ++i) w[i] = terms[i][rep];
@@ -1180,14 +1131,24 @@ inline void build_osaka_hop0_equations(
                                                       eqSlot.data(), alphaRootU2);
 
         // Contract the transpose of the same two maps at the sumcheck point.
-        vector<K0_36> u1Rows(h0.U1_RINGS);
+        // Digit planes share the same column weight until a column
+        // boundary. Reuse the row contraction for all complete groups.
+        vector<K0_36> u1Rows(h0.U1_RINGS), planeRows(dpc);
+        for (int r = 0; r+h0.u1Planes <= dpc; ++r)
+            for (int l = 0; l < h0.u1Planes; ++l)
+                planeRows[r] = planeRows[r]+eqR[r+l].scale(p85[l]);
         par(16, [&](int task) {
             for (int r = h0.U1_RINGS*task/16; r < h0.U1_RINGS*(task+1)/16; ++r)
-                for (int t = 0; t < OsakaVk::NUM_TABLES; ++t) {
+                for (int t = 0; t < T_FOLD; ++t) {
+                    int start = h0.u1Ring(t,r,0);
                     K0_36 wt{};
-                    for (int l = 0; l < h0.u1Planes[t]; ++l) {
-                        int i = h0.u1Ring(t, r, l);
-                        wt = wt + (eqC[i/dpc] * eqR[i%dpc]).scale(p85[l]);
+                    if (start%dpc+h0.u1Planes <= dpc) {
+                        wt = eqC[start/dpc]*planeRows[start%dpc];
+                    } else {
+                        for (int l = 0; l < h0.u1Planes; ++l) {
+                            int i = start+l;
+                            wt = wt + (eqC[i/dpc] * eqR[i%dpc]).scale(p85[l]);
+                        }
                     }
                     u1Rows[r] = u1Rows[r] + colW1[t] * wt;
                 }
@@ -1197,13 +1158,12 @@ inline void build_osaka_hop0_equations(
         for (int k = 0; k < h0.U1_RANK; ++k) {
             K0_36 slot{};
             for (int s = 0; s < 8; ++s) slot = slot + eqSlot[s] * alphaColU1[k][s];
-            for (int t = 0; t < OsakaVk::NUM_TABLES; ++t)
-                for (int b = 0; b < h0.nBlks[t]; ++b) {
-                    int base = h0.off_tu1_ring + h0.u1Tag(h0.blkOff[t]+b, k);
-                    K0_36 digit{};
-                    for (int l = 0; l < 6; ++l) digit = digit + auxRingWt(base+l).scale(p85[l]);
-                    qEv = qEv - (colW1[t] * digit * slot).scale(q36_from_i64(br.blockWeights[t][b]));
-                }
+            for (int b = 0; b < h0.totalBlocks; ++b) {
+                int base = h0.off_tu1_ring + h0.u1Tag(b,k);
+                K0_36 digit{};
+                for (int l = 0; l < 6; ++l) digit = digit + auxRingWt(base+l).scale(p85[l]);
+                qEv = qEv + tagWeights[b]*digit*slot;
+            }
         }
 
         // Contract the shared column key once across all U2 columns.
@@ -1233,24 +1193,30 @@ inline void build_osaka_hop0_equations(
             eqC64Rep[rep] = k0SlotWeightsToCoeff64(ring, mrSlot);
         }
 
+        vector<K0_36> eval(h0.evalRings());
+        for (int r = 0; r < h0.evalRings(); ++r)
+            eval[r] = eqC[h0.evalBegin+r/s0.r_col]*eqR[r%s0.r_col];
+        qEv = qEv + pk.root_eval.contract_verifier_fast_slots(h0.evalRings(),6,eval.data(),
+                                                              eqSlot.data(),alphaEval);
         vector<K0_36> aux(h0.carryRings());
         for (int r = 0; r < h0.carryRings(); ++r)
             aux[r] = eqC[h0.carryBegin+r/s0.r_col]*eqR[r%s0.r_col];
         qEv = qEv + pk.root_carry.contract_verifier_fast_slots(h0.carryRings(),6,aux.data(),
                                                                eqSlot.data(),alphaCarry);
-        br.visit([&](size_t r, const RadixAccumulator::Ring &terms) {
+        array<K0_36,RadixAccumulator::WORKERS> partial{};
+        br.visit([&](int worker, size_t r, const RadixAccumulator::Ring &terms) {
             // Accumulate complete coefficient dots before reducing.
             u128 sum[8]{};
-            for (int e = 0; e < 64; ++e)
+            for (int e = terms.lo; e < terms.hi; ++e)
                 for (int rep = 0; rep < 5; ++rep) {
-                    if (!terms[e][rep]) continue;
                     for (int i = 0; i < 8; ++i)
                         sum[i] += u128(terms[e][rep])*eqC64Rep[rep][e].c[i];
                 }
             K0_36 dot;
             for (int i = 0; i < 8; ++i) dot.c[i] = q36_reduce(sum[i]);
-            qEv = qEv + (eqC[r/s0.r_col]*eqR[r%s0.r_col])*dot;
+            partial[worker] = partial[worker] + (eqC[r/s0.r_col]*eqR[r%s0.r_col])*dot;
         });
+        for (auto &x : partial) qEv = qEv+x;
         for (int rep = 0; rep < 5; ++rep)
             qEv = qEv + eqC[h0.u2_col_begin+otpU2Ring/dpc]*eqR[otpU2Ring%dpc]*eqSlot[rep]*muRep[rep];
         *verQEvalOut = qEv;
@@ -1600,6 +1566,12 @@ inline bool verifyOsakaProof(const OsakaVk &vk, const PublicStatement96 &pub,
         }
     }
 
+    BlockTranspose transpose;
+    transpose.init(tr,bin1Key,blkW.wBlkY,leafTopMask,bpTopMask,aLeaf,dLeaf,
+                   eqLaneLf,eqLaneBp,wLeafWeights,wBpWeights);
+    BlockOpening opening;
+    opening.replay(tr,h0,transpose,proof);
+
     // Match the two commitment phases before sampling the bridge checks.
     tr.bytes(proof.u_pre0_root.data(), sizeof(proof.u_pre0_root));
     auto postCh = PostHop0BridgeChallenges::sample(tr, B4_RANK);
@@ -1608,14 +1580,13 @@ inline bool verifyOsakaProof(const OsakaVk &vk, const PublicStatement96 &pub,
     auto sb5 = ScalarBridge5Challenges::sample(tr);
 
     Hop0StructuredBridge br;
-    br.blockWeights = blkW.wBlkC;
+    br.beta = opening.beta;
     const Digest limbSeed = tr.digest();
     br.visit = [&](const RadixAccumulator::Sink &sink) {
         RadixAccumulator lift(h0,limbSeed,sink,nullptr,nullptr,false,br.libraWeights,br.rhsScalars);
-        build_osaka_structured_bridge(vk, h0, b4Key, bin1Key, blkW, bpDepth, leafDepth, lambdaBp, rBp,
-                                      bpTopMask, eqLaneBp, eqColBp, wBpWeights, targetWitnessBp,
-                                      alphaFold, aLeaf, dLeaf, gammaLin, rhoTable, lambdaLeaf, rLeaf,
-                                      eqLaneLf, wLeafWeights, pubOffA, pubOffD, proof, postCh, &sb5,lift);
+        build_osaka_structured_bridge(h0,b4Key,transpose,opening,bpDepth,leafDepth,lambdaBp,rBp,
+                                      eqColBp,targetWitnessBp,alphaFold,aLeaf,dLeaf,gammaLin,
+                                      rhoTable,lambdaLeaf,rLeaf,pubOffA,pubOffD,proof,postCh,lift);
     };
 
     array<K0_36, 5> hop0BridgeFull, leafLqFull;
@@ -1628,7 +1599,7 @@ inline bool verifyOsakaProof(const OsakaVk &vk, const PublicStatement96 &pub,
     tr.bytes(proof.leaf_lq_lifts.data(), sizeof(proof.leaf_lq_lifts));
 
     vector<array<K0_36, 8>> alphaColU1(8), alphaRootU1(6), alphaColU2(8), alphaRootU2(6),
-        alphaCarry(6);
+        alphaCarry(6), alphaEval(6);
     for (int k = 0; k < 8; k++)
         for (int s = 0; s < 8; s++) {
             alphaColU1[k][s] = sample_k0_36(tr, "h0_acu1", u64(k * 8 + s));
@@ -1636,6 +1607,7 @@ inline bool verifyOsakaProof(const OsakaVk &vk, const PublicStatement96 &pub,
         }
     for (int k = 0; k < 6; k++)
         for (int s = 0; s < 8; s++) {
+            alphaEval[k][s] = sample_k0_36(tr,"h0_eval",u64(k*8+s));
             alphaCarry[k][s] = sample_k0_36(tr, "h0_carry", u64(k*8+s));
             alphaRootU1[k][s] = sample_k0_36(tr, "h0_aru1", u64(k * 8 + s));
             alphaRootU2[k][s] = sample_k0_36(tr, "h0_aru2", u64(k * 8 + s));
@@ -1653,7 +1625,9 @@ inline bool verifyOsakaProof(const OsakaVk &vk, const PublicStatement96 &pub,
             std::copy_n(&proof.u2_post_j[(k * 8 + s) * 8], 8, u2Ks.c.data());
             K0_36 carry;
             std::copy_n(&proof.u_carry[(k*8+s)*8],8,carry.c.data());
-            target0 = target0 + alphaRootU1[k][s]*u1Ks + alphaRootU2[k][s]*u2Ks + alphaCarry[k][s]*carry;
+            K0_36 eval;
+            std::copy_n(&proof.u_eval[(k*8+s)*8],8,eval.c.data());
+            target0 = target0 + alphaEval[k][s]*eval + alphaRootU1[k][s]*u1Ks + alphaRootU2[k][s]*u2Ks + alphaCarry[k][s]*carry;
         }
     for (int rep = 0; rep < 5; rep++)
         target0 = target0 + muRep[rep] * hop0BridgeFull[rep];
@@ -1706,8 +1680,8 @@ inline bool verifyOsakaProof(const OsakaVk &vk, const PublicStatement96 &pub,
         K0_36 dummyTarget;
         if (step == 0) {
             build_osaka_hop0_equations(h0, sp, pk, br, alphaColU1, alphaRootU1,
-                                       alphaColU2, alphaRootU2, alphaCarry, muRep,
-                                       proof.u1_pre_j, proof.u2_post_j, proof.u_carry,
+                                       alphaColU2, alphaRootU2, alphaCarry, alphaEval, muRep,
+                                       proof.u1_pre_j, proof.u2_post_j, proof.u_carry, proof.u_eval,
                                        hop0BridgeFull, nullptr, &rScCur, &qCurAtR, dummyTarget);
             for (int rep = 0; rep < 5; ++rep)
                 leafLqFull[rep].c[0] = q36_sub(br.rhsScalars[rep],hop0BridgeFull[rep].c[0]);
@@ -2109,6 +2083,7 @@ struct ProverStageTimings {
     double logupPolyScMs = 0;
     double projGramYeU2Ms = 0;
     double foldLeafScMs = 0;
+    double blockScMs = 0, sharedFoldMs = 0;
     double outerCascadeMs = 0;
     double totalProveMs = 0;
 };
@@ -2135,14 +2110,40 @@ inline void initOsakaMetal(const OsakaVk &vk) {
     spliff::metal_ctx().init(shaderPath.c_str());
 }
 
+// Large packed tables are read-only after the cone pass. A private,
+// unlinked backing file lets the OS reclaim their pages between scans.
+// Small Gram inputs go directly to Metal and keep their device buffers.
+struct PackedTableBits : spliff::SharedBuf<u32> {
+    struct Mapping {
+        size_t length{};
+        void operator()(u32 *p) const { munmap(p,length); }
+    };
+    std::unique_ptr<u32,Mapping> mapped{nullptr,Mapping{}};
+    void spill() {
+        std::unique_ptr<FILE,decltype(&fclose)> file(tmpfile(),fclose);
+        require(bool(file),"opening private packed table scratch");
+        size_t bytes = byte_size();
+        require(fwrite(p,1,bytes,file.get())==bytes && fflush(file.get())==0,
+                "writing private packed table scratch");
+        void *mem = mmap(nullptr,bytes,PROT_READ,MAP_PRIVATE,fileno(file.get()),0);
+        require(mem!=MAP_FAILED,"mapping packed table scratch");
+        p = static_cast<u32 *>(mem);
+        mapped.get_deleter().length = bytes;
+        mapped.reset(p);
+        host.reset();
+    }
+};
+
 inline vector<u8> proveOsakaTables(const OsakaVk &vk, const PublicStatement96 &pub,
                                    const array<TableRowBuffer, OsakaVk::NUM_TABLES> &rowBufs,
                                    const AdversarialFaultConfig &fault = {},
                                    bool useMetal = true,
-                                   ProverStageTimings *tmOut = nullptr, bool useBlas = false) {
+                                   ProverStageTimings *tmOut = nullptr, bool useBlas = false,
+                                   const string &imagePath = {}) {
     double tAll0 = nowMs(), tLap = tAll0;
-    auto lap = [&](double &acc) {
+    auto lap = [&](const char *stage, double &acc) {
         double now = nowMs();
+        fprintf(stderr,"STAGE_MS %s=%.3f elapsed_ms=%.3f\n",stage,now-tLap,now-tAll0);
         acc += now - tLap;
         tLap = now;
     };
@@ -2180,8 +2181,7 @@ inline vector<u8> proveOsakaTables(const OsakaVk &vk, const PublicStatement96 &p
     spec.init(h0);
     // Both slot tables are simultaneously live at the first round.
     // Size them before materializing any of the bit or digit matrices.
-    const size_t slots = 8 * std::bit_ceil(size_t(h0.H0_R_COL)) *
-                         std::bit_ceil(size_t(h0.m0_total_cols));
+    const size_t slots = 8 * size_t(h0.H0_R_COL) * h0.m0_total_cols;
     const size_t slotBytes = slots * sizeof(K0_36);
     fprintf(stderr, "LAYOUT blocks=%d gram_epochs=%d hop0_cols=%d slot_array_bytes=%zu "
                     "terminal_coords=%d\n", h0.totalBlocks, h0.totalEpochs,
@@ -2214,13 +2214,14 @@ inline vector<u8> proveOsakaTables(const OsakaVk &vk, const PublicStatement96 &p
     const int dpc0 = PlanarOsakaHop0Layout::H0_DPC;
     const OuterStepSpec &s0 = spec.steps[0];
 
-    // 1. Pre-sample ALL Libra HVZK masks (`Libra1`, `Libra2`, and Outer `Libra_k0[0..6]`)
-    //    from `osUrandom32()` and commit `u_libra` STRICTLY BEFORE `seed_J`!
+    // Bind the two cubic, one quadratic and all outer masks before seed_J.
     LibraCubicMaskFp3 libra1;
     libra1.sampleRandom(bpDepth, zkSeed, "osaka/libra1_cubic/v2");
     LibraCubicMaskFp3 libra2;
     libra2.sampleRandom(leafDepth, zkSeed, "osaka/libra2_cubic/v4");
 
+    LibraMaskFp3 blockMask;
+    blockMask.sampleRandom(h0.blockDepth(),zkSeed,"osaka/libra_block/v5");
     vector<LibraMaskK0> librasK0(spec.steps.size());
     for (size_t st = 0; st < spec.steps.size(); st++) {
         const auto &sp = spec.steps[st];
@@ -2247,6 +2248,14 @@ inline vector<u8> proveOsakaTables(const OsakaVk &vk, const PublicStatement96 &p
             pack_ring_planar_i64(
                 &l2Limbs[blk * 64], 5,
                 &ulibraPlanar[size_t(PlanarOsakaLibraLayout::OFF_LIBRA2 + blk * 5) * 64]);
+
+        vector<i64> limbs(PlanarOsakaLibraLayout::R_BLOCK/5*64);
+        for (int k = 0; k < blockMask.depth; ++k)
+            for (int d = 0; d < 3; ++d)
+                split_fp3_6limbs(blockMask.coeffs[k][d],limbs.data()+(k*3+d)*6);
+        for (int g = 0; g < PlanarOsakaLibraLayout::R_BLOCK/5; ++g)
+            pack_ring_planar_i64(limbs.data()+64*g,5,
+                ulibraPlanar.data()+size_t(PlanarOsakaLibraLayout::OFF_BLOCK+g*5)*64);
 
         for (size_t st = 0; st < spec.steps.size(); st++) {
             vector<u64> slotBuf(64 * 8, 0ULL);
@@ -2279,9 +2288,7 @@ inline vector<u8> proveOsakaTables(const OsakaVk &vk, const PublicStatement96 &p
     //    for Metal 4 `SharedBlockB4Key`, `SharedBlockBin1`, `compute_gram`, and `Int8Folder`!
     struct EvalTableData {
         int bL = 0, lanes = 0, mRows = 0, nBlks = 0, mPadded = 0;
-        spliff::SharedBuf<u32> wBits;
-        spliff::SharedBuf<u32> vBits;
-        vector<i64> rMlweCols;  // Folded blinds, in coefficient order
+        PackedTableBits wBits, vBits;
         vector<i64> yAggCols;   // [K_COLS * BIN1_ROWS] aggregated exact-integer Bin1 projections
         vector<u32> gramMat;    // Upper triangles in epoch order
         array<Fp3, K_COLS> yEvalBp{};
@@ -2293,12 +2300,14 @@ inline vector<u8> proveOsakaTables(const OsakaVk &vk, const PublicStatement96 &p
         auto &td = tData[t];
         td.bL = int(proof.log2Lanes[t]);
         td.lanes = 1 << td.bL;
+        require(size_t(tbl.n)*td.lanes <= INT_MAX-H_BLK, "prover table row range");
         td.mRows = int(tbl.n) * td.lanes;
         td.nBlks = h0.nBlks[t];
         td.mPadded = td.nBlks * H_BLK;
         const size_t words32Col = size_t(td.mPadded) / 32;
-        td.wBits.alloc(size_t(K_COLS) * words32Col, useMetal);
-        td.vBits.alloc(size_t(K_COLS) * words32Col, useMetal);
+        bool spill = useBlas && !imagePath.empty() && td.mPadded > GramEpoch::ROWS;
+        td.wBits.alloc(size_t(K_COLS) * words32Col, useMetal && !spill);
+        td.vBits.alloc(size_t(K_COLS) * words32Col, useMetal && !spill);
         std::fill_n(td.wBits.p, td.wBits.n, 0u);
         std::fill_n(td.vBits.p, td.vBits.n, 0u);
 
@@ -2309,8 +2318,12 @@ inline vector<u8> proveOsakaTables(const OsakaVk &vk, const PublicStatement96 &p
             [&](size_t p64, const auto &, const auto &w, const auto &v) {
                 scatterPack64(w, v, td.lanes, p64 * 64, words32Col, td.wBits.p, td.vBits.p);
             });
+        if (spill) {
+            td.wBits.spill();
+            td.vBits.spill();
+        }
     }
-    lap(tm.traceEvalMs);
+    lap("traceEval",tm.traceEvalMs);
 
     // 3. Allocate Hop-0 Matrix `wHop0` (`[m0_total_cols][H0_R_COL][64]` `i8` balanced base-85 digits),
     //    fill every column's `+1` LHL blinding ring (`r == H0_DPC`), commit all 19 tables under
@@ -2330,6 +2343,7 @@ inline vector<u8> proveOsakaTables(const OsakaVk &vk, const PublicStatement96 &p
         memcpy(&wHop0[(size_t(col) * s0.r_col + rIn) * 64], ring64, 64);
     };
 
+    ImageReader prepared(imagePath,pub,h0.totalBlocks);
     {
         BlockImage image(useMetal);
         vector<i8> u1RootIn(size_t(h0.u1_root_in_rings) * 64);
@@ -2338,8 +2352,11 @@ inline vector<u8> proveOsakaTables(const OsakaVk &vk, const PublicStatement96 &p
             const auto &td = tData[t];
             for (int b = 0; b < td.nBlks; ++b) {
                 int global = h0.blkOff[t] + b;
-                image.build(b4Key, td.wBits.p, td.nBlks, b, global, zkSeed, useMetal);
-                commitDigits(pk.col_u1, image.digits.data(), 1, h0.U1_RINGS, h0.U1_RANK, tag);
+                if (prepared.in.is_open()) prepared.readTag(global,tag);
+                else {
+                    image.build(b4Key, td.wBits.p, td.nBlks, b, global, zkSeed, useMetal);
+                    commitDigits(pk.col_u1, image.digits.data(), 1, h0.U1_RINGS, h0.U1_RANK, tag);
+                }
                 for (int k = 0; k < h0.U1_RANK; ++k)
                     pack_ring_planar_u36_slots(tag.data() + k*64,
                         u1RootIn.data() + size_t(h0.u1Tag(global, k))*64);
@@ -2357,7 +2374,7 @@ inline vector<u8> proveOsakaTables(const OsakaVk &vk, const PublicStatement96 &p
                                           6, u1Vec);
         std::copy_n(u1Vec.begin(), 6 * 64, proof.u1_pre_j.begin());
     }
-    lap(tm.commitU1Ms);
+    lap("commitU1",tm.commitU1Ms);
 
     // 4. Transcript Round 1 -> `seedJ`, `SharedBlockBin1(R = 256)` expansion, and Stage-1A LogUp + PolyCarry Sumcheck!
     Hash tr(TRANSCRIPT_DOMAIN);
@@ -2377,35 +2394,6 @@ inline vector<u8> proveOsakaTables(const OsakaVk &vk, const PublicStatement96 &p
     jSeedHash.bytes(seedJ.data(), 32);
     bin1Key.expand(jSeedHash);
     blkW.initPostJ(seedJ, h0);
-
-    {
-        BlockImage image(useMetal);
-        vector<i64> folded(image.digits.size());
-        for (int t = 0; t < OsakaVk::NUM_TABLES; ++t) {
-            auto &td = tData[t];
-            std::fill(folded.begin(), folded.end(), 0);
-            td.rMlweCols.assign(image.blinds.size(), 0);
-            for (int b = 0; b < td.nBlks; ++b) {
-                image.build(b4Key, td.wBits.p, td.nBlks, b, h0.blkOff[t] + b, zkSeed, useMetal);
-                const i64 w = blkW.wBlkC[t][b];
-                par(12, [&](int task) {
-                    for (size_t i = folded.size()*task/12; i < folded.size()*(task+1)/12; ++i)
-                        folded[i] += w * image.digits[i];
-                    for (size_t i = image.blinds.size()*task/12; i < image.blinds.size()*(task+1)/12; ++i)
-                        td.rMlweCols[i] += w * image.blinds[i];
-                });
-            }
-            parChecked(12, [&](int task) {
-                i8 packed[6*64];
-                for (int i = h0.U1_RINGS*task/12; i < h0.U1_RINGS*(task+1)/12; ++i) {
-                    pack_ring_planar_i64(folded.data() + i*64, h0.u1Planes[t], packed);
-                    for (int l = 0; l < h0.u1Planes[t]; ++l)
-                        putHop0SectionRing(0, h0.u1Ring(t, i, l), packed + l*64);
-                }
-            });
-        }
-    }
-    lap(tm.commitU1Ms);
 
     Fp3 gammaBus = squeezeFp3(tr, "gamma_bus");
     Fp3 zetaBus = squeezeFp3(tr, "zeta_bus");
@@ -2689,7 +2677,11 @@ inline vector<u8> proveOsakaTables(const OsakaVk &vk, const PublicStatement96 &p
     vector<Fp3> chiAll(nPortEvals - 1);
     for (auto &c : chiAll)
         c = squeezeFp3(tr, "chi_bp");
-    lap(tm.logupPolyScMs);
+    portMles = {};
+    polyMles = {};
+    vector<Fp3>().swap(eqTauTable);
+    vector<Fp3>().swap(foldScratch);
+    lap("logupPolySc",tm.logupPolyScMs);
 
     // 5. Compute Certified `R = 256` Exact-Integer `SharedBlockBin1` Projections `Y`,
     //    `256 x 256` Popcount Gram Matrices `G`, and Fable §B.3 Evaluation Rows `Y_E` -> `u2_post_j`!
@@ -2873,10 +2865,9 @@ inline vector<u8> proveOsakaTables(const OsakaVk &vk, const PublicStatement96 &p
                                           6, u2Vec);
         std::copy_n(u2Vec.begin(), 6 * 64, proof.u2_post_j.begin());
     }
-    lap(tm.projGramYeU2Ms);
+    lap("projGramYeU2",tm.projGramYeU2Ms);
 
-    // 6. Squeeze 18 Independent INT8 Folding Columns `alphaFold[19][256 x 18]`, Fold `Z_W` & `Z_V` on
-    //    Metal 4 / NEON, Pack `Z` & `R_fold` into `wHop0`, and Run `V6 + V7` Leaf Sumcheck!
+    // Evaluate the leaf before projecting the witness at the block point.
     tr.bytes(proof.u2_post_j.data(), sizeof(proof.u2_post_j));
     array<array<i8, K_COLS * T_FOLD>, OsakaVk::NUM_TABLES> alphaFold{};
     {
@@ -2899,74 +2890,9 @@ inline vector<u8> proveOsakaTables(const OsakaVk &vk, const PublicStatement96 &p
     }
     Fp3 lambdaLeaf = squeezeFp3(tr, "lambda_leaf");
 
-    array<spliff::SharedBuf<i32>, OsakaVk::NUM_TABLES> zVAll;
-    array<vector<i64>, OsakaVk::NUM_TABLES> rFoldAll;
-    Fp3 trueGramSum = Fp3::zero();
-
-    for (int t = 0; t < OsakaVk::NUM_TABLES; t++) {
+    Fp3 trueGramSum{};
+    for (int t = 0; t < OsakaVk::NUM_TABLES; ++t) {
         auto &td = tData[t];
-        spliff::SharedBuf<i32> zW(size_t(td.mPadded) * T_FOLD, useMetal && !useBlas);
-        zVAll[t].alloc(size_t(td.mPadded) * T_FOLD, useMetal && !useBlas);
-        if (useBlas) {
-            foldBlas(td.wBits.p, alphaFold[t].data(), td.mPadded, zW.p);
-            foldBlas(td.vBits.p, alphaFold[t].data(), td.mPadded, zVAll[t].p);
-        } else {
-            spliff::Int8Folder folder(K_COLS, T_FOLD, td.mPadded, useMetal);
-            std::copy_n(alphaFold[t].data(), K_COLS * T_FOLD, folder.alpha.p);
-            folder.fold_bits(td.wBits, zW, td.mPadded, cpuMode);
-            folder.fold_bits(td.vBits, zVAll[t], td.mPadded, cpuMode);
-        }
-        td.wBits = {};
-        td.vBits = {};
-
-        // Adversarial Dishonest-Prover Hooks for `V6_minus_one` (`v_0 = -1`) & `P1_B1_nonboolean` (`v_0 = 2`):
-        if (fault.mode == "V6_minus_one" && t == 2) {
-            for (int j = 0; j < T_FOLD; j++)
-                zVAll[t][j] = -alphaFold[t][0 * T_FOLD + j];
-        } else if (fault.mode == "P1_B1_nonboolean" && t == 2) {
-            for (int j = 0; j < T_FOLD; j++)
-                zVAll[t][j] += 2 * alphaFold[t][0 * T_FOLD + j];
-        }
-
-        // Pack `zW` into Hop-0 `Z` columns (`z_col_begin + (blkOff[t] + b) * 18 + j`):
-        par(td.nBlks * T_FOLD, [&](int bj) {
-            int b = bj / T_FOLD, j = bj % T_FOLD;
-            int col = h0.z_col_begin + (h0.blkOff[t] + b) * T_FOLD + j;
-            i8 *dstCol = &wHop0[size_t(col) * s0.r_col * 64];
-            for (int rb = 0; rb < 1024; rb++) {
-                i64 vals[64];
-                size_t row0 = size_t(b * H_BLK + rb * 64);
-                for (int e = 0; e < 64; e++)
-                    vals[e] = zW[(row0 + e) * T_FOLD + j];
-                pack_ring_planar_i64(vals, 3, &dstCol[size_t(rb * 3) * 64]);
-            }
-        });
-
-        // Fold MLWE blinds `rFoldAll[t]` (`[T_FOLD * B4_BLIND_RINGS * 256]`) and pack into `aux`:
-        rFoldAll[t].assign(size_t(T_FOLD) * B4_BLIND_RINGS * 256, 0LL);
-        parChecked(T_FOLD, [&](int j) {
-            i64 *rf = &rFoldAll[t][size_t(j) * B4_BLIND_RINGS * 256];
-            i128 sums[B4_BLIND_RINGS * 256]{};
-            for (int col = 0; col < K_COLS; col++) {
-                i64 al = alphaFold[t][col * T_FOLD + j];
-                const i64 *rm = &td.rMlweCols[size_t(col) * B4_BLIND_RINGS * 256];
-                for (int i = 0; i < B4_BLIND_RINGS * 256; i++)
-                    sums[i] += i128(al) * rm[i];
-            }
-            for (int i = 0; i < B4_BLIND_RINGS * 256; ++i) {
-                require(sums[i] >= INT64_MIN && sums[i] <= INT64_MAX, "blind fold overflow");
-                rf[i] = i64(sums[i]);
-            }
-            constexpr int planesPerRing = PlanarOsakaHop0Layout::RF_PLANES;
-            int rfRel0 = (t * T_FOLD + j) * (B4_BLIND_RINGS * 4) * planesPerRing;
-            for (int rg = 0; rg < B4_BLIND_RINGS * 4; rg++) {
-                i8 planes[planesPerRing * 64];
-                pack_ring_planar_i64(&rf[rg * 64], planesPerRing, planes);
-                for (int l = 0; l < planesPerRing; l++)
-                    putHop0SectionRing(h0.aux_col_begin, rfRel0 + rg * planesPerRing + l, &planes[l * 64]);
-            }
-        });
-
         visitGramWeights(alphaFold[t], aLeaf[t], dLeaf[t], gammaLin[t], rhoTable[t],
                          h0.nEpochs[t], [&](int epoch, int idx, Fp3 w) {
             u32 g = td.gramMat[size_t(epoch) * GramEpoch::UPPER + idx];
@@ -2977,38 +2903,82 @@ inline vector<u8> proveOsakaTables(const OsakaVk &vk, const PublicStatement96 &p
     proof.leafMaskedClaim = trueGramSum + lambdaLeaf * libra2.hypercubeSum();
     tr.put(proof.leafMaskedClaim);
 
-    // Run `leafDepth`-round `V6 + V7` Sumcheck across all 19 tables:
-    size_t fullLeafLen = size_t(1) << leafDepth;
-    array<vector<Fp3>, OsakaVk::NUM_TABLES> leafU, leafW;
-    for (int t = 0; t < OsakaVk::NUM_TABLES; t++) {
-        int bL = int(proof.log2Lanes[t]);
-        int wB = int(std::bit_width(unsigned(std::max<u32>(1, vk.tables[t].n - 1))));
-        size_t activeBox = size_t(1) << (bL + wB);
-        size_t mRows = size_t(tData[t].mRows);
-        leafU[t].assign(std::min(fullLeafLen, activeBox), Fp3::zero());
-        leafW[t].assign(std::min(fullLeafLen, activeBox), Fp3::zero());
-        Fp3 gLin = gammaLin[t];
-
-        par(int((activeBox + 4095) / 4096), [&](int chunk) {
-            size_t i0 = size_t(chunk) * 4096, i1 = std::min(activeBox, i0 + 4096);
-            for (size_t i = i0; i < i1; i++) {
-                if (i < mRows) {
-                    const i32 *zv = &zVAll[t][i * T_FOLD];
-                    DotFp3 da, dd;
-                    for (int j = 0; j < T_FOLD; j++) {
-                        da.add(aLeaf[t][j], zv[j]);
-                        dd.add(dLeaf[t][j], zv[j]);
-                    }
-                    leafU[t][i] = da.finish();
-                    leafW[t][i] = dd.finish() - gLin;
-                } else {
-                    leafU[t][i] = Fp3::zero();
-                    leafW[t][i] = -gLin;
-                }
+    TableArray<vector<Fp3>> leafU, leafW;
+    GramPrefix prefix;
+    int prefixBits = GramPrefix::BITS;
+    for (const auto &td : tData)
+        if (td.mRows <= GramPrefix::N/2) prefixBits = 0;
+    const int groupSize = 1<<prefixBits;
+    auto visitLeaf = [&](bool moments, const vector<Fp3> &point) {
+        auto eq = buildEqTable(point.data(),int(point.size()));
+        for (int t = 0; t < OsakaVk::NUM_TABLES; ++t) {
+            auto &td = tData[t];
+            size_t activeBox = size_t(1) << (td.bL+std::max(1,int(std::bit_width(vk.tables[t].n-1))));
+            if (!moments) {
+                leafU[t].resize(activeBox/groupSize);
+                leafW[t].assign(activeBox/groupSize,-gammaLin[t]);
             }
-        });
-        zVAll[t] = {};
-    }
+            int tile = std::min(GramEpoch::ROWS,td.mPadded);
+            spliff::SharedBuf<i32> z(size_t(tile)*T_FOLD,useMetal && !useBlas);
+            for (int start = 0; start < td.mRows; start += tile) {
+                int count = std::min(tile,td.mPadded-start);
+                if (useBlas) {
+                    foldBlas(td.vBits.p+start/32,alphaFold[t].data(),count,z.p,td.mPadded/32);
+                } else {
+                    spliff::SharedBuf<u32> bits(size_t(count/32)*K_COLS,useMetal);
+                    par(K_COLS,[&](int c) {
+                        std::copy_n(td.vBits.p+size_t(c)*(td.mPadded/32)+start/32,count/32,
+                                    bits.p+size_t(c)*(count/32));
+                    });
+                    spliff::Int8Folder folder(K_COLS,T_FOLD,count,useMetal);
+                    std::copy_n(alphaFold[t].data(),K_COLS*T_FOLD,folder.alpha.p);
+                    folder.fold_bits(bits,z,count,cpuMode);
+                }
+                if (t == 2 && start == 0) {
+                    for (int j = 0; j < T_FOLD; ++j) {
+                        if (fault.mode == "V6_minus_one") z[j] = -alphaFold[t][j];
+                        if (fault.mode == "P1_B1_nonboolean") z[j] += 2*alphaFold[t][j];
+                    }
+                }
+                constexpr int tasks = 16;
+                array<GramPrefix,tasks> partial{};
+                int groups = (std::min(count,td.mRows-start)+groupSize-1)/groupSize;
+                par(tasks,[&](int task) {
+                    for (int g = groups*task/tasks; g < groups*(task+1)/tasks; ++g) {
+                        Fp3 u[GramPrefix::N], w[GramPrefix::N];
+                        for (int i = 0; i < groupSize; ++i) {
+                            const i32 *src = z.p+(g*groupSize+i)*T_FOLD;
+                            DotFp3 da,dd;
+                            for (int j = 0; j < T_FOLD; ++j) {
+                                da.add(aLeaf[t][j],src[j]);
+                                dd.add(dLeaf[t][j],src[j]);
+                            }
+                            u[i] = da.finish();
+                            w[i] = dd.finish()-gammaLin[t];
+                        }
+                        if (moments) {
+                            auto &m = partial[task].cross;
+                            for (int i = 0; i < groupSize; ++i)
+                                for (int l = 0; l < groupSize; ++l)
+                                    m[i][l] = m[i][l]+u[i]*w[l];
+                        } else {
+                            int idx = start/groupSize+g;
+                            leafU[t][idx] = BlockTranspose::dot(eq,{u,size_t(groupSize)});
+                            leafW[t][idx] = BlockTranspose::dot(eq,{w,size_t(groupSize)});
+                        }
+                    }
+                });
+                if (moments)
+                    for (const auto &p : partial)
+                        for (int i = 0; i < groupSize; ++i)
+                            for (int j = 0; j < groupSize; ++j)
+                                prefix.cross[i][j] = prefix.cross[i][j]+p.cross[i][j]*
+                                    rhoTable[t].weights[start/GramEpoch::ROWS];
+            }
+            if (!moments) td.vBits = {};
+        }
+    };
+    if (prefixBits) visitLeaf(true,{});
 
     proof.leafRounds.resize(leafDepth);
     vector<Fp3> rLeaf;
@@ -3019,7 +2989,13 @@ inline vector<u8> proveOsakaTables(const OsakaVk &vk, const PublicStatement96 &p
         CubicRound mask = libra2.roundPoly(k, rLeaf);
         CubicRound msg{lambdaLeaf * mask.c0, lambdaLeaf * mask.c1,
                        lambdaLeaf * mask.c2, lambdaLeaf * mask.c3};
-        for (int t = 0; t < OsakaVk::NUM_TABLES; ++t) {
+        if (k == prefixBits) visitLeaf(false,rLeaf);
+        if (k < prefixBits) {
+            auto p = prefix.round(k);
+            msg.c0 = msg.c0+p.at0;
+            msg.c1 = msg.c1+p.at1-p.at0-p.quad;
+            msg.c2 = msg.c2+p.quad;
+        } else for (int t = 0; t < OsakaVk::NUM_TABLES; ++t) {
             auto p = gramLeafRound(leafU[t], leafW[t], selectors[t], k);
             msg.c0 = msg.c0 + p.c0;
             msg.c1 = msg.c1 + p.c1;
@@ -3035,6 +3011,10 @@ inline vector<u8> proveOsakaTables(const OsakaVk &vk, const PublicStatement96 &p
         Fp3 rk = squeezeFp3(tr, "r_leaf");
         rLeaf.push_back(rk);
         leafClaim = msg.eval(rk);
+        if (k < prefixBits) {
+            prefix.fold(k,rk);
+            continue;
+        }
         for (auto &selector : selectors) selector.fold(k, rk);
 
         for (int t = 0; t < OsakaVk::NUM_TABLES; t++) {
@@ -3128,12 +3108,92 @@ inline vector<u8> proveOsakaTables(const OsakaVk &vk, const PublicStatement96 &p
             pubOffD[1] = pubOffD[1] + leafTopMask[1] * accD;
         }
     }
-    lap(tm.foldLeafScMs);
+    lap("foldLeafSc",tm.foldLeafScMs);
 
     // Free the leaf scratch before the outer commitment.
     vector<Fp3>().swap(foldScratch);
     leafU = {};
     leafW = {};
+
+    BlockTranspose transpose;
+    transpose.init(tr,bin1Key,blkW.wBlkY,leafTopMask,bpTopMask,aLeaf,dLeaf,
+                   eqLaneLf,eqLaneBp,wLeafWeights,wBpWeights);
+    BlockOpening opening;
+    {
+        BlockProver prover(h0,transpose,alphaFold);
+        prover.prove(tr,tData,blockMask,proof);
+        opening = std::move(prover.opening);
+        const auto &eval = prover.evaluations;
+        parChecked(h0.totalBlocks,[&](int b) {
+            i64 limbs[K_COLS*6];
+            for (int c = 0; c < K_COLS; ++c)
+                split_fp3_6limbs(eval[b*K_COLS+c],limbs+c*6);
+            for (int g = 0; g < K_COLS*6/64; ++g) {
+                i8 planes[5*64];
+                pack_ring_planar_i64(limbs+g*64,5,planes);
+                int start = (b*(K_COLS*6/64)+g)*5;
+                for (int l = 0; l < 5; ++l)
+                    putHop0SectionRing(h0.evalBegin,start+l,planes+l*64);
+            }
+        });
+        Hash hide("osaka/block_eval/blind/v5");
+        hide.put(zkSeed);
+        i8 blind[6*64];
+        Sample(hide).sampleSmallMatrix(blind,sizeof(blind),42);
+        for (int l = 0; l < 6; ++l)
+            putHop0SectionRing(h0.evalBegin,h0.totalBlocks*(K_COLS*6/64)*5+l,blind+l*64);
+        vector<u64> tag;
+        commitDigits(pk.root_eval,wHop0.data()+size_t(h0.evalBegin)*s0.r_col*64,
+                     1,h0.evalRings(),6,tag);
+        std::copy_n(tag.begin(),proof.u_eval.size(),proof.u_eval.begin());
+        opening.finish(tr,h0,transpose,proof);
+    }
+    lap("blockSc",tm.blockScMs);
+    {
+        SharedBlockFold fold;
+        SharedImageFold images;
+        BlockImage image(useMetal);
+        constexpr int tile = GramEpoch::ROWS;
+        vector<i32> z(size_t(tile)*T_FOLD);
+        for (int t = 0; t < OsakaVk::NUM_TABLES; ++t) {
+            auto &td = tData[t];
+            for (int off = 0; off < td.mPadded; off += tile) {
+                int n = std::min(tile,td.mPadded-off);
+                foldBlas(td.wBits.p+off/32,opening.columns.data(),n,z.data(),td.mPadded/32);
+                fold.absorbColumns(z.data(),{opening.beta.data()+h0.blkOff[t]+off/H_BLK,size_t(n/H_BLK)});
+            }
+            for (int b = 0; b < td.nBlks; ++b) {
+                int g = h0.blkOff[t]+b;
+                if (prepared.in.is_open()) prepared.readImage(g,image);
+                else image.build(b4Key,td.wBits.p,td.nBlks,b,g,zkSeed,useMetal);
+                images.absorb(image,opening,g);
+            }
+            td.wBits = {};
+        }
+        parChecked(T_FOLD,[&](int j) {
+            i8 packed[9*64];
+            for (int i = 0; i < h0.U1_RINGS; ++i) {
+                pack_ring_planar_i64(images.sums.data()+size_t(j*h0.U1_RINGS+i)*64,h0.u1Planes,packed);
+                for (int l = 0; l < h0.u1Planes; ++l)
+                    putHop0SectionRing(0,h0.u1Ring(j,i,l),packed+l*64);
+            }
+            for (int i = 0; i < H_BLK/64; ++i) {
+                i64 vals[64];
+                for (int e = 0; e < 64; ++e) vals[e] = fold.entries[(i*64+e)*T_FOLD+j];
+                pack_ring_planar_i64(vals,h0.zPlanes,packed);
+                int base = (j*(H_BLK/64)+i)*h0.zPlanes;
+                for (int l = 0; l < h0.zPlanes; ++l)
+                    putHop0SectionRing(h0.z_col_begin,base+l,packed+l*64);
+            }
+            for (int r = 0; r < B4_BLIND_RINGS*4; ++r) {
+                int i = j*B4_BLIND_RINGS*4+r;
+                pack_ring_planar_i64(images.rFold.data()+i*64,h0.RF_PLANES,packed);
+                for (int l = 0; l < h0.RF_PLANES; ++l)
+                    putHop0SectionRing(h0.aux_col_begin,i*h0.RF_PLANES+l,packed+l*64);
+            }
+        });
+    }
+    lap("sharedFold",tm.sharedFoldMs);
 
     // 7. Commit Hop-0 Columns `T_hop0` (`pk.hop_keys[0]`) -> `u_pre0_root` STRICTLY BEFORE `postCh`!
     vector<u64> tHop0;
@@ -3163,10 +3223,9 @@ inline vector<u8> proveOsakaTables(const OsakaVk &vk, const PublicStatement96 &p
         RadixAccumulator::Sink unused;
         RadixAccumulator lift(h0,{},unused,wHop0.data(),ulibraPlanar.data(),checkHonestCone,
                               tmp.libraWeights,tmp.rhsScalars);
-        build_osaka_structured_bridge(vk, h0, b4Key, bin1Key, blkW, bpDepth, leafDepth, lambdaBp, rBp,
-                                      bpTopMask, eqLaneBp, eqColBp, wBpWeights, targetWitnessBp,
-                                      alphaFold, aLeaf, dLeaf, gammaLin, rhoTable, lambdaLeaf, rLeaf,
-                                      eqLaneLf, wLeafWeights, pubOffA, pubOffD, proof, postCh, nullptr,lift);
+        build_osaka_structured_bridge(h0,b4Key,transpose,opening,bpDepth,leafDepth,lambdaBp,rBp,
+                                      eqColBp,targetWitnessBp,alphaFold,aLeaf,dLeaf,gammaLin,
+                                      rhoTable,lambdaLeaf,rLeaf,pubOffA,pubOffD,proof,postCh,lift);
         i8 *aux = wHop0.data() + h0.carryRing()*64;
         Hash h("osaka/carry/blind/v4");
         h.put(zkSeed);
@@ -3209,20 +3268,20 @@ inline vector<u8> proveOsakaTables(const OsakaVk &vk, const PublicStatement96 &p
     auto sb5 = ScalarBridge5Challenges::sample(tr);
 
     Hop0StructuredBridge br;
-    br.blockWeights = blkW.wBlkC;
+    br.beta = opening.beta;
     const Digest limbSeed = tr.digest();
     br.visit = [&](const RadixAccumulator::Sink &sink) {
         RadixAccumulator lift(h0,limbSeed,sink,nullptr,nullptr,false,br.libraWeights,br.rhsScalars);
-        build_osaka_structured_bridge(vk, h0, b4Key, bin1Key, blkW, bpDepth, leafDepth, lambdaBp, rBp,
-                                      bpTopMask, eqLaneBp, eqColBp, wBpWeights, targetWitnessBp,
-                                      alphaFold, aLeaf, dLeaf, gammaLin, rhoTable, lambdaLeaf, rLeaf,
-                                      eqLaneLf, wLeafWeights, pubOffA, pubOffD, proof, postCh, &sb5,lift);
+        build_osaka_structured_bridge(h0,b4Key,transpose,opening,bpDepth,leafDepth,lambdaBp,rBp,
+                                      eqColBp,targetWitnessBp,alphaFold,aLeaf,dLeaf,gammaLin,
+                                      rhoTable,lambdaLeaf,rLeaf,pubOffA,pubOffD,proof,postCh,lift);
     };
 
     array<K0_36, 5> hop0BridgeFull{}, leafLqFull{};
     {
         // Evaluate the five Hop-0 forms before the independent outer mixers.
-        br.visit([&](size_t r, const RadixAccumulator::Ring &terms) {
+        array<array<K0_36,5>,RadixAccumulator::WORKERS> partial{};
+        br.visit([&](int worker, size_t r, const RadixAccumulator::Ring &terms) {
             u64 p[64];
             bool any = false;
             for (int i = 0; i < 64; ++i) {
@@ -3231,14 +3290,24 @@ inline vector<u8> proveOsakaTables(const OsakaVk &vk, const PublicStatement96 &p
             }
             if (!any) return;
             auto slots = ring.poly_to_slots_k0(p);
+            if (terms.single()) {
+                const auto &basis = slotBasis36(ring)[terms.lo];
+                K0_36 value{};
+                for (int s = 0; s < 8; ++s) value = value+basis[s]*slots[s];
+                for (int k = 0; k < 5; ++k)
+                    partial[worker][k] = partial[worker][k]+value.scale(terms[terms.lo][k]);
+                return;
+            }
             for (int k = 0; k < 5; ++k) {
                 u64 w[64];
                 for (int i = 0; i < 64; ++i) w[i] = terms[i][k];
                 auto du = vec64ToK0Dual36(ring,w);
                 for (int s = 0; s < 8; ++s)
-                    hop0BridgeFull[k] = hop0BridgeFull[k] + du[s]*slots[s];
+                    partial[worker][k] = partial[worker][k] + du[s]*slots[s];
             }
         });
+        for (auto &row : partial)
+            for (int k = 0; k < 5; ++k) hop0BridgeFull[k] = hop0BridgeFull[k]+row[k];
         u64 otp[64];
         for (int i = 0; i < 64; ++i) otp[i] = q36_from_i64(otpU2Poly[i]);
         auto otpSlots = ring.poly_to_slots_k0(otp);
@@ -3289,7 +3358,7 @@ inline vector<u8> proveOsakaTables(const OsakaVk &vk, const PublicStatement96 &p
     tr.bytes(proof.leaf_lq_lifts.data(), sizeof(proof.leaf_lq_lifts));
 
     vector<array<K0_36, 8>> alphaColU1(8), alphaRootU1(6), alphaColU2(8), alphaRootU2(6),
-        alphaCarry(6);
+        alphaCarry(6), alphaEval(6);
     for (int k = 0; k < 8; k++)
         for (int s = 0; s < 8; s++) {
             alphaColU1[k][s] = sample_k0_36(tr, "h0_acu1", u64(k * 8 + s));
@@ -3297,6 +3366,7 @@ inline vector<u8> proveOsakaTables(const OsakaVk &vk, const PublicStatement96 &p
         }
     for (int k = 0; k < 6; k++)
         for (int s = 0; s < 8; s++) {
+            alphaEval[k][s] = sample_k0_36(tr,"h0_eval",u64(k*8+s));
             alphaCarry[k][s] = sample_k0_36(tr, "h0_carry", u64(k*8+s));
             alphaRootU1[k][s] = sample_k0_36(tr, "h0_aru1", u64(k * 8 + s));
             alphaRootU2[k][s] = sample_k0_36(tr, "h0_aru2", u64(k * 8 + s));
@@ -3306,14 +3376,15 @@ inline vector<u8> proveOsakaTables(const OsakaVk &vk, const PublicStatement96 &p
         muRep[rep] = sample_k0_36(tr, "h0_mu", u64(rep));
 
     tData = {};
+    fprintf(stderr,"BRIDGE_OK elapsed_ms=%.3f\n",nowMs()-tAll0);
     // 10. Run Uniform 7-Hop `R_36` (`K0_36`) Split-Fold Cascade:
     proof.hops.resize(spec.steps.size());
     vector<i8> wCur = std::move(wHop0);
     vector<K0_36> qTable;
     K0_36 targetCur = K0_36::zero();
     build_osaka_hop0_equations(h0, s0, pk, br, alphaColU1, alphaRootU1, alphaColU2, alphaRootU2,
-                               alphaCarry, muRep, proof.u1_pre_j, proof.u2_post_j,
-                               proof.u_carry, hop0BridgeFull, &qTable, nullptr, nullptr,
+                               alphaCarry, alphaEval, muRep, proof.u1_pre_j, proof.u2_post_j,
+                               proof.u_carry, proof.u_eval, hop0BridgeFull, &qTable, nullptr, nullptr,
                                targetCur);
 
     vector<K0_36> rScPrev;
@@ -3348,6 +3419,7 @@ inline vector<u8> proveOsakaTables(const OsakaVk &vk, const PublicStatement96 &p
         prove_k0_slot_sumcheck(wCur.data(), wCur.size(), sp.m_cols, sp.r_col, qTable, targetCur,
                                libra, tr, proof.hops[step].rounds, rScCur, zEvS, wEvalAtR, qAtRExact);
 
+        fprintf(stderr,"HOP_OK step=%zu elapsed_ms=%.3f\n",step,nowMs()-tAll0);
         K0_36 running = targetCur;
         for (size_t i = 0; i < rScCur.size(); i++)
             running = proof.hops[step].rounds[i].eval(rScCur[i]);
@@ -3625,7 +3697,7 @@ inline vector<u8> proveOsakaTables(const OsakaVk &vk, const PublicStatement96 &p
         break;
     }
 
-    lap(tm.outerCascadeMs);
+    lap("outerCascade",tm.outerCascadeMs);
     tm.totalProveMs = nowMs() - tAll0;
     if (tmOut)
         *tmOut = tm;

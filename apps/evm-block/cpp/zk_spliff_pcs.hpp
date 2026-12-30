@@ -20,10 +20,10 @@ namespace zkevm {
 static_assert(spliff::P_B4[0] == 2147483137u && spliff::P_B4[1] == 2147478017u);
 
 constexpr u64 PROOF_MAGIC = 0x3256454b5a4b534fULL; // "OSKZKEV2"
-constexpr u8 PROOF_VERSION = 4;
+constexpr u8 PROOF_VERSION = 5;
 // Fiat-Shamir domain of the main transcript. The prover, the verifier and the
 // forgery shells must agree on it, so each of them names this constant.
-constexpr const char *TRANSCRIPT_DOMAIN = "osaka/zk_spliff_protocol/v4";
+constexpr const char *TRANSCRIPT_DOMAIN = "osaka/zk_spliff_protocol/v5";
 
 // Cubic univariate round polynomial g(X) = c0 + c1*X + c2*X^2 + c3*X^3 over Fp3.
 // Wire elides c1 (reconstructed via c1 = claim - 2*c0 - c2 - c3 since g(0) + g(1) == claim).
@@ -111,6 +111,25 @@ struct K0_36 {
             r.c[k] = q36_reduce(lo[k] + u128(OMEGA36) * hr);
         }
         r.c[7] = q36_reduce(lo[7]);
+        return r;
+    }
+};
+
+// A key row contributes at most 19 ranks times eight slots to a
+// contraction. Delay reduction until the whole row is accumulated.
+// Each coefficient is below 19 * 8 * 8 * Q36^2 < 2^83.
+struct SlotDot36 {
+    u128 coeff[15]{};
+    void add(const K0_36 &x, const u64 *y) {
+        for (int i = 0; i < 8; ++i)
+            for (int j = 0; j < 8; ++j)
+                coeff[i+j] += u128(x.c[i])*y[j];
+    }
+    K0_36 finish() const {
+        K0_36 r;
+        for (int i = 0; i < 7; ++i)
+            r.c[i] = q36_reduce(coeff[i]+u128(OMEGA36)*q36_reduce(coeff[i+8]));
+        r.c[7] = q36_reduce(coeff[7]);
         return r;
     }
 };
@@ -284,7 +303,7 @@ inline array<K0_36, 8> vec64ToK0Dual36(const TailRing36 &ring, const u64 *v64) {
     return alpha;
 }
 
-inline array<K0_36, 64> k0SlotWeightsToCoeff64(const TailRing36 &ring, const K0_36 *eqSlot) {
+inline const auto &slotBasis36(const TailRing36 &ring) {
     struct BasisTable36 {
         array<array<K0_36, 8>, 64> img;
         explicit BasisTable36(const TailRing36 &r) {
@@ -296,11 +315,16 @@ inline array<K0_36, 64> k0SlotWeightsToCoeff64(const TailRing36 &ring, const K0_
         }
     };
     static const BasisTable36 tbl(ring);
+    return tbl.img;
+}
+
+inline array<K0_36, 64> k0SlotWeightsToCoeff64(const TailRing36 &ring, const K0_36 *eqSlot) {
+    const auto &basis = slotBasis36(ring);
     array<K0_36, 64> out{};
     for (int j = 0; j < 64; j++) {
         K0_36 acc = K0_36::zero();
         for (int s = 0; s < 8; s++)
-            acc = acc + eqSlot[s] * tbl.img[j][s];
+            acc = acc + eqSlot[s] * basis[j][s];
         out[j] = acc;
     }
     return out;
@@ -576,6 +600,7 @@ struct StreamKey36 {
 
     K0_36 contract_verifier_fast_slots(int rCol, int kb, const K0_36 *eqR, const K0_36 *eqSlot8,
                                        const vector<array<K0_36, 8>> &alphaKs) const {
+        require(kb > 0 && kb <= 19,"slot contraction rank");
         vector<array<K0_36, 8>> wKs(kb);
         for (int k = 0; k < kb; k++)
             for (int s = 0; s < 8; s++)
@@ -588,16 +613,13 @@ struct StreamKey36 {
             K0_36 acc = K0_36::zero();
             u64 raw64[64];
             for (int r = r0; r < r1; r++) {
-                K0_36 rSum = K0_36::zero();
+                SlotDot36 dot;
                 for (int k = 0; k < kb; k++) {
                     expand_poly(k, r, raw64);
-                    for (int s = 0; s < 8; s++) {
-                        K0_36 aks;
-                        std::copy_n(raw64 + s * 8, 8, aks.c.data());
-                        rSum = rSum + wKs[k][s] * aks;
-                    }
+                    for (int s = 0; s < 8; s++)
+                        dot.add(wKs[k][s],raw64+s*8);
                 }
-                acc = acc + eqR[r] * rSum;
+                acc = acc + eqR[r] * dot.finish();
             }
             parts[tid] = acc;
         });
@@ -1135,7 +1157,7 @@ struct PlanarStepInputLayout {
     }
 };
 
-// Both field sumchecks use cubic masks. Each coefficient needs six
+// Two cubic masks and one quadratic mask. Each coefficient needs six
 // 31-bit limbs, stored in groups of 64 with five balanced planes.
 struct PlanarOsakaLibraLayout {
     static constexpr int MAX_BP_VARS = 28;
@@ -1145,7 +1167,10 @@ struct PlanarOsakaLibraLayout {
     static constexpr int R_LIBRA1 = ((MAX_BP_VARS * 4 * 6 + 63) / 64) * 5;
     static constexpr int OFF_LIBRA2 = R_LIBRA1;
     static constexpr int R_LIBRA2 = ((MAX_LF_VARS * 4 * 6 + 63) / 64) * 5;
-    static constexpr int OFF_K0 = OFF_LIBRA2 + R_LIBRA2;
+    static constexpr int MAX_BLOCK_VARS = 34;
+    static constexpr int OFF_BLOCK = OFF_LIBRA2 + R_LIBRA2;
+    static constexpr int R_BLOCK = ((MAX_BLOCK_VARS * 3 * 6 + 63) / 64) * 5;
+    static constexpr int OFF_K0 = OFF_BLOCK + R_BLOCK;
     static constexpr int R_K0_PER_STEP = 8 * 6;
     static constexpr int R_K0_ALL = MAX_OUTER_STEPS * R_K0_PER_STEP;
     static constexpr int OFF_BLIND = OFF_K0 + R_K0_ALL;
@@ -1187,11 +1212,12 @@ struct GramEpoch {
 // Deterministic 2-Tier `u_1` / `u_2` + Block-Aligned `Z` Hop-0 Layout:
 struct PlanarOsakaHop0Layout {
     static constexpr int H0_R_COL = 3073; // 3,072 data rings + 1 LHL blind ring per Hop-0 column
-    static constexpr int H0_DPC   = 3072; // 1 block of 65,536 integers in 3 base-85 planes = 3,072 rings
+    static constexpr int H0_DPC   = 3072; // Payload per column, excluding the blind ring
 
     array<int, OsakaVk::NUM_TABLES> nBlks{};
     array<int, OsakaVk::NUM_TABLES> blkOff{};
     int totalBlocks = 0;
+    int blockDepth() const { return 16 + int(std::bit_width(unsigned(totalBlocks-1))); }
     array<int, OsakaVk::NUM_TABLES> nEpochs{}, epochOff{};
     int totalEpochs = 0;
 
@@ -1206,10 +1232,11 @@ struct PlanarOsakaHop0Layout {
     static constexpr int U1_RINGS = U1_DATA + 8;
     static constexpr int U1_RANK = 8;
     static constexpr int RF_PLANES = 9;
-    array<int, OsakaVk::NUM_TABLES> u1Offset{}, u1Planes{};
+    static constexpr int BETA_BOUND = 511;
+    int u1Planes = 0, zPlanes = 0;
 
-    int u1Ring(int t, int ring, int plane) const {
-        return u1Offset[t] + ring * u1Planes[t] + plane;
+    int u1Ring(int j, int ring, int plane) const {
+        return (j * U1_RINGS + ring) * u1Planes + plane;
     }
     int u1Tag(int block, int k) const { return (block * U1_RANK + k) * 6; }
     int r_u1_c = 0;
@@ -1225,6 +1252,8 @@ struct PlanarOsakaHop0Layout {
     int u2_col_begin = 0;
     int u2_root_in_rings = 0;
 
+    int evalBegin = 0, evalCols = 0;
+    int evalRings() const { return evalCols * H0_R_COL; }
     int z_col_begin = 0;
     int m_z_cols = 0;
 
@@ -1254,16 +1283,16 @@ struct PlanarOsakaHop0Layout {
             totalEpochs += nEpochs[t];
         }
 
-        r_u1_c = 0;
-        for (int t = 0; t < OsakaVk::NUM_TABLES; ++t) {
-            u1Offset[t] = r_u1_c;
-            i64 maxDigit = nBlks[t] == 1 ? 42 : 42LL * 32767 * nBlks[t];
-            int planes = 1;
-            for (i64 range = 42; range < maxDigit; range = range * 85 + 42) ++planes;
-            require(planes <= 6, "block digit fold width");
-            u1Planes[t] = planes;
-            r_u1_c += planes * U1_RINGS;
-        }
+        auto planes = [](i64 bound) {
+            int n = 1;
+            for (i64 range = 42; range < bound; range = range*85+42) ++n;
+            return n;
+        };
+        i64 weightBound = i64(BETA_BOUND)*totalBlocks;
+        u1Planes = planes(42*weightBound);
+        zPlanes = planes(K_COLS*127*weightBound);
+        require(u1Planes <= 6 && zPlanes <= 8, "block opening width");
+        r_u1_c = T_FOLD * u1Planes * U1_RINGS;
         m_u1_cols = (r_u1_c + H0_DPC - 1) / H0_DPC;
         u1_root_in_rings = u1Tag(totalBlocks, 0) + 6;
 
@@ -1280,12 +1309,16 @@ struct PlanarOsakaHop0Layout {
         m_u2_cols = (r_u2_data + H0_DPC - 1) / H0_DPC;
         u2_root_in_rings = m_u2_cols * 8 * 6 + 6;
 
-        z_col_begin = u2_col_begin + m_u2_cols;
-        m_z_cols = totalBlocks * T_FOLD;
+        evalBegin = u2_col_begin + m_u2_cols;
+        // Six limbs per block/column evaluation and six hiding rings.
+        int evalData = totalBlocks * K_COLS / 64 * 6 * 5 + 6;
+        evalCols = (evalData + H0_DPC - 1) / H0_DPC;
+        z_col_begin = evalBegin + evalCols;
+        m_z_cols = (T_FOLD*(H_BLK/64)*zPlanes + H0_DPC-1)/H0_DPC;
 
         aux_col_begin = z_col_begin + m_z_cols;
         off_rfold_ring = 0;
-        r_rfold = OsakaVk::NUM_TABLES * T_FOLD * (B4_BLIND_RINGS * 4) * RF_PLANES;
+        r_rfold = T_FOLD * (B4_BLIND_RINGS * 4) * RF_PLANES;
         off_tu1_ring = r_rfold;
         off_tu2_ring = off_tu1_ring + u1_root_in_rings;
         r_aux_tot = off_tu2_ring + u2_root_in_rings;
@@ -1347,6 +1380,7 @@ struct OuterPublicKeys {
     StreamKey36 col_u2{"osaka/col_u2/v2", 14};
     StreamKey36 root_u2{"osaka/root_u2/v2", 15};
     StreamKey36 root_uquo{"osaka/root_uquo/v2", 16};
+    StreamKey36 root_eval{"osaka/root_eval/v5", 19};
     StreamKey36 root_carry{"osaka/root_carry/v4", 18};
     StreamKey36 root_pre0{"osaka/root_pre0/v2", 17};
     vector<StreamKey36> hop_keys;
@@ -1384,6 +1418,9 @@ struct OsakaZkProof {
     vector<CubicRound> leafRounds;
     array<Fp3, OsakaVk::NUM_TABLES * 2 + 1> leafEndValues{};
 
+    Fp3 blockMaskedClaim{};
+    vector<QuadRound> blockRounds;
+    array<u64, 6 * 64> u_eval{};
     array<u64, 6 * 64> u_pre0_root{};
     array<u64, 6 * 64> u_quo{}, u_carry{};
     array<u64, 40> hop0_bridge_evals{};
@@ -1432,6 +1469,9 @@ struct OsakaZkProof {
             bw.putRoundFp3CubicElided(r);
         bw.putFp3Vec(leafEndValues.data(), leafEndValues.size());
 
+        bw.putFp3Vec(&blockMaskedClaim,1);
+        for (const auto &r : blockRounds) bw.putRoundFp3Elided(r);
+        bw.putU36Vec(u_eval.data(),u_eval.size());
         require(!hops.empty(), "hops empty");
         bw.putU36Vec(u_pre0_root.data(), u_pre0_root.size());
         bw.putU36Vec(u_carry.data(), u_carry.size());
@@ -1497,6 +1537,13 @@ struct OsakaZkProof {
                 return false;
         if (!br.getFp3Vec(leafEndValues.data(), leafEndValues.size()))
             return false;
+
+        if (h0Out.blockDepth() > PlanarOsakaLibraLayout::MAX_BLOCK_VARS ||
+            !br.getFp3Vec(&blockMaskedClaim,1)) return false;
+        blockRounds.resize(h0Out.blockDepth());
+        for (auto &r : blockRounds)
+            if (!br.getRoundFp3Elided(r)) return false;
+        if (!br.getU36Vec(u_eval.data(),u_eval.size())) return false;
 
         hops.resize(specOut.steps.size());
         auto nVarsOf = [](const OuterStepSpec &sp) {

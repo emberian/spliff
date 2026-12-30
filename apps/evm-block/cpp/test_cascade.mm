@@ -34,7 +34,25 @@ int main() {
         auto data = proveOsakaTables(vk,pub,rows,{},false,nullptr,true);
         bool ok = verifyOsakaProof(vk,pub,data.data(),data.size(),&err);
         require(ok, "synthetic cascade verification failed: " + err);
-        printf("PASS synthetic two-block cascade round trip\n");
+        OsakaZkProof proof;
+        PlanarOsakaHop0Layout layout;
+        OuterCascadeSpec spec;
+        require(proof.deserialize(vk,data.data(),data.size(),layout,spec),"cascade deserialize");
+        require(proof.serialize()==data,"cascade canonical encoding");
+        auto reject = [&](const char *reason) {
+            auto changed = proof.serialize();
+            require(!verifyOsakaProof(vk,pub,changed.data(),changed.size(),&err),reason);
+        };
+        for (int k : {0,16,layout.blockDepth()-1}) {
+            auto &r = proof.blockRounds[k];
+            auto original = r.quad;
+            r.quad = r.quad+Fp3::one();
+            reject("changed block sumcheck coefficient accepted");
+            r.quad = original;
+        }
+        proof.u_eval[0] = q36_add(proof.u_eval[0],1);
+        reject("changed block evaluation root accepted");
+        printf("PASS synthetic two-block cascade round trip and four block opening mutations\n");
     } catch (const std::exception &e) {
         fprintf(stderr, "FAIL %s\n",e.what());
         return 1;

@@ -133,6 +133,7 @@ static OsakaZkProof buildTranscriptConsistentShell(const OsakaVk &vk, const Publ
     tr.bytes(pf.leafEndValues.data(), sizeof(pf.leafEndValues));
 
     // Step 3: Fill Hop-0 commitments and outer hop rounds
+    pf.blockRounds.resize(h0.blockDepth());
     pf.u_pre0_root.fill(11);
     pf.u_quo.fill(13);
     pf.hop0_bridge_evals.fill(0);

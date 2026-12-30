@@ -58,5 +58,39 @@ struct BlockImage {
     }
 };
 
+struct ImageReader {
+    static constexpr size_t tagWords = BlockImage::Layout::U1_RANK*64;
+    static constexpr size_t stride = tagWords*sizeof(u64) + BlockImage::Layout::U1_RINGS*64 +
+                                     size_t(K_COLS)*BlockImage::blindSize*sizeof(i32);
+    std::ifstream in;
+    explicit ImageReader(const string &path, const PublicStatement96 &pub, int count) {
+        if (path.empty()) return;
+        in.open(path,std::ios::binary | std::ios::ate);
+        require(in && in.tellg()==std::streampos(sizeof(pub)+count*stride),"block image file length");
+        in.seekg(0);
+        PublicStatement96 header;
+        require(bool(in.read(reinterpret_cast<char *>(&header),sizeof(header))) &&
+                !memcmp(&header,&pub,sizeof(pub)),"block image statement");
+    }
+    void readTag(int b, vector<u64> &tag) {
+        tag.resize(tagWords);
+        in.seekg(sizeof(PublicStatement96)+b*stride);
+        require(bool(in.read(reinterpret_cast<char *>(tag.data()),tagWords*sizeof(u64))),"block tag read");
+        for (auto x : tag) require(x<Q36,"block tag range");
+    }
+    void readImage(int b, BlockImage &image) {
+        in.seekg(sizeof(PublicStatement96)+b*stride+tagWords*sizeof(u64));
+        in.read(reinterpret_cast<char *>(image.digits.data()),image.digits.size());
+        in.read(reinterpret_cast<char *>(image.blinds.data()),image.blinds.size()*sizeof(i32));
+        require(bool(in),"block image read");
+        // The eight base samples have weights 1, 3, ..., 3^7.
+        constexpr i64 maxBlind = 3280*std::size(spliff::CDT_CUTS);
+        for (i32 x : image.blinds)
+            require(std::abs(i64(x))<=maxBlind,"block image blind range");
+        for (i8 x : image.digits)
+            require(x>=-42 && x<=42,"block image digit range");
+    }
+};
+
 } // namespace zkevm
 #endif

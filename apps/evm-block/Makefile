@@ -1,5 +1,5 @@
 .DELETE_ON_ERROR:
-.PHONY: all verifier prover test test-layout test-cascade emit clean
+.PHONY: all verifier prover test test-layout test-cascade test-mainnet emit clean
 
 BUILD_DIR ?= /tmp/spliff-evm-block-build
 BIN_DIR   := $(BUILD_DIR)/bin
@@ -57,6 +57,19 @@ $(BIN_DIR)/prove_evm_block: cpp/prove.mm $(CPP_HDRS) $(B3_OBJS) $(BUILD_DIR)/lib
 
 test: verifier
 	$(BIN_DIR)/test_forgery emitted
+
+test-mainnet: $(BIN_DIR)/verify_evm_block
+	@set -e; for number in 26651203 26652316; do \
+		base="proofs/$$number"; \
+		expected=$$(awk '{print $$2}' "inputs/$$number"); \
+		actual=$$(python3 -B -c 'import sys; print("0x" + sys.stdin.buffer.read()[64:].hex())' < "$$base.pub"); \
+		test "$$actual" = "$$expected" \
+			|| { echo "Block hash mismatch for $$number" >&2; exit 1; }; \
+		stat -f '%N %z bytes' "$$base.spliff"; \
+		"$(BIN_DIR)/verify_evm_block" emitted "$$base.pub" "$$base.spliff"; \
+		python3 -B ../../scripts/test_proof_tampering.py --public "$$base.pub" \
+			--proof "$$base.spliff" --timeout 180 -- "$(BIN_DIR)/verify_evm_block" emitted; \
+	done
 
 emit:
 	mkdir -p "$(BUILD_DIR)/lean-stage/apps/evm-block"

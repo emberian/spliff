@@ -1,4 +1,5 @@
-#include "shared_fold.hpp"
+#include "fold_diagnostic.hpp"
+#include "image_pass.hpp"
 #include "witness_gen.hpp"
 
 using namespace zkevm;
@@ -63,7 +64,8 @@ int main(int argc, char **argv) {
         if (argc < 5 && !checkOnly) {
             fprintf(stderr,
                     "usage: prove_evm_block <emitted_vk_dir> <ethcap_dir> <out_pub_96B> <out_proof.spliff> "
-                    "[--cpu] [--accelerate] [--warm N] [--fault <mode>]\n"
+                    "[--cpu] [--accelerate] [--warm N] [--images <file>] [--fault <mode>]\n"
+                    "       prove_evm_block <emitted_vk_dir> <ethcap_dir> --prepare-images <file>\n"
                     "       prove_evm_block <emitted_vk_dir> <ethcap_dir> --check-witness|--check-fold\n");
             return 1;
         }
@@ -75,7 +77,7 @@ int main(int argc, char **argv) {
 
         bool useMetal = true, useBlas = false;
         int warmIters = 0;
-        string faultMode;
+        string faultMode, images;
         for (int i = 5; i < argc; i++) {
             string arg = argv[i];
             if (arg == "--cpu") {
@@ -84,6 +86,8 @@ int main(int argc, char **argv) {
                 useBlas = true;
             } else if (arg == "--warm" && i + 1 < argc) {
                 warmIters = std::stoi(argv[++i]);
+            } else if (arg == "--images" && i + 1 < argc) {
+                images = argv[++i];
             } else if (arg == "--fault" && i + 1 < argc) {
                 faultMode = argv[++i];
             } else {
@@ -133,9 +137,15 @@ int main(int argc, char **argv) {
                    OsakaVk::NUM_TABLES, nowMs() - tWit1);
             return 0;
         }
+        if (outPubPath == "--prepare-images") {
+            require(faultMode.empty() && images.empty() && !warmIters,"image preparation flags");
+            prepareBlockImages(vk,pub,rowBufs,outProofPath,useMetal);
+            printf("IMAGES_READY prepare_ms=%.3f\n",nowMs()-tWit1);
+            return 0;
+        }
         ProverStageTimings coldTm{};
         vector<u8> proofBytes = proveOsakaTables(vk, pub, rowBufs, AdversarialFaultConfig{faultMode},
-                                                 useMetal, &coldTm, useBlas);
+                                                 useMetal, &coldTm, useBlas, images);
 
         ProverStageTimings bestWarmTm = coldTm;
         for (int w = 0; w < warmIters; w++) {
@@ -169,9 +179,10 @@ int main(int argc, char **argv) {
                    tVk - t0, tReplay1 - tReplay0, tWit1 - tReplay1, coldTm.totalProveMs,
                    bestWarmTm.totalProveMs, tVer1 - tVer0);
             printf("PROVE_STAGES_MS trace_eval=%.2f commit_u1=%.2f logup_poly_sc=%.2f "
-                   "proj_gram_ye_u2=%.2f fold_leaf_sc=%.2f outer_cascade=%.2f\n",
+                   "proj_gram_ye_u2=%.2f fold_leaf_sc=%.2f block_sc=%.2f shared_fold=%.2f outer_cascade=%.2f\n",
                    bestWarmTm.traceEvalMs, bestWarmTm.commitU1Ms, bestWarmTm.logupPolyScMs,
-                   bestWarmTm.projGramYeU2Ms, bestWarmTm.foldLeafScMs, bestWarmTm.outerCascadeMs);
+                   bestWarmTm.projGramYeU2Ms, bestWarmTm.foldLeafScMs, bestWarmTm.blockScMs,
+                   bestWarmTm.sharedFoldMs, bestWarmTm.outerCascadeMs);
             return 0;
         } else {
             if (verOk) {

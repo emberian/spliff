@@ -1,9 +1,27 @@
-#include "protocol_engine.hpp"
+#include "fold_diagnostic.hpp"
 #include <gmpxx.h>
 
 using namespace zkevm;
 
 static void checkRadixBridge() {
+    // Compare the fused three-equation mix to unreduced integer sums,
+    // including a full low limb and the highest possible input bit.
+    for (u64 value : array<u64,6>{0,1,UINT32_MAX,1ULL<<32,PRIME_P-1,UINT64_MAX}) {
+        Radix64::Weights combined{}, reference{};
+        for (int q = 8; q < 11; ++q) {
+            auto coins = Radix64::sample({},q,1);
+            Radix64::accumulate(combined,coins,value);
+            auto single = Radix64::mix(coins,value);
+            for (int k = 0; k < 5; ++k) {
+                u64 sum = 0;
+                for (int l = 0; l < Radix64::LIMBS; ++l)
+                    sum += coins[l][k]*Radix64::limb(value,l);
+                require(single[k]==sum%Q36,"radix scalar mix");
+                reference[k] = (reference[k]+sum)%Q36;
+            }
+        }
+        require(Radix64::reduce(combined)==reference,"radix joint mix");
+    }
     PlanarOsakaHop0Layout layout;
     layout.carryBegin = layout.carryCols = 1;
     layout.segments = 2;
@@ -29,7 +47,7 @@ static void checkRadixBridge() {
     run(gen);
     auto valid = [&]() {
         Radix64::Weights actual{};
-        RadixAccumulator::Sink evaluate = [&](size_t ring, const RadixAccumulator::Ring &weights) {
+        RadixAccumulator::Sink evaluate = [&](int, size_t ring, const RadixAccumulator::Ring &weights) {
             for (int i = 0; i < 64; ++i)
                 for (int k = 0; k < 5; ++k)
                     actual[k] = q36_add(actual[k],q36_mul(q36_from_i64(digits[ring*64+i]),weights[i][k]));
@@ -132,8 +150,8 @@ static void checkBlockImages() {
     PlanarOsakaHop0Layout h0;
     h0.nBlks.fill(1);
     h0.nBlks[2] = 1414;
-    BlockCombineWeights w;
-    w.initPostJ(Hash("osaka/test/image").digest(), h0);
+    DiagnosticBlockWeights w;
+    w.init(Hash("osaka/test/image").digest(), h0);
     auto weights = w.wBlkC[2];
     std::sort(weights.begin(), weights.end());
     require(std::adjacent_find(weights.begin(), weights.end()) == weights.end(), "opening indices");
@@ -341,6 +359,130 @@ static void checkSumcheck() {
         }
 }
 
+// Direct reference with both partial blocks and unaligned table starts.
+// Some tables have fewer than eight lanes and one has 65536 lanes.
+static void checkBlockTranspose() {
+    OsakaVk vk;
+    OsakaZkProof proof;
+    TableArray<FoldMatrix> alpha;
+    TableArray<FoldPoint> a,d;
+    TableArray<Fp3> top,mask;
+    TableArray<vector<Fp3>> lf,bp,wl,wb;
+    TableArray<vector<i16>> scales;
+    Hash tr("osaka/test/block_point");
+    Sample rnd(tr);
+    struct Data { spliff::SharedBuf<u32> wBits; };
+    TableArray<Data> data;
+    struct Hit { int t,b,c,i; };
+    vector<Hit> hits;
+    for (int t = 0; t < OsakaVk::NUM_TABLES; ++t) {
+        int k = t%17;
+        int n = t == 9 ? 311 : 3+(t%3);
+        vk.tables[t].n = n;
+        proof.log2Lanes[t] = k;
+        rnd.sampleSmallMatrix(alpha[t].data(),alpha[t].size(),127);
+        top[t] = rnd.field();
+        mask[t] = rnd.field();
+        for (auto &x : a[t]) x = rnd.field();
+        for (auto &x : d[t]) x = rnd.field();
+        for (int i = 0; i < n; ++i) {
+            wl[t].push_back(rnd.field());
+            wb[t].push_back(rnd.field());
+        }
+        for (auto *v : {&lf[t],&bp[t]}) {
+            vector<Fp3> r(k);
+            for (auto &x : r) x = rnd.field();
+            *v = buildEqTable(r.data(),k);
+        }
+    }
+    PlanarOsakaHop0Layout h;
+    h.init(vk,proof.log2Lanes);
+    for (int t = 0; t < OsakaVk::NUM_TABLES; ++t) {
+        auto &bits = data[t].wBits;
+        bits.alloc(size_t(h.nBlks[t])*K_COLS*(H_BLK/32),false);
+        std::fill_n(bits.p,bits.n,0);
+        for (int b = 0; b < h.nBlks[t]; ++b) {
+            scales[t].push_back(i16(b+2));
+            int rows = std::min(H_BLK,int(vk.tables[t].n<<proof.log2Lanes[t])-b*H_BLK);
+            for (int c : {1,13,255}) {
+                int i = c == 1 ? rows-1 : int(rnd.limbFp()%rows);
+                bits[(c*h.nBlks[t]+b)*(H_BLK/32)+i/32] |= 1u<<(i%32);
+                hits.push_back({t,b,c,i});
+            }
+        }
+    }
+    spliff::SharedBlockBin1 key(false);
+    key.expand(spliff::Hash("osaka/test/block_bin"));
+    BlockTranspose v;
+    v.init(tr,key,scales,top,mask,a,d,lf,bp,wl,wb);
+    Hash replay = tr;
+    LibraMaskFp3 libra;
+    libra.sampleRandom(h.blockDepth(),tr.digest(),"osaka/test/block_mask");
+    BlockProver prover(h,v,alpha);
+    prover.prove(tr,data,libra,proof);
+    prover.opening.finish(tr,h,v,proof);
+    BlockOpening check;
+    check.replay(replay,h,v,proof);
+    require(replay.digest()==tr.digest() && check.point==prover.opening.point &&
+            check.end==prover.opening.end && check.beta==prover.opening.beta,
+            "block challenge replay");
+
+    Fp3 start = v.lambda*libra.hypercubeSum();
+    Fp3 end = v.lambda*libra.evalPoint(check.point);
+    for (auto [t,b,c,i] : hits) {
+        int g = h.blkOff[t]+b;
+        size_t lanes = lf[t].size(), row = b*H_BLK+i;
+        Fp3 x = lf[t][row%lanes]*wl[t][row/lanes];
+        Fp3 y = bp[t][row%lanes]*wb[t][row/lanes];
+        Fp3 z = v.bin[i].scaleInt(scales[t][b]);
+        const auto &u = v.tables[t];
+        require(prover.evaluations[g*K_COLS+c]==check.eqIn[i],"raw evaluation row");
+        for (int j = 0; j < T_FOLD; ++j) {
+            int f = alpha[t][c*T_FOLD+j];
+            start = start+(x*u.leaf[j]+y*u.bus[j]+z*u.bin[j]).scaleInt(f);
+            end = end+(check.eqBlock[g]*check.eqIn[i]*check.vEnd[j]).scaleInt(f);
+        }
+    }
+    require(start==proof.blockMaskedClaim && end==check.end,"block inner product reference");
+    proof.blockRounds[16].quad = proof.blockRounds[16].quad+Fp3::one();
+    Hash altered("osaka/test/block_point");
+    BlockTranspose other;
+    other.init(altered,key,scales,top,mask,a,d,lf,bp,wl,wb);
+    BlockOpening changed;
+    changed.replay(altered,h,other,proof);
+    require(changed.point[16]!=check.point[16] && changed.beta!=check.beta,"block round binding");
+}
+
+static void checkContraction() {
+    K0_36 x;
+    x.c.fill(Q36-1);
+    SlotDot36 dot;
+    K0_36 ref{};
+    for (int i = 0; i < 19*8; ++i) {
+        dot.add(x,x.c.data());
+        ref = ref+x*x;
+    }
+    require(dot.finish()==ref,"delayed slot reduction");
+    const int r = 272, kb = 19;
+    Hash h("osaka/test/slot_dot");
+    StreamKey36 key("osaka/test/slot_matrix",1);
+    vector<array<K0_36,8>> alpha(kb);
+    array<K0_36,8> slot{};
+    vector<K0_36> row(r), q(r*8);
+    for (int i = 0; i < kb; ++i)
+        for (int j = 0; j < 8; ++j)
+            alpha[i][j] = sample_k0_36(h,"a",8*i+j);
+    for (int i = 0; i < r; ++i) row[i] = sample_k0_36(h,"r",i);
+    for (int j = 0; j < 8; ++j) slot[j] = sample_k0_36(h,"s",j);
+    key.build_slot_functional(r,kb,alpha,q.data());
+    ref = {};
+    for (int i = 0; i < r; ++i)
+        for (int j = 0; j < 8; ++j)
+            ref = ref+row[i]*slot[j]*q[i*8+j];
+    require(key.contract_verifier_fast_slots(r,kb,row.data(),slot.data(),alpha)==ref,
+            "key row contraction");
+}
+
 static void checkOuter() {
     StreamKey36 key("osaka/test/outer", 2);
     constexpr int m = 64, r = 17, k = 9;
@@ -365,14 +507,16 @@ int main(int argc, char **argv) {
         checkLift();
         checkFold();
         checkOuter();
+        checkContraction();
         checkSumcheck();
+        checkBlockTranspose();
         checkBackends(false);
         if (argc == 2) {
             spliff::metal_ctx().init(argv[1]);
             checkGramEpochs(true);
             checkBackends(true);
         }
-        printf("PASS segmented radix-64 bridge, Gram epochs, block images, sparse packs, scatter, hints, exact lift, parallel fold, sumcheck, R36, B4, Bin1, INT8 (%s)\n",
+        printf("PASS segmented radix-64 bridge, Gram epochs, block images, sparse packs, scatter, hints, exact lift, parallel fold, block transpose, sumcheck, R36, B4, Bin1, INT8 (%s)\n",
                argc == 2 ? "CPU + Accelerate + Metal" : "CPU + Accelerate");
     } catch (const std::exception &e) {
         fprintf(stderr, "FAIL %s\n", e.what());

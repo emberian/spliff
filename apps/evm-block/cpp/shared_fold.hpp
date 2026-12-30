@@ -1,5 +1,6 @@
 #pragma once
-#include "protocol_engine.hpp"
+#include "block_sumcheck.hpp"
+#include "block_images.hpp"
 
 #ifdef PROVER
 namespace zkevm {
@@ -10,6 +11,16 @@ struct SharedBlockFold {
     static constexpr size_t width = size_t(H_BLK)*T_FOLD;
     vector<i64> entries = vector<i64>(width);
     i64 weightSum = 0;
+
+    void absorbColumns(const i32 *z, std::span<const BlockOpening::Weights> weights) {
+        static_assert(i64(PlanarOsakaHop0Layout::BETA_BOUND)*K_COLS*127*INT32_MAX < INT64_MAX);
+        par(16,[&](int task) {
+            for (size_t b = 0; b < weights.size(); ++b)
+                for (int i = task*H_BLK/16; i < (task+1)*H_BLK/16; ++i)
+                    for (int j = 0; j < T_FOLD; ++j)
+                        entries[i*T_FOLD+j] += i64(weights[b][j])*z[b*width+i*T_FOLD+j];
+        });
+    }
 
     void absorb(const i32 *z, std::span<const i32> weights) {
         constexpr i64 maxWeight = INT64_MAX/(K_COLS*127);
@@ -27,135 +38,51 @@ struct SharedBlockFold {
     }
 };
 
-// Check nine independent bilinear forms and their linear diagonals against
-// direct INT8 products. Even the largest row sum fits in a signed 64-bit dot.
-inline void checkGramFold(const u32 *upper, const i8 *alpha, const i32 *z, int rows) {
-    static_assert(T_FOLD == 18);
-    using Dots = array<i64,T_FOLD/2>;
-    Dots expected{};
-    int idx = 0;
-    for (int c = 0; c < K_COLS; ++c)
-        for (int d = c; d < K_COLS; ++d, ++idx)
-            for (int k = 0; k < T_FOLD/2; ++k) {
-                auto a = [&](int col, int j) { return i64(alpha[col*T_FOLD+2*k+j]); };
-                i64 x = a(c,0)*a(d,1) + (c == d ? -a(c,0) : a(d,0)*a(c,1));
-                expected[k] += x*upper[idx];
-            }
-    array<Dots,16> sums{};
-    par(16, [&](int task) {
-        for (int i = rows*task/16; i < rows*(task+1)/16; ++i) {
-            const i32 *p = z + i*T_FOLD;
-            for (int k = 0; k < T_FOLD/2; ++k)
-                sums[task][k] += i64(p[2*k])*(p[2*k+1]-1);
-        }
-    });
-    for (const auto &s : sums)
-        for (int k = 0; k < T_FOLD/2; ++k) expected[k] -= s[k];
-    require(expected == Dots{}, "Gram vs folded diagonal identity");
-}
+// Apply the same integer weights to the committed digits, MLWE blinds
+// and witness. Each 64-block panel has exact integer SGEMM partial sums.
+struct SharedImageFold {
+    static constexpr int panel = 64;
+    static constexpr int block = PlanarOsakaHop0Layout::U1_RINGS*64;
+    static constexpr int blind = BlockImage::blindSize;
+    static_assert(panel*PlanarOsakaHop0Layout::BETA_BOUND*128 < 1<<24);
+    vector<i8> digits = vector<i8>(size_t(panel)*block);
+    vector<i64> sums = vector<i64>(size_t(T_FOLD)*block);
+    vector<i64> rFold = vector<i64>(T_FOLD*blind);
+    array<float,T_FOLD*panel> beta{};
+    int pending = 0;
 
-// Exercise the shared-key linear operation on real inputs before the
-// cascade. This diagnostic uses public test coins. It supplies no opening
-// for a transpose weight that varies across blocks.
-inline void checkSharedFold(const OsakaVk &vk, const PublicStatement96 &pub,
-                            array<TableRowBuffer,OsakaVk::NUM_TABLES> &tables) {
-    initOsakaMetal(vk);
-    Hash seed("osaka/check-fold/v4");
-    seed.bytes(&pub,sizeof(pub));
-    Sample rnd(seed);
-    array<u8,OsakaVk::NUM_TABLES> bits{};
-    for (int t = 0; t < OsakaVk::NUM_TABLES; ++t)
-        bits[t] = std::bit_width(std::max<size_t>(K_COLS,tables[t].numRows)-1)-LOG2_K_COLS;
-    PlanarOsakaHop0Layout layout;
-    layout.init(vk,bits);
-    BlockCombineWeights weights;
-    weights.initPostJ(seed.digest(),layout);
-    SharedBlockFold folded;
-    spliff::SharedBlockBin1 jKey(false);
-    spliff::Hash jSeed("osaka/check-fold/bin1");
-    jSeed.bytes(&pub,sizeof(pub));
-    jKey.expand(jSeed);
-    spliff::SharedBlockB4Key key(B4_RANK,false);
-    constexpr u32 p = spliff::P_B4[0];
-    u32 row[256];
-    ntt256_unit_row_transpose(key.ntt[0],17,row);
-    vector<u32> a(H_BLK);
-    for (int i = 0; i < H_BLK; ++i)
-        a[i] = u64(key.freq[(i/256)*key.row_elems+17])*row[i%256]%p;
-    array<i128,T_FOLD> expectedA{}, expectedJ{};
-    const u32 *j = jKey.raw.p;
-    constexpr int words = H_BLK/32;
-    vector<i32> z(size_t(GramEpoch::ROWS)*T_FOLD);
-    for (int t = 0; t < OsakaVk::NUM_TABLES; ++t) {
-        int lanes = 1 << bits[t];
-        int height = int(vk.tables[t].n)*lanes;
-        array<i8,K_COLS*T_FOLD> alpha;
-        rnd.sampleSmallMatrix(alpha.data(),alpha.size(),127);
-        // Each tile starts on both a lane and an epoch boundary.
-        constexpr int tileRows = 2*GramEpoch::ROWS;
-        for (int off = 0; off < height; off += tileRows) {
-            int live = std::min(tileRows,height-off);
-            int rows = (live+H_BLK-1)/H_BLK*H_BLK;
-            int pitch = rows/32;
-            spliff::SharedBuf<u32> w(size_t(K_COLS)*pitch,false), v(w.n,true);
-            std::fill_n(w.p,w.n,0u);
-            std::fill_n(v.p,v.n,0u);
-            visitConePacks(vk,pub,t,tables[t],size_t(K_COLS)*lanes/64,off == 0,
-                [&](size_t pack, const auto &, const auto &wires, const auto &values) {
-                    scatterPack64({wires.data()+off/lanes,size_t(live/lanes)},
-                                  {values.data()+off/lanes,size_t(live/lanes)},
-                                  lanes,64*pack,pitch,w.p,v.p);
-                });
-            auto upper = computeGramEpochs(v,rows,true);
-            for (int start = 0; start < rows; start += GramEpoch::ROWS) {
-                int count = std::min(GramEpoch::ROWS,rows-start);
-                foldBlas(v.p+start/32,alpha.data(),count,z.data(),pitch);
-                checkGramFold(upper.data()+(start/GramEpoch::ROWS)*GramEpoch::UPPER,
-                              alpha.data(),z.data(),count);
-                foldBlas(w.p+start/32,alpha.data(),count,z.data(),pitch);
-                folded.absorb(z.data(),{weights.wBlkC[t].data()+(off+start)/H_BLK,
-                                        size_t(count/H_BLK)});
+    void absorb(const BlockImage &image, const BlockOpening &opening, int b) {
+        std::copy_n(image.digits.data(),block,digits.data()+pending*block);
+        par(T_FOLD,[&](int j) {
+            i64 x = opening.beta[b][j];
+            beta[j*panel+pending] = float(x);
+            i64 *dst = rFold.data()+j*blind;
+            for (int c = 0; c < K_COLS; ++c) {
+                i64 w = x*opening.columns[c*T_FOLD+j];
+                const i32 *src = image.blinds.data()+c*blind;
+                for (int i = 0; i < blind; ++i) dst[i] += w*src[i];
             }
-            // Independently apply one A coordinate and one J row to the
-            // packed bits before folding, with no materialized Z.
-            array<i128,K_COLS> da{}, dj{};
-            par(K_COLS,[&](int c) {
-                for (int b = 0; b < rows/H_BLK; ++b) {
-                    const u32 *src = w.p + c*pitch + b*words;
-                    i64 x = 0, y = 0;
-                    for (int i = 0; i < words; ++i) {
-                        y += std::popcount(src[i]&j[i])-std::popcount(src[i]&j[i+words]);
-                        for (u32 m = src[i]; m; m &= m-1)
-                            x += a[i*32+std::countr_zero(m)];
-                    }
-                    i32 weight = weights.wBlkC[t][off/H_BLK+b];
-                    da[c] += i128(x)*weight;
-                    dj[c] += i128(y)*weight;
-                }
-            });
-            for (int c = 0; c < K_COLS; ++c)
-                for (int k = 0; k < T_FOLD; ++k) {
-                    expectedA[k] += da[c]*alpha[c*T_FOLD+k];
-                    expectedJ[k] += dj[c]*alpha[c*T_FOLD+k];
-                }
-        }
-        tables[t] = {};
-        fprintf(stderr,"GRAM_OK %s height=%d epochs=%d\n",vk.tables[t].name.c_str(),
-                height,layout.nEpochs[t]);
+        });
+        if (++pending == panel || b+1 == int(opening.beta.size())) flush();
     }
-    for (int i = 0; i < H_BLK; ++i) {
-        u32 mask = 1u << (i%32);
-        int sign = int(bool(j[i/32]&mask))-int(bool(j[i/32+words]&mask));
-        for (int k = 0; k < T_FOLD; ++k) {
-            i64 x = folded.entries[i*T_FOLD+k];
-            expectedA[k] -= i128(x)*a[i];
-            expectedJ[k] -= i128(x)*sign;
-        }
+    void flush() {
+        constexpr int tile = 8192;
+        par(12,[&](int task) {
+            vector<float> input(panel*tile), out(T_FOLD*tile);
+            for (int off = task*tile; off < block; off += tile*12) {
+                int n = std::min(tile,block-off);
+                for (int b = 0; b < pending; ++b)
+                    std::copy_n(digits.data()+b*block+off,n,input.data()+b*tile);
+                cblas_sgemm(CblasRowMajor,CblasNoTrans,CblasNoTrans,T_FOLD,n,pending,
+                            1.f,beta.data(),panel,input.data(),tile,0.f,out.data(),tile);
+                for (int j = 0; j < T_FOLD; ++j)
+                    for (int i = 0; i < n; ++i)
+                        sums[j*block+off+i] += i64(out[j*tile+i]);
+            }
+        });
+        pending = 0;
     }
-    for (int k = 0; k < T_FOLD; ++k)
-        require(!expectedA[k] && !expectedJ[k], "shared block fold linearity");
-    printf("FOLD_CHECK_OK blocks=%d epochs=%d rows=%d columns=%d\n",
-           layout.totalBlocks,layout.totalEpochs,H_BLK,T_FOLD);
-}
+};
+
 } // namespace zkevm
 #endif
