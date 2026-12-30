@@ -1181,6 +1181,7 @@ impl<'a> LinkProver<'a> {
         let n = 1 << protocol::row_log(self.pw.l, t);
         match f {
             Factor::Eq(pt) => eq_e4(pt),
+            Factor::Stride(rows) => rows.dense(n),
             Factor::Select(weights) => {
                 let mut v = vec![E4::ZERO; n];
                 for &(i, k) in weights {
@@ -2024,7 +2025,18 @@ pub(crate) fn prove_with_width(
     }
     let responses = match (&b4, &columns_b4) {
         (Some(shape), Some(cm)) => {
-            let response = b4_folded::Responses::new(shape, cm, &z_tables[0], &alpha)?;
+            let response = b4_folded::Responses::new(
+                shape,
+                cm,
+                &z_tables[0],
+                &alpha,
+                || {
+                    resident
+                        .as_deref_mut()
+                        .ok_or(ProveError::Unsupported)?
+                        .b4_contractions(&z_tables[0])
+                },
+            )?;
             mark("b4_quotients");
             Some((shape, response))
         }

@@ -88,6 +88,16 @@ pub trait ResidentFold {
     fn b4_images(&mut self) -> Result<Vec<u32>, ProveError> {
         Err(ProveError::Unsupported)
     }
+    /// Optional integer bridge acceleration. Return the two split-key
+    /// contractions in B4 frequency order, indexed by [group, tau, rank,
+    /// source prime]. Each split uses both CRT primes. The host retains
+    /// the inverse transforms, exact division and digit range checks.
+    fn b4_contractions(
+        &mut self,
+        _z: &[FoldRow],
+    ) -> Result<Vec<[spliff_core::B4Ring; 2]>, ProveError> {
+        Err(ProveError::Unsupported)
+    }
     /// Per table, canonical Ring60 images in [sub-block, rank, packed panel, column] order.
     fn images(
         &mut self,

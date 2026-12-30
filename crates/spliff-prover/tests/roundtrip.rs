@@ -356,3 +356,49 @@ fn linked_three_cycles() {
         assert!(try_prove_relation(&cpu, &s, b"ports", &[&Pointers(ids)], ZkConstantTime).is_err());
     }
 }
+
+#[test]
+fn fixed_stride_roundtrip() {
+    use spliff_core::{HotwireLinkSpec, TerminalProfile, srel::{Port, WireLink::*}};
+    use spliff_verify::links::fold::Layout;
+    let mut s = bundle(2);
+    // Both low bits alternate 0,1,0. The pinned high bit is one
+    // at rows 2,6,10. Repetitions stop before the fourth cube entry.
+    s.hotwire = Some(HotwireLinkSpec {
+        regions: vec![],
+        virtual_reads: vec![],
+        bindings: vec![
+            CopyStride(Port(0, 0, 2), Port(1, 0, 2), 1, 3, 1, 3),
+            PinStride(Port(1, 2, 3), 1, 1, 3, 4),
+        ],
+    });
+    let vk = VerifierKey::from_srel(SrelBundle::decode(&s.encode()).unwrap());
+    let streams: [&dyn TableInputStream; 2] = [&Stream(3), &Stream(11)];
+    let stmt = b"stride";
+    let proof = try_prove_relation(&CpuEngine::new(), &s, stmt, &streams, ZkConstantTime).unwrap();
+    assert!(vk.verify(stmt, &proof));
+    let folded = spliff_prover::folded::prove_folded_standalone(
+        &vk, stmt, &streams, TerminalProfile::CompactZk,
+    ).unwrap();
+    assert!(vk.verify(stmt, &folded));
+
+    for link in [
+        PinStride(Port(1, 2, 3), 1, 1, 0, 4),
+        PinStride(Port(1, 2, 3), 1, 1, 1, 4),
+        PinStride(Port(1, 2, 3), 1, 1, 3, 0),
+        PinStride(Port(1, 2, 3), 1, 1, 3, u32::MAX),
+        CopyStride(Port(0, 0, 2), Port(1, 0, 2), 1, 3, 1, 6),
+    ] {
+        s.hotwire.as_mut().unwrap().bindings[0] = link;
+        assert!(Layout::new(&s, vec![3, 11], stmt).is_none());
+    }
+    // The first row agrees, the following repetitions do not.
+    s.hotwire.as_mut().unwrap().bindings[0] =
+        CopyStride(Port(0, 0, 2), Port(1, 0, 2), 1, 3, 1, 2);
+    let bad = VerifierKey::from_srel(s.clone());
+    assert!(!bad.verify(stmt, &proof));
+    assert!(!bad.verify(stmt, &folded));
+    if let Ok(bytes) = try_prove_relation(&CpuEngine::new(), &s, stmt, &streams, ZkConstantTime) {
+        assert!(!bad.verify(stmt, &bytes));
+    }
+}

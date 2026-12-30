@@ -4,6 +4,7 @@ static_assert(B4_RANK % 2 == 0, "workgroup halves split the B4 ranks");
 constant constexpr uint B4_SLOTS = B4_RANK * 256;
 constant constexpr uint B4_IMAGE = 2 * B4_SLOTS;
 
+constant constexpr uint STANDALONE = 0xffffffffu;
 struct Shape {
     uint width, pubs, steps, rows, pack, stride, cols, nonlinear, vs, active;
     uint splits, kind, chunks, capacity;
@@ -101,7 +102,9 @@ kernel void pack_cone(constant Shape& s [[buffer(0)]], device const uint* w [[bu
         }
     }
     uint packed=simd_sum(bit<<lane);
-    if(!lane) v[pos.y*s.vs+pos.x]=packed;
+    // For a global Gram, place all panels of one column consecutively.
+    uint dst=s.kind==STANDALONE ? (pos.y%s.capacity)*(s.cols/s.capacity)+pos.y/s.capacity : pos.y;
+    if(!lane) v[dst*s.vs+pos.x]=packed;
 }
 
 inline uint frequency(uint slot) {
@@ -160,7 +163,15 @@ kernel void b4_ntt_commit_1pass(constant Shape& s [[buffer(0)]],
         if(first+c<s.cols) {
             #pragma unroll
             for(uint j=0;j<8;++j) {
-                uint word=w[(first+c)*s.stride+r*8+j];
+                uint word;
+                if (s.kind==STANDALONE) {
+                    // Gather without a stacked copy. width is the aligned
+                    // panel pitch, stride the actual u32 words per row.
+                    uint col=first+c, off=(r*8+j)%s.width;
+                    uint panel=(col/s.capacity)*s.pack+(r*8+j)/s.width;
+                    word=(panel<s.rows && off<s.stride)
+                        ? w[(panel*s.capacity+col%s.capacity)*s.stride+off] : 0;
+                } else word=w[(first+c)*s.stride+r*8+j];
                 if (s.chunks) word&=~mask[r*8+j];
                 bits|=((word>>lane)&1)<<j;
             }
@@ -277,6 +288,17 @@ kernel void b4_finish_stripe(device const uint* sums [[buffer(0)]],device uint* 
         cm[(pos.x*32+row+j)*B4_IMAGE+block+lane]=tile[lane][row+j];
 }
 
+inline void gram_store(constant Shape& s,device uint* gram,uint base,uint n,uint i,uint j,uint v) {
+    if (s.kind==STANDALONE) {
+        uint at=j*(j+1)+2*i;
+        gram[at]=v;
+        gram[at+1]=0;
+    } else {
+        gram[base+i*n+j]=v;
+        if (i!=j) gram[base+j*n+i]=v;
+    }
+}
+
 // The z grid selects independent panels. A full off-diagonal tile
 // computes 16 products, a full diagonal tile computes 10.
 kernel void gram_popcount_simd(constant Shape& s [[buffer(0)]],device const uint* v [[buffer(1)]],
@@ -302,10 +324,7 @@ kernel void gram_popcount_simd(constant Shape& s [[buffer(0)]],device const uint
         for(uint i=0;i<4 && row+i<n;++i)
             for(uint j=row==col ? i:0;j<4 && col+j<n;++j) {
                 uint sum=simd_sum(triangle[i][j]);
-                if(!lane) {
-                    gram[base+(row+i)*n+col+j]=sum;
-                    if(row+i!=col+j) gram[base+(col+j)*n+row+i]=sum;
-                }
+                if(!lane) gram_store(s,gram,base,n,row+i,col+j,sum);
             }
         return;
     }
@@ -324,8 +343,7 @@ kernel void gram_popcount_simd(constant Shape& s [[buffer(0)]],device const uint
     for(uint i=0;i<4;++i) {
         uint4 value=simd_sum(sums[i]);
         if(!lane) for(uint j=0;j<4;++j) {
-            gram[base+(row+i)*n+col+j]=value[j];
-            gram[base+(col+j)*n+row+i]=value[j];
+            gram_store(s,gram,base,n,row+i,col+j,value[j]);
         }
     }
 }
@@ -451,4 +469,53 @@ kernel void fold_packed(constant Shape& s [[buffer(0)]],device const uint* w [[b
             sum+=int(popcount(x&alpha[pos.y*32+col/4+j]))*(j==7 ? -128:int(1u<<j));
     }
     z[(pos.y*s.stride+word)*32+lane]=sum;
+}
+
+// One SIMD group owns one response. All panels use the same logical
+// column. The physical row pitch excludes the tensor's structural zeros.
+kernel void standalone_project(constant uint* dims [[buffer(0)]],
+        device const uint* w [[buffer(1)]], device const int* s1 [[buffer(2)]],
+        device const int* s2 [[buffer(3)]], device const uint2* masks [[buffer(4)]],
+        device int* y [[buffer(5)]], uint2 pos [[threadgroup_position_in_grid]],
+        uint lane [[thread_index_in_simdgroup]]) {
+    uint k=dims[0], pitch=dims[1], panels=dims[2], pad=dims[3];
+    uint n1=dims[4], n2=dims[5], n3=dims[6], r=pos.y;
+    int sum=0;
+    for (uint i=lane;i<panels*pitch;i+=32) {
+        uint p=i/pitch, j=i%pitch, idx=p*pad+j;
+        int sign=s1[r*n1+idx/(n2*n3)]*s2[r*n2+(idx/n3)%n2];
+        if (sign) {
+            uint v=w[(p*k+pos.x)*pitch+j];
+            uint2 m=masks[r*n3+idx%n3];
+            sum+=sign*(int(popcount(v&m.x))-int(popcount(v&m.y)));
+        }
+    }
+    int total=simd_sum(sum);
+    if(!lane) y[pos.x*1024+r]=total;
+}
+
+// Transpose once per 32 columns and reuse the word across all challenges.
+kernel void standalone_fold(constant uint* dims [[buffer(0)]],
+        device const uint* w [[buffer(1)]],constant uint* alpha [[buffer(2)]],
+        device short* z [[buffer(3)]],device atomic_uint* bad [[buffer(4)]],
+        uint2 pos [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    uint k=dims[0], stride=dims[1], width=dims[2], wire=pos.x*32+lane;
+    int sums[18]={};
+    for(uint a=0;a<k;a+=32) {
+        uint x=a+lane<k ? w[(pos.y*k+a+lane)*stride+pos.x]:0;
+        #pragma unroll
+        for(uint j=1;j<32;j*=2) {
+            uint v=simd_shuffle_xor(x,ushort(j)), m=0xffffffffu/((1u<<j)+1u);
+            x=(lane&j) ? ((v>>j)&m)|(x&~m):(x&m)|((v<<j)&~m);
+        }
+        for(uint t=0;t<18;++t) {
+            #pragma unroll
+            for(uint b=0;b<8;++b)
+                sums[t]+=int(popcount(x&alpha[(a/32*18+t)*8+b]))*(b==7 ? -128:int(1u<<b));
+        }
+    }
+    if (wire<width) for(uint t=0;t<18;++t) {
+        if (sums[t]<-32768 || sums[t]>32767) atomic_store_explicit(bad,1u,memory_order_relaxed);
+        z[(pos.y*width+wire)*18+t]=short(sums[t]);
+    }
 }

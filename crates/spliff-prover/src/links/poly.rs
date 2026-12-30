@@ -159,6 +159,7 @@ impl Matrix<'_> {
         let n = 1 << row_log(self.l, t);
         match f {
             Factor::Eq(pt) => eq_table(pt),
+            Factor::Stride(rows) => rows.dense(n),
             Factor::Select(weights) => {
                 let mut v = vec![F::ZERO; n];
                 for &(i, k) in weights {

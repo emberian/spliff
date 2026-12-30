@@ -247,35 +247,41 @@ pub(super) fn attach(
                 row.put((sum / Q) as u64, 7);
             }
         });
-        for i in 0..n as u32 {
-            for j in 0..9 {
-                links.push(Copy(
-                    Port(ntt, 9 * i + j, OUTPUT),
-                    Port(product, i, 2 + j * POLY),
-                    POLY as u16,
-                ));
-            }
+        let first = links.len();
+        for j in 0..9 {
+            links.push(Copy(
+                Port(ntt, j, OUTPUT),
+                Port(product, 0, 2 + j * POLY),
+                POLY as u16,
+            ));
         }
+        repeat_links(&mut links[first..], n, w);
     } else {
         let product = w.table(mixed(), 1024 * n, move |i, row| {
             write_mixed(row, &r[i / 1024], i % 1024)
         });
+        let mut copies = Vec::with_capacity(6 * 1024);
         for (i, rec) in params.iter().enumerate() {
             for j in 0..1024 {
                 let p = (1024 * i + j) as u32;
                 for (l, k) in rec.key.factors(j).into_iter().enumerate() {
                     links.push(Pin(Port(product, p, KEY + 23 * l as u32), 23, k as u64));
                 }
+                if i != 0 {
+                    continue;
+                }
                 for l in 0..6 {
                     let poly = if l == 5 { 5 + j / 256 } else { l };
-                    links.push(Copy(
-                        Port(ntt, (9 * i + poly) as u32, OUTPUT + 23 * (j % 256) as u32),
+                    copies.push(Copy(
+                        Port(ntt, poly as u32, OUTPUT + 23 * (j % 256) as u32),
                         Port(product, p, 2 + 23 * l as u32),
                         23,
                     ));
                 }
             }
         }
+        repeat_links(&mut copies, n, w);
+        links.extend(copies);
     }
     ntt
 }

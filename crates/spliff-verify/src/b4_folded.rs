@@ -86,7 +86,40 @@ pub fn layout(s: &SrelBundle, n: usize, stmt: &[u8]) -> Option<(Layout, Shape)> 
     let z_len = pp * width.div_ceil(PM60_D).next_power_of_two() * TAU;
     let aux_len = groups * TAU.next_power_of_two() * rings * AUX;
     let (segs, total) = pack_aligned(&[z_len, aux_len, 2 * HIST]);
-    let (lookup, size) = pack_aligned(&[c_len, z_len, aux_len, HIST]);
+    // The committed Z tensor needs power-of-two wire and panel strides.
+    // The lookup only needs aligned *intervals* of that tensor. When
+    // whole-segment alignment costs a round, split the three sources into
+    // descending powers of two. Both ends of each copy are then aligned.
+    let lengths = [c_len, z_len, aux_len];
+    let (whole, size) = pack_aligned(&[c_len, z_len, aux_len, HIST]);
+    let live = c_len + z_len + aux_len + HIST;
+    let split = live.next_power_of_two() < size.next_power_of_two();
+    let (lookup, table) = if split {
+        let mut pieces = Vec::new();
+        for (src, &len) in lengths.iter().enumerate() {
+            let mut start = 0;
+            while start < len {
+                let n = 1usize << (len - start).ilog2();
+                pieces.push((src, start, n));
+                start += n;
+            }
+        }
+        let mut sizes: Vec<_> = pieces.iter().map(|x| x.2).collect();
+        sizes.push(HIST);
+        let (mut slots, used) = pack_aligned(&sizes);
+        debug_assert_eq!(used, live);
+        let table = slots.pop()?;
+        (
+            pieces
+                .into_iter()
+                .zip(slots)
+                .map(|((src, start, _), seg)| (src, start, seg))
+                .collect(),
+            table,
+        )
+    } else {
+        ((0..3).map(|i| (i, 0, whole[i])).collect(), whole[3])
+    };
     Some((
         l,
         Shape {
@@ -99,8 +132,9 @@ pub fn layout(s: &SrelBundle, n: usize, stmt: &[u8]) -> Option<(Layout, Shape)> 
             aux: segs[1],
             hist: segs[2],
             total,
-            lookup: lookup.try_into().ok()?,
-            log: (size.next_power_of_two() * PM60_D).ilog2() as usize,
+            lookup,
+            table,
+            log: (live.next_power_of_two() * PM60_D).ilog2() as usize,
         },
     ))
 }
@@ -116,7 +150,9 @@ pub struct Shape {
     pub aux: AlignedSeg,
     pub hist: AlignedSeg,
     pub total: usize,
-    pub lookup: [AlignedSeg; 4],
+    // (source index, offset within source, destination in lookup)
+    lookup: Vec<(usize, usize, AlignedSeg)>,
+    pub table: AlignedSeg,
     pub log: usize,
 }
 impl Shape {
@@ -132,6 +168,19 @@ impl Shape {
     }
     pub fn stride(&self) -> usize {
         self.width.div_ceil(B4_N) * B4_N
+    }
+    pub fn lookup_pole(&self, tr: &mut Transcript) -> E4 {
+        tr.draw_e4(if self.lookup.len() == 3 {
+            b"b4/lookup-pole"
+        } else {
+            b"b4/lookup-pole/split"
+        })
+    }
+    pub fn copies(&self, fl: &FoldedLayout) -> impl Iterator<Item = (usize, AlignedSeg)> + '_ {
+        let offsets = self.segments(fl);
+        self.lookup
+            .iter()
+            .map(move |&(src, start, seg)| (offsets[src] + start, seg))
     }
     pub fn segments(&self, fl: &FoldedLayout) -> [usize; 4] {
         let z = fl.w0_z_levels[0].0.offset;
@@ -409,7 +458,7 @@ impl Lookup {
         challenge: E4,
     ) -> Self {
         let scale = tr.draw_e4(b"b4/lookup-mix");
-        let table = shape.lookup[3];
+        let table = shape.table;
         let mask = table.prefix_weight(&point[6..]);
         let index = point[..15]
             .iter()
@@ -426,20 +475,23 @@ impl Lookup {
             target,
         }
     }
-    pub fn segments(&self, shape: &Shape, fl: &FoldedLayout) -> [(usize, AlignedSeg, E4); 5] {
-        let [c, z, q, h] = shape.segments(fl);
-        let [a, b, d, e] = shape.lookup;
-        [
-            (c, a, self.scale),
-            (z, b, self.scale),
-            (q, d, self.scale),
-            (h, e, E4::ZERO.sub(E4::ONE)),
-            (h + HIST, e, E4::from_scalar(P60 - B as u64)),
-        ]
+    pub fn segments<'a>(
+        &self,
+        shape: &'a Shape,
+        fl: &FoldedLayout,
+    ) -> impl Iterator<Item = (usize, AlignedSeg, E4)> + 'a {
+        let h = shape.segments(fl)[3];
+        let scale = self.scale;
+        shape
+            .copies(fl)
+            .map(move |(src, seg)| (src, seg, scale))
+            .chain([
+                (h, shape.table, E4::ZERO.sub(E4::ONE)),
+                (h + HIST, shape.table, E4::from_scalar(P60 - B as u64)),
+            ])
     }
     pub fn eval(&self, shape: &Shape, fl: &FoldedLayout, r: &[E4]) -> E4 {
         self.segments(shape, fl)
-            .into_iter()
             .fold(E4::ZERO, |sum, (offset, seg, w)| {
                 let bits = 6 + seg.log_align;
                 let to = AlignedSeg { offset, ..seg };
@@ -457,7 +509,7 @@ impl Lookup {
         tr: &mut Transcript,
         cursor: &mut E4Cursor<'_>,
     ) -> Option<Self> {
-        let challenge = tr.draw_e4(b"b4/lookup-pole");
+        let challenge = shape.lookup_pole(tr);
         let mut point = Vec::new();
         let mut v = [E4::ZERO; 2];
         for depth in 0..shape.log {
@@ -586,6 +638,29 @@ mod tests {
     #[test]
     fn full_b4_image_at_every_arity() {
         let s = rank_relation();
+        let mut large = s.clone();
+        large.tables[0].num_wires = 20562;
+        let (l, shape) = layout(&large, 65536, &[]).unwrap();
+        let fl = FoldedLayout::for_schedule(&large, &l, Some(&shape)).unwrap();
+        assert_eq!(shape.log, 26);
+        let mut used = vec![false; 1 << (shape.log - 6)];
+        let mut next = shape.segments(&fl);
+        let starts = next;
+        for (&(src, _, _), (from, seg)) in shape.lookup.iter().zip(shape.copies(&fl)) {
+            assert_eq!(next[src], from);
+            assert_eq!(from % seg.align, 0);
+            next[src] += seg.len;
+            for live in &mut used[seg.offset..][..seg.len] {
+                assert!(!core::mem::replace(live, true));
+            }
+        }
+        for (i, len) in [shape.c_len, shape.z.len, shape.aux.len]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(next[i] - starts[i], len);
+        }
+        assert!(used[shape.table.offset..][..HIST].iter().all(|&x| !x));
         for n in [32, 64, 128, 256, 512, 1024] {
             let (l, shape) = layout(&s, n, &[]).unwrap();
             assert_eq!(l.k, n);

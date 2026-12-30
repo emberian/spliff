@@ -101,6 +101,8 @@ kernels! {
     compiled_table,
     bin1_packed,
     fold_packed,
+    standalone_project,
+    standalone_fold,
 }
 
 pub(super) struct Device {
@@ -174,6 +176,23 @@ impl Device {
         let mut buf = self.buffer(data.len());
         buf.write(data);
         buf
+    }
+
+    /// Borrow page-aligned storage for a synchronous dispatch. The
+    /// allocation must stay live and free of conflicting references
+    /// until all commands and the buffer have been released.
+    pub unsafe fn shared(&self, ptr: *mut u32, words: usize) -> Option<Buffer> {
+        let bytes = words.checked_mul(4)?;
+        if bytes == 0 || (ptr as usize | bytes) % 16384 != 0 {
+            return None;
+        }
+        let raw = msg!(self.device.id(),"newBufferWithBytesNoCopy:length:options:deallocator:"=>Id,
+            ptr=>*mut u32,bytes=>usize,0=>usize,null_mut()=>Id);
+        Some(Buffer {
+            _obj: Object(NonNull::new(raw)?),
+            ptr: NonNull::new(ptr)?,
+            words,
+        })
     }
 
     pub fn commands<'a>(&'a self, _pool: &'a Pool) -> Commands<'a> {

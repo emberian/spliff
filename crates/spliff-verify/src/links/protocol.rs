@@ -68,6 +68,8 @@ pub enum Factor {
     Eq(Vec<F>),
     /// Weighted public row selectors for a cohort of fixed links.
     Select(Selectors),
+    /// Selected rows separated by constant strides, weighted by eq(rho, i).
+    Stride(stride::Rows),
     /// Multilinearization of eq(x,u) eq(y,u) on Boolean u.
     Pair(Vec<F>, Vec<F>),
     Lt(Vec<F>),
@@ -77,6 +79,7 @@ impl Factor {
         Some(match self {
             Self::W(_) | Self::Limbs(_) => return None,
             Self::Eq(x) => eq(r, x),
+            Self::Stride(v) => v.eval(r, &mut Default::default()),
             Self::Select(weights) => weights
                 .iter()
                 .fold(F::ZERO, |v, &(i, k)| v.add(k.mul(at(r, i)))),
@@ -204,7 +207,7 @@ pub fn row_log(l: &Layout, t: usize) -> usize {
     bits(l.n[t]).max(bits(l.k))
 }
 pub fn non_linear(s: &SrelBundle) -> bool {
-    s.hotwire.is_some()
+    s.has_link_protocol()
         || !s.twist_memories.is_empty()
         || s.shout_roms.iter().any(|r| r.addr_chunks.len() > 1)
 }
@@ -589,6 +592,7 @@ fn twist(
 }
 
 mod fixed;
+mod stride;
 
 // Batch fixed copies, constants and read consumers into the same row
 // sumcheck as the producers. Each fixed row has an equality selector,
@@ -613,11 +617,12 @@ fn bindings(
     // All reads have been absorbed. There is no intervening prover
     // message, even when fixed bindings alternate with read consumers.
     // Only the fixed limbs share this XOF. Other challenges keep their tags.
+    let mut repeated = stride::Builder::new(&hw.bindings, tr);
     let mut remaining = 1024usize;
     let batch = hw.bindings.iter().any(|link| {
         let bits = match *link {
-            WireLink::Copy(_, _, n) => usize::from(n),
-            WireLink::Pin(_, n, _) => usize::from(n),
+            WireLink::Copy(_, _, n) | WireLink::CopyStride(_, _, n, ..) => usize::from(n),
+            WireLink::Pin(_, n, _) | WireLink::PinStride(_, n, ..) => usize::from(n),
             _ => return false,
         };
         remaining = remaining.saturating_sub(bits.div_ceil(32));
@@ -627,6 +632,13 @@ fn bindings(
     let mut expected = Aff::default();
     for &link in &hw.bindings {
         let (a, other, bits) = match link {
+            WireLink::CopyStride(..) | WireLink::PinStride(..) => {
+                expected = expected.add_public(repeated.push(link, || match &mut coins {
+                    Some(stream) => stream.next(),
+                    None => tr.draw_e4(b"fixed-tie"),
+                })?);
+                continue;
+            }
             WireLink::Copy(a, b, n) => (a, Some(b), u32::from(n)),
             WireLink::Pin(a, n, _) => (a, None, u32::from(n)),
             WireLink::Product {
@@ -726,6 +738,7 @@ fn bindings(
             }
         }
     }
+    repeated.append(rows);
     for ((t, w, n), selectors) in columns {
         let mut form = Limbs::new();
         limb(&mut form, w, n, F::ONE);
@@ -873,6 +886,7 @@ fn run(
     // A full bank XOF trace can cross 2^19 rows. Cache its dense
     // selectors too. All heights together use < 2^21 E4s (64 MiB).
     let mut selectors = vec![None; st.r.len() + 1];
+    let mut strides = Default::default();
     // Each term's coefficient and public factors at the row point, and
     // the positions of its witness factors in sending order.
     let mut scales = Vec::with_capacity(rows.len());
@@ -885,6 +899,8 @@ fn run(
             let x = if matches!(factor, Factor::W(_) | Factor::Limbs(_)) {
                 opened.push((i, j));
                 continue;
+            } else if let Factor::Stride(v) = factor {
+                v.eval(&r[..n], &mut strides)
             } else if let Factor::Select(weights) = factor {
                 if n <= 20
                     && (n <= 12 || selectors[n].is_some() || weights.len() >= (1usize << n) / 4)

@@ -4,6 +4,8 @@ mod compact;
 #[cfg(target_os = "macos")]
 mod gpu;
 #[cfg(target_os = "macos")]
+mod standalone;
+#[cfg(target_os = "macos")]
 mod plan;
 pub use spliff_core::b4::CompactHash;
 #[cfg(target_os = "macos")]
@@ -64,6 +66,28 @@ impl Default for MetalAmxEngine {
 impl FusedTableEngine for MetalAmxEngine {
     fn accelerated_b4(&self) -> bool {
         cfg!(target_os = "macos")
+    }
+
+    #[cfg(target_os = "macos")]
+    fn packed_b4(
+        &self,
+        fl: &spliff_prover::stage1::FoldedLayout,
+        words: &[u64],
+        _privacy: PrivacyMode,
+    ) -> Result<Vec<u32>, spliff_prover::ProveError> {
+        standalone::packed(&self.device, fl, words)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn resident_b4_fold<'a>(
+        &'a self,
+        s: &'a spliff_core::SrelBundle,
+        fl: &'a spliff_prover::stage1::FoldedLayout,
+        streams: &[&dyn TableInputStream],
+        statement: &[u8],
+        _privacy: PrivacyMode,
+    ) -> Result<Box<dyn spliff_prover::stage1::ResidentFold + 'a>, spliff_prover::ProveError> {
+        standalone::trace(&self.device, s, fl, streams, statement)
     }
 
     fn name(&self) -> &'static str {

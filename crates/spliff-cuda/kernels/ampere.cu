@@ -1019,5 +1019,6 @@ extern "C" __global__ void splf_z(const U *w,const U *alpha,short *out,
     }
 }
 
+#include "quotient.cuh"
 #include "range.cuh"
 #include "compact.cuh"

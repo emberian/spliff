@@ -228,6 +228,8 @@ pub(super) fn attach(
     let shuffle = w.table(shuffle_spec(), params.len(), move |i, row| {
         write_shuffle(row, &r[i].sample, &r[i].polys[4])
     });
+    let uniform = params.iter().all(|rec| rec.blocks == params[0].blocks);
+    let first_link = links.len();
     let mut start = 0u32;
     for (i, rec) in params.iter().enumerate() {
         let index = i as u32;
@@ -266,6 +268,10 @@ pub(super) fn attach(
             Port(ntt, 9 * index + 4, 2),
             256 * 23,
         ));
+        if uniform {
+            repeat_links(&mut links[first_link..], params.len(), w);
+            break;
+        }
         start = end;
     }
 }

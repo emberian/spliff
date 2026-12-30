@@ -88,49 +88,73 @@ D Node add(Node a,Node b) {
     return {plus4(a.n,b.n),plus4(a.d,b.d)};
 }
 
-// A null source denotes the implicit layer of signed digits.
-D Node get(const Node *src,const short *digits,const int *counts,U start,F pole,U i) {
-    return src ? src[i] : leaf(digits,counts,start,pole,i);
-}
+// The public table is aligned to 32768 leaves. A group of eight
+// therefore lies entirely inside or entirely outside it.
+struct Digits {
+    const short *data;
+    const int *counts;
+    U start;
+    F pole, square;
+    D Node pair(U i) const {
+        if (i-start<32768)
+            return join(leaf(data,counts,start,pole,i),leaf(data,counts,start,pole,i+1));
+        int a=data[i],b=data[i+1];
+        F num=plus4(pole,pole), den=plus4(square,small(pole,a+b));
+        num.c[0]=add60(num.c[0],a+b<0 ? MOD+(a+b):L(a+b));
+        den.c[0]=add60(den.c[0],a*b<0 ? MOD+a*b:L(a*b));
+        return {num,den};
+    }
+    D Node four(U i) const { return join(pair(i),pair(i+2)); }
+};
 extern "C" __global__ void range_parents(const Node *src,Node *dst,U n,
         const short *digits,const int *counts,U start,F pole,F square) {
     U i=blockIdx.x*blockDim.x+threadIdx.x;
     if (i>=n) return;
-    if (!src && 2*i-start>=32768) {
-        int a=digits[2*i],b=digits[2*i+1];
-        F num=plus4(pole,pole), den=plus4(square,small(pole,a+b));
-        num.c[0]=add60(num.c[0],a+b<0 ? MOD+(a+b):L(a+b));
-        den.c[0]=add60(den.c[0],a*b<0 ? MOD+a*b:L(a*b));
-        dst[i]={num,den};
-    } else {
-        Node a=get(src,digits,counts,start,pole,2*i);
-        Node b=get(src,digits,counts,start,pole,2*i+1);
-        dst[i]=join(a,b);
+    if (src) dst[i]=join(src[2*i],src[2*i+1]);
+    else {
+        Digits in={digits,counts,start,pole,square};
+        dst[i]=join(in.four(8*i),in.four(8*i+4));
     }
 }
+
+D Node interpolate(Node a,Node b,F x) {
+    Node d=diff(b,a);
+    return {plus4(a.n,times4(x,d.n)),plus4(a.d,times4(x,d.d))};
+}
+// The parameter is the first challenge for leaves, pole squared otherwise.
+struct Layer {
+    const Node *src;
+    Digits in;
+    U step, width;
+    D F denominator(U i) const {
+        if (src) return src[i].d;
+        U j=2*(i&~1u)+(i&1);
+        int a=in.data[j],b=in.data[j+2];
+        F d=plus4(in.pole,small(in.square,b-a));
+        d.c[0]=add60(d.c[0],a<0 ? MOD+a:L(a));
+        return d;
+    }
+    D Node get(U i) const {
+        if (src) return src[i];
+        if (!step) return width==2 ? in.pair(2*i):in.four(4*i);
+        if (step==1) return leaf(in.data,in.counts,in.start,in.pole,i);
+        U j=2*(i&~1u)+(i&1);
+        return interpolate(leaf(in.data,in.counts,in.start,in.pole,j),
+                           leaf(in.data,in.counts,in.start,in.pole,j+2),in.square);
+    }
+};
 extern "C" __global__ void range_bind(const Node *src,Node *dst,U n,
-        const short *digits,const int *counts,U start,F pole,F x,U step) {
-    U i=blockIdx.x*blockDim.x+threadIdx.x;
+        const short *digits,const int *counts,U start,F pole,F x,U step,F param,U base,U width) {
+    U i=base+blockIdx.x*blockDim.x+threadIdx.x;
     if (i>=n) return;
     U j=2*(i&~1u)+(i&1);
+    Layer layer={src,{digits,counts,start,pole,param},step,width};
     if (ordinary(j&~3u,step,start)) {
-        F d;
-        if (src) {
-            d=plus4(src[j].d,times4(x,minus4(src[j+2].d,src[j].d)));
-        } else {
-            int a=digits[j],b=digits[j+2];
-            d=plus4(pole,small(x,b-a));
-            d.c[0]=add60(d.c[0],a<0 ? MOD+a:L(a));
-        }
-        dst[i]={{{1,0,0,0}},d};
-        return;
+        F a=layer.denominator(j),b=layer.denominator(j+2);
+        dst[i]={{{1,0,0,0}},plus4(a,times4(x,minus4(b,a)))};
+    } else {
+        dst[i]=interpolate(layer.get(j),layer.get(j+2),x);
     }
-    Node a=get(src,digits,counts,start,pole,j);
-    Node b=get(src,digits,counts,start,pole,j+2);
-    Node d=diff(b,a);
-    a.n=plus4(a.n,times4(x,d.n));
-    a.d=plus4(a.d,times4(x,d.d));
-    dst[i]=a;
 }
 
 D F warp_sum(F a) {
@@ -160,7 +184,8 @@ D void reduce_pair(Node sum,Node *out,const F *factor=nullptr) {
 }
 extern "C" __global__ void range_quadratic(const Node *src,Node *out,U n,
         const short *digits,const int *counts,U start,F pole,F m,U swap,
-        const F *eq,U low,U step,F constant,F slope) {
+        const F *eq,U low,U step,F constant,F slope,F param,U width) {
+    Layer layer={src,{digits,counts,start,pole,param},step,width};
     Node sums={};
     // Factor the high equality coordinate out of the entire block.
     // Consecutive blocks partition the low coordinates of one row.
@@ -171,22 +196,23 @@ extern "C" __global__ void range_quadratic(const Node *src,Node *out,U n,
         F w=eq[col];
         F end,lead;
         if (ordinary(4*i,step,start)) {
-            if (!src) {
+            if (step==1) {
                 // 2r + a+b + m(r+a)(r+b). The leading coefficient
                 // depends only on the product of two scalar differences.
                 int a=digits[j], b=digits[j+1], c=digits[j^2], d=digits[(j^2)+1];
                 end=plus4(constant,plus4(small(slope,a+b),small(m,a*b)));
                 lead=small(m,(long long)(c-a)*(d-b));
             } else {
-                F a=src[j].d,b=src[j+1].d,c=src[j^2].d,d=src[(j^2)+1].d;
+                F a=layer.denominator(j),b=layer.denominator(j+1);
+                F c=layer.denominator(j^2),d=layer.denominator((j^2)+1);
                 end=plus4(plus4(a,b),times4(m,times4(a,b)));
                 lead=times4(m,times4(minus4(c,a),minus4(d,b)));
             }
         } else {
-            Node a=get(src,digits,counts,start,pole,j);
-            Node b=get(src,digits,counts,start,pole,j+1);
-            Node c=get(src,digits,counts,start,pole,j^2);
-            Node d=get(src,digits,counts,start,pole,(j^2)+1);
+            Node a=layer.get(j);
+            Node b=layer.get(j+1);
+            Node c=layer.get(j^2);
+            Node d=layer.get((j^2)+1);
             end=product(a,b,m);
             lead=product(diff(c,a),diff(d,b),m);
         }

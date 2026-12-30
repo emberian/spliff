@@ -843,6 +843,27 @@ fn lean_chain_tables(
     }
 }
 
+// The stream lengths give the physical row pitch of each fixed-size
+// record. Apply only to bindings whose shape and constants repeat.
+fn repeat_links(links: &mut [WireLink], n: usize, w: &Witness) {
+    if n == 1 {
+        return;
+    }
+    let count = u16::try_from(n).expect("signature batch limit");
+    let step = |Port(t, _, _): Port| {
+        let rows = w.streams[t as usize].total_rows();
+        assert!(rows.is_multiple_of(n as u64));
+        u32::try_from(rows / n as u64).expect("signature table stride")
+    };
+    for link in links {
+        *link = match *link {
+            WireLink::Copy(a, b, len) => WireLink::CopyStride(a, b, len, count, step(a), step(b)),
+            WireLink::Pin(a, len, x) => WireLink::PinStride(a, len, x, count, step(a)),
+            _ => unreachable!("expected a fixed signature link"),
+        };
+    }
+}
+
 fn link_tree(w: &mut Witness, hash: Hash, public: Vec<u8>, aux: Vec<Auxiliary>, slh: bool) {
     let n = aux.len();
     let mut plan = Wiring {
@@ -867,7 +888,7 @@ fn link_tree(w: &mut Witness, hash: Hash, public: Vec<u8>, aux: Vec<Auxiliary>, 
     let mut hw = HotwireLinkSpec {
         regions: vec![],
         virtual_reads: vec![],
-        bindings: Vec::with_capacity(n * (plan.links.len() + if slh { 0 } else { 2 * CYCLES })),
+        bindings: Vec::with_capacity(plan.links.len() + if slh { 0 } else { n * 2 * CYCLES }),
     };
     let time = if slh { n.next_power_of_two().ilog2().max(1) } else { 0 };
     // The last compression supplies the computed root through Hotwire.
@@ -918,20 +939,16 @@ fn link_tree(w: &mut Witness, hash: Hash, public: Vec<u8>, aux: Vec<Auxiliary>, 
     if !slh {
         lean_chain_tables(w, sha, aux, &mut hw);
     }
-    let strides: Vec<_> = w
-        .streams
-        .iter()
-        .map(|s| (s.total_rows() / n as u64) as u32)
-        .collect();
-    for i in 0..n as u32 {
-        let relocate = |Port(t, r, w)| Port(t, r + i * strides[t as usize], w);
-        hw.bindings
-            .extend(plan.links.iter().map(|&link| match link {
-                WireLink::Copy(a, b, n) => WireLink::Copy(relocate(a), relocate(b), n),
-                WireLink::Pin(a, n, x) => WireLink::Pin(relocate(a), n, x),
-                _ => unreachable!(),
-            }));
-    }
+    // Coalesce within the template before multiplying by the batch.
+    hw.coalesce_bindings();
+    let mut template = HotwireLinkSpec {
+        regions: vec![],
+        virtual_reads: vec![],
+        bindings: plan.links,
+    };
+    template.coalesce_bindings();
+    repeat_links(&mut template.bindings, n, w);
+    hw.bindings.extend(template.bindings);
     w.srel.hotwire = Some(hw);
 }
 
@@ -1104,6 +1121,28 @@ mod tests {
     }
 
     #[test]
+    fn strided_tree_template() -> Result<()> {
+        let record = fixture("slh-dsa-64");
+        let one = tree_batch("slh-dsa-64", &record, Some(1))?;
+        let three = tree_batch("slh-dsa-64", &record.repeat(3), Some(3))?;
+        let template = &one.srel.hotwire.as_ref().unwrap().bindings;
+        let packed = &three.srel.hotwire.as_ref().unwrap().bindings;
+        assert_eq!(packed.len(), template.len());
+        for (&run, &single) in packed.iter().zip(template) {
+            assert_eq!(run.repetitions(), 3);
+            assert_eq!(run.instance(0), Some(single));
+            let at = |Port(t, r, w)| Port(t, r + 2 * one.streams[t as usize].total_rows() as u32, w);
+            let last = match single {
+                WireLink::Copy(a, b, n) => WireLink::Copy(at(a), at(b), n),
+                WireLink::Pin(a, n, x) => WireLink::Pin(at(a), n, x),
+                _ => unreachable!(),
+            };
+            assert_eq!(run.instance(2), Some(last));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn slh_chaining() -> Result<()> {
         let profile = "slh-dsa-64";
         check_chain(&tree_batch(profile, &fixture(profile), Some(1))?, false);
@@ -1125,7 +1164,9 @@ mod tests {
     fn linked(s: &SrelBundle, rows: &Rows) -> bool {
         let hw = s.hotwire.as_ref().unwrap();
         let get = |Port(t, r, w): Port, n: usize| &rows[t as usize][r as usize][w as usize..][..n];
-        for &binding in &hw.bindings {
+        for binding in hw.bindings.iter().flat_map(|&b| {
+            (0..b.repetitions()).map(move |i| b.instance(i).unwrap())
+        }) {
             let ok = match binding {
                 WireLink::Copy(a, b, n) => get(a, n.into()) == get(b, n.into()),
                 WireLink::Pin(a, n, v) => get(a, n.into())

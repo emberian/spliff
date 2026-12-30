@@ -507,6 +507,11 @@ pub struct Port(pub u16, pub u32, pub u32);
 pub enum WireLink {
     Copy(Port, Port, u16),
     Pin(Port, u8, u64),
+    /// Same wire intervals on successive physical rows. The last two
+    /// fields are the source and destination row strides, respectively.
+    CopyStride(Port, Port, u16, u16, u32, u32),
+    /// Constant bit string on count rows, starting at the given port.
+    PinStride(Port, u8, u64, u16, u32),
     /// (Shout index, value column, first reader wire, bits) on every row.
     Rom(u16, u16, u32, u8),
     /// (Twist index, first accessor wire, bits) before every increment.
@@ -527,9 +532,47 @@ pub enum WireLink {
 }
 
 impl WireLink {
-    /// Visit physical inputs, including every accessor of a virtual read.
+    /// Count of logical bindings represented by this descriptor.
+    pub fn repetitions(self) -> u16 {
+        match self {
+            Self::CopyStride(_, _, _, count, ..) | Self::PinStride(_, _, _, count, _) => count,
+            _ => 1,
+        }
+    }
+
+    /// Resolve one repetition with checked physical row arithmetic.
+    pub fn instance(self, i: u16) -> Option<Self> {
+        let advance = |Port(t, r, w): Port, step: u32| {
+            Some(Port(t, r.checked_add(step.checked_mul(u32::from(i))?)?, w))
+        };
+        match self {
+            Self::CopyStride(a, b, n, count, da, db) if count >= 2 && i < count && da > 0 && db > 0 =>
+                Some(Self::Copy(advance(a, da)?, advance(b, db)?, n)),
+            Self::PinStride(a, n, x, count, da) if count >= 2 && i < count && da > 0 =>
+                Some(Self::Pin(advance(a, da)?, n, x)),
+            Self::CopyStride(..) | Self::PinStride(..) => None,
+            _ => (i == 0).then_some(self),
+        }
+    }
+
+    /// Visit the port bounds for validation and wire gathers. Repeated
+    /// rows have identical wire intervals and monotonically increasing addresses.
     pub fn visit(self, s: &SrelBundle, mut f: impl FnMut(Port, u32)) -> Option<()> {
         match self {
+            Self::CopyStride(..) | Self::PinStride(..) => {
+                // Same tables and wire intervals throughout. All row
+                // addresses increase, so the two endpoints bound the run.
+                for i in [0, self.repetitions().checked_sub(1)?] {
+                    match self.instance(i)? {
+                        Self::Copy(a, b, n) if n > 0 => {
+                            f(a, n.into());
+                            f(b, n.into());
+                        }
+                        Self::Pin(a, n @ 1..=64, v) if n == 64 || v >> n == 0 => f(a, n.into()),
+                        _ => return None,
+                    }
+                }
+            }
             Self::Copy(a, b, n) if n > 0 => {
                 f(a, n.into());
                 f(b, n.into());
@@ -596,6 +639,23 @@ impl WireLink {
                 out.push(n);
                 out.extend(v.to_le_bytes());
             }
+            Self::CopyStride(a, b, n, count, da, db) => {
+                out.push(7);
+                port(out, a);
+                port(out, b);
+                out.extend(n.to_le_bytes());
+                out.extend(count.to_le_bytes());
+                out.extend(da.to_le_bytes());
+                out.extend(db.to_le_bytes());
+            }
+            Self::PinStride(a, n, x, count, da) => {
+                out.push(8);
+                port(out, a);
+                out.push(n);
+                out.extend(x.to_le_bytes());
+                out.extend(count.to_le_bytes());
+                out.extend(da.to_le_bytes());
+            }
             Self::Rom(i, j, w, n) => {
                 out.push(2);
                 out.extend(i.to_le_bytes());
@@ -652,6 +712,8 @@ impl WireLink {
                 dst: port(r)?,
                 bits: r.u16()?,
             },
+            7 => Self::CopyStride(port(r)?, port(r)?, r.u16()?, r.u16()?, r.u32()?, r.u32()?),
+            8 => Self::PinStride(port(r)?, r.u8()?, r.i64()? as u64, r.u16()?, r.u32()?),
             _ => return None,
         })
     }
@@ -1826,6 +1888,8 @@ mod tests {
         wired.hotwire.as_mut().unwrap().bindings = alloc::vec![
             WireLink::Copy(a, Port(0, 1, 4), 2),
             WireLink::Pin(a, 64, u64::MAX),
+            WireLink::CopyStride(a, Port(0, 1, 4), 2, 3, 2, 4),
+            WireLink::PinStride(a, 64, u64::MAX, 5, 7),
             WireLink::Rom(0, 0, 5, 8),
             WireLink::Memory(0, 3, 32),
             WireLink::Virtual { read_index: 0, dst: Port(0, 0, 3), bits: 8 },
@@ -1844,7 +1908,7 @@ mod tests {
         for len in encoded.len()..with_edges.len() {
             assert!(SrelBundle::decode(&with_edges[..len]).is_none());
         }
-        with_edges[first] = 7;
+        with_edges[first] = 9;
         assert!(SrelBundle::decode(&with_edges).is_none());
         // There is only one canonical encoding of an empty binding list.
         with_edges.truncate(first);

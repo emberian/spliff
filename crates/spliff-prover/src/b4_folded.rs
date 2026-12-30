@@ -174,23 +174,185 @@ fn centered(x: u32, y: u32) -> i64 {
     }
 }
 
-fn contraction(keys: &[[B4Ring; 2]], z: &[B4Ring], poly: usize, rank: usize) -> [[i64; B4_N]; 2] {
-    core::array::from_fn(|d| {
-        let mut a = [0u128; B4_N];
-        let mut b = [0u128; B4_N];
-        for (k, w) in keys[poly..].iter().step_by(rank * 2).zip(z) {
-            for i in 0..B4_N {
-                a[i] += u128::from(u64::from(k[d].p1[i]) * u64::from(w.p1[i]));
-                b[i] += u128::from(u64::from(k[d].p2[i]) * u64::from(w.p2[i]));
-            }
+type Split = [B4Ring; 2];
+
+// Public only. Keep the longest prefix, transposed so each polynomial
+// streams consecutive key rings. Never retain a witness across proofs.
+fn split_key(blocks: usize) -> std::sync::Arc<Vec<Split>> {
+    use std::sync::{Arc, Mutex};
+    static CACHE: Mutex<Option<Arc<Vec<Split>>>> = Mutex::new(None);
+    let len = blocks * 2 * B4_RANK;
+    if let Some(k) = CACHE.lock().unwrap().as_ref().filter(|k| k.len() >= len) {
+        return k.clone();
+    }
+    // No lock across Rayon calls, including when proving concurrently.
+    let mut raw = b4::key(blocks);
+    raw.par_iter_mut().for_each(|r| b4::transform(r, true));
+    let key = Arc::new(
+        (0..len)
+            .into_par_iter()
+            .map(|i| {
+                let poly = i / blocks;
+                let r = &raw[i % blocks * B4_RANK + poly / 2];
+                let a = if poly % 2 == 0 { &r.p1 } else { &r.p2 };
+                [
+                    b4::spectrum(a.iter().map(|x| (x & 32767) as i32)),
+                    b4::spectrum(a.iter().map(|x| (x >> 15) as i32)),
+                ]
+            })
+            .collect::<Vec<_>>(),
+    );
+    let mut slot = CACHE.lock().unwrap();
+    if slot.as_ref().is_none_or(|k| k.len() < len) {
+        *slot = Some(key.clone());
+    }
+    key
+}
+
+// Four products of canonical 31-bit residues fit in a u64. Split only
+// the group sums so the inner loop uses SIMD widening multiplies without
+// carry chains. Both accumulators stay below 2^43 for <=4096 blocks.
+#[inline(always)]
+fn dot<const P: u32>(keys: &[Split], z: &[B4Ring], d: usize) -> [u32; B4_N] {
+    #[inline(always)]
+    fn plane<const Q: u32>(r: &B4Ring) -> &[u32; B4_N] {
+        if Q == B4_P1 {
+            &r.p1
+        } else {
+            &r.p2
         }
-        let mut v = B4Ring {
-            p1: a.map(|x| (x % B4_P1 as u128) as u32),
-            p2: b.map(|x| (x % B4_P2 as u128) as u32),
-        };
-        b4::transform(&mut v, true);
-        core::array::from_fn(|i| centered(v.p1[i], v.p2[i]))
+    }
+    let plane = plane::<P>;
+    let mut low = [0u64; B4_N];
+    let mut high = [0u64; B4_N];
+    let (k4, kr) = keys.as_chunks::<4>();
+    let (z4, zr) = z.as_chunks::<4>();
+    for (k, w) in k4.iter().zip(z4) {
+        let a = k.each_ref().map(|x| plane(&x[d]));
+        let b = w.each_ref().map(plane);
+        for i in 0..B4_N {
+            let mut v = 0u64;
+            for j in 0..4 {
+                v += u64::from(a[j][i]) * u64::from(b[j][i]);
+            }
+            low[i] += v & 0xffff_ffff;
+            high[i] += v >> 32;
+        }
+    }
+    for (k, w) in kr.iter().zip(zr) {
+        let a = plane(&k[d]);
+        let b = plane(w);
+        for i in 0..B4_N {
+            let v = u64::from(a[i]) * u64::from(b[i]);
+            low[i] += v & 0xffff_ffff;
+            high[i] += v >> 32;
+        }
+    }
+    let p = u64::from(P);
+    core::array::from_fn(|i| ((((high[i] % p) << 32) + low[i]) % p) as u32)
+}
+
+#[inline]
+fn contraction(keys: &[Split], z: &[B4Ring]) -> Split {
+    core::array::from_fn(|d| B4Ring {
+        p1: dot::<B4_P1>(keys, z, d),
+        p2: dot::<B4_P2>(keys, z, d),
     })
+}
+
+fn host_contractions(shape: &Shape, z: &[Row]) -> Vec<Split> {
+    let stride = shape.stride() / B4_N;
+    let blocks = shape.pack * stride;
+    let key = split_key(blocks);
+    let pitch = key.len() / (2 * B4_RANK);
+    let mut out = vec![[B4Ring::default(); 2]; shape.groups * TAU * shape.rank() * 2];
+    out.par_chunks_mut(shape.rank() * 2)
+        .enumerate()
+        .for_each(|(j, polys)| {
+            let g = j / TAU;
+            let t = j % TAU;
+            // Each Z spectrum is shared by both split digits and every rank.
+            let freq: Vec<_> = (0..blocks)
+                .map(|block| {
+                    let p = g * shape.pack + block / stride;
+                    let start = p * shape.width + block % stride * B4_N;
+                    let end = ((p + 1) * shape.width).min(start + B4_N);
+                    match z.get(start..end) {
+                        Some(v) => b4::spectrum(v.iter().map(|row| i32::from(row[t]))),
+                        None => B4Ring::default(),
+                    }
+                })
+                .collect();
+            polys.par_iter_mut().enumerate().for_each(|(poly, dst)| {
+                *dst = contraction(&key[poly * pitch..][..blocks], &freq);
+            });
+        });
+    out
+}
+
+fn multiplicities(cm: &Columns, z: &[Row]) -> Result<Vec<i64>, ProveError> {
+    // Bound memory by the worker count. Each shard visits a disjoint
+    // interval of every source, so only the final 32K-bin merge is shared.
+    let z = z.as_flattened();
+    let count = cm.data.len() * C_DIGITS + z.len();
+    let shards = rayon::current_num_threads()
+        .min(32)
+        .min(count.div_ceil(1 << 18))
+        .max(1);
+    let hist = (0..shards)
+        .into_par_iter()
+        .map(|i| {
+            let part = |len: usize| i * len / shards..(i + 1) * len / shards;
+            let mut bins = vec![0u32; B as usize];
+            let mut add = |v: i32| -> Result<(), ProveError> {
+                let i = (i64::from(v) + B / 2) as usize;
+                *bins
+                    .get_mut(i)
+                    .ok_or(ProveError::Bridge(crate::bridge::BridgeError::Wrap))? += 1;
+                Ok(())
+            };
+            for &v in &cm.data[part(cm.data.len())] {
+                for d in split(i64::from(v), C_BASE) {
+                    add(d)?;
+                }
+            }
+            for &v in &z[part(z.len())] {
+                add(i32::from(v))?;
+            }
+            Ok::<_, ProveError>(bins)
+        })
+        .try_reduce_with(|mut a, b| {
+            for (dst, v) in a.iter_mut().zip(b) {
+                *dst += v;
+            }
+            Ok(a)
+        })
+        .ok_or(ProveError::Layout)??;
+    Ok(hist.into_iter().map(i64::from).collect())
+}
+
+// The column response and the counts over C and Z are independent of
+// the key contraction. Run both while the resident GPU works, without
+// moving its thread-bound context to a Rayon worker.
+fn image_response(cm: &Columns, alpha: &[Row]) -> Vec<[i64; B4_N]> {
+    let n = cm.data.len() / alpha.len() * TAU / B4_N;
+    let polys = cm.image_words / B4_N;
+    (0..n)
+        .into_par_iter()
+        .map(|index| {
+            let g = index / polys / TAU;
+            let t = index / polys % TAU;
+            let poly = index % polys;
+            let mut out = [0i64; B4_N];
+            for (a, row) in alpha.iter().enumerate() {
+                let start = (g * alpha.len() + a) * cm.image_words + poly * B4_N;
+                for (d, &v) in out.iter_mut().zip(&cm.data[start..]) {
+                    *d += i64::from(row[t]) * i64::from(v);
+                }
+            }
+            out
+        })
+        .collect()
 }
 
 pub(crate) struct Responses {
@@ -203,123 +365,77 @@ impl Responses {
         cm: &Columns,
         z: &[Row],
         alpha: &[Row],
+        device: impl FnOnce() -> Result<Vec<Split>, ProveError>,
     ) -> Result<Self, ProveError> {
-        let stride = shape.stride() / B4_N;
-        let rank = shape.rank();
         let image_words = shape.image_words();
-        let key = b4::key(shape.pack * stride);
-        let keys: Vec<_> = key
-            .into_par_iter()
-            .flat_map_iter(|mut a| {
-                b4::transform(&mut a, true);
-                [a.p1, a.p2].map(|coeff| {
-                    [0, 15].map(|shift| {
-                        b4::spectrum(coeff.iter().map(|&x| {
-                            if shift == 0 {
-                                (x & 32767) as i32
-                            } else {
-                                (x >> 15) as i32
-                            }
-                        }))
-                    })
-                })
-            })
-            .collect();
+        let mut host = None;
+        let spectra = rayon::in_place_scope(|scope| {
+            let slot = &mut host;
+            scope.spawn(move |_| {
+                *slot = Some(rayon::join(
+                    || image_response(cm, alpha),
+                    || multiplicities(cm, z),
+                ));
+            });
+            match device() {
+                Err(ProveError::Unsupported) => Ok(host_contractions(shape, z)),
+                result => result,
+            }
+        })?;
+        let (image, counts) = host.ok_or(ProveError::Layout)?;
+        let mut hist = counts?;
         let mut aux = vec![[0; AUX]; shape.groups * TAU * image_words];
-        aux.par_chunks_mut(image_words)
+        if spectra.len() != aux.len() / B4_N {
+            return Err(ProveError::Layout);
+        }
+        aux.par_chunks_exact_mut(B4_N)
+            .zip(spectra.into_par_iter())
             .enumerate()
-            .try_for_each(|(j, out)| {
-                let g = j / TAU;
-                let t = j % TAU;
-                let freq: Vec<_> = (0..shape.pack * stride)
-                    .map(|block| {
-                        let p = g * shape.pack + block / stride;
-                        let first = block % stride * B4_N;
-                        let start = p * shape.width + first;
-                        let end = ((p + 1) * shape.width).min(start + B4_N);
-                        b4::spectrum(
-                            z.get(start..end)
-                                .unwrap_or_default()
-                                .iter()
-                                .map(|v| i32::from(v[t])),
-                        )
-                    })
-                    .collect();
-                for (poly, dst) in out.chunks_mut(B4_N).enumerate() {
-                    let p = i64::from(PRIMES[poly % 2]);
-                    let [mut lo, hi] = contraction(&keys, &freq, poly, rank);
-                    for (a, row) in alpha.iter().enumerate() {
-                        let start = (g * alpha.len() + a) * image_words + poly * B4_N;
-                        for (d, &v) in lo.iter_mut().zip(&cm.data[start..]) {
-                            *d -= i64::from(row[t]) * i64::from(v);
-                        }
+            .try_for_each(|(index, (dst, pair))| {
+                let poly = index % (2 * shape.rank());
+                let p = i64::from(PRIMES[poly % 2]);
+                if pair
+                    .iter()
+                    .any(|v| v.p1.iter().any(|&x| x >= B4_P1) || v.p2.iter().any(|&x| x >= B4_P2))
+                {
+                    return Err(ProveError::Bridge(crate::bridge::BridgeError::NonCanonical));
+                }
+                let [mut lo, hi] = pair.map(|mut v| {
+                    b4::transform(&mut v, true);
+                    core::array::from_fn::<_, B4_N, _>(|i| centered(v.p1[i], v.p2[i]))
+                });
+                for i in 0..B4_N {
+                    lo[i] -= image[index][i];
+                    let q0 = (lo[i] + B / 2).rem_euclid(B) - B / 2;
+                    let carry = (lo[i] - q0) / B;
+                    let q = hi[i] + carry - (p / B) * q0;
+                    if q % p != 0 {
+                        return Err(ProveError::Bridge(crate::bridge::BridgeError::Residue {
+                            index: poly * B4_N + i,
+                        }));
                     }
-                    for i in 0..B4_N {
-                        let q0 = (lo[i] + B / 2).rem_euclid(B) - B / 2;
-                        let carry = (lo[i] - q0) / B;
-                        let q = hi[i] + carry - (p / B) * q0;
-                        if q % p != 0 {
-                            return Err(ProveError::Bridge(crate::bridge::BridgeError::Residue {
-                                index: poly * B4_N + i,
-                            }));
-                        }
-                        let [a, b, c] = split(carry, T_BASE);
-                        let q1 = q / p;
-                        let d = (q1 + Q_BASE / 2).rem_euclid(Q_BASE) - Q_BASE / 2;
-                        let e = (q1 - d) / Q_BASE;
-                        dst[i] = [
-                            q0 as i32,
-                            d as i32,
-                            i32::try_from(e).map_err(|_| ProveError::Layout)?,
-                            a,
-                            b,
-                            c,
-                        ];
-                    }
+                    let [a, b, c] = split(carry, T_BASE);
+                    let q1 = q / p;
+                    let d = (q1 + Q_BASE / 2).rem_euclid(Q_BASE) - Q_BASE / 2;
+                    let e = (q1 - d) / Q_BASE;
+                    dst[i] = [
+                        q0 as i32,
+                        d as i32,
+                        i32::try_from(e).map_err(|_| ProveError::Layout)?,
+                        a,
+                        b,
+                        c,
+                    ];
                 }
                 Ok(())
             })?;
-        // Bound memory by the worker count. Each shard visits a disjoint
-        // interval of every source, so only the final 32K-bin merge is shared.
-        let z = z.as_flattened();
-        let aux_digits = aux.as_flattened();
-        let count = cm.data.len() * C_DIGITS + z.len() + aux_digits.len();
-        let shards = rayon::current_num_threads()
-            .min(32)
-            .min(count.div_ceil(1 << 18))
-            .max(1);
-        let mut hist = (0..shards)
-            .into_par_iter()
-            .map(|i| {
-                let part = |len: usize| i * len / shards..(i + 1) * len / shards;
-                let mut bins = vec![0i64; B as usize];
-                let mut add = |v: i32| -> Result<(), ProveError> {
-                    let i = (i64::from(v) + B / 2) as usize;
-                    *bins
-                        .get_mut(i)
-                        .ok_or(ProveError::Bridge(crate::bridge::BridgeError::Wrap))? += 1;
-                    Ok(())
-                };
-                for &v in &cm.data[part(cm.data.len())] {
-                    for d in split(i64::from(v), C_BASE) {
-                        add(d)?;
-                    }
-                }
-                for &v in &z[part(z.len())] {
-                    add(i32::from(v))?;
-                }
-                for &v in &aux_digits[part(aux_digits.len())] {
-                    add(v)?;
-                }
-                Ok::<_, ProveError>(bins)
-            })
-            .try_reduce_with(|mut a, b| {
-                for (dst, v) in a.iter_mut().zip(b) {
-                    *dst += v;
-                }
-                Ok(a)
-            })
-            .ok_or(ProveError::Layout)??;
+        let count = cm.data.len() * C_DIGITS + z.len() * TAU + aux.len() * AUX;
+        for &v in aux.as_flattened() {
+            let i = (i64::from(v) + B / 2) as usize;
+            *hist
+                .get_mut(i)
+                .ok_or(ProveError::Bridge(crate::bridge::BridgeError::Wrap))? += 1;
+        }
         hist[B as usize / 2] += (1i64 << shape.log) - B - count as i64;
         Ok(Self { aux, hist })
     }
@@ -484,10 +600,10 @@ pub(crate) fn lookup(
     tr: &mut Transcript,
     sink: &mut E4Sink,
 ) -> Result<Lookup, ProveError> {
-    let challenge = tr.draw_e4(b"b4/lookup-pole");
+    let challenge = shape.lookup_pole(tr);
     let mut data = vec![0i16; 1 << shape.log];
     let offsets = shape.segments(fl);
-    for (&seg, &offset) in shape.lookup[..3].iter().zip(&offsets) {
+    for (offset, seg) in shape.copies(fl) {
         data[seg.offset * PM60_D..][..seg.len * PM60_D]
             .par_chunks_mut(PM60_D)
             .enumerate()
@@ -495,7 +611,7 @@ pub(crate) fn lookup(
                 dst.copy_from_slice(&get(offset + r).map(|x| x as i16));
             });
     }
-    let start = shape.lookup[3].offset * PM60_D;
+    let start = shape.table.offset * PM60_D;
     let counts: Vec<_> = (0..HIST)
         .flat_map(|i| {
             let lo = get(offsets[3] + i);
@@ -839,4 +955,35 @@ pub(crate) fn project(
         }
     });
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grouped_contractions_match_wide_products() {
+        let max = B4Ring {
+            p1: [B4_P1 - 1; B4_N],
+            p2: [B4_P2 - 1; B4_N],
+        };
+        let mut key = vec![[max; 2]; 4096];
+        let mut freq = vec![max; key.len()];
+        for n in [1, 2, 3, 4, 5, 257, 4096] {
+            key[n - 1][0].p1[42] = 91;
+            freq[n - 1].p2[0] = 17;
+            let got = contraction(&key[..n], &freq[..n]);
+            for d in 0..2 {
+                for i in 0..B4_N {
+                    let (mut a, mut b) = (0u128, 0u128);
+                    for j in 0..n {
+                        a += u128::from(key[j][d].p1[i]) * u128::from(freq[j].p1[i]);
+                        b += u128::from(key[j][d].p2[i]) * u128::from(freq[j].p2[i]);
+                    }
+                    assert_eq!(got[d].p1[i], (a % u128::from(B4_P1)) as u32);
+                    assert_eq!(got[d].p2[i], (b % u128::from(B4_P2)) as u32);
+                }
+            }
+        }
+    }
 }

@@ -14,6 +14,8 @@ fn holds(rows: &Rows, link: WireLink) -> bool {
             .iter()
             .enumerate()
             .all(|(i, &b)| b == (v >> i & 1 != 0)),
+        WireLink::CopyStride(..) | WireLink::PinStride(..) => (0..link.repetitions())
+            .all(|i| holds(rows, link.instance(i).unwrap())),
         _ => panic!("unexpected virtual link"),
     }
 }
@@ -375,5 +377,29 @@ fn standalone_receipt() -> Result<()> {
     if let Ok(invalid) = prove(&w) {
         assert!(!vk.verify(&w.statement, &invalid));
     }
+    Ok(())
+}
+
+#[test]
+fn strided_public_batch_size() -> Result<()> {
+    let n = 1024;
+    let public = vec![0; n * PUBLIC];
+    let (s, stmt) = ml_dsa44_relation(&public, &vec![1; n])?;
+    let links = &s.hotwire.as_ref().unwrap().bindings;
+    let count: usize = links.iter().map(|l| usize::from(l.repetitions())).sum();
+    let bytes = s.encode();
+    let payload = |l: &WireLink| match l {
+        Copy(..) => 23,
+        Pin(..) => 20,
+        WireLink::CopyStride(..) => 33,
+        WireLink::PinStride(..) => 26,
+        _ => unreachable!(),
+    };
+    let expanded: usize = links.iter().map(|l| payload(&l.instance(0).unwrap()) * usize::from(l.repetitions())).sum();
+    let compact: usize = links.iter().map(payload).sum();
+    eprintln!("ML-DSA-44 {n} bindings {count} -> {}, bytes {expanded} -> {compact}, relation {} -> {}", links.len(), bytes.len()+expanded-compact, bytes.len());
+    assert!(compact*64 < expanded);
+    assert!(SrelBundle::decode(&bytes) == Some(s.clone()));
+    Layout::new(&s, vec![8192, 1048576, 1024, 7168, 9216, 1024, 131072, 1024], &stmt).unwrap();
     Ok(())
 }

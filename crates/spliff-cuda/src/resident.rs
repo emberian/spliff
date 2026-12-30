@@ -13,6 +13,9 @@ use spliff_prover::{
 };
 use std::sync::MutexGuard;
 
+#[path = "quotient.rs"]
+mod quotient;
+
 #[path = "w0.rs"]
 mod w0;
 
@@ -558,6 +561,10 @@ impl State<'_> {
 }
 
 impl ResidentFold for State<'_> {
+    fn b4_contractions(&mut self, z: &[FoldRow]) -> Proof<Vec<[B4Ring; 2]>> {
+        quotient::run(self, z)
+    }
+
     fn b4_images(&mut self) -> Proof<Vec<u32>> {
         let [src] = self.buffers.as_slice() else {
             return Err(ProveError::Layout);

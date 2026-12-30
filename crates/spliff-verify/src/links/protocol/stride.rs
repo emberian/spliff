@@ -1,0 +1,132 @@
+//! A fixed limb gets one independent coin. Its repetitions are the
+//! Boolean coefficients of a multilinear polynomial in a fresh point
+//! rho. Pad a short last cube with zero coefficients on both sides.
+//! All witness commitments and virtual reads precede these challenges.
+use super::{at, bits, eq_table, limb, point, Factor, Port, Term, Transcript, WireLink, F};
+use alloc::{collections::BTreeMap, sync::Arc, vec, vec::Vec};
+
+struct Grid {
+    rho: Vec<F>,
+    eq: Vec<F>,
+    mass: F,
+}
+
+#[derive(Clone)]
+struct Run {
+    start: usize,
+    step: usize,
+    grid: Arc<Grid>,
+    weight: F,
+}
+
+#[derive(Clone, Default)]
+pub struct Rows(Vec<Run>);
+
+// The point and its prefixes are shared by every table. A repeated
+// source often appears in thousands of limbs, especially for the NTT.
+type Cache = BTreeMap<(usize, usize, usize, usize), F>;
+impl Rows {
+    pub fn dense(&self, n: usize) -> Vec<F> {
+        let mut v = vec![F::ZERO; n];
+        for run in &self.0 {
+            for (i, &x) in run.grid.eq.iter().enumerate() {
+                let y = &mut v[run.start + i * run.step];
+                *y = y.add(run.weight.mul(x));
+            }
+        }
+        v
+    }
+    pub(super) fn eval(&self, r: &[F], cache: &mut Cache) -> F {
+        F::sum_products(self.0.iter().map(|run| {
+            let count = run.grid.eq.len();
+            let key = (r.len(), run.start, run.step, count);
+            let value = cache.entry(key).or_insert_with(|| {
+                if run.step.is_power_of_two() && run.start < run.step {
+                    let lo = run.step.ilog2() as usize;
+                    let hi = lo + run.grid.rho.len();
+                    return at(&r[..lo], run.start)
+                        .mul(crate::b4_folded::eq_dot(&r[lo..hi], &run.grid.rho, count))
+                        .mul(at(&r[hi..], 0));
+                }
+                F::sum_products(
+                    run.grid
+                        .eq
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &x)| (x, at(r, run.start + i * run.step))),
+                )
+            });
+            (run.weight, *value)
+        }))
+    }
+}
+
+pub(super) struct Builder {
+    rho: Vec<F>,
+    grids: BTreeMap<u16, Arc<Grid>>,
+    columns: BTreeMap<(usize, u32, u32), Rows>,
+}
+impl Builder {
+    pub fn new(links: &[WireLink], tr: &mut Transcript) -> Self {
+        let max = links.iter().map(|l| l.repetitions()).max().unwrap_or(1);
+        Self {
+            rho: point(tr, b"fixed-stride/eq/v1", bits(usize::from(max))),
+            grids: BTreeMap::new(),
+            columns: BTreeMap::new(),
+        }
+    }
+
+    pub fn push(&mut self, link: WireLink, mut coin: impl FnMut() -> F) -> Option<F> {
+        let (a, da, b, n, x, count) = match link {
+            WireLink::CopyStride(a, b, n, count, da, db) => {
+                (a, da, Some((b, db)), u32::from(n), 0, count)
+            }
+            WireLink::PinStride(a, n, x, count, da) => (a, da, None, u32::from(n), x, count),
+            _ => return None,
+        };
+        // Layout validation checked both endpoints and the bit bounds.
+        link.instance(count.checked_sub(1)?)?;
+        let grid = self.grids.entry(count).or_insert_with(|| {
+            let rho = self.rho[..bits(count.into())].to_vec();
+            let mut eq = eq_table(&rho);
+            eq.truncate(count.into());
+            let mass = eq.iter().copied().fold(F::ZERO, F::add);
+            Arc::new(Grid { rho, eq, mass })
+        });
+        let mut expected = F::ZERO;
+        for off in (0..n).step_by(32) {
+            let len = (n - off).min(32);
+            let c = coin();
+            let mut add = |Port(t, r, w): Port, step: u32, weight| {
+                self.columns
+                    .entry((t as usize, w + off, len))
+                    .or_default()
+                    .0
+                    .push(Run {
+                        start: r as usize,
+                        step: step as usize,
+                        grid: grid.clone(),
+                        weight,
+                    });
+            };
+            add(a, da, c);
+            if let Some((other, db)) = b {
+                add(other, db, F::ZERO.sub(c));
+            } else {
+                expected = expected.add(c.mul(grid.mass).scale((x >> off) & ((1u64 << len) - 1)));
+            }
+        }
+        Some(expected)
+    }
+    pub fn append(self, rows: &mut Vec<Term>) {
+        for ((t, wire, len), v) in self.columns {
+            let mut form = Vec::new();
+            limb(&mut form, wire, len, F::ONE);
+            rows.push(Term {
+                t,
+                coeff: F::ONE,
+                factors: vec![Factor::Stride(v), Factor::Limbs(form)],
+            });
+        }
+    }
+}

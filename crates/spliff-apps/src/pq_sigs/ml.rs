@@ -383,11 +383,24 @@ fn assemble(public: &[u8], mut params: Vec<Parameters>, records: Vec<Record>) ->
     let mut links = vec![];
     let ntt = ntt::attach(&mut w, &records, &params, &mut links);
     sample::attach(&mut w, &records, &params, ntt, &mut links);
+    // Keep the message, mu and mixed public keys record-specific. A
+    // variable number of squeezes also changes the Keccak row pitch.
+    let uniform = n > 1 && params.iter().all(|p| p.blocks == params[0].blocks);
+    let shared_key = params.iter().all(|p| Arc::ptr_eq(&p.key, &params[0].key));
+    let prefix = if shared_key { PUBLIC - 32 } else { 0 };
     for (i, (rec, bytes)) in params.iter().zip(public.chunks_exact(PUBLIC)).enumerate() {
         let i = i as u32;
         let first = rec.first;
         let hash = first + rec.blocks;
-        pin(&mut links, Port(challenge, i, 2), &bytes[..PUBLIC]);
+        if uniform {
+            pin(&mut links, Port(challenge, i, 2 + 8 * prefix as u32), &bytes[prefix..]);
+            pin(&mut links, Port(absorption, i * 7, BLOCK), &rec.mu);
+            if i > 0 {
+                continue;
+            }
+        }
+        let first_link = links.len();
+        pin(&mut links, Port(challenge, i, 2), &bytes[..if uniform { prefix } else { PUBLIC }]);
         links.push(Copy(
             Port(challenge, i, SEED),
             Port(KECCAK, first, INPUT),
@@ -409,7 +422,9 @@ fn assemble(public: &[u8], mut params: Vec<Parameters>, records: Vec<Record>) ->
         ));
         let start = i * 7;
         pin(&mut links, Port(absorption, start, 2), &[0; 136]);
-        pin(&mut links, Port(absorption, start, BLOCK), &rec.mu);
+        if !uniform {
+            pin(&mut links, Port(absorption, start, BLOCK), &rec.mu);
+        }
         pin(
             &mut links,
             Port(absorption, start + 6, BLOCK + 128),
@@ -435,6 +450,13 @@ fn assemble(public: &[u8], mut params: Vec<Parameters>, records: Vec<Record>) ->
                 ));
             }
         }
+        if uniform {
+            repeat_links(&mut links[first_link..], n, &w);
+        }
+        if i > 0 {
+            continue;
+        }
+        let coeff_links = links.len();
         for j in 0..1024 {
             let row = i * 1024 + j;
             for (src, poly) in [(coeff::Z, 0), (coeff::W, 5)] {
@@ -466,6 +488,7 @@ fn assemble(public: &[u8], mut params: Vec<Parameters>, records: Vec<Record>) ->
                 ));
             }
         }
+        repeat_links(&mut links[coeff_links..], n, &w);
     }
     let mut hw = HotwireLinkSpec {
         regions: vec![(challenge, clock, vec![], vec![])],

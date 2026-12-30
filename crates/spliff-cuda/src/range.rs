@@ -1,6 +1,6 @@
-//! Keep the wide logarithmic derivative layers on the device. A tree
-//! with N leaves uses N fraction slots for all its internal nodes and
-//! N/2 for scratch. The leaves themselves remain signed 16-bit digits.
+//! The bottom three layers are read from signed digits. The first leaf
+//! binding is deferred until the next read. All stored levels together
+//! use N/4 nodes and share a single arena with N/16 temporary nodes.
 use super::*;
 use crate::{driver::ContextGuard, CudaAmpereEngine};
 use spliff_core::E4;
@@ -16,7 +16,7 @@ struct Tree<'a> {
     digits: DevicePtr,
     counts: DevicePtr,
     levels: DevicePtr,
-    scratch: DevicePtr,
+    first: E4,
     src: DevicePtr,
     start: u32,
     pole: E4,
@@ -30,11 +30,20 @@ struct Tree<'a> {
 
 impl Drop for Tree<'_> {
     fn drop(&mut self) {
-        if self.gpu.d.sync(self.gpu.compute).is_ok() {
-            for ptr in [self.digits, self.levels, self.scratch] {
-                if ptr != 0 && self.gpu.d.free(ptr).is_err() {
-                    return;
-                }
+        let len = self.size as usize;
+        for (ptr, bytes) in [
+            (self.digits, len * 2 + HIST * 4),
+            (self.levels, len / 16 * 5 * NODE as usize),
+        ] {
+            if ptr == 0 {
+                continue;
+            }
+            let stream = self.gpu.compute;
+            if let Err(msg) = self.gpu.d.clear(stream, ptr, bytes)
+                .and_then(|_| self.gpu.d.sync(stream))
+                .and_then(|_| self.gpu.d.free(ptr))
+            {
+                eprintln!("CUDA range proof could not clear device memory: {msg}");
             }
         }
     }
@@ -73,7 +82,7 @@ pub(crate) fn build<'a>(
         digits: 0,
         counts: 0,
         levels: 0,
-        scratch: 0,
+        first: E4::ZERO,
         src: 0,
         start: start as u32,
         pole,
@@ -83,8 +92,7 @@ pub(crate) fn build<'a>(
     };
     // Decline before any work is submitted if VRAM is insufficient.
     let alloc = |_: String| ProveError::Unsupported;
-    t.levels = t.gpu.d.alloc(len * NODE as usize).map_err(alloc)?;
-    t.scratch = t.gpu.d.alloc(len / 2 * NODE as usize).map_err(alloc)?;
+    t.levels = t.gpu.d.alloc(len / 16 * 5 * NODE as usize).map_err(alloc)?;
     t.digits = t.gpu.d.alloc(len * 2 + HIST * 4).map_err(alloc)?;
     t.counts = t.digits + len as u64 * 2;
     t.prepare(digits, counts).map_err(failure)?;
@@ -125,7 +133,7 @@ impl Tree<'_> {
         gpu.times.upload_bytes += (digits.len() * 2 + counts.len() * 4) as u64;
         let square = self.pole.mul(self.pole);
         let mut src = 0u64;
-        let mut n = self.size / 2;
+        let mut n = self.size / 8;
         while n >= 2 {
             let dst = self.levels + NODE * u64::from(n);
             launch!(gpu,@parents,[n.div_ceil(128),1,1],128,
@@ -170,7 +178,7 @@ impl Tree<'_> {
         }
         gpu.times.upload_bytes += words as u64 * 4;
         launch!(gpu,@quad,[blocks,1,1],128,self.src,gpu.tile,n,
-            self.digits,self.counts,self.start,self.pole.0,m.0,u32::from(swap),gpu.program,low.len() as u32,self.step,constant.0,slope.0);
+            self.digits,self.counts,self.start,self.pole.0,m.0,u32::from(swap),gpu.program,low.len() as u32,self.step,constant.0,slope.0,self.first.0,self.size / (4 * n));
         launch!(gpu,@sum,[1,1,1],256,gpu.tile,gpu.ring,blocks);
         let v = gpu.read(gpu.ring, 16)?;
         gpu.complete();
@@ -178,20 +186,42 @@ impl Tree<'_> {
     }
 
     fn interpolate(&mut self, x: E4) -> Result<()> {
-        if self.pairs < 2 {
+        if self.pairs < 2 || self.src == 0 && self.pairs <= 512 {
             return Err("empty range round".into());
         }
-        // After a layer starts, all shallower layers are dead. Alternate
-        // the extra buffer with that prefix, leaving deeper layers intact.
-        let dst = if self.src == self.scratch {
-            self.levels
+        // The first leaf fold would write N/2 nodes. Keep its challenge
+        // instead. The next quadratic and bind read the interpolated leaves.
+        if self.step == 1 {
+            self.first = x;
+            self.step = 2;
+            self.pairs /= 2;
+            return Ok(());
+        }
+        let span = self.size / 16;
+        let offset = |i| self.levels + NODE * u64::from(i);
+        // Before reaching the implicit layers only the prefix below the
+        // current layer is dead. Alternate it with the extra N/16 slots.
+        let dst = if self.pairs == 4 * span {
+            offset(span)
+        } else if self.src == self.levels {
+            offset(4 * span)
         } else {
-            self.scratch
+            self.levels
         };
         let gpu = &mut *self.gpu;
         let bind = self.bind;
-        launch!(gpu,@bind,[self.pairs.div_ceil(128),1,1],128,self.src,dst,self.pairs,
-            self.digits,self.counts,self.start,self.pole.0,x.0,self.step);
+        // A reduction from N/4 to N/8 overlaps its input. The first
+        // launch reads [1,3) into [0,1), the second [3,5) into [1,2),
+        // in units of N/16. The same stream orders the two launches.
+        let batch = if self.src == offset(span) && self.pairs == 2 * span {
+            span
+        } else {
+            self.pairs
+        };
+        for base in (0..self.pairs).step_by(batch as usize) {
+            launch!(gpu,@bind,[batch.div_ceil(128),1,1],128,self.src,dst,self.pairs,
+                self.digits,self.counts,self.start,self.pole.0,x.0,self.step,self.first.0,base,self.size / (2 * self.pairs));
+        }
         self.src = dst;
         self.pairs /= 2;
         self.step *= 2;
@@ -207,7 +237,9 @@ impl RangeTree for Tree<'_> {
         self.pairs = 1 << depth;
         let nodes = self.pairs * 2;
         self.step = u32::from(nodes == self.size);
-        self.src = if nodes == self.size {
+        self.src = if nodes >= self.size / 4 {
+            // A null source with step=0 denotes parents or grandparents.
+            self.first = self.pole.mul(self.pole);
             0
         } else {
             self.levels + NODE * u64::from(nodes)
