@@ -58,52 +58,39 @@ impl Mul for K {
     }
 }
 
-// Accumulate the low and mixed products in separate lanes. 2^36 = 303
-// in Q. Even the longest inner product (<1024 rings x 8 coefficients)
-// fits without carrying or reducing inside the convolution.
+// Split just the left operand. Each coefficient receives at most
+// 8 * 128 products of 18 by 36 bits before a carry, which fits u64.
 #[derive(Default)]
 struct Dot {
     lo: [u64; 16],
-    cross: [u64; 16],
+    hi: [u64; 16],
+    count: usize,
 }
 impl Dot {
     #[inline]
     fn add(&mut self, a: &K, b: &K) {
-        use core::arch::wasm32::*;
-        // Each vector holds two consecutive coefficients. Products of
-        // 18-bit halves need only widening 32-bit multiplication.
-        unsafe {
-            let p = b.0.as_ptr();
-            for j in (0..8).step_by(4) {
-                let x = v128_load(p.add(j).cast());
-                let y = v128_load(p.add(j + 2).cast());
-                let low = v128_and(i32x4_shuffle::<0, 2, 4, 6>(x, y), u32x4_splat(0x3ffff));
-                let high = i32x4_shuffle::<0, 2, 4, 6>(u64x2_shr(x, 18), u64x2_shr(y, 18));
-                for (i, &v) in a.0.iter().enumerate() {
-                    let l = u32x4_splat(v as u32 & 0x3ffff);
-                    let h = u32x4_splat((v >> 18) as u32);
-                    let t = u32x4_splat((v >> 18) as u32 * 303);
-                    // i+j+3 <= 14, including unaligned stores.
-                    macro_rules! pair {
-                        ($op:ident,$off:expr) => {
-                            let p = self.lo.as_mut_ptr().add(i + j + $off).cast();
-                            let q = self.cross.as_mut_ptr().add(i + j + $off).cast();
-                            let u = u64x2_add($op(l, low), $op(t, high));
-                            let v = u64x2_add($op(h, low), $op(l, high));
-                            v128_store(p, u64x2_add(v128_load(p), u));
-                            v128_store(q, u64x2_add(v128_load(q), v));
-                        };
-                    }
-                    pair!(u64x2_extmul_low_u32x4, 0);
-                    pair!(u64x2_extmul_high_u32x4, 2);
-                }
+        if self.count == 128 {
+            for i in 0..15 {
+                self.lo[i] = Self::join(self.lo[i], self.hi[i]);
+            }
+            self.hi.fill(0);
+            self.count = 0;
+        }
+        self.count += 1;
+        for (i, &x) in a.0.iter().enumerate() {
+            let (l, h) = (x & 0x3ffff, x >> 18);
+            for (j, &y) in b.0.iter().enumerate() {
+                self.lo[i + j] += l * y;
+                self.hi[i + j] += h * y;
             }
         }
     }
+    #[inline(always)]
+    fn join(lo: u64, hi: u64) -> u64 {
+        reduce(reduce(lo) + (reduce(hi) << 18))
+    }
     fn value(self) -> K {
-        let coeff = |i: usize| {
-            reduce(self.lo[i] + ((self.cross[i] & 0x3ffff) << 18) + 303 * (self.cross[i] >> 18))
-        };
+        let coeff = |i: usize| Self::join(self.lo[i], self.hi[i]);
         K(from_fn(|j| red(coeff(j) + mul(OMEGA, coeff(j + 8)))))
     }
 }
@@ -240,9 +227,16 @@ impl Wire<'_> {
     }
 }
 
+struct Prepared {
+    layout: Layout,
+    rings: usize,
+    hops: [Hop; 5],
+    variance: u64,
+}
+
 #[derive(Default)]
 struct Keys {
-    layouts: BTreeMap<(usize, usize, usize), Layout>,
+    layouts: BTreeMap<(usize, usize, usize), Prepared>,
     matrices: BTreeMap<(usize, usize), crate::poly::Matrix>,
 }
 thread_local! {
@@ -357,11 +351,18 @@ fn layout(count: usize, len: usize, folded: usize) -> Check<(usize, [Hop; 5])> {
     ))
 }
 pub fn prepare(count: usize, len: usize, folded: usize) -> Check<()> {
-    let (rings, hops) = layout(count, len, folded)?;
     KEYS.with_borrow_mut(|k| {
-        k.layouts
-            .entry((count, len, folded))
-            .or_insert_with(|| Layout::new(count, len, folded));
+        let shape = (count, len, folded);
+        if k.layouts.contains_key(&shape) {
+            return Ok(());
+        }
+        let (rings, hops) = layout(count, len, folded)?;
+        let prepared = Prepared {
+            layout: Layout::new(count, len, folded),
+            rings,
+            hops,
+            variance: variance(rings, &hops)?,
+        };
         for i in 0..count {
             k.ensure_evaluated(i, STRIDE, 6)
         }
@@ -373,8 +374,9 @@ pub fn prepare(count: usize, len: usize, folded: usize) -> Check<()> {
                 k.ensure_evaluated(h.id + 2, h.ev, 6)
             }
         }
-    });
-    Ok(())
+        k.layouts.insert(shape, prepared);
+        Ok(())
+    })
 }
 // Inverse lift of the 61-bit equation. Each digit of a radix-85
 // preimage is checked in all five independent limb combinations.
@@ -534,19 +536,15 @@ impl Lift {
 
 use core::arch::wasm32::*;
 
-// Pairs of rows occupy alternating lanes. The three 12-bit pieces of
-// each row weight fit signed i16. Even 1024 rows times 84 times 4095
-// fit in a signed i32 accumulator.
-type PackedRow = [v128; 6];
+// Every 36-bit row weight splits into two 18-bit limbs. A chunk
+// of 192 rows has sums <= 192*84*(2^18-1), fitting unsigned i32.
+type PackedRow = [v128; 4];
 fn pack_rows(rows: &[K]) -> Vec<PackedRow> {
-    assert!(rows.len() <= 1024);
-    rows.chunks(2)
-        .map(|pair| {
+    rows.iter()
+        .map(|row| {
             from_fn(|i| {
-                let v: [i16; 8] = from_fn(|j| {
-                    let k = (i / 3) * 4 + j / 2;
-                    ((pair.get(j % 2).unwrap_or(&ZERO).0[k] >> ((i % 3) * 12)) & 4095) as i16
-                });
+                let v: [u32; 4] =
+                    from_fn(|j| ((row.0[4 * (i / 2) + j] >> (18 * (i % 2))) & 0x3ffff) as u32);
                 unsafe { std::mem::transmute(v) }
             })
         })
@@ -561,37 +559,32 @@ fn contract_limbs(
     c: usize,
     packed: &mut [[u32; LIMBS]],
 ) -> [K; LIMBS] {
-    // Split each pair once. Accumulate two limbs at a time to keep
-    // the twelve partial sums in registers during the row loop.
-    debug_assert_eq!(packed.len(), rows.len());
-    for (p, pair) in packed.iter_mut().zip(src.chunks(128)) {
-        let x = digits(pair[col].0[c]);
-        let y = digits(pair.get(col + 64).unwrap_or(&crate::field::ZERO).0[c]);
-        for j in 0..LIMBS {
-            p[j] = (x[j] | (y[j] << 16)) as u32;
-        }
+    for (p, row) in packed.iter_mut().zip(src.chunks_exact(64)) {
+        *p = digits(row[col].0[c]).map(|x| x as u32);
     }
     let mut out = [ZERO; LIMBS];
-    for j in (0..LIMBS).step_by(2) {
-        let mut a = [i32x4_splat(0); 6];
-        let mut b = a;
-        for (row, pair) in rows.iter().zip(packed.iter()) {
-            let x = u32x4_splat(pair[j]);
-            let y = u32x4_splat(pair[j + 1]);
-            for k in 0..6 {
-                a[k] = i32x4_add(a[k], i32x4_dot_i16x8(row[k], x));
-                b[k] = i32x4_add(b[k], i32x4_dot_i16x8(row[k], y));
+    for (block, values) in rows.chunks(192).zip(packed.chunks(192)) {
+        for j in (0..LIMBS).step_by(2) {
+            let mut a = [i32x4_splat(0); 4];
+            let mut b = a;
+            for (row, pair) in block.iter().zip(values) {
+                let x = u32x4_splat(pair[j]);
+                let y = u32x4_splat(pair[j + 1]);
+                for k in 0..4 {
+                    a[k] = i32x4_add(a[k], i32x4_mul(row[k], x));
+                    b[k] = i32x4_add(b[k], i32x4_mul(row[k], y));
+                }
+            }
+            for (u, dst) in [a, b].into_iter().zip(&mut out[j..]) {
+                let a: [[u32; 4]; 4] = unsafe { std::mem::transmute(u) };
+                for k in 0..8 {
+                    dst.0[k] +=
+                        u64::from(a[k / 4 * 2][k % 4]) + (u64::from(a[k / 4 * 2 + 1][k % 4]) << 18);
+                }
             }
         }
-        for (u, dst) in [a, b].into_iter().zip(&mut out[j..]) {
-            let a: [[u32; 4]; 6] = unsafe { std::mem::transmute(u) };
-            *dst = K(from_fn(|j| {
-                let v = |k: usize| a[j / 4 * 3 + k][j % 4] as u64;
-                reduce(v(0) + (v(1) << 12) + (v(2) << 24))
-            }));
-        }
     }
-    out
+    out.map(|x| K(x.0.map(reduce)))
 }
 
 #[inline(always)]
@@ -1038,13 +1031,17 @@ pub fn verify(
     folded: usize,
     buf: &[u8],
 ) -> Check<usize> {
-    let (rings, hops) = layout(count, len, folded)?;
     let mut tr = blake3::Hasher::new();
     tr.update(b"sparkprove/r36/cascade/v5\0").update(seed);
     let mut t = Wire { tr, buf };
     KEYS.with_borrow(|keys| {
+        let prepared = keys
+            .layouts
+            .get(&(count, len, folded))
+            .ok_or("unprepared cap")?;
+        let rings = prepared.rings;
         let mut prev: Option<(Hop, Vec<K>, Vec<K>, End, Vec<Slots>)> = None;
-        for h in hops {
+        for h in prepared.hops {
             let image = t.image(if h.dz == 0 { h.m * h.rank } else { 6 })?;
             let end = if let Some((p, cm, ev, end, a)) = prev.take() {
                 let end = p.equations(keys, &mut t, &cm, &ev, end, a, h)?;
@@ -1054,7 +1051,7 @@ pub fn verify(
                 let (f, lift) = bridge(&mut t, rings, count, img, target)?;
                 let mut e = h.reduce(&mut t, f, rings - PLANES)?;
                 profile("cap first sumcheck");
-                let layout = &keys.layouts[&(count, len, folded)];
+                let layout = &prepared.layout;
                 e.coeff = e.coeff + lift.matrices(keys, layout, h.h, &e);
                 profile("cap matrices");
                 e.coeff = e.coeff + lift.at(w, layout, h.h, &e);
@@ -1062,7 +1059,7 @@ pub fn verify(
                 e
             };
             if h.dz == 0 {
-                finish(keys, &mut t, h, end, &image, variance(rings, &hops)?)?;
+                finish(keys, &mut t, h, end, &image, prepared.variance)?;
                 return Ok(buf.len());
             }
             let ev = t.image(6)?;

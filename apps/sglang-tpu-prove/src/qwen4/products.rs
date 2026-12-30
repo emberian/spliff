@@ -1,4 +1,4 @@
-//! Private replay of the two matrix sumchecks described in adjoint.rs.
+//! Private replay of the three matrix sumchecks described in adjoint.rs.
 //! The table has 13 input bits, 8 expert bits and 10 group bits. Retain
 //! only actual matrix widths until the input coordinates have collapsed.
 //! Neither transcript nor unmasked scalar evaluations leave this process.
@@ -230,7 +230,7 @@ pub fn audit(src: &Path, key: &Path, trace: &Path, request: &Path) -> Result<()>
     let ids = parse_request(&q).ok_or("request")?;
     super::choices::check_trace(trace, &g.trace, &ids)?;
     let mut tr = Tape::new(None, &public, &q);
-    tr.seed("qwen4/text/private product reductions/v2");
+    tr.seed("qwen4/text/private product reductions/v3");
     tr.raw(&mut root)?;
     let groups = g.trace.projections.len();
     let first_count = (groups + 1) * EXPERTS;
@@ -238,9 +238,11 @@ pub fn audit(src: &Path, key: &Path, trace: &Path, request: &Path) -> Result<()>
     let mut data = vec![];
     let first = Masks::new(first_count * WIDTH, &mut secret, &mut data);
     let second = Masks::new((groups + 1) * ITEMS, &mut secret, &mut data);
+    let third = Masks::new((groups + 1) * ITEMS, &mut secret, &mut data);
+    let mask_len = data.len();
     Root::send(
         &mut tr,
-        "qwen4/text/private product masks/v2",
+        "qwen4/text/private product masks/v3",
         data.len(),
         data,
     )?;
@@ -333,14 +335,40 @@ pub fn audit(src: &Path, key: &Path, trace: &Path, request: &Path) -> Result<()>
     for x in end2.last {
         tr.send(x)?;
     }
-    // Re-read both public-coin reductions without the private tables.
+    // Split the projected selector into its row and column factors.
+    // check_trace already matched both indicators to each recorded ID.
+    let rt = eq(&end2.r[..9]);
+    let rg = eq(&end2.r[9..]);
+    let col = eq(&end.r[13..17]);
+    let row = eq(&end.r[17..21]);
+    let claim = end2.last[0] - rg[groups] * rt[0] * second.guards[0];
+    let mut factors = Vec::with_capacity(routed + 1);
+    for (i, input) in inputs.iter().enumerate().filter(|(_, m)| m.routed) {
+        let a = gr[i] * mix[i] * rg[i];
+        let entries = input
+            .ids
+            .iter()
+            .enumerate()
+            .map(|(j, &id)| {
+                let e = usize::from(id);
+                [a * tokens[j] * rt[j] * row[e / 16], col[e % 16]]
+            })
+            .collect();
+        factors.push((i, entries));
+    }
+    factors.push((groups, third.guard()));
+    let claim = tr.send(claim)?;
+    let end3 = sparse_sumcheck(&mut tr, claim, factors, ITEMS, groups + 1, &third)?;
+    for x in end3.last {
+        tr.send(x)?;
+    }
+    // Re-read the public-coin reductions without the private tables.
     let mut check = Tape::new(Some(tr.bytes), &public, &q);
-    check.seed("qwen4/text/private product reductions/v2");
+    check.seed("qwen4/text/private product reductions/v3");
     check.raw(&mut root)?;
-    let mask_len = 48 + 24 * (end.r.len() + end2.r.len());
     Root::send(
         &mut check,
-        "qwen4/text/private product masks/v2",
+        "qwen4/text/private product masks/v3",
         mask_len,
         vec![],
     )?;
@@ -363,10 +391,19 @@ pub fn audit(src: &Path, key: &Path, trace: &Path, request: &Path) -> Result<()>
     {
         return Err("selection transcript".into());
     }
+    let y = check.send(ZERO)?;
+    let c = sc::read(&mut check, y, (groups + 1) * ITEMS)?;
+    if c.value != end3.value
+        || c.r != end3.r
+        || check.send(ZERO)? != end3.last[0]
+        || check.send(ZERO)? != end3.last[1]
+    {
+        return Err("rank factor transcript".into());
+    }
     if check.offset() != check.bytes.len() {
         return Err("projection trailing bytes".into());
     }
-    println!("{{\"matrices\":{},\"projection_rounds\":{},\"selection_rounds\":{},\"projection_ms\":{projection_ms:.3},\"ms\":{:.3},\"endpoints_checked\":true,\"opened\":false}}",g.matrices,end.r.len(),end2.r.len(),millis(start));
+    println!("{{\"matrices\":{},\"projection_rounds\":{},\"selection_rounds\":{},\"factor_rounds\":{},\"projection_ms\":{projection_ms:.3},\"ms\":{:.3},\"endpoints_checked\":true,\"opened\":false}}",g.matrices,end.r.len(),end2.r.len(),end3.r.len(),millis(start));
     Ok(())
 }
 

@@ -96,7 +96,7 @@ def joint_reduction(binary, root):
 
 
 def arithmetic_reductions(binary, root):
-    """Replay two matrix and two choice sumchecks over the private files."""
+    """Replay three matrix and two choice sumchecks over the private files."""
     weights, key, trace = root / "weights", root / "key", root / "trace"
     req = root / "qwen4_35b_64tok.req"
     products = json.loads(subprocess.check_output(
@@ -104,8 +104,8 @@ def arithmetic_reductions(binary, root):
     choices = json.loads(subprocess.check_output(
         [binary, "qwen4-check-choice-reduction", key / "qwen4_35b.model", trace, req], text=True))
     if (products["matrices"] != 21125 or products["projection_rounds"] != 31
-            or products["selection_rounds"] != 19 or choices["router_rows"] != 2560
-            or choices["greedy_rows"] != 16 or choices["router_rounds"] != 25
+            or products["selection_rounds"] != 19 or products.get("factor_rounds") != 19 or choices["router_rows"] != 2560
+            or choices["greedy_rows"] != 16 or choices["router_rounds"] != 22
             or choices["score_rounds"] != 22 or not products["endpoints_checked"]
             or not choices["endpoints_checked"]):
         raise ValueError("incomplete private arithmetic reduction")
@@ -147,7 +147,7 @@ def run(binary, root, layout, packed=False, reductions=False):
         joint = joint_reduction(binary, root)
         trace = report["private_activation_commitment"]
         if (joint["weight_columns"] != offline["columns"] or joint["trace_columns"] != trace["columns"]
-                or trace["columns"] != 479 or trace["blocks"] != trace["columns"] * 256
+                or trace["columns"] != 471 or trace["blocks"] != trace["columns"] * 256
                 or not trace["gated_trace_matched"] or report["arithmetic_checks"]["matrices"] != 21125):
             raise ValueError("inconsistent reduction geometry")
         arithmetic = arithmetic_reductions(binary, root)

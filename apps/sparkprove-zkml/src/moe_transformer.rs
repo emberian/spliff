@@ -207,7 +207,7 @@ impl Model {
         cols
     }
 }
-type Selection = Vec<(usize, Vec<Wire>)>;
+type Routes = Vec<Selection>;
 struct Pass<'a> {
     model: &'a Model,
     cone: Cone,
@@ -219,13 +219,14 @@ struct Pass<'a> {
 impl Pass<'_> {
     // For routed matrix banks the public graph contains all possible experts.
     // The product uses x_e = s_e*x. Only the selected sub-batches execute.
-    fn mat(
-        &mut self,
-        x: &[Wire],
-        ids: Vec<usize>,
-        route: Option<(&[Selection], usize)>,
-    ) -> Vec<Wire> {
+    fn mat(&mut self, x: &[Wire], ids: Vec<usize>, route: Option<(&[Routes], usize)>) -> Vec<Wire> {
         let m = &self.model.mats[ids[0]];
+        if let Some((routes, slot)) = route {
+            let selection = &routes[0][slot];
+            if !selection.col.is_empty() {
+                return self.factored_mat(x, &ids, selection);
+            }
+        }
         let n = x.len() / m.width;
         let c = &mut self.cone;
         let mut a = vec![0; m.rows * n];
@@ -239,7 +240,7 @@ impl Pass<'_> {
                 let mut toks = Vec::new();
                 let mut data = Vec::new();
                 for (t, row) in x.chunks_exact(m.width).enumerate() {
-                    if route.is_none_or(|(r, j)| r[t][j].0 == e) {
+                    if route.is_none_or(|(r, j)| r[t][j].id == e) {
                         toks.push(t);
                         data.extend(row.iter().map(|a| a.x as i8));
                     }
@@ -258,10 +259,10 @@ impl Pass<'_> {
                     };
                     let app_routed = !cfg!(feature = "external_routed");
                     if c.record() && app_routed {
-                        c.begin_routed(r[0][j].1[e], m.width);
+                        c.begin_routed(r[0][j].row[e], m.width);
                     }
                     for (i, &u) in x.iter().enumerate() {
-                        let b = r[i / m.width][j].1[e];
+                        let b = r[i / m.width][j].row[e];
                         let v = c.int(u.x * b.x, 8);
                         if c.record() {
                             c.prod(b, u, 1);
@@ -293,6 +294,60 @@ impl Pass<'_> {
         }
         out
     }
+    // The template has a single token. Gate its input once per row,
+    // project all columns of the selected row, and gate the outputs by
+    // column. Each GEMM still uses its original public matrix indices.
+    fn factored_mat(&mut self, x: &[Wire], ids: &[usize], sel: &Selection) -> Vec<Wire> {
+        let c = &mut self.cone;
+        let m = &self.model.mats[ids[0]];
+        assert_eq!(x.len(), m.width);
+        let rows: Vec<Vec<Wire>> = sel
+            .row
+            .iter()
+            .map(|&b| {
+                x.iter()
+                    .map(|&u| {
+                        let v = c.int(b.x * u.x, 8);
+                        c.prod(b, u, 1);
+                        c.equation(&[(v, -1)], 0);
+                        v
+                    })
+                    .collect()
+            })
+            .collect();
+        let data: Vec<_> = x.iter().map(|u| u.x as i8).collect();
+        let mut columns = Vec::with_capacity(BANK_COLS);
+        for j in 0..BANK_COLS {
+            let matrices: Vec<_> = ids[j..].iter().step_by(BANK_COLS).copied().collect();
+            let mut values = vec![0; m.rows];
+            if c.mode != Mode::Verify {
+                if let Some(&id) = matrices.get(sel.id / BANK_COLS) {
+                    let w = &self.model.mats[id];
+                    gemm_into(&w.w, &w.fp, &data, m.width, &mut values);
+                }
+            }
+            let outputs: Vec<_> = values.into_iter().map(|v| c.int(v, 22)).collect();
+            if c.record() {
+                c.gemms.push(Gemm {
+                    inputs: rows[..matrices.len()].to_vec(),
+                    matrices,
+                    outputs: outputs.clone(),
+                });
+            }
+            columns.push(outputs);
+        }
+        (0..m.rows)
+            .map(|i| {
+                let result = c.int(columns[sel.id % BANK_COLS][i].x, 22);
+                for (&b, col) in sel.col.iter().zip(&columns) {
+                    c.prod(b, col[i], 1);
+                }
+                c.equation(&[(result, -1)], 0);
+                result
+            })
+            .collect()
+    }
+
     fn proj(&mut self, x: &[Wire]) -> Vec<Wire> {
         let m = self.idx;
         self.idx += 1;
@@ -300,7 +355,7 @@ impl Pass<'_> {
         let shift = if self.model.sh.d >= 256 { 7 } else { 5 };
         y.into_iter().map(|v| self.cone.rq(v, shift)).collect()
     }
-    fn ffn(&mut self, x: &[Wire], bank: usize, route: Option<(&[Selection], usize)>) -> Vec<Wire> {
+    fn ffn(&mut self, x: &[Wire], bank: usize, route: Option<(&[Routes], usize)>) -> Vec<Wire> {
         let count = if route.is_some() {
             self.model.sh.experts
         } else {
@@ -457,7 +512,7 @@ impl Pass<'_> {
         let last = self.cone.norm(&x[x.len() - d..]);
         assert_eq!(self.idx + 1, self.model.mats.len());
         let logits = self.mat(&last, vec![self.idx], None);
-        self.cone.winner(&logits, claimed)
+        self.cone.winner(&logits, claimed, 22)
     }
 }
 pub fn run(
@@ -617,4 +672,24 @@ fn attention_products_have_disjoint_aligned_rows() {
             }
         }
     }
+}
+
+#[test]
+fn factored_routing_roundtrip() {
+    use crate::{
+        protocol::{prove, request, verify, Offline},
+        transcript::ProverOptions,
+    };
+    // Include a partial last row, with no corresponding padded matrices.
+    let sh = Shape {
+        experts: 67,
+        k: 8,
+        ..Shape::SMALL
+    };
+    let model = Model::new(sh, Some([79; 32]));
+    let prompt = [1, 4, 2];
+    let off = Offline::new(&model, false);
+    let (out, proof) = prove(&model, &off, &prompt, 2, ProverOptions::default()).unwrap();
+    assert_eq!(out, run(&model, &prompt, 2, Mode::Native, None).0);
+    verify(&off.bytes(&model), &request(&prompt, &out), proof).unwrap();
 }

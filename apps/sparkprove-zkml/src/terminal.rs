@@ -172,7 +172,14 @@ pub fn open(tr: &mut Tape, carry: Carry) -> Check<()> {
         eprintln!("bridge_roots={count} final_digits={n} folded_coeffs={folded}");
     }
     assert_eq!(state.weights.len(), count * C);
-    assert_eq!(form.t.len(), n);
+    assert_eq!(
+        form.t.len(),
+        if cfg!(target_arch = "wasm32") {
+            n - folded
+        } else {
+            n
+        }
+    );
     if tr.is_proving() {
         assert_eq!(
             state.digits.len(),
@@ -184,12 +191,17 @@ pub fn open(tr: &mut Tape, carry: Carry) -> Check<()> {
     }
     // The two weights for z are (w, 65536*w). Its five base-85
     // digits use the first weight and reconstruct exactly the same term.
-    let (roots, z) = form.t.split_at(prefix);
-    state.weights.extend_from_slice(roots);
-    state.weights.extend(z.chunks_exact(2).map(|x| {
-        debug_assert_eq!(x[1], x[0].scale(crate::outer::RADIX));
-        x[0]
-    }));
+    #[cfg(target_arch = "wasm32")]
+    state.weights.extend_from_slice(&form.t);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let (roots, z) = form.t.split_at(prefix);
+        state.weights.extend_from_slice(roots);
+        state.weights.extend(z.chunks_exact(2).map(|x| {
+            debug_assert_eq!(x[1], x[0].scale(crate::outer::RADIX));
+            x[0]
+        }));
+    }
     let target = form.v - state.known;
     let start = tr.offset();
     if tr.is_proving() {

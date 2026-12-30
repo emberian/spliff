@@ -27,54 +27,8 @@ fn dot(c: &mut Cone, a: Row, b: Row) -> Wire {
 }
 
 fn route(c: &mut Cone, scores: &[Wire; E]) -> [Wire; E] {
-    // Distinct integer keys make the lower expert ID win each tie.
-    let key = |i: usize| scores[i].x * E as i32 - i as i32;
-    let mut order: [usize; E] = std::array::from_fn(|i| i);
-    order.sort_unstable_by_key(|&i| -key(i));
-    let mut ranks = vec![];
-    let mut prev: Option<Wire> = None;
-    for &id in &order[..K] {
-        let rank: [Wire; E] = std::array::from_fn(|i| c.alloc(i32::from(i == id), 1, 0));
-        for b in rank {
-            c.lin(b, 1);
-        }
-        c.end(-1);
-        let best = c.int(key(id), 22);
-        for (i, b) in rank.into_iter().enumerate() {
-            c.prod(b, scores[i], E as i32);
-            c.lin(b, -(i as i32));
-        }
-        c.equation(&[(best, -1)], 0);
-        if let Some(before) = prev {
-            let gap = c.alloc(before.x - best.x - 1, 22, 0);
-            c.equation(&[(before, 1), (best, -1), (gap, -1)], -1);
-        }
-        prev = Some(best);
-        ranks.push(rank);
-    }
-    let cut = prev.unwrap();
-    std::array::from_fn(|i| {
-        let hit = order[..K].contains(&i);
-        let b = c.alloc(i32::from(hit), 1, 0);
-        for rank in &ranks {
-            c.lin(rank[i], 1);
-        }
-        c.equation(&[(b, -1)], 0);
-        // (1-b) * (cut - key[i] - 1) = margin
-        let margin = c.alloc(if hit { 0 } else { cut.x - key(i) - 1 }, 22, 0);
-        c.prod(b, cut, -1);
-        c.prod(b, scores[i], E as i32);
-        c.equation(
-            &[
-                (cut, 1),
-                (scores[i], -(E as i32)),
-                (b, 1 - i as i32),
-                (margin, -1),
-            ],
-            i as i32 - 1,
-        );
-        b
-    })
+    let (_, mask) = c.top_mask(scores, K, 17);
+    mask.try_into().unwrap()
 }
 
 impl Circuit {
@@ -202,7 +156,7 @@ impl Circuit {
                 return Err("wrong greedy output");
             }
             winners.push((c.linear.len(), c.gates.len(), scores));
-            c.winner(&scores, Some(winner));
+            c.winner(&scores, Some(winner), 17);
         }
         Ok(Self {
             cone: c,
@@ -220,11 +174,32 @@ impl Circuit {
             self.cone.linear[at].0 = self.embeddings[ids[i / 2] as usize][i % 2].i;
         }
         for (&winner, &(linear, gate, scores)) in ids[48..].iter().zip(&self.winners) {
-            for j in 0..V {
-                self.cone.linear[linear + 3 * j].0 = scores[winner as usize].i;
-                self.cone.gates[gate + j].constant = -i32::from(j < winner as usize);
+            let w = winner as usize;
+            for slot in 0..V - 1 {
+                let other = slot + usize::from(slot >= w);
+                self.cone.linear[linear + 3 * slot].0 = scores[w].i;
+                self.cone.linear[linear + 3 * slot + 1].0 = scores[other].i;
+                self.cone.gates[gate + slot].constant = -i32::from(other < w);
             }
         }
         Ok(())
     }
+}
+
+#[test]
+fn rebinding_moves_both_logits_and_preserves_slack_slots() {
+    let mut c = Circuit::build(&[0; 64], None).unwrap();
+    for start in [1, 15, 0] {
+        let ids = std::array::from_fn(|j| ((start + j) % V) as u32);
+        c.bind(&ids).unwrap();
+        let direct = Circuit::build(&ids, None).unwrap();
+        assert_eq!(c.cone.linear, direct.cone.linear);
+        for (a, b) in c.cone.gates.iter().zip(direct.cone.gates) {
+            assert_eq!(a.constant, b.constant);
+        }
+    }
+    assert_eq!(
+        (c.cone.gates.len(), c.cone.products.len(), c.cone.bits),
+        (9969, 18944, 201592)
+    );
 }

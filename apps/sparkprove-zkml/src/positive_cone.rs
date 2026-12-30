@@ -47,6 +47,13 @@ pub struct Gemm {
     pub inputs: Vec<Vec<Wire>>,
     pub outputs: Vec<Wire>,
 }
+pub const BANK_COLS: usize = 16;
+pub struct Selection {
+    pub id: usize,
+    // A flat selector uses one entry per expert and an empty column.
+    pub row: Vec<Wire>,
+    pub col: Vec<Wire>,
+}
 pub struct RouteBank {
     pub start: usize,
     pub first: usize,
@@ -469,73 +476,140 @@ impl Cone {
             })
             .collect()
     }
-    // Each round chooses the best remaining expert. Scores include an
-    // integer tie-break by id. Earlier choices are explicitly excluded.
-    pub fn top(&mut self, s: &[Wire], k: usize) -> Vec<(usize, Vec<Wire>)> {
+    // A set of k distinct winners. Multiplying the margin by the bit
+    // instead of the score and cutoff separately saves one product:
+    // key - cut = b * (2 * margin + 1) - margin - 1.
+    pub fn top_mask(&mut self, s: &[Wire], k: usize, score_bits: u8) -> (Vec<usize>, Vec<Wire>) {
         let n = s.len() as i32;
-        let mut taken = vec![false; s.len()];
-        let mut out: Vec<(usize, Vec<Wire>)> = vec![];
-        for _ in 0..k {
-            let win = (0..s.len())
-                .filter(|&i| !taken[i])
-                .max_by_key(|&i| (s[i].x, -(i as i32)))
-                .unwrap();
-            taken[win] = true;
-            let sel: Vec<_> = (0..s.len())
-                .map(|i| self.alloc((i == win) as i32, 1, 0))
+        let mut ids: Vec<_> = (0..s.len()).collect();
+        ids.select_nth_unstable_by_key(k - 1, |&i| (-s[i].x, i));
+        ids.truncate(k);
+        if !self.active() {
+            return (ids, vec![]);
+        }
+        // Dot products have magnitude <= 512 * 128 * 8. Even with
+        // 1024 experts their key differences fit 31 unsigned bits.
+        let bits = (score_bits + s.len().next_power_of_two().ilog2() as u8).min(31);
+        let key = |i: usize| s[i].x * n - i as i32;
+        let cut = self.int(key(ids[k - 1]), bits);
+        let mask: Vec<_> = (0..s.len())
+            .map(|i| self.alloc(i32::from(key(i) >= cut.x), 1, 0))
+            .collect();
+        for &b in &mask {
+            self.lin(b, 1);
+        }
+        self.end(-(k as i32));
+        for (i, &b) in mask.iter().enumerate() {
+            let d = key(i) - cut.x;
+            let m = self.alloc(if d >= 0 { d } else { -1 - d }, bits, 0);
+            self.prod(b, m, 2);
+            self.equation(&[(b, 1), (m, -1), (s[i], -n), (cut, 1)], i as i32 - 1);
+        }
+        (ids, mask)
+    }
+
+    fn indicator(&mut self, n: usize, index: usize) -> Vec<Wire> {
+        let select: Vec<_> = (0..n)
+            .map(|i| self.alloc(i32::from(i == index), 1, 0))
+            .collect();
+        for &b in &select {
+            self.lin(b, 1);
+        }
+        self.end(-1);
+        select
+    }
+
+    // Each slot runs the same FFN and their outputs are added, so any
+    // permutation of the selected set gives the same integer result.
+    pub fn top(&mut self, s: &[Wire], k: usize) -> Vec<Selection> {
+        let (mut ids, mask) = self.top_mask(s, k, 22);
+        ids.sort_unstable_by_key(|&i| (-s[i].x, i));
+        if !self.active() {
+            return ids
+                .into_iter()
+                .map(|id| Selection {
+                    id,
+                    row: vec![],
+                    col: vec![],
+                })
                 .collect();
-            if self.active() {
-                if self.record() {
-                    self.selections.push(sel[0].i);
+        }
+        if self.record() {
+            self.selections.push(mask[0].i);
+        }
+        if k == 1 {
+            return vec![Selection {
+                id: ids[0],
+                row: mask,
+                col: vec![],
+            }];
+        }
+        if s.len() < 64 {
+            // Small banks use fewer bits with flat, signed-byte inputs.
+            let out: Vec<_> = ids
+                .into_iter()
+                .map(|id| Selection {
+                    id,
+                    row: self.indicator(s.len(), id),
+                    col: vec![],
+                })
+                .collect();
+            for (i, b) in mask.into_iter().enumerate() {
+                for sel in &out {
+                    self.lin(sel.row[i], 1);
                 }
-                for &a in &sel {
-                    self.lin(a, 1)
-                }
-                self.end(-1);
-                let best = self.int(s[win].x * n - win as i32, 28);
-                for (j, (&a, &x)) in sel.iter().zip(s).enumerate() {
-                    self.prod(a, x, n);
-                    self.lin(a, -(j as i32));
-                }
-                self.equation(&[(best, -1)], 0);
-                for (j, &x) in s.iter().enumerate() {
-                    let skip = out.iter().any(|(i, _)| *i == j);
-                    let d = self.alloc(
-                        best.x - n * x.x + j as i32 + if skip { 1 << 28 } else { 0 },
-                        30,
-                        0,
-                    );
-                    for (_, old) in &out {
-                        self.prod(old[j], sel[j], 1);
-                        self.end(0);
-                    }
-                    for (_, old) in &out {
-                        self.lin(old[j], 1 << 28);
-                    }
-                    self.equation(&[(best, 1), (x, -n), (d, -1)], j as i32);
-                }
+                self.equation(&[(b, -1)], 0);
             }
-            out.push((win, sel));
+            return out;
+        }
+
+        let rows = s.len().div_ceil(BANK_COLS);
+        let mut out = Vec::with_capacity(k);
+        let mut packed = Vec::with_capacity(k);
+        for id in ids {
+            let row = self.indicator(rows, id / BANK_COLS);
+            let col = self.indicator(BANK_COLS, id % BANK_COLS);
+            let value = self.alloc(1 << (id % BANK_COLS), BANK_COLS as u8, 0);
+            for (j, &b) in col.iter().enumerate() {
+                self.lin(b, 1 << j);
+            }
+            self.equation(&[(value, -1)], 0);
+            packed.push(value);
+            out.push(Selection { id, row, col });
+        }
+        // Each slot adds a single power of two to exactly one row.
+        // A carry strictly reduces total popcount, but the mask has k
+        // ones. Thus the packed equality rules out duplicate and padded IDs.
+        for (r, chunk) in mask.chunks(BANK_COLS).enumerate() {
+            for (sel, &value) in out.iter().zip(&packed) {
+                self.prod(sel.row[r], value, 1);
+            }
+            for (j, &b) in chunk.iter().enumerate() {
+                self.lin(b, -(1 << j));
+            }
+            self.end(0);
         }
         out
     }
-    pub fn winner(&mut self, s: &[Wire], claimed: Option<usize>) -> usize {
+    pub fn winner(&mut self, s: &[Wire], claimed: Option<usize>, score_bits: u8) -> usize {
         let i =
             claimed.unwrap_or_else(|| (0..s.len()).max_by_key(|&j| (s[j].x, -(j as i32))).unwrap());
-        if self.active() && !self.tokens.is_empty() {
+        if self.active() {
             if self.record() {
                 self.slack = self.cells.len();
             }
             for (j, &x) in s.iter().enumerate() {
-                // Only the suffix requested by the client has output equations.
-                // The verifier need not know the argmax of earlier positions.
-                self.alloc(s[i].x - x.x - (j < i) as i32, 24, 0);
-            }
-        } else if self.active() {
-            for (j, &x) in s.iter().enumerate() {
-                let delta = (j < i) as i32;
-                let d = self.alloc(s[i].x - x.x - delta, 24, 0);
-                self.equation(&[(s[i], 1), (x, -1), (d, -1)], -delta);
+                if j == i {
+                    continue;
+                }
+                // An earlier ID must lose strictly. The two-layer fixture
+                // has signed 17-bit logits, the transformer has 22-bit logits.
+                let delta = i32::from(j < i);
+                let direct = self.tokens.is_empty();
+                let d = self.alloc(s[i].x - x.x - delta, score_bits, 0);
+                if direct {
+                    self.equation(&[(s[i], 1), (x, -1), (d, -1)], -delta);
+                }
             }
         }
         i
@@ -558,9 +632,9 @@ fn rounding_saturation_and_ties() {
         assert_eq!(c.rq(w, 2).x, y);
     }
     let tied: Vec<_> = [5, 5, 5, -20].into_iter().map(|v| c.int(v, 22)).collect();
-    assert_eq!(c.winner(&tied, None), 0);
+    assert_eq!(c.winner(&tied, None, 22), 0);
     let routing = c.top(&tied, 2);
-    assert_eq!((routing[0].0, routing[1].0), (0, 1));
+    assert_eq!((routing[0].id, routing[1].id), (0, 1));
 }
 
 // Re-derive both lookup tables with exact integer bounds on e^(n/16), so no
@@ -614,4 +688,22 @@ fn lookup_tables_are_exact() {
         (SILU_TABLE[0], SILU_TABLE[128], SILU_TABLE[255]),
         (0, 0, 127)
     );
+}
+
+#[test]
+fn cutoff_and_factored_bank_counts() {
+    let mut c = Cone::new(Mode::Prove);
+    let scores: Vec<_> = (0..256)
+        .map(|i| c.int(if i == 255 { 1 } else { 0 }, 22))
+        .collect();
+    let before = c.bits;
+    let selection = c.top(&scores, 8);
+    assert_eq!(
+        selection.iter().map(|s| s.id).collect::<Vec<_>>(),
+        [255, 0, 1, 2, 3, 4, 5, 6]
+    );
+    assert_eq!(c.bits - before, 30 + 256 * 31 + 8 * 48);
+    assert_eq!(c.gates.len(), 257 + 8 * 3 + 16);
+    assert_eq!(c.products.len(), 256 + 16 * 8);
+    assert_eq!(c.cells.iter().filter(|x| x.bits == 1).count(), 256 + 8 * 32);
 }

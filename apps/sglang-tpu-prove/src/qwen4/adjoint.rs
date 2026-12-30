@@ -5,7 +5,8 @@
 //! (g,e,i), multiplying sum_o O[o] W[g,e,o,i] by
 //! G[g] sum_t T[t] S[g,t,e] X[g,t,i]. Dense S is one at e=0. For routed
 //! inputs a second sum over (g,t) multiplies the projected one-hot rank
-//! by the projected input. This leaves five linear forms on committed bits.
+//! by the projected input. A third product splits that rank into its
+//! row and column, leaving two linear forms on the 16-bit factors.
 //! This component evaluates those forms. It does not check a transcript.
 use crate::{
     descriptor::{Geometry, COLUMN_BYTES, ROUTER_BYTES},
@@ -20,6 +21,7 @@ pub struct Points {
     pub product: [F; 31],
     // Token/rank and group of the second product endpoint.
     pub selection: [F; 19],
+    pub factors: [F; 19],
 }
 
 #[derive(Debug, PartialEq)]
@@ -27,7 +29,8 @@ pub struct ProjectionForms {
     pub weights: F,
     pub dense_inputs: F,
     pub dense_bias: F,
-    pub ranks: F,
+    pub rank_row: F,
+    pub rank_col: F,
     pub routed_inputs: F,
     pub routed_bias: F,
     pub products: F,
@@ -106,15 +109,15 @@ fn rows(p: &[F], start: u64, bits: usize, inner: &[F], outer: &[F], count: u32) 
     total
 }
 
-fn selector_weights(p: &[F], expert: &[F]) -> [[F; 2]; 32] {
-    let a = eq(&p[..8]);
-    let b = eq(expert);
-    // Every router rank starts at a byte boundary.
+// One 16-bit indicator starts on either byte of a halfword.
+fn selector_weights(p: &[F], digit: &[F]) -> [[F; 2]; 2] {
+    let a = eq(&p[..4]);
+    let b = eq(digit);
     std::array::from_fn(|byte| {
         let mut v = [ZERO; 2];
-        for i in 0..256 {
+        for i in 0..16 {
             let j = 8 * byte + i;
-            v[j / 256] += a[j % 256] * b[i];
+            v[j / 16] += a[j % 16] * b[i];
         }
         v
     })
@@ -128,7 +131,8 @@ impl Points {
             weights: ZERO,
             dense_inputs: ZERO,
             dense_bias: ZERO,
-            ranks: ZERO,
+            rank_row: ZERO,
+            rank_col: ZERO,
             routed_inputs: ZERO,
             routed_bias: ZERO,
             products: ZERO,
@@ -137,8 +141,14 @@ impl Points {
         let groups = eq(&self.product[21..]);
         let routed = eq(&self.selection[9..]);
         let expert = &self.product[13..21];
-        let selector = selector_weights(p, expert);
+        let factors = eq(&self.factors[..9]);
+        let factor_groups = eq(&self.factors[9..]);
+        let rows_sel = selector_weights(p, &expert[4..]);
+        let cols_sel = selector_weights(p, &expert[..4]);
+        // Halfword addresses are 34 bits. Split before narrowing on Wasm.
+        let mid = eq(&p[4..8]);
         let upper = crate::freivalds_zk::Eq::new(&p[8..]);
+        let half = |k: u64| mid[(k & 15) as usize] * upper.at((k >> 4) as usize);
         let t = eq(&self.item);
         let rt = eq(&self.selection[..9]);
         let mut router = 0;
@@ -162,14 +172,17 @@ impl Points {
                 out.routed_inputs +=
                     routed[i] * input_scale * span(p, x, 8, false, &[width, &self.selection[..9]]);
                 out.routed_bias -= (routed[i] * input_scale).scale(128);
-                let start = choices + 8 * g.trace.routers[router / 2].choices + 56 * 256;
+                let start = choices + 8 * g.trace.routers[router / 2].choices;
                 let a = groups[i] * mix[i] * routed[i];
                 for j in 0..512 {
-                    let addr =
-                        start + (j / 8) as u64 * 8 * ROUTER_BYTES + (j % 8) as u64 * (256 + 40);
-                    let [u, v] = selector[(addr as usize % 256) / 8];
-                    let k = (addr >> 8) as usize;
-                    out.ranks += a * t[j] * rt[j] * (u * upper.at(k) + v * upper.at(k + 1));
+                    let addr = start + (j / 8) as u64 * 8 * ROUTER_BYTES + (j % 8) as u64 * 32;
+                    let shift = (addr as usize % 16) / 8;
+                    let k = addr >> 4;
+                    let [u, v] = rows_sel[shift];
+                    let [x, y] = cols_sel[shift];
+                    let scale = factors[j] * factor_groups[i];
+                    out.rank_row += scale * a * t[j] * rt[j] * (u * half(k) + v * half(k + 1));
+                    out.rank_col += scale * (x * half(k + 1) + y * half(k + 2));
                 }
                 router += 1;
             }
@@ -283,6 +296,7 @@ mod tests {
             group: point(&mut rng),
             product: point(&mut rng),
             selection: point(&mut rng),
+            factors: point(&mut rng),
         };
         let online = g.weight_columns() * COLUMN_BYTES * 8;
         let eval = |addr: u64| {
@@ -317,6 +331,32 @@ mod tests {
                 * at(&points.product[..13], col))
             .scale(128)
         );
+        let addr = online + 8 * (g.projection_bytes + 2559 * ROUTER_BYTES) + 6 * 32;
+        let scale = at(&points.factors[..9], j) * at(&points.factors[9..], i as u64);
+        let left = scale
+            * at(&points.product[21..], i as u64)
+            * at(&points.group, i as u64)
+            * at(&points.selection[9..], i as u64)
+            * at(&points.item, j)
+            * at(&points.selection[..9], j);
+        // Both routed projections use the same rank coordinates.
+        let other = i as u64 - 1;
+        let left2 = at(&points.factors[..9], j)
+            * at(&points.factors[9..], other)
+            * at(&points.product[21..], other)
+            * at(&points.group, other)
+            * at(&points.selection[9..], other)
+            * at(&points.item, j)
+            * at(&points.selection[..9], j);
+        assert_eq!(
+            eval(addr + 13).rank_row,
+            (left + left2) * at(&points.product[17..21], 13)
+        );
+        let right = scale + at(&points.factors[..9], j) * at(&points.factors[9..], other);
+        assert_eq!(
+            eval(addr + 16 + 5).rank_col,
+            right * at(&points.product[13..17], 5)
+        );
         let h = g.trace.projections.last().unwrap();
         let at_last = online + 8 * h.products + 32 * (64 * 248320 - 1) + 31;
         let b = at(&points.group, g.trace.projections.len() as u64 - 1)
@@ -346,6 +386,7 @@ pub fn component_digest(
         group: point(&mut r),
         product: point(&mut r),
         selection: point(&mut r),
+        factors: point(&mut r),
     }
     .contract(g, &p);
     let q = ChoicePoint {
@@ -356,7 +397,6 @@ pub fn component_digest(
         expert: point(&mut r),
         rank: point(&mut r),
         token: point(&mut r),
-        competitor: point(&mut r),
         score: point(&mut r),
         score_endpoint: point(&mut r),
         mix: point(&mut r),
@@ -377,7 +417,8 @@ pub fn component_digest(
         projections.weights,
         projections.dense_inputs,
         projections.dense_bias,
-        projections.ranks,
+        projections.rank_row,
+        projections.rank_col,
         projections.routed_inputs,
         projections.routed_bias,
         projections.products,

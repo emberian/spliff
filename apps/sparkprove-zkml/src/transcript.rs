@@ -2,6 +2,8 @@
 use crate::field::*;
 pub type Check<T> = Result<T, &'static str>;
 pub struct Coins {
+    #[cfg(target_arch = "wasm32")]
+    seed: [u8; 32],
     x: blake3::OutputReader,
     buf: [u8; 4096],
     p: usize,
@@ -10,6 +12,8 @@ pub struct Coins {
 impl Coins {
     pub fn new(seed: &[u8; 32]) -> Self {
         Self {
+            #[cfg(target_arch = "wasm32")]
+            seed: *seed,
             x: blake3::Hasher::new_keyed(seed).finalize_xof(),
             buf: [0; 4096],
             p: 0,
@@ -27,6 +31,15 @@ impl Coins {
             // Most per-round readers consume just one cubic challenge.
             // Continue the same XOF in large chunks for longer streams.
             self.end = if self.end == 0 { 64 } else { self.buf.len() };
+            #[cfg(target_arch = "wasm32")]
+            if self.end == self.buf.len() {
+                let start = self.x.position();
+                crate::xof::blocks(&self.seed, start / 64, &mut self.buf);
+                self.x.set_position(start + self.end as u64);
+            } else {
+                self.x.fill(&mut self.buf[..self.end]);
+            }
+            #[cfg(not(target_arch = "wasm32"))]
             self.x.fill(&mut self.buf[..self.end]);
             self.p = 0;
         }

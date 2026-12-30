@@ -449,6 +449,10 @@ impl Carry {
     // Only call after committing raw, especially the folded coefficients z.
     pub fn equations(&self, tr: &mut Tape, n: usize) -> Form {
         let mut rng = tr.coins("committed fold equations");
+        // The final Wasm bridge consumes each (lo, hi) pair as a
+        // single coefficient. Omit the redundant radix-scaled weight.
+        #[cfg(target_arch = "wasm32")]
+        let n = n - self.key.n;
         let mut f = Form::empty(n);
         let mut fresh = vec![];
         for (root, &off) in self.roots.iter().zip(&self.offsets) {
@@ -528,17 +532,30 @@ impl Carry {
                 }
             });
         let z = self.len - 2 * self.key.n;
-        let adj = self.key.adjoint(&w);
-        f.t[z..z + 2 * self.key.n]
-            .par_chunks_mut(2 * D)
-            .zip(adj.par_chunks(D))
-            .enumerate()
-            .for_each(|(j, (dst, src))| {
-                for (i, (&v, t)) in src.iter().zip(dst.chunks_exact_mut(2)).enumerate() {
-                    let x = if j < er.len() { v + er[j] * y[i] } else { v };
-                    weight(t, x);
+        #[cfg(target_arch = "wasm32")]
+        {
+            let dst = &mut f.t[z..];
+            crate::simd::adjoint(&self.key.a, &w, dst);
+            for (row, scale) in dst.chunks_exact_mut(D).zip(er) {
+                for (v, &u) in row.iter_mut().zip(&y) {
+                    *v += scale * u;
                 }
-            });
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let adj = self.key.adjoint(&w);
+            f.t[z..z + 2 * self.key.n]
+                .par_chunks_mut(2 * D)
+                .zip(adj.par_chunks(D))
+                .enumerate()
+                .for_each(|(j, (dst, src))| {
+                    for (i, (&v, t)) in src.iter().zip(dst.chunks_exact_mut(2)).enumerate() {
+                        let x = if j < er.len() { v + er[j] * y[i] } else { v };
+                        weight(t, x);
+                    }
+                });
+        }
         f
     }
     // Evaluate the adjoint at the next linear sumcheck point. Groups

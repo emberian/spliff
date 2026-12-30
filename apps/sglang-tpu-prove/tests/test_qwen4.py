@@ -132,9 +132,16 @@ class PrivateTrace(unittest.TestCase):
                 self.assertEqual(run.joint_reduction("binary", root), current)
         if "private_arithmetic_reductions" in report:
             reductions = report["private_arithmetic_reductions"]
-            raw = [json.dumps(reductions[k]) for k in ["products", "choices"]]
-            with patch("subprocess.check_output", side_effect=raw):
-                self.assertEqual(run.arithmetic_reductions("binary", root), reductions)
+            # The saved run used full rank vectors and a larger product table.
+            def replay():
+                raw = [json.dumps(reductions[k]) for k in ["products", "choices"]]
+                with patch("subprocess.check_output", side_effect=raw):
+                    return run.arithmetic_reductions("binary", root)
+            with self.assertRaises(ValueError):
+                replay()
+            reductions["products"]["factor_rounds"] = 19
+            reductions["choices"]["router_rounds"] = 22
+            self.assertEqual(replay(), reductions)
         result = trial["joint_reduction"]
         self.assertEqual(result["folded_data_rings"], 65536)
         # Historical results used whole-column folds. Require the new

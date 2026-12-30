@@ -362,12 +362,12 @@ mod tests {
         assert_eq!(v.image.len(), 1792);
         assert_eq!(v.geometry.weight_bytes, 29_950_207_672);
         assert_eq!(v.geometry.projection_bytes, 963_301_753);
-        assert_eq!(v.geometry.choice_bytes, 40_578_496);
+        assert_eq!(v.geometry.choice_bytes, 22_632_896);
         assert_eq!(v.geometry.matrices, 21_125);
         assert_eq!(v.geometry.weight_columns(), 14_282);
-        assert_eq!(v.geometry.trace_columns(), 479);
+        assert_eq!(v.geometry.trace_columns(), 471);
         assert_eq!(v.geometry.weight_blocks(), 3_656_192);
-        assert_eq!(v.geometry.trace_blocks(), 122_624);
+        assert_eq!(v.geometry.trace_blocks(), 120_576);
         assert!(small_image(m).is_none());
         let mut short = descriptor::small_header();
         short.extend_from_slice(&m[68..]);
@@ -378,7 +378,7 @@ mod tests {
         assert!(prepare_verifier(&shared).unwrap().shared);
         shared[8] = 2;
         assert!(prepare_verifier(&shared).is_none());
-        assert_eq!(v.geometry.padded_bits(), 14_761 * (1_u64 << 24));
+        assert_eq!(v.geometry.padded_bits(), 14_753 * (1_u64 << 24));
         assert!(parse_request(q).is_some());
         let mut bad = *m;
         bad[68..76].copy_from_slice(&P.to_le_bytes());

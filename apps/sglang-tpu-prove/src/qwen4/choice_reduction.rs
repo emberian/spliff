@@ -7,7 +7,7 @@ use crate::{
     metal::Table,
     millis,
     outer::Root,
-    q4_choice_template::{template, VOCAB},
+    q4_choice_template::{template, GATE_BITS, PRODUCT_BITS, VOCAB},
     sumcheck::{self as sc, Pair, Rounds},
     transcript::{Coins, Tape},
     Result,
@@ -21,7 +21,7 @@ use std::{
 };
 
 const ROWS: usize = 40 * 64;
-const STRIDE: usize = 8192;
+const STRIDE: usize = 1 << PRODUCT_BITS;
 const SCORES: usize = 1 << 18;
 
 fn point(rng: &mut Coins, n: usize) -> Vec<F> {
@@ -69,23 +69,20 @@ fn router_table(data: &[u8], row: &[F], gate: &[F]) -> (Table, F) {
     (table, claim)
 }
 
-fn key(buf: &[u8]) -> i64 {
-    let half = |i| i64::from(u16::from_le_bytes([buf[i], buf[i + 1]]));
-    (half(0) << 16) + half(2)
-}
-
+// With canonical raw score (s,m), its key is 2^31 - s + m - 2sm.
+// Weight each competitor by its ID and the public winner by minus
+// their sum. The constant cancels and only the sm terms need sumcheck.
 fn greedy_row(
     buf: &[u8],
     raw: &[u8],
     winner: usize,
-    competitor: &[F],
     score: &[F],
     token: F,
     dst: &mut [Pair],
 ) -> Result<F> {
-    let best = key(buf);
+    let n = raw.len() / 4;
+    let mass = score[..n].iter().copied().fold(ZERO, |a, b| a + b);
     let mut linear = ZERO;
-    let mut compare = ZERO;
     for (i, b) in raw.chunks_exact(4).enumerate() {
         let word = u32::from_le_bytes(b.try_into().unwrap());
         if !f32::from_bits(word).is_finite() || word == (1 << 31) {
@@ -93,23 +90,18 @@ fn greedy_row(
         }
         let s = i64::from(word >> 31);
         let mag = i64::from(word & 0x7fff_ffff);
-        let stored = if i == winner {
-            best
+        let mut a = score[i];
+        if i == winner {
+            a -= mass;
         } else {
             let j = i - usize::from(i > winner);
-            let other = key(&buf[4 + 8 * j..]);
-            let slack = key(&buf[8 + 8 * j..]);
-            compare += competitor[j].times(best - other - slack - i64::from(i < winner));
-            other
-        };
-        let w = token * score[i];
-        linear += w.times((1i64 << 31) - s + mag - stored);
-        dst[i] = [w.times(s), ONE.times(mag)];
+            let slack = u32::from_le_bytes(buf[4 * j..4 * j + 4].try_into().unwrap());
+            linear += a.times(i64::from(slack) + i64::from(i < winner));
+        }
+        linear += a.times(mag - s);
+        dst[i] = [(token * a).times(s), ONE.times(mag)];
     }
-    if compare != ZERO {
-        return Err("greedy comparison".into());
-    }
-    Ok(linear.scale(P.div_ceil(2)))
+    Ok((token * linear).scale(P.div_ceil(2)))
 }
 
 fn prove(tr: &mut Tape, mut table: Table, claim: F, masks: &Masks) -> Result<sc::End> {
@@ -140,8 +132,8 @@ pub fn audit(model: &Path, trace: &Path, request: &Path) -> Result<()> {
     }
     check_trace(trace, &g.trace, &ids)?;
     let mut tr = Tape::new(None, &model, &q);
-    let domain = "qwen4/text/private choice reductions/v2";
-    let label = "qwen4/text/private choice masks/v2";
+    let domain = "qwen4/text/private choice reductions/v3";
+    let label = "qwen4/text/private choice masks/v3";
     tr.seed(domain);
     tr.raw(&mut root)?;
     let mut secret = Coins::secret();
@@ -151,8 +143,8 @@ pub fn audit(model: &Path, trace: &Path, request: &Path) -> Result<()> {
     let len = data.len();
     Root::send(&mut tr, label, len, data)?;
     let mut rng = tr.coins("choice rows");
-    let (row, gate) = (point(&mut rng, 12), point(&mut rng, 10));
-    let (token, competitor, score) = (point(&mut rng, 4), point(&mut rng, 18), point(&mut rng, 18));
+    let (row, gate) = (point(&mut rng, 12), point(&mut rng, GATE_BITS));
+    let (token, score) = (point(&mut rng, 4), point(&mut rng, 18));
     let data = fs::read(trace.join("choices"))?;
     let (router, greedy) = data.split_at(ROWS * ROUTER_BYTES as usize);
     let (table, claim) = router_table(router, &row, &gate);
@@ -170,7 +162,6 @@ pub fn audit(model: &Path, trace: &Path, request: &Path) -> Result<()> {
             buf,
             &raw,
             ids[48 + i] as usize,
-            &competitor,
             &score,
             token[i],
             &mut dst[i * SCORES..(i + 1) * SCORES],
@@ -214,20 +205,22 @@ mod tests {
             }
         });
         let raw = scores.map(f32::to_le_bytes).concat();
-        let mut buf = vec![];
-        let mut push = |x: u32| buf.extend(x.rotate_left(16).to_le_bytes());
-        push(order[1]);
-        for (i, x) in order.into_iter().enumerate() {
-            if i != 1 {
-                push(x);
-                push(order[1] - x - u32::from(i < 1));
-            }
-        }
+        let mut rng = Coins::new(&[23; 32]);
+        let weights = point(&mut rng, 3);
+        let winner = 1;
+        assert!(crate::q4_choice_template::greedy(&order, 2).is_err());
+        let margins = crate::q4_choice_template::greedy(&order, winner)?;
+        let mut buf = margins
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<_>>();
         let mut dst = [[ZERO; 2]; 5];
-        let r = greedy_row(&buf, &raw, 1, &[ONE; 4], &[ONE; 5], ONE, &mut dst)?;
-        assert_eq!(r, dst.iter().fold(ZERO, |a, &[s, m]| a + s * m));
-        buf[8] ^= 1;
-        assert!(greedy_row(&buf, &raw, 1, &[ONE; 4], &[ONE; 5], ONE, &mut dst).is_err());
+        let token = rng.f();
+        for ok in [true, false] {
+            let r = greedy_row(&buf, &raw, winner, &weights, token, &mut dst)?;
+            assert_eq!(r == dst.iter().fold(ZERO, |a, &[s, m]| a + s * m), ok);
+            buf[8] ^= 1;
+        }
         Ok(())
     }
 }

@@ -21,25 +21,32 @@ fn mix(mut a: v128, mut b: v128, mut c: v128, mut d: v128) -> [v128; 4] {
     [a, b, c, d]
 }
 
-pub fn fill(seed: &[u8; 32], dst: &mut [F]) {
+// The raw path uses the same counter stream for large sequential
+// transcript draws, retaining all 64 bits of every word.
+pub fn blocks(seed: &[u8; 32], first: u64, buf: &mut [u8]) {
+    assert_eq!(buf.len() % 256, 0);
+    generate::<false>(seed, first, buf);
+}
+
+fn generate<const FIELD: bool>(seed: &[u8; 32], first: u64, buf: &mut [u8]) -> bool {
     let key: [v128; 8] = std::array::from_fn(|i| {
         u32x4_splat(u32::from_le_bytes(seed[4 * i..][..4].try_into().unwrap()))
     });
     let [a, b, c, d, e, f, g, h] = key;
-    // F is transparent over three u64s. Every bit pattern is valid
-    // during the fill and only canonical values leave this function.
-    let words =
-        unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<u64>(), 3 * dst.len()) };
-    let mut chunks = words.chunks_exact_mut(32);
+    let chunks = buf.chunks_exact_mut(256);
     let mut invalid = u64x2_splat(0);
-    for (index, out) in chunks.by_ref().enumerate() {
+    for (index, out) in chunks.enumerate() {
         let [mut x0, mut x1, mut x2, mut x3, mut x4, mut x5, mut x6, mut x7] = key;
         let mut x8 = u32x4_splat(0x6A09E667);
         let mut x9 = u32x4_splat(0xBB67AE85);
         let mut xa = u32x4_splat(0x3C6EF372);
         let mut xb = u32x4_splat(0xA54FF53A);
-        let mut xc = u32x4_add(u32x4_splat(4 * index as u32), u32x4(0, 1, 2, 3));
-        let mut xd = u32x4_splat(0);
+        let ctr = first + 4 * index as u64;
+        let mut xc = u32x4_add(u32x4_splat(ctr as u32), u32x4(0, 1, 2, 3));
+        let mut xd = u32x4_splat((ctr >> 32) as u32);
+        if ctr as u32 > u32::MAX - 3 {
+            xd = u32x4_sub(xd, u32x4_lt(xc, u32x4_splat(ctr as u32)));
+        }
         let mut xe = u32x4_splat(0);
         let mut xf = u32x4_splat(1 | 2 | 8 | 16);
         for _ in 0..7 {
@@ -66,10 +73,15 @@ pub fn fill(seed: &[u8; 32], dst: &mut [F]) {
             .into_iter()
             .enumerate()
             {
-                let z = u64x2_shr(z, 3);
-                invalid = v128_or(invalid, i64x2_gt(z, u64x2_splat(P - 1)));
+                let z = if FIELD {
+                    let v = u64x2_shr(z, 3);
+                    invalid = v128_or(invalid, i64x2_gt(v, u64x2_splat(P - 1)));
+                    v
+                } else {
+                    z
+                };
                 // Four two-word stores per eight-word output block.
-                unsafe { v128_store(out.as_mut_ptr().add(j * 8 + at).cast(), z) }
+                unsafe { v128_store(out.as_mut_ptr().add(8 * (j * 8 + at)).cast(), z) }
             }
         };
         store(
@@ -101,9 +113,20 @@ pub fn fill(seed: &[u8; 32], dst: &mut [F]) {
             v128_xor(xf, h),
         );
     }
-    let tail = chunks.into_remainder().len();
-    let mut pos = words.len() - tail;
-    if v128_any_true(invalid) {
+    v128_any_true(invalid)
+}
+
+pub fn fill(seed: &[u8; 32], dst: &mut [F]) {
+    // F is transparent over three u64s. Every bit pattern is valid
+    // during the fill and only canonical values leave this function.
+    let buf = unsafe {
+        std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<u8>(), std::mem::size_of_val(dst))
+    };
+    let invalid = generate::<true>(seed, 0, buf);
+    let words =
+        unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<u64>(), 3 * dst.len()) };
+    let mut pos = words.len() / 32 * 32;
+    if invalid {
         pos = words[..pos].iter().position(|&x| x >= P).unwrap();
     }
     if pos != words.len() {

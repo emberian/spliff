@@ -85,7 +85,7 @@ for (const [data, expected] of [[model, report.model_sha256], [req, report.reque
 assert.equal(w.request_well_formed(copy(req)), 0);
 assert.equal(w.padded_bits(), 0n);
 assert.equal(w.prepare_verifier(copy(model)), 1);
-assert.equal(w.padded_bits(), (14282n + 479n) << 24n);
+assert.equal(w.padded_bits(), (14282n + 471n) << 24n);
 assert.equal(w.request_well_formed(copy(req)), 1);
 for (const [i, id] of [...report.prompt_ids, ...report.generated_ids].entries()) {
   assert.equal(req.readUInt32LE(12 + i * 4 + (i >= 48 ? 4 : 0)), id);
@@ -112,10 +112,12 @@ if (model.subarray(0, 8).toString() === 'Q4TEXT02') {
     assert.equal(w.transpose_component(copy(q)), 1);
     return Buffer.from(w.memory.buffer, ptr, 32).toString('hex');
   };
-  assert.equal(digest(req), report.wasm_components.transpose_digest);
+  // Native qwen4-components vector for the mask and rank-factor layout.
+  const expected = '937e859c398ec7372d151d7966850591eaa93c4c98c852fab818972a640a9521';
+  assert.equal(digest(req), expected);
   const changed = Buffer.from(req);
   changed[268] ^= 1;
-  assert.notEqual(digest(changed), report.wasm_components.transpose_digest);
+  assert.notEqual(digest(changed), expected);
   assert.equal(w.prepare_qwen4_verifier(copy(model)), 0);
   assert.equal(w.transpose_component(copy(req)), 0);
   console.log('Projection and choice transposes match the native test vector.');

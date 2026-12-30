@@ -10,26 +10,44 @@ The Rust prover executes an integer transformer and proves its greedy output IDs
 
 ### Shared-block commitments
 
-`Q4TEXT02` uses one rank-seven matrix for every 65,536-bit data block. Each 2 MiB logical column contains 256 such blocks. The 14,282 weight columns yield 3,656,192 images. The 479 online columns yield another 122,624. Each image has 256 data rings and 20 private blinding rings in its preimage. The two streams have separate final-column padding and distinct outer root labels.
+`Q4TEXT02` uses one rank-seven matrix for every 65,536-bit data block. Each 2 MiB logical column contains 256 such blocks. The 14,282 weight columns yield 3,656,192 images. The current 471 online columns yield another 120,576. Each image has 256 data rings and 20 private blinding rings in its preimage. The two streams have separate final-column padding and distinct outer root labels.
 
 [Setup](src/qwen4/blocks.rs) derives each block's Gaussian blinders from a fresh private opening seed and the block index. It sends balanced digits of the images in order to a buffered outer commitment with counter-indexed multipliers. The last blinding vector belongs to the root. [Folding](src/qwen4/folding.rs) replays the private seeds and both roots, draws a separate signed weight-48 challenge for every block, and checks the folded image by recommitting 65,536 data coefficients plus the 5,120 folded blinders. The old `Q4TEXT01` files have different inner keys. Changing the header cannot convert an opening.
 
 The [public layout](src/qwen4/descriptor.rs) tracks byte offsets in 64 bits, including on Wasm. The [projection transpose](src/qwen4/adjoint.rs) contracts weights, input bytes, selected ranks and INT32 products for 21,125 matrices. The [choice transpose](src/qwen4/choice_adjoint.rs) reuses one top-eight router template and derives greedy tie breaks from the 16 public winners. Its score conversion assumes finite values and canonical zero. The native and Wasm component checks use the same fixed test points. These calculations do not authenticate an execution.
 
-The 40-layer circuit still needs constraints for embeddings, row scaling, rounding, normalization, recurrent updates, attention, PLE, stream mixing and the nonlinear MoE operations. The trace records selected projections and layer outputs but omits intermediate states needed to check these transitions. A full opening also requires streaming the digit commitments and evaluation vectors. At 3,778,816 blocks, just the four digits per image coefficient and twelve digits per evaluation coefficient occupy 38,695,075,840 entries before masks and padding. The dense implementation stores each as an eight-byte integer.
+The 40-layer circuit still needs constraints for embeddings, row scaling, rounding, normalization, recurrent updates, attention, PLE, stream mixing and the nonlinear MoE operations. The trace records selected projections and layer outputs but omits intermediate states needed to check these transitions. A full opening also requires streaming the digit commitments and evaluation vectors. At 3,776,768 blocks, just the four digits per image coefficient and twelve digits per evaluation coefficient occupy 38,674,104,320 entries before masks and padding. The dense implementation stores each as an eight-byte integer.
+
+### Router and public greedy choices
+
+The two-layer circuit adds the selected experts, so it needs only a membership mask. For each expert let `d = E × score − id − cut`. The equation `d = b × (2m + 1) − m − 1` with a bit `b` and an unsigned margin `m` puts selected keys at or above the cutoff and all others strictly below it. Exactly eight bits must be set. A lower expert ID wins a score tie.
+
+The [full trace](src/qwen4/choice_template.rs) also indexes gate/up and down projections by rank. Each rank uses two 16-bit one-hot vectors, one for each nibble of the ID. The first eight power sums modulo 257 match the IDs to the mask by Newton’s identities. The value checks use the corresponding degree-zero through degree-seven moments. Their coefficient matrix is invertible modulo 257 for distinct IDs and hence over the rationals. All residuals fit within the circuit field as signed integers. Strict adjacent gaps fix the order. A third 19-round projection sumcheck connects the two factors to the selected input. The router product table now takes 22 rounds, down from 25.
+
+Greedy comparisons already used the public winner at `4d7b4ce`. The full trace now stores just one 32-bit margin per competing ID. It reads the original score words directly, subtracting one from the difference for every earlier ID. The 22-round sign-times-magnitude reduction for finite, canonical FP32 scores remains separate from the comparisons. Rebuild private choice files and regenerate fixture proofs after changing versions.
+
+| Scope | Gates before → after | Router or circuit products before → after | Witness bits before → after |
+|---|---:|---:|---:|
+| Fixture router, one row of 16 | 55 → 17 | 160 → 16 | 826 → 373 |
+| Entire two-layer fixture, including weight padding | 14,849 → 9,969 | 37,376 → 18,944 | 261,640 → 201,592 |
+| Ordered router, one row of 256 | 791 → 416 | 5,120 → 792 | 27,480 → 21,064 |
+| 16 public greedy rows of 248,320 | 3,973,104 → 3,973,104 | 0 → 0 | 254,279,168 → 127,139,328 |
+| All 2,560 routers and 16 greedy rows | 5,998,064 → 5,038,064 | 13,107,200 → 2,027,520 | 324,627,968 → 181,063,168 |
+
+The full-size counts come from the choice templates and a synthetic replay. They exclude separate projection and score-conversion sumchecks. Rank indicators alone fell from 2,048 to 256 per row. Including the membership mask gives 2,304 → 512 selector bits. The ordered router uses 6.46× fewer products. The entire choice file shrank from 40,578,496 to 22,632,896 bytes, a 1.79× reduction. With 963,301,753 projection bytes the new joint layout covers 247,514,267,648 padded bits. The archived GPU runs below used the previous layout.
 
 ### Two-layer standalone proof
 
 [The fixture](tests/qwen4_packet.py) generates signed INT8 weights and packed INT4 expert matrices with a seeded generator. It computes the 48 prompt and 16 generated IDs independently. [Its circuit](src/qwen4/circuit.rs) uses two channels, one half-step recurrent update, one causal prefix mean, top-eight routing over 16 experts, and greedy selection over 16 tokens. The public layout digest and shape separate the fixture from the checkpoint. The [proof](src/qwen4/proof.rs) includes masked bitness, quadratic and linear reductions, digit folds and the Gaussian terminal opening. Native and SIMD128 Wasm verification take only the model, request and proof. The test checks malformed inputs, changed public files, proof mutations and a changed private opening.
 
-The standalone Rust and Wasm verifiers accepted both fixture proofs. In each run, each verifier rejected all 25 probes. The fixture timer covers generation, offline setup, proving, standalone verification, the Wasm probe set and the local negative tests. The separate native 25-probe suite and the Node timing loop are outside that timer. Node used a single core, ten warmups and 31 timed trials.
+The [packet test](tests/qwen4_packet.py) generated a fresh proof, checked it natively and exercised 25 Wasm rejection probes with zero false accepts. It also checked changed public files, a false output, a changed weight and a fixture proof presented for the full checkpoint. The native and Wasm projection and choice component digests agreed.
 
-| Local run | Proof bytes | Fixture test | Median Wasm verification |
+| Two-layer fixture | Proof bytes | Preparation (ms) | Median Wasm wall time (ms) |
 |---|---:|---:|---:|
-| First | 98,053 | 6.81 s | 153.82 ms |
-| Repeat | 98,026 | 4.65 s | 87.82 ms |
+| `4d7b4ce` rerun | 98,038 | 258.488 | 54.044 |
+| Revised | 97,984 | 249.811 | 42.420 |
 
-Host contention varied. The repeat met the 5 s fixture target. Both missed the 15 ms Wasm target.
+The two Node v26.13.0 arm64 runs used one thread, ten warmups and 31 timed calls under the repository benchmark lock. The timed region includes the input copy and verification. The baseline used the previous SIMD128 build command. The revised build also disables automatic loop and SLP vectorization to retain explicit SIMD128 operations. The figures include both code and compiler-flag changes. The earlier published repeat measured 87.82 ms and load varied considerably between runs. This rerun finished under 45 ms and missed both 40 ms and the original 15 ms target. These timings cover only the two-layer fixture.
 
 ### English generation
 
@@ -50,7 +68,7 @@ generated_ids = [561, 2919, 36405, 1179, 10263, 1142, 1083, 13280, 14058, 6756, 
 
 All 64 positions passed through all 40 layers, including the last output as input. All 16 prefix choices agreed with the 248,320-way argmax at positions 47 through 62 of the full sequence. The first run used the original prompt truncated inside “droplets”. The second prompt ends at a sentence boundary and supplies the saved request.
 
-### Shared-block Tesla T4 run
+### Shared-block Tesla T4 run (previous choice layout)
 
 | Stage | Elapsed |
 |---|---:|
@@ -67,7 +85,7 @@ All 64 positions passed through all 40 layers, including the last output as inpu
 
 Weight setup overlapped inference, trace commitment and a build. The private reductions also ran concurrently. Times cannot be added to estimate end-to-end latency. The replay derived signed projection rows from the two commitments and the request. It matched the active trace digest, packed choices and the requested winners. It checked 21,125 matrices and confirmed zero inputs and products for unselected experts. Only public files and measurements left the GPU host.
 
-The [matrix diagnostic](src/qwen4/products.rs) reads the quantized tensors and recorded INT8 inputs and INT32 products. It keeps only the actual input width of each matrix for the first 13 variables. The 31-round sumcheck contracts over input, expert and projection group. Another 19 rounds check the selected inputs over token, rank and group. The [choice diagnostic](src/qwen4/choice_reduction.rs) rebuilds the choice records, checks the public winners, and runs 25 rounds for the router products and 22 for the signs and magnitudes of the scores. Both diagnostics replay the sumcheck messages and check the final equations using private values. They have separate transcripts. Neither yields an opening of the endpoints.
+In this run the [matrix diagnostic](src/qwen4/products.rs) read the quantized tensors and recorded INT8 inputs and INT32 products. It keeps only the actual input width of each matrix for the first 13 variables. The 31-round sumcheck contracts over input, expert and projection group. Another 19 rounds check the selected inputs over token, rank and group. The [choice diagnostic](src/qwen4/choice_reduction.rs) rebuilt the choice records, checked the public winners and ran 25 rounds for the router products and 22 for the signs and magnitudes of the scores. Both diagnostics replay the sumcheck messages and check the final equations using private values. They have separate transcripts. Neither yields an opening of the endpoints.
 
 The joint check covered 247,648,485,376 padded bits in 38 rounds. Its eight passes used a final pair table of 181,383,216 bytes. The private replay reproduced both endpoint evaluations, all packed choices and both ordered roots. Recommitting the 256 folded data rings and 20 blinding rings matched the weighted sum of all 3,778,816 images. These checks required the weights, the trace and both private seeds.
 
@@ -123,7 +141,9 @@ Run the following from this directory. Keep the build directory outside the chec
 ```sh
 export CARGO_TARGET_DIR="$(mktemp -d)"
 cargo test --release --locked
-RUSTFLAGS="-C target-feature=+simd128" cargo build --release --locked --lib --target wasm32-unknown-unknown
+export RUSTFLAGS="-C target-feature=+simd128 -C no-vectorize-slp -C no-vectorize-loops -C opt-level=3"
+cargo build --release --frozen --lib --target wasm32-unknown-unknown
+unset RUSTFLAGS
 cargo build --release
 python3 -B tests/qwen4_packet.py --packet "$CARGO_TARGET_DIR/fixture"
 node bench_qwen4_wasm.mjs "$CARGO_TARGET_DIR/fixture"
@@ -158,7 +178,7 @@ The host had two Intel Xeon vCPUs at 2.00 GHz and 12 GiB RAM. JAX 0.11.1 used on
 
 ### Reading the two skip rates
 
-A routed matrix has one input column per expert **per top-k rank**. Let `b` be that rank's one-hot selector and `x` the signed INT8 input. The logical selection gate constrains `v = b*x`. The committed byte is
+In the historical measurements a routed matrix had one input column per expert **per top-k rank**. Current multi-slot banks with 64 or more experts use the [factored projections](../sparkprove-zkml/src/moe_transformer.rs) described in the shared implementation. The following packing applies to flat banks. Let `b` be that rank's one-hot selector and `x` the signed INT8 input. The logical selection gate constrains `v = b*x`. The committed byte is
 
 ```text
 u = v + 128*b = b*(x+128)

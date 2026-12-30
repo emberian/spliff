@@ -2,9 +2,9 @@
 
 This experimental prover takes a fixed INT4 model, public prompt IDs and a greedy decoding length. A separate CPU verifier reads the previously pinned model digest, expected token sequence and proof from three files. It has no weight file, activation trace, router choices or prover-generated constraint list.
 
-**The single-threaded Wasm verifier misses the 8 ms target.** The locked Node run measured wall medians of **98.987 ms** for `61-4` and **95.515 ms** for `8-1`. Both packets passed native and Wasm verification. The proofs were **104,798 bytes (102.34 KiB)** and **104,589 bytes (102.14 KiB)** respectively. See [measurements](#measurements-on-apple-silicon) for the thread CPU times and stage breakdown.
+**Single-threaded Wasm wall medians were 96.641 ms for `61-4` and 86.286 ms for `8-1`.** Both packets passed native and Wasm verification. The verifier still misses the 25–45 ms goal and the benchmark’s 8 ms threshold. See [measurements](#measurements-on-apple-silicon) for paired results and stage timings.
 
-The 14,404-byte `SPINT4-3` model file and offline root layout are unchanged. **Regenerate proofs with this revision.** The intermediate digit fold heights, base-85 plane order and cross-field check changed. The R36 cascade uses transcript domain v5. Keep the prover and verifier on the same revision.
+The 14,404-byte `SPINT4-3` model file and offline root layout are unchanged. **Regenerate proofs with this revision.** Routing and public-winner constraints changed. The R36 cascade still uses transcript domain v5. Keep the prover and verifier on the same revision.
 
 **Research use only.** While [`security.py`](security.py) evaluates core-SVP lattice estimates for every Module-SIS and Module-LWE parameter row, the full end-to-end interactive-to-Fiat–Shamir reduction and cross-field limb argument still require independent cryptographic review. Use synthetic or non-confidential data when evaluating experimental builds.
 
@@ -41,8 +41,8 @@ The `small` fixture has two layers, width 16, two query heads, one KV head, four
 ## What is checked
 
 * [Inference](src/moe_transformer.rs) runs native prefill as a batch and then processes one new position per additional output. The prover evaluates the same model one token at a time. It records the layer graph once, then stores only new values and the KV cache. The verifier builds one token template for the public length. Tagged KV references pick a source position. For future positions, the operand is zero and the softmax denominator and numerator omit the corresponding exponential. All query heads attend to the causal prefix of their assigned KV head. The next layer reads the actual residual wires. Each generated ID is both an argmax claim and the next input when decoding continues. Every vocabulary entry is compared, with ties going to the lowest ID.
-* [The cone](src/positive_cone.rs) allocates each scalar once. Ordinary signed wires add a fixed offset so unsigned bits reconstruct the value. Routed expert inputs (`v = b * x`) instead pack in `[feature_block, token, 32 features, 8 bits]` order as `(v + 128 * b)` and subtract `128 * b` in the linear pullback, so every unselected `(token, expert)` pair (`b = 0`) packs as `0x00` across all eight bit planes without another token polluting its 256-bit ring. Product accumulators use i32 and bounded wire widths. A rounded shift adds half a unit before floor division, proves the remainder and constrains saturation with nonnegative slacks. RMSNorm uses `s = d + sum(x²)` and `a² s <= d 2^20 < (a+1)² s`, followed by a six-bit shift of `a x`. For both SiLU and exp, two length-16 one-hot vectors select an entry of a public table through their bilinear product. Both tables are constants in [`src/tables.rs`](src/tables.rs). [`generate_tables.py`](generate_tables.py) derives them with exact rational bounds and a test re-proves every entry in integer arithmetic, so they do not depend on any floating-point library. Softmax uses `floor(127 exp_i / sum(exp))` and proves both remainder bounds. Routing selects the highest remaining score per token at each rank, with deterministic ties and no repeats.
-* [Weight projections](src/freivalds_zk.rs) use 18 signed-byte Freivalds rows per matrix product after the activation commitment. The weight column for output row `o` contains the row's bit planes across matrices, with additional blocks for wide outputs. For private routing, the graph includes each possible expert with input multiplied by its selection bit. Native execution runs the selected sub-batches. The verifier applies the transpose of the projected weight map to the original committed bits. It derives separate gate and token coefficients after commitment. The token coefficients are shared across the template. Its adjoint has three token factors for linear terms and the two product endpoints. Attention, embeddings and the output suffix use explicit position weights. Thus the opening authenticates the required evaluation of `R W` against the hidden row commitments. The compact public root itself cannot be multiplied by `R`. There is no separately trusted projection or GEMM summary.
+* [The cone](src/positive_cone.rs) allocates each scalar once. Ordinary signed wires add a fixed offset so unsigned bits reconstruct the value. Flat routed expert inputs (`v = b * x`) pack in `[feature_block, token, 32 features, 8 bits]` order as `(v + 128 * b)` and subtract `128 * b` in the linear pullback, so every unselected `(token, expert)` pair (`b = 0`) packs as `0x00` across all eight bit planes without another token polluting its 256-bit ring. Product accumulators use i32 and bounded wire widths. A rounded shift adds half a unit before floor division, proves the remainder and constrains saturation with nonnegative slacks. RMSNorm uses `s = d + sum(x²)` and `a² s <= d 2^20 < (a+1)² s`, followed by a six-bit shift of `a x`. For both SiLU and exp, two length-16 one-hot vectors select an entry of a public table through their bilinear product. Both tables are constants in [`src/tables.rs`](src/tables.rs). [`generate_tables.py`](generate_tables.py) derives them with exact rational bounds and a test re-proves every entry in integer arithmetic, so they do not depend on any floating-point library. Softmax uses `floor(127 exp_i / sum(exp))` and proves both remainder bounds. Routing checks one cutoff per token, breaking score ties by lower expert ID.
+* [Weight projections](src/freivalds_zk.rs) use 18 signed-byte Freivalds rows per matrix product after the activation commitment. The weight column for output row `o` contains the row's bit planes across matrices, with additional blocks for wide outputs. For private routing, the graph covers every expert, either directly or through the row and column projections below. Native execution runs the selected sub-batches. The verifier applies the transpose of the projected weight map to the original committed bits. It derives separate gate and token coefficients after commitment. The token coefficients are shared across the template. Its adjoint has three token factors for linear terms and the two product endpoints. Attention, embeddings and the output suffix use explicit position weights. Thus the opening authenticates the required evaluation of `R W` against the hidden row commitments. The compact public root itself cannot be multiplied by `R`. There is no separately trusted projection or GEMM summary.
 * [Commitments](src/ntt.rs) share a rank-seven Ajtai matrix per column layout over `F_p[X]/(X^256+1)`, with twenty independent short discrete-Gaussian blinding rings (`σ = 8`, `13` Module-LWE secret rings beyond rank `7`, giving `187.9` PQ bits). Each root uses a shared 256-ring block matrix with independent ring multipliers per output and block to bind block order. The native verifier streams key stripes into `u128` accumulators. The Wasm verifier prepares the public matrices once and uses SIMD128 widening products. The common prime is `p = 2^61 - 49663`. [Quadratic sumcheck](src/sumcheck.rs) uses `F_p[u]/(u³-5)`.
 * [The protocol](src/protocol.rs) derives Bin1 from the blinded activation root, then commits to projections, Gram data and masks. One random-weight bitness check covers model and activation bits. A second masked sumcheck combines the bilinear inference constraints and Gram contraction. The same linear opening checks the column sums against the Gram diagonal, Bin1, endpoints, all linear residuals and the Libra mask evaluations. The private masks include zero-sum univariate quadratics and dummy rows for the two endpoint values.
 
@@ -104,6 +104,20 @@ Nine deferred roots contribute 303 rings each. Six auxiliary rings and five mask
 
 The matched synthetic model uses seed `[42; 32]`, eight alternating dense and MoE layers, width 512, four query heads, two KV heads and vocabulary 512. Each MoE layer uses a shared expert and top-one routing over four other experts. The dense hidden width is 1,024 and the expert width is 512.
 
+### Circuit sizes
+
+The integer router constrains exactly `K` membership bits to be set. For `d = E × score − id − cut` each bit `b` and nonnegative margin `m` satisfy `d = b × (2m + 1) − m − 1`. This costs one product per expert. The FFN outputs are added with equal coefficients. Each slot must select a distinct member, and any permutation gives the same final sum.
+
+Top-one routing uses the mask directly. For multiple slots with at least 64 experts, [the graph](src/moe_transformer.rs) gates inputs by row, projects 16 columns of that row, then selects the output by column. Each slot contributes one power of two to one row of the packed mask. A duplicate would cause a carry and reduce the total number of set bits. A partial final row has no padding bits available. Smaller multi-slot banks keep flat selectors to avoid the extra intermediate projections. The native path runs only selected experts. The factored witness computes up to 16 candidate projections per slot.
+
+| Scope | Gates before → after | Products before → after | Bits before → after |
+|---|---:|---:|---:|
+| Router alone, 8 of 256 | 9,232 → 297 | 9,216 → 384 | 63,712 → 8,350 |
+| One matched token template, `61-4` | 266,364 → 266,360 | 692,308 → 692,308 | 5,003,388 → 5,002,342 |
+| One matched token template, `8-1` | 250,236 → 250,232 | 228,180 → 228,180 | 4,706,428 → 4,704,358 |
+
+Counts compare `4d7b4ce` with this revision using the same shapes. The 8-of-256 row uses 7.63× fewer bits and 24× fewer products. Its 512 selector bits include the 256-bit mask and eight pairs of 16-bit indicators. This count excludes the FFN projections. The old template counted the full 256-way shape even though its fixed key width did not cover all scores. The matched packets use four experts and one slot. Their template counts include alignment padding and exclude suffix equations applied by the adjoint. Each requested winner was already public. Skipping its own comparison leaves 511 unsigned 22-bit margins per token template, down from 512 of 24 bits, with zero selection products.
+
 ### Reproduce the run
 
 Start with a fresh output directory. The native benchmark holds the repository lock and launches a separate verifier for each request. The final command currently exits 1 on the latency threshold. The prebuilt packets can also be verified in Node on a host without Metal.
@@ -127,29 +141,27 @@ The `bench` command also produces `8-4` and `64-1`. The `moe-scaling` command ru
 
 ### Native results
 
-The shared Apple M2 Max used 10 Rayon threads and one Accelerate thread. The offline commitment took 692.698 ms. Inference is a median. Proving and standalone verification are single wall-time measurements during packet generation. The verification column excludes process launch.
+The shared Apple M2 Max used 10 Rayon threads and one Accelerate thread. The offline commitment took 170.066 ms. Inference is a median. Proving and standalone verification are single wall-time measurements during packet generation. The verification column excludes process launch.
 
 | Packet | Greedy output IDs | Native inference (ms) | Prove (ms) | Standalone CPU verify (ms) | Proof bytes |
 |---|---|---:|---:|---:|---:|
-| `61-4` | 364, 397, 25, 416 | 210.928 | 11,118.256 | 434.145 | 104,798 |
-| `8-1` | 356 | 14.174 | 7,832.315 | 582.203 | 104,589 |
+| `61-4` | 364, 397, 25, 416 | 47.0371 | 3,856.025 | 155.322 | 104,798 |
+| `8-1` | 356 | 9.8131 | 2,454.957 | 91.346 | 104,573 |
 
-The prover skipped 605,497 of 1,310,720 activation rings on `61-4` and 229,324 of 589,824 on `8-1`. Both skipped 75% of routed input rings. Terminal randomness changes the encoded response length between runs.
+The prover skipped 605,512 of 1,310,720 activation rings on `61-4` and 229,531 of 589,824 on `8-1`. Both skipped 75% of routed input rings. Terminal randomness changes the encoded response length between runs.
 
 ### Single-threaded WebAssembly verifier
 
 [The benchmark](bench_wasm.mjs) checks both original proofs and ten mutations per case. It changes a root, a sumcheck, bytes at offsets 20,000 and 25,000, the middle of the cascade, the response, a prompt token and an output token. It also tests truncation and trailing data. It then runs five warmups and 21 timed calls per packet. Each timed call verifies the entire packet again. File I/O, upload, compilation, instantiation and model preparation are outside the timer. The process fails a correctness check immediately and exits 1 if either **wall median** is at least 8.0 ms. Node versions with `process.threadCpuUsage` also report the thread CPU median.
 
-The 638,617-byte release module uses SIMD128, unshared memory and no imports. The benchmark used one Node.js v26.13.0 thread (V8 14.6.202.34-node.40, arm64) with no workers. Preparation took 486.910 ms. A separate run measured 281.75 MiB of linear memory after preparation and 297.13 MiB after both packets.
+The release benchmark ran on Node.js v26.13.0 (V8 14.6.202.34-node.40, arm64) with one thread, unshared memory, no imports and no workers. The baseline and revised verifier ran consecutively under the repository benchmark lock using their own valid packets. Module size changed from 638,617 to 661,746 bytes and preparation from 519.922 to 418.209 ms. Host load varied. The previously published wall medians were 98.987 and 95.515 ms.
 
-Both proofs passed and all ten mutations per proof were rejected. **The locked run exited 1** because both wall medians exceeded the time limit. At `157ff73` the published medians were 156.343 and 149.838 ms. Rerunning the previous 591,213-byte module with its own packets on this shared machine gave 162.614 and 159.818 ms. The new wall medians are 39% and 40% lower than that rerun. Load varied during testing, particularly during native proof generation.
+| Packet | Wall median at `4d7b4ce` (ms) | Revised wall median (ms) | Revised thread CPU median (ms) | Revised wall minimum (ms) | Revised proof bytes |
+|---|---:|---:|---:|---:|---:|
+| `61-4` | 105.862 | 96.641 | 96.503 | 95.030 | 104,798 |
+| `8-1` | 94.788 | 86.286 | 86.278 | 83.650 | 104,573 |
 
-| Packet | Proof bytes | Thread CPU median (ms) | Wall median (ms) | Wall minimum (ms) |
-|---|---:|---:|---:|---:|
-| `61-4` | 104,798 | 98.954 | 98.987 | 96.701 |
-| `8-1` | 104,589 | 94.361 | 95.515 | 89.717 |
-
-An earlier run with the same release module size and packets measured 100.419 ms wall and 100.315 ms thread CPU for `61-4`, and 94.080 ms wall and 93.881 ms thread CPU for `8-1`.
+Both runs accepted the originals and rejected all ten mutations per packet. Both exited 1 on the 8 ms threshold. The 61-bit key rank, 5,120 blinding coefficients, digit fold dimensions and R36 bridge sizes are unchanged. The estimates above were recorded previously. No new hardness evaluation was performed.
 
 #### Stage diagnostics
 
@@ -162,29 +174,29 @@ This separate build imports a timing callback and reports the second verificatio
 
 | Stage | `61-4` | `8-1` |
 |---|---:|---:|
-| Commitments, bitness, projection, Bin1 and Gram | 1.909 | 2.232 |
-| Quadratic | 6.995 | 7.263 |
-| Spans | 5.522 | 6.840 |
-| GEMM | 3.968 | 4.052 |
-| Gates | 12.226 | 11.359 |
-| Remaining circuit | 4.190 | 3.435 |
-| Bit-column fold | 1.385 | 0.889 |
-| Digit fold 2 | 13.699 | 11.644 |
-| Digit fold 3 | 6.225 | 6.691 |
-| Digit fold 4 | 4.416 | 3.745 |
-| Bridge | 12.759 | 12.913 |
-| R36 first sumcheck | 1.092 | 1.127 |
-| R36 matrices | 9.143 | 9.311 |
-| Cross-field lift | 12.474 | 14.767 |
-| Four R36 folds | 5.045 | 6.886 |
-| Terminal response | 1.390 | 1.845 |
-| **Total** | **102.438** | **104.999** |
+| Commitments, bitness, projection, Bin1 and Gram | 1.720 | 1.656 |
+| Quadratic | 6.186 | 6.083 |
+| Spans | 5.413 | 4.932 |
+| GEMM | 3.896 | 3.626 |
+| Gates | 11.893 | 10.943 |
+| Remaining circuit | 4.064 | 3.806 |
+| Bit-column fold | 0.778 | 0.547 |
+| Digit fold 2 | 13.480 | 11.725 |
+| Digit fold 3 | 6.147 | 5.975 |
+| Digit fold 4 | 4.275 | 3.572 |
+| Bridge | 12.038 | 11.475 |
+| R36 first sumcheck | 0.947 | 1.024 |
+| R36 matrices | 8.738 | 8.448 |
+| Cross-field lift | 8.630 | 8.233 |
+| Four R36 folds | 5.460 | 4.651 |
+| Terminal response | 1.262 | 1.463 |
+| **Total** | **94.927** | **88.159** |
 
-The quadratic and circuit stages together still use 32.901 and 32.949 ms. [SIMD challenge generation](src/wasm/xof.rs) produces four consecutive blocks of the keyed BLAKE3 stream at once, preserving the original reader for rejection and short tails. The circuit plan saves repeated graph traversal, but every packet still has fresh gate coefficients and evaluation points.
+The quadratic and circuit stages together used 31.452 and 29.390 ms. [SIMD challenge generation](src/wasm/xof.rs) now handles full transcript buffer refills as well as gate coefficients. The verifier preserves the BLAKE3 counter sequence, including the first short draw. It derives fresh coefficients and evaluation points for every packet.
 
-[The 61-bit key layout](src/wasm/simd.rs) pairs source rings in contiguous stripes for each output coordinate. SIMD128 widening products use a table of split request weights. [The reduction](src/wasm/limbs.rs) handles up to 512 rows with `u64` partial sums. The final adjoint reads the same layout. Digit folds together take 24.340 and 22.080 ms.
+[The 61-bit key layout](src/wasm/simd.rs) pairs source rings in contiguous stripes for each output coordinate. SIMD128 widening products use a table of split request weights. [The reduction](src/wasm/limbs.rs) handles up to 512 rows with `u64` partial sums. The final Wasm adjoint writes a single weight for each folded coefficient directly into the bridge vector. Digit folds together took 23.902 and 21.272 ms.
 
-[The lift layout](src/lift.rs) permutes committed rings so the digit planes for a group of weights share a sumcheck row. [The verifier](src/wasm/cap.rs) contracts these rows with SIMD128 signed dot products on 12-bit pieces, then applies the column weights and five limb projections. The matrix stage already used pre-expanded public keys at `157ff73`. Its remaining cost comes from multiplying by packet-specific weights. [Prepared R36 matrices](src/wasm/poly.rs) store degree-seven polynomials evaluated at 15 points. The maximum product degree is 14. The verifier sums products across rings before interpolation and reduction modulo `X⁸ − ω`. All four folds now use these tables at the next sumcheck point.
+[The lift layout](src/lift.rs) permutes committed rings so the digit planes for a group of weights share a sumcheck row. [The verifier](src/wasm/cap.rs) splits each 36-bit row weight into two 18-bit limbs, accumulates up to 192 rows of radix-85 products in unsigned SIMD128 lanes, then applies the column weights and five limb projections. Preparation also caches the cascade layout and terminal variance for each shape. The matrix stage already used pre-expanded public keys at `157ff73`. Its remaining cost comes from multiplying by packet-specific weights. [Prepared R36 matrices](src/wasm/poly.rs) store degree-seven polynomials evaluated at 15 points. The maximum product degree is 14. The verifier sums products across rings before interpolation and reduction modulo `X⁸ − ω`. All four folds now use these tables at the next sumcheck point.
 
 #### Model preparation and ABI
 

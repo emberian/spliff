@@ -211,8 +211,10 @@ const V: u32 = 248320;
 const U8: &[u8; 3] = b"|u1";
 const FP32: &[u8; 3] = b"<f4";
 const I32: &[u8; 3] = b"<i4";
-pub const ROUTER_BYTES: u64 = (256 * (56 + 8 + 1) + 40 * (8 + 7 + 256)) / 8;
-pub const GREEDY_BYTES: u64 = 4 * (2 * V as u64 - 1);
+// Rank factors and IDs, scores, ranked keys and gaps, membership,
+// comparison margins and seven modular power steps per rank.
+pub const ROUTER_BYTES: u64 = (8 * (32 + 8) + 256 * 32 + 15 * 40 + 256 * 41 + 8 * 7 * 26) / 8;
+pub const GREEDY_BYTES: u64 = 4 * (V as u64 - 1);
 
 impl TracePlan {
     fn header(&mut self, h: Vec<u8>) {

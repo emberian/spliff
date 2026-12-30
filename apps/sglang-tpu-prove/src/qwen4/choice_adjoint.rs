@@ -9,23 +9,22 @@ use crate::{
     freivalds_zk::Eq,
     positive_cone::Cone,
     q4_adjoint::{at, span, weighted_span},
-    q4_choice_template::{EXPERTS, VOCAB},
+    q4_choice_template::{GATE_BITS, K, PRODUCT_BITS, SIDE, VOCAB},
 };
 
 pub struct ChoicePoint {
     pub row: [F; 12],
-    pub gate: [F; 10],
+    pub gate: [F; GATE_BITS],
     pub product_row: [F; 12],
-    pub product: [F; 13],
+    pub product: [F; PRODUCT_BITS],
     pub expert: [F; 8],
     pub rank: [F; 3],
     pub token: [F; 4],
-    pub competitor: [F; 18],
     pub score: [F; 18],
     pub score_endpoint: [F; 22],
     // Router linear, left, right, probability tie, ID tie, greedy comparison,
-    // order conversion linear, sign and magnitude endpoint coefficients.
-    pub mix: [F; 9],
+    // sign and magnitude endpoint coefficients.
+    pub mix: [F; 8],
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -56,17 +55,15 @@ fn router_row(c: &Cone, point: &ChoicePoint, p: &[F; 38]) -> (Vec<[F; 3]>, F) {
         }
     }
     // A nonnegative IEEE-754 probability has order key 2^31 + raw.
-    // Its high and low halfwords are cells 0 and 2 of each key triple.
+    let ids = 2 * K * SIDE;
     for (i, w) in eq(&point.expert).into_iter().enumerate() {
-        by_cell[3 * i][0] += (point.mix[3] * w).scale(1 << 16);
-        by_cell[3 * i + 2][0] += point.mix[3] * w;
+        let start = ids + K + 2 * i;
+        by_cell[start][0] += (point.mix[3] * w).scale(1 << 12);
+        by_cell[start + 1][0] += point.mix[3] * w;
     }
     constant -= point.mix[3].scale(1 << 31);
     for (j, w) in eq(&point.rank).into_iter().enumerate() {
-        let start = 3 * EXPERTS + j * (EXPERTS + 2);
-        for i in 0..EXPERTS {
-            by_cell[start + i][0] += (w * point.mix[4]).scale(i as u64);
-        }
+        by_cell[ids + j][0] += w * point.mix[4];
     }
     let low = eq(&p[..3]);
     let mut bytes = vec![[ZERO; 3]; ROUTER_BYTES as usize];
@@ -152,8 +149,7 @@ impl ChoicePoint {
     }
 }
 
-// Sum over a dyadic decomposition of [0,n). Use a stride of two
-// halfwords for a score or four for a score followed by a slack.
+// Sum over a dyadic decomposition of [0,n).
 fn prefix(x: &[F], n: usize, mut f: impl FnMut(usize, &[F]) -> F) -> F {
     let mut first = 0;
     let mut total = ZERO;
@@ -165,11 +161,9 @@ fn prefix(x: &[F], n: usize, mut f: impl FnMut(usize, &[F]) -> F) -> F {
     total
 }
 
-fn key(p: &[F; 38], start: u64, x: &[F], n: usize) -> F {
+fn margins(p: &[F; 38], start: u64, x: &[F], n: usize) -> F {
     prefix(x, n, |i, axis| {
-        let a = start + 64 * i as u64;
-        let half = |off| span(p, a + off, 16, false, &[&[ZERO, ZERO], axis]);
-        half(0).scale(1 << 16) + half(16)
+        span(p, start + 32 * i as u64, 32, false, &[axis])
     })
 }
 
@@ -211,30 +205,24 @@ impl ChoicePoint {
         let t = eq(&self.token);
         let endpoint = eq(&self.score_endpoint[18..]);
         let mut out = Terms::default();
-        let all = mass(&self.competitor, VOCAB - 1);
-        let scores = mass(&self.score, VOCAB);
+        let all = mass(&self.score, VOCAB);
+        let y = &self.score_endpoint[..18];
         for (i, &winner) in winners.iter().enumerate() {
             let w = winner as usize;
             assert!(w < VOCAB);
             let a = 8 * (base + i as u64 * GREEDY_BYTES);
-            let best = key(p, a, &[], 1);
-            let other = key(p, a + 32, &self.competitor, VOCAB - 1);
-            let slack = key(p, a + 64, &self.competitor, VOCAB - 1);
-            out.bits += self.mix[5] * t[i] * (all * best - other - slack);
-            out.constant -= self.mix[5] * t[i] * mass(&self.competitor, w);
-            // Keys are packed winner first, followed by the other IDs in
-            // order. Slots after the winner shift left by one comparison.
-            let stored = at(&self.score, w as u64) * best
-                + key(p, a + 32, &self.score, w)
-                + key(p, a - 32, &self.score, VOCAB)
-                - key(p, a - 32, &self.score, w + 1);
+            // Margins after the public winner move one word to the left.
+            let slack = margins(p, a, &self.score, w) + margins(p, a - 32, &self.score, VOCAB)
+                - margins(p, a - 32, &self.score, w + 1);
             let addr = (online + g.trace.scores + (i * VOCAB * 4) as u64) * 8;
+            let best = addr + 32 * u64::from(winner);
             let (sign, mag) = raw(p, addr, &self.score, VOCAB);
-            out.bits += self.mix[6] * t[i] * (stored + sign - mag);
-            out.constant -= (self.mix[6] * t[i] * scores).scale(1 << 31);
-            let (_, m) = raw(p, addr, &self.score_endpoint[..18], VOCAB);
-            let s = t[i] * weighted_sign(p, addr, &self.score, &self.score_endpoint[..18]);
-            out.bits += endpoint[i] * (self.mix[7] * s + self.mix[8] * m);
+            let (s, m) = raw(p, best, &[], 1);
+            out.bits += self.mix[5] * t[i] * (slack + mag - sign - all * (m - s));
+            out.constant += self.mix[5] * t[i] * mass(&self.score, w);
+            let weighted = weighted_sign(p, addr, &self.score, y) - all * at(y, winner.into()) * s;
+            let (_, m) = raw(p, addr, y, VOCAB);
+            out.bits += endpoint[i] * (self.mix[6] * t[i] * weighted + self.mix[7] * m);
         }
         out
     }
@@ -245,7 +233,7 @@ mod tests {
     use super::*;
     use crate::{
         descriptor::{geometry, layout},
-        q4_choice_template::{router, template},
+        q4_choice_template::{router, template, EXPERTS},
         transcript::Coins,
     };
 
@@ -262,7 +250,6 @@ mod tests {
             expert: point(&mut r),
             rank: point(&mut r),
             token: point(&mut r),
-            competitor: point(&mut r),
             score: point(&mut r),
             score_endpoint: point(&mut r),
             mix: point(&mut r),
@@ -294,20 +281,28 @@ mod tests {
         let g = geometry(&layout());
         let cp = sample();
         let (i, j, e) = (2559u64, 7u64, 253u64);
-        let addr = 8 * (g.weight_columns() * COLUMN_BYTES + g.projection_bytes + i * ROUTER_BYTES)
-            + 256 * 56
-            + j * (256 + 40)
-            + e;
-        let out = cp.routers(&c, &g, &coordinate(addr));
+        let start = 8 * (g.weight_columns() * COLUMN_BYTES + g.projection_bytes + i * ROUTER_BYTES);
         let row = at(&cp.row, i);
         let gate = |k| at(&cp.gate, k);
-        let w =
-            gate(256 + 2 * j) + gate(256 + 16 + 7 + 2 * e) + cp.mix[4] * at(&cp.rank, j).scale(e);
-        let term = |k| at(&cp.product, 512 * j + 2 * e + k);
-        let left = gate(256 + 2 * j + 1) * (term(0u64).scale(1 << 24) + term(1u64));
+        for (axis, digit, scale) in [(0, e / 16, 16), (1, e % 16, 1)] {
+            let addr = start + j * 32 + axis * 16 + digit;
+            let out = cp.routers(&c, &g, &coordinate(addr));
+            let w = gate(2 * j + axis) + gate(16 + j).scale(digit * scale);
+            assert_eq!(out.bits, row * cp.mix[0] * w);
+        }
+        let addr = start + 320 + 256 * 32 + 15 * 40 + e;
+        let out = cp.routers(&c, &g, &coordinate(addr));
+        let mut linear = gate(31) + gate(32 + e);
+        let mut power = 1;
+        for k in 0..8 {
+            power = (power * e) % 257;
+            linear += gate(401 + 2 * k).scale(power);
+        }
+        let left = gate(32 + e)
+            * (at(&cp.product, 2 * e).scale(2 << 20) + at(&cp.product, 2 * e + 1).scale(2));
         assert_eq!(
             out.bits,
-            row * (cp.mix[0] * w + cp.mix[1] * at(&cp.product_row, i) * left)
+            row * (cp.mix[0] * linear + cp.mix[1] * at(&cp.product_row, i) * left)
         );
         let addr = 8
             * (g.weight_columns() * COLUMN_BYTES
@@ -331,22 +326,24 @@ mod tests {
         winners[0] = 0;
         winners[15] = VOCAB as u32 - 1;
         for (t, j) in [(0usize, 0u64), (5, 16), (5, 17), (15, 248318)] {
-            let a = start + 8 * GREEDY_BYTES * t as u64 + 32 + 64 * j;
+            let a = start + 8 * GREEDY_BYTES * t as u64 + 32 * j;
             let v = cp.greedy(&g, &winners, &coordinate(a + 2));
             let row = at(&cp.token, t as u64);
             let id = j + u64::from(j >= winners[t] as u64);
-            let term = cp.mix[6] * at(&cp.score, id) - cp.mix[5] * at(&cp.competitor, j);
-            assert_eq!(v.bits, (row * term).scale(1 << 18));
-            let a = 8 * (online + g.trace.scores + 4 * (t as u64 * VOCAB as u64 + id));
-            let v = cp.greedy(&g, &winners, &coordinate(a + 31));
-            assert_eq!(
-                v.bits,
-                cp.mix[6] * row * at(&cp.score, id)
-                    + cp.mix[7]
-                        * row
-                        * at(&cp.score, id)
-                        * at(&cp.score_endpoint, ((t as u64) << 18) + id)
-            );
+            assert_eq!(v.bits, (cp.mix[5] * row * at(&cp.score, id)).scale(4));
+            for id in [id, u64::from(winners[t])] {
+                let a = 8 * (online + g.trace.scores + 4 * (t as u64 * VOCAB as u64 + id));
+                let v = cp.greedy(&g, &winners, &coordinate(a + 31));
+                let mut weight = at(&cp.score, id);
+                if id == winners[t] as u64 {
+                    weight -= mass(&cp.score, VOCAB);
+                }
+                assert_eq!(
+                    v.bits,
+                    row * weight
+                        * (cp.mix[6] * at(&cp.score_endpoint, ((t as u64) << 18) + id) - cp.mix[5])
+                );
+            }
         }
     }
 }

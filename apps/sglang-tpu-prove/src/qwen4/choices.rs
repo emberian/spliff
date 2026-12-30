@@ -84,10 +84,7 @@ pub fn check_trace(dir: &Path, plan: &crate::descriptor::TracePlan, ids: &[u32; 
     let mut packed = BufReader::new(std::fs::File::open(dir.join("choices"))?);
     let mut actual = Vec::new();
     let mut expected = Vec::new();
-    let mut compare = |c: Cone| -> Result<()> {
-        check(&c)?;
-        expected.clear();
-        pack(&c, &mut expected)?;
+    let mut compare = |expected: &[u8]| -> Result<()> {
         actual.resize(expected.len(), 0);
         packed.read_exact(&mut actual)?;
         if actual != expected {
@@ -102,13 +99,21 @@ pub fn check_trace(dir: &Path, plan: &crate::descriptor::TracePlan, ids: &[u32; 
         raw.seek(SeekFrom::Start(block.probabilities))?;
         for row in ranks {
             let scores = read_scores(&mut raw, EXPERTS)?;
-            compare(router(&scores, &row.map(usize::from))?)?;
+            let c = router(&scores, &row.map(usize::from))?;
+            check(&c)?;
+            expected.clear();
+            pack(&c, &mut expected)?;
+            compare(&expected)?;
         }
     }
     raw.seek(SeekFrom::Start(plan.scores))?;
     for &winner in &ids[48..] {
         let scores = read_scores(&mut raw, VOCAB)?;
-        compare(greedy(&scores, winner as usize)?)?;
+        expected.clear();
+        for m in greedy(&scores, winner as usize)? {
+            expected.extend(m.to_le_bytes());
+        }
+        compare(&expected)?;
     }
     if raw.read(&mut [0])? != 0 || packed.read(&mut [0])? != 0 {
         return Err("trailing private trace bytes".into());
@@ -134,7 +139,9 @@ pub fn audit(mut src: impl Read, path: Option<&Path>) -> Result<()> {
     }
     let mut bits = 0;
     let mut equations = 0;
+    let mut products = 0;
     let mut inspect = |c: Cone| {
+        products += c.products.len();
         bits += c.bits;
         equations += c.gates.len();
         check(&c)?;
@@ -153,7 +160,14 @@ pub fn audit(mut src: impl Read, path: Option<&Path>) -> Result<()> {
         let scores = read_scores(&mut src, VOCAB)?;
         let mut id = [0; 4];
         src.read_exact(&mut id)?;
-        inspect(greedy(&scores, u32::from_le_bytes(id) as usize)?)?;
+        let margins = greedy(&scores, u32::from_le_bytes(id) as usize)?;
+        equations += margins.len();
+        bits += 32 * margins.len();
+        if let Some(dst) = output.as_mut() {
+            for m in margins {
+                dst.write_all(&m.to_le_bytes())?;
+            }
+        }
     }
     if src.read(&mut [0])? != 0 {
         return Err("trailing choice bytes".into());
@@ -161,7 +175,7 @@ pub fn audit(mut src: impl Read, path: Option<&Path>) -> Result<()> {
     if let Some(mut dst) = output {
         dst.flush()?;
     }
-    println!("{{\"router_rows\":2560,\"greedy_rows\":16,\"vocab\":{VOCAB},\"equations\":{equations},\"witness_bits\":{bits}}}");
+    println!("{{\"router_rows\":2560,\"greedy_rows\":16,\"vocab\":{VOCAB},\"equations\":{equations},\"router_products\":{products},\"witness_bits\":{bits}}}");
     Ok(())
 }
 
@@ -176,31 +190,28 @@ mod tests {
         assert!(scores.windows(2).all(|a| a[0] <= a[1]));
         assert_eq!(scores[2], scores[3]);
         assert!(order(f32::NAN).is_err() && order(f32::INFINITY).is_err());
-        check(&greedy(&scores[..4], 2).unwrap()).unwrap();
-        assert!(check(&greedy(&scores[..4], 3).unwrap()).is_err());
-        assert!(check(&greedy(&scores, 0).unwrap()).is_err());
+        assert_eq!(greedy(&scores[..4], 2).unwrap()[2], 0);
+        assert!(greedy(&scores[..4], 3).is_err());
+        assert!(greedy(&scores, 0).is_err());
         assert!(greedy(&scores, 6).is_err());
     }
 
     #[test]
     fn packed_witness_matches_every_cell() {
         let scores = [0; EXPERTS];
-        for c in [
-            router(&scores, &[0, 1, 2, 3, 4, 5, 6, 7]).unwrap(),
-            greedy(&[u32::MAX, 0, 0x8070_3020], 0).unwrap(),
-        ] {
-            check(&c).unwrap();
-            let mut buf = Vec::new();
-            pack(&c, &mut buf).unwrap();
-            assert_eq!(buf.len(), c.bits.div_ceil(8));
-            for (cell, value) in c.cells.iter().zip(&c.values) {
-                for j in 0..cell.bits {
-                    let b = (cell.start + j) as usize;
-                    assert_eq!(
-                        (buf[b / 8] >> (b % 8)) & 1,
-                        ((value + cell.bias) >> j) as u8 & 1
-                    );
-                }
+        let c = router(&scores, &[0, 1, 2, 3, 4, 5, 6, 7]).unwrap();
+        assert_eq!((c.bits, c.gates.len(), c.products.len()), (21064, 416, 792));
+        check(&c).unwrap();
+        let mut buf = Vec::new();
+        pack(&c, &mut buf).unwrap();
+        assert_eq!(buf.len(), c.bits.div_ceil(8));
+        for (cell, value) in c.cells.iter().zip(&c.values) {
+            for j in 0..cell.bits {
+                let b = (cell.start + j) as usize;
+                assert_eq!(
+                    (buf[b / 8] >> (b % 8)) & 1,
+                    ((value + cell.bias) >> j) as u8 & 1
+                );
             }
         }
     }
@@ -222,5 +233,25 @@ mod tests {
         ] {
             assert!(check(&router(&scores, &bad).unwrap()).is_err());
         }
+    }
+
+    #[test]
+    fn ordered_keys_are_bound_to_ids_even_if_the_set_is_unchanged() {
+        let scores = std::array::from_fn::<_, EXPERTS, _>(|i| (i as u32 * 13) % 256);
+        let mut order: Vec<_> = (0..EXPERTS).collect();
+        order.sort_unstable_by_key(|&i| std::cmp::Reverse(scores[i]));
+        let mut ids: [usize; K] = order[..K].try_into().unwrap();
+        let mut honest = router(&scores, &ids).unwrap();
+        check(&honest).unwrap();
+
+        // Copy a consistent permutation of both rank factors, IDs and
+        // modular powers. Keep the sorted keys, gaps and mask untouched.
+        ids.swap(0, 6);
+        let swapped = router(&scores, &ids).unwrap();
+        let prefix = K * (2 * crate::q4_choice_template::SIDE + 1);
+        let powers = honest.cells.len() - 3 * K * (K - 1);
+        honest.values[..prefix].copy_from_slice(&swapped.values[..prefix]);
+        honest.values[powers..].copy_from_slice(&swapped.values[powers..]);
+        assert!(check(&honest).is_err());
     }
 }

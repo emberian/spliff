@@ -108,7 +108,7 @@ impl Coeff {
             embed: draw(m.sh.d),
             gate: draw(c.gates.len()),
             lut: draw(c.lookups.len()),
-            winner: draw(m.sh.vocab * c.answers.len()),
+            winner: draw((m.sh.vocab - 1) * c.answers.len()),
         }
     }
 }
@@ -1139,10 +1139,14 @@ pub fn adjoint(c: &Cone, m: &Model, a: Coeff, mut s: Adjoint) {
     for (z, &winner) in c.answers.iter().enumerate() {
         let t = n - c.answers.len() + z;
         for (j, u) in logits.iter().enumerate() {
-            let x = s.linear * a.winner[z * m.sh.vocab + j];
+            if j == winner {
+                continue;
+            }
+            let slot = j - usize::from(j > winner);
+            let x = s.linear * a.winner[z * (m.sh.vocab - 1) + slot];
             spike(&mut s, c, base, &spans, logits[winner].i as usize, t, x);
             spike(&mut s, c, base, &spans, u.i as usize, t, -x);
-            spike(&mut s, c, base, &spans, c.slack + j, t, -x);
+            spike(&mut s, c, base, &spans, c.slack + slot, t, -x);
             if j < winner {
                 s.f.v += x;
             }
