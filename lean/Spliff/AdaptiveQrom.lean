@@ -1,5 +1,5 @@
 import PositiveConeGram.Reduction
-import Spliff.LeafSumcheck
+import Spliff.SystemTheorems
 
 /-!
 Finite public coins, state restoration and quantum oracle reductions.
@@ -9,7 +9,7 @@ on different elementary outcomes (the two zero encodings in Bin1). A tape
 has weight the reciprocal product of the branching factors along that tape.
 The quantum experiment uses exact Gaussian rational amplitudes.
 
-The concrete game tracks discrepancies under canonical openings. It gives
+The residual game tracks discrepancies under canonical openings. It gives
 an upper bound by allowing arbitrary authenticated changes of subcube data
 that preserve the claim gap. The leaf verifier embeds directly. For outer
 hops the field hypothesis matters. The existing OuterCascade.Hop uses
@@ -20,7 +20,12 @@ bilinear mixer. With fresh = false, faithful mixing is a condition.
 All oracle registers are finite. We sum over the entire function space.
 The compressed analysis keeps one orthogonal decomposition per address.
 The reprogramming simulator includes both query measurements and the
-terminal output branch. Cryptographic advantages are kept separate.
+terminal output branch. The final theorems use the composed CONE1 verifier
+with a single binary outer fold. Its mixed port, linear and transpose
+equations are authenticated under the inner key, so the additional tail
+rate is 2^(-kOut), with no field assumption on the outer ring. These
+theorems concern the ideal typed oracle and exact draws. They make no
+identification with a particular byte hash, sampler or multi-hop variant.
 -/
 
 namespace Spliff.AdaptiveQrom
@@ -3139,25 +3144,6 @@ private theorem check_cap (a : Anchor) (fresh : Bool) (i : Nat) (hi : 2 ≤ i) :
   | _+3 => exact Rat.le_refl
 
 
-/-- A real-game success probability is itself an oracle experiment. -/
-structure Game (W X : Type) [Register W] [Register X] (N : Nat) [NeZero N] where
-  alg : RealQromAlg W X N
-  win : Oracle X N → Basis W X N → Bool
-
-def Game.chance (G : Game W X N) := winProb G.alg G.win
-
-theorem Game.chance_le_one (G : Game W X N) : G.chance ≤ 1 := by
-  refine Rat.le_trans (avg_mono Quantum.opos (g := fun _ => 1) ?_) ?_
-  · intro H _
-    rw [← runQrom_unit G.alg H]
-    apply rsum_le
-    intro s _
-    split
-    · exact Rat.le_refl
-    · exact nn _
-  · rw [avg_const Quantum.opos]
-    exact Rat.le_refl
-
 /-- The projection and Gram challenges are the two opening rounds. The
 optional mixer and all field checks are covered by the compressed bound.
 The opening term is an explicit probability, with no fork sequence. -/
@@ -3174,43 +3160,1624 @@ theorem spliff_composed_multiround_qrom_soundness
   exact E.adaptive (a.sound pin hB ht bad fresh) 2 lo (frac_nonneg _)
     (fun i _ hi => check_cap a fresh i hi)
 
+
+/-! The deployed route below never switches keys. Counting applies to the
+whole short box, including the blinding coordinates. It characterizes the
+capacity obstruction only. A zero matrix can meet the size test and still
+identify distinct short inputs. -/
+namespace CommitmentKey
+
+def joinVec (n : Nat) (w r : Vec) : Vec := fun i => if i < n then w i else r (i-n)
+
+def joint (k : CommitmentKey) (n : Nat) : Key :=
+  { k.main with A := fun j => joinVec n (k.main.A j) (k.blind j) }
+
+private theorem join_ip (n m : Nat) (a b w r : Vec) :
+    ip (n+m) (joinVec n a b) (joinVec n w r) = ip n a w + ip m b r := by
+  induction m with
+  | zero =>
+    simp only [ip, Nat.add_zero, sumR, Int.add_zero]
+    apply sumR_congr_ext
+    intro i hi
+    simp [joinVec,hi]
+  | succ m ih =>
+    unfold ip at *
+    rw [Nat.add_succ, sumR, ih, sumR, Int.add_assoc]
+    simp [joinVec, Nat.not_lt.mpr (Nat.le_add_right n m)]
+
+theorem packed {k : CommitmentKey} {n : Nat} {c w r : Vec} (h : k.Opens n c w r) :
+    Small (n+k.width) k.bound (joinVec n w r) ∧
+    ∀ j, j < k.main.rows → (k.joint n).apply (n+k.width) (joinVec n w r) j = c j := by
+  constructor
+  · intro i hi
+    unfold joinVec
+    split
+    · exact h.1 i ‹_›
+    · exact h.2.1 _ (by omega)
+  · intro j hj
+    unfold Key.apply joint
+    simp only [join_ip]
+    exact h.2.2 j hj
+
+/-- The exact cardinalities come from enumerating all base-(2b+1) strings
+and all base-q images. No entropy or asymptotic estimate is involved. -/
+theorem InjectiveOnShort.capacity {k : CommitmentKey} {n : Nat}
+    (inj : k.InjectiveOnShort n) (hq : 0 < k.main.q) :
+    (2*k.bound+1)^(n+k.width) ≤ k.main.q^k.main.rows := by
+  letI : NeZero k.main.q := ⟨Nat.ne_of_gt hq⟩
+  let D := Oracle (Fin (n+k.width)) (2*k.bound+1)
+  let v (x : D) : Vec := fun i =>
+    if h : i < n+k.width then ((x ⟨i,h⟩).val : Int) - k.bound else 0
+  let w (x : D) : Vec := v x
+  let r (x : D) : Vec := fun j => v x (n+j)
+  let c (x : D) : Vec := fun j =>
+    (ip n (k.main.A j) (w x) + ip k.width (k.blind j) (r x)) % (k.main.q : Int)
+  have sm (x : D) (i : Nat) : (v x i).natAbs ≤ k.bound := by
+    unfold v
+    split
+    · next h => have := (x ⟨i,h⟩).isLt; omega
+    · simp
+  have valid (x : D) : k.Opens n (c x) (w x) (r x) :=
+    ⟨fun i _ => sm x i, fun i _ => sm x (n+i), fun _ _ => rfl⟩
+  have pos : 0 < (k.main.q : Int) := by omega
+  have range (x : D) (i : Nat) : 0 ≤ c x i ∧ c x i < (k.main.q : Int) :=
+    ⟨Int.emod_nonneg _ (by omega), Int.emod_lt_of_pos _ pos⟩
+  let f (x : D) : Oracle (Fin k.main.rows) k.main.q := fun j =>
+    ⟨(c x j.val).toNat, by have := range x j.val; omega⟩
+  have nd : ((enum D).map f).Nodup := by
+    apply List.pairwise_map.mpr
+    apply (Register.nodup (S := D)).imp
+    intro x y ne eq
+    have op : k.Opens n (c x) (w y) (r y) := by
+      refine ⟨(valid y).1,(valid y).2.1,fun j hj => ?_⟩
+      change c y j = c x j
+      have e : (c x j).toNat = (c y j).toNat := congrArg Fin.val (congrFun eq ⟨j,hj⟩)
+      have := range x j
+      have := range y j
+      omega
+    obtain ⟨hw,hr⟩ := inj _ _ _ _ _ (valid x) op
+    apply ne
+    funext i
+    have e : v x i.val = v y i.val := by
+      by_cases hi : i.val < n
+      · exact hw _ hi
+      · have e := hr (i.val-n) (by omega)
+        simpa only [r,Nat.add_sub_of_le (Nat.le_of_not_gt hi)] using e
+    simp only [v,i.isLt,↓reduceDIte,Fin.eta] at e
+    exact Fin.ext (by omega)
+  have le := nd.length_le_of_subset (l₂ := allOracles (Fin k.main.rows) k.main.q)
+    (fun _ _ => Register.full _)
+  rw [List.length_map,show (enum D).length = (2*k.bound+1)^(n+k.width) by
+    rw [show enum D = allOracles (Fin (n+k.width)) (2*k.bound+1) from rfl,
+      allOracles_length,show (enum (Fin (n+k.width))).length = _ from List.length_finRange],
+    allOracles_length,show (enum (Fin k.main.rows)).length = _ from List.length_finRange] at le
+  exact le
+
+theorem InjectiveOnShort.noncompressing {k : CommitmentKey} {M : Nat}
+    (inj : k.InjectiveOnShort M) (hq : 0 < k.main.q) :
+    (2*k.bound+1)^M ≤ k.main.q^k.main.rows := by
+  have h := inj.capacity hq
+  rw [Nat.pow_add] at h
+  exact Nat.le_trans (Nat.le_mul_of_pos_right _ (Nat.pow_pos (by omega))) h
+
+theorem compressing_excludes_injectivity (k : CommitmentKey) (n : Nat)
+    (hq : 0 < k.main.q) (small : k.main.q^k.main.rows < (2*k.bound+1)^(n+k.width)) :
+    ¬ k.InjectiveOnShort n := fun inj => Nat.not_le_of_lt small (inj.capacity hq)
+
+/-- Even at equality of the two cardinalities, the zero matrix fails. -/
+theorem capacity_not_sufficient :
+    let k : CommitmentKey := ⟨⟨3,1,fun _ _ => 0⟩,fun _ _ => 0,0,1⟩
+    (2*k.bound+1)^(1+k.width) = k.main.q^k.main.rows ∧ ¬ k.InjectiveOnShort 1 := by
+  intro k
+  refine ⟨rfl,fun inj => ?_⟩
+  have op (x : Int) (hx : x.natAbs ≤ 1) :
+      k.Opens 1 (fun _ => 0) (fun _ => x) (fun _ => 0) := by
+    refine ⟨fun _ _ => hx,fun _ _ => Nat.zero_le _,fun j _ => ?_⟩
+    simp [k,ip,sumR]
+  exact (by decide : (0 : Int) ≠ 1)
+    ((inj _ _ _ _ _ (op 0 (by decide)) (op 1 (by decide))).1 0 (by decide))
+
+end CommitmentKey
+
+
+/-! An opening measurement between two parts of a circuit. The record is
+private to the experiment. Later work can mix the original opening register
+arbitrarily, but acts independently on each record slice. -/
+namespace Quantum
+
+variable {D : Nat} [NeZero D]
+
+def recordState (i : Fin D) (s : Basis W X N) : Basis (Fin D × W) X N :=
+  ((i,s.1),s.2)
+
+def forget (t : Basis (Fin D × W) X N) : Basis W X N := (t.1.2,t.2)
+
+omit [DecidableEq X] [NeZero N] [NeZero D] in
+private theorem record_sum (f : Basis (Fin D × W) X N → Rat) :
+    ((enum _).map f).sum =
+      ((enum (Fin D)).map fun i =>
+        ((enum (Basis W X N)).map fun s => f (recordState i s)).sum).sum := by
+  simp only [sum_pair,recordState]
+
+def sliceAt (v : State (Fin D × W) X N) (i : Fin D) : State W X N :=
+  fun s => v (recordState i s)
+
+def Work.lift (g : Work W X N) (D : Nat) : Work (Fin D × W) X N where
+  apply v t := g.apply (sliceAt v t.1.1) (forget t)
+  unitary := by
+    intro v w
+    have e (i : Fin D) := g.unitary (sliceAt v i) (sliceAt w i)
+    apply ComplexQ.ext
+    · rw [inner,inner]
+      simp only [ComplexQ.sum,record_sum (D := D) (W := W)]
+      exact congrArg List.sum (List.map_congr_left fun i _ => congrArg ComplexQ.re (e i))
+    · rw [inner,inner]
+      simp only [ComplexQ.sum,record_sum (D := D) (W := W)]
+      exact congrArg List.sum (List.map_congr_left fun i _ => congrArg ComplexQ.im (e i))
+
+/-- Controlled addition of the computational-basis label, with a clean
+record on entry. This is a permutation on the entire enlarged space. -/
+def copyLabel (label : Basis W X N → Fin D) : Work (Fin D × W) X N where
+  apply v t := v (recordState (t.1.1 - label (forget t)) (forget t))
+  unitary := by
+    let p (t : Basis (Fin D × W) X N) := recordState (t.1.1 - label (forget t)) (forget t)
+    let q (t : Basis (Fin D × W) X N) := recordState (t.1.1 + label (forget t)) (forget t)
+    have inv (t) : q (p t) = t := by simp [p,q,recordState,forget,sub_add]
+    have rev (t) : p (q t) = t := by simp [p,q,recordState,forget,add_sub]
+    intro v w
+    exact ComplexQ.ext (reindex _ Register.nodup Register.full p q inv rev
+      (fun t => (conj (v t) * w t).re)) (reindex _ Register.nodup Register.full p q inv rev
+      (fun t => (conj (v t) * w t).im))
+
+omit [DecidableEq X] [NeZero N] [NeZero D] in
+private theorem slice_evolve (v : State (Fin D × W) X N) (H : Oracle X N)
+    (gs : List (Work W X N)) (i : Fin D) :
+    sliceAt (evolve v H (gs.map (·.lift D))) i = evolve (sliceAt v i) H gs := by
+  induction gs with
+  | nil => rfl
+  | cons g gs ih =>
+    rw [List.map_cons,evolve,evolve,← ih]
+    rfl
+
+def RealQromAlg.record (A : RealQromAlg W X N) (D : Nat) [NeZero D] :
+    RealQromAlg (Fin D × W) X N where
+  psi0 t := if t.1.1 = 0 then A.psi0 (forget t) else 0
+  unit := by
+    rw [normSqVec,record_sum]
+    have e (i : Fin D) :
+        normSqVec (enum (Basis W X N)) (fun s => if i = 0 then A.psi0 s else 0) =
+          if i = 0 then 1 else 0 := by
+      split
+      · exact A.unit
+      · simp only [normSqVec,norm_zero,rsum_const,Rat.mul_zero]
+    change ((enum (Fin D)).map fun i => normSqVec (enum (Basis W X N))
+      (fun s => if i = 0 then A.psi0 s else 0)).sum = _
+    simp only [e]
+    exact single _ Register.nodup _ (Register.full _) _
+  first := A.first.lift D
+  steps := A.steps.map (·.lift D)
+
+omit [DecidableEq X] [NeZero N] in
+theorem evolve_unitary (H : Oracle X N) (gs : List (Work W X N)) :
+    IsUnitary (enum (Basis W X N)) (fun v => evolve v H gs) := by
+  intro u v
+  induction gs with
+  | nil => rfl
+  | cons g gs ih =>
+    change inner _ (evolve u H (g::gs)) (evolve v H (g::gs)) = _
+    rw [evolve,evolve,g.unitary,qromOracle_isUnitary,ih]
+
+omit [DecidableEq X] in
+private theorem record_run (A : RealQromAlg W X N) (H : Oracle X N) (i : Fin D) :
+    sliceAt (runQrom (A.record D) H) i = if i = 0 then runQrom A H else fun _ => 0 := by
+  unfold runQrom
+  rw [show (A.record D).steps = A.steps.map (·.lift D) from rfl, slice_evolve]
+  change evolve (A.first.apply (fun s => if i = 0 then A.psi0 s else 0)) H A.steps = _
+  split
+  · rfl
+  · rw [A.first.unitary.zero Register.full]
+    exact (evolve_unitary H A.steps).zero Register.full
+
+def Work.thenDo (f g : Work W X N) : Work W X N :=
+  ⟨fun v => g.apply (f.apply v),fun u v => (g.unitary _ _).trans (f.unitary u v)⟩
+
+/-- Steps are stored last gate first. Fuse at the cut, without an extra
+query even if the cut precedes the first query. -/
+def RealQromAlg.follow (A : RealQromAlg W X N) (g : Work W X N)
+    (gs : List (Work W X N)) : RealQromAlg W X N :=
+  match A.steps with
+  | [] => {A with first := A.first.thenDo g, steps := gs}
+  | h::t => {A with steps := gs ++ (h.thenDo g :: t)}
+
+omit [DecidableEq X] in
+theorem RealQromAlg.follow_length (A : RealQromAlg W X N) (g : Work W X N)
+    (gs : List (Work W X N)) :
+    (A.follow g gs).steps.length = gs.length + A.steps.length := by
+  unfold follow
+  split <;> simp_all
+
+omit [DecidableEq X] in
+theorem RealQromAlg.follow_run (A : RealQromAlg W X N) (g : Work W X N)
+    (gs : List (Work W X N)) (H : Oracle X N) :
+    runQrom (A.follow g gs) H = evolve (g.apply (runQrom A H)) H gs := by
+  have app (v : State W X N) (t : List (Work W X N)) :
+      evolve v H (gs ++ t) = evolve (evolve v H t) H gs := by
+    induction gs with
+    | nil => rfl
+    | cons _ _ ih => rw [List.cons_append,evolve,evolve,ih]
+  unfold follow runQrom
+  split
+  · next h => rw [h]; rfl
+  · next h => rw [h]; exact app _ _
+
+end Quantum
+
+/-- The label indexes the joint (message, randomness) register. The SPLIFF
+specialization below checks opening validity and preservation of classical C.
+The second unitary stage may include further superposition queries. -/
+structure UnruhCollapsingGame (W X : Type) [Register W] [Register X]
+    (N D : Nat) [NeZero N] where
+  prepare : RealQromAlg W X N
+  label : Basis W X N → Fin D
+  resume : Work W X N
+  later : List (Work W X N)
+
+namespace UnruhCollapsingGame
+variable {D : Nat} [NeZero D] (U : UnruhCollapsingGame W X N D)
+
+def A := U.prepare.follow U.resume U.later
+
+def measured := (U.prepare.record D).follow
+  ((copyLabel U.label).thenDo (U.resume.lift D)) (U.later.map (·.lift D))
+
+omit [DecidableEq X] in
+theorem same_queries : U.measured.steps.length = U.A.steps.length := by
+  simp only [A,measured,RealQromAlg.follow_length,RealQromAlg.record,List.length_map]
+
+def project (i : Fin D) (v : State W X N) : State W X N :=
+  fun s => if i = U.label s then v s else 0
+
+def suffix (H : Oracle X N) (v : State W X N) :=
+  evolve (U.resume.apply v) H U.later
+
+def branch (H : Oracle X N) (i : Fin D) :=
+  U.suffix H (U.project i (runQrom U.prepare H))
+
+omit [DecidableEq X] in
+theorem measured_amplitude (H : Oracle X N) (i : Fin D) :
+    sliceAt (runQrom U.measured H) i = U.branch H i := by
+  rw [measured,RealQromAlg.follow_run,slice_evolve]
+  have e : sliceAt ((copyLabel U.label).apply (runQrom (U.prepare.record D) H)) i =
+      U.project i (runQrom U.prepare H) := by
+    funext s
+    change sliceAt (runQrom (U.prepare.record D) H) (i - U.label s) s = _
+    rw [Quantum.record_run]
+    have sub : i - U.label s = 0 ↔ i = U.label s := by
+      constructor
+      · intro h
+        rw [← Quantum.sub_add i (U.label s),h,Fin.zero_add]
+      · intro h
+        rw [h,Fin.sub_self]
+    simp only [sub,project]
+    split <;> rfl
+  exact congrArg (fun v => U.suffix H v) e
+
+omit [DecidableEq X] [NeZero D] in
+theorem coherent_amplitude (H : Oracle X N) :
+    runQrom U.A H = fun s => ComplexQ.sum (enum (Fin D)) fun i => U.branch H i s := by
+  have decomp (v : State W X N) :
+      (fun s => ComplexQ.sum (enum (Fin D)) fun i => U.project i v s) = v := by
+    funext s
+    apply ComplexQ.ext <;> simp only [ComplexQ.sum,project,apply_ite,re_zero,im_zero] <;>
+      exact Quantum.single _ Register.nodup _ (Register.full _) _
+  have un : IsUnitary (enum (Basis W X N)) (U.suffix H) :=
+    fun u v => ((evolve_unitary H U.later) _ _).trans (U.resume.unitary u v)
+  rw [A,RealQromAlg.follow_run]
+  exact (congrArg (U.suffix H) (decomp (runQrom U.prepare H)).symm).trans
+    (un.map_sum Register.full _ _)
+
+
+variable (test : Oracle X N → Basis W X N → Bool)
+
+/-- Coherent amplitudes are summed before the Born rule. -/
+def unobserved := avg (allOracles X N) fun H =>
+  normSqOn (enum (Basis W X N)) (test H) fun s =>
+    ComplexQ.sum (enum (Fin D)) fun i => U.branch H i s
+
+/-- Lüders measurement with the outcome forgotten by the distinguisher.
+These are unnormalized branches, so there is no postselection factor. -/
+def observed := avg (allOracles X N) fun H =>
+  ((enum (Fin D)).map fun i =>
+    normSqOn (enum (Basis W X N)) (test H) (U.branch H i)).sum
+
+def collapsingAdv := (U.unobserved test - U.observed test).abs
+
+omit [NeZero D] in
+theorem unobserved_eq : U.unobserved test = winProb U.A test := by
+  simp only [winProb,unobserved,coherent_amplitude]
+
+theorem observed_eq : U.observed test =
+    winProb U.measured (fun H s => test H (forget s)) := by
+  unfold observed winProb
+  apply congrArg (avg _)
+  funext H
+  rw [normSqOn,Quantum.record_sum]
+  simp only [← U.measured_amplitude, sliceAt, normSqOn, forget, recordState]
+  rfl
+
+theorem shift :
+    winProb U.A test ≤ U.collapsingAdv test +
+      winProb U.measured (fun H s => test H (forget s)) ∧
+    winProb U.measured (fun H s => test H (forget s)) ≤ U.collapsingAdv test +
+      winProb U.A test := by
+  rw [← U.unobserved_eq, ← U.observed_eq]
+  have bound (x y : Rat) : x ≤ (x-y).abs + y := by
+    have le : x-y ≤ (x-y).abs := by
+      rcases (Rat.le_total : 0 ≤ x-y ∨ x-y ≤ 0) with h | h
+      · rw [Rat.abs_of_nonneg h]; exact Rat.le_refl
+      · rw [Rat.abs_of_nonpos h]
+        exact Rat.le_trans h (by simpa only [Rat.neg_zero] using Rat.neg_le_neg h)
+    simpa only [Rat.sub_add_cancel] using (Rat.add_le_add_right (c := y)).mpr le
+  exact ⟨bound _ _,by unfold collapsingAdv; rw [← Rat.abs_neg,Rat.neg_sub]; exact bound _ _⟩
+
+end UnruhCollapsingGame
+
+
+/-! Fiat–Shamir for the composed, padded CONE1 verifier. The public
+statement is fixed for the oracle domain. Matrices J, α and D are stored
+by column of the draw (J by projection row). The verifier transposes α
+and D. No short opening, residual, truth polynomial or simulator event
+is an input to the public verifier. -/
+open PositiveConeGram.GameExtractor PositiveConeGram.TopLevel
+open Spliff.System Spliff.Circuits
+
+structure FsStatement where
+  gp : GramParams
+  m : Nat
+  kOut : Nat
+  bG : Nat
+  bV : Nat
+  bOuter : Nat
+  outerKey : OuterCascade.ModuleKey
+  bytes : ByteArray
+  shared : Nat → Bool
+  input : Nat → Nat → Bool
+  output : Nat → Nat → Bool
+  key : CommitmentKey
+  n : Nat
+
+structure FsFold where
+  C : Mat
+  J : Mat
+  Y : Mat
+  G : Mat
+  A : Mat
+  T : Mat
+
+abbrev History := List (Quad Fp3 × Fp3)
+
+inductive FsInput where
+  | projection (C : Mat)
+  | gram (C J Y G : Mat)
+  | mixer (f : FsFold)
+  | check (f : FsFold) (b : Mix) (previous : History) (q : Quad Fp3)
+  | outer (f : FsFold) (b : Mix) (rounds : History) (post : Mat)
+
+/-- Only the quadratics along the supplied path are used. History, like
+the residual trace, stores the most recent pair first. -/
+def history (prev : History) (P : Strategy Fp3) : List Fp3 → History
+  | [] => prev
+  | x::xs => history ((P [],x)::prev) (afterRound P x) xs
+
+structure FsTranscript where
+  f : FsFold
+  b : Mix
+  qs : Array (Quad Fp3)
+  rs : List Fp3
+  post : Mat
+  D : Mat
+  Z : Mat
+
+def FsTranscript.strategy (t : FsTranscript) : Strategy Fp3 :=
+  fun prev => t.qs[prev.length]?.getD ⟨0,0,0⟩
+
+def FsTranscript.outerInput (t : FsTranscript) :=
+  FsInput.outer t.f t.b (history [] t.strategy t.rs) t.post
+
+def FsTranscript.gramInput (t : FsTranscript) := FsInput.gram t.f.C t.f.J t.f.Y t.f.G
+
+def FsStatement.publicCheck (p : FsStatement) (t : FsTranscript) :=
+  verifyComposedSuccinctSpliff p.gp p.m p.kOut p.bG p.bV p.bOuter p.outerKey p.bytes
+    p.shared p.input p.output (p.key.joint p.n).A t.f.J t.f.C t.f.Y t.f.G (matOfCols t.f.A)
+    t.f.T (fun i => t.b.1.getD i 0) (fun i => t.b.2.getD i 0) t.strategy t.rs t.post
+    (matOfCols t.D) t.Z
+
+def FsStatement.projections (p : FsStatement) := matrices bin p.gp.M p.gp.nProj
+def FsStatement.folds (p : FsStatement) := matrices (box p.gp.bAlpha.toNat) p.gp.K p.gp.tau
+def FsStatement.outerCoins (p : FsStatement) := matrices [0,1] p.gp.tau p.kOut
+
+/-- A common response modulus, for example the product of the five lengths.
+Repetitions preserve the double encoding of zero in Bin1. -/
+def FsStatement.Fits (p : FsStatement) (N : Nat) :=
+  p.projections.length ∣ N ∧ p.folds.length ∣ N ∧ (mixers p.gp.tau).length ∣ N ∧
+  fieldCoins.length ∣ N ∧ p.outerCoins.length ∣ N
+
+def FsStatement.answerSize (p : FsStatement) :=
+  p.projections.length * p.folds.length * (mixers p.gp.tau).length *
+    fieldCoins.length * p.outerCoins.length
+
+theorem FsStatement.answerSize_spec (p : FsStatement) :
+    0 < p.answerSize ∧ p.Fits p.answerSize := by
+  have field : 0 < fieldCoins.length := by rw [fieldCoins_spec.2]; exact Nat.pow_pos (by decide)
+  have mix : 0 < (mixers p.gp.tau).length := by
+    simp only [mixers,List.length_flatMap,List.length_map,nat_sum_const,tuples_size]
+    exact Nat.mul_pos (Nat.pow_pos field) (Nat.pow_pos field)
+  constructor
+  · unfold answerSize
+    refine Nat.mul_pos (Nat.mul_pos (Nat.mul_pos (Nat.mul_pos ?_ ?_) mix) field) ?_
+    · rw [projections,matrix_size]; exact Nat.pow_pos (by decide)
+    · rw [folds,matrix_size]; exact Nat.pow_pos (by simp [box])
+    · rw [outerCoins,matrix_size]; exact Nat.pow_pos (by decide)
+  · have extend {a b : Nat} (c : Nat) (h : a ∣ b) : a ∣ b*c :=
+      Nat.dvd_trans h (Nat.dvd_mul_right _ _)
+    exact ⟨extend _ (extend _ (extend _ (Nat.dvd_mul_right _ _))),
+      extend _ (extend _ (extend _ (Nat.dvd_mul_left _ _))),
+      extend _ (extend _ (Nat.dvd_mul_left _ _)),extend _ (Nat.dvd_mul_left _ _),
+      Nat.dvd_mul_left _ _⟩
+
+def draw (l : List α) (h : l.length ∣ N) := decode l (N / l.length) (Nat.mul_div_cancel' h).symm
+
+/-- Only reachable, finite encodings have to round-trip. In particular
+there is no injection assumption from infinite matrices into a register.
+The checked left inverse enforces domain separation and prefix binding. -/
+structure FsCodec (X : Type) where
+  addr : FsInput → X
+  read : X → FsInput
+
+namespace FsCodec
+variable (c : FsCodec X) (p : FsStatement) (fit : p.Fits N)
+
+def At (H : Oracle X N) (x : FsInput) (d : Fin N → α) (z : α) :=
+  c.read (c.addr x) = x ∧ z = d (H (c.addr x))
+
+def Checks (H : Oracle X N) (f : FsFold) (b : Mix) (prev : History)
+    (P : Strategy Fp3) : List Fp3 → Prop
+  | [] => True
+  | x::xs => c.At H (.check f b prev (P [])) (draw fieldCoins fit.2.2.2.1) x ∧
+    Checks H f b ((P [],x)::prev) (afterRound P x) xs
+
+def Linked (H : Oracle X N) (t : FsTranscript) :=
+  c.At H (.projection t.f.C) (draw p.projections fit.1) t.f.J ∧
+  c.At H t.gramInput (draw p.folds fit.2.1) t.f.A ∧
+  c.At H (.mixer t.f) (draw (mixers p.gp.tau) fit.2.2.1) t.b ∧
+  c.Checks p fit H t.f t.b [] t.strategy t.rs ∧
+  c.At H t.outerInput (draw p.outerCoins fit.2.2.2.2) t.D
+
+omit [Register X] [DecidableEq X] [NeZero N] in
+theorem distinct {H : Oracle X N} {t : FsTranscript} (ok : c.Linked p fit H t) :
+    c.addr (.projection t.f.C) ≠ c.addr t.gramInput := by
+  intro eq
+  have h := congrArg c.read eq
+  rw [ok.1.1,ok.2.1.1] at h
+  cases h
+
+open Classical in
+noncomputable def verify (H : Oracle X N) (t : FsTranscript) :=
+  decide (c.Linked p fit H t) && (decide (t.qs.size = p.m) && p.publicCheck t)
+
+end FsCodec
+
+/-- The output is a public proof, with the commitment chosen by the
+algorithm. The same output decoder is used in both quantum experiments. -/
+structure ConcreteFsSpliffGame (W X : Type) [Register W] [Register X]
+    (N : Nat) [NeZero N] where
+  statement : FsStatement
+  fit : statement.Fits N
+  codec : FsCodec X
+  A : RealQromAlg W X N
+  output : Basis W X N → FsTranscript
+
+noncomputable def ConcreteFsSpliffGame.win (G : ConcreteFsSpliffGame W X N)
+    (H : Oracle X N) (s : Basis W X N) :=
+  G.codec.verify G.statement G.fit H (G.output s)
+
+noncomputable def ConcreteFsSpliffGame.chance (G : ConcreteFsSpliffGame W X N)
+    := winProb G.A G.win
+
+
+/-! The analysis uses one reference opening per C, independent of H.
+Every input to a marked predicate is already present in the public prefix.
+In particular the binary test row is fixed before sampling D. -/
+abbrev Opening := Mat × Mat
+
+namespace FsStatement
+
+variable (p : FsStatement) (d : ConeDesc) (ref : Mat → Opening)
+
+def Opens (C : Mat) (o : Opening) :=
+  ∀ i, i < p.gp.K → p.key.Opens p.n (C i) (o.1 i) (o.2 i)
+
+def packOpening (o : Opening) : Mat := fun i => CommitmentKey.joinVec p.n (o.1 i) (o.2 i)
+
+def anchor (C : Mat) : Anchor where
+  gp := p.gp
+  m := p.m
+  hops := []
+  z := p.packOpening (ref C)
+  den := fun _ => 1
+  L := paddedConeLinearOp d p.shared
+  offset := fun _ => coneConstVec d p.shared
+  nPub := d.ties + d.outputs.length
+  L_pub := paddedConePubMatrix d p.shared
+  pubTarget := conePubTarget d p.shared p.input p.output
+
+def leaf (f : FsFold) := (p.anchor d ref f.C).leaf f.G f.A
+def ell : Vec := fun i => sumR (2^p.m) (fun r => paddedConeLinearOp d p.shared r i)
+
+def off (f : FsFold) : Vec := fun j =>
+  sumR (2^p.m) fun r => sumR p.gp.K fun i => coneConstVec d p.shared r * f.A j i
+
+def diag (f : FsFold) : Vec := fun j => sumR p.gp.K fun i => f.G i i * f.A j i
+
+def port (f : FsFold) (r : Nat) : Vec := fun j =>
+  sumR p.gp.K fun i => conePubTarget d p.shared p.input p.output i r * f.A j i
+
+def trans (rs : List Fp3) (k : Nat) :=
+  PositiveConeGram.Composition.transposeApply (2^p.m) (paddedConeLinearOp d p.shared) (Leaf.weights rs k)
+
+/-- All three classes of integer rows authenticated by the final fold. -/
+inductive Row (f : FsFold) (rs : List Fp3) (post : Mat) : Vec → Vec → Prop
+  | linear : Row f rs post (p.ell d) (fun j => p.diag f j - p.off d f j)
+  | publicPort (r : Nat) (hr : r < d.ties + d.outputs.length) :
+      Row f rs post (paddedConePubMatrix d p.shared r) (p.port d f r)
+  | transpose (k : Nat) (hk : k < 3) : Row f rs post (p.trans d rs k) (post k)
+
+def terminal (f : FsFold) (rs : List Fp3) (post : Mat) (l : Nat → Fp3) :=
+  total p.gp.tau fun j => l j * Leaf.pack (fun k => post k j +
+    sumR p.gp.K fun i => f.A j i * ip (2^p.m) (Leaf.weights rs k) (coneConstVec d p.shared))
+
+def rhs (f : FsFold) (r : Nat) : Vec :=
+  fun j => sumR p.gp.K fun i => f.C i r * f.A j i
+
+/-- Only consequences needed from the actual composed verifier. It also
+checks the outer module key, the J equations and the header bounds. -/
+structure PublicFacts (t : FsTranscript) : Prop where
+  len : t.rs.length = p.m
+  symm : IsSymm p.gp.K t.f.G
+  gramBound : ∀ i, i < p.gp.K → ∀ j, j < p.gp.K → (t.f.G i j).natAbs ≤ p.bG
+  wireBound : ∀ r, r < 2^p.m →
+    sumR p.gp.M (fun i => ((paddedConeLinearOp d p.shared r i).natAbs : Int)) *
+      (2 * (p.bOuter : Int)) + (p.gp.K : Int) * p.gp.bAlpha *
+        ((coneConstVec d p.shared r).natAbs : Int) ≤ (p.bV : Int)
+  margin : 2 * (p.leaf d ref t.f).residualEntryBound p.bV p.bG p.gp.bAlpha.toNat < Spliff.p
+  alpha : ∀ i, i < p.gp.K → ∀ j, j < p.gp.tau → (t.f.A j i).natAbs ≤ p.gp.bAlpha.toNat
+  sc : let l := fun i => t.b.1.getD i 0
+       let r := fun i => t.b.2.getD i 0
+       verifyQuadSumcheck ((p.leaf d ref t.f).claimFp3 l r) t.strategy
+         (p.terminal d t.f t.rs t.post l) (p.terminal d t.f t.rs t.post r) t.rs
+  short : ∀ u, u < p.kOut → Small p.gp.M p.bOuter (t.Z u)
+  binds : ∀ u, u < p.kOut → ∀ k, k < nSis p.gp →
+    ip p.gp.M ((p.key.joint p.n).A k) (t.Z u) % (p.gp.q : Int) =
+      ip p.gp.tau (p.rhs t.f k) (t.D u) % (p.gp.q : Int)
+  rows : ∀ u, u < p.kOut → ∀ w y, p.Row d t.f t.rs t.post w y →
+    ip p.gp.M w (t.Z u) = ip p.gp.tau y (t.D u)
+
+set_option maxHeartbeats 900000 in
+theorem unpack (parsed : decodeCone p.bytes = some d) (t : FsTranscript)
+    (ok : p.publicCheck t) : p.PublicFacts d ref t := by
+  unfold publicCheck verifyComposedSuccinctSpliff at ok
+  rw [parsed] at ok
+  simp only [Bool.and_eq_true,decide_eq_true_eq,allRangeBool_eq_true_iff] at ok
+  obtain ⟨⟨⟨⟨⟨⟨⟨⟨shape,_⟩,_⟩,gram⟩,alpha⟩,wb⟩,margin⟩,sc⟩,outer⟩ := ok
+  refine ⟨shape.2.2.2.2,fun i j hi hj => (gram i hi j hj).1,
+    fun i hi j hj => (gram i hi j hj).2,wb,margin,alpha,sc,?_,?_,?_⟩
+  · intro u hu
+    exact (outer u hu).1.1.1.1.1.1
+  · intro u hu
+    exact (outer u hu).1.1.1.1.2
+  · intro u hu w y row
+    obtain ⟨⟨⟨_,lin⟩,ports⟩,post⟩ := outer u hu
+    cases row with
+    | linear =>
+      change ip _ _ _ + ip p.gp.tau (p.off d t.f) (t.D u) =
+        ip p.gp.tau (p.diag t.f) (t.D u) at lin
+      rw [show ip p.gp.tau (fun j => p.diag t.f j - p.off d t.f j) (t.D u) =
+          ip p.gp.tau (p.diag t.f) (t.D u) - ip p.gp.tau (p.off d t.f) (t.D u) by
+            simp only [ip,Int.sub_mul,sumR_sub_ext], ← lin, Int.add_sub_cancel]
+      rfl
+    | publicPort r hr => exact ports r hr
+    | transpose k hk => exact post k hk
+
+def errorRow (f : FsFold) (w y : Vec) : Vec :=
+  fun j => ip p.gp.M w ((p.leaf d ref f).Z j) - y j
+
+def BadRow (f : FsFold) (rs : List Fp3) (post : Mat) :=
+  ∃ v, (∃ w y, p.Row d f rs post w y ∧ v = p.errorRow d ref f w y) ∧
+    IsNonzeroVec p.gp.tau v
+
+private theorem ell_eq (z : Vec) :
+    ip p.gp.M (p.ell d) z = sumR (2^p.m) (fun r => ip p.gp.M (paddedConeLinearOp d p.shared r) z) := by
+  let L := paddedConeLinearOp d p.shared
+  suffices ∀ n, ip p.gp.M (fun i => sumR n (fun r => L r i)) z =
+      sumR n (fun r => ip p.gp.M (L r) z) from this _
+  intro n
+  induction n with
+  | zero =>
+    simp only [ip,sumR,Int.zero_mul]
+    induction p.gp.M <;> simp_all [sumR]
+  | succ n ih =>
+    unfold ip at *
+    simp only [sumR,Int.add_mul,sumR_add_ext,ih]
+
+theorem authenticated (t : FsTranscript) (facts : p.PublicFacts d ref t)
+    (good : ¬p.BadRow d ref t.f t.rs t.post) :
+    let a := p.leaf d ref t.f
+    a.verifyFp3 (fun i => t.b.1.getD i 0) (fun i => t.b.2.getD i 0) t.strategy t.rs := by
+  intro a
+  have eq (w y : Vec) (row : p.Row d t.f t.rs t.post w y) (j : Nat) (hj : j < p.gp.tau) :
+      ip p.gp.M w (a.Z j) = y j := by
+    apply Int.sub_eq_zero.mp
+    exact Classical.byContradiction fun ne =>
+      good ⟨_,⟨_,_,row,rfl⟩,j,hj,ne⟩
+  have term (l : Nat → Fp3) :
+      a.linearClaimFp3 l t.rs = p.terminal d t.f t.rs t.post l := by
+    have h (j : Nat) (hj : j < p.gp.tau) (k : Nat) (hk : k < 3) :
+        ip a.M (PositiveConeGram.Composition.transposeApply (2^p.m) a.L (Leaf.weights t.rs k)) (a.Z j) =
+        t.post k j := by
+      exact eq _ _ (.transpose k hk) j hj
+    unfold Leaf.PerColInstance.linearClaimFp3 terminal
+    change total p.gp.tau _ = _
+    generalize hu : p.gp.tau = u
+    have le : u ≤ p.gp.tau := Nat.le_of_eq hu.symm
+    clear hu
+    induction u with
+    | zero => rfl
+    | succ u ih =>
+      have hj : u < p.gp.tau := le
+      rw [total,total,ih (by omega)]
+      congr 2
+      apply Fp3.ext <;> simp only [Leaf.pack,h u hj 0 (by decide),h u hj 1 (by decide),
+        h u hj 2 (by decide),facts.len] <;> rfl
+  rw [Leaf.PerColInstance.verifyFp3,term,term,Bool.and_eq_true]
+  refine ⟨?_,facts.sc⟩
+  rw [Leaf.PerColInstance.checkV6AndPorts,Bool.and_eq_true,allBelow_iff,allBelow_iff]
+  constructor
+  · intro j hj
+    apply decide_eq_true
+    have lin := eq _ _ .linear j hj
+    rw [ell_eq] at lin
+    change sumR (2^p.m) (fun r => ip p.gp.M (paddedConeLinearOp d p.shared r) (a.Z j) +
+      sumR p.gp.K (fun i => coneConstVec d p.shared r * t.f.A j i)) = p.diag t.f j
+    rw [sumR_add_ext,lin]
+    exact Int.sub_add_cancel _ _
+  · intro r hr
+    exact allBelow_iff.mpr fun j hj => decide_eq_true (eq _ _ (.publicPort r hr) j hj)
+
+
+/-- Restrict the reference tables using just the coins already hashed. -/
+def restrictHistory (v : Nat → Fp3) : History → Nat → Fp3
+  | [] => v
+  | (_,x)::prev => restrictBit x (restrictHistory v prev)
+
+def compareAt (f : FsFold) (b : Mix) (prev : History) (q : Quad Fp3) :=
+  let a := p.leaf d ref f
+  Comparison.quad (p.m - (prev.length+1)) q
+    (restrictHistory (a.tableFp3 fun i => b.1.getD i 0) prev)
+    (restrictHistory (a.tableFp3 fun i => b.2.getD i 0) prev)
+
+def outerTest (v : Vec) (D : Mat) :=
+  allRangeBool p.kOut fun u => decide (ip p.gp.tau (D u) v = 0)
+
+def points (prev : History) := (prev.map Prod.snd).reverse
+
+@[simp] theorem history_points (prev : History) (P : Strategy Fp3) (rs : List Fp3) :
+    points (history prev P rs) = points prev ++ rs := by
+  induction rs generalizing prev P with
+  | nil => simp [history]
+  | cons x xs ih => rw [history,ih]; simp [points]
+
+variable (fit : p.Fits N) (c : FsCodec X)
+
+open Classical in
+noncomputable def flag : FsInput → Fin N → Bool
+  | .mixer f, z =>
+    let E := (p.leaf d ref f).embedMat
+    if nonzero p.gp.tau E then
+      decide (contract p.gp.tau E (draw (mixers p.gp.tau) fit.2.2.1 z) = 0)
+    else false
+  | .check f b prev q, z =>
+    let u := p.compareAt d ref f b prev q
+    if u.input ≠ 0 then decide (u.out (draw fieldCoins fit.2.2.2.1 z) = 0) else false
+  | .outer f _ prev post, z =>
+    if h : p.BadRow d ref f (points prev) post then
+      p.outerTest h.choose (draw p.outerCoins fit.2.2.2.2 z)
+    else false
+  | _, _ => false
+
+def tailRate := Anchor.larger (value scRate) (value (Frac.twoNeg p.kOut))
+
+private theorem draw_bound (l : List α) (h : l.length ∣ N) (test : α → Bool) (r : Frac)
+    (cnt : (l.filter test).length * r.den ≤ r.num * l.length) :
+    avg (enum (Fin N)) (fun z => bit (test (draw l h z))) ≤ value r := by
+  have pos : 0 < l.length :=
+    Nat.pos_of_dvd_of_pos h (Nat.pos_of_ne_zero (NeZero.ne _))
+  rw [draw,decode_uniform l _ _ (fun y => bit (test y)),avg,indicator_sum]
+  exact value_mono (a := ⟨_,l.length,pos⟩) cnt
+
+omit [Register X] [DecidableEq X] in
+theorem sparse : Sparse (fun x => p.flag d ref fit (c.read x)) p.tailRate := by
+  classical
+  intro x
+  have no : avg (enum (Fin N)) (fun _ => bit false) ≤ p.tailRate := by
+    rw [avg_const Quantum.fpos]
+    exact Rat.le_trans (frac_nonneg scRate) (Anchor.left _ _)
+  change avg _ (fun z => bit (p.flag d ref fit (c.read x) z)) ≤ _
+  cases c.read x with
+  | projection | gram => exact no
+  | mixer f =>
+    let E := (p.leaf d ref f).embedMat
+    by_cases ne : nonzero p.gp.tau E
+    · simp only [flag,show nonzero p.gp.tau (p.leaf d ref f).embedMat from ne,↓reduceIte]
+      exact Rat.le_trans (draw_bound _ fit.2.2.1
+        (fun b => decide (contract p.gp.tau E b = 0)) scRate
+        (Nat.le_trans (mixer_count _ E ne) (Nat.mul_le_mul_right _ (by decide)))) (Anchor.left _ _)
+    · simp only [flag,← show E = (p.leaf d ref f).embedMat from rfl,ite_eq_right ne]
+      exact no
+  | check f b prev q =>
+    let u := p.compareAt d ref f b prev q
+    by_cases ne : u.input ≠ 0
+    · simp only [flag,← show u = p.compareAt d ref f b prev q from rfl,ite_eq_left ne]
+      refine Rat.le_trans (draw_bound _ fit.2.2.2.1 (fun y => decide (u.out y = 0))
+        scRate ?_) (Anchor.left _ _)
+      rw [fieldCoins_spec.2]
+      exact Nat.mul_le_mul_right _ (Nat.le_trans (u.roots ne) u.small)
+    · simp only [flag,← show u = p.compareAt d ref f b prev q from rfl,ite_eq_right ne]
+      exact no
+  | outer f b prev post =>
+    by_cases h : p.BadRow d ref f (points prev) post
+    · simp only [flag,h,↓reduceDIte]
+      refine Rat.le_trans (draw_bound _ fit.2.2.2.2 (p.outerTest h.choose)
+        (Frac.twoNeg p.kOut) ?_) (Anchor.right _ _)
+      have count := (countMatLinearZero_le [0,1] (by decide) (by decide)
+        _ p.kOut _ h.choose_spec.2).2
+      have pos (n : Nat) : 0 < 2^n := Nat.pow_pos (by decide)
+      simp only [Frac.ofDiv,show ([0,1] : List Int).length = 2 from rfl,pos,↓reduceDIte,Frac.le_def] at count
+      rw [outerCoins,matrix_count,matrix_size]
+      exact count
+    · simp only [flag,h,↓reduceDIte]; exact no
+
+/-- One output-dependent witness works for *all* tables consistent with
+the proof. No extra QROM queries may be used to search the proof path. -/
+def Marked (t : FsTranscript) :=
+  ∃ x, ∀ H, c.Linked p fit H t → p.flag d ref fit (c.read x) (H x)
+
+omit [Register X] [DecidableEq X] [NeZero N] in
+private theorem round_mark (f : FsFold) (b : Mix) (prev : History)
+    (P : Strategy Fp3) (rs : List Fp3) (z : Fp3)
+    (len : prev.length + rs.length = p.m)
+    (g h : Nat → Fp3)
+    (lg : g = restrictHistory ((p.leaf d ref f).tableFp3 fun i => b.1.getD i 0) prev)
+    (lh : h = restrictHistory ((p.leaf d ref f).tableFp3 fun i => b.2.getD i 0) prev)
+    (gap : z - Spliff.inner rs.length g h ≠ 0) (ok : passes z P g h rs) :
+    ∃ x, ∀ H, c.Checks p fit H f b prev P rs → p.flag d ref fit (c.read x) (H x) := by
+  induction rs generalizing prev P z g h with
+  | nil =>
+    simp only [passes,verifyQuadSumcheck,mle] at ok
+    simp only [List.length_nil,Spliff.inner,Nat.pow_zero,total] at gap
+    exact False.elim (gap (by grind only))
+  | cons y ys ih =>
+    obtain ⟨sum,next⟩ := Bool.and_eq_true_iff.mp ok
+    let u := Comparison.quad ys.length (P []) g h
+    have eq : p.compareAt d ref f b prev (P []) = u := by
+      simp only [compareAt,u,lg,lh,show p.m - (prev.length+1) = ys.length by
+        rw [List.length_cons] at len; omega]
+    have nz : u.input ≠ 0 := by
+      rw [show u.input = _ from (Comparison.quad_link ys.length (P []) g h y).1,
+        of_decide_eq_true sum]
+      exact gap
+    by_cases out : u.out y = 0
+    · refine ⟨c.addr (.check f b prev (P [])),fun H okH => ?_⟩
+      obtain ⟨tag,coin⟩ := okH.1
+      rw [tag,flag]
+      simp only [eq,ite_eq_left nz,← coin,out,decide_true]
+    · rw [show u.out y = _ from (Comparison.quad_link ys.length (P []) g h y).2] at out
+      obtain ⟨x,hx⟩ := ih ((P [],y)::prev) (afterRound P y) ((P []).eval y)
+        (by simp only [List.length_cons] at *; omega) (restrictBit y g) (restrictBit y h)
+        (by rw [lg];rfl) (by rw [lh];rfl) out next
+      exact ⟨x,fun H hc => hx H hc.2⟩
+
+omit [Register X] [DecidableEq X] [NeZero N] in
+theorem leaf_mark (t : FsTranscript) (facts : p.PublicFacts d ref t)
+    (good : ¬p.BadRow d ref t.f t.rs t.post)
+    (nz : nonzero p.gp.tau (p.leaf d ref t.f).embedMat) : p.Marked d ref fit c t := by
+  let a := p.leaf d ref t.f
+  let l := fun i => t.b.1.getD i 0
+  let r := fun i => t.b.2.getD i 0
+  by_cases zero : contract p.gp.tau a.embedMat t.b = 0
+  · refine ⟨c.addr (.mixer t.f), fun H h => ?_⟩
+    obtain ⟨tag,coin⟩ := h.2.2.1
+    rw [tag,flag]
+    simp only [nz,↓reduceIte,← coin]
+    exact decide_eq_true zero
+  · have sc := (Bool.and_eq_true_iff.mp (p.authenticated d ref t facts good)).2
+    have pass : passes (a.claimFp3 l r) t.strategy (a.tableFp3 l) (a.tableFp3 r) t.rs := by
+      rw [passes,a.terminalFp3,a.terminalFp3]
+      exact sc
+    have gap : a.claimFp3 l r - Spliff.inner t.rs.length (a.tableFp3 l) (a.tableFp3 r) ≠ 0 := by
+      rw [facts.len]
+      have e : contract p.gp.tau a.embedMat t.b =
+        Spliff.inner p.m (a.tableFp3 l) (a.tableFp3 r) - a.claimFp3 l r := leaf_gap a t.b
+      grind only
+    obtain ⟨x,hx⟩ := p.round_mark d ref fit c t.f t.b [] t.strategy t.rs _ (by simp [facts.len])
+      _ _ rfl rfl gap pass
+    exact ⟨x,fun H h => hx H h.2.2.2.1⟩
+
+
+/-! Two ways of producing an explicit binding violation. The second
+compares the outer response directly with DᵀαᵀW* under the original key.
+This avoids assuming a fork extractor for the outer key. -/
+def foldBound := p.gp.K * (p.key.bound * p.gp.bAlpha.toNat)
+def responseBound := max p.bOuter (p.gp.tau * p.foldBound)
+
+def KeyOK :=
+  p.gp.M = p.n + p.key.width ∧ p.key.main.rows = nSis p.gp ∧
+  p.key.main.q = p.gp.q ∧ 2*p.key.bound < p.key.main.q ∧
+  2*p.responseBound < p.key.main.q
+
+def OpensBoth (C : Mat) (o : Opening) := p.Opens C o ∧ p.Opens C (ref C)
+
+def Same (C : Mat) (o : Opening) :=
+  ∀ i, i < p.gp.K → (∀ j, j < p.n → o.1 i j = (ref C).1 i j) ∧
+    (∀ j, j < p.key.width → o.2 i j = (ref C).2 i j)
+
+def pairDiff (C : Mat) (o : Opening) (i : Nat) : Vec :=
+  fun j => p.packOpening o i j - p.packOpening (ref C) i j
+
+theorem pair_msis (shape : p.KeyOK) (C : Mat) (o : Opening)
+    (pair : p.OpensBoth ref C o) (diff : ¬p.Same ref C o) :
+    ∃ i, i < p.gp.K ∧
+      Collision (p.key.joint p.n) p.gp.M (2*p.key.bound) (p.pairDiff ref C o i) := by
+  apply Classical.byContradiction
+  intro none
+  apply diff
+  intro i hi
+  obtain ⟨sx,hx⟩ := CommitmentKey.packed (pair.1 i hi)
+  obtain ⟨sy,hy⟩ := CommitmentKey.packed (pair.2 i hi)
+  rcases opening_unique_or_msis (k := p.key.joint p.n) shape.2.2.2.1 sx sy
+      (fun j hj => (hx j hj).trans (hy j hj).symm) with same | col
+  · constructor
+    · intro j hj
+      simpa only [CommitmentKey.joinVec,hj,↓reduceIte] using same j (by omega)
+    · intro j hj
+      simpa [CommitmentKey.joinVec,Nat.not_lt.mpr (Nat.le_add_right p.n j)]
+        using same (p.n+j) (by omega)
+  · exact False.elim (none ⟨i,hi,by rw [shape.1]; exact col⟩)
+
+def expected (t : FsTranscript) (u : Nat) :=
+  Leaf.mix p.gp.tau (fun j => Leaf.mix p.gp.K (p.packOpening (ref t.f.C)) (t.f.A j)) (t.D u)
+
+def responseDiff (t : FsTranscript) (u : Nat) : Vec :=
+  fun i => t.Z u i - p.expected ref t u i
+
+def ResponseCollision (t : FsTranscript) :=
+  ∃ u, u < p.kOut ∧
+    Collision (p.key.joint p.n) p.gp.M (2*p.responseBound) (p.responseDiff ref t u)
+
+omit [NeZero N] in
+private theorem drawn_mem (l : List α) (h : l.length ∣ N) (z : Fin N) : draw l h z ∈ l := by
+  have mem : draw l h z ∈ copies l (N / l.length) := List.get_mem _ _
+  obtain ⟨m,hm,hz⟩ := List.mem_flatten.mp mem
+  exact (List.mem_replicate.mp hm).2 ▸ hz
+
+private theorem binary {m n : Nat} {D : Mat} (h : D ∈ matrices [0,1] m n)
+    {j : Nat} (hj : j < n) : Small m 1 (D j) := by
+  have vec {k : Nat} {v : Vec} (hv : v ∈ vectors [0,1] k) : Small k 1 v := by
+    induction k generalizing v with
+    | zero => intro i hi; omega
+    | succ k ih =>
+      rw [vectors] at hv
+      obtain ⟨x,hx,mem⟩ := List.mem_flatMap.mp hv
+      obtain ⟨w,hw,rfl⟩ := List.mem_map.mp mem
+      intro i hi
+      unfold updateAt
+      split
+      · simp only [List.mem_cons,List.not_mem_nil,or_false] at hx
+        rcases hx with rfl | rfl <;> decide
+      · exact ih hw i (by omega)
+  induction n generalizing D with
+  | zero => omega
+  | succ n ih =>
+    rw [matrices] at h
+    obtain ⟨v,hv,mem⟩ := List.mem_flatMap.mp h
+    obtain ⟨A,ha,rfl⟩ := List.mem_map.mp mem
+    unfold updateCol
+    split
+    · exact vec hv
+    · exact ih ha (by omega)
+
+private theorem expected_short (shape : p.KeyOK) (t : FsTranscript)
+    (facts : p.PublicFacts d ref t) (op : p.Opens t.f.C (ref t.f.C))
+    (bits : t.D ∈ p.outerCoins) (u : Nat) (hu : u < p.kOut) :
+    Small p.gp.M p.responseBound (p.expected ref t u) := by
+  intro i hi
+  refine Nat.le_trans ?_ (Nat.le_max_right _ _)
+  apply Split.sum_abs
+  intro j hj
+  rw [Int.natAbs_mul]
+  refine Nat.le_trans (Nat.mul_le_mul_left _ (binary bits hu j hj)) ?_
+  rw [Nat.mul_one]
+  apply Split.sum_abs
+  intro a ha
+  rw [Int.natAbs_mul]
+  exact Nat.mul_le_mul ((CommitmentKey.packed (op a ha)).1 i (shape.1 ▸ hi)) (facts.alpha a ha j hj)
+
+private theorem expected_image (shape : p.KeyOK) (t : FsTranscript)
+    (op : p.Opens t.f.C (ref t.f.C)) (u k : Nat) (hk : k < p.key.main.rows) :
+    (p.key.joint p.n).apply p.gp.M (p.expected ref t u) k =
+      ip p.gp.tau (p.rhs t.f k) (t.D u) % (p.gp.q : Int) := by
+  unfold Key.apply expected
+  rw [Leaf.mix_ip,show (p.key.joint p.n).q = p.gp.q from shape.2.2.1]
+  apply Split.mod_sum
+  intro j _
+  rw [Leaf.mix_ip,Int.mul_emod,Int.mul_emod (p.rhs t.f k j)]
+  suffices (sumR p.gp.K fun i =>
+      ip p.gp.M ((p.key.joint p.n).A k) (p.packOpening (ref t.f.C) i) * t.f.A j i) %
+      (p.gp.q : Int) = p.rhs t.f k j % (p.gp.q : Int) by rw [this]
+  apply Split.mod_sum
+  intro i hi
+  have bind : ip p.gp.M ((p.key.joint p.n).A k) (p.packOpening (ref t.f.C) i) %
+      (p.gp.q : Int) = t.f.C i k := by
+    rw [shape.1,← shape.2.2.1]
+    exact (CommitmentKey.packed (op i hi)).2 k hk
+  rw [← bind]
+  conv => rhs; rw [Int.mul_emod,Int.emod_emod,← Int.mul_emod]
+
+theorem response_or_msis (shape : p.KeyOK) (t : FsTranscript)
+    (facts : p.PublicFacts d ref t) (op : p.Opens t.f.C (ref t.f.C))
+    (bits : t.D ∈ p.outerCoins) :
+    (∀ u, u < p.kOut → ∀ i, i < p.gp.M → t.Z u i = p.expected ref t u i) ∨
+    p.ResponseCollision ref t := by
+  by_cases col : p.ResponseCollision ref t
+  · exact .inr col
+  left
+  intro u hu
+  have sm : Small p.gp.M p.responseBound (t.Z u) :=
+    fun i hi => Nat.le_trans (facts.short u hu i hi) (Nat.le_max_left _ _)
+  refine (opening_unique_or_msis (k := p.key.joint p.n) shape.2.2.2.2 sm
+    (p.expected_short d ref shape t facts op bits u hu) ?_).resolve_right
+    (fun h => col ⟨u,hu,h⟩)
+  intro k hk
+  rw [p.expected_image ref shape t op u k hk]
+  unfold Key.apply
+  rw [show (p.key.joint p.n).q = p.gp.q from shape.2.2.1]
+  exact facts.binds u hu k (shape.2.1 ▸ hk)
+
+omit [Register X] [DecidableEq X] [NeZero N] in
+theorem outer_mark (t : FsTranscript) (facts : p.PublicFacts d ref t)
+    (agree : ∀ u, u < p.kOut → ∀ i, i < p.gp.M → t.Z u i = p.expected ref t u i)
+    (bad : p.BadRow d ref t.f t.rs t.post) : p.Marked d ref fit c t := by
+  classical
+  have killed : p.outerTest bad.choose t.D := by
+    obtain ⟨w,y,row,eq⟩ := bad.choose_spec.1
+    rw [eq,outerTest,allRangeBool_eq_true_iff]
+    intro u hu
+    have lin := facts.rows u hu _ _ row
+    have same : ip p.gp.M w (t.Z u) = ip p.gp.M w (p.expected ref t u) :=
+      sumR_congr_ext _ _ _ (fun i hi => congrArg (w i * ·) (agree u hu i hi))
+    rw [same,expected,Leaf.mix_ip] at lin
+    apply decide_eq_true
+    rw [Leaf.Instance.ip_swap]
+    simp only [ip,errorRow,Int.sub_mul,sumR_sub_ext,Int.sub_eq_zero]
+    exact lin
+  refine ⟨c.addr t.outerInput, fun H link => ?_⟩
+  obtain ⟨tag,coin⟩ := link.2.2.2.2
+  rw [coin] at killed
+  rw [tag]
+  simp only [FsTranscript.outerInput,flag,history_points,show points [] = [] from rfl,
+    List.nil_append,bad,↓reduceDIte]
+  exact killed
+
+
+def Parameters := p.KeyOK ∧ 0 < p.gp.bAlpha.toNat ∧ 1 ≤ p.gp.tau ∧ p.foldBound ≤ 2*p.bOuter
+
+private theorem budget_ip {n b : Nat} (l x : Vec) (h : Small n b x) :
+    ((ip n l x).natAbs : Int) ≤ sumR n (fun i => ((l i).natAbs : Int)) * (b : Int) := by
+  unfold ip
+  induction n with
+  | zero => simp [sumR]
+  | succ n ih =>
+    have prev := ih (fun i hi => h i (by omega))
+    have top := Int.mul_le_mul_of_nonneg_left
+      (show ((x n).natAbs : Int) ≤ b by have := h n (by omega); omega) (Int.natCast_nonneg (l n).natAbs)
+    have add := Int.natAbs_add_le (sumR n (fun i => l i * x i)) (l n * x n)
+    rw [sumR,sumR,Int.add_mul]
+    rw [Int.natAbs_mul] at add
+    omega
+
+/-- Derive the lift from the actual row and Gram bounds checked on the
+wire. The canonical fold must fit the verifier's 2 bOuter envelope. -/
+theorem safe (params : p.Parameters) (t : FsTranscript) (facts : p.PublicFacts d ref t)
+    (op : p.Opens t.f.C (ref t.f.C)) :
+    (p.anchor d ref t.f.C).NoWrap t.f.G t.f.A := by
+  apply Anchor.noWrap_of_bounds _ _ _ p.bV p.bG _ facts.gramBound facts.alpha facts.margin
+  intro j hj r hr
+  let a := p.leaf d ref t.f
+  let l := paddedConeLinearOp d p.shared r
+  let const := coneConstVec d p.shared r
+  have folded : Small p.gp.M (2*p.bOuter) (a.Z j) := by
+    intro i hi
+    refine Nat.le_trans ?_ params.2.2.2
+    apply Split.sum_abs
+    intro k hk
+    rw [Int.natAbs_mul]
+    exact Nat.mul_le_mul ((CommitmentKey.packed (op k hk)).1 i (params.1.1 ▸ hi))
+      (facts.alpha k hk j hj)
+  have lin := budget_ip l _ folded
+  rw [Int.natCast_mul,show ((2 : Nat) : Int) = 2 from rfl] at lin
+  have ub : sumR p.gp.M (fun i => ((l i).natAbs : Int)) * (2 * (p.bOuter : Int)) +
+      (p.gp.K : Int) * p.gp.bAlpha * (const.natAbs : Int) ≤ (p.bV : Int) :=
+    facts.wireBound r hr
+  have offBound := Split.sum_abs (n := p.gp.K) (b := p.gp.bAlpha.toNat * const.natAbs)
+    (f := fun i => const * t.f.A j i) (fun i hi => by
+      rw [Int.natAbs_mul,Nat.mul_comm]
+      exact Nat.mul_le_mul_right _ (facts.alpha i hi j hj))
+  have cast : ((p.gp.K * (p.gp.bAlpha.toNat * const.natAbs) : Nat) : Int) =
+      (p.gp.K : Int) * p.gp.bAlpha * (const.natAbs : Int) := by
+    have := params.2.1
+    rw [Int.natCast_mul,Int.natCast_mul,Int.toNat_of_nonneg (by omega),Int.mul_assoc]
+  change (ip p.gp.M l (a.Z j) + sumR p.gp.K (fun i => const * t.f.A j i)).natAbs ≤ p.bV
+  refine Nat.le_trans (Int.natAbs_add_le _ _) ?_
+  omega
+
+/-- The cut-two event is a zero folded field discrepancy with the linear
+and public-port checks satisfied. We retain successful completion as a
+separate conjunct when applying measure-and-reprogram. -/
+def Cleared (C G A : Mat) :=
+  let a := p.anchor d ref C
+  IsSymm p.gp.K G ∧ (a.leaf G A).checkV6AndPorts ∧ a.NoWrap G A ∧
+    ¬nonzero p.gp.tau (a.leaf G A).embedMat
+
+def PairCollision (C : Mat) (o : Opening) :=
+  p.OpensBoth ref C o ∧ ¬p.Same ref C o
+
+def Binding (t : FsTranscript) (o : Opening) :=
+  p.PairCollision ref t.f.C o ∨ (p.OpensBoth ref t.f.C o ∧ p.Same ref t.f.C o ∧
+    p.ResponseCollision ref t)
+
+theorem binding_witness (shape : p.KeyOK) (t : FsTranscript) (o : Opening)
+    (h : p.Binding ref t o) :
+    (p.PairCollision ref t.f.C o ∧ ∃ i, i < p.gp.K ∧
+      Collision (p.key.joint p.n) p.gp.M (2*p.key.bound) (p.pairDiff ref t.f.C o i)) ∨
+    p.ResponseCollision ref t := by
+  rcases h with pair | h
+  · exact .inl ⟨pair,p.pair_msis ref shape _ _ pair.1 pair.2⟩
+  · exact .inr h.2.2
+
+omit [Register X] [DecidableEq X] [NeZero N] in
+theorem measured_path (parsed : decodeCone p.bytes = some d) (params : p.Parameters)
+    (H : Oracle X N) (t : FsTranscript) (o : Opening) (pair : p.OpensBoth ref t.f.C o)
+    (ok : c.verify p fit H t) :
+    p.Binding ref t o ∨ (p.Same ref t.f.C o ∧
+      (p.Cleared d ref t.f.C t.f.G t.f.A ∨ p.Marked d ref fit c t)) := by
+  classical
+  by_cases same : p.Same ref t.f.C o
+  · obtain ⟨h,check⟩ := Bool.and_eq_true_iff.mp ok
+    have link : c.Linked p fit H t := of_decide_eq_true h
+    have bits : t.D ∈ p.outerCoins := link.2.2.2.2.2.symm ▸ drawn_mem _ fit.2.2.2.2 _
+    have facts := p.unpack d ref parsed t (Bool.and_eq_true_iff.mp check).2
+    rcases p.response_or_msis d ref params.1 t facts pair.2 bits with agree | col
+    · refine .inr ⟨same,?_⟩
+      by_cases bad : p.BadRow d ref t.f t.rs t.post
+      · exact .inr (p.outer_mark d ref fit c t facts agree bad)
+      by_cases nz : nonzero p.gp.tau (p.leaf d ref t.f).embedMat
+      · exact .inr (p.leaf_mark d ref fit c t facts bad nz)
+      exact .inl ⟨facts.symm,(Bool.and_eq_true_iff.mp (p.authenticated d ref t facts bad)).1,
+        p.safe d ref params t facts pair.2,nz⟩
+    · exact .inl (.inr ⟨pair,same,col⟩)
+  · exact .inl (.inl ⟨pair,same⟩)
+
+
+/-- A false public instance has no short opening with all bit wires and
+all public ports correct. This predicate is independent of the adversary,
+reference selector, oracle, and all proof messages. -/
+def FalseStatement := ∀ o : Opening, (∀ i, i < p.gp.K →
+    Small p.n p.key.bound (o.1 i) ∧ Small p.key.width p.key.bound (o.2 i)) →
+    (p.anchor d (fun _ => o) (fun _ _ => 0)).FalseOpening
+
+/-- The concrete verifier has two input modes. In both modes the witness
+must agree with every public input tie. -/
+def Satisfies (W : Mat) := ∀ i, i < p.gp.K →
+  evalCone d (if witnessInputOnly d then p.input i else p.shared) (p.output i) (W i) = true ∧
+  ∀ j, j < d.ties → W i j = boolToInt (p.input i j)
+
+theorem false_of_unsatisfied (pad : d.n ≤ p.gp.M) (rows : d.rows.length = d.n)
+    (ties : d.ties ≤ d.n) (height : 2^p.m = p.gp.M)
+    (mode : witnessInputOnly d ∨ ∀ i, i < p.gp.K → ∀ j, j < d.ties → p.input i j = p.shared j)
+    (unsat : ¬∃ W, p.Satisfies d W) : p.FalseStatement d := by
+  intro o _ _
+  let a := p.anchor d (fun _ => o) (fun _ _ => 0)
+  by_cases ports : a.BadPorts
+  · exact .inr ports
+  left
+  apply Classical.byContradiction
+  intro wires
+  apply unsat
+  refine ⟨p.packOpening o,fun i hi => ?_⟩
+  have bits (r : Nat) (hr : r < p.gp.M) : a.V i r = 0 ∨ a.V i r = 1 :=
+    Classical.byContradiction fun ne => wires ⟨i,hi,r,height.symm ▸ hr,ne⟩
+  have io (r : Nat) (hr : r < a.nPub) :
+      ip a.gp.M (a.L_pub r) (a.z i) = a.pubTarget i r :=
+    Int.sub_eq_zero.mp (Classical.byContradiction fun ne => ports ⟨r,hr,i,hi,ne⟩)
+  obtain ⟨perCol,shared,exactTies⟩ := evalCone_padded_per_col_of_ports d p.gp.M
+    p.shared p.input p.output i (p.packOpening o i) pad rows ties bits io
+  refine ⟨?_,exactTies⟩
+  split
+  · exact perCol ‹_›
+  · exact shared ((mode.resolve_left (by assumption)) i hi)
+
+def gramRate := epsGramExact (2*p.gp.bAlpha.toNat+1) p.gp.tau
+
+open Classical in
+/-- The α relation is only needed for the additional straight-line bound. -/
+noncomputable def gramFlag : FsInput → Fin N → Bool
+  | .gram C _ _ G, z => decide (p.Opens C (ref C) ∧ p.Cleared d ref C G (draw p.folds fit.2.1 z))
+  | _, _ => false
+
+omit [Register X] [DecidableEq X] in
+theorem gram_sparse (params : p.Parameters) (bad : p.FalseStatement d) :
+    Sparse (fun x => p.gramFlag d ref fit (c.read x)) (value p.gramRate) := by
+  classical
+  intro x
+  have no : avg (enum (Fin N)) (fun _ => bit false) ≤ value p.gramRate := by
+    rw [avg_const Quantum.fpos]
+    exact frac_nonneg _
+  change avg _ (fun z => bit (p.gramFlag d ref fit (c.read x) z)) ≤ _
+  cases c.read x with
+  | gram C J Y G =>
+    let a := p.anchor d ref C
+    refine draw_bound p.folds fit.2.1
+      (fun A => decide (p.Opens C (ref C) ∧ p.Cleared d ref C G A)) p.gramRate ?_
+    by_cases opens : p.Opens C (ref C) ∧ IsSymm p.gp.K G
+    · have hf : a.FalseOpening := bad (ref C) fun i hi =>
+        ⟨(opens.1 i hi).1,(opens.1 i hi).2.1⟩
+      have integral : a.integral := by simp [a,Anchor.integral,anchor]
+      rcases hf integral with wire | ports
+      · refine Nat.le_trans (Nat.mul_le_mul_right _ (filter_mono _ ?_))
+          (a.gram_bound params.2.1 params.2.2.1 G opens.2 (.inl wire))
+        intro A hv
+        obtain ⟨_,_,v6,safe,nz⟩ := of_decide_eq_true hv
+        refine Bool.and_eq_true_iff.mpr ⟨a.v6_linear G A v6,a.lift_fold G A safe ?_⟩
+        rw [← a.leaf_field]
+        exact nz
+      · exact Nat.le_trans (Nat.mul_le_mul_right _ (filter_mono _ fun _ hv =>
+          (of_decide_eq_true hv).2.2.1)) (a.port_bound params.2.1 G ports)
+    · rw [no_hits]
+      · simp
+      · intro A
+        exact Bool.eq_false_iff.mpr fun hv =>
+          opens ⟨(of_decide_eq_true hv).1,(of_decide_eq_true hv).2.1⟩
+  | _ => exact no
+
+def fullRate := Anchor.larger (value p.gramRate) p.tailRate
+
+noncomputable def combined (x : X) (z : Fin N) :=
+  p.gramFlag d ref fit (c.read x) z || p.flag d ref fit (c.read x) z
+
+omit [Register X] [DecidableEq X] in
+theorem combined_sparse (params : p.Parameters) (bad : p.FalseStatement d) :
+    Sparse (p.combined d ref fit c) p.fullRate := by
+  intro x
+  have gram := p.gram_sparse d ref fit c params bad x
+  have rest := p.sparse d ref fit c x
+  simp only [combined] at *
+  generalize c.read x = input at gram rest ⊢
+  cases input with
+  | gram =>
+    simp only [flag,Bool.or_false]
+    exact Rat.le_trans gram (Anchor.left _ _)
+  | _ =>
+    simp only [gramFlag,Bool.false_or]
+    exact Rat.le_trans rest (Anchor.right _ _)
+
+end FsStatement
+
+namespace ConcreteFsSpliffGame
+
+variable (G : ConcreteFsSpliffGame W X N) (d : ConeDesc)
+    (ref : Mat → Opening) (o : Basis W X N → Opening)
+
+def targets (s : Basis W X N) : List X :=
+  [G.codec.addr (.projection (G.output s).f.C),G.codec.addr (G.output s).gramInput]
+
+open Classical in
+noncomputable def bindingWin (s : Basis W X N) :=
+  decide (G.statement.Binding ref (G.output s) (o s))
+
+noncomputable def msisBinding :=
+  winProb G.A (fun _ => G.bindingWin ref o)
+
+def PinnedAt (s : Basis W X N) :=
+  G.statement.OpensBoth ref (G.output s).f.C (o s) ∧ G.statement.Same ref (G.output s).f.C (o s)
+
+open Classical in
+noncomputable def early (H : Oracle X N) (s : Basis W X N) :=
+  let f := (G.output s).f
+  G.win H s && decide (G.PinnedAt ref o s ∧ G.statement.Cleared d ref f.C f.G f.A)
+
+/-- The two addresses are H(C) and H(C,J,Y,G). Success also requires a
+valid completed public proof and a non-doomed fold at cut = 2. -/
+noncomputable def openingProbability :=
+  simulatorProb G.A G.targets (G.early d ref o)
+
+theorem opening_bounds :
+    0 ≤ G.openingProbability d ref o ∧ G.openingProbability d ref o ≤ 1 :=
+  ⟨simulatorProb_nonneg _ _ _, simulatorProb_le_one G.A 2 G.targets (fun _ => rfl) _⟩
+
+open Classical in
+noncomputable def location (s : Basis W X N) : X :=
+  if h : G.statement.Marked d ref G.fit G.codec (G.output s) then h.choose else s.2.1
+
+noncomputable def late (H : Oracle X N) (s : Basis W X N) :=
+  let x := G.location d ref s
+  G.statement.flag d ref G.fit (G.codec.read x) (H x)
+
+theorem late_bound :
+    winProb G.A (G.late d ref) ≤
+      ((G.A.steps.length : Rat)+1)^2 * (2*G.statement.tailRate) :=
+  zhandry_compressed_oracle_rbr_true_qrom_bound G.A _
+    (G.statement.sparse d ref G.fit G.codec) (G.location d ref)
+
+private theorem support (A : RealQromAlg W X N) {f g : Oracle X N → Basis W X N → Bool}
+    (h : ∀ H s, runQrom A H s ≠ 0 → f H s → g H s) : winProb A f ≤ winProb A g := by
+  apply avg_mono Quantum.opos
+  intro H _
+  apply rsum_le
+  intro s _
+  by_cases zero : runQrom A H s = 0
+  · simp only [zero,norm_zero,ite_self]; exact Rat.le_refl
+  by_cases win : f H s
+  · rw [ite_eq_left win,ite_eq_left (h H s zero win)]; exact Rat.le_refl
+  · rw [ite_eq_right win]
+    split
+    · exact nn _
+    · exact Rat.le_refl
+
+/-- The public-to-residual transfer is proved pointwise on the support
+of this very circuit. There is no comparison of unrelated probabilities. -/
+private theorem split_core (parsed : decodeCone G.statement.bytes = some d)
+    (params : G.statement.Parameters) (event : Oracle X N → Basis W X N → Bool)
+    (cover : ∀ H s, runQrom G.A H s ≠ 0 → G.win H s →
+      (G.statement.OpensBoth ref (G.output s).f.C (o s) ∧
+        (G.early d ref o H s → event H s)) ∨ event H s) :
+    G.chance ≤ G.msisBinding ref o + (winProb G.A event +
+      ((G.A.steps.length : Rat)+1)^2 * (2*G.statement.tailRate)) := by
+  classical
+  let branch := fun H s => event H s || G.late d ref H s
+  have branches : winProb G.A branch ≤ winProb G.A event +
+      winProb G.A (G.late d ref) := event_union _ (fun _ _ => Bool.or_eq_true_iff.mp)
+  have split : winProb G.A (fun H s => G.bindingWin ref o s || branch H s) ≤
+      G.msisBinding ref o + winProb G.A branch := event_union _ (fun _ _ => Bool.or_eq_true_iff.mp)
+  refine Rat.le_trans (support G.A ?_) (Rat.le_trans split
+    (Rat.add_le_add_left.mpr (Rat.le_trans branches (Rat.add_le_add_left.mpr
+      (G.late_bound d ref)))))
+  intro H s nz win
+  rcases cover H s nz win with ⟨pair,inc⟩ | done
+  case inr => exact Bool.or_eq_true_iff.mpr (.inr (Bool.or_eq_true_iff.mpr (.inl done)))
+  rcases G.statement.measured_path d ref G.fit G.codec parsed params H (G.output s)
+      (o s) pair win with col | ⟨same, cleared | marked⟩
+  · exact Bool.or_eq_true_iff.mpr (.inl (decide_eq_true col))
+  · exact Bool.or_eq_true_iff.mpr (.inr (Bool.or_eq_true_iff.mpr (.inl
+      (inc (Bool.and_eq_true_iff.mpr ⟨win,decide_eq_true ⟨⟨pair,same⟩,cleared⟩⟩)))))
+  · refine Bool.or_eq_true_iff.mpr (.inr (Bool.or_eq_true_iff.mpr (.inr ?_)))
+    simp only [late,location,marked,↓reduceDIte]
+    exact marked.choose_spec H (of_decide_eq_true (Bool.and_eq_true_iff.mp win).1)
+
+theorem split_bound (parsed : decodeCone G.statement.bytes = some d)
+    (params : G.statement.Parameters)
+    (valid : ∀ H s, runQrom G.A H s ≠ 0 → G.statement.OpensBoth ref (G.output s).f.C (o s)) :
+    G.chance ≤ G.msisBinding ref o + (winProb G.A (G.early d ref o) +
+      ((G.A.steps.length : Rat)+1)^2 * (2*G.statement.tailRate)) :=
+  G.split_core d ref o parsed params _ fun H s nz _ => .inl ⟨valid H s nz,id⟩
+
+theorem dfms_bound :
+    winProb G.A (G.early d ref o) ≤
+      (2*(G.A.steps.length : Rat)+1)^(2*2) * G.openingProbability d ref o :=
+  dfms_multiround_adaptive_measure_and_reprogram G.A 2 G.targets (fun _ => rfl) _
+
+open Classical in
+noncomputable def directLocation (s : Basis W X N) :=
+  let t := G.output s
+  if G.statement.Cleared d ref t.f.C t.f.G t.f.A then G.codec.addr t.gramInput
+  else G.location d ref s
+
+/-- Gram, mixer, field and binary challenges have disjoint tags. A
+single invocation of the compressed bound therefore pays the largest
+density, even when the commitment is chosen adaptively. -/
+theorem direct_bound (parsed : decodeCone G.statement.bytes = some d)
+    (params : G.statement.Parameters) (bad : G.statement.FalseStatement d)
+    (valid : ∀ H s, runQrom G.A H s ≠ 0 → G.statement.OpensBoth ref (G.output s).f.C (o s)) :
+    G.chance ≤ G.msisBinding ref o +
+      ((G.A.steps.length : Rat)+1)^2 * (2*G.statement.fullRate) := by
+  classical
+  let hit := fun (H : Oracle X N) s => G.statement.combined d ref G.fit G.codec
+    (G.directLocation d ref s) (H (G.directLocation d ref s))
+  have split : winProb G.A (fun H s => G.bindingWin ref o s || hit H s) ≤
+      G.msisBinding ref o + winProb G.A hit := event_union _ (fun _ _ => Bool.or_eq_true_iff.mp)
+  refine Rat.le_trans (support G.A ?_) (Rat.le_trans split (Rat.add_le_add_left.mpr
+    (zhandry_compressed_oracle_rbr_true_qrom_bound G.A _
+      (G.statement.combined_sparse d ref G.fit G.codec params bad) (G.directLocation d ref))))
+  intro H s nz win
+  have pair := valid H s nz
+  have link : G.codec.Linked G.statement G.fit H (G.output s) :=
+    of_decide_eq_true (Bool.and_eq_true_iff.mp win).1
+  apply Bool.or_eq_true_iff.mpr
+  by_cases clear : G.statement.Cleared d ref (G.output s).f.C (G.output s).f.G (G.output s).f.A
+  · right
+    obtain ⟨tag,coin⟩ := link.2.1
+    simp only [hit,directLocation,clear,↓reduceIte,FsStatement.combined,tag]
+    apply Bool.or_eq_true_iff.mpr
+    left
+    rw [FsTranscript.gramInput,FsStatement.gramFlag]
+    exact decide_eq_true ⟨pair.2,coin ▸ clear⟩
+  · rcases G.statement.measured_path d ref G.fit G.codec parsed params H (G.output s)
+        (o s) pair win with col | ⟨_,path⟩
+    · exact .inl (decide_eq_true col)
+    · have marked := path.resolve_left clear
+      right
+      simp only [hit,directLocation,clear,↓reduceIte,FsStatement.combined,location,marked,↓reduceDIte]
+      exact Bool.or_eq_true_iff.mpr (.inr (marked.choose_spec H link))
+
+end ConcreteFsSpliffGame
+
+
+variable {D : Nat} [NeZero D]
+
+namespace FsStatement
+
+variable (p : FsStatement) (read : Fin D → Opening)
+
+open Classical in
+/-- An oracle-independent reference. Enumeration is finite but can be
+exponential. The query bound does not assert an efficient opening finder. -/
+noncomputable def reference (C : Mat) : Opening :=
+  read (((enum (Fin D)).find? fun i => decide (p.Opens C (read i))).getD 0)
+
+theorem reference_opens {C : Mat} (i : Fin D) (op : p.Opens C (read i)) :
+    p.Opens C (p.reference read C) := by
+  classical
+  unfold reference
+  cases h : (enum (Fin D)).find? (fun j => decide (p.Opens C (read j))) with
+  | none => exact False.elim (List.find?_eq_none.mp h i (Register.full _) (decide_eq_true op))
+  | some j =>
+    have hj := List.find?_some h
+    exact of_decide_eq_true hj
+
+end FsStatement
+
+namespace UnruhCollapsingGame
+variable (U : UnruhCollapsingGame W X N D) (p : FsStatement)
+    (c : FsCodec X) (out : Basis W X N → FsTranscript) (read : Fin D → Opening)
+
+def real (fit : p.Fits N) : ConcreteFsSpliffGame W X N := ⟨p,fit,c,U.A,out⟩
+
+def hybrid (fit : p.Fits N) : ConcreteFsSpliffGame (Fin D × W) X N :=
+  ⟨p,fit,c,U.measured,fun s => out (forget s)⟩
+
+def recordOpening (s : Basis (Fin D × W) X N) := read s.1.1
+
+open Classical in
+noncomputable def onCommitment (C : Mat) (v : State W X N) : State W X N :=
+  fun s => if (out s).f.C = C then v s else 0
+
+/-- Classical C is available at the cut and is retained. This block
+condition allows the suffix to use C as classical control. It does not
+require it to preserve *any* part of the joint opening register. -/
+def KeepsCommitment := ∀ H C v, U.suffix H (onCommitment out C v) =
+  onCommitment out C (U.suffix H v)
+
+/-- A valid sender in the joint-opening version of the collapsing game.
+Codes refer to the active coordinates only. The second clause rules out
+learning additional information from unused padding or a workspace tag. -/
+def ValidSender :=
+  (∀ H s, runQrom U.prepare H s ≠ 0 → p.Opens (out s).f.C (read (U.label s))) ∧
+  (∀ i j, (∀ a, a < p.gp.K →
+    (∀ k, k < p.n → (read i).1 a k = (read j).1 a k) ∧
+    (∀ k, k < p.key.width → (read i).2 a k = (read j).2 a k)) → i = j)
+
+omit [DecidableEq X] [NeZero D] in
+theorem measures_opening (valid : U.ValidSender p out read) (s t : Basis W X N) :
+    U.label s = U.label t ↔ ∀ a, a < p.gp.K →
+      (∀ k, k < p.n → (read (U.label s)).1 a k = (read (U.label t)).1 a k) ∧
+      (∀ k, k < p.key.width → (read (U.label s)).2 a k = (read (U.label t)).2 a k) :=
+  ⟨fun h => by rw [h]; exact fun _ _ => ⟨fun _ _ => rfl, fun _ _ => rfl⟩,valid.2 _ _⟩
+
+omit [DecidableEq X] [NeZero D] in
+/-- Measuring just C first gives exactly the same amplitude on each
+output block. The opening is still coherent within that block. -/
+theorem classical_commitment (keep : U.KeepsCommitment out) (H : Oracle X N)
+    (s : Basis W X N) :
+    U.suffix H (onCommitment out (out s).f.C (runQrom U.prepare H)) s = runQrom U.A H s := by
+  rw [keep,A,RealQromAlg.follow_run]
+  exact ite_eq_left rfl
+
+omit [DecidableEq X] in
+theorem measured_valid (keep : U.KeepsCommitment out) (valid : U.ValidSender p out read)
+    (H : Oracle X N) (s : Basis (Fin D × W) X N) (nz : runQrom U.measured H s ≠ 0) :
+    p.OpensBoth (p.reference read) (out (forget s)).f.C (recordOpening read s) := by
+  classical
+  let C := (out (forget s)).f.C
+  let v := U.project s.1.1 (runQrom U.prepare H)
+  have nonzero : U.suffix H (onCommitment out C v) (forget s) ≠ 0 := by
+    rw [keep]
+    unfold onCommitment
+    rw [ite_eq_left (show (out (forget s)).f.C = C from rfl)]
+    change U.branch H s.1.1 (forget s) ≠ 0
+    rw [← U.measured_amplitude]
+    exact nz
+  have op : p.Opens C (read s.1.1) := by
+    apply Classical.byContradiction
+    intro bad
+    have zero : onCommitment out C v = fun _ => 0 := by
+      funext t
+      unfold onCommitment v project
+      split
+      next eq =>
+        split
+        next code =>
+          apply Classical.byContradiction
+          intro live
+          exact bad (eq ▸ code.symm ▸ valid.1 H t live)
+        next => rfl
+      next => rfl
+    rw [zero] at nonzero
+    have un : IsUnitary (enum (Basis W X N)) (U.suffix H) :=
+      fun u w => ((evolve_unitary H U.later) _ _).trans (U.resume.unitary u w)
+    exact nonzero (congrFun (un.zero Register.full) _)
+  exact ⟨op,p.reference_opens read _ op⟩
+
+end UnruhCollapsingGame
+
+open UnruhCollapsingGame in
+/-- Compressing-key Fiat–Shamir soundness for valid joint-opening senders.
+The same finite oracle and the same Q are used throughout. The first
+inequality measures and reprograms at cut 2. The second prices the Gram
+round directly. No key switch or injectivity premise is used. The
+advantages are probabilities of the specified circuits, not hypotheses
+on the gap to another verifier. No hardness or efficiency claim is made. -/
+theorem spliff_bona_fide_adaptive_qrom_soundness
+    (p : FsStatement) (d : ConeDesc) (parsed : decodeCone p.bytes = some d)
+    (params : p.Parameters) (bad : p.FalseStatement d)
+    (c : FsCodec X) (fit : p.Fits N)
+    (U : UnruhCollapsingGame W X N D) (out : Basis W X N → FsTranscript)
+    (read : Fin D → Opening) (keep : U.KeepsCommitment out) (valid : U.ValidSender p out read) :
+    let real := U.real p c out fit
+    let measured := U.hybrid p c out fit
+    let Q : Rat := U.A.steps.length
+    let ref := p.reference read
+    let col := U.collapsingAdv real.win
+    let binding := measured.msisBinding ref (recordOpening read)
+    let early := measured.openingProbability d ref (recordOpening read)
+    real.chance ≤ col + (binding + ((2*Q+1)^(2*2) * early + (Q+1)^2 * (2*p.tailRate))) ∧
+    real.chance ≤ col + (binding + (Q+1)^2 * (2*p.fullRate)) := by
+  intro real measured Q ref col binding early
+  have h := measured.split_bound d ref (recordOpening read) parsed params
+    (U.measured_valid p out read keep valid)
+  have transfer := Rat.le_trans (U.shift real.win).1 (Rat.add_le_add_left.mpr h)
+  have q : measured.A.steps.length = U.A.steps.length := U.same_queries
+  have dfms := measured.dfms_bound d ref (recordOpening read)
+  have direct := measured.direct_bound d ref (recordOpening read) parsed params bad
+    (U.measured_valid p out read keep valid)
+  rw [q] at transfer dfms direct
+  exact ⟨Rat.le_trans transfer (Rat.add_le_add_left.mpr (Rat.add_le_add_left.mpr
+    (Rat.add_le_add_right.mpr dfms))), Rat.le_trans (U.shift real.win).1
+    (Rat.add_le_add_left.mpr direct)⟩
+
+
+namespace ConcreteFsSpliffGame
+variable (G : ConcreteFsSpliffGame W X N) (d : ConeDesc)
+
+open Classical in
+/-- A mathematical selector for the unrestricted query bound. Its value
+off the image is never used to infer binding or opening validity. -/
+noncomputable def representative (p : FsStatement) (C : Mat) : Opening :=
+  if h : ∃ o, p.Opens C o then h.choose else (fun _ _ => 0,fun _ _ => 0)
+
+open Classical in
+/-- For a public-output algorithm there may be no short preimage at all.
+Keep precisely those accepted outputs in the simulator, as well as the
+ordinary early successes. Collapsing cannot manufacture an opening. -/
+noncomputable def publicEarly (H : Oracle X N) (s : Basis W X N) :=
+  let f := (G.output s).f
+  G.win H s && decide ((¬∃ o, G.statement.Opens f.C o) ∨
+    G.statement.Cleared d (representative G.statement) f.C f.G f.A)
+
+/-- Every Q-query adversary, with no cut, classical-register or sender
+hypothesis. Here the binding event can only be a response collision since
+the same representative occupies both positions of the opening pair. -/
+theorem unrestricted (parsed : decodeCone G.statement.bytes = some d)
+    (params : G.statement.Parameters) :
+    let Q : Rat := G.A.steps.length
+    let ref := representative G.statement
+    G.chance ≤ G.msisBinding ref (fun s => ref (G.output s).f.C) +
+      ((2*Q+1)^(2*2) * simulatorProb G.A G.targets (G.publicEarly d) +
+      (Q+1)^2 * (2*G.statement.tailRate)) := by
+  classical
+  intro Q ref
+  refine Rat.le_trans (G.split_core d ref _ parsed params (G.publicEarly d) ?_)
+    (Rat.add_le_add_left.mpr (Rat.add_le_add_right.mpr
+      (dfms_multiround_adaptive_measure_and_reprogram G.A 2 G.targets (fun _ => rfl) _)))
+  intro H s _ win
+  by_cases has : ∃ o, G.statement.Opens (G.output s).f.C o
+  · have op : G.statement.Opens (G.output s).f.C (ref (G.output s).f.C) := by
+      unfold ref representative
+      rw [dite_eq_left has]
+      exact has.choose_spec
+    refine .inl ⟨⟨op,op⟩,fun h => ?_⟩
+    exact Bool.and_eq_true_iff.mpr ⟨win,decide_eq_true (.inr
+      (of_decide_eq_true (Bool.and_eq_true_iff.mp h).2).2)⟩
+  · exact .inr (Bool.and_eq_true_iff.mpr ⟨win,decide_eq_true (.inl has)⟩)
+
+end ConcreteFsSpliffGame
+
+section Noncompressing
+
+private theorem larger_le {x y z : Rat} (hx : x ≤ z) (hy : y ≤ z) :
+    Anchor.larger x y ≤ z := by
+  unfold Anchor.larger
+  split <;> assumption
+
+private theorem full_le (p : FsStatement) (a : Anchor) (profile : p.gp = a.gp)
+    (bits : value (Frac.twoNeg p.kOut) ≤ a.maxRate) : p.fullRate ≤ a.maxRate := by
+  have gram : p.gramRate = a.gramRate := by rw [FsStatement.gramRate,profile]; rfl
+  unfold FsStatement.fullRate FsStatement.tailRate
+  rw [gram]
+  exact larger_le (Rat.le_trans (Anchor.left _ _) (Anchor.right _ _))
+    (larger_le (Rat.le_trans (Anchor.right _ _) (Anchor.right _ _)) bits)
+
 variable {V Y : Type} {M : Nat} [Register V] [Register Y] [DecidableEq Y] [NeZero M]
 
-/-- One pinned instance, two CRS games. The advantages are the switch to
-the injective mode, the measured-opening gap and the probability of a
-pair of different short openings. The last conjunct gives the plain CRS
-bound without any simulator term as well. -/
-theorem spliff_bona_fide_adaptive_qrom_soundness
+open UnruhCollapsingGame in
+/-- Comparison with the fixed-anchor, injective-mode formula. Only that
+mode needs a switch estimate. It has its own key, and the conclusion
+exhibits its necessary capacity. The plain bound comes directly from
+the concrete theorem above when the binary rate fits the same envelope.
+This does not establish an MLWE switch between different key shapes. -/
+theorem fixed_anchor_noncompressing_comparison
     (a : Anchor) (pin : a.Pinned) (hB : 0 < a.B) (ht : 1 ≤ a.gp.tau)
-    (bad : a.FalseOpening) (fresh : Bool)
-    (dualReal : Game W X N) (dual : Experiment (a.protocol fresh) W X N)
-    (ext : Measurement (Basis W X N))
-    (injective : ∀ s, (ext.key s).InjectiveOnShort a.gp.M)
-    (plainReal : Game V Y M) (plain : Experiment (a.protocol fresh) V Y M)
-    (measured : Measurement (Basis V Y M))
-    (mlwe collapse msis_binding : Rat)
+    (falseAnchor : a.FalseOpening) (fresh : Bool)
+    (dualReal : ConcreteFsSpliffGame V Y M) (dual : Experiment (a.protocol fresh) V Y M)
+    (ext : Measurement (Basis V Y M)) (k : CommitmentKey)
+    (key : ∀ s, ext.key s = k) (hq : 0 < k.main.q) (inj : k.InjectiveOnShort a.gp.M)
+    (mlwe : Rat)
     (switch : dualReal.chance - winProb dual.alg (ext.measuredWin a dual) ≤ mlwe)
-    (collapsing : plainReal.chance - winProb plain.alg (measured.measuredWin a plain) ≤ collapse)
-    (shortCollision : winProb plain.alg (fun _ => measured.pairCollision a) ≤ msis_binding) :
+    (p : FsStatement) (d : ConeDesc) (parsed : decodeCone p.bytes = some d)
+    (params : p.Parameters) (bad : p.FalseStatement d) (profile : p.gp = a.gp)
+    (bits : value (Frac.twoNeg p.kOut) ≤ a.maxRate)
+    (c : FsCodec X) (fit : p.Fits N)
+    (U : UnruhCollapsingGame W X N D) (out : Basis W X N → FsTranscript)
+    (read : Fin D → Opening) (keep : U.KeepsCommitment out) (valid : U.ValidSender p out read) :
+    let plainReal := U.real p c out fit
+    let collapse := U.collapsingAdv plainReal.win
+    let msis_binding := (U.hybrid p c out fit).msisBinding (p.reference read) (recordOpening read)
+    (2*k.bound+1)^(a.gp.M+k.width) ≤ k.main.q^k.main.rows ∧
     dualReal.chance ≤ mlwe + ((dual.alg.steps.length : Rat)+1)^2 * (2*a.maxRate) ∧
     plainReal.chance ≤ collapse + (msis_binding +
-      ((2*(plain.alg.steps.length : Rat)+1)^(2*2) * plain.openingProbability 2 +
-       ((plain.alg.steps.length : Rat)+1)^2 * (2*value scRate))) ∧
-    plainReal.chance ≤ collapse + (msis_binding +
-      ((plain.alg.steps.length : Rat)+1)^2 * (2*a.maxRate)) := by
-  have s := a.sound pin hB ht bad fresh
-  have hn : 0 ≤ a.maxRate := Rat.le_trans (frac_nonneg a.binRate) (Anchor.left _ _)
-  have hybrid {x y z : Rat} (h : x-y ≤ z) : x ≤ z+y := by
-    have h' := (Rat.add_le_add_right (c := y)).mpr h
-    rwa [Rat.sub_add_cancel] at h'
-  have transfer {b : Rat} (bound : winProb plain.alg plain.success ≤ b) :
-      plainReal.chance ≤ collapse + (msis_binding + b) :=
-    Rat.le_trans (hybrid collapsing) (Rat.add_le_add_left.mpr
-      (Rat.le_trans (measured.binding_transfer a plain) (plus shortCollision bound)))
-  exact ⟨Rat.le_trans (hybrid switch) (Rat.add_le_add_left.mpr
-    (Rat.le_trans (ext.injective_transfer a dual injective)
-      (dual.straightline s hn fun i _ => a.cap fresh i))),
-    transfer (spliff_composed_multiround_qrom_soundness a pin hB ht bad fresh plain),
-    transfer (plain.straightline s hn fun i _ => a.cap fresh i)⟩
+      ((U.A.steps.length : Rat)+1)^2 * (2*a.maxRate)) := by
+  intro plainReal collapse msis_binding
+  refine ⟨inj.capacity hq,?_,?_⟩
+  · have cost : dualReal.chance ≤ mlwe + winProb dual.alg (ext.measuredWin a dual) := by
+      simpa only [Rat.sub_add_cancel] using
+        (Rat.add_le_add_right (c := winProb dual.alg (ext.measuredWin a dual))).mpr switch
+    have hn : 0 ≤ a.maxRate := Rat.le_trans (frac_nonneg a.binRate) (Anchor.left _ _)
+    exact Rat.le_trans cost (Rat.add_le_add_left.mpr
+      (Rat.le_trans (ext.injective_transfer a dual (fun s => (key s).symm ▸ inj))
+        (dual.straightline (a.sound pin hB ht falseAnchor fresh) hn fun i _ => a.cap fresh i)))
+  · have h := (spliff_bona_fide_adaptive_qrom_soundness p d parsed params bad c fit
+      U out read keep valid).2
+    refine Rat.le_trans h (Rat.add_le_add_left.mpr (Rat.add_le_add_left.mpr
+      (Rat.mul_le_mul_of_nonneg_left (Rat.mul_le_mul_of_nonneg_left (full_le p a profile bits)
+        (by decide)) (Rat.pow_nonneg (Rat.add_nonneg Rat.natCast_nonneg (by decide))))))
+
+end Noncompressing
 
 end Spliff.AdaptiveQrom
