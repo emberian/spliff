@@ -11,7 +11,9 @@ mod choices;
 mod dense;
 use dense::Dense;
 mod products;
+mod public;
 pub use choices::{greedy, greedy_verifier, routers, routers_verifier};
+pub use public::{verify_components, Components, Receipt};
 mod trees;
 use trees::Trees;
 

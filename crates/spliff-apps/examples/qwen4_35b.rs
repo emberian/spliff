@@ -8,6 +8,34 @@ use spliff_apps::{
 use spliff_core::{SpliffProof, TerminalProfile};
 use std::{fs, io::Write, path::Path, time::Instant};
 
+fn components(model: &[u8], request: &[u8], dir: &Path) -> Result<()> {
+    use spliff_apps::zkml_and_contracts::qwen4_35b::{verify_components, Components, Receipt};
+    let mut files = Vec::new();
+    let names = ["routers", "greedy", "moe"].map(String::from);
+    for name in names
+        .into_iter()
+        .chain((48..63).map(|i| format!("moe-{i}")))
+    {
+        let path = dir.join(name);
+        files.push((
+            fs::read(path.join("statement.bin"))?,
+            fs::read(path.join("proof.bin"))?,
+        ));
+    }
+    let get = |i: usize| Receipt {
+        statement: &files[i].0,
+        proof: &files[i].1,
+    };
+    let set = Components {
+        routers: get(0),
+        greedy: get(1),
+        layer0_moe: std::array::from_fn(|i| get(i + 2)),
+    };
+    verify_components(model, request, &set)?;
+    println!("Verified 16 layer-zero integer MoE projection sets, 2560 router decisions and 16 argmaxes against the supplied digests.");
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let (args, range) = match args.as_slice() {
@@ -29,6 +57,9 @@ fn main() -> Result<()> {
     };
     let model = fs::read(model)?;
     let req = fs::read(request)?;
+    if case == "components" && emit.is_none() && range.is_none() {
+        return components(&model, &req, Path::new(dir));
+    }
     let read = |file| fs::read(Path::new(dir).join(file));
     let mut proof = read("proof.bin")?;
     let mut stmt = read("statement.bin")?;
@@ -40,6 +71,9 @@ fn main() -> Result<()> {
         )
     {
         return Err("expected standalone CompactZk or ZeroAbortZk".into());
+    }
+    if case == "down-zero" && p.profile != TerminalProfile::ZeroAbortZk {
+        return Err("expected a ZeroAbortZk receipt".into());
     }
     let digests = |n: usize| -> Result<&[[u8; 32]]> {
         Ok(stmt
@@ -58,7 +92,7 @@ fn main() -> Result<()> {
                 None => (case.as_str(), 47),
             };
             let (scope, count) = match part {
-                "down" => (Scope::Down, 3),
+                "down" | "down-zero" => (Scope::Down, 3),
                 "expert" => (Scope::Expert(0), 5),
                 "top8" => (Scope::Top8, 33),
                 "moe" => (Scope::Moe, 43),

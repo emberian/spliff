@@ -11,7 +11,7 @@ import subprocess
 
 HERE = Path(__file__).resolve().parent
 PUBLIC = HERE.parents[1] / "crates/spliff-apps/fixtures/qwen4"
-CASES = ("down", "expert", "top8", "moe", "routers", "greedy", "greedy-first")
+CASES = ("down", "down-zero", "expert", "top8", "moe", "routers", "greedy", "greedy-first")
 CASES += tuple(f"moe-{i}" for i in range(48, 63))
 
 
@@ -79,6 +79,8 @@ def audit(root, receipt=None, case=None):
                           distinct_layer_experts=distinct, selected=20480, skipped=634880)))
     if receipt is None:
         return
+    if case == "down-zero":
+        case = "down"
     if case == "routers":
         hashes = probs + [blake3(b"".join(parts)).digest() for parts in (ranks, leaves)]
     elif case.startswith("greedy"):
@@ -111,9 +113,10 @@ def measure(args):
     req = PUBLIC / "qwen4_35b_64tok.req"
     if args.action == "prove":
         dest.mkdir(mode=0o700, parents=True)
+        profile = "zero-abort" if case == "down-zero" else "compact"
         cmd = ["/usr/bin/time", "-f", "%M", "-o", dest / "rss-kib", release / "spliff",
                "zkml", "qwen4-35b-" + case.split("-")[0], "--engine", "cpu",
-               "--input", root, "--privacy", "constant", "--profile", "compact",
+               "--input", root, "--privacy", "constant", "--profile", profile,
                "--srel", dest / "relation.srel", "--statement", dest / "statement.bin",
                "--out", dest / "proof.bin"]
         if case == "greedy-first":
