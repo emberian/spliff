@@ -1,0 +1,32 @@
+#version 460
+#extension GL_ARB_gpu_shader_int64 : require
+layout(local_size_x=64) in;
+layout(std430,binding=0) buffer Arena { uint64_t a[]; };
+layout(std430,binding=1) readonly buffer Trace { uint64_t w[]; };
+layout(push_constant) uniform Params {
+    uint base,pitch,wr,k,np,pack,first,sb,rank,dst;
+} p;
+const uint64_t P=(1ul<<60)-399ul;
+uint64_t reduce60(uint64_t v) {
+    v=(v&((1ul<<60)-1))+(v>>60)*399ul;
+    return min(v,v-P);
+}
+// Negacyclic convolution. The key access pattern is independent of W.
+void main() {
+    uint i=gl_LocalInvocationID.x,u=p.first+gl_WorkGroupID.x;
+    uint cols=min(512u,p.wr*p.pack-512*p.sb);
+    uint64_t sum=0;
+    for(uint c=0;c<cols;c++) {
+        uint j=512*p.sb+c, panel=u/p.k*p.pack+j/p.wr;
+        uint64_t bits=panel<p.np?w[p.base/2+(panel*p.k+u%p.k)*(p.pitch/2)+j%p.wr]:0ul;
+        uint key=(512*p.rank+c)*64;
+        for(uint start=0;start<64;start+=8) {
+            for(uint b=start;b<start+8;b++) {
+                uint64_t x=a[key+((i-b)&63)];
+                sum+=(i<b?P-x:x)&(0ul-((bits>>b)&1ul));
+            }
+            sum=reduce60(sum);
+        }
+    }
+    a[p.dst/2+64*gl_WorkGroupID.x+i]=sum;
+}

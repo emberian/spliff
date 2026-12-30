@@ -1,0 +1,16 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "range.glsl"
+void main() {
+    uint i=globalIndex();
+    if(i>=p.count) return;
+    if(p.src==0 && 2*i-p.start>=p.hist) {
+        int a=digit(2*i),b=digit(2*i+1);
+        F num=add4(f[0],f[0]), den=add4(f[1],small4(f[0],a+b));
+        num.x=add60(num.x,signed60(a+b));
+        den.x=add60(den.x,signed60(a*b));
+        putNode(i,Node(num,den));
+    } else {
+        putNode(i,joinNodes(getNode(2*i),getNode(2*i+1)));
+    }
+}

@@ -4,9 +4,12 @@
 mod device;
 mod digest;
 mod panel;
+mod range;
+mod resident;
 #[cfg(test)]
 mod tests;
 mod trace;
+mod w0;
 
 use device::Gpu;
 pub use device::VulkanDeviceInfo;
@@ -140,6 +143,47 @@ impl FusedTableEngine for VulkanRdnaEngine {
 
     fn name(&self) -> &'static str {
         "spliff-vulkan-rdna"
+    }
+
+    fn b4_range_tree(
+        &self,
+        digits: &[i16],
+        start: usize,
+        counts: &[i64],
+        pole: spliff_core::E4,
+    ) -> resident::Proof<Box<dyn spliff_prover::stage1::RangeTree + '_>> {
+        range::build(self, digits, start, counts, pole)
+    }
+
+    fn packed_b4(
+        &self,
+        fl: &spliff_prover::stage1::FoldedLayout,
+        words: &[u64],
+        _: PrivacyMode,
+    ) -> resident::Proof<Vec<u32>> {
+        resident::packed(self, fl, words)
+    }
+
+    fn resident_b4_fold<'a>(
+        &'a self,
+        s: &'a spliff_core::SrelBundle,
+        fl: &'a spliff_prover::stage1::FoldedLayout,
+        streams: &[&dyn TableInputStream],
+        statement: &[u8],
+        privacy: PrivacyMode,
+    ) -> resident::Proof<Box<dyn spliff_prover::stage1::ResidentFold + 'a>> {
+        resident::trace(self, s, fl, streams, statement, privacy, true)
+    }
+
+    fn resident_fold<'a>(
+        &'a self,
+        s: &'a spliff_core::SrelBundle,
+        fl: &'a spliff_prover::stage1::FoldedLayout,
+        streams: &[&dyn TableInputStream],
+        statement: &[u8],
+        privacy: PrivacyMode,
+    ) -> resident::Proof<Box<dyn spliff_prover::stage1::ResidentFold + 'a>> {
+        resident::trace(self, s, fl, streams, statement, privacy, false)
     }
 
     fn trace_table(

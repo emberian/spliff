@@ -1,0 +1,56 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "range.glsl"
+F product(Node a,Node b,F mixF) {
+    return add4(mul4(a.n,b.d),mul4(a.d,add4(b.n,mul4(mixF,b.d))));
+}
+shared Node sums[128];
+// Per-block sums are reduced again by one workgroup. For the first
+// reduction each block spans one high coordinate of the equality tensor.
+void main() {
+    uint lane=gl_LocalInvocationID.x, block=gl_WorkGroupID.x;
+    Node acc=Node(ZERO,ZERO);
+    uint row=0;
+    if(p.low==0) {
+        for(uint i=lane;i<p.count;i+=128)
+            acc=plusNode(acc,Node(f[16384+2*i],f[16385+2*i]));
+    } else {
+        row=block/p.blocks;
+        F m=f[2];
+        for(uint col=(block%p.blocks)*128+lane;col<p.low;col+=128*p.blocks) {
+            uint i=row*p.low+col, j=4*i+2*p.swapEnds;
+            F end,lead;
+            if(ordinary(4*i) && p.src==0) {
+                int a=digit(j),b=digit(j+1),c=digit(j^2),d=digit((j^2)+1);
+                end=add4(f[3],add4(small4(f[4],a+b),small4(m,a*b)));
+                lead=small4(m,int64_t(c-a)*int64_t(d-b));
+            } else {
+                Node a=getNode(j), b=getNode(j+1), c=getNode(j^2), d=getNode((j^2)+1);
+                if(ordinary(4*i)) {
+                    end=add4(add4(a.d,b.d),mul4(m,mul4(a.d,b.d)));
+                    lead=mul4(m,mul4(sub4(c.d,a.d),sub4(d.d,b.d)));
+                } else {
+                    end=product(a,b,m);
+                    lead=product(diff(c,a),diff(d,b),m);
+                }
+            }
+            F w=f[5+col];
+            acc=plusNode(acc,Node(mul4(w,end),mul4(w,lead)));
+        }
+    }
+    sums[lane]=acc;
+    barrier();
+    for(uint s=64;s>0;s>>=1) {
+        if(lane<s) sums[lane]=plusNode(sums[lane],sums[lane+s]);
+        barrier();
+    }
+    if(lane==0) {
+        if(p.low==0) {
+            f[5]=sums[0].n; f[6]=sums[0].d;
+        } else {
+            F w=f[5+p.low+row];
+            f[16384+2*block]=mul4(w,sums[0].n);
+            f[16385+2*block]=mul4(w,sums[0].d);
+        }
+    }
+}

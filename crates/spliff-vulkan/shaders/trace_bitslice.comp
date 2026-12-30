@@ -5,6 +5,7 @@
 #include "trace.glsl"
 layout(local_size_x=128) in;
 layout(std430,binding=0) buffer Arena { uint a[]; };
+layout(std430,binding=1) readonly buffer Trace { uint w32[]; };
 // Exchange one bit of the lane number with one bit of the bit index at each step.
 uint swap_bits(uint x,uint shift,uint mask) {
     uint y=subgroupShuffleXor(x,shift);
@@ -46,14 +47,18 @@ void main() {
         uint lane=gl_SubgroupInvocationID, block=tile%pitch, w=tile/pitch;
         uint src=p.hints+panel*p.hintWords+(32*w+lane)*pitch+block;
         uint dst=p.planes+panel*p.hintWords+tile*32+lane;
-        a[dst]=transpose32(a[src]);
+        if(w<p.numChunks) {
+            uint row=32*block+lane;
+            a[dst]=a[p.hints+panel*p.hintWords+row*p.numChunks+w];
+        } else a[dst]=transpose32(a[src]);
         return;
     }
-    if(p.mode==4) {
+    if(p.mode==4 || p.mode==6) {
         // The compiled writers emit packed columns. The same self-inverse
         // shuffle network recovers planes for projection and folding.
         uint col=gl_WorkGroupID.y*32+gl_SubgroupInvocationID;
-        uint x=a[p.packedW+col*((p.wires+255)/256)*8+tile];
+        uint addr=p.packedW+col*((p.wires+255)/256)*8+tile;
+        uint x=p.mode==6 ? w32[addr] : a[addr];
         uint wire=tile*32+gl_SubgroupInvocationID;
         x=transpose32(x);
         if(wire<p.wires) a[p.planes+wire*stride+gl_WorkGroupID.y]=x;
@@ -72,17 +77,51 @@ void main() {
         uint first=a[desc], second=a[desc+1];
         if((first>>31)!=0) {
             uint off=p.selectV+2*per+(first&0x7fffffffu);
-            for(uint bit=0;bit<32;bit++) {
-                int sum=0;
-                for(uint i=0;i<second;i++) {
-                    uint t=a[off+i];
-                    sum+=(int(t)>>24)*int((a[base+(t&0xffffffu)*stride]>>bit)&1);
+            if((second>>31)!=0) {
+                // Four bit planes, two's-complement coefficients mod 16.
+                // The host proved |sum| <= 14 from the public descriptor.
+                uvec4 s=uvec4(0);
+                for(uint i=0;i<(second&0x7fffffffu);i++) {
+                    uint t=a[off+i], bits=a[base+(t&0xffffffu)*stride];
+                    uint carry=0;
+                    for(uint d=0;d<4;d++) {
+                        uint b=bits&(0u-((t>>(24+d))&1u));
+                        uint y=s[d]^b;
+                        uint next=(s[d]&b)|(y&carry);
+                        s[d]=y^carry;
+                        carry=next;
+                    }
                 }
-                if(uint(sum)>1) atomicOr(a[p.invalid],1u);
-                x|=(uint(sum)&1)<<bit;
+                x=s.x;
+                if((s.y|s.z|s.w)!=0) atomicOr(a[p.invalid],1u);
+            } else {
+                // Signed bit-sliced addition. A modulus > 128*terms+1
+                // keeps every negative sum distinct from zero and one.
+                // Cone::affine also bounds the absolute sum by INT_MAX.
+                uint width=min(32u,9u+uint(findMSB(max(1u,second))));
+                uint digit[32];
+                for(uint d=0;d<width;d++) digit[d]=0;
+                for(uint i=0;i<second;i++) {
+                    uint t=a[off+i], bits=a[base+(t&0xffffffu)*stride];
+                    int coeff=int(t)>>24;
+                    uint neg=uint(coeff>>31);
+                    for(uint m=uint(abs(coeff));m!=0;m&=m-1) {
+                        uint carry=bits;
+                        for(uint d=uint(findLSB(m));d<width;d++) {
+                            uint old=digit[d];
+                            digit[d]=old^carry;
+                            carry&=old^neg;
+                        }
+                    }
+                }
+                x=digit[0];
+                uint invalid=0;
+                for(uint d=1;d<width;d++) invalid|=digit[d];
+                if(invalid!=0) atomicOr(a[p.invalid],1u);
             }
         } else {
-            uint u=a[base+(first&0x3fffffffu)*stride], v=a[base+second*stride];
+            uint u=a[base+(first&0x3fffffffu)*stride];
+            uint v=first==second?u:a[base+second*stride];
             x=(first>>30)==0 ? (u&v) : (u^v);
         }
     }

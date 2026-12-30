@@ -41,15 +41,17 @@ impl<'a> Program<'a> {
 pub(crate) fn compiled(t: &TableSpec) -> Option<usize> {
     // Same complete single-table descriptor pins as the weighted Metal
     // writers. Width alone cannot distinguish a changed schedule or cone.
-    let (name, digest, kernel) = match t.num_wires {
+    let (name, digest, pinned, kernel) = match t.num_wires {
         20562 => (
             "sha256",
             "4ee378dc2d40a9077ecf3333e7a200543421f54c0d08eb2ff717c71d04762d97",
+            "b59020d2879b7ae50b633ead831006f71db03dfc458a38ae7bb39b220e3abba0",
             device::TRACE_SHA256,
         ),
         16090 => (
             "blake3",
             "5d0846f88c5a38cf04a30d2f886d3224edf122d3d01bfc9bce34de390e6dc960",
+            "1dac91cf5d61b2310fdfc3d5f0a0dcb2acb7a4a84431961b0dde15d903731115",
             device::TRACE_BLAKE3,
         ),
         _ => return None,
@@ -61,7 +63,12 @@ pub(crate) fn compiled(t: &TableSpec) -> Option<usize> {
         twist_memories: vec![],
         hotwire: None,
     };
-    (blake3::hash(&bundle.try_encode()?) == blake3::Hash::from_hex(digest).unwrap())
+    // The pinned IV adds eight linear constraints. Both descriptors
+    // use the same writer, which reads the supplied chaining words.
+    let actual = blake3::hash(&bundle.try_encode()?);
+    [digest, pinned]
+        .iter()
+        .any(|d| actual == blake3::Hash::from_hex(d).unwrap())
         .then_some(kernel)
 }
 

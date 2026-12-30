@@ -8,6 +8,15 @@
 layout(local_size_x=32) in;
 layout(std430,binding=0) readonly buffer Arena { uint a[]; };
 layout(std430,binding=0) writeonly buffer Evaluations { uvec2 values[]; };
+layout(std430,binding=1) readonly buffer Trace { uint w32[]; };
+uint wordAt(uint col,uint word) {
+    if(p.pitch==0) return a[p.w+col*p.words+word];
+    uint stride=p.words/p.pack;
+    uint panel=p.group*p.pack+word/stride;
+    uint at=word%stride;
+    if(panel>=p.panels || at>=p.pitch) return 0;
+    return w32[p.w+(panel*p.columns+col)*p.pitch+at];
+}
 uvec2 tw(uint i) { return uvec2(a[p.twiddles+i],a[p.twiddles+1536+i]); }
 uvec4 power(uint i) {
     uint o=p.powers+4*i;
@@ -28,7 +37,7 @@ void main() {
         uint bits=0;
         for(uint i=0;i<8;i++) {
             uint word=r*8+i;
-            uint w=a[p.w+col*p.words+word];
+            uint w=wordAt(col,word);
             if(p.spans!=0) w&=~a[p.mask+word];
             bits|=((w>>lane)&1)<<i;
         }

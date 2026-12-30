@@ -8,7 +8,8 @@ use std::ops::Range;
 
 pub const MAX_WIDTH: u32 = spliff_cpu::panel::MAX_WIDTH as u32;
 const RING_WORDS: u32 = 16 * 1024 * 1024 / 4;
-const IMAGE: u32 = (B4_RANK * B4_N * 2) as u32;
+pub(super) const STRIPE_WORDS: u32 = 16 << 20;
+pub(super) const IMAGE: u32 = (B4_RANK * B4_N * 2) as u32;
 pub use spliff_core::b4::ROOTS;
 
 fn shoup_pair(a: u32, b: u32) -> [u32; 4] {
@@ -102,11 +103,12 @@ pub struct Plan {
     init: Vec<u32>,
     trace: [u32; 19],
     producer: usize,
+    pub(super) public_words: u32,
     pub batch_size: usize,
-    gram: [u32; 14],
-    commit: [u32; 14],
+    gram: [u32; 15],
+    commit: [u32; 18],
     pub(super) stripe: u32,
-    fold: [u32; 10],
+    fold: [u32; 11],
     output: Range<u32>,
     dynamic: u32,
     hint_words: usize,
@@ -124,6 +126,22 @@ impl Plan {
         key: &[B4Ring],
         positive: &[u32],
         negative: &[u32],
+    ) -> Result<Self, String> {
+        Self::build(program, k, pack, key, positive, negative, None)
+    }
+
+    pub fn resident(program: Program<'_>, k: u32, partial: bool) -> Result<Self, String> {
+        Self::build(program, k, 1, &[], &[], &[], Some(partial))
+    }
+
+    fn build(
+        program: Program<'_>,
+        k: u32,
+        pack: u32,
+        key: &[B4Ring],
+        positive: &[u32],
+        negative: &[u32],
+        resident: Option<bool>,
     ) -> Result<Self, String> {
         let Program {
             spec: t,
@@ -152,13 +170,34 @@ impl Plan {
         let v = steps;
         // If there are no additional cone rows, Gram is W^T W. Its
         // zero-padded ring stride is safe even for unaligned widths.
-        let nv = if key.is_empty() || t.constraints.is_empty() {
+        let nv = if resident.is_none() && (key.is_empty() || t.constraints.is_empty()) {
             0
         } else {
-            let cone = spliff_cpu::cone::Cone::new(t)?;
+            let mut cone = spliff_cpu::cone::Cone::new(t)?;
+            if resident == Some(true) {
+                // Active XOR W gives zero on missing rows. All panels
+                // of a partial table contribute these complements.
+                cone.rows
+                    .extend((0..t.num_wires).map(|i| [spliff_cpu::cone::XOR | 1, i]));
+            }
             if cone.rows.len() == t.num_wires as usize {
                 0
             } else {
+                // Bit 31 of an affine length is free (the entire
+                // descriptor fits the arena). Signed sums bounded by
+                // 14 can be checked exactly with four bit planes.
+                for [first, len] in &mut cone.rows {
+                    if *first & spliff_cpu::cone::AFFINE != 0 {
+                        let at = (*first & !spliff_cpu::cone::AFFINE) as usize;
+                        let norm: u64 = cone.terms[at..at + *len as usize]
+                            .iter()
+                            .map(|&v| u64::from(((v >> 24) as i8).unsigned_abs()))
+                            .sum();
+                        if norm <= 14 {
+                            *len |= 1 << 31;
+                        }
+                    }
+                }
                 init.extend(cone.encode());
                 (cone.rows.len() as u32)
                     .checked_mul(pack)
@@ -208,19 +247,22 @@ impl Plan {
         let a = init.len() as u32;
         init.reserve(key.len() * 1024 + positive.len() * 2);
         // Reorder the natural key once to match the wave NTT registers.
-        for ring in key {
-            for slot in 0..B4_N {
-                let f = ((slot >> 5) & 3)
-                    + (slot & 128)
-                    + 4 * ((slot as u8).reverse_bits() as usize >> 3);
-                init.extend(shoup_pair(ring.p1[f], ring.p2[f]));
-            }
-        }
+        append_key(&mut init, key);
         let jrows = positive.len() as u32 / words;
         let pos = init.len() as u32;
-        init.extend(positive);
+        // Replay samples independent masks. Equal bits cancel, so
+        // canonicalize to the support and its negative subset first.
+        init.extend(positive.iter().zip(negative).map(|(p, n)| p ^ n));
         let neg = init.len() as u32;
-        init.extend(negative);
+        init.extend(positive.iter().zip(negative).map(|(p, n)| n & !p));
+        for i in 0..jrows {
+            let start = (neg + i * words) as usize;
+            let bias: u32 = init[start..start + words as usize]
+                .iter()
+                .map(|x| x.count_ones())
+                .sum();
+            init.push(bias);
+        }
         if init.len() > ARENA_WORDS as usize || nv > MAX_WIDTH * 4 || nc > RING_WORDS / k {
             return Err("Vulkan panel metadata too large".into());
         }
@@ -251,13 +293,18 @@ impl Plan {
         let ntt = (scratch + cv_words * batch_size).next_multiple_of(2);
         // Wide tables can exceed the arena if all evaluations coexist.
         // Reuse the same suffix for consecutive, disjoint ring stripes.
-        let stripe = (ARENA_WORDS.saturating_sub(ntt) / (k * 512)).min(rings);
+        let stripe = (ARENA_WORDS.saturating_sub(ntt).min(STRIPE_WORDS) / (k * 512)).min(rings);
         if ntt > ARENA_WORDS || (!key.is_empty() && stripe == 0) || words * k > RING_WORDS {
             return Err("Vulkan arena exhausted".into());
         }
         Ok(Self {
             init,
             producer,
+            public_words: if resident.is_some() && producer != device::TRACE_WINDOW {
+                t.public_ties / 32
+            } else {
+                0
+            },
             trace: [
                 0,
                 m,
@@ -282,13 +329,14 @@ impl Plan {
             batch_size: batch_size as usize,
             gram: [
                 packed, packed_v, pos, neg, gram, bin, k, jrows, words, vw, mask, chunks, nc,
-                selectors,
+                selectors, 0,
             ],
             commit: [
                 packed, words, ntt, tw, a, images, mask, spans, powers, selectors, k, 0, rings, 0,
+                0, 0, 0, 0,
             ],
             stripe,
-            fold: [planes, k, dynamic, 0, z, m, images, image, weights, 0],
+            fold: [planes, k, dynamic, 0, z, m, images, image, weights, 0, 0],
             output,
             dynamic,
             hint_words: hint_words as usize,
@@ -298,12 +346,12 @@ impl Plan {
         })
     }
 
-    fn commit_columns(&self, gpu: &Gpu, mut p: [u32; 14], cols: u32) {
+    pub(super) fn commit_columns(gpu: &Gpu, mut p: [u32; 18], cols: u32, stripe: u32) {
         let rings = p[12];
         p[13] = cols;
-        for first in (0..rings).step_by(self.stripe as usize) {
+        for first in (0..rings).step_by(stripe as usize) {
             p[11] = first;
-            p[12] = (rings - first).min(self.stripe);
+            p[12] = (rings - first).min(stripe);
             if first != 0 {
                 gpu.barrier();
             }
@@ -354,6 +402,9 @@ impl Plan {
             // Transpose the 32 input words into the temporary plane area.
             let mut inputs = self.trace;
             inputs[0] = 5;
+            // Compiled standalone writers consume public u32 words
+            // directly alongside the transposed private hints.
+            inputs[17] = self.public_words;
             gpu.dispatch(device::TRACE_BITSLICE, &inputs, inputs[14] / 128, count);
             gpu.barrier();
             k / 32
@@ -403,6 +454,35 @@ impl Plan {
             );
         }
         gpu.barrier();
+    }
+
+    pub fn keep(
+        &mut self,
+        gpu: &Gpu,
+        storage: &device::Storage<'_>,
+        offset: u32,
+        hints: &[u32],
+        rows: u32,
+    ) -> Result<bool, String> {
+        let count = self.begin_trace(gpu, hints, rows, false)?;
+        let k = self.trace[2];
+        let base = self.trace[9];
+        for slot in 0..count {
+            let packed = base + slot * self.ring_step;
+            self.pack(gpu, slot, packed, true);
+            let mut gram = self.gram;
+            if gram[9] == 0 {
+                gram[1] = packed;
+                gram[9] = gram[8];
+            }
+            gram[14] = 1;
+            gpu.dispatch(device::GRAM_BIN1, &gram, k / 16, k / 16);
+            gpu.barrier();
+        }
+        gpu.store(storage, offset, base..base + count * self.ring_step);
+        let invalid = self.trace[15];
+        gpu.finish(invalid..invalid + 1)?;
+        Ok(gpu.read(invalid..invalid + 1)[0] == 0)
     }
 
     pub fn trace_only(&mut self, gpu: &Gpu, hints: &[u32], rows: u32) -> Result<Vec<u32>, String> {
@@ -458,7 +538,7 @@ impl Plan {
             commit[0] = packed;
             commit[5] += IMAGE * k * slot;
             gpu.dispatch(device::GRAM_BIN1, &gram, k / 16, (k + gram[7]).div_ceil(16));
-            self.commit_columns(gpu, commit, cols);
+            Self::commit_columns(gpu, commit, cols, self.stripe);
             gpu.barrier();
             match &mut binding {
                 Binding::Transcript(digest, _) => leaves.push(digest.record(
@@ -544,6 +624,16 @@ impl Plan {
     }
 }
 
+pub(super) fn append_key(init: &mut Vec<u32>, key: &[B4Ring]) {
+    for ring in key {
+        for slot in 0..B4_N {
+            let f =
+                ((slot >> 5) & 3) + (slot & 128) + 4 * ((slot as u8).reverse_bits() as usize >> 3);
+            init.extend(shoup_pair(ring.p1[f], ring.p2[f]));
+        }
+    }
+}
+
 pub fn unpack(data: &[u32], m: usize) -> (Vec<i32>, Vec<B4Ring>) {
     let z = data[..m].iter().map(|&v| v as i32).collect();
     let cm = data[m..m + IMAGE as usize]
@@ -586,7 +676,7 @@ pub fn binary_tile(gpu: &Gpu, t: &spliff_cpu::global::Tile<'_>) -> Result<Vec<u3
         gpu.barrier();
     }
     gpu.stamp(1);
-    plan.commit_columns(gpu, plan.commit, cols);
+    Plan::commit_columns(gpu, plan.commit, cols, plan.stripe);
     let data = plan.commit[5]..plan.commit[5] + cols * IMAGE;
     gpu.copy_download(invalid..invalid + 1);
     gpu.finish(data.clone())?;

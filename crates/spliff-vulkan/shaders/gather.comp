@@ -1,0 +1,13 @@
+#version 460
+layout(local_size_x=128) in;
+layout(std430,binding=0) buffer Arena { uint a[]; };
+layout(std430,binding=1) readonly buffer Trace { uint w[]; };
+layout(push_constant) uniform Params { uint base,pitch,selected,first,count; } p;
+void main() {
+    uint i=gl_GlobalInvocationID.x;
+    if(i>=p.count) return;
+    uint j=i+p.first;
+    uint src=p.base+(j/p.selected)*p.pitch+2*a[j%p.selected];
+    a[p.selected+2*i]=w[src];
+    a[p.selected+2*i+1]=w[src+1];
+}

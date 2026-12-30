@@ -1,0 +1,31 @@
+#version 460
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_GOOGLE_include_directive : require
+#include "field.glsl"
+layout(local_size_x=128) in;
+layout(std430,binding=0) buffer Arena { uint a[]; };
+layout(std430,binding=1) readonly buffer Cache { uint retained[]; };
+layout(push_constant) uniform Params { uint digits,basis,dst,rings; } p;
+// A point is a column in the 64 x 128 PCS basis, or a limb in
+// the 64 x 4 W0 weight matrix. Signed half sums fit in 54 bits.
+void main() {
+    bool w0=p.rings!=0;
+    uint index=gl_GlobalInvocationID.x+gl_WorkGroupID.y*128*gl_NumWorkGroups.x;
+    uint cols=w0?4:128, ring=index/cols, point=index%cols;
+    if(w0 && ring>=p.rings) return;
+    int64_t lo=0,hi=0;
+    for(uint j=0;j<32;j++) {
+        uint addr=p.digits+ring*32+j;
+        uint pair=w0?retained[addr]:a[addr];
+        for(uint k=0;k<2;k++) {
+            int64_t digit=bitfieldExtract(int(pair),int(16*k),16);
+            uint off=p.basis+2*((2*j+k)*cols+point);
+            lo+=digit*int64_t(a[off]);
+            hi+=digit*int64_t(a[off+1]);
+        }
+    }
+    int64_t x=lo+((hi&0xfffffffl)<<32)+(hi>>28)*399l;
+    uvec2 limbs=unpackUint2x32(red60(uint64_t(x)+P));
+    a[p.dst+2*index]=limbs.x;
+    a[p.dst+2*index+1]=limbs.y;
+}

@@ -1,4 +1,5 @@
 use super::*;
+mod standalone;
 use spliff_core::{srel::SparseRow, B4Ring, BitSliceOp::*, B4_P1, B4_P2};
 
 #[test]
@@ -60,7 +61,8 @@ fn packed_panel() {
         })
         .collect();
     let pos: Vec<_> = (0..16 * 17).map(|_| rand()).collect();
-    let neg: Vec<_> = pos.iter().map(|p| rand() & !p).collect();
+    // Independent masks deliberately overlap, as in the replay XOF.
+    let neg: Vec<_> = pos.iter().map(|_| rand()).collect();
     let mut plan = panel::Plan::new(Program::new(&t).unwrap(), 64, 1, &key, &pos, &neg).unwrap();
     let mut z = vec![0i32; 268];
     for (n, beta) in [(64, -2), (35, 3)] {
@@ -141,7 +143,8 @@ fn packed_panel() {
                 let slot = |r: &B4Ring| if q == 0 { r.p1[f] } else { r.p2[f] };
                 for h in 0..spliff_core::field::B4_RANK {
                     let expected = (0..2).fold(0, |s, r| {
-                        (s + eval[r] * i64::from(slot(&key[spliff_core::field::B4_RANK * r + h]))) % p
+                        (s + eval[r] * i64::from(slot(&key[spliff_core::field::B4_RANK * r + h])))
+                            % p
                     });
                     assert_eq!(
                         slot(&cm[h]),
@@ -521,6 +524,24 @@ fn weighted_and_rv_parity() {
             check_fixture(&gpu, t, rows as u64);
         }
     }
+}
+
+#[cfg(feature = "spliff-apps")]
+#[test]
+fn compiled_pinned_hashes() {
+    use spliff_apps::hashes::{batch, Hash};
+    let mut selected = Vec::new();
+    for hash in [Hash::Sha256, Hash::Blake3] {
+        let mut b = batch(hash, 1, false).unwrap().srel;
+        let t = &mut b.tables[0];
+        selected.push(trace::compiled(t));
+        t.forward_schedule.pop();
+        assert!(trace::compiled(t).is_none());
+    }
+    assert_eq!(
+        selected,
+        [Some(device::TRACE_SHA256), Some(device::TRACE_BLAKE3)]
+    );
 }
 
 #[test]

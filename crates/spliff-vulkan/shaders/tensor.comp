@@ -1,0 +1,47 @@
+#version 460
+// Public tensor axes. Materialize one panel's support, sign mask and
+// negative-population bias once, shared across all column tiles.
+layout(local_size_x=128) in;
+layout(std430,binding=0) buffer Arena { uint a[]; };
+layout(push_constant) uniform Params {
+    uint l1,l2,l3,s2,b3,base,words,rows,support,neg;
+} p;
+shared uint sums[128];
+int entry(uint at,uint index) {
+    return bitfieldExtract(int(a[at+index/4]),int(index%4)*8,8);
+}
+int signAt(uint r,uint mid) {
+    return entry(0,(r<<p.l1)+(mid>>p.l2)) *
+        entry(p.s2,(r<<p.l2)+(mid&((1u<<p.l2)-1)));
+}
+void main() {
+    uint r=gl_WorkGroupID.x, lane=gl_LocalInvocationID.x, total=0;
+    for(uint w=lane;w<p.words;w+=128) {
+        uint pos=0,neg=0,idx=p.base+w;
+        if(p.l3>=5) {
+            uint n=p.l3-5;
+            int s=signAt(r,idx>>n);
+            uint off=p.b3+2*((r<<n)+(idx&((1u<<n)-1)));
+            uint x=a[off],y=a[off+1];
+            pos=s==0?0:x|y;
+            neg=s==0?0:(s<0?x:y);
+        } else {
+            for(uint i=0;i<32;i++) {
+                uint v=idx*32+i;
+                int s=signAt(r,v>>p.l3)*entry(p.b3,(r<<p.l3)+(v&((1u<<p.l3)-1)));
+                pos|=uint(s!=0)<<i;
+                neg|=uint(s<0)<<i;
+            }
+        }
+        a[p.support+r*p.words+w]=pos;
+        a[p.neg+r*p.words+w]=neg;
+        total+=bitCount(neg);
+    }
+    sums[lane]=total;
+    barrier();
+    for(uint step=64;step>0;step>>=1) {
+        if(lane<step) sums[lane]+=sums[lane+step];
+        barrier();
+    }
+    if(lane==0) a[p.neg+p.rows*p.words+r]=sums[0];
+}

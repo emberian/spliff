@@ -17,6 +17,10 @@ spliff-apps = { workspace = true, optional = true }
 name = "hash_panels"
 required-features = ["spliff-apps"]
 
+[[example]]
+name = "standalone"
+required-features = ["spliff-apps"]
+
 [dev-dependencies]
 spliff-verify = { workspace = true, features = ["std"] }
 

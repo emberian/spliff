@@ -3,10 +3,29 @@
 layout(local_size_x=128) in;
 layout(std430,binding=0) buffer Arena { uint a[]; };
 layout(push_constant) uniform Params {
-    uint w, columns, alpha, beta, z, wires, images, folded, weights, liveCols;
+    uint w, columns, alpha, beta, z, wires, images, folded, weights, liveCols, resident;
 } p;
 void main() {
     uint row=gl_GlobalInvocationID.x;
+    if(p.resident!=0) {
+        if(row>=p.wires) return;
+        uint pair=gl_WorkGroupID.y;
+        ivec2 sum=ivec2(0);
+        for(uint c=0;c<p.columns/32;c++) {
+            uint bits=a[p.w+row*(p.columns/32)+c];
+            for(uint b=0;b<8;b++) {
+                uint packed=((bits&15)*0x00204081u)&0x01010101u;
+                uint off=p.alpha+pair*(p.columns/2)+c*16+2*b;
+                sum.x+=dotPacked4x8EXT(int(packed),int(a[off]));
+                sum.y+=dotPacked4x8EXT(int(packed),int(a[off+1]));
+                bits>>=4;
+            }
+        }
+        if(any(lessThan(sum,ivec2(-32768))) || any(greaterThan(sum,ivec2(32767))))
+            atomicOr(a[p.beta],1u);
+        a[p.z+row*9+pair]=(uint(sum.x)&65535u)|(uint(sum.y)<<16);
+        return;
+    }
     if(row<p.wires) {
         int sum=0;
         for(uint c=0;c<p.columns/32;c++) {

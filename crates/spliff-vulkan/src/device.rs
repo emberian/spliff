@@ -1,6 +1,7 @@
 //! One queue, one command pool, one arena. The enclosing mutex serializes submissions.
 //! All offsets exposed to the kernels and callers are in u32 words.
 use ash::{vk, Device, Entry, Instance};
+use std::sync::{Mutex, MutexGuard};
 use std::{ffi::CStr, io::Cursor, ops::Range, slice};
 
 include!(concat!(env!("OUT_DIR"), "/shaders.rs"));
@@ -54,6 +55,9 @@ pub struct Gpu {
     period: f64,
     valid_bits: u32,
     vram: Buffer,
+    max_storage: u32,
+    memory: vk::PhysicalDeviceMemoryProperties,
+    pub int64: bool,
     staging: Buffer,
     mapped: Mapped,
 }
@@ -75,12 +79,13 @@ impl Buffer {
         dev: &Device,
         props: &vk::PhysicalDeviceMemoryProperties,
         flags: vk::MemoryPropertyFlags,
+        bytes: u64,
     ) -> Result<()> {
         use vk::BufferUsageFlags as U;
         self.handle = dev
             .create_buffer(
                 &vk::BufferCreateInfo::default()
-                    .size(BYTES)
+                    .size(bytes)
                     .usage(U::STORAGE_BUFFER | U::TRANSFER_SRC | U::TRANSFER_DST),
                 None,
             )
@@ -104,6 +109,66 @@ impl Buffer {
             .map_err(err)?;
         dev.bind_buffer_memory(self.handle, self.memory, 0)
             .map_err(err)
+    }
+}
+
+// A lease serializes use of the queue and descriptors. A retained allocation
+// may outlive the lease, but never the engine that owns the Vulkan device.
+pub struct Lease<'a>(MutexGuard<'a, Gpu>);
+impl std::ops::Deref for Lease<'_> {
+    type Target = Gpu;
+    fn deref(&self) -> &Gpu {
+        &self.0
+    }
+}
+
+pub struct Storage<'a> {
+    buffer: Buffer,
+    device: Device,
+    words: u32,
+    owner: std::marker::PhantomData<&'a Mutex<Gpu>>,
+}
+impl Drop for Storage<'_> {
+    fn drop(&mut self) {
+        // SAFETY: all submitted commands finish under the lease before
+        // their buffers can be released. The engine owns the device.
+        unsafe {
+            self.device.destroy_buffer(self.buffer.handle, None);
+            self.device.free_memory(self.buffer.memory, None);
+        }
+    }
+}
+
+impl<'a> Lease<'a> {
+    pub fn new(gpu: &'a Mutex<Gpu>) -> Result<Self> {
+        Ok(Self(gpu.lock().map_err(|_| "Vulkan queue poisoned")?))
+    }
+    pub fn alloc(&self, words: usize) -> Result<Storage<'a>> {
+        if words == 0 || words > (self.max_storage / 4) as usize {
+            return Err("unsupported storage range".into());
+        }
+        let mut s = Storage {
+            buffer: Buffer::default(),
+            device: self.device.clone(),
+            words: words as u32,
+            owner: std::marker::PhantomData,
+        };
+        unsafe {
+            s.buffer.create(
+                &self.device,
+                &self.memory,
+                vk::MemoryPropertyFlags::DEVICE_LOCAL,
+                words as u64 * 4,
+            )?;
+        }
+        Ok(s)
+    }
+}
+impl Drop for Lease<'_> {
+    fn drop(&mut self) {
+        for slot in 1..=5 {
+            self.bind(slot, None);
+        }
     }
 }
 
@@ -141,6 +206,8 @@ impl Loader {
                 if (!discrete && p.device_type != vk::PhysicalDeviceType::INTEGRATED_GPU)
                     || p.api_version < vk::API_VERSION_1_3
                     || u64::from(p.limits.max_storage_buffer_range) < BYTES
+                    || p.limits.max_per_stage_descriptor_storage_buffers < 6
+                    || p.limits.max_descriptor_set_storage_buffers < 6
                     || p.limits.max_compute_shared_memory_size < 16384
                     || p.limits.max_compute_work_group_invocations < 256
                 {
@@ -257,7 +324,11 @@ impl Gpu {
                 .compute_full_subgroups(true)
                 .maintenance4(true)
                 .shader_integer_dot_product(true);
+            let int64 = instance.get_physical_device_features(physical).shader_int64 != 0;
+            let base = vk::PhysicalDeviceFeatures::default().shader_int64(int64);
+            let memory = instance.get_physical_device_memory_properties(physical);
             let create = vk::DeviceCreateInfo::default()
+                .enabled_features(&base)
                 .queue_create_infos(&queues)
                 .push_next(&mut features);
             let device = instance
@@ -269,6 +340,9 @@ impl Gpu {
                 queue: device.get_device_queue(family, 0),
                 device,
                 name: info.name,
+                max_storage: props.limits.max_storage_buffer_range,
+                memory,
+                int64,
                 layout: Default::default(),
                 pipelines: Vec::new(),
                 set_layout: Default::default(),
@@ -300,11 +374,12 @@ impl Gpu {
             .instance
             .get_physical_device_memory_properties(physical);
         use vk::MemoryPropertyFlags as M;
-        self.vram.create(d, &props, M::DEVICE_LOCAL)?;
+        self.vram.create(d, &props, M::DEVICE_LOCAL, BYTES)?;
         self.staging.create(
             d,
             &props,
             M::HOST_VISIBLE | M::HOST_CACHED | M::HOST_COHERENT,
+            BYTES,
         )?;
         self.mapped = Mapped(
             d.map_memory(self.staging.memory, 0, BYTES, vk::MemoryMapFlags::empty())
@@ -313,10 +388,13 @@ impl Gpu {
         );
         let storage = vk::DescriptorType::STORAGE_BUFFER;
         let compute = vk::ShaderStageFlags::COMPUTE;
-        let bindings = [vk::DescriptorSetLayoutBinding::default()
-            .descriptor_type(storage)
-            .descriptor_count(1)
-            .stage_flags(compute)];
+        let bindings = [0, 1, 2, 3, 4, 5].map(|binding| {
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(binding)
+                .descriptor_type(storage)
+                .descriptor_count(1)
+                .stage_flags(compute)
+        });
         self.set_layout = d
             .create_descriptor_set_layout(
                 &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
@@ -337,7 +415,7 @@ impl Gpu {
             .map_err(err)?;
         let sizes = [vk::DescriptorPoolSize::default()
             .ty(storage)
-            .descriptor_count(1)];
+            .descriptor_count(6)];
         self.descriptors = d
             .create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()
@@ -363,6 +441,9 @@ impl Gpu {
                 .buffer_info(&info)],
             &[],
         );
+        for slot in 1..=5 {
+            self.bind(slot, None);
+        }
         self.pool = d
             .create_command_pool(
                 &vk::CommandPoolCreateInfo::default().queue_family_index(family),
@@ -385,6 +466,15 @@ impl Gpu {
             )
             .map_err(err)?;
         for (kernel, bytes) in SHADERS.iter().enumerate() {
+            if !self.int64
+                && matches!(
+                    kernel,
+                    PM60 | PARENTS | QUADRATIC | BIND_RANGE | SPECTRUM | TREE_DOT
+                )
+            {
+                self.pipelines.push(vk::Pipeline::null());
+                continue;
+            }
             let words = ash::util::read_spv(&mut Cursor::new(*bytes)).map_err(|e| e.to_string())?;
             let module = d
                 .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)
@@ -395,9 +485,9 @@ impl Gpu {
                 .stage(compute)
                 .module(module)
                 .name(c"main");
-            // Both kernels index 32-lane shuffle networks. Require full
-            // subgroups even on devices reporting a default wave of 64.
-            if matches!(kernel, TRACE_BITSLICE | B4_NTT_PANEL) {
+            // The transpose and NTT index 32-lane shuffle networks.
+            // Use the same wave size on both PCS passes across adapters.
+            if matches!(kernel, TRACE_BITSLICE | B4_NTT_PANEL | SPECTRUM | TREE_DOT) {
                 stage = stage
                     .flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS)
                     .push_next(&mut wave);
@@ -419,6 +509,52 @@ impl Gpu {
             }
         }
         Ok(())
+    }
+
+    // Update only between submissions. Unused slots alias the arena so
+    // shaders with both replay and resident paths always see valid bindings.
+    pub fn bind(&self, slot: u32, storage: Option<&Storage<'_>>) {
+        assert!((1..=5).contains(&slot));
+        let (buf, bytes) = storage.map_or((self.vram.handle, BYTES), |s| {
+            (s.buffer.handle, 4 * u64::from(s.words))
+        });
+        let info = [vk::DescriptorBufferInfo::default().buffer(buf).range(bytes)];
+        unsafe {
+            self.device.update_descriptor_sets(
+                &[vk::WriteDescriptorSet::default()
+                    .dst_set(self.set)
+                    .dst_binding(slot)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(&info)],
+                &[],
+            );
+        }
+    }
+
+    pub fn store(&self, dst: &Storage<'_>, offset: u32, src: Range<u32>) {
+        assert!(src.end <= ARENA_WORDS && offset as usize + src.len() <= dst.words as usize);
+        self.barrier();
+        unsafe {
+            self.device.cmd_copy_buffer(
+                self.cmd,
+                self.vram.handle,
+                dst.buffer.handle,
+                &[copy(src).dst_offset(u64::from(offset) * 4)],
+            );
+        }
+    }
+
+    pub fn load(&self, src: &Storage<'_>, range: Range<u32>, offset: u32) {
+        assert!(range.end <= src.words && offset as usize + range.len() <= ARENA_WORDS as usize);
+        self.barrier();
+        let region = vk::BufferCopy::default()
+            .src_offset(u64::from(range.start) * 4)
+            .dst_offset(u64::from(offset) * 4)
+            .size(range.len() as u64 * 4);
+        unsafe {
+            self.device
+                .cmd_copy_buffer(self.cmd, src.buffer.handle, self.vram.handle, &[region]);
+        }
     }
 
     // Caller never observes an uninitialized mapping. Each range is completely

@@ -1,8 +1,10 @@
 #version 460
 layout(local_size_x=16,local_size_y=16) in;
 layout(std430,binding=0) buffer Arena { uint a[]; };
+layout(std430,binding=1) buffer Trace { uint w32[]; };
 layout(push_constant) uniform Params {
     uint w,v,positive,negative,gram,bin,cols,jrows,wWords,vWords,mask,chunks,numChunks,selectors;
+    uint resident;
 } p;
 // Each LDS load feeds sixteen outputs. The extra word avoids a bank conflict.
 shared uint lhs[16][33], minusJ[16][33], rhs[16][33];
@@ -13,39 +15,51 @@ void main() {
     if(!bin && gl_WorkGroupID.y>gl_WorkGroupID.x) return;
     uint i=bin?row-p.cols:row, words=bin?p.wWords:p.vWords;
     uint left=(bin?p.positive:p.v)+i*words;
-    uint right=(bin?p.w:p.v)+(gl_WorkGroupID.x*16+y)*words;
+    uint right=(bin?p.w:p.v)+(gl_WorkGroupID.x*16+y)*(bin && p.resident!=0 ? p.v:words);
     int sum=0;
     for(uint start=0;start<words;start+=32) {
         for(uint k=x;k<32;k+=16) {
             uint t=start+k;
             lhs[y][k]=t<words && (!bin||i<p.jrows)?a[left+t]:0;
-            minusJ[y][k]=bin && i<p.jrows && t<words?a[p.negative+i*words+t]:0;
+            if(bin) minusJ[y][k]=i<p.jrows && t<words?a[p.negative+i*words+t]:0;
             uint keep=bin && p.numChunks!=0 && t<words ? ~a[p.mask+t] : 0xffffffffu;
-            rhs[y][k]=t<words ? a[right+t]&keep:0;
+            rhs[y][k]=t<words ? (bin && p.resident!=0 ? w32[right+t] : a[right+t])&keep:0;
         }
         barrier();
         for(uint k=0;k<32;k++) {
             uint b=rhs[x][k];
-            sum+=bitCount(lhs[y][k]&b);
-            if(bin) sum-=bitCount(minusJ[y][k]&b);
+            sum+=bitCount(lhs[y][k] & (bin ? b^minusJ[y][k] : b));
         }
         barrier();
     }
     if(bin) {
         if(i>=p.jrows) return;
+        sum-=int(a[p.negative+p.jrows*words+i]);
         for(uint j=0;j<p.numChunks;j++) {
             uint b=a[p.selectors+j*p.cols+col],start=a[p.chunks+2*j];
             uint end=start+a[p.chunks+2*j+1];
             // Masked register selection. All J addresses are public.
             int sign=0;
             for(uint k=start/32;k<(end+31)/32;k++) {
-                uint positive=a[left+k], negative=a[p.negative+i*words+k];
+                uint negative=a[p.negative+i*words+k], positive=a[left+k]^negative;
                 int v=int((positive>>(b&31))&1)-int((negative>>(b&31))&1);
                 sign+=b/32==k ? v:0;
             }
             sum+=sign;
         }
-        a[p.bin+i*p.cols+col]=uint(sum);
+        if(p.resident==0) a[p.bin+i*p.cols+col]=uint(sum);
+        else {
+            uint off=p.bin+2*(col*p.jrows+i), carry;
+            a[off]=uaddCarry(a[off],uint(sum),carry);
+            a[off+1]+=uint(sum>>31)+carry;
+        }
+    } else if(p.resident!=0) {
+        // Dispatches for consecutive panels are ordered by a buffer barrier.
+        if(i<=col) {
+            uint off=col*(col+1)+2*i, carry;
+            w32[off]=uaddCarry(w32[off],uint(sum),carry);
+            w32[off+1]+=carry;
+        }
     } else {
         a[p.gram+i*p.cols+col]=uint(sum);
         if(gl_WorkGroupID.x!=gl_WorkGroupID.y) a[p.gram+col*p.cols+i]=uint(sum);
