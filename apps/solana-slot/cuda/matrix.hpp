@@ -43,8 +43,9 @@ struct SlotBuffers {
     static inline thread_local SlotBuffers *active = nullptr;
     Frame lifetime;
     const i32 *host;
-    size_t length;
-    Ptr images, bits{};
+    size_t length, capacity = 0, reset_start = 0;
+    Ptr images, bits{}, pairs{};
+    static constexpr int pair_tile = 1 << 23;
     const SharedBuf<u32> &w;
     std::optional<Frame> packed;
     SlotBuffers(Data &x, int prefix, const SharedBuf<u32> &w)
@@ -55,18 +56,45 @@ struct SlotBuffers {
     }
     ~SlotBuffers() { active = nullptr; }
     void load() {
-        require(!bits, "packed columns already resident");
+        require(!packed, "packed columns already resident");
         packed.emplace();
         bits = upload(w.p, w.n);
     }
+    // The Boolean pair table has been released. Extend the prefix in
+    // place through the last (possibly short) R36 block. The binary
+    // reset writes Z here and the lift reads it without a host copy.
+    void reserve_tail(const Data &x, int offset, int padded) {
+        require(!packed && x.p == host && size_t(offset) > length, "native tail lifetime");
+        reset_start = offset;
+        capacity = std::max(x.n, size_t(offset) + padded);
+        auto tail = alloc<i32>(capacity - length);
+        require(tail == images + length * sizeof(i32), "native tail alignment");
+        check(cuMemsetD32(tail, 0, capacity - length));
+    }
+    void finish_tail() {
+        require(length < reset_start && reset_start < capacity, "native tail extent");
+        dev::write(images + length * sizeof(i32), host + length, reset_start - length);
+        reset_start = 0;
+    }
+    void reserve_pairs(int n) {
+        require(!packed && n % pair_tile == 0, "Boolean tile lifetime");
+        packed.emplace();
+        pairs = alloc<Pair>(n);
+    }
     void release() {
-        bits = 0;
+        bits = pairs = 0;
         packed.reset();
     }
     static Ptr columns(const SharedBuf<u32> &src) {
         return active && active->bits && &active->w == &src ? active->bits : upload(src.p, src.n);
     }
     static Ptr digits(const Data &x, size_t start, size_t count) {
+        // While the third phase is committing the evaluation columns,
+        // only the image prefix and the reset destination are resident.
+        if (active && x.p == active->host && active->capacity && start >= active->reset_start) {
+            require(start + count <= active->capacity, "resident digit range");
+            return active->images + start * sizeof(i32);
+        }
         if (!active || x.p != active->host || start >= active->length)
             return upload(x.p + start, count);
         if (start + count <= active->length)
@@ -85,24 +113,13 @@ inline Values commit(const Matrix &key, const Data &data, int off = 0, int cols 
     require(off + n <= data.n, "native commitment length");
     return matrix(upload(key.a.p, key.a.n), key.n, key.h, SlotBuffers::digits(data, off, n), cols, 0, 0);
 }
-inline void upload_columns(Ptr dst, const SharedBuf<u32> &w, int first, int words) {
-    require(first >= 0 && words > 0 && size_t(first + words) * 256 <= w.n, "column range");
-    CUDA_MEMCPY2D c{};
-    if (auto s = SlotBuffers::active; s && s->bits && &w == &s->w) {
-        c.srcMemoryType = CU_MEMORYTYPE_DEVICE;
-        c.srcDevice = s->bits + size_t(first) * 4;
-    } else {
-        c.srcMemoryType = CU_MEMORYTYPE_HOST;
-        c.srcHost = w.p + first;
-    }
-    c.dstMemoryType = CU_MEMORYTYPE_DEVICE;
-    c.dstDevice = dst;
-    c.srcPitch = w.byte_size() / 256;
-    c.dstPitch = c.WidthInBytes = size_t(words) * 4;
-    c.Height = 256;
-    check(cuMemcpy2DUnaligned(&c));
+inline Ptr row_chunk(const Weights &row, int start, int count) {
+    return upload(row.data() + start, count);
 }
-inline Values bit_matrix(const Weights &row, const SharedBuf<u32> &w, int off) {
+template <class Row> Ptr row_chunk(const Row &row, int start, int count) {
+    return row.chunk(start, count);
+}
+template <class Row> Values bit_matrix(const Row &row, const SharedBuf<u32> &w, int off) {
     Frame frame;
     int n = int(row.size()) / D;
     require(off % D == 0 && row.size() == size_t(n) * D, "evaluation range");
@@ -111,18 +128,40 @@ inline Values bit_matrix(const Weights &row, const SharedBuf<u32> &w, int off) {
     for (int i = 0; i < n; i += tile) {
         Frame temp;
         int count = std::min(tile, n - i);
-        launch("row_spectra", {ceildiv(count, 4)}, 128, upload(row.data() + i * D, count * D),
+        launch("row_spectra", {ceildiv(count, 4)}, 128, row_chunk(row, i * D, count * D),
                tw, a, n, i, count);
     }
     require(off >= 0 && size_t(off / D + n) * 512 <= w.n, "packed read extent");
     return matrix(a, n, 3, SlotBuffers::columns(w), 256, int(w.n / 512), off / D);
 }
 inline void compute_gram(const SharedBuf<u32> &v, int rows, int k, SharedBuf<u32> &g, bool) {
-    Frame frame;
     require(k == 256 && rows % 512 == 0 && g.n == 65536, "Gram shape");
-    auto bits = upload(v.p, v.n), y = alloc<u32>(g.n);
+    auto slot = SlotBuffers::active;
+    if (slot)
+        slot->reserve_pairs(1 << lg(rows));
+    Frame frame;
+    auto y = alloc<u32>(g.n);
     check(cuMemsetD32(y, 0, g.n));
-    launch("tensorGram", {2, 2, 256}, 128, bits, y, rows / 32, k);
+    if (slot) {
+        // Each packed V tile fits in its future pair tile. The Gram
+        // matrix and Boolean sumcheck share one upload across PCIe.
+        for (int i = 0; i < rows; i += SlotBuffers::pair_tile) {
+            int count = std::min(SlotBuffers::pair_tile, rows - i);
+            Ptr tile = slot->pairs + size_t(i) * sizeof(Pair);
+            CUDA_MEMCPY2D copy{};
+            copy.srcMemoryType = CU_MEMORYTYPE_HOST;
+            copy.srcHost = v.p + i / 32;
+            copy.srcPitch = rows / 8;
+            copy.dstMemoryType = CU_MEMORYTYPE_DEVICE;
+            copy.dstDevice = tile;
+            copy.dstPitch = copy.WidthInBytes = count / 8;
+            copy.Height = k;
+            check(cuMemcpy2DUnaligned(&copy));
+            launch("tensorGram", {2, 2, std::min(256, count / 512)}, 128, tile, y, count / 32, k);
+        }
+    } else {
+        launch("tensorGram", {2, 2, 256}, 128, upload(v.p, v.n), y, rows / 32, k);
+    }
     launch("symmetrize", {512}, 128, y, k);
     read(g.p, y, g.n);
 }
@@ -196,21 +235,40 @@ inline void image36(const Key &key, const SharedBuf<u32> &w, int n, int blocks, 
 // Only the leading array of whole R36 images has this factorization.
 // The rest of the linear form keeps its native, dense coordinates.
 struct ImageTerms {
-    static constexpr int page = 131072, pages = 5, terms = pages * 2;
+    static constexpr int page = 131072, pages = 5, terms = pages;
     int skip = 0, rows = 0, base = 0;
     Ptr coefficients = 0;
     ImageTerms(int n, int prefix, int height) : skip(prefix), rows(height), base(n - height) {
-        if (skip) {
+        if (skip && !rows) {
+            require(skip < n, "image transpose extent");
+            coefficients = alloc<F>(n);
+        } else if (skip) {
             require(base > skip && rows > 0, "native coefficient dimensions");
             coefficients = alloc<F>(n - skip);
             check(cuMemsetD8(z(base), 0, size_t(rows) * sizeof(F)));
         }
     }
+    bool transposed() const { return skip && !rows; }
+    void layer(span<const F> row, span<const F> pages) const {
+        require(transposed() && row.size() == page && pages.size() * page >= size_t(skip),
+                "layer transpose dimensions");
+        Frame frame;
+        launch("layer_weights", {ceildiv(skip, 256)}, 256, coefficients, upload(row.data(), row.size()),
+               upload(pages.data(), pages.size()), skip);
+    }
+    void transpose(span<const Ring> fold, span<const FR> mask) const {
+        require(transposed() && mask.size() == 20 && fold.size() * 20 * D * limbs == size_t(skip),
+                "image transpose dimensions");
+        Frame frame;
+        int rings = skip / (D * limbs);
+        launch("image_transpose", {ceildiv(rings, 4)}, 128, coefficients, upload(fold.data(), fold.size()),
+               upload(mask.data(), mask.size()), upload(twiddles().data(), 32), rings);
+    }
     Ptr z(int start) const {
         require(coefficients && start >= base && start < base + rows, "witness coefficient offset");
         return coefficients + size_t(start - skip) * sizeof(F);
     }
-    void adjoint(int off, const Weights &row, const array<FR, 3> &masks) const {
+    template <class Row> void adjoint(int off, const Row &row, const array<FR, 3> &masks) const {
         require(row.size() % D == 0 && off + row.size() <= size_t(base + rows), "adjoint extent");
         Frame frame;
         auto roots = upload(twiddles().data(), 32), eta = upload(masks.data(), masks.size());
@@ -218,7 +276,7 @@ struct ImageTerms {
         for (int i = 0; i < int(row.size()); i += tile) {
             Frame temp;
             int count = std::min(tile, int(row.size()) - i);
-            launch("row_adjoint", {ceildiv(count, 256)}, 128, upload(row.data() + i, count),
+            launch("row_adjoint", {ceildiv(count, 256)}, 128, row_chunk(row, i, count),
                    roots, z(off + i), eta, count / D);
         }
     }
@@ -234,11 +292,11 @@ struct ImageTerms {
         launch("block_adjoint", {ceildiv(rows, 256)}, 256, upload(row.data(), row.size()),
                upload(scale.data(), scale.size()), z(base), rows);
     }
-    Weights row, right, page_scale, block_scale;
+    Weights right, block_scale;
     int count() const { return skip / page; }
     void validate() const {
-        require(skip > 0 && skip % (pages * page) == 0 && row.size() == page &&
-                    right.size() == pages * page && page_scale.size() >= size_t(count()) &&
+        require(skip > 0 && skip % (pages * page) == 0 &&
+                    right.size() == pages * page &&
                     block_scale.size() * pages == size_t(count()) && block_scale.size() <= 1024,
                 "image factor dimensions");
     }

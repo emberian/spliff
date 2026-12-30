@@ -60,3 +60,47 @@ ENTRY block_adjoint(const F *row, const F *weight, F *dst, int n) {
     if (IDX < n)
         dst[IDX] = dst[IDX] + row[IDX % 131072] * weight[IDX / 131072];
 }
+
+// Each tile covers a contiguous section of the affine row. The gate
+// and lane factors stay separate until the device consumes the tile.
+ENTRY expand_plane(F *out, const F *gate, const F *lane, int width, int first, int n) {
+    int i = IDX, j = first + i;
+    if (i < n)
+        out[i] = out[i] + gate[j / width] * lane[j % width];
+}
+
+// A memory group has six rings. One launch contributes one term to
+// the same destination ring in every group intersecting this tile.
+ENTRY expand_memory(F *out, const F *bits, const F *scale, int stride, int offset, int groups, int n) {
+    int g = IDX / 64, j = IDX % 64, i = offset + g * 384 + j;
+    if (g < groups && i >= 0 && i < n)
+        out[i] = out[i] + bits[j] * scale[g * stride];
+}
+
+// The first phase image T occupies the start of the next witness.
+// Its two contributions are the layer transpose and -c* Hom. Expand
+// the latter into the four signed base-65536 planes directly on device.
+ENTRY layer_weights(F *dst, const F *row, const F *page, int count) {
+    if (IDX < count)
+        dst[IDX] = row[IDX % 131072] * page[IDX / 131072];
+}
+ENTRY image_transpose(F *dst, const Z *fold, const Z *mask, const Z *tw, int rings) {
+    int r = IDX / 32, lane = IDX % 32;
+    if (r >= rings)
+        return;
+    Z alpha = bar(fold[(r / 20) * 32 + lane]);
+    Z v[3];
+#pragma unroll
+    for (int k = 0; k < 3; ++k)
+        v[k] = fft<true>(times(alpha, mask[(r % 20 * 3 + k) * 32 + lane]), tw, lane);
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        F value = half ? F{v[0].y, v[1].y, v[2].y} : F{v[0].x, v[1].x, v[2].x};
+#pragma unroll
+        for (int d = 0; d < 4; ++d) {
+            int i = (r * 4 + d) * 64 + half * 32 + lane;
+            dst[i] = dst[i] - value;
+            value = {radix(value.a, 16), radix(value.b, 16), radix(value.c, 16)};
+        }
+    }
+}

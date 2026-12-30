@@ -49,14 +49,16 @@ using Plan = PlanarHop0Layout;
 using Root36 = array<u64, 6 * D>;
 constexpr int rank = 20, planes = 10, blind61 = (rank + 28) * D;
 constexpr int rootRings = rank * planes + Plan::R_ROOT_BLIND;
-constexpr int heights61[] = {131072, 131072, 131072, 32768};
-// The fourth hop tucks the five pre-challenge images into one
-// blinded u_pre root. Its evaluation root precedes the reset to two
-// terminal columns. Keep the shorter-response profile available.
+// A native column covers one half of the R36 key. Both halves of
+// each ordered block get independent rotation challenges.
+constexpr int fold_rows = 65536;
+constexpr int heights61[] = {fold_rows, fold_rows, fold_rows, 32768};
 constexpr int widths[] = {10, 7, 6, 5};
+constexpr int fold_planes = 5;
+static_assert(85LL * 85 * 85 * 85 * 85 / 2 > 32768LL * 65537);
 // The response is a sum across all leaf columns. More columns shorten
 // that sum's vector, at a cost of m*rank + m*m published rings.
-constexpr int max_leaf_columns = 5;
+constexpr int max_leaf_columns = 3;
 static_assert(36 - rank - max_leaf_columns >= 11);
 constexpr int depth = std::size(heights61);
 constexpr int early = 3 + 2 * (depth - 1);
@@ -158,6 +160,7 @@ inline void parameters(Hash &tr) {
     tr.put(widths);
     tr.put(rank);
     tr.put(planes);
+    tr.put(fold_planes);
     tr.put(blind61);
     tr.put(rootRings);
     tr.put(SPLIFF_WIRE_VERSION);
@@ -201,8 +204,8 @@ struct Phases {
     void profile(Wire &wire, Transcript &tr) {
 #ifdef SPLIFF_ENABLE_METAL
         if (auto requested = getenv("SLOT_LEAF_COLUMNS")) {
-            require(std::string_view(requested) == "2" || std::string_view(requested) == "5",
-                    "SLOT_LEAF_COLUMNS must be 2 or 5");
+            require(std::string_view(requested) == "2" || std::string_view(requested) == "3",
+                    "SLOT_LEAF_COLUMNS must be 2 or 3");
             columns = requested[0] - '0';
         }
 #endif
@@ -215,6 +218,7 @@ struct Phases {
     vector<i8> digits;
     struct Claim61 {
         Weights y;
+        vector<int> roots;
         F target{};
     };
     vector<Claim61> claims;
@@ -228,7 +232,7 @@ struct Phases {
 namespace slot::tucked {
 struct Phase {
     vector<Layer> layers;
-    int start, offset;
+    int start, offset, index = -1;
     Matrix *matrix;
     Values image;
     Phase(Keys &keys, paired::Layout &layout, int first) : start(first) {
@@ -241,6 +245,7 @@ struct Phase {
     }
 
     void send(Phases &ph, Data &x, Wire &wire, Transcript &tr) {
+        index = int(ph.roots.size());
         auto &root = ph.roots.emplace_back();
 #ifdef SPLIFF_ENABLE_METAL
         for (const auto &layer : layers)
@@ -268,13 +273,14 @@ struct Phase {
         publish(wire, tr, root);
     }
 
-    // Save the coefficients of each private right-hand side in wire order.
+    // Retain the wire index even when a root opens in a later reduction.
     // The verifier checks the claimed value in the exact integer bridge.
     void bind(Phases &ph, System &eq) const {
         for (const auto &layer : layers)
             layer.bind(eq);
         auto y = eq.random(rank * D);
         auto &claim = ph.claims.back();
+        claim.roots.push_back(index);
         claim.y.insert(claim.y.end(), y.begin(), y.end());
         vector<FR> adj(rank);
         for (int i = 0; i < rank; ++i)
@@ -314,12 +320,9 @@ struct Cap {
     // libspliff uses the final key in the vector for the leaf equations,
     // so the cache must have precisely the selected number of hops.
     static const OuterPublicKeys &public_keys(int columns) {
-        if (columns == 2) {
-            static thread_local const OuterPublicKeys four(4, gpu);
-            return four;
-        }
-        static thread_local const OuterPublicKeys three(3, gpu);
-        return three;
+        require(columns == 2 || columns == max_leaf_columns, "terminal columns");
+        static thread_local const OuterPublicKeys keys(std::size(widths), gpu);
+        return keys;
     }
     const OuterPublicKeys &pk;
     SuccinctProofWire proof;
@@ -327,18 +330,19 @@ struct Cap {
     vector<LibraMaskK0> masks;
     Digest seed{};
     int images, carries;
-    static constexpr int digits = 3;
     Cap(int nt, int ne, int nz, int columns) : pk(public_keys(columns)) {
         constexpr int block = Plan::U_BLK_RINGS, mid = Plan::U_BLK_KB * 6;
-        h.r_u1_raw = nt / D * digits;
+        require(nt % (D * limbs) == 0 && ne % (D * limbs) == 0 && nz % (2 * D) == 0,
+                "terminal plane alignment");
+        h.r_u1_raw = nt / (D * limbs) * planes;
         h.n_u1_blks = ceildiv(h.r_u1_raw, block);
         h.r_u1_mid = h.n_u1_blks * mid;
         h.r_u1_top_tot = h.r_u1_mid + Plan::R_ROOT_BLIND;
         h.r_u1_tot = h.r_u1_raw + h.r_u1_top_tot;
         h.r_u2_start = h.r_u1_tot;
-        h.r_u2_tot = ne / D * digits + h.r_u2_blind;
+        h.r_u2_tot = ne / (D * limbs) * planes + h.r_u2_blind;
         h.r_u3_start = h.r_u2_start + h.r_u2_tot;
-        images = h.r_u3_start + nz / D * digits;
+        images = h.r_u3_start + nz / (2 * D) * fold_planes;
         h.r_u3_raw = images - h.r_u3_start + early * rootRings;
         h.n_u3_blks = ceildiv(h.r_u3_raw, block);
         h.r_u3_mid = h.n_u3_blks * mid;
@@ -374,7 +378,7 @@ struct Cap {
                 masks_layout.first_var[i + 1] = masks_layout.first_var[i] + count;
                 spec.steps.push_back({m, r, kb, 6, dz});
                 PlanarStepInputLayout step(m, r, kb, dz);
-                one_period(r);
+                require(r * D <= fold_rows, "R36 fold height");
                 one_period(step.u_pre_rings);
                 one_period(step.u_post_rings);
                 n = step.total_active_rings + reserved;
@@ -390,7 +394,7 @@ struct Cap {
         one_period(h.r_u1_top_tot);
         one_period(h.r_u2_tot);
         one_period(h.r_u3_top_tot);
-        one_period(spec.r_leaf);
+        require(spec.r_leaf * D <= fold_rows, "R36 leaf height");
         spec.cdt_level = 11;
         spec.leaf_var = CdtGaussianSampler::variance_for_level(spec.cdt_level);
         spec.leaf_linf_bound = 14500000;
@@ -462,11 +466,19 @@ struct Cap {
         }
     }
 
-    void pack(const Data &x, int first, int count, int dst) {
-        par_for(count / D, [&](int r) {
-            i64 v[D];
-            std::copy_n(x.p + first + r * D, D, v);
-            pack_ring_planar_i64(v, digits, w.data() + (dst + digits * r) * D);
+    // T, E and the mask are centered p61 values in four signed
+    // base-65536 limbs. The short fold has two limbs. Recompose each
+    // integer once before changing radix, including negative carries.
+    void pack(const Data &x, Section src, int dst, int count) {
+        require(src.off + src.len() <= int(x.n), "terminal plane range");
+        par_for(src.n / D, [&](int r) {
+            i64 v[D]{};
+            for (int limb = src.d - 1; limb >= 0; --limb) {
+                auto p = x.p + src.off + (r * src.d + limb) * D;
+                for (int j = 0; j < D; ++j)
+                    v[j] = v[j] * 65536 + p[j];
+            }
+            pack_ring_planar_i64(v, count, w.data() + (dst + count * r) * D);
         });
     }
     void pre(const Data &x, int n, Wire &wire, Transcript &tr) {
@@ -488,7 +500,7 @@ struct Cap {
         tr.h.put(spec.leaf_linf_bound);
         tr.h.put(spec.leaf_l2_sq_bound);
         if (gpu) {
-            pack(x, 0, n, 0);
+            pack(x, {0, n / limbs, limbs}, 0, planes);
             commit_two_tier_planar(pk.root_u1_blk, pk.root_u1, 0, h.r_u1_raw, h.n_u1_blks, h.r_u1_mid,
                                    h.r_u1_top_tot, "solcap/slot/pre/v4", seed, w, proof.u1_pre_j);
         }
@@ -497,7 +509,7 @@ struct Cap {
     }
     void post(const Data &x, Section e, Wire &wire, Transcript &tr) {
         if (gpu) {
-            pack(x, e.off, e.len(), h.r_u2_start);
+            pack(x, e, h.r_u2_start, planes);
             i8 *p = w.data() + (h.r_u3_start - h.r_u2_blind) * D;
             blind85(p, Plan::R_ROOT_BLIND * D);
             Hash otp("solcap/slot/otp/v4");
@@ -514,7 +526,7 @@ struct Cap {
     void folded(const Data &x, Section z, const Phases &ph, Wire &wire, Transcript &tr) {
         require(ph.roots.size() == early && ph.claims.size() == depth, "phase count");
         if (gpu) {
-            pack(x, z.off, z.len(), h.r_u3_start);
+            pack(x, z, h.r_u3_start, fold_planes);
             std::copy(ph.digits.begin(), ph.digits.end(), w.begin() + images * D);
             commit_two_tier_planar(pk.root_u3_blk, pk.root_u3, h.r_u3_start, h.r_u3_raw, h.n_u3_blks,
                                    h.r_u3_mid, h.r_u3_top_tot, "solcap/slot/fold/v4", seed, w,

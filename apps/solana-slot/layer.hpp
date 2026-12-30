@@ -81,11 +81,22 @@ struct Layer {
                 mac(acc, key.at(k, r), adj[k], true);
             decode(acc, row.data() + r * D);
         });
+#ifdef SLOT_CUDA
+        bool device = s.images.transposed() && !input.off;
+        if (device) {
+            require(input.n == s.images.skip, "image layer boundary");
+            s.images.layer(row, b);
+        }
+#else
+        constexpr bool device = false;
+#endif
         par_for(count, [&](int i) {
-            int n = std::min(page, input.n - i * page);
-            F *q = s.q.data() + input.off + i * page;
-            for (int j = 0; j < n; ++j)
-                q[j] = q[j] + b[i] * row[j];
+            if (!device) {
+                int n = std::min(page, input.n - i * page);
+                F *q = s.q.data() + input.off + i * page;
+                for (int j = 0; j < n; ++j)
+                    q[j] = q[j] + b[i] * row[j];
+            }
             for (int j = 0; j < rank * D; ++j)
                 s.add(images, i * rank * D + j, F{} - b[i] * y[j]);
         });

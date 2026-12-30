@@ -1,17 +1,17 @@
 //! Signed ledger inclusion and a private opening of slot rows.
 //! The certificate targets are explicitly distinct from slot execution.
 pub const HEADER: usize = 193;
-// Hard parser bound for v7. The proof size target is reported separately.
+// Hard parser bound for v8. The proof size target is reported separately.
 pub const MAX: usize = 250_000;
 pub const PROFILE: usize = 36;
 pub fn valid_size(opening: &[u8], total: usize) -> bool {
     match opening.get(PROFILE) {
         Some(2) => total <= MAX,
-        Some(5) => total <= 210_000,
+        Some(3) => total <= 215_000,
         _ => false,
     }
 }
-pub const MAGIC: &[u8; 8] = b"SLDGR\x07\0\0";
+pub const MAGIC: &[u8; 8] = b"SLDGR\x08\0\0";
 pub use crate::epoch::REGISTRY;
 pub fn leader(slot: u64) -> Option<ed25519_dalek::VerifyingKey> {
     let s = match slot {
@@ -22,7 +22,7 @@ pub fn leader(slot: u64) -> Option<ed25519_dalek::VerifyingKey> {
     ed25519_dalek::VerifyingKey::from_bytes(&bs58::decode(s).into_vec().ok()?.try_into().ok()?).ok()
 }
 pub fn binding(header: &[u8], body: &[u8]) -> [u8; 32] {
-    let mut h = blake3::Hasher::new_derive_key("solcap/ledger/inclusion/v7");
+    let mut h = blake3::Hasher::new_derive_key("solcap/ledger/inclusion/v8");
     h.update(header);
     h.update(&(body.len() as u64).to_le_bytes());
     h.update(body);

@@ -156,6 +156,12 @@ pub fn check(
     );
     assert!(m.proof_bytes <= proof.len());
     proof.truncate(m.proof_bytes);
+    if matches!(mode, Mode::Prove) && !proof.is_empty() {
+        assert!(
+            wire::valid_size(proof, proof.len()),
+            "native terminal profile"
+        );
+    }
     json!({"self_check":self_check,"opening_ms":m.opening_ms,"fee_rows":job.fee_rows,"quorum_rows":job.quorum_n,"blake3_quarter_rounds":stats.b3.len()*56,"sha_compressions":sha.len(),"lt_delta":stats.lt.len(),"privilege_checks":job.priv_n,"shred_path_steps":job.paths_n,"alu":m.alu,"shift":m.shift,"muldiv":m.muldiv,"endian":m.endian,"packed_bits":m.bits,
         "sumcheck_rounds":m.rounds,"account_ports":job.ports_n,"metal_stage_ms":m.stage_ms,"device_checks_ms":m.cone_ms,"byte_lookups":m.lookups,"byte_pairs":m.distinct})
 }

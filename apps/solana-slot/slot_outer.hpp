@@ -66,7 +66,11 @@ struct Linear {
         memory_hi = execution::Adjoint::slice(point.subspan(6), shape.end / D, (rows - shape.end) / D);
         suffix = l.delta;
         countAccounts = l.accounts;
+#ifdef SLOT_CUDA
+        row.resize(exec_start);
+#else
         row.resize(gpu ? rows : suffix);
+#endif
         par_for((gpu ? exec_start : suffix) / D, [&](int i) {
             for (int k = 0; k < D; k++)
                 row[D * i + k] = lo[k] * hi[i];
@@ -157,10 +161,12 @@ struct Linear {
                          row.data(), rhs);
         exec.emplace(shape, blake, point, coins, constant);
         memory_rows.emplace(memory::Shape(l.tx, shape.end), lo, memory_hi, coins, rhs);
+#ifndef SLOT_CUDA
         if (gpu) {
             exec->expand(row);
             memory_rows->expand(row);
         }
+#endif
         for (int j = 0; j < 256; j++)
             pub = pub + col[j] * (constant - rhs[j]);
         if (gpu) {
@@ -173,6 +179,59 @@ struct Linear {
         }
     }
 
+#ifdef SLOT_CUDA
+    size_t size() const { return memory_rows->shape.offset + memory_hi.size() * D; }
+
+    // Materialize only the tile being transformed. The same expansion
+    // feeds the forward evaluation and the transpose after the reset.
+    Ptr chunk(int start, int count) const {
+        Ptr out = alloc<F>(count);
+        int prefix = std::clamp(exec_start - start, 0, count);
+        if (prefix)
+            dev::write(out, row.data() + start, prefix);
+        if (prefix < count)
+            check(cuMemsetD8(out + prefix * sizeof(F), 0, (count - prefix) * sizeof(F)));
+        for (auto &part : exec->parts) {
+            int width = int(part.lane.size());
+            int begin = std::max(start, part.start);
+            int end = std::min(start + count, part.start + width * int(part.gates.size()));
+            if (begin >= end)
+                continue;
+            Frame temp;
+            launch("expand_plane", {ceildiv(end - begin, 256)}, 256,
+                   out + (begin - start) * sizeof(F), upload(part.gates.data(), part.gates.size()),
+                   upload(part.lane.data(), width), width, begin - part.start, end - begin);
+        }
+        for (auto &t : memory_rows->terms) {
+            int base = memory_rows->shape.offset + t.dst * D;
+            int lo = std::max(0, (start - base + memory::width - 1) / memory::width);
+            int hi = std::min(t.count, (start + count - base + memory::width - 1) / memory::width);
+            if (lo >= hi)
+                continue;
+            Frame temp;
+            auto scale = t.scales->data() + t.first + lo * t.stride;
+            launch("expand_memory", {ceildiv((hi - lo) * D, 256)}, 256, out, upload(t.bits.data(), D),
+                   upload(scale, 1 + (hi - lo - 1) * t.stride), t.stride,
+                   base + lo * memory::width - start, hi - lo, count);
+        }
+        return out;
+    }
+    void check_chunks() const {
+        Weights reference = row;
+        reference.resize(size());
+        exec->expand(reference);
+        memory_rows->expand(reference);
+        constexpr int tile = 1 << 22;
+        Weights actual(tile);
+        for (int start = 0; start < int(size()); start += tile) {
+            Frame temp;
+            int count = std::min(tile, int(size()) - start);
+            dev::read(actual.data(), chunk(start, count), count);
+            require(std::equal(actual.begin(), actual.begin() + count, reference.begin() + start),
+                    "affine tile parity");
+        }
+    }
+#endif
     // Between the prefix and the ledger the identity row weights
     // separate. Here eq(r,i) separates into a low 64-coefficient ring and a high
     // scalar. Push the three basis vectors through the transpose once.
@@ -261,7 +320,7 @@ inline void prove_or_verify(const Claim &claim, RowWire &wire, int rows, Digest 
     const Shape s(shape, 256, 256);
     int dim = s.bits + 1;
     Transcript tr;
-    tr.h = Hash("solcap/packed-columns/v7");
+    tr.h = Hash("solcap/packed-columns/v8");
     tr.h.put(claim.binding);
     tr.h.put(leaf);
     tr.h.put(claim.poh_start);
@@ -301,9 +360,8 @@ inline void prove_or_verify(const Claim &claim, RowWire &wire, int rows, Digest 
     static const blocks::Key key;
     paired::Layout layout;
     blocks::Commitments c(rows, layout);
-    // The verifier contracts the initial image array by page in both
-    // block36 and Layer. Rebase all remaining sections on the first
-    // materialized coefficient. The transcript still uses full lengths.
+    // Only the verifier contracts the image prefix directly. Rebase
+    // the remaining sections while keeping the full transcript lengths.
     const int omitted = gpu ? 0 : c.images.len();
     require(omitted % tucked::Layer::page == 0, "block image alignment");
     layout.size -= omitted;
@@ -318,7 +376,8 @@ inline void prove_or_verify(const Claim &claim, RowWire &wire, int rows, Digest 
     phases.self_check = self_check;
     phases.profile(wire, tr);
     phases.omitted = omitted;
-    tucked::Phase first(keys, layout, -omitted);
+    auto padding = layout.take((-layout.size) & (tucked::fold_rows - 1), 1);
+    tucked::Prefix first(keys, layout.size + omitted);
     auto y = layout.take(s.K * R, 2);
     auto gr = layout.take(s.K * s.K, 2);
     auto maskData = layout.take(3 * (3 + 2 * dim));
@@ -362,6 +421,11 @@ inline void prove_or_verify(const Claim &claim, RowWire &wire, int rows, Digest 
     (void)gram;
 #endif
 
+#ifdef SPLIFF_ENABLE_METAL
+    std::fill_n(x.p + padding.off, padding.n, 0);
+#else
+    (void)padding;
+#endif
     arg.init(x);
     products_arg.prepare(x);
     ed_arg.prepare(x);
@@ -424,6 +488,9 @@ inline void prove_or_verify(const Claim &claim, RowWire &wire, int rows, Digest 
         paired::Leaf engine(s, false);
         engine.initLut(col);
         auto last = engine.sumcheck(s, *v, sc, mix.gamma, false);
+#ifdef SLOT_CUDA
+        buffers.release();
+#endif
         F r = sc.submit(products(last, sc.shadow));
         end = last + (sc.shadow - last) * r;
         require(sc.claim == end.prod() + mask.eval_at_point(sc.r), "masked leaf evaluation");
@@ -451,12 +518,17 @@ inline void prove_or_verify(const Claim &claim, RowWire &wire, int rows, Digest 
     Linear tie(claim, l, fee, ed, cones, exec, blake, rows, span(sc.r).first(s.bits), col, leaf,
                SampleFp3(affine));
     lap("linear");
+#ifdef SLOT_CUDA
+    if (getenv("SLOT_SELF_CHECK"))
+        tie.check_chunks();
+    buffers.reserve_tail(x, z.off, c.blocks * blocks::width * D);
+    buffers.load();
+    digits(x, e.off, bit_matrix(tie, *w, 0));
+#else
     if (self_check)
         tie.memory_rows->check(*w, *v, rows, tie.row, tie.memory_hi, tie.lo);
-#ifdef SLOT_CUDA
-    buffers.load();
-#endif
     evaluate_bits(*w, x, e, tie.row);
+#endif
     accounts.publish(*w, x);
     bytes.publish(*w, x);
     intervals.publish(*w, x);
@@ -484,12 +556,14 @@ inline void prove_or_verify(const Claim &claim, RowWire &wire, int rows, Digest 
     run("slot_reset", rows / 128, 1, {w->mtl, planes.mtl, x.mtl}, {u32(rows), u32(s.K), u32(z.off)});
 #endif
     c.lift(key, beta, z, x);
+#ifdef SLOT_CUDA
+    buffers.finish_tail();
+#endif
 #endif
     // Commit T and Libra coefficients before sampling the
     // equations, including the bridge to Z. No coordinates are sampled away.
     lap("reset");
     tucked::reduce(keys, wire, tr, phases, 0, x, layout.size + omitted, [&](System &eq) {
-        first.bind(phases, eq);
         second.bind(phases, eq);
         third.bind(phases, eq);
         arg.bind(eq);
@@ -534,7 +608,7 @@ inline void prove_or_verify(const Claim &claim, RowWire &wire, int rows, Digest 
             weights[j] = low * (u * col[j].x + v * col[j].y);
         EvalTie eval(eq, e, beta, weights);
 #ifdef SLOT_CUDA
-        eq.images.adjoint(z.off, tie.row, eval.eta);
+        eq.images.adjoint(z.off, tie, eval.eta);
         eq.images.project(projection, proj.f);
 #elif defined(SPLIFF_ENABLE_METAL)
         eval.folded(eq, z, tie.row, projection, proj);
@@ -550,7 +624,7 @@ inline void prove_or_verify(const Claim &claim, RowWire &wire, int rows, Digest 
 #endif
         eq.rhs = eq.rhs + initial * sc.initial + final * (sc.claim - end.prod()) +
                  u * (end.x - low * tie.pub.x) + v * (end.y - low * (tie.pub.y - mix.gamma));
-    });
+    }, &first);
     lap("cascade");
     require(wire.pos == wire.buf.size(), "trailing proof bytes");
 }

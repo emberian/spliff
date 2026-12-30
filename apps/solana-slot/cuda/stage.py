@@ -1,4 +1,4 @@
-"""Stage a Win64 build from the same v7 prover sources as the Apple build."""
+"""Stage a Win64 build from the same v8 prover sources as the Apple build."""
 from pathlib import Path
 import shutil
 import sys
@@ -74,7 +74,7 @@ def stage(dst):
             kernel = replace(kernel, args + ', int pitch)', args + ')')
             kernel = replace(kernel, 'k * pitch', 'k * n')
         cap = cap[:start] + kernel + cap[end:]
-    # v7 absorbs both endpoints. Accumulate the second explicitly, keeping
+    # v8 absorbs both endpoints. Accumulate the second explicitly, keeping
     # the same independent endpoint check in K0RoundDriver::send.
     cap = replace(cap, 'Acc x{}, y{}, a{}, b{};', 'Acc x{}, y{}, a{}, b{}, x1{}, y1{};')
     cap = replace(cap, 'mac(x, y, p + i, q + i, k);',
@@ -175,7 +175,7 @@ template<class Fn> inline void par_for(int n, Fn fn) {
             s = cut(s, '// A dispatch computes NTT', 'inline void randomDigits', '#include "matrix.hpp"\n')
         if name == 'opening':
             # The first CUDA sumcheck stores the image-prefix coefficients
-            # as two factored rows. All other sections use absolute offsets.
+            # as a factored row. All other sections use absolute offsets.
             s = replace(s, '    Weights q;','''    ImageTerms images;
     Weights q;
     F *dense(int off) {
@@ -201,16 +201,6 @@ template<class Fn> inline void par_for(int n, Fn fn) {
         if name == 'tucked':
             s = replace(s, 'eq.q[start + D * i + j]', '*eq.dense(start + D * i + j)')
         if name == 'layer':
-            s = replace(s, '        par_for(count, [&](int i) {', '''        if (s.images.skip && !input.off) {
-            s.images.row = row;
-            s.images.page_scale = b;
-        }
-        par_for(count, [&](int i) {
-            if (input.off + i * page < s.images.skip) {
-                for (int j = 0; j < rank * D; ++j)
-                    s.add(images, i * rank * D + j, F{} - b[i] * y[j]);
-                return;
-            }''')
             s = replace(s, 's.q.data() + input.off + i * page', 's.dense(input.off + i * page)')
         if name == 'block36':
             s = cut(s, '            par_for(blocks, [&](int b) {', '        for (int i = 0; i < blocks * rank * D; ++i) {\n            int j = (i / D % rank)', '''

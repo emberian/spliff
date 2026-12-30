@@ -150,12 +150,19 @@ struct Commitments {
     }
 
     void lift(const Key &key, const Fold &beta, Section z, Data &x) const {
+#ifdef SLOT_CUDA
+        // reserve_tail zeroed the inactive half of the last block.
+        Frame frame;
+        auto a = matrix(upload(key.split.a.p, key.split.a.n), width, 2 * rank,
+                        SlotBuffers::digits(x, z.off, blocks * width * D), blocks, 0, 0);
+#else
         // z is the last section. Use a separate padded view to keep the
         // ragged tail independent of the next column and of buffer capacity.
         Data padded(blocks * width * D, true);
         std::copy_n(x.p + z.off, z.n, padded.p);
         std::fill(padded.p + z.n, padded.p + padded.n, 0);
         auto a = commit(key.split, padded, 0, blocks);
+#endif
         Matrix challenge(1, cols);
         std::copy(beta.f.begin(), beta.f.end(), challenge.a.p);
         auto c = commit(challenge, x, images.off, blocks * rank * 2);

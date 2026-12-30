@@ -51,10 +51,12 @@ struct Read {
             }
         }
     }
-    // Keep a repeated row factored on the verifier. The prover needs
-    // the dense row for evaluation against the packed bit matrix.
+    // Keep repeated reads factored for CPU verification and CUDA tiles.
     void scale_groups(Weights scales) {
         require(!scales.empty() && row.size() % D == 0, "read group shape");
+#ifdef SLOT_CUDA
+        repeat = std::move(scales);
+#else
         if (!gpu) {
             repeat = std::move(scales);
             return;
@@ -66,7 +68,20 @@ struct Read {
             for (size_t j = 0; j < unit.size(); ++j)
                 dst[j] = unit[j] * scales[i];
         });
+#endif
     }
+#ifdef SLOT_CUDA
+    size_t size() const { return row.size() * std::max<size_t>(1, repeat.size()); }
+    Ptr chunk(int start, int count) const {
+        if (repeat.empty())
+            return row_chunk(row, start, count);
+        auto out = alloc<F>(count);
+        check(cuMemsetD8(out, 0, count * sizeof(F)));
+        launch("expand_plane", {ceildiv(count, 256)}, 256, out, upload(repeat.data(), repeat.size()),
+               upload(row.data(), row.size()), int(row.size()), start, count);
+        return out;
+    }
+#endif
     void contract(paired::Point &p, Section z, const array<FR, 3> &eta) const {
         if (repeat.empty())
             return p.row(z, eta, row, nullptr);
@@ -107,7 +122,9 @@ struct Read {
                 p.value = p.value + sums[part];
         }
     }
-#ifdef SPLIFF_ENABLE_METAL
+#ifdef SLOT_CUDA
+    void publish(SharedBuf<u32> &tile, Data &x) const { digits(x, e.off, bit_matrix(*this, tile, offset)); }
+#elif defined(SPLIFF_ENABLE_METAL)
     void publish(SharedBuf<u32> &tile, Data &x) const { evaluate_bits(tile, x, e, row, offset); }
 #endif
     void bind(System &eq, Section pads, const Fold &beta, Section z) const {
@@ -126,7 +143,7 @@ struct Read {
         if (eq.point)
             return contract(*eq.point, z, tie.eta);
 #ifdef SLOT_CUDA
-        eq.images.adjoint(z.off, row, tie.eta);
+        eq.images.adjoint(z.off, *this, tie.eta);
 #else
         par_for(z.n / D, [&](int i) {
             auto a = spectra(row.data() + i * D);

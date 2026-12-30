@@ -23,21 +23,38 @@ struct Exact {
                 }
             }
         };
-        span<const F> q(eq.q);
-        add(q.first(e.off), 0, Cap::digits, F::one());
-        add(q.subspan(e.off, e.len()), cap.h.r_u2_start, Cap::digits, F::one());
-        add(q.subspan(z.off, z.len()), cap.h.r_u3_start, Cap::digits, F::one());
-        int idx = 0;
+        // Recomposition is valid only for a linear form on the whole
+        // value. Check every limb weight before using the low weight.
+        auto rebase = [&](Section src, int dst, int count) {
+            Weights base(src.n);
+            for (int i = 0; i < src.n; ++i) {
+                int j = src.ix(i);
+                F a = base[i] = eq.q[j];
+                for (int k = 1; k < src.d; ++k) {
+                    a = a.times(65536);
+                    require(eq.q[j + k * D] == a, "terminal limb weight");
+                }
+            }
+            add(base, dst, count, F::one());
+        };
+        rebase({0, e.off / limbs, limbs}, 0, planes);
+        rebase(e, cap.h.r_u2_start, planes);
+        rebase(z, cap.h.r_u3_start, fold_planes);
+        array<bool, early> used{};
         F value = eq.rhs;
         for (auto &claim : ph.claims) {
             auto rho = eq.rng.field();
             value = value + rho * claim.target;
-            for (size_t i = 0; i < claim.y.size(); i += rank * D) {
-                add(span(claim.y).subspan(i, rank * D), cap.images + idx * rootRings, planes, rho);
-                ++idx;
+            require(claim.y.size() == claim.roots.size() * rank * D, "phase weights");
+            for (size_t i = 0; i < claim.roots.size(); ++i) {
+                int idx = claim.roots[i];
+                require(idx >= 0 && idx < early && !used[idx], "phase index");
+                used[idx] = true;
+                add(span(claim.y).subspan(i * rank * D, rank * D), cap.images + idx * rootRings,
+                    planes, rho);
             }
         }
-        require(idx == early, "tucked image count");
+        require(std::all_of(used.begin(), used.end(), [](bool x) { return x; }), "tucked image count");
         rhs = {value.a, value.b, value.c};
         // At most 126 per digit per limb. This also bounds the carry
         // by 42 per digit, with room for the quotient digits.
@@ -203,17 +220,52 @@ inline Data allocate_native(int n, int round) {
     return x;
 }
 
+// Bind the ordered image pages and the initial masks before the lookup
+// challenges. These are the first columns of the native opening itself.
+// The remaining columns cannot be committed until after the witness fold.
+// Both segments use the same key and disjoint positions in the short fold.
+struct Prefix {
+    paired::Layout layout;
+    Matrix &key;
+    int count;
+    Section t;
+    Phase root;
+    Data data;
+    Prefix(Keys &keys, int n)
+        : key(keys.get(rank, fold_rows / D)), count(n / fold_rows),
+          t(layout.take(count * rank * D)), root(keys, layout, 0),
+          data(gpu ? layout.size : 0, gpu) {
+        require(n > 0 && n % fold_rows == 0, "image page boundary");
+    }
+    void send(Phases &ph, Data &x, RowWire &wire, Transcript &tr) {
+        tr.h.put(count);
+#ifdef SPLIFF_ENABLE_METAL
+        commit_pages(key, x, 0, count, data, t);
+#else
+        (void)x;
+#endif
+        root.send(ph, data, wire, tr);
+    }
+};
+
 inline void reduce(Keys &keys, RowWire &wire, Transcript &tr, Phases &ph, int round, Data &x, int n,
-                   const Equations &equations) {
+                   const Equations &equations, Prefix *prefix = nullptr, int committed = 0) {
+    require((round == 0) == bool(prefix) && (round == 1) == (committed > 0), "opening prefix");
     int l = heights61[round], m = ceildiv(n, l), dim = lg(n);
     bool last = round + 1 == depth;
-    auto &a = keys.get(rank, l / D);
+    auto &a = prefix ? prefix->key : keys.get(rank, l / D);
     paired::Layout layout;
-    auto t = layout.take(m * rank * D);
+    int bound = 0;
+    if (prefix) {
+        layout = prefix->layout;
+        bound = prefix->count;
+        require(bound < m && a.n * D == l, "prefix length");
+    }
+    auto t = layout.take((m - bound) * rank * D);
     auto lib = layout.take(dim * 6);
     std::unique_ptr<Phase> pre, post;
     if (!last)
-        pre = std::make_unique<Phase>(keys, layout, 0);
+        pre = std::make_unique<Phase>(keys, layout, t.off);
     auto e = layout.take(m * 3 * D);
     if (!last)
         post = std::make_unique<Phase>(keys, layout, e.off);
@@ -226,7 +278,9 @@ inline void reduce(Keys &keys, RowWire &wire, Transcript &tr, Phases &ph, int ro
     Messages sc(tr, mask, gpu);
 #ifdef SPLIFF_ENABLE_METAL
     require(x.n == size_t(l * m), "padded column length");
-    commit_pages(a, x, 0, m, next, t);
+    if (prefix)
+        std::copy_n(prefix->data.p, t.off, next.p);
+    commit_pages(a, x, bound * l, m - bound, next, t);
     storeMask(next, lib, mask, dim, true);
 #else
     (void)x;
@@ -241,7 +295,7 @@ inline void reduce(Keys &keys, RowWire &wire, Transcript &tr, Phases &ph, int ro
 #ifdef SLOT_CUDA
         Frame frame;
         auto &buffers = *SlotBuffers::active;
-        System prior(n, tr, nullptr, round ? 0 : buffers.length, round ? 0 : buffers.w.n / 8);
+        System prior(n, tr, nullptr, round ? committed : buffers.length, round ? 0 : buffers.w.n / 8);
 #else
         System prior(n, tr);
 #endif
@@ -324,6 +378,8 @@ inline void reduce(Keys &keys, RowWire &wire, Transcript &tr, Phases &ph, int ro
         reset(x, false, c, z, next);
 #endif
     auto residual = [&](System &s) {
+        if (prefix)
+            prefix->root.bind(ph, s);
         if (!last) {
             pre->bind(ph, s);
             post->bind(ph, s);
@@ -336,12 +392,38 @@ inline void reduce(Keys &keys, RowWire &wire, Transcript &tr, Phases &ph, int ro
         for (auto &v : col)
             v = v * (qr * rho);
         Hom hom(s, rank);
-        hom.columns(s, t, c.f);
+        if (prefix) {
+            auto head = span(c.f).first(bound);
+#ifdef SLOT_CUDA
+            s.images.transpose(head, hom.f);
+#elif defined(SPLIFF_ENABLE_METAL)
+            hom.columns(s, prefix->t, head);
+#else
+            // Rank masks and equality weights are independent of the
+            // column. Sum disjoint column ranges in parallel.
+            auto &p = *s.point;
+            vector<FR> dual(rank);
+            for (int i = 0; i < rank; ++i)
+                dual[i] = p.dual(hom.f[i]);
+            Weights partial(64);
+            par_for(64, [&](int task) {
+                F sum{};
+                for (int j = bound * task / 64; j < bound * (task + 1) / 64; ++j)
+                    for (int i = 0; i < rank; ++i)
+                        sum = sum + p.scale(prefix->t, j * rank + i) * paired::Point::dot(head[j], dual[i]);
+                partial[task] = sum;
+            });
+            for (auto a : partial)
+                p.value = p.value - a;
+#endif
+        }
+        hom.columns(s, t, span(c.f).subspan(bound));
         EvalTie eval(s, e, c, col);
         eval.folded(s, z, row, a, hom);
     };
     if (!last)
-        return reduce(keys, wire, tr, ph, round + 1, next, layout.size, residual);
+        return reduce(keys, wire, tr, ph, round + 1, next, layout.size, residual, nullptr,
+                      prefix ? prefix->t.len() : 0);
     cap->folded(next, z, ph, wire, tr);
     System eq(layout.size, tr);
     residual(eq);

@@ -274,7 +274,7 @@ fn verify(mut h: &[u8], body: &[u8]) -> Check<Verified> {
         "header",
     )?;
     let mut s = body;
-    check(take(&mut s, 8)? == wire::MAGIC, "expected SLDGR v7")?;
+    check(take(&mut s, 8)? == wire::MAGIC, "expected SLDGR v8")?;
     // Separate the bounded marker records before the expensive checks so
     // signature verification can overlap the CPU polynomial opening.
     fn record<'a>(s: &mut &'a [u8]) -> Check<&'a [u8]> {
@@ -461,10 +461,26 @@ mod tests {
         }
     }
 
+    #[test]
+    fn terminal_profiles() {
+        assert_eq!(wire::MAGIC, b"SLDGR\x08\0\0");
+        let mut opening = [0; wire::PROFILE + 1];
+        assert!(!wire::valid_size(&opening[..wire::PROFILE], 100));
+        for columns in 0..=u8::MAX {
+            opening[wire::PROFILE] = columns;
+            assert_eq!(wire::valid_size(&opening, 100), matches!(columns, 2 | 3));
+        }
+        for (columns, limit) in [(2, 250_000), (3, 215_000)] {
+            opening[wire::PROFILE] = columns;
+            assert!(wire::valid_size(&opening, limit));
+            assert!(!wire::valid_size(&opening, limit + 1));
+        }
+    }
+
     // Run on fresh files produced by bench.py. Hold the transcript binding
     // constant to exercise the scalar equations independently of rehashing.
     #[test]
-    #[ignore = "requires both freshly generated SLDGR v7 files"]
+    #[ignore = "requires both freshly generated SLDGR v8 files"]
     fn packed_public_equations() {
         let dir = std::path::PathBuf::from(env::var_os("SLOT_TEST_DIR").unwrap());
         let mut files = Vec::new();
@@ -473,10 +489,10 @@ mod tests {
             let body = std::fs::read(dir.join(format!("{slot}.spliff"))).unwrap();
             let v = verify(&header, &body).unwrap();
             let mut obsolete = body.clone();
-            obsolete[5] = 6;
+            obsolete[5] = 7;
             assert!(matches!(
                 verify(&header, &obsolete),
-                Err("expected SLDGR v7")
+                Err("expected SLDGR v8")
             ));
             let mut s = &body[8..];
             let shreds = wire::Shreds::new(&header, s).unwrap();
@@ -504,18 +520,30 @@ mod tests {
             changed.first_chain[31] ^= 1;
             assert!(!unsafe { slot_verify_rows(&changed, s.as_ptr(), s.len()) });
             let root = wire::PROFILE + 1;
-            let logup = root + 6 * 64 * 36 / 8;
+            let root_bytes = 6 * 64 * 36 / 8;
+            let logup = root + root_bytes;
             let fields = |d: usize| 2 + 4 * d + d * (d - 1);
             let product = logup + 23 * fields(if count == 557 { 25 } else { 23 });
             let masked = |rounds: usize| 23 * (1 + rounds * 2 + 2);
             let muldiv = product + masked(7);
             let curve = muldiv + masked(if count == 557 { 20 } else { 19 });
+            // The first native reduction binds the remaining columns
+            // before sumcheck, then all rotations before the short fold.
+            let second = curve + masked(16);
+            let third = second + root_bytes + masked(if count == 557 { 28 } else { 27 });
+            let tail = third + root_bytes;
+            let rotations = tail + root_bytes + 23 * (1 + 2 * if count == 557 { 30 } else { 29 });
             let reject = |bad: &[u8]| {
                 let claim = wire::Claim::new(shreds, digest, count, cu, sigs, pre, post);
                 assert!(!unsafe { slot_verify_rows(&claim, bad.as_ptr(), bad.len()) });
             };
             let mut swapped = s.to_vec();
-            swapped[wire::PROFILE] = if v.columns == 5 { 2 } else { 5 };
+            swapped[wire::PROFILE] = if v.columns == 3 { 2 } else { 3 };
+            reject(&swapped);
+            swapped.copy_from_slice(s);
+            for i in 0..root_bytes {
+                swapped.swap(root + i, tail + i);
+            }
             reject(&swapped);
             for offset in [
                 wire::PROFILE,
@@ -527,6 +555,8 @@ mod tests {
                 muldiv + 3 * 23,
                 curve,
                 curve + 3 * 23,
+                tail,
+                rotations,
             ] {
                 let mut bad = s.to_vec();
                 bad[offset] ^= 1;

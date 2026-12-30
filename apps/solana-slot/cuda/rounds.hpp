@@ -36,8 +36,7 @@ inline Round pair_sum(Ptr data, int n, Ptr parts) {
 }
 
 // Take the sum over the image index before folding the low coordinates.
-// The two weighted sums use the independently sampled page and block
-// challenges, including the final partial block's image. At round 17 the
+// Every image receives its own block challenge. At round 17 the
 // original pages rejoin the dense tail in their original order.
 inline F image_rounds(System &sys, const Data &x, Messages &sc) {
     Frame frame;
@@ -46,15 +45,14 @@ inline F image_rounds(System &sys, const Data &x, Messages &sc) {
     constexpr int page = ImageTerms::page, width = ImageTerms::terms * page;
     int n = int(sys.q.size()) + f.rows, m = width;
     require(n % 4 == 0 && x.n >= size_t(n + f.skip), "native tail extent");
-    auto page_weights = upload(f.page_scale.data(), f.count());
     auto block_weights = upload(f.block_scale.data(), f.block_scale.size());
     auto images = SlotBuffers::digits(x, 0, f.skip);
     auto u = alloc<Pair>(m), v = alloc<Pair>(m / 2);
     auto parts = alloc<Round>(ceildiv(std::max(n, m), 256));
     {
         Frame temp;
-        launch("fold_images", {int(f.right.size() / 256)}, 256, images, page_weights, block_weights,
-               upload(f.row.data(), page), upload(f.right.data(), f.right.size()), u, f.count() / 5);
+        launch("fold_images", {int(f.right.size() / 256)}, 256, images, block_weights,
+               upload(f.right.data(), f.right.size()), u, f.count() / 5);
     }
     // After the first interpolation the dense buffer holds n/2 Pairs.
     // The two residual tables and all images fit in the 10 GiB device.
@@ -72,7 +70,7 @@ inline F image_rounds(System &sys, const Data &x, Messages &sc) {
     Round sum;
     {
         Frame temp;
-        auto tail = upload(x.p + f.skip, n);
+        auto tail = SlotBuffers::digits(x, f.skip, n);
         int count = ceildiv(n, 256);
         launch("linear_first", {count}, 128, a, tail, parts, n);
         sum = aggregate(parts, count);
@@ -94,7 +92,7 @@ inline F image_rounds(System &sys, const Data &x, Messages &sc) {
     require(within.size() == page, "image fold dimension");
     auto table = alloc<Pair>(f.count() + n + 1);
     launch("evaluate_pages", {f.count()}, 256, images, upload(within.data(), page),
-           page_weights, block_weights, u, table);
+           block_weights, u, table);
     check(cuMemcpyDtoD(table + f.count() * sizeof(Pair), a, n * sizeof(Pair)));
     n += f.count();
     if (n & 1) {
@@ -106,13 +104,15 @@ inline F image_rounds(System &sys, const Data &x, Messages &sc) {
 }
 
 inline F linearRounds(System &sys, const Data &x, Messages &sc) {
-    if (sys.images.skip)
+    if (sys.images.rows)
         return image_rounds(sys, x, sc);
     auto &q = sys.q;
-    int n = int(q.size());
+    int n = int(q.size()) + sys.images.skip;
     require(n % 2 == 0 && n >= 4 && x.n >= size_t(n), "linear length");
     Frame frame;
-    auto a = upload(q.data(), n), b = upload(x.p, n);
+    auto a = sys.images.transposed() ? sys.images.coefficients : alloc<F>(n);
+    dev::write(a + sys.images.skip * sizeof(F), q.data(), q.size());
+    auto b = upload(x.p, n);
     Weights().swap(q);
     auto parts = alloc<Round>(ceildiv(n, 256));
     launch("linear_first", {ceildiv(n, 256)}, 128, a, b, parts, n);
@@ -136,8 +136,9 @@ struct Leaf {
         // At 2^27 rows the pair table uses 6 GiB. Keep packed tiles
         // small enough to coexist with the R36 images. Padding is (0,-gamma).
         Frame frame;
-        int tile = std::min(1 << 23, n);
-        auto a = alloc<Pair>(n), table = upload(lut.data(), lut.size());
+        constexpr int tile = SlotBuffers::pair_tile;
+        auto a = SlotBuffers::active->pairs, table = upload(lut.data(), lut.size());
+        require(a && n % tile == 0 && v.n == size_t(s.m) * 8, "resident Gram tiles");
         auto parts = alloc<Round>(tile / 512);
         Round sum{};
         {
@@ -145,9 +146,9 @@ struct Leaf {
             auto bits = alloc<u32>(size_t(tile) * 8);
             for (int i = 0; i < n; i += tile) {
                 int rows = std::min(tile, std::max(s.m - i, 0));
-                if (rows)
-                    upload_columns(bits, v, i / 32, rows / 32);
                 auto dest = a + size_t(i) * sizeof(Pair);
+                if (rows)
+                    check(cuMemcpyDtoD(bits, dest, size_t(rows) * 32));
                 launch("row_pairs", {tile / 128}, 128, bits, table, dest, gamma, rows);
                 launch("leaf_reduce", {tile / 1024}, 128, dest, parts, Cfg{u32(tile / 2)});
                 sum = add(sum, aggregate(parts, tile / 1024));
@@ -186,21 +187,36 @@ inline void reset_bits(const SharedBuf<u32> &w, const Fold &beta, Section z, Dat
                 if (v)
                     planes[((std::abs(v) - 1) * 128 + 2 * k + (v < 0)) * 256 + i] |= 1ULL << j;
             }
-    auto rows = alloc<u32>(w.n);
-    // The column-major copy is dead after transposition. Reuse it
-    // for the dot products and the combined reset coefficients.
-    auto dots = SlotBuffers::columns(w);
-    launch("transpose_bits", {n / 32, 8}, 256, dots, rows, n);
-    auto p = dots + size_t(n) * 128 * sizeof(int);
-    launch("reset_bin", {n / 128, 2}, 128, rows, upload(planes.data(), planes.size()), dots);
-    launch("reset_combine", {z.n / 256}, 256, dots, p);
-    read(x.p + z.off, p, z.n);
+    // Transpose one strip at a time, keeping room for the resident
+    // native witness even when the input has over a million rings.
+    constexpr int tile = 1 << 18;
+    auto bits = SlotBuffers::columns(w), table = upload(planes.data(), planes.size());
+    auto rows = alloc<u64>(tile * 256), dots = alloc<int>(tile * 128);
+    for (int first = 0; first < n; first += tile) {
+        int count = std::min(tile, n - first);
+        auto dst = SlotBuffers::digits(x, z.off + first * D, count * D);
+        launch("transpose_bits", {count / 32, 8}, 256, bits + first * sizeof(u64), rows, n);
+        launch("reset_bin", {count / 128, 2}, 128, rows, table, dots);
+        launch("reset_combine", {count * D / 256}, 256, dots, dst);
+    }
 }
 inline void reset_digits(const Data &x, const Fold &c, Section z, Data &out) {
     Frame frame;
     auto a = SlotBuffers::digits(x, 0, x.n), b = upload(c.c.p, c.c.n), p = alloc<int>(z.len());
-    for (int i = 0; i < z.n; i += 16384)
-        launch("reset_x", {std::min(16384, z.n - i) / 128}, 128, a, b, p, z.n, int(c.f.size()), z.d, i);
+    int cols = int(c.f.size()), parts = ceildiv(cols, 64);
+    require(z.n % 4096 == 0 && x.n == size_t(cols) * z.n, "short fold extent");
+    auto rotations = alloc<u64>(cols * 512), partial = alloc<i64>(parts * z.n);
+    launch("pack_rotations", {cols * 2}, 256, b, rotations);
+    launch("fold_columns", {z.n / 4096, parts}, 128, a, rotations, partial, z.n, cols);
+    launch("fold_digits", {z.n / 256}, 256, partial, p, z.n, parts, z.d);
+    if (getenv("SLOT_SELF_CHECK")) {
+        auto reference = alloc<int>(z.len());
+        launch("reset_x", {z.n / 128}, 128, a, b, reference, z.n, cols, z.d, 0);
+        vector<int> expected(z.len()), actual(z.len());
+        read(expected.data(), reference, z.len());
+        read(actual.data(), p, z.len());
+        require(expected == actual, "short fold parity");
+    }
     read(out.p + z.off, p, z.len());
 }
 

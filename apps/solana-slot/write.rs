@@ -14,6 +14,7 @@ pub fn prefix(sigs: u64, current: &[u8], successor: &[u8], stats: &Stats) -> Vec
 
 pub fn files(dir: &Path, slot: u64, header: &[u8], mut body: Vec<u8>, proof: &[u8]) -> usize {
     assert_eq!(header.len(), wire::HEADER);
+    assert!(body.starts_with(wire::MAGIC), "ledger prefix version");
     body.extend_from_slice(proof);
     assert!(wire::valid_size(proof, body.len()));
     fs::create_dir_all(dir).expect("create output directory");

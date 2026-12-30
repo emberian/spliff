@@ -6,6 +6,7 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+from statistics import median
 import subprocess
 import sys
 import tempfile
@@ -24,7 +25,7 @@ def verify(verifier, header, proof, slot):
     with tempfile.TemporaryDirectory() as empty:
         output = subprocess.check_output([verifier, header, proof], cwd=empty, env=env, timeout=60)
     result = json.loads(output, parse_float=Decimal)
-    if (result["slot"] != slot or result["terminal_columns"] != 5
+    if (result["slot"] != slot or result["terminal_columns"] != 3
             or result["verified"] != "signed_ledger_bls_and_packed_rows"
             or result["execution_proven"] or result["transaction_signatures_proven"]
             or not all(result[k] for k in CHECKS)
@@ -54,7 +55,10 @@ def trials(directory, verifier, slot):
         header_bytes, size = os.path.getsize(header), os.path.getsize(proof)
         if header_bytes != 193 or header.read_bytes() != reference or size != int(row["proof_bytes"]):
             raise ValueError(f"header or file length mismatch for {proof.name}")
-        digest = sha256(proof.read_bytes()).hexdigest()
+        body = proof.read_bytes()
+        if not body.startswith(b"SLDGR\x08\0\0"):
+            raise ValueError(f"expected SLDGR v8 for {proof.name}")
+        digest = sha256(body).hexdigest()
         if digest in seen:
             raise ValueError(f"repeated proof for {proof.name}")
         seen.add(digest)
@@ -71,7 +75,14 @@ def main():
     parser.add_argument("directory", type=Path)
     parser.add_argument("verifier", type=Path)
     args = parser.parse_args()
-    rows = [row for slot in SLOTS for row in trials(args.directory.resolve(), args.verifier.resolve(), slot)]
+    rows = []
+    for slot in SLOTS:
+        series = list(trials(args.directory.resolve(), args.verifier.resolve(), slot))
+        for field in ("local_ms", "bridge_ms", "opening_ms", "gpu_ms", "prove_ms",
+                      "with_write_ms", "verify_ms", "proof_bytes"):
+            value = median(Decimal(row[field]) for row in series)
+            print(f"{slot} median {field} = {value}", file=sys.stderr)
+        rows.extend(series)
     writer = csv.DictWriter(sys.stdout, fieldnames=rows[0], lineterminator="\n")
     writer.writeheader()
     writer.writerows(rows)
